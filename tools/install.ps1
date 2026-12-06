@@ -77,7 +77,7 @@ $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
 $uv = if ($uvCmd) { $uvCmd.Source } else { $null }
-if (-not $uv) {
+if (-not $uv -and $env:USERPROFILE) {
     foreach ($dir in @((Join-Path $env:USERPROFILE '.local\bin'), (Join-Path $env:USERPROFILE '.cargo\bin'))) {
         $exe = Join-Path $dir 'uv.exe'
         if ([IO.File]::Exists($exe)) { $uv = $exe; break }
@@ -87,25 +87,32 @@ if (-not $uv) {
     throw 'uv is needed: install it from https://docs.astral.sh/uv/getting-started/installation/ (winget install astral-sh.uv), open a new PowerShell window and run this again.'
 }
 
+function Resolve-ArgPath([string]$Value) {
+    $resolved = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Value)
+    if ($resolved.Length -gt 3) { $resolved = $resolved.TrimEnd('\', '/') }
+    return $resolved
+}
+
+$gameArg = Resolve-ArgPath $GamePath
 $pyArgs = @('run', '--project', $Repo, '--frozen', '--no-dev', 'python', '-m', 'dsfforza.build.install_ops')
 switch ($PSCmdlet.ParameterSetName) {
-    'Status' { $pyArgs += @('status', '--game', $GamePath) }
+    'Status' { $pyArgs += @('status', '--game', $gameArg) }
     'Uninstall' {
-        $pyArgs += @('uninstall', '--game', $GamePath)
+        $pyArgs += @('uninstall', '--game', $gameArg)
         if ($KeepBackup) { $pyArgs += '--keep-backup' }
         if ($DryRun) { $pyArgs += '--dry-run' }
     }
     'Migrate' {
-        $pyArgs += @('migrate', '--game', $GamePath)
-        if ($AsiPath) { $pyArgs += @('--asi', $AsiPath) }
+        $pyArgs += @('migrate', '--game', $gameArg)
+        if ($AsiPath) { $pyArgs += @('--asi', (Resolve-ArgPath $AsiPath)) }
         if ($DryRun) { $pyArgs += '--dry-run' }
     }
     default {
         if (-not $Build) { throw "Pass -Build <folder> to install a finished build, or run 'uv run dsff install' to build and install the cars." }
-        $pyArgs += @('install', '--game', $GamePath, '--build', $Build)
-        if ($AsiPath) { $pyArgs += @('--asi', $AsiPath) }
-        if ($HookArchive) { $pyArgs += @('--hook-archive', $HookArchive) }
-        if ($AsiLoader) { $pyArgs += @('--asi-loader', $AsiLoader) }
+        $pyArgs += @('install', '--game', $gameArg, '--build', (Resolve-ArgPath $Build))
+        if ($AsiPath) { $pyArgs += @('--asi', (Resolve-ArgPath $AsiPath)) }
+        if ($HookArchive) { $pyArgs += @('--hook-archive', (Resolve-ArgPath $HookArchive)) }
+        if ($AsiLoader) { $pyArgs += @('--asi-loader', (Resolve-ArgPath $AsiLoader)) }
         if ($Download) { $pyArgs += '--download' }
         if ($SkipHook) { $pyArgs += '--skip-hook' }
         if ($WriteProfile) { $pyArgs += '--write-profile' }

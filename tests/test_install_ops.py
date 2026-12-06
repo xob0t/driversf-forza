@@ -338,6 +338,48 @@ class InstallOpsTest(unittest.TestCase):
             install_ops.get_asi_loader_dll(bad_zip, download=False, repo=REPO)
         self.assertIn("no dinput8.dll", str(ctx.exception))
 
+    def test_corrupt_manifest_refuses_install_and_preserves_backup(self):
+        # Simulate a damaged install.json alongside an existing backup of another mod's bootstrap.lua.
+        backup_boot = self.game / install_ops.BACKUP_DIR / "scripts" / "bootstrap.lua"
+        backup_boot.parent.mkdir(parents=True, exist_ok=True)
+        backup_boot.write_text("-- original foreign bootstrap\n", encoding="utf-8")
+        mpath = install_ops.manifest_path(self.game)
+        mpath.write_text("{damaged json", encoding="utf-8")
+        with self.assertRaises(install_ops.InstallError) as ctx:
+            install_ops.install_build(self._opts(), vc_check=lambda: True, loader_check=lambda _g: "dinput8.dll")
+        self.assertIn("unreadable", str(ctx.exception))
+        self.assertEqual(backup_boot.read_text(encoding="utf-8"), "-- original foreign bootstrap\n")
+
+    def test_ps1_shim_handles_spaces_and_trailing_backslash(self):
+        spaced = self.tmp / "Driver San Francisco"
+        shutil.copytree(self.game, spaced)
+        game_with_slash = str(spaced) + "\\"
+        build_with_slash = str(self.build) + "\\"
+        script = REPO / "tools" / "install.ps1"
+        res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-GamePath",
+                game_with_slash,
+                "-Build",
+                build_with_slash,
+                "-AsiPath",
+                str(self.asi),
+                "-SkipHook",
+                "-DryRun",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("would install", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -293,22 +295,53 @@ def manifest_path(game: Path) -> Path:
     return Path(game) / BACKUP_DIR / MANIFEST_NAME
 
 
+def _clear_readonly(path: Path) -> None:
+    if path.exists():
+        with contextlib.suppress(OSError):
+            path.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    _clear_readonly(target)
+    shutil.copy2(source, target)
+    _clear_readonly(target)
+
+
+def _unlink_force(path: Path) -> None:
+    _clear_readonly(path)
+    path.unlink()
+
+
 def read_manifest(game: Path) -> dict[str, Any] | None:
-    """Read `<game>/dsfcars-backup/install.json` (accepting a UTF-8 BOM), or None."""
+    """Read `<game>/dsfcars-backup/install.json` (accepting a UTF-8 BOM), or None if absent."""
     path = manifest_path(game)
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError) as error:
+        raise InstallError(f"{path} is unreadable: {error}") from error
+    if not isinstance(data, dict):
+        raise InstallError(f"{path} is unreadable: expected a JSON object")
+    return data
 
 
-def read_install_record(game: Path) -> dict[str, Any] | None:
+def read_install_record(game: Path, *, strict: bool = False) -> dict[str, Any] | None:
     """`<game>/dsfcars-backup/install.json`, else an older install's `dsfforza-backup/install.json`."""
     for folder in RECORD_FOLDERS:
+        path = Path(game) / folder / MANIFEST_NAME
         try:
-            return json.loads((Path(game) / folder / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
             continue
+        except (OSError, ValueError) as error:
+            if strict:
+                raise InstallError(f"{path} is unreadable: {error}") from error
+            continue
+        if isinstance(data, dict):
+            return data
+        if strict:
+            raise InstallError(f"{path} is unreadable: expected a JSON object")
     return None
 
 
@@ -361,7 +394,7 @@ class ManifestWriter:
                 self.log(f"  (reusing the backup of {rel_str} left by an earlier install)")
             else:
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
+                _copy_file(target, backup)
                 if sha256(backup) != orig_hash:
                     raise InstallError(f"backup of {rel_str} does not match the original")
             entry["action"] = "replaced"
@@ -371,7 +404,7 @@ class ManifestWriter:
         # Recorded before changing the game file so an interruption can be undone.
         self.manifest["entries"].append(entry)
         write_manifest(self.game, self.manifest)
-        shutil.copy2(source, target)
+        _copy_file(source, target)
         inst_hash = sha256(target)
         if inst_hash != sha256(source):
             raise InstallError(f"copy of {rel_str} failed (hash mismatch)")
@@ -403,7 +436,7 @@ class ManifestWriter:
         entry = live[-1]
         target = rel_path(self.game, rel_str)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        _copy_file(source, target)
         inst_hash = sha256(target)
         if inst_hash != sha256(source):
             raise InstallError(f"copy of {rel_str} failed (hash mismatch)")
@@ -885,7 +918,7 @@ def _restore_entry(game: Path, backup_dir: Path, entry: dict[str, Any], *, log=p
             log(f"  backup of {rel_str} is damaged; left as is")
             return None, True
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(backup, target)
+        _copy_file(backup, target)
         if sha256(target) != orig_hash:
             log(f"  restore of {rel_str} FAILED (hash)")
             return None, True
@@ -899,7 +932,7 @@ def _restore_entry(game: Path, backup_dir: Path, entry: dict[str, Any], *, log=p
         if inst_hash and sha256(target) != inst_hash:
             log(f"  kept {rel_str}: it changed since the install (yours now)")
             return "kept", False
-        target.unlink()
+        _unlink_force(target)
         log(f"  removed  {rel_str}")
         return "removed", False
     return None, False
@@ -912,7 +945,7 @@ def _cleanup_runtime_and_dirs(game_dir: Path, manifest: dict[str, Any], *, log=p
             continue
         full = rel_path(game_dir, str(relative))
         if full.is_file():
-            full.unlink()
+            _unlink_force(full)
             log(f"  removed  {relative} (runtime log)")
     for folder in manifest.get("created_dirs") or []:
         if not folder:
@@ -962,7 +995,7 @@ def uninstall_game(
             migrate_legacy(game_dir, data_only=True, log=log)
     backup_dir = game_dir / BACKUP_DIR
     mpath = manifest_path(game_dir)
-    manifest = read_install_record(game_dir) if dry_run else read_manifest(game_dir)
+    manifest = read_install_record(game_dir, strict=True) if dry_run else read_manifest(game_dir)
     if not installed(manifest):
         log(f"Nothing to uninstall (no install recorded in {mpath}).")
         if backup_dir.is_dir() and not keep_backup and not dry_run:
@@ -1387,7 +1420,7 @@ def install_build(
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
     asi_file, ini_text = resolve_plugin(opts.asi_path, package_files, repo=opts.repo)
-    existing = read_install_record(game)
+    existing = read_install_record(game, strict=True)
     our_bootstrap_sha = sha256(Path(opts.repo) / "tools" / "game" / "lua" / "player" / "bootstrap.lua")
     ours = _check_foreign_bootstrap_before(game, existing, our_bootstrap_sha, force=opts.force)
 
@@ -1471,7 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
             install_build(opts)
-    except InstallError as error:
+    except (InstallError, OSError, zipfile.BadZipFile) as error:
         print(error, file=sys.stderr)
         return 1
     return 0
