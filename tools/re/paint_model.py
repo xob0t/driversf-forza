@@ -18,13 +18,13 @@ per pixel, in linear light:
     HDR    = min((amb + diff) x A + spec + refl, 6)                  then fog, final tint
 
 and the post chain of research/lights-re.md (exposure, Reinhard on luminance with white W)
-followed by the colour grade fitted across channels here (paint_grade.json) and sRGB: `screen`.
+followed by the colour grade fitted across channels here (src/dsfforza/data/paint_grade.json) and sRGB: `screen`.
 
     uv run python tools/re/paint_model.py curve --sid 126 [--index 0]   one entry by angle
     uv run python tools/re/paint_model.py log PROBE.log                   the probe's constants
     uv run python tools/re/paint_model.py frames --log PROBE.log --dumps DIR --archive SP \\
         --sids 126,224,... [--out DIR]                                    model against frames
-    uv run python tools/re/paint_model.py grade --dumps DIR               fit paint_grade.json
+    uv run python tools/re/paint_model.py grade --dumps DIR               fit src/dsfforza/data/paint_grade.json
     uv run python tools/re/paint_model.py target '#c00000,#999999'        albedo for a swatch (the converter's)
 """
 
@@ -183,7 +183,7 @@ def shade(
 # grade3d, screen, albedo_for, knee). The grade is the game's own (media/SfxMisc.fchunk, the
 # chunk with GRADE_UID, which the tone map samples as both g_samColourGradingFrom and To in
 # ClearDay: paintprobe, run vm1-20261030-163744) when DSF_GAME_DIR is set, else the fit across
-# channels `grade` writes (paint_grade.json), within 10 / 255 of it. lamp_model's per-channel
+# channels `grade` writes (src/dsfforza/data/paint_grade.json), within 10 / 255 of it. lamp_model's per-channel
 # fit can't desaturate: a red paint's green and blue came out 25 to 35 / 255 too dark with it.
 GRADE_FILE = paint.GRADE_FIT
 GRADE_UID = paint.GRADE_UID

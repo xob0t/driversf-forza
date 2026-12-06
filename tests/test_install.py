@@ -667,6 +667,19 @@ def test_package_takes_the_player_files_and_refuses_game_data():
         assert "uv.lock" in str(error)
 
 
+def test_paint_grade_lives_in_package_data_and_is_packaged():
+    from dsfforza import REPO
+    from dsfforza.build import builder_version
+    from dsfforza.convert import paint
+    from dsfforza.game import car_render
+
+    expected = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
+    assert expected == paint.GRADE_FIT and expected == car_render.GRADE_FIT
+    assert expected.is_file()
+    assert "src/dsfforza/data/paint_grade.json" in package.select(package.tracked())
+    assert "tools/re" not in builder_version.DIRTY_PATHS
+
+
 def test_port_batch_argv():
     with _tmp() as tmp:
         root = Path(tmp)

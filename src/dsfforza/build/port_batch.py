@@ -2049,26 +2049,31 @@ def build_jobs(
     outputs go (out_dir/work, out_dir/sound)."""
     work = out_dir / "work"
     version = builder_version.current()
-    return [
-        {
-            "builder": version,
-            "media": p.media,
-            "game": p.game,
-            "year": p.year,
-            "games": p.games,
-            "source": p.source,
-            "spool_id": p.spool_id,
-            "dsf": str(dsf),
-            "game_dir": str(game_from_dsf(dsf)),
-            "cache": str(cache),
-            "isos": [str(i) for i in isos],
-            "port_options": port_options,
-            "sound_dir": str(out_dir / "sound"),
-            "chunk": str(work / f"{p.media}.chnk"),
-            "report": str(work / f"{p.media}.json"),
-        }
-        for p in picks
-    ]
+    tune_data = builder_version.load_handling_tune()
+    jobs = []
+    for p in picks:
+        tune = builder_version.handling_tune_digest(p.media, data=tune_data) if tune_data else None
+        jobs.append(
+            {
+                "builder": version,
+                "media": p.media,
+                "game": p.game,
+                "year": p.year,
+                "games": p.games,
+                "source": p.source,
+                "spool_id": p.spool_id,
+                "dsf": str(dsf),
+                "game_dir": str(game_from_dsf(dsf)),
+                "cache": str(cache),
+                "isos": [str(i) for i in isos],
+                "port_options": port_options,
+                "sound_dir": str(out_dir / "sound"),
+                "chunk": str(work / f"{p.media}.chnk"),
+                "report": str(work / f"{p.media}.json"),
+                **({"handling_tune": tune} if tune else {}),
+            }
+        )
+    return jobs
 
 
 def open_reuse(args, work: Path) -> tuple[object, Reuse | None]:

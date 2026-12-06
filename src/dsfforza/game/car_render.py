@@ -1073,10 +1073,10 @@ LIGHTINGS = {lt.name: lt for lt in (DAY, DAY_LIT, DARK)}
 # The game's colour grade (PostProcessing.fx: a 16^3 LUT after the Reinhard curve; node [r, g, b]
 # at input (r, g, b) / 15, output display linear): ClearDay's is a 16 x 16 x 16 A8R8G8B8 DDS in
 # media/SfxMisc.fchunk, the chunk with UID GRADE_UID (research/paint-re.md, "The grade"), read
-# from DSF_GAME_DIR; without the game, tools/re/paint_grade.json, a fit of it from dumped frames
+# from DSF_GAME_DIR; without the game, src/dsfforza/data/paint_grade.json, a fit of it from dumped frames
 # (within 10 / 255). The story's dark mood uses grade 7, not traced; it is drawn with ClearDay's.
 GRADE_UID = bytes.fromhex("0012e109a4d88c2d")
-GRADE_FIT = REPO / "tools" / "re" / "paint_grade.json"
+GRADE_FIT = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
 
 
 @functools.cache

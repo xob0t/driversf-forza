@@ -32,7 +32,7 @@ jobs:
 
       - name: Tests
         # Lint, format and the tests that run without the game, the Forza discs or out/
-        # (tests/__main__.py; the rest are listed in tests/ci.txt with the reason).
+        # (tests/__main__.py; the rest are listed in tests/ci-skip.txt with the reason).
         run: uv run python -m tests --ci
 
       - name: Package

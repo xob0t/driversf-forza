@@ -262,9 +262,9 @@ LA_REF = 0.2
 
 # The colour grade: ClearDay's 16^3 A8R8G8B8 volume in the game's media/SfxMisc.fchunk, the
 # DDS after the chunk with GRADE_UID; without the game, the fit across channels from dumped
-# frame pairs (tools/re/paint_grade.json, within 10 / 255 of it on the grey axis).
+# frame pairs (src/dsfforza/data/paint_grade.json, within 10 / 255 of it on the grey axis).
 GRADE_UID = bytes.fromhex("0012e109a4d88c2d")
-GRADE_FIT = REPO / "tools" / "re" / "paint_grade.json"
+GRADE_FIT = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
 
 
 @functools.cache

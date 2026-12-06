@@ -192,6 +192,8 @@ class Store:
             return None
         if not builder_version.reusable(job.get("builder")) or job.get("builder") != builder_version.read():
             return None
+        if job.get("handling_tune") != builder_version.handling_tune_digest(media):
+            return None
         final = self.folder(job)
         if (final / "meta.json").exists():
             Entry(final, {}).touch()

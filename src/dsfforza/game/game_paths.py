@@ -27,14 +27,6 @@ LEGACY_BACKUP = "dsfforza-backup"
 BACKUPS = (BACKUP, LEGACY_BACKUP)
 # Resolved: in a git worktree out/vanilla is a junction to the main checkout's
 # (tools/worktree-setup.ps1), and the paths compared with it are resolved too.
-_legacy = REPO / "out" / "stock"  # the folder's name before v0.1.3
-if (
-    not (REPO / "out" / "vanilla").exists()
-    and _legacy.is_dir()
-    and not _legacy.is_symlink()
-    and not _legacy.is_junction()
-):
-    _legacy.rename(REPO / "out" / "vanilla")
 REPO_VANILLA = (REPO / "out" / "vanilla").resolve()
 
 

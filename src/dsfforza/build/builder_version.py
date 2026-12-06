@@ -46,12 +46,12 @@ DIRTY_PATHS = (
     "src",
     "research/vehicles.tsv",
     "research/forza-roster.tsv",
-    "tools/re",
     "pyproject.toml",
     "uv.lock",
     ".python-version",
 )
 VERSION_FILE = "VERSION"  # in a release: "<tag> <commit>" (package.build_zip)
+HANDLING_TUNE = Path("out") / "cache" / "handling-tune.json"  # handling_dsf.apply (TODO(fit, #516))
 
 
 def read(repo: Path | None = None) -> str | None:
@@ -106,16 +106,45 @@ def source_identity(source: dict | None) -> dict:
     return out
 
 
+def load_handling_tune(repo: Path | None = None) -> dict | None:
+    """The active out/cache/handling-tune.json dict (handling_dsf.apply), or None when absent
+    or disabled via DSF_HANDLING_NOTUNE=1."""
+    if os.environ.get("DSF_HANDLING_NOTUNE") == "1":
+        return None
+    path = Path(repo or dsfforza.REPO) / HANDLING_TUNE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def handling_tune_digest(media: str, repo: Path | None = None, *, data: dict | None = None) -> str | None:
+    """Digest of the active handling-tune.json entries for `media`, or None when none apply."""
+    tune = load_handling_tune(repo) if data is None else data
+    if not tune:
+        return None
+    prefix = f"{media}@"
+    entries = {k: v for k, v in tune.items() if isinstance(k, str) and k.startswith(prefix) and v}
+    return digest(entries) if entries else None
+
+
 def car_key(job: dict) -> dict:
     """What a built car is reused by (the module docstring): its job's builder version,
-    media, requested options (a fallback build's job keeps them), build ID and source."""
-    return {
+    media, requested options (a fallback build's job keeps them), build ID, source, and
+    any active handling-tune.json entry for the car."""
+    key = {
         "builder": job.get("builder"),
         "media": job.get("media"),
         "options": list(job.get("requested_options", job.get("port_options")) or []),
         "spool_id": job.get("spool_id"),
         "source": source_identity(job.get("source")),
     }
+    if job.get("handling_tune"):
+        key["handling_tune"] = job["handling_tune"]
+    return key
 
 
 def digest(value) -> str:
@@ -129,6 +158,7 @@ KEY_NAMES = {
     "options": "options",
     "spool_id": "build ID",
     "source": "source",
+    "handling_tune": "handling tune",
 }
 
 
@@ -141,7 +171,7 @@ def why_not(old_job: dict | None, job: dict) -> str | None:
         return "no job record"
     old, new = car_key(old_job), car_key(job)
     for k, name in KEY_NAMES.items():
-        if old[k] != new[k]:
+        if old.get(k) != new.get(k):
             return name
     return None
 

@@ -522,6 +522,37 @@ def test_powershell_sees_a_held_slot():
         assert subprocess.run(run, capture_output=True, text=True, check=True).stdout.strip() == "0"
 
 
+def test_runner_cleans_up_temp_pool_dir_only_when_created():
+    from unittest import mock
+
+    from tests import __main__ as runner
+
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def track_mkdtemp(*a, **kw):
+        path = real_mkdtemp(*a, **kw)
+        created.append(Path(path))
+        return path
+
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(tempfile, "mkdtemp", side_effect=track_mkdtemp),
+    ):
+        os.environ.pop("DSFFORZA_POOL", None)
+        assert runner.main(["--no-lint", "nonexistent_test_file_name_xyz"]) == 1
+        assert len(created) == 1 and not created[0].exists()
+        assert "DSFFORZA_POOL" not in os.environ
+
+    with (
+        tempfile.TemporaryDirectory() as caller_pool,
+        mock.patch.dict(os.environ, {"DSFFORZA_POOL": caller_pool}, clear=False),
+    ):
+        assert runner.main(["--no-lint", "nonexistent_test_file_name_xyz"]) == 1
+        assert Path(caller_pool).is_dir()
+        assert os.environ["DSFFORZA_POOL"] == caller_pool
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

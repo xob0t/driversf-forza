@@ -154,6 +154,32 @@ def test_pictures_and_images_are_kept_per_builder_version():
         assert store.images("git another") == {}
 
 
+def test_handling_tune_isolates_store_entries():
+    with tempfile.TemporaryDirectory() as tmp, _checkout():
+        folder = Path(tmp)
+        store = carstore.Store(folder / "store", log=lambda *_: None)
+        untuned = _job(folder / "untuned")
+        tuned = _job(folder / "tuned", handling_tune="0123456789abcdef01234567")
+        assert store.folder(untuned) != store.folder(tuned)
+        _built(folder / "untuned" / "out", untuned, chunk=b"UNTU" + bytes(1 << 20))
+        _built(folder / "tuned" / "out", tuned, chunk=b"TUNE" + bytes(1 << 20))
+        with mock.patch.object(builder_version, "handling_tune_digest", return_value=None):
+            assert (
+                store.put(folder / "untuned" / "out" / "work", MEDIA, folder / "untuned" / "out" / "sound") is not None
+            )
+            # A job built with a tune that is no longer active must not be stored under a stale digest.
+            assert store.put(folder / "tuned" / "out" / "work", MEDIA, folder / "tuned" / "out" / "sound") is None
+        with mock.patch.object(builder_version, "handling_tune_digest", return_value=tuned["handling_tune"]):
+            assert store.put(folder / "tuned" / "out" / "work", MEDIA, folder / "tuned" / "out" / "sound") is not None
+        # Each lookup resolves strictly to its own entry.
+        e_u, why_u = store.find(untuned)
+        e_t, why_t = store.find(tuned)
+        assert e_u is not None and why_u is None and e_u.work("chnk").read_bytes()[:4] == b"UNTU"
+        assert e_t is not None and why_t is None and e_t.work("chnk").read_bytes()[:4] == b"TUNE"
+        found, why = store.find(_job(folder / "other", handling_tune="fedcba9876543210fedcba98"))
+        assert found is None and why == "not in the store"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
