@@ -13,7 +13,6 @@ import hashlib
 import io
 import math
 import struct
-import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -525,21 +524,3 @@ def test_read_strings_unterminated() -> None:
         path = Path(tmp) / "global.fchunk"
         path.write_bytes(out.getvalue())
         assert gui_assets.read_strings(path) == {7: "AB", 9: "CD"}
-
-
-def main() -> int:
-    tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"ok    {name}")
-        except Exception as error:
-            failed += 1
-            print(f"FAIL  {name}: {type(error).__name__}: {error}")
-    print(f"{len(tests) - failed}/{len(tests)} passed")
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

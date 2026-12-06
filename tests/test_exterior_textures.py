@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import itertools
+import math
 import struct
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import numpy as np
 
 from dsfforza.build import port_car
 from dsfforza.build.forza_roster import Source
 from dsfforza.convert import cutout, forza2dsf, trim_art
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.forza2dsf import wheels as f2d_wheels
 from dsfforza.formats import carbin
 
 
@@ -191,7 +196,7 @@ class _Section:
     def __init__(self, name, vertices, subsections):
         self.name, self.vertices, self.subsections = name, vertices, subsections
 
-    def vertices_for(self, sub):
+    def vertices_for(self, _sub):
         return self.vertices
 
 
@@ -220,7 +225,7 @@ class WheelAtlas(unittest.TestCase):
 
         self.patches = [
             mock.patch.object(fm, "AtlasCache", FakeAtlases),
-            mock.patch.object(dm.Texturing, "wheel_texture", lambda self: True),
+            mock.patch.object(dm.Texturing, "wheel_texture", lambda _self: True),
         ]
         for p in self.patches:
             p.start()
@@ -371,7 +376,7 @@ class CutAlphaTested(unittest.TestCase):
         test = self
 
         class FakeAtlases:
-            def get(self, family):
+            def get(self, _family):
                 return test.atlas
 
         self.atlases = FakeAtlases()
@@ -411,7 +416,7 @@ class CutAlphaTested(unittest.TestCase):
                 self.assertEqual(pool[i].extra[0], 100)
 
     def test_opaque_badge_untouched(self):
-        self.atlas = _atlas(self.SIZE, lambda x, y: True)
+        self.atlas = _atlas(self.SIZE, lambda _x, _y: True)
         (out,), report = cutout.cut_alpha_tested([self.section], self.atlases)
         self.assertIs(out, self.section)
         self.assertEqual(report, {})
@@ -438,7 +443,7 @@ class TrimArt(unittest.TestCase):
         atlas = (size, size, data)
 
         class FakeAtlases:
-            def get(self, family):
+            def get(self, _family):
                 return atlas
 
         self.atlases = FakeAtlases()
@@ -573,7 +578,7 @@ class TrimArt(unittest.TestCase):
             trim_art.ART_TECHNIQUE[fm.NODAMAGE], 1, 4, self.transform, self.top(0.5, -0.3, -0.1, art_box)
         )
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.verts, [], [emblem, art])
-        with mock.patch.object(fm, "AtlasCache", lambda *a, **k: self.atlases):
+        with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases):
             t = dm.Texturing(Path(), size=(48, 48)).plan([section], {1})
         return t, section, art
 
@@ -613,7 +618,7 @@ class TrimArt(unittest.TestCase):
             return fake.get(real(obj), real(obj))
 
         with (
-            mock.patch.object(fm, "AtlasCache", lambda *a, **k: self.atlases),
+            mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases),
             mock.patch.object(dm, "id", stand_in_id, create=True),
         ):
             t = dm.Texturing(Path(), size=(48, 48)).plan([section], {1})
@@ -637,7 +642,7 @@ class TrimArt(unittest.TestCase):
             self.verts[i] = dataclasses.replace(v, uv0=(v.uv0[0] * 40 - 2.9, v.uv0[1] * 40 - 2.9))
         bowl = carbin.SubSection("textured_reflector", 1, 4, self.transform, tiling)
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.verts, [], [bowl])
-        with mock.patch.object(fm, "AtlasCache", lambda *a, **k: self.atlases):
+        with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases):
             t = dm.Texturing(Path(), size=(48, 48), bake_lenses=False).plan([section], {1})
         self.assertEqual(t.submaterial(section, bowl).kind, "swatch")
         self.assertEqual(t.material(section, bowl), dm.LIGHTS_MAT)
@@ -655,7 +660,7 @@ class TrimArt(unittest.TestCase):
             "emblem", 1, 4, (0.25, 0.0, 0.25, 0.0) + self.transform[4:], self.top(0.5, 0.3, 0.4, (0, 0, 1, 1))
         )
         section.subsections.append(swatch)
-        with mock.patch.object(fm, "AtlasCache", lambda *a, **k: self.atlases):
+        with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases):
             t = dm.Texturing(Path(), size=(48, 48)).plan([section], {1})
         self.assertEqual(t.art_flat, {id(art)})
         again = copy.copy(section)
@@ -755,7 +760,7 @@ class TrimTexels(unittest.TestCase):
         class FakeAtlases:
             car_dir = None
 
-            def get(self, family):
+            def get(self, _family):
                 return atlas
 
         atlases = FakeAtlases()
@@ -795,7 +800,7 @@ class TrimTexels(unittest.TestCase):
         detail, flat = out.subsections
         cache = fm.AtlasCache(Path())
         cache._cache[fm.NODAMAGE] = cache._cache[fm.LIGHTS] = atlas
-        with mock.patch.object(fm, "AtlasCache", lambda *a, **k: cache):
+        with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: cache):
             t = dm.Texturing(Path(), size=(64, 64)).plan([out], {1})
         family = fm.scaled_family(fm.NODAMAGE, 0.8)
         self.assertIn(family, t.families)
@@ -815,7 +820,7 @@ class WheelSky(unittest.TestCase):
     """Wheel vertices get a baked sky term like vanilla wheels (outward faces about
     0.64, the back of the disc and the barrel's inside dark), not a flat 0.42."""
 
-    def disc(self, x, radius, normal_x, segments=24):
+    def disc(self, x, radius, _normal_x, segments=24):
         """Triangles of a flat disc at axial x (DSF wheel frame), and its centre vertex."""
         import math
 
@@ -891,7 +896,7 @@ class DensityFloor(unittest.TestCase):
         atlases = {fm.NODAMAGE: (size, size, nodamage), fm.LIGHTS: (size, size, bytearray(size * size * 4))}
 
         class FakeAtlases:
-            def __init__(self, car_dir=None, lod0=False):
+            def __init__(self, *_a, **_k):
                 self.car_dir = None
 
             def get(self, family):
@@ -899,7 +904,7 @@ class DensityFloor(unittest.TestCase):
 
         self.patches = [
             mock.patch.object(fm, "AtlasCache", FakeAtlases),
-            mock.patch.object(fm, "shader_settings", lambda car_dir: {}),
+            mock.patch.object(fm, "shader_settings", lambda _car_dir: {}),
         ]
         for p in self.patches:
             p.start()
@@ -956,3 +961,253 @@ class DensityFloor(unittest.TestCase):
         rect = (picture.src[2] - picture.src[0]) * (picture.src[3] - picture.src[1])
         self.assertLessEqual(rect * picture.floor**2, 0.05 * 128 * 128 + 1e-6)
         self.assertLess(picture.floor, 1.0)
+
+
+# --- batched alpha-cut equivalence -------------------------------------------------------
+
+
+def test_triangles_alpha_cut_matches_one_by_one():
+    rng = np.random.default_rng(12)
+    cuts = 0
+    for case in range(12):
+        width, height = int(rng.choice([4, 64, 512])), int(rng.choice([4, 32, 256]))
+        rgba = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+        rgba[..., 3] = np.where(rng.random((height, width)) < 0.7, 0, rgba[..., 3])  # mostly cut
+        if case % 3 == 0:
+            rgba[: height // 2, :, 3] = 255  # an opaque half
+        atlas = (width, height, bytearray(rgba.tobytes()))
+        n = int(rng.choice([0, 1, 300, 2000]))
+        a = rng.uniform(-0.2, 1.2, (n, 1, 2))
+        size = rng.choice([0.0005, 0.01, 0.2], (n, 1, 1))
+        uvs = a + rng.normal(0, 1, (n, 3, 2)) * size
+        if n:
+            uvs[: n // 10, 2] = uvs[: n // 10, 0]  # degenerate
+            uvs[n // 10 : n // 5] = np.round(uvs[n // 10 : n // 5] * (width, height)) / (width, height)
+        tris = [[tuple(map(float, p)) for p in t] for t in uvs]
+        want = [fm.triangle_alpha_cut(atlas, t) for t in tris]
+        assert fm.triangles_alpha_cut(atlas, tris) == want, case
+        cuts += sum(want)
+    assert cuts > 100
+
+
+def test_triangles_alpha_cut_non_finite_raises():
+    atlas = (8, 8, bytearray(8 * 8 * 4))
+    try:
+        fm.triangles_alpha_cut(
+            atlas, [[(0.1, 0.1), (0.5, 0.1), (0.1, 0.5)], [(float("nan"), 0.1), (0.5, 0.1), (0.1, 0.5)]]
+        )
+    except ValueError:
+        return
+    raise AssertionError("no error")
+
+
+# --- DXT5 block encoder & DDS reuse equivalence ------------------------------------------
+
+
+def _q565(r: int, g: int, b: int) -> int:
+    return ((r * 31 + 127) // 255) << 11 | ((g * 63 + 127) // 255) << 5 | ((b * 31 + 127) // 255)
+
+
+def _x565(c: int) -> tuple[int, int, int]:
+    r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+    return (r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)
+
+
+def _colour_block(px: list[tuple[int, int, int]]) -> bytes:
+    lo = [min(p[c] for p in px) for c in range(3)]
+    hi = [max(p[c] for p in px) for c in range(3)]
+    axis = max(range(3), key=lambda c: hi[c] - lo[c])
+    mean = [sum(p[c] for p in px) / 16 for c in range(3)]
+    e0, e1 = list(hi), list(lo)
+    for c in range(3):
+        if c != axis and sum((p[axis] - mean[axis]) * (p[c] - mean[c]) for p in px) < 0:
+            e0[c], e1[c] = lo[c], hi[c]
+    inset = [(e0[c] - e1[c]) / 16 for c in range(3)]
+    e0 = [max(0, min(255, round(e0[c] - inset[c]))) for c in range(3)]
+    e1 = [max(0, min(255, round(e1[c] + inset[c]))) for c in range(3)]
+    c0, c1 = _q565(*e0), _q565(*e1)
+    if c0 < c1:
+        c0, c1 = c1, c0
+    if c0 == c1:
+        return struct.pack("<HHI", c0, c1, 0)
+    p0, p1 = _x565(c0), _x565(c1)
+    pal = [p0, p1, tuple((2 * a + b) // 3 for a, b in zip(p0, p1)), tuple((a + 2 * b) // 3 for a, b in zip(p0, p1))]
+    bits = 0
+    for i, p in enumerate(px):
+        best = min(range(4), key=lambda k: (p[0] - pal[k][0]) ** 2 + (p[1] - pal[k][1]) ** 2 + (p[2] - pal[k][2]) ** 2)
+        bits |= best << (2 * i)
+    return struct.pack("<HHI", c0, c1, bits)
+
+
+def _alpha_block(alpha: list[int]) -> bytes:
+    a0, a1 = max(alpha), min(alpha)
+    if a0 == a1:
+        return bytes((a0, a1)) + bytes(6)
+    pal = [a0, a1] + [((7 - k) * a0 + k * a1) // 7 for k in range(1, 7)]
+    bits = 0
+    for i, a in enumerate(alpha):
+        bits |= min(range(8), key=lambda k: abs(a - pal[k])) << (3 * i)
+    return bytes((a0, a1)) + bits.to_bytes(6, "little")
+
+
+def test_vectorised_blocks_match_the_reference():
+    rng = np.random.default_rng(9)
+    px = rng.integers(0, 256, (300, 16, 4), dtype=np.int64)
+    px[:20] = px[:20, :1]  # flat blocks: one colour, one alpha
+    px[20:40, :, :3] = rng.integers(100, 104, (20, 16, 3))  # nearly flat
+    colour, alpha = dm._colour_blocks(px[:, :, :3]), dm._alpha_blocks(px[:, :, 3])
+    for k, block in enumerate(px.tolist()):
+        assert colour[k].tobytes() == _colour_block([tuple(t[:3]) for t in block]), k
+        assert alpha[k].tobytes() == _alpha_block([t[3] for t in block]), k
+
+
+def test_dds_reuse_matches_a_fresh_encoding():
+    rng = np.random.default_rng(6)
+    for fourcc in (b"DXT5", b"DXT1"):
+        for width, height, mips in ((64, 32, 5), (256, 256, 9), (16, 16, 3)):
+            image = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+            image[: height // 2, : width // 2] = (40, 80, 120, 200)  # flat blocks too
+            reuse: dict = {}
+            for step in range(4):
+                if step == 1:
+                    image[3:9, 5:7, 3] //= 3  # a few texels: their blocks and mips change
+                elif step == 2:
+                    pass  # nothing changed
+                elif step == 3:
+                    image[:, :, 0] = 255 - image[:, :, 0]  # every block
+                rgba = bytearray(image.tobytes())
+                want = dm.dds_file(rgba, width, height, mips, fourcc=fourcc)
+                got = dm.dds_file(rgba, width, height, mips, fourcc=fourcc, reuse=reuse)
+                assert got == want, (fourcc, width, height, step)
+
+
+def test_render_again_matches_a_fresh_render():
+    size = 32
+    rng = np.random.default_rng(1)
+    src = bytearray(rng.integers(0, 256, (size, size, 4), dtype=np.uint8).tobytes())
+
+    class Atl:
+        def get(self, _family):
+            return size, size, src
+
+    def texturing():
+        t = dm.Texturing(Path(), size=(64, 32))
+        t.families = (fm.LIGHTS, fm.NODAMAGE)
+        t.atlases = Atl()
+        t.regions = {
+            fm.LIGHTS: [dm.Region(fm.LIGHTS, (8, 4, 16, 12), (0, 0), (8 + 2 * dm.PAD, 8 + 2 * dm.PAD))],
+            fm.NODAMAGE: [dm.Region(fm.NODAMAGE, (0, 0, 20, 20), (24, 0), (10 + 2 * dm.PAD, 10 + 2 * dm.PAD))],
+        }
+        t.scale = {fm.LIGHTS: 1.0, fm.NODAMAGE: 0.5}
+        return t
+
+    glow = np.full((size, size), np.nan)
+    glow[:, 8:12] = 77.0
+    again = texturing()
+    first = bytes(again.render())
+    again._lamp_glow, again._glow_done = glow, True
+    fresh = texturing()
+    fresh._lamp_glow, fresh._glow_done = glow, True
+    assert bytes(again.render()) == bytes(fresh.render()) != first
+
+
+# --- wheel_sky ray-marching equivalence --------------------------------------------------
+
+
+def _wheel_sky_reference(points, normals, triangles) -> list[float]:
+    """The original: the voxels filled one (triangle count, sample) array at a
+    time, the rays stepped one voxel at a time."""
+    pts = np.asarray(points, float).reshape(-1, 3)
+    if not len(pts):
+        return []
+    nrm = np.asarray(normals, float).reshape(-1, 3)
+    nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    tri = np.asarray(triangles, float).reshape(-1, 3, 3)
+    h = forza2dsf.WHEEL_AO_VOXEL
+    corners = np.concatenate([tri.reshape(-1, 3), pts])
+    lo = corners.min(0) - 2 * h
+    dims = np.ceil((corners.max(0) + 2 * h - lo) / h).astype(int) + 1
+    grid = np.zeros(dims, bool)
+    if len(tri):  # each triangle sampled at half-voxel spacing
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        longest = np.max(
+            [np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(a - c, axis=1)], 0
+        )
+        steps = np.maximum(1, np.ceil(longest / (0.5 * h)).astype(int))
+        for n in np.unique(steps):
+            sel = steps == n
+            i, j = np.mgrid[0 : n + 1, 0 : n + 1]
+            keep = i + j <= n
+            fu, fv = (i[keep] / n)[None, :, None], (j[keep] / n)[None, :, None]
+            s = a[sel][:, None] + fu * (b[sel] - a[sel])[:, None] + fv * (c[sel] - a[sel])[:, None]
+            q = np.floor((s.reshape(-1, 3) - lo) / h).astype(int)
+            grid[q[:, 0], q[:, 1], q[:, 2]] = True
+    hemi = forza2dsf._hemisphere(forza2dsf.WHEEL_AO_RAYS)
+    helper = np.where(np.abs(nrm[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    t = np.cross(nrm, helper)
+    t /= np.linalg.norm(t, axis=1, keepdims=True)
+    bt = np.cross(nrm, t)
+    dirs = (
+        hemi[None, :, :1] * t[:, None] + hemi[None, :, 1:2] * bt[:, None] + hemi[None, :, 2:] * nrm[:, None]
+    ).reshape(-1, 3)
+    pos = np.repeat(pts + nrm * h, forza2dsf.WHEEL_AO_RAYS, 0)
+    light = np.zeros(len(dirs))
+    alive = dirs[:, 0] >= 0  # inboard: the car
+    travelled, length = 0.0, float(np.linalg.norm(dims * h))
+    while travelled < length and alive.any():
+        idx = np.nonzero(alive)[0]
+        q = np.floor((pos[idx] - lo) / h).astype(int)
+        inside = np.all((q >= 0) & (q < dims), 1)
+        gone = idx[~inside]
+        light[gone] = np.where(q[~inside, 0] >= dims[0], 1.0, forza2dsf.WHEEL_SKY_SIDE)
+        alive[gone] = False
+        idx, q = idx[inside], q[inside]
+        if travelled >= forza2dsf.WHEEL_AO_SKIP * h:
+            alive[idx[grid[q[:, 0], q[:, 1], q[:, 2]]]] = False
+        pos[idx] += dirs[idx] * h
+        travelled += h
+    vis = light.reshape(-1, forza2dsf.WHEEL_AO_RAYS).mean(1)
+    return [round(float(forza2dsf.WHEEL_SKY_OPEN * v), 4) for v in vis]
+
+
+def _wheel_mesh(rng: np.random.Generator, spokes: int, segments: int):
+    radius, width = rng.uniform(0.25, 0.4), rng.uniform(0.15, 0.3)
+    tris = []
+    ring = [(math.cos(a), math.sin(a)) for a in np.linspace(0, 2 * math.pi, segments + 1)]
+    for (c0, s0), (c1, s1) in itertools.pairwise(ring):
+        a, b = (-width / 2, radius * c0, radius * s0), (width / 2, radius * c0, radius * s0)
+        c, d = (-width / 2, radius * c1, radius * s1), (width / 2, radius * c1, radius * s1)
+        tris += [(a, b, c), (b, d, c)]
+    for k in range(spokes):
+        t = 2 * math.pi * k / spokes
+        hub = (width / 4, 0.0, 0.0)
+        tris.append(
+            (
+                hub,
+                (0.0, radius * math.cos(t), radius * math.sin(t)),
+                (0.0, radius * math.cos(t + 0.2), radius * math.sin(t + 0.2)),
+            )
+        )
+    tris = np.array(tris) + rng.normal(0, 0.002, (len(tris), 3, 3))
+    pick = rng.integers(0, len(tris), 300)
+    w = rng.dirichlet((1, 1, 1), 300)
+    points = np.einsum("nk,nka->na", w, tris[pick])
+    normals = rng.normal(size=(300, 3))
+    if rng.random() < 0.3:
+        points = np.round(points / forza2dsf.WHEEL_AO_VOXEL) * forza2dsf.WHEEL_AO_VOXEL
+    return points.tolist(), normals.tolist(), tris.tolist()
+
+
+def test_wheel_sky_matches_the_voxel_loop():
+    rng = np.random.default_rng(3)
+    block = f2d_wheels.WHEEL_AO_BLOCK
+    try:
+        for case in range(8):
+            f2d_wheels.WHEEL_AO_BLOCK = (1, 5, 16, block)[case % 4]
+            points, normals, tris = _wheel_mesh(rng, int(rng.integers(0, 9)), int(rng.integers(6, 40)))
+            assert forza2dsf.wheel_sky(points, normals, tris) == _wheel_sky_reference(points, normals, tris)
+        assert forza2dsf.wheel_sky([], [], []) == _wheel_sky_reference([], [], []) == []
+        lone = ([(0.0, 0.0, 0.0)], [(1.0, 0.0, 0.0)], [])
+        assert forza2dsf.wheel_sky(*lone) == _wheel_sky_reference(*lone)
+    finally:
+        f2d_wheels.WHEEL_AO_BLOCK = block

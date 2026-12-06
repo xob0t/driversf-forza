@@ -289,7 +289,7 @@ def test_camera_raise_stops_before_the_cowl_hides_the_dials():
     capped = cockpit.camera_eye(eye, wheel_top, sight=lambda r: 1.0 if r < 0.02 else 0.9)
     assert eye[1] + 0.015 <= capped[1] < eye[1] + 0.02
     # A raise that hides nothing goes all the way.
-    assert cockpit.camera_eye(eye, wheel_top, sight=lambda r: 1.0) == free
+    assert cockpit.camera_eye(eye, wheel_top, sight=lambda _r: 1.0) == free
 
 
 def _ring(centre, radius: float, tilt_deg: float, n: int = 48) -> list[tuple]:
@@ -899,10 +899,3 @@ def test_cull_for_chase_keeps_the_whole_cabin():
     assert [s.name for s in ring] == ["seatL"] and rear == []
     assert c.report["cockpit_cabin_triangles"] == 2
     assert c.report["seen_from_the_ring"] == 2 and c.report["seen_from_its_rear_half"] == 0
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

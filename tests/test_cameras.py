@@ -68,7 +68,7 @@ def test_host_ground_from_highest_hub():
             return [struct.pack("<4f", *h, 1.0) + bytes(16) for h in hubs]
 
     real = upvh.parse
-    upvh.parse = lambda data: Fake()
+    upvh.parse = lambda _data: Fake()
     try:
         ground = vc.host_ground(b"", handling.VO3D(163, {360: 0.34}).build())
     finally:
@@ -113,10 +113,3 @@ def test_main_wheel_aligned_onto_the_cockpit_wheel():
     # An implausible fit (a wheel 1 m away) is left alone.
     far = ring_section((0.6, 0.65, -1.4), 10.0, 0.158)
     assert cockpit.align_main_wheel(far, target)[0] is None
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print("ok", name)

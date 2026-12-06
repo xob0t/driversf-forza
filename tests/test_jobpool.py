@@ -551,10 +551,3 @@ def test_runner_cleans_up_temp_pool_dir_only_when_created():
         assert runner.main(["--no-lint", "nonexistent_test_file_name_xyz"]) == 1
         assert Path(caller_pool).is_dir()
         assert os.environ["DSFFORZA_POOL"] == caller_pool
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

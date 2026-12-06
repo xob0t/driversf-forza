@@ -139,11 +139,11 @@ def test_plan_picks_the_host_the_build_picks():
         cars = {media.lower(): forza_roster.Car(media, [source], 2008)}
         args = SimpleNamespace(host="auto", sound_host=None, dsf=None, allow_special_hosts=False, cache=cache)
 
-        def carbin_doors(folder, name, body=None):
+        def carbin_doors(folder, name, *_a, **_k):
             return 2 if (Path(folder) / f"{name}.carbin").exists() else None
 
         with (
-            mock.patch.object(hs, "survey", lambda *a, **k: hosts),
+            mock.patch.object(hs, "survey", lambda *_a, **_k: hosts),
             mock.patch.object(hs, "_carbin_doors", carbin_doors),
             mock.patch.object(hs, "DOORS_MEMO", tmp / "carbin-doors.json"),
         ):
@@ -154,12 +154,5 @@ def test_plan_picks_the_host_the_build_picks():
             folder.mkdir(parents=True)
             (folder / f"{media}.carbin").write_bytes(b"")
             [plan] = port_batch.describe_cars(cars, [(media, None)], None, {"FH1": db}, cache)
-            host, _, _ = port_car.pick_hosts(args, media, "FH1", folder, db, [], lambda text: None)
+            host, _, _ = port_car.pick_hosts(args, media, "FH1", folder, db, [], lambda _text: None)
             assert (plan.host, plan.host_guess) == (host, False) == (20, False)
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

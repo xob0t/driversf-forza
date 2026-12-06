@@ -44,10 +44,3 @@ def test_classify():
     assert emblem_check.classify(box((200, 205, 210)), centre) == "S"  # SF silver
     assert emblem_check.classify(box((210, 160, 20)), centre) == "-"  # card gold
     assert emblem_check.classify(box((0, 0, 0)), centre) == "-"
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print("ok", name)

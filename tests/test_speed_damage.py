@@ -17,34 +17,12 @@ import struct
 from collections import Counter
 from types import SimpleNamespace
 
+from tests.test_speed import _nearest_reference
+
 from dsfforza.convert import damage
 from dsfforza.convert.damage import core as damage_core
 
 # --- Grid.nearest ---------------------------------------------------------------------
-
-
-def _nearest_reference(grid: damage.Grid, p, k: int):
-    """The original ring-by-ring search over every cell of each ring."""
-    if not grid.points:
-        return []
-    cx, cy, cz = grid._key(p)
-    found = []
-    r = 0
-    while True:
-        for dx in range(-r, r + 1):
-            for dy in range(-r, r + 1):
-                for dz in range(-r, r + 1):
-                    if max(abs(dx), abs(dy), abs(dz)) != r:
-                        continue
-                    for n in grid.cells.get((cx + dx, cy + dy, cz + dz), ()):
-                        found.append((math.dist(p, grid.points[n]), n))
-        if len(found) >= min(k, len(grid.points)) and sorted(found)[min(k, len(found)) - 1][0] <= r * grid.cell:
-            break
-        if len(found) == len(grid.points):
-            break
-        r += 1
-    found.sort()
-    return found[:k]
 
 
 def _point_scene(rng: random.Random, cell: float):
@@ -422,7 +400,7 @@ class _Section:
     def __init__(self, name, subs, pool):
         self.name, self.subsections, self.pool = name, subs, pool
 
-    def vertices_for(self, sub):
+    def vertices_for(self, _sub):
         return self.pool
 
 
@@ -566,10 +544,3 @@ def test_zones_at_on_exact_thresholds():
     want = [damage.zone_of(maps, 1, p, zones) for p in pts]
     assert [zones[z][0] if z >= 0 else None for z in got] == want
     assert {None, *(z[0] for z in zones)} == set(want) and exact > 30
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print("ok", name)

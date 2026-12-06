@@ -42,10 +42,3 @@ def test_no_variant_when_nodamage_present():
     names = {"nodamage.xds", "nodamage_lod0.xds", "nodamage_nostripe.xds", "nodamageblack.xds"}
     assert port_car.colour_variants(names, {"nodamage.xds", "nodamage_lod0.xds"}) == {}
     assert port_car.colour_variants({"lights.xds"}, set()) == {}
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

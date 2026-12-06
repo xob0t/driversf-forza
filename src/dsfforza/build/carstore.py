@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 
 import dsfforza
-from dsfforza.build import builder_version
+from dsfforza.build import _fs, builder_version
 
 STORE_ENV = "DSFFORZA_STORE"
 CAP_ENV = "DSFFORZA_STORE_GB"
@@ -70,21 +70,10 @@ def cap_bytes() -> int:
 
 def link_or_copy(src: Path, dst: Path) -> None:
     """A hard link for a large file, a copy for a small one (or when links fail)."""
-    src, dst = Path(src), Path(dst)  # shutil.copytree passes strings
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.unlink(missing_ok=True)
-    if src.stat().st_size >= LINK_FROM:
-        with contextlib.suppress(OSError):
-            os.link(src, dst)
-    if not dst.exists():
-        shutil.copy2(src, dst)
+    _fs.link_or_copy(src, dst, min_size=LINK_FROM)
 
 
-def read_json(path: Path) -> dict | None:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+read_json = _fs.read_json
 
 
 def version_tag(version: str) -> str:

@@ -32,7 +32,7 @@ class _Section:
     def __init__(self, name, vertices, subsections):
         self.name, self.vertices, self.subsections = name, vertices, subsections
 
-    def vertices_for(self, sub):
+    def vertices_for(self, _sub):
         return self.vertices
 
 

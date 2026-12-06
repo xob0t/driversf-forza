@@ -506,19 +506,14 @@ def check_holes(
 
 def _read_png_rows(path: Path) -> tuple[int, list[bytes]]:
     """(width, RGB rows) of a PNG written by vehicle_mesh.write_png."""
-    import zlib
+    from PIL import Image
 
-    data = path.read_bytes()
-    w, h = struct.unpack(">II", data[16:24])
-    pos, idat = 8, b""
-    while pos < len(data):
-        n = struct.unpack(">I", data[pos : pos + 4])[0]
-        if data[pos + 4 : pos + 8] == b"IDAT":
-            idat += data[pos + 8 : pos + 8 + n]
-        pos += 12 + n
-    raw = zlib.decompress(idat)
-    stride = w * 3 + 1
-    return w, [raw[y * stride + 1 : (y + 1) * stride] for y in range(h)]
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        raw = rgb.tobytes()
+    stride = w * 3
+    return w, [raw[y * stride : (y + 1) * stride] for y in range(h)]
 
 
 def _compose(grid: list[list[Path]], out: Path) -> None:

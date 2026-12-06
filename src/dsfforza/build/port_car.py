@@ -82,6 +82,7 @@ from typing import BinaryIO
 
 from dsfforza import REPO
 from dsfforza.build import (
+    _fs,
     clone_vehicle,
     gentle,
     handling,
@@ -98,6 +99,12 @@ from dsfforza.formats.forzazip import ForzaZip
 from dsfforza.formats.vehicle_mesh import child, payload
 from dsfforza.formats.xiso import XIso
 from dsfforza.game import game_paths
+
+
+def write_atomic(path: Path | str, data: bytes | str) -> None:
+    """Atomic cache write (keeps the existing copy if another worker holds it open)."""
+    _fs.write_atomic(path, data, keep_if_locked=True)
+
 
 GAME_PREFERENCE = ("FH1", "FM4")
 FULL_LADDER = ("4:3,8:4,16:5", "4:4,8:4,16:5", "4:4,8:5,16:5", "4:5,8:5,16:5")
@@ -666,23 +673,6 @@ def extract_gamedb(isos: list[Path], game: str, cache: Path) -> Path | None:
         finally:
             image.close()
     return None
-
-
-def write_atomic(path: Path, data: bytes) -> None:
-    """Write a cache file under a temporary name, then rename it into place, so a
-    reader in another process (parallel builds share out/cache) never sees half of
-    it. If the file is open elsewhere (Windows can't replace it then) the existing
-    copy, from the same source, stays."""
-    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        temp.write_bytes(data)
-        try:
-            Path(temp).replace(path)
-        except PermissionError:
-            if not path.exists():
-                raise
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 # --- building ---------------------------------------------------------------------

@@ -790,10 +790,3 @@ def test_untile32_matches_the_texel_loop():
         texels = ((width + 31) & ~31) * ((height + 31) & ~31) - short
         data = _xds(6, width, height, bytes(rng.getrandbits(8) for _ in range(4 * texels)))
         assert g.untile32(data) == _untile32_reference(data)
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

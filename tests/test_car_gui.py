@@ -62,6 +62,42 @@ class PngTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             xds.png_rgba(b"GIF89a")
 
+    def test_rgb_png_helpers_round_trip(self):
+        from dsfforza.convert.cockpit import previews
+        from dsfforza.formats import vehicle_mesh as vm
+        from dsfforza.harness import lights_diff, vncshot
+
+        rng = np.random.default_rng(7)
+        rgb = bytearray(rng.integers(0, 256, 8 * 6 * 3, dtype=np.uint8).tobytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            p_vm = Path(tmp) / "vm.png"
+            vm.write_png(p_vm, 8, 6, rgb)
+            self.assertEqual(lights_diff.read_png(p_vm), (8, 6, rgb))
+            w, rows = previews._read_png_rows(p_vm)
+            self.assertEqual((w, b"".join(rows)), (8, bytes(rgb)))
+            p_vnc = Path(tmp) / "vnc.png"
+            vncshot.write_png(p_vnc, 8, 6, rows)
+            self.assertEqual(lights_diff.read_png(p_vnc), (8, 6, rgb))
+        # Exact integer-floor box average on random non-divisible dimensions (matches original loop).
+        for w, h, scale in ((8, 6, 2), (17, 13, 3), (20, 16, 4)):
+            data = bytearray(rng.integers(0, 256, w * h * 3, dtype=np.uint8).tobytes())
+            W, H = w // scale, h // scale
+            want = bytearray(W * H * 3)
+            n = scale * scale
+            for y in range(H):
+                for x in range(W):
+                    r = g = b = 0
+                    for dy in range(scale):
+                        row = ((y * scale + dy) * w + x * scale) * 3
+                        for dx in range(scale):
+                            i = row + dx * 3
+                            r += data[i]
+                            g += data[i + 1]
+                            b += data[i + 2]
+                    o = (y * W + x) * 3
+                    want[o : o + 3] = bytes((r // n, g // n, b // n))
+            self.assertEqual(lights_diff.shrink(w, h, data, scale), (W, H, want))
+
 
 class PlanTest(unittest.TestCase):
     def setUp(self):

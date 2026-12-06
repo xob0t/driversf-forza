@@ -99,10 +99,9 @@ class Redactor:
 
 
 def read_json(path: Path) -> dict | None:
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
+    from dsfforza.build import _fs
+
+    data = _fs.read_json(path)
     return data if isinstance(data, dict) else None
 
 

@@ -148,7 +148,7 @@ def merge(disc: Path, patches: list[tuple[int, str, bytes]], target: Path) -> di
 def merged_gamedb(isos: list[Path], cache: Path, packs: list | None = None, log=print) -> Path | None:
     """The merged FM4 gamedb for `packs` (default: packages()), written when missing; None
     without packs or without FM4's disc gamedb."""
-    from dsfforza.build import port_car
+    from dsfforza.build import _fs, port_car
 
     packs = packages() if packs is None else packs
     if not packs:
@@ -163,7 +163,7 @@ def merged_gamedb(isos: list[Path], cache: Path, packs: list | None = None, log=
     patches = [p for pack in packs for p in patch_files(pack)]
     counts = merge(disc, patches, target)
     stamp = {"disc": str(disc), "packs": [p.name for p in packs], "patches": counts}
-    port_car.write_atomic(folder / "merge.json", json.dumps(stamp, indent=1).encode())
+    _fs.write_atomic(folder / "merge.json", json.dumps(stamp, indent=1).encode(), keep_if_locked=True)
     log(f"FM4 gamedb with {len(packs)} DLC packs: {sum(counts.values())} rows from {len(counts)} patches -> {target}")
     return target
 

@@ -396,10 +396,3 @@ def test_cockpit_glass_takes_the_lexan_binding():
     skin = interior_glass_skin(dmg, car, SimpleNamespace(lods={"full": 1}))
     assert skin["glassF"] == skin["lexanF"] == bytes((0, 4, 0, 1))
     assert skin["glassR"] == bytes((0, 20, 0, 1))  # a glass section of its own keeps its own
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

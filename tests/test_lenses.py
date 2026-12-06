@@ -186,7 +186,7 @@ class _ClearAtlases(_Atlases):
                 rgba += bytes(lens if x < SIZE // 2 else lamp)
         self.lights = (SIZE, SIZE, rgba)
 
-    def get(self, family):
+    def get(self, _family):
         return self.lights  # swatch trims (nodamage) sample it too
 
 
@@ -204,7 +204,7 @@ def test_head_lamp_glow_follows_the_reflector_bowl():
     # Issue #124: a clear front lens over a reflector whose mask is 255 everywhere (the Lotus
     # Carlton's) gets its raw glow from the bowl: brightest over its deepest part, dim at the
     # rim; master gave every texel the lens's own score.
-    lens = _grid("glassLHL", "detail_glass_clear", lambda x, y: -2.0, 0.0, 0.5)
+    lens = _grid("glassLHL", "detail_glass_clear", lambda _x, _y: -2.0, 0.0, 0.5)
     bowl = _grid("headlightL", "head_light", lambda x, y: -2.0 + 0.1 - 4.5 * (x * x + (y - 0.5) ** 2), 0.5, 1.0)
     _, raw = _bake_glow(lens, bowl)
     assert np.isfinite(raw[:, : SIZE // 2]).all()
@@ -271,13 +271,13 @@ def test_head_lamp_surface_glow():
 
 def test_head_lamp_glow_only_on_clear_front_lenses():
     bowl = lambda x, y: -2.0 + 0.1 - 4.5 * (x * x + (y - 0.5) ** 2)  # noqa: E731
-    lens = _grid("glassLHL", "detail_glass_clear", lambda x, y: -2.0, 0.0, 0.5)
+    lens = _grid("glassLHL", "detail_glass_clear", lambda _x, _y: -2.0, 0.0, 0.5)
     # A red lens keeps its lamp score (the coloured lenses' glow is unchanged).
     _, glow = _bake_glow(lens, _grid("headlightL", "head_light", bowl, 0.5, 1.0), _ClearAtlases(lens=(200, 0, 0, 128)))
     assert np.isnan(glow).all()
     # A rear lens (Forza +z) too.
-    rear = _grid("glassLTL", "detail_glass_clear", lambda x, y: 2.0, 0.0, 0.5, sign=1.0)
-    _, glow = _bake_glow(rear, _grid("taillightL", "reverse_light", lambda x, y: 1.9, 0.5, 1.0, sign=1.0))
+    rear = _grid("glassLTL", "detail_glass_clear", lambda _x, _y: 2.0, 0.0, 0.5, sign=1.0)
+    _, glow = _bake_glow(rear, _grid("taillightL", "reverse_light", lambda _x, _y: 1.9, 0.5, 1.0, sign=1.0))
     assert np.isnan(glow).all()
     # A lens with no lamp behind it (only a trim housing) keeps its own glow.
     _, glow = _bake_glow(lens, _grid("headlightL", "frame", bowl, 0.5, 1.0))
@@ -293,7 +293,7 @@ def test_render_takes_the_lens_glow():
     src = bytearray(bytes((180, 180, 180, 100)) * (SIZE * SIZE))
 
     class Atl:
-        def get(self, family):
+        def get(self, _family):
             return SIZE, SIZE, src
 
     t.atlases = Atl()
@@ -620,7 +620,7 @@ def test_plain_glass_over_a_lamp_stays_window_glass():
     lamp = _quad("headlightL", "head_light", -1.9, 0.5, 1.0, normal=(0.0, 0.0, -1.0))
     t = dm.Texturing(Path())
     t.lamp_tris = [(1, [lamp.lod_vertices[i].position for i in tri], None) for tri in lamp.subsections[0].triangles()]
-    cover = _grid("lexanLHL", "glass", lambda x, y: -2.0, 0.0, 0.5, n=10)
+    cover = _grid("lexanLHL", "glass", lambda _x, _y: -2.0, 0.0, 0.5, n=10)
     assert t._over_lamp(cover, cover.subsections[0]) > 0.1
     assert not hasattr(t, "clear_cover")
 
@@ -747,8 +747,203 @@ def test_bake_records_each_lens_texels_filter():
     assert np.isnan(filters[:, SIZE // 2 :]).all()  # not the lamp's texels
 
 
-if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-            print(f"{name}: ok")
+# --- _texels_many equivalence ------------------------------------------------------------
+
+
+def _random_uv_triangles(rng, n, width, height):
+    kind = rng.integers(0, 8, n)
+    a = rng.uniform(-0.3, 1.3, (n, 2)) * (width, height)
+    size = np.where(kind[:, None] < 2, 0.3, np.where(kind[:, None] < 5, 3.0, 30.0))
+    pts = a[:, None] + rng.normal(0, 1, (n, 3, 2)) * size[:, :, None]
+    pts[kind == 5, 2] = pts[kind == 5, 0]
+    pts[kind == 6] = np.round(pts[kind == 6])
+    pts[kind == 7, :, 1] = pts[kind == 7, :1, 1] + 1e-11 * rng.normal(size=(int((kind == 7).sum()), 3))
+    return pts
+
+
+def test_texels_many_matches_texels():
+    rng = np.random.default_rng(4)
+    for case in range(10):
+        width, height = int(rng.choice([4, 64, 512])), int(rng.choice([4, 64, 256]))
+        pts = _random_uv_triangles(rng, int(rng.choice([0, 1, 2, 500, 3000])), width, height)
+        chunk, one_by_one, batch_min = lenses.TEXELS_CHUNK, lenses.TEXELS_ONE_BY_ONE, lenses.TEXELS_BATCH_MIN
+        try:
+            if case == 2:
+                lenses.TEXELS_CHUNK = 40  # many chunks, triangles bigger than one
+            lenses.TEXELS_ONE_BY_ONE = (256, 0, 10**9)[case % 3]
+            lenses.TEXELS_BATCH_MIN = (8, 0, 1)[case % 3]
+            ix, iy, bary, at = lenses._texels_many(pts)
+        finally:
+            lenses.TEXELS_CHUNK, lenses.TEXELS_ONE_BY_ONE, lenses.TEXELS_BATCH_MIN = chunk, one_by_one, batch_min
+        assert len(at) == len(pts) + 1 and at[0] == 0 and at[-1] == len(ix) == len(iy) == len(bary)
+        for k, tri in enumerate(pts):
+            want = lenses._texels(tri.copy())
+            got = (ix[at[k] : at[k + 1]], iy[at[k] : at[k + 1]], bary[at[k] : at[k + 1]])
+            for g, w in zip(got, want, strict=True):
+                assert g.dtype == w.dtype and np.array_equal(g, w), (case, k, tri)
+
+
+def test_texels_many_non_finite_raises_as_texels():
+    pts = np.array([[[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]], [[np.nan, 0.0], [1.0, 1.0], [0.0, 2.0]]])
+    for fn in (lenses._texels_many, lambda p: [lenses._texels(t) for t in p]):
+        try:
+            fn(pts)
+        except ValueError:
+            continue
+        raise AssertionError("no error")
+
+
+# --- _zbuffer (lamp view) equivalence ----------------------------------------------------
+
+
+def _zbuffer_reference(pos, uvs, x0, y0, width, height):
+    """The original loop of Texturing._lamp_view."""
+    P, U, W, H = pos, uvs, width, height
+    depth = np.full((H, W), -np.inf)
+    uv = np.zeros((H, W, 2))
+    for n in range(len(P)):
+        X = (P[n, :, 0] - x0) / dm.VISIBLE_STEP
+        Y = (P[n, :, 1] - y0) / dm.VISIBLE_STEP
+        Z = P[n, :, 2]
+        area = (X[1] - X[0]) * (Y[2] - Y[0]) - (Y[1] - Y[0]) * (X[2] - X[0])
+        if abs(area) < 1e-9:
+            continue
+        gx, gy = np.meshgrid(
+            np.arange(int(X.min()), int(np.ceil(X.max())) + 1) + 0.5,
+            np.arange(int(Y.min()), int(np.ceil(Y.max())) + 1) + 0.5,
+        )
+        w0 = ((X[1] - gx) * (Y[2] - gy) - (Y[1] - gy) * (X[2] - gx)) / area
+        w1 = ((X[2] - gx) * (Y[0] - gy) - (Y[2] - gy) * (X[0] - gx)) / area
+        w2 = 1 - w0 - w1
+        z = w0 * Z[0] + w1 * Z[1] + w2 * Z[2]
+        ix, iy = gx.astype(int), gy.astype(int)
+        ok = (w0 >= 0) & (w1 >= 0) & (w2 >= 0) & (ix < W) & (iy < H)
+        ok &= z > depth[iy.clip(0, H - 1), ix.clip(0, W - 1)]
+        ix, iy = ix[ok], iy[ok]
+        depth[iy, ix] = z[ok]
+        uv[iy, ix, 0] = (w0 * U[n, 0, 0] + w1 * U[n, 1, 0] + w2 * U[n, 2, 0])[ok]
+        uv[iy, ix, 1] = (w0 * U[n, 0, 1] + w1 * U[n, 1, 1] + w2 * U[n, 2, 1])[ok]
+    return depth, uv
+
+
+def test_zbuffer_matches_one_triangle_at_a_time():
+    rng = np.random.default_rng(21)
+    for case in range(25):
+        n = int(rng.choice([0, 1, 5, 200, 1500]))
+        centre = rng.uniform(-0.8, 0.8, (n, 1, 3))
+        P = centre + rng.normal(0, 1, (n, 3, 3)) * rng.choice([0.002, 0.02, 0.2], (n, 1, 1))
+        if n > 4:
+            P[: n // 4] = P[n // 4 : 2 * (n // 4)]
+            P[2 * (n // 4) : 3 * (n // 4), :, 2] = 0.1
+            P[-2, :, 2] = np.nan
+            P[-1, 2] = P[-1, 0]
+        U = rng.uniform(0, 1, (n, 3, 2))
+        if case == 4:
+            dm.ZBUFFER_CHUNK, chunk = 30, dm.ZBUFFER_CHUNK
+        x0 = P[..., 0].min() if n else 0.0
+        y0 = P[..., 1].min() if n else 0.0
+        W = int((P[..., 0].max() - x0) / dm.VISIBLE_STEP) + 2 if n else 1
+        H = int((P[..., 1].max() - y0) / dm.VISIBLE_STEP) + 2 if n else 1
+        with np.errstate(invalid="ignore"):
+            got = dm._zbuffer(P, U, x0, y0, W, H)
+            want = _zbuffer_reference(P, U, x0, y0, W, H)
+        if case == 4:
+            dm.ZBUFFER_CHUNK = chunk
+        for g, w in zip(got, want, strict=True):
+            assert np.array_equal(g, w) and np.array_equal(np.signbit(g), np.signbit(w)), case
+
+
+# --- _closing and _intersect equivalence -------------------------------------------------
+
+
+def _closing_reference(pos, values, radius):
+    """The original closing: every ray's distance to every other ray, a chunk at a time."""
+    out = values
+    for reduce, fill in ((np.max, -np.inf), (np.min, np.inf)):
+        res = np.empty_like(out)
+        for c0 in range(0, len(pos), lenses.RAY_CHUNK):
+            near = np.linalg.norm(pos[c0 : c0 + lenses.RAY_CHUNK, None] - pos[None], axis=2) < radius
+            res[c0 : c0 + lenses.RAY_CHUNK] = reduce(np.where(near, out[None], fill), axis=1)
+        out = res
+    return out
+
+
+def _lens_points(rng, n):
+    u, v = rng.uniform(-0.15, 0.15, n), rng.uniform(-0.05, 0.05, n)
+    centre = rng.uniform(-1.0, 1.0, 3)
+    pos = np.stack([u, v, 0.2 * u * u + 0.1 * v * v], 1) + centre
+    return pos[rng.permutation(n)]
+
+
+def test_closing_matches_the_distance_matrix():
+    rng = np.random.default_rng(7)
+    for case in range(30):
+        n = int(rng.choice([0, 1, 2, 5, 255, 256, 257, 900])) if case else 3000
+        pos = _lens_points(rng, n)
+        if case % 5 == 1 and n:
+            pos = np.round(pos / 0.004) * 0.004
+        if case % 7 == 3 and n > 2:
+            pos[rng.integers(0, n, 2)] = np.nan
+            pos[rng.integers(0, n)] = (np.inf, 0.0, 0.0)
+        if case % 9 == 4:
+            pos = np.concatenate([pos, pos[: n // 3]])
+        m = len(pos)
+        values = np.where(rng.random(m) < 0.8, rng.uniform(0.0, 0.4, m), 0.0)
+        radius = float(rng.choice([lenses.GLOW_BULB, 0.004, 0.05]))
+        with np.errstate(invalid="ignore"):
+            got, want = lenses._closing(pos, values, radius), _closing_reference(pos, values, radius)
+        assert got.dtype == want.dtype and got.shape == want.shape
+        assert np.array_equal(got, want, equal_nan=True), (case, n, radius)
+        assert np.array_equal(np.signbit(got), np.signbit(want))
+
+
+def _intersect_reference(origins, dirs, tris):
+    """The original Moller-Trumbore over every ray and triangle."""
+    v0, e1, e2 = tris
+    dx, dy, dz = (dirs[:, c : c + 1] for c in range(3))
+    ax, ay, az = (e1[None, :, c] for c in range(3))
+    bx, by, bz = (e2[None, :, c] for c in range(3))
+    px, py, pz = dy * bz - dz * by, dz * bx - dx * bz, dx * by - dy * bx
+    det = ax * px + ay * py + az * pz
+    ok = np.abs(det) > 1e-12
+    inv = 1.0 / np.where(ok, det, 1.0)
+    sx, sy, sz = (origins[:, c : c + 1] - v0[None, :, c] for c in range(3))
+    u = (sx * px + sy * py + sz * pz) * inv
+    qx, qy, qz = sy * az - sz * ay, sz * ax - sx * az, sx * ay - sy * ax
+    v = (dx * qx + dy * qy + dz * qz) * inv
+    t = (bx * qx + by * qy + bz * qz) * inv
+    hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0) & (t <= lenses.RAY_DEPTH)
+    return np.where(hit, t, np.inf), u, v
+
+
+def test_intersect_matches_at_every_hit():
+    rng = np.random.default_rng(3)
+    hits = 0
+    for case in range(60):
+        n, m = int(rng.integers(0, 300)), int(rng.integers(0, 400))
+        origins = _lens_points(rng, n) if n else np.zeros((0, 3))
+        normal = rng.normal(size=(n, 3))
+        dirs = -normal / np.linalg.norm(normal, axis=1, keepdims=True) if n else np.zeros((0, 3))
+        if case % 4 == 0 and n:
+            dirs = np.tile([0.0, 0.0, 1.0], (n, 1))
+        centre = origins.mean(0) if n else np.zeros(3)
+        reach = 0.3
+        if case % 6 == 5 and n:
+            origins = origins + rng.uniform(-1.5, 1.5, (n, 3))
+            reach = 1.8
+        a = centre + rng.uniform(-reach, reach, (m, 3))
+        b, c = a + rng.normal(0, 0.05, (m, 3)), a + rng.normal(0, 0.05, (m, 3))
+        if case % 3 == 1 and m:
+            a, b, c = (np.round(x / 0.01) * 0.01 for x in (a, b, c))
+            b[: m // 5] = a[: m // 5]
+        if case % 5 == 2 and m and n:
+            b[: m // 4, 2] = a[: m // 4, 2] = c[: m // 4, 2] = origins[0, 2]
+        tris = (a, b - a, c - a)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            t, u, v = lenses._intersect(origins, dirs, tris)
+            rt, ru, rv = _intersect_reference(origins, dirs, tris)
+        assert np.array_equal(t, rt), case
+        hit = np.isfinite(rt)
+        assert np.array_equal(u[hit], ru[hit]) and np.array_equal(v[hit], rv[hit]), case
+        hits += int(hit.sum())
+    assert hits > 1000, hits

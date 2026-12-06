@@ -18,7 +18,6 @@ plugin/dsfcars.asi (src/dsfforza/build/install.py).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -26,6 +25,7 @@ import zipfile
 from pathlib import Path
 
 from dsfforza import REPO
+from dsfforza.build import _fs
 
 FILES = (
     "install.cmd",
@@ -74,7 +74,7 @@ def select(files: list[str]) -> list[str]:
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest().upper()
+    return _fs.sha256_file(path).upper()
 
 
 def commit(repo: Path = REPO) -> str:

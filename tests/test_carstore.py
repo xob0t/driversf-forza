@@ -178,10 +178,3 @@ def test_handling_tune_isolates_store_entries():
         assert e_t is not None and why_t is None and e_t.work("chnk").read_bytes()[:4] == b"TUNE"
         found, why = store.find(_job(folder / "other", handling_tune="fedcba9876543210fedcba98"))
         assert found is None and why == "not in the store"
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

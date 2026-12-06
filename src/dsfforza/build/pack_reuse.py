@@ -46,7 +46,7 @@ import shutil
 import zlib
 from pathlib import Path
 
-from dsfforza.build import builder_version
+from dsfforza.build import _fs, builder_version
 
 FORMAT = 2  # 2: the builder version instead of a fingerprint (#634)
 FOLDER = "pack"
@@ -57,12 +57,7 @@ MANIFEST = "dngvehicles.json"
 MERGE_PLAN = "dngvehicles.plan.json"  # port_batch.MERGE_PLAN: the merge when the archive isn't written
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        while block := handle.read(1 << 24):
-            digest.update(block)
-    return digest.hexdigest()
+sha256_file = _fs.sha256_file
 
 
 def identity(path: Path) -> list[int]:
@@ -119,11 +114,7 @@ def norm(path) -> str:
     return os.path.normcase(os.path.realpath(os.fspath(path)))
 
 
-def read_json(path: Path) -> dict | None:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+read_json = _fs.read_json
 
 
 def discs_of(isos: list[Path]) -> list[str]:
@@ -160,14 +151,7 @@ def settings_of(args, dsf: Path, root_limit: int, isos: list[Path]) -> dict:
     return out
 
 
-def link_or_copy(src: Path, dst: Path) -> None:
-    """A hard link (the target is never written in place), else a copy."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.unlink(missing_ok=True)
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
+link_or_copy = _fs.link_or_copy
 
 
 def copy_fresh(src: Path, dst: Path) -> None:

@@ -314,7 +314,7 @@ def triangles_alpha_cut(atlas: tuple[int, int, bytearray], uvs) -> list[bool]:
     through triangle_alpha_cut one by one (which raises, as it did)."""
     import numpy as np
 
-    from dsfforza.convert import trim_art
+    from dsfforza.convert import _geom
 
     width, height, rgba = atlas
     uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 3, 2)
@@ -322,7 +322,7 @@ def triangles_alpha_cut(atlas: tuple[int, int, bytearray], uvs) -> list[bool]:
         return [triangle_alpha_cut(atlas, tri) for tri in uvs]
     alpha = np.frombuffer(rgba, dtype=np.uint8)[3::4].reshape(height, width)
     pts = uv * (width, height)
-    ys, xs, offsets = trim_art.triangles_cells((height, width), pts)
+    ys, xs, offsets = _geom.triangles_cells((height, width), pts)
     running = np.zeros(len(ys) + 1, np.int64)
     np.cumsum(alpha[ys, xs] >= 128, out=running[1:])
     passed = running[offsets[1:]] - running[offsets[:-1]]  # texels passing the test, per triangle

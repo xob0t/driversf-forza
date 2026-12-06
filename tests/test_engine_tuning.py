@@ -44,10 +44,3 @@ def test_contained_model():
 def test_no_match():
     assert es.nearest_tuning("FER_Enzo_02", STEMS) is None
     assert es.nearest_tuning("VW_Corrado_95", ["vw_corrado_95"]) is None  # never itself
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

@@ -89,7 +89,7 @@ def test_a_worker_that_dies_is_a_failed_car():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         jobs = [{"media": "DEAD", "spool_id": 7, "port_options": []}]
-        results = port_batch.run_workers(jobs, work, 1, log=lambda text: None)
+        results = port_batch.run_workers(jobs, work, 1, log=lambda _text: None)
         assert results["DEAD"]["ok"] is False
         assert results["DEAD"]["cause"] == "worker crash"
         assert results["DEAD"]["spool_id"] == 7
@@ -146,7 +146,7 @@ def test_merge_leaves_out_cars_with_uid_clashes():
     """A UID clash fails the clashing cars, not the batch: the rest are merged again."""
     calls = []
 
-    def register(dsf, out, results, work, log, root_limit, **_):
+    def register(_dsf, _out, results, _work, *_a, **_k):
         media = [r["media"] for r in results]
         calls.append(media)
         if "B" in media:
@@ -157,7 +157,7 @@ def test_merge_leaves_out_cars_with_uid_clashes():
     port_batch.register_cars = register
     try:
         results = [{"media": m, "spool_id": i} for i, m in enumerate("ABC", 1)]
-        cars, failed = port_batch.merge(Path("vanilla.sp"), Path("out.sp"), results, Path(), log=lambda t: None)
+        cars, failed = port_batch.merge(Path("vanilla.sp"), Path("out.sp"), results, Path(), log=lambda _t: None)
     finally:
         port_batch.register_cars = real
     assert calls == [["A", "B", "C"], ["A", "C"]]
@@ -179,16 +179,36 @@ def test_builders_keep_their_own_material_layouts():
 
 
 def test_write_atomic_leaves_no_temp():
+    import hashlib
+    from unittest import mock
+
+    from dsfforza.build import _fs
+
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "a.bin"
+        root = Path(tmp)
+        path = root / "a.bin"
         path.write_bytes(b"old")
         port_car.write_atomic(path, b"new")
         assert path.read_bytes() == b"new"
-        assert [p.name for p in Path(tmp).iterdir()] == ["a.bin"]
-
-
-if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-            print(f"ok {name}")
+        assert [p.name for p in root.iterdir()] == ["a.bin"]
+        # Default write_atomic propagates PermissionError on locked existing targets; keep_if_locked=True keeps them.
+        with mock.patch.object(Path, "replace", side_effect=PermissionError("locked")):
+            try:
+                _fs.write_atomic(path, b"newer")
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when keep_if_locked=False")
+            _fs.write_atomic(path, b"newer", keep_if_locked=True)
+        assert path.read_bytes() == b"new"
+        text_path = root / "sub" / "t.txt"
+        _fs.write_atomic(text_path, "line1\nline2\n")
+        assert text_path.read_bytes() == b"line1\nline2\n"
+        assert _fs.read_json(root / "missing.json", default={"x": 1}) == {"x": 1}
+        bom_json = root / "bom.json"
+        bom_json.write_bytes(b'\xef\xbb\xbf{"k": 2}')
+        assert _fs.read_json(bom_json) == {"k": 2}
+        assert _fs.sha256_file(path) == hashlib.sha256(b"new").hexdigest()
+        dst = root / "copied" / "a.bin"
+        _fs.link_or_copy(path, dst, min_size=1024)
+        assert dst.read_bytes() == b"new"

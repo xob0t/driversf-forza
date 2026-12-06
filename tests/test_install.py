@@ -248,7 +248,7 @@ def _args(*argv: str, out: Path):
 
 def _run(args, running=False, free=1 << 50, vc=True, loader="winmm.dll"):
     probes = install.Probes(
-        running=lambda game: running, vc_runtime=lambda: vc, free=lambda path: free, loader=lambda game: loader
+        running=lambda _game: running, vc_runtime=lambda: vc, free=lambda _path: free, loader=lambda _game: loader
     )
     return install.Run(args, install_display.PlainReporter(io.StringIO()), probes)
 
@@ -558,11 +558,11 @@ def test_download_checks_the_hash():
     good = hashlib.sha256(data).hexdigest().upper()
     with _tmp() as tmp:
         target = Path(tmp) / "x" / "asset.zip"
-        thirdparty.download("https://example/asset.zip", target, good, opener=lambda url: Response(data))
+        thirdparty.download("https://example/asset.zip", target, good, opener=lambda _url: Response(data))
         assert target.read_bytes() == data
         target.unlink()
         try:
-            thirdparty.download("https://example/asset.zip", target, "0" * 64, opener=lambda url: Response(data))
+            thirdparty.download("https://example/asset.zip", target, "0" * 64, opener=lambda _url: Response(data))
             raise AssertionError("no error")
         except thirdparty.DownloadError as error:
             assert "SHA-256" in str(error)
@@ -606,11 +606,11 @@ def test_fetch_unpacks_a_pinned_zip_once():
     with _tmp() as tmp, mock.patch.dict(thirdparty.TOOLS, {"vgm": tool}):
         root = Path(tmp)
         assert not thirdparty.ready("vgm", root, root)
-        folder = thirdparty.fetch("vgm", root, root, opener=opener, log=lambda t: None)
+        folder = thirdparty.fetch("vgm", root, root, opener=opener, log=lambda _t: None)
         assert (folder / "vgmstream-cli.exe").read_bytes() == b"MZ"
         assert json.loads((folder / "pinned.json").read_text())["version"] == "r1"
         assert thirdparty.ready("vgm", root, root)
-        thirdparty.fetch("vgm", root, root, opener=opener, log=lambda t: None)
+        thirdparty.fetch("vgm", root, root, opener=opener, log=lambda _t: None)
         assert len(calls) == 1
 
 

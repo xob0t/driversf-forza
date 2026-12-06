@@ -63,7 +63,7 @@ def test_every_car_gets_a_badge_and_plate_code_even_without_free_codes():
     with no code left for a blank glyph, the blank is BLANK_CODE (" " draws nothing)."""
     cars, texts = _cars(("ZZZ_A_01", "Zed", "A"), ("YYY_B_01", "Why", "B"))
     for free in ([], [212]):
-        entries, glyphs, notes = g.plan_glyphs(cars, texts, {}, {}, list(free), lambda make: None)
+        entries, glyphs, notes = g.plan_glyphs(cars, texts, {}, {}, list(free), lambda _make: None)
         for e in entries.values():
             assert "Manufacturer" in e and "Model" in e, (free, e)
         assert {notes["blank_badge_code"], notes["blank_plate_code"]} == {g.BLANK_CODE, *free}

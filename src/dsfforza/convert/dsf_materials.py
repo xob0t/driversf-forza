@@ -230,13 +230,13 @@ def fm4_order(colour: np.ndarray, uvs: np.ndarray, dark: np.ndarray) -> np.ndarr
     glow by the texel colour, BrakeColor x L (research/forza-lenses-re.md), so the texel's linear
     red; texels only the no-glow techniques' triangles (`dark`, FM4_NO_GLOW: reflectors, head lamp
     bowls the plan lights with a tail) sample come last."""
-    from dsfforza.convert import lenses
+    from dsfforza.convert import _geom
 
     h, w = colour.shape[:2]
     order = ((colour[..., 0] / 255 + 0.055) / 1.055) ** 2.4
     glowing = np.zeros((h, w), bool)
     sampled = np.zeros((h, w), bool)
-    ix, iy, _, at = lenses._texels_many(uvs * (w, h))
+    ix, iy, _, at = _geom.texels_many(uvs * (w, h))
     owner = np.repeat(np.arange(len(uvs)), np.diff(at))
     ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
     sampled[iy[ok], ix[ok]] = True
@@ -654,7 +654,7 @@ def _blocks(rgba: bytes | bytearray, width: int, height: int):
 
 def _colour_blocks(px) -> np.ndarray:
     """DXT1 colour blocks (px: (blocks, 16, 3) ints): (blocks, 8) uint8, the same bytes as the
-    per-block reference in tests/test_speed_dds.py. The covariance sums are exact (multiples of 1/256), so their order doesn't matter."""
+    per-block reference in tests/test_exterior_textures.py. The covariance sums are exact (multiples of 1/256), so their order doesn't matter."""
     lo, hi = px.min(axis=1), px.max(axis=1)
     axis = (hi - lo).argmax(axis=1)  # the first widest channel, as max(range(3), key=...)
     mean = px.sum(axis=1) / 16
@@ -692,7 +692,7 @@ def _colour_blocks(px) -> np.ndarray:
 
 def _alpha_blocks(alpha) -> np.ndarray:
     """DXT5 alpha blocks (alpha: (blocks, 16) ints): (blocks, 8) uint8, the same bytes as the
-    per-block reference in tests/test_speed_dds.py."""
+    per-block reference in tests/test_exterior_textures.py."""
     a0, a1 = alpha.max(axis=1), alpha.min(axis=1)
     k = np.arange(1, 7)
     pal = np.concatenate((a0[:, None], a1[:, None], ((7 - k) * a0[:, None] + k * a1[:, None]) // 7), axis=1)
@@ -1811,12 +1811,12 @@ class Texturing:
                 )
         if all(k == 1.0 for k in triangles):
             return scales
-        from dsfforza.convert import trim_art
+        from dsfforza.convert import _geom
 
         label = np.full((h, w), -1, dtype=np.int64)
         order = sorted(triangles, key=lambda k: -len(triangles[k]))  # the fewer triangles drawn last, on top
         for n, k in enumerate(order):
-            ys, xs, _ = trim_art.triangles_cells((h, w), np.array(triangles[k], dtype=np.float64).reshape(-1, 3, 2))
+            ys, xs, _ = _geom.triangles_cells((h, w), np.array(triangles[k], dtype=np.float64).reshape(-1, 3, 2))
             label[ys, xs] = n
         covered = label[label >= 0]
         base = int(np.bincount(covered).argmax()) if len(covered) else 0
@@ -2551,12 +2551,12 @@ class Texturing:
             return {}
         uvs, ids, _ = tris
         (rows, cols), _, _, _ = view
-        from dsfforza.convert import lenses
+        from dsfforza.convert import _geom
 
         sw, sh, src = self.atlases.get(fm.LIGHTS)
         colour = np.frombuffer(bytes(src), np.uint8).reshape(sh, sw, 4)
         texel_lamp = np.full((sh, sw), -1)
-        ex, ey, _, at = lenses._texels_many(uvs * (sw, sh))
+        ex, ey, _, at = _geom.texels_many(uvs * (sw, sh))
         for n in range(len(ids)):
             ix, iy = ex[at[n] : at[n + 1]], ey[at[n] : at[n + 1]]
             ok = (ix >= 0) & (ix < sw) & (iy >= 0) & (iy < sh)

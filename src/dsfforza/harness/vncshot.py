@@ -4,8 +4,6 @@ Usage: uv run dsff vncshot host port out.png"""
 import socket
 import struct
 import sys
-import zlib
-from pathlib import Path
 
 
 def recv_exact(s, n):
@@ -19,15 +17,9 @@ def recv_exact(s, n):
 
 
 def write_png(path, w, h, rgb_rows):
-    def chunk(kind, data):
-        c = kind + data
-        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+    from PIL import Image
 
-    raw = b"".join(b"\x00" + row for row in rgb_rows)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-    with Path(path).open("wb") as f:
-        f.write(png)
+    Image.frombytes("RGB", (w, h), b"".join(rgb_rows)).save(path, format="PNG")
 
 
 def main():

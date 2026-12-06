@@ -56,10 +56,3 @@ def test_failure_after_a_built_length_keeps_the_order():
     calls, built = _tried([100, 200], set(), {100: es.MAX_SECONDS[1]})
     assert built == [(100, 1.1)] + [(200, s) for s in es.MAX_SECONDS]
     assert calls == [(100, 1.1), (100, 0.8)] + built[1:]
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

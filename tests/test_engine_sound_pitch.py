@@ -104,10 +104,3 @@ def test_shared_grid_puts_leftover_points_below_the_loop():
 def test_shared_grid_refuses_too_few_points():
     layer = {0: ((-math.inf, math.inf), 3)}  # knots 950, 6000 and the 12000 end need 4 with 0
     assert es.shared_grid(layer, (950.0, 6000.0)) is None
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

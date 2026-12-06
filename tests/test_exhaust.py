@@ -258,10 +258,3 @@ def test_copied_markers_pop_the_hinge_once():
     out = exhaust.insert_marker(data, 2)
     assert fields(out) == tree(out) and fields(out)[2:4] == [(0, 0, 0), (0, 1, 1)]
     assert exhaust.remove_marker(out, 3) == data
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

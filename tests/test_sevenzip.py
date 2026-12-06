@@ -188,7 +188,10 @@ def test_dsff_install_hands_install_ps1_a_folder():
         (hook_dir / "plugins").mkdir(parents=True)
         (hook_dir / "plugins" / "DriverNGHook.asi").write_bytes(b"MZ")
         probes = install.Probes(
-            running=lambda game: False, vc_runtime=lambda: True, free=lambda path: 1 << 50, loader=lambda game: "x.dll"
+            running=lambda _game: False,
+            vc_runtime=lambda: True,
+            free=lambda _path: 1 << 50,
+            loader=lambda _game: "x.dll",
         )
 
         def hook_files(given: Path):

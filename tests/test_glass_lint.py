@@ -43,10 +43,3 @@ def test_uv_signature_ignores_order():
     b = [([(0.2, 0.2), (0.7, 0.8), (0.1, 0.1)], None, None), ([(0.5, 0.6), (0.1, 0.2), (0.3, 0.4)], None, None)]
     assert glass._uv_signature(a) == glass._uv_signature(b)
     assert glass._uv_signature(a) != glass._uv_signature(a[:1])
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

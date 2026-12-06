@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dsfforza import REPO
+from dsfforza.build import _fs
 
 TOOLS_DL = REPO / "out" / "tools-dl"
 
@@ -94,11 +95,7 @@ def open_url(url: str):
 
 
 def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        while block := handle.read(1 << 20):
-            digest.update(block)
-    return digest.hexdigest().upper()
+    return _fs.sha256_file(path).upper()
 
 
 def archive_path(tool: Tool, root: Path = TOOLS_DL) -> Path:

@@ -206,7 +206,7 @@ class _Section:
     def __init__(self, name, vertices, subsections):
         self.name, self.vertices, self.subsections = name, vertices, subsections
 
-    def vertices_for(self, sub):
+    def vertices_for(self, _sub):
         return self.vertices
 
 
@@ -229,7 +229,7 @@ class TexturingGloss(unittest.TestCase):
         }
 
         class FakeAtlases:
-            def __init__(self, car_dir=None, lod0=False):
+            def __init__(self, *_a, **_k):
                 self.car_dir = None
 
             def get(self, family):
@@ -237,8 +237,8 @@ class TexturingGloss(unittest.TestCase):
 
         self.patches = [
             mock.patch.object(fm, "AtlasCache", FakeAtlases),
-            mock.patch.object(dm.Texturing, "wheel_texture", lambda self: True),
-            mock.patch.object(fm, "shader_settings", lambda car_dir: {}),
+            mock.patch.object(dm.Texturing, "wheel_texture", lambda _self: True),
+            mock.patch.object(fm, "shader_settings", lambda _car_dir: {}),
         ]
         for p in self.patches:
             p.start()
@@ -305,7 +305,7 @@ class TrimArtGloss(unittest.TestCase):
         class FakeAtlases:
             car_dir = None
 
-            def get(self, family):
+            def get(self, _family):
                 return atlas
 
         verts = []
@@ -366,10 +366,10 @@ class CockpitGloss(unittest.TestCase):
             def material(self, section, sub):
                 return "gloss0" if sub is misc else (fm.TRIM if section is shell else dm.CHASSIS)
 
-            def triangle_uvs(self, section, sub, k, raw_uvs):
+            def triangle_uvs(self, _section, _sub, _k, raw_uvs):
                 return raw_uvs, None
 
-            def solid_uv(self, key):
+            def solid_uv(self, _key):
                 return (0.25, 0.25)
 
         mats = cockpit.InteriorMaterials(b"I" * 8, None, b"T" * 8, {}, {}, None, 0)
@@ -395,7 +395,7 @@ class CockpitGloss(unittest.TestCase):
         atlases = {fm.NODAMAGE: (size, size, nodamage), fm.LIGHTS: (size, size, bytearray(size * size * 4))}
 
         class FakeAtlases:
-            def __init__(self, car_dir=None, lod0=False):
+            def __init__(self, *_a, **_k):
                 pass
 
             def get(self, family):
@@ -410,13 +410,13 @@ class CockpitGloss(unittest.TestCase):
         inside = _Sub("misc", [(0, 1, 2)], lod=0)
         hood, cabin = _Section("hooda", corners, [outside]), _Section("dash", corners, [inside])
 
-        def classifier(name):
+        def classifier(_name):
             return fm.TEXTURED, fm.NODAMAGE
 
-        def on_hood(section, sub):
+        def on_hood(section, _sub):
             return section is hood
 
-        with mock.patch.object(fm, "AtlasCache", FakeAtlases), mock.patch.object(fm, "shader_settings", lambda d: {}):
+        with mock.patch.object(fm, "AtlasCache", FakeAtlases), mock.patch.object(fm, "shader_settings", lambda _d: {}):
             t = dm.Texturing(Path(), size=(64, 64), classifier=classifier, gloss_filter=on_hood)
             t.plan([hood, cabin], {0})
             self.assertTrue(t.material(hood, outside).startswith(dm.GLOSS_PREFIX))

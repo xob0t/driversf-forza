@@ -149,10 +149,3 @@ def test_split_leaves_split_hosts_alone():
     upvh_before, modl_before = _payload(full, "UPVH"), _payload(full, "MODL")
     assert forza2dsf.split_rear_wheel(None, full, exterior, b"\x01\x02\x03\x04") is None
     assert _payload(full, "UPVH") == upvh_before and _payload(full, "MODL") == modl_before
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)
