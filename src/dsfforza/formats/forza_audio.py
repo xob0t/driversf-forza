@@ -334,6 +334,76 @@ def engine_banks(files: list[AudioFile]) -> list[AudioFile]:
 
 # --------------------------------------------------------------------------- tuning
 
+# FH1 default.xex 0x82bbea64: ET <HarmonicTunings><EmissionGroup0..3> group indices.
+EMISSION_GROUP_INDEX = {"EngineIntake": 0, "EngineAmbient": 1, "Exhaust": 2, "ExhaustL": 2, "ExhaustR": 3}
+
+
+@dataclass(frozen=True)
+class VolumeCurve:
+    """Forza ThreePointCurve + PhysicsCoeff gain curve (FH1 default.xex 0x82bad588).
+
+    Evaluates x = c_rpm * rpm_norm + c_thr * throttle + c_pos_tq * pos_tq - c_neg_tq * neg_tq,
+    piecewise-linear over (x0, y0) -> (x1, y1) -> (x2, y2), clamped at ends.
+    Default is the identity gain 1.0.
+    """
+
+    c_rpm: float = 0.0
+    c_thr: float = 0.0
+    c_pos_tq: float = 0.0
+    c_neg_tq: float = 0.0
+    x0: float = 0.0
+    y0: float = 1.0
+    x1: float = 0.5
+    y1: float = 1.0
+    x2: float = 1.0
+    y2: float = 1.0
+
+    def eval(self, rpm_norm: float, throttle: float, pos_tq: float = 0.0, neg_tq: float = 0.0) -> float:
+        return eval_volume_curve(self, rpm_norm, throttle, pos_tq, neg_tq)
+
+
+IDENTITY_VOLUME_CURVE = VolumeCurve()
+
+
+def eval_volume_curve(
+    curve: VolumeCurve, rpm_norm: float, throttle: float, pos_tq: float = 0.0, neg_tq: float = 0.0
+) -> float:
+    """Evaluate a Forza ThreePointCurve + PhysicsCoeff gain (FH1 default.xex 0x82bad588)."""
+    x = curve.c_rpm * rpm_norm + curve.c_thr * throttle + curve.c_pos_tq * pos_tq - curve.c_neg_tq * neg_tq
+    if x <= curve.x0:
+        return curve.y0
+    if x >= curve.x2:
+        return curve.y2
+    if x <= curve.x1:
+        if curve.x1 == curve.x0:
+            return curve.y1
+        return curve.y0 + (curve.y1 - curve.y0) * (x - curve.x0) / (curve.x1 - curve.x0)
+    if curve.x2 == curve.x1:
+        return curve.y2
+    return curve.y1 + (curve.y2 - curve.y1) * (x - curve.x1) / (curve.x2 - curve.x1)
+
+
+def parse_volume_curve(node: ET.Element | None) -> VolumeCurve | None:
+    """Parse a <PhysicsCoeff> + <ThreePointCurve> pair under `node`, or None if absent."""
+    if node is None:
+        return None
+    pc = node.find("PhysicsCoeff")
+    tpc = node.find("ThreePointCurve")
+    if pc is None or tpc is None:
+        return None
+    return VolumeCurve(
+        c_rpm=float(pc.get("RPM", 0.0)),
+        c_thr=float(pc.get("Throttle", 0.0)),
+        c_pos_tq=float(pc.get("PosTorque", 0.0)),
+        c_neg_tq=float(pc.get("NegTorque", 0.0)),
+        x0=float(tpc.get("x0", 0.0)),
+        y0=float(tpc.get("y0", 1.0)),
+        x1=float(tpc.get("x1", 0.5)),
+        y1=float(tpc.get("y1", 1.0)),
+        x2=float(tpc.get("x2", 1.0)),
+        y2=float(tpc.get("y2", 1.0)),
+    )
+
 
 @dataclass
 class Loop:
@@ -351,6 +421,7 @@ class Harmonic:
     bank: str
     loops: list[Loop]
     root: ET.Element
+    dsp_volume: VolumeCurve | None = None
 
 
 @dataclass
@@ -361,6 +432,8 @@ class EngineTuning:
     volumes: dict[str, str]
     upgrades: dict[str, dict[str, str]]  # emission -> {L0: ht file, ...}
     xml: bytes
+    global_volume: VolumeCurve = field(default_factory=VolumeCurve)
+    harmonic_volume: dict[int, VolumeCurve] = field(default_factory=dict)  # group 0..3 -> curve
 
 
 class Tuning:
@@ -413,6 +486,14 @@ class Tuning:
                 upgrades[tag] = dict(node.attrib)
         settings = root.find("EngineSettings")
         volumes = root.find("VolumeAdjustments")
+        global_volume = parse_volume_curve(root.find("GlobalCarVolume")) or IDENTITY_VOLUME_CURVE
+        harmonic_volume: dict[int, VolumeCurve] = {}
+        htun = root.find("HarmonicTunings")
+        if htun is not None:
+            for gidx in range(4):
+                curve = parse_volume_curve(htun.find(f"EmissionGroup{gidx}/Volume/Gain"))
+                if curve is not None:
+                    harmonic_volume[gidx] = curve
         return EngineTuning(
             car,
             filename,
@@ -420,6 +501,8 @@ class Tuning:
             dict(volumes.attrib) if volumes is not None else {},
             upgrades,
             raw,
+            global_volume,
+            harmonic_volume,
         )
 
     def harmonic(self, name: str) -> tuple[Harmonic, bytes]:
@@ -443,7 +526,8 @@ class Tuning:
                         float(a.get("volume", 1)),
                     )
                 )
-        return Harmonic(filename, root.get("name", ""), loops, root), raw
+        dsp_volume = parse_volume_curve(root.find("DSP/Volume/Gain"))
+        return Harmonic(filename, root.get("name", ""), loops, root, dsp_volume), raw
 
 
 # --------------------------------------------------------------------------- decoding

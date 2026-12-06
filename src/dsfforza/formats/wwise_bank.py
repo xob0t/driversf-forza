@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import math
 import struct
 import sys
 import wave
@@ -175,6 +176,42 @@ STEPS = [
 INDEX_ADJ = [-1, -1, -1, -1, 2, 4, 6, 8]
 BLOCK = 0x24  # bytes per channel per block
 BLOCK_SAMPLES = 64
+DB963_MAX = 96.3  # AkCurveScaling_dB_96_3 ceiling/floor (Driver.exe 0x00c85800)
+
+
+def db963_to_db(y: float) -> float:
+    """Convert a Wwise v48 AkCurveScaling_dB_96_3 (scaling=2) curve y value to dB.
+
+    Confirmed-static from Driver.exe 0x00c85800 (table init 0x00c67700, called from
+    CAkConversionTable::Convert 0x00c65970): stored y in [-96.3, +96.3] maps to
+    0 for y == 0, +-96.3 at/beyond +-96.3, 20*log10((96.3 + y) / 96.3) for y < 0,
+    and -20*log10((96.3 - y) / 96.3) for y > 0.
+    """
+    if y == 0.0:
+        return 0.0
+    if y <= -DB963_MAX:
+        return -DB963_MAX
+    if y >= DB963_MAX:
+        return DB963_MAX
+    if y < 0.0:
+        return max(-DB963_MAX, 20.0 * math.log10((DB963_MAX + y) / DB963_MAX))
+    return min(DB963_MAX, -20.0 * math.log10((DB963_MAX - y) / DB963_MAX))
+
+
+def db_to_db963(db: float) -> float:
+    """Inverse of db963_to_db: convert dB to AkCurveScaling_dB_96_3 (scaling=2) curve y.
+
+    Confirmed-static from Driver.exe 0x00c85800:
+    y = sign(dB) * 96.3 * (1 - 10^(-|dB| / 20)), clamped to [-96.3, +96.3].
+    """
+    if db == 0.0:
+        return 0.0
+    if db <= -DB963_MAX:
+        return -DB963_MAX
+    if db >= DB963_MAX:
+        return DB963_MAX
+    mag = DB963_MAX * (1.0 - 10.0 ** (-abs(db) / 20.0))
+    return -mag if db < 0.0 else mag
 
 
 def name(x: int) -> str:
@@ -578,6 +615,7 @@ def _node_base(r: Reader, feedback: bool) -> dict:
     bus = r.take("I")
     parent = r.ref()
     r.take("BBBb")
+    volume_at = r.p
     init = r.take("12f")
     r.take("I")
     pos = _positioning(r)
@@ -591,6 +629,7 @@ def _node_base(r: Reader, feedback: bool) -> dict:
         "fx": nfx,
         "bus": bus,
         "parent": parent,
+        "volume_at": volume_at,
         "volume": init[0],
         "pitch": init[6],
         "lpf": init[9],
@@ -862,6 +901,14 @@ class Bank:
         for k, (x, y, interp) in enumerate(points):
             struct.pack_into("<ffI", body, at + 12 * k, x, y, interp)
         obj.body = bytes(body)
+
+    def set_volume(self, obj: HircObject, volume_db: float) -> None:
+        """Overwrite a node's initial volume (init[0], float32 dB) in place."""
+        at = obj.info["volume_at"]
+        body = bytearray(obj.body)
+        struct.pack_into("<f", body, at, volume_db)
+        obj.body = bytes(body)
+        obj.info["volume"] = struct.unpack_from("<f", obj.body, at)[0]
 
     def validate(self) -> list[str]:
         """Consistency checks a rebuilt bank must pass; returns problems."""
