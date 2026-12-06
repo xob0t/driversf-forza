@@ -7,7 +7,7 @@ Nothing of these is in the repo or the release zip.
 
 - vgmstream (decodes Forza's XMA engine sound; src/dsfforza/formats/forza_audio.py looks
   for out/tools-dl/vgmstream/vgmstream-cli.exe): unpacked there.
-- DriverNGHook 0.7.2-fix1 (runs the Lua that registers the cars) and the Ultimate ASI Loader
+- DriverNGHook 0.7.2-fix2 (runs the Lua that registers the cars) and the Ultimate ASI Loader
   (loads DriverNGHook and dsfcars.asi): `install_ops.py` copies them into the game folder.
   DriverNGHook's .7z is unpacked here (src/dsfforza/formats/sevenzip.py) using Python's
   lzma module rather than Windows tar.exe (some builds lack liblzma).
@@ -62,10 +62,10 @@ TOOLS = {
     ),
     "dnghook": Tool(
         "DriverNGHook",
-        "0.7.2-fix1",
-        "https://github.com/xob0t/DriverNGToolkit/releases/download/0.7.2-fix1/DNGHook_0.7.2-fix1.7z",
-        "79DA804B9D0AA490A9A009DC757D6C6A7548DF6EB726B7AAB37E63AD6B04E62F",
-        "dnghook-0.7.2-fix1",
+        "0.7.2-fix2",
+        "https://github.com/xob0t/DriverNGToolkit/releases/download/0.7.2-fix2/DNGHook_0.7.2-fix2.7z",
+        "F4133D3766146B3365DFAFA23A4E179583C44E0FC5410DA4888CEEC156E50A04",
+        "dnghook-0.7.2-fix2",
         unpack="plugins/DriverNGHook.asi",
     ),
     "asi-loader": Tool(

@@ -55,8 +55,9 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 - [DriverNGToolkit](https://github.com/xob0t/DriverNGToolkit)
   (SoapyMan, ReHamster; fork carrying fixes until upstream resolves
   [ReHamster/DriverNGToolkit#2](https://github.com/ReHamster/DriverNGToolkit/issues/2),
-  [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3) and
-  [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4)):
+  [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3),
+  [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4) and
+  [#5](https://github.com/ReHamster/DriverNGToolkit/issues/5)):
   DriverNGHook, which runs the registration Lua.
 - [Driver-SF-Traffic-Extension](https://github.com/F3nd3rB3nd3r/Driver-SF-Traffic-Extension)
   (F3nd3rB3nd3r): research into vehicle-provider maps, the model-audio registry
