@@ -729,7 +729,7 @@ def forza_info(
     model = norm("".join(parts[1:-1]) if len(parts) > 2 else (parts[1] if len(parts) > 1 else ""))
     make = MAKE_NAMES.get(make_code, make_code.lower())
     if row is None:
-        b = _forza_body(None, model, None, make_code=make_code)
+        b = _forza_body(None, model, make_code=make_code)
         return ForzaInfo(
             media,
             game or "?",
@@ -771,7 +771,7 @@ def forza_info(
             length = body["PristineBoundingBoxMaxZ"] - body["PristineBoundingBoxMinZ"]
             height = body["PristineBoundingBoxMaxY"] - body["PristineBoundingBoxMinY"]
     fb = row.get("FamilyBodyID")
-    b = _forza_body(fb, model, engine, make_code=make_code, year=year, mass=mass, length=length, height=height)
+    b = _forza_body(fb, model, make_code=make_code, mass=mass, length=length)
     if b in ("bus", "truck") and engine.aspiration == "turbo":  # Forza has no fuel field; trucks and buses are diesel
         engine.aspiration = "diesel"
     doors = None
@@ -796,12 +796,9 @@ DEFAULT_DOORS = {"sedan": 4, "suv": 4, "wagon": 4, "coupe": 2, "convertible": 2,
 def _forza_body(
     family,
     model: str,
-    engine: Engine | None,
     make_code: str = "",
-    year=None,
     mass: float | None = None,
     length: float | None = None,
-    height: float | None = None,
 ) -> str:
     """Body class from the media name, gamedb FamilyBodyID and the body's size (Data_Car
     CurbWeight, Data_CarBody pristine bounding box)."""

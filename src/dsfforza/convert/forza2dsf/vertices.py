@@ -116,20 +116,13 @@ def vertex_sky(vertex, pool, normal_dsf) -> float:
 # img/fix3-m5-cockpit.png), then sat in the black block (no glass in states
 # 0-2, stretched shard streaks in 3), then in a 10 x 10 texel smear patch
 # (uniform in states 0-2, gone in 3: no cracks ever showed from the cockpit).
-# With glass_rect=INTERIOR_GLASS_RECT add_geometry now rebuilds each window in
-# the vanilla layout (glass.InteriorGlass). Exterior and full-entry glass no
-# longer squash Forza's UVs into GLASS_RECT: with glass_rect=GLASS_RECT
+# With glass_rect=INTERIOR_GLASS_RECT add_geometry rebuilds each window in
+# the vanilla layout (glass.InteriorGlass). With glass_rect=GLASS_RECT
 # add_geometry maps each window by its shape onto its panel slot (windscreen,
 # rear window, side glass; src/dsfforza/convert/glass.py), so the cracks and the shattered
 # hole of each damage state line up with the window.
 GLASS_RECT = (0.14, 0.98, 0.004, 0.12)  # exterior/full: selects the slot mapping
 INTERIOR_GLASS_RECT = (0.0664, 0.0859, 0.0371, 0.0469)  # interior: selects glass.InteriorGlass (vanilla layout)
-
-
-def glass_uv(uv, rect: tuple[float, float, float, float] = GLASS_RECT) -> tuple[float, float]:
-    u = min(1.0, max(0.0, uv[0]))
-    v = min(1.0, max(0.0, uv[1]))
-    return rect[0] + (rect[1] - rect[0]) * u, rect[2] + (rect[3] - rect[2]) * v
 
 
 def host_glass_links(stream, vehc: Entry, glass: tuple = (GLASS,)) -> dict[str, bytes]:

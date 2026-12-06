@@ -11,7 +11,7 @@ opens and saves the program, which persists Ghidra version upgrades. While Ghidr
 runs, this PowerShell process drops to Idle priority and is pinned to the
 processors in -Affinity; Java and the decompiler inherit both at creation.
 The shell's original settings are restored afterwards. Output goes to
-out/ghidra/<script>.log.
+out/ghidra/<LogName>.log (defaulting to the script stem, or `save`).
 
 .EXAMPLE
 .\tools\ghidra\run-headless.ps1 FindVehicleLookup.java out\ghidra\vehicle-lookup
@@ -20,6 +20,7 @@ out/ghidra/<script>.log.
 param(
     [Parameter(Position = 0)] [string]$Script,
     [Parameter(ValueFromRemainingArguments)] [string[]]$ScriptArgs = @(),
+    [string]$LogName,
     [switch]$Save,
     [string]$GhidraRoot = $env:GHIDRA_INSTALL_DIR,
     [string]$JavaHome = $env:JAVA_HOME,
@@ -45,8 +46,8 @@ $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
 
 $logDir = Join-Path $repo 'out\ghidra'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$logName = if ($Script) { [IO.Path]::GetFileNameWithoutExtension($Script) } else { 'save' }
-$log = Join-Path $logDir "$logName.log"
+if (-not $LogName) { $LogName = if ($Script) { [IO.Path]::GetFileNameWithoutExtension($Script) } else { 'save' } }
+$log = Join-Path $logDir "$LogName.log"
 
 $ghidraArgs = @($ProjectRoot, $ProjectName, '-process', 'Driver.exe', '-noanalysis', '-scriptPath', $PSScriptRoot)
 if (-not $Save) { $ghidraArgs += '-readOnly' }
@@ -73,5 +74,5 @@ finally {
     $self.PriorityClass = $savedPriority
     $self.ProcessorAffinity = $savedAffinity
 }
-Write-Host ("{0} finished in {1:N0}s with exit code {2}; log: {3}" -f $logName, ((Get-Date) - $started).TotalSeconds, $exit, $log)
+Write-Host ("{0} finished in {1:N0}s with exit code {2}; log: {3}" -f $LogName, ((Get-Date) - $started).TotalSeconds, $exit, $log)
 exit $exit

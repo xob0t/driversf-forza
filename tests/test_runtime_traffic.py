@@ -285,7 +285,6 @@ class RuntimeTrafficTest(unittest.TestCase):
         handlers = (
             ("apply_set", {}),
             ("reset_set", {}),
-            ("shuffle", {}),
             ("ambient_off", {}),
             ("traffic_cars", {"on": False}),
             ("apply_iv", {}),

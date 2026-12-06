@@ -126,11 +126,6 @@ class Reader:
         self.p += 1
         return v
 
-    def u16(self):
-        v = struct.unpack_from(">H", self.d, self.p)[0]
-        self.p += 2
-        return v
-
     def u32(self):
         v = struct.unpack_from(">I", self.d, self.p)[0]
         self.p += 4

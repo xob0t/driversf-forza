@@ -20,10 +20,9 @@ This module:
   DSF atlas (`Texturing`), with solid cells for colour swatches and for the
   plain paint texel;
 - encodes it as DXT5 with mips (`encode_dxt5`, `dds_file`);
-- installs it: by default it replaces the host TEXC's DDS and keeps every
-  UID, so the host materials of all three entries pick it up
-  (`install_full`, `install_exterior`); `mode="clone"` adds a new TEXC and
-  clones the two materials instead;
+- installs it: replaces the host TEXC's DDS and keeps every UID, so the
+  host materials of all three entries pick it up (`install_full`,
+  `install_exterior`);
 - renders a textured preview of a VEHC entry (`preview`).
 
     uv run dsff dsf_materials atlas out/fh1/NIS_370Z_10 --png out/atlas.png
@@ -1392,7 +1391,6 @@ class Texturing:
     car_dir: Path
     size: tuple[int, int] = DEFAULT_SIZE
     mips: int = DEFAULT_MIPS
-    swatch_trims: bool = False  # give swatch trims (black, frame...) their Forza colour
     plain: tuple[int, int, int, int] = DEFAULT_PLAIN
     weights: dict[str, float] = field(default_factory=lambda: {fm.NODAMAGE: 1.0, fm.LIGHTS: 1.0, fm.INTERIOR: 1.0})
     # Cockpit carbins (src/dsfforza/convert/cockpit/): the _LOD0 atlases, fm.classify_cockpit,
@@ -2186,7 +2184,7 @@ class Texturing:
     def _uses_atlas(self, m: fm.SubMaterial) -> bool:
         if m.family is None or m.family not in self.families:
             return False
-        return m.role == fm.TEXTURED or (self.swatch_trims and m.role == fm.TRIM and m.kind == "swatch")
+        return m.role == fm.TEXTURED
 
     def _pack(self) -> None:
         width, height = self.size
@@ -2904,7 +2902,7 @@ def add_gloss(stream, drsp: Entry, lights: Entry, gloss: list, prefix: bytes, te
     return out
 
 
-def texture_entry(stream, texc: Entry, dds: bytes, new_uid: bytes | None = None) -> Entry:
+def texture_entry(texc: Entry, dds: bytes, new_uid: bytes | None = None) -> Entry:
     """Copy of a TEXC holding `dds` (and `new_uid`, if given)."""
     e = copy.deepcopy(texc)
     child(e, "DXTC").payload = dds
@@ -2950,26 +2948,21 @@ def install_full(
     stream,
     drsp: Entry,
     dds: bytes,
-    mode: str = "replace",
-    uid_seed: bytes = b"\x00\x12\xfe\xed",
     gloss: list | None = None,
     gloss_prefix: bytes = b"\x00\x00\x5a\x3c",
     blur: tuple[Entry, bytes] | None = None,
 ) -> Installed:
     """Install the atlas in a full (kind 0) entry's DRSP, in place.
 
-    replace: the host TEXC that the Chassis/Lights materials sample gets the
-             new DDS; every UID stays (exterior/interior references and the
-             paint overlay keep working). The entry's size grows by the
-             difference in DDS size only.
-    clone:   a new TEXC (new UID) and copies of the Chassis and Lights
-             materials (new UIDs) pointing at it are added; the host's stay.
+    The host TEXC that the Chassis/Lights materials sample gets the new DDS;
+    every UID stays (exterior/interior references and the paint overlay keep
+    working). The entry's size grows by the difference in DDS size only.
     gloss:   GlossMaterials (Texturing.gloss_materials): copies of the Lights
              material, UIDs from `gloss_prefix` (add_gloss), kinds "gloss<n>".
     blur:    (shared SpokeDisc MACO, UID): its copy sampling the atlas, kind
              WHEEL_BLUR_MAT (blur_disc_material).
     """
-    installed = _install_full(stream, drsp, dds, mode, uid_seed, gloss, gloss_prefix)
+    installed = _install_full(stream, drsp, dds, gloss, gloss_prefix)
     return _with_blur(stream, drsp, installed, blur)
 
 
@@ -2981,7 +2974,7 @@ def _with_blur(stream, drsp: Entry, installed: Installed, blur: tuple[Entry, byt
     return installed
 
 
-def _install_full(stream, drsp, dds, mode, uid_seed, gloss, gloss_prefix) -> Installed:
+def _install_full(stream, drsp, dds, gloss, gloss_prefix) -> Installed:
     found = host_materials(stream, drsp)
     if set(found) != {CHASSIS, LIGHTS_MAT}:
         raise ValueError(f"host entry needs a Chassis and a Lights material, found {sorted(found)}")
@@ -2989,79 +2982,48 @@ def _install_full(stream, drsp, dds, mode, uid_seed, gloss, gloss_prefix) -> Ins
     host_tex = next(iter(found[CHASSIS][1]["textures"]))
     if host_tex not in texcs:
         raise ValueError(f"chassis texture {host_tex.hex()} not in this entry")
-    if mode == "replace":
-        child(texcs[host_tex], "DXTC").payload = dds
-        installed = Installed(
-            {k: v[1]["uid"] for k, v in found.items()}, host_tex, {v[1]["uid"]: STRIDES[k] for k, v in found.items()}
-        )
-        return _with_gloss(installed, add_gloss(stream, drsp, found[LIGHTS_MAT][0], gloss or [], gloss_prefix))
-    if mode != "clone":
-        raise ValueError(mode)
-    new_tex = uid_seed + b"\x00\x00\x00\x01"
-    new_mats = {CHASSIS: uid_seed + b"\x00\x00\x00\x02", LIGHTS_MAT: uid_seed + b"\x00\x00\x00\x03"}
-    kids = list(drsp.children)
-    last_tex = max(i for i, e in enumerate(kids) if e.tag == "TEXC")
-    kids.insert(last_tex + 1, texture_entry(stream, texcs[host_tex], dds, new_tex))
-    last_mat = max(i for i, e in enumerate(kids) if e.tag == "MACO")
-    for n, kind in enumerate((CHASSIS, LIGHTS_MAT)):
-        kids.insert(last_mat + 1 + n, retarget_material(stream, found[kind][0], {host_tex: new_tex}, new_mats[kind]))
-    drsp.children = kids
-    installed = Installed(new_mats, new_tex, {new_mats[k]: STRIDES[k] for k in new_mats})
-    textures = {host_tex: new_tex}
-    return _with_gloss(installed, add_gloss(stream, drsp, found[LIGHTS_MAT][0], gloss or [], gloss_prefix, textures))
+    child(texcs[host_tex], "DXTC").payload = dds
+    installed = Installed(
+        {k: v[1]["uid"] for k, v in found.items()}, host_tex, {v[1]["uid"]: STRIDES[k] for k, v in found.items()}
+    )
+    return _with_gloss(installed, add_gloss(stream, drsp, found[LIGHTS_MAT][0], gloss or [], gloss_prefix))
 
 
 def install_exterior(
     stream,
     drsp: Entry,
     full: Installed,
-    mode: str = "replace",
-    uid_seed: bytes = b"\x00\x12\xfe\xee",
     fallback: list[Entry] | None = None,
     gloss: list | None = None,
     gloss_prefix: bytes = b"\x00\x00\x5a\xc3",
     blur: tuple[Entry, bytes] | None = None,
 ) -> Installed:
     """Use the clean exterior (kind 2) entry's own Chassis/Lights materials;
-    they sample the full entry's TEXC by UID. In clone mode, copies pointing
-    at the new texture are added.
+    they sample the full entry's TEXC by UID.
 
     Most vanilla vehicles define one or both of their exterior's _LOD1
     materials in the interior or the full entry instead (the Desanne and 370Z
     keep both in the exterior); the `fallback` DRSPs (interior, full) are
     searched for the missing *_LOD1 ones, which the exterior then uses by
     UID, as vanilla exteriors do. blur: as for install_full (the _LOD1 SpokeDisc)."""
-    installed = _install_exterior(stream, drsp, full, mode, uid_seed, fallback, gloss, gloss_prefix)
+    installed = _install_exterior(stream, drsp, full, fallback, gloss, gloss_prefix)
     return _with_blur(stream, drsp, installed, blur)
 
 
-def _install_exterior(stream, drsp, full, mode, uid_seed, fallback, gloss, gloss_prefix) -> Installed:
+def _install_exterior(stream, drsp, full, fallback, gloss, gloss_prefix) -> Installed:
     found = host_materials(stream, drsp)
     for other in fallback or []:
         for kind, value in host_materials(stream, other, lod1=True).items():
             found.setdefault(kind, value)
     if set(found) != {CHASSIS, LIGHTS_MAT}:
         raise ValueError(f"exterior entry needs a Chassis and a Lights material, found {sorted(found)}")
-    lights_tex = next(iter(found[LIGHTS_MAT][1]["textures"]), None)
-    remap = {lights_tex: full.texture} if lights_tex is not None and mode != "replace" else {}
-    gloss_uids = add_gloss(stream, drsp, found[LIGHTS_MAT][0], gloss or [], gloss_prefix, remap)
-    if mode == "replace":
-        installed = Installed(
-            {k: v[1]["uid"] for k, v in found.items()},
-            full.texture,
-            {v[1]["uid"]: STRIDES[k] for k, v in found.items()},
-        )
-        return _with_gloss(installed, gloss_uids)
-    new_mats = {CHASSIS: uid_seed + b"\x00\x00\x00\x02", LIGHTS_MAT: uid_seed + b"\x00\x00\x00\x03"}
-    kids = list(drsp.children)
-    last_mat = max(i for i, e in enumerate(kids) if e.tag == "MACO")
-    for n, kind in enumerate((CHASSIS, LIGHTS_MAT)):
-        old_tex = next(iter(found[kind][1]["textures"]))
-        kids.insert(
-            last_mat + 1 + n, retarget_material(stream, found[kind][0], {old_tex: full.texture}, new_mats[kind])
-        )
-    drsp.children = kids
-    return _with_gloss(Installed(new_mats, full.texture, {new_mats[k]: STRIDES[k] for k in new_mats}), gloss_uids)
+    gloss_uids = add_gloss(stream, drsp, found[LIGHTS_MAT][0], gloss or [], gloss_prefix)
+    installed = Installed(
+        {k: v[1]["uid"] for k, v in found.items()},
+        full.texture,
+        {v[1]["uid"]: STRIDES[k] for k, v in found.items()},
+    )
+    return _with_gloss(installed, gloss_uids)
 
 
 def host_texture(stream, drsp: Entry) -> bytes | None:
@@ -3134,10 +3096,8 @@ def prepare(
     car_dir: Path,
     sections,
     lods,
-    mode: str = "replace",
     size: tuple[int, int] | None = None,
     mips: int | None = None,
-    swatch_trims: bool = False,
     log=print,
     interior_vehc: Entry | None = None,
     wheels=None,
@@ -3149,7 +3109,7 @@ def prepare(
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
     and keep the entries' TEXC/MACO (forza2dsf.rebuild_drsp with
     keep_host_materials=True). Atlas size and mip count default to the host
-    chassis texture's, so replace mode leaves the entry size unchanged.
+    chassis texture's, leaving the entry size unchanged.
     wheels: (wheel sections, LODs), see Texturing.plan. blur_materials: the shared
     SpokeDisc MACOs (shared_macos(SPOKE_DISC_MATERIALS)); with them the wheel's blur disc
     samples Forza's spinning-wheel picture (Texturing.plan(wheel_blur=True)). rotor_fits:
@@ -3165,9 +3125,7 @@ def prepare(
     # The atlas's background and plain cell: the Desanne's neutral texel (paint
     # itself samples the shared paint texture, PAINT_TEXEL_UV).
     plain = DEFAULT_PLAIN
-    t = Texturing(
-        Path(car_dir), size=size, mips=mips, swatch_trims=swatch_trims, plain=plain, rotor_fits=dict(rotor_fits or {})
-    )
+    t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
     blur_materials = blur_materials or {}
     t.plan(sections, set(lods), wheels=wheels, wheel_blur=all(u in blur_materials for u in SPOKE_DISC_MATERIALS))
     if t.lens_report:
@@ -3193,7 +3151,6 @@ def prepare(
         stream,
         full_drsp,
         dds,
-        mode,
         gloss=t.gloss_materials,
         gloss_prefix=seed[:3] + bytes([seed[3] ^ 0x3C]),
         blur=blur(0, 0x5B),
@@ -3215,16 +3172,12 @@ def prepare(
             stream,
             child(child(exterior_vehc, "MDXN"), "DRSP"),
             full,
-            mode,
             fallback=fallback,
             gloss=t.gloss_materials,
             gloss_prefix=seed[:3] + bytes([seed[3] ^ 0xC3]),
             blur=blur(1, 0xB5),
         )
-    log(
-        f"{t.summary()}; {mode}: texture {full.texture.hex()}, DDS {len(dds):#x} bytes "
-        f"(host {len(host) if host else 0:#x})"
-    )
+    log(f"{t.summary()}; texture {full.texture.hex()}, DDS {len(dds):#x} bytes (host {len(host) if host else 0:#x})")
     return Binding(t, full), (Binding(t, ext) if ext else None)
 
 
@@ -3363,7 +3316,6 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--lods", default="1,2,3,4,5")
     a.add_argument("--size", default="512x512")
     a.add_argument("--mips", type=int, default=DEFAULT_MIPS)
-    a.add_argument("--swatch-trims", action="store_true")
     a.add_argument("--png", type=Path, help="RGB preview")
     a.add_argument("--dds", type=Path)
     p = sub.add_parser("preview", help="render a VEHC entry with its textures")
@@ -3380,7 +3332,7 @@ def main(argv: list[str] | None = None) -> None:
 
         sections = carbin.parse((args.car / (args.carbin or f"{args.car.name}.carbin")).read_bytes())
         w, h = (int(x) for x in args.size.split("x"))
-        t = Texturing(args.car, size=(w, h), mips=args.mips, swatch_trims=args.swatch_trims)
+        t = Texturing(args.car, size=(w, h), mips=args.mips)
         t.plan(sections, {int(x) for x in args.lods.split(",")})
         print(t.summary())
         rgba = t.render()

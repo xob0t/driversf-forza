@@ -179,7 +179,7 @@ def size(cpus: int | None = None, ram: int | None = None, *, gentle_on: bool | N
     from dsfforza.build import gentle, port_batch
 
     n = port_batch.default_jobs(cpus, ram) if _ram_off() else max(1, cpus or os.cpu_count() or 2)
-    on = gentle.anywhere() if gentle_on is None else gentle_on
+    on = gentle.enabled() if gentle_on is None else gentle_on
     return min(n, gentle.CORES) if on else n
 
 

@@ -119,7 +119,7 @@ class Stand:
             target.unlink(missing_ok=True)
             target.write_bytes(png)
             if hit is None and cache is not None:
-                cache.put(car, extra, dds, png, source)
+                cache.put(car, extra, dds, source)
             pictures.append(dds)
         (out_dir / "gui.sp").write_bytes(b"".join(pictures))
         (out_dir / "hud.lua").write_text(f"return {len(pictures)}\n")

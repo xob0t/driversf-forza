@@ -3,7 +3,7 @@
 On while the file out/gentle exists, here or in the main checkout (or DSFFORZA_GENTLE=1): the calling process and
 every process it starts run at Idle priority, and port_batch runs at most CORES
 workers (jobs). The machine-wide job pool (jobpool.py) hands out at most CORES slots
-while out/gentle exists here or in the main checkout (anywhere()). No CPU affinity: Windows spreads the Idle processes over whatever
+while out/gentle exists here or in the main checkout (enabled()). No CPU affinity: Windows spreads the Idle processes over whatever
 cores are free, and Idle threads only get CPU time no thread of a higher priority
 wants.
 
@@ -55,12 +55,6 @@ def main_checkout(repo=REPO):
     except OSError:
         pass
     return Path(repo)
-
-
-def anywhere() -> bool:
-    """enabled() (which includes the main checkout's out/gentle): the machine-wide job pool
-    (src/dsfforza/build/jobpool.py) is capped for every worktree's builds then."""
-    return enabled()
 
 
 def apply() -> bool:

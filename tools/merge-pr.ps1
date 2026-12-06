@@ -26,8 +26,7 @@ Squash-merges a pull request and cleans up after it, safely.
 param(
     [Parameter(Mandatory, Position = 0)] [int]$Number,
     [switch]$NoPull,          # don't fast-forward the main checkout's master
-    [switch]$RemoveWorktree,  # unlink and remove the PR's worktree if it is clean
-    [switch]$KeepWorktree     # the default now; kept so old calls still work
+    [switch]$RemoveWorktree   # unlink and remove the PR's worktree if it is clean
 )
 $ErrorActionPreference = 'Stop'
 

@@ -414,11 +414,10 @@ class GuiSmokeTest(unittest.TestCase):
             app.busy = True
             before = json.dumps(app.tc.t, sort_keys=True)
             with mock.patch.object(car_manager_gui.messagebox, "showinfo") as shown:
-                app.shuffle()
                 app.apply_set()
                 app.apply_iv()
                 app.choose_forza_pool()
-            self.assertEqual(shown.call_count, 4)
+            self.assertEqual(shown.call_count, 3)
             self.assertEqual(json.dumps(app.tc.t, sort_keys=True), before)
         finally:
             root.destroy()

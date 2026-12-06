@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-Runs tools/wsb/guest/run-test.ps1 once per archive in the persistent sandbox,
-one after another, and prints each run's outcome and probe lines.
+Runs tools/wsb/guest/run-test.ps1 once per archive in a headless test VM (the
+default, or -Vm) or on the host (-OnHost), one after another, and prints each
+run's outcome and probe lines.
 
 .DESCRIPTION
 -OnHost runs the game on this PC instead (when nobody is using it: the game window
@@ -12,7 +13,7 @@ muted (tools\wsb\host-session.ps1); both are restored afterwards, while out\wsb-
 holds the runs, and, if the series is killed, by a watcher process once its game has
 closed (failing that, by the next series of any kind).
 
--Vm runs the game in a headless VMware test VM (tools\wsb\vm.ps1; built by
+-Vm (the default when -OnHost is not given) runs the game in a headless VMware test VM (tools\wsb\vm.ps1; built by
 vm-build.ps1): nothing shows on the host desktop and the host profile and speakers
 are left alone. The series takes a free VM of the pool (vm-common.ps1: $env:DSF_VMS,
 else C:\VMs\dsfforza-test and dsfforza-test2 if they exist; a running one first), or
@@ -22,7 +23,7 @@ run takes the host game folder's current dsf_enhanced.asi and .ini (copied into 
 folder's host-game\), not the guest's C:\Game copies, unless -Override names them;
 result.json "dsfEnhanced" has their hashes. Each VM has its own
 mutexes (Local\dsfforza-vm-run-<id>; VM 1 also the old Local\dsfforza-vm-run), so VM
-series don't wait for sandbox or host series, nor for a series on another VM. The VM
+series don't wait for host series, nor for a series on another VM. The VM
 is started (no window) if it isn't running, the host's Driver profile is copied into
 it as a -Resolution window, and each run lands in runs\vm<id>-<stamp> with
 runs\latest.txt pointing at it. At the end the VM is left running for the next series;
@@ -81,7 +82,6 @@ param(
                                   # world to go after a quit to the main menu and loads Story again (run-test.ps1)
     [int]$TapMs,                  # how long a tap holds its key (run-test.ps1; default 120 ms)
     [string]$QuitKeys,            # with Reload: keys from driving to the main menu, tapped (again) while the world is up
-    [double]$TrafficRadius = 0,   # traffic road radius in metres, patched in memory once the world is up (350 vanilla)
     [int]$StallSeconds = 120,     # Story stage: a load whose Driver.exe private bytes make no new high this long is hung
     [int]$StorySeconds = 900,     # Story stage: the cap for a slow but progressing load
     [int]$CpuGate = 70,           # before each game launch, wait until the host's competing CPU (processes above below-normal
@@ -100,7 +100,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $outputHost = Join-Path $env:LOCALAPPDATA 'Temp\dsfforza-wsb'
-$sandbox = Join-Path $PSScriptRoot 'sandbox.ps1'
 $vmScript = Join-Path $PSScriptRoot 'vm.ps1'
 $hostSession = Join-Path $PSScriptRoot 'host-session.ps1'
 $runTest = Join-Path $PSScriptRoot 'guest\run-test.ps1'
@@ -108,10 +107,10 @@ $runTest = Join-Path $PSScriptRoot 'guest\run-test.ps1'
 $hostState = Join-Path $outputHost 'host-session'
 $pauseFlag = Join-Path $repo 'out\wsb-pause'
 if ($OnHost -and $Vm) { throw '-OnHost and -Vm exclude each other' }
+if (-not $OnHost) { $Vm = $true }
 if ($Labels -and $Labels.Count -ne $Archives.Count) { throw "-Labels has $($Labels.Count) names for $($Archives.Count) archives" }
 if ($Overlay -and $Overlay.Count -ne 1 -and $Overlay.Count -ne $Archives.Count) { throw "-Overlay has $($Overlay.Count) folders for $($Archives.Count) archives" }
 foreach ($folder in @($Overlay | Where-Object { $_ })) { if (-not (Test-Path -LiteralPath $folder -PathType Container)) { throw "-Overlay: no folder $folder" } }
-if (@($Overlay | Where-Object { $_ }).Count -and -not $OnHost -and -not $Vm) { throw '-Overlay needs -Vm (or -OnHost)' }
 
 # run-test.ps1 options with the same name here are passed on as given, so a new option needs
 # only its two param lines. Archive, Asi, Override and LuaFiles become guest paths (Get-GuestArgs), Overlay a copy per run;
@@ -176,8 +175,8 @@ if ($Vm) {
     "VM $($vmTarget.Id): $($vmTarget.Name)"
 }
 elseif (-not (Enter-RunMutex ([TimeSpan]::Zero))) {
-    'waiting for another sandbox series to finish...'
-    if (-not (Enter-RunMutex ([TimeSpan]::FromHours(3)))) { throw 'timed out waiting for the sandbox' }
+    'waiting for another host series to finish...'
+    if (-not (Enter-RunMutex ([TimeSpan]::FromHours(3)))) { throw 'timed out waiting for another host series' }
 }
 
 # -OnHost: the user's Driver profile and speakers (tools\wsb\host-session.ps1). Enter starts a
@@ -208,7 +207,7 @@ function Wait-HostPause {
 function Restore-DeadHostSession {
     # A killed -OnHost series leaves the profile windowed and the speakers muted until its
     # watcher restores them; after a reboot that never happens, so any series tries too,
-    # when no host series runs (the sandbox mutex is the host series' mutex).
+    # when no host series runs.
     if (-not (Test-Path (Join-Path $hostState 'complete')) -and -not (Test-Path (Join-Path $hostState 'muted.txt'))) { return }
     $hostMutex = $runMutex; $taken = $false
     if ($Vm) {
@@ -221,12 +220,7 @@ function Restore-DeadHostSession {
     finally { if ($taken) { $hostMutex.ReleaseMutex() } }
 }
 
-function Confirm-Sandbox {
-    # Start (or replace) the sandbox when none is running or its guest doesn't answer.
-    if ("$(& $sandbox Status)" -notmatch 'guest answers: True') { & $sandbox Start | Out-Null }
-}
-
-# Repo-relative path -> the path the test script sees (C:\Repo in the sandbox).
+# Repo-relative path -> the path the test script sees (C:\Repo in the VM).
 $repoSeen = if ($OnHost) { $repo } else { 'C:\Repo' }
 function Get-SeenPath([string]$path) {
     $full = (Resolve-Path (Join-Path $repo $path.Trim())).Path
@@ -458,8 +452,7 @@ function Test-LoadFailure($r) {
 try {
     if (-not $OnHost) { Restore-DeadHostSession }
     if ($OnHost) { Wait-HostPause; Enter-HostSession }
-    elseif ($Vm) { $ramGate = Wait-RamGate; if ($ramGate) { "  $ramGate" }; Confirm-Vm }
-    else { Confirm-Sandbox }
+    else { $ramGate = Wait-RamGate; if ($ramGate) { "  $ramGate" }; Confirm-Vm }
     # Each archive once; a run that fails while the world loads is retried once,
     # right after, from a new game start.
     $queue = [System.Collections.Generic.List[object]]::new()
@@ -467,7 +460,7 @@ try {
     for ($qi = 0; $qi -lt $queue.Count; $qi++) {
         $archive = $queue[$qi].Archive
         if ($OnHost) { Wait-HostPause }
-        $gate = if ($OnHost -or $Vm) { Wait-CpuGate }
+        $gate = Wait-CpuGate
         if ($gate) { "  $gate" }
         $guestValues = Get-GuestArgs $archive $queue[$qi].Index
         $overlayDir = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$queue[$qi].Index] }
@@ -481,7 +474,7 @@ try {
                 '-GameDir', $GamePath, '-RepoDir', $repo, '-OutputDir', $outputHost, '-RunPath', $HostRunPath)
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runTest @hostArgs *>> (Join-Path $runDir 'host.log')
         }
-        elseif ($Vm) {
+        else {
             # Same script in the VM's desktop session, waited for; the guest writes straight into
             # this run folder through C:\Output (a shared folder). Repo files are copied into the
             # run folder rather than linked across the shared folder.
@@ -528,18 +521,6 @@ try {
                 }
             }
         }
-        else {
-            # run-test.ps1 -Detach returns at once; the run folder is read back from runs\latest.txt.
-            $guestArgs = @(ConvertTo-ArgList $guestValues -CommandLine) + '-Detach'
-            try { & $sandbox Exec -Script C:\Repo\tools\wsb\guest\run-test.ps1 -Arguments $guestArgs | Out-Null }
-            catch {
-                # The sandbox died since the last run: bring up a new one and retry once.
-                "  sandbox exec failed ($($_.Exception.Message)); restarting the sandbox"
-                Confirm-Sandbox
-                & $sandbox Exec -Script C:\Repo\tools\wsb\guest\run-test.ps1 -Arguments $guestArgs | Out-Null
-            }
-            $runDir = (Get-Content (Join-Path $outputHost 'runs\latest.txt')).Trim() -replace '^C:\\Output', $outputHost
-        }
         $result = Join-Path $runDir 'result.json'
         $deadline = (Get-Date).AddSeconds($resultSeconds)
         while (-not (Test-Path $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
@@ -572,7 +553,7 @@ try {
                 $(if ($mem) { "; peaks: GPU $($mem.maxGpuSharedMB) MB, Driver.exe private $($mem.driverPeakPrivateMB) MB, guest used $($mem.peakUsedMB) MB (min available $($mem.minAvailableMB) MB)" } else { '' })
         }
         Show-GpuMemory $r
-        if ((Test-LoadFailure $r) -and -not $queue[$qi].Retry -and ($OnHost -or $Vm)) {
+        if ((Test-LoadFailure $r) -and -not $queue[$qi].Retry) {
             "  the world didn't load; retrying once"
             $queue.Insert($qi + 1, [pscustomobject]@{ Archive = $archive; Index = $queue[$qi].Index; Retry = $true })
         }

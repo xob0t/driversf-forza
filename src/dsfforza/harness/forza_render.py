@@ -228,9 +228,6 @@ class _Materials:
         self.materials: list[cr.Material] = []
         self.index: dict = {}
 
-    def _own(self, technique: str) -> dict:
-        return self.settings.get(technique.lower(), {})
-
     def get(self, section, sub, wheel: bool = False) -> tuple[int | None, str, str | None]:
         """(material index or None to leave out, role, family) of a subsection."""
         from dsfforza.convert import forza_materials as fm
