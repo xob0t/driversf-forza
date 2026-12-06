@@ -26,6 +26,7 @@
 // neither), each hand that holds the wheel is moved onto the rim, and its arm follows
 // through a two-bone IK (shoulder fixed, elbow in the arm's own bend plane, bone lengths
 // kept). Everything is done on the skin transforms before the game reads them.
+#include "game_addrs.h"
 #include "patch.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -532,12 +533,11 @@ static void body_probe(uint8_t* slot, uint8_t* body, const Rig* rig, const Xf* s
 // The queue carries every character FUN_00568590 draws, pedestrians too (their +0x360 is
 // no vehicle). Occupants come from the character manager's pool ([[0x00FE7228]+0x2A8]
 // + 0x8B540, FUN_0055A250 -> FUN_0055B2D0): 0x90 items of 0x39C bytes from +8.
-static const uint32_t kEngine = 0x00FE7228;
 static const uint32_t kOccupantPool = 0x8B540, kOccupantSize = 0x39C, kOccupants = 0x90;
 
 static bool is_occupant(const uint8_t* body)
 {
-    const uint8_t* engine = *(const uint8_t* const*)kEngine;
+    const uint8_t* engine = *(const uint8_t* const*)dsf_addr::kEngine;
     if (!body || !engine) return false;
     const uint8_t* mgr = *(const uint8_t* const*)(engine + 0x2A8);
     if (!mgr) return false;
@@ -719,27 +719,27 @@ void mod_hands_init()
         return;
     }
     g_tls = TlsAlloc();
-    bool same = g_tls != TLS_OUT_OF_INDEXES && check_bytes(kBodyTaskCall, kBodyTaskCallBytes, 5) &&
-                check_bytes(kBodySkinCalls[0], kBodySkinCallBytes[0], 5) &&
-                check_bytes(kBodySkinCalls[1], kBodySkinCallBytes[1], 5);
-    if (!same) {
+    // The skin builds first: without the task hook they find no slot and do nothing.
+    Hook body_hooks[3] = {
+        {kBodySkinCalls[0], (void*)body_skin_hook, 5, {}, true},
+        {kBodySkinCalls[1], (void*)body_skin_hook, 5, {}, true},
+        {kBodyTaskCall, (void*)body_task_hook, 5, {}, true},
+    };
+    memcpy(body_hooks[0].old, kBodySkinCallBytes[0], 5);
+    memcpy(body_hooks[1].old, kBodySkinCallBytes[1], 5);
+    memcpy(body_hooks[2].old, kBodyTaskCallBytes, 5);
+    if (g_tls == TLS_OUT_OF_INDEXES || !hooks_match("hands: occupant hooks", body_hooks, 3)) {
         dsf_log("hands: the occupant's pose task differs; chase-view hands left alone");
         return;
     }
-    // The skin builds first: without the task hook they find no slot and do nothing.
-    bool ok = patch_call(kBodySkinCalls[0], (void*)body_skin_hook, kBodySkinCallBytes[0]) &&
-              patch_call(kBodySkinCalls[1], (void*)body_skin_hook, kBodySkinCallBytes[1]) &&
-              patch_call(kBodyTaskCall, (void*)body_task_hook, kBodyTaskCallBytes);
-    if (!ok) {
-        patch_bytes(kBodySkinCalls[0], kBodySkinCallBytes[0], 5);
-        patch_bytes(kBodySkinCalls[1], kBodySkinCallBytes[1], 5);
-        patch_bytes(kBodyTaskCall, kBodyTaskCallBytes, 5);
+    if (!apply_hooks("hands: occupant hooks", body_hooks, 3)) {
         dsf_log("hands: the occupant's hooks didn't all apply; undone");
         return;
     }
     dsf_log("hands: occupant hooks at %08X, %08X, %08X", kBodyTaskCall, kBodySkinCalls[0], kBodySkinCalls[1]);
 }
 
+#ifdef DSF_OFFLINE_TEST
 // Offline check (tools/asi/test/offline.cpp, Driver.exe's image mapped, no game
 // state): the quaternion convention against FUN_00BC9E90, and one hanging arm
 // whose fist sits 0.177 m from a column moved onto rims 13% larger and 15% smaller.
@@ -901,3 +901,4 @@ int mod_hands_selftest()
     }
     return fails;
 }
+#endif  // DSF_OFFLINE_TEST

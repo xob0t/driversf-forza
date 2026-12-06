@@ -25,6 +25,7 @@
 
 #include <intrin.h>
 
+#include "game_addrs.h"
 #include "patch.h"
 #include "shared.h"
 
@@ -45,9 +46,9 @@ const int kGroupCars = 20;
 const uint32_t kGarageSize = 0x3728;  // operator new size of the garage object
 
 // Game globals and functions (Driver.exe 1.04).
-char** const kEngine = (char**)0x00FE7228;
+char** const kEngine = (char**)dsf_addr::kEngine;
 typedef char* (__cdecl* GetEngineFn)();
-const GetEngineFn Engine_Get = (GetEngineFn)0x0040A690;
+const GetEngineFn Engine_Get = (GetEngineFn)dsf_addr::kEngineGet;
 typedef int (__cdecl* LuaToIntFn)(void* L, int idx);
 const LuaToIntFn lua_checkint = (LuaToIntFn)0x005F6BE0;
 typedef void (__cdecl* LuaPushIntFn)(void* L, int v);
@@ -748,27 +749,6 @@ __declspec(naked) void s_group_insert()
     }
 }
 
-// Whether n bytes at p can be read without a fault: committed, readable pages. Memory of a
-// world that is gone (its menu, lists and variables after a quit to the main menu) may be
-// decommitted. A __try is no guard in the game: DriverNGHook's vectored handler shows its
-// fatal-error dialog on the first chance of any access violation, before a __try sees it
-// (DriverNGToolkit CrashHandlerReporter.cpp, ExceptionFilterWin32; run vm2-20261107-223453).
-bool readable(const void* p, size_t n)
-{
-    const DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    const char* at = (const char*)p;
-    const char* end = at + n;
-    while (at < end) {
-        MEMORY_BASIC_INFORMATION m;
-        if (!VirtualQuery(at, &m, sizeof m) || m.State != MEM_COMMIT || !(m.Protect & kRead) ||
-            (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-            return false;
-        at = (const char*)m.BaseAddress + m.RegionSize;
-    }
-    return true;
-}
-
 // ---- maker menu lists -----------------------------------------------------------
 // The garage's vfunc 0x124 (FUN_006C6940, called by the vehicles screen at
 // 0x006DD08F) copies every maker group that has a listed car into four MmDk
@@ -807,7 +787,7 @@ void**& list_data(void* l) { return *(void***)((char*)l + 0x10); }
 // its grown array is taken for a new list (four lists a load: the table held four loads).
 bool grown_live(const GrownList& g)
 {
-    return readable((char*)g.list + 0x10, sizeof(void*)) && list_data(g.list) == g.data;
+    return patch_readable((char*)g.list + 0x10, sizeof(void*)) && list_data(g.list) == g.data;
 }
 
 GrownList* grown_slot()
@@ -1204,7 +1184,7 @@ void __cdecl key_hook(int32_t* key, void* ctx)
 // The key still has key_hook as its handler (false once its menu is freed or reused).
 bool key_wrapped(const int32_t* key)
 {
-    return readable(key + 5, sizeof key[5]) && (uint32_t)key[5] == (uint32_t)key_hook;
+    return patch_readable(key + 5, sizeof key[5]) && (uint32_t)key[5] == (uint32_t)key_hook;
 }
 
 // A slot for `key`: its own, else one whose menu is gone, else a new one (nullptr when full).
@@ -1226,7 +1206,7 @@ void keys_wrap(uint8_t* menu)
             int32_t* key = (int32_t*)(menu + 0x2A8 + k * 0x140 + player * 0x28);
             uint32_t cb = (uint32_t)key[5];
             if (cb == (uint32_t)key_hook) continue;
-            if (cb < 0x00401000 || cb >= 0x00DC9000) continue;
+            if (!dsf_addr::in_text(cb)) continue;
             KeyWrap* w = key_slot(key);
             if (!w) {
                 static int noted = 0;
@@ -1363,7 +1343,7 @@ uint8_t* volatile g_debug_menu = nullptr;   // the menu whose variables g_debug_
 
 bool read_int(const int* p, int* out)
 {
-    if (!readable(p, sizeof *p)) return false;
+    if (!patch_readable(p, sizeof *p)) return false;
     *out = *p;
     return true;
 }
@@ -1402,105 +1382,6 @@ void debug_resolve(uint8_t* screen)
         dsf_log("garage: debug var %s at %p", kDebugVars[i], g_debug_ptr[i]);
     }
     g_debug_menu = page;
-}
-
-// ---- patch helpers ------------------------------------------------------------
-struct Edit {
-    uint32_t va;
-    uint8_t n;
-    uint8_t old[8];
-    uint8_t neu[8];
-};
-
-Edit edit_u32(uint32_t va, const uint8_t* prefix, uint8_t plen, uint32_t old_value, uint32_t new_value)
-{
-    Edit e = {};
-    e.va = va;
-    e.n = (uint8_t)(plen + 4);
-    memcpy(e.old, prefix, plen);
-    memcpy(e.neu, prefix, plen);
-    memcpy(e.old + plen, &old_value, 4);
-    memcpy(e.neu + plen, &new_value, 4);
-    return e;
-}
-
-// A patch set is checked as a whole (*_match) before any of it is written;
-// apply_* write it and, should a write still fail, undo what they wrote.
-bool edits_match(const char* what, const Edit* edits, int n)
-{
-    for (int i = 0; i < n; i++) {
-        if (!check_bytes(edits[i].va, edits[i].old, edits[i].n)) {
-            dsf_log("garage: %s not applied (site %08X differs)", what, edits[i].va);
-            return false;
-        }
-    }
-    return true;
-}
-
-void undo_edits(const Edit* edits, int n)
-{
-    for (int i = 0; i < n; i++) patch_bytes(edits[i].va, edits[i].old, edits[i].n);
-}
-
-bool apply_edits(const char* what, const Edit* edits, int n)
-{
-    for (int i = 0; i < n; i++) {
-        if (!patch_bytes(edits[i].va, edits[i].neu, edits[i].n)) {
-            undo_edits(edits, i);
-            dsf_log("garage: %s not applied (writing %08X failed)", what, edits[i].va);
-            return false;
-        }
-    }
-    return true;
-}
-
-struct Hook {
-    uint32_t va;
-    void* target;
-    uint8_t len;
-    uint8_t old[40];
-    bool call;
-};
-
-bool hooks_match(const char* what, const Hook* hooks, int n)
-{
-    for (int i = 0; i < n; i++) {
-        if (!check_bytes(hooks[i].va, hooks[i].old, hooks[i].len)) {
-            dsf_log("garage: %s not applied (site %08X differs)", what, hooks[i].va);
-            return false;
-        }
-    }
-    return true;
-}
-
-void undo_hooks(const Hook* hooks, int n)
-{
-    for (int i = 0; i < n; i++) patch_bytes(hooks[i].va, hooks[i].old, hooks[i].len);
-}
-
-bool apply_hooks(const char* what, const Hook* hooks, int n)
-{
-    for (int i = 0; i < n; i++) {
-        uint8_t buf[40];
-        memset(buf, 0x90, hooks[i].len);
-        buf[0] = hooks[i].call ? 0xE8 : 0xE9;
-        int32_t rel = (int32_t)((uint32_t)hooks[i].target - (hooks[i].va + 5));
-        memcpy(buf + 1, &rel, 4);
-        if (!patch_bytes(hooks[i].va, buf, hooks[i].len)) {
-            undo_hooks(hooks, i);
-            dsf_log("garage: %s not applied (writing %08X failed)", what, hooks[i].va);
-            return false;
-        }
-    }
-    return true;
-}
-
-// Original bytes of a `call rel32` to target at va.
-void call_bytes(uint8_t* out, uint32_t va, uint32_t target)
-{
-    out[0] = 0xE8;
-    int32_t rel = (int32_t)(target - (va + 5));
-    memcpy(out + 1, &rel, 4);
 }
 
 // ---- install ----------------------------------------------------------------
@@ -1561,9 +1442,11 @@ bool install_save()
 
     // Verify everything before changing anything: the hooks only work as a set.
     const int nhooks = sizeof hooks / sizeof hooks[0];
-    if (!hooks_match("save hooks", hooks, nhooks) || !hooks_match("save lifecycle", calls, nsites + 2)) return false;
-    if (!apply_hooks("save lifecycle", calls, nsites + 2)) return false;
-    if (!apply_hooks("save hooks", hooks, nhooks)) {
+    if (!hooks_match("garage: save hooks", hooks, nhooks) ||
+        !hooks_match("garage: save lifecycle", calls, nsites + 2))
+        return false;
+    if (!apply_hooks("garage: save lifecycle", calls, nsites + 2)) return false;
+    if (!apply_hooks("garage: save hooks", hooks, nhooks)) {
         undo_hooks(calls, nsites + 2);
         return false;
     }
@@ -1577,7 +1460,7 @@ bool install_save()
 bool install_query()
 {
     Hook hook = {0x00507D30, (void*)h_flag_test_query, 5, {0x8D, 0x51, 0x38, 0x8B, 0x4C}};
-    if (!hooks_match("query hook", &hook, 1) || !apply_hooks("query hook", &hook, 1)) return false;
+    if (!hooks_match("garage: query hook", &hook, 1) || !apply_hooks("garage: query hook", &hook, 1)) return false;
     dsf_log("garage: 00507D30 answers register.lua's queries (no save hooks)");
     return true;
 }
@@ -1601,9 +1484,9 @@ bool install_list()
         {0x006C5740, (void*)group_add_car, 5, {0x53, 0x8B, 0x5C, 0x24, 0x0C}},
         {0x006C7BB0, (void*)s_group_insert, 9, {0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xE0, 0x10, 0x00, 0x00}},
     };
-    if (!edits_match("garage list", edits, 6) || !hooks_match("garage caps", caps, 2)) return false;
-    if (!apply_hooks("garage caps", caps, 2)) return false;
-    if (!apply_edits("garage list", edits, 6)) {
+    if (!edits_match("garage: list", edits, 6) || !hooks_match("garage: caps", caps, 2)) return false;
+    if (!apply_hooks("garage: caps", caps, 2)) return false;
+    if (!apply_edits("garage: list", edits, 6)) {
         undo_hooks(caps, 2);
         return false;
     }
@@ -1640,7 +1523,8 @@ bool install_window()
     // install_groups has already pointed it at fill_makers when it ran.
     if (bytes_equal(0x00E18B14, "\x40\x69\x6C\x00", 4))
         edits[n++] = edit_u32(0x00E18B14, none, 0, 0x006C6940, (uint32_t)fill_makers);
-    if (!edits_match("big maker groups", edits, n) || !apply_edits("big maker groups", edits, n)) return false;
+    if (!edits_match("garage: big maker groups", edits, n) || !apply_edits("garage: big maker groups", edits, n))
+        return false;
     g_window_on = true;
     dsf_log("garage: maker groups of up to %d cars; one of %d or more is shown %d cards at a time "
             "(vfuncs 12C/130 at E18B1C, car list 7113A0, 7118C3, maker menu card check 7111D1)",
@@ -1710,7 +1594,7 @@ bool install_groups(int groups)
         call_bytes(e.old, va, 0x00ACE110);
         call_bytes(e.neu, va, (uint32_t)(k ? s_menu_set_badge : s_menu_set_string));
     }
-    if (!edits_match("maker groups", edits, n + 5) || !apply_edits("maker groups", edits, n + 5)) {
+    if (!edits_match("garage: maker groups", edits, n + 5) || !apply_edits("garage: maker groups", edits, n + 5)) {
         VirtualFree(g_maker_index, 0, MEM_RELEASE);
         g_maker_index = nullptr;
         return false;
@@ -1777,6 +1661,7 @@ void mod_garage_init()
 
 int garage_card_limit() { return g_window_on ? garage_card_limit_impl() : 20; }
 
+#ifdef DSF_OFFLINE_TEST
 // Offline check (tools/asi/test/offline.cpp): the card browser's key wraps across menus, as
 // each world load makes a new one (issue #574). Returns the number of failed checks.
 int mod_garage_keys_selftest()
@@ -1839,3 +1724,4 @@ int mod_garage_keys_selftest()
     if (fails) printf("garage keys selftest: %d failures\n", fails);
     return fails;
 }
+#endif  // DSF_OFFLINE_TEST

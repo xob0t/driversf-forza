@@ -29,6 +29,7 @@
 //
 // Cars without the new fields (every vanilla car, installs without the wide
 // font) take the vanilla path unchanged.
+#include "game_addrs.h"
 #include "patch.h"
 #include "shared.h"
 
@@ -39,13 +40,11 @@
 #include <string.h>
 
 // ---- game addresses -------------------------------------------------------
-static const uint32_t kLuaState = 0x0122B498;      // lua_State* of the game scripts
 static const uint32_t kGetIntField = 0x005E8210;   // bool cdecl (L, key, int* out, idx): t[key] as int
 static const uint32_t kInfoCtor = 0x006C40C0;      // vehicle info record ctor (thiscall, 18 stack args)
 static const uint32_t kInfoCtorCall = 0x006C6855;  // its only call, in FUN_006C63D0
 static const uint8_t kInfoCtorCallBytes[5] = {0xE8, 0x66, 0xD8, 0xFF, 0xFF};
 
-static const uint32_t kEngine = 0x00FE7228;        // engine singleton; +0x724 = font manager
 static const uint32_t kFontId = 0x6FFB8415;        // vehicles_font: FNTD +0x0C, font object +0x00
 // Slot codes: control characters the narrow text layout draws as glyphs (FUN_00726320 breaks the line at 10..13 and tabs at 9; gui_assets.HUD_SLOT_CODES).
 static const uint8_t kSlotCodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17};
@@ -73,7 +72,7 @@ static uint16_t glyph_field(void* L, const char* key)
 static void __cdecl read_codes(int id)
 {
     if (id < 0 || id >= kMaxId) return;
-    void* L = *(void**)kLuaState;
+    void* L = *(void**)dsf_addr::kLuaState;
     uint16_t badge = 0, plate = 0, emblem = 0;
     if (L) {
         badge = glyph_field(L, "ManufacturerGlyph");
@@ -125,7 +124,7 @@ static Glyph* find_glyph(uint8_t* font, uint16_t code)
 
 static uint8_t* vehicles_font()
 {
-    uint8_t* engine = *(uint8_t**)kEngine;
+    uint8_t* engine = *(uint8_t**)dsf_addr::kEngine;
     if (!engine) return nullptr;
     uint8_t* mgr = *(uint8_t**)(engine + 0x724);
     if (!mgr) return nullptr;
@@ -255,13 +254,13 @@ static bool textlen_init()
 {
     for (int k = 0; k < kSlots; k++) g_slot_mask |= 1u << kSlotCodes[k];
     g_slot_mask &= ~1u;  // never the terminator
-    for (uint32_t va : kTextLenChecks)
-        if (!check_bytes(va, kTextLenBytes, sizeof kTextLenBytes)) return false;
-    if (!patch_jmp(kTextLenChecks[0], (void*)textlen_stub_setup, sizeof kTextLenBytes, kTextLenBytes)) return false;
-    if (!patch_jmp(kTextLenChecks[1], (void*)textlen_stub_key, sizeof kTextLenBytes, kTextLenBytes)) {
-        patch_bytes(kTextLenChecks[0], kTextLenBytes, sizeof kTextLenBytes);
-        return false;
-    }
+    Hook hooks[2] = {
+        {kTextLenChecks[0], (void*)textlen_stub_setup, sizeof kTextLenBytes, {}, false},
+        {kTextLenChecks[1], (void*)textlen_stub_key, sizeof kTextLenBytes, {}, false},
+    };
+    memcpy(hooks[0].old, kTextLenBytes, sizeof kTextLenBytes);
+    memcpy(hooks[1].old, kTextLenBytes, sizeof kTextLenBytes);
+    if (!hooks_match("hud: text length", hooks, 2) || !apply_hooks("hud: text length", hooks, 2)) return false;
     dsf_log("hud: text length checks at %08X and %08X keep one-character slot texts (mask %08X)", kTextLenChecks[0],
             kTextLenChecks[1], g_slot_mask);
     return true;
@@ -549,7 +548,7 @@ static void* spare_entry(void* reg, void* sf_entry)
                          kSpareName, entry, sf_entry);
         return nullptr;
     }
-    uint8_t* engine = *(uint8_t**)kEngine;
+    uint8_t* engine = *(uint8_t**)dsf_addr::kEngine;
     uint32_t info[8] = {};
     g_step = 42;
     if (!engine || !((FindTextureFn)kFindTexture)(*(void**)(engine + 0xC), nullptr, kLogoLo, kLogoHi, info)) {
@@ -759,33 +758,23 @@ static void card_emblem_init()
     }
     g_emblem_debug = cfg_bool("hud", "emblem_debug", false);
     // Every picture-slot site first: without them the spare's UVs could leak into another screen.
-    for (uint32_t va : kSlotSites) {
-        uint8_t expect[5] = {0xE8};
-        int32_t rel = (int32_t)(kSpriteTexture - (va + 5));
-        memcpy(expect + 1, &rel, 4);
-        if (!bytes_equal(va, expect, 5)) {
-            dsf_log("hud: call to FUN_00ADA7F0 at %08X differs; garage card emblem stays vanilla", va);
-            return;
-        }
-    }
-    if (!bytes_equal(kCardSite, kCardSiteBytes, sizeof kCardSiteBytes)) {
-        dsf_log("hud: car list itemState write at %08X differs; garage card emblem stays vanilla", kCardSite);
-        return;
-    }
     const int nslots = (int)(sizeof kSlotSites / sizeof kSlotSites[0]);
-    uint8_t orig[nslots][5];
-    int done = 0;
-    for (; done < nslots; done++) {   // the first two are the challenge browser's
-        uint32_t va = kSlotSites[done];
-        memcpy(orig[done], (const void*)va, 5);
-        if (!patch_call(va, va < 0x00711000 ? (void*)slot_stub_challenges : (void*)slot_stub_cars)) break;
+    Hook hooks[nslots + 1] = {};
+    for (int i = 0; i < nslots; i++) {  // the first two are the challenge browser's
+        uint32_t va = kSlotSites[i];
+        hooks[i].va = va;
+        hooks[i].target = va < 0x00711000 ? (void*)slot_stub_challenges : (void*)slot_stub_cars;
+        hooks[i].len = 5;
+        hooks[i].call = true;
+        call_bytes(hooks[i].old, va, kSpriteTexture);
     }
-    uint8_t code[8] = {0xE8, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    int32_t rel = (int32_t)((uint32_t)(void*)card_stub - (kCardSite + 5));
-    memcpy(code + 1, &rel, 4);
-    if (done < nslots || !patch_bytes(kCardSite, code, sizeof code, kCardSiteBytes)) {
-        for (int i = 0; i < done; i++) patch_bytes(kSlotSites[i], orig[i], 5);
-        dsf_log("hud: writing the card emblem hooks failed (undone); garage card emblem stays vanilla");
+    hooks[nslots].va = kCardSite;
+    hooks[nslots].target = (void*)card_stub;
+    hooks[nslots].len = sizeof kCardSiteBytes;
+    hooks[nslots].call = true;
+    memcpy(hooks[nslots].old, kCardSiteBytes, sizeof kCardSiteBytes);
+    if (!hooks_match("hud: card emblem", hooks, nslots + 1) || !apply_hooks("hud: card emblem", hooks, nslots + 1)) {
+        dsf_log("hud: garage card emblem stays vanilla");
         return;
     }
     g_card_emblem = true;

@@ -28,6 +28,7 @@
 //      fixed limit at all. Frees and reallocs go to whichever heap owns the
 //      pointer (the arena is one address range).
 // Both are logged: the arena size, each new MB Lua passes, arena failures.
+#include "game_addrs.h"
 #include "patch.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -43,7 +44,6 @@ static const uint8_t kNewStatePushBytes[5] = {0x68, 0xB0, 0x4A, 0x5E, 0x00};
 static const uint32_t kArenaSizePush = 0x005E4C05;  // push 0xA00000: heap 3's size, in FUN_005E4BF0
 static const uint8_t kArenaSizePushBytes[5] = {0x68, 0x00, 0x00, 0xA0, 0x00};
 static const uint32_t kHeapManager = 0x012536AC;    // heap manager: heap pointers by index
-static const uint32_t kLuaState = 0x0122B498;       // lua_State* of the game scripts
 static const int kLuaHeap = 3;
 
 static HANDLE g_heap = nullptr;    // overflow heap (null: overflow=0)
@@ -70,7 +70,7 @@ static bool in_arena(const void* p)
 
 static uint32_t lua_total_bytes()
 {
-    uint8_t* L = *(uint8_t**)kLuaState;
+    uint8_t* L = *(uint8_t**)dsf_addr::kLuaState;
     uint8_t* g = L ? *(uint8_t**)(L + 0x10) : nullptr;   // L->l_G
     return g ? *(uint32_t*)(g + 0x44) : 0;               // g->totalbytes
 }
@@ -130,7 +130,7 @@ static void* __cdecl lua_alloc(void* ud, void* ptr, size_t osize, size_t nsize)
 void mod_lua_init()
 {
     uint32_t size;
-    if (*(void**)kLuaState || arena(&size)) {
+    if (*(void**)dsf_addr::kLuaState || arena(&size)) {
         dsf_log("lua: the Lua state or its heap exists already; Lua heap left alone");
         return;
     }

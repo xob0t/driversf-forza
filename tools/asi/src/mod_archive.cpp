@@ -32,12 +32,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "game_addrs.h"
 #include "patch.h"
 #include "shared.h"
 
 bool vehicle_maps_install(bool audio);
 void vehicle_maps_remove();
+#ifdef DSF_OFFLINE_TEST
 int vehicle_maps_selftest();
+#endif
 
 namespace {
 
@@ -257,32 +260,12 @@ void put_entries(Reader* r, const Entry* src, uint32_t count)
     }
 }
 
-// Driver.exe return addresses found on the stack above `from`, for the log.
-void stack_callers(const void* from, char* out, size_t out_size)
-{
-    const uint32_t* sp = (const uint32_t*)from;
-    size_t o = 0;
-    int found = 0;
-    out[0] = 0;
-    for (int i = 0; i < 96 && found < 8; i++) {
-        uint32_t v = sp[i];
-        if (v < 0x00401000 || v >= 0x00DC9000) continue;
-        const uint8_t* ret = (const uint8_t*)v;
-        // A return address follows a call: E8 rel32, or FF /2 (2, 3 or 6 bytes).
-        if (ret[-5] != 0xE8 && ret[-2] != 0xFF && ret[-3] != 0xFF && ret[-6] != 0xFF) continue;
-        int n = _snprintf_s(out + o, out_size - o, _TRUNCATE, "%s%08X", found ? " " : "", v);
-        if (n < 0) break;
-        o += n;
-        found++;
-    }
-}
-
 void log_big(Reader* r, uint32_t count, const char* how, const void* stack)
 {
     static volatile LONG logged = 0;
     if (InterlockedIncrement(&logged) <= 32) {
         char callers[128];
-        stack_callers(stack, callers, sizeof callers);
+        patch_stack_callers(stack, callers, sizeof callers);
         dsf_log("archive: reader %p %s CHNK with %u entries (%u in the side table); callers %s", r, how, count,
                 count - kInline, callers);
     }
@@ -977,20 +960,21 @@ const uint8_t kWrapClearExpect[] = {0xB8, 0x01, 0x01, 0x01, 0x01, 0xC7};        
 
 bool patch_wrap_lists()
 {
-    if (!check_bytes(0x006AE160, kWrapAcquireExpect, 5) || !check_bytes(0x006AE1B0, kWrapReleaseExpect, 6) ||
-        !check_bytes(0x006ADF90, kWrapLookupExpect, 6) || !check_bytes(0x006AE140, kWrapClearExpect, 6)) {
+    Hook hooks[4] = {
+        {0x006AE160, (void*)h_wrap_acquire, 5, {}, false},
+        {0x006AE1B0, (void*)h_wrap_release, 6, {}, false},
+        {0x006ADF90, (void*)h_wrap_lookup, 6, {}, false},
+        {0x006AE140, (void*)h_wrap_clear, 6, {}, false},
+    };
+    memcpy(hooks[0].old, kWrapAcquireExpect, 5);
+    memcpy(hooks[1].old, kWrapReleaseExpect, 6);
+    memcpy(hooks[2].old, kWrapLookupExpect, 6);
+    memcpy(hooks[3].old, kWrapClearExpect, 6);
+    if (!hooks_match("slots: provider 00E18184", hooks, 4)) {
         dsf_log("slots: provider 00E18184's functions are not the vanilla code; vehicle slots stay 35");
         return false;
     }
-    bool ok = patch_jmp(0x006AE160, (void*)h_wrap_acquire, 5, kWrapAcquireExpect) &&
-              patch_jmp(0x006AE1B0, (void*)h_wrap_release, 6, kWrapReleaseExpect) &&
-              patch_jmp(0x006ADF90, (void*)h_wrap_lookup, 6, kWrapLookupExpect) &&
-              patch_jmp(0x006AE140, (void*)h_wrap_clear, 6, kWrapClearExpect);
-    if (!ok) {
-        patch_bytes(0x006AE160, kWrapAcquireExpect, 5);
-        patch_bytes(0x006AE1B0, kWrapReleaseExpect, 6);
-        patch_bytes(0x006ADF90, kWrapLookupExpect, 6);
-        patch_bytes(0x006AE140, kWrapClearExpect, 6);
+    if (!apply_hooks("slots: provider 00E18184", hooks, 4)) {
         dsf_log("slots: patching provider 00E18184's functions failed; undone");
         return false;
     }
@@ -1370,16 +1354,17 @@ const uint8_t kModlFillExpect[] = {0x68, 0x9D, 0x00, 0x00, 0x00};         // 0x0
 
 bool patch_modl_records()
 {
-    if (!check_bytes(0x00493FD0, kModlStackExpect, 6) || !check_bytes(0x00494090, kModlStackExpect, 6) ||
-        !check_bytes(0x0049415F, kModlFillExpect, 5)) {
+    Hook hooks[2] = {
+        {0x00493FD0, (void*)h_modl_acquire, 6, {}, false},
+        {0x00494090, (void*)h_modl_release, 6, {}, false},
+    };
+    memcpy(hooks[0].old, kModlStackExpect, 6);
+    memcpy(hooks[1].old, kModlStackExpect, 6);
+    if (!hooks_match("slots: MODL provider", hooks, 2) || !check_bytes(0x0049415F, kModlFillExpect, 5)) {
         dsf_log("slots: the MODL provider's functions are not the vanilla code; vehicle slots stay 35");
         return false;
     }
-    if (!patch_jmp(0x00493FD0, (void*)h_modl_acquire, 6, kModlStackExpect)) return false;
-    if (!patch_jmp(0x00494090, (void*)h_modl_release, 6, kModlStackExpect)) {
-        patch_bytes(0x00493FD0, kModlStackExpect, 6);
-        return false;
-    }
+    if (!apply_hooks("slots: MODL provider", hooks, 2)) return false;
     dsf_log("slots: MODL provider records (157 inline): 00493FD0, 00494090 go on in the heap when used up");
     return true;
 }
@@ -1432,23 +1417,15 @@ const uint32_t kTraceDwords = 0x100;
 uint32_t g_trace_entry[7];
 uint32_t g_trace_obj[7][kTraceDwords];
 
-bool readable(const void* p, size_t n)
-{
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    return (const uint8_t*)p + n <= (const uint8_t*)mbi.BaseAddress + mbi.RegionSize;
-}
-
 void trace_snapshot(uint32_t* table, bool log, uint32_t slot)
 {
     for (int i = 0; i < 7; i++) {
         uint32_t e = table[0x17 + i];
         static uint32_t obj[kTraceDwords];
         memset(obj, 0, sizeof(obj));
-        if (readable((void*)(uintptr_t)e, sizeof(obj))) memcpy(obj, (void*)(uintptr_t)e, sizeof(obj));
+        if (patch_readable((void*)(uintptr_t)e, sizeof(obj))) memcpy(obj, (void*)(uintptr_t)e, sizeof(obj));
         if (log) {
-            uint32_t vt1 = readable((void*)(uintptr_t)(obj[0] + 4), 4) ? *(uint32_t*)(uintptr_t)(obj[0] + 4) : 0;
+            uint32_t vt1 = patch_readable((void*)(uintptr_t)(obj[0] + 4), 4) ? *(uint32_t*)(uintptr_t)(obj[0] + 4) : 0;
             dsf_log("slots_trace: provider %d at table+%#x: %08X vtable %08X acquire %08X", i, (0x17 + i) * 4, e,
                     obj[0], vt1);
         } else if (e != g_trace_entry[i]) {
@@ -1627,9 +1604,9 @@ void __fastcall h_sslp_load(uint8_t* self, void*, Reader* reader, uint32_t index
 // global at 0x00FE7228, made by 0x0040A690 when still unset.
 uint8_t* engine_ptr()
 {
-    uint8_t** engine = (uint8_t**)0x00FE7228;
+    uint8_t** engine = (uint8_t**)dsf_addr::kEngine;
     typedef uint8_t*(__cdecl * GetEngine)();
-    if (!*engine) *engine = ((GetEngine)0x0040A690)();
+    if (!*engine) *engine = ((GetEngine)dsf_addr::kEngineGet)();
     return *engine;
 }
 
@@ -2277,17 +2254,17 @@ void patch_spool_lists()
     static const uint8_t load_expect[] = {0x8B, 0x44, 0x24, 0x08, 0x56};
     static const uint8_t find_expect[] = {0x8B, 0x91, 0x60, 0x22, 0x00, 0x00};
     static const uint8_t cap_expect[] = {0x81, 0xFA, 0x4C, 0x04, 0x00, 0x00, 0x77, 0x31};
-    if (!bytes_equal(0x0059B6D0, load_expect, sizeof load_expect) ||
-        !bytes_equal(0x0059B5A0, find_expect, sizeof find_expect) ||
-        !bytes_equal(0x0059B6ED, cap_expect, sizeof cap_expect)) {
+    Hook hooks[2] = {
+        {0x0059B5A0, (void*)h_spol_find, sizeof find_expect, {}, false},
+        {0x0059B6D0, (void*)h_spol_load, sizeof load_expect, {}, false},
+    };
+    memcpy(hooks[0].old, find_expect, sizeof find_expect);
+    memcpy(hooks[1].old, load_expect, sizeof load_expect);
+    if (!bytes_equal(0x0059B6ED, cap_expect, sizeof cap_expect) || !hooks_match("archive: spool lists", hooks, 2)) {
         dsf_log("archive: 0059B6D0/0059B5A0 are not the vanilla code; spool lists stay at %u items", kSpolInline);
         return;
     }
-    if (!patch_jmp(0x0059B5A0, (void*)h_spol_find, sizeof find_expect, find_expect)) return;
-    if (!patch_jmp(0x0059B6D0, (void*)h_spol_load, sizeof load_expect, load_expect)) {
-        patch_bytes(0x0059B5A0, find_expect, sizeof find_expect);
-        return;
-    }
+    if (!apply_hooks("archive: spool lists", hooks, 2)) return;
     dsf_log("archive: 0059B6D0/0059B5A0 spool item lists (SSIC SPOL) hold up to %u items (vanilla %u)", g_max_entries,
             kSpolInline);
 }
@@ -2332,21 +2309,19 @@ static const uint8_t kVsctExpect[] = {0x8B, 0x44, 0x24, 0x08, 0x56};
 
 static bool patch_package_sites()
 {
-    if (!check_bytes(0x005A13C4, kOpenExpect, 5) || !check_bytes(0x005A0B50, kSslpExpect, 5) ||
-        !check_bytes(0x0086C630, kVsctExpect, 5)) {
+    Hook hooks[3] = {
+        {0x005A13C4, (void*)h_spool_open, 5, {}, true},
+        {0x005A0B50, (void*)h_sslp_load, 5, {}, false},
+        {0x0086C630, (void*)h_vsct_load, 5, {}, false},
+    };
+    memcpy(hooks[0].old, kOpenExpect, 5);
+    memcpy(hooks[1].old, kSslpExpect, 5);
+    memcpy(hooks[2].old, kVsctExpect, 5);
+    if (!hooks_match("packages: sites", hooks, 3)) {
         dsf_log("packages: 005A13C4/005A0B50/0086C630 are not the vanilla code; no car packages");
         return false;
     }
-    if (!patch_call(0x005A13C4, (void*)h_spool_open, kOpenExpect)) return false;
-    if (!patch_jmp(0x005A0B50, (void*)h_sslp_load, 5, kSslpExpect)) {
-        patch_bytes(0x005A13C4, kOpenExpect, 5);
-        return false;
-    }
-    if (!patch_jmp(0x0086C630, (void*)h_vsct_load, 5, kVsctExpect)) {
-        patch_bytes(0x005A0B50, kSslpExpect, 5);
-        patch_bytes(0x005A13C4, kOpenExpect, 5);
-        return false;
-    }
+    if (!apply_hooks("packages: sites", hooks, 3)) return false;
     dsf_log("packages: 005A13C4 spool open, 005A0B50 SSLP load, 0086C630 VSCT load hooked; %u car packages",
             g_pkg_count);
     g_pkg_sites = true;
@@ -2921,6 +2896,7 @@ bool archive_package_loaded(int id)
     return false;
 }
 
+#ifdef DSF_OFFLINE_TEST
 // ---- offline selftest of the car packages (tools/asi/test/offline.cpp) ------
 // Writes small packages into dir, loads a list of good and bad lines, injects
 // them into fake vehicle readers (one below 1100 entries, one crossing it into
@@ -3239,8 +3215,8 @@ void st_archive(uint32_t base)
     static uint8_t engine[0x800], holder[0x40];
     memset(holder, 0, sizeof holder);
     *(uint8_t**)(engine + 0x780) = holder;
-    void* saved = *(void**)0x00FE7228;
-    *(void**)0x00FE7228 = engine;
+    void* saved = *(void**)dsf_addr::kEngine;
+    *(void**)dsf_addr::kEngine = engine;
     static uint8_t res[8];
     memset(res, 0, sizeof res);
     h_vsct_load(res, nullptr, ssic, 0);
@@ -3257,7 +3233,7 @@ void st_archive(uint32_t base)
         }
         ST_CHECK(ok);
     }
-    *(void**)0x00FE7228 = saved;
+    *(void**)dsf_addr::kEngine = saved;
     r->mode = 5;  // no file or payloads to free (the game's close and free need its heap)
     h_close(r, nullptr);
     ST_CHECK(g_pkg_first == 0 && r->count == 0);
@@ -3561,3 +3537,4 @@ int mod_archive_pkg_selftest(const char* dir)
     printf("archive packages selftest: %d failures\n", g_st_fail);
     return g_st_fail + slot_failures;
 }
+#endif  // DSF_OFFLINE_TEST

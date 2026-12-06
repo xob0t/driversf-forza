@@ -62,9 +62,10 @@ try {
 if ($Test) {
     $tobj = Join-Path $out 'testobj'
     New-Item -ItemType Directory -Force -Path $tobj | Out-Null
+    Get-ChildItem -LiteralPath $tobj -Filter *.obj | Remove-Item -Force
     $tsrc = @(Get-ChildItem -LiteralPath $src -Filter *.cpp | Where-Object Name -ne 'main.cpp' | Sort-Object Name) +
         @(Get-Item -LiteralPath (Join-Path $PSScriptRoot 'test\offline.cpp'))
-    $tcl = "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /O2 /Oy- /DWIN32 /DNDEBUG /Fo`"$tobj\\`" " + (($tsrc | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
+    $tcl = "cl /nologo /c /std:c++17 /EHsc- /GR- /GS- /MT /W3 /O2 /Oy- /DWIN32 /DNDEBUG /DDSF_OFFLINE_TEST /Fo`"$tobj\\`" " + (($tsrc | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ')
     $tlink = "link /nologo /MACHINE:X86 /SAFESEH:NO /BASE:0x20000000 /DYNAMICBASE:NO /INCREMENTAL:NO /OUT:`"$out\offline.exe`" " + (($tsrc | ForEach-Object { '"' + (Join-Path $tobj ($_.BaseName + '.obj')) + '"' }) -join ' ') + ' kernel32.lib user32.lib'
     cmd /c "`"$VcVars`" >nul 2>nul && $tcl && $tlink"
     if ($LASTEXITCODE -ne 0) { throw "test build failed ($LASTEXITCODE)" }

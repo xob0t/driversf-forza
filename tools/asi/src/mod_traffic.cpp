@@ -8,6 +8,7 @@
 #include <string.h>
 #include <float.h>
 #include <initializer_list>
+#include "game_addrs.h"
 #include "patch.h"
 
 bool archive_package_loaded(int id);
@@ -39,10 +40,12 @@ int g_selected = -1;
 bool g_rotate_selected;
 uint8_t* g_owner;
 DWORD g_thread;
+#ifdef DSF_OFFLINE_TEST
 bool g_force_skip; // native offline fixture only
+uint32_t g_fixture_slots;   // native offline fixture only: the slots live_cap() sees
+#endif
 bool g_weight_warning;
 bool g_validation_logged;
-uint32_t g_fixture_slots;   // native offline fixture only: the slots live_cap() sees
 uint32_t g_logged_slots;    // the slot count live_cap() last logged
 using Pick = int(__thiscall*)(const Range*, uint32_t);
 using Request = bool(__thiscall*)(void*, uint32_t);
@@ -56,7 +59,7 @@ Ctor g_ctor;
 Clear g_clear, g_restore;
 Set g_set;
 
-uint8_t* engine() { return *(uint8_t**)0x00FE7228; }
+uint8_t* engine() { return *(uint8_t**)dsf_addr::kEngine; }
 uint8_t* spooler() { uint8_t* e = engine(); return e ? *(uint8_t**)(e + 0x214) : nullptr; }
 // The spooler's state and its one active queue operation (research/runtime-traffic-pools.md,
 // "Spooler state and active operation", confirmed-static): +DAC 2 = loading +D9C (005A7B33),
@@ -184,7 +187,7 @@ bool spec_ready(uint32_t id)
     void* manager = e ? *(void**)(e + 0x778) : nullptr;
     if (!manager) return true;  // no manager: nothing to check against; native readiness stands
     void* spec = nullptr;
-    ((SpecGet)0x0086B9E0)(manager, &spec, id);
+    ((SpecGet)dsf_addr::kSpecGet)(manager, &spec, id);
     if (!spec) return false;
     uint8_t* info = *(uint8_t**)((uint8_t*)spec + 0x4850);
     return info && *(uint32_t*)(info + 0x14) == id;
@@ -279,7 +282,11 @@ Row* find_row(const Range* range)
 // More slots than planned keep the planned cap.
 uint32_t live_cap(const Row* row)
 {
+#ifdef DSF_OFFLINE_TEST
     uint32_t slots = g_fixture_slots ? g_fixture_slots : slots_expected();
+#else
+    uint32_t slots = slots_expected();
+#endif
     if (slots != g_logged_slots) {
         g_logged_slots = slots;
         if (slots < g_header->slots)
@@ -308,7 +315,9 @@ int __fastcall decide(const Range* range, void*, uint32_t seed)
 {
     if (g_thread && GetCurrentThreadId() != g_thread) return ((Pick)0x00916870)(range, seed);
     g_selected = -1; g_rotate_selected = false;
+#ifdef DSF_OFFLINE_TEST
     if (g_force_skip) return -1;
+#endif
     Row* row = find_row(range);
     uint8_t* s = spooler();
     if (!row || !s || *(uint32_t*)(s + kSpoolState) == kStateReset) return ((Pick)0x00916870)(range, seed);
@@ -543,12 +552,14 @@ bool install()
     return true;
 }
 
+#ifdef DSF_OFFLINE_TEST
 void uninstall()
 {
     for (const Site& saved : g_sites) patch_bytes(saved.address, saved.bytes, saved.size);
     uint32_t original = kSpecRegister;
     patch_bytes(kSpecRegisterSlot, &original, 4);
 }
+#endif
 } // namespace
 
 void mod_traffic_init()
@@ -567,6 +578,7 @@ void mod_traffic_init()
     dsf_log("live-pool: native runtime selection installed %d", install());
 }
 
+#ifdef DSF_OFFLINE_TEST
 static bool __fastcall fixture_exists(void*, void*, uint32_t, uint32_t) { return true; }
 static uint32_t __fastcall fixture_capacity(void*, void*, uint32_t, uint32_t) { return 60; }
 
@@ -578,9 +590,9 @@ int mod_traffic_selftest()
     uint8_t* tm = (uint8_t*)calloc(1, 0x5CA9F4);
     uint8_t s[0xE6C] = {};
     if (!tm) return 1;
-    void* savedEngine = *(void**)0x00FE7228;
+    void* savedEngine = *(void**)dsf_addr::kEngine;
     void* savedPairs = *(void**)0x016DA940;
-    *(void**)0x00FE7228 = e; *(void**)(e + 0x758) = tm; *(void**)(e + 0x214) = s;
+    *(void**)dsf_addr::kEngine = e; *(void**)(e + 0x758) = tm; *(void**)(e + 0x214) = s;
     *(int*)(tm + 0x5CA9F0) = -1;
     g_fixture_slots = 60;
     // The spec allocator [0144BCFC] as 0088A4C0 lays out its class-0xF8 pool: storage +0x38,
@@ -662,7 +674,7 @@ int mod_traffic_selftest()
         auto add = [&](int k) {
             infos[k][5] = ids[k];
             *(uint32_t**)(specs + 0x4850 + 16 * k) = infos[k];
-            int* value = ((int*(__thiscall*)(void*, const uint32_t*))0x0086BE10)(manager + 0x254, &ids[k]);
+            int* value = ((int*(__thiscall*)(void*, const uint32_t*))dsf_addr::kSpecIndex)(manager + 0x254, &ids[k]);
             value[0] = (int)(uintptr_t)(specs + 16 * k); value[1] = 0;
         };
         add(0); add(1);
@@ -853,10 +865,11 @@ int mod_traffic_selftest()
     *(void**)kSpecAllocator=savedAllocator;
     LIVE_CHECK(patch_bytes(0x0059C620,existsBytes,5));
     LIVE_CHECK(patch_bytes(0x0059C5C0,capacityBytes,5));
-    *(void**)0x00FE7228=savedEngine; *(void**)0x016DA940=savedPairs; free(tm);
+    *(void**)dsf_addr::kEngine=savedEngine; *(void**)0x016DA940=savedPairs; free(tm);
     g_header=nullptr; g_rows=nullptr; g_pairs=nullptr; g_thread=0; g_unique=0; g_fixture_slots=0; g_logged_slots=0;
     memset(g_packages,0,sizeof g_packages); memset(g_valid,0,sizeof g_valid); memset(g_seen,0,sizeof g_seen);
     printf("live-pool native fixture: %d failures\n",failures);
     return failures;
 #undef LIVE_CHECK
 }
+#endif  // DSF_OFFLINE_TEST

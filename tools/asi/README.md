@@ -29,7 +29,8 @@ set is written.
 
 | File | Role |
 | --- | --- |
-| `src/patch.h`, `src/patch.cpp` | Core: exe check, log, ini, patch helpers |
+| `src/patch.h`, `src/patch.cpp` | Core: exe check, log, ini, patch & batch helpers, readability, stack trace |
+| `src/game_addrs.h` | Shared `Driver.exe` 1.04 virtual addresses (image layout, engine singleton, Lua state, spec manager) |
 | `src/main.cpp` | `DllMain`: core init, exe check, runs the modules in order |
 | `src/modules.h` | The module list, one `DSF_MODULE(name)` line per module |
 | `src/mod_<name>.cpp` | One module; exports `void mod_<name>_init()` |
@@ -60,6 +61,9 @@ All addresses are VAs of `Driver.exe` 1.04 (image base 0x00400000, no ASLR).
 | `patch_call(va, target, expect = nullptr)` | `E8 rel32` to `target` |
 | `bytes_equal(va, bytes, n)` | Compare without writing |
 | `check_bytes(va, bytes, n)` | `bytes_equal` that logs the current and the expected bytes on a mismatch |
+| `patch_readable(p, n)` | `VirtualQuery` readability check across committed pages (no SEH fault) |
+| `Edit` / `Hook` batch helpers | `edit_u32`, `edits_match`, `apply_edits`, `undo_edits`, `hooks_match`, `apply_hooks`, `undo_hooks`, `call_bytes` |
+| `patch_stack_callers`, `patch_log_stack` | Stack return-address formatting/logging for `.text` and plugin addresses |
 | `alloc_exec(n)` | RWX memory for trampolines and relocated tables; never freed |
 | `dsf_exe_ok()` | The exe check result (see below) |
 | `dsf_plugin_dir()`, `dsf_ini_path()` | Paths |
