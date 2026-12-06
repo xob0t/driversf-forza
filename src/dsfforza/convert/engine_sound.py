@@ -128,6 +128,13 @@ SET_EMISSIONS = {"A": ("EngineAmbient", "EngineIntake", "Exhaust"), "B": ("Exhau
 VANILLA_INDEX_VERSION = 2
 PITCH_LIMIT = 4800.0  # cents; every vanilla pitch curve is clamped to +-4800
 PITCH_END = 12000.0  # the last x of every vanilla pitch curve (1986 of 1986)
+# Target peak for independent per-loop WAV normalization before IMA ADPCM encoding:
+# matches vanilla DSF's median loop peak (0.968) and eliminates whole-set peak-crushing.
+PEAK_TARGET = 0.97
+# Player Exterior bus IDs in WWiseDefault.pck (identical across all 122 vanilla templates:
+# Set A 0x043e8270 and Set B 0x3168b708, both 0 dB -> parent bus 0x064f0542 at -3 dB).
+BUS_EXT = frozenset({0x043E8270, 0x3168B708})
+VOLUME_MIN_DB = -wb.DB963_MAX  # -96.3 dB Wwise v48 floor (Driver.exe 0x00c85800)
 # The vehicle_rpm the game sends (research/engine-sound.md, "rpm path"): FUN_008B2370 multiplies
 # the shaped rpm by 1 + 0.1 x noise (DAT_00F3F27C; FUN_008BB7C0 is one octave of gradient noise
 # over a table filled at run time, taken here as at most 1 in size); FUN_00552920 multiplies
@@ -260,6 +267,80 @@ def set_of_objects(bank: wb.Bank, vsvh: bytes) -> dict[int, str]:
         for o in subtree(bank, target) if target else []:
             out.setdefault(o.id, name)
     return out
+
+
+def _ancestor_chain(objs: dict[int, wb.HircObject], oid: int) -> list[wb.HircObject]:
+    chain: list[wb.HircObject] = []
+    cur = objs.get(oid)
+    seen: set[int] = set()
+    while cur is not None and cur.id not in seen:
+        seen.add(cur.id)
+        chain.append(cur)
+        cur = objs.get(cur.info.get("parent", 0))
+    return chain
+
+
+def _sound_bus(objs: dict[int, wb.HircObject], oid: int) -> int:
+    for o in _ancestor_chain(objs, oid):
+        if o.info.get("bus", 0):
+            return o.info["bus"]
+    return 0
+
+
+def _layer_width(bank: wb.Bank) -> dict[int, int]:
+    width: dict[int, int] = {}
+    for o in bank.objects:
+        for layer in o.info.get("layers", []):
+            if layer["xfade_rtpc"] == RPM:
+                for child, _pts, _at in layer["assoc"]:
+                    width[child] = max(width.get(child, 0), len(layer["assoc"]))
+    return width
+
+
+def exterior_sound(bank: wb.Bank, slot: Slot, objs: dict[int, wb.HircObject] | None = None) -> wb.HircObject:
+    """The slot's Player Exterior Sound (bus 0x043e8270 / 0x3168b708 on all 122 vanilla
+    templates; falls back to the Sound in the widest vehicle_rpm layer for synthetic banks)."""
+    objs = objs if objs is not None else bank.by_id()
+    for sid in slot.sounds:
+        if _sound_bus(objs, sid) in BUS_EXT:
+            return objs[sid]
+    width = _layer_width(bank)
+    return max((objs[i] for i in slot.sounds), key=lambda o: width.get(o.id, 0))
+
+
+def _layer_vol_rtpcs(objs: dict[int, wb.HircObject], snd: wb.HircObject) -> list[dict]:
+    """All vehicle_rpm param=0 (Volume) RTPCs on layers containing `snd` in its ancestor chain."""
+    out = []
+    for anc in _ancestor_chain(objs, snd.id)[1:]:
+        for layer in anc.info.get("layers", []):
+            if any(c == snd.id for c, _pts, _at in layer["assoc"]):
+                for rt in layer["rtpcs"]:
+                    if rt["rtpc"] == RPM and rt["param"] == 0:
+                        out.append(rt)
+    return out
+
+
+def _rtpc_db(rt: dict, rpm: float) -> float:
+    y = curve_at(rt["points"], rpm)
+    return wb.db963_to_db(y) if rt["scaling"] == 2 else y
+
+
+def slot_mix_info(
+    bank: wb.Bank, slot: Slot, wav_rms: float, objs: dict[int, wb.HircObject] | None = None
+) -> tuple[float, float]:
+    """(anc_vol_ext, effective_db) for `slot` at its recording rpm under Player Exterior routing.
+
+    Matches Driver.exe CAkParameterNode::GetAudioParameters (0x00c87e20),
+    CAkLayer::GetAudioParameters (0x00c8bb10), and the hard 0.0 dB voice volume ceiling in
+    CAkPBI::CalculateMutedEffectiveVolume (0x00c758d0..0x00c759a4).
+    """
+    objs = objs if objs is not None else bank.by_id()
+    snd = exterior_sound(bank, slot, objs)
+    anc_vol = sum(o.info.get("volume", 0.0) for o in _ancestor_chain(objs, snd.id)[1:])
+    rtpc_db = sum(_rtpc_db(rt, slot.recording) for rt in _layer_vol_rtpcs(objs, snd))
+    v_eff = min(0.0, snd.info["volume"] + anc_vol + rtpc_db)
+    wav_db = 20.0 * math.log10(wav_rms) if wav_rms > 0 else VOLUME_MIN_DB
+    return anc_vol, wav_db + v_eff
 
 
 # --------------------------------------------------------------------------- vanilla index
@@ -651,6 +732,7 @@ def forza_engine(
             "idle": float(et.settings.get("audio_rpm_idle", 0)),
             "redline": float(et.settings.get("audio_rpm_redline", 0)),
             "et": et.file,
+            "global_volume": et.global_volume,
             "emissions": {},
             "missing": {},
         }
@@ -699,7 +781,22 @@ def forza_engine(
                 why = f"all {len(matched)} {group} loops muted (volume <= 0)" if matched else f"no {group} loops"
                 out["missing"][emission] = f"{ht_name}: {why}"
                 continue
-            out["emissions"][emission] = {"ht": ht_name, "bank": ht.bank, "loops": sorted(loops, key=lambda l: l.rpm)}
+            # FH1 default.xex 0x82bcd048 / 0x82bc97ec / 0x82bbe9b0: when ET <HarmonicTunings>
+            # is present, its EmissionGroup{0..3}/Volume/Gain overrides HT <DSP><Volume><Gain>.
+            group_idx = fa.EMISSION_GROUP_INDEX.get(emission)
+            if group_idx is not None and group_idx in et.harmonic_volume:
+                dsp_volume, dsp_source = et.harmonic_volume[group_idx], f"ET:EmissionGroup{group_idx}"
+            elif ht.dsp_volume is not None:
+                dsp_volume, dsp_source = ht.dsp_volume, "HT:DSP"
+            else:
+                dsp_volume, dsp_source = fa.IDENTITY_VOLUME_CURVE, "identity"
+            out["emissions"][emission] = {
+                "ht": ht_name,
+                "bank": ht.bank,
+                "loops": sorted(loops, key=lambda l: l.rpm),
+                "dsp_volume": dsp_volume,
+                "dsp_source": dsp_source,
+            }
         return out
     finally:
         for s in sources:
@@ -996,7 +1093,7 @@ def retune(
     span = span or (float(lo_hi_new[0]), float(lo_hi_new[1]))
     owner = set_of_objects(bank, vsvh)
     sound_media = {sid: s.media for slots in sets.values() for s in slots for sid in s.sounds}
-    counts = {"pitch": 0, "warped": 0, "xfade": 0, "shared_grid": 0}
+    counts = {"pitch": 0, "warped": 0, "xfade": 0, "shared_grid": 0, "layer_vol_zeroed": 0}
     pitch = []  # (Sound, its pitch curve)
     groups = []  # per rpm crossfade layer: {Sound: (a, b)}
 
@@ -1020,8 +1117,15 @@ def retune(
                     group[child] = support(warped(m, points))
             groups.append(group)
             for rt in (rt for rt in layer["rtpcs"] if rt["rtpc"] == RPM):
-                bank.set_points(o, rt["at"], warped(m, rt["points"]))
-                counts["warped"] += 1
+                if rt["param"] == 0:
+                    # Neutralize template's RPM volume curve (scaling=2, dB_96_3): Forza's
+                    # per-slot gain is carried by Sound.volume so the template's curve must not
+                    # double-attenuate or boost it (research/engine-sound.md, "Volume mixing").
+                    bank.set_points(o, rt["at"], [(warp(m, x), 0.0, i) for x, _y, i in rt["points"]])
+                    counts["layer_vol_zeroed"] += 1
+                else:
+                    bank.set_points(o, rt["at"], warped(m, rt["points"]))
+                    counts["warped"] += 1
     sizes = {o.id: len(rt["points"]) for o, rt in pitch}
     grid = {}
     for g in _pitch_groups(groups, pitch, owner):
@@ -1106,7 +1210,7 @@ def slot_curves(bank: wb.Bank, vsvh: bytes) -> dict[str, list[tuple[Slot, list, 
     for name, slots in loop_sets(bank, vsvh).items():
         rows = []
         for s in slots:
-            snd = max((objs[i] for i in s.sounds), key=lambda o: width.get(o.id, 0))
+            snd = exterior_sound(bank, s, objs)
             pitch = next(rt["points"] for rt in snd.info["rtpcs"] if rt["rtpc"] == RPM and rt["param"] == 2)
             rows.append((s, pitch, xfade.get(snd.id)))
         out[name] = rows
@@ -1149,23 +1253,34 @@ def pitch_ranges(bank: wb.Bank, vsvh: bytes) -> dict[str, dict]:
 
 def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) -> np.ndarray:
     """Idle, ramp to redline, hold, ramp down, idle over the bank's rpm range; both
-    sets at full load, each loop pitched and crossfaded by its own curves."""
+    sets at full load, each loop pitched, crossfaded, and gain-staged by its Wwise
+    Sound.volume, ancestor volumes, Layer vehicle_rpm param=0 RTPC (dB_96_3), and
+    0.0 dB voice ceiling (Driver.exe 0x00c758d0..0x00c759a4)."""
     lo, hi = struct.unpack_from("<II", vsvh, 0x94)
+    objs = bank.by_id()
     media = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
     n = int(sum(seconds) * RATE)
     t = np.arange(n) / RATE
     hold0, up, hold1, down, hold2 = seconds
     norm = np.interp(t, np.cumsum([0, hold0, up, hold1, down, hold2]), [0, 0, 1, 1, 0, 0])
     bank_rpm = lo + (hi - lo) * norm
-    grid = np.linspace(0, 12000, 1201)
+    grid = np.linspace(0, max(PITCH_END, float(hi)), 1201)
     out = np.zeros(n)
     for rows in slot_curves(bank, vsvh).values():
         for s, pitch, xf in rows:
-            cents = np.interp(bank_rpm, grid, curve_at_many(pitch, grid))
-            gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else np.ones(n)
-            out += gain * _play(media[s.media], cents)
-    peak = np.abs(out).max() or 1
-    return out / peak * 0.9
+            snd = exterior_sound(bank, s, objs)
+            anc_vol = sum(o.info.get("volume", 0.0) for o in _ancestor_chain(objs, snd.id)[1:])
+            rtpc_grid = np.zeros_like(grid)
+            for rt in _layer_vol_rtpcs(objs, snd):
+                ys = curve_at_many(rt["points"], grid)
+                rtpc_grid += np.array([wb.db963_to_db(float(y)) for y in ys]) if rt["scaling"] == 2 else ys
+            v_eff_grid = np.minimum(0.0, snd.info["volume"] + anc_vol + rtpc_grid)
+            vol_gain = 10.0 ** (np.interp(bank_rpm, grid, v_eff_grid) / 20.0)
+            cents_t = np.interp(bank_rpm, grid, curve_at_many(pitch, grid))
+            xf_gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else np.ones(n)
+            out += xf_gain * vol_gain * _play(media[s.media], cents_t)
+    peak = float(np.abs(out).max())
+    return out / peak * 0.9 if peak > 0.9 else out
 
 
 def _play(src: np.ndarray, cents: np.ndarray) -> np.ndarray:
@@ -1185,18 +1300,20 @@ def write_wav(path: Path, x: np.ndarray, rate: int = RATE) -> None:
 
 def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_bank: int) -> list[str]:
     """The new bank must be the template's hierarchy under the ID mapping: same objects
-    in the same order and sizes, same parsed fields; only curve points, media
-    offsets/sizes and IDs may differ."""
+    in the same order and sizes, same parsed fields; only curve points, Sound initial
+    volume, media offsets/sizes and IDs may differ."""
     m = dict(mapping)
     m[old_bank] = new.bank_id
 
-    def norm(v, key=""):
+    def norm(v, key="", *, allow_volume: bool = False):
         if key in ("points", "refs", "at", "offset", "size", "offset_at"):
             return None
+        if allow_volume and key in ("volume", "volume_at"):
+            return None
         if isinstance(v, dict):
-            return {k: norm(x, k) for k, x in v.items()}
+            return {k: norm(x, k, allow_volume=allow_volume) for k, x in v.items()}
         if isinstance(v, (list, tuple)):
-            return [norm(x) for x in v]
+            return [norm(x, allow_volume=allow_volume) for x in v]
         if isinstance(v, int):
             return m.get(v, v)
         return v
@@ -1208,10 +1325,13 @@ def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_ban
         if a.type != b.type or m.get(a.id) != b.id or len(a.body) != len(b.body):
             problems.append(f"{a.kind} {a.id:08x}: type/id/size changed")
             continue
+        allow_vol = a.type == 2
         info = {k: v for k, v in a.info.items() if k != "layers"}
         layers = [{**l, "assoc": [(c, None, None) for c, _, _ in l["assoc"]]} for l in a.info.get("layers", [])]
         new_layers = [{**l, "assoc": [(c, None, None) for c, _, _ in l["assoc"]]} for l in b.info.get("layers", [])]
-        if norm(info) != norm({k: v for k, v in b.info.items() if k != "layers"}) or norm(layers) != norm(new_layers):
+        if norm(info, allow_volume=allow_vol) != norm(
+            {k: v for k, v in b.info.items() if k != "layers"}, allow_volume=allow_vol
+        ) or norm(layers) != norm(new_layers):
             problems.append(f"{a.kind} {a.id:08x}: fields differ")
     if [len(w) > 0 for _, w in host.media] != [len(w) > 0 for _, w in new.media] or [
         m.get(i, i) for i, _ in host.media
@@ -1249,6 +1369,83 @@ class Sound:
         (out / "report.json").write_text(json.dumps(self.report, indent=1))
 
 
+def _peak_normalize(x: np.ndarray, target: float = PEAK_TARGET) -> np.ndarray:
+    """Peak-normalize a single loop WAV independently to `target` (0.97, matching vanilla
+    DSF's median 0.968), preserving silent arrays."""
+    peak = float(np.abs(x).max()) if len(x) else 0.0
+    return x * (target / peak) if peak > 0 else x
+
+
+def _apply_volume_mix(
+    bank: wb.Bank,
+    sets: dict[str, list[Slot]],
+    picked: dict[str, tuple],
+    decoded_rms: dict[str, list[float]],
+    tpl_mix: dict[str, list[tuple[float, float]]],
+    forza: dict,
+) -> tuple[float, dict[str, list[dict]]]:
+    """Compute Forza's per-slot target effective dB (A2_thr0 joint A+B upper-half anchor),
+    write Sound.volume onto every Sound of each slot, and return (anchor_db, per-set metrics)."""
+    from dsfforza.formats import forza_audio as fa
+
+    idle, redline = forza["idle"], forza["redline"]
+    gcv_curve = forza.get("global_volume") or fa.IDENTITY_VOLUME_CURVE
+    forza_slot: dict[str, list[tuple[float, float, float]]] = {}
+    tpl_upper, forza_upper = 0.0, 0.0
+    for name, slots in sets.items():
+        emission, _loops, chosen, raw_rms, _pcms = picked[name]
+        dsp_curve = forza["emissions"][emission].get("dsp_volume") or fa.IDENTITY_VOLUME_CURVE
+        rows = []
+        for k, (loop, r_rms) in enumerate(zip(chosen, raw_rms)):
+            rpm_norm = max(0.0, min(1.0, (loop.rpm - idle) / (redline - idle))) if redline > idle else 0.0
+            # Forza idles at throttle=0 (DSP/Volume/Gain * GlobalCarVolume attenuates idle),
+            # whereas DSF FUN_00552920 forces vehicle_engineload=1.0 below 1.1*p40.
+            throttle = 0.0 if k == 0 else 1.0
+            dsp_g = dsp_curve.eval(rpm_norm, throttle)
+            gcv_g = gcv_curve.eval(rpm_norm, throttle)
+            rows.append((r_rms * loop.volume * dsp_g * gcv_g, dsp_g, gcv_g))
+        forza_slot[name] = rows
+        half = len(slots) // 2
+        if half < len(slots):
+            tpl_upper += sum(10.0 ** (eff_db / 10.0) for _, eff_db in tpl_mix[name][half:]) / (len(slots) - half)
+            forza_upper += sum(eff * eff for eff, _, _ in rows[half:]) / (len(slots) - half)
+
+    anchor_db = 10.0 * math.log10(tpl_upper / forza_upper) if tpl_upper > 0 and forza_upper > 0 else 0.0
+    objs = bank.by_id()
+    metrics: dict[str, list[dict]] = {}
+    for name, slots in sets.items():
+        set_rows = []
+        for k, slot in enumerate(slots):
+            anc_vol_ext = tpl_mix[name][k][0]
+            eff, dsp_g, gcv_g = forza_slot[name][k]
+            w_rms = decoded_rms[name][k]
+            wav_db = 20.0 * math.log10(w_rms) if w_rms > 0 else VOLUME_MIN_DB
+            if eff > 0:
+                target_eff = 20.0 * math.log10(eff) + anchor_db
+                v_total = min(0.0, target_eff - wav_db)
+                v_sound = max(VOLUME_MIN_DB, round((v_total - anc_vol_ext) * 10.0) / 10.0)
+            else:
+                target_eff = VOLUME_MIN_DB
+                v_sound = VOLUME_MIN_DB
+            if v_sound == 0.0:
+                v_sound = 0.0
+            for sid in slot.sounds:
+                bank.set_volume(objs[sid], v_sound)
+            actual_eff = wav_db + min(0.0, v_sound + anc_vol_ext)
+            set_rows.append(
+                {
+                    "sound_volume_db": round(v_sound, 1),
+                    "target_eff_db": round(target_eff, 2),
+                    "effective_db": round(actual_eff, 2),
+                    "dsp_gain": round(dsp_g, 4),
+                    "gcv_gain": round(gcv_g, 4),
+                    "wav_rms_db": round(wav_db, 2),
+                }
+            )
+        metrics[name] = set_rows
+    return anchor_db, metrics
+
+
 def build_sound(
     sbak: bytes,
     vsvh: bytes,
@@ -1276,6 +1473,10 @@ def build_sound(
         raise ValueError("template's loop sets play more media than their rpm loops (idle grains)")
     lo_old, hi_old = struct.unpack_from("<II", vsvh, 0x94)
     host_wavs = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
+    objs = bank.by_id()
+    tpl_mix = {
+        name: [slot_mix_info(bank, s, rms(host_wavs[s.media]), objs) for s in slots] for name, slots in sets.items()
+    }
     idle, redline = forza["idle"], forza["redline"]
     if not (0 < idle < 5000 and idle < redline < 15000):
         raise ValueError(f"idle/redline {idle:g}/{redline:g} outside the VSVH+94/+98 rules")
@@ -1292,37 +1493,31 @@ def build_sound(
     }
     new_media, new_rpm, decoded = {}, {}, []
     template = wb.Wem.parse(bank.media[0][1])
-    picked = {}  # per set: (emission, loops, chosen, gain, the 16-bit loops)
+    picked = {}  # per set: (emission, loops, chosen, raw_rms, 16-bit peak-normalized loops)
     for name, slots in sets.items():
         emission = emissions[name]
         loops = forza["emissions"][emission]["loops"]
         chosen = pick_loops(loops, len(slots), redline)
-        host_level = max(rms(host_wavs[s.media]) for s in slots)
         cut = [seamless(l.pcm, l.rate, max_seconds) for l in chosen]
         resampled = [to_bank_rate(c, l.rate) for c, l in zip(cut, chosen)]
-        levels = [rms(r) * l.volume for r, l in zip(resampled, chosen)]
-        gain = host_level / max(levels) if max(levels) else 1.0
-        scaled = [r * l.volume * gain for r, l in zip(resampled, chosen)]
-        peak = max(np.abs(s).max() for s in scaled)
-        if peak > 0.97:
-            scaled = [s * 0.97 / peak for s in scaled]
-        pcms = [np.clip(np.round(x * 32767), -32768, 32767).astype(int) for _, _, x in zip(slots, chosen, scaled)]
-        picked[name] = (emission, loops, chosen, gain, pcms)
+        raw_rms = [rms(r) for r in resampled]
+        normed = [_peak_normalize(r) for r in resampled]
+        pcms = [np.clip(np.round(x * 32767), -32768, 32767).astype(int) for x in normed]
+        picked[name] = (emission, loops, chosen, raw_rms, pcms)
     # Every loop of both sets in one call (the same bytes as encode_ima one by one).
     encoded = iter(wb.encode_ima_many([pcm for *_, pcms in picked.values() for pcm in pcms]))
+    decoded_rms: dict[str, list[float]] = {}
+    loop_rows: dict[str, list[dict]] = {}
     for name, slots in sets.items():
-        emission, loops, chosen, gain, pcms = picked[name]
-        rows = []
+        emission, loops, chosen, _raw_rms, pcms = picked[name]
+        rows, dec_rms = [], []
         for k, (slot, loop, pcm) in enumerate(zip(slots, chosen, pcms)):
             wem = template.with_data(next(encoded), RATE).build()
             new_media[slot.media] = wem
             new_rpm[slot.media] = float(loop.rpm)
-            decoded.append(
-                (
-                    f"{name}{k}_{loop.rpm:05d}rpm_{loop.name}.wav",
-                    wb.Wem.parse(wem).pcm_arrays()[0].astype(np.float64) / 32768,
-                )
-            )
+            dec_pcm = wb.Wem.parse(wem).pcm_arrays()[0].astype(np.float64) / 32768
+            dec_rms.append(rms(dec_pcm))
+            decoded.append((f"{name}{k}_{loop.rpm:05d}rpm_{loop.name}.wav", dec_pcm))
             rows.append(
                 {
                     "slot": k,
@@ -1335,13 +1530,25 @@ def build_sound(
                     "bytes": len(wem),
                 }
             )
+        decoded_rms[name] = dec_rms
+        loop_rows[name] = rows
+
+    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza)
+    report["anchor_db"] = round(anchor_db, 2)
+    anchor_gain = round(10.0 ** (anchor_db / 20.0), 3)
+    for name in sets:
+        emission, loops, _chosen, _raw_rms, _pcms = picked[name]
+        for row, vmet in zip(loop_rows[name], vol_metrics[name]):
+            row.update(vmet)
         report["sets"][name] = {
             "emission": emission,
             "bank": forza["emissions"][emission]["bank"],
             "ht": forza["emissions"][emission]["ht"],
+            "dsp_source": forza["emissions"][emission].get("dsp_source", "identity"),
+            "anc_vol_ext_db": round(tpl_mix[name][0][0], 2),
             "available": len(loops),
-            "gain": round(gain, 3),
-            "loops": rows,
+            "gain": anchor_gain,
+            "loops": loop_rows[name],
         }
 
     bank.replace_media(new_media)

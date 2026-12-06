@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated: 2026-12-06 (muted HT loops, Part of #571)
+Updated: 2026-12-06 (volume mixing, Part of #571)
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -67,7 +67,7 @@ Run `wwise_bank.py tree out/sound/vanilla/227/SBAK.bin --curves`. The bank holds
   - a pitch RTPC on `vehicle_rpm` (0x9C4D0121) = 1200·log2(rpm / R), sampled at 13 fixed x (0, 94, 188, 375, 750, 1125, 1500, 2250, 3000, 4500, 6000, 9000, 12000) and joined linearly (Wwise curve shape 4). R is 902, 1696, 2058, 2704, 3458, 4414, 5220, 6042 for set A; the rpms listed above (921, 1728, ...) are where the straight segments cross 0 cents;
   - a layer crossfade on `vehicle_rpm`: Sine up from the previous loop's R, SineRecip down to the next one's, peaking at the loop's own R; the first slot full below its R, the last full above it. VSVH+94/+98 (902/6042) are the first and last R.
 - AI (mode 1) uses a 4-loop subset with wide crossfades.
-- Both sets carry identical `vehicle_engineload` curves (params 6 and 11, -90 to 0 dB; names unresolved). So **there is no on-load/off-load pair**; the two sets are two microphone positions.
+- Both sets carry identical `vehicle_engineload` curves (params 1, 6 and 11, `-90.22 -> 0.0` in `dB_96_3` = `-24 -> 0 dB`, driving `AKPLUGINID_PARAMETRICEQ` `0x690003` Bands 1/2/3 Gain; "Volume mixing (#571)"). So **there is no on-load/off-load pair**; the two sets are two microphone positions.
 - The 17th media is a 0.2 s backfire pop (VSVH+70/74).
 - Shared sounds (whine, tyres, wind, tone generators) reference media in other banks.
 - Fleet: of the 131 sample banks, 93 have 8+8 loops, 10 7+7, 10 8+7 and 9 7+8
@@ -389,6 +389,150 @@ multiplied their PCM by `0.0` and encoded all-zero silence into the bank:
   (`869 rpm`) instead of playing silence below ~4400 rpm. Proper hybrid/electric low-rpm
   handling belongs with #497.
 
+## Volume mixing (#571)
+
+Ports varied widely in loudness against vanilla cars, sounded too quiet on most cars, lost
+their engine-vs-exhaust balance, and dropped too quiet at idle (`DOD_ChargerSRT8_06`,
+`NIS_370Z_10`). There were four systemic causes, all decoded statically from `Driver.exe`,
+`WWiseDefault.pck`, and Forza (`FH1 default.xex`):
+
+1. **Whole-set peak-crushing:** scaling an entire set's PCM by one scalar and capping the
+   set's loudest single sample at `0.97` crushed 782 of 1,434 sets (54.5%; 548 of 717 cars)
+   by more than 1 dB whenever one loop had a higher crest factor.
+2. **Template `Sound.volume` + `Layer` `vehicle_rpm` `param=0` RTPC double-attenuation:**
+   vanilla templates already attenuate their own idle loops via negative `Sound.volume`
+   (down to `-20 dB`, e.g. `-12 dB` on Tanner 62, `-17 dB` on 135) and `Layer` `vehicle_rpm`
+   `param=0` RTPCs (e.g. `-3 dB` to `+6 dB`). Keeping those curves on top of Forza's already
+   attenuated idle loops double-attenuated idle by 6–15+ dB and skewed the RPM contour.
+3. **Ignoring Forza's DSP and global volume curves:** Forza modulates each emission by
+   `<HarmonicTunings><EmissionGroup0..3><Volume><Gain>` (overriding HT `<DSP><Volume><Gain>`)
+   and `<GlobalCarVolume>`, and idles at `throttle = 0`, whereas DSF's `FUN_00552920` forces
+   `vehicle_engineload = 1.0` below `1.1 * p40`.
+4. **Independent per-set RMS matching:** normalizing Set A and Set B separately to each
+   template set's max loop RMS erased Forza's own engine-vs-exhaust (`A - B`) balance and
+   ignored template ancestor volume offsets (`-5..0 dB`).
+
+### DSF / Wwise v48 mixer maths (confirmed-static)
+
+Decoded from `Driver.exe` (PC 1.04) and `WWiseDefault.pck`:
+
+- **`AkCurveScaling_dB_96_3` (`scaling=2`):** `Driver.exe 0x00c85800` (table init
+  `0x00c67700`, called from `CAkConversionTable::Convert` `0x00c65970`). Stored `y` in
+  `[-96.3, +96.3]` maps to `0` for `y == 0`, `±96.3` at/beyond `±96.3`,
+  `20 * log10((96.3 + y) / 96.3)` for `y < 0`, and `-20 * log10((96.3 - y) / 96.3)` for
+  `y > 0`. Inverse: `y = sign(dB) * 96.3 * (1 - 10^(-|dB| / 20))`. Implemented in
+  `wwise_bank.db963_to_db` / `db_to_db963`.
+- **`AkCurveScaling_db_255` (`scaling=1`, Layer crossfades):** `Driver.exe 0x00c857b0`:
+  `dB255(y) = (20 * log10(y / 255) + 96.3) * (255 / 96.3)`, i.e. linear amplitude `y / 255`.
+- **`Sound.volume` (`init[0]`):** loaded as signed `int16` in tenths of dB
+  (`round(vol * 10)`, `0x00c7b6b0 -> 0x00c7aa30`), read back as `movsx * 0.1` (`0x00c87f45`),
+  with **no clamping on load**.
+- **Additive hierarchy sum:** `CAkParameterNode::GetAudioParameters` (`0x00c87e20..0x00c8824d`)
+  and `CAkLayer::GetAudioParameters` (`0x00c8bb10..0x00c8bb64`) sum
+  `V_raw = V_Sound + V_Layer + V_ancestors + RTPC_Layer_param0(rpm)`.
+- **Hard `0.0 dB` voice volume ceiling:** `CAkPBI::CalculateMutedEffectiveVolume`
+  (`0x00c758d0..0x00c759a4`, specifically `0x00c7594c..0x00c75954`) clamps
+  `fVol = min(0.0f, V_raw + VolumeOffset)`. Positive `Sound.volume` (`+0.1..+5.0 dB`)
+  therefore cancels negative ancestor volumes (`Switch.volume + Layer.volume`, `-5..0 dB`)
+  cleanly up to `0.0 dB` effective voice gain and never relies on gain `> 0 dB`.
+- **Bus routing (`WWiseDefault.pck`, offline-checked across all 122 templates):** identical
+  on all 122/122 templates:
+  - Player Exterior: Set A `0x043e8270` (`0 dB`), Set B `0x3168b708` (`0 dB`) → parent
+    `0x064f0542` (`-3 dB`).
+  - Player Interior: Set A `0x09f029f5` (`0 dB`), Set B `0x2936bbea` (`0 dB`) → parent
+    `0x04818fe6` (`-3 dB`). Ancestor volume offset vs Exterior is strictly `-6.0 dB` on Set A
+    (957/957 slots) and `0.0 dB` on Set B (956/956 slots).
+  - AI: `0x25694f2e` (`0 dB`) → parent `0x3328b8f2` (`-4 dB`), with `0.0 dB` ancestor offset
+    vs Set B Exterior (488/488 slots). Setting `Sound.volume` identically on all `Sound`
+    objects of a slot therefore preserves exact vanilla Interior and AI offsets on every
+    template.
+- **FX (`0x690003`, `AKPLUGINID_PARAMETRICEQ`):** `vehicle_engineload` RTPCs `param=1, 6, 11`
+  (`scaling=2`, `-90.22 -> 0.0` = `-24 -> 0 dB`) drive Parametric EQ Bands 1, 2 and 3 Gain;
+  `OutputLevel` (+48) is `0.0 dB` on 732/732 instances.
+
+### Forza mixer maths (confirmed-static)
+
+Decoded from `FH1 default.xex` and surveyed across all 721 cars (FH1, FM4 disc 1+2, FM4 DLC):
+
+- **Per-loop linear amplitude** (`0x82bc4e68..0x82bc528c`):
+  `G_channel = Loop.volume * w(t) * G_EmissionGroup`.
+- **`ThreePointCurve::Eval`** (`0x82bad588`):
+  `x = c_RPM * rpm_norm + c_Thr * throttle + c_PosTq * posTq - c_NegTq * negTq`, evaluated
+  piecewise-linearly over `(x0, y0) -> (x1, y1) -> (x2, y2)` and clamped at the ends
+  (`forza_audio.VolumeCurve` / `eval_volume_curve`).
+- **ET overrides HT** (`0x82bcd048`, `0x82bc97ec`, `0x82bbe9b0`): when `<HarmonicTunings>`
+  is present in `<car>_ET.xml` (718/721 roster cars; 714/717 Forza-sound cars), ET
+  `<HarmonicTunings><EmissionGroup0..3><Volume><Gain>` overrides HT `<DSP><Volume><Gain>`.
+  Group indices (`0x82bbea64`): `0 = EngineIntake`, `1 = EngineAmbient`, `2 = ExhaustL`,
+  `3 = ExhaustR`. On the 3 cars without `<HarmonicTunings>` (`HYU_GenesisCoupe_10`,
+  `MAZ_16_B09_09`, `sal_s281_06`), HT `<DSP><Volume><Gain>` is used (or identity `1.0` if
+  absent).
+- **`GlobalCarVolume`** (`0x82bc9348`, `0x82bc6458`): present on 721/721 cars, evaluated via
+  `ThreePointCurve::Eval` and multiplied linearly across the whole car (`EngineVolume` is
+  `0.80` on 717/717 Forza-sound cars).
+- **Idle throttle difference:** Forza idles at `throttle = 0` (so `DSP/Volume/Gain *
+  GlobalCarVolume` attenuates idle by median `-5.1 dB`), whereas DSF forces
+  `vehicle_engineload = 1.0` below `1.1 * p40`. Evaluating Forza's curves at `throttle = 0`
+  for slot 0 (idle) and `throttle = 1` for driven slots (`k >= 1`) translates Forza's
+  idle-state gain into DSF's static idle slot.
+
+### Rule (`engine_sound.build_sound`, `_apply_volume_mix`, `retune`)
+
+1. **Independent per-loop peak normalization:** before `encode_ima_many`, normalize every
+   loop WAV independently to `PEAK_TARGET = 0.97` (matching vanilla DSF's median `0.968`),
+   eliminating whole-set peak-crushing and maximizing IMA ADPCM SNR. Measure `wav_norm_rms`
+   on the post-ADPCM decoded loop.
+2. **Joint A+B upper-half anchor (`A2_thr0`):** for each set `s` and slot `k`, compute
+   `forza_eff[s][k] = raw_rms[s][k] * loop.volume * dsp_gain(s, rpm_norm, thr) * gcv(rpm_norm, thr)`
+   with `thr = 0.0` for `k == 0` and `1.0` for `k >= 1`. Compute one car-level `anchor_db`
+   matching Forza's upper-half (`k >= len(slots) // 2`) `A + B` mean power sum to the
+   template's Player Exterior upper-half `A + B` effective mean power sum (`slot_mix_info`).
+   One car-level anchor preserves Forza's exact `A - B` balance and handles same-emission
+   cars (e.g. `BUG_VeyronSS_11`) without double-counting power.
+3. **Per-slot `Sound.volume`:** for each slot `k`,
+   `target_eff = 20 * log10(forza_eff) + anchor_db`,
+   `v_total = min(0.0, target_eff - wav_norm_rms_db)`,
+   `v_sound = max(-96.3, round((v_total - anc_vol_ext) * 10) / 10)`. Write `v_sound` in place
+   via `Bank.set_volume` onto every `Sound` of the slot (`same_structure` allows `Sound`
+   initial volume to differ while keeping all container volumes strict).
+4. **Neutralize `Layer` `vehicle_rpm` `param=0` RTPC:** in `retune`, set every point's `y`
+   to `0.0` (preserving warped `x`, point count and interpolation) on all 732/732 template
+   layer volume curves so they cannot double-attenuate or boost Forza's loops.
+5. **Preview (`render_sweep`):** applies `Sound.volume`, ancestor volumes, `Layer` `param=0`
+   RTPC (`db963_to_db`), and the `min(0.0, ...)` voice ceiling.
+
+### Roster effect (offline-checked, 717 Forza-sound cars on top of PR #651)
+
+| Metric (717 cars, A+B effective dB vs template) | Before (PR #651) | After |
+| --- | --- | --- |
+| Idle (`k = 0`) | med `-2.84`, p05 `-12.64`, p95 `+4.64`, IQR `4.70` (`-27.00..+14.50`) | med `-1.50`, p05 `-11.47`, p95 `+5.83`, IQR `7.00` (`-23.07..+11.99`) |
+| Mid (`k = n//2`) | med `-1.42`, p05 `-5.54`, p95 `+1.69`, IQR `2.82` (`-17.71..+4.49`) | med `-0.68`, p05 `-3.65`, p95 `+1.98`, IQR `2.05` (`-12.63..+3.94`) |
+| Redline (`k = -1`) | med `-1.66`, p05 `-4.94`, p95 `+1.69`, IQR `2.48` (`-7.46..+5.20`) | med `-0.22`, p05 `-2.97`, p95 `+1.83`, IQR `1.81` (`-5.54..+3.43`) |
+| `A - B` redline error vs Forza | med `-1.16`, p05 `-7.42`, p95 `+5.17`, IQR `5.15` | med `-0.01`, p05 `-2.38`, p95 `+0.08`, IQR `0.09` |
+| Crushed / ceiled `> 1 dB` | 548/717 cars (76.4%), 782/1,434 sets (**54.5%**) | 140/717 cars (19.5%), 366/11,330 slots (**3.23%**) |
+| `Sound.volume` range | template values (`-20.0..0.0 dB`) | `-50.0..+5.0 dB` (2,984/11,330 positive slots cancelling `-5..0 dB` ancestors) |
+
+41 vanilla/Forza sample-bank pairs (`handling_dsf.PAIRS`, port on its own vanilla car's
+bank, `A+B` effective dB vs that vanilla bank):
+
+| Pair metric (41 pairs) | Before (PR #651) | After |
+| --- | --- | --- |
+| Idle | med `-3.06`, p05 `-15.94`, p95 `+2.62`, IQR `5.98` | med `-1.91`, p05 `-12.78`, p95 `+5.98`, IQR `10.84` |
+| Mid | med `-1.65`, p05 `-6.80`, p95 `+1.25`, IQR `1.87` | med `-0.76`, p05 `-3.80`, p95 `+1.83`, IQR `1.54` |
+| Redline | med `-2.20`, p05 `-5.42`, p95 `+1.47`, IQR `3.02` | med `-0.59`, p05 `-3.55`, p95 `+1.30`, IQR `2.03` |
+
+Showcase cars (`A+B` vs template at idle / mid / redline, and redline `A - B` balance):
+
+| Car (template) | Before I / M / R (dB) | After I / M / R (dB) | Redline `A - B` (Before → After; Forza / Tpl) |
+| --- | --- | --- | --- |
+| `DOD_ChargerSRT8_06` (176) | `-9.98 / -1.27 / -0.99` | `-1.97 / -0.66 / -0.73` | `-3.45 → -0.86` (`-0.87` / `-0.79`) |
+| `POR_CarreraGT_03` (182) | `-3.26 / -2.48 / +0.19` | `-5.99 / -2.46 / +1.38` | `-4.99 → -3.16` (`-3.20` / `-3.77`) |
+| `NIS_370Z_10` (227) | `-20.85 / -8.27 / -1.44` | `-15.81 / -6.03 / +1.12` | `+4.02 → +2.32` (`+4.15` / `-0.11`) |
+| `JAG_XKRS_12` (207) | `-1.11 / -2.87 / -0.91` | `+0.68 / -1.62 / +0.96` | `-6.71 → -10.14` (`-10.07` / `+1.07`) |
+| `BMW_E46M3_05` (227) | `-4.84 / -3.51 / -3.28` | `-0.71 / -1.50 / -2.00` | `+4.44 → -0.02` (`-0.05` / `-0.11`) |
+| `MAZ_RX7_97` (274) | `-8.83 / -1.48 / +1.19` | `-4.67 / -1.78 / +0.65` | `-0.43 → -2.89` (`-2.90` / `+0.62`) |
+| `BUG_VeyronSS_11` (279, EngAmb×2) | `-16.55 / +2.09 / -2.75` | `-7.83 / +3.75 / -0.94` | `-1.90 → 0.00` (`0.00` / `-1.02`) |
+
 ## Routes, ranked
 
 1. **(a) Media swap into a host bank, with curve retune.** Done, offline, and in the build (below).
@@ -400,10 +544,9 @@ multiplied their PCM by `0.0` and encoded all-zero silence into the bank:
    - Size: SBAK changes by -0x3700..+0x2F5C against its host (RX7 and 370Z +0x1C4B / +0x2F5C on 227, the FM4 RX7 -0x36E4 on 147), with a 1.1 s loop cap (`--max-seconds` trades size against seam crossfades).
    - Risks:
      - nothing heard in game yet;
-     - the meaning of params 6 and 11;
      - Forza has no off-load loops (DSF's sets don't need one);
      - shared global layers (whine) stay the template's; the engine-type switch now follows the Forza engine.
-   - Integrated into `port_car`/`port_batch`; what is left is in-game listening and tuning of levels.
+   - Integrated into `port_car`/`port_batch`; what is left is in-game listening verification (#202, #571).
 2. **(b) Programmatic bank.** The parser handles every object type the vehicle banks use and rebuilds all 150 byte-identically. The practical version is to extend the template by cloning Sounds and layer entries, which would allow all 13–17 Forza points or a third (intake) set.
    - About 1–2 days; worth it only if (a)'s 8 loops per set sound too coarse.
 3. **(d) Granular (GRBK).** The format is known, but grains would have to be cut per combustion cycle from the Forza loops, it only plays for the local player, and only 19 vanilla cars use it.
@@ -599,11 +742,14 @@ with the same 40 cars at the same IDs (checked on `out/build`). Tracked in
 
 ## Open
 
-- Everything in game (above; #202). Nobody has listened to the #461 change; the plugin log
-  checks the rpm the bank gets, not what Wwise plays.
+- Everything in game (above; #202, #571). Nobody has listened to #461 or #571 in game yet
+  (test VMs are muted); in particular, check whether Forza's ~12 dB idle cliff on banks like
+  `8N3_PanozGTLM_Exh` (and quiet idle cars like `NIS_370Z_10` / `TVR_TuscanS_01`) sounds
+  right in game.
 - How Forza maps physics rpm onto audio rpm (`audio_rpm_idle`/`audio_rpm_redline`, "Pitch and
   crossfades"): not decoded.
-- What ParamIDs 6 and 11 control, and whether `vehicle_gear_direction` is ever set (no setter was found).
+- Whether `vehicle_gear_direction` is ever set (no setter was found). (ParamIDs 1, 6 and 11
+  are now resolved: `AKPLUGINID_PARAMETRICEQ` `0x690003` Bands 1/2/3 Gain; "Volume mixing (#571)".)
 - VSVH+4C is now set from the Forza engine; what the tone adds is not heard yet.
 - Intake mixing (option above) and the right exhaust channel (ExhaustR, the right half of stereo subsongs) are not used.
 - Templates come from the sound ranking; the template's backfire pop and gear events stay (the pop is a 0.2 s media of the template's engine).
