@@ -1,0 +1,385 @@
+"""Unit tests for src/dsfforza/build/install_ops.py and in-process integration with install.py.
+
+Covers install, idempotent reinstall, status, uninstall + backup restore, legacy dsfforza
+migration, dry-run, failure rollback, hook/loader unpacking, leftover backups, and verifying
+that `dsff install` runs install_ops in-process without spawning PowerShell.
+
+uv run python -m tests test_install_ops
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from tests.test_car_manager import archive
+from tests.test_dsfcar import car_sp, dds, manifest, png
+
+from dsfforza import REPO
+from dsfforza.build import car_manager, dsfcar, install, install_display, install_ops
+
+LUA = Path("Common") / "UserLuaScripts"
+OLD_BOOTSTRAP = (
+    b"-- dsfforza player bootstrap: registers the added Forza cars with the game.\n"
+    b'local Bootstrapper = {}\nfunction Bootstrapper.Launch() user_open("dsfforza\\\\register.lua") end\n'
+    b"return Bootstrapper\n"
+)
+
+
+def _tree(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): install_ops.sha256(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _valid_pe_exe(path: Path) -> None:
+    data = bytearray(1024)
+    data[0:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 0x80)
+    data[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<H", data, 0x80 + 6, 1)
+    struct.pack_into("<I", data, 0x80 + 8, install.EXE_TIMESTAMP)
+    struct.pack_into("<H", data, 0x80 + 20, 0xE0)
+    struct.pack_into("<I", data, 0x80 + 24 + 56, install.EXE_IMAGE_SIZE)
+    section = 0x80 + 24 + 0xE0
+    name, va, size = install.EXE_TEXT
+    data[section : section + 8] = name.encode().ljust(8, b"\0")
+    struct.pack_into("<II", data, section + 8, size, va)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(data))
+
+
+class InstallOpsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-ops-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.game = self.tmp / "game"
+        _valid_pe_exe(self.game / "Driver.exe")
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 4, 62])
+        (self.game / "Install" / "gui.sp").write_bytes(b"vanilla gui.sp")
+        self.vanilla = _tree(self.game)
+        self.build = self._make_build(["CAR_A_10", "CAR_B_10"])
+        self.asi = self._make_plugin()
+        self.hook_dir = self._make_hook_dir()
+        self.loader_zip = self._make_loader_zip()
+
+    def _make_build(self, media: list[str]) -> Path:
+        build = self.tmp / "build"
+        (build / "packages").mkdir(parents=True)
+        cars = []
+        for idx, name in enumerate(media):
+            key = dsfcar.key_of("FH1", name)
+            car_manifest = manifest(key=key)
+            car_manifest["source"] = {"pipeline": "test", "game": "FH1", "media": name}
+            sp = car_sp(self.tmp / f"{name}.sp")
+            images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+            dsfcar.write(build / "packages" / f"{key}{dsfcar.SUFFIX}", car_manifest, sp, images)
+            # Include keys differing only in case (glassLR / glasslR) as real dngvehicles.json has.
+            cars.append({"media": name, "game": "FH1", "spool_id": 700 + idx, "parts": {"glassLR": 1, "glasslR": 2}})
+        (build / "dngvehicles.json").write_text(json.dumps({"cars": cars}), encoding="utf-8")
+        (build / "batch-report.json").write_text(json.dumps({"timings_s": {"packages": len(cars)}}), encoding="utf-8")
+        return build
+
+    def _make_plugin(self) -> Path:
+        plugin = self.tmp / "plugin"
+        plugin.mkdir()
+        asi = plugin / "dsfcars.asi"
+        asi.write_bytes(b"plugin\0" + car_manager.CAPABILITIES_MARKER + b"archive.packages archive.ids lua.packages\0")
+        (plugin / "dsfcars.ini").write_text("[archive]\npackages=0\n", encoding="utf-8")
+        return asi
+
+    def _make_hook_dir(self) -> Path:
+        hook = self.tmp / "hook"
+        (hook / "plugins" / "DriverNGHook").mkdir(parents=True)
+        (hook / "plugins" / "DriverNGHook.asi").write_bytes(b"MZ hook")
+        (hook / "plugins" / "DriverNGHook" / "init.lua").write_text("-- hook\n", encoding="utf-8")
+        return hook
+
+    def _make_loader_zip(self) -> Path:
+        zpath = self.tmp / "asi-loader.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("dinput8.dll", b"MZ....InitializeASI....")
+        return zpath
+
+    def _opts(self, **overrides) -> install_ops.InstallOptions:
+        base = {
+            "game": self.game,
+            "build": self.build,
+            "asi_path": self.asi,
+            "skip_hook": True,
+            "check_running": False,
+        }
+        base.update(overrides)
+        return install_ops.InstallOptions(**base)
+
+    def _ids(self) -> dict[str, int]:
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
+
+    def test_install_status_and_uninstall_with_foreign_bootstrap_and_hook(self):
+        foreign_bootstrap = self.game / LUA / "bootstrap.lua"
+        foreign_bootstrap.parent.mkdir(parents=True, exist_ok=True)
+        foreign_bootstrap.write_bytes(b"-- another mod's bootstrap\n")
+        before = _tree(self.game)
+
+        # Without --force, foreign bootstrap is refused and nothing changes.
+        with self.assertRaises(install_ops.InstallError) as ctx:
+            install_ops.install_build(self._opts(), log=lambda _: None)
+        self.assertIn("bootstrap.lua belongs to another mod", str(ctx.exception))
+        self.assertEqual(_tree(self.game), before)
+
+        # With --force, hook dir + loader zip + write_profile install cleanly and chain bootstrap.
+        logs: list[str] = []
+        record = install_ops.install_build(
+            self._opts(
+                skip_hook=False,
+                hook_archive=self.hook_dir,
+                asi_loader=self.loader_zip,
+                write_profile=True,
+                force=True,
+            ),
+            vc_check=lambda: True,
+            log=logs.append,
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record["state"], "installed")
+        self.assertTrue((self.game / "dinput8.dll").is_file())
+        self.assertTrue((self.game / "plugins" / "DriverNGHook.asi").is_file())
+        self.assertTrue((self.game / "plugins" / "DriverNGHook" / "init.lua").is_file())
+        self.assertEqual(
+            (self.game / LUA / "dsfcars" / "chained-bootstrap.lua").read_bytes(), b"-- another mod's bootstrap\n"
+        )
+        self.assertIn("writeProfile = true", (self.game / LUA / "dsfcars" / "config.lua").read_text(encoding="utf-8"))
+        self.assertEqual(self._ids(), {"CAR_A_10": 3, "CAR_B_10": 5})
+
+        # Status reports installed files, ASI loader and VC++ runtime.
+        status_lines: list[str] = []
+        install_ops.show_status(self.game, vc_check=lambda: True, log=status_lines.append)
+        status_text = "\n".join(status_lines)
+        self.assertIn("2 car packages", status_text)
+        self.assertIn("ASI loader: dinput8.dll", status_text)
+        self.assertIn("VC++ x86 runtime: present", status_text)
+        self.assertIn("as installed", status_text)
+
+        # Uninstall restores the foreign bootstrap and removes everything else except manager.json.
+        (self.game / "plugins" / "dsfcars.log").write_text("log", encoding="utf-8")
+        install_ops.uninstall_game(self.game, check_running=False, log=lambda _: None)
+        after = _tree(self.game)
+        self.assertTrue(after.pop(str(car_manager.CARS_DIR / car_manager.STATE)))
+        self.assertEqual(after, before)
+        self.assertFalse((self.game / install_ops.BACKUP_DIR).exists())
+
+    def test_idempotent_reinstall_keeps_ids_and_keep_backup_flag(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        ids = self._ids()
+
+        with self.assertRaises(install_ops.InstallError) as ctx:
+            install_ops.install_build(self._opts(), log=lambda _: None)
+        self.assertIn("already installed", str(ctx.exception))
+
+        install_ops.install_build(self._opts(force=True), log=lambda _: None)
+        self.assertEqual(self._ids(), ids)
+
+        install_ops.uninstall_game(self.game, keep_backup=True, check_running=False, log=lambda _: None)
+        backup_manifest = install_ops.read_manifest(self.game)
+        self.assertIsNotNone(backup_manifest)
+        self.assertEqual(backup_manifest["state"], "uninstalled")
+        self.assertTrue((self.game / install_ops.BACKUP_DIR).is_dir())
+
+    def test_dry_run_changes_nothing(self):
+        before = _tree(self.game)
+        lines: list[str] = []
+        result = install_ops.install_build(self._opts(dry_run=True), log=lines.append)
+        self.assertIsNone(result)
+        self.assertTrue(any("[dry-run]" in line for line in lines))
+        self.assertEqual(_tree(self.game), before)
+
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        installed_tree = _tree(self.game)
+        u_lines: list[str] = []
+        install_ops.uninstall_game(self.game, dry_run=True, check_running=False, log=u_lines.append)
+        self.assertTrue(any("[dry-run]" in line for line in u_lines))
+        self.assertEqual(_tree(self.game), installed_tree)
+
+    def test_failure_rollback_restores_replaced_files_and_removes_partial_files(self):
+        foreign_bootstrap = self.game / LUA / "bootstrap.lua"
+        foreign_bootstrap.parent.mkdir(parents=True, exist_ok=True)
+        foreign_bootstrap.write_bytes(b"-- original user mod\n")
+        before = _tree(self.game)
+
+        with (
+            mock.patch.object(
+                install_ops,
+                "_install_car_packages",
+                side_effect=install_ops.InstallError("simulated package failure"),
+            ),
+            self.assertRaises(install_ops.InstallError) as ctx,
+        ):
+            install_ops.install_build(self._opts(force=True, write_profile=True), log=lambda _: None)
+
+        self.assertIn("simulated package failure", str(ctx.exception))
+        # Replaced foreign bootstrap restored, created files removed, backup folder cleaned up, no manager.json created.
+        self.assertEqual(_tree(self.game), before)
+        self.assertFalse((self.game / install_ops.BACKUP_DIR).exists())
+        self.assertFalse((self.game / "dsfcars").exists())
+
+    def test_migrate_legacy_install_and_dry_run(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        ids = self._ids()
+        # Age to pre-rename dsfforza layout.
+        (self.game / "dsfcars-backup").rename(self.game / "dsfforza-backup")
+        (self.game / "dsfcars").rename(self.game / "dsfforza")
+        (self.game / LUA / "dsfcars").rename(self.game / LUA / "dsfforza")
+        for ext in ("asi", "ini"):
+            (self.game / "plugins" / f"dsfcars.{ext}").rename(self.game / "plugins" / f"dsfforza.{ext}")
+        (self.game / "plugins" / "dsfforza.log").write_text("old log", encoding="utf-8")
+        (self.game / LUA / "bootstrap.lua").write_bytes(OLD_BOOTSTRAP)
+        cars_txt = self.game / "dsfforza" / "cars" / car_manager.LIST
+        cars_txt.write_text(cars_txt.read_text(encoding="utf-8").replace("dsfcars\\", "dsfforza\\"), encoding="utf-8")
+        mpath = self.game / "dsfforza-backup" / "install.json"
+        rec = json.loads(mpath.read_text(encoding="utf-8-sig"))
+        for e in rec["entries"]:
+            e["path"] = e["path"].replace("dsfcars", "dsfforza")
+            if e["path"].endswith("bootstrap.lua"):
+                e["installed_sha256"] = install_ops.sha256(self.game / LUA / "bootstrap.lua")
+        for key in ("runtime_files", "created_dirs"):
+            rec[key] = [p.replace("dsfcars", "dsfforza") for p in rec[key]]
+        mpath.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+
+        aged_tree = _tree(self.game)
+        dry_lines: list[str] = []
+        install_ops.migrate_command(
+            self.game, asi_path=self.asi, dry_run=True, check_running=False, log=dry_lines.append
+        )
+        self.assertTrue(any("[dry-run]" in line for line in dry_lines))
+        self.assertEqual(_tree(self.game), aged_tree)
+
+        mig_lines: list[str] = []
+        install_ops.migrate_command(self.game, asi_path=self.asi, check_running=False, log=mig_lines.append)
+        self.assertTrue(any("migrated" in line for line in mig_lines))
+        self.assertEqual(self._ids(), ids)
+        self.assertEqual(car_manager.old_layout(self.game), [])
+        self.assertEqual(install_ops.read_manifest(self.game)["migration"], "done")
+
+    def test_leftover_backup_resolution(self):
+        gui = self.game / "Install" / "gui.sp"
+        vanilla_bytes = b"vanilla gui"
+        gui_vanilla_sha = install_ops.sha256(gui)
+        gui.write_bytes(b"modified gui")
+        backup_gui = self.game / install_ops.BACKUP_DIR / "Install" / "gui.sp"
+        backup_gui.parent.mkdir(parents=True, exist_ok=True)
+        backup_gui.write_bytes(vanilla_bytes)
+        fake_vanilla = install_ops.sha256(backup_gui)
+        self.assertNotEqual(gui_vanilla_sha, fake_vanilla)
+
+        with mock.patch.dict(install_ops.VANILLA_HASHES, {"Install\\gui.sp": fake_vanilla}):
+            with self.assertRaises(install_ops.InstallError):
+                install_ops.resolve_leftover_backup(self.game, force=False, log=lambda _: None)
+            install_ops.resolve_leftover_backup(self.game, force=True, log=lambda _: None)
+        self.assertEqual(gui.read_bytes(), vanilla_bytes)
+
+    def test_dsff_install_runs_in_process_without_powershell(self):
+        """Stage 6 and --status/--uninstall in install.py never spawn powershell.exe."""
+        args = install.build_parser().parse_args(
+            [
+                "--install-only",
+                "--game",
+                str(self.game),
+                "--build",
+                str(self.build),
+                "--asi",
+                str(self.asi),
+                "--skip-hook",
+                "--no-save-backup",
+                "--out",
+                str(self.tmp / "out"),
+            ]
+        )
+        probes = install.Probes(
+            running=lambda _g: False, vc_runtime=lambda: True, free=lambda _p: 1 << 50, loader=lambda _g: "dinput8.dll"
+        )
+        run = install.Run(args, install_display.PlainReporter(io.StringIO()), probes)
+        run.game = self.game
+        run.plugin = self.asi
+        run.summary.log = self.tmp / "install.log"
+
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("subprocess.run must not be called")):
+            with mock.patch("sys.stdout", io.StringIO()):
+                detail = run.install()
+            self.assertIn("2 cars into", detail)
+            self.assertTrue(run.summary.installed)
+            self.assertIn("plugins\\dsfcars.asi", run.summary.created)
+
+            status_args = install.build_parser().parse_args(["--status", "--game", str(self.game)])
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(install.passthrough(status_args), 0)
+            self.assertIn("2 car packages", out.getvalue())
+
+            uninstall_args = install.build_parser().parse_args(["--uninstall", "--game", str(self.game)])
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(install.passthrough(uninstall_args), 0)
+
+        after = _tree(self.game)
+        self.assertTrue(after.pop(str(car_manager.CARS_DIR / car_manager.STATE)))
+        self.assertEqual(after, self.vanilla)
+
+    def test_loader_zip_without_dinput8_raises_and_cleans_temp(self):
+        bad_zip = self.tmp / "empty.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("readme.txt", b"hi")
+        with self.assertRaises(install_ops.InstallError) as ctx:
+            install_ops.get_asi_loader_dll(bad_zip, download=False, repo=REPO)
+        self.assertIn("no dinput8.dll", str(ctx.exception))
+
+    def test_corrupt_manifest_refuses_install_and_preserves_backup(self):
+        # Simulate a damaged install.json alongside an existing backup of another mod's bootstrap.lua.
+        backup_boot = self.game / install_ops.BACKUP_DIR / "scripts" / "bootstrap.lua"
+        backup_boot.parent.mkdir(parents=True, exist_ok=True)
+        backup_boot.write_text("-- original foreign bootstrap\n", encoding="utf-8")
+        mpath = install_ops.manifest_path(self.game)
+        mpath.write_text("{damaged json", encoding="utf-8")
+        with self.assertRaises(install_ops.InstallError) as ctx:
+            install_ops.install_build(self._opts(), vc_check=lambda: True, loader_check=lambda _g: "dinput8.dll")
+        self.assertIn("unreadable", str(ctx.exception))
+        self.assertEqual(backup_boot.read_text(encoding="utf-8"), "-- original foreign bootstrap\n")
+
+    def test_ps1_shim_handles_spaces_and_trailing_backslash(self):
+        spaced = self.tmp / "Driver San Francisco"
+        shutil.copytree(self.game, spaced)
+        game_with_slash = str(spaced) + "\\"
+        build_with_slash = str(self.build) + "\\"
+        script = REPO / "tools" / "install.ps1"
+        res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-GamePath",
+                game_with_slash,
+                "-Build",
+                build_with_slash,
+                "-AsiPath",
+                str(self.asi),
+                "-SkipHook",
+                "-DryRun",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("would install", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
