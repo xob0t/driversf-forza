@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated: 2026-11-05 (pitch and crossfades, #461)
+Updated: 2026-12-06 (muted HT loops, Part of #571)
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -330,6 +330,65 @@ engine rpm, with "linear" the value p596 = 0 gives:
 - This checks the rpm the bank gets, not what Wwise plays: the VMs' audio is muted, and nobody
   has listened.
 
+## Muted HT loops (Part of #571)
+
+Some ports dropped silent at idle (`DOD_ChargerSRT8_06`) or high rpm (`POR_CarreraGT_03`).
+
+**Cause (confirmed-static, offline-checked).** Because Forza shares one `.fsb` recording
+across many cars, its sound designers disable unwanted subsongs per car in the car's
+`_HT.xml` by setting `volume="0.000000"` on those `<Loop>` entries and widening the adjacent
+active loops' `rpm_min`..`rpm_max` to bridge the gap:
+- `POR_CarreraGT_03` (`10N2_CGT_292_{EngAmb,Exh}_HT.xml`): loop 14 (`8340 rpm`) has
+  `volume="0.000000"` in both emissions, while loop 13 (`7577 rpm`, volume 1.0/0.8) extends
+  up to `rpm_max` 18584 / 13384. Loops 1, 2, 11 (EngAmb) and 9, 11 (Exh) are muted the same
+  way.
+- `DOD_ChargerSRT8_06` (`8N1_SRT8_EngAmb_HT.xml`): loop 0 (`729 rpm`) has
+  `volume="0.000000"`, while loop 1 (`1080 rpm`, volume 0.3) starts at `rpm_min="806"`.
+- `BUS_TOUR_12` / `KEN_T440_12` (`Traffic_8D1_Duramax_EngAmb_HT.xml`): 3 loops total; loop 1
+  (`1508 rpm`) has `volume="0.000000"`, while loop 0 (`735 rpm`) runs to `rpm_max="3000"` and
+  loop 2 (`1978 rpm`) starts at `rpm_min="546"`.
+
+Across all 721 cars (FH1, FM4 disc 1+2, 16 FM4 DLC packs), `<Loop volume>` takes 1,001 exact
+`0.0` entries, 0 negative entries, and 21 small positive entries (`0.01..0.04`, intentionally
+quiet idle loops whose neighbours are not widened). No emission on any car has all loops
+`volume <= 0`.
+
+Before this fix, `forza_engine` and `pick_loops` kept `volume <= 0` loops, and `build_sound`
+multiplied their PCM by `0.0` and encoded all-zero silence into the bank:
+- On the 717 Forza-sound cars, 279 cars (315 sets, 501 slots) had at least one zero-volume
+  slot, and 22 cars had both Set A and Set B silent on the exact same slot (`POR_CarreraGT_03`
+  [7], `AUD_R8GT_11` [0, 1], `FER_599_06` [0, 1], `FOR_GT_05` [1, 2], `MCL_59_MP412C_11`
+  [1, 2], `TVR_Sagaris_05` [0, 1], `BUS_TOUR_12` [5, 6], `KEN_T440_12` [5], `LEX_CT200h_11`
+  [0..4], etc.).
+
+**Rule** (`engine_sound.forza_engine`, `engine_sound.pick_loops`):
+- `forza_engine` skips HT loops with `volume <= 0` before reading their WAVs; if every loop in
+  an emission is muted, that emission is recorded in `missing` so `pick_emissions` falls back
+  to another audible emission (or to the host bank if none is audible).
+- `pick_loops` also filters `volume > 0` first (falling back to all inputs only if every loop
+  passed directly to it is muted), before applying the `redline * 1.1` cap or synthetic gap
+  splitting.
+
+**Roster effect (offline-checked, 717 Forza-sound cars):**
+- Zero-volume slots: 279 cars (501 slots; 22 cars simultaneously silent on both sets) → 0 cars
+  (0 slots).
+- Cars changed: 279 (315 sets); emission choice changed on 0 cars; 17 sets newly use
+  `pick_loops`'s synthetic split of active loops (e.g. `BUS_TOUR_12`/`KEN_T440_12` splitting
+  their 2 active loops `[735, 1978]` instead of duplicating muted loop `1508`).
+- `pitch_error` over each car's span: median 5.5 → 5.4 cents (p95 9.2, max 12.6 unchanged);
+  `detune` stays 0.0 cents on all 717 cars.
+- `pitch_main`: median 0.788..1.257 → 0.772..1.247; extremes widen from 0.313..2.382 to
+  0.196..3.052 (`pitch`: 0.311..3.279 → 0.196..5.086). The high extreme (`3.052` on the
+  Vipers using `10N2_SRT10_EngAmb`, whose active loops jump `529 → 2721 rpm` across muted
+  loops 1 and 2) was previously hidden because a zero-PCM slot sat between them.
+- **Hybrid note (`LEX_CT200h_11`, see #497):** uses FM4's Prius HT files
+  (`4N0_AusMini_Prius_EngAmb_HT.xml`, `4N2_SVTF_Prius_Exh_HT.xml`), which mute loops 0..8
+  (923..3849 rpm) without widening loop 9's `rpm_min` (electric drive at low rpm). Filtering
+  `volume <= 0` leaves 4 usable active EngAmb loops (`4433..6011`) and 5 Exh loops
+  (`3876..6024`), so the lowest active loop is pitched down to `0.196×`/`0.224×` at idle
+  (`869 rpm`) instead of playing silence below ~4400 rpm. Proper hybrid/electric low-rpm
+  handling belongs with #497.
+
 ## Routes, ranked
 
 1. **(a) Media swap into a host bank, with curve retune.** Done, offline, and in the build (below).
@@ -380,10 +439,11 @@ engine rpm, with "linear" the value p596 = 0 gives:
    fallback. So a V8 gets a V8's bank, with its backfire pop, gear events and
    shared layers. The visual host's own bank is used when it is the best
    engine match; a granular host's GRBK is dropped.
-3. **Loops.** As many as the template set has slots (`pick_loops`); a car
-   with fewer usable loops (the Durango: 5 Exh loops) gets the largest rpm
-   gap split by a copy of its lower loop resampled to the gap's geometric
-   middle, instead of duplicate loops at one rpm.
+3. **Loops.** Only audible (`volume > 0`) HT loops are read (`forza_engine`) and
+   selected (`pick_loops`, "Muted HT loops"). As many as the template set has slots
+   are picked; a car with fewer usable loops (the Durango: 5 Exh loops) gets the
+   largest rpm gap split by a copy of its lower loop resampled to the gap's
+   geometric middle, instead of duplicate loops at one rpm.
 4. **Pitch.** Curves and crossfades as in "Pitch and crossfades"; the VO3D's p596 becomes 0
    with the Forza bank, and the bank is built for the car's p40, p42 and p364.
 5. **Engine type.** VSVH+4C from the Forza cylinder count and layout
