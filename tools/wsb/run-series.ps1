@@ -170,7 +170,7 @@ if ($Vm) {
 }
 
 # Unless every archive's -Overlay brings its own plugins\DriverNGHook.asi, run-test.ps1 copies
-# the pinned DriverNGHook from out\tools-dl\dnghook-0.7.2-fix1\plugins. Ensure it is cached
+# the pinned DriverNGHook from out\tools-dl\dnghook-0.7.2-fix2\plugins. Ensure it is cached
 # here on the host before taking a VM slot so a missing download never wastes a VM launch.
 $needsDefaultHook = $false
 for ($i = 0; $i -lt $Archives.Count; $i++) {
@@ -181,7 +181,7 @@ for ($i = 0; $i -lt $Archives.Count; $i++) {
     }
 }
 if ($needsDefaultHook) {
-    $hookAsi = Join-Path $repo 'out\tools-dl\dnghook-0.7.2-fix1\plugins\DriverNGHook.asi'
+    $hookAsi = Join-Path $repo 'out\tools-dl\dnghook-0.7.2-fix2\plugins\DriverNGHook.asi'
     if (-not (Test-Path -LiteralPath $hookAsi)) {
         'fetching pinned DriverNGHook into out\tools-dl...'
         & uv run --project $repo dsff thirdparty fetch dnghook

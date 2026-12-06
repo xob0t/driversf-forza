@@ -90,7 +90,7 @@ checked against its SHA-256 (they are not in the zip):
 | --- | --- | --- |
 | [uv](https://docs.astral.sh/uv/) | 0.13.5 | runs the installer with its own Python (only if uv is missing) |
 | [vgmstream](https://github.com/vgmstream/vgmstream) | r2117 | decoding Forza's engine sound |
-| [DriverNGHook](https://github.com/xob0t/DriverNGToolkit) | 0.7.2-fix1 | runs the Lua that registers the cars (only if not installed; fork carrying fixes for upstream [#2](https://github.com/ReHamster/DriverNGToolkit/issues/2), [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3) and [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4)) |
+| [DriverNGHook](https://github.com/xob0t/DriverNGToolkit) | 0.7.2-fix2 | runs the Lua that registers the cars (only if not installed; fork carrying fixes for upstream [#2](https://github.com/ReHamster/DriverNGToolkit/issues/2), [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3), [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4) and [#5](https://github.com/ReHamster/DriverNGToolkit/issues/5)) |
 | [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) | v9.7.4 | loads DriverNGHook and the dsfcars plugin (only if the game has no ASI loader) |
 
 ### The car manager: cars and traffic

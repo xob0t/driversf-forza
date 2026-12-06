@@ -669,7 +669,7 @@ try {
                 # install.ps1 leaves a DriverNGHook it finds alone: an -Overlay that brings its own build
                 # (Felony Rework's) keeps it, and the pinned DriverNGHook stays out.
                 if ($Hook -and -not $overlayHook) {
-                    $hookPlugins = Join-Path $RepoDir 'out\tools-dl\dnghook-0.7.2-fix1\plugins'
+                    $hookPlugins = Join-Path $RepoDir 'out\tools-dl\dnghook-0.7.2-fix2\plugins'
                     if (-not (Test-Path (Join-Path $hookPlugins 'DriverNGHook.asi'))) {
                         throw "DriverNGHook not cached at $hookPlugins; run 'uv run dsff thirdparty fetch dnghook' (run-series.ps1 fetches it automatically)"
                     }
