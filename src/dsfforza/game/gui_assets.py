@@ -52,6 +52,7 @@ import numpy as np
 
 from dsfforza import REPO
 from dsfforza.formats import chnk, xds
+from dsfforza.formats import dds as dds_fmt
 from dsfforza.formats.vehicle_mesh import child, payload
 from dsfforza.game import game_paths
 
@@ -864,8 +865,6 @@ def vanilla_picture_names() -> list[str]:
 
 def vanilla_pictures(gui: Path | None = None) -> list[Image]:
     gui = gui or vanilla_file("Install/gui.sp")
-    from dsfforza.convert import dsf_materials as dm
-
     out = []
     with gui.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
@@ -873,7 +872,7 @@ def vanilla_pictures(gui: Path | None = None) -> list[Image]:
             dds = find_picture(stream, root, name)
             if dds is None:
                 continue
-            w, h, px = dm.decode_dds(dds)
+            w, h, px = dds_fmt.decode_dds(dds)
             if (w, h) == PICTURE_SIZE:
                 out.append(Image(w, h, px))
     return out
@@ -1036,28 +1035,12 @@ def preview_rgba(picture: Image) -> bytearray:
 
 def picture_dds(img: Image, template: bytes | None = None) -> bytes:
     """512 x 256 DXT5 without mips, header like the vanilla pictures'."""
-    from dsfforza.convert import dsf_materials as dm
-
-    dds = bytearray(dm.dds_file(img.px, img.w, img.h, 1, template))
+    dds = bytearray(dds_fmt.dds_file(img.px, img.w, img.h, 1, template))
     struct.pack_into("<I", dds, 28, 0)  # vanilla pictures: mip count 0
     return bytes(dds)
 
 
 # --- software render of a converted car (car_render.py) ---------------------------------
-
-_ROOTS: dict = {}
-
-
-def _root_entries(archive: Path, stream) -> list:
-    """The archive's root entries, read once per file version (render_car runs once per
-    car, and a batch archive is a few GB)."""
-    st = archive.stat()
-    key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
-    if key not in _ROOTS:
-        _ROOTS.clear()
-        _ROOTS[key] = chnk.read_chunk(stream, 0).entries
-    return _ROOTS[key]
-
 
 RENDER_SIZE = (1000, 560)  # about 2.4 x the car's size in the picture: the fit averages it down
 
@@ -1130,13 +1113,11 @@ def picture_tone(picture: Image, backdrop: Image) -> dict[str, float]:
 
 
 def read_picture(gui: Path, name: str) -> Image | None:
-    from dsfforza.convert import dsf_materials as dm
-
     with gui.open("rb") as stream:
         dds = find_picture(stream, chnk.read_chunk(stream, 0), name)
     if dds is None:
         return None
-    return Image(*dm.decode_dds(dds))
+    return Image(*dds_fmt.decode_dds(dds))
 
 
 def _vanilla_score(target):
@@ -1200,9 +1181,7 @@ def fit_cameras(manifest: Path | None = None, names: list[str] | None = None, lo
             for name in names or vanilla_picture_names():
                 dds = find_picture(stream, root, name)
                 if dds is not None and name in spool:
-                    from dsfforza.convert import dsf_materials as dm
-
-                    jobs.append((name, spool[name], Image(*dm.decode_dds(dds))))
+                    jobs.append((name, spool[name], Image(*dds_fmt.decode_dds(dds))))
         for name, sid, picture in jobs:
             scene = car_render.load_scene(archive, sid, interior=False)
             score, cam = car_render.fit_camera(scene, _vanilla_score(vanilla_car_mask(picture, backdrop)))
@@ -1258,8 +1237,6 @@ def measure_layout(names: list[str] | None = None, log=print) -> dict:
     "Picture layout"): per picture the best 1:1 match of each glyph in the left strip and the
     cell corner it implies (the match less the record's offsets); the medians of the matches
     under LAYOUT_MATCH. And how well a badge box predicts the vanilla badges' sizes."""
-    from dsfforza.convert import dsf_materials as dm
-
     sheet, records = glyph_images()
     px = sheet.array()
     by_picture: dict[str, tuple[int, int]] = {}
@@ -1274,7 +1251,7 @@ def measure_layout(names: list[str] | None = None, log=print) -> dict:
             dds = find_picture(stream, root, name) if name in by_picture else None
             if dds is None:
                 continue
-            w, h, data = dm.decode_dds(dds)
+            w, h, data = dds_fmt.decode_dds(dds)
             picture = np.frombuffer(bytes(data), np.uint8).reshape(h, w, 4)
             for kind, code, region in zip(
                 ("badge", "plate"), by_picture[name], ((0, 20, 150, 200), (0, 100, 150, 220))
@@ -1372,8 +1349,6 @@ def glyph_images(fonts: Path | None = None) -> tuple[Image, dict]:
     fonts = fonts or vanilla_file("media/Fonts.fchunk")
     """The vehicles_font texture pages stacked top to bottom (page order), and
     the glyph records (y within its page)."""
-    from dsfforza.convert import dsf_materials as dm
-
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
         _, pk = font_package(stream, root)
@@ -1384,7 +1359,7 @@ def glyph_images(fonts: Path | None = None) -> tuple[Image, dict]:
             if t.tag == "TEXC"
         }
     pages = struct.unpack_from("<I", fntd, 0)[0]
-    images = [Image(*dm.decode_dds(textures[fntd[0x20 + 16 * p : 0x28 + 16 * p]])) for p in range(pages)]
+    images = [Image(*dds_fmt.decode_dds(textures[fntd[0x20 + 16 * p : 0x28 + 16 * p]])) for p in range(pages)]
     sheet = Image(max(i.w for i in images), sum(i.h for i in images))
     y = 0
     for img in images:
@@ -1440,10 +1415,8 @@ def _font_uid(n: int, used: set) -> bytes:
 
 def _dxt5_sparse(img: Image) -> bytes:
     """DXT5 of an image that is mostly transparent: empty 4 x 4 blocks get one
-    precomputed block, the rest dsf_materials.encode_dxt5."""
-    from dsfforza.convert import dsf_materials as dm
-
-    empty = dm.encode_dxt5(bytes(64), 4, 4)
+    precomputed block, the rest dds.encode_dxt5."""
+    empty = dds_fmt.encode_dxt5(bytes(64), 4, 4)
     out = bytearray()
     w = img.w
     for by in range(0, img.h, 4):
@@ -1452,7 +1425,7 @@ def _dxt5_sparse(img: Image) -> bytes:
             if not any(r[3::4].count(0) != 4 for r in rows):
                 out += empty
             else:
-                out += dm.encode_dxt5(b"".join(rows), 4, 4)
+                out += dds_fmt.encode_dxt5(b"".join(rows), 4, 4)
     return bytes(out)
 
 
@@ -1482,8 +1455,6 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     in the font's DRSP with its UID in MDID and in FNTD's page table.
     `textures` ({u64 UID: DDS}, e.g. the garage card emblem) ride along as
     more TEXCs in the DRSP (in MDID, not in FNTD)."""
-    from dsfforza.convert import dsf_materials as dm
-
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
         index, pk = font_package(stream, root)
@@ -1537,11 +1508,11 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
                 CELL,
                 0,
             ]
-        new_dds = bytearray(dds[: dm.DDS_HEADER_SIZE])
+        new_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
         struct.pack_into("<I", new_dds, 12, new_height)
         struct.pack_into("<I", new_dds, 20, width * new_height)  # linear size (DXT5: 1 byte per texel)
-        new_dds += dds[dm.DDS_HEADER_SIZE : dm.DDS_HEADER_SIZE + width * height]
-        new_dds += dm.encode_dxt5(extra.px, width, extra.h)
+        new_dds += dds[dds_fmt.DDS_HEADER_SIZE : dds_fmt.DDS_HEADER_SIZE + width * height]
+        new_dds += dds_fmt.encode_dxt5(extra.px, width, extra.h)
         dxtc.payload = bytes(new_dds)
     else:
         placed0 = {}
@@ -1571,7 +1542,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
         for n, sheet in enumerate(sheets):
             uid = _font_uid(n, used_uids)
             used_uids.add(uid)
-            page_dds = bytearray(dds[: dm.DDS_HEADER_SIZE])
+            page_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
             struct.pack_into("<I", page_dds, 12, new_height)
             struct.pack_into("<I", page_dds, 20, width * new_height)
             page_dds += _dxt5_sparse(sheet)
@@ -2598,14 +2569,12 @@ def main(argv: list[str] | None = None) -> None:
         report = glyph_test(args.out, [int(i) for i in args.ids.split(",") if i], args.plates, args.badges)
         print(__import__("json").dumps(report, indent=1))
     elif args.cmd == "extract":
-        from dsfforza.convert import dsf_materials as dm
-
         args.gui = args.gui or vanilla_file("Install/gui.sp")
         with args.gui.open("rb") as stream:
             dds = find_picture(stream, chnk.read_chunk(stream, 0), args.name)
         if dds is None:
             raise SystemExit(f"{args.name}: not in {args.gui}")
-        w, h, px = dm.decode_dds(dds)
+        w, h, px = dds_fmt.decode_dds(dds)
         xds.write_png(args.png, w, h, px)
     elif args.cmd == "layout":
         import json

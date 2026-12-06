@@ -20,10 +20,16 @@ from pathlib import Path
 
 import numpy as np
 
+from dsfforza.formats import chnk
 from dsfforza.harness import render_compare as rc
 
 VISUAL_NONR = ("MODL", "UPVH", "SPSR")  # NONR children that change how a car looks
 CHANGED = 6.0  # delta E of a pixel that counts as changed
+
+
+def _roots(archive: Path) -> list:
+    with archive.open("rb") as stream:
+        return chnk.read_root(stream).entries
 
 
 def _digest_entry(stream, entry, h) -> None:
@@ -45,7 +51,7 @@ def visual_digests(build: Path, cars: list[dict]) -> dict[str, str]:
     archive = Path(build) / "dngvehicles.sp"
     if archive.is_file():
         stream = archive.open("rb")
-        roots = rc.roots_of(archive)
+        roots = chnk.read_root(stream).entries
     else:
         found = rc.merge_plan(build)
         if found is None:
@@ -151,7 +157,7 @@ def compare_builds(before: Path, after: Path, car: dict, out: Path, views, size,
         return res
     try:
         arch_a, arch_b = Path(car["archive_before"]), Path(car["archive_after"])
-        roots_a, roots_b = rc.roots_of(arch_a), rc.roots_of(arch_b)
+        roots_a, roots_b = _roots(arch_a), _roots(arch_b)
         pa = rc.build_pair(arch_a, roots_a, car["before_spool_id"], media, rep_a)
         pb = rc.build_pair(arch_b, roots_b, car["spool_id"], media, rep_b)
         metrics_a, metrics_b, changes = {}, {}, []

@@ -223,8 +223,7 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
     The tyres are the axles' Data_Car sizes as convert draws them (axle_fits)."""
     import numpy as np
 
-    from dsfforza.convert import wheel_fit
-    from dsfforza.convert.forza2dsf.wheels import axle_fits, axle_tyres
+    from dsfforza.convert.forza2dsf.wheels import axle_fits, axle_tyres, in_band, measure_wheel
 
     key = (str(car.folder), car.name, round(mid_z, 5), round(wheelbase, 5), tuple(round(t, 5) for t in track))
     key += (round(ride_height, 5),)
@@ -248,11 +247,11 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
         z = mid_z + (-1 if axle == "front" else 1) * wheelbase / 2  # Forza's front is at -z
         for side in (1.0, -1.0):
             centre = np.array([side * (track[k] - w) / 2, -ride_height + r, z])
-            m = wheel_fit.measure_wheel(tris, centre, r, w, side)
+            m = measure_wheel(tris, centre, r, w, side)
             if m is None:
                 continue
-            count += wheel_fit.in_band("top_gap_mm", axle, None if m[3] is None else m[3] * 1000)
-            count += wheel_fit.in_band("lateral_mm", axle, None if m[4] is None else m[4] * 1000)
+            count += in_band("top_gap_mm", axle, None if m[3] is None else m[3] * 1000)
+            count += in_band("lateral_mm", axle, None if m[4] is None else m[4] * 1000)
     _FIT_CACHE[key] = count
     return count
 

@@ -45,9 +45,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dsfforza.formats.chnk import Entry, read_chunk
-from dsfforza.formats.vehicle_mesh import child, payload
-from dsfforza.formats.vehicles import find, parse_sslp
+from dsfforza.formats.chnk import Entry, child, find, leaf_bytes, read_chunk
+from dsfforza.formats.vehicles import parse_sslp
 
 RECORD_SIZE = 0x50
 HEADER_SIZE = 0x60
@@ -194,13 +193,80 @@ def parse(data: bytes) -> Hierarchy:
     return h
 
 
+# --- hierarchy tree -------------------------------------------------------------
+
+
+def parents(h: Hierarchy) -> list[int | None]:
+    """Record index -> its parent's (depth-first, subtree sizes)."""
+    out: list[int | None] = [None] * len(h.records)
+    stack: list[tuple[int, int]] = []
+    for r in h.records:
+        while stack and stack[-1][1] <= r.index:
+            stack.pop()
+        out[r.index] = stack[-1][0] if stack else None
+        stack.append((r.index, r.index + r.subtree))
+    return out
+
+
+def read_tree_fields(raw: bytes | bytearray) -> tuple[int, int, int]:
+    """(+0x0C bit 0, +0x16, +0x18) of one raw UPVH record."""
+    return (struct.unpack_from("<H", raw, 0x0C)[0] & 1,) + struct.unpack_from("<HH", raw, 0x16)
+
+
+def tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
+    """Per raw record, what vanilla hierarchies write from the tree's shape (10,944 of
+    10,959 vanilla records; the rest are the list's last record and three headlights):
+    +0x0C bit 0, set if the record has a part (type 1) child; +0x18, how many hinged
+    records among it and its ancestors end their subtree where its own ends (the hinge
+    transforms the engine pops there); +0x16, the same on a leaf but the list's last,
+    else 0. A door left with bit 0 and no mirror crashed forceOpenPanels, and so did a
+    mirror moved under the chassis with its old pop counts (research/damage.md)."""
+    sub = sub_of or [struct.unpack_from("<H", r, 0x14)[0] for r in records]
+    par: list[int | None] = [None] * len(records)
+    stack: list[tuple[int, int]] = []
+    for k in range(len(records)):
+        while stack and stack[-1][1] <= k:
+            stack.pop()
+        par[k] = stack[-1][0] if stack else None
+        stack.append((k, k + sub[k]))
+    out = []
+    for k in range(len(records)):
+        kids, c = [], k + 1
+        while c < k + sub[k]:
+            kids.append(struct.unpack_from("<H", records[c], 0x08)[0])
+            c += sub[c]
+        end, pops, x = k + sub[k], 0, k
+        while x is not None:
+            pops += struct.unpack_from("<h", records[x], 0x1C)[0] >= 0 and x + sub[x] == end
+            x = par[x]
+        leaf = pops if sub[k] == 1 and end < len(records) else 0
+        out.append((int(1 in kids), leaf, pops))
+    return out
+
+
+def retree(h: Hierarchy, records: bytearray, source: list[int]) -> bytearray:
+    """``records`` (the edited list, raw) with the fields that follow the tree's shape
+    (``tree_fields``: +0x0C bit 0, the hinge pop counts +0x16/+0x18) written again for
+    the new tree, on every record whose source (``source[k]``, its index in ``h``)
+    followed them (a few vanilla exporter quirks stay)."""
+    size = RECORD_SIZE
+    old = [r.raw for r in h.records]
+    before = tree_fields(old)
+    raw = [records[k * size : (k + 1) * size] for k in range(len(records) // size)]
+    for k, (r, fields) in enumerate(zip(raw, tree_fields(raw), strict=True)):
+        if read_tree_fields(old[source[k]]) == before[source[k]]:
+            struct.pack_into("<H", r, 0x0C, (struct.unpack_from("<H", r, 0x0C)[0] & ~1) | fields[0])
+            struct.pack_into("<HH", r, 0x16, *fields[1:])
+    return bytearray(b"".join(raw))
+
+
 # --- archive access -------------------------------------------------------------
 
 
 def entries_for(stream, root_entries: list[Entry], spool_id: int | None, vehc: int | None) -> dict[int, Entry]:
     """Kind -> VEHC entry for a vehicle, from its spool ID (or the full entry's VEHC index)."""
     ssic = find(root_entries, "SSIC")
-    records = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
+    records = parse_sslp(leaf_bytes(stream, find(find(ssic.children, "NONR").children, "SSLP")))
     if spool_id is None:
         spool_id = next(sid for sid, index, kind in records if index == vehc and kind == 0)
     by_id = {sid: index for sid, index, _ in records}
@@ -220,7 +286,7 @@ def drsp_uids(stream, vehc: Entry) -> list[tuple[str, int, str, bytes]]:
         if c.tag not in header:
             continue
         sub = child(c, header[c.tag])
-        d = sub.payload if sub.payload is not None else payload(stream, sub)
+        d = leaf_bytes(stream, sub)
         out.append((c.tag, n, "uid", d[:8]))
         if c.tag == "SBMC":
             out += [
@@ -232,7 +298,7 @@ def drsp_uids(stream, vehc: Entry) -> list[tuple[str, int, str, bytes]]:
             # MARP: {char name[32], u8 value[16], u32 type}; type 9 holds a texture UID.
             for marc in (m for m in c.children if m.tag == "MARC"):
                 for marp in (m for m in marc.children if m.tag == "MARP"):
-                    p = marp.payload if marp.payload is not None else payload(stream, marp)
+                    p = leaf_bytes(stream, marp)
                     for k in range(0, len(p) - 51, 52):
                         if struct.unpack_from("<I", p, k + 48)[0] == 9:
                             out.append((c.tag, n, "texture", p[k + 32 : k + 40]))
@@ -252,8 +318,7 @@ def shared_uids(stream, root_entries: list[Entry]) -> set[bytes]:
     return out
 
 
-def _leaf(stream, entry: Entry) -> bytes:
-    return entry.payload if entry.payload is not None else payload(stream, entry)
+_leaf = leaf_bytes
 
 
 def defined_by(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
@@ -401,8 +466,8 @@ def cmd_summary(args: argparse.Namespace) -> None:
         root = read_chunk(stream, 0)
         kinds = entries_for(stream, root.entries, args.id, args.vehc)
         full = kinds[0]
-        h = parse(payload(stream, child(child(full, "NONR"), "UPVH")))
-        modl = modl_part_uids(payload(stream, child(child(full, "NONR"), "MODL")))
+        h = parse(leaf_bytes(stream, child(child(full, "NONR"), "UPVH")))
+        modl = modl_part_uids(leaf_bytes(stream, child(child(full, "NONR"), "MODL")))
     print(
         f"UPVH '{full.name}': model {h.model_uid.hex()}, type {h.type}, {len(h.records)} records, "
         f"hierarchy ID {h.hierarchy_id}, PDL {h.pdl_size:#x} at {h.pdl_offset:#x}"
@@ -507,11 +572,11 @@ def lint_vehicle(
     stream, root_entries = ctx.stream, ctx.entries
     kinds = entries_for(stream, root_entries, spool_id, vehc)
     full = kinds[0]
-    h = parse(payload(stream, child(child(full, "NONR"), "UPVH")))
-    parts = {kind: modl_part_uids(payload(stream, child(child(e, "NONR"), "MODL"))) for kind, e in kinds.items()}
+    h = parse(leaf_bytes(stream, child(child(full, "NONR"), "UPVH")))
+    parts = {kind: modl_part_uids(leaf_bytes(stream, child(child(e, "NONR"), "MODL"))) for kind, e in kinds.items()}
     uids = {kind: drsp_uids(stream, e) for kind, e in kinds.items()}
     cross = None if args.allow_shared else foreign_uids(stream, root_entries, kinds, ctx.owners, facts)
-    modls = {kind: payload(stream, child(child(e, "NONR"), "MODL")) for kind, e in kinds.items()}
+    modls = {kind: leaf_bytes(stream, child(child(e, "NONR"), "MODL")) for kind, e in kinds.items()}
     # Converted glass must sit in its window's slot of the shared glass
     # texture, or the damage states draw cracks and holes across the window.
     from dsfforza.convert import glass
@@ -533,7 +598,7 @@ def lint_vehicle(
             else next(
                 sid
                 for sid, index, kind in parse_sslp(
-                    payload(stream, find(find(find(root_entries, "SSIC").children, "NONR").children, "SSLP"))
+                    leaf_bytes(stream, find(find(find(root_entries, "SSIC").children, "NONR").children, "SSLP"))
                 )
                 if index == vehc and kind == 0
             )
@@ -555,12 +620,10 @@ def lint_vehicle(
     # +0x0C bit 0 and the hinge pop counts +0x16/+0x18 follow the tree's shape; an
     # inserted or moved record that left them stale crashed the game (research/damage.md).
     # Hosts 210 and 217 keep a vanilla exporter quirk on three headlight records.
-    from dsfforza.convert import damage
-
     stray = [
         r.index
-        for r, fields in zip(h.records, damage._tree_fields([r.raw for r in h.records]), strict=True)
-        if damage._read_tree_fields(r.raw) != fields and r.role not in (50, 51)
+        for r, fields in zip(h.records, tree_fields([r.raw for r in h.records]), strict=True)
+        if read_tree_fields(r.raw) != fields and r.role not in (50, 51)
     ]
     report(not stray, f"records' +0x0C bit 0, +0x16, +0x18 follow the tree (not: records {stray})")
     # Hosts with several chassis records (172: roles 257 and 256) draw a variant

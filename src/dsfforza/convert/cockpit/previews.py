@@ -47,6 +47,7 @@ def _entry_triangles(
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import vehicle_mesh as vm
     from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.dds import decode_dds
     from dsfforza.formats.vehicle_mesh import child, payload
 
     _, mesh = vm.load(archive, vehc_index)
@@ -59,9 +60,7 @@ def _entry_triangles(
                     continue
                 for e in child(child(root.entries[i], "MDXN"), "DRSP").children:
                     if e.tag == "TEXC":
-                        textures[payload(stream, child(e, "UIDC"))[:8]] = dm.decode_dds(
-                            payload(stream, child(e, "DXTC"))
-                        )
+                        textures[payload(stream, child(e, "UIDC"))[:8]] = decode_dds(payload(stream, child(e, "DXTC")))
                     elif e.tag == "MACO":
                         info = dm.material_info(stream, e)
                         materials[info["uid"]] = info
@@ -234,11 +233,11 @@ def needle_survey(archive: Path, manifest: Path | None = None, cars: list[int] |
 def gauge_pose(upvh_data: bytes, vo3d_data: bytes, mph: float, rpm: float) -> dict[int, tuple]:
     """gauge id -> (pivot, axis, degrees) as the engine draws the needles at
     this speed and engine speed (FUN_00891670 inputs, FUN_008A2610 turn)."""
-    from dsfforza.build import handling
     from dsfforza.formats import upvh
+    from dsfforza.formats.vo3d import VO3D
 
     h = upvh.parse(upvh_data)
-    v = handling.VO3D.parse(vo3d_data)
+    v = VO3D.parse(vo3d_data)
     lo, hi = v.params.get(SPEED_FLOOR_PARAM, 0.0), v.params.get(SPEED_DIAL_PARAM, 255.0)
     inputs = {1: min(max(rpm, v.get(40)), v.get(42)) * 0.0002, 2: min(max(abs(mph), lo), hi) * 0.0125}
     out = {}

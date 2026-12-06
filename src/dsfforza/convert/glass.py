@@ -1390,8 +1390,8 @@ def _texture():
     if png.exists():
         im = Image.open(png).convert("RGBA")
         return im.width, im.height, im.tobytes()
-    from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats.chnk import read_chunk, walk
+    from dsfforza.formats.dds import decode_dds
     from dsfforza.formats.vehicle_mesh import child, payload
     from dsfforza.game import game_paths
 
@@ -1400,7 +1400,7 @@ def _texture():
         ssic = next(e for e in root.entries if e.tag == "SSIC")
         for _, e in walk(ssic.children):
             if e.tag == "TEXC" and payload(s, child(e, "UIDC"))[:8] == GLASS_TEXTURE:
-                return dm.decode_dds(payload(s, child(e, "DXTC")))
+                return decode_dds(payload(s, child(e, "DXTC")))
     raise FileNotFoundError("glass texture")
 
 

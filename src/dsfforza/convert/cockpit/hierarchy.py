@@ -27,6 +27,7 @@ from dsfforza.convert.cockpit.geometry import (
     section_points,
 )
 from dsfforza.formats import carbin
+from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for cockpit.__init__
 
 # --- DSF hierarchy and camera --------------------------------------------------------
 
@@ -161,7 +162,6 @@ def add_gauge_records(upvh_data: bytes, ids) -> tuple[bytes, list[int]]:
     (`*_Digital_Dials`), whose program doesn't read g_InstrumentTransforms, so no
     needle could turn there (research/cockpit.md, "Displays on the steering wheel").
     Returns the new hierarchy and the ids added."""
-    from dsfforza.convert import damage
     from dsfforza.formats import upvh
 
     h = upvh.parse(upvh_data)
@@ -192,20 +192,13 @@ def add_gauge_records(upvh_data: bytes, ids) -> tuple[bytes, list[int]]:
             o = p * upvh.RECORD_SIZE + 0x14
             struct.pack_into("<H", records, o, struct.unpack_from("<H", records, o)[0] + 1)
             p = parent_of(h, p)
-        # The fields that follow the tree's shape (damage._tree_fields: +0x0C bit 0 and
+        # The fields that follow the tree's shape (upvh.tree_fields: +0x0C bit 0 and
         # the hinge pop counts +0x16/+0x18) are written again for the new tree on every
         # record that followed them before. The record that ended the cluster's subtree
         # popped its hinge there; a leaf before the new one pops nothing.
-        raw = [records[k * upvh.RECORD_SIZE : (k + 1) * upvh.RECORD_SIZE] for k in range(len(h.records) + 1)]
-        old = [r.raw for r in h.records]
-        before = damage._tree_fields(old)
-        source = [k if k < at else k - 1 for k in range(len(raw))]
+        source = [k if k < at else k - 1 for k in range(len(h.records) + 1)]
         source[at] = src.index
-        for k, (r, fields) in enumerate(zip(raw, damage._tree_fields(raw), strict=True)):
-            if damage._read_tree_fields(old[source[k]]) == before[source[k]]:
-                struct.pack_into("<H", r, 0x0C, (struct.unpack_from("<H", r, 0x0C)[0] & ~1) | fields[0])
-                struct.pack_into("<HH", r, 0x16, *fields[1:])
-        records = b"".join(raw)
+        records = bytes(upvh.retree(h, records, source))
         entry = bytearray(h.table("seats")[src.seat])
         struct.pack_into("<I", entry, 0x20, gid)
         tables = upvh.HEADER_SIZE + len(h.records) * upvh.RECORD_SIZE
@@ -699,21 +692,12 @@ def camera_params(eye_dsf, marker_x: float) -> dict[int, float]:
     return {430: marker_x - eye_dsf[0], 431: eye_dsf[1], 432: -eye_dsf[2]}
 
 
-def patch_vo3d(vo3d_data: bytes, params: dict[int, float]) -> bytes:
-    from dsfforza.build import handling
-
-    v = handling.VO3D.parse(vo3d_data)
-    v.params.update(params)
-    return v.build()
-
-
 def head_camera(upvh_data: bytes, vo3d_data: bytes) -> tuple[tuple, tuple]:
     """(eye, steering marker) in DSF model space, as the engine computes them."""
-    from dsfforza.build import handling
     from dsfforza.formats import upvh
 
     h = upvh.parse(upvh_data)
     marker = next(r for r in h.records if r.type == 3 and r.role == STEERING_MARKER_ROLE and r.marker >= 0)
     m = struct.unpack_from("<3f", h.table("markers")[marker.marker])
-    v = handling.VO3D.parse(vo3d_data)
+    v = VO3D.parse(vo3d_data)
     return (m[0] - v.get(430), v.get(431), -v.get(432)), m

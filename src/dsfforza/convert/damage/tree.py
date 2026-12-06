@@ -8,6 +8,15 @@ import numpy as np
 
 from dsfforza.convert.damage.core import HULL_TRIM, Box
 from dsfforza.formats import upvh as upvh_mod
+from dsfforza.formats.upvh import (
+    parents as _parents,
+)
+from dsfforza.formats.upvh import (
+    read_tree_fields as _read_tree_fields,
+)
+from dsfforza.formats.upvh import (
+    tree_fields as _tree_fields,
+)
 
 
 def _move_in_turn(data: bytes, records: list, parent) -> bytes | None:
@@ -25,17 +34,6 @@ def _move_in_turn(data: bytes, records: list, parent) -> bytes | None:
         if data is None:
             return None
     return data
-
-
-def _parents(h) -> list[int | None]:
-    """Record index -> its parent's (depth-first, subtree sizes)."""
-    out, stack = [None] * len(h.records), []
-    for r in h.records:
-        while stack and stack[-1][1] <= r.index:
-            stack.pop()
-        out[r.index] = stack[-1][0] if stack else None
-        stack.append((r.index, r.index + r.subtree))
-    return out
 
 
 def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
@@ -114,40 +112,6 @@ def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
             struct.pack_into("<HH", r, 0x16, *fields[1:])
     start, end = upvh_mod.HEADER_SIZE, upvh_mod.HEADER_SIZE + len(raw) * size
     return data[:start] + b"".join(bytes(r) for r in new_raw) + data[end:]
-
-
-def _read_tree_fields(r) -> tuple[int, int, int]:
-    return (struct.unpack_from("<H", r, 0x0C)[0] & 1,) + struct.unpack_from("<HH", r, 0x16)
-
-
-def _tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
-    """Per raw record, what vanilla hierarchies write from the tree's shape (10,944 of
-    10,959 vanilla records; the rest are the list's last record and three headlights):
-    +0x0C bit 0, set if the record has a part (type 1) child; +0x18, how many hinged
-    records among it and its ancestors end their subtree where its own ends (the hinge
-    transforms the engine pops there); +0x16, the same on a leaf but the list's last,
-    else 0. A door left with bit 0 and no mirror crashed forceOpenPanels, and so did a
-    mirror moved under the chassis with its old pop counts (research/damage.md)."""
-    sub = sub_of or [struct.unpack_from("<H", r, 0x14)[0] for r in records]
-    par, stack = [None] * len(records), []
-    for k in range(len(records)):
-        while stack and stack[-1][1] <= k:
-            stack.pop()
-        par[k] = stack[-1][0] if stack else None
-        stack.append((k, k + sub[k]))
-    out = []
-    for k in range(len(records)):
-        kids, c = [], k + 1
-        while c < k + sub[k]:
-            kids.append(struct.unpack_from("<H", records[c], 0x08)[0])
-            c += sub[c]
-        end, pops, x = k + sub[k], 0, k
-        while x is not None:
-            pops += struct.unpack_from("<h", records[x], 0x1C)[0] >= 0 and x + sub[x] == end
-            x = par[x]
-        leaf = pops if sub[k] == 1 and end < len(records) else 0
-        out.append((int(1 in kids), leaf, pops))
-    return out
 
 
 def robust_box(points, trim: float = 0.02) -> Box | None:

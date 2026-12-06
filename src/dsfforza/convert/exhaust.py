@@ -73,6 +73,8 @@ import numpy as np
 
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import upvh as upvh_mod
+from dsfforza.formats.upvh import parents
+from dsfforza.formats.upvh import retree as _retree
 
 ROLE = 0x4D  # UPVH marker role of an exhaust (FUN_0088E310)
 MAX_MARKERS = 4  # slots at spec+0x39A0, 0x2C each, up to the role-0x57 array at +0x3A50
@@ -421,17 +423,6 @@ class HostMarker:
     parent: int | None  # record index of the parent
 
 
-def parents(h) -> dict[int, int | None]:
-    """Record index -> its parent's (depth-first, subtree sizes)."""
-    out, stack = {}, []
-    for r in h.records:
-        while stack and stack[-1][1] <= r.index:
-            stack.pop()
-        out[r.index] = stack[-1][0] if stack else None
-        stack.append((r.index, r.index + r.subtree))
-    return out
-
-
 def host_markers(data: bytes) -> list[HostMarker]:
     h = upvh_mod.parse(data)
     par = parents(h)
@@ -513,26 +504,6 @@ def _unit(v) -> tuple[float, float, float]:
 def _header_counts(out: bytearray, records: int, markers: int) -> None:
     struct.pack_into("<I", out, 0x10, records)
     struct.pack_into("<H", out, 0x28, markers)
-
-
-def _retree(h, records: bytearray, source: list[int]) -> bytearray:
-    """`records` (the edited list, raw) with the fields that follow the tree's shape
-    (damage._tree_fields: +0x0C bit 0, the hinge pop counts +0x16/+0x18) written again
-    for the new tree, on every record whose source (`source[k]`, its index in `h`)
-    followed them (a few vanilla exporter quirks stay). A marker copied after the last
-    leaf of a hinged bumper takes over popping its hinge; the leaf before it pops
-    nothing now (vanilla's (0, 0, 0)). Without this the hinge was popped twice."""
-    from dsfforza.convert import damage
-
-    size = upvh_mod.RECORD_SIZE
-    old = [r.raw for r in h.records]
-    before = damage._tree_fields(old)
-    raw = [records[k * size : (k + 1) * size] for k in range(len(records) // size)]
-    for k, (r, fields) in enumerate(zip(raw, damage._tree_fields(raw), strict=True)):
-        if damage._read_tree_fields(old[source[k]]) == before[source[k]]:
-            struct.pack_into("<H", r, 0x0C, (struct.unpack_from("<H", r, 0x0C)[0] & ~1) | fields[0])
-            struct.pack_into("<HH", r, 0x16, *fields[1:])
-    return bytearray(b"".join(raw))
 
 
 def insert_marker(data: bytes, after: int) -> bytes:

@@ -43,13 +43,13 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza import REPO
+from dsfforza.convert.dsf_common import TYRE_UIDS
 from dsfforza.formats.vehicle_mesh import child, payload
 
 PAINT_UIDS = {bytes.fromhex("001283358afd1027"), bytes.fromhex("10122b9653b14e2a")}
 GLASS_UIDS = {bytes.fromhex("001283369afd1027"), bytes.fromhex("10122b9953b14e2a")}
 INTERIOR_GLASS_UIDS = {bytes.fromhex("0012cc8576953429")}  # GLOBAL_Glass_LOD5: interior windows
 TRIM_UIDS = {bytes.fromhex("0012833b12fe1027"), bytes.fromhex("10122b9753b14e2a")}
-TYRE_UIDS = {bytes.fromhex("00128337b2fd1027"), bytes.fromhex("10122b9b53b14e2a")}
 CHROME_UIDS = {bytes.fromhex("a012f01306d57a2a"), bytes.fromhex("00128338d7fd1027")}
 SHARED_CHASSIS_TEXTURE = bytes.fromhex("00122b73d1fa1227")  # paint, trim and chrome sample it (lights.md)
 PAINT_BLOCK_UV = (0.848, 0.712)  # the (255, 198, 255) paint block of the shared atlas (paint-re.md)
@@ -275,9 +275,9 @@ SHARED_KEEP = 2  # archives whose shared materials stay read (render_compare dif
 
 
 def _decode_texture(stream, texc) -> np.ndarray:
-    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.dds import decode_dds
 
-    w, h, px = dm.decode_dds(payload(stream, child(texc, "DXTC")))
+    w, h, px = decode_dds(payload(stream, child(texc, "DXTC")))
     return (np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4).astype(np.float32)) / 255
 
 
@@ -486,17 +486,17 @@ def _rest_hubs(stream, full, hubs: list) -> list:
     """The hubs where the game draws the wheels of a car at rest: each axle's above its
     hub-table position by the engine's static offset (wheel_clearance.rest_offsets; the
     converter lowers the table by that much, forza2dsf.settle_wheels)."""
-    from dsfforza.build import handling
-    from dsfforza.convert import wheel_clearance
+    from dsfforza.convert.forza2dsf.wheels import rest_offsets
+    from dsfforza.formats.vo3d import VO3D
 
     if len(hubs) < 2:
         return hubs
-    params = handling.VO3D.parse(payload(stream, child(child(full, "NONR"), "VO3D"))).params
+    params = VO3D.parse(payload(stream, child(child(full, "NONR"), "VO3D"))).params
     zs = [float(hub[2]) for hub, _ in hubs]
     mid = sum(zs) / len(zs)
     front = [z for z in zs if z > mid] or [max(zs)]
     rear = [z for z in zs if z <= mid] or [min(zs)]
-    up = wheel_clearance.rest_offsets(params, sum(front) / len(front), sum(rear) / len(rear))
+    up = rest_offsets(params, sum(front) / len(front), sum(rear) / len(rear))
     return [(hub + np.float32([0, up["front" if hub[2] > mid else "rear"], 0]), q) for hub, q in hubs]
 
 
@@ -627,9 +627,9 @@ def _load_scene(
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.game.gui_assets import _root_entries
+    from dsfforza.formats.chnk import read_root
 
-    entries = entries if entries is not None else _root_entries(archive, stream)
+    entries = entries if entries is not None else read_root(stream).entries
     kinds = uv.entries_for(stream, entries, spool_id, None)
     index = {k: entries.index(v) for k, v in kinds.items()}
     shared_mats, shared_tex, decoded = _shared(archive, stream, entries)

@@ -84,6 +84,47 @@ def test_chnk_read_root_reads_a_file_once() -> None:
         assert chnk.read_root(io.BytesIO(archive(b"abc"))) is not chnk.read_root(io.BytesIO(archive(b"abc")))
 
 
+def test_chnk_read_root_lru_and_helpers() -> None:
+    def archive(tag: str, payload: bytes) -> bytes:
+        out = io.BytesIO()
+        chnk.write_chunk(out, None, [_leaf(tag, payload, 2)])
+        return out.getvalue()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [Path(tmp) / f"{k}.sp" for k in range(5)]
+        for k, p in enumerate(paths):
+            p.write_bytes(archive("SSIC", f"car{k}".encode()))
+        # Two archives (e.g. render_diff before + after) stay cached together.
+        with paths[0].open("rb") as s0, paths[1].open("rb") as s1:
+            r0, r1 = chnk.read_root(s0), chnk.read_root(s1)
+            assert chnk.read_root(s0) is r0 and chnk.read_root(s1) is r1
+            leaf = chnk.find(r0.entries, "SSIC")
+            assert chnk.leaf_bytes(s0, leaf) == b"car0"
+            leaf.payload = b"edited"
+            assert chnk.leaf_bytes(s0, leaf) == b"edited"
+            leaf.payload = None
+            parent = chnk.Entry("VEHC", 0, 0, 1, 2, None, children=[leaf])
+            assert chnk.child(parent, "SSIC") is leaf
+            assert chnk.child(parent, "NONE", None) is None
+            assert chnk.find(r0.entries, "NONE", None) is None
+        # Filling past _ROOT_CACHE_SIZE (4) evicts the least recently used entry.
+        for p in paths[2:]:
+            with p.open("rb") as s:
+                chnk.read_root(s)
+        with paths[0].open("rb") as s0:
+            assert chnk.read_root(s0) is not r0
+
+
+def test_vo3d_patch_round_trip() -> None:
+    from dsfforza.formats import vo3d
+
+    raw = vo3d.VO3D(304, {0: 1500.0, 430: 0.1}).build()
+    patched = vo3d.patch_vo3d(raw, {430: 0.25, 431: 0.5})
+    parsed = vo3d.VO3D.parse(patched)
+    assert parsed.spool_id == 304 and parsed.params[0] == 1500.0
+    assert abs(parsed.params[430] - 0.25) < 1e-6 and abs(parsed.params[431] - 0.5) < 1e-6
+
+
 # --- LZX (a minimal verbatim-block encoder) -------------------------------------------
 
 

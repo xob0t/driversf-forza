@@ -9,8 +9,8 @@ import struct
 from dataclasses import dataclass, field
 
 from dsfforza.convert.forza2dsf.builder import Builder, NewSub
-from dsfforza.formats.chnk import Entry
-from dsfforza.formats.vehicle_mesh import child, payload
+from dsfforza.formats.chnk import Entry, child, leaf_bytes
+from dsfforza.formats.vehicle_mesh import payload
 
 
 def lights_template(stream, full: Entry):
@@ -112,11 +112,8 @@ def rebuild_drsp(
     kids = [entry_like(c, {"IXHD": ixhd, "IXDP": ixdp, "IXDT": ixdt}[c.tag]) for c in ixck_t.children]
     new_children.append(entry_like(ixck_t, children=kids))
 
-    def current(e: Entry) -> bytes:  # an edited payload, else the source bytes
-        return e.payload if e.payload is not None else payload(stream, e)
-
-    texture_uids = [current(child(e, "UIDC"))[:8] for e in tex_mat if e.tag == "TEXC"]
-    material_uids = [current(child(e, "MAHE"))[:8] for e in tex_mat if e.tag == "MACO"]
+    texture_uids = [leaf_bytes(stream, child(e, "UIDC"))[:8] for e in tex_mat if e.tag == "TEXC"]
+    material_uids = [leaf_bytes(stream, child(e, "MAHE"))[:8] for e in tex_mat if e.tag == "MACO"]
     mdid_uids = (
         texture_uids + material_uids + [s.uid for s in builder.subs] + [vb_uid[s] for s in builder.buffers] + [ib_uid]
     )
@@ -433,14 +430,14 @@ def settle_wheels(stream, full: Entry, log=print) -> dict:
     Runs on the final VO3D (after the handling). The CoG height p30 (and p599) comes down
     with the hubs by the axles' mean, so the physics, which sees the hierarchy relative to
     the CoG, is unchanged and the body rises; the VO3D camera mounts rise with it."""
-    from dsfforza.build import handling
-    from dsfforza.convert import wheel_clearance
+    from dsfforza.convert.forza2dsf.wheels import rest_offsets
     from dsfforza.formats import upvh as upvh_mod
+    from dsfforza.formats.vo3d import VO3D
 
     nonr = child(full, "NONR")
     upvh_entry, vo3d_entry = child(nonr, "UPVH"), child(nonr, "VO3D")
     data = payload(stream, upvh_entry)
-    vo3d = handling.VO3D.parse(payload(stream, vo3d_entry))
+    vo3d = VO3D.parse(payload(stream, vo3d_entry))
     hubs = [w[:3] for w in upvh_mod.parse(data).vec4s("wheels")]
     mid = sum(h[2] for h in hubs) / len(hubs)
     front = [h for h in hubs if h[2] > mid]
@@ -451,7 +448,7 @@ def settle_wheels(stream, full: Entry, log=print) -> dict:
         return sum(values) / len(values)
 
     front_z, rear_z = mean(h[2] for h in front), mean(h[2] for h in rear)
-    up = wheel_clearance.rest_offsets(vo3d.params, front_z, rear_z)
+    up = rest_offsets(vo3d.params, front_z, rear_z)
     report = {"front_mm": round(up["front"] * 1000, 1), "rear_mm": round(up["rear"] * 1000, 1)}
     if max(abs(up["front"]), abs(up["rear"])) < 0.001:
         return report

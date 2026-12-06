@@ -195,20 +195,6 @@ class BuildArchives:
             self.shards.close()
 
 
-_ROOTS: dict = {}  # a process's root entries by archive (gui_assets._root_entries keeps one)
-
-
-def roots_of(archive: Path) -> list:
-    """The root entries of an archive, read once per process."""
-    from dsfforza.formats import chnk
-
-    key = str(Path(archive).resolve())
-    if key not in _ROOTS:
-        with Path(archive).open("rb") as stream:
-            _ROOTS[key] = chnk.read_chunk(stream, 0).entries
-    return _ROOTS[key]
-
-
 def roster(build: Path) -> list[dict]:
     """[{media, spool_id, game}] of a build's cars: batch-report.json, else (a build whose
     batch report is gone) its per-car reports, work/<media>.json."""
@@ -997,8 +983,12 @@ def thumbnail_check(build: Path, media: str, out: Path, size=(640, 300)) -> Path
     sid = report["entry"]["spool_id"]
     archives = BuildArchives(build, Path(out) / "shards")
     try:
+        from dsfforza.formats import chnk
+
         archive = archives.of([sid])[sid]
-        pair = build_pair(archive, roots_of(archive), sid, media, report)
+        with archive.open("rb") as stream:
+            root_entries = chnk.read_root(stream).entries
+        pair = build_pair(archive, root_entries, sid, media, report)
     finally:
         archives.close()
     flat = cr.Paint.flat(tuple(int(c) for c in colour))
@@ -1200,11 +1190,15 @@ def rescore(run_dir: Path, jobs: int = 1) -> list[dict]:
 
 
 def _worker(args):
+    from dsfforza.formats import chnk
+
     cars, out, views, size, entries, keep = args
     results = []
     for car in cars:
         archive = Path(car["archive"])  # the build's, or a shard of it (BuildArchives)
-        r = compare_car(archive, roots_of(archive), car, Path(out), views, size, entries, keep=keep)
+        with archive.open("rb") as stream:
+            root_entries = chnk.read_root(stream).entries
+        r = compare_car(archive, root_entries, car, Path(out), views, size, entries, keep=keep)
         print(f"{car['media']}: score {r.get('score')} {r.get('error', '')} ({r.get('seconds')} s)", flush=True)
         results.append({k: r.get(k) for k in RESULT_KEYS})
     return results
