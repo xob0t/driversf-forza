@@ -3,7 +3,7 @@
 In-game tests of dsfcars.asi's garage module, in a headless VM by default (-Vm).
 The VM copies the host's profile into the guest at the start of every series, so
 set, vanilla and check don't share each other's save there; garage, biggroup and
-roundtrip work. Pass -OnHost (or -Vm:$false) to run outside the VM.
+roundtrip work. Pass -OnHost to run on the host instead of the VM.
 
 .DESCRIPTION
   set     vanilla archive, plugin: set unlocked/owned/driven/take-a-ride for IDs
@@ -32,7 +32,7 @@ Each run's folder is printed; src\dsfforza\game\savecheck.py reads its save\ cop
 param(
     [string[]]$Only = @('set', 'vanilla', 'check', 'garage'),
     [string]$Build,
-    [switch]$Vm = $true,
+    [switch]$Vm,
     [switch]$OnHost
 )
 
@@ -46,7 +46,7 @@ $lua = 'tools\asi\test\lua'
 $boot = "bootstrap.lua=$lua\bootstrap.lua;dsfcars\savetest.lua=$lua\savetest.lua"
 $mode = @{}
 if ($OnHost) { $mode.OnHost = $true }
-elseif ($Vm) { $mode.Vm = $true }
+else { $mode.Vm = $true }
 
 # run-series.ps1 queues on a named mutex and starts or replaces the sandbox itself.
 $vanilla = 'out\vanilla\Install\dngvehicles.sp'
