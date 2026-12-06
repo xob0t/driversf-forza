@@ -82,11 +82,11 @@ from typing import BinaryIO
 
 from dsfforza import REPO
 from dsfforza.build import (
+    _fs,
     clone_vehicle,
     gentle,
     handling,
 )
-from dsfforza.build._fs import write_atomic  # re-exported for callers that took it from here
 from dsfforza.build.forza_roster import Source, choose_source, default_images, open_package, roster
 from dsfforza.convert import (
     cockpit,
@@ -99,6 +99,12 @@ from dsfforza.formats.forzazip import ForzaZip
 from dsfforza.formats.vehicle_mesh import child, payload
 from dsfforza.formats.xiso import XIso
 from dsfforza.game import game_paths
+
+
+def write_atomic(path: Path | str, data: bytes | str) -> None:
+    """Atomic cache write (keeps the existing copy if another worker holds it open)."""
+    _fs.write_atomic(path, data, keep_if_locked=True)
+
 
 GAME_PREFERENCE = ("FH1", "FM4")
 FULL_LADDER = ("4:3,8:4,16:5", "4:4,8:4,16:5", "4:4,8:5,16:5", "4:5,8:5,16:5")

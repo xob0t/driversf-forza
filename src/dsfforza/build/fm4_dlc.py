@@ -163,7 +163,7 @@ def merged_gamedb(isos: list[Path], cache: Path, packs: list | None = None, log=
     patches = [p for pack in packs for p in patch_files(pack)]
     counts = merge(disc, patches, target)
     stamp = {"disc": str(disc), "packs": [p.name for p in packs], "patches": counts}
-    _fs.write_atomic(folder / "merge.json", json.dumps(stamp, indent=1).encode())
+    _fs.write_atomic(folder / "merge.json", json.dumps(stamp, indent=1).encode(), keep_if_locked=True)
     log(f"FM4 gamedb with {len(packs)} DLC packs: {sum(counts.values())} rows from {len(counts)} patches -> {target}")
     return target
 

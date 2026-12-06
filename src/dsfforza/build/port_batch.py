@@ -1093,7 +1093,7 @@ def write_cache(path: Path, data: dict) -> None:
     """Write a cache of earlier builds, sorted by key. Not writing it is only a note: the
     caches steer how a later build runs (its order, a car's first attempt), not what it makes."""
     try:
-        _fs.write_atomic(path, json.dumps(dict(sorted(data.items())), indent=0).encode())
+        _fs.write_atomic(path, json.dumps(dict(sorted(data.items())), indent=0).encode(), keep_if_locked=True)
     except OSError as error:
         print(f"note: {path.name} not written: {error}")
 

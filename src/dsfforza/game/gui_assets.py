@@ -957,7 +957,7 @@ def vanilla_backdrop(gui: Path | None = None) -> Image:
     from dsfforza.build._fs import write_atomic
 
     CACHE.mkdir(parents=True, exist_ok=True)
-    write_atomic(cached, bytes(img.px))
+    write_atomic(cached, bytes(img.px), keep_if_locked=True)
     return img
 
 

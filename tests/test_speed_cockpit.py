@@ -128,6 +128,55 @@ def test_screen_parts_match_the_clip_loop():
                 assert parts.tobytes() == want_parts.tobytes()
 
 
+def _raster_reference(parts, owner, resolution, depth, ids=None, chunk=1 << 20):
+    px, py, pw = parts[:, 0, 0], parts[:, 0, 1], parts[:, 0, 2]
+    qx, qy, qw = parts[:, 1, 0], parts[:, 1, 1], parts[:, 1, 2]
+    rx, ry, rw = parts[:, 2, 0], parts[:, 2, 1], parts[:, 2, 2]
+    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int64)
+    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int64)
+    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int64)
+    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int64)
+    bbox = (x0 < x1) & (y0 < y1)
+    area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    drawn = np.flatnonzero(bbox & ~(np.abs(area) < 1e-12))
+    covered = np.zeros(len(parts), dtype=bool)
+    width = x1 - x0
+    counts = np.where(bbox, width * (y1 - y0), 0)
+    start = 0
+    while start < len(drawn):
+        total = np.cumsum(counts[drawn[start:]])
+        stop = start + max(1, int(np.searchsorted(total, chunk, side="right")))
+        idx = drawn[start:stop]
+        start = stop
+        c = counts[idx]
+        rep = np.repeat(idx, c)
+        local = np.arange(len(rep), dtype=np.int64) - np.repeat(np.cumsum(c) - c, c)
+        x = x0[rep] + local % width[rep]
+        y = y0[rep] + local // width[rep]
+        xc, yc = x + 0.5, y + 0.5
+        a = area[rep]
+        w0 = ((qx[rep] - xc) * (ry[rep] - yc) - (qy[rep] - yc) * (rx[rep] - xc)) / a
+        w1 = ((rx[rep] - xc) * (py[rep] - yc) - (ry[rep] - yc) * (px[rep] - xc)) / a
+        w2 = 1 - w0 - w1
+        inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+        covered[rep[inside]] = True
+        w = w0 * pw[rep] + w1 * qw[rep] + w2 * rw[rep]
+        keep = inside & (w > 0)
+        k, w, n = (y * resolution + x)[keep], w[keep], rep[keep]
+        if not len(k):
+            continue
+        order = np.lexsort((n, -w, k))
+        k, w, n = k[order], w[order], n[order]
+        first = np.ones(len(k), dtype=bool)
+        first[1:] = k[1:] != k[:-1]
+        k, w, n = k[first], w[first], n[first]
+        win = w > depth[k]
+        depth[k[win]] = w[win]
+        if ids is not None:
+            ids[k[win]] = owner[n[win]]
+    return covered, bbox
+
+
 def test_raster_matches_across_tile_and_chunk_sizes():
     rng = random.Random(7)
     tile = visibility.RASTER_TILE
@@ -143,8 +192,7 @@ def test_raster_matches_across_tile_and_chunk_sizes():
                 base_depth[::7] = 0.3  # a depth to beat
                 want_depth = base_depth.copy()
                 want_ids = np.full(resolution * resolution, -1, dtype=np.int64)
-                visibility.RASTER_TILE = 1
-                want = cockpit._raster(parts, owner, resolution, want_depth, want_ids, chunk=1 << 20)
+                want = _raster_reference(parts, owner, resolution, want_depth, want_ids, chunk=1 << 20)
                 for visibility.RASTER_TILE, chunk in ((1, 1 << 16), (2, 300), (8, 1 << 16), (16, 1000), (64, 1 << 20)):
                     depth = base_depth.copy()
                     ids = np.full(resolution * resolution, -1, dtype=np.int64)
@@ -159,7 +207,7 @@ def test_visible_triangles_match_the_oracle():
     rng = random.Random(3)
     tile = visibility.RASTER_TILE
     try:
-        for triangles, resolution in ((80, 32), (120, 48)):
+        for triangles, resolution in ((80, 32), (200, 48), (100, 64)):
             sections = _cabin(rng, triangles)
             eyes = [(0.0, 0.0, 0.0), (0.12, 0.0, 0.0), (0.0, 0.08, -0.05), (0.01, 0.0, 0.0)]
             want = _visible_reference(sections, eyes, resolution)

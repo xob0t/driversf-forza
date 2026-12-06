@@ -179,6 +179,9 @@ def test_builders_keep_their_own_material_layouts():
 
 
 def test_write_atomic_leaves_no_temp():
+    import hashlib
+    from unittest import mock
+
     from dsfforza.build import _fs
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -188,6 +191,16 @@ def test_write_atomic_leaves_no_temp():
         port_car.write_atomic(path, b"new")
         assert path.read_bytes() == b"new"
         assert [p.name for p in root.iterdir()] == ["a.bin"]
+        # Default write_atomic propagates PermissionError on locked existing targets; keep_if_locked=True keeps them.
+        with mock.patch.object(Path, "replace", side_effect=PermissionError("locked")):
+            try:
+                _fs.write_atomic(path, b"newer")
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("expected PermissionError when keep_if_locked=False")
+            _fs.write_atomic(path, b"newer", keep_if_locked=True)
+        assert path.read_bytes() == b"new"
         text_path = root / "sub" / "t.txt"
         _fs.write_atomic(text_path, "line1\nline2\n")
         assert text_path.read_bytes() == b"line1\nline2\n"
@@ -195,7 +208,7 @@ def test_write_atomic_leaves_no_temp():
         bom_json = root / "bom.json"
         bom_json.write_bytes(b'\xef\xbb\xbf{"k": 2}')
         assert _fs.read_json(bom_json) == {"k": 2}
-        assert len(_fs.sha256_file(path)) == 64
+        assert _fs.sha256_file(path) == hashlib.sha256(b"new").hexdigest()
         dst = root / "copied" / "a.bin"
         _fs.link_or_copy(path, dst, min_size=1024)
         assert dst.read_bytes() == b"new"

@@ -500,7 +500,7 @@ def survey(
         from dsfforza.build._fs import write_atomic
 
         cache.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(cache, json.dumps({"key": key, "hosts": hosts}, indent=0).encode())
+        write_atomic(cache, json.dumps({"key": key, "hosts": hosts}, indent=0).encode(), keep_if_locked=True)
     return hosts
 
 

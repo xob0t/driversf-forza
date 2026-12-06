@@ -229,7 +229,7 @@ def load_fleet(dsf: Path | None = None, lua: Path = HS.DEFAULT_LUA, refresh: boo
     from dsfforza.build._fs import write_atomic
 
     FLEET_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(FLEET_CACHE, json.dumps({"key": key, "fleet": fleet}).encode())
+    write_atomic(FLEET_CACHE, json.dumps({"key": key, "fleet": fleet}).encode(), keep_if_locked=True)
     return fleet
 
 

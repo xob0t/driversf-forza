@@ -31,14 +31,12 @@ def read_png(path: Path) -> tuple[int, int, bytearray]:
 
 
 def shrink(w: int, h: int, px: bytearray, scale: int) -> tuple[int, int, bytearray]:
-    from PIL import Image
+    import numpy as np
 
     W, H = w // scale, h // scale
-    img = Image.frombytes("RGB", (w, h), bytes(px))
-    if w != W * scale or h != H * scale:
-        img = img.crop((0, 0, W * scale, H * scale))
-    out = img.resize((W, H), Image.Resampling.BOX)
-    return W, H, bytearray(out.tobytes())
+    a = np.frombuffer(bytes(px), np.uint8).reshape(h, w, 3)[: H * scale, : W * scale]
+    out = a.reshape(H, scale, W, scale, 3).sum((1, 3), dtype=np.int64) // (scale * scale)
+    return W, H, bytearray(out.astype(np.uint8).tobytes())
 
 
 def caption_rows(run: Path) -> int:

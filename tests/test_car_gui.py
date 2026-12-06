@@ -78,8 +78,25 @@ class PngTest(unittest.TestCase):
             p_vnc = Path(tmp) / "vnc.png"
             vncshot.write_png(p_vnc, 8, 6, rows)
             self.assertEqual(lights_diff.read_png(p_vnc), (8, 6, rgb))
-        sw, sh, shrunk = lights_diff.shrink(8, 6, bytearray([100, 150, 200] * 48), 2)
-        self.assertEqual((sw, sh, shrunk), (4, 3, bytearray([100, 150, 200] * 12)))
+        # Exact integer-floor box average on random non-divisible dimensions (matches original loop).
+        for w, h, scale in ((8, 6, 2), (17, 13, 3), (20, 16, 4)):
+            data = bytearray(rng.integers(0, 256, w * h * 3, dtype=np.uint8).tobytes())
+            W, H = w // scale, h // scale
+            want = bytearray(W * H * 3)
+            n = scale * scale
+            for y in range(H):
+                for x in range(W):
+                    r = g = b = 0
+                    for dy in range(scale):
+                        row = ((y * scale + dy) * w + x * scale) * 3
+                        for dx in range(scale):
+                            i = row + dx * 3
+                            r += data[i]
+                            g += data[i + 1]
+                            b += data[i + 2]
+                    o = (y * W + x) * 3
+                    want[o : o + 3] = bytes((r // n, g // n, b // n))
+            self.assertEqual(lights_diff.shrink(w, h, data, scale), (W, H, want))
 
 
 class PlanTest(unittest.TestCase):

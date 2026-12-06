@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 
-def write_atomic(path: Path | str, data: bytes | str) -> None:
+def write_atomic(path: Path | str, data: bytes | str, *, keep_if_locked: bool = False) -> None:
     """Write a file under a temporary name, then rename it into place, so a reader in
-    another process (parallel builds share out/cache) never sees half of it. If the file
-    is open elsewhere (Windows can't replace it then) the existing copy stays."""
+    another process never sees half of it. With `keep_if_locked=True` (for idempotent
+    caches shared across parallel workers), a `PermissionError` from replacing an open
+    target keeps the existing copy."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = data.encode("utf-8") if isinstance(data, str) else data
@@ -24,7 +25,7 @@ def write_atomic(path: Path | str, data: bytes | str) -> None:
         try:
             temp.replace(target)
         except PermissionError:
-            if not target.exists():
+            if not (keep_if_locked and target.exists()):
                 raise
     finally:
         temp.unlink(missing_ok=True)
