@@ -133,7 +133,7 @@ def rebuild_modl(template: bytes, part_lods: dict[int, dict[int, list[NewSub]]])
     for p in range(part_count):
         r = 0x10 + p * 0x60
         count, offset = struct.unpack_from("<II", template, r + 0x48)
-        host_masks = [struct.unpack_from("<I", template, offset + k * 16)[0] for k in range(count)]
+        host_masks = list(dict.fromkeys(struct.unpack_from("<I", template, offset + k * 16)[0] for k in range(count)))
         wanted = {mask: [(s.uid, s.flag) for s in subs] for mask, subs in part_lods.get(p, {}).items()}
         masks = host_masks + [m for m in wanted if m not in host_masks]
         struct.pack_into("<II", out, r + 0x48, len(masks), lod_offset + len(lods) * 16)
