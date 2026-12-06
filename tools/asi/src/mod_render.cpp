@@ -105,8 +105,10 @@ static void __fastcall bounded_push(DrawQueue* q, void*, const uint32_t* entry)
     }
 }
 
+#ifdef DSF_OFFLINE_TEST
 // The offline test calls the push through the patched call site.
 long mod_render_dropped() { return g_dropped; }
+#endif
 
 void mod_render_init()
 {
@@ -127,19 +129,29 @@ void mod_render_init()
         return;
     }
     // All or nothing: check every site before changing any.
-    bool same = check_bytes(kTrapJump, kTrapJumpBytes, 6);
-    for (int i = 0; i < kPushCallCount; i++) same = same && check_bytes(kPushCalls[i].va, kPushCalls[i].bytes, 5);
-    if (!same) {
+    Hook push_hooks[kPushCallCount] = {};
+    for (int i = 0; i < kPushCallCount; i++) {
+        push_hooks[i].va = kPushCalls[i].va;
+        push_hooks[i].target = (void*)&bounded_push;
+        push_hooks[i].len = 5;
+        memcpy(push_hooks[i].old, kPushCalls[i].bytes, 5);
+        push_hooks[i].call = true;
+    }
+    Edit trap_edit = {kTrapJump, 6, {}, {}};
+    memcpy(trap_edit.old, kTrapJumpBytes, 6);
+    memcpy(trap_edit.neu, kNops, 6);
+    if (!edits_match("render: draw queue", &trap_edit, 1) ||
+        !hooks_match("render: draw queue", push_hooks, kPushCallCount)) {
         dsf_log("render: draw queue sites differ from Driver.exe 1.04, nothing patched");
         return;
     }
     // The trap goes last: with it still in place a full queue stays fatal, as in vanilla.
-    int done = 0;
-    while (done < kPushCallCount &&
-           patch_call(kPushCalls[done].va, (void*)&bounded_push, kPushCalls[done].bytes))
-        done++;
-    if (done < kPushCallCount || !patch_bytes(kTrapJump, kNops, 6, kTrapJumpBytes)) {
-        for (int i = 0; i < done; i++) patch_bytes(kPushCalls[i].va, kPushCalls[i].bytes, 5);
+    if (!apply_hooks("render: draw queue", push_hooks, kPushCallCount)) {
+        dsf_log("render: a write failed, draw queue left vanilla");
+        return;
+    }
+    if (!apply_edits("render: draw queue", &trap_edit, 1)) {
+        undo_hooks(push_hooks, kPushCallCount);
         dsf_log("render: a write failed, draw queue left vanilla");
         return;
     }

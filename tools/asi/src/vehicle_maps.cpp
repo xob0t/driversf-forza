@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "game_addrs.h"
 #include "patch.h"
 
 namespace {
@@ -57,23 +58,16 @@ struct Map {
 Map* g_maps = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;
 bool g_installed = false;
+#ifdef DSF_OFFLINE_TEST
 bool g_fail_allocation = false;  // offline allocation-failure injection only
-
-bool readable_map(const void* p, size_t size)
-{
-    MEMORY_BASIC_INFORMATION m;
-    return VirtualQuery(p, &m, sizeof m) && m.State == MEM_COMMIT &&
-           !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-           (uintptr_t)p >= (uintptr_t)m.BaseAddress &&
-           size <= m.RegionSize - ((uintptr_t)p - (uintptr_t)m.BaseAddress);
-}
+#endif
 
 uint32_t map_kind(int* pool)
 {
     uint8_t* p = (uint8_t*)pool;
-    if (readable_map(p - 4, 4) && *(uint32_t*)(p - 4) == kAudioVtable) return kAudioLabel;
+    if (patch_readable(p - 4, 4) && *(uint32_t*)(p - 4) == kAudioVtable) return kAudioLabel;
     uint8_t* owner = p - 0x23C;
-    if (readable_map(owner, 0x238) && *(uint32_t*)owner == kProviderVtable) {
+    if (patch_readable(owner, 0x238) && *(uint32_t*)owner == kProviderVtable) {
         uint32_t kind = *(uint32_t*)(owner + 0x234);
         if (kind == 0xED || kind == 0xEF) return kind;
     }
@@ -84,14 +78,16 @@ uint32_t map_kind(int* pool)
 bool spec_map(int* pool)
 {
     uint8_t* owner = (uint8_t*)pool - kSpecMap;
-    return readable_map(owner, 0x24C) && *(uint32_t*)owner == kSpecVtable && *(uint32_t*)(owner + 0x248) == 0xEC;
+    return patch_readable(owner, 0x24C) && *(uint32_t*)owner == kSpecVtable && *(uint32_t*)(owner + 0x248) == 0xEC;
 }
 
 Map* find_map(int* pool, uint32_t node = kNodeBytes)
 {
     for (Map* m = g_maps; m; m = m->next)
         if (m->pool == pool && m->node == node) return m;
+#ifdef DSF_OFFLINE_TEST
     if (g_fail_allocation) return nullptr;
+#endif
     Map* m = (Map*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Map));
     if (!m) return nullptr;
     m->pool = pool;
@@ -103,7 +99,9 @@ Map* find_map(int* pool, uint32_t node = kNodeBytes)
 
 Page* new_page(uint32_t node)
 {
+#ifdef DSF_OFFLINE_TEST
     if (g_fail_allocation) return nullptr;
+#endif
     Page* page = (Page*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Page));
     if (!page) return nullptr;
     SYSTEM_INFO info;
@@ -327,6 +325,7 @@ void vehicle_maps_remove()
     if (g_installed) restore_sites();
 }
 
+#ifdef DSF_OFFLINE_TEST
 int vehicle_maps_selftest()
 {
     int failures = 0;
@@ -397,13 +396,13 @@ int vehicle_maps_selftest()
         *(uint32_t**)(specs + 0x4850 + 16 * k) = infos[k];
     }
     auto spec_register = [&](int k) {
-        int* value = ((SpecIndex)0x0086BE10)(spec_pool, &ids[k]);
+        int* value = ((SpecIndex)dsf_addr::kSpecIndex)(spec_pool, &ids[k]);
         value[0] = (int)(uintptr_t)(specs + 16 * k);
         value[1] = 0;  // +10h: state; get() skips nodes above 0
     };
     auto spec_get = [&](int id) {
         void* spec = nullptr;
-        ((SpecGet)0x0086B9E0)(spec_owner, &spec, (uint32_t)id);
+        ((SpecGet)dsf_addr::kSpecGet)(spec_owner, &spec, (uint32_t)id);
         return (uint8_t*)spec;
     };
     auto spec_model = [&](int id) {
@@ -426,7 +425,7 @@ int vehicle_maps_selftest()
     MAP_CHECK(wrong == 0 && spec_pool[2] == 45 && spec_guard());
     {
         int id46 = 151;
-        int* value = ((SpecIndex)0x0086BE10)(spec_pool, &id46);
+        int* value = ((SpecIndex)dsf_addr::kSpecIndex)(spec_pool, &id46);
         value[0] = (int)(uintptr_t)(specs + 16 * 127);
         value[1] = 0;
     }
@@ -488,7 +487,7 @@ int vehicle_maps_selftest()
     static int many[400];
     for (int k = 0; k < 400; k++) {
         many[k] = 1000 + k;
-        int* value = ((SpecIndex)0x0086BE10)(spec_pool, &many[k]);
+        int* value = ((SpecIndex)dsf_addr::kSpecIndex)(spec_pool, &many[k]);
         value[0] = (int)(uintptr_t)(specs + 16 * (k % 128));
         value[1] = 0;
     }
@@ -640,4 +639,5 @@ int vehicle_maps_selftest()
 #undef MAP_REQUIRE
     return failures;
 }
+#endif  // DSF_OFFLINE_TEST
 

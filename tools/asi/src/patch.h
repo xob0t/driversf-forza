@@ -51,6 +51,54 @@ bool bytes_equal(uint32_t va, const void* bytes, size_t n);
 // bytes_equal that logs the current and the expected bytes when they differ.
 bool check_bytes(uint32_t va, const void* bytes, size_t n);
 
+// True when all n bytes at p lie in committed, readable pages (safe against
+// decommitted memory and address wrap-around; no SEH fault).
+bool patch_readable(const void* p, size_t n);
+
+// Formats Driver.exe .text return addresses found on the stack above `from`
+// (space-separated hex VAs, up to 8) into `out`.
+void patch_stack_callers(const void* from, char* out, size_t out_size);
+
+// Logs stack words from `esp` pointing into Driver.exe's .text or the plugin
+// image (`self_base`), with stack offsets (used by crash_log).
+void patch_log_stack(uint32_t esp, uint32_t self_base);
+
+// ---- batch patch helpers (preflight check + atomic apply/rollback) --------
+struct Edit {
+    uint32_t va;
+    uint8_t n;
+    uint8_t old[16];
+    uint8_t neu[16];
+};
+
+// Builds an Edit replacing a u32 immediate/displacement after `plen` prefix bytes.
+Edit edit_u32(uint32_t va, const uint8_t* prefix, uint8_t plen, uint32_t old_value, uint32_t new_value);
+
+// Checks all `n` edits against current memory before writing any (logs on mismatch).
+bool edits_match(const char* what, const Edit* edits, int n);
+// Restores the original bytes of the first `n` edits.
+void undo_edits(const Edit* edits, int n);
+// Applies all `n` edits; rolls back already-written edits on any failure.
+bool apply_edits(const char* what, const Edit* edits, int n);
+
+struct Hook {
+    uint32_t va;
+    void* target;
+    uint8_t len;
+    uint8_t old[40];
+    bool call;
+};
+
+// Checks all `n` hooks' original bytes before writing any (logs on mismatch).
+bool hooks_match(const char* what, const Hook* hooks, int n);
+// Restores the original bytes of the first `n` hooks.
+void undo_hooks(const Hook* hooks, int n);
+// Applies all `n` hooks (E8 call or E9 jmp, NOP-padded to len); rolls back on failure.
+bool apply_hooks(const char* what, const Hook* hooks, int n);
+
+// Writes the 5-byte `call rel32` encoding from `va` to `target` into `out`.
+void call_bytes(uint8_t* out, uint32_t va, uint32_t target);
+
 // Executable, zeroed memory that lives for the whole process (never freed).
 void* alloc_exec(size_t n);
 

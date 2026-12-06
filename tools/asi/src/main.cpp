@@ -47,25 +47,7 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS* ep)
             c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
     // Return-address candidates: stack words that point into Driver.exe's .text
     // or this plugin. IsBadReadPtr-free: the stack page is readable up to its base.
-    uint32_t self = (uint32_t)&__ImageBase;
-    NT_TIB* tib = (NT_TIB*)NtCurrentTeb();
-    uint32_t top = (uint32_t)tib->StackBase;
-    char line[512];
-    int n = 0, found = 0;
-    for (uint32_t p = c->Esp; p + 4 <= top && p < c->Esp + 0x2000 && found < 24; p += 4) {
-        uint32_t v = *(uint32_t*)p;
-        bool exe = v >= 0x00401000 && v < 0x00DC9000;
-        bool asi = v >= self + 0x1000 && v < self + 0x40000;
-        if (!exe && !asi) continue;
-        n += _snprintf_s(line + n, sizeof line - n, _TRUNCATE, " [%X]%s%08X", p - c->Esp, asi ? "asi+" : "",
-                         asi ? v - self : v);
-        found++;
-        if (n > 400) {
-            dsf_log("  stack%s", line);
-            n = 0;
-        }
-    }
-    if (n) dsf_log("  stack%s", line);
+    patch_log_stack(c->Esp, (uint32_t)&__ImageBase);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

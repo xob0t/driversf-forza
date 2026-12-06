@@ -244,7 +244,29 @@ static int dsfe_test()
 int main(int argc, char** argv)
 {
     if (argc < 2 || strcmp(argv[1], "--child") != 0) {
-        const char* exe = argc > 1 ? argv[1] : "D:\\Games\\Driver San Francisco\\Driver.exe";
+        char env_exe[4096];
+        const char* exe = nullptr;
+        if (argc > 1 && argv[1][0]) {
+            exe = argv[1];
+        } else {
+            char game_dir[4096];
+            DWORD n = GetEnvironmentVariableA("DSF_GAME_DIR", game_dir, sizeof game_dir);
+            if (n > 0 && n < sizeof game_dir) {
+                while (n > 0 && (game_dir[n - 1] == '\\' || game_dir[n - 1] == '/')) game_dir[--n] = 0;
+                int wrote = _snprintf_s(env_exe, sizeof env_exe, _TRUNCATE, "%s\\Driver.exe", game_dir);
+                if (wrote < 0) {
+                    fprintf(stderr, "DSF_GAME_DIR path is too long\n");
+                    return 2;
+                }
+                exe = env_exe;
+            } else if (n >= sizeof game_dir) {
+                fprintf(stderr, "DSF_GAME_DIR path is too long\n");
+                return 2;
+            } else {
+                fprintf(stderr, "usage: offline.exe <path\\to\\Driver.exe> (or set DSF_GAME_DIR)\n");
+                return 2;
+            }
+        }
         int mismatch = spawn_child(exe, "mismatch");
         int dsfe = spawn_child(exe, "dsfe");
         int normal = spawn_child(exe, "normal");   // last, so the log left behind is the normal run's
