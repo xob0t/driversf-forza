@@ -97,7 +97,7 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
 
 
 _ROOTS: OrderedDict[tuple[str, int, int], Chunk] = OrderedDict()
-_ROOT_CACHE_SIZE = 4
+_ROOT_CACHE_SIZE = 2  # before + after archives in render_diff without holding extra shard trees per worker
 _MISSING = object()
 
 
