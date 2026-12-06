@@ -632,10 +632,10 @@ def forza_engine(
     vgmstream: str | None = None,
     package: Path | str | None = None,
 ) -> dict:
-    """Idle, redline and the decoded L0 loops of a Forza car's emissions (default:
-    every emission its ET file names). package: a DLC car's own pack file (its
-    forza_roster.Source.package), read before the discs; the banks taken from it are
-    cached apart, under <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when
+    """Idle, redline and the decoded audible (volume > 0) L0 loops of a Forza car's
+    emissions (default: every emission its ET file names). package: a DLC car's own pack
+    file (its forza_roster.Source.package), read before the discs; the banks taken from it
+    are cached apart, under <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when
     the car's audio can't be resolved."""
     from dsfforza.formats import forza_audio as fa
 
@@ -683,16 +683,21 @@ def forza_engine(
             wavs = _decoded(fsb_path, fsb, folder / Path(ht.bank).stem, vgm)
             by_index = {int(w.name.split("_", 1)[0]): w for w in wavs}
             group = EMISSION_GROUP[emission]
+            matched = [lp for lp in ht.loops if lp.group == group and lp.index in by_index]
+            # Forza disables unwanted subsongs of a shared FSB in a car's HT by setting
+            # volume="0.000000" and widening an adjacent active loop's rpm_min..rpm_max to
+            # bridge the gap (research/engine-sound.md, "Muted HT loops"). Skipping them
+            # here avoids encoding literal silence and lets pick_emissions fall back to
+            # another emission if an HT ever mutes every loop.
             loops = []
-            for lp in ht.loops:
-                if lp.group != group or lp.index not in by_index:
-                    continue
+            for lp in (lp for lp in matched if lp.volume > 0):
                 pcm, rate = read_wav(by_index[lp.index])
                 loops.append(
                     ForzaLoop(fsb.subsongs[lp.index].name, lp.rpm_sample, lp.rpm_min, lp.rpm_max, lp.volume, rate, pcm)
                 )
             if not loops:
-                out["missing"][emission] = f"{ht_name}: no {group} loops"
+                why = f"all {len(matched)} {group} loops muted (volume <= 0)" if matched else f"no {group} loops"
+                out["missing"][emission] = f"{ht_name}: {why}"
                 continue
             out["emissions"][emission] = {"ht": ht_name, "bank": ht.bank, "loops": sorted(loops, key=lambda l: l.rpm)}
         return out
@@ -718,15 +723,18 @@ def pick_emissions(forza: dict, wanted: dict[str, str] | None = None) -> dict[st
 
 
 def pick_loops(loops: list[ForzaLoop], n: int, redline: float) -> list[ForzaLoop]:
-    """n loops from the lowest to the highest at or below the redline (+10%),
-    chosen to minimise the largest rpm ratio between neighbours (then the sum of
-    squared log gaps): each loop is pitched as little as possible before the
-    crossfade hands over. With fewer than n loops, the largest rpm gap is split
-    in turn by a copy of its lower loop pitched to the gap's geometric middle
-    (periodic resample: the loop plays faster, as the game would pitch it)."""
+    """n audible (volume > 0) loops from the lowest to the highest at or below the
+    redline (+10%), chosen to minimise the largest rpm ratio between neighbours (then
+    the sum of squared log gaps): each loop is pitched as little as possible before the
+    crossfade hands over. Muted loops (volume <= 0) are ignored unless every input loop
+    is muted (forza_engine already drops them so an all-muted emission falls back via
+    pick_emissions). With fewer than n loops, the largest rpm gap is split in turn by a
+    copy of its lower loop pitched to the gap's geometric middle (periodic resample: the
+    loop plays faster, as the game would pitch it)."""
     from itertools import combinations
 
-    usable = [l for l in loops if l.rpm <= redline * 1.1] or loops
+    active = [l for l in loops if l.volume > 0] or loops
+    usable = [l for l in active if l.rpm <= redline * 1.1] or active
     if len(usable) < n:
         out = sorted(usable, key=lambda l: l.rpm)
         while len(out) < n:
