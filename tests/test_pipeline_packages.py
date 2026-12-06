@@ -88,17 +88,19 @@ class PackageProblemTest(unittest.TestCase):
 
 
 class InstallFlagsTest(unittest.TestCase):
-    def test_install_ps1_gets_the_plugin_and_no_mode_switch(self):
-        """Packages are the only install: install.ps1 has no -Packages, -Asi or -IdPolicy."""
+    def test_install_options_passes_plugin_and_force_over_existing(self):
+        """Stage 6 builds InstallOptions for in-process install_ops with the plugin and force."""
         run = install.Run.__new__(install.Run)
-        run.args = argparse.Namespace(skip_hook=False, no_write_profile=False, force=False)
+        run.args = argparse.Namespace(skip_hook=False, no_write_profile=False, force=False, no_download=False)
+        run.game = Path("D:/game")
         run.plugin = Path("out/asi/dsfcars.asi")
         run.record = None
-        flags = run.install_flags(None, None)
-        self.assertEqual(flags[:2], ["-AsiPath", str(run.plugin)])
-        self.assertFalse({"-Packages", "-Asi", "-IdPolicy"} & set(flags))
-        run.record = {"state": "installed"}  # an earlier install, merged or not: install.ps1 replaces it
-        self.assertIn("-Force", run.install_flags(None, None))
+        opts = run.install_options(Path("out/build"), None, None)
+        self.assertEqual(opts.asi_path, run.plugin)
+        self.assertTrue(opts.write_profile)
+        self.assertFalse(opts.force)
+        run.record = {"state": "installed"}  # an earlier install, merged or not: replaced
+        self.assertTrue(run.install_options(Path("out/build"), None, None).force)
 
     def test_tracker_shows_the_packages_step(self):
         tracker = install_display.Tracker()

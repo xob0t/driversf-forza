@@ -4,8 +4,8 @@
     uv run dsff install --build-only        # stop after the build (out/build)
     uv run dsff install --install-only      # install out/build (or --build DIR) as it is
     uv run dsff install --list my.txt       # other cars (--car NAME, repeatable, also works)
-    uv run dsff install --status            # what is installed (tools/install.ps1 -Status)
-    uv run dsff install --uninstall         # put the game back (tools/install.ps1 -Uninstall)
+    uv run dsff install --status            # what is installed
+    uv run dsff install --uninstall         # put the game back
     uv run dsff install --report            # a zip for a bug report (src/dsfforza/build/report.py)
 
 Stages, each skipped when there is nothing to do:
@@ -33,9 +33,9 @@ Stages, each skipped when there is nothing to do:
 5. pack: the merge into one archive (the in-game tests run it; the install doesn't), lint,
    garage pictures and HUD badges, and one car package per car (<build>/packages/*.dsfcar).
 6. install: the save folder (Documents/Ubisoft/Driver San Francisco/reloaded/savegames)
-   is copied to out/save-backups/<time>/, then tools/install.ps1 installs DriverNGHook,
-   the plugin, the profile switch (-WriteProfile; --no-write-profile leaves it out) and
-   the build's car packages through the car manager (src/dsfforza/build/car_manager.py),
+   is copied to out/save-backups/<time>/, then install_ops installs DriverNGHook, the
+   plugin, the profile switch (--no-write-profile leaves it out) and the build's car
+   packages in-process through the car manager (src/dsfforza/build/car_manager.py),
    beside the game's files: no game file is replaced. An earlier dsfforza install is
    replaced; a merged one (up to v0.1.8) moves to packages on the same IDs.
 
@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dsfforza import REPO
-from dsfforza.build import gentle
+from dsfforza.build import gentle, install_ops
 from dsfforza.build.install_display import (
     GIB,
     MIB,
@@ -79,34 +79,29 @@ from dsfforza.build.install_display import (
     rel,
     size_text,
 )
+from dsfforza.build.install_ops import (
+    ASI_LOADER_NAMES,
+    RECORD_FOLDERS,
+    VANILLA_ARCHIVE_SHA256,
+    VANILLA_FILES,
+    VC_REDIST_URL,
+    InstallError,
+    InstallOptions,
+    find_asi_loader,
+    game_running,
+    installed,
+    package_problem,
+    read_install_record,
+    running_processes,
+    sha256,
+    vc_runtime_x86,
+)
 
 # --- constants ------------------------------------------------------------------------------
 
-VANILLA_ARCHIVE_SHA256 = (
-    "0DDC885E23028F708A92A2426B643938A6934C99204C780E01755C5B7778AE35"  # Install\dngvehicles.sp 1.04
-)
-VANILLA_FILES = {  # the other files a merged install (up to v0.1.8) replaced (English install), for dsff report
-    "Install/gui.sp": "AADB62925387307AF7E2BC5091D5E583823E553C23D4E71C5DD6BB71936DA11F",
-    "media/Fonts.fchunk": "23B1724A878CB9937A764B55F7ADCF0E2D7403C0C63E8504A78566D8EE4602F2",
-    "Locale/English/global.fchunk": "BA892E734B66A8AA08B98A19CEC32CE1A540792A02205D0AB3FB38BD599A96B8",
-}
 EXE_TIMESTAMP = 0x4EC0D92B  # Driver.exe 1.04 (tools/asi/src/patch.cpp's exe check)
 EXE_IMAGE_SIZE = 0x019C0000
 EXE_TEXT = (".text", 0x00001000, 0x009C7171)  # its first section: name, VirtualAddress, VirtualSize
-ASI_LOADER_NAMES = (  # tools/install.ps1 $LoaderNames
-    "dinput8.dll",
-    "winmm.dll",
-    "version.dll",
-    "d3d9.dll",
-    "dsound.dll",
-    "xinput1_3.dll",
-    "wininet.dll",
-    "winhttp.dll",
-    "dinput.dll",
-    "vorbisFile.dll",
-    "binkw32.dll.asi",
-)
-INSTALL_PS1 = REPO / "tools" / "install.ps1"
 ASI_SOURCE = REPO / "tools" / "asi"
 ASI_OUT = REPO / "out" / "asi" / "dsfcars.asi"
 BUNDLED_ASI = REPO / "plugin" / "dsfcars.asi"  # in a release zip (src/dsfforza/build/package.py)
@@ -117,6 +112,22 @@ SAVE_BACKUPS = REPO / "out" / "save-backups"
 ASI_ROOT_LIMIT = 3003  # every base ID below 1000 (3 entries each) plus SSIC, DMWK, BINF
 VS_INSTALLER = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer")
 VCVARS_DEFAULT = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat")
+
+__all__ = [
+    "ASI_LOADER_NAMES",
+    "RECORD_FOLDERS",
+    "VANILLA_ARCHIVE_SHA256",
+    "VANILLA_FILES",
+    "VC_REDIST_URL",
+    "find_asi_loader",
+    "game_running",
+    "installed",
+    "package_problem",
+    "read_install_record",
+    "running_processes",
+    "sha256",
+    "vc_runtime_x86",
+]
 
 
 class StageError(Exception):
@@ -150,16 +161,6 @@ def missing_plugin_error(repo: Path) -> StageError:
 
 
 # --- small probes (each replaceable in tests) -------------------------------------------------
-
-
-def sha256(path: Path) -> str:
-    """A file's SHA-256 as upper-case hex (the form of VANILLA_ARCHIVE_SHA256 and
-    VANILLA_FILES)."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        while block := handle.read(1 << 22):
-            digest.update(block)
-    return digest.hexdigest().upper()
 
 
 def exe_build(path: Path) -> tuple[int, int] | None:
@@ -208,108 +209,6 @@ def exe_problem(path: Path) -> str | None:
             "a 1.04 build with a different code section than the 1.04 release "
             f"(first section {found}; the release has '.text' at {EXE_TEXT[1]:#x}, {EXE_TEXT[2]:#x} bytes)"
         )
-    return None
-
-
-def running_processes(name: str) -> list[Path | None]:
-    """The image paths of running processes called `name` (None where Windows won't say)."""
-    if os.name != "nt":
-        return []
-    from ctypes import wintypes
-
-    class Entry(ctypes.Structure):
-        _fields_ = [
-            ("size", wintypes.DWORD),
-            ("usage", wintypes.DWORD),
-            ("pid", wintypes.DWORD),
-            ("heap", ctypes.c_size_t),
-            ("module", wintypes.DWORD),
-            ("threads", wintypes.DWORD),
-            ("parent", wintypes.DWORD),
-            ("priority", ctypes.c_long),
-            ("flags", wintypes.DWORD),
-            ("exe", ctypes.c_wchar * 260),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-    k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
-    k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
-    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    k32.QueryFullProcessImageNameW.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    )
-    snap = k32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
-    if not snap or snap == wintypes.HANDLE(-1).value:
-        return []
-    pids = []
-    try:
-        entry = Entry()
-        entry.size = ctypes.sizeof(Entry)
-        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
-        while ok:
-            if entry.exe.lower() == name.lower():
-                pids.append(entry.pid)
-            ok = k32.Process32NextW(snap, ctypes.byref(entry))
-    finally:
-        k32.CloseHandle(snap)
-    out: list[Path | None] = []
-    for pid in pids:
-        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        path = None
-        if handle:
-            buffer = ctypes.create_unicode_buffer(32768)
-            size = wintypes.DWORD(len(buffer))
-            if k32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
-                path = Path(buffer.value)
-            k32.CloseHandle(handle)
-        out.append(path)
-    return out
-
-
-def game_running(game: Path, processes=running_processes) -> bool:
-    """Driver.exe runs from this game folder (one whose path Windows won't give counts too,
-    as in tools/install.ps1)."""
-    folder = str(Path(game).resolve()).lower()
-    return any(path is None or str(path).lower().startswith(folder) for path in processes("Driver.exe"))
-
-
-def vc_runtime_x86() -> bool:
-    """The Visual C++ 2015-2022 x86 runtime DriverNGHook needs (tools/install.ps1 Test-VcRuntimeX86)."""
-    if os.name != "nt":
-        return True
-    import winreg
-
-    for key in (
-        r"SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\X86",
-        r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X86",
-    ):
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
-                if winreg.QueryValueEx(handle, "Installed")[0] == 1:
-                    return True
-        except OSError:
-            continue
-    windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-    system = windir / "SysWOW64" if (windir / "SysWOW64").is_dir() else windir / "System32"
-    return (system / "vcruntime140.dll").is_file() and (system / "msvcp140.dll").is_file()
-
-
-def find_asi_loader(game: Path) -> str | None:
-    """The ASI loader DLL in the game folder (tools/install.ps1 Find-AsiLoader)."""
-    for name in ASI_LOADER_NAMES:
-        path = Path(game) / name
-        if not path.is_file():
-            continue
-        data = path.read_bytes()
-        if b"InitializeASI" in data or b"asi-loader" in data.lower():
-            return name
     return None
 
 
@@ -607,66 +506,12 @@ def find_vcvars() -> Path | None:
     return None
 
 
-# Where tools/install.ps1 keeps its record: dsfcars-backup, and in an install from before the
-# runtime was renamed to dsfcars, dsfforza-backup (install.ps1 moves it when it migrates).
-RECORD_FOLDERS = ("dsfcars-backup", "dsfforza-backup")
-
-
-def read_install_record(game: Path) -> dict | None:
-    """<game>/dsfcars-backup/install.json (written by tools/install.ps1), else an older
-    install's dsfforza-backup/install.json, or None."""
-    for folder in RECORD_FOLDERS:
-        try:
-            return json.loads((Path(game) / folder / "install.json").read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-    return None
-
-
 def hook_source(path: Path) -> bool:
     """--hook-archive is usable: an archive file, or a folder holding plugins/DriverNGHook.asi."""
     return path.is_file() or (path / "plugins" / "DriverNGHook.asi").is_file()
 
 
-def installed(record: dict | None) -> bool:
-    """Whether an install record is of a dsfforza install that is still in place (not
-    uninstalled)."""
-    return bool(record) and record.get("state") != "uninstalled"
-
-
 GUI_FILES = ("gui.sp", "Fonts.fchunk", "hud.lua")  # gui_assets: pictures, glyphs, the codes that use them
-
-
-def package_problem(build: Path) -> str | None:
-    """Why a build's car packages can't be installed (tools/install.ps1 Get-BuildPackages
-    checks the same), or None: its packaging failed (batch-report.json timings packages_error), or
-    <build>/packages doesn't hold exactly one package per car of its manifest."""
-    from dsfforza.build import dsfcar
-
-    build = Path(build)
-    try:
-        report = json.loads((build / "batch-report.json").read_text(encoding="utf-8"))
-        error = (report.get("timings_s") or {}).get("packages_error")
-    except (OSError, ValueError, AttributeError):
-        error = None
-    if error:
-        return f"the build's car packages failed ({error})"
-    try:
-        cars = json.loads((build / "dngvehicles.json").read_text(encoding="utf-8"))["cars"]
-        want = {dsfcar.key_of(str(c["game"]), c["media"]) for c in cars}
-    except (OSError, ValueError, KeyError, TypeError):
-        return f"{build / 'dngvehicles.json'} is missing or unreadable"
-    have = {p.name[: -len(dsfcar.SUFFIX)] for p in (build / "packages").glob(f"*{dsfcar.SUFFIX}")}
-    if not have:
-        return f"{build} has no car packages (built without --packages)"
-    if have != want:
-        extra, missing = sorted(have - want), sorted(want - have)
-        return (
-            f"{build / 'packages'} doesn't match the build: {len(missing)} cars without a package"
-            f"{' (' + ', '.join(missing[:3]) + ')' if missing else ''}, {len(extra)} packages of other cars"
-            f"{' (' + ', '.join(extra[:3]) + ')' if extra else ''}"
-        )
-    return None
 
 
 def gui_problem(build: Path) -> str | None:
@@ -943,7 +788,7 @@ class Run:
             return []
 
     def install_checks(self) -> list[str]:
-        """What tools/install.ps1 would stop at, checked before an hour of building."""
+        """Install prerequisites checked up front before an hour of building."""
         args, game, problems = self.args, self.game, []
         if self.probes.running(game):
             problems.append("Driver.exe is running from the game folder: close the game first.")
@@ -952,7 +797,7 @@ class Run:
             if not self.probes.vc_runtime():
                 problems.append(
                     "DriverNGHook needs the Microsoft Visual C++ 2015-2022 Redistributable, x86 (32-bit): "
-                    "https://aka.ms/vs/17/release/vc_redist.x86.exe"
+                    f"{VC_REDIST_URL}"
                 )
             from dsfforza.build import thirdparty
 
@@ -1243,26 +1088,25 @@ class Run:
         log(f"save folder {save} copied to {target}")
         return target
 
-    def install_flags(self, hook, loader) -> list[str]:
-        """tools/install.ps1's switches for this run, after -GamePath and -Build."""
-        args, flags = self.args, []
-        if self.plugin is not None:
-            flags += ["-AsiPath", str(self.plugin)]
-        if hook:
-            flags += ["-HookArchive", str(hook)]
-        if loader:
-            flags += ["-AsiLoader", str(loader)]
-        if args.skip_hook:
-            flags += ["-SkipHook"]
-        if not args.no_write_profile:
-            flags += ["-WriteProfile"]
-        if args.force or installed(self.record):
-            flags += ["-Force"]  # replaces the earlier dsfforza install (and, with --force, another mod's bootstrap)
-        return flags
+    def install_options(self, build: Path, hook: Path | None, loader: Path | None) -> InstallOptions:
+        """Options for in-process `install_ops.install_build`."""
+        args = self.args
+        return InstallOptions(
+            game=self.game,
+            build=build,
+            asi_path=self.plugin,
+            hook_archive=hook,
+            asi_loader=loader,
+            download=not getattr(args, "no_download", False),
+            skip_hook=args.skip_hook,
+            write_profile=not args.no_write_profile,
+            force=args.force or installed(self.record),
+            dry_run=getattr(args, "dry_run", False),
+            check_running=False,  # checked right above via self.probes.running
+        )
 
     def install(self) -> str:
-        """Stage 6: tools/install.ps1 installs the build's car packages, the plugin, the
-        hook and the loader; the summary gets what it replaced and added."""
+        """Stage 6: install the build's car packages, plugin, hook and loader in-process."""
         args, game = self.args, self.game
         build = Path(args.build) if args.build else (self.build_dir or args.out)
         # The car packages, through the car manager: none of the build's archive, Lua or GUI files.
@@ -1282,22 +1126,26 @@ class Run:
             )
         if self.probes.running(game):
             raise StageError("Driver.exe is running from the game folder.", "Close the game and run --install-only.")
-        self.reporter.stage("install", "running", "backing up the save")
-        self.summary.save_backup = None if args.no_save_backup else self.backup_save()
+        dry_run = getattr(args, "dry_run", False)
+        if not dry_run:
+            self.reporter.stage("install", "running", "backing up the save")
+            self.summary.save_backup = None if args.no_save_backup else self.backup_save()
         hook, loader = self.hook_files()
-        self.reporter.stage("install", "running", "tools/install.ps1: the plugin, the Lua and the car packages")
-        command = powershell_script(INSTALL_PS1, "-GamePath", str(game), "-Build", str(build))
-        command += self.install_flags(hook, loader)
-        log("install: " + " ".join(command))
-        result = subprocess.run(command, cwd=str(REPO), capture_output=True, text=True, check=False)
-        print(result.stdout, end="")
-        print(result.stderr, end="")
-        if result.returncode != 0:
-            message = next(
-                (line.strip() for line in result.stderr.splitlines() if line.strip()), f"exit code {result.returncode}"
+        self.reporter.stage("install", "running", "installing the plugin, Lua and car packages")
+        options = self.install_options(build, hook, loader)
+        log(f"install: {build} -> {game} (plugin={options.asi_path}, force={options.force}, dry_run={options.dry_run})")
+        try:
+            record = install_ops.install_build(
+                options,
+                vc_check=self.probes.vc_runtime,
+                loader_check=self.probes.loader,
+                log=print,
             )
-            raise StageError(f"tools/install.ps1 failed: {message}", f"The full output is in {self.summary.log}.")
-        record = read_install_record(game) or {}
+        except InstallError as error:
+            raise StageError(f"install failed: {error}", f"The full output is in {self.summary.log}.") from error
+        if dry_run:
+            return f"dry-run ({len(self.installed_cars())} cars for {game})"
+        record = record or read_install_record(game) or {}
         entries = [e for e in record.get("entries", []) if isinstance(e, dict)]
         s = self.summary
         s.game, s.installed = game, True
@@ -1430,12 +1278,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--build-only", action="store_true", help="stop after the build (nothing is installed)")
     mode.add_argument("--install-only", action="store_true", help="install the last build (out/build or --build)")
-    mode.add_argument("--status", action="store_true", help="show what is installed (install.ps1 -Status)")
-    mode.add_argument("--uninstall", action="store_true", help="restore the game's files (install.ps1 -Uninstall)")
+    mode.add_argument("--status", action="store_true", help="show what is installed")
+    mode.add_argument("--uninstall", action="store_true", help="restore the game's files")
     mode.add_argument(
         "--migrate",
         action="store_true",
-        help="move an install from before the rename to dsfcars to the new names, every car on its ID (install.ps1 -Migrate)",
+        help="move an install from before the rename to dsfcars to the new names, every car on its ID",
     )
     mode.add_argument(
         "--report",
@@ -1498,33 +1346,32 @@ def build_parser() -> argparse.ArgumentParser:
     inst.add_argument("--asi-loader", type=Path, help="the Ultimate ASI Loader's dinput8.dll or its zip")
     inst.add_argument("--skip-hook", action="store_true", help="don't install DriverNGHook or an ASI loader")
     inst.add_argument("--keep-backup", action="store_true", help="with --uninstall: keep dsfcars-backup")
+    inst.add_argument(
+        "--dry-run", action="store_true", help="show what install/uninstall/migrate would do without changing files"
+    )
     parser.add_argument("--plain", action="store_true", help="plain text progress (the default when not a terminal)")
     parser.add_argument("--log", type=Path, help="the log file (default: out/logs/install-<time>.log)")
     return parser
 
 
 def passthrough(args) -> int:
-    """--status, --uninstall and --migrate: tools/install.ps1 with its own output."""
+    """--status, --uninstall and --migrate: run directly in-process via install_ops."""
     game = args.game or os.environ.get("DSF_GAME_DIR")
     if not game:
         print("Set DSF_GAME_DIR to the game folder, or pass --game.", file=sys.stderr)
         return 2
-    command = powershell_script(INSTALL_PS1, "-GamePath", str(game))
-    if args.status:
-        command.append("-Status")
-    else:
-        if game_running(Path(game)):
-            print("Driver.exe is running from the game folder: close the game first.", file=sys.stderr)
-            return 1
-        if args.migrate:
-            command.append("-Migrate")
-            if args.asi:
-                command += ["-AsiPath", str(args.asi)]
+    game_path = Path(game)
+    try:
+        if args.status:
+            install_ops.show_status(game_path)
+        elif args.migrate:
+            install_ops.migrate_command(game_path, asi_path=args.asi, dry_run=args.dry_run)
         else:
-            command.append("-Uninstall")
-            if args.keep_backup:
-                command.append("-KeepBackup")
-    return subprocess.run(command, check=False).returncode
+            install_ops.uninstall_game(game_path, keep_backup=args.keep_backup, dry_run=args.dry_run)
+    except InstallError as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
