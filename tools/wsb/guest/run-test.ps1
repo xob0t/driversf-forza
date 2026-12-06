@@ -667,8 +667,14 @@ try {
             'plugins' {
                 New-Item -ItemType Directory -Path $target | Out-Null
                 # install.ps1 leaves a DriverNGHook it finds alone: an -Overlay that brings its own build
-                # (Felony Rework's) keeps it, and 0.7.2 stays out.
-                if ($Hook -and -not $overlayHook) { Copy-Item (Join-Path $RepoDir '_ref\downloads\dnghook-0.7.2\extracted\plugins\*') $target -Recurse }
+                # (Felony Rework's) keeps it, and the pinned DriverNGHook stays out.
+                if ($Hook -and -not $overlayHook) {
+                    $hookPlugins = Join-Path $RepoDir 'out\tools-dl\dnghook-0.7.2-fix1\plugins'
+                    if (-not (Test-Path (Join-Path $hookPlugins 'DriverNGHook.asi'))) {
+                        throw "DriverNGHook not cached at $hookPlugins; run 'uv run dsff thirdparty fetch dnghook' on the host"
+                    }
+                    Copy-Item (Join-Path $hookPlugins '*') $target -Recurse
+                }
                 if ($Asi) {
                     Copy-Item $Asi $target
                     $asiIni = [IO.Path]::ChangeExtension($Asi, '.ini')

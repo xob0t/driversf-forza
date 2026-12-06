@@ -1341,7 +1341,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-download", action="store_true", help="download nothing (vgmstream, DriverNGHook, the ASI loader)"
     )
     inst.add_argument(
-        "--hook-archive", type=Path, help="DNGHook_072.7z, or its unpacked folder (default: the pinned download)"
+        "--hook-archive",
+        type=Path,
+        help="DriverNGHook .7z archive, or its unpacked folder (default: the pinned download)",
     )
     inst.add_argument("--asi-loader", type=Path, help="the Ultimate ASI Loader's dinput8.dll or its zip")
     inst.add_argument("--skip-hook", action="store_true", help="don't install DriverNGHook or an ASI loader")
