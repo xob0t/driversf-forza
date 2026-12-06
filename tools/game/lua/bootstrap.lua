@@ -66,7 +66,6 @@ end
 -- called when the game runs launchScripts()
 function Bootstrapper.Launch()
 	launchChained()
-	user_open("dsfcars\\docdump.lua")
 	user_open("dsfcars\\register.lua")  -- HUD names, garage flag, traffic regions (research/game-lua.md)
 	user_open("dsfcars\\garagetest.lua")  -- logs garage getVehicleStats calls; opens a garage with garagetest_on.lua
 	user_open("dsfcars\\clonetest.lua")

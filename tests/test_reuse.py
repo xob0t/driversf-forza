@@ -421,6 +421,36 @@ def test_memo_keeps_a_result_per_builder_version():
             builder_version.read = real
 
 
+def test_handling_tune_folds_into_reuse_key_only_when_active():
+    import os
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        assert builder_version.handling_tune_digest("TEST_Car_10", repo) is None
+        tune_path = repo / builder_version.HANDLING_TUNE
+        tune_path.parent.mkdir(parents=True)
+        tune_path.write_text(json.dumps({"TEST_Car_10@232": {"18": 1200.0}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DSF_HANDLING_NOTUNE", None)
+            first = builder_version.handling_tune_digest("TEST_Car_10", repo)
+            assert first is not None
+            assert builder_version.handling_tune_digest("TEST_Other_10", repo) is None
+            tune_path.write_text(json.dumps({"TEST_Car_10@232": {"18": 1300.0}}), encoding="utf-8")
+            second = builder_version.handling_tune_digest("TEST_Car_10", repo)
+            assert second is not None and second != first
+        with mock.patch.dict(os.environ, {"DSF_HANDLING_NOTUNE": "1"}):
+            assert builder_version.handling_tune_digest("TEST_Car_10", repo) is None
+        base = _job(repo)
+        assert "handling_tune" not in builder_version.car_key(base)
+        tuned = {**base, "handling_tune": first}
+        assert builder_version.car_key(tuned)["handling_tune"] == first
+        assert builder_version.why_not(base, tuned) == "handling tune"
+        assert builder_version.why_not(tuned, base) == "handling tune"
+        assert builder_version.why_not(tuned, {**base, "handling_tune": second}) == "handling tune"
+        assert builder_version.why_not(tuned, dict(tuned)) is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

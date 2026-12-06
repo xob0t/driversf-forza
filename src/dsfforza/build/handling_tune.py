@@ -45,9 +45,7 @@ from dsfforza.harness import dyno
 
 CACHE = REPO / "out" / "cache" / "handling-tune.json"
 VANILLA_DB = REPO / "out" / "cache" / "vanilla-dyno.json"
-_LEGACY_DB = REPO / "out" / "cache" / "stock-dyno.json"  # the file's older name, still read
-if not VANILLA_DB.exists() and _LEGACY_DB.is_file():
-    _LEGACY_DB.rename(VANILLA_DB)
+_LEGACY_DB = REPO / "out" / "cache" / "stock-dyno.json"  # the file's older name, migrated by load_vanilla()
 RUNS = Path.home() / "AppData" / "Local" / "Temp" / "dsfforza-wsb" / "runs"
 # The test: run 1 full throttle 25 s then brake (0-60, quarter mile); runs 2 and 3 a
 # handbrake flick at 55 mph with the throttle lifted; run 4 a 1 s step steer at 45 mph.
@@ -124,6 +122,13 @@ def measure(run_dirs: list[Path]) -> dict[int, dict]:
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def load_vanilla() -> dict:
+    """Read VANILLA_DB, migrating _LEGACY_DB on first runtime use if needed."""
+    if not VANILLA_DB.exists() and _LEGACY_DB.is_file():
+        _LEGACY_DB.rename(VANILLA_DB)
+    return load_json(VANILLA_DB)
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -262,7 +267,7 @@ def tune(args) -> None:
     cars = ported_cars(args.lua)
     ids = [int(i) for i in args.ids.split(",")]
     vanilla_map = {int(a): int(b) for a, b in (p.split("=") for p in args.vanilla.split(","))} if args.vanilla else {}
-    vanilla_db = load_json(VANILLA_DB)
+    vanilla_db = load_vanilla()
     targets = Targets(vanilla_db, fleet)
     cache = load_json(CACHE)
     base = {}
@@ -358,14 +363,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--ids", default="")
     args = parser.parse_args(argv)
     if args.cmd == "vanilla":
-        db = load_json(VANILLA_DB)
+        db = load_vanilla()
         for car, m in measure(args.runs).items():
             if car < 304:
                 db[str(car)] = m
                 print(car, {k: (round(v, 2) if isinstance(v, float) else v) for k, v in m.items()})
         save_json(VANILLA_DB, db)
     elif args.cmd == "targets":
-        t = Targets(load_json(VANILLA_DB), D.load_fleet())
+        t = Targets(load_vanilla(), D.load_fleet())
         print("0-60 model:", t.beta)
         t.loo()
     elif args.cmd == "show":

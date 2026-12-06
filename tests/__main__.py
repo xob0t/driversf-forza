@@ -99,39 +99,48 @@ def lint() -> bool:
 
 def main(argv: list[str]) -> int:
     import os
+    import shutil
     import tempfile
 
     # The tests' builds and renders take slots of a job pool of their own, not the PC's
     # (src/dsfforza/build/jobpool.py): a full pool would make them wait.
-    os.environ.setdefault("DSFFORZA_POOL", tempfile.mkdtemp(prefix="dsfforza-test-pool-"))
-    # Nor its RAM budget: the tests' few small jobs would wait on the PC's builds and the test
-    # VMs' reservation (test_jobpool's budget tests turn it on with their own figures).
-    os.environ.setdefault("DSFFORZA_POOL_RAM", "off")
-    # Nor the PC's car store (carstore.py): the tests' stand-in cars would land in it.
-    os.environ.setdefault("DSFFORZA_STORE", "off")
-    # out/gentle (src/dsfforza/build/gentle.py): the test run and the processes it starts at
-    # Idle, as builds are, while the PC is in use (Windows children inherit Idle).
-    from dsfforza.build import gentle
+    pool_dir: str | None = None
+    if "DSFFORZA_POOL" not in os.environ:
+        pool_dir = tempfile.mkdtemp(prefix="dsfforza-test-pool-")
+        os.environ["DSFFORZA_POOL"] = pool_dir
+    try:
+        # Nor its RAM budget: the tests' few small jobs would wait on the PC's builds and the test
+        # VMs' reservation (test_jobpool's budget tests turn it on with their own figures).
+        os.environ.setdefault("DSFFORZA_POOL_RAM", "off")
+        # Nor the PC's car store (carstore.py): the tests' stand-in cars would land in it.
+        os.environ.setdefault("DSFFORZA_STORE", "off")
+        # out/gentle (src/dsfforza/build/gentle.py): the test run and the processes it starts at
+        # Idle, as builds are, while the PC is in use (Windows children inherit Idle).
+        from dsfforza.build import gentle
 
-    # Not gentle.apply(): its Idle job object would also hold the tests' own job objects
-    # (jobpool.die_with_me) and children. Elsewhere nice 19, which children inherit.
-    if gentle.enabled() and not gentle.set_priority(gentle.IDLE) and hasattr(os, "nice"):
-        os.nice(19)
-    verbose = "-v" in argv
-    words = [a for a in argv if not a.startswith("-")]
-    linted = lint() if "--no-lint" not in argv else True
-    files = test_files(words, ci="--ci" in argv)
-    if not files:
-        print(f"no test files match {words}")
-        return 1
-    suite = unittest.TestSuite()
-    for path in files:
-        print(f"{path.relative_to(REPO)}")
-        suite.addTest(load(path))
-    result = unittest.TextTestRunner(verbosity=2 if verbose else 1).run(suite)
-    if not linted:
-        print("ruff found problems (see above)")
-    return 0 if result.wasSuccessful() and linted else 1
+        # Not gentle.apply(): its Idle job object would also hold the tests' own job objects
+        # (jobpool.die_with_me) and children. Elsewhere nice 19, which children inherit.
+        if gentle.enabled() and not gentle.set_priority(gentle.IDLE) and hasattr(os, "nice"):
+            os.nice(19)
+        verbose = "-v" in argv
+        words = [a for a in argv if not a.startswith("-")]
+        linted = lint() if "--no-lint" not in argv else True
+        files = test_files(words, ci="--ci" in argv)
+        if not files:
+            print(f"no test files match {words}")
+            return 1
+        suite = unittest.TestSuite()
+        for path in files:
+            print(f"{path.relative_to(REPO)}")
+            suite.addTest(load(path))
+        result = unittest.TextTestRunner(verbosity=2 if verbose else 1).run(suite)
+        if not linted:
+            print("ruff found problems (see above)")
+        return 0 if result.wasSuccessful() and linted else 1
+    finally:
+        if pool_dir is not None:
+            os.environ.pop("DSFFORZA_POOL", None)
+            shutil.rmtree(pool_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

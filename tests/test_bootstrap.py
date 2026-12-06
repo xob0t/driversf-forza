@@ -120,6 +120,7 @@ def test_the_test_bootstrap_chains_too():
         "open felonyrework.lua",
     ], events
     assert "open dsfcars/register.lua" in events and events[-1] == "felony Shutdown", events
+    assert "open dsfcars/docdump.lua" not in events, events
 
 
 def test_a_chained_bootstrap_that_opens_register_lua_registers_once():

@@ -115,6 +115,28 @@ def test_gearbox_is_forzas():
     assert abs(H.displayed_speed(top) - car.redline * math.pi / 30 * car.drive_radius / (0.78 * car.final_drive)) < 1e-6
 
 
+def test_handling_tune_migrates_legacy_db_on_load_vanilla():
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.build import handling_tune
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        legacy = root / "stock-dyno.json"
+        vanilla = root / "vanilla-dyno.json"
+        legacy.write_text(json.dumps({"126": {"0-60": 5.0}}), encoding="utf-8")
+        with (
+            mock.patch.object(handling_tune, "_LEGACY_DB", legacy),
+            mock.patch.object(handling_tune, "VANILLA_DB", vanilla),
+        ):
+            data = handling_tune.load_vanilla()
+        assert data == {"126": {"0-60": 5.0}}
+        assert vanilla.is_file() and not legacy.exists()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

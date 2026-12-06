@@ -35,7 +35,7 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $Build 'packages'))) { throw "no packages\ in $Build (port_batch --packages)" }
     if (-not (Test-Path -LiteralPath $AsiPath)) { throw "no plugin at $AsiPath (tools\asi\build.ps1)" }
     # $Out is deleted first: refuse one that is, holds or lies in an input.
-    $full = { param($p) $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p).TrimEnd('') }
+    $full = { param($p) $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p).TrimEnd('\') }
     $outFull = & $full $Out
     foreach ($inputPath in @($GamePath, $Build, $AsiPath)) {
         $inFull = & $full $inputPath
