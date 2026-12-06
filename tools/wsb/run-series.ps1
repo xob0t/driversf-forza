@@ -167,6 +167,31 @@ if ($Vm) {
     . (Join-Path $PSScriptRoot 'vm-common.ps1')
     $pool = if ($VmId) { @(Get-VmPool -Select $VmId) } else { @(Get-VmPool) }
     if (-not $pool) { throw 'no test VM: build one with tools\wsb\vm-build.ps1, or set DSF_VMS' }
+}
+
+# Unless every archive's -Overlay brings its own plugins\DriverNGHook.asi, run-test.ps1 copies
+# the pinned DriverNGHook from out\tools-dl\dnghook-0.7.2-fix1\plugins. Ensure it is cached
+# here on the host before taking a VM slot so a missing download never wastes a VM launch.
+$needsDefaultHook = $false
+for ($i = 0; $i -lt $Archives.Count; $i++) {
+    $ov = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$i] } else { '' }
+    if (-not $ov -or -not (Test-Path -LiteralPath (Join-Path $ov 'plugins\DriverNGHook.asi'))) {
+        $needsDefaultHook = $true
+        break
+    }
+}
+if ($needsDefaultHook) {
+    $hookAsi = Join-Path $repo 'out\tools-dl\dnghook-0.7.2-fix1\plugins\DriverNGHook.asi'
+    if (-not (Test-Path -LiteralPath $hookAsi)) {
+        'fetching pinned DriverNGHook into out\tools-dl...'
+        & uv run --project $repo dsff thirdparty fetch dnghook
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $hookAsi)) {
+            throw "pinned DriverNGHook not cached at $hookAsi; run 'uv run dsff thirdparty fetch dnghook'"
+        }
+    }
+}
+
+if ($Vm) {
     $script:vmHeld = Enter-VmPool -Pool $pool -Timeout ([TimeSpan]::FromHours(3)) -Say { param($t) $t | Out-Host } `
         -Label "run-series $(Split-Path $repo -Leaf): $($Archives -join ', ')"
     if (-not $script:vmHeld) { throw "timed out waiting for a free VM ($(($pool | ForEach-Object Name) -join ', '))" }

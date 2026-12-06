@@ -554,7 +554,7 @@ def get_hook_dir(
     repo: Path = REPO,
     log=print,
 ) -> tuple[Path, Path | None]:
-    """Return `(folder_with_plugins, temp_dir_or_none)` for DriverNGHook 0.7.2."""
+    """Return `(folder_with_plugins, temp_dir_or_none)` for the pinned DriverNGHook release."""
     from dsfforza.build import thirdparty
 
     if hook_archive is not None:
@@ -576,9 +576,6 @@ def get_hook_dir(
             raise InstallError(f"{src} has no plugins\\DriverNGHook.asi")
         return tmp, tmp
 
-    extracted = Path(repo) / "_ref" / "downloads" / "dnghook-0.7.2" / "extracted"
-    if (extracted / "plugins" / "DriverNGHook.asi").is_file():
-        return extracted.resolve(), None
     tool = thirdparty.TOOLS["dnghook"]
     if not download and not thirdparty.ready("dnghook", repo=repo):
         raise InstallError(

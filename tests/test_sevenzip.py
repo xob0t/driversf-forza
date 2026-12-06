@@ -3,7 +3,7 @@
 
 The fixtures are small archives 7-Zip 25 made of synthetic files (FILES below), so the
 layout is 7-Zip's own: LZMA1 without an end mark, LZMA as coder 0 with BCJ reading it as
-coder 1, LZMA-coded headers. When DNGHook_072.7z is on disk (out/tools-dl, _ref) it is
+coder 1, LZMA-coded headers. When the pinned DNGHook archive is on disk (out/tools-dl) it is
 unpacked as well.
 
 uv run python -m tests sevenzip
@@ -161,7 +161,7 @@ def test_thirdparty_unpacks_a_7z_into_a_folder():
 
 
 def test_the_pinned_driverng_hook_archive():
-    """DNGHook_072.7z (LZMA2, solid, LZMA-coded header) where a copy is on disk; CI has none."""
+    """Pinned DNGHook .7z (LZMA2 + BCJ, solid, LZMA-coded header) where a copy is on disk; CI has none."""
     tool = thirdparty.TOOLS["dnghook"]
     copy = thirdparty.cached(tool)
     if copy is None:
@@ -170,7 +170,7 @@ def test_the_pinned_driverng_hook_archive():
     with tempfile.TemporaryDirectory() as tmp:
         sevenzip.SevenZip(copy).extract(Path(tmp))
         asi = Path(tmp) / "plugins" / "DriverNGHook.asi"
-        assert asi.stat().st_size == 791552 and asi.read_bytes()[:2] == b"MZ"
+        assert asi.stat().st_size == 802816 and asi.read_bytes()[:2] == b"MZ"
         assert len(list((Path(tmp) / "plugins" / "DriverNGHook").glob("*.lua"))) == 9
 
 
