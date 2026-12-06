@@ -2387,8 +2387,7 @@ def _build(
         entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
         hud[sid] = entry
         if cache is not None:
-            preview = (out_dir / f"{name}.png").read_bytes()
-            cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], preview, source)
+            cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
         report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
         wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
         log(

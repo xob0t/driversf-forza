@@ -1,5 +1,5 @@
 <#
-Runs inside the sandbox as the logged-in user.
+Runs inside the test VM as the logged-in user (or on the host with -OnHost).
 
 Builds C:\Run from the read-only game at C:\Game: root files are copied,
 directories are junctions, except Install (per-file symlinks, with
@@ -10,9 +10,6 @@ to finish, taking screenshots. Results go to C:\Output\runs\<stamp>\.
 
 -Overlay <folder> lays another mod over the run folder, as a player who installed that mod
 and then ours would have it (below, "-Overlay"; research/felony-rework.md, "In-game check").
-
--Detach starts the same script hidden and returns immediately; poll
-C:\Output\runs\latest.txt and the run's result.json.
 
 -OnHost runs the same steps on the host (tools/wsb/run-series.ps1 -OnHost):
 -GameDir, -RepoDir, -OutputDir and -RunPath replace C:\Game, C:\Repo, C:\Output
@@ -47,7 +44,6 @@ param(
                          # switches them off and clears the road around each probe car (no incidental crash damage)
     [string]$AheadIds,   # comma-separated IDs spawned in front without zapping
     [switch]$KeepRunning,
-    [switch]$Detach,
     [string]$RunDir,
     [int]$DriveSeconds = 0,
     [ValidateSet('Up', 'W', 'Left', 'Right')] [string]$DriveKey = 'Up',  # Left/Right: steer in place (wheel and hands)
@@ -84,9 +80,6 @@ param(
     [int]$TapMs = 120,   # how long a menu or Enter tap holds its key; a game at a few frames a second (a busy host) misses a short one
     [string]$QuitKeys,   # with Reload in -MenuKeys: keys from driving to the main menu ('Esc:5,Down:1.5,...'), tapped while
                          # the world is still up 20 s into Reload, and again every 30 s (six tries at most)
-    [double]$TrafficRadius = 0, # metres: once the world is up, the traffic road radius (350 m vanilla, 256 m in the
-                         # [[engine+0x754]] case scaled alike) is read from a new float instead (research/draw-distance.md, plan A).
-                         # Operands only: above 360 m 0x7723A0's 21-cell list overflows; use DSF Enhanced's TrafficSpawnRadius.
     [switch]$OnHost,
     [switch]$CopyRepoFiles, # copy files from -RepoDir into the run folder instead of linking them (the VM's C:\Repo is a
                          # VMware shared folder; tools\wsb\run-series.ps1 -Vm)
@@ -107,25 +100,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'guest-game.ps1')   # what of the game folder a guest run uses
-
-if ($Detach) {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $RunDir = "$OutputDir\runs\$stamp"
-    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
-    Set-Content "$OutputDir\runs\latest.txt" $RunDir
-    # The same arguments again (unbound ones take the same defaults there), quoted for the
-    # command line Start-Process joins with spaces.
-    $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-RunDir', "`"$RunDir`"")
-    foreach ($name in $PSBoundParameters.Keys) {
-        $value = $PSBoundParameters[$name]
-        if ($name -in 'Detach', 'RunDir') { continue }
-        if ($value -is [switch]) { if ($value) { $forward += "-$name" }; continue }
-        $forward += "-$name", ('"' + ("$value" -replace '(\\+)$', '$1$1') + '"')
-    }
-    Start-Process powershell.exe -ArgumentList $forward -WindowStyle Hidden
-    "started $RunDir"
-    return
-}
 
 if (-not $RunDir) { $RunDir = "$OutputDir\runs\$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
@@ -216,8 +190,6 @@ public static class DsfGuest {
     [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, UIntPtr s, out UIntPtr r);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr a, UIntPtr s, uint type, uint protect);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool WriteProcessMemory(IntPtr p, IntPtr a, byte[] b, UIntPtr s, out UIntPtr w);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -244,15 +216,6 @@ public static class DsfGuest {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
 
-    public static byte[] Read(IntPtr p, long address, int count) {
-        var buffer = new byte[count]; UIntPtr read;
-        if (!ReadProcessMemory(p, new IntPtr(address), buffer, new UIntPtr((uint)count), out read)) return null;
-        return buffer;
-    }
-    public static bool Write(IntPtr p, long address, byte[] bytes) {
-        UIntPtr written;
-        return WriteProcessMemory(p, new IntPtr(address), bytes, new UIntPtr((uint)bytes.Length), out written) && written.ToUInt64() == (ulong)bytes.Length;
-    }
     public static uint ReadU32(IntPtr p, long address) {
         var buffer = new byte[4]; UIntPtr read;
         if (!ReadProcessMemory(p, new IntPtr(address), buffer, new UIntPtr(4), out read) || read.ToUInt64() != 4) return 0;
@@ -903,29 +866,6 @@ try {
     $pulses = Enter-StoryWorld
     $result.enterPresses = $pulses
     Note "story world ready after $pulses presses"
-    if ($TrafficRadius -gt 0) {
-        # Plan A as a runtime patch: point the two movss operands (0x772A00 350 m, 0x7729F6 256 m)
-        # at floats in a new page; the shared constants 0xDE2344 / 0xDE2454 stay untouched.
-        $rw = [DsfGuest]::OpenProcess(0x1038, $false, [uint32]$driver.Id)
-        $page = [DsfGuest]::VirtualAllocEx($rw, [IntPtr]::Zero, (New-Object UIntPtr 4096), 0x3000, 0x04)
-        $sites = @(@(0x772A00, 0xDE2344, $TrafficRadius), @(0x7729F6, 0xDE2454, ($TrafficRadius * 256 / 350)))
-        $notes = @()
-        for ($i = 0; $i -lt $sites.Count; $i++) {
-            $site, $orig, $value = $sites[$i]
-            $want = [byte[]](@(0xF3, 0x0F, 0x10, 0x05) + [BitConverter]::GetBytes([uint32]$orig))
-            $have = [DsfGuest]::Read($rw, $site, 8)
-            $float = $page.ToInt64() + 4 * $i
-            if ($page -eq [IntPtr]::Zero -or -not $have -or (Compare-Object $want $have -SyncWindow 0)) {
-                $notes += ('0x{0:X} unexpected bytes {1}' -f $site, (($have | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')); continue
-            }
-            $ok = [DsfGuest]::Write($rw, $float, [BitConverter]::GetBytes([single]$value)) -and
-                [DsfGuest]::Write($rw, $site + 4, [BitConverter]::GetBytes([uint32]$float))
-            $notes += ('0x{0:X} -> [0x{1:X}] = {2} {3}' -f $site, $float, $value, $(if ($ok) { 'ok' } else { 'WRITE FAILED' }))
-        }
-        [DsfGuest]::CloseHandle($rw) | Out-Null
-        $result.trafficRadius = $notes -join '; '
-        Note "traffic radius patch: $($result.trafficRadius)"
-    }
     Start-Sleep -Seconds 8
     Save-Shot 'story.png'
 

@@ -805,7 +805,7 @@ def apply(
     DSF-first VO3D out, with a report."""
     fleet = load_fleet()
     car = H.load_forza(media, dbs)
-    order, same = ranked_hosts(media, fleet)
+    order, same = ranked_hosts(media)
     # DSF_HANDLING_LOO=1 (test builds): treat the car as absent from DSF, as the
     # leave-one-out check does: no vanilla version of it among the feel donors, fleet
     # fits without it.
@@ -865,7 +865,7 @@ def apply(
     }
 
 
-def ranked_hosts(media: str, fleet: dict[int, dict], exclude_model_of: int | None = None) -> tuple[list[int], set[int]]:
+def ranked_hosts(media: str, exclude_model_of: int | None = None) -> tuple[list[int], set[int]]:
     """Host IDs best first (host_select), and the IDs of the car's own vanilla model."""
     hosts = HS.survey()
     info = HS.forza_info(media)
@@ -935,7 +935,7 @@ def loo(
         except (SystemExit, ValueError, LookupError) as error:
             print(f"skip {media}: {error}", file=sys.stderr)
             continue
-        order, same = ranked_hosts(media, fleet, sid)
+        order, same = ranked_hosts(media, sid)
         order = [i for i in order if i not in same]
         host_id = order[0]
         hosts_used.append((sid, media, host_id))
@@ -1154,7 +1154,7 @@ def main(argv: list[str] | None = None) -> None:
         print(len(load_fleet(refresh=True)), "vehicles")
     else:
         fleet = load_fleet()
-        order, same = ranked_hosts(args.car, fleet)
+        order, same = ranked_hosts(args.car)
         if args.exclude_self:
             order = [i for i in order if i not in same]
         host = args.host or order[0]

@@ -30,8 +30,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--exterior-lod", type=int, default=1, help="Forza LOD for the clean exterior entry")
     parser.add_argument("--gamedb", type=Path, help="gamedb.slt, for wheel placement when the car has no MAXData.xml")
     parser.add_argument("--skip-full", action="store_true", help="leave the full entry (N) as it is")
-    parser.add_argument("--skip-exterior", action="store_true", help="leave the clean exterior (N+2000) as it is")
-    parser.add_argument("--no-hubs", action="store_true", help="don't move the hierarchy's wheel hubs")
     parser.add_argument("--no-exhaust", action="store_true", help="keep the host's exhaust markers")
     parser.add_argument(
         "--keep-host-materials",
@@ -39,37 +37,17 @@ def main(argv: list[str] | None = None) -> None:
         help="keep the host's own textures and materials in the full entry",
     )
     parser.add_argument(
-        "--fill-empty-parts", action="store_true", help="give host parts that lose their geometry a degenerate triangle"
-    )
-    parser.add_argument(
-        "--keep-host-geometry",
-        action="store_true",
-        help="keep the host's submodels and every part except the body (part 0) and wheel",
-    )
-    parser.add_argument("--no-wheel", action="store_true", help="leave the host's wheel part alone")
-    parser.add_argument(
         "--ignore-size-limit",
         action="store_true",
         help="write entries larger than the largest vanilla ones (to test the limit)",
     )
     parser.add_argument(
-        "--empty-other-parts",
-        action="store_true",
-        help="with --keep-host-geometry: keep the host submodels in the package but take "
-        "them out of the other parts' LOD lists",
-    )
-    parser.add_argument(
         "--textures",
-        choices=("replace", "clone"),
+        choices=("replace",),
         help="texture lamps, badges and interior from the car's atlases (dsf_materials): "
-        "replace = new DDS in the host's chassis TEXC, clone = new TEXC and materials",
+        "replace = new DDS in the host's chassis TEXC",
     )
     parser.add_argument("--atlas-size", help="WxH of the chassis atlas (default: the host texture's)")
-    parser.add_argument(
-        "--swatch-trims",
-        action="store_true",
-        help="with --textures: colour swatch trims (black, frame...) from the atlas",
-    )
     parser.add_argument(
         "--merge-submodels",
         action="store_true",
@@ -99,17 +77,10 @@ def main(argv: list[str] | None = None) -> None:
         exterior_lod=args.exterior_lod,
         host_axle_mid=args.host_axle_mid,
         skip_full=args.skip_full,
-        skip_exterior=args.skip_exterior,
-        no_hubs=args.no_hubs,
         exhaust=not args.no_exhaust,
         keep_host_materials=args.keep_host_materials,
-        fill_empty_parts=args.fill_empty_parts,
-        keep_host_geometry=args.keep_host_geometry,
-        no_wheel=args.no_wheel,
-        empty_other_parts=args.empty_other_parts,
         textures=args.textures,
         atlas_size=tuple(int(x) for x in args.atlas_size.split("x")) if args.atlas_size else None,
-        swatch_trims=args.swatch_trims,
         merge_submodels=args.merge_submodels,
         cockpit=args.cockpit,
         gamedbs=[args.gamedb] if args.gamedb else [],

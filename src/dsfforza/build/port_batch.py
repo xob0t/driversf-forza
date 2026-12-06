@@ -109,7 +109,6 @@ RESCORE_RAM = 800 << 20  # a render_compare rescore process: 736 MiB
 MEMO_RAM = 1200 << 20  # a door-count memo process (builder_version.Memo.fill): 1153 MiB, the roster's 716 cars
 COCKPIT_SURVEY_RAM = 800 << 20  # a cockpit_survey process: 711 MiB (the six largest cars and 8 others)
 PLATES_SURVEY_RAM = 1200 << 20  # a plates_survey process: 1172 MiB (12 cars, the largest among them)
-BELOW_NORMAL = 0x00004000
 DEFAULT_PORT_OPTIONS = "--mdxn-limit 0x2C0000 --damage"
 
 
@@ -199,7 +198,7 @@ def _memory_status(name: str) -> int | None:
 def lower_priority() -> None:
     """This process at Below Normal (workers are started that way too)."""
     if os.name == "nt":
-        gentle.set_priority(BELOW_NORMAL)
+        gentle.set_priority(gentle.BELOW_NORMAL)
     else:
         os.nice(5)
     gentle.apply()  # out/gentle: Idle, held for the children too (src/dsfforza/build/gentle.py)
@@ -870,7 +869,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     running: dict[str, tuple[subprocess.Popen, float, object]] = {}
     slots: dict[str, jobpool.Slot] = {}  # each running worker's slot of the machine's job pool
     results: dict[str, dict] = {}
-    flags = gentle.creation_flags(BELOW_NORMAL if os.name == "nt" else 0)
+    flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
     waiting = False
     try:
         while pending or running:
@@ -1470,7 +1469,7 @@ def lint_all(
 
     from dsfforza.build import jobpool
 
-    flags = gentle.creation_flags(BELOW_NORMAL if os.name == "nt" else 0)
+    flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
     processes = max(1, min(parallel, -(-len(cars) // LINT_GROUP)))
     # Slots of the machine's job pool (jobpool.py): one waited for, the rest as free now.
     slots = jobpool.lease("lint", processes, LINT_RAM, log=log, child=True)

@@ -527,9 +527,7 @@ def convert_interior(
 
             plan = cf.digital_plan
             tex_uid, mat_uid = builder.new_uid(), builder.new_uid()
-            drsp.children.append(
-                dm.texture_entry(stream, texc, dd.dxt5_dds(plan.width, plan.height, plan.rgba), tex_uid)
-            )
+            drsp.children.append(dm.texture_entry(texc, dd.dxt5_dds(plan.width, plan.height, plan.rgba), tex_uid))
             drsp.children.append(
                 dm.retarget_material(stream, dd.vanilla_material(stream), {dd.VANILLA_TEXTURE: tex_uid}, mat_uid)
             )

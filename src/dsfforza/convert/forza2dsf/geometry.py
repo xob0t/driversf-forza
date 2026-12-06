@@ -21,7 +21,6 @@ from dsfforza.convert.forza2dsf.vertices import (
     Placement,
     encode_vertex,
     glass_link,
-    glass_uv,
     vertex_sky,
 )
 from dsfforza.convert.forza2dsf.wheels import (
@@ -83,11 +82,11 @@ def add_geometry(
     glass_links: {"front": s9, "rear": s9} (host_glass_links): windscreen and
     rear-window triangles are bound to the host's glass-panel records like
     vanilla glass, instead of the chassis. glass_rect: GLASS_RECT (default) maps
-    each window onto its slot of the glass texture (glass.SlotMapper); another
-    rectangle squashes Forza's glass UVs into it, except INTERIOR_GLASS_RECT
-    (the interior entry), which lays each window out like vanilla interior glass
-    (glass.InteriorGlass; per-window report in builder.interior_glass), with the
-    cracks and shards of the vanilla windows they match (host_glass: glass.donor_library)."""
+    each window onto its slot of the glass texture (glass.SlotMapper);
+    INTERIOR_GLASS_RECT (the interior entry) lays each window out like vanilla
+    interior glass (glass.InteriorGlass; per-window report in
+    builder.interior_glass), with the cracks and shards of the vanilla windows
+    they match (host_glass: glass.donor_library)."""
     textured = textures is not None
     tyre_map = skies = None
     if wheel:
@@ -248,8 +247,6 @@ def add_geometry(
                                 uv0 = textures.paint_uv if textured else PAINT_UV
                             elif material in glass_materials and pane is not None:
                                 uv0 = slots.uv(pane, pos)  # the window's own slot (src/dsfforza/convert/glass.py)
-                            elif material in glass_materials:
-                                uv0 = glass_uv(uv0, glass_rect)  # another rectangle (not used by the converter)
                             elif material == TRIM or material == shared.get("trim"):
                                 # Shared trim samples DSF's global chassis texture (engine bay,
                                 # undercarriage, grilles, plate...); Forza's swatch/tiling UVs

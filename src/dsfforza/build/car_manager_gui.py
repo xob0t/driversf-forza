@@ -291,9 +291,8 @@ class App:
             self.pending["pool"] = list(s["ports"]) if pool == "all" else [key for key in pool if key in keys]
             self.pending["ports"] = "fill"
         s = self.pending
-        self.port_keys = None
         self.fill.set(s["ports"] == "fill")
-        self.ports.set(0 if s["ports"] == "fill" else s["ports"] if isinstance(s["ports"], int) else len(s["ports"]))
+        self.ports.set(0 if s["ports"] == "fill" else s["ports"])
         self.mean.set(s.get("share") == "mean")
         self.share.set(0.2 if s.get("share") == "mean" else float(s.get("share") or 0.0))
         self.mode.set(s.get("weights") or "vanilla")
@@ -317,18 +316,13 @@ class App:
         self.root.wait_window(dialog.window)
         if dialog.result is not None:
             self.pending["pool"] = dialog.result
-            self.port_keys = None
             self.fill.set(True)
             self.show_pool_summary()
             self.preview()
 
     def gather(self) -> dict:
         out = dict(self.pending)
-        count = int(self.ports.get())
-        if self.fill.get():
-            out["ports"] = "fill"
-        else:
-            out["ports"] = self.port_keys if self.port_keys and count == len(self.port_keys) else count
+        out["ports"] = "fill" if self.fill.get() else int(self.ports.get())
         out["share"] = "mean" if self.mean.get() else round(float(self.share.get()), 3)
         out["weights"] = self.mode.get()
         out["blend"] = round(float(self.blend.get()), 3)
@@ -440,11 +434,6 @@ class App:
                 (amb.get("sets") or {}).pop(name, None)
 
         self.run(f"reset {self.set_name.get()}", lambda: self.save_traffic(reset))
-
-    def shuffle(self) -> None:
-        if not self.ready():
-            return
-        self.run("shuffle the ports", lambda: self.save_traffic(self.tc.shuffle))
 
     def ambient_off(self) -> None:
         if self.ready() and messagebox.askyesno("No set changes", "Put every traffic set back as the game has it?"):

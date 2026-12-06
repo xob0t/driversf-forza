@@ -9,8 +9,6 @@ import struct
 from dataclasses import dataclass, field
 
 from dsfforza.convert.forza2dsf.builder import Builder, NewSub
-from dsfforza.convert.forza2dsf.materials import MATERIAL_LAYOUT, TRIM
-from dsfforza.convert.forza2dsf.vertices import encode_vertex
 from dsfforza.formats.chnk import Entry
 from dsfforza.formats.vehicle_mesh import child, payload
 
@@ -40,20 +38,15 @@ def rebuild_drsp(
     drsp: Entry,
     builder: Builder,
     keep_host_materials: bool,
-    keep_host_geometry: bool = False,
     templates: dict | None = None,
 ) -> None:
     """Replace SBMC/VXCK/IXCK/MDID in a DRSP with the builder's contents. The
-    host's own textures and materials are dropped unless keep_host_materials;
-    with keep_host_geometry the host's submodels and buffers stay as well and
-    the builder's are added alongside. `templates` (stride -> VXCK) sets the
-    vertex declaration of that stride's buffer whatever the host has."""
+    host's own textures and materials are dropped unless keep_host_materials.
+    `templates` (stride -> VXCK) sets the vertex declaration of that stride's
+    buffer whatever the host has."""
     old = drsp.children
-    keep_tags = {"TEXC", "MACO"} if keep_host_materials or keep_host_geometry else set()
-    if keep_host_geometry:
-        keep_tags |= {"SBMC", "VXCK", "IXCK"}
+    keep_tags = {"TEXC", "MACO"} if keep_host_materials else set()
     tex_mat = [e for e in old if e.tag in keep_tags]
-    old_mdid = payload(stream, next(e for e in old if e.tag == "MDID")) if keep_host_geometry else b""
     sbmc_t = next(e for e in old if e.tag == "SBMC")
     vxck_t, buffers = {}, {}
     for n, e in enumerate(old):
@@ -124,78 +117,28 @@ def rebuild_drsp(
 
     texture_uids = [current(child(e, "UIDC"))[:8] for e in tex_mat if e.tag == "TEXC"]
     material_uids = [current(child(e, "MAHE"))[:8] for e in tex_mat if e.tag == "MACO"]
-    if keep_host_geometry:
-        # Host order is textures, materials, submodels, vertex buffers, index buffer;
-        # slot the new resources in after each group.
-        old_uids = [old_mdid[i : i + 8] for i in range(0, len(old_mdid), 8)]
-        host_subs = {payload(stream, child(e, "SBBH"))[:8] for e in old if e.tag == "SBMC"}
-        host_vbs = {payload(stream, child(e, "VXHD"))[:8] for e in old if e.tag == "VXCK"}
-        head = [
-            u
-            for u in old_uids
-            if u not in host_subs
-            and u not in host_vbs
-            and u not in {payload(stream, child(e, "IXHD"))[:8] for e in old if e.tag == "IXCK"}
-        ]
-        # Textures/materials added to the DRSP (dsf_materials clone mode) go after their kind.
-        after_tex = max((n + 1 for n, u in enumerate(head) if u in texture_uids), default=0)
-        head = (
-            head[:after_tex]
-            + [u for u in texture_uids if u not in old_uids]
-            + head[after_tex:]
-            + [u for u in material_uids if u not in old_uids]
-        )
-        mdid_uids = (
-            head
-            + [u for u in old_uids if u in host_subs]
-            + [s.uid for s in builder.subs]
-            + [u for u in old_uids if u in host_vbs]
-            + [vb_uid[s] for s in builder.buffers]
-            + [payload(stream, child(e, "IXHD"))[:8] for e in old if e.tag == "IXCK"]
-            + [ib_uid]
-        )
-    else:
-        mdid_uids = (
-            texture_uids
-            + material_uids
-            + [s.uid for s in builder.subs]
-            + [vb_uid[s] for s in builder.buffers]
-            + [ib_uid]
-        )
+    mdid_uids = (
+        texture_uids + material_uids + [s.uid for s in builder.subs] + [vb_uid[s] for s in builder.buffers] + [ib_uid]
+    )
     new_children.append(entry_like(mdid_t, b"".join(mdid_uids)))
     drsp.children = new_children
 
 
-def rebuild_modl(
-    template: bytes, part_lods: dict[int, dict[int, list[NewSub]]], keep_other_parts: bool = False
-) -> bytes:
+def rebuild_modl(template: bytes, part_lods: dict[int, dict[int, list[NewSub]]]) -> bytes:
     """Keep the part records; rewrite the LOD tables. part_lods maps part index
-    -> {mask: submodels}. Other LOD entries are emptied, or keep the host's
-    submodel lists when keep_other_parts."""
+    -> {mask: submodels}. Other LOD entries are emptied."""
     part_count, _lod_count, lod_offset, _ = struct.unpack_from("<4I", template)
     out = bytearray(template[:lod_offset])
     lods = []  # (mask, [(uid, flag)])
     for p in range(part_count):
         r = 0x10 + p * 0x60
         count, offset = struct.unpack_from("<II", template, r + 0x48)
-        host = {}
-        for k in range(count):
-            mask, subs, uid_offset, extra_offset = struct.unpack_from("<4I", template, offset + k * 16)
-            host[mask] = [
-                (
-                    template[uid_offset + i * 8 : uid_offset + i * 8 + 8],
-                    struct.unpack_from("<I", template, extra_offset + i * 4)[0],
-                )
-                for i in range(subs)
-            ]
+        host_masks = list(dict.fromkeys(struct.unpack_from("<I", template, offset + k * 16)[0] for k in range(count)))
         wanted = {mask: [(s.uid, s.flag) for s in subs] for mask, subs in part_lods.get(p, {}).items()}
-        masks = list(host) + [m for m in wanted if m not in host]
+        masks = host_masks + [m for m in wanted if m not in host_masks]
         struct.pack_into("<II", out, r + 0x48, len(masks), lod_offset + len(lods) * 16)
         for mask in masks:
-            if mask in wanted:
-                lods.append((mask, wanted[mask]))
-            else:
-                lods.append((mask, host[mask] if keep_other_parts else []))
+            lods.append((mask, wanted.get(mask, [])))
     struct.pack_into("<I", out, 4, len(lods))
     uid_list = lod_offset + len(lods) * 16
     extra_list = uid_list + sum(len(s) for _, s in lods) * 8
@@ -206,35 +149,6 @@ def rebuild_modl(
             uid_bytes += uid
             extra_bytes += struct.pack("<I", flag)
     return bytes(out) + bytes(entries) + bytes(uid_bytes) + bytes(extra_bytes)
-
-
-def template_part_masks(modl: bytes) -> dict[int, list[int]]:
-    """Part index -> masks of the LODs that had submodels in the host's MODL."""
-    part_count = struct.unpack_from("<I", modl)[0]
-    result = {}
-    for p in range(part_count):
-        count, offset = struct.unpack_from("<II", modl, 0x10 + p * 0x60 + 0x48)
-        masks = []
-        for k in range(count):
-            mask, subs = struct.unpack_from("<II", modl, offset + k * 16)
-            if subs:
-                masks.append(mask)
-        result[p] = masks
-    return result
-
-
-def fill_empty_parts(builder: Builder, modl: bytes, part_lods: dict[int, dict[int, list[NewSub]]]) -> int:
-    """Give every (part, mask) that had geometry in the host one degenerate
-    triangle, so nothing the hierarchy expects is empty."""
-    filled = 0
-    degenerate = encode_vertex(MATERIAL_LAYOUT[TRIM][0], (0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0))
-    for part, masks in template_part_masks(modl).items():
-        for mask in masks:
-            if not part_lods.get(part, {}).get(mask):
-                sub = builder.add(TRIM, [degenerate] * 3, [(0, 1, 2)])
-                part_lods.setdefault(part, {})[mask] = [sub]
-                filled += 1
-    return filled
 
 
 @dataclass

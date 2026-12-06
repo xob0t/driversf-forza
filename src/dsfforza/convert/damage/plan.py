@@ -968,7 +968,7 @@ class DamagePlan:
             name = min(boxes, key=lambda k: abs(boxes[k].centre[2] - p[2]))
         return boxes.get(name)
 
-    def _expose(self, builder, sub, pair, f: HostField) -> None:
+    def _expose(self, builder, sub, pair) -> None:
         """UV0 and baked sky for the vertices add_geometry marked with an
         EXPOSED_SENTINEL (split_exposed's inner faces and bay trims): a planar
         projection of the vertex in its box onto the tag's picture of the shared
@@ -1087,7 +1087,7 @@ class DamagePlan:
         for sub in subs:
             if sub.stride not in LAYOUT:
                 continue
-            self._expose(builder, sub, pair, f)
+            self._expose(builder, sub, pair)
             o9, o5, o12 = LAYOUT[sub.stride]
             buf = builder.buffers[sub.stride]
             stride = sub.stride

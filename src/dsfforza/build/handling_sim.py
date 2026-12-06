@@ -393,7 +393,7 @@ def load_pairs() -> list[Pair]:
         except (SystemExit, ValueError, LookupError) as error:
             print(f"skip {media}: {error}", file=sys.stderr)
             continue
-        order, same = D.ranked_hosts(media, fleet, sid)
+        order, same = D.ranked_hosts(media, sid)
         order = [i for i in order if i not in same]
         ctx = D.context(order[0], media, fleet, order, exclude=same, car=car)
         built, _ = D.build(ctx, feel="medoid")

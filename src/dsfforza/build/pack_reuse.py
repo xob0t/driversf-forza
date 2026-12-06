@@ -497,7 +497,7 @@ class PictureCache:
         self.pack.stats["pictures_reused"] += 1
         return dds, png, source
 
-    def put(self, car: dict, extra: dict, dds: bytes, png: bytes, source: str) -> None:
+    def put(self, car: dict, extra: dict, dds: bytes, source: str) -> None:
         key = self.key(car, extra)
         if key is None:
             return
