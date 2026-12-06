@@ -51,7 +51,7 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza import REPO
-from dsfforza.formats import chnk
+from dsfforza.formats import chnk, xds
 from dsfforza.formats.vehicle_mesh import child, payload
 from dsfforza.game import game_paths
 
@@ -376,12 +376,6 @@ class ForzaUI:
             self.image.close()
         if self.fallback is not None:
             self.fallback[0].close()
-
-
-def write_png(path: Path, width: int, height: int, rgba) -> None:
-    from dsfforza.formats import xds
-
-    xds.write_png(path, width, height, bytearray(rgba))
 
 
 # --- RGBA image helpers (bytearray, row-major) ----------------------------------------
@@ -960,7 +954,7 @@ def vanilla_backdrop(gui: Path | None = None) -> Image:
                 t = 1.0
             img.px[o : o + 4] = bytes([int(img.px[o + c] * (1 - t) + mean[c] * t) for c in range(3)] + [255])
     # Atomic: out/cache is shared by every worktree's builds.
-    from dsfforza.build.port_car import write_atomic
+    from dsfforza.build._fs import write_atomic
 
     CACHE.mkdir(parents=True, exist_ok=True)
     write_atomic(cached, bytes(img.px))
@@ -2093,7 +2087,7 @@ def finish_picture(image: Image, logo, plate, backdrop: Image, template: bytes |
     dds = picture_dds(picture, template)
     png.parent.mkdir(parents=True, exist_ok=True)
     png.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
-    write_png(png, picture.w, picture.h, preview_rgba(picture))
+    xds.write_png(png, picture.w, picture.h, preview_rgba(picture))
     return dds
 
 
@@ -2398,12 +2392,12 @@ def _build(
     emblem, emblem_img = emblem_dds(ui, template)
     ui.close()
     out_dir.mkdir(parents=True, exist_ok=True)
-    write_png(out_dir / "garage_emblem.png", emblem_img.w, emblem_img.h, emblem_img.px)
+    xds.write_png(out_dir / "garage_emblem.png", emblem_img.w, emblem_img.h, emblem_img.px)
     report["_gui"] = add_pictures(gui, out_dir / "gui.sp", pictures, root_limit=root_limit)
     # Fonts.fchunk: new glyphs, plus the garage card emblem texture (always).
     report["_fonts"] = add_glyphs(fonts, out_dir / "Fonts.fchunk", glyphs, {FORZA_LOGO_UID: emblem})
     sheet, _records = glyph_images(out_dir / "Fonts.fchunk")
-    write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
+    xds.write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
     # Plain-text maker and model names don't show in the garage: give them new
     # string IDs in copies of every installed language's global.fchunk (the
     # English text for all of them).
@@ -2492,7 +2486,7 @@ def glyph_test(out_dir: Path, ids: list[int], plates: int = 400, badges: int = 4
     out_dir.mkdir(parents=True, exist_ok=True)
     report = add_glyphs(fonts, out_dir / "Fonts.fchunk", glyphs)
     sheet, records = glyph_images(out_dir / "Fonts.fchunk")
-    write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
+    xds.write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
     hud = {}
     for i, sid in enumerate(ids):
         b, p = badges - 1 - (i % badges), plates - 1 - i * max(1, plates // max(1, len(ids)))
@@ -2612,7 +2606,7 @@ def main(argv: list[str] | None = None) -> None:
         if dds is None:
             raise SystemExit(f"{args.name}: not in {args.gui}")
         w, h, px = dm.decode_dds(dds)
-        write_png(args.png, w, h, px)
+        xds.write_png(args.png, w, h, px)
     elif args.cmd == "layout":
         import json
 

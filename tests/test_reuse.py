@@ -299,7 +299,7 @@ def test_verify_mismatch_stops_port_batch_and_rebuilds_for_dsff_install():
         work = folder / "new" / "work"
         work.mkdir(parents=True)
 
-        def fake_run_workers(checks, where, parallel, log=print, progress=None):
+        def fake_run_workers(checks, where, *_a, **_k):
             out = {}
             for check in checks:  # a fresh conversion that comes out different
                 Path(check["chunk"]).write_bytes(b"FRESH " + check["media"].encode())
@@ -363,7 +363,7 @@ def test_workers_run_with_one_blas_thread():
         real = port_batch.subprocess.Popen
         port_batch.subprocess.Popen = fake_popen
         try:
-            results = port_batch.run_workers([job], folder, 1, log=lambda t: None)
+            results = port_batch.run_workers([job], folder, 1, log=lambda _t: None)
         finally:
             port_batch.subprocess.Popen = real
         assert results["TEST_Car_10"]["ok"]
@@ -449,10 +449,3 @@ def test_handling_tune_folds_into_reuse_key_only_when_active():
         assert builder_version.why_not(tuned, base) == "handling tune"
         assert builder_version.why_not(tuned, {**base, "handling_tune": second}) == "handling tune"
         assert builder_version.why_not(tuned, dict(tuned)) is None
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

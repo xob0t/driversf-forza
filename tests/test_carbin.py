@@ -250,10 +250,3 @@ def test_decode_pool_matches_the_vertex_loop():
         assert _bits(carbin._decode_pool(raw, count, size, section)) == _bits(
             _decode_pool_reference(raw, count, size, section)
         ), trial
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

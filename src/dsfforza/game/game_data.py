@@ -273,7 +273,7 @@ def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dic
     temporary name and renamed into place, so a build reading it meanwhile never
     sees half of it. tools/worktree-setup.ps1 runs this in a new worktree (each
     worktree has its own out/lua-src and out/db); port_batch runs it every build."""
-    from dsfforza.build import port_car
+    from dsfforza.build import _fs, port_car
 
     done = {}
     package = game / "media" / "ScriptsLuaScripts.fchunk"
@@ -285,7 +285,7 @@ def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dic
             continue
         text = text or vehiclestats_text(package)
         target.parent.mkdir(parents=True, exist_ok=True)
-        port_car.write_atomic(target, text.replace("\n", "\r\n").encode("utf-8"))  # unluac's line ends
+        _fs.write_atomic(target, text.replace("\n", "\r\n").encode("utf-8"))  # unluac's line ends
         log(f"wrote {target} from {package.name}")
         done[f"vehiclestats ({variant})"] = target
     for name in ("FH1", "FM4"):
@@ -297,7 +297,7 @@ def prepare(game: Path, isos: list[Path], log=print, force: bool = False) -> dic
         # Another size than the cache's: cut short by a copy from before these writes were atomic.
         if force or not db.exists() or db.stat().st_size != cached.stat().st_size:
             db.parent.mkdir(parents=True, exist_ok=True)
-            port_car.write_atomic(db, cached.read_bytes())
+            _fs.write_atomic(db, cached.read_bytes())
             log(f"wrote {db}")
         done[f"gamedb {name}"] = db
     return done

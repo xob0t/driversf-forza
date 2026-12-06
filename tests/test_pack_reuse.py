@@ -38,7 +38,7 @@ class Stand:
         self.rendered: list[str] = []
         self.plates: list[str] = []
 
-    def merge(self, dsf, out, results, work, log=print, root_limit=0, *, write=True, info=None):
+    def merge(self, dsf, out, results, work, *_a, write=True, info=None, **_k):
         """As port_batch.merge; with `write` False (an archive past 4 GiB, --no-archive) it
         writes nothing and info["plan"] names the chunks."""
         self.merged += 1
@@ -67,7 +67,7 @@ class Stand:
         lines = archive.read_bytes().split(b"\n")[1:]
         return {d["media"]: d for d in (json.loads(line) for line in lines if line.strip())}
 
-    def lint(self, out, dsf, cars, parallel, log=print, facts=False, defined=()):
+    def lint(self, out, _dsf, cars, _parallel, *_a, facts=False, defined=(), **_k):
         self.linted.append(sorted(c["media"] for c in cars))
         everyone = self.archive_cars(Path(out))
         found = {}
@@ -84,7 +84,7 @@ class Stand:
                     found[c["media"]]["defined"] = sorted(me["defines"])
         return found
 
-    def gui(self, manifest, out_dir, log=print, archive=None, cache=None, **_):
+    def gui(self, manifest, out_dir, *_a, archive=None, cache=None, **_k):
         data = json.loads(Path(manifest).read_text())
         if callable(archive):  # port_batch.Shards: the archives of the cars it renders
             where = archive(data["cars"])
@@ -158,9 +158,7 @@ def args_for(iso: Path) -> argparse.Namespace:
 PORT_ARGS = argparse.Namespace(host=None, sound_host=None, textures="dsf", share_host_uids=False, no_cockpit=False)
 
 
-def pack(
-    root: Path, name: str, results: dict, sources=(), reuse=True, stand=None, *, no_archive=False, version=VERSION
-):
+def pack(root: Path, name: str, results: dict, sources=(), *, reuse=True, no_archive=False, version=VERSION):
     """port_batch.finish of `results` into root/name (the cars' chunks in root/work), by a
     builder of `version`."""
     out = root / name
@@ -171,7 +169,7 @@ def pack(
     p = None
     if reuse:
         settings = pack_reuse.settings_of(args, dsf, 3003, [root / "game.iso"])
-        p = pack_reuse.PackReuse(out, [root / s for s in sources], settings, log=lambda *a: None, version=version)
+        p = pack_reuse.PackReuse(out, [root / s for s in sources], settings, log=lambda *_a: None, version=version)
     ok = json.loads(json.dumps(list(results.values())))
     port_batch.finish(args, dsf, out, root / "work", ok, [], PORT_ARGS, [], {}, time.time(), {}, p)
     return p
@@ -398,10 +396,3 @@ def test_compare_packs_names_what_differs():
         (root / "a" / "gui" / "hud.lua").write_text("other\n")
         (root / "a" / "gui" / "dsfforza_other_car_00.png").write_bytes(b"x")
         assert port_batch.compare_packs(root / "a", root / "full", gui=True) == ["gui/hud.lua"]
-
-
-if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_") and callable(test):
-            test()
-            print("ok", name)

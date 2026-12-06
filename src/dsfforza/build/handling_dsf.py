@@ -226,7 +226,7 @@ def load_fleet(dsf: Path | None = None, lua: Path = HS.DEFAULT_LUA, refresh: boo
                 "problems": h["problems"],
             }
     # Atomic: out/cache is shared by every worktree's builds and port_batch workers read it.
-    from dsfforza.build.port_car import write_atomic
+    from dsfforza.build._fs import write_atomic
 
     FLEET_CACHE.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(FLEET_CACHE, json.dumps({"key": key, "fleet": fleet}).encode())

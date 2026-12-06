@@ -23,10 +23,3 @@ def test_garage_group_vanilla_cap():
     # no group left: not listed
     full = {f"M{i}": 1 for i in range(118)} | {"ID:1": 19, "ADDED CARS": 19}
     assert port_batch.garage_group("ID:1", full, 19, 119) is None
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")

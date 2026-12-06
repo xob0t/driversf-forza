@@ -90,7 +90,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from dsfforza import REPO, safe_stdio
-from dsfforza.build import builder_version, forza_roster, gentle
+from dsfforza.build import _fs, builder_version, forza_roster, gentle
 from dsfforza.formats.chnk import ENTRY_LIMIT
 from dsfforza.game import game_paths
 
@@ -1086,20 +1086,14 @@ def remember_seconds(reports, cache: Path | None = None) -> None:
 def read_cache(path: Path) -> dict:
     """A cache of earlier builds (SECONDS_CACHE, ATTEMPTS_CACHE): its JSON, {} when it is
     missing or unreadable."""
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return _fs.read_json(path, {})
 
 
 def write_cache(path: Path, data: dict) -> None:
     """Write a cache of earlier builds, sorted by key. Not writing it is only a note: the
     caches steer how a later build runs (its order, a car's first attempt), not what it makes."""
-    from dsfforza.build.port_car import write_atomic
-
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(path, json.dumps(dict(sorted(data.items())), indent=0).encode())
+        _fs.write_atomic(path, json.dumps(dict(sorted(data.items())), indent=0).encode())
     except OSError as error:
         print(f"note: {path.name} not written: {error}")
 
@@ -1709,10 +1703,10 @@ class Reuse:
 
     def _decide_in(self, old: Path, job: dict) -> tuple[dict | None, str]:
         media = job["media"]
-        report = _read_json(old / f"{media}.json")
+        report = _fs.read_json(old / f"{media}.json")
         if not report or not report.get("ok") or not (old / f"{media}.chnk").exists():
             return None, "not built there"
-        why = builder_version.why_not(_read_json(old / f"{media}.job.json"), job)
+        why = builder_version.why_not(_fs.read_json(old / f"{media}.job.json"), job)
         return (report, "") if why is None else (None, why)
 
     def take(self, job: dict) -> dict | None:
@@ -1738,13 +1732,13 @@ class Reuse:
         for name in WORK_FILES:
             src = source / "work" / f"{media}.{name}"
             if src.exists():
-                _link_or_copy(src, self.work / f"{media}.{name}")
+                _fs.link_or_copy(src, self.work / f"{media}.{name}")
         sound_src = source / "sound" / media
         if sound_src.is_dir():
             dst = Path(job["sound_dir"]) / media
             if dst.exists():
                 shutil.rmtree(dst)
-            shutil.copytree(sound_src, dst, copy_function=_link_or_copy)
+            shutil.copytree(sound_src, dst, copy_function=_fs.link_or_copy)
         report = refresh_entry(report, job)
         self._keep_report(media, report)
         self.taken[media] = report
@@ -1921,25 +1915,6 @@ def refresh_entry(report: dict, job: dict) -> dict:
         {},
     )
     return {**report, "entry": {**entry, **{k: fresh[k] for k in ENTRY_FROM_JOB}}}
-
-
-def _read_json(path: Path) -> dict | None:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _link_or_copy(src, dst) -> None:
-    """A hard link (the work files are never written in place), else a copy."""
-    import shutil
-
-    dst = Path(dst)
-    dst.unlink(missing_ok=True)
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
 
 
 def cmd_build(args) -> None:
@@ -2378,12 +2353,12 @@ def write_manifest(
     """dngvehicles.json (port_car's manifest format, plus "batch": the ID policy, the
     options and the failures) and dngvehicles.lua (port_car.lua_snippet). Returns the
     manifest's path."""
-    from dsfforza.build import pack_reuse, port_car
+    from dsfforza.build import port_car
 
     manifest = {
         "archive": str(archive),
         "vanilla": str(dsf),
-        "vanilla_sha256": pack_reuse.sha256_file(dsf).upper(),
+        "vanilla_sha256": _fs.sha256_file(dsf).upper(),
         "host": port_args.host,
         "sound_host": port_args.sound_host,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -2566,8 +2541,6 @@ def verify_pack(args, dsf, out_dir, work, ok, failed, port_args, port_options, r
 def compare_packs(mine: Path, full: Path, *, gui: bool) -> list[str]:
     """What differs between two packs of the same cars: the archive, the Lua, the manifest
     (but its time and archive path) and every file of the full pack's gui/."""
-    from dsfforza.build import pack_reuse
-
     diffs = []
 
     def same(a: Path, b: Path) -> bool:
@@ -2575,7 +2548,7 @@ def compare_packs(mine: Path, full: Path, *, gui: bool) -> list[str]:
             return True
         if not a.is_file() or not b.is_file() or a.stat().st_size != b.stat().st_size:
             return False
-        return pack_reuse.sha256_file(a) == pack_reuse.sha256_file(b)
+        return _fs.sha256_file(a) == _fs.sha256_file(b)
 
     for rel in ("dngvehicles.sp", "dngvehicles.lua"):
         if not same(mine / rel, full / rel):

@@ -41,6 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dsfforza.convert import _geom
 from dsfforza.convert import forza_materials as fm
 
 # Lens techniques on the Lights atlas: filters over what lies behind (lens_filter).
@@ -271,112 +272,18 @@ def emits(technique: str) -> bool:
     return t.startswith(LAMP_GLASS) and t != NO_GLOW_GLASS
 
 
-def _texels(uv_px: np.ndarray):
-    """Texel centres (ix, iy) inside a UV triangle in pixel units and their barycentric
-    weights (w0, w1, w2); a triangle holding no centre gives its centroid's texel."""
-    xs, ys = uv_px[:, 0], uv_px[:, 1]
-    area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (ys[1] - ys[0]) * (xs[2] - xs[0])
-    x0, x1 = int(math.floor(xs.min())), int(math.ceil(xs.max()))
-    y0, y1 = int(math.floor(ys.min())), int(math.ceil(ys.max()))
-    if abs(area) > 1e-9 and x1 > x0 and y1 > y0:
-        gy, gx = np.mgrid[y0:y1, x0:x1] + 0.5
-        w0 = ((xs[1] - gx) * (ys[2] - gy) - (ys[1] - gy) * (xs[2] - gx)) / area
-        w1 = ((xs[2] - gx) * (ys[0] - gy) - (ys[2] - gy) * (xs[0] - gx)) / area
-        w2 = 1 - w0 - w1
-        inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-        if inside.any():
-            ix, iy = (gx[inside] - 0.5).astype(int), (gy[inside] - 0.5).astype(int)
-            return ix, iy, np.stack([w0[inside], w1[inside], w2[inside]], 1)
-    cx, cy = xs.mean(), ys.mean()
-    return np.array([int(cx)]), np.array([int(cy)]), np.array([[1 / 3, 1 / 3, 1 / 3]])
-
-
-TEXELS_CHUNK = 1 << 21  # _texels_many: bounding-box texels tested at a time
-TEXELS_ONE_BY_ONE = 256  # _texels_many: boxes of more texels go through _texels
-TEXELS_BATCH_MIN = 8  # _texels_many: fewer small boxes than this and every triangle goes through _texels
-
-
-def _texels_each(uv_px: np.ndarray):
-    """_texels_many by _texels, one triangle at a time."""
-    got = [_texels(t) for t in uv_px]
-    offsets = np.zeros(len(uv_px) + 1, np.int64)
-    np.cumsum([len(g[0]) for g in got], out=offsets[1:])
-    if not got:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), offsets
-    return (*(np.concatenate([g[c] for g in got]) for c in range(3)), offsets)
+TEXELS_CHUNK = _geom.TEXELS_CHUNK  # _texels_many: bounding-box texels tested at a time
+TEXELS_ONE_BY_ONE = _geom.TEXELS_ONE_BY_ONE  # _texels_many: boxes of more texels go through _texels
+TEXELS_BATCH_MIN = (
+    _geom.TEXELS_BATCH_MIN
+)  # _texels_many: fewer small boxes than this and every triangle goes through _texels
+_texels = _geom.texels
+_texels_each = _geom.texels_each
 
 
 def _texels_many(uv_px: np.ndarray):
-    """_texels of many UV triangles in pixel units (n, 3, 2) at once: ix, iy and the
-    barycentric weights of every triangle's texels one after the other, each triangle's in
-    _texels' order, and the offsets (n + 1) where each triangle's start; the same arithmetic
-    per texel, without numpy calls per triangle. Triangles with a non-finite corner go
-    through _texels one by one (which raises, as it did), and so do triangles whose box
-    holds more than TEXELS_ONE_BY_ONE texels (its broadcast grid costs less per texel). With
-    fewer than TEXELS_BATCH_MIN boxes to batch, all of them do (the batch's fixed cost)."""
-    uv_px = np.asarray(uv_px, dtype=np.float64).reshape(-1, 3, 2)
-    n = len(uv_px)
-    if not np.isfinite(uv_px).all():
-        return _texels_each(uv_px)
-    xs, ys = uv_px[:, :, 0], uv_px[:, :, 1]
-    area = (xs[:, 1] - xs[:, 0]) * (ys[:, 2] - ys[:, 0]) - (ys[:, 1] - ys[:, 0]) * (xs[:, 2] - xs[:, 0])
-    x0, x1 = np.floor(xs.min(1)), np.ceil(xs.max(1))
-    y0, y1 = np.floor(ys.min(1)), np.ceil(ys.max(1))
-    boxed = (np.abs(area) > 1e-9) & (x1 > x0) & (y1 > y0)
-    bw = np.where(boxed, x1 - x0, 0).astype(np.int64)
-    size = bw * np.where(boxed, y1 - y0, 0).astype(np.int64)
-    if int(((size > 0) & (size <= TEXELS_ONE_BY_ONE)).sum()) < TEXELS_BATCH_MIN:
-        return _texels_each(uv_px)
-    x0, y0 = np.where(boxed, x0, 0).astype(np.int64), np.where(boxed, y0, 0).astype(np.int64)
-    count = np.zeros(n, np.int64)
-    ix, iy, bary, owner = [], [], [], []
-    for k in np.nonzero(size > TEXELS_ONE_BY_ONE)[0].tolist():
-        got = _texels(uv_px[k])
-        for out, part in zip((ix, iy, bary), got, strict=True):
-            out.append(part)
-        owner.append(np.full(len(got[0]), k, np.int64))
-        count[k] = len(got[0])
-    size = np.where(size > TEXELS_ONE_BY_ONE, 0, size)
-    done = 0
-    while done < n:  # triangles in chunks of about TEXELS_CHUNK box texels
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), TEXELS_CHUNK, "right")))
-        sel = np.arange(done, end)[size[done:end] > 0]
-        done = end
-        if not len(sel):
-            continue
-        k = size[sel]
-        tri = np.repeat(sel, k)
-        local = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
-        w = bw[tri]
-        gy = (local // w + y0[tri]) + 0.5
-        gx = (local % w + x0[tri]) + 0.5
-        X, Y, a = xs[tri], ys[tri], area[tri]
-        w0 = ((X[:, 1] - gx) * (Y[:, 2] - gy) - (Y[:, 1] - gy) * (X[:, 2] - gx)) / a
-        w1 = ((X[:, 2] - gx) * (Y[:, 0] - gy) - (Y[:, 2] - gy) * (X[:, 0] - gx)) / a
-        w2 = 1 - w0 - w1
-        inside = np.nonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))[0]
-        ix.append((gx[inside] - 0.5).astype(np.int64))
-        iy.append((gy[inside] - 0.5).astype(np.int64))
-        bary.append(np.stack([w0[inside], w1[inside], w2[inside]], 1))
-        owner.append(tri[inside])
-        count += np.bincount(tri[inside], minlength=n)
-    # No texel centre inside: the centroid's texel (int() truncates; clipped first, the same
-    # comparisons and clips downstream).
-    centre = np.nonzero(count == 0)[0]
-    if len(centre):
-        cx = ((xs[centre, 0] + xs[centre, 1]) + xs[centre, 2]) / 3
-        cy = ((ys[centre, 0] + ys[centre, 1]) + ys[centre, 2]) / 3
-        ix.append(np.trunc(np.clip(cx, -(2.0**62), 2.0**62)).astype(np.int64))
-        iy.append(np.trunc(np.clip(cy, -(2.0**62), 2.0**62)).astype(np.int64))
-        bary.append(np.full((len(centre), 3), 1 / 3))
-        owner.append(centre)
-        count[centre] = 1
-    offsets = np.zeros(n + 1, np.int64)
-    np.cumsum(count, out=offsets[1:])
-    if not owner:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), offsets
-    order = np.argsort(np.concatenate(owner), kind="stable")  # by triangle, each one's in the order found
-    return np.concatenate(ix)[order], np.concatenate(iy)[order], np.concatenate(bary)[order], offsets
+    """_texels of many UV triangles in pixel units (n, 3, 2) at once."""
+    return _geom.texels_many(uv_px, chunk=TEXELS_CHUNK, one_by_one=TEXELS_ONE_BY_ONE, batch_min=TEXELS_BATCH_MIN)
 
 
 RAY_GROUP = 32  # _intersect: rays tested together against the triangles near them

@@ -44,6 +44,7 @@ from __future__ import annotations
 import dataclasses
 import math
 
+from dsfforza.convert import _geom
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin
 
@@ -101,109 +102,14 @@ VIEW_PIXEL = 0.02  # m per depth-buffer pixel
 VIEW_SLACK = 0.02  # m: a point this far behind what its pixel shows still counts as seen
 
 
-def triangle_cells(shape, pts):
-    """(rows, columns) index arrays of the texels whose centres lie inside a
-    texel-space triangle of an image of `shape` (height, width); its corners'
-    and centroid's texels if it covers no centre; none for non-finite UVs."""
-    import numpy as np
-
-    height, width = shape[:2]
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    if not all(math.isfinite(c) for c in xs + ys):  # non-finite UVs (a GMC_YukonXL_01 trim): no texels
-        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
-    x0, x1 = max(0, int(math.floor(min(xs)))), min(width, int(math.ceil(max(xs))) + 1)
-    y0, y1 = max(0, int(math.floor(min(ys)))), min(height, int(math.ceil(max(ys))) + 1)
-    area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (ys[1] - ys[0]) * (xs[2] - xs[0])
-    if x0 < x1 and y0 < y1 and abs(area) > 1e-12:
-        gy, gx = np.arange(y0, y1)[:, None] + 0.5, np.arange(x0, x1) + 0.5  # np.mgrid's values, broadcast
-        w0 = ((xs[1] - gx) * (ys[2] - gy) - (ys[1] - gy) * (xs[2] - gx)) / area
-        w1 = ((xs[2] - gx) * (ys[0] - gy) - (ys[2] - gy) * (xs[0] - gx)) / area
-        inside = (w0 >= 0) & (w1 >= 0) & (w0 + w1 <= 1)
-        if inside.any():
-            iy, ix = np.nonzero(inside)
-            return iy + y0, ix + x0
-    points = list(zip(xs, ys)) + [(sum(xs) / 3, sum(ys) / 3)]
-    return (
-        np.array([min(height - 1, max(0, int(y))) for _, y in points], dtype=int),
-        np.array([min(width - 1, max(0, int(x))) for x, _ in points], dtype=int),
-    )
-
-
-CELLS_CHUNK = 1 << 21  # triangles_cells: bounding-box texels tested at a time
-CELLS_ONE_BY_ONE = 256  # triangles_cells: boxes of more texels go through triangle_cells
+CELLS_CHUNK = _geom.CELLS_CHUNK  # triangles_cells: bounding-box texels tested at a time
+CELLS_ONE_BY_ONE = _geom.CELLS_ONE_BY_ONE  # triangles_cells: boxes of more texels go through triangle_cells
+triangle_cells = _geom.triangle_cells
 
 
 def triangles_cells(shape, pts):
-    """triangle_cells of many texel-space triangles at once (pts: (n, 3, 2)): the
-    (rows, columns) of every triangle's texels one after the other, each triangle's in
-    triangle_cells' order, and the offsets (n + 1) where each triangle's start; the same
-    arithmetic per texel, without a numpy call per triangle. Triangles whose box holds more
-    than CELLS_ONE_BY_ONE texels go through triangle_cells itself (its broadcast grid costs
-    less per texel there)."""
-    import numpy as np
-
-    height, width = shape[:2]
-    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3, 2)
-    n = len(pts)
-    finite = np.isfinite(pts).all((1, 2))  # non-finite UVs (a GMC_YukonXL_01 trim): no texels
-    pts = np.where(finite[:, None, None], pts, 0.0)
-    xs, ys = pts[:, :, 0], pts[:, :, 1]
-    # The box (x0, x1) x (y0, y1), clamped as triangle_cells does (clipped first: no overflow).
-    x0 = np.maximum(0, np.clip(np.floor(xs.min(1)), -1, width + 1)).astype(np.int64)
-    x1 = np.minimum(width, np.clip(np.ceil(xs.max(1)), -2, width) + 1).astype(np.int64)
-    y0 = np.maximum(0, np.clip(np.floor(ys.min(1)), -1, height + 1)).astype(np.int64)
-    y1 = np.minimum(height, np.clip(np.ceil(ys.max(1)), -2, height) + 1).astype(np.int64)
-    area = (xs[:, 1] - xs[:, 0]) * (ys[:, 2] - ys[:, 0]) - (ys[:, 1] - ys[:, 0]) * (xs[:, 2] - xs[:, 0])
-    boxed = finite & (x0 < x1) & (y0 < y1) & (np.abs(area) > 1e-12)
-    bw = np.where(boxed, x1 - x0, 0)
-    size = bw * np.where(boxed, y1 - y0, 0)
-    count = np.zeros(n, np.int64)
-    rows, cols, owner = [], [], []
-    for k in np.nonzero(size > CELLS_ONE_BY_ONE)[0].tolist():
-        r, c = triangle_cells(shape, [tuple(p) for p in pts[k].tolist()])
-        rows.append(r)
-        cols.append(c)
-        owner.append(np.full(len(r), k, np.int64))
-        count[k] = len(r)
-    size = np.where(size > CELLS_ONE_BY_ONE, 0, size)
-    done = 0
-    while done < n:  # triangles in chunks of about CELLS_CHUNK box texels
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), CELLS_CHUNK, "right")))
-        sel = np.arange(done, end)[size[done:end] > 0]
-        done = end
-        if not len(sel):
-            continue
-        k = size[sel]
-        tri = np.repeat(sel, k)
-        local = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
-        w = bw[tri]
-        gy = (local // w + y0[tri]) + 0.5
-        gx = (local % w + x0[tri]) + 0.5
-        X, Y, a = xs[tri], ys[tri], area[tri]
-        w0 = ((X[:, 1] - gx) * (Y[:, 2] - gy) - (Y[:, 1] - gy) * (X[:, 2] - gx)) / a
-        w1 = ((X[:, 2] - gx) * (Y[:, 0] - gy) - (Y[:, 2] - gy) * (X[:, 0] - gx)) / a
-        inside = np.nonzero((w0 >= 0) & (w1 >= 0) & (w0 + w1 <= 1))[0]
-        rows.append((gy[inside] - 0.5).astype(np.int64))
-        cols.append((gx[inside] - 0.5).astype(np.int64))
-        owner.append(tri[inside])
-        count += np.bincount(tri[inside], minlength=n)
-    # A finite triangle with no texel centre inside: its corners' and centroid's texels.
-    corner = np.nonzero(finite & (count == 0))[0]
-    if len(corner):
-        cx = np.concatenate([xs[corner], ((xs[corner, 0] + xs[corner, 1]) + xs[corner, 2])[:, None] / 3], 1)
-        cy = np.concatenate([ys[corner], ((ys[corner, 0] + ys[corner, 1]) + ys[corner, 2])[:, None] / 3], 1)
-        # int() truncates towards 0, then the clamp: clipped first, the same texel
-        rows.append(np.minimum(height - 1, np.maximum(0, np.trunc(np.clip(cy, -1, height)).astype(np.int64))).ravel())
-        cols.append(np.minimum(width - 1, np.maximum(0, np.trunc(np.clip(cx, -1, width)).astype(np.int64))).ravel())
-        owner.append(np.repeat(corner, 4))
-        count[corner] = 4
-    if not owner:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(n + 1, np.int64)
-    owner = np.concatenate(owner)
-    order = np.argsort(owner, kind="stable")  # by triangle, each one's texels in the order found
-    offsets = np.zeros(n + 1, np.int64)
-    np.cumsum(count, out=offsets[1:])
-    return np.concatenate(rows)[order], np.concatenate(cols)[order], offsets
+    """triangle_cells of many texel-space triangles at once (pts: (n, 3, 2))."""
+    return _geom.triangles_cells(shape, pts, chunk=CELLS_CHUNK, one_by_one=CELLS_ONE_BY_ONE)
 
 
 def texel_points(m, pool, tris, width: int, height: int):

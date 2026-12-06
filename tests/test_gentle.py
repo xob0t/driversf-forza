@@ -85,10 +85,3 @@ def test_gentle_caps_the_jobs():
             os.environ.pop("DSFFORZA_GENTLE", None)
         else:
             os.environ["DSFFORZA_GENTLE"] = saved
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

@@ -86,6 +86,7 @@ from dsfforza.build import (
     gentle,
     handling,
 )
+from dsfforza.build._fs import write_atomic  # re-exported for callers that took it from here
 from dsfforza.build.forza_roster import Source, choose_source, default_images, open_package, roster
 from dsfforza.convert import (
     cockpit,
@@ -666,23 +667,6 @@ def extract_gamedb(isos: list[Path], game: str, cache: Path) -> Path | None:
         finally:
             image.close()
     return None
-
-
-def write_atomic(path: Path, data: bytes) -> None:
-    """Write a cache file under a temporary name, then rename it into place, so a
-    reader in another process (parallel builds share out/cache) never sees half of
-    it. If the file is open elsewhere (Windows can't replace it then) the existing
-    copy, from the same source, stays."""
-    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        temp.write_bytes(data)
-        try:
-            Path(temp).replace(path)
-        except PermissionError:
-            if not path.exists():
-                raise
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 # --- building ---------------------------------------------------------------------

@@ -282,7 +282,7 @@ def test_car_names_are_read_from_each_cars_own_game_disc():
         fm4 = _discs(root, games=("FM4",))
         calls = []
 
-        def names(game, media, gamedb=None, iso=None, isos=None):
+        def names(game, media, *_a, isos=None, **_k):
             calls.append((game, isos))
             if game == "fh1":
                 raise LookupError("no FH1 disc")  # an FM4-only player: not a problem

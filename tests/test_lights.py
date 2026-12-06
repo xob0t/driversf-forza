@@ -6,7 +6,10 @@ uv run python tests/test_lights.py     # or every test: uv run python -m tests
 
 from __future__ import annotations
 
-from dsfforza.convert import lights
+import numpy as np
+
+from dsfforza.convert import dsf_materials, lights, trim_art
+from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin
 
 
@@ -79,7 +82,7 @@ def test_texel_class():
 def _functions(sections, texels: dict) -> dict:
     """{(section name): function of its lamp} with texel colours per section name."""
     by_sub = {id(sub): texels.get(sec.name) for sec in sections for sub in sec.subsections}
-    plan = lights.LampPlan.build(sections, _Place(), 0.0, texel=lambda sec, sub, tri: by_sub[id(sub)])
+    plan = lights.LampPlan.build(sections, _Place(), 0.0, texel=lambda _sec, sub, _tri: by_sub[id(sub)])
     out = {}
     for sec in sections:
         for sub in sec.subsections:
@@ -126,12 +129,12 @@ def test_mostly_red_lens_is_red():
     lens = _strip("glassLTL", "detail_glass_amber", 0.6, -2.05, 5)
     sub = lens.subsections[0]
     colours = [RED_TEXEL, CLEAR_TEXEL, RED_TEXEL, RED_TEXEL, AMBER_TEXEL]
-    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda sec, sub, tri: colours[tri[0] // 2])
+    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda _sec, _sub, tri: colours[tri[0] // 2])
     got = [plan.tri_lamp[(id(sub), k)][0] for k in range(5)]
     assert got == [lights.TAIL] * 4 + [lights.INDICATOR], got
     # not mostly red: the clear part stays the technique's amber
     colours = [RED_TEXEL, CLEAR_TEXEL, CLEAR_TEXEL, RED_TEXEL, AMBER_TEXEL]
-    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda sec, sub, tri: colours[tri[0] // 2])
+    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda _sec, _sub, tri: colours[tri[0] // 2])
     got = [plan.tri_lamp[(id(sub), k)][0] for k in range(5)]
     assert got == [lights.TAIL, lights.INDICATOR, lights.INDICATOR, lights.TAIL, lights.INDICATOR], got
 
@@ -223,7 +226,7 @@ class _Upvh:  # what LampPlan.assign reads of a parsed UPVH: light entries with 
 def _plan(sections, entries, places=None):
     from dsfforza.formats import upvh as uv
 
-    parse, uv.parse = uv.parse, lambda data: _Upvh(entries, places)
+    parse, uv.parse = uv.parse, lambda _data: _Upvh(entries, places)
     try:
         return lights.LampPlan.build(sections, _Place(), 0.0).assign(b"")
     finally:
@@ -365,7 +368,7 @@ def _seen_functions(sections, seen: dict) -> dict:
     """{section name: [function of each triangle's lamp]} with the drawn texel class per section
     name (LampPlan.build `seen`)."""
     by_sub = {id(sub): seen.get(sec.name, "white") for sec in sections for sub in sec.subsections}
-    plan = lights.LampPlan.build(sections, _Place(), 0.0, seen=lambda sec, sub, tri: by_sub[id(sub)])
+    plan = lights.LampPlan.build(sections, _Place(), 0.0, seen=lambda _sec, sub, _tri: by_sub[id(sub)])
     out = {}
     for sec in sections:
         for sub in sec.subsections:
@@ -500,9 +503,9 @@ def test_a_lamp_the_red_move_empties_takes_no_entry():
 
     car = [_quad("revL", "reverse_light", 0.4, -2.0), _quad("revR", "reverse_light", -0.4, -2.0)] + TAILS
     by_sub = {id(sub): "red" for sec in car for sub in sec.subsections}
-    parse, uv.parse = uv.parse, lambda data: _Upvh(4, [(0.6, -2.0), (-0.6, -2.0), (0.4, -2.0), (-0.4, -2.0)])
+    parse, uv.parse = uv.parse, lambda _data: _Upvh(4, [(0.6, -2.0), (-0.6, -2.0), (0.4, -2.0), (-0.4, -2.0)])
     try:
-        plan = lights.LampPlan.build(car, _Place(), 0.0, seen=lambda sec, sub, tri: by_sub[id(sub)]).assign(b"")
+        plan = lights.LampPlan.build(car, _Place(), 0.0, seen=lambda _sec, sub, _tri: by_sub[id(sub)]).assign(b"")
     finally:
         uv.parse = parse
     reverse = [l for l in plan.lamps.values() if l.function == lights.REVERSE]
@@ -695,8 +698,90 @@ def test_head_lamp_glows_in_the_colour_its_lens_passes():
     assert plan.lamps[list(plan.lamps)[n["L"]]].flags >> 16 & 0xFF == 11
 
 
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")
+# --- texel_sampler batched lookup equivalence --------------------------------------------
+
+_SAMPLER_SIZE = 64
+
+
+class _SamplerAtlases:
+    def __init__(self, rng):
+        self.lights = (
+            _SAMPLER_SIZE,
+            _SAMPLER_SIZE,
+            bytearray(rng.integers(0, 256, (_SAMPLER_SIZE, _SAMPLER_SIZE, 4), dtype=np.uint8).tobytes()),
+        )
+
+    def get(self, family):
+        assert family == fm.LIGHTS
+        return self.lights
+
+
+def _sampler_reference(atlases, reduce=None):
+    """The original texel_sampler: every triangle's texels looked up on its own."""
+    images, materials = {}, {}
+
+    def sample(section, sub, tri):
+        key = id(sub)
+        if key not in materials:
+            materials[key] = dsf_materials.resolve_lamp(section, sub, fm.classify, atlases)
+        m = materials[key]
+        if m.family != fm.LIGHTS or m.kind not in ("textured", "swatch"):
+            return None
+        if fm.LIGHTS not in images:
+            w, h, rgba = atlases.get(fm.LIGHTS)
+            images[fm.LIGHTS] = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(h, w, 4)
+        image = images[fm.LIGHTS]
+        h, w = image.shape[:2]
+        pool = section.vertices_for(sub)
+        uvs = dsf_materials.triangle_uv(m, [pool[i].uv0 for i in tri])
+        texels = trim_art.triangle_texels(image, [(u * w, v * h) for u, v in uvs])
+        if not len(texels):
+            return None
+        if reduce is not None:
+            return reduce(texels)
+        return tuple(float(c) for c in texels.mean(0))
+
+    return sample
+
+
+def _sampler_section(rng, name, material, n):
+    verts = [
+        carbin.Vertex(tuple(rng.normal(0, 0.3, 3)), tuple(rng.uniform(-0.2, 1.2, 2)), (0.0, 0.0), (0.0, 0.0, -1.0))
+        for _ in range(n)
+    ]
+    idx = [int(i) for i in rng.integers(0, n, 3 * int(rng.integers(1, 80)))]
+    if len(idx) >= 6:
+        idx[3:6] = idx[0:3]
+    scale = float(rng.choice([1.0, 0.25]))
+    sub = carbin.SubSection(material, 1, 4, (0.0, scale, 0.0, scale) * 2, idx)
+    return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[sub])
+
+
+def test_sampler_matches_one_triangle_at_a_time():
+    rng = np.random.default_rng(17)
+    asked = 0
+    for case in range(20):
+        atlases = _SamplerAtlases(rng)
+        sections = [
+            _sampler_section(
+                rng, f"light{k}", str(rng.choice(["head_light", "lights_glass", "tail_light", "misc"])), 12
+            )
+            for k in range(6)
+        ]
+        for got, want in (
+            (lights.texel_sampler(atlases), _sampler_reference(atlases)),
+            (lights.seen_sampler(atlases), _sampler_reference(atlases, lights._seen)),
+            (
+                lights.texel_sampler(atlases, lambda t: int(t[:, 3].max())),
+                _sampler_reference(atlases, lambda t: int(t[:, 3].max())),
+            ),
+        ):
+            for section in sections:
+                sub = section.subsections[0]
+                tris = sub.triangles()
+                for k in rng.permutation(len(tris)):
+                    assert got(section, sub, tris[k]) == want(section, sub, tris[k]), case
+                    asked += 1
+                other = [int(i) for i in rng.integers(0, 12, 3)]
+                assert got(section, sub, other) == want(section, sub, other)
+    assert asked > 1000

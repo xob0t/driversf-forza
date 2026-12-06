@@ -160,10 +160,3 @@ def test_mask_triangles_with_holes_match_the_original_ear_clipping():
         assert got == want
         bridged += sum(1 for loop in cutout._loops(mask) if cutout._area([(x, -y) for x, y in loop]) < 0)
     assert bridged > 60, bridged
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")

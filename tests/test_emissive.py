@@ -87,7 +87,7 @@ class RedLensScale(unittest.TestCase):
             def __init__(self, name, vertices, subs):
                 self.name, self.vertices, self.subsections = name, vertices, subs
 
-            def vertices_for(self, sub):
+            def vertices_for(self, _sub):
                 return self.vertices
 
         def quad(z, u0, u1):
@@ -172,7 +172,7 @@ class WhiteLensScale(unittest.TestCase):
             def __init__(self, name, vertices, subs):
                 self.name, self.vertices, self.subsections = name, vertices, subs
 
-            def vertices_for(self, sub):
+            def vertices_for(self, _sub):
                 return self.vertices
 
         def quad(z, u0, u1, v0=0.1, v1=0.4):

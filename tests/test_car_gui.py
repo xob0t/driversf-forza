@@ -62,6 +62,25 @@ class PngTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             xds.png_rgba(b"GIF89a")
 
+    def test_rgb_png_helpers_round_trip(self):
+        from dsfforza.convert.cockpit import previews
+        from dsfforza.formats import vehicle_mesh as vm
+        from dsfforza.harness import lights_diff, vncshot
+
+        rng = np.random.default_rng(7)
+        rgb = bytearray(rng.integers(0, 256, 8 * 6 * 3, dtype=np.uint8).tobytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            p_vm = Path(tmp) / "vm.png"
+            vm.write_png(p_vm, 8, 6, rgb)
+            self.assertEqual(lights_diff.read_png(p_vm), (8, 6, rgb))
+            w, rows = previews._read_png_rows(p_vm)
+            self.assertEqual((w, b"".join(rows)), (8, bytes(rgb)))
+            p_vnc = Path(tmp) / "vnc.png"
+            vncshot.write_png(p_vnc, 8, 6, rows)
+            self.assertEqual(lights_diff.read_png(p_vnc), (8, 6, rgb))
+        sw, sh, shrunk = lights_diff.shrink(8, 6, bytearray([100, 150, 200] * 48), 2)
+        self.assertEqual((sw, sh, shrunk), (4, 3, bytearray([100, 150, 200] * 12)))
+
 
 class PlanTest(unittest.TestCase):
     def setUp(self):

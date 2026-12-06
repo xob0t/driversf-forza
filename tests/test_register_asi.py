@@ -16,7 +16,6 @@ packages are loaded (k = 2, and k = 0x4000 + id per car; #511).
 
 from __future__ import annotations
 
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -304,16 +303,3 @@ def test_ported_lua_cars_need_no_plugin():
     ported_lua = 'return { cars = { [5] = { host = 266, media = "M5", make = "Mmake", model = "M5", year = "2010" } } }'
     registered, traffic, _, _ = run_packages(asi=False, packages=None, ported_lua=ported_lua)
     assert registered == {5} and traffic == {5}, (registered, traffic)
-
-
-if __name__ == "__main__":
-    print("one make, 55 cars:", dict(big_group(1000)), "without the window:", dict(big_group(None)))
-    failed = []
-    for name, test in sorted(globals().items()):  # every test_* function, as `python -m tests` runs them
-        if name.startswith("test_") and callable(test):
-            try:
-                test()
-            except AssertionError as error:
-                failed.append(name)
-                print("FAIL", name, error)
-    sys.exit(1 if failed else 0)

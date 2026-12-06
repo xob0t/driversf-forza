@@ -135,10 +135,3 @@ def test_handling_tune_migrates_legacy_db_on_load_vanilla():
             data = handling_tune.load_vanilla()
         assert data == {"126": {"0-60": 5.0}}
         assert vanilla.is_file() and not legacy.exists()
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

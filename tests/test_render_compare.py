@@ -332,7 +332,7 @@ def test_identical_renders_raise_no_flags():
 # --- rescore and the before/after digest -------------------------------------------------------
 
 
-def test_stored_renders_round_trip(tmp_path=None):
+def test_stored_renders_round_trip():
     import tempfile
     from pathlib import Path
 

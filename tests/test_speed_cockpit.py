@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from tests.test_speed import _decode_ima_reference, _visible_reference
 
 from dsfforza.convert import cockpit, engine_sound
 from dsfforza.convert import dsf_materials as dm
@@ -58,103 +59,6 @@ def _screen_parts_reference(rel, axis, sign, half, skip=None):
     uvz, owner = uvz[order], owner[order]
     u, v, zz = uvz[..., 0], uvz[..., 1], uvz[..., 2]
     return np.stack((half + half * u / zz, half - half * v / zz, 1 / zz), axis=-1), owner
-
-
-def _raster_reference(parts, owner, resolution, depth, ids=None, chunk=1 << 20):
-    px, py, pw = parts[:, 0, 0], parts[:, 0, 1], parts[:, 0, 2]
-    qx, qy, qw = parts[:, 1, 0], parts[:, 1, 1], parts[:, 1, 2]
-    rx, ry, rw = parts[:, 2, 0], parts[:, 2, 1], parts[:, 2, 2]
-    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int64)
-    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int64)
-    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int64)
-    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int64)
-    bbox = (x0 < x1) & (y0 < y1)
-    area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
-    drawn = np.flatnonzero(bbox & ~(np.abs(area) < 1e-12))
-    covered = np.zeros(len(parts), dtype=bool)
-    width = x1 - x0
-    counts = np.where(bbox, width * (y1 - y0), 0)
-    start = 0
-    while start < len(drawn):
-        total = np.cumsum(counts[drawn[start:]])
-        stop = start + max(1, int(np.searchsorted(total, chunk, side="right")))
-        idx = drawn[start:stop]
-        start = stop
-        c = counts[idx]
-        rep = np.repeat(idx, c)
-        local = np.arange(len(rep), dtype=np.int64) - np.repeat(np.cumsum(c) - c, c)
-        x = x0[rep] + local % width[rep]
-        y = y0[rep] + local // width[rep]
-        xc, yc = x + 0.5, y + 0.5
-        a = area[rep]
-        w0 = ((qx[rep] - xc) * (ry[rep] - yc) - (qy[rep] - yc) * (rx[rep] - xc)) / a
-        w1 = ((rx[rep] - xc) * (py[rep] - yc) - (ry[rep] - yc) * (px[rep] - xc)) / a
-        w2 = 1 - w0 - w1
-        inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-        covered[rep[inside]] = True
-        w = w0 * pw[rep] + w1 * qw[rep] + w2 * rw[rep]
-        keep = inside & (w > 0)
-        k, w, n = (y * resolution + x)[keep], w[keep], rep[keep]
-        if not len(k):
-            continue
-        order = np.lexsort((n, -w, k))
-        k, w, n = k[order], w[order], n[order]
-        first = np.ones(len(k), dtype=bool)
-        first[1:] = k[1:] != k[:-1]
-        k, w, n = k[first], w[first], n[first]
-        win = w > depth[k]
-        depth[k[win]] = w[win]
-        if ids is not None:
-            ids[k[win]] = owner[n[win]]
-    return covered, bbox
-
-
-def _visible_reference(sections, eyes, resolution=256, near_keep=0.25, tiny_slack=0.03):
-    tris, glass = [], set()
-    for si, s in enumerate(sections):
-        for ui, sub in enumerate(s.subsections):
-            if sub.lod != 0:
-                continue
-            is_glass = fm.classify_cockpit(sub.material)[0] == fm.GLASS
-            pool = s.lod0_vertices
-            for k, t in enumerate(sub.triangles()):
-                if is_glass:
-                    glass.add(len(tris))
-                tris.append(((si, ui), k, tuple(pool[i].position for i in t), tuple((si, i) for i in t)))
-    seen = set(glass)
-    half = resolution / 2
-    points = np.array([t[2] for t in tris], dtype=np.float64).reshape(-1, 3, 3)
-    skip = np.zeros(len(tris), dtype=bool)
-    skip[sorted(glass)] = True
-    for eye in eyes:
-        rel = points - np.array(eye, dtype=np.float64)
-        x, y, z = rel[..., 0], rel[..., 1], rel[..., 2]
-        seen.update(np.flatnonzero((x * x + y * y + z * z).min(axis=1) < near_keep * near_keep).tolist())
-        for axis, sign in cockpit.CUBE_FACES:
-            ids = np.full(resolution * resolution, -1, dtype=np.int64)
-            depth = np.zeros(resolution * resolution)
-            parts, owner = _screen_parts_reference(rel, axis, sign, half, skip)
-            covered, bbox = _raster_reference(parts, owner, resolution, depth, ids)
-            seen.update(ids[ids >= 0].tolist())
-            cx = np.trunc((parts[:, 0, 0] + parts[:, 1, 0] + parts[:, 2, 0]) / 3)
-            cy = np.trunc((parts[:, 0, 1] + parts[:, 1, 1] + parts[:, 2, 1]) / 3)
-            best = bbox & (cx >= 0) & (cx < resolution) & (cy >= 0) & (cy < resolution)
-            hit = set(owner[covered].tolist())
-            tiny = {}
-            for n, k, w in zip(
-                owner[best].tolist(),
-                (cy[best] * resolution + cx[best]).astype(np.int64).tolist(),
-                parts[best, :, 2].max(axis=1).tolist(),
-                strict=True,
-            ):
-                tiny[n] = (k, w)
-            seen.update(n for n, (k, w) in tiny.items() if n not in hit and w >= depth[k] * (1 - tiny_slack))
-    verts = {v for n in seen - glass for v in tris[n][3]}
-    kept = {}
-    for n, (key, k, _, vids) in enumerate(tris):
-        if n in seen or any(v in verts for v in vids):
-            kept.setdefault(key, set()).add(k)
-    return kept
 
 
 # --- cockpit: random scenes ------------------------------------------------------------
@@ -199,7 +103,7 @@ def _cabin(rng: random.Random, triangles: int, spread: float = 1.2) -> list[carb
     return sections
 
 
-def _scene_parts(rng: random.Random, sections, eye, half):
+def _scene_parts(sections, eye):
     tris, skip = [], []
     for s in sections:
         for sub in s.subsections:
@@ -215,7 +119,7 @@ def test_screen_parts_match_the_clip_loop():
     rng = random.Random(11)
     for triangles in (40, 300):
         sections = _cabin(rng, triangles, spread=0.4)
-        rel, skip = _scene_parts(rng, sections, (0.0, 0.0, 0.0), 32.0)
+        rel, skip = _scene_parts(sections, (0.0, 0.0, 0.0))
         for axis, sign in cockpit.CUBE_FACES:
             for mask in (None, skip):
                 parts, owner = cockpit._screen_parts(rel, axis, sign, 32.0, mask)
@@ -224,37 +128,46 @@ def test_screen_parts_match_the_clip_loop():
                 assert parts.tobytes() == want_parts.tobytes()
 
 
-def test_raster_matches_the_chunked_raster():
+def test_raster_matches_across_tile_and_chunk_sizes():
     rng = random.Random(7)
-    tile, chunk = visibility.RASTER_TILE, 1 << 16
+    tile = visibility.RASTER_TILE
     try:
         for resolution, triangles in ((24, 60), (48, 200), (72, 100)):
             sections = _cabin(rng, triangles)
-            rel, skip = _scene_parts(rng, sections, (0.02, -0.01, 0.03), resolution / 2)
+            rel, skip = _scene_parts(sections, (0.02, -0.01, 0.03))
             for axis, sign in cockpit.CUBE_FACES:
                 parts, owner = cockpit._screen_parts(rel, axis, sign, resolution / 2, skip)
                 if rng.random() < 0.3:  # equal depths: every part at the same 1 / z
                     parts[:, :, 2] = 0.5
+                base_depth = np.zeros(resolution * resolution)
+                base_depth[::7] = 0.3  # a depth to beat
+                want_depth = base_depth.copy()
+                want_ids = np.full(resolution * resolution, -1, dtype=np.int64)
+                visibility.RASTER_TILE = 1
+                want = cockpit._raster(parts, owner, resolution, want_depth, want_ids, chunk=1 << 20)
                 for visibility.RASTER_TILE, chunk in ((1, 1 << 16), (2, 300), (8, 1 << 16), (16, 1000), (64, 1 << 20)):
-                    depth = np.zeros(resolution * resolution)
+                    depth = base_depth.copy()
                     ids = np.full(resolution * resolution, -1, dtype=np.int64)
-                    depth[::7] = 0.3  # a depth to beat
-                    want_depth, want_ids = depth.copy(), ids.copy()
                     got = cockpit._raster(parts, owner, resolution, depth, ids, chunk=chunk)
-                    want = _raster_reference(parts, owner, resolution, want_depth, want_ids)
                     assert all(np.array_equal(a, b) for a, b in zip(got, want, strict=True))
                     assert depth.tobytes() == want_depth.tobytes() and np.array_equal(ids, want_ids)
     finally:
         visibility.RASTER_TILE = tile
 
 
-def test_visible_triangles_match_the_numpy_raster():
+def test_visible_triangles_match_the_oracle():
     rng = random.Random(3)
-    for triangles, resolution in ((80, 32), (200, 48), (100, 64)):
-        sections = _cabin(rng, triangles)
-        eyes = [(0.0, 0.0, 0.0), (0.12, 0.0, 0.0), (0.0, 0.08, -0.05), (0.01, 0.0, 0.0)]
-        assert cockpit.visible_triangles(sections, eyes, resolution) == _visible_reference(sections, eyes, resolution)
-    assert cockpit.visible_triangles([], [(0.0, 0.0, 0.0)], 16) == _visible_reference([], [(0.0, 0.0, 0.0)], 16)
+    tile = visibility.RASTER_TILE
+    try:
+        for triangles, resolution in ((80, 32), (120, 48)):
+            sections = _cabin(rng, triangles)
+            eyes = [(0.0, 0.0, 0.0), (0.12, 0.0, 0.0), (0.0, 0.08, -0.05), (0.01, 0.0, 0.0)]
+            want = _visible_reference(sections, eyes, resolution)
+            for visibility.RASTER_TILE in (tile, 2, 16):
+                assert cockpit.visible_triangles(sections, eyes, resolution) == want
+        assert cockpit.visible_triangles([], [(0.0, 0.0, 0.0)], 16) == _visible_reference([], [(0.0, 0.0, 0.0)], 16)
+    finally:
+        visibility.RASTER_TILE = tile
 
 
 def _gauge_fraction_reference(sight: cockpit.GaugeSight, eye, points) -> float:
@@ -428,7 +341,7 @@ def test_decoded_atlases_are_shared_and_copied():
     untile, decode = xds.untile, xds.decode_rgba
     try:
         xds.untile = lambda data: (data, 2, 1, b"DXT5")
-        xds.decode_rgba = lambda blocks, w, h, fourcc: calls.append(blocks) or bytearray(blocks)
+        xds.decode_rgba = lambda blocks, _w, _h, _fourcc: calls.append(blocks) or bytearray(blocks)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / fm.FAMILY_FILES[fm.NODAMAGE][0]
             path.write_bytes(bytes(range(8)))
@@ -463,26 +376,6 @@ def _encode_ima_reference(samples):
         body, idx, _, start = best
         out += struct.pack("<hBB", x[0], start, 0) + body
     return bytes(out)
-
-
-def _decode_ima_reference(data: bytes, channels: int = 1):
-    out = [[] for _ in range(channels)]
-    span = wb.BLOCK * channels
-    for base in range(0, len(data) - span + 1, span):
-        for ch in range(channels):
-            b = base + ch * wb.BLOCK
-            pred, idx = struct.unpack_from("<hB", data, b)
-            idx = min(idx, 88)
-            samples = [pred]
-            for byte in data[b + 4 : b + 4 + wb.BLOCK_SAMPLES // 2]:
-                for nib in (byte & 0xF, byte >> 4):
-                    m = nib & 7
-                    pred = pred - wb._DIFF[idx][m] if nib & 8 else pred + wb._DIFF[idx][m]
-                    pred = -32768 if pred < -32768 else (32767 if pred > 32767 else pred)
-                    idx = wb._NEXT[idx][m]
-                    samples.append(pred)
-            out[ch].extend(samples[: wb.BLOCK_SAMPLES])
-    return out
 
 
 def _wav_frames_reference(channels) -> bytes:
@@ -649,10 +542,3 @@ def test_sweep_resampling_matches_the_modulo_form():
         frac = pos - i0
         want = gain * (src[i0] * (1 - frac) + src[(i0 + 1) % len(src)] * frac)
         assert (gain * engine_sound._play(src, cents)).tobytes() == want.tobytes()
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

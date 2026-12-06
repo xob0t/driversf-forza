@@ -152,10 +152,3 @@ def test_uids_are_numbered_by_first_appearance():
     assert list(order) == [b"BBBBBBBB", b"AAAAAAAA"]
     assert out == b"xx\xffUID\0\0\0\0yy\xffUID\1\0\0\0zz\xffUID\0\0\0\0"
     assert damage._canonical(b"short", renewed, {}) == b"short"
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

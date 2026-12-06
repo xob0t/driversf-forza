@@ -52,10 +52,3 @@ def test_redirected_output_on_a_cp1252_console_takes_any_name():
         code, out, err = _run(entry)
         assert code == 0, (entry, err)
         assert NAME.encode("utf-8") in out, (entry, out)
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

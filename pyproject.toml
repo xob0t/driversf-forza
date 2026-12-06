@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.1",
-    "pillow>=11.0",   # glass.py survey (its texture preview); imported only there
+    "pillow>=11.0",   # PNG encoding/decoding, dash rendering and texture previews
     "rich>=15.0.0",
     "threadpoolctl>=3.7.0",
     "truststore>=0.10",  # thirdparty.py downloads: the OS certificate check (a fresh Windows lacks roots Python needs)

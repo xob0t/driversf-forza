@@ -43,7 +43,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
-from dsfforza.build import dsfcar
+from dsfforza.build import _fs, dsfcar
 
 STATE_FORMAT = 2  # 2: a car's manifest is its car.json only, no longer copied into the state
 CAR_FIELDS = ("id", "version", "enabled", "sha256")  # what the state keeps of an installed car
@@ -164,10 +164,7 @@ def merged_cars(ported: Path) -> dict[str, int]:
 
 
 def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(text, encoding="utf-8", newline="\n")
-    temp.replace(path)
+    _fs.write_atomic(path, text)
 
 
 def _lua_string(text) -> str:
@@ -597,7 +594,7 @@ class Manager:
             sp = self.sp_path(key)
             if not sp.exists():
                 out.append(f"{key}: {sp} is missing")
-            elif dsfcar.sha256(sp.read_bytes()) not in self.good_sha256(key):
+            elif _fs.sha256_file(sp) not in self.good_sha256(key):
                 out.append(f"{key}: {sp} is not the package's car.sp (changed since it was installed)")
             if self.manifest(key) is None:
                 out.append(f"{key}: {self.cars_dir / key / dsfcar.MANIFEST} is missing or not JSON (left out)")

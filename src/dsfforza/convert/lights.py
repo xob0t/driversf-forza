@@ -462,7 +462,7 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
     -> the result instead of it."""
     import numpy as np
 
-    from dsfforza.convert import dsf_materials, trim_art
+    from dsfforza.convert import _geom, dsf_materials
     from dsfforza.convert import forza_materials as fm
 
     images: dict = {}
@@ -481,7 +481,7 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
         if key not in found or found[key][0] is not section or found[key][1] is not sub:
             tris = [tuple(t) for t in sub.triangles()]
             pts = [[(u * w, v * h) for u, v in dsf_materials.triangle_uv(m, [pool[i].uv0 for i in t])] for t in tris]
-            every, at = trim_art.triangles_texels(image, pts)
+            every, at = _geom.triangles_texels(image, pts)
             counts = np.diff(at)
             full = np.nonzero(counts)[0]
             means = {}
@@ -496,7 +496,7 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
         got = found[key][2].get(tri)
         if got is None:  # not one of the subsection's own triangles
             uvs = dsf_materials.triangle_uv(m, [pool[i].uv0 for i in tri])
-            texels = trim_art.triangle_texels(image, [(u * w, v * h) for u, v in uvs])
+            texels = _geom.triangle_texels(image, [(u * w, v * h) for u, v in uvs])
             got = (texels, texels.mean(0).tolist() if len(texels) else None)
         return got
 

@@ -149,10 +149,3 @@ def test_the_collector_restarts_when_a_user_file_raises():
             bootstrap.name,
             events,
         )
-
-
-if __name__ == "__main__":
-    for name, test in sorted(globals().items()):  # every test_* function, as `python -m tests` runs them
-        if name.startswith("test_") and callable(test):
-            test()
-    print("ok")

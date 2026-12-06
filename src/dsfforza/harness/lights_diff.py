@@ -17,69 +17,28 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import struct
 import sys
-import zlib
 from pathlib import Path
 
 
 def read_png(path: Path) -> tuple[int, int, bytearray]:
-    """8-bit RGB/RGBA, non-interlaced PNG as RGB bytes (enough for screenshots)."""
-    data = path.read_bytes()
-    pos, idat, width = 8, b"", 0
-    while pos < len(data):
-        length, kind = struct.unpack_from(">I4s", data, pos)
-        body = data[pos + 8 : pos + 8 + length]
-        if kind == b"IHDR":
-            width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
-            if depth != 8 or colour not in (2, 6) or interlace:
-                raise ValueError(f"{path}: unsupported PNG (depth {depth}, colour {colour})")
-            channels = 3 if colour == 2 else 4
-        elif kind == b"IDAT":
-            idat += body
-        pos += 12 + length
-    raw = zlib.decompress(idat)
-    stride = width * channels
-    out = bytearray(width * height * 3)
-    prev = bytearray(stride)
-    o = 0
-    for y in range(height):
-        f = raw[o]
-        line = bytearray(raw[o + 1 : o + 1 + stride])
-        o += 1 + stride
-        for i in range(stride):
-            a = line[i - channels] if i >= channels else 0
-            b = prev[i]
-            c = prev[i - channels] if i >= channels else 0
-            if f == 1:
-                line[i] = (line[i] + a) & 255
-            elif f == 2:
-                line[i] = (line[i] + b) & 255
-            elif f == 3:
-                line[i] = (line[i] + (a + b) // 2) & 255
-            elif f == 4:
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-        prev = line
-        for x in range(width):
-            out[(y * width + x) * 3 : (y * width + x) * 3 + 3] = line[x * channels : x * channels + 3]
-    return width, height, out
+    """PNG as RGB bytes."""
+    from PIL import Image
+
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        return rgb.width, rgb.height, bytearray(rgb.tobytes())
 
 
 def shrink(w: int, h: int, px: bytearray, scale: int) -> tuple[int, int, bytearray]:
+    from PIL import Image
+
     W, H = w // scale, h // scale
-    out = bytearray(W * H * 3)
-    for y in range(H):
-        for x in range(W):
-            acc = [0, 0, 0]
-            for yy in range(y * scale, y * scale + scale):
-                o = (yy * w + x * scale) * 3
-                for c in range(3):
-                    acc[c] += sum(px[o + c : o + scale * 3 : 3])
-            n = scale * scale
-            out[(y * W + x) * 3 : (y * W + x) * 3 + 3] = bytes(v // n for v in acc)
-    return W, H, out
+    img = Image.frombytes("RGB", (w, h), bytes(px))
+    if w != W * scale or h != H * scale:
+        img = img.crop((0, 0, W * scale, H * scale))
+    out = img.resize((W, H), Image.Resampling.BOX)
+    return W, H, bytearray(out.tobytes())
 
 
 def caption_rows(run: Path) -> int:

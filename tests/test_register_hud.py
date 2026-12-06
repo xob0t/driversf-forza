@@ -100,11 +100,3 @@ def test_car_packages_alone_register_their_cars():
     assert (stats[404].Manufacturer, stats[404].Model, stats[404].Picture1) == (FORD, 158, "dsfforza_for_ka_11")
     assert (stats[500].Manufacturer, stats[500].Model) == (145, 150)
     assert stats[412] is None  # not in packages.lua: not registered
-
-
-if __name__ == "__main__":
-    test_car_packages_alone_register_their_cars()
-    test_no_hud_lua_gives_no_other_cars_plate()
-    test_another_builds_hud_lua_is_not_used()
-    test_the_builds_own_hud_lua_wins()
-    print("ok")

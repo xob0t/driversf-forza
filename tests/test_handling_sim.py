@@ -112,10 +112,3 @@ def test_drive_force_and_the_lagged_load():
     assert 0.9 * ideal < soft <= 1.01 * ideal, (soft, ideal)
     stiff, ideal = _drive(10000.0)
     assert stiff < soft and 0.6 * ideal < stiff < 0.9 * ideal, (stiff, ideal)
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("ok", name)

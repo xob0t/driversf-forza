@@ -47,6 +47,7 @@ import struct
 import zipfile
 from pathlib import Path
 
+from dsfforza.build import _fs
 from dsfforza.formats.chnk import read_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD
 
@@ -441,11 +442,11 @@ def _build_images(build: Path) -> dict:
     from dsfforza.build import pack_reuse
 
     gui = _gui()
-    record = build / pack_reuse.FOLDER / pack_reuse.RECORD
-    if not record.exists():
+    record = _fs.read_json(build / pack_reuse.FOLDER / pack_reuse.RECORD)
+    if not isinstance(record, dict):
         return {}
     out = {}
-    for key, name in json.loads(record.read_text()).get("images", {}).items():
+    for key, name in record.get("images", {}).items():
         path = build / pack_reuse.FOLDER / pack_reuse.IMAGES / name
         try:
             out[key] = pack_reuse.unpack_image(gui.Image, path.read_bytes())
