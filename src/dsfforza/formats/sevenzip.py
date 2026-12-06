@@ -4,7 +4,7 @@ Usage:
     uv run dsff sevenzip list <archive.7z>
     uv run dsff sevenzip extract <archive.7z> <out-dir>
 
-DriverNGHook ships as DNGHook_072.7z (LZMA2, solid, encoded header). tools/install.ps1
+DriverNGHook ships as a .7z archive (LZMA2 + BCJ, solid, encoded header). tools/install.ps1
 unpacked it with Windows' own tar.exe, which only decodes LZMA where its libarchive was
 built with liblzma; on the others the install stopped with "tar.exe: LZMA codec is
 unsupported". This reader needs nothing outside the standard library.
