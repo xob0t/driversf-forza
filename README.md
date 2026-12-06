@@ -52,8 +52,12 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 
 ## Acknowledgements
 
-- [DriverNGToolkit](https://github.com/ReHamster/DriverNGToolkit)
-  (SoapyMan, ReHamster): DriverNGHook, which runs the registration Lua.
+- [DriverNGToolkit](https://github.com/xob0t/DriverNGToolkit)
+  (SoapyMan, ReHamster; fork carrying fixes until upstream resolves
+  [ReHamster/DriverNGToolkit#2](https://github.com/ReHamster/DriverNGToolkit/issues/2),
+  [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3) and
+  [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4)):
+  DriverNGHook, which runs the registration Lua.
 - [Driver-SF-Traffic-Extension](https://github.com/F3nd3rB3nd3r/Driver-SF-Traffic-Extension)
   (F3nd3rB3nd3r): research into vehicle-provider maps, the model-audio registry
   and traffic streaming limits, used to correct the optional vehicle-slot raise.
