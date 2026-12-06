@@ -28,7 +28,9 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dsfforza.formats.chnk import Entry, read_chunk
+from dsfforza.formats.chnk import Entry, child, leaf_bytes, read_chunk
+
+payload = leaf_bytes
 
 POSITION_SCALE = 1 / 4096
 # VDCL type code -> (struct format per component, bytes per component)
@@ -116,18 +118,6 @@ def parse_modl(data: bytes, submodels: list[SubModel]) -> list[Part]:
             lods.append(Lod(mask, subs, extra))
         parts.append(Part(uid, box, lods, trailer))
     return parts
-
-
-def payload(stream, entry: Entry) -> bytes:
-    """A leaf's bytes: its edited payload if one was set, else the source file's."""
-    if entry.payload is not None:
-        return entry.payload
-    stream.seek(entry.offset)
-    return stream.read(entry.size)
-
-
-def child(entry: Entry, tag: str) -> Entry:
-    return next(c for c in entry.children if c.tag == tag)
 
 
 def parse_vdcl(data: bytes) -> list[VertexElement]:

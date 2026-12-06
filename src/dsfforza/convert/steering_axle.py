@@ -246,10 +246,10 @@ def survey_vehicle(archive: Path, stream, root, spool_id: int) -> dict:
     direction = cockpit.quat_rotate(q, (0.0, 0.0, -1.0))
     row: dict = {"pivot": pivot, "direction": direction}
     # The hand rig's anchor A and the rim dsfcars.asi reads (cockpit.GRIP_PARAMS).
-    from dsfforza.build import handling
+    from dsfforza.formats.vo3d import VO3D
 
     vo3d_data = vm.payload(stream, vm.child(vm.child(kinds[0], "NONR"), "VO3D"))
-    vo3d = handling.VO3D.parse(vo3d_data)
+    vo3d = VO3D.parse(vo3d_data)
     marker = struct.unpack_from("<3f", marker_raw)
     anchor = (marker[0], marker[1] + vo3d.params.get(538, 0.0), marker[2] + vo3d.params.get(559, 0.0))
     # The wheel is drawn at A + R(v - hinge): `shift` from where the mesh has it. The

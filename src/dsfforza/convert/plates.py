@@ -73,23 +73,13 @@ from pathlib import Path
 
 import numpy as np
 
+from dsfforza.convert.dsf_common import SHARED_ATLAS_MATERIALS
 from dsfforza.formats import carbin
 
 PLATE_TECHNIQUE = "dsf_plate"
 SECTION_SUFFIX = "_plate_"  # <surface>_plate_front / _plate_rear
 # The plate in the shared paint atlas 00122b73d1fa1227: u0, v0, u1, v1 (vanilla 227's quads).
 PLATE_UV = (0.4929, 0.8867, 0.5986, 0.9971)
-SHARED_ATLAS_MATERIALS = {
-    bytes.fromhex(h)
-    for h in (
-        "001283358afd1027",  # GLOBAL_Chassis (paint)
-        "10122b9653b14e2a",  # GLOBAL_Chassis_LOD1
-        "0012833b12fe1027",  # GLOBAL_Chassis_Simple (trim)
-        "10122b9753b14e2a",  # GLOBAL_Chassis_Simple_LOD1
-        "00128338d7fd1027",  # GLOBAL_Chassis_Chrome
-        "a012f01306d57a2a",  # GLOBAL_LOD_Chrome
-    )
-}
 DEFAULT_SIZE = (0.26, 0.122)  # vanilla median quad; TODO(fit, #527): a fleet median used per car
 FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)

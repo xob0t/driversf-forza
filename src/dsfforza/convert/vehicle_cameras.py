@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 import struct
 
+from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for callers/tests
+
 BONNET = (535, 536, 537)
 BONNET_LIFT = 0.30  # in game: p536 + 0.30 above the ground
 BONNET_OFFSET = (0.0, 0.058, 0.085)  # camera - windscreen centre, vanilla fleet median (DSF model space)
@@ -148,29 +150,18 @@ def bonnet_position(windscreen, body_tris) -> tuple[tuple[float, float, float], 
 
 def host_ground(upvh_data: bytes, vo3d_data: bytes) -> float:
     """Model y of the ground the engine counts camera heights from (the host as shipped)."""
-    from dsfforza.build import handling
     from dsfforza.formats import upvh
 
     hubs = [struct.unpack_from("<3f", w)[1] for w in upvh.parse(upvh_data).table("wheels")]
-    return max(hubs) - handling.VO3D.parse(vo3d_data).get(360)
+    return max(hubs) - VO3D.parse(vo3d_data).get(360)
 
 
 def bonnet_camera(vo3d_data: bytes, ground: float) -> tuple[float, float, float]:
     """Where the Bonnet camera is, in DSF model space."""
-    from dsfforza.build import handling
-
-    v = handling.VO3D.parse(vo3d_data)
+    v = VO3D.parse(vo3d_data)
     return (v.get(BONNET[0]), v.get(BONNET[1]) + BONNET_LIFT + ground, v.get(BONNET[2]))
 
 
 def bonnet_params(cam, ground: float) -> dict[int, float]:
     """VO3D p535..537 that put the Bonnet camera at `cam` (DSF model space)."""
     return {BONNET[0]: cam[0], BONNET[1]: cam[1] - BONNET_LIFT - ground, BONNET[2]: cam[2]}
-
-
-def patch_vo3d(vo3d_data: bytes, params: dict[int, float]) -> bytes:
-    from dsfforza.build import handling
-
-    v = handling.VO3D.parse(vo3d_data)
-    v.params.update(params)
-    return v.build()

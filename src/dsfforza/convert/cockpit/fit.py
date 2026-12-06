@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 from dsfforza.convert.cockpit.displays import dash_needles, digital_displays
 from dsfforza.convert.cockpit.geometry import (
@@ -30,6 +31,28 @@ from dsfforza.convert.cockpit.geometry import (
     with_display_faces,
 )
 from dsfforza.formats import carbin
+
+
+def _gamedb_redline(name: str, gamedbs: list[Path]) -> float | None:
+    """Stock RedlineRPM for ``name`` from the first gamedb.slt that holds it, else None."""
+    for db in gamedbs:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            car = con.execute("SELECT Id FROM Data_Car WHERE MediaName = ? COLLATE NOCASE", (name,)).fetchone()
+            if car is None:
+                continue
+            row = con.execute(
+                "SELECT c.RedlineRPM FROM List_UpgradeEngine e"
+                " JOIN List_UpgradeEngineCamshaft c ON c.EngineID = e.EngineID AND c.IsStock = 1"
+                " WHERE e.Ordinal = ? AND e.IsStock = 1",
+                (car[0],),
+            ).fetchone()
+            return float(row[0]) if row is not None and row[0] is not None else None
+        except (LookupError, ValueError, sqlite3.Error):
+            return None
+        finally:
+            con.close()
+    return None
 
 
 def is_stub(sections: list[carbin.Section]) -> bool:
@@ -125,12 +148,8 @@ def fit(
     forza = None
     version = next((s.version for s in static.values()), 3)
     if lod0:
-        from dsfforza.build import handling
-
-        try:
-            forza = handling.load_forza(name, [Path(db) for db in gamedbs if db and Path(db).exists()])
-        except (SystemExit, LookupError, ValueError, sqlite3.Error):  # not in the gamedbs (as port_car's handling)
-            forza = None
+        redline = _gamedb_redline(name, [Path(db) for db in gamedbs if db and Path(db).exists()])
+        forza = SimpleNamespace(redline=redline) if redline is not None else None
     if lod0 and folder is not None:
         # Forza's digital displays, live through DSF's digital dials (digital_dash); a
         # display only on the steering wheel on a virtual display (wheel_display_pod).

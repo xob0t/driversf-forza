@@ -72,12 +72,12 @@ def wheel_parts(archive: Path, spool_id: int):
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicle_mesh import child, payload
     from dsfforza.game import car_render as cr
-    from dsfforza.game.gui_assets import _root_entries
 
     stream = archive.open("rb")
-    entries = _root_entries(archive, stream)
+    entries = read_root(stream).entries
     kinds = uv.entries_for(stream, entries, spool_id, None)
     index = {k: entries.index(v) for k, v in kinds.items()}
     shared_mats, shared_tex, decoded = cr._shared(archive, stream, entries)

@@ -45,9 +45,9 @@ SIDE = forza2dsf.Placement(0.0, 0.0)  # the turn only: every measure here is rel
 
 def host_seat(stream, root, host: int) -> dict | None:
     """The host's driver-seat marker (position, quaternion) and head-camera eye."""
-    from dsfforza.build import handling
     from dsfforza.formats import upvh
     from dsfforza.formats.vehicle_mesh import child, payload
+    from dsfforza.formats.vo3d import VO3D
 
     kinds = upvh.entries_for(stream, root.entries, host, None)
     if 0 not in kinds:
@@ -58,7 +58,7 @@ def host_seat(stream, root, host: int) -> dict | None:
     if cockpit.DRIVER_SEAT_ROLE not in slots:
         return None
     raw = upvh.parse(data).table("markers")[slots[cockpit.DRIVER_SEAT_ROLE]]
-    vo3d = handling.VO3D.parse(payload(stream, child(nonr, "VO3D")))
+    vo3d = VO3D.parse(payload(stream, child(nonr, "VO3D")))
     eye, marker = cockpit.head_camera(data, payload(stream, child(nonr, "VO3D")))
     return {
         "pos": struct.unpack_from("<3f", raw),

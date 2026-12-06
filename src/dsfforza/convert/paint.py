@@ -52,8 +52,7 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza import REPO
-from dsfforza.formats.chnk import Entry, entry_size
-from dsfforza.formats.vehicle_mesh import child, payload
+from dsfforza.formats.chnk import Entry, child, entry_size, leaf_bytes
 
 MAX_COLOURS = 14  # the largest vanilla palette; TODO(fit, #528): no engine limit cited
 
@@ -181,8 +180,7 @@ def set_marp(data: bytes, value) -> bytes:
     return data[:32] + raw + data[48:]
 
 
-def _current(stream, e: Entry) -> bytes:
-    return e.payload if e.payload is not None else payload(stream, e)
+_current = leaf_bytes
 
 
 def spsp_params(stream, spsp: Entry) -> dict:

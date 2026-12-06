@@ -29,14 +29,12 @@ import sys
 from pathlib import Path
 
 from dsfforza.formats import upvh as upvh_mod
-from dsfforza.formats.chnk import Entry, read_chunk
-from dsfforza.formats.vehicle_mesh import child, payload
+from dsfforza.formats.chnk import Entry, child, find, leaf_bytes, read_chunk
 
 CHASSIS = 5  # UPVH record type
 
 
-def _leaf(stream, entry: Entry) -> bytes:
-    return entry.payload if entry.payload is not None else payload(stream, entry)
+_leaf = leaf_bytes
 
 
 def variant_parts(upvh_data: bytes, modl: dict[int, bytes]) -> dict[int, list[int]]:
@@ -208,18 +206,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("archive", type=Path)
     parser.add_argument("--ids", help="comma-separated spool IDs (default: every vehicle)")
     args = parser.parse_args(argv)
-    from dsfforza.formats.vehicles import find, parse_sslp
+    from dsfforza.formats.vehicles import parse_sslp
 
     with args.archive.open("rb") as stream:
         root = read_chunk(stream, 0)
-        records = parse_sslp(payload(stream, find(find(find(root.entries, "SSIC").children, "NONR").children, "SSLP")))
+        records = parse_sslp(
+            leaf_bytes(stream, find(find(find(root.entries, "SSIC").children, "NONR").children, "SSLP"))
+        )
         ids = [int(x) for x in args.ids.split(",")] if args.ids else [sid for sid, _, kind in records if kind == 0]
         for sid in ids:
             kinds = upvh_mod.entries_for(stream, root.entries, sid, None)
-            modl = {k: payload(stream, child(child(e, "NONR"), "MODL")) for k, e in kinds.items()}
-            h = upvh_mod.parse(payload(stream, child(child(kinds[0], "NONR"), "UPVH")))
+            modl = {k: leaf_bytes(stream, child(child(e, "NONR"), "MODL")) for k, e in kinds.items()}
+            h = upvh_mod.parse(leaf_bytes(stream, child(child(kinds[0], "NONR"), "UPVH")))
             roles = [r.role for r in h.records if r.type == CHASSIS]
-            todo = variant_parts(payload(stream, child(child(kinds[0], "NONR"), "UPVH")), modl)
+            todo = variant_parts(leaf_bytes(stream, child(child(kinds[0], "NONR"), "UPVH")), modl)
             if any(todo.values()):
                 print(f"{sid:4d} {kinds[0].name:24s} chassis roles {roles}  variant parts {todo}")
 

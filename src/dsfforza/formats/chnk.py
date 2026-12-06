@@ -31,10 +31,11 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 MAGIC = b"CHNK"
 HEADER = struct.Struct("<4sIII")
@@ -95,12 +96,38 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
         view.close()
 
 
-_ROOTS: dict = {}
+_ROOTS: OrderedDict[tuple[str, int, int], Chunk] = OrderedDict()
+_ROOT_CACHE_SIZE = 2  # before + after archives in render_diff without holding extra shard trees per worker
+_MISSING = object()
+
+
+def find(entries: list[Entry], tag: str, default: Any = _MISSING) -> Any:
+    """First entry in ``entries`` with FourCC ``tag``; raises ``StopIteration`` unless ``default`` is given."""
+    for entry in entries:
+        if entry.tag == tag:
+            return entry
+    if default is not _MISSING:
+        return default
+    raise StopIteration(tag)
+
+
+def child(entry: Entry, tag: str, default: Any = _MISSING) -> Any:
+    """First direct child of ``entry`` with FourCC ``tag``; raises ``StopIteration`` unless ``default`` is given."""
+    return find(entry.children or [], tag, default)
+
+
+def leaf_bytes(stream: BinaryIO, entry: Entry) -> bytes:
+    """A leaf entry's bytes: its edited ``payload`` if set, else read from ``stream``."""
+    if entry.payload is not None:
+        return entry.payload
+    stream.seek(entry.offset)
+    return stream.read(entry.size)
 
 
 def read_root(stream: BinaryIO) -> Chunk:
     """read_chunk(stream, 0) for code that only looks at the tree: read once per file
-    (path, size and modification time) in this process and shared, so several lookups in
+    (path, size and modification time) in this process and shared (LRU of the last
+    _ROOT_CACHE_SIZE archives, so before/after diffs don't thrash), so several lookups in
     one archive (a port_batch worker's vanilla materials, buffer and paints) parse its
     230,000 entries once. Other streams are read every time. Don't change what it returns."""
     import os
@@ -108,17 +135,22 @@ def read_root(stream: BinaryIO) -> Chunk:
     name = getattr(stream, "name", None)
     try:
         st = os.fstat(stream.fileno())
-        key = (os.path.realpath(name), st.st_size, st.st_mtime_ns) if isinstance(name, str) else None
+        key = (os.path.realpath(os.fspath(name)), st.st_size, st.st_mtime_ns) if isinstance(name, (str, Path)) else None
     except (AttributeError, OSError, ValueError):
         key = None
     if key is None:
         return read_chunk(stream, 0)
-    if key not in _ROOTS:
-        position = stream.tell()
-        _ROOTS.clear()  # one archive at a time
-        _ROOTS[key] = read_chunk(stream, 0)
-        stream.seek(position)
-    return _ROOTS[key]
+    cached = _ROOTS.get(key)
+    if cached is not None:
+        _ROOTS.move_to_end(key)
+        return cached
+    position = stream.tell()
+    chunk = read_chunk(stream, 0)
+    stream.seek(position)
+    _ROOTS[key] = chunk
+    while len(_ROOTS) > _ROOT_CACHE_SIZE:
+        _ROOTS.popitem(last=False)
+    return chunk
 
 
 def _mapped(stream):

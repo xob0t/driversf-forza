@@ -4,18 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from dsfforza.convert.forza2dsf.materials import (
-    CHROME,
-    CHROME_LOD1,
-    GLASS,
-    GLASS_LOD1,
+from dsfforza.convert.dsf_common import (  # noqa: F401 - re-exported for forza2dsf.__init__
     MATERIAL_LAYOUT,
-    PAINT,
-    PAINT_LOD1,
-    TRIM,
-    TRIM_LOD1,
-    TYRE,
-    TYRE_LOD1,
+    ROLE_OF,
+    SHARED,
+    SHARED_EXTERIOR,
 )
 
 # --- building a DSF model package ---------------------------------------------
@@ -73,24 +66,3 @@ class Builder:
         sub = NewSub(self.new_uid(), material, stride, base, first, len(tris) * 3, flag)
         self.subs.append(sub)
         return sub
-
-
-SHARED = {
-    "paint": PAINT,
-    "glass": GLASS,
-    "trim": TRIM,
-    "tyre": TYRE,
-    "chrome": CHROME,
-    "spoke_disc": bytes.fromhex("001262258aa7c428"),  # SPOKE_DISC
-    "skip": None,
-}
-SHARED_EXTERIOR = {
-    "paint": PAINT_LOD1,
-    "glass": GLASS_LOD1,
-    "trim": TRIM_LOD1,
-    "tyre": TYRE_LOD1,
-    "chrome": CHROME_LOD1,
-    "spoke_disc": bytes.fromhex("10122b9e53b14e2a"),  # SPOKE_DISC_LOD1
-    "skip": None,
-}
-ROLE_OF = {PAINT: "paint", GLASS: "glass", TRIM: "trim", TYRE: "tyre", CHROME: "chrome"}

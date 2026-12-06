@@ -94,9 +94,9 @@ def dxt5_dds(width: int, height: int, rgba: bytes | bytearray, template: bytes |
     """A single-mip DXT5 DDS (the vanilla digital textures are DXT5/DXT1; a single
     mip is never dropped by the texture-quality setting and keeps the cells and
     bar columns from bleeding into each other)."""
-    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.dds import dds_file
 
-    return dm.dds_file(rgba, width, height, 1, template)
+    return dds_file(rgba, width, height, 1, template)
 
 
 VANILLA_STRIDE = 16  # the Volt's digital buffer: s0 position 4 x i16, s8 4 x f16 (u, v, id, comp)

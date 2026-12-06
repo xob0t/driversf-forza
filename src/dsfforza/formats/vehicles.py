@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from dsfforza.formats.chnk import Entry, read_chunk
+from dsfforza.formats.chnk import Entry, find, read_chunk
 
 SSLP_HEADER = struct.Struct("<HHIIIII")  # unknown, count, ...; 0x18 bytes
 SSLP_RECORD = struct.Struct("<HHH")  # spool id, VEHC index, kind
@@ -36,10 +36,6 @@ class Variant:
     vehc: Entry
     model: str
     vsct_fields: tuple[int, ...]
-
-
-def find(entries: list[Entry], tag: str) -> Entry:
-    return next(entry for entry in entries if entry.tag == tag)
 
 
 def read_payload(stream, entry: Entry) -> bytes:

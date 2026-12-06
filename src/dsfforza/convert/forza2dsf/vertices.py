@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import math
 import struct
-from dataclasses import dataclass
 
-from dsfforza.convert.forza2dsf.materials import GLASS, POSITION_SCALE
+from dsfforza.convert.dsf_common import GLASS, Placement  # noqa: F401 - Placement re-exported for forza2dsf.__init__
+from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
 from dsfforza.formats.chnk import Entry
 from dsfforza.formats.vehicle_mesh import child, payload
 
@@ -227,27 +227,3 @@ def interior_glass_skin(dmg, car, opts) -> dict[str, bytes]:
         if name.lower().startswith("lexan"):
             skin.setdefault("glass" + name[5:], skin[name])
     return skin
-
-
-@dataclass
-class Placement:
-    """Forza body space to the host's: a 180-degree turn about y, then a
-    translation. Both use +y up, but Forza's front is at -z (370Z headlights
-    and front bumper at z = -2.0) and DSF's at +z (Desanne front hubs at
-    z = +1.583). Without the turn the car drives backwards (runs
-    20261022-002224 and -004928 show the 370Z's nose facing the chase
-    camera). The turn is a proper rotation, so triangle winding is kept."""
-
-    dy: float
-    dz: float
-
-    def point(self, p) -> tuple[float, float, float]:
-        return (-p[0], p[1] + self.dy, -p[2] + self.dz)
-
-    def forza(self, p) -> tuple[float, float, float]:
-        """point's inverse: a host-space point in Forza body space."""
-        return (-p[0], p[1] - self.dy, -(p[2] - self.dz))
-
-    @staticmethod
-    def normal(n) -> tuple[float, float, float]:
-        return (-n[0], n[1], -n[2])

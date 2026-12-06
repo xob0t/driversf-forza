@@ -119,36 +119,10 @@ def untile(data: bytes) -> tuple[bytes, int, int, bytes]:
 
 
 def dds_bytes(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytes:
+    from dsfforza.formats.dds import dds_header
+
     flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000  # caps, height, width, pixelformat, linearsize
-    # "DDS ", DDS_HEADER (124 bytes): size, flags, height, width, linear size, depth,
-    # mip count, 11 reserved; pixel format {size 32, flags FOURCC, fourcc, bit count,
-    # 4 masks}; caps (TEXTURE), caps2..4, reserved.
-    header = struct.pack(
-        "<4s7I44s2I4s5I5I",
-        b"DDS ",
-        124,
-        flags,
-        height,
-        width,
-        len(blocks),
-        0,
-        1,
-        bytes(44),
-        32,
-        0x4,
-        fourcc,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0x1000,
-        0,
-        0,
-        0,
-        0,
-    )
-    return header + blocks
+    return dds_header(width, height, 1, fourcc=fourcc, flags=flags, caps=0x1000, linear_size=len(blocks)) + blocks
 
 
 def decode_rgba(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytearray:

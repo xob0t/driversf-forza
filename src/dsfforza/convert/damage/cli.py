@@ -128,8 +128,8 @@ DECAL_TEXTURE = bytes.fromhex("00122b6db3fa1227")  # SSIC: dent normals (RGB) + 
 def decal_texel(stream_path: Path):
     """uv -> rgb of a preview of the shared damage decal: grey paint, white where
     the scratch mask (alpha) is dark, tinted by the dent normal map."""
-    from dsfforza.convert import dsf_materials
     from dsfforza.formats.chnk import walk
+    from dsfforza.formats.dds import decode_dds
 
     with stream_path.open("rb") as stream:
         root = read_chunk(stream, 0)
@@ -139,7 +139,7 @@ def decal_texel(stream_path: Path):
             for _, e in walk(ssic.children)
             if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == DECAL_TEXTURE
         )
-    w, h, rgba = dsf_materials.decode_dds(dds)
+    w, h, rgba = decode_dds(dds)
 
     def texel(u, v):
         x = min(w - 1, max(0, int(u * w)))
@@ -164,8 +164,8 @@ CLASS_COLOURS = {
 
 def shared_texel(stream_path: Path, uid: bytes):
     """uv -> grey (its red channel) of a shared SSIC texture, for --by trim."""
-    from dsfforza.convert import dsf_materials
     from dsfforza.formats.chnk import walk
+    from dsfforza.formats.dds import decode_dds
 
     with stream_path.open("rb") as stream:
         root = read_chunk(stream, 0)
@@ -175,7 +175,7 @@ def shared_texel(stream_path: Path, uid: bytes):
             for _, e in walk(ssic.children)
             if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == uid
         )
-    w, h, rgba = dsf_materials.decode_dds(dds)
+    w, h, rgba = decode_dds(dds)
 
     def texel(u, v):
         x = min(w - 1, max(0, int(u % 1 * w)))

@@ -4,51 +4,25 @@ from __future__ import annotations
 
 import re
 
+from dsfforza.convert.dsf_common import (  # noqa: F401 - re-exported for callers/tests
+    CHROME,
+    CHROME_LOD1,
+    GLASS,
+    GLASS_LOD1,
+    MATERIAL_LAYOUT,
+    PAINT,
+    PAINT_LOD1,
+    ROLE_OF,
+    SHARED,
+    SHARED_EXTERIOR,
+    SPOKE_DISC,
+    SPOKE_DISC_LOD1,
+    TRIM,
+    TRIM_LOD1,
+    TYRE,
+    TYRE_LOD1,
+)
 from dsfforza.formats import carbin
-
-# --- DSF shared materials, identified by rendering the Desanne's submodels per material.
-PAINT = bytes.fromhex("001283358afd1027")
-GLASS = bytes.fromhex("001283369afd1027")
-TRIM = bytes.fromhex("0012833b12fe1027")
-TYRE = bytes.fromhex("00128337b2fd1027")
-# Their *_LOD1 twins (GLOBAL_Chassis_LOD1, _Glass_LOD1, _Chassis_Simple_LOD1, _Tyre_LOD1):
-# what vanilla clean exterior entries use (paint and trim in 149 of 150, tyres in 150,
-# glass in 145; the full-entry materials in at most 8, for a few hundred triangles).
-# Converted exteriors used the full-entry ones, and the player's car, which the
-# chase camera draws from that entry, came out wrong where the full-entry shaders
-# read per-car constants: the DMC-12's stainless entry (copied from vanilla 171, same
-# shader maths) drew near black (research/lights.md, "The DMC-12 came out black").
-PAINT_LOD1 = bytes.fromhex("10122b9653b14e2a")
-GLASS_LOD1 = bytes.fromhex("10122b9953b14e2a")
-TRIM_LOD1 = bytes.fromhex("10122b9753b14e2a")
-TYRE_LOD1 = bytes.fromhex("10122b9b53b14e2a")
-# Chrome (Forza's chrome techniques: bumpers, window frames, drip rails). Vanilla
-# full entries draw their chrome with GLOBAL_LOD_Chrome (96 of 150 vehicles,
-# 374k triangles; GLOBAL_Chassis_Chrome in 9) and clean exteriors with
-# GLOBAL_Chassis_Chrome (148 of 150, 322k triangles; GLOBAL_LOD_Chrome in 8),
-# both stride 32, MODL flag 5, sampling the shared chassis texture (reflection
-# amount 1, specular power 150; the trim material has specular intensity 0.01).
-CHROME = bytes.fromhex("a012f01306d57a2a")  # GLOBAL_LOD_Chrome
-CHROME_LOD1 = bytes.fromhex("00128338d7fd1027")  # GLOBAL_Chassis_Chrome
-# Vertex stride each material was used with in the Desanne, and MODL render flag
-# (the _LOD1 twins: the same in vanilla exteriors, e.g. 147, 171, 227). Read only:
-# each conversion adds its host's own materials to a copy (Builder.layout).
-MATERIAL_LAYOUT = {
-    PAINT: (32, 5),
-    GLASS: (28, 7),
-    TRIM: (28, 5),
-    TYRE: (20, 5),
-    CHROME: (32, 5),
-    PAINT_LOD1: (32, 5),
-    GLASS_LOD1: (28, 7),
-    TRIM_LOD1: (28, 5),
-    TYRE_LOD1: (20, 5),
-    CHROME_LOD1: (32, 5),
-    # GLOBAL_Wheel_Blur_SpokeDisc(_LOD1) (SPOKE_DISC below): alpha-blended, MODL flag 7 in
-    # every vanilla wheel part that has it
-    bytes.fromhex("001262258aa7c428"): (20, 7),
-    bytes.fromhex("10122b9e53b14e2a"): (20, 7),
-}
 
 DEFAULT_LODS = "4:1,8:3,16:5"  # DSF MODL mask -> Forza LOD
 SHADOW_MASK, DEFAULT_SHADOW_LOD = 1, 5

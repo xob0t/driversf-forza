@@ -88,10 +88,10 @@ def load(archive: Path, sid: int, stream, entries):
 
 def vehicles(archive: Path, ids):
     from dsfforza.convert.wheel_fit import archive_ids
-    from dsfforza.game.gui_assets import _root_entries
+    from dsfforza.formats.chnk import read_root
 
     with archive.open("rb") as stream:
-        entries = _root_entries(archive, stream)
+        entries = read_root(stream).entries
         for sid in ids or archive_ids(stream, entries):
             try:
                 body, wheel = load(archive, sid, stream, entries)

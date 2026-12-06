@@ -35,7 +35,7 @@ import struct
 import sys
 from pathlib import Path
 
-from dsfforza.formats.chnk import ENTRY_LIMIT, Entry, read_chunk, walk, write_chunk
+from dsfforza.formats.chnk import ENTRY_LIMIT, Entry, leaf_bytes, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD, find, parse_sslp
 
 ID_FIELDS = {"VSVH": 0x00, "VO3D": 0x00, "SPID": 0x00, "UPVH": 0x14}
@@ -48,11 +48,7 @@ UID_LEAVES = {"SBBH", "MDID", "VXHD", "VXDP", "IXHD", "IXDP", "MAHE", "MARP", "U
 UID_HEADERS = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "MACO": "MAHE"}
 
 
-def read_leaf(stream, entry: Entry) -> bytes:
-    if entry.payload is not None:
-        return entry.payload
-    stream.seek(entry.offset)
-    return stream.read(entry.size)
+read_leaf = leaf_bytes
 
 
 def vanilla_like_uid(prefix: bytes, counter: int) -> bytes:

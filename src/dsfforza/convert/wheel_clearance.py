@@ -51,18 +51,18 @@ from pathlib import Path
 
 import numpy as np
 
-# FUN_0088D750: sag = -p140 * p0 / (wheels * 25) / p1, p140 = -17 on every vanilla car.
-SAG_PER_KG = 17.0 / (4 * 25)
-DEAD_ZONE_RAMP = 0.1  # m: FUN_008BA900 ramps the force from 0 at p4 to full at p4 + 0.1
+from dsfforza.convert.forza2dsf.wheels import (  # noqa: F401 - re-exported for callers/tests
+    DEAD_ZONE_RAMP,
+    SAG_PER_KG,
+    SAMPLE_STEP,
+    _param,
+    near_points,
+    rest_compression,
+    rest_offsets,
+    spring_force,
+)
+
 TYRE_CORE = 0.75  # body points nearer the axle than this share of the radius are inside the rim (vanilla calipers)
-SAMPLE_STEP = 0.008  # m between sample points on body triangles near a wheel
-
-
-def _param(params: dict[int, float], pid: int) -> float:
-    """A VO3D parameter, or the engine's default when the VO3D leaves it out."""
-    from dsfforza.build import handling
-
-    return params[pid] if pid in params else handling.VO3D(0, {}).get(pid)
 
 
 @dataclass
@@ -100,19 +100,19 @@ def _triangles(mesh, sub, cache: dict) -> np.ndarray:
 def load_car(archive: Path, spool_id: int, entries=None, stream=None) -> Car:
     """The clean exterior entry's body and wheel parts, the hub table and the VO3D of
     the full entry."""
-    from dsfforza.build import handling
     from dsfforza.convert import forza2dsf
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicle_mesh import child, payload
+    from dsfforza.formats.vo3d import VO3D
     from dsfforza.game import car_render
-    from dsfforza.game.gui_assets import _root_entries
 
     archive = Path(archive)
     own = stream is None
     stream = stream or archive.open("rb")
     try:
-        entries = entries if entries is not None else _root_entries(archive, stream)
+        entries = entries if entries is not None else read_root(stream).entries
         kinds = uv.entries_for(stream, entries, spool_id, None)
         full, ext = kinds[0], kinds[2]
         upvh = payload(stream, child(child(full, "NONR"), "UPVH"))
@@ -121,7 +121,7 @@ def load_car(archive: Path, spool_id: int, entries=None, stream=None) -> Car:
             payload(stream, child(child(full, "NONR"), "MODL")),
             payload(stream, child(child(ext, "NONR"), "MODL")),
         )
-        params = dict(handling.VO3D.parse(payload(stream, child(child(full, "NONR"), "VO3D"))).params)
+        params = dict(VO3D.parse(payload(stream, child(child(full, "NONR"), "VO3D"))).params)
     finally:
         if own:
             stream.close()
@@ -207,73 +207,7 @@ def tyre_dims(tris: np.ndarray) -> tuple[float, float, np.ndarray]:
     return radius, float(tread.max() - tread.min()), centre
 
 
-# --- the engine's static wheel offset -----------------------------------------------
-
-
-def spring_force(c: float, k: float, travel: float, dead: float, progression: float) -> float:
-    """FUN_008BA900's spring force for compression c (per unit of p1 x axle scale = k)."""
-    if c > travel:
-        eff = (c - travel) * 5.0 + travel
-    elif c <= dead:
-        eff = 0.0
-    elif c < dead + DEAD_ZONE_RAMP:
-        eff = (c - dead) / DEAD_ZONE_RAMP * (DEAD_ZONE_RAMP + dead)
-    else:
-        eff = c
-    return k * (1 + min(max(c / travel, 0.0), 1.0) * progression) * eff
-
-
-def rest_compression(load: float, k: float, travel: float, dead: float, progression: float) -> float:
-    lo, hi = 0.0, 5.0
-    for _ in range(60):
-        mid = (lo + hi) / 2
-        if spring_force(mid, k, travel, dead, progression) < load:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2
-
-
-def rest_offsets(params: dict[int, float], front_z: float, rear_z: float) -> dict[str, float]:
-    """How far above its hub-table position the engine draws each axle's wheels at rest (m)."""
-
-    def p(pid):
-        return _param(params, pid)
-
-    mass, k, travel, dead = p(0), p(1), p(3), p(4)
-    sag = max(dead, SAG_PER_KG * mass / k)
-    share_front = min(max((p(32) - rear_z) / (front_z - rear_z), 0.05), 0.95) if front_z != rear_z else 0.5
-    out = {}
-    for axle, share, scale in (("front", share_front, 1.0), ("rear", 1 - share_front, p(505))):
-        load = SAG_PER_KG * mass * 2 * share
-        c = rest_compression(load, k * scale, travel, dead, p(507))
-        up = c * (1 - k / p(469)) - sag - p(25)
-        out[axle] = min(max(up, p(292)), p(188))
-    return out
-
-
 # --- clearance ----------------------------------------------------------------------
-
-
-def near_points(body: np.ndarray, hub: np.ndarray, reach: float, step: float = SAMPLE_STEP) -> np.ndarray:
-    """Points on the body triangles within `reach` of the hub (box test), sampled about
-    every `step` metres."""
-    lo, hi = hub - reach, hub + reach
-    tmin, tmax = body.min(axis=1), body.max(axis=1)
-    sel = body[np.all((tmax >= lo) & (tmin <= hi), axis=1)]
-    if not len(sel):
-        return np.zeros((0, 3))
-    edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
-    out = []
-    for n in np.unique(np.clip(np.ceil(edges / step).astype(int), 1, 80)):
-        tri = sel[np.ceil(edges / step).clip(1, 80).astype(int) == n]
-        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-        keep = i + j <= n
-        a, b = i[keep] / n, j[keep] / n
-        w = np.stack((1 - a - b, a, b), axis=1)  # (S, 3)
-        out.append(np.einsum("sk,tkc->tsc", w, tri).reshape(-1, 3))
-    pts = np.concatenate(out)
-    return pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
 
 
 def gap(points: np.ndarray, wheel: Wheel, up: float = 0.0, steer_deg: float = 0.0) -> float:
@@ -492,7 +426,7 @@ def cmd_car(args) -> None:
 
 
 def cmd_survey(args) -> None:
-    from dsfforza.game.gui_assets import _root_entries
+    from dsfforza.formats.chnk import read_root
 
     manifest = _manifest(args.manifest)
     angles = forza_steer_angles()
@@ -500,7 +434,7 @@ def cmd_survey(args) -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with Path(args.archive).open("rb") as stream, out.open("w", encoding="utf-8", newline="\n") as f:
-        entries = _root_entries(Path(args.archive), stream)
+        entries = read_root(stream).entries
         f.write("\t".join(HEADER) + "\n")
         for n, sid in enumerate(ids):
             entry = manifest.get(sid)
