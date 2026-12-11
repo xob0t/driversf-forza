@@ -385,11 +385,21 @@ def spare() -> int:
         return SPARE
 
 
+def _slot_paths(folder: Path, total: int) -> list[tuple[int, Path]]:
+    """Every slot file that may be held: slot-00 to slot-(total-1), and any higher one a larger
+    pool left. A slot a process took before out/gentle shrank the pool (size()) still holds its
+    job's RAM and counts as busy until it is freed; only the first `total` are handed out."""
+    paths = {i: folder / f"slot-{i:02d}.lock" for i in range(total)}
+    for path in folder.glob("slot-*.lock"):
+        with contextlib.suppress(ValueError):
+            paths.setdefault(int(path.stem.removeprefix("slot-")), path)
+    return sorted(paths.items())
+
+
 def _slot_infos(folder: Path, total: int) -> list[dict]:
-    """The busy slots' texts (who holds them, for what job)."""
+    """The busy slots' texts (who holds them, for what job), every slot file's (_slot_paths)."""
     out = []
-    for i in range(total):
-        path = folder / f"slot-{i:02d}.lock"
+    for i, path in _slot_paths(folder, total):
         if not path.exists() or not _slot_busy(path):
             continue
         try:
@@ -668,10 +678,11 @@ def wait_text(why: dict) -> str:
 
 def _verdict(folder: Path, paths: list[Path], ram: int, *, checked: bool, free, procs, vm_holds) -> tuple[list, dict]:
     """try_acquire's decision, under pool.lock: the busy slot files, and {} (a slot), {"reason":
-    "over"} (a slot past the RAM budget) or why there is none (try_acquire's `why`)."""
+    "over"} (a slot past the RAM budget) or why there is none (try_acquire's `why`). Busy counts
+    every held slot file (_slot_paths), also those past `paths` while out/gentle shrank the pool."""
     total = len(paths)
     cap = capacity(folder, total)
-    busy = [p for p in paths if _slot_busy(p)]
+    busy = [p for _, p in _slot_paths(folder, total) if _slot_busy(p)]
     waiting, wanted = _ahead(folder)
     if checked:
         avail, table = _host(free, procs)

@@ -191,6 +191,31 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
         small.release()
 
 
+def test_a_slot_past_a_shrunk_pool_still_counts():
+    """out/gentle shrinks size() while a job holds a slot past the new size: that slot is
+    still busy and still reserves its RAM, so the next job neither goes ahead past the budget
+    (#654's exception is for nothing busy) nor takes a slot the held ones already fill."""
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        kw = {"folder": folder, "procs": dict, "vm_holds": []}
+        slots = [jobpool.try_acquire(f"car{i}", ram=3 * GB, total=3, free=lambda: 100 * GB, **kw) for i in range(3)]
+        assert all(slots) and slots[2].path.name == "slot-02.lock"
+        slots[0].release()
+        slots[1].release()
+        # The pool is 2 now; slot-02's job still runs: 4 GB available - 3 GB it may still take - 3 spare.
+        why: dict = {}
+        assert jobpool.try_acquire("next", ram=3 * GB, total=2, free=lambda: 4 * GB, queue=False, why=why, **kw) is None
+        assert why["reason"] == "ram" and why["growing"] == 3 * GB
+        assert [s["slot"] for s in jobpool.status(folder, 2)["busy"]] == [2]
+        # Without the RAM check, two busy of a pool of 2: no slot either.
+        slots[0] = jobpool.try_acquire("again", total=3, **kw)
+        assert slots[0] is not None and slots[0].path.name == "slot-00.lock"
+        assert jobpool.try_acquire("next", total=2, queue=False, why=why, **kw) is None
+        assert why["reason"] == "slots" and why["busy"] == 2
+        slots[0].release()
+        slots[2].release()
+
+
 def test_acquire_says_why_it_waits():
     with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp)

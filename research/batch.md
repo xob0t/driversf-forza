@@ -565,7 +565,7 @@ Checked 2026-12-11, `port_batch build --car BMW_Z4_11 --no-store --jobs 2` with 
 pool (`DSFFORZA_POOL`) and `DSFFORZA_POOL_SPARE=15` on this PC (16.9 GB available: 1.9 GB of
 budget, under `WORKER_RAM`): the code before waited 150 s with "every slot is busy" and
 0 of 16 slots busy until stopped; with the exception, BMW_Z4_11 and AUD_R8_08 converted one
-after the other (26 and 25 s), the log saying "RAM low (17.0 GB available - 15.0 GB spare);
+after the other (26 and 25 s; 39 and 41 s in a second run), the log saying "RAM low (17.0 GB available - 15.0 GB spare);
 one job at a time, needs 3.2 GB", and the lint went ahead the same way.
 
 ### Reuse
