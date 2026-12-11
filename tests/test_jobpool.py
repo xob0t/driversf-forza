@@ -213,6 +213,33 @@ def test_acquire_says_why_it_waits():
         assert said == ["job pool: x: waiting for a slot: 1 of 1 busy (uv run dsff jobpool status)"]
 
 
+def test_a_build_says_why_its_cars_wait_once_per_kind():
+    """port_batch.run_workers' report (#654): the display gets the figures as they move, the
+    log one line per kind, and a car that starts within the budget clears it."""
+    from dsfforza.build import port_batch
+
+    logged, events = [], []
+
+    def progress(event, **data):
+        events.append(data["text"])
+
+    room = {"available": 4 * GB, "growing": 0, "vms": 0, "spare": 3 * GB, "headroom": GB}
+    said = port_batch.say_pool_wait(jobpool._why("ram", room, 3 * GB, 0, 0), {}, logged.append, progress)
+    room["available"] = 5 * GB
+    said = port_batch.say_pool_wait(jobpool._why("ram", room, 3 * GB, 0, 0), said, logged.append, progress)
+    said = port_batch.say_pool_wait(jobpool._why("over", room, 3 * GB, 0, 0), said, logged.append, progress)
+    said = port_batch.say_pool_wait({}, said, logged.append, progress)
+    port_batch.say_pool_wait({}, said, logged.append, progress)
+    assert len(logged) == 2 and logged[0].startswith("  job pool: waiting for RAM: needs 3.0 GB")
+    over = "RAM low (5.0 GB available - 3.0 GB spare); one job at a time, needs 3.0 GB"
+    assert logged[1] == f"  job pool: {over} (uv run dsff jobpool status)"
+    assert (
+        len(events) == 4
+        and events[0].startswith("waiting for RAM: needs 3.0 GB; 4.0 GB available")
+        and events[-1] is None
+    )
+
+
 def jobpool_worker_ram() -> int:
     from dsfforza.build import port_batch
 

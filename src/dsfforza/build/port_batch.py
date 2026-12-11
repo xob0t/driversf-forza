@@ -856,6 +856,22 @@ def worker_report(work: Path, media: str, code: int | None) -> dict:
 WORKER_ENV = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
 
 
+def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
+    """Why run_workers' cars wait for the job pool, or that one went past its RAM budget
+    (jobpool.try_acquire's `why`; #654: a silent wait at 0 cars looked like a hang): to the
+    install display as its figures change (a pool_wait event; text None: nothing to say), and
+    to the log when its kind changes. Returns what was said, for the next call."""
+    from dsfforza.build import jobpool
+
+    reason = why.get("reason")
+    text = jobpool.wait_text(why) if reason else None
+    if text != said.get("text"):
+        emit(progress, "pool_wait", text=text, reason=reason)
+    if reason is not None and reason != said.get("reason"):
+        log(f"  job pool: {text} (uv run dsff jobpool status)")
+    return {"text": text, "reason": reason}
+
+
 def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress=None) -> dict[str, dict]:
     """Run one worker process per job, at most `parallel` at once, Below Normal priority,
     each on a slot of the machine's job pool (src/dsfforza/build/jobpool.py: every build and
@@ -870,7 +886,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     slots: dict[str, jobpool.Slot] = {}  # each running worker's slot of the machine's job pool
     results: dict[str, dict] = {}
     flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
-    said = said_reason = None  # the pool state last reported (jobpool.wait_text) and its kind
+    said: dict = {}  # the job pool's state last reported (say_pool_wait)
     try:
         while pending or running:
             while pending and len(running) < parallel:
@@ -878,18 +894,8 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                 # WORKER_RAM for the worker process started next (attach).
                 why: dict = {}
                 slot = jobpool.try_acquire(pending[0]["media"], WORKER_RAM, child=True, why=why)
-                # Why cars wait, or that one went past the RAM budget (#654: a silent wait at 0
-                # cars looked like a hang): to the install display (a progress event, its
-                # figures as they change) and, when its kind changes, to the log. Said while
-                # nothing of this build runs; otherwise the next car simply waits for a running one.
-                reason = why.get("reason")
-                if slot is not None or not running:
-                    text = jobpool.wait_text(why) if reason else None
-                    if text != said:
-                        emit(progress, "pool_wait", text=text, reason=reason)
-                    if reason != said_reason and reason is not None:
-                        log(f"  job pool: {text} (uv run dsff jobpool status)")
-                    said, said_reason = text, reason
+                if slot is not None or not running:  # else the next car simply waits for a running one
+                    said = say_pool_wait(why, said, log, progress)
                 if slot is None:
                     break
                 job = pending.pop(0)

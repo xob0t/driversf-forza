@@ -37,7 +37,9 @@ private working set of each busy slot's job (its peak less that is what it may s
 and for each VM a series holds (RAM holds, below), VM_RAM less what that VM's processes hold
 now. So the host's available RAM stays above SPARE plus the held VMs' unmet need, whatever
 builds run in whichever worktree, as long as each job stays under its kind's peak. Every
-slot is checked, a process's first too.
+slot is checked, a process's first too, with one exception so that work always moves on a PC
+where SPARE and a job's peak never fit (an 8 GB PC, #654): while no slot is busy, nobody waits
+ahead and no RAM hold is active, the job goes ahead anyway (one at a time past the budget).
 
 Holds. tools\\wsb\\run-series.ps1 writes two kinds to holds\\:
 
@@ -664,6 +666,34 @@ def wait_text(why: dict) -> str:
     return "waiting for the job pool"
 
 
+def _verdict(folder: Path, paths: list[Path], ram: int, *, checked: bool, free, procs, vm_holds) -> tuple[list, dict]:
+    """try_acquire's decision, under pool.lock: the busy slot files, and {} (a slot), {"reason":
+    "over"} (a slot past the RAM budget) or why there is none (try_acquire's `why`)."""
+    total = len(paths)
+    cap = capacity(folder, total)
+    busy = [p for p in paths if _slot_busy(p)]
+    waiting, wanted = _ahead(folder)
+    if checked:
+        avail, table = _host(free, procs)
+        held_vms = ram_holds(folder) if vm_holds is None else vm_holds
+        room = budget(_slot_infos(folder, total), avail, table, held_vms, spare())
+        if room["headroom"] is not None and room["headroom"] - wanted < ram:
+            # Progress (#654). With no slot busy on the PC, no job of the pool's will free RAM:
+            # waiting only waits for the owner's programs. On a PC where SPARE and the job's
+            # peak never fit (an 8 GB PC: SPARE + WORKER_RAM is 6.3 GB available), it waited
+            # forever. So one job goes ahead then: the earliest waiter (none ahead), and only
+            # while no RAM hold protects a test VM (that VM's series ends; the job then waits
+            # for it, as before). The next job is checked against this one's reservation, so
+            # past the budget one job runs at a time, never one per process (the per-process
+            # exception #613 removed).
+            over = not busy and not waiting and not held_vms and cap > 0
+            return busy, _why("over" if over else "ram", room, ram, waiting, wanted)
+    if cap - len(busy) <= waiting:
+        reason = "slots" if cap <= len(busy) else "queue"
+        return busy, {"reason": reason, "busy": len(busy), "capacity": cap, "total": total, "waiting": waiting}
+    return busy, {}
+
+
 def try_acquire(
     label: str,
     ram: int = 0,
@@ -709,41 +739,14 @@ def try_acquire(
         folder.mkdir(parents=True, exist_ok=True)
         with _pool_lock(folder, lock_timeout) as locked:
             checked = bool(ram) and not _ram_off()
-            if checked and not locked:
-                if why is not None:
-                    why["reason"] = "lock"
-                if queue:
-                    _join_queue(folder, ram)
-                return None
-            cap = capacity(folder, total)
             paths = [folder / f"slot-{i:02d}.lock" for i in range(total)]
-            busy = [p for p in paths if _slot_busy(p)]
-            waiting, wanted = _ahead(folder)
-            fits, room = True, None
-            if checked:
-                avail, table = _host(free, procs)
-                held_vms = ram_holds(folder) if vm_holds is None else vm_holds
-                room = budget(_slot_infos(folder, total), avail, table, held_vms, spare())
-                fits = room["headroom"] is None or room["headroom"] - wanted >= ram
-                # Progress (#654). With no slot busy on the PC, no job of the pool's will free
-                # RAM: waiting only waits for the owner's programs. On a PC where SPARE and the
-                # job's peak never fit (an 8 GB PC: SPARE + WORKER_RAM is 6.3 GB available), it
-                # waited forever. So one job goes ahead then: the earliest waiter (none ahead),
-                # and only while no RAM hold protects a test VM (that VM's series ends; the
-                # job then waits for it, as before). The next job is checked against this one's
-                # reservation, so past the budget one job runs at a time, never one per process
-                # (the per-process exception #613 removed).
-                if not fits and not busy and not waiting and not held_vms:
-                    fits = True
-                    if why is not None:
-                        why.update(_why("over", room, ram, waiting, wanted))
-            if cap - len(busy) <= waiting or not fits:
-                if why is not None:
-                    if not fits:
-                        why.update(_why("ram", room, ram, waiting, wanted))
-                    else:
-                        why.update({"reason": "slots" if cap <= len(busy) else "queue", "busy": len(busy)})
-                        why.update({"capacity": cap, "total": total, "waiting": waiting})
+            if checked and not locked:
+                busy, verdict = [], {"reason": "lock"}
+            else:
+                busy, verdict = _verdict(folder, paths, ram, checked=checked, free=free, procs=procs, vm_holds=vm_holds)
+            if why is not None:
+                why.update(verdict)
+            if verdict.get("reason") not in (None, "over"):
                 if queue:
                     _join_queue(folder, ram)
                 return None
