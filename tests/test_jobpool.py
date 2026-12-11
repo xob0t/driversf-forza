@@ -220,7 +220,7 @@ def test_a_build_says_why_its_cars_wait_once_per_kind():
 
     logged, events = [], []
 
-    def progress(event, **data):
+    def progress(_event, **data):
         events.append(data["text"])
 
     room = {"available": 4 * GB, "growing": 0, "vms": 0, "spare": 3 * GB, "headroom": GB}
