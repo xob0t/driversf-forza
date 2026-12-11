@@ -207,8 +207,8 @@ def lower_priority() -> None:
 def emit(progress, event: str, **data) -> None:
     """Report a build event to `progress` (args.progress, set by a caller such as
     src/dsfforza/build/install.py; None from the command line). Events: plan, convert,
-    car_start, car_retry, car_done, verify, merge, lint, gui, gui_log, packages,
-    packages_failed, done."""
+    car_start, car_retry, car_done, pool_wait (why cars wait for the job pool, or None),
+    verify, merge, lint, gui, gui_log, packages, packages_failed, done."""
     if progress is not None:
         progress(event, **data)
 
@@ -870,19 +870,28 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     slots: dict[str, jobpool.Slot] = {}  # each running worker's slot of the machine's job pool
     results: dict[str, dict] = {}
     flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
-    waiting = False
+    said = said_reason = None  # the pool state last reported (jobpool.wait_text) and its kind
     try:
         while pending or running:
             while pending and len(running) < parallel:
                 # A slot of the job pool all builds and surveys share (jobpool.py), reserving
                 # WORKER_RAM for the worker process started next (attach).
-                slot = jobpool.try_acquire(pending[0]["media"], WORKER_RAM, child=True)
+                why: dict = {}
+                slot = jobpool.try_acquire(pending[0]["media"], WORKER_RAM, child=True, why=why)
+                # Why cars wait, or that one went past the RAM budget (#654: a silent wait at 0
+                # cars looked like a hang): to the install display (a progress event, its
+                # figures as they change) and, when its kind changes, to the log. Said while
+                # nothing of this build runs; otherwise the next car simply waits for a running one.
+                reason = why.get("reason")
+                if slot is not None or not running:
+                    text = jobpool.wait_text(why) if reason else None
+                    if text != said:
+                        emit(progress, "pool_wait", text=text, reason=reason)
+                    if reason != said_reason and reason is not None:
+                        log(f"  job pool: {text} (uv run dsff jobpool status)")
+                    said, said_reason = text, reason
                 if slot is None:
-                    if not running and not waiting:
-                        log("  job pool: every slot is busy; waiting (uv run dsff jobpool status)")
-                    waiting = True
                     break
-                waiting = False
                 job = pending.pop(0)
                 try:
                     proc, log_file = start_worker(job, work, flags)
