@@ -37,7 +37,9 @@ private working set of each busy slot's job (its peak less that is what it may s
 and for each VM a series holds (RAM holds, below), VM_RAM less what that VM's processes hold
 now. So the host's available RAM stays above SPARE plus the held VMs' unmet need, whatever
 builds run in whichever worktree, as long as each job stays under its kind's peak. Every
-slot is checked, a process's first too.
+slot is checked, a process's first too, with one exception so that work always moves on a PC
+where SPARE and a job's peak never fit (an 8 GB PC, #654): while no slot is busy, nobody waits
+ahead and no RAM hold is active, the job goes ahead anyway (one at a time past the budget).
 
 Holds. tools\\wsb\\run-series.ps1 writes two kinds to holds\\:
 
@@ -383,11 +385,21 @@ def spare() -> int:
         return SPARE
 
 
+def _slot_paths(folder: Path, total: int) -> list[tuple[int, Path]]:
+    """Every slot file that may be held: slot-00 to slot-(total-1), and any higher one a larger
+    pool left. A slot a process took before out/gentle shrank the pool (size()) still holds its
+    job's RAM and counts as busy until it is freed; only the first `total` are handed out."""
+    paths = {i: folder / f"slot-{i:02d}.lock" for i in range(total)}
+    for path in folder.glob("slot-*.lock"):
+        with contextlib.suppress(ValueError):
+            paths.setdefault(int(path.stem.removeprefix("slot-")), path)
+    return sorted(paths.items())
+
+
 def _slot_infos(folder: Path, total: int) -> list[dict]:
-    """The busy slots' texts (who holds them, for what job)."""
+    """The busy slots' texts (who holds them, for what job), every slot file's (_slot_paths)."""
     out = []
-    for i in range(total):
-        path = folder / f"slot-{i:02d}.lock"
+    for i, path in _slot_paths(folder, total):
         if not path.exists() or not _slot_busy(path):
             continue
         try:
@@ -630,6 +642,69 @@ def _ahead(folder: Path) -> tuple[int, int]:
     return n, ram
 
 
+# budget() terms as wait_text() words them, after the available RAM.
+TERMS = (("growing", "the running jobs may still take"), ("vms", "held for test VMs"), ("spare", "spare"))
+
+
+def _why(reason: str, room: dict, ram: int, waiting: int, wanted: int) -> dict:
+    return {**room, "reason": reason, "need": ram, "waiting": waiting, "wanted": wanted}
+
+
+def wait_text(why: dict) -> str:
+    """try_acquire's `why` in words: what a job waits for, or that it went past the budget."""
+    reason = why.get("reason")
+    if reason in ("ram", "over"):
+
+        def gb(v):
+            return f"{(v or 0) / GB:.1f} GB"
+
+        avail = why.get("available")
+        terms = [f"{gb(avail)} available" if avail is not None else "available RAM unknown"]
+        terms += [f"{gb(why[k])} {text}" for k, text in TERMS if why.get(k)]
+        if why.get("wanted"):
+            terms.append(f"{gb(why['wanted'])} for {why.get('waiting', 0)} earlier waiting")
+        budget_text = " - ".join(terms)
+        if reason == "over":
+            return f"RAM low ({budget_text}); one job at a time, needs {gb(why.get('need'))}"
+        return f"waiting for RAM: needs {gb(why.get('need'))}; {budget_text}"
+    if reason == "slots":
+        return f"waiting for a slot: {why.get('busy')} of {why.get('capacity')} busy"
+    if reason == "queue":
+        return f"waiting in line: {why.get('waiting')} earlier"
+    if reason == "lock":
+        return "waiting for pool.lock"
+    return "waiting for the job pool"
+
+
+def _verdict(folder: Path, paths: list[Path], ram: int, *, checked: bool, free, procs, vm_holds) -> tuple[list, dict]:
+    """try_acquire's decision, under pool.lock: the busy slot files, and {} (a slot), {"reason":
+    "over"} (a slot past the RAM budget) or why there is none (try_acquire's `why`). Busy counts
+    every held slot file (_slot_paths), also those past `paths` while out/gentle shrank the pool."""
+    total = len(paths)
+    cap = capacity(folder, total)
+    busy = [p for _, p in _slot_paths(folder, total) if _slot_busy(p)]
+    waiting, wanted = _ahead(folder)
+    if checked:
+        avail, table = _host(free, procs)
+        held_vms = ram_holds(folder) if vm_holds is None else vm_holds
+        room = budget(_slot_infos(folder, total), avail, table, held_vms, spare())
+        if room["headroom"] is not None and room["headroom"] - wanted < ram:
+            # Progress (#654). With no slot busy on the PC, no job of the pool's will free RAM:
+            # waiting only waits for the owner's programs. On a PC where SPARE and the job's
+            # peak never fit (an 8 GB PC: SPARE + WORKER_RAM is 6.3 GB available), it waited
+            # forever. So one job goes ahead then: the earliest waiter (none ahead), and only
+            # while no RAM hold protects a test VM (that VM's series ends; the job then waits
+            # for it, as before). The next job is checked against this one's reservation, so
+            # past the budget one job runs at a time, never one per process (the per-process
+            # exception #613 removed).
+            over = not busy and not waiting and not held_vms and cap > 0
+            return busy, _why("over" if over else "ram", room, ram, waiting, wanted)
+    if cap - len(busy) <= waiting:
+        reason = "slots" if cap <= len(busy) else "queue"
+        return busy, {"reason": reason, "busy": len(busy), "capacity": cap, "total": total, "waiting": waiting}
+    return busy, {}
+
+
 def try_acquire(
     label: str,
     ram: int = 0,
@@ -642,6 +717,7 @@ def try_acquire(
     procs=None,
     vm_holds: list[dict] | None = None,
     lock_timeout: float = 30.0,
+    why: dict | None = None,
 ) -> Slot | None:
     """A slot for a job whose measured peak is `ram` bytes, or None: the pool is at capacity
     (or holds reserve it), the free slots go to processes that have waited longer, or the
@@ -654,30 +730,34 @@ def try_acquire(
     joins the queue (unless `queue` is False: it will not ask again soon). With the pool
     off, always a slot (that holds nothing). Without pool.lock (a holder that hangs past
     `lock_timeout`) a job with a RAM check gets no slot, as the slot texts it counts may be
-    half written; one without goes on (a slot more at worst)."""
+    half written; one without goes on (a slot more at worst).
+
+    One exception to the RAM budget, so a build always makes progress (#654): with no slot
+    busy, nobody waiting ahead and no RAM hold, the job gets its slot even when the budget
+    has less than `ram`.
+
+    `why`, a dict: cleared, then told why there is no slot ("reason": "lock", "slots" (all
+    busy), "queue" (free ones go to earlier waiters) or "ram", with budget()'s terms, "need"
+    and "wanted"), or with "reason": "over" that the slot was granted past the budget.
+    wait_text() words it."""
     folder = folder if folder is not None else root()
     if folder is None:
         return Slot(None, None, label)
     total = size() if total is None else total
+    if why is not None:
+        why.clear()
     try:
         folder.mkdir(parents=True, exist_ok=True)
         with _pool_lock(folder, lock_timeout) as locked:
             checked = bool(ram) and not _ram_off()
-            if checked and not locked:
-                if queue:
-                    _join_queue(folder, ram)
-                return None
-            cap = capacity(folder, total)
             paths = [folder / f"slot-{i:02d}.lock" for i in range(total)]
-            busy = [p for p in paths if _slot_busy(p)]
-            waiting, wanted = _ahead(folder)
-            fits = True
-            if checked:
-                avail, table = _host(free, procs)
-                held_vms = ram_holds(folder) if vm_holds is None else vm_holds
-                room = budget(_slot_infos(folder, total), avail, table, held_vms, spare())
-                fits = room["headroom"] is None or room["headroom"] - wanted >= ram
-            if cap - len(busy) <= waiting or not fits:
+            if checked and not locked:
+                busy, verdict = [], {"reason": "lock"}
+            else:
+                busy, verdict = _verdict(folder, paths, ram, checked=checked, free=free, procs=procs, vm_holds=vm_holds)
+            if why is not None:
+                why.update(verdict)
+            if verdict.get("reason") not in (None, "over"):
                 if queue:
                     _join_queue(folder, ram)
                 return None
@@ -712,15 +792,19 @@ def try_acquire(
 
 
 def acquire(label: str, ram: int = 0, poll: float = POLL, log=None, **kwargs) -> Slot:
-    """A slot, waiting for one as long as it takes. `log`: told once when it has to wait."""
-    said = False
+    """A slot, waiting for one as long as it takes. `log`: told when it has to wait (and
+    again when what it waits for changes kind), and when it goes past the RAM budget."""
+    said = None
     while True:
-        slot = try_acquire(label, ram, **kwargs)
+        why: dict = {}
+        slot = try_acquire(label, ram, why=why, **kwargs)
         if slot is not None:
+            if log is not None and why.get("reason") == "over":
+                log(f"job pool: {label}: {wait_text(why)}")
             return slot
-        if log is not None and not said:
-            log(f"job pool: waiting for a slot ({label}, {ram / GB:.1f} GB; uv run dsff jobpool status)")
-            said = True
+        if log is not None and why.get("reason") != said:
+            log(f"job pool: {label}: {wait_text(why)} (uv run dsff jobpool status)")
+            said = why.get("reason")
         time.sleep(poll)
 
 

@@ -385,6 +385,8 @@ taken in its initializer before it takes work; a `render_compare diff` process o
   set of the job's process tree now), less what the VMs that series hold still need (RAM
   holds, below), less `jobpool.SPARE`, less what earlier waiters want (a waiter's ticket
   carries its RAM, so a later, smaller job can't keep taking the RAM a larger one waits for).
+  One exception, so work always moves (#654, "Small PCs" below): while no slot is busy, no
+  process waits ahead and no RAM hold is active, a job goes ahead past the budget.
 - **`--jobs`** is a per-build maximum; the pool decides how many run.
 - **Fair share.** A process that finds no free slot waits in line (`queue/<pid>.lock`,
   locked while it waits, with the time it joined); a slot that frees goes to the one that
@@ -526,6 +528,45 @@ above, `jobpool watch --every 1` logging (`out/mem/check.csv` in the worktree of
   When both ended, `jobpool vm-gate` passed for the held VM (7.7 GB needed, 18.4 GB free).
 - The headroom went below 0 once: diff processes on these 60 cars peaked at up to 2805
   MiB, past the 2400 the first 20 cars gave `DIFF_RAM`; it is 2900 now.
+
+#### Small PCs
+
+On a PC with 8 GB of RAM, the budget never had room for the first car: with nothing running,
+a conversion worker needs `SPARE` + `WORKER_RAM` = 3 + 3.2 = 6.3 GB available, which Windows
+with the player's programs doesn't leave free. A player's `dsff install` sat at
+"0/573 cars, 573 queued, 2 at a time" for 17.5 hours (#654), no car started, and nothing said
+why (the build's "every slot is busy; waiting" went to the log, and it was wrong: no slot was
+busy). Lint (`LINT_RAM`), the garage-picture renders (`RENDER_RAM`) and the door-count memo
+(`MEMO_RAM`) would have stalled the same way.
+
+- **The exception.** With no slot busy on the PC, no job of the pool's will free RAM: waiting
+  only waits on the owner's programs. So `try_acquire` grants the slot anyway when, in
+  addition, nobody waits ahead (`_ahead`: the earliest waiter goes, so a stream of small jobs
+  can't pass a large one) and no RAM hold is active (`ram_holds`: a test VM's series keeps
+  its reserve; the job waits until the series ends, as before). The job's slot reserves its
+  peak as any other, so the next job is checked against it and waits: past the budget the
+  pool runs one job at a time, never one per process (the per-process exception #613 took
+  out). `run-series.ps1`'s RAM gate is unchanged: a job granted this way before a hold is
+  written counts in the gate's "growing" until it ends.
+- **What it costs.** On such a PC the floor of "The floor and the wait" doesn't hold while that
+  one job runs: the owner's programs get less than `SPARE`. One worker at a time is the least
+  a build can do; the alternative was no build.
+- **What it says.** `try_acquire(why=...)` tells its caller why there is no slot (all busy,
+  the queue, the RAM budget with its terms) or that it went past the budget; `jobpool.wait_text`
+  words it. `port_batch.run_workers` logs it when its kind changes and sends it to the install
+  display (`pool_wait` event: a yellow line under "N queued, M at a time", and one line in the
+  plain display); `jobpool.acquire` logs it too (lint, `tools/web-builder/pool_run.py`).
+- **`SPARE` stays 3 GB.** It is a policy value measured on this PC ("The floor and the
+  wait"), not a fraction of the RAM; on an 8 GB PC it is most of what is ever free. A smaller
+  value there would let more than one job run, but no measurement says how much an 8 GB PC's
+  owner needs, so it isn't scaled by a guessed curve: a player can set `DSFFORZA_POOL_SPARE`.
+
+Checked 2026-12-11, `port_batch build --car BMW_Z4_11 --no-store --jobs 2` with a private
+pool (`DSFFORZA_POOL`) and `DSFFORZA_POOL_SPARE=15` on this PC (16.9 GB available: 1.9 GB of
+budget, under `WORKER_RAM`): the code before waited 150 s with "every slot is busy" and
+0 of 16 slots busy until stopped; with the exception, BMW_Z4_11 and AUD_R8_08 converted one
+after the other (26 and 25 s; 39 and 41 s in a second run), the log saying "RAM low (17.0 GB available - 15.0 GB spare);
+one job at a time, needs 3.2 GB", and the lint went ahead the same way.
 
 ### Reuse
 

@@ -77,6 +77,8 @@ class Tracker:
     packages_total: int = 0
     gui_done: int = 0
     gui_last: str = ""
+    pool_wait: str | None = None  # why cars wait for the job pool (port_batch pool_wait), None: they don't
+    pool_reason: str | None = None  # its kind (jobpool.try_acquire's why["reason"])
 
     @property
     def stage(self) -> str:
@@ -126,6 +128,7 @@ class Tracker:
 
     def _on_convert(self, now, data) -> list[tuple[str, str]]:
         self.phase = "convert"
+        self.pool_wait = self.pool_reason = None
         self.todo = len(data.get("todo", []))
         self.reused = len(data.get("reused", []))
         self.jobs = data.get("jobs", self.jobs)
@@ -139,6 +142,10 @@ class Tracker:
     def _on_car_start(self, now, data) -> list[tuple[str, str]]:
         note = "verify" if data.get("verify") else (data.get("fallback") or "")
         self.running[data["media"]] = {"started": now, "note": note, "verify": bool(data.get("verify"))}
+        return []
+
+    def _on_pool_wait(self, _now, data) -> list[tuple[str, str]]:
+        self.pool_wait, self.pool_reason = data.get("text"), data.get("reason")
         return []
 
     def _on_car_retry(self, _now, data) -> list[tuple[str, str]]:
@@ -161,6 +168,7 @@ class Tracker:
 
     def _on_verify(self, _now, data) -> list[tuple[str, str]]:
         self.phase = "verify"
+        self.pool_wait = self.pool_reason = None
         self.verify = set(data.get("cars", []))
         return []
 
@@ -397,6 +405,7 @@ class PlainReporter(Reporter):
         super().__init__()
         self.stream = stream
         self.shown: dict[str, tuple[str, str]] = {}
+        self.pool_said: str | None = None
 
     def line(self, text: str) -> None:
         """Write one line to the terminal, ASCII only."""
@@ -427,6 +436,10 @@ class PlainReporter(Reporter):
             self.line(f"  {t.total} cars: {t.reused} reused, {t.todo} to convert, {t.jobs} at a time ({mode})")
         elif event == "car_start" and not data.get("verify"):
             self.line(f"  start {data['media']}")
+        elif event == "pool_wait" and t.pool_reason != self.pool_said:
+            self.pool_said = t.pool_reason  # once per kind: its figures change every second
+            if t.pool_wait:
+                self.line(f"  job pool: {t.pool_wait}")
         elif event == "car_done" and data["media"] not in t.verify:
             report = data.get("report") or {}
             state = "ok" if report.get("ok") else "failed"
@@ -519,6 +532,7 @@ class LiveReporter(Reporter):
         from rich.console import Group
         from rich.progress_bar import ProgressBar
         from rich.table import Table
+        from rich.text import Text
 
         if self.term_fd is not None:  # follow the window's size (fd 1 is the log file now)
             with contextlib.suppress(OSError, ValueError):
@@ -567,6 +581,8 @@ class LiveReporter(Reporter):
             more = f"{len(running) - room} more running, " if len(running) > room else ""
             if queued > 0 or more:
                 workers.add_row("", f"[dim]{more}{max(0, queued)} queued, {t.jobs} at a time[/]", "", "")
+            if t.pool_wait:  # why they wait (#654), or that RAM runs short
+                workers.add_row("", Text(t.pool_wait, style="yellow", overflow="ellipsis", no_wrap=True), "", "")
             parts.append(workers)
         return Group(*parts)
 

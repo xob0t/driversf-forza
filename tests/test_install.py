@@ -520,6 +520,30 @@ def test_plain_display_is_ascii_and_moves_build_to_pack():
     assert "done  A ok" in text and "out/gentle" in text and "merging 1 cars" in text
 
 
+def test_display_says_why_cars_wait_for_the_job_pool():
+    """#654: cars waiting on the job pool's RAM budget are named as such, not only "queued"."""
+    from rich.console import Console
+
+    stream = io.StringIO()
+    r = install_display.PlainReporter(stream)
+    r.event("plan", cars=["A", "B"], skipped=[])
+    r.event("convert", todo=["A", "B"], reused=[], rebuilt={}, jobs=2)
+    wait = "waiting for RAM: needs 3.2 GB; 4.0 GB available - 3.0 GB spare"
+    r.event("pool_wait", text=wait, reason="ram")
+    r.event("pool_wait", text=wait.replace("4.0", "4.1"), reason="ram")  # the figures move: said once
+    assert stream.getvalue().count("job pool: waiting for RAM") == 1 and r.tracker.pool_wait.startswith("waiting")
+    live = install_display.LiveReporter(Console(file=io.StringIO(), width=120, height=30, force_terminal=False))
+    live.stage("build", "running")
+    for event, data in (("plan", {"cars": ["A", "B"]}), ("convert", {"todo": ["A", "B"], "jobs": 2})):
+        live.event(event, **data)
+    live.event("pool_wait", text=wait, reason="ram")
+    out = Console(file=io.StringIO(), width=120, height=30)
+    out.print(live.render())
+    assert "2 queued, 2 at a time" in out.file.getvalue() and wait in out.file.getvalue()
+    live.event("pool_wait", text=None, reason=None)  # a car started within the budget
+    assert live.tracker.pool_wait is None
+
+
 def test_summary_lines_name_failures_logs_and_uninstall():
     s = install.Summary(
         elapsed=3725,

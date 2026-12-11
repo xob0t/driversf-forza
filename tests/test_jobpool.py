@@ -120,19 +120,155 @@ def _ram_check():
 
 
 def test_every_slot_waits_for_ram_the_first_of_a_process_too():
-    with _ram_check(), tempfile.TemporaryDirectory() as tmp:
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         kw = {"folder": Path(tmp), "total": 4, "vm_holds": [], "procs": dict}
-        assert jobpool.held() == 0  # this process holds none: no exception for it (#613)
-        # 4 GB available less 3 GB spare: 1 GB for jobs.
-        assert jobpool.try_acquire("a", ram=2 * GB, free=lambda: 4 * GB, queue=False, **kw) is None
-        first = jobpool.try_acquire("a", ram=2 * GB, free=lambda: 6 * GB, **kw)
-        assert first is not None
-        # The first job reserves its 2 GB before it uses any: 6 - 2 - 3 = 1 GB left.
-        assert jobpool.try_acquire("b", ram=2 * GB, free=lambda: 6 * GB, queue=False, **kw) is None
-        second = jobpool.try_acquire("b", ram=1 * GB, free=lambda: 6 * GB, **kw)
-        assert second is not None
+        other = _child(Path(tmp), 4, 1)  # another process's job runs (it reserves nothing)
+        try:
+            assert jobpool.held() == 0  # this process holds none: no exception for it (#613)
+            # 4 GB available less 3 GB spare: 1 GB for jobs.
+            assert jobpool.try_acquire("a", ram=2 * GB, free=lambda: 4 * GB, queue=False, **kw) is None
+            first = jobpool.try_acquire("a", ram=2 * GB, free=lambda: 6 * GB, **kw)
+            assert first is not None
+            # The first job reserves its 2 GB before it uses any: 6 - 2 - 3 = 1 GB left.
+            assert jobpool.try_acquire("b", ram=2 * GB, free=lambda: 6 * GB, queue=False, **kw) is None
+            second = jobpool.try_acquire("b", ram=1 * GB, free=lambda: 6 * GB, **kw)
+            assert second is not None
+            first.release()
+            second.release()
+        finally:
+            other.kill()
+            other.wait()
+
+
+def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
+    """#654: on an 8 GB PC SPARE and a conversion worker's peak never fit in the available
+    RAM. With no slot busy nothing of the pool's will free any, so one job goes ahead; the
+    next waits for it, and a RAM hold or an earlier waiter keeps the budget as it was."""
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        kw = {"folder": folder, "total": 4, "procs": dict, "queue": False, "free": lambda: 4 * GB}
+        # 4 GB available, 3 spare: 1 GB for a 3.2 GB worker. Nothing busy: granted, and said so.
+        why: dict = {}
+        first = jobpool.try_acquire("car1", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw)
+        assert first is not None and why["reason"] == "over" and why["need"] == jobpool_worker_ram()
+        assert "one job at a time" in jobpool.wait_text(why)
+        # A slot busy: the next one waits, for the RAM.
+        assert jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw) is None
+        assert why["reason"] == "ram" and jobpool.wait_text(why).startswith("waiting for RAM: needs 3.2 GB")
         first.release()
-        second.release()
+        # A held test VM: no exception, the job waits for its series to end.
+        hold = [{"vmx": "a", "vm_pid": 99}]
+        assert jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=hold, why=why, **kw) is None
+        assert why["reason"] == "ram" and why["vms"] == jobpool.VM_RAM
+        held = _hold(folder, cpus=0, vmx="C:/VMs/a/a.vmx")  # the same, read from holds\ (the default)
+        assert (
+            jobpool.try_acquire(
+                "car2", ram=jobpool_worker_ram(), procs=dict, folder=folder, total=4, queue=False, free=lambda: 4 * GB
+            )
+            is None
+        )
+        held.unlink()
+        # An earlier waiter: the exception is its, not this later job's.
+        (folder / "queue").mkdir(exist_ok=True)
+        waiter = subprocess.Popen([sys.executable, "-c", TICKET, str(folder)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert waiter.stdout.readline().strip() == "queued"
+            assert jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw) is None
+            assert why["reason"] == "ram" and why["waiting"] == 1
+        finally:
+            waiter.kill()
+            waiter.wait()
+        # It is gone (Windows drops its lock soon after): this one goes ahead again.
+        again, deadline = None, time.monotonic() + 30
+        while again is None and time.monotonic() < deadline:
+            again = jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw)
+            time.sleep(0.05 if again is None else 0)
+        assert again is not None and why["reason"] == "over"
+        again.release()
+        # A job that fits isn't "over".
+        small = jobpool.try_acquire("small", ram=GB // 2, vm_holds=[], why=why, **kw)
+        assert small is not None and not why
+        small.release()
+
+
+def test_a_slot_past_a_shrunk_pool_still_counts():
+    """out/gentle shrinks size() while a job holds a slot past the new size: that slot is
+    still busy and still reserves its RAM, so the next job neither goes ahead past the budget
+    (#654's exception is for nothing busy) nor takes a slot the held ones already fill."""
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        kw = {"folder": folder, "procs": dict, "vm_holds": []}
+        slots = [jobpool.try_acquire(f"car{i}", ram=3 * GB, total=3, free=lambda: 100 * GB, **kw) for i in range(3)]
+        assert all(slots) and slots[2].path.name == "slot-02.lock"
+        slots[0].release()
+        slots[1].release()
+        # The pool is 2 now; slot-02's job still runs: 4 GB available - 3 GB it may still take - 3 spare.
+        why: dict = {}
+        assert jobpool.try_acquire("next", ram=3 * GB, total=2, free=lambda: 4 * GB, queue=False, why=why, **kw) is None
+        assert why["reason"] == "ram" and why["growing"] == 3 * GB
+        assert [s["slot"] for s in jobpool.status(folder, 2)["busy"]] == [2]
+        # Without the RAM check, two busy of a pool of 2: no slot either.
+        slots[0] = jobpool.try_acquire("again", total=3, **kw)
+        assert slots[0] is not None and slots[0].path.name == "slot-00.lock"
+        assert jobpool.try_acquire("next", total=2, queue=False, why=why, **kw) is None
+        assert why["reason"] == "slots" and why["busy"] == 2
+        slots[0].release()
+        slots[2].release()
+
+
+def test_acquire_says_why_it_waits():
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        other = _child(folder, 1, 1)  # the pool's one slot is another process's
+        said: list[str] = []
+        try:
+            assert jobpool.try_acquire("x", folder=folder, total=1, queue=False, why=(why := {})) is None
+            assert why["reason"] == "slots" and jobpool.wait_text(why) == "waiting for a slot: 1 of 1 busy"
+            # acquire() logs it once, then gets the slot when the other process ends.
+            import threading
+
+            threading.Timer(1.0, other.kill).start()
+            slot = jobpool.acquire("x", folder=folder, total=1, log=said.append, poll=0.1)
+            assert slot is not None
+            slot.release()
+        finally:
+            other.kill()
+            other.wait()
+            jobpool.leave_queue()
+        assert said == ["job pool: x: waiting for a slot: 1 of 1 busy (uv run dsff jobpool status)"]
+
+
+def test_a_build_says_why_its_cars_wait_once_per_kind():
+    """port_batch.run_workers' report (#654): the display gets the figures as they move, the
+    log one line per kind, and a car that starts within the budget clears it."""
+    from dsfforza.build import port_batch
+
+    logged, events = [], []
+
+    def progress(_event, **data):
+        events.append(data["text"])
+
+    room = {"available": 4 * GB, "growing": 0, "vms": 0, "spare": 3 * GB, "headroom": GB}
+    said = port_batch.say_pool_wait(jobpool._why("ram", room, 3 * GB, 0, 0), {}, logged.append, progress)
+    room["available"] = 5 * GB
+    said = port_batch.say_pool_wait(jobpool._why("ram", room, 3 * GB, 0, 0), said, logged.append, progress)
+    said = port_batch.say_pool_wait(jobpool._why("over", room, 3 * GB, 0, 0), said, logged.append, progress)
+    said = port_batch.say_pool_wait({}, said, logged.append, progress)
+    port_batch.say_pool_wait({}, said, logged.append, progress)
+    assert len(logged) == 2 and logged[0].startswith("  job pool: waiting for RAM: needs 3.0 GB")
+    over = "RAM low (5.0 GB available - 3.0 GB spare); one job at a time, needs 3.0 GB"
+    assert logged[1] == f"  job pool: {over} (uv run dsff jobpool status)"
+    assert (
+        len(events) == 4
+        and events[0].startswith("waiting for RAM: needs 3.0 GB; 4.0 GB available")
+        and events[-1] is None
+    )
+
+
+def jobpool_worker_ram() -> int:
+    from dsfforza.build import port_batch
+
+    return port_batch.WORKER_RAM
 
 
 def test_a_slot_counts_what_its_job_holds_once():
