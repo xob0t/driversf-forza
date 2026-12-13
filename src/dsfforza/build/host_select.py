@@ -899,7 +899,7 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
         from dsfforza.convert import forza2dsf
 
         car = forza2dsf.load_car(Path(folder), media)
-        dims = forza2dsf.car_dims(car)
+        dims = forza2dsf.car_dims(car, fit_arches=False)
     except (OSError, ValueError):
         return None
     sign = 0.0

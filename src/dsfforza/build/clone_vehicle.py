@@ -180,16 +180,22 @@ def remap_upvh_parts(data: bytes, mapping: dict[bytes, bytes]) -> bytes:
 
 def _check_no_old_parts(stream, vehcs: list[Entry], old: set[bytes]) -> None:
     """After renewal no leaf may still hold an old part UID, in either half order."""
-    swapped = {u[4:] + u[:4] for u in old}
+    targets = tuple(old | {u[4:] + u[:4] for u in old})
+    if not targets:
+        return
     for vehc in vehcs:
         for _, entry in walk(vehc.children):
             if entry.children is not None:
                 continue
             data = read_leaf(stream, entry)
-            for i in range(0, len(data) - 7, 4):
-                word = data[i : i + 8]
-                if word in old or word in swapped:
-                    raise ValueError(f"{entry.tag}+{i:#x} still holds the host's part UID {word.hex()}")
+            if len(data) < 8:
+                continue
+            for word in targets:
+                pos = data.find(word)
+                while pos != -1:
+                    if (pos & 3) == 0:
+                        raise ValueError(f"{entry.tag}+{pos:#x} still holds the host's part UID {word.hex()}")
+                    pos = data.find(word, pos + 1)
 
 
 def sslp_records(stream, entries: list[Entry]) -> list[tuple[int, int, int]]:

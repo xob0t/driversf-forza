@@ -878,23 +878,29 @@ def rest_offsets(params: dict[int, float], front_z: float, rear_z: float) -> dic
     return out
 
 
-def near_points(body: np.ndarray, hub: np.ndarray, reach: float, step: float = SAMPLE_STEP) -> np.ndarray:
+def near_points(
+    body: np.ndarray, hub: np.ndarray, reach: float, step: float = SAMPLE_STEP, *, bounds=None
+) -> np.ndarray:
     """Points on the body triangles within ``reach`` of the hub (box test), sampled about
     every ``step`` metres."""
     lo, hi = hub - reach, hub + reach
-    tmin, tmax = body.min(axis=1), body.max(axis=1)
+    tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
     sel = body[np.all((tmax >= lo) & (tmin <= hi), axis=1)]
     if not len(sel):
         return np.zeros((0, 3))
     edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
+    ns = np.clip(np.ceil(edges / step).astype(int), 1, 80)
     out = []
-    for n in np.unique(np.clip(np.ceil(edges / step).astype(int), 1, 80)):
-        tri = sel[np.ceil(edges / step).clip(1, 80).astype(int) == n]
+    for n in np.unique(ns):
+        tri = sel[ns == n]
         i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
         keep = i + j <= n
         a, b = i[keep] / n, j[keep] / n
         w = np.stack((1 - a - b, a, b), axis=1)  # (S, 3)
-        out.append(np.einsum("sk,tkc->tsc", w, tri).reshape(-1, 3))
+        # Single BLAS dgemm: same weighted sums as einsum("sk,tkc->tsc", w, tri)
+        b_mat = np.ascontiguousarray(tri.transpose(1, 0, 2).reshape(3, -1))
+        pts_n = (w @ b_mat).reshape(len(w), len(tri), 3).transpose(1, 0, 2).reshape(-1, 3)
+        out.append(pts_n)
     pts = np.concatenate(out)
     return pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
 
@@ -913,16 +919,103 @@ def side_depth(pts: np.ndarray, centre: np.ndarray, outboard: float, extent: flo
     of that face (the wheel-well liner, suspension). Returns (depth grid, its origin)."""
     n = int(math.ceil(2 * extent / ARCH_CELL))
     origin = np.array([centre[2] - extent, centre[1] - extent])
+    inv_cell = 1.0 / ARCH_CELL
+    f = pts[:, 2]
+    u = pts[:, 1]
     x = pts[:, 0] * outboard
-    hidden = (np.hypot(pts[:, 2] - centre[2], pts[:, 1] - centre[1]) < radius) & (x < face)
-    ij = np.floor((np.c_[pts[:, 2], pts[:, 1]] - origin) / ARCH_CELL).astype(int)
-    ok = (ij >= 0).all(1) & (ij < n).all(1) & ~hidden
-    depth = np.full((n, n), -np.inf)
-    np.maximum.at(depth, (ij[ok, 0], ij[ok, 1]), x[ok])
+    fi = np.floor((f - origin[0]) * inv_cell).astype(np.int64)
+    ui = np.floor((u - origin[1]) * inv_cell).astype(np.int64)
+    ok = (fi >= 0) & (fi < n) & (ui >= 0) & (ui < n)
+    r2 = radius * radius
+    df = f - centre[2]
+    du = u - centre[1]
+    ok &= ~((df * df + du * du < r2) & (x < face))
+    depth_flat = np.full(n * n, -np.inf)
+    if ok.any():
+        np.maximum.at(depth_flat, fi[ok] * n + ui[ok], x[ok])
+    depth = depth_flat.reshape(n, n)
     gf, gu = np.meshgrid(
         origin[0] + (np.arange(n) + 0.5) * ARCH_CELL, origin[1] + (np.arange(n) + 0.5) * ARCH_CELL, indexing="ij"
     )
-    tyre = np.hypot(gf - centre[2], gu - centre[1]) < radius
+    tyre = (gf - centre[2]) ** 2 + (gu - centre[1]) ** 2 < r2
+    depth[tyre] = np.maximum(depth[tyre], face)
+    depth[np.isinf(depth)] = np.nan
+    return depth, origin
+
+
+def _side_depth_from_tris(
+    body: np.ndarray,
+    centre: np.ndarray,
+    outboard: float,
+    extent: float,
+    radius: float,
+    face: float,
+    *,
+    bounds=None,
+):
+    """Exact equivalent of near_points + side_depth, streaming each triangle-subdivision
+    group straight into the depth grid without materialising the full point cloud."""
+    lo, hi = centre - extent, centre + extent
+    tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
+    sel = body[
+        (tmax[:, 0] >= lo[0])
+        & (tmin[:, 0] <= hi[0])
+        & (tmax[:, 1] >= lo[1])
+        & (tmin[:, 1] <= hi[1])
+        & (tmax[:, 2] >= lo[2])
+        & (tmin[:, 2] <= hi[2])
+    ]
+    if not len(sel):
+        return None
+    step = ARCH_CELL / 2
+    edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
+    ns = np.clip(np.ceil(edges / step).astype(int), 1, 80)
+    n_grid = int(math.ceil(2 * extent / ARCH_CELL))
+    origin = np.array([centre[2] - extent, centre[1] - extent])
+    inv_cell = 1.0 / ARCH_CELL
+    r2 = radius * radius
+    depth_flat = np.full(n_grid * n_grid, -np.inf)
+    total_pts = 0
+    cz, cy = float(centre[2]), float(centre[1])
+    oz, oy = float(origin[0]), float(origin[1])
+    lo0, lo1, lo2 = float(lo[0]), float(lo[1]), float(lo[2])
+    hi0, hi1, hi2 = float(hi[0]), float(hi[1]), float(hi[2])
+    for n in np.unique(ns):
+        tri = sel[ns == n]
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = i + j <= n
+        a, b = i[keep] / n, j[keep] / n
+        w = np.stack((1 - a - b, a, b), axis=1)  # (S, 3)
+        # Process in chunks to keep working set in L2/L3 cache and peak RAM tiny.
+        chunk_t = max(1, 200_000 // max(1, len(w)))
+        for start in range(0, len(tri), chunk_t):
+            tc = tri[start : start + chunk_t]
+            px = (w @ tc[:, :, 0].T).ravel()
+            py = (w @ tc[:, :, 1].T).ravel()
+            pz = (w @ tc[:, :, 2].T).ravel()
+            in_box = (px >= lo0) & (px <= hi0) & (py >= lo1) & (py <= hi1) & (pz >= lo2) & (pz <= hi2)
+            cnt = int(in_box.sum())
+            if not cnt:
+                continue
+            total_pts += cnt
+            px, py, pz = px[in_box], py[in_box], pz[in_box]
+            x = px * outboard
+            fi = np.floor((pz - oz) * inv_cell).astype(np.int64)
+            ui = np.floor((py - oy) * inv_cell).astype(np.int64)
+            df = pz - cz
+            du = py - cy
+            ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid) & ~((df * df + du * du < r2) & (x < face))
+            if ok.any():
+                np.maximum.at(depth_flat, fi[ok] * n_grid + ui[ok], x[ok])
+    if total_pts < 20:
+        return None
+    depth = depth_flat.reshape(n_grid, n_grid)
+    gf, gu = np.meshgrid(
+        origin[0] + (np.arange(n_grid) + 0.5) * ARCH_CELL,
+        origin[1] + (np.arange(n_grid) + 0.5) * ARCH_CELL,
+        indexing="ij",
+    )
+    tyre = (gf - cz) ** 2 + (gu - cy) ** 2 < r2
     depth[tyre] = np.maximum(depth[tyre], face)
     depth[np.isinf(depth)] = np.nan
     return depth, origin
@@ -1028,22 +1121,34 @@ def fit_arch(depth, origin, centre2, radius: float):
     return c, rad, float(np.sqrt((res**2).mean())), edge
 
 
-def measure_wheel(body: np.ndarray, centre: np.ndarray, radius: float, width: float, outboard: float):
+def measure_wheel(
+    body: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+    width: float,
+    outboard: float,
+    *,
+    full: bool = True,
+    bounds=None,
+):
     """(fore_aft, arch_up, arch_radius, top_gap, lateral, rms, edge points) in metres for a tyre
     whose centre is ``centre`` (car frame: +x left, +y up, +z forward); outboard: +1 for a wheel
-    on the +x side, -1 on the -x side."""
+    on the +x side, -1 on the -x side. With ``full=False``, only ``top_gap`` and ``lateral``
+    are computed (what ``arch_fit`` reads)."""
     extent = ARCH_REACH * radius + 0.05
-    pts = near_points(body, centre, extent, ARCH_CELL / 2)
-    if len(pts) < 20:
+    got = _side_depth_from_tris(body, centre, outboard, extent, radius, abs(centre[0]) + width / 2, bounds=bounds)
+    if got is None:
         return None
-    depth, origin = side_depth(pts, centre, outboard, extent, radius, abs(centre[0]) + width / 2)
+    depth, origin = got
     c0 = np.array([centre[2], centre[1]])
     top = arch_edge(depth, origin, c0, radius, [0.0])
     top_gap = float(top[0, 1] - c0[1] - radius) if len(top) else None
-    sides = arch_sides(depth, origin, c0, radius, radius * np.arange(*ARCH_SIDE_HEIGHTS))
-    fore_aft = float(np.median((sides[:, 1] + sides[:, 2]) / 2) - c0[0]) if len(sides) else None
     fan = arch_edge(depth, origin, c0, radius, np.arange(-ARCH_LIP_DEG, ARCH_LIP_DEG + 1e-9, ARCH_BIN_DEG))
     lateral = abs(centre[0]) + width / 2 - float(fan[:, 2].max()) if len(fan) else None
+    if not full:
+        return None, None, None, top_gap, lateral, None, 0
+    sides = arch_sides(depth, origin, c0, radius, radius * np.arange(*ARCH_SIDE_HEIGHTS))
+    fore_aft = float(np.median((sides[:, 1] + sides[:, 2]) / 2) - c0[0]) if len(sides) else None
     fit = fit_arch(depth, origin, c0, radius)
     if fit is None:
         return fore_aft, None, None, top_gap, lateral, None, 0

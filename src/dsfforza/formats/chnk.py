@@ -50,7 +50,7 @@ ENTRY_LIMIT = 1100
 SIZE_LIMIT = 0xFFFFFFFF
 
 
-@dataclass
+@dataclass(slots=True)
 class Entry:
     tag: str
     offset: int  # absolute file offset of the payload in the source file
@@ -68,8 +68,27 @@ class Entry:
     def is_chunk(self) -> bool:
         return self.children is not None
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> Entry:
+        children = [c.__deepcopy__(memo) for c in self.children] if self.children is not None else None
+        pl = bytearray(self.payload) if isinstance(self.payload, bytearray) else self.payload
+        out = Entry(
+            self.tag,
+            self.offset,
+            self.size,
+            self.version,
+            self.align_log2,
+            self.name,
+            children,
+            self.name_raw,
+            self.reserved,
+            self.chunk_version,
+            pl,
+        )
+        memo[id(self)] = out
+        return out
 
-@dataclass
+
+@dataclass(slots=True)
 class Chunk:
     offset: int
     total_size: int
@@ -91,7 +110,11 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
 
         return _read_chunk(read_at, base, depth)
     try:
-        return _read_chunk(lambda pos, n: view[pos : pos + n], base, depth)
+        mv = memoryview(view)
+        try:
+            return _read_chunk_mv(mv, base, depth)
+        finally:
+            mv.release()
     finally:
         view.close()
 
@@ -166,6 +189,59 @@ def _mapped(stream):
         return None
 
 
+_TAG_CACHE: dict[bytes, str] = {}
+_HEADER_UNPACK_FROM = HEADER.unpack_from
+_HEADER_SIZE = HEADER.size
+_ENTRY_ITER_UNPACK = ENTRY.iter_unpack
+_ENTRY_SIZE = ENTRY.size
+
+
+def _decode_tag(raw: bytes) -> str:
+    tag = _TAG_CACHE.get(raw)
+    if tag is None:
+        tag = raw.decode("latin-1")
+        _TAG_CACHE[raw] = tag
+    return tag
+
+
+def _read_chunk_mv(mv: memoryview, base: int, depth: int | None) -> Chunk:
+    magic, total_size, count, version = _HEADER_UNPACK_FROM(mv, base)
+    if magic != MAGIC:
+        raise ValueError(f"no CHNK at {base:#x}: {magic!r}")
+    table_start = base + _HEADER_SIZE
+    table_end = table_start + count * _ENTRY_SIZE
+    if table_end > len(mv):
+        raise struct.error(f"unpack requires a buffer of {_ENTRY_SIZE} bytes")
+    entries: list[Entry] = []
+    append = entries.append
+    tag_get = _TAG_CACHE.get
+    for tag_b, offset, ver, name_len, align, reserved, size in _ENTRY_ITER_UNPACK(mv[table_start:table_end]):
+        start = base + offset
+        if name_len:
+            name_raw = bytes(mv[start + size : start + size + name_len])
+            name: str | None = name_raw.split(b"\0", 1)[0].decode("latin-1")
+        else:
+            name_raw = b""
+            name = None
+        tag = tag_get(tag_b)
+        if tag is None:
+            tag = tag_b.decode("latin-1")
+            _TAG_CACHE[tag_b] = tag
+        append(Entry(tag, start, size, ver, align, name, name_raw=name_raw, reserved=reserved))
+    if depth != 0:
+        next_depth = None if depth is None else depth - 1
+        mv_len = len(mv)
+        for entry in entries:
+            if entry.size < _HEADER_SIZE:
+                continue
+            pos = entry.offset
+            if pos + 4 <= mv_len and mv[pos] == 67 and mv[pos : pos + 4] == MAGIC:
+                nested = _read_chunk_mv(mv, pos, next_depth)
+                entry.children = nested.entries
+                entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
+    return Chunk(base, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
+
+
 def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
     magic, total_size, count, version = HEADER.unpack(read_at(base, HEADER.size))
     if magic != MAGIC:
@@ -181,9 +257,7 @@ def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
         if name_len:
             name_raw = read_at(start + size, name_len)
         name = name_raw.split(b"\0", 1)[0].decode("latin-1") if name_len else None
-        entries.append(
-            Entry(tag.decode("latin-1"), start, size, ver, align, name, name_raw=name_raw, reserved=reserved)
-        )
+        entries.append(Entry(_decode_tag(tag), start, size, ver, align, name, name_raw=name_raw, reserved=reserved))
     for entry in entries:
         if depth == 0 or entry.size < HEADER.size:
             continue

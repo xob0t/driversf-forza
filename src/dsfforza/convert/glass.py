@@ -316,6 +316,68 @@ def _distance(q, p) -> float:
     return best
 
 
+def _bin_pane_tris(tris, s0: float, t0: float, touch, cells) -> None:
+    inv_cell = 1.0 / CELL
+    for k, (q, _, _) in enumerate(tris):
+        (ax, ay), (bx, by), (cx, cy) = q
+        min_x = ax if ax <= bx and ax <= cx else (bx if bx <= cx else cx)
+        max_x = ax if ax >= bx and ax >= cx else (bx if bx >= cx else cx)
+        min_y = ay if ay <= by and ay <= cy else (by if by <= cy else cy)
+        max_y = ay if ay >= by and ay >= cy else (by if by >= cy else cy)
+        i0, i1 = int((min_x - s0) * inv_cell), int((max_x - s0) * inv_cell)
+        j0, j1 = int((min_y - t0) * inv_cell), int((max_y - t0) * inv_cell)
+        d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        valid_d = abs(d_bary) >= 1e-12
+        if valid_d:
+            inv_d = 1.0 / d_bary
+            by_cy, cx_bx = by - cy, cx - bx
+            cy_ay, ax_cx = cy - ay, ax - cx
+        for i in range(i0, i1 + 1):
+            px_c = s0 + (i + 0.5) * CELL - cx
+            if valid_d:
+                u_x = by_cy * px_c
+                v_x = cy_ay * px_c
+            for j in range(j0, j1 + 1):
+                key = (i, j)
+                touch[key].append(k)
+                if valid_d:
+                    py_c = t0 + (j + 0.5) * CELL - cy
+                    u = (u_x + cx_bx * py_c) * inv_d
+                    if u >= -1e-6:
+                        v = (v_x + ax_cx * py_c) * inv_d
+                        if v >= -1e-6 and (1.0 - u - v) >= -1e-6:
+                            cells[key].append(k)
+
+
+def _pane_filled_cells(cells) -> set[tuple[int, int]]:
+    """Fill interior holes of a pane's occupied cells by flood-filling outside from (0, 0)."""
+    ni = max(i for i, _ in cells) + 3
+    nj = max(j for _, j in cells) + 3
+    gw, gh = ni + 2, nj + 2
+    occ = bytearray(gw * gh)
+    for ci, cj in cells:
+        if -1 <= ci <= ni and -1 <= cj <= nj:
+            occ[(ci + 1) * gh + (cj + 1)] = 1
+    out_grid = bytearray(gw * gh)
+    start_idx = gh + 1  # (0, 0)
+    if not occ[start_idx]:
+        out_grid[start_idx] = 1
+        todo = [start_idx]
+        while todo:
+            idx = todo.pop()
+            ii, jj = divmod(idx, gh)
+            for nb in (
+                idx + gh if ii + 1 < gw else -1,
+                idx - gh if ii > 0 else -1,
+                idx + 1 if jj + 1 < gh else -1,
+                idx - 1 if jj > 0 else -1,
+            ):
+                if nb >= 0 and not out_grid[nb] and not occ[nb]:
+                    out_grid[nb] = 1
+                    todo.append(nb)
+    return {(i, j) for i in range(ni + 1) for j in range(nj + 1) if not out_grid[(i + 1) * gh + 1 + j]}
+
+
 class _Pane:
     """One window in its own plane (s, t metres along the frame axes): an
     occupancy grid, its rim, and points lifted back onto the glass."""
@@ -337,15 +399,7 @@ class _Pane:
             return
         self.s0 = min(x for q, _, _ in self.tris for x, _ in q) - 2 * CELL
         self.t0 = min(y for q, _, _ in self.tris for _, y in q) - 2 * CELL
-        for k, (q, _, _) in enumerate(self.tris):
-            i0, i1 = self._i(min(x for x, _ in q)), self._i(max(x for x, _ in q))
-            j0, j1 = self._j(min(y for _, y in q)), self._j(max(y for _, y in q))
-            for i in range(i0, i1 + 1):
-                for j in range(j0, j1 + 1):
-                    self.touch[(i, j)].append(k)
-                    w = _bary(q, self._centre(i, j))
-                    if w and min(w) >= -1e-6:
-                        self.cells[(i, j)].append(k)
+        _bin_pane_tris(self.tris, self.s0, self.t0, self.touch, self.cells)
         self.span = (max(i for i, _ in self.touch), max(j for _, j in self.touch))
         if not self.cells:
             # Every triangle too small to cover a cell centre (a sliver of lamp
@@ -356,29 +410,29 @@ class _Pane:
         # Outside = empty cells reachable from the grid's border; gaps inside the
         # pane (cracks between Forza triangles, cut-outs) count as glass, so
         # neither rim shards nor crack stops appear in the middle of a window.
-        ni = max(i for i, _ in self.cells) + 3
-        nj = max(j for _, j in self.cells) + 3
-        outside, todo = set(), [(0, 0)]
-        while todo:
-            c = todo.pop()
-            if c in outside or c in self.cells or not (-1 <= c[0] <= ni and -1 <= c[1] <= nj):
-                continue
-            outside.add(c)
-            todo += [(c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1)]
-        self.filled = {(i, j) for i in range(ni + 1) for j in range(nj + 1) if (i, j) not in outside}
-        self.area = len(self.filled) * CELL * CELL
+        filled = _pane_filled_cells(self.cells)
+        self.filled = filled
+        self.area = len(filled) * CELL * CELL
         self.rim = []  # (cell centre, unit direction into the window)
-        for i, j in self.filled:
-            if all((i + di, j + dj) in self.filled for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1))):
+        filled_contains = filled.__contains__
+        for i, j in filled:
+            if (
+                filled_contains((i + 1, j))
+                and filled_contains((i - 1, j))
+                and filled_contains((i, j + 1))
+                and filled_contains((i, j - 1))
+            ):
                 continue
             ds = dt = 0.0
             for di in range(-4, 5):
+                ii = i + di
                 for dj in range(-4, 5):
-                    if (i + di, j + dj) in self.filled:
-                        ds, dt = ds + di, dt + dj
+                    if filled_contains((ii, j + dj)):
+                        ds += di
+                        dt += dj
             length = math.hypot(ds, dt)
             if length > 1e-6:
-                self.rim.append((self._centre(i, j), (ds / length, dt / length)))
+                self.rim.append(((self.s0 + (i + 0.5) * CELL, self.t0 + (j + 0.5) * CELL), (ds / length, dt / length)))
         self.rim.sort()
 
     def _i(self, s):
@@ -838,7 +892,7 @@ def donor_library(stream) -> Donors:
     import os
     import pickle
 
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicle_mesh import payload
     from dsfforza.formats.vehicles import find, parse_sslp
 
@@ -848,7 +902,7 @@ def donor_library(stream) -> Donors:
     h.update(Path(__file__).read_bytes())
     key = h.hexdigest()
     if key not in _LIBRARY:
-        root = read_chunk(stream, 0)
+        root = read_root(stream)
         ssic = find(root.entries, "SSIC")
         records = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
         interiors = {sid - 1000: root.entries[i] for sid, i, kind in records if kind == 1}
@@ -1150,39 +1204,52 @@ class InteriorGlass:
         return [(vertices, interior_block(uvs))]
 
 
+_NEIGHBOR_27 = tuple(itertools.product((-1, 0, 1), repeat=3))
+
+
 def _fin_heights(tris, outward) -> list[list[float]]:
     """How far each corner of tris (host crack and shard triangles, three points
     each) stands outward (along the window's normal) of its fin's root: of the
-    nearest corner it shares a triangle with, 0 where that corner is not lower.
-
-    Vanilla's crack lines and bright shards are strips standing across the glass
-    (slab walls: the shards are extruded slabs, one thickness per window, 3.0 to
-    5.2 mm on 132, 147, 153, 176, 201 and 286), whose across-glass edge is each
-    triangle's shortest: a top's nearest corner is the root under it, a root's
-    the top over it. That reference is local to the fin, so it holds between
-    sparse vertices and where the window wraps away from its own plane, where
-    the glass under a point is not a host vertex near it (research/vehicle-
-    model.md, "Crack and shard fins"). Corners within one position step are the
-    same vertex (PIECE_STEP, as _pieces)."""
-    keys = [[tuple(round(c / PIECE_STEP) for c in p) for p in pts] for pts in tris]
-    cells: dict[tuple, list[int]] = defaultdict(list)
+    nearest corner it shares a triangle with, 0 where that corner is not lower."""
+    inv_step = 1.0 / PIECE_STEP
+    keys = [[(round(p[0] * inv_step), round(p[1] * inv_step), round(p[2] * inv_step)) for p in pts] for pts in tris]
+    cells: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     for n, ks in enumerate(keys):
         for k in ks:
             cells[k].append(n)
+    ox, oy, oz = outward
+    cells_get = cells.get
     out = []
     for pts, ks in zip(tris, keys):
         heights = []
-        for p, k in zip(pts, ks):
-            best = None
-            for d in itertools.product((-1, 0, 1), repeat=3):
-                for m in cells.get(tuple(a + b for a, b in zip(k, d)), ()):
-                    for q, kq in zip(tris[m], keys[m]):
-                        if all(abs(a - b) <= 1 for a, b in zip(k, kq)):
+        for p, (kx, ky, kz) in zip(pts, ks):
+            px, py, pz = p
+            best_d2 = math.inf
+            best_q = None
+            for dx, dy, dz in _NEIGHBOR_27:
+                ms = cells_get((kx + dx, ky + dy, kz + dz))
+                if ms is None:
+                    continue
+                for m in ms:
+                    t_m = tris[m]
+                    k_m = keys[m]
+                    for j in range(3):
+                        kqx, kqy, kqz = k_m[j]
+                        if -1 <= kx - kqx <= 1 and -1 <= ky - kqy <= 1 and -1 <= kz - kqz <= 1:
                             continue  # p itself
-                        dist = math.dist(p, q)
-                        if best is None or dist < best[0]:
-                            best = (dist, q)
-            heights.append(max(0.0, _dot(p, outward) - _dot(best[1], outward)) if best else 0.0)
+                        qx, qy, qz = t_m[j]
+                        ddx = px - qx
+                        ddy = py - qy
+                        ddz = pz - qz
+                        d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best_q = (qx, qy, qz)
+            if best_q is not None:
+                h = (px * ox + py * oy + pz * oz) - (best_q[0] * ox + best_q[1] * oy + best_q[2] * oz)
+                heights.append(h if h > 0.0 else 0.0)
+            else:
+                heights.append(0.0)
         out.append(heights)
     return out
 

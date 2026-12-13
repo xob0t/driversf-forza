@@ -230,16 +230,21 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
     if key in _FIT_CACHE:
         return _FIT_CACHE[key]
     lod = min((sub.lod for s in car.body for sub in s.subsections if sub.lod > 0), default=1)
-    tris = np.array(
-        [
-            [s.vertices_for(sub)[i].position for i in t]
-            for s in car.body
-            for sub in s.subsections
-            if sub.lod == lod
-            for t in sub.triangles()
-        ],
-        dtype=np.float64,
-    ).reshape(-1, 3, 3)
+    parts = []
+    pools: dict[int, tuple[object, np.ndarray]] = {}
+    for s in car.body:
+        for sub in s.subsections:
+            if sub.lod != lod:
+                continue
+            pool = s.vertices_for(sub)
+            pid = id(pool)
+            if pid not in pools:
+                pools[pid] = (pool, np.array([v.position for v in pool], dtype=np.float64).reshape(-1, 3))
+            t = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+            if len(t):
+                parts.append(pools[pid][1][t])
+    tris = np.concatenate(parts) if parts else np.zeros((0, 3, 3), dtype=np.float64)
+    bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
     fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))
     count = 0
     for k, axle in enumerate(("front", "rear")):
@@ -247,7 +252,7 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
         z = mid_z + (-1 if axle == "front" else 1) * wheelbase / 2  # Forza's front is at -z
         for side in (1.0, -1.0):
             centre = np.array([side * (track[k] - w) / 2, -ride_height + r, z])
-            m = measure_wheel(tris, centre, r, w, side)
+            m = measure_wheel(tris, centre, r, w, side, full=False, bounds=bounds)
             if m is None:
                 continue
             count += in_band("top_gap_mm", axle, None if m[3] is None else m[3] * 1000)
@@ -256,7 +261,7 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
     return count
 
 
-def car_dims(car: ForzaCar, gamedb: Path | None = None) -> CarDims:
+def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = True) -> CarDims:
     """Wheel placement data. `gamedb`: the car's game's gamedb.slt (default: the cached
     one, cached_gamedb).
 
@@ -303,7 +308,10 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None) -> CarDims:
         if body is not None:
             wheelbase, mid_z, source = body[0], body[2], f"MAXData.xml, {Path(gamedb).name} wheelbase"
             own = ((body[1], body[5] or body[1]), (body[4] or 0.0) - min(0.0, body[3] or 0.0))
-            if max(abs(own[0][0] - track[0]), abs(own[0][1] - track[1]), abs(own[1] - ride_height)) > 0.0005:
+            if (
+                fit_arches
+                and max(abs(own[0][0] - track[0]), abs(own[0][1] - track[1]), abs(own[1] - ride_height)) > 0.0005
+            ):
                 here = arch_fit(car, gamedb, mid_z, wheelbase, track, ride_height, radius, width)
                 there = arch_fit(car, gamedb, mid_z, wheelbase, own[0], own[1], radius, width)
                 if there > here:  # the gamedb's wheels fit the arches better: its track and ride height
