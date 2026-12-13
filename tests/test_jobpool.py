@@ -154,7 +154,9 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
         assert "one job at a time" in jobpool.wait_text(why)
         # A slot busy: the next one waits, for the RAM.
         assert jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw) is None
-        assert why["reason"] == "ram" and jobpool.wait_text(why).startswith("waiting for RAM: needs 3.2 GB")
+        assert why["reason"] == "ram" and jobpool.wait_text(why).startswith(
+            f"waiting for RAM: needs {jobpool_worker_ram() / GB:.1f} GB"
+        )
         first.release()
         # A held test VM: no exception, the job waits for its series to end.
         hold = [{"vmx": "a", "vm_pid": 99}]

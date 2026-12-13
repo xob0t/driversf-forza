@@ -100,7 +100,9 @@ WORKER_TIMEOUT = 45 * 60
 # Each job kind's RAM in the job pool (jobpool.py): what its slot reserves while held. The kind's
 # highest measured peak private bytes (the kernel's PeakPagefileUsage over the job's process tree),
 # rounded up to 100 MiB (research/batch.md, "Job pool", "RAM measured", 2026-11-14).
-WORKER_RAM = 3300 << 20  # a conversion worker: 3264 MiB VIP_Viper_13, 3.0 GiB AST_V12Zagato_12; most cars 0.9-1.1
+WORKER_RAM = (
+    1200 << 20
+)  # a conversion worker: 1001 MiB single-car max (12 cars), 1055 MiB persistent worker (7 heaviest cars)
 RENDER_RAM = 1700 << 20  # a garage-picture render process: 1650 MiB over the 573-car archive
 LINT_RAM = 3100 << 20  # an upvh lint-many process: 3036 MiB merging the 721-car roster's plan in memory
 DIFF_RAM = 2900 << 20  # a render_compare diff process, one car each: 2805 MiB over 80 cars (one drawing 20: 3381)
@@ -872,12 +874,252 @@ def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
     return {"text": text, "reason": reason}
 
 
+def _clear_car_caches() -> None:
+    """Drop per-car module caches between cars in a persistent worker so RAM stays flat."""
+    import sys as _sys
+
+    for mod_name, attrs in (
+        ("dsfforza.convert.forza2dsf.vertices", ("_ao_valid",)),
+        ("dsfforza.convert.forza2dsf.wheels", ("_wheel_sky_cache",)),
+        ("dsfforza.convert.forza2dsf.car", ("_FIT_CACHE",)),
+        ("dsfforza.convert.forza_materials", ("_DECODED",)),
+        ("dsfforza.convert.digital_dash", ("_VANILLA", "_VANILLA_VB")),
+    ):
+        mod = _sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        for attr in attrs:
+            cache = getattr(mod, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+
+def _run_worker_job(job_path: Path, log_path: Path) -> int:
+    """Run worker(job_path) with stdout/stderr redirected into log_path (used by _worker_loop)."""
+    import gc
+
+    with log_path.open("w", encoding="utf-8") as log_file:
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout = log_file
+        sys.stderr = log_file
+        try:
+            return worker(job_path)
+        finally:
+            log_file.flush()
+            sys.stdout = old_out
+            sys.stderr = old_err
+            _clear_car_caches()
+            gc.collect()
+
+
+def worker_loop() -> int:
+    """Persistent worker process: reads '<job_path>\\t<log_path>' lines from stdin, runs
+    worker() for each car while keeping imports, the parsed vanilla archive and read-only
+    vanilla caches warm in memory, and writes 'DONE <code>' to stdout after each job."""
+    lower_priority()
+    ctrl_out = sys.stdout
+    for raw in sys.stdin:
+        line = raw.rstrip("\r\n")
+        if not line:
+            continue
+        job_s, _, log_s = line.partition("\t")
+        code = _run_worker_job(Path(job_s), Path(log_s))
+        ctrl_out.write(f"DONE {code}\n")
+        ctrl_out.flush()
+    return 0
+
+
+class _PoolWorker:
+    """One persistent _worker_loop subprocess managed by run_workers."""
+
+    def __init__(self, flags: int) -> None:
+        import queue
+        import threading
+
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "dsfforza.build.port_batch", "_worker_loop"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            creationflags=flags,
+            cwd=str(REPO),
+            env={**os.environ, "PYTHONUNBUFFERED": "1", **WORKER_ENV},
+        )
+        self._done: queue.Queue[int | None] = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            if line.startswith("DONE "):
+                try:
+                    self._done.put(int(line.split(None, 1)[1]))
+                except ValueError:
+                    self._done.put(1)
+        self._done.put(None)  # EOF: process exited
+
+    def send(self, job: dict, work: Path) -> None:
+        job_path = work / f"{job['media']}.job.json"
+        job_path.write_text(json.dumps(job, indent=1), encoding="utf-8")
+        log_path = work / f"{job['media']}.log"
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(f"{job_path}\t{log_path}\n")
+        self.proc.stdin.flush()
+
+    def poll_done(self) -> tuple[bool, int | None]:
+        """(finished, exit_code); exit_code is None if the process died before DONE."""
+        import queue
+
+        try:
+            code = self._done.get_nowait()
+        except queue.Empty:
+            if self.proc.poll() is not None:
+                return True, self.proc.returncode or 1
+            return False, None
+        if code is None:
+            self.proc.wait()
+            return True, self.proc.returncode or 1
+        return True, code
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def close(self) -> None:
+        if self.proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+    def kill(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
+
+
+def _close_idle(idle: list[_PoolWorker]) -> None:
+    while idle:
+        idle.pop().close()
+
+
+def _take_idle_worker(idle: list[_PoolWorker], flags: int) -> _PoolWorker:
+    while idle:
+        cand = idle.pop()
+        if cand.alive():
+            return cand
+        cand.close()
+    return _PoolWorker(flags)
+
+
+def _reap_persistent(running, slots, idle, pending, jobs_by_media, results, work, log, progress) -> None:
+    for media, (pw, started) in list(running.items()):
+        done, code = pw.poll_done()
+        timed_out = not done and time.time() - started >= WORKER_TIMEOUT
+        if not done and not timed_out:
+            continue
+        del running[media]
+        slots.pop(media).release()
+        if timed_out:
+            pw.kill()
+            code = None
+        elif pw.alive() and pending:
+            idle.append(pw)
+        else:
+            pw.close()
+        job = jobs_by_media[media]
+        report = finished_report(work, job, code, started)
+        retry = retry_job(job, report, work)
+        if retry is not None:
+            jobs_by_media[media] = retry
+            pending.append(retry)
+            log(f"  retry {media} {retry['fallback']}")
+            emit(progress, "car_retry", media=media, why=retry["fallback"], cause=report.get("cause"))
+            continue
+        results[media] = report
+        state = "ok" if report.get("ok") else f"FAILED ({report.get('cause')}: {report.get('error', '')[:160]})"
+        log(
+            f"  done  {media} in {report['seconds']:.0f} s: {state}"
+            + (f" ({job['fallback']})" if job.get("fallback") else "")
+        )
+        emit(progress, "car_done", media=media, report=report, log=str(work / f"{media}.log"))
+
+
+def _run_persistent_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress=None) -> dict[str, dict]:
+    """run_workers using reusable _worker_loop processes (paid once per worker instead of
+    once per car). Idle workers are closed immediately whenever the job pool withholds a
+    slot or no queued cars remain, so waiting builds hold zero worker RAM."""
+    from dsfforza.build import jobpool
+
+    pending = list(jobs)
+    jobs_by_media = {j["media"]: j for j in jobs}
+    running: dict[str, tuple[_PoolWorker, float]] = {}
+    idle: list[_PoolWorker] = []
+    slots: dict[str, jobpool.Slot] = {}
+    results: dict[str, dict] = {}
+    flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
+    said: dict = {}
+    try:
+        while pending or running:
+            while pending and len(running) < parallel:
+                why: dict = {}
+                slot = jobpool.try_acquire(pending[0]["media"], WORKER_RAM, child=True, why=why)
+                if slot is not None or not running:
+                    said = say_pool_wait(why, said, log, progress)
+                if slot is None:
+                    _close_idle(idle)
+                    break
+                job = pending.pop(0)
+                pw = None
+                try:
+                    pw = _take_idle_worker(idle, flags)
+                    pw.send(job, work)
+                except OSError as error:
+                    slot.release()
+                    if pw is not None:
+                        pw.kill()
+                    results[job["media"]] = start_failure(job, error)
+                    log(f"  FAILED to start {job['media']}: {error}")
+                    emit(progress, "car_done", media=job["media"], report=results[job["media"]], log=None)
+                    continue
+                jobpool.adopt(slot, pw.proc)
+                running[job["media"]] = (pw, time.time())
+                slots[job["media"]] = slot
+                log(f"  start {job['media']} (ID {job['spool_id']}); {len(running)} running, {len(pending)} queued")
+                emit(
+                    progress,
+                    "car_start",
+                    media=job["media"],
+                    spool_id=job["spool_id"],
+                    fallback=job.get("fallback"),
+                    verify=bool(job.get("verify")),
+                )
+            if not pending:
+                _close_idle(idle)
+            time.sleep(0.1)
+            _reap_persistent(running, slots, idle, pending, jobs_by_media, results, work, log, progress)
+    finally:
+        _close_idle(idle)
+        for pw, _ in running.values():
+            pw.kill()
+        for slot in slots.values():
+            slot.release()
+        jobpool.leave_queue()
+    return results
+
+
 def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress=None) -> dict[str, dict]:
     """Run one worker process per job, at most `parallel` at once, Below Normal priority,
     each on a slot of the machine's job pool (src/dsfforza/build/jobpool.py: every build and
     survey on the PC shares it). A worker that can't start, times out or dies is a failed car, not a failed batch;
     workers still running when this exits early (an error, Ctrl+C) are stopped.
     `progress` gets car_start, car_retry and car_done events (emit)."""
+    if len(jobs) > 1:
+        return _run_persistent_workers(jobs, work, parallel, log=log, progress=progress)
     from dsfforza.build import jobpool
 
     pending = list(jobs)
@@ -919,7 +1161,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                     fallback=job.get("fallback"),
                     verify=bool(job.get("verify")),
                 )
-            time.sleep(1.0)
+            time.sleep(0.1)
             for media, (proc, started, log_file) in list(running.items()):
                 code = proc.poll()
                 if code is None and time.time() - started < WORKER_TIMEOUT:
@@ -2893,6 +3135,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.reconfigure(line_buffering=True)
     if argv[:1] == ["_worker"]:
         sys.exit(worker(Path(argv[1])))
+    if argv[:1] == ["_worker_loop"]:
+        sys.exit(worker_loop())
     args = build_parser().parse_args(argv)
     roster_selection(args)
     args.dsf = game_paths.vanilla(args.dsf)  # the original when a dsfforza install replaced it
