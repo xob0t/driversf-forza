@@ -898,8 +898,13 @@ def _self_private_bytes() -> int:
 
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(pmc)
-        proc = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        proc = k32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
             return int(pmc.PagefileUsage)
     except (OSError, AttributeError):
         pass

@@ -658,6 +658,7 @@ def _load_scene(
 
     if entries is None:
         root_entries, by_id = _shallow_archive(archive, stream)
+        entries = list(root_entries)
         kinds: dict[int, Entry] = {}
         index: dict[int, int] = {}
         for kind in (0, 1, 2):
@@ -677,9 +678,9 @@ def _load_scene(
                     orig.reserved,
                     orig.chunk_version,
                 )
+                entries[idx] = vehc
                 kinds[kind] = vehc
                 index[kind] = idx
-        entries = root_entries
     else:
         kinds = uv.entries_for(stream, entries, spool_id, None)
         index = {k: entries.index(v) for k, v in kinds.items()}
