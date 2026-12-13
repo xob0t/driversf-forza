@@ -45,6 +45,37 @@ class TestPerfPass2Regressions(unittest.TestCase):
         self.assertEqual(re_leaf.name_raw, b"edit")
         self.assertEqual(re_leaf.name, "edit")
 
+    def test_chnk_raw_copy_preserves_leaf_only_metadata_edit(self) -> None:
+        raw = _build_nested_chunk()
+        src = io.BytesIO(raw)
+        root = chnk.read_chunk(src, 0)
+        leaf = root.entries[0].children[0]
+        leaf.name = "leaf"
+        leaf.name_raw = b"leaf"
+        leaf.version = 5
+
+        out = io.BytesIO()
+        chnk.write_chunk(out, src, root.entries, version=3)
+        re_leaf = chnk.read_chunk(io.BytesIO(out.getvalue()), 0).entries[0].children[0]
+        self.assertEqual(re_leaf.version, 5)
+        self.assertEqual(re_leaf.name_raw, b"leaf")
+
+    def test_chnk_raw_copy_preserves_reordered_zero_length_siblings(self) -> None:
+        a = chnk.Entry("AAAA", 0, 0, version=1, align_log2=2, name=None, payload=b"")
+        b = chnk.Entry("BBBB", 0, 0, version=1, align_log2=2, name=None, payload=b"")
+        inner = chnk.Entry("INNR", 0, 0, version=1, align_log2=4, name=None, children=[a, b], chunk_version=3)
+        buf = io.BytesIO()
+        chnk.write_chunk(buf, None, [inner], version=3)
+
+        src = io.BytesIO(buf.getvalue())
+        root = chnk.read_chunk(src, 0)
+        root.entries[0].children.reverse()
+
+        out = io.BytesIO()
+        chnk.write_chunk(out, src, root.entries, version=3)
+        tags = [c.tag for c in chnk.read_chunk(io.BytesIO(out.getvalue()), 0).entries[0].children]
+        self.assertEqual(tags, ["BBBB", "AAAA"])
+
     def test_forza_roster_does_not_cache_transient_oserror(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
