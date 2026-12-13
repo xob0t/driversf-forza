@@ -339,6 +339,7 @@ def convert(
             blur_materials=opts.blur_materials,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
             rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *dims.tyre_centre)},
+            defer_dds=bool(opts.lights),
         )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
@@ -525,8 +526,10 @@ def convert(
             t0 = time.perf_counter()
             if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp):
                 log(
-                    f"lights: rear tail lamps ranked per planned lamp, atlas rendered again ({time.perf_counter() - t0:.2f} s)"
+                    f"lights: rear tail lamps ranked per planned lamp, atlas encoded ({time.perf_counter() - t0:.2f} s)"
                 )
+            else:
+                tex_full.finalize_dds(stream, full, log=log)
             # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
             tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
             if tinted:
@@ -551,6 +554,7 @@ def convert(
             log=log,
             interior=interior,
             engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
+            host_cache=rcache,
         )
         report["damage"] = dmg.report
 

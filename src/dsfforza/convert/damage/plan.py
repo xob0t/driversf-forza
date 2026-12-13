@@ -174,6 +174,8 @@ class DamagePlan:
         log=print,
         interior=None,
         engine: str | None = None,
+        *,
+        host_cache: dict | None = None,
     ):
         from dsfforza.convert import forza2dsf
 
@@ -184,11 +186,30 @@ class DamagePlan:
         self.log = log
         nonr = child(full, "NONR")
         self.upvh = payload(stream, child(nonr, "UPVH"))
-        self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
-        self.full_field, self.ext_field, self.int_uv1 = host_setup(stream, full, exterior, interior)
+        cache_key = None
+        if host_cache is not None:
+            cache_key = (
+                "damage_host",
+                frozenset(local_materials(stream, full)),
+                frozenset(local_materials(stream, exterior)),
+                interior is not None,
+            )
+            cached = host_cache.get(cache_key)
+        else:
+            cached = None
+        if cached is not None:
+            self.panels, self.full_field, self.ext_field, self.int_uv1, int_local = cached
+            if int_local is not None:
+                self.int_local = int_local
+        else:
+            self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
+            self.full_field, self.ext_field, self.int_uv1 = host_setup(stream, full, exterior, interior)
+            int_local = local_materials(stream, interior) if interior is not None else None
+            if int_local is not None:
+                self.int_local = int_local
+            if host_cache is not None and cache_key is not None:
+                host_cache[cache_key] = (self.panels, self.full_field, self.ext_field, self.int_uv1, int_local)
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
-        if interior is not None:
-            self.int_local = local_materials(stream, interior)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
         self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)

@@ -2862,7 +2862,8 @@ def _install_full(stream, drsp, dds, gloss, gloss_prefix) -> Installed:
     host_tex = next(iter(found[CHASSIS][1]["textures"]))
     if host_tex not in texcs:
         raise ValueError(f"chassis texture {host_tex.hex()} not in this entry")
-    child(texcs[host_tex], "DXTC").payload = dds
+    if dds is not None:
+        child(texcs[host_tex], "DXTC").payload = dds
     installed = Installed(
         {k: v[1]["uid"] for k, v in found.items()}, host_tex, {v[1]["uid"]: STRIDES[k] for k, v in found.items()}
     )
@@ -2924,6 +2925,8 @@ class Binding:
 
     texturing: Texturing
     installed: Installed
+    _dds_template: bytes | None = None
+    _dds_finalized: bool = True
 
     def material(self, section, sub, shared: dict[str, bytes | None]) -> bytes | None:
         """DSF material UID for a subsection; `shared` maps the roles paint,
@@ -2939,12 +2942,33 @@ class Binding:
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)
 
+    def finalize_dds(self, stream, vehc: Entry, log=None) -> bool:
+        """Encode and install the atlas DDS if prepare(defer_dds=True) deferred it."""
+        if self._dds_finalized:
+            return False
+        drsp = child(child(vehc, "MDXN"), "DRSP")
+        texc = next(
+            e
+            for e in drsp.children
+            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == self.installed.texture
+        )
+        dxtc = child(texc, "DXTC")
+        host = self._dds_template if self._dds_template is not None else payload(stream, dxtc)
+        dds = self.texturing.dds(template=host)
+        dxtc.payload = dds
+        self._dds_finalized = True
+        if log is not None:
+            log(
+                f"{self.texturing.summary()}; texture {self.installed.texture.hex()}, "
+                f"DDS {len(dds):#x} bytes (host {len(host) if host else 0:#x})"
+            )
+        return True
+
     def set_rear_lamps(self, stream, vehc: Entry, sections, lamp_of) -> bool:
         """Rank the planned rear tail lamps' texels (Texturing.rear_lamp_tris, lenses.rear_lamp_glow)
         and install the atlas in `vehc` (this binding's full entry; the exterior entry draws the same
-        texture) again. The atlas is rendered in prepare(), before the lamp plan exists (the plan keys
-        on the subsections damage.split_exposed makes later); the second render reuses the regions
-        whose source and glow didn't change, and dds_file re-encodes only the changed DXT blocks.
+        texture) again. When prepare(defer_dds=True) deferred the initial encode, this performs the
+        single DDS encode directly with the rear lamp rankings already in place.
         False when the plan has no rear tail lamp."""
         t = self.texturing
         t.rear_lamps = t.rear_lamp_tris(sections, lamp_of)
@@ -2958,7 +2982,9 @@ class Binding:
             if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == self.installed.texture
         )
         dxtc = child(texc, "DXTC")
-        dxtc.payload = t.dds(template=payload(stream, dxtc))
+        host = self._dds_template if self._dds_template is not None else payload(stream, dxtc)
+        dxtc.payload = t.dds(template=host)
+        self._dds_finalized = True
         return True
 
     @property
@@ -2987,6 +3013,8 @@ def prepare(
     uid_seed: bytes | None = None,
     blur_materials: dict | None = None,
     rotor_fits: dict | None = None,
+    *,
+    defer_dds: bool = False,
 ) -> tuple[Binding, Binding | None]:
     """Plan and encode the car's atlas and install it in a host vehicle's full
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
@@ -3021,7 +3049,7 @@ def prepare(
         )
     if wheels is not None and fm.WHEEL not in t.families:
         log(f"no {fm.FAMILY_FILES[fm.WHEEL][0]} in {car_dir}: rims keep flat swatches")
-    dds = t.dds(template=host)
+    dds = None if defer_dds else t.dds(template=host)
     # The gloss materials' UIDs: the car's own (uid_seed, forza2dsf.Builder's), apart for each entry.
     seed = uid_seed or b"\x00\x00\x00\x00"
     blurred = fm.WHEEL_BLUR in t.families
@@ -3060,8 +3088,14 @@ def prepare(
             gloss_prefix=seed[:3] + bytes([seed[3] ^ 0xC3]),
             blur=blur(1, 0xB5),
         )
-    log(f"{t.summary()}; texture {full.texture.hex()}, DDS {len(dds):#x} bytes (host {len(host) if host else 0:#x})")
-    return Binding(t, full), (Binding(t, ext) if ext else None)
+    if not defer_dds:
+        log(
+            f"{t.summary()}; texture {full.texture.hex()}, DDS {len(dds):#x} bytes (host {len(host) if host else 0:#x})"
+        )
+    return (
+        Binding(t, full, _dds_template=host, _dds_finalized=not defer_dds),
+        (Binding(t, ext, _dds_template=host, _dds_finalized=not defer_dds) if ext else None),
+    )
 
 
 # --- textured preview ---------------------------------------------------------------
