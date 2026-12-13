@@ -226,46 +226,44 @@ def write_png(path: Path, width: int, height: int, pixels: bytearray) -> None:
     Image.frombytes("RGB", (width, height), bytes(pixels)).save(path, format="PNG")
 
 
-def render(mesh: Mesh, path: Path, submodels: list[SubModel], size: int = 360) -> None:
-    """Flat-shaded orthographic side, top and front views, z-buffered."""
-    tris = []
-    for sub in submodels:
-        for vb, tri in triangles(mesh, sub):
-            tris.append([position(vb, i) for i in tri])
-    if not tris:
-        raise ValueError("nothing to render")
-    xs = [p[0] for t in tris for p in t]
-    ys = [p[1] for t in tris for p in t]
-    zs = [p[2] for t in tris for p in t]
+def render_orthographic(tris, views: list[tuple[int, int, int, int, int]], path: Path, size: int, shader) -> None:
+    """Flat/textured z-buffered orthographic software renderer shared by mesh preview CLIs.
+    `tris`: items whose first element is 3 (x, y, z) points.
+    `views`: list of `(h, flip, v, d, sign)` tuples.
+    `shader(item, ndl)` returns either a 3-byte constant RGB color or a callable `(w0, w1, w2) -> bytes`."""
+    xs = [p[0] for t in tris for p in t[0]]
+    ys = [p[1] for t in tris for p in t[0]]
+    zs = [p[2] for t in tris for p in t[0]]
     span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) * 1.05
     centre = ((max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2, (max(zs) + min(zs)) / 2)
-    # (horizontal axis, vertical axis, depth axis, depth sign) per view
-    views = [(2, 1, 0, 1), (0, 2, 1, -1), (0, 1, 2, 1)]
-    width, height = size * len(views), size
-    pixels = bytearray([24, 24, 28] * width * height)
+    width = size * len(views)
+    pixels = bytearray([24, 24, 28] * width * size)
     light = (0.4, 0.8, 0.45)
-    for view, (h, v, d, sign) in enumerate(views):
+    for view, (h, flip, v, d, sign) in enumerate(views):
         depth = [math.inf] * (size * size)
-        for tri in tris:
+        for item in tris:
+            tri = item[0]
             ax, ay, az = (tri[1][i] - tri[0][i] for i in range(3))
             bx, by, bz = (tri[2][i] - tri[0][i] for i in range(3))
             nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
             length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1
-            shade = 60 + int(180 * abs(nx * light[0] + ny * light[1] + nz * light[2]) / length)
+            ndl = abs(nx * light[0] + ny * light[1] + nz * light[2]) / length
+            paint = shader(item, ndl)
             pts = [
                 (
-                    (p[h] - centre[h]) / span * size + size / 2,
+                    flip * (p[h] - centre[h]) / span * size + size / 2,
                     size / 2 - (p[v] - centre[v]) / span * size,
                     sign * (p[d] - centre[d]),
                 )
                 for p in tri
             ]
-            x0, x1 = max(int(min(p[0] for p in pts)), 0), min(int(max(p[0] for p in pts)) + 1, size)
-            y0, y1 = max(int(min(p[1] for p in pts)), 0), min(int(max(p[1] for p in pts)) + 1, size)
             (px, py, pz), (qx, qy, qz), (rx, ry, rz) = pts
             area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
             if abs(area) < 1e-9:
                 continue
+            x0, x1 = max(int(min(p[0] for p in pts)), 0), min(int(max(p[0] for p in pts)) + 1, size)
+            y0, y1 = max(int(min(p[1] for p in pts)), 0), min(int(max(p[1] for p in pts)) + 1, size)
+            is_flat = isinstance(paint, (bytes, bytearray))
             for y in range(y0, y1):
                 for x in range(x0, x1):
                     w0 = ((qx - x) * (ry - y) - (qy - y) * (rx - x)) / area
@@ -278,8 +276,22 @@ def render(mesh: Mesh, path: Path, submodels: list[SubModel], size: int = 360) -
                     if z < depth[k]:
                         depth[k] = z
                         o = (y * width + view * size + x) * 3
-                        pixels[o : o + 3] = bytes((shade, shade, min(255, shade + 12)))
-    write_png(path, width, height, pixels)
+                        pixels[o : o + 3] = paint if is_flat else paint(w0, w1, w2)
+    write_png(path, width, size, pixels)
+
+
+def render(mesh: Mesh, path: Path, submodels: list[SubModel], size: int = 360) -> None:
+    """Flat-shaded orthographic side, top and front views, z-buffered."""
+    tris = [([position(vb, i) for i in tri],) for sub in submodels for vb, tri in triangles(mesh, sub)]
+    if not tris:
+        raise ValueError("nothing to render")
+    views = [(2, 1, 1, 0, 1), (0, 1, 2, 1, -1), (0, 1, 1, 2, 1)]
+
+    def shader(_item, ndl: float) -> bytes:
+        shade = 60 + int(180 * ndl)
+        return bytes((shade, shade, min(255, shade + 12)))
+
+    render_orthographic(tris, views, path, size, shader)
 
 
 def main(argv: list[str] | None = None) -> None:

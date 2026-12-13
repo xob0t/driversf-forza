@@ -163,12 +163,12 @@ def measure(pm, plate, dm) -> dict:
 
 def plan_with(pm, body, place, ground, hp, lods) -> dict:
     """{end: plate report + measure} of one plates module."""
-    pm.lod_depths = lambda *a, **k: None  # the per-LOD push: not measured
+    pm.lod_depths = lambda *_a, **_k: None  # the per-LOD push: not measured
     fields = pm.HostPlate.__dataclass_fields__
     hps = pm.HostPlates(
         {e: pm.HostPlate(**{k: v for k, v in vars(q).items() if k in fields}) for e, q in hp.plates.items()}, hp.body_y
     )
-    pp = pm.plan(body, place, ground, hps, lods, log=lambda *a: None)
+    pp = pm.plan(body, place, ground, hps, lods, log=lambda *_a: None)
     tris = pm.body_triangles(body, 1 if 1 in lods else min(lods), place)
     pts = [p for t, *_ in tris for p in t]
     zs = [p[2] for p in pts]

@@ -169,6 +169,22 @@ def child(entry: Entry, tag: str, default: Any = _MISSING) -> Any:
     return find(entry.children or [], tag, default)
 
 
+def parse_entry(stream: BinaryIO, orig: Entry, depth: int | None = None) -> Entry:
+    """Return a copy of shallow entry ``orig`` with its nested children parsed from ``stream``."""
+    return Entry(
+        orig.tag,
+        orig.offset,
+        orig.size,
+        orig.version,
+        orig.align_log2,
+        orig.name,
+        read_chunk(stream, orig.offset, depth=depth).entries,
+        orig.name_raw,
+        orig.reserved,
+        orig.chunk_version,
+    )
+
+
 def leaf_bytes(stream: BinaryIO, entry: Entry) -> bytes:
     """A leaf entry's bytes: its edited ``payload`` if set, else read from ``stream``."""
     if entry.payload is not None:

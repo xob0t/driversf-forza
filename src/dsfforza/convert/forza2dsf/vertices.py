@@ -27,41 +27,16 @@ def spherical(n: tuple[float, float, float]) -> tuple[int, int]:
 
 RIGID = bytes((0, 0, 0, 1))  # vertex semantic 9: follow the chassis
 
-
-_PACK32 = struct.Struct("<4h4e4sBBBB4e").pack
-_PACK28 = struct.Struct("<4h2e4sBBBB4e").pack
-_PACK20 = struct.Struct("<4h2e4sBBBB").pack
-
-
-def encode_vertex(stride: int, pos, uv0, uv1, normal, s9: bytes = RIGID, sky: float = 0.0) -> bytes:
-    """One vertex in the host's layouts. s9 (VDCL semantic 9, 4 x u8) binds the
-    vertex to a hierarchy node: (record +0x34 slot, record +0x2A model, light, 1);
-    vanilla steering-wheel vertices carry the wheel record's pair, e.g. (1, 1, 0, 1)
-    on the Desanne (research/cockpit.md). (0, 0, 0, 1) is the chassis.
-
-    sky (0..1) goes into the fourth position component (x 4096): a baked
-    ambient/sky-light term (vertex_sky). 0 renders the vertex nearly black
-    except for specular (research/vehicle-model.md)."""
-    px, py, pz = pos
-    q0 = max(-32768, min(32767, round(px * POSITION_SCALE)))
-    q1 = max(-32768, min(32767, round(py * POSITION_SCALE)))
-    q2 = max(-32768, min(32767, round(pz * POSITION_SCALE)))
-    qw = max(0, min(4096, round(sky * 4096)))
-    p0, p1 = spherical(normal)
-    if stride == 32:
-        return _PACK32(q0, q1, q2, qw, uv0[0], uv0[1], uv1[0], uv1[1], s9, p0, p1, 128, 128, px, py, pz, 1.0)
-    if stride == 28:
-        return _PACK28(q0, q1, q2, qw, uv0[0], uv0[1], s9, p0, p1, 128, 128, px, py, pz, 1.0)
-    if stride == 20:
-        return _PACK20(q0, q1, q2, qw, uv0[0], uv0[1], s9, p0, p1, 128, 128)
-    raise ValueError(stride)
-
-
 _BATCH_DTYPE: dict[int, object] = {}
 
 
 def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[bytes], sky) -> bytes:
-    """Vectorized encode_vertex for many vertices at once, producing identical bytes."""
+    """Encode vertices in the host's VDCL layouts (stride 32/28/20) in batch.
+
+    s9 (VDCL semantic 9, 4 x u8) binds each vertex to a hierarchy node:
+    (record +0x34 slot, record +0x2A model, light, 1); (0, 0, 0, 1) is the chassis.
+    sky (0..1) goes into position.w (x 4096) as a baked ambient/sky-light term.
+    """
     n = len(pos)
     if n == 0:
         return b""

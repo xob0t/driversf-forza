@@ -10,6 +10,24 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dsfforza.convert._geom import (
+    vec_add as _add,
+)
+from dsfforza.convert._geom import (
+    vec_cross as _cross,
+)
+from dsfforza.convert._geom import (
+    vec_dot_sum as _dot,
+)
+from dsfforza.convert._geom import (
+    vec_norm_sum as _norm,
+)
+from dsfforza.convert._geom import (
+    vec_scale as _scale,
+)
+from dsfforza.convert._geom import (
+    vec_sub as _sub,
+)
 from dsfforza.formats import carbin
 
 # Median non-zero CamCockpitOffset over FH1 (112 cars) and FM4 (327 cars).
@@ -85,31 +103,6 @@ SHELL_SKIP = re.compile(r"^(wheel|undercarriage|cagerace|blur|.*_plate_(front|re
 
 
 # --- small vector helpers -----------------------------------------------------------
-
-
-def _sub(a, b):
-    return tuple(x - y for x, y in zip(a, b))
-
-
-def _add(a, b):
-    return tuple(x + y for x, y in zip(a, b))
-
-
-def _dot(a, b):
-    return sum(x * y for x, y in zip(a, b))
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def _scale(a, k):
-    return tuple(x * k for x in a)
-
-
-def _norm(a):
-    length = math.sqrt(_dot(a, a)) or 1.0
-    return _scale(a, 1 / length)
 
 
 def _mean(points):

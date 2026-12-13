@@ -9,12 +9,11 @@ left 0x20 off), as on this project's test PC, hashes to `847224A7...C34B`;
 its code is the same. Addresses are VAs. Function names are Ghidra
 defaults until a finding earns a real name.
 
-Produced with `tools/ghidra/FindVehicleLookup.java` and
-`tools/ghidra/ExploreAddresses.java`; rerun with, for example:
+Produced with `tools/ghidra/FindVehicleLookup.java` (and the one-off `ExploreAddresses.java`
+script, since removed); rerun `FindVehicleLookup.java` with:
 
 ```powershell
 .\tools\ghidra\run-headless.ps1 FindVehicleLookup.java out\ghidra\vehicle-lookup
-.\tools\ghidra\run-headless.ps1 ExploreAddresses.java out\ghidra\x fn:005A6FD0 calls:0086C540
 ```
 
 ## Summary for adding vehicles

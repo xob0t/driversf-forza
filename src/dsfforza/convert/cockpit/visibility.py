@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert._geom import ray_hit
 from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _norm, _scale, _sub
 from dsfforza.formats import carbin
 
@@ -57,24 +58,7 @@ CUBE_FACES = [  # (axis, sign): view direction of each cube-map face
 
 
 def _ray_hit(origin, direction, tri) -> float | None:
-    """Distance along a unit ray to a triangle (Moller-Trumbore), or None."""
-    p0, p1, p2 = tri
-    e1, e2 = _sub(p1, p0), _sub(p2, p0)
-    h = _cross(direction, e2)
-    a = _dot(e1, h)
-    if abs(a) < 1e-12:
-        return None
-    f = 1 / a
-    sv = _sub(origin, p0)
-    u = f * _dot(sv, h)
-    if u < 0 or u > 1:
-        return None
-    q = _cross(sv, e1)
-    v = f * _dot(direction, q)
-    if v < 0 or u + v > 1:
-        return None
-    t = f * _dot(e2, q)
-    return t if t > 0 else None
+    return ray_hit(origin, direction, tri, dot=_dot)
 
 
 # Rays from the eye (Forza space, front -z) that must reach the windscreen.

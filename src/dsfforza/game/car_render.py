@@ -33,9 +33,7 @@ mood (`Lighting`).
 from __future__ import annotations
 
 import functools
-import json
 import math
-import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,8 +49,6 @@ GLASS_UIDS = {bytes.fromhex("001283369afd1027"), bytes.fromhex("10122b9953b14e2a
 INTERIOR_GLASS_UIDS = {bytes.fromhex("0012cc8576953429")}  # GLOBAL_Glass_LOD5: interior windows
 TRIM_UIDS = {bytes.fromhex("0012833b12fe1027"), bytes.fromhex("10122b9753b14e2a")}
 CHROME_UIDS = {bytes.fromhex("a012f01306d57a2a"), bytes.fromhex("00128338d7fd1027")}
-SHARED_CHASSIS_TEXTURE = bytes.fromhex("00122b73d1fa1227")  # paint, trim and chrome sample it (lights.md)
-PAINT_BLOCK_UV = (0.848, 0.712)  # the (255, 198, 255) paint block of the shared atlas (paint-re.md)
 
 
 @dataclass(frozen=True)
@@ -287,8 +283,7 @@ _SHALLOW_INDEX: dict[tuple[str, int, int], tuple[list, dict[int, int]]] = {}
 def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
     """Parse only the root entry table (depth=0) and SSIC once per archive file version,
     returning (root_entries_with_parsed_SSIC, {spool_id: root_index})."""
-    from dsfforza.formats.chnk import read_chunk
-    from dsfforza.formats.vehicles import find, parse_sslp
+    from dsfforza.formats.vehicles import open_shallow
 
     st = archive.stat()
     key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
@@ -297,13 +292,13 @@ def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
         return hit
     while len(_SHALLOW_INDEX) >= SHARED_KEEP:
         del _SHALLOW_INDEX[next(iter(_SHALLOW_INDEX))]
-    root = read_chunk(stream, 0, depth=0)
-    ssic = find(root.entries, "SSIC")
-    ssic.children = read_chunk(stream, ssic.offset).entries
-    nonr = find(ssic.children, "NONR")
-    sslp = parse_sslp(payload(stream, find(nonr.children, "SSLP")))
+    root_entries, ssic, sslp = open_shallow(stream)
+    for i, e in enumerate(root_entries):
+        if e.tag == "SSIC":
+            root_entries[i] = ssic
+            break
     by_id = {sid: idx for sid, idx, _ in sslp}
-    hit = (root.entries, by_id)
+    hit = (root_entries, by_id)
     _SHALLOW_INDEX[key] = hit
     return hit
 
@@ -654,7 +649,7 @@ def _load_scene(
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.formats.chnk import Entry, read_chunk
+    from dsfforza.formats.chnk import Entry, parse_entry
 
     if entries is None:
         root_entries, by_id = _shallow_archive(archive, stream)
@@ -665,19 +660,7 @@ def _load_scene(
             sid = spool_id + kind * 1000
             if sid in by_id:
                 idx = by_id[sid]
-                orig = root_entries[idx]
-                vehc = Entry(
-                    orig.tag,
-                    orig.offset,
-                    orig.size,
-                    orig.version,
-                    orig.align_log2,
-                    orig.name,
-                    read_chunk(stream, orig.offset).entries,
-                    orig.name_raw,
-                    orig.reserved,
-                    orig.chunk_version,
-                )
+                vehc = parse_entry(stream, root_entries[idx])
                 entries[idx] = vehc
                 kinds[kind] = vehc
                 index[kind] = idx
@@ -1133,17 +1116,10 @@ GRADE_FIT = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
 
 @functools.cache
 def grade_lut() -> np.ndarray:
-    """The grade as [r, g, b, 3] floats: the game's, else the fit."""
-    root = os.environ.get("DSF_GAME_DIR")
-    path = Path(root, "media", "SfxMisc.fchunk") if root else None
-    if path is not None and path.exists():
-        data = path.read_bytes()
-        at = data.find(GRADE_UID)
-        dds = data.find(b"DDS ", at) if at >= 0 else -1
-        if 0 <= dds - at <= 64:
-            vol = np.frombuffer(data, np.uint8, 16 * 16 * 16 * 4, dds + 128).reshape(16, 16, 16, 4)  # [b, g, r, BGRA]
-            return np.transpose(vol[..., [2, 1, 0]], (2, 1, 0, 3)).astype(np.float32) / 255
-    return np.array(json.loads(GRADE_FIT.read_text())["lut"], np.float32)
+    """The grade as [r, g, b, 3] float32: the game's, else the fit (shared with paint.grade_lut)."""
+    from dsfforza.convert import paint
+
+    return paint.grade_lut().astype(np.float32)
 
 
 def grade(c: np.ndarray) -> np.ndarray:
@@ -1449,9 +1425,7 @@ def _shade_paint(p: Paint, view: _View, light, nn, a, mask, occlusion, refl, cos
     return out, f
 
 
-def _shade_glass(
-    mat: Material, view: _View, light, n, uv, ray, lighting: Lighting = DAY
-) -> tuple[np.ndarray, np.ndarray]:
+def _shade_glass(mat: Material, light, n, uv, ray, lighting: Lighting = DAY) -> tuple[np.ndarray, np.ndarray]:
     """(reflected light added on top, fraction of the light behind let through). In the game's
     light (lighting.exposure set) DSF glass is drawn as the game draws GLOBAL_Glass: opaque by
     its texel's blue read as sRGB (the windows' 191: 52%), raised by the glint, with no tint,
@@ -1473,7 +1447,7 @@ def _shade_glass(
     return add, through
 
 
-def _shade_lens(mat: Material, view: _View, light, n, uv, ray, occlusion, lighting: Lighting, lamp, lamp_rgb):
+def _shade_lens(mat: Material, light, n, uv, ray, occlusion, lighting: Lighting, lamp, lamp_rgb):
     """See-through lamp glass (Material.lens): (light added on top, light behind let
     through (N, 3)). The texel's opaque share is lit like a surface and tints what is
     behind; an emissive lens glows by its texel alpha."""
@@ -1602,10 +1576,10 @@ def shade(
                 occ = np.clip(ao[sel] / (0.25 + 0.55 * (1 + n[sel, 1]) / 2), 0.15, 1.0)
                 lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
                 add[sel], through[sel] = _shade_lens(
-                    mat, view, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb
+                    mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb
                 )
             else:
-                add[sel], through[sel] = _shade_glass(mat, view, light, n[sel], uv[sel], ray[sel], lighting)
+                add[sel], through[sel] = _shade_glass(mat, light, n[sel], uv[sel], ray[sel], lighting)
         # Premultiplied: what is behind (or nothing) dimmed by the glass, plus its reflection.
         a = alpha[on]
         new_a = 1 - (1 - a) * through.mean(axis=1)

@@ -198,7 +198,7 @@ class CockpitBinding:
     def __init__(self, texturing, materials: InteriorMaterials, paint_uv, gloss: dict | None = None, outside=None):
         self.texturing, self.materials, self._paint_uv = texturing, materials, paint_uv
         self.gloss = gloss or {}
-        self.outside = outside or (lambda section: False)
+        self.outside = outside or (lambda _section: False)
 
     def _flat(self, section, sub) -> bool:
         """Borrowed main-carbin sections (`section.flat`, a steering wheel

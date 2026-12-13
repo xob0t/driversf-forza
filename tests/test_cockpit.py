@@ -899,3 +899,12 @@ def test_cull_for_chase_keeps_the_whole_cabin():
     assert [s.name for s in ring] == ["seatL"] and rear == []
     assert c.report["cockpit_cabin_triangles"] == 2
     assert c.report["seen_from_the_ring"] == 2 and c.report["seen_from_its_rear_half"] == 0
+
+
+def test_cockpit_ray_hit_preserves_compensated_sum():
+    from dsfforza.convert.cockpit.visibility import _ray_hit
+
+    origin = (0.14985995798599505, 0.24002800840280103, -0.600140042014005)
+    direction = (0.7001400420140049, -0.140028008402801, 0.7001400420140049)
+    tri = ((0.7, -0.6, 0.0), (1.0, 0.8, 0.2), (0.3, 0.3, -0.3))
+    assert _ray_hit(origin, direction, tri) is None

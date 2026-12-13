@@ -31,13 +31,15 @@ set is written.
 | --- | --- |
 | `src/patch.h`, `src/patch.cpp` | Core: exe check, log, ini, patch & batch helpers, readability, stack trace |
 | `src/game_addrs.h` | Shared `Driver.exe` 1.04 virtual addresses (image layout, engine singleton, Lua state, spec manager) |
+| `src/shared.h` | Cross-module globals/helpers shared between plugin modules |
+| `src/vehicle_maps.cpp` | Relocated vehicle provider / spec manager ID maps shared by `[archive]` and `[traffic]` |
 | `src/main.cpp` | `DllMain`: core init, exe check, runs the modules in order |
 | `src/modules.h` | The module list, one `DSF_MODULE(name)` line per module |
 | `src/mod_<name>.cpp` | One module; exports `void mod_<name>_init()` |
 | `dsfcars.ini` | Default settings, copied next to the asi |
-| `test/` | `offline.cpp` (above), in-game test Lua for the sandbox harness, installer and `register.lua` tests |
-| `xref.py` | capstone linear sweep of `.text`: instructions with a given displacement/immediate, callers, disassembly |
-| `savecheck.py` | dumps `autosave.dat` and the garage module's `dsfcars-garage.dat` |
+| `test/` | `offline.cpp` (above), in-game test Lua for the VM harness, installer and `register.lua` tests |
+| `src/dsfforza/game/xref.py` | capstone linear sweep of `.text`: instructions with a given displacement/immediate, callers, disassembly |
+| `src/dsfforza/game/savecheck.py` | dumps `autosave.dat` and the garage module's `dsfcars-garage.dat` |
 
 ## Adding a module
 

@@ -277,7 +277,6 @@ TEXELS_ONE_BY_ONE = _geom.TEXELS_ONE_BY_ONE  # _texels_many: boxes of more texel
 # _texels_many: fewer small boxes than this and every triangle goes through _texels
 TEXELS_BATCH_MIN = _geom.TEXELS_BATCH_MIN
 _texels = _geom.texels
-_texels_each = _geom.texels_each
 
 
 def _texels_many(uv_px: np.ndarray):

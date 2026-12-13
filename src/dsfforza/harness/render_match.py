@@ -1,7 +1,7 @@
 """Which Forza triangle each built triangle came from (render_compare's ID buffer).
 
 The converter writes every body vertex at `round(Placement.point(p) x 4096)`
-(forza2dsf.encode_vertex), so a built triangle lies on the Forza triangle it was made
+(forza2dsf.vertices.encode_vertices_batch), so a built triangle lies on the Forza triangle it was made
 from: on it exactly for the triangles add_geometry copies, inside it for the pieces
 the converter cuts out of one (cutout's badges, damage.split_exposed). The match is
 the Forza triangle every corner of the built one lies on: per built triangle, the

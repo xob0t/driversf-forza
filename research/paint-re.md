@@ -366,7 +366,7 @@ copy. This answers round 1's open item ("the exact 3D colour-grade LUTs were not
 Which `idColourGrading` picks which of the 64 was not traced.
 
 Before the dump, `paint_model.py grade` fitted a 16³ table from 98 dumped frame pairs (Reinhard
-output against the back buffer, central three quarters of the frame; `tools/re/paint_grade.json`,
+output against the back buffer, central three quarters of the frame; `src/dsfforza/data/paint_grade.json`,
 used when `DSF_GAME_DIR` isn't set). Where the frames had colours it agrees with the game's:
 the grey diagonal within 10 / 255 and the red axis within 2 ((211, 27, 31) against
 (209, 27, 31) at full red). Elsewhere in the cube it is extrapolation (mean 21 / 255 off in
@@ -547,7 +547,7 @@ numeric, budget, tooling). Nothing is changed here.
 | `g_hCustomFresnelPower` | 1.0 | unknown | inferred (0.5 overshoots the middle, section 6) | #528 |
 | `pick_colours` past 14 colours | farthest point in squared sRGB, +400 for a different metallic flag | fitted | a chosen metric | #528 |
 | `MAX_COLOURS` | 14 | unknown | vanilla's largest palette; no engine limit cited (`install` already drops what doesn't fit the NONR buffer) | #528 |
-| The grade without the game (`GRADE_FIT`, `tools/re/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
+| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
 
 ### Derived or choice (kept)
 

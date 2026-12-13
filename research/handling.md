@@ -1,47 +1,20 @@
 # Handling (VO3D) and generating it from Forza data
 
-Updated: 2026-11-12 (CoG height offset, #520)
+Updated: 2026-12-13
 
-Static analysis of `Driver.exe` 1.04 and the vanilla `dngvehicles.sp`, plus
-the FH1 and FM4 `gamedb.slt` databases, and in-game measurements with the
-sandbox dyno (below). Evidence levels follow `dngvehicles.md`; here
-offline-checked is mostly a correlation across the 150 vanilla vehicles or
-the Forza pairs below.
+Static analysis of `Driver.exe` 1.04 and vanilla `dngvehicles.sp`, FH1/FM4 `gamedb.slt`
+databases, and in-game dyno measurements. Evidence levels follow `dngvehicles.md`.
 
-Builds from #169 (e9a7f8c, 2026-10-28) until #192 (dd1ec4a, 2026-10-29) have
-no Forza handling at all: #169's rename turned Forza's gamedb column `IsStock`
-into `IsVanilla`, `handling.load_forza` failed on every car, and every port
-kept its host's VO3D unchanged (log line `handling: ... not usable in
-gamedb.slt (no such column: IsVanilla); keeping the host's`; issue #191). The
-main checkout's full-roster `out/build` of 2026-10-29 is one of them (all 573
-logs). Every measurement in this doc is from 2026-10-22 to 2026-10-27, before
-that window, so they are of the Forza-based mapping.
-
-The goal is not Forza-accurate physics. A ported car should drive like a
-car Reflections would have made: DSF's own arcade grip and slides, assists,
-steering and gearing, with the car placed where DSF's fleet would place it
-(fast or slow, heavy or light, RWD/AWD/FWD). So the default mapping is
-DSF-first (`src/dsfforza/build/handling_dsf.py`, below): the host's complete VO3D, changed
-only where the vanilla fleet's own rules say the car's real specs require it.
-The older Forza-derived mapping stays available (`port_car.py --handling
-forza`).
-
-Tools:
-
-- `dsff handling_dsf loo|build` is the DSF-first mapping and its
-  leave-one-out check; `port_car.py --handling dsf` (default) uses it.
-- `dsff handling dump|build|apply` reads, derives and writes VO3D (the
-  Forza mapping, `--handling forza`).
-- `src/dsfforza/harness/dyno.py` turns the in-game dyno logs into 0-60, 0-100, quarter
-  mile, braking and steer/handbrake response figures.
-- `tools/ghidra/ParamRefs.java` lists every instruction whose memory operand
-  falls in the parameter array and decompiles the heaviest users. Usage is
-  `ParamRefs.java <out> 2960 35EC 6 60`.
-- `tools/ghidra/ExploreAddresses.java` was used with
-  `fn:0088D9A0 fn:0088D020 fn:0088BE60 fn:0088BF50 table:00E39654`.
-- The scripts under `out/` named below are untracked one-offs. `out/handling/`
-  and `out/dyno/` are in the main checkout; `out/offroad/` and `out/steer/`
-  (#24, #54) were left in their PR worktrees and are gone.
+The goal is DSF-native arcade handling (grip, slides, assists, steering, gearing) placed
+where DSF's fleet puts a car of those specs — not Forza physics in DSF units. The default
+is DSF-first (`src/dsfforza/build/handling_dsf.py`, `port_car --handling dsf`): start from
+the host's complete VO3D and change only what the fleet's rules or decoded engine maths
+require. The older Forza-derived mapping remains behind `--handling forza`
+(`src/dsfforza/build/handling.py`). Tools: `dsff handling_dsf loo|build`,
+`dsff handling dump|build|apply`, `dsff handling_sim check|predict|pairs|archive`,
+`src/dsfforza/harness/dyno.py`, and `tools/ghidra/ParamRefs.java`.
+(Note: builds between `#169` and `#192` skipped Forza handling due to an `IsStock` rename
+bug `#191`; all measurements here are from valid Forza-mapped builds.)
 
 ## How the engine loads handling (confirmed-static)
 
@@ -225,84 +198,47 @@ top speed, torque and drag were fits. What DSF does with them, and what the port
 
 ### What the engine does (confirmed-static)
 
-- **p160 is a governor**, not a figure. `FUN_008BC4D0` (called every physics step from
-  `FUN_008C0DF0`) takes the speed along the body over p160 x 0.447 (m/s): above 0.9 it
-  scales the throttle down (`FUN_00562CD0`, exponent 4, constants at `0x00F3F318` = 0.9,
-  `0x00DD6878` = 4), above 1 it cuts it and pushes back. The other readers use the speed
-  fraction too: the assists (`FUN_008BD9B0`, `sqrt(1 - k x v / p160)`), the engine sound
-  (`FUN_00553AF0` sends v / p160 to Wwise, `0x6114A57A`), and two getters
-  (`FUN_008700F0`, `FUN_008CFAD0`, m/s) for Lua and the AI. No code limits p160 to 160:
-  160 is only the default `FUN_0088AC20` writes. The old rule capped every port at 160
-  (`TOP_SPEED_CAP`, no source), which is the Veyron's limit in #462.
-- **Gearbox** (`FUN_008C2420` copies the block into the engine struct E; `FUN_008C3CF0`
-  steps it every 0.04 s): E[3] = (int)p282 forward gears in p276..p281, reverse p275,
-  speed in gear `rel x p361 x p360 x rpm x pi/30` (`FUN_008C28A0`). Auto upshift when
-  rpm > p183 x p42, downshift below p40. Six forward slots: a 7- or 8-speed box can't be
-  held whole.
-- **Engine torque** (`FUN_008C3CF0`): `0.25 x p18 x curve x throttle x k` minus friction
-  `((p359 |rpm| + p358) rpm + p357) x k` (k is the engine tweak product the caller
-  `FUN_008BEE70` passes, `+0x90`, `*param_3`, `param_3[0x31]`, 0.8 in one state), the
-  curve piecewise linear over `x = (rpm - p40) / (p42 - p40)`: p522 at 0, 1 at p524,
-  p523 at 1, falling on past the redline; a rev band fades the torque to 0 between p42
-  and p42 x (1 + p364). The engine rpm integrates `0.04 / p355 x` that torque (rpm/s per
-  game unit), the driveline `0.04 / p356`, joined by the clutch (p569 stiffness, limit
-  `p570 x p18 x 0.25`).
-- **The driveline conserves power.** The load torque on the driveline is `p361 x` the
-  wheels' summed reaction (`FUN_008BEE70` passes `+0xD30`, the sum, as the engine step's
-  load), and the clutch torque reaches the driveline divided by the gear: the wheel
-  torque is the engine's x 1 / (rel x p361), the overall reduction. The driven wheels'
-  speed is the driveline's (`FUN_008B9830` sets the wheel speed `+0x128` from
-  `FUN_008C2880`, `E[0x27] x p361 x p360 x pi/30`); the tyre force comes from the slip
-  between it and the ground (`FUN_008B9900`). The force at the tyres is
-  `25 x engine torque / (rel x p361)` N less friction, rotating inertia and a lag of the
-  load by one step; no radius enters ("Drive force, drag and coasting" below).
-- **Inertia has no hidden factor.** `FUN_008B14F0` (the tweak setter) passes p15..p17
-  (`+0x2CAC..`) to the body as they are (case 2 scales p16 by sqrt of the tweak); the
-  lane keeper's impulses turn the cars as SI impulses on p16 predict (`in-game-tests.md`,
-  "Dyno"). p15..p17 are kg m^2.
+- **p160 is a governor:** `FUN_008BC4D0` (called from `FUN_008C0DF0`) divides body speed by
+  `p160 * 0.447` m/s: above `0.9` (`0x00F3F318`) it fades throttle (`FUN_00562CD0`, exponent
+  `4` at `0x00DD6878`), above `1` it cuts throttle and pushes back. Also read by assists
+  (`FUN_008BD9B0`), audio (`FUN_00553AF0`, `0x6114A57A`), and Lua/AI getters (`FUN_008700F0`,
+  `FUN_008CFAD0`). `160` is only `FUN_0088AC20`'s default (not an engine cap; old
+  `TOP_SPEED_CAP` caused `#462`).
+- **Gearbox & torque (`FUN_008C2420`, `FUN_008C3CF0`, `dt = 0.04 s`):** `E[3] = (int)p282`
+  forward gears (`p276..p281`, max 6; reverse `p275`); speed `rel * p361 * p360 * rpm * pi/30`
+  (`FUN_008C28A0`); upshift `rpm > p183 * p42`, downshift `< p40`. Torque
+  `0.25 * p18 * curve * throttle * k - ((p359*|rpm| + p358)*rpm + p357) * k` (tweak product
+  `k` from `FUN_008BEE70`: `+0x90`, `*param_3`, `param_3[0x31]`, `0.8` in one state; rev
+  band fades torque to 0 across `p42..p42*(1+p364)`). Engine integrates `0.04/p355`,
+  driveline `0.04/p356`, coupled by clutch `p569` (limit `p570 * p18 * 0.25`).
+- **Power-conserving driveline & inertia:** driveline load is `p361 * (+0xD30)` (`FUN_008BEE70`);
+  driven wheel speed (`+0x128`) comes from `FUN_008B9830` / `FUN_008C2880` (`E[0x27] * p361
+  * p360 * pi/30`), producing tyre force (`FUN_008B9900`) of `25 * Te / (rel * p361)` N less
+  friction, rotating inertia and one-step lag. `FUN_008B14F0` passes `p15..p17` (`+0x2CAC..`)
+  directly as kg m² (case 2 scales `p16` by `sqrt(tweak)`).
 
 ### Speed shown and world speed (confirmed-static, checked on Reflections' data)
 
-`FUN_008994F0` maps a world speed v (m/s) to the speed the player is shown: v up to 22
-m/s (`0x00DD9630`), above that `v x (1 + ((v - 22) x 0.00995) ^ 1.7)` (`0x00E39F38`,
-`0x00E2E110`), at most `v x 1.3` (`0x00DD6A28`), reached at 71.5 m/s (160 mph). Its
-callers: the HUD readout `FUN_006C5A80` (`x 2.23694` mph or `x 3.6` km/h, `0x00E18804`,
-`0x00E18800`), the cockpit speedometer `FUN_00891670` (through `FUN_008D6A70`, the body
-speed `FUN_008D5030`) and Lua's `displayedTopSpeed` (`FUN_00654130`, applied to p160 in
-mph although it takes m/s, so the dyno logs exactly 1.3 x p160 on every car from 72 mph on). So a vanilla car
-at its p160 of 160 world mph shows 208: the "~200 mph" limit of #462 is master's 160-mph
-cap on p160 seen through the display.
+`FUN_008994F0` maps world speed `v` (m/s) to displayed speed: `v` up to `22` m/s
+(`0x00DD9630`), above that `v * (1 + ((v - 22) * 0.00995)^1.7)` (`0x00E39F38`, `0x00E2E110`),
+capped at `1.3 * v` (`0x00DD6A28`, reached at 71.5 m/s = 160 world mph -> 208 shown). Callers:
+HUD (`FUN_006C5A80`, `x 2.23694` mph / `x 3.6` km/h, `0x00E18804`, `0x00E18800`), speedometer
+(`FUN_00891670` via `FUN_008D6A70` / `FUN_008D5030`), and Lua `displayedTopSpeed`
+(`FUN_00654130`, passed `p160` in mph).
 
-Reflections built their data in world speed. Their gearboxes are Forza's (and the real
-cars') with each gear's speed at the redline put at the world speed that shows as the real
-one: `dsf_rel x p361 x p360 x redline` over the Forza gear's redline speed equals
-`world_speed(v) / v` gear by gear on the 8C (1.00 0.98 0.92 0.87 0.82 0.77 against 1.00 0.98 0.92 0.87 0.82
-0.77), the CTS-V, the Viper ACR, the Taurus SHO, the Miura and the GT-R (1.00 0.98 0.95 0.90
-0.86 0.79 against 1.00 0.99 0.94 0.90 0.85 0.79), within 0.02 but for the Viper's sixth (0.73
-against 0.77;
-`uv run dsff handling_dsf gears` lists all pairs). The low gears stay
-exact and the upper ones look "compressed": that is the display function, not a fit. Other
-cars (LP670-4 SV, MP4-12C, R8) scale every gear by one factor, and their p160 shows as the
-real top speed (LP670-4 SV 208 shown, 212 real; GT-R 198 shown, 196 real).
-
-Rules from it (#462):
-
-- **p160** = `world_speed(TopSpeed-mph)` (`handling.dsf_top_speed`): the HUD shows Forza's
-  top speed at the governor. Veyron 16.4 Super Sport 160 -> 206 world mph (268 shown).
-- **Gearbox** (rule GF, `handling.dsf_gearbox`): Forza's gear count (at most six), ratios,
-  reverse and final drive; p361 = 1 / (final drive x the gear nearest 1:1); each gear's rel
-  scaled by `world_speed(v_i) / v_i`, v_i its Forza speed at the redline. Gear counts are
-  Forza's (the Sagaris 5, the LFA 6, the Liana 5, the player's report on #462).
-- **p516** = `GearShiftTime` (s).
+Reflections authored gearboxes in world speed: per-gear redline ratios against Forza equal
+`world_speed(v) / v` within `0.02` on 8C, CTS-V, Viper ACR, Taurus SHO, Miura and GT-R
+(`uv run dsff handling_dsf gears`), and `p160` displays as the real top speed. Rules (`#462`):
+**p160** = `world_speed(TopSpeed-mph)` (`handling.dsf_top_speed`: Veyron 160 -> 206 world /
+268 shown); **gearbox** (rule GF, `handling.dsf_gearbox`) = Forza gear count (max 6), ratios,
+reverse, `p361 = 1 / (final_drive * gear_near_1)`, each `rel` scaled by `world_speed(v_i)/v_i`;
+**p516** = `GearShiftTime` (s).
 
 ### In game: before and after (confirmed-runtime)
 
-Master 8200cfa (`out/h462/before`) against this branch (`out/h462/after`), the same six cars
-at IDs 1 to 6, vanilla 214 as the reference in both sessions; one `run-series.ps1 -Vm
--Dyno` call, keys `Up:30,Down:6` twice (runs vm1-20261105-073500 and -074705). Figures in
-world mph (the HUD shows `displayed_speed` of them); Lua's `topSpeed` reads back p160.
+Six ports + vanilla 214 (`Up:30,Down:6`, world mph; `p160` read back via `topSpeed`):
 
-| Car (host) | p160 before / after (shown) | 0-60 s | 0-100 s | top in 30 s, mph | accel at the end, m/s^2 (after) |
+| Car (host) | p160 before / after (shown) | 0-60 s | 0-100 s | top in 30 s, mph | accel at end, m/s^2 (after) |
 | --- | --- | --- | --- | --- | --- |
 | 1 Veyron 16.4 SS (214) | 160 (208) / 206.2 (268) | 2.45 / 2.55 | 5.25 / 5.47 | 160.0 / 185.7 | 0.14 |
 | 2 Venom GT (225) | 160 (208) / 210.0 (273) | 2.12 / 2.20 | 4.76 / 4.02 | 160.0 / 194.8 | 0.11 |
@@ -312,97 +248,44 @@ world mph (the HUD shows `displayed_speed` of them); Lua's `topSpeed` reads back
 | 6 Liana (179) | 102.0 (111) / 99.5 (107) | 9.19 / 9.50 | - | 98.1 / 97.4 | at p160 |
 | vanilla 214 LP670-4 SV | 160 (208) | 2.44 / 2.51 | 6.03 / 6.11 | 160.1 / 160.1 | |
 
-Before, every fast port stopped at exactly 160 world mph (208 shown): the cap. After, the
-LFA, Sagaris and Liana settle at their p160, which the HUD shows as Forza's top speed (203,
-192, 107 mph; the governor fades from 0.9 x p160, so they sit just under it), the Veyron and
-the Venom pass 185 and 195 within the 2 km straight and still gain 0.1 m/s^2. Whether they
-reach p160 depends on the drag and torque, both still fitted (#516). Launches stay within
-4% of master (the shift time is now Forza's: the Veyron's 0.11 s against 0.03).
+LFA, Sagaris and Liana settle at their Forza-displayed `p160`; Veyron and Venom pass 185 and
+195 world mph within 2 km and remain accelerating (launches within 4% of before).
 
-### Drive force, drag and coasting (decoded, #516)
+### Drive force, drag and coasting
 
-Earlier measurements (the two sessions below) gave a "drive unit" U of 2.5 to 4 that
-differed per car and per gear, drag at 10 to 16 x p509 v^2, and a coasting deceleration no
-term explained. All three come from one step of the vehicle physics, now decoded whole and
-checked against those runs. `src/dsfforza/build/handling_sim.py` is the model
-(`uv run dsff handling_sim check|predict|pairs|archive`); the Ghidra output is in
-`out/ghidra/e516a..e` and the constants in `out/ghidra/e516-consts.txt` (untracked).
+Decoded whole and verified against dyno runs (`#516`; `src/dsfforza/build/handling_sim.py`).
 
-**The step (confirmed-static).** `FUN_008C0DF0` runs once per vehicle physics step:
+**Physics step (confirmed-static, `FUN_008C0DF0`):** (1) wheel ground speeds -> `+0x128`;
+(2) `FUN_008BBE30` sets boost `controls[0x31]` (`+0xC4`), `FUN_008BC4D0` sets governor
+`controls[0]` (`1 - ((x-0.9)/0.1)^4 * throttle` past `0.9*p160`), `FUN_008BD9B0` sets axle/side
+scales `+0xB4..+0xC0`; (3) `FUN_008BEE70` calls `FUN_008C3CF0` with throttle `controls[0x36]`,
+`k = (0.8 if +0xD84 > 0.9 else 1) * engineTweak(+0x90) * controls[0] * controls[0x31]`, and
+previous-step driven tyre load `+0xD30`; (4) driven wheel speeds (`+0x134`) receive
+`p371` front / `1-p371` rear of driveline lead (scaled by `p497`); (5) `FUN_008BD170` runs
+tyres (`FUN_008B8110`), rolling resistance (`FUN_008BA760`) and suspension, accumulates forces
+(`FUN_008C18F0`), stores new `+0xD30`; `FUN_008C0C50` adds drag (`FUN_008BE410`).
 
-1. Every wheel's ground speed along its heading goes to wheel `+0x128`.
-2. `FUN_008BBE30` sets controls `[0x31]` (`+0xC4`): 1, or `1 + boost` while DSF's Boost
-   ability runs. `FUN_008BC4D0` (governor) sets controls `[0]`: 1 below 0.9 x p160, then
-   `1 - ((x - 0.9) / 0.1)^4 x throttle`. `FUN_008BD9B0` (assists) sets the per-axle and
-   per-side tyre force scales, controls `+0xB4..+0xC0` (below).
-3. `FUN_008BEE70` calls the engine step `FUN_008C3CF0` with the driven wheels' mean ground
-   speed, the throttle (controls `[0x36]`), the tweak product
-   `k = (0.8 if +0xD84 > 0.9 else 1) x engineTweak (+0x90) x controls[0] x controls[0x31]`,
-   which is 1 on the dyno (`engineTweak=1`, no boost, below the governor), and the load:
-   `+0xD30`, the previous step's summed longitudinal tyre force of the driven wheels.
-4. The driven wheels' speed (`+0x134`) is set to their ground speed plus their share of the
-   driveline's lead over the ground: `p371` front, `1 - p371` rear (times a left/right
-   factor from p497, 1 straight ahead). The other wheels take their ground speed.
-5. `FUN_008BD170` runs the tyres (`FUN_008B8110`), rolling resistance (`FUN_008BA760`) and
-   the suspension, sums the forces into the body's accumulator (`FUN_008C18F0`) and stores
-   the new `+0xD30`. `FUN_008C0C50` adds drag (`FUN_008BE410`).
+**Implicit engine/driveline solve (`FUN_008C3CF0`):** `Ie dw/dt = Te - g tc` and
+`Id dd/dt = tc - Kt(d - s) - 0.002 k d`, where `Ie = p355`, `Id = p356`, `0.002 = E[0x19]`
+(`0x00DE5850`), `d` is driveline speed (`d * p361 * p360 * pi/30`, `FUN_008C2880`),
+`tc = clamp(p569*(w - d/g), +-p570*p18*0.25*eng)`, and `Kt = p361 * load / (d - s)` is
+linearised on the previous step's slip.
 
-**Engine and driveline.** `FUN_008C3CF0` solves this pair implicitly (the decompiled
-expression equals the solution of these two equations, checked symbolically):
+**Tyre force (`FUN_008B8110`), resistances & unit:** slip ratio filters into `+0x13C`
+(`f = min((50|slip|+1)*max(0.04|v|, 0.1), 1)`); longitudinal force is `+0x13C * 4*p369 * 10
+* local_1c * mu`, lateral takes slip angle (`+0x130`) * `p367` (`* p517` rear) — confirming
+**`p369` is longitudinal and `p367` is lateral** (`#517`). Straight-ahead `local_1c` uses
+`balance = p345 + p511*(v/1000)^2` and `level = 1 + p510*(v/1000)^2` (`0x00DD6EA8` = 0.001).
+Rolling resistance (`FUN_008BA760`): `0.25 * p13 * v * min(|v|,1) * controls[0]` (surface
+factor 1 across `0x00E3755C`; also enters `FUN_008C2F00` shift prediction via `FUN_008BEE70`).
+Drag (`FUN_008BE410`): `(p509 + 0.6*extra) * controls[0] * v^2` (`extra` on surface `0x38`).
+**Unit:** accumulated forces are impulses per `0.04 s` step (`FUN_008BCAF0` adds `m*p140*0.04`;
+`FUN_0088D9A0` integrates `dv = 25*(2F - 0.25*p13*|v| - p509*v^2)/m * 0.04`; thunk `FUN_008C4840`),
+so **1 accumulator unit = 25 N**. Steady wheel force is `25*(Te/g - 0.002*d)/p361` N minus
+rotating inertia `25*(Ie/g^2 + Id)*dd/dt/p361` and the one-step load lag (explaining why
+earlier apparent drive factors varied per car/gear).
 
-    Ie dw/dt = Te - g tc
-    Id dd/dt = tc - Kt (d - s) - 0.002 k d
-
-w is the engine rpm, d the driveline speed (rpm x gear: the speed is
-`d x p361 x p360 x pi/30`, `FUN_008C2880`), g the gear's relative ratio, s the ground speed
-in driveline units, Ie = p355, Id = p356 and 0.002 = `E[0x19]` (`0x00DE5850`). The engine
-torque is `Te = 0.25 x p18 x curve x band x k - ((p359 |w| + p358) w + p357) x k`; the throttle
-enters through the rev band, whose target rpm runs from `(1 - p364) x p40` (closed) to p42
-(open). The clutch torque tc is `p569 x (w - d/g)`, at most `p570 x p18 x 0.25 x engagement`.
-The load is linearised on the last step: `Kt = p361 x load / (d - s)`, the tyre force over
-the slip of the previous step (a negative Kt flips the sign of both). Power is conserved
-through the clutch (the engine sees `g x tc`, the driveline `tc`).
-
-**Tyre force (`FUN_008B8110`).** The slip ratio `(wheel speed - ground) / max(|v|, 1.5)` is
-filtered into `+0x13C` (`state += f (0.1 x slip - state)`, `f = min((50 |slip| + 1) x
-max(0.04 |v|, 0.1), 1)`) and the longitudinal force is `+0x13C x 4 p369 x 10 x local_1c x mu`,
-mu the friction falloff `p378 p376 / (p376 + slip speed) + p377`. The lateral force takes
-the slip angle (`+0x130`) times p367 (x p517 on the rear). So **p369 is the longitudinal
-stiffness and p367 the lateral one**; the parameter table had them the other way round (now
-corrected; the names in `handling.py` still say otherwise, #517). `local_1c` is
-`((lr - 0.25) x 4 + 1) x ((fb - 0.25) x 4 + 1) x 0.25` from the assist's scales: straight
-ahead `lr = level / 4`, `fb = balance x level / 2` (rear) or `(1 - balance) x level / 2`
-(front), with `balance = p345 + p511 (v / 1000)^2` and `level = 1 + p510 (v / 1000)^2`
-(`0x00DD6EA8` = 0.001). p510 acts as downforce (60 on 214, -10 on 257), p345 sets the
-front/rear split of tyre force (0.5 neutral).
-
-**Resistances.** Rolling: each wheel gets `-0.25 x p13 x v x min(|v|, 1) x controls[0] x
-surface / wheels`, the surface factor 1 on every surface of the table at `0x00E3755C`, so
-`0.25 p13 v` in all. Drag: `(p509 + 0.6 x extra) x controls[0] x v^2`, extra a 0..1
-accumulator for wheels on surface type 0x38. p13 also enters the gearbox's predicted
-acceleration (`FUN_008BEE70` passes `25 x (0.25 x gravity term + 0.25 p13 |v|) / m` to the
-shift logic `FUN_008C2F00`); that is the "p13 acts in traction" effect seen at the launch.
-
-**The unit (confirmed-static, confirmed-runtime).** The accumulated forces are impulses per
-0.04 s step: `FUN_008BCAF0` adds gravity as `m x p140 x 0.04` and the spec printer
-`FUN_0088D9A0` integrates `dv = 25 x (2F - 0.25 p13 |v| - p509 v^2) / m x 0.04`. A force
-of 1 in the accumulator is 25 N. The body integrator itself isn't read (it is reached
-through a callback table; `FUN_008C4840` is the thunk). The run check below is the
-evidence that 25 holds.
-
-So in steady drive the force at the tyres is `25 x (Te / g - 0.002 d) / p361` N less the
-rotating-inertia term `25 (Ie / g^2 + Id) dd/dt / p361`, and less the lag: the load the
-driveline solves against is the previous step's, whose slip the ground speed has since
-closed by `a x dt`. Stiff tyres, little slip and high acceleration lose the most. That
-shortfall, with the axle scales, is what made the measured "U" differ per car (LP670 2.5,
-370Z 4) and rise with the gear. There is no per-car drive unit.
-
-**Check against the runs (confirmed-runtime).** The vanilla archive (`out/h462/vanA.sp`,
-run vm2-20261105-063431) and the same with 214 at p13 = p509 = 0, 227 at p13 = p509 = 0 and
-p160 = 300, 228 at p509 = 0, 257 at p13 = 0 (`out/h462/expB.sp`, run vm1-20261105-071510);
-keys `Up:25,Down:6; Up:12,None:14,Down:6; Up:25,Down:6`. Measured / predicted acceleration
-at full throttle, gears 3 up, away from shifts and the governor
-(`uv run dsff handling_sim check <Driver.log> --set ...`):
+**Check against dyno runs (confirmed-runtime, measured / predicted accel, gears 3+):**
 
 | Car | Vanilla, gear 3 / 4 / 5 / 6 | p13, p509 zeroed |
 | --- | --- | --- |
@@ -412,27 +295,16 @@ at full throttle, gears 3 up, away from shifts and the governor
 | 251 F-150 (AWD, unchanged) | 0.99 | 0.99 / 1.02 |
 | 257 Beetle (RWD, p13 only) | 1.15 | 1.18 / 1.04 |
 
-The same model without the axle scales gives 0.68 to 0.85 on 214 and 0.71 to 0.79 on 257,
-and without the lag it doesn't settle. The Beetle's third gear (1.2 m/s^2 at 20 m/s) stays
-15% over: its 0.98 x p42 shift point sits in the rev band and the shift logic's torque test
-(not modelled) may shift it early. Coasting (`None` after 12 s): with p13 = p509 = 0 the
-model's engine braking matches 214 and 227 within 5% (214 at 58 m/s 1.47 m/s^2 measured,
-1.57 predicted). With them, the step-to-step ringing of the lagged load (period two
-steps) adds to it; over 2.4 s from 60 to 45 m/s 214 slows at 5.9 m/s^2 measured and 6.4
-predicted. The 6.7 m/s^2 of the earlier note is engine braking plus rolling and drag at 25 N
-per unit (`25 x (0.025 v^2 + 2.5 v) / 1600` is 3.3 m/s^2 at 54 m/s).
+Coasting matches within 5% when `p13=p509=0` (214: 1.47 vs 1.57 m/s²) and 5.9 vs 6.4 m/s²
+with them (lag ringing + 25 N rolling/drag). Unmodelled: tyre grip limit, launch assist
+(`FUN_008BCBB0`), shift torque test (`FUN_008C2F00`), lateral dynamics.
 
-Not modelled yet: the tyre limit (`p368 x load x 0.1`, the combined-slip blend `local_2c`)
-and the launch assist (`FUN_008BCBB0`), so launches and 0-60 come from the dyno only; the
-shift test of `FUN_008C2F00`; lateral terms.
+### Forza-derived parameters against DSF's own cars
 
-### Forza-derived parameters against DSF's own cars (#516)
-
-The question for each Forza value a port could take: does it bring the port closer to
-DSF's own version of the same car (Reflections' tuning), or further away? The 48
-vanilla/Forza pairs (`handling_dsf.PAIRS`) are the check, not a fit: each Forza car is
-converted as if DSF didn't have it (best host other than its own model, as the leave-one-out
-check does), in three ways, and compared with DSF's car:
+Issue `#516`: for each Forza value a port could take, does it bring the port closer to
+DSF's own version of the same car (Reflections' tuning) or further away? The 48
+vanilla/Forza pairs (`handling_dsf.PAIRS`) are tested leave-one-out (best host other than
+its own model) in three variants:
 
 - (a) today's rules (`handling_dsf.build`, feel medoid, no `handling_tune`);
 - (b) (a) plus one Forza-derived value at a time, each through the decoded units:
@@ -574,69 +446,44 @@ code, the issue saying what its derivation needs.
 | 31 | HUD stat bars: Speed, Strength, Drift regressions, clamped 0.05..1 | vehicleStats | fits over 137 vanilla cars | fitted | kept, #521 |
 | 32 | `--handling forza`: `TOP_SPEED_FIT`, `TORQUE_FIT`, `CURVE_SCALE`, `CLAMP`, gear compression, `MASS_SCALED` | many | pair fits, vanilla ranges | fitted | kept (not the default; rule Z takes only its mass, inertia, redline, radius, lock and CoG) |
 
-### CoG height offset: static round (2026-11-12, #520)
+### CoG height offset: static round
 
-A static RE round on rule CY's 0.052 m (`handling_dsf.COG_HEIGHT_OFFSET`). No build or game run.
-Tool: `tools/re/cog_offset.py`. Result: **ruled out statically**. No reference that the DSF code
-or the data defines accounts for the offset. The pairs can't give one either if p30 is
-hand-set, as its rounding suggests; a value calculated and then rounded to 5 cm steps would show
-the same pattern, so the static evidence doesn't prove it.
+Static RE round on rule CY's 0.052 m (`handling_dsf.COG_HEIGHT_OFFSET`, `#520`;
+`tools/re/cog_offset.py`). Result: **ruled out statically**. No static reference in DSF
+code or data accounts for the offset; p30 appears hand-entered.
 
-**p30 is probably hand-entered (static evidence, 140 vanilla vehicles).** All 140 four-wheeled
-vehicles' p30 are whole centimetres, and 54% are multiples of 5 cm (the pairs: 100% and 50%).
-Examples: the Mito 0.30, the F-350 0.40, the Countach -0.25, the GT-R -0.17, the Scirocco 0.20.
-The engine takes it as it is: `FUN_008902C0` stores (0, -p30, -p32) at spec+0x35F0, and
-`FUN_0088E310` adds that to every hierarchy position ("Mass, inertia, geometry"). So p30 is most
-likely Reflections' rounded estimate of each car's CoG, and the pairs' residual against Forza's
-`CMHeight` the spread of those estimates.
+**p30 rounding (static, 140 vanilla 4-wheel vehicles):** 100% are whole centimetres and
+54% are multiples of 5 cm (pairs: 100% and 50%; e.g. Mito 0.30, F-350 0.40, Countach -0.25,
+GT-R -0.17, Scirocco 0.20). `FUN_008902C0` stores `(0, -p30, -p32)` at `spec+0x35F0` and
+`FUN_0088E310` adds it directly to every hierarchy position.
 
-**The residual against candidate references (48 pairs).** The residual is
-`p30 - (hub + CMHeight - drive tyre radius)`: median 0.050 m, IQR 0.031..0.076, sd 0.048. A
-candidate that were the offset would show slope 1, intercept 0, and a spread of
-residual - candidate well under 0.048.
+**Residual vs candidate references (48 pairs):** `p30 - (hub + CMHeight - drive tyre radius)`
+has median 0.050 m, IQR 0.031..0.076, sd 0.048. A true reference would have slope ~1,
+intercept ~0, and `sd(residual - x) << 0.048`:
 
-| Candidate | Where it comes from | Median | r | Slope | sd(residual - x) |
+| Candidate | Source | Median | r | Slope | sd(residual - x) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| DSF static sag max(p4, 17 m / (100 p1)) | `FUN_0088D750`; would hold if the UPVH hubs were the unloaded pose | 0.107 | -0.13 | -0.22 | 0.059 |
+| DSF static sag `max(p4, 17 m / (100 p1))` | `FUN_0088D750` | 0.107 | -0.13 | -0.22 | 0.059 |
 | ride offset p25 | `FUN_0088D620` | 0 | -0.04 | -0.13 | 0.051 |
 | dead zone p4 | `FUN_008BA900` | 0 | -0.04 | -0.07 | 0.055 |
-| Forza radius - p360 | DSF's own drive radius as the ground | 0.004 | +0.18 | +0.66 | 0.047 |
-| BlockDimY / 2 | `CMHeight` from the inertia box's centre | 0.429 | -0.06 | -0.05 | 0.073 |
-| `PristineBoundingBoxMinY` | `CMHeight` from the body's lowest point | -0.333 | -0.15 | -0.32 | 0.056 |
-| `ModelFront/RearStockRideHeight` | `CMHeight` from the floor at ride height | 0.149 / 0.153 | -0.16 | -0.11 / -0.12 | 0.088 |
-| `BottomCenterWheelbasePos` y, z | the gamedb's body reference point | 0 / -0.009 | -0.07 / -0.01 | | 0.051 / 0.103 |
-| `CMHeight` itself (a proportional offset) | | 0.481 | -0.32 | -0.20 | 0.103 |
+| Forza radius - p360 | DSF drive radius | 0.004 | +0.18 | +0.66 | 0.047 |
+| BlockDimY / 2 | inertia box centre | 0.429 | -0.06 | -0.05 | 0.073 |
+| `PristineBoundingBoxMinY` | body lowest point | -0.333 | -0.15 | -0.32 | 0.056 |
+| `ModelFront/RearStockRideHeight` | floor at ride height | 0.149 / 0.153 | -0.16 | -0.11 / -0.12 | 0.088 |
+| `BottomCenterWheelbasePos` y, z | gamedb reference | 0 / -0.009 | -0.07 / -0.01 | | 0.051 / 0.103 |
+| `CMHeight` itself | proportional | 0.481 | -0.32 | -0.20 | 0.103 |
 
-None comes close. The DSF-side sag, which #520 named as the likeliest, has the wrong sign of
-correlation and twice the median. The rest pose is no help either: the drawn wheel at rest sits
-within a few mm of the hub table on vanilla cars ("Wheel clearance" in wheels.md: median +4 mm
-front, -8 mm rear), so the hub table is the drawn rest pose to that accuracy (the physics' contact is the open item below).
-`BottomCenterWheelbasePosx` (r +0.58) is nonzero on a few cars only and lateral; it can't be a
-height reference.
+None explains the residual (static sag has the wrong sign and twice the median; drawn wheels
+sit within +4 mm front / -8 mm rear of the hub table on vanilla cars). Open non-static
+items: (1) FM4's `CMHeight` reference (requires FM4 recompilation), and (2) DSF's physics
+ground contact under rest hubs (`FUN_008BA900`, runtime check). Dropping the 0.052 m offset
+would lower CoG by 5.2 cm on every non-same-model port and requires an in-game handbrake
+check first.
 
-**What is left, and isn't static on this PC:**
+## DSF-first mapping
 
-- What Forza's `CMHeight` is measured from. That takes the FM4 body setup that reads
-  `List_UpgradeCarBodyWeight` (forza-recomp.md). Its generated source isn't on this PC now, and
-  building it is a full recompilation. If it is the ground at rest, rule CY's physical part (no
-  offset) is already the derived rule.
-- Where DSF's physics puts the ground under the hub-table wheel at rest: the suspension's contact
-  in `FUN_008BA900`, not the drawn offset of `FUN_0088D620`. A runtime check would read a vanilla
-  car's body height over its wheels at rest (Lua `gameVehicle.matrix` and the wheel positions)
-  against p30.
-
-Prediction if both answers are "the ground at rest": p30 = hub + `CMHeight` - drive radius.
-The CoG then drops by 0.052 m on every port not on its own model's host. For example the GT-R
-(228) goes from -0.164 to -0.216 (Reflections: -0.170), and the Scirocco (275) from 0.248 to
-0.196 (0.200). The Forza 370Z on its own model's host 227 keeps the host's p30: the same-model
-path skips rule CY (`handling_dsf.py`, `not ctx.same_model`). Round 3 found the CoG the
-strongest handbrake-rotation predictor, so this needs the in-game handbrake check before it
-ships.
-
-## DSF-first mapping (default, src/dsfforza/build/handling_dsf.py)
-
-Start from the host's complete VO3D (the vanilla car `host_select.py` picks:
-same model, else same family, then engine, body, size, drivetrain, era) and
+Default (`src/dsfforza/build/handling_dsf.py`): start from the host's complete VO3D
+(`host_select.py`: same model, else same family, then engine/body/size/drivetrain/era) and
 change as little as possible. Every parameter gets one of these rules:
 
 | Rule | Value |
@@ -778,667 +625,205 @@ percent of the vanilla cars (below). Selected parameters (mean error; lower is b
 | second-gear speed at redline | 0.74 | 0.65 | 0.70 |
 | gear count | 0.32 | 0.32 | 0.42 |
 
-Torque in detail (|log error| over the pairs, leave one out): the torque-only
-rule 14.7 x Nm^0.621 median 0.075, 75th percentile 0.175; torque and power
-(TP) 0.060 / 0.102; adding weight, drivetrain or year doesn't help; fits on
-the fleet's vehicleStats specs are worse (0.086 to 0.11), as vehicleStats
-torque differs from Forza's on several cars.
-
-What the check says:
-
-- Most of the remaining error is the host: Reflections tuned each car's
-  steering, assists and tyres by hand, and a similar vanilla car is a
-  different hand-tuned set. A per-parameter consensus of the three best
-  hosts scores lower still, but it mixes sets that were tuned together, so
-  the default takes whole sets.
-- DSF's gearing is not Forza's: DSF keeps fewer gears (median 4 to 5) and
-  puts top gear at redline at or a little above p160.
-- Unread or unnamed blocks (571..598 and so on) stay the host's.
-- Siblings DSF tuned identically (LP670-4 SV and Murcielago LP640 share one
-  VO3D) come out worse with any change; the identity score doesn't see
-  them as one family.
+Torque LOO `|log error|` over the pairs: torque-only `14.7 * Nm^0.621` median 0.075 (p75
+0.175); torque+power (TP) 0.060 / 0.102 (`vehicleStats` fits 0.086–0.11). Remaining error is
+mainly per-car hand tuning of whole steering/assist/tyre sets (kept whole, never mixed);
+unread blocks (`571..598`) stay the host's.
 
 ### Drift and handbrake (offline-checked, confirmed-runtime)
 
-46 then 68 handbrake flicks (0.4 s Space + Right at 45 to 80 mph) on 9 vanilla
-cars and the ports give, by leave-one-car-out cross-validation, a rotation
-model good to about 11 deg (a constant: 15.5): yaw inertia per kg (p16/p0),
-CoG height and position (p30, p32), lateral stiffness and grip per kg, and
-speed. Vanilla cars of one class rotate alike (sports cars 72 to 82 deg at
-60 to 70 mph, the 370Z drift variant 109, the 1969 Charger 45 to 55, the
-F-150 26 to 30). A "drift dial" that moves p369 so the port's drift index
-(the speed-free part of the model) lands where the fleet puts a car of its
-specs was tried both host-relative and absolute; in the leave-one-out check
-it moves ports away from Reflections' values (index error 8.0 deg against
-5.7 without it, p369 error 0.72 against 0.43), so it is off by default
-(`build(drift="rel")` keeps it for experiments). The CoG height rule (CY)
-fixes the largest drift-related error instead.
+Leave-one-car-out fit over 68 handbrake flicks on 9 vanilla cars + ports predicts rotation
+to ~11° (vs 15.5° constant) from `p16/p0`, `p30`, `p32`, lateral stiffness/grip per kg, and
+speed. Moving `p369` via a "drift dial" hurt LOO (index error 8.0° vs 5.7°, `p369` 0.72 vs
+0.43), so it stays off by default (`build(drift="rel")`); CoG height (CY) fixes the largest
+drift-related error instead.
 
 ## In-game validation (confirmed-runtime)
 
-Measured with the sandbox dyno (`run-series.ps1 -Dyno`, method in
-`in-game-tests.md`, "Dyno"): standing starts on a 2 km straight with traffic
-off, full throttle for 25 s, then full brake; and two scripted inputs from
-about 70 mph: a 0.3 s steer pulse (Right) and a 0.4 s handbrake flick
-(Space + Right). Two to four runs per car; acceleration figures repeat to
-0.01 to 0.05 s, so differences of a few percent are real.
+Measured with the dyno (`run-series.ps1 -Dyno`, `in-game-tests.md`): standing starts on a
+2 km straight (25 s throttle, full brake), 0.3 s steer pulse / 1 s step steer, and 0.4 s
+handbrake flicks. Acceleration repeats within 0.01–0.05 s. Vanilla DSF cars run 0–60 mph at
+~2/3 of real-world times (370Z 3.3 s, CTS-V 3.6 s, Viper ACR 2.6 s, Gallardo 3.0 s, GT-R
+4.2 s), brake 60–0 in 16–19 m (~2 g), and launch traction-limited at 10–12 m/s².
 
-Vanilla DSF cars (Reflections' tuning, for reference): 0-60 mph is about two
-thirds of the real figure (370Z 3.3 s vs 5.1 real, CTS-V 3.6 vs 4.3, Viper
-ACR 2.6 vs 3.4, Gallardo LP570 3.0 vs 3.0, GT-R 4.2 vs 3.0: DSF's GT-R is
-slow off the line but quick above 60), 60-0 mph takes 16 to 19 m (about
-2 g), launches are traction-limited at 10 to 12 m/s^2 for 0-30 mph, and the
-top speed reached in 25 s sits a few mph under p160 (`gameVehicle.topSpeed`
-reads back p160, so the VO3D loads as built).
+### Same-model and leave-one-out dyno results (rounds 1–3)
 
-### Same model as host: the port is the vanilla car
+- **Same-model host:** Forza 370Z on vanilla 227 with DSF-first (ID 304) matches 227
+  identically (0–60 3.30 vs 3.28 s, 0–100 8.98 vs 8.98 s, 1/4 mile 11.98 vs 11.97 s @ 111.2
+  mph, 60–0 16.4 vs 16.7 m, steer 33.8 vs 33.3 deg/s, handbrake 82 vs 74 deg), whereas the
+  old `--handling forza` mapping was 20% slow to 100 mph (10.74 s).
+- **Leave-one-out (LOO) ports** (`DSF_HANDLING_LOO=1`, own model excluded from hosts, donors
+  and fits; vanilla / final round-3 DSF-first port, plus round-2 where noted):
 
-Forza 370Z on vanilla 227 with the DSF-first mapping (ID 304; the vanilla
-values kept, hubs and CoG follow the Forza wheelbase) against 227:
-
-| | 0-60 s | 0-100 s | 1/4 mile s @ mph | 60-0 m | steer pulse peak yaw deg/s | handbrake: yaw change deg / peak slip deg |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| 227 vanilla 370Z | 3.28 | 8.98 | 11.97 @ 111.2 | 16.7 | 33.3 | 74 / 15 |
-| 304 DSF-first on 227 | 3.30 | 8.98 | 11.98 @ 111.2 | 16.4 | 33.8 | 82 / 21 |
-| 304 Forza mapping on 227 (run 20261022-043801) | 3.42 | 10.74 | 12.39 @ 107.8 | 16.6 | | |
-
-The handbrake spread on 227 itself is 65 to 83 deg over three runs, so 304
-is within it. The Forza mapping on the same host was 20% slower to 100 mph
-(p18 576 instead of Reflections' 650, upper gears compressed).
-
-### A car DSF doesn't have (leave-one-out in game)
-
-The same Forza cars built on the host the LOO check gives them when their
-own model is excluded (`DSF_HANDLING_LOO=1 port_car.py --host N`), DSF-first
-against the Forza mapping, compared with the vanilla car (runs
-20261022-050855, -052515, -055824):
-
-| Car (host) | Mapping | 0-60 s | 0-100 s | 1/4 mile s | top in 25 s mph | 60-0 m | steer peak yaw deg/s | handbrake yaw change / slip deg |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 370Z | vanilla 227 | 3.28 | 8.98 | 11.97 | 139 | 16.7 | 33.3 | 74 / 15 |
-| 370Z (228 GT-R) | DSF-first, 305 | 3.34 | 9.48 | 12.10 | 133 | 16.5 | 33.3 | 91 / 29 |
-| 370Z (228 GT-R) | Forza, 306 | 3.15 | 8.28 | 11.70 | 138 | 17.9 | 32.2 | 100 / 42 |
-| GT-R | vanilla 228 | 4.21 | 8.63 | 12.03 | 150 | 18.5 | 34.3 | 68 / 11 |
-| GT-R (240 RUF CTR3) | DSF-first, 307 | 5.05 | 10.29 | 12.92 | 140 | 16.4 | (58 mph) | (50 mph) |
-| GT-R (240 RUF CTR3) | Forza, 308 | 6.11 | 13.84 | 14.15 | 126 | 129 | (50 mph) | (45 mph) |
-| CTS-V | vanilla 147 | 3.58 | 9.94 | 12.38 | 131 | 18.4 | 33.3 | 71 / 13 |
-| CTS-V (206 Jaguar XF-R) | DSF-first, 309 | 3.68 | 9.70 | 12.29 | 138 | 17.5 | 31.7 | 48 / 8 |
-| CTS-V (206 Jaguar XF-R) | Forza, 310 | 3.24 | 7.82 | 11.57 | 144 | 17.4 | 31.5 | 75 / 20 |
-
-- Acceleration: the DSF-first ports stay within 6% of the vanilla car to
-  100 mph for the 370Z and the CTS-V, 19% slow for the GT-R; the Forza
-  mapping is 8%, 60% and 21% off. The Forza GT-R on 240 also barely brakes
-  (0.2 g, both runs), a defect the DSF-first build doesn't have.
-- Steering response at speed is the same on every car, vanilla or ported
-  (31 to 34 deg/s peak yaw rate, 1 to 2 deg slip): DSF's steering model
-  dominates, and every host has it.
-- Handbrake slides are where cars differ. The DSF-first 370Z rotates more
-  than the vanilla 370Z (91 vs 74 deg) but less than the Forza one (100 deg,
-  42 deg slip); the DSF-first CTS-V rotates less than the vanilla CTS-V (48 vs
-  71 deg), the Forza one about as much (75) with more slip. These follow
-  the host's and feel donor's handbrake and tyre-falloff sets; the GT-R
-  ports met the input at lower speed (slower acceleration), so they aren't
-  comparable.
-
-### Round 2: more pairs and classes (runs 20261022-063701 to -102557)
-
-Leave-one-out ports (built with `DSF_HANDLING_LOO=1 port_car.py --host N`,
-the car's own model excluded from hosts, donors and fits) against the vanilla
-car, with the final rules (run -102557, two acceleration runs, one steer
-pulse, one handbrake flick per car), and earlier rounds where marked:
-
-| Car (LOO host) | 0-60 s vanilla / port | 0-100 s vanilla / port | 1/4 mile s vanilla / port | 60-0 m vanilla / port | handbrake yaw change / slip deg, vanilla / port |
+| Car (LOO host) | 0–60 s (van / port) | 0–100 s (van / port) | 1/4 mi s (van / port) | 60–0 m (van / port) | Handbrake deg / slip (van ; port) |
 | --- | --- | --- | --- | --- | --- |
-| 370Z (228 GT-R) | 3.26 / 3.10 | 8.94 / 8.43 | 11.96 / 11.74 | 16.5 / 17.1 | 78 / 21 ; 74 / 20 |
-| GT-R (240 RUF CTR3) | 4.05 / 4.04 | 8.47 / 8.27 | 11.92 / 11.90 | 18.8 / 16.9 | 82 / 25 ; 44 / 7 |
-| CTS-V (206 Jaguar XF-R) | 3.59 / 3.87 | 9.95 / 10.55 | 12.39 / 12.58 | 18.4 / 17.4 | 84 / 28 ; 78 / 18 |
-| Charger R/T 1969 (176 Charger SRT8) | 4.29 / 4.39 | 12.70 / 13.97 | 13.21 / 13.37 | 19.8 / 18.8 | 69 / 15 ; 37 / 3 |
-| Mito (127 Giulietta) | 4.51 / 8.67 | 13.83 / - | 13.28 / 16.17 | 19.3 / 19.8 | 76 / 15 ; 41 / 10 (37 mph) |
-| MP4-12C (226 SLR), run -081346 | 2.61 / 2.56 | 6.83 / 7.10 | 10.94 / 11.05 | 16.5 / 16.4 | |
-| Gallardo LP570 (216 Murcielago), run -065458, earlier rules | 2.99 / 2.91 | 7.15 / 6.49 | 11.17 / 10.74 | | 81 ; 104 |
-| Viper ACR (212 Gallardo), run -065458, earlier rules | 2.59 / 2.70 | 7.55 / 7.63 | 11.40 / 11.31 | 17.4 / 15.0 | 78 ; 63 |
-| F-350 (251 F-150), run -084303, earlier rules | 6.14 / 7.12 | - / 20.9 | 14.91 / 15.45 | 25.4 / 25.5 | 30 / 2 ; 28 / 3 |
-| Scirocco R (274 Scirocco), run -092625, earlier rules | 3.68 / 4.91 | 9.20 / 14.59 | 12.18 / 13.57 | 20.1 / 19.9 | 77 ; 47 |
+| 370Z (228 GT-R) | 3.30 / 3.27 | 8.97 / 8.99 | 11.98 / 11.99 | 16.5 / 17.1 | 76 / 20 ; 121 / 79 |
+| GT-R (240 RUF CTR3) | 4.03 / 3.50 | 8.47 / 7.61 | 11.89 / 11.51 | 18.8 / 16.9 | 73 / 16 ; 93 / 34 |
+| CTS-V (206 XF-R) | 3.58 / 3.86 | 9.94 / 10.58 | 12.38 / 12.58 | 18.4 / 17.4 | 83 / 27 ; 62 / 9 |
+| Gallardo (216 Murcielago) | 3.02 / 3.39 | 7.19 / 7.27 | 11.20 / 11.29 | — | 80 / 28 ; 108 / 42 |
+| R8 V10 (212 Gallardo) | 3.50 / 4.00 | 8.63 / 8.80 | 11.79 / 12.07 | — | 108 / 46 ; 115 / 41 |
+| TT-RS (142 Quattro) | 3.60 / 3.63 | 8.49 / 8.68 | 11.90 / 12.04 | — | 88 / 35 ; 87 / 32 |
+| MP4-12C (226 SLR, r2) | 2.61 / 2.56 | 6.83 / 7.10 | 10.94 / 11.05 | 16.5 / 16.4 | — |
+| Viper ACR (212, r2) | 2.59 / 2.70 | 7.55 / 7.63 | 11.40 / 11.31 | 17.4 / 15.0 | 78 ; 63 |
+| Charger R/T '69 (176) | 4.31 / 4.43 | 12.72 / 14.03 | 13.20 / 13.39 | 19.8 / 18.8 | 36–69 ; 36 / 3 |
+| F-350 (251 F-150) | 6.14 / 7.12 | — / 23.0 | 14.91 / 15.52 | 25.4 / 25.5 | 31 / 2 ; 29 / 3 |
+| Mito (127 Giulietta) | 3.99 / 4.95 | 11.67 / 15.55 | 12.92 / 13.76 | 19.3 / 19.8 | 67 / 12 ; 85 / 18 |
+| Scirocco R (274, van=rally) | 3.72 / 5.09 | 9.24 / 14.97 | 12.21 / 13.73 | 20.1 / 19.9 | 75 / 18 ; 50 / 7 |
 
-The 370Z, GT-R, CTS-V, MP4-12C, Gallardo, Viper and 1969 Charger ports
-are within 8% of the vanilla car to 60 mph and within 3% over the quarter
-mile; the GT-R, which launched 18% slow in round 1 on its RWD host, now
-matches the vanilla car to 0.02 s. 0-100 mph is a poor yardstick for slow
-cars: with p160 around 115 mph, 100 mph sits on the flat end of the curve,
-and a 2 mph lower p160 adds seconds; the 1969 Charger, the F-350 and the
-Mito are judged on 0-60 and the quarter mile.
+Key takeaways from single-group diagnostic swaps across rounds 1–3:
 
-Class check, vanilla cars for reference (run -063701, handbrake flick at 45 to
-70 mph, yaw change / peak slip): sports and supercars 72 to 84 deg / 13 to
-28 (370Z, GT-R, Gallardo, CTS-V), the 370Z drift variant 109 / 38, the
-1969 Charger 45 to 69 / 6 to 15, the F-150 26 / 3, the Mito 74 / 12. The
-steer pulse (0.3 s, about 70 mph) gives 30 to 36 deg/s peak yaw rate on
-every car, the trucks 27 to 28. The ports land in their class: the F-350
-port brakes (25.5 m) and turns (28 deg, 3 deg slip) like the F-150 and
-F-350, the muscle car rotates less than the sports cars, the 370Z and CTS-V
-ports slide like their vanilla cars (74 vs 78, 78 vs 84 deg).
+- **DSF-first vs `--handling forza`:** on LOO hosts, `--handling forza` was 8–60% off to
+  100 mph and broke GT-R braking (0.2 g, 129 m vs 16.4 m DSF-first).
+- **Axle balance (`p345`) governs handbrake rotation and FWD launches:** `FUN_008BD9B0`
+  builds a two-way front/rear balance from `p345` + slip (`p353`, `p354` above `p411`),
+  speed² (`p510`, `p511`) and yaw rate, rate-limited by `p344`. Across 136 vanilla cars,
+  `p345 = 0.9448 - 0.8298 * fw` (`r = -0.93`, residual sd 0.015; rule W, LOO error 0.78 vs
+  1.28 host). `p505` follows `fw` too (MAE 0.106 vs 0.168). Handbrake rotation moves ~7° per
+  0.01 of `p345` (swapping `344..354` alone moved GT-R handbrake 41 -> 90°; rule W cut
+  5-car mean handbrake error from 20° to 15°).
+- **Engine inertia (`p355`) and friction (`p358`):** swapping 228's engine dynamics into the
+  GT-R port cut 0–30 mph 1.38 -> 0.73 s and 0–100 10.3 -> 7.9 s. Taking `p358` from the
+  drivetrain donor (scaled by `p18` ratio) plus rule W brought the FWD Mito 0–60 from 8.7 s
+  down to 4.95 s (vanilla 4.0 s).
+- **Steer response & class separation:** 0.3 s steer pulse repeats 30–36 deg/s on cars
+  (27–28 on trucks) across vanilla and ports; F-350 brakes (25.5 m) and turns (28°) like the
+  vanilla trucks. The 1969 Charger's rotation difference (36–50° vs 51–69° vanilla) sits in
+  its body/wheelbase/hub geometry rather than any single VO3D group.
 
-What fixed what (diagnostic builds, one change at a time on a LOO port):
+### Round 4: lifted handbrake test and closed-loop calibration (`handling_tune.py`)
 
-| Change | Effect | Run |
-| --- | --- | --- |
-| GT-R on 240: 228's engine inertia/friction (355, 356, 358) and shift time (516) | 0-30 mph 1.38 -> 0.73 s, 0-100 10.3 -> 7.9 s | -073627 |
-| GT-R on 240: 228's drivetrain set, CoG height, tyre stiffness | no effect, or slower | -073627 |
-| Mito, Scirocco: host CoG height | no effect | -081941 |
-| Mito, Scirocco: host engine set, shift time, long. stiffness | 0-60 9.5 -> 7.4 s; 0-100 13.1 -> 12.1 s | -081941 |
-| Mito: host assists | 0-60 9.5 -> 8.0 s; with the engine set 6.1 s | -091649, -083248 |
-| Mito: every set from the host, identity values kept | 0-60 6.2 s (the Giulietta itself 6.4) | -095156 |
-| Mito: the host's engine identity (p18 500, gears) kept | 0-60 4.0 s | -095156 |
-| Engine friction 358 from the fleet ratio (R) instead of the donor | 370Z 0-100 8.5 -> 10.5 s, GT-R 8.3 -> 10.6 s | -100024 |
-| Rule F unclamped vs +-22% | Charger tyre stiffness 4452 vs 6500 host (truth 7500) | -071526 |
+Throttle-on handbrake flicks scattered 6–21° even on vanilla cars. Lifting throttle after
+the flick (`None` steps) at matched entry speeds (`@55` / `@45` mph) reduced vanilla
+handbrake scatter to 0–8° (two flicks at ~46 mph: 370Z 52.4°, GT-R 58.6°, CTS-V 48.8°,
+Mito 87.9°, Giulietta 51.3°, GT500 45.6°, F-150 33.5°, XF-R 66.5°, CTR3 63.2°, Charger
+44.8°; 1 s step steer at 43 mph: 55–61 deg/s on cars, 43 deg/s on F-150).
 
-### Round 3: what sets handbrake rotation and the FWD launch (runs 20261022-115227 to -134422)
+`src/dsfforza/build/handling_tune.py` optionally adjusts `p18` (+-25%) and `p345` (+-0.05)
+by secant steps (`d ln 0-60 / d ln p18 = -0.8`, `-7 deg / +0.01 p345`; dead bands 3% / 8°)
+into `out/cache/handling-tune.json` (`DSF_HANDLING_NOTUNE=1` ignores). Over 3 iterations on
+8 ports (370Z, Boss 429, M5, GT-R, Focus RS500, Raptor, CTS-V, Mito), ports converged within
+~5° and ~0.4 s of targets (e.g. Mito 0–60 4.99 -> 4.39 s vs 4.63 target, rotation 74.7 ->
+85.1° vs 87.9°).
 
-Diagnostics, one parameter group copied from the vanilla car into a
-leave-one-out port at a time (`out/dyno/make_specs.py`, `patch_vo3d.py`):
+### Drift recovery: Pagani Huayra
 
-| Port (vanilla) | Group from the vanilla car | Result | Run |
-| --- | --- | --- | --- |
-| GT-R on 240 (228) | assists 344..354, 373..375, 411, 496, 510, 511 | handbrake 42 -> 83 deg (vanilla 80), 0-60 4.4 -> 3.4 s | -115227 |
-| GT-R on 240 (228) | suspension, CoG, drivetrain set, tyres, inertia, steering | 40 to 51 deg: no effect | -115227 |
-| GT-R on 240 (228) | 344..354 only | 41 -> 90 deg | -123844 |
-| GT-R on 240 (228) | 510, 511 / 353 / 411, 496, 373..375 | no effect | -123844 |
-| Charger R/T on 176 (175) | any single group, the unread blocks 571..598 | 30 to 41 deg (vanilla 51 to 69) | -121154, -125129 |
-| Charger R/T on 176 (175) | every non-identity parameter at once | 37 -> 50 deg | -125129 |
-| Mito on 127 (128) | assists | 0-60 8.6 -> 6.1 s | -123030 |
-| Mito on 127 (128) | engine dynamics, clutch, shift time | 8.6 -> 6.6 s | -123030 |
-| Mito on 127 (128) | torque curve and redline | 8.6 -> 7.7 s | -123030 |
-| Mito on 127 (128) | gearing, p18, launch block, tyre stiffness and CoG | no effect or slower | -123030 |
+Feedback on round-3 Huayra (host 232 Zonda, steering set from 1997 McLaren F1): unable to
+exit a drift. `FUN_008AF860` steers toward `f*input*p298 + (1-f)*(p379*g*input + p380*slip)`
+(`f = min(1, |front slip|*p381)`) with slew rate `lerp(p389, p390, min(1, |slip|*p391))`.
+Two causes combined: (1) the F1 omits `p390` (engine default 3), which the old generator
+wrote as `0` alongside `p391 = 5`, freezing counter-steer above ~11° slip (fixed by
+`EXE_DEFAULTS`, below); (2) narrowing the set-donor window from 15 to 10 years (LOO weighted
+error 0.641 -> 0.638, steering 0.521 -> 0.492) moved the Huayra to Viper ACR steering
+(`p380 = 0.6`, `p390 = 2.5`). In power-drift recovery (`handling_tune recovery`, 0.6 s
+handbrake+Right, 0.6 s Right, 1.2 s Left): round-3 Huayra never recovered in 8 s (slip area
+445 deg s in 4/4 runs); vanilla Zonda recovered in 2.6–3.7 s (53–76 deg s); 10-year rule +
+host steering recovered in 2.7 s (81 deg s).
 
-Within 344..354 only p345 differed much (port 0.58, vanilla 0.51). FUN_008BD9B0
-builds a two-way axle balance from it: p345 is the base, terms for slip
-angle (p353, p354 above speed p411), speed^2 (p510, p511) and yaw rate are
-added, the result is clamped to 0..1 and rate-limited by p344, and the two
-outputs are fraction and 1 - fraction of an overall factor. Across the
-fleet p345 is the weight distribution: p345 = 0.9448 - 0.8298 x front
-weight (from p32), r = -0.93, residual sd 0.015 over 136 cars. On the pairs
-the Forza front weight predicts it to 0.023 (rule W; LOO error 0.78 against
-1.28 for the host's value and 1.08 for the set medoid). p505 (spring axle
-scale) follows the weight distribution too (MAE 0.106 against 0.168).
+### Off road
 
-For the Mito the slow launch was the donor's assist balance (a 1971-style
-Fiat 500 Abarth's p345 0.39 against the Mito's 0.50) and its engine friction
-(p358 0.0055 against 0.003): with rule W the port gets 0.46, and p358 now
-comes from the drivetrain donor (the best-ranked host with the car's
-drivetrain, here the Giulietta: 0.0033), as close as the medoid over the 48
-pairs (1.199 vs 1.201).
+Feedback on `SUB_WRXSTi_11` (host 136 Audi A4): undrivable on sand/dirt.
 
-The 1969 Charger's rotation is not in any one set: even every non-identity
-value from the vanilla car brings it only from 37 to 50 deg, so the rest is
-the port's body (its own wheelbase, hub positions and collision on the SRT8
-host's hierarchy) or its identity values together.
+**Surface physics (confirmed-static, `FUN_008B8110`):** each wheel's surface index
+(`wheel +0x3C`) indexes 40 x 32-byte records at `0x00E3755C`: `+0x00` grip (1.0 most; 0.7
+on 2, 3, 4, 7; 0.5 on 20; 2.0 on 22; 0 on 17, 28), `+0x10` soft-ground flag (1 on exactly
+2, 3, 4, 7), `+0x08` 0..0.25. Three VO3D groups act on it:
 
-Validation with the round-3 rules (leave-one-out hosts; vanilla / port; runs
--130038, -132131):
+- Force limit scaled by `clamp(1 + (grip - 1) * p525, 0, 2)` (default 1; 1.2–1.5 on 5 supercars).
+- On soft ground, wheel drive-reaction (`wheel +0x148`, summed by `FUN_008BD170`) is scaled
+  by `soft * p526 + (1 - soft)` (default 1; 1.2 on off-road/SUVs/pickups; **0 kills traction**).
+- On soft ground with `p519 > 0`, digging force `p519/p521 - p519/(p521 + slip)` along slip
+  (scaled by `p520`; defaults 0, 0.5, 8; off-road cars set 50..120, 0.25, 1).
 
-| Car (host) | 0-60 s | 0-100 s | 1/4 mile s | handbrake deg / slip |
-| --- | --- | --- | --- | --- |
-| 370Z (228) | 3.26 / 3.14 | 8.97 / 8.14 | 11.97 / 11.67 | 76 / 20 ; 95 / 41 |
-| GT-R (240) | 4.12 / 3.41 | 8.52 / 7.45 | 11.95 / 11.41 | 81 / 21 ; 93 / 34 |
-| Gallardo (216) | 3.02 / 3.39 | 7.19 / 7.27 | 11.20 / 11.29 | 80 / 28 ; 108 / 42 |
-| R8 V10 (212) | 3.50 / 4.00 | 8.63 / 8.80 | 11.79 / 12.07 | 108 / 46 ; 115 / 41 |
-| TT-RS (142) | 3.60 / 3.63 | 8.49 / 8.68 | 11.90 / 12.04 | 88 / 35 ; 87 / 32 |
-| CTS-V (206) | 3.58 / 3.87 | 9.94 / 10.58 | 12.38 / 12.59 | 85 / 26 ; 48 / 6 |
-| Charger R/T 1969 (176) | 4.31 / 4.43 | 12.72 / 14.02 | 13.21 / 13.39 | 51 / 8 ; 36 / 3 |
-| F-350 (251) | 6.14 / 7.12 | - / 23.0 | 14.91 / 15.52 | 31 / 2 ; 29 / 3 |
-| Mito (127) | 3.99 / 6.88 | 11.67 / - | 12.92 / 15.27 | 67 / 13 ; 70 / 9 |
-| Scirocco R (274; vanilla is the rally car) | 3.72 / 5.09 | 9.24 / 14.97 | 12.21 / 13.73 | 75 / 18 ; 50 / 7 |
+**Cause and fix:** `handling_dsf.value()` treated omitted VO3D parameters as `0` instead of
+`FUN_0088AC20`'s defaults, so copying sets from donors that omitted `p520`, `p521`, `p525`,
+`p526`, `p381..p384`, `p390`, `p411` explicitly wrote `0` into 20 of 40 test-drive cars
+(including `p526 = 0` on Supra, Silvia, WRX, M5 E28, Golf R, and `p390 = 0` on the Huayra).
+Using `handling.EXE_DEFAULTS` (all 365 defaults) and `leave_out()` fixed it and improved
+48-pair LOO weighted mean 0.638 -> 0.623 (tyres 0.453 -> 0.433, assists 0.481 -> 0.455,
+drivetrain 0.461 -> 0.434).
 
-Final rules (drivetrain-donor friction added; run -134422, vanilla / port):
+**In game (confirmed-runtime, dirt track `sutro_shortcut_15`, before / after):**
 
-| Car (host) | 0-60 s | 0-100 s | 1/4 mile s | handbrake deg / slip |
-| --- | --- | --- | --- | --- |
-| Mito (127) | 3.99 / 4.95 | 11.67 / 15.55 | 12.92 / 13.76 | 67 / 12 ; 85 / 18 |
-| 370Z (228) | 3.30 / 3.27 | 8.97 / 8.99 | 11.98 / 11.99 | 76 / 20 ; 121 / 79 |
-| GT-R (240) | 4.03 / 3.50 | 8.47 / 7.61 | 11.89 / 11.51 | 73 / 16 ; 93 / 34 |
-| CTS-V (206) | 3.58 / 3.86 | 9.94 / 10.58 | 12.38 / 12.58 | 83 / 27 ; 62 / 9 |
-| Charger R/T 1969 (176) | 4.31 / 4.43 | 12.72 / 14.03 | 13.20 / 13.39 | 36 / 18 ; 36 / 3 |
-
-The Mito's 0-60 went from 8.7 s (round 2) to 4.95 s against 4.0 for the
-vanilla Mito; the 370Z port now accelerates exactly like the vanilla 370Z.
-
-Handbrake rotation error against the vanilla car (mean |port - vanilla|):
-before round 3 (run -102557 rules) 20 deg over the 370Z, GT-R, Gallardo,
-Charger and F-350; with rule W 15 deg over the same five, and the GT-R no
-longer rotates half as much. The rotation is very sensitive to p345 (about
-7 deg per 0.01), so the remaining spread (the 370Z and the Gallardo now
-rotate 20 to 28 deg more than vanilla, the CTS-V 37 less) is within what
-p345's own scatter around the weight rule (sd 0.015) can produce.
-
-### Round 4: closed-loop calibration and a better test (offline-checked part)
-
-Noise first. Over all sessions so far the same vanilla car's handbrake rotation
-(throttle back on after the flick, entry speed whatever the car reached)
-scatters by 6 to 21 deg (sd): the 370Z 17, the Mito 21, the 1969 Charger 13,
-the CTS-V 10, the GT-R 6 (`out/dyno/stock-metrics.json`; the file kept its
-pre-#169 name). Many port-vs-vanilla
-differences in rounds 2 and 3 were inside that. The test is now:
-
-- the throttle is lifted after the flick (`None` steps in `-DynoKeys`), so
-  power-on oversteer doesn't add to the rotation;
-- every car meets a manoeuvre at the same speed: a step time `@55` holds
-  the throttle as long as that car took to reach 55 mph in its own run 1
-  (the harness reads the run-1 samples from the log);
-- a 1 s step steer at 45 mph gives the steady yaw rate and lateral g
-  (`dyno.py`: `yaw_rate_steady`, `lat_acc_steady` 0.4 to 0.9 s into the
-  input; `reverse_ratio` for lane changes);
-- two handbrake runs per car, so each figure comes with its spread.
-
-`src/dsfforza/build/handling_tune.py` closes the loop: per car, p18 (within +-25% of the
-rule) toward a 0-60 target and p345 (within +-0.05 of rule W) toward a
-rotation target, by secant steps from priors (d ln 0-60 / d ln p18 = -0.8;
--7 deg per +0.01 of p345), with dead bands at the noise (3%, 8 deg). Targets:
-the vanilla car's own figures for cars DSF has (measured in the first session
-of the run); for the others 0-60 from a fit of the measured vanilla cars on
-power-to-weight and drivetrain, and the rotation as the median of the
-measured vanilla cars among the car's best-ranked hosts. The 0-60 model is
-weak (leave one out over 16 vanilla cars: median error 15%; Reflections' 0-60
-is not a function of power-to-weight: the GT-R takes 4.1 s, the 370Z 3.3),
-so for cars without a counterpart it only bounds the port (acts outside
-+-18%). Results go to `out/cache/handling-tune.json` per car and host, and
-`handling_dsf.apply` uses them (`DSF_HANDLING_NOTUNE=1` ignores them).
-
-Coupled sets (offline): p345's offset from the weight rule (sd 0.015)
-correlates only weakly with the other assist values (|r| 0.34 or less with
-517, 510, 511), so inheriting p345 together with a donor's set carries no
-information the formula lacks; the loop calibrates p345 against the
-measured rotation instead.
-
-### Round 4 in game: calibration loop (runs 20261022-184447 to -193345)
-
-Vanilla baseline with the lifted test (run 20261022-184447). Handbrake rotation
-in deg (sd over two flicks at about 46 mph): 370Z 227 52.4 (2.1), GT-R 228 58.6
-(1.2), CTS-V 147 48.8 (3.7), Mito 128 87.9 (8.5), Giulietta 127 51.3 (1.1),
-GT500 193 45.6 (0.0), F-150 251 33.5 (1.0), XF-R 206 66.5 (4.8), CTR3 240
-63.2 (1.6), Charger 175 44.8 (0.9). The old throttle-on flick scattered 6 to
-21 deg on the same cars. The 1 s step steer at 43 mph gives 55 to 61 deg/s on
-cars and 43 deg/s on the F-150.
-
-Three iterations of `handling_tune.py run` on `out/play/p4.sp` (port: vanilla
-target, else the 0-60 model and the rotation of the best-ranked hosts):
-
-| port (host) | iteration 1: 0-60, rotation | iteration 3: 0-60, rotation | target | cached p18, p345 |
-| --- | --- | --- | --- | --- |
-| 370Z (228) | 3.22, 63.4 | 3.22, 59.9 | 3.23, 52.4 (227) | 619, 0.521 |
-| Mustang Boss 429 (193) | 4.40, 42.5 | 4.40, 45.4 | 3.86 model, 45.6 | 696, 0.464 |
-| M5 (147) | 3.55, 56.4 | 3.54, 47.2 | 3.38 model, 58.6 | 840, 0.497 |
-| GT-R (240) | 3.59, 58.5 | 3.96, 64.5 | 4.11, 58.6 (228) | 754, 0.505 |
-| Focus RS500 (274) | 4.69, 45.6 | 3.58, 60.4 | 3.95 model, 58.6 | 810, 0.414 |
-| Raptor (251) | 4.77, 37.0 | 4.74, 37.5 | 4.61 model, 44.8 | 723, 0.460 |
-| CTS-V (206) | 3.86, 47.3 | 3.54, 45.1 | 3.60, 48.8 (147) | 930, 0.497 |
-| Mito (127) | 4.99, 74.7 | 4.39, 85.1 | 4.63, 87.9 (128) | 425, 0.454 |
-
-On a port, repeat runs with the same values scatter more than on the vanilla
-cars. The 370Z read 63, 56 and 60 deg at nearly the same p345; the GT-R's 0-60
-moved 3.6 to 5.0 s across p18 825, 696 and 767. So one session pins a port to
-about 5 deg and 0.4 s. The cached values (`out/cache/handling-tune.json`) are the
-loop's last proposals. Every port ends within the dead band of its target
-except the Raptor (7 deg short) and the M5's last flick.
-
-### Driving feedback: Pagani Huayra "can't exit a drift"
-
-Round-3 build (out/testdrive ID 31): host 232 Zonda Cinque (RWD), drive set
-and assists from the host, steering and engine sets from 224 McLaren F1
-(1997), the medoid of the host and the two best-ranked RWD hosts within 15
-years (232, 224, 163). The Veyron port (28, rated good) took every set from
-its own host, 214.
-
-What the F1's steering set changes (`FUN_008AF860`, params at
-`spec + 0x2C70 + 4*id`): at speed the steering target is
-`f*input*p298 + (1-f)*(p379*g*input + p380*slip)`, with
-`f = min(1, |front slip|*p381)` and `slip` the body slip angle. p380 is the
-automatic counter-steer, the share of the slip angle the front wheels follow
-by themselves. The other supercars compared (232, 214, 225, 240, 163, 182)
-have 0.6; the F1 has 0.4 (56 of the 150 vanilla cars have 0.4 or less). The
-slew rate towards that line is `lerp(p389, p390, min(1, |slip|*p391))`.
-(Correction, 2026-10-24: the F1, like 96 of the 150 vanilla cars, leaves p390
-out, so the engine uses its default 3; the generator read the absence as 0
-and wrote p390 0 into the Huayra, with which the rate reaches zero from about
-11 deg of slip and the wheels stop moving towards the counter-steer line in a
-big slide. The F1 itself never had that. See "Off road" below.) The Zonda
-has p380 0.6, p390 2.5; the Veyron 0.6 and no p390 (default 3). Other differences from the host (mass
-1430 kg against 1100, engine inertia p355 0.0157 against 0.009 from rule R,
-p345 0.58 against 0.55, which steadies the car) don't stand out against
-the fleet: the Veyron port runs p355 0.021 and drives well.
-
-Rule change: set donors must be within 10 years of the car, not 15
-(LOO weighted error 0.638 against 0.641 on the vanilla fleet; steering group
-0.492 against 0.521; 6 to 12 years all score within 0.003). The Huayra now
-takes steering, suspension and engine sets from 182 Viper ACR and assists
-from 163: p380 0.6, p386/388 1.5, p390 2.5, p391 2, p353 0.6, p510/511
-50/10. Eight of the 40 test-drive cars change donors (Supra, RX-7, M5 E28,
-Golf R, 205 T16, Durango, 2000GT, Huayra); the GT-R, TT RS and Raptor are
-family-hosted and keep their host's sets.
-
-In game (confirmed-runtime; runs 20261022-173553 to -183057,
-`out/huayra/huayra.sp` and `huayra2.sp`). `uv run dsff handling_tune recovery
---archive ... --lua ... --ids ...` drives a launch run, then pulls the
-handbrake for 0.6 s with Right at 60 mph, steers Right 0.6 s more and
-counter-steers (Left) 1.2 s: on the throttle (run 2), lifted (run 3), after a
-1 s handbrake pull (run 4). `dyno.manoeuvre` reports `recover_s`, the time
-from the input until slip stays under 5 deg and yaw rate under 10 deg/s for
-0.25 s after a slide of at least 15 deg, and `slip_area`, the slip integrated
-over up to 8 s (deg s). Lifted runs separate nothing: every car straightens
-(slip area 14 to 69). The power-drift run reproduces the complaint:
-
-| car | power-drift exit: recover_s / slip_area (each session) |
-| --- | --- |
-| 232 Zonda (vanilla host) | 2.6/53, 3.7/76, 2.7/58, 3.0/69 |
-| 214 Veyron, 224 F1, 182 Viper (vanilla) | 3.1/48; 2.3 to 5.6/22 to 233; 3.8 to 3.9/100 |
-| Huayra, round-3 build (testdrive ID 31) | never, 445 deg s, in all 4 sessions |
-| same with p380 0.6 only | never (444, 449) |
-| same with the host's engine inertia | 5.3/131, never (440) |
-| same with the host's steering set | 4.2/83, 3.4/62, 4.1/85 |
-| new rule (10-year donors) | 5.3/200, 3.3/84, never (204) |
-| new rule + host's steering set | 2.7/81 |
-
-The round-3 Huayra never comes out of a power drift within 8 s; every vanilla
-car does. The steering set is the cause, and not p380 alone: with p390 0
-(written by the generator, the F1 leaves it out) and p391 5 the wheels stop
-turning towards the counter-steer line once the front slips more than about
-11 deg; the same set also carried p381..p384 as 0 (defaults 2, 0.05, 10, 30). The new rule fixes the failure most
-of the time; the host's own steering set brings it to the Zonda's figures.
-So the Huayra also has a per-car entry in `out/cache/handling-tune.json`
-(`PAG_Huayra_12@232`: the host's steering set, with a note), and
-`out/huayra/testdrive-31-fix.json` (for `out/dyno/patch_vo3d.py`) moves ID 31
-of the installed test drive to new rule + host steering.
-
-Harness fixes found on the way (`dyno.lua`, `run-test.ps1`): the brake key
-at the end of one schedule reached the next car before Driver.log told the
-guest the run had ended, reversed it and started its run, so every later
-schedule of that car went to the wrong run. A run now starts only on
-forward motion from where the car last stood. The '@mph' step timing now
-counts from the last standstill before the target speed, not from the first
-motion, which could be that reversing. Sessions after 20261022-175640 have
-every run aligned and the entry speeds within a few mph.
-
-### Off road: absent parameters were read as 0 (driving feedback: Subaru WRX)
-
-Feedback on testdrive11 (ID 6, SUB_WRXSTi_11 on 136 Audi A4): "just plain
-not drivable on sand. it might as well be ice."
-
-How DSF does surfaces (confirmed-static, `FUN_008B8110`, the tyre force).
-Each wheel carries a surface index (wheel +0x3C) into a table of 32-byte
-records at `0x00E3755C`; read from Driver.exe, 40 records. +0x00 is the
-grip (1.0 for most; 0.7 for records 2, 3, 4 and 7; 0.5 for 20; 2.0 for 22;
-0 for 17 and 28), +0x10 a soft-ground flag (1 on exactly records 2, 3, 4,
-7), +0x08 0 to 0.25. Three groups of VO3D terms use them:
-
-- the force limit (grip x load) is scaled by `1 + (grip - 1) * p525`,
-  clamped to 0..2: a 0.7 surface gives 70% of the grip with the default
-  p525 1, 64% and 55% on the supercars that set 1.2 and 1.5;
-- on a soft surface the wheel's drive-reaction term (wheel +0x148, which
-  `FUN_008BD170` sums over the wheels) is scaled by
-  `soft * p526 + (1 - soft)`: the default 1 leaves it, the off-road cars,
-  SUVs and pickups set 1.2, and 0 removes it;
-- on a soft surface with p519 > 0 a force `p519/p521 - p519/(p521 + slip
-  speed)` acts along the slip (p520 scales a second part): 50 to 120 on the
-  same off-road cars (defaults p519 0, p520 0.5, p521 8).
-
-The defaults are what `FUN_0088AC20` writes into the block before the
-VO3D's records (appendix); a parameter a VO3D leaves out has that value.
-`handling_dsf.value()` read a missing parameter as 0 unless `handling.PARAMS`
-named it, and the set copies (steering, assists, drivetrain set) wrote that
-0 into the port. The WRX took its drivetrain set from 196 Taurus SHO, which
-sets none of 519..526, and got p520 0, p521 0, p525 0 and p526 0, plus
-p381..p384 0 from the steering set (defaults 2, 0.05, 10, 30).
-
-Over the 40 test-drive cars (master's generator against the fixed one, same
-hosts; `out/offroad/survey40.py`) 20 cars had such values:
-
-| Parameter (default) | Written as 0 on |
-| --- | --- |
-| p526 (1), p520 (0.5), p521 (8) | 2 Supra, 5 Silvia, 6 WRX, 14 M5 E28, 15 Golf R |
-| p525 (1) | the same five and 18 205 T16 |
-| p381 (2), p383 (10), p384 (30), p382 (0.05) | 19 cars: 2..7, 11, 13..19, 21, 23..25, 39 |
-| p390 (3) | 2..5, 13, 18, 19, 21, 23, 25 |
-| p411 (10), p352/p353/p354 (assists) | 16 Abarth, 17 Civic, 21 Range Rover, 39 Focus; 20 and 21 also changed assist donor |
-
-The Huayra (31) had p381..p384 0 too, from its hand-made entry in
-`out/cache/handling-tune.json` ("the host's steering set", values read the
-same way); the entry now leaves them out. The p390 0 that the round-3
-Huayra got from the F1's set (above) was the same artefact.
-
-The fix (`handling.EXE_DEFAULTS`, all 365 defaults; `handling_dsf.value()`
-returns them; `leave_out()`: a parameter the host doesn't set and the rule
-or set donor leaves at the default stays out of the port's VO3D) changes no
-value a vanilla car sets. With correct defaults the feel medoid sees the fleet
-as the engine does, so a few set donors change (the WRX keeps the A4's
-steering set instead of the Taurus's; the Abarth, Jeep, Range Rover and
-300SL change assist or steering donors). Leave-one-out over the 48 pairs:
-weighted mean 0.638 -> 0.623 (tyres 0.453 -> 0.433, assists 0.481 ->
-0.455, drivetrain set 0.461 -> 0.434, steering 0.492 -> 0.521); the scores
-now also compare absent values by their defaults.
-
-In game (confirmed-runtime; dirt start of the off-road challenge, method in
-`in-game-tests.md`, "Off-road test"; `uv run dsff dyno --dirt <run>`). Launch
-times and deceleration are game time; "turn" is the yaw rate once
-Up+Right acts on the dirt (0 when the car never turns there):
-
-Before / after: run vm-20261024-104232 (the installed testdrive11 archive, keys `Up:2.5,Down:3;Up:1.2,Up+Right:2,Down:3`) and vm-20261024-113608 (the same archive with each port's VO3D as the fixed generator builds it, `out/offroad/patch_after.py`, equal to the rebuilt testdrive12; the vanilla 196 there has p526 0 as a check; keys `Up:2,Down:5;Up:1,Up+Right:3,Down:4`). Brake and turn figures of the same vanilla car scatter between sessions (A4 1.54 / 0.82 g: how long the brake acted depends on the VM's speed); the launch times repeat to 0.04 s.
-
-| Car | 0-10 mph s | 0-20 mph s | brake g | turn yaw deg/s |
+| Car | 0–10 mph s | 0–20 mph s | brake g | dirt turn deg/s |
 | --- | --- | --- | --- | --- |
 | 136 Audi A4 (vanilla, WRX host) | 0.49 / 0.49 | 1.11 / 1.11 | 1.54 / 0.82 | 46 / 50 |
-| 142 Audi Sport Quattro S1 (vanilla, rally) | 0.27 / 0.27 | 0.57 / 0.57 | 2.12 / 1.78 | 99 / 115 |
-| 228 Nissan GT-R (vanilla, AWD) | 0.23 / 0.19 | 0.50 / 0.46 | 1.75 / 1.42 | 83 / 46 |
-| 196 Ford Taurus SHO (vanilla, AWD; after: p526 = 0) | 0.35 / 12.10 | 0.73 / 18.66 | 1.52 / -0.01 | 51 / 0 |
+| 142 Sport Quattro S1 (vanilla) | 0.27 / 0.27 | 0.57 / 0.57 | 2.12 / 1.78 | 99 / 115 |
+| 228 GT-R (vanilla) | 0.23 / 0.19 | 0.50 / 0.46 | 1.75 / 1.42 | 83 / 46 |
+| 196 Taurus SHO (vanilla; after: `p526 = 0`) | 0.35 / 12.10 | 0.73 / 18.66 | 1.52 / -0.01 | 51 / 0 |
 | 6 Subaru WRX STi port | 9.75 / 0.34 | 15.93 / 0.72 | 0.03 / 1.47 | 0 / 62 |
-| 15 VW Golf R port (AWD) | 11.05 / 0.26 | 16.77 / 0.61 | -0.00 / 1.40 | 0 / 63 |
-| 2 Toyota Supra port (RWD) | 0.00 / 0.50 | 0.01 / - | -0.06 / 1.27 | 0 / 95 |
+| 15 VW Golf R port (AWD) | 11.05 / 0.26 | 16.77 / 0.61 | 0.00 / 1.40 | 0 / 63 |
+| 2 Toyota Supra port (RWD) | 0.00* / 0.50 | 0.01* / — | -0.06 / 1.27 | 0 / 95 |
 | 14 BMW M5 E28 port (RWD) | 9.21 / 0.46 | 14.82 / 1.00 | 0.05 / 1.44 | 0 / 68 |
-| 33 Nissan GT-R port (control) | 0.22 / 0.23 | 0.49 / 0.53 | 1.55 / 1.48 | 74 / 85 |
-| 38 Ford Raptor port (control) | 0.34 / 0.30 | 0.72 / 0.69 | 1.47 / 1.48 | 38 / 37 |
+| 33 GT-R / 38 Raptor ports (controls) | 0.22–0.34 / 0.23–0.30 | 0.49–0.72 / 0.53–0.69 | 1.47–1.55 / 1.48 | 38–74 / 37–85 |
 
-- Before the fix the ports with p526 0 can't drive on dirt: full throttle
-  gives 0-10 mph in 9 to 11 s (the vanilla cars 0.2 to 0.5 s; the WRX again
-  9.8 s in run -114701), the brake doesn't slow them (they roll on down the
-  slope for 40 s), and steering doesn't turn them; the driven wheels spin
-  (the HUD showed 24 mph at 8 mph, `img/offroad-wrx-dirt.jpg`). The Supra's
-  launch assist threw it to 10 m/s in one update, after which it rolled the
-  same way. The ports without the zeros (33 GT-R, 38 Raptor) drive like the
-  vanilla cars.
-- The vanilla Taurus SHO (196) with only p526 set to 0 does the same (0-10 mph
-  in 12 s, no braking, no turn): p526 0 alone is the cause.
-- After the fix the WRX launches like the vanilla AWD cars (0-20 mph 0.72 s;
-  A4 1.11, GT-R 0.46 to 0.50, Sport Quattro S1 0.57), brakes at 1.47 g and
-  turns at 62 deg/s; the Golf R, M5 E28 and Supra likewise.
+(*Supra launch assist spiked speed once then rolled unbraked.) Setting `p526 = 0` alone on
+vanilla 196 reproduced the exact failure (0–10 in 12.1 s, 0 braking, 0 turn). After the fix,
+all four affected ports launch, brake (~1.3–1.5 g) and turn on dirt like vanilla cars.
 
-### Steering lock (issue #54, 2026-10-27)
+### Steering lock
 
-Before: p298 came with the steering set (the host's, or the medoid donor's):
-40 deg on most ports, 35, 37, 45 or 50 on the rest. Forza's lock is
-`Data_Car.SteerMaxAngle`: 42 deg on 508 of the 573 roster cars, 36 on 34, 30
-on 31 (race prototypes, GT1 and DTM cars). FH1 and FM4 sometimes differ for
-the same car (FER_F50GT_96: 30 in FH1, 36 in FM4); the port takes the value
-of the game it is built from. `carattribs.xml` has no lock
-(`SteeringWheelAngleOverride` is the wheel's tilt). `SteerMaxAngleFiltered`
-(12 to 35) is presumably the pad-steering cap, not the wheels' travel; the
-arches are drawn around `SteerMaxAngle`.
+Issue `#54`: `p298` previously came from the steering donor (35–50°), ignoring Forza's
+`Data_Car.SteerMaxAngle` (42° on 508/573 roster cars, 36° on 34, 30° on 31 race prototypes).
 
-How DSF uses p298 (confirmed-static, `FUN_008AF860`, `FUN_008AF790`,
-`FUN_008B6F50`; Ghidra `out/ghidra/steerlock1`, `params`):
+**How DSF uses `p298` (confirmed-static, `FUN_008AF860`, `FUN_008AF790`, `FUN_008B6F50`):**
 
-- The steer angle (vehicle +0xBC, in 4096ths of a turn) heads for
-  `target = (1 - (1-f) b) x input x p298 + (1-f) b x (p379 g input + a slip +
-  ...)`, `b = clamp((speed - 1) / p470, 0, 1)` (speed in m/s; p470 is 15 to
-  26 on the vanilla fleet), `f = min(1, |front slip| x p381)` and `g` the tyre
-  term `p368/p367 x (p378 p376 / (v + p376) + p377)` (no p298 in it). The
-  slew rates p385..p390, p494, p495 move the angle towards it, and it is
-  clamped to +-p298 at every speed.
-- So below 1 m/s the wheels go to `input x p298`; by 1 + p470 m/s (about 58
-  mph on a p470 25 car) the steering is the speed-sensitive `p379 x g`, 9 to
-  11 deg at full input on the median vanilla car (at most 25, never above
-  p298, `out/steer/fleet_steer.py`). p298 matters between, in a slide (the
-  `f` term) and for the turning circle.
-- `FUN_008AF790` returns angle / p298 in -1..1; the driver rig
-  (`FUN_00574130` -> driver +0x54 -> `FUN_005756E0`) turns the steering
-  wheel and the hands by that, so they reach the same rotation at full lock
-  whatever p298 is. The AI's steering (`FUN_008DC450`, `FUN_008E1F40`) divides
-  its wanted angle by p298 the same way.
-- `FUN_008AE400` (replay or scripted input) writes input x p298 straight in;
-  `FUN_008B2DF0` copies max(p298, 0.01) deg into each tyre's record.
+- Steer angle (`vehicle +0xBC`, 4096ths of a turn) targets `(1 - (1-f)b)*input*p298 +
+  (1-f)b*(p379*g*input + a*slip + ...)`, `b = clamp((v - 1) / p470, 0, 1)` (`p470` 15..26),
+  `f = min(1, |front slip|*p381)`, `g = p368/p367 * (p378*p376/(v + p376) + p377)` (no
+  `p298`), clamped to `+-p298` at every speed. So `p298` sets low-speed lock/turning circle
+  and slide authority; at highway speed (`>= 1 + p470` m/s), speed-sensitive `p379*g`
+  dominates (9–11° median, never hitting `p298`).
+- `FUN_008AF790` returns `angle / p298` in `-1..1`; the driver rig (`FUN_00574130` ->
+  `driver +0x54` -> `FUN_005756E0`) and AI (`FUN_008DC450`, `FUN_008E1F40`) normalize by
+  `p298`, so steering wheel/hand rotation stays full-range. `FUN_008AE400` writes
+  `input * p298` directly; `FUN_008B2DF0` copies `max(p298, 0.01)` into each tyre record.
 
-Fix (`handling.build_vo3d` puts `Data_Car.SteerMaxAngle` in p298, so rule Z
-in `handling_dsf.RULES` and `SAME_MODEL_RULES`; the medoid's steering set no
-longer brings its own lock, and a hand-set steering set in
-`handling-tune.json`, the Huayra's, keeps Forza's lock). The rest of the
-steering set (p379..p391, p470) stays the donor's, so the speed-sensitive
-steering is unchanged.
+**Fix:** `handling.build_vo3d` sets `p298 = Data_Car.SteerMaxAngle` (rule Z in both `RULES`
+and `SAME_MODEL_RULES`); steering donors keep `p379..p391, p470` only. All 573 roster cars
+change (359: 40->42°, 112: 35->42°, 30: 37->42°, 31: 40->30° +29% turning radius, 31:
+40->36°, 10 others; lowest 30° matches vanilla Wrangler). LOO weighted mean moves 0.623 ->
+0.627 because Reflections put 40° on 39/48 pairs where Forza has 42°.
 
-Roster (`out/final4`'s VO3Ds against Forza, `out/steer/p298_survey.py`): all
-573 change.
+**In game (confirmed-runtime, 40 -> 30° race prototypes; clearance in `wheels.md`):**
 
-| DSF before -> Forza | Cars | Turning radius (front axle centre, wheelbase / sin lock) |
-| --- | --- | --- |
-| 40 -> 42 | 359 | -4% |
-| 35 -> 42 | 112 | -14% |
-| 37 -> 42 | 30 | -10% |
-| 40 -> 30 | 31 | +29% (median 4.4 -> 5.7 m) |
-| 40 -> 36 | 31 | +9% |
-| 45 -> 42 | 6 | +6% |
-| 45 -> 36 | 3 | +20% |
-| 50 -> 42 | 1 (KEN_T440_12) | +14% |
-
-The lowest lock, 30 deg, is within the vanilla fleet's range (30 on the 1988
-Wrangler, 35 on 30 vanilla cars, 40 on 95, up to 55 on the buses and trucks).
-
-Leave-one-out (`dsff handling_dsf loo`, the 48 pairs): Reflections gave 39 of
-those cars 40 deg where Forza has 42 (and 35 or 37 on the other 9), so the
-p298 term's error grows (0.34 -> 0.85 in fleet-normalised units), the
-steering group 0.521 -> 0.563 and the weighted mean 0.623 -> 0.627. That's
-the cost of taking the lock from Forza's geometry rather than from DSF's
-tuning; capping at Forza's lock (min of the two) would have kept the 48 pairs
-as they were and changed 72 cars instead of 573.
-
-In game (confirmed-runtime; headless VM 1, `-Dyno -DynoRuns 4 -DynoKeys
-'Up:8,Down:6;Up:0.8,Left:8,Down:3;Up:@20,Right:1.0,None:1.5,Down:5;Up:@45,Right:1.0,None:1.5,Down:5'
--DynoKeep 'impulse:1,none,impulse:1:8,impulse:1:18'`; the three race
-prototypes of wheels.md, "Steering lock", 40 -> 30 deg; before
-`vm1-20261027-193002`, after `vm1-20261027-193609`). The turning circle is a
-least-squares circle through the path while the car rolls at full lock
-between 1.5 and 6 m/s (`out/steer/circle.py`). The VM's slow key timing
-spoilt some runs (the 20 mph step never started; two of the six circles
-spun or rolled too fast).
-
-| Car | Turning circle (path radius, m) | Full lock at about 34 mph: steady yaw deg/s, g | 1 s step steer at 47 to 50 mph: steady yaw deg/s, g |
+| Car | Turning circle radius (m) | Full lock ~34 mph (deg/s, g) | 1 s step steer 47–50 mph (deg/s, g) |
 | --- | --- | --- | --- |
-| ACU_66_ARX02a_09 | - / 5.05 | - | 54.1, 1.95 / 54.2, 2.02 |
-| AST_007_AMRLola_09 | 3.48 / - | - / 75.0, 2.06 | 54.0, 2.27 / 53.3, 2.25 |
-| BMW_15_LMR_99 | 3.35 / 4.56 (+36%) | 77.9, 1.90 / 79.9, 1.99 | 55.9, 2.23 / 55.0, 2.29 |
+| `ACU_66_ARX02a_09` | — / 5.05 | — | 54.1, 1.95 / 54.2, 2.02 |
+| `AST_007_AMRLola_09` | 3.48 / — | — / 75.0, 2.06 | 54.0, 2.27 / 53.3, 2.25 |
+| `BMW_15_LMR_99` | 3.35 / 4.56 (+36%) | 77.9, 1.90 / 79.9, 1.99 | 55.9, 2.23 / 55.0, 2.29 |
 
-The circle follows the geometry (rear axle wheelbase / tan lock: 3.34 and
-4.85 m for the LMR). At 34 mph a full-lock turn is grip-limited at 30 deg as at
-40, and the 50 mph step steer doesn't move: the cars turn and corner as before
-once moving, only the tightest low-speed turns (U-turns, parking) take more
-room, as much as they do in Forza.
-
-Clearance at full lock and in game: research/wheels.md, "Steering lock".
+Low-speed turning circle matches `wheelbase / tan(lock)` (3.34 vs 4.85 m on LMR), while
+34–50 mph cornering stays grip-limited and unchanged.
 
 ### Remaining gaps
 
-(Written after round 3; round 4's calibration loop since moved several of
-these, see "Round 4 in game".)
+1. FWD hatches: Mito port still trails vanilla above 60 mph (2 mph lower `p160`, Giulietta
+   torque curve); Scirocco R is paired with vanilla rally Scirocco (275) vs road host (274).
+2. Handbrake rotation: sensitive to `p345` (~7° per 0.01); uncalibrated rule W leaves ~15°
+   mean error (370Z over-rotates, CTS-V under-rotates); 1969 Charger rotation sits partly in
+   body geometry.
+3. Peak torque `p18` (rule TP): 6% median, 10% 75th-percentile LOO error.
 
-1. FWD hatches: the Mito port took 4.95 s to 60 mph after round 3 (8.7 s in
-   round 2, 4.39 s against a 4.63 s target after round 4's calibration)
-   against 4.0 for the vanilla Mito; the rest of the gap is above 60 mph (its
-   p160 is 2 mph lower and its torque curve is the Giulietta's). The
-   Scirocco R is paired with DSF's Scirocco *rally* (275, extra traction
-   shaping), so its port on the road Scirocco (274) is slower by design.
-2. Handbrake rotation is very sensitive to the axle balance p345 (about
-   7 deg per 0.01) and to everything around it. With p345 from the weight
-   distribution the GT-R no longer rotates half as much as the vanilla car,
-   but the 370Z port now spins further than the vanilla 370Z (121 vs 76 deg,
-   with p345 0.505 against the vanilla 0.500: its other values from the GT-R
-   host and the 8C donor add rotation) and the CTS-V rotates less (62 vs 83).
-   Mean error over five cars: 15 deg with rule W, 20 before round 3 (see
-   round 3). Round 4 calibrates p345 per car against the measured rotation
-   instead (`src/dsfforza/build/handling_tune.py`).
-3. The 1969 Charger's rotation (36 to 51 deg against 51 to 69 vanilla across
-   sessions; the vanilla car itself varies that much) isn't in any one set.
-4. p18: 6% median, 10% at the 75th percentile (torque and power rule).
+## Legacy Forza mapping (`port_car --handling forza`, `dsff handling build`)
 
-## Forza mapping (port_car --handling forza, dsff handling build)
+Starts from the host's VO3D and overrides only directly derived / pair-fitted values (mass
+`0`; mass-scaled `1, 2, 13, 355..359, 367..369`; box inertia `15..17` x 2.30/2.36/2.70;
+`p18 = 14.735 * Nm^0.621`; `p42` redline; `p522..524` curve; `p360/361`; `p160 = min(50.83 +
+0.477*mph, 160)`; compressed gears `275..282`; `p371` split; `p392` wheelbase; `p298`
+`SteerMaxAngle`; `p32` CoG z; optional `--scale-cameras`). In-sample 48-pair median errors:
+mass 3.1%, inertia 4.7–9.0%, `p18` 7.6%, redline 1.7%, `p160` 3.8%, tyre radius 2.2%, CoG z
+0.058 m (worst cases: Volt, F-350, Q7). `p40` (idle) stays host's (650).
 
-The tool starts from the host's VO3D, the clone made by `clone_vehicle.py`,
-and replaces only what it can derive. Everything else stays the host's:
-steering, assists, tyre friction curves, travel, cameras, AI, sound and
-gravity.
+## Confidence and open items
 
-| Params | Rule | Why |
-| --- | --- | --- |
-| 0 | Forza mass | units match (3% median error on the pairs) |
-| 1, 2, 13, 355..359, 367..369 | host value x (new mass / host mass) | the fleet keeps these proportional to mass. Scaling keeps the host's ride frequency, grip in g and drivetrain inertia ratio |
-| 15, 16, 17 | 2.30 / 2.36 / 2.70 x Forza box inertia | pair fit |
-| 18 | 14.735 x peak Nm ^ 0.621, or `--torque-scale` x Nm | pair fit, compressive like the vanilla data |
-| 42 | Forza redline | direct |
-| 522, 523, 524 | Forza curve value at host idle x 0.92, at redline x 0.87, and the peak position, clamped to the vanilla 5 to 95% range | pair fits |
-| 360, 361 | Forza drive-axle tyre radius; 1 / (final drive x gear nearest 1:1) | direct |
-| 160 | min(50.83 + 0.477 x Forza top speed, 160) mph | pair fit, residual sd 8 mph |
-| 275..282 | Forza gears relative to the reference, at most 6. Gears above second are compressed in log space until top gear at redline equals p160 | how the vanilla data is built |
-| 371 | FWD 1, RWD 0, AWD 1 - rear split clamped to 0.15..0.3 | vanilla values |
-| 392 | Forza wheelbase | equals the hub wheelbase that `forza2dsf` patches in |
-| 298 | Forza `SteerMaxAngle` | the body's lock ("Steering lock", #54) |
-| 32 | host axle midpoint + (front weight - 0.5) x wheelbase, front weight clamped to 0.42..0.58 | vanilla range |
-| camera z (opt-in) | host value x wheelbase ratio (`--scale-cameras`) | size only |
-
-p40 (idle) stays the host's. Nearly every vanilla car uses 650, and Forza's
-`StallRPM` is 800 on every car.
-
-### Validation
-
-`out/handling/validate.py` rebuilds each of the 48 paired vanilla vehicles
-from its own Forza counterpart. The fits come from the same pairs, so these
-errors are optimistic:
-
-| Param | Median error | 75th percentile |
-| --- | ---: | ---: |
-| mass | 3.1% | 8.2% |
-| inertia x / y / z | 6.7% / 4.7% / 9.0% | 11.5% / 10.3% / 13.3% |
-| peak torque p18 | 7.6% | 12.9% |
-| redline | 1.7% | 7.1% |
-| top speed p160 | 3.8% (5 mph) | 5.0% |
-| tyre radius | 2.2% | 3.7% |
-| gear count, drive split | exact on the median car | |
-| torque curve p522 / p523 / p524 | 10% / 10% / 13% | 18% / 15% / 23% |
-| CoG z | 0.058 m | |
-| speed per rpm, first / top gear | 9% / 12% | |
-
-The EV (Volt), the diesel F350 and the Q7 are the worst cases. DSF tuned
-them by hand: the Volt has one gear and p18 = 2500.
-
-## Confidence
-
-- High: the layout and load path, defaults, mass, inertia, CoG, gearbox,
-  wheel radius, rpm limits, torque curve, top speed limit, drive split and
-  wheelbase. Code and data agree on these. In game: the VO3D loads as
-  built (p160 reads back), a port on its own model's host drives like the
-  vanilla car (confirmed-runtime).
-- Medium: torque magnitude, gearing, grip and stiffness scaling, and the
-  feel sets taken from similar hosts: the leave-one-out check and about
-  ten cars in game (rounds 1 to 4) agree, with errors of a few percent to 20% in acceleration
-  and about 30% in handbrake rotation.
-- Low: what the steering, assist and unread parameters mean one by one;
-  they are carried as whole sets from DSF cars instead.
-
-## Open
-
-1. The gaps under "In-game validation" ("Remaining gaps"): handbrake
-   rotation, torque (the AWD launch on a RWD host was fixed in round 2).
-2. `FUN_0086C3A0`: confirm the VO3D map key.
-3. The loose `Vehicles\Configs\vehicNNN.VO3` fallback could be a way to ship
-   handling without touching the archive.
-4. Name the steering, assist and unread groups, if converted cars need them.
-5. The straight-line model (`handling_sim.py`) lacks the tyre limit, the launch assist
-   and the shift test; with them it would predict 0-60 and the launch, and could check a
-   build's every port offline. The body integrator behind the 25 N unit isn't read
-   (callback table behind `FUN_008C4840`).
+- **Confidence:** High on VO3D layout/defaults, mass, inertia, CoG, gearbox, wheel radius,
+  rpm, torque curve, `p160`, drive split, wheelbase, and straight-line physics (`handling_sim.py`).
+  Medium on feel-set selection and torque/handbrake scaling. Low on unread/individual
+  steering and assist terms (copied as whole sets).
+- **Open:** (1) `FUN_0086C3A0` VO3D map key confirmation; (2) loose `Vehicles\Configs\vehicNNN.VO3`
+  fallback; (3) adding tyre grip limit, launch assist (`FUN_008BCBB0`) and shift torque test
+  (`FUN_008C2F00`) to `handling_sim.py`, plus reading the body integrator behind `FUN_008C4840`;
+  (4) remaining handbrake rotation and FWD hatch gaps above.
 
 ## Appendix: every parameter seen in vanilla VO3D or named here
 

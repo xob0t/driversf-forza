@@ -408,27 +408,9 @@ def _unique_view_axes(ordered_views):
     return axis_vecs, view_axes
 
 
-def _fill_depth_holes(buffer, h: int, w: int) -> None:
-    """Replace infinite depth pixels with the minimum of their 8 neighbours (separable 3x3)."""
-    import numpy as np
-
-    holes = np.isinf(buffer)
-    if not holes.any():
-        return
-    hmin = buffer.copy()
-    if w > 1:
-        np.minimum(hmin[:, 1:], buffer[:, :-1], out=hmin[:, 1:])
-        np.minimum(hmin[:, :-1], buffer[:, 1:], out=hmin[:, :-1])
-    near = hmin.copy()
-    if h > 1:
-        np.minimum(near[1:, :], hmin[:-1, :], out=near[1:, :])
-        np.minimum(near[:-1, :], hmin[1:, :], out=near[:-1, :])
-    buffer[holes] = near[holes]
-
-
 def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py):
     """Depth buffer evaluated at (py, px) with 3x3 hole fill, scattering only points in
-    the 3x3 neighbourhood of probe pixels (exact match to full buffer + _fill_depth_holes)."""
+    the 3x3 neighbourhood of probe pixels."""
     import numpy as np
 
     need = np.zeros((h, w), dtype=bool)

@@ -200,9 +200,6 @@ def gamedb_body(gamedb: Path, name: str) -> tuple[float, float, float, float, fl
     return tuple(row) if row and row[0] else None
 
 
-GAMEDB = "gamedb.slt"  # port_car.extract_gamedb's copy, beside the game's car folders
-
-
 def cached_gamedb(folder: Path) -> Path | None:
     """The car's game's gamedb.slt in the cache (<cache>/<game>/gamedb.slt next to
     <cache>/<game>/<car>; FM4's with the DLC packs' rows when written, fm4_dlc.beside), or None."""

@@ -153,7 +153,7 @@ clears the road around each probe car, so traffic can't ram the stopped car
 between shots; `-Traffic` leaves them on (`-TrafficIds` implies it).
 
 Screenshots and logs land in `%LOCALAPPDATA%\Temp\dsfforza-wsb\runs\`.
-Options and the other modes (host, sandbox): `research/in-game-tests.md`.
+Options and the other modes (VM, host): `research/in-game-tests.md`.
 
 ## Releases
 

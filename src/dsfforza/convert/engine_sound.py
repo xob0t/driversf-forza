@@ -154,13 +154,9 @@ def fnv1(text: str) -> int:
 
 
 def write_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temp.write_bytes(data)
-    try:
-        Path(temp).replace(path)
-    except OSError:  # another process holds the target; its copy is as good
-        temp.unlink(missing_ok=True)
+    from dsfforza.build import _fs
+
+    _fs.write_atomic(path, data, keep_if_locked=True)
 
 
 # --------------------------------------------------------------------------- template side

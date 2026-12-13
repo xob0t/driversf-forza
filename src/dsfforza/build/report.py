@@ -331,28 +331,9 @@ def locale_info() -> dict:
 
 def memory_bytes() -> tuple[int | None, int | None]:
     """(total, available) RAM."""
-    if os.name != "nt":
-        return None, None
-    import ctypes
+    from dsfforza.build import _win32
 
-    class Status(ctypes.Structure):
-        _fields_ = [
-            ("length", ctypes.c_ulong),
-            ("load", ctypes.c_ulong),
-            ("total", ctypes.c_ulonglong),
-            ("avail", ctypes.c_ulonglong),
-            ("total_page", ctypes.c_ulonglong),
-            ("avail_page", ctypes.c_ulonglong),
-            ("total_virtual", ctypes.c_ulonglong),
-            ("avail_virtual", ctypes.c_ulonglong),
-            ("avail_ext", ctypes.c_ulonglong),
-        ]
-
-    status = Status()
-    status.length = ctypes.sizeof(Status)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return None, None
-    return status.total, status.avail
+    return _win32.memory_bytes()
 
 
 def cpu_name() -> str:

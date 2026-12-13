@@ -26,10 +26,11 @@ edited in place.
 
 from __future__ import annotations
 
-import hashlib
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from dsfforza.build import _fs
 
 PROGRESSIONS, SPOOL_IDS, ROADS, RANGES, PAIRS = 0x118, 0x120, 0x128, 0x158, 0x160
 ROAD_RECORD = 0x14
@@ -66,7 +67,7 @@ class Edits:
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return _fs.sha256_file(path)
 
 
 class AiTraffic:

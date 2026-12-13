@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from dsfforza.formats.chnk import Entry, find, read_chunk
+from dsfforza.formats.chnk import Entry, find, leaf_bytes, parse_entry, read_chunk
 
 SSLP_HEADER = struct.Struct("<HHIIIII")  # unknown, count, ...; 0x18 bytes
 SSLP_RECORD = struct.Struct("<HHH")  # spool id, VEHC index, kind
@@ -38,9 +38,16 @@ class Variant:
     vsct_fields: tuple[int, ...]
 
 
-def read_payload(stream, entry: Entry) -> bytes:
-    stream.seek(entry.offset)
-    return stream.read(entry.size)
+read_payload = leaf_bytes
+
+
+def open_shallow(stream, *, ssic_depth: int | None = None) -> tuple[list[Entry], Entry, list[tuple[int, int, int]]]:
+    """Read only the root entry table (depth=0), parse SSIC, and return (root_entries, ssic, sslp_records)."""
+    root = read_chunk(stream, 0, depth=0)
+    ssic = parse_entry(stream, find(root.entries, "SSIC"), depth=ssic_depth)
+    nonr = find(ssic.children, "NONR")
+    sslp = parse_sslp(leaf_bytes(stream, find(nonr.children, "SSLP")))
+    return root.entries, ssic, sslp
 
 
 def parse_sslp(data: bytes) -> list[tuple[int, int, int]]:

@@ -45,6 +45,18 @@ from functools import cached_property
 from pathlib import Path
 
 from dsfforza import REPO
+from dsfforza.convert._geom import (
+    vec_cross as _cross,
+)
+from dsfforza.convert._geom import (
+    vec_dot as _dot,
+)
+from dsfforza.convert._geom import (
+    vec_sub as _sub,
+)
+from dsfforza.convert._geom import (
+    vec_unit as _unit,
+)
 
 # Shared glass materials (SSIC): GLOBAL_Glass, _LOD1 (vanilla exteriors), _LOD5 (interiors).
 EXTERIOR_GLASS = {bytes.fromhex("001283369afd1027"), bytes.fromhex("10122b9953b14e2a")}
@@ -113,23 +125,6 @@ def slot_for(section: str, centroid, normal, material: str | None = None) -> tup
         return "side_front", f"{n}/roof"
     slot = "side_front" if centroid[2] > 0 else "side_rear"
     return slot, f"{n}/{slot}/{side}"
-
-
-def _sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _unit(a):
-    length = math.sqrt(_dot(a, a))
-    return (a[0] / length, a[1] / length, a[2] / length) if length > 1e-12 else None
 
 
 class SlotMapper:
@@ -892,23 +887,8 @@ def donor_library(stream) -> Donors:
     import os
     import pickle
 
-    from dsfforza.formats.chnk import Entry, read_chunk
-    from dsfforza.formats.vehicle_mesh import payload
-    from dsfforza.formats.vehicles import find, parse_sslp
-
-    def _parse_entry(orig: Entry, depth: int | None = None) -> Entry:
-        return Entry(
-            orig.tag,
-            orig.offset,
-            orig.size,
-            orig.version,
-            orig.align_log2,
-            orig.name,
-            read_chunk(stream, orig.offset, depth=depth).entries,
-            orig.name_raw,
-            orig.reserved,
-            orig.chunk_version,
-        )
+    from dsfforza.formats.chnk import parse_entry
+    from dsfforza.formats.vehicles import open_shallow
 
     st = os.fstat(stream.fileno())
     h = hashlib.blake2b(digest_size=12)
@@ -918,11 +898,9 @@ def donor_library(stream) -> Donors:
     if key not in _LIBRARY:
         # Shallow depth=0 root + SSIC only: avoids duplicating a 60 MiB parsed tree of the
         # entire vanilla archive in worker memory; individual donor VEHC entries are read on demand.
-        root = read_chunk(stream, 0, depth=0)
-        ssic = _parse_entry(find(root.entries, "SSIC"), depth=2)
-        records = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
-        interiors = {sid - 1000: root.entries[i] for sid, i, kind in records if kind == 1}
-        exteriors = {sid - 2000: root.entries[i] for sid, i, kind in records if kind == 2}
+        root_entries, _, records = open_shallow(stream, ssic_depth=2)
+        interiors = {sid - 1000: root_entries[i] for sid, i, kind in records if kind == 1}
+        exteriors = {sid - 2000: root_entries[i] for sid, i, kind in records if kind == 2}
         folder = _donor_cache_dir()
         path = folder / f"{key}.pkl" if folder else None
         sets = None
@@ -933,20 +911,14 @@ def donor_library(stream) -> Donors:
             sets = [
                 d
                 for car in sorted(interiors)
-                for w in host_windows(stream, _parse_entry(interiors[car]), car)
+                for w in host_windows(stream, parse_entry(stream, interiors[car]), car)
                 if (d := donor_set(w)) is not None
             ]
             if path is not None:
-                # The cache only saves time: a folder that can't be written leaves
-                # the sets in memory and the conversion goes on.
-                tmp = path.with_suffix(f".{os.getpid()}.tmp")
-                try:
-                    folder.mkdir(parents=True, exist_ok=True)
-                    tmp.write_bytes(pickle.dumps(sets))
-                    tmp.replace(path)
-                except OSError:
-                    with contextlib.suppress(OSError):
-                        tmp.unlink(missing_ok=True)
+                from dsfforza.build import _fs
+
+                with contextlib.suppress(OSError):
+                    _fs.write_atomic(path, pickle.dumps(sets))
         _LIBRARY[key] = (sets, interiors, exteriors)
     sets, interiors, exteriors = _LIBRARY[key]
     loaded: dict = {}
@@ -957,9 +929,9 @@ def donor_library(stream) -> Donors:
             ext_orig = exteriors.get(car)
             windows = host_windows(
                 stream,
-                _parse_entry(interiors[car]),
+                parse_entry(stream, interiors[car]),
                 car,
-                _parse_entry(ext_orig) if ext_orig is not None else None,
+                parse_entry(stream, ext_orig) if ext_orig is not None else None,
             )
             hit = {tuple(w.s9): w for w in windows}
             loaded[car] = hit

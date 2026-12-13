@@ -12,56 +12,17 @@ PeakProcessMemoryUsed: committed bytes, the same measure as port_batch.WORKER_RA
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import subprocess
 import sys
 import time
-from ctypes import wintypes
 
-from dsfforza.build import jobpool
+from dsfforza.build import _win32, jobpool
 
 
 def job_peak() -> int | None:
     """PeakProcessMemoryUsed of jobpool's job object (Windows), or None."""
-    if not jobpool._JOB:
-        return None
-
-    class Basic(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class Extended(ctypes.Structure):
-        _fields_ = [
-            ("Basic", Basic),
-            ("Io", ctypes.c_uint64 * 6),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.QueryInformationJobObject.argtypes = (
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    )
-    info = Extended()
-    if not kernel32.QueryInformationJobObject(jobpool._JOB[0], 9, ctypes.byref(info), ctypes.sizeof(info), None):
-        return None
-    return int(info.PeakProcessMemoryUsed)
+    return _win32.job_peak_memory(jobpool._JOB[0]) if jobpool._JOB else None
 
 
 def main() -> int:

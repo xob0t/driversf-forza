@@ -627,8 +627,8 @@ that build (counter in UID byte 7, `upvh.md`), not its size. `port_car.py
 ## Test plan (run; results in "Test results" above)
 
 All archives are in `out/`, built from `out/dngvehicles.clone.sp` (the
-confirmed working Desanne clone, ID 304 at VEHC 450..452) with
-`src/dsfforza/game/spool_variants.py`. Each changes one thing. Spool and spawn 304 as
+confirmed working Desanne clone, ID 304 at VEHC 450..452) with a one-off variant script
+(`spool_variants.py`, since removed). Each changes one thing. Spool and spawn 304 as
 in the clone test.
 
 | Archive | Change | Expected if the hypothesis holds |
@@ -657,7 +657,7 @@ headroom.
 
 - `dsff vehicle_limits <archive> [--vehc N ...]`: vanilla maxima per kind,
   or one entry checked against the NONR buffer and the 0x280000 threshold.
-- `src/dsfforza/game/spool_variants.py`: the archive variants above (`--pad-vehc`,
+- `spool_variants.py` (since removed): built the archive variants above (`--pad-vehc`,
   `--pad-nonr`, `--sslp-nonr`, `--sslp-slots`).
 - `tools/game/dump-spool-limits.ps1`: read-only runtime view of the budgets.
 - `tools/ghidra/SpoolExplore.java`: the Ghidra explorer used here.

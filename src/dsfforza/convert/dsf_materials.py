@@ -78,8 +78,8 @@ PAINT_TEXEL_UV = (0.8481, 0.7119)  # forza2dsf.PAINT_UV (0.835, 0.703) is inside
 # six FH1/FM4 cars against 146 vanilla vehicles, out/lamps/scripts/fit_lut.py). It keeps
 # the order of the texels, so hot spots, reflector cells and dark edges stay where
 # Forza has them, and a near-black lens only glows where its glow mask is bright.
-# "raw": Forza's alpha as is (analysis builds). The earlier modes ("value", "luma",
-# "gamma") are described in research/lights.md. Module-level so an A/B build can
+# Mode "raw" keeps Forza's alpha as is (analysis builds). The earlier modes ("value",
+# "luma", "gamma") are described in research/lights.md. Module-level so an A/B build can
 # switch it; DSFFORZA_LIGHTS_ALPHA overrides it for port_batch workers.
 LIGHTS_ALPHA_MODES = ("matched", "raw")
 LIGHTS_ALPHA = os.environ.get("DSFFORZA_LIGHTS_ALPHA", "matched")
@@ -2942,10 +2942,8 @@ class Binding:
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)
 
-    def finalize_dds(self, stream, vehc: Entry, log=None) -> bool:
-        """Encode and install the atlas DDS if prepare(defer_dds=True) deferred it."""
-        if self._dds_finalized:
-            return False
+    def _write_dds(self, stream, vehc: Entry) -> tuple[bytes, bytes | None]:
+        """Encode the atlas DDS and install it on `vehc`'s TEXC; returns (dds, host_template)."""
         drsp = child(child(vehc, "MDXN"), "DRSP")
         texc = next(
             e
@@ -2957,6 +2955,13 @@ class Binding:
         dds = self.texturing.dds(template=host)
         dxtc.payload = dds
         self._dds_finalized = True
+        return dds, host
+
+    def finalize_dds(self, stream, vehc: Entry, log=None) -> bool:
+        """Encode and install the atlas DDS if prepare(defer_dds=True) deferred it."""
+        if self._dds_finalized:
+            return False
+        dds, host = self._write_dds(stream, vehc)
         if log is not None:
             log(
                 f"{self.texturing.summary()}; texture {self.installed.texture.hex()}, "
@@ -2980,16 +2985,7 @@ class Binding:
         if t.rear_lamps is None:
             return False
         t._glow_done = False
-        drsp = child(child(vehc, "MDXN"), "DRSP")
-        texc = next(
-            e
-            for e in drsp.children
-            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == self.installed.texture
-        )
-        dxtc = child(texc, "DXTC")
-        host = self._dds_template if self._dds_template is not None else payload(stream, dxtc)
-        dxtc.payload = t.dds(template=host)
-        self._dds_finalized = True
+        self._write_dds(stream, vehc)
         return True
 
     @property
@@ -3171,59 +3167,24 @@ def preview(
 def _render(tris, path: Path, size: int, views: list) -> None:
     from dsfforza.formats import vehicle_mesh as vm
 
-    xs = [p[0] for t in tris for p in t[0]]
-    ys = [p[1] for t in tris for p in t[0]]
-    zs = [p[2] for t in tris for p in t[0]]
-    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) * 1.05
-    centre = ((max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2, (max(zs) + min(zs)) / 2)
-    width = size * len(views)
-    pixels = bytearray([24, 24, 28] * width * size)
-    light = (0.4, 0.8, 0.45)
-    for view, (h, v, d, sign, flip) in enumerate(views):
-        depth = [math.inf] * (size * size)
-        for pts3, uvs, tex, flat in tris:
-            ax, ay, az = (pts3[1][i] - pts3[0][i] for i in range(3))
-            bx, by, bz = (pts3[2][i] - pts3[0][i] for i in range(3))
-            nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
-            length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1
-            shade = 0.35 + 0.65 * abs(nx * light[0] + ny * light[1] + nz * light[2]) / length
-            pts = [
-                (
-                    flip * (p[h] - centre[h]) / span * size + size / 2,
-                    size / 2 - (p[v] - centre[v]) / span * size,
-                    sign * (p[d] - centre[d]),
-                )
-                for p in pts3
-            ]
-            (px, py, pz), (qx, qy, qz), (rx, ry, rz) = pts
-            area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
-            if abs(area) < 1e-9:
-                continue
-            x0, x1 = max(int(min(p[0] for p in pts)), 0), min(int(max(p[0] for p in pts)) + 1, size)
-            y0, y1 = max(int(min(p[1] for p in pts)), 0), min(int(max(p[1] for p in pts)) + 1, size)
-            for y in range(y0, y1):
-                for x in range(x0, x1):
-                    w0 = ((qx - x) * (ry - y) - (qy - y) * (rx - x)) / area
-                    w1 = ((rx - x) * (py - y) - (ry - y) * (px - x)) / area
-                    w2 = 1 - w0 - w1
-                    if w0 < 0 or w1 < 0 or w2 < 0:
-                        continue
-                    z = w0 * pz + w1 * qz + w2 * rz
-                    k = y * size + x
-                    if z >= depth[k]:
-                        continue
-                    depth[k] = z
-                    if tex:
-                        tw, th, trgba = tex
-                        u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]
-                        t = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]
-                        o = ((min(th - 1, max(0, int(t * th)))) * tw + min(tw - 1, max(0, int(u * tw)))) * 4
-                        colour = trgba[o : o + 3]
-                    else:
-                        colour = flat
-                    o = (y * width + view * size + x) * 3
-                    pixels[o : o + 3] = bytes(min(255, int(c * shade)) for c in colour)
-    vm.write_png(path, width, size, pixels)
+    ortho_views = [(h, flip, v, d, sign) for h, v, d, sign, flip in views]
+
+    def shader(item, ndl: float):
+        shade = 0.35 + 0.65 * ndl
+        _pts3, uvs, tex, flat = item
+        if not tex:
+            return bytes(min(255, int(c * shade)) for c in flat)
+        tw, th, trgba = tex
+
+        def pixel(w0: float, w1: float, w2: float) -> bytes:
+            u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]
+            t = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]
+            o = ((min(th - 1, max(0, int(t * th)))) * tw + min(tw - 1, max(0, int(u * tw)))) * 4
+            return bytes(min(255, int(c * shade)) for c in trgba[o : o + 3])
+
+        return pixel
+
+    vm.render_orthographic(tris, ortho_views, path, size, shader)
 
 
 # --- CLI ---------------------------------------------------------------------------------

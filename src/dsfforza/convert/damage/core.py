@@ -10,6 +10,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dsfforza.convert._geom import (
+    vec_cross as _cross,
+)
+from dsfforza.convert._geom import (
+    vec_dot as _dot,
+)
+from dsfforza.convert._geom import (
+    vec_sub as _sub,  # noqa: F401 - re-exported to sibling damage modules
+)
+from dsfforza.convert._geom import (
+    vec_unit as _norm,  # noqa: F401 - re-exported to sibling damage modules
+)
 from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child, payload
 
@@ -95,26 +107,6 @@ POSITION_UNITS = 4096
 
 def role_name(role: int) -> str:
     return ROLES.get(role, f"role {role}")
-
-
-# --- small vector helpers ---------------------------------------------------------
-
-
-def _sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _norm(a):
-    length = math.sqrt(_dot(a, a))
-    return (a[0] / length, a[1] / length, a[2] / length) if length > 1e-12 else None
 
 
 @dataclass

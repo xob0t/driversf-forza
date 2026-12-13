@@ -24,7 +24,7 @@ and the full roster the game's Lua passes the vanilla 10 MB.
 | Files | What they do |
 | --- | --- |
 | `version.dll` | Ultimate ASI Loader, a 2021 build (`InitializeASI`, `asi-loader` strings, PDB path `ultimate-asi-loader\...\dinput8.pdb`); byte-identical to the one in snoopii's Mod Menu |
-| `plugins\DriverNGHook.asi` + `plugins\DriverNGHook\scripts\*.lua` | its own DriverNGHook build (1,184,256 bytes), older than our 0.7.2; reads its scripts from `plugins/DriverNGHook/scripts/` and runs `autoexec.lua` (`allowCustomGameScripts(true)`) |
+| `plugins\DriverNGHook.asi` + `plugins\DriverNGHook\scripts\*.lua` | its own DriverNGHook build (1,184,256 bytes), older than our pinned `0.7.2-fix2` (tested here against `0.7.2`); reads its scripts from `plugins/DriverNGHook/scripts/` and runs `autoexec.lua` (`allowCustomGameScripts(true)`) |
 | `Common\UserLuaScripts\bootstrap.lua` | `UserBootstrapper`, whose `Launch()` opens `mo.lua` (not shipped) and `felonyrework.lua` |
 | `Common\UserLuaScripts\felonyrework.lua`, `felonyrework\*.lua` | the mod's runtime: update functions, patrols, roadblocks, parked cops, music |
 | `Common\LuaScripts\...` (20 files) | whole-file overrides: DriverNGHook's `_open` loads `Common\LuaScripts\<path>` from disk when it exists. Among them `vehiclestats.lua`, `trafficspoolingdata.lua`, the felony and patrol managers, `unlockables.lua`, `missionfiles.lua`, `missioninfo.lua` |
@@ -225,7 +225,7 @@ the real table at game start, so:
 - **Cop and ambulance checks** (confirmed-static). Felony branches on
   `GameVehicleResource.getEmergencyType` and on literal `model_id`
   comparisons. Its Lua indexes no table by `model_id`, so an unknown ID can't
-  raise a nil error. No Forza host in `host-picks.tsv` is an emergency class
+  raise a nil error. No Forza host selected by `dsff host_select roster` is an emergency class
   (VSCT 0x00-0x03), so our cars stay civilians to Felony.
 - **Lua heap** (hypothesis). Felony keeps about 0.3 MB of user scripts
   resident, plus its mission packages while they run. With the plugin's
