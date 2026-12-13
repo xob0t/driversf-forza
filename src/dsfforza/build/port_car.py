@@ -427,53 +427,84 @@ def wheel_source(source: Source, media: str) -> tuple[str, str]:
     return f"{base}/wheels/{media}.zip", ""
 
 
+def _extract_stamped(
+    folder: Path,
+    stamp_name: str,
+    expected: dict,
+    open_archive,
+    match_entry,
+) -> tuple[bool, list[str]]:
+    """Shared stamp-checked extraction from a Forza zip into `folder`.
+
+    `open_archive()` returns `(handle_to_close, archive_or_None, prefix)`;
+    `match_entry(relative_path, written)` returns `(target_path, record_name)` or None.
+    Returns `(from_cache, files)`.
+    """
+    stamp = folder / stamp_name
+    try:
+        old = json.loads(stamp.read_text())
+    except (OSError, ValueError):
+        old = {}
+    if all(old.get(k) == v for k, v in expected.items()):
+        return True, old.get("files", [])
+    handle, archive, prefix = open_archive()
+    written: list[str] = []
+    try:
+        for info in archive.entries() if archive is not None else []:
+            name = info.filename.replace("\\", "/")
+            if info.is_dir() or not name.lower().startswith(prefix):
+                continue
+            hit = match_entry(name[len(prefix) :], written)
+            if hit is None:
+                continue
+            target, record = hit
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(target, archive.read(info))
+            written.append(record)
+    finally:
+        handle.close()
+    folder.mkdir(parents=True, exist_ok=True)
+    write_atomic(stamp, json.dumps({**expected, "files": sorted(written)}, indent=1).encode())
+    return False, written
+
+
 def extract_wheel(source: Source, media: str, cache: Path, log=print) -> list[str]:
     """Put the car's wheel texture (WHEEL_FILES) into its cache folder, beside the
     car files; its own stamp, so caches made before stay valid. Returns the files
     written (cached: the stamp's list; none if the car has no wheel archive)."""
     folder = cache / source.game.lower() / media
-    stamp = folder / WHEEL_STAMP
     path, prefix = wheel_source(source, media)
-    try:
-        old = json.loads(stamp.read_text())
-    except (OSError, ValueError):
-        old = {}
-    if old.get("path") == path and old.get("prefix") == prefix and old.get("wanted") == list(WHEEL_FILES):
-        return old.get("files", [])
-    if source.package:
-        image, package = open_package(source)
-    else:
-        image = XIso(source.iso)
-    written = []
-    try:
+    wanted = {w.format(name=media).lower(): WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES}
+
+    def open_wheel():
         if source.package:
-            archive = ForzaZip(package.open(path))
-        else:
+            image, package = open_package(source)
             try:
-                archive = ForzaZip(image.open(image.find(path)))
-            except KeyError:
-                archive = None
-        wanted = {w.format(name=media).lower(): WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES}
-        for info in archive.entries() if archive is not None else []:
-            name = info.filename.replace("\\", "/")
-            if info.is_dir() or not name.lower().startswith(prefix) or name[len(prefix) :].lower() not in wanted:
-                continue
-            target = wanted[name[len(prefix) :].lower()]
-            folder.mkdir(parents=True, exist_ok=True)
-            write_atomic(folder / target, archive.read(info))
-            written.append(target)
-    finally:
-        image.close()
-    folder.mkdir(parents=True, exist_ok=True)
-    write_atomic(
-        stamp,
-        json.dumps(
-            {"path": path, "prefix": prefix, "files": sorted(written), "wanted": list(WHEEL_FILES)}, indent=1
-        ).encode(),
+                return image, ForzaZip(package.open(path)), prefix
+            except Exception:
+                image.close()
+                raise
+        image = XIso(source.iso)
+        try:
+            archive = ForzaZip(image.open(image.find(path)))
+        except KeyError:
+            archive = None
+        except Exception:
+            image.close()
+            raise
+        return image, archive, prefix
+
+    def match(rel: str, _written: list[str]):
+        target = wanted.get(rel.lower())
+        return (folder / target, target) if target is not None else None
+
+    cached, written = _extract_stamped(
+        folder, WHEEL_STAMP, {"path": path, "prefix": prefix, "wanted": list(WHEEL_FILES)}, open_wheel, match
     )
-    log(
-        f"{media}: wheel texture {', '.join(written) if written else 'not found'} ({path}{'::' + prefix if prefix else ''})"
-    )
+    if not cached:
+        log(
+            f"{media}: wheel texture {', '.join(written) if written else 'not found'} ({path}{'::' + prefix if prefix else ''})"
+        )
     return written
 
 
@@ -489,39 +520,24 @@ def extract_brakes(source: Source, media: str, cache: Path, log=print) -> list[s
     """Put the car's front and rear brake rotor carbins (BRAKE_FILES) into its cache folder.
     Returns the files written (cached: the stamp's list; none if the car has no rotors)."""
     folder = cache / source.game.lower() / media
-    stamp = folder / BRAKE_STAMP
-    try:
-        old = json.loads(stamp.read_text())
-    except (OSError, ValueError):
-        old = {}
-    if old.get("path") == source.path and old.get("wanted") == sorted(BRAKE_FILES.values()):
-        return old.get("files", [])
-    image, archive, prefix = open_car_zip(source)
-    written = []
-    try:
-        for info in archive.entries():
-            name = info.filename.replace("\\", "/")
-            if info.is_dir() or not name.lower().startswith(prefix):
-                continue
-            match = re.fullmatch(r".*_(rotor[lr][fr])_lod0\.carbin", name[len(prefix) :].lower())
-            if match is None or "/" in name[len(prefix) :] or name[len(prefix) :].lower().startswith("stripped_"):
-                continue
-            target = BRAKE_FILES.get(match.group(1))
-            if target is None or target in written:
-                continue
-            folder.mkdir(parents=True, exist_ok=True)
-            write_atomic(folder / target, archive.read(info))
-            written.append(target)
-    finally:
-        image.close()
-    folder.mkdir(parents=True, exist_ok=True)
-    write_atomic(
-        stamp,
-        json.dumps(
-            {"path": source.path, "files": sorted(written), "wanted": sorted(BRAKE_FILES.values())}, indent=1
-        ).encode(),
+
+    def match(rel: str, written: list[str]):
+        low = rel.lower()
+        m = re.fullmatch(r".*_(rotor[lr][fr])_lod0\.carbin", low)
+        if m is None or "/" in rel or low.startswith("stripped_"):
+            return None
+        target = BRAKE_FILES.get(m.group(1))
+        return (folder / target, target) if target is not None and target not in written else None
+
+    cached, written = _extract_stamped(
+        folder,
+        BRAKE_STAMP,
+        {"path": source.path, "wanted": sorted(BRAKE_FILES.values())},
+        lambda: open_car_zip(source),
+        match,
     )
-    log(f"{media}: brake rotors {', '.join(sorted(written)) if written else 'not found'}")
+    if not cached:
+        log(f"{media}: brake rotors {', '.join(sorted(written)) if written else 'not found'}")
     return written
 
 
@@ -536,34 +552,18 @@ def extract_colour_settings(source: Source, media: str, cache: Path, log=print) 
     """Put the car's ColorShaderSettings<N>.xml into its cache folder. Returns the files
     written (cached: the stamp's list; none for most cars)."""
     folder = cache / source.game.lower() / media
-    stamp = folder / COLOUR_SETTINGS_STAMP
-    try:
-        old = json.loads(stamp.read_text())
-    except (OSError, ValueError):
-        old = {}
-    if old.get("path") == source.path and old.get("wanted") == COLOUR_SETTINGS.pattern:
-        return old.get("files", [])
-    image, archive, prefix = open_car_zip(source)
-    written = []
-    try:
-        for info in archive.entries():
-            name = info.filename.replace("\\", "/")
-            relative = name[len(prefix) :] if name.lower().startswith(prefix) else ""
-            if info.is_dir() or not COLOUR_SETTINGS.fullmatch(relative.lower()):
-                continue
-            folder.mkdir(parents=True, exist_ok=True)
-            write_atomic(folder / relative, archive.read(info))
-            written.append(relative)
-    finally:
-        image.close()
-    folder.mkdir(parents=True, exist_ok=True)
-    write_atomic(
-        stamp,
-        json.dumps(
-            {"path": source.path, "files": sorted(written), "wanted": COLOUR_SETTINGS.pattern}, indent=1
-        ).encode(),
+
+    def match(rel: str, _written: list[str]):
+        return (folder / rel, rel) if COLOUR_SETTINGS.fullmatch(rel.lower()) else None
+
+    cached, written = _extract_stamped(
+        folder,
+        COLOUR_SETTINGS_STAMP,
+        {"path": source.path, "wanted": COLOUR_SETTINGS.pattern},
+        lambda: open_car_zip(source),
+        match,
     )
-    if written:
+    if not cached and written:
         log(f"{media}: colour settings {', '.join(sorted(written))}")
     return written
 
@@ -582,29 +582,15 @@ def extract_dash(source: Source, media: str, cache: Path, log=print) -> list[str
     formats/anark.py) into <cache folder>/digitalgauge/; its own stamp, so caches made
     before stay valid. Returns the files (none if the car has no dash scene)."""
     folder = cache / source.game.lower() / media
-    stamp = folder / DASH_STAMP
-    try:
-        old = json.loads(stamp.read_text())
-    except (OSError, ValueError):
-        old = {}
-    if old.get("path") == source.path:
-        return old.get("files", [])
-    image, archive, prefix = open_car_zip(source)
-    written = []
-    try:
-        for info in archive.entries():
-            name = info.filename.replace("\\", "/")
-            if info.is_dir() or not name.lower().startswith(prefix + "digitalgauge/"):
-                continue
-            target = folder / DASH_FOLDER / name.rsplit("/", 1)[-1]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(target, archive.read(info))
-            written.append(target.name)
-    finally:
-        image.close()
-    folder.mkdir(parents=True, exist_ok=True)
-    write_atomic(stamp, json.dumps({"path": source.path, "files": sorted(written)}, indent=1).encode())
-    if written:
+
+    def match(rel: str, _written: list[str]):
+        if not rel.lower().startswith("digitalgauge/"):
+            return None
+        name = rel.rsplit("/", 1)[-1]
+        return folder / DASH_FOLDER / name, name
+
+    cached, written = _extract_stamped(folder, DASH_STAMP, {"path": source.path}, lambda: open_car_zip(source), match)
+    if not cached and written:
         log(f"{media}: dash scene, {len(written)} files")
     return written
 
