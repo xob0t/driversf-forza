@@ -7,10 +7,10 @@ import math
 import numpy as np
 
 CELLS_CHUNK = 1 << 21  # triangles_cells: bounding-box texels tested at a time
-CELLS_ONE_BY_ONE = 256  # triangles_cells: boxes of more texels go through triangle_cells
+CELLS_ONE_BY_ONE = 4096  # triangles_cells: boxes of more texels go through triangle_cells
 
 TEXELS_CHUNK = 1 << 21  # texels_many: bounding-box texels tested at a time
-TEXELS_ONE_BY_ONE = 256  # texels_many: boxes of more texels go through texels
+TEXELS_ONE_BY_ONE = 4096  # texels_many: boxes of more texels go through texels
 TEXELS_BATCH_MIN = 8  # texels_many: fewer small boxes than this and every triangle goes through texels
 
 

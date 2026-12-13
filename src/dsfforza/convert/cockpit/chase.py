@@ -68,13 +68,42 @@ class ChaseCabin:
     lod: int
     sections: list = field(default_factory=list)  # the whole cabin
     # For an exterior the whole cabin puts over the size checks: culled to the chase ring,
-    # then to its rear half.
+    # then to its rear half (computed lazily when the whole cabin overflows).
     ring_sections: list = field(default_factory=list)
     rear_sections: list = field(default_factory=list)
+    _lazy_static: dict | None = field(default=None, repr=False)
+    _lazy_resolution: int = field(default=512, repr=False)
+    _lazy_cell: float = field(default=0.0, repr=False)
+    _ring_done: bool = field(default=False, repr=False)
+    _rear_done: bool = field(default=False, repr=False)
     binding: object = None
     shared: dict | None = None
     layout: dict | None = None  # material UID -> (stride, MODL flag), the interior's included
     report: dict = field(default_factory=dict)
+
+    def ensure_culled(self, *, rear: bool = False) -> list:
+        """Compute ring_sections (rear=False) or rear_sections (rear=True) on demand."""
+        from dsfforza.convert.cockpit.visibility import decimate_section
+
+        if not rear:
+            if not self._ring_done and self._lazy_static is not None:
+                raw = _cull_variant(
+                    self, cabin_sections(self._lazy_static), rear=False, resolution=self._lazy_resolution
+                )
+                self.report["seen_from_the_ring"] = sum(
+                    len(u.triangles()) for s in raw for u in s.subsections if u.lod == 0
+                )
+                self.ring_sections = [decimate_section(s, self._lazy_cell) for s in raw] if self._lazy_cell > 0 else raw
+                self._ring_done = True
+            return self.ring_sections
+        if not self._rear_done and self._lazy_static is not None:
+            raw = _cull_variant(self, cabin_sections(self._lazy_static), rear=True, resolution=self._lazy_resolution)
+            self.report["seen_from_its_rear_half"] = sum(
+                len(u.triangles()) for s in raw for u in s.subsections if u.lod == 0
+            )
+            self.rear_sections = [decimate_section(s, self._lazy_cell) for s in raw] if self._lazy_cell > 0 else raw
+            self._rear_done = True
+        return self.rear_sections
 
 
 def cabin_sections(static: dict) -> list:
@@ -105,13 +134,7 @@ def cabin_sections(static: dict) -> list:
     return out
 
 
-def cull_for_chase(chase: ChaseCabin, static: dict, resolution: int = 512) -> tuple[list, list, list]:
-    """(cabin_sections whole, culled to what chase_eyes see through the main body's windows
-    from the whole ring, and from its rear half). The cullings are the fallbacks for an
-    exterior the whole cabin puts over the size checks. The body at the exterior's LOD
-    occludes, its glass doesn't. Small triangles count as seen within 0.5% of the depth a
-    pixel shows (3 cm at the chase distance; the head view's 3% would be 17 cm)."""
-    cabin = cabin_sections(static)
+def _chase_occluders(chase: ChaseCabin) -> list:
     occluders = []
     for s in chase.body:
         if s.name.lower() in LOD1_CABIN or s.name.lower().startswith(("wheel", "blur")):
@@ -119,17 +142,22 @@ def cull_for_chase(chase: ChaseCabin, static: dict, resolution: int = 512) -> tu
         p = promote_lod(s, chase.lod) if any(u.lod == chase.lod for u in s.subsections) else None
         if p is not None:
             occluders.append(p)
-    out = []
-    for rear in (False, True):
-        kept = visible_triangles(
-            cabin + occluders, chase_eyes(chase.place, rear=rear), resolution, near_keep=0.0, tiny_slack=0.005
-        )
-        culled = cull_sections(cabin, {k: v for k, v in kept.items() if k[0] < len(cabin)})
-        out.append([s for s in culled if s.subsections])
+    return occluders
 
-    def count(sections):
-        return sum(len(u.triangles()) for s in sections for u in s.subsections if u.lod == 0)
 
+def _cull_variant(chase: ChaseCabin, cabin: list, *, rear: bool, resolution: int = 512) -> list:
+    occluders = _chase_occluders(chase)
+    kept = visible_triangles(
+        cabin + occluders, chase_eyes(chase.place, rear=rear), resolution, near_keep=0.0, tiny_slack=0.005
+    )
+    culled = cull_sections(cabin, {k: v for k, v in kept.items() if k[0] < len(cabin)})
+    return [s for s in culled if s.subsections]
+
+
+def prepare_chase_cabin(chase: ChaseCabin, static: dict, resolution: int = 512) -> list:
+    """Whole cabin sections for the chase exterior, deferring the chase-ring and rear-half
+    cullings until the whole cabin actually overflows exterior_check."""
+    cabin = cabin_sections(static)
     lod1 = sum(
         len(u.triangles())
         for s in chase.body
@@ -137,13 +165,27 @@ def cull_for_chase(chase: ChaseCabin, static: dict, resolution: int = 512) -> tu
         for u in s.subsections
         if u.lod == chase.lod
     )
+    chase._lazy_static = static
+    chase._lazy_resolution = resolution
+    chase._ring_done = False
+    chase._rear_done = False
     chase.report = {
-        "cockpit_cabin_triangles": count(cabin),
-        "seen_from_the_ring": count(out[0]),
-        "seen_from_its_rear_half": count(out[1]),
+        "cockpit_cabin_triangles": sum(len(u.triangles()) for s in cabin for u in s.subsections if u.lod == 0),
         "lod1_cabin_triangles": lod1,
     }
-    return cabin, out[0], out[1]
+    return cabin
+
+
+def cull_for_chase(chase: ChaseCabin, static: dict, resolution: int = 512) -> tuple[list, list, list]:
+    """(cabin_sections whole, culled to what chase_eyes see through the main body's windows
+    from the whole ring, and from its rear half). The cullings are the fallbacks for an
+    exterior the whole cabin puts over the size checks. The body at the exterior's LOD
+    occludes, its glass doesn't. Small triangles count as seen within 0.5% of the depth a
+    pixel shows (3 cm at the chase distance; the head view's 3% would be 17 cm)."""
+    cabin = prepare_chase_cabin(chase, static, resolution)
+    ring = chase.ensure_culled(rear=False)
+    rear = chase.ensure_culled(rear=True)
+    return cabin, ring, rear
 
 
 # --- the interior atlas, planned for the head view alone ---------------------------------
@@ -160,9 +202,22 @@ def region_of(t, family: str, uvs):
     """The planned region of `family` whose source rectangle holds every UV of a triangle
     (atlas UVs, clamped as Texturing.triangle_uvs clamps them), else None."""
     w, h = t.src_sizes[family]
-    pts = [(min(1.0, max(0.0, u)) * w, min(1.0, max(0.0, v)) * h) for u, v in uvs]
+    u0, v0 = uvs[0]
+    u1, v1 = uvs[1]
+    u2, v2 = uvs[2]
+    x0 = (1.0 if u0 > 1.0 else (0.0 if u0 < 0.0 else u0)) * w
+    x1 = (1.0 if u1 > 1.0 else (0.0 if u1 < 0.0 else u1)) * w
+    x2 = (1.0 if u2 > 1.0 else (0.0 if u2 < 0.0 else u2)) * w
+    y0 = (1.0 if v0 > 1.0 else (0.0 if v0 < 0.0 else v0)) * h
+    y1 = (1.0 if v1 > 1.0 else (0.0 if v1 < 0.0 else v1)) * h
+    y2 = (1.0 if v2 > 1.0 else (0.0 if v2 < 0.0 else v2)) * h
+    lo_x = x0 if x0 <= x1 and x0 <= x2 else (x1 if x1 <= x2 else x2)
+    hi_x = x0 if x0 >= x1 and x0 >= x2 else (x1 if x1 >= x2 else x2)
+    lo_y = y0 if y0 <= y1 and y0 <= y2 else (y1 if y1 <= y2 else y2)
+    hi_y = y0 if y0 >= y1 and y0 >= y2 else (y1 if y1 >= y2 else y2)
     for r in t.regions.get(family, ()):
-        if all(r.src[0] <= x <= r.src[2] and r.src[1] <= y <= r.src[3] for x, y in pts):
+        s = r.src
+        if s[0] <= lo_x and hi_x <= s[2] and s[1] <= lo_y and hi_y <= s[3]:
             return r
     return None
 
@@ -178,10 +233,15 @@ def _atlas_textured(t, section, sub):
     return m if m.kind == "textured" and t._uses_atlas(m) else None
 
 
-def chase_flats(t, sections) -> dict[int, tuple]:
-    """id(subsection) -> its flat cell key ("flat", r, g, b, a): the converted mean of the
-    source texels at the corners and centre of each triangle no planned region holds,
-    for every chase subsection that has such triangles. `t` is planned for the head view."""
+def _flat_key(section, sub) -> tuple:
+    return (section.name, sub.material, sub.uv_transform)
+
+
+def chase_flats(t, sections) -> dict:
+    """id(subsection) (and (section.name, sub.material, sub.uv_transform) for lazy culled
+    copies) -> its flat cell key ("flat", r, g, b, a): the converted mean of the source texels
+    at the corners and centre of each triangle no planned region holds, for every chase
+    subsection that has such triangles. `t` is planned for the head view."""
     from dsfforza.convert import dsf_materials as dm
 
     out = {}
@@ -206,7 +266,9 @@ def chase_flats(t, sections) -> dict[int, tuple]:
                         acc[c] += rgba[o + c]
                     n += 1
             if n:
-                out[id(sub)] = ("flat", *t._convert_texel(m.family, *(round(a / n) for a in acc)))
+                val = ("flat", *t._convert_texel(m.family, *(round(a / n) for a in acc)))
+                out[id(sub)] = val
+                out[_flat_key(s, sub)] = val
     return out
 
 
@@ -224,6 +286,59 @@ class ChaseBinding:
             return self.inner.materials.textured
         return self.inner.material(section, sub, shared)
 
+    def sub_uv_fn(self, section, sub):
+        from dsfforza.convert import dsf_materials as dm
+
+        t = self.texturing
+        m = _atlas_textured(t, section, sub)
+        if m is None:
+            return self.inner.sub_uv_fn(section, sub)
+        family = m.family
+        size = t.src_sizes[family]
+        w, h = size
+        dst_size = t.size
+        regions = t.regions.get(family, ())
+        reg_info = [
+            (r.src[0], r.src[1], r.src[2], r.src[3], r, t._scale_of(r), (family, idx)) for idx, r in enumerate(regions)
+        ]
+        flat_key = self.flats.get(id(sub))
+        if flat_key is None:
+            flat_key = self.flats.get(_flat_key(section, sub))
+        flat_suv = t.solid_uv(flat_key) if flat_key is not None else None
+        is_tile = isinstance(m, dm.TileWrapped)
+        m_uv = m.uv
+
+        def _chase_fn(_k, raw):
+            uvs = m.triangle(raw) if is_tile else [m_uv(r0) for r0 in raw]
+            u0, v0 = uvs[0]
+            u1, v1 = uvs[1]
+            u2, v2 = uvs[2]
+            c0 = 1.0 if u0 > 1.0 else (0.0 if u0 < 0.0 else u0)
+            c1 = 1.0 if u1 > 1.0 else (0.0 if u1 < 0.0 else u1)
+            c2 = 1.0 if u2 > 1.0 else (0.0 if u2 < 0.0 else u2)
+            d0 = 1.0 if v0 > 1.0 else (0.0 if v0 < 0.0 else v0)
+            d1 = 1.0 if v1 > 1.0 else (0.0 if v1 < 0.0 else v1)
+            d2 = 1.0 if v2 > 1.0 else (0.0 if v2 < 0.0 else v2)
+            x0, x1, x2 = c0 * w, c1 * w, c2 * w
+            y0, y1, y2 = d0 * h, d1 * h, d2 * h
+            lo_x = x0 if x0 <= x1 and x0 <= x2 else (x1 if x1 <= x2 else x2)
+            hi_x = x0 if x0 >= x1 and x0 >= x2 else (x1 if x1 >= x2 else x2)
+            lo_y = y0 if y0 <= y1 and y0 <= y2 else (y1 if y1 <= y2 else y2)
+            hi_y = y0 if y0 >= y1 and y0 >= y2 else (y1 if y1 >= y2 else y2)
+            for rx0, ry0, rx1, ry1, r, sc, tag in reg_info:
+                if rx0 <= lo_x and hi_x <= rx1 and ry0 <= lo_y and hi_y <= ry1:
+                    self.atlas_triangles += 1
+                    rmap = r.map
+                    return [
+                        rmap(c0, d0, size, sc, dst_size),
+                        rmap(c1, d1, size, sc, dst_size),
+                        rmap(c2, d2, size, sc, dst_size),
+                    ], tag
+            self.flat_triangles += 1
+            return [flat_suv, flat_suv, flat_suv], flat_key
+
+        return _chase_fn
+
     def triangle_uvs(self, section, sub, triangle_index, raw_uvs):
         from dsfforza.convert import dsf_materials as dm
 
@@ -235,7 +350,9 @@ class ChaseBinding:
         r = region_of(t, m.family, uvs)
         if r is None:
             self.flat_triangles += 1
-            key = self.flats[id(sub)]
+            key = self.flats.get(id(sub))
+            if key is None:
+                key = self.flats[_flat_key(section, sub)]
             return [t.solid_uv(key)] * len(uvs), key
         self.atlas_triangles += 1
         size, scale = t.src_sizes[m.family], t._scale_of(r)

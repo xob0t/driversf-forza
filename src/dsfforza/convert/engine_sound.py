@@ -1275,10 +1275,31 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
                 ys = curve_at_many(rt["points"], grid)
                 rtpc_grid += np.array([wb.db963_to_db(float(y)) for y in ys]) if rt["scaling"] == 2 else ys
             v_eff_grid = np.minimum(0.0, snd.info["volume"] + anc_vol + rtpc_grid)
-            vol_gain = 10.0 ** (np.interp(bank_rpm, grid, v_eff_grid) / 20.0)
-            cents_t = np.interp(bank_rpm, grid, curve_at_many(pitch, grid))
-            xf_gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else np.ones(n)
-            out += xf_gain * vol_gain * _play(media[s.media], cents_t)
+            xf_gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else None
+            nz = np.flatnonzero(xf_gain > 0) if xf_gain is not None else None
+            if nz is not None and not len(nz):
+                continue
+            vol_grid = 10.0 ** (v_eff_grid / 20.0)
+            step_grid = 2.0 ** (curve_at_many(pitch, grid) / 1200.0)
+            src = media[s.media]
+            n_src = len(src)
+            cum = np.cumsum(np.interp(bank_rpm, grid, step_grid))
+            if nz is not None:
+                pos = np.fmod(cum[nz], n_src)
+                i0 = pos.astype(np.int64)
+                frac = pos - i0
+                i1 = i0 + 1
+                i1[i1 == n_src] = 0
+                vol_gain = np.interp(bank_rpm[nz], grid, vol_grid)
+                out[nz] += xf_gain[nz] * vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
+            else:
+                pos = np.fmod(cum, n_src)
+                i0 = pos.astype(np.int64)
+                frac = pos - i0
+                i1 = i0 + 1
+                i1[i1 == n_src] = 0
+                vol_gain = np.interp(bank_rpm, grid, vol_grid)
+                out += vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
     peak = float(np.abs(out).max())
     return out / peak * 0.9 if peak > 0.9 else out
 

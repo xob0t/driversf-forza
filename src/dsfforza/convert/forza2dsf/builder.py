@@ -54,15 +54,29 @@ class Builder:
         p = self.uid_prefix
         return bytes([(self.counter << 4) & 0xFF, 0x12, self.counter >> 4, p[0], p[1], p[2], p[3] & 0x7F, 0x2D])
 
-    def add(self, material: bytes, verts: list[bytes], tris: list[tuple[int, int, int]]) -> NewSub:
+    def add(self, material: bytes, verts: list[bytes] | bytes | bytearray, tris: list[tuple[int, int, int]]) -> NewSub:
         stride, flag = self.layout[material]
         buf = self.buffers.setdefault(stride, bytearray())
         base = len(buf) // stride
-        for v in verts:
-            buf += v
+        if isinstance(verts, (bytes, bytearray, memoryview)):
+            buf += verts
+        else:
+            buf += b"".join(verts)
         first = len(self.indices)
+        ext = self.indices.extend
         for t in tris:
-            self.indices.extend(t)
+            ext(t)
         sub = NewSub(self.new_uid(), material, stride, base, first, len(tris) * 3, flag)
+        self.subs.append(sub)
+        return sub
+
+    def add_flat(self, material: bytes, verts_bytes: bytes, flat_indices: list[int]) -> NewSub:
+        stride, flag = self.layout[material]
+        buf = self.buffers.setdefault(stride, bytearray())
+        base = len(buf) // stride
+        buf += verts_bytes
+        first = len(self.indices)
+        self.indices.extend(flat_indices)
+        sub = NewSub(self.new_uid(), material, stride, base, first, len(flat_indices), flag)
         self.subs.append(sub)
         return sub

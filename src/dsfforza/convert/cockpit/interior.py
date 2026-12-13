@@ -227,6 +227,21 @@ class CockpitBinding:
             return self.materials.textured
         return shared.get(kind)
 
+    def sub_uv_fn(self, section, sub):
+        if sub.material.lower() in DIGITAL_TECHNIQUES:
+            key = ("display",) + DISPLAY_COLOUR
+            suv = self.texturing.solid_uv(key)
+            return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
+        if (
+            FORCE_FLAT.match(sub.material)
+            or self._flat(section, sub)
+            or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
+        ):
+            key = ("flat",) + flat_colour(sub.material)
+            suv = self.texturing.solid_uv(key)
+            return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
+        return self.texturing.sub_uv_fn(section, sub)
+
     def triangle_uvs(self, section, sub, triangle_index, raw_uvs):
         if sub.material.lower() in DIGITAL_TECHNIQUES:
             key = ("display",) + DISPLAY_COLOUR
@@ -341,16 +356,15 @@ def convert_interior(
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
 
-    chase_variants = ([], [], [])  # the whole cabin, culled to the chase ring, to its rear half
+    chase_whole: list = []  # the whole cabin; ring/rear cullings run lazily only if the exterior overflows
     if chase is not None:
-        from dsfforza.convert.cockpit.chase import cull_for_chase
+        from dsfforza.convert.cockpit.chase import prepare_chase_cabin
 
-        chase_variants = cull_for_chase(chase, cf.static)
+        chase_whole = prepare_chase_cabin(chase, cf.static)
         r = chase.report
         log(
-            f"chase cabin: {r['cockpit_cabin_triangles']} cockpit cabin triangles (for an exterior over its size "
-            f"checks: {r['seen_from_the_ring']} seen from the chase ring, {r['seen_from_its_rear_half']} from its "
-            f"rear half; the LOD-1 cabin had {r['lod1_cabin_triangles']})"
+            f"chase cabin: {r['cockpit_cabin_triangles']} cockpit cabin triangles "
+            f"(the LOD-1 cabin had {r['lod1_cabin_triangles']})"
         )
 
     atlases = fm.AtlasCache(car.folder, lod0=cf.lod0_atlases)
@@ -363,7 +377,7 @@ def convert_interior(
     needle_colours[("display",) + DISPLAY_COLOUR] = DISPLAY_COLOUR
     # The flat cells every interior's atlas has; a virtual display (a steering-wheel
     # display moved onto the dash) adds its own only where it is drawn.
-    used = {sub.material for s in [*sections, *chase_variants[0]] for sub in s.subsections}
+    used = {sub.material for s in [*sections, *chase_whole] for sub in s.subsections}
     flat = {
         c
         for pattern, c in FLAT_COCKPIT
@@ -421,7 +435,7 @@ def convert_interior(
     for cell, shell_lod in ladder:
         drsp.children = list(original_children)
         current = [decimate_section(s, cell) for s in sections] if cell > 0 else sections
-        chase_current = [[decimate_section(s, cell) for s in v] if cell > 0 else v for v in chase_variants]
+        chase_current = [decimate_section(s, cell) for s in chase_whole] if cell > 0 else chase_whole
 
         def texturing():
             return dm.Texturing(
@@ -444,10 +458,10 @@ def convert_interior(
         t = texturing()
         t.plan(current, {0}, extra_solids=needle_colours)
         flats = {}
-        if any(chase_current):
+        if chase_current:
             from dsfforza.convert.cockpit.chase import chase_flats
 
-            flats = chase_flats(t, [s for v in chase_current for s in v])
+            flats = chase_flats(t, chase_current)
             if flats:
                 t = texturing()
                 t.plan(current, {0}, extra_solids={**needle_colours, **{k: k[1:] for k in flats.values()}})
@@ -568,9 +582,10 @@ def convert_interior(
     if chase is not None:
         from dsfforza.convert.cockpit.chase import ChaseBinding
 
-        chase.sections, chase.ring_sections, chase.rear_sections = chase_current
+        chase.sections = chase_current
+        chase._lazy_cell = cell
         chase.binding, chase.shared = ChaseBinding(binding, flats), mats.shared
-        chase.report["flat_subsections"] = len(flats)
+        chase.report["flat_subsections"] = sum(1 for k in flats if isinstance(k, int))
         chase.layout = dict(layout)
     log(f"interior atlas: {t.summary()}")
     if t.gloss_materials:

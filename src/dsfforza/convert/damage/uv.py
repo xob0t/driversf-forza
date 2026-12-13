@@ -95,23 +95,35 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz):
     vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
     e, f = d4 - d3, d5 - d6
     denom = va + vb + vc
-    t3 = np.divide(d1, d1 - d3, out=np.zeros_like(d1), where=d1 != d3)
-    t4 = np.divide(d2, d2 - d6, out=np.zeros_like(d1), where=d2 != d6)
-    t5 = np.divide(e, e + f, out=np.zeros_like(d1), where=(e + f) != 0)
     v = np.divide(vb, denom, out=np.zeros_like(d1), where=denom != 0)
     w = np.divide(vc, denom, out=np.zeros_like(d1), where=denom != 0)
     # The branches from the last to the first, so the first that applies wins.
-    b0, b1, b2 = 1 - v - w, v, w
-    for cond, (x0, x1, x2) in (
-        ((va <= 0) & (e >= 0) & (f >= 0), (0.0, 1 - t5, t5)),
-        ((vb <= 0) & (d2 >= 0) & (d6 <= 0), (1 - t4, 0.0, t4)),
-        ((vc <= 0) & (d1 >= 0) & (d3 <= 0), (1 - t3, t3, 0.0)),
-        ((d6 >= 0) & (d5 <= d6), (0.0, 0.0, 1.0)),
-        ((d3 >= 0) & (d4 <= d3), (0.0, 1.0, 0.0)),
-        ((d1 <= 0) & (d2 <= 0), (1.0, 0.0, 0.0)),
-    ):
-        if cond.any():
-            b0, b1, b2 = np.where(cond, x0, b0), np.where(cond, x1, b1), np.where(cond, x2, b2)
+    b0, b1, b2 = 1.0 - v - w, v, w
+    c = (va <= 0) & (e >= 0) & (f >= 0)
+    if c.any():
+        ec, fc = e[c], f[c]
+        ef = ec + fc
+        t5 = np.divide(ec, ef, out=np.zeros_like(ec), where=ef != 0)
+        b0[c], b1[c], b2[c] = 0.0, 1.0 - t5, t5
+    c = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    if c.any():
+        d2c, d6c = d2[c], d6[c]
+        t4 = np.divide(d2c, d2c - d6c, out=np.zeros_like(d2c), where=d2c != d6c)
+        b0[c], b1[c], b2[c] = 1.0 - t4, 0.0, t4
+    c = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    if c.any():
+        d1c, d3c = d1[c], d3[c]
+        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
+        b0[c], b1[c], b2[c] = 1.0 - t3, t3, 0.0
+    c = (d6 >= 0) & (d5 <= d6)
+    if c.any():
+        b0[c], b1[c], b2[c] = 0.0, 0.0, 1.0
+    c = (d3 >= 0) & (d4 <= d3)
+    if c.any():
+        b0[c], b1[c], b2[c] = 0.0, 1.0, 0.0
+    c = (d1 <= 0) & (d2 <= 0)
+    if c.any():
+        b0[c], b1[c], b2[c] = 1.0, 0.0, 0.0
     dx = px - (b0 * ax + b1 * bx + b2 * cx)
     dy = py - (b0 * ay + b1 * by + b2 * cy)
     dz = pz - (b0 * az + b1 * bz + b2 * cz)

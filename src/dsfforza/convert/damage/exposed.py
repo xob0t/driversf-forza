@@ -534,11 +534,22 @@ def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> 
     for _ in range(passes):
         new = list(labels)
         for t in range(n):
-            if nbrs[t]:
-                w = Counter({labels[t]: areas[t]})
-                for u in nbrs[t]:
-                    w[labels[u]] += areas[u]
-                new[t] = w.most_common(1)[0][0]
+            nb = nbrs[t]
+            if not nb:
+                continue
+            lt = labels[t]
+            same = True
+            for u in nb:
+                if labels[u] != lt:
+                    same = False
+                    break
+            if same:
+                continue
+            w: dict = {lt: areas[t]}
+            for u in nb:
+                lu = labels[u]
+                w[lu] = w.get(lu, 0.0) + areas[u]
+            new[t] = max(w.items(), key=lambda kv: kv[1])[0]
         labels = new
     merged = 0
     for _ in range(12):
