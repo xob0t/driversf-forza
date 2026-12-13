@@ -809,9 +809,7 @@ class DamagePlan:
         # Build SlotMapper once per LOD when section names are distinct (slot_for prefixes each
         # group with section.name.lower(), so panels' SlotMappers are independent per section).
         glass_slots = None
-        if kwargs.get("glass_rect", self.f2d.GLASS_RECT) == self.f2d.GLASS_RECT and len(
-            {s.name.lower() for s in sections}
-        ) == len(sections):
+        if "glass_rect" not in kwargs and len({s.name.lower() for s in sections}) == len(sections):
             glass_slots = self.f2d.build_glass_slots(
                 sections,
                 lod,
