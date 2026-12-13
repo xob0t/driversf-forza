@@ -947,25 +947,22 @@ def donor_library(stream) -> Donors:
                 except OSError:
                     with contextlib.suppress(OSError):
                         tmp.unlink(missing_ok=True)
-        _LIBRARY[key] = (sets, interiors, exteriors, {})
-    sets, interiors, exteriors, loaded_cache = _LIBRARY[key]
+        _LIBRARY[key] = (sets, interiors, exteriors)
+    sets, interiors, exteriors = _LIBRARY[key]
+    loaded: dict = {}
 
     def load(car, s9):
-        hit = loaded_cache.get(car)
-        if hit is not None:
-            loaded_cache[car] = loaded_cache.pop(car)
-            return hit[s9]
-        ext_orig = exteriors.get(car)
-        windows = host_windows(
-            stream,
-            _parse_entry(interiors[car]),
-            car,
-            _parse_entry(ext_orig) if ext_orig is not None else None,
-        )
-        hit = {tuple(w.s9): w for w in windows}
-        loaded_cache[car] = hit
-        while len(loaded_cache) > 16:
-            del loaded_cache[next(iter(loaded_cache))]
+        hit = loaded.get(car)
+        if hit is None:
+            ext_orig = exteriors.get(car)
+            windows = host_windows(
+                stream,
+                _parse_entry(interiors[car]),
+                car,
+                _parse_entry(ext_orig) if ext_orig is not None else None,
+            )
+            hit = {tuple(w.s9): w for w in windows}
+            loaded[car] = hit
         return hit[s9]
 
     return Donors(sets=list(sets), load=load)

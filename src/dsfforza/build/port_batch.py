@@ -873,7 +873,7 @@ def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
 
 
 WORKER_RECYCLE_JOBS = 15
-WORKER_RECYCLE_BYTES = 240 << 20
+WORKER_RECYCLE_BYTES = 500 << 20
 
 
 def _self_private_bytes() -> int:
