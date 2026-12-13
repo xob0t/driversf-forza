@@ -690,6 +690,37 @@ class ForzaInfo:
     notes: list[str] = field(default_factory=list)
 
 
+_GAMEDB_ROWS: dict[tuple[str, int, int], tuple[dict[str, dict], dict[int, dict]]] = {}
+
+
+def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
+    """Load Data_Car (+ List_Cylinders) and Data_CarBody once per gamedb file version."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _GAMEDB_ROWS.get(key)
+    if hit is not None:
+        return hit
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        cars: dict[str, dict] = {}
+        for r in con.execute(
+            "SELECT c.*, cy.Number AS CylNumber, cy.Rotors AS CylRotors FROM Data_Car c "
+            "LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID"
+        ):
+            m = r["MediaName"]
+            if m:
+                cars.setdefault(m.lower(), dict(r))
+        bodies = {r["Id"]: dict(r) for r in con.execute("SELECT * FROM Data_CarBody")}
+    finally:
+        con.close()
+    if len(_GAMEDB_ROWS) >= 8:
+        _GAMEDB_ROWS.clear()
+    hit = (cars, bodies)
+    _GAMEDB_ROWS[key] = hit
+    return hit
+
+
 def forza_info(
     media: str,
     gamedbs: dict[str, Path] | None = None,
@@ -705,25 +736,17 @@ def forza_info(
     order = sorted(dbs.items(), key=lambda kv: (kv[0] != game,))
     row = body = None
     used = None
+    media_l = media.lower()
     for name, path in order:
         if path is None or not Path(path).exists():
             continue
-        con = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        try:
-            row = con.execute(
-                "SELECT c.*, cy.Number AS CylNumber, cy.Rotors AS CylRotors FROM Data_Car c "
-                "LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID "
-                "WHERE lower(c.MediaName) = lower(?)",
-                (media,),
-            ).fetchone()
-            if row is not None:
-                body = con.execute("SELECT * FROM Data_CarBody WHERE Id = ?", (row["Id"] * 1000,)).fetchone()
-                used = name or Path(path).name
-                row, body = dict(row), dict(body) if body else None
-                break
-        finally:
-            con.close()
+        cars, bodies = _gamedb_tables(Path(path))
+        hit = cars.get(media_l)
+        if hit is not None:
+            row = hit
+            body = bodies.get(row["Id"] * 1000)
+            used = name or Path(path).name
+            break
     parts = media.split("_")
     make_code = parts[0].upper()
     model = norm("".join(parts[1:-1]) if len(parts) > 2 else (parts[1] if len(parts) > 1 else ""))

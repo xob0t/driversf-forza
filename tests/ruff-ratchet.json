@@ -24,7 +24,7 @@
   "src/dsfforza/convert/dash_scene.py": {"FBT001": 2, "FBT002": 5},
   "src/dsfforza/convert/digital_dash.py": {"C901": 1, "FBT001": 2, "FBT002": 2, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/convert/dsf_materials.py": {"C901": 2, "ERA001": 1, "FBT001": 9, "FBT002": 4, "PLR0912": 2, "PLR0915": 1},
-  "src/dsfforza/convert/engine_sound.py": {"C901": 1, "FBT001": 1, "FBT002": 1, "PLR0912": 1, "PLR0915": 2},
+  "src/dsfforza/convert/engine_sound.py": {"FBT001": 1, "FBT002": 1, "PLR0915": 2},
   "src/dsfforza/convert/forza2dsf/conversion.py": {"C901": 1, "FBT001": 1, "FBT002": 1, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/convert/forza2dsf/entry.py": {"FBT001": 1},
   "src/dsfforza/convert/forza2dsf/geometry.py": {"C901": 1, "FBT001": 3, "FBT002": 2, "PLR0912": 1, "PLR0915": 1},

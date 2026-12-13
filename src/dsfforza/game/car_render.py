@@ -281,6 +281,33 @@ def _decode_texture(stream, texc) -> np.ndarray:
     return (np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4).astype(np.float32)) / 255
 
 
+_SHALLOW_INDEX: dict[tuple[str, int, int], tuple[list, dict[int, int]]] = {}
+
+
+def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
+    """Parse only the root entry table (depth=0) and SSIC once per archive file version,
+    returning (root_entries_with_parsed_SSIC, {spool_id: root_index})."""
+    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.vehicles import find, parse_sslp
+
+    st = archive.stat()
+    key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _SHALLOW_INDEX.get(key)
+    if hit is not None:
+        return hit
+    while len(_SHALLOW_INDEX) >= SHARED_KEEP:
+        del _SHALLOW_INDEX[next(iter(_SHALLOW_INDEX))]
+    root = read_chunk(stream, 0, depth=0)
+    ssic = find(root.entries, "SSIC")
+    ssic.children = read_chunk(stream, ssic.offset).entries
+    nonr = find(ssic.children, "NONR")
+    sslp = parse_sslp(payload(stream, find(nonr.children, "SSLP")))
+    by_id = {sid: idx for sid, idx, _ in sslp}
+    hit = (root.entries, by_id)
+    _SHALLOW_INDEX[key] = hit
+    return hit
+
+
 def _shared(archive: Path, stream, entries) -> tuple[dict, dict]:
     """The archive's shared SSIC materials and textures (uid -> info / lazily decoded
     texture entry), read once per archive file version."""
@@ -627,11 +654,35 @@ def _load_scene(
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.formats.chnk import read_root
+    from dsfforza.formats.chnk import Entry, read_chunk
 
-    entries = entries if entries is not None else read_root(stream).entries
-    kinds = uv.entries_for(stream, entries, spool_id, None)
-    index = {k: entries.index(v) for k, v in kinds.items()}
+    if entries is None:
+        root_entries, by_id = _shallow_archive(archive, stream)
+        kinds: dict[int, Entry] = {}
+        index: dict[int, int] = {}
+        for kind in (0, 1, 2):
+            sid = spool_id + kind * 1000
+            if sid in by_id:
+                idx = by_id[sid]
+                orig = root_entries[idx]
+                vehc = Entry(
+                    orig.tag,
+                    orig.offset,
+                    orig.size,
+                    orig.version,
+                    orig.align_log2,
+                    orig.name,
+                    read_chunk(stream, orig.offset).entries,
+                    orig.name_raw,
+                    orig.reserved,
+                    orig.chunk_version,
+                )
+                kinds[kind] = vehc
+                index[kind] = idx
+        entries = root_entries
+    else:
+        kinds = uv.entries_for(stream, entries, spool_id, None)
+        index = {k: entries.index(v) for k, v in kinds.items()}
     shared_mats, shared_tex, decoded = _shared(archive, stream, entries)
     textures, infos = {}, {}
     for k in kinds:

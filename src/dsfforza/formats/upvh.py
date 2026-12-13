@@ -516,8 +516,11 @@ class LintContext:
         self.stream, self.entries, self.vanilla_path = stream, root_entries, vanilla
         self._owners = None
         self.sound: dict = {}  # engine_sound.lint's cache
-        self._vanilla = None  # (stream, root entries, shared UIDs)
+        self._vanilla = None  # (stream, root entries, shared UIDs, owns_stream)
         self._hosts: dict[int, tuple] = {}
+        self._sslp: dict[int, int] | None = None
+        self._sslp_by_vehc: dict[int, int] | None = None
+        self._shared: set[bytes] | None = None
 
     @property
     def owners(self) -> dict:
@@ -525,23 +528,56 @@ class LintContext:
             self._owners = uid_owners(self.stream, self.entries)
         return self._owners
 
+    def _sslp_maps(self) -> tuple[dict[int, int], dict[int, int]]:
+        if self._sslp is None:
+            ssic = find(self.entries, "SSIC")
+            recs = parse_sslp(leaf_bytes(self.stream, find(find(ssic.children, "NONR").children, "SSLP")))
+            self._sslp = {sid: index for sid, index, _ in recs}
+            self._sslp_by_vehc = {index: sid for sid, index, kind in recs if kind == 0}
+        assert self._sslp_by_vehc is not None
+        return self._sslp, self._sslp_by_vehc
+
+    def kinds_for(self, spool_id: int | None, vehc: int | None) -> dict[int, Entry]:
+        by_id, by_vehc = self._sslp_maps()
+        if spool_id is None:
+            assert vehc is not None
+            spool_id = by_vehc[vehc]
+        return {
+            kind: self.entries[by_id[spool_id + kind * 1000]] for kind in (0, 1, 2) if spool_id + kind * 1000 in by_id
+        }
+
     def _open_vanilla(self) -> tuple:
         if self._vanilla is None:
             stream = self.vanilla_path.open("rb")
-            entries = read_chunk(stream, 0).entries
-            self._vanilla = (stream, entries, shared_uids(stream, entries))
+            # Shallow depth=0 root + SSIC only + on-demand VEHC parsing avoids duplicating a 60 MiB vanilla tree.
+            root = read_chunk(stream, 0, depth=0)
+            ssic = find(root.entries, "SSIC")
+            ssic.children = read_chunk(stream, ssic.offset).entries
+            nonr = find(ssic.children, "NONR")
+            sslp_recs = parse_sslp(leaf_bytes(stream, find(nonr.children, "SSLP")))
+            by_id = {sid: index for sid, index, _ in sslp_recs}
+            self._vanilla = (stream, root.entries, by_id, shared_uids(stream, [ssic]))
         return self._vanilla
 
     def host_kinds(self, source: int) -> tuple:
         """(vanilla archive stream, {kind: entry}) of a vanilla host."""
-        stream, entries, _ = self._open_vanilla()
-        return stream, entries_for(stream, entries, source, None)
+        stream, entries, by_id, _ = self._open_vanilla()
+        kinds = {}
+        for kind in (0, 1, 2):
+            sid = source + kind * 1000
+            if sid in by_id:
+                idx = by_id[sid]
+                e = entries[idx]
+                if e.children is None:
+                    e.children = read_chunk(stream, e.offset).entries
+                kinds[kind] = e
+        return stream, kinds
 
     def host(self, source: int) -> tuple[set[bytes], list, set[bytes]]:
         """(borrowed_from_full, the host's DRSP UIDs, SSIC's shared UIDs) of a vanilla host."""
         if source not in self._hosts:
-            stream, entries, shared = self._open_vanilla()
-            host = entries_for(stream, entries, source, None)
+            stream, _, _, shared = self._open_vanilla()
+            _, host = self.host_kinds(source)
             self._hosts[source] = (
                 borrowed_from_full(stream, host),
                 [item for e in host.values() for item in drsp_uids(stream, e)],
@@ -570,7 +606,7 @@ def lint_vehicle(
             emit(("ok    " if ok else "FAIL  ") + message)
 
     stream, root_entries = ctx.stream, ctx.entries
-    kinds = entries_for(stream, root_entries, spool_id, vehc)
+    kinds = ctx.kinds_for(spool_id, vehc)
     full = kinds[0]
     h = parse(leaf_bytes(stream, child(child(full, "NONR"), "UPVH")))
     parts = {kind: modl_part_uids(leaf_bytes(stream, child(child(e, "NONR"), "MODL"))) for kind, e in kinds.items()}
