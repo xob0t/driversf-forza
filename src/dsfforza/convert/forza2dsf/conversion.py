@@ -642,6 +642,9 @@ def convert(
             "hubs_patched": hubs,
         }
         del builder, part_lods
+        # tex_full is only used for full_lod / lights; drop its atlas buffers and DDS reuse
+        # dict before exterior and cockpit interior conversion allocate theirs.
+        tex_full = None
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with
@@ -871,6 +874,10 @@ def convert(
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
         upvh.payload, report["exhaust"] = exhaust.patch_upvh(payload(stream, upvh), tips, boxes)
         log(exhaust.describe(report["exhaust"]))
+    if dmg is not None and not opts.skip_full:
+        # Full-entry lookup caches are keyed by id(full_field); exterior uses ext_field.
+        dmg.__dict__.pop("_disp_cache", None)
+        dmg.__dict__.pop("_uv1_cache", None)
     if opts.paint and not opts.skip_full:
         from dsfforza.convert import paint
 
@@ -976,6 +983,13 @@ def convert(
         }
     if not opts.full_only and not exterior_first:
         build_exterior_with_cabin(chase)  # after the interior: its cabin's atlas is planned there
+    tex_ext = None
+    chase = None
+    if opts.textures:
+        from dsfforza.convert import forza_materials as fm
+
+        for k in [k for k in fm._DECODED if k[0].lower().endswith("_lod0.xds")]:
+            fm._DECODED.pop(k, None)
     # Hosts with more than one chassis record (172 and 38 other vanilla cars) draw a
     # variant part instead of part 0: give those parts the body too (src/dsfforza/convert/chassis_variants.py).
     from dsfforza.convert import chassis_variants

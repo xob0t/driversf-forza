@@ -10,63 +10,109 @@ DDS_HEADER_SIZE = 128
 DEFAULT_MIPS = 4
 
 
-def _blocks(rgba: bytes | bytearray, width: int, height: int):
-    """RGBA8 (width, height multiples of 4) as (blocks, 16 texels, 4) int64, blocks row-major."""
-    px = np.frombuffer(bytes(rgba), dtype=np.uint8, count=width * height * 4).reshape(height // 4, 4, width // 4, 4, 4)
-    return px.transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4).astype(np.int64)
+_CHUNK_BLOCKS = 16384  # ~2-5 MiB working set per chunk (L3-resident, avoids >400 MiB peaks on 2048x2048)
+_SHIFT_2 = (2 * np.arange(16, dtype=np.int32))[None, :]
+_SHIFT_3 = (3 * np.arange(16, dtype=np.int64))[None, :]
+_ALPHA_K = np.arange(1, 7, dtype=np.int32)
+_CH3 = np.arange(3, dtype=np.int32)[None, :]
+
+
+def _blocks(rgba: bytes | bytearray, width: int, height: int) -> np.ndarray:
+    """RGBA8 (width, height multiples of 4) as (blocks, 16 texels, 4) uint8, blocks row-major."""
+    px = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4).reshape(height // 4, 4, width // 4, 4, 4)
+    return px.transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4)
+
+
+def _colour_blocks_chunk(px: np.ndarray) -> np.ndarray:
+    """One chunk of DXT1 colour blocks (px: (n, 16, 3) uint8 or int): (n, 8) uint8."""
+    px = np.asarray(px, dtype=np.int32)
+    n = len(px)
+    lo, hi = px.min(axis=1), px.max(axis=1)
+    axis = (hi - lo).argmax(axis=1)  # the first widest channel, as max(range(3), key=...)
+    rows = np.arange(n)
+    # 16 * cov(axis, c) = 16 * sum(x_axis * x_c) - sum(x_axis) * sum(x_c): exact in int32,
+    # identical sign to float64 covariance (every term is an integer / 256).
+    sums = px.sum(axis=1)  # (n, 3)
+    ax_px = px[rows, :, axis]  # (n, 16)
+    cov16 = 16 * (ax_px[:, :, None] * px).sum(axis=1) - sums[rows, axis][:, None] * sums
+    flip = (cov16 < 0) & (axis[:, None] != _CH3)
+    e0, e1 = np.where(flip, lo, hi), np.where(flip, hi, lo)
+    inset = (e0 - e1) / 16.0
+    e0 = np.clip(np.rint(e0 - inset), 0, 255).astype(np.int32)  # round(): half to even, as np.rint
+    e1 = np.clip(np.rint(e1 + inset), 0, 255).astype(np.int32)
+
+    c0 = (e0[:, 0] * 31 + 127) // 255 << 11 | (e0[:, 1] * 63 + 127) // 255 << 5 | (e0[:, 2] * 31 + 127) // 255
+    c1 = (e1[:, 0] * 31 + 127) // 255 << 11 | (e1[:, 1] * 63 + 127) // 255 << 5 | (e1[:, 2] * 31 + 127) // 255
+    c0, c1 = np.maximum(c0, c1), np.minimum(c0, c1)
+
+    def x565(c: np.ndarray) -> np.ndarray:
+        r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+        return np.stack(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)), axis=1)
+
+    p0, p1 = x565(c0), x565(c1)
+    pal = np.stack((p0, p1, (2 * p0 + p1) // 3, (p0 + 2 * p1) // 3), axis=1)  # (n, 4, 3)
+    d = px[:, :, 0:1] - pal[:, None, :, 0]
+    dist = d * d
+    d = px[:, :, 1:2] - pal[:, None, :, 1]
+    dist += d * d
+    d = px[:, :, 2:3] - pal[:, None, :, 2]
+    dist += d * d
+    best = dist.argmin(axis=2).astype(np.int32)  # the first nearest, as min(range(4), key=...)
+    bits = (best << _SHIFT_2).sum(axis=1)
+    bits = np.where(c0 == c1, 0, bits)
+    out = np.empty((n, 8), dtype=np.uint8)
+    out[:, 0] = c0 & 0xFF
+    out[:, 1] = (c0 >> 8) & 0xFF
+    out[:, 2] = c1 & 0xFF
+    out[:, 3] = (c1 >> 8) & 0xFF
+    out[:, 4] = bits & 0xFF
+    out[:, 5] = (bits >> 8) & 0xFF
+    out[:, 6] = (bits >> 16) & 0xFF
+    out[:, 7] = (bits >> 24) & 0xFF
+    return out
 
 
 def _colour_blocks(px) -> np.ndarray:
     """DXT1 colour blocks (px: (blocks, 16, 3) ints): (blocks, 8) uint8, the same bytes as the
-    per-block reference in tests/test_speed_dds.py. The covariance sums are exact (multiples of 1/256), so their order doesn't matter."""
-    lo, hi = px.min(axis=1), px.max(axis=1)
-    axis = (hi - lo).argmax(axis=1)  # the first widest channel, as max(range(3), key=...)
-    mean = px.sum(axis=1) / 16
-    rows = np.arange(len(px))
-    centred = px - mean[:, None, :]
-    cov = (centred[rows, :, axis][:, :, None] * centred).sum(axis=1)  # (blocks, 3)
-    flip = (cov < 0) & (np.arange(3)[None, :] != axis[:, None])
-    e0, e1 = np.where(flip, lo, hi), np.where(flip, hi, lo)
-    inset = (e0 - e1) / 16
-    e0 = np.clip(np.rint(e0 - inset), 0, 255).astype(np.int64)  # round(): half to even, as np.rint
-    e1 = np.clip(np.rint(e1 + inset), 0, 255).astype(np.int64)
+    per-block reference in tests/test_speed_dds.py."""
+    n = len(px)
+    if n <= _CHUNK_BLOCKS:
+        return _colour_blocks_chunk(px)
+    out = np.empty((n, 8), dtype=np.uint8)
+    for start in range(0, n, _CHUNK_BLOCKS):
+        end = min(start + _CHUNK_BLOCKS, n)
+        out[start:end] = _colour_blocks_chunk(px[start:end])
+    return out
 
-    def q565(e):
-        return (e[:, 0] * 31 + 127) // 255 << 11 | (e[:, 1] * 63 + 127) // 255 << 5 | (e[:, 2] * 31 + 127) // 255
 
-    def x565(c):
-        r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
-        return np.stack(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)), axis=1)
-
-    c0, c1 = q565(e0), q565(e1)
-    c0, c1 = np.maximum(c0, c1), np.minimum(c0, c1)
-    p0, p1 = x565(c0), x565(c1)
-    pal = np.stack((p0, p1, (2 * p0 + p1) // 3, (p0 + 2 * p1) // 3), axis=1)  # (blocks, 4, 3)
-    dist = ((px[:, :, None, :] - pal[:, None, :, :]) ** 2).sum(axis=3)  # (blocks, 16, 4)
-    best = dist.argmin(axis=2)  # the first nearest, as min(range(4), key=...)
-    bits = (best << (2 * np.arange(16))).sum(axis=1)
-    bits = np.where(c0 == c1, 0, bits)
-    out = np.zeros((len(px), 8), dtype=np.uint8)
-    for k, (value, size) in enumerate(((c0, 2), (c1, 2), (bits, 4))):
-        at = (0, 2, 4)[k]
-        for i in range(size):
-            out[:, at + i] = (value >> (8 * i)) & 0xFF
+def _alpha_blocks_chunk(alpha: np.ndarray) -> np.ndarray:
+    """One chunk of DXT5 alpha blocks (alpha: (n, 16) uint8 or int): (n, 8) uint8."""
+    alpha = np.asarray(alpha, dtype=np.int32)
+    n = len(alpha)
+    a0, a1 = alpha.max(axis=1), alpha.min(axis=1)
+    pal = np.concatenate(
+        (a0[:, None], a1[:, None], ((7 - _ALPHA_K) * a0[:, None] + _ALPHA_K * a1[:, None]) // 7), axis=1
+    )
+    best = np.abs(alpha[:, :, None] - pal[:, None, :]).argmin(axis=2).astype(np.int64)  # the first nearest
+    bits = (best << _SHIFT_3).sum(axis=1)
+    bits = np.where(a0 == a1, 0, bits)
+    out = np.empty((n, 8), dtype=np.uint8)
+    out[:, 0], out[:, 1] = a0, a1
+    for i in range(6):
+        out[:, 2 + i] = (bits >> (8 * i)) & 0xFF
     return out
 
 
 def _alpha_blocks(alpha) -> np.ndarray:
     """DXT5 alpha blocks (alpha: (blocks, 16) ints): (blocks, 8) uint8, the same bytes as the
     per-block reference in tests/test_speed_dds.py."""
-    a0, a1 = alpha.max(axis=1), alpha.min(axis=1)
-    k = np.arange(1, 7)
-    pal = np.concatenate((a0[:, None], a1[:, None], ((7 - k) * a0[:, None] + k * a1[:, None]) // 7), axis=1)
-    best = np.abs(alpha[:, :, None] - pal[:, None, :]).argmin(axis=2)  # the first nearest
-    bits = (best << (3 * np.arange(16))).sum(axis=1)
-    bits = np.where(a0 == a1, 0, bits)
-    out = np.zeros((len(alpha), 8), dtype=np.uint8)
-    out[:, 0], out[:, 1] = a0, a1
-    for i in range(6):
-        out[:, 2 + i] = (bits >> (8 * i)) & 0xFF
+    n = len(alpha)
+    if n <= _CHUNK_BLOCKS:
+        return _alpha_blocks_chunk(alpha)
+    out = np.empty((n, 8), dtype=np.uint8)
+    for start in range(0, n, _CHUNK_BLOCKS):
+        end = min(start + _CHUNK_BLOCKS, n)
+        out[start:end] = _alpha_blocks_chunk(alpha[start:end])
     return out
 
 
@@ -74,7 +120,16 @@ def encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes:
     """Encode RGBA8 (width, height multiples of 4) as DXT5 blocks, row-major
     (an alpha block and a colour block each)."""
     px = _blocks(rgba, width, height)
-    return np.concatenate((_alpha_blocks(px[:, :, 3]), _colour_blocks(px[:, :, :3])), axis=1).tobytes()
+    n = len(px)
+    if n <= _CHUNK_BLOCKS:
+        return np.concatenate((_alpha_blocks_chunk(px[:, :, 3]), _colour_blocks_chunk(px[:, :, :3])), axis=1).tobytes()
+    out = np.empty((n, 16), dtype=np.uint8)
+    for start in range(0, n, _CHUNK_BLOCKS):
+        end = min(start + _CHUNK_BLOCKS, n)
+        chunk = px[start:end]
+        out[start:end, :8] = _alpha_blocks_chunk(chunk[:, :, 3])
+        out[start:end, 8:] = _colour_blocks_chunk(chunk[:, :, :3])
+    return out.tobytes()
 
 
 def encode_dxt1(rgba: bytes | bytearray, width: int, height: int) -> bytes:
@@ -96,8 +151,8 @@ def downsample(rgba: bytes | bytearray, width: int, height: int) -> tuple[bytear
                 for c in range(4):
                     out[o + c] = (rgba[a + c] + rgba[a + 4 + c] + rgba[b + c] + rgba[b + 4 + c] + 2) // 4
         return out, w2, h2
-    px = np.frombuffer(bytes(rgba), dtype=np.uint8, count=width * height * 4).reshape(height, width, 4)
-    px = px[: 2 * h2, : 2 * w2].astype(np.int64)
+    px = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4).reshape(height, width, 4)
+    px = px[: 2 * h2, : 2 * w2].astype(np.uint16)
     out = (px[0::2, 0::2] + px[0::2, 1::2] + px[1::2, 0::2] + px[1::2, 1::2] + 2) // 4
     return bytearray(out.astype(np.uint8).tobytes()), w2, h2
 
@@ -194,7 +249,7 @@ def _encode_reusing(reuse: dict, n: int, level, fourcc: bytes) -> bytes:
             data = prev[1]
         else:
             blocks = np.frombuffer(prev[1], dtype=np.uint8).reshape(len(changed), -1).copy()
-            px = new.transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4)[changed].astype(np.int64)
+            px = new.transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4)[changed]
             if fourcc == b"DXT1":
                 blocks[changed] = _colour_blocks(px[:, :, :3])
             else:

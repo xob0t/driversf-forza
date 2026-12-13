@@ -727,6 +727,8 @@ def forza_info(
     game: str | None = None,
     folder: Path | None = None,
     doors_memo=None,
+    *,
+    car=None,
 ) -> ForzaInfo:
     """What host selection needs about a Forza car, from gamedb.slt ({game: path}, the
     game the car is taken from first; None: out/db). `folder`: the extracted car, for a
@@ -798,7 +800,9 @@ def forza_info(
     if b in ("bus", "truck") and engine.aspiration == "turbo":  # Forza has no fuel field; trucks and buses are diesel
         engine.aspiration = "diesel"
     doors = None
-    if folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
+    if car is not None:
+        doors = _carbin_doors_from_car(car, b)
+    elif folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
         doors = doors_memo.get(door_key(folder, media, b), lambda: _carbin_doors(folder, media, b))
     elif folder is not None:
         doors = _carbin_doors(folder, media, b)
@@ -922,6 +926,18 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
         from dsfforza.convert import forza2dsf
 
         car = forza2dsf.load_car(Path(folder), media)
+    except (OSError, ValueError):
+        return None
+    return _carbin_doors_from_car(car, body)
+
+
+def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
+    """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
+    if body not in DOOR_RULE_BODIES:
+        return None
+    try:
+        from dsfforza.convert import forza2dsf
+
         dims = forza2dsf.car_dims(car, fit_arches=False)
     except (OSError, ValueError):
         return None
@@ -1162,10 +1178,12 @@ def same_vehicle_for(
     folder: Path | None = None,
     gamedbs: dict[str, Path] | None = None,
     lua: Path | None = DEFAULT_LUA,
+    *,
+    car=None,
 ) -> str | None:
     """same_vehicle for a Forza car on a vanilla host given by spool ID."""
     host = next((h for h in survey(dsf, lua) if h["id"] == host_id), None)
-    return same_vehicle(host, forza_info(media, gamedbs, game, folder)) if host else None
+    return same_vehicle(host, forza_info(media, gamedbs, game, folder, car=car)) if host else None
 
 
 def make_parts_raw(host: dict) -> str:
@@ -1269,14 +1287,16 @@ def choose(
     lua: Path | None = DEFAULT_LUA,
     allow_special: bool = False,
     mode: str = "host",
+    *,
+    car=None,
 ) -> tuple[int, list[Ranked], ForzaInfo]:
     """The best host for one Forza car: (spool ID, ranking, car info)."""
     hosts = survey(dsf, lua)
-    car = forza_info(media, gamedbs, game, folder)
-    ranking = rank(car, hosts, allow_special, mode)
+    info = forza_info(media, gamedbs, game, folder, car=car)
+    ranking = rank(info, hosts, allow_special, mode)
     if ranking[0].excluded:
         raise SystemExit(f"{media}: no usable host")
-    return ranking[0].id, ranking, car
+    return ranking[0].id, ranking, info
 
 
 def describe(car: ForzaInfo) -> str:

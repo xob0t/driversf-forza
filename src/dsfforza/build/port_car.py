@@ -1155,7 +1155,7 @@ def host_arg(text: str) -> int | str:
     return "auto" if text.lower() == "auto" else int(text)
 
 
-def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, isos, log) -> tuple:
+def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, isos, log, *, car=None) -> tuple:
     """(host, sound host or None, report) for one car: --host/--sound-host as given,
     or src/dsfforza/build/host_select.py's best vanilla car for "auto"."""
     from dsfforza.build import host_select
@@ -1169,7 +1169,7 @@ def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, i
             if (host if mode == "host" else sound) != "auto":
                 continue
             best, ranking, info = host_select.choose(
-                media, args.dsf, game, folder, dbs, allow_special=args.allow_special_hosts, mode=mode
+                media, args.dsf, game, folder, dbs, allow_special=args.allow_special_hosts, mode=mode, car=car
             )
             if mode == "host":
                 host = best
@@ -1186,7 +1186,7 @@ def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, i
             log("  next: " + ", ".join(f"{r.id} {r.host['model']} {r.score:.0f}" for r in ranking[1:4]))
     # Is the host this very vehicle (same model or a badge twin)? The cockpit uses it.
     db = gamedb or extract_gamedb(isos, game, args.cache)
-    same = host_select.same_vehicle_for(media, host, args.dsf, game, folder, {game: db} if db else None)
+    same = host_select.same_vehicle_for(media, host, args.dsf, game, folder, {game: db} if db else None, car=car)
     if same:
         choice["same_vehicle"] = same
         log(f"{media}: host {host} is the same vehicle: {same}")
@@ -1226,7 +1226,7 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
 
     gamedb = fm4_dlc.for_source(source, isos, args.cache)
     dims = forza2dsf.car_dims(car, gamedb)
-    host, sound, choice = pick_hosts(args, media, source.game, folder, gamedb, isos, log)
+    host, sound, choice = pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car)
     return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice)
 
 
