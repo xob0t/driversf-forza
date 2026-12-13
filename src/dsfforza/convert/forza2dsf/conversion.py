@@ -339,6 +339,7 @@ def convert(
             blur_materials=opts.blur_materials,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
             rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *dims.tyre_centre)},
+            defer_dds=bool(opts.lights),
         )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
@@ -525,8 +526,10 @@ def convert(
             t0 = time.perf_counter()
             if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp):
                 log(
-                    f"lights: rear tail lamps ranked per planned lamp, atlas rendered again ({time.perf_counter() - t0:.2f} s)"
+                    f"lights: rear tail lamps ranked per planned lamp, atlas encoded ({time.perf_counter() - t0:.2f} s)"
                 )
+            else:
+                tex_full.finalize_dds(stream, full, log=log)
             # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
             tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
             if tinted:
@@ -551,6 +554,7 @@ def convert(
             log=log,
             interior=interior,
             engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
+            host_cache=rcache,
         )
         report["damage"] = dmg.report
 
@@ -642,6 +646,12 @@ def convert(
             "hubs_patched": hubs,
         }
         del builder, part_lods
+        # tex_full is only used for full_lod / lights; keep its tiny wheel_blur_tint tuple and
+        # drop DDS/render scratch caches on the shared Texturing before exterior & cockpit run.
+        wheel_blur_tint = tex_full.texturing.wheel_blur_tint if tex_full is not None else None
+        if tex_full is not None:
+            tex_full.release_encode_caches()
+        tex_full = None
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with
@@ -871,6 +881,10 @@ def convert(
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
         upvh.payload, report["exhaust"] = exhaust.patch_upvh(payload(stream, upvh), tips, boxes)
         log(exhaust.describe(report["exhaust"]))
+    if dmg is not None and not opts.skip_full:
+        # Full-entry lookup caches are keyed by id(full_field); exterior uses ext_field.
+        dmg.__dict__.pop("_disp_cache", None)
+        dmg.__dict__.pop("_uv1_cache", None)
     if opts.paint and not opts.skip_full:
         from dsfforza.convert import paint
 
@@ -976,6 +990,13 @@ def convert(
         }
     if not opts.full_only and not exterior_first:
         build_exterior_with_cabin(chase)  # after the interior: its cabin's atlas is planned there
+    tex_ext = None
+    chase = None
+    if opts.textures:
+        from dsfforza.convert import forza_materials as fm
+
+        for k in [k for k in fm._DECODED if k[0].lower().endswith("_lod0.xds")]:
+            fm._DECODED.pop(k, None)
     # Hosts with more than one chassis record (172 and 38 other vanilla cars) draw a
     # variant part instead of part 0: give those parts the body too (src/dsfforza/convert/chassis_variants.py).
     from dsfforza.convert import chassis_variants
@@ -989,7 +1010,11 @@ def convert(
         log=log,
         full_rebuilt=not opts.skip_full,
     )
-    tint = tex_full.texturing.wheel_blur_tint if tex_full is not None else None
+    tint = (
+        wheel_blur_tint
+        if not opts.skip_full
+        else (tex_full.texturing.wheel_blur_tint if tex_full is not None else None)
+    )
     if blur_disc is not None:
         report["wheel_blur"] = {
             "lods": {sub.lod: "always" if sub.always else "fade" for sub in blur_disc.subsections},

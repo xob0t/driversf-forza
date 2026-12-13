@@ -690,12 +690,45 @@ class ForzaInfo:
     notes: list[str] = field(default_factory=list)
 
 
+_GAMEDB_ROWS: dict[tuple[str, int, int], tuple[dict[str, dict], dict[int, dict]]] = {}
+
+
+def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
+    """Load Data_Car (+ List_Cylinders) and Data_CarBody once per gamedb file version."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _GAMEDB_ROWS.get(key)
+    if hit is not None:
+        return hit
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        cars: dict[str, dict] = {}
+        for r in con.execute(
+            "SELECT c.*, cy.Number AS CylNumber, cy.Rotors AS CylRotors FROM Data_Car c "
+            "LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID"
+        ):
+            m = r["MediaName"]
+            if m:
+                cars.setdefault(m.lower(), dict(r))
+        bodies = {r["Id"]: dict(r) for r in con.execute("SELECT * FROM Data_CarBody")}
+    finally:
+        con.close()
+    if len(_GAMEDB_ROWS) >= 8:
+        _GAMEDB_ROWS.clear()
+    hit = (cars, bodies)
+    _GAMEDB_ROWS[key] = hit
+    return hit
+
+
 def forza_info(
     media: str,
     gamedbs: dict[str, Path] | None = None,
     game: str | None = None,
     folder: Path | None = None,
     doors_memo=None,
+    *,
+    car=None,
 ) -> ForzaInfo:
     """What host selection needs about a Forza car, from gamedb.slt ({game: path}, the
     game the car is taken from first; None: out/db). `folder`: the extracted car, for a
@@ -705,25 +738,17 @@ def forza_info(
     order = sorted(dbs.items(), key=lambda kv: (kv[0] != game,))
     row = body = None
     used = None
+    media_l = media.lower()
     for name, path in order:
         if path is None or not Path(path).exists():
             continue
-        con = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        try:
-            row = con.execute(
-                "SELECT c.*, cy.Number AS CylNumber, cy.Rotors AS CylRotors FROM Data_Car c "
-                "LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID "
-                "WHERE lower(c.MediaName) = lower(?)",
-                (media,),
-            ).fetchone()
-            if row is not None:
-                body = con.execute("SELECT * FROM Data_CarBody WHERE Id = ?", (row["Id"] * 1000,)).fetchone()
-                used = name or Path(path).name
-                row, body = dict(row), dict(body) if body else None
-                break
-        finally:
-            con.close()
+        cars, bodies = _gamedb_tables(Path(path))
+        hit = cars.get(media_l)
+        if hit is not None:
+            row = hit
+            body = bodies.get(row["Id"] * 1000)
+            used = name or Path(path).name
+            break
     parts = media.split("_")
     make_code = parts[0].upper()
     model = norm("".join(parts[1:-1]) if len(parts) > 2 else (parts[1] if len(parts) > 1 else ""))
@@ -775,7 +800,9 @@ def forza_info(
     if b in ("bus", "truck") and engine.aspiration == "turbo":  # Forza has no fuel field; trucks and buses are diesel
         engine.aspiration = "diesel"
     doors = None
-    if folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
+    if car is not None:
+        doors = _carbin_doors_from_car(car, b)
+    elif folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
         doors = doors_memo.get(door_key(folder, media, b), lambda: _carbin_doors(folder, media, b))
     elif folder is not None:
         doors = _carbin_doors(folder, media, b)
@@ -899,6 +926,18 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
         from dsfforza.convert import forza2dsf
 
         car = forza2dsf.load_car(Path(folder), media)
+    except (OSError, ValueError):
+        return None
+    return _carbin_doors_from_car(car, body)
+
+
+def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
+    """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
+    if body not in DOOR_RULE_BODIES:
+        return None
+    try:
+        from dsfforza.convert import forza2dsf
+
         dims = forza2dsf.car_dims(car, fit_arches=False)
     except (OSError, ValueError):
         return None
@@ -1139,10 +1178,12 @@ def same_vehicle_for(
     folder: Path | None = None,
     gamedbs: dict[str, Path] | None = None,
     lua: Path | None = DEFAULT_LUA,
+    *,
+    car=None,
 ) -> str | None:
     """same_vehicle for a Forza car on a vanilla host given by spool ID."""
     host = next((h for h in survey(dsf, lua) if h["id"] == host_id), None)
-    return same_vehicle(host, forza_info(media, gamedbs, game, folder)) if host else None
+    return same_vehicle(host, forza_info(media, gamedbs, game, folder, car=car)) if host else None
 
 
 def make_parts_raw(host: dict) -> str:
@@ -1246,14 +1287,16 @@ def choose(
     lua: Path | None = DEFAULT_LUA,
     allow_special: bool = False,
     mode: str = "host",
+    *,
+    car=None,
 ) -> tuple[int, list[Ranked], ForzaInfo]:
     """The best host for one Forza car: (spool ID, ranking, car info)."""
     hosts = survey(dsf, lua)
-    car = forza_info(media, gamedbs, game, folder)
-    ranking = rank(car, hosts, allow_special, mode)
+    info = forza_info(media, gamedbs, game, folder, car=car)
+    ranking = rank(info, hosts, allow_special, mode)
     if ranking[0].excluded:
         raise SystemExit(f"{media}: no usable host")
-    return ranking[0].id, ranking, car
+    return ranking[0].id, ranking, info
 
 
 def describe(car: ForzaInfo) -> str:

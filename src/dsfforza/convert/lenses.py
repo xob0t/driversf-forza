@@ -289,7 +289,7 @@ RAY_GROUP = 32  # _intersect: rays tested together against the triangles near th
 GROUP_MARGIN = 0.001  # m: a triangle this far outside a group's reach can't be hit, rounding and all
 
 
-def _intersect(origins, dirs, tris):
+def _intersect(origins, dirs, tris, bounds=None):
     """Möller-Trumbore for every ray against every triangle of `tris` (v0, e1, e2:
     (m, 3) each): distances (n, m), inf where a ray misses or the hit is beyond
     RAY_DEPTH, and the barycentrics (b1, b2) of the hits. Each group of RAY_GROUP rays
@@ -302,9 +302,12 @@ def _intersect(origins, dirs, tris):
     u, v = np.zeros((n, m)), np.zeros((n, m))
     if not n or not m:
         return t, u, v
-    with np.errstate(invalid="ignore"):
-        corners = np.stack([v0, v0 + e1, v0 + e2])
-        lo, hi = corners.min(0), corners.max(0)
+    if bounds is not None:
+        lo, hi = bounds
+    else:
+        with np.errstate(invalid="ignore"):
+            corners = np.stack([v0, v0 + e1, v0 + e2])
+            lo, hi = corners.min(0), corners.max(0)
     odd = ~(np.isfinite(lo).all(1) & np.isfinite(hi).all(1))
     ends = origins + dirs * RAY_DEPTH
     # Pre-filter triangles against the union of all rays in this call before per-group checks.
@@ -477,7 +480,7 @@ class _Surfaces:
     def image(self, family: str) -> np.ndarray:
         if family not in self.images:
             w, h, rgba = self.atlases.get(family)
-            self.images[family] = np.frombuffer(bytes(rgba), np.uint8).reshape(h, w, 4).astype(float)
+            self.images[family] = np.frombuffer(rgba, np.uint8).reshape(h, w, 4).astype(float)
         return self.images[family]
 
     def pyramid(self, family: str) -> list:
@@ -583,7 +586,7 @@ def _behind(surf: _Surfaces, origins, dirs, cand, footprint=None):
     solid_tri = np.full(n, -1)
     if len(cand):
         tris = (surf.pts[cand, 0], surf.pts[cand, 1] - surf.pts[cand, 0], surf.pts[cand, 2] - surf.pts[cand, 0])
-        t, u, v = _intersect(origins, dirs, tris)
+        t, u, v = _intersect(origins, dirs, tris, bounds=(surf.lo[cand], surf.hi[cand]))
         depth = min(MAX_LAYERS + 2, t.shape[1])
         near = (
             np.argpartition(t, depth - 1, axis=1)[:, :depth]

@@ -426,6 +426,41 @@ def _fill_depth_holes(buffer, h: int, w: int) -> None:
     buffer[holes] = near[holes]
 
 
+def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py):
+    """Depth buffer evaluated at (py, px) with 3x3 hole fill, scattering only points in
+    the 3x3 neighbourhood of probe pixels (exact match to full buffer + _fill_depth_holes)."""
+    import numpy as np
+
+    need = np.zeros((h, w), dtype=bool)
+    need[py, px] = True
+    if w > 1:
+        need[:, 1:] |= need[:, :-1]
+        need[:, :-1] |= need[:, 1:]
+    if h > 1:
+        need[1:, :] |= need[:-1, :]
+        need[:-1, :] |= need[1:, :]
+    flat = iy * np.int32(w)
+    flat += ix
+    keep = need.reshape(-1)[flat]
+    buffer = np.full(w * h, np.inf)
+    if keep.any():
+        np.minimum.at(buffer, flat[keep], depth[keep])
+    buffer = buffer.reshape(h, w)
+    b = buffer[py, px]
+    holes = np.isinf(b)
+    if holes.any():
+        hy, hx = py[holes], px[holes]
+        near = np.full(len(hy), np.inf)
+        for dy in (-1, 0, 1):
+            ny = np.clip(hy + dy, 0, h - 1)
+            for dx in (-1, 0, 1):
+                nx = np.clip(hx + dx, 0, w - 1)
+                np.minimum(near, buffer[ny, nx], out=near)
+        b = b.copy()
+        b[holes] = near
+    return b
+
+
 def seen_from_outside(occluders, candidates):
     """For each candidate triangle (array (n, 3, 3), Forza space), whether a point
     of it (centroid, or a corner pulled a quarter of the way in) is in front of or
@@ -483,16 +518,11 @@ def seen_from_outside(occluders, candidates):
             h = int((float(sy.max()) - y0) * inv_px) + 1
             iy = ((sy - y0) * inv_px).astype(np.int32)
             depth = -proj_t[di]  # smaller depth: nearer the camera
-            flat = iy * np.int32(w)
-            flat += ix
-            buffer = np.full(w * h, np.inf)
-            np.minimum.at(buffer, flat, depth)
-            buffer = buffer.reshape(h, w)
-            _fill_depth_holes(buffer, h, w)
             p = probes[todo].reshape(-1, 3)
             px = np.clip(((p @ right - x0) * inv_px).astype(np.int64), 0, w - 1)
             py = np.clip(((p @ up - y0) * inv_px).astype(np.int64), 0, h - 1)
-            visible = -(p @ d) <= buffer[py, px] + VIEW_SLACK
+            b = _probe_depth_at(ix, iy, depth, h, w, px, py)
+            visible = -(p @ d) <= b + VIEW_SLACK
             seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
 

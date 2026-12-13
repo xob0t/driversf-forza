@@ -46,6 +46,31 @@ from dsfforza.convert.forza2dsf.wheels import (
 )
 
 
+def build_glass_slots(sections, lod: int, place: Placement, *, textures=None, shared: dict | None = None):
+    """Build glass.SlotMapper once over all glass subsections of `sections` at `lod`."""
+    from dsfforza.convert import glass
+
+    textured = textures is not None
+    shared = SHARED if shared is None else shared
+    glass_materials = {GLASS} | ({shared["glass"]} if shared.get("glass") else set())
+    slots = glass.SlotMapper()
+    p_point = place.point
+    for section in sections:
+        for sub in section.subsections:
+            if sub.lod != lod:
+                continue
+            if textured:
+                material = textures.material(section, sub, shared)
+            else:
+                material = material_for(sub.material)
+                material = shared.get(ROLE_OF[material], material) if material in ROLE_OF else material
+            if material in glass_materials:
+                pool = section.vertices_for(sub)
+                for tri in sub.triangles():
+                    slots.add(section.name, [p_point(pool[i].position) for i in tri], sub.material)
+    return slots
+
+
 def add_geometry(
     builder: Builder,
     sections,
@@ -63,6 +88,9 @@ def add_geometry(
     wheel_fit: tuple[float, float] = (1.0, 1.0),
     exposed: bool = False,
     host_glass=None,
+    *,
+    sub_tris: dict[int, list] | None = None,
+    glass_slots=None,
 ) -> list[NewSub]:
     """Add every subsection of `sections` at Forza `lod`, one DSF submodel per
     (section, material), and return the submodels.
@@ -129,8 +157,8 @@ def add_geometry(
     # Exterior/full glass: each window mapped by its own shape onto its panel
     # slot of the glass texture (src/dsfforza/convert/glass.py), from all of the section's
     # glass triangles, so per-panel calls (keep) agree on the mapping.
-    slots = None
-    if not wheel and glass_rect == GLASS_RECT:
+    slots = glass_slots
+    if slots is None and not wheel and glass_rect == GLASS_RECT:
         from dsfforza.convert import glass
 
         slots = glass.SlotMapper()
@@ -194,6 +222,12 @@ def add_geometry(
             do_glass_links = bool(glass_links and is_glass and not wheel)
             do_slots = bool(slots is not None and is_glass)
             for section, sub in items:
+                if sub_tris is not None:
+                    tri_pairs = sub_tris.get(id(sub))
+                    if not tri_pairs:
+                        continue
+                else:
+                    tri_pairs = None
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)
                 has_ao = _pool_has_ao(pool)
@@ -220,7 +254,7 @@ def add_geometry(
                 do_tyre = tyre_map is not None and role == "tyre"
                 do_lamps = lamps is not None and not wheel
                 sub_key = (pool_id, x_off, x_scale, y_off, y_scale, role, shown, grey_uv)
-                for k, tri in enumerate(sub.triangles()):
+                for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
                     if keep is not None and not keep(section, sub, k, tri):
                         continue  # damage.DamagePlan: another panel's triangle
                     if merge and len(v_pos) > 0xFFFF - 3:

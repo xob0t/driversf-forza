@@ -872,6 +872,69 @@ def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
     return {"text": text, "reason": reason}
 
 
+WORKER_RECYCLE_JOBS = 15
+WORKER_RECYCLE_BYTES = 500 << 20
+
+
+def _self_private_bytes() -> int:
+    """Current process private bytes (PagefileUsage on Windows), or 0 if unavailable."""
+    if os.name != "nt":
+        return 0
+    try:
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("PageFaultCount", ctypes.c_uint32),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(pmc)
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        proc = k32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):
+            return int(pmc.PagefileUsage)
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
+def _prewarm_worker_imports() -> None:
+    """Import converter modules before Car #1 so long-lived module objects pack into the
+    initial pymalloc arenas rather than pinning sparse arenas allocated mid-car."""
+    for name in (
+        "dsfforza.build.port_car",
+        "dsfforza.build.host_select",
+        "dsfforza.convert.forza2dsf",
+        "dsfforza.convert.cockpit",
+        "dsfforza.convert.damage",
+        "dsfforza.convert.lights",
+        "dsfforza.convert.plates",
+        "dsfforza.convert.glass",
+        "dsfforza.convert.engine_sound",
+        "dsfforza.convert.trim_art",
+        "dsfforza.convert.cutout",
+        "dsfforza.convert.digital_dash",
+        "dsfforza.convert.paint",
+        "dsfforza.convert.exhaust",
+        "dsfforza.convert.handling_dsf",
+    ):
+        with contextlib.suppress(ImportError):
+            __import__(name)
+
+
 def _clear_car_caches() -> None:
     """Drop per-car module caches between cars in a persistent worker so RAM stays flat."""
     import sys as _sys
@@ -890,6 +953,11 @@ def _clear_car_caches() -> None:
             cache = getattr(mod, attr, None)
             if isinstance(cache, dict):
                 cache.clear()
+    hs = _sys.modules.get("dsfforza.build.host_select")
+    if hs is not None:
+        fn = getattr(hs, "_carbin_doors", None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
 
 
 def _run_worker_job(job_path: Path, log_path: Path) -> int:
@@ -913,8 +981,9 @@ def _run_worker_job(job_path: Path, log_path: Path) -> int:
 def worker_loop() -> int:
     """Persistent worker process: reads '<job_path>\\t<log_path>' lines from stdin, runs
     worker() for each car while keeping imports, the parsed vanilla archive and read-only
-    vanilla caches warm in memory, and writes 'DONE <code>' to stdout after each job."""
+    vanilla caches warm in memory, and writes 'DONE <code> <private_bytes>' to stdout."""
     lower_priority()
+    _prewarm_worker_imports()
     ctrl_out = sys.stdout
     for raw in sys.stdin:
         line = raw.rstrip("\r\n")
@@ -922,7 +991,7 @@ def worker_loop() -> int:
             continue
         job_s, _, log_s = line.partition("\t")
         code = _run_worker_job(Path(job_s), Path(log_s))
-        ctrl_out.write(f"DONE {code}\n")
+        ctrl_out.write(f"DONE {code} {_self_private_bytes()}\n")
         ctrl_out.flush()
     return 0
 
@@ -945,7 +1014,9 @@ class _PoolWorker:
             cwd=str(REPO),
             env={**os.environ, "PYTHONUNBUFFERED": "1", **WORKER_ENV},
         )
-        self._done: queue.Queue[int | None] = queue.Queue()
+        self.jobs_done = 0
+        self.last_private_bytes = 0
+        self._done: queue.Queue[tuple[int, int] | None] = queue.Queue()
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -953,10 +1024,13 @@ class _PoolWorker:
         assert self.proc.stdout is not None
         for line in self.proc.stdout:
             if line.startswith("DONE "):
+                parts = line.split()
                 try:
-                    self._done.put(int(line.split(None, 1)[1]))
-                except ValueError:
-                    self._done.put(1)
+                    code = int(parts[1])
+                    priv = int(parts[2]) if len(parts) > 2 else 0
+                    self._done.put((code, priv))
+                except (ValueError, IndexError):
+                    self._done.put((1, 0))
         self._done.put(None)  # EOF: process exited
 
     def send(self, job: dict, work: Path) -> None:
@@ -972,15 +1046,21 @@ class _PoolWorker:
         import queue
 
         try:
-            code = self._done.get_nowait()
+            item = self._done.get_nowait()
         except queue.Empty:
             if self.proc.poll() is not None:
                 return True, self.proc.returncode or 1
             return False, None
-        if code is None:
+        if item is None:
             self.proc.wait()
             return True, self.proc.returncode or 1
+        code, priv = item
+        self.jobs_done += 1
+        self.last_private_bytes = priv
         return True, code
+
+    def should_recycle(self) -> bool:
+        return self.jobs_done >= WORKER_RECYCLE_JOBS or self.last_private_bytes > WORKER_RECYCLE_BYTES
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -1025,7 +1105,7 @@ def _reap_persistent(running, slots, idle, pending, jobs_by_media, results, work
         if timed_out:
             pw.kill()
             code = None
-        elif pw.alive() and pending:
+        elif pw.alive() and pending and not pw.should_recycle():
             idle.append(pw)
         else:
             pw.close()
@@ -1400,6 +1480,21 @@ class MultiStream:
         data = handle.read(min(n, end - self.pos))
         self.pos += len(data)
         return data
+
+    def mapped_part(self, pos: int):
+        """Return (mmap, part_start) for the file containing ``pos``, or None."""
+        import mmap
+
+        k = bisect.bisect_right(self.starts, pos) - 1
+        if k < 0:
+            return None
+        start, end, handle = self.parts[k]
+        if not start <= pos < end:
+            return None
+        try:
+            return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ), start
+        except (OSError, ValueError):
+            return None
 
     def close(self) -> None:
         for _, _, handle in self.parts:
@@ -1842,7 +1937,7 @@ def vanilla_ids(dsf: Path) -> tuple[int, set[int]]:
     from dsfforza.formats.chnk import read_chunk
 
     with dsf.open("rb") as stream:
-        entries = read_chunk(stream, 0).entries
+        entries = read_chunk(stream, 0, depth=2).entries
         return len(entries), clone_vehicle.taken_ids(stream, entries)
 
 

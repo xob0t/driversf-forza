@@ -768,6 +768,17 @@ def face_cells(dm: DepthMap) -> np.ndarray:
     return (dm.depth < float(finite.min()) + 0.3) if finite.size else np.isfinite(dm.depth)
 
 
+_REST_TT, _REST_BB = (
+    a.ravel()
+    for a in np.meshgrid(
+        np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1),
+        np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1),
+        indexing="ij",
+    )
+)
+_REST_PENALTY = 1e-4 * (np.abs(_REST_TT) + _REST_BB)
+
+
 def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok: np.ndarray):
     """(tilt, bend, d, gaps) of a plate with no face of its own resting on the cells
     `ok` of a window: the surface d + tilt (y - cy) + bend |s - cs| (flat, or bent
@@ -780,18 +791,12 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     d = dm.depth[rows, cols][ok]
     y = dm.y_of(ii + rows.start) - cy
     s = np.abs(dm.s_of(jj + cols.start) - cs)
-    tt, bb = np.meshgrid(
-        np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1),
-        np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1),
-        indexing="ij",
-    )
-    tt, bb = tt.ravel(), bb.ravel()
-    rel = d[None, :] - tt[:, None] * y[None, :] - bb[:, None] * s[None, :]
+    rel = d[None, :] - _REST_TT[:, None] * y[None, :] - _REST_BB[:, None] * s[None, :]
     lo = rel.min(axis=1)
     gaps = np.minimum(rel - lo[:, None], OPENING)
     # Ties (a flat face) go to the plainest plate: upright and flat.
-    k = int(np.argmin(gaps.mean(axis=1) + 1e-4 * (np.abs(tt) + bb)))
-    return float(tt[k]), float(bb[k]), float(lo[k]), gaps[k]
+    k = int(np.argmin(gaps.mean(axis=1) + _REST_PENALTY))
+    return float(_REST_TT[k]), float(_REST_BB[k]), float(lo[k]), gaps[k]
 
 
 def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> tuple[float, tuple, str]:

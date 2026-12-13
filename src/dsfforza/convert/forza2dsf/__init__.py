@@ -67,6 +67,7 @@ from dsfforza.convert.forza2dsf.entry import (
 )
 from dsfforza.convert.forza2dsf.geometry import (
     add_geometry,
+    build_glass_slots,
 )
 from dsfforza.convert.forza2dsf.materials import (
     CHROME,
@@ -171,6 +172,7 @@ __all__ = [
     "axle_fits",
     "blur_picture_map",
     "brake_rotor_section",
+    "build_glass_slots",
     "cached_gamedb",
     "car_dims",
     "chrome_grey",

@@ -501,11 +501,8 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
         if picture.exists():
             images[PICTURE] = picture.read_bytes()
         images[EMBLEM] = emblem
-        temp = out_dir / f".{car['media']}.sp"
         model_id = car["spool_id"]
-        car_package.make(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla, temp)
-        car_sp = temp.read_bytes()
-        temp.unlink()
+        _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
         bars = (car.get("handling") or {}).get("bars") or {}
         manifest = {
             "format": FORMAT,

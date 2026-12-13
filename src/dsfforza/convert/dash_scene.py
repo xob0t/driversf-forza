@@ -720,9 +720,20 @@ class Canvas:
             v_f = v_1d[iy0:iy1].astype(np.float32)
             if tex is not None:
                 s = _tex_sample_sep(tex, u_f, v_f)
-                rgb = s[..., :3] * col[:3]
                 a = s[..., 3] * op_a
+                ry = np.flatnonzero(a.any(axis=1))
+                if not len(ry):
+                    return ("empty",)
+                rx = np.flatnonzero(a.any(axis=0))
+                cy0, cy1 = int(ry[0]), int(ry[-1]) + 1
+                cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
+                rgb = s[cy0:cy1, cx0:cx1, :3] * col[:3]
+                a = np.array(a[cy0:cy1, cx0:cx1], copy=True, order="C")
+                ny0 += cy0
+                nx0 += cx0
             else:
+                if op_a == 0.0:
+                    return ("empty",)
                 h, w = len(v_f), len(u_f)
                 rgb = np.broadcast_to(col[:3], (h, w, 3))
                 a = np.broadcast_to(op_a, (h, w))

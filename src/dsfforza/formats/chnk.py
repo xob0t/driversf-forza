@@ -63,10 +63,26 @@ class Entry:
     reserved: int = 0
     chunk_version: int = 3  # raw header version of a nested CHNK, LZW bit included
     payload: bytes | None = None  # replaces the source bytes of a leaf when writing
+    _raw_meta: tuple | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_chunk(self) -> bool:
         return self.children is not None
+
+    def _meta_snapshot(self, index: int = -1) -> tuple:
+        return (
+            index,
+            self.tag,
+            self.offset,
+            self.size,
+            self.version,
+            self.align_log2,
+            self.name,
+            self.name_raw,
+            self.reserved,
+            self.chunk_version,
+            len(self.children) if self.children is not None else -1,
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Entry:
         children = [c.__deepcopy__(memo) for c in self.children] if self.children is not None else None
@@ -83,6 +99,7 @@ class Entry:
             self.reserved,
             self.chunk_version,
             pl,
+            self._raw_meta,
         )
         memo[id(self)] = out
         return out
@@ -101,6 +118,19 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
     """Read the CHNK at ``base``; recurse ``depth`` levels (None = unlimited). A file
     on disk is read through a memory map (a whole archive is about a million small
     reads); other streams by seek and read."""
+    part_fn = getattr(stream, "mapped_part", None)
+    if part_fn is not None:
+        mapped = part_fn(base)
+        if mapped is not None:
+            view, bias = mapped
+            try:
+                mv = memoryview(view)
+                try:
+                    return _read_chunk_mv(mv, base - bias, depth, bias)
+                finally:
+                    mv.release()
+            finally:
+                view.close()
     view = _mapped(stream)
     if view is None:
 
@@ -204,10 +234,10 @@ def _decode_tag(raw: bytes) -> str:
     return tag
 
 
-def _read_chunk_mv(mv: memoryview, base: int, depth: int | None) -> Chunk:
+def _read_chunk_mv(mv: memoryview, base: int, depth: int | None, bias: int = 0) -> Chunk:
     magic, total_size, count, version = _HEADER_UNPACK_FROM(mv, base)
     if magic != MAGIC:
-        raise ValueError(f"no CHNK at {base:#x}: {magic!r}")
+        raise ValueError(f"no CHNK at {base + bias:#x}: {magic!r}")
     table_start = base + _HEADER_SIZE
     table_end = table_start + count * _ENTRY_SIZE
     if table_end > len(mv):
@@ -227,19 +257,22 @@ def _read_chunk_mv(mv: memoryview, base: int, depth: int | None) -> Chunk:
         if tag is None:
             tag = tag_b.decode("latin-1")
             _TAG_CACHE[tag_b] = tag
-        append(Entry(tag, start, size, ver, align, name, name_raw=name_raw, reserved=reserved))
+        append(Entry(tag, start + bias, size, ver, align, name, name_raw=name_raw, reserved=reserved))
     if depth != 0:
         next_depth = None if depth is None else depth - 1
         mv_len = len(mv)
-        for entry in entries:
-            if entry.size < _HEADER_SIZE:
-                continue
-            pos = entry.offset
-            if pos + 4 <= mv_len and mv[pos] == 67 and mv[pos : pos + 4] == MAGIC:
-                nested = _read_chunk_mv(mv, pos, next_depth)
-                entry.children = nested.entries
-                entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
-    return Chunk(base, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
+        for idx, entry in enumerate(entries):
+            if entry.size >= _HEADER_SIZE:
+                pos = entry.offset - bias
+                if pos + 4 <= mv_len and mv[pos] == 67 and mv[pos : pos + 4] == MAGIC:
+                    nested = _read_chunk_mv(mv, pos, next_depth, bias)
+                    entry.children = nested.entries
+                    entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
+            entry._raw_meta = entry._meta_snapshot(idx)
+    else:
+        for idx, entry in enumerate(entries):
+            entry._raw_meta = entry._meta_snapshot(idx)
+    return Chunk(base + bias, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
 
 
 def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
@@ -258,14 +291,13 @@ def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
             name_raw = read_at(start + size, name_len)
         name = name_raw.split(b"\0", 1)[0].decode("latin-1") if name_len else None
         entries.append(Entry(_decode_tag(tag), start, size, ver, align, name, name_raw=name_raw, reserved=reserved))
-    for entry in entries:
-        if depth == 0 or entry.size < HEADER.size:
-            continue
-        if read_at(entry.offset, 4) == MAGIC:
+    for idx, entry in enumerate(entries):
+        if depth != 0 and entry.size >= HEADER.size and read_at(entry.offset, 4) == MAGIC:
             next_depth = None if depth is None else depth - 1
             nested = _read_chunk(read_at, entry.offset, next_depth)
             entry.children = nested.entries
             entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
+        entry._raw_meta = entry._meta_snapshot(idx)
     return Chunk(base, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
 
 
@@ -306,6 +338,47 @@ def _fill(out: BinaryIO, start: int, target: int) -> None:
     out.write(FILL * (target - start))
 
 
+def _copy_raw(out: BinaryIO, source: BinaryIO, offset: int, size: int, tag: str) -> None:
+    source.seek(offset)
+    remaining = size
+    while remaining:
+        block = source.read(min(remaining, COPY_BLOCK))
+        if not block:
+            raise EOFError(f"{tag}: source ended early")
+        out.write(block)
+        remaining -= len(block)
+
+
+def _is_raw_copyable(entry: Entry, memo: dict) -> bool:
+    """True when a container entry's serialized bytes in ``source`` are guaranteed identical to
+    recursive write_chunk (unmodified metadata, same size, exact child order, and every
+    descendant sits at its exact laid-out offset with no replacement payload or metadata change)."""
+    if (
+        entry.children is None
+        or entry.payload is not None
+        or not entry.children
+        or entry._raw_meta is None
+        or entry._raw_meta[1:] != entry._meta_snapshot()[1:]
+    ):
+        return False
+    sub_total, sub_offsets, sub_sizes = layout(entry.children, memo)
+    if sub_total != entry.size:
+        return False
+    base = entry.offset
+    for idx, (c, rel_off, c_size) in enumerate(zip(entry.children, sub_offsets, sub_sizes, strict=True)):
+        if (
+            c.payload is not None
+            or c._raw_meta is None
+            or c._raw_meta != c._meta_snapshot(idx)
+            or c.offset != base + rel_off
+            or c.size != c_size
+        ):
+            return False
+        if c.children is not None and not _is_raw_copyable(c, memo):
+            return False
+    return True
+
+
 def write_chunk(
     out: BinaryIO, source: BinaryIO | None, entries: list[Entry], version: int = 3, _memo: dict | None = None
 ) -> int:
@@ -334,20 +407,16 @@ def write_chunk(
     for entry, offset, size in zip(entries, offsets, sizes):
         _fill(out, position, offset)
         if entry.children is not None:
-            write_chunk(out, source, entry.children, entry.chunk_version, _memo)
+            if source is not None and entry.size == size and _is_raw_copyable(entry, _memo):
+                _copy_raw(out, source, entry.offset, size, entry.tag)
+            else:
+                write_chunk(out, source, entry.children, entry.chunk_version, _memo)
         elif entry.payload is not None:
             out.write(entry.payload)
         else:
             if source is None:
                 raise ValueError(f"{entry.tag}: no payload and no source file")
-            source.seek(entry.offset)
-            remaining = size
-            while remaining:
-                block = source.read(min(remaining, COPY_BLOCK))
-                if not block:
-                    raise EOFError(f"{entry.tag}: source ended early")
-                out.write(block)
-                remaining -= len(block)
+            _copy_raw(out, source, entry.offset, size, entry.tag)
         out.write(entry.name_raw)
         position = offset + size + len(entry.name_raw)
     _fill(out, position, total)

@@ -22,6 +22,7 @@ those fields of the data it serves, and into the SSLP and VSCT records it adds
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import struct
 import sys
@@ -33,6 +34,7 @@ from dsfforza.formats.chnk import Entry, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD, find
 
 KINDS = 3
+_VSCT_CACHE: dict[tuple[str, int, int], dict[int, bytes]] = {}
 
 
 def car_id(stream, vehc: Entry) -> int:
@@ -54,41 +56,90 @@ def id_fields(stream, vehc: Entry) -> list[tuple[str, int]]:
     return out
 
 
-def host_vsct(archive: Path, host: int) -> bytes:
-    """The three VSCT records of host in the vanilla archive."""
+def host_vsct_map(archive: Path) -> dict[int, bytes]:
+    """{host_id: concatenated 3 VSCT records} for every host in ``archive``, cached by file stat."""
+    st = archive.stat()
+    key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
+    cached = _VSCT_CACHE.get(key)
+    if cached is not None:
+        return cached
     with archive.open("rb") as stream:
-        root = read_chunk(stream, 0)
+        root = read_chunk(stream, 0, depth=2)
         vsct = find(find(find(root.entries, "SSIC").children, "NONR").children, "VSCT")
         data = read_leaf(stream, vsct)
     count = struct.unpack_from("<H", data, 6)[0]
     size = VSCT_RECORD.size
-    records = [data[8 + i * size : 8 + (i + 1) * size] for i in range(count)]
-    mine = [r for r in records if struct.unpack_from("<H", r)[0] == host]
-    if len(mine) != KINDS:
-        raise ValueError(f"expected {KINDS} VSCT records for host {host}, found {len(mine)}")
-    return b"".join(mine)
+    grouped: dict[int, list[bytes]] = {}
+    for i in range(count):
+        rec = data[8 + i * size : 8 + (i + 1) * size]
+        hid = struct.unpack_from("<H", rec)[0]
+        grouped.setdefault(hid, []).append(rec)
+    out = {hid: b"".join(recs) for hid, recs in grouped.items() if len(recs) == KINDS}
+    if len(_VSCT_CACHE) >= 4:
+        _VSCT_CACHE.clear()
+    _VSCT_CACHE[key] = out
+    return out
+
+
+def host_vsct(archive: Path, host: int) -> bytes:
+    """The three VSCT records of host in the vanilla archive."""
+    table = host_vsct_map(archive)
+    if host in table:
+        return table[host]
+    # Preserve exact error count for diagnostic messages when host has != KINDS records.
+    with archive.open("rb") as stream:
+        root = read_chunk(stream, 0, depth=2)
+        vsct = find(find(find(root.entries, "SSIC").children, "NONR").children, "VSCT")
+        data = read_leaf(stream, vsct)
+    count = struct.unpack_from("<H", data, 6)[0]
+    size = VSCT_RECORD.size
+    mine = [
+        data[8 + i * size : 8 + (i + 1) * size]
+        for i in range(count)
+        if struct.unpack_from("<H", data, 8 + i * size)[0] == host
+    ]
+    raise ValueError(f"expected {KINDS} VSCT records for host {host}, found {len(mine)}")
+
+
+def make_bytes(chnk: Path, new_id: int | None, host: int, archive: Path) -> tuple[int, bytes]:
+    """Build the package .sp bytes in memory; returns (old_id, sp_bytes)."""
+    if new_id is not None and not 1 <= new_id <= 999:
+        raise ValueError("a base model ID is 1..999 (the LOD request adds 1000 and 2000)")
+    vsct = host_vsct(archive, host)
+    with chnk.open("rb") as stream:
+        if new_id is None:
+            # No ID patching needed: read root at depth=0 so VEHC blobs copy raw, and read
+            # only NONR/VO3D of entries[0] to obtain old_id.
+            root = read_chunk(stream, 0, depth=0)
+            entries = root.entries
+            if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
+                raise ValueError(f"{chnk} is not three VEHC entries")
+            vehc0 = read_chunk(stream, entries[0].offset, depth=2)
+            nonr = find(vehc0.entries, "NONR")
+            vo3d = find(nonr.children or [], "VO3D")
+            old_id = struct.unpack_from("<I", read_leaf(stream, vo3d), ID_FIELDS["VO3D"])[0]
+        else:
+            root = read_chunk(stream, 0)
+            entries = root.entries
+            if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
+                raise ValueError(f"{chnk} is not three VEHC entries")
+            old_id = car_id(stream, entries[0])
+            if old_id != new_id:
+                patch_ids(stream, entries[0], old_id, new_id)
+        table = Entry(tag="VSCT", offset=0, size=len(vsct), version=0, align_log2=4, name=None, payload=vsct)
+        buf = io.BytesIO()
+        write_chunk(buf, stream, [*entries, table], root.version)
+        return old_id, buf.getvalue()
 
 
 def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path) -> int:
     """Write the package; returns the ID the car had in chnk. new_id None keeps that ID
     (a distributed package: dsfcars.asi writes the listed ID in memory)."""
-    if new_id is not None and not 1 <= new_id <= 999:
-        raise ValueError("a base model ID is 1..999 (the LOD request adds 1000 and 2000)")
-    vsct = host_vsct(archive, host)
-    with chnk.open("rb") as stream:
-        root = read_chunk(stream, 0)
-        entries = root.entries
-        if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
-            raise ValueError(f"{chnk} is not three VEHC entries")
-        old_id = car_id(stream, entries[0])
-        if new_id is not None and old_id != new_id:
-            patch_ids(stream, entries[0], old_id, new_id)
-        table = Entry(tag="VSCT", offset=0, size=len(vsct), version=0, align_log2=4, name=None, payload=vsct)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        temp = out.with_name(out.name + ".tmp")
-        with temp.open("wb") as handle:
-            write_chunk(handle, stream, [*entries, table], root.version)
-        temp.replace(out)
+    old_id, data = make_bytes(chnk, new_id, host, archive)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temp = out.with_name(out.name + ".tmp")
+    temp.write_bytes(data)
+    temp.replace(out)
     return old_id
 
 

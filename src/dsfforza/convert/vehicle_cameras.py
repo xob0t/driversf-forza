@@ -69,7 +69,74 @@ def ray_hit(origin, direction, tri) -> float | None:
     return t if t > 0 else None
 
 
+class _PreparedTris:
+    """Precomputed (p0, e1, e2) numpy arrays for vectorized Moller-Trumbore ray casts."""
+
+    __slots__ = ("e1", "e2", "p0")
+
+    def __init__(self, p0, e1, e2) -> None:
+        self.p0 = p0
+        self.e1 = e1
+        self.e2 = e2
+
+
+def _prep_tris(tris) -> _PreparedTris:
+    import numpy as np
+
+    arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    p0 = arr[:, 0]
+    return _PreparedTris(p0, arr[:, 1] - p0, arr[:, 2] - p0)
+
+
+def _first_hit_arr(prepped: _PreparedTris, origin, direction, reach: float = math.inf) -> float | None:
+    import numpy as np
+
+    p0, e1, e2 = prepped.p0, prepped.e1, prepped.e2
+    if not len(p0):
+        return None
+    dx, dy, dz = direction
+    hx = dy * e2[:, 2] - dz * e2[:, 1]
+    hy = dz * e2[:, 0] - dx * e2[:, 2]
+    hz = dx * e2[:, 1] - dy * e2[:, 0]
+    a = e1[:, 0] * hx + e1[:, 1] * hy + e1[:, 2] * hz
+    ok = np.abs(a) >= 1e-12
+    if not ok.any():
+        return None
+    f = 1.0 / a[ok]
+    sx = origin[0] - p0[ok, 0]
+    sy = origin[1] - p0[ok, 1]
+    sz = origin[2] - p0[ok, 2]
+    u = f * (sx * hx[ok] + sy * hy[ok] + sz * hz[ok])
+    ok2 = (u >= 0.0) & (u <= 1.0)
+    if not ok2.any():
+        return None
+    e1_ok = e1[ok][ok2]
+    e2_ok = e2[ok][ok2]
+    f2, u2 = f[ok2], u[ok2]
+    sx2, sy2, sz2 = sx[ok2], sy[ok2], sz[ok2]
+    qx = sy2 * e1_ok[:, 2] - sz2 * e1_ok[:, 1]
+    qy = sz2 * e1_ok[:, 0] - sx2 * e1_ok[:, 2]
+    qz = sx2 * e1_ok[:, 1] - sy2 * e1_ok[:, 0]
+    v = f2 * (dx * qx + dy * qy + dz * qz)
+    ok3 = (v >= 0.0) & (u2 + v <= 1.0)
+    if not ok3.any():
+        return None
+    t = f2[ok3] * (e2_ok[ok3, 0] * qx[ok3] + e2_ok[ok3, 1] * qy[ok3] + e2_ok[ok3, 2] * qz[ok3])
+    hits = t[(t > 0.0) & (t <= reach)]
+    return float(hits.min()) if len(hits) else None
+
+
 def first_hit(tris, origin, direction, reach: float = math.inf) -> float | None:
+    if isinstance(tris, _PreparedTris):
+        return _first_hit_arr(tris, origin, direction, reach)
+    if hasattr(tris, "ndim"):
+        return _first_hit_arr(_prep_tris(tris), origin, direction, reach) if len(tris) else None
+    if not isinstance(tris, (list, tuple)):
+        tris = list(tris)
+    if not tris:
+        return None
+    if len(tris) >= 64:
+        return _first_hit_arr(_prep_tris(tris), origin, direction, reach)
     best = None
     for tri in tris:
         t = ray_hit(origin, direction, tri)
@@ -90,15 +157,16 @@ def windscreen_centre(tris) -> tuple[float, float, float] | None:
         return None
     lo, hi = min(p[1] for t in band for p in t), max(p[1] for t in band for p in t)
     front = max(p[2] for t in band for p in t) + 1.0
+    prepped = _prep_tris(band)
     hits = [
         y
         for y in (lo + 0.01 * k for k in range(int((hi - lo) / 0.01) + 1))
-        if first_hit(band, (0.0, y, front), (0.0, 0.0, -1.0)) is not None
+        if _first_hit_arr(prepped, (0.0, y, front), (0.0, 0.0, -1.0)) is not None
     ]
     if not hits:
         return None
     y = min(hits) + WINDSCREEN_HEIGHT * (max(hits) - min(hits))
-    t = first_hit(band, (0.0, y, front), (0.0, 0.0, -1.0))
+    t = _first_hit_arr(prepped, (0.0, y, front), (0.0, 0.0, -1.0))
     return None if t is None else (0.0, y, front - t)
 
 
@@ -131,16 +199,17 @@ def bonnet_position(windscreen, body_tris) -> tuple[tuple[float, float, float], 
     offset point just over the bonnet). Returns it and what the rays found:
     up/ahead within 2 m / 1.5 m would mean inside the cabin or a blocked view."""
     cam = tuple(w + o for w, o in zip(windscreen, BONNET_OFFSET))
+    prepped = _prep_tris(body_tris) if body_tris else body_tris
     raised = 0.0
-    below = first_hit(body_tris, cam, (0.0, -1.0, 0.0), reach=3.0)
+    below = first_hit(prepped, cam, (0.0, -1.0, 0.0), reach=3.0)
     for _ in range(8):  # glass has two skins: rising above one can meet the next
         if below is None or below >= MIN_CLEARANCE - 1e-6:
             break
         raised += MIN_CLEARANCE - below
         cam = (cam[0], cam[1] + MIN_CLEARANCE - below, cam[2])
-        below = first_hit(body_tris, cam, (0.0, -1.0, 0.0), reach=3.0)
-    above = first_hit(body_tris, cam, (0.0, 1.0, 0.0), reach=2.0)
-    ahead = first_hit(body_tris, cam, (0.0, 0.0, 1.0), reach=1.5)
+        below = first_hit(prepped, cam, (0.0, -1.0, 0.0), reach=3.0)
+    above = first_hit(prepped, cam, (0.0, 1.0, 0.0), reach=2.0)
+    ahead = first_hit(prepped, cam, (0.0, 0.0, 1.0), reach=1.5)
 
     def r(t):
         return None if t is None else round(t, 3)

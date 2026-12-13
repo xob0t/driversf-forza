@@ -79,10 +79,13 @@ def closest_on_triangles(p, corners):
     return d, np.stack((b0, b1, b2), axis=1)
 
 
-def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz):
+def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     """closest_on_triangle over component arrays: (squared distance, barycentric u, v, w)."""
     px, py, pz = p
-    abx, aby, abz, acx, acy, acz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az
+    if edges is None:
+        abx, aby, abz, acx, acy, acz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az
+    else:
+        abx, aby, abz, acx, acy, acz = edges
     apx, apy, apz = px - ax, py - ay, pz - az
     d1 = abx * apx + aby * apy + abz * apz
     d2 = acx * apx + acy * apy + acz * apz
@@ -283,11 +286,10 @@ class Uv1Field:
         if self.__dict__.get("_arrays") is None:
             corners = np.array([t[0] for t in self.tris], dtype=np.float64).reshape(-1, 3, 3)
             normals = np.array([t[5] for t in self.tris], dtype=np.float64).reshape(-1, 3)
-            self._arrays = (
-                tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9)),
-                tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)),
-            )
-        corners, tnormals = self._arrays
+            c9 = tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9))
+            edges = (c9[3] - c9[0], c9[4] - c9[1], c9[5] - c9[2], c9[6] - c9[0], c9[7] - c9[1], c9[8] - c9[2])
+            self._arrays = (c9, edges, tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)))
+        corners, edges, tnormals = self._arrays
         slow = []
         for key, idx in by_group.items():
             grid = self.groups[key]
@@ -300,7 +302,11 @@ class Uv1Field:
             normals = [items[i][5] for i in idx]
             has = np.array([bool(n) for n in normals])[g]
             nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)[g]
-            d = _closest((q[:, 0], q[:, 1], q[:, 2]), *(c[tri] for c in corners))[0]
+            d = _closest(
+                (q[:, 0], q[:, 1], q[:, 2]),
+                *(c[tri] for c in corners),
+                edges=tuple(e[tri] for e in edges),
+            )[0]
             dot = nrm[:, 0] * tnormals[0][tri] + nrm[:, 1] * tnormals[1][tri] + nrm[:, 2] * tnormals[2][tri]
             score = np.sqrt(d) + np.where(has, FACING_WEIGHT * (1 - dot), 0.0)
             first = np.cumsum(lens) - lens
