@@ -58,12 +58,37 @@ def _gamedb_redline(name: str, gamedbs: list[Path]) -> float | None:
 def is_stub(sections: list[carbin.Section]) -> bool:
     """FH1 ships placeholder cockpit carbins for some cars (Dodge Durango,
     Chevrolet Express): every section is a 17-vertex box about 0.2 m wide."""
-    pts = [p for s in sections for p in section_points(s)]
-    interior = sum(len(section_points(s)) // 3 for s in sections if s.name.lower() == "interior")
+    total_pts = 0
+    interior = 0
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for s in sections:
+        is_int = s.name.lower() == "interior"
+        used_by_pool: dict[int, tuple[list, set[int]]] = {}
+        for sub in s.subsections:
+            if sub.lod != 0:
+                continue
+            tris = sub.triangles()
+            if not tris:
+                continue
+            total_pts += len(tris) * 3
+            if is_int:
+                interior += len(tris)
+            pool = s.vertices_for(sub)
+            used = used_by_pool.setdefault(id(pool), (pool, set()))[1]
+            for t in tris:
+                used.update(t)
+        for pool, idxs in used_by_pool.values():
+            for i in idxs:
+                x, y, z = pool[i].position
+                xs.append(x)
+                ys.append(y)
+                zs.append(z)
     # FH1 Taurus SHO: 17 sections of 8 triangles each, spread over the cabin.
-    if len(pts) < 3 * STUB_TRIANGLES or interior < 100:
+    if total_pts < 3 * STUB_TRIANGLES or interior < 100:
         return True
-    return max(max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)) < STUB_EXTENT
+    return max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) < STUB_EXTENT
 
 
 def fit(

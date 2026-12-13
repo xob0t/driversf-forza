@@ -379,11 +379,19 @@ def _blur(a, weight, sigma: float):
     r = int(math.ceil(3 * sigma))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
     h, w, c = a.shape
-    buf = np.empty((h, w, c + 1), np.float32)
-    buf[..., :c] = a * weight[..., None]
-    buf[..., c] = weight
+    ys = np.flatnonzero(weight.any(axis=1))
+    if not len(ys):
+        return np.zeros((h, w, c), np.float32)
+    xs = np.flatnonzero(weight.any(axis=0))
+    y0, y1 = max(0, int(ys[0]) - r), min(h, int(ys[-1]) + 1 + r)
+    x0, x1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
+    sh, sw = y1 - y0, x1 - x0
+    w_sub = weight[y0:y1, x0:x1]
+    buf = np.empty((sh, sw, c + 1), np.float32)
+    buf[..., :c] = a[y0:y1, x0:x1] * w_sub[..., None]
+    buf[..., c] = w_sub
     # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit
-    # while reusing a single scratch buffer instead of allocating 2r+1 full-image copies.
+    # while reusing a single scratch buffer and skipping empty border margins outside weight > 0.
     m = len(k)
     scratch = np.empty_like(buf)
     for axis in (0, 1):
@@ -401,7 +409,12 @@ def _blur(a, weight, sigma: float):
                 np.multiply(p[:, t : t + n], k[t], out=scratch)
                 acc += scratch
         buf = acc
-    return buf[..., :c] / np.maximum(buf[..., c : c + 1], np.float32(1e-6))
+    res = buf[..., :c] / np.maximum(buf[..., c : c + 1], np.float32(1e-6))
+    if y0 == 0 and y1 == h and x0 == 0 and x1 == w:
+        return res
+    out = np.zeros((h, w, c), np.float32)
+    out[y0:y1, x0:x1] = res
+    return out
 
 
 def static_detail(base, ev_step, shown, c: int):
