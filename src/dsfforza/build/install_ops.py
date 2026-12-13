@@ -13,7 +13,6 @@ import argparse
 import contextlib
 import ctypes
 import datetime
-import hashlib
 import json
 import os
 import re
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from dsfforza import REPO
+from dsfforza.build import _fs
 
 # --- constants ------------------------------------------------------------------------------
 
@@ -102,11 +102,7 @@ class InstallError(Exception):
 
 def sha256(path: Path) -> str:
     """A file's SHA-256 as upper-case hex."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        while block := handle.read(1 << 22):
-            digest.update(block)
-    return digest.hexdigest().upper()
+    return _fs.sha256_file(path).upper()
 
 
 def running_processes(name: str) -> list[Path | None]:
@@ -547,6 +543,29 @@ def resolve_plugin(
     return asi_file, ini_text
 
 
+def _fetch_thirdparty(key: str, *, download: bool, missing_msg: str, repo: Path, log) -> Path:
+    from dsfforza.build import thirdparty
+
+    if not download and not thirdparty.ready(key, repo=repo):
+        raise InstallError(missing_msg)
+    try:
+        return thirdparty.fetch(key, repo=repo, log=log)
+    except thirdparty.DownloadError as exc:
+        raise InstallError(str(exc)) from exc
+
+
+def _unpack_temp(src: Path, prefix: str, unpack_fn) -> Path:
+    from dsfforza.build import thirdparty
+
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        unpack_fn(src, tmp)
+    except thirdparty.DownloadError as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise InstallError(str(exc)) from exc
+    return tmp
+
+
 def get_hook_dir(
     hook_archive: Path | None,
     *,
@@ -565,27 +584,23 @@ def get_hook_dir(
             return src.resolve(), None
         if not src.is_file():
             raise InstallError(f"hook archive not found: {src}")
-        tmp = Path(tempfile.mkdtemp(prefix="dsfforza-hook-"))
-        try:
-            thirdparty.unpack(src, tmp)
-        except thirdparty.DownloadError as exc:
-            shutil.rmtree(tmp, ignore_errors=True)
-            raise InstallError(str(exc)) from exc
+        tmp = _unpack_temp(src, "dsfforza-hook-", thirdparty.unpack)
         if not (tmp / "plugins" / "DriverNGHook.asi").is_file():
             shutil.rmtree(tmp, ignore_errors=True)
             raise InstallError(f"{src} has no plugins\\DriverNGHook.asi")
         return tmp, tmp
 
     tool = thirdparty.TOOLS["dnghook"]
-    if not download and not thirdparty.ready("dnghook", repo=repo):
-        raise InstallError(
+    folder = _fetch_thirdparty(
+        "dnghook",
+        download=download,
+        missing_msg=(
             f"DriverNGHook {tool.version} is needed. Download {tool.file} from {tool.url} "
             "and pass --hook-archive <path>, or allow download."
-        )
-    try:
-        folder = thirdparty.fetch("dnghook", repo=repo, log=log)
-    except thirdparty.DownloadError as exc:
-        raise InstallError(str(exc)) from exc
+        ),
+        repo=repo,
+        log=log,
+    )
     return folder, None
 
 
@@ -605,23 +620,19 @@ def get_asi_loader_dll(
             raise InstallError(f"ASI loader not found: {source}")
     else:
         tool = thirdparty.TOOLS["asi-loader"]
-        if not download and not thirdparty.ready("asi-loader", repo=repo):
-            raise InstallError(
+        source = _fetch_thirdparty(
+            "asi-loader",
+            download=download,
+            missing_msg=(
                 f"No ASI loader in the game folder. DriverNGHook needs the Ultimate ASI Loader: "
                 f"download {tool.url} and pass --asi-loader <zip or dinput8.dll>, or allow download."
-            )
-        try:
-            source = thirdparty.fetch("asi-loader", repo=repo, log=log)
-        except thirdparty.DownloadError as exc:
-            raise InstallError(str(exc)) from exc
+            ),
+            repo=repo,
+            log=log,
+        )
 
     if source.suffix.lower() == ".zip":
-        tmp = Path(tempfile.mkdtemp(prefix="dsfforza-asi-"))
-        try:
-            thirdparty.unpack_zip(source, tmp)
-        except thirdparty.DownloadError as exc:
-            shutil.rmtree(tmp, ignore_errors=True)
-            raise InstallError(str(exc)) from exc
+        tmp = _unpack_temp(source, "dsfforza-asi-", thirdparty.unpack_zip)
         dll = next((p for p in tmp.rglob("*") if p.is_file() and p.name.lower() == "dinput8.dll"), None)
         if dll is None:
             shutil.rmtree(tmp, ignore_errors=True)

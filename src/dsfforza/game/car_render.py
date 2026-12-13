@@ -33,9 +33,7 @@ mood (`Lighting`).
 from __future__ import annotations
 
 import functools
-import json
 import math
-import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -285,8 +283,7 @@ _SHALLOW_INDEX: dict[tuple[str, int, int], tuple[list, dict[int, int]]] = {}
 def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
     """Parse only the root entry table (depth=0) and SSIC once per archive file version,
     returning (root_entries_with_parsed_SSIC, {spool_id: root_index})."""
-    from dsfforza.formats.chnk import read_chunk
-    from dsfforza.formats.vehicles import find, parse_sslp
+    from dsfforza.formats.vehicles import open_shallow
 
     st = archive.stat()
     key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
@@ -295,13 +292,13 @@ def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
         return hit
     while len(_SHALLOW_INDEX) >= SHARED_KEEP:
         del _SHALLOW_INDEX[next(iter(_SHALLOW_INDEX))]
-    root = read_chunk(stream, 0, depth=0)
-    ssic = find(root.entries, "SSIC")
-    ssic.children = read_chunk(stream, ssic.offset).entries
-    nonr = find(ssic.children, "NONR")
-    sslp = parse_sslp(payload(stream, find(nonr.children, "SSLP")))
+    root_entries, ssic, sslp = open_shallow(stream)
+    for i, e in enumerate(root_entries):
+        if e.tag == "SSIC":
+            root_entries[i] = ssic
+            break
     by_id = {sid: idx for sid, idx, _ in sslp}
-    hit = (root.entries, by_id)
+    hit = (root_entries, by_id)
     _SHALLOW_INDEX[key] = hit
     return hit
 
@@ -652,7 +649,7 @@ def _load_scene(
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.formats.chnk import Entry, read_chunk
+    from dsfforza.formats.chnk import Entry, parse_entry
 
     if entries is None:
         root_entries, by_id = _shallow_archive(archive, stream)
@@ -663,19 +660,7 @@ def _load_scene(
             sid = spool_id + kind * 1000
             if sid in by_id:
                 idx = by_id[sid]
-                orig = root_entries[idx]
-                vehc = Entry(
-                    orig.tag,
-                    orig.offset,
-                    orig.size,
-                    orig.version,
-                    orig.align_log2,
-                    orig.name,
-                    read_chunk(stream, orig.offset).entries,
-                    orig.name_raw,
-                    orig.reserved,
-                    orig.chunk_version,
-                )
+                vehc = parse_entry(stream, root_entries[idx])
                 entries[idx] = vehc
                 kinds[kind] = vehc
                 index[kind] = idx
@@ -1131,17 +1116,10 @@ GRADE_FIT = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
 
 @functools.cache
 def grade_lut() -> np.ndarray:
-    """The grade as [r, g, b, 3] floats: the game's, else the fit."""
-    root = os.environ.get("DSF_GAME_DIR")
-    path = Path(root, "media", "SfxMisc.fchunk") if root else None
-    if path is not None and path.exists():
-        data = path.read_bytes()
-        at = data.find(GRADE_UID)
-        dds = data.find(b"DDS ", at) if at >= 0 else -1
-        if 0 <= dds - at <= 64:
-            vol = np.frombuffer(data, np.uint8, 16 * 16 * 16 * 4, dds + 128).reshape(16, 16, 16, 4)  # [b, g, r, BGRA]
-            return np.transpose(vol[..., [2, 1, 0]], (2, 1, 0, 3)).astype(np.float32) / 255
-    return np.array(json.loads(GRADE_FIT.read_text())["lut"], np.float32)
+    """The grade as [r, g, b, 3] float32: the game's, else the fit (shared with paint.grade_lut)."""
+    from dsfforza.convert import paint
+
+    return paint.grade_lut().astype(np.float32)
 
 
 def grade(c: np.ndarray) -> np.ndarray:

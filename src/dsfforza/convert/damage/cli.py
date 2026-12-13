@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from dsfforza.convert.damage.core import BODY, _cross, _dot, _sub, load_mesh, role_name
+from dsfforza.convert.damage.core import BODY, load_mesh, role_name
 from dsfforza.convert.damage.host import host_field, host_panels
 from dsfforza.convert.damage.host_cache import _set_idle_priority
 from dsfforza.convert.damage.tree import _read_tree_fields, _tree_fields
@@ -68,66 +68,31 @@ def _colour(k: int):
 def render(tris, path: Path, size: int = 300) -> None:
     """Side (both), top, front and rear views; tris: [(3 points, rgb 0..1)] or
     [(3 points, None, 3 uvs, texel function uv -> rgb 0..1)] for per-pixel texturing."""
-    xs = [p[0] for t in tris for p in t[0]]
-    ys = [p[1] for t in tris for p in t[0]]
-    zs = [p[2] for t in tris for p in t[0]]
-    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) * 1.05
-    centre = ((max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2, (max(zs) + min(zs)) / 2)
     # (horizontal axis, flip, vertical axis, depth axis, depth sign): -x side, +x side, top, front, rear
     views = [(2, 1, 1, 0, 1), (2, -1, 1, 0, -1), (0, 1, 2, 1, -1), (0, -1, 1, 2, -1), (0, 1, 1, 2, 1)]
-    width = size * len(views)
-    pixels = bytearray([24, 24, 28] * width * size)
-    light = (0.4, 0.8, 0.45)
-    for view, (h, flip, v, d, sign) in enumerate(views):
-        depth = [math.inf] * (size * size)
-        for item in tris:
-            tri, col = item[0], item[1]
-            n = _cross(_sub(tri[1], tri[0]), _sub(tri[2], tri[0]))
-            length = math.sqrt(_dot(n, n)) or 1
-            shade = 0.3 + 0.7 * abs(_dot(n, light)) / length
-            c = bytes(int(255 * shade * k) for k in col) if col is not None else None
-            pts = [
-                (
-                    flip * (p[h] - centre[h]) / span * size + size / 2,
-                    size / 2 - (p[v] - centre[v]) / span * size,
-                    sign * (p[d] - centre[d]),
-                )
-                for p in tri
-            ]
-            x0, x1 = max(int(min(p[0] for p in pts)), 0), min(int(max(p[0] for p in pts)) + 1, size)
-            y0, y1 = max(int(min(p[1] for p in pts)), 0), min(int(max(p[1] for p in pts)) + 1, size)
-            (px, py, pz), (qx, qy, qz), (rx, ry, rz) = pts
-            area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
-            if abs(area) < 1e-9:
-                continue
-            for y in range(y0, y1):
-                for x in range(x0, x1):
-                    w0 = ((qx - x) * (ry - y) - (qy - y) * (rx - x)) / area
-                    w1 = ((rx - x) * (py - y) - (ry - y) * (px - x)) / area
-                    w2 = 1 - w0 - w1
-                    if w0 < 0 or w1 < 0 or w2 < 0:
-                        continue
-                    z = w0 * pz + w1 * qz + w2 * rz
-                    k = y * size + x
-                    if z < depth[k]:
-                        depth[k] = z
-                        o = (y * width + view * size + x) * 3
-                        if c is None:
-                            uvs, texel = item[2], item[3]
-                            u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]
-                            t = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]
-                            pixels[o : o + 3] = bytes(min(255, int(255 * (0.4 + 0.6 * shade) * k)) for k in texel(u, t))
-                        else:
-                            pixels[o : o + 3] = c
-    vm.write_png(path, width, size, pixels)
+
+    def shader(item, ndl: float):
+        shade = 0.3 + 0.7 * ndl
+        col = item[1]
+        if col is not None:
+            return bytes(int(255 * shade * k) for k in col)
+        uvs, texel = item[2], item[3]
+        lit = 255 * (0.4 + 0.6 * shade)
+
+        def pixel(w0: float, w1: float, w2: float) -> bytes:
+            u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]
+            t = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]
+            return bytes(min(255, int(lit * k)) for k in texel(u, t))
+
+        return pixel
+
+    vm.render_orthographic(tris, views, path, size, shader)
 
 
 DECAL_TEXTURE = bytes.fromhex("00122b6db3fa1227")  # SSIC: dent normals (RGB) + scratch mask (alpha)
 
 
-def decal_texel(stream_path: Path):
-    """uv -> rgb of a preview of the shared damage decal: grey paint, white where
-    the scratch mask (alpha) is dark, tinted by the dent normal map."""
+def _ssic_texture(stream_path: Path, uid: bytes):
     from dsfforza.formats.chnk import walk
     from dsfforza.formats.dds import decode_dds
 
@@ -137,9 +102,15 @@ def decal_texel(stream_path: Path):
         dds = next(
             payload(stream, child(e, "DXTC"))
             for _, e in walk(ssic.children)
-            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == DECAL_TEXTURE
+            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == uid
         )
-    w, h, rgba = decode_dds(dds)
+    return decode_dds(dds)
+
+
+def decal_texel(stream_path: Path):
+    """uv -> rgb of a preview of the shared damage decal: grey paint, white where
+    the scratch mask (alpha) is dark, tinted by the dent normal map."""
+    w, h, rgba = _ssic_texture(stream_path, DECAL_TEXTURE)
 
     def texel(u, v):
         x = min(w - 1, max(0, int(u * w)))
@@ -164,18 +135,7 @@ CLASS_COLOURS = {
 
 def shared_texel(stream_path: Path, uid: bytes):
     """uv -> grey (its red channel) of a shared SSIC texture, for --by trim."""
-    from dsfforza.formats.chnk import walk
-    from dsfforza.formats.dds import decode_dds
-
-    with stream_path.open("rb") as stream:
-        root = read_chunk(stream, 0)
-        ssic = next(e for e in root.entries if e.tag == "SSIC")
-        dds = next(
-            payload(stream, child(e, "DXTC"))
-            for _, e in walk(ssic.children)
-            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == uid
-        )
-    w, h, rgba = decode_dds(dds)
+    w, h, rgba = _ssic_texture(stream_path, uid)
 
     def texel(u, v):
         x = min(w - 1, max(0, int(u % 1 * w)))

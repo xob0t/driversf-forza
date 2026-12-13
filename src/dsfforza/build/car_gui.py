@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from dsfforza.build import _fs
 from dsfforza.formats import chnk
 
 GENERATED = Path("dsfcars") / "generated"
@@ -72,7 +73,7 @@ def font_state(fonts: Path) -> tuple[set[int], bool]:
 
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
-        _, pk = g.font_package(stream, root)
+        _, pk = g.font_package(root)
         codes = set(g.read_glyphs(payload(stream, child(child(pk, "NONR"), "FNTD"))))
         drsp = child(child(pk, "MDXN"), "DRSP")
         uids = {payload(stream, child(t, "UIDC"))[:8] for t in drsp.children if t.tag == "TEXC"}
@@ -162,21 +163,25 @@ def plan(cars: list[dict], strings: dict[int, str], used_codes: set[int], used_s
     return hud, glyphs, new_strings, pictures
 
 
-def write_hud_lua(path: Path, hud: dict[int, dict]) -> None:
-    lines = [
-        "-- Written by dsff car_manager (src/dsfforza/build/car_gui.py); do not edit.",
-        "-- vehicleStats overrides of the enabled car packages, as hud.lua's: pictures, badges and",
-        "-- plates from dsfcars\\generated\\ (opened in place of the game's by dsfcars.asi).",
-        "return {",
-    ]
+def format_hud_lua(header: list[str], hud: dict[int, dict]) -> str:
+    lines = [*header, "return {"]
     for i, entry in sorted(hud.items()):
-        fields = ", ".join(f"{k} = {v}" if isinstance(v, int) else f'{k} = "{v}"' for k, v in entry.items())
+        fields = ", ".join(f"{k} = {v!r}" if isinstance(v, int) else f'{k} = "{v}"' for k, v in entry.items())
         lines.append(f"\t[{i}] = {{ {fields} }},")
     lines += ["}", ""]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    temp.replace(path)
+    return "\n".join(lines)
+
+
+def write_hud_lua(path: Path, hud: dict[int, dict]) -> None:
+    text = format_hud_lua(
+        [
+            "-- Written by dsff car_manager (src/dsfforza/build/car_gui.py); do not edit.",
+            "-- vehicleStats overrides of the enabled car packages, as hud.lua's: pictures, badges and",
+            "-- plates from dsfcars\\generated\\ (opened in place of the game's by dsfcars.asi).",
+        ],
+        hud,
+    )
+    _fs.write_atomic(path, text.encode("utf-8"))
 
 
 REDIRECT_HEADER = "# written by dsff car_manager: game file|replacement (game folder relative)"

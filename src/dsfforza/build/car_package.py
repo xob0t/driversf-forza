@@ -28,7 +28,7 @@ import struct
 import sys
 from pathlib import Path
 
-from dsfforza.build import dsfcar
+from dsfforza.build import _fs, dsfcar
 from dsfforza.build.clone_vehicle import ID_FIELDS, patch_ids, read_leaf
 from dsfforza.formats.chnk import Entry, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD, find
@@ -136,10 +136,7 @@ def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path) ->
     """Write the package; returns the ID the car had in chnk. new_id None keeps that ID
     (a distributed package: dsfcars.asi writes the listed ID in memory)."""
     old_id, data = make_bytes(chnk, new_id, host, archive)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    temp = out.with_name(out.name + ".tmp")
-    temp.write_bytes(data)
-    temp.replace(out)
+    _fs.write_atomic(out, data)
     return old_id
 
 

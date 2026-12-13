@@ -548,15 +548,13 @@ class LintContext:
 
     def _open_vanilla(self) -> tuple:
         if self._vanilla is None:
+            from dsfforza.formats.vehicles import open_shallow
+
             stream = self.vanilla_path.open("rb")
             # Shallow depth=0 root + SSIC only + on-demand VEHC parsing avoids duplicating a 60 MiB vanilla tree.
-            root = read_chunk(stream, 0, depth=0)
-            ssic = find(root.entries, "SSIC")
-            ssic.children = read_chunk(stream, ssic.offset).entries
-            nonr = find(ssic.children, "NONR")
-            sslp_recs = parse_sslp(leaf_bytes(stream, find(nonr.children, "SSLP")))
+            root_entries, ssic, sslp_recs = open_shallow(stream)
             by_id = {sid: index for sid, index, _ in sslp_recs}
-            self._vanilla = (stream, root.entries, by_id, shared_uids(stream, [ssic]))
+            self._vanilla = (stream, root_entries, by_id, shared_uids(stream, [ssic]))
         return self._vanilla
 
     def host_kinds(self, source: int) -> tuple:

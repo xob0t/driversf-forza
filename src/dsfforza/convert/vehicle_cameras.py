@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import struct
 
+from dsfforza.convert._geom import ray_hit
 from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for callers/tests
 
 BONNET = (535, 536, 537)
@@ -34,39 +35,6 @@ WINDSCREEN_HEIGHT = 0.57  # the role-63 marker's place up the windscreen (vanill
 CENTRE_BAND = 0.15  # m either side of the centre line
 MIN_CLEARANCE = 0.09  # m over the car below it (vanilla: 10th percentile 0.087, median 0.12)
 WINDSCREEN_SECTION = "glassF"
-
-
-def _sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def ray_hit(origin, direction, tri) -> float | None:
-    """Distance along a unit ray to a triangle (Moller-Trumbore), or None."""
-    p0, p1, p2 = tri
-    e1, e2 = _sub(p1, p0), _sub(p2, p0)
-    h = _cross(direction, e2)
-    a = _dot(e1, h)
-    if abs(a) < 1e-12:
-        return None
-    f = 1 / a
-    s = _sub(origin, p0)
-    u = f * _dot(s, h)
-    if u < 0 or u > 1:
-        return None
-    q = _cross(s, e1)
-    v = f * _dot(direction, q)
-    if v < 0 or u + v > 1:
-        return None
-    t = f * _dot(e2, q)
-    return t if t > 0 else None
 
 
 class _PreparedTris:
