@@ -9,8 +9,9 @@ project ships no game or Forza files.
 - Windows 10 or 11.
 - Driver: San Francisco for PC, version 1.04, with its original game files.
 - Your Forza disc images (`.iso`, any file names): Forza Horizon, and Forza
-  Motorsport 4 discs 1 and 2. A car that is only on a disc you don't have is skipped.
-  Forza Horizon 2 and Forza Motorsport 4's downloadable car packs aren't used yet
+  Motorsport 4 discs 1 and 2, plus any downloaded FM4 car packs (Xbox 360 LIVE
+  packages; [details](INSTALL.md#forza-motorsport-4-dlc-packages)). A car that
+  is only on a disc you don't have is skipped. Forza Horizon 2 isn't used yet
   ([#162](https://github.com/xob0t/driversf-forza/issues/162)).
 - The Microsoft Visual C++ 2015-2022 Redistributable, **x86**
   (<https://aka.ms/vs/17/release/vc_redist.x86.exe>). The installer checks for it.

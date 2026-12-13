@@ -445,8 +445,7 @@ For the lamp rewrite (#300, #340) and the reference (#313). "Confirm": the maths
 `src/dsfforza/harness/forza_render.py` (render_compare's reference): its lens model (the lens
 picture at `PaintScale x GlassColor` over the lamp, opacity `max(alpha, GlassColor.w)` capped,
 `render-compare.md`) is what draws the Commodore VE's lenses milky and the F50's inner lamps
-silver; `tools/re/forza_lens.spec` holds the decoded passes and `forza_cluster.py` shows them
-in render_compare's renderer.
+silver; the decoded passes are baked into `forza_render.py` (formerly `forza_lens.spec`).
 
 ## 7. The game's side: blend, `reflectionScaler`, colour upload (round 3b, confirmed-static)
 

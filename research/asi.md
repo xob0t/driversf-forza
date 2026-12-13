@@ -116,7 +116,7 @@ archive must not be installed without the plugin.
 
 Module `garage` (`tools/asi/src/mod_garage.cpp`). Background in
 `batch.md` (Limits). Static analysis: `out/ghidra/garage-1..3`
-(`tools/ghidra/GarageExplore.java`) and `src/dsfforza/game/xref.py`, a capstone
+(one-off Ghidra script `GarageExplore.java`) and `src/dsfforza/game/xref.py`, a capstone
 linear sweep of `.text` that lists every instruction with a given
 displacement or immediate.
 

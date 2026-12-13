@@ -31,7 +31,7 @@ of a vanilla car get a penalty so the civilian one wins.
 
     uv run dsff host_select rank NIS_370Z_10 BMW_M5_12 NIS_SkylineGTR_93@fm4 [--top 8]
     uv run dsff host_select survey --tsv research/hosts.tsv     # the vanilla fleet as hosts
-    uv run dsff host_select roster --tsv research/host-picks.tsv  # every Forza car, odd picks flagged
+    uv run dsff host_select roster --tsv out/host-picks.tsv  # every Forza car, odd picks flagged
 
 The survey of the vanilla archive is cached in out/cache/host-survey.json.
 """
