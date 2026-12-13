@@ -892,7 +892,7 @@ def donor_library(stream) -> Donors:
     import os
     import pickle
 
-    from dsfforza.formats.chnk import read_root
+    from dsfforza.formats.chnk import read_chunk
     from dsfforza.formats.vehicle_mesh import payload
     from dsfforza.formats.vehicles import find, parse_sslp
 
@@ -902,11 +902,14 @@ def donor_library(stream) -> Donors:
     h.update(Path(__file__).read_bytes())
     key = h.hexdigest()
     if key not in _LIBRARY:
-        root = read_root(stream)
-        ssic = find(root.entries, "SSIC")
+        # Shallow depth=0 root + SSIC only: avoids duplicating a 60 MiB parsed tree of the
+        # entire vanilla archive in worker memory; individual donor VEHC entries are read on demand.
+        root = read_chunk(stream, 0, depth=0)
+        ssic_stub = find(root.entries, "SSIC")
+        ssic = read_chunk(stream, ssic_stub.offset, depth=2)
         records = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
-        interiors = {sid - 1000: root.entries[i] for sid, i, kind in records if kind == 1}
-        exteriors = {sid - 2000: root.entries[i] for sid, i, kind in records if kind == 2}
+        interiors = {sid - 1000: root.entries[i].offset for sid, i, kind in records if kind == 1}
+        exteriors = {sid - 2000: root.entries[i].offset for sid, i, kind in records if kind == 2}
         folder = _donor_cache_dir()
         path = folder / f"{key}.pkl" if folder else None
         sets = None
@@ -917,7 +920,7 @@ def donor_library(stream) -> Donors:
             sets = [
                 d
                 for car in sorted(interiors)
-                for w in host_windows(stream, interiors[car], car)
+                for w in host_windows(stream, read_chunk(stream, interiors[car]), car)
                 if (d := donor_set(w)) is not None
             ]
             if path is not None:
@@ -931,15 +934,26 @@ def donor_library(stream) -> Donors:
                 except OSError:
                     with contextlib.suppress(OSError):
                         tmp.unlink(missing_ok=True)
-        _LIBRARY[key] = (sets, interiors, exteriors)
-    sets, interiors, exteriors = _LIBRARY[key]
-    loaded: dict = {}
+        _LIBRARY[key] = (sets, interiors, exteriors, {})
+    sets, interiors, exteriors, loaded_cache = _LIBRARY[key]
 
     def load(car, s9):
-        if car not in loaded:
-            windows = host_windows(stream, interiors[car], car, exteriors.get(car))
-            loaded[car] = {tuple(w.s9): w for w in windows}
-        return loaded[car][s9]
+        hit = loaded_cache.get(car)
+        if hit is not None:
+            loaded_cache[car] = loaded_cache.pop(car)
+            return hit[s9]
+        ext_off = exteriors.get(car)
+        windows = host_windows(
+            stream,
+            read_chunk(stream, interiors[car]),
+            car,
+            read_chunk(stream, ext_off) if ext_off is not None else None,
+        )
+        hit = {tuple(w.s9): w for w in windows}
+        loaded_cache[car] = hit
+        while len(loaded_cache) > 16:
+            del loaded_cache[next(iter(loaded_cache))]
+        return hit[s9]
 
     return Donors(sets=list(sets), load=load)
 
@@ -1279,6 +1293,9 @@ def _turn_normal(m, host_frame, frame, turn, flip):
     return _unit(tuple(sign * (s * a[i] + t * b[i] + w * n[i]) for i in range(3))) or n
 
 
+_NEIGHBOR_27 = tuple(itertools.product((-1, 0, 1), repeat=3))
+
+
 def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
     """Indices of tris (three points each, decoded host positions) grouped into
     pieces: triangles that share a vertex (two corners no coordinate of which
@@ -1291,16 +1308,20 @@ def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
             i = parent[i]
         return i
 
-    cells: dict[tuple, list[int]] = defaultdict(list)
+    cells: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+    cells_get = cells.get
     for n, tri in enumerate(tris):
         for p in tri:
-            key = tuple(round(c / step) for c in p)
-            for d in itertools.product((-1, 0, 1), repeat=3):
-                for m in cells.get(tuple(a + b for a, b in zip(key, d)), ()):
+            kx, ky, kz = round(p[0] / step), round(p[1] / step), round(p[2] / step)
+            for dx, dy, dz in _NEIGHBOR_27:
+                bucket = cells_get((kx + dx, ky + dy, kz + dz))
+                if bucket is None:
+                    continue
+                for m in bucket:
                     a, b = root(n), root(m)
                     if a != b:
                         parent[a] = b
-            cells[key].append(n)
+            cells[(kx, ky, kz)].append(n)
     groups: dict[int, list[int]] = defaultdict(list)
     for n in range(len(tris)):
         groups[root(n)].append(n)

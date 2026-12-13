@@ -112,6 +112,53 @@ VOTE_BLOCK = 4  # DamagePlan._votes: candidates are found per block of this many
 VOTE_CHUNK = 400_000  # DamagePlan._votes: candidates scored at once
 
 
+def _body_boxes(body, place, engine: str | None) -> tuple[Box | None, Box | None, dict[str, Box]]:
+    """(forza_box, forza_hull_box, exposed_boxes) computed in a single pass over lods[0]."""
+    lods = sorted({sub.lod for s in body for sub in s.subsections if sub.lod > 0})
+    lod0 = lods[0]
+    p_point = place.point
+    sec_boxes: list[tuple[str, Box]] = []
+    unique_pts: set[tuple[float, float, float]] = set()
+    for s in body:
+        used_by_pool: dict[int, tuple[list, set[int]]] = {}
+        for sub in s.subsections:
+            if sub.lod != lod0:
+                continue
+            pool = s.vertices_for(sub)
+            entry = used_by_pool.setdefault(id(pool), (pool, set()))
+            used = entry[1]
+            for t in sub.triangles():
+                used.update(t)
+        if not used_by_pool:
+            continue
+        sec_pts = [p_point(pool[i].position) for pool, idxs in used_by_pool.values() for i in idxs]
+        if sec_pts:
+            sbox = Box.of(sec_pts)
+            if sbox is not None:
+                sec_boxes.append((s.name.lower(), sbox))
+            unique_pts.update(sec_pts)
+    forza_box = Box.of([p for _, b in sec_boxes for p in (b.lo, b.hi)])
+    forza_hull_box = trimmed_box(unique_pts)
+    exposed_boxes: dict[str, Box] = {}
+    for name in ("hood", "trunk"):
+        box = Box.of([p for n, b in sec_boxes if n.startswith(name) for p in (b.lo, b.hi)])
+        if box is not None:
+            exposed_boxes[name] = box
+    for kind, is_panel, axis, sign, _, reach in exposed_zones(engine):
+        box = Box.of([p for n, b in sec_boxes if is_panel(n) for p in (b.lo, b.hi)])
+        if box is None:
+            continue
+        lo, hi = list(box.lo), list(box.hi)
+        if kind in ("bay", "boot"):
+            lo[1] -= BAY_DEPTH if kind == "bay" else BOOT_DEPTH
+        elif sign > 0:
+            hi[axis] = lo[axis] + reach
+        else:
+            lo[axis] = hi[axis] - reach
+        exposed_boxes[kind] = Box(tuple(lo), tuple(hi))
+    return forza_box, forza_hull_box, exposed_boxes
+
+
 class DamagePlan:
     """Everything the damage conversion needs from the host, read before the
     converter replaces the host's geometry."""
@@ -142,54 +189,9 @@ class DamagePlan:
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         if interior is not None:
             self.int_local = local_materials(stream, interior)
-        # The Forza car's box (placed), over its finest body LOD.
-        lods = sorted({sub.lod for s in car.body for sub in s.subsections if sub.lod > 0})
-        pts = [
-            place.point(v.position)
-            for s in car.body
-            for sub in s.subsections
-            if sub.lod == lods[0]
-            for t in sub.triangles()
-            for v in (s.vertices_for(sub)[i] for i in t)
-        ]
-        self.forza_box = Box.of(pts)
-        self.forza_hull_box = trimmed_box(set(pts))
-        # Projection boxes for exposed inner geometry (split_exposed, _expose).
-        self.exposed_boxes: dict[str, Box] = {}
-        for name in ("hood", "trunk"):
-            box = Box.of(
-                place.point(v.position)
-                for s in car.body
-                if s.name.lower().startswith(name)
-                for sub in s.subsections
-                if sub.lod == lods[0]
-                for t in sub.triangles()
-                for v in (s.vertices_for(sub)[i] for i in t)
-            )
-            if box is not None:
-                self.exposed_boxes[name] = box
-        # Zones (exposed_zones): under a cover, its box deepened by BAY_DEPTH or
-        # BOOT_DEPTH; behind a bumper, its box deepened inward by BUMPER_DEPTH.
-        for kind, is_panel, axis, sign, _, reach in exposed_zones(engine):
-            box = Box.of(
-                place.point(v.position)
-                for s in car.body
-                if is_panel(s.name.lower())
-                for sub in s.subsections
-                if sub.lod == lods[0]
-                for t in sub.triangles()
-                for v in (s.vertices_for(sub)[i] for i in t)
-            )
-            if box is None:
-                continue
-            lo, hi = list(box.lo), list(box.hi)
-            if kind in ("bay", "boot"):
-                lo[1] -= BAY_DEPTH if kind == "bay" else BOOT_DEPTH
-            elif sign > 0:
-                hi[axis] = lo[axis] + reach
-            else:
-                lo[axis] = hi[axis] - reach
-            self.exposed_boxes[kind] = Box(tuple(lo), tuple(hi))
+        # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
+        # exposed inner geometry (split_exposed, _expose).
+        self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
         self._grids: dict[tuple, Grid] = {}
@@ -769,13 +771,45 @@ class DamagePlan:
             self.boxes.clear()
             self._boxes_lod = lod
         self._seam = self._seam_map(sections, lod, assign)
-        self._pins = self._pin_map(f)
+        self._pins, self._pin_near = self._pin_map(f)
+        self._pin_cache: dict[tuple, float] = {}
         kwargs["exposed"] = True  # split_exposed's subsections: UV0/sky from the host (_expose)
+        # Group (k, tri) by (pair, id(sub)) once instead of rescanning all body triangles per panel.
+        pair_sub_tris: dict[tuple, dict[int, list[tuple[int, tuple]]]] = defaultdict(lambda: defaultdict(list))
+        for s in sections:
+            for sub in s.subsections:
+                if sub.lod != lod:
+                    continue
+                sid = id(sub)
+                for k, tri in enumerate(sub.triangles()):
+                    pr = assign.get((sid, k))
+                    if pr is not None:
+                        pair_sub_tris[pr][sid].append((k, tri))
+        # Build SlotMapper once per LOD when section names are distinct (slot_for prefixes each
+        # group with section.name.lower(), so panels' SlotMappers are independent per section).
+        glass_slots = None
+        if kwargs.get("glass_rect", self.f2d.GLASS_RECT) == self.f2d.GLASS_RECT and len(
+            {s.name.lower() for s in sections}
+        ) == len(sections):
+            glass_slots = self.f2d.build_glass_slots(
+                sections,
+                lod,
+                self.place,
+                textures=kwargs.get("textures"),
+                shared=kwargs.get("shared"),
+            )
         for pair in sorted(by_pair):
             secs = [s for s in sections if id(s) in by_pair[pair]]
-            # binds this pair now, not the loop variable
-            keep = (lambda pr: lambda section, sub, k, tri: assign.get((id(sub), k)) == pr)(pair)  # noqa: PLC3002
-            subs = self.f2d.add_geometry(builder, secs, lod, self.place, wheel=False, keep=keep, **kwargs)
+            subs = self.f2d.add_geometry(
+                builder,
+                secs,
+                lod,
+                self.place,
+                wheel=False,
+                sub_tris=pair_sub_tris.get(pair, {}),
+                glass_slots=glass_slots,
+                **kwargs,
+            )
             pts = self._finish(builder, subs, pair, f)
             if record_box:
                 self.boxes[pair] += pts
@@ -954,10 +988,11 @@ class DamagePlan:
         m = motion.get(frozenset((self.panels[a].role, self.panels[b].role)))
         return m is None or m <= SEAM_STILL
 
-    def _pin_map(self, f: HostField) -> dict:
-        """Pair -> (cells of SEAM_REACH: placed points) of its pinned seam positions."""
+    def _pin_map(self, f: HostField) -> tuple[dict, dict]:
+        """(pair -> {cell: [placed points]}, pair -> set of cells within 1 neighbor of a pin)."""
         motion = self._border_motion(f)
         pins = defaultdict(lambda: defaultdict(list))
+        near: dict[tuple, set[tuple[int, int, int]]] = defaultdict(set)
         count = 0
         for key, pairs in self._seam.items():
             if key not in self._seam_paint and not any(
@@ -965,12 +1000,22 @@ class DamagePlan:
             ):
                 continue
             p = tuple(c / POSITION_UNITS for c in key)
-            ck = tuple(int(math.floor(c / SEAM_REACH)) for c in p)
+            ck = (
+                int(math.floor(p[0] / SEAM_REACH)),
+                int(math.floor(p[1] / SEAM_REACH)),
+                int(math.floor(p[2] / SEAM_REACH)),
+            )
+            cx, cy, cz = ck
             for pair in pairs:
-                pins[pair][ck].append(p)
+                bucket = pins[pair][ck]
+                if not bucket:
+                    nset = near[pair]
+                    for dx, dy, dz in _PIN_NEIGHBORS:
+                        nset.add((cx + dx, cy + dy, cz + dz))
+                bucket.append(p)
             count += 1
         self.report.setdefault("pinned_seam_positions", []).append(count)
-        return pins
+        return pins, near
 
     def _pin_weight(self, pair, p) -> float:
         """0 on a pinned seam of `pair`, rising smoothly to 1 at SEAM_REACH from it."""
@@ -979,7 +1024,14 @@ class DamagePlan:
             return 1.0
         px, py, pz = p
         inv_r = 1.0 / SEAM_REACH
-        cx, cy, cz = int(math.floor(px * inv_r)), int(math.floor(py * inv_r)), int(math.floor(pz * inv_r))
+        ck = (int(math.floor(px * inv_r)), int(math.floor(py * inv_r)), int(math.floor(pz * inv_r)))
+        if ck not in self._pin_near[pair]:
+            return 1.0
+        ckey = (pair, p)
+        cached = self._pin_cache.get(ckey)
+        if cached is not None:
+            return cached
+        cx, cy, cz = ck
         best2 = SEAM_REACH * SEAM_REACH
         cells_get = cells.get
         for dx, dy, dz in _PIN_NEIGHBORS:
@@ -991,7 +1043,9 @@ class DamagePlan:
                 d2 = ex * ex + ey * ey + ez * ez
                 best2 = min(best2, d2)
         t = math.sqrt(best2) * inv_r
-        return t * t * (3 - 2 * t)
+        val = t * t * (3 - 2 * t)
+        self._pin_cache[ckey] = val
+        return val
 
     def _disp(self, f: HostField, pair, p) -> tuple:
         """Crush displacement (s12 - position) at placed point p: the host

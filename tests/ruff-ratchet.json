@@ -19,7 +19,7 @@
   "src/dsfforza/convert/damage/exposed.py": {"C901": 2, "FBT001": 1, "FBT002": 1, "PLR0912": 2, "PLR0915": 1},
   "src/dsfforza/convert/damage/host.py": {"C901": 1, "PLR0912": 1},
   "src/dsfforza/convert/damage/host_cache.py": {"FBT001": 1, "FBT002": 1},
-  "src/dsfforza/convert/damage/plan.py": {"ARG005": 2, "C901": 3, "FBT001": 5, "FBT002": 4, "PLR0912": 2, "PLR0915": 3},
+  "src/dsfforza/convert/damage/plan.py": {"C901": 3, "FBT001": 5, "FBT002": 4, "PLR0912": 2, "PLR0915": 3},
   "src/dsfforza/convert/damage/uv.py": {"FBT001": 4, "FBT002": 1},
   "src/dsfforza/convert/dash_scene.py": {"FBT001": 2, "FBT002": 5},
   "src/dsfforza/convert/digital_dash.py": {"C901": 1, "FBT001": 2, "FBT002": 2, "PLR0912": 1, "PLR0915": 1},
