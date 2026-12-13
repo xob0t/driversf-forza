@@ -17,10 +17,10 @@ from dsfforza.convert._geom import (
     vec_dot as _dot,
 )
 from dsfforza.convert._geom import (
-    vec_norm as _norm,  # noqa: F401 - re-exported to sibling damage modules
+    vec_sub as _sub,  # noqa: F401 - re-exported to sibling damage modules
 )
 from dsfforza.convert._geom import (
-    vec_sub as _sub,  # noqa: F401 - re-exported to sibling damage modules
+    vec_unit as _norm,  # noqa: F401 - re-exported to sibling damage modules
 )
 from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child, payload

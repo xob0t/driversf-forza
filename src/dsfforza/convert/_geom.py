@@ -41,7 +41,7 @@ def vec_unit(a) -> tuple[float, float, float] | None:
 
 def vec_norm(a) -> tuple[float, float, float]:
     length = math.sqrt(vec_dot(a, a)) or 1.0
-    return (a[0] / length, a[1] / length, a[2] / length)
+    return vec_scale(a, 1 / length)
 
 
 def ray_hit(origin, direction, tri) -> float | None:
