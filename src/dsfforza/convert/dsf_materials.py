@@ -2964,6 +2964,11 @@ class Binding:
             )
         return True
 
+    def release_encode_caches(self) -> None:
+        """Drop DDS/render scratch caches on the shared Texturing after final encoding."""
+        self.texturing.__dict__.pop("_dds_reuse", None)
+        self.texturing.__dict__.pop("_render_kept", None)
+
     def set_rear_lamps(self, stream, vehc: Entry, sections, lamp_of) -> bool:
         """Rank the planned rear tail lamps' texels (Texturing.rear_lamp_tris, lenses.rear_lamp_glow)
         and install the atlas in `vehc` (this binding's full entry; the exterior entry draws the same

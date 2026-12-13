@@ -1774,21 +1774,6 @@ class Shards:
         for car in group:
             self.paths[car["spool_id"]] = path
 
-    def mapped_part(self, pos: int):
-        """Return (mmap, part_start) for the file containing ``pos``, or None."""
-        import mmap
-
-        k = bisect.bisect_right(self.starts, pos) - 1
-        if k < 0:
-            return None
-        start, end, handle = self.parts[k]
-        if not start <= pos < end:
-            return None
-        try:
-            return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ), start
-        except (OSError, ValueError):
-            return None
-
     def close(self) -> None:
         import shutil
 
@@ -2712,23 +2697,6 @@ def report_lint(cars: list[dict], progress) -> None:
         emit(progress, "lint_failed", media=c["media"], text=c.get("lint"))
 
 
-def _cached_sha256(path: Path) -> str:
-    """SHA-256 hex digest of ``path``, cached by (resolved path, size, mtime_ns)."""
-    st = path.stat()
-    key = [os.path.normcase(str(path.resolve())), st.st_size, st.st_mtime_ns]
-    cache_path = REPO / "out" / "cache" / "file-sha256.json"
-    data = read_cache(cache_path)
-    k_str = json.dumps(key)
-    hit = data.get(k_str)
-    if isinstance(hit, str) and len(hit) == 64:
-        return hit
-    digest = _fs.sha256_file(path).upper()
-    if cache_path.parent.exists():
-        data[k_str] = digest
-        write_cache(cache_path, data)
-    return digest
-
-
 def write_manifest(
     args, dsf: Path, out_dir: Path, archive: Path, cars: list[dict], failed: list[dict], port_args, port_options
 ) -> Path:
@@ -2740,7 +2708,7 @@ def write_manifest(
     manifest = {
         "archive": str(archive),
         "vanilla": str(dsf),
-        "vanilla_sha256": _cached_sha256(dsf),
+        "vanilla_sha256": _fs.sha256_file(dsf).upper(),
         "host": port_args.host,
         "sound_host": port_args.sound_host,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),

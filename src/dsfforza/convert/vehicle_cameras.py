@@ -69,19 +69,29 @@ def ray_hit(origin, direction, tri) -> float | None:
     return t if t > 0 else None
 
 
-def _prep_tris(tris):
-    """Precompute (p0, e1, e2) numpy arrays for vectorized Moller-Trumbore ray casts."""
+class _PreparedTris:
+    """Precomputed (p0, e1, e2) numpy arrays for vectorized Moller-Trumbore ray casts."""
+
+    __slots__ = ("e1", "e2", "p0")
+
+    def __init__(self, p0, e1, e2) -> None:
+        self.p0 = p0
+        self.e1 = e1
+        self.e2 = e2
+
+
+def _prep_tris(tris) -> _PreparedTris:
     import numpy as np
 
     arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
     p0 = arr[:, 0]
-    return p0, arr[:, 1] - p0, arr[:, 2] - p0
+    return _PreparedTris(p0, arr[:, 1] - p0, arr[:, 2] - p0)
 
 
-def _first_hit_arr(prepped, origin, direction, reach: float = math.inf) -> float | None:
+def _first_hit_arr(prepped: _PreparedTris, origin, direction, reach: float = math.inf) -> float | None:
     import numpy as np
 
-    p0, e1, e2 = prepped
+    p0, e1, e2 = prepped.p0, prepped.e1, prepped.e2
     if not len(p0):
         return None
     dx, dy, dz = direction
@@ -117,10 +127,14 @@ def _first_hit_arr(prepped, origin, direction, reach: float = math.inf) -> float
 
 
 def first_hit(tris, origin, direction, reach: float = math.inf) -> float | None:
+    if isinstance(tris, _PreparedTris):
+        return _first_hit_arr(tris, origin, direction, reach)
+    if hasattr(tris, "ndim"):
+        return _first_hit_arr(_prep_tris(tris), origin, direction, reach) if len(tris) else None
+    if not isinstance(tris, (list, tuple)):
+        tris = list(tris)
     if not tris:
         return None
-    if isinstance(tris, tuple) and len(tris) == 3 and hasattr(tris[0], "shape"):
-        return _first_hit_arr(tris, origin, direction, reach)
     if len(tris) >= 64:
         return _first_hit_arr(_prep_tris(tris), origin, direction, reach)
     best = None

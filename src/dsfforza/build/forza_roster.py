@@ -454,10 +454,13 @@ def pack_info(package: Package, disc_db: Path | None = None, disc_strings=None) 
     return {m.lower(): v for m, v in names.items()}
 
 
+ROSTER_CACHE_VERSION = 1
+
+
 def _roster_cache_key(isos: list[Path], packages: list[Package] | None) -> str | None:
     if not isos and not packages:
         return None
-    parts = []
+    parts: list = [("v", ROSTER_CACHE_VERSION)]
     for p in isos:
         try:
             st = Path(p).stat()
@@ -521,6 +524,31 @@ def _save_roster_cache(key: str, cars: dict[str, Car], notes: list[str]) -> None
         _fs.write_atomic(path, json.dumps(blob, indent=1).encode("utf-8"), keep_if_locked=True)
 
 
+def _scan_roster_dlc(
+    packages: list[Package] | None, cars: dict[str, Car], notes: list[str], dlc_years: dict[str, int]
+) -> bool:
+    """Scan DLC packages into cars/notes/dlc_years; returns True if an OSError left the scan incomplete."""
+    incomplete = False
+    for package in unique_packages(packages or []):
+        try:  # a damaged package is skipped, as scan_packages skips one on a disc
+            found = scan_dlc(package)
+            info = pack_info(package)
+        except (OSError, LookupError, ValueError, sqlite3.Error, struct.error, zipfile.BadZipFile) as error:
+            if isinstance(error, OSError):
+                incomplete = True
+            notes.append(f"{package.path.name}: {package.where}; skipped ({type(error).__name__}: {error})")
+            continue
+        dlc_years.update({k: v["year"] for k, v in info.items() if v.get("year")})
+        notes.append(
+            f"{package.path.name}: {package.where}, {sum(s.kind == 'car' for s in found)} cars, "
+            f"{sum(s.kind == 'autovista' for s in found)} Autovista models"
+        )
+        for source in found:
+            name = source.path.rstrip("/").rsplit("/", 1)[-1]
+            cars.setdefault(name.lower(), Car(name)).sources.append(source)
+    return incomplete
+
+
 def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dict[str, Car], list[str]]:
     """{media lower: Car} of the disc images, plus the cars of the DLC `packages` when given
     (dlc_packages(); the build's: fm4_dlc.packages())."""
@@ -533,9 +561,12 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
     notes = []
     years: dict[str, dict[str, int]] = {}
     dlc_years: dict[str, int] = {}
+    incomplete = False
     for disc in identify_all(isos):
         iso = disc.path
         if disc.game is None:
+            if disc.error.startswith("can't read it:"):
+                incomplete = True
             notes.append(f"{iso.name}: {disc.where}; skipped")
             continue
         image = XIso(iso)
@@ -557,21 +588,8 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
             name = name[:-4] if name.lower().endswith(".zip") else name
             car = cars.setdefault(name.lower(), Car(name))
             car.sources.append(source)
-    for package in unique_packages(packages or []):
-        try:  # a damaged package is skipped, as scan_packages skips one on a disc
-            found = scan_dlc(package)
-            info = pack_info(package)
-        except (OSError, LookupError, ValueError, sqlite3.Error, struct.error, zipfile.BadZipFile) as error:
-            notes.append(f"{package.path.name}: {package.where}; skipped ({type(error).__name__}: {error})")
-            continue
-        dlc_years.update({k: v["year"] for k, v in info.items() if v.get("year")})
-        notes.append(
-            f"{package.path.name}: {package.where}, {sum(s.kind == 'car' for s in found)} cars, "
-            f"{sum(s.kind == 'autovista' for s in found)} Autovista models"
-        )
-        for source in found:
-            name = source.path.rstrip("/").rsplit("/", 1)[-1]
-            cars.setdefault(name.lower(), Car(name)).sources.append(source)
+    if _scan_roster_dlc(packages, cars, notes, dlc_years):
+        incomplete = True
     for key, car in cars.items():
         base = key[:-5] if key.endswith("_slod") else key
         for game in ("FM4", "FH1"):
@@ -579,7 +597,7 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
                 car.year = years[game][base]
         if car.year is None:  # a DLC car: its pack's own Data_Car row
             car.year = dlc_years.get(base)
-    if cache_key is not None:
+    if cache_key is not None and not incomplete:
         _save_roster_cache(cache_key, cars, notes)
     return cars, notes
 

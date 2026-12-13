@@ -647,8 +647,10 @@ def convert(
         }
         del builder, part_lods
         # tex_full is only used for full_lod / lights; keep its tiny wheel_blur_tint tuple and
-        # drop its atlas buffers and DDS reuse dict before exterior and cockpit conversion run.
+        # drop DDS/render scratch caches on the shared Texturing before exterior & cockpit run.
         wheel_blur_tint = tex_full.texturing.wheel_blur_tint if tex_full is not None else None
+        if tex_full is not None:
+            tex_full.release_encode_caches()
         tex_full = None
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:

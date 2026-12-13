@@ -728,7 +728,7 @@ class Canvas:
                 cy0, cy1 = int(ry[0]), int(ry[-1]) + 1
                 cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
                 rgb = s[cy0:cy1, cx0:cx1, :3] * col[:3]
-                a = np.ascontiguousarray(a[cy0:cy1, cx0:cx1])
+                a = np.array(a[cy0:cy1, cx0:cx1], copy=True, order="C")
                 ny0 += cy0
                 nx0 += cx0
             else:
