@@ -892,9 +892,23 @@ def donor_library(stream) -> Donors:
     import os
     import pickle
 
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.chnk import Entry, read_chunk
     from dsfforza.formats.vehicle_mesh import payload
     from dsfforza.formats.vehicles import find, parse_sslp
+
+    def _parse_entry(orig: Entry, depth: int | None = None) -> Entry:
+        return Entry(
+            orig.tag,
+            orig.offset,
+            orig.size,
+            orig.version,
+            orig.align_log2,
+            orig.name,
+            read_chunk(stream, orig.offset, depth=depth).entries,
+            orig.name_raw,
+            orig.reserved,
+            orig.chunk_version,
+        )
 
     st = os.fstat(stream.fileno())
     h = hashlib.blake2b(digest_size=12)
@@ -905,11 +919,10 @@ def donor_library(stream) -> Donors:
         # Shallow depth=0 root + SSIC only: avoids duplicating a 60 MiB parsed tree of the
         # entire vanilla archive in worker memory; individual donor VEHC entries are read on demand.
         root = read_chunk(stream, 0, depth=0)
-        ssic_stub = find(root.entries, "SSIC")
-        ssic = read_chunk(stream, ssic_stub.offset, depth=2)
+        ssic = _parse_entry(find(root.entries, "SSIC"), depth=2)
         records = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
-        interiors = {sid - 1000: root.entries[i].offset for sid, i, kind in records if kind == 1}
-        exteriors = {sid - 2000: root.entries[i].offset for sid, i, kind in records if kind == 2}
+        interiors = {sid - 1000: root.entries[i] for sid, i, kind in records if kind == 1}
+        exteriors = {sid - 2000: root.entries[i] for sid, i, kind in records if kind == 2}
         folder = _donor_cache_dir()
         path = folder / f"{key}.pkl" if folder else None
         sets = None
@@ -920,7 +933,7 @@ def donor_library(stream) -> Donors:
             sets = [
                 d
                 for car in sorted(interiors)
-                for w in host_windows(stream, read_chunk(stream, interiors[car]), car)
+                for w in host_windows(stream, _parse_entry(interiors[car]), car)
                 if (d := donor_set(w)) is not None
             ]
             if path is not None:
@@ -942,12 +955,12 @@ def donor_library(stream) -> Donors:
         if hit is not None:
             loaded_cache[car] = loaded_cache.pop(car)
             return hit[s9]
-        ext_off = exteriors.get(car)
+        ext_orig = exteriors.get(car)
         windows = host_windows(
             stream,
-            read_chunk(stream, interiors[car]),
+            _parse_entry(interiors[car]),
             car,
-            read_chunk(stream, ext_off) if ext_off is not None else None,
+            _parse_entry(ext_orig) if ext_orig is not None else None,
         )
         hit = {tuple(w.s9): w for w in windows}
         loaded_cache[car] = hit
