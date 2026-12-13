@@ -646,8 +646,9 @@ def convert(
             "hubs_patched": hubs,
         }
         del builder, part_lods
-        # tex_full is only used for full_lod / lights; drop its atlas buffers and DDS reuse
-        # dict before exterior and cockpit interior conversion allocate theirs.
+        # tex_full is only used for full_lod / lights; keep its tiny wheel_blur_tint tuple and
+        # drop its atlas buffers and DDS reuse dict before exterior and cockpit conversion run.
+        wheel_blur_tint = tex_full.texturing.wheel_blur_tint if tex_full is not None else None
         tex_full = None
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:
@@ -1007,7 +1008,11 @@ def convert(
         log=log,
         full_rebuilt=not opts.skip_full,
     )
-    tint = tex_full.texturing.wheel_blur_tint if tex_full is not None else None
+    tint = (
+        wheel_blur_tint
+        if not opts.skip_full
+        else (tex_full.texturing.wheel_blur_tint if tex_full is not None else None)
+    )
     if blur_disc is not None:
         report["wheel_blur"] = {
             "lods": {sub.lod: "always" if sub.always else "fade" for sub in blur_disc.subsections},
