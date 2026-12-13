@@ -452,53 +452,48 @@ def seen_from_outside(occluders, candidates):
         views.append((d, right, np.cross(d, right)))
     first = {}  # right's bytes -> its first view's place
     order = sorted(range(len(views)), key=lambda k: (first.setdefault(views[k][1].tobytes(), k), k))
+    import itertools
+
     ordered_views = [views[k] for k in order]
-    # Project surface onto all unique axes in one BLAS dgemm (streams surface from RAM once).
-    axis_vecs, view_axes = _unique_view_axes(ordered_views)
-    # Compute (K, N) C-contiguous projections directly so each axis slice is contiguous in memory.
-    axes_t = np.ascontiguousarray(np.vstack(axis_vecs))
-    proj_t = axes_t @ np.ascontiguousarray(surface.T)  # (K, N)
-    col_cache: dict[int, tuple[float, int, np.ndarray]] = {}
-    row_cache: dict[int, tuple[float, int, np.ndarray]] = {}
+    # Project one right-group at a time (typically 2 views sharing `right`) so peak projection
+    # memory stays ~55 MiB instead of ~400+ MiB for all ~34 axes at once.
+    surface_t = np.ascontiguousarray(surface.T)  # (3, N)
     inv_px = 1.0 / VIEW_PIXEL
-    for (d, right, up), (di, ri, ui) in zip(ordered_views, view_axes, strict=True):
-        todo = ~seen
-        if not todo.any():
+    for _, grp_iter in itertools.groupby(ordered_views, key=lambda v: v[1].tobytes()):
+        if seen.all():
             break
-        got_x = col_cache.get(ri)
-        if got_x is None:
-            sx = proj_t[ri]
-            x0 = float(sx.min())
-            w = int((float(sx.max()) - x0) * inv_px) + 1
-            ix = ((sx - x0) * inv_px).astype(np.int32)
-            got_x = (x0, w, ix)
-            col_cache[ri] = got_x
-        else:
-            x0, w, ix = got_x
-        got_y = row_cache.get(ui)
-        if got_y is None:
+        group = list(grp_iter)
+        axis_vecs, view_axes = _unique_view_axes(group)
+        proj_t = np.ascontiguousarray(np.vstack(axis_vecs)) @ surface_t
+        cached_x = None
+        for (d, right, up), (di, ri, ui) in zip(group, view_axes, strict=True):
+            todo = ~seen
+            if not todo.any():
+                break
+            if cached_x is None:
+                sx = proj_t[ri]
+                x0 = float(sx.min())
+                w = int((float(sx.max()) - x0) * inv_px) + 1
+                ix = ((sx - x0) * inv_px).astype(np.int32)
+                cached_x = (x0, w, ix)
+            else:
+                x0, w, ix = cached_x
             sy = proj_t[ui]
             y0 = float(sy.min())
             h = int((float(sy.max()) - y0) * inv_px) + 1
             iy = ((sy - y0) * inv_px).astype(np.int32)
-            got_y = (y0, h, iy)
-            row_cache[ui] = got_y
-        else:
-            y0, h, iy = got_y
-        depth = -proj_t[di]  # smaller depth: nearer the camera
-        flat = iy * np.int32(w)
-        flat += ix
-        buffer = np.full(w * h, np.inf)
-        np.minimum.at(buffer, flat, depth)
-        buffer = buffer.reshape(h, w)
-        _fill_depth_holes(buffer, h, w)
-        p = probes[todo].reshape(-1, 3)
-        px = np.clip(((p @ right - x0) * inv_px).astype(np.int64), 0, w - 1)
-        py = np.clip(((p @ up - y0) * inv_px).astype(np.int64), 0, h - 1)
-        visible = -(p @ d) <= buffer[py, px] + VIEW_SLACK
-        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
-        if seen.all():
-            break
+            depth = -proj_t[di]  # smaller depth: nearer the camera
+            flat = iy * np.int32(w)
+            flat += ix
+            buffer = np.full(w * h, np.inf)
+            np.minimum.at(buffer, flat, depth)
+            buffer = buffer.reshape(h, w)
+            _fill_depth_holes(buffer, h, w)
+            p = probes[todo].reshape(-1, 3)
+            px = np.clip(((p @ right - x0) * inv_px).astype(np.int64), 0, w - 1)
+            py = np.clip(((p @ up - y0) * inv_px).astype(np.int64), 0, h - 1)
+            visible = -(p @ d) <= buffer[py, px] + VIEW_SLACK
+            seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
 
 

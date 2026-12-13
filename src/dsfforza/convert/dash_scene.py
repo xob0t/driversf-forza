@@ -554,8 +554,8 @@ class QuadCache:
     sampling is most of the time. Each key holds everything Canvas.quad reads; layers
     above MAX_LAYER bytes aren't kept, nor more than MAX_BYTES in all."""
 
-    MAX_BYTES = 96 << 20
-    MAX_LAYER = 16 << 20
+    MAX_BYTES = 48 << 20
+    MAX_LAYER = 12 << 20
 
     def __init__(self):
         self.layers: dict = {}  # key -> (texture, layer); insertion order = use order
@@ -826,7 +826,12 @@ class Canvas:
             return ()
         ry0, ry1 = int(ys.min()), int(ys.max()) + 1
         rx0, rx1 = int(xs.min()), int(xs.max()) + 1
-        return (my0 + ry0, mx0 + rx0, acc_rgb[ry0:ry1, rx0:rx1].copy(), cover[ry0:ry1, rx0:rx1].copy())
+        crop_rgb = acc_rgb[ry0:ry1, rx0:rx1]
+        crop_cov = cover[ry0:ry1, rx0:rx1]
+        if crop_rgb.nbytes + crop_cov.nbytes <= QuadCache.MAX_LAYER:
+            crop_rgb = crop_rgb.copy()
+            crop_cov = crop_cov.copy()
+        return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov)
 
     def triangles(self, tris_px, uv, rgb, a_total, curved):
         """Glyph triangles in pixel space -> coverage mask (inside: u*u - v <= 0, Loop-Blinn style)."""
@@ -1078,12 +1083,13 @@ def _drawable_key(d):
     return None  # text: rare in RPM loop, treat as dynamic
 
 
-def render_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None) -> list[np.ndarray]:
-    """Render a list of pre-filtered drawable lists at ss=1, returning uint8 RGB arrays.
+def iter_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None):
+    """Yield uint8 RGB arrays for each pre-filtered drawable list at ss=1.
     Drawables identical across all frames in the prefix are rendered once onto a base canvas,
-    and consecutive frames with identical dynamic drawables share the rendered frame."""
+    and consecutive frames with identical dynamic drawables yield the same array reference
+    without retaining all frames in memory at once."""
     if not frames:
-        return []
+        return
     keys = [[_drawable_key(d) for d in fr] for fr in frames]
     min_len = min(len(k) for k in keys)
     prefix = 0
@@ -1099,13 +1105,12 @@ def render_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=No
     base_rgb = base_cv.rgb
     base_rows = base_cv.rows
     cv = Canvas(width, 1, view, cache, track_alpha=False)
-    out: list[np.ndarray] = []
     prev_tail = None
     prev_img: np.ndarray | None = None
     for fr, ks in zip(frames, keys, strict=True):
         tail_key = tuple(ks[prefix:])
         if prev_img is not None and None not in tail_key and tail_key == prev_tail:
-            out.append(prev_img)
+            yield prev_img
             continue
         if prefix:
             cv.rgb[:] = base_rgb
@@ -1119,10 +1124,14 @@ def render_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=No
         r0, r1 = min(cv.rows[0], cv.H), min(cv.rows[1], cv.H)
         if r1 > r0:
             img[r0:r1] = (np.clip(cv.rgb[r0:r1], 0, 1) * 255 + 0.5).astype(np.uint8)
-        out.append(img)
         prev_tail = tail_key
         prev_img = img
-    return out
+        yield img
+
+
+def render_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None) -> list[np.ndarray]:
+    """Render a list of pre-filtered drawable lists at ss=1, returning uint8 RGB arrays."""
+    return list(iter_frames_rgb(dash, frames, width, view))
 
 
 def render(

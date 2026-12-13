@@ -2564,14 +2564,22 @@ class Texturing:
             cols.append((x0, max(x0 + 1, min(sw, int(math.floor(fx0 + 1 / s))))))
         (y0, y1), (x0, x1) = np.array(rows).T, np.array(cols).T
         # The summed-area table of the source texels under this region only:
-        # the same integer box sums as a table of the whole atlas.
+        # the same integer box sums as a table of the whole atlas. Computed in-place in
+        # int32 whenever the worst-case sum fits (<= 2^31 - 1, e.g. up to 2048x4096) so a
+        # 2048x2048 _LOD0 atlas uses 64 MiB instead of three simultaneous 128 MiB int64 arrays.
         top, left = int(y0.min()), int(x0.min())
-        table = np.zeros((int(y1.max()) - top + 1, int(x1.max()) - left + 1, 4), dtype=np.int64)
-        table[1:, 1:] = texels_in[top : int(y1.max()), left : int(x1.max())].cumsum(0).cumsum(1)
+        bot, right = int(y1.max()), int(x1.max())
+        rh, rw = bot - top, right - left
+        dtype = np.int32 if rh * rw * 255 <= 0x7FFF_FFFF else np.int64
+        table = np.zeros((rh + 1, rw + 1, 4), dtype=dtype)
+        inner = table[1:, 1:]
+        inner[:] = texels_in[top:bot, left:right]
+        np.cumsum(inner, axis=0, out=inner)
+        np.cumsum(inner, axis=1, out=inner)
         y0, y1, x0, x1 = y0[:, None] - top, y1[:, None] - top, x0[None, :] - left, x1[None, :] - left
         acc = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]  # (h, w, 4)
         n = ((y1 - y0) * (x1 - x0))[:, :, None]
-        mean = acc // n
+        mean = (acc // n).astype(np.int64, copy=False)
         packed = mean[:, :, 0] << 24 | mean[:, :, 1] << 16 | mean[:, :, 2] << 8 | mean[:, :, 3]
         keys, index = np.unique(packed.reshape(-1), return_inverse=True)
         texels = []

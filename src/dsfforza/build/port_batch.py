@@ -100,9 +100,7 @@ WORKER_TIMEOUT = 45 * 60
 # Each job kind's RAM in the job pool (jobpool.py): what its slot reserves while held. The kind's
 # highest measured peak private bytes (the kernel's PeakPagefileUsage over the job's process tree),
 # rounded up to 100 MiB (research/batch.md, "Job pool", "RAM measured", 2026-11-14).
-WORKER_RAM = (
-    1200 << 20
-)  # a conversion worker: 1001 MiB single-car max (12 cars), 1055 MiB persistent worker (7 heaviest cars)
+WORKER_RAM = 900 << 20  # a conversion worker: 860 MiB single-car max, 859 MiB persistent (7 heaviest cars)
 RENDER_RAM = 1700 << 20  # a garage-picture render process: 1650 MiB over the 573-car archive
 LINT_RAM = 3100 << 20  # an upvh lint-many process: 3036 MiB merging the 721-car roster's plan in memory
 DIFF_RAM = 2900 << 20  # a render_compare diff process, one car each: 2805 MiB over 80 cars (one drawing 20: 3381)

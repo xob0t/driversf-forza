@@ -1007,6 +1007,35 @@ def _layer_tree(dash, element: int, view):
     return np.asarray(ds.render(dash, RT_W * SCALE, keep=lambda i: i in keep, alpha=True, view=view))
 
 
+def _layer_cropped(dash, element: int, view, only=None):
+    """Render one element layer and immediately crop to its non-empty alpha bounding box so
+    we never retain dozens of full-screen 2560x1440x4 transparent buffers in memory."""
+    img = _layer(dash, element, view, only)
+    box = _bbox(img[..., 3] / 255.0)
+    if box is None:
+        return None, None
+    x0, x1, y0, y1 = box
+    return box, img[y0:y1, x0:x1].copy()
+
+
+def _pack_cell_crops(items: list[tuple], cell: tuple[int, int, int, int]) -> list:
+    """Blit each (box, crop) into a tight (cell_h, cell_w, 4) array matching img[y0:y1, x0:x1]."""
+    cx0, cx1, cy0, cy1 = cell
+    ch, cw = cy1 - cy0, cx1 - cx0
+    out = []
+    for item in items:
+        if item is None:
+            out.append(None)
+            continue
+        box, crop = item
+        tile = np.zeros((ch, cw, 4), dtype=np.uint8)
+        if box is not None and crop is not None:
+            bx0, bx1, by0, by1 = box
+            tile[by0 - cy0 : by1 - cy0, bx0 - cx0 : bx1 - cx0] = crop
+        out.append(tile)
+    return out
+
+
 def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     """The DSF digital dials for a car's dash scene on its displays: the scene at rest
     as the displays' artwork (id 3), the speed digits (id 2) and gear (id 6) as cells of
@@ -1040,24 +1069,22 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
 
     # 1. The scene at rest.
     _rest_state(dash, tach_max)
-    base = np.asarray(ds.render(dash, RT_W * SCALE, keep=keep_static, view=view), np.float32) / 255.0
+    base_img = np.asarray(ds.render(dash, RT_W * SCALE, keep=keep_static, view=view), np.uint8)
     W, H = TEXTURE_SIZE
     plan = DigitalPlan(W, H, bytearray(W * H * 4))
 
-    # 2. Speed digits and gear: cells of the text element's glyphs.
-    columns = []  # (kind, cell images (None = blank), slot rects in render-scale px)
+    # 2. Speed digits and gear: cells of the text element's glyphs (cropped tightly on render).
+    columns = []  # (kind, cell images cropped to cell (None = blank), cell box, slot rects in render-scale px)
     speed = dash.bound("TEXT_SPEED")
     if speed is not None:
         tmpl = "8" * SPEED_SLOTS
-        cells = [None]
+        raw_cells: list = [None]
         for d in range(10):
             dash.text_override[speed] = tmpl[:-1] + str(d)
-            cells.append(_layer(dash, speed, view, {speed: {SPEED_SLOTS - 1}}))
+            raw_cells.append(_layer_cropped(dash, speed, view, {speed: {SPEED_SLOTS - 1}}))
         dash.text_override[speed] = tmpl
-        rects = [
-            _bbox(_layer(dash, speed, view, {speed: {SPEED_SLOTS - 1 - j}})[..., 3] / 255.0) for j in range(SPEED_SLOTS)
-        ]
-        boxes = [b for b in (_bbox(c[..., 3] / 255.0) for c in cells[1:]) if b]
+        rects = [_layer_cropped(dash, speed, view, {speed: {SPEED_SLOTS - 1 - j}})[0] for j in range(SPEED_SLOTS)]
+        boxes = [b for b, _ in raw_cells[1:] if b]
         _rest_state(dash, tach_max)
         if all(rects) and boxes:
             cell = (
@@ -1068,15 +1095,15 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             )
             # each slot: the '8' rect's offset applied to the cell box of slot 0
             slots = [(cell[0] + r[0] - rects[0][0], cell[1] + r[0] - rects[0][0], cell[2], cell[3]) for r in rects]
-            columns.append(("speed", cells, cell, slots))
+            columns.append(("speed", _pack_cell_crops(raw_cells, cell), cell, slots))
     gear = dash.bound("TEXT_GEAR")
     if gear is not None:
-        cells = []
+        raw_cells = []
         for ch in GEAR_CHARS:
             dash.text_override[gear] = ch
-            cells.append(_layer(dash, gear, view))
+            raw_cells.append(_layer_cropped(dash, gear, view))
         _rest_state(dash, tach_max)
-        boxes = [b for b in (_bbox(c[..., 3] / 255.0) for c in cells) if b]
+        boxes = [b for b, _ in raw_cells if b]
         if boxes:
             cell = (
                 min(b[0] for b in boxes),
@@ -1084,7 +1111,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 min(b[2] for b in boxes),
                 max(b[3] for b in boxes),
             )
-            columns.append(("gear", cells, cell, [cell]))
+            columns.append(("gear", _pack_cell_crops(raw_cells, cell), cell, [cell]))
 
     # 3. What the rpm changes: per pixel up to two changes (white -> green -> orange on
     # the LFA's ring), the step each happens at and the colour it brings. A pixel that
@@ -1106,8 +1133,12 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 dash.progress(key, rpm / tach_max)
             frame_drawables.append([d for d in dash.drawables() if keep_rpm(d[-2])])
         _rest_state(dash, tach_max)
-    rendered = ds.render_frames_rgb(dash, frame_drawables, RT_W, view=view)
-    base_u8 = rendered[0]
+    # Free ss=2 layers cached during base/needle renders before the ss=1 RPM sweep.
+    if getattr(dash, "quad_cache", None) is not None:
+        dash.quad_cache.layers.clear()
+        dash.quad_cache.size = 0
+    frames_iter = ds.iter_frames_rgb(dash, frame_drawables, RT_W, view=view)
+    base_u8 = next(frames_iter)
     base1 = base_u8.astype(np.float32) * np.float32(1.0 / 255.0)
     hgt, wid = base1.shape[:2]
     ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
@@ -1120,7 +1151,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         cur_u8 = base_u8.copy()
         prev_raw = base_u8
         inv255 = np.float32(1.0 / 255.0)
-        for k, raw_img in enumerate(rendered[1:]):
+        for k, raw_img in enumerate(frames_iter):
             if raw_img is prev_raw:
                 continue
             prev_raw = raw_img
@@ -1147,7 +1178,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             if changed.any():
                 count[changed] = np.minimum(count[changed] + 1, CHANGES)
                 cur_u8[changed] = raw_img[changed]
-    del rendered, frame_drawables
+    del frames_iter, frame_drawables
     if getattr(dash, "quad_cache", None) is not None:
         dash.quad_cache.layers.clear()
         dash.quad_cache.size = 0
@@ -1232,7 +1263,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # The artwork: the union of the displays' windows.
     k_bg = min(bg_w / max(1e-6, ux1 - ux0), H / max(1e-6, uy1 - uy0))
     bw, bh = max(1, int((ux1 - ux0) * k_bg)), max(1, int((uy1 - uy0) * k_bg))
-    full = Image.fromarray((np.clip(base, 0, 1) * 255 + 0.5).astype(np.uint8))
+    full = Image.fromarray(base_img)
     plan.blit(0, 0, full.convert("RGBA").resize((bw, bh), Image.LANCZOS))
     report["artwork"] = [bw, bh]
 
@@ -1260,7 +1291,6 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
 
     # Digit and gear cells: cell 0 at the top (blank: the artwork), the engine adds the
     # offset. Each slot has its own column: the artwork under it differs.
-    base_img = (np.clip(base, 0, 1) * 255 + 0.5).astype(np.uint8)
     placed: dict = {}
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
     for kind, j, cx, cw in cols:
@@ -1272,7 +1302,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         for n, img in enumerate(cells):
             out = under.copy()
             if img is not None:
-                g = img[cell[2] : cell[3], cell[0] : cell[1]].astype(np.float32)
+                g = img.astype(np.float32)
                 g = g[: out.shape[0], : out.shape[1]]
                 a = g[..., 3:4] / 255.0
                 out[: g.shape[0], : g.shape[1]] = out[: g.shape[0], : g.shape[1]] * (1 - a) + g[..., :3] * a
@@ -1368,10 +1398,15 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
     # Dim pale and glaring displays (DISPLAY_MEAN_LUMINANCE); dark ones stay as they are.
-    big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base.shape[0], : base.shape[1]]
-    lum = base[: big.shape[0], : big.shape[1], :3] @ np.array([0.299, 0.587, 0.114], np.float32) * 255
+    big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
     if big.any():
-        mean, peak = float(lum[big].mean()), float(np.percentile(lum[big], 95))
+        lum = (
+            base_img[: big.shape[0], : big.shape[1], :3][big].astype(np.float32)
+            * np.float32(1.0 / 255.0)
+            @ np.array([0.299, 0.587, 0.114], np.float32)
+            * 255
+        )
+        mean, peak = float(lum.mean()), float(np.percentile(lum, 95))
         gain = min(1.0, DISPLAY_MEAN_LUMINANCE / max(1.0, mean), DISPLAY_PEAK_LUMINANCE / max(1.0, peak))
         report["luminance"] = [round(mean, 1), round(peak, 1)]
         if gain < 1.0:

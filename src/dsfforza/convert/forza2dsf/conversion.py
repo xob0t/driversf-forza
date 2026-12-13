@@ -641,6 +641,7 @@ def convert(
             "indices": len(builder.indices),
             "hubs_patched": hubs,
         }
+        del builder, part_lods
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with

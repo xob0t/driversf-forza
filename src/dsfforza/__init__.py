@@ -10,8 +10,16 @@ Subpackages:
 Every tool with a CLI runs as `dsff <tool>` (dsfforza.cli) or `python -m dsfforza.<group>.<tool>`.
 """
 
+import os
 import sys
 from pathlib import Path
+
+# Single-threaded BLAS/OpenMP by default: numpy's OpenBLAS reserves ~480 MiB of committed
+# private thread buffers per process on 16-CPU Windows PCs and adds float non-determinism.
+# Processes themselves provide the parallelism (jobpool / port_batch / lint / render).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 # The repo checkout (the package is installed editable from src/): out/, assets/,
 # research/ and tools/ (the game Lua, the plugin, the test harness) live here.
