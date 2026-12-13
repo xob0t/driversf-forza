@@ -372,21 +372,36 @@ def _block_values(a, c: int, fill):
 
 
 def _blur(a, weight, sigma: float):
-    """`a` (H, W, 3) blurred by a Gaussian of `sigma` pixels, each pixel counted by its
+    """`a` (H, W, C) blurred by a Gaussian of `sigma` pixels, each pixel counted by its
     `weight` (H, W): pixels of weight 0 (off the displays) don't bleed in."""
     if sigma <= 0:
         return a
     r = int(math.ceil(3 * sigma))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
-    num, den = a * weight[..., None], weight[..., None].astype(np.float32)
+    h, w, c = a.shape
+    buf = np.empty((h, w, c + 1), np.float32)
+    buf[..., :c] = a * weight[..., None]
+    buf[..., c] = weight
+    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit
+    # while reusing a single scratch buffer instead of allocating 2r+1 full-image copies.
+    m = len(k)
+    scratch = np.empty_like(buf)
     for axis in (0, 1):
         pad = [(0, 0)] * 3
         pad[axis] = (r, r)
-        pn, pd = np.pad(num, pad), np.pad(den, pad)
-        n = a.shape[axis]
-        num = sum(k[t] * (pn[t : t + n] if axis == 0 else pn[:, t : t + n]) for t in range(2 * r + 1))
-        den = sum(k[t] * (pd[t : t + n] if axis == 0 else pd[:, t : t + n]) for t in range(2 * r + 1))
-    return num / np.maximum(den, 1e-6)
+        p = np.pad(buf, pad)
+        n = buf.shape[axis]
+        acc = np.zeros_like(buf)
+        if axis == 0:
+            for t in range(m):
+                np.multiply(p[t : t + n], k[t], out=scratch)
+                acc += scratch
+        else:
+            for t in range(m):
+                np.multiply(p[:, t : t + n], k[t], out=scratch)
+                acc += scratch
+        buf = acc
+    return buf[..., :c] / np.maximum(buf[..., c : c + 1], np.float32(1e-6))
 
 
 def static_detail(base, ev_step, shown, c: int):
@@ -463,27 +478,75 @@ def cell_runs(step, column, drawn) -> list:
     return rows
 
 
+def _union_adjacent_runs(sr_l: list[int], sc_l: list[int], ec_l: list[int]) -> list[int]:
+    """Union-find parents for 8-connected horizontal runs."""
+    import itertools
+
+    n_runs = len(sr_l)
+    parent = list(range(n_runs))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    row_ranges: list[tuple[int, int]] = []
+    idx = 0
+    while idx < n_runs:
+        r0, j = sr_l[idx], idx + 1
+        while j < n_runs and sr_l[j] == r0:
+            j += 1
+        row_ranges.append((idx, j))
+        idx = j
+    for (p0, p1), (c0, c1) in itertools.pairwise(row_ranges):
+        if sr_l[c0] != sr_l[p0] + 1:
+            continue
+        pi, ci = p0, c0
+        while pi < p1 and ci < c1:
+            if sc_l[pi] <= ec_l[ci] and sc_l[ci] <= ec_l[pi]:
+                ra, rb = find(pi), find(ci)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+            if ec_l[pi] < ec_l[ci]:
+                pi += 1
+            else:
+                ci += 1
+    return [find(i) for i in range(n_runs)]
+
+
 def _labels(mask):
     """The 8-connected groups of a boolean mask: (label image, -1 off the mask; their
     bounding boxes (x0, x1, y0, y1) by label)."""
-    labels = np.full(mask.shape, -1, np.int32)
-    boxes = []
-    for y, x in zip(*np.nonzero(mask), strict=True):
-        if labels[y, x] >= 0:
-            continue
-        n = len(boxes)
-        labels[y, x] = n
-        todo, box = [(y, x)], [x, x + 1, y, y + 1]
-        while todo:
-            cy, cx = todo.pop()
-            box = [min(box[0], cx), max(box[1], cx + 1), min(box[2], cy), max(box[3], cy + 1)]
-            for ny in range(max(0, cy - 1), min(mask.shape[0], cy + 2)):
-                for nx in range(max(0, cx - 1), min(mask.shape[1], cx + 2)):
-                    if mask[ny, nx] and labels[ny, nx] < 0:
-                        labels[ny, nx] = n
-                        todo.append((ny, nx))
-        boxes.append(tuple(int(v) for v in box))
-    return labels, boxes
+    h, w = mask.shape
+    labels = np.full((h, w), -1, np.int32)
+    if not mask.any():
+        return labels, []
+    # Find horizontal True runs per row via edge transitions, then union 8-connected runs.
+    padded = np.zeros((h, w + 2), dtype=np.int8)
+    padded[:, 1:-1] = mask
+    diff = np.diff(padded, axis=1)
+    sr, sc = np.nonzero(diff == 1)
+    _, ec = np.nonzero(diff == -1)
+    if len(sr) == 0:
+        return labels, []
+    sr_l, sc_l, ec_l = sr.tolist(), sc.tolist(), ec.tolist()
+    roots = _union_adjacent_runs(sr_l, sc_l, ec_l)
+    root_to_lab: dict[int, int] = {}
+    boxes_mut: list[list[int]] = []
+    for rt, r, x0, x1 in zip(roots, sr_l, sc_l, ec_l, strict=True):
+        lab = root_to_lab.get(rt)
+        if lab is None:
+            lab = len(boxes_mut)
+            root_to_lab[rt] = lab
+            boxes_mut.append([x0, x1, r, r + 1])
+        else:
+            b = boxes_mut[lab]
+            b[0] = min(b[0], x0)
+            b[1] = max(b[1], x1)
+            b[3] = max(b[3], r + 1)
+        labels[r, x0:x1] = lab
+    return labels, [tuple(b) for b in boxes_mut]
 
 
 def _components(mask) -> list:
@@ -1030,39 +1093,64 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     def keep_rpm(i):
         return keep_static(i) and dash.E[i].type != 4
 
-    base1 = np.asarray(ds.render(dash, RT_W, keep=keep_rpm, view=view, ss=1), np.float32) / 255.0
-    hgt, wid = base1.shape[:2]
-    ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
-    ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
-    count = np.zeros((hgt, wid), np.int32)
-    flicker = np.zeros((hgt, wid), bool)
     # Up to the Forza redline, which the bar reaches at DSF's (the engine feeds
     # rpm / p42 x 0.5: the bar shows the rpm as a share of the redline).
     top = min(tach_max, redline)
     steps = [top * (k + 1) / RPM_STEPS for k in range(RPM_STEPS)]
     meters = [k for k in RPM_METERS if dash.bound(k) is not None]
+    frame_drawables = [[d for d in dash.drawables() if keep_rpm(d[-2])]]
     if meters:
-        cur = base1.copy()
-        for k, rpm in enumerate(steps):
+        for rpm in steps:
             _rest_state(dash, tach_max)
             for key in meters:
                 dash.progress(key, rpm / tach_max)
-            img = np.asarray(ds.render(dash, RT_W, keep=keep_rpm, view=view, ss=1), np.float32) / 255.0
-            on = np.abs(img - base1).max(-1) > LIT_DIFFERENCE
+            frame_drawables.append([d for d in dash.drawables() if keep_rpm(d[-2])])
+        _rest_state(dash, tach_max)
+    rendered = ds.render_frames_rgb(dash, frame_drawables, RT_W, view=view)
+    base_u8 = rendered[0]
+    base1 = base_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+    hgt, wid = base1.shape[:2]
+    ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
+    ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
+    count = np.zeros((hgt, wid), np.int32)
+    flicker = np.zeros((hgt, wid), bool)
+    if meters:
+        # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
+        thresh_u8 = int(LIT_DIFFERENCE * 255) + 1
+        cur_u8 = base_u8.copy()
+        prev_raw = base_u8
+        inv255 = np.float32(1.0 / 255.0)
+        for k, raw_img in enumerate(rendered[1:]):
+            if raw_img is prev_raw:
+                continue
+            prev_raw = raw_img
+            diff_b = np.maximum(raw_img, base_u8)
+            diff_b -= np.minimum(raw_img, base_u8)
+            on = diff_b.max(-1) >= thresh_u8
             flicker |= (count > 0) & ~on
-            changed = (np.abs(img - cur).max(-1) > LIT_DIFFERENCE) & on
-            for level in range(CHANGES):
-                sel = changed & (count == level)
-                ev_step[level][sel] = k
-                ev_col[level][sel] = img[sel]
+            diff_c = np.maximum(raw_img, cur_u8)
+            diff_c -= np.minimum(raw_img, cur_u8)
+            changed = (diff_c.max(-1) >= thresh_u8) & on
+            if changed.any():
+                for level in range(CHANGES):
+                    sel = changed & (count == level)
+                    if sel.any():
+                        ev_step[level][sel] = k
+                        ev_col[level][sel] = raw_img[sel].astype(np.float32) * inv255
             # while a pixel settles (fades in) its latest colour refines the change
             settle = ~changed & on & (count > 0)
-            for level in range(CHANGES):
-                sel = settle & (count == level + 1)
-                ev_col[level][sel] = img[sel]
-            count[changed] = np.minimum(count[changed] + 1, CHANGES)
-            cur[changed] = img[changed]
-        _rest_state(dash, tach_max)
+            if settle.any():
+                for level in range(CHANGES):
+                    sel = settle & (count == level + 1)
+                    if sel.any():
+                        ev_col[level][sel] = raw_img[sel].astype(np.float32) * inv255
+            if changed.any():
+                count[changed] = np.minimum(count[changed] + 1, CHANGES)
+                cur_u8[changed] = raw_img[changed]
+    del rendered, frame_drawables
+    if getattr(dash, "quad_cache", None) is not None:
+        dash.quad_cache.layers.clear()
+        dash.quad_cache.size = 0
     ev_step[:, flicker] = -1
     # Only what the displays' triangles show: Forza draws nothing of the scene off them.
     shown = coverage(patches, view, wid, hgt)
