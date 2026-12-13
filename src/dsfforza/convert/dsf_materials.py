@@ -78,8 +78,8 @@ PAINT_TEXEL_UV = (0.8481, 0.7119)  # forza2dsf.PAINT_UV (0.835, 0.703) is inside
 # six FH1/FM4 cars against 146 vanilla vehicles, out/lamps/scripts/fit_lut.py). It keeps
 # the order of the texels, so hot spots, reflector cells and dark edges stay where
 # Forza has them, and a near-black lens only glows where its glow mask is bright.
-# "raw": Forza's alpha as is (analysis builds). The earlier modes ("value", "luma",
-# "gamma") are described in research/lights.md. Module-level so an A/B build can
+# Mode "raw" keeps Forza's alpha as is (analysis builds). The earlier modes ("value",
+# "luma", "gamma") are described in research/lights.md. Module-level so an A/B build can
 # switch it; DSFFORZA_LIGHTS_ALPHA overrides it for port_batch workers.
 LIGHTS_ALPHA_MODES = ("matched", "raw")
 LIGHTS_ALPHA = os.environ.get("DSFFORZA_LIGHTS_ALPHA", "matched")

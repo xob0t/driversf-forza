@@ -1140,11 +1140,6 @@ def iter_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None
         yield img
 
 
-def render_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None) -> list[np.ndarray]:
-    """Render a list of pre-filtered drawable lists at ss=1, returning uint8 RGB arrays."""
-    return list(iter_frames_rgb(dash, frames, width, view))
-
-
 def render(
     dash: Dash, width: int = 1280, keep=None, only=None, alpha: bool = False, ss: int = 2, view=None
 ) -> Image.Image:

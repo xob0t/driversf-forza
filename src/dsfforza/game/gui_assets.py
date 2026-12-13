@@ -1324,7 +1324,7 @@ BLANK_CODE = 32
 CELL = 99
 
 
-def font_package(stream, root) -> tuple[int, chnk.Entry]:
+def font_package(root) -> tuple[int, chnk.Entry]:
     for i, e in enumerate(root.entries):
         if e.tag == "PCKG":
             fntd = child(child(e, "NONR"), "FNTD")
@@ -1351,7 +1351,7 @@ def glyph_images(fonts: Path | None = None) -> tuple[Image, dict]:
     the glyph records (y within its page)."""
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
-        _, pk = font_package(stream, root)
+        _, pk = font_package(root)
         fntd = payload(stream, child(child(pk, "NONR"), "FNTD"))
         textures = {
             payload(stream, child(t, "UIDC"))[:8]: payload(stream, child(t, "DXTC"))
@@ -1457,7 +1457,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     more TEXCs in the DRSP (in MDID, not in FNTD)."""
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
-        index, pk = font_package(stream, root)
+        index, pk = font_package(root)
         pk = copy.deepcopy(pk)
         fntd_e = child(child(pk, "NONR"), "FNTD")
         drsp = child(child(pk, "MDXN"), "DRSP")
@@ -1649,7 +1649,7 @@ def font_texture(fonts: Path, uid: bytes) -> bytes | None:
     vanilla one has no emblem texture; build's and a merged install's have FORZA_LOGO_UID)."""
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
-        _, pk = font_package(stream, root)
+        _, pk = font_package(root)
         for texc in child(child(pk, "MDXN"), "DRSP").children:
             if texc.tag == "TEXC" and payload(stream, child(texc, "UIDC"))[:8] == uid:
                 return payload(stream, child(texc, "DXTC"))

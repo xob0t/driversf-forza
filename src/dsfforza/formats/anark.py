@@ -164,8 +164,6 @@ class Reader:
 
 # ---------------------------------------------------------------- .bsg (scene graph)
 
-BSG_KIND = {1: "Group", 2: "Model", 3: "Camera", 4: "Light", 5: "Text", 8: "Layer"}
-
 
 @dataclass
 class Node:
@@ -313,7 +311,7 @@ def _model(r: Reader):
     return {"mesh": r.u32(), "f": r.f32()}
 
 
-FBF_BODY = {0: lambda r: {}, 1: _text, 2: _camera, 3: _layer, 4: _model, 5: _material, 6: _light, 7: _image}
+FBF_BODY = {0: lambda _r: {}, 1: _text, 2: _camera, 3: _layer, 4: _model, 5: _material, 6: _light, 7: _image}
 
 
 def parse_fbf(data: bytes):

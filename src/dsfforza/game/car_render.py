@@ -51,8 +51,6 @@ GLASS_UIDS = {bytes.fromhex("001283369afd1027"), bytes.fromhex("10122b9953b14e2a
 INTERIOR_GLASS_UIDS = {bytes.fromhex("0012cc8576953429")}  # GLOBAL_Glass_LOD5: interior windows
 TRIM_UIDS = {bytes.fromhex("0012833b12fe1027"), bytes.fromhex("10122b9753b14e2a")}
 CHROME_UIDS = {bytes.fromhex("a012f01306d57a2a"), bytes.fromhex("00128338d7fd1027")}
-SHARED_CHASSIS_TEXTURE = bytes.fromhex("00122b73d1fa1227")  # paint, trim and chrome sample it (lights.md)
-PAINT_BLOCK_UV = (0.848, 0.712)  # the (255, 198, 255) paint block of the shared atlas (paint-re.md)
 
 
 @dataclass(frozen=True)
@@ -1449,9 +1447,7 @@ def _shade_paint(p: Paint, view: _View, light, nn, a, mask, occlusion, refl, cos
     return out, f
 
 
-def _shade_glass(
-    mat: Material, view: _View, light, n, uv, ray, lighting: Lighting = DAY
-) -> tuple[np.ndarray, np.ndarray]:
+def _shade_glass(mat: Material, light, n, uv, ray, lighting: Lighting = DAY) -> tuple[np.ndarray, np.ndarray]:
     """(reflected light added on top, fraction of the light behind let through). In the game's
     light (lighting.exposure set) DSF glass is drawn as the game draws GLOBAL_Glass: opaque by
     its texel's blue read as sRGB (the windows' 191: 52%), raised by the glint, with no tint,
@@ -1473,7 +1469,7 @@ def _shade_glass(
     return add, through
 
 
-def _shade_lens(mat: Material, view: _View, light, n, uv, ray, occlusion, lighting: Lighting, lamp, lamp_rgb):
+def _shade_lens(mat: Material, light, n, uv, ray, occlusion, lighting: Lighting, lamp, lamp_rgb):
     """See-through lamp glass (Material.lens): (light added on top, light behind let
     through (N, 3)). The texel's opaque share is lit like a surface and tints what is
     behind; an emissive lens glows by its texel alpha."""
@@ -1602,10 +1598,10 @@ def shade(
                 occ = np.clip(ao[sel] / (0.25 + 0.55 * (1 + n[sel, 1]) / 2), 0.15, 1.0)
                 lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
                 add[sel], through[sel] = _shade_lens(
-                    mat, view, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb
+                    mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb
                 )
             else:
-                add[sel], through[sel] = _shade_glass(mat, view, light, n[sel], uv[sel], ray[sel], lighting)
+                add[sel], through[sel] = _shade_glass(mat, light, n[sel], uv[sel], ray[sel], lighting)
         # Premultiplied: what is behind (or nothing) dimmed by the glass, plus its reflection.
         a = alpha[on]
         new_a = 1 - (1 - a) * through.mean(axis=1)
