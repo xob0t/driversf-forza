@@ -95,8 +95,11 @@ def _idle_job() -> None:
     if _JOB:
         return
     job = _win32.create_job_object(JOB_OBJECT_LIMIT_PRIORITY_CLASS, priority_class=IDLE)
-    if job and _win32.assign_to_job(job, handle):
-        _JOB.append(job)
+    if job:
+        if _win32.assign_to_job(job, handle):
+            _JOB.append(job)
+        else:
+            _win32.close_handle(job)
 
 
 def creation_flags(default: int) -> int:

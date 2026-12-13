@@ -194,7 +194,7 @@ triangle gives its region and lamp function on both sides and, on ours, its DSF 
 
 The built triangles get their Forza origin by geometry (`render_match.match`), which works
 on any build, including those made before this tool: the converter writes every body
-vertex at `round(Placement.point(p) x 4096)` (`forza2dsf.encode_vertex`), so each built
+vertex at `round(Placement.point(p) x 4096)` (`forza2dsf.encode_vertices_batch`), so each built
 triangle lies on the Forza triangle it came from, exactly for the copied ones and inside
 it for the pieces the converter cuts (cutout's badges, damage's split panels). Per built
 triangle the match is the reference triangle with the smallest largest corner distance

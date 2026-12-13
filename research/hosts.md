@@ -245,11 +245,13 @@ other three are right too: the Forza Challenger SRT8 2009 goes to 173 (the
 pair list had 172, the 1970 R/T), the Scirocco R to the civilian 274 instead of the rally 275, and the
 RUF RT12 S can't use 243 (no steering hinge) and gets 240 (CTR3).
 
-## The whole roster (`research/host-picks.tsv`)
+## The whole roster (`out/host-picks.tsv`)
 
-`uv run dsff host_select roster --tsv research/host-picks.tsv` picks a
+`uv run dsff host_select roster --tsv out/host-picks.tsv` picks a
 host for all 573 cars of `forza-roster.tsv` (FH1 first, as `port_car` does;
-the carbin door rule where the car is in `out/cache`), with the runner-up,
+the carbin door rule where the car is in `out/cache`; the historical Oct 29
+snapshot previously tracked as `research/host-picks.tsv` was removed in favor
+of regenerating on demand), with the runner-up,
 the margin and flags: body similarity under 0.5, a door mismatch, score
 under 45, cylinders more than 2 apart, wheelbase more than 0.6 m apart, or
 a runner-up within 1 point whose body fits better. 87 vanilla cars are used.

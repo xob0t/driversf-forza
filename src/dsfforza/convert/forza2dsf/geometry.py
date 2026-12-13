@@ -111,7 +111,7 @@ def add_geometry(
     vertices), for fewer render objects when the sections share a MODL part.
     shared: role -> material UID map instead of SHARED (the interior entry
     uses its host's own paint and glass). skin: section name -> vertex
-    semantic 9 bytes (encode_vertex), e.g. the steering wheel's hierarchy node.
+    semantic 9 bytes (`encode_vertices_batch`), e.g. the steering wheel's hierarchy node.
     glass_links: {"front": s9, "rear": s9} (host_glass_links): windscreen and
     rear-window triangles are bound to the host's glass-panel records like
     vanilla glass, instead of the chassis. glass_rect: GLASS_RECT (default) maps

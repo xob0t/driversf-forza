@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert._geom import ray_hit as _ray_hit
+from dsfforza.convert._geom import ray_hit
 from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _norm, _scale, _sub
 from dsfforza.formats import carbin
 
@@ -55,6 +55,11 @@ CUBE_FACES = [  # (axis, sign): view direction of each cube-map face
     (2, 1),
     (2, -1),
 ]
+
+
+def _ray_hit(origin, direction, tri) -> float | None:
+    return ray_hit(origin, direction, tri, dot=_dot)
+
 
 # Rays from the eye (Forza space, front -z) that must reach the windscreen.
 # A 3 x 3 fan, 0 to 11 deg up and 17 deg either side: single rays catch the

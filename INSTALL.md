@@ -264,7 +264,8 @@ The installer copies your save folder first (step 3). Then:
 - **Traffic:**
   - By default, new cars join the game's "interesting vehicle" lists for each part
     of the city (with more than 24 added cars, each car is placed in only some
-    districts), while ambient traffic stays vanilla.
+    districts, and past 408 eligible cars at default settings some cars are left
+    out of interesting traffic), while ambient traffic stays vanilla.
   - Full ambient traffic is opt-in through the car manager (`cars.cmd`); at the
     default `[archive] vehicle_slots=35`, chapters have little streaming room
     for extra models ([above](#the-car-manager-cars-and-traffic)).

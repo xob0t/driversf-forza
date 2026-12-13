@@ -1082,14 +1082,17 @@ def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, l
         if not done and not timed_out:
             continue
         del running[media]
-        slots.pop(media).release()
-        if timed_out:
-            pw.kill()
-            code = None
-        elif pw.alive() and pending and not pw.should_recycle():
-            idle.append(pw)
-        else:
-            pw.close()
+        slot = slots.pop(media)
+        try:
+            if timed_out:
+                pw.kill()
+                code = None
+            elif pw.alive() and pending and not pw.should_recycle():
+                idle.append(pw)
+            else:
+                pw.close()
+        finally:
+            slot.release()
         job = jobs_by_media[media]
         report = finished_report(work, job, code, started)
         retry = retry_job(job, report, work)

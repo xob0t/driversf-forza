@@ -225,7 +225,7 @@ the real table at game start, so:
 - **Cop and ambulance checks** (confirmed-static). Felony branches on
   `GameVehicleResource.getEmergencyType` and on literal `model_id`
   comparisons. Its Lua indexes no table by `model_id`, so an unknown ID can't
-  raise a nil error. No Forza host in `host-picks.tsv` is an emergency class
+  raise a nil error. No Forza host selected by `dsff host_select roster` is an emergency class
   (VSCT 0x00-0x03), so our cars stay civilians to Felony.
 - **Lua heap** (hypothesis). Felony keeps about 0.3 MB of user scripts
   resident, plus its mission packages while they run. With the plugin's

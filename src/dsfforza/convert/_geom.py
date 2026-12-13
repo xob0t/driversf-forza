@@ -26,6 +26,11 @@ def vec_dot(a, b) -> float:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
+def vec_dot_sum(a, b) -> float:
+    """Compensated-summation dot product matching Python 3.12+ sum()."""
+    return sum(x * y for x, y in zip(a, b))
+
+
 def vec_cross(a, b) -> tuple[float, float, float]:
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
@@ -39,29 +44,29 @@ def vec_unit(a) -> tuple[float, float, float] | None:
     return (a[0] / length, a[1] / length, a[2] / length) if length > 1e-12 else None
 
 
-def vec_norm(a) -> tuple[float, float, float]:
-    length = math.sqrt(vec_dot(a, a)) or 1.0
+def vec_norm_sum(a) -> tuple[float, float, float]:
+    length = math.sqrt(vec_dot_sum(a, a)) or 1.0
     return vec_scale(a, 1 / length)
 
 
-def ray_hit(origin, direction, tri) -> float | None:
+def ray_hit(origin, direction, tri, *, dot=vec_dot) -> float | None:
     """Distance along a unit ray to a triangle (Moller-Trumbore), or None."""
     p0, p1, p2 = tri
     e1, e2 = vec_sub(p1, p0), vec_sub(p2, p0)
     h = vec_cross(direction, e2)
-    a = vec_dot(e1, h)
+    a = dot(e1, h)
     if abs(a) < 1e-12:
         return None
     f = 1 / a
     sv = vec_sub(origin, p0)
-    u = f * vec_dot(sv, h)
+    u = f * dot(sv, h)
     if u < 0 or u > 1:
         return None
     q = vec_cross(sv, e1)
-    v = f * vec_dot(direction, q)
+    v = f * dot(direction, q)
     if v < 0 or u + v > 1:
         return None
-    t = f * vec_dot(e2, q)
+    t = f * dot(e2, q)
     return t if t > 0 else None
 
 

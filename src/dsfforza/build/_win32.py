@@ -82,7 +82,16 @@ def _kernel32():
         ctypes.POINTER(wintypes.DWORD),
     )
     k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
     return k32
+
+
+def close_handle(handle) -> None:
+    """Close a Windows handle, ignoring failures."""
+    if os.name == "nt" and handle:
+        with contextlib.suppress(AttributeError, OSError):
+            _kernel32().CloseHandle(handle)
 
 
 def memory_status(name: str) -> int | None:
@@ -144,7 +153,10 @@ def create_job_object(limit_flags: int, *, priority_class: int | None = None, ex
         ok = k32.SetInformationJobObject(
             job, JOB_OBJECT_BASIC_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
         )
-    return job if ok else None
+    if not ok:
+        k32.CloseHandle(job)
+        return None
+    return job
 
 
 def assign_to_job(job, proc_handle) -> bool:

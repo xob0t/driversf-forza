@@ -17,10 +17,10 @@ from dsfforza.convert._geom import (
     vec_cross as _cross,
 )
 from dsfforza.convert._geom import (
-    vec_dot as _dot,
+    vec_dot_sum as _dot,
 )
 from dsfforza.convert._geom import (
-    vec_norm as _norm,
+    vec_norm_sum as _norm,
 )
 from dsfforza.convert._geom import (
     vec_scale as _scale,
