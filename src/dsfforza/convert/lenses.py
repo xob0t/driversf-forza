@@ -307,29 +307,64 @@ def _intersect(origins, dirs, tris):
         lo, hi = corners.min(0), corners.max(0)
     odd = ~(np.isfinite(lo).all(1) & np.isfinite(hi).all(1))
     ends = origins + dirs * RAY_DEPTH
+    # Pre-filter triangles against the union of all rays in this call before per-group checks.
+    all_pts = np.concatenate((origins, ends))
+    all_fin = all_pts[np.isfinite(all_pts).all(1)]
+    if len(all_fin):
+        u_lo, u_hi = all_fin.min(0) - GROUP_MARGIN, all_fin.max(0) + GROUP_MARGIN
+        cand = np.flatnonzero(
+            odd
+            | (
+                (hi[:, 0] >= u_lo[0])
+                & (hi[:, 1] >= u_lo[1])
+                & (hi[:, 2] >= u_lo[2])
+                & (lo[:, 0] <= u_hi[0])
+                & (lo[:, 1] <= u_hi[1])
+                & (lo[:, 2] <= u_hi[2])
+            )
+        )
+    else:
+        cand = np.flatnonzero(odd)
+    if not len(cand):
+        return t, u, v
+    c_v0, c_e1, c_e2 = v0[cand], e1[cand], e2[cand]
+    c_lo, c_hi, c_odd = lo[cand], hi[cand], odd[cand]
     for g0 in range(0, n, RAY_GROUP):
-        rows = np.arange(g0, min(n, g0 + RAY_GROUP))
-        seg = np.concatenate([origins[rows], ends[rows]])
+        g1 = min(n, g0 + RAY_GROUP)
+        o_g, d_g = origins[g0:g1], dirs[g0:g1]
+        seg = np.concatenate((o_g, ends[g0:g1]))
         seg = seg[np.isfinite(seg).all(1)]  # a non-finite ray hits nothing; it widens no box
         if len(seg):
             g_lo, g_hi = seg.min(0) - GROUP_MARGIN, seg.max(0) + GROUP_MARGIN
-            cols = np.nonzero(odd | (np.all(hi >= g_lo, 1) & np.all(lo <= g_hi, 1)))[0]
+            sub_cols = np.flatnonzero(
+                c_odd
+                | (
+                    (c_hi[:, 0] >= g_lo[0])
+                    & (c_hi[:, 1] >= g_lo[1])
+                    & (c_hi[:, 2] >= g_lo[2])
+                    & (c_lo[:, 0] <= g_hi[0])
+                    & (c_lo[:, 1] <= g_hi[1])
+                    & (c_lo[:, 2] <= g_hi[2])
+                )
+            )
         else:
-            cols = np.nonzero(odd)[0]
-        if not len(cols):
+            sub_cols = np.flatnonzero(c_odd)
+        if not len(sub_cols):
             continue
-        i, j, ts, us, vs = _hits(origins[rows], dirs[rows], v0[cols], e1[cols], e2[cols])
-        i, j = rows[i], cols[j]
-        t[i, j], u[i, j], v[i, j] = ts, us, vs
+        i, j, ts, us, vs = _hits(o_g, d_g, c_v0[sub_cols], c_e1[sub_cols], c_e2[sub_cols])
+        if len(i):
+            gi = g0 + i
+            gj = cand[sub_cols[j]]
+            t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
     return t, u, v
 
 
 def _hits(origins, dirs, v0, e1, e2):
     """Möller-Trumbore of rays against triangles (_intersect): the (ray, triangle) of every hit
     and its distance and barycentrics; v and t only where u can hit."""
-    dx, dy, dz = (dirs[:, c : c + 1] for c in range(3))
-    ax, ay, az = (e1[None, :, c] for c in range(3))
-    bx, by, bz = (e2[None, :, c] for c in range(3))
+    dx, dy, dz = dirs[:, 0:1], dirs[:, 1:2], dirs[:, 2:3]
+    ax, ay, az = e1[None, :, 0], e1[None, :, 1], e1[None, :, 2]
+    bx, by, bz = e2[None, :, 0], e2[None, :, 1], e2[None, :, 2]
 
     def diff(a, b, c, d):  # a * b - c * d, in place (the same products and difference)
         out = a * b
@@ -346,13 +381,20 @@ def _hits(origins, dirs, v0, e1, e2):
     det = dot(ax, px, ay, py, az, pz)
     ok = np.abs(det) > 1e-12
     inv = 1.0 / np.where(ok, det, 1.0)
-    sx, sy, sz = (origins[:, c : c + 1] - v0[None, :, c] for c in range(3))
+    sx = origins[:, 0:1] - v0[None, :, 0]
+    sy = origins[:, 1:2] - v0[None, :, 1]
+    sz = origins[:, 2:3] - v0[None, :, 2]
     u = dot(sx, px, sy, py, sz, pz)
     u *= inv
     # v >= 0 and u + v <= 1 need 0 <= u <= 1 (rounding too).
     i, j = np.nonzero(ok & (u >= 0) & (u <= 1))
+    if not len(i):
+        empty = np.empty(0, dtype=np.intp)
+        empty_f = np.empty(0, dtype=np.float64)
+        return empty, empty, empty_f, empty_f, empty_f
     sx, sy, sz = sx[i, j], sy[i, j], sz[i, j]
-    ax, ay, az, bx, by, bz = (a[0, j] for a in (ax, ay, az, bx, by, bz))
+    ax, ay, az = e1[j, 0], e1[j, 1], e1[j, 2]
+    bx, by, bz = e2[j, 0], e2[j, 1], e2[j, 2]
     qx, qy, qz = diff(sy, az, sz, ay), diff(sz, ax, sx, az), diff(sx, ay, sy, ax)  # s x e1
     inv = inv[i, j]
     vs = dot(dirs[i, 0], qx, dirs[i, 1], qy, dirs[i, 2], qz)
@@ -371,8 +413,9 @@ class _Surfaces:
 
     def __init__(self, sections, lod: int, atlases: fm.AtlasCache, lens_ids: set, settings: dict):
         self.atlases = atlases
-        pts, uvs, kinds, colours, fams, rules, lamps = [], [], [], [], [], [], []
+        pts_arrs, uv_arrs, kinds, colours, fams, rules, lamps = [], [], [], [], [], [], []
         self.lens_subs = []  # (section, sub, SubMaterial)
+        pools: dict[int, tuple[object, np.ndarray]] = {}
         for section in sections:
             for sub in section.subsections:
                 if sub.lod != lod:
@@ -393,17 +436,23 @@ class _Surfaces:
                     fm.sample_colours([m], atlases)
                     if m.colour is not None:
                         colour = (*m.colour[:3], 0)
-                for t in tris:
-                    pts.append([pool[i].position for i in t])
-                    uvs.append(_tri_uv(m, pool, t) if textured else [(0.0, 0.0)] * 3)
+                pid = id(pool)
+                if pid not in pools:
+                    pools[pid] = (pool, np.array([v.position for v in pool], dtype=np.float64).reshape(-1, 3))
+                t_idx = np.array(tris, dtype=np.int64).reshape(-1, 3)
+                pts_arrs.append(pools[pid][1][t_idx])
+                if textured:
+                    uv_arrs.append(np.array([_tri_uv(m, pool, t) for t in tris], dtype=np.float64).reshape(-1, 3, 2))
+                else:
+                    uv_arrs.append(np.zeros((len(tris), 3, 2), dtype=np.float64))
                 # The same for every triangle of the subsection.
                 kinds += [2 if lens else (1 if textured else 0)] * len(tris)
                 fams += [m.family if textured else None] * len(tris)
                 lamps += [not lens and (m.family == fm.LIGHTS or m.role == fm.CHROME)] * len(tris)
                 colours += [colour] * len(tris)
                 rules += [opacity_rule(m.technique, settings)] * len(tris)
-        self.pts = np.array(pts, float).reshape(-1, 3, 3)
-        self.uvs = np.array(uvs, float).reshape(-1, 3, 2)
+        self.pts = np.concatenate(pts_arrs) if pts_arrs else np.zeros((0, 3, 3), float)
+        self.uvs = np.concatenate(uv_arrs) if uv_arrs else np.zeros((0, 3, 2), float)
         self.kind = np.array(kinds, int)  # 0 flat, 1 textured, 2 lens (textured on Lights)
         self.lamp = np.array(lamps, bool)  # Lights surfaces (atlas or tiling) and chrome: a bulb or reflector
         self.family = fams

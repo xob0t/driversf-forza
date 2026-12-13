@@ -15,11 +15,16 @@ from dsfforza.convert.forza2dsf.materials import (
     material_for,
 )
 from dsfforza.convert.forza2dsf.vertices import (
+    DEFAULT_AO,
+    FORZA_AO_FULL,
     GLASS_RECT,
     INTERIOR_GLASS_RECT,
     RIGID,
+    SKY_FLOOR,
+    SKY_RANGE,
     Placement,
-    encode_vertex,
+    _pool_has_ao,
+    encode_vertices_batch,
     glass_link,
     vertex_sky,
 )
@@ -140,61 +145,108 @@ def add_geometry(
     # rebuilt in the vanilla interior layout (glass.InteriorGlass: smear surface,
     # and the host window's crack lines for states 1-2 and rim shards for state 3),
     # each window on its own s9 so the panel's crack state shows from the cockpit.
+    import math
+
     interior_glass = not wheel and glass_rect == INTERIOR_GLASS_RECT
     added = []
+    paint_mats = {PAINT, shared.get("paint")}
+    trim_mats = {TRIM, shared.get("trim")}
+    chrome_mats = {CHROME, shared.get("chrome")}
+    paint_uv_val = textures.paint_uv if textured else PAINT_UV
+    sub_uv_getter = getattr(textures, "sub_uv_fn", None) if textured else None
+    p_point = place.point
+    p_normal = place.normal
+    sqrt = math.sqrt
     for groups in batches:
         for material, items in groups.items():
             stride = builder.layout[material][0]
-            verts_out, remap, tris = [], {}, []
+            v_pos: list = []
+            v_uv0: list = []
+            v_uv1: list = []
+            v_nrm: list = []
+            v_s9: list[bytes] = []
+            v_sky: list[float] = []
+            remap: dict = {}
+            tris_flat: list[int] = []
             window = None
-            if interior_glass and material in glass_materials:
+            is_glass = material in glass_materials
+            is_paint = material in paint_mats
+            is_trim = material in trim_mats
+            is_chrome = material in chrome_mats
+            if interior_glass and is_glass:
                 from dsfforza.convert import glass
 
                 window = glass.InteriorGlass(host=host_glass)
 
             def flush():  # called within this iteration only
-                if tris:  # noqa: B023
-                    added.append(builder.add(material, list(verts_out), list(tris)))  # noqa: B023
-                verts_out.clear(), remap.clear(), tris.clear()  # noqa: B023
+                if tris_flat:  # noqa: B023
+                    raw = encode_vertices_batch(stride, v_pos, v_uv0, v_uv1, v_nrm, v_s9, v_sky)  # noqa: B023
+                    added.append(builder.add_flat(material, raw, tris_flat))  # noqa: B023
+                v_pos.clear()  # noqa: B023
+                v_uv0.clear()  # noqa: B023
+                v_uv1.clear()  # noqa: B023
+                v_nrm.clear()  # noqa: B023
+                v_s9.clear()  # noqa: B023
+                v_sky.clear()  # noqa: B023
+                remap.clear()  # noqa: B023
+                tris_flat.clear()  # noqa: B023
 
+            do_glass_links = bool(glass_links and is_glass and not wheel)
+            do_slots = bool(slots is not None and is_glass)
             for section, sub in items:
                 pool = section.vertices_for(sub)
+                pool_id = id(pool)
+                has_ao = _pool_has_ao(pool)
                 x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
                 role = wheel_role(sub.material) if wheel else None
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
                 # key, so metal of two greys on one vertex pool keeps both.
-                grey_uv = chrome_uv(sub.material) if material == CHROME or material == shared.get("chrome") else None
+                grey_uv = chrome_uv(sub.material) if is_chrome else None
+                base_s9 = skin.get(section.name, RIGID)
+                disc = wheel and is_blur_disc(sub)  # wheel_blur_section: fades in, or always drawn
+                if disc:
+                    base_s9 = WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN
+                is_plate = sub.material == PLATE_TECHNIQUE
+                shown = getattr(sub, "exposed_uv", None) if exposed and not wheel else None
+                use_tex = textured and not (wheel and is_rotor(sub))
+                if use_tex:
+                    uv_fn = (
+                        sub_uv_getter(section, sub)
+                        if sub_uv_getter is not None
+                        else (lambda k_, raw_, _s=section, _u=sub: textures.triangle_uvs(_s, _u, k_, raw_))
+                    )
+                else:
+                    uv_fn = None
+                do_tyre = tyre_map is not None and role == "tyre"
+                do_lamps = lamps is not None and not wheel
+                sub_key = (pool_id, x_off, x_scale, y_off, y_scale, role, shown, grey_uv)
                 for k, tri in enumerate(sub.triangles()):
                     if keep is not None and not keep(section, sub, k, tri):
                         continue  # damage.DamagePlan: another panel's triangle
-                    if merge and len(verts_out) > 0xFFFF - 3:
+                    if merge and len(v_pos) > 0xFFFF - 3:
                         flush()
-                    uvs, tag = (
-                        textures.triangle_uvs(section, sub, k, [pool[i].uv0 for i in tri])
-                        if textured and not (wheel and is_rotor(sub))
-                        else (None, None)
-                    )
-                    if tag == "drop":
-                        continue  # alpha-tested away in Forza (dsf_materials.DROP)
-                    s9 = skin.get(section.name, RIGID)
-                    disc = wheel and is_blur_disc(sub)  # wheel_blur_section: fades in, or always drawn
-                    if disc:
-                        s9 = WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN
-                    if glass_links and material in glass_materials and not wheel:
+                    if uv_fn is not None:
+                        uvs, tag = uv_fn(k, [pool[i].uv0 for i in tri])
+                        if tag == "drop":
+                            continue  # alpha-tested away in Forza (dsf_materials.DROP)
+                    else:
+                        uvs, tag = None, None
+                    s9 = base_s9
+                    if do_glass_links:
                         s9 = glass_link(
                             glass_links,
                             section.name,
-                            [place.point(pool[i].position) for i in tri],
-                            [place.normal(pool[i].normal) for i in tri],
+                            [p_point(pool[i].position) for i in tri],
+                            [p_normal(pool[i].normal) for i in tri],
                             s9,
                         )
-                    if lamps is not None and not wheel:
+                    if do_lamps:
                         s9 = lamps.s9(sub, k, s9)  # lights.LampPlan: light id + 1 in byte 2
                     if window is not None:
-                        normals = [place.normal(pool[i].normal) for i in tri]
+                        normals = [p_normal(pool[i].normal) for i in tri]
                         window.add(
                             section.name,
-                            [place.point(pool[i].position) for i in tri],
+                            [p_point(pool[i].position) for i in tri],
                             normals,
                             [vertex_sky(pool[i], pool, n) for i, n in zip(tri, normals)],
                             s9,
@@ -202,93 +254,80 @@ def add_geometry(
                         )
                         continue
                     pane = None  # glass: the window (slot group) this triangle belongs to
-                    if slots is not None and material in glass_materials:
-                        pane = slots.classify(section.name, [place.point(pool[i].position) for i in tri], sub.material)[
-                            1
-                        ]
-                    # damage.split_exposed subsections: sentinel UV0 for DamagePlan (exposed=True)
-                    shown = getattr(sub, "exposed_uv", None) if exposed and not wheel else None
+                    if do_slots:
+                        pane = slots.classify(section.name, [p_point(pool[i].position) for i in tri], sub.material)[1]
                     tyre_uv = None  # tyre: tread strip / sidewall ring UVs for this triangle (TyreMap)
-                    if tyre_map is not None and role == "tyre":
+                    if do_tyre:
                         tyre_uv = [
                             (round(u, 5), round(w, 5))
                             for u, w in tyre_map.uvs([wheel_point(pool[i].position, wheel_fit) for i in tri])
                         ]
-                    out = []
                     for n, i in enumerate(tri):
-                        key = (
-                            id(pool),
-                            i,
-                            x_off,
-                            x_scale,
-                            y_off,
-                            y_scale,
-                            tag,
-                            s9,
-                            role,
-                            pane,
-                            tyre_uv[n] if tyre_uv else None,
-                            shown,
-                            grey_uv,
-                        )
-                        if key not in remap:
+                        key = (sub_key, i, tag, s9, pane, tyre_uv[n] if tyre_uv else None)
+                        idx = remap.get(key)
+                        if idx is None:
                             v = pool[i]
-                            pos = wheel_point(v.position, wheel_fit) if wheel else place.point(v.position)
+                            pos = wheel_point(v.position, wheel_fit) if wheel else p_point(v.position)
                             uv0 = uvs[n] if uvs else (v.uv0[0] * x_scale + x_off, v.uv0[1] * y_scale + y_off)
                             uv1 = v.uv1
                             if disc and tag is None:
                                 uv0 = v.uv1  # the shared SpokeDisc texture, mapped like vanilla discs
                             elif wheel and tag is None:
                                 uv0 = tyre_uv[n] if tyre_uv else WHEEL_UV[role]
-                            elif sub.material == PLATE_TECHNIQUE:
+                            elif is_plate:
                                 uv0 = v.uv0  # the plate in the shared paint atlas (src/dsfforza/convert/plates.py)
-                            elif material == PAINT or material == shared.get("paint"):
+                            elif is_paint:
                                 # The paint shader overlays the chassis texture: a plain texel.
-                                uv0 = textures.paint_uv if textured else PAINT_UV
-                            elif material in glass_materials and pane is not None:
+                                uv0 = paint_uv_val
+                            elif is_glass and pane is not None:
                                 uv0 = slots.uv(pane, pos)  # the window's own slot (src/dsfforza/convert/glass.py)
-                            elif material == TRIM or material == shared.get("trim"):
-                                # Shared trim samples DSF's global chassis texture (engine bay,
-                                # undercarriage, grilles, plate...); Forza's swatch/tiling UVs
-                                # land anywhere in it (the Veyron's carbon, x246 tiling, drew
-                                # noise over its whole upper body). Vanilla flat trims use its
-                                # dark block.
+                            elif is_trim:
                                 uv0 = TRIM_UV
-                            elif material == CHROME or material == shared.get("chrome"):
-                                # Shared chrome: a grey texel of the same texture; the
-                                # reflection does the rest. UV1 as for paint (the
-                                # damage decal; damage.DamagePlan takes the host's).
+                            elif is_chrome:
                                 uv0 = grey_uv
                             elif tag is not None:
                                 uv1 = uv0  # atlas-textured; the Lights material's UV1 feeds its decal map
                             if shown:
                                 uv0 = shown
-                            remap[key] = len(verts_out)
-                            normal = wheel_normal(v.normal, wheel_fit) if wheel else place.normal(v.normal)
-                            sky = skies.get((id(pool), i)) if skies is not None else None
+                            idx = len(v_pos)
+                            remap[key] = idx
+                            normal = wheel_normal(v.normal, wheel_fit) if wheel else p_normal(v.normal)
+                            sky = skies.get((pool_id, i)) if skies is not None else None
                             if disc:
                                 sky = WHEEL_BLUR_SKY
                             if sky is None:
-                                sky = vertex_sky(v, pool, normal)
-                            verts_out.append(encode_vertex(stride, pos, uv0, uv1, normal, s9, sky))
-                        out.append(remap[key])
-                    tris.append(tuple(out))
+                                ao = min(1.0, v.extra[0] / FORZA_AO_FULL) if has_ao else DEFAULT_AO
+                                nx, ny, nz = normal
+                                length = sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                                sky = ao * (SKY_FLOOR + SKY_RANGE * ((1 + ny / length) / 2))
+                            v_pos.append(pos)
+                            v_uv0.append(uv0)
+                            v_uv1.append(uv1)
+                            v_nrm.append(normal)
+                            v_s9.append(s9)
+                            v_sky.append(sky)
+                        tris_flat.append(idx)
             if window is not None:
                 for corners, _region in window.triangles():
-                    if merge and len(verts_out) > 0xFFFF - 3:
+                    if merge and len(v_pos) > 0xFFFF - 3:
                         flush()
-                    out = []
                     for pos, uv0, normal, sky, s9 in corners:
-                        key = ("glass", tuple(round(c, 5) for c in pos), uv0, s9)
-                        if key not in remap:
-                            remap[key] = len(verts_out)
-                            verts_out.append(encode_vertex(stride, pos, uv0, uv0, normal, s9, sky))
-                        out.append(remap[key])
-                    tris.append(tuple(out))
+                        key = ("glass", (round(pos[0], 5), round(pos[1], 5), round(pos[2], 5)), uv0, s9)
+                        idx = remap.get(key)
+                        if idx is None:
+                            idx = len(v_pos)
+                            remap[key] = idx
+                            v_pos.append(pos)
+                            v_uv0.append(uv0)
+                            v_uv1.append(uv0)
+                            v_nrm.append(normal)
+                            v_s9.append(s9)
+                            v_sky.append(sky)
+                        tris_flat.append(idx)
                 report = getattr(builder, "interior_glass", {})
                 report.update(window.report)
                 builder.interior_glass = report
-            if len(verts_out) > 0xFFFF:
-                raise ValueError(f"{items[0][0].name}: {len(verts_out)} vertices in one submodel")
+            if len(v_pos) > 0xFFFF:
+                raise ValueError(f"{items[0][0].name}: {len(v_pos)} vertices in one submodel")
             flush()
     return added

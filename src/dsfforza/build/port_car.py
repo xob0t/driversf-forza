@@ -869,6 +869,9 @@ def build_car(
     attempts = []
     use_cockpit = not args.no_cockpit
     use_rotors = not getattr(args, "no_brake_rotors", False)
+    retry_cache: dict = {}
+    interior_ok = exterior_ok = False
+    blur_materials = dsf_materials.shared_macos(stream, entries, dsf_materials.SPOKE_DISC_MATERIALS)
     while True:
         probe = len(attempts) < probes  # the full entry alone (see above)
         lods = clamp_lods(full_ladder[fi], available)
@@ -892,6 +895,9 @@ def build_car(
             cockpit=use_cockpit,
             chase_cabin=not args.no_chase_cabin and use_cockpit,
             exterior_check=lambda vehc: check_entry(vehc, 2, nonr_limit, mdxn_max)[1],
+            full_check=(
+                (lambda vehc: check_entry(vehc, 0, nonr_limit, mdxn_max)[1]) if interior_ok and exterior_ok else None
+            ),
             gamedbs=[gamedb] if gamedb else [],
             glass_links=args.glass_links,
             same_vehicle_host=same_vehicle,
@@ -901,26 +907,34 @@ def build_car(
             cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1]) if use_cockpit else None,
             wheel_blur=not getattr(args, "no_wheel_blur", False),
             brake_rotors=use_rotors,
-            blur_materials=dsf_materials.shared_macos(stream, entries, dsf_materials.SPOKE_DISC_MATERIALS),
+            blur_materials=blur_materials,
             full_only=probe,
+            retry_cache=retry_cache,
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
 
             opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
         report = forza2dsf.convert(stream, clones[0], clones[2], car, dims, opts, log=log, interior=clones[1])
-        if not args.no_handling:
+        early_over = bool(report.pop("full_already_over", False))
+        if not args.no_handling and not early_over:
             report["handling"] = apply_handling(
                 stream, clones[0], spool_id, car.name, gamedb, log, host=host, mode=args.handling
             )
-        if not getattr(args, "no_settle", False):  # on the final VO3D
+        if not getattr(args, "no_settle", False) and not early_over:  # on the final VO3D
             report["placement"]["settle"] = forza2dsf.settle_wheels(stream, clones[0], log)
         forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})
-        if forza_sound is not None:
+        if forza_sound is not None and not early_over:
             forza_report = fit_forza_sound(stream, clones[0], forza_sound, nonr_limit, mdxn_max, log)
         checks = {
-            kind: check_entry(clones[kind], kind, nonr_limit, mdxn_max) for kind in ((0,) if probe else (0, 1, 2))
+            kind: check_entry(clones[kind], kind, nonr_limit, mdxn_max)
+            for kind in ((0,) if (probe or early_over) else (0, 1, 2))
         }
+        if not probe and not early_over:
+            if not checks[1][1]:
+                interior_ok = True
+            if not checks[2][1]:
+                exterior_ok = True
         if probe and not checks[0][1]:  # the full entry fits: convert this attempt whole
             log(f"{car.name}: the full entry fits at LODs {lods} (size check); converting the car")
             probes = len(attempts)

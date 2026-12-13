@@ -28,6 +28,11 @@ def spherical(n: tuple[float, float, float]) -> tuple[int, int]:
 RIGID = bytes((0, 0, 0, 1))  # vertex semantic 9: follow the chassis
 
 
+_PACK32 = struct.Struct("<4h4e4sBBBB4e").pack
+_PACK28 = struct.Struct("<4h2e4sBBBB4e").pack
+_PACK20 = struct.Struct("<4h2e4sBBBB").pack
+
+
 def encode_vertex(stride: int, pos, uv0, uv1, normal, s9: bytes = RIGID, sky: float = 0.0) -> bytes:
     """One vertex in the host's layouts. s9 (VDCL semantic 9, 4 x u8) binds the
     vertex to a hierarchy node: (record +0x34 slot, record +0x2A model, light, 1);
@@ -37,17 +42,91 @@ def encode_vertex(stride: int, pos, uv0, uv1, normal, s9: bytes = RIGID, sky: fl
     sky (0..1) goes into the fourth position component (x 4096): a baked
     ambient/sky-light term (vertex_sky). 0 renders the vertex nearly black
     except for specular (research/vehicle-model.md)."""
-    q = [max(-32768, min(32767, round(c * POSITION_SCALE))) for c in pos]
+    px, py, pz = pos
+    q0 = max(-32768, min(32767, round(px * POSITION_SCALE)))
+    q1 = max(-32768, min(32767, round(py * POSITION_SCALE)))
+    q2 = max(-32768, min(32767, round(pz * POSITION_SCALE)))
+    qw = max(0, min(4096, round(sky * 4096)))
     p0, p1 = spherical(normal)
-    head = struct.pack("<4h", q[0], q[1], q[2], max(0, min(4096, round(sky * 4096))))
-    s5 = bytes((p0, p1, 128, 128))
     if stride == 32:
-        return head + struct.pack("<4e", uv0[0], uv0[1], uv1[0], uv1[1]) + s9 + s5 + struct.pack("<4e", *pos, 1.0)
+        return _PACK32(q0, q1, q2, qw, uv0[0], uv0[1], uv1[0], uv1[1], s9, p0, p1, 128, 128, px, py, pz, 1.0)
     if stride == 28:
-        return head + struct.pack("<2e", uv0[0], uv0[1]) + s9 + s5 + struct.pack("<4e", *pos, 1.0)
+        return _PACK28(q0, q1, q2, qw, uv0[0], uv0[1], s9, p0, p1, 128, 128, px, py, pz, 1.0)
     if stride == 20:
-        return head + struct.pack("<2e", uv0[0], uv0[1]) + s9 + s5
+        return _PACK20(q0, q1, q2, qw, uv0[0], uv0[1], s9, p0, p1, 128, 128)
     raise ValueError(stride)
+
+
+_BATCH_DTYPE: dict[int, object] = {}
+
+
+def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[bytes], sky) -> bytes:
+    """Vectorized encode_vertex for many vertices at once, producing identical bytes."""
+    n = len(pos)
+    if n == 0:
+        return b""
+    import numpy as np
+
+    dt = _BATCH_DTYPE.get(stride)
+    if dt is None:
+        if stride == 32:
+            dt = np.dtype(
+                [("pos", "<4i2"), ("uv", "<4f2"), ("s9", "V4"), ("s5", "4u1"), ("s12", "<4f2")],
+                align=False,
+            )
+        elif stride == 28:
+            dt = np.dtype(
+                [("pos", "<4i2"), ("uv", "<2f2"), ("s9", "V4"), ("s5", "4u1"), ("s12", "<4f2")],
+                align=False,
+            )
+        elif stride == 20:
+            dt = np.dtype(
+                [("pos", "<4i2"), ("uv", "<2f2"), ("s9", "V4"), ("s5", "4u1")],
+                align=False,
+            )
+        else:
+            raise ValueError(stride)
+        _BATCH_DTYPE[stride] = dt
+
+    p = np.asarray(pos, dtype=np.float64).reshape(n, 3)
+    nrm = np.asarray(normal, dtype=np.float64).reshape(n, 3)
+    sk = np.asarray(sky, dtype=np.float64).reshape(n)
+
+    out = np.empty(n, dtype=dt)
+    q = np.clip(np.rint(p * POSITION_SCALE), -32768.0, 32767.0).astype(np.int16)
+    out["pos"][:, :3] = q
+    out["pos"][:, 3] = np.clip(np.rint(sk * 4096.0), 0.0, 4096.0).astype(np.int16)
+
+    nx, ny, nz = nrm[:, 0], nrm[:, 1], nrm[:, 2]
+    length = np.sqrt(nx * nx + ny * ny + nz * nz)
+    length = np.where(length == 0.0, 1.0, length)
+    nx = nx / length
+    ny = ny / length
+    nz = nz / length
+    polar = np.arccos(np.clip(ny, -1.0, 1.0))
+    azimuth = np.arctan2(nx, nz)
+    out["s5"][:, 0] = np.clip(np.rint(128.0 + polar / math.pi * 127.0), 0.0, 255.0).astype(np.uint8)
+    out["s5"][:, 1] = np.rint(128.0 + azimuth / math.pi * 128.0).astype(np.int64) & 0xFF
+    out["s5"][:, 2] = 128
+    out["s5"][:, 3] = 128
+
+    s9_raw = b"".join(s9_list)
+    out["s9"] = np.frombuffer(s9_raw, dtype="V4", count=n)
+
+    u0 = np.asarray(uv0, dtype=np.float64).reshape(n, 2)
+    if stride == 32:
+        u1 = np.asarray(uv1, dtype=np.float64).reshape(n, 2)
+        out["uv"][:, :2] = u0.astype("<f2")
+        out["uv"][:, 2:] = u1.astype("<f2")
+        out["s12"][:, :3] = p.astype("<f2")
+        out["s12"][:, 3] = np.float16(1.0)
+    elif stride == 28:
+        out["uv"] = u0.astype("<f2")
+        out["s12"][:, :3] = p.astype("<f2")
+        out["s12"][:, 3] = np.float16(1.0)
+    else:
+        out["uv"] = u0.astype("<f2")
+    return out.tobytes()
 
 
 # --- baked lighting and glass UVs -------------------------------------------------
@@ -89,8 +168,9 @@ def _pool_has_ao(pool) -> bool:
 def vertex_sky(vertex, pool, normal_dsf) -> float:
     """s0.w for a converted vertex: Forza AO x (SKY_FLOOR + SKY_RANGE x (1 + ny) / 2)."""
     ao = min(1.0, vertex.extra[0] / FORZA_AO_FULL) if _pool_has_ao(pool) else DEFAULT_AO
-    length = math.sqrt(sum(c * c for c in normal_dsf)) or 1.0
-    up = (1 + normal_dsf[1] / length) / 2
+    nx, ny, nz = normal_dsf
+    length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    up = (1 + ny / length) / 2
     return ao * (SKY_FLOOR + SKY_RANGE * up)
 
 

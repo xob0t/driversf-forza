@@ -146,15 +146,18 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
     next waits for it, and a RAM hold or an earlier waiter keeps the budget as it was."""
     with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp)
-        kw = {"folder": folder, "total": 4, "procs": dict, "queue": False, "free": lambda: 4 * GB}
-        # 4 GB available, 3 spare: 1 GB for a 3.2 GB worker. Nothing busy: granted, and said so.
+        free_low = lambda: int(3.5 * GB)  # noqa: E731
+        kw = {"folder": folder, "total": 4, "procs": dict, "queue": False, "free": free_low}
+        # 3.5 GB available, 3 spare: 0.5 GB for a WORKER_RAM worker. Nothing busy: granted, and said so.
         why: dict = {}
         first = jobpool.try_acquire("car1", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw)
         assert first is not None and why["reason"] == "over" and why["need"] == jobpool_worker_ram()
         assert "one job at a time" in jobpool.wait_text(why)
         # A slot busy: the next one waits, for the RAM.
         assert jobpool.try_acquire("car2", ram=jobpool_worker_ram(), vm_holds=[], why=why, **kw) is None
-        assert why["reason"] == "ram" and jobpool.wait_text(why).startswith("waiting for RAM: needs 3.2 GB")
+        assert why["reason"] == "ram" and jobpool.wait_text(why).startswith(
+            f"waiting for RAM: needs {jobpool_worker_ram() / GB:.1f} GB"
+        )
         first.release()
         # A held test VM: no exception, the job waits for its series to end.
         hold = [{"vmx": "a", "vm_pid": 99}]
@@ -163,7 +166,7 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
         held = _hold(folder, cpus=0, vmx="C:/VMs/a/a.vmx")  # the same, read from holds\ (the default)
         assert (
             jobpool.try_acquire(
-                "car2", ram=jobpool_worker_ram(), procs=dict, folder=folder, total=4, queue=False, free=lambda: 4 * GB
+                "car2", ram=jobpool_worker_ram(), procs=dict, folder=folder, total=4, queue=False, free=free_low
             )
             is None
         )
@@ -186,7 +189,7 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
         assert again is not None and why["reason"] == "over"
         again.release()
         # A job that fits isn't "over".
-        small = jobpool.try_acquire("small", ram=GB // 2, vm_holds=[], why=why, **kw)
+        small = jobpool.try_acquire("small", ram=GB // 4, vm_holds=[], why=why, **kw)
         assert small is not None and not why
         small.release()
 

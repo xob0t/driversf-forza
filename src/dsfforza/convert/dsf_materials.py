@@ -2107,6 +2107,65 @@ class Texturing:
     def paint_uv(self) -> tuple[float, float]:
         return self.solid_uv(("paint",))
 
+    def sub_uv_fn(self, section, sub):
+        """Fast per-subsection triangle_uvs callable (hoists submaterial/material/region setup)."""
+        sub_id = id(sub)
+        dropped = self.dropped
+        m = self.submaterial(section, sub)
+        is_atlas = is_atlas_kind(self.material(section, sub))
+        is_tile = isinstance(m, TileWrapped)
+        m_uv = m.uv
+        if not is_atlas:
+            if not dropped:
+                if is_tile:
+                    return lambda _k, raw: (m.triangle(raw), None)
+                return lambda _k, raw: ([m_uv(r) for r in raw], None)
+
+            def _non_atlas(k, raw):
+                if (sub_id, k) in dropped:
+                    return None, DROP
+                return (m.triangle(raw) if is_tile else [m_uv(r) for r in raw]), None
+
+            return _non_atlas
+        if m.kind == "swatch":
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            suv = self.solid_uv(key)
+            if not dropped:
+                return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
+
+            def _swatch(k, raw, _suv=suv, _key=key):
+                if (sub_id, k) in dropped:
+                    return None, DROP
+                return [_suv] * len(raw), _key
+
+            return _swatch
+        family = m.family
+        regions = self.regions[family]
+        owners = self.owners
+        src_size = self.src_sizes[family]
+        dst_size = self.size
+        scales = [self._scale_of(r) for r in regions]
+        tags = [(family, i) for i in range(len(regions))]
+
+        def _atlas_fn(k, raw):
+            if dropped and (sub_id, k) in dropped:
+                return None, DROP
+            n = owners[(sub_id, k)]
+            r = regions[n]
+            sc = scales[n]
+            rmap = r.map
+            if is_tile:
+                uvs = m.triangle(raw)
+                mapped = [rmap(min(1.0, max(0.0, u)), min(1.0, max(0.0, v)), src_size, sc, dst_size) for u, v in uvs]
+                return mapped, (family, n, m.tile(raw))
+            mapped = []
+            for r0 in raw:
+                u, v = m_uv(r0)
+                mapped.append(rmap(min(1.0, max(0.0, u)), min(1.0, max(0.0, v)), src_size, sc, dst_size))
+            return mapped, tags[n]
+
+        return _atlas_fn
+
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs) -> tuple[list, object]:
         """Atlas UVs for one triangle of a textured subsection (forza UVs
         transformed for anything else), plus a tag for vertex sharing; the
@@ -2505,14 +2564,22 @@ class Texturing:
             cols.append((x0, max(x0 + 1, min(sw, int(math.floor(fx0 + 1 / s))))))
         (y0, y1), (x0, x1) = np.array(rows).T, np.array(cols).T
         # The summed-area table of the source texels under this region only:
-        # the same integer box sums as a table of the whole atlas.
+        # the same integer box sums as a table of the whole atlas. Computed in-place in
+        # int32 whenever the worst-case sum fits (<= 2^31 - 1, e.g. up to 2048x4096) so a
+        # 2048x2048 _LOD0 atlas uses 64 MiB instead of three simultaneous 128 MiB int64 arrays.
         top, left = int(y0.min()), int(x0.min())
-        table = np.zeros((int(y1.max()) - top + 1, int(x1.max()) - left + 1, 4), dtype=np.int64)
-        table[1:, 1:] = texels_in[top : int(y1.max()), left : int(x1.max())].cumsum(0).cumsum(1)
+        bot, right = int(y1.max()), int(x1.max())
+        rh, rw = bot - top, right - left
+        dtype = np.int32 if rh * rw * 255 <= 0x7FFF_FFFF else np.int64
+        table = np.zeros((rh + 1, rw + 1, 4), dtype=dtype)
+        inner = table[1:, 1:]
+        inner[:] = texels_in[top:bot, left:right]
+        np.cumsum(inner, axis=0, out=inner)
+        np.cumsum(inner, axis=1, out=inner)
         y0, y1, x0, x1 = y0[:, None] - top, y1[:, None] - top, x0[None, :] - left, x1[None, :] - left
         acc = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]  # (h, w, 4)
         n = ((y1 - y0) * (x1 - x0))[:, :, None]
-        mean = acc // n
+        mean = (acc // n).astype(np.int64, copy=False)
         packed = mean[:, :, 0] << 24 | mean[:, :, 1] << 16 | mean[:, :, 2] << 8 | mean[:, :, 3]
         keys, index = np.unique(packed.reshape(-1), return_inverse=True)
         texels = []
@@ -2865,6 +2932,9 @@ class Binding:
         if is_atlas_kind(kind):
             return self.installed.materials[kind]
         return shared.get(kind)
+
+    def sub_uv_fn(self, section, sub):
+        return self.texturing.sub_uv_fn(section, sub)
 
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)

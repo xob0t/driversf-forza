@@ -57,7 +57,7 @@ class CarbinError(ValueError):
     pass
 
 
-@dataclass
+@dataclass(slots=True)
 class Vertex:
     position: tuple[float, float, float]
     uv0: tuple[float, float]
@@ -172,21 +172,29 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
 
     if len(raw) < count * size:
         raise struct.error(f"unpack_from requires a buffer of at least {count * size} bytes")
-    rows = np.frombuffer(raw, np.uint8, count * size).reshape(count, size)
-    shorts = rows[:, :24].copy().view(">i2").astype(np.float64)  # x y z s, (uv as int16), quaternion
-    words = rows[:, 8:16].copy().view(">u2").astype(np.float64)  # uv0, uv1
-    scale = shorts[:, 3] / 32767.0
-    spos = [shorts[:, a] / 32767.0 * scale for a in range(3)]
-    uv = words / 65535
-    qx, qy, qz, qw = (shorts[:, 8 + k] / 32767.0 for k in range(4))
+    dt = np.dtype(
+        [("xyzs", ">4i2"), ("uv", ">4u2"), ("q", ">4i2"), ("extra", f"V{size - 24}")],
+        align=False,
+    )
+    rec = np.frombuffer(raw, dt, count=count)
+    xyzs = rec["xyzs"].astype(np.float64)
+    scale = xyzs[:, 3] / 32767.0
+    spos = [xyzs[:, a] / 32767.0 * scale for a in range(3)]
+    uv = rec["uv"].astype(np.float64) / 65535
+    q = rec["q"].astype(np.float64) / 32767.0
+    qx, qy, qz, qw = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
     flip = qw < 0
-    qx, qy, qz, qw = (np.where(flip, -q, q) for q in (qx, qy, qz, qw))
+    if flip.any():
+        qx = np.where(flip, -qx, qx)
+        qy = np.where(flip, -qy, qy)
+        qz = np.where(flip, -qz, qz)
+        qw = np.where(flip, -qw, qw)
     n0 = 1 - 2 * (qy * qy + qz * qz)
     n1 = 2 * (qx * qy + qw * qz)
     n2 = 2 * (qx * qz - qw * qy)
     length = np.sqrt(_neumaier3(n0 * n0, n1 * n1, n2 * n2))
     length = np.where(length == 0.0, 1.0, length)  # math.sqrt(...) or 1.0
-    normals = np.stack([n0 / length, n1 / length, n2 / length], axis=1).tolist()
+    normals = zip((n0 / length).tolist(), (n1 / length).tolist(), (n2 / length).tolist())
     world = []
     for a in range(3):
         values = spos[a]
@@ -195,13 +203,13 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
         span = hi - lo
         t = (values - lo) / span if abs(span) > 1e-12 else np.zeros(count)
         tmin, tmax = section.target_min[a], section.target_max[a]
-        world.append(tmin + t * (tmax - tmin) + section.offset[a])
-    positions = np.stack(world, axis=1).tolist()
-    uvs = uv.tolist()
-    return [
-        Vertex(tuple(p), (u[0], u[1]), (u[2], u[3]), tuple(n), raw[i * size + 24 : (i + 1) * size])
-        for i, (p, u, n) in enumerate(zip(positions, uvs, normals))
-    ]
+        world.append((tmin + t * (tmax - tmin) + section.offset[a]).tolist())
+    positions = zip(world[0], world[1], world[2])
+    uv0s = zip(uv[:, 0].tolist(), uv[:, 1].tolist())
+    uv1s = zip(uv[:, 2].tolist(), uv[:, 3].tolist())
+    extra_len = size - 24
+    extras = (raw[off : off + extra_len] for off in range(24, count * size, size))
+    return list(map(Vertex, positions, uv0s, uv1s, normals, extras))
 
 
 def _neumaier3(a, b, c):

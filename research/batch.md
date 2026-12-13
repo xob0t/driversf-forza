@@ -455,7 +455,7 @@ second and keeps the highest; the sums over the tree count the interpreter a ven
 
 | kind | inputs | processes | peak private | peak working set | constant |
 |---|---|---|---|---|---|
-| conversion worker | 12 cars `--no-store`: the 7 slowest and largest of the last full build (KOE_CCXR_09, AST_V12Zagato_12, CHR_JeepGCSRT8_09, HYU_GenesisCoupeRMR_10, VIP_Viper_13, MER_S65AMG_12, LAM_LP7004_12) and 5 median ones | 12 | 3264 (VIP_Viper_13); AST 3165, LAM 2033, HYU 1737; the other 8 930 to 1359 | 2982 | `WORKER_RAM` 3300 |
+| conversion worker | 12 cars `--no-store`: the 7 slowest and largest (KOE_CCXR_09, AST_V12Zagato_12, CHR_JeepGCSRT8_09, HYU_GenesisCoupeRMR_10, VIP_Viper_13, MER_S65AMG_12, LAM_LP7004_12) and 5 median ones; plus persistent workers over all 7 heaviest (2026-12-13, after streaming huge `dash_scene` quads, cropping `digital_dash` glyph layers, streaming `xds.decode_rgba`, grouping `trim_art` views, in-place `int32` atlas SATs, and clearing per-car caches) | 12 + 2 | 860 single-car max (AST 860, KOE 833, VIP 668); 859 persistent worker over KOE/AST/VIP/LAM (765 over CHR/HYU/MER; 376 to 404 MiB between cars; was 3264 on VIP_Viper_13) | 847 persistent | `WORKER_RAM` 900 |
 | `upvh lint-many` | 45 cars of the 721-car roster, `--plan` (the cars merged in memory, as a roster build lints) | 1 | 3036 | 2563 | `LINT_RAM` 3100 |
 | garage-picture render | the 573-car archive of a full build, 77 pictures in 420 s | 2 | 1650, 1627 | 1206 | `RENDER_RAM` 1700 |
 | `render_compare diff`, a process per car | 80 changed cars of #608 (two full-roster builds: the first 20, then 60 in the check below) | 80 | 1460 to 2805; 2382 or more for 5 of the 60 | 2053 | `DIFF_RAM` 2900 |

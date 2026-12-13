@@ -369,13 +369,15 @@ def _surface_points(tris, spacing: float):
     k1 = np.clip(np.ceil(base / spacing), 1, 400).astype(np.int64)
     k2 = np.clip(np.ceil(height / spacing), 1, 400).astype(np.int64)
     counts = (k1 + 1) * (k2 + 1)
-    tri = np.repeat(rows, counts)
-    local = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
-    s = (local % (k1 + 1)[tri]) / k1[tri]
-    t = (local // (k1 + 1)[tri]) / k2[tri]
-    s, t = s[:, None], t[:, None]
     # (1 - t) * (a + s * (b - a)) + t * c, in place (each product and sum as written:
     # x * y and x + y are the same either way round)
+    k1p1 = k1 + 1
+    tri = np.repeat(rows, counts)
+    local = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
+    k1p1_t = k1p1[tri]
+    q, rem = np.divmod(local, k1p1_t)
+    s = (rem / k1[tri])[:, None]
+    t = (q / k2[tri])[:, None]
     at = a[tri]
     out = b[tri]
     out -= at
@@ -386,6 +388,42 @@ def _surface_points(tris, spacing: float):
     ct *= t
     out += ct
     return out
+
+
+def _unique_view_axes(ordered_views):
+    """Deduplicate (d, right, up) view vectors -> (unique vectors, [(di, ri, ui), ...])."""
+    axis_vecs = []
+    axis_idx: dict[bytes, int] = {}
+
+    def _axis_id(v):
+        key = v.tobytes()
+        idx = axis_idx.get(key)
+        if idx is None:
+            idx = len(axis_vecs)
+            axis_idx[key] = idx
+            axis_vecs.append(v)
+        return idx
+
+    view_axes = [(_axis_id(d), _axis_id(right), _axis_id(up)) for d, right, up in ordered_views]
+    return axis_vecs, view_axes
+
+
+def _fill_depth_holes(buffer, h: int, w: int) -> None:
+    """Replace infinite depth pixels with the minimum of their 8 neighbours (separable 3x3)."""
+    import numpy as np
+
+    holes = np.isinf(buffer)
+    if not holes.any():
+        return
+    hmin = buffer.copy()
+    if w > 1:
+        np.minimum(hmin[:, 1:], buffer[:, :-1], out=hmin[:, 1:])
+        np.minimum(hmin[:, :-1], buffer[:, 1:], out=hmin[:, :-1])
+    near = hmin.copy()
+    if h > 1:
+        np.minimum(near[1:, :], hmin[:-1, :], out=near[1:, :])
+        np.minimum(near[:-1, :], hmin[1:, :], out=near[:-1, :])
+    buffer[holes] = near[holes]
 
 
 def seen_from_outside(occluders, candidates):
@@ -414,46 +452,48 @@ def seen_from_outside(occluders, candidates):
         views.append((d, right, np.cross(d, right)))
     first = {}  # right's bytes -> its first view's place
     order = sorted(range(len(views)), key=lambda k: (first.setdefault(views[k][1].tobytes(), k), k))
-    columns = None  # (right's bytes, x0, w, each point's pixel column) of the last view
-    for d, right, up in (views[k] for k in order):
-        if columns is not None and columns[0] == right.tobytes():
-            _, x0, w, ix = columns
-        else:
-            sx = surface @ right
-            x0 = sx.min()
-            w = int((sx.max() - x0) / VIEW_PIXEL) + 1
-            sx -= x0  # the pixel of each point, ((sx - x0) / VIEW_PIXEL) as int, in place
-            sx /= VIEW_PIXEL
-            ix = sx.astype(int)
-            columns = (right.tobytes(), x0, w, ix)
-        sy, depth = surface @ up, surface @ d
-        np.negative(depth, out=depth)  # smaller depth: nearer the camera
-        y0 = sy.min()
-        h = int((sy.max() - y0) / VIEW_PIXEL) + 1
-        sy -= y0
-        sy /= VIEW_PIXEL
-        flat = sy.astype(int)
-        flat *= w
-        flat += ix
-        buffer = np.full(w * h, np.inf)
-        np.minimum.at(buffer, flat, depth)
-        buffer = buffer.reshape(h, w)
-        # Pixels the points missed take the nearest of their neighbours (no see-through gaps).
-        holes = np.isinf(buffer)
-        if holes.any():
-            padded = np.pad(buffer, 1, constant_values=np.inf)
-            near = padded[:h, :w].copy()
-            for dy, dx in ((dy, dx) for dy in range(3) for dx in range(3) if dy or dx):
-                np.minimum(near, padded[dy : dy + h, dx : dx + w], out=near)
-            buffer[holes] = near[holes]
-        todo = ~seen
-        p = probes[todo].reshape(-1, 3)
-        px = np.clip(((p @ right - x0) / VIEW_PIXEL).astype(int), 0, w - 1)
-        py = np.clip(((p @ up - y0) / VIEW_PIXEL).astype(int), 0, h - 1)
-        visible = -(p @ d) <= buffer[py, px] + VIEW_SLACK
-        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
+    import itertools
+
+    ordered_views = [views[k] for k in order]
+    # Project one right-group at a time (typically 2 views sharing `right`) so peak projection
+    # memory stays ~55 MiB instead of ~400+ MiB for all ~34 axes at once.
+    surface_t = np.ascontiguousarray(surface.T)  # (3, N)
+    inv_px = 1.0 / VIEW_PIXEL
+    for _, grp_iter in itertools.groupby(ordered_views, key=lambda v: v[1].tobytes()):
         if seen.all():
             break
+        group = list(grp_iter)
+        axis_vecs, view_axes = _unique_view_axes(group)
+        proj_t = np.ascontiguousarray(np.vstack(axis_vecs)) @ surface_t
+        cached_x = None
+        for (d, right, up), (di, ri, ui) in zip(group, view_axes, strict=True):
+            todo = ~seen
+            if not todo.any():
+                break
+            if cached_x is None:
+                sx = proj_t[ri]
+                x0 = float(sx.min())
+                w = int((float(sx.max()) - x0) * inv_px) + 1
+                ix = ((sx - x0) * inv_px).astype(np.int32)
+                cached_x = (x0, w, ix)
+            else:
+                x0, w, ix = cached_x
+            sy = proj_t[ui]
+            y0 = float(sy.min())
+            h = int((float(sy.max()) - y0) * inv_px) + 1
+            iy = ((sy - y0) * inv_px).astype(np.int32)
+            depth = -proj_t[di]  # smaller depth: nearer the camera
+            flat = iy * np.int32(w)
+            flat += ix
+            buffer = np.full(w * h, np.inf)
+            np.minimum.at(buffer, flat, depth)
+            buffer = buffer.reshape(h, w)
+            _fill_depth_holes(buffer, h, w)
+            p = probes[todo].reshape(-1, 3)
+            px = np.clip(((p @ right - x0) * inv_px).astype(np.int64), 0, w - 1)
+            py = np.clip(((p @ up - y0) * inv_px).astype(np.int64), 0, h - 1)
+            visible = -(p @ d) <= buffer[py, px] + VIEW_SLACK
+            seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
 
 
