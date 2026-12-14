@@ -140,15 +140,18 @@ class SubSection:
             and cached[1] == self.index_type
             and cached[2] == len(self.indices)
         ):
-            return list(cached[3])
-        tris = self._decode_triangles()
-        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), None)
+            if cached[3] is not None:
+                return list(cached[3])
+            tris = [(r[0], r[1], r[2]) for r in cached[4].tolist()]
+            self._triangles = (cached[0], cached[1], cached[2], tuple(tris), cached[4])
+            return tris
+        arr = self._decode_triangles_array()
+        tris = [(r[0], r[1], r[2]) for r in arr.tolist()]
+        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), arr)
         return tris
 
     def tri_array(self):
         """(T, 3) int32 numpy array of triangle vertex indices, cached alongside triangles()."""
-        import numpy as np
-
         cached = self._triangles
         if (
             cached is not None
@@ -156,38 +159,43 @@ class SubSection:
             and cached[1] == self.index_type
             and cached[2] == len(self.indices)
         ):
-            arr = cached[4]
-            if arr is None:
-                arr = np.array(cached[3], dtype=np.int32).reshape(-1, 3)
-                self._triangles = (cached[0], cached[1], cached[2], cached[3], arr)
-            return arr
-        tris = self._decode_triangles()
-        arr = np.array(tris, dtype=np.int32).reshape(-1, 3)
-        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), arr)
+            return cached[4]
+        arr = self._decode_triangles_array()
+        self._triangles = (self.indices, self.index_type, len(self.indices), None, arr)
         return arr
 
-    def _decode_triangles(self) -> list[tuple[int, int, int]]:
+    def _decode_triangles_array(self):
+        import numpy as np
+
         idx = self.indices
         if self.index_type == 4:
-            return [(idx[i], idx[i + 1], idx[i + 2]) for i in range(0, len(idx) - 2, 3)]
+            n = (len(idx) // 3) * 3
+            return np.asarray(idx[:n], dtype=np.int32).reshape(-1, 3)
         if self.index_type == 6:
-            # Strip restarts: 0xFFFF in 16-bit buffers; 0xFFFFFF (Xenos 24-bit index
-            # limit, used by lod0/cockpit carbins) or 0xFFFFFFFF in 32-bit ones.
-            restarts = {0xFFFFFF, 0xFFFFFFFF}
-            if all(i <= 0xFFFF for i in idx if i not in restarts):
-                restarts.add(0xFFFF)
-            tris, run = [], []
-            for i in idx + [0xFFFFFFFF]:
-                if i in restarts:
-                    for k in range(len(run) - 2):
-                        a, b, c = run[k], run[k + 1], run[k + 2]
-                        if a in (b, c) or b == c:
-                            continue
-                        tris.append((a, b, c) if k % 2 == 0 else (b, a, c))
-                    run = []
-                else:
-                    run.append(i)
-            return tris
+            m = len(idx)
+            if m < 3:
+                return np.empty((0, 3), dtype=np.int32)
+            arr = np.asarray(idx, dtype=np.int64)
+            is_rst = (arr == 0xFFFFFF) | (arr == 0xFFFFFFFF)
+            non_rst = arr[~is_rst]
+            if not len(non_rst) or int(non_rst.max()) <= 0xFFFF:
+                is_rst |= arr == 0xFFFF
+            valid = ~(is_rst[:-2] | is_rst[1:-1] | is_rst[2:])
+            a, b, c = arr[:-2], arr[1:-1], arr[2:]
+            valid &= (a != b) & (a != c) & (b != c)
+            pos = np.flatnonzero(valid)
+            if not len(pos):
+                return np.empty((0, 3), dtype=np.int32)
+            last_rst = np.maximum.accumulate(np.where(is_rst, np.arange(m, dtype=np.int64), -1))
+            odd = ((pos - (last_rst[pos] + 1)) & 1) != 0
+            va = a[pos].astype(np.int32)
+            vb = b[pos].astype(np.int32)
+            vc = c[pos].astype(np.int32)
+            out = np.empty((len(pos), 3), dtype=np.int32)
+            out[:, 0] = np.where(odd, vb, va)
+            out[:, 1] = np.where(odd, va, vb)
+            out[:, 2] = vc
+            return out
         raise CarbinError(f"unknown index type {self.index_type}")
 
 

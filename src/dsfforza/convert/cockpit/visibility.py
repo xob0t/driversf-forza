@@ -413,29 +413,24 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 qx_xc, rx_xc, px_xc = (qx[p] - xc)[None], (rx[p] - xc)[None], (px[p] - xc)[None]
                 ry_yc, qy_yc, py_yc = (ry[p] - yc)[:, None], (qy[p] - yc)[:, None], (py[p] - yc)[:, None]
                 a = area[p]
-                e0 = qx_xc * ry_yc
-                e0 -= qy_yc * rx_xc
-                e1 = rx_xc * py_yc
-                e1 -= ry_yc * px_xc
-                pos_a = a > 0
-                ok01 = (pos_a & (e0 >= 0) & (e1 >= 0)) | (~pos_a & (e0 <= 0) & (e1 <= 0))
-                f0 = np.flatnonzero(ok01)
-                if not len(f0):
-                    continue
-                rc0, t0 = np.divmod(f0, m_tiles)
-                a0 = a[t0]
-                w0 = e0.ravel()[f0] / a0
-                w1 = e1.ravel()[f0] / a0
+                w0 = qx_xc * ry_yc
+                w0 -= qy_yc * rx_xc
+                w0 /= a
+                w1 = rx_xc * py_yc
+                w1 -= ry_yc * px_xc
+                w1 /= a
                 w2 = np.subtract(1.0, w0)
                 w2 -= w1
-                in2 = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-                if not in2.any():
+                inside = w0 >= 0
+                inside &= w1 >= 0
+                inside &= w2 >= 0
+                f = np.flatnonzero(inside)
+                if not len(f):
                     continue
-                rc = rc0[in2]
-                t = t0[in2]
+                rc, t = np.divmod(f, m_tiles)
                 n = p[t]
                 covered[n] = True
-                w = w0[in2] * pw[n] + w1[in2] * qw[n] + w2[in2] * rw[n]
+                w = w0.ravel()[f] * pw[n] + w1.ravel()[f] * qw[n] + w2.ravel()[f] * rw[n]
                 keep = w > 0
                 if keep.any():
                     rc, t, n = rc[keep], t[keep], n[keep]

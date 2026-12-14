@@ -342,18 +342,6 @@ def _intersect_sparse(origins, dirs, tris, bounds=None):
     c_lo, c_hi, c_odd = lo[cand], hi[cand], odd[cand]
     c_lo0, c_lo1, c_lo2 = c_lo[:, 0], c_lo[:, 1], c_lo[:, 2]
     c_hi0, c_hi1, c_hi2 = c_hi[:, 0], c_hi[:, 1], c_hi[:, 2]
-    c_norm = np.cross(c_e1, c_e2)
-    c_dplane = (c_v0 * c_norm).sum(axis=1)
-    # Spatially order rays when there are multiple groups so each group has a tight 3D bbox.
-    ray_order = None
-    if n > RAY_GROUP:
-        fin_o = np.isfinite(origins).all(1)
-        if fin_o.all():
-            q = np.floor(origins * 25.0).astype(np.int64)
-            ray_order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
-            origins = origins[ray_order]
-            dirs = dirs[ray_order]
-            ends = ends[ray_order]
     hi_i, hi_j, hi_t, hi_u, hi_v = [], [], [], [], []
     for g0 in range(0, n, RAY_GROUP):
         g1 = min(n, g0 + RAY_GROUP)
@@ -377,19 +365,9 @@ def _intersect_sparse(origins, dirs, tris, bounds=None):
             sub_cols = np.flatnonzero(c_odd)
         if not len(sub_cols):
             continue
-        i, j, ts, us, vs = _hits_plane_culled(
-            o_g,
-            d_g,
-            c_v0[sub_cols],
-            c_e1[sub_cols],
-            c_e2[sub_cols],
-            c_norm[sub_cols],
-            c_dplane[sub_cols],
-            c_lo[sub_cols],
-            c_hi[sub_cols],
-        )
+        i, j, ts, us, vs = _hits(o_g, d_g, c_v0[sub_cols], c_e1[sub_cols], c_e2[sub_cols])
         if len(i):
-            hi_i.append(ray_order[g0 + i] if ray_order is not None else g0 + i)
+            hi_i.append(g0 + i)
             hi_j.append(cand[sub_cols[j]])
             hi_t.append(ts)
             hi_u.append(us)
@@ -412,60 +390,6 @@ def _intersect(origins, dirs, tris, bounds=None):
     if len(gi):
         t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
     return t, u, v
-
-
-def _hits_plane_culled(origins, dirs, v0, e1, e2, norm, d_plane, lo, hi):
-    """Exact Moller-Trumbore pre-filtered by BLAS ray-plane intersection + triangle AABB."""
-    if len(v0) < 16:
-        return _hits(origins, dirs, v0, e1, e2)
-    det_p = -(dirs @ norm.T)
-    t_num = (origins @ norm.T) - d_plane[None, :]
-    ok = np.abs(det_p) > 1e-13
-    t_est = np.where(ok, t_num / np.where(ok, det_p, 1.0), -1.0)
-    ci, cj = np.nonzero((t_est > -1e-6) & (t_est <= RAY_DEPTH + 1e-6))
-    if not len(ci):
-        empty_i = np.empty(0, dtype=np.intp)
-        empty_f = np.empty(0, dtype=np.float64)
-        return empty_i, empty_i, empty_f, empty_f, empty_f
-    te = t_est[ci, cj]
-    eps = 1e-5
-    px_h = origins[ci, 0] + dirs[ci, 0] * te
-    in_bb = (px_h >= lo[cj, 0] - eps) & (px_h <= hi[cj, 0] + eps)
-    if not in_bb.any():
-        empty_i = np.empty(0, dtype=np.intp)
-        empty_f = np.empty(0, dtype=np.float64)
-        return empty_i, empty_i, empty_f, empty_f, empty_f
-    ci, cj, te = ci[in_bb], cj[in_bb], te[in_bb]
-    py_h = origins[ci, 1] + dirs[ci, 1] * te
-    pz_h = origins[ci, 2] + dirs[ci, 2] * te
-    in_bb2 = (
-        (py_h >= lo[cj, 1] - eps) & (py_h <= hi[cj, 1] + eps) & (pz_h >= lo[cj, 2] - eps) & (pz_h <= hi[cj, 2] + eps)
-    )
-    i, j = ci[in_bb2], cj[in_bb2]
-    if not len(i):
-        empty_i = np.empty(0, dtype=np.intp)
-        empty_f = np.empty(0, dtype=np.float64)
-        return empty_i, empty_i, empty_f, empty_f, empty_f
-    dx, dy, dz = dirs[i, 0], dirs[i, 1], dirs[i, 2]
-    ax, ay, az = e1[j, 0], e1[j, 1], e1[j, 2]
-    bx, by, bz = e2[j, 0], e2[j, 1], e2[j, 2]
-    px = dy * bz - dz * by
-    py = dz * bx - dx * bz
-    pz = dx * by - dy * bx
-    det = ax * px + ay * py + az * pz
-    ok2 = np.abs(det) > 1e-12
-    inv = 1.0 / np.where(ok2, det, 1.0)
-    sx = origins[i, 0] - v0[j, 0]
-    sy = origins[i, 1] - v0[j, 1]
-    sz = origins[i, 2] - v0[j, 2]
-    us = (sx * px + sy * py + sz * pz) * inv
-    qx = sy * az - sz * ay
-    qy = sz * ax - sx * az
-    qz = sx * ay - sy * ax
-    vs = (dx * qx + dy * qy + dz * qz) * inv
-    ts = (bx * qx + by * qy + bz * qz) * inv
-    hit = ok2 & (us >= 0) & (vs >= 0) & (us + vs <= 1) & (ts > 0) & (ts <= RAY_DEPTH)
-    return i[hit], j[hit], ts[hit], us[hit], vs[hit]
 
 
 def _hits(origins, dirs, v0, e1, e2):

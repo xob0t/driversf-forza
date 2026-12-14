@@ -104,6 +104,24 @@ _VANILLA: dict = {}  # id(stream) -> (the stream, so its id stays its own; its M
 _VANILLA_VB: dict = {}  # id(stream) -> (the stream; its VXCK)
 
 
+def _volt_first(stream, entries):
+    """Order root entries with the vanilla Volt interior (spool 1250, kind 1) first so
+    lazy CHNK loading doesn't materialize ~148 unrelated vehicles before finding VANILLA_MATERIAL."""
+    from dsfforza.build import clone_vehicle as cv
+
+    hint = None
+    try:
+        for sid, index, kind in cv.sslp_records(stream, entries):
+            if sid == 1250 and kind == 1 and 0 <= index < len(entries):
+                hint = index
+                break
+    except (ValueError, KeyError, StopIteration):
+        hint = None
+    if hint is None:
+        return entries
+    return [entries[hint], *(e for i, e in enumerate(entries) if i != hint)]
+
+
 def vanilla_buffer(stream):
     """The VXCK the vanilla Volt draws its digital dials from: its vertex declaration
     (no normal) is the one the digital-dials shaders are drawn with."""
@@ -115,7 +133,7 @@ def vanilla_buffer(stream):
 
         root = chnk.read_root(stream)
         vb, found = None, None
-        for e in root.entries:
+        for e in _volt_first(stream, root.entries):
             for _, c in chnk.walk([e]):
                 if c.tag == "SBMC" and c.is_chunk:
                     d = dm.current(stream, child(c, "SBBH"))
@@ -142,7 +160,7 @@ def vanilla_material(stream):
 
         root = chnk.read_root(stream)
         found = None
-        for e in root.entries:
+        for e in _volt_first(stream, root.entries):
             for _, c in chnk.walk([e]):
                 if c.tag == "MACO" and c.is_chunk and dm.material_info(stream, c)["uid"] == VANILLA_MATERIAL:
                     found = c
@@ -393,40 +411,27 @@ def _blur(a, weight, sigma: float):
     buf = np.empty((iy1 - iy0, ix1 - ix0, c + 1), np.float32)
     buf[..., :c] = a[iy0:iy1, ix0:ix1] * w_sub[..., None]
     buf[..., c] = w_sub
-    # L2-cache-tiled in-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
+    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
     m = len(k)
     top_pad = r - (oy0 - iy0)
     bot_pad = r - (iy1 - oy1)
     p0 = np.pad(buf, ((top_pad, bot_pad), (0, 0), (0, 0)))
     oh, iw = oy1 - oy0, ix1 - ix0
-    ow = ox1 - ox0
+    acc0 = np.zeros((oh, iw, c + 1), np.float32)
+    scratch0 = np.empty_like(acc0)
+    for t in range(m):
+        np.multiply(p0[t : t + oh], k[t], out=scratch0)
+        acc0 += scratch0
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
-    # Process horizontal strips of rows so both passes stay in L2 cache.
-    strip = max(1, 65_536 // max(1, max(iw, ow) * (c + 1)))
-    res = np.empty((oh, ow, c), np.float32)
-    acc0 = np.empty((strip, iw, c + 1), np.float32)
-    scr0 = np.empty((strip, iw, c + 1), np.float32)
-    p1 = np.zeros((strip, iw + left_pad + right_pad, c + 1), np.float32)
-    acc1 = np.empty((strip, ow, c + 1), np.float32)
-    scr1 = np.empty((strip, ow, c + 1), np.float32)
-    for y0 in range(0, oh, strip):
-        sh = min(strip, oh - y0)
-        a0 = acc0[:sh]
-        s0 = scr0[:sh]
-        a0.fill(0.0)
-        for t in range(m):
-            np.multiply(p0[y0 + t : y0 + t + sh], k[t], out=s0)
-            a0 += s0
-        p1s = p1[:sh]
-        p1s[:, left_pad : left_pad + iw] = a0
-        a1 = acc1[:sh]
-        s1 = scr1[:sh]
-        a1.fill(0.0)
-        for t in range(m):
-            np.multiply(p1s[:, t : t + ow], k[t], out=s1)
-            a1 += s1
-        res[y0 : y0 + sh] = a1[..., :c] / np.maximum(a1[..., c : c + 1], np.float32(1e-6))
+    p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
+    ow = ox1 - ox0
+    acc1 = np.zeros((oh, ow, c + 1), np.float32)
+    scratch1 = np.empty_like(acc1)
+    for t in range(m):
+        np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
+        acc1 += scratch1
+    res = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
     if oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w:
         return res
     out = np.zeros((h, w, c), np.float32)
