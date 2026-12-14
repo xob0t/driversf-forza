@@ -353,32 +353,46 @@ def _view_directions():
     return out
 
 
-def _surface_points(tris, spacing: float):
-    """Points on triangles (n, 3, 3) no farther apart than about `spacing`. Each
-    triangle ABC (AB its longest edge, C opposite) is swept by rows parallel to AB,
-    `spacing` apart over its height, each row sampled `spacing` apart:
-    P = (1 - t) (A + s (B - A)) + t C. About 2 x area / spacing^2 points plus
-    its edges, so long thin slivers cost little."""
+def _surface_points_with_ids(tris, spacing: float):
+    """Like _surface_points, also returning the int32 source triangle index per sample point."""
     import numpy as np
 
-    if len(tris) == 0:
-        return np.zeros((0, 3))
-    lengths = np.linalg.norm(tris - np.roll(tris, -1, axis=1), axis=2)  # edge k: vertex k -> k + 1
-    k = lengths.argmax(1)
-    rows = np.arange(len(tris))
-    a, b, c = tris[rows, k], tris[rows, (k + 1) % 3], tris[rows, (k + 2) % 3]
-    base = lengths[rows, k]
-    height = np.linalg.norm(np.cross(b - a, c - a), axis=1) / np.maximum(base, 1e-12)
-    k1 = np.clip(np.ceil(base / spacing), 1, 400).astype(np.int64)
-    k2 = np.clip(np.ceil(height / spacing), 1, 400).astype(np.int64)
-    counts = (k1 + 1) * (k2 + 1)
-    # (1 - t) * (a + s * (b - a)) + t * c, in place (each product and sum as written:
-    # x * y and x + y are the same either way round)
+    n = len(tris)
+    if n == 0:
+        return np.zeros((0, 3)), np.zeros(0, dtype=np.int32)
+    t0, t1, t2 = tris[:, 0], tris[:, 1], tris[:, 2]
+    d0 = t1 - t0
+    d1 = t2 - t1
+    d2 = t0 - t2
+    l0 = np.sqrt(d0[:, 0] * d0[:, 0] + d0[:, 1] * d0[:, 1] + d0[:, 2] * d0[:, 2])
+    l1 = np.sqrt(d1[:, 0] * d1[:, 0] + d1[:, 1] * d1[:, 1] + d1[:, 2] * d1[:, 2])
+    l2 = np.sqrt(d2[:, 0] * d2[:, 0] + d2[:, 1] * d2[:, 1] + d2[:, 2] * d2[:, 2])
+    k = np.where((l0 >= l1) & (l0 >= l2), 0, np.where(l1 >= l2, 1, 2))
+    rows = np.arange(n, dtype=np.int32)
+    a = tris[rows, k]
+    b = tris[rows, (k + 1) % 3]
+    c = tris[rows, (k + 2) % 3]
+    base = np.where(k == 0, l0, np.where(k == 1, l1, l2))
+    ab = b - a
+    ac = c - a
+    cx = ab[:, 1] * ac[:, 2] - ab[:, 2] * ac[:, 1]
+    cy = ab[:, 2] * ac[:, 0] - ab[:, 0] * ac[:, 2]
+    cz = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+    height = np.sqrt(cx * cx + cy * cy + cz * cz) / np.maximum(base, 1e-12)
+    inv_sp = 1.0 / spacing
+    k1 = np.clip(np.ceil(base * inv_sp), 1, 400).astype(np.int32)
+    k2 = np.clip(np.ceil(height * inv_sp), 1, 400).astype(np.int32)
     k1p1 = k1 + 1
+    counts = k1p1 * (k2 + 1)
+    total = int(counts.sum())
     tri = np.repeat(rows, counts)
-    local = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
-    k1p1_t = k1p1[tri]
-    q, rem = np.divmod(local, k1p1_t)
+    offsets = np.empty(n, dtype=np.int32)
+    offsets[0] = 0
+    if n > 1:
+        np.cumsum(counts[:-1], out=offsets[1:])
+    local = np.arange(total, dtype=np.int32)
+    local -= np.repeat(offsets, counts)
+    q, rem = np.divmod(local, k1p1[tri])
     s = (rem / k1[tri])[:, None]
     t = (q / k2[tri])[:, None]
     at = a[tri]
@@ -386,11 +400,20 @@ def _surface_points(tris, spacing: float):
     out -= at
     out *= s
     out += at
-    out *= 1 - t
+    out *= 1.0 - t
     ct = c[tri]
     ct *= t
     out += ct
-    return out
+    return out, tri
+
+
+def _surface_points(tris, spacing: float):
+    """Points on triangles (n, 3, 3) no farther apart than about `spacing`. Each
+    triangle ABC (AB its longest edge, C opposite) is swept by rows parallel to AB,
+    `spacing` apart over its height, each row sampled `spacing` apart:
+    P = (1 - t) (A + s (B - A)) + t C. About 2 x area / spacing^2 points plus
+    its edges, so long thin slivers cost little."""
+    return _surface_points_with_ids(tris, spacing)[0]
 
 
 def _unique_view_axes(ordered_views):
@@ -475,20 +498,41 @@ def _ordered_views():
     return [views[i] for i in cardinal] + [views[i] for i in range(len(views)) if i not in cardinal_set]
 
 
-def _cull_occluders(ov_p, need, x0: float, y0: float, inv_px: float, w: int, h: int, max_probe_d: float):
+def _cull_occluders(ov_x, ov_y, ov_z, need, x0: float, y0: float, inv_px: float, w: int, h: int, max_probe_d: float):
     """Mask of occluder triangles whose pixel AABB overlaps `need` and whose nearest vertex can occlude."""
     import numpy as np
 
     sat = np.zeros((h + 1, w + 1), dtype=np.int32)
     np.cumsum(need, axis=0, dtype=np.int32, out=sat[1:, 1:])
     np.cumsum(sat[1:, 1:], axis=1, out=sat[1:, 1:])
-    tx0 = np.clip(((ov_p[:, :, 0].min(axis=1) - x0) * inv_px).astype(np.int32) - 1, 0, w - 1)
-    tx1 = np.clip(((ov_p[:, :, 0].max(axis=1) - x0) * inv_px).astype(np.int32) + 1, 0, w - 1) + 1
-    ty0 = np.clip(((ov_p[:, :, 1].min(axis=1) - y0) * inv_px).astype(np.int32) - 1, 0, h - 1)
-    ty1 = np.clip(((ov_p[:, :, 1].max(axis=1) - y0) * inv_px).astype(np.int32) + 1, 0, h - 1) + 1
+    tx0 = np.clip(((ov_x.min(axis=1) - x0) * inv_px).astype(np.int32) - 1, 0, w - 1)
+    tx1 = np.clip(((ov_x.max(axis=1) - x0) * inv_px).astype(np.int32) + 1, 0, w - 1) + 1
+    ty0 = np.clip(((ov_y.min(axis=1) - y0) * inv_px).astype(np.int32) - 1, 0, h - 1)
+    ty1 = np.clip(((ov_y.max(axis=1) - y0) * inv_px).astype(np.int32) + 1, 0, h - 1) + 1
     overlaps = (sat[ty1, tx1] - sat[ty0, tx1] - sat[ty1, tx0] + sat[ty0, tx0]) > 0
-    tri_min_d = -ov_p[:, :, 2].max(axis=1)
+    tri_min_d = -ov_z.max(axis=1)
     return overlaps & (tri_min_d <= max_probe_d + VIEW_SLACK + 1e-6)
+
+
+def _gather_occ_proj(occluders, keep_occ, tri_done, chunks, spacing: float, basis_t):
+    """Sample any never-sampled triangles in `keep_occ` once, and project all `keep_occ` points."""
+    import numpy as np
+
+    new_occ = keep_occ & ~tri_done
+    if new_occ.any():
+        new_idx = np.flatnonzero(new_occ).astype(np.int32)
+        pts, local_tid = _surface_points_with_ids(occluders[new_idx], spacing)
+        if len(pts):
+            chunks.append((pts, new_idx[local_tid]))
+        tri_done[new_idx] = True
+    parts = []
+    for c_pts, c_tid in chunks:
+        mask = keep_occ[c_tid]
+        if mask.all():
+            parts.append(c_pts @ basis_t)
+        elif mask.any():
+            parts.append(c_pts[mask] @ basis_t)
+    return parts
 
 
 def seen_from_outside(occluders, candidates):
@@ -499,10 +543,10 @@ def seen_from_outside(occluders, candidates):
     _view_directions.
 
     Every sample point of _surface_points(occluders) is a convex combination of its
-    triangle's three vertices (and includes the vertices), so per view we project only
-    the triangle vertices first, cull occluder triangles whose 2D pixel box misses the
-    3x3 probe mask or whose nearest vertex lies behind every remaining probe, and
-    sample surface points only for the surviving triangles."""
+    triangle's three vertices (and includes the vertices), so per view we cull
+    occluder triangles whose 2D pixel box misses the 3x3 probe mask or whose nearest
+    vertex lies behind every remaining probe, sampling each needed occluder triangle
+    at most once across all views."""
     import numpy as np
 
     if len(candidates) == 0:
@@ -510,42 +554,50 @@ def seen_from_outside(occluders, candidates):
     centroid = candidates.mean(1, keepdims=True)
     probes = np.concatenate([centroid, candidates + (centroid - candidates) * 0.25], axis=1)  # (n, 4, 3)
     seen = np.zeros(len(candidates), bool)
+    ordered_views = _ordered_views()
+    axis_vecs, view_axes = _unique_view_axes(ordered_views)
+    axis_mat = np.asarray(axis_vecs, dtype=np.float64)  # (A, 3)
+
     n_occ = len(occluders)
-    cand_verts = np.ascontiguousarray(candidates.reshape(-1, 3))
-    occ_verts = np.ascontiguousarray(occluders.reshape(-1, 3)) if n_occ else np.zeros((0, 3))
+    cand_proj = np.ascontiguousarray(candidates.reshape(-1, 3)) @ axis_mat.T  # (3*n, A)
+    occ_proj = (np.ascontiguousarray(occluders.reshape(-1, 3)) @ axis_mat.T).reshape(n_occ, 3, -1) if n_occ else None
+    tri_done = np.zeros(n_occ, dtype=bool)
+    chunks: list[tuple[np.ndarray, np.ndarray]] = []
     inv_px = 1.0 / VIEW_PIXEL
     spacing = VIEW_PIXEL * 0.7
 
-    for d, right, up in _ordered_views():
+    for (d, right, up), (di, ri, ui) in zip(ordered_views, view_axes, strict=True):
         todo = ~seen
         if not todo.any():
             break
-        basis = np.vstack((right, up, d))  # (3, 3)
-        cv_p = cand_verts @ basis.T
-        if n_occ:
-            ov_p = (occ_verts @ basis.T).reshape(n_occ, 3, 3)
-            x0 = min(float(ov_p[:, :, 0].min()), float(cv_p[:, 0].min()))
-            x1 = max(float(ov_p[:, :, 0].max()), float(cv_p[:, 0].max()))
-            y0 = min(float(ov_p[:, :, 1].min()), float(cv_p[:, 1].min()))
-            y1 = max(float(ov_p[:, :, 1].max()), float(cv_p[:, 1].max()))
+        cv_x, cv_y, cv_z = cand_proj[:, ri], cand_proj[:, ui], cand_proj[:, di]
+        if occ_proj is not None:
+            ov_x, ov_y, ov_z = occ_proj[:, :, ri], occ_proj[:, :, ui], occ_proj[:, :, di]
+            x0 = min(float(ov_x.min()), float(cv_x.min()))
+            x1 = max(float(ov_x.max()), float(cv_x.max()))
+            y0 = min(float(ov_y.min()), float(cv_y.min()))
+            y1 = max(float(ov_y.max()), float(cv_y.max()))
         else:
-            x0, x1 = float(cv_p[:, 0].min()), float(cv_p[:, 0].max())
-            y0, y1 = float(cv_p[:, 1].min()), float(cv_p[:, 1].max())
+            x0, x1 = float(cv_x.min()), float(cv_x.max())
+            y0, y1 = float(cv_y.min()), float(cv_y.max())
         w = int((x1 - x0) * inv_px) + 1
         h = int((y1 - y0) * inv_px) + 1
-        pp = probes[todo].reshape(-1, 3) @ basis.T
+        basis_t = np.column_stack((right, up, d))  # (3, 3)
+        pp = probes[todo].reshape(-1, 3) @ basis_t
         px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int64), 0, w - 1)
         py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int64), 0, h - 1)
         p_depth = -pp[:, 2]
         need = _need_mask(h, w, px, py)
-        sx, sy, sd = cv_p[:, 0], cv_p[:, 1], -cv_p[:, 2]
-        if n_occ:
-            keep_occ = _cull_occluders(ov_p, need, x0, y0, inv_px, w, h, float(p_depth.max()))
+        sx, sy, sd = cv_x, cv_y, -cv_z
+        if occ_proj is not None:
+            keep_occ = _cull_occluders(ov_x, ov_y, ov_z, need, x0, y0, inv_px, w, h, float(p_depth.max()))
             if keep_occ.any():
-                sp = _surface_points(occluders[keep_occ], spacing) @ basis.T
-                sx = np.concatenate((sp[:, 0], sx))
-                sy = np.concatenate((sp[:, 1], sy))
-                sd = np.concatenate((-sp[:, 2], sd))
+                parts = _gather_occ_proj(occluders, keep_occ, tri_done, chunks, spacing, basis_t)
+                if parts:
+                    sp = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+                    sx = np.concatenate((sp[:, 0], sx))
+                    sy = np.concatenate((sp[:, 1], sy))
+                    sd = np.concatenate((-sp[:, 2], sd))
         ix = np.clip(((sx - x0) * inv_px).astype(np.int32), 0, w - 1)
         iy = np.clip(((sy - y0) * inv_px).astype(np.int32), 0, h - 1)
         b = _probe_depth_at(ix, iy, sd, h, w, px, py, need=need)
