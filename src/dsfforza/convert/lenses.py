@@ -782,9 +782,12 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
     y_sorted = pos[x_order, 1]
     z_sorted = pos[x_order, 2]
     margin = radius * (1 + 1e-6)
+    r2 = radius * radius
+    r2_tol = 1e-12 * r2
+    chunk = min(RAY_CHUNK, 128)
     out = []
-    for c0 in range(0, len(order), RAY_CHUNK):
-        rows = order[c0 : c0 + RAY_CHUNK]
+    for c0 in range(0, len(order), chunk):
+        rows = order[c0 : c0 + chunk]
         p = pos[rows]
         lo, hi = p.min(0) - margin, p.max(0) + margin
         a = int(np.searchsorted(x_sorted, lo[0], "left"))
@@ -803,8 +806,11 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
         d2 = dx * dx
         d2 += dy * dy
         d2 += dz * dz
-        np.sqrt(d2, out=d2)
-        out.append((rows, cols, d2 < radius))
+        near = d2 < r2
+        edge = np.abs(d2 - r2) <= r2_tol
+        if edge.any():
+            near[edge] = np.sqrt(d2[edge]) < radius
+        out.append((rows, cols, near))
     return out
 
 

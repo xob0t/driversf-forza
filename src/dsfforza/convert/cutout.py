@@ -77,20 +77,36 @@ def _loops(mask) -> list[list[tuple[float, float]]]:
     cell codes come from numpy; the cells on an outline are walked in row order."""
     import numpy as np
 
-    h = len(mask)
-    w = len(mask[0]) if h else 0
-    padded = np.zeros((h + 2, w + 2), np.int64)
+    if isinstance(mask, np.ndarray):
+        h, w = mask.shape
+        arr = mask
+    else:
+        h = len(mask)
+        w = len(mask[0]) if h else 0
+        arr = np.asarray(mask, dtype=bool) if (h and w) else None
+    padded = np.zeros((h + 2, w + 2), np.uint8)
     if h and w:
-        padded[1:-1, 1:-1] = np.asarray(mask, dtype=bool)
+        padded[1:-1, 1:-1] = arr
     # cell (x, y), x and y from -1: corners at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)
-    code = padded[:-1, :-1] * 8 + padded[:-1, 1:] * 4 + padded[1:, 1:] * 2 + padded[1:, :-1]
+    code = (padded[:-1, :-1] << 3) | (padded[:-1, 1:] << 2) | (padded[1:, 1:] << 1) | padded[1:, :-1]
     rows, cols = np.nonzero((code != 0) & (code != 15))
-    # Segment keys: doubled coordinates of edge midpoints between sample points.
-    nxt: dict = {}
+    if not len(rows):
+        return []
+    # Segment keys: packed doubled coordinates of edge midpoints (offset +4 keeps both >= 0).
+    nxt: dict[int, int] = {}
+    cross = _CROSSINGS
     for y, x, k in zip((rows - 1).tolist(), (cols - 1).tolist(), code[rows, cols].tolist(), strict=True):
-        edges = ((2 * x + 1, 2 * y), (2 * x + 2, 2 * y + 1), (2 * x + 1, 2 * y + 2), (2 * x, 2 * y + 1))
-        nxt.update((edges[f], edges[t]) for f, t in _CROSSINGS[k])
+        x2 = (x << 1) + 4
+        y2 = (y << 1) + 4
+        e0 = ((x2 + 1) << 20) | y2
+        e1 = ((x2 + 2) << 20) | (y2 + 1)
+        e2 = ((x2 + 1) << 20) | (y2 + 2)
+        e3 = (x2 << 20) | (y2 + 1)
+        edges = (e0, e1, e2, e3)
+        for f, t in cross[k]:
+            nxt[edges[f]] = edges[t]
     loops = []
+    mask20 = (1 << 20) - 1
     while nxt:
         start, cur = next(iter(nxt.items()))
         del nxt[start]
@@ -103,7 +119,7 @@ def _loops(mask) -> list[list[tuple[float, float]]]:
                 break
         if len(loop) >= 3:
             # midpoint keys -> texel-space coordinates (sample (x, y) sits at x + 0.5, y + 0.5)
-            loops.append([(k[0] / 2 + 0.5, k[1] / 2 + 0.5) for k in reversed(loop)])
+            loops.append([(((k >> 20) - 4) * 0.5 + 0.5, ((k & mask20) - 4) * 0.5 + 0.5) for k in reversed(loop)])
     return loops
 
 
@@ -190,12 +206,22 @@ def _blocks_ear(poly, idx, i0, i1, i2, a, b, c):
     ax, ay = a
     bx, by = b
     cx, cy = c
+    minx = (ax if ax < bx else bx) if (ax if ax < bx else bx) < cx else cx
+    maxx = (ax if ax > bx else bx) if (ax if ax > bx else bx) > cx else cx
+    miny = (ay if ay < by else by) if (ay if ay < by else by) < cy else cy
+    maxy = (ay if ay > by else by) if (ay if ay > by else by) > cy else cy
+    minx -= 1e-9
+    maxx += 1e-9
+    miny -= 1e-9
+    maxy += 1e-9
     abx, aby, bcx, bcy, cax, cay = bx - ax, by - ay, cx - bx, cy - by, ax - cx, ay - cy
     for j in idx:
         if j in (i0, i1, i2):
             continue
         p = poly[j]
         px, py = p
+        if px < minx or px > maxx or py < miny or py > maxy:
+            continue
         if (
             abx * (py - ay) - aby * (px - ax) >= -1e-12
             and bcx * (py - by) - bcy * (px - bx) >= -1e-12
@@ -264,10 +290,11 @@ def _ear_clip(poly):
 
 def _rectangles(mask, x_off: float, y_off: float):
     """Fallback: the mask's row runs merged downwards, two triangles each (texel squares)."""
-    h = len(mask)
+    rows = mask.tolist() if hasattr(mask, "tolist") else mask
+    h = len(rows)
     tris, open_ = [], {}
     for y in range(h + 1):
-        row = mask[y] if y < h else []
+        row = rows[y] if y < h else []
         runs, x = set(), 0
         while x < len(row):
             if row[x]:
@@ -337,37 +364,62 @@ def _triangulate(simple):
 # --- carbin sections ------------------------------------------------------------------
 
 
-def _tri_mask(alpha, size, pts):
-    """(mask rows, x0, y0, inside count, passed count) for a texel-space
+def _tri_mask(alpha_pass, size, pts):
+    """(mask ndarray, x0, y0, inside count, passed count) for a texel-space
     triangle: the counts over the texel centres inside it; the mask holds the
     passing texels within MASK_MARGIN texels of it (clip_to_triangle trims the
     pieces back to its edges, so the pieces of two neighbouring triangles meet
     on their shared edge), padded by one empty texel on every side."""
     width, height = size
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    m = MASK_MARGIN + 1
-    x0, x1 = max(0, int(math.floor(min(xs) - m))), min(width, int(math.ceil(max(xs) + m)) + 1)
-    y0, y1 = max(0, int(math.floor(min(ys) - m))), min(height, int(math.ceil(max(ys) + m)) + 1)
     (ax, ay), (bx, by), (cx, cy) = pts
+    min_x = ax if ax < bx else bx
+    min_x = min(min_x, cx)
+    max_x = ax if ax > bx else bx
+    max_x = max(max_x, cx)
+    min_y = ay if ay < by else by
+    min_y = min(min_y, cy)
+    max_y = ay if ay > by else by
+    max_y = max(max_y, cy)
+    m = MASK_MARGIN + 1
+    x0 = max(0, int(math.floor(min_x - m)))
+    x1 = min(width, int(math.ceil(max_x + m)) + 1)
+    y0 = max(0, int(math.floor(min_y - m)))
+    y1 = min(height, int(math.ceil(max_y + m)) + 1)
     area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     if x0 >= x1 or y0 >= y1 or abs(area) < 1e-9:
         return None
+    passing = alpha_pass[y0:y1, x0:x1]
+    # Fast reject: if every texel in the padded bbox passes (inside - passed == 0) or
+    # none passes (passed == 0), cut_alpha_tested always skips this triangle.
+    if not passing.any() or passing.all():
+        return None
     import numpy as np
 
-    gy, gx = np.mgrid[y0:y1, x0:x1] + 0.5
+    gy = (np.arange(y0, y1, dtype=np.float64) + 0.5)[:, None]
+    gx = (np.arange(x0, x1, dtype=np.float64) + 0.5)[None, :]
     w0 = ((bx - gx) * (cy - gy) - (by - gy) * (cx - gx)) / area
     w1 = ((cx - gx) * (ay - gy) - (cy - gy) * (ax - gx)) / area
-    w2 = 1 - w0 - w1
+    w2 = 1.0 - w0 - w1
     inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+    inside_n = int(inside.sum())
+    if inside_n < CUT_MIN_TEXELS:
+        return None
+    passed_n = int((inside & passing).sum())
+    if passed_n == 0 or inside_n - passed_n < CUT_MIN_HIDDEN * inside_n:
+        return None
     # Distance (texels) to each edge line: barycentric weight x the height over that edge.
-    lengths = [math.hypot(bx - cx, by - cy), math.hypot(cx - ax, cy - ay), math.hypot(ax - bx, ay - by)]
-    near = np.ones(w0.shape, bool)
-    for w, length in zip((w0, w1, w2), lengths):
-        near &= w * abs(area) / max(length, 1e-9) >= -MASK_MARGIN
-    passing = alpha[y0:y1, x0:x1] >= ALPHA_PASS
+    abs_area = abs(area)
+    l0 = math.hypot(bx - cx, by - cy)
+    l1 = math.hypot(cx - ax, cy - ay)
+    l2 = math.hypot(ax - bx, ay - by)
+    near = (
+        (w0 * abs_area / max(l0, 1e-9) >= -MASK_MARGIN)
+        & (w1 * abs_area / max(l1, 1e-9) >= -MASK_MARGIN)
+        & (w2 * abs_area / max(l2, 1e-9) >= -MASK_MARGIN)
+    )
     padded = np.zeros((passing.shape[0] + 2, passing.shape[1] + 2), bool)
     padded[1:-1, 1:-1] = passing & near
-    return padded.tolist(), x0 - 1, y0 - 1, int(inside.sum()), int((inside & passing).sum())
+    return padded, x0 - 1, y0 - 1, inside_n, passed_n
 
 
 def clip_to_triangle(piece, tri):
@@ -432,6 +484,7 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
     LODs (None: all). Report: per section/technique, triangles cut, triangles
     made, fallbacks, and the source area removed (m2)."""
     out, report = [], {}
+    alpha_pass_cache: dict = {}
     for section in sections:
         subs, pools, changed = [], {}, False
         for sub in section.subsections:
@@ -449,27 +502,38 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
                 continue
             import numpy as np
 
-            alpha = np.frombuffer(rgba, dtype=np.uint8)[3::4].reshape(height, width)
+            ap_key = (m.family, id(rgba))
+            alpha_pass = alpha_pass_cache.get(ap_key)
+            if alpha_pass is None:
+                alpha_pass = np.frombuffer(rgba, dtype=np.uint8)[3::4].reshape(height, width) >= ALPHA_PASS
+                alpha_pass_cache[ap_key] = alpha_pass
             lod0 = sub.lod == 0
-            if lod0 not in pools:
-                pools[lod0] = list(section.vertices_for(sub))
-            pool = pools[lod0]
             source = section.vertices_for(sub)
+            uv0_arr = carbin.pool_arrays(source)[2]
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                subs.append(sub)
+                continue
+            # Vectorize m.uv(uv0) * (width, height) for all triangles of sub at once.
+            x_off, x_scale, y_off, y_scale = m.uv_transform
+            u_l = ((uv0_arr[:, 0] * x_scale + x_off) * width).tolist()
+            v_l = ((uv0_arr[:, 1] * y_scale + y_off) * height).tolist()
+            pool = pools.get(lod0)
             indices, cut = [], 0
             stats = report.setdefault(
                 f"{section.name}/{sub.material}", {"cut": 0, "made": 0, "fallback": 0, "area": 0.0}
             )
-            for tri in sub.triangles():
-                corners = [source[i] for i in tri]
-                pts = [((u := m.uv(v.uv0))[0] * width, u[1] * height) for v in corners]
-                found = _tri_mask(alpha, (width, height), pts)
+            for t0, t1, t2 in t_arr.tolist():
+                pts = [(u_l[t0], v_l[t0]), (u_l[t1], v_l[t1]), (u_l[t2], v_l[t2])]
+                found = _tri_mask(alpha_pass, (width, height), pts)
                 if found is None:
-                    indices += list(tri)
+                    indices.extend((t0, t1, t2))
                     continue
                 mask, x0, y0, inside, passed = found
-                if inside < CUT_MIN_TEXELS or passed == 0 or inside - passed < CUT_MIN_HIDDEN * inside:
-                    indices += list(tri)  # all passes (or too small to judge), or Texturing drops it
-                    continue
+                if pool is None:
+                    pool = list(source)
+                    pools[lod0] = pool
+                corners = [source[t0], source[t1], source[t2]]
                 pieces, fallback = mask_triangles(mask, x0, y0, CUT_TOLERANCE * max(1, sub.lod - 1))
                 cut += 1
                 stats["cut"] += 1
