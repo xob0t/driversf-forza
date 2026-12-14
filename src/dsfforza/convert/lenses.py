@@ -782,7 +782,6 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
     y_sorted = pos[x_order, 1]
     z_sorted = pos[x_order, 2]
     margin = radius * (1 + 1e-6)
-    r2 = radius * radius
     out = []
     for c0 in range(0, len(order), RAY_CHUNK):
         rows = order[c0 : c0 + RAY_CHUNK]
@@ -796,7 +795,7 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
         sub_y = y_sorted[a:b]
         sub_z = z_sorted[a:b]
         keep = (sub_y >= lo[1]) & (sub_y <= hi[1]) & (sub_z >= lo[2]) & (sub_z <= hi[2])
-        cols = x_order[a:b][keep]
+        cols = np.sort(x_order[a:b][keep])
         q = pos[cols]
         dx = p[:, 0:1] - q[None, :, 0]
         dy = p[:, 1:2] - q[None, :, 1]
@@ -804,7 +803,8 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
         d2 = dx * dx
         d2 += dy * dy
         d2 += dz * dz
-        out.append((rows, cols, d2 < r2))
+        np.sqrt(d2, out=d2)
+        out.append((rows, cols, d2 < radius))
     return out
 
 
@@ -1175,7 +1175,9 @@ def _lens_samples(section, sub, m, w: int, h: int):
     faces = np.cross(e1, e2)
     face_len = np.linalg.norm(faces, axis=1)
     tri_areas = 0.5 * face_len
-    area = float(tri_areas.sum())
+    area = 0.0
+    for a in tri_areas.tolist():
+        area += a
     ok = (every_x >= 0) & (every_x < w) & (every_y >= 0) & (every_y < h)
     if not ok.any():
         return None
@@ -1183,11 +1185,23 @@ def _lens_samples(section, sub, m, w: int, h: int):
     owner = np.repeat(np.arange(len(t_arr), dtype=np.intp), counts)
     ix = every_x[ok]
     iy = every_y[ok]
-    bary = every_b[ok]
     ti = owner[ok]
-    b0, b1, b2 = bary[:, 0:1], bary[:, 1:2], bary[:, 2:3]
-    pos = b0 * p_all[ti, 0] + b1 * p_all[ti, 1] + b2 * p_all[ti, 2]
-    n_raw = b0 * n_all[ti, 0] + b1 * n_all[ti, 1] + b2 * n_all[ti, 2]
+    # Keep 2D (M, 3) @ (3, 3) BLAS dgemm per sampled triangle to avoid 1-ULP ray-edge drift.
+    n_out = len(ix)
+    pos = np.empty((n_out, 3), dtype=np.float64)
+    n_raw = np.empty((n_out, 3), dtype=np.float64)
+    at_list = at.tolist()
+    pos_cursor = 0
+    for k in np.flatnonzero(counts).tolist():
+        s, e = at_list[k], at_list[k + 1]
+        ok_k = ok[s:e]
+        if not ok_k.any():
+            continue
+        bk = every_b[s:e][ok_k]
+        m_k = len(bk)
+        pos[pos_cursor : pos_cursor + m_k] = bk @ p_all[k]
+        n_raw[pos_cursor : pos_cursor + m_k] = bk @ n_all[k]
+        pos_cursor += m_k
     length = np.linalg.norm(n_raw, axis=1)
     fn = faces / np.where(face_len > 0.0, face_len, 1.0)[:, None]
     flip = (fn * n_all.sum(axis=1)).sum(axis=1) < 0.0

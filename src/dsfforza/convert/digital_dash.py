@@ -1086,6 +1086,103 @@ def _pack_cell_crops(items: list[tuple], cell: tuple[int, int, int, int]) -> lis
     return out
 
 
+def _apply_rpm_diff(
+    k: int,
+    diff_p: np.ndarray,
+    crop: np.ndarray,
+    base_crop: np.ndarray,
+    cur_u8: np.ndarray,
+    state: tuple,
+    thresh_u8: np.uint8,
+    inv255: np.float32,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Update RPM event/colour/flicker arrays for changed pixels `diff_p`; return overflow coords or None."""
+    ev_step_sub, ev_col_sub, count_sub, flicker_sub = state
+    py_m, px_m = np.nonzero(diff_p)
+    cp, bp, up = crop[py_m, px_m], base_crop[py_m, px_m], cur_u8[py_m, px_m]
+    db = np.maximum(cp, bp) - np.minimum(cp, bp)
+    on_m = (db[:, 0] >= thresh_u8) | (db[:, 1] >= thresh_u8) | (db[:, 2] >= thresh_u8)
+    cnt_m = count_sub[py_m, px_m]
+    flk = (cnt_m > 0) & ~on_m
+    if flk.any():
+        flicker_sub[py_m[flk], px_m[flk]] = True
+    du = np.maximum(cp, up) - np.minimum(cp, up)
+    chg_m = ((du[:, 0] >= thresh_u8) | (du[:, 1] >= thresh_u8) | (du[:, 2] >= thresh_u8)) & on_m
+    has_changed = bool(chg_m.any())
+    if has_changed:
+        for level in range(CHANGES):
+            sel = chg_m & (cnt_m == level)
+            if sel.any():
+                ys_s, xs_s = py_m[sel], px_m[sel]
+                ev_step_sub[level, ys_s, xs_s] = k
+                ev_col_sub[level, ys_s, xs_s] = cp[sel].astype(np.float32) * inv255
+    # while a pixel settles (fades in) its latest colour refines the change
+    settle_m = ~chg_m & on_m & (cnt_m > 0)
+    if settle_m.any():
+        for level in range(CHANGES):
+            sel = settle_m & (cnt_m == level + 1)
+            if sel.any():
+                ev_col_sub[level, py_m[sel], px_m[sel]] = cp[sel].astype(np.float32) * inv255
+    if not has_changed:
+        return None
+    ov = chg_m & (cnt_m == CHANGES)
+    ys_c, xs_c = py_m[chg_m], px_m[chg_m]
+    count_sub[ys_c, xs_c] = np.minimum(cnt_m[chg_m] + 1, CHANGES)
+    cur_u8[ys_c, xs_c] = cp[chg_m]
+    return (py_m[ov], px_m[ov]) if ov.any() else None
+
+
+def _accumulate_rpm_events(frames_iter, base_u8: np.ndarray):
+    """Accumulate per-pixel RPM step/colour/flicker arrays from an iter_frame_diffs_rgb stream."""
+    hgt, wid = base_u8.shape[:2]
+    ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
+    ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
+    count = np.zeros((hgt, wid), np.int32)
+    flicker = np.zeros((hgt, wid), bool)
+    # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
+    thresh_u8 = np.uint8(int(LIT_DIFFERENCE * 255) + 1)
+    inv255 = np.float32(1.0 / 255.0)
+    cur_u8 = None
+    prev_crop = None
+    overflow: tuple[np.ndarray, np.ndarray] | None = None
+    for k, (box, crop) in enumerate(frames_iter):
+        if box is None or crop is None:
+            continue
+        dx0, dx1, dy0, dy1 = box
+        if cur_u8 is None:
+            cur_u8 = base_u8[dy0:dy1, dx0:dx1].copy()
+            base_crop = base_u8[dy0:dy1, dx0:dx1]
+            prev_crop = base_crop
+            state = (
+                ev_step[:, dy0:dy1, dx0:dx1],
+                ev_col[:, dy0:dy1, dx0:dx1],
+                count[dy0:dy1, dx0:dx1],
+                flicker[dy0:dy1, dx0:dx1],
+            )
+        if crop is prev_crop:
+            if overflow is not None:
+                # A pixel that overflowed count == CHANGES on the prior frame settles here even if unchanged.
+                state[1][CHANGES - 1, overflow[0], overflow[1]] = (
+                    crop[overflow[0], overflow[1]].astype(np.float32) * inv255
+                )
+                overflow = None
+            continue
+        # Pixels identical to the previous frame cannot flip on/changed/flicker or refine ev_col,
+        # except pixels that overflowed count == CHANGES on the previous frame (handled via `overflow`).
+        diff_p = (
+            (crop[..., 0] != prev_crop[..., 0])
+            | (crop[..., 1] != prev_crop[..., 1])
+            | (crop[..., 2] != prev_crop[..., 2])
+        )
+        if overflow is not None:
+            diff_p[overflow[0], overflow[1]] = True
+            overflow = None
+        prev_crop = crop
+        if diff_p.any():
+            overflow = _apply_rpm_diff(k, diff_p, crop, base_crop, cur_u8, state, thresh_u8, inv255)
+    return ev_step, ev_col, flicker
+
+
 def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     """The DSF digital dials for a car's dash scene on its displays: the scene at rest
     as the displays' artwork (id 3), the speed digits (id 2) and gear (id 6) as cells of
@@ -1191,70 +1288,12 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     _, base_u8 = next(frames_iter)
     base1 = base_u8.astype(np.float32) * np.float32(1.0 / 255.0)
     hgt, wid = base1.shape[:2]
-    ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
-    ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
-    count = np.zeros((hgt, wid), np.int32)
-    flicker = np.zeros((hgt, wid), bool)
     if meters:
-        # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
-        thresh_u8 = np.uint8(int(LIT_DIFFERENCE * 255) + 1)
-        inv255 = np.float32(1.0 / 255.0)
-        cur_u8 = None
-        prev_crop = None
-        for k, (box, crop) in enumerate(frames_iter):
-            if box is None or crop is None:
-                continue
-            dx0, dx1, dy0, dy1 = box
-            if cur_u8 is None:
-                cur_u8 = base_u8[dy0:dy1, dx0:dx1].copy()
-                base_crop = base_u8[dy0:dy1, dx0:dx1]
-                prev_crop = base_crop
-                ev_step_sub = ev_step[:, dy0:dy1, dx0:dx1]
-                ev_col_sub = ev_col[:, dy0:dy1, dx0:dx1]
-                count_sub = count[dy0:dy1, dx0:dx1]
-                flicker_sub = flicker[dy0:dy1, dx0:dx1]
-            if crop is prev_crop:
-                continue
-            # Pixels identical to the previous frame cannot flip on/changed/flicker or refine ev_col.
-            diff_p = (
-                (crop[..., 0] != prev_crop[..., 0])
-                | (crop[..., 1] != prev_crop[..., 1])
-                | (crop[..., 2] != prev_crop[..., 2])
-            )
-            prev_crop = crop
-            if not diff_p.any():
-                continue
-            py_m, px_m = np.nonzero(diff_p)
-            cp = crop[py_m, px_m]
-            bp = base_crop[py_m, px_m]
-            up = cur_u8[py_m, px_m]
-            db = np.maximum(cp, bp) - np.minimum(cp, bp)
-            on_m = (db[:, 0] >= thresh_u8) | (db[:, 1] >= thresh_u8) | (db[:, 2] >= thresh_u8)
-            cnt_m = count_sub[py_m, px_m]
-            flk = (cnt_m > 0) & ~on_m
-            if flk.any():
-                flicker_sub[py_m[flk], px_m[flk]] = True
-            du = np.maximum(cp, up) - np.minimum(cp, up)
-            chg_m = ((du[:, 0] >= thresh_u8) | (du[:, 1] >= thresh_u8) | (du[:, 2] >= thresh_u8)) & on_m
-            has_changed = bool(chg_m.any())
-            if has_changed:
-                for level in range(CHANGES):
-                    sel = chg_m & (cnt_m == level)
-                    if sel.any():
-                        ys_s, xs_s = py_m[sel], px_m[sel]
-                        ev_step_sub[level, ys_s, xs_s] = k
-                        ev_col_sub[level, ys_s, xs_s] = cp[sel].astype(np.float32) * inv255
-            # while a pixel settles (fades in) its latest colour refines the change
-            settle_m = ~chg_m & on_m & (cnt_m > 0)
-            if settle_m.any():
-                for level in range(CHANGES):
-                    sel = settle_m & (cnt_m == level + 1)
-                    if sel.any():
-                        ev_col_sub[level, py_m[sel], px_m[sel]] = cp[sel].astype(np.float32) * inv255
-            if has_changed:
-                ys_c, xs_c = py_m[chg_m], px_m[chg_m]
-                count_sub[ys_c, xs_c] = np.minimum(cnt_m[chg_m] + 1, CHANGES)
-                cur_u8[ys_c, xs_c] = cp[chg_m]
+        ev_step, ev_col, flicker = _accumulate_rpm_events(frames_iter, base_u8)
+    else:
+        ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
+        ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
+        flicker = np.zeros((hgt, wid), bool)
     del frames_iter, frame_drawables
     if getattr(dash, "quad_cache", None) is not None:
         dash.quad_cache.layers.clear()

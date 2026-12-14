@@ -638,12 +638,22 @@ def _inside_xy_batch(rs, corners, keys, z):
         if front
         else (z > z_lo - CLEAR_SAME_PLANE) & (z < z_hi + CLEAR_LENS_REACH)
     )
+    # Degenerate/collinear triangles evaluate d1==d2==d3==0 in _inside_xy even outside their XY AABB.
+    degen = (
+        np.abs((c_x[:, 1] - c_x[:, 0]) * (c_y[:, 2] - c_y[:, 0]) - (c_y[:, 1] - c_y[:, 0]) * (c_x[:, 2] - c_x[:, 0]))
+        <= 1e-12
+    )
     cand = np.flatnonzero(
         z_ok
-        & (c_x.max(axis=1) >= x_lo)
-        & (c_x.min(axis=1) <= x_hi)
-        & (c_y.max(axis=1) >= y_lo)
-        & (c_y.min(axis=1) <= y_hi)
+        & (
+            degen
+            | (
+                (c_x.max(axis=1) >= x_lo)
+                & (c_x.min(axis=1) <= x_hi)
+                & (c_y.max(axis=1) >= y_lo)
+                & (c_y.min(axis=1) <= y_hi)
+            )
+        )
     )
     if not len(cand):
         return {}

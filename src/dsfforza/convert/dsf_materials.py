@@ -2269,8 +2269,11 @@ class Texturing:
         regions = self.regions[family]
         src_w, src_h = self.src_sizes[family]
         dst_w, dst_h = self.size
-        u = np.clip(raw_uv0[:, :, 0] * x_scale + x_off, 0.0, 1.0)
-        v = np.clip(raw_uv0[:, :, 1] * y_scale + y_off, 0.0, 1.0)
+        u_raw = raw_uv0[:, :, 0] * x_scale + x_off
+        v_raw = raw_uv0[:, :, 1] * y_scale + y_off
+        # Match scalar min(1.0, max(0.0, x)) which clamps NaN to 0.0 (np.clip preserves NaN).
+        u = np.where(np.isnan(u_raw), 0.0, np.clip(u_raw, 0.0, 1.0))
+        v = np.where(np.isnan(v_raw), 0.0, np.clip(v_raw, 0.0, 1.0))
         own = self._sub_owners(sub_id)
         if isinstance(own, int):
             r = regions[own]

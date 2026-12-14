@@ -867,13 +867,16 @@ def test_trim_art_extra_occluders_and_multiset_key():
 
 
 def test_lights_inside_xy_batch_matches_scalar():
-    """_inside_xy_batch matches the per-triangle _inside_xy loop."""
+    """_inside_xy_batch matches the per-triangle _inside_xy loop, including degenerate triangles."""
     import numpy as np
 
     from dsfforza.convert import lights
 
     rng = np.random.default_rng(19)
     corners = rng.uniform(-1.0, 1.0, (80, 3, 3))
+    # Include a collapsed point triangle and a collinear segment outside typical ray XY AABBs.
+    corners[5] = np.array([[5.0, 5.0, 0.0], [5.0, 5.0, 0.0], [5.0, 5.0, 0.0]])
+    corners[12] = np.array([[0.0, 0.0, 0.01], [0.5, 0.5, 0.01], [1.0, 1.0, 0.01]])
     keys = [("tail", "L", False, i % 4) for i in range(len(corners))]
     z = corners[:, :, 2].mean(axis=1)
     for front in (False, True):
@@ -895,6 +898,102 @@ def test_lights_inside_xy_batch_matches_scalar():
             if hit.any():
                 want[id(r)] = keys[int(np.where(hit, depth, np.inf).argmin())]
         assert lights._inside_xy_batch(rs, corners, keys, z) == want
+
+
+def test_sub_uv_batch_clamps_nan_to_zero():
+    """sub_uv_batch matches scalar min(1.0, max(0.0, u)) by clamping NaN UVs to 0.0."""
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza_materials as fm
+
+    t = object.__new__(dm.Texturing)
+    sub = type("_Sub", (), {"lod": 0, "material": "interior"})()
+    m = fm.SubMaterial("interior", fm.INTERIOR, fm.INTERIOR, "textured", (0.0, 1.0, 0.0, 1.0), (0, 0, 1, 1))
+    reg = dm.Region(fm.INTERIOR, (0, 0, 64, 64), (16, 32), (64, 64))
+    t.resolved = {(id(None), id(sub)): m}
+    t.dropped = set()
+    t._dropped_by_sub = None
+    t.regions = {fm.INTERIOR: [reg]}
+    t.src_sizes = {fm.INTERIOR: (64, 64)}
+    t.size = (512, 512)
+    t.scale = {fm.INTERIOR: 1.0}
+    t.owners = {(id(sub), 0): 0}
+    t._owners_by_sub = None
+    t.material = lambda _s, _sub: dm.CHASSIS
+
+    raw_uv0 = np.array([[[float("nan"), float("nan")], [0.5, float("nan")], [float("inf"), -1.0]]], dtype=np.float64)
+    keep, uv_out, reg_idx, _ = t.sub_uv_batch(None, sub, np.array([0], dtype=np.int64), raw_uv0)
+    assert keep is None and reg_idx is None
+    assert np.isfinite(uv_out).all()
+    scalar_uvs, _ = t.triangle_uvs(None, sub, 0, [tuple(p) for p in raw_uv0[0].tolist()])
+    assert np.array_equal(uv_out[0], np.array(scalar_uvs, dtype=np.float64))
+
+
+def test_lenses_neighbours_preserves_sorted_cols_and_radius():
+    """lenses._neighbours returns ascending index cols matching np.linalg.norm < radius."""
+    import numpy as np
+
+    from dsfforza.convert import lenses
+
+    rng = np.random.default_rng(23)
+    pos = rng.uniform(-0.2, 0.2, (120, 3))
+    radius = 0.05
+    got = lenses._neighbours(pos, radius)
+    for rows, cols, near in got:
+        assert np.array_equal(cols, np.sort(cols))
+        want = np.linalg.norm(pos[rows][:, None] - pos[cols][None], axis=2) < radius
+        assert np.array_equal(near, want)
+
+
+def test_digital_dash_overflow_settle_on_identical_next_frame():
+    """A pixel overflowing count == CHANGES settles its final ev_col even when the next frame is identical."""
+    import numpy as np
+
+    from dsfforza.convert import digital_dash as dd
+
+    # Construct 6 frames for a 2x2 patch where pixel (0,0) changes CHANGES+1 times then holds steady.
+    base = np.zeros((2, 2, 3), dtype=np.uint8)
+    steps = [
+        np.full((2, 2, 3), 40, dtype=np.uint8),
+        np.full((2, 2, 3), 80, dtype=np.uint8),
+        np.full((2, 2, 3), 120, dtype=np.uint8),
+        np.full((2, 2, 3), 160, dtype=np.uint8),  # overflow: count == CHANGES (3)
+    ]
+    steps.append(steps[-1])  # identical reference on next frame (must settle ev_col[CHANGES-1] to 160/255)
+
+    def run_ref():
+        es = np.full((dd.CHANGES, 2, 2), -1, np.int32)
+        ec = np.zeros((dd.CHANGES, 2, 2, 3), np.float32)
+        cnt = np.zeros((2, 2), np.int32)
+        cur = base.copy()
+        thresh = np.uint8(int(dd.LIT_DIFFERENCE * 255) + 1)
+        inv255 = np.float32(1.0 / 255.0)
+        for k, crop in enumerate(steps):
+            on = (np.maximum(crop, base) - np.minimum(crop, base)).max(-1) >= thresh
+            chg = ((np.maximum(crop, cur) - np.minimum(crop, cur)).max(-1) >= thresh) & on
+            for lv in range(dd.CHANGES):
+                sel = chg & (cnt == lv)
+                es[lv][sel] = k
+                ec[lv][sel] = crop[sel].astype(np.float32) * inv255
+            stl = ~chg & on & (cnt > 0)
+            for lv in range(dd.CHANGES):
+                sel = stl & (cnt == lv + 1)
+                ec[lv][sel] = crop[sel].astype(np.float32) * inv255
+            cnt[chg] = np.minimum(cnt[chg] + 1, dd.CHANGES)
+            cur[chg] = crop[chg]
+        return es, ec, cnt
+
+    # Verify reference settles final ev_col to 160/255 and matches _accumulate_rpm_events.
+    es_ref, ec_ref, _ = run_ref()
+    assert np.allclose(ec_ref[dd.CHANGES - 1, 0, 0], 160.0 / 255.0)
+    # Test both identical-reference and distinct-copy identical frames after overflow.
+    for tail in (steps[-1], steps[-1].copy()):
+        stream = [((0, 2, 0, 2), f) for f in (*steps[:-1], tail)]
+        es_got, ec_got, flk_got = dd._accumulate_rpm_events(iter(stream), base)
+        assert np.array_equal(es_got, es_ref)
+        assert np.array_equal(ec_got, ec_ref)
+        assert not flk_got.any()
 
 
 def test_damage_closest_vertex_c_priority_and_symmetric_uv1():
