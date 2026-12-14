@@ -505,7 +505,7 @@ class _Surfaces:
     are not in it (rays pass through them)."""
 
     def __init__(self, sections, lod: int, atlases: fm.AtlasCache, lens_ids: set, settings: dict):
-        from dsfforza.formats.carbin import pool_arrays
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
         self.atlases = atlases
         pts_arrs, uv_arrs, kinds, colours, fams, rules, lamps = [], [], [], [], [], [], []
@@ -515,7 +515,7 @@ class _Surfaces:
                 if sub.lod != lod:
                     continue
                 m = _resolve(section, sub, atlases)
-                t_idx = sub.tri_array()
+                t_idx = sub_tri_array(sub)
                 n_tri = len(t_idx)
                 if not n_tri:
                     continue
@@ -1151,10 +1151,10 @@ def _lens_samples(section, sub, m, w: int, h: int):
     on the car (m, sqrt(area / distinct texels)) and each sample's (its triangle's: a lens
     subsection may hold fine and coarse lenses, m); None without any."""
     from dsfforza.convert import dsf_materials as dm
-    from dsfforza.formats.carbin import pool_arrays
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     pool = section.vertices_for(sub)
-    t_arr = sub.tri_array()
+    t_arr = sub_tri_array(sub)
     if not len(t_arr):
         return None
     pos_arr, nrm_arr, uv0_arr, *_ = pool_arrays(pool)

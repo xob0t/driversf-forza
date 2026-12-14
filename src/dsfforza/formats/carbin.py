@@ -100,13 +100,26 @@ def pool_arrays(pool: list[Vertex]):
             np.empty((0, 2), dtype=np.float64),
             None,
         )
+    v0 = pool[0]
     pos = np.array([v.position for v in pool], dtype=np.float64).reshape(n, 3)
-    nrm = np.array([v.normal for v in pool], dtype=np.float64).reshape(n, 3)
-    uv0 = np.array([v.uv0 for v in pool], dtype=np.float64).reshape(n, 2)
-    uv1 = np.array([v.uv1 for v in pool], dtype=np.float64).reshape(n, 2)
+    nrm = (
+        np.array([v.normal for v in pool], dtype=np.float64).reshape(n, 3)
+        if hasattr(v0, "normal")
+        else np.zeros((n, 3), dtype=np.float64)
+    )
+    uv0 = (
+        np.array([v.uv0 for v in pool], dtype=np.float64).reshape(n, 2)
+        if hasattr(v0, "uv0")
+        else np.zeros((n, 2), dtype=np.float64)
+    )
+    uv1 = (
+        np.array([v.uv1 for v in pool], dtype=np.float64).reshape(n, 2)
+        if hasattr(v0, "uv1")
+        else np.zeros((n, 2), dtype=np.float64)
+    )
     ao = (
         np.fromiter((v.extra[0] if v.extra else 0 for v in pool), dtype=np.uint8, count=n)
-        if any(v.extra for v in pool)
+        if hasattr(v0, "extra") and any(v.extra for v in pool)
         else None
     )
     res = (pos, nrm, uv0, uv1, ao)
@@ -117,6 +130,16 @@ def pool_arrays(pool: list[Vertex]):
             _POOL_ARRAYS.clear()
         _POOL_ARRAYS[pid] = (pool, res)
     return res
+
+
+def sub_tri_array(sub):
+    """Return `sub.tri_array()`, falling back to `sub.triangles()` for lightweight test stubs."""
+    fn = getattr(sub, "tri_array", None)
+    if fn is not None:
+        return fn()
+    import numpy as np
+
+    return np.array(sub.triangles(), dtype=np.int32).reshape(-1, 3)
 
 
 @dataclass

@@ -457,11 +457,11 @@ def yellow_lens(texel) -> bool:
 def _sub_texel_pts(m, pool, sub, tris, w: int, h: int, dsf_materials):
     import numpy as np
 
-    from dsfforza.formats.carbin import pool_arrays
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     if isinstance(m, dsf_materials.TileWrapped):
         return [[(u * w, v * h) for u, v in dsf_materials.triangle_uv(m, [pool[i].uv0 for i in t])] for t in tris]
-    t_arr = sub.tri_array()
+    t_arr = sub_tri_array(sub)
     if not len(t_arr):
         return np.empty((0, 3, 2), dtype=np.float64)
     uv0_arr = pool_arrays(pool)[2]

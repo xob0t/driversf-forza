@@ -787,7 +787,7 @@ def lod_triangles_split(sections, lod):
     static body keeps its cached depth buffers across split_trim_art and split_exposed."""
     import numpy as np
 
-    from dsfforza.formats.carbin import pool_arrays
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     static, dynamic = [], []
     for section in sections:
@@ -795,7 +795,7 @@ def lod_triangles_split(sections, lod):
         for sub in section.subsections:
             if sub.lod != lod or fm.classify(sub.material)[0] in (fm.GLASS, fm.SKIP):
                 continue
-            tris = sub.tri_array()
+            tris = sub_tri_array(sub)
             if len(tris):
                 dst.append(pool_arrays(section.vertices_for(sub))[0][tris])
     empty = np.zeros((0, 3, 3), dtype=np.float64)
@@ -807,14 +807,14 @@ def lod_triangles(sections, lod):
     skipped techniques), as an array (n, 3, 3)."""
     import numpy as np
 
-    from dsfforza.formats.carbin import pool_arrays
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     out = []
     for section in sections:
         for sub in section.subsections:
             if sub.lod != lod or fm.classify(sub.material)[0] in (fm.GLASS, fm.SKIP):
                 continue
-            tris = sub.tri_array()
+            tris = sub_tri_array(sub)
             if len(tris):
                 out.append(pool_arrays(section.vertices_for(sub))[0][tris])
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
@@ -932,7 +932,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                     continue
                 parts.setdefault(kinds[k], []).extend(tri)
             picked_arr = np.array(sorted(picked), dtype=np.intp)
-            p_sub = carbin.pool_arrays(pool)[0][sub.tri_array()[picked_arr]]
+            p_sub = carbin.pool_arrays(pool)[0][carbin.sub_tri_array(sub)[picked_arr]]
             e1_s, e2_s = p_sub[:, 1] - p_sub[:, 0], p_sub[:, 2] - p_sub[:, 0]
             cx = e1_s[:, 1] * e2_s[:, 2] - e1_s[:, 2] * e2_s[:, 1]
             cy = e1_s[:, 2] * e2_s[:, 0] - e1_s[:, 0] * e2_s[:, 2]

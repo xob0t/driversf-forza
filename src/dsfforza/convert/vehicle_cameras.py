@@ -146,7 +146,7 @@ def section_triangles(sections, place, lod: int | None = None):
     without it (or None), at its finest LOD."""
     import numpy as np
 
-    from dsfforza.formats.carbin import pool_arrays
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     dy, dz = place.dy, place.dz
     parts = []
@@ -159,7 +159,7 @@ def section_triangles(sections, place, lod: int | None = None):
         for sub in section.subsections:
             if sub.lod != use:
                 continue
-            t = sub.tri_array()
+            t = sub_tri_array(sub)
             if not len(t):
                 continue
             pool = section.vertices_for(sub)

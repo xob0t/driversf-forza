@@ -1352,7 +1352,7 @@ class Texturing:
         swatches: list[fm.SubMaterial] = []
         art_subs = {}  # id(sub) -> (section, sub, SubMaterial): trim artwork and detail (trim_art)
         detail_ids = set()  # id(sub) of the detail ones
-        from dsfforza.formats.carbin import pool_arrays
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
         for section, section_lods in work:
             not_cabin = not CABIN_SECTIONS.fullmatch(section.name)
@@ -1371,7 +1371,7 @@ class Texturing:
                     if technique in DETAIL_TECHNIQUES:
                         detail_ids.add(sid)
                     pool = section.vertices_for(sub)
-                    t_arr = sub.tri_array()
+                    t_arr = sub_tri_array(sub)
                     if not len(t_arr):
                         self.cutout.add(sid)
                         continue
@@ -1838,7 +1838,9 @@ class Texturing:
         w, h, rgba = self.atlases.get(m.family)
         image = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)  # read only here: no copy
         pool = section.vertices_for(sub)
-        ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, sub.tri_array(), w, h))
+        from dsfforza.formats.carbin import sub_tri_array
+
+        ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, sub_tri_array(sub), w, h))
         texels = image[ys, xs]
         opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
         colour = tuple(int(round(c)) for c in (opaque if len(opaque) else texels).mean(0))
