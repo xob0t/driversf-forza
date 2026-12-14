@@ -226,20 +226,18 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
     key += (round(ride_height, 5),)
     if key in _FIT_CACHE:
         return _FIT_CACHE[key]
+    from dsfforza.formats import carbin
+
     lod = min((sub.lod for s in car.body for sub in s.subsections if sub.lod > 0), default=1)
     parts = []
-    pools: dict[int, tuple[object, np.ndarray]] = {}
     for s in car.body:
         for sub in s.subsections:
             if sub.lod != lod:
                 continue
-            pool = s.vertices_for(sub)
-            pid = id(pool)
-            if pid not in pools:
-                pools[pid] = (pool, np.array([v.position for v in pool], dtype=np.float64).reshape(-1, 3))
-            t = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+            pos = carbin.pool_arrays(s.vertices_for(sub))[0]
+            t = sub.tri_array()
             if len(t):
-                parts.append(pools[pid][1][t])
+                parts.append(pos[t])
     tris = np.concatenate(parts) if parts else np.zeros((0, 3, 3), dtype=np.float64)
     bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
     fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))

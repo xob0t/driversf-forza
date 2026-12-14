@@ -184,16 +184,21 @@ def _face_parts(r, axis: int, sign: int, half: float) -> list[list[tuple]]:
 
 
 def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_cull: bool = False):
-    """_face_parts for many triangles at once: rel (T, 3, 3) eye-relative points.
+    """_face_parts for many triangles at once: rel (T, 3, 3) eye-relative points
+    (or a 3-tuple of contiguous (T, 3) coordinate arrays).
     Returns (parts (P, 3, 3) of screen (x, y, 1 / z), owner (P,) triangle index),
     ordered by triangle, then part. The same float operations as _face_parts; the
-    triangles crossing the near plane are clipped as _clip_near does (_clip_near_many).
+    triangles crossing the near plane are clipped as _clip_near_many does.
     With frustum_cull=True, whole triangles guaranteed outside [0, 2*half) are skipped
     before projection and sorting."""
     import numpy as np
 
     u_axis, v_axis = [a for a in range(3) if a != axis]
-    z = rel[:, :, axis] * sign
+    if isinstance(rel, tuple):
+        u_all, v_all, a_all = rel[u_axis], rel[v_axis], rel[axis]
+    else:
+        u_all, v_all, a_all = rel[:, :, u_axis], rel[:, :, v_axis], rel[:, :, axis]
+    z = a_all if sign == 1 else -a_all
     z0, z1, z2 = z[:, 0], z[:, 1], z[:, 2]
     live = np.maximum(np.maximum(z0, z1), z2) >= NEAR_PLANE
     if skip is not None:
@@ -202,8 +207,8 @@ def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_
     whole_mask = live & ~crossing
     if whole_mask.any():
         whole_idx = np.flatnonzero(whole_mask)
-        u_w = rel[whole_idx, :, u_axis]
-        v_w = rel[whole_idx, :, v_axis]
+        u_w = u_all[whole_idx]
+        v_w = v_all[whole_idx]
         z_w = z[whole_idx]
         if frustum_cull:
             zm = z_w * (1.0 + 2.0 / half)
@@ -215,26 +220,37 @@ def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_
             )
             keep_w = ~off
             whole = whole_idx[keep_w]
-            uvz_w = np.stack((u_w[keep_w], v_w[keep_w], z_w[keep_w]), axis=-1)
+            u_w, v_w, z_w = u_w[keep_w], v_w[keep_w], z_w[keep_w]
         else:
             whole = whole_idx
-            uvz_w = np.stack((u_w, v_w, z_w), axis=-1)
     else:
         whole = np.empty(0, dtype=np.intp)
-        uvz_w = np.empty((0, 3, 3), dtype=np.float64)
+        u_w = v_w = z_w = np.empty((0, 3), dtype=np.float64)
     cross = np.flatnonzero(crossing)
     if len(cross):
-        face = np.stack((rel[cross, :, u_axis], rel[cross, :, v_axis], z[cross]), axis=-1)
+        uvz_w = np.empty((len(whole), 3, 3), dtype=np.float64)
+        uvz_w[..., 0] = u_w
+        uvz_w[..., 1] = v_w
+        uvz_w[..., 2] = z_w
+        face = np.empty((len(cross), 3, 3), dtype=np.float64)
+        face[..., 0] = u_all[cross]
+        face[..., 1] = v_all[cross]
+        face[..., 2] = z[cross]
         clipped, which = _clip_near_many(face)
         uvz = np.concatenate((uvz_w, clipped))
         owner = np.concatenate((whole, cross[which]))
         # By triangle, then part: an owner's parts are consecutive and in order.
         order = np.argsort(owner, kind="stable")
         uvz, owner = uvz[order], owner[order]
+        u, v, zz = uvz[..., 0], uvz[..., 1], uvz[..., 2]
     else:
-        uvz, owner = uvz_w, whole
-    u, v, zz = uvz[..., 0], uvz[..., 1], uvz[..., 2]
-    return np.stack((half + half * u / zz, half - half * v / zz, 1 / zz), axis=-1), owner
+        owner = whole
+        u, v, zz = u_w, v_w, z_w
+    out = np.empty((len(owner), 3, 3), dtype=np.float64)
+    out[..., 0] = half + half * u / zz
+    out[..., 1] = half - half * v / zz
+    out[..., 2] = 1 / zz
+    return out, owner
 
 
 def _clip_near_many(face):
@@ -318,6 +334,31 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
         for side_h in sides:
             sel = np.flatnonzero((tw == side_w) & (th == side_h))
             if not len(sel):
+                continue
+            if side_w == 1 and side_h == 1 and bool((nx[sel] == 1).all() and (ny[sel] == 1).all()):
+                p = drawn[sel]
+                x = x0[p]
+                y = y0[p]
+                xc, yc = x + 0.5, y + 0.5
+                qx_xc, rx_xc, px_xc = qx[p] - xc, rx[p] - xc, px[p] - xc
+                ry_yc, qy_yc, py_yc = ry[p] - yc, qy[p] - yc, py[p] - yc
+                a = area[p]
+                w0 = (qx_xc * ry_yc - qy_yc * rx_xc) / a
+                w1 = (rx_xc * py_yc - ry_yc * px_xc) / a
+                w2 = np.subtract(1, w0)
+                w2 -= w1
+                f = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))
+                if not len(f):
+                    continue
+                n = p[f]
+                covered[n] = True
+                w = w0[f] * pw[n] + w1[f] * qw[n] + w2[f] * rw[n]
+                keep = w > 0
+                if keep.any():
+                    fk = f[keep]
+                    frags_k.append(y[fk] * resolution + x[fk])
+                    frags_w.append(w[keep])
+                    frags_n.append(n[keep])
                 continue
             # One work item per tile: (part, tile column, tile row).
             count = nx[sel] * ny[sel]
@@ -411,8 +452,8 @@ def visible_triangles(
             if sub.lod != 0:
                 continue
             if pool is None:
-                pool = np.array([v.position for v in s.lod0_vertices], dtype=np.float64).reshape(-1, 3)
-            t = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+                pool = carbin.pool_arrays(s.lod0_vertices)[0]
+            t = sub.tri_array().astype(np.int64, copy=False)
             blocks.append(((si, ui), len(t)))
             points.append(pool[t])
             vertex_ids.append(t + vertex_base)
@@ -421,16 +462,23 @@ def visible_triangles(
     if not blocks:
         return {}
     points, vertex_ids, glass = np.concatenate(points), np.concatenate(vertex_ids), np.concatenate(glass)
+    pts_x = np.ascontiguousarray(points[..., 0])
+    pts_y = np.ascontiguousarray(points[..., 1])
+    pts_z = np.ascontiguousarray(points[..., 2])
     seen = glass.copy()
     half = resolution / 2
+    near_sq = near_keep * near_keep
     for eye in eyes:
-        rel = points - np.array(eye, dtype=np.float64)
-        x, y, z = rel[..., 0], rel[..., 1], rel[..., 2]
-        seen[(x * x + y * y + z * z).min(axis=1) < near_keep * near_keep] = True
+        ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
+        rx = pts_x - ex
+        ry = pts_y - ey
+        rz = pts_z - ez
+        seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
+        rel_xyz = (rx, ry, rz)
         for axis, sign in CUBE_FACES:
             ids = np.full(resolution * resolution, -1, dtype=np.int64)
             depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
-            parts, owner = _screen_parts(rel, axis, sign, half, glass, frustum_cull=True)
+            parts, owner = _screen_parts(rel_xyz, axis, sign, half, glass, frustum_cull=True)
             covered, bbox = _raster(parts, owner, resolution, depth, ids)
             seen[ids[ids >= 0]] = True
             # A triangle that covered no pixel centre: the pixel under the centroid of

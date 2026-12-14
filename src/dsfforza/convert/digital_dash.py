@@ -379,41 +379,46 @@ def _blur(a, weight, sigma: float):
     r = int(math.ceil(3 * sigma))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
     h, w, c = a.shape
-    ys = np.flatnonzero(weight.any(axis=1))
+    nz = (weight != 0) & (a != 0).any(axis=-1)
+    ys = np.flatnonzero(nz.any(axis=1))
     if not len(ys):
         return np.zeros((h, w, c), np.float32)
-    xs = np.flatnonzero(weight.any(axis=0))
-    y0, y1 = max(0, int(ys[0]) - r), min(h, int(ys[-1]) + 1 + r)
-    x0, x1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
-    sh, sw = y1 - y0, x1 - x0
-    w_sub = weight[y0:y1, x0:x1]
-    buf = np.empty((sh, sw, c + 1), np.float32)
-    buf[..., :c] = a[y0:y1, x0:x1] * w_sub[..., None]
+    xs = np.flatnonzero(nz.any(axis=0))
+    # Output can be nonzero only within radius r of nz; computing those pixels needs
+    # weight within radius r of the output box (at most 2*r around nz).
+    oy0, oy1 = max(0, int(ys[0]) - r), min(h, int(ys[-1]) + 1 + r)
+    ox0, ox1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
+    iy0, iy1 = max(0, oy0 - r), min(h, oy1 + r)
+    ix0, ix1 = max(0, ox0 - r), min(w, ox1 + r)
+    w_sub = weight[iy0:iy1, ix0:ix1]
+    buf = np.empty((iy1 - iy0, ix1 - ix0, c + 1), np.float32)
+    buf[..., :c] = a[iy0:iy1, ix0:ix1] * w_sub[..., None]
     buf[..., c] = w_sub
-    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit
-    # while reusing a single scratch buffer and skipping empty border margins outside weight > 0.
+    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
     m = len(k)
-    scratch = np.empty_like(buf)
-    for axis in (0, 1):
-        pad = [(0, 0)] * 3
-        pad[axis] = (r, r)
-        p = np.pad(buf, pad)
-        n = buf.shape[axis]
-        acc = np.zeros_like(buf)
-        if axis == 0:
-            for t in range(m):
-                np.multiply(p[t : t + n], k[t], out=scratch)
-                acc += scratch
-        else:
-            for t in range(m):
-                np.multiply(p[:, t : t + n], k[t], out=scratch)
-                acc += scratch
-        buf = acc
-    res = buf[..., :c] / np.maximum(buf[..., c : c + 1], np.float32(1e-6))
-    if y0 == 0 and y1 == h and x0 == 0 and x1 == w:
+    top_pad = r - (oy0 - iy0)
+    bot_pad = r - (iy1 - oy1)
+    p0 = np.pad(buf, ((top_pad, bot_pad), (0, 0), (0, 0)))
+    oh, iw = oy1 - oy0, ix1 - ix0
+    acc0 = np.zeros((oh, iw, c + 1), np.float32)
+    scratch0 = np.empty_like(acc0)
+    for t in range(m):
+        np.multiply(p0[t : t + oh], k[t], out=scratch0)
+        acc0 += scratch0
+    left_pad = r - (ox0 - ix0)
+    right_pad = r - (ix1 - ox1)
+    p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
+    ow = ox1 - ox0
+    acc1 = np.zeros((oh, ow, c + 1), np.float32)
+    scratch1 = np.empty_like(acc1)
+    for t in range(m):
+        np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
+        acc1 += scratch1
+    res = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+    if oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w:
         return res
     out = np.zeros((h, w, c), np.float32)
-    out[y0:y1, x0:x1] = res
+    out[oy0:oy1, ox0:ox1] = res
     return out
 
 
@@ -1150,8 +1155,8 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     if getattr(dash, "quad_cache", None) is not None:
         dash.quad_cache.layers.clear()
         dash.quad_cache.size = 0
-    frames_iter = ds.iter_frames_rgb(dash, frame_drawables, RT_W, view=view)
-    base_u8 = next(frames_iter)
+    frames_iter = ds.iter_frame_diffs_rgb(dash, frame_drawables, RT_W, view=view)
+    _, base_u8 = next(frames_iter)
     base1 = base_u8.astype(np.float32) * np.float32(1.0 / 255.0)
     hgt, wid = base1.shape[:2]
     ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
@@ -1160,37 +1165,55 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     flicker = np.zeros((hgt, wid), bool)
     if meters:
         # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
-        thresh_u8 = int(LIT_DIFFERENCE * 255) + 1
-        cur_u8 = base_u8.copy()
-        prev_raw = base_u8
+        thresh_u8 = np.uint8(int(LIT_DIFFERENCE * 255) + 1)
         inv255 = np.float32(1.0 / 255.0)
-        for k, raw_img in enumerate(frames_iter):
-            if raw_img is prev_raw:
+        cur_u8 = None
+        prev_crop = None
+        for k, (box, crop) in enumerate(frames_iter):
+            if box is None or crop is None:
                 continue
-            prev_raw = raw_img
-            diff_b = np.maximum(raw_img, base_u8)
-            diff_b -= np.minimum(raw_img, base_u8)
-            on = diff_b.max(-1) >= thresh_u8
-            flicker |= (count > 0) & ~on
-            diff_c = np.maximum(raw_img, cur_u8)
-            diff_c -= np.minimum(raw_img, cur_u8)
-            changed = (diff_c.max(-1) >= thresh_u8) & on
-            if changed.any():
+            dx0, dx1, dy0, dy1 = box
+            if cur_u8 is None:
+                cur_u8 = base_u8[dy0:dy1, dx0:dx1].copy()
+                base_crop = base_u8[dy0:dy1, dx0:dx1]
+                prev_crop = base_crop
+                diff_buf = np.empty_like(base_crop)
+                min_buf = np.empty_like(base_crop)
+                ev_step_sub = ev_step[:, dy0:dy1, dx0:dx1]
+                ev_col_sub = ev_col[:, dy0:dy1, dx0:dx1]
+                count_sub = count[dy0:dy1, dx0:dx1]
+                flicker_sub = flicker[dy0:dy1, dx0:dx1]
+            if crop is prev_crop:
+                continue
+            prev_crop = crop
+            np.maximum(crop, base_crop, out=diff_buf)
+            np.minimum(crop, base_crop, out=min_buf)
+            diff_buf -= min_buf
+            on = (diff_buf[..., 0] >= thresh_u8) | (diff_buf[..., 1] >= thresh_u8) | (diff_buf[..., 2] >= thresh_u8)
+            flicker_sub |= (count_sub > 0) & ~on
+            np.maximum(crop, cur_u8, out=diff_buf)
+            np.minimum(crop, cur_u8, out=min_buf)
+            diff_buf -= min_buf
+            changed = (
+                (diff_buf[..., 0] >= thresh_u8) | (diff_buf[..., 1] >= thresh_u8) | (diff_buf[..., 2] >= thresh_u8)
+            ) & on
+            has_changed = bool(changed.any())
+            if has_changed:
                 for level in range(CHANGES):
-                    sel = changed & (count == level)
+                    sel = changed & (count_sub == level)
                     if sel.any():
-                        ev_step[level][sel] = k
-                        ev_col[level][sel] = raw_img[sel].astype(np.float32) * inv255
+                        ev_step_sub[level][sel] = k
+                        ev_col_sub[level][sel] = crop[sel].astype(np.float32) * inv255
             # while a pixel settles (fades in) its latest colour refines the change
-            settle = ~changed & on & (count > 0)
+            settle = ~changed & on & (count_sub > 0)
             if settle.any():
                 for level in range(CHANGES):
-                    sel = settle & (count == level + 1)
+                    sel = settle & (count_sub == level + 1)
                     if sel.any():
-                        ev_col[level][sel] = raw_img[sel].astype(np.float32) * inv255
-            if changed.any():
-                count[changed] = np.minimum(count[changed] + 1, CHANGES)
-                cur_u8[changed] = raw_img[changed]
+                        ev_col_sub[level][sel] = crop[sel].astype(np.float32) * inv255
+            if has_changed:
+                count_sub[changed] = np.minimum(count_sub[changed] + 1, CHANGES)
+                cur_u8[changed] = crop[changed]
     del frames_iter, frame_drawables
     if getattr(dash, "quad_cache", None) is not None:
         dash.quad_cache.layers.clear()

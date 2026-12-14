@@ -953,6 +953,20 @@ def side_depth(pts: np.ndarray, centre: np.ndarray, outboard: float, extent: flo
     return depth, origin
 
 
+_BARY_CACHE: dict[int, np.ndarray] = {}
+
+
+def _bary_weights(n: int) -> np.ndarray:
+    w = _BARY_CACHE.get(n)
+    if w is None:
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = i + j <= n
+        a, b = i[keep] / n, j[keep] / n
+        w = np.stack((1 - a - b, a, b), axis=1)
+        _BARY_CACHE[n] = w
+    return w
+
+
 def _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid):
     fi0, fi1, ui0, ui1 = tri_bounds
     keep = [
@@ -1003,43 +1017,45 @@ def _side_depth_from_tris(
         np.clip(np.floor((sel[:, :, 1].max(axis=1) - oy) * inv_cell).astype(np.int64), 0, n_grid - 1),
     )
     tri_all_in = (sel.min(axis=1) >= lo).all(axis=1) & (sel.max(axis=1) <= hi).all(axis=1)
+    # Process outer-fender triangles first so depth_grid fills before culling inboard/underbody geometry.
+    outer = tri_max_x >= face - 0.05
     total_pts = 0
-    for n in np.unique(ns):
-        idx_n = np.flatnonzero(ns == n)
-        if total_pts >= 20 and n >= 4:
-            idx_n = _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid)
-            if not len(idx_n):
-                continue
-        tri, all_in_n = sel[idx_n], tri_all_in[idx_n]
-        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-        keep = i + j <= n
-        a, b = i[keep] / n, j[keep] / n
-        w = np.stack((1 - a - b, a, b), axis=1)
-        chunk_t = max(1, 200_000 // max(1, len(w)))
-        for start in range(0, len(tri), chunk_t):
-            tc = tri[start : start + chunk_t]
-            px, py, pz = (w @ tc[:, :, 0].T).ravel(), (w @ tc[:, :, 1].T).ravel(), (w @ tc[:, :, 2].T).ravel()
-            if all_in_n[start : start + chunk_t].all():
-                total_pts += len(px)
-            else:
-                in_box = (px >= lo0) & (px <= hi0) & (py >= lo1) & (py <= hi1) & (pz >= lo2) & (pz <= hi2)
-                cnt = int(in_box.sum())
-                if not cnt:
+    for pass_mask in (outer, ~outer):
+        if not pass_mask.any():
+            continue
+        for n in np.unique(ns[pass_mask]):
+            idx_n = np.flatnonzero(pass_mask & (ns == n))
+            if total_pts >= 20 and n >= 2:
+                idx_n = _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid)
+                if not len(idx_n):
                     continue
-                total_pts += cnt
-                px, py, pz = px[in_box], py[in_box], pz[in_box]
-            x = px * outboard
-            fi = np.floor((pz - oz) * inv_cell).astype(np.int64)
-            ui = np.floor((py - oy) * inv_cell).astype(np.int64)
-            ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid)
-            if ok.any():
-                flat_idx, x_ok = fi[ok] * n_grid + ui[ok], x[ok]
-                above = x_ok > depth_flat[flat_idx]
-                if above.any():
-                    x_ab, fi_ab = x_ok[above], flat_idx[above]
-                    keep_ab = ~(((pz[ok][above] - cz) ** 2 + (py[ok][above] - cy) ** 2 < r2) & (x_ab < face))
-                    if keep_ab.any():
-                        np.maximum.at(depth_flat, fi_ab[keep_ab], x_ab[keep_ab])
+            tri, all_in_n = sel[idx_n], tri_all_in[idx_n]
+            w = _bary_weights(int(n))
+            chunk_t = max(1, 200_000 // max(1, len(w)))
+            for start in range(0, len(tri), chunk_t):
+                tc = tri[start : start + chunk_t]
+                px, py, pz = (w @ tc[:, :, 0].T).ravel(), (w @ tc[:, :, 1].T).ravel(), (w @ tc[:, :, 2].T).ravel()
+                if all_in_n[start : start + chunk_t].all():
+                    total_pts += len(px)
+                else:
+                    in_box = (px >= lo0) & (px <= hi0) & (py >= lo1) & (py <= hi1) & (pz >= lo2) & (pz <= hi2)
+                    cnt = int(in_box.sum())
+                    if not cnt:
+                        continue
+                    total_pts += cnt
+                    px, py, pz = px[in_box], py[in_box], pz[in_box]
+                x = px * outboard
+                fi = np.floor((pz - oz) * inv_cell).astype(np.int64)
+                ui = np.floor((py - oy) * inv_cell).astype(np.int64)
+                ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid)
+                if ok.any():
+                    flat_idx, x_ok = fi[ok] * n_grid + ui[ok], x[ok]
+                    above = x_ok > depth_flat[flat_idx]
+                    if above.any():
+                        x_ab, fi_ab = x_ok[above], flat_idx[above]
+                        keep_ab = ~(((pz[ok][above] - cz) ** 2 + (py[ok][above] - cy) ** 2 < r2) & (x_ab < face))
+                        if keep_ab.any():
+                            np.maximum.at(depth_flat, fi_ab[keep_ab], x_ab[keep_ab])
     if total_pts < 20:
         return None
     depth_grid[np.isinf(depth_grid)] = np.nan
