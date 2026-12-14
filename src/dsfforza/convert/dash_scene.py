@@ -912,11 +912,32 @@ class Canvas:
         r0, r1 = min(self.rows[0] // ss, h), min(-(-self.rows[1] // ss), h)
         r1 = max(r0, r1)
         out = np.zeros((h, w, 4 if alpha else 3), np.uint8)
-        img = self.rgb[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss, 3).mean((1, 3))
+        if r1 <= r0:
+            return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
+        if ss == 1:
+            img = self.rgb[r0:r1]
+        elif ss == 2:
+            b = self.rgb[r0 * 2 : r1 * 2].reshape(r1 - r0, 2, w, 2, 3)
+            img = b[:, 0, :, 0] + b[:, 0, :, 1]
+            img += b[:, 1, :, 0]
+            img += b[:, 1, :, 1]
+            img *= np.float32(0.25)
+        else:
+            img = self.rgb[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss, 3).mean((1, 3))
         if not alpha:
-            out[r0:r1] = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+            scaled = np.clip(img, np.float32(0.0), np.float32(1.0))
+            scaled *= np.float32(255.0)
+            scaled += np.float32(0.5)
+            out[r0:r1] = scaled.astype(np.uint8)
             return Image.fromarray(out)
-        a = self.alpha[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss).mean((1, 3))
+        if ss == 1:
+            a = self.alpha[r0:r1]
+        elif ss == 2:
+            ba = self.alpha[r0 * 2 : r1 * 2].reshape(r1 - r0, 2, w, 2)
+            a = (ba[:, 0, :, 0] + ba[:, 0, :, 1]) + (ba[:, 1, :, 0] + ba[:, 1, :, 1])
+            a *= np.float32(0.25)
+        else:
+            a = self.alpha[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss).mean((1, 3))
         rgb = np.where(a[..., None] > 1e-6, img / np.maximum(a[..., None], 1e-6), 0.0)
         band = np.concatenate([np.clip(rgb, 0, 1), np.clip(a, 0, 1)[..., None]], -1)
         out[r0:r1] = (band * 255 + 0.5).astype(np.uint8)

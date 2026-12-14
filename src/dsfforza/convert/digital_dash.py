@@ -393,27 +393,40 @@ def _blur(a, weight, sigma: float):
     buf = np.empty((iy1 - iy0, ix1 - ix0, c + 1), np.float32)
     buf[..., :c] = a[iy0:iy1, ix0:ix1] * w_sub[..., None]
     buf[..., c] = w_sub
-    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
+    # L2-cache-tiled in-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
     m = len(k)
     top_pad = r - (oy0 - iy0)
     bot_pad = r - (iy1 - oy1)
     p0 = np.pad(buf, ((top_pad, bot_pad), (0, 0), (0, 0)))
     oh, iw = oy1 - oy0, ix1 - ix0
-    acc0 = np.zeros((oh, iw, c + 1), np.float32)
-    scratch0 = np.empty_like(acc0)
-    for t in range(m):
-        np.multiply(p0[t : t + oh], k[t], out=scratch0)
-        acc0 += scratch0
+    ow = ox1 - ox0
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
-    p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
-    ow = ox1 - ox0
-    acc1 = np.zeros((oh, ow, c + 1), np.float32)
-    scratch1 = np.empty_like(acc1)
-    for t in range(m):
-        np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
-        acc1 += scratch1
-    res = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+    # Process horizontal strips of rows so both passes stay in L2 cache.
+    strip = max(1, 65_536 // max(1, max(iw, ow) * (c + 1)))
+    res = np.empty((oh, ow, c), np.float32)
+    acc0 = np.empty((strip, iw, c + 1), np.float32)
+    scr0 = np.empty((strip, iw, c + 1), np.float32)
+    p1 = np.zeros((strip, iw + left_pad + right_pad, c + 1), np.float32)
+    acc1 = np.empty((strip, ow, c + 1), np.float32)
+    scr1 = np.empty((strip, ow, c + 1), np.float32)
+    for y0 in range(0, oh, strip):
+        sh = min(strip, oh - y0)
+        a0 = acc0[:sh]
+        s0 = scr0[:sh]
+        a0.fill(0.0)
+        for t in range(m):
+            np.multiply(p0[y0 + t : y0 + t + sh], k[t], out=s0)
+            a0 += s0
+        p1s = p1[:sh]
+        p1s[:, left_pad : left_pad + iw] = a0
+        a1 = acc1[:sh]
+        s1 = scr1[:sh]
+        a1.fill(0.0)
+        for t in range(m):
+            np.multiply(p1s[:, t : t + ow], k[t], out=s1)
+            a1 += s1
+        res[y0 : y0 + sh] = a1[..., :c] / np.maximum(a1[..., c : c + 1], np.float32(1e-6))
     if oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w:
         return res
     out = np.zeros((h, w, c), np.float32)
@@ -1191,43 +1204,52 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 cur_u8 = base_u8[dy0:dy1, dx0:dx1].copy()
                 base_crop = base_u8[dy0:dy1, dx0:dx1]
                 prev_crop = base_crop
-                diff_buf = np.empty_like(base_crop)
-                min_buf = np.empty_like(base_crop)
                 ev_step_sub = ev_step[:, dy0:dy1, dx0:dx1]
                 ev_col_sub = ev_col[:, dy0:dy1, dx0:dx1]
                 count_sub = count[dy0:dy1, dx0:dx1]
                 flicker_sub = flicker[dy0:dy1, dx0:dx1]
             if crop is prev_crop:
                 continue
+            # Pixels identical to the previous frame cannot flip on/changed/flicker or refine ev_col.
+            diff_p = (
+                (crop[..., 0] != prev_crop[..., 0])
+                | (crop[..., 1] != prev_crop[..., 1])
+                | (crop[..., 2] != prev_crop[..., 2])
+            )
             prev_crop = crop
-            np.maximum(crop, base_crop, out=diff_buf)
-            np.minimum(crop, base_crop, out=min_buf)
-            diff_buf -= min_buf
-            on = (diff_buf[..., 0] >= thresh_u8) | (diff_buf[..., 1] >= thresh_u8) | (diff_buf[..., 2] >= thresh_u8)
-            flicker_sub |= (count_sub > 0) & ~on
-            np.maximum(crop, cur_u8, out=diff_buf)
-            np.minimum(crop, cur_u8, out=min_buf)
-            diff_buf -= min_buf
-            changed = (
-                (diff_buf[..., 0] >= thresh_u8) | (diff_buf[..., 1] >= thresh_u8) | (diff_buf[..., 2] >= thresh_u8)
-            ) & on
-            has_changed = bool(changed.any())
+            if not diff_p.any():
+                continue
+            py_m, px_m = np.nonzero(diff_p)
+            cp = crop[py_m, px_m]
+            bp = base_crop[py_m, px_m]
+            up = cur_u8[py_m, px_m]
+            db = np.maximum(cp, bp) - np.minimum(cp, bp)
+            on_m = (db[:, 0] >= thresh_u8) | (db[:, 1] >= thresh_u8) | (db[:, 2] >= thresh_u8)
+            cnt_m = count_sub[py_m, px_m]
+            flk = (cnt_m > 0) & ~on_m
+            if flk.any():
+                flicker_sub[py_m[flk], px_m[flk]] = True
+            du = np.maximum(cp, up) - np.minimum(cp, up)
+            chg_m = ((du[:, 0] >= thresh_u8) | (du[:, 1] >= thresh_u8) | (du[:, 2] >= thresh_u8)) & on_m
+            has_changed = bool(chg_m.any())
             if has_changed:
                 for level in range(CHANGES):
-                    sel = changed & (count_sub == level)
+                    sel = chg_m & (cnt_m == level)
                     if sel.any():
-                        ev_step_sub[level][sel] = k
-                        ev_col_sub[level][sel] = crop[sel].astype(np.float32) * inv255
+                        ys_s, xs_s = py_m[sel], px_m[sel]
+                        ev_step_sub[level, ys_s, xs_s] = k
+                        ev_col_sub[level, ys_s, xs_s] = cp[sel].astype(np.float32) * inv255
             # while a pixel settles (fades in) its latest colour refines the change
-            settle = ~changed & on & (count_sub > 0)
-            if settle.any():
+            settle_m = ~chg_m & on_m & (cnt_m > 0)
+            if settle_m.any():
                 for level in range(CHANGES):
-                    sel = settle & (count_sub == level + 1)
+                    sel = settle_m & (cnt_m == level + 1)
                     if sel.any():
-                        ev_col_sub[level][sel] = crop[sel].astype(np.float32) * inv255
+                        ev_col_sub[level, py_m[sel], px_m[sel]] = cp[sel].astype(np.float32) * inv255
             if has_changed:
-                count_sub[changed] = np.minimum(count_sub[changed] + 1, CHANGES)
-                cur_u8[changed] = crop[changed]
+                ys_c, xs_c = py_m[chg_m], px_m[chg_m]
+                count_sub[ys_c, xs_c] = np.minimum(cnt_m[chg_m] + 1, CHANGES)
+                cur_u8[ys_c, xs_c] = cp[chg_m]
     del frames_iter, frame_drawables
     if getattr(dash, "quad_cache", None) is not None:
         dash.quad_cache.layers.clear()
@@ -1246,7 +1268,9 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     segments, covered = bar_segments(base1, ev_step, ev_col, shown, detail, cell_px)
     rest_step = ev_step.copy()  # what the segments leave to the cells
     rest_step[:, covered] = -1
-    rest_detail = static_detail(base1, rest_step, shown, cell_px)  # for bar_cells and edge_pieces
+    rest_detail = (
+        static_detail(base1, rest_step, shown, cell_px) if covered.any() else detail
+    )  # for bar_cells and edge_pieces
     g_rest, g_col, g_step, lit = bar_cells(base1, rest_step, ev_col, shown, cell_px, covered, rest_detail)
     # lit pixels in no drawn cell (cells mostly off the display, or hardly changing)
     in_cell = np.repeat(np.repeat(lit, cell_px, 0), cell_px, 1)[:hgt, :wid] | covered

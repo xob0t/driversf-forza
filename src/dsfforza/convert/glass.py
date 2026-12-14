@@ -37,7 +37,6 @@ import contextlib
 import itertools
 import math
 import re
-import struct
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -638,15 +637,34 @@ class _Pane:
         w = _bary(q, p)
         if w is None:
             return best
-        miss = max(0.0, -min(w))
-        pos = tuple(sum(w[n] * pts[n][c] for n in range(3)) for c in range(3))
-        wc = [max(0.0, x) for x in w]
-        total = sum(wc) or 1.0
-        nrm = _unit(tuple(sum(wc[n] / total * normals[n][c] for n in range(3)) for c in range(3)))
-        key = (round(miss, 4), _dot(pos, self.out))
-        if best is None or key < best[0]:
-            return (key, pos, nrm or self.out)
-        return best
+        w0, w1, w2 = w
+        mn = w0 if w0 <= w1 else w1
+        mn = min(mn, w2)
+        miss = -mn if mn < 0.0 else 0.0
+        p0, p1, p2 = pts
+        pos = (
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            w0 * p0[2] + w1 * p1[2] + w2 * p2[2],
+        )
+        out = self.out
+        key = (round(miss, 4), pos[0] * out[0] + pos[1] * out[1] + pos[2] * out[2])
+        if best is not None and not (key < best[0]):
+            return best
+        c0 = w0 if w0 > 0.0 else 0.0
+        c1 = w1 if w1 > 0.0 else 0.0
+        c2 = w2 if w2 > 0.0 else 0.0
+        total = (c0 + c1 + c2) or 1.0
+        c0, c1, c2 = c0 / total, c1 / total, c2 / total
+        n0, n1, n2 = normals
+        nrm = _unit(
+            (
+                c0 * n0[0] + c1 * n1[0] + c2 * n2[0],
+                c0 * n0[1] + c1 * n1[1] + c2 * n2[1],
+                c0 * n0[2] + c1 * n1[2] + c2 * n2[2],
+            )
+        )
+        return (key, pos, nrm or out)
 
     def lift(self, p):
         """(position, normal) on the glass under plane point p, LIFT inside it;
@@ -908,28 +926,72 @@ def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[Ho
     (HostWindow.exterior) that faces like it (_sideways) and, for side glass,
     lies on its side: a record can hold the glass's edge strips, or the
     chassis record several panes."""
+    import numpy as np
+
     from dsfforza.convert.damage import load_mesh
-    from dsfforza.convert.damage.core import _angles_of, _normal_of
     from dsfforza.formats import vehicle_mesh as vm
 
     mesh = load_mesh(stream, vehc)
     chosen = {k for lod in mesh.parts[0].lods if lod.mask == 64 for k in lod.submodels}
     groups: dict[tuple, list] = defaultdict(list)
+    vb_cache: dict = {}
+    two_pi = 2.0 * math.pi
     for k in sorted(chosen):
         sub = mesh.submodels[k]
         vb = mesh.vertex_buffers.get(sub.vertex_buffer)
         if sub.material != INTERIOR_GLASS or vb is None:
             continue
-        ib = mesh.index_buffers[sub.index_buffer]
-        e0, e5, e8, e9 = vb.elements[0], vb.element(5), vb.element(8), vb.element(9)
-        for t in range(sub.first_index, sub.first_index + sub.index_count, 3):
-            idx = [sub.base_vertex + struct.unpack_from("<H", ib, (t + j) * 2)[0] for j in range(3)]
-            pts = tuple(vm.position(vb, i) for i in idx)
-            uvs = tuple(tuple(vb.read(e8, i)[:2]) for i in idx)
-            skies = tuple(vb.read(e0, i)[3] / 4096 for i in idx)
-            # Semantic 5 bytes 0, 1: the normal's angles, decoded as the vertex shader does.
-            normals = tuple(_normal_of(*_angles_of(*vb.read(e5, i)[:2])) for i in idx) if e5 else None
-            groups[tuple(vb.read(e9, idx[0])[:2])].append((pts, uvs, skies, normals))
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        cached = vb_cache.get(vb.uid)
+        if cached is None:
+            raw0 = vm.element_array(vb, vb.elements[0]).astype(np.float64) * vm.POSITION_SCALE
+            pos_arr = raw0[:, :3]
+            sky_arr = raw0[:, 3]
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            e5 = vb.element(5)
+            if e5 is not None:
+                b5 = vm.element_array(vb, e5)[:, :2].astype(np.float64)
+                a0 = b5[:, 0] / 255.0 * two_pi - math.pi
+                a1 = b5[:, 1] / 255.0 * two_pi - math.pi
+                sa0 = np.sin(a0)
+                nrm_arr = np.column_stack((sa0 * np.sin(a1), np.cos(a0), sa0 * np.cos(a1)))
+            else:
+                nrm_arr = None
+            cached = (pos_arr, sky_arr, uv_arr, s9_arr, nrm_arr)
+            vb_cache[vb.uid] = cached
+        pos_arr, sky_arr, uv_arr, s9_arr, nrm_arr = cached
+        pts_l = pos_arr[tris].tolist()
+        uvs_l = uv_arr[tris].tolist()
+        sky_l = sky_arr[tris].tolist()
+        s9_l = s9_arr[tris[:, 0]].tolist()
+        nrm_l = nrm_arr[tris].tolist() if nrm_arr is not None else None
+        if nrm_l is not None:
+            for p, u, sk, s9, nrm in zip(pts_l, uvs_l, sky_l, s9_l, nrm_l, strict=True):
+                groups[(s9[0], s9[1])].append(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        ((u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])),
+                        (sk[0], sk[1], sk[2]),
+                        (
+                            (nrm[0][0], nrm[0][1], nrm[0][2]),
+                            (nrm[1][0], nrm[1][1], nrm[1][2]),
+                            (nrm[2][0], nrm[2][1], nrm[2][2]),
+                        ),
+                    )
+                )
+        else:
+            for p, u, sk, s9 in zip(pts_l, uvs_l, sky_l, s9_l, strict=True):
+                groups[(s9[0], s9[1])].append(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        ((u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])),
+                        (sk[0], sk[1], sk[2]),
+                        None,
+                    )
+                )
     windows = host_kinds(
         [
             HostWindow(s9, tris, [t for t in tris if interior_block(t[1]) not in (None, "surface")], car=car)
@@ -1133,9 +1195,8 @@ def donor_library(stream) -> Donors:
 
                 with contextlib.suppress(OSError):
                     _fs.write_atomic(path, pickle.dumps(sets))
-        _LIBRARY[key] = (sets, interiors, exteriors)
-    sets, interiors, exteriors = _LIBRARY[key]
-    loaded: dict = {}
+        _LIBRARY[key] = (sets, interiors, exteriors, {})
+    sets, interiors, exteriors, loaded = _LIBRARY[key]
 
     def load(car, s9):
         hit = loaded.get(car)
@@ -1536,25 +1597,36 @@ def _which_slot(u: float, v: float, tol: float = 0.004) -> str | None:
 
 def _glass_triangles(stream, vehc, masks, materials=EXTERIOR_GLASS):
     """(uvs, s9 pairs, points) per glass triangle (`materials`) in part 0 of the given masks."""
+    import numpy as np
+
     from dsfforza.convert.damage import load_mesh
     from dsfforza.formats import vehicle_mesh as vm
 
     mesh = load_mesh(stream, vehc)
-    buffers, index_buffers, subs = mesh.vertex_buffers, mesh.index_buffers, mesh.submodels
+    buffers, subs = mesh.vertex_buffers, mesh.submodels
     chosen = {k for lod in mesh.parts[0].lods if lod.mask in masks for k in lod.submodels}
+    vb_cache: dict = {}
     for k in sorted(chosen):
         sub = subs[k]
         vb = buffers.get(sub.vertex_buffer)
         if sub.material not in materials or vb is None:
             continue
-        ib = index_buffers[sub.index_buffer]
-        e8, e9 = vb.element(8), vb.element(9)
-        for t in range(sub.first_index, sub.first_index + sub.index_count, 3):
-            idx = [sub.base_vertex + struct.unpack_from("<H", ib, (t + j) * 2)[0] for j in range(3)]
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        cached = vb_cache.get(vb.uid)
+        if cached is None:
+            pos_arr = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            cached = (pos_arr, uv_arr, s9_arr)
+            vb_cache[vb.uid] = cached
+        pos_arr, uv_arr, s9_arr = cached
+        for u, s9, p in zip(uv_arr[tris].tolist(), s9_arr[tris].tolist(), pos_arr[tris].tolist(), strict=True):
             yield (
-                [tuple(vb.read(e8, i)[:2]) for i in idx],
-                [tuple(vb.read(e9, i)[:2]) for i in idx],
-                [vm.position(vb, i) for i in idx],
+                [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
+                [(s9[0][0], s9[0][1]), (s9[1][0], s9[1][1]), (s9[2][0], s9[2][1])],
+                [(p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])],
             )
 
 

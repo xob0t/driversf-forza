@@ -287,6 +287,33 @@ def _clip_near_many(face):
 RASTER_TILE = 8  # largest tile side of _raster, in pixels
 
 
+def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution, covered, frags_k, frags_w, frags_n):
+    import numpy as np
+
+    x = x0[p]
+    y = y0[p]
+    xc, yc = x + 0.5, y + 0.5
+    qx_xc, rx_xc, px_xc = qx[p] - xc, rx[p] - xc, px[p] - xc
+    ry_yc, qy_yc, py_yc = ry[p] - yc, qy[p] - yc, py[p] - yc
+    a = area[p]
+    w0 = (qx_xc * ry_yc - qy_yc * rx_xc) / a
+    w1 = (rx_xc * py_yc - ry_yc * px_xc) / a
+    w2 = np.subtract(1, w0)
+    w2 -= w1
+    f = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))
+    if not len(f):
+        return
+    n = p[f]
+    covered[n] = True
+    w = w0[f] * pw[n] + w1[f] * qw[n] + w2[f] * rw[n]
+    keep = w > 0
+    if keep.any():
+        fk = f[keep]
+        frags_k.append(y[fk] * resolution + x[fk])
+        frags_w.append(w[keep])
+        frags_n.append(n[keep])
+
+
 def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16):
     """Rasterise screen parts (from _screen_parts) into `depth` (1 / z, larger is
     nearer; a flat float array of resolution**2) and, if given, `ids` (the owner
@@ -311,10 +338,10 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     qx, qy, qw = parts[:, 1, 0], parts[:, 1, 1], parts[:, 1, 2]
     rx, ry, rw = parts[:, 2, 0], parts[:, 2, 1], parts[:, 2, 2]
     # int() truncates toward zero, as np.trunc does.
-    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int64)
-    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int64)
-    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int64)
-    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int64)
+    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int32)
+    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int32)
+    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int32)
+    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int32)
     bbox = (x0 < x1) & (y0 < y1)
     area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
     drawn = np.flatnonzero(bbox & ~(np.abs(area) < 1e-12))
@@ -335,44 +362,48 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
             sel = np.flatnonzero((tw == side_w) & (th == side_h))
             if not len(sel):
                 continue
-            if side_w == 1 and side_h == 1 and bool((nx[sel] == 1).all() and (ny[sel] == 1).all()):
-                p = drawn[sel]
-                x = x0[p]
-                y = y0[p]
-                xc, yc = x + 0.5, y + 0.5
-                qx_xc, rx_xc, px_xc = qx[p] - xc, rx[p] - xc, px[p] - xc
-                ry_yc, qy_yc, py_yc = ry[p] - yc, qy[p] - yc, py[p] - yc
-                a = area[p]
-                w0 = (qx_xc * ry_yc - qy_yc * rx_xc) / a
-                w1 = (rx_xc * py_yc - ry_yc * px_xc) / a
-                w2 = np.subtract(1, w0)
-                w2 -= w1
-                f = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))
-                if not len(f):
-                    continue
-                n = p[f]
-                covered[n] = True
-                w = w0[f] * pw[n] + w1[f] * qw[n] + w2[f] * rw[n]
-                keep = w > 0
-                if keep.any():
-                    fk = f[keep]
-                    frags_k.append(y[fk] * resolution + x[fk])
-                    frags_w.append(w[keep])
-                    frags_n.append(n[keep])
+            single_tile = bool((nx[sel] == 1).all() and (ny[sel] == 1).all())
+            if side_w == 1 and side_h == 1 and single_tile:
+                _raster_1x1(
+                    drawn[sel],
+                    x0,
+                    y0,
+                    px,
+                    py,
+                    pw,
+                    qx,
+                    qy,
+                    qw,
+                    rx,
+                    ry,
+                    rw,
+                    area,
+                    resolution,
+                    covered,
+                    frags_k,
+                    frags_w,
+                    frags_n,
+                )
                 continue
             # One work item per tile: (part, tile column, tile row).
-            count = nx[sel] * ny[sel]
-            item_part = np.repeat(drawn[sel], count)
-            local = np.arange(len(item_part), dtype=np.int64) - np.repeat(np.cumsum(count) - count, count)
-            item_nx = np.repeat(nx[sel], count)
-            item_x = x0[item_part] + (local % item_nx) * side_w
-            item_y = y0[item_part] + (local // item_nx) * side_h
+            if single_tile:
+                item_part = drawn[sel]
+                item_x = x0[item_part]
+                item_y = y0[item_part]
+            else:
+                count = nx[sel] * ny[sel]
+                item_part = np.repeat(drawn[sel], count)
+                local = np.arange(len(item_part), dtype=np.int32) - np.repeat(np.cumsum(count) - count, count)
+                item_nx = np.repeat(nx[sel], count)
+                item_x = x0[item_part] + (local % item_nx) * side_w
+                item_y = y0[item_part] + (local // item_nx) * side_h
             step = max(1, chunk // (side_w * side_h))
-            cols, rows = np.arange(side_w, dtype=np.int64), np.arange(side_h, dtype=np.int64)
+            cols, rows = np.arange(side_w, dtype=np.int32), np.arange(side_h, dtype=np.int32)
             shift_w = side_w.bit_length() - 1
             for start in range(0, len(item_part), step):
                 # Arrays are (rows, columns, tiles): the tile axis innermost and contiguous.
                 p = item_part[start : start + step]
+                m_tiles = len(p)
                 x = cols[:, None] + item_x[start : start + step]  # (columns, tiles)
                 y = rows[:, None] + item_y[start : start + step]  # (rows, tiles)
                 xc, yc = x + 0.5, y + 0.5
@@ -382,29 +413,35 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 qx_xc, rx_xc, px_xc = (qx[p] - xc)[None], (rx[p] - xc)[None], (px[p] - xc)[None]
                 ry_yc, qy_yc, py_yc = (ry[p] - yc)[:, None], (qy[p] - yc)[:, None], (py[p] - yc)[:, None]
                 a = area[p]
-                w0 = qx_xc * ry_yc
-                w0 -= qy_yc * rx_xc
-                w0 /= a
-                w1 = rx_xc * py_yc
-                w1 -= ry_yc * px_xc
-                w1 /= a
-                w2 = np.subtract(1, w0)
-                w2 -= w1
-                inside = w0 >= 0
-                inside &= w1 >= 0
-                inside &= w2 >= 0
-                f = np.flatnonzero(inside)
-                if not len(f):
+                e0 = qx_xc * ry_yc
+                e0 -= qy_yc * rx_xc
+                e1 = rx_xc * py_yc
+                e1 -= ry_yc * px_xc
+                pos_a = a > 0
+                ok01 = (pos_a & (e0 >= 0) & (e1 >= 0)) | (~pos_a & (e0 <= 0) & (e1 <= 0))
+                f0 = np.flatnonzero(ok01)
+                if not len(f0):
                     continue
-                rc, t = np.divmod(f, len(p))  # f = (row * side_w + column) * tiles + tile
+                rc0, t0 = np.divmod(f0, m_tiles)
+                a0 = a[t0]
+                w0 = e0.ravel()[f0] / a0
+                w1 = e1.ravel()[f0] / a0
+                w2 = np.subtract(1.0, w0)
+                w2 -= w1
+                in2 = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+                if not in2.any():
+                    continue
+                rc = rc0[in2]
+                t = t0[in2]
                 n = p[t]
                 covered[n] = True
-                w = w0.ravel()[f] * pw[n] + w1.ravel()[f] * qw[n] + w2.ravel()[f] * rw[n]
+                w = w0[in2] * pw[n] + w1[in2] * qw[n] + w2[in2] * rw[n]
                 keep = w > 0
-                rc, t, n = rc[keep], t[keep], n[keep]
-                frags_k.append(y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t])
-                frags_w.append(w[keep])
-                frags_n.append(n)
+                if keep.any():
+                    rc, t, n = rc[keep], t[keep], n[keep]
+                    frags_k.append(y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t])
+                    frags_w.append(w[keep])
+                    frags_n.append(n)
     if not frags_k:
         return covered, bbox
     k, w, n = np.concatenate(frags_k), np.concatenate(frags_w), np.concatenate(frags_n)
@@ -413,12 +450,12 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     nearest = depth.copy()
     np.maximum.at(nearest, k, w)
     won = nearest > depth
-    tie = (w == nearest[k]) & won[k]
-    first = np.full(len(depth), len(parts), dtype=np.int64)
-    np.minimum.at(first, k[tie], n[tie])
-    depth[won] = nearest[won]
     if ids is not None:
+        tie = (w == nearest[k]) & won[k]
+        first = np.full(len(depth), len(parts), dtype=np.int64)
+        np.minimum.at(first, k[tie], n[tie])
         ids[won] = owner[first[won]]
+    depth[won] = nearest[won]
     return covered, bbox
 
 
