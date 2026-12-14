@@ -66,6 +66,59 @@ class Vertex:
     extra: bytes = b""  # trailing undecoded bytes: 4 in FH1, 8 in FM4
 
 
+class _VertexPool(list):
+    """list[Vertex] carrying the decoded numpy arrays so vectorized passes avoid rebuilding them."""
+
+    __slots__ = ("_arrays",)
+
+    def __init__(self, items, arrays=None):
+        super().__init__(items)
+        self._arrays = arrays
+
+
+_POOL_ARRAYS: dict[int, tuple[list, tuple]] = {}
+_POOL_ARRAYS_KEEP = 256
+
+
+def pool_arrays(pool: list[Vertex]):
+    """Return (pos (V,3), nrm (V,3), uv0 (V,2), uv1 (V,2), ao_u8 (V,) or None) as float64/uint8 arrays."""
+    arrays = getattr(pool, "_arrays", None)
+    if arrays is not None and len(arrays[0]) == len(pool):
+        return arrays
+    pid = id(pool)
+    hit = _POOL_ARRAYS.get(pid)
+    if hit is not None and hit[0] is pool and len(hit[1][0]) == len(pool):
+        return hit[1]
+    import numpy as np
+
+    n = len(pool)
+    if n == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, 2), dtype=np.float64),
+            np.empty((0, 2), dtype=np.float64),
+            None,
+        )
+    pos = np.array([v.position for v in pool], dtype=np.float64).reshape(n, 3)
+    nrm = np.array([v.normal for v in pool], dtype=np.float64).reshape(n, 3)
+    uv0 = np.array([v.uv0 for v in pool], dtype=np.float64).reshape(n, 2)
+    uv1 = np.array([v.uv1 for v in pool], dtype=np.float64).reshape(n, 2)
+    ao = (
+        np.fromiter((v.extra[0] if v.extra else 0 for v in pool), dtype=np.uint8, count=n)
+        if any(v.extra for v in pool)
+        else None
+    )
+    res = (pos, nrm, uv0, uv1, ao)
+    if isinstance(pool, _VertexPool):
+        pool._arrays = res
+    else:
+        if len(_POOL_ARRAYS) >= _POOL_ARRAYS_KEEP:
+            _POOL_ARRAYS.clear()
+        _POOL_ARRAYS[pid] = (pool, res)
+    return res
+
+
 @dataclass
 class SubSection:
     material: str
@@ -73,7 +126,7 @@ class SubSection:
     index_type: int
     uv_transform: tuple[float, ...]  # (x_off, x_scale, y_off, y_scale) for uv0, then uv1
     indices: list[int]
-    # (indices list, index type, length, triangles) of the last triangles() call
+    # (indices list, index type, length, triangles, tri_array_or_None) of the last triangles() call
     _triangles: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     def triangles(self) -> list[tuple[int, int, int]]:
@@ -89,8 +142,29 @@ class SubSection:
         ):
             return list(cached[3])
         tris = self._decode_triangles()
-        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris))
+        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), None)
         return tris
+
+    def tri_array(self):
+        """(T, 3) int32 numpy array of triangle vertex indices, cached alongside triangles()."""
+        import numpy as np
+
+        cached = self._triangles
+        if (
+            cached is not None
+            and cached[0] is self.indices
+            and cached[1] == self.index_type
+            and cached[2] == len(self.indices)
+        ):
+            arr = cached[4]
+            if arr is None:
+                arr = np.array(cached[3], dtype=np.int32).reshape(-1, 3)
+                self._triangles = (cached[0], cached[1], cached[2], cached[3], arr)
+            return arr
+        tris = self._decode_triangles()
+        arr = np.array(tris, dtype=np.int32).reshape(-1, 3)
+        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), arr)
+        return arr
 
     def _decode_triangles(self) -> list[tuple[int, int, int]]:
         idx = self.indices
@@ -194,7 +268,10 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
     n2 = 2 * (qx * qz - qw * qy)
     length = np.sqrt(_neumaier3(n0 * n0, n1 * n1, n2 * n2))
     length = np.where(length == 0.0, 1.0, length)  # math.sqrt(...) or 1.0
-    normals = zip((n0 / length).tolist(), (n1 / length).tolist(), (n2 / length).tolist())
+    n0_u, n1_u, n2_u = n0 / length, n1 / length, n2 / length
+    nrm_arr = np.column_stack((n0_u, n1_u, n2_u))
+    normals = zip(n0_u.tolist(), n1_u.tolist(), n2_u.tolist())
+    world_arrs = []
     world = []
     for a in range(3):
         values = spos[a]
@@ -203,13 +280,25 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
         span = hi - lo
         t = (values - lo) / span if abs(span) > 1e-12 else np.zeros(count)
         tmin, tmax = section.target_min[a], section.target_max[a]
-        world.append((tmin + t * (tmax - tmin) + section.offset[a]).tolist())
+        w_a = tmin + t * (tmax - tmin) + section.offset[a]
+        world_arrs.append(w_a)
+        world.append(w_a.tolist())
+    pos_arr = np.column_stack(world_arrs)
+    uv0_arr = np.ascontiguousarray(uv[:, :2])
+    uv1_arr = np.ascontiguousarray(uv[:, 2:])
     positions = zip(world[0], world[1], world[2])
-    uv0s = zip(uv[:, 0].tolist(), uv[:, 1].tolist())
-    uv1s = zip(uv[:, 2].tolist(), uv[:, 3].tolist())
+    uv0s = zip(uv0_arr[:, 0].tolist(), uv0_arr[:, 1].tolist())
+    uv1s = zip(uv1_arr[:, 0].tolist(), uv1_arr[:, 1].tolist())
     extra_len = size - 24
+    ao_arr = (
+        np.frombuffer(raw, dtype=np.uint8, count=count * size).reshape(count, size)[:, 24].copy()
+        if extra_len > 0
+        else None
+    )
     extras = (raw[off : off + extra_len] for off in range(24, count * size, size))
-    return list(map(Vertex, positions, uv0s, uv1s, normals, extras))
+    return _VertexPool(
+        map(Vertex, positions, uv0s, uv1s, normals, extras), (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr)
+    )
 
 
 def _neumaier3(a, b, c):

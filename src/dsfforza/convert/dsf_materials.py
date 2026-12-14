@@ -2166,6 +2166,80 @@ class Texturing:
 
         return _atlas_fn
 
+    def _sub_owners(self, sub_id: int):
+        """Cached per-sub owner lookup: single region index int, or {k: region_idx}."""
+        cache = self.__dict__.get("_owners_by_sub")
+        if cache is None:
+            tmp: dict[int, dict[int, int]] = {}
+            for (sid, k), n in self.owners.items():
+                tmp.setdefault(sid, {})[k] = n
+            cache = {}
+            for sid, d in tmp.items():
+                vals = set(d.values())
+                cache[sid] = next(iter(vals)) if len(vals) == 1 else d
+            self._owners_by_sub = cache
+        return cache.get(sub_id)
+
+    def _sub_dropped(self, sub_id: int) -> set[int] | None:
+        if not self.dropped:
+            return None
+        cache = self.__dict__.get("_dropped_by_sub")
+        if cache is None:
+            cache = {}
+            for sid, k in self.dropped:
+                cache.setdefault(sid, set()).add(k)
+            self._dropped_by_sub = cache
+        return cache.get(sub_id)
+
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        """Vectorized batch equivalent of sub_uv_fn, or None to fall back (TileWrapped)."""
+        m = self.submaterial(section, sub)
+        if isinstance(m, TileWrapped):
+            return None
+        sub_id = id(sub)
+        sub_drop = self._sub_dropped(sub_id)
+        if sub_drop:
+            keep = np.fromiter((int(k) not in sub_drop for k in k_arr.tolist()), dtype=bool, count=len(k_arr))
+            if not keep.any():
+                return keep, None, None, (None,)
+            k_arr = k_arr[keep]
+            raw_uv0 = raw_uv0[keep]
+        else:
+            keep = None
+        is_atlas = is_atlas_kind(self.material(section, sub))
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        if not is_atlas:
+            u = raw_uv0[:, :, 0] * x_scale + x_off
+            v = raw_uv0[:, :, 1] * y_scale + y_off
+            return keep, np.stack((u, v), axis=2), None, (None,)
+        if m.kind == "swatch":
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            return keep, self.solid_uv(key), None, (key,)
+        family = m.family
+        regions = self.regions[family]
+        src_w, src_h = self.src_sizes[family]
+        dst_w, dst_h = self.size
+        u = np.clip(raw_uv0[:, :, 0] * x_scale + x_off, 0.0, 1.0)
+        v = np.clip(raw_uv0[:, :, 1] * y_scale + y_off, 0.0, 1.0)
+        own = self._sub_owners(sub_id)
+        if isinstance(own, int):
+            r = regions[own]
+            sc = self._scale_of(r)
+            mx = (r.dst[0] + PAD + (u * src_w - r.src[0]) * sc) / dst_w
+            my = (r.dst[1] + PAD + (v * src_h - r.src[1]) * sc) / dst_h
+            return keep, np.stack((mx, my), axis=2), None, ((family, own),)
+        reg_idx = np.fromiter((own[int(k)] for k in k_arr.tolist()), dtype=np.int32, count=len(k_arr))
+        scales = np.array([self._scale_of(r) for r in regions], dtype=np.float64)
+        dst_x = np.array([r.dst[0] for r in regions], dtype=np.float64)
+        dst_y = np.array([r.dst[1] for r in regions], dtype=np.float64)
+        src_x = np.array([r.src[0] for r in regions], dtype=np.float64)
+        src_y = np.array([r.src[1] for r in regions], dtype=np.float64)
+        sc = scales[reg_idx][:, None]
+        mx = (dst_x[reg_idx][:, None] + PAD + (u * src_w - src_x[reg_idx][:, None]) * sc) / dst_w
+        my = (dst_y[reg_idx][:, None] + PAD + (v * src_h - src_y[reg_idx][:, None]) * sc) / dst_h
+        tags = tuple((family, i) for i in range(len(regions)))
+        return keep, np.stack((mx, my), axis=2), reg_idx, tags
+
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs) -> tuple[list, object]:
         """Atlas UVs for one triangle of a textured subsection (forza UVs
         transformed for anything else), plus a tag for vertex sharing; the
@@ -2938,6 +3012,9 @@ class Binding:
 
     def sub_uv_fn(self, section, sub):
         return self.texturing.sub_uv_fn(section, sub)
+
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
 
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)

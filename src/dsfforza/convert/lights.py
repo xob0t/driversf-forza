@@ -1633,6 +1633,19 @@ class LampPlan:
         lamp = self.lamps.get(key)
         return 0 if lamp is None or lamp.light_id is None else lamp.light_id + 1
 
+    def sub_light_map(self, sub) -> dict[int, int] | None:
+        """{tri_index: light_byte} for `sub` (non-zero bytes only), or None if no triangles are lit."""
+        by_sub = self.__dict__.get("_by_sub_light")
+        if by_sub is None:
+            by_sub = {}
+            lamps = self.lamps
+            for (sid, k), key in self.tri_lamp.items():
+                lamp = lamps.get(key)
+                if lamp is not None and lamp.light_id is not None:
+                    by_sub.setdefault(sid, {})[k] = lamp.light_id + 1
+            self._by_sub_light = by_sub
+        return by_sub.get(id(sub))
+
     def s9(self, sub, k, s9: bytes) -> bytes:
         b = self.light_byte(sub, k)
         if not b:

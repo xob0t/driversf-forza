@@ -339,6 +339,81 @@ class ChaseBinding:
 
         return _chase_fn
 
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        import numpy as np
+
+        from dsfforza.convert import dsf_materials as dm
+
+        t = self.texturing
+        m = _atlas_textured(t, section, sub)
+        if m is None:
+            return self.inner.sub_uv_batch(section, sub, k_arr, raw_uv0)
+        if isinstance(m, dm.TileWrapped):
+            return None
+        family = m.family
+        w, h = t.src_sizes[family]
+        dst_w, dst_h = t.size
+        regions = t.regions.get(family, ())
+        flat_key = self.flats.get(id(sub))
+        if flat_key is None:
+            flat_key = self.flats.get(_flat_key(section, sub))
+        flat_suv = t.solid_uv(flat_key) if flat_key is not None else None
+        n_tris = len(k_arr)
+        if not regions:
+            self.flat_triangles += n_tris
+            return None, flat_suv, None, (flat_key,)
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        cu = np.clip(raw_uv0[:, :, 0] * x_scale + x_off, 0.0, 1.0)
+        cv = np.clip(raw_uv0[:, :, 1] * y_scale + y_off, 0.0, 1.0)
+        xs = cu * w
+        ys = cv * h
+        lo_x = xs.min(axis=1)
+        hi_x = xs.max(axis=1)
+        lo_y = ys.min(axis=1)
+        hi_y = ys.max(axis=1)
+        n_reg = len(regions)
+        rx0 = np.array([r.src[0] for r in regions], dtype=np.float64)
+        ry0 = np.array([r.src[1] for r in regions], dtype=np.float64)
+        rx1 = np.array([r.src[2] for r in regions], dtype=np.float64)
+        ry1 = np.array([r.src[3] for r in regions], dtype=np.float64)
+        hits = (
+            (rx0[None, :] <= lo_x[:, None])
+            & (hi_x[:, None] <= rx1[None, :])
+            & (ry0[None, :] <= lo_y[:, None])
+            & (hi_y[:, None] <= ry1[None, :])
+        )
+        matched = hits.any(axis=1)
+        n_atlas = int(matched.sum())
+        self.atlas_triangles += n_atlas
+        self.flat_triangles += n_tris - n_atlas
+        if n_atlas == 0:
+            return None, flat_suv, None, (flat_key,)
+        first_reg = hits.argmax(axis=1).astype(np.int32)
+        tag_ids = np.where(matched, first_reg, n_reg).astype(np.int32)
+        tags = tuple((family, idx) for idx in range(n_reg)) + (flat_key,)
+        scales = np.array([t._scale_of(r) for r in regions], dtype=np.float64)
+        dst_x = np.array([r.dst[0] for r in regions], dtype=np.float64)
+        dst_y = np.array([r.dst[1] for r in regions], dtype=np.float64)
+        uv_out = np.empty((n_tris, 3, 2), dtype=np.float64)
+        if n_atlas == n_tris:
+            if (first_reg == first_reg[0]).all():
+                idx0 = int(first_reg[0])
+                sc = scales[idx0]
+                uv_out[:, :, 0] = (dst_x[idx0] + dm.PAD + (cu * w - rx0[idx0]) * sc) / dst_w
+                uv_out[:, :, 1] = (dst_y[idx0] + dm.PAD + (cv * h - ry0[idx0]) * sc) / dst_h
+                return None, uv_out, None, (tags[idx0],)
+            sc = scales[first_reg][:, None]
+            uv_out[:, :, 0] = (dst_x[first_reg][:, None] + dm.PAD + (cu * w - rx0[first_reg][:, None]) * sc) / dst_w
+            uv_out[:, :, 1] = (dst_y[first_reg][:, None] + dm.PAD + (cv * h - ry0[first_reg][:, None]) * sc) / dst_h
+            return None, uv_out, tag_ids, tags
+        m_reg = first_reg[matched]
+        sc = scales[m_reg][:, None]
+        uv_out[matched, :, 0] = (dst_x[m_reg][:, None] + dm.PAD + (cu[matched] * w - rx0[m_reg][:, None]) * sc) / dst_w
+        uv_out[matched, :, 1] = (dst_y[m_reg][:, None] + dm.PAD + (cv[matched] * h - ry0[m_reg][:, None]) * sc) / dst_h
+        uv_out[~matched, :, 0] = flat_suv[0]
+        uv_out[~matched, :, 1] = flat_suv[1]
+        return None, uv_out, tag_ids, tags
+
     def triangle_uvs(self, section, sub, triangle_index, raw_uvs):
         from dsfforza.convert import dsf_materials as dm
 
