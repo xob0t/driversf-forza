@@ -124,12 +124,9 @@ def _write_normal_deltas(buf: bytearray, stride: int, o5: int, base: int, idx, v
     b = np.cross(dmg_arr[t1] - dmg_arr[t0], dmg_arr[t2] - dmg_arr[t0])
     n0_arr = np.zeros((nv, 3), dtype=np.float64)
     n1_arr = np.zeros((nv, 3), dtype=np.float64)
-    np.add.at(n0_arr, t0, a)
-    np.add.at(n0_arr, t1, a)
-    np.add.at(n0_arr, t2, a)
-    np.add.at(n1_arr, t0, b)
-    np.add.at(n1_arr, t1, b)
-    np.add.at(n1_arr, t2, b)
+    tri_flat = tri_loc.ravel()
+    np.add.at(n0_arr, tri_flat, np.repeat(a, 3, axis=0))
+    np.add.at(n1_arr, tri_flat, np.repeat(b, 3, axis=0))
     l0 = np.sqrt((n0_arr * n0_arr).sum(axis=1))
     l1 = np.sqrt((n1_arr * n1_arr).sum(axis=1))
     valid = (l0 > 1e-12) & (l1 > 1e-12)
@@ -854,7 +851,14 @@ class DamagePlan:
                 nrms = np.where(good[:, None], cr / safe, 0.0)
                 areas = (clen * 0.5).tolist()
                 cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
-                nrms_list = list(zip(nrms[:, 0].tolist(), nrms[:, 1].tolist(), nrms[:, 2].tolist(), strict=True))
+                nrms_list = [
+                    nrm if ok else None
+                    for nrm, ok in zip(
+                        zip(nrms[:, 0].tolist(), nrms[:, 1].tolist(), nrms[:, 2].tolist(), strict=True),
+                        good.tolist(),
+                        strict=True,
+                    )
+                ]
                 i0_l, i1_l, i2_l = i0.tolist(), i1.tolist(), i2.tolist()
                 for k in range(len(t_arr)):
                     a0, a1, a2 = i0_l[k], i1_l[k], i2_l[k]
