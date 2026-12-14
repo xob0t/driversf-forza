@@ -1161,6 +1161,40 @@ def _weight(rgb: np.ndarray) -> np.ndarray:
     return 0.6 + 0.4 * rgb[:, :3].max(1) / 255
 
 
+def _bake_cache_get(retry_cache, bake_key, rgba, glow, dropped, owners, filters):
+    import copy as _copy
+
+    hit = retry_cache.get(bake_key)
+    if hit is None:
+        return None
+    c_rgba, c_glow, c_dropped, c_owners, c_filters, c_report = hit
+    rgba[:] = c_rgba
+    if glow is not None and c_glow is not None:
+        glow[:] = c_glow
+    if dropped is not None and c_dropped is not None:
+        dropped.update(c_dropped)
+    if owners is not None and c_owners is not None:
+        owners.update(c_owners)
+    if filters is not None and c_filters is not None:
+        filters[:] = c_filters
+    return _copy.deepcopy(c_report)
+
+
+def _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report):
+    import copy as _copy
+
+    if retry_cache is None or bake_key is None:
+        return
+    retry_cache[bake_key] = (
+        bytes(rgba),
+        glow.copy() if glow is not None else None,
+        set(dropped) if dropped is not None else None,
+        dict(owners) if owners is not None else None,
+        filters.copy() if filters is not None else None,
+        _copy.deepcopy(report),
+    )
+
+
 def bake(
     sections,
     lods,
@@ -1171,6 +1205,8 @@ def bake(
     dropped: set | None = None,
     owners: dict | None = None,
     filters: np.ndarray | None = None,
+    *,
+    retry_cache: dict | None = None,
 ) -> dict:
     """Bake every lamp glass subsection (id(sub) in lens_ids, Lights atlas: lenses, lamp glass,
     covers; is_glass_technique) of the finest of `lods` over what lies behind it, into atlases'
@@ -1206,6 +1242,25 @@ def bake(
             pool = section.vertices_for(sub)
             ix, iy, _, _ = _sub_texels(m, pool, sub.triangles(), w, h)
             used[iy.clip(0, h - 1), ix.clip(0, w - 1)] = True
+    bake_key = (
+        (
+            "lenses_bake",
+            lod,
+            tuple(id(s) for s in sections),
+            tuple(id(sub) for _, sub, _ in surf.lens_subs),
+            used.tobytes(),
+            glow is not None,
+            dropped is not None,
+            owners is not None,
+            filters is not None,
+        )
+        if retry_cache is not None
+        else None
+    )
+    if bake_key is not None:
+        cached = _bake_cache_get(retry_cache, bake_key, rgba, glow, dropped, owners, filters)
+        if cached is not None:
+            return cached
     lamp_tris = np.nonzero((surf.kind == 1) & np.array([f == fm.LIGHTS for f in surf.family], bool))[0]
     total = np.zeros((h, w, 4))
     count = np.zeros((h, w))
@@ -1372,6 +1427,7 @@ def bake(
         lit.write(glow, glowing)
     done = count > 0
     if not done.any() and not tints:
+        _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report)
         return report
     out = src.copy()
     out[done] = total[done] / count[done, None]
@@ -1407,4 +1463,5 @@ def bake(
     rgba[:] = np.clip(np.rint(out), 0, 255).astype(np.uint8).tobytes()
     for v in report.values():
         v["behind"] = round(v["behind"] / v["texels"], 3) if v["texels"] else 0.0
+    _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report)
     return report

@@ -1292,7 +1292,14 @@ class Texturing:
 
     # -- planning --
     def plan(
-        self, sections, lods, extra_solids: dict | None = None, wheels=None, wheel_blur: bool = False
+        self,
+        sections,
+        lods,
+        extra_solids: dict | None = None,
+        wheels=None,
+        wheel_blur: bool = False,
+        *,
+        retry_cache: dict | None = None,
     ) -> Texturing:
         """Resolve every subsection at `lods` and lay out the atlas.
         extra_solids: key -> RGBA cells to reserve as well (`solid_uv(key)`).
@@ -1329,7 +1336,7 @@ class Texturing:
             if family in self.families:
                 fm.fill_transparent(self.atlases.get(family), rgb, below=PAINT_THROUGH_ALPHA)
         if self.bake_lenses and self.classifier is None and fm.LIGHTS in self.families:
-            self._bake_lenses(work, lods)
+            self._bake_lenses(work, lods, retry_cache=retry_cache)
         # Trims whose Forza technique scales its texels (trim_art, fm.with_scale) sample
         # the scaled atlas, a family of its own.
         for section, section_lods in work:
@@ -1641,7 +1648,7 @@ class Texturing:
         px[:, :, :3] = np.clip(np.rint(px[:, :, :3] * factor[:, :, None]), 0, 255).astype(np.uint8)
         return scales
 
-    def _bake_lenses(self, work, lods) -> None:
+    def _bake_lenses(self, work, lods, *, retry_cache: dict | None = None) -> None:
         """Forza's lamp lenses and lamp glass are glass; the Lights material is opaque. Each
         lens drawn from the Lights atlas (lenses.is_lens_technique), each lamp glass
         subsection Forza draws less than opaque (lights_gls_*, GlassMaxOpacity under 1) and
@@ -1700,6 +1707,7 @@ class Texturing:
                 dropped=self.dropped_lenses,
                 owners=self.glow_owners,
                 filters=self.lens_filters,
+                retry_cache=retry_cache,
             )
         lenses.lamp_glow(body, set(lods), self.atlases, glow, self.glow_owners)
         self.lamp_raw = glow if np.isfinite(glow[..., 0]).any() else None
@@ -3097,7 +3105,20 @@ class Binding:
         dds = self.texturing.dds(template=host)
         dxtc.payload = dds
         self._dds_finalized = True
+        self._last_dds = dds
         return dds, host
+
+    def install_dds_bytes(self, stream, vehc: Entry, dds: bytes) -> None:
+        """Install pre-encoded DDS bytes on `vehc`'s TEXC (retry cache)."""
+        drsp = child(child(vehc, "MDXN"), "DRSP")
+        texc = next(
+            e
+            for e in drsp.children
+            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == self.installed.texture
+        )
+        child(texc, "DXTC").payload = dds
+        self._dds_finalized = True
+        self._last_dds = dds
 
     def finalize_dds(self, stream, vehc: Entry, log=None) -> bool:
         """Encode and install the atlas DDS if prepare(defer_dds=True) deferred it."""
@@ -3158,6 +3179,7 @@ def prepare(
     rotor_fits: dict | None = None,
     *,
     defer_dds: bool = False,
+    retry_cache: dict | None = None,
 ) -> tuple[Binding, Binding | None]:
     """Plan and encode the car's atlas and install it in a host vehicle's full
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
@@ -3179,9 +3201,29 @@ def prepare(
     # The atlas's background and plain cell: the Desanne's neutral texel (paint
     # itself samples the shared paint texture, PAINT_TEXEL_UV).
     plain = DEFAULT_PLAIN
-    t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
     blur_materials = blur_materials or {}
-    t.plan(sections, set(lods), wheels=wheels, wheel_blur=all(u in blur_materials for u in SPOKE_DISC_MATERIALS))
+    use_blur = all(u in blur_materials for u in SPOKE_DISC_MATERIALS)
+    tex_key = (
+        (
+            "tex_plan",
+            tuple(sorted(lods)),
+            tuple(sorted(wheels[1])) if wheels is not None else (),
+            tuple(id(s) for s in wheels[0]) if wheels is not None else (),
+            use_blur,
+            size,
+            mips,
+            tuple(sorted((rotor_fits or {}).items())),
+            tuple(id(s) for s in sections),
+        )
+        if retry_cache is not None
+        else None
+    )
+    t = retry_cache.get(tex_key) if tex_key is not None else None
+    if t is None:
+        t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
+        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur, retry_cache=retry_cache)
+        if tex_key is not None:
+            retry_cache[tex_key] = t
     if t.lens_report:
         log(
             "lenses baked over their lamps: "
@@ -3192,7 +3234,15 @@ def prepare(
         )
     if wheels is not None and fm.WHEEL not in t.families:
         log(f"no {fm.FAMILY_FILES[fm.WHEEL][0]} in {car_dir}: rims keep flat swatches")
-    dds = None if defer_dds else t.dds(template=host)
+    if defer_dds:
+        dds = None
+    else:
+        dds_key = ("tex_dds", tex_key, host) if tex_key is not None else None
+        dds = retry_cache.get(dds_key) if dds_key is not None else None
+        if dds is None:
+            dds = t.dds(template=host)
+            if dds_key is not None:
+                retry_cache[dds_key] = dds
     # The gloss materials' UIDs: the car's own (uid_seed, forza2dsf.Builder's), apart for each entry.
     seed = uid_seed or b"\x00\x00\x00\x00"
     blurred = fm.WHEEL_BLUR in t.families

@@ -242,10 +242,24 @@ class DamagePlan:
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
-        self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
+        self._host_cache = host_cache
+        if host_cache is not None:
+            box_key = ("dmg_boxes", tuple(id(s) for s in car.body), place.dy, place.dz, engine)
+            boxes_hit = host_cache.get(box_key)
+            if boxes_hit is None:
+                boxes_hit = _body_boxes(car.body, place, engine)
+                host_cache[box_key] = boxes_hit
+            self.forza_box, self.forza_hull_box, self.exposed_boxes = boxes_hit
+            self._grids = host_cache.setdefault("_dmg_grids", {})
+            self._motion = host_cache.setdefault("_dmg_motion", {})
+            self._disp_cache = host_cache.setdefault("_dmg_disp_cache", {})
+            self._uv1_cache = host_cache.setdefault("_dmg_uv1_cache", {})
+        else:
+            self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
+            self._grids: dict[tuple, Grid] = {}
+            self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
-        self._grids: dict[tuple, Grid] = {}
         self.boxes: dict[tuple, list] = defaultdict(list)  # pair -> placed points (finest LOD built)
         self.drawn: set = set()  # pairs given geometry in any LOD built so far
         self._boxes_lod: int | None = None
@@ -254,7 +268,6 @@ class DamagePlan:
         self._seam_rep: dict = {}  # quantised position -> its near-coincident group's position
         self._seam_paint: set = set()  # quantised positions on body paint (the outer skin)
         self._pins: dict = {}  # pair -> Grid of its pinned seam positions (current LOD)
-        self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
 
@@ -590,6 +603,44 @@ class DamagePlan:
                     return p.pair
         return None
 
+    def _assign_cache_key(self, sections, lod: int):
+        if self._host_cache is None:
+            return None
+        return ("dmg_assign", id(self.full_field), tuple(id(s) for s in sections), lod)
+
+    def _assign_cache_get(self, sections, lod: int):
+        hc = self._host_cache
+        if hc is None:
+            return None
+        hit = hc.get(self._assign_cache_key(sections, lod))
+        if hit is None:
+            return None
+        out, members, swinging, shut_line, tears, sec_rep = hit
+        key = (id(sections), lod)
+        self._assign[key] = out
+        self._members[key] = members
+        if swinging is not None:
+            self.swinging = set(swinging)
+        if shut_line is not None and "shut_line_parts" not in self.report:
+            self.report["shut_line_parts"] = shut_line
+        if tears is not None:
+            self.report.setdefault("door_tears_m", {})[str(lod)] = list(tears)
+        self.report.setdefault("sections", {})[str(lod)] = sec_rep
+        return out
+
+    def _assign_cache_put(self, sections, lod: int, out, members, sec_rep) -> None:
+        hc = self._host_cache
+        if hc is None:
+            return
+        hc[self._assign_cache_key(sections, lod)] = (
+            out,
+            members,
+            set(self.swinging),
+            self.report.get("shut_line_parts"),
+            self.report.get("door_tears_m", {}).get(str(lod)),
+            sec_rep,
+        )
+
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
@@ -597,6 +648,9 @@ class DamagePlan:
         key = (id(sections), lod)
         if key in self._assign:
             return self._assign[key]
+        cached = self._assign_cache_get(sections, lod)
+        if cached is not None:
+            return cached
         # Reuse car.body's assignment when `sections` only omits fixed-rule sections (e.g. LOD1_CABIN).
         body_key = (id(self.car.body), lod)
         if body_key in self._assign and sections is not self.car.body:
@@ -821,9 +875,9 @@ class DamagePlan:
         for (sid, _), pair in out.items():
             members[pair].add(sub_owner[sid])
         self._members[key] = members
-        self.report.setdefault("sections", {})[str(lod)] = {
-            name: {self.label(p): n for p, n in votes.items()} for name, votes in per_section.items()
-        }
+        sec_rep = {name: {self.label(p): n for p, n in votes.items()} for name, votes in per_section.items()}
+        self.report.setdefault("sections", {})[str(lod)] = sec_rep
+        self._assign_cache_put(sections, lod, out, members, sec_rep)
         return out
 
     def label(self, pair) -> str:

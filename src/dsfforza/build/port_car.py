@@ -817,6 +817,71 @@ def fit_forza_sound(stream, full, plan, nonr_limit, mdxn_max, log) -> dict:
     return {"ok": False, "reason": reason}
 
 
+def _apply_post_convert(
+    stream,
+    full,
+    spool_id: int,
+    car_name: str,
+    gamedb: Path | None,
+    host: int,
+    args,
+    forza_sound,
+    forza_sound_report: dict | None,
+    nonr_limit,
+    mdxn_max,
+    log,
+    report: dict,
+    retry_cache: dict,
+) -> dict:
+    """Run handling, wheel settle, and forza sound on `full`, reusing cached NONR payloads
+    across LOD/rotor retries when VO3D/UPVH/NONR inputs are byte-identical."""
+    import copy as _copy
+
+    nonr = child(full, "NONR")
+    vo3d_e, upvh_e = child(nonr, "VO3D"), child(nonr, "UPVH")
+    vsrt_idx = next((i for i, c in enumerate(nonr.children) if c.tag == "VSRT"), None)
+    key = (
+        "_post_convert",
+        payload(stream, vo3d_e),
+        payload(stream, upvh_e),
+        entry_size(nonr),
+        not args.no_handling,
+        not getattr(args, "no_settle", False),
+        forza_sound is not None,
+    )
+    hit = retry_cache.get(key)
+    if hit is not None:
+        vo3d_out, upvh_out, vsrt_out, handling_rep, settle_rep, sound_rep = hit
+        vo3d_e.payload = vo3d_out
+        upvh_e.payload = upvh_out
+        if vsrt_idx is not None and vsrt_out is not None:
+            nonr.children[vsrt_idx] = _copy.deepcopy(vsrt_out)
+        if handling_rep is not None:
+            report["handling"] = _copy.deepcopy(handling_rep)
+        if settle_rep is not None:
+            report["placement"]["settle"] = _copy.deepcopy(settle_rep)
+        return dict(sound_rep)
+    handling_rep = settle_rep = None
+    if not args.no_handling:
+        handling_rep = apply_handling(stream, full, spool_id, car_name, gamedb, log, host=host, mode=args.handling)
+        report["handling"] = handling_rep
+    if not getattr(args, "no_settle", False):  # on the final VO3D
+        settle_rep = forza2dsf.settle_wheels(stream, full, log)
+        report["placement"]["settle"] = settle_rep
+    forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})
+    if forza_sound is not None:
+        forza_report = fit_forza_sound(stream, full, forza_sound, nonr_limit, mdxn_max, log)
+    retry_cache[key] = (
+        payload(stream, vo3d_e),
+        payload(stream, upvh_e),
+        _copy.deepcopy(nonr.children[vsrt_idx]) if vsrt_idx is not None else None,
+        _copy.deepcopy(handling_rep) if handling_rep is not None else None,
+        _copy.deepcopy(settle_rep) if settle_rep is not None else None,
+        dict(forza_report),
+    )
+    return forza_report
+
+
 def build_car(
     stream,
     entries,
@@ -903,15 +968,24 @@ def build_car(
             opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
         report = forza2dsf.convert(stream, clones[0], clones[2], car, dims, opts, log=log, interior=clones[1])
         early_over = bool(report.pop("full_already_over", False))
-        if not args.no_handling and not early_over:
-            report["handling"] = apply_handling(
-                stream, clones[0], spool_id, car.name, gamedb, log, host=host, mode=args.handling
-            )
-        if not getattr(args, "no_settle", False) and not early_over:  # on the final VO3D
-            report["placement"]["settle"] = forza2dsf.settle_wheels(stream, clones[0], log)
         forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})
-        if forza_sound is not None and not early_over:
-            forza_report = fit_forza_sound(stream, clones[0], forza_sound, nonr_limit, mdxn_max, log)
+        if not early_over:
+            forza_report = _apply_post_convert(
+                stream,
+                clones[0],
+                spool_id,
+                car.name,
+                gamedb,
+                host,
+                args,
+                forza_sound,
+                forza_sound_report,
+                nonr_limit,
+                mdxn_max,
+                log,
+                report,
+                retry_cache,
+            )
         checks = {
             kind: check_entry(clones[kind], kind, nonr_limit, mdxn_max)
             for kind in ((0,) if (probe or early_over) else (0, 1, 2))
