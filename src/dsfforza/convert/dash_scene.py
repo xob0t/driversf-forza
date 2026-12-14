@@ -837,11 +837,11 @@ class Canvas:
                 layer = self._mesh_layer(m, colour, op, tex, mesh)
                 self.cache.put(key, img, layer)
             if layer:
-                self.blend(*layer)
+                self.blend(*layer, premul=True)
             return
         layer = self._mesh_layer(m, colour, op, tex, mesh)
         if layer:
-            self.blend(*layer)
+            self.blend(*layer, premul=True)
 
     def _mesh_layer(self, m, colour, op, tex, mesh):
         V = mesh["verts"]
@@ -1014,7 +1014,7 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
     crop_rgb = np.zeros((ry1 - ry0, rx1 - rx0, 3), np.float32)
     crop_cov[ly - ry0, lx - rx0] = cov_val
     crop_rgb[ly - ry0, lx - rx0] = rgb_val
-    return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov, True)
+    return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov)
 
 
 def rasterize_curve(cov, pts, tuv):

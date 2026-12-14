@@ -125,11 +125,13 @@ class Box:
 
     @property
     def centre(self):
-        return tuple((self.lo[a] + self.hi[a]) / 2 for a in range(3))
+        lo, hi = self.lo, self.hi
+        return ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2)
 
     @property
     def size(self):
-        return tuple(self.hi[a] - self.lo[a] for a in range(3))
+        lo, hi = self.lo, self.hi
+        return (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
 
     def to(self, other: Box, p):
         """Map a point by its relative position in this box to `other`; a flat
@@ -169,8 +171,10 @@ class Grid:
         self.points, self.values = points, values
         self._keys = None  # occupied cells as an array (nearest)
         self._arrays = None  # the grid as arrays (nearest_many)
+        fl = math.floor
+        cells = self.cells
         for n, p in enumerate(points):
-            self.cells[self._key(p)].append(n)
+            cells[(fl(p[0] / cell), fl(p[1] / cell), fl(p[2] / cell))].append(n)
 
     def _key(self, p):
         return (int(math.floor(p[0] / self.cell)), int(math.floor(p[1] / self.cell)), int(math.floor(p[2] / self.cell)))

@@ -212,7 +212,19 @@ def cached_gamedb(folder: Path) -> Path | None:
 _FIT_CACHE: dict = {}
 
 
-def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple, ride_height: float, radius, width):
+def arch_fit(
+    car: ForzaCar,
+    gamedb,
+    mid_z: float,
+    wheelbase: float,
+    track: tuple,
+    ride_height: float,
+    radius,
+    width,
+    *,
+    min_to_beat: int = -1,
+    _body_cache: dict | None = None,
+):
     """How many of the car's wheel readings fall within vanilla's range (wheel_fit.in_band:
     each wheel's top gap and lateral offset against its arch, wheel_fit.measure_wheel) with
     the wheels at `track` (front, rear track outer) and `ride_height`, on the Forza body
@@ -226,28 +238,37 @@ def arch_fit(car: ForzaCar, gamedb, mid_z: float, wheelbase: float, track: tuple
     key += (round(ride_height, 5),)
     if key in _FIT_CACHE:
         return _FIT_CACHE[key]
-    from dsfforza.formats import carbin
+    if _body_cache is not None and "tris" in _body_cache:
+        tris, bounds, fits = _body_cache["tris"], _body_cache["bounds"], _body_cache["fits"]
+    else:
+        from dsfforza.formats import carbin
 
-    lod = min((sub.lod for s in car.body for sub in s.subsections if sub.lod > 0), default=1)
-    parts = []
-    for s in car.body:
-        for sub in s.subsections:
-            if sub.lod != lod:
-                continue
-            pos = carbin.pool_arrays(s.vertices_for(sub))[0]
-            t = sub.tri_array()
-            if len(t):
-                parts.append(pos[t])
-    tris = np.concatenate(parts) if parts else np.zeros((0, 3, 3), dtype=np.float64)
-    bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
-    fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))
+        lod = min((sub.lod for s in car.body for sub in s.subsections if sub.lod > 0), default=1)
+        parts = []
+        for s in car.body:
+            for sub in s.subsections:
+                if sub.lod != lod:
+                    continue
+                pos = carbin.pool_arrays(s.vertices_for(sub))[0]
+                t = sub.tri_array()
+                if len(t):
+                    parts.append(pos[t])
+        tris = np.concatenate(parts) if parts else np.zeros((0, 3, 3), dtype=np.float64)
+        bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
+        fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))
+        if _body_cache is not None:
+            _body_cache["tris"], _body_cache["bounds"], _body_cache["fits"] = tris, bounds, fits
     count = 0
+    remaining = 4
     for k, axle in enumerate(("front", "rear")):
         r, w = radius * fits[axle][1], width * fits[axle][0]
         z = mid_z + (-1 if axle == "front" else 1) * wheelbase / 2  # Forza's front is at -z
         for side in (1.0, -1.0):
+            if min_to_beat >= 0 and count + remaining * 2 <= min_to_beat:
+                return count
             centre = np.array([side * (track[k] - w) / 2, -ride_height + r, z])
             m = measure_wheel(tris, centre, r, w, side, full=False, bounds=bounds)
+            remaining -= 1
             if m is None:
                 continue
             count += in_band("top_gap_mm", axle, None if m[3] is None else m[3] * 1000)
@@ -307,8 +328,26 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
                 fit_arches
                 and max(abs(own[0][0] - track[0]), abs(own[0][1] - track[1]), abs(own[1] - ride_height)) > 0.0005
             ):
-                here = arch_fit(car, gamedb, mid_z, wheelbase, track, ride_height, radius, width)
-                there = arch_fit(car, gamedb, mid_z, wheelbase, own[0], own[1], radius, width)
+                body_cache: dict = {}
+                here = arch_fit(
+                    car, gamedb, mid_z, wheelbase, track, ride_height, radius, width, _body_cache=body_cache
+                )
+                there = (
+                    here
+                    if here >= 8
+                    else arch_fit(
+                        car,
+                        gamedb,
+                        mid_z,
+                        wheelbase,
+                        own[0],
+                        own[1],
+                        radius,
+                        width,
+                        min_to_beat=here,
+                        _body_cache=body_cache,
+                    )
+                )
                 if there > here:  # the gamedb's wheels fit the arches better: its track and ride height
                     track, ride_height = own
                     source = (

@@ -12,9 +12,7 @@ from dsfforza.convert.damage.core import (
     Box,
     Grid,
     _angles_of,
-    _cross,
     _dot,
-    _norm,
     _normal_of,
     _sub,
     load_mesh,
@@ -170,7 +168,12 @@ class Uv1Field:
             # the rest (kept back for a last resort, the X6 M's upper doors and roof would
             # take the nearest scratch tile, clamped at its edge into long streaks).
             # _split_seams keeps a triangle from spanning the clean texel and a tile.
-            if any(not -0.01 <= uv[k] <= 1.01 for uv in uvs for k in (0, 1)):
+            u0, u1, u2 = uvs
+            if (
+                not (-0.01 <= u0[0] <= 1.01 and -0.01 <= u0[1] <= 1.01)
+                or not (-0.01 <= u1[0] <= 1.01 and -0.01 <= u1[1] <= 1.01)
+                or not (-0.01 <= u2[0] <= 1.01 and -0.01 <= u2[1] <= 1.01)
+            ):
                 # Tiled UV1 (vanilla interiors' GLOBAL_LOD_Chrome runs to -4..5): not the
                 # panel atlas layout.
                 keys[("tiled",)].append(n)
@@ -188,50 +191,128 @@ class Uv1Field:
                 n = parent[n]
             return n
 
-        owner = {}
+        owner: dict = {}
+        r4 = round
         for n, t in enumerate(tris):
-            for p, uv in zip(t[0], t[1]):
-                key = (tuple(round(c, 4) for c in p), round(uv[0], 4), round(uv[1], 4))
-                if key in owner:
-                    parent[find(n)] = find(owner[key])
+            p0, p1, p2 = t[0]
+            u0, u1, u2 = t[1]
+            for p, uv in ((p0, u0), (p1, u1), (p2, u2)):
+                key = (r4(p[0], 4), r4(p[1], 4), r4(p[2], 4), r4(uv[0], 4), r4(uv[1], 4))
+                prev = owner.get(key)
+                if prev is not None:
+                    parent[find(n)] = find(prev)
                 else:
                     owner[key] = n
         self.chart = [find(n) for n in range(len(tris))]
         for n in keys[("all",)]:
             keys[("chart", self.chart[n])].append(n)
-        for key, ns in keys.items():
-            self.groups[key] = Grid(
-                [tuple(sum(v[a] for v in tris[n][0]) / 3 for a in range(3)) for n in ns], ns, cell=0.06
+        centroids = [
+            (
+                (t0[0][0] + t0[1][0] + t0[2][0]) / 3,
+                (t0[0][1] + t0[1][1] + t0[2][1]) / 3,
+                (t0[0][2] + t0[1][2] + t0[2][2]) / 3,
             )
+            for t in tris
+            for t0 in (t[0],)
+        ]
+        for key, ns in keys.items():
+            self.groups[key] = Grid([centroids[n] for n in ns], ns, cell=0.06)
 
     @staticmethod
     def read(stream, vehc, mask: int, local_materials: set) -> Uv1Field | None:
         mesh = load_mesh(stream, vehc)
-        raw = []
+        vb_cache: dict = {}
+        chunks_pts: list[np.ndarray] = []
+        meta: list[tuple] = []  # (uvs_list, s9_list | None, material, is_local, nx, ny, nz)
         for lod in mesh.parts[0].lods:
             if lod.mask != mask:
                 continue
             for n in lod.submodels:
                 sub = mesh.submodels[n]
-                for vb, tri in vm.triangles(mesh, sub):
+                vb = mesh.vertex_buffers[sub.vertex_buffer]
+                cached = vb_cache.get(vb.uid)
+                if cached is None:
                     e8 = vb.element(8)
                     if e8 is None or e8.components != 4:
-                        continue
-                    pts = [vm.position(vb, i) for i in tri]
-                    uvs = [tuple(vb.read(e8, i)[2:4]) for i in tri]
-                    normal = _norm(_cross(_sub(pts[1], pts[0]), _sub(pts[2], pts[0])))
-                    if normal is None:
-                        continue
-                    raw.append((pts, uvs, s9_pair(vb, tri[0]), sub.material, sub.material in local_materials, normal))
-        if not raw:
+                        cached = False
+                    else:
+                        pos = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+                        uv1 = vm.element_array(vb, e8)[:, 2:4].astype(np.float64)
+                        e9 = vb.element(9)
+                        arr9 = vm.element_array(vb, e9)[:, :2] if e9 is not None else None
+                        cached = (pos, uv1, arr9)
+                    vb_cache[vb.uid] = cached
+                if cached is False:
+                    continue
+                pos, uv1, arr9 = cached
+                tris = vm.submodel_tris(mesh, sub)
+                if not len(tris):
+                    continue
+                tp = pos[tris]  # (T, 3, 3)
+                ab = tp[:, 1] - tp[:, 0]
+                ac = tp[:, 2] - tp[:, 0]
+                cx = ab[:, 1] * ac[:, 2] - ab[:, 2] * ac[:, 1]
+                cy = ab[:, 2] * ac[:, 0] - ab[:, 0] * ac[:, 2]
+                cz = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+                ln = np.sqrt(cx * cx + cy * cy + cz * cz)
+                ok = ln > 1e-12
+                if not ok.any():
+                    continue
+                tris_ok = tris[ok]
+                chunks_pts.append(tp[ok])
+                ln_ok = ln[ok]
+                meta.append(
+                    (
+                        uv1[tris_ok].tolist(),
+                        arr9[tris_ok[:, 0]].tolist() if arr9 is not None else None,
+                        sub.material,
+                        sub.material in local_materials,
+                        (cx[ok] / ln_ok).tolist(),
+                        (cy[ok] / ln_ok).tolist(),
+                        (cz[ok] / ln_ok).tolist(),
+                    )
+                )
+        if not chunks_pts:
             return None
-        box = Box.of(p for t in raw for p in t[0])
-        c, s = box.centre, box.size
-
-        def norm(p):
-            return tuple((p[a] - c[a]) / (s[a] / 2) for a in range(3))
-
-        return Uv1Field([(tuple(norm(p) for p in t[0]),) + t[1:] for t in raw], box)
+        all_pts = np.concatenate(chunks_pts, axis=0)  # (N, 3, 3)
+        flat_pts = all_pts.reshape(-1, 3)
+        lo = tuple(flat_pts.min(axis=0).tolist())
+        hi = tuple(flat_pts.max(axis=0).tolist())
+        box = Box(lo, hi)
+        c_arr = np.array(box.centre, dtype=np.float64)
+        hs_arr = np.array(box.size, dtype=np.float64) / 2.0
+        norm_pts = ((all_pts - c_arr) / hs_arr).tolist()
+        out_tris = []
+        offset = 0
+        for uvs_list, s9_list, mat, is_loc, nx, ny, nz in meta:
+            m = len(uvs_list)
+            pts_slice = norm_pts[offset : offset + m]
+            offset += m
+            if s9_list is not None:
+                out_tris.extend(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
+                        (s[0], s[1]),
+                        mat,
+                        is_loc,
+                        (x, y, z),
+                    )
+                    for p, u, s, x, y, z in zip(pts_slice, uvs_list, s9_list, nx, ny, nz, strict=True)
+                )
+            else:
+                out_tris.extend(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
+                        (0, 0),
+                        mat,
+                        is_loc,
+                        (x, y, z),
+                    )
+                    for p, u, x, y, z in zip(pts_slice, uvs_list, nx, ny, nz, strict=True)
+                )
+        return Uv1Field(out_tris, box)
 
     def lookup(
         self, q, pair, material: bytes, local: bool, any_panel: bool = False, normal=None, chart: int | None = None

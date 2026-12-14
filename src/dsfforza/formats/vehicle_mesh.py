@@ -35,6 +35,14 @@ payload = leaf_bytes
 POSITION_SCALE = 1 / 4096
 # VDCL type code -> (struct format per component, bytes per component)
 COMPONENT_TYPES = {1: ("h", 2), 2: ("B", 1), 6: ("B", 1), 8: ("e", 2)}
+_NP_TYPES: dict[int, object] = {}
+
+
+def _init_np_types() -> None:
+    if not _NP_TYPES:
+        import numpy as np
+
+        _NP_TYPES.update({1: np.dtype("<i2"), 2: np.dtype("u1"), 6: np.dtype("u1"), 8: np.dtype("<f2")})
 
 
 @dataclass
@@ -173,6 +181,32 @@ def lod_submodels(mesh: Mesh, mask: int) -> list[SubModel]:
             if lod.mask == mask:
                 chosen.extend(mesh.submodels[n] for n in lod.submodels)
     return chosen
+
+
+def element_array(vb: VertexBuffer, elem: VertexElement):
+    """Zero-copy numpy view of `elem` across all vertices of `vb`, shape (count, components)."""
+    import numpy as np
+
+    if not _NP_TYPES:
+        _init_np_types()
+    dt = _NP_TYPES[elem.type]
+    return np.ndarray(
+        shape=(vb.count, elem.components),
+        dtype=dt,
+        buffer=vb.data,
+        offset=elem.offset,
+        strides=(vb.stride, dt.itemsize),
+    )
+
+
+def submodel_tris(mesh: Mesh, submodel: SubModel):
+    """Triangle vertex indices for `submodel` as an (N, 3) int64 numpy array."""
+    import numpy as np
+
+    indices = mesh.index_buffers[submodel.index_buffer]
+    n_tri = submodel.index_count // 3
+    arr = np.frombuffer(indices, dtype="<u2", count=n_tri * 3, offset=submodel.first_index * 2)
+    return arr.astype(np.int64).reshape(-1, 3) + submodel.base_vertex
 
 
 def triangles(mesh: Mesh, submodel: SubModel):
