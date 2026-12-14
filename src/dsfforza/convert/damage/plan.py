@@ -32,8 +32,6 @@ from dsfforza.convert.damage.core import (
     Box,
     Grid,
     _dot,
-    _norm,
-    normal_delta,
     role_name,
 )
 from dsfforza.convert.damage.exposed import (
@@ -84,11 +82,13 @@ _PIN_NEIGHBORS = tuple(itertools.product((-1, 0, 1), repeat=3))
 def _write_normal_deltas(buf: bytearray, stride: int, o5: int, base: int, idx, verts: list[int], pos: dict, dmg: dict):
     """Write s5 normal delta bytes from intact/crushed area-weighted face normals."""
     nv = len(verts)
-    v_to_local = {v: i for i, v in enumerate(verts)}
+    v_arr = np.array(verts, dtype=np.int64)
+    # verts is sorted; searchsorted maps global vertex index -> local index without a Python dict.
     pos_arr = np.array([pos[v] for v in verts], dtype=np.float64)
     dmg_arr = np.array([dmg[v] for v in verts], dtype=np.float64)
     n_tris = len(idx) // 3
-    tri_loc = np.array([v_to_local[base + idx[k]] for k in range(n_tris * 3)], dtype=np.int64).reshape(n_tris, 3)
+    idx_arr = np.asarray(idx[: n_tris * 3], dtype=np.int64) + base
+    tri_loc = np.searchsorted(v_arr, idx_arr).reshape(n_tris, 3)
     t0, t1, t2 = tri_loc[:, 0], tri_loc[:, 1], tri_loc[:, 2]
     a = np.cross(pos_arr[t1] - pos_arr[t0], pos_arr[t2] - pos_arr[t0])
     b = np.cross(dmg_arr[t1] - dmg_arr[t0], dmg_arr[t2] - dmg_arr[t0])
@@ -100,12 +100,42 @@ def _write_normal_deltas(buf: bytearray, stride: int, o5: int, base: int, idx, v
     np.add.at(n1_arr, t0, b)
     np.add.at(n1_arr, t1, b)
     np.add.at(n1_arr, t2, b)
-    n0_list = n0_arr.tolist()
-    n1_list = n1_arr.tolist()
-    for li, v in enumerate(verts):
-        at = v * stride
-        delta = normal_delta(buf[at + o5], buf[at + o5 + 1], _norm(n0_list[li]), _norm(n1_list[li]))
-        buf[at + o5 + 2], buf[at + o5 + 3] = delta
+    l0 = np.sqrt((n0_arr * n0_arr).sum(axis=1))
+    l1 = np.sqrt((n1_arr * n1_arr).sum(axis=1))
+    valid = (l0 > 1e-12) & (l1 > 1e-12)
+    u8 = np.frombuffer(buf, dtype=np.uint8)
+    offs = v_arr * stride + o5
+    d0 = np.full(nv, 128, dtype=np.uint8)
+    d1 = np.full(nv, 128, dtype=np.uint8)
+    if valid.any():
+        vi = np.flatnonzero(valid)
+        f0 = n0_arr[vi] / l0[vi, None]
+        f1 = n1_arr[vi] / l1[vi, None]
+        b0 = u8[offs[vi]].astype(np.float64)
+        b1 = u8[offs[vi] + 1].astype(np.float64)
+        a0 = b0 / 255.0 * (2.0 * math.pi) - math.pi
+        a1 = b1 / 255.0 * (2.0 * math.pi) - math.pi
+        sa0 = np.sin(a0)
+        vn = np.column_stack((sa0 * np.sin(a1), np.cos(a0), sa0 * np.cos(a1)))
+        axis = np.cross(f0, f1)
+        s = np.sqrt((axis * axis).sum(axis=1))
+        c = (f0 * f1).sum(axis=1)
+        rot = s >= 1e-9
+        if rot.any():
+            k = axis[rot] / s[rot, None]
+            vr = vn[rot]
+            kv = np.cross(k, vr)
+            kd = (k * vr).sum(axis=1, keepdims=True)
+            vn[rot] = vr * c[rot, None] + kv * s[rot, None] + k * kd * (1.0 - c[rot, None])
+        polar = np.arccos(np.clip(vn[:, 1], -1.0, 1.0))
+        azimuth = np.arctan2(vn[:, 0], vn[:, 2])
+        two_pi = 2.0 * math.pi
+        dp = ((polar - a0) + math.pi) % two_pi - math.pi
+        da = ((azimuth - a1) + math.pi) % two_pi - math.pi
+        d0[vi] = np.clip(np.rint((dp + math.pi) / two_pi * 255.0), 0.0, 255.0).astype(np.uint8)
+        d1[vi] = np.clip(np.rint((da + math.pi) / two_pi * 255.0), 0.0, 255.0).astype(np.uint8)
+    u8[offs + 2] = d0
+    u8[offs + 3] = d1
 
 
 VOTE_BLOCK = 4  # DamagePlan._votes: candidates are found per block of this many cells a side
@@ -321,8 +351,9 @@ class DamagePlan:
         has = np.array([bool(n) for n in normals])
         nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
         qkey = np.floor(q / cell).astype(np.int64)
-        corners, tnormals = _tri_arrays(f)
+        corners, tnormals, edges = _tri_arrays(f)
         corners = tuple(c[tri_ids] for c in corners)
+        edges = tuple(e[tri_ids] for e in edges)
         tnormals = tuple(c[tri_ids] for c in tnormals)
         limit = np.array([r * cell for r in range(8)])  # _vote's r * cell
         todo, slow = np.arange(len(points)), []
@@ -361,7 +392,9 @@ class DamagePlan:
                 at = np.arange(int(lens.sum())) - np.repeat(first - kstart[lk], lens)
                 t, dlo, dhi = ct[at], cdlo[at], cdhi[at]
                 pt = sel[g]
-                d = _closest((q[pt, 0], q[pt, 1], q[pt, 2]), *(c[t] for c in corners))[0]
+                d = _closest(
+                    (q[pt, 0], q[pt, 1], q[pt, 2]), *(c[t] for c in corners), edges=tuple(e[t] for e in edges)
+                )[0]
                 dot = nrm[pt, 0] * tnormals[0][t] + nrm[pt, 1] * tnormals[1][t] + nrm[pt, 2] * tnormals[2][t]
                 score = np.sqrt(d) + np.where(has[pt], PANEL_FACING * (1 - dot), 0.0)
                 bad = np.zeros(len(sel), dtype=bool)
@@ -457,9 +490,9 @@ class DamagePlan:
                 d, _ = closest_on_triangle(q, *t[0])
                 out[n] = (math.sqrt(d) + (PANEL_FACING * (1 - _dot(normal, t[2])) if normal else 0.0), t[1])
             return
-        corners, normals = _tri_arrays(f)
+        corners, normals, edges = _tri_arrays(f)
         index = np.array(ns, dtype=np.int64)
-        d = _closest(q, *(c[index] for c in corners))[0]
+        d = _closest(q, *(c[index] for c in corners), edges=tuple(e[index] for e in edges))[0]
         score = np.sqrt(d)
         if normal:
             nx, ny, nz = (c[index] for c in normals)
@@ -564,6 +597,23 @@ class DamagePlan:
         key = (id(sections), lod)
         if key in self._assign:
             return self._assign[key]
+        # Reuse car.body's assignment when `sections` only omits fixed-rule sections (e.g. LOD1_CABIN).
+        body_key = (id(self.car.body), lod)
+        if body_key in self._assign and sections is not self.car.body:
+            body_ids = {id(s) for s in self.car.body}
+            sec_ids = {id(s) for s in sections}
+            if sec_ids <= body_ids and all(
+                section_rule(s.name)[0] == "fixed" for s in self.car.body if id(s) not in sec_ids
+            ):
+                base_assign = self._assign[body_key]
+                sub_owner = {id(sub): id(s) for s in sections for sub in s.subsections if sub.lod == lod}
+                out = {k: v for k, v in base_assign.items() if k[0] in sub_owner}
+                members: dict[tuple, set] = defaultdict(set)
+                for (sid, _), pair in out.items():
+                    members[pair].add(sub_owner[sid])
+                self._assign[key] = out
+                self._members[key] = members
+                return out
         f = self.full_field
         finest = min(sub.lod for s in sections for sub in s.subsections if sub.lod > 0)
         if lod != finest and (id(sections), finest) not in self._assign:
@@ -575,53 +625,55 @@ class DamagePlan:
         door_groups = set()  # majority groups of side windows
         keys_of = {}  # "nearest" section -> per triangle (vertex keys, position keys)
         cabin = []  # the `interior` section: (name, tris, normals), door cards
-        p_point = self.place.point
-        pool_cache: dict[int, tuple[object, list, list]] = {}
+        from dsfforza.formats.carbin import pool_arrays
+
+        dy, dz = self.place.dy, self.place.dz
+        pool_cache: dict[int, tuple[object, np.ndarray, list]] = {}
         for section in sections:
             kind, roles = section_rule(section.name)
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
             for sub in section.subsections:
                 if sub.lod != lod:
                     continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
+                    continue
                 pool = section.vertices_for(sub)
                 pid = id(pool)
                 cached_pool = pool_cache.get(pid)
                 if cached_pool is None:
-                    placed = [p_point(v.position) for v in pool]
-                    q2000 = [(round(p[0] * 2000), round(p[1] * 2000), round(p[2] * 2000)) for p in placed]
-                    cached_pool = (pool, placed, q2000)
+                    p_pos = pool_arrays(pool)[0]
+                    placed_arr = np.column_stack((-p_pos[:, 0], p_pos[:, 1] + dy, -p_pos[:, 2] + dz))
+                    q_arr = np.rint(placed_arr * 2000.0).astype(np.int64)
+                    q2000 = list(zip(q_arr[:, 0].tolist(), q_arr[:, 1].tolist(), q_arr[:, 2].tolist(), strict=True))
+                    cached_pool = (pool, placed_arr, q2000)
                     pool_cache[pid] = cached_pool
                 else:
-                    _, placed, q2000 = cached_pool
+                    _, placed_arr, q2000 = cached_pool
                 is_paint = fm.classify(sub.material)[0] == fm.PAINT
                 sid = id(sub)
-                for k, (i0, i1, i2) in enumerate(sub.triangles()):
-                    p0, p1, p2 = placed[i0], placed[i1], placed[i2]
-                    tris.append(
-                        (
-                            sid,
-                            k,
-                            (
-                                (p0[0] + p1[0] + p2[0]) / 3,
-                                (p0[1] + p1[1] + p2[1]) / 3,
-                                (p0[2] + p1[2] + p2[2]) / 3,
-                            ),
-                        )
-                    )
-                    ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                    bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                    cx = ay * bz - az * by
-                    cy = az * bx - ax * bz
-                    cz = ax * by - ay * bx
-                    clen = math.sqrt(cx * cx + cy * cy + cz * cz)
-                    nrm = (cx / clen, cy / clen, cz / clen) if clen > 1e-12 else (0.0, 0.0, 0.0)
+                i0, i1, i2 = t_arr[:, 0], t_arr[:, 1], t_arr[:, 2]
+                p0, p1, p2 = placed_arr[i0], placed_arr[i1], placed_arr[i2]
+                cents = (p0 + p1 + p2) / 3.0
+                cr = np.cross(p1 - p0, p2 - p0)
+                clen = np.sqrt((cr * cr).sum(axis=1))
+                good = clen > 1e-12
+                safe = np.where(good, clen, 1.0)[:, None]
+                nrms = np.where(good[:, None], cr / safe, 0.0)
+                areas = (clen * 0.5).tolist()
+                cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
+                nrms_list = list(zip(nrms[:, 0].tolist(), nrms[:, 1].tolist(), nrms[:, 2].tolist(), strict=True))
+                i0_l, i1_l, i2_l = i0.tolist(), i1.tolist(), i2.tolist()
+                for k in range(len(t_arr)):
+                    a0, a1, a2 = i0_l[k], i1_l[k], i2_l[k]
+                    tris.append((sid, k, cents_list[k]))
                     shape.append(
                         (
-                            nrm,
-                            clen / 2,
-                            [q2000[i0], q2000[i1], q2000[i2]],
+                            nrms_list[k],
+                            areas[k],
+                            [q2000[a0], q2000[a1], q2000[a2]],
                             is_paint,
-                            [(pid, i0), (pid, i1), (pid, i2)],
+                            [(pid, a0), (pid, a1), (pid, a2)],
                         )
                     )
             if not tris:
@@ -865,46 +917,53 @@ class DamagePlan:
         data index). Rigid panels use the chassis' slot, unless they swing."""
         return (self.chassis[0], pair[1]) if self._rigid(pair) and pair not in self.swinging else pair
 
-    def _seam_map(self, sections, lod: int, assign: dict) -> dict:
-        """Quantised position (int16 x3, as encoded) -> the rigid panels whose
-        triangles use it, for positions on more than one."""
+    def _collect_seam_users(self, sections, lod: int, assign: dict) -> defaultdict:
         from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats.carbin import pool_arrays
 
         users = defaultdict(set)
         self._seam_paint = set()
-        p_point = self.place.point
+        dy, dz = self.place.dy, self.place.dz
         q_cache: dict[int, tuple[object, list]] = {}
+        rigid_pairs = {p for p in self.panels if self._rigid(p)}
         for section in sections:
             for sub in section.subsections:
                 if sub.lod != lod:
+                    continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
                     continue
                 pool = section.vertices_for(sub)
                 pid = id(pool)
                 cached_q = q_cache.get(pid)
                 if cached_q is None:
-                    qkeys = [
-                        (
-                            max(-32768, min(32767, round(p[0] * POSITION_UNITS))),
-                            max(-32768, min(32767, round(p[1] * POSITION_UNITS))),
-                            max(-32768, min(32767, round(p[2] * POSITION_UNITS))),
-                        )
-                        for p in (p_point(v.position) for v in pool)
-                    ]
-                    cached_q = (pool, qkeys)
-                    q_cache[pid] = cached_q
+                    p_pos = pool_arrays(pool)[0]
+                    qx = np.clip(np.rint(-p_pos[:, 0] * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qy = np.clip(np.rint((p_pos[:, 1] + dy) * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qz = np.clip(np.rint((-p_pos[:, 2] + dz) * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qkeys = list(zip(qx.tolist(), qy.tolist(), qz.tolist(), strict=True))
+                    q_cache[pid] = (pool, qkeys)
                 else:
                     _, qkeys = cached_q
                 paint = fm.classify(sub.material)[0] == fm.PAINT
                 sid = id(sub)
-                for k, t in enumerate(sub.triangles()):
+                by_p: dict[tuple, list[int]] = defaultdict(list)
+                for k in range(len(t_arr)):
                     pair = assign.get((sid, k))
-                    if pair is None or not self._rigid(pair):
-                        continue
-                    for i in t:
+                    if pair in rigid_pairs:
+                        by_p[pair].append(k)
+                for pair, ks in by_p.items():
+                    for i in np.unique(t_arr[ks]).tolist():
                         key = qkeys[i]
                         users[key].add(pair)
                         if paint:
                             self._seam_paint.add(key)
+        return users
+
+    def _seam_map(self, sections, lod: int, assign: dict) -> dict:
+        """Quantised position (int16 x3, as encoded) -> the rigid panels whose
+        triangles use it, for positions on more than one."""
+        users = self._collect_seam_users(sections, lod, assign)
         # Near-coincident positions of different panels (separate Forza shells
         # that touch) are seams too: such positions are grouped, and every
         # member takes the group's panels and its first position's crush.
@@ -1098,9 +1157,10 @@ class DamagePlan:
         """_disp for many (pair, p) at once into its cache (Grid.nearest_many per
         host grid; the weighting is _disp's)."""
         cache = self.__dict__.setdefault("_disp_cache", {})
+        fid = id(f)
         groups = defaultdict(dict)  # (source panel, flip) -> {p: [pairs]}
         for pair, p in keys:
-            if (id(f), pair, p) not in cache:
+            if (fid, pair, p) not in cache:
                 groups[self._source(f, pair)].setdefault(p, []).append(pair)
         scale = f.box.scale_to(self.forza_box) if groups else None
         for (src, flip), todo in groups.items():
@@ -1111,7 +1171,7 @@ class DamagePlan:
             for p, h in zip(ps, hits, strict=True):
                 value = self._weighted_disp(f, grid, flip, h, scale)
                 for pair in todo[p]:
-                    cache[(id(f), pair, p)] = value
+                    cache[(fid, pair, p)] = value
 
     def _exposed_box(self, tag: str, pair, p) -> Box | None:
         """Projection box of an exposed vertex: the bay's, or its panel's (bonnet,

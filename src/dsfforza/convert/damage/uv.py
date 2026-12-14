@@ -134,18 +134,21 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
 
 
 def _tri_arrays(f) -> tuple:
-    """(corner components ax, ay, az, bx, ..., cz, normal components nx, ny, nz) of a
+    """(corner components ax..cz, edge components abx..acz, normal components nx..nz) of a
     HostField's triangles as arrays, made once."""
     cached = f.__dict__.get("_tri_arrays")
     if cached is None or cached[0] != len(f.tris):
         corners = np.array([t[0] for t in f.tris], dtype=np.float64).reshape(-1, 3, 3)
         normals = np.array([t[2] for t in f.tris], dtype=np.float64).reshape(-1, 3)
+        c9 = tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9))
+        edges = (c9[3] - c9[0], c9[4] - c9[1], c9[5] - c9[2], c9[6] - c9[0], c9[7] - c9[1], c9[8] - c9[2])
         cached = f._tri_arrays = (
             len(f.tris),
-            tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9)),
+            c9,
             tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)),
+            edges,
         )
-    return cached[1], cached[2]
+    return cached[1], cached[2], cached[3]
 
 
 class Uv1Field:
@@ -286,27 +289,37 @@ class Uv1Field:
         if self.__dict__.get("_arrays") is None:
             corners = np.array([t[0] for t in self.tris], dtype=np.float64).reshape(-1, 3, 3)
             normals = np.array([t[5] for t in self.tris], dtype=np.float64).reshape(-1, 3)
+            uvs = np.array([t[1] for t in self.tris], dtype=np.float64).reshape(-1, 3, 2)
             c9 = tuple(np.ascontiguousarray(corners[:, i // 3, i % 3]) for i in range(9))
             edges = (c9[3] - c9[0], c9[4] - c9[1], c9[5] - c9[2], c9[6] - c9[0], c9[7] - c9[1], c9[8] - c9[2])
-            self._arrays = (c9, edges, tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)))
-        corners, edges, tnormals = self._arrays
+            self._arrays = (
+                c9,
+                edges,
+                tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)),
+                tuple(np.ascontiguousarray(uvs[:, k, a]) for a in range(2) for k in range(3)),
+            )
+        corners, edges, tnormals, tuvs = self._arrays
+        tu0, tu1, tu2, tv0, tv1, tv2 = tuvs
         slow = []
         for key, idx in by_group.items():
             grid = self.groups[key]
-            hits = grid.nearest_many([items[i][0] for i in idx], 16)
-            values = grid.values
-            tri = np.array([values[n] for h in hits for _, n in h], dtype=np.int64)
-            lens = np.array([len(h) for h in hits], dtype=np.int64)
+            pts_list = [items[i][0] for i in idx]
+            _, n_idx, lens = grid.nearest_arrays(pts_list, 16)
+            values_arr = grid.__dict__.get("_values_arr")
+            if values_arr is None:
+                values_arr = np.array(grid.values, dtype=np.int64)
+                grid._values_arr = values_arr
+            tri = values_arr[n_idx]
             g = np.repeat(np.arange(len(idx)), lens)
-            q = np.array([items[i][0] for i in idx], dtype=np.float64).reshape(-1, 3)[g]
+            q = np.array(pts_list, dtype=np.float64).reshape(-1, 3)[g]
             normals = [items[i][5] for i in idx]
             has = np.array([bool(n) for n in normals])[g]
             nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)[g]
-            d = _closest(
+            d, b0, b1, b2 = _closest(
                 (q[:, 0], q[:, 1], q[:, 2]),
                 *(c[tri] for c in corners),
                 edges=tuple(e[tri] for e in edges),
-            )[0]
+            )
             dot = nrm[:, 0] * tnormals[0][tri] + nrm[:, 1] * tnormals[1][tri] + nrm[:, 2] * tnormals[2][tri]
             score = np.sqrt(d) + np.where(has, FACING_WEIGHT * (1 - dot), 0.0)
             first = np.cumsum(lens) - lens
@@ -314,19 +327,26 @@ class Uv1Field:
             low = np.minimum.reduceat(np.where(np.isfinite(score), score, 0.0), first)
             at = np.flatnonzero(score == low[g])
             _, firsts = np.unique(g[at], return_index=True)
-            win = dict(zip(g[at[firsts]].tolist(), tri[at[firsts]].tolist(), strict=True))
-            for m, i in enumerate(idx):
-                if bad[m]:
-                    slow.append(i)
-                    continue
-                n = win[m]
-                t = self.tris[n]
-                _, bary = closest_on_triangle(items[i][0], *t[0])
-                uvs = t[1]
-                out[i] = (
-                    (sum(bary[k] * uvs[k][0] for k in range(3)), sum(bary[k] * uvs[k][1] for k in range(3))),
-                    self.chart[n],
-                )
+            win_pos = at[firsts]
+            win_g = g[win_pos]
+            win_tri = tri[win_pos]
+            from dsfforza.formats.carbin import _neumaier3
+
+            wb0, wb1, wb2 = b0[win_pos], b1[win_pos], b2[win_pos]
+            wu = _neumaier3(wb0 * tu0[win_tri], wb1 * tu1[win_tri], wb2 * tu2[win_tri]).tolist()
+            wv = _neumaier3(wb0 * tv0[win_tri], wb1 * tv1[win_tri], wb2 * tv2[win_tri]).tolist()
+            charts = self.chart
+            if bad.any():
+                win_map = dict(zip(win_g.tolist(), zip(wu, wv, win_tri.tolist(), strict=True), strict=True))
+                for m, i in enumerate(idx):
+                    if bad[m]:
+                        slow.append(i)
+                        continue
+                    u_val, v_val, n = win_map[m]
+                    out[i] = ((u_val, v_val), charts[n])
+            else:
+                for m, u_val, v_val, n in zip(win_g.tolist(), wu, wv, win_tri.tolist(), strict=True):
+                    out[idx[m]] = ((u_val, v_val), charts[n])
         for i in slow:
             out[i] = self.lookup(*items[i])
         return out

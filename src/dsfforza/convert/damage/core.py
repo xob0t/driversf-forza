@@ -228,27 +228,7 @@ class Grid:
         found.sort()
         return found[:k]
 
-    def nearest_many(self, ps, k: int = K_NEAREST) -> list[list[tuple[float, int]]]:
-        """nearest for many points at once, with the same result for each.
-
-        nearest's result is the k first by (distance, index) of the points in rings
-        0..R, R the first ring at which at least want = min(k, all) points are within
-        R * cell, or the ring by which every point is found. A point j counts toward
-        that from ring s_j = max(its ring, the first t with d_j <= t * cell) on, so R
-        is the want-th smallest s_j, capped by the last ring. Per query point: the
-        distances to the points within rmax rings, in numpy; R by sorting s; the k
-        nearest within ring R by sorting the distances; then their distances again
-        with math.dist and sorted by (distance, index), as nearest has them. rmax
-        runs through NEAREST_RINGS and then covers every point, each round with the
-        points the last one didn't decide. numpy's distance differs from math.dist
-        in the last bits, so a query point with a distance within NEAREST_SLACK of
-        a ring's t * cell, or with points of another position than its k-th within
-        2 * NEAREST_SLACK of the k-th's distance (ties included), goes to nearest.
-        Copies of a position (the host's split vertices) have the same distance
-        both ways and go by index."""
-        if not self.points or len(ps) < NEAREST_FEW:
-            return [self.nearest(p, k) for p in ps]
-        out: list = [None] * len(ps)
+    def _ensure_arrays(self):
         if self._arrays is None:
             members = list(self.cells.values())
             ccount = np.array([len(m) for m in members], dtype=np.int64)
@@ -264,144 +244,256 @@ class Grid:
             self._arrays = (
                 tuple(np.ascontiguousarray(pts[:, a]) for a in range(3)),
                 tuple(np.ascontiguousarray(pkeys[:, a]) for a in range(3)),
-                (ckeys, lo, hi, size, code[sort], sort),  # occupied cells, and by code (place in their box)
-                (np.cumsum(ccount) - ccount, ccount, corder),  # their points
+                (ckeys, lo, hi, size, code[sort], sort),
+                (np.cumsum(ccount) - ccount, ccount, corder),
+                pts,
+                (pts * pts).sum(axis=1),
             )
-        (px, py, pz), (kx, ky, kz), (ckeys, lo, hi, size, codes, sort), (cstart, ccount, corder) = self._arrays
-        cell, total, slack, big = self.cell, len(self.points), NEAREST_SLACK, np.iinfo(np.int64).max
+        return self._arrays
+
+    def _nearest_direct(self, ps, q: np.ndarray, k: int):
+        """Exact k-nearest via direct Euclidean distances for small point sets (total <= 512)."""
+        (px, py, pz), _, _, _, pts, p2 = self._ensure_arrays()
+        n_ps, total = len(q), len(pts)
         want = min(k, total)
-        q = np.array(ps, dtype=np.float64).reshape(-1, 3)
-        qkey = np.floor(q / cell).astype(np.int64)
-        qx, qy, qz = (np.ascontiguousarray(q[:, a]) for a in range(3))
-        qkx, qky, qkz = (np.ascontiguousarray(qkey[:, a]) for a in range(3))
-        last = np.maximum(np.abs(lo - qkey), np.abs(hi - qkey)).max(axis=1)  # every point found by this ring
-        reach = np.full(len(ps), NEAREST_RINGS, dtype=np.int64)  # the rings to look in next
-        todo, slow = np.arange(len(ps)), []
+        out_d = np.empty((n_ps, want), dtype=np.float64)
+        out_i = np.empty((n_ps, want), dtype=np.int64)
+        slack = NEAREST_SLACK
+        # Fast exact squared distance via BLAS gemm for pre-selection, then exact dx^2+dy^2+dz^2 on top candidates.
+        # Keep chunk small enough for L2/L3 cache.
+        chunk = max(1, 200_000 // max(1, total))
+        # Select a few extra candidates when total > want so gemm rounding can't miss the k-th point.
+        extra = min(total, want + 8)
+        slow = []
+        for s0 in range(0, n_ps, chunk):
+            s1 = min(n_ps, s0 + chunk)
+            qc = q[s0:s1]
+            m = s1 - s0
+            d2_approx = (qc * qc).sum(axis=1, keepdims=True) + p2[None, :] - 2.0 * (qc @ pts.T)
+            if total > extra:
+                cand = np.argpartition(d2_approx, extra - 1, axis=1)[:, :extra]
+                cand.sort(axis=1)
+            else:
+                cand = np.broadcast_to(np.arange(total, dtype=np.int64), (m, total))
+            dx = qc[:, 0:1] - px[cand]
+            dy = qc[:, 1:2] - py[cand]
+            dz = qc[:, 2:3] - pz[cand]
+            d = np.sqrt(dx * dx + dy * dy + dz * dz)
+            order = np.argsort(d, axis=1, kind="stable")
+            rows = np.arange(m)[:, None]
+            d_s = d[rows, order]
+            c_s = cand[rows, order]
+            # Fallback to nearest on non-finite, exact cell-boundary distances, or k-th ties.
+            kth_d = d_s[:, want - 1]
+            cell = self.cell
+            bad = ~np.isfinite(d_s[:, :want]).all(axis=1) | (
+                (kth_d > 0.0) & (np.abs(kth_d - np.rint(kth_d / cell) * cell) <= slack)
+            )
+            if c_s.shape[1] > want:
+                near_tie = (d_s[:, want] - kth_d) <= 2.0 * slack
+                if near_tie.any():
+                    ti = np.flatnonzero(near_tie)
+                    ref = c_s[ti, want - 1]
+                    close = np.abs(d_s[ti] - kth_d[ti, None]) <= 2.0 * slack
+                    diff_pos = (
+                        (px[c_s[ti]] != px[ref][:, None])
+                        | (py[c_s[ti]] != py[ref][:, None])
+                        | (pz[c_s[ti]] != pz[ref][:, None])
+                    )
+                    bad[ti] |= (close & diff_pos).any(axis=1)
+            out_d[s0:s1] = d_s[:, :want]
+            out_i[s0:s1] = c_s[:, :want]
+            if bad.any():
+                slow.extend((s0 + np.flatnonzero(bad)).tolist())
+        for i in slow:
+            h = self.nearest(ps[i], k)
+            for col_j, (dv, nv) in enumerate(h):
+                out_d[i, col_j] = dv
+                out_i[i, col_j] = nv
+        return out_d.reshape(-1), out_i.reshape(-1), np.full(n_ps, want, dtype=np.int64)
+
+    def _ring_candidates(self, qkey_part: np.ndarray, rmax: int, cell_info: tuple, pt_info: tuple):
+        """Return (upts, ustart, lens) of all candidate points within `rmax` rings of `qkey_part`."""
+        ckeys, lo, hi, size, codes, sort = cell_info
+        cstart, ccount, corder = pt_info
+        ukeys, inv = np.unique(qkey_part, axis=0, return_inverse=True)
+        inv = inv.reshape(-1)
+        pu, pc = [], []
+        if (2 * rmax + 1) ** 3 <= NEAREST_CUBE * len(codes):
+            span = np.arange(-rmax, rmax + 1)
+            offs = np.stack(np.meshgrid(span, span, indexing="ij"), axis=-1).reshape(-1, 2)
+            step = max(1, NEAREST_CHUNK // len(offs))
+            for u0 in range(0, len(ukeys), step):
+                u = ukeys[u0 : u0 + step]
+                near = u[:, None, :2] + offs[None, :, :]
+                inside = ((near >= lo[:2]) & (near <= hi[:2])).all(axis=2)
+                near = near - lo[:2]
+                row = (near[:, :, 0] * size[1] + near[:, :, 1]) * size[2]
+                z0 = np.maximum(u[:, 2] - rmax, lo[2]) - lo[2]
+                z1 = np.minimum(u[:, 2] + rmax, hi[2]) - lo[2]
+                a = np.searchsorted(codes, row + z0[:, None], "left")
+                n = np.where(inside & (z0 <= z1)[:, None], np.searchsorted(codes, row + z1[:, None], "right") - a, 0)
+                pu.append(np.repeat(np.arange(u0, u0 + len(u)), n.sum(axis=1)))
+                pc.append(sort[_ranges(a.reshape(-1), n.reshape(-1))])
+        else:
+            step = max(1, NEAREST_CHUNK // len(ckeys))
+            for u0 in range(0, len(ukeys), step):
+                rings = np.abs(ckeys[None, :, :] - ukeys[u0 : u0 + step, None, :]).max(axis=2)
+                ku, kc = np.nonzero(rings <= rmax)
+                pu.append(ku + u0)
+                pc.append(kc)
+        pu, pc = np.concatenate(pu), np.concatenate(pc)
+        ucount = np.bincount(pu, weights=ccount[pc], minlength=len(ukeys)).astype(np.int64)
+        upts = corder[_ranges(cstart[pc], ccount[pc])]
+        ustart = (np.cumsum(ucount) - ucount)[inv]
+        return upts, ustart, ucount[inv]
+
+    def _score_nearest_chunk(
+        self, sel, n, q_xyz, p_xyz, j, rmax: int, k: int, want: int, last, reach, out_d, out_i, out_c, *, every: bool
+    ):
+        """Score one chunk of candidate pairs; returns (slow_indices, undecided_indices)."""
+        qx, qy, qz = q_xyz
+        px, py, pz = p_xyz
+        cell, slack, m = self.cell, NEAREST_SLACK, len(sel)
+        g = np.repeat(np.arange(m), n)
+        qg = sel[g]
+        dx, dy, dz = qx[qg] - px[j], qy[qg] - py[j], qz[qg] - pz[j]
+        d = np.sqrt(dx * dx + dy * dy + dz * dz)
+        near_b = (d > 0.0) & (np.abs(d - np.rint(d / cell) * cell) <= slack)
+        bad = np.bincount(g, weights=(~np.isfinite(d) | near_b).astype(np.float64), minlength=m) > 0
+        slow_out = [sel[bad]]
+        undec_out = []
+        if every:
+            done = ~bad
+            o = np.flatnonzero(done[g])
+        else:
+            max_d = rmax * cell
+            cnt_in = np.bincount(g, weights=(d <= max_d - slack).astype(np.float64), minlength=m)
+            done = ~bad & (cnt_in >= want)
+            later = ~bad & ~done
+            if later.any():
+                reach[sel[later]] = np.minimum(last[sel[later]], rmax * 2 + 1)
+                undec_out.append(sel[later])
+            o = np.flatnonzero(done[g] & (d <= max_d + 4.0 * slack))
+        if not len(o):
+            return slow_out, undec_out
+        o = o[np.lexsort((j[o], d[o], g[o]))]
+        gk, dk, jk = g[o], d[o], j[o]
+        cnt = np.bincount(gk, minlength=m)
+        at = np.cumsum(cnt) - cnt
+        over = done & (cnt > k)
+        tie = np.zeros(m, dtype=bool)
+        tie[over] = dk[at[over] + k] - dk[at[over] + k - 1] <= 2 * slack
+        if tie.any():
+            kth = np.where(tie, at + k - 1, 0)
+            e = np.flatnonzero(tie[gk])
+            ref = jk[kth[gk[e]]]
+            other = (np.abs(dk[e] - dk[kth[gk[e]]]) <= 2 * slack) & (
+                (px[jk[e]] != px[ref]) | (py[jk[e]] != py[ref]) | (pz[jk[e]] != pz[ref])
+            )
+            tie &= np.bincount(gk[e], weights=other.astype(np.float64), minlength=m) > 0
+        slow_out.append(sel[tie])
+        ok = np.flatnonzero(done & ~tie)
+        if len(ok):
+            take = np.minimum(cnt[ok], k)
+            dst_rows = sel[ok]
+            out_c[dst_rows] = take
+            rng = _ranges(at[ok], take)
+            if (take == want).all():
+                out_d[dst_rows] = dk[rng].reshape(len(ok), want)
+                out_i[dst_rows] = jk[rng].reshape(len(ok), want)
+            else:
+                row_idx = np.repeat(dst_rows, take)
+                col_idx = _ranges(np.zeros(len(ok), dtype=np.int64), take)
+                out_d[row_idx, col_idx] = dk[rng]
+                out_i[row_idx, col_idx] = jk[rng]
+        return slow_out, undec_out
+
+    def nearest_arrays(self, ps, k: int = K_NEAREST):
+        """Fast array-returning sibling of nearest_many: returns (dists_flat, idx_flat, lens)
+        as numpy float64/int64 arrays (same candidates & order as nearest_many, without Python
+        tuple/math.dist overhead for non-tie points)."""
+        if not self.points or len(ps) < NEAREST_FEW:
+            hits = [self.nearest(p, k) for p in ps]
+            lens = np.array([len(h) for h in hits], dtype=np.int64)
+            if not int(lens.sum()):
+                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64), lens
+            dists = np.fromiter((d for h in hits for d, _ in h), dtype=np.float64, count=int(lens.sum()))
+            idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.int64, count=int(lens.sum()))
+            return dists, idxs, lens
+        n_ps, total = len(ps), len(self.points)
+        q = np.asarray(ps, dtype=np.float64).reshape(-1, 3)
+        if total <= 512:
+            return self._nearest_direct(ps, q, k)
+        p_xyz, _, cell_info, pt_info, _, _ = self._ensure_arrays()
+        _, lo, hi, _, _, _ = cell_info
+        want = min(k, total)
+        qkey = np.floor(q / self.cell).astype(np.int64)
+        q_xyz = tuple(np.ascontiguousarray(q[:, a]) for a in range(3))
+        last = np.maximum(np.abs(lo - qkey), np.abs(hi - qkey)).max(axis=1)
+        reach = np.full(n_ps, NEAREST_RINGS, dtype=np.int64)
+        todo, slow = np.arange(n_ps), []
+        out_d = np.empty((n_ps, want), dtype=np.float64)
+        out_i = np.empty((n_ps, want), dtype=np.int64)
+        out_c = np.zeros(n_ps, dtype=np.int64)
         while len(todo):
             undecided = []
             for rmax in np.unique(reach[todo]).tolist():
                 part = todo[reach[todo] == rmax]
                 every = rmax >= last[part].max()
-                if every:  # every point (a superset of the rings): decides every query point
+                if every:
                     lens = np.full(len(part), total, dtype=np.int64)
                     ustart = np.zeros(len(part), dtype=np.int64)
                     upts = np.arange(total, dtype=np.int64)
-                    cap = int(last[part].max()) + 1
                 else:
-                    # Per query cell, the occupied cells within rmax rings (its cube
-                    # by rows: the occupied cells of a row along z are one run of
-                    # the sorted codes; or for a large cube every occupied cell's
-                    # ring), then their points.
-                    ukeys, inv = np.unique(qkey[part], axis=0, return_inverse=True)
-                    inv = inv.reshape(-1)
-                    pu, pc = [], []
-                    if (2 * rmax + 1) ** 3 <= NEAREST_CUBE * len(codes):
-                        span = np.arange(-rmax, rmax + 1)
-                        offs = np.stack(np.meshgrid(span, span, indexing="ij"), axis=-1).reshape(-1, 2)
-                        step = max(1, NEAREST_CHUNK // len(offs))
-                        for u0 in range(0, len(ukeys), step):
-                            u = ukeys[u0 : u0 + step]
-                            near = u[:, None, :2] + offs[None, :, :]
-                            inside = ((near >= lo[:2]) & (near <= hi[:2])).all(axis=2)
-                            near = near - lo[:2]
-                            row = (near[:, :, 0] * size[1] + near[:, :, 1]) * size[2]
-                            z0 = np.maximum(u[:, 2] - rmax, lo[2]) - lo[2]
-                            z1 = np.minimum(u[:, 2] + rmax, hi[2]) - lo[2]
-                            a = np.searchsorted(codes, row + z0[:, None], "left")
-                            n = np.where(
-                                inside & (z0 <= z1)[:, None], np.searchsorted(codes, row + z1[:, None], "right") - a, 0
-                            )
-                            pu.append(np.repeat(np.arange(u0, u0 + len(u)), n.sum(axis=1)))
-                            pc.append(sort[_ranges(a.reshape(-1), n.reshape(-1))])
-                    else:
-                        step = max(1, NEAREST_CHUNK // len(ckeys))
-                        for u0 in range(0, len(ukeys), step):
-                            rings = np.abs(ckeys[None, :, :] - ukeys[u0 : u0 + step, None, :]).max(axis=2)
-                            ku, kc = np.nonzero(rings <= rmax)
-                            pu.append(ku + u0)
-                            pc.append(kc)
-                    pu, pc = np.concatenate(pu), np.concatenate(pc)
-                    ucount = np.bincount(pu, weights=ccount[pc], minlength=len(ukeys)).astype(np.int64)
-                    upts = corder[_ranges(cstart[pc], ccount[pc])]  # grouped by query cell, by index in a cell
-                    ustart = (np.cumsum(ucount) - ucount)[inv]
-                    lens = ucount[inv]
-                    cap = rmax + 1
+                    upts, ustart, lens = self._ring_candidates(qkey[part], rmax, cell_info, pt_info)
                 ends = np.searchsorted(np.cumsum(lens), np.arange(NEAREST_CHUNK, int(lens.sum()), NEAREST_CHUNK))
                 for rows in np.split(np.arange(len(part)), np.unique(ends)):
                     if not len(rows):
                         continue
-                    sel, n, m = part[rows], lens[rows], len(rows)
-                    g = np.repeat(np.arange(m), n)  # each candidate's query point (in sel)
-                    j = upts[_ranges(ustart[rows], n)]
-                    qg = sel[g]
-                    dx, dy, dz = qx[qg] - px[j], qy[qg] - py[j], qz[qg] - pz[j]
-                    d = np.sqrt(dx * dx + dy * dy + dz * dz)
-                    ring = np.maximum(
-                        np.maximum(np.abs(kx[j] - qkx[qg]), np.abs(ky[j] - qky[qg])), np.abs(kz[j] - qkz[qg])
+                    j = upts[_ranges(ustart[rows], lens[rows])]
+                    sl, un = self._score_nearest_chunk(
+                        part[rows],
+                        lens[rows],
+                        q_xyz,
+                        p_xyz,
+                        j,
+                        rmax,
+                        k,
+                        want,
+                        last,
+                        reach,
+                        out_d,
+                        out_i,
+                        out_c,
+                        every=every,
                     )
-                    # The first t with d <= t * cell, as nearest's stop test compares:
-                    # exact unless d is within slack of a t * cell (then nearest),
-                    # or 0 (a copy of the query point, 0 both ways).
-                    t = np.ceil(d / cell)
-                    bad = (
-                        ~np.isfinite(d)
-                        | ((np.abs(d - t * cell) <= slack) & ((dx != 0) | (dy != 0) | (dz != 0)))
-                        | (np.abs(d - (t - 1) * cell) <= slack)
-                    )
-                    bad = np.bincount(g, weights=bad.astype(np.float64), minlength=m) > 0
-                    t = np.where(bad[g], 0, t).astype(np.int64)
-                    slow.append(sel[bad])
-                    # The stop ring: the want-th smallest s (counted per ring up to cap).
-                    s = np.minimum(np.maximum(ring, t), cap)
-                    table = np.bincount(g * (cap + 1) + s, minlength=m * (cap + 1)).reshape(m, cap + 1)
-                    reached = table.cumsum(axis=1) >= want
-                    stop = np.where(reached.any(axis=1), reached.argmax(axis=1), big)
-                    stop = np.where(stop >= cap, big, stop)
-                    stop_ring = np.minimum(stop, last[sel])
-                    done = ~bad & (every | (stop_ring <= rmax))
-                    later = ~bad & ~done
-                    if later.any():
-                        # want points are within ring max(rmax, the want-th smallest t),
-                        # so that is where the stop ring is at the latest.
-                        tc = 4 * rmax + 4
-                        table = np.bincount(g * (tc + 1) + np.minimum(t, tc), minlength=m * (tc + 1)).reshape(m, tc + 1)
-                        reached = table.cumsum(axis=1) >= want
-                        bound = np.where(reached[:, :tc].any(axis=1), reached.argmax(axis=1), 3 * rmax)
-                        reach[sel[later]] = np.maximum(bound[later], rmax + 1)
-                        undecided.append(sel[later])
-                    # The k nearest within the stop ring (stopped by count: all within
-                    # stop_ring * cell), by distance; a cell's points are by index.
-                    limit = np.where(stop <= stop_ring, stop_ring * cell + 4 * slack, np.inf)
-                    o = np.flatnonzero(done[g] & (ring <= stop_ring[g]) & (d <= limit[g]))
-                    o = o[np.lexsort((d[o], g[o]))]
-                    gk, dk, jk = g[o], d[o], j[o]
-                    cnt = np.bincount(gk, minlength=m)
-                    at = np.cumsum(cnt) - cnt
-                    over = done & (cnt > k)
-                    tie = np.zeros(m, dtype=bool)
-                    tie[over] = dk[at[over] + k] - dk[at[over] + k - 1] <= 2 * slack
-                    if tie.any():
-                        # Copies of the k-th point (the same position: the same distance
-                        # either way) are no tie: they go by index, as in nearest.
-                        kth = np.where(tie, at + k - 1, 0)
-                        e = np.flatnonzero(tie[gk])
-                        ref = jk[kth[gk[e]]]
-                        other = (np.abs(dk[e] - dk[kth[gk[e]]]) <= 2 * slack) & (
-                            (px[jk[e]] != px[ref]) | (py[jk[e]] != py[ref]) | (pz[jk[e]] != pz[ref])
-                        )
-                        tie &= np.bincount(gk[e], weights=other.astype(np.float64), minlength=m) > 0
-                    slow.append(sel[tie])
-                    ok = np.flatnonzero(done & ~tie)
-                    take = np.minimum(cnt[ok], k)
-                    picked = jk[_ranges(at[ok], take)].tolist()
-                    pos = 0
-                    for i, c in zip(sel[ok].tolist(), take.tolist(), strict=True):
-                        p = ps[i]
-                        out[i] = sorted([(math.dist(p, self.points[n]), n) for n in picked[pos : pos + c]])
-                        pos += c
+                    slow.extend(sl)
+                    undecided.extend(un)
             todo = np.concatenate(undecided) if undecided else todo[:0]
         for i in np.concatenate(slow).tolist() if slow else ():
-            out[i] = self.nearest(ps[i], k)
+            h = self.nearest(ps[i], k)
+            out_c[i] = len(h)
+            for col_j, (dv, nv) in enumerate(h):
+                out_d[i, col_j] = dv
+                out_i[i, col_j] = nv
+        if (out_c == want).all():
+            return out_d.reshape(-1), out_i.reshape(-1), out_c
+        mask = np.arange(want)[None, :] < out_c[:, None]
+        return out_d[mask], out_i[mask], out_c
+
+    def nearest_many(self, ps, k: int = K_NEAREST) -> list[list[tuple[float, int]]]:
+        """nearest for many points at once, with the same result for each."""
+        if not self.points or len(ps) < NEAREST_FEW:
+            return [self.nearest(p, k) for p in ps]
+        _, idxs, lens = self.nearest_arrays(ps, k)
+        picked = idxs.tolist()
+        out: list = []
+        pos = 0
+        pts = self.points
+        for p, c in zip(ps, lens.tolist(), strict=True):
+            out.append(sorted((math.dist(p, pts[n]), n) for n in picked[pos : pos + c]))
+            pos += c
         return out
 
 

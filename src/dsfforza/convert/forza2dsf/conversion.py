@@ -496,7 +496,8 @@ def convert(
             from dsfforza.convert import damage
 
             engine = damage.engine_placement(car.name, opts.gamedbs, car.folder)
-            body, exposed = damage.split_exposed(car.body, place, log=log, engine=engine)
+            exp_lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
+            body, exposed = damage.split_exposed(car.body, place, log=log, engine=engine, lods=exp_lods)
             car = dataclasses.replace(car, body=body)
             exposed_rep = exposed
             report["exposed"] = exposed_rep
