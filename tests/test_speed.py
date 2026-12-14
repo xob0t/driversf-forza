@@ -1073,3 +1073,49 @@ def test_chnk_lazy_entry_after_close_and_read_failure():
             backup.rename(path)
         kids2 = entry2.children
         assert kids2 is not None and len(kids2) == 1 and kids2[0].tag == "LEAF"
+
+
+def test_dash_scene_banded_render_and_sparse_mesh_match_unbanded():
+    """Banded Canvas rendering and sparse mesh blending match an unbanded full Canvas bit-for-bit."""
+    import numpy as np
+
+    from dsfforza.convert import dash_scene as ds
+
+    # Build a synthetic mesh + quad canvas and compare unbanded vs banded (2 bands).
+    tex = np.zeros((16, 16, 4), dtype=np.float32)
+    tex[:, :, 0] = np.linspace(0.2, 0.9, 16, dtype=np.float32)[None, :]
+    tex[:, :, 1] = np.linspace(0.1, 0.8, 16, dtype=np.float32)[:, None]
+    tex[:, :, 2] = 0.4
+    tex[:, :, 3] = 0.75
+
+    mesh = {
+        "verts": [
+            (-200.0, -100.0, 0.0, 0.0, 0.0, 1.0),
+            (200.0, -100.0, 0.0, 1.0, 0.0, 1.0),
+            (100.0, 120.0, 0.0, 0.75, 1.0, 1.0),
+            (-150.0, 140.0, 0.0, 0.1, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2), (0, 2, 3)],
+    }
+    mat_q = np.eye(4, dtype=np.float64)
+    mat_q[0, 0] = 3.0
+    mat_q[1, 1] = 2.0
+    mat_m = np.eye(4, dtype=np.float64)
+
+    for alpha in (False, True):
+        full_cv = ds.Canvas(320, ss=2, track_alpha=alpha)
+        full_cv.quad(mat_q, (1.0, 0.5, 0.25, 0.8), 1.0, tex)
+        full_cv.mesh(mat_m, (0.3, 0.9, 0.6, 0.9), 0.8, tex, mesh)
+        want = np.asarray(full_cv.image(alpha=alpha))
+
+        h_out, w_out = full_cv.H // 2, full_cv.W // 2
+        got = np.zeros((h_out, w_out, 4 if alpha else 3), dtype=np.uint8)
+        mid = h_out // 2
+        band_meshes: dict = {}
+        for oy0, oy1 in ((0, mid), (mid, h_out)):
+            bcv = ds.Canvas(320, ss=2, track_alpha=alpha, band_y=(oy0 * 2, oy1 * 2))
+            bcv._band_meshes = band_meshes
+            bcv.quad(mat_q, (1.0, 0.5, 0.25, 0.8), 1.0, tex)
+            bcv.mesh(mat_m, (0.3, 0.9, 0.6, 0.9), 0.8, tex, mesh)
+            bcv._write_image(got, alpha=alpha)
+        assert np.array_equal(got, want)
