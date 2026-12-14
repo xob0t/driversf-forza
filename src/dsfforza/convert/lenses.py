@@ -288,19 +288,15 @@ RAY_GROUP = 32  # _intersect: rays tested together against the triangles near th
 GROUP_MARGIN = 0.001  # m: a triangle this far outside a group's reach can't be hit, rounding and all
 
 
-def _intersect(origins, dirs, tris, bounds=None):
-    """Möller-Trumbore for every ray against every triangle of `tris` (v0, e1, e2:
-    (m, 3) each): distances (n, m), inf where a ray misses or the hit is beyond
-    RAY_DEPTH, and the barycentrics (b1, b2) of the hits. Each group of RAY_GROUP rays
-    (in their order: _behind's are in spatial chunks) is tested only against the triangles
-    whose box meets the box of its rays' segments (0 to RAY_DEPTH) widened by GROUP_MARGIN:
-    the others can't be hit. Triangles with a non-finite corner are tested by every ray."""
+def _intersect_sparse(origins, dirs, tris, bounds=None):
+    """Sparse Möller-Trumbore: returns (ray_idx, tri_idx, t, u, v) for all hits without
+    allocating dense (n, m) arrays."""
     v0, e1, e2 = tris
     n, m = len(origins), len(v0)
-    t = np.full((n, m), np.inf)
-    u, v = np.zeros((n, m)), np.zeros((n, m))
+    empty_i = np.empty(0, dtype=np.intp)
+    empty_f = np.empty(0, dtype=np.float64)
     if not n or not m:
-        return t, u, v
+        return empty_i, empty_i, empty_f, empty_f, empty_f
     if bounds is not None:
         lo, hi = bounds
     else:
@@ -309,7 +305,6 @@ def _intersect(origins, dirs, tris, bounds=None):
             lo, hi = corners.min(0), corners.max(0)
     odd = ~(np.isfinite(lo).all(1) & np.isfinite(hi).all(1))
     ends = origins + dirs * RAY_DEPTH
-    # Pre-filter triangles against the union of all rays in this call before per-group checks.
     all_pts = np.concatenate((origins, ends))
     all_fin = all_pts[np.isfinite(all_pts).all(1)]
     if len(all_fin):
@@ -328,14 +323,15 @@ def _intersect(origins, dirs, tris, bounds=None):
     else:
         cand = np.flatnonzero(odd)
     if not len(cand):
-        return t, u, v
+        return empty_i, empty_i, empty_f, empty_f, empty_f
     c_v0, c_e1, c_e2 = v0[cand], e1[cand], e2[cand]
     c_lo, c_hi, c_odd = lo[cand], hi[cand], odd[cand]
+    hi_i, hi_j, hi_t, hi_u, hi_v = [], [], [], [], []
     for g0 in range(0, n, RAY_GROUP):
         g1 = min(n, g0 + RAY_GROUP)
         o_g, d_g = origins[g0:g1], dirs[g0:g1]
         seg = np.concatenate((o_g, ends[g0:g1]))
-        seg = seg[np.isfinite(seg).all(1)]  # a non-finite ray hits nothing; it widens no box
+        seg = seg[np.isfinite(seg).all(1)]
         if len(seg):
             g_lo, g_hi = seg.min(0) - GROUP_MARGIN, seg.max(0) + GROUP_MARGIN
             sub_cols = np.flatnonzero(
@@ -355,9 +351,28 @@ def _intersect(origins, dirs, tris, bounds=None):
             continue
         i, j, ts, us, vs = _hits(o_g, d_g, c_v0[sub_cols], c_e1[sub_cols], c_e2[sub_cols])
         if len(i):
-            gi = g0 + i
-            gj = cand[sub_cols[j]]
-            t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
+            hi_i.append(g0 + i)
+            hi_j.append(cand[sub_cols[j]])
+            hi_t.append(ts)
+            hi_u.append(us)
+            hi_v.append(vs)
+    if not hi_i:
+        return empty_i, empty_i, empty_f, empty_f, empty_f
+    if len(hi_i) == 1:
+        return hi_i[0], hi_j[0], hi_t[0], hi_u[0], hi_v[0]
+    return np.concatenate(hi_i), np.concatenate(hi_j), np.concatenate(hi_t), np.concatenate(hi_u), np.concatenate(hi_v)
+
+
+def _intersect(origins, dirs, tris, bounds=None):
+    """Möller-Trumbore for every ray against every triangle of `tris` (v0, e1, e2:
+    (m, 3) each): distances (n, m), inf where a ray misses or the hit is beyond
+    RAY_DEPTH, and the barycentrics (b1, b2) of the hits."""
+    n, m = len(origins), len(tris[0])
+    t = np.full((n, m), np.inf)
+    u, v = np.zeros((n, m)), np.zeros((n, m))
+    gi, gj, ts, us, vs = _intersect_sparse(origins, dirs, tris, bounds=bounds)
+    if len(gi):
+        t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
     return t, u, v
 
 
@@ -368,25 +383,23 @@ def _hits(origins, dirs, v0, e1, e2):
     ax, ay, az = e1[None, :, 0], e1[None, :, 1], e1[None, :, 2]
     bx, by, bz = e2[None, :, 0], e2[None, :, 1], e2[None, :, 2]
 
-    def diff(a, b, c, d):  # a * b - c * d, in place (the same products and difference)
-        out = a * b
-        out -= c * d
-        return out
-
-    def dot(a, b, c, d, e, f):  # a * b + c * d + e * f, summed left to right
-        out = a * b
-        out += c * d
-        out += e * f
-        return out
-
-    px, py, pz = diff(dy, bz, dz, by), diff(dz, bx, dx, bz), diff(dx, by, dy, bx)  # d x e2
-    det = dot(ax, px, ay, py, az, pz)
+    px = dy * bz
+    px -= dz * by
+    py = dz * bx
+    py -= dx * bz
+    pz = dx * by
+    pz -= dy * bx
+    det = ax * px
+    det += ay * py
+    det += az * pz
     ok = np.abs(det) > 1e-12
     inv = 1.0 / np.where(ok, det, 1.0)
     sx = origins[:, 0:1] - v0[None, :, 0]
     sy = origins[:, 1:2] - v0[None, :, 1]
     sz = origins[:, 2:3] - v0[None, :, 2]
-    u = dot(sx, px, sy, py, sz, pz)
+    u = sx * px
+    u += sy * py
+    u += sz * pz
     u *= inv
     # v >= 0 and u + v <= 1 need 0 <= u <= 1 (rounding too).
     i, j = np.nonzero(ok & (u >= 0) & (u <= 1))
@@ -397,11 +410,20 @@ def _hits(origins, dirs, v0, e1, e2):
     sx, sy, sz = sx[i, j], sy[i, j], sz[i, j]
     ax, ay, az = e1[j, 0], e1[j, 1], e1[j, 2]
     bx, by, bz = e2[j, 0], e2[j, 1], e2[j, 2]
-    qx, qy, qz = diff(sy, az, sz, ay), diff(sz, ax, sx, az), diff(sx, ay, sy, ax)  # s x e1
+    qx = sy * az
+    qx -= sz * ay
+    qy = sz * ax
+    qy -= sx * az
+    qz = sx * ay
+    qz -= sy * ax
     inv = inv[i, j]
-    vs = dot(dirs[i, 0], qx, dirs[i, 1], qy, dirs[i, 2], qz)
+    vs = dirs[i, 0] * qx
+    vs += dirs[i, 1] * qy
+    vs += dirs[i, 2] * qz
     vs *= inv
-    ts = dot(bx, qx, by, qy, bz, qz)
+    ts = bx * qx
+    ts += by * qy
+    ts += bz * qz
     ts *= inv
     us = u[i, j]
     hit = (vs >= 0) & (us + vs <= 1) & (ts > 0) & (ts <= RAY_DEPTH)
@@ -585,37 +607,42 @@ def _behind(surf: _Surfaces, origins, dirs, cand, footprint=None):
     solid_tri = np.full(n, -1)
     if len(cand):
         tris = (surf.pts[cand, 0], surf.pts[cand, 1] - surf.pts[cand, 0], surf.pts[cand, 2] - surf.pts[cand, 0])
-        t, u, v = _intersect(origins, dirs, tris, bounds=(surf.lo[cand], surf.hi[cand]))
-        depth = min(MAX_LAYERS + 2, t.shape[1])
-        near = (
-            np.argpartition(t, depth - 1, axis=1)[:, :depth]
-            if t.shape[1] > depth
-            else np.tile(np.arange(depth), (n, 1))
-        )
-        rows = np.arange(n)[:, None]
-        order = np.argsort(t[rows, near], axis=1)
-        near = near[rows, order]
-        for j in range(depth):
-            k = near[:, j]
-            dist = t[np.arange(n), k]
-            tri = cand[k]
-            live = np.isfinite(dist) & (trans > 0.01)
-            # The lens's own other face (or its neighbour on the same sheet): skip it.
-            live &= ~((surf.kind[tri] == 2) & (dist < SAME_LAYER))
-            if not live.any():
-                continue
-            r = np.nonzero(live)[0]
-            rgba = surf.sample(tri[r], u[r, k[r]], v[r, k[r]], None if footprint is None else footprint[r])
-            hits[r] = True
-            solid = surf.kind[tri[r]] != 2
-            rule = surf.opacity[tri[r]]
-            a = np.where(solid, 1.0, np.minimum(np.maximum(rgba[:, 3] / 255.0, rule[:, 0]), rule[:, 1]))
-            acc[r] += (trans[r] * a)[:, None] * rgba
-            solid_at[r[solid]] = dist[r[solid]]
-            solid_mask[r[solid]] = rgba[solid, 3]
-            solid_lamp[r[solid]] = surf.lamp[tri[r[solid]]]
-            solid_tri[r[solid]] = tri[r[solid]]
-            trans[r] *= 1 - a
+        hi_i, hi_j, hi_t, hi_u, hi_v = _intersect_sparse(origins, dirs, tris, bounds=(surf.lo[cand], surf.hi[cand]))
+        if len(hi_i):
+            # Sort sparse hits by (ray, distance, candidate index) and composite up to MAX_LAYERS + 2 per ray.
+            order = np.lexsort((hi_j, hi_t, hi_i))
+            hi_i, hi_j, hi_t, hi_u, hi_v = hi_i[order], hi_j[order], hi_t[order], hi_u[order], hi_v[order]
+            cnt = np.bincount(hi_i, minlength=n)
+            starts = np.cumsum(cnt) - cnt
+            rank = np.arange(len(hi_i), dtype=np.int64) - np.repeat(starts, cnt)
+            max_layers = min(MAX_LAYERS + 2, int(cnt.max()))
+            for j_layer in range(max_layers):
+                sel = np.flatnonzero(rank == j_layer)
+                if not len(sel):
+                    break
+                r_all = hi_i[sel]
+                tri_all = cand[hi_j[sel]]
+                dist_all = hi_t[sel]
+                live = (trans[r_all] > 0.01) & ~((surf.kind[tri_all] == 2) & (dist_all < SAME_LAYER))
+                if not live.any():
+                    continue
+                lsel = sel[live]
+                r = hi_i[lsel]
+                tri = cand[hi_j[lsel]]
+                dist = hi_t[lsel]
+                rgba = surf.sample(tri, hi_u[lsel], hi_v[lsel], None if footprint is None else footprint[r])
+                hits[r] = True
+                solid = surf.kind[tri] != 2
+                rule = surf.opacity[tri]
+                a = np.where(solid, 1.0, np.minimum(np.maximum(rgba[:, 3] / 255.0, rule[:, 0]), rule[:, 1]))
+                acc[r] += (trans[r] * a)[:, None] * rgba
+                if solid.any():
+                    rs = r[solid]
+                    solid_at[rs] = dist[solid]
+                    solid_mask[rs] = rgba[solid, 3]
+                    solid_lamp[rs] = surf.lamp[tri[solid]]
+                    solid_tri[rs] = tri[solid]
+                trans[r] *= 1 - a
     acc += trans[:, None] * np.array(HOUSING, float)
     return acc, hits, solid_at, solid_mask, solid_lamp, solid_tri
 
@@ -660,21 +687,42 @@ def _axis_fallback(surf: _Surfaces, origins, dirs, found, front: bool = True, fo
 def _neighbours(pos: np.ndarray, radius: float) -> list:
     """The points (pos: (n, 3)) within `radius` of each other, as np.linalg.norm of their
     difference finds them, each point with itself: (rows, columns, mask (rows, columns))
-    per chunk of RAY_CHUNK rows. Rows go in spatial chunks (sorted by cells of two radii),
-    each tested against the points inside its chunk's box widened by the radius rather
-    than against every point. Points with a NaN or inf are near nothing, not even
-    themselves."""
+    per chunk of RAY_CHUNK rows."""
     finite = np.nonzero(np.isfinite(pos).all(1))[0]
-    cell = np.floor(pos[finite] / (2 * radius)).astype(np.int64)
+    if not len(finite):
+        return []
+    fp = pos[finite]
+    cell = np.floor(fp / (2 * radius)).astype(np.int64)
     order = finite[np.lexsort((cell[:, 2], cell[:, 1], cell[:, 0]))]
-    margin = radius * (1 + 1e-6)  # a point outside the box is farther than the radius, rounding and all
+    # Sort finite points by x so each chunk narrows candidate columns via binary search.
+    x_order = finite[np.argsort(fp[:, 0])]
+    x_sorted = pos[x_order, 0]
+    y_sorted = pos[x_order, 1]
+    z_sorted = pos[x_order, 2]
+    margin = radius * (1 + 1e-6)
+    r2 = radius * radius
     out = []
     for c0 in range(0, len(order), RAY_CHUNK):
         rows = order[c0 : c0 + RAY_CHUNK]
         p = pos[rows]
         lo, hi = p.min(0) - margin, p.max(0) + margin
-        cols = np.nonzero(np.all((pos >= lo) & (pos <= hi), 1))[0]
-        out.append((rows, cols, np.linalg.norm(p[:, None] - pos[cols][None], axis=2) < radius))
+        a = int(np.searchsorted(x_sorted, lo[0], "left"))
+        b = int(np.searchsorted(x_sorted, hi[0], "right"))
+        if a >= b:
+            out.append((rows, np.empty(0, dtype=np.intp), np.zeros((len(rows), 0), dtype=bool)))
+            continue
+        sub_y = y_sorted[a:b]
+        sub_z = z_sorted[a:b]
+        keep = (sub_y >= lo[1]) & (sub_y <= hi[1]) & (sub_z >= lo[2]) & (sub_z <= hi[2])
+        cols = x_order[a:b][keep]
+        q = pos[cols]
+        dx = p[:, 0:1] - q[None, :, 0]
+        dy = p[:, 1:2] - q[None, :, 1]
+        dz = p[:, 2:3] - q[None, :, 2]
+        d2 = dx * dx
+        d2 += dy * dy
+        d2 += dz * dz
+        out.append((rows, cols, d2 < r2))
     return out
 
 

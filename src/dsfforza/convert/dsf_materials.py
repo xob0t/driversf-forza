@@ -2531,6 +2531,79 @@ class Texturing:
                 out[n] = tuple(float(c) for c in (filt[sel] * w[:, None]).sum(0) / w.sum())
         return out
 
+    def _convert_lights_batch(self, r: np.ndarray, g: np.ndarray, b: np.ndarray, a: np.ndarray) -> np.ndarray:
+        if LIGHTS_ALPHA == "raw":
+            return np.stack((r, g, b, a), axis=-1).astype(np.uint8)
+        rf, gf, bf = r.astype(np.float64), g.astype(np.float64), b.astype(np.float64)
+        is_red = (rf > 1.6 * gf) & (rf > 1.6 * bf)
+        is_amber = ~is_red & (rf > 1.2 * bf + 20.0) & (gf > 0.35 * rf) & (gf > 1.2 * bf)
+        vmax = np.maximum(np.maximum(rf, gf), bf)
+        score = (a.astype(np.float64) / 255.0) * (0.6 + 0.4 * vmax / 255.0)
+        red_curve = self._red_lamp_curve()
+        r_xs, r_ys = red_curve if red_curve else LAMP_CURVES["red"]
+        a_xs, a_ys = LAMP_CURVES["amber"]
+        w_xs, w_ys = LAMP_CURVES["white"]
+        alpha = np.where(
+            is_red,
+            np.interp(score, r_xs, r_ys),
+            np.where(is_amber, np.interp(score, a_xs, a_ys), np.interp(score, w_xs, w_ys)),
+        )
+        alpha_u8 = (alpha + 0.5).astype(np.int64)
+        lens_scale = self._red_lens_scale()
+        white_scale = self._white_lens_scale()
+        red_nz = is_red & (vmax > 0.0)
+        if red_nz.any():
+            ls = lens_scale if lens_scale is not None else 1.0
+            sv = vmax[red_nz]
+            shared = np.minimum(sv, np.interp(sv, _LENS_X_RED, _LENS_Y_RED))
+            kr = shared / sv * ls
+            r[red_nz] = (rf[red_nz] * kr + 0.5).astype(np.int64)
+            g[red_nz] = (gf[red_nz] * kr + 0.5).astype(np.int64)
+            b[red_nz] = (bf[red_nz] * kr + 0.5).astype(np.int64)
+        if white_scale is not None and white_scale < 1.0:
+            is_white = ~is_red & ~is_amber
+            if is_white.any():
+                r[is_white] = (rf[is_white] * white_scale + 0.5).astype(np.int64)
+                g[is_white] = (gf[is_white] * white_scale + 0.5).astype(np.int64)
+                b[is_white] = (bf[is_white] * white_scale + 0.5).astype(np.int64)
+        return np.stack((r, g, b, alpha_u8), axis=-1).astype(np.uint8)
+
+    def _convert_texels_batch(self, family: str, rgba: np.ndarray) -> np.ndarray:
+        """Vectorized exact equivalent of _convert_texel on an (..., 4) uint8/int array -> (..., 4) uint8."""
+        if family == fm.WHEEL_BLUR:
+            return rgba.astype(np.uint8, copy=True)
+        r = rgba[..., 0].astype(np.int64, copy=True)
+        g = rgba[..., 1].astype(np.int64, copy=True)
+        b = rgba[..., 2].astype(np.int64, copy=True)
+        a = rgba[..., 3].astype(np.int64, copy=True)
+        base_fam = fm.base_family(family)
+        floor = self.lift.get(base_fam)
+        if floor:
+            scale_f = (255 - floor) / 255.0
+            r = (floor + r * scale_f).astype(np.int64)
+            g = (floor + g * scale_f).astype(np.int64)
+            b = (floor + b * scale_f).astype(np.int64)
+        is_nodamage = base_fam == fm.NODAMAGE
+        tone = self.tone.get(base_fam)
+        if tone:
+            pt = is_nodamage & (a < PAINT_THROUGH_ALPHA) & (np.minimum(np.minimum(r, g), b) > PAINT_THROUGH_MIN_RGB)
+            k, sat = tone
+            grey = (r + g + b) / 3.0
+            nr = np.clip(((grey + (r - grey) * sat) * k).astype(np.int64), 0, 255)
+            ng = np.clip(((grey + (g - grey) * sat) * k).astype(np.int64), 0, 255)
+            nb = np.clip(((grey + (b - grey) * sat) * k).astype(np.int64), 0, 255)
+            r, g, b = np.where(pt, r, nr), np.where(pt, g, ng), np.where(pt, b, nb)
+        if family == fm.LIGHTS:
+            return self._convert_lights_batch(r, g, b, a)
+        lum = (r + g + b) / 3.0
+        out_a = np.clip(((lum - CHASSIS_ALPHA_LUM) * CHASSIS_ALPHA_GAIN).astype(np.int64), 0, 255)
+        out = np.stack((r, g, b, out_a), axis=-1).astype(np.uint8)
+        if is_nodamage:
+            pt = (a < PAINT_THROUGH_ALPHA) & (np.minimum(np.minimum(r, g), b) > PAINT_THROUGH_MIN_RGB)
+            if pt.any():
+                out[pt] = self.plain
+        return out
+
     def _convert_texel(self, family: str, r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
         """Forza texel -> DSF conventions (alpha = specular / glow mask)."""
         if family == fm.WHEEL_BLUR:
@@ -2654,16 +2727,8 @@ class Texturing:
         acc = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]  # (h, w, 4)
         n = ((y1 - y0) * (x1 - x0))[:, :, None]
         mean = (acc // n).astype(np.int64, copy=False)
-        packed = mean[:, :, 0] << 24 | mean[:, :, 1] << 16 | mean[:, :, 2] << 8 | mean[:, :, 3]
-        keys, index = np.unique(packed.reshape(-1), return_inverse=True)
-        texels = []
-        for key in keys.tolist():
-            if key not in converted:
-                converted[key] = tuple(
-                    self._convert_texel(family, key >> 24, key >> 16 & 255, key >> 8 & 255, key & 255)
-                )
-            texels.append(converted[key])
-        block = np.array(texels, dtype=np.uint8)[index.reshape(-1)].reshape(mean.shape)
+        del converted
+        block = self._convert_texels_batch(family, mean)
         return block, top, left, table.shape, (y0, y1, x0, x1), n, mean[:, :, 3] < 128
 
     def _render_texels(self) -> bytearray:

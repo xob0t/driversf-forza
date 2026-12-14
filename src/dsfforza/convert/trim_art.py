@@ -118,12 +118,15 @@ def texel_points(m, pool, tris, width: int, height: int):
     vertex's m.uv worked out once."""
     import numpy as np
 
-    index = np.array(tris, dtype=np.int64).reshape(-1, 3)
-    used, inverse = np.unique(index, return_inverse=True)
-    uv = np.array([m.uv(pool[i].uv0) for i in used.tolist()], dtype=np.float64).reshape(-1, 2)
-    pts = uv[inverse.reshape(-1)].reshape(-1, 3, 2)
-    pts[:, :, 0] *= width
-    pts[:, :, 1] *= height
+    from dsfforza.formats.carbin import pool_arrays
+
+    index = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    uv0 = pool_arrays(pool)[2]
+    x_off, x_scale, y_off, y_scale = m.uv_transform
+    pts = np.empty((len(index), 3, 2), dtype=np.float64)
+    raw = uv0[index]
+    pts[:, :, 0] = (raw[:, :, 0] * x_scale + x_off) * width
+    pts[:, :, 1] = (raw[:, :, 1] * y_scale + y_off) * height
     return pts
 
 
@@ -408,9 +411,8 @@ def _unique_view_axes(ordered_views):
     return axis_vecs, view_axes
 
 
-def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py):
-    """Depth buffer evaluated at (py, px) with 3x3 hole fill, scattering only points in
-    the 3x3 neighbourhood of probe pixels."""
+def _need_mask(h: int, w: int, px, py):
+    """3x3 dilated boolean mask of probe pixels (py, px) in an (h, w) image."""
     import numpy as np
 
     need = np.zeros((h, w), dtype=bool)
@@ -421,6 +423,16 @@ def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py):
     if h > 1:
         need[1:, :] |= need[:-1, :]
         need[:-1, :] |= need[1:, :]
+    return need
+
+
+def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py, need=None):
+    """Depth buffer evaluated at (py, px) with 3x3 hole fill, scattering only points in
+    the 3x3 neighbourhood of probe pixels."""
+    import numpy as np
+
+    if need is None:
+        need = _need_mask(h, w, px, py)
     flat = iy * np.int32(w)
     flat += ix
     keep = need.reshape(-1)[flat]
@@ -443,69 +455,102 @@ def _probe_depth_at(ix, iy, depth, h: int, w: int, px, py):
     return b
 
 
+def _ordered_views():
+    import numpy as np
+
+    views = []
+    for d in _view_directions():
+        d_arr = np.array(d)
+        up = np.array([0.0, 1.0, 0.0]) if abs(d_arr[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
+        right = np.cross(up, d_arr)
+        right /= np.linalg.norm(right)
+        views.append((d_arr, right, np.cross(d_arr, right)))
+    # Run cardinal views (top + axis-aligned 0/90/180/270) first to eliminate most probes early.
+    cardinal = [
+        i
+        for i, (dv, _, _) in enumerate(views)
+        if abs(dv[1]) > 0.99 or (abs(dv[1]) < 1e-6 and (abs(dv[0]) < 1e-6 or abs(dv[2]) < 1e-6))
+    ]
+    cardinal_set = set(cardinal)
+    return [views[i] for i in cardinal] + [views[i] for i in range(len(views)) if i not in cardinal_set]
+
+
+def _cull_occluders(ov_p, need, x0: float, y0: float, inv_px: float, w: int, h: int, max_probe_d: float):
+    """Mask of occluder triangles whose pixel AABB overlaps `need` and whose nearest vertex can occlude."""
+    import numpy as np
+
+    sat = np.zeros((h + 1, w + 1), dtype=np.int32)
+    np.cumsum(need, axis=0, dtype=np.int32, out=sat[1:, 1:])
+    np.cumsum(sat[1:, 1:], axis=1, out=sat[1:, 1:])
+    tx0 = np.clip(((ov_p[:, :, 0].min(axis=1) - x0) * inv_px).astype(np.int32) - 1, 0, w - 1)
+    tx1 = np.clip(((ov_p[:, :, 0].max(axis=1) - x0) * inv_px).astype(np.int32) + 1, 0, w - 1) + 1
+    ty0 = np.clip(((ov_p[:, :, 1].min(axis=1) - y0) * inv_px).astype(np.int32) - 1, 0, h - 1)
+    ty1 = np.clip(((ov_p[:, :, 1].max(axis=1) - y0) * inv_px).astype(np.int32) + 1, 0, h - 1) + 1
+    overlaps = (sat[ty1, tx1] - sat[ty0, tx1] - sat[ty1, tx0] + sat[ty0, tx0]) > 0
+    tri_min_d = -ov_p[:, :, 2].max(axis=1)
+    return overlaps & (tri_min_d <= max_probe_d + VIEW_SLACK + 1e-6)
+
+
 def seen_from_outside(occluders, candidates):
     """For each candidate triangle (array (n, 3, 3), Forza space), whether a point
     of it (centroid, or a corner pulled a quarter of the way in) is in front of or
     within VIEW_SLACK of what an orthographic depth buffer of `occluders` (array
     (m, 3, 3), the candidates among them) shows, from any of the views of
-    _view_directions. A candidate is seen if any view sees it, so the views go in an
-    order of their own: those whose screen x axis (`right`) comes out the same, bit for bit
-    (each azimuth level and from above), one after the other, and the second reuses the
-    first's pixel columns."""
+    _view_directions.
+
+    Every sample point of _surface_points(occluders) is a convex combination of its
+    triangle's three vertices (and includes the vertices), so per view we project only
+    the triangle vertices first, cull occluder triangles whose 2D pixel box misses the
+    3x3 probe mask or whose nearest vertex lies behind every remaining probe, and
+    sample surface points only for the surviving triangles."""
     import numpy as np
 
     if len(candidates) == 0:
         return np.zeros(0, bool)
-    surface = np.concatenate([_surface_points(occluders, VIEW_PIXEL * 0.7), candidates.reshape(-1, 3)])
     centroid = candidates.mean(1, keepdims=True)
     probes = np.concatenate([centroid, candidates + (centroid - candidates) * 0.25], axis=1)  # (n, 4, 3)
     seen = np.zeros(len(candidates), bool)
-    views = []
-    for d in _view_directions():
-        d = np.array(d)
-        up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
-        right = np.cross(up, d)
-        right /= np.linalg.norm(right)
-        views.append((d, right, np.cross(d, right)))
-    first = {}  # right's bytes -> its first view's place
-    order = sorted(range(len(views)), key=lambda k: (first.setdefault(views[k][1].tobytes(), k), k))
-    import itertools
-
-    ordered_views = [views[k] for k in order]
-    # Project one right-group at a time (typically 2 views sharing `right`) so peak projection
-    # memory stays ~55 MiB instead of ~400+ MiB for all ~34 axes at once.
-    surface_t = np.ascontiguousarray(surface.T)  # (3, N)
+    n_occ = len(occluders)
+    cand_verts = np.ascontiguousarray(candidates.reshape(-1, 3))
+    occ_verts = np.ascontiguousarray(occluders.reshape(-1, 3)) if n_occ else np.zeros((0, 3))
     inv_px = 1.0 / VIEW_PIXEL
-    for _, grp_iter in itertools.groupby(ordered_views, key=lambda v: v[1].tobytes()):
-        if seen.all():
+    spacing = VIEW_PIXEL * 0.7
+
+    for d, right, up in _ordered_views():
+        todo = ~seen
+        if not todo.any():
             break
-        group = list(grp_iter)
-        axis_vecs, view_axes = _unique_view_axes(group)
-        proj_t = np.ascontiguousarray(np.vstack(axis_vecs)) @ surface_t
-        cached_x = None
-        for (d, right, up), (di, ri, ui) in zip(group, view_axes, strict=True):
-            todo = ~seen
-            if not todo.any():
-                break
-            if cached_x is None:
-                sx = proj_t[ri]
-                x0 = float(sx.min())
-                w = int((float(sx.max()) - x0) * inv_px) + 1
-                ix = ((sx - x0) * inv_px).astype(np.int32)
-                cached_x = (x0, w, ix)
-            else:
-                x0, w, ix = cached_x
-            sy = proj_t[ui]
-            y0 = float(sy.min())
-            h = int((float(sy.max()) - y0) * inv_px) + 1
-            iy = ((sy - y0) * inv_px).astype(np.int32)
-            depth = -proj_t[di]  # smaller depth: nearer the camera
-            p = probes[todo].reshape(-1, 3)
-            px = np.clip(((p @ right - x0) * inv_px).astype(np.int64), 0, w - 1)
-            py = np.clip(((p @ up - y0) * inv_px).astype(np.int64), 0, h - 1)
-            b = _probe_depth_at(ix, iy, depth, h, w, px, py)
-            visible = -(p @ d) <= b + VIEW_SLACK
-            seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
+        basis = np.vstack((right, up, d))  # (3, 3)
+        cv_p = cand_verts @ basis.T
+        if n_occ:
+            ov_p = (occ_verts @ basis.T).reshape(n_occ, 3, 3)
+            x0 = min(float(ov_p[:, :, 0].min()), float(cv_p[:, 0].min()))
+            x1 = max(float(ov_p[:, :, 0].max()), float(cv_p[:, 0].max()))
+            y0 = min(float(ov_p[:, :, 1].min()), float(cv_p[:, 1].min()))
+            y1 = max(float(ov_p[:, :, 1].max()), float(cv_p[:, 1].max()))
+        else:
+            x0, x1 = float(cv_p[:, 0].min()), float(cv_p[:, 0].max())
+            y0, y1 = float(cv_p[:, 1].min()), float(cv_p[:, 1].max())
+        w = int((x1 - x0) * inv_px) + 1
+        h = int((y1 - y0) * inv_px) + 1
+        pp = probes[todo].reshape(-1, 3) @ basis.T
+        px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int64), 0, w - 1)
+        py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int64), 0, h - 1)
+        p_depth = -pp[:, 2]
+        need = _need_mask(h, w, px, py)
+        sx, sy, sd = cv_p[:, 0], cv_p[:, 1], -cv_p[:, 2]
+        if n_occ:
+            keep_occ = _cull_occluders(ov_p, need, x0, y0, inv_px, w, h, float(p_depth.max()))
+            if keep_occ.any():
+                sp = _surface_points(occluders[keep_occ], spacing) @ basis.T
+                sx = np.concatenate((sp[:, 0], sx))
+                sy = np.concatenate((sp[:, 1], sy))
+                sd = np.concatenate((-sp[:, 2], sd))
+        ix = np.clip(((sx - x0) * inv_px).astype(np.int32), 0, w - 1)
+        iy = np.clip(((sy - y0) * inv_px).astype(np.int32), 0, h - 1)
+        b = _probe_depth_at(ix, iy, sd, h, w, px, py, need=need)
+        visible = p_depth <= b + VIEW_SLACK
+        seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
 
 
@@ -514,19 +559,16 @@ def lod_triangles(sections, lod):
     skipped techniques), as an array (n, 3, 3)."""
     import numpy as np
 
+    from dsfforza.formats.carbin import pool_arrays
+
     out = []
-    pools = {}  # id(vertex list) -> (the list, kept so the id stays its own; positions)
     for section in sections:
         for sub in section.subsections:
             if sub.lod != lod or fm.classify(sub.material)[0] in (fm.GLASS, fm.SKIP):
                 continue
-            pool = section.vertices_for(sub)
-            if id(pool) not in pools:  # a section's subsections share its pool: converted once
-                pools[id(pool)] = (pool, np.array([v.position for v in pool], dtype=np.float64).reshape(-1, 3))
-            pool = pools[id(pool)][1]
-            tris = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+            tris = sub.tri_array()
             if len(tris):
-                out.append(pool[tris])
+                out.append(pool_arrays(section.vertices_for(sub))[0][tris])
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 

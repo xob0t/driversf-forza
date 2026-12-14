@@ -768,15 +768,10 @@ def face_cells(dm: DepthMap) -> np.ndarray:
     return (dm.depth < float(finite.min()) + 0.3) if finite.size else np.isfinite(dm.depth)
 
 
-_REST_TT, _REST_BB = (
-    a.ravel()
-    for a in np.meshgrid(
-        np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1),
-        np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1),
-        indexing="ij",
-    )
-)
-_REST_PENALTY = 1e-4 * (np.abs(_REST_TT) + _REST_BB)
+_REST_T_VALS = np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1)
+_REST_B_VALS = np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1)
+_REST_T_PEN = 1e-4 * np.abs(_REST_T_VALS)
+_REST_B_PEN = 1e-4 * _REST_B_VALS
 
 
 def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok: np.ndarray):
@@ -791,12 +786,31 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     d = dm.depth[rows, cols][ok]
     y = dm.y_of(ii + rows.start) - cy
     s = np.abs(dm.s_of(jj + cols.start) - cs)
-    rel = d[None, :] - _REST_TT[:, None] * y[None, :] - _REST_BB[:, None] * s[None, :]
-    lo = rel.min(axis=1)
-    gaps = np.minimum(rel - lo[:, None], OPENING)
-    # Ties (a flat face) go to the plainest plate: upright and flat.
-    k = int(np.argmin(gaps.mean(axis=1) + _REST_PENALTY))
-    return float(_REST_TT[k]), float(_REST_BB[k]), float(lo[k]), gaps[k]
+    # Separable evaluation: 51 tilts x N fits in L2 cache while stepping over 21 bends.
+    base = d[None, :] - _REST_T_VALS[:, None] * y[None, :]
+    bs = _REST_B_VALS[:, None] * s[None, :]
+    buf = np.empty_like(base)
+    best_score = np.inf
+    best_ti = 0
+    best_bi = 0
+    inv_n = 1.0 / len(d)
+    for bi in range(len(_REST_B_VALS)):
+        np.subtract(base, bs[bi : bi + 1], out=buf)
+        lo_b = buf.min(axis=1)
+        buf -= lo_b[:, None]
+        np.minimum(buf, OPENING, out=buf)
+        scores = buf.sum(axis=1) * inv_n + _REST_T_PEN + _REST_B_PEN[bi]
+        ti = int(np.argmin(scores))
+        sc = float(scores[ti])
+        # Ties (same score): smaller (ti, bi) wins in row-major (ti, bi) order.
+        if sc < best_score or (sc == best_score and (ti < best_ti or (ti == best_ti and bi < best_bi))):
+            best_score = sc
+            best_ti = ti
+            best_bi = bi
+    rel_best = base[best_ti] - bs[best_bi]
+    lo_best = float(rel_best.min())
+    gaps_best = np.minimum(rel_best - lo_best, OPENING)
+    return float(_REST_T_VALS[best_ti]), float(_REST_B_VALS[best_bi]), lo_best, gaps_best
 
 
 def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> tuple[float, tuple, str]:
