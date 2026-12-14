@@ -582,7 +582,7 @@ class QuadCache:
 
 
 def _layer_bytes(layer) -> int:
-    return layer[2].nbytes + layer[3].nbytes if len(layer) == 4 else 0
+    return layer[2].nbytes + layer[3].nbytes if len(layer) >= 4 else 0
 
 
 class Canvas:
@@ -606,7 +606,7 @@ class Canvas:
     def to_px(self, x, y):
         return (x + PRES_W / 2) * self.scale - self.ox, (PRES_H / 2 - y) * self.scale - self.oy
 
-    def blend(self, y0, x0, rgb, a):
+    def blend(self, y0, x0, rgb, a, *, premul: bool = False):
         h, w = a.shape
         if self.clip is not None:
             cx0, cx1, cy0, cy1 = self.clip
@@ -628,7 +628,7 @@ class Canvas:
         dst = self.rgb[y0 : y0 + h, x0 : x0 + w]
         if a.strides == (0, 0) and rgb.strides[:2] == (0, 0):
             av = a[0, 0]
-            prod = rgb[0, 0] * av
+            prod = rgb[0, 0] if premul else rgb[0, 0] * av
             if empty:
                 dst[:] = prod
                 if self.alpha is not None:
@@ -643,13 +643,19 @@ class Canvas:
                 cov += av
             return
         if empty:
-            np.multiply(rgb, a[..., None], out=dst)
+            if premul:
+                dst[:] = rgb
+            else:
+                np.multiply(rgb, a[..., None], out=dst)
             if self.alpha is not None:
                 self.alpha[y0 : y0 + h, x0 : x0 + w] = a
             return
         inv = np.float32(1.0) - a
         dst *= inv[..., None]
-        dst += rgb * a[..., None]
+        if premul:
+            dst += rgb
+        else:
+            dst += rgb * a[..., None]
         if self.alpha is not None:
             cov = self.alpha[y0 : y0 + h, x0 : x0 + w]
             cov *= inv
@@ -687,7 +693,7 @@ class Canvas:
             layer = self._quad_layer_box(x0, x1, y0, y1, mat, t, colour, op, tex)
             self.cache.put(key, image, layer)
         if layer is not None and layer[0] != "empty":
-            self.blend(*layer)
+            self.blend(*layer, premul=True)
 
     def _quad_box(self, m):
         A = m[:2, :2]  # local (x, y) -> world (x, y) rows
@@ -726,7 +732,7 @@ class Canvas:
             sy1 = min(y1, sy0 + strip)
             layer = self._quad_layer_box(x0, x1, sy0, sy1, mat, t, colour, op, tex)
             if layer[0] != "empty":
-                self.blend(*layer)
+                self.blend(*layer, premul=True)
 
     def _quad_layer(self, m, colour, op, tex):
         """(y0, x0, rgb, a) for blend, or ("empty",) when the quad draws nothing."""
@@ -767,14 +773,15 @@ class Canvas:
                 cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
                 rgb = s[cy0:cy1, cx0:cx1, :3] * col[:3]
                 a = np.array(a[cy0:cy1, cx0:cx1], copy=True, order="C")
+                rgb *= a[..., None]
                 ny0 += cy0
                 nx0 += cx0
-            else:
-                if op_a == 0.0:
-                    return ("empty",)
-                h, w = len(v_f), len(u_f)
-                rgb = np.broadcast_to(col[:3], (h, w, 3))
-                a = np.broadcast_to(op_a, (h, w))
+                return ny0, nx0, rgb, a
+            if op_a == 0.0:
+                return ("empty",)
+            h, w = len(v_f), len(u_f)
+            rgb = np.broadcast_to(col[:3] * op_a, (h, w, 3))
+            a = np.broadcast_to(op_a, (h, w))
             return ny0, nx0, rgb, a
         u = ((wx_1d[None, :] * Ai[0, 0] + wy_1d[:, None] * Ai[1, 0]) + 50.0) / 100.0
         vm = ((wx_1d[None, :] * Ai[0, 1] + wy_1d[:, None] * Ai[1, 1]) + 50.0) / 100.0
@@ -798,10 +805,11 @@ class Canvas:
         a = np.zeros(u.shape, np.float32)
         if tex is not None:  # sampled only where the quad is
             s = tex_sample(tex, u[inside].astype(np.float32), vm[inside].astype(np.float32))
-            rgb[inside] = s[..., :3] * col[:3]
-            a[inside] = s[..., 3] * op_a
+            ai = s[..., 3] * op_a
+            rgb[inside] = (s[..., :3] * col[:3]) * ai[..., None]
+            a[inside] = ai
         else:
-            rgb[inside] = col[:3]
+            rgb[inside] = col[:3] * op_a
             a[inside] = op_a
         return y0, x0, rgb, a
 
@@ -991,7 +999,7 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
     if tex is not None:
         smp = tex_sample(tex, u, v)
         cov_val = smp[:, 3] * op_a
-        rgb_val = smp[:, :3] * col3
+        rgb_val = (smp[:, :3] * col3) * cov_val[:, None]
         nz = np.flatnonzero(cov_val)
         if not len(nz):
             return ()
@@ -999,14 +1007,14 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
     else:
         if op_a == 0.0:
             return ()
-        cov_val, rgb_val = op_a, col3
+        cov_val, rgb_val = op_a, col3 * op_a
     ry0, ry1 = int(ly.min()), int(ly.max()) + 1
     rx0, rx1 = int(lx.min()), int(lx.max()) + 1
     crop_cov = np.zeros((ry1 - ry0, rx1 - rx0), np.float32)
     crop_rgb = np.zeros((ry1 - ry0, rx1 - rx0, 3), np.float32)
     crop_cov[ly - ry0, lx - rx0] = cov_val
     crop_rgb[ly - ry0, lx - rx0] = rgb_val
-    return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov)
+    return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov, True)
 
 
 def rasterize_curve(cov, pts, tuv):

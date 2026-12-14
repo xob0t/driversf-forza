@@ -338,6 +338,67 @@ class DamagePlan:
                 out[i] = pair
         return out
 
+    @staticmethod
+    def _vote_candidates(qt, lo_cols, hi_cols, rmax: int):
+        """Group query cells by VOTE_BLOCK and find candidate triangles within rmax rings."""
+        lo0, lo1, lo2 = lo_cols
+        hi0, hi1, hi2 = hi_cols
+        qb = qt // VOTE_BLOCK
+        if int(qt.min()) >= -500 and int(qt.max()) <= 500:
+            packed = (
+                ((qb[:, 0] + 512) << 50)
+                | ((qb[:, 1] + 512) << 40)
+                | ((qb[:, 2] + 512) << 30)
+                | ((qt[:, 0] + 512) << 20)
+                | ((qt[:, 1] + 512) << 10)
+                | (qt[:, 2] + 512)
+            )
+            upacked, first_idx, inv = np.unique(packed, return_index=True, return_inverse=True)
+            ub = upacked >> 30
+            bounds = np.flatnonzero(ub[1:] != ub[:-1]) + 1
+            ukeys = qt[first_idx]
+        else:
+            ukeys, inv = np.unique(np.hstack((qb, qt)), axis=0, return_inverse=True)
+            inv = inv.reshape(-1)
+            bounds = np.flatnonzero((ukeys[1:, :3] != ukeys[:-1, :3]).any(axis=1)) + 1
+            ukeys = ukeys[:, 3:]
+        found = []
+        for k0, k1 in itertools.pairwise([0, *bounds.tolist(), len(ukeys)]):
+            kk = ukeys[k0:k1]
+            k0c, k1c, k2c = kk[:, 0], kk[:, 1], kk[:, 2]
+            near = np.flatnonzero(
+                (lo0 <= int(k0c.max()) + rmax)
+                & (lo1 <= int(k1c.max()) + rmax)
+                & (lo2 <= int(k2c.max()) + rmax)
+                & (hi0 >= int(k0c.min()) - rmax)
+                & (hi1 >= int(k1c.min()) - rmax)
+                & (hi2 >= int(k2c.min()) - rmax)
+            )
+            if not len(near):
+                continue
+            dl0 = lo0[near][None, :] - k0c[:, None]
+            dh0 = k0c[:, None] - hi0[near][None, :]
+            dl1 = lo1[near][None, :] - k1c[:, None]
+            dh1 = k1c[:, None] - hi1[near][None, :]
+            dl2 = lo2[near][None, :] - k2c[:, None]
+            dh2 = k2c[:, None] - hi2[near][None, :]
+            dmin = np.maximum(
+                np.maximum(np.maximum(dl0, dh0), 0),
+                np.maximum(np.maximum(np.maximum(dl1, dh1), 0), np.maximum(np.maximum(dl2, dh2), 0)),
+            )
+            kp, tp = np.nonzero(dmin <= rmax)  # grouped by cell
+            if not len(kp):
+                continue
+            dmax = np.maximum(
+                np.maximum(np.abs(dl0[kp, tp]), np.abs(dh0[kp, tp])),
+                np.maximum(
+                    np.maximum(np.abs(dl1[kp, tp]), np.abs(dh1[kp, tp])),
+                    np.maximum(np.abs(dl2[kp, tp]), np.abs(dh2[kp, tp])),
+                ),
+            )
+            found.append((kp + k0, near[tp], dmin[kp, tp], dmax))
+        return ukeys, inv, found
+
     def _votes(self, index, f: HostField, points, normals, reach: float | None = None) -> list:
         """_vote for many points at once, with the same result for each.
 
@@ -360,7 +421,12 @@ class DamagePlan:
         if index is None or not points:
             return out
         cell, _, _, _, tri_ids, lo, hi, rank, pairs = index
-        q = np.array([self._forza_norm(p) for p in points], dtype=np.float64).reshape(-1, 3)
+        if "_forza_norm" not in self.__dict__ and hasattr(self, "forza_box"):
+            fc = np.asarray(self.forza_box.centre, dtype=np.float64)
+            fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
+            q = (np.asarray(points, dtype=np.float64).reshape(-1, 3) - fc) / fhs
+        else:
+            q = np.array([self._forza_norm(p) for p in points], dtype=np.float64).reshape(-1, 3)
         has = np.array([bool(n) for n in normals])
         nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
         qkey = np.floor(q / cell).astype(np.int64)
@@ -368,26 +434,19 @@ class DamagePlan:
         corners = tuple(c[tri_ids] for c in corners)
         edges = tuple(e[tri_ids] for e in edges)
         tnormals = tuple(c[tri_ids] for c in tnormals)
+        lo_cols = (lo[:, 0], lo[:, 1], lo[:, 2])
+        hi_cols = (hi[:, 0], hi[:, 1], hi[:, 2])
         limit = np.array([r * cell for r in range(8)])  # _vote's r * cell
         todo, slow = np.arange(len(points)), []
         for rmax in VOTE_RINGS:
             undecided = []
-            # The points' cells, sorted by block of VOTE_BLOCK^3 cells. Per block, the
-            # (cell, triangle) pairs with the triangle's box within rmax rings of the cell.
-            ukeys, inv = np.unique(np.hstack((qkey[todo] // VOTE_BLOCK, qkey[todo])), axis=0, return_inverse=True)
-            inv = inv.reshape(-1)
-            bounds = np.flatnonzero((ukeys[1:, :3] != ukeys[:-1, :3]).any(axis=1)) + 1
-            ukeys = ukeys[:, 3:]
-            found = []
-            for k0, k1 in itertools.pairwise([0, *bounds.tolist(), len(ukeys)]):
-                kk = ukeys[k0:k1]
-                near = np.flatnonzero(((lo <= kk.max(axis=0) + rmax) & (hi >= kk.min(axis=0) - rmax)).all(axis=1))
-                d_lo = lo[near][None, :, :] - kk[:, None, :]
-                d_hi = kk[:, None, :] - hi[near][None, :, :]
-                dmin = np.maximum(np.maximum(d_lo, d_hi), 0).max(axis=2)
-                kp, tp = np.nonzero(dmin <= rmax)  # grouped by cell
-                dmax = np.maximum(np.abs(d_lo[kp, tp]), np.abs(d_hi[kp, tp])).max(axis=1)
-                found.append((kp + k0, near[tp], dmin[kp, tp], dmax))
+            ukeys, inv, found = self._vote_candidates(qkey[todo], lo_cols, hi_cols, rmax)
+            if not found:
+                (undecided if rmax < VOTE_RINGS[-1] else slow).append(todo)
+                todo = np.concatenate(undecided) if undecided else np.empty(0, dtype=np.int64)
+                if not len(todo):
+                    break
+                continue
             kp, ct, cdlo, cdhi = (np.concatenate(a) for a in zip(*found, strict=True))
             cnt = np.bincount(kp, minlength=len(ukeys))
             kstart = np.cumsum(cnt) - cnt

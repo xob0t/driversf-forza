@@ -252,13 +252,14 @@ class Grid:
         return self._arrays
 
     def _nearest_direct(self, ps, q: np.ndarray, k: int):
-        """Exact k-nearest via direct Euclidean distances for small point sets (total <= 512)."""
+        """Exact k-nearest via direct Euclidean distances for small point sets (total <= 2048)."""
         (px, py, pz), _, _, _, pts, p2 = self._ensure_arrays()
         n_ps, total = len(q), len(pts)
         want = min(k, total)
         out_d = np.empty((n_ps, want), dtype=np.float64)
         out_i = np.empty((n_ps, want), dtype=np.int64)
         slack = NEAREST_SLACK
+        p2_max = float(p2.max()) if total else 0.0
         # Fast exact squared distance via BLAS gemm for pre-selection, then exact dx^2+dy^2+dz^2 on top candidates.
         # Keep chunk small enough for L2/L3 cache.
         chunk = max(1, 200_000 // max(1, total))
@@ -269,7 +270,8 @@ class Grid:
             s1 = min(n_ps, s0 + chunk)
             qc = q[s0:s1]
             m = s1 - s0
-            d2_approx = (qc * qc).sum(axis=1, keepdims=True) + p2[None, :] - 2.0 * (qc @ pts.T)
+            q2 = (qc * qc).sum(axis=1)
+            d2_approx = q2[:, None] + p2[None, :] - 2.0 * (qc @ pts.T)
             if total > extra:
                 cand = np.argpartition(d2_approx, extra - 1, axis=1)[:, :extra]
                 cand.sort(axis=1)
@@ -283,12 +285,16 @@ class Grid:
             rows = np.arange(m)[:, None]
             d_s = d[rows, order]
             c_s = cand[rows, order]
-            # Fallback to nearest on non-finite, exact cell-boundary distances, or k-th ties.
+            # Fallback to nearest on non-finite, exact cell-boundary distances, argpartition
+            # truncation ties (e.g. >extra duplicates at kth_d), or k-th cross-position ties.
             kth_d = d_s[:, want - 1]
             cell = self.cell
             bad = ~np.isfinite(d_s[:, :want]).all(axis=1) | (
                 (kth_d > 0.0) & (np.abs(kth_d - np.rint(kth_d / cell) * cell) <= slack)
             )
+            if total > extra:
+                d2_tol = 1e-9 * (1.0 + q2 + p2_max)
+                bad |= ~np.isfinite(d_s[:, -1]) | ((d_s[:, -1] * d_s[:, -1] - kth_d * kth_d) <= d2_tol)
             if c_s.shape[1] > want:
                 near_tie = (d_s[:, want] - kth_d) <= 2.0 * slack
                 if near_tie.any():
@@ -423,7 +429,7 @@ class Grid:
             return dists, idxs, lens
         n_ps, total = len(ps), len(self.points)
         q = np.asarray(ps, dtype=np.float64).reshape(-1, 3)
-        if total <= 512:
+        if total <= 2048:
             return self._nearest_direct(ps, q, k)
         p_xyz, _, cell_info, pt_info, _, _ = self._ensure_arrays()
         _, lo, hi, _, _, _ = cell_info

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -434,6 +433,23 @@ def static_detail(base, ev_step, shown, c: int):
     return shown & (ev_step[0] < 0) & seen & (np.abs(lum - near) >= STATIC_DETAIL)
 
 
+def _lower_median_valid(vals: np.ndarray, valid: np.ndarray, out_fill: float = np.nan) -> np.ndarray:
+    """Exact equivalent of np.nanpercentile(np.where(valid, vals, np.nan), 50, axis=-1, method='lower')
+    without nanpercentile's per-slice Python wrapper."""
+    rows, cols, _ = vals.shape
+    out = np.full((rows, cols), out_fill, dtype=np.float32)
+    cnt = valid.sum(axis=-1)
+    has = cnt > 0
+    if not has.any():
+        return out
+    ri, ci = np.nonzero(has)
+    sub = np.where(valid[ri, ci], vals[ri, ci], np.float32(np.inf))
+    sub.sort(axis=-1)
+    mid = (cnt[ri, ci] - 1) // 2
+    out[ri, ci] = sub[np.arange(len(ri)), mid]
+    return out
+
+
 def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     """What the rpm changes, filtered onto cells of c x c render-target pixels: (rest,
     colours, steps, drawn). Per cell, `rest` and each `colours[level]` are the mean colours
@@ -457,15 +473,13 @@ def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     first = _block_values(np.where(ev_step[0] >= 0, ev_step[0], -1), c, -1).astype(np.float32)
     lit = first >= 0
     count = lit.sum(-1)
-    with warnings.catch_warnings():  # cells with no lit pixel: all-NaN medians
-        warnings.simplefilter("ignore", RuntimeWarning)
-        steps = [np.nanpercentile(np.where(lit, first, np.nan), 50, axis=-1, method="lower")]
-        for level in range(1, CHANGES):
-            later = _block_values(ev_step[level], c, -1).astype(np.float32)
-            gap = np.where(lit & (later >= 0), later - first, np.nan)
-            has = (later >= 0).sum(-1) * 2 >= np.maximum(count, 1)
-            mid = np.nanpercentile(gap, 50, axis=-1, method="lower")
-            steps.append(np.where(has & (count > 0), steps[0] + mid, np.nan))
+    steps = [_lower_median_valid(first, lit)]
+    for level in range(1, CHANGES):
+        later = _block_values(ev_step[level], c, -1).astype(np.float32)
+        valid_g = lit & (later >= 0)
+        has = (later >= 0).sum(-1) * 2 >= np.maximum(count, 1)
+        mid = _lower_median_valid(later - first, valid_g)
+        steps.append(np.where(has & (count > 0), steps[0] + mid, np.nan))
     steps = np.stack([np.where(np.isnan(s), -1, s) for s in steps]).astype(np.int32)
     change = np.abs(colours[0] - rest).max(-1)
     detail = static_detail(base, ev_step, shown, c) if detail is None else detail
