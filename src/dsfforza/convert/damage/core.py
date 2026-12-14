@@ -320,7 +320,30 @@ class Grid:
             for col_j, (dv, nv) in enumerate(h):
                 out_d[i, col_j] = dv
                 out_i[i, col_j] = nv
+        self._resort_inner_ties(ps, out_d, out_i, None)
         return out_d.reshape(-1), out_i.reshape(-1), np.full(n_ps, want, dtype=np.int64)
+
+    def _resort_inner_ties(self, ps, out_d: np.ndarray, out_i: np.ndarray, out_c: np.ndarray | None) -> None:
+        """Re-sort rows whose selected k candidates contain near-equal distances using exact
+        math.dist(p, pts[n]) so nearest_arrays matches nearest_many's tie order within k."""
+        if out_d.shape[1] < 2:
+            return
+        diffs = out_d[:, 1:] - out_d[:, :-1]
+        if out_c is not None:
+            valid = np.arange(1, out_d.shape[1])[None, :] < out_c[:, None]
+            ambig = ((diffs <= 2.0 * NEAREST_SLACK) & valid).any(axis=1)
+        else:
+            ambig = (diffs <= 2.0 * NEAREST_SLACK).any(axis=1)
+        if not ambig.any():
+            return
+        pts = self.points
+        for i in np.flatnonzero(ambig).tolist():
+            c = int(out_c[i]) if out_c is not None else out_d.shape[1]
+            p = ps[i]
+            ranked = sorted((math.dist(p, pts[int(n)]), int(n)) for n in out_i[i, :c].tolist())
+            for col_j, (dv, nv) in enumerate(ranked):
+                out_d[i, col_j] = dv
+                out_i[i, col_j] = nv
 
     def _ring_candidates(self, qkey_part: np.ndarray, rmax: int, cell_info: tuple, pt_info: tuple):
         """Return (upts, ustart, lens) of all candidate points within `rmax` rings of `qkey_part`."""
@@ -487,6 +510,7 @@ class Grid:
             for col_j, (dv, nv) in enumerate(h):
                 out_d[i, col_j] = dv
                 out_i[i, col_j] = nv
+        self._resort_inner_ties(ps, out_d, out_i, out_c)
         if (out_c == want).all():
             return out_d.reshape(-1), out_i.reshape(-1), out_c
         mask = np.arange(want)[None, :] < out_c[:, None]

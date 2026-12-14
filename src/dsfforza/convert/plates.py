@@ -789,8 +789,7 @@ def face_cells(dm: DepthMap) -> np.ndarray:
 
 _REST_T_VALS = np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1)
 _REST_B_VALS = np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1)
-_REST_T_PEN = 1e-4 * np.abs(_REST_T_VALS)
-_REST_B_PEN = 1e-4 * _REST_B_VALS
+_REST_ABS_T = np.abs(_REST_T_VALS)
 
 
 def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok: np.ndarray):
@@ -812,13 +811,13 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     best_score = np.inf
     best_ti = 0
     best_bi = 0
-    inv_n = 1.0 / len(d)
+    n_d = float(len(d))
     for bi in range(len(_REST_B_VALS)):
         np.subtract(base, bs[bi : bi + 1], out=buf)
         lo_b = buf.min(axis=1)
         buf -= lo_b[:, None]
         np.minimum(buf, OPENING, out=buf)
-        scores = buf.sum(axis=1) * inv_n + _REST_T_PEN + _REST_B_PEN[bi]
+        scores = buf.sum(axis=1) / n_d + 1e-4 * (_REST_ABS_T + _REST_B_VALS[bi])
         ti = int(np.argmin(scores))
         sc = float(scores[ti])
         # Ties (same score): smaller (ti, bi) wins in row-major (ti, bi) order.

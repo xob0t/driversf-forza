@@ -155,9 +155,7 @@ class _LazyEntry(Entry):
     def children(self) -> list[Entry] | None:
         path = self._lazy_path
         if path is not None:
-            self._lazy_path = None
             ref = self._lazy_stream_ref
-            self._lazy_stream_ref = None
             stream = ref() if ref is not None else None
             if stream is not None and not stream.closed:
                 pos = stream.tell()
@@ -168,6 +166,8 @@ class _LazyEntry(Entry):
             else:
                 with Path(path).open("rb") as f:
                     nested = read_chunk(f, self.offset, depth=None)
+            self._lazy_path = None
+            self._lazy_stream_ref = None
             Entry.children.__set__(self, nested.entries)
             self.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
         return Entry.children.__get__(self)

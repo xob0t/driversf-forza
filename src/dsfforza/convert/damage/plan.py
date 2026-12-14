@@ -279,8 +279,9 @@ class DamagePlan:
             self.forza_box, self.forza_hull_box, self.exposed_boxes = boxes_hit
             self._grids = host_cache.setdefault("_dmg_grids", {})
             self._motion = host_cache.setdefault("_dmg_motion", {})
-            self._disp_cache = host_cache.setdefault("_dmg_disp_cache", {})
-            self._uv1_cache = host_cache.setdefault("_dmg_uv1_cache", {})
+            box_ns = (self.forza_box.lo, self.forza_box.hi)
+            self._disp_cache = host_cache.setdefault(("_dmg_disp_cache", box_ns, self.opts.k), {})
+            self._uv1_cache = host_cache.setdefault(("_dmg_uv1_cache", box_ns), {})
         else:
             self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
             self._grids: dict[tuple, Grid] = {}
@@ -750,7 +751,7 @@ class DamagePlan:
         hit = hc.get(self._assign_cache_key(sections, lod))
         if hit is None:
             return None
-        out, members, swinging, shut_line, tears, sec_rep = hit
+        out, members, swinging, shut_line, tears, islands, sec_rep = hit
         key = (id(sections), lod)
         self._assign[key] = out
         self._members[key] = members
@@ -760,6 +761,8 @@ class DamagePlan:
             self.report["shut_line_parts"] = shut_line
         if tears is not None:
             self.report.setdefault("door_tears_m", {})[str(lod)] = list(tears)
+        if islands is not None:
+            self.report.setdefault("islands_merged", {})[str(lod)] = islands
         self.report.setdefault("sections", {})[str(lod)] = sec_rep
         return out
 
@@ -773,6 +776,7 @@ class DamagePlan:
             set(self.swinging),
             self.report.get("shut_line_parts"),
             self.report.get("door_tears_m", {}).get(str(lod)),
+            self.report.get("islands_merged", {}).get(str(lod)),
             sec_rep,
         )
 
@@ -1228,7 +1232,11 @@ class DamagePlan:
         where panels of those roles meet} over the host's rigid panels."""
         key = id(f)
         if key in self._motion:
-            return self._motion[key]
+            out = self._motion[key]
+            self.report.setdefault(
+                "host_border_motion", {" | ".join(sorted(role_name(r) for r in k)): round(v, 3) for k, v in out.items()}
+            )
+            return out
         cells = defaultdict(list)
         rigid = [n for n, pr in enumerate(f.pairs) if self._rigid(pr)]
         for n in rigid:

@@ -229,6 +229,196 @@ def test_lookup_many_equal_scores_go_by_nearest_order():
     assert field.lookup_many(items) == want
 
 
+def test_lookup_many_near_equal_centroid_distances_order():
+    """Batched lookup_many matches scalar lookup when >= 32 queries hit equal
+    surface scores and near-equal centroid distances within the top 16."""
+    import numpy as np
+
+    up = (0.0, 0.0, 1.0)
+    # Two triangles that overlap at query point q (both distance 0 -> equal score),
+    # with centroids at nearly equal distances from q where ||p||^2 + ||q||^2 - 2 p.q
+    # loses precision vs math.dist unless inner ties are re-sorted with math.dist.
+    q0 = (0.5, 0.5, 0.0)
+    eps = 1e-13
+    # Triangle A covers q0; centroid at (0.5 + 0.1, 0.5 + 0.0, 0.0)
+    t_a = ((0.4, 0.4, 0.0), (0.8, 0.4, 0.0), (0.6, 0.7, 0.0))
+    # Triangle B covers q0; centroid very slightly closer in math.dist than A
+    # Shift vertices equally so centroid is shifted by -eps along x from A's centroid.
+    ca = tuple(sum(p[i] for p in t_a) / 3 for i in range(3))
+    dx = ca[0] - q0[0]
+    dy = ca[1] - q0[1]
+    # Rotate centroid slightly around q0 so distance differs by ~1e-14
+    r = math.hypot(dx, dy)
+    ang = math.atan2(dy, dx) + 0.3
+    cb_near = (q0[0] + (r - eps) * math.cos(ang), q0[1] + (r - eps) * math.sin(ang), 0.0)
+    cb_far = (q0[0] + (r + eps) * math.cos(ang), q0[1] + (r + eps) * math.sin(ang), 0.0)
+
+    def tri_at_centroid(c):
+        # Equilateral-ish large triangle containing q0 with exact centroid ~c
+        return (
+            (c[0] - 0.5, c[1] - 0.4, 0.0),
+            (c[0] + 0.5, c[1] - 0.4, 0.0),
+            (c[0], c[1] + 0.8, 0.0),
+        )
+
+    # Put t_far before t_near so a wrong tie order flips which UV chart wins.
+    tris = [
+        (tri_at_centroid(cb_far), ((0.1, 0.1), (0.2, 0.1), (0.1, 0.2)), (1, 2), b"m1", False, up),
+        (tri_at_centroid(cb_near), ((0.8, 0.8), (0.9, 0.8), (0.8, 0.9)), (1, 2), b"m1", False, up),
+    ]
+    # Add 20 more triangles around q0 at similar distances so top-16 selection is active.
+    rng = random.Random(101)
+    for k in range(20):
+        a = ang + 0.6 + k * 0.2
+        rad = r + rng.choice((-2 * eps, -eps, 0.0, eps, 2 * eps, 0.05))
+        c = (q0[0] + rad * math.cos(a), q0[1] + rad * math.sin(a), 0.0)
+        u = 0.02 * (k + 2)
+        tris.append((tri_at_centroid(c), ((u, u), (u + 0.01, u), (u, u + 0.01)), (1, 2), b"m1", False, up))
+
+    field = damage.Uv1Field(tris, damage.Box((-2, -2, -2), (2, 2, 2)))
+    # 40 queries (>= NEAREST_FEW = 32) around q0 to trigger both batched paths.
+    items = [
+        ((q0[0] + (i % 5 - 2) * 1e-14, q0[1] + (i // 5 - 4) * 1e-14, 0.0), (1, 2), b"m1", False, False, up, None)
+        for i in range(40)
+    ]
+    want = [_lookup_reference(field, *item) for item in items]
+    assert field.lookup_many(items) == want
+    # Also test the cell-grid batched path (force direct limit below len(tris)).
+    saved_chunk = damage_core.NEAREST_CHUNK
+    try:
+        damage_core.NEAREST_CHUNK = 50
+        pts = field.groups[("pm", (1, 2), b"m1")].points
+        assert len(pts) == len(tris)
+        # Verify nearest_arrays matches Grid.nearest element-by-element on all 40 queries.
+        grid = field.groups[("pm", (1, 2), b"m1")]
+        qs = [it[0] for it in items]
+        dists, idxs, counts = grid.nearest_arrays(np.asarray(qs, dtype=np.float64), 16)
+        off = 0
+        for row_i, q in enumerate(qs):
+            ref = grid.nearest(q, 16)
+            cnt = int(counts[row_i])
+            assert cnt == len(ref)
+            assert [int(x) for x in idxs[off : off + cnt]] == [n for _, n in ref]
+            assert all(float(dists[off + j]) == ref[j][0] for j in range(cnt))
+            off += cnt
+    finally:
+        damage_core.NEAREST_CHUNK = saved_chunk
+
+
+def test_write_normal_deltas_degenerate_and_cancellation():
+    """_write_normal_deltas matches per-triangle Python accumulation on degenerate
+    triangles and cancellation-sensitive face normals."""
+    from dsfforza.convert.damage import plan as dp
+
+    def ref_write(buf, stride, o5, base_vertex, idx, verts, pos, dmg):
+        n0 = {v: [0.0, 0.0, 0.0] for v in verts}
+        n1 = {v: [0.0, 0.0, 0.0] for v in verts}
+        for t in range(0, len(idx) - 2, 3):
+            a, b, c = base_vertex + idx[t], base_vertex + idx[t + 1], base_vertex + idx[t + 2]
+            f0 = damage._cross(damage._sub(pos[b], pos[a]), damage._sub(pos[c], pos[a]))
+            f1 = damage._cross(damage._sub(dmg[b], dmg[a]), damage._sub(dmg[c], dmg[a]))
+            for v in (a, b, c):
+                for k in range(3):
+                    n0[v][k] += f0[k]
+                    n1[v][k] += f1[k]
+        for v in verts:
+            at = v * stride
+            d0, d1 = damage_core.normal_delta(buf[at + o5], buf[at + o5 + 1], damage._norm(n0[v]), damage._norm(n1[v]))
+            buf[at + o5 + 2] = d0
+            buf[at + o5 + 3] = d1
+
+    stride, o5 = 32, 16
+    # Vertex 0 is shared by: a degenerate triangle (0,1,2), a huge +z face (0,3,4),
+    # an equal-and-opposite huge -z face (0,4,3), and a tiny +x face (0,5,6).
+    pos = {
+        0: (0.0, 0.0, 0.0),
+        1: (0.5, 0.0, 0.0),
+        2: (1.0, 0.0, 0.0),  # collinear with 0,1 -> degenerate
+        3: (1000.0, 0.0, 0.0),
+        4: (0.0, 1000.0, 0.0),
+        5: (0.0, 1e-6, 0.0),
+        6: (0.0, 0.0, 1e-6),
+        7: (0.1, 0.2, 0.3),  # intact non-degenerate, crushed degenerate
+        8: (0.2, 0.2, 0.3),
+        9: (0.1, 0.3, 0.3),
+    }
+    dmg = dict(pos)
+    dmg[5] = (0.0, 1e-6, 1e-6)
+    dmg[6] = (1e-6, 0.0, 0.0)
+    dmg[8] = dmg[7]  # collapses tri (7,8,9) when crushed
+    dmg[9] = dmg[7]
+    verts = sorted(pos)
+    idx = [0, 1, 2, 0, 3, 4, 0, 4, 3, 0, 5, 6, 7, 8, 9]
+
+    buf_got = bytearray(len(verts) * stride)
+    for v in verts:
+        buf_got[v * stride + o5] = (v * 37 + 40) % 256
+        buf_got[v * stride + o5 + 1] = (v * 53 + 90) % 256
+    buf_want = bytearray(buf_got)
+    dp._write_normal_deltas(buf_got, stride, o5, 0, idx, verts, pos, dmg)
+    ref_write(buf_want, stride, o5, 0, idx, verts, pos, dmg)
+    assert buf_got == buf_want
+
+
+def test_damage_plan_retry_cache_reports_and_box_namespace():
+    """Shared host_cache preserves islands_merged and host_border_motion diagnostics
+    on retry cache hits, and namespaces _disp_cache/_uv1_cache by forza_box."""
+    rng = random.Random(71)
+    f = _host_field(rng)
+    f.uv1 = _uv1_scene(rng)
+    f.local = {b"m0"}
+    f2d = SimpleNamespace(SHARED={}, SHARED_EXTERIOR={}, PAINT=b"m1")
+
+    host_cache: dict = {}
+
+    def make_plan(box: damage.Box):
+        p = _plan(f2d)
+        p.forza_box = box
+        p.full_field = f
+        p._host_cache = host_cache
+        p._assign = {}
+        p._members = {}
+        p.swinging = set()
+        p.report = {"panels": {}}
+        p._motion = host_cache.setdefault("_dmg_motion", {})
+        box_ns = (p.forza_box.lo, p.forza_box.hi)
+        p._disp_cache = host_cache.setdefault(("_dmg_disp_cache", box_ns, p.opts.k), {})
+        p._uv1_cache = host_cache.setdefault(("_dmg_uv1_cache", box_ns), {})
+        return p
+
+    box_a = damage.Box((-1.0, -0.5, -2.0), (1.0, 0.8, 2.0))
+    box_b = damage.Box((-1.2, -0.5, -2.5), (1.2, 0.9, 2.5))
+    p1 = make_plan(box_a)
+    secs = [SimpleNamespace(name="body")]
+    p1.report["islands_merged"] = {"1": {"body": 3}}
+    p1.report["shut_line_parts"] = {"door_lf": 1}
+    p1.report["door_tears_m"] = {"1": [0.02]}
+    p1._assign_cache_put(secs, 1, {(1, 0): (0, 0)}, {(0, 0): {1}}, {"body": 1})
+    m1 = p1._border_motion(f)
+    assert "host_border_motion" in p1.report
+    d1 = p1._disp(f, (0, 0), (0.2, 0.1, 0.3))
+    u1 = p1._uv1(f, (0.2, 0.1, 0.3), (0, 0), b"m1")
+
+    # Retry with same box restores diagnostics from cache.
+    p2 = make_plan(box_a)
+    assert p2._assign_cache_get(secs, 1) == {(1, 0): (0, 0)}
+    assert p2.report["islands_merged"]["1"] == {"body": 3}
+    assert p2.report["shut_line_parts"] == {"door_lf": 1}
+    assert p2.report["door_tears_m"]["1"] == [0.02]
+    assert p2._border_motion(f) == m1
+    assert p2.report["host_border_motion"] == p1.report["host_border_motion"]
+
+    # Retry with a different forza_box uses separate disp/uv1 caches and matches a fresh plan.
+    p3 = make_plan(box_b)
+    assert p3._disp_cache is not p1._disp_cache
+    assert p3._uv1_cache is not p1._uv1_cache
+    fresh_b = _plan(f2d)
+    fresh_b.forza_box = box_b
+    assert p3._disp(f, (0, 0), (0.2, 0.1, 0.3)) == fresh_b._disp(f, (0, 0), (0.2, 0.1, 0.3))
+    assert p3._uv1(f, (0.2, 0.1, 0.3), (0, 0), b"m1") == fresh_b._uv1(f, (0.2, 0.1, 0.3), (0, 0), b"m1")
+    assert p3._disp(f, (0, 0), (0.2, 0.1, 0.3)) != d1 or u1 is not None
+
+
 # --- DamagePlan._disp, _uv1 -------------------------------------------------------------
 
 

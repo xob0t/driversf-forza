@@ -1023,3 +1023,53 @@ def test_damage_closest_vertex_c_priority_and_symmetric_uv1():
     field = duv.Uv1Field(tris, dc.Box((-1, -1, -1), (1, 1, 1)))
     pts = field.groups[("all",)].points
     assert pts[0][1] == pts[1][1]
+
+
+def test_chnk_lazy_entry_after_close_and_read_failure():
+    """Lazy CHNK entries still resolve after the original stream closes, and keep
+    their lazy state intact if a read fails transiently."""
+    import io
+    import tempfile
+    import weakref
+    from pathlib import Path
+
+    from dsfforza.formats import chnk
+
+    leaf = chnk.Entry("LEAF", 0, 12, 1, 4, None, payload=b"payload-data")
+    mdxn = chnk.Entry("MDXN", 0, 0, 1, 4, None, children=[leaf], chunk_version=1)
+    vehc = chnk.Entry("VEHC", 0, 0, 1, 4, None, children=[mdxn], chunk_version=1)
+    buf = io.BytesIO()
+    chnk.write_chunk(buf, None, [vehc], version=1)
+    root_bytes = buf.getvalue()
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "test.sp"
+        backup = Path(folder) / "test.sp.bak"
+        path.write_bytes(root_bytes)
+
+        # Case 1: stream closed before accessing lazy depth-2 .children.
+        with path.open("rb") as f:
+            root = chnk._read_chunk_lazy_root(f, str(path), weakref.ref(f))
+        entry = root.entries[0].children[0]
+        assert isinstance(entry, chnk._LazyEntry) and entry.is_chunk
+        kids = entry.children
+        assert kids is not None and len(kids) == 1 and kids[0].tag == "LEAF"
+
+        # Case 2: initial read fails (backing file missing) -> entry stays lazy and recovers.
+        with path.open("rb") as f:
+            root2 = chnk._read_chunk_lazy_root(f, str(path), weakref.ref(f))
+        entry2 = root2.entries[0].children[0]
+        assert isinstance(entry2, chnk._LazyEntry)
+        path.rename(backup)
+        try:
+            try:
+                _ = entry2.children
+            except OSError:
+                pass
+            else:
+                raise AssertionError("expected OSError when backing file is missing")
+            assert entry2.is_chunk
+        finally:
+            backup.rename(path)
+        kids2 = entry2.children
+        assert kids2 is not None and len(kids2) == 1 and kids2[0].tag == "LEAF"

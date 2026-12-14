@@ -629,6 +629,7 @@ def _hemisphere(count: int):
 
 
 _VOXEL_UV_CACHE: dict[int, tuple] = {}
+_VOXEL_UV_CACHE_MAX = 64
 
 
 def _voxel_uv(n: int):
@@ -639,6 +640,8 @@ def _voxel_uv(n: int):
         i, j = np.mgrid[0 : n + 1, 0 : n + 1]
         keep = i + j <= n
         hit = ((i[keep] / n)[None, :], (j[keep] / n)[None, :])
+        if len(_VOXEL_UV_CACHE) >= _VOXEL_UV_CACHE_MAX:
+            _VOXEL_UV_CACHE.clear()
         _VOXEL_UV_CACHE[n] = hit
     return hit
 
