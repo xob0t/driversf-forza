@@ -454,6 +454,25 @@ def yellow_lens(texel) -> bool:
     return 60 * (g - b) / (max(r, g, b) - min(r, g, b)) >= YELLOW_LENS_HUE
 
 
+def _sub_texel_pts(m, pool, sub, tris, w: int, h: int, dsf_materials):
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    if isinstance(m, dsf_materials.TileWrapped):
+        return [[(u * w, v * h) for u, v in dsf_materials.triangle_uv(m, [pool[i].uv0 for i in t])] for t in tris]
+    t_arr = sub.tri_array()
+    if not len(t_arr):
+        return np.empty((0, 3, 2), dtype=np.float64)
+    uv0_arr = pool_arrays(pool)[2]
+    x_off, x_scale, y_off, y_scale = m.uv_transform
+    uv_t = uv0_arr[t_arr]
+    pts = np.empty_like(uv_t)
+    pts[:, :, 0] = (uv_t[:, :, 0] * x_scale + x_off) * w
+    pts[:, :, 1] = (uv_t[:, :, 1] * y_scale + y_off) * h
+    return pts
+
+
 def texel_sampler(atlases, reduce=None, of_mean=None):
     """(section, sub, triangle) -> the mean Forza texel (r, g, b, a) under one
     triangle of a Lights-texture subsection, else None. atlases: a
@@ -480,7 +499,7 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
         key = (id(section), id(sub))
         if key not in found or found[key][0] is not section or found[key][1] is not sub:
             tris = [tuple(t) for t in sub.triangles()]
-            pts = [[(u * w, v * h) for u, v in dsf_materials.triangle_uv(m, [pool[i].uv0 for i in t])] for t in tris]
+            pts = _sub_texel_pts(m, pool, sub, tris, w, h, dsf_materials)
             every, at = _geom.triangles_texels(image, pts)
             counts = np.diff(at)
             full = np.nonzero(counts)[0]
@@ -488,11 +507,14 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
             if len(full):
                 sums = np.add.reduceat(every, at[:-1][full], axis=0).astype(np.float64)
                 means = dict(zip(full.tolist(), (sums / counts[full, None]).tolist(), strict=True))
-            found[key] = (
-                section,
-                sub,
-                {t: (every[at[k] : at[k + 1]], means.get(k)) for k, t in enumerate(tris)},
-            )
+            if reduce is None:
+                found[key] = (section, sub, {t: (None, means.get(k)) for k, t in enumerate(tris)})
+            else:
+                found[key] = (
+                    section,
+                    sub,
+                    {t: (every[at[k] : at[k + 1]], means.get(k)) for k, t in enumerate(tris)},
+                )
         got = found[key][2].get(tri)
         if got is None:  # not one of the subsection's own triangles
             uvs = dsf_materials.triangle_uv(m, [pool[i].uv0 for i in tri])
@@ -520,10 +542,10 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
         if image is None:
             return None
         texels, mean = _texels(section, sub, m, image, tuple(tri))
-        if not len(texels):
-            return None
         if reduce is not None:
-            return reduce(texels)
+            return reduce(texels) if len(texels) else None
+        if mean is None:
+            return None
         return tuple(mean) if of_mean is None else of_mean(mean)
 
     return sample
@@ -594,6 +616,65 @@ def _in_hull(hull, xy):
     a, b = hull, hull[[*range(1, len(hull)), 0]]
     ex, ey = (b - a)[:, 0][None], (b - a)[:, 1][None]
     return (ex * (xy[:, 1:2] - a[:, 1][None]) - ey * (xy[:, 0:1] - a[:, 0][None]) >= 0).all(1)
+
+
+def _inside_xy_batch(rs, corners, keys, z):
+    """Batched equivalent of per-r _inside_xy + nearest depth lookup for a clear piece `rs`."""
+    import numpy as np
+
+    if not keys or not rs:
+        return {}
+    rc = np.array([r.centre for r in rs], dtype=np.float64)
+    rx, ry, rz = rc[:, 0], rc[:, 1], rc[:, 2]
+    front = rs[0].front
+    # Piece-level AABB pre-filter over (x, y, z) trims candidate lamp triangles by 10-50x.
+    x_lo, x_hi = float(rx.min()), float(rx.max())
+    y_lo, y_hi = float(ry.min()), float(ry.max())
+    z_lo, z_hi = float(rz.min()), float(rz.max())
+    c_x = corners[:, :, 0]
+    c_y = corners[:, :, 1]
+    z_ok = (
+        (z < z_hi + CLEAR_SAME_PLANE) & (z > z_lo - CLEAR_LENS_REACH)
+        if front
+        else (z > z_lo - CLEAR_SAME_PLANE) & (z < z_hi + CLEAR_LENS_REACH)
+    )
+    cand = np.flatnonzero(
+        z_ok
+        & (c_x.max(axis=1) >= x_lo)
+        & (c_x.min(axis=1) <= x_hi)
+        & (c_y.max(axis=1) >= y_lo)
+        & (c_y.min(axis=1) <= y_hi)
+    )
+    if not len(cand):
+        return {}
+    cc = corners[cand]
+    zc = z[cand][None, :]
+    ax, ay = cc[:, 0, 0][None, :], cc[:, 0, 1][None, :]
+    bx, by = cc[:, 1, 0][None, :], cc[:, 1, 1][None, :]
+    cx, cy = cc[:, 2, 0][None, :], cc[:, 2, 1][None, :]
+    abx, aby = bx - ax, by - ay
+    bcx, bcy = cx - bx, cy - by
+    cax, cay = ax - cx, ay - cy
+    got = {}
+    step = max(1, 32768 // max(1, len(cand)))
+    for s0 in range(0, len(rs), step):
+        s1 = min(len(rs), s0 + step)
+        x = rx[s0:s1, None]
+        y = ry[s0:s1, None]
+        zv = rz[s0:s1, None]
+        depth = zv - zc if front else zc - zv
+        d1 = abx * (y - ay) - aby * (x - ax)
+        d2 = bcx * (y - by) - bcy * (x - bx)
+        d3 = cax * (y - cy) - cay * (x - cx)
+        inside = ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
+        hit = (depth > -CLEAR_SAME_PLANE) & (depth < CLEAR_LENS_REACH) & inside
+        any_hit = hit.any(axis=1)
+        if any_hit.any():
+            rows = np.flatnonzero(any_hit)
+            best = np.where(hit[rows], depth[rows], np.inf).argmin(axis=1)
+            for row, bi in zip(rows.tolist(), best.tolist(), strict=True):
+                got[id(rs[s0 + row])] = keys[int(cand[bi])]
+    return got
 
 
 def _inside_xy(corners, x: float, y: float):
@@ -1306,9 +1387,20 @@ class LampPlan:
             )
             return {keys[i] for i in np.nonzero(hit)[0]}
 
+        surface_cache: dict = {}
+
         def surface(lod, front):
-            pts, keys = surfaces.get((lod, front), ([], []))
-            return np.array(pts, float).reshape(-1, 3, 3), keys
+            hit = surface_cache.get((lod, front))
+            if hit is None:
+                pts, keys = surfaces.get((lod, front), ([], []))
+                arr = np.array(pts, float).reshape(-1, 3, 3)
+                hit = (arr, keys, arr[:, :, 2].mean(1) if len(arr) else np.empty(0, float))
+                surface_cache[(lod, front)] = hit
+            return hit[0], hit[1]
+
+        def surface_with_z(lod, front):
+            surface(lod, front)
+            return surface_cache[(lod, front)]
 
         def red(key) -> bool:
             return self.lamps[key].colour == RED
@@ -1410,18 +1502,13 @@ class LampPlan:
             pts, keys = surfaces.setdefault((r.lod, r.front), ([], []))
             pts.append(r.pts)
             keys.append(key)
+        if lit:
+            surface_cache.clear()
         for rs in pieces:
             if rs[0].sub.material in REFLECTORS:
                 continue
-            corners, keys = surface(rs[0].lod, rs[0].front)
-            z = corners[:, :, 2].mean(1)
-            got = {}
-            for r in rs:
-                x, y, rz = r.centre
-                depth = rz - z if r.front else z - rz  # +z is forward: behind a front lens is lower z
-                hit = (depth > -CLEAR_SAME_PLANE) & (depth < CLEAR_LENS_REACH) & _inside_xy(corners, x, y)
-                if hit.any():
-                    got[id(r)] = keys[int(np.where(hit, depth, np.inf).argmin())]
+            corners, keys, z = surface_with_z(rs[0].lod, rs[0].front)
+            got = _inside_xy_batch(rs, corners, keys, z)
             behind = set(got.values()) or same_section(rs) or overlapping(rs, corners, keys)
             for r in rs:
                 key = got.get(id(r)) or (nearest(behind, r) if behind else None)
