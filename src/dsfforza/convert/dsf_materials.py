@@ -1352,48 +1352,86 @@ class Texturing:
         swatches: list[fm.SubMaterial] = []
         art_subs = {}  # id(sub) -> (section, sub, SubMaterial): trim artwork and detail (trim_art)
         detail_ids = set()  # id(sub) of the detail ones
+        from dsfforza.formats.carbin import pool_arrays
+
         for section, section_lods in work:
+            not_cabin = not CABIN_SECTIONS.fullmatch(section.name)
             for sub in section.subsections:
                 if sub.lod not in section_lods:
                     continue
                 # Resolved once (_bake_lenses resolves first: is_lens reads the unbaked lens).
-                m = self.resolved.get((id(section), id(sub))) or self._resolve(section, sub)
-                self.resolved[(id(section), id(sub))] = m
+                sid = id(sub)
+                m = self.resolved.get((id(section), sid)) or self._resolve(section, sub)
+                self.resolved[(id(section), sid)] = m
                 alpha_tested = m.technique in fm.ALPHA_TESTED
                 if self._uses_atlas(m) and m.kind == "textured":
                     technique = fm.technique_scale(m.technique)[0]
                     if technique in ART_TECHNIQUES or technique in DETAIL_TECHNIQUES:
-                        art_subs[id(sub)] = (section, sub, m)
+                        art_subs[sid] = (section, sub, m)
                     if technique in DETAIL_TECHNIQUES:
-                        detail_ids.add(id(sub))
+                        detail_ids.add(sid)
                     pool = section.vertices_for(sub)
-                    sub_tris = sub.triangles()
-                    sub_uvs = [triangle_uv(m, [pool[i].uv0 for i in tri]) for tri in sub_tris]
+                    t_arr = sub.tri_array()
+                    if not len(t_arr):
+                        self.cutout.add(sid)
+                        continue
+                    pos_arr, _, uv0_arr, *_ = pool_arrays(pool)
+                    if isinstance(m, TileWrapped):
+                        sub_tris = sub.triangles()
+                        sub_uvs = [m.triangle([pool[i].uv0 for i in tri]) for tri in sub_tris]
+                    else:
+                        x_off, x_scale, y_off, y_scale = m.uv_transform
+                        uv_t = uv0_arr[t_arr]
+                        uv_out = np.empty_like(uv_t)
+                        uv_out[:, :, 0] = uv_t[:, :, 0] * x_scale + x_off
+                        uv_out[:, :, 1] = uv_t[:, :, 1] * y_scale + y_off
+                        sub_uvs = [
+                            [(r[0][0], r[0][1]), (r[1][0], r[1][1]), (r[2][0], r[2][1])] for r in uv_out.tolist()
+                        ]
                     cut = fm.triangles_alpha_cut(self.atlases.get(m.family), sub_uvs) if alpha_tested else None
-                    for k, tri in enumerate(sub_tris):
-                        uvs = sub_uvs[k]
+                    p_t = pos_arr[t_arr]
+                    e1 = p_t[:, 1] - p_t[:, 0]
+                    e2 = p_t[:, 2] - p_t[:, 0]
+                    cx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
+                    cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
+                    cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+                    areas = (0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)).tolist()
+                    is_lights = m.family == fm.LIGHTS
+                    p_list = p_t.tolist() if is_lights else None
+                    fam_tris = tris[m.family]
+                    fam_keys = keys[m.family]
+                    fam_tested = tested[m.family]
+                    tri_area = self.tri_area
+                    lod = sub.lod
+                    kept_any = False
+                    for k, (uvs, area) in enumerate(zip(sub_uvs, areas, strict=True)):
                         if alpha_tested and cut[k]:
-                            self.dropped.add((id(sub), k))
+                            self.dropped.add((sid, k))
                             continue
-                        tris[m.family].append(uvs)
-                        keys[m.family].append((id(sub), k))
-                        a, b, c = (pool[i].position for i in tri)
-                        u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-                        v = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-                        cross = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
-                        self.tri_area[(id(sub), k)] = (
-                            sub.lod,
-                            0.5 * math.sqrt(sum(x * x for x in cross)),
-                            not CABIN_SECTIONS.fullmatch(section.name),
-                        )
-                        if m.family == fm.LIGHTS:
+                        key_k = (sid, k)
+                        fam_tris.append(uvs)
+                        fam_keys.append(key_k)
+                        tri_area[key_k] = (lod, area, not_cabin)
+                        if is_lights:
+                            pk = p_list[k]
                             self.lamp_tris.append(
-                                (sub.lod, [pool[i].position for i in tri], uvs, (section.name, sub.material))
+                                (
+                                    lod,
+                                    [
+                                        (pk[0][0], pk[0][1], pk[0][2]),
+                                        (pk[1][0], pk[1][1], pk[1][2]),
+                                        (pk[2][0], pk[2][1], pk[2][2]),
+                                    ],
+                                    uvs,
+                                    (section.name, sub.material),
+                                )
                             )
-                        tested[m.family].append(alpha_tested)
-                        self.atlas_subs.add(id(sub))
-                    if id(sub) not in self.atlas_subs:
-                        self.cutout.add(id(sub))
+                        fam_tested.append(alpha_tested)
+                        kept_any = True
+                    if kept_any:
+                        self.atlas_subs.add(sid)
+                    if sid not in self.atlas_subs:
+                        self.cutout.add(sid)
                 elif self._uses_atlas(m) and m.kind == "swatch":
                     swatches.append((sub, m))
                     if fm.base_family(m.family) == fm.LIGHTS:
@@ -1495,7 +1533,8 @@ class Texturing:
                     kept = [tri for k, tri in enumerate(sub.triangles()) if (id(sub), k) not in self.dropped]
                     if not kept:
                         continue
-                    texels, _ = trim_art.triangles_texels(image, trim_art.texel_points(m, pool, kept, w, h))
+                    ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, kept, w, h))
+                    texels = image[ys, xs]
                     if m.family != fm.WHEEL:  # paint-through filler is drawn as the plain texel
                         opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
                         texels = opaque if len(opaque) else texels
@@ -1799,7 +1838,8 @@ class Texturing:
         w, h, rgba = self.atlases.get(m.family)
         image = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)  # read only here: no copy
         pool = section.vertices_for(sub)
-        texels, _ = trim_art.triangles_texels(image, trim_art.texel_points(m, pool, sub.triangles(), w, h))
+        ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, sub.tri_array(), w, h))
+        texels = image[ys, xs]
         opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
         colour = tuple(int(round(c)) for c in (opaque if len(opaque) else texels).mean(0))
         return dataclasses.replace(m, kind="swatch", colour=colour)

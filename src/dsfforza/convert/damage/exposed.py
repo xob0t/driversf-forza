@@ -529,7 +529,8 @@ def _seen_zone_triangles(body, tagged: dict) -> dict:
     out = defaultdict(set)
     for lod, items in sorted(found.items()):
         candidates = np.array([c for _, _, c in items], dtype=np.float64).reshape(-1, 3, 3)
-        seen = trim_art.seen_from_outside(trim_art.lod_triangles(body, lod), candidates)
+        static_occ, dyn_occ = trim_art.lod_triangles_split(body, lod)
+        seen = trim_art.seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
         for (key, k, _), s in zip(items, seen.tolist(), strict=True):
             if s:
                 out[key].add(k)
