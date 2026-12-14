@@ -619,6 +619,7 @@ class Canvas:
         self.rows = (self.H, 0)  # the rows blend has drawn on (first, end); the rest stays 0
         self.clip: tuple[int, int, int, int] | None = (0, self.W, band_y[0], band_y[1]) if band_y is not None else None
         self._band_meshes: dict | None = None
+        self._band_meshes_bytes = [0]
 
     def to_px(self, x, y):
         return (x + PRES_W / 2) * self.scale - self.ox, (PRES_H / 2 - y) * self.scale - self.oy
@@ -892,15 +893,20 @@ class Canvas:
                 id(img),
                 xf,
             )
-            layer = self._band_meshes.get(key) if self._band_meshes is not None else None
+            hit_b = self._band_meshes.get(key) if self._band_meshes is not None else None
+            layer = hit_b[0] if hit_b is not None else None
             if layer is None and self.cache is not None:
                 layer = self.cache.get(key, img)
             if layer is None:
                 layer = self._mesh_layer(m, colour, op, tex, mesh)
                 if self.cache is not None:
                     self.cache.put(key, img, layer)
-            if self._band_meshes is not None:
-                self._band_meshes[key] = layer
+            if self._band_meshes is not None and key not in self._band_meshes:
+                sz = _layer_bytes(layer)
+                if sz <= QuadCache.MAX_LAYER and self._band_meshes_bytes[0] + sz <= QuadCache.MAX_BYTES:
+                    py_max = int(layer[1].max()) if (layer and layer[0] == "sparse" and len(layer[1])) else self.H
+                    self._band_meshes[key] = (layer, py_max, sz)
+                    self._band_meshes_bytes[0] += sz
             if layer:
                 if layer[0] == "sparse":
                     self._blend_sparse(*layer[1:])
@@ -1102,11 +1108,14 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
         nz = np.flatnonzero(cov_val)
         if not len(nz):
             return ()
-        ly, lx, cov_val, rgb_val = ly[nz], lx[nz], cov_val[nz], rgb_val[nz]
+        ly, lx = ly[nz], lx[nz]
+        cov_val = cov_val[nz].astype(np.float32)
+        rgb_val = rgb_val[nz].astype(np.float32)
     else:
         if op_a == 0.0:
             return ()
-        cov_val, rgb_val = op_a, col3 * op_a
+        cov_val = np.float32(op_a)
+        rgb_val = (col3 * op_a).astype(np.float32)
     # Return sparse covered pixels directly so large curved arcs (e.g. Zagato tach) avoid
     # allocating dense (H, W, 3) float32 bounding-box layers and blending empty space.
     return ("sparse", (ly + my0).astype(np.int32), (lx + mx0).astype(np.int32), rgb_val, cov_val)
@@ -1461,12 +1470,19 @@ def render(
         out = np.zeros((h_out, w_out, 4 if alpha else 3), np.uint8)
         band_out = max(1, (4_000_000 // max(1, ss)) // max(1, w_cv))
         band_meshes: dict = {}
+        band_meshes_bytes = [0]
         for oy0 in range(0, h_out, band_out):
             oy1 = min(h_out, oy0 + band_out)
             cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(oy0 * ss, oy1 * ss))
             cv._band_meshes = band_meshes
+            cv._band_meshes_bytes = band_meshes_bytes
             _draw_list(cv, dash, items, only)
             cv._write_image(out, alpha=alpha)
+            # Evict meshes that cannot intersect any remaining lower band.
+            band_end = oy1 * ss
+            for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < band_end]:
+                _, _, sz = band_meshes.pop(mk)
+                band_meshes_bytes[0] -= sz
         return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
     cv = Canvas(width, ss, view, cache, track_alpha=alpha)
     _draw_list(cv, dash, items, only)

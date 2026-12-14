@@ -612,6 +612,29 @@ def _quant_axis_chunk(quant_cache, ax_proj, sf, idx: int, sign: float, origin: f
     return q
 
 
+def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
+    """Compute exact sampled min/max along each unique axis in one streaming pass."""
+    minmax = entry.get("ax_minmax")
+    if minmax is not None:
+        return minmax
+    occ_c = entry["occ"]
+    lo = [math.inf] * len(axis_vecs)
+    hi = [-math.inf] * len(axis_vecs)
+    for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
+        pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+        if not len(pts):
+            continue
+        pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+        for idx, vec in enumerate(axis_vecs):
+            p = _project_axis(pts, pcols, vec)
+            pmin, pmax = float(p.min()), float(p.max())
+            lo[idx] = min(lo[idx], pmin)
+            hi[idx] = max(hi[idx], pmax)
+    minmax = {idx: (lo[idx], hi[idx]) for idx in range(len(axis_vecs))}
+    entry["ax_minmax"] = minmax
+    return minmax
+
+
 def _fill_occ_views(entry: dict, view_indices: list[int], view_axes, axis_vecs, inv_px: float) -> None:
     """Populate `entry["views"][vi]` for all `vi` in `view_indices` by streaming
     `_surface_points` in bounded triangle chunks (keeping peak RAM in the tens of MiB
@@ -622,15 +645,8 @@ def _fill_occ_views(entry: dict, view_indices: list[int], view_axes, axis_vecs, 
     if not todo:
         return
     occ_c = entry["occ"]
-    verts = occ_c.reshape(-1, 3)
-    vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
     needed_axes = {idx for vi in todo for idx, _ in view_axes[vi]}
-    # Vertex bounds match convex-combination surface sample bounds; use them to size each buffer.
-    ax_minmax = {
-        idx: (float(p.min()), float(p.max()))
-        for idx in needed_axes
-        for p in (_project_axis(verts, vcols, axis_vecs[idx]),)
-    }
+    ax_minmax = _ensure_ax_minmax(entry, axis_vecs)
     buffers: dict[int, tuple] = {}
     for vi in todo:
         (di, sd), (ri, sr), (ui, su) = view_axes[vi]
@@ -703,17 +719,22 @@ def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axi
     import numpy as np
 
     (di, sd), (ri, sr), (ui, su) = view_ax
-    ep = extra_pts @ basis_t
-    x0, x1 = float(ep[:, 0].min()), float(ep[:, 0].max())
-    y0, y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
+    ecols = (extra_pts[:, 0], extra_pts[:, 1], extra_pts[:, 2])
+    er = _project_axis(extra_pts, ecols, axis_vecs[ri])
+    eu = _project_axis(extra_pts, ecols, axis_vecs[ui])
+    ed = _project_axis(extra_pts, ecols, axis_vecs[di])
+    ex = er if sr > 0.0 else -er
+    ey = eu if su > 0.0 else -eu
+    ez = -ed if sd > 0.0 else ed
+    x0, x1 = float(ex.min()), float(ex.max())
+    y0, y1 = float(ey.min()), float(ey.max())
     occ_c = occ_entry["occ"] if occ_entry is not None else None
     if occ_c is not None and len(occ_c):
-        verts = occ_c.reshape(-1, 3)
-        vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
-        vr = _project_axis(verts, vcols, axis_vecs[ri])
-        vu = _project_axis(verts, vcols, axis_vecs[ui])
-        ox0, ox1 = (float(vr.min()), float(vr.max())) if sr > 0.0 else (-float(vr.max()), -float(vr.min()))
-        oy0, oy1 = (float(vu.min()), float(vu.max())) if su > 0.0 else (-float(vu.max()), -float(vu.min()))
+        ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+        rx_min, rx_max = ax_minmax[ri]
+        uy_min, uy_max = ax_minmax[ui]
+        ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
+        oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
         x0, x1 = min(x0, ox0), max(x1, ox1)
         y0, y1 = min(y0, oy0), max(y1, oy1)
     w = int((x1 - x0) * inv_px) + 1
@@ -724,12 +745,12 @@ def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axi
     need = _need_mask(h, w, px, py)
     need_flat = need.reshape(-1)
     buf = np.full(w * h, np.inf)
-    eix = np.clip(((ep[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-    eiy = np.clip(((ep[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
+    eix = np.clip(((ex - x0) * inv_px).astype(np.int32), 0, w - 1)
+    eiy = np.clip(((ey - y0) * inv_px).astype(np.int32), 0, h - 1)
     eflat = eiy * np.int32(w) + eix
     ekeep = need_flat[eflat]
     if ekeep.any():
-        np.minimum.at(buf, eflat[ekeep], -ep[ekeep, 2])
+        np.minimum.at(buf, eflat[ekeep], ez[ekeep])
     if occ_c is not None and len(occ_c):
         for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
             pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
