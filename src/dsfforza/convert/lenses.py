@@ -338,15 +338,18 @@ def _intersect_sparse(origins, dirs, tris, bounds=None):
         cand = np.flatnonzero(odd)
     if not len(cand):
         return empty_i, empty_i, empty_f, empty_f, empty_f
-    c_v0, c_e1, c_e2 = v0[cand], e1[cand], e2[cand]
-    c_lo, c_hi, c_odd = lo[cand], hi[cand], odd[cand]
-    c_lo0, c_lo1, c_lo2 = c_lo[:, 0], c_lo[:, 1], c_lo[:, 2]
-    c_hi0, c_hi1, c_hi2 = c_hi[:, 0], c_hi[:, 1], c_hi[:, 2]
+    c_v0 = tuple(np.ascontiguousarray(v0[cand, a]) for a in range(3))
+    c_e1 = tuple(np.ascontiguousarray(e1[cand, a]) for a in range(3))
+    c_e2 = tuple(np.ascontiguousarray(e2[cand, a]) for a in range(3))
+    c_lo0, c_lo1, c_lo2 = (np.ascontiguousarray(lo[cand, a]) for a in range(3))
+    c_hi0, c_hi1, c_hi2 = (np.ascontiguousarray(hi[cand, a]) for a in range(3))
+    c_odd = odd[cand]
+    o_soa = tuple(np.ascontiguousarray(origins[:, a]) for a in range(3))
+    d_soa = tuple(np.ascontiguousarray(dirs[:, a]) for a in range(3))
     hi_i, hi_j, hi_t, hi_u, hi_v = [], [], [], [], []
     for g0 in range(0, n, RAY_GROUP):
         g1 = min(n, g0 + RAY_GROUP)
-        o_g, d_g = origins[g0:g1], dirs[g0:g1]
-        seg = np.concatenate((o_g, ends[g0:g1]))
+        seg = np.concatenate((origins[g0:g1], ends[g0:g1]))
         seg = seg[np.isfinite(seg).all(1)]
         if len(seg):
             g_lo, g_hi = seg.min(0) - GROUP_MARGIN, seg.max(0) + GROUP_MARGIN
@@ -365,7 +368,23 @@ def _intersect_sparse(origins, dirs, tris, bounds=None):
             sub_cols = np.flatnonzero(c_odd)
         if not len(sub_cols):
             continue
-        i, j, ts, us, vs = _hits(o_g, d_g, c_v0[sub_cols], c_e1[sub_cols], c_e2[sub_cols])
+        i, j, ts, us, vs = _hits_soa(
+            o_soa[0][g0:g1],
+            o_soa[1][g0:g1],
+            o_soa[2][g0:g1],
+            d_soa[0][g0:g1],
+            d_soa[1][g0:g1],
+            d_soa[2][g0:g1],
+            c_v0[0][sub_cols],
+            c_v0[1][sub_cols],
+            c_v0[2][sub_cols],
+            c_e1[0][sub_cols],
+            c_e1[1][sub_cols],
+            c_e1[2][sub_cols],
+            c_e2[0][sub_cols],
+            c_e2[1][sub_cols],
+            c_e2[2][sub_cols],
+        )
         if len(i):
             hi_i.append(g0 + i)
             hi_j.append(cand[sub_cols[j]])
@@ -392,12 +411,11 @@ def _intersect(origins, dirs, tris, bounds=None):
     return t, u, v
 
 
-def _hits(origins, dirs, v0, e1, e2):
-    """Möller-Trumbore of rays against triangles (_intersect): the (ray, triangle) of every hit
-    and its distance and barycentrics; v and t only where u can hit."""
-    dx, dy, dz = dirs[:, 0:1], dirs[:, 1:2], dirs[:, 2:3]
-    ax, ay, az = e1[None, :, 0], e1[None, :, 1], e1[None, :, 2]
-    bx, by, bz = e2[None, :, 0], e2[None, :, 1], e2[None, :, 2]
+def _hits_soa(ox, oy, oz, dx_1d, dy_1d, dz_1d, v0x, v0y, v0z, e1x, e1y, e1z, e2x, e2y, e2z):
+    """Möller-Trumbore over contiguous 1D SoA ray and triangle component arrays."""
+    dx, dy, dz = dx_1d[:, None], dy_1d[:, None], dz_1d[:, None]
+    ax, ay, az = e1x[None, :], e1y[None, :], e1z[None, :]
+    bx, by, bz = e2x[None, :], e2y[None, :], e2z[None, :]
 
     px = dy * bz
     px -= dz * by
@@ -410,9 +428,9 @@ def _hits(origins, dirs, v0, e1, e2):
     det += az * pz
     ok = np.abs(det) > 1e-12
     inv = 1.0 / np.where(ok, det, 1.0)
-    sx = origins[:, 0:1] - v0[None, :, 0]
-    sy = origins[:, 1:2] - v0[None, :, 1]
-    sz = origins[:, 2:3] - v0[None, :, 2]
+    sx = ox[:, None] - v0x[None, :]
+    sy = oy[:, None] - v0y[None, :]
+    sz = oz[:, None] - v0z[None, :]
     u = sx * px
     u += sy * py
     u += sz * pz
@@ -424,26 +442,48 @@ def _hits(origins, dirs, v0, e1, e2):
         empty_f = np.empty(0, dtype=np.float64)
         return empty, empty, empty_f, empty_f, empty_f
     sx, sy, sz = sx[i, j], sy[i, j], sz[i, j]
-    ax, ay, az = e1[j, 0], e1[j, 1], e1[j, 2]
-    bx, by, bz = e2[j, 0], e2[j, 1], e2[j, 2]
-    qx = sy * az
-    qx -= sz * ay
-    qy = sz * ax
-    qy -= sx * az
-    qz = sx * ay
-    qz -= sy * ax
-    inv = inv[i, j]
-    vs = dirs[i, 0] * qx
-    vs += dirs[i, 1] * qy
-    vs += dirs[i, 2] * qz
-    vs *= inv
-    ts = bx * qx
-    ts += by * qy
-    ts += bz * qz
-    ts *= inv
+    ax_h, ay_h, az_h = e1x[j], e1y[j], e1z[j]
+    bx_h, by_h, bz_h = e2x[j], e2y[j], e2z[j]
+    qx = sy * az_h
+    qx -= sz * ay_h
+    qy = sz * ax_h
+    qy -= sx * az_h
+    qz = sx * ay_h
+    qz -= sy * ax_h
+    inv_h = inv[i, j]
+    vs = dx_1d[i] * qx
+    vs += dy_1d[i] * qy
+    vs += dz_1d[i] * qz
+    vs *= inv_h
+    ts = bx_h * qx
+    ts += by_h * qy
+    ts += bz_h * qz
+    ts *= inv_h
     us = u[i, j]
     hit = (vs >= 0) & (us + vs <= 1) & (ts > 0) & (ts <= RAY_DEPTH)
     return i[hit], j[hit], ts[hit], us[hit], vs[hit]
+
+
+def _hits(origins, dirs, v0, e1, e2):
+    """Möller-Trumbore of rays against triangles (_intersect): the (ray, triangle) of every hit
+    and its distance and barycentrics; v and t only where u can hit."""
+    return _hits_soa(
+        np.ascontiguousarray(origins[:, 0]),
+        np.ascontiguousarray(origins[:, 1]),
+        np.ascontiguousarray(origins[:, 2]),
+        np.ascontiguousarray(dirs[:, 0]),
+        np.ascontiguousarray(dirs[:, 1]),
+        np.ascontiguousarray(dirs[:, 2]),
+        np.ascontiguousarray(v0[:, 0]),
+        np.ascontiguousarray(v0[:, 1]),
+        np.ascontiguousarray(v0[:, 2]),
+        np.ascontiguousarray(e1[:, 0]),
+        np.ascontiguousarray(e1[:, 1]),
+        np.ascontiguousarray(e1[:, 2]),
+        np.ascontiguousarray(e2[:, 0]),
+        np.ascontiguousarray(e2[:, 1]),
+        np.ascontiguousarray(e2[:, 2]),
+    )
 
 
 def _sub_uv_array(m, pool, sub, t_idx, uv0_arr) -> np.ndarray:
@@ -1110,41 +1150,57 @@ def _lens_samples(section, sub, m, w: int, h: int):
     normal) arrays, one row per texel centre inside each triangle, the size of its texels
     on the car (m, sqrt(area / distinct texels)) and each sample's (its triangle's: a lens
     subsection may hold fine and coarse lenses, m); None without any."""
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.carbin import pool_arrays
+
     pool = section.vertices_for(sub)
-    cols, rows, pos, nrm, size = [], [], [], [], []
-    area = 0.0
-    tris = sub.triangles()
-    uv_px = np.array([_tri_uv(m, pool, t) for t in tris], float).reshape(-1, 3, 2) * (w, h)
-    every_x, every_y, every_b, at = _texels_many(uv_px)
-    for k, t in enumerate(tris):
-        P = np.array([pool[i].position for i in t], float)
-        N = np.array([pool[i].normal for i in t], float)
-        tri_area = 0.5 * float(np.linalg.norm(np.cross(P[1] - P[0], P[2] - P[0])))
-        area += tri_area
-        ix, iy, bary = (a[at[k] : at[k + 1]] for a in (every_x, every_y, every_b))
-        ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
-        ix, iy, bary = ix[ok], iy[ok], bary[ok]
-        if not len(ix):
-            continue
-        face = np.cross(P[1] - P[0], P[2] - P[0])
-        n = bary @ N
-        length = np.linalg.norm(n, axis=1)
-        fn = face / (np.linalg.norm(face) or 1.0)
-        if fn @ N.sum(0) < 0:
-            fn = -fn
-        n = np.where(length[:, None] > 1e-6, n / np.maximum(length, 1e-12)[:, None], fn)
-        cols.append(ix)
-        rows.append(iy)
-        pos.append(bary @ P)
-        nrm.append(n)
-        q = np.array(uv_px[k], float)
-        uv_area = 0.5 * abs((q[1, 0] - q[0, 0]) * (q[2, 1] - q[0, 1]) - (q[1, 1] - q[0, 1]) * (q[2, 0] - q[0, 0]))
-        size.append(np.full(len(ix), math.sqrt(tri_area / max(uv_area, 1.0))))
-    if not cols:
+    t_arr = sub.tri_array()
+    if not len(t_arr):
         return None
-    ix, iy = np.concatenate(cols), np.concatenate(rows)
+    pos_arr, nrm_arr, uv0_arr, *_ = pool_arrays(pool)
+    if isinstance(m, dm.TileWrapped):
+        tris = sub.triangles()
+        uv_px = np.array([_tri_uv(m, pool, t) for t in tris], dtype=np.float64).reshape(-1, 3, 2) * (w, h)
+    else:
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        uv_t = uv0_arr[t_arr]
+        uv_px = np.empty_like(uv_t)
+        uv_px[:, :, 0] = (uv_t[:, :, 0] * x_scale + x_off) * w
+        uv_px[:, :, 1] = (uv_t[:, :, 1] * y_scale + y_off) * h
+    every_x, every_y, every_b, at = _texels_many(uv_px)
+    p_all = pos_arr[t_arr]  # (T, 3, 3)
+    n_all = nrm_arr[t_arr]  # (T, 3, 3)
+    e1 = p_all[:, 1] - p_all[:, 0]
+    e2 = p_all[:, 2] - p_all[:, 0]
+    faces = np.cross(e1, e2)
+    face_len = np.linalg.norm(faces, axis=1)
+    tri_areas = 0.5 * face_len
+    area = float(tri_areas.sum())
+    ok = (every_x >= 0) & (every_x < w) & (every_y >= 0) & (every_y < h)
+    if not ok.any():
+        return None
+    counts = np.diff(at)
+    owner = np.repeat(np.arange(len(t_arr), dtype=np.intp), counts)
+    ix = every_x[ok]
+    iy = every_y[ok]
+    bary = every_b[ok]
+    ti = owner[ok]
+    b0, b1, b2 = bary[:, 0:1], bary[:, 1:2], bary[:, 2:3]
+    pos = b0 * p_all[ti, 0] + b1 * p_all[ti, 1] + b2 * p_all[ti, 2]
+    n_raw = b0 * n_all[ti, 0] + b1 * n_all[ti, 1] + b2 * n_all[ti, 2]
+    length = np.linalg.norm(n_raw, axis=1)
+    fn = faces / np.where(face_len > 0.0, face_len, 1.0)[:, None]
+    flip = (fn * n_all.sum(axis=1)).sum(axis=1) < 0.0
+    fn = np.where(flip[:, None], -fn, fn)
+    nrm = np.where(length[:, None] > 1e-6, n_raw / np.maximum(length, 1e-12)[:, None], fn[ti])
+    uv_areas = 0.5 * np.abs(
+        (uv_px[:, 1, 0] - uv_px[:, 0, 0]) * (uv_px[:, 2, 1] - uv_px[:, 0, 1])
+        - (uv_px[:, 1, 1] - uv_px[:, 0, 1]) * (uv_px[:, 2, 0] - uv_px[:, 0, 0])
+    )
+    tri_sizes = np.sqrt(tri_areas / np.maximum(uv_areas, 1.0))
+    sizes = tri_sizes[ti]
     texel = math.sqrt(area / len(np.unique(iy * w + ix)))
-    return ix, iy, np.concatenate(pos), np.concatenate(nrm), texel, np.concatenate(size)
+    return ix, iy, pos, nrm, texel, sizes
 
 
 def _scrambled(samples, h: int, w: int) -> np.ndarray:

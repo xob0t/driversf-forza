@@ -125,6 +125,37 @@ def dds_bytes(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytes:
     return dds_header(width, height, 1, fourcc=fourcc, flags=flags, caps=0x1000, linear_size=len(blocks)) + blocks
 
 
+_LUT5 = np.arange(32, dtype=np.uint16) * 255 // 31
+_LUT6 = np.arange(64, dtype=np.uint16) * 255 // 63
+_SHIFTS_A8 = (3 * np.arange(8, dtype=np.uint32))[None, :]
+_SHIFTS_C = (2 * np.arange(16, dtype=np.uint32))[None, :]
+_I6 = np.arange(6, dtype=np.uint16)[None, :]
+_I4 = np.arange(4, dtype=np.uint16)[None, :]
+
+
+def _decode_dxt5_alpha(b_u8: np.ndarray, n_blk: int) -> np.ndarray:
+    a0 = b_u8[:, 0:1].astype(np.uint16)
+    a1 = b_u8[:, 1:2].astype(np.uint16)
+    t_gt = np.empty((n_blk, 8), dtype=np.uint8)
+    t_gt[:, 0] = b_u8[:, 0]
+    t_gt[:, 1] = b_u8[:, 1]
+    t_gt[:, 2:] = (((6 - _I6) * a0 + (_I6 + 1) * a1) // 7).astype(np.uint8)
+    t_le = np.empty((n_blk, 8), dtype=np.uint8)
+    t_le[:, 0] = b_u8[:, 0]
+    t_le[:, 1] = b_u8[:, 1]
+    t_le[:, 2:6] = (((4 - _I4) * a0 + (_I4 + 1) * a1) // 5).astype(np.uint8)
+    t_le[:, 6] = 0
+    t_le[:, 7] = 255
+    table = np.where(a0 > a1, t_gt, t_le)
+    lo24 = b_u8[:, 2].astype(np.uint32) | (b_u8[:, 3].astype(np.uint32) << 8) | (b_u8[:, 4].astype(np.uint32) << 16)
+    hi24 = b_u8[:, 5].astype(np.uint32) | (b_u8[:, 6].astype(np.uint32) << 8) | (b_u8[:, 7].astype(np.uint32) << 16)
+    a_idx = np.empty((n_blk, 16), dtype=np.int32)
+    a_idx[:, :8] = (lo24[:, None] >> _SHIFTS_A8) & np.uint32(7)
+    a_idx[:, 8:] = (hi24[:, None] >> _SHIFTS_A8) & np.uint32(7)
+    base8 = np.arange(0, n_blk * 8, 8, dtype=np.int32)[:, None]
+    return table.ravel()[base8 + a_idx]
+
+
 def decode_rgba(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytearray:
     """Minimal DXT1/DXT5 decoder for previews (DXT3 and ATI2 blocks are read as DXT5).
     Decodes in bounded block-row strips using compact integer dtypes and writes directly into
@@ -136,64 +167,48 @@ def decode_rgba(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytear
     )
     out = bytearray(width * height * 4)
     dst = np.frombuffer(out, dtype=np.uint8).reshape(height, width, 4)
-    shifts_a = (3 * np.arange(16, dtype=np.uint64))[None, :]
-    shifts_c = (2 * np.arange(16, dtype=np.uint32))[None, :]
-    shifts_b = 8 * np.arange(6, dtype=np.uint64)
-    i6 = np.arange(6, dtype=np.uint16)[None, :]
-    i4 = np.arange(4, dtype=np.uint16)[None, :]
     strip_rows = max(1, 65536 // max(1, blocks_w))
     for by0 in range(0, blocks_h, strip_rows):
         by1 = min(blocks_h, by0 + strip_rows)
         nh = by1 - by0
         b_u8 = raw[by0:by1].reshape(nh * blocks_w, block_size)
         n_blk = len(b_u8)
-        if block_size == 16:
-            a0 = b_u8[:, 0:1].astype(np.uint16)
-            a1 = b_u8[:, 1:2].astype(np.uint16)
-            t_gt = np.concatenate((a0, a1, ((6 - i6) * a0 + (i6 + 1) * a1) // 7), axis=1).astype(np.uint8)
-            t_le = np.concatenate(
-                (
-                    a0.astype(np.uint8),
-                    a1.astype(np.uint8),
-                    (((4 - i4) * a0 + (i4 + 1) * a1) // 5).astype(np.uint8),
-                    np.zeros((n_blk, 1), dtype=np.uint8),
-                    np.full((n_blk, 1), 255, dtype=np.uint8),
-                ),
-                axis=1,
-            )
-            table = np.where(a0 > a1, t_gt, t_le)
-            bits = (b_u8[:, 2:8].astype(np.uint64) << shifts_b).sum(axis=1, keepdims=True)
-            alpha = np.take_along_axis(table, ((bits >> shifts_a) & np.uint64(7)).astype(np.intp), axis=1)
-            cb = b_u8[:, 8:]
-        else:
-            alpha = np.full((n_blk, 16), 255, dtype=np.uint8)
-            cb = b_u8
-        c0 = cb[:, 0].astype(np.uint32) | (cb[:, 1].astype(np.uint32) << 8)
-        c1 = cb[:, 2].astype(np.uint32) | (cb[:, 3].astype(np.uint32) << 8)
+        cb = b_u8[:, 8:] if block_size == 16 else b_u8
+        c0 = cb[:, 0].astype(np.uint16) | (cb[:, 1].astype(np.uint16) << np.uint16(8))
+        c1 = cb[:, 2].astype(np.uint16) | (cb[:, 3].astype(np.uint16) << np.uint16(8))
         idx = (
             cb[:, 4].astype(np.uint32)
             | (cb[:, 5].astype(np.uint32) << 8)
             | (cb[:, 6].astype(np.uint32) << 16)
             | (cb[:, 7].astype(np.uint32) << 24)
         )
-        p0 = np.stack((((c0 >> 11) & 31) * 255 // 31, ((c0 >> 5) & 63) * 255 // 63, (c0 & 31) * 255 // 31), axis=1)
-        p1 = np.stack((((c1 >> 11) & 31) * 255 // 31, ((c1 >> 5) & 63) * 255 // 63, (c1 & 31) * 255 // 31), axis=1)
-        four = ((c0 > c1) | (block_size == 16))[:, None]
-        colours = np.stack(
-            (
-                p0,
-                p1,
-                np.where(four, (2 * p0 + p1) // 3, (p0 + p1) // 2),
-                np.where(four, (p0 + 2 * p1) // 3, 0),
-            ),
-            axis=1,
-        ).astype(np.uint8)
-        texel = ((idx[:, None] >> shifts_c) & np.uint32(3)).astype(np.intp)
-        rgb = np.take_along_axis(colours, texel[:, :, None], axis=1)
-        strip = np.empty((n_blk, 16, 4), dtype=np.uint8)
-        strip[:, :, :3] = rgb
-        strip[:, :, 3] = alpha
-        img = strip.reshape(nh, blocks_w, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(nh * 4, blocks_w * 4, 4)
+        r0, g0, b0 = _LUT5[(c0 >> 11) & 31], _LUT6[(c0 >> 5) & 63], _LUT5[c0 & 31]
+        r1, g1, b1 = _LUT5[(c1 >> 11) & 31], _LUT6[(c1 >> 5) & 63], _LUT5[c1 & 31]
+        four = (c0 > c1) | (block_size == 16)
+        r2 = np.where(four, (2 * r0 + r1) // 3, (r0 + r1) // 2)
+        g2 = np.where(four, (2 * g0 + g1) // 3, (g0 + g1) // 2)
+        b2 = np.where(four, (2 * b0 + b1) // 3, (b0 + b1) // 2)
+        r3 = np.where(four, (r0 + 2 * r1) // 3, 0)
+        g3 = np.where(four, (g0 + 2 * g1) // 3, 0)
+        b3 = np.where(four, (b0 + 2 * b1) // 3, 0)
+        c_u32 = np.empty((n_blk, 4), dtype=np.uint32)
+        c_u32[:, 0] = r0.astype(np.uint32) | (g0.astype(np.uint32) << 8) | (b0.astype(np.uint32) << 16)
+        c_u32[:, 1] = r1.astype(np.uint32) | (g1.astype(np.uint32) << 8) | (b1.astype(np.uint32) << 16)
+        c_u32[:, 2] = r2.astype(np.uint32) | (g2.astype(np.uint32) << 8) | (b2.astype(np.uint32) << 16)
+        c_u32[:, 3] = r3.astype(np.uint32) | (g3.astype(np.uint32) << 8) | (b3.astype(np.uint32) << 16)
+        base4 = np.arange(0, n_blk * 4, 4, dtype=np.int32)[:, None]
+        texel = ((idx[:, None] >> _SHIFTS_C) & np.uint32(3)).astype(np.int32)
+        rgba_u32 = c_u32.ravel()[base4 + texel]
+        if block_size == 16:
+            rgba_u32 |= _decode_dxt5_alpha(b_u8, n_blk).astype(np.uint32) << np.uint32(24)
+        else:
+            rgba_u32 |= np.uint32(0xFF000000)
+        img = (
+            rgba_u32.view(np.uint8)
+            .reshape(nh, blocks_w, 4, 4, 4)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(nh * 4, blocks_w * 4, 4)
+        )
         py0 = by0 * 4
         py1 = min(height, by1 * 4)
         dst[py0:py1, :width] = img[: py1 - py0, :width]

@@ -924,15 +924,20 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 subs.append(sub)
                 continue
             family, scale, _, _, kinds = found[(si, ui)]
-            keep, parts, area = [], {ART: [], DETAIL: [], GREY: [], GLOSS: []}, 0.0
+            keep, parts = [], {ART: [], DETAIL: [], GREY: [], GLOSS: []}
             pool = section.vertices_for(sub)
             for k, tri in enumerate(sub.triangles()):
                 if k not in picked:
                     keep += tri
                     continue
                 parts.setdefault(kinds[k], []).extend(tri)
-                p = np.array([pool[i].position for i in tri])
-                area += 0.5 * float(np.linalg.norm(np.cross(p[1] - p[0], p[2] - p[0])))
+            picked_arr = np.array(sorted(picked), dtype=np.intp)
+            p_sub = carbin.pool_arrays(pool)[0][sub.tri_array()[picked_arr]]
+            e1_s, e2_s = p_sub[:, 1] - p_sub[:, 0], p_sub[:, 2] - p_sub[:, 0]
+            cx = e1_s[:, 1] * e2_s[:, 2] - e1_s[:, 2] * e2_s[:, 1]
+            cy = e1_s[:, 2] * e2_s[:, 0] - e1_s[:, 0] * e2_s[:, 2]
+            cz = e1_s[:, 0] * e2_s[:, 1] - e1_s[:, 1] * e2_s[:, 0]
+            area = float(0.5 * np.sqrt(cx * cx + cy * cy + cz * cz).sum())
             if keep:
                 subs.append(dataclasses.replace(sub, index_type=4, indices=keep))
             # The textured classes keep the Forza technique they came from (its gloss).

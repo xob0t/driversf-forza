@@ -345,28 +345,47 @@ def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
         count = bw * (cy1 - cy0)[live].astype(np.int64)
         tri_cls = np.array([t[1] for t in tris]).astype(np.int8)
         tri_feat = np.array([t[3] for t in tris]).astype(np.int8)
+        q0 = np.ascontiguousarray(q[:, 0])
+        q1 = np.ascontiguousarray(q[:, 1])
+        q2 = np.ascontiguousarray(q[:, 2])
+        r0 = np.ascontiguousarray(r[:, 0])
+        r1 = np.ascontiguousarray(r[:, 1])
+        r2 = np.ascontiguousarray(r[:, 2])
+        v0z = np.ascontiguousarray(v[:, 0, 2])
+        v1z = np.ascontiguousarray(v[:, 1, 2])
+        v2z = np.ascontiguousarray(v[:, 2, 2])
+        cx0_i = cx0.astype(np.int32)
+        cy0_i = cy0.astype(np.int32)
+        bw_i = bw.astype(np.int32)
         writes = []
         ends = np.cumsum(count)
         start = 0
         while start < len(live):
             stop = int(np.searchsorted(ends, (ends[start - 1] if start else 0) + DEPTH_CHUNK, "right"))
             stop = max(stop, start + 1)
-            t = np.repeat(live[start:stop], count[start:stop])
-            k = np.arange(len(t)) - np.repeat(np.cumsum(count[start:stop]) - count[start:stop], count[start:stop])
-            w = np.repeat(bw[start:stop], count[start:stop])
-            px, py = cx0[t] + k % w, cy0[t] + k // w
+            cnt_s = count[start:stop]
+            t = np.repeat(live[start:stop], cnt_s)
+            cnt32 = cnt_s.astype(np.int32)
+            k = np.arange(len(t), dtype=np.int32) - np.repeat(np.cumsum(cnt32) - cnt32, cnt32)
+            dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_s))
+            px = cx0_i[t] + dx_k
+            py = cy0_i[t] + dy_k
             xs, ys = px + 0.5, py + 0.5
-            qt, rt = q[t], r[t]
-            w0 = ((qt[:, 1] - xs) * (rt[:, 2] - ys) - (rt[:, 1] - ys) * (qt[:, 2] - xs)) / area[t]
-            w1 = ((qt[:, 2] - xs) * (rt[:, 0] - ys) - (rt[:, 2] - ys) * (qt[:, 0] - xs)) / area[t]
-            w2 = 1 - w0 - w1
-            d = w0 * v[t, 0, 2] + w1 * v[t, 1, 2] + w2 * v[t, 2, 2]
-            cell = (py * width + px).astype(np.int64)
-            ok = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6) & (d < depth[cell])
-            t, d, cell = t[ok], d[ok], cell[ok]
+            at = area[t]
+            w0 = ((q1[t] - xs) * (r2[t] - ys) - (r1[t] - ys) * (q2[t] - xs)) / at
+            w1 = ((q2[t] - xs) * (r0[t] - ys) - (r2[t] - ys) * (q0[t] - xs)) / at
+            w2 = 1.0 - w0 - w1
+            in_tri = np.flatnonzero((w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6))
             start = stop
-            if not len(t):
+            if not len(in_tri):
                 continue
+            ti = t[in_tri]
+            d = w0[in_tri] * v0z[ti] + w1[in_tri] * v1z[ti] + w2[in_tri] * v2z[ti]
+            cell = (py[in_tri].astype(np.int64) * width) + px[in_tri].astype(np.int64)
+            ok = d < depth[cell]
+            if not ok.any():
+                continue
+            t, d, cell = ti[ok], d[ok], cell[ok]
             # Which triangles wrote a cell when their turn came: nearer than the
             # cell's depth before this chunk and than every earlier fragment of it.
             order = np.lexsort((t, cell))
