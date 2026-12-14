@@ -1261,6 +1261,11 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
     norm = np.interp(t, np.cumsum([0, hold0, up, hold1, down, hold2]), [0, 0, 1, 1, 0, 0])
     bank_rpm = lo + (hi - lo) * norm
     grid = np.linspace(0, max(PITCH_END, float(hi)), 1201)
+    # Precompute bank_rpm's linear-interpolation indices and fractions on `grid` once
+    # instead of binary-searching `bank_rpm` (~286k samples) three times per loop.
+    g_lo = np.clip(np.searchsorted(grid, bank_rpm, side="right") - 1, 0, len(grid) - 2).astype(np.int32)
+    g_hi = g_lo + 1
+    g_t = (bank_rpm - grid[g_lo]) / (grid[g_hi] - grid[g_lo])
     out = np.zeros(n)
     for rows in slot_curves(bank, vsvh).values():
         for s, pitch, xf in rows:
@@ -1271,22 +1276,27 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
                 ys = curve_at_many(rt["points"], grid)
                 rtpc_grid += np.array([wb.db963_to_db(float(y)) for y in ys]) if rt["scaling"] == 2 else ys
             v_eff_grid = np.minimum(0.0, snd.info["volume"] + anc_vol + rtpc_grid)
-            xf_gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else None
-            nz = np.flatnonzero(xf_gain > 0) if xf_gain is not None else None
-            if nz is not None and not len(nz):
-                continue
+            if xf:
+                xf_g = curve_at_many(xf, grid) / 255
+                xf_gain = xf_g[g_lo] + (xf_g[g_hi] - xf_g[g_lo]) * g_t
+                nz = np.flatnonzero(xf_gain > 0)
+                if not len(nz):
+                    continue
+            else:
+                xf_gain, nz = None, None
             vol_grid = 10.0 ** (v_eff_grid / 20.0)
             step_grid = 2.0 ** (curve_at_many(pitch, grid) / 1200.0)
             src = media[s.media]
             n_src = len(src)
-            cum = np.cumsum(np.interp(bank_rpm, grid, step_grid))
+            cum = np.cumsum(step_grid[g_lo] + (step_grid[g_hi] - step_grid[g_lo]) * g_t)
             if nz is not None:
                 pos = np.fmod(cum[nz], n_src)
                 i0 = pos.astype(np.int64)
                 frac = pos - i0
                 i1 = i0 + 1
                 i1[i1 == n_src] = 0
-                vol_gain = np.interp(bank_rpm[nz], grid, vol_grid)
+                gl_nz, gh_nz = g_lo[nz], g_hi[nz]
+                vol_gain = vol_grid[gl_nz] + (vol_grid[gh_nz] - vol_grid[gl_nz]) * g_t[nz]
                 out[nz] += xf_gain[nz] * vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
             else:
                 pos = np.fmod(cum, n_src)
@@ -1294,7 +1304,7 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
                 frac = pos - i0
                 i1 = i0 + 1
                 i1[i1 == n_src] = 0
-                vol_gain = np.interp(bank_rpm, grid, vol_grid)
+                vol_gain = vol_grid[g_lo] + (vol_grid[g_hi] - vol_grid[g_lo]) * g_t
                 out += vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
     peak = float(np.abs(out).max())
     return out / peak * 0.9 if peak > 0.9 else out

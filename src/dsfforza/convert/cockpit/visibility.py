@@ -287,6 +287,29 @@ def _clip_near_many(face):
 RASTER_TILE = 8  # largest tile side of _raster, in pixels
 
 
+def _cull_tiles_4corner(p, tx, ty, side_w: int, side_h: int, x1, y1, px, py, qx, qy, rx, ry, area):
+    """Exact conservative 4-corner affine reject for tiles with side_w * side_h >= 16.
+    Since w0, w1, w2 are affine functions of (xc, yc), if all 4 corners of the clamped
+    tile box have w_i < -1e-9, no pixel centre inside the tile can have w_i >= 0."""
+    import numpy as np
+
+    cx0 = tx + 0.5
+    cx1 = np.minimum(tx + (side_w - 1), x1[p] - 1) + 0.5
+    cy0 = ty + 0.5
+    cy1 = np.minimum(ty + (side_h - 1), y1[p] - 1) + 0.5
+    xc = np.stack((cx0, cx1), axis=0)  # (2, T)
+    yc = np.stack((cy0, cy1), axis=0)  # (2, T)
+    qx_c, rx_c, px_c = (qx[p] - xc)[None], (rx[p] - xc)[None], (px[p] - xc)[None]
+    ry_c, qy_c, py_c = (ry[p] - yc)[:, None], (qy[p] - yc)[:, None], (py[p] - yc)[:, None]
+    a = area[p]
+    w0 = (qx_c * ry_c - qy_c * rx_c) / a
+    w1 = (rx_c * py_c - ry_c * px_c) / a
+    w2 = 1.0 - w0 - w1
+    eps = -1e-9
+    keep = (w0.max(axis=(0, 1)) >= eps) & (w1.max(axis=(0, 1)) >= eps) & (w2.max(axis=(0, 1)) >= eps)
+    return keep
+
+
 def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution, covered, frags_k, frags_w, frags_n):
     import numpy as np
 
@@ -397,6 +420,13 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 item_nx = np.repeat(nx[sel], count)
                 item_x = x0[item_part] + (local % item_nx) * side_w
                 item_y = y0[item_part] + (local // item_nx) * side_h
+                if side_w * side_h >= 16:
+                    keep_t = _cull_tiles_4corner(
+                        item_part, item_x, item_y, side_w, side_h, x1, y1, px, py, qx, qy, rx, ry, area
+                    )
+                    if not keep_t.any():
+                        continue
+                    item_part, item_x, item_y = item_part[keep_t], item_x[keep_t], item_y[keep_t]
             step = max(1, chunk // (side_w * side_h))
             cols, rows = np.arange(side_w, dtype=np.int32), np.arange(side_h, dtype=np.int32)
             shift_w = side_w.bit_length() - 1

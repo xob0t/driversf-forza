@@ -79,6 +79,36 @@ VOTE_RINGS = (1, 2, 3, 5, 7)  # DamagePlan._votes: rings (at most 7) up to which
 _PIN_NEIGHBORS = tuple(itertools.product((-1, 0, 1), repeat=3))
 
 
+class _LazyTriCells:
+    """Dict-like wrapper around a triangle cell grid built lazily on first lookup."""
+
+    __slots__ = ("_built", "_hi", "_ids", "_lo")
+
+    def __init__(self, tri_ids: np.ndarray, lo: np.ndarray, hi: np.ndarray):
+        self._ids = tri_ids
+        self._lo = lo
+        self._hi = hi
+        self._built: tuple | None = None
+
+    def materialize(self) -> tuple:
+        if self._built is None:
+            cells: dict = defaultdict(list)
+            for n, lo, hi in zip(self._ids.tolist(), self._lo.tolist(), self._hi.tolist(), strict=True):
+                for i in range(lo[0], hi[0] + 1):
+                    for j in range(lo[1], hi[1] + 1):
+                        for k in range(lo[2], hi[2] + 1):
+                            cells[(i, j, k)].append(n)
+            cells = dict(cells)
+            self._built = (cells, np.array(list(cells), dtype=np.int64).reshape(-1, 3), list(cells.values()))
+        return self._built
+
+    def get(self, key, default=()):
+        return self.materialize()[0].get(key, default)
+
+    def __bool__(self) -> bool:
+        return len(self._ids) > 0
+
+
 def _write_normal_deltas(buf: bytearray, stride: int, o5: int, base: int, idx, verts: list[int], pos: dict, dmg: dict):
     """Write s5 normal delta bytes from intact/crushed area-weighted face normals."""
     nv = len(verts)
@@ -399,6 +429,51 @@ class DamagePlan:
             found.append((kp + k0, near[tp], dmin[kp, tp], dmax))
         return ukeys, inv, found
 
+    @staticmethod
+    def _pick_vote_winners(sel, g, t, dlo, dhi, score, bad, limit, rmax: int, rank, pairs, reach, out):
+        """Find each point's stop ring and tally the three best votes within reach.
+        Returns indices of undecided points in `sel`."""
+        stop = np.full(len(sel), -1)
+        in_lim = np.flatnonzero(score <= limit[rmax])
+        if len(in_lim):
+            g_l, s_l, dlo_l, dhi_l = g[in_lim], score[in_lim], dlo[in_lim], dhi[in_lim]
+            for r in range(rmax + 1):
+                mult = np.clip(np.minimum(dhi_l, r) - dlo_l + 1, 0, None) * (s_l <= limit[r])
+                stop[(stop < 0) & (np.bincount(g_l, weights=mult, minlength=len(sel)) >= 3)] = r
+                if (stop >= 0).all():
+                    break
+        undec = sel[(stop < 0) & ~bad]
+        if not len(in_lim):
+            return undec
+        ring = stop[g_l]
+        mult = np.clip(np.minimum(dhi_l, ring) - dlo_l + 1, 0, None)
+        ok_l = np.flatnonzero((ring >= 0) & ~bad[g_l] & (mult > 0) & (s_l <= limit[ring]))
+        if not len(ok_l):
+            return undec
+        t_ok = t[in_lim[ok_l]]
+        s_ok = s_l[ok_l]
+        g_ok = g_l[ok_l]
+        m_ok = mult[ok_l]
+        order = np.lexsort((rank[t_ok], s_ok, g_ok))
+        gp, mp, sp, tp = g_ok[order], m_ok[order], s_ok[order], t_ok[order]
+        acc = np.cumsum(mp)
+        start = np.searchsorted(gp, gp)  # each point's first entry
+        take = np.minimum(mp, 3 - (acc - mp - (acc[start] - mp[start])))
+        keep = take > 0
+        if reach is not None:
+            keep &= sp <= reach
+        best: dict[int, list] = defaultdict(list)
+        for j, s, n, c in zip(
+            gp[keep].tolist(), sp[keep].tolist(), tp[keep].tolist(), take[keep].tolist(), strict=True
+        ):
+            best[j] += [(s, pairs[n])] * c
+        for j, picks in best.items():
+            votes = Counter()
+            for s, pair in picks:
+                votes[pair] += 1.0 / (s + 0.005)
+            out[int(sel[j])] = votes.most_common(1)[0][0]
+        return undec
+
     def _votes(self, index, f: HostField, points, normals, reach: float | None = None) -> list:
         """_vote for many points at once, with the same result for each.
 
@@ -471,37 +546,9 @@ class DamagePlan:
                 score = np.sqrt(d) + np.where(has[pt], PANEL_FACING * (1 - dot), 0.0)
                 bad = np.zeros(len(sel), dtype=bool)
                 bad[g[~np.isfinite(score)]] = True
-                # The ring loop's stop: at least 3 scores within r * cell, each counted
-                # once per ring up to r that the triangle touches.
-                stop = np.full(len(sel), -1)
-                for r in range(rmax + 1):
-                    mult = np.clip(np.minimum(dhi, r) - dlo + 1, 0, None) * (score <= limit[r])
-                    stop[(stop < 0) & (np.bincount(g, weights=mult, minlength=len(sel)) >= 3)] = r
-                (undecided if rmax < VOTE_RINGS[-1] else slow).append(sel[(stop < 0) & ~bad])
+                undec = self._pick_vote_winners(sel, g, t, dlo, dhi, score, bad, limit, rmax, rank, pairs, reach, out)
+                (undecided if rmax < VOTE_RINGS[-1] else slow).append(undec)
                 slow.append(sel[bad])
-                # The three best at the stop ring in (score, panel) order, each as often
-                # as _vote has it, within reach.
-                ring = stop[g]
-                mult = np.clip(np.minimum(dhi, ring) - dlo + 1, 0, None)
-                pick = np.flatnonzero((ring >= 0) & ~bad[g] & (mult > 0) & (score <= limit[ring]))
-                pick = pick[np.lexsort((rank[t[pick]], score[pick], g[pick]))]
-                gp, mp, sp, tp = g[pick], mult[pick], score[pick], t[pick]
-                acc = np.cumsum(mp)
-                start = np.searchsorted(gp, gp)  # each point's first entry
-                take = np.minimum(mp, 3 - (acc - mp - (acc[start] - mp[start])))
-                keep = take > 0
-                if reach is not None:
-                    keep &= sp <= reach
-                best: dict[int, list] = defaultdict(list)
-                for j, s, n, c in zip(
-                    gp[keep].tolist(), sp[keep].tolist(), tp[keep].tolist(), take[keep].tolist(), strict=True
-                ):
-                    best[j] += [(s, pairs[n])] * c
-                for j, picks in best.items():
-                    votes = Counter()
-                    for s, pair in picks:
-                        votes[pair] += 1.0 / (s + 0.005)
-                    out[int(sel[j])] = votes.most_common(1)[0][0]
             todo = np.concatenate(undecided) if undecided else todo[:0]
             if not len(todo):
                 break
@@ -516,7 +563,7 @@ class DamagePlan:
         to the first ring at which the third best is within reach of the ring."""
         if index is None:
             return None
-        cell, cells, keys, members = index[:4]
+        cell, cells, keys, members = self._ensure_tri_cells(index)
         q = self._forza_norm(p_dsf)
         key = tuple(int(math.floor(q[a] / cell)) for a in range(3))
         order = at = None
@@ -574,48 +621,80 @@ class DamagePlan:
         for n, value in zip(ns, score.tolist(), strict=True):
             out[n] = (value, f.tris[n][1])
 
+    @staticmethod
+    def _ensure_tri_cells(index) -> tuple:
+        """Build the cell hash grid for _vote lazily (only if the slow fallback runs)."""
+        cells, keys, members = index[1].materialize()
+        return index[0], cells, keys, members
+
+    @staticmethod
+    def _tri_meta(f: HostField) -> tuple:
+        """Precompute per-triangle cell bounds, pairs, and paint flags once per HostField."""
+        meta = f.__dict__.get("_tri_meta")
+        if meta is None or meta[0] != len(f.tris):
+            cell = 0.08
+            n = len(f.tris)
+            if n:
+                corners, _, _ = _tri_arrays(f)
+                ax, ay, az, bx, by, bz, cx, cy, cz = corners
+                lo = np.stack(
+                    (
+                        np.floor(np.minimum(np.minimum(ax, bx), cx) / cell),
+                        np.floor(np.minimum(np.minimum(ay, by), cy) / cell),
+                        np.floor(np.minimum(np.minimum(az, bz), cz) / cell),
+                    ),
+                    axis=1,
+                ).astype(np.int64)
+                hi = np.stack(
+                    (
+                        np.floor(np.maximum(np.maximum(ax, bx), cx) / cell),
+                        np.floor(np.maximum(np.maximum(ay, by), cy) / cell),
+                        np.floor(np.maximum(np.maximum(az, bz), cz) / cell),
+                    ),
+                    axis=1,
+                ).astype(np.int64)
+            else:
+                lo = np.empty((0, 3), dtype=np.int64)
+                hi = np.empty((0, 3), dtype=np.int64)
+            pairs_all = [t[1] for t in f.tris]
+            paint_all = np.fromiter((bool(t[3]) for t in f.tris), dtype=bool, count=n)
+            meta = f._tri_meta = (n, cell, lo, hi, pairs_all, paint_all)
+        return meta
+
     def _tri_index(self, f: HostField, allowed: set, paint: bool = False):
         """Host part-0 triangles of the allowed panels (paint: only the shared
-        paint ones), binned by every grid cell their (normalised) bounding box
-        touches."""
+        paint ones), with cell boxes for _votes and a lazy cell hash grid for _vote."""
         key = (id(f), frozenset(allowed), "tris", paint)
         if key not in self._grids:
-            cell = 0.08
-            cells = defaultdict(list)
-            ids, boxes = [], []
-            for n, (pts, pair, _, is_paint) in enumerate(f.tris):
-                if pair not in allowed or (paint and not is_paint):
-                    continue
-                lo = [int(math.floor(min(p[a] for p in pts) / cell)) for a in range(3)]
-                hi = [int(math.floor(max(p[a] for p in pts) / cell)) for a in range(3)]
-                ids.append(n)
-                boxes.append(lo + hi)
-                for i in range(lo[0], hi[0] + 1):
-                    for j in range(lo[1], hi[1] + 1):
-                        for k in range(lo[2], hi[2] + 1):
-                            cells[(i, j, k)].append(n)
-            # (cell, cells, the occupied cells' keys as an array, their triangle lists) for
-            # _vote; for _votes the triangles (f.tris indices), their cell boxes (lo, hi),
-            # the rank of their panel among the index's panels, and their panels.
-            cells = dict(cells)
-            boxes = np.array(boxes, dtype=np.int64).reshape(-1, 6)
-            pairs = [f.tris[n][1] for n in ids]
-            rank = {p: i for i, p in enumerate(sorted(set(pairs)))}
-            self._grids[key] = (
-                (
+            _, cell, lo_all, hi_all, pairs_all, paint_all = self._tri_meta(f)
+            if paint:
+                ids = [
+                    n
+                    for n, (p, is_p) in enumerate(zip(pairs_all, paint_all.tolist(), strict=True))
+                    if is_p and p in allowed
+                ]
+            else:
+                ids = [n for n, p in enumerate(pairs_all) if p in allowed]
+            if not ids:
+                self._grids[key] = None
+            else:
+                id_arr = np.array(ids, dtype=np.int64)
+                lo_sub = lo_all[id_arr]
+                hi_sub = hi_all[id_arr]
+                pairs = [pairs_all[n] for n in ids]
+                rank = {p: i for i, p in enumerate(sorted(set(pairs)))}
+                lazy_cells = _LazyTriCells(id_arr, lo_sub, hi_sub)
+                self._grids[key] = (
                     cell,
-                    cells,
-                    np.array(list(cells), dtype=np.int64).reshape(-1, 3),
-                    list(cells.values()),
-                    np.array(ids, dtype=np.int64),
-                    boxes[:, :3],
-                    boxes[:, 3:],
+                    lazy_cells,
+                    None,
+                    None,
+                    id_arr,
+                    lo_sub,
+                    hi_sub,
                     np.array([rank[p] for p in pairs], dtype=np.int64),
                     pairs,
                 )
-                if cells
-                else None
-            )
         return self._grids[key]
 
     def _side_panel(self, roles, centroid) -> tuple | None:
@@ -1360,22 +1439,33 @@ class DamagePlan:
         """_uv1 for many (p, pair, material, any_panel, normal, chart) at once into
         its cache (Uv1Field.lookup_many)."""
         cache = self.__dict__.setdefault("_uv1_cache", {})
-        todo = {}
+        fid = id(f)
+        todo_keys = []
+        todo_raw = []
+        seen = set()
         for p, pair, material, any_panel, normal, chart in items:
-            key = (id(f), pair, material, p, any_panel, normal, chart)
-            if key not in cache and key not in todo:
-                todo[key] = (
-                    self._forza_norm(p),
-                    pair,
-                    material,
-                    self._is_local(f, material),
-                    any_panel,
-                    normal,
-                    chart,
-                )
-        if todo:
-            for key, hit in zip(todo, f.uv1.lookup_many(list(todo.values())), strict=True):
-                cache[key] = hit
+            key = (fid, pair, material, p, any_panel, normal, chart)
+            if key not in cache and key not in seen:
+                seen.add(key)
+                todo_keys.append(key)
+                todo_raw.append((p, pair, material, any_panel, normal, chart))
+        if not todo_keys:
+            return
+        if "_forza_norm" not in self.__dict__ and hasattr(self, "forza_box"):
+            fc = np.asarray(self.forza_box.centre, dtype=np.float64)
+            fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
+            normed = ((np.array([r[0] for r in todo_raw], dtype=np.float64) - fc) / fhs).tolist()
+            vals = [
+                (tuple(qn), pair, material, self._is_local(f, material), any_panel, normal, chart)
+                for qn, (_, pair, material, any_panel, normal, chart) in zip(normed, todo_raw, strict=True)
+            ]
+        else:
+            vals = [
+                (self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart)
+                for p, pair, material, any_panel, normal, chart in todo_raw
+            ]
+        for key, hit in zip(todo_keys, f.uv1.lookup_many(vals), strict=True):
+            cache[key] = hit
 
     _UNPACK_3H = struct.Struct("<3h").unpack_from
     _PACK_4E = struct.Struct("<4e").pack_into

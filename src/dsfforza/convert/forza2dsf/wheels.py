@@ -654,6 +654,16 @@ def wheel_sky(points, normals, triangles) -> list[float]:
         return []
     nrm = np.asarray(normals, float).reshape(-1, 3)
     nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    pn = np.ascontiguousarray(np.hstack((pts, nrm)))
+    _, uniq_idx, inv_idx = np.unique(
+        pn.view(np.dtype((np.void, pn.dtype.itemsize * 6))).ravel(),
+        return_index=True,
+        return_inverse=True,
+    )
+    if len(uniq_idx) < len(pts):
+        pts, nrm = pts[uniq_idx], nrm[uniq_idx]
+    else:
+        inv_idx = None
     tri = np.asarray(triangles, float).reshape(-1, 3, 3)
     h = WHEEL_AO_VOXEL
     corners = np.concatenate([tri.reshape(-1, 3), pts])
@@ -744,6 +754,8 @@ def wheel_sky(points, normals, triangles) -> list[float]:
             go = ~stops
             idx, pos, step = idx[go], [c[go] for c in pos], [c[go] for c in step]
     vis = light.reshape(-1, WHEEL_AO_RAYS).mean(1)
+    if inv_idx is not None:
+        vis = vis[inv_idx]
     return [round(float(WHEEL_SKY_OPEN * v), 4) for v in vis]
 
 
@@ -995,11 +1007,21 @@ def _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid):
 def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, params) -> None:
     n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
     lo0, lo1, lo2, hi0, hi1, hi2 = box
-    pz = (w @ tc[:, :, 2].T).ravel()
-    py = (w @ tc[:, :, 1].T).ravel()
-    fi = np.floor((pz - oz) * inv_cell).astype(np.int32)
-    ui = np.floor((py - oy) * inv_cell).astype(np.int32)
-    ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid)
+    mt = len(tc)
+    pz_m = w @ tc[:, :, 2].T
+    pz_m -= oz
+    pz_m *= inv_cell
+    np.floor(pz_m, out=pz_m)
+    fi = pz_m.ravel().astype(np.int32)
+    ok = (fi >= 0) & (fi < n_grid)
+    if not ok.any():
+        return
+    py_m = w @ tc[:, :, 1].T
+    py_m -= oy
+    py_m *= inv_cell
+    np.floor(py_m, out=py_m)
+    ui = py_m.ravel().astype(np.int32)
+    ok &= (ui >= 0) & (ui < n_grid)
     if not ok.any():
         return
     ok_idx = np.flatnonzero(ok)
@@ -1009,8 +1031,12 @@ def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, param
         return
     hit_pos = ok_idx[hit]
     hit_flat = flat_idx[hit]
-    px = (w @ tc[:, :, 0].T).ravel()[hit_pos]
-    pzh, pyh = pz[hit_pos], py[hit_pos]
+    wi, ti = np.divmod(hit_pos, mt)
+    w0, w1, w2 = w[wi, 0], w[wi, 1], w[wi, 2]
+    t_hit = tc[ti]
+    px = w0 * t_hit[:, 0, 0] + w1 * t_hit[:, 1, 0] + w2 * t_hit[:, 2, 0]
+    pyh = w0 * t_hit[:, 0, 1] + w1 * t_hit[:, 1, 1] + w2 * t_hit[:, 2, 1]
+    pzh = w0 * t_hit[:, 0, 2] + w1 * t_hit[:, 1, 2] + w2 * t_hit[:, 2, 2]
     if not all_in:
         in_box = (px >= lo0) & (px <= hi0) & (pyh >= lo1) & (pyh <= hi1) & (pzh >= lo2) & (pzh <= hi2)
         if not in_box.any():

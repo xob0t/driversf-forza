@@ -296,27 +296,38 @@ def _encode_block(x: list[int], idx: int) -> tuple[bytes, int, float]:
     return body, idx, err
 
 
+_ENC_TABLES: list = []
+
+
 def _encode_blocks(x, start):
     """_encode_block for many (block, start index) lanes at once, sample by sample
     with the same integers: x (L, 64) int64 samples, start (L,) step indices ->
     (nibbles (L, 64) with the unused 64th 0, end step index (L,), error (L,))."""
     import numpy as np
 
+    if not _ENC_TABLES:
+        _ENC_TABLES.extend(
+            (
+                np.array(STEPS, dtype=np.float64),
+                np.array(_DIFF, dtype=np.int32).ravel(),
+                np.array(_NEXT, dtype=np.int32).ravel(),
+            )
+        )
+    steps, diff, step_next = _ENC_TABLES
     # STEPS has no 0, so _encode_block's `if step else 0` never applies. The
     # magnitude (abs(d) * 4) // step is taken from a float division: for these
     # integers (below 2**18 over 7..32767) the quotient never rounds up to the
     # next integer, so its truncation is the floor.
-    steps = np.array(STEPS, dtype=np.float64)
-    diff, step_next = np.array(_DIFF, dtype=np.int64).ravel(), np.array(_NEXT, dtype=np.int64).ravel()
-    xt = np.ascontiguousarray(x.T)  # (64, L): one sample of every lane per row
+    xt = np.ascontiguousarray(x.T, dtype=np.int32)  # (64, L): one sample of every lane per row
+    n_lanes = xt.shape[1]
     pred = xt[0].copy()
-    idx = np.array(start, dtype=np.int64)
-    err = np.zeros(len(pred))
-    nibs = np.zeros((BLOCK_SAMPLES, len(pred)), dtype=np.int64)
+    idx = np.asarray(start, dtype=np.int32).copy()
+    err = np.zeros(n_lanes, dtype=np.float64)
+    nibs = np.zeros((BLOCK_SAMPLES, n_lanes), dtype=np.int32)
     for i in range(1, BLOCK_SAMPLES):
         xi = xt[i]
         d = xi - pred
-        mag = (np.abs(d) * 4 / steps[idx]).astype(np.int64)
+        mag = (np.abs(d) * 4 / steps[idx]).astype(np.int32)
         np.minimum(mag, 7, out=mag)
         neg = d < 0
         cell = idx * 8 + mag
@@ -327,9 +338,9 @@ def _encode_blocks(x, start):
         nibs[i - 1] = mag
         nibs[i - 1][neg] |= 8
         idx = step_next[cell]
-        e = xi - pred
-        err += e * e  # int64 squares added as floats, as `err += (xi - pred) ** 2` does
-    return nibs.T, idx, err
+        e = (xi - pred).astype(np.float64)
+        err += e * e  # exact squares for |e| <= 65535 (e^2 <= 4.3e9 < 2^53)
+    return nibs.T, idx.astype(np.int64), err
 
 
 # The start step indices encode_ima tries after a block that ended at index i.

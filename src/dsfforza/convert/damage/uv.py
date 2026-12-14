@@ -95,36 +95,48 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     d6 = acx * cpx + acy * cpy + acz * cpz
     vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
     e, f = d4 - d3, d5 - d6
-    denom = va + vb + vc
-    v = np.divide(vb, denom, out=np.zeros_like(d1), where=denom != 0)
-    w = np.divide(vc, denom, out=np.zeros_like(d1), where=denom != 0)
-    # The branches from the last to the first, so the first that applies wins.
-    b0, b1, b2 = 1.0 - v - w, v, w
-    c = (va <= 0) & (e >= 0) & (f >= 0)
-    if c.any():
-        ec, fc = e[c], f[c]
+    # Disjoint Voronoi masks in exact branch priority order (vertex A -> B -> AB -> C -> AC -> BC -> interior).
+    # Evaluating interior division only on the ~10-15% interior pairs avoids 85%+ of divisions.
+    b0 = np.zeros_like(d1)
+    b1 = np.zeros_like(d1)
+    b2 = np.zeros_like(d1)
+    m1 = (d1 <= 0) & (d2 <= 0)
+    if m1.any():
+        b0[m1] = 1.0
+    rem = ~m1
+    m2 = rem & (d3 >= 0) & (d4 <= d3)
+    if m2.any():
+        b1[m2] = 1.0
+        rem &= ~m2
+    m3 = rem & (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    if m3.any():
+        d1c, d3c = d1[m3], d3[m3]
+        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
+        b0[m3], b1[m3] = 1.0 - t3, t3
+        rem &= ~m3
+    m4 = rem & (d6 >= 0) & (d5 <= d6)
+    if m4.any():
+        b2[m4] = 1.0
+        rem &= ~m4
+    m5 = rem & (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    if m5.any():
+        d2c, d6c = d2[m5], d6[m5]
+        t4 = np.divide(d2c, d2c - d6c, out=np.zeros_like(d2c), where=d2c != d6c)
+        b0[m5], b2[m5] = 1.0 - t4, t4
+        rem &= ~m5
+    m6 = rem & (va <= 0) & (e >= 0) & (f >= 0)
+    if m6.any():
+        ec, fc = e[m6], f[m6]
         ef = ec + fc
         t5 = np.divide(ec, ef, out=np.zeros_like(ec), where=ef != 0)
-        b0[c], b1[c], b2[c] = 0.0, 1.0 - t5, t5
-    c = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
-    if c.any():
-        d2c, d6c = d2[c], d6[c]
-        t4 = np.divide(d2c, d2c - d6c, out=np.zeros_like(d2c), where=d2c != d6c)
-        b0[c], b1[c], b2[c] = 1.0 - t4, 0.0, t4
-    c = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
-    if c.any():
-        d1c, d3c = d1[c], d3[c]
-        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
-        b0[c], b1[c], b2[c] = 1.0 - t3, t3, 0.0
-    c = (d6 >= 0) & (d5 <= d6)
-    if c.any():
-        b0[c], b1[c], b2[c] = 0.0, 0.0, 1.0
-    c = (d3 >= 0) & (d4 <= d3)
-    if c.any():
-        b0[c], b1[c], b2[c] = 0.0, 1.0, 0.0
-    c = (d1 <= 0) & (d2 <= 0)
-    if c.any():
-        b0[c], b1[c], b2[c] = 1.0, 0.0, 0.0
+        b1[m6], b2[m6] = 1.0 - t5, t5
+        rem &= ~m6
+    if rem.any():
+        vac, vbc, vcc = va[rem], vb[rem], vc[rem]
+        denom = vac + vbc + vcc
+        v = np.divide(vbc, denom, out=np.zeros_like(vac), where=denom != 0)
+        w = np.divide(vcc, denom, out=np.zeros_like(vac), where=denom != 0)
+        b0[rem], b1[rem], b2[rem] = 1.0 - v - w, v, w
     dx = px - (b0 * ax + b1 * bx + b2 * cx)
     dy = py - (b0 * ay + b1 * by + b2 * cy)
     dz = pz - (b0 * az + b1 * bz + b2 * cz)
@@ -348,6 +360,78 @@ class Uv1Field:
             + [("c", local), ("all",), ("tiled",)]
         )
 
+    def _lookup_group(self, grid: Grid, items, idx: list[int], corners, edges, tnormals, tuvs, out: list, slow: list):
+        tu0, tu1, tu2, tv0, tv1, tv2 = tuvs
+        pts_list = [items[i][0] for i in idx]
+        _, n_idx, lens = grid.nearest_arrays(pts_list, 16)
+        values_arr = grid.__dict__.get("_values_arr")
+        if values_arr is None:
+            values_arr = np.array(grid.values, dtype=np.int64)
+            grid._values_arr = values_arr
+        tri = values_arr[n_idx]
+        m_pts = len(idx)
+        q_pts = np.array(pts_list, dtype=np.float64).reshape(-1, 3)
+        normals = [items[i][5] for i in idx]
+        has_pts = np.array([bool(n) for n in normals])
+        nrm_pts = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
+        k0 = int(lens[0])
+        if (lens == k0).all():
+            tri2 = tri.reshape(m_pts, k0)
+            d, b0, b1, b2 = _closest(
+                (q_pts[:, 0:1], q_pts[:, 1:2], q_pts[:, 2:3]),
+                *(c[tri2] for c in corners),
+                edges=tuple(e[tri2] for e in edges),
+            )
+            dot = (
+                nrm_pts[:, 0:1] * tnormals[0][tri2]
+                + nrm_pts[:, 1:2] * tnormals[1][tri2]
+                + nrm_pts[:, 2:3] * tnormals[2][tri2]
+            )
+            score = np.sqrt(d) + np.where(has_pts[:, None], FACING_WEIGHT * (1 - dot), 0.0)
+            bad = ~np.isfinite(score).all(axis=1)
+            rows = np.arange(m_pts)
+            win_col = np.argmin(np.where(np.isfinite(score), score, np.inf), axis=1)
+            win_g = rows
+            win_tri = tri2[rows, win_col]
+            wb0, wb1, wb2 = b0[rows, win_col], b1[rows, win_col], b2[rows, win_col]
+        else:
+            g = np.repeat(np.arange(m_pts), lens)
+            q = q_pts[g]
+            has = has_pts[g]
+            nrm = nrm_pts[g]
+            d, b0, b1, b2 = _closest(
+                (q[:, 0], q[:, 1], q[:, 2]),
+                *(c[tri] for c in corners),
+                edges=tuple(e[tri] for e in edges),
+            )
+            dot = nrm[:, 0] * tnormals[0][tri] + nrm[:, 1] * tnormals[1][tri] + nrm[:, 2] * tnormals[2][tri]
+            score = np.sqrt(d) + np.where(has, FACING_WEIGHT * (1 - dot), 0.0)
+            first = np.cumsum(lens) - lens
+            bad = np.bincount(g, weights=(~np.isfinite(score)).astype(np.float64), minlength=m_pts) > 0
+            low = np.minimum.reduceat(np.where(np.isfinite(score), score, 0.0), first)
+            at = np.flatnonzero(score == low[g])
+            _, firsts = np.unique(g[at], return_index=True)
+            win_pos = at[firsts]
+            win_g = g[win_pos]
+            win_tri = tri[win_pos]
+            wb0, wb1, wb2 = b0[win_pos], b1[win_pos], b2[win_pos]
+        from dsfforza.formats.carbin import _neumaier3
+
+        wu = _neumaier3(wb0 * tu0[win_tri], wb1 * tu1[win_tri], wb2 * tu2[win_tri]).tolist()
+        wv = _neumaier3(wb0 * tv0[win_tri], wb1 * tv1[win_tri], wb2 * tv2[win_tri]).tolist()
+        charts = self.chart
+        if bad.any():
+            win_map = dict(zip(win_g.tolist(), zip(wu, wv, win_tri.tolist(), strict=True), strict=True))
+            for m, i in enumerate(idx):
+                if bad[m]:
+                    slow.append(i)
+                    continue
+                u_val, v_val, n = win_map[m]
+                out[i] = ((u_val, v_val), charts[n])
+        else:
+            for m, u_val, v_val, n in zip(win_g.tolist(), wu, wv, win_tri.tolist(), strict=True):
+                out[idx[m]] = ((u_val, v_val), charts[n])
+
     def lookup_many(self, items) -> list:
         """lookup for many (q, pair, material, local, any_panel, normal, chart) at
         once, with the same result for each. lookup's result comes from the first
@@ -380,54 +464,9 @@ class Uv1Field:
                 tuple(np.ascontiguousarray(uvs[:, k, a]) for a in range(2) for k in range(3)),
             )
         corners, edges, tnormals, tuvs = self._arrays
-        tu0, tu1, tu2, tv0, tv1, tv2 = tuvs
-        slow = []
+        slow: list[int] = []
         for key, idx in by_group.items():
-            grid = self.groups[key]
-            pts_list = [items[i][0] for i in idx]
-            _, n_idx, lens = grid.nearest_arrays(pts_list, 16)
-            values_arr = grid.__dict__.get("_values_arr")
-            if values_arr is None:
-                values_arr = np.array(grid.values, dtype=np.int64)
-                grid._values_arr = values_arr
-            tri = values_arr[n_idx]
-            g = np.repeat(np.arange(len(idx)), lens)
-            q = np.array(pts_list, dtype=np.float64).reshape(-1, 3)[g]
-            normals = [items[i][5] for i in idx]
-            has = np.array([bool(n) for n in normals])[g]
-            nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)[g]
-            d, b0, b1, b2 = _closest(
-                (q[:, 0], q[:, 1], q[:, 2]),
-                *(c[tri] for c in corners),
-                edges=tuple(e[tri] for e in edges),
-            )
-            dot = nrm[:, 0] * tnormals[0][tri] + nrm[:, 1] * tnormals[1][tri] + nrm[:, 2] * tnormals[2][tri]
-            score = np.sqrt(d) + np.where(has, FACING_WEIGHT * (1 - dot), 0.0)
-            first = np.cumsum(lens) - lens
-            bad = np.bincount(g, weights=(~np.isfinite(score)).astype(np.float64), minlength=len(idx)) > 0
-            low = np.minimum.reduceat(np.where(np.isfinite(score), score, 0.0), first)
-            at = np.flatnonzero(score == low[g])
-            _, firsts = np.unique(g[at], return_index=True)
-            win_pos = at[firsts]
-            win_g = g[win_pos]
-            win_tri = tri[win_pos]
-            from dsfforza.formats.carbin import _neumaier3
-
-            wb0, wb1, wb2 = b0[win_pos], b1[win_pos], b2[win_pos]
-            wu = _neumaier3(wb0 * tu0[win_tri], wb1 * tu1[win_tri], wb2 * tu2[win_tri]).tolist()
-            wv = _neumaier3(wb0 * tv0[win_tri], wb1 * tv1[win_tri], wb2 * tv2[win_tri]).tolist()
-            charts = self.chart
-            if bad.any():
-                win_map = dict(zip(win_g.tolist(), zip(wu, wv, win_tri.tolist(), strict=True), strict=True))
-                for m, i in enumerate(idx):
-                    if bad[m]:
-                        slow.append(i)
-                        continue
-                    u_val, v_val, n = win_map[m]
-                    out[i] = ((u_val, v_val), charts[n])
-            else:
-                for m, u_val, v_val, n in zip(win_g.tolist(), wu, wv, win_tri.tolist(), strict=True):
-                    out[idx[m]] = ((u_val, v_val), charts[n])
+            self._lookup_group(self.groups[key], items, idx, corners, edges, tnormals, tuvs, out, slow)
         for i in slow:
             out[i] = self.lookup(*items[i])
         return out

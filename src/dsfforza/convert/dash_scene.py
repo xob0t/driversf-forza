@@ -642,13 +642,15 @@ class Canvas:
                 cov *= inv_s
                 cov += av
             return
-        if empty:
+        if empty or float(a.min()) >= 1.0:
             if premul:
                 dst[:] = rgb
             else:
                 np.multiply(rgb, a[..., None], out=dst)
             if self.alpha is not None:
                 self.alpha[y0 : y0 + h, x0 : x0 + w] = a
+            return
+        if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
             return
         inv = np.float32(1.0) - a
         dst *= inv[..., None]
@@ -1085,11 +1087,17 @@ def _tex_sample_sep(tex, u_1d, v_1d):
     uy, inv = np.unique(np.concatenate((y0, y1)), return_inverse=True)
     sub = img[uy]
     gx = np.float32(1.0) - fx
-    row_h = sub[:, x0] * gx
-    row_h += sub[:, x1] * fx
+    row_h = sub[:, x0]
+    row_h *= gx
+    row_tmp = sub[:, x1]
+    row_tmp *= fx
+    row_h += row_tmp
     ny = len(y0)
-    out = row_h[inv[:ny]] * (np.float32(1.0) - fy)
-    out += row_h[inv[ny:]] * fy
+    out = row_h[inv[:ny]]
+    out *= np.float32(1.0) - fy
+    out_tmp = row_h[inv[ny:]]
+    out_tmp *= fy
+    out += out_tmp
     return out
 
 
@@ -1253,10 +1261,20 @@ def _dynamic_span_and_box(cv: Canvas, frames: list[list], keys: list[list]):
             break
         suffix += 1
     dx0, dx1, dy0, dy1 = cv.W, 0, cv.H, 0
+    same_len = all(len(k) == len(keys[0]) for k in keys[1:])
+    static_mid = set()
+    if same_len:
+        end0 = len(keys[0]) - suffix
+        for j in range(prefix, end0):
+            kj = keys[0][j]
+            if kj is not None and all(k[j] == kj for k in keys[1:]):
+                static_mid.add(j)
     for fr in frames:
         end = len(fr) - suffix
-        for d in fr[prefix:end]:
-            box = _drawable_bbox(cv, d)
+        for j in range(prefix, end):
+            if j in static_mid:
+                continue
+            box = _drawable_bbox(cv, fr[j])
             if box is None:
                 continue
             bx0, bx1, by0, by1 = box
