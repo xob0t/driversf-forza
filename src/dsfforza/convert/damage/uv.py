@@ -95,7 +95,7 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     d6 = acx * cpx + acy * cpy + acz * cpz
     vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
     e, f = d4 - d3, d5 - d6
-    # Disjoint Voronoi masks in exact branch priority order (vertex A -> B -> AB -> C -> AC -> BC -> interior).
+    # Disjoint Voronoi masks in exact branch priority order (vertex A -> B -> C -> AB -> AC -> BC -> interior).
     # Evaluating interior division only on the ~10-15% interior pairs avoids 85%+ of divisions.
     b0 = np.zeros_like(d1)
     b1 = np.zeros_like(d1)
@@ -108,15 +108,15 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     if m2.any():
         b1[m2] = 1.0
         rem &= ~m2
-    m3 = rem & (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    m3 = rem & (d6 >= 0) & (d5 <= d6)
     if m3.any():
-        d1c, d3c = d1[m3], d3[m3]
-        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
-        b0[m3], b1[m3] = 1.0 - t3, t3
+        b2[m3] = 1.0
         rem &= ~m3
-    m4 = rem & (d6 >= 0) & (d5 <= d6)
+    m4 = rem & (vc <= 0) & (d1 >= 0) & (d3 <= 0)
     if m4.any():
-        b2[m4] = 1.0
+        d1c, d3c = d1[m4], d3[m4]
+        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
+        b0[m4], b1[m4] = 1.0 - t3, t3
         rem &= ~m4
     m5 = rem & (vb <= 0) & (d2 >= 0) & (d6 <= 0)
     if m5.any():
@@ -220,9 +220,9 @@ class Uv1Field:
             keys[("chart", self.chart[n])].append(n)
         centroids = [
             (
-                (t0[0][0] + t0[1][0] + t0[2][0]) / 3,
-                (t0[0][1] + t0[1][1] + t0[2][1]) / 3,
-                (t0[0][2] + t0[1][2] + t0[2][2]) / 3,
+                sum((t0[0][0], t0[1][0], t0[2][0])) / 3,
+                sum((t0[0][1], t0[1][1], t0[2][1])) / 3,
+                sum((t0[0][2], t0[1][2], t0[2][2])) / 3,
             )
             for t in tris
             for t0 in (t[0],)
