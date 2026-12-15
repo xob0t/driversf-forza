@@ -351,8 +351,9 @@ class Dash:
         speed = mph * 1.609344 if kmh else mph
         self.text("TEXT_SPEED", f"{speed:.0f}")
         tmax = self.number("TACH_MAX") or tach_max_default
-        self.progress("METER_TACH", rpm / tmax)
-        self.progress("METER_TACH_MEMORY", rpm / tmax)
+        if tmax > 0:
+            self.progress("METER_TACH", rpm / tmax)
+            self.progress("METER_TACH_MEMORY", rpm / tmax)
         self.text("TEXT_TACH", f"{rpm:.0f}")
         smax = self.number("SPEED_MAX")
         if smax > 0:

@@ -160,7 +160,14 @@ def fit(
         g = header_gauge(family, poses, hdr_gauges.get(family))
         if g is not None:
             gauges[family] = g
-    offset, eye_source = eye_offset(name, gamedbs)
+    valid_dbs = [Path(db) for db in gamedbs if db and Path(db).exists()]
+    if not valid_dbs and folder is not None:
+        from dsfforza.convert import paint as paint_mod
+
+        found_db = paint_mod.find_gamedb(Path(folder))
+        if found_db is not None:
+            valid_dbs = [found_db]
+    offset, eye_source = eye_offset(name, valid_dbs)
     mirrors = {}
     for s in static.values():
         for tech, side in (("mirrorLeft", "left"), ("mirrorRight", "right")):
@@ -168,15 +175,12 @@ def fit(
             if pts:
                 mirrors[side] = _mean(pts)
     ticks = gauge_ticks(folder)
-    valid_dbs = [Path(db) for db in gamedbs if db and Path(db).exists()]
     limits = forza_dial_limits(name, valid_dbs)
     calibration = {}
     for f, g in gauges.items():
         if f not in GAUGE_IDS:
             continue
-        t = ticks.get(f)
-        if (t and len({round(v, 6) for _, v in t}) >= 2) or f in limits:
-            calibration[f] = calibrate_gauge(g, t, limits.get(f))
+        calibration[f] = calibrate_gauge(g, ticks.get(f), limits.get(f))
     faces = 0
     if lod0:  # the face maps into interior_LOD0; main-carbin cabins have no digital_gauge
         for n, s in static.items():

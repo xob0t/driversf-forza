@@ -156,9 +156,10 @@ zero ("no override"), falling back to the non-zero median `(0, 0.21, -0.46)`.
 
 `cockpit.fit()` measures the wheel (`fit_wheel_points`, picking lowest
 `rim_scatter` across full-point PCA, refitted rim plane, and driver-end 0.22 m
-slice for wheels carrying a column > 0.30 m deep, PR #69), needles (2D rotation
-about dial normal from min/mid/max poses, matching by triangle corners when
-welding differs), side mirror centres, eye, digital displays, and shell LOD.
+slice for wheels carrying a column > 0.30 m deep, PR #69), needles (from the
+cockpit carbin header's `Gauges` table via `header_gauge`, falling back to
+`fit_gauge` pose rotation only when absent or inconsistent with the meshes),
+side mirror centres, eye, digital displays, and shell LOD.
 
 `forza2dsf.convert(..., interior=)` (`ConvertOptions.cockpit`):
 
@@ -166,7 +167,7 @@ welding differs), side mirror centres, eye, digital displays, and shell LOD.
    the host's steering record.
 2. **Rebuilds interior entry** with cockpit sections minus `cagerace`, upgrade
    bonnets (`hoodb`.., `hoodCIrace`, `hoodPSrace` present on 112/572 cockpit
-   carbins) and headlights; static non-speed/tach needles (`PARKED_POSE`); outer
+   carbins) and headlights; static non-speed/tach needles (`PARK_MID`); outer
    shell from main carbin at LOD 5 (stepping finer while `shell_blocks_view` or
    `shell_lids_cockpit` fails); speed/tach needles in host needle part on
    `_Dials`; dash-scene plan in the same part on a copy of the Volt's digital
@@ -356,12 +357,17 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
    - `NumTicks == 0`: returns `(val - minVal) / (maxVal - minVal)`.
    - `NumTicks > 0`: piecewise-linear interpolation over
      `[(0.0, minVal), *ticks, (1.0, maxVal)]`, clamping endpoints to `[-1, 1]`
-     and each segment fraction to `[0, 1]`. For multi-tick tables (`>= 2`
-     ticks), Forza never reaches the trailing `(1.0, maxVal)` segment while
-     `val <= last_tick_val`; for single-tick tables (`fh1/BMW_M6_13` speed
-     `[(0.5, 45.6 m/s)]`, `fh1/CIT_DS3Racing_11` speed `[(0.5, 35.3 m/s)]`,
-     `fm4/DOD_ViperGTSACR_99` tach `[(0.0, 0.0)]`), the endpoints supply the
-     scale.
+     and each segment fraction to `[0, 1]`. For single-tick tables
+     (`fh1/BMW_M6_13` speed `[(0.5, 45.6 m/s)]`, `fh1/CIT_DS3Racing_11` speed
+     `[(0.5, 35.3 m/s)]`, `fm4/DOD_ViperGTSACR_99` tach `[(0.0, 0.0)]`), the
+     endpoints supply the scale. Multi-tick tables (`>= 2` ticks) fit strictly
+     over the authored ticks: on JDM 180 km/h speedometers (`fh1/MAZ_RX7_97`,
+     `fm4/NIS_FairladyZ_03`, `fm4/SUB_LegacyB4GT_05`, `fh1/HON_IntegraR_02`),
+     the last tick sits at `0.95..0.995` = `113 mph`, and appending `(1.0,
+     GetMaxSpeed())` into a single linear DSF fit would distort `0..180 km/h`
+     by 30–55° (trade-off: dials whose last tick stops short of the printed end,
+     e.g. `fm4/BMW_135iCoupe_09` at `0.875 = 140 mph`, clamp `p605` at that
+     last tick).
 2. **Inputs passed by `CCar::UpdatePresentation` (`FM4 0x82344cf0..0x82344e5c`,
    `FH1 0x824d5e90..0x824d5ff4`):** Populates the `0x30`-byte struct for only
    5 of the 15 gauge slots (`speed`, `tach`, `fuel`, `boost`, `power`);
@@ -400,13 +406,17 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
      8000+overmark (`8500`). Across `with_ticks` cars, median
      `TorqueCurveMaxRPM / dial_max` is 1.000 (FH1) and 1.045 (FM4). All 703
      non-stub cached cars resolve in the merged FM4/FH1 gamedbs (0 missing).
-   - **Fuel (`idx 2`):** `current_fuel / fuel_max`; starts at `1.0` (full tank,
-     `max` pose) and never drains in FH1 or DSF. All 97 `CarAttribs` fuel tick
-     tables are monotonically increasing (`0.0` = empty, `1.0` = full).
-   - **Boost (`idx 3`) & Power (`idx 14`):** `boost` is `(intake_psi - 14.7)`
-     over `[-14.7, max_boost - 14.7]`; `power` is instantaneous power (`0` at
-     rest = `min` pose).
-   - **Roster needle families (576 cockpits):** Only `tach` (547), `speed`
+   - **Fuel (`idx 2`), Boost (`idx 3`) & Power (`idx 14`):** `fuel` calls
+     `eval_ticks(ticks, current_fuel, 0.0, max_fuel)` (`0x82363da8` /
+     `0x822c6f60`), where some ticked cars use `0..20` and 3 cars
+     (`BMW_M5E39_03`, `DOD_ChargerDaytona_69`, `PON_FirebirdTransAm_69`) use
+     `0..300` while `GasTankSize` is `68..70`. `boost` uses `(intake_psi -
+     14.7)` over `[-14.7, max_boost - 14.7]`, so vacuum+boost dials place
+     atmospheric `0 psi` near `Param=0.5` (`fh1/BMW_2002Turbo_73`,
+     `fm4/BUI_RegalGNX_87`), not at `min`. Because DSF has no fuel/boost/power
+     simulation and these rest values remain undecoded across all ticked cars,
+     `PARK_MID` stays marked `TODO(fit, #504)`.
+   - **Roster needle families (718 cockpits):** Only `tach` (547), `speed`
      (543), `fuel` (491), `boost` (60), and `power` (4) exist as animated
      needle sections; `oil`/`water`/`temp`/`volt` needles are baked static into
      `interior` by Forza (matching 0 animated sections).
@@ -463,14 +473,14 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
   dial normal.
 - Min needle mesh is rotated by `a` about its pivot to sit on 0.
 - VO3D `p605` = last speed mark in mph (`p606 = 0`).
-- When `CarAttribs.xml` has `NumTicks == 0` (229 needles), `calibrate_gauge`
+- When `CarAttribs.xml` has `NumTicks == 0` (240 needles across 703 non-stub
+  disc+DLC cockpits; 229 in the earlier 570-car disc build), `calibrate_gauge`
   uses Forza's linear `0..GetMaxSpeed()` (mph) / `0..GetMaxRPM()` (rpm) from
   `gamedb.slt` (`forza_dial_limits`); single-tick tables use
   `[(0.0, 0.0), *ticks, (1.0, maxVal)]`.
 - Non-linear dials are linearly approximated (unweighted OLS over the full
   scale, for both analog tick tables and digital-dash needles).
-- Non-speed/tach needles stay static: `fuel` at `max` (Forza's full-tank `1.0`
-  with no fuel burn), `boost` and `power` at `min` (`PARKED_POSE`).
+- Non-speed/tach needles stay static (`PARK_MID`, `TODO(fit, #504)`).
 - Verification: `uv run dsff cockpit gauges <archive> --id N --png out.png --at 0,0 --at 60,4000`
   renders exact engine rotations; confirmed-runtime across test fleet.
 
@@ -1141,8 +1151,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `eye_point`: wheel centre + `(x, y, -z)` | | unknown | anchor undecoded | #503 |
 | `hierarchy.RIM_DROP_DEG` & `camera_eye` raise; `GAUGE_SIGHT_LOSS`, `CAMERA_RISE_STEP`, `GAUGE_SIGHT_CLEARANCE`, 0.6 inner sample | 7.9° (vanilla median), 5%, 5 mm, 6 mm | fitted | raises 535/570 cars (median 3.5 cm); needs both games' cockpit FOV/pitch | #503 |
 | `CameraOverrides.CockpitWheelPosition/RotationOffset` | unread | unknown | non-zero on 218 rows | #503 |
-| `geometry.FALLBACK_DIAL_MAX` | 0..160 mph, 0..8000 rpm | fitted | 129 tachs & 100 speedos have `NumTicks="0"` | #504 |
-| `calibrate_gauge` linear min..max; `PARK_MID`; needle colour `(200, 200, 200)`; dash-scene needle fit >=25%; `SPEED_MAX` 200 | | unknown / fitted | Forza needle code undecoded | #504 |
+| `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | fitted (TODO) | fuel tick units (0..20 vs 0..300) and vacuum+boost 0 psi rest pose undecoded across ticked cars; remaining #504 items derived | #504 |
 | `HUD_DOWN_DEG` 13.5, `HUD_LEFT_DEG` 7, `HUD_RIGHT_DEG` 23 | | runtime, approximate | read off 1280×720 shots with unlogged FOV | #505, #287 |
 | `POD_SIZES`, `WHEEL_DISPLAY_SCALES`, `WHEEL_DISPLAY_SMALL_SCALES`, `POD_BEZEL`, `POD_DEPTH`, `POD_RANGE`, `/ 0.8` in `far`, `POD_SIDE_DEG`, `POD_MAX_DEG`, `POD_BELOW_EYE`, `POD_COWL_SUPPORT`, `POD_WHEEL_CLEAR`, `POD_HAND_CLEAR` | | fitted / design | stand-in bounds; hand keep-out needs DSF arms mesh | #505, #287 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
@@ -1193,9 +1202,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 ## Risks and open questions
 
 1. **Gauges:** DSF needles are linear, so uneven Forza dials are approximated
-   (up to ~30° on Golf R / TT RS); Forza's `mid` pose isn't always halfway (e.g.
-   FH1 Raptor 118°/201°), suggesting possible piecewise sweep. Tach reads >=
-   idle (`p40`) even engine-off, as in vanilla.
+   (up to ~30° on Golf R / TT RS); Forza's own runtime rotates `_min` linearly
+   by `MaxRotation × param` (`FM4 0x8236ff70`, `FH1 0x8245a890`) rather than
+   interpolating `_mid`/`_max`. Tach reads >= idle (`p40`) even engine-off, as
+   in vanilla.
 2. **DXT1 interior atlas:** Vanilla uses DXT1 in 8 interiors, never on
    `_Interior`; dropping alpha could give full specular (`0.03`, power 24)
    across `_Interior` if `_Interior` masks specular by alpha like Chassis.

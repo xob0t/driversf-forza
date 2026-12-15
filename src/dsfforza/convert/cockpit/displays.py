@@ -592,7 +592,10 @@ def digital_displays(
     try:
         dash = dash_scene.Dash(own[0].with_suffix(""), media)
         redline = getattr(forza, "redline", 0.0) or dash.number("TACH_MAX")
-        if not redline:
+        needs_rpm = any(dash.bound(k) is not None for k in digital_dash.RPM_METERS) or "tach" in digital_dash._turning(
+            dash
+        )
+        if needs_rpm and not redline:
             return None, {"skipped": "no redline or TACH_MAX"}, {}
         plan = digital_dash.build_plan(dash, patches, redline)
     except Exception as error:  # noqa: BLE001 - a scene this decoder can't draw: logged (convert_interior), the display stays
