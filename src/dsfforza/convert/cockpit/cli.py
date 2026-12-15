@@ -40,7 +40,7 @@ def _print_fit(args) -> None:
         print(f"mirror {side}: {r3(p)}")
     anchor_label = f"anchor {r3(cf.eye_anchor)} ({cf.anchor_source})" if cf.eye_anchor else "wheel"
     print(f"eye {r3(cf.eye)} = {anchor_label} + offset {r3(cf.offset)} ({cf.offset_source}); Forza space, front -z")
-    if any(abs(c) > 1e-6 for c in cf.wheel_offset) or abs(cf.wheel_rotation) > 1e-6:
+    if any(c != 0.0 for c in cf.wheel_offset) or cf.wheel_rotation != 0.0:
         print(f"cockpit wheel override: pos {r3(cf.wheel_offset)} rot {cf.wheel_rotation:+.4f} rad")
 
 

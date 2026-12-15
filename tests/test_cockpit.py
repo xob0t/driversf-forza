@@ -1236,16 +1236,39 @@ def test_cockpit_overrides_all_seven_zero_fallback_and_wheel_offsets():
         fb_anchor, fb_src = cockpit.eye_anchor("MISSING", [db], None, w)
         assert fb_anchor == w.centre and "fallback" in fb_src
 
+        # Empty (0, 0, 0) PartId=9 (FH1 placeholder/traffic cars like BUS_TOUR_12) is rejected
+        # so the eye falls back to wheel.centre rather than landing at (0, 0.21, 0.51).
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            INSERT INTO Data_Car VALUES (4, 'BUS_TOUR_12'), (5, 'TINY_OV');
+            INSERT INTO CarPartPositions VALUES (4, 9, 0.0, 0.0, 0.0);
+            INSERT INTO CameraOverrides VALUES (5, 1e-7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            """
+        )
+        con.commit()
+        con.close()
+        bus_w = cockpit.Wheel((-0.639, 1.417, -6.342), (0.0, 0.3, 0.95), 0.22)
+        bus_anchor, bus_src = cockpit.eye_anchor("BUS_TOUR_12", [db], None, bus_w)
+        assert bus_anchor == bus_w.centre and "fallback" in bus_src
+        # Exact-zero comparison (matching fcmpu against 0.0 in FM4/FH1): sub-1e-6 non-zero stays literal.
+        ov_tiny = cockpit.cockpit_overrides("TINY_OV", [db])
+        assert ov_tiny.eye_offset == (1e-7, 0.0, 0.0)
 
-def test_read_header_hand_midpoint_and_stub_rejection():
-    for version, (o_r, o_l) in ((2, (0x1C8, 0x1D8)), (3, (0x1CC, 0x1DC))):
-        buf = bytearray(0x220)
+
+def test_read_header_hand_midpoint_and_wheel_position():
+    for version, (o_r, o_l), o_w in ((2, (0x1C8, 0x1D8), 0x228), (3, (0x1CC, 0x1DC), 0x22C)):
+        buf = bytearray(0x260)
         struct.pack_into(">4f", buf, o_r, 0.14, 0.62, -0.48, 0.0)
         struct.pack_into(">4f", buf, o_l, -0.14, 0.64, -0.46, 0.0)
+        struct.pack_into(">4f", buf, o_w, 0.000628, 0.578976, -0.460058, 0.0)
         mid = carbin.read_header_hand_midpoint(bytes(buf), version)
         assert mid is not None and math.dist(mid, (0.0, 0.63, -0.47)) < 1e-6
-        # Stub header (all zeros) is rejected because the hands are coincident.
-        assert carbin.read_header_hand_midpoint(bytes(0x220), version) is None
+        wpos = carbin.read_header_wheel_position(bytes(buf), version)
+        assert wpos is not None and math.dist(wpos, (0.000628, 0.578976, -0.460058)) < 1e-6
+        # Stub header (all zeros) is rejected by both readers.
+        assert carbin.read_header_hand_midpoint(bytes(0x260), version) is None
+        assert carbin.read_header_wheel_position(bytes(0x260), version) is None
 
 
 def test_transform_cockpit_wheel_position_and_rotation():
@@ -1253,6 +1276,13 @@ def test_transform_cockpit_wheel_position_and_rotation():
     wheel = _wheel_disc(pivot, (0.0, 0.28, 0.96), 0.15)
     # Identity leaves the section object untouched.
     assert cockpit.transform_cockpit_wheel(wheel, pivot, (0.0, 0.0, 0.0), 0.0) is wheel
+    # Non-finite overrides raise ValueError.
+    try:
+        cockpit.transform_cockpit_wheel(wheel, pivot, (float("nan"), 0.0, 0.0), 0.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for non-finite wheel offset")
     # Translation: Forza +Z forward negates Z in carbin space; +Y stays +Y.
     shifted = cockpit.transform_cockpit_wheel(wheel, pivot, (0.0, -0.05, 0.05), 0.0)
     w_shifted = cockpit.fit_wheel(shifted)

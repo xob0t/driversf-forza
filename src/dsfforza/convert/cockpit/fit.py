@@ -37,20 +37,24 @@ from dsfforza.formats import carbin
 
 def _cockpit_header_data(
     folder: Path | None, name: str, version: int
-) -> tuple[dict[str, carbin.HeaderGauge], tuple[float, float, float] | None]:
-    """Read the 15-entry Gauges table and CDriverControls hand midpoint from
-    <folder>/<name>_cockpit.carbin's header."""
+) -> tuple[dict[str, carbin.HeaderGauge], tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    """Read the 15-entry Gauges table, CDriverControls hand midpoint, and
+    SteeringWheelPositionLOD0 from <folder>/<name>_cockpit.carbin's header."""
     if folder is None:
-        return {}, None
+        return {}, None, None
     from dsfforza.convert import forza2dsf
 
     path = forza2dsf.find_file(folder, f"{name}_cockpit.carbin")
     if path is None:
-        return {}, None
-    # Read just the header prefix (all 15 gauge entries end by 0x490; hands at 0x1C8..0x1EC).
+        return {}, None, None
+    # Read just the header prefix (all 15 gauge entries end by 0x490; hands 0x1C8..0x1EC; wheel pos 0x228..0x23C).
     with path.open("rb") as fh:
         head = fh.read(0x500)
-    return carbin.read_header_gauges(head, version), carbin.read_header_hand_midpoint(head, version)
+    return (
+        carbin.read_header_gauges(head, version),
+        carbin.read_header_hand_midpoint(head, version),
+        carbin.read_header_wheel_position(head, version),
+    )
 
 
 def _resolve_gamedbs(gamedbs: list[Path], folder: Path | None) -> list[Path]:
@@ -170,12 +174,13 @@ def fit(
     # hands onto its rim (grip_params), the cockpit arms and the chase views' driver alike.
     raw_wheel = fit_wheel(static["steering_wheel"])
     version = next((s.version for s in static.values()), 3)
-    hdr_gauges, hdr_hand_mid = _cockpit_header_data(folder, name, version) if lod0 else ({}, None)
+    hdr_gauges, hdr_hand_mid, hdr_wheel_pos = _cockpit_header_data(folder, name, version) if lod0 else ({}, None, None)
     valid_dbs = _resolve_gamedbs(gamedbs, folder)
     ov = cockpit_overrides(name, valid_dbs)
     wheel = raw_wheel
     if wheel_source == "cockpit":
-        moved = transform_cockpit_wheel(static["steering_wheel"], raw_wheel.centre, ov.wheel_pos, ov.wheel_rot)
+        pivot = hdr_wheel_pos if hdr_wheel_pos is not None else raw_wheel.centre
+        moved = transform_cockpit_wheel(static["steering_wheel"], pivot, ov.wheel_pos, ov.wheel_rot)
         if moved is not static["steering_wheel"]:
             static["steering_wheel"] = moved
             wheel = fit_wheel(moved)

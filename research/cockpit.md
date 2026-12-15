@@ -166,15 +166,21 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
 
 **Eye point and cockpit wheel overrides (confirmed-static, #503).**
 - **Anchor (`CarPartPositions[PartId=9]`):** `CCamDriver::vt[27]` (`FM4
-  0x8267ce90`, `FH1 0x8284cdf8`) calls `CCar+0x24::vt[7](out, this, 9, zero)`
-  (`FM4 0x823acda8`, `FH1 0x824a3dd8`), reading `CarPartPositions[PartId=9]`
+  0x8267ce90` via `CCar+0x24::vt[7](9)`, `FH1 0x8284cdf8` via `CCar+0x28::vt[7](9)`)
+  reads `CarPartPositions[PartId=9]` (`FM4 0x823acda8`, `FH1 0x824a3dd8`),
   loaded by `FM4 0x823c3be0` (`SELECT * FROM CarPartPositions WHERE Ordinal=%d`).
-  `PartId=9` is present for **718/718** cached cars (556 FM4 + 162 FH1) and
-  equals `0.5 * (RightHandOuterPosition + LeftHandOuterPosition)` from the
-  carbin header's `CDriverControls` (`FM4 0x8286df00..0x8286e200` at
-  `0x1C8`/`0x1D8`, FH1 at `0x1CC`/`0x1DC`) to `< 1 mm` on 712/718 cars. It sits
-  a median **+5.77 cm higher** and **1.58 cm further forward** than `wheel.centre`
-  (and on FH1 `NIS_370Z_10` sits 5.4 cm left of the wheel centre, which its
+  `PartId=9` is present for **718/718** cached cars (**546 FM4 + 172 FH1**), with
+  13 FH1 traffic/placeholder cars (`BUS_TOUR_12`, `AUD_A4Avant_04`, etc.)
+  storing an empty `(0, 0, 0)` entry that the converter rejects in favour of
+  the wheel-centre fallback. On all 703 real cockpits it equals
+  `0.5 * (RightHandOuterPosition + LeftHandOuterPosition)` from the carbin
+  header's `CDriverControls` (`FM4 0x8286df00..0x8286e200` at `0x1C8`/`0x1D8`,
+  FH1 at `0x1CC`/`0x1DC`; `read_header_hand_midpoint` returns a usable midpoint
+  on **701/718** cached carbins, including 4 stubs, matching `PartId=9` to
+  `< 1 mm` on all non-stub matches). `PartId=9` sits a median **+5.77 cm higher**
+  and **2.16 cm further forward** than `wheel.centre` (total eye delta including
+  the default-offset Z change `-0.46 -> -0.51` is `-1.58 cm` in Z; on FH1
+  `NIS_370Z_10`, `PartId=9` sits 5.4 cm left of the wheel centre, which
   `CamCockpitOffsetX = +0.05` cancels out to put the eye dead centre over the
   wheel). `CCamCockpit::Update` (`FM4 0x82687e74..0x82687e7c`) adds the offset
   in Forza `+z` forward space; in carbin space (`-z` forward):
@@ -184,31 +190,39 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
   `Driver\DefaultOffsetFromSteeringWheel{X,Y,Z} = (0.0, 0.21, -0.51)`
   (registered under `"Camera\FileData\Driver"` at `FM4 0x8267cbc8..0x8267ce8c`,
   overriding the static initializer `(0, 0.25, -0.75)`). `CCamDriver::vt[28]`
-  (`FM4 0x8267cf18`, `FH1 0x8284ce80`) checks all **seven** cockpit
+  (`FM4 0x8267cf18`, `FH1 0x8284ce80`) compares all **seven** cockpit
   `CameraOverrides` columns (`CamCockpitOffset{X,Y,Z}` at `+0x34..+0x3c`,
   `CockpitWheelPositionOffset{X,Y,Z}` at `+0x4c..+0x54`, and
-  `CockpitWheelRotationOffset` at `+0x58`): only when all seven are `0.0` (or
-  the row is absent; 207/703 real cockpits) does it substitute
-  `(0.0, 0.21, -0.51)` and zero wheel offsets. Otherwise it uses the row's
-  literal `CamCockpitOffset` and wheel offsets.
+  `CockpitWheelRotationOffset` at `+0x58`) against exact `0.0`: only when all
+  seven are `0.0` (or the row is absent; 207/703 real cockpits) does it
+  substitute `(0.0, 0.21, -0.51)` and zero wheel offsets. Otherwise it uses the
+  row's literal `CamCockpitOffset` and wheel offsets.
 - **Pitch & FOV:** `CCamCockpit::vt[29]` (`FM4 0x82680710`, `FH1 0x82851518`)
   computes the forward look direction strictly horizontally (`0.0°` pitch).
   `Driver\FOV = 62` feeds `CPresentationCamera::SetFOV` (`FM4 0x828c9df8`) ->
-  `BuildProjectionMatrix` (`FM4 0x822a39f0`: `P11 = cot(fov/2)`, `P00 = P11 / aspect`).
+  `BuildProjectionMatrix` (`FM4 0x822a39f0`: `P11 = cot(fov/2)`, `P00 = P11 / aspect`,
+  i.e. `62°` vertical FOV vs DSF's `70°` horizontal = `42.99°` vertical at 16:9).
+  At the 703-car median rim drop (`9.78°`), the steering rim projects to
+  **64.3%** of screen height in Forza versus **71.9%** in DSF (leaving more
+  windscreen above the rim in DSF's narrower vertical FOV).
 - **Cockpit steering wheel overrides (`CockpitWheelPosition/RotationOffset`):**
-  `CCar` (`FM4 0x823449d8..0x82344a1c`, `FH1 0x824c3058`) passes
-  `CockpitWheelPositionOffset` and `CockpitWheelRotationOffset` (non-zero on
-  133/703 real cockpits; `MCL_F1_93` is the sole car with rotation `+0.1 rad`)
-  to `ICarPresentation::SetSteeringWheelAngle` (`FM4 0x823143f8`). The cockpit
-  wheel matrix (`this+0x1230`) rotates by `XMMatrixRotationX(rot_rad)`
-  (`FM4 0x82363db0`, Row 1 `(0, cos, +sin, 0)`, Row 2 `(0, -sin, cos, 0)` — in
-  carbin `-z` forward space, right-handed `-rot_rad` about `+x`, tilting the
-  wheel top forward for `+rot_rad`) and translates by `(+dx, +dy, -dz)`. The
-  camera itself is not moved. Prediction check: applying these wheel offsets
-  with the `PartId=9` eye raises gauge sight from `0.423 -> 0.827` (`AUD_RS6_03`),
-  `0.750 -> 1.000` (`AUD_S4_04`), `0.500 -> 1.000` (`LAM_DiabloGTR_99`), and
-  `0.692 -> 1.000` (`HON_NSXR_05`), and fixes the negative rim drop on
-  `NIS_3_GTR_08` (`PosY = -0.05`).
+  `CCar` (`FM4 0x823449d8..0x82344a1c`, `FH1 0x824d5b84..0x824d5bc4`; FH1 override
+  reader at `0x824c3058`) passes `CockpitWheelPositionOffset` and
+  `CockpitWheelRotationOffset` (non-zero on 133/703 real cockpits; `MCL_F1_93`
+  is the sole car with rotation `+0.1 rad`) to
+  `ICarPresentation::SetSteeringWheelAngle` (`FM4 0x823143f8`). The cockpit
+  wheel matrix (`this+0x1230`, `FM4 0x82314794..0x823147ac`) translates by
+  `-SteeringWheelPositionLOD0` (serialized at `FM4 0x8286e0f8`, carbin header
+  `0x228` in FM4 v2 / `0x22C` in FH1 v3; `MCL_F1_93` `(0.000628, 0.578976, -0.460058)`),
+  applies steering rotation and `XMMatrixRotationX(rot_rad)` (`FM4 0x82363db0`,
+  Row 1 `(0, cos, +sin, 0)`, Row 2 `(0, -sin, cos, 0)` — in carbin `-z` forward
+  space, right-handed `-rot_rad` about `+x`, tilting the wheel top forward for
+  `+rot_rad`), and translates back by `+(SteeringWheelPositionLOD0 + CockpitWheelPositionOffset)`
+  (`(+dx, +dy, -dz)` in carbin space). The camera itself is not moved. Prediction
+  check: applying these wheel offsets with the `PartId=9` eye raises gauge sight
+  from `0.423 -> 0.827` (`AUD_RS6_03`), `0.750 -> 1.000` (`AUD_S4_04`),
+  `0.500 -> 1.000` (`LAM_DiabloGTR_99`), and `0.692 -> 1.000` (`HON_NSXR_05`),
+  and fixes the negative rim drop on `NIS_3_GTR_08` (`PosY = -0.05`).
 - **Why `RIM_DROP_DEG = 7.9°` was removed:** Using the wrong `wheel.centre`
   anchor placed the raw Forza eye 5.77 cm too low (703-car rim drop median
   `+3.69°`, min `-11.01°`, 667/703 below `7.9°`). With `PartId=9`,

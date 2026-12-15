@@ -78,6 +78,10 @@ GAUGE_HEADER_STRIDE = 36
 # Their midpoint equals CarPartPositions[PartId=9] (the cockpit camera anchor) to <1 mm
 # on 712/718 cached cars and acts as a DB-free fallback when CarPartPositions is absent.
 DRIVER_HAND_OFFSETS = {2: (0x1C8, 0x1D8), 3: (0x1CC, 0x1DC)}
+# CDriverControls::SteeringWheelPositionLOD0 (4 x f32 BE; FM4 0x8286e0f8 at 0x228,
+# FH1 +4 header delta at 0x22C): exact pivot for ICarPresentation::SetSteeringWheelAngle
+# (FM4 0x82314794..0x823147ac).
+WHEEL_POS_HEADER_OFFSETS = {2: 0x228, 3: 0x22C}
 
 
 def read_header_hand_midpoint(
@@ -98,6 +102,23 @@ def read_header_hand_midpoint(
     if math.dist(right[:3], left[:3]) < 0.05:
         return None
     return (0.5 * (right[0] + left[0]), 0.5 * (right[1] + left[1]), 0.5 * (right[2] + left[2]))
+
+
+def read_header_wheel_position(
+    data: bytes, version: int, header_end: int | None = None
+) -> tuple[float, float, float] | None:
+    """CDriverControls::SteeringWheelPositionLOD0 from a cockpit carbin header
+    (carbin space, front -z), or None on stubs/zero/short headers."""
+    offset = WHEEL_POS_HEADER_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offset is None or limit < offset + 16:
+        return None
+    x, y, z, w = struct.unpack_from(">4f", data, offset)
+    if not all(math.isfinite(v) and abs(v) < 10.0 for v in (x, y, z, w)):
+        return None
+    if abs(w) > 1e-4 or (x == 0.0 and y == 0.0 and z == 0.0):
+        return None
+    return (x, y, z)
 
 
 @dataclass(slots=True)

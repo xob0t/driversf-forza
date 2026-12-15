@@ -929,8 +929,10 @@ def cockpit_overrides(name: str, gamedbs: list[Path]) -> CockpitOverrides:
         finally:
             con.close()
         if row is not None:
-            vals = tuple(float(x or 0.0) for x in row)
-            if any(abs(x) > 1e-6 for x in vals):
+            vals = tuple(float(x) if x is not None else 0.0 for x in row)
+            if not all(math.isfinite(x) for x in vals):
+                continue
+            if any(x != 0.0 for x in vals):
                 return CockpitOverrides(vals[:3], vals[3:6], vals[6], f"{Path(db).name} CameraOverrides")
             return CockpitOverrides(
                 DEFAULT_EYE_OFFSET,
@@ -973,7 +975,11 @@ def eye_anchor(
         finally:
             con.close()
         if row is not None and all(v is not None and math.isfinite(float(v)) for v in row):
-            return (float(row[0]), float(row[1]), -float(row[2])), f"{Path(db).name} CarPartPositions[9]"
+            x, y, z = float(row[0]), float(row[1]), float(row[2])
+            # FH1 placeholder/traffic cars (13 rows, e.g. BUS_TOUR_12, AUD_A4Avant_04)
+            # carry an empty (0, 0, 0) PartId=9 entry; fall back to header/wheel.centre.
+            if x != 0.0 or y != 0.0 or z != 0.0:
+                return (x, y, -z), f"{Path(db).name} CarPartPositions[9]"
     if header_midpoint is not None:
         return header_midpoint, "cockpit header CDriverControls midpoint"
     if wheel is not None:
@@ -1001,8 +1007,10 @@ def transform_cockpit_wheel(
     import copy
     import dataclasses
 
-    has_pos = any(abs(x) > 1e-6 for x in pos_offset)
-    has_rot = abs(rot_rad) > 1e-6
+    if not (all(math.isfinite(x) for x in pos_offset) and math.isfinite(rot_rad)):
+        raise ValueError(f"non-finite cockpit wheel override: pos={pos_offset!r}, rot={rot_rad!r}")
+    has_pos = any(x != 0.0 for x in pos_offset)
+    has_rot = rot_rad != 0.0
     if not has_pos and not has_rot:
         return section
     deg = -math.degrees(rot_rad)

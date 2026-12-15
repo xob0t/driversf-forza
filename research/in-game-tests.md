@@ -345,8 +345,9 @@ Key engine/format behaviours proved by early in-game converter runs (Oct 2026):
   `u 0.14..0.98, v 0.004..0.12` to avoid cracks/streaks on undamaged glass.
 - **Gauges & head camera:** calibrated needle tables + VO3D `p605` track forced speeds
   (`-HoldMph '30,60,90'`) clockwise within ~1 minor tick; `damage.interior_uv1` previously
-  overwrote needle gauge IDs (fixed). `cockpit.camera_eye` aligns the steering rim top near
-  the vanilla 7.9° below eye level.
+  overwrote needle gauge IDs (fixed). `cockpit.camera_params` places the head camera at
+  Forza's `CarPartPositions[PartId=9] + CamCockpitOffset` with a level `p433..435` look-at
+  target (`cockpit.md`).
 - **HUD names & badges:** HUD reads numeric `Manufacturer`/`Model` glyph codes (not string
   names); `gui_assets` + `dsfcars.asi [hud]` supply 16-bit badges/plates and `global.fchunk`
   string IDs (`gui-assets.md`).
