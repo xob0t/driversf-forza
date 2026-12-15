@@ -904,6 +904,23 @@ static void* __fastcall test_find_spare(void* reg, void*, const char*, int, int)
     return ((void**)reg)[1];
 }
 
+// Exercise the actual patched calls with only the screen register valid.
+// FUN_00ADA7F0 returns null for this synthetic sprite (no image at +0x2C).
+static __declspec(naked) void __cdecl test_picture_call(void* target, void* res, void* fill, void* challenge, void* car)
+{
+    __asm {
+        mov eax, esp
+        pushad
+        mov ecx, [eax + 8]
+        mov esi, [eax + 12]
+        mov ebx, [eax + 16]
+        mov ebp, [eax + 20]
+        call dword ptr [eax + 4]
+        popad
+        ret
+    }
+}
+
 int mod_hud_cards_selftest()
 {
     void* vt[6] = {};
@@ -929,12 +946,12 @@ int mod_hud_cards_selftest()
         memset(g_spare_uv, 1, kUvBytes);
         memset(g_emblem_uv, 2, kUvBytes);
         memcpy(res + 0x30, g_emblem_uv, kUvBytes);
-        // A short list won't refill this last card. Its page has gone.
-        g_cards[kCards - 1] = {{{gone, gone}}, 1};
+        // A short list won't refill card 19. Its page has gone.
+        g_cards[18] = {{{gone, gone}}, 1};
     };
     auto cleared = [&]() {
         return g_card_emblem && !g_card_menu && !g_spare && !g_spare_res && g_spare_fill == -1 &&
-               !g_cards[kCards - 1].discs;
+               !g_cards[18].discs;
     };
     for (int first = 0; first < 3; first++) {
         for (int reuse = 0; reuse < 2; reuse++) {
@@ -959,13 +976,18 @@ int mod_hud_cards_selftest()
     controller[2] = other;
     slot_check(res, (uint8_t*)screen, true);
     fails += !cleared();
-    // In the same world a different picture leaves the binding alone. The
-    // challenge browser returns the spare even if a disc is no longer readable.
-    dress();
-    slot_check(other, (uint8_t*)screen, false);
-    fails += g_spare != entry;
-    slot_check(other, (uint8_t*)screen, true);
-    fails += !cleared() || memcmp(res + 0x30, g_spare_uv, kUvBytes) != 0;
+    // Same world. Car pictures 1..19 leave the binding alone. Challenges
+    // take it back on any picture, the car list only on the spare itself.
+    for (uint32_t va : kSlotSites) {
+        dress();
+        slot_check(other, (uint8_t*)screen, false);
+        fails += g_spare != entry;
+        void* target = (void*)(va + 5 + *(int32_t*)(va + 1));
+        test_picture_call(target, va == 0x0070D72A || va == 0x0070D3BF ? other : res,
+                          va == 0x0070D72A || va == 0x00711537 ? screen : nullptr,
+                          va == 0x0070D3BF ? screen : nullptr, va == 0x00711354 ? screen : nullptr);
+        fails += !cleared() || memcmp(res + 0x30, g_spare_uv, kUvBytes) != 0;
+    }
     forget_cards();
     g_fill = fill;
     g_emblem_logs = logs;

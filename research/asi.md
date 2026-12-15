@@ -403,8 +403,8 @@ asi+0x6A40 (`vm1-20261107-203958`; only with `menu_debug=1`, 0 by
 default). The maker lists (above) are the world's too.
 
 A gone world's memory may be decommitted, so the plugin checks it with
-`VirtualQuery` (`readable()`) before reading, not with `__try`: DriverNGHook
-adds a vectored exception handler (`AddVectoredExceptionHandler(0, ...)`,
+`VirtualQuery` (`patch_readable()`) before reading. Older DriverNGHook builds
+add a vectored exception handler (`AddVectoredExceptionHandler(0, ...)`,
 DriverNGToolkit `CrashHandlerReporter.cpp`, `ExceptionFilterWin32`) that shows
 its fatal-error dialog for any exception code of 0x80000000 or more on the
 first chance, before any `__try` of the plugin or the game sees it
@@ -412,8 +412,9 @@ first chance, before any `__try` of the plugin or the game sees it
 freed variable at 29DD2B2C stopped the game at the dialog). The dialog is
 modal and the handler then returns `EXCEPTION_EXECUTE_HANDLER`, which a
 vectored handler's caller takes as "continue the search", so a `__try` would
-run only after the player clicks OK: in a game with DriverNGHook, an access
-violation the code expects still stops the game.
+run only after the player clicks OK. The bundled DriverNGHook 0.7.2-fix2
+uses `SetUnhandledExceptionFilter` (#580). A stale write into memory the
+next world has reused can still succeed without any exception.
 
 In game: below, "In game", "Maker groups past 20 cars".
 
@@ -692,6 +693,40 @@ Fonts.fchunk); other cars get the vanilla resource back. Four
 to SF, the car list's (0x00711537, 0x00711354) give the spare its own UVs
 back if a picture needs it. Applied only with the ctor hook. In game: run
 `host-20261023-100401`.
+
+**Card lifetime across Story loads (#605).** As in "Each world has its own
+menu", quitting to the main menu retires the pages and registry. A car fill
+only visits the displayed cards. It can leave the previous world's higher
+cards in the cache, and a challenge fill can run before any car fill.
+
+Confirmed-static in Driver.exe 1.04. Both browsers get the MmDk menu from
+`[[screen+4]+8]` (FUN_006CC930 at 0x71196E and 0x70DA7B). They look up
+the twenty pictures through `menu+0x280`, registry vfunc +0x14, entry
++0x1C (0x711A63..83 and 0x70DAF7..DB17). At the four picture calls
+`ecx` is the resource. The fills keep the screen in `esi` (0x70D417 and
+0x7113A7), the challenge update in `ebx` (0x70D324, restored at 0x70D3E0
+after the UID comparison), the car update in `ebp` (0x7112A5). Each stub
+passes that screen in `edx` and forwards the resource to FUN_00ADA7F0.
+
+Confirmed-runtime, `vm1-20261215-152632` (before). Vanilla archive, the
+build's Fonts.fchunk and a test Lua setting `GarageEmblem = 1` on the two
+ABARTHs (183, 184), `emblem_debug=1`. Open Vehicles and the row, back out,
+quit to the main menu and repeat. At 15:32:06 fill 6 logged "another spare
+takes Header_Sprite_20 back (UVs restored)" before setting the new world's
+discs. That log follows the 32-byte write to world one's resource
+`293DD4C8`. No crash. In world one the same resource's texture UID changed
+from the logo to `8000D6A209DB76F0` by fill 3. Its UVs still held the SF
+rectangle (242..345, 2..75 on 512 × 256), distinct from the fresh
+picture's full 0..1 rectangle in fill 1.
+
+Only swapped discs are saved. Before using them or restoring the spare,
+the hook checks the current menu, looks up Header_Sprite_20 again and
+checks both the entry and the resource. Even if all addresses repeat,
+the picture must still hold the exact 32 bytes of SF UVs the hook wrote.
+Any mismatch drops the whole set without restoring anything. Within a
+visit, only readable sprites still pointing to the spare get their saved
+resource back. The offline test exercises both browser orders, a car
+picture before itemState, inaccessible pages and reuse of every address.
 
 With the card window (Maker groups past 20 cars) the hook still gets the
 right car per card. At 0x007118A5, `ebp` is the card index and `[esp+0x18]`
