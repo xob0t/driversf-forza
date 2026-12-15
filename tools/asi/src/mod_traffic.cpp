@@ -55,6 +55,8 @@ using Set = void(__thiscall*)(void*, uint32_t, uint32_t);
 using Ctor = void*(__thiscall*)(void*);
 using Clear = void(__thiscall*)(void*);
 using Capture = void(__thiscall*)(void*, uint32_t*);
+using EraseNode = void*(__thiscall*)(void*, void*, void*);
+using RequestTraffic = void(__thiscall*)(void*, const uint32_t*, int);
 Ctor g_ctor;
 Clear g_clear, g_restore;
 Set g_set;
@@ -67,7 +69,7 @@ uint8_t* spooler() { uint8_t* e = engine(); return e ? *(uint8_t**)(e + 0x214) :
 // 005A7860 and 005A78D0 return at once). +D9C is the active operation's model ID and +DA4 its
 // reference count, both copied from the queue head by 005A7A50 (005A7A69, 005A7A7E).
 constexpr uint32_t kSpoolState = 0xDAC, kActiveId = 0xD9C;
-constexpr uint32_t kStateUnloading = 3, kStateReset = 5;
+constexpr uint32_t kStateLoading = 2, kStateUnloading = 3, kStateReset = 5;
 
 uint32_t fnv(const void* data, size_t size, uint32_t hash = 2166136261u)
 {
@@ -149,9 +151,10 @@ const Pair* sample(const Pair* choices, uint32_t size, float total, uint32_t see
     return nullptr;
 }
 
-bool ready_models(uint8_t* s, uint8_t* ready)
+bool ready_models(uint8_t* s, uint8_t* ready, uint32_t& retained)
 {
     memset(ready, 0, kModels);
+    retained = 0;
     // Same positive tests/fields as 005A6EA0; traverse each list once rather
     // than scanning it for each of the 721 candidates.
     uint8_t* head = s + 0x330;
@@ -165,9 +168,36 @@ bool ready_models(uint8_t* s, uint8_t* ready)
     head = s + 0x998; p = *(uint8_t**)(head + 4); count = 0;
     for (; p != head && count < kNodes; p = *(uint8_t**)(p + 4), ++count) {
         uint32_t id = *(uint32_t*)(p + 8);
-        if (id < kModels && *(int*)(p + 16) > 0) ready[id] = 1;
+        if (*(int*)(p + 16) > 0) {
+            ++retained;  // 005A69E8 counts every positive node, including IDs outside our pool
+            if (id < kModels) ready[id] = 1;
+        }
     }
     return p == head;
+}
+
+// Both capture (0074B876) and restore (0074BA8C) call 005A69B0 with a
+// 50-node scratch list. It appends positive nontraffic residents, queued
+// loads and the active load *before* capture_refs removes our lease.
+// Admission at 005A7096 instead subtracts queued unloads and checks slots.
+bool lease_room(uint8_t* s, uint32_t retained)
+{
+    constexpr uint32_t replayNodes = (0x264 - 0xC) / 12;  // 005A69B5..005A69CC
+    uint32_t operations = *(uint32_t*)(s + 0x9A8);
+    if (operations >= kNodes) return false;
+    retained += *(uint32_t*)(s + kSpoolState) == kStateLoading;
+    if (retained + operations < replayNodes) return true;
+    // Only op 0 enters the snapshot (005A6A50). Unloads still use queue space.
+    uint8_t* head = s + 0xD94;
+    uint8_t* p = *(uint8_t**)(head + 4);
+    for (uint32_t i = 0; i < operations; ++i) {
+        // 005A6D20 embeds 50 twenty-byte operations before the sentinel.
+        uintptr_t offset = (uintptr_t)p - (uintptr_t)(s + 0x9AC);
+        if (offset >= kNodes * 20 || offset % 20) return false;
+        if (*(uint32_t*)(p + 0xC) == 0) ++retained;
+        p = *(uint8_t**)(p + 4);
+    }
+    return p == head && retained < replayNodes;
 }
 
 // 005A6EA0's tests (above) say a model is listed: requested and owned. Vehicle
@@ -322,7 +352,8 @@ int __fastcall decide(const Range* range, void*, uint32_t seed)
     if (!row || !s || *(uint32_t*)(s + kSpoolState) == kStateReset) return ((Pick)0x00916870)(range, seed);
     if (!g_thread) g_thread = GetCurrentThreadId();
     uint8_t ready[kModels], valid[kModels] = {};
-    if (!ready_models(s, ready)) return ((Pick)0x00916870)(range, seed);
+    uint32_t retained;
+    if (!ready_models(s, ready, retained)) return ((Pick)0x00916870)(range, seed);
     const Pair* choices = g_pairs + row->first;
     for (uint32_t i = 0; i < row->size; ++i) {
         valid[choices[i].id] = valid_model(choices[i].id, (choices[i].package & 1) != 0);
@@ -362,7 +393,7 @@ int __fastcall decide(const Range* range, void*, uint32_t seed)
         spec_room()) {
         // +9A0 owns fifty pending nodes, independent of the single active
         // loader at +D9C. 005A6FD0 admits multiple queued model requests.
-        if (*(uint32_t*)(s + 0x9A8) < kNodes && ((Request)0x005A7860)(s, chosen->id)) {
+        if (lease_room(s, retained) && ((Request)0x005A7860)(s, chosen->id)) {
             g_pending[chosen->id] = 1; g_owner = s;
             dsf_log("live-pool: request %u, %u choices, package cache %u/%u, thread %lu", chosen->id,
                     row->size, occupied, cap, g_thread);
@@ -456,6 +487,42 @@ void __fastcall set(void* self, void*, uint32_t hash, uint32_t frequency)
     forget("traffic set change", true); memset(g_valid, 0, sizeof g_valid); g_validation_logged=false; g_set(self, hash, frequency);
 }
 
+// 005A7C4E finds the finished unload's resident node in +5A4 (sentinel at +998,
+// +3F4 from the list head) and passes the result straight to 006D2710 erase.
+// Passing the sentinel unlinks it, leaving +998 a sentinel-less cycle that
+// walks off the stack in replay capture 005A69B0 (005A6A16).
+void* __fastcall erase_resident(void* list, void*, void* out, void* node)
+{
+    uint8_t* sentinel = (uint8_t*)list + 0x3F4;
+    if (node == sentinel) {
+        uint32_t id = *(uint32_t*)((uint8_t*)list - 0x5A4 + kActiveId);
+        dsf_log("live-pool: skip unload erase of absent resident %u", id);
+        *(void**)out = sentinel;
+        return out;
+    }
+    return ((EraseNode)0x006D2710)(list, out, node);
+}
+
+// 005A79F0 enters 005A7490 whenever state +DAC == 0, without checking pending
+// queue ops at +9A8. setTrafficSettingsName (0076FDF0 -> 0076FB60) destroys
+// live traffic right before calling 005A79F0, queueing unloads in +9A0 while
+// state is still 0. Running 005A7490 then strips overlapping models from +5A4
+// while their queued unloads remain in +9A0, unloading the new traffic set and
+// reaching 005A7C62 with no +5A4 node. Defer to 005A7B80 -> 005A7A50, which
+// drains +9A0 first and enters 005A7490 at 005A7B59 (005A63B0 stays false while
+// +C8 is non-zero).
+void __fastcall start_traffic_set(uint8_t* s, void*)
+{
+    uint32_t ops = *(uint32_t*)(s + 0x9A8);
+    uint32_t count = *(uint32_t*)(s + 0xC8);
+    if (ops && count) {
+        dsf_log("live-pool: defer traffic switch (%u models) until %u queued spool ops drain", count, ops);
+        ((Clear)0x005A6BE0)(s);
+        return;
+    }
+    ((Clear)0x005A7490)(s);
+}
+
 bool bind_file(void* bytes, size_t size)
 {
     if (size < sizeof(Header)) return false;
@@ -517,6 +584,8 @@ Site g_sites[] = {
     {0x0076FDF0,{0x81,0xEC,0xA0,0x00,0x00,0x00},6,(void*)set,false,(void**)&g_set},
     {0x0074B8B6,{0xE8,0x45,0xB2,0xE5,0xFF},5,(void*)capture_refs,true,nullptr},
     {0x0074BA20,{0x81,0xEC,0x74,0x02,0x00,0x00},6,(void*)restore,false,(void**)&g_restore},
+    {0x005A7C62,{0xE8,0xA9,0xAA,0x12,0x00},5,(void*)erase_resident,true,nullptr},
+    {0x005A7A39,{0xE8,0x52,0xFA,0xFF,0xFF},5,(void*)start_traffic_set,true,nullptr},
 };
 
 void* trampoline(const Site& site)
@@ -768,6 +837,57 @@ int mod_traffic_selftest()
     head[0]=head[1]=(uint32_t)head; *(uint32_t*)(s+0x9A0)=(uint32_t)(s+0x9AC);
     *(uint32_t*)(s+0x9A4)=*(uint32_t*)(s+0x9A8)=0;
     specUsed[59]=1; *(void**)kSpecAllocator=nullptr;
+    // Replay owns a single 50-pair array even though each source list has
+    // 50 nodes. The picker must not add a 51st entry during a transition.
+    {
+        uint8_t saved[sizeof s];
+        memcpy(saved, s, sizeof s);
+        uint32_t* tail = residentHead;
+        for (uint32_t i = 0; i < 48; ++i) {
+            uint32_t* entry = (uint32_t*)(s + 0x5B0 + 20*i);
+            entry[0] = (uint32_t)tail;
+            entry[1] = (uint32_t)residentHead;
+            entry[2] = 100+i;
+            entry[4] = 1;
+            tail[1] = (uint32_t)entry;
+            residentHead[0] = (uint32_t)entry;
+            tail = entry;
+        }
+        *(uint32_t*)(s+0x5A4) = (uint32_t)(tail+5);
+        *(uint32_t*)(s+0x5AC) = 48;
+        *(uint32_t*)(s+0xD4) = 2;
+        *(uint32_t*)(s+0xDAC) = 2;
+        *(uint32_t*)(s+0xD9C) = 200;
+        *(uint32_t*)(s+0xDA4) = 1;
+        LIVE_CHECK(((Request)0x005A7860)(s,201));
+        LIVE_CHECK(!lease_room(s,48));
+        *(uint32_t*)(s+0xDAC) = kStateUnloading;
+        LIVE_CHECK(lease_room(s,48));  // an active unload is absent from replay
+        *(uint32_t*)(s+0xDAC) = kStateLoading;
+        uint32_t first = head[1];
+        head[1] = first + 1;
+        LIVE_CHECK(!lease_room(s,48));
+        head[1] = first;
+        *(uint32_t*)(s+0x9A8) = kNodes;
+        LIVE_CHECK(!lease_room(s,0));
+        *(uint32_t*)(s+0x9A8) = 1;
+        uint32_t replay[156] = {}, data[154] = {};
+        data[153] = 0xABCDEF01;
+        ((Capture)0x0074B7A0)(replay,data);
+        LIVE_CHECK(data[0x33]==50 && data[0x96]==200 && data[0x97]==1 && data[153]==0xABCDEF01);
+        LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && !g_pending[700] && *(uint32_t*)(s+0x9A8)==1);
+        forget("full replay fixture",true);
+        // The last resident releases its reference. Its queued unload takes
+        // an operation slot but neither it nor the zero-ref node is captured.
+        ((Release)0x005A78D0)(s,147);
+        LIVE_CHECK(tail[4]==0 && *(uint32_t*)(s+0x9A8)==2);
+        LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && g_pending[700] && *(uint32_t*)(s+0x9A8)==3);
+        ((Capture)0x0074B7A0)(replay,data);
+        LIVE_CHECK(data[0x33]==50 && data[153]==0xABCDEF01);
+        forget("replay room fixture",true);
+        LIVE_CHECK(*(uint32_t*)(s+0x9A8)==2 && ((RefCount)0x005A6B00)(s,201)==1);
+        memcpy(s, saved, sizeof s);
+    }
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && g_pending[700]);
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && *(uint32_t*)(s+0x9A8)==1);
     queued=(uint32_t*)head[1]; LIVE_CHECK(queued[2]==700 && queued[3]==0 && queued[4]==1);
@@ -883,6 +1003,57 @@ int mod_traffic_selftest()
         LIVE_CHECK(!g_pending[740] && snapshot[2]==2 && *(uint32_t*)(s+0xC8)==18);
         for (uint32_t i=0; i<18; i++) LIVE_CHECK(((uint32_t*)s)[i]==100+i);
         for (uint32_t i=0; i<41; i++) LIVE_CHECK(((RefCount)0x005A6B00)(s,700+i)==1);
+        memcpy(s, saved_spool, sizeof s);
+    }
+    // Finish an unload after its resident node has already gone (005A7C62),
+    // and defer RequestTrafficVehicles (005A7A39) while +9A8 > 0. DB4
+    // matches the active ID to take 005A7C0B without a disk operation.
+    {
+        uint8_t saved_spool[sizeof s];
+        memcpy(saved_spool, s, sizeof s);
+        head[0]=head[1]=(uint32_t)head; *(uint32_t*)(s+0x9A0)=(uint32_t)(s+0x9AC);
+        *(uint32_t*)(s+0x9A4)=*(uint32_t*)(s+0x9A8)=0;
+        *(uint32_t*)(s+0xC8)=0;
+        uint32_t* only = (uint32_t*)(s+0x5B0);
+        residentHead[0]=residentHead[1]=(uint32_t)only;
+        only[0]=only[1]=(uint32_t)residentHead; only[2]=639; only[4]=1;
+        *(uint32_t*)(s+0x5A4)=(uint32_t)(only+5);
+        *(uint32_t*)(s+0x5AC)=1;
+        *(uint32_t*)(s+0xDC4)=0;
+        for (uint32_t id : {200u, 639u}) {
+            *(uint32_t*)(s+0xDAC)=kStateUnloading;
+            *(uint32_t*)(s+0xD9C)=*(uint32_t*)(s+0xDB0)=*(uint32_t*)(s+0xDB4)=id;
+            if (id==639) only[4]=0;
+            ((Clear)0x005A7B80)(s);
+            LIVE_CHECK(*(uint32_t*)(s+0xDAC)==0);
+            if (id==200) {
+                LIVE_CHECK(*(uint32_t*)(s+0x5AC)==1 && only[1]==(uint32_t)residentHead &&
+                           *(uint32_t*)(s+0x5A4)==(uint32_t)(only+5));
+                uint32_t snap2[156] = {}, cap2[157] = {};
+                cap2[153]=0xAABBCCDD;
+                ((Capture)0x0074B7A0)(snap2,cap2);
+                LIVE_CHECK(cap2[0x33]==1 && cap2[0x34]==639 && cap2[0x35]==1 &&
+                           cap2[153]==0xAABBCCDD);
+                if (only[1]!=(uint32_t)residentHead) break;
+            } else {
+                LIVE_CHECK(*(uint32_t*)(s+0x5AC)==0 && residentHead[1]==(uint32_t)residentHead &&
+                           *(uint32_t*)(s+0x5A4)==(uint32_t)only);
+            }
+        }
+        // RequestTrafficVehicles while state == 0 and +9A8 > 0 must defer
+        // 005A7490 so queued unloads drain before +5A4 overlap removal.
+        residentHead[0]=residentHead[1]=(uint32_t)only;
+        only[0]=only[1]=(uint32_t)residentHead; only[2]=639; only[4]=1;
+        *(uint32_t*)(s+0x5A4)=(uint32_t)(only+5);
+        *(uint32_t*)(s+0x5AC)=1;
+        *(uint32_t*)(s+0xDAC)=0;
+        *(uint32_t*)(s+0xDC4)=1;
+        ((Release)0x005A78D0)(s,639);
+        LIVE_CHECK(*(uint32_t*)(s+0xDAC)==0 && *(uint32_t*)(s+0x9A8)==1);
+        uint32_t newSet[1] = {639};
+        ((RequestTraffic)0x005A79F0)(s, newSet, 1);
+        LIVE_CHECK(*(uint32_t*)(s+0xDAC)==0 && *(uint32_t*)(s+0xC8)==1 && *(uint32_t*)s==639 &&
+                   *(uint32_t*)(s+0x5AC)==1 && *(uint32_t*)(s+0x9A8)==1);
         memcpy(s, saved_spool, sizeof s);
     }
     // Execute the real spawn prologue and failure epilogue, proving the

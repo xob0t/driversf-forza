@@ -470,3 +470,49 @@ Restore removed the lease, copied all 18 traffic requests and left all
 `005A79F0` from starting disk I/O during the test. This covers replay
 accounting only. It does not exercise playback in the game.
 
+### Transition queue and replay scratch bounds (2026-12-15)
+
+Three `TrafficSpooler` transition bugs were decoded (confirmed-static against
+`Driver.exe` 1.04) and fixed in `tools/asi/src/mod_traffic.cpp`:
+
+1. **Replay 50-node scratch list (`005A69B0`).** Both capture (`0074B876`) and
+   restore (`0074BA8C`) call `005A69B0` with a 50-node scratch list
+   (`(0x264 - 0xC) / 12 = 50`). It appends every positive-refcount node in
+   `+0x998`, every queued load (`op == 0`) in `+0xD94`, and the active load
+   (`state == 2`) before `capture_refs` removes our prefetch lease.
+   `lease_room()` now refuses a live-pool request once `retained + active_load +
+   queued_loads >= 50` (or `+0x9A8 >= 50`), verified in the offline replay
+   fixture.
+2. **Unload completion sentinel erasure (`005A7C62`).** At unload completion
+   (`005A7B80`, state 3), `005A7C4E` calls `005A7E90` (`find` on `+0x998`) and
+   passes the result straight to `006D2710` (`list::erase` on `+0x5A4`) without
+   checking `!= sentinel (+0x998)`. When the unloaded model has already left
+   `+0x5A4`, `006D2710` unlinks the sentinel, turning `+0x998` into a
+   sentinel-less cycle; the next replay capture (`0074B876 -> 005A69B0`) walks
+   the cycle forever and overflows the stack at `005A6A16` (reproduced live in
+   `vm1-20261215-173858` and offline in `erase-before.log`). `erase_resident`
+   at `005A7C62` skips `006D2710` when `node == list + 0x3F4` (`+0x998`).
+3. **Traffic switch while queue non-empty (`005A7A39`).** `setTrafficSettingsName`
+   (`0076FDF0`) calls `0076FB60(false)`, destroying active traffic vehicles and
+   queueing unloads in `+0x9A0` (`+0x9A8 > 0`) while `state` (`+0xDAC`) is still
+   `0`, and immediately calls `005A79F0` (`RequestTrafficVehicles`). `005A79F0`
+   only checks `state == 0` (`005A7A2F`) before calling `005A7490`, which strips
+   overlapping models from `+0x5A4` (`005A776E..005A77D4`) while their queued
+   unloads stay in `+0x9A0`. When those unloads later pop in `005A7A50`, they
+   unload models from the new traffic set and complete at `005A7C62` with no
+   `+0x5A4` node. `start_traffic_set` at `005A7A39` defers `005A7490` when
+   `+0x9A8 != 0 && +0xC8 != 0` and calls `005A6BE0` so `005A7B80 -> 005A7A50`
+   drains `+0x9A0` first and enters `005A7490` at `005A7B59`
+   (`AllTrafficVehiclesLoaded` `005A63B0` already checks `+0xC8 == 0` and stays
+   false until `005A7490` runs).
+
+**Runtime verification** (VM 1, 60 slots, 721-package overlay, probe ID 3,
+8 mission vehicles requested/released + mid-drive Epilogue and Chapter 7
+switches):
+
+| Run | Build | Switches | Outcome |
+| --- | --- | --- | --- |
+| `vm1-20261215-173858` | before | Chapter 7 → Epilogue | crashed `C0000005` at `005A6A16` (write `001B0008`, caller `0074B87B`, `ebp=639`) seconds after Epilogue switch |
+| `vm1-20261215-181532` | after | Chapter 7 → Epilogue → Chapter 7 (same script) | `stage=finished`, 0 crashes; deferred Epilogue switch (`15 models`, `18 queued ops`), 41 unique Forza models |
+| `vm1-20261215-182323` | after | Chapter 7 → Epilogue → Chapter 7 with `AllTrafficVehiclesLoaded` wait + `setTrafficOnOff(true)` | `stage=finished`, 0 crashes, 0 absent-resident erases; deferred both switches (`19` and `20` ops), both loaded in 9–10 ticks, both validated `721 of 721`, **82 unique Forza models** (66 retired) |
+
