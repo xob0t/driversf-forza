@@ -73,6 +73,52 @@ GAUGE_HEADER_NAMES = (
 )
 GAUGE_HEADER_OFFSETS = {2: 0x270, 3: 0x274}
 GAUGE_HEADER_STRIDE = 36
+# Cockpit carbin header's CDriverControls RightHandOuterPosition / LeftHandOuterPosition
+# (4 x f32 BE each; FM4 0x8286df00..0x8286e200 at 0x1C8/0x1D8, FH1 +4 header delta).
+# Their midpoint is usable on 707/718 cached carbins (701 matching CarPartPositions[PartId=9]
+# within 1 mm) and acts as a DB-free fallback when CarPartPositions is absent.
+DRIVER_HAND_OFFSETS = {2: (0x1C8, 0x1D8), 3: (0x1CC, 0x1DC)}
+# CDriverControls::SteeringWheelPositionLOD0 (4 x f32 BE; FM4 0x8286e0f8 at 0x228,
+# FH1 +4 header delta at 0x22C): exact pivot for ICarPresentation::SetSteeringWheelAngle
+# (FM4 0x82314794..0x823147ac).
+WHEEL_POS_HEADER_OFFSETS = {2: 0x228, 3: 0x22C}
+
+
+def read_header_hand_midpoint(
+    data: bytes, version: int, header_end: int | None = None
+) -> tuple[float, float, float] | None:
+    """Midpoint of CDriverControls RightHandOuterPosition and LeftHandOuterPosition
+    from a cockpit carbin header (carbin space, front -z), or None on stubs/short headers."""
+    offsets = DRIVER_HAND_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offsets is None or limit < max(offsets) + 16:
+        return None
+    right = struct.unpack_from(">4f", data, offsets[0])
+    left = struct.unpack_from(">4f", data, offsets[1])
+    if not all(math.isfinite(v) and abs(v) < 10.0 for v in (*right, *left)):
+        return None
+    if abs(right[3]) > 1e-4 or abs(left[3]) > 1e-4:
+        return None
+    if math.dist(right[:3], left[:3]) < 0.05:
+        return None
+    return (0.5 * (right[0] + left[0]), 0.5 * (right[1] + left[1]), 0.5 * (right[2] + left[2]))
+
+
+def read_header_wheel_position(
+    data: bytes, version: int, header_end: int | None = None
+) -> tuple[float, float, float] | None:
+    """CDriverControls::SteeringWheelPositionLOD0 from a cockpit carbin header
+    (carbin space, front -z), or None on stubs/zero/short headers."""
+    offset = WHEEL_POS_HEADER_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offset is None or limit < offset + 16:
+        return None
+    x, y, z, w = struct.unpack_from(">4f", data, offset)
+    if not all(math.isfinite(v) and abs(v) < 10.0 for v in (x, y, z, w)):
+        return None
+    if abs(w) > 1e-4 or (x == 0.0 and y == 0.0 and z == 0.0):
+        return None
+    return (x, y, z)
 
 
 @dataclass(slots=True)

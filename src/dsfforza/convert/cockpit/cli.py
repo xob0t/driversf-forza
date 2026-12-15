@@ -12,6 +12,38 @@ from dsfforza.convert.cockpit.previews import check_holes, needle_survey, render
 # --- CLI -----------------------------------------------------------------------------
 
 
+def _print_fit(args) -> None:
+    sections = load_cockpit(args.car, args.name)
+    if sections is None:
+        raise SystemExit(f"no {args.name}_cockpit.carbin in {args.car}")
+    cf = fit(sections, args.name, args.gamedb, folder=args.car)
+
+    def r3(v):
+        return "(" + ", ".join(f"{x:.3f}" for x in v) + ")"
+
+    print(f"steering wheel: centre {r3(cf.wheel.centre)} axis {r3(cf.wheel.axis)} radius {cf.wheel.radius:.3f}")
+    for g in cf.gauges.values():
+        print(f"gauge {g.family}: pivot {r3(g.pivot)} normal {r3(g.normal)} sweep {g.sweep_deg:.1f} deg")
+        cal = cf.calibration.get(g.family)
+        if cal:
+            print(
+                f"  DSF id {cal.gauge_id}: {cal.sweep} deg per {GAUGE_UNITS[g.family]:g} "
+                f"{'mph' if g.family == 'speed' else 'rpm'}{' (reversed)' if cal.reverse else ''}, "
+                f"rest turned {cal.rest_deg:+.1f} deg, dial to {cal.dial_max:g}, "
+                f"worst tick {cal.residual_deg:.1f} deg off ({cal.source})"
+            )
+    if cf.display_faces:
+        print(f"digital displays: {cf.display_faces} triangles drawn with their face texture")
+    if cf.digital:
+        print(f"digital readouts: {cf.digital} triangles, drawn blank")
+    for side, p in cf.mirrors.items():
+        print(f"mirror {side}: {r3(p)}")
+    anchor_label = f"anchor {r3(cf.eye_anchor)} ({cf.anchor_source})" if cf.eye_anchor else "wheel"
+    print(f"eye {r3(cf.eye)} = {anchor_label} + offset {r3(cf.offset)} ({cf.offset_source}); Forza space, front -z")
+    if any(c != 0.0 for c in cf.wheel_offset) or cf.wheel_rotation != 0.0:
+        print(f"cockpit wheel override: pos {r3(cf.wheel_offset)} rot {cf.wheel_rotation:+.4f} rad")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -93,31 +125,6 @@ def main(argv: list[str] | None = None) -> None:
         print(render_gauges(args.archive, args.id, args.png, readings, args.fov))
         return
     if args.cmd == "fit":
-        sections = load_cockpit(args.car, args.name)
-        if sections is None:
-            raise SystemExit(f"no {args.name}_cockpit.carbin in {args.car}")
-        cf = fit(sections, args.name, args.gamedb, folder=args.car)
-
-        def r3(v):
-            return "(" + ", ".join(f"{x:.3f}" for x in v) + ")"
-
-        print(f"steering wheel: centre {r3(cf.wheel.centre)} axis {r3(cf.wheel.axis)} radius {cf.wheel.radius:.3f}")
-        for g in cf.gauges.values():
-            print(f"gauge {g.family}: pivot {r3(g.pivot)} normal {r3(g.normal)} sweep {g.sweep_deg:.1f} deg")
-            cal = cf.calibration.get(g.family)
-            if cal:
-                print(
-                    f"  DSF id {cal.gauge_id}: {cal.sweep} deg per {GAUGE_UNITS[g.family]:g} "
-                    f"{'mph' if g.family == 'speed' else 'rpm'}{' (reversed)' if cal.reverse else ''}, "
-                    f"rest turned {cal.rest_deg:+.1f} deg, dial to {cal.dial_max:g}, "
-                    f"worst tick {cal.residual_deg:.1f} deg off ({cal.source})"
-                )
-        if cf.display_faces:
-            print(f"digital displays: {cf.display_faces} triangles drawn with their face texture")
-        if cf.digital:
-            print(f"digital readouts: {cf.digital} triangles, drawn blank")
-        for side, p in cf.mirrors.items():
-            print(f"mirror {side}: {r3(p)}")
-        print(f"eye {r3(cf.eye)} = wheel + offset {r3(cf.offset)} ({cf.offset_source}); Forza space, front -z")
+        _print_fit(args)
     else:
         print(render(args.archive, args.id, args.png, args.eye_view, args.size))

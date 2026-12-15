@@ -31,8 +31,10 @@ from dsfforza.convert._geom import (
 )
 from dsfforza.formats import carbin
 
-# Median non-zero CamCockpitOffset over FH1 (112 cars) and FM4 (327 cars).
-DEFAULT_EYE_OFFSET = (0.0, 0.21, -0.46)
+# Forza CameraSettings.ini (FM4 Media/Camera/CameraSettings.ini, FH1 media/camera.zip):
+# Driver\DefaultOffsetFromSteeringWheel{X,Y,Z}, used by CCamDriver::vt[28]
+# (FM4 0x8267cf18, FH1 0x8284ce80) when all seven cockpit CameraOverrides fields are zero.
+DEFAULT_EYE_OFFSET = (0.0, 0.21, -0.51)
 INTERIOR_MASK = 64
 STEERING_MARKER_ROLE = 0x2F
 GAUGE_IDS = {"speed": 2, "tach": 1}  # Forza needle family -> DSF gauge id (FUN_00891670)
@@ -882,33 +884,149 @@ def cockpit_parts(sections: list[carbin.Section]) -> tuple[dict, dict[str, dict[
     return static, needles
 
 
+@dataclass(frozen=True)
+class CockpitOverrides:
+    """Forza CameraOverrides cockpit fields (CCamDriver::vt[28], FM4 0x8267cf18 / FH1 0x8284ce80)."""
+
+    eye_offset: tuple[float, float, float]  # Forza (+x right, +y up, +z forward)
+    wheel_pos: tuple[float, float, float]  # CockpitWheelPositionOffset{X,Y,Z} (+z forward)
+    wheel_rot: float  # CockpitWheelRotationOffset (rad, XMMatrixRotationX)
+    source: str
+
+
+_ZERO_VEC3 = (0.0, 0.0, 0.0)
+
+
+def cockpit_overrides(name: str, gamedbs: list[Path]) -> CockpitOverrides:
+    """Read Forza's seven cockpit CameraOverrides fields from the first gamedb with the car.
+    CCamDriver::vt[28] (FM4 0x8267cf18, FH1 0x8284ce80) falls back to DEFAULT_EYE_OFFSET
+    and zero wheel offsets only when all seven fields are zero; if any is non-zero, the row's
+    literal CamCockpitOffset and CockpitWheelPosition/RotationOffset are used."""
+    for db in gamedbs:
+        if not db or not Path(db).exists():
+            continue
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        try:
+            try:
+                row = con.execute(
+                    "SELECT o.CamCockpitOffsetX, o.CamCockpitOffsetY, o.CamCockpitOffsetZ, "
+                    "o.CockpitWheelPositionOffsetX, o.CockpitWheelPositionOffsetY, "
+                    "o.CockpitWheelPositionOffsetZ, o.CockpitWheelRotationOffset "
+                    "FROM CameraOverrides o JOIN Data_Car c ON c.Id = o.CarId "
+                    "WHERE lower(c.MediaName) = lower(?)",
+                    (name,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                short = con.execute(
+                    "SELECT o.CamCockpitOffsetX, o.CamCockpitOffsetY, o.CamCockpitOffsetZ "
+                    "FROM CameraOverrides o JOIN Data_Car c ON c.Id = o.CarId "
+                    "WHERE lower(c.MediaName) = lower(?)",
+                    (name,),
+                ).fetchone()
+                row = (*short, 0.0, 0.0, 0.0, 0.0) if short is not None else None
+        except sqlite3.Error:
+            row = None
+        finally:
+            con.close()
+        if row is not None:
+            vals = tuple(float(x) if x is not None else 0.0 for x in row)
+            if not all(math.isfinite(x) for x in vals):
+                continue
+            if any(x != 0.0 for x in vals):
+                return CockpitOverrides(vals[:3], vals[3:6], vals[6], f"{Path(db).name} CameraOverrides")
+            return CockpitOverrides(
+                DEFAULT_EYE_OFFSET,
+                _ZERO_VEC3,
+                0.0,
+                f"{Path(db).name} CameraOverrides is zero: Forza default",
+            )
+    return CockpitOverrides(DEFAULT_EYE_OFFSET, _ZERO_VEC3, 0.0, "no CameraOverrides row: Forza default")
+
+
 def eye_offset(name: str, gamedbs: list[Path]) -> tuple[tuple[float, float, float], str]:
     """CamCockpitOffset (x, y, z) from the first gamedb that has the car."""
+    ov = cockpit_overrides(name, gamedbs)
+    return ov.eye_offset, ov.source
+
+
+def eye_anchor(
+    name: str,
+    gamedbs: list[Path],
+    header_midpoint: tuple[float, float, float] | None = None,
+    wheel: Wheel | None = None,
+) -> tuple[tuple[float, float, float], str]:
+    """Forza cockpit camera anchor in carbin space (front -z).
+    CCamDriver::vt[27] (FM4 0x8267ce90 via CCar+0x24::vt[7](9), FH1 0x8284cdf8 via
+    CCar+0x28::vt[7](9)) reads CarPartPositions[PartId=9] (loaded by FM4 0x823c3be0). Falls back to the
+    carbin header's CDriverControls hand-outer midpoint, then wheel.centre for stubs."""
     for db in gamedbs:
         if not db or not Path(db).exists():
             continue
         con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
         try:
             row = con.execute(
-                "SELECT o.CamCockpitOffsetX, o.CamCockpitOffsetY, o.CamCockpitOffsetZ "
-                "FROM CameraOverrides o JOIN Data_Car c ON c.Id = o.CarId "
-                "WHERE lower(c.MediaName) = lower(?)",
+                "SELECT p.PartPosX, p.PartPosY, p.PartPosZ "
+                "FROM CarPartPositions p JOIN Data_Car c ON c.Id = p.Ordinal "
+                "WHERE lower(c.MediaName) = lower(?) AND p.PartId = 9",
                 (name,),
             ).fetchone()
         except sqlite3.Error:
             row = None
         finally:
             con.close()
-        if row is not None:
-            if any(abs(x) > 1e-6 for x in row):
-                return tuple(row), f"{Path(db).name} CameraOverrides"
-            return DEFAULT_EYE_OFFSET, f"{Path(db).name} CameraOverrides is zero: fleet median"
-    return DEFAULT_EYE_OFFSET, "no CameraOverrides row: fleet median"
+        if row is not None and all(v is not None and math.isfinite(float(v)) for v in row):
+            x, y, z = float(row[0]), float(row[1]), float(row[2])
+            # FH1 placeholder/traffic cars (13 rows, e.g. BUS_TOUR_12, AUD_A4Avant_04)
+            # carry an empty (0, 0, 0) PartId=9 entry; fall back to header/wheel.centre.
+            if x != 0.0 or y != 0.0 or z != 0.0:
+                return (x, y, -z), f"{Path(db).name} CarPartPositions[9]"
+    if header_midpoint is not None:
+        return header_midpoint, "cockpit header CDriverControls midpoint"
+    if wheel is not None:
+        return wheel.centre, "wheel centre fallback"
+    return _ZERO_VEC3, "zero fallback"
 
 
-def eye_point(wheel: Wheel, offset) -> tuple[float, float, float]:
-    """Forza space: wheel centre + (x, y, -z); CamCockpitOffset's +z is forward."""
-    return (wheel.centre[0] + offset[0], wheel.centre[1] + offset[1], wheel.centre[2] - offset[2])
+def eye_point(anchor: Wheel | tuple[float, float, float], offset) -> tuple[float, float, float]:
+    """Carbin space (front -z): anchor + (x, y, -z); CamCockpitOffset's +z is forward
+    (CCamCockpit::Update, FM4 0x82687e74..0x82687e7c)."""
+    base = anchor.centre if isinstance(anchor, Wheel) else anchor
+    return (base[0] + offset[0], base[1] + offset[1], base[2] - offset[2])
+
+
+def transform_cockpit_wheel(
+    section: carbin.Section,
+    pivot: tuple[float, float, float],
+    pos_offset: tuple[float, float, float],
+    rot_rad: float,
+) -> carbin.Section:
+    """Apply Forza's CockpitWheelRotationOffset and CockpitWheelPositionOffset to the cockpit
+    steering_wheel section (ICarPresentation::SetSteeringWheelAngle, FM4 0x823143f8 /
+    0x82363db0 XMMatrixRotationX). In carbin space (front -z), XMMatrixRotationX(+a) tilts
+    the wheel top forward (right-handed -a about +x), then translates by (+dx, +dy, -dz)."""
+    import copy
+    import dataclasses
+
+    if not (all(math.isfinite(x) for x in pos_offset) and math.isfinite(rot_rad)):
+        raise ValueError(f"non-finite cockpit wheel override: pos={pos_offset!r}, rot={rot_rad!r}")
+    has_pos = any(x != 0.0 for x in pos_offset)
+    has_rot = rot_rad != 0.0
+    if not has_pos and not has_rot:
+        return section
+    deg = -math.degrees(rot_rad)
+    dx, dy, dz = pos_offset[0], pos_offset[1], -pos_offset[2]
+
+    def move(v: carbin.Vertex) -> carbin.Vertex:
+        p = rotate_about(v.position, pivot, (1.0, 0.0, 0.0), deg) if has_rot else v.position
+        n = rotate_about(v.normal, _ZERO_VEC3, (1.0, 0.0, 0.0), deg) if has_rot else v.normal
+        if has_pos:
+            p = (p[0] + dx, p[1] + dy, p[2] + dz)
+        return dataclasses.replace(v, position=p, normal=n)
+
+    out = copy.copy(section)
+    out.lod0_vertices = [move(v) for v in section.lod0_vertices]
+    out.lod_vertices = [move(v) for v in section.lod_vertices]
+    return out
 
 
 @dataclass
@@ -927,11 +1045,15 @@ class CockpitFit:
     wheel_source: str = "cockpit"
     lod0_atlases: bool = True  # cockpit carbins sample the _LOD0 atlases, the main carbin doesn't
     shell_skip: set = field(default_factory=set)  # main-carbin sections kept out of the shell too
-    camera: tuple | None = None  # final head camera (Forza space), set by forza2dsf after camera_eye
+    camera: tuple | None = None  # optional override head camera (Forza space)
     display_faces: int = 0  # digital_gauge triangles drawn textured (display_face)
     unturned: list = field(default_factory=list)  # drop_unturned: needles the host has no gauge record for
     digital_plan: object = None  # digital_dash.DigitalPlan: live digital displays (DSF's digital dials)
     digital_displays: dict = field(default_factory=dict)  # digital_displays' report
+    eye_anchor: tuple | None = None  # Forza camera anchor (CarPartPositions[9], carbin space)
+    anchor_source: str = ""
+    wheel_offset: tuple[float, float, float] = _ZERO_VEC3  # CockpitWheelPositionOffset (Forza +z fwd)
+    wheel_rotation: float = 0.0  # CockpitWheelRotationOffset (rad)
 
 
 # Main-carbin sections that make a cockpit when the cockpit carbin is a stub.

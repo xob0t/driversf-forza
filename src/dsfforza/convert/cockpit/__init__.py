@@ -25,16 +25,15 @@ What DSF needs (research/cockpit.md):
   So the u32 is the needle's degrees per 5000 rpm or per 80 mph, the rest
   pose is 0 rpm / 0 mph, and VO3D p605 is the speedometer's last mark
   (vanilla DeLorean 88, Eldorado 120; default 255).
-- The head camera (VO3D 430..432, FUN_0088DF80 case 0x14) is
-  (p430 - marker47.x, p431, p432) in a frame turned 180 degrees about y,
-  so in model space eye = (marker47.x - p430, p431, -p432).
+- The head camera (VO3D 430..435, FUN_0088DF80 case 0x14 / 0x005b6324) places
+  eye = (marker47.x - p430, p431, -p432) and look-at target = (eye.x + p433, p434, eye.z + p435).
 
 Forza side: <car>_cockpit.carbin (LOD 0 only; the existing carbin parser
-reads it), nodamage_LOD0 / lights_LOD0 / interior_LOD0 textures, and
-gamedb CameraOverrides.CamCockpitOffset{X,Y,Z}: the eye relative to the
-steering wheel centre, with +z forward (so eye = wheel + (x, y, -z) in
-Forza space, whose front is -z). Zero rows mean "no override"; then the
-median of the non-zero rows is used.
+reads it), nodamage_LOD0 / lights_LOD0 / interior_LOD0 textures,
+CarPartPositions[PartId=9] (CCamDriver::vt[27], the driver hand-outer midpoint),
+and gamedb CameraOverrides (CamCockpitOffset{X,Y,Z}, CockpitWheelPositionOffset{X,Y,Z},
+CockpitWheelRotationOffset): when all seven fields are zero, Forza uses
+CameraSettings.ini's Driver\\DefaultOffsetFromSteeringWheel (0, 0.21, -0.51).
 
     uv run dsff cockpit fit out/fh1/NIS_370Z_10 NIS_370Z_10 --gamedb out/db/fh1_gamedb.slt
     uv run dsff cockpit render <archive> --id 304 --png out/cockpit.png [--eye-view out/eye.png]
@@ -74,6 +73,7 @@ from dsfforza.convert.cockpit.fit import (
 )
 from dsfforza.convert.cockpit.geometry import (
     DASHBOARD_INSTRUMENT,
+    DEFAULT_EYE_OFFSET,
     DISPLAY_FACE,
     FORCE_FLAT,
     GAUGE_IDS,
@@ -85,6 +85,7 @@ from dsfforza.convert.cockpit.geometry import (
     SKIP_SECTIONS,
     STEERING_MARKER_ROLE,
     CockpitFit,
+    CockpitOverrides,
     Gauge,
     Wheel,
     _add,
@@ -96,7 +97,11 @@ from dsfforza.convert.cockpit.geometry import (
     _sub,
     align_main_wheel,
     calibrate_gauge,
+    cockpit_overrides,
     display_face,
+    eye_anchor,
+    eye_offset,
+    eye_point,
     fit_gauge,
     fit_main_wheel,
     fit_rim_circle,
@@ -110,16 +115,17 @@ from dsfforza.convert.cockpit.geometry import (
     quat_rotate,
     section_points,
     solve3,
+    transform_cockpit_wheel,
     uv_map_stats,
     with_display_faces,
 )
 from dsfforza.convert.cockpit.hierarchy import (
     ARMS_GRIPS,
     CLUSTER_ROLE,
+    COCKPIT_LOOK_AHEAD,
     DRIVER_SEAT_ROLE,
     FLEET_EYE_ABOVE_SEAT,
     GAUGE_ROLES,
-    GAUGE_SIGHT_CLEARANCE,
     GRIP_ALONG_PARAM,
     GRIP_PARAMS,
     GRIP_RADIUS_PARAM,
@@ -127,13 +133,10 @@ from dsfforza.convert.cockpit.hierarchy import (
     VANILLA_COLUMN,
     VANILLA_MARKER_FROM_SEAT,
     VANILLA_RIM_RADIUS,
-    GaugeSight,
     _rim_nearest,
     add_gauge_records,
-    camera_eye,
     camera_params,
     gauge_records,
-    gauge_sight_points,
     grip_params,
     grip_shift,
     hand_grip_error,
@@ -182,16 +185,17 @@ from dsfforza.convert.cockpit.visibility import (
 __all__ = [
     "ARMS_GRIPS",
     "CLUSTER_ROLE",
+    "COCKPIT_LOOK_AHEAD",
     "CUBE_FACES",
     "DASHBOARD_INSTRUMENT",
     "DASH_PANEL",
+    "DEFAULT_EYE_OFFSET",
     "DISPLAY_FACE",
     "DRIVER_SEAT_ROLE",
     "FLEET_EYE_ABOVE_SEAT",
     "FORCE_FLAT",
     "GAUGE_IDS",
     "GAUGE_ROLES",
-    "GAUGE_SIGHT_CLEARANCE",
     "GAUGE_UNITS",
     "GRIP_ALONG_PARAM",
     "GRIP_PARAMS",
@@ -222,8 +226,8 @@ __all__ = [
     "CockpitBinding",
     "CockpitFit",
     "CockpitOptions",
+    "CockpitOverrides",
     "Gauge",
-    "GaugeSight",
     "InteriorMaterials",
     "Wheel",
     "_add",
@@ -242,13 +246,16 @@ __all__ = [
     "add_gauge_records",
     "align_main_wheel",
     "calibrate_gauge",
-    "camera_eye",
     "camera_params",
+    "cockpit_overrides",
     "convert_interior",
     "dials_material",
     "display_face",
     "display_patches",
     "drop_unturned",
+    "eye_anchor",
+    "eye_offset",
+    "eye_point",
     "fit",
     "fit_gauge",
     "fit_main_wheel",
@@ -258,7 +265,6 @@ __all__ = [
     "forza_dial_limits",
     "gauge_params",
     "gauge_records",
-    "gauge_sight_points",
     "grip_params",
     "grip_shift",
     "hand_grip_error",
@@ -292,6 +298,7 @@ __all__ = [
     "shell_closes",
     "shell_lids_cockpit",
     "solve3",
+    "transform_cockpit_wheel",
     "uv_map_stats",
     "visible_triangles",
     "wheel_display_pod",
