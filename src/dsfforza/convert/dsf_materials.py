@@ -2241,11 +2241,42 @@ class Texturing:
             self._dropped_by_sub = cache
         return cache.get(sub_id)
 
+    def _sub_uv_tile_wrapped(self, m: TileWrapped, u_raw, v_raw):
+        """Apply TileWrapped per-triangle tile shift, clamp, and collapse to (T, 3) UVs."""
+        # Fast float64 sum for interior triangles; recompute integer-boundary centroids with
+        # Python's compensated sum() so TileWrapped.tile() parity holds to the last bit.
+        u_mean = ((u_raw[:, 0] + u_raw[:, 1]) + u_raw[:, 2]) / 3.0
+        v_mean = ((v_raw[:, 0] + v_raw[:, 1]) + v_raw[:, 2]) / 3.0
+        tx = np.floor(u_mean).astype(np.int64)
+        ty = np.floor(v_mean).astype(np.int64)
+        if m.collapse is not None:
+            if m.collapse[0] == 0:
+                tx = np.zeros_like(tx)
+            else:
+                ty = np.zeros_like(ty)
+        if m.collapse is None or m.collapse[0] != 0:
+            amb_u = np.flatnonzero(np.abs(u_mean - np.rint(u_mean)) < 1e-12)
+            for idx in amb_u.tolist():
+                tx[idx] = math.floor(sum(u_raw[idx].tolist()) / 3)
+        if m.collapse is None or m.collapse[0] != 1:
+            amb_v = np.flatnonzero(np.abs(v_mean - np.rint(v_mean)) < 1e-12)
+            for idx in amb_v.tolist():
+                ty[idx] = math.floor(sum(v_raw[idx].tolist()) / 3)
+        u_s = u_raw - tx[:, None]
+        v_s = v_raw - ty[:, None]
+        u = np.where(np.isnan(u_s), 0.0, np.clip(u_s, 0.0, 1.0))
+        v = np.where(np.isnan(v_s), 0.0, np.clip(v_s, 0.0, 1.0))
+        if m.collapse is not None:
+            if m.collapse[0] == 0:
+                u[:] = m.collapse[1]
+            else:
+                v[:] = m.collapse[1]
+        return u, v, tx, ty
+
     def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
-        """Vectorized batch equivalent of sub_uv_fn, or None to fall back (TileWrapped)."""
+        """Vectorized batch equivalent of sub_uv_fn (including TileWrapped)."""
         m = self.submaterial(section, sub)
-        if isinstance(m, TileWrapped):
-            return None
+        is_tw = isinstance(m, TileWrapped)
         sub_id = id(sub)
         sub_drop = self._sub_dropped(sub_id)
         if sub_drop:
@@ -2258,9 +2289,13 @@ class Texturing:
             keep = None
         is_atlas = is_atlas_kind(self.material(section, sub))
         x_off, x_scale, y_off, y_scale = m.uv_transform
+        u_raw = raw_uv0[:, :, 0] * x_scale + x_off
+        v_raw = raw_uv0[:, :, 1] * y_scale + y_off
+        if is_tw:
+            u, v, tx, ty = self._sub_uv_tile_wrapped(m, u_raw, v_raw)
+        else:
+            u, v, tx, ty = u_raw, v_raw, None, None
         if not is_atlas:
-            u = raw_uv0[:, :, 0] * x_scale + x_off
-            v = raw_uv0[:, :, 1] * y_scale + y_off
             return keep, np.stack((u, v), axis=2), None, (None,)
         if m.kind == "swatch":
             key = ("swatch",) + self._convert_texel(m.family, *m.colour)
@@ -2269,29 +2304,36 @@ class Texturing:
         regions = self.regions[family]
         src_w, src_h = self.src_sizes[family]
         dst_w, dst_h = self.size
-        u_raw = raw_uv0[:, :, 0] * x_scale + x_off
-        v_raw = raw_uv0[:, :, 1] * y_scale + y_off
-        # Match scalar min(1.0, max(0.0, x)) which clamps NaN to 0.0 (np.clip preserves NaN).
-        u = np.where(np.isnan(u_raw), 0.0, np.clip(u_raw, 0.0, 1.0))
-        v = np.where(np.isnan(v_raw), 0.0, np.clip(v_raw, 0.0, 1.0))
+        if not is_tw:
+            # Match scalar min(1.0, max(0.0, x)) which clamps NaN to 0.0 (np.clip preserves NaN).
+            u = np.where(np.isnan(u), 0.0, np.clip(u, 0.0, 1.0))
+            v = np.where(np.isnan(v), 0.0, np.clip(v, 0.0, 1.0))
         own = self._sub_owners(sub_id)
         if isinstance(own, int):
             r = regions[own]
             sc = self._scale_of(r)
             mx = (r.dst[0] + PAD + (u * src_w - r.src[0]) * sc) / dst_w
             my = (r.dst[1] + PAD + (v * src_h - r.src[1]) * sc) / dst_h
-            return keep, np.stack((mx, my), axis=2), None, ((family, own),)
-        reg_idx = np.fromiter((own[int(k)] for k in k_arr.tolist()), dtype=np.int32, count=len(k_arr))
-        scales = np.array([self._scale_of(r) for r in regions], dtype=np.float64)
-        dst_x = np.array([r.dst[0] for r in regions], dtype=np.float64)
-        dst_y = np.array([r.dst[1] for r in regions], dtype=np.float64)
-        src_x = np.array([r.src[0] for r in regions], dtype=np.float64)
-        src_y = np.array([r.src[1] for r in regions], dtype=np.float64)
-        sc = scales[reg_idx][:, None]
-        mx = (dst_x[reg_idx][:, None] + PAD + (u * src_w - src_x[reg_idx][:, None]) * sc) / dst_w
-        my = (dst_y[reg_idx][:, None] + PAD + (v * src_h - src_y[reg_idx][:, None]) * sc) / dst_h
-        tags = tuple((family, i) for i in range(len(regions)))
-        return keep, np.stack((mx, my), axis=2), reg_idx, tags
+            if not is_tw:
+                return keep, np.stack((mx, my), axis=2), None, ((family, own),)
+            reg_arr = np.full(len(tx), own, dtype=np.int64)
+        else:
+            reg_idx = np.fromiter((own[int(k)] for k in k_arr.tolist()), dtype=np.int32, count=len(k_arr))
+            scales = np.array([self._scale_of(r) for r in regions], dtype=np.float64)
+            dst_x = np.array([r.dst[0] for r in regions], dtype=np.float64)
+            dst_y = np.array([r.dst[1] for r in regions], dtype=np.float64)
+            src_x = np.array([r.src[0] for r in regions], dtype=np.float64)
+            src_y = np.array([r.src[1] for r in regions], dtype=np.float64)
+            sc = scales[reg_idx][:, None]
+            mx = (dst_x[reg_idx][:, None] + PAD + (u * src_w - src_x[reg_idx][:, None]) * sc) / dst_w
+            my = (dst_y[reg_idx][:, None] + PAD + (v * src_h - src_y[reg_idx][:, None]) * sc) / dst_h
+            if not is_tw:
+                tags = tuple((family, i) for i in range(len(regions)))
+                return keep, np.stack((mx, my), axis=2), reg_idx, tags
+            reg_arr = reg_idx.astype(np.int64)
+        uniq_rows, tag_ids = np.unique(np.column_stack((reg_arr, tx, ty)), axis=0, return_inverse=True)
+        tags = tuple((family, int(r), (int(cx), int(cy))) for r, cx, cy in uniq_rows.tolist())
+        return keep, np.stack((mx, my), axis=2), tag_ids.astype(np.int32), tags
 
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs) -> tuple[list, object]:
         """Atlas UVs for one triangle of a textured subsection (forza UVs

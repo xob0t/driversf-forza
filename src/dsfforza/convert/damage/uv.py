@@ -77,6 +77,47 @@ def closest_on_triangles(p, corners):
     return d, np.stack((b0, b1, b2), axis=1)
 
 
+def _closest_non_vertex(idx_r, d1, d2, d3, d4, d5, d6, b0, b1, b2) -> None:
+    d1r = d1.ravel()[idx_r]
+    d2r = d2.ravel()[idx_r]
+    d3r = d3.ravel()[idx_r]
+    d4r = d4.ravel()[idx_r]
+    d5r = d5.ravel()[idx_r]
+    d6r = d6.ravel()[idx_r]
+    b0f, b1f, b2f = b0.ravel(), b1.ravel(), b2.ravel()
+    vc, vb, va = d1r * d4r - d3r * d2r, d5r * d2r - d1r * d6r, d3r * d6r - d5r * d4r
+    m4 = (vc <= 0) & (d1r >= 0) & (d3r <= 0)
+    if m4.any():
+        d1c, d3c = d1r[m4], d3r[m4]
+        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
+        i4 = idx_r[m4]
+        b0f[i4], b1f[i4] = 1.0 - t3, t3
+    rem_r = ~m4
+    m5 = rem_r & (vb <= 0) & (d2r >= 0) & (d6r <= 0)
+    if m5.any():
+        d2c, d6c = d2r[m5], d6r[m5]
+        t4 = np.divide(d2c, d2c - d6c, out=np.zeros_like(d2c), where=d2c != d6c)
+        i5 = idx_r[m5]
+        b0f[i5], b2f[i5] = 1.0 - t4, t4
+        rem_r &= ~m5
+    e, f = d4r - d3r, d5r - d6r
+    m6 = rem_r & (va <= 0) & (e >= 0) & (f >= 0)
+    if m6.any():
+        ec, fc = e[m6], f[m6]
+        ef = ec + fc
+        t5 = np.divide(ec, ef, out=np.zeros_like(ec), where=ef != 0)
+        i6 = idx_r[m6]
+        b1f[i6], b2f[i6] = 1.0 - t5, t5
+        rem_r &= ~m6
+    if rem_r.any():
+        vac, vbc, vcc = va[rem_r], vb[rem_r], vc[rem_r]
+        denom = vac + vbc + vcc
+        v = np.divide(vbc, denom, out=np.zeros_like(vac), where=denom != 0)
+        w = np.divide(vcc, denom, out=np.zeros_like(vac), where=denom != 0)
+        i7 = idx_r[rem_r]
+        b0f[i7], b1f[i7], b2f[i7] = 1.0 - v - w, v, w
+
+
 def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     """closest_on_triangle over component arrays: (squared distance, barycentric u, v, w)."""
     px, py, pz = p
@@ -93,10 +134,8 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     cpx, cpy, cpz = px - cx, py - cy, pz - cz
     d5 = abx * cpx + aby * cpy + abz * cpz
     d6 = acx * cpx + acy * cpy + acz * cpz
-    vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
-    e, f = d4 - d3, d5 - d6
     # Disjoint Voronoi masks in exact branch priority order (vertex A -> B -> C -> AB -> AC -> BC -> interior).
-    # Evaluating interior division only on the ~10-15% interior pairs avoids 85%+ of divisions.
+    # Compute vc/vb/va only on non-vertex pairs (~50%) and divisions only on active edge/interior pairs.
     b0 = np.zeros_like(d1)
     b1 = np.zeros_like(d1)
     b2 = np.zeros_like(d1)
@@ -112,31 +151,9 @@ def _closest(p, ax, ay, az, bx, by, bz, cx, cy, cz, edges=None):
     if m3.any():
         b2[m3] = 1.0
         rem &= ~m3
-    m4 = rem & (vc <= 0) & (d1 >= 0) & (d3 <= 0)
-    if m4.any():
-        d1c, d3c = d1[m4], d3[m4]
-        t3 = np.divide(d1c, d1c - d3c, out=np.zeros_like(d1c), where=d1c != d3c)
-        b0[m4], b1[m4] = 1.0 - t3, t3
-        rem &= ~m4
-    m5 = rem & (vb <= 0) & (d2 >= 0) & (d6 <= 0)
-    if m5.any():
-        d2c, d6c = d2[m5], d6[m5]
-        t4 = np.divide(d2c, d2c - d6c, out=np.zeros_like(d2c), where=d2c != d6c)
-        b0[m5], b2[m5] = 1.0 - t4, t4
-        rem &= ~m5
-    m6 = rem & (va <= 0) & (e >= 0) & (f >= 0)
-    if m6.any():
-        ec, fc = e[m6], f[m6]
-        ef = ec + fc
-        t5 = np.divide(ec, ef, out=np.zeros_like(ec), where=ef != 0)
-        b1[m6], b2[m6] = 1.0 - t5, t5
-        rem &= ~m6
-    if rem.any():
-        vac, vbc, vcc = va[rem], vb[rem], vc[rem]
-        denom = vac + vbc + vcc
-        v = np.divide(vbc, denom, out=np.zeros_like(vac), where=denom != 0)
-        w = np.divide(vcc, denom, out=np.zeros_like(vac), where=denom != 0)
-        b0[rem], b1[rem], b2[rem] = 1.0 - v - w, v, w
+    idx_r = np.flatnonzero(rem)
+    if len(idx_r):
+        _closest_non_vertex(idx_r, d1, d2, d3, d4, d5, d6, b0, b1, b2)
     dx = px - (b0 * ax + b1 * bx + b2 * cx)
     dy = py - (b0 * ay + b1 * by + b2 * cy)
     dz = pz - (b0 * az + b1 * bz + b2 * cz)

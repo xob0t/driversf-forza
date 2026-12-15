@@ -613,15 +613,36 @@ def _quant_axis_chunk(quant_cache, ax_proj, sf, idx: int, sign: float, origin: f
 
 
 def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
-    """Compute exact sampled min/max along each unique axis in one streaming pass."""
+    """Compute exact sampled min/max along each unique axis by sampling only triangles
+    near the vertex extrema along any axis (convex combinations stay within vertex bounds
+    up to floating-point rounding, so non-extreme triangles cannot set any sampled extremum)."""
+    import numpy as np
+
     minmax = entry.get("ax_minmax")
     if minmax is not None:
         return minmax
     occ_c = entry["occ"]
+    n_tris = len(occ_c)
+    if n_tris == 0:
+        minmax = dict.fromkeys(range(len(axis_vecs)), (math.inf, -math.inf))
+        entry["ax_minmax"] = minmax
+        return minmax
+    verts = occ_c.reshape(-1, 3)
+    vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
+    extreme = np.zeros(n_tris, dtype=bool)
+    for vec in axis_vecs:
+        vp = _project_axis(verts, vcols, vec).reshape(n_tris, 3)
+        tmin = vp.min(axis=1)
+        tmax = vp.max(axis=1)
+        gmin = float(tmin.min())
+        gmax = float(tmax.max())
+        tol = 1e-6 * max(1.0, abs(gmin), abs(gmax))
+        extreme |= (tmin <= gmin + tol) | (tmax >= gmax - tol)
+    ext_tris = occ_c[extreme] if extreme.any() else occ_c
     lo = [math.inf] * len(axis_vecs)
     hi = [-math.inf] * len(axis_vecs)
-    for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
-        pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+    for start in range(0, len(ext_tris), _OCC_TRI_CHUNK):
+        pts = _surface_points(ext_tris[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
         if not len(pts):
             continue
         pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
@@ -688,10 +709,9 @@ def _occ_view_buffer(entry: dict, vi: int, view_axes, axis_vecs, inv_px: float):
     hit = entry["views"].get(vi)
     if hit is not None:
         return hit
-    # Batch cardinal views (0..4) in one streaming pass, and oblique views (5..) in one pass
-    # if any probe survives the cardinal pass.
-    batch = list(range(min(5, len(view_axes)))) if vi < 5 else list(range(5, len(view_axes)))
-    _fill_occ_views(entry, batch, view_axes, axis_vecs, inv_px)
+    # Build all views in a single streaming pass so `_surface_points` runs once per mesh
+    # rather than twice (hidden trim/exposed triangles almost always reach the oblique views).
+    _fill_occ_views(entry, list(range(len(view_axes))), view_axes, axis_vecs, inv_px)
     return entry["views"][vi]
 
 
@@ -712,6 +732,30 @@ def _sample_with_hole_fill(buffer, py, px):
         b = b.copy()
         b[holes] = near
     return b
+
+
+def _tris_overlapping_need(occ_c, need, x0: float, y0: float, inv_px: float, rx_ax, uy_ax):
+    """Return the subset of `occ_c` whose padded 2D vertex bbox overlaps `need`."""
+    import numpy as np
+
+    h, w = need.shape
+    cs = np.zeros((h + 1, w + 1), dtype=np.int32)
+    np.cumsum(need, axis=0, out=cs[1:, 1:])
+    np.cumsum(cs[1:, 1:], axis=1, out=cs[1:, 1:])
+    occ_v = occ_c.reshape(-1, 3)
+    vcols = (occ_v[:, 0], occ_v[:, 1], occ_v[:, 2])
+    r_vec, sr = rx_ax
+    u_vec, su = uy_ax
+    vr = _project_axis(occ_v, vcols, r_vec).reshape(-1, 3)
+    vu = _project_axis(occ_v, vcols, u_vec).reshape(-1, 3)
+    vx_min, vx_max = (vr.min(axis=1), vr.max(axis=1)) if sr > 0.0 else (-vr.max(axis=1), -vr.min(axis=1))
+    vy_min, vy_max = (vu.min(axis=1), vu.max(axis=1)) if su > 0.0 else (-vu.max(axis=1), -vu.min(axis=1))
+    tx0 = np.clip(np.floor((vx_min - x0) * inv_px).astype(np.int32) - 1, 0, w - 1)
+    tx1 = np.clip(np.ceil((vx_max - x0) * inv_px).astype(np.int32) + 1, 0, w - 1)
+    ty0 = np.clip(np.floor((vy_min - y0) * inv_px).astype(np.int32) - 1, 0, h - 1)
+    ty1 = np.clip(np.ceil((vy_max - y0) * inv_px).astype(np.int32) + 1, 0, h - 1)
+    overlaps = cs[ty1 + 1, tx1 + 1] - cs[ty0, tx1 + 1] - cs[ty1 + 1, tx0] + cs[ty0, tx0] > 0
+    return occ_c[overlaps]
 
 
 def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axis_vecs, inv_px):
@@ -752,8 +796,9 @@ def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axi
     if ekeep.any():
         np.minimum.at(buf, eflat[ekeep], ez[ekeep])
     if occ_c is not None and len(occ_c):
-        for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
-            pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+        occ_need = _tris_overlapping_need(occ_c, need, x0, y0, inv_px, (axis_vecs[ri], sr), (axis_vecs[ui], su))
+        for start in range(0, len(occ_need), _OCC_TRI_CHUNK):
+            pts = _surface_points(occ_need[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
             if not len(pts):
                 continue
             pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
@@ -803,9 +848,21 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
         use_cached = False
         if occ_entry is not None:
-            occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
-            if ep_x0 >= x0 and ep_x1 <= x1 and ep_y0 >= y0 and ep_y1 <= y1:
-                use_cached = True
+            hit = occ_entry["views"].get(vi)
+            if hit is not None:
+                occ_buf, x0, x1, y0, y1, w, h = hit
+                if ep_x0 >= x0 and ep_x1 <= x1 and ep_y0 >= y0 and ep_y1 <= y1:
+                    use_cached = True
+            else:
+                ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+                (_di, _sd), (ri, sr), (ui, su) = view_ax
+                rx_min, rx_max = ax_minmax[ri]
+                uy_min, uy_max = ax_minmax[ui]
+                ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
+                oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
+                if ep_x0 >= ox0 and ep_x1 <= ox1 and ep_y0 >= oy0 and ep_y1 <= oy1:
+                    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+                    use_cached = True
         if use_cached:
             pp = probes[todo].reshape(-1, 3) @ basis_t
             px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)

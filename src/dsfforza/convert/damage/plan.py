@@ -79,6 +79,50 @@ VOTE_RINGS = (1, 2, 3, 5, 7)  # DamagePlan._votes: rings (at most 7) up to which
 _PIN_NEIGHBORS = tuple(itertools.product((-1, 0, 1), repeat=3))
 
 
+def _group_seam_cells(users: dict, near: float) -> dict:
+    """Union-find parent map linking near-coincident positions belonging to different panel sets."""
+    near2 = near * near
+    cell: dict[tuple[int, int, int], list] = defaultdict(list)
+    for key in users:
+        cell[(int(key[0] // near), int(key[1] // near), int(key[2] // near))].append(key)
+    cell_uniform = {
+        ck: (users[b[0]] if all(users[k] == users[b[0]] for k in b[1:]) else None) for ck, b in cell.items()
+    }
+    parent: dict = {}
+
+    def find(k):
+        while parent.get(k, k) != k:
+            parent[k] = parent.get(parent[k], parent[k])
+            k = parent[k]
+        return k
+
+    def union_bucket(a_keys, b_keys, *, same_cell: bool) -> None:
+        for i, key in enumerate(a_keys):
+            pairs = users[key]
+            kx, ky, kz = key
+            for other in b_keys[i + 1 :] if same_cell else b_keys:
+                if users[other] != pairs:
+                    ex, ey, ez = kx - other[0], ky - other[1], kz - other[2]
+                    if ex * ex + ey * ey + ez * ez <= near2:
+                        ra, rb = find(key), find(other)
+                        if ra != rb:
+                            parent[max(ra, rb)] = min(ra, rb)
+
+    fwd13 = tuple(off for off in itertools.product((-1, 0, 1), repeat=3) if off > (0, 0, 0))
+    cell_get = cell.get
+    for ck, bucket in cell.items():
+        cx, cy, cz = ck
+        u_a = cell_uniform[ck]
+        if u_a is None:
+            union_bucket(bucket, bucket, same_cell=True)
+        for dx, dy, dz in fwd13:
+            nb_ck = (cx + dx, cy + dy, cz + dz)
+            other_bucket = cell_get(nb_ck)
+            if other_bucket is not None and not (u_a is not None and cell_uniform[nb_ck] == u_a):
+                union_bucket(bucket, other_bucket, same_cell=False)
+    return parent
+
+
 class _LazyTriCells:
     """Dict-like wrapper around a triangle cell grid built lazily on first lookup."""
 
@@ -295,7 +339,7 @@ class DamagePlan:
         self._seam_written: set = set()  # (field, position) given a shared crushed position
         self._seam_rep: dict = {}  # quantised position -> its near-coincident group's position
         self._seam_paint: set = set()  # quantised positions on body paint (the outer skin)
-        self._pins: dict = {}  # pair -> Grid of its pinned seam positions (current LOD)
+        self._pin_near: dict = {}  # pair -> {cell: [pinned seam points in 27-cell neighborhood]}
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
 
@@ -1044,7 +1088,7 @@ class DamagePlan:
             self.boxes.clear()
             self._boxes_lod = lod
         self._seam = self._seam_map(sections, lod, assign)
-        self._pins, self._pin_near = self._pin_map(f)
+        self._pin_near = self._pin_map(f)
         self._pin_cache: dict[tuple, float] = {}
         kwargs["exposed"] = True  # split_exposed's subsections: UV0/sky from the host (_expose)
         # Group (k, tri) by (pair, id(sub)) once instead of rescanning all body triangles per panel.
@@ -1167,12 +1211,9 @@ class DamagePlan:
         # Near-coincident positions of different panels (separate Forza shells
         # that touch) are seams too: such positions are grouped, and every
         # member takes the group's panels and its first position's crush.
-        near = SEAM_NEAR * POSITION_UNITS
-        near2 = near * near
-        cell = defaultdict(list)
-        for key in users:
-            cell[(int(key[0] // near), int(key[1] // near), int(key[2] // near))].append(key)
-        parent = {}
+        # Cell-pair iteration over the 14 forward/self neighbor offsets, skipping any pair of
+        # cells whose vertices all belong to the exact same single panel set (95%+ of cells).
+        parent = _group_seam_cells(users, SEAM_NEAR * POSITION_UNITS)
 
         def find(k):
             while parent.get(k, k) != k:
@@ -1180,22 +1221,6 @@ class DamagePlan:
                 k = parent[k]
             return k
 
-        nb27 = tuple(itertools.product((-1, 0, 1), repeat=3))
-        cell_get = cell.get
-        for key, pairs in users.items():
-            kx, ky, kz = key
-            cx, cy, cz = int(kx // near), int(ky // near), int(kz // near)
-            for dx, dy, dz in nb27:
-                bucket = cell_get((cx + dx, cy + dy, cz + dz))
-                if bucket is None:
-                    continue
-                for other in bucket:
-                    if other != key and users[other] != pairs:
-                        ex, ey, ez = kx - other[0], ky - other[1], kz - other[2]
-                        if ex * ex + ey * ey + ez * ez <= near2:
-                            a, b = find(key), find(other)
-                            if a != b:
-                                parent[max(a, b)] = min(a, b)
         groups = defaultdict(set)
         for key in list(parent):
             root = find(key)
@@ -1270,11 +1295,10 @@ class DamagePlan:
         m = motion.get(frozenset((self.panels[a].role, self.panels[b].role)))
         return m is None or m <= SEAM_STILL
 
-    def _pin_map(self, f: HostField) -> tuple[dict, dict]:
-        """(pair -> {cell: [placed points]}, pair -> set of cells within 1 neighbor of a pin)."""
+    def _pin_map(self, f: HostField) -> dict:
+        """pair -> {near_cell: [placed pinned seam points in 27 neighbors]}."""
         motion = self._border_motion(f)
-        pins = defaultdict(lambda: defaultdict(list))
-        near: dict[tuple, set[tuple[int, int, int]]] = defaultdict(set)
+        near: dict[tuple, dict[tuple[int, int, int], list]] = defaultdict(lambda: defaultdict(list))
         count = 0
         for key, pairs in self._seam.items():
             if key not in self._seam_paint and not any(
@@ -1289,41 +1313,32 @@ class DamagePlan:
             )
             cx, cy, cz = ck
             for pair in pairs:
-                bucket = pins[pair][ck]
-                if not bucket:
-                    nset = near[pair]
-                    for dx, dy, dz in _PIN_NEIGHBORS:
-                        nset.add((cx + dx, cy + dy, cz + dz))
-                bucket.append(p)
+                nmap = near[pair]
+                for dx, dy, dz in _PIN_NEIGHBORS:
+                    nmap[(cx + dx, cy + dy, cz + dz)].append(p)
             count += 1
         self.report.setdefault("pinned_seam_positions", []).append(count)
-        return pins, near
+        return near
 
     def _pin_weight(self, pair, p) -> float:
         """0 on a pinned seam of `pair`, rising smoothly to 1 at SEAM_REACH from it."""
-        cells = self._pins.get(pair)
-        if not cells:
+        nmap = self._pin_near.get(pair)
+        if not nmap:
             return 1.0
         px, py, pz = p
         inv_r = 1.0 / SEAM_REACH
-        ck = (int(math.floor(px * inv_r)), int(math.floor(py * inv_r)), int(math.floor(pz * inv_r)))
-        if ck not in self._pin_near[pair]:
+        pts = nmap.get((int(math.floor(px * inv_r)), int(math.floor(py * inv_r)), int(math.floor(pz * inv_r))))
+        if pts is None:
             return 1.0
         ckey = (pair, p)
         cached = self._pin_cache.get(ckey)
         if cached is not None:
             return cached
-        cx, cy, cz = ck
         best2 = SEAM_REACH * SEAM_REACH
-        cells_get = cells.get
-        for dx, dy, dz in _PIN_NEIGHBORS:
-            bucket = cells_get((cx + dx, cy + dy, cz + dz))
-            if bucket is None:
-                continue
-            for qx, qy, qz in bucket:
-                ex, ey, ez = px - qx, py - qy, pz - qz
-                d2 = ex * ex + ey * ey + ez * ez
-                best2 = min(best2, d2)
+        for qx, qy, qz in pts:
+            ex, ey, ez = px - qx, py - qy, pz - qz
+            d2 = ex * ex + ey * ey + ez * ez
+            best2 = min(best2, d2)
         t = math.sqrt(best2) * inv_r
         val = t * t * (3 - 2 * t)
         self._pin_cache[ckey] = val

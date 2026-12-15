@@ -381,37 +381,55 @@ class Grid:
         ustart = (np.cumsum(ucount) - ucount)[inv]
         return upts, ustart, ucount[inv]
 
+    def _filter_nearest_chunk(self, sel, g, d2, j, rmax: int, want: int, last, reach, *, every: bool):
+        """Evaluate distances and ring-boundary guards, filtering out far candidates before sorting."""
+        cell, slack, m = self.cell, NEAREST_SLACK, len(sel)
+        nonfin = ~np.isfinite(d2)
+        d = np.sqrt(d2, out=d2)
+        near_b = (d > 0.0) & (np.abs(d - np.rint(d / cell) * cell) <= slack)
+        bad_mask = nonfin | near_b
+        bad = (
+            np.bincount(g, weights=bad_mask.astype(np.float64), minlength=m) > 0
+            if bad_mask.any()
+            else np.zeros(m, bool)
+        )
+        if every:
+            done = ~bad
+            o = np.flatnonzero(done[g])
+            return [sel[bad]], [], done, g[o], d[o], j[o]
+        max_d = rmax * cell
+        cnt_in = np.bincount(g, weights=(d <= max_d - slack).astype(np.float64), minlength=m)
+        done = ~bad & (cnt_in >= want)
+        later = ~bad & ~done
+        undec = []
+        if later.any():
+            reach[sel[later]] = np.minimum(last[sel[later]], rmax * 2 + 1)
+            undec.append(sel[later])
+        sub = np.flatnonzero(done[g] & (d <= max_d + 4.0 * slack))
+        return [sel[bad]], undec, done, g[sub], d[sub], j[sub]
+
     def _score_nearest_chunk(
         self, sel, n, q_xyz, p_xyz, j, rmax: int, k: int, want: int, last, reach, out_d, out_i, out_c, *, every: bool
     ):
         """Score one chunk of candidate pairs; returns (slow_indices, undecided_indices)."""
         qx, qy, qz = q_xyz
         px, py, pz = p_xyz
-        cell, slack, m = self.cell, NEAREST_SLACK, len(sel)
+        slack, m = NEAREST_SLACK, len(sel)
         g = np.repeat(np.arange(m), n)
         qg = sel[g]
-        dx, dy, dz = qx[qg] - px[j], qy[qg] - py[j], qz[qg] - pz[j]
-        d = np.sqrt(dx * dx + dy * dy + dz * dz)
-        near_b = (d > 0.0) & (np.abs(d - np.rint(d / cell) * cell) <= slack)
-        bad = np.bincount(g, weights=(~np.isfinite(d) | near_b).astype(np.float64), minlength=m) > 0
-        slow_out = [sel[bad]]
-        undec_out = []
-        if every:
-            done = ~bad
-            o = np.flatnonzero(done[g])
-        else:
-            max_d = rmax * cell
-            cnt_in = np.bincount(g, weights=(d <= max_d - slack).astype(np.float64), minlength=m)
-            done = ~bad & (cnt_in >= want)
-            later = ~bad & ~done
-            if later.any():
-                reach[sel[later]] = np.minimum(last[sel[later]], rmax * 2 + 1)
-                undec_out.append(sel[later])
-            o = np.flatnonzero(done[g] & (d <= max_d + 4.0 * slack))
-        if not len(o):
+        dx = qx[qg] - px[j]
+        dy = qy[qg] - py[j]
+        dz = qz[qg] - pz[j]
+        d2 = dx * dx
+        d2 += dy * dy
+        d2 += dz * dz
+        slow_out, undec_out, done, g_o, d_o, j_o = self._filter_nearest_chunk(
+            sel, g, d2, j, rmax, want, last, reach, every=every
+        )
+        if not len(g_o):
             return slow_out, undec_out
-        o = o[np.lexsort((j[o], d[o], g[o]))]
-        gk, dk, jk = g[o], d[o], j[o]
+        ord_o = np.lexsort((j_o, d_o, g_o))
+        gk, dk, jk = g_o[ord_o], d_o[ord_o], j_o[ord_o]
         cnt = np.bincount(gk, minlength=m)
         at = np.cumsum(cnt) - cnt
         over = done & (cnt > k)

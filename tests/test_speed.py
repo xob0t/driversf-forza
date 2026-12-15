@@ -1210,3 +1210,303 @@ def test_clear_car_caches_clears_glass_loaded_chnk_trim_and_paint():
         assert paint.swatch_albedo.cache_info().currsize == 0
     finally:
         glass._LIBRARY.pop("__test__", None)
+
+
+def test_tile_wrapped_sub_uv_batch_matches_scalar():
+    """Texturing._sub_uv_tile_wrapped matches TileWrapped.triangle and .tile across tiles and collapse."""
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+
+    rng = np.random.default_rng(7)
+    raw = rng.uniform(-3.5, 4.5, (64, 3, 2))
+    raw[0, 0, 0] = 0.0
+    raw[1, :, 0] = [1.0, 1.0, 1.0]
+    raw[2, :, 1] = [-2.0, -2.0, -2.0]
+    dummy = dm.Texturing.__new__(dm.Texturing)
+    for collapse in (None, (0, 0.375), (1, 0.625)):
+        tw = dm.TileWrapped(
+            technique="textured_reflector",
+            role="textured",
+            family="lights",
+            kind="textured",
+            bounds=(0.0, 0.0, 1.0, 1.0),
+            uv_transform=(0.1, 1.5, -0.2, 2.0),
+            collapse=collapse,
+        )
+        x_off, x_scale, y_off, y_scale = tw.uv_transform
+        u_raw = raw[:, :, 0] * x_scale + x_off
+        v_raw = raw[:, :, 1] * y_scale + y_off
+        u, v, tx, ty = dummy._sub_uv_tile_wrapped(tw, u_raw, v_raw)
+        for i in range(len(raw)):
+            tri_raw = [(float(raw[i, j, 0]), float(raw[i, j, 1])) for j in range(3)]
+            want_tile = tw.tile(tri_raw)
+            want_uv = tw.triangle(tri_raw)
+            assert (int(tx[i]), int(ty[i])) == want_tile
+            for j in range(3):
+                assert (float(u[i, j]), float(v[i, j])) == want_uv[j]
+
+    # Python 3.13 compensated sum() boundary: [1.0, -2**-54, -1.0] sums to -2**-54 (< 0)
+    # under compensated summation but 0.0 under naive left-to-right float addition.
+    tw_id = dm.TileWrapped(
+        technique="textured_reflector",
+        role="textured",
+        family="lights",
+        kind="textured",
+        bounds=(0.0, 0.0, 1.0, 1.0),
+        uv_transform=(0.0, 1.0, 0.0, 1.0),
+    )
+    edge = np.array([[[1.0, 1.0], [-(2.0**-54), -(2.0**-54)], [-1.0, -1.0]]], dtype=np.float64)
+    u_e, v_e, tx_e, ty_e = dummy._sub_uv_tile_wrapped(tw_id, edge[:, :, 0], edge[:, :, 1])
+    tri_edge = [(float(edge[0, j, 0]), float(edge[0, j, 1])) for j in range(3)]
+    assert (int(tx_e[0]), int(ty_e[0])) == tw_id.tile(tri_edge) == (-1, -1)
+    assert [(float(u_e[0, j]), float(v_e[0, j])) for j in range(3)] == tw_id.triangle(tri_edge)
+
+    # Full sub_uv_batch with dropped triangle, multiple atlas owners, and collapse.
+    class _FakeSub:
+        pass
+
+    sub = _FakeSub()
+    tw_multi = dm.TileWrapped(
+        technique="textured_reflector",
+        role="textured",
+        family="lights",
+        kind="textured",
+        bounds=(0.0, 0.0, 1.0, 1.0),
+        uv_transform=(0.0, 1.0, 0.0, 1.0),
+        collapse=(0, 0.25),
+    )
+    r0 = dm.Region("lights", (0, 0, 128, 128))
+    r0.dst = (0, 0, 130, 130)
+    r1 = dm.Region("lights", (128, 0, 256, 128))
+    r1.dst = (130, 0, 260, 130)
+    tx_obj = dm.Texturing.__new__(dm.Texturing)
+    tx_obj.size = (512, 512)
+    tx_obj.regions = {"lights": [r0, r1]}
+    tx_obj.src_sizes = {"lights": (256, 256)}
+    tx_obj.scale = {"lights": 1.0}
+    tx_obj.scales = {}
+    tx_obj.dropped = {(id(sub), 1)}
+    tx_obj._dropped_by_sub = None
+    tx_obj.owners = {(id(sub), 0): 0, (id(sub), 2): 1}
+    tx_obj._owners_by_sub = None
+    tx_obj.submaterial = lambda _sec, _sub: tw_multi
+    tx_obj.material = lambda _sec, _sub: "lights"
+    k_arr = np.array([0, 1, 2], dtype=np.int64)
+    raw_batch = np.array(
+        [
+            [[0.1, 0.2], [0.2, 0.3], [0.3, 0.4]],
+            [[0.5, 0.5], [0.6, 0.5], [0.5, 0.6]],
+            [[0.7, 1.2], [0.8, 1.3], [0.9, 1.4]],
+        ],
+        dtype=np.float64,
+    )
+    keep, uvs_b, tag_ids, tags = tx_obj.sub_uv_batch(None, sub, k_arr, raw_batch)
+    assert keep.tolist() == [True, False, True]
+    assert len(uvs_b) == 2
+    assert tags[tag_ids[0]] == ("lights", 0, (0, 0))
+    assert tags[tag_ids[1]] == ("lights", 1, (0, 1))
+
+
+def test_lenses_neighbours_float32_boundary_and_large_grid_nearest():
+    """lenses._neighbours matches np.linalg.norm on float32 radius boundary;
+    Grid.nearest_arrays matches Grid.nearest across large grids including ring boundaries."""
+    import numpy as np
+
+    from dsfforza.convert import lenses
+    from dsfforza.convert.damage import core as dc
+
+    # Float32 boundary case: nextafter(1.0, 0.0)^2 + 0.75^2 < 1.25^2 while norm rounds to 1.25.
+    p32 = np.array(
+        [[0.0, 0.0, 0.0], [np.nextafter(np.float32(1.0), np.float32(0.0)), np.float32(0.75), np.float32(0.0)]],
+        dtype=np.float32,
+    )
+    radius = 1.25
+    want_mask = np.linalg.norm(p32[:, None, :] - p32[None, :, :], axis=2) < radius
+    got_mask = np.zeros((2, 2), dtype=bool)
+    for rows, cols, m in lenses._neighbours(p32, radius):
+        got_mask[np.ix_(rows, cols)] = m
+    assert np.array_equal(got_mask, want_mask)
+
+    # Large Grid (> _DIRECT_LIMIT) including exact ring-boundary distance (2, 2, 1) -> d = 3.
+    rng = np.random.default_rng(99)
+    pts = [(2.0, 2.0, 1.0), (0.3, 0.0, 0.0), (0.0, 0.4, 0.0)] + [tuple(v) for v in rng.uniform(-5.0, 5.0, (2200, 3))]
+    grid = dc.Grid(pts, list(range(len(pts))), cell=1.0)
+    queries = [(0.0, 0.0, 0.0)] + [tuple(v) for v in rng.uniform(-4.5, 4.5, (60, 3))]
+    dists, idxs, counts = grid.nearest_arrays(queries, k=2)
+    off = 0
+    for qi, q in enumerate(queries):
+        ref = grid.nearest(q, k=2)
+        c = int(counts[qi])
+        assert c == len(ref)
+        for j in range(c):
+            assert int(idxs[off + j]) == ref[j][1]
+            if qi == 0:
+                assert float(dists[off + j]) == ref[j][0]
+            else:
+                assert abs(float(dists[off + j]) - ref[j][0]) < 1e-12
+        off += c
+
+
+def test_digital_dash_blur_strip_boundary_and_visibility_tie():
+    """digital_dash._blur matches naive float32 box blur across strip boundaries (> _BLUR_STRIP rows),
+    and cockpit.visibility._raster breaks equal-depth ties identically across chunk boundaries."""
+    import numpy as np
+
+    from dsfforza.convert import digital_dash as dd
+    from dsfforza.convert.cockpit import visibility as vis
+
+    rng = np.random.default_rng(17)
+    arr = rng.uniform(0.0, 1.0, (220, 64, 3)).astype(np.float32)
+    weight = (rng.uniform(0.0, 1.0, (220, 64)) > 0.1).astype(np.float32)
+    sigma = 1.5
+    got = dd._blur(arr, weight, sigma)
+    # Naive float32 Gaussian reference with exact same left-to-right sum order (no strip tiling).
+    r = int(math.ceil(3 * sigma))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
+    buf = np.concatenate([arr * weight[..., None], weight[..., None]], axis=-1)
+    p0 = np.pad(buf, ((r, r), (0, 0), (0, 0)))
+    acc0 = np.zeros_like(buf)
+    for t, kv in enumerate(k):
+        acc0 += kv * p0[t : t + arr.shape[0]]
+    p1 = np.pad(acc0, ((0, 0), (r, r), (0, 0)))
+    acc1 = np.zeros_like(buf)
+    for t, kv in enumerate(k):
+        acc1 += kv * p1[:, t : t + arr.shape[1]]
+    w_out = acc1[..., 3:4]
+    ref = np.where(w_out > 0, acc1[..., :3] / np.where(w_out > 0, w_out, 1.0), 0.0).astype(np.float32)
+    assert np.array_equal(got, ref)
+
+    # Equal-depth tie spanning chunks: earlier triangle index must win regardless of tile size/order.
+    parts = np.array(
+        [
+            [[0.0, 0.0, 0.5], [20.0, 0.0, 0.5], [0.0, 20.0, 0.5]],
+            [[0.0, 0.0, 0.5], [4.0, 0.0, 0.5], [0.0, 4.0, 0.5]],
+        ],
+        dtype=np.float64,
+    )
+    depth = np.zeros(32 * 32, dtype=np.float64)
+    ids = np.full(32 * 32, -1, dtype=np.int64)
+    vis._raster(parts, np.array([10, 20], dtype=np.int64), 32, depth, ids=ids, chunk=4)
+    # Tri 0 (large, owner 10) and Tri 1 (small, owner 20) share exact w=0.5 on [0..4, 0..4]:
+    # smaller index (Tri 0, owner 10) wins every tied pixel.
+    assert set(ids[ids >= 0].tolist()) == {10}
+
+
+def test_pin_weight_negative_cell_boundaries():
+    """DamagePlan._pin_weight with pre-gathered 27-neighbor cells matches exact distance across negative cells."""
+    import math
+
+    from dsfforza.convert.damage import plan as dp
+
+    plan = dp.DamagePlan.__new__(dp.DamagePlan)
+    plan._seam = {
+        (-1, -1, -1): ((0, 1), (0, 2)),
+        (-500, -500, -500): ((0, 1), (0, 2)),
+    }
+    plan._seam_paint = set(plan._seam)
+    plan._border_motion = lambda _f: {}
+    plan.report = {}
+    plan._pin_near = plan._pin_map(None)
+    plan._pin_cache = {}
+    pts = [tuple(c / dp.POSITION_UNITS for c in k) for k in plan._seam]
+    for p in ((0.0, 0.0, 0.0), (-0.01, -0.01, -0.01), (-0.12, -0.12, -0.12), (-0.5, -0.5, -0.5)):
+        got = plan._pin_weight((0, 1), p)
+        best = min(dp.SEAM_REACH, *(math.dist(p, q) for q in pts))
+        t = best / dp.SEAM_REACH
+        want = t * t * (3 - 2 * t)
+        assert abs(got - want) < 1e-12
+
+
+def test_group_seam_cells_matches_brute_force():
+    """damage.plan._group_seam_cells produces identical connected components to pairwise search."""
+    import math
+
+    from dsfforza.convert.damage import plan as dp
+
+    users = {
+        (0, 0, 0): {(0, 1)},
+        (2, 0, 0): {(0, 1)},  # same single panel: no union
+        (5, 0, 0): {(0, 2)},  # within threshold 10 of (0,0,0) and (2,0,0)
+        (14, 0, 0): {(0, 3)},  # within 10 of (5,0,0) -> chains
+        (50, 50, 50): {(0, 1)},
+        (58, 55, 50): {(0, 2)},  # dist sqrt(64+25) = 9.43 <= 10 -> union across cell boundary
+        (100, 100, 100): {(0, 1), (0, 2)},
+        (106, 106, 100): {(0, 1)},  # dist sqrt(72) = 8.49 <= 10 -> union with multi-panel vertex
+    }
+    thresh = 10.0
+
+    def _components(parent: dict, keys) -> set[frozenset]:
+        def find(k):
+            while parent.get(k, k) != k:
+                k = parent[k]
+            return k
+
+        groups: dict = {}
+        for k in keys:
+            r = find(k)
+            groups.setdefault(r, set()).add(k)
+        return {frozenset(g) for g in groups.values() if len(g) > 1}
+
+    got_parent = dp._group_seam_cells(users, thresh)
+    brute: dict = {}
+
+    def _bf_find(k):
+        while brute.get(k, k) != k:
+            k = brute[k]
+        return k
+
+    keys = list(users)
+    for i, a in enumerate(keys):
+        for b in keys[i + 1 :]:
+            if users[a] != users[b] and math.dist(a, b) <= thresh:
+                ra, rb = _bf_find(a), _bf_find(b)
+                if ra != rb:
+                    brute[rb] = ra
+    assert _components(got_parent, keys) == _components(brute, keys)
+
+
+def test_trim_art_extreme_minmax_and_need_filter_match_full():
+    """Extreme-triangle _ensure_ax_minmax and _tris_overlapping_need match full sampling."""
+    import numpy as np
+
+    from dsfforza.convert import trim_art
+
+    rng = np.random.default_rng(123)
+    occ = rng.uniform(-1.0, 1.0, (250, 3, 3))
+    extra = np.array([[[-1.25, -0.1, -0.1], [-1.25, 0.1, -0.1], [-1.25, 0.0, 0.1]]])
+    cands = rng.uniform(-0.8, 0.8, (40, 3, 3))
+
+    views = trim_art._ordered_views()
+    axis_vecs, _ = trim_art._unique_signed_axes(views)
+    entry = {"occ": np.ascontiguousarray(occ, dtype=np.float64), "views": {}}
+    got_mm = trim_art._ensure_ax_minmax(entry, axis_vecs)
+    full_pts = trim_art._surface_points(occ, trim_art.VIEW_PIXEL * 0.7)
+    pcols = (full_pts[:, 0], full_pts[:, 1], full_pts[:, 2])
+    for idx, vec in enumerate(axis_vecs):
+        p = trim_art._project_axis(full_pts, pcols, vec)
+        assert got_mm[idx] == (float(p.min()), float(p.max()))
+
+    # Verify fallback with _tris_overlapping_need actually runs, filters triangles,
+    # and matches un-filtered fallback.
+    trim_art._OCCLUDER_CACHE.clear()
+    orig_filter = trim_art._tris_overlapping_need
+    counts: list[tuple[int, int]] = []
+
+    def _spy_filter(occ_c, *a, **kw):
+        res = orig_filter(occ_c, *a, **kw)
+        counts.append((len(occ_c), len(res)))
+        return res
+
+    try:
+        trim_art._tris_overlapping_need = _spy_filter
+        got_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+        assert counts, "expected fallback path to invoke _tris_overlapping_need"
+        assert any(kept < total for total, kept in counts), "expected filter to drop non-overlapping triangles"
+        trim_art._OCCLUDER_CACHE.clear()
+        trim_art._tris_overlapping_need = lambda occ_c, *_a, **_kw: occ_c
+        want_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+    finally:
+        trim_art._tris_overlapping_need = orig_filter
+        trim_art._OCCLUDER_CACHE.clear()
+    assert np.array_equal(got_seen, want_seen)
