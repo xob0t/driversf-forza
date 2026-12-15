@@ -22,9 +22,18 @@ struct PodBuf {
     int64_t cap = 0;
 
     bool reserve(int64_t need) {
+        if (need < 0) return false;
         if (need <= cap) return true;
+        constexpr size_t max_elems = SIZE_MAX / sizeof(T);
+        if (static_cast<size_t>(need) > max_elems) return false;
         int64_t ncap = cap ? cap : 256;
-        while (ncap < need) ncap *= 2;
+        while (ncap < need) {
+            if (static_cast<size_t>(ncap) > max_elems / 2) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2;
+        }
         T* p = static_cast<T*>(std::realloc(data, static_cast<size_t>(ncap) * sizeof(T)));
         if (!p) return false;
         data = p;
@@ -33,6 +42,7 @@ struct PodBuf {
     }
 
     bool push(const T& v) {
+        if (len < 0 || len == INT64_MAX) return false;
         if (len >= cap && !reserve(len + 1)) return false;
         data[len++] = v;
         return true;

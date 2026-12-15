@@ -23,6 +23,17 @@ DSFF_API int32_t dsff_wheel_sky(
     double* vis_out
 ) {
     if (n_pts <= 0) return 0;
+    if (!(std::isfinite(h) && h > 0.0) || n_rays <= 0 || skip_voxels < 0 || block_steps < 0) return -2;
+
+    for (int64_t i = 0; i < n_pts * 3; ++i) {
+        if (!std::isfinite(pts[i])) return -2;
+    }
+    for (int64_t i = 0; i < n_tri * 9; ++i) {
+        if (!std::isfinite(tri[i])) return -2;
+    }
+    for (int32_t i = 0; i < n_rays * 3; ++i) {
+        if (!std::isfinite(hemi[i])) return -2;
+    }
 
     double lo[3] = {pts[0], pts[1], pts[2]};
     double hi[3] = {pts[0], pts[1], pts[2]};
@@ -45,10 +56,15 @@ DSFF_API int32_t dsff_wheel_sky(
     for (int a = 0; a < 3; ++a) {
         const double lo_a = lo[a] - 2.0 * h;
         const double hi_a = hi[a] + 2.0 * h;
+        const double span = (hi_a - lo_a) / h;
+        if (!std::isfinite(span) || span < 0.0 || span > 4094.0) return -2;
         lo[a] = lo_a;
-        dims[a] = static_cast<int32_t>(std::ceil((hi_a - lo_a) / h)) + 1;
+        dims[a] = static_cast<int32_t>(std::ceil(span)) + 1;
+        if (dims[a] <= 0) return -2;
     }
     const int64_t d0 = dims[0], d1 = dims[1], d2 = dims[2];
+    constexpr int64_t MAX_GRID_CELLS = 64LL * 1024LL * 1024LL;
+    if (d0 > MAX_GRID_CELLS / d1 || d0 * d1 > MAX_GRID_CELLS / d2) return -2;
     const int64_t grid_n = d0 * d1 * d2;
     uint8_t* solid = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(grid_n), 1));
     if (!solid) return -1;
@@ -65,7 +81,12 @@ DSFF_API int32_t dsff_wheel_sky(
         const double l_cb = std::sqrt(cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2]);
         const double l_ca = std::sqrt(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
         const double longest = std::max(std::max(l_ba, l_cb), l_ca);
-        const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(longest / (0.5 * h))));
+        const double raw_steps = longest / (0.5 * h);
+        if (!std::isfinite(raw_steps) || raw_steps > 16384.0) {
+            std::free(solid);
+            return -2;
+        }
+        const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(raw_steps)));
         const double steps_d = static_cast<double>(steps);
         for (int32_t ii = 0; ii <= steps; ++ii) {
             const double fu = static_cast<double>(ii) / steps_d;
@@ -134,7 +155,7 @@ DSFF_API int32_t dsff_wheel_sky(
             const double hv = hemi[r * 3 + 1];
             const double hw = hemi[r * 3 + 2];
             const double dir_x = (hu * tx + hv * btx) + hw * nx;
-            if (dir_x < 0.0) continue;
+            if (!(dir_x >= 0.0)) continue;
             const double dir_y = (hu * ty + hv * bty) + hw * ny;
             const double dir_z = (hu * tz + hv * btz) + hw * nz;
 

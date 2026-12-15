@@ -35,6 +35,12 @@ DSFF_API void dsff_visibility_raster(
         const double qx = p[3], qy = p[4], qw = p[5];
         const double rx = p[6], ry = p[7], rw = p[8];
 
+        if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(qx) && std::isfinite(qy) &&
+              std::isfinite(rx) && std::isfinite(ry))) {
+            bbox_out[n] = 0;
+            continue;
+        }
+
         const double min_x = std::min(std::min(px, qx), rx);
         const double max_x = std::max(std::max(px, qx), rx);
         const double min_y = std::min(std::min(py, qy), ry);

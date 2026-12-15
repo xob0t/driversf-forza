@@ -96,7 +96,10 @@ def build_zip(
     asi = Path(asi)
     if not asi.is_file():
         raise SystemExit(f"{asi}: no plugin (tools\\asi\\build.ps1)")
-    accel_path = Path(accel) if accel is not None else (repo / "out" / "accel" / "dsff_accel.dll")
+    accel_explicit = accel is not None
+    accel_path = Path(accel) if accel_explicit else (repo / "out" / "accel" / "dsff_accel.dll")
+    if accel_explicit and not accel_path.is_file():
+        raise SystemExit(f"{accel_path}: no accelerator DLL (tools\\accel\\build.ps1)")
     files = select(tracked(repo) if files is None else files)
     name = f"driversf-forza-{version}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -127,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--asi", type=Path, default=REPO / "out" / "asi" / "dsfcars.asi", help="the built plugin")
     parser.add_argument(
-        "--accel", type=Path, default=REPO / "out" / "accel" / "dsff_accel.dll", help="optional native x64 accelerator"
+        "--accel", type=Path, default=None, help="native x64 accelerator DLL (must exist when explicitly passed)"
     )
     parser.add_argument("--version", required=True, help="e.g. v1.2.0 (the tag) or a dev label")
     parser.add_argument("--out", type=Path, default=REPO / "dist", help="output folder (default: dist)")

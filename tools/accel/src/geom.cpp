@@ -139,6 +139,15 @@ DSFF_API int64_t dsff_texels_many(
         const double by1_d = std::ceil(std::max(std::max(y0v, y1v), y2v));
 
         if (std::fabs(area) > 1e-9 && bx1_d > bx0_d && by1_d > by0_d) {
+            constexpr double MAX_COORD = 1e15;
+            if (!(std::isfinite(bx0_d) && std::isfinite(bx1_d) && std::isfinite(by0_d) && std::isfinite(by1_d) &&
+                  std::fabs(bx0_d) <= MAX_COORD && std::fabs(bx1_d) <= MAX_COORD &&
+                  std::fabs(by0_d) <= MAX_COORD && std::fabs(by1_d) <= MAX_COORD)) {
+                ix.destroy();
+                iy.destroy();
+                bary.destroy();
+                return -2;
+            }
             const int64_t bx0 = static_cast<int64_t>(bx0_d);
             const int64_t bx1 = static_cast<int64_t>(bx1_d);
             const int64_t by0 = static_cast<int64_t>(by0_d);

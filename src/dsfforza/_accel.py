@@ -150,24 +150,30 @@ def load() -> ctypes.CDLL | None:
     return None
 
 
-def _take_array(lib: ctypes.CDLL, ptr_val: int, count: int, dtype) -> np.ndarray:
+def _take_array(ptr_val: int, count: int, dtype) -> np.ndarray:
+    """Copy `count` elements from a native buffer; caller's `finally` owns freeing `ptr_val`."""
+    if count > 0 and not ptr_val:
+        raise ValueError("native accelerator returned null buffer for positive count")
     arr = np.empty(count, dtype=dtype)
     if count and ptr_val:
         ctypes.memmove(arr.ctypes.data, ptr_val, arr.nbytes)
-    if ptr_val:
-        lib.dsff_accel_free(ptr_val)
     return arr
 
 
 def visibility_raster(parts: np.ndarray, owner: np.ndarray, resolution: int, depth: np.ndarray, ids=None):
     lib = load()
-    if lib is None:
+    if lib is None or resolution <= 0:
         return None
     parts_c = np.ascontiguousarray(parts, dtype=np.float64)
     owner_c = np.ascontiguousarray(owner, dtype=np.int64)
-    if not depth.flags.c_contiguous or depth.dtype != np.float64:
+    if parts_c.ndim != 3 or parts_c.shape[1:] != (3, 3) or owner_c.ndim != 1 or len(owner_c) != len(parts_c):
         return None
-    if ids is not None and (not ids.flags.c_contiguous or ids.dtype != np.int64):
+    n_cells = int(resolution) * int(resolution)
+    if not depth.flags.c_contiguous or not depth.flags.writeable or depth.dtype != np.float64 or depth.size != n_cells:
+        return None
+    if ids is not None and (
+        not ids.flags.c_contiguous or not ids.flags.writeable or ids.dtype != np.int64 or ids.size != n_cells
+    ):
         return None
     n_parts = len(parts_c)
     covered = np.zeros(n_parts, dtype=np.uint8)
@@ -188,33 +194,29 @@ def visibility_raster(parts: np.ndarray, owner: np.ndarray, resolution: int, dep
 
 def triangles_cells(height: int, width: int, pts: np.ndarray):
     lib = load()
-    if lib is None:
+    if lib is None or height <= 0 or width <= 0:
         return None
-    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3, 2)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+    if pts_c.ndim != 3 or pts_c.shape[1:] != (3, 2):
+        return None
     n = len(pts_c)
     offsets = np.zeros(n + 1, dtype=np.int64)
     rows_p = _C_VOID_P()
     cols_p = _C_VOID_P()
-    total = lib.dsff_triangles_cells(
-        int(height),
-        int(width),
-        pts_c.ctypes.data_as(_C_DBL_P),
-        n,
-        offsets.ctypes.data_as(_C_I64_P),
-        ctypes.byref(rows_p),
-        ctypes.byref(cols_p),
-    )
-    if total < 0:
-        if rows_p.value:
-            lib.dsff_accel_free(rows_p.value)
-        if cols_p.value:
-            lib.dsff_accel_free(cols_p.value)
-        raise MemoryError("dsff_triangles_cells allocation failed")
     try:
-        rows = _take_array(lib, rows_p.value or 0, total, np.int64)
-        rows_p.value = 0
-        cols = _take_array(lib, cols_p.value or 0, total, np.int64)
-        cols_p.value = 0
+        total = lib.dsff_triangles_cells(
+            int(height),
+            int(width),
+            pts_c.ctypes.data_as(_C_DBL_P),
+            n,
+            offsets.ctypes.data_as(_C_I64_P),
+            ctypes.byref(rows_p),
+            ctypes.byref(cols_p),
+        )
+        if total < 0:
+            raise MemoryError("dsff_triangles_cells allocation failed")
+        rows = _take_array(rows_p.value or 0, total, np.int64)
+        cols = _take_array(cols_p.value or 0, total, np.int64)
     finally:
         if rows_p.value:
             lib.dsff_accel_free(rows_p.value)
@@ -227,30 +229,28 @@ def texels_many(uv_px: np.ndarray):
     lib = load()
     if lib is None:
         return None
-    uv_c = np.ascontiguousarray(uv_px, dtype=np.float64).reshape(-1, 3, 2)
+    uv_c = np.ascontiguousarray(uv_px, dtype=np.float64)
+    if uv_c.ndim != 3 or uv_c.shape[1:] != (3, 2):
+        return None
     n = len(uv_c)
     offsets = np.zeros(n + 1, dtype=np.int64)
     ix_p, iy_p, bary_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
-    total = lib.dsff_texels_many(
-        uv_c.ctypes.data_as(_C_DBL_P),
-        n,
-        offsets.ctypes.data_as(_C_I64_P),
-        ctypes.byref(ix_p),
-        ctypes.byref(iy_p),
-        ctypes.byref(bary_p),
-    )
-    if total < 0:
-        for p in (ix_p, iy_p, bary_p):
-            if p.value:
-                lib.dsff_accel_free(p.value)
-        raise MemoryError("dsff_texels_many allocation failed")
     try:
-        ix = _take_array(lib, ix_p.value or 0, total, np.int64)
-        ix_p.value = 0
-        iy = _take_array(lib, iy_p.value or 0, total, np.int64)
-        iy_p.value = 0
-        bary = _take_array(lib, bary_p.value or 0, total * 3, np.float64).reshape(total, 3)
-        bary_p.value = 0
+        total = lib.dsff_texels_many(
+            uv_c.ctypes.data_as(_C_DBL_P),
+            n,
+            offsets.ctypes.data_as(_C_I64_P),
+            ctypes.byref(ix_p),
+            ctypes.byref(iy_p),
+            ctypes.byref(bary_p),
+        )
+        if total == -2:
+            return None
+        if total < 0:
+            raise MemoryError("dsff_texels_many allocation failed")
+        ix = _take_array(ix_p.value or 0, total, np.int64)
+        iy = _take_array(iy_p.value or 0, total, np.int64)
+        bary = _take_array(bary_p.value or 0, total * 3, np.float64).reshape(total, 3)
     finally:
         for p in (ix_p, iy_p, bary_p):
             if p.value:
@@ -262,48 +262,39 @@ def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_
     lib = load()
     if lib is None:
         return None
-    o_c = np.ascontiguousarray(origins, dtype=np.float64).reshape(-1, 3)
-    d_c = np.ascontiguousarray(dirs, dtype=np.float64).reshape(-1, 3)
-    v0_c = np.ascontiguousarray(v0, dtype=np.float64).reshape(-1, 3)
-    e1_c = np.ascontiguousarray(e1, dtype=np.float64).reshape(-1, 3)
-    e2_c = np.ascontiguousarray(e2, dtype=np.float64).reshape(-1, 3)
-    lo_c = np.ascontiguousarray(lo, dtype=np.float64).reshape(-1, 3)
-    hi_c = np.ascontiguousarray(hi, dtype=np.float64).reshape(-1, 3)
+    arrays = [np.asarray(a) for a in (origins, dirs, v0, e1, e2, lo, hi)]
+    if any(a.dtype != np.float64 or a.ndim != 2 or a.shape[1] != 3 for a in arrays):
+        return None
+    o_c, d_c, v0_c, e1_c, e2_c, lo_c, hi_c = (np.ascontiguousarray(a, dtype=np.float64) for a in arrays)
+    if len(o_c) != len(d_c) or not (len(v0_c) == len(e1_c) == len(e2_c) == len(lo_c) == len(hi_c)):
+        return None
     ri_p, ti_p, t_p, u_p, v_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
-    hits = lib.dsff_lenses_intersect(
-        o_c.ctypes.data_as(_C_DBL_P),
-        d_c.ctypes.data_as(_C_DBL_P),
-        len(o_c),
-        v0_c.ctypes.data_as(_C_DBL_P),
-        e1_c.ctypes.data_as(_C_DBL_P),
-        e2_c.ctypes.data_as(_C_DBL_P),
-        lo_c.ctypes.data_as(_C_DBL_P),
-        hi_c.ctypes.data_as(_C_DBL_P),
-        len(v0_c),
-        float(ray_depth),
-        float(group_margin),
-        ctypes.byref(ri_p),
-        ctypes.byref(ti_p),
-        ctypes.byref(t_p),
-        ctypes.byref(u_p),
-        ctypes.byref(v_p),
-    )
-    if hits < 0:
-        for p in (ri_p, ti_p, t_p, u_p, v_p):
-            if p.value:
-                lib.dsff_accel_free(p.value)
-        raise MemoryError("dsff_lenses_intersect allocation failed")
     try:
-        ri = _take_array(lib, ri_p.value or 0, hits, np.intp)
-        ri_p.value = 0
-        ti = _take_array(lib, ti_p.value or 0, hits, np.intp)
-        ti_p.value = 0
-        ts = _take_array(lib, t_p.value or 0, hits, np.float64)
-        t_p.value = 0
-        us = _take_array(lib, u_p.value or 0, hits, np.float64)
-        u_p.value = 0
-        vs = _take_array(lib, v_p.value or 0, hits, np.float64)
-        v_p.value = 0
+        hits = lib.dsff_lenses_intersect(
+            o_c.ctypes.data_as(_C_DBL_P),
+            d_c.ctypes.data_as(_C_DBL_P),
+            len(o_c),
+            v0_c.ctypes.data_as(_C_DBL_P),
+            e1_c.ctypes.data_as(_C_DBL_P),
+            e2_c.ctypes.data_as(_C_DBL_P),
+            lo_c.ctypes.data_as(_C_DBL_P),
+            hi_c.ctypes.data_as(_C_DBL_P),
+            len(v0_c),
+            float(ray_depth),
+            float(group_margin),
+            ctypes.byref(ri_p),
+            ctypes.byref(ti_p),
+            ctypes.byref(t_p),
+            ctypes.byref(u_p),
+            ctypes.byref(v_p),
+        )
+        if hits < 0:
+            raise MemoryError("dsff_lenses_intersect allocation failed")
+        ri = _take_array(ri_p.value or 0, hits, np.intp)
+        ti = _take_array(ti_p.value or 0, hits, np.intp)
+        ts = _take_array(t_p.value or 0, hits, np.float64)
+        us = _take_array(u_p.value or 0, hits, np.float64)
+        vs = _take_array(v_p.value or 0, hits, np.float64)
     finally:
         for p in (ri_p, ti_p, t_p, u_p, v_p):
             if p.value:
@@ -315,7 +306,10 @@ def dds_colour_blocks(px: np.ndarray) -> np.ndarray | None:
     lib = load()
     if lib is None:
         return None
-    px_c = np.ascontiguousarray(px, dtype=np.uint8).reshape(-1, 16, 3)
+    px_c = np.ascontiguousarray(px, dtype=np.uint8)
+    if px_c.size % 48 != 0:
+        return None
+    px_c = px_c.reshape(-1, 16, 3)
     out = np.empty((len(px_c), 8), dtype=np.uint8)
     lib.dsff_dds_colour_blocks(px_c.ctypes.data_as(_C_U8_P), len(px_c), out.ctypes.data_as(_C_U8_P))
     return out
@@ -325,19 +319,35 @@ def dds_alpha_blocks(alpha: np.ndarray) -> np.ndarray | None:
     lib = load()
     if lib is None:
         return None
-    a_c = np.ascontiguousarray(alpha, dtype=np.uint8).reshape(-1, 16)
+    a_c = np.ascontiguousarray(alpha, dtype=np.uint8)
+    if a_c.size % 16 != 0:
+        return None
+    a_c = a_c.reshape(-1, 16)
     out = np.empty((len(a_c), 8), dtype=np.uint8)
     lib.dsff_dds_alpha_blocks(a_c.ctypes.data_as(_C_U8_P), len(a_c), out.ctypes.data_as(_C_U8_P))
     return out
+
+
+def _valid_dxt_dims(rgba: bytes | bytearray, width: int, height: int) -> tuple[int, int] | None:
+    w, h = int(width), int(height)
+    if w <= 0 or h <= 0 or w % 4 != 0 or h % 4 != 0 or w > 0x7FFFFFFF or h > 0x7FFFFFFF:
+        return None
+    if len(rgba) != w * h * 4:
+        return None
+    return w, h
 
 
 def dds_encode_dxt1(rgba: bytes | bytearray, width: int, height: int) -> bytes | None:
     lib = load()
     if lib is None:
         return None
-    src = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4)
-    out = np.empty(((width // 4) * (height // 4), 8), dtype=np.uint8)
-    lib.dsff_dds_encode_dxt1(src.ctypes.data_as(_C_U8_P), int(width), int(height), out.ctypes.data_as(_C_U8_P))
+    dims = _valid_dxt_dims(rgba, width, height)
+    if dims is None:
+        return None
+    w, h = dims
+    src = np.frombuffer(rgba, dtype=np.uint8, count=w * h * 4)
+    out = np.empty(((w // 4) * (h // 4), 8), dtype=np.uint8)
+    lib.dsff_dds_encode_dxt1(src.ctypes.data_as(_C_U8_P), w, h, out.ctypes.data_as(_C_U8_P))
     return out.tobytes()
 
 
@@ -345,9 +355,13 @@ def dds_encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes |
     lib = load()
     if lib is None:
         return None
-    src = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4)
-    out = np.empty(((width // 4) * (height // 4), 16), dtype=np.uint8)
-    lib.dsff_dds_encode_dxt5(src.ctypes.data_as(_C_U8_P), int(width), int(height), out.ctypes.data_as(_C_U8_P))
+    dims = _valid_dxt_dims(rgba, width, height)
+    if dims is None:
+        return None
+    w, h = dims
+    src = np.frombuffer(rgba, dtype=np.uint8, count=w * h * 4)
+    out = np.empty(((w // 4) * (h // 4), 16), dtype=np.uint8)
+    lib.dsff_dds_encode_dxt5(src.ctypes.data_as(_C_U8_P), w, h, out.ctypes.data_as(_C_U8_P))
     return out.tobytes()
 
 
@@ -364,10 +378,21 @@ def wheel_sky(
     lib = load()
     if lib is None:
         return None
-    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
-    nrm_c = np.ascontiguousarray(nrm, dtype=np.float64).reshape(-1, 3)
-    tri_c = np.ascontiguousarray(tri, dtype=np.float64).reshape(-1, 3, 3)
-    hemi_c = np.ascontiguousarray(hemi, dtype=np.float64).reshape(-1, 3)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float64)
+    tri_c = np.ascontiguousarray(tri, dtype=np.float64)
+    hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
+    if (
+        pts_c.ndim != 2
+        or pts_c.shape[1] != 3
+        or nrm_c.shape != pts_c.shape
+        or tri_c.ndim != 3
+        or tri_c.shape[1:] != (3, 3)
+        or hemi_c.ndim != 2
+        or hemi_c.shape[1] != 3
+        or len(hemi_c) == 0
+    ):
+        return None
     vis = np.empty(len(pts_c), dtype=np.float64)
     rc = lib.dsff_wheel_sky(
         pts_c.ctypes.data_as(_C_DBL_P),

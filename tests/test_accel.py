@@ -31,6 +31,8 @@ def _no_accel():
 class AccelParityTest(unittest.TestCase):
     def setUp(self):
         if _accel.load() is None:
+            if os.environ.get("DSFFORZA_REQUIRE_ACCEL") == "1" and os.environ.get("DSFFORZA_NO_ACCEL") != "1":
+                self.fail("DSFFORZA_REQUIRE_ACCEL=1 but dsff_accel.dll failed to load")
             self.skipTest("dsff_accel.dll not built")
 
     def test_visibility_raster_parity(self):
@@ -119,6 +121,51 @@ class AccelParityTest(unittest.TestCase):
         with _no_accel():
             py = wheels.wheel_sky(pts, nrm, tri)
         self.assertEqual(acc, py)
+
+        # Zero normal -> NaN tangent must match NumPy's `dir_x >= 0` exclusion (both 0.0, not 0.32).
+        z_pts = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        z_nrm = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        z_tri = np.empty((0, 3, 3), dtype=np.float64)
+        acc_z = wheels.wheel_sky(z_pts, z_nrm, z_tri)
+        with _no_accel():
+            py_z = wheels.wheel_sky(z_pts, z_nrm, z_tri)
+        self.assertEqual(acc_z, py_z)
+
+    def test_boundary_validation_and_edge_cases(self):
+        # NaN in visibility raster second/third vertex must not be discarded by std::min/max.
+        parts = np.array([[[1.0, 1.0, 1.0], [np.nan, 2.0, 1.0], [3.0, 3.0, 1.0]]], dtype=np.float64)
+        owner = np.array([0], dtype=np.int64)
+        da = np.zeros(16 * 16, dtype=np.float64)
+        dp = np.zeros(16 * 16, dtype=np.float64)
+        cov_a, box_a = visibility._raster(parts, owner, 16, da, None)
+        with _no_accel():
+            cov_p, box_p = visibility._raster(parts, owner, 16, dp, None)
+        self.assertTrue(np.array_equal(cov_a, cov_p))
+        self.assertTrue(np.array_equal(box_a, box_p))
+
+        # Extreme finite UVs route safely to fallback without UB int64 cast.
+        big_uv = np.array([[[0.0, 0.0], [1e18, 0.0], [0.0, 1e18]]], dtype=np.float64)
+        self.assertIsNone(_accel.texels_many(big_uv))
+
+        # Malformed DDS dimensions / short buffers return None so Python raises ValueError cleanly.
+        self.assertIsNone(_accel.dds_encode_dxt1(b"\x00" * 16, 3, 4))
+        self.assertIsNone(_accel.dds_encode_dxt5(b"\x00" * 10, 4, 4))
+
+        # Non-float64 lens inputs fall back to NumPy to preserve float32 arithmetic.
+        f32 = np.zeros((2, 3), dtype=np.float32)
+        self.assertIsNone(_accel.lenses_intersect(f32, f32, f32, f32, f32, f32, f32, 0.4, 0.001))
+
+        # Undersized/readonly depth buffer rejected at boundary.
+        ro = np.zeros(16 * 16, dtype=np.float64)
+        ro.setflags(write=False)
+        self.assertIsNone(_accel.visibility_raster(np.zeros((1, 3, 3)), np.zeros(1, np.int64), 16, ro))
+        self.assertIsNone(_accel.visibility_raster(np.zeros((1, 3, 3)), np.zeros(1, np.int64), 16, np.zeros(10)))
+
+
+class AccelLoaderTest(unittest.TestCase):
+    def test_no_accel_env_disables_load(self):
+        with _no_accel():
+            self.assertIsNone(_accel.load())
 
 
 if __name__ == "__main__":
