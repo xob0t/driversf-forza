@@ -848,6 +848,43 @@ int mod_traffic_selftest()
     memcpy(snapshot+3,captured,153*4);
     ((Clear)0x0074BA20)(snapshot);
     LIVE_CHECK(!g_pending[700] && !g_pending[701] && node[4]==0 && node2[4]==0 && snapshot[2]==2);
+    // At the 60-slot admission boundary (005A6FD0), capture Chapter 7's 18
+    // traffic IDs and 41 other models. Replay stores them in separate lists
+    // (0074B7A0). Give the last model a native owner plus a transient lease.
+    {
+        uint8_t saved_spool[sizeof s];
+        memcpy(saved_spool, s, sizeof s);  // keep the existing two-model reset fixture below
+        uint32_t traffic[18][3] = {}, other[41][5] = {};
+        auto link = [](uint32_t* sentinel, auto& nodes, uint32_t base) {
+            uint32_t* prev = sentinel;
+            for (auto& entry : nodes) {
+                prev[1] = (uint32_t)entry;
+                entry[0] = (uint32_t)prev;
+                entry[2] = base++;
+                prev = entry;
+            }
+            prev[1] = (uint32_t)sentinel;
+            sentinel[0] = (uint32_t)prev;
+        };
+        link(trafficHead, traffic, 100);
+        link(residentHead, other, 700);
+        *(uint32_t*)(s+0xD4)=18; *(uint32_t*)(s+0x5AC)=41;
+        for (auto& entry : other) entry[4]=1;
+        other[40][4]=2; g_pending[740]=1; g_owner=s;
+        head[0]=head[1]=(uint32_t)head; *(uint32_t*)(s+0x9A0)=(uint32_t)(s+0x9AC);
+        *(uint32_t*)(s+0x9A4)=*(uint32_t*)(s+0x9A8)=0;
+        // An unrelated unload defers traffic I/O (005A79F0 still copies the requested IDs).
+        *(uint32_t*)(s+0xDAC)=3; *(uint32_t*)(s+0xD9C)=999;
+        snapshot[2]=0;
+        ((Capture)0x0074B7A0)(snapshot,captured);
+        LIVE_CHECK(captured[0]==18 && captured[0x33]==41 && captured[153]==0xAABBCCDD);
+        memcpy(snapshot+3,captured,153*4);
+        ((Clear)0x0074BA20)(snapshot);
+        LIVE_CHECK(!g_pending[740] && snapshot[2]==2 && *(uint32_t*)(s+0xC8)==18);
+        for (uint32_t i=0; i<18; i++) LIVE_CHECK(((uint32_t*)s)[i]==100+i);
+        for (uint32_t i=0; i<41; i++) LIVE_CHECK(((RefCount)0x005A6B00)(s,700+i)==1);
+        memcpy(s, saved_spool, sizeof s);
+    }
     // Execute the real spawn prologue and failure epilogue, proving the
     // no-ready-model path balances its four stack arguments and out pointer.
     using Spawn = uint32_t*(__thiscall*)(void*,uint32_t*,uint32_t,const Range*,int);

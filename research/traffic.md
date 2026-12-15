@@ -1,6 +1,6 @@
 # Traffic: what decides which cars the player meets
 
-Updated: 2026-12-13
+Updated: 2026-12-15
 
 What spawns on the street in free roam, which of it a mod can change, and
 how the ported cars get in. This is the ground for the car manager's
@@ -741,9 +741,9 @@ spec, the test construction applies. A model that is listed but not yet
 registered stays out of the draw (its group's other resident models fill
 in, as during any load) until its spec registers.
 
-**The specs themselves come from a 45-object pool (confirmed-static and
-confirmed-runtime, 2026-11-15).** So the map can't reach 46 nodes in game, and
-the page storage above is never used there. Registration 0x0086BCF0 looks the
+**The original specs come from a 45-object pool (confirmed-static and
+confirmed-runtime, 2026-11-15).** Before #624 the map couldn't reach 46 nodes
+in game. Registration 0x0086BCF0 looks the
 ID up (0x0086BDC0). When the ID is missing it calls 0x0086BAB0, which allocates
 the spec first and inserts only when it got one:
 
@@ -759,7 +759,7 @@ the spec first and inserts only when it got one:
 
 0x00887A90 is a class-keyed allocator with three fixed pools: class 0xF6
 (`+0x00`), 0xF8 (`+0x38`) and 0xF9 (`+0x1C`), each `{storage, used flags,
-object size, ..., count +0x10, free count +0x14, free head +0x18}`. It returns
+object size, storage bytes, count +0x10, countdown +0x14, free head +0x18}`. It returns
 null when the class's free head is -1 (`00887aea mov edx,[ecx+50h]; cmp edx,-1;
 je 00887b20` -> `xor esi,esi`). The allocator is made once (0x00888A10:
 `push 70h; call 00C28780`, constructor 0x0088A4C0, stored at `[0144BCFC]`).
@@ -777,10 +777,10 @@ the constructor:
 ```
 
 A spec is 18880 (0x49C0) bytes, enough for its model-info pointer at
-`+0x4850`. So at most 45 vehicle models have a spec at once. The 46th model
+`+0x4850`. With that count at most 45 vehicle models have a spec at once. The 46th model
 loads (spool slot, ED/EF and model-audio nodes), and its registration does
-nothing. Until a spec frees, `get()` gives anyone who asks for it the first
-listed spec.
+nothing. Freeing another spec later does not retry that registration. Until
+the model reloads, `get()` gives callers the first eligible listed spec.
 
 Run `vm1-20261115-024233` (VM, the owner's install as in the runs above, 60
 slots, `slots_trace=1`, probe ID 3, Chapter 7, 11 min, a test-only `pools.bin`
@@ -804,7 +804,68 @@ stays as a guard; in game it doesn't act while the pool is 45.
 
 This also explains the remaining IV births of model 3 in the runs above
 (159, 150, 236 at map peaks of 44 to 45). In vanilla, 35 slots keep the
-resident models under 45. Raising the class-0xF8 pool is not done yet (#624).
+resident models under 45.
+
+### Vehicle spec capacity with raised slots (#624)
+
+**Confirmed-static, 2026-12-15** (Driver.exe 1.04 above, `dsff xref dis`,
+`call` and `any 144bcfc`). Each resident model uses a kind-0 slot. Both UPVH
+load paths (`0086C102` and `0086C157`) register only a missing ID
+(`0086BCF0` and `0086BD40` both call `0086BDC0` before `0086BAB0`). The
+other two direct allocation calls to `00887A90` at `0088931D` and
+`0088933A` use `0088CF50` and `0088CF60`, returning F6 and F9. So one F8
+object per kind-0 slot covers the resident models. Keep the original 45
+when that already covers the request. The slot handler ceiling is 60.
+
+The constructor's `mov edx,2Dh` at `0088A4F2` also supplies `[eax+64h]` at
+`0088A506`. That fourth pool has zero storage and flags at +54h and +58h.
+`00888A10` sets up only the first three. `vehicle_maps.cpp` hooks only the
+third setup call, after the constructor and before any F8 allocations.
+
+```
+00888a57  mov eax,[00f3ee34h]       ; 18880
+00888a5c  push eax
+00888a5d  lea ecx,[esi+38h]         ; F8 pool
+00888a60  call 0088a400             ; setup_specs sets [ecx+10h] first
+```
+
+`0088A400` allocates one flag per object and the product of count and stride
+rounded up to 16 bytes (`0088A42E..0088A465`). It initializes the free chain
+through the last object, writes -1 there and sets head 0
+(`0088A473..0088A4B3`). At 60 the extra payload is
+`15 × (18880 + 1) = 283215` bytes, plus one 4 KiB map page on first crossing
+45. The install checks the singleton guard, constructor count, setup call
+and layout, and refuses a live allocator. The map append hook must land
+first. A later slot-patch failure restores both calls before game startup.
+
+**Lifetime.** Lookup `0086BDC0` walks links until the sentinel or the key
+boundary. The fallback at `0086BA31..0086BA90` also follows links. Neither
+uses a count of 45. Unload `0086C18B` calls `0086BB40`, which checks that
+the registered spec owns this exact payload (`0086BB8F`), destroys it, frees
+it through `00888630 → 008879F0 → 00887980` and erases the node at
+`0086BC0D`. F8 free derives the index from storage and stride, pushes the
+index and clears its flag at `008879B2`. It never replenishes the counter
+decremented at `00887B03`. The live picker therefore still reads all
+`[allocator+48h]` flags. Manager destruction `0086C049 → 00888D50` frees
+both arrays (`0088A53C..0088A55C`) and clears the singleton at `00888D6B`.
+The next manager's `0086C008` goes through setup again.
+
+**Replay.** Capture `0074B7A0` saves two separate spooler lists. The first
+has room for 50 traffic IDs (`+4..+CB`, `005A6920`). The second holds 50
+ID/reference pairs (`+D0..+25F`, `005A69B0`, including queued and active
+loads). Restore `0074BA20` uses their counts and reissues requests through
+`005A79F0` and `005A7860`. Neither serializes the F8 pool or spec map.
+Their independent bounds and the manager's reserves stay unchanged.
+
+**Native fixture.** `tools/asi/build.ps1 -Test` runs the original manager
+constructor, allocator setup, registration, lookup, release and destruction
+with stand-ins for the game heap and physics payload. At 35, 36, 45, 46, 60
+and a second 60 at the same address, the observed capacities were 45, 45,
+45, 46, 60 and 60. Every in-capacity ID resolved to itself, the next got
+the native fallback, and releasing the last object recycled both its
+storage and node. The other three counts remained 64, 64 and 45. A
+separate picker test made only flag 59 free and observed room for a lease
+at 60 and none at 45.
 
 The 40-model ambient-roster bound is retained. Traffic Extension's separate
 50-entry notification, parked-cache and replay-snapshot findings concern

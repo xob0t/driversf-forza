@@ -433,8 +433,29 @@ returns that model's own spec, the test construction applies
 (`mod_traffic.cpp`, `spec_ready`). (2) The spec map continues past 45 in
 page storage, as ED/EF do (`vehicle_maps.cpp`, the call at `0086BE67`).
 
-**Open.** The IV spawner `007EBB20` builds its model from `get()` with no
+**Follow-up.** The IV spawner `007EBB20` builds its model from `get()` with no
 check (`007EBB72`), and asked for models whose spec was gone or not yet
 registered: 159 and 150 above, 3 births each. That is a native spawner and the
-live pool doesn't decide it; whether vanilla IVs ever do it is not checked.
+live pool doesn't decide it. See the later pool exhaustion evidence in
+`traffic.md`, "Vehicle spec manager map".
+
+### Expanded spec pool (#624, 2026-12-15)
+
+The class-0xF8 allocator blocked registration before the unpatched map
+could reach its 46th node. `vehicle_maps.cpp` now gives it one object per
+raised kind-0 slot above 45. The slot reserve, streaming caps and weights
+are unchanged. The readiness check still covers the window before UPVH
+registration. `spec_room()` reads the pool's own count and used flags, so
+it can admit a lease when only an extra object is free. For the allocator
+and registration evidence see `traffic.md`, "Vehicle spec capacity with
+raised slots".
+
+The offline replay fixture runs capture `0074B7A0` and restore `0074BA20`
+with the traffic hooks installed at the 60-slot admission boundary. The
+snapshot held 18 traffic IDs and 41 other IDs with one reference each.
+The last had two references before capture, including the picker's lease.
+Restore removed the lease, copied all 18 traffic requests and left all
+41 native references at one. An unrelated active unload (state 3) kept
+`005A79F0` from starting disk I/O during the test. This covers replay
+accounting only. It does not exercise playback in the game.
 
