@@ -109,13 +109,33 @@ def test_take_earlier_resumes_and_clears_the_rest():
 
 def test_convert_message():
     line = port_batch.convert_message(3, 4, {}, None)
-    assert line.startswith("building 3 cars, 4 at a time (") and line.endswith("priority)")
+    assert line.startswith("building 3 cars, 4 at a time (Idle priority") and line.endswith(")")
     assert port_batch.convert_message(3, 4, {"A": {}}, None).endswith("; 1 reused from the last run")
 
     reuse = SimpleNamespace(taken={"A": {}}, sources=[Path("out/build")], store=object())
     assert port_batch.convert_message(0, 4, {"A": {}}, reuse).endswith(
         f"; 1 reused from {Path('out/build')}, {port_batch.STORE}"
     )
+
+
+def test_lower_priority_sets_idle_by_default():
+    import os
+    import subprocess
+    import sys
+
+    if os.name != "nt":
+        return
+    probe = (
+        "import ctypes; from ctypes import wintypes; "
+        "from dsfforza.build import port_batch; "
+        "port_batch.lower_priority(); "
+        "k = ctypes.WinDLL('kernel32'); k.GetCurrentProcess.restype = wintypes.HANDLE; "
+        "k.GetPriorityClass.argtypes = (wintypes.HANDLE,); "
+        "print(k.GetPriorityClass(k.GetCurrentProcess()))"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "DSFFORZA_GENTLE"}
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, check=True)
+    assert int(out.stdout.strip()) == port_batch.gentle.IDLE, out.stdout + out.stderr
 
 
 def test_split_results_keeps_plan_order():

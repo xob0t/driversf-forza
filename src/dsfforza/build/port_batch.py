@@ -177,12 +177,9 @@ def _memory_status(name: str) -> int | None:
 
 
 def lower_priority() -> None:
-    """This process at Below Normal (workers are started that way too)."""
-    if os.name == "nt":
-        gentle.set_priority(gentle.BELOW_NORMAL)
-    else:
-        os.nice(5)
-    gentle.apply()  # out/gentle: Idle, held for the children too (src/dsfforza/build/gentle.py)
+    """This process at Idle priority (workers are started that way too)."""
+    gentle.set_idle()
+    gentle.apply()  # out/gentle: Idle job object for children + 2-worker cap (src/dsfforza/build/gentle.py)
 
 
 def emit(progress, event: str, **data) -> None:
@@ -1138,7 +1135,7 @@ def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, l
 
 
 def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress=None) -> dict[str, dict]:
-    """Run conversion workers for `jobs`, at most `parallel` at once, Below Normal priority,
+    """Run conversion workers for `jobs`, at most `parallel` at once, Idle priority,
     each on a slot of the machine's job pool (src/dsfforza/build/jobpool.py). Multi-car
     batches reuse persistent `_worker_loop` processes (closing idle workers whenever no slot
     or queued car remains); single-car runs use a one-shot `_worker` process. A worker that
@@ -1152,7 +1149,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     idle: list[_PoolWorker] = []
     slots: dict[str, jobpool.Slot] = {}
     results: dict[str, dict] = {}
-    flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
+    flags = gentle.creation_flags(gentle.IDLE if os.name == "nt" else 0)
     said: dict = {}
     try:
         while pending or running:
@@ -1836,7 +1833,7 @@ def lint_all(
 
     from dsfforza.build import jobpool
 
-    flags = gentle.creation_flags(gentle.BELOW_NORMAL if os.name == "nt" else 0)
+    flags = gentle.creation_flags(gentle.IDLE if os.name == "nt" else 0)
     processes = max(1, min(parallel, -(-len(cars) // LINT_GROUP)))
     # Slots of the machine's job pool (jobpool.py): one waited for, the rest as free now.
     slots = jobpool.lease("lint", processes, LINT_RAM, log=log, child=True)
@@ -1903,7 +1900,7 @@ def _lint_results(procs: list, log) -> dict[str, dict]:
 
 def common(args) -> tuple[Path, list[Path], dict, dict[str, Path]]:
     """What every command needs first: DSF_GAME_DIR from --dsf, the FM4 DLC packs (or
-    --no-fm4-dlc), Below Normal priority, the disc images identified by their content,
+    --no-fm4-dlc), Idle priority, the disc images identified by their content,
     game_data prepare, the roster, the gamedbs and the string tables. Returns (dsf, isos,
     cars, dbs)."""
     set_game_env(args.dsf)
@@ -2478,7 +2475,7 @@ def take_earlier(jobs: list[dict], work: Path, *, resume: bool, reuse: Reuse | N
 def convert_message(todo: int, jobs: int, reused: dict, reuse: Reuse | None) -> str:
     """The line build prints before converting: how many cars, how many at a time and at
     which priority, and where the reused ones came from."""
-    priority = "Idle priority: out/gentle" if gentle.enabled() else "Below Normal priority"
+    priority = "Idle priority: out/gentle" if gentle.enabled() else "Idle priority"
     text = f"building {todo} cars, {jobs} at a time ({priority})"
     if not reused:
         return text
