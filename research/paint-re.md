@@ -1,15 +1,15 @@
 # How DSF draws car paint, and what Forza's paint data means (reverse engineering, round 2)
 
-Updated: 2026-11-05
+Updated: 2026-12-16
 
 How Driver: San Francisco PC 1.04 turns a palette entry into paint on screen by day: the
 paint shaders' maths, the runtime constants they get, the post chain after them, and what
 Forza's colour data (`Combo_Colors`, the paint shader settings) holds. Each formula has its
 evidence and a confidence level, as in `lights-re.md`: `confirmed-static` (read in the
 disassembly or the data files), `confirmed-runtime` (read back from the running game, with the
-run folder), `inferred` (follows from the above, not checked directly). Nothing here changes
-the converter; the last sections say how it should set each palette parameter and which of
-today's tuned constants that replaces.
+run folder), `inferred` (follows from the above, not checked directly). Sections 5 and 6
+record the original mapping. Section 7 updates the palette, albedo and second specular
+with evidence from both games (#528).
 
 Round 1 (`lights-re.md`, #365) supplied the shader extraction (`tools/re/gpch.py`, the dumps
 of the 198 vehicle programs), the post chain (exposure, Reinhard, grade, sRGB) and the mood
@@ -406,7 +406,7 @@ first (FH1): `PaintScale` 94, `PaintColor` 92, `SpecularAmount2` 91, `SpecularPo
 `PaintScale` 0.5 (30 files) to 0.87, `SpecularAmount2` 7 (42) or 6 (15), `MetalScale` 0.03
 (24) to 1, `FresnelScalar` 0 on 9 (no clear coat: satin finishes).
 
-### What `Combo_Colors.RGB` means (confirmed-static; the CPU side inferred)
+### What `Combo_Colors.RGB` means (confirmed-static; the CPU upload in section 7)
 
 - It is the colour's **swatch**: the colour the database lists for that paint choice. Where a
   colour has no file of its own, the shader's `PaintColor` is that RGB / 255 (inferred: the
@@ -425,11 +425,10 @@ first (FH1): `PaintScale` 94, `PaintColor` 92, `SpecularAmount2` 91, `SpecularPo
 - Forza's car shaders light in linear and write `sqrt(colour)` (the body pixel shader at
   0x7a3e8; round 3, `forza-lenses-re.md` section 2, found the same in every car shader, with
   the textures gamma-decoded by the hardware and the environment map squared in the shader).
-  `PaintColor` goes into the lighting without being squared in the shader. Whether the game
-  squares it on the CPU first (the XEX wasn't read) decides how bright a given `PaintColor`
-  draws; it doesn't change that the swatch is the target.
+  `PaintColor` goes into the lighting without being squared in the shader. Section 7 gives
+  the CPU's sRGB conversion.
 
-### Forza's body shader, in outline (inferred from the microcode; stretch goal)
+### Forza's body shader, in outline (specular checked in section 7)
 
 From `uv run dsff fxobj <shaders_v16.fxobj> --shader 0x7a3e8` (`out/re/forza/ps_7a3e8.txt`):
 
@@ -437,15 +436,14 @@ From `uv run dsff fxobj <shaders_v16.fxobj> --shader 0x7a3e8` (`out/re/forza/ps_
 paint  = lerp(PaintColor, StripeColor, stripe mask) x lerp(PaintScale, StripePaintScale, ..)
 paint  = paint + twoTone(view) x (TwoToneColor - paint)       TwoTonePower / Bias / Scale
 paint  = paint + metal(view) x (MetalColor - paint)           MetalPower / Bias / Scale
-spec   = (SpecularAmount2 x (R.L)^SpecularPower2 + SpecularAmount3 x (..)^SpecularPower3)
-           x shDirectionalColour x paint                      the lobes take the paint's colour
+spec   = (B2 + B3) x paint                                   sun and sky terms in section 7
 refl   = env cube (squared) x sat(FresnelScalar x reflectionScaler x Schlick(FresnelIndex))
 out    = sqrt(lit paint + spec + refl, fogged)
 ```
 
 The two-tone and metal mixes have DSF's shape (a bias, power and scale on the view angle
-toward a second colour): DSF's `g_fresnelpower` / `g_fresnelbias` / colour 3 are the same
-idea as Forza's `TwoTone*`, and its second specular (tinted by A) is Forza's lobes. Factory
+toward a second colour). DSF's `g_fresnelpower` / `g_fresnelbias` / colour 3 are the same
+idea as Forza's `TwoTone*`. Its second specular can follow only one direction. Factory
 colours have `TwoToneScale` and `MetalScale` 0 unless their file sets them (`TwoToneScale`
 on 5 FH1 and 4 FM4 files, `MetalScale` on 80 and 7, mostly 0.03 to 0.05), so **a factory
 Forza paint has almost no colour change with the view angle** apart from the reflection.
@@ -458,9 +456,8 @@ glass techniques: `ShaderSettings` XML per technique layered over `Normal.xml`, 
 ## 6. From a Forza colour to the palette
 
 What the converter should set for each Forza colour (swatch S = `Combo_Colors.RGB`, metallic
-flag M, the colour's layered `body` settings), and the confidence of each rule. The converter
-implements it (`convert/paint.py`, `lights.md` "The converter"), the per-colour files
-included (#380).
+flag M, the colour's layered `body` settings), and the confidence of each rule in the
+original conversion (#380). The knee and second specular below are the baseline for section 7.
 
 | Palette parameter | Rule | Replaces | Confidence |
 | --- | --- | --- | --- |
@@ -531,25 +528,165 @@ entry. The stainless preset (DMC-12): Forza paints that car flat `#999999`, whic
 `albedo_for` turns into A 0.14 to 0.16, a mid grey (153 on screen); the preset's darker,
 less reflective look is DSF's DeLorean, a choice rather than a mapping.
 
-## Fitted-rule audit (2026-11-05)
+## 7. The palette reader, grade boundary and broad highlights (#528)
+
+### The first 16 distinct finishes (confirmed-static)
+
+In Driver.exe 1.04, 0x88c540 dispatches SPSS children (tag at 0x88c5da) to
+0x88c460. That function accepts three sets and calls 0x88c1c0 for each SPSP
+(0x88c4d8, 0x88c515). At 0x88c1d3 the reader loads the count at
+`set + 0xdc0`. At 0x88c1e0 it compares against **0x10** and jumps straight
+to the epilogue on equality. Otherwise it advances the count and fills the next
+0xdc-byte record. The sizes agree independently. Each set has 16 × 0xdc bytes
+plus its count, stride 0xdc4. Each record holds nine 24-byte parameters and
+its own count at +0xd8 (0x88c257). Fourteen was the largest shipped palette.
+
+Both games issue the same query for the factory colour list.
+
+```sql
+SELECT RGB, Metallic, Sequence FROM Combo_Colors WHERE Ordinal = %d ORDER BY Sequence
+```
+
+FH1 0x8283414c references 0x82071f70, FM4 0x82667dac references 0x820553b0
+(`tools/re/ppc.py xref` and `func` on the retail images). Both advance the
+row by one and the destination by 0x14 (FH1 0x82834424, FM4 0x82668090).
+The query distinguishes this list from random colour selection, e.g. FH1
+0x82009650. In the FH1 disc and FM4 disc plus 16 packs databases, respectively,
+all 1,281 and 4,122 rows have distinct (Ordinal, Sequence) pairs.
+Keep the existing first row per (RGB, metallic) across repeated liveries,
+then take that list in order until the SPSP slots or NONR space run out.
+
+### The first clipped channel (confirmed-static, reference lighting from section 3)
+
+The tone-map shader addresses the grade at `c × 15/16 + 1/32`
+(`lights-re.md`, post chain). At c = 1 it reaches the last texel centre.
+Above that the coordinate cannot show more of that channel. On the red
+axis the last two ClearDay nodes have red 208 and 209 out of 255, so even
+the last interval still matters. For mixed colours we stop at the first face
+of the cube. Other channels can keep moving past that point and change the
+hue. This criterion preserves the full set of grade coordinates for the
+sun-facing panel. It doesn't require that every display channel has plateaued.
+
+Let h be the linear albedo divided by its maximum, Y = h · REC709 and
+x = peak × exposure(La) × LIGHT_SUN. Reinhard scales all channels equally.
+The largest coordinate reaches 1 when
+
+```text
+x (1 + x Y / W²) / (1 + x Y) = 1
+(Y / W²) x² + (1 - Y) x - 1 = 0
+x = 2 / (1 - Y + sqrt((1 - Y)² + 4 Y / W²))
+```
+
+Divide by exposure and light, bounded by the solver's albedo maximum 1.
+At La 0.2, exposure 1.625, W = 5, LIGHT_SUN = 3, this gives red 0.257005,
+green 0.564539, blue 0.220332. For neutral h, x = W and the bound is 1.
+The inverse search tests each candidate's own hue, including when a channel
+has hit the solver's upper clamp. Otherwise a clipped (1,1,1) solution can
+skip the search and leave a warm cast on whites.
+
+### Which light each lobe uses (confirmed-static by shader execution)
+
+The earlier CPU questions are answered in `forza-lenses-re.md` section 7.
+FH1 0x82dae960 and FM4 0x82905c80 apply the piecewise sRGB transfer to RGB
+before upload. The car draw restores c52 (`reflectionScaler`) to ones
+(FH1 0x82da1148, FM4 0x828fa8a8). The temporary zero is for a lens draw.
+Neither operation supplies a common scale for the two highlights.
+
+Run `tools/re/forza_lens.py extract`, then `Forza.load(game).run("body", ...)`
+with `Scene`, the shared Normal.xml and the two amounts and powers overridden.
+For the clean unstriped base, no decals, dirt, fog, dynamic lights or light map,
+full shadow mask, `UseDiffuseInsteadOfSH` 0 and reflection off to isolate the
+terms, the following predicts the **square** of the exported RGB. S is
+`shDirectionalColour` (c42), d the vertex shader's oT2.w, H the interpolated
+hemispherical light, R the reflected view pointing out, L `psLightDirWS`.
+Use the shader defaults for the SH transition here.
+
+```text
+P = PaintColor × PaintScale                         (no two-tone or metal mix)
+t = sat((d S.r - SHBTransitionLo) / (SHBTransitionHi - SHBTransitionLo))
+D = d S × t² (3 - 2t)
+B2 = SpecularAmount2 × sat(R · L)^SpecularPower2 × S × min(1, D · REC709)
+B3 = SpecularAmount3 × sat(R.y)^SpecularPower3 × H.r
+RGB² = P × (D + H + B2 + B3)
+```
+
+FH1 PS 0x7a3e8, Xenos execution blocks 1–5 form P and D, 14 takes the
+up component of R, 20 takes directional luminance, 28–30 apply the powers,
+c42 and the red ambient component, 32 exports square roots. FM4 PS 0x16600
+uses blocks 1–5, 15, 24–26 and 33–35 for the corresponding operations.
+In both vertex shaders oT2.w is the nonnegative dot product of the unpacked
+vertex SH coefficients and c36 (`shDirectionalLightI`). It varies with the mesh.
+
+Check with d = 1, white unit S, H = (0.2, 0.2, 0.2), PaintScale 0.5,
+powers 6 and 4, N = E = L = up, base and damage texels all zero.
+Both games give the following linear RGB divided by PaintColor.
+
+| Inputs | Neither | Amount2 = 7 | Amount3 = 6 | Both |
+| --- | ---: | ---: | ---: | ---: |
+| As above | 0.6 | 4.1 | 1.2 | 4.7 |
+| Move L to (0.6, 0.8, 0) | 0.6 | 1.517504 | 1.2 | 2.117504 |
+| Move E instead to (0.6, 0.8, 0) | 0.6 | 1.517504 | 0.845760 | 1.763264 |
+| All three directions along Z | 0.6 | 4.1 | 0.6 | 4.1 |
+| PaintScale 1 | 1.2 | 8.2 | 2.4 | 9.4 |
+
+The formula also agrees with 32 non-grey probes per game (maximum absolute
+linear error below 2 × 10⁻⁸, `xenos.Machine`, both amounts zero on half).
+With both amounts zero the broad term is identically zero under any lighting.
+DSF therefore gets zero second-specular intensity. Its white glint and
+environment reflection are independent and remain active.
+
+For nonzero amounts the earlier estimate of 3.5 is invalid. PaintScale
+affects both diffuse and highlights. B3 follows the sky even without sun,
+and B2 depends on the directional SH response. DSF has just one tinted lobe
+along its specular light with zero contribution in shadow. There is no
+constant ratio to `3 × A × N.L` across those inputs. Keep the existing
+fit for this case pending a projection of the two responses onto DSF's
+one lobe using actual vertex SH and game lighting, including the runtime
+transition settings. Matching a vanilla percentile cannot establish it.
+
+### Roster check
+
+Apply `port_car.pick_source` to the 573 disc and 148 DLC requests from
+`port_batch --roster`. For each car, compare `pick_colours(forza_colours(...))`
+and `shade` against bc021b8b, matching by car and sequence. These counts
+precede any reduction for NONR space.
+
+- Of 4,264 distinct factory choices, 4,117 were selected before and 4,196
+  after. All 46 palettes longer than 14 gain entries. The first 16 rule
+  admits 125 previously omitted choices and displaces 46 on the 25 cars
+  with more than 16. The Charger Daytona, for example, loses sequences
+  17, 19 and 20, including black. Its first 16 are now consecutive.
+- Of the 4,071 common entries, 992 change albedo on 532 cars and 1,763
+  lose the broad specular on 645 cars. The overlap is 723 entries.
+  In total, 669 of 721 cars change, 479 at palette index 0.
+- `survey_entry` with the game's grade on those common entries gives
+  median ΔE76 8.04 before and 5.76 after, p90 31.01 and 30.44.
+  This measures the median panel against the swatch, excluding specular.
+  White #ffffff goes from (221,221,221) to (235,235,235), S5S yellow
+  from (220,165,86) to (232,173,91), 370Z blue from (87,105,222) to
+  (83,101,215). The blue trades peak brightness for room below the grade
+  boundary. The model predicts (88,111,227) on its sun-facing panel.
+
+## Fitted-rule audit (updated for #528)
 
 Every rule and constant of `convert/paint.py`, against AGENTS.md "Rules come from data,
 never from fitting". Classes as in `wheels.md`'s audit (derived, choice, fitted, unknown,
-numeric, budget, tooling). Nothing is changed here.
+numeric, budget, tooling).
 
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `knee` | `0.5 - 0.2 x (1 - min / max)` | fitted | a line through two values read off the screen model (grey 0.5, a saturated colour 0.3). The knee per hue follows from the chain itself, but that needs where the grade saturates at `LIGHT_SUN` worked out per hue | #528 |
-| `SOLID_SHEEN`, `LOBE_SHEEN` | (0.1, 5), 0.3 | fitted | vanilla's common value and its 75th percentile, scaled by Forza's lobes; section 6 calls it "a starting point to tune". The literal match needs Forza's light units (section 5, "Open") | #528 |
+| `LOBE_SHEEN` | 0.3 | fitted | nonzero amounts only. Section 7 shows why the relative scale and PaintScale correction still need a projection onto DSF's sun | #528 |
 | The sheen's power, the lobes' powers weighted by their amounts | 5.1 for Metallic.xml | unknown | two lobes drawn as one; inferred | #528 |
 | `g_hCustomFresnelPower` | 1.0 | unknown | inferred (0.5 overshoots the middle, section 6) | #528 |
-| `pick_colours` past 14 colours | farthest point in squared sRGB, +400 for a different metallic flag | fitted | a chosen metric | #528 |
-| `MAX_COLOURS` | 14 | unknown | vanilla's largest palette; no engine limit cited (`install` already drops what doesn't fit the NONR buffer) | #528 |
 | The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
 
 ### Derived or choice (kept)
+
+- **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
+  first clipped grade coordinate in sunlight and zero broad highlight when
+  both Forza amounts are zero.
 
 - **DSF engine and runtime:** the SPSR layout and `g_vec4TintColour1_Alpha` (read by no
   shader); the fresnel mix (`apparent`, section 1); the post chain (`REC709`,
@@ -604,10 +741,7 @@ shader, which DSF Enhanced leaves alone.
   hemisphere ambient and the shadow map's edge.
 - Traffic paint (GPCH 14): the same paint maths, a static cube map and the city light map;
   not compared pixel by pixel.
-- The Forza side of the mapping (reflection 1.0, the sheen rule) is inferred; the next step is
-  an in-game A/B of a port with the section 6 palette against today's, by day, the same views.
-- Forza's CPU-side treatment of `PaintColor` (squared or not before the shader) and the
-  runtime `reflectionScaler` (round 3's open item 2): the reflection rule assumes 1.
-- The Forza body shader (0x7a3e8) could be run in round 3's emulator (`tools/re/xenos.py`)
-  the way `forza_lens.py` runs the lens shaders, which would turn section 5's outline into
-  checked closed forms.
+- Nonzero broad highlights (#528, section 7). The two lobes have different axes
+  and different light sources. A projection onto DSF's one lobe is still open.
+- The upload transfer and reflection scaler are known. The path from database
+  colour to the input of the upload is still only partly traced.

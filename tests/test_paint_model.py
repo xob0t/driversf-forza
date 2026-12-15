@@ -39,6 +39,12 @@ class Albedo(unittest.TestCase):
 
 
 class Shade(unittest.TestCase):
+    def test_no_broad_lobes_retains_the_glint(self):
+        n = -pm.unit(pm.CLEAR_DAY["spec_dir"])
+        solid = RED | pm.paint.clear_coat(pm.paint.FORZA_BODY)
+        _, parts = pm.shade(solid, n, n, parts=True)
+        np.testing.assert_allclose(parts["spec"], pm.TEXEL[1] * pm.CLEAR_DAY["spec"])
+
     def test_reflection_floor_on_facing_panels(self):
         n = np.array([0.0, 1.0, 0.0])
         e = np.array([0.0, 1.0, 0.0])
@@ -61,9 +67,20 @@ class Shade(unittest.TestCase):
 
 
 class Target(unittest.TestCase):
-    def test_knee(self):
-        self.assertAlmostEqual(pm.knee(np.array([0.2, 0.2, 0.2])), 0.5)
-        self.assertAlmostEqual(pm.knee(np.array([0.2, 0.0, 0.0])), 0.3)
+    def test_knee_reaches_first_grade_face(self):
+        for la in (0.07, pm.LA_REF, 0.32):
+            e = pm.lm.exposure(la, pm.CLEAR_DAY["LC"], pm.CLEAR_DAY["MG"])
+            for hue in np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0.65, 0], [0, 0.15, 1]]):
+                hdr = pm.LIGHT_SUN * pm.knee(hue, la) * hue
+                coords = pm.lm.tonemap(hdr, e, pm.CLEAR_DAY["W"])
+                self.assertAlmostEqual(coords.max(), 1.0)
+
+    def test_pure_red_plateaus_at_knee(self):
+        red = np.array([1, 0, 0])
+        hdr = pm.LIGHT_SUN * pm.knee(red) * red
+        top = pm.screen(hdr, la=pm.LA_REF)
+        np.testing.assert_allclose(pm.screen(hdr * 2, la=pm.LA_REF), top)
+        self.assertLess(pm.screen(hdr * 0.5, la=pm.LA_REF)[0], top[0])
 
     def test_round_trip(self):
         # A mid grey comes back as itself through the chain it was solved with.
