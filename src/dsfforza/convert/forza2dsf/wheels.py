@@ -669,6 +669,19 @@ def wheel_sky(points, normals, triangles) -> list[float]:
         inv_idx = None
     tri = np.asarray(triangles, float).reshape(-1, 3, 3)
     h = WHEEL_AO_VOXEL
+    from dsfforza import _accel
+
+    vis = _accel.wheel_sky(pts, nrm, tri, _hemisphere(WHEEL_AO_RAYS), h, WHEEL_AO_SKIP, WHEEL_AO_BLOCK, WHEEL_SKY_SIDE)
+    if vis is None:
+        vis = _wheel_sky_py(pts, nrm, tri, h)
+    if inv_idx is not None:
+        vis = vis[inv_idx]
+    return [round(float(WHEEL_SKY_OPEN * v), 4) for v in vis]
+
+
+def _wheel_sky_py(pts, nrm, tri, h: float):
+    import numpy as np
+
     corners = np.concatenate([tri.reshape(-1, 3), pts])
     lo = corners.min(0) - 2 * h
     dims = np.ceil((corners.max(0) + 2 * h - lo) / h).astype(int) + 1
@@ -756,10 +769,7 @@ def wheel_sky(points, normals, triangles) -> list[float]:
                 light[idx[ro]] = np.where(front[ro, at[out]], 1.0, WHEEL_SKY_SIDE)
             go = ~stops
             idx, pos, step = idx[go], [c[go] for c in pos], [c[go] for c in step]
-    vis = light.reshape(-1, WHEEL_AO_RAYS).mean(1)
-    if inv_idx is not None:
-        vis = vis[inv_idx]
-    return [round(float(WHEEL_SKY_OPEN * v), 4) for v in vis]
+    return light.reshape(-1, WHEEL_AO_RAYS).mean(1)
 
 
 _wheel_sky_cache: dict = {}
