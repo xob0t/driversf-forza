@@ -124,5 +124,101 @@ class Measures(unittest.TestCase):
         self.assertEqual(len(rows[0].cells()), len(wf.HEADER))
 
 
+class PhysicalArchFit(unittest.TestCase):
+    def test_arch_vertical_offset_concentric_and_shifted(self):
+        """arch_vertical_offset returns ~0 for a concentric arch and recovers a vertical shift."""
+        # Exact circle of radius 0.37 m shifted +0.05 m above wheel centre
+        angles = np.radians(np.arange(-wf.ARCH_LIP_DEG, wf.ARCH_LIP_DEG + 1e-9, wf.ARCH_BIN_DEG))
+        r_arch, shift = 0.37, 0.05
+        d_exact = shift * np.cos(angles) + np.sqrt(r_arch**2 - (shift * np.sin(angles)) ** 2)
+        edge = np.column_stack(
+            [d_exact * np.sin(angles), d_exact * np.cos(angles), np.ones_like(angles), np.ones_like(angles)]
+        )
+        dy_exact = wf.arch_vertical_offset(edge, np.zeros(2))
+        self.assertIsNotNone(dy_exact)
+        self.assertAlmostEqual(dy_exact, shift, delta=0.006)
+
+        radius, width = 0.32, 0.22
+        arch_r = radius + 0.05
+        centre = np.array([0.70, 0.34, 0.0])
+        fender = centre[0] + width / 2 + 0.02
+
+        # Concentric wheel: arch centre at wheel centre y
+        tris_c = body(0.0, centre[1], arch_r, fender, centre[0] - 0.05)
+        gap_c, lat_c, dy_c = wf.arch_fit_wheel(tris_c, centre, radius, width, 1.0)
+        self.assertGreater(gap_c, 0.015)
+        self.assertAlmostEqual(lat_c, -0.02, delta=1e-6)
+        self.assertIsNotNone(dy_c)
+        self.assertAlmostEqual(dy_c, 0.0, delta=2 * wf.ARCH_CELL)
+
+        # Body raised 50 mm above wheel: arch centre 50 mm above tyre centre (plate grid CELL=20mm)
+        tris_hi = body(0.0, centre[1] + 0.05, arch_r, fender, centre[0] - 0.05)
+        gap_hi, lat_hi, dy_hi = wf.arch_fit_wheel(tris_hi, centre, radius, width, 1.0)
+        self.assertGreater(gap_hi, 0.015)
+        self.assertAlmostEqual(lat_hi, -0.02, delta=1e-6)
+        self.assertIsNotNone(dy_hi)
+        self.assertAlmostEqual(dy_hi, 0.05, delta=CELL + wf.ARCH_CELL)
+        self.assertGreater(abs(dy_hi), abs(dy_c) + 0.03)
+
+    def test_arch_vertical_offset_sparse_returns_none(self):
+        """Fewer than ARCH_MIN_LIPS edge points gives None rather than a wild slope."""
+        edge = np.array([[0.0, 0.7, 0.8, 0.8], [0.05, 0.69, 0.8, 0.8]])
+        self.assertIsNone(wf.arch_vertical_offset(edge, np.array([0.0, 0.3])))
+
+    def test_arch_fit_wheel_detects_clip_and_protrusion(self):
+        """A wheel intersecting an arch ceiling reads negative gap; a wheel outside the fender
+        reads positive lateral."""
+        radius, width = 0.32, 0.22
+        arch_r = radius + 0.05
+        centre = np.array([0.70, 0.34, 0.0])
+        fender = centre[0] + width / 2 + 0.02
+        tris = body(0.0, centre[1], arch_r, fender, centre[0] - 0.05)
+        # Add an arch-lip ceiling flange above the tyre (at y = centre[1] + arch_r, spanning x)
+        flange = np.array(
+            [
+                [
+                    (centre[0], centre[1] + arch_r, -0.1),
+                    (fender, centre[1] + arch_r, -0.1),
+                    (fender, centre[1] + arch_r, 0.1),
+                ],
+                [
+                    (centre[0], centre[1] + arch_r, -0.1),
+                    (fender, centre[1] + arch_r, 0.1),
+                    (centre[0], centre[1] + arch_r, 0.1),
+                ],
+            ],
+            dtype=np.float64,
+        )
+        tris_with_lip = np.concatenate([tris, flange])
+
+        # Wheel lifted 80 mm into arch ceiling (50 mm gap -> 30 mm penetration)
+        gap_clip, _, _ = wf.arch_fit_wheel(tris_with_lip, centre + [0.0, 0.08, 0.0], radius, width, 1.0)
+        self.assertLess(gap_clip, -0.02)
+
+        # Wheel shifted 50 mm outboard (30 mm past fender)
+        _, lat_out, _ = wf.arch_fit_wheel(tris, centre + [0.05, 0.0, 0.0], radius, width, 1.0)
+        self.assertAlmostEqual(lat_out, 0.03, delta=1e-6)
+
+    def test_better_arch_fit_ordering(self):
+        """Violation difference > ARCH_CELL decides first; within one cell, alignment decides;
+        exact ties keep here (MAXData.xml)."""
+        from dsfforza.convert.forza2dsf.car import better_arch_fit
+
+        # Clearer source wins even if tucked further from fender (e.g. PEU_205T16_84)
+        self.assertTrue(better_arch_fit((0.0, 0.47), (0.048, 0.39)))
+        self.assertFalse(better_arch_fit((0.048, 0.39), (0.0, 0.47)))
+
+        # Both clear (0 == 0): closer alignment wins (e.g. CHR_JeepGCSRT8_12, CIT_C1_11)
+        self.assertTrue(better_arch_fit((0.0, 0.13), (0.0, 0.37)))
+        self.assertFalse(better_arch_fit((0.0, 0.37), (0.0, 0.13)))
+
+        # Violation difference within one depth cell (ARCH_CELL = 5 mm) falls through to alignment
+        self.assertFalse(better_arch_fit((0.043, 0.18), (0.044, 0.06)))
+        self.assertTrue(better_arch_fit((0.004, 0.05), (0.0, 0.23)))
+
+        # Exact tie keeps here (MAXData.xml)
+        self.assertFalse(better_arch_fit((0.0, 0.15), (0.0, 0.15)))
+
+
 if __name__ == "__main__":
     unittest.main()

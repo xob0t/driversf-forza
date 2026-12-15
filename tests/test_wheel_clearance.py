@@ -255,16 +255,16 @@ def test_wheel_collision_takes_the_drawn_tyre():
 
 def test_track_and_ride_height_per_car():
     """Track and ride height come from the source whose wheels fit the car's arches better
-    (forza2dsf.car.arch_fit: readings within vanilla's range): the gamedb's only when it has
-    more of them, a tie keeps MAXData.xml's (#417)."""
+    physically (forza2dsf.car.arch_fit, better_arch_fit): smaller violation beyond ARCH_CELL,
+    else smaller alignment offset; a tie keeps MAXData.xml's (#417, #526)."""
     import tempfile
     from pathlib import Path
     from unittest import mock
 
     from dsfforza.convert.forza2dsf import car as fcar
 
-    def dims(counts):
-        """car_dims with arch_fit counting `counts[ride_height]` for each source."""
+    def dims(fits):
+        """car_dims with arch_fit returning `fits[ride_height]` = (violation_m, alignment_m)."""
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp) / "fm4"
             (game / "X").mkdir(parents=True)
@@ -274,16 +274,22 @@ def test_track_and_ride_height_per_car():
 
             def fit(_car, _db, _mid, _wb, track, ride, *_):
                 calls.append((track, ride))
-                return counts[round(ride, 3)]
+                return fits[round(ride, 3)]
 
             with mock.patch.object(fcar, "arch_fit", fit):
                 return forza2dsf.car_dims(car), calls
 
-    better, calls = dims({0.12: 5, 0.2: 8})
+    # Strictly smaller violation (> 5 mm ARCH_CELL) picks gamedb
+    better, calls = dims({0.12: (0.030, 0.10), 0.2: (0.0, 0.20)})
     assert abs(better.track_outer - 2.1) < 1e-9 and abs(better.rear_track_outer - 2.1) < 1e-9
-    assert abs(better.ride_height - 0.2) < 1e-9 and "8 of the wheels' readings" in better.source
+    assert abs(better.ride_height - 0.2) < 1e-9 and "violation 0 mm" in better.source
     assert len(calls) == 2
-    tie, _ = dims({0.12: 6, 0.2: 6})
+    # Both clear (within ARCH_CELL): smaller alignment picks gamedb
+    aligned, _ = dims({0.12: (0.0, 0.30), 0.2: (0.002, 0.10)})
+    assert abs(aligned.track_outer - 2.1) < 1e-9 and abs(aligned.ride_height - 0.2) < 1e-9
+    # Exact tie keeps MAXData.xml
+    tie, _ = dims({0.12: (0.0, 0.15), 0.2: (0.0, 0.15)})
     assert abs(tie.track_outer - 1.8) < 1e-9 and abs(tie.ride_height - 0.12) < 1e-9
-    worse, _ = dims({0.12: 8, 0.2: 4})
+    # Worse gamedb keeps MAXData.xml
+    worse, _ = dims({0.12: (0.0, 0.10), 0.2: (0.025, 0.05)})
     assert abs(worse.track_outer - 1.8) < 1e-9 and abs(worse.ride_height - 0.12) < 1e-9

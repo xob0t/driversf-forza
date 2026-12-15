@@ -223,6 +223,18 @@ def cached_gamedb(folder: Path) -> Path | None:
 _FIT_CACHE: dict = {}
 
 
+def better_arch_fit(there: tuple[float, float], here: tuple[float, float]) -> bool:
+    """Whether ``there`` fits the car's arches better than ``here`` (each ``(violation_m,
+    alignment_m)`` from ``arch_fit``): strictly smaller physical containment violation beyond
+    one side-depth grid cell (``ARCH_CELL``, 5 mm), else strictly smaller alignment offset to
+    the arch opening. A tie keeps ``here`` (MAXData.xml)."""
+    from dsfforza.convert.forza2dsf.wheels import ARCH_CELL
+
+    if abs(there[0] - here[0]) > ARCH_CELL:
+        return there[0] < here[0]
+    return there[1] < here[1]
+
+
 def arch_fit(
     car: ForzaCar,
     gamedb,
@@ -232,17 +244,23 @@ def arch_fit(
     ride_height: float,
     radius,
     width,
-    *,
-    min_to_beat: int = -1,
-):
-    """How many of the car's wheel readings fall within vanilla's range (wheel_fit.in_band:
-    each wheel's top gap and lateral offset against its arch, wheel_fit.measure_wheel) with
-    the wheels at `track` (front, rear track outer) and `ride_height`, on the Forza body
-    (LOD 1, the exterior's) at Forza's static pose, which settle_wheels keeps at rest in game.
-    The tyres are the axles' Data_Car sizes as convert draws them (axle_fits)."""
+) -> tuple[float, float]:
+    """Physical wheel-to-arch misfit ``(violation_m, alignment_m)`` over all four wheels on the
+    Forza body (LOD 1, the exterior's) at Forza's static pose, which ``settle_wheels`` keeps at
+    rest in game, with Data_Car's tyre sizes (``axle_fits``).
+
+    - ``violation_m``: total body penetration ``max(0, -gap)`` (``wheel_clearance.gap``, 3D
+      outboard half of tyre) plus fender protrusion ``max(0, lateral)`` (``wheel_fit`` outer
+      sidewall past the arch's fender crest). Zero when every tyre clears the body and sits
+      inside its fender.
+    - ``alignment_m``: total distance from the arch opening, ``|lateral| + |dy|`` (distance from
+      fender crest plus linear vertical offset of the arch centre from the wheel centre,
+      ``arch_vertical_offset``). Zero when every tyre is flush and concentric with its arch."""
+    import math
+
     import numpy as np
 
-    from dsfforza.convert.forza2dsf.wheels import axle_fits, axle_tyres, in_band, measure_wheel
+    from dsfforza.convert.forza2dsf.wheels import arch_fit_wheel, axle_fits, axle_tyres
 
     key = (str(car.folder), car.name, round(mid_z, 5), round(wheelbase, 5), tuple(round(t, 5) for t in track))
     key += (round(ride_height, 5),)
@@ -269,26 +287,25 @@ def arch_fit(
         bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
         fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))
         car.__dict__["_arch_body_cache"] = (body_key, tris, bounds, fits)
-    count = 0
-    remaining = 4
+    violation = 0.0
+    alignment = 0.0
     for k, axle in enumerate(("front", "rear")):
         r, w = radius * fits[axle][1], width * fits[axle][0]
         z = mid_z + (-1 if axle == "front" else 1) * wheelbase / 2  # Forza's front is at -z
         for side in (1.0, -1.0):
-            if min_to_beat >= 0 and count + remaining * 2 <= min_to_beat:
-                return count
             centre = np.array([side * (track[k] - w) / 2, -ride_height + r, z])
-            m = measure_wheel(tris, centre, r, w, side, full=False, bounds=bounds)
-            remaining -= 1
-            if m is None:
-                continue
-            count += in_band("top_gap_mm", axle, None if m[3] is None else m[3] * 1000)
-            count += in_band("lateral_mm", axle, None if m[4] is None else m[4] * 1000)
-    _FIT_CACHE[key] = count
-    return count
-
-
-_ORIG_ARCH_FIT = arch_fit
+            gap, lateral, dy = arch_fit_wheel(tris, centre, r, w, side, bounds=bounds)
+            if math.isfinite(gap) and gap < 0:
+                violation += -gap
+            if lateral is not None:
+                if lateral > 0:
+                    violation += lateral
+                alignment += abs(lateral)
+            if dy is not None:
+                alignment += abs(dy)
+    result = (violation, alignment)
+    _FIT_CACHE[key] = result
+    return result
 
 
 def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = True) -> CarDims:
@@ -306,14 +323,14 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
     - Track and ride height: MAXData.xml (<Misc FrontTrackOuter RearTrackOuter
       Front/RearStockRideHeight>, the ride height the mean of both, plus a negative
       BottomCenterWheelbasePos.y: CarDims.ride_height), or the gamedb's (ModelFront/
-      RearTrackOuter, the ModelStockRideHeights) when its wheels fit the car's arches better:
-      more of their readings (each wheel's top gap and lateral offset, wheel_fit) within the
-      vanilla cars' range (arch_fit; a tie keeps MAXData.xml). Neither source fits every car:
-      SAL_S7_04's MAXData.xml is another car's (track 1.613 against the gamedb's 1.935, its
-      tyres 0.16 m inboard of the fenders and 0.13 m under the arch tops), while the gamedb's
-      track would put AUD_A4Avant_04's tyres 30 mm outside its fenders and its ride height
-      would lift CHR_JeepGCSRT8_12's body 110 mm higher over its wheels (research/wheels.md,
-      "Track and ride height per car", #417).
+      RearTrackOuter, the ModelStockRideHeights) when its wheels fit the car's own arches
+      better physically (`arch_fit`, `better_arch_fit`: smaller body penetration + fender
+      protrusion beyond one depth cell, else smaller lateral + vertical offset from the arch
+      opening; a tie keeps MAXData.xml). Neither source fits every car: SAL_S7_04's
+      MAXData.xml is another car's (track 1.613 against the gamedb's 1.935, tyres 0.16 m
+      inboard and 0.13 m low), while the gamedb's track puts AUD_A4Avant_04's tyres 30 mm
+      outside its fenders and its ride height lifts CHR_JeepGCSRT8_12's body 110 mm above its
+      arches (research/wheels.md, "Track and ride height per car", #417, #526).
     Tyre radius, width and centre always come from the car's own wheel model.
 
     A wheel model whose tyre sits off its origin along the car (z): Forza draws the model
@@ -343,17 +360,13 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
                 and max(abs(own[0][0] - track[0]), abs(own[0][1] - track[1]), abs(own[1] - ride_height)) > 0.0005
             ):
                 here = arch_fit(car, gamedb, mid_z, wheelbase, track, ride_height, radius, width)
-                if here >= 8:
-                    there = here
-                elif arch_fit is _ORIG_ARCH_FIT:
-                    there = arch_fit(car, gamedb, mid_z, wheelbase, own[0], own[1], radius, width, min_to_beat=here)
-                else:
-                    there = arch_fit(car, gamedb, mid_z, wheelbase, own[0], own[1], radius, width)
-                if there > here:  # the gamedb's wheels fit the arches better: its track and ride height
+                there = arch_fit(car, gamedb, mid_z, wheelbase, own[0], own[1], radius, width)
+                if better_arch_fit(there, here):  # the gamedb's wheels fit the arches better: its track and ride height
                     track, ride_height = own
                     source = (
-                        f"{Path(gamedb).name} Data_CarBody (track and ride height: {there} of the wheels' "
-                        f"readings in vanilla's range, MAXData.xml's {here})"
+                        f"{Path(gamedb).name} Data_CarBody (track and ride height: "
+                        f"violation {there[0] * 1000:.0f} mm / alignment {there[1] * 1000:.0f} mm, "
+                        f"MAXData.xml {here[0] * 1000:.0f} / {here[1] * 1000:.0f} mm)"
                     )
         else:
             wheelbase, mid_z, source = float(misc.get("Wheelbase")), -float(bottom.get("z")) + centre[2], "MAXData.xml"

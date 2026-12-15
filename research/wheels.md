@@ -335,15 +335,48 @@ Across a 48 mm rest-offset span (`-43` to `+5`), the over-the-top difference shi
 | `top_gap_mm` | -18.2 / +29.3 / +117.8 | +3.4 / +40.1 / +141.3 |
 | `lateral_mm` | -99.9 / -21.3 / +16.2 | -90.7 / -23.8 / +20.2 |
 
-### Track and ride height per car (`forza2dsf.car.arch_fit`, `car_dims`, #417)
+### Track and ride height per car (`forza2dsf.car.arch_fit`, `car_dims`, #417, #526)
 
 Neither MAXData nor gamedb is universally right (`SAL_S7_04`'s MAXData is another car's, putting tyres
 -156 mm inboard and +131 mm low; gamedb puts `AUD_A4Avant_04` 30 mm outside fenders and
-`CHR_JeepGCSRT8_12` 110 mm high). When track or ride height differs, `car_dims` runs
-`wheel_fit.measure_wheel` at both sources and picks gamedb only if strictly more of the 8
-`top_gap`/`lateral` readings fall inside `VANILLA_BAND` (tie keeps MAXData). Roster (573 cars):
-38 cars switch to gamedb (32 gain in-range readings, 0 regress, 6 stay 8/8; e.g. `SAL_S7_04`
-2/8 -> 8/8, `RUF_Yellowbird_87` 2/8 -> 8/8, `AST_V8Vantage_77` 4/8 -> 8/8).
+`CHR_JeepGCSRT8_12` 110 mm high). When track or ride height differs by `> 0.5 mm`, `car_dims` runs
+`arch_fit` at both sources on the Forza LOD 1 body at Forza's static pose with `Data_Car` tyres
+(`axle_fits`) and measures two physical quantities across all four wheels (`arch_fit_wheel`, zero
+reference to vanilla's distribution):
+
+1. **Containment violation (`violation_m`):** sum of 3D body penetration `max(0, -gap)`
+   (`wheel_clearance.gap`, outboard half of tyre) and fender protrusion `max(0, lateral)`
+   (`wheel_fit` outer tyre wall past the arch's fender crest). Zero when every tyre clears the body
+   and stays inside its fender.
+2. **Arch-opening alignment (`alignment_m`):** sum of `|lateral|` (distance from fender crest) and
+   `|dy|` (`arch_vertical_offset`: first-order linear vertical offset of the arch centre from the
+   wheel centre fitted to `d(theta) = R + dy * cos(theta)` over the `[-60°, +60°]` ray fan; stays
+   bounded on non-circular arches). Zero when every tyre is flush and concentric with its arch.
+
+`better_arch_fit` prefers strictly smaller `violation_m` when the two sources differ by more than
+one side-depth grid cell (`ARCH_CELL = 5 mm`), and otherwise strictly smaller `alignment_m` (exact
+tie keeps MAXData). `VANILLA_BAND` stays strictly a survey yardstick for `wheel_fit`.
+
+**Roster (721 cars: 573 disc + 148 FM4 DLC, 192 disagreeing > 0.5 mm; `survey_526.json`):**
+- Before (`VANILLA_BAND`): 52/192 picked gamedb (37 disc, 15 DLC).
+- After (physical `arch_fit`): 124/192 pick gamedb (90 disc, 34 DLC); 78 cars change source
+  (75 MAXData -> gamedb: 55 disc, 20 DLC; 3 gamedb -> MAXData: 2 disc, 1 DLC).
+- Checked visually across all changed cars (orthographic side/front/rear sheets + Forza thumbnails):
+  fixes fender protrusions missed by `VANILLA_BAND` (`PEU_205T16_84` +15/+10 -> -39/-24 mm,
+  `MER_C63AMG_12` +16/+13 -> -14/-16, `NIS_510_70` +11/+8 -> -33/-35, `BMW_M6_13` +10/+7 -> -16/-3,
+  `MAS_MC12Corsa_08` +10/+15 -> -9/0, `VAU_VX220_04`, `TOY_SupraRZ_98`), wrong-car/sunken poses
+  (`LAM_LP7004_12` -48 -> -5 mm front, `CIT_C1_11` PEU 107 MAXData, `PEU_308GTI_11`,
+  `VIP_91_Viper_13` / `VIP_93_Viper_13`, `BMW_M5Design_12`, `BMW_M5_95`, `AUD_2_SportQuattro_86`,
+  `CHE_CobaltSS_10`, `JAG_Etype_61` -13/-17 -> +25/+7 mm gap), and keeps bad gamedb poses on MAXData
+  (`CHR_JeepGCSRT8_12`, `AUD_A4Avant_04`, `AST_007_AMRLola_09`, `BMW_2_M3GTR_05`, `OPE_5_AstraV8_03`,
+  `KOE_CCGT_08`, `SEA_LeonSupercup_07`, `LAM_008_Gallardo_11`, `BEN_PMContinental_11`).
+- **Misses (4 of 721 cars):** `ASC_KZ1R_12` (gamedb -> MAXData: front sidewall reads +13.9 mm past
+  curved upper fender lip, 27.8 mm violation vs 0 mm on narrow/high MAXData despite 106 vs 817 mm
+  alignment), `AUD_8_TTR_04` (gamedb -> MAXData: rear gap -19 mm + front +4 mm lateral gives 46 vs
+  35 mm violation), `VW_KarmannGhia_67` (MAXData -> gamedb: overhanging rear skirt clips MAXData
+  rear tyre -30 vs -20 mm on narrower gamedb), and pre-existing `PAN_51_Esperante_05` (stays MAXData:
+  slammed gamedb rear gap -3.5 mm yields 5.02 mm violation diff, just above `ARCH_CELL`).
+  `MER_63_SauberC9_89` (gamedb -> MAXData) differs by only 2.5 mm.
 
 ## Wheel sky term
 
@@ -459,6 +492,7 @@ limit), **tooling** (surveys/checks only).
 | Rule | Was | Now | Source |
 | --- | --- | --- | --- |
 | `axle_fits`: wheel scaling to `Data_Car` tyre | clamped `0.6..1.6` width, `0.77..1.3` radial | unclamped | Forza draws its wheel at exact `Data_Car` size. Roster radial `0.865..1.202` (never clamped), axial `0.637..1.654` (clamped only on rear of `AST_007_AMRLola_09`, `AST_6_AMRLola_11`, `AUD_2_R15TDI_09`: +12.2 / +12.2 / +10.8 mm wider, hubs 6.1 / 6.1 / 5.4 mm inboard; outer wall unchanged) |
+| `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | physical containment violation (`gap`, `lateral`) then arch alignment (`\|lateral\| + \|dy\|`), `ARCH_CELL` tie margin | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 78 cars change (75 MAXData -> gamedb, 3 gamedb -> MAXData), 3 changed-car misses + 1 pre-existing miss ("Track and ride height per car") |
 
 ### Left fitted or unknown, with their issues
 
@@ -471,7 +505,6 @@ limit), **tooling** (surveys/checks only).
 | Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | Forza's `rotor0..4.xds` not read; per-rotor selection untraced | #524 |
 | `plain_rotor` hat radius | 0.85 x ring inner radius | unknown | | #524 |
 | `BRAKE_ROTOR_MAX_TRIANGLES` | 2000 | budget | rotors' 90th percentile, no engine limit cited (145/1,146 rotors replaced) | #524 |
-| `wheel_fit.VANILLA_BAND` in `car.arch_fit` | vanilla 5th–95th percentiles | fitted (criterion of choice) | chooses between MAXData and gamedb by vanilla spread rather than tyre-to-own-arch fit | #526 |
 
 ### Derived or choice (kept)
 
@@ -487,7 +520,8 @@ limit), **tooling** (surveys/checks only).
 - **Roster-surveyed choices:** `wheel_lod` (nearest LOD with tyre); `wheel_has_rim` half-radius
   (2,783 LODs: 0 on 1,067, `0.95..1.0` on 1,645, only `LOT_ElanSprint_72` LOD 4 in `0.3..0.7` at
   0.42 cap); `TyreMap` `|n.x| > 0.55` (56% < 0.05, 36% > 0.95, 1.7% in `0.45..0.65`); tread tile
-  aspect.
+  aspect; `car.arch_fit` / `better_arch_fit` (physical containment violation + arch-opening
+  alignment on Forza's own body, #526).
 - **Numeric / tooling:** `WHEEL_BLUR_RINGS` 6, `WHEEL_BLUR_SEGMENTS` 24, `WHEEL_BLUR_FLAT` 1 mm,
   `WHEEL_BLUR_LIFT` 3 mm, `blur_picture_map` planar test (rms 0.01, det > 1), `WHEEL_AO_RAYS` /
   `VOXEL` / `SKIP` / `BLOCK`, `PLAIN_ROTOR_SEGMENTS`, `tyre_centre` 1 mm, `rest_offsets` CoG
@@ -500,8 +534,7 @@ limit), **tooling** (surveys/checks only).
    non-spinning steering calipers.
 2. **Blur disc texels (#407, #419):** Replace `wheel2.xds` + backdrop 60 with derived rim
    rotational-mean ramp (`forza-lamps-blur-re.md` 2.4, #423) in `dsf_materials`.
-3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars; track/ride-height source
-   choice criterion (`VANILLA_BAND`, #526).
+3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
 4. **Sky bake (#525, #597):** Implement `WHEEL_SKY_OPEN = 0.5` + per-wheel arch-ray escape share
    for `WHEEL_SKY_SIDE`; resolve body bake floor below `n_y = -0.6` and occluded-vertex integral.
 5. **Brake rotor materials/geometry (#524):** Decode `rotor0..4.xds` assignment and replace fitted

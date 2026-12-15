@@ -879,11 +879,8 @@ ARCH_SIDE_HEIGHTS = (0.3, 0.91, 0.05)  # fore/aft: the arch's sides at these hei
 
 # The 5th and 95th percentiles of the vanilla cars and SUVs (120 of the 140 four-wheeled
 # vehicles: no trucks, buses, vans, pickups or the trailer), per axle, from `wheel_fit survey`
-# on the vanilla archive (research/wheels.md, "Wheel fit"): the range a wheel's reading is
-# compared with (in_band). A yardstick for surveys; car.arch_fit also uses it to choose between
-# MAXData's and the gamedb's track and ride height.
-# TODO(fit, #526): as a choice criterion it is vanilla's distribution, not a physical fit of the
-# tyre to its own arch.
+# on the vanilla archive (research/wheels.md, "Wheel fit"): a yardstick for surveys only
+# (in_band); the converter does not use it (car.arch_fit uses physical tyre-to-arch geometry).
 VANILLA_BAND = {
     ("fore_aft_mm", "front"): (-12.5, 16.6),
     ("fore_aft_mm", "rear"): (-17.5, 12.5),
@@ -1352,3 +1349,70 @@ def measure_wheel(
         return fore_aft, None, None, top_gap, lateral, None, 0
     c, rad, rms, edge = fit
     return fore_aft, float(c[1] - c0[1]), rad, top_gap, lateral, rms, len(edge)
+
+
+def arch_vertical_offset(edge: np.ndarray, centre2: np.ndarray) -> float | None:
+    """Vertical offset (m, + arch above wheel) of a round arch's centre from ``centre2``, from
+    the first-order relation ``d(theta) = R + dy * cos(theta)`` over the ``arch_edge`` points.
+    Stays bounded on non-circular arches where an unconstrained circle fit diverges. None with
+    fewer than ``ARCH_MIN_LIPS`` edge points."""
+    if len(edge) < ARCH_MIN_LIPS:
+        return None
+    df = edge[:, 0] - centre2[0]
+    du = edge[:, 1] - centre2[1]
+    d = np.hypot(df, du)
+    ok = d > 1e-6
+    if int(ok.sum()) < ARCH_MIN_LIPS:
+        return None
+    c = du[ok] / d[ok]
+    dc = c - c.mean()
+    denom = float((dc * dc).sum())
+    if denom <= 1e-9:
+        return None
+    return float((dc * (d[ok] - d[ok].mean())).sum() / denom)
+
+
+def arch_fit_wheel(
+    body: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+    width: float,
+    outboard: float,
+    *,
+    bounds=None,
+) -> tuple[float, float | None, float | None]:
+    """Physical wheel-to-arch readings for one wheel at ``centre`` on ``body`` (metres):
+    ``(gap, lateral, dy)`` where ``gap`` is the 3D clearance from the tyre's outboard half to
+    the body (``wheel_clearance.gap``; negative = penetrates body), ``lateral`` is the tyre's
+    outer sidewall minus the arch's fender crest (positive = protrudes outside fender), and
+    ``dy`` is the vertical offset of the arch opening's centre from the tyre's centre
+    (``arch_vertical_offset``; 0 = concentric)."""
+    from dsfforza.convert import wheel_clearance as wc
+
+    reach = math.hypot(radius, width / 2) + 0.08
+    pts = near_points(body, centre, reach, bounds=bounds)
+    wheel = wc.Wheel("W", np.asarray(centre, dtype=np.float64), True, radius, width, np.zeros(3))
+    gap = wc.gap(pts, wheel)
+
+    extent = ARCH_REACH * radius + 0.05
+    c0 = np.array([centre[2], centre[1]])
+    n_grid = int(math.ceil(2 * extent / ARCH_CELL))
+    oz, oy = float(centre[2] - extent), float(centre[1] - extent)
+    radii = np.arange(ARCH_INNER * radius, ARCH_REACH * radius, ARCH_CELL)
+    angles_deg = np.arange(-ARCH_LIP_DEG, ARCH_LIP_DEG + 1e-9, ARCH_BIN_DEG)
+    angles = np.radians(angles_deg)
+    ii = np.floor((c0[0] + np.outer(np.sin(angles), radii) - oz) / ARCH_CELL).astype(np.int32)
+    jj = np.floor((c0[1] + np.outer(np.cos(angles), radii) - oy) / ARCH_CELL).astype(np.int32)
+    ok = (ii >= 0) & (ii < n_grid) & (jj >= 0) & (jj < n_grid)
+    needed = np.zeros((n_grid, n_grid), dtype=bool)
+    needed[ii[ok], jj[ok]] = True
+    got = _side_depth_from_tris(
+        body, centre, outboard, extent, radius, abs(centre[0]) + width / 2, bounds=bounds, needed=needed
+    )
+    if got is None:
+        return gap, None, None
+    depth, origin = got
+    fan = arch_edge(depth, origin, c0, radius, angles_deg)
+    lateral = abs(centre[0]) + width / 2 - float(fan[:, 2].max()) if len(fan) else None
+    dy = arch_vertical_offset(fan, c0)
+    return gap, lateral, dy
