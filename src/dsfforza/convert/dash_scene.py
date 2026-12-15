@@ -599,11 +599,13 @@ class Canvas:
         *,
         track_alpha: bool = True,
         band_y: tuple[int, int] | None = None,
+        buf_rect: tuple[int, int, int, int] | None = None,
     ):
         """`width` pixels for the whole presentation; `view` (x0, x1, y0, y1, in
         presentation pixels from the top left) draws only that part. `cache`: quad
         layers of earlier renders of the scene (QuadCache). `band_y`: optional
-        (y0, y1) backing-buffer slice in canvas pixels (same ox/oy/scale/W/H)."""
+        (y0, y1) backing-buffer slice in canvas pixels (same ox/oy/scale/W/H).
+        `buf_rect`: optional (x0, x1, y0, y1) backing-buffer slice in canvas pixels."""
         self.cache = cache
         self.scale = width / PRES_W * ss
         self.ss = ss
@@ -612,12 +614,16 @@ class Canvas:
         self.ox, self.oy = vx0 * self.scale, vy0 * self.scale
         self.W = int(round((vx1 - vx0) * width / PRES_W)) * ss
         self.H = int(round((vy1 - vy0) * width / PRES_W)) * ss
-        self.buf_y0 = band_y[0] if band_y is not None else 0
-        buf_h = (band_y[1] - band_y[0]) if band_y is not None else self.H
-        self.rgb = np.zeros((buf_h, self.W, 3), np.float32)
-        self.alpha = np.zeros((buf_h, self.W), np.float32) if track_alpha else None
+        if buf_rect is None and band_y is not None:
+            buf_rect = (0, self.W, band_y[0], band_y[1])
+        self.buf_x0 = buf_rect[0] if buf_rect is not None else 0
+        self.buf_y0 = buf_rect[2] if buf_rect is not None else 0
+        buf_w = (buf_rect[1] - buf_rect[0]) if buf_rect is not None else self.W
+        buf_h = (buf_rect[3] - buf_rect[2]) if buf_rect is not None else self.H
+        self.rgb = np.zeros((buf_h, buf_w, 3), np.float32)
+        self.alpha = np.zeros((buf_h, buf_w), np.float32) if track_alpha else None
         self.rows = (self.H, 0)  # the rows blend has drawn on (first, end); the rest stays 0
-        self.clip: tuple[int, int, int, int] | None = (0, self.W, band_y[0], band_y[1]) if band_y is not None else None
+        self.clip: tuple[int, int, int, int] | None = buf_rect
         self._band_meshes: dict | None = None
         self._band_meshes_bytes = [0]
 
@@ -644,20 +650,21 @@ class Canvas:
         empty = self.rows[0] >= self.rows[1]
         self.rows = (min(self.rows[0], y0), max(self.rows[1], y0 + h))
         by0 = y0 - self.buf_y0
-        dst = self.rgb[by0 : by0 + h, x0 : x0 + w]
+        bx0 = x0 - self.buf_x0
+        dst = self.rgb[by0 : by0 + h, bx0 : bx0 + w]
         if a.strides == (0, 0) and rgb.strides[:2] == (0, 0):
             av = a[0, 0]
             prod = rgb[0, 0] if premul else rgb[0, 0] * av
             if empty:
                 dst[:] = prod
                 if self.alpha is not None:
-                    self.alpha[by0 : by0 + h, x0 : x0 + w] = av
+                    self.alpha[by0 : by0 + h, bx0 : bx0 + w] = av
                 return
             inv_s = np.float32(1.0) - av
             dst *= inv_s
             dst += prod
             if self.alpha is not None:
-                cov = self.alpha[by0 : by0 + h, x0 : x0 + w]
+                cov = self.alpha[by0 : by0 + h, bx0 : bx0 + w]
                 cov *= inv_s
                 cov += av
             return
@@ -667,7 +674,7 @@ class Canvas:
             else:
                 np.multiply(rgb, a[..., None], out=dst)
             if self.alpha is not None:
-                self.alpha[by0 : by0 + h, x0 : x0 + w] = a
+                self.alpha[by0 : by0 + h, bx0 : bx0 + w] = a
             return
         if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
             return
@@ -678,7 +685,7 @@ class Canvas:
         else:
             dst += rgb * a[..., None]
         if self.alpha is not None:
-            cov = self.alpha[by0 : by0 + h, x0 : x0 + w]
+            cov = self.alpha[by0 : by0 + h, bx0 : bx0 + w]
             cov *= inv
             cov += a
 
@@ -698,21 +705,22 @@ class Canvas:
         empty = self.rows[0] >= self.rows[1]
         self.rows = (min(self.rows[0], int(py.min())), max(self.rows[1], int(py.max()) + 1))
         by = py - self.buf_y0 if self.buf_y0 else py
+        bx = px - self.buf_x0 if self.buf_x0 else px
         if empty:
-            self.rgb[by, px] = rgb_val
+            self.rgb[by, bx] = rgb_val
             if self.alpha is not None:
-                self.alpha[by, px] = cov_val
+                self.alpha[by, bx] = cov_val
             return
         if isinstance(cov_val, np.ndarray):
             inv = np.float32(1.0) - cov_val
-            self.rgb[by, px] = self.rgb[by, px] * inv[:, None] + rgb_val
+            self.rgb[by, bx] = self.rgb[by, bx] * inv[:, None] + rgb_val
             if self.alpha is not None:
-                self.alpha[by, px] = self.alpha[by, px] * inv + cov_val
+                self.alpha[by, bx] = self.alpha[by, bx] * inv + cov_val
         else:
             inv_s = np.float32(1.0) - cov_val
-            self.rgb[by, px] = self.rgb[by, px] * inv_s + rgb_val
+            self.rgb[by, bx] = self.rgb[by, bx] * inv_s + rgb_val
             if self.alpha is not None:
-                self.alpha[by, px] = self.alpha[by, px] * inv_s + cov_val
+                self.alpha[by, bx] = self.alpha[by, bx] * inv_s + cov_val
 
     def quad(self, m, colour, op, tex):
         if self.cache is None:
@@ -933,28 +941,43 @@ class Canvas:
             mesh["_front_used"] = np.unique(tri_arr) if len(tri_arr) else np.empty(0, dtype=np.intp)
         if not len(tri_arr):
             return ()
-        v_arr = mesh.get("_verts_arr")
-        if v_arr is None:
-            v_arr = np.asarray(V, dtype=np.float64)
-            mesh["_verts_arr"] = v_arr
-        xyz1 = np.empty((len(v_arr), 4), dtype=np.float64)
-        xyz1[:, :3] = v_arr[:, :3]
-        xyz1[:, 3] = 1.0
-        wpts = xyz1 @ m
-        px = (wpts[:, 0] + PRES_W / 2) * self.scale - self.ox
-        py = (PRES_H / 2 - wpts[:, 1]) * self.scale - self.oy
-        used = mesh["_front_used"]
-        mx0 = max(int(math.floor(float(px[used].min()))), 0)
-        my0 = max(int(math.floor(float(py[used].min()))), 0)
-        mx1 = min(int(math.ceil(float(px[used].max()))) + 1, self.W)
-        my1 = min(int(math.ceil(float(py[used].max()))) + 1, self.H)
-        if mx1 <= mx0 or my1 <= my0:
+        need_uv = tex is not None
+        fcache = mesh.get("_frag_cache")
+        if fcache is None:
+            fcache = {}
+            mesh["_frag_cache"] = fcache
+        fkey = (m.tobytes(), self.scale, self.ox, self.oy, self.W, self.H, need_uv)
+        dedup = fcache.get(fkey)
+        if dedup is None:
+            v_arr = mesh.get("_verts_arr")
+            if v_arr is None:
+                v_arr = np.asarray(V, dtype=np.float64)
+                mesh["_verts_arr"] = v_arr
+            xyz1 = np.empty((len(v_arr), 4), dtype=np.float64)
+            xyz1[:, :3] = v_arr[:, :3]
+            xyz1[:, 3] = 1.0
+            wpts = xyz1 @ m
+            px = (wpts[:, 0] + PRES_W / 2) * self.scale - self.ox
+            py = (PRES_H / 2 - wpts[:, 1]) * self.scale - self.oy
+            used = mesh["_front_used"]
+            mx0 = max(int(math.floor(float(px[used].min()))), 0)
+            my0 = max(int(math.floor(float(py[used].min()))), 0)
+            mx1 = min(int(math.ceil(float(px[used].max()))) + 1, self.W)
+            my1 = min(int(math.ceil(float(py[used].max()))) + 1, self.H)
+            if mx1 <= mx0 or my1 <= my0:
+                dedup = ()
+            else:
+                dedup = _dedup_mesh_fragments(tri_arr, px, py, v_arr[:, 3:5], (mx0, my0, mx1, my1), need_uv=need_uv)
+            if len(fcache) >= 8:
+                fcache.pop(next(iter(fcache)))
+            fcache[fkey] = dedup
+        if not dedup:
             return ()
+        ly, lx, u, v, mx0, my0 = dedup
         col = np.array(colour, np.float32)
         op_a = np.float32(col[3] * op)
         col3 = col[:3]
-        uv = v_arr[:, 3:5]
-        return _raster_mesh_batch(tri_arr, px, py, uv, (mx0, my0, mx1, my1), tex, col3, op_a)
+        return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a)
 
     def triangles(self, tris_px, uv, rgb, a_total, curved):
         """Glyph triangles in pixel space -> coverage mask (inside: u*u - v <= 0, Loop-Blinn style)."""
@@ -965,26 +988,47 @@ class Canvas:
         x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, self.W), min(y1, self.H)
         if x1 <= x0 or y1 <= y0:
             return
+        if self.clip is not None:
+            cx0, cx1, cy0, cy1 = self.clip
+            if x1 <= cx0 or x0 >= cx1 or y1 <= cy0 or y0 >= cy1:
+                return
         k = 4  # coverage supersampling
-        mask = Image.new("L", ((x1 - x0) * k, (y1 - y0) * k), 0)
-        dr = ImageDraw.Draw(mask)
-        cov = np.zeros(((y1 - y0) * k, (x1 - x0) * k), np.float32)
-        for tri, tuv, cv in zip(tris_px, uv, curved):
-            pts = [((x - x0) * k, (y - y0) * k) for x, y in tri]
-            if not cv:
-                dr.polygon(pts, fill=255)
-            else:
-                rasterize_curve(cov, np.array(pts), tuv)
-        cov = np.maximum(cov, np.asarray(mask, np.float32) / 255.0)
+        bw, bh = (x1 - x0) * k, (y1 - y0) * k
+        c_arr = np.asarray(curved, dtype=np.int8)
+        has_curved = bool((c_arr != 0).any())
+        has_straight = bool((c_arr == 0).any())
+        cov = None
+        if has_curved:
+            cov = np.zeros((bh, bw), np.float32)
+            c_mask = c_arr != 0
+            pts_c = (tris_px[c_mask] - np.array([x0, y0], dtype=np.float64)) * k
+            _rasterize_curves_batch(cov, pts_c, uv[c_mask])
+        if has_straight:
+            mask = Image.new("L", (bw, bh), 0)
+            dr = ImageDraw.Draw(mask)
+            s_tris = (tris_px[c_arr == 0] - np.array([x0, y0], dtype=np.float64)) * k
+            for tri in s_tris.tolist():
+                dr.polygon([(p[0], p[1]) for p in tri], fill=255)
+            mask_f = np.asarray(mask, np.float32) / 255.0
+            cov = mask_f if cov is None else np.maximum(cov, mask_f)
+        if cov is None:
+            return
         cov = cov.reshape(y1 - y0, k, x1 - x0, k).mean((1, 3))
         self.blend(y0, x0, np.broadcast_to(np.array(rgb, np.float32), cov.shape + (3,)), cov * a_total)
 
-    def _write_image(self, out: np.ndarray, *, alpha: bool = False) -> None:
-        ss, h, w = self.ss, self.H // self.ss, self.W // self.ss
-        r0, r1 = min(self.rows[0] // ss, h), min(-(-self.rows[1] // ss), h)
-        r1 = max(r0, r1)
-        if r1 <= r0:
+    def _write_image(self, out: np.ndarray, *, alpha: bool = False, out_offset: tuple[int, int] = (0, 0)) -> None:
+        ss = self.ss
+        ox_out, oy_out = out_offset
+        w = self.rgb.shape[1] // ss
+        h_buf_out = self.rgb.shape[0] // ss
+        r_min = self.buf_y0 // ss
+        r_max = r_min + h_buf_out
+        r0 = max(r_min, min(self.rows[0] // ss, r_max))
+        r1 = max(r0, min(-(-self.rows[1] // ss), r_max))
+        if r1 <= r0 or w <= 0:
             return
+        c0 = self.buf_x0 // ss - ox_out
+        c1 = c0 + w
         # Box-filter in bounded row strips so large ss=2 canvases don't allocate hundreds of MiB of temporaries.
         strip_rows = max(1, (1 << 18) // max(1, w))
         by0 = self.buf_y0
@@ -1005,7 +1049,7 @@ class Canvas:
                 scaled = np.clip(img, np.float32(0.0), np.float32(1.0))
                 scaled *= np.float32(255.0)
                 scaled += np.float32(0.5)
-                out[s0:s1] = scaled.astype(np.uint8)
+                out[s0 - oy_out : s1 - oy_out, c0:c1] = scaled.astype(np.uint8)
                 continue
             if ss == 1:
                 a = self.alpha[src0:src1]
@@ -1017,7 +1061,7 @@ class Canvas:
                 a = self.alpha[src0:src1].reshape(s1 - s0, ss, w, ss).mean((1, 3))
             rgb = np.where(a[..., None] > 1e-6, img / np.maximum(a[..., None], 1e-6), 0.0)
             band = np.concatenate([np.clip(rgb, 0, 1), np.clip(a, 0, 1)[..., None]], -1)
-            out[s0:s1] = (band * 255 + 0.5).astype(np.uint8)
+            out[s0 - oy_out : s1 - oy_out, c0:c1] = (band * 255 + 0.5).astype(np.uint8)
 
     def image(self, alpha: bool = False):
         """The canvas, box-filtered down by the supersampling. With `alpha`, RGBA with
@@ -1084,10 +1128,10 @@ def _raster_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
     return ly, lx, u, v
 
 
-def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
-    """Batch-rasterize all front triangles of a mesh, sampling `tex` once on surviving fragments."""
+def _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
+    """Rasterize and deduplicate front-triangle fragments (last triangle wins per pixel)."""
     mx0, my0, mx1, _my1 = bounds
-    frags = _raster_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=tex is not None)
+    frags = _raster_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=need_uv)
     if frags is None:
         return ()
     ly, lx, u, v = frags
@@ -1099,8 +1143,13 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
         keep[:-1] = flat[order[:-1]] != flat[order[1:]]
         sel_px = order[keep]
         ly, lx = ly[sel_px], lx[sel_px]
-        if tex is not None:
+        if need_uv:
             u, v = u[sel_px], v[sel_px]
+    return ly, lx, u, v, mx0, my0
+
+
+def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a):
+    """Shade deduplicated mesh fragments into a sparse layer."""
     if tex is not None:
         smp = tex_sample(tex, u, v)
         cov_val = smp[:, 3] * op_a
@@ -1119,6 +1168,66 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
     # Return sparse covered pixels directly so large curved arcs (e.g. Zagato tach) avoid
     # allocating dense (H, W, 3) float32 bounding-box layers and blending empty space.
     return ("sparse", (ly + my0).astype(np.int32), (lx + mx0).astype(np.int32), rgb_val, cov_val)
+
+
+def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
+    """Batch-rasterize all front triangles of a mesh, sampling `tex` once on surviving fragments."""
+    dedup = _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=tex is not None)
+    if not dedup:
+        return ()
+    ly, lx, u, v, mx0, my0 = dedup
+    return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a)
+
+
+def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray) -> None:
+    """Vectorized Loop-Blinn curve triangle rasterization into `cov` (exact rasterize_curve parity)."""
+    if not len(pts_c):
+        return
+    ch, cw = cov.shape
+    ax, ay = pts_c[:, 0, 0], pts_c[:, 0, 1]
+    bx, by = pts_c[:, 1, 0], pts_c[:, 1, 1]
+    cx, cy = pts_c[:, 2, 0], pts_c[:, 2, 1]
+    d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    x0 = np.maximum(np.floor(np.minimum(np.minimum(ax, bx), cx)).astype(np.int64), 0)
+    y0 = np.maximum(np.floor(np.minimum(np.minimum(ay, by), cy)).astype(np.int64), 0)
+    x1 = np.minimum(np.ceil(np.maximum(np.maximum(ax, bx), cx)).astype(np.int64) + 1, cw)
+    y1 = np.minimum(np.ceil(np.maximum(np.maximum(ay, by), cy)).astype(np.int64) + 1, ch)
+    bw = np.maximum(x1 - x0, 0)
+    bh = np.maximum(y1 - y0, 0)
+    valid = (np.abs(d) >= 1e-9) & (bw > 0) & (bh > 0)
+    if not valid.any():
+        return
+    size = np.where(valid, bw * bh, 0)
+    done, n, chunk = 0, len(size), 1 << 18
+    while done < n:
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
+        sel = np.arange(done, end)[size[done:end] > 0]
+        done = end
+        if not len(sel):
+            continue
+        k = size[sel]
+        t = np.repeat(sel, k)
+        local = np.arange(int(k.sum()), dtype=np.int64) - np.repeat(np.cumsum(k) - k, k)
+        w = bw[t]
+        ix = local % w + x0[t]
+        iy = local // w + y0[t]
+        gx = ix + 0.5
+        gy = iy + 0.5
+        dt = d[t]
+        l1 = ((by[t] - cy[t]) * (gx - cx[t]) + (cx[t] - bx[t]) * (gy - cy[t])) / dt
+        l2 = ((cy[t] - ay[t]) * (gx - cx[t]) + (ax[t] - cx[t]) * (gy - cy[t])) / dt
+        l3 = 1 - l1 - l2
+        ins = np.flatnonzero((l1 >= 0) & (l2 >= 0) & (l3 >= 0))
+        if not len(ins):
+            continue
+        ti = t[ins]
+        l1_i, l2_i, l3_i = l1[ins], l2[ins], l3[ins]
+        u = l1_i * uv_c[ti, 0, 0] + l2_i * uv_c[ti, 1, 0] + l3_i * uv_c[ti, 2, 0]
+        v = l1_i * uv_c[ti, 0, 1] + l2_i * uv_c[ti, 1, 1] + l3_i * uv_c[ti, 2, 1]
+        hit = (u * u - v) <= 0
+        if hit.any():
+            h_ins = ins[hit]
+            cov[iy[h_ins], ix[h_ins]] = 1.0
 
 
 def rasterize_curve(cov, pts, tuv):
@@ -1225,13 +1334,43 @@ def sample_bilinear(tex, u, v, clamp=True):
     return out
 
 
-def draw_text(canvas: Canvas, dash: Dash, m, tcol, op, text, o, v, only=None):
-    """A text element; with `only`, just the characters at those indices (laid out as
-    the whole text)."""
+def _glyph_right(g):
+    """Precompute right-half triangles (xy, uv, curved) once per vector font glyph."""
+    cached = getattr(g, "_right_cache", None)
+    if cached is not None:
+        return cached
+    V = g.verts
+    tris = g.tris
+    if not len(tris):
+        res = (np.empty((0, 3, 2), np.float64), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
+        g._right_cache = res
+        return res
+    keep = V[tris, 0].mean(axis=1) > 0
+    rtris = tris[keep]
+    if not len(rtris):
+        res = (np.empty((0, 3, 2), np.float64), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
+        g._right_cache = res
+        return res
+    rxy = V[rtris, :2].astype(np.float64)
+    ruvs = V[rtris, 2:4]
+    curved = np.zeros(len(rtris), dtype=np.int8)
+    has_u = (V[rtris, 2] != 0).any(axis=1)
+    for idx in np.flatnonzero(has_u):
+        tri = rtris[idx]
+        o = sorted(tri, key=lambda k: V[k, 2])
+        e1, e2 = V[o[1], :2] - V[o[0], :2], V[o[2], :2] - V[o[0], :2]
+        curved[idx] = 1 if e1[0] * e2[1] - e1[1] * e2[0] > 0 else -1
+    res = (rxy, ruvs, curved)
+    g._right_cache = res
+    return res
+
+
+def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v, only=None):
+    """Return (tris_px (M,3,2), uvs (M,3,2), curved (M,)) for a text element, or None if empty."""
     p = o.props
     font = dash.assets.font(p["font"])
     if font is None or not text:
-        return
+        return None
     size = v.get("size", p["size"])
     tracking = v.get("tracking", p["tracking"])
     halign = int(v.get("horzalign", p["halign"]))
@@ -1245,28 +1384,44 @@ def draw_text(canvas: Canvas, dash: Dash, m, tcol, op, text, o, v, only=None):
     rv = ref.verts[ref.verts[:, 0] >= 0]
     top, bot = float(rv[:, 1].max()), float(rv[:, 1].min())
     y = {0: -top * size, 1: -(top + bot) / 2 * size, 2: -bot * size}.get(valign, -(top + bot) / 2 * size)
-    tris_px, uvs, curved = [], [], []
+    xy_parts, uv_parts, cv_parts = [], [], []
     for n, (ch, g, a) in enumerate(zip(text, glyphs, adv)):
         if g is not None and ch != " " and (only is None or n in only):  # the space glyph holds a big box, not drawn
-            V = g.verts
-            for tri in g.tris:
-                if V[tri, 0].mean() <= 0:  # left half of each glyph mesh: a mirrored complement, not drawn
-                    continue
-                pts = []
-                for vi in tri:
-                    wx, wy, _, _ = np.array([x + V[vi, 0] * size, y + V[vi, 1] * size, 0.0, 1.0]) @ m
-                    pts.append(canvas.to_px(wx, wy))
-                tris_px.append(pts)
-                uvs.append(V[tri, 2:4])
-                if np.any(V[tri, 2] != 0):
-                    # convex vs concave curve: the winding of (u=-1, u=0, u=+1) in glyph space
-                    o = sorted(tri, key=lambda k: V[k, 2])
-                    e1, e2 = V[o[1], :2] - V[o[0], :2], V[o[2], :2] - V[o[0], :2]
-                    curved.append(1 if e1[0] * e2[1] - e1[1] * e2[0] > 0 else -1)
-                else:
-                    curved.append(0)
+            rxy, ruvs, rcv = _glyph_right(g)
+            if len(rxy):
+                # float32 * float64 + float64 preserves exact draw_text promotion
+                xy = np.empty_like(rxy)
+                xy[..., 0] = x + rxy[..., 0] * size
+                xy[..., 1] = y + rxy[..., 1] * size
+                xy_parts.append(xy)
+                uv_parts.append(ruvs)
+                cv_parts.append(rcv)
         x += a + tracking
-    canvas.triangles(np.array(tris_px), np.array(uvs), tcol[:3], tcol[3] * op, curved)
+    if not xy_parts:
+        return None
+    xy_all = xy_parts[0] if len(xy_parts) == 1 else np.concatenate(xy_parts, axis=0)
+    uv_all = uv_parts[0] if len(uv_parts) == 1 else np.concatenate(uv_parts, axis=0)
+    cv_all = cv_parts[0] if len(cv_parts) == 1 else np.concatenate(cv_parts, axis=0)
+    n_verts = xy_all.shape[0] * 3
+    xy1 = np.empty((n_verts, 4), dtype=np.float64)
+    xy1[:, :2] = xy_all.reshape(n_verts, 2)
+    xy1[:, 2] = 0.0
+    xy1[:, 3] = 1.0
+    wpts = xy1 @ m
+    tris_px = np.empty((n_verts, 2), dtype=np.float64)
+    tris_px[:, 0] = (wpts[:, 0] + PRES_W / 2) * scale - ox
+    tris_px[:, 1] = (PRES_H / 2 - wpts[:, 1]) * scale - oy
+    return tris_px.reshape(-1, 3, 2), uv_all, cv_all
+
+
+def draw_text(canvas: Canvas, dash: Dash, m, tcol, op, text, o, v, only=None):
+    """A text element; with `only`, just the characters at those indices (laid out as
+    the whole text)."""
+    geom = _text_geometry(canvas.scale, canvas.ox, canvas.oy, dash, m, text, o, v, only)
+    if geom is None:
+        return
+    tris_px, uvs, curved = geom
+    canvas.triangles(tris_px, uvs, tcol[:3], tcol[3] * op, curved)
 
 
 def _draw_list(cv: Canvas, dash: Dash, items: list, only=None) -> None:
@@ -1452,6 +1607,107 @@ def iter_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None
         yield img
 
 
+def _item_bbox_canvas(scale: float, ox: float, oy: float, w: int, h: int, dash: Dash, d, only=None):
+    """Exact canvas pixel bbox (x0, x1, y0, y1) of any drawable (quad/mesh/text), or None."""
+    kind = d[0]
+    if kind == "quad":
+        A, t = d[1][:2, :2], d[1][3, :2]
+        corners = np.array([[-50, -50], [50, -50], [50, 50], [-50, 50]], float) @ A + t
+        px = (corners[:, 0] + PRES_W / 2) * scale - ox
+        py = (PRES_H / 2 - corners[:, 1]) * scale - oy
+        x0 = max(int(math.floor(float(px.min()))), 0)
+        y0 = max(int(math.floor(float(py.min()))), 0)
+        x1 = min(int(math.ceil(float(px.max()))), w)
+        y1 = min(int(math.ceil(float(py.max()))), h)
+        return None if (x1 <= x0 or y1 <= y0) else (x0, x1, y0, y1)
+    if kind == "mesh":
+        mesh = d[5]
+        V, tris = mesh["verts"], mesh["tris"]
+        if not tris or not V:
+            return None
+        v_arr = mesh.get("_verts_arr")
+        if v_arr is None:
+            v_arr = np.asarray(V, dtype=np.float64)
+            mesh["_verts_arr"] = v_arr
+        xyz1 = np.empty((len(v_arr), 4), dtype=np.float64)
+        xyz1[:, :3] = v_arr[:, :3]
+        xyz1[:, 3] = 1.0
+        wpts = xyz1 @ d[1]
+        px = (wpts[:, 0] + PRES_W / 2) * scale - ox
+        py = (PRES_H / 2 - wpts[:, 1]) * scale - oy
+        x0 = max(int(math.floor(float(px.min()))), 0)
+        y0 = max(int(math.floor(float(py.min()))), 0)
+        x1 = min(int(math.ceil(float(px.max()))) + 1, w)
+        y1 = min(int(math.ceil(float(py.max()))) + 1, h)
+        return None if (x1 <= x0 or y1 <= y0) else (x0, x1, y0, y1)
+    _, m, _tcol, _op, text, o, v, i, _ = d
+    geom = _text_geometry(scale, ox, oy, dash, m, text, o, v, (only or {}).get(i))
+    if geom is None:
+        return None
+    tris_px = geom[0]
+    x0 = max(int(math.floor(float(tris_px[..., 0].min()))) - 1, 0)
+    y0 = max(int(math.floor(float(tris_px[..., 1].min()))) - 1, 0)
+    x1 = min(int(math.ceil(float(tris_px[..., 0].max()))) + 1, w)
+    y1 = min(int(math.ceil(float(tris_px[..., 1].max()))) + 1, h)
+    return None if (x1 <= x0 or y1 <= y0) else (x0, x1, y0, y1)
+
+
+def render_cropped(
+    dash: Dash,
+    width: int = 1280,
+    keep=None,
+    only=None,
+    ss: int = 2,
+    view=None,
+    threshold: float = 0.02,
+):
+    """Render `keep` drawables with alpha=True and return (box, crop_rgba_u8) tightly cropped
+    to pixels with alpha/255 > threshold, without allocating a full-screen canvas for small glyphs."""
+    vx0, vx1, vy0, vy1 = view or (0, PRES_W, 0, PRES_H)
+    w_out = int(round((vx1 - vx0) * width / PRES_W))
+    h_out = int(round((vy1 - vy0) * width / PRES_W))
+    w_cv, h_cv = w_out * ss, h_out * ss
+    items = [d for d in dash.drawables() if keep is None or keep(d[-2])]
+    if not items or w_cv <= 0 or h_cv <= 0:
+        return None, None
+    scale = width / PRES_W * ss
+    ox, oy = vx0 * scale, vy0 * scale
+    ux0, ux1, uy0, uy1 = w_cv, 0, h_cv, 0
+    for d in items:
+        box = _item_bbox_canvas(scale, ox, oy, w_cv, h_cv, dash, d, only)
+        if box is None:
+            continue
+        ux0, ux1 = min(ux0, box[0]), max(ux1, box[1])
+        uy0, uy1 = min(uy0, box[2]), max(uy1, box[3])
+    if ux1 <= ux0 or uy1 <= uy0:
+        return None, None
+    bx0 = (ux0 // ss) * ss
+    bx1 = min(w_cv, -(-ux1 // ss) * ss)
+    by0 = (uy0 // ss) * ss
+    by1 = min(h_cv, -(-uy1 // ss) * ss)
+    if (bx1 - bx0) * (by1 - by0) <= 4_000_000:
+        cache = getattr(dash, "quad_cache", None)
+        cv = Canvas(width, ss, view, cache, track_alpha=True, buf_rect=(bx0, bx1, by0, by1))
+        _draw_list(cv, dash, items, only)
+        tw, th = (bx1 - bx0) // ss, (by1 - by0) // ss
+        tile = np.zeros((th, tw, 4), np.uint8)
+        cv._write_image(tile, alpha=True, out_offset=(bx0 // ss, by0 // ss))
+        ys, xs = np.nonzero((tile[..., 3] / 255.0) > threshold)
+        if not len(xs):
+            return None, None
+        lx0, lx1 = int(xs.min()), int(xs.max()) + 1
+        ly0, ly1 = int(ys.min()), int(ys.max()) + 1
+        gx0, gy0 = bx0 // ss, by0 // ss
+        return (gx0 + lx0, gx0 + lx1, gy0 + ly0, gy0 + ly1), tile[ly0:ly1, lx0:lx1].copy()
+    img = np.asarray(render(dash, width, keep=keep, only=only, alpha=True, ss=ss, view=view))
+    ys, xs = np.nonzero((img[..., 3] / 255.0) > threshold)
+    if not len(xs):
+        return None, None
+    lx0, lx1 = int(xs.min()), int(xs.max()) + 1
+    ly0, ly1 = int(ys.min()), int(ys.max()) + 1
+    return (lx0, lx1, ly0, ly1), img[ly0:ly1, lx0:lx1].copy()
+
+
 def render(
     dash: Dash, width: int = 1280, keep=None, only=None, alpha: bool = False, ss: int = 2, view=None
 ) -> Image.Image:
@@ -1468,19 +1724,29 @@ def render(
     # <= 4M-pixel horizontal buffer strips (~48-64 MiB) using the exact same canvas coordinates.
     if w_cv * h_cv > 4_000_000 and h_out > 1:
         out = np.zeros((h_out, w_out, 4 if alpha else 3), np.uint8)
+        if not items:
+            return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
+        scale = width / PRES_W * ss
+        ox, oy = vx0 * scale, vy0 * scale
+        item_boxes = [_item_bbox_canvas(scale, ox, oy, w_cv, h_cv, dash, d, only) for d in items]
         band_out = max(1, (4_000_000 // max(1, ss)) // max(1, w_cv))
         band_meshes: dict = {}
         band_meshes_bytes = [0]
         for oy0 in range(0, h_out, band_out):
             oy1 = min(h_out, oy0 + band_out)
-            cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(oy0 * ss, oy1 * ss))
+            by0, by1 = oy0 * ss, oy1 * ss
+            band_items = [
+                d for d, b in zip(items, item_boxes, strict=True) if b is not None and b[3] > by0 and b[2] < by1
+            ]
+            if not band_items:
+                continue
+            cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(by0, by1))
             cv._band_meshes = band_meshes
             cv._band_meshes_bytes = band_meshes_bytes
-            _draw_list(cv, dash, items, only)
+            _draw_list(cv, dash, band_items, only)
             cv._write_image(out, alpha=alpha)
             # Evict meshes that cannot intersect any remaining lower band.
-            band_end = oy1 * ss
-            for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < band_end]:
+            for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < by1]:
                 _, _, sz = band_meshes.pop(mk)
                 band_meshes_bytes[0] -= sz
         return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)

@@ -1063,14 +1063,11 @@ def _layer_tree(dash, element: int, view):
 
 
 def _layer_cropped(dash, element: int, view, only=None):
-    """Render one element layer and immediately crop to its non-empty alpha bounding box so
-    we never retain dozens of full-screen 2560x1440x4 transparent buffers in memory."""
-    img = _layer(dash, element, view, only)
-    box = _bbox(img[..., 3] / 255.0)
-    if box is None:
-        return None, None
-    x0, x1, y0, y1 = box
-    return box, img[y0:y1, x0:x1].copy()
+    """Render one element layer tightly cropped to its non-empty alpha bounding box so
+    we never allocate or scan full-screen 2560x1440x4 transparent buffers for small glyphs."""
+    from dsfforza.convert import dash_scene as ds
+
+    return ds.render_cropped(dash, RT_W * SCALE, keep=lambda i: i == element, only=only, view=view)
 
 
 def _pack_cell_crops(items: list[tuple], cell: tuple[int, int, int, int]) -> list:

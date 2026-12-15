@@ -1803,3 +1803,163 @@ def test_upvh_extract_uid_bounds_and_wwise_truncated_curve_cursor():
         assert r.p == 12
     else:
         raise AssertionError("expected struct.error on truncated curve")
+
+
+def test_decimate_section_matches_reference():
+    """Vectorized decimate_section preserves exact first-seen pool order, collapsed-tri pool entries, and arrays."""
+    import copy
+
+    import numpy as np
+
+    from dsfforza.convert.cockpit.visibility import decimate_section
+    from dsfforza.formats import carbin
+
+    rng = np.random.default_rng(17)
+    verts = [
+        carbin.Vertex(
+            position=(float(p[0]), float(p[1]), float(p[2])),
+            uv0=(float(u[0]), float(u[1])),
+            uv1=(0.0, 0.0),
+            normal=(float(n[0]), float(n[1]), float(n[2])),
+            extra=bytes([i % 256, 0, 0, 0]),
+        )
+        for i, (p, u, n) in enumerate(
+            zip(rng.uniform(-0.02, 0.02, (40, 3)), rng.uniform(0, 1, (40, 2)), rng.uniform(-1, 1, (40, 3)), strict=True)
+        )
+    ]
+    sub0 = carbin.SubSection("mat_a", 0, 4, (0.0,) * 8, rng.integers(0, 40, 90).tolist())
+    sub1 = carbin.SubSection("mat_b", 0, 4, (0.0,) * 8, rng.integers(0, 40, 60).tolist())
+    sub_lod1 = carbin.SubSection("mat_c", 1, 4, (0.0,) * 8, [0, 1, 2])
+    sec = carbin.Section("dash", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), [], verts, [sub0, sub1, sub_lod1])
+
+    for cell in (0.004, 0.015, 0.0001):
+        got = decimate_section(sec, cell)
+        # Reference scalar implementation.
+        ref_pool, ref_subs = [], []
+        for sub in sec.subsections:
+            if sub.lod != 0:
+                ref_subs.append(sub)
+                continue
+            reps, tris = {}, []
+            for t in sub.triangles():
+                ids = []
+                for i in t:
+                    v = verts[i]
+                    key = (tuple(round(c / cell) for c in v.position), tuple(round(c * 2) for c in v.normal))
+                    if key not in reps:
+                        reps[key] = len(ref_pool)
+                        ref_pool.append(v)
+                    ids.append(reps[key])
+                if len(set(ids)) == 3:
+                    tris.append(tuple(ids))
+            s2 = copy.copy(sub)
+            s2.index_type = 4
+            s2.indices = [i for t in tris for i in t]
+            ref_subs.append(s2)
+        assert [v.position for v in got.lod0_vertices] == [v.position for v in ref_pool]
+        assert [s.indices for s in got.subsections] == [s.indices for s in ref_subs]
+        pos, nrm, _, _, ao = carbin.pool_arrays(got.lod0_vertices)
+        assert pos.shape == (len(ref_pool), 3)
+        assert nrm.shape == (len(ref_pool), 3)
+        assert ao is not None and len(ao) == len(ref_pool)
+
+
+def test_dash_curves_batch_and_cropped_and_mesh_frag_cache():
+    """Batched Loop-Blinn curve rasterizer, render_cropped, and _mesh_layer frag cache match reference."""
+    import numpy as np
+
+    from dsfforza.convert import dash_scene as ds
+
+    # 1. _rasterize_curves_batch matches scalar rasterize_curve bit-for-bit.
+    rng = np.random.default_rng(19)
+    pts = rng.uniform(0.0, 40.0, (25, 3, 2))
+    uv = np.broadcast_to(np.array([[-1.0, 1.0], [0.0, -1.0], [1.0, 1.0]], np.float64), (25, 3, 2)).copy()
+    ref_cov = np.zeros((44, 44), np.float32)
+    for p, u in zip(pts, uv, strict=True):
+        ds.rasterize_curve(ref_cov, p, u)
+    got_cov = np.zeros((44, 44), np.float32)
+    ds._rasterize_curves_batch(got_cov, pts, uv)
+    assert np.array_equal(got_cov, ref_cov)
+
+    # 2. _mesh_layer fragment cache produces identical output when scrolling tex (pu, pv) changes.
+    mesh = {
+        "verts": [
+            (-40.0, -30.0, 0.0, 0.0, 0.0, 1.0),
+            (40.0, -30.0, 0.0, 1.0, 0.0, 1.0),
+            (40.0, 30.0, 0.0, 1.0, 1.0, 1.0),
+            (-40.0, 30.0, 0.0, 0.0, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2), (0, 2, 3)],
+    }
+    img = rng.uniform(0.0, 1.0, (16, 16, 4)).astype(np.float32)
+    m = np.eye(4, dtype=np.float64)
+    cv = ds.Canvas(320, ss=1)
+    l1 = cv._mesh_layer(m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.0, 0.0, 1.0, 1.0)), mesh)
+    assert len(mesh["_frag_cache"]) == 1
+    l2 = cv._mesh_layer(m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.25, 0.1, 1.0, 1.0)), mesh)
+    assert len(mesh["_frag_cache"]) == 1  # geometry cache hit despite changed (pu, pv)
+    mesh_uncached = {"verts": list(mesh["verts"]), "tris": list(mesh["tris"])}
+    l2_ref = cv._mesh_layer(m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.25, 0.1, 1.0, 1.0)), mesh_uncached)
+    assert l1[0] == "sparse" and l2[0] == "sparse"
+    for a, b in zip(l2[1:], l2_ref[1:], strict=True):
+        assert np.array_equal(a, b)
+
+    # 3. render_cropped matches full render + _bbox bit-for-bit on a small quad inside a huge canvas.
+    class _FakeDash:
+        quad_cache = None
+
+        def drawables(self):
+            return [("quad", m, (0.9, 0.4, 0.2, 1.0), 1.0, img, None, 7, 0)]
+
+    fake = _FakeDash()
+    full_img = np.asarray(ds.render(fake, 640, keep=lambda i: i == 7, alpha=True, ss=2))
+    ys, xs = np.nonzero((full_img[..., 3] / 255.0) > 0.02)
+    want_box = (int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1)
+    want_crop = full_img[want_box[2] : want_box[3], want_box[0] : want_box[1]]
+    got_box, got_crop = ds.render_cropped(fake, 640, keep=lambda i: i == 7, ss=2)
+    assert got_box == want_box
+    assert np.array_equal(got_crop, want_crop)
+
+
+def test_wheel_skies_cache_ignores_blur_disc_section():
+    """wheel_skies cache key ignores blur-disc-only sections so LOD retries reuse sky AO."""
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.forza2dsf import wheels
+    from dsfforza.formats import carbin
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+        carbin.Vertex((0.0, 0.2, 0.0), (1.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+        carbin.Vertex((0.0, 0.0, 0.2), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+    ]
+    rim = carbin.Section(
+        "wheel",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection("rim", 3, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    blur1 = carbin.Section(
+        "blur_disc",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, 3, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    blur2 = carbin.Section(
+        "blur_disc",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, 4, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    wheels._wheel_sky_cache.clear()
+    out1 = wheels.wheel_skies([rim, blur1], 3)
+    out2 = wheels.wheel_skies([rim, blur2], 3)
+    assert out1 is out2
