@@ -1636,6 +1636,49 @@ def _glass_triangles(stream, vehc, masks, materials=EXTERIOR_GLASS):
             )
 
 
+def _glass_uvs(stream, vehc, masks, materials=EXTERIOR_GLASS):
+    """`(T, 3, 2)` float64 UVs of every glass triangle (`materials`) in part 0 of `masks`."""
+    import numpy as np
+
+    from dsfforza.convert.damage import load_mesh
+    from dsfforza.formats import vehicle_mesh as vm
+
+    mesh = load_mesh(stream, vehc)
+    buffers, subs = mesh.vertex_buffers, mesh.submodels
+    chosen = {k for lod in mesh.parts[0].lods if lod.mask in masks for k in lod.submodels}
+    vb_cache: dict = {}
+    parts = []
+    for k in sorted(chosen):
+        sub = subs[k]
+        vb = buffers.get(sub.vertex_buffer)
+        if sub.material not in materials or vb is None:
+            continue
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        uv_arr = vb_cache.get(vb.uid)
+        if uv_arr is None:
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            vb_cache[vb.uid] = uv_arr
+        parts.append(uv_arr[tris])
+    return np.concatenate(parts, axis=0) if parts else np.zeros((0, 3, 2), dtype=np.float64)
+
+
+def _slot_ids_arr(u, v, tol: float = 0.004):
+    """Vectorized `_which_slot`: index into `SLOTS` (or -1) per UV, preserving SLOTS dict order."""
+    import numpy as np
+
+    sid = np.full(u.shape, -1, dtype=np.int8)
+    for idx, (_name, (u0, u1, v0, v1)) in enumerate(SLOTS.items()):
+        hit = (sid < 0) & (u >= u0 - tol) & (u <= u1 + tol) & (v >= v0 - tol) & (v <= v1 + tol)
+        sid[hit] = idx
+    return sid
+
+
+def _uv_signature_arr(uvs) -> list:
+    return sorted(tuple(sorted((round(u0, 4), round(v0, 4)) for u0, v0 in tri)) for tri in uvs.tolist())
+
+
 def _interior_region(uvs, tol: float = 0.002) -> str | None:
     """The INTERIOR_BLOCKS key (or "slot:<name>") all three UVs of an
     interior glass triangle fall in, else None."""
@@ -1650,6 +1693,40 @@ def _interior_region(uvs, tol: float = 0.002) -> str | None:
 
 def _uv_signature(tris) -> list:
     return sorted(tuple(sorted((round(u, 4), round(v, 4)) for u, v in uvs)) for uvs, _, _ in tris)
+
+
+def _count_interior_regions(uvs) -> tuple[dict[str, int], int]:
+    """Vectorized interior glass region counts matching `_interior_region(uvs, tol=0.002)`."""
+    import numpy as np
+
+    regions: dict[str, int] = defaultdict(int)
+    n_tris = len(uvs)
+    if not n_tris:
+        return regions, 0
+    u, v = uvs[:, :, 0], uvs[:, :, 1]
+    tol = 0.002
+    block_names = list(INTERIOR_BLOCKS)
+    block_id = np.full(n_tris, -1, dtype=np.int8)
+    for idx, name in enumerate(block_names):
+        u0, u1, v0, v1 = INTERIOR_BLOCKS[name]
+        in_b = ((u >= u0 - tol) & (u <= u1 + tol) & (v >= v0 - tol) & (v <= v1 + tol)).all(axis=1)
+        block_id[(block_id < 0) & in_b] = idx
+    for idx, name in enumerate(block_names):
+        cnt = int((block_id == idx).sum())
+        if cnt:
+            regions[name] = cnt
+    rem = np.flatnonzero(block_id < 0)
+    if not len(rem):
+        return regions, 0
+    sid = _slot_ids_arr(u[rem], v[rem])
+    good = (sid[:, 0] >= 0) & (sid[:, 0] == sid[:, 1]) & (sid[:, 0] == sid[:, 2])
+    stray = len(rem) - int(good.sum())
+    if good.any():
+        for idx, sname in enumerate(SLOTS):
+            cnt = int((sid[good, 0] == idx).sum())
+            if cnt:
+                regions["slot:" + sname] = cnt
+    return regions, stray
 
 
 def check(stream, kinds: dict, host: tuple | None = None, window_cracks: bool | None = None) -> list[tuple[bool, str]]:
@@ -1670,51 +1747,50 @@ def check(stream, kinds: dict, host: tuple | None = None, window_cracks: bool | 
     for kind, masks in ((0, (4,)), (2, (2,))):
         if kind not in kinds:
             continue
-        tris = list(_glass_triangles(stream, kinds[kind], masks))
-        outside = sum(1 for uvs, _, _ in tris if any(not (-0.002 <= v <= BAND + 0.002) for _, v in uvs))
+        uvs = _glass_uvs(stream, kinds[kind], masks)
+        n_tris = len(uvs)
+        if n_tris:
+            u, v = uvs[:, :, 0], uvs[:, :, 1]
+            outside = int((~((v >= -0.002) & (v <= BAND + 0.002))).any(axis=1).sum())
+            sid = _slot_ids_arr(u, v)
+            good_slot = (sid[:, 0] >= 0) & (sid[:, 0] == sid[:, 1]) & (sid[:, 0] == sid[:, 2])
+            straddle = n_tris - int(good_slot.sum())
+        else:
+            outside = straddle = 0
         rows.append(
             (
                 outside == 0,
-                f"kind {kind}: glass UVs in the clean band v 0-0.25 ({outside} of {len(tris)} triangles outside)",
+                f"kind {kind}: glass UVs in the clean band v 0-0.25 ({outside} of {n_tris} triangles outside)",
             )
-        )
-        straddle = sum(
-            1 for uvs, _, _ in tris if len({_which_slot(u, v) for u, v in uvs}) != 1 or _which_slot(*uvs[0]) is None
         )
         rows.append(
             (
                 straddle == 0,
                 f"kind {kind}: every glass triangle inside one panel slot of the glass "
-                f"texture ({straddle} of {len(tris)} straddle or miss; src/dsfforza/convert/glass.py)",
+                f"texture ({straddle} of {n_tris} straddle or miss; src/dsfforza/convert/glass.py)",
             )
         )
     if 1 in kinds:
-        tris = list(_glass_triangles(stream, kinds[1], (64,), {INTERIOR_GLASS}))
-        if tris and host is not None and 1 in host[1]:
-            host_tris = list(_glass_triangles(host[0], host[1][1], (64,), {INTERIOR_GLASS}))
-            if _uv_signature(tris) == _uv_signature(host_tris):
+        uvs = _glass_uvs(stream, kinds[1], (64,), {INTERIOR_GLASS})
+        n_tris = len(uvs)
+        if n_tris and host is not None and 1 in host[1]:
+            host_uvs = _glass_uvs(host[0], host[1][1], (64,), {INTERIOR_GLASS})
+            if len(host_uvs) == n_tris and _uv_signature_arr(uvs) == _uv_signature_arr(host_uvs):
                 rows.append(
                     (
                         True,
-                        f"kind 1: interior glass is the host's own vanilla interior ({len(tris)} triangles, "
+                        f"kind 1: interior glass is the host's own vanilla interior ({n_tris} triangles, "
                         "a stub cockpit keeps it; vanilla layout, not checked)",
                     )
                 )
                 return rows
-        regions = defaultdict(int)
-        stray = 0
-        for uvs, _, _ in tris:
-            name = _interior_region(uvs)
-            if name is None:
-                stray += 1
-            else:
-                regions[name] += 1
+        regions, stray = _count_interior_regions(uvs)
         rows.append(
             (
                 stray == 0,
                 f"kind 1: interior glass triangles each inside one block of the glass texture's "
                 f"interior strip (smear surface, cracks, shards; src/dsfforza/convert/glass.py) or a "
-                f"panel slot ({stray} of {len(tris)} straddle or miss)",
+                f"panel slot ({stray} of {n_tris} straddle or miss)",
             )
         )
         if regions.get("surface") and window_cracks is False:

@@ -1827,35 +1827,61 @@ def is_forza_bank(bank: wb.Bank) -> bool:
         return False
 
 
+def _vsrt_children(stream, vehc):
+    """Return the child entries of `vehc`'s `NONR/VSRT`, or None. Works on both parsed
+    and depth-0 shallow VEHC entries without parsing `MDXN/DRSP`."""
+    from dsfforza.formats.chnk import read_chunk
+
+    if vehc.children is not None:
+        nonr = next((c for c in vehc.children if c.tag == "NONR"), None)
+        if nonr is None:
+            return None
+        vsrt = next((c for c in nonr.children if c.tag == "VSRT"), None)
+        return vsrt.children if vsrt is not None else None
+    top = read_chunk(stream, vehc.offset, depth=0).entries
+    nonr = next((c for c in top if c.tag == "NONR"), None)
+    if nonr is None:
+        return None
+    nonr_ch = read_chunk(stream, nonr.offset, depth=0).entries
+    vsrt = next((c for c in nonr_ch if c.tag == "VSRT"), None)
+    if vsrt is None:
+        return None
+    return read_chunk(stream, vsrt.offset, depth=0).entries
+
+
 def _sound_records(stream, root_entries) -> dict:
     """lint's per-archive tables, streamed one car at a time so the archive's hundreds of
     raw SBAK blobs and parsed Banks (~1.6 GiB on a full roster) are never held at once:
     "index" {spool ID: root entry index or None}, "content" {spool ID: {id: sha1}},
     "by_id" {id: set[spool ID]}."""
     from dsfforza.build import clone_vehicle as cv
-    from dsfforza.formats.vehicles import find
 
     index_map: dict[int, int] = {}
     has_vsrt: dict[int, bool] = {}
     content: dict[int, dict[int, bytes]] = {}
     by_id: dict[int, set[int]] = {}
+    by_sha1: dict[bytes, dict[int, bytes]] = {}
     for sid, index, kind in cv.sslp_records(stream, root_entries):
         if kind != 0:
             continue
         index_map[sid] = index
-        nonr = find(root_entries[index].children, "NONR")
-        vsrt = next((c for c in nonr.children if c.tag == "VSRT"), None)
-        has_vsrt[sid] = vsrt is not None
-        if vsrt is None:
+        vsrt_ch = _vsrt_children(stream, root_entries[index])
+        has_vsrt[sid] = vsrt_ch is not None
+        if vsrt_ch is None:
             continue
-        sbak_entry = next((c for c in vsrt.children if c.tag == "SBAK"), None)
-        vsvh_entry = next((c for c in vsrt.children if c.tag == "VSVH"), None)
+        sbak_entry = next((c for c in vsrt_ch if c.tag == "SBAK"), None)
+        vsvh_entry = next((c for c in vsrt_ch if c.tag == "VSVH"), None)
         if sbak_entry is None or vsvh_entry is None:
             continue
         raw_sbak = cv.read_leaf(stream, sbak_entry)
-        with contextlib.suppress(ValueError, KeyError, struct.error):
-            bank = wb.Bank.parse(raw_sbak)
-            c = _content(bank, raw_sbak)
+        sig = hashlib.sha1(raw_sbak).digest()
+        c = by_sha1.get(sig)
+        if c is None:
+            with contextlib.suppress(ValueError, KeyError, struct.error):
+                bank = wb.Bank.parse(raw_sbak)
+                c = _content(bank, raw_sbak)
+                by_sha1[sig] = c
+        if c is not None:
             content[sid] = c
             for i in c:
                 by_id.setdefault(i, set()).add(sid)
