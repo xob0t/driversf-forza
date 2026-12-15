@@ -160,3 +160,86 @@ def test_mask_triangles_with_holes_match_the_original_ear_clipping():
         assert got == want
         bridged += sum(1 for loop in cutout._loops(mask) if cutout._area([(x, -y) for x, y in loop]) < 0)
     assert bridged > 60, bridged
+
+
+def _make_badge_section(uv_pts, size=64, lod=1):
+    from dsfforza.formats import carbin
+
+    verts = [
+        carbin.Vertex(
+            (u / size, v / size, 0.0),
+            (u / size, v / size),
+            (0.5, 0.5),
+            (0.0, 0.0, 1.0),
+            bytes((100, 1, 2, 3)),
+        )
+        for u, v in uv_pts
+    ]
+    transform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    sub = carbin.SubSection("badge", lod, 4, transform, [0, 1, 2])
+    return carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [sub])
+
+
+def _make_atlas(size, pred):
+    data = bytearray()
+    for y in range(size):
+        for x in range(size):
+            a = 255 if pred(x, y) else 0
+            data += bytes((200, 30, 30, a))
+
+    class FakeAtlases:
+        def get(self, _family):
+            return (size, size, data)
+
+    return FakeAtlases()
+
+
+def test_partial_triangle_with_low_hidden_share_or_few_texels_is_cut():
+    """Forza's alpha test hides every texel < 128: triangles with <20% hidden or <8
+    texels must still be cut whenever 0 < passed < inside (issue #530)."""
+    # 1. Large triangle (~128 texel centres) with only 2 hidden texels (~1.5% < old 20%)
+    sec_low = _make_badge_section([(8.0, 8.0), (24.0, 8.0), (8.0, 24.0)])
+    atl_low = _make_atlas(64, lambda x, y: not (x == 10 and y in (10, 11)))
+    (out_low,), rep_low = cutout.cut_alpha_tested([sec_low], atl_low)
+    assert rep_low["body/badge"]["cut"] == 1
+    assert out_low.subsections[0].triangles()
+
+    # 2. Small triangle (4 texel centres < old 8), 3 passing and 1 hidden
+    sec_small = _make_badge_section([(10.0, 10.0), (13.0, 10.0), (10.0, 13.0)])
+    atl_small = _make_atlas(64, lambda x, y: not (x == 10 and y == 10))
+    (out_small,), rep_small = cutout.cut_alpha_tested([sec_small], atl_small)
+    assert rep_small["body/badge"]["cut"] == 1
+    assert out_small.subsections[0].triangles()
+
+
+def test_all_passing_inside_triangle_is_untouched_with_transparent_neighbours():
+    """A triangle whose interior texel centres all pass (passed == inside) must NOT be
+    cut even when transparent texels lie inside its MASK_MARGIN bounding box, in both
+    pure-Python and native-accel paths."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    # Triangle covers texel centres inside x in [16..24], y in [16..24];
+    # atlas is opaque on [15..25]x[15..25] and transparent outside (inside MASK_MARGIN=2).
+    sec = _make_badge_section([(16.0, 16.0), (24.0, 16.0), (16.0, 24.0)])
+    atl = _make_atlas(64, lambda x, y: 15 <= x <= 25 and 15 <= y <= 25)
+    (out,), rep = cutout.cut_alpha_tested([sec], atl)
+    assert out is sec
+    assert rep == {}
+
+    # Verify _tri_mask (Python) and _accel.cutout_tri (C++, if built) agree directly
+    w, h, rgba = atl.get("nodamage")
+    alpha_pass = np.frombuffer(rgba, dtype=np.uint8)[3::4].reshape(h, w) >= cutout.ALPHA_PASS
+    pts = [(16.0, 16.0), (24.0, 16.0), (16.0, 24.0)]
+    assert cutout._tri_mask(alpha_pass, (w, h), pts) is None
+    if _accel.load() is not None:
+        res = _accel.cutout_tri(
+            alpha_pass,
+            pts,
+            cutout.CUT_TOLERANCE,
+            cutout.CUT_MIN_HIDDEN or 0.5 / (w * h),
+            cutout.CUT_MIN_TEXELS,
+            cutout.MASK_MARGIN,
+        )
+        assert res is not None and res[0] == 0

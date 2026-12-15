@@ -1,6 +1,6 @@
 # Forza materials and textures, and their DSF counterparts
 
-Updated: 2026-11-05
+Updated: 2026-12-16
 
 Code: `src/dsfforza/convert/forza_materials.py` (Forza side), `src/dsfforza/convert/dsf_materials.py`
 (DSF side, atlas, preview), `src/dsfforza/convert/trim_art.py`, `src/dsfforza/convert/cutout.py`,
@@ -103,17 +103,48 @@ Confirmed-static and confirmed-runtime. Alpha-tested badge quads (e.g. `PEU_205T
 across alpha-0 background texels. Because DSF's Chassis material lacks an alpha test, kept quads
 drew as solid coloured rectangles (100–860 cm² of hidden area across 40 testdrive cars).
 
-**Fix (`src/dsfforza/convert/cutout.py`):** Before atlas planning, any kept alpha-tested triangle
-with >= 20% (`CUT_MIN_HIDDEN`) and >= 8 (`CUT_MIN_TEXELS`) hidden texel centres is replaced by
-geometry covering only passing texels (`ALPHA_PASS = 128`): 2-texel margin mask (`MASK_MARGIN`),
-marching squares at the half-alpha contour, Douglas-Peucker simplification (`CUT_TOLERANCE` 0.75
-texels at LOD 1, 1.5 at LOD 3, 3 at LOD 5), ear clipping with hole bridging, and clipping to the
-source triangle so shared edges match cleanly (barycentric interpolation of position, UV, normal,
-AO). Fallback reduces simplification then uses rectangles (never needed on testdrive). Across 40
-cars (LODs 1/3/5): 2,384 triangles -> 63,119, removing 0.06–0.18 m² hidden area per car, +45 KB
-average / +170 KB max full-entry MDXN. Confirmed in game on 205 T16 and Firebird.
+**Fix (`src/dsfforza/convert/cutout.py`):** Before atlas planning, every kept alpha-tested triangle
+with at least one passing and one hidden texel centre inside it (`0 < passed < inside`,
+`CUT_MIN_HIDDEN = 0.0`, `CUT_MIN_TEXELS = 1`) is replaced by geometry covering only passing texels
+(`ALPHA_PASS = 128`): 2-texel margin mask (`MASK_MARGIN`), marching squares at the half-alpha
+contour, Douglas-Peucker simplification (`CUT_TOLERANCE = 0.5` source texels at LOD 0–2, the
+discrete mask's half-texel sampling width; `x max(1, LOD - 1)` beyond -> 1.0 at LOD 3, 1.5 at
+LOD 4, 2.0 at LOD 5), ear clipping with hole bridging, and clipping to the source triangle so
+shared edges match cleanly (barycentric interpolation of position, UV, normal, AO). Fallback
+reduces simplification then uses rectangles. Triangles whose interior texel centres all pass
+(`passed == inside`) are left untouched even when transparent texels fall inside `MASK_MARGIN`
+(guarding against 116,866 zero-hidden-area triangles at LOD 1 across the 721-car roster that a
+naive `0 < 0.0 * inside` check would cut for +1.29M extra triangles and 0 m² removed). Confirmed
+in game on 205 T16 and Firebird.
 
-### Badge plates: fitted-rule audit (2026-11-05)
+**Full-roster derivation and limits (721 cached cars: 573 disc + 148 FM4 DLC, #530):**
+Forza's alpha test discards every texel `< 128`. Cutting every partially-hidden triangle removes
+19,036 previously uncut triangles at LOD 1 across 487/721 cars (4,142 with `< 8` texels, 15,426
+with `< 20%` hidden), removing opaque fringes up to 431 cm² (`KEN_T440_12` `body/badge`), 303 cm²
+(`CHE_BelAir_57` `body/emblem`), 141 cm² (`VW_SciroccoS_81`), 101 cm² (`FOR_1_Fusion_11`), 82.5 cm²
+(`POR_CarreraRS_73`), 60.6 cm² (`SUZ_1_SX4_11`), 46.3 cm² (`MER_ML63AMG_09`), and 40.4 cm²
+(`FOR_MustangBOSS429_70`). Measured texel-centre error across 8 badge/emblem cars (111,366 exact
+triangles at LOD 1): `tol = 0.0` has 0.000% FN / 0.000% FP; `tol = 0.5` has 0.103% FN / 0.450% FP
+with 41% fewer triangles; `tol = 0.75` jumps 12.5x to 1.284% FN / 0.613% FP.
+
+Roster geometry cost (721 cars; worst-case MDXN bytes `6 * dTris + 32 * dVerts` at stride 32):
+
+| Variant | Exterior LOD 1 (cars / tris / med / max KiB) | Full LODs 3+4+5 (cars / tris / med / max KiB) | Over `STATIC_READ_BUFFER` (`0x280000`) |
+| --- | --- | --- | --- |
+| Old (`0.2`, `8`, `0.75 * lod`) | 591 / 585k / 15.4 / 657.7 (`FER_330P4_67`) | 697 / 768k / 31.9 / 554.6 (`AUD_2_SportQuattro_86`) | baseline (0 full, 0 ext step-downs) |
+| **Derived (`0`, `1`, `0.5 * lod`)** | 632 / 1,227k / 39.1 / 864.8 (`FER_330P4_67`) | 700 / 943k / 40.0 / 659.0 (`AUD_2_SportQuattro_86`) | **0 full** (max `DEL_DMC12_82` `0x27a888`); 49 ext step `chase_cabin` only (0 rotor/LOD loss) |
+| Constant `0.5` (no LOD scale) | same as above | 700 / 2,183k / 95.8 / 1,451.4 (`AST_DBR1_58`) | **4 full** (`AST_DBR1_58` +468 KiB -> `4:4,8:5,16:5` no rotors; Sport quattro, Country Squire, DMC-12 -> `4:4,8:4,16:5` no rotors) |
+| Exact `0.0` (no simplification) | 632 / 2,127k / 65.1 / 1,485.1 (`AST_DBR1_58`) | 700 / 3,867k / 172.8 / 2,492.0 (`AST_DBR1_58`) | **6 full** (up to +1.5 MiB), **110 ext** |
+
+Engine limits (`spool-limits.md`): cutout replaces triangles in place so NONR (`0x6D000`/`0x1000`),
+DRSP children (`1100`), graphics pool (`1872`/`32768` nodes), and draw queue (`16384`/frame) add 0;
+max badge vertex delta is 23,483 (`FER_330P4_67`, well below 16-bit 65,536, and `add_geometry`
+splits at 65,533). The binding build check is `port_car.STATIC_READ_BUFFER` (`0x280000`), which
+requires `tol = 0.5` (over `0.0`) and `x max(1, LOD - 1)` past LOD 2 (where Forza decimates body
+meshes by `1.8x`/`2.3x`/`5.3x` linear scale at LODs 3/4/5 while badge quads keep full 1024² UVs;
+LOD 3's 1.0 source texel equals half a 512² DSF chassis texel).
+
+### Badge plates: fitted-rule audit (2026-12-16)
 
 `convert/cutout.py` audited against AGENTS.md (classes as in `wheels.md`):
 
@@ -121,9 +152,10 @@ average / +170 KB max full-entry MDXN. Confirmed in game on 205 T16 and Firebird
 | --- | --- | --- | --- | --- |
 | `ALPHA_PASS` | 128 | derived | Forza's alpha test drops texels under half alpha | |
 | Marching squares, ear clipping, barycentric vertices | — | derived | exact passing-texel geometry on source surface | |
-| `CUT_MIN_HIDDEN` | 0.2 | fitted | gap on 40 testdrive cars (emblems 0–15%, badge quads 35–90%), not full roster | #530 |
-| `CUT_MIN_TEXELS` | 8 | fitted | | #530 |
-| `CUT_TOLERANCE` and `x (LOD - 1)` past LOD 2 | 0.75 texels | budget | triangle budget against no cited engine limit | #530 |
+| `CUT_MIN_HIDDEN` | 0.0 (`passed < inside`) | derived | Forza's alpha test hides every texel `< 128`; every partially-hidden triangle is cut (#530) | |
+| `CUT_MIN_TEXELS` | 1 | derived | cut any triangle with `>= 1` passing and `>= 1` hidden texel centre inside (#530) | |
+| `CUT_TOLERANCE` | 0.5 texels | derived | half-texel sampling width of marching squares on the 1-texel lattice (0.10% FN vs 1.28% at 0.75; `tol = 0` pushes 110 ext / 6 full past `0x280000`, #530) | |
+| `x max(1, LOD - 1)` past LOD 2 | 1.0 / 1.5 / 2.0 texels at LOD 3 / 4 / 5 | budget | keeps 721/721 full entries under `port_car.STATIC_READ_BUFFER` (`0x280000`; without it 4 cars degrade full LODs and drop brake rotors); LOD 3's 1.0 source texel = 0.5 DSF 512² texel (#530) | |
 | `MASK_MARGIN` | 2 texels | numeric | keeps neighbouring triangle pieces meeting on shared edges | |
 
 (`chassis_variants.py` has no fitted rules: chassis record type 5 and part-0 copies are vanilla's.)

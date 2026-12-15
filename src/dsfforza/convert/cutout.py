@@ -31,16 +31,21 @@ import math
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin
 
-# A kept alpha-tested triangle is cut when the test hides at least this share of
-# the texel centres inside it (and it covers at least CUT_MIN_TEXELS). Below it
-# only soft emblem edges are hidden (the 40 testdrive cars' modelled emblems: 0
-# to 15% at LOD 1), badges drawn as plain quads hide 35 to 90%.
-# TODO(fit, #530): a gap on 40 cars, and a triangle budget; Forza's test hides every texel
-# under ALPHA_PASS, so the derived cut is all of them, within the engine's limits.
-CUT_MIN_HIDDEN = 0.2
-CUT_MIN_TEXELS = 8
-CUT_TOLERANCE = 0.75  # texels (source atlas): outline simplification at LOD 0 to 2,
-# x (LOD - 1) beyond (LOD 3: 1.5, LOD 5: 3; the full entry's far LODs)
+# Forza's alpha test discards every texel under ALPHA_PASS, so every kept alpha-tested
+# triangle with at least one passing and one hidden texel centre inside it (0 < passed <
+# inside) is cut to its passing texels (research/forza-materials.md, "Badge plates").
+# CUT_TOLERANCE is half a source texel: marching squares runs on the midpoints between
+# adjacent texel centres, so 0.5 texels is the discrete mask's sampling half-width (tol 0
+# retains every 1-texel staircase corner and pushes 110/721 exteriors and 6/721 full
+# entries past port_car.STATIC_READ_BUFFER 0x280000). Scaling by max(1, LOD - 1) past
+# LOD 2 keeps all 721 full entries (LODs 3-5, where Forza decimates body geometry while
+# badge quads keep full 1024x1024 UV coverage) under STATIC_READ_BUFFER 0x280000 (without
+# it, 4 cars exceed 0x280000 by up to +468 KiB on AST_DBR1_58 and degrade body LODs; LOD 3
+# at 1.0 source texel is half a 512x512 DSF chassis texel).
+CUT_MIN_HIDDEN = 0.0
+CUT_MIN_TEXELS = 1
+CUT_TOLERANCE = 0.5  # texels (source atlas): outline simplification at LOD 0 to 2,
+# x (LOD - 1) beyond (LOD 3: 1.0, LOD 4: 1.5, LOD 5: 2.0; the full entry's far LODs)
 MASK_MARGIN = 2.0  # texels of the mask kept beyond a triangle's edges before clipping
 ALPHA_PASS = 128  # Forza's alpha test drops texels under half alpha (forza-materials.md)
 
@@ -405,7 +410,7 @@ def _tri_mask(alpha_pass, size, pts):
     if inside_n < CUT_MIN_TEXELS:
         return None
     passed_n = int((inside & passing).sum())
-    if passed_n == 0 or inside_n - passed_n < CUT_MIN_HIDDEN * inside_n:
+    if passed_n in (0, inside_n) or inside_n - passed_n < CUT_MIN_HIDDEN * inside_n:
         return None
     # Distance (texels) to each edge line: barycentric weight x the height over that edge.
     abs_area = abs(area)
@@ -492,7 +497,7 @@ def _blend(corners, pts, point) -> carbin.Vertex:
 
 def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify):
     """Sections with every kept alpha-tested triangle whose texels the alpha test
-    hides in part (CUT_MIN_HIDDEN) replaced by triangles over the texels that pass.
+    hides in part (0 < passed < inside) replaced by triangles over the texels that pass.
     Unchanged sections are returned as they are. lods: only subsections at these
     LODs (None: all). Report: per section/technique, triangles cut, triangles
     made, fallbacks, and the source area removed (m2)."""
@@ -543,7 +548,9 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
             for t0, t1, t2 in t_arr.tolist():
                 pts = [(u_l[t0], v_l[t0]), (u_l[t1], v_l[t1]), (u_l[t2], v_l[t2])]
                 if has_accel:
-                    res = _accel.cutout_tri(alpha_pass, pts, tol, CUT_MIN_HIDDEN, CUT_MIN_TEXELS, MASK_MARGIN)
+                    res = _accel.cutout_tri(
+                        alpha_pass, pts, tol, CUT_MIN_HIDDEN or 0.5 / (width * height), CUT_MIN_TEXELS, MASK_MARGIN
+                    )
                     if res is not None:
                         inside, passed, fallback, out_tris = res
                         if inside == 0:
