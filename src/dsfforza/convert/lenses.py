@@ -783,7 +783,8 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
     z_sorted = pos[x_order, 2]
     margin = radius * (1 + 1e-6)
     r2 = radius * radius
-    r2_tol = 1e-12 * r2
+    eps = float(np.finfo(pos.dtype).eps) if np.issubdtype(pos.dtype, np.floating) else 2.220446049250313e-16
+    r2_tol = max(1e-12, 64.0 * eps) * r2
     chunk = min(RAY_CHUNK, 128)
     out = []
     for c0 in range(0, len(order), chunk):

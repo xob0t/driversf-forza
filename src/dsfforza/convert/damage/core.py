@@ -382,47 +382,31 @@ class Grid:
         return upts, ustart, ucount[inv]
 
     def _filter_nearest_chunk(self, sel, g, d2, j, rmax: int, want: int, last, reach, *, every: bool):
-        """Pre-filter candidate pairs by squared distance; returns (slow_out, undec_out, done, g_o, d_o, j_o)."""
+        """Evaluate distances and ring-boundary guards, filtering out far candidates before sorting."""
         cell, slack, m = self.cell, NEAREST_SLACK, len(sel)
         nonfin = ~np.isfinite(d2)
+        d = np.sqrt(d2, out=d2)
+        near_b = (d > 0.0) & (np.abs(d - np.rint(d / cell) * cell) <= slack)
+        bad_mask = nonfin | near_b
+        bad = (
+            np.bincount(g, weights=bad_mask.astype(np.float64), minlength=m) > 0
+            if bad_mask.any()
+            else np.zeros(m, bool)
+        )
         if every:
-            d = np.sqrt(d2, out=d2)
-            near_b = (d > 0.0) & (np.abs(d - np.rint(d / cell) * cell) <= slack)
-            bad = np.bincount(g, weights=(nonfin | near_b).astype(np.float64), minlength=m) > 0
             done = ~bad
             o = np.flatnonzero(done[g])
             return [sel[bad]], [], done, g[o], d[o], j[o]
         max_d = rmax * cell
-        hi_cut = max_d + 5.0 * slack
-        in_hi = np.flatnonzero(~nonfin & (d2 <= hi_cut * hi_cut))
-        bad = np.bincount(g, weights=nonfin.astype(np.float64), minlength=m) > 0 if nonfin.any() else np.zeros(m, bool)
-        if not len(in_hi):
-            later = ~bad
-            undec = [sel[later]] if later.any() else []
-            if later.any():
-                reach[sel[later]] = np.minimum(last[sel[later]], rmax * 2 + 1)
-            return (
-                [sel[bad]],
-                undec,
-                np.zeros(m, bool),
-                np.empty(0, np.int64),
-                np.empty(0, np.float64),
-                np.empty(0, np.int64),
-            )
-        g_h = g[in_hi]
-        d_h = np.sqrt(d2[in_hi])
-        near_b = (d_h > 0.0) & (np.abs(d_h - np.rint(d_h / cell) * cell) <= slack)
-        if near_b.any():
-            bad |= np.bincount(g_h, weights=near_b.astype(np.float64), minlength=m) > 0
-        cnt_in = np.bincount(g_h, weights=(d_h <= max_d - slack).astype(np.float64), minlength=m)
+        cnt_in = np.bincount(g, weights=(d <= max_d - slack).astype(np.float64), minlength=m)
         done = ~bad & (cnt_in >= want)
         later = ~bad & ~done
         undec = []
         if later.any():
             reach[sel[later]] = np.minimum(last[sel[later]], rmax * 2 + 1)
             undec.append(sel[later])
-        sub = np.flatnonzero(done[g_h] & (d_h <= max_d + 4.0 * slack))
-        return [sel[bad]], undec, done, g_h[sub], d_h[sub], j[in_hi[sub]]
+        sub = np.flatnonzero(done[g] & (d <= max_d + 4.0 * slack))
+        return [sel[bad]], undec, done, g[sub], d[sub], j[sub]
 
     def _score_nearest_chunk(
         self, sel, n, q_xyz, p_xyz, j, rmax: int, k: int, want: int, last, reach, out_d, out_i, out_c, *, every: bool

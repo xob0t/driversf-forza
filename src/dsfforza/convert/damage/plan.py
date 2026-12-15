@@ -339,7 +339,7 @@ class DamagePlan:
         self._seam_written: set = set()  # (field, position) given a shared crushed position
         self._seam_rep: dict = {}  # quantised position -> its near-coincident group's position
         self._seam_paint: set = set()  # quantised positions on body paint (the outer skin)
-        self._pins: dict = {}  # pair -> Grid of its pinned seam positions (current LOD)
+        self._pin_near: dict = {}  # pair -> {cell: [pinned seam points in 27-cell neighborhood]}
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
 
@@ -1088,7 +1088,7 @@ class DamagePlan:
             self.boxes.clear()
             self._boxes_lod = lod
         self._seam = self._seam_map(sections, lod, assign)
-        self._pins, self._pin_near = self._pin_map(f)
+        self._pin_near = self._pin_map(f)
         self._pin_cache: dict[tuple, float] = {}
         kwargs["exposed"] = True  # split_exposed's subsections: UV0/sky from the host (_expose)
         # Group (k, tri) by (pair, id(sub)) once instead of rescanning all body triangles per panel.
@@ -1295,10 +1295,9 @@ class DamagePlan:
         m = motion.get(frozenset((self.panels[a].role, self.panels[b].role)))
         return m is None or m <= SEAM_STILL
 
-    def _pin_map(self, f: HostField) -> tuple[dict, dict]:
-        """(pair -> {cell: [placed points]}, pair -> {near_cell: [placed points in 27 neighbors]})."""
+    def _pin_map(self, f: HostField) -> dict:
+        """pair -> {near_cell: [placed pinned seam points in 27 neighbors]}."""
         motion = self._border_motion(f)
-        pins = defaultdict(lambda: defaultdict(list))
         near: dict[tuple, dict[tuple[int, int, int], list]] = defaultdict(lambda: defaultdict(list))
         count = 0
         for key, pairs in self._seam.items():
@@ -1314,13 +1313,12 @@ class DamagePlan:
             )
             cx, cy, cz = ck
             for pair in pairs:
-                pins[pair][ck].append(p)
                 nmap = near[pair]
                 for dx, dy, dz in _PIN_NEIGHBORS:
                     nmap[(cx + dx, cy + dy, cz + dz)].append(p)
             count += 1
         self.report.setdefault("pinned_seam_positions", []).append(count)
-        return pins, near
+        return near
 
     def _pin_weight(self, pair, p) -> float:
         """0 on a pinned seam of `pair`, rising smoothly to 1 at SEAM_REACH from it."""

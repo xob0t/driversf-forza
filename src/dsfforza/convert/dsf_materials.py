@@ -2243,14 +2243,25 @@ class Texturing:
 
     def _sub_uv_tile_wrapped(self, m: TileWrapped, u_raw, v_raw):
         """Apply TileWrapped per-triangle tile shift, clamp, and collapse to (T, 3) UVs."""
-        # Match Python's left-to-right sum(c[a] for c in uvs) / 3.0 bit-for-bit.
-        tx = np.floor(((u_raw[:, 0] + u_raw[:, 1]) + u_raw[:, 2]) / 3.0).astype(np.int64)
-        ty = np.floor(((v_raw[:, 0] + v_raw[:, 1]) + v_raw[:, 2]) / 3.0).astype(np.int64)
+        # Fast float64 sum for interior triangles; recompute integer-boundary centroids with
+        # Python's compensated sum() so TileWrapped.tile() parity holds to the last bit.
+        u_mean = ((u_raw[:, 0] + u_raw[:, 1]) + u_raw[:, 2]) / 3.0
+        v_mean = ((v_raw[:, 0] + v_raw[:, 1]) + v_raw[:, 2]) / 3.0
+        tx = np.floor(u_mean).astype(np.int64)
+        ty = np.floor(v_mean).astype(np.int64)
         if m.collapse is not None:
             if m.collapse[0] == 0:
                 tx = np.zeros_like(tx)
             else:
                 ty = np.zeros_like(ty)
+        if m.collapse is None or m.collapse[0] != 0:
+            amb_u = np.flatnonzero(np.abs(u_mean - np.rint(u_mean)) < 1e-12)
+            for idx in amb_u.tolist():
+                tx[idx] = math.floor(sum(u_raw[idx].tolist()) / 3)
+        if m.collapse is None or m.collapse[0] != 1:
+            amb_v = np.flatnonzero(np.abs(v_mean - np.rint(v_mean)) < 1e-12)
+            for idx in amb_v.tolist():
+                ty[idx] = math.floor(sum(v_raw[idx].tolist()) / 3)
         u_s = u_raw - tx[:, None]
         v_s = v_raw - ty[:, None]
         u = np.where(np.isnan(u_s), 0.0, np.clip(u_s, 0.0, 1.0))
