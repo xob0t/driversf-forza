@@ -728,6 +728,15 @@ visit, only readable sprites still pointing to the spare get their saved
 resource back. The offline test exercises both browser orders, a car
 picture before itemState, inaccessible pages and reuse of every address.
 
+Confirmed-runtime, `vm1-20261215-155533` (after, same inputs). Both
+reentries logged "drops cards ... without restoring". The car list in
+menu `28587728` dropped `29C4C728` just before fill 6. Challenges in
+`284E3728` then dropped `28587728` before any car fill in world three.
+`menu-17.png` shows the SF discs. Opening ABARTH again put the emblem on
+both cards (`menu-22.png`), and returning to Challenges in that same
+world restored four discs and the spare UVs (`menu-27.png`). All three
+menus had distinct addresses. The same-address check is offline only.
+
 With the card window (Maker groups past 20 cars) the hook still gets the
 right car per card. At 0x007118A5, `ebp` is the card index and `[esp+0x18]`
 the model the car list just took from vtable slot 0x12C, which is
