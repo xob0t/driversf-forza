@@ -83,12 +83,20 @@ def commit(repo: Path = REPO) -> str:
     ).stdout.strip()
 
 
-def build_zip(asi: Path, version: str, out_dir: Path, repo: Path = REPO, files: list[str] | None = None) -> Path:
+def build_zip(
+    asi: Path,
+    version: str,
+    out_dir: Path,
+    repo: Path = REPO,
+    files: list[str] | None = None,
+    accel: Path | None = None,
+) -> Path:
     from dsfforza.build import install
 
     asi = Path(asi)
     if not asi.is_file():
         raise SystemExit(f"{asi}: no plugin (tools\\asi\\build.ps1)")
+    accel_path = Path(accel) if accel is not None else (repo / "out" / "accel" / "dsff_accel.dll")
     files = select(tracked(repo) if files is None else files)
     name = f"driversf-forza-{version}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -104,6 +112,8 @@ def build_zip(asi: Path, version: str, out_dir: Path, repo: Path = REPO, files: 
             z.write(repo / f, f"{name}/{f}")
         z.write(asi, f"{name}/plugin/dsfcars.asi")
         z.write(repo / "tools" / "asi" / "dsfcars.ini", f"{name}/plugin/dsfcars.ini")
+        if accel_path.is_file():
+            z.write(accel_path, f"{name}/plugin/dsff_accel.dll")
         z.writestr(f"{name}/plugin/dsfcars.build.json", json.dumps(stamp, indent=1) + "\n")
         z.writestr(f"{name}/assets/PUT-YOUR-FORZA-ISOS-HERE.txt", ASSETS_NOTE.replace("\n", "\r\n"))
         # The builder version a player's builds reuse cars by (builder_version.read: its first word).
@@ -116,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__
     )
     parser.add_argument("--asi", type=Path, default=REPO / "out" / "asi" / "dsfcars.asi", help="the built plugin")
+    parser.add_argument(
+        "--accel", type=Path, default=REPO / "out" / "accel" / "dsff_accel.dll", help="optional native x64 accelerator"
+    )
     parser.add_argument("--version", required=True, help="e.g. v1.2.0 (the tag) or a dev label")
     parser.add_argument("--out", type=Path, default=REPO / "dist", help="output folder (default: dist)")
     parser.add_argument("--list", action="store_true", help="print the files that would go in, and stop")
@@ -123,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         print("\n".join(select(tracked())))
         return 0
-    target = build_zip(args.asi, args.version, args.out)
+    target = build_zip(args.asi, args.version, args.out, accel=args.accel)
     with zipfile.ZipFile(target) as z:
         count = len(z.namelist())
     print(f"wrote {target} ({target.stat().st_size / 2**20:.1f} MiB, {count} files)")

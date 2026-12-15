@@ -317,6 +317,11 @@ def _intersect_sparse(origins, dirs, tris, bounds=None):
         with np.errstate(invalid="ignore"):
             corners = np.stack([v0, v0 + e1, v0 + e2])
             lo, hi = corners.min(0), corners.max(0)
+    from dsfforza import _accel
+
+    fast = _accel.lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, RAY_DEPTH, GROUP_MARGIN)
+    if fast is not None:
+        return fast
     odd = ~(np.isfinite(lo).all(1) & np.isfinite(hi).all(1))
     ends = origins + dirs * RAY_DEPTH
     all_pts = np.concatenate((origins, ends))

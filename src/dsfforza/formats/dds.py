@@ -75,6 +75,11 @@ def _colour_blocks_chunk(px: np.ndarray) -> np.ndarray:
 def _colour_blocks(px) -> np.ndarray:
     """DXT1 colour blocks (px: (blocks, 16, 3) ints): (blocks, 8) uint8, the same bytes as the
     per-block reference in tests/test_speed_dds.py."""
+    from dsfforza import _accel
+
+    fast = _accel.dds_colour_blocks(px)
+    if fast is not None:
+        return fast
     n = len(px)
     if n <= _CHUNK_BLOCKS:
         return _colour_blocks_chunk(px)
@@ -106,6 +111,11 @@ def _alpha_blocks_chunk(alpha: np.ndarray) -> np.ndarray:
 def _alpha_blocks(alpha) -> np.ndarray:
     """DXT5 alpha blocks (alpha: (blocks, 16) ints): (blocks, 8) uint8, the same bytes as the
     per-block reference in tests/test_speed_dds.py."""
+    from dsfforza import _accel
+
+    fast = _accel.dds_alpha_blocks(alpha)
+    if fast is not None:
+        return fast
     n = len(alpha)
     if n <= _CHUNK_BLOCKS:
         return _alpha_blocks_chunk(alpha)
@@ -119,6 +129,11 @@ def _alpha_blocks(alpha) -> np.ndarray:
 def encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes:
     """Encode RGBA8 (width, height multiples of 4) as DXT5 blocks, row-major
     (an alpha block and a colour block each)."""
+    from dsfforza import _accel
+
+    fast = _accel.dds_encode_dxt5(rgba, width, height)
+    if fast is not None:
+        return fast
     px = _blocks(rgba, width, height)
     n = len(px)
     if n <= _CHUNK_BLOCKS:
@@ -135,6 +150,11 @@ def encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes:
 def encode_dxt1(rgba: bytes | bytearray, width: int, height: int) -> bytes:
     """Encode RGB of RGBA8 as opaque DXT1 blocks (four-colour mode only;
     alpha is dropped). Vanilla interior entries ship DXT1 textures too."""
+    from dsfforza import _accel
+
+    fast = _accel.dds_encode_dxt1(rgba, width, height)
+    if fast is not None:
+        return fast
     return _colour_blocks(_blocks(rgba, width, height)[:, :, :3]).tobytes()
 
 

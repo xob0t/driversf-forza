@@ -18,6 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Build dsff_accel.dll
+        shell: powershell
+        run: .\tools\accel\build.ps1
+
       - uses: astral-sh/setup-uv@v10.3.2
         with:
           version: "0.13.5"

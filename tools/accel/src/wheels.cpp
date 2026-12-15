@@ -1,0 +1,182 @@
+#include "accel.h"
+
+#include <algorithm>
+#include <cmath>
+
+// Exact bit-for-bit implementation of forza2dsf.wheels.wheel_sky ray-marching + voxelization
+// over deduplicated (pts, nrm).
+// pts: (V, 3) float64, nrm: (V, 3) float64 (unit), tri: (T, 3, 3) float64
+// hemi: (R, 3) float64
+// vis_out: (V,) float64 (mean ray light per vertex, before WHEEL_SKY_OPEN * v rounding)
+DSFF_API int32_t dsff_wheel_sky(
+    const double* pts,
+    const double* nrm,
+    int64_t n_pts,
+    const double* tri,
+    int64_t n_tri,
+    const double* hemi,
+    int32_t n_rays,
+    double h,
+    int32_t skip_voxels,
+    int32_t block_steps,
+    double sky_side,
+    double* vis_out
+) {
+    if (n_pts <= 0) return 0;
+
+    double lo[3] = {pts[0], pts[1], pts[2]};
+    double hi[3] = {pts[0], pts[1], pts[2]};
+    for (int64_t i = 1; i < n_pts; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            const double v = pts[i * 3 + a];
+            if (v < lo[a]) lo[a] = v;
+            if (v > hi[a]) hi[a] = v;
+        }
+    }
+    for (int64_t i = 0; i < n_tri * 3; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            const double v = tri[i * 3 + a];
+            if (v < lo[a]) lo[a] = v;
+            if (v > hi[a]) hi[a] = v;
+        }
+    }
+
+    int32_t dims[3];
+    for (int a = 0; a < 3; ++a) {
+        const double lo_a = lo[a] - 2.0 * h;
+        const double hi_a = hi[a] + 2.0 * h;
+        lo[a] = lo_a;
+        dims[a] = static_cast<int32_t>(std::ceil((hi_a - lo_a) / h)) + 1;
+    }
+    const int64_t d0 = dims[0], d1 = dims[1], d2 = dims[2];
+    const int64_t grid_n = d0 * d1 * d2;
+    uint8_t* solid = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(grid_n), 1));
+    if (!solid) return -1;
+
+    // Sample triangles at half-voxel spacing into `solid`, matching wheels.py exactly.
+    for (int64_t t = 0; t < n_tri; ++t) {
+        const double* a = tri + t * 9;
+        const double* b = a + 3;
+        const double* c = a + 6;
+        const double ba[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const double cb[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
+        const double ca[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        const double l_ba = std::sqrt(ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2]);
+        const double l_cb = std::sqrt(cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2]);
+        const double l_ca = std::sqrt(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
+        const double longest = std::max(std::max(l_ba, l_cb), l_ca);
+        const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(longest / (0.5 * h))));
+        const double steps_d = static_cast<double>(steps);
+        for (int32_t ii = 0; ii <= steps; ++ii) {
+            const double fu = static_cast<double>(ii) / steps_d;
+            for (int32_t jj = 0; jj <= steps - ii; ++jj) {
+                const double fv = static_cast<double>(jj) / steps_d;
+                const int64_t k0 = static_cast<int64_t>(std::floor(((fu * ba[0] + a[0]) + fv * ca[0] - lo[0]) / h));
+                const int64_t k1 = static_cast<int64_t>(std::floor(((fu * ba[1] + a[1]) + fv * ca[1] - lo[1]) / h));
+                const int64_t k2 = static_cast<int64_t>(std::floor(((fu * ba[2] + a[2]) + fv * ca[2] - lo[2]) / h));
+                const int64_t cell = (k0 * d1 + k1) * d2 + k2;
+                if (cell >= 0 && cell < grid_n) {
+                    solid[cell] = 1;
+                }
+            }
+        }
+    }
+
+    // Build tick mask matching `while travelled < length: ticks.append(travelled >= skip * h); travelled += h`.
+    const double dx_len = static_cast<double>(d0) * h;
+    const double dy_len = static_cast<double>(d1) * h;
+    const double dz_len = static_cast<double>(d2) * h;
+    const double length = std::sqrt(dx_len * dx_len + dy_len * dy_len + dz_len * dz_len);
+    const double skip_dist = static_cast<double>(skip_voxels) * h;
+    PodBuf<uint8_t> ticks;
+    double travelled = 0.0;
+    while (travelled < length) {
+        if (!ticks.push(travelled >= skip_dist ? 1 : 0)) {
+            std::free(solid);
+            ticks.destroy();
+            return -1;
+        }
+        travelled += h;
+    }
+    const int32_t n_ticks = static_cast<int32_t>(ticks.len);
+    const double inv_h = 1.0 / h;
+    const int64_t s0_stride = d1 * d2;
+
+    for (int64_t v = 0; v < n_pts; ++v) {
+        const double px0 = pts[v * 3 + 0];
+        const double py0 = pts[v * 3 + 1];
+        const double pz0 = pts[v * 3 + 2];
+        const double nx = nrm[v * 3 + 0];
+        const double ny = nrm[v * 3 + 1];
+        const double nz = nrm[v * 3 + 2];
+
+        const double hx = std::fabs(nx) < 0.9 ? 1.0 : 0.0;
+        const double hy = std::fabs(nx) < 0.9 ? 0.0 : 1.0;
+        const double hz = 0.0;
+        double tx = ny * hz - nz * hy;
+        double ty = nz * hx - nx * hz;
+        double tz = nx * hy - ny * hx;
+        const double t_len = std::sqrt(tx * tx + ty * ty + tz * tz);
+        tx /= t_len;
+        ty /= t_len;
+        tz /= t_len;
+        const double btx = ny * tz - nz * ty;
+        const double bty = nz * tx - nx * tz;
+        const double btz = nx * ty - ny * tx;
+
+        const double base_x = px0 + nx * h;
+        const double base_y = py0 + ny * h;
+        const double base_z = pz0 + nz * h;
+
+        double light_sum = 0.0;
+        for (int32_t r = 0; r < n_rays; ++r) {
+            const double hu = hemi[r * 3 + 0];
+            const double hv = hemi[r * 3 + 1];
+            const double hw = hemi[r * 3 + 2];
+            const double dir_x = (hu * tx + hv * btx) + hw * nx;
+            if (dir_x < 0.0) continue;
+            const double dir_y = (hu * ty + hv * bty) + hw * ny;
+            const double dir_z = (hu * tz + hv * btz) + hw * nz;
+
+            const double step_x = dir_x * h;
+            const double step_y = dir_y * h;
+            const double step_z = dir_z * h;
+
+            double cur_x = base_x;
+            double cur_y = base_y;
+            double cur_z = base_z;
+            double ray_light = 0.0;
+
+            for (int32_t s = 0; s < n_ticks; ++s) {
+                const double gx = std::floor((cur_x - lo[0]) * inv_h);
+                const double gy = std::floor((cur_y - lo[1]) * inv_h);
+                const double gz = std::floor((cur_z - lo[2]) * inv_h);
+                const bool front = gx >= static_cast<double>(d0);
+                const bool inside = (gx >= 0.0) && !front &&
+                                    (gy >= 0.0) && (gy < static_cast<double>(d1)) &&
+                                    (gz >= 0.0) && (gz < static_cast<double>(d2));
+                if (!inside) {
+                    ray_light = front ? 1.0 : sky_side;
+                    break;
+                }
+                if (ticks.data[s]) {
+                    const int64_t ix = static_cast<int64_t>(gx);
+                    const int64_t iy = static_cast<int64_t>(gy);
+                    const int64_t iz = static_cast<int64_t>(gz);
+                    if (solid[ix * s0_stride + iy * d2 + iz]) {
+                        break;
+                    }
+                }
+                cur_x += step_x;
+                cur_y += step_y;
+                cur_z += step_z;
+            }
+            light_sum += ray_light;
+        }
+        vis_out[v] = light_sum / static_cast<double>(n_rays);
+    }
+
+    std::free(solid);
+    ticks.destroy();
+    return 0;
+}

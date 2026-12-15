@@ -160,6 +160,11 @@ def triangles_cells(shape, pts, *, chunk: int = CELLS_CHUNK, one_by_one: int = C
     less per texel there)."""
     height, width = shape[:2]
     pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3, 2)
+    from dsfforza import _accel
+
+    fast = _accel.triangles_cells(height, width, pts)
+    if fast is not None:
+        return fast
     n = len(pts)
     finite = np.isfinite(pts).all((1, 2))  # non-finite UVs (a GMC_YukonXL_01 trim): no texels
     pts = np.where(finite[:, None, None], pts, 0.0)
@@ -267,6 +272,11 @@ def texels_many(
     n = len(uv_px)
     if not np.isfinite(uv_px).all():
         return texels_each(uv_px)
+    from dsfforza import _accel
+
+    fast = _accel.texels_many(uv_px)
+    if fast is not None:
+        return fast
     xs, ys = uv_px[:, :, 0], uv_px[:, :, 1]
     area = (xs[:, 1] - xs[:, 0]) * (ys[:, 2] - ys[:, 0]) - (ys[:, 1] - ys[:, 0]) * (xs[:, 2] - xs[:, 0])
     x0, x1 = np.floor(xs.min(1)), np.ceil(xs.max(1))

@@ -499,6 +499,12 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     small occluded triangles reject before ufunc.at)."""
     import numpy as np
 
+    from dsfforza import _accel
+
+    fast = _accel.visibility_raster(parts, owner, resolution, depth, ids)
+    if fast is not None:
+        return fast
+
     px, py, pw = parts[:, 0, 0], parts[:, 0, 1], parts[:, 0, 2]
     qx, qy, qw = parts[:, 1, 0], parts[:, 1, 1], parts[:, 1, 2]
     rx, ry, rw = parts[:, 2, 0], parts[:, 2, 1], parts[:, 2, 2]
