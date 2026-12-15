@@ -425,16 +425,48 @@ the spec map):
 | `vm2-20261114-155816` | both fixes + diag | standing 11 min (0 mph) | 2004 (1885) | 3, all IV (236 without a spec); 0 ambient fallbacks |
 | `vm2-20261114-161449` | both fixes + diag | driving, then the #584 Epilogue switch (`409E0517/0 validates 721 of 721`) | 2703 (2615) | 0; no fallback at all |
 
-No run with either build passed 45 spec nodes (peaks 44 to 45), so the page
-storage past 45 is verified by the native fixture only, not in game.
+None of those runs passed 45 spec nodes (peaks 44 to 45). The first
+in-game check of the extra page is under "Expanded spec pool" below.
 
 **Fix.** (1) `decide()` counts a listed model as spawnable only when `get(id)`
 returns that model's own spec, the test construction applies
 (`mod_traffic.cpp`, `spec_ready`). (2) The spec map continues past 45 in
 page storage, as ED/EF do (`vehicle_maps.cpp`, the call at `0086BE67`).
 
-**Open.** The IV spawner `007EBB20` builds its model from `get()` with no
+**Follow-up.** The IV spawner `007EBB20` builds its model from `get()` with no
 check (`007EBB72`), and asked for models whose spec was gone or not yet
 registered: 159 and 150 above, 3 births each. That is a native spawner and the
-live pool doesn't decide it; whether vanilla IVs ever do it is not checked.
+live pool doesn't decide it. See the later pool exhaustion evidence in
+`traffic.md`, "Vehicle spec manager map".
+
+### Expanded spec pool (#624, 2026-12-15)
+
+The class-0xF8 allocator blocked registration before the unpatched map
+could reach its 46th node. `vehicle_maps.cpp` now gives it one object per
+raised kind-0 slot above 45. The slot reserve, streaming caps and weights
+are unchanged. The readiness check still covers the window before UPVH
+registration. `spec_room()` reads the pool's own count and used flags, so
+it can admit a lease when only an extra object is free. For the allocator
+and registration evidence see `traffic.md`, "Vehicle spec capacity with
+raised slots".
+
+The 60-slot VM overlays used identical manager-generated DSFPOOL2 files
+(SHA256 `f124e77a6066ebb8035e829eec52b542097689ebc2fbeb86732fe3ec109ab496`).
+All 280 rows included all 721 positive package IDs. All 16 Chapter 7 rows
+(`47EB4D0E`) retained a cap of 18 and reserve of 42. With eight extra
+mission requests, the original allocator in `vm1-20261215-161550` allowed
+45 specs. Of 39 picker leases, 38 transferred. The picker released 444
+after it loaded without a spec. With the larger pool, `vm1-20261215-161150`
+reached 52 specs. All 46 picker leases transferred. Of 1,028 picker births,
+285 occurred above 45 specs, including 19 for models whose latest
+registration took place above 45.
+
+The offline replay fixture runs capture `0074B7A0` and restore `0074BA20`
+with the traffic hooks installed at the 60-slot admission boundary. The
+snapshot held 18 traffic IDs and 41 other IDs with one reference each.
+The last had two references before capture, including the picker's lease.
+Restore removed the lease, copied all 18 traffic requests and left all
+41 native references at one. An unrelated active unload (state 3) kept
+`005A79F0` from starting disk I/O during the test. This covers replay
+accounting only. It does not exercise playback in the game.
 

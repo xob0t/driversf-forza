@@ -20,6 +20,7 @@ constexpr uint32_t kLuaState = 0x0122B498;   // lua_State* of the game scripts
 // Vehicle spec manager ([Engine+0x778]) lookup and map indexing (vehicle_maps & mod_traffic).
 constexpr uint32_t kSpecGet = 0x0086B9E0;    // void** __thiscall (manager, void** out, uint32_t id)
 constexpr uint32_t kSpecIndex = 0x0086BE10;  // int*   __thiscall (spec_map, const int* id)
+constexpr uint32_t kSpecAllocator = 0x0144BCFC;  // 00888A10 singleton, class 0xF8 pool at +0x38
 
 inline bool in_text(uint32_t va) { return va >= kTextBegin && va < kTextEnd; }
 

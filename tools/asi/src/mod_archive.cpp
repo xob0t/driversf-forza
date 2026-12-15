@@ -36,7 +36,7 @@
 #include "patch.h"
 #include "shared.h"
 
-bool vehicle_maps_install(bool audio);
+bool vehicle_maps_install(uint32_t raised_slots);
 void vehicle_maps_remove();
 #ifdef DSF_OFFLINE_TEST
 int vehicle_maps_selftest();
@@ -2829,7 +2829,7 @@ void mod_archive_init()
         if (!hooked)
             dsf_log("slots: 005A0B50 is not the vanilla SSLP load; vehicle slots stay 35");
         else if (!(patch_wrap_lists() && patch_pool45() && patch_acquire_7a() && patch_modl_records() && patch_bank_list() &&
-                   vehicle_maps_install(true))) {  // they only act past their inline room
+                   vehicle_maps_install((uint32_t)slots))) {
             dsf_log("slots: a list or ID-map patch site is not the vanilla code; vehicle slots stay 35");
             if (g_sslp_hooked) {
                 patch_bytes(0x005A0B50, kSslpExpect, 5);
@@ -2839,7 +2839,7 @@ void mod_archive_init()
                    patch_vehicle_pool((uint32_t)slots))
             g_vehicle_slots = (uint32_t)slots;
         else {
-            // The ID maps' patch removes model audio's 45-entry gate, which 35 slots don't need.
+            // Restore the model-audio gate and the spec pool's native capacity along with the ID maps.
             dsf_log("slots: a pool patch site is not the vanilla code; vehicle slots stay 35");
             vehicle_maps_remove();
             if (g_sslp_hooked) {
@@ -2849,7 +2849,7 @@ void mod_archive_init()
         }
     }
     // slots_trace at 35: log the provider maps' occupancy (insert hooks only; model audio keeps its gate).
-    if (g_slots_trace && !g_vehicle_slots) vehicle_maps_install(false);
+    if (g_slots_trace && !g_vehicle_slots) vehicle_maps_install(0);
 
     // Files past 2 GiB. The file layer's seek (0x0085A970) clamps a position
     // with the sign bit set to 0 (`CMP [ECX+0x30],0; JGE`), so every entry of
