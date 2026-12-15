@@ -38,8 +38,10 @@
 
 bool vehicle_maps_install(uint32_t raised_slots);
 void vehicle_maps_remove();
+void sample_resource_usage(bool summary);
 #ifdef DSF_OFFLINE_TEST
 int vehicle_maps_selftest();
+int resource_usage_selftest();
 #endif
 
 namespace {
@@ -2519,7 +2521,9 @@ uint32_t __fastcall h_pump(void* self, void* edx, void* a, void* b)
         } else {
             g_frame_period = now;
         }
-        if (qpc_us(g_frame_period, now) >= 10000000) frame_summary(now);
+        bool summary = qpc_us(g_frame_period, now) >= 10000000;
+        sample_resource_usage(summary);
+        if (summary) frame_summary(now);
         g_frame_last = now;
     }
     uint32_t r = ((Pump)(uintptr_t)kPumpFn)(self, edx, a, b);
@@ -3344,7 +3348,7 @@ int mod_archive_pkg_selftest(const char* dir)
         patch_bytes(0x005A0B50, kSslpExpect, 5);
         g_sslp_hooked = false;
     }
-    int slot_failures = slots_selftest() + vehicle_maps_selftest();
+    int slot_failures = slots_selftest() + vehicle_maps_selftest() + resource_usage_selftest();
     g_st_fail = 0;
     char d[MAX_PATH], path[MAX_PATH], list[MAX_PATH];
     _snprintf_s(d, sizeof d, _TRUNCATE, "%s\\pkgtest\\", dir);
