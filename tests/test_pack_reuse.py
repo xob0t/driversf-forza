@@ -86,9 +86,15 @@ class Stand:
 
     def gui(self, manifest, out_dir, *_a, archive=None, cache=None, **_k):
         data = json.loads(Path(manifest).read_text())
-        if callable(archive):  # port_batch.Shards: the archives of the cars it renders
+        if callable(archive):  # port_batch.DirectChunks (vanilla, chunk) or Shards (shard path)
             where = archive(data["cars"])
-            everyone = {m: d for path in set(where.values()) for m, d in self.archive_cars(path).items()}
+            everyone = {}
+            for src in where.values():
+                if isinstance(src, tuple):
+                    d = json.loads(Path(src[1]).read_bytes())
+                    everyone[d["media"]] = d
+                else:
+                    everyone.update(self.archive_cars(Path(src)))
         else:
             everyone = self.archive_cars(Path(archive))
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -190,31 +196,22 @@ def files_of(folder: Path) -> dict[str, bytes]:
     return out
 
 
-class StandShards:
-    """port_batch.Shards over the stand-in archives: two cars per shard."""
+class StandDirectChunks:
+    """port_batch.DirectChunks over the stand-in chunks, recording requested spool IDs."""
 
-    made: ClassVar[list[list[int]]] = []
+    asked: ClassVar[list[list[int]]] = []
 
-    def __init__(self, dsf, plan, folder, **_):
-        self.dsf, self.plan, self.folder = Path(dsf), plan, Path(folder)
+    def __init__(self, dsf, plan):
+        self.dsf = Path(dsf)
+        self.by_id = {c["spool_id"]: (self.dsf, Path(c["chunk"])) for c in plan}
 
     def __call__(self, cars):
-        wanted = [p for p in self.plan if p["spool_id"] in {c["spool_id"] for c in cars}]
-        out = {}
-        for k in range(0, len(wanted), 2):
-            group = wanted[k : k + 2]
-            self.folder.mkdir(parents=True, exist_ok=True)
-            path = self.folder / f"dngvehicles-{k // 2 + 1}.sp"
-            body = b"".join(Path(p["chunk"]).read_bytes().strip() + b"\n" for p in group)
-            path.write_bytes(self.dsf.read_bytes() + b"\n" + body)
-            StandShards.made.append([p["spool_id"] for p in group])
-            out.update({p["spool_id"]: path for p in group})
-        return out
+        ids = [c["spool_id"] for c in cars if c["spool_id"] in self.by_id]
+        StandDirectChunks.asked.append(ids)
+        return {sid: self.by_id[sid] for sid in ids}
 
     def close(self):
-        import shutil
-
-        shutil.rmtree(self.folder, ignore_errors=True)
+        pass
 
 
 class Patched:
@@ -222,13 +219,13 @@ class Patched:
         self.stand = stand
 
     def __enter__(self):
-        self.saved = (port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.Shards)
+        self.saved = (port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.DirectChunks)
         port_batch.merge, port_batch.lint_all, gui_assets.build = self.stand.merge, self.stand.lint, self.stand.gui
-        port_batch.Shards = StandShards
+        port_batch.DirectChunks = StandDirectChunks
         return self.stand
 
     def __exit__(self, *exc):
-        port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.Shards = self.saved
+        port_batch.merge, port_batch.lint_all, gui_assets.build, port_batch.DirectChunks = self.saved
 
 
 def setup(root: Path) -> dict[str, dict]:
@@ -354,17 +351,17 @@ def test_images_keep_their_pixels_and_attributes():
 
 def test_without_the_archive_the_pack_lints_and_draws_the_same():
     """Past 4 GiB (here --no-archive) the merged archive isn't written: lint reads the merge
-    plan, the renders the shards, and every other file is what a pack with the archive gives.
-    The shards are gone afterwards; the pack is reused whole as before."""
+    plan, the renders read chunks directly (DirectChunks), and every other file is what a pack
+    with the archive gives. No shard archives are written; the pack is reused whole as before."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         results = setup(root)
         with Patched(Stand(root / "work")) as stand:
             pack(root, "with", results)
-            StandShards.made.clear()
+            StandDirectChunks.asked.clear()
             pack(root, "a", results, no_archive=True)
             assert stand.merged == 2 and stand.linted[-1] == sorted(CARS) and len(stand.rendered) == 8
-            assert StandShards.made == [[1, 2], [3, 4]]
+            assert StandDirectChunks.asked == [[1, 2, 3, 4]]
             assert not (root / "a" / "dngvehicles.sp").exists() and not (root / "a" / port_batch.SHARDS).exists()
             plan = port_batch.read_plan(root / "a" / port_batch.MERGE_PLAN)[1]
             assert [c["spool_id"] for c in plan] == [1, 2, 3, 4]

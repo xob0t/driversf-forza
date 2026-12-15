@@ -136,11 +136,12 @@ How a build runs:
   registers clones (`SSLP`, `VSCT`), checks `--root-limit` (default 1100; 3003 with
   `dsfcars.asi`) and UID clashes, and writes `dngvehicles.sp` (if under 4 GiB and without
   `--no-archive`, else `dngvehicles.plan.json`).
-- Lint runs in `upvh lint-many` processes that each read the archive/plan once for their
-  share of cars: up to `--jobs` processes, capped by `free_ram // LINT_RAM` (`LINT_RAM` =
-  3100 MiB, `lint_jobs`). On 573 cars: 73 s with 4 processes, 42 s with 9, 39 s with 16.
-- With `--gui`, `gui_assets.build` renders every car's garage picture in `--jobs` processes,
-  capped by `free_ram // RENDER_RAM` (`RENDER_RAM` = 1700 MiB, `render_jobs`).
+- Lint runs in `upvh lint-many` processes that each read the archive/plan shallowly (depth=0
+  VEHC stubs, coalesced UID scans, per-car `.children` release): up to `--jobs` processes,
+  capped by `free_ram // LINT_RAM` (`LINT_RAM` = 400 MiB, `lint_jobs`).
+- With `--gui`, `gui_assets.build` renders every car's garage picture in `--jobs` processes
+  (directly from each car's `.chnk` + vanilla `SSIC` when no merged archive is written),
+  capped by `free_ram // RENDER_RAM` (`RENDER_RAM` = 400 MiB, `render_jobs`).
 - Failed cars are retried once without `--damage`, with `--no-cockpit`, or with
   `--no-forza-sound` where applicable; persistent failures are omitted and listed in
   `batch-report.json`. Default `--port` options: `--mdxn-limit 0x2C0000 --damage`.
@@ -248,8 +249,8 @@ kind's highest peak private bytes rounded up to 100 MiB:
 | kind | inputs | processes | peak private | peak working set | constant |
 | --- | --- | --- | --- | --- | --- |
 | conversion worker | 9 heaviest cars `--no-store` (KOE_CCXR_09, AST_V12Zagato_12, CHR_JeepGCSRT8_09, HYU_GenesisCoupeRMR_10, VIP_Viper_13, MER_S65AMG_12, LAM_LP7004_12, FOR_CountrySquire_66, MAZ_RX7_97) and a persistent worker over the 8 heaviest back-to-back (2026-12-15, after streaming `trim_art` occluder chunks, banding large `dash_scene` canvases, sparse mesh blending, and clearing `glass` donor loads / `chnk._ROOTS` / `trim_art` caches between cars) | 9 + 1 | 726 single-car max (KOE 726, FOR 678, AST 676, VIP 560); 725 persistent (268–398 MiB between cars; was 860/859) | 705 persistent | `WORKER_RAM` 800 |
-| `upvh lint-many` | 45 cars of the 721-car roster, `--plan` (merged in memory) | 1 | 3036 | 2563 | `LINT_RAM` 3100 |
-| garage-picture render | 573-car archive, 77 pictures in 420 s | 2 | 1650, 1627 | 1206 | `RENDER_RAM` 1700 |
+| `upvh lint-many` | 64 cars and all 721 cars of the 721-car roster, `--plan` (2026-12-15, after shallow `merged_view_shallow`, coalesced `_defined_by_shallow`, shallow `VSRT` sound scan, and per-car `.children` release) | 1 | 216 (64 cars), 362 (all 721 cars; was 3036) | — | `LINT_RAM` 400 |
+| garage-picture render | 10 largest `.chnk` cars (`POR_16_RSSpyder_08` .. `CHR_JeepGCSRT8_09`, 6.3–6.7 MiB each) via `DirectChunks`, plus 30 diverse roster cars via both `DirectChunks` and a 30-car merged `.sp` archive (2026-12-15, after streaming z-buffer rasterizer and lazy `TEXC` decode) | 1 | 304 (10 largest), 219 (30 diverse direct), 222 (30 diverse merged `.sp`; was 1650, 1627) | 195 direct / 200 merged `.sp` | `RENDER_RAM` 400 |
 | `render_compare diff`, 1 car/process | 80 changed cars of #608 (two full-roster builds) | 80 | 1460 to 2805 (5 of 60 >= 2382) | 2053 | `DIFF_RAM` 2900 |
 | `render_compare diff`, 1 process for 20 cars | same 20 cars, `--jobs 1` | 1 | 3381 (grew 2.0 -> 3.1 GB) | 2774 | (replaced by `max_tasks_per_child=1`) |
 | `render_compare run` | 4 large cars of a roster build | 1 | 1123 | 615 | `COMPARE_RAM` 1200 |

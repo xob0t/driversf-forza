@@ -1510,3 +1510,296 @@ def test_trim_art_extreme_minmax_and_need_filter_match_full():
         trim_art._tris_overlapping_need = orig_filter
         trim_art._OCCLUDER_CACHE.clear()
     assert np.array_equal(got_seen, want_seen)
+
+
+def test_car_render_streaming_z_matches_batch_nearest():
+    """car_render._raster_opaque (1x1 fast path, largest-first streaming, float32 + float64 bias)
+    matches batch _fragments + _nearest bit-for-bit, including equal-depth ties."""
+    import numpy as np
+
+    from dsfforza.game import car_render as cr
+
+    rng = np.random.default_rng(31)
+    width, height = 48, 32
+    size = width * height
+    # Mix of 1x1 tiny triangles, medium triangles, and an exact equal-depth tie.
+    t_count = 60
+    pos = rng.uniform(-1.0, 1.0, (t_count, 3, 3)).astype(np.float32)
+    pos[0] = [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]]
+    pos[1] = pos[0].copy()  # exact equal-depth tie with tri 0
+    nrm = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), (t_count, 3, 3)).copy()
+    uv = np.zeros((t_count, 3, 2), np.float32)
+    ao = np.ones((t_count, 3), np.float32)
+    mat = np.zeros(t_count, np.int32)
+    mat[-4:] = 1  # glass triangles
+    inside = np.zeros(t_count, bool)
+    inside[25:45] = True
+    mats = [
+        cr.Material("paint", None, np.array([0.5, 0.2, 0.2], np.float32)),
+        cr.Material("glass", None, np.array([0.1, 0.1, 0.1], np.float32)),
+    ]
+    scene = cr.Scene(pos, nrm, uv, ao, mat, mats, inside)
+    view = cr._View(scene, cr.VANILLA_CAMERA, width, height)
+    got = cr.rasterize(scene, view)
+
+    # Independent batch reference using _fragments + _nearest.
+    sx, sy, sz = view.project(scene.pos)
+    ok = sz.min(axis=1) > 1e-3
+    sw = np.where(ok[:, None], 1 / np.maximum(sz, 1e-3), 0)
+    glass = scene.transparent
+    opaque_t = np.flatnonzero(ok & ~glass)
+    glass_t = np.flatnonzero(ok & glass)
+    k, w, t = cr._fragments(sx[opaque_t], sy[opaque_t], sw[opaque_t], width, height)
+    gk, gw, gt = cr._fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height)
+    gt = glass_t[gt]
+    centre = scene.pos.mean(axis=1)
+    back = np.einsum("ni,ni->n", scene.nrm.mean(axis=1), centre - view.eye) > 0
+    w = np.where(back[opaque_t[t]], w * (1 - cr.BACK_FACE_BIAS), w)
+    kinds = np.array([m.kind for m in scene.materials])[scene.mat[gt]]
+    glass_w = np.full(size, -np.inf, np.float32)
+    np.maximum.at(glass_w, gk[kinds == "glass"], gw[kinds == "glass"])
+    lens_w = np.full(size, -np.inf, np.float32)
+    np.maximum.at(lens_w, gk[kinds == "lens"], gw[kinds == "lens"])
+    bias = np.where(glass_w[k] > w, cr.INTERIOR_BIAS[0], cr.INTERIOR_BIAS[1])
+    outside = ~scene.inside[opaque_t[t]]
+    _, ext = cr._nearest(k[outside], w[outside], opaque_t[t][outside], size)
+    lamp_mat = np.array([m.emissive for m in scene.materials] + [False])
+    behind_lamp = lamp_mat[np.where(ext >= 0, scene.mat[np.maximum(ext, 0)], -1)]
+    bias = np.where((lens_w[k] > w) | ((glass_w[k] > w) & behind_lamp[k]), cr.INTERIOR_LENS_BIAS, bias)
+    w = np.where(scene.inside[opaque_t[t]], w * (1 - bias), w)
+    want_depth, want_tri = cr._nearest(k, w, opaque_t[t], size)
+    assert np.array_equal(got.depth, want_depth)
+    assert np.array_equal(got.tri, want_tri)
+
+
+def test_wwise_reader_fast_take_and_curve_parity():
+    """wwise_bank.Reader fast take/ref/curve paths match struct.unpack_from including error cases."""
+    import struct
+
+    from dsfforza.formats import wwise_bank as wb
+
+    blob = struct.pack("<BIHfIBIIIBHffIffI", 7, 0x12345678, 0xABCD, 1.5, 9, 2, 3, 4, 5, 6, 2, 0.1, 0.2, 1, 0.3, 0.4, 2)
+    r = wb.Reader(blob)
+    assert r.take("B") == 7
+    assert r.ref() == 0x12345678
+    assert r.refs == [1]
+    assert r.take("H") == 0xABCD
+    assert r.take("f") == 1.5
+    assert r.take("IBIIIBH") == (9, 2, 3, 4, 5, 6, 2)
+    pts = r.curve(2)
+    assert len(pts) == 2 and pts[0][2] == 1 and pts[1][2] == 2
+    assert r.p == len(blob)
+    # Out-of-bounds raises struct.error on both B and curve.
+    for fn in (lambda: r.take("B"), lambda: r.curve(1)):
+        try:
+            fn()
+        except struct.error:
+            pass
+        else:
+            raise AssertionError("expected struct.error past end")
+
+
+def test_glass_vectorized_slots_and_interior_regions_match_scalar():
+    """glass._slot_ids_arr and _count_interior_regions match scalar _which_slot and _interior_region,
+    including the 0.668..0.669 overlap between windscreen and side_front."""
+    from collections import Counter
+
+    import numpy as np
+
+    from dsfforza.convert import glass
+
+    rng = np.random.default_rng(55)
+    uvs = rng.uniform(0.0, 1.0, (200, 3, 2))
+    # Explicit boundary triangles: overlap between windscreen & side_front, interior blocks, stray.
+    extra = np.array(
+        [
+            [[0.6685, 0.05], [0.6685, 0.06], [0.6685, 0.07]],  # in both windscreen and side_front
+            [[0.05, 0.02], [0.06, 0.03], [0.07, 0.04]],  # surface block
+            [[0.02, 0.15], [0.03, 0.16], [0.04, 0.17]],  # crack block
+            [[0.08, 0.15], [0.09, 0.16], [0.10, 0.17]],  # shard_bright block
+            [[0.20, 0.05], [0.25, 0.06], [0.30, 0.07]],  # windscreen slot
+        ],
+        dtype=np.float64,
+    )
+    all_uvs = np.concatenate([uvs, extra], axis=0)
+    got_regions, got_stray = glass._count_interior_regions(all_uvs)
+    want_regions: Counter[str] = Counter()
+    want_stray = 0
+    for tri in all_uvs.tolist():
+        name = glass._interior_region([(u, v) for u, v in tri])
+        if name is None:
+            want_stray += 1
+        else:
+            want_regions[name] += 1
+    assert got_stray == want_stray
+    assert dict(got_regions) == dict(want_regions)
+
+
+def test_chnk_mapped_preserves_buffered_reader_position():
+    """chnk._mapped and MultiStream.mapped_part keep BufferedReader synchronized after mmap."""
+    import tempfile
+    from pathlib import Path
+
+    from dsfforza.build.port_batch import MultiStream
+    from dsfforza.formats import chnk
+
+    payload = bytes((i * 37) & 0xFF for i in range(65536))
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "sample.bin"
+        p.write_bytes(payload)
+        with p.open("rb") as f:
+            f.seek(20000)
+            assert f.read(16) == payload[20000:20016]
+            mm = chnk._mapped(f)
+            assert mm is not None
+            mm.close()
+            f.seek(20000)
+            assert f.read(17000) == payload[20000:37000]
+        ms = MultiStream(p)
+        try:
+            ms.seek(20000)
+            assert ms.read(16) == payload[20000:20016]
+            mp = ms.mapped_part(20000)
+            assert mp is not None
+            mp[0].close()
+            ms.seek(20000)
+            assert ms.read(17000) == payload[20000:37000]
+        finally:
+            ms.close()
+
+
+def _naive_tri_hit(sx, sy, sw, t_idx: int, px: float, py: float):
+    import numpy as np
+
+    ax, ay, bx, by, cx, cy = sx[t_idx, 0], sy[t_idx, 0], sx[t_idx, 1], sy[t_idx, 1], sx[t_idx, 2], sy[t_idx, 2]
+    a = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if abs(a) <= 1e-12:
+        return None
+    l0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / a
+    l1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / a
+    l2 = 1.0 - l0 - l1
+    if l0 < 0 or l1 < 0 or l2 < 0:
+        return None
+    return np.float32(l0 * sw[t_idx, 0] + l1 * sw[t_idx, 1] + l2 * sw[t_idx, 2]), (l0, l1, l2)
+
+
+def _naive_pixel_ref(cr, scene, sx, sy, sw, back, px_i: int, py_i: int):
+    import numpy as np
+
+    px, py = px_i + 0.5, py_i + 0.5
+    glass_w = np.float32(-np.inf)
+    lens_w = np.float32(-np.inf)
+    for ti in (3, 4):
+        h = _naive_tri_hit(sx, sy, sw, ti, px, py)
+        if h is not None:
+            if ti == 3:
+                glass_w = max(glass_w, h[0])
+            else:
+                lens_w = max(lens_w, h[0])
+    ext_d, ext_t = np.float32(-np.inf), -1
+    for ti in (0, 1):
+        h = _naive_tri_hit(sx, sy, sw, ti, px, py)
+        if h is None:
+            continue
+        w32, (l0, l1, l2) = h
+        m = scene.materials[scene.mat[ti]]
+        if m.alpha_test:
+            lam = np.array([l0, l1, l2]) * sw[ti]
+            lam /= max(float(lam.sum()), 1e-12)
+            uvp = (lam[:, None] * scene.uv[ti]).sum(axis=0)
+            if cr._sample(m.texture, uvp[None])[0, 3] < 0.5:
+                continue
+        if back[ti]:
+            w32 = np.float32(w32 * (1 - cr.BACK_FACE_BIAS))
+        if w32 > ext_d or (w32 == ext_d and (ext_t < 0 or ti < ext_t)):
+            ext_d, ext_t = w32, ti
+    all_d, all_t = ext_d, ext_t
+    h = _naive_tri_hit(sx, sy, sw, 2, px, py)
+    if h is not None:
+        w32 = np.float32(h[0] * (1 - cr.BACK_FACE_BIAS)) if back[2] else h[0]
+        behind_lamp = ext_t >= 0 and scene.materials[scene.mat[ext_t]].emissive
+        bias = cr.INTERIOR_BIAS[0] if glass_w > w32 else cr.INTERIOR_BIAS[1]
+        if lens_w > w32 or (glass_w > w32 and behind_lamp):
+            bias = cr.INTERIOR_LENS_BIAS
+        w64 = float(w32) * (1.0 - bias)
+        w32_b = np.float32(w64)
+        if w32_b > all_d:
+            all_d, all_t = w32_b, (2 if w64 == float(w32_b) else -1)
+        elif w32_b == all_d and w64 == float(w32_b):
+            all_t = 2 if all_t < 0 else min(all_t, 2)
+    return all_d, all_t
+
+
+def test_car_render_independent_naive_reference_alpha_lens_emissive():
+    """Independent per-pixel naive reference (not sharing _iter_fragments) verifying
+    alpha-tested occluders, emissive surfaces behind glass, lens bias, and 1x1 triangles."""
+    import numpy as np
+
+    from dsfforza.game import car_render as cr
+
+    width, height = 24, 16
+    alpha_tex = np.zeros((4, 4, 4), dtype=np.float32)
+    alpha_tex[:, :2, :] = [1.0, 0.0, 0.0, 1.0]
+    mats = [
+        cr.Material("paint", None, np.array([0.4, 0.4, 0.4], np.float32)),
+        cr.Material("textured", alpha_tex, np.array([1.0, 1.0, 1.0], np.float32), alpha_test=True),
+        cr.Material("lights", None, np.array([1.0, 0.8, 0.2], np.float32), emissive=True),
+        cr.Material("glass", None, np.array([0.1, 0.1, 0.1], np.float32)),
+        cr.Material("lens", None, np.array([0.8, 0.1, 0.1], np.float32)),
+    ]
+    pos = np.array(
+        [
+            [[-0.8, -0.6, 0.0], [0.8, -0.6, 0.0], [0.0, 0.7, 0.0]],  # 0: exterior emissive lamp
+            [[-0.8, -0.6, 0.1], [0.8, -0.6, 0.1], [0.0, 0.7, 0.1]],  # 1: exterior alpha-tested decal in front
+            [[-0.8, -0.6, 0.05], [0.8, -0.6, 0.05], [0.0, 0.7, 0.05]],  # 2: interior surface behind glass
+            [[-0.9, -0.7, 0.3], [0.9, -0.7, 0.3], [0.0, 0.8, 0.3]],  # 3: glass in front
+            [[-0.3, -0.3, 0.35], [0.3, -0.3, 0.35], [0.0, 0.3, 0.35]],  # 4: lens in front
+        ],
+        dtype=np.float32,
+    )
+    nrm = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), pos.shape).copy()
+    uv = np.array([[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]] * len(pos), dtype=np.float32)
+    ao = np.ones((len(pos), 3), np.float32)
+    mat = np.array([2, 1, 0, 3, 4], np.int32)
+    inside = np.array([False, False, True, False, False], bool)
+    scene = cr.Scene(pos, nrm, uv, ao, mat, mats, inside)
+    view = cr._View(scene, cr.Camera(0.0, 0.0, 2.0), width, height)
+    got = cr.rasterize(scene, view)
+
+    sx, sy, sz = view.project(scene.pos)
+    sw = 1.0 / sz
+    back = np.einsum("ni,ni->n", scene.nrm.mean(axis=1), scene.pos.mean(axis=1) - view.eye) > 0
+    all_depth = np.full(width * height, -np.inf, np.float32)
+    all_tri = np.full(width * height, -1, np.int64)
+    for py_i in range(height):
+        for px_i in range(width):
+            all_depth[py_i * width + px_i], all_tri[py_i * width + px_i] = _naive_pixel_ref(
+                cr, scene, sx, sy, sw, back, px_i, py_i
+            )
+    assert np.array_equal(got.depth, all_depth)
+    assert np.array_equal(got.tri, all_tri)
+
+
+def test_upvh_extract_uid_bounds_and_wwise_truncated_curve_cursor():
+    """_extract_child_uid_from_buf respects res_size bounds against neighboring resources,
+    and wwise_bank.Reader.curve advances cursor over complete points before raising on EOF."""
+    import struct
+
+    from dsfforza.formats import chnk, upvh
+    from dsfforza.formats import wwise_bank as wb
+
+    # Malformed chunk inside a coalesced buffer whose child offset points past res_size into neighbor bytes.
+    hdr = chnk.HEADER.pack(chnk.MAGIC, 64, 1, 3) + chnk.ENTRY.pack(b"SBBH", 48, 0, 0, 0, 0, 8)
+    neighbor = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22" * 4
+    buf = hdr + neighbor
+    assert upvh._extract_child_uid_from_buf(buf, 0, b"SBBH", res_size=len(hdr)) is None
+    assert upvh._extract_child_uid_from_buf(buf, 0, b"SBBH", res_size=len(buf)) == neighbor[:8]
+
+    # Truncated curve: 1 complete 12-byte point + 5 trailing bytes -> cursor advances by 12 before struct.error.
+    r = wb.Reader(struct.pack("<ffI", 1.0, 2.0, 3) + b"\x00" * 5)
+    try:
+        r.curve(2)
+    except struct.error:
+        assert r.p == 12
+    else:
+        raise AssertionError("expected struct.error on truncated curve")

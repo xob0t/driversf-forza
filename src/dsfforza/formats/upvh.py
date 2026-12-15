@@ -321,9 +321,96 @@ def shared_uids(stream, root_entries: list[Entry]) -> set[bytes]:
 _leaf = leaf_bytes
 
 
+_UID_HEADER = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "MACO": "MAHE"}
+_UID_HEADER_BYTES = {k: v.encode("latin-1") for k, v in _UID_HEADER.items()}
+
+
+def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size: int | None = None) -> bytes | None:
+    """Extract the first 8 bytes of child `want_tag` from an in-memory CHNK header slice,
+    bounded to the resource's declared extent `res_size`."""
+    from dsfforza.formats import chnk as chnk_mod
+
+    avail = len(buf) - rel
+    if res_size is not None and res_size < avail:
+        avail = res_size
+    if avail < chnk_mod.HEADER.size:
+        return None
+    magic, _total, count, _ver = chnk_mod.HEADER.unpack_from(buf, rel)
+    if magic != chnk_mod.MAGIC:
+        return None
+    table_end = chnk_mod.HEADER.size + count * chnk_mod.ENTRY.size
+    if avail < table_end:
+        return None
+    pos = rel + chnk_mod.HEADER.size
+    for _ in range(count):
+        tag_raw, offset, _ver, _nlen, _al, _res, size = chnk_mod.ENTRY.unpack_from(buf, pos)
+        pos += chnk_mod.ENTRY.size
+        if tag_raw == want_tag:
+            if offset + 8 <= avail and size >= 8:
+                return buf[rel + offset : rel + offset + 8]
+            return None
+    return None
+
+
+def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
+    """Fast streaming equivalent of `defined_by` for depth-0 shallow VEHC entries: reads
+    only MODL and the 8-byte UID headers of DRSP resources with coalesced I/O, without
+    retaining CHNK trees."""
+    top = read_chunk(stream, vehc.offset, depth=0).entries
+    nonr = find(top, "NONR")
+    nonr_ch = read_chunk(stream, nonr.offset, depth=0).entries
+    parts = set(modl_part_uids(_leaf(stream, find(nonr_ch, "MODL"))))
+
+    mdxn = find(top, "MDXN")
+    mdxn_ch = read_chunk(stream, mdxn.offset, depth=0).entries
+    drsp = find(mdxn_ch, "DRSP")
+    drsp_ch = read_chunk(stream, drsp.offset, depth=0).entries
+
+    targets = sorted(
+        (
+            (c.offset, min(c.size, 512), c.size, _UID_HEADER_BYTES[c.tag], _UID_HEADER[c.tag])
+            for c in drsp_ch
+            if c.tag in _UID_HEADER
+        ),
+        key=lambda item: item[0],
+    )
+    resources: set[bytes] = set()
+    i = 0
+    n_t = len(targets)
+    while i < n_t:
+        span_start = targets[i][0]
+        span_end = span_start + targets[i][1]
+        j = i + 1
+        while j < n_t:
+            nxt_off, nxt_len = targets[j][0], targets[j][1]
+            nxt_end = nxt_off + nxt_len
+            if nxt_off - span_end <= 4096 and nxt_end - span_start <= 131072:
+                span_end = max(span_end, nxt_end)
+                j += 1
+            else:
+                break
+        stream.seek(span_start)
+        buf = stream.read(span_end - span_start)
+        for k in range(i, j):
+            off, _rlen, res_size, want_b, want_s = targets[k]
+            uid = _extract_child_uid_from_buf(buf, off - span_start, want_b, res_size)
+            if uid is None:
+                sub = find(read_chunk(stream, off, depth=0).entries, want_s)
+                uid = _leaf(stream, sub)[:8]
+            resources.add(uid)
+        i = j
+    return resources, parts
+
+
 def defined_by(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     """(resource UIDs the VEHC's DRSP defines, its MODL part UIDs)."""
-    resources = {u for _, _, f, u in drsp_uids(stream, vehc) if f == "uid"}
+    if vehc.children is None:
+        return _defined_by_shallow(stream, vehc)
+    resources = set()
+    for c in child(child(vehc, "MDXN"), "DRSP").children:
+        want = _UID_HEADER.get(c.tag)
+        if want is not None:
+            resources.add(_leaf(stream, child(c, want))[:8])
     return resources, set(modl_part_uids(_leaf(stream, child(child(vehc, "NONR"), "MODL"))))
 
 
@@ -512,8 +599,15 @@ class LintContext:
     vehicle defines each UID, the engine sound banks, and the vanilla archive's host
     tables. One lint walks the whole archive for these; a batch walks it once."""
 
-    def __init__(self, stream, root_entries: list[Entry], vanilla: Path | None = None):
+    def __init__(
+        self,
+        stream,
+        root_entries: list[Entry],
+        vanilla: Path | None = None,
+        patches: dict[int, tuple[int, int]] | None = None,
+    ):
         self.stream, self.entries, self.vanilla_path = stream, root_entries, vanilla
+        self._patches = patches or {}
         self._owners = None
         self.sound: dict = {}  # engine_sound.lint's cache
         self._vanilla = None  # (stream, root entries, shared UIDs, owns_stream)
@@ -521,6 +615,7 @@ class LintContext:
         self._sslp: dict[int, int] | None = None
         self._sslp_by_vehc: dict[int, int] | None = None
         self._shared: set[bytes] | None = None
+        self._ephemeral: set[int] = set()  # id(Entry) parsed on demand in kinds_for
 
     @property
     def owners(self) -> dict:
@@ -542,9 +637,36 @@ class LintContext:
         if spool_id is None:
             assert vehc is not None
             spool_id = by_vehc[vehc]
-        return {
-            kind: self.entries[by_id[spool_id + kind * 1000]] for kind in (0, 1, 2) if spool_id + kind * 1000 in by_id
-        }
+        out: dict[int, Entry] = {}
+        try:
+            for kind in (0, 1, 2):
+                sid = spool_id + kind * 1000
+                if sid in by_id:
+                    e = self.entries[by_id[sid]]
+                    if e.children is None:
+                        e.children = read_chunk(self.stream, e.offset).entries
+                        try:
+                            patch = self._patches.get(id(e))
+                            if patch is not None:
+                                from dsfforza.build import clone_vehicle
+
+                                clone_vehicle.patch_ids(self.stream, e, patch[0], patch[1])
+                        except BaseException:
+                            e.children = None
+                            raise
+                        self._ephemeral.add(id(e))
+                    out[kind] = e
+        except BaseException:
+            self.release_kinds(out)
+            raise
+        return out
+
+    def release_kinds(self, kinds: dict[int, Entry]) -> None:
+        """Drop on-demand CHNK trees after linting one car so peak RAM stays flat."""
+        for e in kinds.values():
+            if id(e) in self._ephemeral:
+                e.children = None
+                self._ephemeral.discard(id(e))
 
     def _open_vanilla(self) -> tuple:
         if self._vanilla is None:
@@ -603,8 +725,24 @@ def lint_vehicle(
         if not ok or args.verbose:
             emit(("ok    " if ok else "FAIL  ") + message)
 
-    stream, root_entries = ctx.stream, ctx.entries
     kinds = ctx.kinds_for(spool_id, vehc)
+    try:
+        _lint_vehicle_body(ctx, kinds, spool_id, vehc, args, report, facts)
+    finally:
+        ctx.release_kinds(kinds)
+    return problems
+
+
+def _lint_vehicle_body(
+    ctx: LintContext,
+    kinds: dict[int, Entry],
+    spool_id: int | None,
+    vehc: int | None,
+    args,
+    report,
+    facts: dict | None,
+) -> None:
+    stream, root_entries = ctx.stream, ctx.entries
     full = kinds[0]
     h = parse(leaf_bytes(stream, child(child(full, "NONR"), "UPVH")))
     parts = {kind: modl_part_uids(leaf_bytes(stream, child(child(e, "NONR"), "MODL"))) for kind, e in kinds.items()}
@@ -730,7 +868,6 @@ def lint_vehicle(
         report(ok, message)
     for ok, message in sound_rows:
         report(ok, message)
-    return problems
 
 
 def cmd_lint(args: argparse.Namespace) -> None:
@@ -756,15 +893,22 @@ def cmd_lint_many(args: argparse.Namespace) -> None:
     import traceback
 
     failed = 0
-    if args.plan is not None:  # the merged archive in memory (port_batch.merged_view)
+    patches = None
+    if args.plan is not None:  # the merged archive in memory (shallow depth=0 VEHCs)
         from dsfforza.build import port_batch
 
-        stream, entries = port_batch.merged_view(*port_batch.read_plan(args.plan))
+        stream, entries, patches = port_batch.merged_view_shallow(*port_batch.read_plan(args.plan))
     else:
+        from dsfforza.formats.vehicles import open_shallow
+
         stream = args.archive.open("rb")
-        entries = read_chunk(stream, 0).entries
+        entries, ssic, _ = open_shallow(stream)
+        for i, e in enumerate(entries):
+            if e.tag == "SSIC":
+                entries[i] = ssic
+                break
     with contextlib.closing(stream):
-        ctx = LintContext(stream, entries, args.vanilla)
+        ctx = LintContext(stream, entries, args.vanilla, patches=patches)
         try:
             for car in args.car:
                 spool_id, _, source = car.partition(":")

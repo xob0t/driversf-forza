@@ -51,10 +51,11 @@ def test_lint_and_render_processes_follow_the_free_ram():
     from dsfforza.build import port_batch
 
     gb = 1 << 30
-    assert port_batch.lint_jobs(16, 30 * gb) == 9  # LINT_RAM, 3.0 GB each
+    assert port_batch.lint_jobs(16, 30 * gb) == 16  # 30 GB fits all 16 at LINT_RAM (400 MiB)
+    assert port_batch.lint_jobs(16, 4 * gb) == 10  # RAM-capped: 4 GB // 400 MiB
     assert port_batch.lint_jobs(4, 30 * gb) == 4
-    assert port_batch.lint_jobs(16, 1 * gb) == 1
-    assert port_batch.render_jobs(16, 30 * gb) == 16 and port_batch.render_jobs(16, 8 * gb) == 4
+    assert port_batch.lint_jobs(16, 1 * gb) == 2
+    assert port_batch.render_jobs(16, 30 * gb) == 16 and port_batch.render_jobs(16, 4 * gb) == 10
 
 
 def test_count_cars_merges_lists_and_names():

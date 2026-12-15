@@ -100,8 +100,8 @@ WORKER_TIMEOUT = 45 * 60
 # highest measured peak private bytes (the kernel's PeakPagefileUsage over the job's process tree),
 # rounded up to 100 MiB (research/batch.md, "Job pool", "RAM measured", 2026-11-14).
 WORKER_RAM = 800 << 20  # a conversion worker: 726 MiB single-car max, 725 MiB persistent (8 heaviest cars)
-RENDER_RAM = 1700 << 20  # a garage-picture render process: 1650 MiB over the 573-car archive
-LINT_RAM = 3100 << 20  # an upvh lint-many process: 3036 MiB merging the 721-car roster's plan in memory
+RENDER_RAM = 400 << 20  # a garage-picture render process: 304 MiB peak over the 10 largest chunks
+LINT_RAM = 400 << 20  # an upvh lint-many process: 216 MiB (64 cars) to 362 MiB (all 721) on shallow --plan
 DIFF_RAM = 2900 << 20  # a render_compare diff process, one car each: 2805 MiB over 80 cars (one drawing 20: 3381)
 COMPARE_RAM = 1200 << 20  # a render_compare run process: 1123 MiB on the roster build (4 large cars)
 RESCORE_RAM = 800 << 20  # a render_compare rescore process: 736 MiB
@@ -1415,9 +1415,15 @@ class MultiStream:
         if not start <= pos < end:
             return None
         try:
-            return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ), start
+            saved = handle.tell()
+            mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
+            # BufferedReader's internal buffer; flush the buffer and restore the exact position.
+            handle.seek(0, 2)
+            handle.seek(saved)
         except (OSError, ValueError):
             return None
+        return mm, start
 
     def close(self) -> None:
         for _, _, handle in self.parts:
@@ -1598,6 +1604,84 @@ MERGE_PLAN = "dngvehicles.plan.json"  # <build>/: what lint merges in memory whe
 SHARDS = "shards"  # <build>/shards/: the garage renders' archives then (removed after the GUI step)
 
 
+def _register_clones_bulk(stream, entries: list, ssic, records: list, all_clones: list, car_specs: list) -> None:
+    """Insert `all_clones` after the last VEHC and rebuild SSLP and VSCT in one O(N) pass."""
+    from dsfforza.build.clone_vehicle import KIND_OFFSETS, read_leaf
+    from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD, find
+
+    nonr = find(ssic.children, "NONR")
+    sslp_entry = find(nonr.children, "SSLP")
+    vsct_entry = find(nonr.children, "VSCT")
+    sslp_data = read_leaf(stream, sslp_entry)
+    vsct_data = read_leaf(stream, vsct_entry)
+
+    insert_at = max(i for i, e in enumerate(entries) if e.tag == "VEHC") + 1
+    total_added = len(all_clones)
+    entries[insert_at:insert_at] = all_clones
+
+    header = bytearray(sslp_data[:0x1C])
+    count = struct.unpack_from("<H", header, 2)[0]
+    struct.pack_into("<H", header, 2, count + total_added)
+    body = bytearray()
+    for sid, index, kind in records:
+        body += SSLP_RECORD.pack(sid, index + total_added if index >= insert_at else index, kind)
+    cur = insert_at
+    for _host, new_id, n_clones in car_specs:
+        for k in range(min(3, n_clones)):
+            body += SSLP_RECORD.pack(new_id + KIND_OFFSETS[k], cur + k, k)
+        cur += n_clones
+    sslp_entry.payload = bytes(header + body)
+
+    version, vsct_count = struct.unpack_from("<HH", vsct_data, 4)
+    by_source: dict[int, list[bytes]] = {}
+    for i in range(vsct_count):
+        rec = vsct_data[8 + i * VSCT_RECORD.size : 8 + (i + 1) * VSCT_RECORD.size]
+        by_source.setdefault(struct.unpack_from("<H", rec, 0)[0], []).append(rec)
+    added_vsct = bytearray()
+    for source_id, new_id, _n_clones in car_specs:
+        src_recs = by_source.get(source_id, [])
+        if len(src_recs) != 3:
+            raise ValueError(f"expected 3 VSCT records for {source_id}, found {len(src_recs)}")
+        new_hdr = struct.pack("<H", new_id)
+        for rec in src_recs:
+            added_vsct += new_hdr + rec[2:]
+    vsct_entry.payload = (
+        vsct_data[:4] + struct.pack("<HH", version, vsct_count + 3 * len(car_specs)) + vsct_data[8:] + bytes(added_vsct)
+    )
+
+
+def merged_view_shallow(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list, dict[int, tuple[int, int]]]:
+    """Like `merged_view`, but keeps every vanilla and ported VEHC entry shallow (`depth=0`,
+    `children=None`) and registers all cars into SSLP/VSCT in one O(N) pass. Returns
+    `(stream, entries, patches)` where `patches` maps `id(kind0_vehc)` -> `(chunk_id, spool_id)`
+    for cars whose chunk ID differs from their assigned spool ID."""
+    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.vehicles import open_shallow
+
+    stream = MultiStream(dsf)
+    try:
+        entries, ssic, records = open_shallow(stream)
+        for i, e in enumerate(entries):
+            if e.tag == "SSIC":
+                entries[i] = ssic
+                break
+        all_clones: list = []
+        car_specs: list[tuple[int, int, int]] = []
+        patches: dict[int, tuple[int, int]] = {}
+        for car in plan:
+            base = stream.add(Path(car["chunk"]))
+            clones = read_chunk(stream, base, depth=0).entries
+            if car["chunk_id"] != car["spool_id"]:
+                patches[id(clones[0])] = (car["chunk_id"], car["spool_id"])
+            all_clones.extend(clones)
+            car_specs.append((car["host"], car["spool_id"], len(clones)))
+        _register_clones_bulk(stream, entries, ssic, records, all_clones, car_specs)
+    except BaseException:
+        stream.close()
+        raise
+    return stream, entries, patches
+
+
 def merged_view(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list]:
     """(stream, root entries) of the merged archive as register_cars lays it out, in
     memory: the vanilla archive and each car of `plan` (register_cars' info["plan"]:
@@ -1634,6 +1718,22 @@ def read_plan(path: Path) -> tuple[Path, list[dict]]:
     """The vanilla archive and the cars of a merge plan file (write_plan)."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     return Path(data["vanilla"]), data["cars"]
+
+
+class DirectChunks:
+    """Maps each spool ID to `(vanilla_sp, car_chunk)` so garage renders read the car's
+    own VEHC entries straight from its `.chnk` file and shared materials/textures from the
+    vanilla archive without writing multi-GiB shard archives to disk."""
+
+    def __init__(self, dsf: Path, plan: list[dict]):
+        self.dsf = Path(dsf)
+        self.by_id = {c["spool_id"]: (self.dsf, Path(c["chunk"])) for c in plan}
+
+    def __call__(self, cars: list[dict]) -> dict[int, tuple[Path, Path]]:
+        return {c["spool_id"]: self.by_id[c["spool_id"]] for c in cars if c["spool_id"] in self.by_id}
+
+    def close(self) -> None:
+        pass
 
 
 class Shards:
@@ -2669,8 +2769,8 @@ def build_gui(
         print(text)
         emit(progress, "gui_log", text=str(text))
 
-    # Without the merged archive the renders read archives of some cars each (Shards).
-    shards = None if archive.is_file() else Shards(dsf, merged["plan"], out_dir / SHARDS, log=gui_log)
+    # Without the merged archive the renders read each car's chunk directly alongside vanilla SSIC.
+    shards = None if archive.is_file() else DirectChunks(dsf, merged["plan"])
     try:
         gui_assets.build(
             manifest,

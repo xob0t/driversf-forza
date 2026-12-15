@@ -308,9 +308,15 @@ def _mapped(stream):
     if not isinstance(stream, io.BufferedReader):
         return None
     try:
-        return mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        saved = stream.tell()
+        mm = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
+        # BufferedReader's internal buffer; flush the buffer and restore the exact position.
+        stream.seek(0, 2)
+        stream.seek(saved)
     except (OSError, ValueError):  # empty file, or no file descriptor
         return None
+    return mm
 
 
 _TAG_CACHE: dict[bytes, str] = {}

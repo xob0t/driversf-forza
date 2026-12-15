@@ -545,19 +545,54 @@ def write_wav(path: Path, channels: list[list[int]], rate: int) -> None:
 # --------------------------------------------------------------------------- HIRC v48
 
 
+_U16 = struct.Struct("<H")
+_U32 = struct.Struct("<I")
+_F32 = struct.Struct("<f")
+_CURVE_PT = struct.Struct("<ffI")
+_STRUCT_CACHE: dict[str, tuple[struct.Struct, int, bool]] = {}
+
+
 class Reader:
     def __init__(self, data: bytes, pos: int = 0):
         self.d, self.p = data, pos
         self.refs: list[int] = []  # body offsets of u32 object/media/bank references
 
     def ref(self) -> int:
-        self.refs.append(self.p)
-        return self.take("I")
+        p = self.p
+        self.refs.append(p)
+        v = _U32.unpack_from(self.d, p)[0]
+        self.p = p + 4
+        return v
 
     def take(self, fmt: str):
-        v = struct.unpack_from("<" + fmt, self.d, self.p)
-        self.p += struct.calcsize("<" + fmt)
-        return v if len(v) > 1 else v[0]
+        p = self.p
+        if fmt == "B":
+            if p >= len(self.d):
+                raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+            self.p = p + 1
+            return self.d[p]
+        if fmt == "I":
+            v = _U32.unpack_from(self.d, p)[0]
+            self.p = p + 4
+            return v
+        if fmt == "H":
+            v = _U16.unpack_from(self.d, p)[0]
+            self.p = p + 2
+            return v
+        if fmt == "f":
+            v = _F32.unpack_from(self.d, p)[0]
+            self.p = p + 4
+            return v
+        entry = _STRUCT_CACHE.get(fmt)
+        if entry is None:
+            st = struct.Struct("<" + fmt)
+            sample = st.unpack(bytes(st.size))
+            entry = (st, st.size, len(sample) > 1)
+            _STRUCT_CACHE[fmt] = entry
+        st, sz, multi = entry
+        v = st.unpack_from(self.d, p)
+        self.p = p + sz
+        return v if multi else v[0]
 
     def skip(self, n: int) -> None:
         if self.p + n > len(self.d):
@@ -565,7 +600,16 @@ class Reader:
         self.p += n
 
     def curve(self, n: int) -> list[tuple[float, float, int]]:
-        return [self.take("ffI") for _ in range(n)]
+        if not n:
+            return []
+        end = self.p + n * 12
+        if end > len(self.d):
+            complete = max(0, (len(self.d) - self.p) // 12)
+            self.p += complete * 12
+            raise struct.error(f"unpack_from requires a buffer of at least 12 bytes at offset {self.p}")
+        out = list(_CURVE_PT.iter_unpack(self.d[self.p : end]))
+        self.p = end
+        return out
 
 
 def _fx(r: Reader) -> int:
