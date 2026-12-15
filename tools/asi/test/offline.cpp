@@ -19,6 +19,7 @@ void dsf_core_init();
 #undef DSF_MODULE
 int mod_hands_selftest();
 int mod_garage_keys_selftest();
+int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
 int mod_traffic_selftest();
 long mod_render_dropped();
@@ -421,6 +422,7 @@ int main(int argc, char** argv)
     CHECK(*(BYTE*)0x006C6855 == 0xE8 && *(BYTE*)0x007118A5 == 0xE8);
     CHECK(*(BYTE*)0x007118AA == 0x90 && *(BYTE*)0x007118AC == 0x90 && *(BYTE*)0x007118AD == 0x74);
     CHECK(*(BYTE*)0x0070D72A == 0xE8 && *(int*)0x0070D72B != (int)(0x00ADA7F0 - 0x0070D72F));
+    CHECK(mod_hud_cards_selftest() == 0);
     // The text length check of FUN_007215E0: a lone slot code keeps its length,
     // other strings of bytes up to 0x20 are empty as vanilla.
     CHECK(*(BYTE*)0x007216BE == 0xE9 && *(BYTE*)0x0072487A == 0xE9);

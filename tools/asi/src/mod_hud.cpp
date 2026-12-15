@@ -480,9 +480,11 @@ struct Card {
     int discs;
 };
 static Card g_cards[kCards];
+static uint8_t* g_card_menu = nullptr; // owner of every saved disc and the dressed spare
 static void* g_spare = nullptr;        // spare's registry entry while it is dressed as the package emblem
 static uint8_t* g_spare_res = nullptr; // its resource object
 static uint8_t g_spare_uv[kUvBytes];   // its own UVs, put back by spare_release
+static uint8_t g_emblem_uv[kUvBytes];  // the SF UVs we wrote into this spare
 static int g_fill = 0, g_spare_fill = -1;
 
 static uint32_t vtable_of(const void* p) { return p ? *(const uint32_t*)p : 0; }
@@ -492,6 +494,15 @@ static uint8_t* resource_of(void* entry) { return entry ? *(uint8_t**)((uint8_t*
 static bool is_sprite_resource(const void* res)
 {
     return res && (vtable_of(res) == kVtResSprite || vtable_of(res) == kVtGameSprite);
+}
+
+// A remembered entry needs its resource pointer (+0x1C) and a sprite
+// through the end of the four UV pairs. Readability alone can't prove ownership.
+static bool readable_sprite(void* entry)
+{
+    if (!patch_readable(entry, 0x20)) return false;
+    uint8_t* res = resource_of(entry);
+    return patch_readable(res, 0x30 + kUvBytes) && is_sprite_resource(res);
 }
 
 // Texture slot of a sprite resource entry, or null.
@@ -515,29 +526,71 @@ static void log_resource(const char* what, void* entry)
             uv ? uv[4] : 0, uv ? uv[5] : 0, uv ? uv[6] : 0, uv ? uv[7] : 0);
 }
 
-// Gives the spare its own UVs back (its texture is the next user's business:
-// every user sets one). Cards still pointing at it are re-pointed by the next fill.
-static void spare_release(const char* why)
+static void forget_cards()
 {
-    if (!g_spare_res) return;
-    memcpy(g_spare_res + 0x30, g_spare_uv, kUvBytes);
-    if (g_emblem_logs < 24) {
-        g_emblem_logs++;
-        dsf_log("hud: emblem: %s takes %s back (UVs restored)", why, kSpareName);
-    }
+    memset(g_cards, 0, sizeof g_cards);
+    g_card_menu = nullptr;
     g_spare = nullptr;
     g_spare_res = nullptr;
     g_spare_fill = -1;
 }
 
-// Dresses the spare as the package emblem (once per fill), or returns null (logged).
-static void* spare_entry(void* reg, void* sf_entry)
+static void* find_spare(void* reg)
 {
     void** vt = *(void***)reg;
+    return ((FindResFn)vt[0x14 / 4])(reg, nullptr, kSpareName, 1, -1);
+}
+
+// Only the live screen supplies pointers here. A new world can reuse even the
+// same menu, registry entry and resource addresses, but its picture has its
+// own UVs. The texture UID changes even within one visit (research/asi.md, #605).
+static bool owns_spare(uint8_t* menu)
+{
+    if (!menu || menu != g_card_menu) return false;
+    void* reg = *(void**)(menu + 0x280);
+    if (!reg) return false;
+    void* entry = find_spare(reg);
+    if (entry != g_spare || !readable_sprite(entry) || resource_of(entry) != g_spare_res) return false;
+    return memcmp(g_spare_res + 0x30, g_emblem_uv, kUvBytes) == 0;
+}
+
+// Both the car and challenge browser can be the first visitor after a quit.
+// Never give the previous world's spare its UVs back, even if still mapped.
+static uint8_t* card_menu(uint8_t* screen, const char* user)
+{
+    uint8_t* controller = *(uint8_t**)(screen + 4);
+    uint8_t* menu = controller ? *(uint8_t**)(controller + 8) : nullptr;
+    if (g_spare && !owns_spare(menu)) {
+        if (g_emblem_debug)
+            dsf_log("hud: emblem: %s menu %p drops cards of %p without restoring", user, menu, g_card_menu);
+        forget_cards();
+    }
+    return menu;
+}
+
+static void restore_all_cards(const char* why);
+
+// Give the spare back only after checking its owner. No saved disc may
+// outlive the binding we use to recognise that owner.
+static void spare_release(const char* why)
+{
+    if (!g_spare_res) return;
+    restore_all_cards(why);
+    memcpy(g_spare_res + 0x30, g_spare_uv, kUvBytes);
+    if (g_emblem_debug || g_emblem_logs < 24) {
+        g_emblem_logs++;
+        dsf_log("hud: emblem: %s takes %s back (UVs restored)", why, kSpareName);
+    }
+    forget_cards();
+}
+
+// Dresses the spare as the package emblem (once per fill), or returns null (logged).
+static void* spare_entry(uint8_t* menu, void* sf_entry)
+{
+    if (g_spare && g_spare_fill == g_fill) return g_spare;
     g_step = 40;
-    void* entry = ((FindResFn)vt[0x14 / 4])(reg, nullptr, kSpareName, 1, -1);
+    void* entry = find_spare(*(void**)(menu + 0x280));
     g_step = 41;
-    if (entry && entry == g_spare && g_spare_fill == g_fill) return entry;
     uint8_t* res = resource_of(entry);
     uint8_t* sf = resource_of(sf_entry);
     uint8_t* slot = texture_slot(entry);
@@ -557,16 +610,15 @@ static void* spare_entry(void* reg, void* sf_entry)
         return nullptr;
     }
     if (log) log_resource("spare before", entry);
-    if (g_spare_res != res) {
-        spare_release("another spare");
-        memcpy(g_spare_uv, res + 0x30, kUvBytes);
-    }
-    memcpy(res + 0x30, sf + 0x30, kUvBytes);
+    if (!g_spare) memcpy(g_spare_uv, res + 0x30, kUvBytes);
+    memcpy(g_emblem_uv, sf + 0x30, kUvBytes);
+    memcpy(res + 0x30, g_emblem_uv, kUvBytes);
     g_step = 43;
     // As the car list's picture update does (0x00711370): release the old reference, set, bind.
     ((SetTextureFn)kSetTexture)(slot, nullptr, kLogoLo, kLogoHi);
     g_step = 44;
     if (log) log_resource("spare after", entry);
+    g_card_menu = menu;
     g_spare = entry;
     g_spare_res = res;
     g_spare_fill = g_fill;
@@ -578,6 +630,8 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
 {
     g_step = 1;
     if (index < 0 || index >= kCards || !screen) return;
+    uint8_t* menu = card_menu(screen, "car list");
+    if (!menu || !*(void**)(menu + 0x280)) return;
     if (index == 0) g_fill++;
     // The spare is card 20's picture: a group of 20 cars shown on 20 cards needs
     // it for that. the garage module shows a group of 20 or more 19 cards
@@ -591,9 +645,6 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
         dsf_log("hud: emblem: fill %d card %d model %d -> %s", g_fill, index + 1, id, want ? "emblem" : "SF");
     Card& card = g_cards[index];
     if (!want && !card.discs && g_emblem_logs >= 8) return;   // nothing swapped on this card yet
-    uint8_t* menu = *(uint8_t**)(screen + 4) ? *(uint8_t**)(*(uint8_t**)(screen + 4) + 8) : nullptr;
-    void* reg = menu ? *(void**)(menu + 0x280) : nullptr;
-    if (!menu || !reg) return;
     char name[32];
     _snprintf_s(name, sizeof name, _TRUNCATE, "Spr3D.unlocked%d", index + 1);
     // The menu's pages (FUN_00AB83C0 walks them): count at +0x1B0, array at +0x1B4.
@@ -619,23 +670,25 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
         }
         return;
     }
-    // Keep what is known about objects still there; new objects start from their current resource.
+    // Only a disc still wearing our spare needs a remembered original.
     Disc next[kPagesMax];
     for (int k = 0; k < n; k++) {
         next[k].obj = found[k];
-        next[k].orig = nullptr;
-        for (int j = 0; j < card.discs; j++)
-            if (card.disc[j].obj == found[k]) next[k].orig = card.disc[j].orig;
         void* current = *(void**)(found[k] + 0x104);
-        if (!next[k].orig && current && current != g_spare) next[k].orig = current;
+        next[k].orig = current;
+        if (g_spare && current == g_spare) {
+            next[k].orig = nullptr;
+            for (int j = 0; j < card.discs; j++)
+                if (card.disc[j].obj == found[k] && readable_sprite(card.disc[j].orig))
+                    next[k].orig = card.disc[j].orig;
+        }
     }
-    memcpy(card.disc, next, sizeof(Disc) * n);
-    card.discs = n;
     g_step = 4;
-    void* spare = want ? spare_entry(reg, card.disc[0].orig) : nullptr;
+    void* spare = want ? spare_entry(menu, next[0].orig) : nullptr;
+    card.discs = 0;
     g_step = 5;
     for (int k = 0; k < n; k++) {
-        uint8_t* obj = card.disc[k].obj;
+        uint8_t* obj = next[k].obj;
         void* current = *(void**)(obj + 0x104);
         if (g_emblem_logs < 8) {
             g_emblem_logs++;
@@ -643,15 +696,17 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
                     name, obj, k + 1, n);
             log_resource("card resource", current);
         }
-        void* target = want ? spare : card.disc[k].orig;
-        if (!target || target == current) continue;
+        if (!next[k].orig) continue;
+        if (spare) card.disc[card.discs++] = next[k];
+        void* target = spare ? spare : next[k].orig;
+        if (target == current) continue;
         // Keep the object's own flag byte (+0x34, written by SetResource from its last argument).
         g_step = 6;
         ((SetResourceFn)kSetResource)(obj, nullptr, 0, target, *(uint8_t*)(obj + 0x34));
         g_step = 7;
         if (g_emblem_logs < 40) {
             g_emblem_logs++;
-            dsf_log("hud: emblem: card %d (%p) model %d -> %s", index + 1, obj, id, want ? "emblem" : "vanilla");
+            dsf_log("hud: emblem: card %d (%p) model %d -> %s", index + 1, obj, id, spare ? "emblem" : "vanilla");
         }
     }
 }
@@ -699,7 +754,9 @@ static void restore_all_cards(const char* why)
         for (int k = 0; k < c.discs; k++) {
             uint8_t* obj = c.disc[k].obj;
             void* orig = c.disc[k].orig;
-            if (!obj || !orig || vtable_of(obj) != kVtSprite3D || *(void**)(obj + 0x104) == orig) continue;
+            if (!patch_readable(obj, 0x108) || vtable_of(obj) != kVtSprite3D || *(void**)(obj + 0x104) != g_spare)
+                continue;
+            if (!readable_sprite(orig)) continue;
             ((SetResourceFn)kSetResource)(obj, nullptr, 0, orig, *(uint8_t*)(obj + 0x34));
             restored++;
         }
@@ -713,40 +770,62 @@ static void restore_all_cards(const char* why)
 // Called (ecx = resource) instead of FUN_00ADA7F0 where a screen is about to set a
 // Header_Sprite_NN picture: the spare gets its own UVs back first; in the
 // challenge browser the card discs go back to vanilla too.
-static void slot_check(uint8_t* res, bool challenges)
+static void slot_check(uint8_t* res, uint8_t* screen, bool challenges)
 {
-    if (!g_card_emblem) return;
+    if (!g_card_emblem || !g_spare || (!challenges && res != g_spare_res)) return;
     __try {
-        if (challenges) restore_all_cards("challenge browser");
-        if (challenges || (res && res == g_spare_res)) spare_release(challenges ? "challenge browser" : "a picture slot user");
+        const char* user = challenges ? "challenge browser" : "a picture slot user";
+        card_menu(screen, user);
+        spare_release(user);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_card_emblem = false;
         dsf_log("hud: emblem: fault while restoring for a picture slot user; card emblems off for this session");
     }
 }
 
-static void __fastcall slot_check_cars(uint8_t* res) { slot_check(res, false); }
-static void __fastcall slot_check_challenges(uint8_t* res) { slot_check(res, true); }
+static uint8_t* __fastcall slot_cars(uint8_t* res, uint8_t* screen)
+{
+    slot_check(res, screen, false);
+    return ((SpriteTextureFn)kSpriteTexture)(res, nullptr);
+}
 
-static __declspec(naked) void slot_stub_cars()
+static uint8_t* __fastcall slot_challenges(uint8_t* res, uint8_t* screen)
+{
+    slot_check(res, screen, true);
+    return ((SpriteTextureFn)kSpriteTexture)(res, nullptr);
+}
+
+// ecx already holds the resource. Pass the live screen in edx: both fills
+// keep it in esi, the two picture updates use ebx and ebp respectively.
+static __declspec(naked) void challenge_fill()
 {
     __asm {
-        pushad
-        call slot_check_cars        // ecx unchanged: the resource
-        popad
-        mov eax, kSpriteTexture
-        jmp eax
+        mov edx, esi
+        jmp slot_challenges
     }
 }
 
-static __declspec(naked) void slot_stub_challenges()
+static __declspec(naked) void challenge_update()
 {
     __asm {
-        pushad
-        call slot_check_challenges  // ecx unchanged: the resource
-        popad
-        mov eax, kSpriteTexture
-        jmp eax
+        mov edx, ebx
+        jmp slot_challenges
+    }
+}
+
+static __declspec(naked) void car_fill()
+{
+    __asm {
+        mov edx, esi
+        jmp slot_cars
+    }
+}
+
+static __declspec(naked) void car_update()
+{
+    __asm {
+        mov edx, ebp
+        jmp slot_cars
     }
 }
 
@@ -759,11 +838,12 @@ static void card_emblem_init()
     g_emblem_debug = cfg_bool("hud", "emblem_debug", false);
     // Every picture-slot site first: without them the spare's UVs could leak into another screen.
     const int nslots = (int)(sizeof kSlotSites / sizeof kSlotSites[0]);
+    void* targets[nslots] = {(void*)challenge_fill, (void*)challenge_update, (void*)car_fill, (void*)car_update};
     Hook hooks[nslots + 1] = {};
     for (int i = 0; i < nslots; i++) {  // the first two are the challenge browser's
         uint32_t va = kSlotSites[i];
         hooks[i].va = va;
-        hooks[i].target = va < 0x00711000 ? (void*)slot_stub_challenges : (void*)slot_stub_cars;
+        hooks[i].target = targets[i];
         hooks[i].len = 5;
         hooks[i].call = true;
         call_bytes(hooks[i].old, va, kSpriteTexture);
@@ -816,3 +896,103 @@ void mod_hud_init()
             kInfoCtorCall, sites, (int)(sizeof kSites / sizeof kSites[0]));
     card_emblem_init();
 }
+
+#ifdef DSF_OFFLINE_TEST
+// A one-entry registry. Its +0x14 method returns Header_Sprite_20.
+static void* __fastcall test_find_spare(void* reg, void*, const char*, int, int)
+{
+    return ((void**)reg)[1];
+}
+
+// Exercise the actual patched calls with only the screen register valid.
+// FUN_00ADA7F0 returns null for this synthetic sprite (no image at +0x2C).
+static __declspec(naked) void __cdecl test_picture_call(void* target, void* res, void* fill, void* challenge, void* car)
+{
+    __asm {
+        mov eax, esp
+        pushad
+        mov ecx, [eax + 8]
+        mov esi, [eax + 12]
+        mov ebx, [eax + 16]
+        mov ebp, [eax + 20]
+        call dword ptr [eax + 4]
+        popad
+        ret
+    }
+}
+
+int mod_hud_cards_selftest()
+{
+    void* vt[6] = {};
+    vt[0x14 / 4] = (void*)test_find_spare;
+    uint8_t res[0x30 + kUvBytes] = {}, entry[0x20] = {}, menu[0x284] = {}, other[0x284] = {};
+    *(uint32_t*)res = kVtGameSprite;
+    *(void**)(entry + 0x1C) = res;
+    void* reg[] = {vt, entry};
+    *(void**)(menu + 0x280) = reg;
+    *(void**)(other + 0x280) = reg;
+    void* controller[] = {nullptr, nullptr, menu};
+    void* screen[] = {nullptr, controller};
+    uint8_t* gone = (uint8_t*)VirtualAlloc(nullptr, 0x108, MEM_RESERVE, PAGE_NOACCESS);
+    if (!gone) return 1;
+    int fails = 0;
+    int fill = g_fill, logs = g_emblem_logs;
+    auto dress = [&]() {
+        controller[2] = menu;
+        g_card_menu = menu;
+        g_spare = entry;
+        g_spare_res = res;
+        g_spare_fill = g_fill;
+        memset(g_spare_uv, 1, kUvBytes);
+        memset(g_emblem_uv, 2, kUvBytes);
+        memcpy(res + 0x30, g_emblem_uv, kUvBytes);
+        // A short list won't refill card 19. Its page has gone.
+        g_cards[18] = {{{gone, gone}}, 1};
+    };
+    auto cleared = [&]() {
+        return g_card_emblem && !g_card_menu && !g_spare && !g_spare_res && g_spare_fill == -1 &&
+               !g_cards[18].discs;
+    };
+    for (int first = 0; first < 3; first++) {
+        for (int reuse = 0; reuse < 2; reuse++) {
+            dress();
+            if (reuse) {
+                // Every address reused. Only the last UV byte distinguishes the new picture.
+                res[sizeof res - 1] = 3;
+            } else {
+                controller[2] = other;
+            }
+            uint8_t before[kUvBytes];
+            memcpy(before, res + 0x30, kUvBytes);
+            if (first == 0) slot_check(res, (uint8_t*)screen, true);   // challenge first
+            if (first == 1) slot_check(res, (uint8_t*)screen, false);  // picture before itemState
+            if (first == 2) card_emblem((uint8_t*)screen, 0, 0, 1);   // short vanilla list
+            fails += !cleared() || memcmp(before, res + 0x30, kUvBytes) != 0;
+        }
+    }
+    // Old spare decommitted as well as the disc. A fault would disable the hook.
+    dress();
+    g_spare_res = gone;
+    controller[2] = other;
+    slot_check(res, (uint8_t*)screen, true);
+    fails += !cleared();
+    // Same world. Car pictures 1..19 leave the binding alone. Challenges
+    // take it back on any picture, the car list only on the spare itself.
+    for (uint32_t va : kSlotSites) {
+        dress();
+        slot_check(other, (uint8_t*)screen, false);
+        fails += g_spare != entry;
+        void* target = (void*)(va + 5 + *(int32_t*)(va + 1));
+        test_picture_call(target, va == 0x0070D72A || va == 0x0070D3BF ? other : res,
+                          va == 0x0070D72A || va == 0x00711537 ? screen : nullptr,
+                          va == 0x0070D3BF ? screen : nullptr, va == 0x00711354 ? screen : nullptr);
+        fails += !cleared() || memcmp(res + 0x30, g_spare_uv, kUvBytes) != 0;
+    }
+    forget_cards();
+    g_fill = fill;
+    g_emblem_logs = logs;
+    VirtualFree(gone, 0, MEM_RELEASE);
+    printf("hud cards selftest: %d failures\n", fails);
+    return fails;
+}
+#endif
