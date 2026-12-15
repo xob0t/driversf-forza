@@ -100,7 +100,7 @@ WORKER_TIMEOUT = 45 * 60
 # highest measured peak private bytes (the kernel's PeakPagefileUsage over the job's process tree),
 # rounded up to 100 MiB (research/batch.md, "Job pool", "RAM measured", 2026-11-14).
 WORKER_RAM = 800 << 20  # a conversion worker: 726 MiB single-car max, 725 MiB persistent (8 heaviest cars)
-RENDER_RAM = 1700 << 20  # a garage-picture render process: 1650 MiB over the 573-car archive
+RENDER_RAM = 400 << 20  # a garage-picture render process: 304 MiB peak over the 10 largest chunks
 LINT_RAM = 3100 << 20  # an upvh lint-many process: 3036 MiB merging the 721-car roster's plan in memory
 DIFF_RAM = 2900 << 20  # a render_compare diff process, one car each: 2805 MiB over 80 cars (one drawing 20: 3381)
 COMPARE_RAM = 1200 << 20  # a render_compare run process: 1123 MiB on the roster build (4 large cars)
@@ -1636,6 +1636,22 @@ def read_plan(path: Path) -> tuple[Path, list[dict]]:
     return Path(data["vanilla"]), data["cars"]
 
 
+class DirectChunks:
+    """Maps each spool ID to `(vanilla_sp, car_chunk)` so garage renders read the car's
+    own VEHC entries straight from its `.chnk` file and shared materials/textures from the
+    vanilla archive without writing multi-GiB shard archives to disk."""
+
+    def __init__(self, dsf: Path, plan: list[dict]):
+        self.dsf = Path(dsf)
+        self.by_id = {c["spool_id"]: (self.dsf, Path(c["chunk"])) for c in plan}
+
+    def __call__(self, cars: list[dict]) -> dict[int, tuple[Path, Path]]:
+        return {c["spool_id"]: self.by_id[c["spool_id"]] for c in cars if c["spool_id"] in self.by_id}
+
+    def close(self) -> None:
+        pass
+
+
 class Shards:
     """Archives of the vanilla one plus some of the cars, each within one CHNK
     (chnk.SIZE_LIMIT), for the garage renders when the merged archive isn't written:
@@ -2669,8 +2685,8 @@ def build_gui(
         print(text)
         emit(progress, "gui_log", text=str(text))
 
-    # Without the merged archive the renders read archives of some cars each (Shards).
-    shards = None if archive.is_file() else Shards(dsf, merged["plan"], out_dir / SHARDS, log=gui_log)
+    # Without the merged archive the renders read each car's chunk directly alongside vanilla SSIC.
+    shards = None if archive.is_file() else DirectChunks(dsf, merged["plan"])
     try:
         gui_assets.build(
             manifest,

@@ -523,7 +523,7 @@ def _rest_hubs(stream, full, hubs: list) -> list:
 
 
 def load_scene(
-    archive: Path,
+    archive: Path | tuple[Path, Path],
     spool_id: int,
     entries=None,
     interior: bool = True,
@@ -534,6 +534,10 @@ def load_scene(
     """The clean exterior (kind 2) with its wheel part on every UPVH hub, and the
     interior (kind 1) without its glass and gauge needles.
 
+    `archive`: a merged `.sp` archive Path, or `(vanilla_sp, car_chunk)` to read the
+    car's VEHC entries straight from its `.chnk` file and shared materials/textures
+    from `vanilla_sp` without writing a merged shard archive.
+
     entry "full": the full entry (kind 0) instead, part 0 and the wheel parts at LOD
     mask `mask` (default FULL_MASK; the per-panel damage parts repeat part 0);
     "interior": the interior entry alone, with its glass and needles (the cockpit view).
@@ -541,6 +545,12 @@ def load_scene(
     triangle's lamp (Scene.lamp, from vertex semantic 9 byte 2 and the full entry's
     light table), for render_compare."""
 
+    if isinstance(archive, tuple):
+        vanilla_sp, chunk_path = Path(archive[0]), Path(archive[1])
+        with vanilla_sp.open("rb") as v_stream, chunk_path.open("rb") as c_stream:
+            return _load_scene_direct(
+                vanilla_sp, v_stream, chunk_path, c_stream, interior=interior, entry=entry, mask=mask, physical=physical
+            )
     archive = Path(archive)
     with archive.open("rb") as stream:
         return _load_scene(archive, stream, spool_id, entries, interior, entry, mask, physical)
@@ -643,12 +653,46 @@ def light_table(stream, full) -> dict[int, LampInfo]:
     return out
 
 
+def _load_scene_direct(
+    vanilla_sp: Path,
+    v_stream,
+    chunk_path: Path,
+    c_stream,
+    *,
+    interior: bool,
+    entry="exterior",
+    mask=None,
+    physical: bool = False,
+) -> Scene:
+    """Load a car directly from `(vanilla_sp, chunk_path)` without writing a merged shard."""
+    from dsfforza.formats.chnk import read_chunk
+
+    root_entries, _ = _shallow_archive(vanilla_sp, v_stream)
+    shared_mats, shared_tex, decoded = _shared(vanilla_sp, v_stream, root_entries)
+    chunk_entries = read_chunk(c_stream, 0).entries
+    kinds = {k: chunk_entries[k] for k in range(min(3, len(chunk_entries)))}
+    index = {k: k for k in kinds}
+    return _build_scene(
+        chunk_path,
+        c_stream,
+        chunk_entries,
+        kinds,
+        index,
+        v_stream,
+        shared_mats,
+        shared_tex,
+        decoded,
+        interior=interior,
+        entry=entry,
+        mask=mask,
+        physical=physical,
+    )
+
+
 def _load_scene(
     archive: Path, stream, spool_id: int, entries, interior: bool, entry="exterior", mask=None, physical=False
 ) -> Scene:
-    from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
-    from dsfforza.formats import vehicle_mesh as vm
     from dsfforza.formats.chnk import Entry, parse_entry
 
     if entries is None:
@@ -668,11 +712,50 @@ def _load_scene(
         kinds = uv.entries_for(stream, entries, spool_id, None)
         index = {k: entries.index(v) for k, v in kinds.items()}
     shared_mats, shared_tex, decoded = _shared(archive, stream, entries)
-    textures, infos = {}, {}
-    for k in kinds:
-        for e in child(child(kinds[k], "MDXN"), "DRSP").children:
+    return _build_scene(
+        archive,
+        stream,
+        entries,
+        kinds,
+        index,
+        stream,
+        shared_mats,
+        shared_tex,
+        decoded,
+        interior=interior,
+        entry=entry,
+        mask=mask,
+        physical=physical,
+    )
+
+
+def _build_scene(
+    mesh_archive: Path,
+    stream,
+    entries,
+    kinds: dict,
+    index: dict[int, int],
+    shared_stream,
+    shared_mats: dict,
+    shared_tex: dict,
+    decoded: dict,
+    *,
+    interior: bool,
+    entry="exterior",
+    mask=None,
+    physical: bool = False,
+) -> Scene:
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats import upvh as uv
+    from dsfforza.formats import vehicle_mesh as vm
+
+    texc_entries: dict[bytes, object] = {}
+    textures: dict[bytes, np.ndarray] = {}
+    infos: dict[bytes, dict] = {}
+    for vehc in kinds.values():
+        for e in child(child(vehc, "MDXN"), "DRSP").children:
             if e.tag == "TEXC":
-                textures[payload(stream, child(e, "UIDC"))[:8]] = _decode_texture(stream, e)
+                texc_entries[payload(stream, child(e, "UIDC"))[:8]] = e
             elif e.tag == "MACO":
                 info = dm.material_info(stream, e)
                 if physical:
@@ -684,11 +767,13 @@ def _load_scene(
         if not info or not info["textures"]:
             return None, False
         t = next(iter(info["textures"]))
-        if t in textures:
+        if t in texc_entries:
+            if t not in textures:
+                textures[t] = _decode_texture(stream, texc_entries[t])
             return textures[t], False
         if t in shared_tex:
             if t not in decoded:
-                decoded[t] = _decode_texture(stream, shared_tex[t])
+                decoded[t] = _decode_texture(shared_stream, shared_tex[t])
             return decoded[t], True
         return None, False
 
@@ -792,7 +877,7 @@ def _load_scene(
     else:
         order = (2, 1) if interior and 1 in index else (2,)
     for kind in order:
-        _, mesh = vm.load(archive, index[kind], entries)
+        _, mesh = vm.load(mesh_archive, index[kind], entries)
         cache, seen = {}, set()
         for p, part in enumerate(mesh.parts):
             lods = [lod for lod in part.lods if lod.mask == (mask or FULL_MASK)] if kind == 0 else part.lods
@@ -894,21 +979,40 @@ INTERIOR_BIAS = (2e-3, 3e-2)  # behind glass, elsewhere: about 1.3 cm and 20 cm
 INTERIOR_LENS_BIAS = 0.5  # behind lamp glass (kind "lens"): the interior loses to any exterior surface
 
 
-def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
-    """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
-    (pixel index y * width + x, 1 / z there, triangle index). Triangles are cut
-    into tiles of 1 to TILE pixels a side, and all tiles of one size are tested
-    at once."""
+_MAX_TRI = np.iinfo(np.int64).max
+
+
+def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int):
+    """Fast 1D fragment generator for triangles whose pixel bbox is 1x1."""
+    for start in range(0, len(items), chunk):
+        t = items[start : start + chunk]
+        xc = x0[t] + 0.5
+        yc = y0[t] + 0.5
+        ax, ay, bx, by, cx, cy = sx[t, 0], sy[t, 0], sx[t, 1], sy[t, 1], sx[t, 2], sy[t, 2]
+        a = area[t]
+        l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
+        l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
+        l2 = 1 - l0 - l1
+        f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
+        if not len(f):
+            continue
+        tri = t[f]
+        w = l0[f] * sw[tri, 0] + l1[f] * sw[tri, 1] + l2[f] * sw[tri, 2]
+        yield y0[tri] * width + x0[tri], w.astype(np.float32), tri
+
+
+def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, largest_first: bool = False):
+    """Yield `(k, w, t)` fragment chunks for every pixel centre `(x + 0.5, y + 0.5)` inside
+    a screen triangle `(T, 3)`. Triangles are cut into power-of-two tiles up to `TILE` pixels;
+    1x1 tiles take a direct 1D path without 3D broadcasting."""
     x0 = np.clip(np.ceil(sx.min(axis=1) - 0.5), 0, width).astype(np.int64)
     x1 = np.clip(np.floor(sx.max(axis=1) - 0.5) + 1, 0, width).astype(np.int64)
     y0 = np.clip(np.ceil(sy.min(axis=1) - 0.5), 0, height).astype(np.int64)
     y1 = np.clip(np.floor(sy.max(axis=1) - 0.5) + 1, 0, height).astype(np.int64)
     area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
     drawn = np.flatnonzero((x0 < x1) & (y0 < y1) & (np.abs(area) > 1e-12))
-    ks, ws, ts = [], [], []
     if not len(drawn):
-        empty = np.zeros(0, np.int64)
-        return empty, np.zeros(0, np.float32), empty
+        return
     sides = [1 << b for b in range(TILE.bit_length())]
     bw, bh = (x1 - x0)[drawn], (y1 - y0)[drawn]
     tw, th = np.ones_like(bw), np.ones_like(bh)
@@ -916,10 +1020,14 @@ def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
         tw[bw > side // 2] = side
         th[bh > side // 2] = side
     nx, ny = -(-bw // tw), -(-bh // th)
-    for side_w in sides:
-        for side_h in sides:
+    order = list(reversed(sides)) if largest_first else sides
+    for side_w in order:
+        for side_h in order:
             sel = np.flatnonzero((tw == side_w) & (th == side_h))
             if not len(sel):
+                continue
+            if side_w == 1 and side_h == 1:
+                yield from _iter_fragments_1x1(sx, sy, sw, x0, y0, area, drawn[sel], width, chunk)
                 continue
             count = nx[sel] * ny[sel]
             item = np.repeat(drawn[sel], count)
@@ -941,21 +1049,108 @@ def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
                 l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
                 l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
                 l2 = 1 - l0 - l1
-                inside = (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
-                f = np.flatnonzero(inside)
+                f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
                 if not len(f):
                     continue
-                r, rest = np.divmod(f, side_w * len(t))
-                c, n = np.divmod(rest, len(t))
+                f32 = f.astype(np.int32)
+                nt = np.int32(len(t))
+                r, rest = np.divmod(f32, np.int32(side_w) * nt)
+                c, n = np.divmod(rest, nt)
                 tri = t[n]
                 w = l0.ravel()[f] * sw[tri, 0] + l1.ravel()[f] * sw[tri, 1] + l2.ravel()[f] * sw[tri, 2]
-                ks.append(y[r, n] * width + x[c, n])
-                ws.append(w.astype(np.float32))
-                ts.append(tri)
+                yield y[r, n] * width + x[c, n], w.astype(np.float32), tri
+
+
+def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
+    """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
+    (pixel index y * width + x, 1 / z there, triangle index)."""
+    ks, ws, ts = [], [], []
+    for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk):
+        ks.append(k)
+        ws.append(w)
+        ts.append(t)
     if not ks:
         empty = np.zeros(0, np.int64)
         return empty, np.zeros(0, np.float32), empty
     return np.concatenate(ks), np.concatenate(ws), np.concatenate(ts)
+
+
+def _commit_z_f32(depth: np.ndarray, tri: np.ndarray, fk: np.ndarray, fw: np.ndarray, ft: np.ndarray) -> None:
+    """Stream float32 fragments into (depth, tri), breaking ties by smallest triangle index."""
+    old = depth[fk]
+    np.maximum.at(depth, fk, fw)
+    win = fw == depth[fk]
+    if not win.any():
+        return
+    wk, wf, wt, wold = fk[win], fw[win], ft[win], old[win]
+    improved = wf > wold
+    if improved.any():
+        tri[wk[improved]] = _MAX_TRI
+    np.minimum.at(tri, wk, wt)
+
+
+def _commit_z_f64(
+    depth: np.ndarray, tri: np.ndarray, fk: np.ndarray, fw64: np.ndarray, fw32: np.ndarray, ft: np.ndarray
+) -> None:
+    """Stream float64-biased fragments into float32 depth + int64 tri with exact _nearest parity."""
+    old = depth[fk]
+    np.maximum.at(depth, fk, fw32)
+    improved = fw32 > old
+    if improved.any():
+        tri[fk[improved]] = _MAX_TRI
+    win = fw64 == depth[fk]
+    if win.any():
+        np.minimum.at(tri, fk[win], ft[win])
+
+
+def _raster_opaque(
+    scene: Scene,
+    view: _View,
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sw: np.ndarray,
+    tri_ids: np.ndarray,
+    back: np.ndarray,
+    depth: np.ndarray,
+    tri: np.ndarray,
+    *,
+    has_alpha_test: bool,
+    bias_ctx=None,
+) -> None:
+    """Stream opaque triangles `tri_ids` into `(depth, tri)` largest-tiles-first with early z-reject."""
+    if not len(tri_ids):
+        return
+    for fk, fw, local_t in _iter_fragments(
+        sx[tri_ids], sy[tri_ids], sw[tri_ids], view.width, view.height, largest_first=True
+    ):
+        ft = tri_ids[local_t]
+        fw = np.where(back[ft], fw * (1 - BACK_FACE_BIAS), fw)
+        if bias_ctx is None:
+            keep = fw >= depth[fk]
+            if not keep.any():
+                continue
+            fk, fw, ft = fk[keep], fw[keep], ft[keep]
+            if has_alpha_test:
+                fk, fw, ft = _alpha_cut(scene, view, sx, sy, sw, fk, fw, ft)
+                if not len(fk):
+                    continue
+            _commit_z_f32(depth, tri, fk, fw, ft)
+        else:
+            glass_w, lens_w, behind_lamp = bias_ctx
+            bias = np.where(glass_w[fk] > fw, INTERIOR_BIAS[0], INTERIOR_BIAS[1])
+            bias = np.where((lens_w[fk] > fw) | ((glass_w[fk] > fw) & behind_lamp[fk]), INTERIOR_LENS_BIAS, bias)
+            fw64 = fw * (1 - bias)
+            fw32 = fw64.astype(np.float32)
+            keep = fw32 >= depth[fk]
+            if not keep.any():
+                continue
+            fk, fw64, fw32, ft = fk[keep], fw64[keep], fw32[keep], ft[keep]
+            if has_alpha_test:
+                fk, fw64, ft = _alpha_cut(scene, view, sx, sy, sw, fk, fw64, ft)
+                if not len(fk):
+                    continue
+                fw32 = fw64.astype(np.float32)
+            _commit_z_f64(depth, tri, fk, fw64, fw32, ft)
 
 
 def _nearest(k, w, t, size: int):
@@ -1220,42 +1415,45 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     glass = scene.transparent
     opaque_t = np.flatnonzero(ok & ~glass)
     glass_t = np.flatnonzero(ok & glass)
-    k, w, t = _fragments(sx[opaque_t], sy[opaque_t], sw[opaque_t], width, height)
     gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height)
     gt = glass_t[gt]
-    if len(k):
-        k, w, t = _alpha_cut(scene, view, sx, sy, sw, k, w, opaque_t[t])
-        t = np.searchsorted(opaque_t, t)
     # Surfaces are drawn from both sides, but a back face loses a tie: a panel's
     # underside (paint, on the engine-bay picture: damage.md) lies on the panel itself
     # and the game culls it.
     centre = scene.pos.mean(axis=1)
     back = np.einsum("ni,ni->n", scene.nrm.mean(axis=1), centre - view.eye) > 0
-    w = np.where(back[opaque_t[t]], w * (1 - BACK_FACE_BIAS), w)
-    # The interior entry holds the cockpit's own copy of the body shell, close to the
-    # exterior and in places outside it (a dark bonnet patch on the S2000, RX-7, Cuda):
-    # interior surfaces lose to the exterior unless clearly nearer, by a little behind
-    # glass (the cabin), by a lot elsewhere (an open car's seats are). The cabin is never
-    # seen through a lamp lens (render_compare's Forza reference draws them see-through):
-    # behind one it loses to any exterior surface. With the window bias there, the cockpit's
-    # copy of the front and rear panels won over the lamp bowls and reflectors recessed 1 to
-    # 10 cm behind it, and their pixels came out empty (#313).
-    if scene.inside is not None and scene.inside.any() and not scene.inside.all():
+    has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
+    depth = np.full(size, -np.inf, np.float32)
+    tri = np.full(size, _MAX_TRI, np.int64)
+    has_inside = scene.inside is not None and bool(scene.inside.any()) and not bool(scene.inside.all())
+    if has_inside:
+        ext_t = opaque_t[~scene.inside[opaque_t]]
+        int_t = opaque_t[scene.inside[opaque_t]]
+        _raster_opaque(scene, view, sx, sy, sw, ext_t, back, depth, tri, has_alpha_test=has_alpha_test)
         kinds = np.array([m.kind for m in scene.materials])[scene.mat[gt]]
         glass_w = np.full(size, -np.inf, np.float32)
         np.maximum.at(glass_w, gk[kinds == "glass"], gw[kinds == "glass"])
         lens_w = np.full(size, -np.inf, np.float32)
         np.maximum.at(lens_w, gk[kinds == "lens"], gw[kinds == "lens"])
-        bias = np.where(glass_w[k] > w, INTERIOR_BIAS[0], INTERIOR_BIAS[1])
-        # Nor through glass over a lamp (plain glass kept over the lamps, #379): where the
-        # nearest exterior surface is a lamp's, the interior loses as behind a lens.
-        outside = ~scene.inside[opaque_t[t]]
-        _, ext = _nearest(k[outside], w[outside], opaque_t[t][outside], size)
+        ext = np.where(tri < _MAX_TRI, tri, -1)
         lamp_mat = np.array([m.emissive for m in scene.materials] + [False])
         behind_lamp = lamp_mat[np.where(ext >= 0, scene.mat[np.maximum(ext, 0)], -1)]
-        bias = np.where((lens_w[k] > w) | ((glass_w[k] > w) & behind_lamp[k]), INTERIOR_LENS_BIAS, bias)
-        w = np.where(scene.inside[opaque_t[t]], w * (1 - bias), w)
-    depth, tri = _nearest(k, w, opaque_t[t], size)
+        _raster_opaque(
+            scene,
+            view,
+            sx,
+            sy,
+            sw,
+            int_t,
+            back,
+            depth,
+            tri,
+            has_alpha_test=has_alpha_test,
+            bias_ctx=(glass_w, lens_w, behind_lamp),
+        )
+    else:
+        _raster_opaque(scene, view, sx, sy, sw, opaque_t, back, depth, tri, has_alpha_test=has_alpha_test)
+    tri[tri == _MAX_TRI] = -1
     out = []
     # See-through surfaces: the nearest layer in front of the opaque surface, then
     # the ones behind it.
@@ -1559,10 +1757,9 @@ def shade(
         alpha[hit] = 1
     # Floor shadow under everything else.
     if shadow:
-        pix = np.arange(size)
-        shadow_a = _shadow(view, pix)
-        empty = alpha == 0
-        alpha[empty] = shadow_a[empty]
+        empty = np.flatnonzero(alpha == 0)
+        if len(empty):
+            alpha[empty] = _shadow(view, empty)
     # See-through layers, far first.
     for on, gtri in reversed(frame.layers):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, on, gtri)
@@ -1591,9 +1788,15 @@ def shade(
 
 def to_rgba(colour: np.ndarray, alpha: np.ndarray, width: int, height: int, lighting: Lighting = DAY) -> np.ndarray:
     """(height, width, 4) uint8 straight-alpha RGBA of shade()'s linear colour."""
-    rgb = _linear_to_srgb(display(colour, lighting))
     out = np.zeros((width * height, 4), np.uint8)
-    out[:, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+    if lighting.exposure is None:
+        nz = np.flatnonzero((colour != 0).any(axis=1))
+        if len(nz):
+            rgb = _linear_to_srgb(display(colour[nz], lighting))
+            out[nz, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+    else:
+        rgb = _linear_to_srgb(display(colour, lighting))
+        out[:, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
     out[:, 3] = np.clip(alpha * 255 + 0.5, 0, 255).astype(np.uint8)
     return out.reshape(height, width, 4)
 
