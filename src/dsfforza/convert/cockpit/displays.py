@@ -30,7 +30,7 @@ from dsfforza.convert.cockpit.geometry import (
     _sub,
     section_points,
 )
-from dsfforza.convert.cockpit.hierarchy import ARMS_GRIPS, camera_eye
+from dsfforza.convert.cockpit.hierarchy import ARMS_GRIPS
 from dsfforza.convert.cockpit.visibility import _raster, _screen_parts
 from dsfforza.formats import carbin
 
@@ -395,13 +395,8 @@ def place_pod(
     passes=POD_PASSES,
     **kw,
 ):
-    """pod_display over POD_PASSES: the first that finds room. Seen from the head
-    camera as high as camera_eye's rim rule may raise it (up to 12 cm over the Forza
-    eye: GT-R GT1), where the converted car will look from: from the Forza eye, a
-    display placed low on the dash went under the cowl or the HUD in game (runs
-    vm1-20261029-144633, vm1-20261029-151818)."""
-    if "steering_wheel" in static:
-        eye = camera_eye(eye, section_points(static["steering_wheel"]))
+    """pod_display over POD_PASSES: the first that finds room, seen from the Forza head
+    camera eye."""
     d, housing, report = None, None, {}
     for cowl, hud in passes:
         d, housing, report = pod_display(

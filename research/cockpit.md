@@ -45,9 +45,12 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   drives a readout (removed 2026-11-19). Steering-wheel-only displays move live
   onto a virtual pod on the dash or open-cockpit cowl, clear of DSF's HUD (#147).
   Open: #172 (stray hundreds digit), #195 (1-pixel specks).
-- **Head camera:** VO3D `p430..432` from Forza's `CameraOverrides` (else fleet
-  median), raised to see the wheel rim 7.9° down without hiding >5% of the
-  needles' sweep (`camera_eye`, `GAUGE_SIGHT_LOSS`).
+- **Head camera:** VO3D `p430..435` from Forza's `CarPartPositions[PartId=9]`
+  anchor + `CameraOverrides` (falling back to `CameraSettings.ini`'s
+  `(0, 0.21, -0.51)` when all seven cockpit override fields are zero), with
+  DSF's look-at target set level (`p433 = 0`, `p434 = eye.y`, `p435 = -10`) to
+  match Forza's `0°` cockpit pitch, and `CockpitWheelPosition/RotationOffset`
+  applied to the cockpit `steering_wheel` (#503).
 - **Steering wheel & hands:** Skinned to the host's steering record at Forza's
   size in both views. Hinge and all host steering markers sit on the Forza hub
   shifted along the column only, so the wheel turns about its hub and every
@@ -123,8 +126,23 @@ frame rotated 180° about y (`p432 ≈ 0.5 - marker.z`). In model space:
 eye = (marker47.x - p430, p431, -p432)
 ```
 
+The cockpit camera's look-at target (`Driver.exe` `0x005b6324..0x005b63a0` and
+`0x005b7971..0x005b7a12`) reads `p433..p435` (`vehicle_spec + 0x3334..0x333c`):
+
+```text
+target = (eye.x + p433, p434, eye.z + p435)
+```
+
+`p434` is an **absolute** Y coordinate, not an offset from `p431` (149/150
+vanilla cars set `p435 = -10.0`, 1 sets `-2.0`; median vanilla `p434 - p431` is
+`-0.09 m` = `-0.52°` pitch). Leaving the host's `p433..435` untouched pitched
+or yawed ports whenever the Forza car's eye height differed from the host's.
+Cockpit FOV (`0x005b7a57..0x005b7abf`, `0x005b8967..0x005b89eb`) interpolates
+`p436` (`70.0°` horizontal on all 150 vanilla cars = `42.99°` vertical at 16:9,
+`draw-distance.md`) to `p540` (`100.0°` on 149/150 cars) with speed.
+
 Vanilla eyes sit 0.25–0.37 m above and ~0.5 m behind the steering marker; only
-one vanilla car sets `p430`. `cockpit.head_camera()` computes this from an
+one vanilla car sets `p430`. `cockpit.head_camera()` computes the eye from an
 archive. The mirrors table (two `vec4`) holds side mirror positions (records 37
 and 42).
 
@@ -146,10 +164,58 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
 | Lamps | `lights_LOD0.xds` |
 | `mirrorLeft/Middle/Right` | Render targets in Forza (drawn flat in DSF) |
 
-**Eye point.** `gamedb.slt` `CameraOverrides` (FH1 167 rows, FM4 503) gives
-`CamCockpitOffsetX/Y/Z` relative to the wheel centre with +z forward; in Forza
-space (front `-z`): `eye = wheel_centre + (x, y, -z)`. One-third of rows are all
-zero ("no override"), falling back to the non-zero median `(0, 0.21, -0.46)`.
+**Eye point and cockpit wheel overrides (confirmed-static, #503).**
+- **Anchor (`CarPartPositions[PartId=9]`):** `CCamDriver::vt[27]` (`FM4
+  0x8267ce90`, `FH1 0x8284cdf8`) calls `CCar+0x24::vt[7](out, this, 9, zero)`
+  (`FM4 0x823acda8`, `FH1 0x824a3dd8`), reading `CarPartPositions[PartId=9]`
+  loaded by `FM4 0x823c3be0` (`SELECT * FROM CarPartPositions WHERE Ordinal=%d`).
+  `PartId=9` is present for **718/718** cached cars (556 FM4 + 162 FH1) and
+  equals `0.5 * (RightHandOuterPosition + LeftHandOuterPosition)` from the
+  carbin header's `CDriverControls` (`FM4 0x8286df00..0x8286e200` at
+  `0x1C8`/`0x1D8`, FH1 at `0x1CC`/`0x1DC`) to `< 1 mm` on 712/718 cars. It sits
+  a median **+5.77 cm higher** and **1.58 cm further forward** than `wheel.centre`
+  (and on FH1 `NIS_370Z_10` sits 5.4 cm left of the wheel centre, which its
+  `CamCockpitOffsetX = +0.05` cancels out to put the eye dead centre over the
+  wheel). `CCamCockpit::Update` (`FM4 0x82687e74..0x82687e7c`) adds the offset
+  in Forza `+z` forward space; in carbin space (`-z` forward):
+  `eye = (PartPosX + ox, PartPosY + oy, -PartPosZ - oz)`.
+- **Default offset & fallback condition:** Both `FM4 Media/Camera/CameraSettings.ini`
+  and `FH1 media/camera.zip::CameraSettings.ini` set
+  `Driver\DefaultOffsetFromSteeringWheel{X,Y,Z} = (0.0, 0.21, -0.51)`
+  (registered under `"Camera\FileData\Driver"` at `FM4 0x8267cbc8..0x8267ce8c`,
+  overriding the static initializer `(0, 0.25, -0.75)`). `CCamDriver::vt[28]`
+  (`FM4 0x8267cf18`, `FH1 0x8284ce80`) checks all **seven** cockpit
+  `CameraOverrides` columns (`CamCockpitOffset{X,Y,Z}` at `+0x34..+0x3c`,
+  `CockpitWheelPositionOffset{X,Y,Z}` at `+0x4c..+0x54`, and
+  `CockpitWheelRotationOffset` at `+0x58`): only when all seven are `0.0` (or
+  the row is absent; 207/703 real cockpits) does it substitute
+  `(0.0, 0.21, -0.51)` and zero wheel offsets. Otherwise it uses the row's
+  literal `CamCockpitOffset` and wheel offsets.
+- **Pitch & FOV:** `CCamCockpit::vt[29]` (`FM4 0x82680710`, `FH1 0x82851518`)
+  computes the forward look direction strictly horizontally (`0.0°` pitch).
+  `Driver\FOV = 62` feeds `CPresentationCamera::SetFOV` (`FM4 0x828c9df8`) ->
+  `BuildProjectionMatrix` (`FM4 0x822a39f0`: `P11 = cot(fov/2)`, `P00 = P11 / aspect`).
+- **Cockpit steering wheel overrides (`CockpitWheelPosition/RotationOffset`):**
+  `CCar` (`FM4 0x823449d8..0x82344a1c`, `FH1 0x824c3058`) passes
+  `CockpitWheelPositionOffset` and `CockpitWheelRotationOffset` (non-zero on
+  133/703 real cockpits; `MCL_F1_93` is the sole car with rotation `+0.1 rad`)
+  to `ICarPresentation::SetSteeringWheelAngle` (`FM4 0x823143f8`). The cockpit
+  wheel matrix (`this+0x1230`) rotates by `XMMatrixRotationX(rot_rad)`
+  (`FM4 0x82363db0`, Row 1 `(0, cos, +sin, 0)`, Row 2 `(0, -sin, cos, 0)` — in
+  carbin `-z` forward space, right-handed `-rot_rad` about `+x`, tilting the
+  wheel top forward for `+rot_rad`) and translates by `(+dx, +dy, -dz)`. The
+  camera itself is not moved. Prediction check: applying these wheel offsets
+  with the `PartId=9` eye raises gauge sight from `0.423 -> 0.827` (`AUD_RS6_03`),
+  `0.750 -> 1.000` (`AUD_S4_04`), `0.500 -> 1.000` (`LAM_DiabloGTR_99`), and
+  `0.692 -> 1.000` (`HON_NSXR_05`), and fixes the negative rim drop on
+  `NIS_3_GTR_08` (`PosY = -0.05`).
+- **Why `RIM_DROP_DEG = 7.9°` was removed:** Using the wrong `wheel.centre`
+  anchor placed the raw Forza eye 5.77 cm too low (703-car rim drop median
+  `+3.69°`, min `-11.01°`, 667/703 below `7.9°`). With `PartId=9`,
+  `(0, 0.21, -0.51)`, and the cockpit wheel overrides, the 703-car rim drop
+  jumps to **median `+9.78°`** (quartiles `8.42°..10.71°`, min `+3.75°`,
+  **0/703 negative**), already above vanilla DSF's median `7.9°` (`7.0°..9.0°`),
+  requiring no artificial camera raise.
 `CarAttribs.xml` holds `DriverHandsOffset` and gauge tick tables, no camera.
 
 ## What the converter does
@@ -180,19 +246,20 @@ side mirror centres, eye, digital displays, and shell LOD.
    with `-GlassLadder`, superseding the old `INTERIOR_GLASS_RECT` flat-block
    workaround for windscreen streaks).
 4. **Visibility culling (`visible_triangles`):** 256² cube-map ID buffer from the
-   final raised camera (`CockpitFit.camera`) + `CULL_OFFSETS` (12 cm sideways,
-   8 cm up, 6 cm down, 8 cm fore/aft) + Forza eye, glass transparent, near-plane
-   triangle clipping, sub-pixel triangles kept within 3% depth slack, everything
-   within 25 cm + 1-ring neighbours kept. Across 40 cars, hole pixels dropped
-   from median 1,497 (worst 5,748) to <=23 edge noise; kept triangles grow ~50%
-   (e.g. IS F 30,907 -> 44,778, MDXN `0x18B800`, covered by `0x2C0000`).
+   head camera (`cf.eye`) + `CULL_OFFSETS` (12 cm sideways, 8 cm up, 6 cm down,
+   8 cm fore/aft), glass transparent, near-plane triangle clipping, sub-pixel
+   triangles kept within 3% depth slack, everything within 25 cm + 1-ring
+   neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
+   (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
+   30,907 -> 44,778, MDXN `0x18B800`, covered by `0x2C0000`).
 5. **Decimation fallback:** If MDXN > limit (`0x12D000` or `--mdxn-limit`,
    `port_batch` `0x2C0000`), vertex-clusters cockpit (`DECIMATE_LADDER` 4–30 mm),
    then coarsens shell unless it closes the view.
 6. **Patches UPVH & VO3D:** Steering hinge and all role-0x2F markers (hub +
    along-column hand shift), `p538`/`p559` = 0, `p95`/`p87` rim for
    `dsfcars.asi`, gauge records/entries + cluster hinge, mirrors table, seat
-   markers (`seat_anchor`, passenger mirrored), and VO3D `p430..432`.
+   markers (`seat_anchor`, passenger mirrored), and VO3D `p430..435` (position
+   relative to the steering marker `pivot[0]`, plus level look-at target).
 
 ### Shared-trim garbage, stub cockpits, shell lids and outside badges
 
@@ -542,15 +609,13 @@ at `p605`, while 26 of 459 clockwise tachs exceed max pose at `p42` (19 fallback
 
 ## Gauges under the cowl
 
-Raising `camera_eye` to place the rim 7.9° down hid >5% of the needle sweep
-under the cluster cowl on 70 of 573 cars (e.g. CL65 and RS6 2003 39%, S4 2004
-and Dino 246 33%).
-
-- **Camera cowl limit:** `camera_eye(..., sight=)` steps up in 5 mm increments
-  and stops before hiding > `GAUGE_SIGHT_LOSS` (5%) of `GaugeSight` samples
-  (needle tip and 60% radius at 13 angles over speed/tach sweeps against opaque
-  LOD-0 cockpit). 70 cars rise less (median −1.9 cm; CL65 5.5 -> 2.0 cm); none
-  loses >5%. Confirmed-runtime on RS6 and CL65.
+- **Historical note (`camera_eye` raise removed, #503):** When the camera used
+  the wrong `wheel.centre` anchor, raising `camera_eye` to place the rim 7.9°
+  down hid >5% of the needle sweep under the cluster cowl on 70 of 573 cars
+  (`GaugeSight` cowl cap). With Forza's true `CarPartPositions[PartId=9]`
+  anchor, `(0, 0.21, -0.51)` default, and `CockpitWheelPosition/RotationOffset`
+  applied, no artificial camera raise is used and `camera_eye` / `GaugeSight`
+  were removed.
 - **Mismatched needle pose welding:** When one pose (min/mid/max) has different
   triangle counts (Cooper S 2003, Evo IX MR, Insignia VXR), the matched pair
   gives pivot/normal and `_turn_onto` fits the unmatched step's rotation.
@@ -754,7 +819,7 @@ the wheel (nearest vertex: 14.5 cm from hinge on E-Type).
   (`dsf_dash_panel`, `dsf_dial_display`/`dsf_dial_bezel`) on the dash or
   open-cockpit cowl (`cowl=True`, allowing `hood*`/`a_pillar` support with >=50%
   backing within 1.375 m), scaled `WHEEL_DISPLAY_SCALES` 1.5..0.6.
-- Placement searches from the raised head camera (`camera_eye`) and avoids
+- Placement searches from the Forza head camera (`cf.eye`) and avoids
   DSF's HUD corners (`POD_PASSES`: dash clear of HUD -> cowl clear of HUD ->
   `under_hud` fallback): lower corners below `HUD_DOWN_DEG` (13.5°), left of
   `HUD_LEFT_DEG` (7° progress bar) and right of `HUD_RIGHT_DEG` (23° speed box)
@@ -1147,15 +1212,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `geometry.DEFAULT_EYE_OFFSET` | `(0, 0.21, -0.46)` (median non-zero `CamCockpitOffset`) | fitted | eye of 197 cars; `(0,0,0)` puts eye on hub; Forza default undecoded | #503 |
-| `eye_point`: wheel centre + `(x, y, -z)` | | unknown | anchor undecoded | #503 |
-| `hierarchy.RIM_DROP_DEG` & `camera_eye` raise; `GAUGE_SIGHT_LOSS`, `CAMERA_RISE_STEP`, `GAUGE_SIGHT_CLEARANCE`, 0.6 inner sample | 7.9° (vanilla median), 5%, 5 mm, 6 mm | fitted | raises 535/570 cars (median 3.5 cm); needs both games' cockpit FOV/pitch | #503 |
-| `CameraOverrides.CockpitWheelPosition/RotationOffset` | unread | unknown | non-zero on 218 rows | #503 |
 | `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | fitted (TODO) | fuel tick units (0..20 vs 0..300) and vacuum+boost 0 psi rest pose undecoded across ticked cars; remaining #504 items derived | #504 |
 | `HUD_DOWN_DEG` 13.5, `HUD_LEFT_DEG` 7, `HUD_RIGHT_DEG` 23 | | runtime, approximate | read off 1280×720 shots with unlogged FOV | #505, #287 |
 | `POD_SIZES`, `WHEEL_DISPLAY_SCALES`, `WHEEL_DISPLAY_SMALL_SCALES`, `POD_BEZEL`, `POD_DEPTH`, `POD_RANGE`, `/ 0.8` in `far`, `POD_SIDE_DEG`, `POD_MAX_DEG`, `POD_BELOW_EYE`, `POD_COWL_SUPPORT`, `POD_WHEEL_CLEAR`, `POD_HAND_CLEAR` | | fitted / design | stand-in bounds; hand keep-out needs DSF arms mesh | #505, #287 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
-| `place_pod` from `camera_eye` without gauge-sight limit | | unknown | goes with #503 | #505 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
 | Shift lights (`dash_scene`): top 35% of tach, FLASH 150 ms | | fitted (TODO) | `SHIFT_LIGHTS` behaviour props undecoded | #506 |
 | `digital_dash.DISPLAY_MEAN_LUMINANCE` 48, `DISPLAY_PEAK_LUMINANCE` 160 | | fitted (vanilla brightest bg) | removing brings back #161 glare; points to missing sRGB decode in shaders | #506 |
@@ -1187,7 +1247,13 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, dash scene (`RT_W`,
   UIContract hashes, pose pivots), `speed_units` from labels, needle swatch
-  `(252, 45, 8)`, unscaled Forza wheel size.
+  `(252, 45, 8)`, unscaled Forza wheel size, `DEFAULT_EYE_OFFSET`
+  `(0, 0.21, -0.51)` (`CameraSettings.ini`), all-7-zero override fallback
+  (`CCamDriver::vt[28]`), `CarPartPositions[PartId=9]` anchor
+  (`CCamDriver::vt[27]`) / `CDriverControls` hand midpoint,
+  `CockpitWheelPosition/RotationOffset` (`SetSteeringWheelAngle` `0x823143f8` /
+  `XMMatrixRotationX` `0x82363db0`), level `p433..435` look-at (`Driver.exe`
+  `0x005b6324` / Forza `CCamCockpit::vt[29]`).
 - **Choices among Forza evidence:** `fit_wheel_points` (`rim_scatter`,
   `COLUMN_DEPTH`), main wheel without `ALPHA_TESTED` decals (#86), `is_stub`
   (`STUB_EXTENT`, `STUB_TRIANGLES`), shell windscreen/lid ray tests (`LID_RAYS`:
@@ -1221,4 +1287,4 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 7. **Label cut-out colour:** Chosen by eye (#507).
 8. **Open issues:** #172 (transient hundreds digit), #195 (S2000 1-px specks),
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
-   #503–#509 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
+   #504–#509 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).

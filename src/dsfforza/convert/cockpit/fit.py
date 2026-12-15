@@ -19,8 +19,9 @@ from dsfforza.convert.cockpit.geometry import (
     CockpitFit,
     _mean,
     calibrate_gauge,
+    cockpit_overrides,
     cockpit_parts,
-    eye_offset,
+    eye_anchor,
     eye_point,
     fit_wheel,
     forza_dial_limits,
@@ -28,24 +29,39 @@ from dsfforza.convert.cockpit.geometry import (
     header_gauge,
     promote_lod,
     section_points,
+    transform_cockpit_wheel,
     with_display_faces,
 )
 from dsfforza.formats import carbin
 
 
-def _cockpit_header_gauges(folder: Path | None, name: str, version: int) -> dict[str, carbin.HeaderGauge]:
-    """Read the 15-entry Gauges table from <folder>/<name>_cockpit.carbin's header."""
+def _cockpit_header_data(
+    folder: Path | None, name: str, version: int
+) -> tuple[dict[str, carbin.HeaderGauge], tuple[float, float, float] | None]:
+    """Read the 15-entry Gauges table and CDriverControls hand midpoint from
+    <folder>/<name>_cockpit.carbin's header."""
     if folder is None:
-        return {}
+        return {}, None
     from dsfforza.convert import forza2dsf
 
     path = forza2dsf.find_file(folder, f"{name}_cockpit.carbin")
     if path is None:
-        return {}
-    # Read just the header prefix (all 15 gauge entries end by 0x490).
+        return {}, None
+    # Read just the header prefix (all 15 gauge entries end by 0x490; hands at 0x1C8..0x1EC).
     with path.open("rb") as fh:
         head = fh.read(0x500)
-    return carbin.read_header_gauges(head, version)
+    return carbin.read_header_gauges(head, version), carbin.read_header_hand_midpoint(head, version)
+
+
+def _resolve_gamedbs(gamedbs: list[Path], folder: Path | None) -> list[Path]:
+    valid_dbs = [Path(db) for db in gamedbs if db and Path(db).exists()]
+    if not valid_dbs and folder is not None:
+        from dsfforza.convert import paint as paint_mod
+
+        found_db = paint_mod.find_gamedb(Path(folder))
+        if found_db is not None:
+            valid_dbs = [found_db]
+    return valid_dbs
 
 
 def is_stub(sections: list[carbin.Section]) -> bool:
@@ -152,22 +168,24 @@ def fit(
         wheel_source = "cockpit" if lod0 else "main carbin"
     # Forza's wheel keeps its size in every view: dsfcars.asi [hands] moves the driver's
     # hands onto its rim (grip_params), the cockpit arms and the chase views' driver alike.
-    wheel = fit_wheel(static["steering_wheel"])
+    raw_wheel = fit_wheel(static["steering_wheel"])
     version = next((s.version for s in static.values()), 3)
-    hdr_gauges = _cockpit_header_gauges(folder, name, version) if lod0 else {}
+    hdr_gauges, hdr_hand_mid = _cockpit_header_data(folder, name, version) if lod0 else ({}, None)
+    valid_dbs = _resolve_gamedbs(gamedbs, folder)
+    ov = cockpit_overrides(name, valid_dbs)
+    wheel = raw_wheel
+    if wheel_source == "cockpit":
+        moved = transform_cockpit_wheel(static["steering_wheel"], raw_wheel.centre, ov.wheel_pos, ov.wheel_rot)
+        if moved is not static["steering_wheel"]:
+            static["steering_wheel"] = moved
+            wheel = fit_wheel(moved)
+    anchor, anchor_source = eye_anchor(name, valid_dbs, hdr_hand_mid, raw_wheel)
+    eye = eye_point(anchor, ov.eye_offset)
     gauges = {}
     for family, poses in needles.items():
         g = header_gauge(family, poses, hdr_gauges.get(family))
         if g is not None:
             gauges[family] = g
-    valid_dbs = [Path(db) for db in gamedbs if db and Path(db).exists()]
-    if not valid_dbs and folder is not None:
-        from dsfforza.convert import paint as paint_mod
-
-        found_db = paint_mod.find_gamedb(Path(folder))
-        if found_db is not None:
-            valid_dbs = [found_db]
-    offset, eye_source = eye_offset(name, valid_dbs)
     mirrors = {}
     for s in static.values():
         for tech, side in (("mirrorLeft", "left"), ("mirrorRight", "right")):
@@ -193,7 +211,7 @@ def fit(
         # display only on the steering wheel on a virtual display (wheel_display_pod).
         sight = [s for n, s in static.items() if n not in SKIP_SECTIONS and not LIGHT_SECTIONS.search(n)]
         digital_plan, digital_report, extra = digital_displays(
-            static, eye_point(wheel, offset), folder, forza, wheel, gauges, version, sight
+            static, eye, folder, forza, wheel, gauges, version, sight
         )
         static.update(extra)
         if digital_plan is not None:
@@ -210,9 +228,9 @@ def fit(
     return CockpitFit(
         wheel,
         gauges,
-        eye_point(wheel, offset),
-        offset,
-        eye_source,
+        eye,
+        ov.eye_offset,
+        ov.source,
         mirrors,
         static,
         needles,
@@ -225,6 +243,10 @@ def fit(
         display_faces=faces,
         digital_plan=digital_plan,
         digital_displays=digital_report,
+        eye_anchor=anchor,
+        anchor_source=anchor_source,
+        wheel_offset=ov.wheel_pos if wheel_source == "cockpit" else (0.0, 0.0, 0.0),
+        wheel_rotation=ov.wheel_rot if wheel_source == "cockpit" else 0.0,
     )
 
 

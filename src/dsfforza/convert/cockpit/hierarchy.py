@@ -7,7 +7,6 @@ import math
 import struct
 from dataclasses import dataclass
 
-from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit.geometry import (
     GAUGE_IDS,
     GAUGE_UNITS,
@@ -23,10 +22,7 @@ from dsfforza.convert.cockpit.geometry import (
     fit_wheel_points,
     quat_from_to,
     quat_rotate,
-    rotate_about,
-    section_points,
 )
-from dsfforza.formats import carbin
 from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for cockpit.__init__
 
 # --- DSF hierarchy and camera --------------------------------------------------------
@@ -425,6 +421,7 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         "marker": host.wheel_marker,
         **({"markers": list(host.wheel_markers)} if len(host.wheel_markers) > 1 else {}),
         "centre": [round(c, 4) for c in centre],
+        "pivot": [round(c, 5) for c in pivot],
         "axis": [round(c, 4) for c in axis],
         "radius": round(cf.wheel.radius, 4),
         "skin": list(host.wheel_skin),
@@ -561,135 +558,24 @@ def patch_seats(upvh_data: bytes, eye_dsf=None, anchor=None) -> tuple[bytes, dic
     return bytes(data), report
 
 
-# Vanilla head cameras see the steering rim's top this far below eye level
-# (median of 146 cars, out/eye/wheel_view.py; quartiles 7.0 to 9.0, Desanne
-# 13.7). Forza's CamCockpitOffset sits lower (370Z 6.5, M5 3.3, Skyline 1.9),
-# so with DSF's field of view the rim fills the lower half of the screen.
-RIM_DROP_DEG = 7.9
-
-
-def camera_eye(eye_dsf, wheel_points_dsf, sight=None) -> tuple[float, float, float]:
-    """The head-camera position: the Forza eye, raised (never lowered) until the
-    steering wheel's topmost vertex is RIM_DROP_DEG below it, measured the way
-    out/eye/wheel_view.py measures vanilla cars. The driver's seat stays under
-    the Forza eye, so the driver model keeps its headroom.
-
-    `sight(rise)` (GaugeSight) is the share of the needles' sweep the driver
-    sees from the eye raised by `rise`: the raise stops in CAMERA_RISE_STEP
-    steps before the cluster's cowl hides more than GAUGE_SIGHT_LOSS of what
-    the Forza eye sees (research/cockpit.md, "Gauges under the cowl")."""
-    top = max(wheel_points_dsf, key=lambda p: p[1])
-    dist = abs(eye_dsf[2] - top[2])
-    y = max(eye_dsf[1], top[1] + math.tan(math.radians(RIM_DROP_DEG)) * dist)
-    rise = y - eye_dsf[1]
-    if sight is not None and rise > 0:
-        floor = sight(0.0) - GAUGE_SIGHT_LOSS
-        steps = math.ceil(rise / CAMERA_RISE_STEP)
-        allowed = 0.0
-        for k in range(1, steps + 1):
-            r = rise * k / steps
-            if sight(r) < floor:
-                break
-            allowed = r
-        y = eye_dsf[1] + allowed
-    return (eye_dsf[0], y, eye_dsf[2])
-
-
-CAMERA_RISE_STEP = 0.005  # m
-GAUGE_SIGHT_LOSS = 0.05  # share of the needle sweep samples the raise may hide
-GAUGE_SIGHT_STEPS = 12  # samples along each needle's sweep (13 angles)
-GAUGE_SIGHT_CLEARANCE = 0.006  # m: occluders this close in front of a sample are the dial itself
-
-
-def gauge_sight_points(cf: CockpitFit) -> list[tuple]:
-    """Forza points the driver has to see to read the speedometer and
-    tachometer: the needle's tip and a point 60% of the way out, at
-    GAUGE_SIGHT_STEPS + 1 angles over the needle's sweep."""
-    out = []
-    for family, g in cf.gauges.items():
-        if family not in GAUGE_IDS:
-            continue
-        pts = section_points(g.rest)
-        if not pts:
-            continue
-
-        def in_plane(p, g=g):
-            d = _sub(p, g.pivot)
-            return _sub(d, _scale(g.normal, _dot(d, g.normal)))
-
-        tip = max(pts, key=lambda p: _dot(in_plane(p), in_plane(p)))
-        inner = _add(g.pivot, _scale(_sub(tip, g.pivot), 0.6))
-        for k in range(GAUGE_SIGHT_STEPS + 1):
-            deg = g.sweep_deg * k / GAUGE_SIGHT_STEPS
-            out += [rotate_about(tip, g.pivot, g.normal, deg), rotate_about(inner, g.pivot, g.normal, deg)]
-    return out
-
-
-class GaugeSight:
-    """Share of `points` (Forza space) seen from an eye: a ray from the eye to
-    each point that no opaque LOD-0 triangle of `sections` stops short of
-    GAUGE_SIGHT_CLEARANCE before the point. Glass doesn't stop it."""
-
-    def __init__(self, sections: list[carbin.Section], points: list[tuple]):
-        import numpy as np
-
-        tris = []
-        for s in sections:
-            pool = None
-            for sub in s.subsections:
-                if sub.lod != 0 or fm.classify_cockpit(sub.material)[0] in (fm.GLASS, fm.SKIP):
-                    continue
-                if pool is None:
-                    pool = np.array([v.position for v in s.lod0_vertices], dtype=np.float64).reshape(-1, 3)
-                tris.append(pool[np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)])
-        self.tris = np.concatenate(tris) if tris else np.zeros((0, 3, 3))
-        self.points = np.array(points, dtype=np.float64).reshape(-1, 3)
-        self.e1 = self.tris[:, 1] - self.tris[:, 0]
-        self.e2 = self.tris[:, 2] - self.tris[:, 0]
-        self.lo, self.hi = self.tris.min(axis=1), self.tris.max(axis=1)
-
-    def __call__(self, eye) -> float:
-        return self.fraction(eye, self.points)
-
-    def fraction(self, eye, points) -> float:
-        """Share of `points` seen from `eye` (1 for no points)."""
-        import numpy as np
-
-        points = np.array(points, dtype=np.float64).reshape(-1, 3)
-        if not len(points):
-            return 1.0
-        eye = np.array(eye, dtype=np.float64)
-        # Only triangles in the box between the eye and a point can stop its ray: those
-        # in the box round the eye and every point first (each point's box is inside
-        # it), then each point's own, the same test on fewer triangles.
-        lo, hi = np.minimum(eye, points.min(axis=0)) - 1e-4, np.maximum(eye, points.max(axis=0)) + 1e-4
-        near = np.flatnonzero(((self.hi >= lo) & (self.lo <= hi)).all(axis=1))
-        p0, e1, e2 = self.tris[near, 0], self.e1[near], self.e2[near]
-        tlo, thi = self.lo[near], self.hi[near]
-        seen = 0
-        for p in points:
-            d = p - eye
-            length = float(np.sqrt(d @ d))
-            d = d / length
-            lo, hi = np.minimum(eye, p) - 1e-4, np.maximum(eye, p) + 1e-4
-            box = ((thi >= lo) & (tlo <= hi)).all(axis=1)
-            h = np.cross(d, e2[box])
-            a = (e1[box] * h).sum(axis=1)
-            ok = np.abs(a) > 1e-12
-            f = np.where(ok, 1 / np.where(ok, a, 1), 0)
-            sv = eye - p0[box]
-            u = f * (sv * h).sum(axis=1)
-            q = np.cross(sv, e1[box])
-            v = f * (q @ d)
-            t = f * (e2[box] * q).sum(axis=1)
-            hit = ok & (u >= 0) & (u <= 1) & (v >= 0) & (u + v <= 1) & (t > 1e-4) & (t < length - GAUGE_SIGHT_CLEARANCE)
-            seen += not hit.any()
-        return seen / len(points)
+# DSF cockpit look-at target (Driver.exe 0x005b6324..0x005b63a0, 0x005b7971..0x005b7a12):
+# target = (eye.x + p433, p434, eye.z + p435) in the 180-deg frame (p435 < 0 is forward;
+# 149/150 vanilla cars use p435 = -10.0). Setting p433 = 0 and p434 = eye.y matches Forza's
+# strictly level 0-deg look direction (CCamCockpit::vt[29], FM4 0x82680710 / FH1 0x82851518).
+COCKPIT_LOOK_AHEAD = -10.0
 
 
 def camera_params(eye_dsf, marker_x: float) -> dict[int, float]:
-    """VO3D head camera (FUN_0088DF80 case 0x14): eye = (marker.x - p430, p431, -p432)."""
-    return {430: marker_x - eye_dsf[0], 431: eye_dsf[1], 432: -eye_dsf[2]}
+    """VO3D head camera position (FUN_0088DF80 case 0x14: eye = (marker.x - p430, p431, -p432))
+    and level look-at target (0x005b6324 / 0x005b7971: target = (eye.x + p433, p434, eye.z + p435))."""
+    return {
+        430: marker_x - eye_dsf[0],
+        431: eye_dsf[1],
+        432: -eye_dsf[2],
+        433: 0.0,
+        434: eye_dsf[1],
+        435: COCKPIT_LOOK_AHEAD,
+    }
 
 
 def head_camera(upvh_data: bytes, vo3d_data: bytes) -> tuple[tuple, tuple]:

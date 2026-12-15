@@ -73,6 +73,31 @@ GAUGE_HEADER_NAMES = (
 )
 GAUGE_HEADER_OFFSETS = {2: 0x270, 3: 0x274}
 GAUGE_HEADER_STRIDE = 36
+# Cockpit carbin header's CDriverControls RightHandOuterPosition / LeftHandOuterPosition
+# (4 x f32 BE each; FM4 0x8286df00..0x8286e200 at 0x1C8/0x1D8, FH1 +4 header delta).
+# Their midpoint equals CarPartPositions[PartId=9] (the cockpit camera anchor) to <1 mm
+# on 712/718 cached cars and acts as a DB-free fallback when CarPartPositions is absent.
+DRIVER_HAND_OFFSETS = {2: (0x1C8, 0x1D8), 3: (0x1CC, 0x1DC)}
+
+
+def read_header_hand_midpoint(
+    data: bytes, version: int, header_end: int | None = None
+) -> tuple[float, float, float] | None:
+    """Midpoint of CDriverControls RightHandOuterPosition and LeftHandOuterPosition
+    from a cockpit carbin header (carbin space, front -z), or None on stubs/short headers."""
+    offsets = DRIVER_HAND_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offsets is None or limit < max(offsets) + 16:
+        return None
+    right = struct.unpack_from(">4f", data, offsets[0])
+    left = struct.unpack_from(">4f", data, offsets[1])
+    if not all(math.isfinite(v) and abs(v) < 10.0 for v in (*right, *left)):
+        return None
+    if abs(right[3]) > 1e-4 or abs(left[3]) > 1e-4:
+        return None
+    if math.dist(right[:3], left[:3]) < 0.05:
+        return None
+    return (0.5 * (right[0] + left[0]), 0.5 * (right[1] + left[1]), 0.5 * (right[2] + left[2]))
 
 
 @dataclass(slots=True)

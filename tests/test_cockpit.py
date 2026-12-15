@@ -279,17 +279,17 @@ def test_needle_pose_welded_differently():
     assert math.dist(g.pivot, (0.3, 0.7, -0.7)) < 1e-3 and g.normal[2] < -0.99
 
 
-def test_camera_raise_stops_before_the_cowl_hides_the_dials():
-    wheel_top = [(0.0, 0.38, 0.35)]  # 0.5 m ahead: the rim top 7.9 deg down wants the eye 4.9 cm higher
-    eye = (0.0, 0.4, -0.15)
-    free = cockpit.camera_eye(eye, wheel_top)
-    rise = free[1] - eye[1]
-    assert rise > 0.03
-    # The cowl hides a tenth of the needle sweep from 2 cm up.
-    capped = cockpit.camera_eye(eye, wheel_top, sight=lambda r: 1.0 if r < 0.02 else 0.9)
-    assert eye[1] + 0.015 <= capped[1] < eye[1] + 0.02
-    # A raise that hides nothing goes all the way.
-    assert cockpit.camera_eye(eye, wheel_top, sight=lambda _r: 1.0) == free
+def test_camera_params_sets_eye_and_level_look_at():
+    eye = (-0.38, 1.05, -0.12)
+    marker_x = -0.35
+    params = cockpit.camera_params(eye, marker_x)
+    assert abs(params[430] - (marker_x - eye[0])) < 1e-9
+    assert params[431] == eye[1]
+    assert params[432] == -eye[2]
+    # Level 0-deg look-at target (Driver.exe 0x005b6324 / 0x005b7971; Forza CCamCockpit::vt[29]).
+    assert params[433] == 0.0
+    assert params[434] == eye[1]
+    assert params[435] == cockpit.COCKPIT_LOOK_AHEAD == -10.0
 
 
 def _ring(centre, radius: float, tilt_deg: float, n: int = 48) -> list[tuple]:
@@ -1177,3 +1177,93 @@ def test_fit_resolves_adjacent_gamedb_when_gamedbs_empty():
                 pass
             else:
                 raise AssertionError("expected ValueError when no gamedb is available for a 0-tick needle")
+
+
+def test_cockpit_overrides_all_seven_zero_fallback_and_wheel_offsets():
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "gamedb.slt"
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE Data_Car (Id INT, MediaName TEXT);
+            CREATE TABLE CameraOverrides (
+                CarId INT,
+                CamCockpitOffsetX REAL, CamCockpitOffsetY REAL, CamCockpitOffsetZ REAL,
+                CockpitWheelPositionOffsetX REAL, CockpitWheelPositionOffsetY REAL,
+                CockpitWheelPositionOffsetZ REAL, CockpitWheelRotationOffset REAL
+            );
+            CREATE TABLE CarPartPositions (Ordinal INT, PartId INT, PartPosX REAL, PartPosY REAL, PartPosZ REAL);
+            INSERT INTO Data_Car VALUES (1, 'ALL_ZERO'), (2, 'WHEEL_ONLY'), (3, 'MCL_TEST');
+            INSERT INTO CameraOverrides VALUES (1, 0, 0, 0, 0, 0, 0, 0);
+            INSERT INTO CameraOverrides VALUES (2, 0, 0, 0, 0, -0.05, 0, 0);
+            INSERT INTO CameraOverrides VALUES (3, 0, 0.18, -0.51, 0, 0.01, 0.05, 0.1);
+            INSERT INTO CarPartPositions VALUES (3, 9, 0.0006, 0.6257, 0.4782);
+            """
+        )
+        con.commit()
+        con.close()
+
+        # All 7 zero -> Forza CameraSettings.ini default (0, 0.21, -0.51).
+        ov_zero = cockpit.cockpit_overrides("ALL_ZERO", [db])
+        assert ov_zero.eye_offset == (0.0, 0.21, -0.51) == cockpit.DEFAULT_EYE_OFFSET
+        assert ov_zero.wheel_pos == (0.0, 0.0, 0.0) and ov_zero.wheel_rot == 0.0
+
+        # CCamDriver::vt[28]: any non-zero wheel field keeps literal CamCockpitOffset (0, 0, 0).
+        ov_w = cockpit.cockpit_overrides("WHEEL_ONLY", [db])
+        assert ov_w.eye_offset == (0.0, 0.0, 0.0)
+        assert ov_w.wheel_pos == (0.0, -0.05, 0.0) and ov_w.wheel_rot == 0.0
+
+        # Non-zero camera + wheel pos/rot, plus CarPartPositions[9] (+Z fwd -> carbin -Z fwd).
+        ov_m = cockpit.cockpit_overrides("MCL_TEST", [db])
+        assert ov_m.eye_offset == (0.0, 0.18, -0.51)
+        assert ov_m.wheel_pos == (0.0, 0.01, 0.05) and abs(ov_m.wheel_rot - 0.1) < 1e-9
+        anchor, src = cockpit.eye_anchor("MCL_TEST", [db])
+        assert "CarPartPositions[9]" in src
+        assert math.dist(anchor, (0.0006, 0.6257, -0.4782)) < 1e-6
+        eye = cockpit.eye_point(anchor, ov_m.eye_offset)
+        assert math.dist(eye, (0.0006, 0.8057, 0.0318)) < 1e-6
+
+        # Missing row -> Forza default; missing PartId=9 -> header midpoint -> wheel.centre fallback.
+        ov_none = cockpit.cockpit_overrides("MISSING", [db])
+        assert ov_none.eye_offset == cockpit.DEFAULT_EYE_OFFSET
+        hdr_anchor, hdr_src = cockpit.eye_anchor("MISSING", [db], header_midpoint=(-0.3, 0.75, -0.4))
+        assert hdr_anchor == (-0.3, 0.75, -0.4) and "CDriverControls" in hdr_src
+        w = cockpit.Wheel((-0.3, 0.7, -0.4), (0.0, 0.3, 0.95), 0.16)
+        fb_anchor, fb_src = cockpit.eye_anchor("MISSING", [db], None, w)
+        assert fb_anchor == w.centre and "fallback" in fb_src
+
+
+def test_read_header_hand_midpoint_and_stub_rejection():
+    for version, (o_r, o_l) in ((2, (0x1C8, 0x1D8)), (3, (0x1CC, 0x1DC))):
+        buf = bytearray(0x220)
+        struct.pack_into(">4f", buf, o_r, 0.14, 0.62, -0.48, 0.0)
+        struct.pack_into(">4f", buf, o_l, -0.14, 0.64, -0.46, 0.0)
+        mid = carbin.read_header_hand_midpoint(bytes(buf), version)
+        assert mid is not None and math.dist(mid, (0.0, 0.63, -0.47)) < 1e-6
+        # Stub header (all zeros) is rejected because the hands are coincident.
+        assert carbin.read_header_hand_midpoint(bytes(0x220), version) is None
+
+
+def test_transform_cockpit_wheel_position_and_rotation():
+    pivot = (0.0, 0.58, -0.46)
+    wheel = _wheel_disc(pivot, (0.0, 0.28, 0.96), 0.15)
+    # Identity leaves the section object untouched.
+    assert cockpit.transform_cockpit_wheel(wheel, pivot, (0.0, 0.0, 0.0), 0.0) is wheel
+    # Translation: Forza +Z forward negates Z in carbin space; +Y stays +Y.
+    shifted = cockpit.transform_cockpit_wheel(wheel, pivot, (0.0, -0.05, 0.05), 0.0)
+    w_shifted = cockpit.fit_wheel(shifted)
+    assert math.dist(w_shifted.centre, (0.0, 0.53, -0.51)) < 1e-4
+    # Rotation: XMMatrixRotationX(+0.1 rad) tilts the wheel top forward (-z in carbin)
+    # and raises the driver-facing column axis y component.
+    tilted = cockpit.transform_cockpit_wheel(wheel, pivot, (0.0, 0.01, 0.05), 0.1)
+    w_tilted = cockpit.fit_wheel(tilted)
+    assert math.dist(w_tilted.centre, (0.0, 0.59, -0.51)) < 1e-4
+    # Expected rotated column axis: y' = y*cos + z*sin, z' = -y*sin + z*cos.
+    ax0 = cockpit._norm((0.0, 0.28, 0.96))
+    c, s = math.cos(0.1), math.sin(0.1)
+    expected_ax = (0.0, ax0[1] * c + ax0[2] * s, -ax0[1] * s + ax0[2] * c)
+    assert math.dist(w_tilted.axis, expected_ax) < 1e-3

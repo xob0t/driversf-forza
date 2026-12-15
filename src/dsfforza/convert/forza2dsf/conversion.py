@@ -862,25 +862,10 @@ def convert(
         # only where vanilla cars have it from the seat: the seat goes where its grips
         # land on Forza's rim (steering.seat_anchor, cockpit.seat_anchor).
         upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, hier["steering"]["seat_anchor"])
-        # The raise stops before the cluster's cowl hides the needles the Forza eye sees.
-        drawn = [
-            s for n, s in cf.static.items() if n not in cockpit.SKIP_SECTIONS and not cockpit.LIGHT_SECTIONS.search(n)
-        ]
-        sight = cockpit.GaugeSight(drawn, cockpit.gauge_sight_points(cf))
-        camera_eye = cockpit.camera_eye(
-            eye,
-            [place.point(q) for q in cockpit.section_points(cf.static["steering_wheel"])],
-            sight=lambda rise: sight((cf.eye[0], cf.eye[1] + rise, cf.eye[2])),
-        )
-        rise = camera_eye[1] - eye[1]
-        gauge_sight = {
-            "camera_rise": round(rise, 4),
-            "forza_eye": round(sight(cf.eye), 3),
-            "camera": round(sight((cf.eye[0], cf.eye[1] + rise, cf.eye[2])), 3),
-        }
-        camera = cockpit.camera_params(camera_eye, hier["steering"]["centre"][0])
-        # The interior is culled from the final camera (Placement is its own inverse up to dy, dz).
-        cf.camera = (-camera_eye[0], camera_eye[1] - place.dy, -(camera_eye[2] - place.dz))
+        # FUN_0088DF80 case 0x14 places eye relative to the role-0x2F steering marker
+        # (steering.pivot, which includes hand_shift along the column).
+        camera = cockpit.camera_params(eye, hier["steering"]["pivot"][0])
+        cf.camera = None
         vo3d = child(nonr, "VO3D")
         # The speedometer stops at the Forza dial's last mark (p605).
         gauge_vo3d = cockpit.gauge_params(cf)
@@ -1020,17 +1005,21 @@ def convert(
                         chase,
                     )
         log(
-            f"cockpit: eye {tuple(round(c, 3) for c in eye)} (offset {cf.offset}, {cf.offset_source}); "
-            f"wheel {hier['steering']['centre']}; VO3D 430..432 = "
+            f"cockpit: eye {tuple(round(c, 3) for c in eye)} (anchor {cf.anchor_source}, "
+            f"offset {cf.offset}, {cf.offset_source}); "
+            f"wheel {hier['steering']['centre']}; VO3D 430..435 = "
             f"{', '.join(f'{v:.3f}' for v in camera.values())}"
         )
         report["cockpit"] = {
             "eye": [round(c, 4) for c in eye],
             "eye_forza": [round(c, 4) for c in cf.eye],
+            "eye_anchor": [round(c, 4) for c in cf.eye_anchor] if cf.eye_anchor is not None else None,
+            "anchor_source": cf.anchor_source,
             "eye_offset": list(cf.offset),
             "eye_source": cf.offset_source,
+            "wheel_offset": list(cf.wheel_offset),
+            "wheel_rotation": cf.wheel_rotation,
             "vo3d": {str(k): round(v, 4) for k, v in {**camera, **gauge_vo3d}.items()},
-            "gauge_sight": gauge_sight,
             "hierarchy": hier,
             "interior": interior_report,
         }

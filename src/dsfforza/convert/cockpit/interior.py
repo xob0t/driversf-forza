@@ -355,8 +355,8 @@ def convert_interior(
     sections = [static[n] for n in names]
     culled_report = None
     if opts.cull:
-        # From the final head camera (camera_eye raises it above the Forza eye)
-        # and a head-movement volume around it, plus the Forza eye itself.
+        # From the head camera (cf.camera if overridden, else cf.eye) and a
+        # head-movement volume around it.
         e = cf.camera or cf.eye
         eyes = [_add(e, o) for o in CULL_OFFSETS] + ([cf.eye] if cf.camera else [])
         before = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
