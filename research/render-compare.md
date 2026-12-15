@@ -1,6 +1,6 @@
 # Render comparison: every port against Forza's own look
 
-Updated: 2026-10-30
+Updated: 2026-12-15
 
 `dsff render_compare` (`src/dsfforza/harness/render_compare.py`, `render_match.py`,
 `forza_render.py`, `render_diff.py`, `render_sheet.py`; the renderer
@@ -192,6 +192,55 @@ read darker than both renders (`img/render-compare-thumbnails.jpg`).
 two see-through layers in front of it. Both scenes carry per-triangle data, so a pixel's
 triangle gives its region and lamp function on both sides and, on ours, its DSF program.
 
+### Interior depth and triangle ownership (#320, #664)
+
+**Confirmed in the offline renderer.** In a scene with both entries, the interior
+pass applies its bias in float64 to the fragment's float32 inverse depth. The depth
+buffer holds float32. At 90c07c92 a fragment could raise the maximum, clear the old
+triangle and then fail the equality test against its own rounded value. The streaming
+NumPy pass (`_commit_z_f64`), batch reference (`_nearest`) and native pass
+(`dsff_car_render_opaque`) all made that comparison. For example, the Carlton's
+nose at `float64(float32(0.2275)) * (1 - 0.03)` beats the plate at 0.2178 but left ID -1.
+
+Keep the product in double precision and round once to the buffer's precision before
+the depth test. Both opaque passes now use the same rule. Greatest stored inverse
+depth wins, then smallest triangle index on a tie. An opaque triangle owns every
+finite depth. Glass alone can still have no opaque triangle and depth minus infinity.
+The accelerator requires ABI 7 so a stale DLL cannot silently restore the old rule.
+The back-face, window, shell and lens biases are unchanged (#550).
+
+**Check against 90c07c92.** Count `isfinite(frame.depth) & (frame.tri < 0)` before
+shading. Both runs read the Nov 19 build's own `work/<media>.chnk` beside the same
+vanilla archive. The 721 garage views (`VANILLA_CAMERA`, 1000 x 560) went from
+1,794,072 such pixels across all 721 cars to zero. Every car gained exactly that
+many interior pixels. Depth, exterior triangle IDs and the transparent layers
+were unchanged. #664 reproduced exactly on the M3 E30 (1,657), Supra RZ (971)
+and RX-7 (438). Checked the fitted 512 x 256 pictures on those three and the
+Carlton too.
+
+Five exterior views at 800 x 450, summed per side. The build is newer than #320's
+original sample (the exterior now includes cabin geometry, #447 and #579).
+
+| Car | Built car before | Forza reference before | After on each side |
+| --- | ---: | ---: | ---: |
+| LOT_Carlton_89 | 14,166 | 43,469 | 0 |
+| VW_GTIVR6_98 | 9,468 | 30,760 | 0 |
+| BMW_X6M_10 | 10,930 | 20,388 | 0 |
+| FER_458Spider_12 | 4,230 | 13,656 | 0 |
+| FOR_Thunderbird_57 | 9,191 | 12,520 | 0 |
+
+On these 50 frames and the four garage examples, native and NumPy depths and
+triangle IDs agreed bit for bit both before and after. The Carlton's `front3q`
+view shows what the precision fix leaves open. With only the exterior in the
+same frame, 278 pixels show the front plate (`plate_triangles`). With both
+entries, 272 of them were empty and now show the interior entry's copy of the
+nose. Its inverse depth **after** bias is still 1.01322 to 1.01361 times the
+plate's. Changing which surface wins would need DSF's draw and depth rules (#550).
+Runs in `out/r320/{before,after}` and `out/r320/parity.log` in worktree
+`t3-d89e943a-ba8942788ba5d644`.
+
+### Matching triangles
+
 The built triangles get their Forza origin by geometry (`render_match.match`), which works
 on any build, including those made before this tool: the converter writes every body
 vertex at `round(Placement.point(p) x 4096)` (`forza2dsf.vertices.encode_vertices_batch`), so each built
@@ -338,6 +387,36 @@ rear lamps "too dark" on the Carlton (L* -31) and Esperante (-33), deeper on the
 Esperante's head lamps (delta E 27). The white plate by day flags (glare) don't change: they
 measure ours.
 
+**Rerun for #320 (2026-12-15).** The original builds were gone. Rebuilt the
+case cars with the historical `port_batch.worker` and the Nov 19 roster's sources
+and IDs. Used 56558e37 (before #143) for the early bad build, 5e6ce2d for #176,
+c5fce5c for #167, 50b7cb6 for #190 and d1fbc57 for the fixed build. Compared
+90c07c92 and the precision fix on exactly those chunks at 800 x 450, five
+exterior views for the exterior cases and the cockpit for the R10s. Both Panoz
+variants included. Runs under `out/r320/cal/<commit>/{before,after}` in the
+worktree above. Across 32 car/build combinations, 1,662,547 missing triangle IDs
+went to zero with identical depth buffers.
+
+The same 12 of 17 cases separate on both renderers using today's limits and
+lamp model. #158, #190 Mustang and X6 M, #145, #160, #176 (three), #159, #157
+(two) and #173 retain their distinguishing flags. Only two flag categories
+changed, both on 56558e37's front lamps. The Devon gained colour off in
+`front3q` (delta E 23.3 to 25.1), and the Mustang lost the structure flag in
+`front` (contrast 2.03 to 1.42). The previously empty areas behind glass now
+show the cabin material. On the Nov 19 build, 16 exterior cars plus both R10
+cockpits, no flag category changed. The largest score change was +0.019 on
+the Thunderbird.
+
+- #157 separates even before this fix. The R10s (2010, 2008) show 3.1% and
+  4.6% covered on 56558e37, 0.3% and 0.1% on d1fbc57 and the Nov 19 build.
+  No mixed-entry bias in those views. #321's earlier discrepancy remains
+  unexplained.
+- #167's three glare flags are absent on both renderers. The GTI, Evo VI
+  and M3 E30 peak at 3.745, 4.235 and 4.029 (maximum front lamp p95 across
+  views) on c5fce5c, below today's 4.3 limit (vanilla p90, #372, `lights.md`).
+  On d1fbc57 they reach 0.804, 0.843 and 0.902. The two Esperante cases
+  also fail to separate on both renderers.
+
 ## Roster
 
 Master ede81a1's full build (the main checkout's `out/build` of 2026-10-29 13:33, copied
@@ -455,7 +534,7 @@ itself, its workers inherit it). `--keep` stores 6.6 MB a car (3.8 GB for the ro
    running lights in this renderer (266 0.04, 182 0.06, 147 0.20, 227 0.03, 229 0.04,
    171 0.09, 205 0, 241 0.24). A limit taken from vanilla's distribution per light type
    would make it a test of "darker than vanilla".
-9. `rasterize` leaves 2 to 8% of a car's pixels empty on both sides (the cabin behind the
-   windows, plates, window frames): where an interior surface is nearest, its float64 depth
-   matches no fragment (#320). #313 removed it only under the reference's lamp glass.
-10. #157's cockpit cover case no longer separates on today's code (#321).
+9. The cockpit's shell can still win over exterior parts such as plates. How DSF
+   orders the entries remains open (#550). The missing triangle IDs are fixed (#320).
+10. #157's cockpit cover case separates again on rebuilt inputs. The cause of
+    the earlier false positives (#321) is unknown.
