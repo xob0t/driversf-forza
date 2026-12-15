@@ -67,6 +67,15 @@ class Shade(unittest.TestCase):
 
 
 class Target(unittest.TestCase):
+    def test_bright_pass_clips_first_on_light_neutrals(self):
+        for la in (0.07, pm.LA_REF, 0.32):
+            for hue in (np.ones(3), np.array([0.8, 0.95, 1])):
+                hdr = pm.LIGHT_SUN * pm.knee(hue, la) * hue
+                # Bright pass 0CFF7616, before exposure. ClearDay threshold 0.5.
+                self.assertAlmostEqual(hdr @ [0.299, 0.587, 0.114] - (la + 0.5), 1)
+                e = pm.lm.exposure(la, pm.CLEAR_DAY["LC"], pm.CLEAR_DAY["MG"])
+                self.assertLess(pm.lm.tonemap(hdr, e, pm.CLEAR_DAY["W"]).max(), 1)
+
     def test_knee_reaches_first_grade_face(self):
         for la in (0.07, pm.LA_REF, 0.32):
             e = pm.lm.exposure(la, pm.CLEAR_DAY["LC"], pm.CLEAR_DAY["MG"])

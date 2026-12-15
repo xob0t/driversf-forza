@@ -238,6 +238,10 @@ def apparent(params: dict) -> tuple[float, float, float]:
 # g_vLuminanceControl (HDRTonemapOffset 2, .w 0.3) and g_fMiddleGrey, Reinhard on Rec. 709
 # luminance with white W, the colour grade, sRGB.
 REC709 = np.array([0.2125, 0.7154, 0.0721])
+# Bright pass 0CFF7616 uses unexposed Rec. 601 and ClearDay's g_vThreshold.x
+# (research/lights-re.md, "Bloom threshold").
+REC601 = np.array([0.299, 0.587, 0.114])
+BLOOM_THRESHOLD = 0.5
 TONEMAP_OFFSET, LUMINANCE_W, MIDDLE_GREY, WHITE = 2.0, 0.3, 1.5, 5.0
 # The light on sunlit paint over its albedo in the frames dumped in game (33 sunlit dumps):
 # median 2.13, facing the sun 3.0, turned from it 0.8; their adapted luminance about 0.2.
@@ -329,7 +333,7 @@ def screen(hdr, la: float = LA_REF) -> np.ndarray:
 
 
 def knee(a, la: float = LA_REF) -> float:
-    """Largest albedo peak whose sun-facing panel still fits the grade along this RGB ray."""
+    """Largest albedo peak before the sun-facing panel clips in the bright pass or grade."""
     a = np.asarray(a, np.float64)
     peak = float(a.max())
     if peak == 0:
@@ -338,9 +342,13 @@ def knee(a, la: float = LA_REF) -> float:
     # For hue h with max(h) = 1, Y = luminance(h), x = exposure * LIGHT_SUN * peak,
     # the first channel gets there at x (1 + x Y / W^2) / (1 + x Y) = 1.
     # Rationalise the positive quadratic root to avoid cancellation near the primaries.
-    y = float((a / peak) @ REC709)
+    hue = a / peak
+    y = float(hue @ REC709)
     x = 2 / (1 - y + ((1 - y) ** 2 + 4 * y / WHITE**2) ** 0.5)
-    return min(1.0, x / (exposure(la) * LIGHT_SUN))
+    # The other branch clips sat(Y601 - (La + threshold)) before the bloom blur.
+    # On light neutrals this reaches 1 before any grade coordinate does.
+    bright = (1 + la + BLOOM_THRESHOLD) / float(hue @ REC601)
+    return min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
 
 
 def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray:

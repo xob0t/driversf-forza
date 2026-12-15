@@ -70,7 +70,6 @@ class Albedo(unittest.TestCase):
         blue, red, green = [paint.knee(hue) for hue in np.eye(3)[[2, 0, 1]]]
         self.assertLess(blue, red)
         self.assertLess(red, green)
-        self.assertAlmostEqual(paint.knee([0.2] * 3), 1.0)  # 3 x 1.625 < Reinhard white
         self.assertEqual(paint.knee([0, 0, 0]), 1.0)
 
     def test_knee_is_independent_of_input_scale(self):
