@@ -941,6 +941,8 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
         dims = forza2dsf.car_dims(car, fit_arches=False)
     except (OSError, ValueError):
         return None
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
     sign = 0.0
     panes = []
     for s in car.sections:
@@ -950,13 +952,24 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
         if not subs:
             continue
         lod = min(sub.lod for sub in subs)
-        pts = [
-            s.vertices_for(sub)[i].position for sub in subs if sub.lod == lod for tri in sub.triangles() for i in tri
-        ]
-        if pts:
+        z_lo = float("inf")
+        z_hi = float("-inf")
+        any_pts = False
+        for sub in subs:
+            if sub.lod != lod:
+                continue
+            t_arr = sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            pts = pool_arrays(s.vertices_for(sub))[0][t_arr.ravel()]
+            any_pts = True
+            z0, z1 = float(pts[:, 2].min()), float(pts[:, 2].max())
+            z_lo = min(z_lo, z0)
+            z_hi = max(z_hi, z1)
+            sign += float(pts[:, 0].sum())
+        if any_pts:
             # Forza's front is -z; measure backwards from the wheelbase midpoint.
-            panes.append((min(p[2] for p in pts) - dims.mid_z, max(p[2] for p in pts) - dims.mid_z))
-            sign += sum(p[0] for p in pts)
+            panes.append((z_lo - dims.mid_z, z_hi - dims.mid_z))
     if not panes:
         return None
     panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
@@ -1002,6 +1015,7 @@ def _side_parts(car, dims, sign: float) -> tuple[list, list]:
     centre (z, y). z from the wheelbase midpoint backwards."""
     from dsfforza.convert import forza_materials as fm
     from dsfforza.convert.damage import part_components
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     body = next((s for s in car.sections if s.name == "body"), None)
     lods = [sub.lod for sub in body.subsections if sub.lod > 0] if body is not None else []
@@ -1012,11 +1026,18 @@ def _side_parts(car, dims, sign: float) -> tuple[list, list]:
     for sub in body.subsections:
         if sub.lod != lod:
             continue
+        t_arr = sub_tri_array(sub)
+        if not len(t_arr):
+            continue
         pool = body.vertices_for(sub)
+        pid = id(pool)
         paint = fm.classify(sub.material)[0] == fm.PAINT
-        for t in sub.triangles():
-            keys.append([(id(pool), i) for i in t])
-            tris.append(([pool[i].position for i in t], paint))
+        pos_l = pool_arrays(pool)[0][t_arr].tolist()
+        for t, p in zip(t_arr.tolist(), pos_l, strict=True):
+            keys.append([(pid, t[0]), (pid, t[1]), (pid, t[2])])
+            tris.append(
+                ([(p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])], paint)
+            )
     groups: dict[int, list] = {}
     for c, tri in zip(part_components(keys), tris):
         groups.setdefault(c, []).append(tri)

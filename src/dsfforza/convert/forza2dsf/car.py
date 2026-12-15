@@ -152,10 +152,21 @@ class CarDims:
 
 
 def _tyre_points(wheel_sections) -> list:
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
     subs = [(s, sub) for s in wheel_sections for sub in s.subsections if sub.lod > 0]
     tyres = [(s, sub) for s, sub in subs if sub.material in ("tire", "tyre")] or subs
     lod = min(sub.lod for _, sub in tyres)
-    return [s.vertices_for(sub)[i].position for s, sub in tyres if sub.lod == lod for t in sub.triangles() for i in t]
+    out = []
+    for s, sub in tyres:
+        if sub.lod != lod:
+            continue
+        t_arr = sub_tri_array(sub)
+        if not len(t_arr):
+            continue
+        pos = pool_arrays(s.vertices_for(sub))[0][t_arr.ravel()]
+        out.extend((r[0], r[1], r[2]) for r in pos.tolist())
+    return out
 
 
 def tyre_size(wheel_sections) -> tuple[float, float]:
