@@ -437,22 +437,121 @@ def _png_bytes(image) -> bytes:
     return xds.png_bytes(image.w, image.h, bytearray(image.px))
 
 
-def _build_images(build: Path) -> dict:
-    """The logos and plates the build's pack step kept (pack/pack.json "images")."""
+def _build_images_index(build: Path) -> dict[str, Path]:
+    """Map of pack/pack.json `"images"` keys -> cached image file paths (read on demand)."""
     from dsfforza.build import pack_reuse
 
-    gui = _gui()
     record = _fs.read_json(build / pack_reuse.FOLDER / pack_reuse.RECORD)
     if not isinstance(record, dict):
         return {}
-    out = {}
-    for key, name in record.get("images", {}).items():
-        path = build / pack_reuse.FOLDER / pack_reuse.IMAGES / name
-        try:
-            out[key] = pack_reuse.unpack_image(gui.Image, path.read_bytes())
-        except (OSError, ValueError):
-            continue
-    return out
+    folder = build / pack_reuse.FOLDER / pack_reuse.IMAGES
+    return {key: folder / name for key, name in record.get("images", {}).items()}
+
+
+def _load_cached_image(gui, path: Path):
+    from dsfforza.build import pack_reuse
+
+    try:
+        return pack_reuse.unpack_image(gui.Image, path.read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
+def _pack_one_car(
+    car: dict,
+    t: dict,
+    group: str,
+    badge_png: bytes,
+    plate_png: bytes,
+    emblem: bytes,
+    build: Path,
+    out_dir: Path,
+    version: int,
+    vanilla: Path,
+) -> tuple[Path, int, list[str]]:
+    from dsfforza.build import car_package
+
+    images = {BADGE: badge_png, PLATE: plate_png}
+    picture = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
+    if picture.exists():
+        images[PICTURE] = picture.read_bytes()
+    images[EMBLEM] = emblem
+    model_id = car["spool_id"]
+    _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
+    bars = (car.get("handling") or {}).get("bars") or {}
+    manifest = {
+        "format": FORMAT,
+        "format_version": FORMAT_VERSION,
+        "key": key_of(car["game"], car["media"]),
+        "version": version,
+        "car": {"file": CAR, "sha256": "", "model_id": model_id, "host": car["host"]},
+        "names": {
+            "display": car["name"],
+            "make": t["make"],
+            "model": t["model"],
+            "family": t["family"],
+            "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
+            "maker_group": group,
+        },
+        "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
+        "requires": list(PIPELINE_REQUIRES),
+        "source": {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]},
+    }
+    sound_host = (car.get("sound") or {}).get("sound_host")
+    if _is_int(sound_host):
+        manifest["car"]["sound_host"] = sound_host
+    path = write(out_dir / f"{manifest['key']}{SUFFIX}", manifest, car_sp, images)
+    return path, len(car_sp), sorted(images)
+
+
+def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[str, Path], isos) -> list[tuple]:
+    """Prepare `(car, t, group, badge_png, plate_png)` on the main thread, deduplicating
+    badge/plate renders and loading only cached images needed by `chosen`."""
+    logo_cache: dict[str, object] = {}
+    ui = None
+
+    def logo(make: str):
+        nonlocal ui
+        if make in logo_cache:
+            return logo_cache[make]
+        k = json.dumps(["logo", make])
+        if k in img_index:
+            img = _load_cached_image(gui, img_index[k])
+            if img is not None:
+                logo_cache[make] = img
+                return img
+        if ui is None:
+            ui = gui.ForzaUI.of(isos)
+        img = gui.logo_image(ui, make.title()) or gui.logo_image(ui, make)
+        logo_cache[make] = img
+        return img
+
+    badge_pngs: dict[tuple[str, str], bytes] = {}
+    plate_pngs: dict[str, bytes] = {}
+    tasks: list[tuple] = []
+    for car in chosen:
+        t = texts[car["media"]]
+        group = gui.dsf_make(t["make"], t["model"])
+        bkey = (group, t["make"])
+        badge_png = badge_pngs.get(bkey)
+        if badge_png is None:
+            art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
+            badge_png = _png_bytes(gui.badge_glyph(art))
+            badge_pngs[bkey] = badge_png
+        model = t["model"]
+        plate_png = plate_pngs.get(model)
+        if plate_png is None:
+            for pkey in gui.picture_plate_keys(model):
+                if pkey not in gui._TEXT_PLATES:
+                    ckey = json.dumps(["plate", *pkey])
+                    if ckey in img_index:
+                        img = _load_cached_image(gui, img_index[ckey])
+                        if img is not None:
+                            gui._TEXT_PLATES[pkey] = img
+            plate_png = _png_bytes(gui.nameplate(model))
+            plate_pngs[model] = plate_png
+        tasks.append((car, t, group, badge_png, plate_png))
+    return tasks
 
 
 def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=None, log=print) -> list[Path]:
@@ -460,6 +559,9 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
     pack/pictures and pack/images): car.sp with the build's model ID, the garage picture,
     the badge (the Forza logo, else a text badge, as gui_assets draws them), the plate and the
     garage card emblem (from the discs, the same for every car of this pipeline)."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
     from dsfforza.build import car_package
 
     gui = _gui()
@@ -470,62 +572,30 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
         raise ValueError(f"not in {build / 'dngvehicles.json'}: {', '.join(missing)}")
     chosen = [cars[m] for m in media]
     texts = gui.car_texts(chosen, isos)
-    cached = _build_images(build)
-    for key, image in cached.items():  # as gui_assets.build seeds them from pack_reuse
-        kind, *rest = json.loads(key)
-        if kind == "plate":
-            gui._TEXT_PLATES[tuple(rest)] = image
-    ui = None
-
-    def logo(make: str):
-        nonlocal ui
-        k = json.dumps(["logo", make])
-        if k in cached:
-            return cached[k]
-        if ui is None:
-            ui = gui.ForzaUI.of(isos)
-        return gui.logo_image(ui, make.title()) or gui.logo_image(ui, make)
-
     vanilla = Path(data.get("vanilla") or "out/vanilla/Install/dngvehicles.sp")
     emblem = gui.emblem_texture(isos)
     problems = emblem_problems(emblem)
     if problems:
         raise ValueError("; ".join(problems))
+
+    tasks = _prepare_pack_tasks(gui, chosen, texts, _build_images_index(build), isos)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if len(tasks) > 1:
+        if vanilla.is_file():
+            car_package.host_vsct_map(vanilla)
+        workers = min(8, os.cpu_count() or 4, len(tasks))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(
+                    lambda item: _pack_one_car(*item, emblem, build, out_dir, version, vanilla),
+                    tasks,
+                )
+            )
+    else:
+        results = [_pack_one_car(*item, emblem, build, out_dir, version, vanilla) for item in tasks]
+
     written = []
-    for car in chosen:
-        t = texts[car["media"]]
-        group = gui.dsf_make(t["make"], t["model"])
-        art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
-        images = {BADGE: _png_bytes(gui.badge_glyph(art)), PLATE: _png_bytes(gui.nameplate(t["model"]))}
-        picture = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
-        if picture.exists():
-            images[PICTURE] = picture.read_bytes()
-        images[EMBLEM] = emblem
-        model_id = car["spool_id"]
-        _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
-        bars = (car.get("handling") or {}).get("bars") or {}
-        manifest = {
-            "format": FORMAT,
-            "format_version": FORMAT_VERSION,
-            "key": key_of(car["game"], car["media"]),
-            "version": version,
-            "car": {"file": CAR, "sha256": "", "model_id": model_id, "host": car["host"]},
-            "names": {
-                "display": car["name"],
-                "make": t["make"],
-                "model": t["model"],
-                "family": t["family"],
-                "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
-                "maker_group": group,
-            },
-            "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
-            "requires": list(PIPELINE_REQUIRES),
-            "source": {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]},
-        }
-        sound_host = (car.get("sound") or {}).get("sound_host")
-        if _is_int(sound_host):
-            manifest["car"]["sound_host"] = sound_host
-        path = write(out_dir / f"{manifest['key']}{SUFFIX}", manifest, car_sp, images)
-        log(f"{path}: {len(car_sp) >> 10} KiB car.sp, {', '.join(sorted(images))}")
+    for path, sp_len, img_names in results:
+        log(f"{path}: {sp_len >> 10} KiB car.sp, {', '.join(img_names)}")
         written.append(path)
     return written
