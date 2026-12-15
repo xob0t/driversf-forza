@@ -598,8 +598,46 @@ ResourceManager_ReleaseHandlePair (0x00BAECA0) calls ResourceHashPool_Remove
 the number of resources resident at once, not the number of distinct cars
 in the archive or seen in a session (`batch.md`, "Full roster").
 
-**MODL part index**, 85,000 UIDs (FUN_00494390), global. Not a concern for
-a few dozen parts per car.
+**MODL part index**, 85,000 UIDs (FUN_00494390), global.
+
+### Runtime resource sampling (`[archive] read_log=1`, 2026-12-15)
+
+`tools/asi/src/resource_usage.cpp` samples the shared resource counters and
+the live `TrafficSpooler` / manager list counts on each main-loop pump when
+`[archive] read_log=1` (zero polling when off), logging peaks every 10 s and
+immediately on the first sample with no free UIDs, no free hash nodes, or an
+out-of-range hash bump cursor. All addresses confirmed-static against
+`Driver.exe` 1.04:
+
+- MODL UID table (`00494300` / `00494390`): free head at `0x00FEE178 + 0x19F0A0`
+  (`-1` when exhausted), live count at `+4` (capacity 85,000).
+- Resource hash arena (`00BAED90` / `00BAEEA0`): owner `0x01732BF0`, 45,000
+  24-byte nodes from `+0x20000` to `+0x127AC0`, recycled free list head at
+  `+0x127AC0`, bump cursor at `+0x127AC4` (tracks peak issued nodes; recycled
+  nodes are reused before bumping).
+- Deferred fixup list (`00BAE790`): count at `0x01732BF0 + 0x157AC8` (capacity
+  16,384).
+- `TrafficSpooler` (`[Engine+0x214]`, `005A6D20`): list counts at `+0xD4`
+  (traffic), `+0x340` (retiring), `+0x5AC` (retained), `+0x9A8` (operations),
+  50 nodes each.
+- Spool manager (`[spooler+0xDA8]`, `0059D1F7` / `0059E152`): 14 key lists at
+  `+0x0C` (stride `0xC18`, count at `+0x08`, 256 nodes each; list 0 is vehicles).
+
+VM measurements (Chapter 7 save, traffic on, `read_log=1`):
+
+| Run | Setup | `uid` (/85,000) | `hash-issued` (/45,000) | `deferred` (/16,384) | `traffic`/`retiring`/`retained`/`ops` (/50) | `keys` veh/max (/256) | No-free / invalid-cursor |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- |
+| `vm1-20261215-182045` | vanilla control, 35 slots, 45 s drive | 27,830 | 35,405 | 1,782 | 18 / 12 / 8 / 5 | 18 / 18 | 0 / 0 / 0 |
+| `vm1-20261215-182925` | 60 slots, 721 packages, 87 unique Forza models, 8 mission vehicles, Chapter 7 → Epilogue → Chapter 7 (with transition fix) | 32,752 | 41,578 | 1,316 | 18 / 12 / 34 / 20 | 18 / 18 | 0 / 0 / 0 |
+
+At 60 slots with rotating live pools, `uid` stayed at 38.5% of 85,000 and
+`deferred` / key lists had wide margin. `hash-issued` peaked at 41,578 / 45,000
+(92.4%) when `retained` reached 34 alongside 18 traffic models, then plateaued
+at 41,578 across 50+ subsequent Forza model turnovers and both traffic switches
+(all later allocations satisfied from recycled nodes; `hashFull = 0`). The
+45,000-node hash arena is therefore the tightest shared limit (3,422 nodes of
+headroom at 60 slots) and the first global table to watch before raising
+residency past 60 slots.
 
 ## Slot counts (for completeness)
 
