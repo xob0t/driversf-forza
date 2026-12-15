@@ -867,6 +867,46 @@ storage and node. The other three counts remained 64, 64 and 45. A
 separate picker test made only flag 59 free and observed room for a lease
 at 60 and none at 45.
 
+**Confirmed-runtime, 2026-12-15** (VM 1, Chapter 7). A temporary diagnostic
+logged the F8 capacity and clear flag count alongside the spec map's count
+and list walk at each registration and release. It logged the model asked
+for and returned at IV lookup `007EBB72`, then the model actually requested
+by construction for spawner `007EBBF2`. The totals count individual
+births, including repeats of the same IV model.
+
+* `vm1-20261215-154618` used 35 slots, no packages and an empty v2 pool
+  for native picks. The test Lua exceeded its upvalue limit before the
+  scripted drive, so this samples native free roam only. Capacity stayed
+  45 over 39 registrations and 12 releases, peak 27. Of 804 births, all
+  nine IVs matched (278, 188 and 233 three times each).
+* With the manager's normal 60-slot pools, probe 136 reached 44 specs
+  both before (`vm1-20261215-160741`, capacity 45, 1,105 births, nine IVs)
+  and after (`vm1-20261215-160413`, capacity 60, 1,100 births, eight IVs).
+  Every IV matched and all 48 and 57 picker leases respectively transferred.
+  These runs exercised no extra mission requests.
+
+To cross 45 with the same budgets, both builds drove probe 3 with a
+temporary Lua script calling `TrafficSpooler.RequestMissionVehicle` at
+cockpit tick 36 for eight vanilla IDs (127, 188, 190, 207, 226, 227, 238,
+241), then `ReleaseMissionVehicle` at tick 210 for the same IDs. IV choices
+were native and could differ between runs.
+
+* Before (`vm1-20261215-161550`), ED, EF and model audio peaked at 52.
+  The spec map stopped at 45. Eight of 88 registrations found 45 used and
+  left 45 used (207, 226, 227, 238, 241, 444, 233, 234). Of 991 births,
+  13 were IVs. At 16:18:19 all three requests for 233 spawned model 3.
+  At 16:18:49–50 all three for 234 did too. The 12 fallback lookups came
+  in pairs at `007EBB72` and `008D1407` for those six births.
+* After (`vm1-20261215-161150`), all four maps peaked at 52. All 95
+  registrations added a spec, including 26 above 45, covering 19 distinct
+  package IDs above 45. All 50 releases removed a spec. The eight mission
+  unloads brought the count from 52 to 44. The flag count, map size and
+  list walk agreed on all 145 changes. There were 1,092 births and zero
+  lookup fallbacks. All 15 IV births matched, eight above 45. At 16:14:28
+  package 53 (FM4 ALF_GTA_65) took the count from 51 to 52. At 16:14:59
+  vanilla 237 did the same. Each resolved to itself for three IV births
+  at 52. The two model-3 births were a picker selection and the probe.
+
 The 40-model ambient-roster bound is retained. Traffic Extension's separate
 50-entry notification, parked-cache and replay-snapshot findings concern
 larger rosters; expanding them is outside this fix. The 35-slot default
