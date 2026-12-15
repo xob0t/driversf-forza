@@ -519,7 +519,7 @@ def _header_matches_poses(
     min_tip = max((v.position for v in poses["min"].lod0_vertices), key=lambda p: math.dist(p, pivot))
     max_tip = max((v.position for v in max_sec.lod0_vertices), key=lambda p: math.dist(p, pivot))
     if math.dist(min_tip, max_tip) <= 1e-6:
-        return False
+        return True  # identical min/max poses cannot refute a valid header
     rot_tip = rotate_about(min_tip, pivot, normal, sweep_deg)
     return math.dist(rot_tip, max_tip) < math.dist(rot_tip, min_tip)
 

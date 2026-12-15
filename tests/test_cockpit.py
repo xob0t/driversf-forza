@@ -941,8 +941,8 @@ def test_header_gauge_uses_forza_pivot_and_sweep_and_falls_back_on_sentinel():
     hdr_ccw = carbin.HeaderGauge(pivot, (0.0, 0.0, -1.0), math.radians(-224.0))
     g_ccw = cockpit.header_gauge("tach", poses_ccw, hdr_ccw)
     assert g_ccw is not None and abs(g_ccw.sweep_deg - (-224.0)) < 1e-6
-    # Degenerate (identical) poses must not override a valid tilted header axis.
-    same = {"min": _needle_pose("tach_min", 0), "mid": _needle_pose("tach_mid", 0)}
+    # Degenerate (identical) poses must not override a valid tilted header axis or discard the header.
+    same = {k: _needle_pose(f"tach_{k}", 0) for k in ("min", "mid", "max")}
     tilted = carbin.HeaderGauge(pivot, (0.0, 0.6, -0.8), math.radians(240.0))
     g_tilt = cockpit.header_gauge("tach", same, tilted)
     assert g_tilt is not None and abs(g_tilt.normal[1] - (-0.6)) < 1e-6 and abs(g_tilt.normal[2] - (-0.8)) < 1e-6
