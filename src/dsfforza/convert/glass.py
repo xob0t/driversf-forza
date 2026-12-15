@@ -37,7 +37,6 @@ import contextlib
 import itertools
 import math
 import re
-import struct
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -311,66 +310,185 @@ def _distance(q, p) -> float:
     return best
 
 
-def _bin_pane_tris(tris, s0: float, t0: float, touch, cells) -> None:
+def _build_csr(flat_idx, tri_k, total_cells: int):
+    """Build (starts, ends, tris, occ_flat) CSR lists from parallel cell/triangle arrays."""
+    import numpy as np
+
+    if len(flat_idx) == 0:
+        zeros = [0] * total_cells
+        return zeros, zeros, [], np.empty(0, dtype=np.int32)
+    order = np.argsort(flat_idx, kind="stable")
+    sf = flat_idx[order]
+    sk = tri_k[order]
+    counts = np.bincount(sf, minlength=total_cells)
+    ends = np.cumsum(counts)
+    starts = ends - counts
+    occ_flat = np.flatnonzero(counts).astype(np.int32)
+    return starts.tolist(), ends.tolist(), sk.tolist(), occ_flat
+
+
+def _bin_pane_csr(tris, s0: float, t0: float):
+    """Vectorized triangle-to-cell binning returning CSR arrays for touch and cells."""
+    import numpy as np
+
+    n = len(tris)
+    q = np.array([t[0] for t in tris], dtype=np.float64)  # (n, 3, 2)
+    ax, ay = q[:, 0, 0], q[:, 0, 1]
+    bx, by = q[:, 1, 0], q[:, 1, 1]
+    cx, cy = q[:, 2, 0], q[:, 2, 1]
     inv_cell = 1.0 / CELL
-    for k, (q, _, _) in enumerate(tris):
-        (ax, ay), (bx, by), (cx, cy) = q
-        min_x = ax if ax <= bx and ax <= cx else (bx if bx <= cx else cx)
-        max_x = ax if ax >= bx and ax >= cx else (bx if bx >= cx else cx)
-        min_y = ay if ay <= by and ay <= cy else (by if by <= cy else cy)
-        max_y = ay if ay >= by and ay >= cy else (by if by >= cy else cy)
-        i0, i1 = int((min_x - s0) * inv_cell), int((max_x - s0) * inv_cell)
-        j0, j1 = int((min_y - t0) * inv_cell), int((max_y - t0) * inv_cell)
-        d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        valid_d = abs(d_bary) >= 1e-12
-        if valid_d:
-            inv_d = 1.0 / d_bary
-            by_cy, cx_bx = by - cy, cx - bx
-            cy_ay, ax_cx = cy - ay, ax - cx
-        for i in range(i0, i1 + 1):
-            px_c = s0 + (i + 0.5) * CELL - cx
-            if valid_d:
-                u_x = by_cy * px_c
-                v_x = cy_ay * px_c
-            for j in range(j0, j1 + 1):
-                key = (i, j)
-                touch[key].append(k)
-                if valid_d:
-                    py_c = t0 + (j + 0.5) * CELL - cy
-                    u = (u_x + cx_bx * py_c) * inv_d
-                    if u >= -1e-6:
-                        v = (v_x + ax_cx * py_c) * inv_d
-                        if v >= -1e-6 and (1.0 - u - v) >= -1e-6:
-                            cells[key].append(k)
+    i0 = ((np.minimum(np.minimum(ax, bx), cx) - s0) * inv_cell).astype(np.int64)
+    i1 = ((np.maximum(np.maximum(ax, bx), cx) - s0) * inv_cell).astype(np.int64)
+    j0 = ((np.minimum(np.minimum(ay, by), cy) - t0) * inv_cell).astype(np.int64)
+    j1 = ((np.maximum(np.maximum(ay, by), cy) - t0) * inv_cell).astype(np.int64)
+    span_i, span_j = int(i1.max()), int(j1.max())
+    gw, gh = span_i + 1, span_j + 1
+    bw = i1 - i0 + 1
+    bh = j1 - j0 + 1
+    size = bw * bh
+    d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    valid_d = np.abs(d_bary) >= 1e-12
+    inv_d = np.where(valid_d, 1.0 / np.where(valid_d, d_bary, 1.0), 0.0)
+    by_cy, cx_bx = by - cy, cx - bx
+    cy_ay, ax_cx = cy - ay, ax - cx
+
+    t_flats, t_ks, c_flats, c_ks = [], [], [], []
+    done = 0
+    chunk = 1 << 18
+    while done < n:
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
+        sel = np.arange(done, end, dtype=np.int64)
+        done = end
+        k_sz = size[sel]
+        tri = np.repeat(sel, k_sz)
+        local = np.arange(int(k_sz.sum()), dtype=np.int64) - np.repeat(np.cumsum(k_sz) - k_sz, k_sz)
+        bht = bh[tri]
+        ci = i0[tri] + local // bht
+        cj = j0[tri] + local % bht
+        flat = ci * gh + cj
+        t_flats.append(flat)
+        t_ks.append(tri)
+        vd = valid_d[tri]
+        if vd.any():
+            px_c = s0 + (ci + 0.5) * CELL - cx[tri]
+            py_c = t0 + (cj + 0.5) * CELL - cy[tri]
+            inv_dt = inv_d[tri]
+            u = (by_cy[tri] * px_c + cx_bx[tri] * py_c) * inv_dt
+            v = (cy_ay[tri] * px_c + ax_cx[tri] * py_c) * inv_dt
+            hit = vd & (u >= -1e-6) & (v >= -1e-6) & ((1.0 - u - v) >= -1e-6)
+            if hit.any():
+                c_flats.append(flat[hit])
+                c_ks.append(tri[hit])
+    total = gw * gh
+    tf = t_flats[0] if len(t_flats) == 1 else np.concatenate(t_flats)
+    tk = t_ks[0] if len(t_ks) == 1 else np.concatenate(t_ks)
+    t_csr = _build_csr(tf, tk, total)
+    if c_flats:
+        cf = c_flats[0] if len(c_flats) == 1 else np.concatenate(c_flats)
+        ck = c_ks[0] if len(c_ks) == 1 else np.concatenate(c_ks)
+        c_csr = _build_csr(cf, ck, total)
+    else:
+        c_csr = ([0] * total, [0] * total, [], np.empty(0, dtype=np.int32))
+    return (span_i, span_j), gw, gh, t_csr, c_csr
 
 
-def _pane_filled_cells(cells) -> set[tuple[int, int]]:
-    """Fill interior holes of a pane's occupied cells by flood-filling outside from (0, 0)."""
-    ni = max(i for i, _ in cells) + 3
-    nj = max(j for _, j in cells) + 3
-    gw, gh = ni + 2, nj + 2
-    occ = bytearray(gw * gh)
-    for ci, cj in cells:
+def _pane_filled_grid(c_ci, c_cj):
+    """Fill interior holes of occupied cells by flood-filling outside from (0, 0).
+    Returns (filled_2d boolean array of shape (ni + 1, nj + 1), filled_set)."""
+    import numpy as np
+
+    ni = int(c_ci.max()) + 3
+    nj = int(c_cj.max()) + 3
+    # Grid covers [-1..ni] x [-1..nj] plus a 1-cell sentinel border on all sides so
+    # the DFS needs no bounds checks or divmod.
+    sw, sh = ni + 4, nj + 4
+    blocked = bytearray(sw * sh)
+    # Mark sentinel border as blocked (1).
+    blocked[:sh] = b"\x01" * sh
+    blocked[(sw - 1) * sh :] = b"\x01" * sh
+    for r in range(1, sw - 1):
+        base = r * sh
+        blocked[base] = 1
+        blocked[base + sh - 1] = 1
+    for ci, cj in zip(c_ci.tolist(), c_cj.tolist(), strict=True):
         if -1 <= ci <= ni and -1 <= cj <= nj:
-            occ[(ci + 1) * gh + (cj + 1)] = 1
-    out_grid = bytearray(gw * gh)
-    start_idx = gh + 1  # (0, 0)
-    if not occ[start_idx]:
-        out_grid[start_idx] = 1
-        todo = [start_idx]
+            blocked[(ci + 2) * sh + (cj + 2)] = 1
+    start = 2 * sh + 2  # (0, 0)
+    out = bytearray(sw * sh)
+    if not blocked[start]:
+        out[start] = 1
+        todo = [start]
+        push = todo.append
+        pop = todo.pop
         while todo:
-            idx = todo.pop()
-            ii, jj = divmod(idx, gh)
-            for nb in (
-                idx + gh if ii + 1 < gw else -1,
-                idx - gh if ii > 0 else -1,
-                idx + 1 if jj + 1 < gh else -1,
-                idx - 1 if jj > 0 else -1,
-            ):
-                if nb >= 0 and not out_grid[nb] and not occ[nb]:
-                    out_grid[nb] = 1
-                    todo.append(nb)
-    return {(i, j) for i in range(ni + 1) for j in range(nj + 1) if not out_grid[(i + 1) * gh + 1 + j]}
+            idx = pop()
+            nb = idx + sh
+            if not blocked[nb] and not out[nb]:
+                out[nb] = 1
+                push(nb)
+            nb = idx - sh
+            if not blocked[nb] and not out[nb]:
+                out[nb] = 1
+                push(nb)
+            nb = idx + 1
+            if not blocked[nb] and not out[nb]:
+                out[nb] = 1
+                push(nb)
+            nb = idx - 1
+            if not blocked[nb] and not out[nb]:
+                out[nb] = 1
+                push(nb)
+    out_arr = np.frombuffer(out, dtype=np.uint8).reshape(sw, sh)
+    filled_2d = out_arr[2 : ni + 3, 2 : nj + 3] == 0
+    fi, fj = np.nonzero(filled_2d)
+    filled = set(zip(fi.tolist(), fj.tolist(), strict=True))
+    return filled_2d, filled
+
+
+def _pane_rim(filled_2d, s0: float, t0: float) -> list:
+    """Rim cell centres and inward unit directions from a filled occupancy array."""
+    import numpy as np
+
+    h, w = filled_2d.shape
+    pad = np.pad(filled_2d, 4)
+    interior = (
+        filled_2d
+        & pad[5 : h + 5, 4 : w + 4]
+        & pad[3 : h + 3, 4 : w + 4]
+        & pad[4 : h + 4, 5 : w + 5]
+        & pad[4 : h + 4, 3 : w + 3]
+    )
+    ri, rj = np.nonzero(filled_2d & ~interior)
+    if not len(ri):
+        return []
+    ds = np.zeros(len(ri), dtype=np.int32)
+    dt = np.zeros(len(ri), dtype=np.int32)
+    for di in range(-4, 5):
+        pi = ri + 4 + di
+        for dj in range(-4, 5):
+            if di == 0 and dj == 0:
+                continue
+            hit = pad[pi, rj + 4 + dj]
+            if di:
+                ds += hit * di
+            if dj:
+                dt += hit * dj
+    rim = []
+    for i, j, s_val, t_val in zip(ri.tolist(), rj.tolist(), ds.tolist(), dt.tolist(), strict=True):
+        length = math.hypot(s_val, t_val)
+        if length > 1e-6:
+            rim.append(((s0 + (i + 0.5) * CELL, t0 + (j + 0.5) * CELL), (s_val / length, t_val / length)))
+    rim.sort()
+    return rim
+
+
+def _ring_offsets(r: int) -> tuple[tuple[int, int], ...]:
+    if r == 0:
+        return ((0, 0),)
+    return tuple((di, dj) for di in range(-r, r + 1) for dj in ((-r, r) if abs(di) != r else range(-r, r + 1)))
+
+
+_SMALL_RINGS = tuple(_ring_offsets(r) for r in range(4))
 
 
 class _Pane:
@@ -385,8 +503,17 @@ class _Pane:
             if abs((q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[1][1] - q[0][1]) * (q[2][0] - q[0][0])) < 1e-9:
                 continue  # edge-on (the glass's thickness rim)
             self.tris.append((q, pts, normals))
-        self.cells: dict[tuple[int, int], list[int]] = defaultdict(list)
-        self.touch: dict[tuple[int, int], list[int]] = defaultdict(list)  # cells each triangle's box reaches
+        self._gw = self._gh = 0
+        self._t_starts: list[int] = []
+        self._t_ends: list[int] = []
+        self._t_tris: list[int] = []
+        self._c_starts: list[int] = []
+        self._c_ends: list[int] = []
+        self._c_tris: list[int] = []
+        self._t_ci = self._t_cj = self._t_flat = None
+        self._c_ci = self._c_cj = self._c_flat = None
+        self._past_cache: dict[tuple[float, float], float] = {}
+        self._lift_cache: dict[tuple[float, float], object] = {}
         self.span = (0, 0)
         if not self.tris:
             self.s0 = self.t0 = 0.0
@@ -394,9 +521,12 @@ class _Pane:
             return
         self.s0 = min(x for q, _, _ in self.tris for x, _ in q) - 2 * CELL
         self.t0 = min(y for q, _, _ in self.tris for _, y in q) - 2 * CELL
-        _bin_pane_tris(self.tris, self.s0, self.t0, self.touch, self.cells)
-        self.span = (max(i for i, _ in self.touch), max(j for _, j in self.touch))
-        if not self.cells:
+        self.span, self._gw, self._gh, t_csr, c_csr = _bin_pane_csr(self.tris, self.s0, self.t0)
+        self._t_starts, self._t_ends, self._t_tris, self._t_flat = t_csr
+        self._c_starts, self._c_ends, self._c_tris, self._c_flat = c_csr
+        self._t_ci, self._t_cj = self._t_flat // self._gh, self._t_flat % self._gh
+        self._c_ci, self._c_cj = self._c_flat // self._gh, self._c_flat % self._gh
+        if not len(self._c_flat):
             # Every triangle too small to cover a cell centre (a sliver of lamp
             # glass): no area, so the window gets its surface only (max() over
             # the empty grid would raise).
@@ -405,30 +535,10 @@ class _Pane:
         # Outside = empty cells reachable from the grid's border; gaps inside the
         # pane (cracks between Forza triangles, cut-outs) count as glass, so
         # neither rim shards nor crack stops appear in the middle of a window.
-        filled = _pane_filled_cells(self.cells)
+        filled_2d, filled = _pane_filled_grid(self._c_ci, self._c_cj)
         self.filled = filled
         self.area = len(filled) * CELL * CELL
-        self.rim = []  # (cell centre, unit direction into the window)
-        filled_contains = filled.__contains__
-        for i, j in filled:
-            if (
-                filled_contains((i + 1, j))
-                and filled_contains((i - 1, j))
-                and filled_contains((i, j + 1))
-                and filled_contains((i, j - 1))
-            ):
-                continue
-            ds = dt = 0.0
-            for di in range(-4, 5):
-                ii = i + di
-                for dj in range(-4, 5):
-                    if filled_contains((ii, j + dj)):
-                        ds += di
-                        dt += dj
-            length = math.hypot(ds, dt)
-            if length > 1e-6:
-                self.rim.append(((self.s0 + (i + 0.5) * CELL, self.t0 + (j + 0.5) * CELL), (ds / length, dt / length)))
-        self.rim.sort()
+        self.rim = _pane_rim(filled_2d, self.s0, self.t0)
 
     def _i(self, s):
         return int((s - self.s0) / CELL)
@@ -442,59 +552,181 @@ class _Pane:
     def inside(self, p) -> bool:
         return (self._i(p[0]), self._j(p[1])) in self.filled
 
-    def _rings(self, i, j):
-        """(r, cells at Chebyshev distance r from cell (i, j)) for r = 0, 1, ... until
-        the rings cover the whole grid."""
-        last = max(abs(i), abs(i - self.span[0]), abs(j), abs(j - self.span[1]))
-        for r in range(last + 1):
-            yield (
-                r,
-                [(i + di, j + dj) for di in range(-r, r + 1) for dj in ((-r, r) if abs(di) != r else range(-r, r + 1))],
-            )
+    def _touch_has(self, i: int, j: int) -> bool:
+        if 0 <= i < self._gw and 0 <= j < self._gh:
+            flat = i * self._gh + j
+            return self._t_starts[flat] < self._t_ends[flat]
+        return False
 
     def past(self, p) -> float:
         """How far plane point p lies outside the window's glass, in metres: 0 on a
         triangle or in a gap the pane counts as glass (a filled cell no triangle
         reaches), else the distance to the nearest triangle (inf without glass)."""
-        i, j = self._i(p[0]), self._j(p[1])
-        if (i, j) in self.filled and (i, j) not in self.touch:
-            return 0.0
-        best = math.inf
-        for r, ring in self._rings(i, j):
+        key = (p[0], p[1])
+        cached = self._past_cache.get(key)
+        if cached is not None:
+            return cached
+        res = self._past_uncached(p)
+        self._past_cache[key] = res
+        return res
+
+    def _past_cell_dist(self, flat: int, p, best: float, seen_k: set[int]) -> float:
+        tris = self.tris
+        tris_idx = self._t_tris
+        for pos in range(self._t_starts[flat], self._t_ends[flat]):
+            k = tris_idx[pos]
+            if k not in seen_k:
+                seen_k.add(k)
+                d = _distance(tris[k][0], p)
+                if d < best:
+                    best = d
+                    if best == 0.0:
+                        return 0.0
+        return best
+
+    def _past_far(self, i: int, j: int, p, best: float, seen_k: set[int]) -> float:
+        import numpy as np
+
+        cheb = np.maximum(np.abs(self._t_ci - i), np.abs(self._t_cj - j))
+        far = np.flatnonzero(cheb >= 3)
+        if not len(far):
+            return best
+        far_r = cheb[far]
+        order = np.argsort(far_r)
+        far_sorted, r_sorted = far[order], far_r[order]
+        flats = self._t_flat
+        idx, nf = 0, len(far_sorted)
+        while idx < nf:
+            r = int(r_sorted[idx])
             if (r - 1) * CELL >= best:
-                break  # p lies in its own cell: a triangle first reached in ring r is (r - 1) cells away
-            for k in {k for c in ring for k in self.touch.get(c, ())}:
-                best = min(best, _distance(self.tris[k][0], p))
+                break
+            end = idx + 1
+            while end < nf and r_sorted[end] == r:
+                end += 1
+            for m in range(idx, end):
+                best = self._past_cell_dist(int(flats[far_sorted[m]]), p, best, seen_k)
                 if best == 0.0:
                     return 0.0
+            idx = end
         return best
+
+    def _past_uncached(self, p) -> float:
+        if not self.tris:
+            return math.inf
+        i, j = self._i(p[0]), self._j(p[1])
+        if (i, j) in self.filled and not self._touch_has(i, j):
+            return 0.0
+        best = math.inf
+        seen_k: set[int] = set()
+        gw, gh = self._gw, self._gh
+        for r in range(3):
+            if (r - 1) * CELL >= best:
+                return best
+            for di, dj in _SMALL_RINGS[r]:
+                ci, cj = i + di, j + dj
+                if 0 <= ci < gw and 0 <= cj < gh:
+                    best = self._past_cell_dist(ci * gh + cj, p, best, seen_k)
+                    if best == 0.0:
+                        return 0.0
+        if best <= 2 * CELL:
+            return best
+        return self._past_far(i, j, p, best, seen_k)
+
+    def _eval_lift(self, k: int, p, best):
+        q, pts, normals = self.tris[k]
+        w = _bary(q, p)
+        if w is None:
+            return best
+        w0, w1, w2 = w
+        mn = w0 if w0 <= w1 else w1
+        mn = min(mn, w2)
+        miss = -mn if mn < 0.0 else 0.0
+        p0, p1, p2 = pts
+        pos = (
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            w0 * p0[2] + w1 * p1[2] + w2 * p2[2],
+        )
+        out = self.out
+        key = (round(miss, 4), pos[0] * out[0] + pos[1] * out[1] + pos[2] * out[2])
+        if best is not None and not (key < best[0]):
+            return best
+        c0 = w0 if w0 > 0.0 else 0.0
+        c1 = w1 if w1 > 0.0 else 0.0
+        c2 = w2 if w2 > 0.0 else 0.0
+        total = (c0 + c1 + c2) or 1.0
+        c0, c1, c2 = c0 / total, c1 / total, c2 / total
+        n0, n1, n2 = normals
+        nrm = _unit(
+            (
+                c0 * n0[0] + c1 * n1[0] + c2 * n2[0],
+                c0 * n0[1] + c1 * n1[1] + c2 * n2[1],
+                c0 * n0[2] + c1 * n1[2] + c2 * n2[2],
+            )
+        )
+        return (key, pos, nrm or out)
 
     def lift(self, p):
         """(position, normal) on the glass under plane point p, LIFT inside it;
         outside the pane the plane of the nearest triangle (within three cells,
         else the first one found further out) is extended. Where the glass has
         two layers, the inner one."""
+        key = (p[0], p[1])
+        if key in self._lift_cache:
+            return self._lift_cache[key]
+        res = self._lift_uncached(p)
+        self._lift_cache[key] = res
+        return res
+
+    def _lift_uncached(self, p):
+        import numpy as np
+
+        if self._c_flat is None or not len(self._c_flat):
+            return None
         i, j = self._i(p[0]), self._j(p[1])
         best = None
-        for r, ring in self._rings(i, j):
-            if best is not None and (best[0][0] == 0 or r >= 4):
+        seen_k: set[int] = set()
+        gw, gh = self._gw, self._gh
+        starts, ends, tris_idx = self._c_starts, self._c_ends, self._c_tris
+        for r in range(4):
+            if best is not None and best[0][0] == 0:
                 break
-            seen = set()
-            for c in ring:
-                seen.update(self.cells.get(c, ()))
-            for k in seen:
-                q, pts, normals = self.tris[k]
-                w = _bary(q, p)
-                if w is None:
-                    continue
-                miss = max(0.0, -min(w))
-                pos = tuple(sum(w[n] * pts[n][c] for n in range(3)) for c in range(3))
-                wc = [max(0.0, x) for x in w]
-                total = sum(wc) or 1.0
-                nrm = _unit(tuple(sum(wc[n] / total * normals[n][c] for n in range(3)) for c in range(3)))
-                key = (round(miss, 4), _dot(pos, self.out))
-                if best is None or key < best[0]:
-                    best = (key, pos, nrm or self.out)
+            ring_k: set[int] = set()
+            for di, dj in _SMALL_RINGS[r]:
+                ci, cj = i + di, j + dj
+                if 0 <= ci < gw and 0 <= cj < gh:
+                    flat = ci * gh + cj
+                    a, b = starts[flat], ends[flat]
+                    if a < b:
+                        ring_k.update(tris_idx[a:b])
+            ring_k -= seen_k
+            seen_k |= ring_k
+            for k in sorted(ring_k):
+                best = self._eval_lift(k, p, best)
+        if best is None:
+            cheb = np.maximum(np.abs(self._c_ci - i), np.abs(self._c_cj - j))
+            far = np.flatnonzero(cheb >= 4)
+            if len(far):
+                far_r = cheb[far]
+                order = np.argsort(far_r)
+                far_sorted = far[order]
+                r_sorted = far_r[order]
+                flats = self._c_flat
+                idx, nf = 0, len(far_sorted)
+                while idx < nf and best is None:
+                    r = int(r_sorted[idx])
+                    end = idx + 1
+                    while end < nf and r_sorted[end] == r:
+                        end += 1
+                    ring_k = set()
+                    for m in range(idx, end):
+                        flat = int(flats[far_sorted[m]])
+                        ring_k.update(tris_idx[starts[flat] : ends[flat]])
+                    ring_k -= seen_k
+                    seen_k |= ring_k
+                    for k in sorted(ring_k):
+                        best = self._eval_lift(k, p, best)
+                    idx = end
         if best is None:
             return None
         _, pos, nrm = best
@@ -694,28 +926,72 @@ def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[Ho
     (HostWindow.exterior) that faces like it (_sideways) and, for side glass,
     lies on its side: a record can hold the glass's edge strips, or the
     chassis record several panes."""
+    import numpy as np
+
     from dsfforza.convert.damage import load_mesh
-    from dsfforza.convert.damage.core import _angles_of, _normal_of
     from dsfforza.formats import vehicle_mesh as vm
 
     mesh = load_mesh(stream, vehc)
     chosen = {k for lod in mesh.parts[0].lods if lod.mask == 64 for k in lod.submodels}
     groups: dict[tuple, list] = defaultdict(list)
+    vb_cache: dict = {}
+    two_pi = 2.0 * math.pi
     for k in sorted(chosen):
         sub = mesh.submodels[k]
         vb = mesh.vertex_buffers.get(sub.vertex_buffer)
         if sub.material != INTERIOR_GLASS or vb is None:
             continue
-        ib = mesh.index_buffers[sub.index_buffer]
-        e0, e5, e8, e9 = vb.elements[0], vb.element(5), vb.element(8), vb.element(9)
-        for t in range(sub.first_index, sub.first_index + sub.index_count, 3):
-            idx = [sub.base_vertex + struct.unpack_from("<H", ib, (t + j) * 2)[0] for j in range(3)]
-            pts = tuple(vm.position(vb, i) for i in idx)
-            uvs = tuple(tuple(vb.read(e8, i)[:2]) for i in idx)
-            skies = tuple(vb.read(e0, i)[3] / 4096 for i in idx)
-            # Semantic 5 bytes 0, 1: the normal's angles, decoded as the vertex shader does.
-            normals = tuple(_normal_of(*_angles_of(*vb.read(e5, i)[:2])) for i in idx) if e5 else None
-            groups[tuple(vb.read(e9, idx[0])[:2])].append((pts, uvs, skies, normals))
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        cached = vb_cache.get(vb.uid)
+        if cached is None:
+            raw0 = vm.element_array(vb, vb.elements[0]).astype(np.float64) * vm.POSITION_SCALE
+            pos_arr = raw0[:, :3]
+            sky_arr = raw0[:, 3]
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            e5 = vb.element(5)
+            if e5 is not None:
+                b5 = vm.element_array(vb, e5)[:, :2].astype(np.float64)
+                a0 = b5[:, 0] / 255.0 * two_pi - math.pi
+                a1 = b5[:, 1] / 255.0 * two_pi - math.pi
+                sa0 = np.sin(a0)
+                nrm_arr = np.column_stack((sa0 * np.sin(a1), np.cos(a0), sa0 * np.cos(a1)))
+            else:
+                nrm_arr = None
+            cached = (pos_arr, sky_arr, uv_arr, s9_arr, nrm_arr)
+            vb_cache[vb.uid] = cached
+        pos_arr, sky_arr, uv_arr, s9_arr, nrm_arr = cached
+        pts_l = pos_arr[tris].tolist()
+        uvs_l = uv_arr[tris].tolist()
+        sky_l = sky_arr[tris].tolist()
+        s9_l = s9_arr[tris[:, 0]].tolist()
+        nrm_l = nrm_arr[tris].tolist() if nrm_arr is not None else None
+        if nrm_l is not None:
+            for p, u, sk, s9, nrm in zip(pts_l, uvs_l, sky_l, s9_l, nrm_l, strict=True):
+                groups[(s9[0], s9[1])].append(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        ((u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])),
+                        (sk[0], sk[1], sk[2]),
+                        (
+                            (nrm[0][0], nrm[0][1], nrm[0][2]),
+                            (nrm[1][0], nrm[1][1], nrm[1][2]),
+                            (nrm[2][0], nrm[2][1], nrm[2][2]),
+                        ),
+                    )
+                )
+        else:
+            for p, u, sk, s9 in zip(pts_l, uvs_l, sky_l, s9_l, strict=True):
+                groups[(s9[0], s9[1])].append(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        ((u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])),
+                        (sk[0], sk[1], sk[2]),
+                        None,
+                    )
+                )
     windows = host_kinds(
         [
             HostWindow(s9, tris, [t for t in tris if interior_block(t[1]) not in (None, "surface")], car=car)
@@ -919,9 +1195,8 @@ def donor_library(stream) -> Donors:
 
                 with contextlib.suppress(OSError):
                     _fs.write_atomic(path, pickle.dumps(sets))
-        _LIBRARY[key] = (sets, interiors, exteriors)
-    sets, interiors, exteriors = _LIBRARY[key]
-    loaded: dict = {}
+        _LIBRARY[key] = (sets, interiors, exteriors, {})
+    sets, interiors, exteriors, loaded = _LIBRARY[key]
 
     def load(car, s9):
         hit = loaded.get(car)
@@ -1322,25 +1597,36 @@ def _which_slot(u: float, v: float, tol: float = 0.004) -> str | None:
 
 def _glass_triangles(stream, vehc, masks, materials=EXTERIOR_GLASS):
     """(uvs, s9 pairs, points) per glass triangle (`materials`) in part 0 of the given masks."""
+    import numpy as np
+
     from dsfforza.convert.damage import load_mesh
     from dsfforza.formats import vehicle_mesh as vm
 
     mesh = load_mesh(stream, vehc)
-    buffers, index_buffers, subs = mesh.vertex_buffers, mesh.index_buffers, mesh.submodels
+    buffers, subs = mesh.vertex_buffers, mesh.submodels
     chosen = {k for lod in mesh.parts[0].lods if lod.mask in masks for k in lod.submodels}
+    vb_cache: dict = {}
     for k in sorted(chosen):
         sub = subs[k]
         vb = buffers.get(sub.vertex_buffer)
         if sub.material not in materials or vb is None:
             continue
-        ib = index_buffers[sub.index_buffer]
-        e8, e9 = vb.element(8), vb.element(9)
-        for t in range(sub.first_index, sub.first_index + sub.index_count, 3):
-            idx = [sub.base_vertex + struct.unpack_from("<H", ib, (t + j) * 2)[0] for j in range(3)]
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        cached = vb_cache.get(vb.uid)
+        if cached is None:
+            pos_arr = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            cached = (pos_arr, uv_arr, s9_arr)
+            vb_cache[vb.uid] = cached
+        pos_arr, uv_arr, s9_arr = cached
+        for u, s9, p in zip(uv_arr[tris].tolist(), s9_arr[tris].tolist(), pos_arr[tris].tolist(), strict=True):
             yield (
-                [tuple(vb.read(e8, i)[:2]) for i in idx],
-                [tuple(vb.read(e9, i)[:2]) for i in idx],
-                [vm.position(vb, i) for i in idx],
+                [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
+                [(s9[0][0], s9[0][1]), (s9[1][0], s9[1][1]), (s9[2][0], s9[2][1])],
+                [(p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])],
             )
 
 

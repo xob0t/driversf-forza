@@ -242,6 +242,19 @@ class CockpitBinding:
             return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
         return self.texturing.sub_uv_fn(section, sub)
 
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        if sub.material.lower() in DIGITAL_TECHNIQUES:
+            key = ("display",) + DISPLAY_COLOUR
+            return None, self.texturing.solid_uv(key), None, (key,)
+        if (
+            FORCE_FLAT.match(sub.material)
+            or self._flat(section, sub)
+            or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
+        ):
+            key = ("flat",) + flat_colour(sub.material)
+            return None, self.texturing.solid_uv(key), None, (key,)
+        return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
+
     def triangle_uvs(self, section, sub, triangle_index, raw_uvs):
         if sub.material.lower() in DIGITAL_TECHNIQUES:
             key = ("display",) + DISPLAY_COLOUR

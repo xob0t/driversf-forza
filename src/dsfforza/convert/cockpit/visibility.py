@@ -184,16 +184,21 @@ def _face_parts(r, axis: int, sign: int, half: float) -> list[list[tuple]]:
 
 
 def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_cull: bool = False):
-    """_face_parts for many triangles at once: rel (T, 3, 3) eye-relative points.
+    """_face_parts for many triangles at once: rel (T, 3, 3) eye-relative points
+    (or a 3-tuple of contiguous (T, 3) coordinate arrays).
     Returns (parts (P, 3, 3) of screen (x, y, 1 / z), owner (P,) triangle index),
     ordered by triangle, then part. The same float operations as _face_parts; the
-    triangles crossing the near plane are clipped as _clip_near does (_clip_near_many).
+    triangles crossing the near plane are clipped as _clip_near_many does.
     With frustum_cull=True, whole triangles guaranteed outside [0, 2*half) are skipped
     before projection and sorting."""
     import numpy as np
 
     u_axis, v_axis = [a for a in range(3) if a != axis]
-    z = rel[:, :, axis] * sign
+    if isinstance(rel, tuple):
+        u_all, v_all, a_all = rel[u_axis], rel[v_axis], rel[axis]
+    else:
+        u_all, v_all, a_all = rel[:, :, u_axis], rel[:, :, v_axis], rel[:, :, axis]
+    z = a_all if sign == 1 else -a_all
     z0, z1, z2 = z[:, 0], z[:, 1], z[:, 2]
     live = np.maximum(np.maximum(z0, z1), z2) >= NEAR_PLANE
     if skip is not None:
@@ -202,8 +207,8 @@ def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_
     whole_mask = live & ~crossing
     if whole_mask.any():
         whole_idx = np.flatnonzero(whole_mask)
-        u_w = rel[whole_idx, :, u_axis]
-        v_w = rel[whole_idx, :, v_axis]
+        u_w = u_all[whole_idx]
+        v_w = v_all[whole_idx]
         z_w = z[whole_idx]
         if frustum_cull:
             zm = z_w * (1.0 + 2.0 / half)
@@ -215,26 +220,37 @@ def _screen_parts(rel, axis: int, sign: int, half: float, skip=None, *, frustum_
             )
             keep_w = ~off
             whole = whole_idx[keep_w]
-            uvz_w = np.stack((u_w[keep_w], v_w[keep_w], z_w[keep_w]), axis=-1)
+            u_w, v_w, z_w = u_w[keep_w], v_w[keep_w], z_w[keep_w]
         else:
             whole = whole_idx
-            uvz_w = np.stack((u_w, v_w, z_w), axis=-1)
     else:
         whole = np.empty(0, dtype=np.intp)
-        uvz_w = np.empty((0, 3, 3), dtype=np.float64)
+        u_w = v_w = z_w = np.empty((0, 3), dtype=np.float64)
     cross = np.flatnonzero(crossing)
     if len(cross):
-        face = np.stack((rel[cross, :, u_axis], rel[cross, :, v_axis], z[cross]), axis=-1)
+        uvz_w = np.empty((len(whole), 3, 3), dtype=np.float64)
+        uvz_w[..., 0] = u_w
+        uvz_w[..., 1] = v_w
+        uvz_w[..., 2] = z_w
+        face = np.empty((len(cross), 3, 3), dtype=np.float64)
+        face[..., 0] = u_all[cross]
+        face[..., 1] = v_all[cross]
+        face[..., 2] = z[cross]
         clipped, which = _clip_near_many(face)
         uvz = np.concatenate((uvz_w, clipped))
         owner = np.concatenate((whole, cross[which]))
         # By triangle, then part: an owner's parts are consecutive and in order.
         order = np.argsort(owner, kind="stable")
         uvz, owner = uvz[order], owner[order]
+        u, v, zz = uvz[..., 0], uvz[..., 1], uvz[..., 2]
     else:
-        uvz, owner = uvz_w, whole
-    u, v, zz = uvz[..., 0], uvz[..., 1], uvz[..., 2]
-    return np.stack((half + half * u / zz, half - half * v / zz, 1 / zz), axis=-1), owner
+        owner = whole
+        u, v, zz = u_w, v_w, z_w
+    out = np.empty((len(owner), 3, 3), dtype=np.float64)
+    out[..., 0] = half + half * u / zz
+    out[..., 1] = half - half * v / zz
+    out[..., 2] = 1 / zz
+    return out, owner
 
 
 def _clip_near_many(face):
@@ -271,6 +287,56 @@ def _clip_near_many(face):
 RASTER_TILE = 8  # largest tile side of _raster, in pixels
 
 
+def _cull_tiles_4corner(p, tx, ty, side_w: int, side_h: int, x1, y1, px, py, qx, qy, rx, ry, area):
+    """Exact conservative 4-corner affine reject for tiles with side_w * side_h >= 16.
+    Since w0, w1, w2 are affine functions of (xc, yc), if all 4 corners of the clamped
+    tile box have w_i < -1e-9, no pixel centre inside the tile can have w_i >= 0."""
+    import numpy as np
+
+    cx0 = tx + 0.5
+    cx1 = np.minimum(tx + (side_w - 1), x1[p] - 1) + 0.5
+    cy0 = ty + 0.5
+    cy1 = np.minimum(ty + (side_h - 1), y1[p] - 1) + 0.5
+    xc = np.stack((cx0, cx1), axis=0)  # (2, T)
+    yc = np.stack((cy0, cy1), axis=0)  # (2, T)
+    qx_c, rx_c, px_c = (qx[p] - xc)[None], (rx[p] - xc)[None], (px[p] - xc)[None]
+    ry_c, qy_c, py_c = (ry[p] - yc)[:, None], (qy[p] - yc)[:, None], (py[p] - yc)[:, None]
+    a = area[p]
+    w0 = (qx_c * ry_c - qy_c * rx_c) / a
+    w1 = (rx_c * py_c - ry_c * px_c) / a
+    w2 = 1.0 - w0 - w1
+    eps = -1e-9
+    keep = (w0.max(axis=(0, 1)) >= eps) & (w1.max(axis=(0, 1)) >= eps) & (w2.max(axis=(0, 1)) >= eps)
+    return keep
+
+
+def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution, covered, frags_k, frags_w, frags_n):
+    import numpy as np
+
+    x = x0[p]
+    y = y0[p]
+    xc, yc = x + 0.5, y + 0.5
+    qx_xc, rx_xc, px_xc = qx[p] - xc, rx[p] - xc, px[p] - xc
+    ry_yc, qy_yc, py_yc = ry[p] - yc, qy[p] - yc, py[p] - yc
+    a = area[p]
+    w0 = (qx_xc * ry_yc - qy_yc * rx_xc) / a
+    w1 = (rx_xc * py_yc - ry_yc * px_xc) / a
+    w2 = np.subtract(1, w0)
+    w2 -= w1
+    f = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))
+    if not len(f):
+        return
+    n = p[f]
+    covered[n] = True
+    w = w0[f] * pw[n] + w1[f] * qw[n] + w2[f] * rw[n]
+    keep = w > 0
+    if keep.any():
+        fk = f[keep]
+        frags_k.append(y[fk] * resolution + x[fk])
+        frags_w.append(w[keep])
+        frags_n.append(n[keep])
+
+
 def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16):
     """Rasterise screen parts (from _screen_parts) into `depth` (1 / z, larger is
     nearer; a flat float array of resolution**2) and, if given, `ids` (the owner
@@ -295,10 +361,10 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     qx, qy, qw = parts[:, 1, 0], parts[:, 1, 1], parts[:, 1, 2]
     rx, ry, rw = parts[:, 2, 0], parts[:, 2, 1], parts[:, 2, 2]
     # int() truncates toward zero, as np.trunc does.
-    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int64)
-    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int64)
-    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int64)
-    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int64)
+    x0 = np.maximum(np.trunc(np.minimum(np.minimum(px, qx), rx)), 0).astype(np.int32)
+    x1 = np.minimum(np.trunc(np.maximum(np.maximum(px, qx), rx)) + 1, resolution).astype(np.int32)
+    y0 = np.maximum(np.trunc(np.minimum(np.minimum(py, qy), ry)), 0).astype(np.int32)
+    y1 = np.minimum(np.trunc(np.maximum(np.maximum(py, qy), ry)) + 1, resolution).astype(np.int32)
     bbox = (x0 < x1) & (y0 < y1)
     area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
     drawn = np.flatnonzero(bbox & ~(np.abs(area) < 1e-12))
@@ -319,19 +385,55 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
             sel = np.flatnonzero((tw == side_w) & (th == side_h))
             if not len(sel):
                 continue
+            single_tile = bool((nx[sel] == 1).all() and (ny[sel] == 1).all())
+            if side_w == 1 and side_h == 1 and single_tile:
+                _raster_1x1(
+                    drawn[sel],
+                    x0,
+                    y0,
+                    px,
+                    py,
+                    pw,
+                    qx,
+                    qy,
+                    qw,
+                    rx,
+                    ry,
+                    rw,
+                    area,
+                    resolution,
+                    covered,
+                    frags_k,
+                    frags_w,
+                    frags_n,
+                )
+                continue
             # One work item per tile: (part, tile column, tile row).
-            count = nx[sel] * ny[sel]
-            item_part = np.repeat(drawn[sel], count)
-            local = np.arange(len(item_part), dtype=np.int64) - np.repeat(np.cumsum(count) - count, count)
-            item_nx = np.repeat(nx[sel], count)
-            item_x = x0[item_part] + (local % item_nx) * side_w
-            item_y = y0[item_part] + (local // item_nx) * side_h
+            if single_tile:
+                item_part = drawn[sel]
+                item_x = x0[item_part]
+                item_y = y0[item_part]
+            else:
+                count = nx[sel] * ny[sel]
+                item_part = np.repeat(drawn[sel], count)
+                local = np.arange(len(item_part), dtype=np.int32) - np.repeat(np.cumsum(count) - count, count)
+                item_nx = np.repeat(nx[sel], count)
+                item_x = x0[item_part] + (local % item_nx) * side_w
+                item_y = y0[item_part] + (local // item_nx) * side_h
+                if side_w * side_h >= 16:
+                    keep_t = _cull_tiles_4corner(
+                        item_part, item_x, item_y, side_w, side_h, x1, y1, px, py, qx, qy, rx, ry, area
+                    )
+                    if not keep_t.any():
+                        continue
+                    item_part, item_x, item_y = item_part[keep_t], item_x[keep_t], item_y[keep_t]
             step = max(1, chunk // (side_w * side_h))
-            cols, rows = np.arange(side_w, dtype=np.int64), np.arange(side_h, dtype=np.int64)
+            cols, rows = np.arange(side_w, dtype=np.int32), np.arange(side_h, dtype=np.int32)
             shift_w = side_w.bit_length() - 1
             for start in range(0, len(item_part), step):
                 # Arrays are (rows, columns, tiles): the tile axis innermost and contiguous.
                 p = item_part[start : start + step]
+                m_tiles = len(p)
                 x = cols[:, None] + item_x[start : start + step]  # (columns, tiles)
                 y = rows[:, None] + item_y[start : start + step]  # (rows, tiles)
                 xc, yc = x + 0.5, y + 0.5
@@ -347,7 +449,7 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 w1 = rx_xc * py_yc
                 w1 -= ry_yc * px_xc
                 w1 /= a
-                w2 = np.subtract(1, w0)
+                w2 = np.subtract(1.0, w0)
                 w2 -= w1
                 inside = w0 >= 0
                 inside &= w1 >= 0
@@ -355,15 +457,16 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 f = np.flatnonzero(inside)
                 if not len(f):
                     continue
-                rc, t = np.divmod(f, len(p))  # f = (row * side_w + column) * tiles + tile
+                rc, t = np.divmod(f, m_tiles)
                 n = p[t]
                 covered[n] = True
                 w = w0.ravel()[f] * pw[n] + w1.ravel()[f] * qw[n] + w2.ravel()[f] * rw[n]
                 keep = w > 0
-                rc, t, n = rc[keep], t[keep], n[keep]
-                frags_k.append(y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t])
-                frags_w.append(w[keep])
-                frags_n.append(n)
+                if keep.any():
+                    rc, t, n = rc[keep], t[keep], n[keep]
+                    frags_k.append(y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t])
+                    frags_w.append(w[keep])
+                    frags_n.append(n)
     if not frags_k:
         return covered, bbox
     k, w, n = np.concatenate(frags_k), np.concatenate(frags_w), np.concatenate(frags_n)
@@ -372,12 +475,12 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     nearest = depth.copy()
     np.maximum.at(nearest, k, w)
     won = nearest > depth
-    tie = (w == nearest[k]) & won[k]
-    first = np.full(len(depth), len(parts), dtype=np.int64)
-    np.minimum.at(first, k[tie], n[tie])
-    depth[won] = nearest[won]
     if ids is not None:
+        tie = (w == nearest[k]) & won[k]
+        first = np.full(len(depth), len(parts), dtype=np.int64)
+        np.minimum.at(first, k[tie], n[tie])
         ids[won] = owner[first[won]]
+    depth[won] = nearest[won]
     return covered, bbox
 
 
@@ -411,8 +514,8 @@ def visible_triangles(
             if sub.lod != 0:
                 continue
             if pool is None:
-                pool = np.array([v.position for v in s.lod0_vertices], dtype=np.float64).reshape(-1, 3)
-            t = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+                pool = carbin.pool_arrays(s.lod0_vertices)[0]
+            t = sub.tri_array().astype(np.int64, copy=False)
             blocks.append(((si, ui), len(t)))
             points.append(pool[t])
             vertex_ids.append(t + vertex_base)
@@ -421,16 +524,23 @@ def visible_triangles(
     if not blocks:
         return {}
     points, vertex_ids, glass = np.concatenate(points), np.concatenate(vertex_ids), np.concatenate(glass)
+    pts_x = np.ascontiguousarray(points[..., 0])
+    pts_y = np.ascontiguousarray(points[..., 1])
+    pts_z = np.ascontiguousarray(points[..., 2])
     seen = glass.copy()
     half = resolution / 2
+    near_sq = near_keep * near_keep
     for eye in eyes:
-        rel = points - np.array(eye, dtype=np.float64)
-        x, y, z = rel[..., 0], rel[..., 1], rel[..., 2]
-        seen[(x * x + y * y + z * z).min(axis=1) < near_keep * near_keep] = True
+        ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
+        rx = pts_x - ex
+        ry = pts_y - ey
+        rz = pts_z - ez
+        seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
+        rel_xyz = (rx, ry, rz)
         for axis, sign in CUBE_FACES:
             ids = np.full(resolution * resolution, -1, dtype=np.int64)
             depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
-            parts, owner = _screen_parts(rel, axis, sign, half, glass, frustum_cull=True)
+            parts, owner = _screen_parts(rel_xyz, axis, sign, half, glass, frustum_cull=True)
             covered, bbox = _raster(parts, owner, resolution, depth, ids)
             seen[ids[ids >= 0]] = True
             # A triangle that covered no pixel centre: the pixel under the centroid of

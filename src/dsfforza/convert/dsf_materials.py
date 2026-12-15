@@ -1292,7 +1292,14 @@ class Texturing:
 
     # -- planning --
     def plan(
-        self, sections, lods, extra_solids: dict | None = None, wheels=None, wheel_blur: bool = False
+        self,
+        sections,
+        lods,
+        extra_solids: dict | None = None,
+        wheels=None,
+        wheel_blur: bool = False,
+        *,
+        retry_cache: dict | None = None,
     ) -> Texturing:
         """Resolve every subsection at `lods` and lay out the atlas.
         extra_solids: key -> RGBA cells to reserve as well (`solid_uv(key)`).
@@ -1329,7 +1336,7 @@ class Texturing:
             if family in self.families:
                 fm.fill_transparent(self.atlases.get(family), rgb, below=PAINT_THROUGH_ALPHA)
         if self.bake_lenses and self.classifier is None and fm.LIGHTS in self.families:
-            self._bake_lenses(work, lods)
+            self._bake_lenses(work, lods, retry_cache=retry_cache)
         # Trims whose Forza technique scales its texels (trim_art, fm.with_scale) sample
         # the scaled atlas, a family of its own.
         for section, section_lods in work:
@@ -1345,48 +1352,86 @@ class Texturing:
         swatches: list[fm.SubMaterial] = []
         art_subs = {}  # id(sub) -> (section, sub, SubMaterial): trim artwork and detail (trim_art)
         detail_ids = set()  # id(sub) of the detail ones
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         for section, section_lods in work:
+            not_cabin = not CABIN_SECTIONS.fullmatch(section.name)
             for sub in section.subsections:
                 if sub.lod not in section_lods:
                     continue
                 # Resolved once (_bake_lenses resolves first: is_lens reads the unbaked lens).
-                m = self.resolved.get((id(section), id(sub))) or self._resolve(section, sub)
-                self.resolved[(id(section), id(sub))] = m
+                sid = id(sub)
+                m = self.resolved.get((id(section), sid)) or self._resolve(section, sub)
+                self.resolved[(id(section), sid)] = m
                 alpha_tested = m.technique in fm.ALPHA_TESTED
                 if self._uses_atlas(m) and m.kind == "textured":
                     technique = fm.technique_scale(m.technique)[0]
                     if technique in ART_TECHNIQUES or technique in DETAIL_TECHNIQUES:
-                        art_subs[id(sub)] = (section, sub, m)
+                        art_subs[sid] = (section, sub, m)
                     if technique in DETAIL_TECHNIQUES:
-                        detail_ids.add(id(sub))
+                        detail_ids.add(sid)
                     pool = section.vertices_for(sub)
-                    sub_tris = sub.triangles()
-                    sub_uvs = [triangle_uv(m, [pool[i].uv0 for i in tri]) for tri in sub_tris]
+                    t_arr = sub_tri_array(sub)
+                    if not len(t_arr):
+                        self.cutout.add(sid)
+                        continue
+                    pos_arr, _, uv0_arr, *_ = pool_arrays(pool)
+                    if isinstance(m, TileWrapped):
+                        sub_tris = sub.triangles()
+                        sub_uvs = [m.triangle([pool[i].uv0 for i in tri]) for tri in sub_tris]
+                    else:
+                        x_off, x_scale, y_off, y_scale = m.uv_transform
+                        uv_t = uv0_arr[t_arr]
+                        uv_out = np.empty_like(uv_t)
+                        uv_out[:, :, 0] = uv_t[:, :, 0] * x_scale + x_off
+                        uv_out[:, :, 1] = uv_t[:, :, 1] * y_scale + y_off
+                        sub_uvs = [
+                            [(r[0][0], r[0][1]), (r[1][0], r[1][1]), (r[2][0], r[2][1])] for r in uv_out.tolist()
+                        ]
                     cut = fm.triangles_alpha_cut(self.atlases.get(m.family), sub_uvs) if alpha_tested else None
-                    for k, tri in enumerate(sub_tris):
-                        uvs = sub_uvs[k]
+                    p_t = pos_arr[t_arr]
+                    e1 = p_t[:, 1] - p_t[:, 0]
+                    e2 = p_t[:, 2] - p_t[:, 0]
+                    cx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
+                    cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
+                    cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+                    areas = (0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)).tolist()
+                    is_lights = m.family == fm.LIGHTS
+                    p_list = p_t.tolist() if is_lights else None
+                    fam_tris = tris[m.family]
+                    fam_keys = keys[m.family]
+                    fam_tested = tested[m.family]
+                    tri_area = self.tri_area
+                    lod = sub.lod
+                    kept_any = False
+                    for k, (uvs, area) in enumerate(zip(sub_uvs, areas, strict=True)):
                         if alpha_tested and cut[k]:
-                            self.dropped.add((id(sub), k))
+                            self.dropped.add((sid, k))
                             continue
-                        tris[m.family].append(uvs)
-                        keys[m.family].append((id(sub), k))
-                        a, b, c = (pool[i].position for i in tri)
-                        u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-                        v = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-                        cross = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
-                        self.tri_area[(id(sub), k)] = (
-                            sub.lod,
-                            0.5 * math.sqrt(sum(x * x for x in cross)),
-                            not CABIN_SECTIONS.fullmatch(section.name),
-                        )
-                        if m.family == fm.LIGHTS:
+                        key_k = (sid, k)
+                        fam_tris.append(uvs)
+                        fam_keys.append(key_k)
+                        tri_area[key_k] = (lod, area, not_cabin)
+                        if is_lights:
+                            pk = p_list[k]
                             self.lamp_tris.append(
-                                (sub.lod, [pool[i].position for i in tri], uvs, (section.name, sub.material))
+                                (
+                                    lod,
+                                    [
+                                        (pk[0][0], pk[0][1], pk[0][2]),
+                                        (pk[1][0], pk[1][1], pk[1][2]),
+                                        (pk[2][0], pk[2][1], pk[2][2]),
+                                    ],
+                                    uvs,
+                                    (section.name, sub.material),
+                                )
                             )
-                        tested[m.family].append(alpha_tested)
-                        self.atlas_subs.add(id(sub))
-                    if id(sub) not in self.atlas_subs:
-                        self.cutout.add(id(sub))
+                        fam_tested.append(alpha_tested)
+                        kept_any = True
+                    if kept_any:
+                        self.atlas_subs.add(sid)
+                    if sid not in self.atlas_subs:
+                        self.cutout.add(sid)
                 elif self._uses_atlas(m) and m.kind == "swatch":
                     swatches.append((sub, m))
                     if fm.base_family(m.family) == fm.LIGHTS:
@@ -1488,7 +1533,8 @@ class Texturing:
                     kept = [tri for k, tri in enumerate(sub.triangles()) if (id(sub), k) not in self.dropped]
                     if not kept:
                         continue
-                    texels, _ = trim_art.triangles_texels(image, trim_art.texel_points(m, pool, kept, w, h))
+                    ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, kept, w, h))
+                    texels = image[ys, xs]
                     if m.family != fm.WHEEL:  # paint-through filler is drawn as the plain texel
                         opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
                         texels = opaque if len(opaque) else texels
@@ -1641,7 +1687,7 @@ class Texturing:
         px[:, :, :3] = np.clip(np.rint(px[:, :, :3] * factor[:, :, None]), 0, 255).astype(np.uint8)
         return scales
 
-    def _bake_lenses(self, work, lods) -> None:
+    def _bake_lenses(self, work, lods, *, retry_cache: dict | None = None) -> None:
         """Forza's lamp lenses and lamp glass are glass; the Lights material is opaque. Each
         lens drawn from the Lights atlas (lenses.is_lens_technique), each lamp glass
         subsection Forza draws less than opaque (lights_gls_*, GlassMaxOpacity under 1) and
@@ -1700,6 +1746,7 @@ class Texturing:
                 dropped=self.dropped_lenses,
                 owners=self.glow_owners,
                 filters=self.lens_filters,
+                retry_cache=retry_cache,
             )
         lenses.lamp_glow(body, set(lods), self.atlases, glow, self.glow_owners)
         self.lamp_raw = glow if np.isfinite(glow[..., 0]).any() else None
@@ -1791,7 +1838,10 @@ class Texturing:
         w, h, rgba = self.atlases.get(m.family)
         image = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)  # read only here: no copy
         pool = section.vertices_for(sub)
-        texels, _ = trim_art.triangles_texels(image, trim_art.texel_points(m, pool, sub.triangles(), w, h))
+        from dsfforza.formats.carbin import sub_tri_array
+
+        ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, sub_tri_array(sub), w, h))
+        texels = image[ys, xs]
         opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
         colour = tuple(int(round(c)) for c in (opaque if len(opaque) else texels).mean(0))
         return dataclasses.replace(m, kind="swatch", colour=colour)
@@ -2166,6 +2216,83 @@ class Texturing:
 
         return _atlas_fn
 
+    def _sub_owners(self, sub_id: int):
+        """Cached per-sub owner lookup: single region index int, or {k: region_idx}."""
+        cache = self.__dict__.get("_owners_by_sub")
+        if cache is None:
+            tmp: dict[int, dict[int, int]] = {}
+            for (sid, k), n in self.owners.items():
+                tmp.setdefault(sid, {})[k] = n
+            cache = {}
+            for sid, d in tmp.items():
+                vals = set(d.values())
+                cache[sid] = next(iter(vals)) if len(vals) == 1 else d
+            self._owners_by_sub = cache
+        return cache.get(sub_id)
+
+    def _sub_dropped(self, sub_id: int) -> set[int] | None:
+        if not self.dropped:
+            return None
+        cache = self.__dict__.get("_dropped_by_sub")
+        if cache is None:
+            cache = {}
+            for sid, k in self.dropped:
+                cache.setdefault(sid, set()).add(k)
+            self._dropped_by_sub = cache
+        return cache.get(sub_id)
+
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        """Vectorized batch equivalent of sub_uv_fn, or None to fall back (TileWrapped)."""
+        m = self.submaterial(section, sub)
+        if isinstance(m, TileWrapped):
+            return None
+        sub_id = id(sub)
+        sub_drop = self._sub_dropped(sub_id)
+        if sub_drop:
+            keep = np.fromiter((int(k) not in sub_drop for k in k_arr.tolist()), dtype=bool, count=len(k_arr))
+            if not keep.any():
+                return keep, None, None, (None,)
+            k_arr = k_arr[keep]
+            raw_uv0 = raw_uv0[keep]
+        else:
+            keep = None
+        is_atlas = is_atlas_kind(self.material(section, sub))
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        if not is_atlas:
+            u = raw_uv0[:, :, 0] * x_scale + x_off
+            v = raw_uv0[:, :, 1] * y_scale + y_off
+            return keep, np.stack((u, v), axis=2), None, (None,)
+        if m.kind == "swatch":
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            return keep, self.solid_uv(key), None, (key,)
+        family = m.family
+        regions = self.regions[family]
+        src_w, src_h = self.src_sizes[family]
+        dst_w, dst_h = self.size
+        u_raw = raw_uv0[:, :, 0] * x_scale + x_off
+        v_raw = raw_uv0[:, :, 1] * y_scale + y_off
+        # Match scalar min(1.0, max(0.0, x)) which clamps NaN to 0.0 (np.clip preserves NaN).
+        u = np.where(np.isnan(u_raw), 0.0, np.clip(u_raw, 0.0, 1.0))
+        v = np.where(np.isnan(v_raw), 0.0, np.clip(v_raw, 0.0, 1.0))
+        own = self._sub_owners(sub_id)
+        if isinstance(own, int):
+            r = regions[own]
+            sc = self._scale_of(r)
+            mx = (r.dst[0] + PAD + (u * src_w - r.src[0]) * sc) / dst_w
+            my = (r.dst[1] + PAD + (v * src_h - r.src[1]) * sc) / dst_h
+            return keep, np.stack((mx, my), axis=2), None, ((family, own),)
+        reg_idx = np.fromiter((own[int(k)] for k in k_arr.tolist()), dtype=np.int32, count=len(k_arr))
+        scales = np.array([self._scale_of(r) for r in regions], dtype=np.float64)
+        dst_x = np.array([r.dst[0] for r in regions], dtype=np.float64)
+        dst_y = np.array([r.dst[1] for r in regions], dtype=np.float64)
+        src_x = np.array([r.src[0] for r in regions], dtype=np.float64)
+        src_y = np.array([r.src[1] for r in regions], dtype=np.float64)
+        sc = scales[reg_idx][:, None]
+        mx = (dst_x[reg_idx][:, None] + PAD + (u * src_w - src_x[reg_idx][:, None]) * sc) / dst_w
+        my = (dst_y[reg_idx][:, None] + PAD + (v * src_h - src_y[reg_idx][:, None]) * sc) / dst_h
+        tags = tuple((family, i) for i in range(len(regions)))
+        return keep, np.stack((mx, my), axis=2), reg_idx, tags
+
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs) -> tuple[list, object]:
         """Atlas UVs for one triangle of a textured subsection (forza UVs
         transformed for anything else), plus a tag for vertex sharing; the
@@ -2457,6 +2584,79 @@ class Texturing:
                 out[n] = tuple(float(c) for c in (filt[sel] * w[:, None]).sum(0) / w.sum())
         return out
 
+    def _convert_lights_batch(self, r: np.ndarray, g: np.ndarray, b: np.ndarray, a: np.ndarray) -> np.ndarray:
+        if LIGHTS_ALPHA == "raw":
+            return np.stack((r, g, b, a), axis=-1).astype(np.uint8)
+        rf, gf, bf = r.astype(np.float64), g.astype(np.float64), b.astype(np.float64)
+        is_red = (rf > 1.6 * gf) & (rf > 1.6 * bf)
+        is_amber = ~is_red & (rf > 1.2 * bf + 20.0) & (gf > 0.35 * rf) & (gf > 1.2 * bf)
+        vmax = np.maximum(np.maximum(rf, gf), bf)
+        score = (a.astype(np.float64) / 255.0) * (0.6 + 0.4 * vmax / 255.0)
+        red_curve = self._red_lamp_curve()
+        r_xs, r_ys = red_curve if red_curve else LAMP_CURVES["red"]
+        a_xs, a_ys = LAMP_CURVES["amber"]
+        w_xs, w_ys = LAMP_CURVES["white"]
+        alpha = np.where(
+            is_red,
+            np.interp(score, r_xs, r_ys),
+            np.where(is_amber, np.interp(score, a_xs, a_ys), np.interp(score, w_xs, w_ys)),
+        )
+        alpha_u8 = (alpha + 0.5).astype(np.int64)
+        lens_scale = self._red_lens_scale()
+        white_scale = self._white_lens_scale()
+        red_nz = is_red & (vmax > 0.0)
+        if red_nz.any():
+            ls = lens_scale if lens_scale is not None else 1.0
+            sv = vmax[red_nz]
+            shared = np.minimum(sv, np.interp(sv, _LENS_X_RED, _LENS_Y_RED))
+            kr = shared / sv * ls
+            r[red_nz] = (rf[red_nz] * kr + 0.5).astype(np.int64)
+            g[red_nz] = (gf[red_nz] * kr + 0.5).astype(np.int64)
+            b[red_nz] = (bf[red_nz] * kr + 0.5).astype(np.int64)
+        if white_scale is not None and white_scale < 1.0:
+            is_white = ~is_red & ~is_amber
+            if is_white.any():
+                r[is_white] = (rf[is_white] * white_scale + 0.5).astype(np.int64)
+                g[is_white] = (gf[is_white] * white_scale + 0.5).astype(np.int64)
+                b[is_white] = (bf[is_white] * white_scale + 0.5).astype(np.int64)
+        return np.stack((r, g, b, alpha_u8), axis=-1).astype(np.uint8)
+
+    def _convert_texels_batch(self, family: str, rgba: np.ndarray) -> np.ndarray:
+        """Vectorized exact equivalent of _convert_texel on an (..., 4) uint8/int array -> (..., 4) uint8."""
+        if family == fm.WHEEL_BLUR:
+            return rgba.astype(np.uint8, copy=True)
+        r = rgba[..., 0].astype(np.int64, copy=True)
+        g = rgba[..., 1].astype(np.int64, copy=True)
+        b = rgba[..., 2].astype(np.int64, copy=True)
+        a = rgba[..., 3].astype(np.int64, copy=True)
+        base_fam = fm.base_family(family)
+        floor = self.lift.get(base_fam)
+        if floor:
+            scale_f = (255 - floor) / 255.0
+            r = (floor + r * scale_f).astype(np.int64)
+            g = (floor + g * scale_f).astype(np.int64)
+            b = (floor + b * scale_f).astype(np.int64)
+        is_nodamage = base_fam == fm.NODAMAGE
+        tone = self.tone.get(base_fam)
+        if tone:
+            pt = is_nodamage & (a < PAINT_THROUGH_ALPHA) & (np.minimum(np.minimum(r, g), b) > PAINT_THROUGH_MIN_RGB)
+            k, sat = tone
+            grey = (r + g + b) / 3.0
+            nr = np.clip(((grey + (r - grey) * sat) * k).astype(np.int64), 0, 255)
+            ng = np.clip(((grey + (g - grey) * sat) * k).astype(np.int64), 0, 255)
+            nb = np.clip(((grey + (b - grey) * sat) * k).astype(np.int64), 0, 255)
+            r, g, b = np.where(pt, r, nr), np.where(pt, g, ng), np.where(pt, b, nb)
+        if family == fm.LIGHTS:
+            return self._convert_lights_batch(r, g, b, a)
+        lum = (r + g + b) / 3.0
+        out_a = np.clip(((lum - CHASSIS_ALPHA_LUM) * CHASSIS_ALPHA_GAIN).astype(np.int64), 0, 255)
+        out = np.stack((r, g, b, out_a), axis=-1).astype(np.uint8)
+        if is_nodamage:
+            pt = (a < PAINT_THROUGH_ALPHA) & (np.minimum(np.minimum(r, g), b) > PAINT_THROUGH_MIN_RGB)
+            if pt.any():
+                out[pt] = self.plain
+        return out
+
     def _convert_texel(self, family: str, r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
         """Forza texel -> DSF conventions (alpha = specular / glow mask)."""
         if family == fm.WHEEL_BLUR:
@@ -2580,16 +2780,8 @@ class Texturing:
         acc = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]  # (h, w, 4)
         n = ((y1 - y0) * (x1 - x0))[:, :, None]
         mean = (acc // n).astype(np.int64, copy=False)
-        packed = mean[:, :, 0] << 24 | mean[:, :, 1] << 16 | mean[:, :, 2] << 8 | mean[:, :, 3]
-        keys, index = np.unique(packed.reshape(-1), return_inverse=True)
-        texels = []
-        for key in keys.tolist():
-            if key not in converted:
-                converted[key] = tuple(
-                    self._convert_texel(family, key >> 24, key >> 16 & 255, key >> 8 & 255, key & 255)
-                )
-            texels.append(converted[key])
-        block = np.array(texels, dtype=np.uint8)[index.reshape(-1)].reshape(mean.shape)
+        del converted
+        block = self._convert_texels_batch(family, mean)
         return block, top, left, table.shape, (y0, y1, x0, x1), n, mean[:, :, 3] < 128
 
     def _render_texels(self) -> bytearray:
@@ -2939,6 +3131,9 @@ class Binding:
     def sub_uv_fn(self, section, sub):
         return self.texturing.sub_uv_fn(section, sub)
 
+    def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
+
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)
 
@@ -2955,7 +3150,20 @@ class Binding:
         dds = self.texturing.dds(template=host)
         dxtc.payload = dds
         self._dds_finalized = True
+        self._last_dds = dds
         return dds, host
+
+    def install_dds_bytes(self, stream, vehc: Entry, dds: bytes) -> None:
+        """Install pre-encoded DDS bytes on `vehc`'s TEXC (retry cache)."""
+        drsp = child(child(vehc, "MDXN"), "DRSP")
+        texc = next(
+            e
+            for e in drsp.children
+            if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == self.installed.texture
+        )
+        child(texc, "DXTC").payload = dds
+        self._dds_finalized = True
+        self._last_dds = dds
 
     def finalize_dds(self, stream, vehc: Entry, log=None) -> bool:
         """Encode and install the atlas DDS if prepare(defer_dds=True) deferred it."""
@@ -3016,6 +3224,7 @@ def prepare(
     rotor_fits: dict | None = None,
     *,
     defer_dds: bool = False,
+    retry_cache: dict | None = None,
 ) -> tuple[Binding, Binding | None]:
     """Plan and encode the car's atlas and install it in a host vehicle's full
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
@@ -3037,9 +3246,29 @@ def prepare(
     # The atlas's background and plain cell: the Desanne's neutral texel (paint
     # itself samples the shared paint texture, PAINT_TEXEL_UV).
     plain = DEFAULT_PLAIN
-    t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
     blur_materials = blur_materials or {}
-    t.plan(sections, set(lods), wheels=wheels, wheel_blur=all(u in blur_materials for u in SPOKE_DISC_MATERIALS))
+    use_blur = all(u in blur_materials for u in SPOKE_DISC_MATERIALS)
+    tex_key = (
+        (
+            "tex_plan",
+            tuple(sorted(lods)),
+            tuple(sorted(wheels[1])) if wheels is not None else (),
+            tuple(id(s) for s in wheels[0]) if wheels is not None else (),
+            use_blur,
+            size,
+            mips,
+            tuple(sorted((rotor_fits or {}).items())),
+            tuple(id(s) for s in sections),
+        )
+        if retry_cache is not None
+        else None
+    )
+    t = retry_cache.get(tex_key) if tex_key is not None else None
+    if t is None:
+        t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
+        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur, retry_cache=retry_cache)
+        if tex_key is not None:
+            retry_cache[tex_key] = t
     if t.lens_report:
         log(
             "lenses baked over their lamps: "
@@ -3050,7 +3279,15 @@ def prepare(
         )
     if wheels is not None and fm.WHEEL not in t.families:
         log(f"no {fm.FAMILY_FILES[fm.WHEEL][0]} in {car_dir}: rims keep flat swatches")
-    dds = None if defer_dds else t.dds(template=host)
+    if defer_dds:
+        dds = None
+    else:
+        dds_key = ("tex_dds", tex_key, host) if tex_key is not None else None
+        dds = retry_cache.get(dds_key) if dds_key is not None else None
+        if dds is None:
+            dds = t.dds(template=host)
+            if dds_key is not None:
+                retry_cache[dds_key] = dds
     # The gloss materials' UIDs: the car's own (uid_seed, forza2dsf.Builder's), apart for each entry.
     seed = uid_seed or b"\x00\x00\x00\x00"
     blurred = fm.WHEEL_BLUR in t.families

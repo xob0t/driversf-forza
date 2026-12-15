@@ -85,8 +85,13 @@ def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[byte
     out["s5"][:, 2] = 128
     out["s5"][:, 3] = 128
 
-    s9_raw = b"".join(s9_list)
-    out["s9"] = np.frombuffer(s9_raw, dtype="V4", count=n)
+    if isinstance(s9_list, np.ndarray):
+        out["s9"] = s9_list.view("V4").reshape(n)
+    elif isinstance(s9_list, (bytes, bytearray, memoryview)):
+        out["s9"] = np.frombuffer(s9_list, dtype="V4", count=n)
+    else:
+        s9_raw = b"".join(s9_list)
+        out["s9"] = np.frombuffer(s9_raw, dtype="V4", count=n)
 
     u0 = np.asarray(uv0, dtype=np.float64).reshape(n, 2)
     if stride == 32:
@@ -135,8 +140,17 @@ def _pool_has_ao(pool) -> bool:
     if hit is None or hit[0] is not pool:
         if len(_ao_valid) >= AO_VALID_KEEP:
             _ao_valid.clear()
-        values = {v.extra[0] for v in pool if v.extra}
-        hit = _ao_valid[id(pool)] = (pool, bool(values) and max(values) <= FORZA_AO_FULL + 10 and len(values) >= 3)
+        arrays = getattr(pool, "_arrays", None)
+        if arrays is not None and len(arrays[0]) == len(pool):
+            ao = arrays[4]
+            if ao is None or not len(ao):
+                valid = False
+            else:
+                valid = int(ao.max()) <= FORZA_AO_FULL + 10 and len(set(ao.tolist())) >= 3
+        else:
+            values = {v.extra[0] for v in pool if v.extra}
+            valid = bool(values) and max(values) <= FORZA_AO_FULL + 10 and len(values) >= 3
+        hit = _ao_valid[id(pool)] = (pool, valid)
     return hit[1]
 
 

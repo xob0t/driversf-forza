@@ -140,8 +140,26 @@ def _swap_uv1(u: Uv1Field | None, swap) -> Uv1Field | None:
         return None
     out = object.__new__(Uv1Field)
     out.__dict__.update(u.__dict__)
-    out.tris = [(*t[:3], swap(t[3]), *t[4:]) for t in u.tris]
-    out.groups = {((k[0], k[1], swap(k[2])) if k[0] == "pm" else k): g for k, g in u.groups.items()}
+    mat_map: dict = {}
+    changed = False
+    for k in u.groups:
+        if k[0] == "pm":
+            m = k[2]
+            if m not in mat_map:
+                nm = swap(m)
+                mat_map[m] = nm
+                if nm != m:
+                    changed = True
+    for _, _, _, m, _, _ in u.tris:
+        if m not in mat_map:
+            nm = swap(m)
+            mat_map[m] = nm
+            if nm != m:
+                changed = True
+    if not changed:
+        return out
+    out.tris = [(a, b, c, mat_map[d], e, f) for a, b, c, d, e, f in u.tris]
+    out.groups = {((k[0], k[1], mat_map[k[2]]) if k[0] == "pm" else k): g for k, g in u.groups.items()}
     return out
 
 

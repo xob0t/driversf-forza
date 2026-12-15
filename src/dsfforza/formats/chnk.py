@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -85,7 +86,8 @@ class Entry:
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Entry:
-        children = [c.__deepcopy__(memo) for c in self.children] if self.children is not None else None
+        src_children = self.children
+        children = [c.__deepcopy__(memo) for c in src_children] if src_children is not None else None
         pl = bytearray(self.payload) if isinstance(self.payload, bytearray) else self.payload
         out = Entry(
             self.tag,
@@ -103,6 +105,78 @@ class Entry:
         )
         memo[id(self)] = out
         return out
+
+
+class _LazyEntry(Entry):
+    """Depth-stopped container Entry that parses its subtree on first `.children` access."""
+
+    __slots__ = ("_lazy_path", "_lazy_stream_ref")
+
+    def __init__(
+        self,
+        tag: str,
+        offset: int,
+        size: int,
+        version: int,
+        align_log2: int,
+        name: str | None,
+        name_raw: bytes,
+        reserved: int,
+        chunk_version: int,
+        raw_meta: tuple,
+        lazy_path: str,
+        lazy_stream_ref,
+    ) -> None:
+        self._lazy_path: str | None = lazy_path
+        self._lazy_stream_ref = lazy_stream_ref
+        Entry.__init__(
+            self,
+            tag,
+            offset,
+            size,
+            version,
+            align_log2,
+            name,
+            None,
+            name_raw,
+            reserved,
+            chunk_version,
+            None,
+            raw_meta,
+        )
+        self._lazy_path = lazy_path
+        self._lazy_stream_ref = lazy_stream_ref
+
+    @property
+    def is_chunk(self) -> bool:
+        return self._lazy_path is not None or Entry.children.__get__(self) is not None
+
+    @property
+    def children(self) -> list[Entry] | None:
+        path = self._lazy_path
+        if path is not None:
+            ref = self._lazy_stream_ref
+            stream = ref() if ref is not None else None
+            if stream is not None and not stream.closed:
+                pos = stream.tell()
+                try:
+                    nested = read_chunk(stream, self.offset, depth=None)
+                finally:
+                    stream.seek(pos)
+            else:
+                with Path(path).open("rb") as f:
+                    nested = read_chunk(f, self.offset, depth=None)
+            self._lazy_path = None
+            self._lazy_stream_ref = None
+            Entry.children.__set__(self, nested.entries)
+            self.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
+        return Entry.children.__get__(self)
+
+    @children.setter
+    def children(self, value: list[Entry] | None) -> None:
+        self._lazy_path = None
+        self._lazy_stream_ref = None
+        Entry.children.__set__(self, value)
 
 
 @dataclass(slots=True)
@@ -214,7 +288,11 @@ def read_root(stream: BinaryIO) -> Chunk:
         _ROOTS.move_to_end(key)
         return cached
     position = stream.tell()
-    chunk = read_chunk(stream, 0)
+    if st.st_size >= 1 << 20:
+        stream_ref = weakref.ref(stream)
+        chunk = _read_chunk_lazy_root(stream, key[0], stream_ref)
+    else:
+        chunk = read_chunk(stream, 0)
     stream.seek(position)
     _ROOTS[key] = chunk
     while len(_ROOTS) > _ROOT_CACHE_SIZE:
@@ -250,7 +328,77 @@ def _decode_tag(raw: bytes) -> str:
     return tag
 
 
-def _read_chunk_mv(mv: memoryview, base: int, depth: int | None, bias: int = 0) -> Chunk:
+def _read_chunk_lazy_root(stream: BinaryIO, lazy_path: str, stream_ref) -> Chunk:
+    """Parse root + depth-1 entries (VEHC/SSIC children like MDXN/NONR) and defer deeper
+    subtrees to on-demand `_LazyEntry.children` loading."""
+    view = _mapped(stream)
+    if view is None:
+        return read_chunk(stream, 0)
+    try:
+        mv = memoryview(view)
+        try:
+            return _read_chunk_mv(mv, 0, 1, 0, lazy_path, stream_ref)
+        finally:
+            mv.release()
+    finally:
+        view.close()
+
+
+def _read_chunk_mv_lazy(
+    mv: memoryview,
+    base: int,
+    table_start: int,
+    table_end: int,
+    bias: int,
+    lazy_path: str,
+    stream_ref,
+) -> list[Entry]:
+    entries: list[Entry] = []
+    append = entries.append
+    tag_get = _TAG_CACHE.get
+    mv_len = len(mv)
+    for idx, (tag_b, offset, ver, name_len, align, reserved, size) in enumerate(
+        _ENTRY_ITER_UNPACK(mv[table_start:table_end])
+    ):
+        start = base + offset
+        if name_len:
+            name_raw = bytes(mv[start + size : start + size + name_len])
+            name: str | None = name_raw.split(b"\0", 1)[0].decode("latin-1")
+        else:
+            name_raw = b""
+            name = None
+        tag = tag_get(tag_b)
+        if tag is None:
+            tag = tag_b.decode("latin-1")
+            _TAG_CACHE[tag_b] = tag
+        if (
+            size >= _HEADER_SIZE
+            and start + _HEADER_SIZE <= mv_len
+            and mv[start] == 67
+            and mv[start : start + 4] == MAGIC
+        ):
+            _, _, ncount, nver = _HEADER_UNPACK_FROM(mv, start)
+            raw_meta = (idx, tag, start + bias, size, ver, align, name, name_raw, reserved, nver, ncount)
+            append(
+                _LazyEntry(
+                    tag, start + bias, size, ver, align, name, name_raw, reserved, nver, raw_meta, lazy_path, stream_ref
+                )
+            )
+        else:
+            e = Entry(tag, start + bias, size, ver, align, name, name_raw=name_raw, reserved=reserved)
+            e._raw_meta = e._meta_snapshot(idx)
+            append(e)
+    return entries
+
+
+def _read_chunk_mv(
+    mv: memoryview,
+    base: int,
+    depth: int | None,
+    bias: int = 0,
+    lazy_path: str | None = None,
+    stream_ref=None,
+) -> Chunk:
     magic, total_size, count, version = _HEADER_UNPACK_FROM(mv, base)
     if magic != MAGIC:
         raise ValueError(f"no CHNK at {base + bias:#x}: {magic!r}")
@@ -258,9 +406,13 @@ def _read_chunk_mv(mv: memoryview, base: int, depth: int | None, bias: int = 0) 
     table_end = table_start + count * _ENTRY_SIZE
     if table_end > len(mv):
         raise struct.error(f"unpack requires a buffer of {_ENTRY_SIZE} bytes")
-    entries: list[Entry] = []
+    if depth == 0 and lazy_path is not None:
+        entries = _read_chunk_mv_lazy(mv, base, table_start, table_end, bias, lazy_path, stream_ref)
+        return Chunk(base + bias, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
+    entries = []
     append = entries.append
     tag_get = _TAG_CACHE.get
+    mv_len = len(mv)
     for tag_b, offset, ver, name_len, align, reserved, size in _ENTRY_ITER_UNPACK(mv[table_start:table_end]):
         start = base + offset
         if name_len:
@@ -276,12 +428,11 @@ def _read_chunk_mv(mv: memoryview, base: int, depth: int | None, bias: int = 0) 
         append(Entry(tag, start + bias, size, ver, align, name, name_raw=name_raw, reserved=reserved))
     if depth != 0:
         next_depth = None if depth is None else depth - 1
-        mv_len = len(mv)
         for idx, entry in enumerate(entries):
             if entry.size >= _HEADER_SIZE:
                 pos = entry.offset - bias
                 if pos + 4 <= mv_len and mv[pos] == 67 and mv[pos : pos + 4] == MAGIC:
-                    nested = _read_chunk_mv(mv, pos, next_depth, bias)
+                    nested = _read_chunk_mv(mv, pos, next_depth, bias, lazy_path, stream_ref)
                     entry.children = nested.entries
                     entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
             entry._raw_meta = entry._meta_snapshot(idx)

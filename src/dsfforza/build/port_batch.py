@@ -893,8 +893,9 @@ def _clear_car_caches() -> None:
     import sys as _sys
 
     for mod_name, attrs in (
+        ("dsfforza.formats.carbin", ("_POOL_ARRAYS",)),
         ("dsfforza.convert.forza2dsf.vertices", ("_ao_valid",)),
-        ("dsfforza.convert.forza2dsf.wheels", ("_wheel_sky_cache",)),
+        ("dsfforza.convert.forza2dsf.wheels", ("_wheel_sky_cache", "_VOXEL_UV_CACHE")),
         ("dsfforza.convert.forza2dsf.car", ("_FIT_CACHE",)),
         ("dsfforza.convert.forza_materials", ("_DECODED",)),
         ("dsfforza.convert.digital_dash", ("_VANILLA", "_VANILLA_VB")),

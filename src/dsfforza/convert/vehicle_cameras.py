@@ -117,14 +117,17 @@ def windscreen_centre(tris) -> tuple[float, float, float] | None:
     """The point on a windscreen (triangles in DSF model space, +z forward) on the
     centre line, WINDSCREEN_HEIGHT of the way up: where vanilla cars put their
     role-63 marker."""
-    if not tris:
+    import numpy as np
+
+    if len(tris) == 0:
         return None
+    arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
     # The glass's extent on the centre line: rays from ahead every centimetre.
-    band = [t for t in tris if min(p[0] for p in t) <= CENTRE_BAND and max(p[0] for p in t) >= -CENTRE_BAND]
-    if not band:
+    band = arr[(arr[:, :, 0].min(axis=1) <= CENTRE_BAND) & (arr[:, :, 0].max(axis=1) >= -CENTRE_BAND)]
+    if not len(band):
         return None
-    lo, hi = min(p[1] for t in band for p in t), max(p[1] for t in band for p in t)
-    front = max(p[2] for t in band for p in t) + 1.0
+    lo, hi = float(band[:, :, 1].min()), float(band[:, :, 1].max())
+    front = float(band[:, :, 2].max()) + 1.0
     prepped = _prep_tris(band)
     hits = [
         y
@@ -138,22 +141,38 @@ def windscreen_centre(tris) -> tuple[float, float, float] | None:
     return None if t is None else (0.0, y, front - t)
 
 
-def section_triangles(sections, place, lod: int | None = None) -> list[tuple]:
+def section_triangles(sections, place, lod: int | None = None):
     """Triangles of Forza sections in DSF model space, each section at `lod` or,
     without it (or None), at its finest LOD."""
-    tris = []
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+    dy, dz = place.dy, place.dz
+    parts = []
     for section in sections:
         lods = {sub.lod for sub in section.subsections}
         if not lods:
             continue
         use = lod if lod in lods else min(lods)
+        pool_placed: dict[int, tuple[object, np.ndarray]] = {}
         for sub in section.subsections:
             if sub.lod != use:
                 continue
+            t = sub_tri_array(sub)
+            if not len(t):
+                continue
             pool = section.vertices_for(sub)
-            for tri in sub.triangles():
-                tris.append(tuple(place.point(pool[i].position) for i in tri))
-    return tris
+            pid = id(pool)
+            hit = pool_placed.get(pid)
+            if hit is None:
+                p = pool_arrays(pool)[0]
+                placed = np.column_stack((-p[:, 0], p[:, 1] + dy, -p[:, 2] + dz))
+                pool_placed[pid] = (pool, placed)
+            else:
+                placed = hit[1]
+            parts.append(placed[t])
+    return np.concatenate(parts, axis=0) if parts else np.zeros((0, 3, 3), dtype=np.float64)
 
 
 def forza_windscreen(body_sections, place) -> list[tuple]:
@@ -167,7 +186,7 @@ def bonnet_position(windscreen, body_tris) -> tuple[tuple[float, float, float], 
     offset point just over the bonnet). Returns it and what the rays found:
     up/ahead within 2 m / 1.5 m would mean inside the cabin or a blocked view."""
     cam = tuple(w + o for w, o in zip(windscreen, BONNET_OFFSET))
-    prepped = _prep_tris(body_tris) if body_tris else body_tris
+    prepped = _prep_tris(body_tris) if len(body_tris) else body_tris
     raised = 0.0
     below = first_hit(prepped, cam, (0.0, -1.0, 0.0), reach=3.0)
     for _ in range(8):  # glass has two skins: rising above one can meet the next

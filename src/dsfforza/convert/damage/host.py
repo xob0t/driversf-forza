@@ -7,8 +7,10 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from dsfforza.convert.damage.core import BODY, DOORS, PAINT_MATERIALS, Box, Grid, _cross, _norm, _sub, load_mesh
-from dsfforza.convert.damage.uv import Uv1Field, s9_pair
+import numpy as np
+
+from dsfforza.convert.damage.core import BODY, DOORS, PAINT_MATERIALS, Box, Grid, load_mesh
+from dsfforza.convert.damage.uv import Uv1Field
 from dsfforza.formats import upvh as upvh_mod
 from dsfforza.formats import vehicle_mesh as vm
 
@@ -46,59 +48,144 @@ class HostField:
         return tuple((p[a] - c[a]) / (s[a] / 2) for a in range(3))
 
 
-def read_part0(stream, vehc, mask: int, mesh: vm.Mesh | None = None) -> list[tuple]:
+def _vb_decoded(vb: vm.VertexBuffer, cache: dict):
+    """Cached (pos_f64 (N,3), e12_f64 (N,3) | None, s9_u8 (N,2) | None) per vertex buffer."""
+    hit = cache.get(vb.uid)
+    if hit is not None:
+        return hit
+    pos = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+    e12 = vb.element(12)
+    arr12 = vm.element_array(vb, e12)[:, :3].astype(np.float64) if e12 is not None else None
+    e9 = vb.element(9)
+    arr9 = vm.element_array(vb, e9)[:, :2] if e9 is not None else None
+    hit = (pos, arr12, arr9)
+    cache[vb.uid] = hit
+    return hit
+
+
+def read_part0(stream, vehc, mask: int, mesh: vm.Mesh | None = None, _vb_cache: dict | None = None) -> list[tuple]:
     """(position, s12 - position, (s9 byte 0, byte 1)) for every vertex in the
     entry's MODL part 0 at `mask` that has semantic 12 (`mesh`: the entry's,
     if already loaded)."""
     mesh = load_mesh(stream, vehc) if mesh is None else mesh
-    seen = {}
+    vb_cache = _vb_cache if _vb_cache is not None else {}
+    seen_masks: dict[bytes, np.ndarray] = {}
+    out: list[tuple] = []
     for lod in mesh.parts[0].lods:
         if lod.mask != mask:
             continue
         for n in lod.submodels:
-            for vb, tri in vm.triangles(mesh, mesh.submodels[n]):
-                e12 = vb.element(12)
-                if e12 is None:
-                    continue
-                for i in tri:
-                    if (vb.uid, i) not in seen:
-                        p = vm.position(vb, i)
-                        q = vb.read(e12, i)
-                        s9 = s9_pair(vb, i)
-                        seen[(vb.uid, i)] = (p, (q[0] - p[0], q[1] - p[1], q[2] - p[2]), (s9[0], s9[1]))
-    return list(seen.values())
+            sub = mesh.submodels[n]
+            vb = mesh.vertex_buffers[sub.vertex_buffer]
+            pos, arr12, arr9 = _vb_decoded(vb, vb_cache)
+            if arr12 is None:
+                continue
+            tris = vm.submodel_tris(mesh, sub)
+            if not len(tris):
+                continue
+            flat = tris.ravel()
+            smask = seen_masks.get(vb.uid)
+            if smask is None:
+                smask = np.zeros(vb.count, dtype=bool)
+                seen_masks[vb.uid] = smask
+            uniq_i, first_pos = np.unique(flat, return_index=True)
+            ordered = uniq_i[np.argsort(first_pos)]
+            fresh = ordered[~smask[ordered]]
+            if not len(fresh):
+                continue
+            smask[fresh] = True
+            p_sub = pos[fresh]
+            d_sub = arr12[fresh] - p_sub
+            p_list = p_sub.tolist()
+            d_list = d_sub.tolist()
+            if arr9 is not None:
+                s9_list = arr9[fresh].tolist()
+                out.extend(
+                    ((p[0], p[1], p[2]), (d[0], d[1], d[2]), (s[0], s[1]))
+                    for p, d, s in zip(p_list, d_list, s9_list, strict=True)
+                )
+            else:
+                out.extend(
+                    ((p[0], p[1], p[2]), (d[0], d[1], d[2]), (0, 0)) for p, d in zip(p_list, d_list, strict=True)
+                )
+    return out
 
 
 def host_field(stream, vehc, mask: int) -> HostField:
     mesh = load_mesh(stream, vehc)
-    rows = read_part0(stream, vehc, mask, mesh)
+    vb_cache: dict = {}
+    rows = read_part0(stream, vehc, mask, mesh, vb_cache)
     if not rows:
         raise ValueError(f"{vehc.name}: no semantic-12 vertices in MODL part 0 mask {mask}")
-    f = HostField([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], Box.of(r[0] for r in rows))
+    pts_all = [r[0] for r in rows]
+    f = HostField(pts_all, [r[1] for r in rows], [r[2] for r in rows], Box.of(pts_all))
+    c0, c1, c2 = f.box.centre
+    hs0, hs1, hs2 = f.box.size[0] / 2, f.box.size[1] / 2, f.box.size[2] / 2
+    pts_arr = np.asarray(pts_all, dtype=np.float64)
+    norm_arr = np.empty_like(pts_arr)
+    norm_arr[:, 0] = (pts_arr[:, 0] - c0) / hs0
+    norm_arr[:, 1] = (pts_arr[:, 1] - c1) / hs1
+    norm_arr[:, 2] = (pts_arr[:, 2] - c2) / hs2
+    norm_pts = [(r[0], r[1], r[2]) for r in norm_arr.tolist()]
     groups = defaultdict(list)
     for n, pair in enumerate(f.pairs):
         groups[pair].append(n)
     for pair, ns in groups.items():
-        f.by_pair[pair] = Grid([f.normalise(f.points[n]) for n in ns], ns)
-    f.all_grid = Grid([f.normalise(p) for p in f.points], list(range(len(f.points))))
+        f.by_pair[pair] = Grid([norm_pts[n] for n in ns], ns)
+    f.all_grid = Grid(norm_pts, list(range(len(f.points))))
+    c_arr = np.array([c0, c1, c2], dtype=np.float64)
+    hs_arr = np.array([hs0, hs1, hs2], dtype=np.float64)
+    f_tris = f.tris
     for lod in mesh.parts[0].lods:
         if lod.mask != mask:
             continue
         for n in lod.submodels:
-            for vb, tri in vm.triangles(mesh, mesh.submodels[n]):
-                if vb.element(12) is None:
-                    continue
-                pts = [vm.position(vb, i) for i in tri]
-                normal = _norm(_cross(_sub(pts[1], pts[0]), _sub(pts[2], pts[0])))
-                if normal is not None:
-                    f.tris.append(
-                        (
-                            tuple(f.normalise(p) for p in pts),
-                            s9_pair(vb, tri[0]),
-                            normal,
-                            mesh.submodels[n].material in PAINT_MATERIALS,
-                        )
+            sub = mesh.submodels[n]
+            vb = mesh.vertex_buffers[sub.vertex_buffer]
+            pos, arr12, arr9 = _vb_decoded(vb, vb_cache)
+            if arr12 is None:
+                continue
+            tris = vm.submodel_tris(mesh, sub)
+            if not len(tris):
+                continue
+            tp = pos[tris]  # (T, 3, 3)
+            ab = tp[:, 1] - tp[:, 0]
+            ac = tp[:, 2] - tp[:, 0]
+            cx = ab[:, 1] * ac[:, 2] - ab[:, 2] * ac[:, 1]
+            cy = ab[:, 2] * ac[:, 0] - ab[:, 0] * ac[:, 2]
+            cz = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+            ln = np.sqrt(cx * cx + cy * cy + cz * cz)
+            ok = ln > 1e-12
+            if not ok.any():
+                continue
+            tp_ok = (tp[ok] - c_arr) / hs_arr
+            ln_ok = ln[ok]
+            nx = (cx[ok] / ln_ok).tolist()
+            ny = (cy[ok] / ln_ok).tolist()
+            nz = (cz[ok] / ln_ok).tolist()
+            is_paint = sub.material in PAINT_MATERIALS
+            tp_list = tp_ok.tolist()
+            if arr9 is not None:
+                s9_list = arr9[tris[ok, 0]].tolist()
+                f_tris.extend(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        (s[0], s[1]),
+                        (x, y, z),
+                        is_paint,
                     )
+                    for p, s, x, y, z in zip(tp_list, s9_list, nx, ny, nz, strict=True)
+                )
+            else:
+                f_tris.extend(
+                    (
+                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
+                        (0, 0),
+                        (x, y, z),
+                        is_paint,
+                    )
+                    for p, x, y, z in zip(tp_list, nx, ny, nz, strict=True)
+                )
     return f
 
 

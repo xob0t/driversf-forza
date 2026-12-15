@@ -628,6 +628,24 @@ def _hemisphere(count: int):
     return np.stack([r * np.cos(phi), r * np.sin(phi), np.sqrt(1 - u)], 1)
 
 
+_VOXEL_UV_CACHE: dict[int, tuple] = {}
+_VOXEL_UV_CACHE_MAX = 64
+
+
+def _voxel_uv(n: int):
+    hit = _VOXEL_UV_CACHE.get(n)
+    if hit is None:
+        import numpy as np
+
+        i, j = np.mgrid[0 : n + 1, 0 : n + 1]
+        keep = i + j <= n
+        hit = ((i[keep] / n)[None, :], (j[keep] / n)[None, :])
+        if len(_VOXEL_UV_CACHE) >= _VOXEL_UV_CACHE_MAX:
+            _VOXEL_UV_CACHE.clear()
+        _VOXEL_UV_CACHE[n] = hit
+    return hit
+
+
 def wheel_sky(points, normals, triangles) -> list[float]:
     """s0.w for wheel vertices (DSF wheel frame: outboard +x): WHEEL_SKY_OPEN x the
     unoccluded share of each vertex's hemisphere, the wheel's own `triangles`
@@ -639,35 +657,44 @@ def wheel_sky(points, normals, triangles) -> list[float]:
         return []
     nrm = np.asarray(normals, float).reshape(-1, 3)
     nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    pn = np.ascontiguousarray(np.hstack((pts, nrm)))
+    _, uniq_idx, inv_idx = np.unique(
+        pn.view(np.dtype((np.void, pn.dtype.itemsize * 6))).ravel(),
+        return_index=True,
+        return_inverse=True,
+    )
+    if len(uniq_idx) < len(pts):
+        pts, nrm = pts[uniq_idx], nrm[uniq_idx]
+    else:
+        inv_idx = None
     tri = np.asarray(triangles, float).reshape(-1, 3, 3)
     h = WHEEL_AO_VOXEL
     corners = np.concatenate([tri.reshape(-1, 3), pts])
     lo = corners.min(0) - 2 * h
     dims = np.ceil((corners.max(0) + 2 * h - lo) / h).astype(int) + 1
-    grid = np.zeros(dims, bool)
+    d0, d1, d2 = int(dims[0]), int(dims[1]), int(dims[2])
+    grid = np.zeros((d0, d1, d2), bool)
     solid = grid.reshape(-1)
     if len(tri):  # each triangle sampled at half-voxel spacing
         a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-        longest = np.max(
-            [np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(a - c, axis=1)], 0
-        )
+        ba, ca = b - a, c - a
+        longest = np.max([np.linalg.norm(ba, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(ca, axis=1)], 0)
         steps = np.maximum(1, np.ceil(longest / (0.5 * h)).astype(int))
+        dim_t = (d0, d1, d2)
         for n in np.unique(steps):
             sel = steps == n
-            i, j = np.mgrid[0 : n + 1, 0 : n + 1]
-            keep = i + j <= n
-            fu, fv = (i[keep] / n)[None, :], (j[keep] / n)[None, :]
+            fu, fv = _voxel_uv(int(n))
             # Per axis, a + fu (b - a) + fv (c - a) and its voxel, in place.
             cell = None
             for x in range(3):
-                ax, bx, cx = a[sel, x][:, None], b[sel, x][:, None], c[sel, x][:, None]
-                s = fu * (bx - ax)
+                ax = a[sel, x][:, None]
+                s = fu * ba[sel, x][:, None]
                 s += ax
-                s += fv * (cx - ax)
+                s += fv * ca[sel, x][:, None]
                 s -= lo[x]
                 s /= h
-                k = np.floor(s, out=s).astype(np.int64)
-                cell = k if cell is None else cell * dims[x] + k
+                k = np.floor(s, out=s).astype(np.int32)
+                cell = k if cell is None else cell * dim_t[x] + k
             solid[cell.reshape(-1)] = True
     hemi = _hemisphere(WHEEL_AO_RAYS)
     helper = np.where(np.abs(nrm[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
@@ -691,34 +718,47 @@ def wheel_sky(points, normals, triangles) -> list[float]:
     idx = np.flatnonzero(dirs[:, 0] >= 0)
     pos = [np.ascontiguousarray(pos[idx, x]) for x in range(3)]
     step = [dirs[idx, x] * h for x in range(3)]
+    strides = (d1 * d2, d2, 1)
+    dim_t = (d0, d1, d2)
+    inv_h = 1.0 / h
     for s0 in range(0, len(ticks), WHEEL_AO_BLOCK):
         if not len(idx):
             break
         m = min(WHEEL_AO_BLOCK, len(ticks) - s0)
-        inside, cell, front = np.ones((len(idx), m), bool), np.zeros((len(idx), m)), None
-        for x in range(3):  # per axis: the positions of the next m steps, their voxel
-            path = np.empty((len(idx), m))
-            path[:, 0], path[:, 1:] = pos[x], step[x][:, None]
+        path = np.empty((len(idx), m), dtype=np.float64)
+        inside, cell, front = None, None, None
+        for axis in range(3):
+            path[:, 0], path[:, 1:] = pos[axis], step[axis][:, None]
             np.add.accumulate(path, axis=1, out=path)
-            pos[x] = path[:, m - 1] + step[x]
-            path -= lo[x]
-            path /= h
+            pos[axis] = path[:, m - 1] + step[axis]
+            path -= lo[axis]
+            path *= inv_h
             np.floor(path, out=path)
-            inside &= (path >= 0) & (path < dims[x])
-            if x == 0:
-                front = path >= dims[0]
-            cell *= dims[x]
-            cell += path
-        hit = solid[np.where(inside, cell, 0).astype(np.int64)]
-        end = ~inside | (hit & inside & ticks[None, s0 : s0 + m])
+            lim = dim_t[axis]
+            if axis == 0:
+                front = path >= lim
+                inside = (path >= 0) & ~front
+                np.clip(path, 0, lim - 1, out=path)
+                cell = path.astype(np.int32) * strides[0]
+            else:
+                inside &= (path >= 0) & (path < lim)
+                np.clip(path, 0, lim - 1, out=path)
+                cell += path.astype(np.int32) * strides[axis]
+        hit = solid[cell]
+        end = ~inside | (hit & ticks[None, s0 : s0 + m])
         stops = end.any(1)
-        rays = np.flatnonzero(stops)
-        at = end.argmax(1)[rays]
-        out = ~inside[rays, at]
-        light[idx[rays[out]]] = np.where(front[rays[out], at[out]], 1.0, WHEEL_SKY_SIDE)
-        go = ~stops
-        idx, pos, step = idx[go], [c[go] for c in pos], [c[go] for c in step]
+        if stops.any():
+            rays = np.flatnonzero(stops)
+            at = end[rays].argmax(1)
+            out = ~inside[rays, at]
+            if out.any():
+                ro = rays[out]
+                light[idx[ro]] = np.where(front[ro, at[out]], 1.0, WHEEL_SKY_SIDE)
+            go = ~stops
+            idx, pos, step = idx[go], [c[go] for c in pos], [c[go] for c in step]
     vis = light.reshape(-1, WHEEL_AO_RAYS).mean(1)
+    if inv_idx is not None:
+        vis = vis[inv_idx]
     return [round(float(WHEEL_SKY_OPEN * v), 4) for v in vis]
 
 
@@ -943,6 +983,113 @@ def side_depth(pts: np.ndarray, centre: np.ndarray, outboard: float, extent: flo
     return depth, origin
 
 
+_BARY_CACHE: dict[int, np.ndarray] = {}
+
+
+def _bary_weights(n: int) -> np.ndarray:
+    w = _BARY_CACHE.get(n)
+    if w is None:
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = i + j <= n
+        a, b = i[keep] / n, j[keep] / n
+        w = np.stack((1 - a - b, a, b), axis=1)
+        _BARY_CACHE[n] = w
+    return w
+
+
+def _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid):
+    fi0, fi1, ui0, ui1 = tri_bounds
+    keep = [
+        ti
+        for ti in idx_n.tolist()
+        if tri_max_x[ti] > float(depth_grid[fi0[ti] : fi1[ti] + 1, ui0[ti] : ui1[ti] + 1].min())
+    ]
+    return np.array(keep, dtype=np.intp)
+
+
+def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, params) -> None:
+    n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
+    lo0, lo1, lo2, hi0, hi1, hi2 = box
+    mt = len(tc)
+    pz_m = w @ tc[:, :, 2].T
+    pz_m -= oz
+    pz_m *= inv_cell
+    np.floor(pz_m, out=pz_m)
+    fi = pz_m.ravel().astype(np.int32)
+    ok = (fi >= 0) & (fi < n_grid)
+    if not ok.any():
+        return
+    py_m = w @ tc[:, :, 1].T
+    py_m -= oy
+    py_m *= inv_cell
+    np.floor(py_m, out=py_m)
+    ui = py_m.ravel().astype(np.int32)
+    ok &= (ui >= 0) & (ui < n_grid)
+    if not ok.any():
+        return
+    ok_idx = np.flatnonzero(ok)
+    flat_idx = fi[ok_idx] * n_grid + ui[ok_idx]
+    hit = needed_flat[flat_idx]
+    if not hit.any():
+        return
+    hit_pos = ok_idx[hit]
+    hit_flat = flat_idx[hit]
+    wi, ti = np.divmod(hit_pos, mt)
+    w0, w1, w2 = w[wi, 0], w[wi, 1], w[wi, 2]
+    t_hit = tc[ti]
+    px = w0 * t_hit[:, 0, 0] + w1 * t_hit[:, 1, 0] + w2 * t_hit[:, 2, 0]
+    pyh = w0 * t_hit[:, 0, 1] + w1 * t_hit[:, 1, 1] + w2 * t_hit[:, 2, 1]
+    pzh = w0 * t_hit[:, 0, 2] + w1 * t_hit[:, 1, 2] + w2 * t_hit[:, 2, 2]
+    if not all_in:
+        in_box = (px >= lo0) & (px <= hi0) & (pyh >= lo1) & (pyh <= hi1) & (pzh >= lo2) & (pzh <= hi2)
+        if not in_box.any():
+            return
+        px, pyh, pzh, hit_flat = px[in_box], pyh[in_box], pzh[in_box], hit_flat[in_box]
+    x = px * outboard
+    above = x > depth_flat[hit_flat]
+    if above.any():
+        x_ab, fi_ab = x[above], hit_flat[above]
+        keep_ab = ~(((pzh[above] - cz) ** 2 + (pyh[above] - cy) ** 2 < r2) & (x_ab < face))
+        if keep_ab.any():
+            np.maximum.at(depth_flat, fi_ab[keep_ab], x_ab[keep_ab])
+
+
+def _scatter_depth_full(tc, w, *, all_in: bool, depth_flat, params) -> int:
+    n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
+    lo0, lo1, lo2, hi0, hi1, hi2 = box
+    px = (w @ tc[:, :, 0].T).ravel()
+    py = (w @ tc[:, :, 1].T).ravel()
+    pz = (w @ tc[:, :, 2].T).ravel()
+    if all_in:
+        cnt = len(px)
+    else:
+        in_box = (px >= lo0) & (px <= hi0) & (py >= lo1) & (py <= hi1) & (pz >= lo2) & (pz <= hi2)
+        cnt = int(in_box.sum())
+        if not cnt:
+            return 0
+        px, py, pz = px[in_box], py[in_box], pz[in_box]
+    x = px * outboard
+    fi = np.floor((pz - oz) * inv_cell).astype(np.int32)
+    ui = np.floor((py - oy) * inv_cell).astype(np.int32)
+    ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid)
+    if ok.any():
+        flat_idx, x_ok = fi[ok] * n_grid + ui[ok], x[ok]
+        above = x_ok > depth_flat[flat_idx]
+        if above.any():
+            x_ab, fi_ab = x_ok[above], flat_idx[above]
+            keep_ab = ~(((pz[ok][above] - cz) ** 2 + (py[ok][above] - cy) ** 2 < r2) & (x_ab < face))
+            if keep_ab.any():
+                np.maximum.at(depth_flat, fi_ab[keep_ab], x_ab[keep_ab])
+    return cnt
+
+
+def _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid: int):
+    sat = np.zeros((n_grid + 1, n_grid + 1), dtype=np.int32)
+    sat[1:, 1:] = needed.cumsum(axis=0).cumsum(axis=1)
+    touches = (sat[fi1 + 1, ui1 + 1] - sat[fi0, ui1 + 1] - sat[fi1 + 1, ui0] + sat[fi0, ui0]) > 0
+    return sel[touches], fi0[touches], fi1[touches], ui0[touches], ui1[touches]
+
+
 def _side_depth_from_tris(
     body: np.ndarray,
     centre: np.ndarray,
@@ -952,73 +1099,73 @@ def _side_depth_from_tris(
     face: float,
     *,
     bounds=None,
+    needed: np.ndarray | None = None,
 ):
     """Exact equivalent of near_points + side_depth, streaming each triangle-subdivision
-    group straight into the depth grid without materialising the full point cloud."""
+    group straight into the depth grid without materialising the full point cloud.
+    When `needed` (bool grid of queried cells) is given, only triangles whose 2D bbox
+    touches `needed` are rasterized and `depth_grid[~needed]` is left NaN."""
     lo, hi = centre - extent, centre + extent
     tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
-    sel = body[
-        (tmax[:, 0] >= lo[0])
-        & (tmin[:, 0] <= hi[0])
-        & (tmax[:, 1] >= lo[1])
-        & (tmin[:, 1] <= hi[1])
-        & (tmax[:, 2] >= lo[2])
-        & (tmin[:, 2] <= hi[2])
-    ]
+    sel = body[np.all((tmax >= lo) & (tmin <= hi), axis=1)]
     if not len(sel):
         return None
-    step = ARCH_CELL / 2
-    edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
-    ns = np.clip(np.ceil(edges / step).astype(int), 1, 80)
     n_grid = int(math.ceil(2 * extent / ARCH_CELL))
     origin = np.array([centre[2] - extent, centre[1] - extent])
-    inv_cell = 1.0 / ARCH_CELL
-    r2 = radius * radius
-    depth_flat = np.full(n_grid * n_grid, -np.inf)
-    total_pts = 0
-    cz, cy = float(centre[2]), float(centre[1])
-    oz, oy = float(origin[0]), float(origin[1])
-    lo0, lo1, lo2 = float(lo[0]), float(lo[1]), float(lo[2])
-    hi0, hi1, hi2 = float(hi[0]), float(hi[1]), float(hi[2])
-    for n in np.unique(ns):
-        tri = sel[ns == n]
-        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-        keep = i + j <= n
-        a, b = i[keep] / n, j[keep] / n
-        w = np.stack((1 - a - b, a, b), axis=1)  # (S, 3)
-        # Process in chunks to keep working set in L2/L3 cache and peak RAM tiny.
-        chunk_t = max(1, 200_000 // max(1, len(w)))
-        for start in range(0, len(tri), chunk_t):
-            tc = tri[start : start + chunk_t]
-            px = (w @ tc[:, :, 0].T).ravel()
-            py = (w @ tc[:, :, 1].T).ravel()
-            pz = (w @ tc[:, :, 2].T).ravel()
-            in_box = (px >= lo0) & (px <= hi0) & (py >= lo1) & (py <= hi1) & (pz >= lo2) & (pz <= hi2)
-            cnt = int(in_box.sum())
-            if not cnt:
-                continue
-            total_pts += cnt
-            px, py, pz = px[in_box], py[in_box], pz[in_box]
-            x = px * outboard
-            fi = np.floor((pz - oz) * inv_cell).astype(np.int64)
-            ui = np.floor((py - oy) * inv_cell).astype(np.int64)
-            df = pz - cz
-            du = py - cy
-            ok = (fi >= 0) & (fi < n_grid) & (ui >= 0) & (ui < n_grid) & ~((df * df + du * du < r2) & (x < face))
-            if ok.any():
-                np.maximum.at(depth_flat, fi[ok] * n_grid + ui[ok], x[ok])
+    inv_cell, r2 = 1.0 / ARCH_CELL, radius * radius
+    cz, cy, oz, oy = float(centre[2]), float(centre[1]), float(origin[0]), float(origin[1])
+    box = (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2]))
+    use_needed = needed is not None and int(((sel >= lo) & (sel <= hi)).all(axis=2).sum()) >= 20
+    total_pts = 20 if use_needed else 0
+    fi0 = np.clip(np.floor((sel[:, :, 2].min(axis=1) - oz) * inv_cell).astype(np.int32), 0, n_grid - 1)
+    fi1 = np.clip(np.floor((sel[:, :, 2].max(axis=1) - oz) * inv_cell).astype(np.int32), 0, n_grid - 1)
+    ui0 = np.clip(np.floor((sel[:, :, 1].min(axis=1) - oy) * inv_cell).astype(np.int32), 0, n_grid - 1)
+    ui1 = np.clip(np.floor((sel[:, :, 1].max(axis=1) - oy) * inv_cell).astype(np.int32), 0, n_grid - 1)
+    if use_needed:
+        sel, fi0, fi1, ui0, ui1 = _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid)
+    gf = origin[0] + (np.arange(n_grid) + 0.5) * ARCH_CELL
+    gu = origin[1] + (np.arange(n_grid) + 0.5) * ARCH_CELL
+    in_circ = (gf[:, None] - cz) ** 2 + (gu[None, :] - cy) ** 2 < r2
+    depth_flat = np.full(n_grid * n_grid, np.inf if use_needed else -np.inf)
+    depth_grid = depth_flat.reshape(n_grid, n_grid)
+    if use_needed:
+        depth_grid[needed] = -np.inf
+        depth_grid[needed & in_circ] = face
+        needed_flat = needed.ravel()
+    else:
+        depth_grid[in_circ] = face
+        needed_flat = None
+    params = (n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box)
+    if len(sel):
+        edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
+        ns = np.clip(np.ceil(edges / (ARCH_CELL / 2)).astype(int), 1, 80)
+        tri_max_x = (sel[:, :, 0] * outboard).max(axis=1)
+        tri_bounds = (fi0, fi1, ui0, ui1)
+        tri_all_in = (sel.min(axis=1) >= lo).all(axis=1) & (sel.max(axis=1) <= hi).all(axis=1)
+        outer = tri_max_x >= face - 0.05
+        for pass_mask in (outer, ~outer):
+            for n in np.unique(ns[pass_mask])[::-1]:
+                idx_n = np.flatnonzero(pass_mask & (ns == n))
+                if total_pts >= 20 and n >= 2:
+                    idx_n = _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid)
+                if not len(idx_n):
+                    continue
+                tri, all_in_n = sel[idx_n], tri_all_in[idx_n]
+                w = _bary_weights(int(n))
+                chunk_t = max(1, 200_000 // max(1, len(w)))
+                for start in range(0, len(tri), chunk_t):
+                    tc = tri[start : start + chunk_t]
+                    all_in = bool(all_in_n[start : start + chunk_t].all())
+                    if needed_flat is not None:
+                        _scatter_depth_needed(
+                            tc, w, all_in=all_in, depth_flat=depth_flat, needed_flat=needed_flat, params=params
+                        )
+                    else:
+                        total_pts += _scatter_depth_full(tc, w, all_in=all_in, depth_flat=depth_flat, params=params)
     if total_pts < 20:
         return None
-    depth = depth_flat.reshape(n_grid, n_grid)
-    gf, gu = np.meshgrid(
-        origin[0] + (np.arange(n_grid) + 0.5) * ARCH_CELL,
-        origin[1] + (np.arange(n_grid) + 0.5) * ARCH_CELL,
-        indexing="ij",
-    )
-    tyre = (gf - cz) ** 2 + (gu - cy) ** 2 < r2
-    depth[tyre] = np.maximum(depth[tyre], face)
-    depth[np.isinf(depth)] = np.nan
-    return depth, origin
+    depth_grid[(~needed | np.isinf(depth_grid)) if use_needed else np.isinf(depth_grid)] = np.nan
+    return depth_grid, origin
 
 
 def step_edge(v: np.ndarray):
@@ -1136,11 +1283,24 @@ def measure_wheel(
     on the +x side, -1 on the -x side. With ``full=False``, only ``top_gap`` and ``lateral``
     are computed (what ``arch_fit`` reads)."""
     extent = ARCH_REACH * radius + 0.05
-    got = _side_depth_from_tris(body, centre, outboard, extent, radius, abs(centre[0]) + width / 2, bounds=bounds)
+    c0 = np.array([centre[2], centre[1]])
+    needed = None
+    if not full:
+        n_grid = int(math.ceil(2 * extent / ARCH_CELL))
+        oz, oy = float(centre[2] - extent), float(centre[1] - extent)
+        radii = np.arange(ARCH_INNER * radius, ARCH_REACH * radius, ARCH_CELL)
+        angles = np.radians(np.unique(np.append(np.arange(-ARCH_LIP_DEG, ARCH_LIP_DEG + 1e-9, ARCH_BIN_DEG), 0.0)))
+        ii = np.floor((c0[0] + np.outer(np.sin(angles), radii) - oz) / ARCH_CELL).astype(np.int32)
+        jj = np.floor((c0[1] + np.outer(np.cos(angles), radii) - oy) / ARCH_CELL).astype(np.int32)
+        ok = (ii >= 0) & (ii < n_grid) & (jj >= 0) & (jj < n_grid)
+        needed = np.zeros((n_grid, n_grid), dtype=bool)
+        needed[ii[ok], jj[ok]] = True
+    got = _side_depth_from_tris(
+        body, centre, outboard, extent, radius, abs(centre[0]) + width / 2, bounds=bounds, needed=needed
+    )
     if got is None:
         return None
     depth, origin = got
-    c0 = np.array([centre[2], centre[1]])
     top = arch_edge(depth, origin, c0, radius, [0.0])
     top_gap = float(top[0, 1] - c0[1] - radius) if len(top) else None
     fan = arch_edge(depth, origin, c0, radius, np.arange(-ARCH_LIP_DEG, ARCH_LIP_DEG + 1e-9, ARCH_BIN_DEG))

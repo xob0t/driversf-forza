@@ -71,6 +71,377 @@ def build_glass_slots(sections, lod: int, place: Placement, *, textures=None, sh
     return slots
 
 
+def _first_seen_unique(arr):
+    """Unique values of 1-D integer array in exact first-occurrence order, plus their first indices."""
+    import numpy as np
+
+    u, first = np.unique(arr, return_index=True)
+    order = np.argsort(first)
+    return u[order], first[order]
+
+
+def _pack_s9_bytes(s9_list: list[bytes]):
+    """List of 4-byte s9 tags -> (K,) numpy V4 array."""
+    import numpy as np
+
+    return np.frombuffer(b"".join(s9_list), dtype="V4", count=len(s9_list))
+
+
+def _resolve_sub_s9(sub, k_arr, base_s9: bytes, lamps):
+    """Return (s9_ids_or_None, s9_table_list) for `sub`'s triangles `k_arr`."""
+    import numpy as np
+
+    if lamps is None:
+        return None, [base_s9]
+    sub_map = lamps.sub_light_map(sub)
+    if not sub_map:
+        return None, [base_s9]
+    s9_table = [base_s9]
+    byte_to_idx: dict[int, int] = {0: 0}
+    ids = np.empty(len(k_arr), dtype=np.int32)
+    b01, b3 = base_s9[:2], base_s9[3:]
+    for idx_t, k in enumerate(k_arr.tolist()):
+        b = sub_map.get(k, 0)
+        si = byte_to_idx.get(b)
+        if si is None:
+            si = len(s9_table)
+            byte_to_idx[b] = si
+            s9_table.append(b01 + bytes([b]) + b3)
+        ids[idx_t] = si
+    if len(s9_table) == 1:
+        return None, s9_table
+    return ids, s9_table
+
+
+def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: int, *, merge: bool):
+    """Assign/lookup vertex indices for a subsection with a single (tag, s9). Returns (out_idx, new_i, first_pos) or None."""
+    import numpy as np
+
+    remap_arr = batch_remap.get(rkey)
+    if remap_arr is None:
+        new_i, first_pos = _first_seen_unique(flat_i)
+        if merge and cur_verts + len(new_i) > 0xFFFF - 3:
+            return None
+        remap_arr = np.full(n_pool, -1, dtype=np.int32)
+        remap_arr[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
+        batch_remap[rkey] = remap_arr
+        return remap_arr[flat_i], new_i, first_pos
+    missing_pos = np.flatnonzero(remap_arr[flat_i] < 0)
+    if len(missing_pos):
+        new_i, rel_first = _first_seen_unique(flat_i[missing_pos])
+        first_pos = missing_pos[rel_first]
+        if merge and cur_verts + len(new_i) > 0xFFFF - 3:
+            return None
+        remap_arr[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
+    else:
+        new_i = np.empty(0, dtype=np.int32)
+        first_pos = new_i
+    return remap_arr[flat_i], new_i, first_pos
+
+
+def _remap_multi_sub(
+    flat_i,
+    n_pool: int,
+    sub_key,
+    tag_ids,
+    tag_table,
+    s9_ids,
+    s9_table,
+    batch_remap: dict,
+    cur_verts: int,
+    *,
+    merge: bool,
+):
+    """Assign/lookup vertex indices for a subsection with multiple (tag, s9) groups."""
+    import numpy as np
+
+    n_s9 = len(s9_table)
+    n_t = len(flat_i) // 3
+    t_col = np.zeros(n_t, dtype=np.int32) if tag_ids is None else tag_ids
+    s_col = np.zeros(n_t, dtype=np.int32) if s9_ids is None else s9_ids
+    tri_gid = t_col * n_s9 + s_col
+    gid_flat = np.repeat(tri_gid, 3)
+    used_gids = np.unique(tri_gid).tolist()
+    out_idx = np.empty(len(flat_i), dtype=np.int32)
+    missing_mask = np.zeros(len(flat_i), dtype=bool)
+    gid_remaps: dict[int, np.ndarray] = {}
+    for gid in used_gids:
+        ti, si = divmod(gid, n_s9)
+        rkey = (sub_key, tag_table[ti], s9_table[si])
+        arr = batch_remap.get(rkey)
+        if arr is None:
+            arr = np.full(n_pool, -1, dtype=np.int32)
+            batch_remap[rkey] = arr
+        gid_remaps[gid] = arr
+        sel = gid_flat == gid
+        mapped = arr[flat_i[sel]]
+        out_idx[sel] = mapped
+        missing_mask[sel] = mapped < 0
+    if not missing_mask.any():
+        empty = np.empty(0, dtype=np.int32)
+        return out_idx, empty, empty, None, False
+    m_pos = np.flatnonzero(missing_mask)
+    g_stride = int(max(used_gids)) + 1
+    comp = flat_i[m_pos].astype(np.int64) * g_stride + gid_flat[m_pos]
+    u_comp, rel_first = _first_seen_unique(comp)
+    first_pos = m_pos[rel_first]
+    if merge and cur_verts + len(u_comp) > 0xFFFF - 3:
+        return None
+    new_i = (u_comp // g_stride).astype(np.int32)
+    new_g = (u_comp % g_stride).astype(np.int32)
+    new_ids = np.arange(cur_verts, cur_verts + len(u_comp), dtype=np.int32)
+    for gid in used_gids:
+        gsel = new_g == gid
+        if gsel.any():
+            gid_remaps[gid][new_i[gsel]] = new_ids[gsel]
+            sel = missing_mask & (gid_flat == gid)
+            out_idx[sel] = gid_remaps[gid][flat_i[sel]]
+    s9_v4 = _pack_s9_bytes(s9_table)
+    new_s9 = s9_v4[new_g % n_s9]
+    tag_not_none = np.array([t is not None for t in tag_table], dtype=bool)[new_g // n_s9]
+    return out_idx, new_i, first_pos, new_s9, tag_not_none
+
+
+def _compute_uv0_uv1(
+    p_uv0,
+    p_uv1,
+    new_i,
+    first_pos,
+    uv0_out,
+    tag_not_none,
+    x_off: float,
+    x_scale: float,
+    y_off: float,
+    y_scale: float,
+    *,
+    shown,
+    is_plate: bool,
+    is_paint: bool,
+    is_trim: bool,
+    is_chrome: bool,
+    paint_uv_val,
+    grey_uv,
+):
+    import numpy as np
+
+    n_new = len(new_i)
+    uv1_arr = p_uv1[new_i]
+    const_uv = (
+        shown
+        if shown is not None
+        else (
+            paint_uv_val
+            if is_paint
+            else (TRIM_UV if is_trim else (grey_uv if is_chrome else (uv0_out if isinstance(uv0_out, tuple) else None)))
+        )
+    )
+    if is_plate and shown is None:
+        return p_uv0[new_i], uv1_arr
+    if const_uv is not None:
+        uv0_arr = np.empty((n_new, 2), dtype=np.float64)
+        uv0_arr[:, 0] = const_uv[0]
+        uv0_arr[:, 1] = const_uv[1]
+        if shown is None and not (is_paint or is_trim or is_chrome):
+            if isinstance(tag_not_none, bool):
+                if tag_not_none:
+                    uv1_arr = uv0_arr
+            elif tag_not_none.any():
+                uv1_arr = np.where(tag_not_none[:, None], uv0_arr, uv1_arr)
+        return uv0_arr, uv1_arr
+    if uv0_out is not None:
+        uv0_arr = uv0_out.reshape(-1, 2)[first_pos]
+    else:
+        su = p_uv0[new_i]
+        uv0_arr = np.empty((n_new, 2), dtype=np.float64)
+        uv0_arr[:, 0] = su[:, 0] * x_scale + x_off
+        uv0_arr[:, 1] = su[:, 1] * y_scale + y_off
+    if isinstance(tag_not_none, bool):
+        if tag_not_none:
+            uv1_arr = uv0_arr
+    elif tag_not_none.any():
+        uv1_arr = np.where(tag_not_none[:, None], uv0_arr, uv1_arr)
+    return uv0_arr, uv1_arr
+
+
+def _sub_tris_and_keys(sub, sub_tris: dict[int, list] | None):
+    import numpy as np
+
+    if sub_tris is not None:
+        tri_pairs = sub_tris.get(id(sub))
+        if not tri_pairs:
+            return None, None
+        n_t = len(tri_pairs)
+        k_arr = np.fromiter((p[0] for p in tri_pairs), dtype=np.int64, count=n_t)
+        return np.array([p[1] for p in tri_pairs], dtype=np.int32).reshape(n_t, 3), k_arr
+    tris_idx = sub.tri_array()
+    if not len(tris_idx):
+        return None, None
+    return tris_idx, np.arange(len(tris_idx), dtype=np.int64)
+
+
+def _append_sub_attrs(
+    chunks: list,
+    pool,
+    p_arrays: tuple,
+    new_i,
+    first_pos,
+    uv0_out,
+    new_s9,
+    tag_not_none,
+    sub,
+    dy: float,
+    dz: float,
+    *,
+    shown,
+    is_paint: bool,
+    is_trim: bool,
+    is_chrome: bool,
+    paint_uv_val,
+    grey_uv,
+) -> None:
+    import numpy as np
+
+    p_pos, p_nrm, p_uv0, p_uv1, p_ao = p_arrays
+    x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
+    sp = p_pos[new_i]
+    pos_arr = np.column_stack((-sp[:, 0], sp[:, 1] + dy, -sp[:, 2] + dz))
+    sn = p_nrm[new_i]
+    nrm_arr = np.column_stack((-sn[:, 0], sn[:, 1], -sn[:, 2]))
+    uv0_arr, uv1_arr = _compute_uv0_uv1(
+        p_uv0,
+        p_uv1,
+        new_i,
+        first_pos,
+        uv0_out,
+        tag_not_none,
+        x_off,
+        x_scale,
+        y_off,
+        y_scale,
+        shown=shown,
+        is_plate=sub.material == PLATE_TECHNIQUE,
+        is_paint=is_paint,
+        is_trim=is_trim,
+        is_chrome=is_chrome,
+        paint_uv_val=paint_uv_val,
+        grey_uv=grey_uv,
+    )
+    ao = (
+        np.minimum(1.0, p_ao[new_i].astype(np.float64) / FORZA_AO_FULL)
+        if (_pool_has_ao(pool) and p_ao is not None)
+        else DEFAULT_AO
+    )
+    length = np.sqrt(nrm_arr[:, 0] ** 2 + nrm_arr[:, 1] ** 2 + nrm_arr[:, 2] ** 2)
+    sky_arr = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + nrm_arr[:, 1] / np.where(length == 0.0, 1.0, length)) / 2.0))
+    for dst, arr in zip(chunks[:6], (pos_arr, uv0_arr, uv1_arr, nrm_arr, new_s9, sky_arr)):
+        dst.append(arr)
+
+
+def _try_add_material_fast(
+    builder: Builder,
+    material: bytes,
+    stride: int,
+    items: list,
+    place: Placement,
+    *,
+    merge: bool,
+    textured: bool,
+    sub_uv_batch_fn,
+    skin: dict[str, bytes],
+    lamps,
+    exposed: bool,
+    sub_tris: dict[int, list] | None,
+    is_paint: bool,
+    is_trim: bool,
+    is_chrome: bool,
+    paint_uv_val: tuple[float, float],
+) -> list[NewSub] | None:
+    """Vectorized fast path for add_geometry on non-wheel, non-glass, non-keep batches.
+    Returns list[NewSub] on success, or None to fall back to the per-triangle loop."""
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays
+
+    chunks: list[list[np.ndarray]] = [[] for _ in range(7)]  # pos, uv0, uv1, nrm, s9, sky, tris
+    batch_remap: dict[tuple, np.ndarray] = {}
+    cur_verts = 0
+
+    for section, sub in items:
+        tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris)
+        if tris_idx is None:
+            continue
+        pool = section.vertices_for(sub)
+        p_arrays = pool_arrays(pool)
+        x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
+        grey_uv = chrome_uv(sub.material) if is_chrome else None
+        base_s9 = skin.get(section.name, RIGID)
+        shown = getattr(sub, "exposed_uv", None) if exposed else None
+        sub_key = (id(pool), x_off, x_scale, y_off, y_scale, None, shown, grey_uv)
+
+        if textured:
+            if sub_uv_batch_fn is None:
+                return None
+            uv_res = sub_uv_batch_fn(section, sub, k_arr, p_arrays[2][tris_idx])
+            if uv_res is None:
+                return None
+            keep_mask, uv0_out, tag_ids, tag_table = uv_res
+            if keep_mask is not None:
+                if not keep_mask.any():
+                    continue
+                tris_idx, k_arr = tris_idx[keep_mask], k_arr[keep_mask]
+        else:
+            uv0_out, tag_ids, tag_table = None, None, (None,)
+
+        s9_ids, s9_table = _resolve_sub_s9(sub, k_arr, base_s9, lamps)
+        flat_i = tris_idx.reshape(-1)
+        if tag_ids is None and s9_ids is None:
+            res = _remap_uniform_sub(
+                flat_i, len(pool), (sub_key, tag_table[0], s9_table[0]), batch_remap, cur_verts, merge=merge
+            )
+            if res is None:
+                return None
+            out_idx, new_i, first_pos = res
+            new_s9 = np.full(len(new_i), np.frombuffer(s9_table[0], dtype="V4")[0], dtype="V4")
+            tag_not_none: object = tag_table[0] is not None
+        else:
+            res = _remap_multi_sub(
+                flat_i, len(pool), sub_key, tag_ids, tag_table, s9_ids, s9_table, batch_remap, cur_verts, merge=merge
+            )
+            if res is None:
+                return None
+            out_idx, new_i, first_pos, new_s9, tag_not_none = res
+        chunks[6].append(out_idx)
+        if len(new_i):
+            cur_verts += len(new_i)
+            _append_sub_attrs(
+                chunks,
+                pool,
+                p_arrays,
+                new_i,
+                first_pos,
+                uv0_out,
+                new_s9,
+                tag_not_none,
+                sub,
+                place.dy,
+                place.dz,
+                shown=shown,
+                is_paint=is_paint,
+                is_trim=is_trim,
+                is_chrome=is_chrome,
+                paint_uv_val=paint_uv_val,
+                grey_uv=grey_uv,
+            )
+
+    if cur_verts > 0xFFFF:
+        raise ValueError(f"{items[0][0].name}: {cur_verts} vertices in one submodel")
+    if not chunks[6]:
+        return []
+    merged = [c[0] if len(c) == 1 else np.concatenate(c, axis=0) for c in chunks]
+    raw = encode_vertices_batch(stride, merged[0], merged[1], merged[2], merged[3], merged[4], merged[5])
+    return [builder.add_flat(material, raw, merged[6].tolist())]
+
+
 def add_geometry(
     builder: Builder,
     sections,
@@ -182,12 +553,39 @@ def add_geometry(
     chrome_mats = {CHROME, shared.get("chrome")}
     paint_uv_val = textures.paint_uv if textured else PAINT_UV
     sub_uv_getter = getattr(textures, "sub_uv_fn", None) if textured else None
+    sub_uv_batch_fn = getattr(textures, "sub_uv_batch", None) if textured else None
     p_point = place.point
     p_normal = place.normal
     sqrt = math.sqrt
     for groups in batches:
         for material, items in groups.items():
             stride = builder.layout[material][0]
+            is_glass = material in glass_materials
+            is_paint = material in paint_mats
+            is_trim = material in trim_mats
+            is_chrome = material in chrome_mats
+            if not wheel and not is_glass and keep is None:
+                fast_added = _try_add_material_fast(
+                    builder,
+                    material,
+                    stride,
+                    items,
+                    place,
+                    merge=merge,
+                    textured=textured,
+                    sub_uv_batch_fn=sub_uv_batch_fn,
+                    skin=skin,
+                    lamps=lamps,
+                    exposed=exposed,
+                    sub_tris=sub_tris,
+                    is_paint=is_paint,
+                    is_trim=is_trim,
+                    is_chrome=is_chrome,
+                    paint_uv_val=paint_uv_val,
+                )
+                if fast_added is not None:
+                    added.extend(fast_added)
+                    continue
             v_pos: list = []
             v_uv0: list = []
             v_uv1: list = []
@@ -197,10 +595,6 @@ def add_geometry(
             remap: dict = {}
             tris_flat: list[int] = []
             window = None
-            is_glass = material in glass_materials
-            is_paint = material in paint_mats
-            is_trim = material in trim_mats
-            is_chrome = material in chrome_mats
             if interior_glass and is_glass:
                 from dsfforza.convert import glass
 

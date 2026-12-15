@@ -171,7 +171,21 @@ def _tri_uv(m: fm.SubMaterial, pool, tri) -> list:
 
 def _sub_texels(m: fm.SubMaterial, pool, tris, w: int, h: int):
     """_texels_many of triangles `tris` of a subsection resolved as m on a (w, h) atlas."""
-    return _texels_many(np.array([_tri_uv(m, pool, t) for t in tris], float).reshape(-1, 3, 2) * (w, h))
+    from dsfforza.convert import dsf_materials
+    from dsfforza.formats.carbin import pool_arrays
+
+    if isinstance(m, dsf_materials.TileWrapped):
+        uv = np.array([_tri_uv(m, pool, t) for t in tris], float).reshape(-1, 3, 2)
+    else:
+        t_idx = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+        if not len(t_idx):
+            return _texels_many(np.zeros((0, 3, 2), dtype=np.float64))
+        uv0 = pool_arrays(pool)[2][t_idx]
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        uv = np.empty_like(uv0)
+        uv[:, :, 0] = uv0[:, :, 0] * x_scale + x_off
+        uv[:, :, 1] = uv0[:, :, 1] * y_scale + y_off
+    return _texels_many(uv * (w, h))
 
 
 def is_lens_technique(technique: str) -> bool:
@@ -288,19 +302,15 @@ RAY_GROUP = 32  # _intersect: rays tested together against the triangles near th
 GROUP_MARGIN = 0.001  # m: a triangle this far outside a group's reach can't be hit, rounding and all
 
 
-def _intersect(origins, dirs, tris, bounds=None):
-    """Möller-Trumbore for every ray against every triangle of `tris` (v0, e1, e2:
-    (m, 3) each): distances (n, m), inf where a ray misses or the hit is beyond
-    RAY_DEPTH, and the barycentrics (b1, b2) of the hits. Each group of RAY_GROUP rays
-    (in their order: _behind's are in spatial chunks) is tested only against the triangles
-    whose box meets the box of its rays' segments (0 to RAY_DEPTH) widened by GROUP_MARGIN:
-    the others can't be hit. Triangles with a non-finite corner are tested by every ray."""
+def _intersect_sparse(origins, dirs, tris, bounds=None):
+    """Sparse Möller-Trumbore: returns (ray_idx, tri_idx, t, u, v) for all hits without
+    allocating dense (n, m) arrays."""
     v0, e1, e2 = tris
     n, m = len(origins), len(v0)
-    t = np.full((n, m), np.inf)
-    u, v = np.zeros((n, m)), np.zeros((n, m))
+    empty_i = np.empty(0, dtype=np.intp)
+    empty_f = np.empty(0, dtype=np.float64)
     if not n or not m:
-        return t, u, v
+        return empty_i, empty_i, empty_f, empty_f, empty_f
     if bounds is not None:
         lo, hi = bounds
     else:
@@ -309,7 +319,6 @@ def _intersect(origins, dirs, tris, bounds=None):
             lo, hi = corners.min(0), corners.max(0)
     odd = ~(np.isfinite(lo).all(1) & np.isfinite(hi).all(1))
     ends = origins + dirs * RAY_DEPTH
-    # Pre-filter triangles against the union of all rays in this call before per-group checks.
     all_pts = np.concatenate((origins, ends))
     all_fin = all_pts[np.isfinite(all_pts).all(1)]
     if len(all_fin):
@@ -328,65 +337,103 @@ def _intersect(origins, dirs, tris, bounds=None):
     else:
         cand = np.flatnonzero(odd)
     if not len(cand):
-        return t, u, v
-    c_v0, c_e1, c_e2 = v0[cand], e1[cand], e2[cand]
-    c_lo, c_hi, c_odd = lo[cand], hi[cand], odd[cand]
+        return empty_i, empty_i, empty_f, empty_f, empty_f
+    c_v0 = tuple(np.ascontiguousarray(v0[cand, a]) for a in range(3))
+    c_e1 = tuple(np.ascontiguousarray(e1[cand, a]) for a in range(3))
+    c_e2 = tuple(np.ascontiguousarray(e2[cand, a]) for a in range(3))
+    c_lo0, c_lo1, c_lo2 = (np.ascontiguousarray(lo[cand, a]) for a in range(3))
+    c_hi0, c_hi1, c_hi2 = (np.ascontiguousarray(hi[cand, a]) for a in range(3))
+    c_odd = odd[cand]
+    o_soa = tuple(np.ascontiguousarray(origins[:, a]) for a in range(3))
+    d_soa = tuple(np.ascontiguousarray(dirs[:, a]) for a in range(3))
+    hi_i, hi_j, hi_t, hi_u, hi_v = [], [], [], [], []
     for g0 in range(0, n, RAY_GROUP):
         g1 = min(n, g0 + RAY_GROUP)
-        o_g, d_g = origins[g0:g1], dirs[g0:g1]
-        seg = np.concatenate((o_g, ends[g0:g1]))
-        seg = seg[np.isfinite(seg).all(1)]  # a non-finite ray hits nothing; it widens no box
+        seg = np.concatenate((origins[g0:g1], ends[g0:g1]))
+        seg = seg[np.isfinite(seg).all(1)]
         if len(seg):
             g_lo, g_hi = seg.min(0) - GROUP_MARGIN, seg.max(0) + GROUP_MARGIN
             sub_cols = np.flatnonzero(
                 c_odd
                 | (
-                    (c_hi[:, 0] >= g_lo[0])
-                    & (c_hi[:, 1] >= g_lo[1])
-                    & (c_hi[:, 2] >= g_lo[2])
-                    & (c_lo[:, 0] <= g_hi[0])
-                    & (c_lo[:, 1] <= g_hi[1])
-                    & (c_lo[:, 2] <= g_hi[2])
+                    (c_hi0 >= g_lo[0])
+                    & (c_hi1 >= g_lo[1])
+                    & (c_hi2 >= g_lo[2])
+                    & (c_lo0 <= g_hi[0])
+                    & (c_lo1 <= g_hi[1])
+                    & (c_lo2 <= g_hi[2])
                 )
             )
         else:
             sub_cols = np.flatnonzero(c_odd)
         if not len(sub_cols):
             continue
-        i, j, ts, us, vs = _hits(o_g, d_g, c_v0[sub_cols], c_e1[sub_cols], c_e2[sub_cols])
+        i, j, ts, us, vs = _hits_soa(
+            o_soa[0][g0:g1],
+            o_soa[1][g0:g1],
+            o_soa[2][g0:g1],
+            d_soa[0][g0:g1],
+            d_soa[1][g0:g1],
+            d_soa[2][g0:g1],
+            c_v0[0][sub_cols],
+            c_v0[1][sub_cols],
+            c_v0[2][sub_cols],
+            c_e1[0][sub_cols],
+            c_e1[1][sub_cols],
+            c_e1[2][sub_cols],
+            c_e2[0][sub_cols],
+            c_e2[1][sub_cols],
+            c_e2[2][sub_cols],
+        )
         if len(i):
-            gi = g0 + i
-            gj = cand[sub_cols[j]]
-            t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
+            hi_i.append(g0 + i)
+            hi_j.append(cand[sub_cols[j]])
+            hi_t.append(ts)
+            hi_u.append(us)
+            hi_v.append(vs)
+    if not hi_i:
+        return empty_i, empty_i, empty_f, empty_f, empty_f
+    if len(hi_i) == 1:
+        return hi_i[0], hi_j[0], hi_t[0], hi_u[0], hi_v[0]
+    return np.concatenate(hi_i), np.concatenate(hi_j), np.concatenate(hi_t), np.concatenate(hi_u), np.concatenate(hi_v)
+
+
+def _intersect(origins, dirs, tris, bounds=None):
+    """Möller-Trumbore for every ray against every triangle of `tris` (v0, e1, e2:
+    (m, 3) each): distances (n, m), inf where a ray misses or the hit is beyond
+    RAY_DEPTH, and the barycentrics (b1, b2) of the hits."""
+    n, m = len(origins), len(tris[0])
+    t = np.full((n, m), np.inf)
+    u, v = np.zeros((n, m)), np.zeros((n, m))
+    gi, gj, ts, us, vs = _intersect_sparse(origins, dirs, tris, bounds=bounds)
+    if len(gi):
+        t[gi, gj], u[gi, gj], v[gi, gj] = ts, us, vs
     return t, u, v
 
 
-def _hits(origins, dirs, v0, e1, e2):
-    """Möller-Trumbore of rays against triangles (_intersect): the (ray, triangle) of every hit
-    and its distance and barycentrics; v and t only where u can hit."""
-    dx, dy, dz = dirs[:, 0:1], dirs[:, 1:2], dirs[:, 2:3]
-    ax, ay, az = e1[None, :, 0], e1[None, :, 1], e1[None, :, 2]
-    bx, by, bz = e2[None, :, 0], e2[None, :, 1], e2[None, :, 2]
+def _hits_soa(ox, oy, oz, dx_1d, dy_1d, dz_1d, v0x, v0y, v0z, e1x, e1y, e1z, e2x, e2y, e2z):
+    """Möller-Trumbore over contiguous 1D SoA ray and triangle component arrays."""
+    dx, dy, dz = dx_1d[:, None], dy_1d[:, None], dz_1d[:, None]
+    ax, ay, az = e1x[None, :], e1y[None, :], e1z[None, :]
+    bx, by, bz = e2x[None, :], e2y[None, :], e2z[None, :]
 
-    def diff(a, b, c, d):  # a * b - c * d, in place (the same products and difference)
-        out = a * b
-        out -= c * d
-        return out
-
-    def dot(a, b, c, d, e, f):  # a * b + c * d + e * f, summed left to right
-        out = a * b
-        out += c * d
-        out += e * f
-        return out
-
-    px, py, pz = diff(dy, bz, dz, by), diff(dz, bx, dx, bz), diff(dx, by, dy, bx)  # d x e2
-    det = dot(ax, px, ay, py, az, pz)
+    px = dy * bz
+    px -= dz * by
+    py = dz * bx
+    py -= dx * bz
+    pz = dx * by
+    pz -= dy * bx
+    det = ax * px
+    det += ay * py
+    det += az * pz
     ok = np.abs(det) > 1e-12
     inv = 1.0 / np.where(ok, det, 1.0)
-    sx = origins[:, 0:1] - v0[None, :, 0]
-    sy = origins[:, 1:2] - v0[None, :, 1]
-    sz = origins[:, 2:3] - v0[None, :, 2]
-    u = dot(sx, px, sy, py, sz, pz)
+    sx = ox[:, None] - v0x[None, :]
+    sy = oy[:, None] - v0y[None, :]
+    sz = oz[:, None] - v0z[None, :]
+    u = sx * px
+    u += sy * py
+    u += sz * pz
     u *= inv
     # v >= 0 and u + v <= 1 need 0 <= u <= 1 (rounding too).
     i, j = np.nonzero(ok & (u >= 0) & (u <= 1))
@@ -395,17 +442,61 @@ def _hits(origins, dirs, v0, e1, e2):
         empty_f = np.empty(0, dtype=np.float64)
         return empty, empty, empty_f, empty_f, empty_f
     sx, sy, sz = sx[i, j], sy[i, j], sz[i, j]
-    ax, ay, az = e1[j, 0], e1[j, 1], e1[j, 2]
-    bx, by, bz = e2[j, 0], e2[j, 1], e2[j, 2]
-    qx, qy, qz = diff(sy, az, sz, ay), diff(sz, ax, sx, az), diff(sx, ay, sy, ax)  # s x e1
-    inv = inv[i, j]
-    vs = dot(dirs[i, 0], qx, dirs[i, 1], qy, dirs[i, 2], qz)
-    vs *= inv
-    ts = dot(bx, qx, by, qy, bz, qz)
-    ts *= inv
+    ax_h, ay_h, az_h = e1x[j], e1y[j], e1z[j]
+    bx_h, by_h, bz_h = e2x[j], e2y[j], e2z[j]
+    qx = sy * az_h
+    qx -= sz * ay_h
+    qy = sz * ax_h
+    qy -= sx * az_h
+    qz = sx * ay_h
+    qz -= sy * ax_h
+    inv_h = inv[i, j]
+    vs = dx_1d[i] * qx
+    vs += dy_1d[i] * qy
+    vs += dz_1d[i] * qz
+    vs *= inv_h
+    ts = bx_h * qx
+    ts += by_h * qy
+    ts += bz_h * qz
+    ts *= inv_h
     us = u[i, j]
     hit = (vs >= 0) & (us + vs <= 1) & (ts > 0) & (ts <= RAY_DEPTH)
     return i[hit], j[hit], ts[hit], us[hit], vs[hit]
+
+
+def _hits(origins, dirs, v0, e1, e2):
+    """Möller-Trumbore of rays against triangles (_intersect): the (ray, triangle) of every hit
+    and its distance and barycentrics; v and t only where u can hit."""
+    return _hits_soa(
+        np.ascontiguousarray(origins[:, 0]),
+        np.ascontiguousarray(origins[:, 1]),
+        np.ascontiguousarray(origins[:, 2]),
+        np.ascontiguousarray(dirs[:, 0]),
+        np.ascontiguousarray(dirs[:, 1]),
+        np.ascontiguousarray(dirs[:, 2]),
+        np.ascontiguousarray(v0[:, 0]),
+        np.ascontiguousarray(v0[:, 1]),
+        np.ascontiguousarray(v0[:, 2]),
+        np.ascontiguousarray(e1[:, 0]),
+        np.ascontiguousarray(e1[:, 1]),
+        np.ascontiguousarray(e1[:, 2]),
+        np.ascontiguousarray(e2[:, 0]),
+        np.ascontiguousarray(e2[:, 1]),
+        np.ascontiguousarray(e2[:, 2]),
+    )
+
+
+def _sub_uv_array(m, pool, sub, t_idx, uv0_arr) -> np.ndarray:
+    from dsfforza.convert import dsf_materials
+
+    if isinstance(m, dsf_materials.TileWrapped):
+        return np.array([_tri_uv(m, pool, t) for t in sub.triangles()], dtype=np.float64).reshape(-1, 3, 2)
+    x_off, x_scale, y_off, y_scale = m.uv_transform
+    uv_t = uv0_arr[t_idx]
+    uv_out = np.empty_like(uv_t)
+    uv_out[:, :, 0] = uv_t[:, :, 0] * x_scale + x_off
+    uv_out[:, :, 1] = uv_t[:, :, 1] * y_scale + y_off
+    return uv_out
 
 
 class _Surfaces:
@@ -414,17 +505,19 @@ class _Surfaces:
     are not in it (rays pass through them)."""
 
     def __init__(self, sections, lod: int, atlases: fm.AtlasCache, lens_ids: set, settings: dict):
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         self.atlases = atlases
         pts_arrs, uv_arrs, kinds, colours, fams, rules, lamps = [], [], [], [], [], [], []
         self.lens_subs = []  # (section, sub, SubMaterial)
-        pools: dict[int, tuple[object, np.ndarray]] = {}
         for section in sections:
             for sub in section.subsections:
                 if sub.lod != lod:
                     continue
                 m = _resolve(section, sub, atlases)
-                tris = sub.triangles()
-                if not tris:
+                t_idx = sub_tri_array(sub)
+                n_tri = len(t_idx)
+                if not n_tri:
                     continue
                 lens = id(sub) in lens_ids
                 if not lens and m.role in (fm.GLASS, fm.SKIP, fm.TYRE):
@@ -438,21 +531,19 @@ class _Surfaces:
                     fm.sample_colours([m], atlases)
                     if m.colour is not None:
                         colour = (*m.colour[:3], 0)
-                pid = id(pool)
-                if pid not in pools:
-                    pools[pid] = (pool, np.array([v.position for v in pool], dtype=np.float64).reshape(-1, 3))
-                t_idx = np.array(tris, dtype=np.int64).reshape(-1, 3)
-                pts_arrs.append(pools[pid][1][t_idx])
-                if textured:
-                    uv_arrs.append(np.array([_tri_uv(m, pool, t) for t in tris], dtype=np.float64).reshape(-1, 3, 2))
-                else:
-                    uv_arrs.append(np.zeros((len(tris), 3, 2), dtype=np.float64))
+                pos_arr, _, uv0_arr, *_ = pool_arrays(pool)
+                pts_arrs.append(pos_arr[t_idx])
+                uv_arrs.append(
+                    _sub_uv_array(m, pool, sub, t_idx, uv0_arr)
+                    if textured
+                    else np.zeros((n_tri, 3, 2), dtype=np.float64)
+                )
                 # The same for every triangle of the subsection.
-                kinds += [2 if lens else (1 if textured else 0)] * len(tris)
-                fams += [m.family if textured else None] * len(tris)
-                lamps += [not lens and (m.family == fm.LIGHTS or m.role == fm.CHROME)] * len(tris)
-                colours += [colour] * len(tris)
-                rules += [opacity_rule(m.technique, settings)] * len(tris)
+                kinds += [2 if lens else (1 if textured else 0)] * n_tri
+                fams += [m.family if textured else None] * n_tri
+                lamps += [not lens and (m.family == fm.LIGHTS or m.role == fm.CHROME)] * n_tri
+                colours += [colour] * n_tri
+                rules += [opacity_rule(m.technique, settings)] * n_tri
         self.pts = np.concatenate(pts_arrs) if pts_arrs else np.zeros((0, 3, 3), float)
         self.uvs = np.concatenate(uv_arrs) if uv_arrs else np.zeros((0, 3, 2), float)
         self.kind = np.array(kinds, int)  # 0 flat, 1 textured, 2 lens (textured on Lights)
@@ -462,6 +553,8 @@ class _Surfaces:
         self.opacity = np.array(rules, float).reshape(-1, 2)  # per triangle: (floor, cap), opacity_rule
         self.lo = self.pts.min(1) if len(self.pts) else np.zeros((0, 3))
         self.hi = self.pts.max(1) if len(self.pts) else np.zeros((0, 3))
+        self._lo0, self._lo1, self._lo2 = (np.ascontiguousarray(self.lo[:, a]) for a in range(3))
+        self._hi0, self._hi1, self._hi2 = (np.ascontiguousarray(self.hi[:, a]) for a in range(3))
         self.images = {}
         self.pyramids = {}
         # Texels per metre of each textured triangle on its atlas (0 for flat ones): with a
@@ -524,7 +617,14 @@ class _Surfaces:
 
     def near(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
         """Indices of triangles whose bounding box meets the box (lo, hi)."""
-        return np.nonzero(np.all(self.hi >= lo, 1) & np.all(self.lo <= hi, 1))[0]
+        return np.flatnonzero(
+            (self._hi0 >= lo[0])
+            & (self._hi1 >= lo[1])
+            & (self._hi2 >= lo[2])
+            & (self._lo0 <= hi[0])
+            & (self._lo1 <= hi[1])
+            & (self._lo2 <= hi[2])
+        )
 
 
 def _pyramid(img: np.ndarray) -> list:
@@ -585,37 +685,42 @@ def _behind(surf: _Surfaces, origins, dirs, cand, footprint=None):
     solid_tri = np.full(n, -1)
     if len(cand):
         tris = (surf.pts[cand, 0], surf.pts[cand, 1] - surf.pts[cand, 0], surf.pts[cand, 2] - surf.pts[cand, 0])
-        t, u, v = _intersect(origins, dirs, tris, bounds=(surf.lo[cand], surf.hi[cand]))
-        depth = min(MAX_LAYERS + 2, t.shape[1])
-        near = (
-            np.argpartition(t, depth - 1, axis=1)[:, :depth]
-            if t.shape[1] > depth
-            else np.tile(np.arange(depth), (n, 1))
-        )
-        rows = np.arange(n)[:, None]
-        order = np.argsort(t[rows, near], axis=1)
-        near = near[rows, order]
-        for j in range(depth):
-            k = near[:, j]
-            dist = t[np.arange(n), k]
-            tri = cand[k]
-            live = np.isfinite(dist) & (trans > 0.01)
-            # The lens's own other face (or its neighbour on the same sheet): skip it.
-            live &= ~((surf.kind[tri] == 2) & (dist < SAME_LAYER))
-            if not live.any():
-                continue
-            r = np.nonzero(live)[0]
-            rgba = surf.sample(tri[r], u[r, k[r]], v[r, k[r]], None if footprint is None else footprint[r])
-            hits[r] = True
-            solid = surf.kind[tri[r]] != 2
-            rule = surf.opacity[tri[r]]
-            a = np.where(solid, 1.0, np.minimum(np.maximum(rgba[:, 3] / 255.0, rule[:, 0]), rule[:, 1]))
-            acc[r] += (trans[r] * a)[:, None] * rgba
-            solid_at[r[solid]] = dist[r[solid]]
-            solid_mask[r[solid]] = rgba[solid, 3]
-            solid_lamp[r[solid]] = surf.lamp[tri[r[solid]]]
-            solid_tri[r[solid]] = tri[r[solid]]
-            trans[r] *= 1 - a
+        hi_i, hi_j, hi_t, hi_u, hi_v = _intersect_sparse(origins, dirs, tris, bounds=(surf.lo[cand], surf.hi[cand]))
+        if len(hi_i):
+            # Sort sparse hits by (ray, distance, candidate index) and composite up to MAX_LAYERS + 2 per ray.
+            order = np.lexsort((hi_j, hi_t, hi_i))
+            hi_i, hi_j, hi_t, hi_u, hi_v = hi_i[order], hi_j[order], hi_t[order], hi_u[order], hi_v[order]
+            cnt = np.bincount(hi_i, minlength=n)
+            starts = np.cumsum(cnt) - cnt
+            rank = np.arange(len(hi_i), dtype=np.int64) - np.repeat(starts, cnt)
+            max_layers = min(MAX_LAYERS + 2, int(cnt.max()))
+            for j_layer in range(max_layers):
+                sel = np.flatnonzero(rank == j_layer)
+                if not len(sel):
+                    break
+                r_all = hi_i[sel]
+                tri_all = cand[hi_j[sel]]
+                dist_all = hi_t[sel]
+                live = (trans[r_all] > 0.01) & ~((surf.kind[tri_all] == 2) & (dist_all < SAME_LAYER))
+                if not live.any():
+                    continue
+                lsel = sel[live]
+                r = hi_i[lsel]
+                tri = cand[hi_j[lsel]]
+                dist = hi_t[lsel]
+                rgba = surf.sample(tri, hi_u[lsel], hi_v[lsel], None if footprint is None else footprint[r])
+                hits[r] = True
+                solid = surf.kind[tri] != 2
+                rule = surf.opacity[tri]
+                a = np.where(solid, 1.0, np.minimum(np.maximum(rgba[:, 3] / 255.0, rule[:, 0]), rule[:, 1]))
+                acc[r] += (trans[r] * a)[:, None] * rgba
+                if solid.any():
+                    rs = r[solid]
+                    solid_at[rs] = dist[solid]
+                    solid_mask[rs] = rgba[solid, 3]
+                    solid_lamp[rs] = surf.lamp[tri[solid]]
+                    solid_tri[rs] = tri[solid]
+                trans[r] *= 1 - a
     acc += trans[:, None] * np.array(HOUSING, float)
     return acc, hits, solid_at, solid_mask, solid_lamp, solid_tri
 
@@ -638,6 +743,10 @@ def _axis_fallback(surf: _Surfaces, origins, dirs, found, front: bool = True, fo
         return 0
     axis = np.tile([0.0, 0.0, 1.0 if front else -1.0], (len(redo), 1))
     start = origins[redo] + dirs[redo] * 0.001 - axis * 0.002  # off the lens along the axis
+    if len(redo) > RAY_CHUNK:
+        order = np.lexsort((np.floor(start[:, 1] * 25.0), np.floor(start[:, 0] * 25.0)))
+        redo = redo[order]
+        start = start[order]
     changed = 0
     for c0 in range(0, len(redo), RAY_CHUNK):
         rows = redo[c0 : c0 + RAY_CHUNK]
@@ -660,21 +769,42 @@ def _axis_fallback(surf: _Surfaces, origins, dirs, found, front: bool = True, fo
 def _neighbours(pos: np.ndarray, radius: float) -> list:
     """The points (pos: (n, 3)) within `radius` of each other, as np.linalg.norm of their
     difference finds them, each point with itself: (rows, columns, mask (rows, columns))
-    per chunk of RAY_CHUNK rows. Rows go in spatial chunks (sorted by cells of two radii),
-    each tested against the points inside its chunk's box widened by the radius rather
-    than against every point. Points with a NaN or inf are near nothing, not even
-    themselves."""
+    per chunk of RAY_CHUNK rows."""
     finite = np.nonzero(np.isfinite(pos).all(1))[0]
-    cell = np.floor(pos[finite] / (2 * radius)).astype(np.int64)
+    if not len(finite):
+        return []
+    fp = pos[finite]
+    cell = np.floor(fp / (2 * radius)).astype(np.int64)
     order = finite[np.lexsort((cell[:, 2], cell[:, 1], cell[:, 0]))]
-    margin = radius * (1 + 1e-6)  # a point outside the box is farther than the radius, rounding and all
+    # Sort finite points by x so each chunk narrows candidate columns via binary search.
+    x_order = finite[np.argsort(fp[:, 0])]
+    x_sorted = pos[x_order, 0]
+    y_sorted = pos[x_order, 1]
+    z_sorted = pos[x_order, 2]
+    margin = radius * (1 + 1e-6)
     out = []
     for c0 in range(0, len(order), RAY_CHUNK):
         rows = order[c0 : c0 + RAY_CHUNK]
         p = pos[rows]
         lo, hi = p.min(0) - margin, p.max(0) + margin
-        cols = np.nonzero(np.all((pos >= lo) & (pos <= hi), 1))[0]
-        out.append((rows, cols, np.linalg.norm(p[:, None] - pos[cols][None], axis=2) < radius))
+        a = int(np.searchsorted(x_sorted, lo[0], "left"))
+        b = int(np.searchsorted(x_sorted, hi[0], "right"))
+        if a >= b:
+            out.append((rows, np.empty(0, dtype=np.intp), np.zeros((len(rows), 0), dtype=bool)))
+            continue
+        sub_y = y_sorted[a:b]
+        sub_z = z_sorted[a:b]
+        keep = (sub_y >= lo[1]) & (sub_y <= hi[1]) & (sub_z >= lo[2]) & (sub_z <= hi[2])
+        cols = np.sort(x_order[a:b][keep])
+        q = pos[cols]
+        dx = p[:, 0:1] - q[None, :, 0]
+        dy = p[:, 1:2] - q[None, :, 1]
+        dz = p[:, 2:3] - q[None, :, 2]
+        d2 = dx * dx
+        d2 += dy * dy
+        d2 += dz * dz
+        np.sqrt(d2, out=d2)
+        out.append((rows, cols, d2 < radius))
     return out
 
 
@@ -1020,41 +1150,71 @@ def _lens_samples(section, sub, m, w: int, h: int):
     normal) arrays, one row per texel centre inside each triangle, the size of its texels
     on the car (m, sqrt(area / distinct texels)) and each sample's (its triangle's: a lens
     subsection may hold fine and coarse lenses, m); None without any."""
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
     pool = section.vertices_for(sub)
-    cols, rows, pos, nrm, size = [], [], [], [], []
-    area = 0.0
-    tris = sub.triangles()
-    uv_px = np.array([_tri_uv(m, pool, t) for t in tris], float).reshape(-1, 3, 2) * (w, h)
-    every_x, every_y, every_b, at = _texels_many(uv_px)
-    for k, t in enumerate(tris):
-        P = np.array([pool[i].position for i in t], float)
-        N = np.array([pool[i].normal for i in t], float)
-        tri_area = 0.5 * float(np.linalg.norm(np.cross(P[1] - P[0], P[2] - P[0])))
-        area += tri_area
-        ix, iy, bary = (a[at[k] : at[k + 1]] for a in (every_x, every_y, every_b))
-        ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
-        ix, iy, bary = ix[ok], iy[ok], bary[ok]
-        if not len(ix):
-            continue
-        face = np.cross(P[1] - P[0], P[2] - P[0])
-        n = bary @ N
-        length = np.linalg.norm(n, axis=1)
-        fn = face / (np.linalg.norm(face) or 1.0)
-        if fn @ N.sum(0) < 0:
-            fn = -fn
-        n = np.where(length[:, None] > 1e-6, n / np.maximum(length, 1e-12)[:, None], fn)
-        cols.append(ix)
-        rows.append(iy)
-        pos.append(bary @ P)
-        nrm.append(n)
-        q = np.array(uv_px[k], float)
-        uv_area = 0.5 * abs((q[1, 0] - q[0, 0]) * (q[2, 1] - q[0, 1]) - (q[1, 1] - q[0, 1]) * (q[2, 0] - q[0, 0]))
-        size.append(np.full(len(ix), math.sqrt(tri_area / max(uv_area, 1.0))))
-    if not cols:
+    t_arr = sub_tri_array(sub)
+    if not len(t_arr):
         return None
-    ix, iy = np.concatenate(cols), np.concatenate(rows)
+    pos_arr, nrm_arr, uv0_arr, *_ = pool_arrays(pool)
+    if isinstance(m, dm.TileWrapped):
+        tris = sub.triangles()
+        uv_px = np.array([_tri_uv(m, pool, t) for t in tris], dtype=np.float64).reshape(-1, 3, 2) * (w, h)
+    else:
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        uv_t = uv0_arr[t_arr]
+        uv_px = np.empty_like(uv_t)
+        uv_px[:, :, 0] = (uv_t[:, :, 0] * x_scale + x_off) * w
+        uv_px[:, :, 1] = (uv_t[:, :, 1] * y_scale + y_off) * h
+    every_x, every_y, every_b, at = _texels_many(uv_px)
+    p_all = pos_arr[t_arr]  # (T, 3, 3)
+    n_all = nrm_arr[t_arr]  # (T, 3, 3)
+    e1 = p_all[:, 1] - p_all[:, 0]
+    e2 = p_all[:, 2] - p_all[:, 0]
+    faces = np.cross(e1, e2)
+    face_len = np.linalg.norm(faces, axis=1)
+    tri_areas = 0.5 * face_len
+    area = 0.0
+    for a in tri_areas.tolist():
+        area += a
+    ok = (every_x >= 0) & (every_x < w) & (every_y >= 0) & (every_y < h)
+    if not ok.any():
+        return None
+    counts = np.diff(at)
+    owner = np.repeat(np.arange(len(t_arr), dtype=np.intp), counts)
+    ix = every_x[ok]
+    iy = every_y[ok]
+    ti = owner[ok]
+    # Keep 2D (M, 3) @ (3, 3) BLAS dgemm per sampled triangle to avoid 1-ULP ray-edge drift.
+    n_out = len(ix)
+    pos = np.empty((n_out, 3), dtype=np.float64)
+    n_raw = np.empty((n_out, 3), dtype=np.float64)
+    at_list = at.tolist()
+    pos_cursor = 0
+    for k in np.flatnonzero(counts).tolist():
+        s, e = at_list[k], at_list[k + 1]
+        ok_k = ok[s:e]
+        if not ok_k.any():
+            continue
+        bk = every_b[s:e][ok_k]
+        m_k = len(bk)
+        pos[pos_cursor : pos_cursor + m_k] = bk @ p_all[k]
+        n_raw[pos_cursor : pos_cursor + m_k] = bk @ n_all[k]
+        pos_cursor += m_k
+    length = np.linalg.norm(n_raw, axis=1)
+    fn = faces / np.where(face_len > 0.0, face_len, 1.0)[:, None]
+    flip = (fn * n_all.sum(axis=1)).sum(axis=1) < 0.0
+    fn = np.where(flip[:, None], -fn, fn)
+    nrm = np.where(length[:, None] > 1e-6, n_raw / np.maximum(length, 1e-12)[:, None], fn[ti])
+    uv_areas = 0.5 * np.abs(
+        (uv_px[:, 1, 0] - uv_px[:, 0, 0]) * (uv_px[:, 2, 1] - uv_px[:, 0, 1])
+        - (uv_px[:, 1, 1] - uv_px[:, 0, 1]) * (uv_px[:, 2, 0] - uv_px[:, 0, 0])
+    )
+    tri_sizes = np.sqrt(tri_areas / np.maximum(uv_areas, 1.0))
+    sizes = tri_sizes[ti]
     texel = math.sqrt(area / len(np.unique(iy * w + ix)))
-    return ix, iy, np.concatenate(pos), np.concatenate(nrm), texel, np.concatenate(size)
+    return ix, iy, pos, nrm, texel, sizes
 
 
 def _scrambled(samples, h: int, w: int) -> np.ndarray:
@@ -1113,6 +1273,40 @@ def _weight(rgb: np.ndarray) -> np.ndarray:
     return 0.6 + 0.4 * rgb[:, :3].max(1) / 255
 
 
+def _bake_cache_get(retry_cache, bake_key, rgba, glow, dropped, owners, filters):
+    import copy as _copy
+
+    hit = retry_cache.get(bake_key)
+    if hit is None:
+        return None
+    c_rgba, c_glow, c_dropped, c_owners, c_filters, c_report = hit
+    rgba[:] = c_rgba
+    if glow is not None and c_glow is not None:
+        glow[:] = c_glow
+    if dropped is not None and c_dropped is not None:
+        dropped.update(c_dropped)
+    if owners is not None and c_owners is not None:
+        owners.update(c_owners)
+    if filters is not None and c_filters is not None:
+        filters[:] = c_filters
+    return _copy.deepcopy(c_report)
+
+
+def _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report):
+    import copy as _copy
+
+    if retry_cache is None or bake_key is None:
+        return
+    retry_cache[bake_key] = (
+        bytes(rgba),
+        glow.copy() if glow is not None else None,
+        set(dropped) if dropped is not None else None,
+        dict(owners) if owners is not None else None,
+        filters.copy() if filters is not None else None,
+        _copy.deepcopy(report),
+    )
+
+
 def bake(
     sections,
     lods,
@@ -1123,6 +1317,8 @@ def bake(
     dropped: set | None = None,
     owners: dict | None = None,
     filters: np.ndarray | None = None,
+    *,
+    retry_cache: dict | None = None,
 ) -> dict:
     """Bake every lamp glass subsection (id(sub) in lens_ids, Lights atlas: lenses, lamp glass,
     covers; is_glass_technique) of the finest of `lods` over what lies behind it, into atlases'
@@ -1158,6 +1354,25 @@ def bake(
             pool = section.vertices_for(sub)
             ix, iy, _, _ = _sub_texels(m, pool, sub.triangles(), w, h)
             used[iy.clip(0, h - 1), ix.clip(0, w - 1)] = True
+    bake_key = (
+        (
+            "lenses_bake",
+            lod,
+            tuple(id(s) for s in sections),
+            tuple(id(sub) for _, sub, _ in surf.lens_subs),
+            used.tobytes(),
+            glow is not None,
+            dropped is not None,
+            owners is not None,
+            filters is not None,
+        )
+        if retry_cache is not None
+        else None
+    )
+    if bake_key is not None:
+        cached = _bake_cache_get(retry_cache, bake_key, rgba, glow, dropped, owners, filters)
+        if cached is not None:
+            return cached
     lamp_tris = np.nonzero((surf.kind == 1) & np.array([f == fm.LIGHTS for f in surf.family], bool))[0]
     total = np.zeros((h, w, 4))
     count = np.zeros((h, w))
@@ -1324,6 +1539,7 @@ def bake(
         lit.write(glow, glowing)
     done = count > 0
     if not done.any() and not tints:
+        _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report)
         return report
     out = src.copy()
     out[done] = total[done] / count[done, None]
@@ -1359,4 +1575,5 @@ def bake(
     rgba[:] = np.clip(np.rint(out), 0, 255).astype(np.uint8).tobytes()
     for v in report.values():
         v["behind"] = round(v["behind"] / v["texels"], 3) if v["texels"] else 0.0
+    _bake_cache_put(retry_cache, bake_key, rgba, glow, dropped, owners, filters, report)
     return report

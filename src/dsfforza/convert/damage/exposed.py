@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dsfforza.convert.damage.core import ISLAND_AREA, ISLAND_AREA_MAX, ISLAND_TRIANGLES, Grid, _cross, _dot, _norm, _sub
+from dsfforza.convert.damage.core import ISLAND_AREA, ISLAND_AREA_MAX, ISLAND_TRIANGLES, Grid, _dot
 
 # --- exposed inner geometry -----------------------------------------------------------
 #
@@ -381,7 +381,9 @@ def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES) -> list:
     return out
 
 
-def split_exposed(body, place, log=None, engine: str | None = None, visible: bool = True) -> tuple[list, dict]:
+def split_exposed(
+    body, place, log=None, engine: str | None = None, visible: bool = True, lods=None
+) -> tuple[list, dict]:
     """Split the trim subsections of `body` that a missing bonnet, boot lid or
     bumper exposes into their own subsections, one per EXPOSED_MAP tag (inner
     faces of hood*/trunk*, technique INNER_TECHNIQUE; trims hidden by a panel,
@@ -400,11 +402,14 @@ def split_exposed(body, place, log=None, engine: str | None = None, visible: boo
     from dsfforza.convert import forza_materials as fm
     from dsfforza.formats import carbin
 
-    lods = sorted({sub.lod for s in body for sub in s.subsections if sub.lod > 0})
+    all_lods = sorted({sub.lod for s in body for sub in s.subsections if sub.lod > 0})
+    active_lods = sorted(set(all_lods) & set(lods)) if lods is not None else all_lods
+    lod_set = set(active_lods)
     zones = exposed_zones(engine)
-    maps = zone_maps(body, place, lods, zones)
+    maps = zone_maps(body, place, active_lods, zones)
     report = Counter()
     tagged = {}  # (section index, subsection index) -> (triangles, [tag per triangle])
+    dy, dz = place.dy, place.dz
     for si, section in enumerate(body):
         name = section.name.lower()
         panel = name.startswith(("hood", "trunk"))
@@ -413,7 +418,7 @@ def split_exposed(body, place, log=None, engine: str | None = None, visible: boo
         paint_grid = {}
         for ui, sub in enumerate(section.subsections):
             role = fm.classify(sub.material)[0]
-            if sub.lod <= 0 or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or bay_ok):
+            if sub.lod not in lod_set or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or bay_ok):
                 continue
             pool = section.vertices_for(sub)
             if panel and sub.lod not in paint_grid:
@@ -421,39 +426,58 @@ def split_exposed(body, place, log=None, engine: str | None = None, visible: boo
                 for other in section.subsections:
                     if other.lod != sub.lod or fm.classify(other.material)[0] != fm.PAINT:
                         continue
-                    opool = section.vertices_for(other)
-                    for t in other.triangles():
-                        pts = [place.point(opool[i].position) for i in t]
-                        nrm = _norm(_cross(_sub(pts[1], pts[0]), _sub(pts[2], pts[0])))
-                        if nrm is not None:
-                            cents.append(tuple(sum(p[k] for p in pts) / 3 for k in range(3)))
-                            normals.append(nrm)
+                    ot = other.tri_array()
+                    if not len(ot):
+                        continue
+                    op = carbin.pool_arrays(section.vertices_for(other))[0]
+                    op_d = np.column_stack((-op[:, 0], op[:, 1] + dy, -op[:, 2] + dz))
+                    p0, p1, p2 = op_d[ot[:, 0]], op_d[ot[:, 1]], op_d[ot[:, 2]]
+                    cr = np.cross(p1 - p0, p2 - p0)
+                    clen = np.sqrt((cr * cr).sum(axis=1))
+                    ok = clen > 1e-12
+                    if ok.any():
+                        cn = (p0[ok] + p1[ok] + p2[ok]) / 3.0
+                        nm = cr[ok] / clen[ok, None]
+                        cents.extend(zip(cn[:, 0].tolist(), cn[:, 1].tolist(), cn[:, 2].tolist(), strict=True))
+                        normals.extend(zip(nm[:, 0].tolist(), nm[:, 1].tolist(), nm[:, 2].tolist(), strict=True))
                 paint_grid[sub.lod] = Grid(cents, normals, cell=0.1)
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
             tris = list(sub.triangles())
-            placed = [[place.point(pool[i].position) for i in t] for t in tris]
-            normals = [_norm(_cross(_sub(pts[1], pts[0]), _sub(pts[2], pts[0]))) for pts in placed]
-            # The zone votes of the trim triangles at once (zone_votes).
-            votes = iter(
-                []
-                if panel
-                else zone_votes(maps, sub.lod, [pts for pts, nrm in zip(placed, normals) if nrm is not None], zones)
-            )
-            tags = []
-            for pts, nrm in zip(placed, normals, strict=True):
-                c = tuple(sum(p[k] for p in pts) / 3 for k in range(3))
-                tag = None
-                if panel and nrm is not None:
-                    grid = paint_grid[sub.lod]
-                    hits = grid.nearest(c, 1)
-                    if hits and hits[0][0] < INNER_REACH and _dot(nrm, grid.values[hits[0][1]]) < -0.3:
-                        tag = _axis_tag("inner", nrm)
-                elif not panel and nrm is not None:
-                    kind = next(votes)
-                    # Bumper parts and exhausts (they leave with their panel or are
-                    # their own) keep their trim outside the bay, as before.
-                    if kind is not None and (kind == "bay" or zone_ok):
-                        tag = _axis_tag(kind, nrm)
-                tags.append(tag)
+            pp = carbin.pool_arrays(pool)[0]
+            pp_d = np.column_stack((-pp[:, 0], pp[:, 1] + dy, -pp[:, 2] + dz))
+            p0, p1, p2 = pp_d[t_arr[:, 0]], pp_d[t_arr[:, 1]], pp_d[t_arr[:, 2]]
+            cr = np.cross(p1 - p0, p2 - p0)
+            clen = np.sqrt((cr * cr).sum(axis=1))
+            valid_n = clen > 1e-12
+            safe_l = np.where(valid_n, clen, 1.0)[:, None]
+            nrms_arr = cr / safe_l
+            cents_arr = (p0 + p1 + p2) / 3.0
+            nrm_list = [
+                (float(nrms_arr[i, 0]), float(nrms_arr[i, 1]), float(nrms_arr[i, 2])) if valid_n[i] else None
+                for i in range(len(t_arr))
+            ]
+            tags: list[str | None] = [None] * len(t_arr)
+            if panel:
+                grid = paint_grid[sub.lod]
+                vi = np.flatnonzero(valid_n)
+                if len(vi) and grid.points:
+                    dists, n_idx, lens = grid.nearest_arrays(cents_arr[vi], 1)
+                    starts = np.cumsum(lens) - lens
+                    for j, ti in enumerate(vi.tolist()):
+                        if lens[j] and dists[starts[j]] < INNER_REACH:
+                            nrm = nrm_list[ti]
+                            if _dot(nrm, grid.values[int(n_idx[starts[j]])]) < -0.3:
+                                tags[ti] = _axis_tag("inner", nrm)
+            else:
+                vi = np.flatnonzero(valid_n)
+                if len(vi):
+                    v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1).tolist()
+                    votes = zone_votes(maps, sub.lod, v_tris, zones)
+                    for ti, kind in zip(vi.tolist(), votes, strict=True):
+                        if kind is not None and (kind == "bay" or zone_ok):
+                            tags[ti] = _axis_tag(kind, nrm_list[ti])
             if any(tags):
                 tagged[(si, ui)] = (tris, tags)
     if visible and tagged:
@@ -505,7 +529,8 @@ def _seen_zone_triangles(body, tagged: dict) -> dict:
     out = defaultdict(set)
     for lod, items in sorted(found.items()):
         candidates = np.array([c for _, _, c in items], dtype=np.float64).reshape(-1, 3, 3)
-        seen = trim_art.seen_from_outside(trim_art.lod_triangles(body, lod), candidates)
+        static_occ, dyn_occ = trim_art.lod_triangles_split(body, lod)
+        seen = trim_art.seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
         for (key, k, _), s in zip(items, seen.tolist(), strict=True):
             if s:
                 out[key].add(k)

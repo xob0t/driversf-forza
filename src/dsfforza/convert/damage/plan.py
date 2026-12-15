@@ -32,8 +32,6 @@ from dsfforza.convert.damage.core import (
     Box,
     Grid,
     _dot,
-    _norm,
-    normal_delta,
     role_name,
 )
 from dsfforza.convert.damage.exposed import (
@@ -81,31 +79,90 @@ VOTE_RINGS = (1, 2, 3, 5, 7)  # DamagePlan._votes: rings (at most 7) up to which
 _PIN_NEIGHBORS = tuple(itertools.product((-1, 0, 1), repeat=3))
 
 
+class _LazyTriCells:
+    """Dict-like wrapper around a triangle cell grid built lazily on first lookup."""
+
+    __slots__ = ("_built", "_hi", "_ids", "_lo")
+
+    def __init__(self, tri_ids: np.ndarray, lo: np.ndarray, hi: np.ndarray):
+        self._ids = tri_ids
+        self._lo = lo
+        self._hi = hi
+        self._built: tuple | None = None
+
+    def materialize(self) -> tuple:
+        if self._built is None:
+            cells: dict = defaultdict(list)
+            for n, lo, hi in zip(self._ids.tolist(), self._lo.tolist(), self._hi.tolist(), strict=True):
+                for i in range(lo[0], hi[0] + 1):
+                    for j in range(lo[1], hi[1] + 1):
+                        for k in range(lo[2], hi[2] + 1):
+                            cells[(i, j, k)].append(n)
+            cells = dict(cells)
+            self._built = (cells, np.array(list(cells), dtype=np.int64).reshape(-1, 3), list(cells.values()))
+        return self._built
+
+    def get(self, key, default=()):
+        return self.materialize()[0].get(key, default)
+
+    def __bool__(self) -> bool:
+        return len(self._ids) > 0
+
+
 def _write_normal_deltas(buf: bytearray, stride: int, o5: int, base: int, idx, verts: list[int], pos: dict, dmg: dict):
     """Write s5 normal delta bytes from intact/crushed area-weighted face normals."""
     nv = len(verts)
-    v_to_local = {v: i for i, v in enumerate(verts)}
+    v_arr = np.array(verts, dtype=np.int64)
+    # verts is sorted; searchsorted maps global vertex index -> local index without a Python dict.
     pos_arr = np.array([pos[v] for v in verts], dtype=np.float64)
     dmg_arr = np.array([dmg[v] for v in verts], dtype=np.float64)
     n_tris = len(idx) // 3
-    tri_loc = np.array([v_to_local[base + idx[k]] for k in range(n_tris * 3)], dtype=np.int64).reshape(n_tris, 3)
+    idx_arr = np.asarray(idx[: n_tris * 3], dtype=np.int64) + base
+    tri_loc = np.searchsorted(v_arr, idx_arr).reshape(n_tris, 3)
     t0, t1, t2 = tri_loc[:, 0], tri_loc[:, 1], tri_loc[:, 2]
     a = np.cross(pos_arr[t1] - pos_arr[t0], pos_arr[t2] - pos_arr[t0])
     b = np.cross(dmg_arr[t1] - dmg_arr[t0], dmg_arr[t2] - dmg_arr[t0])
     n0_arr = np.zeros((nv, 3), dtype=np.float64)
     n1_arr = np.zeros((nv, 3), dtype=np.float64)
-    np.add.at(n0_arr, t0, a)
-    np.add.at(n0_arr, t1, a)
-    np.add.at(n0_arr, t2, a)
-    np.add.at(n1_arr, t0, b)
-    np.add.at(n1_arr, t1, b)
-    np.add.at(n1_arr, t2, b)
-    n0_list = n0_arr.tolist()
-    n1_list = n1_arr.tolist()
-    for li, v in enumerate(verts):
-        at = v * stride
-        delta = normal_delta(buf[at + o5], buf[at + o5 + 1], _norm(n0_list[li]), _norm(n1_list[li]))
-        buf[at + o5 + 2], buf[at + o5 + 3] = delta
+    tri_flat = tri_loc.ravel()
+    np.add.at(n0_arr, tri_flat, np.repeat(a, 3, axis=0))
+    np.add.at(n1_arr, tri_flat, np.repeat(b, 3, axis=0))
+    l0 = np.sqrt((n0_arr * n0_arr).sum(axis=1))
+    l1 = np.sqrt((n1_arr * n1_arr).sum(axis=1))
+    valid = (l0 > 1e-12) & (l1 > 1e-12)
+    u8 = np.frombuffer(buf, dtype=np.uint8)
+    offs = v_arr * stride + o5
+    d0 = np.full(nv, 128, dtype=np.uint8)
+    d1 = np.full(nv, 128, dtype=np.uint8)
+    if valid.any():
+        vi = np.flatnonzero(valid)
+        f0 = n0_arr[vi] / l0[vi, None]
+        f1 = n1_arr[vi] / l1[vi, None]
+        b0 = u8[offs[vi]].astype(np.float64)
+        b1 = u8[offs[vi] + 1].astype(np.float64)
+        a0 = b0 / 255.0 * (2.0 * math.pi) - math.pi
+        a1 = b1 / 255.0 * (2.0 * math.pi) - math.pi
+        sa0 = np.sin(a0)
+        vn = np.column_stack((sa0 * np.sin(a1), np.cos(a0), sa0 * np.cos(a1)))
+        axis = np.cross(f0, f1)
+        s = np.sqrt((axis * axis).sum(axis=1))
+        c = (f0 * f1).sum(axis=1)
+        rot = s >= 1e-9
+        if rot.any():
+            k = axis[rot] / s[rot, None]
+            vr = vn[rot]
+            kv = np.cross(k, vr)
+            kd = (k * vr).sum(axis=1, keepdims=True)
+            vn[rot] = vr * c[rot, None] + kv * s[rot, None] + k * kd * (1.0 - c[rot, None])
+        polar = np.arccos(np.clip(vn[:, 1], -1.0, 1.0))
+        azimuth = np.arctan2(vn[:, 0], vn[:, 2])
+        two_pi = 2.0 * math.pi
+        dp = ((polar - a0) + math.pi) % two_pi - math.pi
+        da = ((azimuth - a1) + math.pi) % two_pi - math.pi
+        d0[vi] = np.clip(np.rint((dp + math.pi) / two_pi * 255.0), 0.0, 255.0).astype(np.uint8)
+        d1[vi] = np.clip(np.rint((da + math.pi) / two_pi * 255.0), 0.0, 255.0).astype(np.uint8)
+    u8[offs + 2] = d0
+    u8[offs + 3] = d1
 
 
 VOTE_BLOCK = 4  # DamagePlan._votes: candidates are found per block of this many cells a side
@@ -212,10 +269,25 @@ class DamagePlan:
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
-        self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
+        self._host_cache = host_cache
+        if host_cache is not None:
+            box_key = ("dmg_boxes", tuple(id(s) for s in car.body), place.dy, place.dz, engine)
+            boxes_hit = host_cache.get(box_key)
+            if boxes_hit is None:
+                boxes_hit = _body_boxes(car.body, place, engine)
+                host_cache[box_key] = boxes_hit
+            self.forza_box, self.forza_hull_box, self.exposed_boxes = boxes_hit
+            self._grids = host_cache.setdefault("_dmg_grids", {})
+            self._motion = host_cache.setdefault("_dmg_motion", {})
+            box_ns = (self.forza_box.lo, self.forza_box.hi)
+            self._disp_cache = host_cache.setdefault(("_dmg_disp_cache", box_ns, self.opts.k), {})
+            self._uv1_cache = host_cache.setdefault(("_dmg_uv1_cache", box_ns), {})
+        else:
+            self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
+            self._grids: dict[tuple, Grid] = {}
+            self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
-        self._grids: dict[tuple, Grid] = {}
         self.boxes: dict[tuple, list] = defaultdict(list)  # pair -> placed points (finest LOD built)
         self.drawn: set = set()  # pairs given geometry in any LOD built so far
         self._boxes_lod: int | None = None
@@ -224,7 +296,6 @@ class DamagePlan:
         self._seam_rep: dict = {}  # quantised position -> its near-coincident group's position
         self._seam_paint: set = set()  # quantised positions on body paint (the outer skin)
         self._pins: dict = {}  # pair -> Grid of its pinned seam positions (current LOD)
-        self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
 
@@ -295,6 +366,112 @@ class DamagePlan:
                 out[i] = pair
         return out
 
+    @staticmethod
+    def _vote_candidates(qt, lo_cols, hi_cols, rmax: int):
+        """Group query cells by VOTE_BLOCK and find candidate triangles within rmax rings."""
+        lo0, lo1, lo2 = lo_cols
+        hi0, hi1, hi2 = hi_cols
+        qb = qt // VOTE_BLOCK
+        if int(qt.min()) >= -500 and int(qt.max()) <= 500:
+            packed = (
+                ((qb[:, 0] + 512) << 50)
+                | ((qb[:, 1] + 512) << 40)
+                | ((qb[:, 2] + 512) << 30)
+                | ((qt[:, 0] + 512) << 20)
+                | ((qt[:, 1] + 512) << 10)
+                | (qt[:, 2] + 512)
+            )
+            upacked, first_idx, inv = np.unique(packed, return_index=True, return_inverse=True)
+            ub = upacked >> 30
+            bounds = np.flatnonzero(ub[1:] != ub[:-1]) + 1
+            ukeys = qt[first_idx]
+        else:
+            ukeys, inv = np.unique(np.hstack((qb, qt)), axis=0, return_inverse=True)
+            inv = inv.reshape(-1)
+            bounds = np.flatnonzero((ukeys[1:, :3] != ukeys[:-1, :3]).any(axis=1)) + 1
+            ukeys = ukeys[:, 3:]
+        found = []
+        for k0, k1 in itertools.pairwise([0, *bounds.tolist(), len(ukeys)]):
+            kk = ukeys[k0:k1]
+            k0c, k1c, k2c = kk[:, 0], kk[:, 1], kk[:, 2]
+            near = np.flatnonzero(
+                (lo0 <= int(k0c.max()) + rmax)
+                & (lo1 <= int(k1c.max()) + rmax)
+                & (lo2 <= int(k2c.max()) + rmax)
+                & (hi0 >= int(k0c.min()) - rmax)
+                & (hi1 >= int(k1c.min()) - rmax)
+                & (hi2 >= int(k2c.min()) - rmax)
+            )
+            if not len(near):
+                continue
+            dl0 = lo0[near][None, :] - k0c[:, None]
+            dh0 = k0c[:, None] - hi0[near][None, :]
+            dl1 = lo1[near][None, :] - k1c[:, None]
+            dh1 = k1c[:, None] - hi1[near][None, :]
+            dl2 = lo2[near][None, :] - k2c[:, None]
+            dh2 = k2c[:, None] - hi2[near][None, :]
+            dmin = np.maximum(
+                np.maximum(np.maximum(dl0, dh0), 0),
+                np.maximum(np.maximum(np.maximum(dl1, dh1), 0), np.maximum(np.maximum(dl2, dh2), 0)),
+            )
+            kp, tp = np.nonzero(dmin <= rmax)  # grouped by cell
+            if not len(kp):
+                continue
+            dmax = np.maximum(
+                np.maximum(np.abs(dl0[kp, tp]), np.abs(dh0[kp, tp])),
+                np.maximum(
+                    np.maximum(np.abs(dl1[kp, tp]), np.abs(dh1[kp, tp])),
+                    np.maximum(np.abs(dl2[kp, tp]), np.abs(dh2[kp, tp])),
+                ),
+            )
+            found.append((kp + k0, near[tp], dmin[kp, tp], dmax))
+        return ukeys, inv, found
+
+    @staticmethod
+    def _pick_vote_winners(sel, g, t, dlo, dhi, score, bad, limit, rmax: int, rank, pairs, reach, out):
+        """Find each point's stop ring and tally the three best votes within reach.
+        Returns indices of undecided points in `sel`."""
+        stop = np.full(len(sel), -1)
+        in_lim = np.flatnonzero(score <= limit[rmax])
+        if len(in_lim):
+            g_l, s_l, dlo_l, dhi_l = g[in_lim], score[in_lim], dlo[in_lim], dhi[in_lim]
+            for r in range(rmax + 1):
+                mult = np.clip(np.minimum(dhi_l, r) - dlo_l + 1, 0, None) * (s_l <= limit[r])
+                stop[(stop < 0) & (np.bincount(g_l, weights=mult, minlength=len(sel)) >= 3)] = r
+                if (stop >= 0).all():
+                    break
+        undec = sel[(stop < 0) & ~bad]
+        if not len(in_lim):
+            return undec
+        ring = stop[g_l]
+        mult = np.clip(np.minimum(dhi_l, ring) - dlo_l + 1, 0, None)
+        ok_l = np.flatnonzero((ring >= 0) & ~bad[g_l] & (mult > 0) & (s_l <= limit[ring]))
+        if not len(ok_l):
+            return undec
+        t_ok = t[in_lim[ok_l]]
+        s_ok = s_l[ok_l]
+        g_ok = g_l[ok_l]
+        m_ok = mult[ok_l]
+        order = np.lexsort((rank[t_ok], s_ok, g_ok))
+        gp, mp, sp, tp = g_ok[order], m_ok[order], s_ok[order], t_ok[order]
+        acc = np.cumsum(mp)
+        start = np.searchsorted(gp, gp)  # each point's first entry
+        take = np.minimum(mp, 3 - (acc - mp - (acc[start] - mp[start])))
+        keep = take > 0
+        if reach is not None:
+            keep &= sp <= reach
+        best: dict[int, list] = defaultdict(list)
+        for j, s, n, c in zip(
+            gp[keep].tolist(), sp[keep].tolist(), tp[keep].tolist(), take[keep].tolist(), strict=True
+        ):
+            best[j] += [(s, pairs[n])] * c
+        for j, picks in best.items():
+            votes = Counter()
+            for s, pair in picks:
+                votes[pair] += 1.0 / (s + 0.005)
+            out[int(sel[j])] = votes.most_common(1)[0][0]
+        return undec
+
     def _votes(self, index, f: HostField, points, normals, reach: float | None = None) -> list:
         """_vote for many points at once, with the same result for each.
 
@@ -317,33 +494,32 @@ class DamagePlan:
         if index is None or not points:
             return out
         cell, _, _, _, tri_ids, lo, hi, rank, pairs = index
-        q = np.array([self._forza_norm(p) for p in points], dtype=np.float64).reshape(-1, 3)
+        if "_forza_norm" not in self.__dict__ and hasattr(self, "forza_box"):
+            fc = np.asarray(self.forza_box.centre, dtype=np.float64)
+            fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
+            q = (np.asarray(points, dtype=np.float64).reshape(-1, 3) - fc) / fhs
+        else:
+            q = np.array([self._forza_norm(p) for p in points], dtype=np.float64).reshape(-1, 3)
         has = np.array([bool(n) for n in normals])
         nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
         qkey = np.floor(q / cell).astype(np.int64)
-        corners, tnormals = _tri_arrays(f)
+        corners, tnormals, edges = _tri_arrays(f)
         corners = tuple(c[tri_ids] for c in corners)
+        edges = tuple(e[tri_ids] for e in edges)
         tnormals = tuple(c[tri_ids] for c in tnormals)
+        lo_cols = (lo[:, 0], lo[:, 1], lo[:, 2])
+        hi_cols = (hi[:, 0], hi[:, 1], hi[:, 2])
         limit = np.array([r * cell for r in range(8)])  # _vote's r * cell
         todo, slow = np.arange(len(points)), []
         for rmax in VOTE_RINGS:
             undecided = []
-            # The points' cells, sorted by block of VOTE_BLOCK^3 cells. Per block, the
-            # (cell, triangle) pairs with the triangle's box within rmax rings of the cell.
-            ukeys, inv = np.unique(np.hstack((qkey[todo] // VOTE_BLOCK, qkey[todo])), axis=0, return_inverse=True)
-            inv = inv.reshape(-1)
-            bounds = np.flatnonzero((ukeys[1:, :3] != ukeys[:-1, :3]).any(axis=1)) + 1
-            ukeys = ukeys[:, 3:]
-            found = []
-            for k0, k1 in itertools.pairwise([0, *bounds.tolist(), len(ukeys)]):
-                kk = ukeys[k0:k1]
-                near = np.flatnonzero(((lo <= kk.max(axis=0) + rmax) & (hi >= kk.min(axis=0) - rmax)).all(axis=1))
-                d_lo = lo[near][None, :, :] - kk[:, None, :]
-                d_hi = kk[:, None, :] - hi[near][None, :, :]
-                dmin = np.maximum(np.maximum(d_lo, d_hi), 0).max(axis=2)
-                kp, tp = np.nonzero(dmin <= rmax)  # grouped by cell
-                dmax = np.maximum(np.abs(d_lo[kp, tp]), np.abs(d_hi[kp, tp])).max(axis=1)
-                found.append((kp + k0, near[tp], dmin[kp, tp], dmax))
+            ukeys, inv, found = self._vote_candidates(qkey[todo], lo_cols, hi_cols, rmax)
+            if not found:
+                (undecided if rmax < VOTE_RINGS[-1] else slow).append(todo)
+                todo = np.concatenate(undecided) if undecided else np.empty(0, dtype=np.int64)
+                if not len(todo):
+                    break
+                continue
             kp, ct, cdlo, cdhi = (np.concatenate(a) for a in zip(*found, strict=True))
             cnt = np.bincount(kp, minlength=len(ukeys))
             kstart = np.cumsum(cnt) - cnt
@@ -361,42 +537,16 @@ class DamagePlan:
                 at = np.arange(int(lens.sum())) - np.repeat(first - kstart[lk], lens)
                 t, dlo, dhi = ct[at], cdlo[at], cdhi[at]
                 pt = sel[g]
-                d = _closest((q[pt, 0], q[pt, 1], q[pt, 2]), *(c[t] for c in corners))[0]
+                d = _closest(
+                    (q[pt, 0], q[pt, 1], q[pt, 2]), *(c[t] for c in corners), edges=tuple(e[t] for e in edges)
+                )[0]
                 dot = nrm[pt, 0] * tnormals[0][t] + nrm[pt, 1] * tnormals[1][t] + nrm[pt, 2] * tnormals[2][t]
                 score = np.sqrt(d) + np.where(has[pt], PANEL_FACING * (1 - dot), 0.0)
                 bad = np.zeros(len(sel), dtype=bool)
                 bad[g[~np.isfinite(score)]] = True
-                # The ring loop's stop: at least 3 scores within r * cell, each counted
-                # once per ring up to r that the triangle touches.
-                stop = np.full(len(sel), -1)
-                for r in range(rmax + 1):
-                    mult = np.clip(np.minimum(dhi, r) - dlo + 1, 0, None) * (score <= limit[r])
-                    stop[(stop < 0) & (np.bincount(g, weights=mult, minlength=len(sel)) >= 3)] = r
-                (undecided if rmax < VOTE_RINGS[-1] else slow).append(sel[(stop < 0) & ~bad])
+                undec = self._pick_vote_winners(sel, g, t, dlo, dhi, score, bad, limit, rmax, rank, pairs, reach, out)
+                (undecided if rmax < VOTE_RINGS[-1] else slow).append(undec)
                 slow.append(sel[bad])
-                # The three best at the stop ring in (score, panel) order, each as often
-                # as _vote has it, within reach.
-                ring = stop[g]
-                mult = np.clip(np.minimum(dhi, ring) - dlo + 1, 0, None)
-                pick = np.flatnonzero((ring >= 0) & ~bad[g] & (mult > 0) & (score <= limit[ring]))
-                pick = pick[np.lexsort((rank[t[pick]], score[pick], g[pick]))]
-                gp, mp, sp, tp = g[pick], mult[pick], score[pick], t[pick]
-                acc = np.cumsum(mp)
-                start = np.searchsorted(gp, gp)  # each point's first entry
-                take = np.minimum(mp, 3 - (acc - mp - (acc[start] - mp[start])))
-                keep = take > 0
-                if reach is not None:
-                    keep &= sp <= reach
-                best: dict[int, list] = defaultdict(list)
-                for j, s, n, c in zip(
-                    gp[keep].tolist(), sp[keep].tolist(), tp[keep].tolist(), take[keep].tolist(), strict=True
-                ):
-                    best[j] += [(s, pairs[n])] * c
-                for j, picks in best.items():
-                    votes = Counter()
-                    for s, pair in picks:
-                        votes[pair] += 1.0 / (s + 0.005)
-                    out[int(sel[j])] = votes.most_common(1)[0][0]
             todo = np.concatenate(undecided) if undecided else todo[:0]
             if not len(todo):
                 break
@@ -411,7 +561,7 @@ class DamagePlan:
         to the first ring at which the third best is within reach of the ring."""
         if index is None:
             return None
-        cell, cells, keys, members = index[:4]
+        cell, cells, keys, members = self._ensure_tri_cells(index)
         q = self._forza_norm(p_dsf)
         key = tuple(int(math.floor(q[a] / cell)) for a in range(3))
         order = at = None
@@ -457,9 +607,9 @@ class DamagePlan:
                 d, _ = closest_on_triangle(q, *t[0])
                 out[n] = (math.sqrt(d) + (PANEL_FACING * (1 - _dot(normal, t[2])) if normal else 0.0), t[1])
             return
-        corners, normals = _tri_arrays(f)
+        corners, normals, edges = _tri_arrays(f)
         index = np.array(ns, dtype=np.int64)
-        d = _closest(q, *(c[index] for c in corners))[0]
+        d = _closest(q, *(c[index] for c in corners), edges=tuple(e[index] for e in edges))[0]
         score = np.sqrt(d)
         if normal:
             nx, ny, nz = (c[index] for c in normals)
@@ -469,48 +619,80 @@ class DamagePlan:
         for n, value in zip(ns, score.tolist(), strict=True):
             out[n] = (value, f.tris[n][1])
 
+    @staticmethod
+    def _ensure_tri_cells(index) -> tuple:
+        """Build the cell hash grid for _vote lazily (only if the slow fallback runs)."""
+        cells, keys, members = index[1].materialize()
+        return index[0], cells, keys, members
+
+    @staticmethod
+    def _tri_meta(f: HostField) -> tuple:
+        """Precompute per-triangle cell bounds, pairs, and paint flags once per HostField."""
+        meta = f.__dict__.get("_tri_meta")
+        if meta is None or meta[0] != len(f.tris):
+            cell = 0.08
+            n = len(f.tris)
+            if n:
+                corners, _, _ = _tri_arrays(f)
+                ax, ay, az, bx, by, bz, cx, cy, cz = corners
+                lo = np.stack(
+                    (
+                        np.floor(np.minimum(np.minimum(ax, bx), cx) / cell),
+                        np.floor(np.minimum(np.minimum(ay, by), cy) / cell),
+                        np.floor(np.minimum(np.minimum(az, bz), cz) / cell),
+                    ),
+                    axis=1,
+                ).astype(np.int64)
+                hi = np.stack(
+                    (
+                        np.floor(np.maximum(np.maximum(ax, bx), cx) / cell),
+                        np.floor(np.maximum(np.maximum(ay, by), cy) / cell),
+                        np.floor(np.maximum(np.maximum(az, bz), cz) / cell),
+                    ),
+                    axis=1,
+                ).astype(np.int64)
+            else:
+                lo = np.empty((0, 3), dtype=np.int64)
+                hi = np.empty((0, 3), dtype=np.int64)
+            pairs_all = [t[1] for t in f.tris]
+            paint_all = np.fromiter((bool(t[3]) for t in f.tris), dtype=bool, count=n)
+            meta = f._tri_meta = (n, cell, lo, hi, pairs_all, paint_all)
+        return meta
+
     def _tri_index(self, f: HostField, allowed: set, paint: bool = False):
         """Host part-0 triangles of the allowed panels (paint: only the shared
-        paint ones), binned by every grid cell their (normalised) bounding box
-        touches."""
+        paint ones), with cell boxes for _votes and a lazy cell hash grid for _vote."""
         key = (id(f), frozenset(allowed), "tris", paint)
         if key not in self._grids:
-            cell = 0.08
-            cells = defaultdict(list)
-            ids, boxes = [], []
-            for n, (pts, pair, _, is_paint) in enumerate(f.tris):
-                if pair not in allowed or (paint and not is_paint):
-                    continue
-                lo = [int(math.floor(min(p[a] for p in pts) / cell)) for a in range(3)]
-                hi = [int(math.floor(max(p[a] for p in pts) / cell)) for a in range(3)]
-                ids.append(n)
-                boxes.append(lo + hi)
-                for i in range(lo[0], hi[0] + 1):
-                    for j in range(lo[1], hi[1] + 1):
-                        for k in range(lo[2], hi[2] + 1):
-                            cells[(i, j, k)].append(n)
-            # (cell, cells, the occupied cells' keys as an array, their triangle lists) for
-            # _vote; for _votes the triangles (f.tris indices), their cell boxes (lo, hi),
-            # the rank of their panel among the index's panels, and their panels.
-            cells = dict(cells)
-            boxes = np.array(boxes, dtype=np.int64).reshape(-1, 6)
-            pairs = [f.tris[n][1] for n in ids]
-            rank = {p: i for i, p in enumerate(sorted(set(pairs)))}
-            self._grids[key] = (
-                (
+            _, cell, lo_all, hi_all, pairs_all, paint_all = self._tri_meta(f)
+            if paint:
+                ids = [
+                    n
+                    for n, (p, is_p) in enumerate(zip(pairs_all, paint_all.tolist(), strict=True))
+                    if is_p and p in allowed
+                ]
+            else:
+                ids = [n for n, p in enumerate(pairs_all) if p in allowed]
+            if not ids:
+                self._grids[key] = None
+            else:
+                id_arr = np.array(ids, dtype=np.int64)
+                lo_sub = lo_all[id_arr]
+                hi_sub = hi_all[id_arr]
+                pairs = [pairs_all[n] for n in ids]
+                rank = {p: i for i, p in enumerate(sorted(set(pairs)))}
+                lazy_cells = _LazyTriCells(id_arr, lo_sub, hi_sub)
+                self._grids[key] = (
                     cell,
-                    cells,
-                    np.array(list(cells), dtype=np.int64).reshape(-1, 3),
-                    list(cells.values()),
-                    np.array(ids, dtype=np.int64),
-                    boxes[:, :3],
-                    boxes[:, 3:],
+                    lazy_cells,
+                    None,
+                    None,
+                    id_arr,
+                    lo_sub,
+                    hi_sub,
                     np.array([rank[p] for p in pairs], dtype=np.int64),
                     pairs,
                 )
-                if cells
-                else None
-            )
         return self._grids[key]
 
     def _side_panel(self, roles, centroid) -> tuple | None:
@@ -557,6 +739,47 @@ class DamagePlan:
                     return p.pair
         return None
 
+    def _assign_cache_key(self, sections, lod: int):
+        if self._host_cache is None:
+            return None
+        return ("dmg_assign", id(self.full_field), tuple(id(s) for s in sections), lod)
+
+    def _assign_cache_get(self, sections, lod: int):
+        hc = self._host_cache
+        if hc is None:
+            return None
+        hit = hc.get(self._assign_cache_key(sections, lod))
+        if hit is None:
+            return None
+        out, members, swinging, shut_line, tears, islands, sec_rep = hit
+        key = (id(sections), lod)
+        self._assign[key] = out
+        self._members[key] = members
+        if swinging is not None:
+            self.swinging = set(swinging)
+        if shut_line is not None and "shut_line_parts" not in self.report:
+            self.report["shut_line_parts"] = shut_line
+        if tears is not None:
+            self.report.setdefault("door_tears_m", {})[str(lod)] = list(tears)
+        if islands is not None:
+            self.report.setdefault("islands_merged", {})[str(lod)] = islands
+        self.report.setdefault("sections", {})[str(lod)] = sec_rep
+        return out
+
+    def _assign_cache_put(self, sections, lod: int, out, members, sec_rep) -> None:
+        hc = self._host_cache
+        if hc is None:
+            return
+        hc[self._assign_cache_key(sections, lod)] = (
+            out,
+            members,
+            set(self.swinging),
+            self.report.get("shut_line_parts"),
+            self.report.get("door_tears_m", {}).get(str(lod)),
+            self.report.get("islands_merged", {}).get(str(lod)),
+            sec_rep,
+        )
+
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
@@ -564,6 +787,26 @@ class DamagePlan:
         key = (id(sections), lod)
         if key in self._assign:
             return self._assign[key]
+        cached = self._assign_cache_get(sections, lod)
+        if cached is not None:
+            return cached
+        # Reuse car.body's assignment when `sections` only omits fixed-rule sections (e.g. LOD1_CABIN).
+        body_key = (id(self.car.body), lod)
+        if body_key in self._assign and sections is not self.car.body:
+            body_ids = {id(s) for s in self.car.body}
+            sec_ids = {id(s) for s in sections}
+            if sec_ids <= body_ids and all(
+                section_rule(s.name)[0] == "fixed" for s in self.car.body if id(s) not in sec_ids
+            ):
+                base_assign = self._assign[body_key]
+                sub_owner = {id(sub): id(s) for s in sections for sub in s.subsections if sub.lod == lod}
+                out = {k: v for k, v in base_assign.items() if k[0] in sub_owner}
+                members: dict[tuple, set] = defaultdict(set)
+                for (sid, _), pair in out.items():
+                    members[pair].add(sub_owner[sid])
+                self._assign[key] = out
+                self._members[key] = members
+                return out
         f = self.full_field
         finest = min(sub.lod for s in sections for sub in s.subsections if sub.lod > 0)
         if lod != finest and (id(sections), finest) not in self._assign:
@@ -575,53 +818,62 @@ class DamagePlan:
         door_groups = set()  # majority groups of side windows
         keys_of = {}  # "nearest" section -> per triangle (vertex keys, position keys)
         cabin = []  # the `interior` section: (name, tris, normals), door cards
-        p_point = self.place.point
-        pool_cache: dict[int, tuple[object, list, list]] = {}
+        from dsfforza.formats.carbin import pool_arrays
+
+        dy, dz = self.place.dy, self.place.dz
+        pool_cache: dict[int, tuple[object, np.ndarray, list]] = {}
         for section in sections:
             kind, roles = section_rule(section.name)
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
             for sub in section.subsections:
                 if sub.lod != lod:
                     continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
+                    continue
                 pool = section.vertices_for(sub)
                 pid = id(pool)
                 cached_pool = pool_cache.get(pid)
                 if cached_pool is None:
-                    placed = [p_point(v.position) for v in pool]
-                    q2000 = [(round(p[0] * 2000), round(p[1] * 2000), round(p[2] * 2000)) for p in placed]
-                    cached_pool = (pool, placed, q2000)
+                    p_pos = pool_arrays(pool)[0]
+                    placed_arr = np.column_stack((-p_pos[:, 0], p_pos[:, 1] + dy, -p_pos[:, 2] + dz))
+                    q_arr = np.rint(placed_arr * 2000.0).astype(np.int64)
+                    q2000 = list(zip(q_arr[:, 0].tolist(), q_arr[:, 1].tolist(), q_arr[:, 2].tolist(), strict=True))
+                    cached_pool = (pool, placed_arr, q2000)
                     pool_cache[pid] = cached_pool
                 else:
-                    _, placed, q2000 = cached_pool
+                    _, placed_arr, q2000 = cached_pool
                 is_paint = fm.classify(sub.material)[0] == fm.PAINT
                 sid = id(sub)
-                for k, (i0, i1, i2) in enumerate(sub.triangles()):
-                    p0, p1, p2 = placed[i0], placed[i1], placed[i2]
-                    tris.append(
-                        (
-                            sid,
-                            k,
-                            (
-                                (p0[0] + p1[0] + p2[0]) / 3,
-                                (p0[1] + p1[1] + p2[1]) / 3,
-                                (p0[2] + p1[2] + p2[2]) / 3,
-                            ),
-                        )
+                i0, i1, i2 = t_arr[:, 0], t_arr[:, 1], t_arr[:, 2]
+                p0, p1, p2 = placed_arr[i0], placed_arr[i1], placed_arr[i2]
+                cents = (p0 + p1 + p2) / 3.0
+                cr = np.cross(p1 - p0, p2 - p0)
+                clen = np.sqrt((cr * cr).sum(axis=1))
+                good = clen > 1e-12
+                safe = np.where(good, clen, 1.0)[:, None]
+                nrms = np.where(good[:, None], cr / safe, 0.0)
+                areas = (clen * 0.5).tolist()
+                cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
+                nrms_list = [
+                    nrm if ok else None
+                    for nrm, ok in zip(
+                        zip(nrms[:, 0].tolist(), nrms[:, 1].tolist(), nrms[:, 2].tolist(), strict=True),
+                        good.tolist(),
+                        strict=True,
                     )
-                    ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                    bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                    cx = ay * bz - az * by
-                    cy = az * bx - ax * bz
-                    cz = ax * by - ay * bx
-                    clen = math.sqrt(cx * cx + cy * cy + cz * cz)
-                    nrm = (cx / clen, cy / clen, cz / clen) if clen > 1e-12 else (0.0, 0.0, 0.0)
+                ]
+                i0_l, i1_l, i2_l = i0.tolist(), i1.tolist(), i2.tolist()
+                for k in range(len(t_arr)):
+                    a0, a1, a2 = i0_l[k], i1_l[k], i2_l[k]
+                    tris.append((sid, k, cents_list[k]))
                     shape.append(
                         (
-                            nrm,
-                            clen / 2,
-                            [q2000[i0], q2000[i1], q2000[i2]],
+                            nrms_list[k],
+                            areas[k],
+                            [q2000[a0], q2000[a1], q2000[a2]],
                             is_paint,
-                            [(pid, i0), (pid, i1), (pid, i2)],
+                            [(pid, a0), (pid, a1), (pid, a2)],
                         )
                     )
             if not tris:
@@ -769,9 +1021,9 @@ class DamagePlan:
         for (sid, _), pair in out.items():
             members[pair].add(sub_owner[sid])
         self._members[key] = members
-        self.report.setdefault("sections", {})[str(lod)] = {
-            name: {self.label(p): n for p, n in votes.items()} for name, votes in per_section.items()
-        }
+        sec_rep = {name: {self.label(p): n for p, n in votes.items()} for name, votes in per_section.items()}
+        self.report.setdefault("sections", {})[str(lod)] = sec_rep
+        self._assign_cache_put(sections, lod, out, members, sec_rep)
         return out
 
     def label(self, pair) -> str:
@@ -865,46 +1117,53 @@ class DamagePlan:
         data index). Rigid panels use the chassis' slot, unless they swing."""
         return (self.chassis[0], pair[1]) if self._rigid(pair) and pair not in self.swinging else pair
 
-    def _seam_map(self, sections, lod: int, assign: dict) -> dict:
-        """Quantised position (int16 x3, as encoded) -> the rigid panels whose
-        triangles use it, for positions on more than one."""
+    def _collect_seam_users(self, sections, lod: int, assign: dict) -> defaultdict:
         from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats.carbin import pool_arrays
 
         users = defaultdict(set)
         self._seam_paint = set()
-        p_point = self.place.point
+        dy, dz = self.place.dy, self.place.dz
         q_cache: dict[int, tuple[object, list]] = {}
+        rigid_pairs = {p for p in self.panels if self._rigid(p)}
         for section in sections:
             for sub in section.subsections:
                 if sub.lod != lod:
+                    continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
                     continue
                 pool = section.vertices_for(sub)
                 pid = id(pool)
                 cached_q = q_cache.get(pid)
                 if cached_q is None:
-                    qkeys = [
-                        (
-                            max(-32768, min(32767, round(p[0] * POSITION_UNITS))),
-                            max(-32768, min(32767, round(p[1] * POSITION_UNITS))),
-                            max(-32768, min(32767, round(p[2] * POSITION_UNITS))),
-                        )
-                        for p in (p_point(v.position) for v in pool)
-                    ]
-                    cached_q = (pool, qkeys)
-                    q_cache[pid] = cached_q
+                    p_pos = pool_arrays(pool)[0]
+                    qx = np.clip(np.rint(-p_pos[:, 0] * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qy = np.clip(np.rint((p_pos[:, 1] + dy) * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qz = np.clip(np.rint((-p_pos[:, 2] + dz) * POSITION_UNITS), -32768.0, 32767.0).astype(np.int64)
+                    qkeys = list(zip(qx.tolist(), qy.tolist(), qz.tolist(), strict=True))
+                    q_cache[pid] = (pool, qkeys)
                 else:
                     _, qkeys = cached_q
                 paint = fm.classify(sub.material)[0] == fm.PAINT
                 sid = id(sub)
-                for k, t in enumerate(sub.triangles()):
+                by_p: dict[tuple, list[int]] = defaultdict(list)
+                for k in range(len(t_arr)):
                     pair = assign.get((sid, k))
-                    if pair is None or not self._rigid(pair):
-                        continue
-                    for i in t:
+                    if pair in rigid_pairs:
+                        by_p[pair].append(k)
+                for pair, ks in by_p.items():
+                    for i in np.unique(t_arr[ks]).tolist():
                         key = qkeys[i]
                         users[key].add(pair)
                         if paint:
                             self._seam_paint.add(key)
+        return users
+
+    def _seam_map(self, sections, lod: int, assign: dict) -> dict:
+        """Quantised position (int16 x3, as encoded) -> the rigid panels whose
+        triangles use it, for positions on more than one."""
+        users = self._collect_seam_users(sections, lod, assign)
         # Near-coincident positions of different panels (separate Forza shells
         # that touch) are seams too: such positions are grouped, and every
         # member takes the group's panels and its first position's crush.
@@ -973,7 +1232,11 @@ class DamagePlan:
         where panels of those roles meet} over the host's rigid panels."""
         key = id(f)
         if key in self._motion:
-            return self._motion[key]
+            out = self._motion[key]
+            self.report.setdefault(
+                "host_border_motion", {" | ".join(sorted(role_name(r) for r in k)): round(v, 3) for k, v in out.items()}
+            )
+            return out
         cells = defaultdict(list)
         rigid = [n for n, pr in enumerate(f.pairs) if self._rigid(pr)]
         for n in rigid:
@@ -1098,9 +1361,10 @@ class DamagePlan:
         """_disp for many (pair, p) at once into its cache (Grid.nearest_many per
         host grid; the weighting is _disp's)."""
         cache = self.__dict__.setdefault("_disp_cache", {})
+        fid = id(f)
         groups = defaultdict(dict)  # (source panel, flip) -> {p: [pairs]}
         for pair, p in keys:
-            if (id(f), pair, p) not in cache:
+            if (fid, pair, p) not in cache:
                 groups[self._source(f, pair)].setdefault(p, []).append(pair)
         scale = f.box.scale_to(self.forza_box) if groups else None
         for (src, flip), todo in groups.items():
@@ -1111,7 +1375,7 @@ class DamagePlan:
             for p, h in zip(ps, hits, strict=True):
                 value = self._weighted_disp(f, grid, flip, h, scale)
                 for pair in todo[p]:
-                    cache[(id(f), pair, p)] = value
+                    cache[(fid, pair, p)] = value
 
     def _exposed_box(self, tag: str, pair, p) -> Box | None:
         """Projection box of an exposed vertex: the bay's, or its panel's (bonnet,
@@ -1187,22 +1451,33 @@ class DamagePlan:
         """_uv1 for many (p, pair, material, any_panel, normal, chart) at once into
         its cache (Uv1Field.lookup_many)."""
         cache = self.__dict__.setdefault("_uv1_cache", {})
-        todo = {}
+        fid = id(f)
+        todo_keys = []
+        todo_raw = []
+        seen = set()
         for p, pair, material, any_panel, normal, chart in items:
-            key = (id(f), pair, material, p, any_panel, normal, chart)
-            if key not in cache and key not in todo:
-                todo[key] = (
-                    self._forza_norm(p),
-                    pair,
-                    material,
-                    self._is_local(f, material),
-                    any_panel,
-                    normal,
-                    chart,
-                )
-        if todo:
-            for key, hit in zip(todo, f.uv1.lookup_many(list(todo.values())), strict=True):
-                cache[key] = hit
+            key = (fid, pair, material, p, any_panel, normal, chart)
+            if key not in cache and key not in seen:
+                seen.add(key)
+                todo_keys.append(key)
+                todo_raw.append((p, pair, material, any_panel, normal, chart))
+        if not todo_keys:
+            return
+        if "_forza_norm" not in self.__dict__ and hasattr(self, "forza_box"):
+            fc = np.asarray(self.forza_box.centre, dtype=np.float64)
+            fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
+            normed = ((np.array([r[0] for r in todo_raw], dtype=np.float64) - fc) / fhs).tolist()
+            vals = [
+                (tuple(qn), pair, material, self._is_local(f, material), any_panel, normal, chart)
+                for qn, (_, pair, material, any_panel, normal, chart) in zip(normed, todo_raw, strict=True)
+            ]
+        else:
+            vals = [
+                (self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart)
+                for p, pair, material, any_panel, normal, chart in todo_raw
+            ]
+        for key, hit in zip(todo_keys, f.uv1.lookup_many(vals), strict=True):
+            cache[key] = hit
 
     _UNPACK_3H = struct.Struct("<3h").unpack_from
     _PACK_4E = struct.Struct("<4e").pack_into

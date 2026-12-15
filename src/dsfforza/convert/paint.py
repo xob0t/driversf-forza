@@ -284,7 +284,28 @@ def grade3d(c, lut: np.ndarray | None = None) -> np.ndarray:
     """Trilinear lookup of colours (..., 3) in 0..1 in a 16^3 grade (default grade_lut())."""
     lut = grade_lut() if lut is None else lut
     n = lut.shape[0] - 1
-    x = np.clip(np.asarray(c, np.float64), 0, 1) * n
+    arr = np.asarray(c, np.float64)
+    if arr.ndim == 1 and arr.shape[0] == 3:
+        x0 = min(max(float(arr[0]), 0.0), 1.0) * n
+        x1 = min(max(float(arr[1]), 0.0), 1.0) * n
+        x2 = min(max(float(arr[2]), 0.0), 1.0) * n
+        i0 = min(int(x0), n - 1)
+        i1 = min(int(x1), n - 1)
+        i2 = min(int(x2), n - 1)
+        f0, f1, f2 = x0 - i0, x1 - i1, x2 - i2
+        g0, g1, g2 = 1.0 - f0, 1.0 - f1, 1.0 - f2
+        cube = lut[i0 : i0 + 2, i1 : i1 + 2, i2 : i2 + 2]
+        return (
+            (g0 * g1 * g2) * cube[0, 0, 0]
+            + (g0 * g1 * f2) * cube[0, 0, 1]
+            + (g0 * f1 * g2) * cube[0, 1, 0]
+            + (g0 * f1 * f2) * cube[0, 1, 1]
+            + (f0 * g1 * g2) * cube[1, 0, 0]
+            + (f0 * g1 * f2) * cube[1, 0, 1]
+            + (f0 * f1 * g2) * cube[1, 1, 0]
+            + (f0 * f1 * f2) * cube[1, 1, 1]
+        )
+    x = np.clip(arr, 0, 1) * n
     i0 = np.minimum(np.floor(x).astype(int), n - 1)
     f = x - i0
     out = 0

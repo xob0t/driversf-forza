@@ -345,28 +345,47 @@ def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
         count = bw * (cy1 - cy0)[live].astype(np.int64)
         tri_cls = np.array([t[1] for t in tris]).astype(np.int8)
         tri_feat = np.array([t[3] for t in tris]).astype(np.int8)
+        q0 = np.ascontiguousarray(q[:, 0])
+        q1 = np.ascontiguousarray(q[:, 1])
+        q2 = np.ascontiguousarray(q[:, 2])
+        r0 = np.ascontiguousarray(r[:, 0])
+        r1 = np.ascontiguousarray(r[:, 1])
+        r2 = np.ascontiguousarray(r[:, 2])
+        v0z = np.ascontiguousarray(v[:, 0, 2])
+        v1z = np.ascontiguousarray(v[:, 1, 2])
+        v2z = np.ascontiguousarray(v[:, 2, 2])
+        cx0_i = cx0.astype(np.int32)
+        cy0_i = cy0.astype(np.int32)
+        bw_i = bw.astype(np.int32)
         writes = []
         ends = np.cumsum(count)
         start = 0
         while start < len(live):
             stop = int(np.searchsorted(ends, (ends[start - 1] if start else 0) + DEPTH_CHUNK, "right"))
             stop = max(stop, start + 1)
-            t = np.repeat(live[start:stop], count[start:stop])
-            k = np.arange(len(t)) - np.repeat(np.cumsum(count[start:stop]) - count[start:stop], count[start:stop])
-            w = np.repeat(bw[start:stop], count[start:stop])
-            px, py = cx0[t] + k % w, cy0[t] + k // w
+            cnt_s = count[start:stop]
+            t = np.repeat(live[start:stop], cnt_s)
+            cnt32 = cnt_s.astype(np.int32)
+            k = np.arange(len(t), dtype=np.int32) - np.repeat(np.cumsum(cnt32) - cnt32, cnt32)
+            dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_s))
+            px = cx0_i[t] + dx_k
+            py = cy0_i[t] + dy_k
             xs, ys = px + 0.5, py + 0.5
-            qt, rt = q[t], r[t]
-            w0 = ((qt[:, 1] - xs) * (rt[:, 2] - ys) - (rt[:, 1] - ys) * (qt[:, 2] - xs)) / area[t]
-            w1 = ((qt[:, 2] - xs) * (rt[:, 0] - ys) - (rt[:, 2] - ys) * (qt[:, 0] - xs)) / area[t]
-            w2 = 1 - w0 - w1
-            d = w0 * v[t, 0, 2] + w1 * v[t, 1, 2] + w2 * v[t, 2, 2]
-            cell = (py * width + px).astype(np.int64)
-            ok = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6) & (d < depth[cell])
-            t, d, cell = t[ok], d[ok], cell[ok]
+            at = area[t]
+            w0 = ((q1[t] - xs) * (r2[t] - ys) - (r1[t] - ys) * (q2[t] - xs)) / at
+            w1 = ((q2[t] - xs) * (r0[t] - ys) - (r2[t] - ys) * (q0[t] - xs)) / at
+            w2 = 1.0 - w0 - w1
+            in_tri = np.flatnonzero((w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6))
             start = stop
-            if not len(t):
+            if not len(in_tri):
                 continue
+            ti = t[in_tri]
+            d = w0[in_tri] * v0z[ti] + w1[in_tri] * v1z[ti] + w2[in_tri] * v2z[ti]
+            cell = (py[in_tri].astype(np.int64) * width) + px[in_tri].astype(np.int64)
+            ok = d < depth[cell]
+            if not ok.any():
+                continue
+            t, d, cell = ti[ok], d[ok], cell[ok]
             # Which triangles wrote a cell when their turn came: nearer than the
             # cell's depth before this chunk and than every earlier fragment of it.
             order = np.lexsort((t, cell))
@@ -768,15 +787,9 @@ def face_cells(dm: DepthMap) -> np.ndarray:
     return (dm.depth < float(finite.min()) + 0.3) if finite.size else np.isfinite(dm.depth)
 
 
-_REST_TT, _REST_BB = (
-    a.ravel()
-    for a in np.meshgrid(
-        np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1),
-        np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1),
-        indexing="ij",
-    )
-)
-_REST_PENALTY = 1e-4 * (np.abs(_REST_TT) + _REST_BB)
+_REST_T_VALS = np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1)
+_REST_B_VALS = np.linspace(0.0, BEND_MAX, int(round(BEND_MAX / 0.01)) + 1)
+_REST_ABS_T = np.abs(_REST_T_VALS)
 
 
 def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok: np.ndarray):
@@ -791,12 +804,31 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     d = dm.depth[rows, cols][ok]
     y = dm.y_of(ii + rows.start) - cy
     s = np.abs(dm.s_of(jj + cols.start) - cs)
-    rel = d[None, :] - _REST_TT[:, None] * y[None, :] - _REST_BB[:, None] * s[None, :]
-    lo = rel.min(axis=1)
-    gaps = np.minimum(rel - lo[:, None], OPENING)
-    # Ties (a flat face) go to the plainest plate: upright and flat.
-    k = int(np.argmin(gaps.mean(axis=1) + _REST_PENALTY))
-    return float(_REST_TT[k]), float(_REST_BB[k]), float(lo[k]), gaps[k]
+    # Separable evaluation: 51 tilts x N fits in L2 cache while stepping over 21 bends.
+    base = d[None, :] - _REST_T_VALS[:, None] * y[None, :]
+    bs = _REST_B_VALS[:, None] * s[None, :]
+    buf = np.empty_like(base)
+    best_score = np.inf
+    best_ti = 0
+    best_bi = 0
+    n_d = float(len(d))
+    for bi in range(len(_REST_B_VALS)):
+        np.subtract(base, bs[bi : bi + 1], out=buf)
+        lo_b = buf.min(axis=1)
+        buf -= lo_b[:, None]
+        np.minimum(buf, OPENING, out=buf)
+        scores = buf.sum(axis=1) / n_d + 1e-4 * (_REST_ABS_T + _REST_B_VALS[bi])
+        ti = int(np.argmin(scores))
+        sc = float(scores[ti])
+        # Ties (same score): smaller (ti, bi) wins in row-major (ti, bi) order.
+        if sc < best_score or (sc == best_score and (ti < best_ti or (ti == best_ti and bi < best_bi))):
+            best_score = sc
+            best_ti = ti
+            best_bi = bi
+    rel_best = base[best_ti] - bs[best_bi]
+    lo_best = float(rel_best.min())
+    gaps_best = np.minimum(rel_best - lo_best, OPENING)
+    return float(_REST_T_VALS[best_ti]), float(_REST_B_VALS[best_bi]), lo_best, gaps_best
 
 
 def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> tuple[float, tuple, str]:

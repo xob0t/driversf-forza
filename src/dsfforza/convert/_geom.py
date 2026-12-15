@@ -84,6 +84,12 @@ def _rasterize_chunks(
 ):
     """Test bounding-box texel centres of triangles in chunks of about `chunk` box texels.
     Yields (rows, cols, bary_or_None, owner) per non-empty chunk."""
+    x_0 = np.ascontiguousarray(xs[:, 0])
+    x_1 = np.ascontiguousarray(xs[:, 1])
+    x_2 = np.ascontiguousarray(xs[:, 2])
+    y_0 = np.ascontiguousarray(ys[:, 0])
+    y_1 = np.ascontiguousarray(ys[:, 1])
+    y_2 = np.ascontiguousarray(ys[:, 2])
     n = len(size)
     done = 0
     while done < n:
@@ -93,20 +99,28 @@ def _rasterize_chunks(
         if not len(sel):
             continue
         k = size[sel]
-        tri = np.repeat(sel, k)
-        local = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
-        w = bw[tri]
-        gy = (local // w + y0[tri]) + 0.5
-        gx = (local % w + x0[tri]) + 0.5
-        X, Y, a = xs[tri], ys[tri], area[tri]
-        w0 = ((X[:, 1] - gx) * (Y[:, 2] - gy) - (Y[:, 1] - gy) * (X[:, 2] - gx)) / a
-        w1 = ((X[:, 2] - gx) * (Y[:, 0] - gy) - (Y[:, 2] - gy) * (X[:, 0] - gx)) / a
+        if (k == 1).all():
+            tri = sel
+            gy = y0[tri] + 0.5
+            gx = x0[tri] + 0.5
+        else:
+            tri = np.repeat(sel, k)
+            k32 = k.astype(np.int32)
+            local = np.arange(int(k.sum()), dtype=np.int32) - np.repeat(np.cumsum(k32) - k32, k32)
+            q_row, q_col = np.divmod(local, bw[tri].astype(np.int32))
+            gy = (q_row + y0[tri]) + 0.5
+            gx = (q_col + x0[tri]) + 0.5
+        a = area[tri]
+        x1t, x2t, y1t, y2t = x_1[tri], x_2[tri], y_1[tri], y_2[tri]
+        w0 = ((x1t - gx) * (y2t - gy) - (y1t - gy) * (x2t - gx)) / a
+        x0t, y0t = x_0[tri], y_0[tri]
+        w1 = ((x2t - gx) * (y0t - gy) - (y2t - gy) * (x0t - gx)) / a
         if with_bary:
             w2 = 1 - w0 - w1
-            inside = np.nonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))[0]
+            inside = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w2 >= 0))
             bary = np.stack([w0[inside], w1[inside], w2[inside]], 1)
         else:
-            inside = np.nonzero((w0 >= 0) & (w1 >= 0) & (w0 + w1 <= 1))[0]
+            inside = np.flatnonzero((w0 >= 0) & (w1 >= 0) & (w0 + w1 <= 1))
             bary = None
         yield (gy[inside] - 0.5).astype(np.int64), (gx[inside] - 0.5).astype(np.int64), bary, tri[inside]
 
