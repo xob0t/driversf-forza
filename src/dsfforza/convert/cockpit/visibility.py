@@ -11,38 +11,156 @@ from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _
 from dsfforza.formats import carbin
 
 
+def _decimate_section_scalar(section: carbin.Section, cell: float) -> carbin.Section:
+    import copy
+
+    out = copy.copy(section)
+    pool = section.lod0_vertices
+    verts: list = []
+    subs = []
+    for sub in section.subsections:
+        if sub.lod != 0:
+            subs.append(sub)
+            continue
+        mapping: dict = {}
+        kept_idx: list[int] = []
+        for a, b, c in sub.triangles():
+            ids = []
+            for idx in (a, b, c):
+                v = pool[idx]
+                k = (
+                    round(v.position[0] / cell),
+                    round(v.position[1] / cell),
+                    round(v.position[2] / cell),
+                    round(v.normal[0] * 2.0),
+                    round(v.normal[1] * 2.0),
+                    round(v.normal[2] * 2.0),
+                )
+                nid = mapping.get(k)
+                if nid is None:
+                    nid = len(verts)
+                    mapping[k] = nid
+                    verts.append(v)
+                ids.append(nid)
+            if len(set(ids)) == 3:
+                kept_idx.extend(ids)
+        s2 = copy.copy(sub)
+        s2.index_type = 4
+        s2.indices = kept_idx
+        s2._triangles = None
+        subs.append(s2)
+    out.lod0_vertices = verts
+    out.subsections = subs
+    return out
+
+
+def _decimate_empty_pool(section: carbin.Section) -> carbin.Section:
+    import copy
+
+    import numpy as np
+
+    out = copy.copy(section)
+    out.lod0_vertices = []
+    subs = []
+    for sub in section.subsections:
+        if sub.lod != 0:
+            subs.append(sub)
+            continue
+        s2 = copy.copy(sub)
+        s2.index_type = 4
+        s2.indices = []
+        s2._triangles = (s2.indices, 4, 0, (), np.empty((0, 3), dtype=np.int32))
+        subs.append(s2)
+    out.subsections = subs
+    return out
+
+
 def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
     """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
     material, rounded normal), keep one representative each, drop collapsed
     triangles. Crude, but keeps UVs per material."""
     import copy
 
+    import numpy as np
+
     if cell <= 0:
         return section
-    out = copy.copy(section)
     pool = section.lod0_vertices
-    new_pool, subs = [], []
+    if not pool:
+        return _decimate_empty_pool(section)
+    out = copy.copy(section)
+    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+    pos_scaled = np.rint(pos / cell)
+    nrm_scaled = np.rint(nrm * 2.0)
+    max_i64 = float(1 << 52)
+    if not (
+        np.isfinite(pos_scaled).all()
+        and np.isfinite(nrm_scaled).all()
+        and float(np.abs(pos_scaled).max()) <= max_i64
+        and float(np.abs(nrm_scaled).max()) <= max_i64
+    ):
+        return _decimate_section_scalar(section, cell)
+    qpos = pos_scaled.astype(np.int64)
+    qnrm = nrm_scaled.astype(np.int64)
+    # Pack (px, py, pz, nx, ny, nz) into a single int64 when within bounds (18 bits/pos, 3 bits/nrm).
+    pos_ok = bool((qpos >= -131072).all() and (qpos < 131072).all())
+    nrm_ok = bool((qnrm >= -4).all() and (qnrm < 4).all())
+    if pos_ok and nrm_ok:
+        pool_keys = (
+            ((qpos[:, 0] + 131072) << 45)
+            | ((qpos[:, 1] + 131072) << 27)
+            | ((qpos[:, 2] + 131072) << 9)
+            | ((qnrm[:, 0] + 4) << 6)
+            | ((qnrm[:, 1] + 4) << 3)
+            | (qnrm[:, 2] + 4)
+        )
+    else:
+        packed = np.ascontiguousarray(np.concatenate((qpos, qnrm), axis=1))
+        pool_keys = packed.view(np.dtype((np.void, packed.dtype.itemsize * 6))).ravel()
+    chosen_parts: list[np.ndarray] = []
+    subs = []
+    base = 0
     for sub in section.subsections:
         if sub.lod != 0:
             subs.append(sub)
             continue
-        reps, tris = {}, []
-        for t in sub.triangles():
-            ids = []
-            for i in t:
-                v = pool[i]
-                key = (tuple(round(c / cell) for c in v.position), tuple(round(c * 2) for c in v.normal))
-                if key not in reps:
-                    reps[key] = len(new_pool)
-                    new_pool.append(v)
-                ids.append(reps[key])
-            if len(set(ids)) == 3:
-                tris.append(tuple(ids))
+        tri = carbin.sub_tri_array(sub)
         s2 = copy.copy(sub)
         s2.index_type = 4
-        s2.indices = [i for t in tris for i in t]
+        if not len(tri):
+            s2.indices = []
+            s2._triangles = (s2.indices, 4, 0, (), np.empty((0, 3), dtype=np.int32))
+            subs.append(s2)
+            continue
+        flat = tri.ravel()
+        fkeys = pool_keys[flat]
+        _, first_pos, inv = np.unique(fkeys, return_index=True, return_inverse=True)
+        order = np.argsort(first_pos)
+        rank = np.empty_like(order)
+        rank[order] = np.arange(len(order), dtype=order.dtype)
+        local_ids = rank[inv]
+        rep_orig = flat[first_pos[order]]
+        chosen_parts.append(rep_orig)
+        ids3 = local_ids.reshape(-1, 3)
+        keep = (ids3[:, 0] != ids3[:, 1]) & (ids3[:, 0] != ids3[:, 2]) & (ids3[:, 1] != ids3[:, 2])
+        kept = (ids3[keep] + base).astype(np.int32, copy=False)
+        s2.indices = kept.ravel().tolist()
+        s2._triangles = (s2.indices, 4, len(s2.indices), None, kept)
+        base += len(rep_orig)
         subs.append(s2)
-    out.lod0_vertices = new_pool
+    if chosen_parts:
+        chosen = chosen_parts[0] if len(chosen_parts) == 1 else np.concatenate(chosen_parts)
+        new_verts = [pool[i] for i in chosen.tolist()]
+        new_arrays = (
+            pos[chosen],
+            nrm[chosen],
+            uv0[chosen],
+            uv1[chosen],
+            ao[chosen] if ao is not None else None,
+        )
+        out.lod0_vertices = carbin._VertexPool(new_verts, new_arrays)
+    else:
+        out.lod0_vertices = []
     out.subsections = subs
     return out
 

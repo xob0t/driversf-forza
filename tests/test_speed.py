@@ -1803,3 +1803,266 @@ def test_upvh_extract_uid_bounds_and_wwise_truncated_curve_cursor():
         assert r.p == 12
     else:
         raise AssertionError("expected struct.error on truncated curve")
+
+
+def test_decimate_section_matches_reference():
+    """Vectorized decimate_section preserves exact first-seen pool order, collapsed-tri pool entries, and arrays."""
+    import copy
+
+    import numpy as np
+
+    from dsfforza.convert.cockpit.visibility import decimate_section
+    from dsfforza.formats import carbin
+
+    rng = np.random.default_rng(17)
+    verts = [
+        carbin.Vertex(
+            position=(float(p[0]), float(p[1]), float(p[2])),
+            uv0=(float(u[0]), float(u[1])),
+            uv1=(0.0, 0.0),
+            normal=(float(n[0]), float(n[1]), float(n[2])),
+            extra=bytes([i % 256, 0, 0, 0]),
+        )
+        for i, (p, u, n) in enumerate(
+            zip(rng.uniform(-0.02, 0.02, (40, 3)), rng.uniform(0, 1, (40, 2)), rng.uniform(-1, 1, (40, 3)), strict=True)
+        )
+    ]
+    sub0 = carbin.SubSection("mat_a", 0, 4, (0.0,) * 8, rng.integers(0, 40, 90).tolist())
+    sub1 = carbin.SubSection("mat_b", 0, 4, (0.0,) * 8, rng.integers(0, 40, 60).tolist())
+    sub_lod1 = carbin.SubSection("mat_c", 1, 4, (0.0,) * 8, [0, 1, 2])
+    sec = carbin.Section("dash", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), [], verts, [sub0, sub1, sub_lod1])
+
+    for cell in (0.004, 0.015, 0.0001):
+        got = decimate_section(sec, cell)
+        # Reference scalar implementation.
+        ref_pool, ref_subs = [], []
+        for sub in sec.subsections:
+            if sub.lod != 0:
+                ref_subs.append(sub)
+                continue
+            reps, tris = {}, []
+            for t in sub.triangles():
+                ids = []
+                for i in t:
+                    v = verts[i]
+                    key = (tuple(round(c / cell) for c in v.position), tuple(round(c * 2) for c in v.normal))
+                    if key not in reps:
+                        reps[key] = len(ref_pool)
+                        ref_pool.append(v)
+                    ids.append(reps[key])
+                if len(set(ids)) == 3:
+                    tris.append(tuple(ids))
+            s2 = copy.copy(sub)
+            s2.index_type = 4
+            s2.indices = [i for t in tris for i in t]
+            ref_subs.append(s2)
+        assert [v.position for v in got.lod0_vertices] == [v.position for v in ref_pool]
+        assert [s.indices for s in got.subsections] == [s.indices for s in ref_subs]
+        pos, nrm, _, _, ao = carbin.pool_arrays(got.lod0_vertices)
+        assert pos.shape == (len(ref_pool), 3)
+        assert nrm.shape == (len(ref_pool), 3)
+        assert ao is not None and len(ao) == len(ref_pool)
+
+
+def test_dash_curves_batch_and_cropped_and_mesh_frag_cache():
+    """Batched Loop-Blinn curve rasterizer, render_cropped, and _mesh_layer frag cache match reference."""
+    import numpy as np
+
+    from dsfforza.convert import dash_scene as ds
+
+    # 1. _rasterize_curves_batch matches scalar rasterize_curve bit-for-bit.
+    rng = np.random.default_rng(19)
+    pts = rng.uniform(0.0, 40.0, (25, 3, 2))
+    uv = np.broadcast_to(np.array([[-1.0, 1.0], [0.0, -1.0], [1.0, 1.0]], np.float64), (25, 3, 2)).copy()
+    ref_cov = np.zeros((44, 44), np.float32)
+    for p, u in zip(pts, uv, strict=True):
+        ds.rasterize_curve(ref_cov, p, u)
+    got_cov = np.zeros((44, 44), np.float32)
+    ds._rasterize_curves_batch(got_cov, pts, uv)
+    assert np.array_equal(got_cov, ref_cov)
+
+    # 2. _mesh_layer fragment cache produces identical output when scrolling tex (pu, pv) changes.
+    mesh = {
+        "verts": [
+            (-40.0, -30.0, 0.0, 0.0, 0.0, 1.0),
+            (40.0, -30.0, 0.0, 1.0, 0.0, 1.0),
+            (40.0, 30.0, 0.0, 1.0, 1.0, 1.0),
+            (-40.0, 30.0, 0.0, 0.0, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2), (0, 2, 3)],
+    }
+    img = rng.uniform(0.0, 1.0, (16, 16, 4)).astype(np.float32)
+    m = np.eye(4, dtype=np.float64)
+    qc = ds.QuadCache()
+    cv = ds.Canvas(320, ss=1, cache=qc)
+    l1 = cv._mesh_layer(m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.0, 0.0, 1.0, 1.0)), mesh)
+    assert len(qc.layers) == 1
+    l2 = cv._mesh_layer(m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.25, 0.1, 1.0, 1.0)), mesh)
+    assert len(qc.layers) == 1  # geometry cache hit despite changed (pu, pv)
+    mesh_uncached = {"verts": list(mesh["verts"]), "tris": list(mesh["tris"])}
+    l2_ref = ds.Canvas(320, ss=1)._mesh_layer(
+        m, (1.0, 0.8, 0.2, 1.0), 1.0, ("xform", img, (0.25, 0.1, 1.0, 1.0)), mesh_uncached
+    )
+    assert l1[0] == "sparse" and l2[0] == "sparse"
+    for a, b in zip(l2[1:], l2_ref[1:], strict=True):
+        assert np.array_equal(a, b)
+
+    # 3. render_cropped matches full render + _bbox bit-for-bit on a small quad inside a huge canvas.
+    class _FakeDash:
+        quad_cache = None
+
+        def drawables(self):
+            return [("quad", m, (0.9, 0.4, 0.2, 1.0), 1.0, img, None, 7, 0)]
+
+    fake = _FakeDash()
+    full_img = np.asarray(ds.render(fake, 640, keep=lambda i: i == 7, alpha=True, ss=2))
+    ys, xs = np.nonzero((full_img[..., 3] / 255.0) > 0.02)
+    want_box = (int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1)
+    want_crop = full_img[want_box[2] : want_box[3], want_box[0] : want_box[1]]
+    got_box, got_crop = ds.render_cropped(fake, 640, keep=lambda i: i == 7, ss=2)
+    assert got_box == want_box
+    assert np.array_equal(got_crop, want_crop)
+
+
+def test_wheel_skies_cache_ignores_blur_disc_section():
+    """wheel_skies cache key ignores blur-disc-only sections so LOD retries reuse sky AO."""
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.forza2dsf import wheels
+    from dsfforza.formats import carbin
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+        carbin.Vertex((0.0, 0.2, 0.0), (1.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+        carbin.Vertex((0.0, 0.0, 0.2), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+    ]
+    rim = carbin.Section(
+        "wheel",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection("rim", 3, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    blur1 = carbin.Section(
+        "blur_disc",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, 3, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    blur2 = carbin.Section(
+        "blur_disc",
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        verts,
+        [],
+        [carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, 4, 4, (0.0,) * 8, [0, 1, 2])],
+    )
+    wheels._wheel_sky_cache.clear()
+    out1 = wheels.wheel_skies([rim, blur1], 3)
+    out2 = wheels.wheel_skies([rim, blur2], 3)
+    assert out1 is out2
+
+
+def test_pr666_review_regressions():
+    """Verify float32 glyph rounding, _VertexPool mutation/pickle, _fit_rim exact parity, and buf_rect validation."""
+    import pickle
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dsfforza.convert import dash_scene as ds
+    from dsfforza.formats import carbin
+
+    # 1. float32 glyph vertex arithmetic matches scalar NumPy 2 rounding (0.75 * 85.666664f == 64.25f).
+    verts_f32 = np.array(
+        [[85.666664, 10.0, 0.0, 0.0], [90.0, 10.0, 0.0, 0.0], [85.666664, 20.0, 0.0, 0.0]], dtype=np.float32
+    )
+    glyph = SimpleNamespace(verts=verts_f32, tris=np.array([[0, 1, 2]], dtype=np.int32), advance=10.0)
+    font = SimpleNamespace(glyphs={ord("8"): glyph})
+    dash = SimpleNamespace(assets=SimpleNamespace(font=lambda _n: font))
+    elem = SimpleNamespace(props={"font": "f", "size": 0.75, "tracking": 0.0, "halign": 0, "valign": 0})
+    tris_px, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, np.eye(4), "8", elem, {})
+    want_x0 = float(0.0 + verts_f32[0, 0] * 0.75) + ds.PRES_W / 2
+    assert tris_px[0, 0, 0] == want_x0
+
+    # 2. Canvas rejects unaligned / out-of-bounds buf_rect.
+    try:
+        ds.Canvas(320, ss=2, buf_rect=(1, 21, 0, 20))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unaligned buf_rect should raise ValueError")
+
+    # 3. _VertexPool supports mutation with array invalidation and pickle round-trip.
+    pos = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float64)
+    nrm = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    uv = np.zeros((2, 2), dtype=np.float64)
+    pool = carbin._VertexPool(None, (pos, nrm, uv, uv, None))
+    rt = pickle.loads(pickle.dumps(pool))
+    assert rt == pool
+    v_new = carbin.Vertex((9.0, 8.0, 7.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0))
+    pool.append(v_new)
+    assert len(pool) == 3 and pool._arrays is None
+    pa = carbin.pool_arrays(pool)
+    assert pa[0].shape == (3, 3) and pa[0][2, 0] == 9.0
+
+    # 4. _fit_rim matches exact scalar Python 3.13 sum() reference bit-for-bit.
+
+
+def test_pr666_rim_and_decimate_regressions():
+    """Verify _fit_rim exact compensated-sum parity and decimate_section overflow/empty handling."""
+    import numpy as np
+
+    from dsfforza.convert.cockpit import geometry as cgeom
+    from dsfforza.convert.cockpit import visibility as cvis
+    from dsfforza.formats import carbin
+
+    rng = np.random.default_rng(77)
+    pts = [tuple(row) for row in rng.uniform(-0.5, 0.5, (120, 3)).tolist()]
+    axis = cgeom._norm((0.3, 0.4, 0.85))
+    about = (0.01, -0.02, 0.03)
+    got = cgeom._fit_rim(pts, axis, about)
+    u = cgeom._norm(cgeom._cross(axis, (1, 0, 0)) if abs(axis[0]) < 0.9 else cgeom._cross(axis, (0, 1, 0)))
+    v = cgeom._cross(axis, u)
+    r0 = []
+    for p in pts:
+        d = cgeom._sub(p, about)
+        al = cgeom._dot(d, axis)
+        r0.append(float(np.sqrt(max(0.0, cgeom._dot(d, d) - al * al))))
+    rmax = max(r0)
+    rim_ref = [p for p, r in zip(pts, r0, strict=True) if r >= 0.75 * rmax]
+    us_r = [cgeom._dot(p, u) for p in rim_ref]
+    vs_r = [cgeom._dot(p, v) for p in rim_ref]
+    depth_r = sum(cgeom._dot(p, axis) for p in rim_ref) / len(rim_ref)
+    ctr_r = cgeom._add(
+        cgeom._add(cgeom._scale(u, (min(us_r) + max(us_r)) / 2), cgeom._scale(v, (min(vs_r) + max(vs_r)) / 2)),
+        cgeom._scale(axis, depth_r),
+    )
+    rc_r = []
+    for p in rim_ref:
+        d = cgeom._sub(p, ctr_r)
+        al = cgeom._dot(d, axis)
+        rc_r.append(float(np.sqrt(max(0.0, cgeom._dot(d, d) - al * al))))
+    assert got == (ctr_r, axis, sum(rc_r) / len(rim_ref), rim_ref)
+
+    # 5. decimate_section handles extreme small cell overflow cleanly via scalar fallback, and normalizes empty LOD0.
+    vtx = [
+        carbin.Vertex((0.1, 0.2, 0.3), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.2, 0.2, 0.3), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.1, 0.3, 0.3), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+    ]
+    sec = carbin.Section(
+        "s", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], vtx, [carbin.SubSection("m", 0, 4, (0.0,) * 8, [0, 1, 2])]
+    )
+    dec = cvis.decimate_section(sec, 1e-20)
+    assert len(dec.lod0_vertices) == 3 and dec.subsections[0].indices == [0, 1, 2]
+    sec_empty = carbin.Section(
+        "s", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], [], [carbin.SubSection("m", 0, 5, (0.0,) * 8, [])]
+    )
+    dec_e = cvis.decimate_section(sec_empty, 0.01)
+    assert dec_e.subsections[0].index_type == 4 and dec_e.subsections[0].indices == []

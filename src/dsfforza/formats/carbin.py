@@ -66,14 +66,123 @@ class Vertex:
     extra: bytes = b""  # trailing undecoded bytes: 4 in FH1, 8 in FM4
 
 
-class _VertexPool(list):
-    """list[Vertex] carrying the decoded numpy arrays so vectorized passes avoid rebuilding them."""
+class _VertexPool:
+    """Lazy Sequence[Vertex] backed by decoded numpy arrays so vectorized passes avoid
+    allocating hundreds of thousands of Python Vertex objects unless actually indexed."""
 
-    __slots__ = ("_arrays",)
+    __slots__ = ("_arrays", "_extra_arr", "_items", "_n")
+    __hash__ = None
 
-    def __init__(self, items, arrays=None):
-        super().__init__(items)
+    def __init__(self, items=None, arrays=None, *, extra_arr=None):
+        if items is not None:
+            self._items: list[Vertex] | None = list(items)
+            self._n = len(self._items)
+        else:
+            self._items = None if arrays is not None else []
+            self._n = len(arrays[0]) if arrays is not None else 0
         self._arrays = arrays
+        self._extra_arr = extra_arr
+
+    def _invalidate(self) -> None:
+        self._arrays = None
+        self._extra_arr = None
+
+    def _materialize(self) -> list[Vertex]:
+        items = self._items
+        if items is not None:
+            return items
+        pos_arr, nrm_arr, uv0_arr, uv1_arr, _ = self._arrays
+        positions = zip(pos_arr[:, 0].tolist(), pos_arr[:, 1].tolist(), pos_arr[:, 2].tolist())
+        normals = zip(nrm_arr[:, 0].tolist(), nrm_arr[:, 1].tolist(), nrm_arr[:, 2].tolist())
+        uv0s = zip(uv0_arr[:, 0].tolist(), uv0_arr[:, 1].tolist())
+        uv1s = zip(uv1_arr[:, 0].tolist(), uv1_arr[:, 1].tolist())
+        extra_arr = self._extra_arr
+        if extra_arr is not None and extra_arr.shape[1] > 0:
+            raw_b = extra_arr.tobytes()
+            elen = extra_arr.shape[1]
+            extras = (raw_b[off : off + elen] for off in range(0, len(raw_b), elen))
+        else:
+            extras = (b"" for _ in range(self._n))
+        items = list(map(Vertex, positions, uv0s, uv1s, normals, extras))
+        self._items = items
+        return items
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __bool__(self) -> bool:
+        return self._n > 0
+
+    def __getitem__(self, idx):
+        items = self._items
+        if items is None:
+            items = self._materialize()
+        return items[idx]
+
+    def __setitem__(self, idx, value) -> None:
+        items = self._materialize()
+        items[idx] = value
+        self._n = len(items)
+        self._invalidate()
+
+    def __delitem__(self, idx) -> None:
+        items = self._materialize()
+        del items[idx]
+        self._n = len(items)
+        self._invalidate()
+
+    def append(self, item: Vertex) -> None:
+        items = self._materialize()
+        items.append(item)
+        self._n = len(items)
+        self._invalidate()
+
+    def extend(self, more) -> None:
+        items = self._materialize()
+        items.extend(more)
+        self._n = len(items)
+        self._invalidate()
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __add__(self, other):
+        return self._materialize() + (other._materialize() if isinstance(other, _VertexPool) else list(other))
+
+    def __radd__(self, other):
+        return list(other) + self._materialize()
+
+    def __iadd__(self, other):
+        self.extend(other)
+        return self
+
+    def __eq__(self, other):
+        if isinstance(other, _VertexPool):
+            return self._materialize() == other._materialize()
+        if isinstance(other, list):
+            return self._materialize() == other
+        return NotImplemented
+
+    def copy(self) -> list[Vertex]:
+        return list(self._materialize())
+
+    def __getstate__(self):
+        return (self._items, self._arrays, self._extra_arr, self._n)
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 4:
+            self._items, self._arrays, self._extra_arr, self._n = state
+        elif isinstance(state, dict):
+            # Legacy list-subclass pickles carry __dict__ with `_arrays` and populate items via append/extend.
+            self._items = []
+            self._arrays = state.get("_arrays")
+            self._extra_arr = state.get("_extra_arr")
+            self._n = 0
+        else:
+            self._items = []
+            self._arrays = None
+            self._extra_arr = None
+            self._n = 0
 
 
 _POOL_ARRAYS: dict[int, tuple[list, tuple]] = {}
@@ -301,9 +410,7 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
     length = np.where(length == 0.0, 1.0, length)  # math.sqrt(...) or 1.0
     n0_u, n1_u, n2_u = n0 / length, n1 / length, n2 / length
     nrm_arr = np.column_stack((n0_u, n1_u, n2_u))
-    normals = zip(n0_u.tolist(), n1_u.tolist(), n2_u.tolist())
     world_arrs = []
-    world = []
     for a in range(3):
         values = spos[a]
         lo = values[np.flatnonzero(values == values.min())[0]]  # min(): the first of equal values
@@ -311,25 +418,18 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
         span = hi - lo
         t = (values - lo) / span if abs(span) > 1e-12 else np.zeros(count)
         tmin, tmax = section.target_min[a], section.target_max[a]
-        w_a = tmin + t * (tmax - tmin) + section.offset[a]
-        world_arrs.append(w_a)
-        world.append(w_a.tolist())
+        world_arrs.append(tmin + t * (tmax - tmin) + section.offset[a])
     pos_arr = np.column_stack(world_arrs)
     uv0_arr = np.ascontiguousarray(uv[:, :2])
     uv1_arr = np.ascontiguousarray(uv[:, 2:])
-    positions = zip(world[0], world[1], world[2])
-    uv0s = zip(uv0_arr[:, 0].tolist(), uv0_arr[:, 1].tolist())
-    uv1s = zip(uv1_arr[:, 0].tolist(), uv1_arr[:, 1].tolist())
     extra_len = size - 24
-    ao_arr = (
-        np.frombuffer(raw, dtype=np.uint8, count=count * size).reshape(count, size)[:, 24].copy()
+    extra_arr = (
+        np.frombuffer(raw, dtype=np.uint8, count=count * size).reshape(count, size)[:, 24:].copy()
         if extra_len > 0
         else None
     )
-    extras = (raw[off : off + extra_len] for off in range(24, count * size, size))
-    return _VertexPool(
-        map(Vertex, positions, uv0s, uv1s, normals, extras), (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr)
-    )
+    ao_arr = np.ascontiguousarray(extra_arr[:, 0]) if extra_arr is not None else None
+    return _VertexPool(None, (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr), extra_arr=extra_arr)
 
 
 def _neumaier3(a, b, c):

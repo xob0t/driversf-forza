@@ -444,6 +444,36 @@ def convert_interior(
     ladder = [(cell, shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
     if shell_lods and max(shell_lods) > shell_lod and not shell_closes(shell, max(shell_lods), cf):
         ladder.append((ladder[-1][0], max(shell_lods)))
+    # Precompute loop-invariant digital-dash texture/geometry once across ladder attempts.
+    digital_pre = None
+    if cf.digital_plan is not None and mats.needles is not None:
+        from dsfforza.convert import digital_dash as dd
+
+        dplan = cf.digital_plan
+        dstride = dd.VANILLA_STRIDE
+        digital_pre = (
+            dplan,
+            dd.dxt5_dds(dplan.width, dplan.height, dplan.rgba),
+            dd.vanilla_material(stream),
+            dd.VANILLA_TEXTURE,
+            dstride,
+            dd.MODL_FLAG,
+            {dstride: dd.vanilla_buffer(stream)},
+            *dd.vertices(dplan, place, dstride),
+        )
+    # Exact DDS byte size is fixed by (size, mips, fourcc): defer encoding t.dds() until a cell fits.
+    atlas_w, atlas_h = opts.atlas_size or (width, height)
+    fourcc_b = opts.atlas_format.encode()
+    bpb = 8 if fourcc_b == b"DXT1" else 16
+    dds_placeholder_len = 128
+    dw, dh = atlas_w, atlas_h
+    for n in range(mips):
+        dds_placeholder_len += (dw // 4) * (dh // 4) * bpb
+        if n + 1 < mips:
+            dw, dh = dw // 2, dh // 2
+            if dw < 4 or dh < 4:
+                break
+    dds_placeholder = bytes(dds_placeholder_len)
     attempts = []
     for cell, shell_lod in ladder:
         drsp.children = list(original_children)
@@ -478,7 +508,7 @@ def convert_interior(
             if flats:
                 t = texturing()
                 t.plan(current, {0}, extra_solids={**needle_colours, **{k: k[1:] for k in flats.values()}})
-        child(texc, "DXTC").payload = t.dds(template=host_dds)
+        child(texc, "DXTC").payload = dds_placeholder
         gloss = {}
         if t.gloss_materials:
             template, template_tex = lights_template
@@ -550,28 +580,21 @@ def convert_interior(
         digital_report, digital_templates = None, None
         if "skipped" in cf.digital_displays:
             log(f"digital displays: not drawn ({cf.digital_displays['skipped']})")
-        if cf.digital_plan is not None and mats.needles is not None:
-            from dsfforza.convert import digital_dash as dd
-
-            plan = cf.digital_plan
+        if digital_pre is not None:
+            dplan, d_dds, d_mat, d_tex, stride, d_flag, digital_templates, verts, tris = digital_pre
             tex_uid, mat_uid = builder.new_uid(), builder.new_uid()
-            drsp.children.append(dm.texture_entry(texc, dd.dxt5_dds(plan.width, plan.height, plan.rgba), tex_uid))
-            drsp.children.append(
-                dm.retarget_material(stream, dd.vanilla_material(stream), {dd.VANILLA_TEXTURE: tex_uid}, mat_uid)
-            )
+            drsp.children.append(dm.texture_entry(texc, d_dds, tex_uid))
+            drsp.children.append(dm.retarget_material(stream, d_mat, {d_tex: tex_uid}, mat_uid))
             # The digital-dials shaders are drawn from the Volt's own buffer layout (no
             # normal): a buffer of their own, stride 16 (hosts 250 and 293 draw their
             # needles from that layout too, so they share it).
-            stride = dd.VANILLA_STRIDE
-            builder.layout[mat_uid] = (stride, dd.MODL_FLAG)
-            digital_templates = {stride: dd.vanilla_buffer(stream)}
-            verts, tris = dd.vertices(plan, place, stride)
+            builder.layout[mat_uid] = (stride, d_flag)
             if tris:
                 needle_subs.append(builder.add(mat_uid, verts, tris))
             digital_report = {
                 **cf.digital_displays,
-                "quads": len(plan.quads),
-                "texture": [plan.width, plan.height],
+                "quads": len(dplan.quads),
+                "texture": [dplan.width, dplan.height],
                 "material": mat_uid.hex(),
             }
         forza2dsf.rebuild_drsp(stream, drsp, builder, keep_host_materials=True, templates=digital_templates)
@@ -592,6 +615,7 @@ def convert_interior(
         )
         if size <= opts.mdxn_limit:
             break
+    child(texc, "DXTC").payload = t.dds(template=host_dds)
     if chase is not None:
         from dsfforza.convert.cockpit.chase import ChaseBinding
 

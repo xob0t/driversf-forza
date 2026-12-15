@@ -58,37 +58,47 @@ def _gamedb_redline(name: str, gamedbs: list[Path]) -> float | None:
 def is_stub(sections: list[carbin.Section]) -> bool:
     """FH1 ships placeholder cockpit carbins for some cars (Dodge Durango,
     Chevrolet Express): every section is a 17-vertex box about 0.2 m wide."""
+    import numpy as np
+
     total_pts = 0
     interior = 0
-    xs: list[float] = []
-    ys: list[float] = []
-    zs: list[float] = []
+    lo_x = lo_y = lo_z = float("inf")
+    hi_x = hi_y = hi_z = float("-inf")
     for s in sections:
         is_int = s.name.lower() == "interior"
-        used_by_pool: dict[int, tuple[list, set[int]]] = {}
+        used_by_pool: dict[int, tuple[object, list]] = {}
         for sub in s.subsections:
             if sub.lod != 0:
                 continue
-            tris = sub.triangles()
-            if not tris:
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
                 continue
-            total_pts += len(tris) * 3
+            total_pts += len(t_arr) * 3
             if is_int:
-                interior += len(tris)
+                interior += len(t_arr)
             pool = s.vertices_for(sub)
-            used = used_by_pool.setdefault(id(pool), (pool, set()))[1]
-            for t in tris:
-                used.update(t)
-        for pool, idxs in used_by_pool.values():
-            for i in idxs:
-                x, y, z = pool[i].position
-                xs.append(x)
-                ys.append(y)
-                zs.append(z)
+            used_by_pool.setdefault(id(pool), (pool, []))[1].append(t_arr.ravel())
+        for pool, parts in used_by_pool.values():
+            idx = np.unique(parts[0] if len(parts) == 1 else np.concatenate(parts))
+            pts = carbin.pool_arrays(pool)[0][idx]
+            lo = pts.min(axis=0)
+            hi = pts.max(axis=0)
+            if lo[0] < lo_x:
+                lo_x = float(lo[0])
+            if lo[1] < lo_y:
+                lo_y = float(lo[1])
+            if lo[2] < lo_z:
+                lo_z = float(lo[2])
+            if hi[0] > hi_x:
+                hi_x = float(hi[0])
+            if hi[1] > hi_y:
+                hi_y = float(hi[1])
+            if hi[2] > hi_z:
+                hi_z = float(hi[2])
     # FH1 Taurus SHO: 17 sections of 8 triangles each, spread over the cabin.
     if total_pts < 3 * STUB_TRIANGLES or interior < 100:
         return True
-    return max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) < STUB_EXTENT
+    return max(hi_x - lo_x, hi_y - lo_y, hi_z - lo_z) < STUB_EXTENT
 
 
 def fit(

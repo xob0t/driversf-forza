@@ -589,13 +589,17 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
         role, family = classifier(sub.material)
     transform = tuple(sub.uv_transform[:4])
     pool = section.vertices_for(sub)
-    used = {i for tri in sub.triangles() for i in tri}
-    if not used:
+    t_arr = carbin.sub_tri_array(sub)
+    if not len(t_arr):
         return SubMaterial(sub.material, role, family, "none", transform, (0, 0, 0, 0))
     x_off, x_scale, y_off, y_scale = transform
-    us = [pool[i].uv0[0] * x_scale + x_off for i in used]
-    vs = [pool[i].uv0[1] * y_scale + y_off for i in used]
-    bounds = (min(us), min(vs), max(us), max(vs))
+    uv0 = carbin.pool_arrays(pool)[2]
+    used_uv = uv0[t_arr.ravel()]
+    u_min_raw, v_min_raw = float(used_uv[:, 0].min()), float(used_uv[:, 1].min())
+    u_max_raw, v_max_raw = float(used_uv[:, 0].max()), float(used_uv[:, 1].max())
+    u0, u1 = u_min_raw * x_scale + x_off, u_max_raw * x_scale + x_off
+    v0, v1 = v_min_raw * y_scale + y_off, v_max_raw * y_scale + y_off
+    bounds = (u0 if u0 <= u1 else u1, v0 if v0 <= v1 else v1, u1 if u0 <= u1 else u0, v1 if v0 <= v1 else v0)
     if abs(x_scale) < 1e-5 and abs(y_scale) < 1e-5:
         kind = "swatch"  # every vertex samples one point
     elif min(bounds) < -(TILING_LIMIT - 1) or max(bounds) > TILING_LIMIT:
