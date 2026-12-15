@@ -166,7 +166,7 @@ welding differs), side mirror centres, eye, digital displays, and shell LOD.
    the host's steering record.
 2. **Rebuilds interior entry** with cockpit sections minus `cagerace`, upgrade
    bonnets (`hoodb`.., `hoodCIrace`, `hoodPSrace` present on 112/572 cockpit
-   carbins) and headlights; static non-speed/tach needles (`PARK_MID`); outer
+   carbins) and headlights; static non-speed/tach needles (`PARKED_POSE`); outer
    shell from main carbin at LOD 5 (stepping finer while `shell_blocks_view` or
    `shell_lids_cockpit` fails); speed/tach needles in host needle part on
    `_Dials`; dash-scene plan in the same part on a copy of the Volt's digital
@@ -343,21 +343,134 @@ Confirmed-static (Ghidra); confirmed-runtime.
 So needle rest pose = 0 rpm / 0 mph, `sweep` = degrees per 5000 rpm or per
 80 mph, tach clamps at `[p40, p42]`, speed clamps at `[p606, p605]`.
 
+### Forza gauge runtime (confirmed-static, #504)
+
+Decoded from both Xbox 360 executables (FM4 and FH1) and verified against
+decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
+`BMW_E46M3_05`, `CHE_CamaroZ28_69`) and all 718 cached cockpits (703 non-stub):
+
+1. **Tick evaluator (`FM4 0x82944320`, `FH1 0x82dd4bd0`):** Called by
+   `Presentation_Unified::CCarPresentation::SetAnalogGaugeInformation`
+   (`FM4 0x823a4548` vt `+0x94`, `FH1 0x82dd4cc0` vt `+0xbc`) with
+   `(ticks, val, minVal, maxVal) -> param`.
+   - `NumTicks == 0`: returns `(val - minVal) / (maxVal - minVal)`.
+   - `NumTicks > 0`: piecewise-linear interpolation over
+     `[(0.0, minVal), *ticks, (1.0, maxVal)]`, clamping endpoints to `[-1, 1]`
+     and each segment fraction to `[0, 1]`. For multi-tick tables (`>= 2`
+     ticks), Forza never reaches the trailing `(1.0, maxVal)` segment while
+     `val <= last_tick_val`; for single-tick tables (`fh1/BMW_M6_13` speed
+     `[(0.5, 45.6 m/s)]`, `fh1/CIT_DS3Racing_11` speed `[(0.5, 35.3 m/s)]`,
+     `fm4/DOD_ViperGTSACR_99` tach `[(0.0, 0.0)]`), the endpoints supply the
+     scale.
+2. **Inputs passed by `CCar::UpdatePresentation` (`FM4 0x82344cf0..0x82344e5c`,
+   `FH1 0x824d5e90..0x824d5ff4`):** Populates the `0x30`-byte struct for only
+   5 of the 15 gauge slots (`speed`, `tach`, `fuel`, `boost`, `power`);
+   indices `4..13` (`oiltemp`, `oilpressure`, `watertemp`, `volt`,
+   `gaugea..f`) are zero-initialized in `CCarPresentation`'s constructor
+   (`FM4 0x8294bd24`, `FH1 0x82dda2e8`) and never written in gameplay:
+   - **Speed (`idx 0`):** `minVal = 0.0`, `maxVal = CCarDynamics::GetMaxSpeed()`
+     (`FM4 0x822d5880` vt `+0x6c`, `FH1 0x82d32268` vt `+0x90`, m/s):
+     - `w_mid = 0.5 × (RedlineRPM + TorqueCurveMaxRPM) × (π/30)` for ICE
+       (`FM4 0x82819ec0..0x82819ef8`) or `Data_Motor.RedlineRPM × (π/30)` for
+       electric (`FM4 0x8281a2cc..0x8281a2d0`).
+     - `v_gear = (w_mid / (top_gear_ratio × final_drive)) × driven_wheel_radius`
+       (front tyre radius for FWD `DrivetypeID == 1`, rear for RWD/AWD).
+     - `drag_k = 0.01 × 9.806650161743164 × 0.0002223948516610489`
+       (`FM4 0x8281e82c..0x8281e854`; constants `0x82000fd4`, `0x820cfa88`,
+       `0x820cfa80`).
+     - `drag_total = BodyAeroLongitudinalDrag × clamp(GameDragScale, 0.5, 1.5) × drag_k + front_aero_drag + rear_aero_drag`,
+       where stock front bumper (`List_UpgradeCarBodyFrontBumper`) and rear wing
+       (`List_UpgradeRearWing`) drag each add
+       `(Drag0 + DefaultTuneSlider × (Drag1 - Drag0)) × drag_k`
+       (`FM4 0x8281e934..0x8281ea04`).
+     - `v_aero = (SimPeakPower × clamp(GameTorqueScale, 0.5, 1.5) / drag_total) ** float32(1/3)`
+       (`FM4 0x82001480`).
+     - `GetMaxSpeed() = v_aero` when CVT (`CVTShiftTime > 0`), else
+       `min(v_gear, v_aero)`.
+     - Dial-face verification on `NumTicks="0"` cars: `ACU_NSX_05` face 180 mph
+       (`GetMaxSpeed` 186.4 mph vs old fallback 160), `BMW_E46M3_05` face 185
+       mph (182.7 mph), `CHE_CamaroZ28_69` face 120 mph (148.9 mph),
+       `TES_RoadsterS_11` 125.6 mph (real 125), `NIS_Leaf_11` 96.7 mph.
+   - **Tach (`idx 1`):** `minVal = 0.0`, `maxVal = CCarDynamics::GetMaxRPM()`
+     (`FM4 0x822ca530` vt `+0x160`, `FH1 0x82d1d0d0` vt `+0x198`) =
+     `CEngine+0x84 × (30/π)` = `List_UpgradeEngineCamshaft.TorqueCurveMaxRPM`
+     (`FM4 0x82819ea0..0x82819eb0`), or `Data_Motor.RedlineRPM` for pure EVs
+     (`FM4 0x8281a28c..0x8281a294`). Dial-face verification: `ACU_NSX_05` face
+     9000 (`9000`), `CHE_CamaroZ28_69` face 8000 (`8000`), `AST_DB9_05` face
+     8000+overmark (`8500`). Across `with_ticks` cars, median
+     `TorqueCurveMaxRPM / dial_max` is 1.000 (FH1) and 1.045 (FM4). All 703
+     non-stub cached cars resolve in the merged FM4/FH1 gamedbs (0 missing).
+   - **Fuel (`idx 2`):** `current_fuel / fuel_max`; starts at `1.0` (full tank,
+     `max` pose) and never drains in FH1 or DSF. All 97 `CarAttribs` fuel tick
+     tables are monotonically increasing (`0.0` = empty, `1.0` = full).
+   - **Boost (`idx 3`) & Power (`idx 14`):** `boost` is `(intake_psi - 14.7)`
+     over `[-14.7, max_boost - 14.7]`; `power` is instantaneous power (`0` at
+     rest = `min` pose).
+   - **Roster needle families (576 cockpits):** Only `tach` (547), `speed`
+     (543), `fuel` (491), `boost` (60), and `power` (4) exist as animated
+     needle sections; `oil`/`water`/`temp`/`volt` needles are baked static into
+     `interior` by Forza (matching 0 animated sections).
+3. **Needle animation & carbin header `Gauges` table (`FM4 0x8236fed8 -> 0x8236ff50`,
+   `FH1 0x8245a7f8 -> 0x8245a870`):** Forza never interpolates `_mid` or `_max`
+   meshes at runtime. Instead, the carbin header carries a 15-entry `Gauges`
+   table parsed by `FM4 0x82880a68 -> 0x8286fb20 -> 0x8286e218` (offset `0x270`
+   in FM4 section-version 2) and `FH1 0x82c58580 -> 0x82c55da0` (offset `0x274`
+   in FH1 section-version 3), in slot order `speed, tach, fuel, boost, oiltemp,
+   oilpressure, watertemp, volt, gaugea..gaugef, power`. Each entry is 36 bytes
+   BE: `GaugePivot` (4×f32), `GaugeAxis` (4×f32), `MaxRotation` (f32 radians).
+   At runtime, `0x8236ff50` / `0x8245a870` rotates `_min` strictly linearly by
+   `angle = MaxRotation × param` (`fmuls f1, f1, f2` at `FM4 0x8236ff70`,
+   `FH1 0x8245a890`) about `GaugeAxis` through `GaugePivot`.
+   - All 576/576 cached cockpit carbins pass sanity checks on all 15 header
+     entries; 1,062/1,064 speed/tach needles have valid non-sentinel entries
+     (only the AI showcase stub `fh1/PEU_ShowCase205T16_84` has sentinel
+     `-1.0°` / `-0.06°`, falling back to `fit_gauge`).
+   - Reading `GaugePivot` and `MaxRotation` directly fixes 69 speed/tach sweeps
+     that differed by >2° under pose-matching `fit_gauge` due to mismatched
+     triangle ordering or >180° pose steps (e.g. `fm4/LR_RangeRover_08` tach
+     `-48.9° -> +272.6°`, `fm4/NIS_R390_98` tach `-56.7° -> +254.8°`,
+     `fh1/MER_SL65AMG_09` speed `+68.7° -> +248.7°`, `fm4/ALF_GTA_65`
+     `+95.8°/+87.0° -> +272.1°/+262.7°`, `fm4/DOD_ChargerSRT8_06` speed
+     `+49.5° -> +223.6°`, `fm4/LIN_Continental_62` speed `+64.2° -> +108.5°`).
+   - Across tilted dials (`|ax| >= 0.05`, N=52), `(-ax, -ay, az)` matches the
+     mesh-pose dial plane normal with median dot `1.0000` (and all 13 CCW dials
+     match sign and magnitude to 0.03°); on ~12 older FM2 cars (`EAG_Talon_98`,
+     `BMW_E46M3_05`, `MER_CLK55AMG_03`, ...) whose header left `GaugeAxis` at
+     default `(0, 0, -1)` on a tilted cluster, using the poses' dial-plane
+     normal keeps the needle flush on the face (0.7–1.7 mm vs 15–20 mm lift).
+4. **Needle colour & digital-dash needles:**
+   - Across all 3,033 LOD-0 needle subsections on the cached roster, 0 have
+     `family is None`; the only 5 cockpits missing `interior_lod0.xds` are FH1
+     traffic stubs already dropped by `is_stub()`. The old `(200, 200, 200, 255)`
+     grey fallback never fired on any real car and is removed.
+   - In `CDigitalGauge` (`FM4 0x824f4904`), Forza reads `LONG_MAX_SPEED`
+     (`SPEED_MAX`) from the Anark scene with no `200.0` fallback; all 8/8
+     turning speed needles in the roster define `SPEED_MAX > 0`. Across all 12
+     digital-dash needles, 10/12 are linear (`<= 1.4°` residual) and the 2
+     non-linear ones (`LEX_LFA_10` tach, `DOD_ShelbyOmniGLHS_86` speed) fit
+     unweighted OLS over the full `[0..top]` range (matching `calibrate_gauge`,
+     cutting LFA's 0-rpm / idle error from 39.2° / 21.0° to 16.8° / 3.7°).
+
 ### Calibration and converter rules
 
 `cockpit.gauge_ticks` parses `CarAttribs.xml` `<Gauges>` `(Param, Value)` ticks
-(speed m/s, tach rpm). `calibrate_gauge` fits `angle = a + b × value`:
+(speed m/s, tach rpm). `carbin.read_header_gauges` reads Forza's `GaugePivot`,
+`GaugeAxis`, and `MaxRotation` from the cockpit carbin header (falling back to
+`fit_gauge` only when the header entry is a sentinel or absent).
+`calibrate_gauge` fits `angle = a + b × value` over the tick table:
 
 - `sweep = round(|b| × 80)` (speed) or `round(|b| × 5000)` (tach); `b < 0` flips
   dial normal.
 - Min needle mesh is rotated by `a` about its pivot to sit on 0.
-- VO3D `p605` = last speed tick in mph (`p606 = 0`).
-- Missing tick table falls back to 0..160 mph / 0..8000 rpm (#504).
-- Non-linear dials are linearly approximated (within ~5° on most cars; uneven
-  km/h dials like Golf R / TT RS up to ~20–31° off at 0/60 mph; negative rest
-  turns put needle slightly below a non-zero stop pin).
-- Non-speed/tach needles stay static: fuel/oil/water/temp/voltage at mid pose,
-  boost/others at min (`PARK_MID`).
+- VO3D `p605` = last speed mark in mph (`p606 = 0`).
+- When `CarAttribs.xml` has `NumTicks == 0` (229 needles), `calibrate_gauge`
+  uses Forza's linear `0..GetMaxSpeed()` (mph) / `0..GetMaxRPM()` (rpm) from
+  `gamedb.slt` (`forza_dial_limits`); single-tick tables use
+  `[(0.0, 0.0), *ticks, (1.0, maxVal)]`.
+- Non-linear dials are linearly approximated (unweighted OLS over the full
+  scale, for both analog tick tables and digital-dash needles).
+- Non-speed/tach needles stay static: `fuel` at `max` (Forza's full-tank `1.0`
+  with no fuel burn), `boost` and `power` at `min` (`PARKED_POSE`).
 - Verification: `uv run dsff cockpit gauges <archive> --id N --png out.png --at 0,0 --at 60,4000`
   renders exact engine rotations; confirmed-runtime across test fleet.
 
@@ -523,7 +636,7 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    k-means (12-colour) sequence columns; `v = 0.505 - 0.5 × rpm / redline`.
 5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
    Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
-   over upper 75% of scale.
+   over the full `0..top` scale (matching `calibrate_gauge`).
 6. **Layer offsets:** Double-sided geometry at 0.8 mm (bar pieces), 1.6 mm
    (digits), 2.5 mm (needles).
 

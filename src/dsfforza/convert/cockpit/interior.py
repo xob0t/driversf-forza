@@ -18,13 +18,13 @@ from dsfforza.convert.cockpit.geometry import (
     INTERIOR_MASK,
     INTERIOR_PAINT,
     LIGHT_SECTIONS,
-    PARK_MID,
     SHELL_SKIP,
     SKIP_SECTIONS,
     VIRTUAL_ONLY_FLAT,
     CockpitFit,
     _add,
     flat_colour,
+    parked_pose,
     rotate_about,
 )
 from dsfforza.convert.cockpit.visibility import (
@@ -280,14 +280,10 @@ def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     if getattr(sub, "needle_rgba", None) is not None:  # a dash scene's needle (dash_needles)
         return sub.needle_rgba
     m = fm.resolve(section, sub, fm.classify_cockpit)
-    if m.family is not None:
-        try:
-            r, g, b, _ = fm.footprint_colour(atlases.get(m.family), m.bounds)
-        except FileNotFoundError:
-            pass
-        else:
-            return (r, g, b, 255)
-    return (200, 200, 200, 255)
+    if m.family is None:
+        raise ValueError(f"{section.name}.{sub.material}: needle technique has no texture family")
+    r, g, b, _ = fm.footprint_colour(atlases.get(m.family), m.bounds)
+    return (r, g, b, 255)
 
 
 def convert_interior(
@@ -348,12 +344,12 @@ def convert_interior(
         if n not in SKIP_SECTIONS and (opts.headlights or not LIGHT_SECTIONS.search(n))
     }
     animated = {f: g for f, g in cf.gauges.items() if f in GAUGE_IDS and mats.needles is not None}
-    # Needles without a DSF gauge stay as static geometry (level and temperature
-    # gauges at half, others at rest).
+    # Needles without a DSF gauge stay as static geometry (fuel at max = full tank,
+    # boost/power at min = rest; research/cockpit.md, "Forza gauge runtime").
     for family, poses in cf.needles.items():
         if family in animated:
             continue
-        pose = poses.get("mid" if PARK_MID.match(family) else "min") or next(iter(poses.values()))
+        pose = poses.get(parked_pose(family)) or next(iter(poses.values()))
         static[pose.name] = pose
     names = list(static)
     sections = [static[n] for n in names]
