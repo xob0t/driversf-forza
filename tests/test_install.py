@@ -37,10 +37,10 @@ def _touch(path: Path, data: bytes = b"x") -> Path:
 def test_default_jobs_follow_the_cpus_ram_and_gentle():
     gb = 1 << 30
     assert install.default_jobs(8, gentle_on=False, ram=32 * gb) == 8  # a worker per logical CPU
-    assert install.default_jobs(16, gentle_on=False, ram=32 * gb) == 16  # 32 GB fits all 16 at WORKER_RAM (900 MiB)
-    assert install.default_jobs(16, gentle_on=False, ram=10 * gb) == 11  # RAM-capped: 10 GB // 900 MiB
+    assert install.default_jobs(16, gentle_on=False, ram=32 * gb) == 16  # 32 GB fits all 16 at WORKER_RAM (800 MiB)
+    assert install.default_jobs(16, gentle_on=False, ram=10 * gb) == 12  # RAM-capped: 10 GB // 800 MiB
     assert install.default_jobs(6, gentle_on=False, ram=32 * gb) == 6
-    assert install.default_jobs(16, gentle_on=False, ram=8 * gb) == 9
+    assert install.default_jobs(16, gentle_on=False, ram=8 * gb) == 10
     assert install.default_jobs(1, gentle_on=False, ram=32 * gb) == 1
     assert install.default_jobs(None, gentle_on=False, ram=32 * gb) == 1
     assert install.default_jobs(16, gentle_on=False, ram=1 * gb) == 1
