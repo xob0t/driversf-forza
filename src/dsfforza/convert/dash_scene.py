@@ -584,7 +584,7 @@ class QuadCache:
 def _layer_bytes(layer) -> int:
     if not layer:
         return 0
-    if layer[0] == "sparse":
+    if layer[0] in ("sparse", "frag"):
         return sum(x.nbytes for x in layer[1:] if isinstance(x, np.ndarray))
     return layer[2].nbytes + layer[3].nbytes if len(layer) >= 4 else 0
 
@@ -616,6 +616,21 @@ class Canvas:
         self.H = int(round((vy1 - vy0) * width / PRES_W)) * ss
         if buf_rect is None and band_y is not None:
             buf_rect = (0, self.W, band_y[0], band_y[1])
+        if buf_rect is not None:
+            bx0, bx1, by0, by1 = buf_rect
+            if (
+                bx0 < 0
+                or by0 < 0
+                or bx1 > self.W
+                or by1 > self.H
+                or bx1 < bx0
+                or by1 < by0
+                or bx0 % ss
+                or bx1 % ss
+                or by0 % ss
+                or by1 % ss
+            ):
+                raise ValueError(f"buf_rect {buf_rect} out of bounds or not aligned to ss={ss}")
         self.buf_x0 = buf_rect[0] if buf_rect is not None else 0
         self.buf_y0 = buf_rect[2] if buf_rect is not None else 0
         buf_w = (buf_rect[1] - buf_rect[0]) if buf_rect is not None else self.W
@@ -942,12 +957,9 @@ class Canvas:
         if not len(tri_arr):
             return ()
         need_uv = tex is not None
-        fcache = mesh.get("_frag_cache")
-        if fcache is None:
-            fcache = {}
-            mesh["_frag_cache"] = fcache
-        fkey = (m.tobytes(), self.scale, self.ox, self.oy, self.W, self.H, need_uv)
-        dedup = fcache.get(fkey)
+        fkey = ("frag", id(mesh), m.tobytes(), self.scale, self.ox, self.oy, self.W, self.H, need_uv)
+        cached = self.cache.get(fkey, mesh) if self.cache is not None else None
+        dedup = cached[1:] if cached else (cached if cached is not None else None)
         if dedup is None:
             v_arr = mesh.get("_verts_arr")
             if v_arr is None:
@@ -968,9 +980,8 @@ class Canvas:
                 dedup = ()
             else:
                 dedup = _dedup_mesh_fragments(tri_arr, px, py, v_arr[:, 3:5], (mx0, my0, mx1, my1), need_uv=need_uv)
-            if len(fcache) >= 8:
-                fcache.pop(next(iter(fcache)))
-            fcache[fkey] = dedup
+            if self.cache is not None:
+                self.cache.put(fkey, mesh, ("frag", *dedup) if dedup else ())
         if not dedup:
             return ()
         ly, lx, u, v, mx0, my0 = dedup
@@ -1342,16 +1353,16 @@ def _glyph_right(g):
     V = g.verts
     tris = g.tris
     if not len(tris):
-        res = (np.empty((0, 3, 2), np.float64), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
+        res = (np.empty((0, 3, 2), V.dtype), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
         g._right_cache = res
         return res
     keep = V[tris, 0].mean(axis=1) > 0
     rtris = tris[keep]
     if not len(rtris):
-        res = (np.empty((0, 3, 2), np.float64), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
+        res = (np.empty((0, 3, 2), V.dtype), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
         g._right_cache = res
         return res
-    rxy = V[rtris, :2].astype(np.float64)
+    rxy = np.ascontiguousarray(V[rtris, :2])
     ruvs = V[rtris, 2:4]
     curved = np.zeros(len(rtris), dtype=np.int8)
     has_u = (V[rtris, 2] != 0).any(axis=1)
@@ -1389,7 +1400,7 @@ def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v
         if g is not None and ch != " " and (only is None or n in only):  # the space glyph holds a big box, not drawn
             rxy, ruvs, rcv = _glyph_right(g)
             if len(rxy):
-                # float32 * float64 + float64 preserves exact draw_text promotion
+                # Keep V's native dtype (float32 from anark) so x + vx * size matches scalar NumPy 2 rounding.
                 xy = np.empty_like(rxy)
                 xy[..., 0] = x + rxy[..., 0] * size
                 xy[..., 1] = y + rxy[..., 1] * size

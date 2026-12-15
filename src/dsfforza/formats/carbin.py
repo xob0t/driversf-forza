@@ -73,15 +73,19 @@ class _VertexPool:
     __slots__ = ("_arrays", "_extra_arr", "_items", "_n")
     __hash__ = None
 
-    def __init__(self, items, arrays=None, *, extra_arr=None):
+    def __init__(self, items=None, arrays=None, *, extra_arr=None):
         if items is not None:
             self._items: list[Vertex] | None = list(items)
             self._n = len(self._items)
         else:
-            self._items = None
+            self._items = None if arrays is not None else []
             self._n = len(arrays[0]) if arrays is not None else 0
         self._arrays = arrays
         self._extra_arr = extra_arr
+
+    def _invalidate(self) -> None:
+        self._arrays = None
+        self._extra_arr = None
 
     def _materialize(self) -> list[Vertex]:
         items = self._items
@@ -115,8 +119,42 @@ class _VertexPool:
             items = self._materialize()
         return items[idx]
 
+    def __setitem__(self, idx, value) -> None:
+        items = self._materialize()
+        items[idx] = value
+        self._n = len(items)
+        self._invalidate()
+
+    def __delitem__(self, idx) -> None:
+        items = self._materialize()
+        del items[idx]
+        self._n = len(items)
+        self._invalidate()
+
+    def append(self, item: Vertex) -> None:
+        items = self._materialize()
+        items.append(item)
+        self._n = len(items)
+        self._invalidate()
+
+    def extend(self, more) -> None:
+        items = self._materialize()
+        items.extend(more)
+        self._n = len(items)
+        self._invalidate()
+
     def __iter__(self):
         return iter(self._materialize())
+
+    def __add__(self, other):
+        return self._materialize() + (other._materialize() if isinstance(other, _VertexPool) else list(other))
+
+    def __radd__(self, other):
+        return list(other) + self._materialize()
+
+    def __iadd__(self, other):
+        self.extend(other)
+        return self
 
     def __eq__(self, other):
         if isinstance(other, _VertexPool):
@@ -127,6 +165,24 @@ class _VertexPool:
 
     def copy(self) -> list[Vertex]:
         return list(self._materialize())
+
+    def __getstate__(self):
+        return (self._items, self._arrays, self._extra_arr, self._n)
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 4:
+            self._items, self._arrays, self._extra_arr, self._n = state
+        elif isinstance(state, dict):
+            # Legacy list-subclass pickles carry __dict__ with `_arrays` and populate items via append/extend.
+            self._items = []
+            self._arrays = state.get("_arrays")
+            self._extra_arr = state.get("_extra_arr")
+            self._n = 0
+        else:
+            self._items = []
+            self._arrays = None
+            self._extra_arr = None
+            self._n = 0
 
 
 _POOL_ARRAYS: dict[int, tuple[list, tuple]] = {}

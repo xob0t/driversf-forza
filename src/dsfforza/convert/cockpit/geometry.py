@@ -214,27 +214,31 @@ def _fit_rim(pts: list[tuple], axis, about) -> tuple[tuple, tuple, float, list]:
     point at 75% of the largest radius about `about` or more."""
     import numpy as np
 
+    from dsfforza.formats.carbin import _neumaier3
+
     u = _norm(_cross(axis, (1, 0, 0)) if abs(axis[0]) < 0.9 else _cross(axis, (0, 1, 0)))
     v = _cross(axis, u)
     arr = np.asarray(pts, dtype=np.float64)
-    ax_v = np.asarray(axis, dtype=np.float64)
     d0 = arr - np.asarray(about, dtype=np.float64)
-    along0 = d0 @ ax_v
-    r0 = np.sqrt(np.maximum(0.0, (d0 * d0).sum(axis=1) - along0 * along0))
+    along0 = _neumaier3(d0[:, 0] * axis[0], d0[:, 1] * axis[1], d0[:, 2] * axis[2])
+    d0_sq = _neumaier3(d0[:, 0] * d0[:, 0], d0[:, 1] * d0[:, 1], d0[:, 2] * d0[:, 2])
+    r0 = np.sqrt(np.maximum(0.0, d0_sq - along0 * along0))
     r_max = float(r0.max())
     keep = r0 >= 0.75 * r_max
     rim_arr = arr[keep]
     rim = [pts[i] for i in np.flatnonzero(keep).tolist()]
-    us = rim_arr @ np.asarray(u, dtype=np.float64)
-    vs = rim_arr @ np.asarray(v, dtype=np.float64)
+    us = _neumaier3(rim_arr[:, 0] * u[0], rim_arr[:, 1] * u[1], rim_arr[:, 2] * u[2])
+    vs = _neumaier3(rim_arr[:, 0] * v[0], rim_arr[:, 1] * v[1], rim_arr[:, 2] * v[2])
     cu = (float(us.min()) + float(us.max())) / 2
     cv = (float(vs.min()) + float(vs.max())) / 2
-    depth = float((rim_arr @ ax_v).sum()) / len(rim)
+    along_rim = _neumaier3(rim_arr[:, 0] * axis[0], rim_arr[:, 1] * axis[1], rim_arr[:, 2] * axis[2])
+    depth = sum(along_rim.tolist()) / len(rim)
     centre = _add(_add(_scale(u, cu), _scale(v, cv)), _scale(axis, depth))
     dc = rim_arr - np.asarray(centre, dtype=np.float64)
-    along_c = dc @ ax_v
-    rc = np.sqrt(np.maximum(0.0, (dc * dc).sum(axis=1) - along_c * along_c))
-    return centre, axis, float(rc.sum()) / len(rim), rim
+    along_c = _neumaier3(dc[:, 0] * axis[0], dc[:, 1] * axis[1], dc[:, 2] * axis[2])
+    dc_sq = _neumaier3(dc[:, 0] * dc[:, 0], dc[:, 1] * dc[:, 1], dc[:, 2] * dc[:, 2])
+    rc = np.sqrt(np.maximum(0.0, dc_sq - along_c * along_c))
+    return centre, axis, sum(rc.tolist()) / len(rim), rim
 
 
 def _wheel(centre, axis, r) -> Wheel:

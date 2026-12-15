@@ -11,6 +11,70 @@ from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _
 from dsfforza.formats import carbin
 
 
+def _decimate_section_scalar(section: carbin.Section, cell: float) -> carbin.Section:
+    import copy
+
+    out = copy.copy(section)
+    pool = section.lod0_vertices
+    verts: list = []
+    subs = []
+    for sub in section.subsections:
+        if sub.lod != 0:
+            subs.append(sub)
+            continue
+        mapping: dict = {}
+        kept_idx: list[int] = []
+        for a, b, c in sub.triangles():
+            ids = []
+            for idx in (a, b, c):
+                v = pool[idx]
+                k = (
+                    round(v.position[0] / cell),
+                    round(v.position[1] / cell),
+                    round(v.position[2] / cell),
+                    round(v.normal[0] * 2.0),
+                    round(v.normal[1] * 2.0),
+                    round(v.normal[2] * 2.0),
+                )
+                nid = mapping.get(k)
+                if nid is None:
+                    nid = len(verts)
+                    mapping[k] = nid
+                    verts.append(v)
+                ids.append(nid)
+            if len(set(ids)) == 3:
+                kept_idx.extend(ids)
+        s2 = copy.copy(sub)
+        s2.index_type = 4
+        s2.indices = kept_idx
+        s2._triangles = None
+        subs.append(s2)
+    out.lod0_vertices = verts
+    out.subsections = subs
+    return out
+
+
+def _decimate_empty_pool(section: carbin.Section) -> carbin.Section:
+    import copy
+
+    import numpy as np
+
+    out = copy.copy(section)
+    out.lod0_vertices = []
+    subs = []
+    for sub in section.subsections:
+        if sub.lod != 0:
+            subs.append(sub)
+            continue
+        s2 = copy.copy(sub)
+        s2.index_type = 4
+        s2.indices = []
+        s2._triangles = (s2.indices, 4, 0, (), np.empty((0, 3), dtype=np.int32))
+        subs.append(s2)
+    out.subsections = subs
+    return out
+
+
 def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
     """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
     material, rounded normal), keep one representative each, drop collapsed
@@ -21,15 +85,23 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
 
     if cell <= 0:
         return section
-    out = copy.copy(section)
     pool = section.lod0_vertices
     if not pool:
-        out.lod0_vertices = []
-        out.subsections = list(section.subsections)
-        return out
+        return _decimate_empty_pool(section)
+    out = copy.copy(section)
     pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
-    qpos = np.rint(pos / cell).astype(np.int64)
-    qnrm = np.rint(nrm * 2.0).astype(np.int64)
+    pos_scaled = np.rint(pos / cell)
+    nrm_scaled = np.rint(nrm * 2.0)
+    max_i64 = float(1 << 52)
+    if not (
+        np.isfinite(pos_scaled).all()
+        and np.isfinite(nrm_scaled).all()
+        and float(np.abs(pos_scaled).max()) <= max_i64
+        and float(np.abs(nrm_scaled).max()) <= max_i64
+    ):
+        return _decimate_section_scalar(section, cell)
+    qpos = pos_scaled.astype(np.int64)
+    qnrm = nrm_scaled.astype(np.int64)
     # Pack (px, py, pz, nx, ny, nz) into a single int64 when within bounds (18 bits/pos, 3 bits/nrm).
     pos_ok = bool((qpos >= -131072).all() and (qpos < 131072).all())
     nrm_ok = bool((qnrm >= -4).all() and (qnrm < 4).all())
