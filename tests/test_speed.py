@@ -1073,3 +1073,140 @@ def test_chnk_lazy_entry_after_close_and_read_failure():
             backup.rename(path)
         kids2 = entry2.children
         assert kids2 is not None and len(kids2) == 1 and kids2[0].tag == "LEAF"
+
+
+def test_dash_scene_banded_render_and_sparse_mesh_match_unbanded():
+    """Banded Canvas rendering and sparse float32 mesh blending match an independent dense
+    float32 reference bit-for-bit across ss=1/2, alpha=False/True, QuadCache hits, empty
+    bands, clip boundaries, and overlapping textured + untextured meshes."""
+    import numpy as np
+
+    from dsfforza.convert import dash_scene as ds
+
+    tex = np.zeros((16, 16, 4), dtype=np.float32)
+    tex[:, :, 0] = np.linspace(0.2, 0.9, 16, dtype=np.float32)[None, :]
+    tex[:, :, 1] = np.linspace(0.1, 0.8, 16, dtype=np.float32)[:, None]
+    tex[:, :, 2] = 0.4
+    tex[:, :, 3] = 0.75
+
+    mesh1 = {
+        "verts": [
+            (-200.0, -100.0, 0.0, 0.0, 0.0, 1.0),
+            (200.0, -100.0, 0.0, 1.0, 0.0, 1.0),
+            (100.0, 120.0, 0.0, 0.75, 1.0, 1.0),
+            (-150.0, 140.0, 0.0, 0.1, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2), (0, 2, 3)],
+    }
+    mesh2 = {
+        "verts": [
+            (-50.0, -80.0, 0.0, 0.0, 0.0, 1.0),
+            (150.0, -60.0, 0.0, 1.0, 0.0, 1.0),
+            (80.0, 90.0, 0.0, 0.5, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2)],
+    }
+    mat_q = np.eye(4, dtype=np.float64)
+    mat_q[0, 0], mat_q[1, 1] = 3.0, 2.0
+    mat_m = np.eye(4, dtype=np.float64)
+
+    def _dense_mesh_blend(cv, layer):
+        """Legacy dense float32 bounding-box layer blend for independent reference."""
+        assert layer and layer[0] == "sparse"
+        _, py, px, rgb_val, cov_val = layer
+        assert rgb_val.dtype == np.float32
+        assert (cov_val.dtype if isinstance(cov_val, np.ndarray) else type(cov_val)) in (
+            np.float32,
+            np.dtype("float32"),
+        )
+        y0, y1 = int(py.min()), int(py.max()) + 1
+        x0, x1 = int(px.min()), int(px.max()) + 1
+        dense_rgb = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.float32)
+        dense_cov = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+        dense_rgb[py - y0, px - x0] = rgb_val
+        dense_cov[py - y0, px - x0] = cov_val
+        cv.blend(y0, x0, dense_rgb, dense_cov, premul=True)
+
+    for ss in (1, 2):
+        for alpha in (False, True):
+            # Reference: unbanded Canvas with legacy dense mesh blend.
+            ref_cv = ds.Canvas(320, ss=ss, track_alpha=alpha)
+            ref_cv.quad(mat_q, (1.0, 0.5, 0.25, 0.8), 1.0, tex)
+            _dense_mesh_blend(ref_cv, ref_cv._mesh_layer(mat_m, (0.3, 0.9, 0.6, 0.9), 0.8, tex, mesh1))
+            _dense_mesh_blend(ref_cv, ref_cv._mesh_layer(mat_m, (0.9, 0.2, 0.1, 0.7), 0.6, None, mesh2))
+            want = np.asarray(ref_cv.image(alpha=alpha))
+
+            # Banded Canvas (3 bands, including an empty top/bottom band) + QuadCache hits + eviction.
+            h_out, w_out = ref_cv.H // ss, ref_cv.W // ss
+            got = np.zeros((h_out, w_out, 4 if alpha else 3), dtype=np.uint8)
+            qcache = ds.QuadCache()
+            band_meshes: dict = {}
+            band_bytes = [0]
+            step = max(1, h_out // 3)
+            for oy0 in range(0, h_out, step):
+                oy1 = min(h_out, oy0 + step)
+                bcv = ds.Canvas(320, ss=ss, cache=qcache, track_alpha=alpha, band_y=(oy0 * ss, oy1 * ss))
+                bcv._band_meshes = band_meshes
+                bcv._band_meshes_bytes = band_bytes
+                bcv.quad(mat_q, (1.0, 0.5, 0.25, 0.8), 1.0, tex)
+                bcv.mesh(mat_m, (0.3, 0.9, 0.6, 0.9), 0.8, tex, mesh1)
+                bcv.mesh(mat_m, (0.9, 0.2, 0.1, 0.7), 0.6, None, mesh2)
+                bcv._write_image(got, alpha=alpha)
+                band_end = oy1 * ss
+                for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < band_end]:
+                    _, _, sz = band_meshes.pop(mk)
+                    band_bytes[0] -= sz
+            assert np.array_equal(got, want)
+            assert band_bytes[0] >= 0
+
+
+def test_trim_art_streaming_chunks_and_fallback_match_single_chunk():
+    """Chunked _fill_occ_views (> _OCC_TRI_CHUNK triangles) and extra_occluders fallback
+    match single-chunk rendering."""
+    import numpy as np
+
+    from dsfforza.convert import trim_art
+
+    rng = np.random.default_rng(42)
+    occ = rng.uniform(-0.8, 0.8, (150, 3, 3))
+    extra = rng.uniform(-1.2, 1.2, (12, 3, 3))  # extends beyond occ bbox -> triggers fallback
+    cands = rng.uniform(-0.9, 0.9, (30, 3, 3))
+
+    saved_chunk = trim_art._OCC_TRI_CHUNK
+    try:
+        trim_art._OCCLUDER_CACHE.clear()
+        trim_art._OCC_TRI_CHUNK = 1000  # single chunk
+        want_plain = trim_art.seen_from_outside(occ, cands)
+        want_extra = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+
+        trim_art._OCCLUDER_CACHE.clear()
+        trim_art._OCC_TRI_CHUNK = 37  # multi-chunk streaming across 5 chunks
+        got_plain = trim_art.seen_from_outside(occ, cands)
+        got_extra = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+        assert np.array_equal(got_plain, want_plain)
+        assert np.array_equal(got_extra, want_extra)
+    finally:
+        trim_art._OCC_TRI_CHUNK = saved_chunk
+        trim_art._OCCLUDER_CACHE.clear()
+
+
+def test_clear_car_caches_clears_glass_loaded_chnk_trim_and_paint():
+    """_clear_car_caches clears per-car caches while preserving glass._LIBRARY's compact sets."""
+    from dsfforza.build import port_batch
+    from dsfforza.convert import glass, paint, trim_art
+    from dsfforza.formats import chnk
+
+    glass._LIBRARY["__test__"] = (["set_a"], {}, {}, {"donor_1": object()})
+    chnk._ROOTS[("__test__", 0, 0)] = object()
+    trim_art._OCCLUDER_CACHE["__test__"] = {"occ": None, "views": {}}
+    paint.swatch_albedo((128, 64, 32))
+    assert paint.swatch_albedo.cache_info().currsize >= 1
+    try:
+        port_batch._clear_car_caches()
+        assert glass._LIBRARY["__test__"][0] == ["set_a"]
+        assert glass._LIBRARY["__test__"][3] == {}
+        assert len(chnk._ROOTS) == 0
+        assert len(trim_art._OCCLUDER_CACHE) == 0
+        assert paint.swatch_albedo.cache_info().currsize == 0
+    finally:
+        glass._LIBRARY.pop("__test__", None)

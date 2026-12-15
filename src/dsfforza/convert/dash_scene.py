@@ -582,14 +582,28 @@ class QuadCache:
 
 
 def _layer_bytes(layer) -> int:
+    if not layer:
+        return 0
+    if layer[0] == "sparse":
+        return sum(x.nbytes for x in layer[1:] if isinstance(x, np.ndarray))
     return layer[2].nbytes + layer[3].nbytes if len(layer) >= 4 else 0
 
 
 class Canvas:
-    def __init__(self, width: int, ss: int = 2, view=None, cache: QuadCache | None = None, *, track_alpha: bool = True):
+    def __init__(
+        self,
+        width: int,
+        ss: int = 2,
+        view=None,
+        cache: QuadCache | None = None,
+        *,
+        track_alpha: bool = True,
+        band_y: tuple[int, int] | None = None,
+    ):
         """`width` pixels for the whole presentation; `view` (x0, x1, y0, y1, in
         presentation pixels from the top left) draws only that part. `cache`: quad
-        layers of earlier renders of the scene (QuadCache)."""
+        layers of earlier renders of the scene (QuadCache). `band_y`: optional
+        (y0, y1) backing-buffer slice in canvas pixels (same ox/oy/scale/W/H)."""
         self.cache = cache
         self.scale = width / PRES_W * ss
         self.ss = ss
@@ -598,10 +612,14 @@ class Canvas:
         self.ox, self.oy = vx0 * self.scale, vy0 * self.scale
         self.W = int(round((vx1 - vx0) * width / PRES_W)) * ss
         self.H = int(round((vy1 - vy0) * width / PRES_W)) * ss
-        self.rgb = np.zeros((self.H, self.W, 3), np.float32)
-        self.alpha = np.zeros((self.H, self.W), np.float32) if track_alpha else None
+        self.buf_y0 = band_y[0] if band_y is not None else 0
+        buf_h = (band_y[1] - band_y[0]) if band_y is not None else self.H
+        self.rgb = np.zeros((buf_h, self.W, 3), np.float32)
+        self.alpha = np.zeros((buf_h, self.W), np.float32) if track_alpha else None
         self.rows = (self.H, 0)  # the rows blend has drawn on (first, end); the rest stays 0
-        self.clip: tuple[int, int, int, int] | None = None  # optional (cx0, cx1, cy0, cy1) blend clip
+        self.clip: tuple[int, int, int, int] | None = (0, self.W, band_y[0], band_y[1]) if band_y is not None else None
+        self._band_meshes: dict | None = None
+        self._band_meshes_bytes = [0]
 
     def to_px(self, x, y):
         return (x + PRES_W / 2) * self.scale - self.ox, (PRES_H / 2 - y) * self.scale - self.oy
@@ -625,20 +643,21 @@ class Canvas:
                 h, w = ny1 - ny0, nx1 - nx0
         empty = self.rows[0] >= self.rows[1]
         self.rows = (min(self.rows[0], y0), max(self.rows[1], y0 + h))
-        dst = self.rgb[y0 : y0 + h, x0 : x0 + w]
+        by0 = y0 - self.buf_y0
+        dst = self.rgb[by0 : by0 + h, x0 : x0 + w]
         if a.strides == (0, 0) and rgb.strides[:2] == (0, 0):
             av = a[0, 0]
             prod = rgb[0, 0] if premul else rgb[0, 0] * av
             if empty:
                 dst[:] = prod
                 if self.alpha is not None:
-                    self.alpha[y0 : y0 + h, x0 : x0 + w] = av
+                    self.alpha[by0 : by0 + h, x0 : x0 + w] = av
                 return
             inv_s = np.float32(1.0) - av
             dst *= inv_s
             dst += prod
             if self.alpha is not None:
-                cov = self.alpha[y0 : y0 + h, x0 : x0 + w]
+                cov = self.alpha[by0 : by0 + h, x0 : x0 + w]
                 cov *= inv_s
                 cov += av
             return
@@ -648,7 +667,7 @@ class Canvas:
             else:
                 np.multiply(rgb, a[..., None], out=dst)
             if self.alpha is not None:
-                self.alpha[y0 : y0 + h, x0 : x0 + w] = a
+                self.alpha[by0 : by0 + h, x0 : x0 + w] = a
             return
         if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
             return
@@ -659,9 +678,41 @@ class Canvas:
         else:
             dst += rgb * a[..., None]
         if self.alpha is not None:
-            cov = self.alpha[y0 : y0 + h, x0 : x0 + w]
+            cov = self.alpha[by0 : by0 + h, x0 : x0 + w]
             cov *= inv
             cov += a
+
+    def _blend_sparse(self, py: np.ndarray, px: np.ndarray, rgb_val, cov_val) -> None:
+        if self.clip is not None:
+            cx0, cx1, cy0, cy1 = self.clip
+            keep = (py >= cy0) & (py < cy1) & (px >= cx0) & (px < cx1)
+            if not keep.any():
+                return
+            if not keep.all():
+                py, px = py[keep], px[keep]
+                if isinstance(cov_val, np.ndarray):
+                    cov_val = cov_val[keep]
+                    rgb_val = rgb_val[keep]
+        if not len(py):
+            return
+        empty = self.rows[0] >= self.rows[1]
+        self.rows = (min(self.rows[0], int(py.min())), max(self.rows[1], int(py.max()) + 1))
+        by = py - self.buf_y0 if self.buf_y0 else py
+        if empty:
+            self.rgb[by, px] = rgb_val
+            if self.alpha is not None:
+                self.alpha[by, px] = cov_val
+            return
+        if isinstance(cov_val, np.ndarray):
+            inv = np.float32(1.0) - cov_val
+            self.rgb[by, px] = self.rgb[by, px] * inv[:, None] + rgb_val
+            if self.alpha is not None:
+                self.alpha[by, px] = self.alpha[by, px] * inv + cov_val
+        else:
+            inv_s = np.float32(1.0) - cov_val
+            self.rgb[by, px] = self.rgb[by, px] * inv_s + rgb_val
+            if self.alpha is not None:
+                self.alpha[by, px] = self.alpha[by, px] * inv_s + cov_val
 
     def quad(self, m, colour, op, tex):
         if self.cache is None:
@@ -673,6 +724,10 @@ class Canvas:
         if box is None:
             return
         x0, x1, y0, y1, _det, mat, t = box
+        if self.clip is not None:
+            cx0, cx1, cy0, cy1 = self.clip
+            if x1 <= cx0 or x0 >= cx1 or y1 <= cy0 or y0 >= cy1:
+                return
         if (x1 - x0) * (y1 - y0) * 16 > self.cache.MAX_LAYER:
             self._draw_quad_box(x0, x1, y0, y1, mat, t, colour, op, tex)
             return
@@ -708,6 +763,10 @@ class Canvas:
         x1, y1 = min(x1, self.W), min(y1, self.H)
         if x1 <= x0 or y1 <= y0:
             return None
+        if self.clip is not None:
+            cx0, cx1, cy0, cy1 = self.clip
+            if x1 <= cx0 or x0 >= cx1 or y1 <= cy0 or y0 >= cy1:
+                return None
         det = float(A[0, 0] * A[1, 1] - A[0, 1] * A[1, 0])
         if abs(det) < 1e-9:
             return None
@@ -818,7 +877,7 @@ class Canvas:
     def mesh(self, m, colour, op, tex, mesh):
         """A non-rectangle model mesh (FH1 Zagato tach arc, old Celica needle): triangles with
         uv; one side of two-sided meshes (vertex normal z >= 0)."""
-        if self.cache is not None:
+        if self._band_meshes is not None or self.cache is not None:
             img, xf = (tex[1], tex[2]) if isinstance(tex, tuple) else (tex, None)
             key = (
                 "mesh",
@@ -834,16 +893,32 @@ class Canvas:
                 id(img),
                 xf,
             )
-            layer = self.cache.get(key, img)
+            hit_b = self._band_meshes.get(key) if self._band_meshes is not None else None
+            layer = hit_b[0] if hit_b is not None else None
+            if layer is None and self.cache is not None:
+                layer = self.cache.get(key, img)
             if layer is None:
                 layer = self._mesh_layer(m, colour, op, tex, mesh)
-                self.cache.put(key, img, layer)
+                if self.cache is not None:
+                    self.cache.put(key, img, layer)
+            if self._band_meshes is not None and key not in self._band_meshes:
+                sz = _layer_bytes(layer)
+                if sz <= QuadCache.MAX_LAYER and self._band_meshes_bytes[0] + sz <= QuadCache.MAX_BYTES:
+                    py_max = int(layer[1].max()) if (layer and layer[0] == "sparse" and len(layer[1])) else self.H
+                    self._band_meshes[key] = (layer, py_max, sz)
+                    self._band_meshes_bytes[0] += sz
             if layer:
-                self.blend(*layer, premul=True)
+                if layer[0] == "sparse":
+                    self._blend_sparse(*layer[1:])
+                else:
+                    self.blend(*layer, premul=True)
             return
         layer = self._mesh_layer(m, colour, op, tex, mesh)
         if layer:
-            self.blend(*layer, premul=True)
+            if layer[0] == "sparse":
+                self._blend_sparse(*layer[1:])
+            else:
+                self.blend(*layer, premul=True)
 
     def _mesh_layer(self, m, colour, op, tex, mesh):
         V = mesh["verts"]
@@ -904,46 +979,53 @@ class Canvas:
         cov = cov.reshape(y1 - y0, k, x1 - x0, k).mean((1, 3))
         self.blend(y0, x0, np.broadcast_to(np.array(rgb, np.float32), cov.shape + (3,)), cov * a_total)
 
-    def image(self, alpha: bool = False):
-        """The canvas, box-filtered down by the supersampling. With `alpha`, RGBA with
-        straight (unpremultiplied) colour over a transparent background."""
-        # Only the rows blend drew on, the whole width: rows of zeros give zeros. (The
-        # mean of a band of whole rows sums each pixel's ss x ss values as the mean of
-        # the whole canvas does; a band narrower than the canvas need not.)
+    def _write_image(self, out: np.ndarray, *, alpha: bool = False) -> None:
         ss, h, w = self.ss, self.H // self.ss, self.W // self.ss
         r0, r1 = min(self.rows[0] // ss, h), min(-(-self.rows[1] // ss), h)
         r1 = max(r0, r1)
-        out = np.zeros((h, w, 4 if alpha else 3), np.uint8)
         if r1 <= r0:
-            return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
-        if ss == 1:
-            img = self.rgb[r0:r1]
-        elif ss == 2:
-            b = self.rgb[r0 * 2 : r1 * 2].reshape(r1 - r0, 2, w, 2, 3)
-            img = b[:, 0, :, 0] + b[:, 0, :, 1]
-            img += b[:, 1, :, 0]
-            img += b[:, 1, :, 1]
-            img *= np.float32(0.25)
-        else:
-            img = self.rgb[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss, 3).mean((1, 3))
-        if not alpha:
-            scaled = np.clip(img, np.float32(0.0), np.float32(1.0))
-            scaled *= np.float32(255.0)
-            scaled += np.float32(0.5)
-            out[r0:r1] = scaled.astype(np.uint8)
-            return Image.fromarray(out)
-        if ss == 1:
-            a = self.alpha[r0:r1]
-        elif ss == 2:
-            ba = self.alpha[r0 * 2 : r1 * 2].reshape(r1 - r0, 2, w, 2)
-            a = (ba[:, 0, :, 0] + ba[:, 0, :, 1]) + (ba[:, 1, :, 0] + ba[:, 1, :, 1])
-            a *= np.float32(0.25)
-        else:
-            a = self.alpha[r0 * ss : r1 * ss].reshape(r1 - r0, ss, w, ss).mean((1, 3))
-        rgb = np.where(a[..., None] > 1e-6, img / np.maximum(a[..., None], 1e-6), 0.0)
-        band = np.concatenate([np.clip(rgb, 0, 1), np.clip(a, 0, 1)[..., None]], -1)
-        out[r0:r1] = (band * 255 + 0.5).astype(np.uint8)
-        return Image.fromarray(out, "RGBA")
+            return
+        # Box-filter in bounded row strips so large ss=2 canvases don't allocate hundreds of MiB of temporaries.
+        strip_rows = max(1, (1 << 18) // max(1, w))
+        by0 = self.buf_y0
+        for s0 in range(r0, r1, strip_rows):
+            s1 = min(r1, s0 + strip_rows)
+            src0, src1 = s0 * ss - by0, s1 * ss - by0
+            if ss == 1:
+                img = self.rgb[src0:src1]
+            elif ss == 2:
+                b = self.rgb[src0:src1].reshape(s1 - s0, 2, w, 2, 3)
+                img = b[:, 0, :, 0] + b[:, 0, :, 1]
+                img += b[:, 1, :, 0]
+                img += b[:, 1, :, 1]
+                img *= np.float32(0.25)
+            else:
+                img = self.rgb[src0:src1].reshape(s1 - s0, ss, w, ss, 3).mean((1, 3))
+            if not alpha:
+                scaled = np.clip(img, np.float32(0.0), np.float32(1.0))
+                scaled *= np.float32(255.0)
+                scaled += np.float32(0.5)
+                out[s0:s1] = scaled.astype(np.uint8)
+                continue
+            if ss == 1:
+                a = self.alpha[src0:src1]
+            elif ss == 2:
+                ba = self.alpha[src0:src1].reshape(s1 - s0, 2, w, 2)
+                a = (ba[:, 0, :, 0] + ba[:, 0, :, 1]) + (ba[:, 1, :, 0] + ba[:, 1, :, 1])
+                a *= np.float32(0.25)
+            else:
+                a = self.alpha[src0:src1].reshape(s1 - s0, ss, w, ss).mean((1, 3))
+            rgb = np.where(a[..., None] > 1e-6, img / np.maximum(a[..., None], 1e-6), 0.0)
+            band = np.concatenate([np.clip(rgb, 0, 1), np.clip(a, 0, 1)[..., None]], -1)
+            out[s0:s1] = (band * 255 + 0.5).astype(np.uint8)
+
+    def image(self, alpha: bool = False):
+        """The canvas, box-filtered down by the supersampling. With `alpha`, RGBA with
+        straight (unpremultiplied) colour over a transparent background."""
+        h, w = self.H // self.ss, self.W // self.ss
+        out = np.zeros((h, w, 4 if alpha else 3), np.uint8)
+        self._write_image(out, alpha=alpha)
+        return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
 
 
 def _raster_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
@@ -1026,18 +1108,17 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
         nz = np.flatnonzero(cov_val)
         if not len(nz):
             return ()
-        ly, lx, cov_val, rgb_val = ly[nz], lx[nz], cov_val[nz], rgb_val[nz]
+        ly, lx = ly[nz], lx[nz]
+        cov_val = cov_val[nz].astype(np.float32)
+        rgb_val = rgb_val[nz].astype(np.float32)
     else:
         if op_a == 0.0:
             return ()
-        cov_val, rgb_val = op_a, col3 * op_a
-    ry0, ry1 = int(ly.min()), int(ly.max()) + 1
-    rx0, rx1 = int(lx.min()), int(lx.max()) + 1
-    crop_cov = np.zeros((ry1 - ry0, rx1 - rx0), np.float32)
-    crop_rgb = np.zeros((ry1 - ry0, rx1 - rx0, 3), np.float32)
-    crop_cov[ly - ry0, lx - rx0] = cov_val
-    crop_rgb[ly - ry0, lx - rx0] = rgb_val
-    return (my0 + ry0, mx0 + rx0, crop_rgb, crop_cov)
+        cov_val = np.float32(op_a)
+        rgb_val = (col3 * op_a).astype(np.float32)
+    # Return sparse covered pixels directly so large curved arcs (e.g. Zagato tach) avoid
+    # allocating dense (H, W, 3) float32 bounding-box layers and blending empty space.
+    return ("sparse", (ly + my0).astype(np.int32), (lx + mx0).astype(np.int32), rgb_val, cov_val)
 
 
 def rasterize_curve(cov, pts, tuv):
@@ -1377,7 +1458,32 @@ def render(
     """The scene in its current state. `keep(element index)` picks the drawables (all by
     default); `only` maps a text element to the character indices drawn; with `alpha`
     an RGBA image over a transparent background; `view` (Canvas) a part of it."""
-    cv = Canvas(width, ss, view, getattr(dash, "quad_cache", None), track_alpha=alpha)
+    vx0, vx1, vy0, vy1 = view or (0, PRES_W, 0, PRES_H)
+    w_out = int(round((vx1 - vx0) * width / PRES_W))
+    h_out = int(round((vy1 - vy0) * width / PRES_W))
+    w_cv, h_cv = w_out * ss, h_out * ss
+    cache = getattr(dash, "quad_cache", None)
     items = [d for d in dash.drawables() if keep is None or keep(d[-2])]
+    # Band huge canvases (> 4M supersampled pixels, e.g. 5120x2880 ss=2 = 225 MiB) into
+    # <= 4M-pixel horizontal buffer strips (~48-64 MiB) using the exact same canvas coordinates.
+    if w_cv * h_cv > 4_000_000 and h_out > 1:
+        out = np.zeros((h_out, w_out, 4 if alpha else 3), np.uint8)
+        band_out = max(1, (4_000_000 // max(1, ss)) // max(1, w_cv))
+        band_meshes: dict = {}
+        band_meshes_bytes = [0]
+        for oy0 in range(0, h_out, band_out):
+            oy1 = min(h_out, oy0 + band_out)
+            cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(oy0 * ss, oy1 * ss))
+            cv._band_meshes = band_meshes
+            cv._band_meshes_bytes = band_meshes_bytes
+            _draw_list(cv, dash, items, only)
+            cv._write_image(out, alpha=alpha)
+            # Evict meshes that cannot intersect any remaining lower band.
+            band_end = oy1 * ss
+            for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < band_end]:
+                _, _, sz = band_meshes.pop(mk)
+                band_meshes_bytes[0] -= sz
+        return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
+    cv = Canvas(width, ss, view, cache, track_alpha=alpha)
     _draw_list(cv, dash, items, only)
     return cv.image(alpha)

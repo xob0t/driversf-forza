@@ -99,7 +99,7 @@ WORKER_TIMEOUT = 45 * 60
 # Each job kind's RAM in the job pool (jobpool.py): what its slot reserves while held. The kind's
 # highest measured peak private bytes (the kernel's PeakPagefileUsage over the job's process tree),
 # rounded up to 100 MiB (research/batch.md, "Job pool", "RAM measured", 2026-11-14).
-WORKER_RAM = 900 << 20  # a conversion worker: 860 MiB single-car max, 859 MiB persistent (7 heaviest cars)
+WORKER_RAM = 800 << 20  # a conversion worker: 726 MiB single-car max, 725 MiB persistent (8 heaviest cars)
 RENDER_RAM = 1700 << 20  # a garage-picture render process: 1650 MiB over the 573-car archive
 LINT_RAM = 3100 << 20  # an upvh lint-many process: 3036 MiB merging the 721-car roster's plan in memory
 DIFF_RAM = 2900 << 20  # a render_compare diff process, one car each: 2805 MiB over 80 cars (one drawing 20: 3381)
@@ -741,6 +741,19 @@ def worker(job_path: Path) -> int:
         )
         source = Source(**job["source"])
         isos = [Path(p) for p in job["isos"]]
+        # Warm long-lived read-only vanilla caches (archive root, interior glass donors)
+        # before prepare_car allocates per-car objects so persistent Python objects pack
+        # into initial pymalloc arenas instead of pinning mid-car sparse arenas.
+        with dsf.open("rb") as stream:
+            root = read_root(stream)
+            if not args.no_cockpit:
+                from dsfforza.convert import glass as _glass
+
+                for _d in _glass.donor_library(stream).sets:
+                    _ = _d.rim
+        from dsfforza.convert import paint as _paint
+
+        _paint.grade_lut()
         prep = port_car.prepare_car(args, source, job["media"], isos, log)
         host, sound = prep.host, prep.sound
         with dsf.open("rb") as stream:
@@ -894,11 +907,13 @@ def _clear_car_caches() -> None:
 
     for mod_name, attrs in (
         ("dsfforza.formats.carbin", ("_POOL_ARRAYS",)),
+        ("dsfforza.formats.chnk", ("_ROOTS",)),
         ("dsfforza.convert.forza2dsf.vertices", ("_ao_valid",)),
         ("dsfforza.convert.forza2dsf.wheels", ("_wheel_sky_cache", "_VOXEL_UV_CACHE")),
         ("dsfforza.convert.forza2dsf.car", ("_FIT_CACHE",)),
         ("dsfforza.convert.forza_materials", ("_DECODED",)),
         ("dsfforza.convert.digital_dash", ("_VANILLA", "_VANILLA_VB")),
+        ("dsfforza.convert.trim_art", ("_OCCLUDER_CACHE",)),
     ):
         mod = _sys.modules.get(mod_name)
         if mod is None:
@@ -912,6 +927,16 @@ def _clear_car_caches() -> None:
         fn = getattr(hs, "_carbin_doors", None)
         if fn is not None and hasattr(fn, "cache_clear"):
             fn.cache_clear()
+    gl = _sys.modules.get("dsfforza.convert.glass")
+    if gl is not None:
+        clear_fn = getattr(gl, "clear_loaded", None)
+        if clear_fn is not None:
+            clear_fn()
+    pt = _sys.modules.get("dsfforza.convert.paint")
+    if pt is not None:
+        sa = getattr(pt, "swatch_albedo", None)
+        if sa is not None and hasattr(sa, "cache_clear"):
+            sa.cache_clear()
 
 
 def _run_worker_job(job_path: Path, log_path: Path) -> int:

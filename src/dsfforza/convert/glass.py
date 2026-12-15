@@ -1152,6 +1152,12 @@ def _donor_cache_dir() -> Path | None:
     return Path(value) if value else REPO / "out" / "cache" / "glass-donors"
 
 
+def clear_loaded() -> None:
+    """Drop per-car cached donor HostWindow/_Pane/_Rim objects while keeping the compact DonorSet list."""
+    for _, _, _, loaded in _LIBRARY.values():
+        loaded.clear()
+
+
 def donor_library(stream) -> Donors:
     """Every vanilla interior window with a crack and shard set (DonorSet), from the
     vanilla archive `stream` (dngvehicles.sp). The sets take about a minute to make

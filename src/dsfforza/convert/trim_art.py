@@ -520,7 +520,8 @@ def _ordered_views():
 
 
 _OCCLUDER_CACHE: dict = {}
-_OCCLUDER_CACHE_MAX = 8
+_OCCLUDER_CACHE_MAX = 4
+_OCC_TRI_CHUNK = 4096
 _OCC_MIX1 = (
     0x9E3779B97F4A7C15,
     0xBF58476D1CE4E5B9,
@@ -571,10 +572,10 @@ def _occ_multiset_key(occ_c):
 
 
 def _occluder_entry(occluders):
-    """Cached per-occluder surface points and lazy full depth buffers per view.
-    Keyed by an order-independent multiset fingerprint so split_trim_art and
-    damage.exposed._seen_zone_triangles share the same depth buffers even after
-    subsection splitting reorders triangles."""
+    """Cached per-occluder depth buffers per view (without retaining the multi-million-point
+    surface cloud or projected axis arrays). Keyed by an order-independent multiset
+    fingerprint so split_trim_art and damage.exposed._seen_zone_triangles share the same
+    depth buffers even after subsection splitting reorders triangles."""
     import numpy as np
 
     if len(occluders) == 0:
@@ -584,20 +585,9 @@ def _occluder_entry(occluders):
     hit = _OCCLUDER_CACHE.get(key)
     if hit is not None:
         return hit
-    surface = _surface_points(occ_c, VIEW_PIXEL * 0.7)
-    cols = (
-        np.ascontiguousarray(surface[:, 0]),
-        np.ascontiguousarray(surface[:, 1]),
-        np.ascontiguousarray(surface[:, 2]),
-    )
     entry = {
-        "surface": surface,
-        "cols": cols,
-        "axis": {},  # axis_idx -> (arr, min, max)
-        "quant": {},  # (axis_idx, sign, origin, w_or_h) -> int32 quantized coords
+        "occ": occ_c,
         "views": {},  # view_idx -> (buffer (h, w), x0, x1, y0, y1, w, h)
-        "scratch_f": np.empty(len(surface), dtype=np.float64),
-        "scratch_i": np.empty(len(surface), dtype=np.int32),
     }
     if len(_OCCLUDER_CACHE) >= _OCCLUDER_CACHE_MAX:
         _OCCLUDER_CACHE.pop(next(iter(_OCCLUDER_CACHE)))
@@ -605,62 +595,104 @@ def _occluder_entry(occluders):
     return entry
 
 
-def _occ_get_axis(entry: dict, idx: int, vec):
-    hit = entry["axis"].get(idx)
-    if hit is None:
-        arr = _project_axis(entry["surface"], entry["cols"], vec)
-        hit = (arr, float(arr.min()), float(arr.max()))
-        entry["axis"][idx] = hit
-    return hit
-
-
-def _occ_quant_axis(entry: dict, idx: int, sign: float, origin: float, dim: int, inv_px: float, vec):
+def _quant_axis_chunk(quant_cache, ax_proj, sf, idx: int, sign: float, origin: float, dim: int, inv_px: float):
     import numpy as np
 
-    qkey = (idx, sign > 0.0, dim)
-    q = entry["quant"].get(qkey)
+    key = (idx, sign > 0.0, dim)
+    q = quant_cache.get(key)
     if q is None:
-        arr, _, _ = _occ_get_axis(entry, idx, vec)
-        sf = entry["scratch_f"]
+        arr = ax_proj[idx]
         if sign > 0.0:
             np.subtract(arr, origin, out=sf)
         else:
             np.subtract(-origin, arr, out=sf)
         sf *= inv_px
         q = np.clip(sf.astype(np.int32), 0, dim - 1)
-        entry["quant"][qkey] = q
+        quant_cache[key] = q
     return q
 
 
-def _occ_view_buffer(entry: dict, vi: int, view_axes_i, axis_vecs, inv_px: float):
+def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
+    """Compute exact sampled min/max along each unique axis in one streaming pass."""
+    minmax = entry.get("ax_minmax")
+    if minmax is not None:
+        return minmax
+    occ_c = entry["occ"]
+    lo = [math.inf] * len(axis_vecs)
+    hi = [-math.inf] * len(axis_vecs)
+    for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
+        pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+        if not len(pts):
+            continue
+        pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+        for idx, vec in enumerate(axis_vecs):
+            p = _project_axis(pts, pcols, vec)
+            pmin, pmax = float(p.min()), float(p.max())
+            lo[idx] = min(lo[idx], pmin)
+            hi[idx] = max(hi[idx], pmax)
+    minmax = {idx: (lo[idx], hi[idx]) for idx in range(len(axis_vecs))}
+    entry["ax_minmax"] = minmax
+    return minmax
+
+
+def _fill_occ_views(entry: dict, view_indices: list[int], view_axes, axis_vecs, inv_px: float) -> None:
+    """Populate `entry["views"][vi]` for all `vi` in `view_indices` by streaming
+    `_surface_points` in bounded triangle chunks (keeping peak RAM in the tens of MiB
+    and hot in L3 cache instead of retaining hundreds of MiB of point projections)."""
     import numpy as np
 
+    todo = [vi for vi in view_indices if vi not in entry["views"]]
+    if not todo:
+        return
+    occ_c = entry["occ"]
+    needed_axes = {idx for vi in todo for idx, _ in view_axes[vi]}
+    ax_minmax = _ensure_ax_minmax(entry, axis_vecs)
+    buffers: dict[int, tuple] = {}
+    for vi in todo:
+        (di, sd), (ri, sr), (ui, su) = view_axes[vi]
+        rx_min, rx_max = ax_minmax[ri]
+        uy_min, uy_max = ax_minmax[ui]
+        x0, x1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
+        y0, y1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
+        w = int((x1 - x0) * inv_px) + 1
+        h = int((y1 - y0) * inv_px) + 1
+        buffers[vi] = (np.full(w * h, np.inf), x0, x1, y0, y1, w, h, di, sd, ri, sr, ui, su)
+
+    for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
+        pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+        if not len(pts):
+            continue
+        pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+        ax_proj = {idx: _project_axis(pts, pcols, axis_vecs[idx]) for idx in needed_axes}
+        sf = np.empty(len(pts), dtype=np.float64)
+        flat = np.empty(len(pts), dtype=np.int32)
+        quant_cache: dict[tuple[int, bool, int], np.ndarray] = {}
+        for vi in todo:
+            buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su = buffers[vi]
+            ix = _quant_axis_chunk(quant_cache, ax_proj, sf, ri, sr, x0, w, inv_px)
+            iy = _quant_axis_chunk(quant_cache, ax_proj, sf, ui, su, y0, h, inv_px)
+            np.multiply(iy, np.int32(w), out=flat)
+            flat += ix
+            dz = ax_proj[di]
+            if sd > 0.0:
+                np.negative(dz, out=sf)
+                np.minimum.at(buf, flat, sf)
+            else:
+                np.minimum.at(buf, flat, dz)
+    for vi in todo:
+        buf, x0, x1, y0, y1, w, h = buffers[vi][:7]
+        entry["views"][vi] = (buf.reshape(h, w), x0, x1, y0, y1, w, h)
+
+
+def _occ_view_buffer(entry: dict, vi: int, view_axes, axis_vecs, inv_px: float):
     hit = entry["views"].get(vi)
     if hit is not None:
         return hit
-    (di, sd), (ri, sr), (ui, su) = view_axes_i
-    _, rx_min, rx_max = _occ_get_axis(entry, ri, axis_vecs[ri])
-    _, uy_min, uy_max = _occ_get_axis(entry, ui, axis_vecs[ui])
-    dz, _, _ = _occ_get_axis(entry, di, axis_vecs[di])
-    x0, x1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-    y0, y1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
-    w = int((x1 - x0) * inv_px) + 1
-    h = int((y1 - y0) * inv_px) + 1
-    ix = _occ_quant_axis(entry, ri, sr, x0, w, inv_px, axis_vecs[ri])
-    iy = _occ_quant_axis(entry, ui, su, y0, h, inv_px, axis_vecs[ui])
-    flat = entry["scratch_i"]
-    np.multiply(iy, np.int32(w), out=flat)
-    flat += ix
-    buf = np.full(w * h, np.inf)
-    if sd > 0.0:
-        d_vals = entry["scratch_f"]
-        np.negative(dz, out=d_vals)
-        np.minimum.at(buf, flat, d_vals)
-    else:
-        np.minimum.at(buf, flat, dz)
-    hit = (buf.reshape(h, w), x0, x1, y0, y1, w, h)
-    entry["views"][vi] = hit
-    return hit
+    # Batch cardinal views (0..4) in one streaming pass, and oblique views (5..) in one pass
+    # if any probe survives the cardinal pass.
+    batch = list(range(min(5, len(view_axes)))) if vi < 5 else list(range(5, len(view_axes)))
+    _fill_occ_views(entry, batch, view_axes, axis_vecs, inv_px)
+    return entry["views"][vi]
 
 
 def _sample_with_hole_fill(buffer, py, px):
@@ -682,42 +714,59 @@ def _sample_with_hole_fill(buffer, py, px):
     return b
 
 
-def _seen_fallback_view(fallback_state, occ_entry, extra_pts, probes_todo, basis_t, view_ax, axis_vecs, inv_px):
+def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axis_vecs, inv_px):
+    """Streaming fallback when `extra_pts` extends outside the cached occluder bbox."""
     import numpy as np
 
     (di, sd), (ri, sr), (ui, su) = view_ax
-    if fallback_state["surface"] is None:
-        parts = [
-            p for p in (occ_entry["surface"] if occ_entry is not None else None, extra_pts) if p is not None and len(p)
-        ]
-        surf = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
-        fallback_state["surface"] = surf
-        fallback_state["cols"] = (
-            np.ascontiguousarray(surf[:, 0]),
-            np.ascontiguousarray(surf[:, 1]),
-            np.ascontiguousarray(surf[:, 2]),
-        )
-    fb_axis = fallback_state["axis"]
-    for idx in (ri, ui, di):
-        if idx not in fb_axis:
-            arr = _project_axis(fallback_state["surface"], fallback_state["cols"], axis_vecs[idx])
-            fb_axis[idx] = (arr, float(arr.min()), float(arr.max()))
-    rx, rx_min, rx_max = fb_axis[ri]
-    uy, uy_min, uy_max = fb_axis[ui]
-    dz, _, _ = fb_axis[di]
-    x0, x1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-    y0, y1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
+    ecols = (extra_pts[:, 0], extra_pts[:, 1], extra_pts[:, 2])
+    er = _project_axis(extra_pts, ecols, axis_vecs[ri])
+    eu = _project_axis(extra_pts, ecols, axis_vecs[ui])
+    ed = _project_axis(extra_pts, ecols, axis_vecs[di])
+    ex = er if sr > 0.0 else -er
+    ey = eu if su > 0.0 else -eu
+    ez = -ed if sd > 0.0 else ed
+    x0, x1 = float(ex.min()), float(ex.max())
+    y0, y1 = float(ey.min()), float(ey.max())
+    occ_c = occ_entry["occ"] if occ_entry is not None else None
+    if occ_c is not None and len(occ_c):
+        ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+        rx_min, rx_max = ax_minmax[ri]
+        uy_min, uy_max = ax_minmax[ui]
+        ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
+        oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
+        x0, x1 = min(x0, ox0), max(x1, ox1)
+        y0, y1 = min(y0, oy0), max(y1, oy1)
     w = int((x1 - x0) * inv_px) + 1
     h = int((y1 - y0) * inv_px) + 1
     pp = probes_todo @ basis_t
     px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
     py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
     need = _need_mask(h, w, px, py)
-    ix_f = (rx - x0) * inv_px if sr > 0.0 else (-x0 - rx) * inv_px
-    iy_f = (uy - y0) * inv_px if su > 0.0 else (-y0 - uy) * inv_px
-    ix = np.clip(ix_f.astype(np.int32), 0, w - 1)
-    iy = np.clip(iy_f.astype(np.int32), 0, h - 1)
-    return -pp[:, 2], _probe_depth_at(ix, iy, dz, -sd, h, w, px, py, need=need)
+    need_flat = need.reshape(-1)
+    buf = np.full(w * h, np.inf)
+    eix = np.clip(((ex - x0) * inv_px).astype(np.int32), 0, w - 1)
+    eiy = np.clip(((ey - y0) * inv_px).astype(np.int32), 0, h - 1)
+    eflat = eiy * np.int32(w) + eix
+    ekeep = need_flat[eflat]
+    if ekeep.any():
+        np.minimum.at(buf, eflat[ekeep], ez[ekeep])
+    if occ_c is not None and len(occ_c):
+        for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
+            pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+            if not len(pts):
+                continue
+            pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+            rx = _project_axis(pts, pcols, axis_vecs[ri])
+            uy = _project_axis(pts, pcols, axis_vecs[ui])
+            ix = np.clip(((rx - x0) * inv_px if sr > 0.0 else (-x0 - rx) * inv_px).astype(np.int32), 0, w - 1)
+            iy = np.clip(((uy - y0) * inv_px if su > 0.0 else (-y0 - uy) * inv_px).astype(np.int32), 0, h - 1)
+            flat = iy * np.int32(w) + ix
+            keep = need_flat[flat]
+            if keep.any():
+                dz = _project_axis(pts, pcols, axis_vecs[di])[keep]
+                np.minimum.at(buf, flat[keep], -dz if sd > 0.0 else dz)
+    return -pp[:, 2], _sample_with_hole_fill(buf.reshape(h, w), py, px)
 
 
 def seen_from_outside(occluders, candidates, extra_occluders=None):
@@ -743,7 +792,6 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         extra_pts = cand_verts
     inv_px = 1.0 / VIEW_PIXEL
     occ_entry = _occluder_entry(occluders)
-    fallback_state: dict = {"surface": None, "cols": None, "axis": {}}
 
     for vi, ((d, right, up), view_ax) in enumerate(zip(ordered_views, view_axes, strict=True)):
         todo = ~seen
@@ -755,7 +803,7 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
         use_cached = False
         if occ_entry is not None:
-            occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_ax, axis_vecs, inv_px)
+            occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
             if ep_x0 >= x0 and ep_x1 <= x1 and ep_y0 >= y0 and ep_y1 <= y1:
                 use_cached = True
         if use_cached:
@@ -770,7 +818,7 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
             b = _sample_with_hole_fill(buf, py, px)
         else:
             p_depth, b = _seen_fallback_view(
-                fallback_state, occ_entry, extra_pts, probes[todo].reshape(-1, 3), basis_t, view_ax, axis_vecs, inv_px
+                occ_entry, extra_pts, probes[todo].reshape(-1, 3), basis_t, view_ax, axis_vecs, inv_px
             )
         visible = p_depth <= b + VIEW_SLACK
         seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)

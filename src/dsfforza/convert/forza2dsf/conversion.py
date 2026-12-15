@@ -518,6 +518,9 @@ def convert(
             car = dataclasses.replace(car, body=body)
             exposed_rep = exposed
             report["exposed"] = exposed_rep
+            from dsfforza.convert import trim_art as _trim_art
+
+            _trim_art._OCCLUDER_CACHE.clear()
         if rcache is not None:
             rcache.setdefault(("_pe_sets", pe_base_key), []).append((exp_lods, (car.body, plate_rep, exposed_rep)))
 
@@ -690,6 +693,11 @@ def convert(
         if tex_full is not None:
             tex_full.release_encode_caches()
         tex_full = None
+        if opts.textures:
+            from dsfforza.convert import forza_materials as fm
+
+            for k in [k for k in fm._DECODED if k[0].lower().endswith(("lights.xds", "wheel.xds", "wheel_blur.xds"))]:
+                fm._DECODED.pop(k, None)
 
     def build_exterior(chase=None, cabin_sections=None, body_cache=None) -> None:
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with

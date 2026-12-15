@@ -129,7 +129,7 @@ How a build runs:
   CPUs (CPU pinning serialized builds across agents: 447 s pinned vs 287 s unpinned; #325).
 - Each worker takes a slot of the PC's job pool first ("Job pool" below). `--jobs` is a
   per-build maximum; `port_batch.default_jobs` defaults to one worker per logical CPU, capped
-  by `total_ram // WORKER_RAM` (`WORKER_RAM` = 900 MiB; 16 on this 32 GB, 16-thread PC;
+  by `total_ram // WORKER_RAM` (`WORKER_RAM` = 800 MiB; 16 on this 32 GB, 16-thread PC;
   `out/gentle` caps the pool at 2).
 - Each worker writes the car's three VEHC entries to `work/<media>.chnk`.
 - The merge reads the vanilla archive and every car file as one `MultiStream` address space,
@@ -247,7 +247,7 @@ kind's highest peak private bytes rounded up to 100 MiB:
 
 | kind | inputs | processes | peak private | peak working set | constant |
 | --- | --- | --- | --- | --- | --- |
-| conversion worker | 12 cars `--no-store` (7 heaviest: KOE_CCXR_09, AST_V12Zagato_12, CHR_JeepGCSRT8_09, HYU_GenesisCoupeRMR_10, VIP_Viper_13, MER_S65AMG_12, LAM_LP7004_12 + 5 median) and persistent workers over all 7 heaviest (2026-12-13, after streaming `dash_scene` quads, cropping `digital_dash` glyph layers, streaming `xds.decode_rgba`, grouping `trim_art` views, in-place `int32` atlas SATs, and clearing per-car caches) | 12 + 2 | 860 single-car max (AST 860, KOE 833, VIP 668); 859 persistent (376–404 MiB between cars; was 3264 on VIP_Viper_13) | 847 persistent | `WORKER_RAM` 900 |
+| conversion worker | 9 heaviest cars `--no-store` (KOE_CCXR_09, AST_V12Zagato_12, CHR_JeepGCSRT8_09, HYU_GenesisCoupeRMR_10, VIP_Viper_13, MER_S65AMG_12, LAM_LP7004_12, FOR_CountrySquire_66, MAZ_RX7_97) and a persistent worker over the 8 heaviest back-to-back (2026-12-15, after streaming `trim_art` occluder chunks, banding large `dash_scene` canvases, sparse mesh blending, and clearing `glass` donor loads / `chnk._ROOTS` / `trim_art` caches between cars) | 9 + 1 | 726 single-car max (KOE 726, FOR 678, AST 676, VIP 560); 725 persistent (268–398 MiB between cars; was 860/859) | 705 persistent | `WORKER_RAM` 800 |
 | `upvh lint-many` | 45 cars of the 721-car roster, `--plan` (merged in memory) | 1 | 3036 | 2563 | `LINT_RAM` 3100 |
 | garage-picture render | 573-car archive, 77 pictures in 420 s | 2 | 1650, 1627 | 1206 | `RENDER_RAM` 1700 |
 | `render_compare diff`, 1 car/process | 80 changed cars of #608 (two full-roster builds) | 80 | 1460 to 2805 (5 of 60 >= 2382) | 2053 | `DIFF_RAM` 2900 |

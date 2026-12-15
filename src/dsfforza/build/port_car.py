@@ -1037,7 +1037,22 @@ def build_car(
             raise SystemExit(f"{car.name}: over the size limits at the coarsest LODs; see the log above")
         log(f"{car.name}: over the limits, retrying with coarser LODs")
     chosen = forza_report.pop("_sound", None)
+    # Release conversion retry/texture/pool caches before optional audio WAV preview writes
+    # so audio buffers do not stack on top of geometry/texture peak RAM.
+    retry_cache.clear()
     if chosen is not None:
+        out = getattr(args, "forza_sound_dir", None)
+        if out:
+            import gc
+
+            from dsfforza.convert import forza_materials as _fm
+            from dsfforza.convert import trim_art as _trim_art
+            from dsfforza.formats import carbin as _carbin
+
+            _fm._DECODED.clear()
+            _trim_art._OCCLUDER_CACHE.clear()
+            _carbin._POOL_ARRAYS.clear()
+            gc.collect()
         r = chosen.report
         log(
             f"  forza sound: template {r['template']}, bank {r['bank_id']}, SBAK {r['sbak_bytes']:#x}, "
@@ -1048,7 +1063,6 @@ def build_car(
             )
             + f", engine type {r['engine_type']['state']}"
         )
-        out = getattr(args, "forza_sound_dir", None)
         if out:
             chosen.write(Path(out) / car.name)
             forza_report["previews"] = str(Path(out) / car.name)
