@@ -147,6 +147,22 @@ def test_fragments_are_the_covered_pixel_centres():
             assert tri[pixel] == -1
 
 
+def test_nearest_uses_stored_precision_for_biased_winners_and_ties():
+    # #320: the Carlton's interior copy of the nose beats the plate. Its biased
+    # inverse depth is not exactly representable in the float32 buffer.
+    biased = float(np.float32(0.2275)) * (1 - cr.INTERIOR_BIAS[1])
+    stored = np.float32(biased)
+    assert float(stored) != biased
+    depth, tri = cr._nearest(
+        np.array([0, 1, 1, 2, 2]),
+        np.array([biased, 0.2178, biased, stored, biased]),
+        np.array([3, 0, 3, 5, 3]),
+        4,
+    )
+    np.testing.assert_array_equal(depth, [stored, stored, stored, -np.inf])
+    np.testing.assert_array_equal(tri, [3, 3, 3, -1])
+
+
 def _quad(x0, x1, y0, y1, z) -> np.ndarray:
     """Two triangles of an axis-aligned quad in the plane z = `z`."""
     a, b, c, d = (x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)
@@ -202,6 +218,29 @@ def test_glass_shows_what_is_behind():
     assert through[3] == 255 and through[0] > 2 * through[1]  # the red shows through
     assert through[0] < panel[0]  # dimmed by the glass
     assert 60 < glass_only[3] < 240  # see-through
+
+
+def test_interior_wins_in_front_of_body_with_and_without_glass():
+    # The cabin covers the body, with a window over just its left half. Exercise
+    # both the ordinary opaque pass and the alpha-tested NumPy pass.
+    body = cr.Material("paint", None, np.ones(3))
+    glass = cr.Material("glass", None, np.zeros(3))
+    for alpha_test in (False, True):
+        tex = np.ones((2, 2, 4), np.float32)
+        cabin = cr.Material("interior", tex, np.ones(3), alpha_test=alpha_test)
+        scene = _scene(
+            [(_quad(-1, 1, 0, 1, 0), 0), (_quad(-1, 1, 0, 1, 0.5), 1), (_quad(-1, 0, 0, 1, 1), 2)],
+            [body, cabin, glass],
+        )
+        scene.inside = scene.mat == 1
+        view = cr._View(scene, cr.Camera(0, 0, 3), 80, 40)
+        frame = cr.rasterize(scene, view)
+        np.testing.assert_array_equal(frame.tri >= 0, np.isfinite(frame.depth))
+        pixels = np.array([20 * view.width + 30, 20 * view.width + 50])
+        np.testing.assert_array_equal(np.isin(pixels, frame.layers[0][0]), [True, False])
+        assert np.all(scene.inside[frame.tri[pixels]])
+        expected = np.float32(1 / (view.eye[2] - 0.5)) * (1 - np.array(cr.INTERIOR_BIAS))
+        np.testing.assert_array_equal(frame.depth[pixels], expected.astype(np.float32))
 
 
 def test_fit_camera_finds_the_camera():
