@@ -12,12 +12,6 @@ DSFF_API void dsff_accel_free(void* ptr) {
 }
 
 // Exact bit-for-bit implementation of cockpit.visibility._raster:
-// parts: (P, 3, 3) float64 [p, q, r] x [x, y, w=1/z]
-// owner: (P,) int64
-// depth: (resolution*resolution,) float64 in/out
-// ids: (resolution*resolution,) int64 in/out or nullptr
-// covered: (P,) uint8 out (zero-initialized by caller)
-// bbox: (P,) uint8 out (zero-initialized by caller)
 DSFF_API void dsff_visibility_raster(
     const double* parts,
     const int64_t* owner,
@@ -100,4 +94,202 @@ DSFF_API void dsff_visibility_raster(
             covered[n] = 1;
         }
     }
+}
+
+// Fused per-eye 6-face cockpit visibility pass matching visibility.visible_triangles bit-for-bit.
+// rx, ry, rz: (T, 3) float64 eye-relative triangle coords; glass: (T,) uint8; seen: (T,) uint8 in/out.
+DSFF_API int32_t dsff_visible_triangles_eye(
+    const double* rx,
+    const double* ry,
+    const double* rz,
+    const uint8_t* glass,
+    int64_t n_tris,
+    int32_t resolution,
+    double near_plane,
+    double tiny_slack,
+    uint8_t* seen
+) {
+    const int64_t npix = static_cast<int64_t>(resolution) * resolution;
+    double* depth = static_cast<double*>(std::malloc(static_cast<size_t>(npix) * sizeof(double)));
+    int64_t* ids = static_cast<int64_t*>(std::malloc(static_cast<size_t>(npix) * sizeof(int64_t)));
+    uint8_t* hit = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_tris)));
+    int64_t* last_k = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int64_t)));
+    double* last_w = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(double)));
+    if (!depth || !ids || !hit || !last_k || !last_w) {
+        std::free(depth);
+        std::free(ids);
+        std::free(hit);
+        std::free(last_k);
+        std::free(last_w);
+        return -1;
+    }
+
+    const double* coords[3] = {rx, ry, rz};
+    const double half = static_cast<double>(resolution) * 0.5;
+    const double res_d = static_cast<double>(resolution);
+    const double frust_mul = 1.0 + 2.0 / half;
+    const double slack_mul = 1.0 - tiny_slack;
+    constexpr int faces[6][2] = {{0, 1}, {0, -1}, {1, 1}, {1, -1}, {2, 1}, {2, -1}};
+
+    auto raster_one = [&](const double p[3][3], int64_t tri_idx) {
+        const double px = p[0][0], py = p[0][1], pw = p[0][2];
+        const double qx = p[1][0], qy = p[1][1], qw = p[1][2];
+        const double r_x = p[2][0], r_y = p[2][1], r_w = p[2][2];
+
+        const double min_x = std::min(std::min(px, qx), r_x);
+        const double max_x = std::max(std::max(px, qx), r_x);
+        const double min_y = std::min(std::min(py, qy), r_y);
+        const double max_y = std::max(std::max(py, qy), r_y);
+
+        const double x0_d = std::max(std::trunc(min_x), 0.0);
+        const double x1_d = std::min(std::trunc(max_x) + 1.0, res_d);
+        const double y0_d = std::max(std::trunc(min_y), 0.0);
+        const double y1_d = std::min(std::trunc(max_y) + 1.0, res_d);
+
+        if (!(x0_d < x1_d && y0_d < y1_d)) return;
+
+        // Track last bbox-valid part's centroid pixel + max w for tiny-triangle test.
+        const double cx = std::trunc((px + qx + r_x) / 3.0);
+        const double cy = std::trunc((py + qy + r_y) / 3.0);
+        if (cx >= 0.0 && cx < res_d && cy >= 0.0 && cy < res_d) {
+            last_k[tri_idx] = static_cast<int64_t>(cy) * resolution + static_cast<int64_t>(cx);
+            last_w[tri_idx] = std::max(std::max(pw, qw), r_w);
+        }
+
+        const double area = (qx - px) * (r_y - py) - (qy - py) * (r_x - px);
+        if (std::fabs(area) < 1e-12) return;
+
+        const int32_t x0 = static_cast<int32_t>(x0_d);
+        const int32_t x1 = static_cast<int32_t>(x1_d);
+        const int32_t y0 = static_cast<int32_t>(y0_d);
+        const int32_t y1 = static_cast<int32_t>(y1_d);
+        const bool pos_area = area > 0.0;
+        uint8_t cov = 0;
+
+        for (int32_t y = y0; y < y1; ++y) {
+            const double yc = static_cast<double>(y) + 0.5;
+            const double ry_yc = r_y - yc;
+            const double qy_yc = qy - yc;
+            const double py_yc = py - yc;
+            const int64_t row_base = static_cast<int64_t>(y) * resolution;
+            for (int32_t x = x0; x < x1; ++x) {
+                const double xc = static_cast<double>(x) + 0.5;
+                const double qx_xc = qx - xc;
+                const double rx_xc = r_x - xc;
+                const double e0 = qx_xc * ry_yc - qy_yc * rx_xc;
+                if (pos_area ? !(e0 >= 0.0) : !(e0 <= 0.0)) continue;
+                const double px_xc = px - xc;
+                const double e1 = rx_xc * py_yc - ry_yc * px_xc;
+                if (pos_area ? !(e1 >= 0.0) : !(e1 <= 0.0)) continue;
+                const double w0 = e0 / area;
+                const double w1 = e1 / area;
+                const double w2 = (1.0 - w0) - w1;
+                if (!(w2 >= 0.0)) continue;
+                cov = 1;
+                const double w = (w0 * pw + w1 * qw) + w2 * r_w;
+                if (w > 0.0) {
+                    const int64_t k = row_base + x;
+                    if (w > depth[k]) {
+                        depth[k] = w;
+                        ids[k] = tri_idx;
+                    }
+                }
+            }
+        }
+        if (cov) hit[tri_idx] = 1;
+    };
+
+    for (int f = 0; f < 6; ++f) {
+        const int axis = faces[f][0];
+        const int sign = faces[f][1];
+        const int u_axis = (axis == 0) ? 1 : 0;
+        const int v_axis = (axis == 2) ? 1 : 2;
+        const double* u_all = coords[u_axis];
+        const double* v_all = coords[v_axis];
+        const double* a_all = coords[axis];
+
+        std::memset(depth, 0, static_cast<size_t>(npix) * sizeof(double));
+        for (int64_t i = 0; i < npix; ++i) ids[i] = -1;
+        std::memset(hit, 0, static_cast<size_t>(n_tris));
+        for (int64_t i = 0; i < n_tris; ++i) last_k[i] = -1;
+
+        for (int64_t t = 0; t < n_tris; ++t) {
+            if (glass[t]) continue;
+            const int64_t o = t * 3;
+            const double z0 = sign == 1 ? a_all[o + 0] : -a_all[o + 0];
+            const double z1 = sign == 1 ? a_all[o + 1] : -a_all[o + 1];
+            const double z2 = sign == 1 ? a_all[o + 2] : -a_all[o + 2];
+            if (std::max(std::max(z0, z1), z2) < near_plane) continue;
+
+            const double u0 = u_all[o + 0], u1 = u_all[o + 1], u2 = u_all[o + 2];
+            const double v0 = v_all[o + 0], v1 = v_all[o + 1], v2 = v_all[o + 2];
+
+            if (std::min(std::min(z0, z1), z2) >= near_plane) {
+                const double zm0 = z0 * frust_mul, zm1 = z1 * frust_mul, zm2 = z2 * frust_mul;
+                if ((u0 < -zm0 && u1 < -zm1 && u2 < -zm2) ||
+                    (u0 > zm0 && u1 > zm1 && u2 > zm2) ||
+                    (v0 < -zm0 && v1 < -zm1 && v2 < -zm2) ||
+                    (v0 > zm0 && v1 > zm1 && v2 > zm2)) {
+                    continue;
+                }
+                double p[3][3] = {
+                    {half + half * u0 / z0, half - half * v0 / z0, 1.0 / z0},
+                    {half + half * u1 / z1, half - half * v1 / z1, 1.0 / z1},
+                    {half + half * u2 / z2, half - half * v2 / z2, 1.0 / z2},
+                };
+                raster_one(p, t);
+            } else {
+                // Near-plane Sutherland-Hodgman clip, exact match to _clip_near_many.
+                const double face[3][3] = {{u0, v0, z0}, {u1, v1, z1}, {u2, v2, z2}};
+                const bool ins[3] = {z0 >= near_plane, z1 >= near_plane, z2 >= near_plane};
+                double poly[4][3];
+                int np = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const int j = (i + 1) % 3;
+                    if (ins[i]) {
+                        poly[np][0] = face[i][0];
+                        poly[np][1] = face[i][1];
+                        poly[np][2] = face[i][2];
+                        ++np;
+                    }
+                    if (ins[i] != ins[j]) {
+                        const double frac = (near_plane - face[i][2]) / (face[j][2] - face[i][2]);
+                        poly[np][0] = face[i][0] + (face[j][0] - face[i][0]) * frac;
+                        poly[np][1] = face[i][1] + (face[j][1] - face[i][1]) * frac;
+                        poly[np][2] = face[i][2] + (face[j][2] - face[i][2]) * frac;
+                        ++np;
+                    }
+                }
+                for (int i = 1; i < np - 1; ++i) {
+                    const double* q0 = poly[0];
+                    const double* q1 = poly[i];
+                    const double* q2 = poly[i + 1];
+                    double p[3][3] = {
+                        {half + half * q0[0] / q0[2], half - half * q0[1] / q0[2], 1.0 / q0[2]},
+                        {half + half * q1[0] / q1[2], half - half * q1[1] / q1[2], 1.0 / q1[2]},
+                        {half + half * q2[0] / q2[2], half - half * q2[1] / q2[2], 1.0 / q2[2]},
+                    };
+                    raster_one(p, t);
+                }
+            }
+        }
+
+        for (int64_t k = 0; k < npix; ++k) {
+            const int64_t tid = ids[k];
+            if (tid >= 0) seen[tid] = 1;
+        }
+        for (int64_t t = 0; t < n_tris; ++t) {
+            const int64_t k = last_k[t];
+            if (k >= 0 && !hit[t] && last_w[t] >= depth[k] * slack_mul) {
+                seen[t] = 1;
+            }
+        }
+    }
+
+    std::free(depth);
+    std::free(ids);
+    std::free(hit);
+    std::free(last_k);
+    std::free(last_w);
+    return 0;
 }

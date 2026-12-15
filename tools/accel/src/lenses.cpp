@@ -235,3 +235,274 @@ DSFF_API int64_t dsff_lenses_intersect(
     *v_out = out_v.release();
     return hits;
 }
+
+// Exact bit-for-bit morphological closing over radius (max then min of points within `radius`).
+// Uses a 3D spatial cell grid (cell size = margin) with per-cell max/min pruning, matching
+// lenses._closing / _neighbours bit-for-bit.
+namespace {
+struct ClosingItem {
+    int32_t cx, cy, cz;
+    int64_t orig;
+};
+
+struct ClosingRun {
+    int32_t cx, cy, cz;
+    int32_t start, end;
+    double extremum;
+};
+
+static inline uint64_t hash_3d(int32_t cx, int32_t cy, int32_t cz) {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(cx)) * 0x9E3779B185EBCA87ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(cy)) * 0xC2B2AE3D27D4EB4FULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(cz)) * 0x165667B19E3779F9ULL;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return h;
+}
+}  // namespace
+
+DSFF_API int32_t dsff_lenses_closing(
+    const double* pos,
+    const double* values,
+    int64_t n,
+    double radius,
+    double* out
+) {
+    if (n <= 0) return 0;
+    const double inf = HUGE_VAL;
+    const double margin = radius * (1.0 + 1e-6);
+    const double inv_cell = margin > 0.0 ? (1.0 / margin) : 0.0;
+
+    PodBuf<ClosingItem> items;
+    for (int64_t i = 0; i < n; ++i) {
+        const double* p = pos + i * 3;
+        if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+            ClosingItem it;
+            it.cx = static_cast<int32_t>(std::floor(p[0] * inv_cell));
+            it.cy = static_cast<int32_t>(std::floor(p[1] * inv_cell));
+            it.cz = static_cast<int32_t>(std::floor(p[2] * inv_cell));
+            it.orig = i;
+            if (!items.push(it)) {
+                items.destroy();
+                return -1;
+            }
+        }
+    }
+    const int64_t nf = items.len;
+    if (nf == 0) {
+        for (int64_t i = 0; i < n; ++i) out[i] = inf;
+        items.destroy();
+        return 0;
+    }
+
+    std::sort(items.data, items.data + nf, [](const ClosingItem& a, const ClosingItem& b) {
+        if (a.cx != b.cx) return a.cx < b.cx;
+        if (a.cy != b.cy) return a.cy < b.cy;
+        if (a.cz != b.cz) return a.cz < b.cz;
+        return a.orig < b.orig;
+    });
+
+    double* xs = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    double* ys = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    double* zs = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    double* v0 = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    double* v1 = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    double* v2 = static_cast<double*>(std::malloc(static_cast<size_t>(nf) * sizeof(double)));
+    if (!xs || !ys || !zs || !v0 || !v1 || !v2) {
+        items.destroy();
+        std::free(xs);
+        std::free(ys);
+        std::free(zs);
+        std::free(v0);
+        std::free(v1);
+        std::free(v2);
+        return -1;
+    }
+
+    PodBuf<ClosingRun> runs;
+    int64_t pos_i = 0;
+    while (pos_i < nf) {
+        int64_t end = pos_i + 1;
+        const int32_t cx = items.data[pos_i].cx;
+        const int32_t cy = items.data[pos_i].cy;
+        const int32_t cz = items.data[pos_i].cz;
+        while (end < nf && items.data[end].cx == cx && items.data[end].cy == cy && items.data[end].cz == cz) {
+            ++end;
+        }
+        double cmax = -inf;
+        for (int64_t k = pos_i; k < end; ++k) {
+            const int64_t idx = items.data[k].orig;
+            xs[k] = pos[idx * 3 + 0];
+            ys[k] = pos[idx * 3 + 1];
+            zs[k] = pos[idx * 3 + 2];
+            const double val = values[idx];
+            v0[k] = val;
+            if (val > cmax || std::isnan(val)) cmax = val;
+        }
+        ClosingRun r{cx, cy, cz, static_cast<int32_t>(pos_i), static_cast<int32_t>(end), cmax};
+        if (!runs.push(r)) {
+            runs.destroy();
+            items.destroy();
+            std::free(xs);
+            std::free(ys);
+            std::free(zs);
+            std::free(v0);
+            std::free(v1);
+            std::free(v2);
+            return -1;
+        }
+        pos_i = end;
+    }
+
+    size_t cap = 16;
+    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
+    if (!htab) {
+        runs.destroy();
+        items.destroy();
+        std::free(xs);
+        std::free(ys);
+        std::free(zs);
+        std::free(v0);
+        std::free(v1);
+        std::free(v2);
+        return -1;
+    }
+    for (size_t i = 0; i < cap; ++i) htab[i] = -1;
+    for (int64_t r = 0; r < runs.len; ++r) {
+        size_t slot = static_cast<size_t>(hash_3d(runs.data[r].cx, runs.data[r].cy, runs.data[r].cz)) & mask;
+        while (htab[slot] != -1) slot = (slot + 1) & mask;
+        htab[slot] = static_cast<int32_t>(r);
+    }
+
+    auto lookup = [&](int32_t cx, int32_t cy, int32_t cz) -> int32_t {
+        size_t slot = static_cast<size_t>(hash_3d(cx, cy, cz)) & mask;
+        while (htab[slot] != -1) {
+            const int32_t r = htab[slot];
+            if (runs.data[r].cx == cx && runs.data[r].cy == cy && runs.data[r].cz == cz) return r;
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    };
+
+    const double r2 = radius * radius;
+    const double r2_tol = 1e-12 * r2;
+
+    // Pass 1: dilate (max over neighbours within radius).
+    for (int64_t r = 0; r < runs.len; ++r) {
+        const ClosingRun& cr = runs.data[r];
+        int32_t nbs[27];
+        int n_nb = 0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const int32_t nb = lookup(cr.cx + dx, cr.cy + dy, cr.cz + dz);
+                    if (nb >= 0) nbs[n_nb++] = nb;
+                }
+            }
+        }
+        // Sort neighbor cells descending by cell max so pruning kicks in immediately.
+        for (int a = 1; a < n_nb; ++a) {
+            const int32_t key = nbs[a];
+            const double kv = runs.data[key].extremum;
+            int b = a - 1;
+            while (b >= 0 && runs.data[nbs[b]].extremum < kv) {
+                nbs[b + 1] = nbs[b];
+                --b;
+            }
+            nbs[b + 1] = key;
+        }
+        for (int32_t i = cr.start; i < cr.end; ++i) {
+            const double xi = xs[i], yi = ys[i], zi = zs[i];
+            double best = v0[i];
+            for (int ni = 0; ni < n_nb; ++ni) {
+                const ClosingRun& nr = runs.data[nbs[ni]];
+                if (nr.extremum <= best) break;
+                for (int32_t j = nr.start; j < nr.end; ++j) {
+                    const double val = v0[j];
+                    if (val <= best) continue;
+                    const double dx = xi - xs[j];
+                    const double dy = yi - ys[j];
+                    const double dz = zi - zs[j];
+                    const double d2 = (dx * dx + dy * dy) + dz * dz;
+                    bool near = d2 < r2;
+                    if (std::fabs(d2 - r2) <= r2_tol) near = std::sqrt(d2) < radius;
+                    if (near) best = val;
+                }
+            }
+            v1[i] = best;
+        }
+    }
+
+    // Recompute per-cell minimum of v1 for Pass 2.
+    for (int64_t r = 0; r < runs.len; ++r) {
+        ClosingRun& cr = runs.data[r];
+        double cmin = inf;
+        for (int32_t k = cr.start; k < cr.end; ++k) {
+            if (v1[k] < cmin || std::isnan(v1[k])) cmin = v1[k];
+        }
+        cr.extremum = cmin;
+    }
+
+    // Pass 2: erode (min over neighbours within radius).
+    for (int64_t r = 0; r < runs.len; ++r) {
+        const ClosingRun& cr = runs.data[r];
+        int32_t nbs[27];
+        int n_nb = 0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const int32_t nb = lookup(cr.cx + dx, cr.cy + dy, cr.cz + dz);
+                    if (nb >= 0) nbs[n_nb++] = nb;
+                }
+            }
+        }
+        // Sort neighbor cells ascending by cell min so pruning kicks in immediately.
+        for (int a = 1; a < n_nb; ++a) {
+            const int32_t key = nbs[a];
+            const double kv = runs.data[key].extremum;
+            int b = a - 1;
+            while (b >= 0 && runs.data[nbs[b]].extremum > kv) {
+                nbs[b + 1] = nbs[b];
+                --b;
+            }
+            nbs[b + 1] = key;
+        }
+        for (int32_t i = cr.start; i < cr.end; ++i) {
+            const double xi = xs[i], yi = ys[i], zi = zs[i];
+            double best = v1[i];
+            for (int ni = 0; ni < n_nb; ++ni) {
+                const ClosingRun& nr = runs.data[nbs[ni]];
+                if (nr.extremum >= best) break;
+                for (int32_t j = nr.start; j < nr.end; ++j) {
+                    const double val = v1[j];
+                    if (val >= best) continue;
+                    const double dx = xi - xs[j];
+                    const double dy = yi - ys[j];
+                    const double dz = zi - zs[j];
+                    const double d2 = (dx * dx + dy * dy) + dz * dz;
+                    bool near = d2 < r2;
+                    if (std::fabs(d2 - r2) <= r2_tol) near = std::sqrt(d2) < radius;
+                    if (near) best = val;
+                }
+            }
+            v2[i] = best;
+        }
+    }
+
+    for (int64_t i = 0; i < n; ++i) out[i] = inf;
+    for (int64_t k = 0; k < nf; ++k) out[items.data[k].orig] = v2[k];
+
+    std::free(htab);
+    runs.destroy();
+    items.destroy();
+    std::free(xs);
+    std::free(ys);
+    std::free(zs);
+    std::free(v0);
+    std::free(v1);
+    std::free(v2);
+    return 0;
+}

@@ -142,8 +142,14 @@ def triangles_texels(image, pts):
     after the other and the offsets where each triangle's start."""
     import numpy as np
 
-    ys, xs, offsets = triangles_cells(image.shape, pts)
-    rows = image[ys, xs]
+    from dsfforza import _accel
+
+    fast = _accel.triangles_texels(image, pts)
+    if fast is not None:
+        rows, offsets = fast
+    else:
+        ys, xs, offsets = triangles_cells(image.shape, pts)
+        rows = image[ys, xs]
     if rows.dtype.kind != "i":
         rows = rows.astype(np.int16)
     return rows, offsets
@@ -679,27 +685,30 @@ def _fill_occ_views(entry: dict, view_indices: list[int], view_axes, axis_vecs, 
         h = int((y1 - y0) * inv_px) + 1
         buffers[vi] = (np.full(w * h, np.inf), x0, x1, y0, y1, w, h, di, sd, ri, sr, ui, su)
 
-    for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
-        pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
-        if not len(pts):
-            continue
-        pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
-        ax_proj = {idx: _project_axis(pts, pcols, axis_vecs[idx]) for idx in needed_axes}
-        sf = np.empty(len(pts), dtype=np.float64)
-        flat = np.empty(len(pts), dtype=np.int32)
-        quant_cache: dict[tuple[int, bool, int], np.ndarray] = {}
-        for vi in todo:
-            buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su = buffers[vi]
-            ix = _quant_axis_chunk(quant_cache, ax_proj, sf, ri, sr, x0, w, inv_px)
-            iy = _quant_axis_chunk(quant_cache, ax_proj, sf, ui, su, y0, h, inv_px)
-            np.multiply(iy, np.int32(w), out=flat)
-            flat += ix
-            dz = ax_proj[di]
-            if sd > 0.0:
-                np.negative(dz, out=sf)
-                np.minimum.at(buf, flat, sf)
-            else:
-                np.minimum.at(buf, flat, dz)
+    from dsfforza import _accel
+
+    if not _accel.trim_fill_views(occ_c, VIEW_PIXEL * 0.7, inv_px, axis_vecs, [buffers[vi] for vi in todo]):
+        for start in range(0, len(occ_c), _OCC_TRI_CHUNK):
+            pts = _surface_points(occ_c[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+            if not len(pts):
+                continue
+            pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+            ax_proj = {idx: _project_axis(pts, pcols, axis_vecs[idx]) for idx in needed_axes}
+            sf = np.empty(len(pts), dtype=np.float64)
+            flat = np.empty(len(pts), dtype=np.int32)
+            quant_cache: dict[tuple[int, bool, int], np.ndarray] = {}
+            for vi in todo:
+                buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su = buffers[vi]
+                ix = _quant_axis_chunk(quant_cache, ax_proj, sf, ri, sr, x0, w, inv_px)
+                iy = _quant_axis_chunk(quant_cache, ax_proj, sf, ui, su, y0, h, inv_px)
+                np.multiply(iy, np.int32(w), out=flat)
+                flat += ix
+                dz = ax_proj[di]
+                if sd > 0.0:
+                    np.negative(dz, out=sf)
+                    np.minimum.at(buf, flat, sf)
+                else:
+                    np.minimum.at(buf, flat, dz)
     for vi in todo:
         buf, x0, x1, y0, y1, w, h = buffers[vi][:7]
         entry["views"][vi] = (buf.reshape(h, w), x0, x1, y0, y1, w, h)
@@ -925,6 +934,36 @@ def lod_triangles(sections, lod):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
+def _classify_sub_texels(technique: str, m_kind: str, every, offsets, n_tris: int, scale: float) -> list:
+    if m_kind == "swatch":
+        return [GLOSS if is_opaque(every[offsets[k] : offsets[k + 1]]) else None for k in range(n_tris)]
+    import numpy as np
+
+    from dsfforza import _accel
+
+    lut = fm.scale_texels(np.arange(256, dtype=np.float64), scale)
+    metal_word = any(word in technique.lower() for word in METAL_WORDS)
+    raw = _accel.trim_classify_batch(
+        every,
+        offsets,
+        ALPHA_OPAQUE,
+        ART_MIN_OPAQUE,
+        ART_MIN_LEVEL,
+        DETAIL_MIN_LEVEL,
+        DETAIL_MIN_SPREAD,
+        GREY_MIN_LEVEL,
+        METAL_MAX_CHROMA,
+        METAL_MAX_SPREAD,
+        METAL_MAX_LEVEL,
+        lut,
+        is_metal_word=metal_word,
+    )
+    if raw is not None:
+        table = (None, ART, METAL, DETAIL, GREY)
+        return [table[c] for c in raw.tolist()]
+    return [classify_texels(technique, every[offsets[k] : offsets[k + 1]], scale) for k in range(n_tris)]
+
+
 def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None):
     """Sections with every trim triangle that classify_texels sends off the shared
     trim and that is seen from outside (seen_from_outside) moved into a subsection
@@ -980,14 +1019,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             pool = section.vertices_for(sub)
             tris = sub.triangles()
             every, offsets = triangles_texels(image, texel_points(m, pool, tris, width, height))
-            classes = []
-            for k in range(len(tris)):
-                texels = every[offsets[k] : offsets[k + 1]]
-                if m.kind == "swatch":  # one texel for the whole subsection: only its gloss
-                    kind = GLOSS if is_opaque(texels) else None
-                else:
-                    kind = classify_texels(sub.material, texels, scale)
-                classes.append(kind)
+            classes = _classify_sub_texels(sub.material, m.kind, every, offsets, len(tris), scale)
             if m.kind != "swatch":
                 whole_charts(classes, pool, tris, every, offsets, sub.material, scale, m.family)
             for k, tri in enumerate(tris):

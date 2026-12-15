@@ -420,23 +420,27 @@ def _blur(a, weight, sigma: float):
     oh, iw, ow = oy1 - oy0, ix1 - ix0, ox1 - ox0
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
-    res = np.empty((oh, ow, c), np.float32)
-    strip = max(1, (1 << 15) // max(1, iw * (c + 1)))
-    for sy0 in range(0, oh, strip):
-        sy1 = min(oh, sy0 + strip)
-        sh = sy1 - sy0
-        acc0 = np.zeros((sh, iw, c + 1), np.float32)
-        scratch0 = np.empty_like(acc0)
-        for t in range(m):
-            np.multiply(p0[sy0 + t : sy1 + t], k[t], out=scratch0)
-            acc0 += scratch0
-        p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
-        acc1 = np.zeros((sh, ow, c + 1), np.float32)
-        scratch1 = np.empty_like(acc1)
-        for t in range(m):
-            np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
-            acc1 += scratch1
-        res[sy0:sy1] = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+    from dsfforza import _accel
+
+    res = _accel.dash_blur(p0, k, left_pad, right_pad, oh, ow)
+    if res is None:
+        res = np.empty((oh, ow, c), np.float32)
+        strip = max(1, (1 << 15) // max(1, iw * (c + 1)))
+        for sy0 in range(0, oh, strip):
+            sy1 = min(oh, sy0 + strip)
+            sh = sy1 - sy0
+            acc0 = np.zeros((sh, iw, c + 1), np.float32)
+            scratch0 = np.empty_like(acc0)
+            for t in range(m):
+                np.multiply(p0[sy0 + t : sy1 + t], k[t], out=scratch0)
+                acc0 += scratch0
+            p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
+            acc1 = np.zeros((sh, ow, c + 1), np.float32)
+            scratch1 = np.empty_like(acc1)
+            for t in range(m):
+                np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
+                acc1 += scratch1
+            res[sy0:sy1] = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
     if oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w:
         return res
     out = np.zeros((h, w, c), np.float32)
@@ -1134,16 +1138,76 @@ def _apply_rpm_diff(
     return (py_m[ov], px_m[ov]) if ov.any() else None
 
 
+def _accumulate_rpm_events_accel(frames_iter, base_u8: np.ndarray, thresh_u8: int, inv255: float):
+    """Fast native path for _accumulate_rpm_events on contiguous dirty-box buffers."""
+    from dsfforza import _accel
+
+    hgt, wid = base_u8.shape[:2]
+    ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
+    ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
+    flicker = np.zeros((hgt, wid), bool)
+    cur_u8 = prev_crop = base_crop = ov_flags = sub_box = sub_state = None
+    has_ov = 0
+    for k, (box, crop) in enumerate(frames_iter):
+        if box is None or crop is None:
+            continue
+        if cur_u8 is None:
+            dx0, dx1, dy0, dy1 = box
+            bh, bw = dy1 - dy0, dx1 - dx0
+            sub_box = box
+            base_crop = np.ascontiguousarray(base_u8[dy0:dy1, dx0:dx1])
+            cur_u8 = base_crop.copy()
+            prev_crop = base_crop
+            sub_state = (
+                np.full((CHANGES, bh, bw), -1, np.int32),
+                np.zeros((CHANGES, bh, bw, 3), np.float32),
+                np.zeros((bh, bw), np.int32),
+                np.zeros((bh, bw), bool),
+            )
+            ov_flags = np.zeros((bh, bw), np.uint8)
+        if crop is prev_crop and not has_ov:
+            continue
+        crop_c = np.ascontiguousarray(crop)
+        rc = _accel.dash_rpm_diff(
+            k,
+            CHANGES,
+            thresh_u8,
+            inv255,
+            crop_c,
+            prev_crop,
+            base_crop,
+            cur_u8,
+            sub_state[0],
+            sub_state[1],
+            sub_state[2],
+            sub_state[3],
+            ov_flags,
+        )
+        assert rc is not None
+        has_ov = rc
+        prev_crop = crop_c
+    if sub_state is not None and sub_box is not None:
+        dx0, dx1, dy0, dy1 = sub_box
+        ev_step[:, dy0:dy1, dx0:dx1] = sub_state[0]
+        ev_col[:, dy0:dy1, dx0:dx1] = sub_state[1]
+        flicker[dy0:dy1, dx0:dx1] = sub_state[3]
+    return ev_step, ev_col, flicker
+
+
 def _accumulate_rpm_events(frames_iter, base_u8: np.ndarray):
     """Accumulate per-pixel RPM step/colour/flicker arrays from an iter_frame_diffs_rgb stream."""
+    from dsfforza import _accel
+
+    # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
+    thresh_u8 = np.uint8(int(LIT_DIFFERENCE * 255) + 1)
+    inv255 = np.float32(1.0 / 255.0)
+    if _accel.load() is not None:
+        return _accumulate_rpm_events_accel(frames_iter, base_u8, int(thresh_u8), float(inv255))
     hgt, wid = base_u8.shape[:2]
     ev_step = np.full((CHANGES, hgt, wid), -1, np.int32)
     ev_col = np.zeros((CHANGES, hgt, wid, 3), np.float32)
     count = np.zeros((hgt, wid), np.int32)
     flicker = np.zeros((hgt, wid), bool)
-    # Exact uint8 equivalent of abs(a/255 - b/255) > LIT_DIFFERENCE (verified across all 65536 pairs).
-    thresh_u8 = np.uint8(int(LIT_DIFFERENCE * 255) + 1)
-    inv255 = np.float32(1.0 / 255.0)
     cur_u8 = None
     prev_crop = None
     overflow: tuple[np.ndarray, np.ndarray] | None = None

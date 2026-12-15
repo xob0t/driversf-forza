@@ -315,6 +315,71 @@ def view_coords(end: str, p) -> tuple[float, float, float]:
 DEPTH_CHUNK = 1 << 18  # fragments (triangle x box cell) rasterised at once
 
 
+def _body_triangles_arrays(sections, lod: int, place):
+    """Vectorized body_triangles returning (corners (N,3,3), cls (N,) int8, names list[str], feat (N,) int8)."""
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+    c_parts, cls_parts, feat_parts, name_list = [], [], [], []
+    dy, dz = place.dy, place.dz
+    for s in sections:
+        for sub in s.subsections:
+            if sub.lod != lod or sub.material in FORZA_PLATE_TECHNIQUES or sub.material == PLATE_TECHNIQUE:
+                continue
+            role, _ = fm.classify(sub.material)
+            if role == fm.SKIP:
+                continue
+            c, f = CLASS.get(role, 0), feature(sub.material)
+            kind = fm.technique_scale(sub.material)[0]
+            if kind in FLAT_TRIM_ART:
+                c = CLASS.get(fm.classify(fm.technique_source(sub.material))[0], 0)
+            elif kind == "dsf_trim_detail":
+                f = FEAT_GRILLE
+            if s.name.lower().startswith("exhaust"):
+                f = FEAT_EXHAUST
+            t_arr = sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            pos_arr = pool_arrays(s.vertices_for(sub))[0]
+            pts = pos_arr[t_arr]
+            dsf = np.empty_like(pts)
+            dsf[:, :, 0] = -pts[:, :, 0]
+            dsf[:, :, 1] = pts[:, :, 1] + dy
+            dsf[:, :, 2] = -pts[:, :, 2] + dz
+            nt = len(t_arr)
+            c_parts.append(dsf)
+            cls_parts.append(np.full(nt, c, dtype=np.int8))
+            feat_parts.append(np.full(nt, f, dtype=np.int8))
+            name_list.extend([s.name] * nt)
+    if not c_parts:
+        return (
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty(0, dtype=np.int8),
+            [],
+            np.empty(0, dtype=np.int8),
+        )
+    return (
+        c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0),
+        cls_parts[0] if len(cls_parts) == 1 else np.concatenate(cls_parts, axis=0),
+        name_list,
+        feat_parts[0] if len(feat_parts) == 1 else np.concatenate(feat_parts, axis=0),
+    )
+
+
+def _body_tris_slice(pack, mask_or_idx):
+    corners, tri_cls, tri_names, tri_feat = pack
+    if isinstance(mask_or_idx, np.ndarray) and mask_or_idx.dtype == np.bool_:
+        idx = np.flatnonzero(mask_or_idx)
+    else:
+        idx = mask_or_idx
+    return (
+        corners[idx],
+        tri_cls[idx],
+        [tri_names[i] for i in idx.tolist()] if isinstance(idx, np.ndarray) else [tri_names[i] for i in idx],
+        tri_feat[idx],
+    )
+
+
 def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
     """The body seen from `end` on PX cells over s_range x y_range: per cell the
     nearest triangle covering its centre, the earliest of equals (a z-buffer of
@@ -331,92 +396,126 @@ def depth_map(tris, end: str, s_range, y_range) -> DepthMap:
     feat = np.zeros(height * width, np.int8)
     names: list = []
     index: dict = {}
-    if tris:
-        v = np.array([[view_coords(end, p) for p in pts] for pts, *_ in tris], float).reshape(-1, 3, 3)
-        q = (v[:, :, 0] - s0) / PX
-        r = (y1 - v[:, :, 1]) / PX
-        area = (q[:, 1] - q[:, 0]) * (r[:, 2] - r[:, 0]) - (r[:, 1] - r[:, 0]) * (q[:, 2] - q[:, 0])
-        cx0 = np.maximum(np.trunc(q.min(1)), 0)
-        cx1 = np.minimum(np.trunc(q.max(1)) + 1, width)
-        cy0 = np.maximum(np.trunc(r.min(1)), 0)
-        cy1 = np.minimum(np.trunc(r.max(1)) + 1, height)
-        live = np.flatnonzero(~(np.abs(area) < 1e-9) & (cx0 < cx1) & (cy0 < cy1))
-        bw = (cx1 - cx0)[live].astype(np.int64)
-        count = bw * (cy1 - cy0)[live].astype(np.int64)
-        tri_cls = np.array([t[1] for t in tris]).astype(np.int8)
-        tri_feat = np.array([t[3] for t in tris]).astype(np.int8)
-        q0 = np.ascontiguousarray(q[:, 0])
-        q1 = np.ascontiguousarray(q[:, 1])
-        q2 = np.ascontiguousarray(q[:, 2])
-        r0 = np.ascontiguousarray(r[:, 0])
-        r1 = np.ascontiguousarray(r[:, 1])
-        r2 = np.ascontiguousarray(r[:, 2])
-        v0z = np.ascontiguousarray(v[:, 0, 2])
-        v1z = np.ascontiguousarray(v[:, 1, 2])
-        v2z = np.ascontiguousarray(v[:, 2, 2])
-        cx0_i = cx0.astype(np.int32)
-        cy0_i = cy0.astype(np.int32)
-        bw_i = bw.astype(np.int32)
-        writes = []
-        ends = np.cumsum(count)
-        start = 0
-        while start < len(live):
-            stop = int(np.searchsorted(ends, (ends[start - 1] if start else 0) + DEPTH_CHUNK, "right"))
-            stop = max(stop, start + 1)
-            cnt_s = count[start:stop]
-            t = np.repeat(live[start:stop], cnt_s)
-            cnt32 = cnt_s.astype(np.int32)
-            k = np.arange(len(t), dtype=np.int32) - np.repeat(np.cumsum(cnt32) - cnt32, cnt32)
-            dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_s))
-            px = cx0_i[t] + dx_k
-            py = cy0_i[t] + dy_k
-            xs, ys = px + 0.5, py + 0.5
-            at = area[t]
-            w0 = ((q1[t] - xs) * (r2[t] - ys) - (r1[t] - ys) * (q2[t] - xs)) / at
-            w1 = ((q2[t] - xs) * (r0[t] - ys) - (r2[t] - ys) * (q0[t] - xs)) / at
-            w2 = 1.0 - w0 - w1
-            in_tri = np.flatnonzero((w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6))
-            start = stop
-            if not len(in_tri):
-                continue
-            ti = t[in_tri]
-            d = w0[in_tri] * v0z[ti] + w1[in_tri] * v1z[ti] + w2[in_tri] * v2z[ti]
-            cell = (py[in_tri].astype(np.int64) * width) + px[in_tri].astype(np.int64)
-            ok = d < depth[cell]
-            if not ok.any():
-                continue
-            t, d, cell = ti[ok], d[ok], cell[ok]
-            # Which triangles wrote a cell when their turn came: nearer than the
-            # cell's depth before this chunk and than every earlier fragment of it.
-            order = np.lexsort((t, cell))
-            ts, ds, cs = t[order], d[order], cell[order]
-            rank = np.unique(ds, return_inverse=True)[1].astype(np.int64)
-            group = np.cumsum(np.r_[True, cs[1:] != cs[:-1]])
-            key = (group[-1] + 1 - group) * (int(rank.max()) + 1) + rank
-            before = np.r_[np.iinfo(np.int64).max, np.minimum.accumulate(key)[:-1]]
-            writes.append(np.unique(ts[key < before]))
-            # Each cell's final fragment of this chunk: the nearest, the earliest of equals.
-            order = np.lexsort((t, d, cell))
-            cs = cell[order]
-            first = order[np.r_[True, cs[1:] != cs[:-1]]]
-            depth[cell[first]] = d[first]
-            cls[cell[first]] = tri_cls[t[first]]
-            feat[cell[first]] = tri_feat[t[first]]
-            sec[cell[first]] = -2 - t[first]  # the triangle for now, its name's index below
-        for i in np.unique(np.concatenate(writes)).tolist() if writes else ():
-            name = tris[i][2]
-            if name not in index:
-                index[name] = len(names)
-                names.append(name)
-        won = sec <= -2
-        tri_name = np.full(len(tris), -1, np.int32)
-        for i in np.unique(-2 - sec[won]).tolist():
-            tri_name[i] = index[tris[i][2]]
-        sec[won] = tri_name[-2 - sec[won]]
+    is_pack = isinstance(tris, tuple) and len(tris) == 4 and isinstance(tris[0], np.ndarray)
+    n_tris = len(tris[0]) if is_pack else len(tris)
+    if n_tris:
+        if is_pack:
+            corners, tri_cls, tri_names, tri_feat = tris
+            v = np.empty_like(corners)
+            if end == "rear":
+                v[:, :, 0] = -corners[:, :, 0]
+                v[:, :, 1] = corners[:, :, 1]
+                v[:, :, 2] = corners[:, :, 2]
+            else:
+                v[:, :, 0] = corners[:, :, 0]
+                v[:, :, 1] = corners[:, :, 1]
+                v[:, :, 2] = -corners[:, :, 2]
+        else:
+            v = np.array([[view_coords(end, p) for p in pts] for pts, *_ in tris], float).reshape(-1, 3, 3)
+            tri_cls = np.array([t[1] for t in tris], dtype=np.int8)
+            tri_feat = np.array([t[3] for t in tris], dtype=np.int8)
+            tri_names = [t[2] for t in tris]
+        from dsfforza import _accel
+
+        wrote = _accel.plates_depth_map(v, tri_cls, tri_feat, s0, y1, PX, width, height, depth, cls, feat, sec)
+        if wrote is not None:
+            for i in np.flatnonzero(wrote).tolist():
+                name = tri_names[i]
+                if name not in index:
+                    index[name] = len(names)
+                    names.append(name)
+            won = sec >= 0
+            tri_name = np.full(n_tris, -1, np.int32)
+            for i in np.unique(sec[won]).tolist():
+                tri_name[i] = index[tri_names[i]]
+            sec[won] = tri_name[sec[won]]
+        else:
+            _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth, cls, feat, sec, names, index)
     shape = (height, width)
     return DepthMap(
         end, s0, y1, depth.reshape(shape), cls.reshape(shape), sec.reshape(shape), names, feat.reshape(shape)
     )
+
+
+def _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth, cls, feat, sec, names, index):
+    q = (v[:, :, 0] - s0) / PX
+    r = (y1 - v[:, :, 1]) / PX
+    area = (q[:, 1] - q[:, 0]) * (r[:, 2] - r[:, 0]) - (r[:, 1] - r[:, 0]) * (q[:, 2] - q[:, 0])
+    cx0 = np.maximum(np.trunc(q.min(1)), 0)
+    cx1 = np.minimum(np.trunc(q.max(1)) + 1, width)
+    cy0 = np.maximum(np.trunc(r.min(1)), 0)
+    cy1 = np.minimum(np.trunc(r.max(1)) + 1, height)
+    live = np.flatnonzero(~(np.abs(area) < 1e-9) & (cx0 < cx1) & (cy0 < cy1))
+    bw = (cx1 - cx0)[live].astype(np.int64)
+    count = bw * (cy1 - cy0)[live].astype(np.int64)
+    q0 = np.ascontiguousarray(q[:, 0])
+    q1 = np.ascontiguousarray(q[:, 1])
+    q2 = np.ascontiguousarray(q[:, 2])
+    r0 = np.ascontiguousarray(r[:, 0])
+    r1 = np.ascontiguousarray(r[:, 1])
+    r2 = np.ascontiguousarray(r[:, 2])
+    v0z = np.ascontiguousarray(v[:, 0, 2])
+    v1z = np.ascontiguousarray(v[:, 1, 2])
+    v2z = np.ascontiguousarray(v[:, 2, 2])
+    cx0_i = cx0.astype(np.int32)
+    cy0_i = cy0.astype(np.int32)
+    bw_i = bw.astype(np.int32)
+    writes = []
+    ends = np.cumsum(count)
+    start = 0
+    while start < len(live):
+        stop = int(np.searchsorted(ends, (ends[start - 1] if start else 0) + DEPTH_CHUNK, "right"))
+        stop = max(stop, start + 1)
+        cnt_s = count[start:stop]
+        t = np.repeat(live[start:stop], cnt_s)
+        cnt32 = cnt_s.astype(np.int32)
+        k = np.arange(len(t), dtype=np.int32) - np.repeat(np.cumsum(cnt32) - cnt32, cnt32)
+        dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_s))
+        px = cx0_i[t] + dx_k
+        py = cy0_i[t] + dy_k
+        xs, ys = px + 0.5, py + 0.5
+        at = area[t]
+        w0 = ((q1[t] - xs) * (r2[t] - ys) - (r1[t] - ys) * (q2[t] - xs)) / at
+        w1 = ((q2[t] - xs) * (r0[t] - ys) - (r2[t] - ys) * (q0[t] - xs)) / at
+        w2 = 1.0 - w0 - w1
+        in_tri = np.flatnonzero((w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6))
+        start = stop
+        if not len(in_tri):
+            continue
+        ti = t[in_tri]
+        d = w0[in_tri] * v0z[ti] + w1[in_tri] * v1z[ti] + w2[in_tri] * v2z[ti]
+        cell = (py[in_tri].astype(np.int64) * width) + px[in_tri].astype(np.int64)
+        ok = d < depth[cell]
+        if not ok.any():
+            continue
+        t, d, cell = ti[ok], d[ok], cell[ok]
+        # Which triangles wrote a cell when their turn came: nearer than the
+        # cell's depth before this chunk and than every earlier fragment of it.
+        order = np.lexsort((t, cell))
+        ts, ds, cs = t[order], d[order], cell[order]
+        rank = np.unique(ds, return_inverse=True)[1].astype(np.int64)
+        group = np.cumsum(np.r_[True, cs[1:] != cs[:-1]])
+        key = (group[-1] + 1 - group) * (int(rank.max()) + 1) + rank
+        before = np.r_[np.iinfo(np.int64).max, np.minimum.accumulate(key)[:-1]]
+        writes.append(np.unique(ts[key < before]))
+        # Each cell's final fragment of this chunk: the nearest, the earliest of equals.
+        order = np.lexsort((t, d, cell))
+        cs = cell[order]
+        first = order[np.r_[True, cs[1:] != cs[:-1]]]
+        depth[cell[first]] = d[first]
+        cls[cell[first]] = tri_cls[t[first]]
+        feat[cell[first]] = tri_feat[t[first]]
+        sec[cell[first]] = -2 - t[first]  # the triangle for now, its name's index below
+    for i in np.unique(np.concatenate(writes)).tolist() if writes else ():
+        name = tri_names[i]
+        if name not in index:
+            index[name] = len(names)
+            names.append(name)
+    won = sec <= -2
+    tri_name = np.full(len(tri_names), -1, np.int32)
+    for i in np.unique(-2 - sec[won]).tolist():
+        tri_name[i] = index[tri_names[i]]
+    sec[won] = tri_name[-2 - sec[won]]
 
 
 def fit_plane(dm: DepthMap, rows: slice, cols: slice, mask=None):
@@ -804,6 +903,12 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     d = dm.depth[rows, cols][ok]
     y = dm.y_of(ii + rows.start) - cy
     s = np.abs(dm.s_of(jj + cols.start) - cs)
+    from dsfforza import _accel
+
+    fast = _accel.plates_rest(d, y, s, _REST_T_VALS, _REST_ABS_T, _REST_B_VALS, OPENING)
+    if fast is not None:
+        best_ti, best_bi, lo_best, gaps_best = fast
+        return float(_REST_T_VALS[best_ti]), float(_REST_B_VALS[best_bi]), lo_best, gaps_best
     # Separable evaluation: 51 tilts x N fits in L2 cache while stepping over 21 bends.
     base = d[None, :] - _REST_T_VALS[:, None] * y[None, :]
     bs = _REST_B_VALS[:, None] * s[None, :]
@@ -1100,10 +1205,11 @@ def lod_depths(plate: Plate, sections, lods, place, cache: dict | None = None) -
     cache = {} if cache is None else cache
     for lod in lods:
         if lod not in cache:
-            all_tris = body_triangles(sections, lod, place)
-            cache[lod] = (all_tris, np.array([t[0] for t in all_tris], float).reshape(-1, 3, 3))
+            pack = _body_triangles_arrays(sections, lod, place)
+            cache[lod] = (pack, pack[0])
         all_tris, corners = cache[lod]
-        tris = [all_tris[i] for i in window_triangles(corners, plate.end, *window)]
+        w_idx = window_triangles(corners, plate.end, *window)
+        tris = _body_tris_slice(all_tris, w_idx) if isinstance(all_tris, tuple) else [all_tris[i] for i in w_idx]
         dm = depth_map(tris, plate.end, *window)
         ok = np.isfinite(dm.depth)
         d = plate.depth
@@ -1129,19 +1235,21 @@ class PlatePlan:
 def plan(car_body, place, ground: float, host: HostPlates, lods, log=print) -> PlatePlan:
     """Plates for the converted car: one per end the host has a plate at."""
     first = 1 if 1 in lods else min(lods)
-    tris = body_triangles(car_body, first, place)
-    if not tris:
+    pack = _body_triangles_arrays(car_body, first, place)
+    corners = pack[0]
+    if not len(corners):
         return PlatePlan([], [], {"plates": {}})
-    by_lod = {first: (tris, np.array([t[0] for t in tris], float).reshape(-1, 3, 3))}  # for lod_depths
-    pts = [p for t, *_ in tris for p in t]
-    ys = [p[1] for p in pts]
-    zs = [p[2] for p in pts]
-    xs = [abs(p[0]) for p in pts]
-    z_mid = (max(zs) + min(zs)) / 2
-    half_width = min(0.9, max(xs) + 0.02)
+    by_lod = {first: (pack, corners)}  # for lod_depths
+    y_min = float(corners[:, :, 1].min())
+    y_max = float(corners[:, :, 1].max())
+    z_min = float(corners[:, :, 2].min())
+    z_max = float(corners[:, :, 2].max())
+    z_mid = (z_max + z_min) / 2
+    half_width = min(0.9, float(np.abs(corners[:, :, 0]).max()) + 0.02)
+    z_cent = ((corners[:, 0, 2] + corners[:, 1, 2]) + corners[:, 2, 2]) / 3
     by_end = {
-        "front": [t for t in tris if sum(p[2] for p in t[0]) / 3 > z_mid],
-        "rear": [t for t in tris if sum(p[2] for p in t[0]) / 3 <= z_mid],
+        "front": _body_tris_slice(pack, z_cent > z_mid),
+        "rear": _body_tris_slice(pack, z_cent <= z_mid),
     }
     plates, report = [], {}
     hy0, hy1 = host.body_y
@@ -1153,7 +1261,7 @@ def plan(car_body, place, ground: float, host: HostPlates, lods, log=print) -> P
         # TODO(fit, #527): the host plate's height share of its body box, a vanilla prior for
         # where the Forza car carries its plate.
         t = (hp.centre[1] - hy0) / max(1e-6, hy1 - hy0)
-        prior_y = min(ys) + t * (max(ys) - min(ys))
+        prior_y = y_min + t * (y_max - y_min)
         mesh = _forza_mesh(car_body, end, place, z_mid)
         lamps = plate_lamps(car_body, end, place, z_mid, first)
         host_y = prior_y

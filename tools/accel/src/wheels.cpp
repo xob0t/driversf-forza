@@ -201,3 +201,87 @@ DSFF_API int32_t dsff_wheel_sky(
     ticks.destroy();
     return 0;
 }
+
+// Exact replacement for wheels._scatter_depth_needed and _scatter_depth_full.
+// tc: (mt, 3, 3) float64; w: (ns, 3) float64
+// needed_flat: nullable (n_grid*n_grid,) uint8; depth_flat: (n_grid*n_grid,) float64
+// Returns in-box sample count (used when needed_flat == nullptr).
+DSFF_API int64_t dsff_wheel_side_depth_scatter(
+    const double* tc,
+    int64_t mt,
+    const double* w,
+    int64_t ns,
+    int32_t all_in,
+    const uint8_t* needed_flat,
+    double* depth_flat,
+    int32_t n_grid,
+    double oz,
+    double oy,
+    double inv_cell,
+    double cz,
+    double cy,
+    double r2,
+    double face,
+    double outboard,
+    double lo0,
+    double lo1,
+    double lo2,
+    double hi0,
+    double hi1,
+    double hi2
+) {
+    int64_t cnt = 0;
+    for (int64_t t = 0; t < mt; ++t) {
+        const double* tr = tc + t * 9;
+        const double t0x = tr[0], t0y = tr[1], t0z = tr[2];
+        const double t1x = tr[3], t1y = tr[4], t1z = tr[5];
+        const double t2x = tr[6], t2y = tr[7], t2z = tr[8];
+        for (int64_t s = 0; s < ns; ++s) {
+            const double w0 = w[s * 3 + 0];
+            const double w1 = w[s * 3 + 1];
+            const double w2 = w[s * 3 + 2];
+            const double pz = (w0 * t0z + w1 * t1z) + w2 * t2z;
+            const double py = (w0 * t0y + w1 * t1y) + w2 * t2y;
+            if (needed_flat) {
+                const int32_t fi = static_cast<int32_t>(std::floor((pz - oz) * inv_cell));
+                if (fi < 0 || fi >= n_grid) continue;
+                const int32_t ui = static_cast<int32_t>(std::floor((py - oy) * inv_cell));
+                if (ui < 0 || ui >= n_grid) continue;
+                const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
+                if (!needed_flat[flat]) continue;
+                const double px = (w0 * t0x + w1 * t1x) + w2 * t2x;
+                if (!all_in) {
+                    if (px < lo0 || px > hi0 || py < lo1 || py > hi1 || pz < lo2 || pz > hi2) continue;
+                }
+                const double x = px * outboard;
+                if (x > depth_flat[flat]) {
+                    const double dz = pz - cz;
+                    const double dy = py - cy;
+                    if (!((dz * dz + dy * dy < r2) && (x < face))) {
+                        depth_flat[flat] = x;
+                    }
+                }
+            } else {
+                const double px = (w0 * t0x + w1 * t1x) + w2 * t2x;
+                if (!all_in) {
+                    if (px < lo0 || px > hi0 || py < lo1 || py > hi1 || pz < lo2 || pz > hi2) continue;
+                }
+                ++cnt;
+                const int32_t fi = static_cast<int32_t>(std::floor((pz - oz) * inv_cell));
+                if (fi < 0 || fi >= n_grid) continue;
+                const int32_t ui = static_cast<int32_t>(std::floor((py - oy) * inv_cell));
+                if (ui < 0 || ui >= n_grid) continue;
+                const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
+                const double x = px * outboard;
+                if (x > depth_flat[flat]) {
+                    const double dz = pz - cz;
+                    const double dy = py - cy;
+                    if (!((dz * dz + dy * dy < r2) && (x < face))) {
+                        depth_flat[flat] = x;
+                    }
+                }
+            }
+        }
+    }
+    return cnt;
+}

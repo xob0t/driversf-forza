@@ -9,10 +9,11 @@ from contextlib import contextmanager
 import numpy as np
 
 from dsfforza import _accel
-from dsfforza.convert import _geom, lenses
+from dsfforza.convert import _geom, cutout, dash_scene, digital_dash, glass, lenses, lights, plates, trim_art
 from dsfforza.convert.cockpit import visibility
 from dsfforza.convert.forza2dsf import wheels
-from dsfforza.formats import dds
+from dsfforza.formats import dds, wwise_bank
+from dsfforza.game import car_render
 
 
 @contextmanager
@@ -60,7 +61,46 @@ class AccelParityTest(unittest.TestCase):
         self.assertTrue(np.array_equal(cov_acc, cov_py))
         self.assertTrue(np.array_equal(box_acc, box_py))
 
-    def test_geom_triangles_cells_and_texels_many_parity(self):
+    def test_visible_triangles_eye_parity(self):
+        rng = np.random.default_rng(106)
+        n = 300
+        centers = rng.uniform(-1.5, 1.5, (n, 3))
+        offsets = rng.uniform(-0.25, 0.25, (n, 3, 3))
+        tris = centers[:, None, :] + offsets
+        # Include a near-plane-crossing triangle, a tiny sub-pixel triangle, and glass triangles.
+        tris[0] = [[0.0, 0.0, 0.01], [0.2, 0.0, 0.4], [0.0, 0.2, 0.4]]
+        tris[1] = [[0.01, 0.01, 1.0], [0.0102, 0.01, 1.0], [0.01, 0.0102, 1.0]]
+        glass_m = rng.random(n) < 0.2
+        rel = (tris[:, :, 0], tris[:, :, 1], tris[:, :, 2])
+        res = 64
+        half = res / 2.0
+        acc = np.zeros(n, dtype=bool)
+        self.assertTrue(
+            _accel.visible_triangles_eye(rel[0], rel[1], rel[2], glass_m, res, visibility.NEAR_PLANE, 0.03, acc)
+        )
+        # Reference: 6 cube-map faces via Python _screen_parts + _raster
+        py = np.zeros(n, dtype=bool)
+        with _no_accel():
+            for axis in range(3):
+                for sign in (-1, 1):
+                    parts, owner = visibility._screen_parts(rel, axis, sign, half, skip=glass_m, frustum_cull=True)
+                    depth = np.zeros(res * res, dtype=np.float64)
+                    ids = np.full(res * res, -1, dtype=np.int64)
+                    if len(parts):
+                        cov, box = visibility._raster(parts, owner, res, depth, ids)
+                        hit = ids[ids >= 0]
+                        if len(hit):
+                            py[hit] = True
+                        tiny = ~cov & box
+                        if tiny.any():
+                            tp = parts[tiny]
+                            cx = np.clip(np.floor(tp[:, :, 0].mean(axis=1)).astype(np.int64), 0, res - 1)
+                            cy = np.clip(np.floor(tp[:, :, 1].mean(axis=1)).astype(np.int64), 0, res - 1)
+                            cz = tp[:, :, 2].mean(axis=1)
+                            py[owner[tiny][cz >= depth[cy * res + cx] * (1.0 - 0.03)]] = True
+        self.assertTrue(np.array_equal(acc, py))
+
+    def test_geom_triangles_cells_texels_and_single_link_parity(self):
         rng = np.random.default_rng(102)
         pts = rng.uniform(-5.0, 70.0, (120, 3, 2))
         pts[0] = [[10.1, 10.1], [10.15, 10.1], [10.1, 10.15]]  # sub-pixel -> corner fallback
@@ -74,6 +114,13 @@ class AccelParityTest(unittest.TestCase):
         self.assertTrue(np.array_equal(c_acc, c_py))
         self.assertTrue(np.array_equal(off_acc, off_py))
 
+        img = rng.integers(0, 256, (64, 64, 4), dtype=np.uint8)
+        ev_a, ov_a = trim_art.triangles_texels(img, pts)
+        with _no_accel():
+            ev_p, ov_p = trim_art.triangles_texels(img, pts)
+        self.assertTrue(np.array_equal(ev_a, ev_p))
+        self.assertTrue(np.array_equal(ov_a, ov_p))
+
         uv_fin = rng.uniform(-10.0, 80.0, (80, 3, 2))
         uv_fin[0] = [[5.2, 5.2], [5.21, 5.2], [5.2, 5.21]]
         ix_a, iy_a, b_a, o_a = _geom.texels_many(uv_fin)
@@ -84,7 +131,16 @@ class AccelParityTest(unittest.TestCase):
         self.assertTrue(np.array_equal(b_a, b_p))
         self.assertTrue(np.array_equal(o_a, o_p))
 
-    def test_lenses_intersect_parity(self):
+        # single_link 3D clustering parity (including near-boundary gaps)
+        lpts = rng.uniform(-1.0, 1.0, (150, 3))
+        lpts[1] = lpts[0] + np.array([0.05, 0.0, 0.0])
+        lpts[2] = lpts[0] + np.array([0.05 + 1e-12, 0.0, 0.0])
+        g_acc = lights._single_link(lpts.tolist(), 0.08)
+        with _no_accel():
+            g_py = lights._single_link(lpts.tolist(), 0.08)
+        self.assertEqual([sorted(g) for g in g_acc], [sorted(g) for g in g_py])
+
+    def test_lenses_intersect_and_closing_parity(self):
         rng = np.random.default_rng(103)
         origins = rng.uniform(-0.5, 0.5, (90, 3))
         dirs = rng.normal(size=(90, 3))
@@ -100,6 +156,14 @@ class AccelParityTest(unittest.TestCase):
         for a, b in zip(acc, py, strict=True):
             self.assertTrue(np.array_equal(a, b))
 
+        pos = rng.uniform(-0.4, 0.4, (220, 3))
+        pos[7] = [np.nan, 0.0, 0.0]
+        vals = rng.uniform(0.0, 1.0, 220)
+        c_acc = lenses._closing(pos, vals, 0.12)
+        with _no_accel():
+            c_py = lenses._closing(pos, vals, 0.12)
+        self.assertTrue(np.array_equal(c_acc, c_py))
+
     def test_dds_encode_parity(self):
         rng = np.random.default_rng(104)
         rgba = rng.integers(0, 256, (64, 64, 4), dtype=np.uint8).tobytes()
@@ -111,7 +175,7 @@ class AccelParityTest(unittest.TestCase):
         self.assertEqual(d1_acc, d1_py)
         self.assertEqual(d5_acc, d5_py)
 
-    def test_wheel_sky_parity(self):
+    def test_wheel_sky_and_side_depth_parity(self):
         rng = np.random.default_rng(105)
         pts = rng.uniform(-0.25, 0.25, (60, 3))
         nrm = rng.normal(size=(60, 3))
@@ -130,6 +194,346 @@ class AccelParityTest(unittest.TestCase):
         with _no_accel():
             py_z = wheels.wheel_sky(z_pts, z_nrm, z_tri)
         self.assertEqual(acc_z, py_z)
+
+        # Side depth scatter (both needed_flat and full, all_in True and False)
+        tc = rng.uniform(-0.35, 0.35, (140, 3, 3))
+        b = rng.random((16, 3))
+        w_vals = b / b.sum(axis=1, keepdims=True)
+        n_grid = 48
+        params = (n_grid, -0.3, -0.3, n_grid / 0.6, 0.0, 0.0, 0.25 * 0.25, -0.1, 1.0, (-0.3, -0.3, -0.3, 0.3, 0.3, 0.3))
+        needed = rng.random(n_grid * n_grid) < 0.4
+        for all_in in (False, True):
+            da = np.full(n_grid * n_grid, -np.inf, dtype=np.float64)
+            dp = np.full(n_grid * n_grid, -np.inf, dtype=np.float64)
+            wheels._scatter_depth_needed(tc, w_vals, all_in=all_in, depth_flat=da, needed_flat=needed, params=params)
+            with _no_accel():
+                wheels._scatter_depth_needed(
+                    tc, w_vals, all_in=all_in, depth_flat=dp, needed_flat=needed, params=params
+                )
+            self.assertTrue(np.array_equal(da, dp))
+
+            da2 = np.full(n_grid * n_grid, -np.inf, dtype=np.float64)
+            dp2 = np.full(n_grid * n_grid, -np.inf, dtype=np.float64)
+            na = wheels._scatter_depth_full(tc, w_vals, all_in=all_in, depth_flat=da2, params=params)
+            with _no_accel():
+                np_ = wheels._scatter_depth_full(tc, w_vals, all_in=all_in, depth_flat=dp2, params=params)
+            self.assertEqual(na, np_)
+            self.assertTrue(np.array_equal(da2, dp2))
+
+    def test_dash_scene_kernels_parity(self):
+        rng = np.random.default_rng(107)
+
+        # 1. Curves raster
+        pts_c = rng.uniform(-4.0, 68.0, (40, 3, 2))
+        uv_c = np.tile(np.array([[[-1.0, 1.0], [0.0, -1.0], [1.0, 1.0]]]), (40, 1, 1))
+        cov_a = np.zeros((64, 64), dtype=np.float32)
+        cov_p = np.zeros((64, 64), dtype=np.float32)
+        dash_scene._rasterize_curves_batch(cov_a, pts_c, uv_c)
+        with _no_accel():
+            dash_scene._rasterize_curves_batch(cov_p, pts_c, uv_c)
+        self.assertTrue(np.array_equal(cov_a, cov_p))
+
+        # 2. Mesh dedup & shade_mesh (raw tex + xform tex)
+        n_v = 80
+        px = rng.uniform(-5.0, 70.0, n_v)
+        py = rng.uniform(-5.0, 70.0, n_v)
+        uv = rng.uniform(0.0, 1.0, (n_v, 2))
+        tri_arr = rng.integers(0, n_v, (60, 3), dtype=np.intp)
+        bounds = (0, 0, 64, 64)
+        da = dash_scene._dedup_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=True)
+        with _no_accel():
+            dp = dash_scene._dedup_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=True)
+        self.assertEqual(len(da), len(dp))
+        for a, b in zip(da[:4], dp[:4], strict=True):
+            self.assertTrue(np.array_equal(a, b))
+
+        tex = rng.random((32, 32, 4), dtype=np.float32)
+        tex[tex[:, :, 3] < 0.35, 3] = 0.0
+        col3 = np.array([0.85, 0.4, 0.25], dtype=np.float32)
+        for tspec in (tex, ("xform", tex, (0.12, -0.08, 1.5, 0.8))):
+            sa = dash_scene._shade_mesh_fragments(*da, tspec, col3, np.float32(0.75))
+            with _no_accel():
+                sp = dash_scene._shade_mesh_fragments(*dp, tspec, col3, np.float32(0.75))
+            self.assertEqual(sa[0], sp[0])
+            for a, b in zip(sa[1:], sp[1:], strict=True):
+                self.assertTrue(np.array_equal(a, b))
+
+        # 3. sample_bilinear (f32 + f64) & _tex_sample_sep
+        u64 = rng.uniform(-0.1, 1.1, 200)
+        v64 = rng.uniform(-0.1, 1.1, 200)
+        sb64_a = dash_scene.sample_bilinear(tex, u64, v64)
+        sb32_a = dash_scene.sample_bilinear(tex, u64.astype(np.float32), v64.astype(np.float32))
+        u1d = np.linspace(-0.05, 1.05, 45, dtype=np.float32)
+        v1d = np.linspace(-0.05, 1.05, 35, dtype=np.float32)
+        sep_a = dash_scene._tex_sample_sep(tex, u1d, v1d)
+        with _no_accel():
+            sb64_p = dash_scene.sample_bilinear(tex, u64, v64)
+            sb32_p = dash_scene.sample_bilinear(tex, u64.astype(np.float32), v64.astype(np.float32))
+            sep_p = dash_scene._tex_sample_sep(tex, u1d, v1d)
+        self.assertTrue(np.array_equal(sb64_a, sb64_p))
+        self.assertTrue(np.array_equal(sb32_a, sb32_p))
+        self.assertTrue(np.array_equal(sep_a, sep_p))
+
+    def test_digital_dash_and_canvas_kernels_parity(self):
+        rng = np.random.default_rng(117)
+        tex = rng.random((32, 32, 4), dtype=np.float32)
+        tex[tex[:, :, 3] < 0.35, 3] = 0.0
+        px = rng.uniform(-5.0, 70.0, 40)
+        py = rng.uniform(-5.0, 70.0, 40)
+        uv = rng.uniform(0.0, 1.0, (40, 2))
+        tri_arr = rng.integers(0, 40, (30, 3), dtype=np.intp)
+        dedup = dash_scene._dedup_mesh_fragments(tri_arr, px, py, uv, (0, 0, 64, 64), need_uv=True)
+        sa = dash_scene._shade_mesh_fragments(*dedup, tex, np.array([0.85, 0.4, 0.25], np.float32), np.float32(0.75))
+
+        # Canvas blend, _blend_sparse, _draw_quad_box (quad_blend_sep), _write_image (ss=1 & ss=2)
+        mat = np.eye(4, dtype=np.float64)
+        mat[0, 0] = 2.0
+        mat[1, 1] = 2.0
+        for ss in (1, 2):
+            c_acc = dash_scene.Canvas(128, ss, track_alpha=True)
+            c_py = dash_scene.Canvas(128, ss, track_alpha=True)
+            # Pre-populate non-empty background via straight blend
+            bg_rgb = rng.random((20, 30, 3), dtype=np.float32)
+            bg_a = rng.uniform(0.1, 0.9, (20, 30)).astype(np.float32)
+            c_acc.blend(10, 12, bg_rgb, bg_a, premul=False)
+            c_acc._draw_quad_box(0, c_acc.W, 0, c_acc.H, mat[:2, :2], mat[3, :2], (0.9, 0.7, 0.5, 0.8), 0.9, tex)
+            c_acc._blend_sparse(sa[1], sa[2], sa[3], sa[4])
+            img_a = c_acc.image(alpha=False)
+            with _no_accel():
+                c_py.blend(10, 12, bg_rgb, bg_a, premul=False)
+                c_py._draw_quad_box(0, c_py.W, 0, c_py.H, mat[:2, :2], mat[3, :2], (0.9, 0.7, 0.5, 0.8), 0.9, tex)
+                c_py._blend_sparse(sa[1], sa[2], sa[3], sa[4])
+                img_p = c_py.image(alpha=False)
+            self.assertEqual(c_acc.rows, c_py.rows)
+            self.assertTrue(np.array_equal(c_acc.rgb, c_py.rgb))
+            self.assertTrue(np.array_equal(c_acc.alpha, c_py.alpha))
+            self.assertTrue(np.array_equal(np.asarray(img_a), np.asarray(img_p)))
+
+        # 5. digital_dash._blur & _accumulate_rpm_events (with overflow + flicker + unchanged frames)
+        arr = rng.random((48, 64, 3), dtype=np.float32)
+        wt = (rng.random((48, 64)) > 0.25).astype(np.float32)
+        bl_a = digital_dash._blur(arr, wt, 2.3)
+        with _no_accel():
+            bl_p = digital_dash._blur(arr, wt, 2.3)
+        self.assertTrue(np.array_equal(bl_a, bl_p))
+
+        base_u8 = rng.integers(0, 60, (32, 40, 3), dtype=np.uint8)
+        box = (4, 36, 4, 28)
+        f1 = base_u8[4:28, 4:36].copy()
+        f1[:10, :10] = [140, 20, 20]  # change 1
+        f2 = f1.copy()
+        f2[:10, :10] = [150, 25, 25]  # settle
+        f2[:5, :5] = [20, 220, 20]  # change 2
+        f3 = f2.copy()
+        f3[:3, :3] = [20, 20, 240]  # overflow (cnt == CHANGES)
+        f3[6:9, 6:9] = base_u8[10:13, 10:13]  # flicker back to rest
+        # Repeat f3 by exact object identity to test overflow settlement on unchanged frame
+        frames = [(box, f1), (box, f2), (box, f3), (box, f3)]
+        es_a, ec_a, fl_a = digital_dash._accumulate_rpm_events(iter(frames), base_u8)
+        with _no_accel():
+            es_p, ec_p, fl_p = digital_dash._accumulate_rpm_events(iter(frames), base_u8)
+        self.assertTrue(np.array_equal(es_a, es_p))
+        self.assertTrue(np.array_equal(ec_a, ec_p))
+        self.assertTrue(np.array_equal(fl_a, fl_p))
+
+    def test_trim_art_and_plates_parity(self):
+        rng = np.random.default_rng(108)
+        # trim_fill_views & trim_classify_batch
+        tris = rng.uniform(-1.0, 1.0, (120, 3, 3))
+        axes = np.eye(3, dtype=np.float64)
+        inv_px = 1.0 / trim_art.VIEW_PIXEL
+        v_axes = [((2, 1.0), (0, 1.0), (1, 1.0))]
+        entry_a = {"occ": tris, "views": {}}
+        entry_p = {"occ": tris, "views": {}}
+        trim_art._fill_occ_views(entry_a, [0], v_axes, axes, inv_px)
+        with _no_accel():
+            trim_art._fill_occ_views(entry_p, [0], v_axes, axes, inv_px)
+        self.assertTrue(np.array_equal(entry_a["views"][0][0], entry_p["views"][0][0]))
+
+        every = rng.integers(0, 256, (800, 4), dtype=np.int16)
+        offsets = np.sort(rng.integers(0, 801, 25, dtype=np.int64))
+        offsets[0] = 0
+        offsets[-1] = 800
+        ca = trim_art._classify_sub_texels("plastic2", "trim", every, offsets, 24, 1.0)
+        with _no_accel():
+            cp = trim_art._classify_sub_texels("plastic2", "trim", every, offsets, 24, 1.0)
+        self.assertEqual(ca, cp)
+
+        # plates depth_map & rest
+        tri_list = []
+        for idx in range(40):
+            base = rng.uniform(-0.4, 0.4, 3)
+            tri_list.append(
+                (
+                    (
+                        tuple(base),
+                        tuple(base + rng.uniform(-0.1, 0.1, 3)),
+                        tuple(base + rng.uniform(-0.1, 0.1, 3)),
+                    ),
+                    int(idx % 3),
+                    int(idx % 5),
+                    int(idx % 2),
+                )
+            )
+        dm_a = plates.depth_map(tri_list, "front", (-0.5, 0.5), (-0.5, 0.5))
+        with _no_accel():
+            dm_p = plates.depth_map(tri_list, "front", (-0.5, 0.5), (-0.5, 0.5))
+        self.assertTrue(np.array_equal(dm_a.depth, dm_p.depth))
+        self.assertTrue(np.array_equal(dm_a.cls, dm_p.cls))
+        self.assertTrue(np.array_equal(dm_a.feat, dm_p.feat))
+        self.assertTrue(np.array_equal(dm_a.sec, dm_p.sec))
+
+        ok = np.isfinite(dm_a.depth)
+        r_a = plates.rest(dm_a, slice(5, 45), slice(5, 45), (0.0, 0.0), ok[5:45, 5:45])
+        with _no_accel():
+            r_p = plates.rest(dm_p, slice(5, 45), slice(5, 45), (0.0, 0.0), ok[5:45, 5:45])
+        self.assertEqual(type(r_a), type(r_p))
+        if r_a is not None:
+            for a, b in zip(r_a, r_p, strict=True):
+                if isinstance(a, np.ndarray):
+                    self.assertTrue(np.array_equal(a, b))
+                else:
+                    self.assertEqual(a, b)
+
+    def test_sound_ima_and_sweep_parity(self):
+        rng = np.random.default_rng(109)
+        pcm = rng.integers(-32000, 32000, (10, 64), dtype=np.int64)
+        start = rng.integers(0, 89, 10, dtype=np.int64)
+        nibs_a, end_a, err_a = wwise_bank._encode_blocks(pcm, start)
+        with _no_accel():
+            nibs_p, end_p, err_p = wwise_bank._encode_blocks(pcm, start)
+        self.assertTrue(np.array_equal(nibs_a, nibs_p))
+        self.assertTrue(np.array_equal(end_a, end_p))
+        self.assertTrue(np.array_equal(err_a, err_p))
+
+        # Encode valid Wwise IMA blocks and test decode parity
+        raw_bytes = b"".join(
+            int(pcm[i, 0]).to_bytes(2, "little", signed=True)
+            + bytes([int(start[i]), 0])
+            + bytes(int(nibs_a[i, k]) | (int(nibs_a[i, k + 1]) << 4) for k in range(0, 64, 2))
+            for i in range(len(pcm))
+        )
+        dec_a = wwise_bank.decode_ima_arrays(raw_bytes, channels=1)
+        with _no_accel():
+            dec_p = wwise_bank.decode_ima_arrays(raw_bytes, channels=1)
+        self.assertTrue(np.array_equal(dec_a[0], dec_p[0]))
+
+        # sound_sweep_loop parity against exact Python loop
+        n_samp = 2000
+        bank_rpm = np.linspace(1000.0, 7500.0, n_samp)
+        grid = np.linspace(1000.0, 7500.0, 16)
+        xf_grid = np.linspace(0.2, 1.0, 16)
+        vol_grid = np.linspace(0.5, 1.2, 16)
+        step_grid = np.linspace(0.6, 1.8, 16)
+        src = np.sin(np.linspace(0.0, 20.0, 512))
+        out_a = np.zeros(n_samp, dtype=np.float64)
+        self.assertTrue(_accel.sound_sweep_loop(bank_rpm, grid, xf_grid, vol_grid, step_grid, src, out_a))
+        out_p = np.zeros(n_samp, dtype=np.float64)
+        n_src = len(src)
+        xf_gain = np.interp(bank_rpm, grid, xf_grid)
+        nz = np.flatnonzero(xf_gain > 0)
+        cum = np.cumsum(np.interp(bank_rpm, grid, step_grid))
+        pos = np.fmod(cum[nz], n_src)
+        i0 = pos.astype(np.int64)
+        frac = pos - i0
+        i1 = i0 + 1
+        i1[i1 == n_src] = 0
+        vol_gain = np.interp(bank_rpm[nz], grid, vol_grid)
+        out_p[nz] += xf_gain[nz] * vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
+        self.assertTrue(np.array_equal(out_a, out_p))
+
+    def test_cutout_and_glass_parity(self):
+        rng = np.random.default_rng(110)
+        # cutout_tri: shape with opaque ring + inner transparent hole
+        alpha = np.zeros((64, 64), dtype=bool)
+        alpha[12:52, 12:52] = True
+        alpha[24:40, 24:40] = False  # hole
+        pts = [(4.0, 4.0), (60.0, 8.0), (10.0, 58.0)]
+        res_a = _accel.cutout_tri(alpha, pts, 0.5, cutout.CUT_MIN_HIDDEN, cutout.CUT_MIN_TEXELS, cutout.MASK_MARGIN)
+        self.assertIsNotNone(res_a)
+        ins_a, pas_a, fb_a, out_a = res_a
+        # Compare against pure-Python cutout pipeline on same triangle
+        mask, x0, y0, ins_p, pas_p = cutout._tri_mask(alpha, (64, 64), pts)
+        pieces, fb_p = cutout.mask_triangles(mask, x0, y0, 0.5)
+        (ax, ay), (bx, by), (qx, qy) = pts
+        flip_src = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax) < 0
+        py_out = []
+        for piece in pieces:
+            poly = cutout.clip_to_triangle(piece, pts)
+            for k in range(1, len(poly) - 1):
+                tri = (poly[0], poly[k], poly[k + 1])
+                (px_, py_), (rx_, ry_), (sx_, sy_) = tri
+                if abs((rx_ - px_) * (sy_ - py_) - (ry_ - py_) * (sx_ - px_)) < 1e-9:
+                    continue
+                flip = (rx_ - px_) * (sy_ - py_) - (ry_ - py_) * (sx_ - px_) < 0
+                py_out.append(tri if flip == flip_src else (tri[0], tri[2], tri[1]))
+        self.assertEqual((ins_a, pas_a, bool(fb_a)), (ins_p, pas_p, bool(fb_p)))
+        self.assertTrue(np.array_equal(out_a, np.asarray(py_out, dtype=np.float64)))
+
+        # glass _Pane (filled_and_rim, past_many, lift_many) and _fin_heights
+        items = []
+        for i in range(6):
+            for j in range(6):
+                x0g, y0g = -0.3 + i * 0.1, -0.3 + j * 0.1
+                x1g, y1g = x0g + 0.1, y0g + 0.1
+                p0 = (x0g, y0g, 0.01 * (i + j))
+                p1 = (x1g, y0g, 0.01 * (i + 1 + j))
+                p2 = (x1g, y1g, 0.01 * (i + 1 + j + 1))
+                p3 = (x0g, y1g, 0.01 * (i + j + 1))
+                nrm = ((0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+                items.append(((p0, p1, p2), nrm, None, None))
+                items.append(((p0, p2, p3), nrm, None, None))
+        pane_a = glass._Pane(items, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        with _no_accel():
+            pane_p = glass._Pane(items, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        self.assertEqual(pane_a.filled, pane_p.filled)
+        self.assertEqual(pane_a.rim, pane_p.rim)
+
+        qpts = [(float(s), float(t)) for s, t in rng.uniform(-0.4, 0.4, (40, 2))]
+        past_a = pane_a.past_many(qpts)
+        lift_a = pane_a.lift_many(qpts)
+        with _no_accel():
+            past_p = pane_p.past_many(qpts)
+            lift_p = pane_p.lift_many(qpts)
+        self.assertEqual(past_a, past_p)
+        self.assertEqual(lift_a, lift_p)
+
+        fin_tris = rng.uniform(-0.5, 0.5, (25, 3, 3)).tolist()
+        fh_a = glass._fin_heights(fin_tris, (0.0, 1.0, 0.0))
+        with _no_accel():
+            fh_p = glass._fin_heights(fin_tris, (0.0, 1.0, 0.0))
+        self.assertEqual(fh_a, fh_p)
+
+    def test_car_render_full_pipeline_parity(self):
+        rng = np.random.default_rng(111)
+        # Synthetic scene with exterior opaque, interior opaque, glass, and lens triangles.
+        n_tris = 80
+        centers = rng.uniform(-0.8, 0.8, (n_tris, 3)).astype(np.float32)
+        offsets = rng.uniform(-0.25, 0.25, (n_tris, 3, 3)).astype(np.float32)
+        pos = centers[:, None, :] + offsets
+        nrm = rng.normal(size=(n_tris, 3, 3)).astype(np.float32)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=2, keepdims=True), 1e-6)
+        uv = rng.uniform(0.0, 1.0, (n_tris, 3, 2)).astype(np.float32)
+        ao = rng.uniform(0.3, 1.0, (n_tris, 3)).astype(np.float32)
+        tex = rng.random((16, 16, 4), dtype=np.float32)
+        mats = [
+            car_render.Material("paint", tex, np.array([0.6, 0.1, 0.1], np.float32), packed=True),
+            car_render.Material("interior", None, np.array([0.1, 0.1, 0.12], np.float32)),
+            car_render.Material("glass", tex, np.array([0.2, 0.2, 0.2], np.float32)),
+            car_render.Material("lens", tex, np.array([0.8, 0.1, 0.1], np.float32), lens=car_render.Lens(floor=0.2)),
+        ]
+        mat = np.zeros(n_tris, dtype=np.int32)
+        mat[40:60] = 1
+        mat[60:72] = 2
+        mat[72:] = 3
+        inside = np.zeros(n_tris, dtype=bool)
+        inside[40:60] = True
+        scene = car_render.Scene(pos=pos, nrm=nrm, uv=uv, ao=ao, mat=mat, materials=mats, inside=inside)
+
+        img_a = car_render.render(scene, width=96, height=48)
+        with _no_accel():
+            img_p = car_render.render(scene, width=96, height=48)
+        self.assertTrue(np.array_equal(img_a, img_p))
 
     def test_boundary_validation_and_edge_cases(self):
         # NaN in visibility raster second/third vertex must not be discarded by std::min/max.
