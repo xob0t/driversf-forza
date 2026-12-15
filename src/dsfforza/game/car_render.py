@@ -1094,20 +1094,6 @@ def _commit_z_f32(depth: np.ndarray, tri: np.ndarray, fk: np.ndarray, fw: np.nda
     np.minimum.at(tri, wk, wt)
 
 
-def _commit_z_f64(
-    depth: np.ndarray, tri: np.ndarray, fk: np.ndarray, fw64: np.ndarray, fw32: np.ndarray, ft: np.ndarray
-) -> None:
-    """Stream float64-biased fragments into float32 depth + int64 tri with exact _nearest parity."""
-    old = depth[fk]
-    np.maximum.at(depth, fk, fw32)
-    improved = fw32 > old
-    if improved.any():
-        tri[fk[improved]] = _MAX_TRI
-    win = fw64 == depth[fk]
-    if win.any():
-        np.minimum.at(tri, fk[win], ft[win])
-
-
 def _raster_opaque(
     scene: Scene,
     view: _View,
@@ -1171,38 +1157,29 @@ def _raster_opaque(
     ):
         ft = tri_ids[local_t]
         fw = np.where(back[ft], fw * (1 - BACK_FACE_BIAS), fw)
-        if bias_ctx is None:
-            keep = fw >= depth[fk]
-            if not keep.any():
-                continue
-            fk, fw, ft = fk[keep], fw[keep], ft[keep]
-            if has_alpha_test:
-                fk, fw, ft = _alpha_cut(scene, view, sx, sy, sw, fk, fw, ft)
-                if not len(fk):
-                    continue
-            _commit_z_f32(depth, tri, fk, fw, ft)
-        else:
+        if bias_ctx is not None:
             glass_w, lens_w, behind_lamp = bias_ctx
             bias = np.where(glass_w[fk] > fw, INTERIOR_BIAS[0], INTERIOR_BIAS[1])
             bias = np.where((lens_w[fk] > fw) | ((glass_w[fk] > fw) & behind_lamp[fk]), INTERIOR_LENS_BIAS, bias)
-            fw64 = fw * (1 - bias)
-            fw32 = fw64.astype(np.float32)
-            keep = fw32 >= depth[fk]
-            if not keep.any():
+            # Preserve the double-precision product, then compare and tie-break
+            # at buffer precision so a fragment equals its own stored depth (#320).
+            fw = (fw * (1 - bias)).astype(depth.dtype)
+        keep = fw >= depth[fk]
+        if not keep.any():
+            continue
+        fk, fw, ft = fk[keep], fw[keep], ft[keep]
+        if has_alpha_test:
+            fk, fw, ft = _alpha_cut(scene, view, sx, sy, sw, fk, fw, ft)
+            if not len(fk):
                 continue
-            fk, fw64, fw32, ft = fk[keep], fw64[keep], fw32[keep], ft[keep]
-            if has_alpha_test:
-                fk, fw64, ft = _alpha_cut(scene, view, sx, sy, sw, fk, fw64, ft)
-                if not len(fk):
-                    continue
-                fw32 = fw64.astype(np.float32)
-            _commit_z_f64(depth, tri, fk, fw64, fw32, ft)
+        _commit_z_f32(depth, tri, fk, fw, ft)
 
 
 def _nearest(k, w, t, size: int):
-    """Per pixel the fragment with the largest 1 / z (the earliest triangle among
-    equals): (depth (size,), triangle (size,), -1 where none)."""
+    """Per pixel the fragment with the largest float32 1 / z (the earliest triangle
+    among equals): (depth (size,), triangle (size,), -1 where none)."""
     depth = np.full(size, -np.inf, np.float32)
+    w = np.asarray(w, dtype=depth.dtype)
     np.maximum.at(depth, k, w)
     win = w == depth[k]
     tri = np.full(size, np.iinfo(np.int64).max, np.int64)

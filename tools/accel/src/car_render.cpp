@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 // Exact bit-for-bit replacement for game/car_render.py:_fragments.
 DSFF_API int64_t dsff_car_render_fragments(
@@ -72,8 +71,7 @@ DSFF_API int64_t dsff_car_render_fragments(
 }
 
 // Exact bit-for-bit replacement for game/car_render.py:_raster_opaque (non-alpha-tested triangles).
-// When glass_w == nullptr: exterior pass (_commit_z_f32 semantics).
-// When glass_w != nullptr: interior pass (_commit_z_f64 semantics).
+// Both passes compare and break ties at depth-buffer precision (_commit_z_f32).
 DSFF_API void dsff_car_render_opaque(
     const double* sx,
     const double* sy,
@@ -96,7 +94,6 @@ DSFF_API void dsff_car_render_opaque(
     const double wd = static_cast<double>(width);
     const double hd = static_cast<double>(height);
     const float back_mul = static_cast<float>(1.0 - back_bias);
-    const int64_t max_tri = std::numeric_limits<int64_t>::max();
     const bool has_bias = (glass_w != nullptr);
 
     for (int64_t idx = 0; idx < n_tris; ++idx) {
@@ -136,31 +133,22 @@ DSFF_API void dsff_car_render_opaque(
 
                 const int64_t k = row_off + x;
                 const float wf0 = static_cast<float>((l0 * w0v + l1 * w1v) + l2 * w2v);
-                const float fw_f = is_back ? (wf0 * back_mul) : wf0;
-                if (!has_bias) {
-                    const float cur = depth[k];
-                    if (fw_f > cur) {
-                        depth[k] = fw_f;
-                        tri_out[k] = tid;
-                    } else if (fw_f == cur && tid < tri_out[k]) {
-                        tri_out[k] = tid;
-                    }
-                } else {
-                    const bool behind_g = glass_w[k] > fw_f;
-                    const bool behind_l = lens_w[k] > fw_f;
+                float fw = is_back ? (wf0 * back_mul) : wf0;
+                if (has_bias) {
+                    const bool behind_g = glass_w[k] > fw;
+                    const bool behind_l = lens_w[k] > fw;
                     double bias = behind_g ? int_bias0 : int_bias1;
                     if (behind_l || (behind_g && behind_lamp[k] != 0)) {
                         bias = lens_bias;
                     }
-                    const double fw64 = static_cast<double>(fw_f) * (1.0 - bias);
-                    const float fw32 = static_cast<float>(fw64);
-                    const float cur = depth[k];
-                    if (fw32 > cur) {
-                        depth[k] = fw32;
-                        tri_out[k] = (fw64 == static_cast<double>(fw32)) ? tid : max_tri;
-                    } else if (fw64 == static_cast<double>(cur) && tid < tri_out[k]) {
-                        tri_out[k] = tid;
-                    }
+                    fw = static_cast<float>(static_cast<double>(fw) * (1.0 - bias));
+                }
+                const float cur = depth[k];
+                if (fw > cur) {
+                    depth[k] = fw;
+                    tri_out[k] = tid;
+                } else if (fw == cur && tid < tri_out[k]) {
+                    tri_out[k] = tid;
                 }
             }
         }

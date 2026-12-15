@@ -1513,7 +1513,7 @@ def test_trim_art_extreme_minmax_and_need_filter_match_full():
 
 
 def test_car_render_streaming_z_matches_batch_nearest():
-    """car_render._raster_opaque (1x1 fast path, largest-first streaming, float32 + float64 bias)
+    """car_render._raster_opaque (1x1 fast path, largest-first streaming, interior bias)
     matches batch _fragments + _nearest bit-for-bit, including equal-depth ties."""
     import numpy as np
 
@@ -1568,6 +1568,8 @@ def test_car_render_streaming_z_matches_batch_nearest():
     bias = np.where((lens_w[k] > w) | ((glass_w[k] > w) & behind_lamp[k]), cr.INTERIOR_LENS_BIAS, bias)
     w = np.where(scene.inside[opaque_t[t]], w * (1 - bias), w)
     want_depth, want_tri = cr._nearest(k, w, opaque_t[t], size)
+    assert np.array_equal(got.tri >= 0, np.isfinite(got.depth))
+    assert np.any(scene.inside[got.tri[got.tri >= 0]])
     assert np.array_equal(got.depth, want_depth)
     assert np.array_equal(got.tri, want_tri)
 
@@ -1721,12 +1723,9 @@ def _naive_pixel_ref(cr, scene, sx, sy, sw, back, px_i: int, py_i: int):
         bias = cr.INTERIOR_BIAS[0] if glass_w > w32 else cr.INTERIOR_BIAS[1]
         if lens_w > w32 or (glass_w > w32 and behind_lamp):
             bias = cr.INTERIOR_LENS_BIAS
-        w64 = float(w32) * (1.0 - bias)
-        w32_b = np.float32(w64)
-        if w32_b > all_d:
-            all_d, all_t = w32_b, (2 if w64 == float(w32_b) else -1)
-        elif w32_b == all_d and w64 == float(w32_b):
-            all_t = 2 if all_t < 0 else min(all_t, 2)
+        biased = np.float32(float(w32) * (1.0 - bias))
+        if biased > all_d:  # on a tie the exterior (triangle 0 or 1) wins
+            all_d, all_t = biased, 2
     return all_d, all_t
 
 
@@ -1776,6 +1775,7 @@ def test_car_render_independent_naive_reference_alpha_lens_emissive():
             all_depth[py_i * width + px_i], all_tri[py_i * width + px_i] = _naive_pixel_ref(
                 cr, scene, sx, sy, sw, back, px_i, py_i
             )
+    assert np.any(got.tri == 2)
     assert np.array_equal(got.depth, all_depth)
     assert np.array_equal(got.tri, all_tri)
 
