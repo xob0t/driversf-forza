@@ -411,27 +411,32 @@ def _blur(a, weight, sigma: float):
     buf = np.empty((iy1 - iy0, ix1 - ix0, c + 1), np.float32)
     buf[..., :c] = a[iy0:iy1, ix0:ix1] * w_sub[..., None]
     buf[..., c] = w_sub
-    # In-place left-to-right accumulation in float32 matches sum(k[t] * slice) bit for bit.
+    # Tile row strips so the 1D separable accumulations stay inside L2 cache while preserving
+    # the exact left-to-right float32 sum order bit-for-bit.
     m = len(k)
     top_pad = r - (oy0 - iy0)
     bot_pad = r - (iy1 - oy1)
     p0 = np.pad(buf, ((top_pad, bot_pad), (0, 0), (0, 0)))
-    oh, iw = oy1 - oy0, ix1 - ix0
-    acc0 = np.zeros((oh, iw, c + 1), np.float32)
-    scratch0 = np.empty_like(acc0)
-    for t in range(m):
-        np.multiply(p0[t : t + oh], k[t], out=scratch0)
-        acc0 += scratch0
+    oh, iw, ow = oy1 - oy0, ix1 - ix0, ox1 - ox0
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
-    p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
-    ow = ox1 - ox0
-    acc1 = np.zeros((oh, ow, c + 1), np.float32)
-    scratch1 = np.empty_like(acc1)
-    for t in range(m):
-        np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
-        acc1 += scratch1
-    res = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+    res = np.empty((oh, ow, c), np.float32)
+    strip = max(1, (1 << 15) // max(1, iw * (c + 1)))
+    for sy0 in range(0, oh, strip):
+        sy1 = min(oh, sy0 + strip)
+        sh = sy1 - sy0
+        acc0 = np.zeros((sh, iw, c + 1), np.float32)
+        scratch0 = np.empty_like(acc0)
+        for t in range(m):
+            np.multiply(p0[sy0 + t : sy1 + t], k[t], out=scratch0)
+            acc0 += scratch0
+        p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
+        acc1 = np.zeros((sh, ow, c + 1), np.float32)
+        scratch1 = np.empty_like(acc1)
+        for t in range(m):
+            np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
+            acc1 += scratch1
+        res[sy0:sy1] = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
     if oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w:
         return res
     out = np.zeros((h, w, c), np.float32)

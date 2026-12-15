@@ -310,7 +310,32 @@ def _cull_tiles_4corner(p, tx, ty, side_w: int, side_h: int, x1, y1, px, py, qx,
     return keep
 
 
-def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution, covered, frags_k, frags_w, frags_n):
+def _commit_frags(fk, fw, fn, nearest, first, n_parts: int) -> None:
+    """Stream fragments (pixel k, depth w, part n) into nearest / first (earliest part on ties)."""
+    import numpy as np
+
+    better = fw >= nearest[fk]
+    if not better.any():
+        return
+    fk_b = fk[better]
+    fw_b = fw[better]
+    if first is None:
+        np.maximum.at(nearest, fk_b, fw_b)
+        return
+    fn_b = fn[better]
+    old_max = nearest[fk_b]
+    np.maximum.at(nearest, fk_b, fw_b)
+    new_max = nearest[fk_b]
+    win = fw_b == new_max
+    if win.any():
+        fk_w = fk_b[win]
+        raised = new_max[win] > old_max[win]
+        if raised.any():
+            first[fk_w[raised]] = n_parts
+        np.minimum.at(first, fk_w, fn_b[win])
+
+
+def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution, covered, nearest, first, n_parts):
     import numpy as np
 
     x = x0[p]
@@ -332,9 +357,7 @@ def _raster_1x1(p, x0, y0, px, py, pw, qx, qy, qw, rx, ry, rw, area, resolution,
     keep = w > 0
     if keep.any():
         fk = f[keep]
-        frags_k.append(y[fk] * resolution + x[fk])
-        frags_w.append(w[keep])
-        frags_n.append(n[keep])
+        _commit_frags(y[fk] * resolution + x[fk], w[keep], n[keep], nearest, first, n_parts)
 
 
 def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16):
@@ -354,7 +377,8 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     terms (qx - xc), (ry - yc) ... are computed per column and per row and
     broadcast, the same subtractions the loop does per pixel. Tile pixels outside
     the box are masked off. The largest w per pixel and the earliest part among
-    equals are then found with ufunc.at (np.maximum.at, np.minimum.at)."""
+    equals are streamed directly into `nearest`/`first` (largest tiles first so
+    small occluded triangles reject before ufunc.at)."""
     import numpy as np
 
     px, py, pw = parts[:, 0, 0], parts[:, 0, 1], parts[:, 0, 2]
@@ -368,7 +392,8 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
     bbox = (x0 < x1) & (y0 < y1)
     area = (qx - px) * (ry - py) - (qy - py) * (rx - px)
     drawn = np.flatnonzero(bbox & ~(np.abs(area) < 1e-12))
-    covered = np.zeros(len(parts), dtype=bool)
+    n_parts = len(parts)
+    covered = np.zeros(n_parts, dtype=bool)
     if not len(drawn):
         return covered, bbox
     # Tile sides per part: the smallest power of two >= the box side, at most RASTER_TILE.
@@ -379,9 +404,10 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
         tw[width > side // 2] = side
         th[height > side // 2] = side
     nx, ny = -(-width // tw), -(-height // th)
-    frags_k, frags_w, frags_n = [], [], []
-    for side_w in sides:
-        for side_h in sides:
+    nearest = depth.copy()
+    first = np.full(len(depth), n_parts, dtype=np.int64) if ids is not None else None
+    for side_w in reversed(sides):
+        for side_h in reversed(sides):
             sel = np.flatnonzero((tw == side_w) & (th == side_h))
             if not len(sel):
                 continue
@@ -403,9 +429,9 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                     area,
                     resolution,
                     covered,
-                    frags_k,
-                    frags_w,
-                    frags_n,
+                    nearest,
+                    first,
+                    n_parts,
                 )
                 continue
             # One work item per tile: (part, tile column, tile row).
@@ -464,21 +490,16 @@ def _raster(parts, owner, resolution: int, depth, ids=None, chunk: int = 1 << 16
                 keep = w > 0
                 if keep.any():
                     rc, t, n = rc[keep], t[keep], n[keep]
-                    frags_k.append(y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t])
-                    frags_w.append(w[keep])
-                    frags_n.append(n)
-    if not frags_k:
-        return covered, bbox
-    k, w, n = np.concatenate(frags_k), np.concatenate(frags_w), np.concatenate(frags_n)
-    # Per pixel the nearest fragment, the earliest part among equals; it takes the
-    # pixel if it is nearer than the depth there.
-    nearest = depth.copy()
-    np.maximum.at(nearest, k, w)
+                    _commit_frags(
+                        y[rc >> shift_w, t] * resolution + x[rc & (side_w - 1), t],
+                        w[keep],
+                        n,
+                        nearest,
+                        first,
+                        n_parts,
+                    )
     won = nearest > depth
-    if ids is not None:
-        tie = (w == nearest[k]) & won[k]
-        first = np.full(len(depth), len(parts), dtype=np.int64)
-        np.minimum.at(first, k[tie], n[tie])
+    if ids is not None and won.any():
         ids[won] = owner[first[won]]
     depth[won] = nearest[won]
     return covered, bbox
