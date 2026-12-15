@@ -123,30 +123,57 @@ same IDs, and uninstalls that leave the game as it was.
 
 In-game tests run in a headless VMware VM, so nothing appears on the desktop.
 Build the VM once with `tools/wsb/vm-build.ps1` (set `DSF_VM_ISO` to a
-Windows 10/11 ISO), then:
+Windows 10/11 ISO).
+
+### Test the car packages in a VM
+
+Use the packages from `uv run dsff install` or `uv run dsff install --build-only`
+and the same checkout's `out\asi\dsfcars.asi`. A full roster
+can exceed the 4 GiB limit for a single archive. In that case the build
+writes a merge plan and omits `out\build\dngvehicles.sp`.
+
+Stage the packages in a scratch game folder. The helper reads the game
+folder and recreates `out\roster` on each run. It keeps the installed plugin
+and its settings in `plugin\`, and the cars, generated GUI and Lua in
+`overlay\`. Look up the changed cars in the scratch install's ID list.
 
 ```powershell
-.\tools\wsb\run-series.ps1 -Vm -Archives out\build\dngvehicles.sp -ProbeIds '147,1,2'
+.\tools\wsb\roster-overlay.ps1 -Build out\build
+Select-String -Path out\roster\overlay\dsfcars\cars\cars.txt `
+    -Pattern 'POR_CarreraGT_03|DOD_ChargerSRT8_06|BUG_VeyronSS_11|NIS_370Z_10|NIS_Leaf_11'
 ```
 
-The build still writes the merged archive (`out\build\dngvehicles.sp`, all its
-cars in a copy of the vanilla archive) for these runs; players get the car
-packages. An archive named `dngvehicles.sp` goes with its build's
-`dngvehicles.lua` and `gui\` (as `dsfcars\ported.lua`, `hud.lua` and the GUI
-files, which `register.lua` reads for the tests), so each car has its
-vehicleStats entry, badge and nameplate; `-ArchiveOnly` leaves them out. To
-run the cars as players get them, install the build into a scratch game folder
-(real copies of `out\vanilla`'s files and an empty `Driver.exe`; never the
-installed game), then run the vanilla archive with that folder's plugin and the
-car manager's files laid over the run (`research/car-packages.md`, "Packages
-only"):
+Replace the example car names above with the cars to check. Read each ID
+from the start of the matching line, after the file name and line number.
+The manager assigns these IDs during installation, so they can differ from
+the build's IDs. Use them in `-ProbeIds` below. Run the vanilla archive with
+the staged plugin and overlay.
 
 ```powershell
-.\tools\install.ps1 -GamePath out\scratch-game -Build out\b3 -SkipHook
-# out\vm-overlay: the scratch game's dsfcars\ and Common\UserLuaScripts\dsfcars\packages*.lua
-.\tools\wsb\run-series.ps1 -Vm -Asi out\scratch-game\plugins\dsfcars.asi -ArchiveOnly `
-    -Archives out\vanilla\Install\dngvehicles.sp -Overlay out\vm-overlay -ProbeIds '1,2,3'
+.\tools\wsb\run-series.ps1 -Vm -Archives out\vanilla\Install\dngvehicles.sp -ArchiveOnly `
+    -Asi out\roster\plugin\dsfcars.asi -Overlay out\roster\overlay `
+    -ProbeIds '774,486,26,218,222' -ShotSeconds 3 -WaitSeconds 600
 ```
+
+Check `dsfcars.log` for loaded packages and the probe shots for each ID.
+See [Full roster in a VM](../research/in-game-tests.md#full-roster-in-a-vm)
+for timings and disk use.
+
+### Test a small merged archive
+
+For a converter check, use a build that wrote a merged archive, such as
+the test-drive build above. This exercises the build's vehicle entries
+without installing packages.
+
+```powershell
+.\tools\wsb\run-series.ps1 -Vm -Archives out\batch\b1\dngvehicles.sp -ProbeIds '147,1,2' `
+    -ShotSeconds 3 -WaitSeconds 300
+```
+
+An archive named `dngvehicles.sp` goes with its build's `dngvehicles.lua`
+and `gui\` (as `dsfcars\ported.lua`, `hud.lua` and the GUI files). These
+supply the vehicleStats entries, badges and nameplates. `-ArchiveOnly`
+leaves those companion files out.
 
 The probe switches traffic, parked cars and interesting vehicles off and
 clears the road around each probe car, so traffic can't ram the stopped car
@@ -173,13 +200,12 @@ Making a release (master keeps taking PRs meanwhile):
    origin/master` (or the commit to release), then `.\tools\worktree-setup.ps1`
    there. Nothing else goes onto this branch except fixes for what the next
    steps find.
-2. Verify from the branch: `uv run dsff install` (a full build and an install
-   into the game), then a VM series on its `out\build` with a few changed cars
-   (`run-series.ps1 -Vm -Archives out\build\dngvehicles.sp`, which brings the
-   build's gui.sp, fonts, locale and Lua with it). Check the upgrade too: the
-   install over the last release's (`car_manager status` gives every car the
-   ID it had: the merged install's `ported.lua`, or the last package install's
-   `manager.json`), and say in the notes whether players must install again.
+2. Verify from the branch. Run `uv run dsff install` for a full build and
+   install, then [test the car packages in a VM](#test-the-car-packages-in-a-vm)
+   using that branch's `out\build` and a few changed cars. Check the upgrade
+   over the last release separately. Compare `car_manager status` with the
+   previous install's `ported.lua` (merged) or `manager.json` (packages) to
+   confirm every car kept its ID. Say in the notes whether players must install again.
    Over a release from before the rename to dsfcars (its `plugins\dsfforza.asi`,
    `dsfforza\` and `dsfforza-backup\`) check the move to the new names too:
    `install.ps1 -Migrate` (`dsff install --migrate`) on a copy of that install,
