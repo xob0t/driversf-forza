@@ -1210,3 +1210,121 @@ def test_clear_car_caches_clears_glass_loaded_chnk_trim_and_paint():
         assert paint.swatch_albedo.cache_info().currsize == 0
     finally:
         glass._LIBRARY.pop("__test__", None)
+
+
+def test_tile_wrapped_sub_uv_batch_matches_scalar():
+    """Texturing._sub_uv_tile_wrapped matches TileWrapped.triangle and .tile across tiles and collapse."""
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+
+    rng = np.random.default_rng(7)
+    raw = rng.uniform(-3.5, 4.5, (64, 3, 2))
+    raw[0, 0, 0] = 0.0
+    raw[1, :, 0] = [1.0, 1.0, 1.0]
+    raw[2, :, 1] = [-2.0, -2.0, -2.0]
+    dummy = dm.Texturing.__new__(dm.Texturing)
+    for collapse in (None, (0, 0.375), (1, 0.625)):
+        tw = dm.TileWrapped(
+            technique="textured_reflector",
+            role="textured",
+            family="lights",
+            kind="textured",
+            bounds=(0.0, 0.0, 1.0, 1.0),
+            uv_transform=(0.1, 1.5, -0.2, 2.0),
+            collapse=collapse,
+        )
+        x_off, x_scale, y_off, y_scale = tw.uv_transform
+        u_raw = raw[:, :, 0] * x_scale + x_off
+        v_raw = raw[:, :, 1] * y_scale + y_off
+        u, v, tx, ty = dummy._sub_uv_tile_wrapped(tw, u_raw, v_raw)
+        for i in range(len(raw)):
+            tri_raw = [(float(raw[i, j, 0]), float(raw[i, j, 1])) for j in range(3)]
+            want_tile = tw.tile(tri_raw)
+            want_uv = tw.triangle(tri_raw)
+            assert (int(tx[i]), int(ty[i])) == want_tile
+            for j in range(3):
+                assert (float(u[i, j]), float(v[i, j])) == want_uv[j]
+
+
+def test_group_seam_cells_matches_brute_force():
+    """damage.plan._group_seam_cells produces identical connected components to pairwise search."""
+    import math
+
+    from dsfforza.convert.damage import plan as dp
+
+    users = {
+        (0, 0, 0): {(0, 1)},
+        (2, 0, 0): {(0, 1)},  # same single panel: no union
+        (5, 0, 0): {(0, 2)},  # within threshold 10 of (0,0,0) and (2,0,0)
+        (14, 0, 0): {(0, 3)},  # within 10 of (5,0,0) -> chains
+        (50, 50, 50): {(0, 1)},
+        (58, 55, 50): {(0, 2)},  # dist sqrt(64+25) = 9.43 <= 10 -> union across cell boundary
+        (100, 100, 100): {(0, 1), (0, 2)},
+        (106, 106, 100): {(0, 1)},  # dist sqrt(72) = 8.49 <= 10 -> union with multi-panel vertex
+    }
+    thresh = 10.0
+
+    def _components(parent: dict, keys) -> set[frozenset]:
+        def find(k):
+            while parent.get(k, k) != k:
+                k = parent[k]
+            return k
+
+        groups: dict = {}
+        for k in keys:
+            r = find(k)
+            groups.setdefault(r, set()).add(k)
+        return {frozenset(g) for g in groups.values() if len(g) > 1}
+
+    got_parent = dp._group_seam_cells(users, thresh)
+    brute: dict = {}
+
+    def _bf_find(k):
+        while brute.get(k, k) != k:
+            k = brute[k]
+        return k
+
+    keys = list(users)
+    for i, a in enumerate(keys):
+        for b in keys[i + 1 :]:
+            if users[a] != users[b] and math.dist(a, b) <= thresh:
+                ra, rb = _bf_find(a), _bf_find(b)
+                if ra != rb:
+                    brute[rb] = ra
+    assert _components(got_parent, keys) == _components(brute, keys)
+
+
+def test_trim_art_extreme_minmax_and_need_filter_match_full():
+    """Extreme-triangle _ensure_ax_minmax and _tris_overlapping_need match full sampling."""
+    import numpy as np
+
+    from dsfforza.convert import trim_art
+
+    rng = np.random.default_rng(123)
+    occ = rng.uniform(-1.0, 1.0, (250, 3, 3))
+    extra = np.array([[[-1.25, -0.1, -0.1], [-1.25, 0.1, -0.1], [-1.25, 0.0, 0.1]]])
+    cands = rng.uniform(-0.8, 0.8, (40, 3, 3))
+
+    views = trim_art._ordered_views()
+    axis_vecs, _ = trim_art._unique_signed_axes(views)
+    entry = {"occ": np.ascontiguousarray(occ, dtype=np.float64), "views": {}}
+    got_mm = trim_art._ensure_ax_minmax(entry, axis_vecs)
+    full_pts = trim_art._surface_points(occ, trim_art.VIEW_PIXEL * 0.7)
+    pcols = (full_pts[:, 0], full_pts[:, 1], full_pts[:, 2])
+    for idx, vec in enumerate(axis_vecs):
+        p = trim_art._project_axis(full_pts, pcols, vec)
+        assert got_mm[idx] == (float(p.min()), float(p.max()))
+
+    # Verify fallback with _tris_overlapping_need matches un-filtered fallback.
+    trim_art._OCCLUDER_CACHE.clear()
+    got_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+    orig_filter = trim_art._tris_overlapping_need
+    try:
+        trim_art._OCCLUDER_CACHE.clear()
+        trim_art._tris_overlapping_need = lambda occ_c, *_a, **_kw: occ_c
+        want_seen = trim_art.seen_from_outside(occ, cands, extra_occluders=extra)
+    finally:
+        trim_art._tris_overlapping_need = orig_filter
+        trim_art._OCCLUDER_CACHE.clear()
+    assert np.array_equal(got_seen, want_seen)
