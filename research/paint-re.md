@@ -556,7 +556,7 @@ all 1,281 and 4,122 rows have distinct (Ordinal, Sequence) pairs.
 Keep the existing first row per (RGB, metallic) across repeated liveries,
 then take that list in order until the SPSP slots or NONR space run out.
 
-### The first clipped channel (confirmed-static, reference lighting from section 3)
+### The first clipped signal (confirmed-static, reference lighting from section 3)
 
 The tone-map shader addresses the grade at `c × 15/16 + 1/32`
 (`lights-re.md`, post chain). At c = 1 it reaches the last texel centre.
@@ -579,10 +579,26 @@ x = 2 / (1 - Y + sqrt((1 - Y)² + 4 Y / W²))
 
 Divide by exposure and light, bounded by the solver's albedo maximum 1.
 At La 0.2, exposure 1.625, W = 5, LIGHT_SUN = 3, this gives red 0.257005,
-green 0.564539, blue 0.220332. For neutral h, x = W and the bound is 1.
-The inverse search tests each candidate's own hue, including when a channel
-has hit the solver's upper clamp. Otherwise a clipped (1,1,1) solution can
-skip the search and leave a warm cast on whites.
+green 0.564539, blue 0.220332. For neutral h, x = W and the grade alone
+would allow 1.
+
+There is another saturation upstream. Bright pass 0CFF7616 computes
+`sat(Y601 - (La + g_vThreshold.x)) / max(Y601, 1e-4)` before the blur
+(`lights-re.md`, "Bloom threshold"). Its numerator is the luminance
+contributed by a uniform patch before the tint. It reaches 1 at
+`Y601 = 1 + La + 0.5` in ClearDay. The corresponding peak is
+`(1 + La + 0.5) / (LIGHT_SUN × dot(h, (0.299, 0.587, 0.114)))`.
+Keep the first of the two bounds. This limits the source of the bloom,
+without trying to predict the blur from a single pixel. The grade
+calculation still models the unblurred diffuse signal. The inverse
+search tests each candidate's own hue, even at the solver's upper clamp.
+
+The difference matters on the Evo VI's white (#ffffff). With just the
+grade bound, the solved albedo (0.657, 0.787, 0.843) gave sun-facing
+Y601 about 2.26. The rear badge and plate lost contrast in the chase
+view of `vm2-20261216-021548` against `vm2-20261216-021045` (shot 02).
+The bright-pass bound predicts (0.500, 0.588, 0.630), Y601 1.700,
+while the 370Z blue and S5S yellow still reach the grade first.
 
 ### Which light each lobe uses (confirmed-static by shader execution)
 
@@ -660,12 +676,19 @@ precede any reduction for NONR space.
   lose the broad specular on 645 cars. The overlap is 723 entries.
   In total, 669 of 721 cars change, 479 at palette index 0.
 - `survey_entry` with the game's grade on those common entries gives
-  median ΔE76 8.04 before and 5.76 after, p90 31.01 and 30.44.
+  median ΔE76 8.04 before and 6.98 after, p90 31.01 and 30.44.
   This measures the median panel against the swatch, excluding specular.
-  White #ffffff goes from (221,221,221) to (235,235,235), S5S yellow
+  White #ffffff goes from (221,221,221) to (229,229,229), S5S yellow
   from (220,165,86) to (232,173,91), 370Z blue from (87,105,222) to
   (83,101,215). The blue trades peak brightness for room below the grade
   boundary. The model predicts (88,111,227) on its sun-facing panel.
+- The bright-pass constraint changes 448 selected finishes on 401 cars
+  relative to using only the grade. In the six test palettes it changes
+  the Evo sequence 1, 370Z 4, Daytona 11 and Sagaris 15.
+- In `vm2-20261216-022707`, requesting zero-based index 15 on the
+  Sagaris and Daytona produced the predicted silver (#ababab) and pale
+  yellow (#cdc593) finishes, respectively (nose shots 03 and 08).
+  Both are sequence 16. Neither trips the bright-pass constraint.
 
 ## Fitted-rule audit (updated for #528)
 
@@ -685,7 +708,7 @@ numeric, budget, tooling).
 ### Derived or choice (kept)
 
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
-  first clipped grade coordinate in sunlight and zero broad highlight when
+  first clipped bright-pass or grade signal in sunlight and zero broad highlight when
   both Forza amounts are zero.
 
 - **DSF engine and runtime:** the SPSR layout and `g_vec4TintColour1_Alpha` (read by no
