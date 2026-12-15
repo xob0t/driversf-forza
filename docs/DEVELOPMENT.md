@@ -189,12 +189,35 @@ Making a release (master keeps taking PRs meanwhile):
 3. Tag the branch head and push the tag: `git tag -a vX.Y.Z -m vX.Y.Z; git push
    origin vX.Y.Z`. Check the release run (`gh run list --workflow
    release.yml`); it leaves a draft release with the zip.
-4. Write the notes on the draft, above GitHub's PR list (what changed for
-   players, whether every car is converted again, known issues; see an
-   earlier release), then publish it: `gh release edit vX.Y.Z --notes-file
-   <file> --draft=false`. Later corrections are edits of the release.
+4. Write the player-facing notes on the draft above GitHub's PR list using
+   the template below (omit "Known issues" — track open bugs in GitHub Issues
+   instead), then publish it: `gh release edit vX.Y.Z --notes-file <file>
+   --draft=false`. Later corrections are edits of the release.
 5. Bring any fix made on the branch to master in a PR, then delete the
    branch; the tag keeps its commit.
+
+### Release notes template
+
+Keep notes short and scannable for players: open with a one-sentence summary,
+use real Markdown headings (`##` / `###`) and bold lead-in bullets, and write
+in plain language (leave internal module and constant names in the PRs). Do
+not include a "Known issues" section.
+
+```markdown
+<One-sentence summary of what this release changes for players.>
+
+## Highlights
+
+### <Topic> (#N)
+- **<Short label>:** <What changed for players in 1-2 concise sentences.> (#N)
+
+## Upgrading
+- **From vX.Y.Z:** <Whether reinstalling or rebuilding is needed and why.>
+- **New install or older version:** Run `install.cmd` from this release (keeps car IDs, save flags, enabled/disabled state, and traffic sets; backs up your save first).
+
+## What's Changed
+<GitHub auto-generated PR list and Full Changelog link>
+```
 
 The zip holds the git-tracked files a player's install needs (the package,
 `pyproject.toml`, `uv.lock`, `tools/install.ps1`, the registration Lua, the car
