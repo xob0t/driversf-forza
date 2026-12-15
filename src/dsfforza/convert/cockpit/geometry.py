@@ -7,6 +7,7 @@ import itertools
 import math
 import re
 import sqlite3
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,11 +42,19 @@ GAUGE_IDS = {"speed": 2, "tach": 1}  # Forza needle family -> DSF gauge id (FUN_
 GAUGE_UNITS = {"tach": 5000.0, "speed": 80.0}
 MPH_PER_MS = 2.23704  # DAT_00DE2EB4: the speedometer's m/s -> mph
 SPEED_DIAL_PARAM, SPEED_FLOOR_PARAM = 605, 606  # VO3D: speedometer clamp (mph), default 255 / 0
-# Without a CarAttribs tick table, the needle's sweep is taken to span these.
-FALLBACK_DIAL_MAX = {"speed": 160.0, "tach": 8000.0}
+# Forza CCarDynamics::GetMaxSpeed aero drag conversion (FM4 0x8281e82c..0x8281e854;
+# constants 0x82000fd4, 0x820cfa88, 0x820cfa80) and float32(1/3) exponent (FM4 0x82001480).
+FORZA_DRAG_K = 0.01 * 9.806650161743164 * 0.0002223948516610489
+FORZA_AERO_EXP = struct.unpack(">f", struct.pack(">f", 1.0 / 3.0))[0]
 # Needles with no DSF gauge stay static: half-way for level and temperature
 # gauges, at rest for the others.
+# TODO(fit, #504): parked pose for undriven fuel/boost/power needles. Forza drives
+# fuel with raw current/max fuel (FM4 0x82363da8/0x822c6f60) against tick tables whose
+# units vary (0..20 vs 0..300), and vacuum+boost dials put 0 psi near Param=0.5
+# (FH1 BMW_2002Turbo_73, FM4 BUI_RegalGNX_87). Keep until rest values are derived.
 PARK_MID = re.compile(r"^(fuel|oil|water|temp|volt)", re.I)
+
+
 # Forza digital readouts: a shader picks the digits. UV0 through the
 # subsection's first transform lands on the label sheet the digits come from;
 # through the second transform (the uv1 slot of uv_transform) it lands on
@@ -465,6 +474,88 @@ def _plane_rotation(xs, ys, normal):
     return theta, _add(_add(_scale(u, px), _scale(v, py)), _scale(normal, depth))
 
 
+def _matched_pose_points(a: carbin.Section, b: carbin.Section):
+    """Corresponding points of two poses, or None."""
+    if len(a.lod0_vertices) == len(b.lod0_vertices):
+        return [v.position for v in a.lod0_vertices], [v.position for v in b.lod0_vertices]
+    # Poses welded differently (FM4 CTS-V: 136, 135 and 137 vertices) but with
+    # the same triangles: match triangle corners instead of pool entries.
+    pa, pb = section_points(a), section_points(b)
+    return (pa, pb) if pa and len(pa) == len(pb) else None
+
+
+def _pose_plane_normal(poses: dict[str, carbin.Section]) -> tuple[float, float, float] | None:
+    """Unit dial normal pointing into the dash (-z) from displacement PCA across poses.
+    Returns None when displacements are degenerate (identical or collinear poses)."""
+    order = [poses[k] for k in ("min", "mid", "max") if k in poses]
+    if len(order) < 2:
+        return None
+    disp = [
+        _sub(y, x) for a, b in itertools.pairwise(order) for m in (_matched_pose_points(a, b),) if m for x, y in zip(*m)
+    ]
+    if not disp:
+        return None
+    eig = _eigen_sym3(_covariance(disp))
+    if eig[1][0] <= 1e-10:  # displacements must span a 2D plane, not a point or line
+        return None
+    normal = _norm(eig[0][1])
+    if normal[2] > 0:
+        normal = _scale(normal, -1)  # into the dash: forward in Forza is -z
+    return normal
+
+
+def _header_matches_poses(
+    poses: dict[str, carbin.Section],
+    pivot: tuple[float, float, float],
+    normal: tuple[float, float, float],
+    sweep_deg: float,
+) -> bool:
+    """Physical check against Forza's min/max meshes: rotating the min needle tip by
+    MaxRotation lands closer to the max tip than to the min tip. Rejects degenerate
+    exporter placeholders (e.g. PEU_ShowCase205T16_84 -0.06/-1.0 deg)."""
+    max_sec = poses.get("max")
+    if max_sec is None or not max_sec.lod0_vertices:
+        return abs(sweep_deg) > 1e-3
+    min_tip = max((v.position for v in poses["min"].lod0_vertices), key=lambda p: math.dist(p, pivot))
+    max_tip = max((v.position for v in max_sec.lod0_vertices), key=lambda p: math.dist(p, pivot))
+    if math.dist(min_tip, max_tip) <= 1e-6:
+        return True  # identical min/max poses cannot refute a valid header
+    rot_tip = rotate_about(min_tip, pivot, normal, sweep_deg)
+    return math.dist(rot_tip, max_tip) < math.dist(rot_tip, min_tip)
+
+
+def header_gauge(
+    family: str,
+    poses: dict[str, carbin.Section],
+    hdr: carbin.HeaderGauge | None,
+) -> Gauge | None:
+    """Build a Gauge from Forza's carbin header Gauges entry (FM4 0x8236ff50, FH1
+    0x8245a870: linear angle = MaxRotation * param about GaugeAxis through GaugePivot),
+    falling back to fit_gauge only when the header entry is absent or inconsistent with
+    the needle poses."""
+    if (
+        hdr is not None
+        and "min" in poses
+        and poses["min"].lod0_vertices
+        and abs(hdr.max_rotation) > 1e-6
+        and any(abs(c) > 1e-6 for c in hdr.pivot)
+    ):
+        # Forza header axis maps to carbin space as (-ax, -ay, az); flipping if z > 0
+        # keeps normal[2] <= 0 (into the dash) and preserves sweep sign (research/cockpit.md).
+        hdr_n = _norm((-hdr.axis[0], -hdr.axis[1], hdr.axis[2]))
+        sweep_deg = math.degrees(hdr.max_rotation)
+        if hdr_n[2] > 0:
+            hdr_n = _scale(hdr_n, -1)
+            sweep_deg = -sweep_deg
+        # On ~12 older FM2 cockpits (e.g. EAG_Talon_98, BMW_E46M3_05) the header leaves
+        # GaugeAxis at (0, 0, -1) on a tilted cluster; the poses' own dial plane keeps
+        # the needle flush on the dial face.
+        normal = _pose_plane_normal(poses) or hdr_n
+        if _header_matches_poses(poses, hdr.pivot, normal, sweep_deg):
+            return Gauge(family, hdr.pivot, normal, sweep_deg, poses["min"])
+    return fit_gauge(family, poses)
+
+
 def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
     """Pivot and dial normal from the poses of one needle (min, mid, max: the
     same mesh rotated about the pivot). Displacements are perpendicular to
@@ -476,16 +567,7 @@ def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
     if not order[0].lod0_vertices:
         return None
 
-    def matched(a: carbin.Section, b: carbin.Section):
-        """Corresponding points of two poses, or None."""
-        if len(a.lod0_vertices) == len(b.lod0_vertices):
-            return [v.position for v in a.lod0_vertices], [v.position for v in b.lod0_vertices]
-        # Poses welded differently (FM4 CTS-V: 136, 135 and 137 vertices) but with
-        # the same triangles: match triangle corners instead of pool entries.
-        pa, pb = section_points(a), section_points(b)
-        return (pa, pb) if pa and len(pa) == len(pb) else None
-
-    steps = [(a, b, matched(a, b)) for a, b in itertools.pairwise(order)]
+    steps = [(a, b, _matched_pose_points(a, b)) for a, b in itertools.pairwise(order)]
     disp = [_sub(y, x) for _, _, m in steps if m for x, y in zip(*m)]
     if not disp:
         return None
@@ -577,35 +659,203 @@ class GaugeCalibration:
     source: str
 
 
-def calibrate_gauge(g: Gauge, ticks: list[tuple[float, float]] | None) -> GaugeCalibration:
-    """Fit angle = a + b x value over the tick table (angle = param x the
-    min -> max sweep, as Forza's needle runs linearly between its poses;
-    values in mph or rpm). DSF can only draw a + b x value with a = 0, so
-    `rest_deg` = a turns the rest pose onto 0 and `sweep` = |b| x unit; a
-    negative b (counter-clockwise needle) flips the dial normal instead."""
+def _tyre_radius_m(width_mm: float, aspect: float, diam_in: float) -> float:
+    return (diam_in * 0.0254) / 2.0 + (width_mm / 1000.0) * (aspect / 100.0)
+
+
+def _stock_wing_drag(con: sqlite3.Connection, car_id: int) -> float:
+    """Front bumper + rear wing aero drag from List_AeroPhysics (FM4 0x8281e934..0x8281ea04)."""
+    body = con.execute(
+        "SELECT CarBodyID FROM List_UpgradeCarBody WHERE Ordinal = ? AND IsStock = 1", (car_id,)
+    ).fetchone()
+    if body is None:
+        return 0.0
+    extra = 0.0
+    for table in ("List_UpgradeCarBodyFrontBumper", "List_UpgradeRearWing"):
+        try:
+            row = con.execute(
+                f"SELECT a.DefaultTuneSlider, a.Drag0, a.Drag1 FROM {table} u "
+                "JOIN List_AeroPhysics a ON a.AeroPhysicsID = u.AeroPhysicsID "
+                "WHERE u.CarBodyID = ? AND u.IsStock = 1",
+                (body[0],),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None and row[1] is not None and row[2] is not None:
+            slider = float(row[0] or 0.0)
+            extra += (float(row[1]) + slider * (float(row[2]) - float(row[1]))) * FORZA_DRAG_K
+    return extra
+
+
+def _query_rpm_limits(con: sqlite3.Connection, car_id: int) -> tuple[float, float, float] | None:
+    """(TorqueCurveMaxRPM, RedlineRPM, w_mid rad/s) from ICE camshaft or EV Data_Motor."""
+    cam = con.execute(
+        "SELECT c.RedlineRPM, c.TorqueCurveMaxRPM FROM List_UpgradeEngine e "
+        "JOIN List_UpgradeEngineCamshaft c ON c.EngineID = e.EngineID AND c.IsStock = 1 "
+        "WHERE e.Ordinal = ? AND e.IsStock = 1",
+        (car_id,),
+    ).fetchone()
+    if cam is not None and cam[0] is not None and cam[1] is not None:
+        redline, max_rpm = float(cam[0]), float(cam[1])
+        return max_rpm, redline, 0.5 * (redline + max_rpm) * (math.pi / 30.0)
+    try:
+        mot = con.execute(
+            "SELECT m.RedlineRPM FROM List_UpgradeMotor u "
+            "JOIN Data_Motor m ON m.MotorID = u.MotorID "
+            "WHERE u.Ordinal = ? AND u.IsStock = 1",
+            (car_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        mot = None
+    if mot is not None and mot[0] is not None:
+        max_rpm = float(mot[0])
+        return max_rpm, max_rpm, max_rpm * (math.pi / 30.0)
+    return None
+
+
+def _query_forza_limits(con: sqlite3.Connection, name: str) -> dict[str, float] | None:
+    """Forza CCarDynamics::GetMaxSpeed() (mph) and GetMaxRPM() (rpm) from one gamedb
+    (FM4 0x822d5880 / 0x822ca530, FH1 0x82d32268 / 0x82d1d0d0; research/cockpit.md)."""
+    con.row_factory = sqlite3.Row
+    car = con.execute("SELECT * FROM Data_Car WHERE lower(MediaName) = lower(?)", (name,)).fetchone()
+    if car is None:
+        return None
+    rpm_info = _query_rpm_limits(con, car["Id"])
+    if rpm_info is None:
+        return None
+    max_rpm, redline_rpm, w_mid = rpm_info
+    out: dict[str, float] = {"tach": max_rpm, "redline": redline_rpm}
+    dt = con.execute(
+        "SELECT d.DrivetrainID, t.DrivetypeID FROM List_UpgradeDrivetrain d "
+        "JOIN Data_Drivetrain t ON t.DrivetrainID = d.DrivetrainID "
+        "WHERE d.Ordinal = ? AND d.IsStock = 1",
+        (car["Id"],),
+    ).fetchone()
+    if dt is None:
+        return out
+    gb = con.execute(
+        "SELECT * FROM List_UpgradeDrivetrainTransmission WHERE DrivetrainID = ? AND IsStock = 1",
+        (dt["DrivetrainID"],),
+    ).fetchone()
+    if gb is None:
+        return out
+    ratios = [
+        float(gb[f"GearRatio{i}"])
+        for i in range(1, int(gb["NumGears"]))
+        if gb[f"GearRatio{i}"] is not None and float(gb[f"GearRatio{i}"]) > 0
+    ]
+    if not ratios or not gb["FinalDriveRatio"]:
+        return out
+    wheel_r = (
+        _tyre_radius_m(car["FrontTireWidthMM"], car["FrontTireAspect"], car["FrontWheelDiameterIN"])
+        if dt["DrivetypeID"] == 1
+        else _tyre_radius_m(car["RearTireWidthMM"], car["RearTireAspect"], car["RearWheelDiameterIN"])
+    )
+    v_gear = (w_mid / (ratios[-1] * float(gb["FinalDriveRatio"]))) * wheel_r
+    raw_drag_scale = 1.0 if car["GameDragScale"] is None else float(car["GameDragScale"])
+    raw_torque_scale = 1.0 if car["GameTorqueScale"] is None else float(car["GameTorqueScale"])
+    drag_scale = max(0.5, min(1.5, raw_drag_scale))
+    torque_scale = max(0.5, min(1.5, raw_torque_scale))
+    drag_total = float(car["BodyAeroLongitudinalDrag"]) * drag_scale * FORZA_DRAG_K + _stock_wing_drag(con, car["Id"])
+    p_sim = float(car["SimPeakPower"] or 0.0)
+    v_aero = (p_sim * torque_scale / drag_total) ** FORZA_AERO_EXP if drag_total > 0 and p_sim > 0 else v_gear
+    is_cvt = gb["CVTShiftTime"] is not None and float(gb["CVTShiftTime"]) > 0.0
+    v_max_ms = v_aero if is_cvt else min(v_gear, v_aero)
+    if v_max_ms > 0:
+        out["speed"] = v_max_ms * MPH_PER_MS
+    return out
+
+
+def forza_dial_limits(name: str, gamedbs: list[Path]) -> dict[str, float]:
+    """Forza CCarDynamics::GetMaxSpeed() (mph), GetMaxRPM() (rpm), and RedlineRPM from
+    the first gamedb.slt holding `name`."""
+    for db in gamedbs:
+        if not db or not Path(db).exists():
+            continue
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        try:
+            limits = _query_forza_limits(con, name)
+        except (LookupError, ValueError, sqlite3.Error):
+            limits = None
+        finally:
+            con.close()
+        if limits is not None:
+            return limits
+    return {}
+
+
+def _fit_ols_line(pts: list[tuple[float, float]]) -> tuple[float, float, float]:
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    denom = sum((x - mx) ** 2 for x, _ in pts)
+    if denom <= 1e-12:
+        raise ValueError("degenerate tick abscissae")
+    b = sum((x - mx) * (y - my) for x, y in pts) / denom
+    a = my - b * mx
+    residual = max(abs(a + b * x - y) for x, y in pts)
+    return a, b, residual
+
+
+def _wrap_single_tick(
+    p0: float,
+    v0_scaled: float,
+    dial_max: float,
+    sweep_deg: float,
+) -> list[tuple[float, float]]:
+    """Wrap a 1-tick table with Forza's (0.0, 0.0) and (1.0, maxVal) endpoints
+    (FM4 0x82944320 / FH1 0x82dd4bd0)."""
+    ep: list[tuple[float, float]] = []
+    if p0 > 1e-6:
+        ep.append((0.0, 0.0))
+    ep.append((v0_scaled, p0 * sweep_deg))
+    if p0 < 1.0 - 1e-6:
+        ep.append((dial_max, sweep_deg))
+    return ep
+
+
+def calibrate_gauge(
+    g: Gauge,
+    ticks: list[tuple[float, float]] | None,
+    dial_max: float | None = None,
+) -> GaugeCalibration:
+    """Fit angle = a + b x value over the tick table (angle = param x MaxRotation, as
+    Forza rotates needles strictly linearly in FM4 0x8236ff70 / FH1 0x8245a890; values in
+    mph or rpm). When CarAttribs.xml has 0 or 1 tick, Forza's tick evaluator (FM4
+    0x82944320 / FH1 0x82dd4bd0) uses endpoints (0.0, 0.0) and (1.0, dial_max) supplied by
+    CCarDynamics::GetMaxSpeed() / GetMaxRPM(). Multi-tick tables fit strictly over the
+    authored ticks so dials pinned at 180 km/h (JDM speedos) are not distorted by a
+    higher top speed. DSF can only draw a + b x value with a = 0, so `rest_deg` = a turns
+    the rest pose onto 0 and `sweep` = |b| x unit; a negative b (counter-clockwise needle)
+    flips the dial normal instead."""
     unit = GAUGE_UNITS[g.family]
     scale = MPH_PER_MS if g.family == "speed" else 1.0
-    pts = [(v * scale, p * g.sweep_deg) for p, v in (ticks or [])]
+    raw = list(ticks or [])
+    pts = [(v * scale, p * g.sweep_deg) for p, v in raw]
     xs = {round(x, 6) for x, _ in pts}
     if len(xs) >= 2:
-        n = len(pts)
-        mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
-        b = sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
-        a = my - b * mx
-        residual = max(abs(a + b * x - y) for x, y in pts)
-        dial_max = max(x for x, _ in pts)
+        a, b, residual = _fit_ols_line(pts)
+        top = max(x for x, _ in pts)
         source = f"CarAttribs {len(pts)} ticks"
     else:
-        dial_max = FALLBACK_DIAL_MAX[g.family]
-        a, b, residual = 0.0, g.sweep_deg / dial_max, 0.0
-        source = f"no tick table: sweep taken as 0..{dial_max:g}"
+        if dial_max is None or dial_max <= 0:
+            raise ValueError(f"{g.family}: no CarAttribs tick table and no gamedb dial_max")
+        top = float(dial_max)
+        ep = _wrap_single_tick(raw[0][0], raw[0][1] * scale, top, g.sweep_deg) if len(raw) == 1 else []
+        ep_xs = {round(x, 6) for x, _ in ep}
+        if len(ep_xs) >= 2 and max(ep_xs) - min(ep_xs) > 1e-3:
+            a, b, residual = _fit_ols_line(ep)
+            top = max(x for x, _ in ep)
+            source = f"CarAttribs 1 tick + gamedb {dial_max:.1f}"
+        else:
+            a, b, residual = 0.0, g.sweep_deg / top, 0.0
+            source = f"gamedb 0..{top:.1f}"
     return GaugeCalibration(
         g.family,
         GAUGE_IDS[g.family],
         max(1, round(abs(b) * unit)),
         b < 0,
         a,
-        round(dial_max, 1),
+        round(top, 1),
         round(residual, 2),
         source,
     )

@@ -51,6 +51,56 @@ MAIN_BODY_START = 0x4DC  # FH1 main carbins
 TYPE_IDS = (1, 2, 3, 5)  # 5: FH1 main/lod0/cockpit; 2 (3): FM4 ones; 1: caliper/rotor in both
 SECTION_VERSIONS = {3: "FH1", 2: "FM4"}
 VERTEX_SIZES = (28, 32)  # FH1, FM4
+# Cockpit carbin header's 15-entry Gauges table: parsed by FM4 0x82880a68 -> 0x8286fb20
+# (offset 0x270, section version 2) and FH1 0x82c58580 -> 0x82c55da0 (offset 0x274, version 3).
+# Each entry is 36 bytes BE: GaugePivot (4 x f32), GaugeAxis (4 x f32), MaxRotation (f32 rad).
+GAUGE_HEADER_NAMES = (
+    "speed",
+    "tach",
+    "fuel",
+    "boost",
+    "oiltemp",
+    "oilpressure",
+    "watertemp",
+    "volt",
+    "gaugea",
+    "gaugeb",
+    "gaugec",
+    "gauged",
+    "gaugee",
+    "gaugef",
+    "power",
+)
+GAUGE_HEADER_OFFSETS = {2: 0x270, 3: 0x274}
+GAUGE_HEADER_STRIDE = 36
+
+
+@dataclass(slots=True)
+class HeaderGauge:
+    """One slot of a cockpit carbin header's Gauges table (research/cockpit.md)."""
+
+    pivot: tuple[float, float, float]
+    axis: tuple[float, float, float]
+    max_rotation: float  # radians; rotated linearly as MaxRotation * param (FM4 0x8236ff70)
+
+
+def read_header_gauges(data: bytes, version: int, header_end: int | None = None) -> dict[str, HeaderGauge]:
+    """Read the 15-entry Gauges table from a cockpit carbin header, or {} when the
+    header is shorter (e.g. a main carbin with emitters) or fails sanity checks."""
+    offset = GAUGE_HEADER_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offset is None or limit < offset + len(GAUGE_HEADER_NAMES) * GAUGE_HEADER_STRIDE:
+        return {}
+    out: dict[str, HeaderGauge] = {}
+    for i, name in enumerate(GAUGE_HEADER_NAMES):
+        x, y, z, w, ax, ay, az, aw, mr = struct.unpack_from(">9f", data, offset + i * GAUGE_HEADER_STRIDE)
+        if not all(math.isfinite(v) for v in (x, y, z, w, ax, ay, az, aw, mr)):
+            return {}
+        axis_len = math.sqrt(ax * ax + ay * ay + az * az)
+        if abs(w) > 1e-4 or abs(aw) > 1e-4 or not 0.9 < axis_len < 1.1 or abs(mr) >= 10.0:
+            return {}
+        out[name] = HeaderGauge((x, y, z), (ax, ay, az), mr)
+    return out
 
 
 class CarbinError(ValueError):
@@ -630,6 +680,7 @@ class ParseResult:
     start: int  # offset of the u32 part_count
     declared: int  # part_count
     end: int  # offset just past the last parsed section
+    gauges: dict[str, HeaderGauge] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -659,7 +710,8 @@ def parse_full(data: bytes) -> ParseResult:
                 sections.append(_parse_section(r))
         except (CarbinError, struct.error):
             pass
-        result = ParseResult(sections, pos, count, r.pos)
+        gauges = read_header_gauges(data, sections[0].version, pos) if sections else {}
+        result = ParseResult(sections, pos, count, r.pos, gauges)
         if result.complete:
             return result
         if best is None or len(sections) > len(best.sections):

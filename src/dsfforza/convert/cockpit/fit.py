@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,9 +22,10 @@ from dsfforza.convert.cockpit.geometry import (
     cockpit_parts,
     eye_offset,
     eye_point,
-    fit_gauge,
     fit_wheel,
+    forza_dial_limits,
     gauge_ticks,
+    header_gauge,
     promote_lod,
     section_points,
     with_display_faces,
@@ -33,26 +33,19 @@ from dsfforza.convert.cockpit.geometry import (
 from dsfforza.formats import carbin
 
 
-def _gamedb_redline(name: str, gamedbs: list[Path]) -> float | None:
-    """Stock RedlineRPM for ``name`` from the first gamedb.slt that holds it, else None."""
-    for db in gamedbs:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-        try:
-            car = con.execute("SELECT Id FROM Data_Car WHERE MediaName = ? COLLATE NOCASE", (name,)).fetchone()
-            if car is None:
-                continue
-            row = con.execute(
-                "SELECT c.RedlineRPM FROM List_UpgradeEngine e"
-                " JOIN List_UpgradeEngineCamshaft c ON c.EngineID = e.EngineID AND c.IsStock = 1"
-                " WHERE e.Ordinal = ? AND e.IsStock = 1",
-                (car[0],),
-            ).fetchone()
-            return float(row[0]) if row is not None and row[0] is not None else None
-        except (LookupError, ValueError, sqlite3.Error):
-            return None
-        finally:
-            con.close()
-    return None
+def _cockpit_header_gauges(folder: Path | None, name: str, version: int) -> dict[str, carbin.HeaderGauge]:
+    """Read the 15-entry Gauges table from <folder>/<name>_cockpit.carbin's header."""
+    if folder is None:
+        return {}
+    from dsfforza.convert import forza2dsf
+
+    path = forza2dsf.find_file(folder, f"{name}_cockpit.carbin")
+    if path is None:
+        return {}
+    # Read just the header prefix (all 15 gauge entries end by 0x490).
+    with path.open("rb") as fh:
+        head = fh.read(0x500)
+    return carbin.read_header_gauges(head, version)
 
 
 def is_stub(sections: list[carbin.Section]) -> bool:
@@ -160,12 +153,21 @@ def fit(
     # Forza's wheel keeps its size in every view: dsfcars.asi [hands] moves the driver's
     # hands onto its rim (grip_params), the cockpit arms and the chase views' driver alike.
     wheel = fit_wheel(static["steering_wheel"])
+    version = next((s.version for s in static.values()), 3)
+    hdr_gauges = _cockpit_header_gauges(folder, name, version) if lod0 else {}
     gauges = {}
     for family, poses in needles.items():
-        g = fit_gauge(family, poses)
+        g = header_gauge(family, poses, hdr_gauges.get(family))
         if g is not None:
             gauges[family] = g
-    offset, eye_source = eye_offset(name, gamedbs)
+    valid_dbs = [Path(db) for db in gamedbs if db and Path(db).exists()]
+    if not valid_dbs and folder is not None:
+        from dsfforza.convert import paint as paint_mod
+
+        found_db = paint_mod.find_gamedb(Path(folder))
+        if found_db is not None:
+            valid_dbs = [found_db]
+    offset, eye_source = eye_offset(name, valid_dbs)
     mirrors = {}
     for s in static.values():
         for tech, side in (("mirrorLeft", "left"), ("mirrorRight", "right")):
@@ -173,18 +175,19 @@ def fit(
             if pts:
                 mirrors[side] = _mean(pts)
     ticks = gauge_ticks(folder)
-    calibration = {f: calibrate_gauge(g, ticks.get(f)) for f, g in gauges.items() if f in GAUGE_IDS}
+    limits = forza_dial_limits(name, valid_dbs)
+    calibration = {}
+    for f, g in gauges.items():
+        if f not in GAUGE_IDS:
+            continue
+        calibration[f] = calibrate_gauge(g, ticks.get(f), limits.get(f))
     faces = 0
     if lod0:  # the face maps into interior_LOD0; main-carbin cabins have no digital_gauge
         for n, s in static.items():
             static[n], k = with_display_faces(s)
             faces += k
     digital_plan, digital_report = None, {}
-    forza = None
-    version = next((s.version for s in static.values()), 3)
-    if lod0:
-        redline = _gamedb_redline(name, [Path(db) for db in gamedbs if db and Path(db).exists()])
-        forza = SimpleNamespace(redline=redline) if redline is not None else None
+    forza = SimpleNamespace(redline=limits["redline"]) if lod0 and "redline" in limits else None
     if lod0 and folder is not None:
         # Forza's digital displays, live through DSF's digital dials (digital_dash); a
         # display only on the steering wheel on a virtual display (wheel_display_pod).

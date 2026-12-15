@@ -280,14 +280,10 @@ def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     if getattr(sub, "needle_rgba", None) is not None:  # a dash scene's needle (dash_needles)
         return sub.needle_rgba
     m = fm.resolve(section, sub, fm.classify_cockpit)
-    if m.family is not None:
-        try:
-            r, g, b, _ = fm.footprint_colour(atlases.get(m.family), m.bounds)
-        except FileNotFoundError:
-            pass
-        else:
-            return (r, g, b, 255)
-    return (200, 200, 200, 255)
+    if m.family is None:
+        raise ValueError(f"{section.name}.{sub.material}: needle technique has no texture family")
+    r, g, b, _ = fm.footprint_colour(atlases.get(m.family), m.bounds)
+    return (r, g, b, 255)
 
 
 def convert_interior(
@@ -349,7 +345,7 @@ def convert_interior(
     }
     animated = {f: g for f, g in cf.gauges.items() if f in GAUGE_IDS and mats.needles is not None}
     # Needles without a DSF gauge stay as static geometry (level and temperature
-    # gauges at half, others at rest).
+    # gauges at half, others at rest; TODO(fit, #504) on PARK_MID).
     for family, poses in cf.needles.items():
         if family in animated:
             continue

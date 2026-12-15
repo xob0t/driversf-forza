@@ -908,3 +908,272 @@ def test_cockpit_ray_hit_preserves_compensated_sum():
     direction = (0.7001400420140049, -0.140028008402801, 0.7001400420140049)
     tri = ((0.7, -0.6, 0.0), (1.0, 0.8, 0.2), (0.3, 0.3, -0.3))
     assert _ray_hit(origin, direction, tri) is None
+
+
+def test_read_header_gauges_parses_fm4_and_fh1_offsets():
+    for version, offset in ((2, 0x270), (3, 0x274)):
+        buf = bytearray(offset + len(carbin.GAUGE_HEADER_NAMES) * carbin.GAUGE_HEADER_STRIDE + 16)
+        for i in range(len(carbin.GAUGE_HEADER_NAMES)):
+            struct.pack_into(">9f", buf, offset + i * 36, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        struct.pack_into(">9f", buf, offset, -0.46, 0.75, -0.57, 0.0, 0.0, 0.3566, -0.9343, 0.0, 4.0855)
+        struct.pack_into(">9f", buf, offset + 36, -0.34, 0.75, -0.57, 0.0, 0.0, 0.3566, -0.9343, 0.0, -3.9095)
+        parsed = carbin.read_header_gauges(bytes(buf), version)
+        assert len(parsed) == 15
+        assert abs(parsed["speed"].max_rotation - 4.0855) < 1e-4
+        assert abs(parsed["tach"].max_rotation - (-3.9095)) < 1e-4
+        assert abs(parsed["speed"].pivot[0] - (-0.46)) < 1e-4
+        # Header truncated before table end returns empty.
+        assert carbin.read_header_gauges(bytes(buf), version, header_end=offset + 36) == {}
+
+
+def test_header_gauge_uses_forza_pivot_and_sweep_and_falls_back_on_sentinel():
+    # _needle_pose pivots around (0.3, 0.7, -0.7).
+    pivot = (0.3, 0.7, -0.7)
+    poses = {k: _needle_pose(f"tach_{k}", deg) for k, deg in (("min", 0), ("mid", 120), ("max", 240))}
+    hdr = carbin.HeaderGauge(pivot, (0.0, 0.0, -1.0), math.radians(240.0))
+    g = cockpit.header_gauge("tach", poses, hdr)
+    assert g is not None
+    assert g.pivot == hdr.pivot
+    assert abs(g.sweep_deg - 240.0) < 1e-6
+    assert g.normal[2] < 0
+    # Counter-clockwise sweep keeps negative sign when matching CCW poses.
+    poses_ccw = {k: _needle_pose(f"tach_{k}", deg) for k, deg in (("min", 0), ("mid", -112), ("max", -224))}
+    hdr_ccw = carbin.HeaderGauge(pivot, (0.0, 0.0, -1.0), math.radians(-224.0))
+    g_ccw = cockpit.header_gauge("tach", poses_ccw, hdr_ccw)
+    assert g_ccw is not None and abs(g_ccw.sweep_deg - (-224.0)) < 1e-6
+    # Degenerate (identical) poses must not override a valid tilted header axis or discard the header.
+    same = {k: _needle_pose(f"tach_{k}", 0) for k in ("min", "mid", "max")}
+    tilted = carbin.HeaderGauge(pivot, (0.0, 0.6, -0.8), math.radians(240.0))
+    g_tilt = cockpit.header_gauge("tach", same, tilted)
+    assert g_tilt is not None and abs(g_tilt.normal[1] - (-0.6)) < 1e-6 and abs(g_tilt.normal[2] - (-0.8)) < 1e-6
+    # Sentinel header entry (e.g. PEU_ShowCase205T16_84 -0.06/-1.0 deg) moves min away
+    # from max, so the physical pose check rejects it and falls back to fit_gauge.
+    sentinel = carbin.HeaderGauge(pivot, (0.0, 0.0, -1.0), -0.001)
+    g_fb = cockpit.header_gauge("tach", poses, sentinel)
+    assert g_fb is not None and abs(g_fb.sweep_deg - 240.0) < 0.1
+
+
+def test_calibrate_gauge_handles_zero_one_and_many_ticks():
+    needle = _needle_pose("speed_min", 0)
+    g = cockpit.Gauge("speed", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 240.0, needle)
+    # 0 ticks: linear 0..dial_max from gamedb (FM4 0x82944320).
+    cal0 = cockpit.calibrate_gauge(g, [], dial_max=180.0)
+    assert cal0.dial_max == 180.0 and cal0.rest_deg == 0.0
+    assert cal0.sweep == round((240.0 / 180.0) * cockpit.GAUGE_UNITS["speed"])
+    # 1 tick (e.g. FH1 BMW_M6_13 [(0.5, 45.6 m/s)]): wraps with (0, 0) and (1, dial_max).
+    cal1 = cockpit.calibrate_gauge(g, [(0.5, 100.0 / 2.23704)], dial_max=200.0)
+    assert cal1.dial_max == 200.0 and abs(cal1.rest_deg) < 1e-6 and cal1.residual_deg == 0.0
+    assert cal1.sweep == round((240.0 / 200.0) * cockpit.GAUGE_UNITS["speed"])
+    # Malformed 1-tick table [(1.0, 0.0)] collapses endpoints to x=0; falls back cleanly
+    # to linear 0..dial_max without ZeroDivisionError.
+    cal_bad = cockpit.calibrate_gauge(g, [(1.0, 0.0)], dial_max=180.0)
+    assert cal_bad.dial_max == 180.0 and cal_bad.sweep == cal0.sweep
+    # Multi-tick table ignores dial_max and fits OLS directly over CarAttribs ticks.
+    cal_m = cockpit.calibrate_gauge(g, [(0.0, 0.0), (0.5, 50.0 / 2.23704), (1.0, 100.0 / 2.23704)], dial_max=180.0)
+    assert cal_m.dial_max == 100.0 and cal_m.sweep == round((240.0 / 100.0) * cockpit.GAUGE_UNITS["speed"])
+    # Missing both ticks and gamedb dial_max raises rather than inventing a scale.
+    try:
+        cockpit.calibrate_gauge(g, [], dial_max=None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError when ticks and dial_max are both absent")
+
+
+def test_forza_dial_limits_ice_cvt_and_ev():
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "gamedb.slt"
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE Data_Car (
+                Id INT, MediaName TEXT,
+                FrontTireWidthMM REAL, FrontTireAspect REAL, FrontWheelDiameterIN REAL,
+                RearTireWidthMM REAL, RearTireAspect REAL, RearWheelDiameterIN REAL,
+                BodyAeroLongitudinalDrag REAL, GameDragScale REAL, GameTorqueScale REAL,
+                SimPeakPower REAL
+            );
+            CREATE TABLE List_UpgradeEngine (Ordinal INT, EngineID INT, IsStock INT);
+            CREATE TABLE List_UpgradeEngineCamshaft (EngineID INT, RedlineRPM REAL, TorqueCurveMaxRPM REAL, IsStock INT);
+            CREATE TABLE List_UpgradeMotor (Ordinal INT, MotorID INT, IsStock INT);
+            CREATE TABLE Data_Motor (MotorID INT, RedlineRPM REAL);
+            CREATE TABLE List_UpgradeDrivetrain (Ordinal INT, DrivetrainID INT, IsStock INT);
+            CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT);
+            CREATE TABLE List_UpgradeDrivetrainTransmission (
+                DrivetrainID INT, IsStock INT, NumGears INT, FinalDriveRatio REAL,
+                GearRatio1 REAL, GearRatio2 REAL, GearRatio3 REAL, CVTShiftTime REAL
+            );
+            CREATE TABLE List_UpgradeCarBody (Ordinal INT, CarBodyID INT, IsStock INT);
+            CREATE TABLE List_UpgradeCarBodyFrontBumper (CarBodyID INT, AeroPhysicsID INT, IsStock INT);
+            CREATE TABLE List_UpgradeRearWing (CarBodyID INT, AeroPhysicsID INT, IsStock INT);
+            CREATE TABLE List_AeroPhysics (AeroPhysicsID INT, DefaultTuneSlider REAL, Drag0 REAL, Drag1 REAL);
+
+            -- Car 1: ICE RWD aero-limited with stock rear wing drag
+            INSERT INTO Data_Car VALUES (1, 'ICE_Car', 225, 45, 17, 255, 40, 17, 650.0, 1.0, 1.0, 2200.0);
+            INSERT INTO List_UpgradeEngine VALUES (1, 10, 1);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (10, 8000.0, 9000.0, 1);
+            INSERT INTO List_UpgradeDrivetrain VALUES (1, 100, 1);
+            INSERT INTO Data_Drivetrain VALUES (100, 2);
+            INSERT INTO List_UpgradeDrivetrainTransmission VALUES (100, 1, 4, 4.0, 3.0, 1.5, 0.8, -1.0);
+            INSERT INTO List_UpgradeCarBody VALUES (1, 50, 1);
+            INSERT INTO List_UpgradeRearWing VALUES (50, 9, 1);
+            INSERT INTO List_AeroPhysics VALUES (9, 0.5, 20.0, 40.0);
+
+            -- Car 2: EV RWD gear-limited via Data_Motor (no List_UpgradeEngine row)
+            INSERT INTO Data_Car VALUES (2, 'EV_Car', 175, 55, 16, 225, 45, 17, 500.0, 1.0, 1.0, 2100.0);
+            INSERT INTO List_UpgradeMotor VALUES (2, 3, 1);
+            INSERT INTO Data_Motor VALUES (3, 14000.0);
+            INSERT INTO List_UpgradeDrivetrain VALUES (2, 200, 1);
+            INSERT INTO Data_Drivetrain VALUES (200, 2);
+            INSERT INTO List_UpgradeDrivetrainTransmission VALUES (200, 1, 2, 3.12, 2.654, -1.0, -1.0, -1.0);
+
+            -- Car 3: CVT ignores gear ceiling and uses v_aero; explicit 0.0 scales clamp to 0.5
+            INSERT INTO Data_Car VALUES (3, 'CVT_Car', 195, 65, 15, 195, 65, 15, 550.0, 0.0, 0.0, 1000.0);
+            INSERT INTO List_UpgradeEngine VALUES (3, 30, 1);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (30, 5200.0, 8000.0, 1);
+            INSERT INTO List_UpgradeDrivetrain VALUES (3, 300, 1);
+            INSERT INTO Data_Drivetrain VALUES (300, 1);
+            INSERT INTO List_UpgradeDrivetrainTransmission VALUES (300, 1, 2, 10.0, 5.0, -1.0, -1.0, 1.0);
+            """
+        )
+        con.commit()
+        con.close()
+
+        ice = cockpit.forza_dial_limits("ICE_Car", [db])
+        assert ice["tach"] == 9000.0 and ice["redline"] == 8000.0
+        drag = (650.0 + 30.0) * (0.01 * 9.806650161743164 * 0.0002223948516610489)
+        expected_ice_mph = ((2200.0 / drag) ** struct.unpack(">f", struct.pack(">f", 1.0 / 3.0))[0]) * 2.23704
+        assert abs(ice["speed"] - expected_ice_mph) < 1e-6
+
+        ev = cockpit.forza_dial_limits("EV_Car", [db])
+        assert ev["tach"] == 14000.0 and ev["redline"] == 14000.0
+        r_ev = (17 * 0.0254) / 2.0 + 0.225 * 0.45
+        expected_ev_mph = ((14000.0 * math.pi / 30.0) / (2.654 * 3.12) * r_ev) * 2.23704
+        assert abs(ev["speed"] - expected_ev_mph) < 1e-6
+
+        cvt = cockpit.forza_dial_limits("CVT_Car", [db])
+        drag_cvt = 550.0 * 0.5 * (0.01 * 9.806650161743164 * 0.0002223948516610489)
+        expected_cvt_mph = ((1000.0 * 0.5 / drag_cvt) ** struct.unpack(">f", struct.pack(">f", 1.0 / 3.0))[0]) * 2.23704
+        assert abs(cvt["speed"] - expected_cvt_mph) < 1e-6
+
+
+def test_needle_colour_has_no_silent_fallback():
+    from dsfforza.convert.cockpit.interior import _needle_colour
+
+    # A needle subsection with a non-textured technique (blur -> family None) raises.
+    sec = _needle_pose("speed_min", 0)
+    sec.subsections[0].material = "blur"
+    try:
+        _needle_colour(None, sec, sec.subsections[0])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError when needle technique has no texture family")
+
+
+def test_speed_only_digital_display_works_without_redline():
+    from unittest.mock import patch
+
+    from dsfforza.convert.cockpit import displays
+
+    class FakeDash:
+        def __init__(self, *_args):
+            self.assets = type("A", (), {"missing": set()})()
+
+        def number(self, _key):
+            return 0.0
+
+        def bound(self, key):
+            return 1 if key == "TEXT_SPEED" else None
+
+    fake_plan = type("Plan", (), {"report": {"speed": 3}, "needles": []})()
+    fake_patch = type("Patch", (), {"section": "interior", "subsection": 0})()
+    interior = _quad_section(
+        "interior",
+        [(-0.1, 0.7, -0.7), (0.1, 0.7, -0.7), (0.1, 0.8, -0.7), (-0.1, 0.8, -0.7)],
+        materials=("digital_gauge",),
+    )
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "dash_media").mkdir()
+        car_dir = root / "AST_DB9_05"
+        (car_dir / "digitalgauge").mkdir(parents=True)
+        (car_dir / "digitalgauge" / "dash_AST_DB9_05.bsg").write_bytes(b"")
+        with (
+            patch("dsfforza.convert.dash_scene.Dash", FakeDash),
+            patch("dsfforza.convert.cockpit.displays.display_patches", return_value=[fake_patch]),
+            patch("dsfforza.convert.digital_dash._turning", return_value={}),
+            patch("dsfforza.convert.digital_dash.build_plan", return_value=fake_plan) as mock_build,
+        ):
+            plan, rep, _ = displays.digital_displays({"interior": interior}, (0, 0.75, 0), car_dir, forza=None)
+        assert plan is fake_plan
+        assert rep["provides"] == ["speed"]
+        assert mock_build.call_args.args[2] == 0.0
+
+
+def test_fit_resolves_adjacent_gamedb_when_gamedbs_empty():
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "gamedb.slt"
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE Data_Car (
+                Id INT, MediaName TEXT,
+                FrontTireWidthMM REAL, FrontTireAspect REAL, FrontWheelDiameterIN REAL,
+                RearTireWidthMM REAL, RearTireAspect REAL, RearWheelDiameterIN REAL,
+                BodyAeroLongitudinalDrag REAL, GameDragScale REAL, GameTorqueScale REAL,
+                SimPeakPower REAL
+            );
+            CREATE TABLE CameraOverrides (CarId INT, CamCockpitOffsetX REAL, CamCockpitOffsetY REAL, CamCockpitOffsetZ REAL);
+            CREATE TABLE List_UpgradeEngine (Ordinal INT, EngineID INT, IsStock INT);
+            CREATE TABLE List_UpgradeEngineCamshaft (EngineID INT, RedlineRPM REAL, TorqueCurveMaxRPM REAL, IsStock INT);
+            CREATE TABLE List_UpgradeDrivetrain (Ordinal INT, DrivetrainID INT, IsStock INT);
+            CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT);
+            CREATE TABLE List_UpgradeDrivetrainTransmission (
+                DrivetrainID INT, IsStock INT, NumGears INT, FinalDriveRatio REAL,
+                GearRatio1 REAL, GearRatio2 REAL, CVTShiftTime REAL
+            );
+            CREATE TABLE List_UpgradeCarBody (Ordinal INT, CarBodyID INT, IsStock INT);
+            INSERT INTO Data_Car VALUES (1, 'TEST_CAR', 225, 45, 17, 255, 40, 17, 650.0, 1.0, 1.0, 2200.0);
+            INSERT INTO List_UpgradeEngine VALUES (1, 10, 1);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (10, 8000.0, 9000.0, 1);
+            INSERT INTO List_UpgradeDrivetrain VALUES (1, 100, 1);
+            INSERT INTO Data_Drivetrain VALUES (100, 2);
+            INSERT INTO List_UpgradeDrivetrainTransmission VALUES (100, 1, 3, 4.0, 2.0, 0.8, -1.0);
+            """
+        )
+        con.commit()
+        con.close()
+
+        wheel = _wheel_disc((0.3, 0.7, -0.5), (0.0, 0.0, 1.0), 0.17)
+        wheel.name = "steering_wheel"
+        # Build a non-stub interior (>1000 tris, >0.5 m extent) + a 0-tick tach needle.
+        big = _quad_section("interior", [(-0.8, 0.0, -1.2), (0.8, 0.0, -1.2), (0.8, 1.2, 0.2), (-0.8, 1.2, 0.2)])
+        big.subsections[0].indices = [0, 1, 2, 0, 2, 3] * 600
+        sections = [big, wheel] + [_needle_pose(f"tach_{k}", d) for k, d in (("min", 0), ("mid", 120), ("max", 240))]
+        car_dir = Path(tmp) / "TEST_CAR"
+        car_dir.mkdir()
+        with patch("dsfforza.convert.paint.find_gamedb", return_value=db):
+            cf = cockpit.fit(sections, "TEST_CAR", [], folder=car_dir)
+        assert cf.calibration["tach"].dial_max == 9000.0
+        # When no gamedb is found anywhere, a 0-tick needle raises explicitly instead of
+        # silently keeping the donor's sweep.
+        with patch("dsfforza.convert.paint.find_gamedb", return_value=None):
+            try:
+                cockpit.fit(sections, "TEST_CAR", [], folder=car_dir)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError when no gamedb is available for a 0-tick needle")

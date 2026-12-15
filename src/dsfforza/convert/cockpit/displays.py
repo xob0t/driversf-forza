@@ -15,7 +15,6 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit.geometry import (
     DIGITAL_TECHNIQUES,
     DISPLAY_FACE,
-    FALLBACK_DIAL_MAX,
     GAUGE_IDS,
     GAUGE_UNITS,
     CockpitFit,
@@ -592,7 +591,13 @@ def digital_displays(
         return None, {"skipped": "no display off the steering wheel", **moved}, {}
     try:
         dash = dash_scene.Dash(own[0].with_suffix(""), media)
-        redline = getattr(forza, "redline", 0.0) or FALLBACK_DIAL_MAX["tach"]
+        redline = getattr(forza, "redline", 0.0) or dash.number("TACH_MAX")
+        needs_rpm = (
+            any(dash.bound(k) is not None for k in digital_dash.RPM_METERS)
+            or "tach" in digital_dash._turning(dash).values()
+        )
+        if needs_rpm and not redline:
+            return None, {"skipped": "no redline or TACH_MAX"}, {}
         plan = digital_dash.build_plan(dash, patches, redline)
     except Exception as error:  # noqa: BLE001 - a scene this decoder can't draw: logged (convert_interior), the display stays
         return None, {"skipped": f"{type(error).__name__}: {error}"[:200]}, {}

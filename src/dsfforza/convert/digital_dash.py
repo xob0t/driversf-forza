@@ -960,10 +960,12 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
     the scene turns it about, at the scene's degrees per rpm or speed unit (mph or km/h:
     build_plan turns them into the gauge's, gauge_scale). Returns ([needle dicts], the
     elements they are made of)."""
-    speed_max = dash.number("SPEED_MAX") or 200.0
+    # Forza's CDigitalGauge (FM4 0x824f4904) reads LONG_MAX_SPEED (SPEED_MAX) directly
+    # from the Anark scene with no default; all 8 turning speed needles define it.
+    speed_max = dash.number("SPEED_MAX")
     found, elements = [], set()
     for element, family in _turning(dash).items():
-        if any(n["family"] == family for n in found):
+        if any(n["family"] == family for n in found) or (family == "speed" and not speed_max):
             continue
         _rest_state(dash, tach_max)
         img = _layer_tree(dash, element, view)
@@ -1003,8 +1005,8 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
             continue
         pivot = (fixed[0] + RT_W / 2, RT_H / 2 - fixed[1])  # render-target pixels
         # Angles from the rest pose, unwrapped step by step; DSF's needle is linear, so
-        # fit angle = rest + rate x value over the upper three quarters (the range
-        # driven in; non-linear faces such as the LFA's are off below it).
+        # fit unweighted OLS angle = rest + rate x value over the full 0..top range
+        # (matching cockpit.geometry.calibrate_gauge).
         angles, last = [], 0.0
         for q in poses:
             a_ = turn(pose0, q)
@@ -1014,8 +1016,7 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
                 a_ += 2 * math.pi
             angles.append(a_)
             last = a_
-        sel = [k for k, v in enumerate(values) if v >= 0.25 * top]
-        xs_, ys_ = np.array([values[k] for k in sel]), np.array([angles[k] for k in sel])
+        xs_, ys_ = np.array([0.0, *values]), np.array([0.0, *angles])
         rate, rest = np.polyfit(xs_, ys_, 1)
         full = rate * top
         p = next((q for q in patches if q.contains(*pivot)), None)
