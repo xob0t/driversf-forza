@@ -1064,6 +1064,11 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
 def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
     """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
     (pixel index y * width + x, 1 / z there, triangle index)."""
+    from dsfforza import _accel
+
+    fast = _accel.car_render_fragments(sx, sy, sw, width, height)
+    if fast is not None:
+        return fast
     ks, ws, ts = [], [], []
     for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk):
         ks.append(k)
@@ -1120,6 +1125,47 @@ def _raster_opaque(
     """Stream opaque triangles `tri_ids` into `(depth, tri)` largest-tiles-first with early z-reject."""
     if not len(tri_ids):
         return
+    from dsfforza import _accel
+
+    if not has_alpha_test:
+        if _accel.car_render_opaque(
+            sx,
+            sy,
+            sw,
+            tri_ids,
+            back,
+            view.width,
+            view.height,
+            BACK_FACE_BIAS,
+            depth,
+            tri,
+            bias_ctx=bias_ctx,
+            int_bias=INTERIOR_BIAS,
+            lens_bias=INTERIOR_LENS_BIAS,
+        ):
+            return
+    else:
+        tested = np.array([m.alpha_test and m.texture is not None for m in scene.materials])
+        is_at = tested[scene.mat[tri_ids]]
+        non_at = tri_ids[~is_at]
+        if len(non_at) and _accel.car_render_opaque(
+            sx,
+            sy,
+            sw,
+            non_at,
+            back,
+            view.width,
+            view.height,
+            BACK_FACE_BIAS,
+            depth,
+            tri,
+            bias_ctx=bias_ctx,
+            int_bias=INTERIOR_BIAS,
+            lens_bias=INTERIOR_LENS_BIAS,
+        ):
+            tri_ids = tri_ids[is_at]
+            if not len(tri_ids):
+                return
     for fk, fw, local_t in _iter_fragments(
         sx[tri_ids], sy[tri_ids], sw[tri_ids], view.width, view.height, largest_first=True
     ):
@@ -1227,9 +1273,11 @@ class _View:
 
     def project(self, p: np.ndarray):
         d = p - self.eye
-        z = d @ self.fwd
-        x = self.width / 2 + self.focal * (d @ self.right) / z
-        y = self.height / 2 - self.focal * (d @ self.up) / z
+        z = (d[..., 0] * self.fwd[0] + d[..., 1] * self.fwd[1]) + d[..., 2] * self.fwd[2]
+        xr = (d[..., 0] * self.right[0] + d[..., 1] * self.right[1]) + d[..., 2] * self.right[2]
+        yu = (d[..., 0] * self.up[0] + d[..., 1] * self.up[1]) + d[..., 2] * self.up[2]
+        x = self.width / 2 + self.focal * xr / z
+        y = self.height / 2 - self.focal * yu / z
         return x, y, z
 
     def rays(self, k: np.ndarray) -> np.ndarray:
@@ -1261,14 +1309,38 @@ def _barycentrics(view: _View, sx, sy, sw, k: np.ndarray, tri: np.ndarray) -> np
 
 def _surface(scene: Scene, view: _View, sx, sy, sw, k: np.ndarray, tri: np.ndarray):
     """Interpolated attributes at pixels k on triangles tri: (normal, uv, ao, view ray)."""
+    from dsfforza import _accel
+
+    fast = _accel.car_render_surface(
+        sx,
+        sy,
+        sw,
+        scene.nrm,
+        scene.uv,
+        scene.ao,
+        k,
+        tri,
+        view.fwd,
+        view.right,
+        view.up,
+        view.width,
+        view.height,
+        view.focal,
+    )
+    if fast is not None:
+        return fast
     lam = _barycentrics(view, sx, sy, sw, k, tri)
-    n = np.einsum("nc,nci->ni", lam, scene.nrm[tri])
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
-    uv = np.einsum("nc,nci->ni", lam, scene.uv[tri])
-    ao = np.einsum("nc,nc->n", lam, scene.ao[tri])
+    l0, l1, l2 = lam[:, 0:1], lam[:, 1:2], lam[:, 2:3]
+    nt = scene.nrm[tri]
+    n = (l0 * nt[:, 0] + l1 * nt[:, 1]) + l2 * nt[:, 2]
+    n /= np.maximum(np.sqrt((n[:, 0] ** 2 + n[:, 1] ** 2) + n[:, 2] ** 2)[:, None], 1e-9)
+    ut = scene.uv[tri]
+    uv = (l0 * ut[:, 0] + l1 * ut[:, 1]) + l2 * ut[:, 2]
+    at = scene.ao[tri]
+    ao = (lam[:, 0] * at[:, 0] + lam[:, 1] * at[:, 1]) + lam[:, 2] * at[:, 2]
     ray = view.rays(k)
     # Double-sided: the normal faces the camera.
-    flip = np.einsum("ni,ni->n", n, ray) > 0
+    flip = ((n[:, 0] * ray[:, 0] + n[:, 1] * ray[:, 1]) + n[:, 2] * ray[:, 2]) > 0
     n[flip] *= -1
     return n, uv, ao, ray
 
@@ -1407,21 +1479,31 @@ def _alpha_cut(scene: Scene, view: _View, sx, sy, sw, k, w, t):
 def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     """The frame's ID buffer: nearest opaque triangle per pixel and the see-through
     layers in front of it."""
+    from dsfforza import _accel
+
     width, height = view.width, view.height
-    sx, sy, sz = view.project(scene.pos)
-    ok = sz.min(axis=1) > 1e-3
-    sw = np.where(ok[:, None], 1 / np.maximum(sz, 1e-3), 0)
+    proj = _accel.car_render_project(
+        scene.pos, scene.nrm, view.eye, view.fwd, view.right, view.up, width, height, view.focal
+    )
+    if proj is not None:
+        sx, sy, sw, ok, back = proj
+    else:
+        sx, sy, sz = view.project(scene.pos)
+        ok = sz.min(axis=1) > 1e-3
+        sw = np.where(ok[:, None], 1 / np.maximum(sz, 1e-3), 0)
+        # Surfaces are drawn from both sides, but a back face loses a tie: a panel's
+        # underside (paint, on the engine-bay picture: damage.md) lies on the panel itself
+        # and the game culls it.
+        centre = ((scene.pos[:, 0] + scene.pos[:, 1]) + scene.pos[:, 2]) / np.float32(3.0)
+        nmean = ((scene.nrm[:, 0] + scene.nrm[:, 1]) + scene.nrm[:, 2]) / np.float32(3.0)
+        cd = centre - view.eye
+        back = ((nmean[:, 0] * cd[:, 0] + nmean[:, 1] * cd[:, 1]) + nmean[:, 2] * cd[:, 2]) > 0
     size = width * height
     glass = scene.transparent
     opaque_t = np.flatnonzero(ok & ~glass)
     glass_t = np.flatnonzero(ok & glass)
     gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height)
     gt = glass_t[gt]
-    # Surfaces are drawn from both sides, but a back face loses a tie: a panel's
-    # underside (paint, on the engine-bay picture: damage.md) lies on the panel itself
-    # and the game culls it.
-    centre = scene.pos.mean(axis=1)
-    back = np.einsum("ni,ni->n", scene.nrm.mean(axis=1), centre - view.eye) > 0
     has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
     depth = np.full(size, -np.inf, np.float32)
     tri = np.full(size, _MAX_TRI, np.int64)
@@ -1690,15 +1772,36 @@ def _shade_lens(mat: Material, light, n, uv, ray, occlusion, lighting: Lighting,
 
 def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
     """Soft contact shadow alpha where the view ray meets the floor under the car."""
+    from dsfforza import _accel
+
+    half = (view.hi - view.lo) / 2
+    cx, cz = float(view.centre[0]), float(view.centre[2])
+    soft = 0.28  # m; TODO(fit, #550): the footprint (0.92, 0.95) and softness are chosen
+    fast = _accel.car_render_shadow(
+        k,
+        view.eye,
+        view.fwd,
+        view.right,
+        view.up,
+        view.width,
+        view.height,
+        view.focal,
+        view.ground,
+        cx,
+        cz,
+        float(half[0] * 0.92),
+        float(half[2] * 0.95),
+        soft,
+        SHADOW_ALPHA,
+    )
+    if fast is not None:
+        return fast
     ray = view.rays(k)
     t = (view.ground - view.eye[1]) / np.minimum(ray[:, 1], -1e-6)
     hit = view.eye[None] + ray * t[:, None]
-    half = (view.hi - view.lo) / 2
-    cx, cz = view.centre[0], view.centre[2]
     dx = np.abs(hit[:, 0] - cx) - half[0] * 0.92
     dz = np.abs(hit[:, 2] - cz) - half[2] * 0.95
     outside = np.hypot(np.clip(dx, 0, None), np.clip(dz, 0, None)) + np.minimum(np.maximum(dx, dz), 0)
-    soft = 0.28  # m; TODO(fit, #550): the footprint (0.92, 0.95) and softness are chosen
     a = np.clip(0.5 - outside / soft, 0, 1)
     a = a * a * (3 - 2 * a)
     return np.where(t > 0, a * SHADOW_ALPHA, 0.0)

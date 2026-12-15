@@ -754,6 +754,16 @@ def _joined_centre(records, reach: dict) -> None:
 
 def _single_link(points, gap: float) -> list[list[int]]:
     """Indices of `points` grouped so that points closer than `gap` share a group."""
+    if not points:
+        return []
+    from dsfforza import _accel
+
+    roots = _accel.single_link(points, gap)
+    if roots is not None:
+        groups: dict[int, list[int]] = {}
+        for i, r in enumerate(roots.tolist()):
+            groups.setdefault(r, []).append(i)
+        return list(groups.values())
     cells: dict[tuple, list[int]] = {}
     for i, p in enumerate(points):
         cells.setdefault(tuple(int(math.floor(c / gap)) for c in p), []).append(i)

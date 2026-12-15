@@ -1,0 +1,278 @@
+#include "accel.h"
+
+#include <algorithm>
+#include <cmath>
+
+// Stream _surface_points of `tris` directly into all `n_views` depth buffers without allocating
+// intermediate point arrays. Matches trim_art._fill_occ_views bit-for-bit.
+// view_axes_idx: (n_views, 3) int32 [di, ri, ui]
+// view_axes_sgn: (n_views, 3) double [sd, sr, su]
+// view_x0, view_y0: (n_views,) double
+// view_w, view_h: (n_views,) int32
+// view_bufs: (n_views,) double* (each w*h initialized to +inf)
+DSFF_API void dsff_trim_fill_views(
+    const double* tris,
+    int64_t n_tris,
+    double spacing,
+    double inv_px,
+    int32_t n_axes,
+    const double* axis_vecs,
+    int32_t n_views,
+    const int32_t* view_axes_idx,
+    const double* view_axes_sgn,
+    const double* view_x0,
+    const double* view_y0,
+    const int32_t* view_w,
+    const int32_t* view_h,
+    double* const* view_bufs
+) {
+    const double inv_sp = 1.0 / spacing;
+    double ax_val[32];
+    int8_t ax_kind[32];
+    double ax_vx[32], ax_vy[32], ax_vz[32];
+    for (int32_t ai = 0; ai < n_axes; ++ai) {
+        const double* v = axis_vecs + ai * 3;
+        ax_vx[ai] = v[0];
+        ax_vy[ai] = v[1];
+        ax_vz[ai] = v[2];
+        if (v[0] == 1.0 && v[1] == 0.0 && v[2] == 0.0) ax_kind[ai] = 0;
+        else if (v[0] == 0.0 && v[1] == 1.0 && v[2] == 0.0) ax_kind[ai] = 1;
+        else if (v[0] == 0.0 && v[1] == 0.0 && v[2] == 1.0) ax_kind[ai] = 2;
+        else ax_kind[ai] = 3;
+    }
+    struct ViewInfo {
+        int32_t di, ri, ui;
+        double neg_sd, sr, su;
+        double x0, y0;
+        int32_t w, h;
+        double* buf;
+    };
+    ViewInfo views_stack[64];
+    ViewInfo* views = n_views <= 64
+        ? views_stack
+        : static_cast<ViewInfo*>(std::malloc(static_cast<size_t>(n_views) * sizeof(ViewInfo)));
+    if (!views) return;
+    for (int32_t vi = 0; vi < n_views; ++vi) {
+        views[vi].di = view_axes_idx[vi * 3 + 0];
+        views[vi].ri = view_axes_idx[vi * 3 + 1];
+        views[vi].ui = view_axes_idx[vi * 3 + 2];
+        views[vi].neg_sd = -view_axes_sgn[vi * 3 + 0];
+        views[vi].sr = view_axes_sgn[vi * 3 + 1];
+        views[vi].su = view_axes_sgn[vi * 3 + 2];
+        views[vi].x0 = view_x0[vi];
+        views[vi].y0 = view_y0[vi];
+        views[vi].w = view_w[vi];
+        views[vi].h = view_h[vi];
+        views[vi].buf = view_bufs[vi];
+    }
+
+    for (int64_t ti = 0; ti < n_tris; ++ti) {
+        const double* tr = tris + ti * 9;
+        const double* t0 = tr + 0;
+        const double* t1 = tr + 3;
+        const double* t2 = tr + 6;
+        const double d0x = t1[0] - t0[0], d0y = t1[1] - t0[1], d0z = t1[2] - t0[2];
+        const double d1x = t2[0] - t1[0], d1y = t2[1] - t1[1], d1z = t2[2] - t1[2];
+        const double d2x = t0[0] - t2[0], d2y = t0[1] - t2[1], d2z = t0[2] - t2[2];
+        const double l0 = std::sqrt(d0x * d0x + d0y * d0y + d0z * d0z);
+        const double l1 = std::sqrt(d1x * d1x + d1y * d1y + d1z * d1z);
+        const double l2 = std::sqrt(d2x * d2x + d2y * d2y + d2z * d2z);
+        const int k = (l0 >= l1 && l0 >= l2) ? 0 : (l1 >= l2 ? 1 : 2);
+        const double* a = tr + k * 3;
+        const double* b = tr + ((k + 1) % 3) * 3;
+        const double* c = tr + ((k + 2) % 3) * 3;
+        const double base = (k == 0) ? l0 : (k == 1 ? l1 : l2);
+        const double abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+        const double acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+        const double cx = aby * acz - abz * acy;
+        const double cy = abz * acx - abx * acz;
+        const double cz = abx * acy - aby * acx;
+        const double denom = base > 1e-12 ? base : 1e-12;
+        const double height = std::sqrt(cx * cx + cy * cy + cz * cz) / denom;
+        int32_t k1 = static_cast<int32_t>(std::ceil(base * inv_sp));
+        if (k1 < 1) k1 = 1;
+        else if (k1 > 400) k1 = 400;
+        int32_t k2 = static_cast<int32_t>(std::ceil(height * inv_sp));
+        if (k2 < 1) k2 = 1;
+        else if (k2 > 400) k2 = 400;
+        const double k1_d = static_cast<double>(k1);
+        const double k2_d = static_cast<double>(k2);
+
+        for (int32_t q = 0; q <= k2; ++q) {
+            const double tv = static_cast<double>(q) / k2_d;
+            const double omt = 1.0 - tv;
+            const double ctx = c[0] * tv, cty = c[1] * tv, ctz = c[2] * tv;
+            for (int32_t rem = 0; rem <= k1; ++rem) {
+                const double sv = static_cast<double>(rem) / k1_d;
+                const double px = (abx * sv + a[0]) * omt + ctx;
+                const double py = (aby * sv + a[1]) * omt + cty;
+                const double pz = (abz * sv + a[2]) * omt + ctz;
+
+                for (int32_t ai = 0; ai < n_axes; ++ai) {
+                    const int8_t kind = ax_kind[ai];
+                    if (kind == 0) ax_val[ai] = px;
+                    else if (kind == 1) ax_val[ai] = py;
+                    else if (kind == 2) ax_val[ai] = pz;
+                    else ax_val[ai] = (px * ax_vx[ai] + py * ax_vy[ai]) + pz * ax_vz[ai];
+                }
+                for (int32_t vi = 0; vi < n_views; ++vi) {
+                    const ViewInfo& vw = views[vi];
+                    const double x_rel = vw.sr * ax_val[vw.ri] - vw.x0;
+                    const double y_rel = vw.su * ax_val[vw.ui] - vw.y0;
+                    int32_t ix = static_cast<int32_t>(x_rel * inv_px);
+                    int32_t iy = static_cast<int32_t>(y_rel * inv_px);
+                    const int32_t w = vw.w;
+                    const int32_t h = vw.h;
+                    if (ix < 0) ix = 0;
+                    else if (ix >= w) ix = w - 1;
+                    if (iy < 0) iy = 0;
+                    else if (iy >= h) iy = h - 1;
+                    const double z_val = vw.neg_sd * ax_val[vw.di];
+                    double& cell = vw.buf[static_cast<int64_t>(iy) * w + ix];
+                    if (z_val < cell) cell = z_val;
+                }
+            }
+        }
+    }
+    if (views != views_stack) std::free(views);
+}
+
+// Batch classify_texels over all n_tris of one subsection.
+// every: (M, ncols) int16 where ncols is 4 or 6; offsets: (n_tris + 1,) int64.
+// scale_lut: (256,) double mapping raw int 0..255 -> fm.scale_texels(val, scale).
+// out_cls: (n_tris,) int8: 0=None, 1=ART, 2=METAL, 3=DETAIL, 4=GREY.
+DSFF_API int32_t dsff_trim_classify_batch(
+    const int16_t* every,
+    int32_t ncols,
+    const int64_t* offsets,
+    int64_t n_tris,
+    int32_t alpha_opaque,
+    double art_min_opaque,
+    double art_min_level,
+    double detail_min_level,
+    double detail_min_spread,
+    double grey_min_level,
+    int32_t is_metal_word,
+    double metal_max_chroma,
+    double metal_max_spread,
+    double metal_max_level,
+    const double* scale_lut,
+    int8_t* out_cls
+) {
+    PodBuf<double> hi_buf;
+    PodBuf<double> sp_buf;
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const int64_t s = offsets[k];
+        const int64_t e = offsets[k + 1];
+        const int64_t total = e - s;
+        if (total <= 0) {
+            out_cls[k] = 0;
+            continue;
+        }
+        int64_t n_op = 0;
+        double sum_raw[3] = {0.0, 0.0, 0.0};
+        double sum_sc[3] = {0.0, 0.0, 0.0};
+        for (int64_t i = s; i < e; ++i) {
+            const int16_t* row = every + i * ncols;
+            if (row[3] >= alpha_opaque) {
+                ++n_op;
+                const int r0 = row[0], r1 = row[1], r2 = row[2];
+                sum_raw[0] += r0;
+                sum_raw[1] += r1;
+                sum_raw[2] += r2;
+                sum_sc[0] += scale_lut[r0 < 0 ? 0 : (r0 > 255 ? 255 : r0)];
+                sum_sc[1] += scale_lut[r1 < 0 ? 0 : (r1 > 255 ? 255 : r1)];
+                sum_sc[2] += scale_lut[r2 < 0 ? 0 : (r2 > 255 ? 255 : r2)];
+            }
+        }
+        if (n_op == 0 || static_cast<double>(n_op) < art_min_opaque * static_cast<double>(total)) {
+            out_cls[k] = 0;
+            continue;
+        }
+        const double n_op_d = static_cast<double>(n_op);
+        const double m_raw0 = sum_raw[0] / n_op_d;
+        const double m_raw1 = sum_raw[1] / n_op_d;
+        const double m_raw2 = sum_raw[2] / n_op_d;
+        const double raw_max = std::max(std::max(m_raw0, m_raw1), m_raw2);
+
+        if (raw_max >= art_min_level) {
+            bool metal = is_metal_word != 0;
+            if (!metal) {
+                const double raw_min = std::min(std::min(m_raw0, m_raw1), m_raw2);
+                if ((raw_max - raw_min) <= metal_max_chroma && raw_max < metal_max_level) {
+                    double lum_sum = 0.0;
+                    for (int64_t i = s; i < e; ++i) {
+                        const int16_t* row = every + i * ncols;
+                        if (row[3] >= alpha_opaque) {
+                            lum_sum += (row[0] * 0.299 + row[1] * 0.587) + row[2] * 0.114;
+                        }
+                    }
+                    const double lum_mean = lum_sum / n_op_d;
+                    double var_sum = 0.0;
+                    for (int64_t i = s; i < e; ++i) {
+                        const int16_t* row = every + i * ncols;
+                        if (row[3] >= alpha_opaque) {
+                            const double lum = (row[0] * 0.299 + row[1] * 0.587) + row[2] * 0.114;
+                            const double diff = lum - lum_mean;
+                            var_sum += diff * diff;
+                        }
+                    }
+                    if (std::sqrt(var_sum / n_op_d) <= metal_max_spread) {
+                        metal = true;
+                    }
+                }
+            }
+            if (metal) {
+                out_cls[k] = 2; // METAL
+                continue;
+            }
+        }
+
+        const double level = std::max(std::max(sum_sc[0] / n_op_d, sum_sc[1] / n_op_d), sum_sc[2] / n_op_d);
+        if (level >= art_min_level) {
+            out_cls[k] = 1; // ART
+            continue;
+        }
+
+        if (ncols >= 6) {
+            hi_buf.len = 0;
+            sp_buf.len = 0;
+            if (!hi_buf.reserve(n_op) || !sp_buf.reserve(n_op)) {
+                hi_buf.destroy();
+                sp_buf.destroy();
+                return -1;
+            }
+            for (int64_t i = s; i < e; ++i) {
+                const int16_t* row = every + i * ncols;
+                if (row[3] >= alpha_opaque) {
+                    const int r4 = row[4], r5 = row[5];
+                    const double hv = scale_lut[r4 < 0 ? 0 : (r4 > 255 ? 255 : r4)];
+                    const double lv = scale_lut[r5 < 0 ? 0 : (r5 > 255 ? 255 : r5)];
+                    hi_buf.data[hi_buf.len++] = hv;
+                    sp_buf.data[sp_buf.len++] = hv - lv;
+                }
+            }
+            auto median_of = [](double* arr, int64_t len) -> double {
+                const int64_t mid = len / 2;
+                std::nth_element(arr, arr + mid, arr + len);
+                if (len & 1) return arr[mid];
+                const double upper = arr[mid];
+                double lower = arr[0];
+                for (int64_t i = 1; i < mid; ++i) {
+                    if (arr[i] > lower) lower = arr[i];
+                }
+                return 0.5 * (lower + upper);
+            };
+            if (median_of(hi_buf.data, hi_buf.len) >= detail_min_level &&
+                median_of(sp_buf.data, sp_buf.len) >= detail_min_spread) {
+                out_cls[k] = 3; // DETAIL
+                continue;
+            }
+        }
+
+        out_cls[k] = (level >= grey_min_level) ? 4 : 0; // GREY or None
+    }
+    hi_buf.destroy();
+    sp_buf.destroy();
+    return 0;
+}

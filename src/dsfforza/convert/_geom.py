@@ -220,6 +220,12 @@ def triangle_texels(image, pts):
 def triangles_texels(image, pts):
     """triangle_texels of many triangles (triangles_cells): the RGBA rows of all of them one
     after the other and the offsets where each triangle's start."""
+    from dsfforza import _accel
+
+    fast = _accel.triangles_texels(image, pts)
+    if fast is not None:
+        rows, offsets = fast
+        return rows.astype(int), offsets
     ys, xs, offsets = triangles_cells(image.shape, pts)
     return image[ys, xs].astype(int), offsets
 

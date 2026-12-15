@@ -645,23 +645,27 @@ class Canvas:
     def to_px(self, x, y):
         return (x + PRES_W / 2) * self.scale - self.ox, (PRES_H / 2 - y) * self.scale - self.oy
 
-    def blend(self, y0, x0, rgb, a, *, premul: bool = False):
+    def _clip_layer(self, y0: int, x0: int, rgb, a):
         h, w = a.shape
-        if self.clip is not None:
-            cx0, cx1, cy0, cy1 = self.clip
-            ny0 = y0 if y0 >= cy0 else cy0
-            ny1 = y0 + h if y0 + h <= cy1 else cy1
-            nx0 = x0 if x0 >= cx0 else cx0
-            nx1 = x0 + w if x0 + w <= cx1 else cx1
-            if ny1 <= ny0 or nx1 <= nx0:
-                return
-            if ny0 != y0 or ny1 != y0 + h or nx0 != x0 or nx1 != x0 + w:
-                sy0, sy1 = ny0 - y0, ny1 - y0
-                sx0, sx1 = nx0 - x0, nx1 - x0
-                rgb = rgb[sy0:sy1, sx0:sx1]
-                a = a[sy0:sy1, sx0:sx1]
-                y0, x0 = ny0, nx0
-                h, w = ny1 - ny0, nx1 - nx0
+        if self.clip is None:
+            return y0, x0, h, w, rgb, a
+        cx0, cx1, cy0, cy1 = self.clip
+        ny0 = max(y0, cy0)
+        ny1 = min(y0 + h, cy1)
+        nx0 = max(x0, cx0)
+        nx1 = min(x0 + w, cx1)
+        if ny1 <= ny0 or nx1 <= nx0:
+            return None
+        if ny0 != y0 or ny1 != y0 + h or nx0 != x0 or nx1 != x0 + w:
+            rgb = rgb[ny0 - y0 : ny1 - y0, nx0 - x0 : nx1 - x0]
+            a = a[ny0 - y0 : ny1 - y0, nx0 - x0 : nx1 - x0]
+        return ny0, nx0, ny1 - ny0, nx1 - nx0, rgb, a
+
+    def blend(self, y0, x0, rgb, a, *, premul: bool = False):
+        clipped = self._clip_layer(y0, x0, rgb, a)
+        if clipped is None:
+            return
+        y0, x0, h, w, rgb, a = clipped
         empty = self.rows[0] >= self.rows[1]
         self.rows = (min(self.rows[0], y0), max(self.rows[1], y0 + h))
         by0 = y0 - self.buf_y0
@@ -693,6 +697,11 @@ class Canvas:
             return
         if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
             return
+        from dsfforza import _accel
+
+        dst_a = self.alpha[by0 : by0 + h, bx0 : bx0 + w] if self.alpha is not None else None
+        if _accel.dash_blend(dst, dst_a, rgb, a, premul=premul):
+            return
         inv = np.float32(1.0) - a
         dst *= inv[..., None]
         if premul:
@@ -719,6 +728,12 @@ class Canvas:
             return
         empty = self.rows[0] >= self.rows[1]
         self.rows = (min(self.rows[0], int(py.min())), max(self.rows[1], int(py.max()) + 1))
+        from dsfforza import _accel
+
+        if _accel.dash_blend_sparse(
+            self.rgb, self.alpha, self.buf_y0, self.buf_x0, py, px, rgb_val, cov_val, empty=empty
+        ):
+            return
         by = py - self.buf_y0 if self.buf_y0 else py
         bx = px - self.buf_x0 if self.buf_x0 else px
         if empty:
@@ -810,6 +825,48 @@ class Canvas:
             y0, y1 = max(y0, cy0), min(y1, cy1)
             if x1 <= x0 or y1 <= y0:
                 return
+        if tex is not None:
+            Ai = np.linalg.inv(mat)
+            if Ai[0, 1] == 0.0 and Ai[1, 0] == 0.0:
+                col = np.array(colour, np.float32)
+                op_a = float(np.float32(col[3] * op))
+                if op_a == 0.0:
+                    return
+                if 0.0 < op_a <= 1.0:
+                    wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
+                    wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
+                    u_1d = (wx_1d * Ai[0, 0] + 50.0) / 100.0
+                    v_1d = (wy_1d * Ai[1, 1] + 50.0) / 100.0
+                    ix = np.flatnonzero((u_1d >= 0.0) & (u_1d <= 1.0))
+                    iy = np.flatnonzero((v_1d >= 0.0) & (v_1d <= 1.0))
+                    if not len(ix) or not len(iy):
+                        return
+                    ix0, ix1 = int(ix[0]), int(ix[-1]) + 1
+                    iy0, iy1 = int(iy[0]), int(iy[-1]) + 1
+                    nx0, ny0 = x0 + ix0, y0 + iy0
+                    u_f = u_1d[ix0:ix1].astype(np.float32)
+                    v_f = v_1d[iy0:iy1].astype(np.float32)
+                    if isinstance(tex, tuple):
+                        _, img, (pu, pv, su, sv) = tex
+                        tu = np.float32(su) * (u_f + np.float32(pu))
+                        tv = np.float32(1.0) - np.float32(sv) * (v_f + np.float32(pv))
+                    else:
+                        img = tex
+                        tu = u_f
+                        tv = np.float32(1.0) - v_f
+                    by0, bx0 = ny0 - self.buf_y0, nx0 - self.buf_x0
+                    nh, nw = len(tv), len(tu)
+                    if by0 >= 0 and bx0 >= 0 and by0 + nh <= self.rgb.shape[0] and bx0 + nw <= self.rgb.shape[1]:
+                        from dsfforza import _accel
+
+                        dst_rgb = self.rgb[by0 : by0 + nh, bx0 : bx0 + nw]
+                        dst_a = self.alpha[by0 : by0 + nh, bx0 : bx0 + nw] if self.alpha is not None else None
+                        hit = _accel.dash_quad_blend_sep(dst_rgb, dst_a, img, tu, tv, col[:3], op_a)
+                        if hit is not None:
+                            hy0, hy1 = hit
+                            if hy1 > hy0:
+                                self.rows = (min(self.rows[0], ny0 + hy0), max(self.rows[1], ny0 + hy1))
+                            return
         w = x1 - x0
         strip = max(1, 262_144 // max(1, w))
         for sy0 in range(y0, y1, strip):
@@ -1040,9 +1097,18 @@ class Canvas:
             return
         c0 = self.buf_x0 // ss - ox_out
         c1 = c0 + w
+        by0 = self.buf_y0
+        if not alpha and ss in (1, 2):
+            from dsfforza import _accel
+
+            src_view = self.rgb[r0 * ss - by0 : r1 * ss - by0]
+            dst_view = out[r0 - oy_out : r1 - oy_out, c0:c1]
+            if ss == 1 and _accel.dash_rgb_to_u8(src_view, dst_view) is not None:
+                return
+            if ss == 2 and _accel.dash_write_image_ss2(src_view, dst_view):
+                return
         # Box-filter in bounded row strips so large ss=2 canvases don't allocate hundreds of MiB of temporaries.
         strip_rows = max(1, (1 << 18) // max(1, w))
-        by0 = self.buf_y0
         for s0 in range(r0, r1, strip_rows):
             s1 = min(r1, s0 + strip_rows)
             src0, src1 = s0 * ss - by0, s1 * ss - by0
@@ -1141,6 +1207,11 @@ def _raster_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
 
 def _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
     """Rasterize and deduplicate front-triangle fragments (last triangle wins per pixel)."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_mesh_dedup(tri_arr, px, py, uv, bounds, need_uv=need_uv)
+    if fast is not None:
+        return fast
     mx0, my0, mx1, _my1 = bounds
     frags = _raster_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=need_uv)
     if frags is None:
@@ -1162,6 +1233,11 @@ def _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
 def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a):
     """Shade deduplicated mesh fragments into a sparse layer."""
     if tex is not None:
+        from dsfforza import _accel
+
+        fast = _accel.dash_shade_mesh(ly, lx, u, v, mx0, my0, tex, col3, float(op_a))
+        if fast is not None:
+            return fast
         smp = tex_sample(tex, u, v)
         cov_val = smp[:, 3] * op_a
         rgb_val = (smp[:, :3] * col3) * cov_val[:, None]
@@ -1193,6 +1269,10 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
 def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray) -> None:
     """Vectorized Loop-Blinn curve triangle rasterization into `cov` (exact rasterize_curve parity)."""
     if not len(pts_c):
+        return
+    from dsfforza import _accel
+
+    if _accel.dash_curves_raster(cov, pts_c, uv_c):
         return
     ch, cw = cov.shape
     ax, ay = pts_c[:, 0, 0], pts_c[:, 0, 1]
@@ -1276,6 +1356,11 @@ def _tex_sample_sep(tex, u_1d, v_1d):
         img = tex
         tu = u_1d
         tv = np.float32(1.0) - v_1d
+    from dsfforza import _accel
+
+    fast = _accel.dash_tex_sample_sep(img, tu, tv)
+    if fast is not None:
+        return fast
     h, w = img.shape[:2]
     x = np.clip(tu, np.float32(0.0), np.float32(1.0)) * np.float32(w) - np.float32(0.5)
     y = np.clip(tv, np.float32(0.0), np.float32(1.0)) * np.float32(h) - np.float32(0.5)
@@ -1321,6 +1406,11 @@ def sample_bilinear(tex, u, v, clamp=True):
     if not clamp:  # outside 0..1: transparent (clamp-to-border)
         out = sample_bilinear(tex, u, v)
         return np.where(((u >= 0) & (u <= 1) & (v >= 0) & (v <= 1))[..., None], out, 0.0)
+    from dsfforza import _accel
+
+    fast = _accel.dash_sample_bilinear(tex, u, v)
+    if fast is not None:
+        return fast
     x = np.clip(u, 0, 1) * w - 0.5
     y = np.clip(v, 0, 1) * h - 0.5
     xi = np.floor(x).astype(int)
@@ -1556,9 +1646,11 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
     base_rows = base_cv.rows
     if prefix < len(frames[0]):
         _draw_list(base_cv, dash, frames[0][prefix:])
+    from dsfforza import _accel
+
     base_img = np.zeros((base_cv.H, base_cv.W, 3), np.uint8)
     r0, r1 = min(base_cv.rows[0], base_cv.H), min(base_cv.rows[1], base_cv.H)
-    if r1 > r0:
+    if r1 > r0 and _accel.dash_rgb_to_u8(base_cv.rgb[r0:r1], base_img[r0:r1]) is None:
         base_img[r0:r1] = (np.clip(base_cv.rgb[r0:r1], 0, 1) * 255 + 0.5).astype(np.uint8)
     yield None, base_img
     if len(frames) == 1:
@@ -1568,8 +1660,7 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
             yield None, None
         return
     dx0, dx1, dy0, dy1 = dirty
-    cv = Canvas(width, 1, view, cache, track_alpha=False)
-    cv.clip = dirty
+    cv = Canvas(width, 1, view, cache, track_alpha=False, buf_rect=dirty)
     prev_mid = tuple(keys[0][prefix : len(keys[0]) - suffix])
     prev_crop: np.ndarray | None = base_img[dy0:dy1, dx0:dx1]
     for fr, ks in zip(frames[1:], keys[1:], strict=True):
@@ -1578,14 +1669,16 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
             yield dirty, prev_crop
             continue
         if prefix_crop is not None:
-            cv.rgb[dy0:dy1, dx0:dx1] = prefix_crop
+            cv.rgb[:] = prefix_crop
             cv.rows = base_rows
         else:
-            cv.rgb[dy0:dy1, dx0:dx1] = 0.0
+            cv.rgb.fill(0.0)
             cv.rows = (cv.H, 0)
         if prefix < len(fr):
             _draw_list(cv, dash, fr[prefix:])
-        crop = (np.clip(cv.rgb[dy0:dy1, dx0:dx1], 0, 1) * 255 + 0.5).astype(np.uint8)
+        crop = _accel.dash_rgb_to_u8(cv.rgb)
+        if crop is None:
+            crop = (np.clip(cv.rgb, 0, 1) * 255 + 0.5).astype(np.uint8)
         prev_mid = mid_key
         prev_crop = crop
         yield dirty, crop

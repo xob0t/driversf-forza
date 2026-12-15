@@ -823,6 +823,11 @@ def _neighbours(pos: np.ndarray, radius: float) -> list:
 def _closing(pos: np.ndarray, values: np.ndarray, radius: float) -> np.ndarray:
     """Morphological closing of per-ray values over the lens (max, then min, of the rays
     within `radius` of each): fills dips narrower than the radius, keeps the rim's falloff."""
+    from dsfforza import _accel
+
+    fast = _accel.lenses_closing(pos, values, radius)
+    if fast is not None:
+        return fast
     chunks = _neighbours(pos, radius)
     out = values
     for reduce, fill in ((np.max, -np.inf), (np.min, np.inf)):

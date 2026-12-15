@@ -253,6 +253,12 @@ def decode_ima_arrays(data: bytes, channels: int = 1) -> list:
     if not count:
         return [np.zeros(0, dtype=np.int64) for _ in range(channels)]
     raw = np.frombuffer(data, dtype=np.uint8, count=count * span).reshape(count * channels, BLOCK)
+    from dsfforza import _accel
+
+    fast = _accel.ima_decode_blocks(raw)
+    if fast is not None:
+        out = fast.reshape(count, channels, BLOCK_SAMPLES)
+        return [out[:, ch].ravel() for ch in range(channels)]
     pred = raw[:, :2].copy().view("<i2")[:, 0].astype(np.int64)
     idx = np.minimum(raw[:, 2], 88).astype(np.int64)
     body = raw[:, 4:].astype(np.int64)
@@ -305,6 +311,11 @@ def _encode_blocks(x, start):
     (nibbles (L, 64) with the unused 64th 0, end step index (L,), error (L,))."""
     import numpy as np
 
+    from dsfforza import _accel
+
+    fast = _accel.ima_encode_blocks(x, start)
+    if fast is not None:
+        return fast
     if not _ENC_TABLES:
         _ENC_TABLES.extend(
             (

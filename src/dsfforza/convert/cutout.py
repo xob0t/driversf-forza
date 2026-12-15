@@ -455,24 +455,37 @@ def _blend(corners, pts, point) -> carbin.Vertex:
     area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     wb = ((px - ax) * (cy - ay) - (py - ay) * (cx - ax)) / area
     wc = ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / area
-    w = [max(0.0, 1 - wb - wc), max(0.0, wb), max(0.0, wc)]
-    s = sum(w) or 1.0
-    w = [k / s for k in w]
-
-    def mix(get, n):
-        return tuple(sum(w[k] * get(corners[k])[j] for k in range(3)) for j in range(n))
-
-    normal = mix(lambda v: v.normal, 3)
-    length = math.sqrt(sum(c * c for c in normal)) or 1.0
-    nearest = corners[max(range(3), key=lambda k: w[k])]
+    w0 = 1.0 - wb - wc
+    w0 = max(w0, 0.0)
+    w1 = wb if wb > 0.0 else 0.0
+    w2 = wc if wc > 0.0 else 0.0
+    s = sum((w0, w1, w2)) or 1.0
+    w0 /= s
+    w1 /= s
+    w2 /= s
+    c0, c1, c2 = corners
+    p0, p1, p2 = c0.position, c1.position, c2.position
+    u0, u1, u2 = c0.uv0, c1.uv0, c2.uv0
+    v0, v1, v2 = c0.uv1, c1.uv1, c2.uv1
+    n0, n1, n2 = c0.normal, c1.normal, c2.normal
+    nx = sum((w0 * n0[0], w1 * n1[0], w2 * n2[0]))
+    ny = sum((w0 * n0[1], w1 * n1[1], w2 * n2[1]))
+    nz = sum((w0 * n0[2], w1 * n1[2], w2 * n2[2]))
+    length = math.sqrt(sum((nx * nx, ny * ny, nz * nz))) or 1.0
+    nearest = c0 if (w0 >= w1 and w0 >= w2) else (c1 if w1 >= w2 else c2)
     extra = nearest.extra
     if extra:
-        extra = bytes([min(255, round(sum(w[k] * corners[k].extra[0] for k in range(3))))]) + extra[1:]
+        ao = round(sum((w0 * c0.extra[0], w1 * c1.extra[0], w2 * c2.extra[0])))
+        extra = bytes([255 if ao > 255 else ao]) + extra[1:]
     return carbin.Vertex(
-        mix(lambda v: v.position, 3),
-        mix(lambda v: v.uv0, 2),
-        mix(lambda v: v.uv1, 2),
-        tuple(c / length for c in normal),
+        (
+            sum((w0 * p0[0], w1 * p1[0], w2 * p2[0])),
+            sum((w0 * p0[1], w1 * p1[1], w2 * p2[1])),
+            sum((w0 * p0[2], w1 * p1[2], w2 * p2[2])),
+        ),
+        (sum((w0 * u0[0], w1 * u1[0], w2 * u2[0])), sum((w0 * u0[1], w1 * u1[1], w2 * u2[1]))),
+        (sum((w0 * v0[0], w1 * v1[0], w2 * v2[0])), sum((w0 * v0[1], w1 * v1[1], w2 * v2[1]))),
+        (nx / length, ny / length, nz / length),
         extra,
     )
 
@@ -523,8 +536,47 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
             stats = report.setdefault(
                 f"{section.name}/{sub.material}", {"cut": 0, "made": 0, "fallback": 0, "area": 0.0}
             )
+            from dsfforza import _accel
+
+            has_accel = _accel.load() is not None
+            tol = CUT_TOLERANCE * max(1, sub.lod - 1)
             for t0, t1, t2 in t_arr.tolist():
                 pts = [(u_l[t0], v_l[t0]), (u_l[t1], v_l[t1]), (u_l[t2], v_l[t2])]
+                if has_accel:
+                    res = _accel.cutout_tri(alpha_pass, pts, tol, CUT_MIN_HIDDEN, CUT_MIN_TEXELS, MASK_MARGIN)
+                    if res is not None:
+                        inside, passed, fallback, out_tris = res
+                        if inside == 0:
+                            indices.extend((t0, t1, t2))
+                            continue
+                        if pool is None:
+                            pool = list(source)
+                            pools[lod0] = pool
+                        corners = [source[t0], source[t1], source[t2]]
+                        cut += 1
+                        stats["cut"] += 1
+                        stats["made"] += len(out_tris)
+                        stats["fallback"] += int(fallback)
+                        p = [c.position for c in corners]
+                        e1 = [p[1][k] - p[0][k] for k in range(3)]
+                        e2 = [p[2][k] - p[0][k] for k in range(3)]
+                        n = (
+                            e1[1] * e2[2] - e1[2] * e2[1],
+                            e1[2] * e2[0] - e1[0] * e2[2],
+                            e1[0] * e2[1] - e1[1] * e2[0],
+                        )
+                        stats["area"] += 0.5 * math.sqrt(sum(c * c for c in n)) * (inside - passed) / inside
+                        made = {}
+                        for tri_pts in out_tris.tolist():
+                            for point in tri_pts:
+                                key = (round(point[0], 4), round(point[1], 4))
+                                idx_v = made.get(key)
+                                if idx_v is None:
+                                    idx_v = len(pool)
+                                    made[key] = idx_v
+                                    pool.append(_blend(corners, pts, point))
+                                indices.append(idx_v)
+                        continue
                 found = _tri_mask(alpha_pass, (width, height), pts)
                 if found is None:
                     indices.extend((t0, t1, t2))

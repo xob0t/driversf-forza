@@ -16,14 +16,21 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 1
+ABI_VERSION = 6
 
 _C_VOID_P = ctypes.c_void_p
+_C_I8 = ctypes.c_int8
+_C_I16 = ctypes.c_int16
 _C_I32 = ctypes.c_int32
 _C_I64 = ctypes.c_int64
+_C_FLT = ctypes.c_float
 _C_DBL = ctypes.c_double
 _C_U8_P = ctypes.POINTER(ctypes.c_uint8)
+_C_I8_P = ctypes.POINTER(ctypes.c_int8)
+_C_I16_P = ctypes.POINTER(ctypes.c_int16)
+_C_I32_P = ctypes.POINTER(ctypes.c_int32)
 _C_I64_P = ctypes.POINTER(ctypes.c_int64)
+_C_FLT_P = ctypes.POINTER(ctypes.c_float)
 _C_DBL_P = ctypes.POINTER(ctypes.c_double)
 
 _CACHE: list[ctypes.CDLL | None] = []
@@ -36,93 +43,487 @@ def _dll_candidates() -> tuple[Path, ...]:
     )
 
 
+_SIGNATURES: dict[str, tuple[list, object]] = {
+    "dsff_accel_abi_version": ([], _C_I32),
+    "dsff_accel_free": ([_C_VOID_P], None),
+    "dsff_visibility_raster": ([_C_DBL_P, _C_I64_P, _C_I64, _C_I32, _C_DBL_P, _C_I64_P, _C_U8_P, _C_U8_P], None),
+    "dsff_visible_triangles_eye": (
+        [_C_DBL_P, _C_DBL_P, _C_DBL_P, _C_U8_P, _C_I64, _C_I32, _C_DBL, _C_DBL, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_triangles_cells": (
+        [_C_I64, _C_I64, _C_DBL_P, _C_I64, _C_I64_P, ctypes.POINTER(_C_VOID_P), ctypes.POINTER(_C_VOID_P)],
+        _C_I64,
+    ),
+    "dsff_texels_many": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_I64_P,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_lenses_intersect": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_lenses_closing": ([_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL, _C_DBL_P], _C_I32),
+    "dsff_dds_colour_blocks": ([_C_U8_P, _C_I64, _C_U8_P], None),
+    "dsff_dds_alpha_blocks": ([_C_U8_P, _C_I64, _C_U8_P], None),
+    "dsff_dds_encode_dxt1": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
+    "dsff_dds_encode_dxt5": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
+    "dsff_wheel_sky": (
+        [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_I32, _C_DBL, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_dash_curves_raster": ([_C_FLT_P, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P, _C_I64], None),
+    "dsff_dash_mesh_dedup": (
+        [
+            _C_I64_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_dash_sample_bilinear_f64": ([_C_FLT_P, _C_I32, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P], None),
+    "dsff_dash_sample_bilinear_f32": ([_C_FLT_P, _C_I32, _C_I32, _C_I32, _C_FLT_P, _C_FLT_P, _C_I64, _C_DBL_P], None),
+    "dsff_dash_blend": ([_C_FLT_P, _C_FLT_P, _C_I64, _C_FLT_P, _C_I64, _C_FLT_P, _C_I64, _C_I32, _C_I32, _C_I32], None),
+    "dsff_dash_blur": ([_C_FLT_P, _C_I32, _C_I32, _C_FLT_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_FLT_P], _C_I32),
+    "dsff_dash_tex_sample_sep": (
+        [_C_FLT_P, _C_I32, _C_I32, _C_I32, _C_FLT_P, _C_I32, _C_FLT_P, _C_I32, _C_FLT_P],
+        _C_I32,
+    ),
+    "dsff_dash_blend_sparse": (
+        [
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            _C_I32_P,
+            _C_I32_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+        ],
+        None,
+    ),
+    "dsff_plates_depth_map": (
+        [
+            _C_DBL_P,
+            _C_I8_P,
+            _C_I8_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_I32,
+            _C_DBL_P,
+            _C_I8_P,
+            _C_I8_P,
+            _C_I32_P,
+            _C_U8_P,
+        ],
+        None,
+    ),
+    "dsff_sound_sweep_loop": (
+        [_C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_ima_encode_blocks": ([_C_I32_P, _C_I32_P, _C_I64, _C_I32_P, _C_I64_P, _C_DBL_P], None),
+    "dsff_ima_decode_blocks": ([_C_U8_P, _C_I64, _C_I64_P], None),
+    "dsff_wheel_side_depth_scatter": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+        ],
+        _C_I64,
+    ),
+    "dsff_triangles_texels": (
+        [_C_U8_P, _C_I64, _C_I64, _C_I64, _C_DBL_P, _C_I64, _C_I64_P, ctypes.POINTER(_C_VOID_P)],
+        _C_I64,
+    ),
+    "dsff_single_link": ([_C_DBL_P, _C_I64, _C_DBL, _C_I32_P], _C_I32),
+    "dsff_plates_rest": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL,
+            _C_I32_P,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_cutout_tri": (
+        [
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL_P,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_DBL,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_glass_filled_and_rim": (
+        [
+            _C_I32_P,
+            _C_I32_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I32_P,
+            _C_I32_P,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_glass_pane_past_batch": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I64,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_glass_pane_lift_batch": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+            _C_I64,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_DBL_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_glass_fin_heights": ([_C_DBL_P, _C_I64, _C_DBL_P, _C_DBL, _C_DBL_P], _C_I32),
+    "dsff_trim_fill_views": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32_P,
+            ctypes.POINTER(_C_DBL_P),
+        ],
+        None,
+    ),
+    "dsff_trim_classify_batch": (
+        [
+            _C_I16_P,
+            _C_I32,
+            _C_I64_P,
+            _C_I64,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+            _C_I8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_car_render_fragments": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_car_render_opaque": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_I64,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_FLT_P,
+            _C_I64_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_U8_P,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+        ],
+        None,
+    ),
+    "dsff_dash_quad_blend_sep": (
+        [
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_FLT_P,
+            _C_I32,
+            _C_I32,
+            _C_FLT_P,
+            _C_I32,
+            _C_FLT_P,
+            _C_I32,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            _C_I32_P,
+            _C_I32_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_dash_shade_mesh": (
+        [
+            _C_I32_P,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            _C_FLT_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_dash_rgb_to_u8": ([_C_FLT_P, _C_I64, _C_U8_P, _C_I64, _C_I32, _C_I32], None),
+    "dsff_dash_write_image_ss2": ([_C_FLT_P, _C_I64, _C_U8_P, _C_I64, _C_I32, _C_I32], None),
+    "dsff_dash_rpm_diff": (
+        [
+            _C_I32,
+            _C_I64,
+            _C_I32,
+            ctypes.c_uint8,
+            _C_FLT,
+            _C_U8_P,
+            _C_U8_P,
+            _C_U8_P,
+            _C_U8_P,
+            _C_I32_P,
+            _C_FLT_P,
+            _C_I32_P,
+            _C_U8_P,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_car_render_project": (
+        [
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_U8_P,
+        ],
+        None,
+    ),
+    "dsff_car_render_surface": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+        ],
+        None,
+    ),
+    "dsff_car_render_shadow": (
+        [
+            _C_I64_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+        ],
+        None,
+    ),
+}
+
+
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
-    lib.dsff_accel_abi_version.argtypes = []
-    lib.dsff_accel_abi_version.restype = _C_I32
-
-    lib.dsff_accel_free.argtypes = [_C_VOID_P]
-    lib.dsff_accel_free.restype = None
-
-    lib.dsff_visibility_raster.argtypes = [
-        _C_DBL_P,  # parts (P, 3, 3)
-        _C_I64_P,  # owner (P,)
-        _C_I64,  # n_parts
-        _C_I32,  # resolution
-        _C_DBL_P,  # depth (R*R,)
-        _C_I64_P,  # ids (R*R,) or NULL
-        _C_U8_P,  # covered (P,)
-        _C_U8_P,  # bbox (P,)
-    ]
-    lib.dsff_visibility_raster.restype = None
-
-    lib.dsff_triangles_cells.argtypes = [
-        _C_I64,  # height
-        _C_I64,  # width
-        _C_DBL_P,  # pts (n, 3, 2)
-        _C_I64,  # n
-        _C_I64_P,  # offsets (n + 1,)
-        ctypes.POINTER(_C_VOID_P),  # rows_out
-        ctypes.POINTER(_C_VOID_P),  # cols_out
-    ]
-    lib.dsff_triangles_cells.restype = _C_I64
-
-    lib.dsff_texels_many.argtypes = [
-        _C_DBL_P,  # uv_px (n, 3, 2)
-        _C_I64,  # n
-        _C_I64_P,  # offsets (n + 1,)
-        ctypes.POINTER(_C_VOID_P),  # ix_out
-        ctypes.POINTER(_C_VOID_P),  # iy_out
-        ctypes.POINTER(_C_VOID_P),  # bary_out
-    ]
-    lib.dsff_texels_many.restype = _C_I64
-
-    lib.dsff_lenses_intersect.argtypes = [
-        _C_DBL_P,  # origins
-        _C_DBL_P,  # dirs
-        _C_I64,  # n
-        _C_DBL_P,  # v0
-        _C_DBL_P,  # e1
-        _C_DBL_P,  # e2
-        _C_DBL_P,  # lo
-        _C_DBL_P,  # hi
-        _C_I64,  # m
-        _C_DBL,  # ray_depth
-        _C_DBL,  # group_margin
-        ctypes.POINTER(_C_VOID_P),  # ray_idx_out
-        ctypes.POINTER(_C_VOID_P),  # tri_idx_out
-        ctypes.POINTER(_C_VOID_P),  # t_out
-        ctypes.POINTER(_C_VOID_P),  # u_out
-        ctypes.POINTER(_C_VOID_P),  # v_out
-    ]
-    lib.dsff_lenses_intersect.restype = _C_I64
-
-    lib.dsff_dds_colour_blocks.argtypes = [_C_U8_P, _C_I64, _C_U8_P]
-    lib.dsff_dds_colour_blocks.restype = None
-
-    lib.dsff_dds_alpha_blocks.argtypes = [_C_U8_P, _C_I64, _C_U8_P]
-    lib.dsff_dds_alpha_blocks.restype = None
-
-    lib.dsff_dds_encode_dxt1.argtypes = [_C_U8_P, _C_I32, _C_I32, _C_U8_P]
-    lib.dsff_dds_encode_dxt1.restype = None
-
-    lib.dsff_dds_encode_dxt5.argtypes = [_C_U8_P, _C_I32, _C_I32, _C_U8_P]
-    lib.dsff_dds_encode_dxt5.restype = None
-
-    lib.dsff_wheel_sky.argtypes = [
-        _C_DBL_P,  # pts
-        _C_DBL_P,  # nrm
-        _C_I64,  # n_pts
-        _C_DBL_P,  # tri
-        _C_I64,  # n_tri
-        _C_DBL_P,  # hemi
-        _C_I32,  # n_rays
-        _C_DBL,  # h
-        _C_I32,  # skip_voxels
-        _C_I32,  # block_steps
-        _C_DBL,  # sky_side
-        _C_DBL_P,  # vis_out
-    ]
-    lib.dsff_wheel_sky.restype = _C_I32
+    for name, (argtypes, restype) in _SIGNATURES.items():
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
     return lib
 
 
@@ -190,6 +591,40 @@ def visibility_raster(parts: np.ndarray, owner: np.ndarray, resolution: int, dep
         bbox.ctypes.data_as(_C_U8_P),
     )
     return covered.view(bool), bbox.view(bool)
+
+
+def visible_triangles_eye(
+    rx: np.ndarray,
+    ry: np.ndarray,
+    rz: np.ndarray,
+    glass: np.ndarray,
+    resolution: int,
+    near_plane: float,
+    tiny_slack: float,
+    seen: np.ndarray,
+) -> bool:
+    lib = load()
+    if lib is None:
+        return False
+    rx_c = np.ascontiguousarray(rx, dtype=np.float64)
+    ry_c = np.ascontiguousarray(ry, dtype=np.float64)
+    rz_c = np.ascontiguousarray(rz, dtype=np.float64)
+    gl_c = np.ascontiguousarray(glass, dtype=np.uint8)
+    if not seen.flags.c_contiguous or seen.dtype != np.bool_:
+        return False
+    seen_u8 = seen.view(np.uint8)
+    rc = lib.dsff_visible_triangles_eye(
+        rx_c.ctypes.data_as(_C_DBL_P),
+        ry_c.ctypes.data_as(_C_DBL_P),
+        rz_c.ctypes.data_as(_C_DBL_P),
+        gl_c.ctypes.data_as(_C_U8_P),
+        len(rx_c),
+        int(resolution),
+        float(near_plane),
+        float(tiny_slack),
+        seen_u8.ctypes.data_as(_C_U8_P),
+    )
+    return rc == 0
 
 
 def triangles_cells(height: int, width: int, pts: np.ndarray):
@@ -302,6 +737,25 @@ def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_
     return ri, ti, ts, us, vs
 
 
+def lenses_closing(pos: np.ndarray, values: np.ndarray, radius: float) -> np.ndarray | None:
+    lib = load()
+    if lib is None or pos.dtype != np.float64:
+        return None
+    pos_c = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+    val_c = np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
+    out = np.empty(len(pos_c), dtype=np.float64)
+    rc = lib.dsff_lenses_closing(
+        pos_c.ctypes.data_as(_C_DBL_P),
+        val_c.ctypes.data_as(_C_DBL_P),
+        len(pos_c),
+        float(radius),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    if rc != 0:
+        return None
+    return out.astype(values.dtype, copy=False)
+
+
 def dds_colour_blocks(px: np.ndarray) -> np.ndarray | None:
     lib = load()
     if lib is None:
@@ -411,3 +865,1401 @@ def wheel_sky(
     if rc != 0:
         return None
     return vis
+
+
+def dash_curves_raster(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray) -> bool:
+    lib = load()
+    if lib is None or not cov.flags.c_contiguous or cov.dtype != np.float32:
+        return False
+    p_c = np.ascontiguousarray(pts_c, dtype=np.float64).reshape(-1, 3, 2)
+    u_c = np.ascontiguousarray(uv_c, dtype=np.float64).reshape(-1, 3, 2)
+    lib.dsff_dash_curves_raster(
+        cov.ctypes.data_as(_C_FLT_P),
+        cov.shape[0],
+        cov.shape[1],
+        p_c.ctypes.data_as(_C_DBL_P),
+        u_c.ctypes.data_as(_C_DBL_P),
+        len(p_c),
+    )
+    return True
+
+
+def dash_mesh_dedup(tri_arr, px, py, uv, bounds, *, need_uv: bool):
+    lib = load()
+    if lib is None:
+        return None
+    mx0, my0, mx1, my1 = bounds
+    tri_c = np.ascontiguousarray(tri_arr, dtype=np.int64).reshape(-1, 3)
+    px_c = np.ascontiguousarray(px, dtype=np.float64)
+    py_c = np.ascontiguousarray(py, dtype=np.float64)
+    uv_c = np.ascontiguousarray(uv, dtype=np.float64).reshape(-1, 2) if need_uv else np.empty((0, 2), np.float64)
+    ly_p, lx_p, u_p, v_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
+    try:
+        cnt = lib.dsff_dash_mesh_dedup(
+            tri_c.ctypes.data_as(_C_I64_P),
+            len(tri_c),
+            px_c.ctypes.data_as(_C_DBL_P),
+            py_c.ctypes.data_as(_C_DBL_P),
+            uv_c.ctypes.data_as(_C_DBL_P),
+            1 if need_uv else 0,
+            int(mx0),
+            int(my0),
+            int(mx1),
+            int(my1),
+            ctypes.byref(ly_p),
+            ctypes.byref(lx_p),
+            ctypes.byref(u_p),
+            ctypes.byref(v_p),
+        )
+        if cnt < 0:
+            raise MemoryError("dsff_dash_mesh_dedup allocation failed")
+        if cnt == 0:
+            return ()
+        ly = _take_array(ly_p.value or 0, cnt, np.int32)
+        lx = _take_array(lx_p.value or 0, cnt, np.int32)
+        u = _take_array(u_p.value or 0, cnt, np.float64) if need_uv else None
+        v = _take_array(v_p.value or 0, cnt, np.float64) if need_uv else None
+    finally:
+        for p in (ly_p, lx_p, u_p, v_p):
+            if p.value:
+                lib.dsff_accel_free(p.value)
+    return ly, lx, u, v, mx0, my0
+
+
+def dash_sample_bilinear(tex: np.ndarray, u: np.ndarray, v: np.ndarray):
+    lib = load()
+    if (
+        lib is None
+        or tex.ndim != 3
+        or tex.dtype != np.float32
+        or tex.shape[0] <= 0
+        or tex.shape[1] <= 0
+        or u.shape != v.shape
+        or u.dtype != v.dtype
+        or u.dtype not in (np.float32, np.float64)
+    ):
+        return None
+    tex_c = np.ascontiguousarray(tex, dtype=np.float32)
+    h, w, ch = tex_c.shape
+    shape = u.shape
+    n = int(u.size)
+    if u.dtype == np.float32:
+        uc = np.ascontiguousarray(u, dtype=np.float32).ravel()
+        vc = np.ascontiguousarray(v, dtype=np.float32).ravel()
+        out = np.empty((n, ch), dtype=np.float64)
+        lib.dsff_dash_sample_bilinear_f32(
+            tex_c.ctypes.data_as(_C_FLT_P),
+            h,
+            w,
+            ch,
+            uc.ctypes.data_as(_C_FLT_P),
+            vc.ctypes.data_as(_C_FLT_P),
+            n,
+            out.ctypes.data_as(_C_DBL_P),
+        )
+        return out.reshape(*shape, ch)
+    uc = np.ascontiguousarray(u, dtype=np.float64).ravel()
+    vc = np.ascontiguousarray(v, dtype=np.float64).ravel()
+    out = np.empty((n, ch), dtype=np.float64)
+    lib.dsff_dash_sample_bilinear_f64(
+        tex_c.ctypes.data_as(_C_FLT_P),
+        h,
+        w,
+        ch,
+        uc.ctypes.data_as(_C_DBL_P),
+        vc.ctypes.data_as(_C_DBL_P),
+        n,
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out.reshape(*shape, ch)
+
+
+def dash_blend(
+    dst_rgb: np.ndarray,
+    dst_alpha: np.ndarray | None,
+    src_rgb: np.ndarray,
+    src_a: np.ndarray,
+    *,
+    premul: bool,
+) -> bool:
+    lib = load()
+    if lib is None:
+        return False
+    if (
+        dst_rgb.ndim != 3
+        or src_rgb.ndim != 3
+        or src_a.ndim != 2
+        or dst_rgb.shape != src_rgb.shape
+        or dst_rgb.shape[:2] != src_a.shape
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
+        or src_rgb.dtype != np.float32
+        or src_a.dtype != np.float32
+        or dst_rgb.strides[1:] != (12, 4)
+        or dst_rgb.strides[0] % 12 != 0
+        or src_rgb.strides[1:] != (12, 4)
+        or src_rgb.strides[0] % 12 != 0
+        or src_a.strides[1] != 4
+        or src_a.strides[0] % 4 != 0
+    ):
+        return False
+    if dst_alpha is not None and (
+        dst_alpha.shape != src_a.shape
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
+    ):
+        return False
+    h, w = src_a.shape
+    da_p = dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P)
+    lib.dsff_dash_blend(
+        dst_rgb.ctypes.data_as(_C_FLT_P),
+        da_p,
+        dst_rgb.strides[0] // 12,
+        src_rgb.ctypes.data_as(_C_FLT_P),
+        src_rgb.strides[0] // 12,
+        src_a.ctypes.data_as(_C_FLT_P),
+        src_a.strides[0] // 4,
+        h,
+        w,
+        1 if premul else 0,
+    )
+    return True
+
+
+def dash_blur(
+    p0: np.ndarray,
+    k: np.ndarray,
+    left_pad: int,
+    right_pad: int,
+    oh: int,
+    ow: int,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None or p0.shape[2] > 8:
+        return None
+    p0_c = np.ascontiguousarray(p0, dtype=np.float32)
+    k_c = np.ascontiguousarray(k, dtype=np.float32)
+    c = p0_c.shape[2] - 1
+    out = np.empty((oh, ow, c), dtype=np.float32)
+    rc = lib.dsff_dash_blur(
+        p0_c.ctypes.data_as(_C_FLT_P),
+        p0_c.shape[1],
+        c,
+        k_c.ctypes.data_as(_C_FLT_P),
+        len(k_c),
+        int(left_pad),
+        int(right_pad),
+        int(oh),
+        int(ow),
+        out.ctypes.data_as(_C_FLT_P),
+    )
+    return out if rc == 0 else None
+
+
+def dash_tex_sample_sep(img: np.ndarray, tu: np.ndarray, tv: np.ndarray) -> np.ndarray | None:
+    lib = load()
+    if lib is None or img.ndim != 3 or img.dtype != np.float32:
+        return None
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    tu_c = np.ascontiguousarray(tu, dtype=np.float32).ravel()
+    tv_c = np.ascontiguousarray(tv, dtype=np.float32).ravel()
+    ih, iw, ch = img_c.shape
+    nu, nv = len(tu_c), len(tv_c)
+    out = np.empty((nv, nu, ch), dtype=np.float32)
+    rc = lib.dsff_dash_tex_sample_sep(
+        img_c.ctypes.data_as(_C_FLT_P),
+        ih,
+        iw,
+        ch,
+        tu_c.ctypes.data_as(_C_FLT_P),
+        nu,
+        tv_c.ctypes.data_as(_C_FLT_P),
+        nv,
+        out.ctypes.data_as(_C_FLT_P),
+    )
+    return out if rc == 0 else None
+
+
+def dash_blend_sparse(
+    dst_rgb: np.ndarray,
+    dst_alpha: np.ndarray | None,
+    buf_y0: int,
+    buf_x0: int,
+    py: np.ndarray,
+    px: np.ndarray,
+    rgb_val,
+    cov_val,
+    *,
+    empty: bool,
+) -> bool:
+    lib = load()
+    if (
+        lib is None
+        or dst_rgb.ndim != 3
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.c_contiguous
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
+    ):
+        return False
+    if dst_alpha is not None and (
+        dst_alpha.shape != dst_rgb.shape[:2]
+        or not dst_alpha.flags.c_contiguous
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+    ):
+        return False
+    py_c = np.ascontiguousarray(py, dtype=np.int32).ravel()
+    px_c = np.ascontiguousarray(px, dtype=np.int32).ravel()
+    if len(py_c) != len(px_c):
+        return False
+    scalar = not isinstance(cov_val, np.ndarray)
+    if scalar:
+        rgb_c = np.ascontiguousarray(rgb_val, dtype=np.float32).ravel()
+        if len(rgb_c) != 3:
+            return False
+        cov_c = np.array([cov_val], dtype=np.float32)
+    else:
+        rgb_c = np.ascontiguousarray(rgb_val, dtype=np.float32).reshape(-1, 3)
+        cov_c = np.ascontiguousarray(cov_val, dtype=np.float32).ravel()
+        if len(rgb_c) != len(py_c) or len(cov_c) != len(py_c):
+            return False
+    da_p = dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P)
+    lib.dsff_dash_blend_sparse(
+        dst_rgb.ctypes.data_as(_C_FLT_P),
+        da_p,
+        dst_rgb.shape[0],
+        dst_rgb.shape[1],
+        int(buf_y0),
+        int(buf_x0),
+        py_c.ctypes.data_as(_C_I32_P),
+        px_c.ctypes.data_as(_C_I32_P),
+        rgb_c.ctypes.data_as(_C_FLT_P),
+        cov_c.ctypes.data_as(_C_FLT_P),
+        len(py_c),
+        1 if scalar else 0,
+        1 if empty else 0,
+    )
+    return True
+
+
+def plates_depth_map(
+    v: np.ndarray,
+    tri_cls: np.ndarray,
+    tri_feat: np.ndarray,
+    s0: float,
+    y1: float,
+    px_size: float,
+    width: int,
+    height: int,
+    depth: np.ndarray,
+    cls_out: np.ndarray,
+    feat_out: np.ndarray,
+    sec_out: np.ndarray,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    v_c = np.ascontiguousarray(v, dtype=np.float64).reshape(-1, 3, 3)
+    tc_c = np.ascontiguousarray(tri_cls, dtype=np.int8).ravel()
+    tf_c = np.ascontiguousarray(tri_feat, dtype=np.int8).ravel()
+    wrote = np.zeros(len(v_c), dtype=np.uint8)
+    lib.dsff_plates_depth_map(
+        v_c.ctypes.data_as(_C_DBL_P),
+        tc_c.ctypes.data_as(_C_I8_P),
+        tf_c.ctypes.data_as(_C_I8_P),
+        len(v_c),
+        float(s0),
+        float(y1),
+        float(px_size),
+        int(width),
+        int(height),
+        depth.ctypes.data_as(_C_DBL_P),
+        cls_out.ctypes.data_as(_C_I8_P),
+        feat_out.ctypes.data_as(_C_I8_P),
+        sec_out.ctypes.data_as(_C_I32_P),
+        wrote.ctypes.data_as(_C_U8_P),
+    )
+    return wrote
+
+
+def sound_sweep_loop(
+    bank_rpm: np.ndarray,
+    grid: np.ndarray,
+    xf_grid: np.ndarray | None,
+    vol_grid: np.ndarray,
+    step_grid: np.ndarray,
+    src: np.ndarray,
+    out: np.ndarray,
+) -> bool:
+    lib = load()
+    if lib is None or not out.flags.c_contiguous or not out.flags.writeable or out.dtype != np.float64:
+        return False
+    rpm_c = np.ascontiguousarray(bank_rpm, dtype=np.float64).ravel()
+    grid_c = np.ascontiguousarray(grid, dtype=np.float64).ravel()
+    vol_c = np.ascontiguousarray(vol_grid, dtype=np.float64).ravel()
+    step_c = np.ascontiguousarray(step_grid, dtype=np.float64).ravel()
+    src_c = np.ascontiguousarray(src, dtype=np.float64).ravel()
+    if (
+        len(out) != len(rpm_c)
+        or len(src_c) == 0
+        or len(grid_c) < 2
+        or len(vol_c) != len(grid_c)
+        or len(step_c) != len(grid_c)
+    ):
+        return False
+    if xf_grid is not None:
+        xf_c = np.ascontiguousarray(xf_grid, dtype=np.float64).ravel()
+        if len(xf_c) != len(grid_c):
+            return False
+        xf_p = xf_c.ctypes.data_as(_C_DBL_P)
+    else:
+        xf_p = ctypes.cast(0, _C_DBL_P)
+    rc = lib.dsff_sound_sweep_loop(
+        rpm_c.ctypes.data_as(_C_DBL_P),
+        len(rpm_c),
+        grid_c.ctypes.data_as(_C_DBL_P),
+        len(grid_c),
+        xf_p,
+        vol_c.ctypes.data_as(_C_DBL_P),
+        step_c.ctypes.data_as(_C_DBL_P),
+        src_c.ctypes.data_as(_C_DBL_P),
+        len(src_c),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return rc == 0
+
+
+def trim_fill_views(
+    tris: np.ndarray,
+    spacing: float,
+    inv_px: float,
+    axis_vecs,
+    view_tuples: list[tuple],
+) -> bool:
+    lib = load()
+    if lib is None:
+        return False
+    tris_c = np.ascontiguousarray(tris, dtype=np.float64)
+    axes_c = np.ascontiguousarray(axis_vecs, dtype=np.float64)
+    if (
+        tris_c.ndim != 3
+        or tris_c.shape[1:] != (3, 3)
+        or axes_c.ndim != 2
+        or axes_c.shape[1] != 3
+        or not (0 < len(axes_c) <= 32)
+    ):
+        return False
+    n_axes = len(axes_c)
+    nv = len(view_tuples)
+    v_idx = np.empty((nv, 3), dtype=np.int32)
+    v_sgn = np.empty((nv, 3), dtype=np.float64)
+    v_x0 = np.empty(nv, dtype=np.float64)
+    v_y0 = np.empty(nv, dtype=np.float64)
+    v_w = np.empty(nv, dtype=np.int32)
+    v_h = np.empty(nv, dtype=np.int32)
+    buf_ptrs = (_C_DBL_P * nv)()
+    for i, (buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su) in enumerate(view_tuples):
+        if (
+            not (0 <= di < n_axes and 0 <= ri < n_axes and 0 <= ui < n_axes)
+            or w <= 0
+            or h <= 0
+            or not buf.flags.c_contiguous
+            or not buf.flags.writeable
+            or buf.dtype != np.float64
+            or buf.size != int(w) * int(h)
+        ):
+            return False
+        v_idx[i] = (di, ri, ui)
+        v_sgn[i] = (sd, sr, su)
+        v_x0[i] = x0
+        v_y0[i] = y0
+        v_w[i] = w
+        v_h[i] = h
+        buf_ptrs[i] = buf.ctypes.data_as(_C_DBL_P)
+    lib.dsff_trim_fill_views(
+        tris_c.ctypes.data_as(_C_DBL_P),
+        len(tris_c),
+        float(spacing),
+        float(inv_px),
+        len(axes_c),
+        axes_c.ctypes.data_as(_C_DBL_P),
+        nv,
+        v_idx.ctypes.data_as(_C_I32_P),
+        v_sgn.ctypes.data_as(_C_DBL_P),
+        v_x0.ctypes.data_as(_C_DBL_P),
+        v_y0.ctypes.data_as(_C_DBL_P),
+        v_w.ctypes.data_as(_C_I32_P),
+        v_h.ctypes.data_as(_C_I32_P),
+        buf_ptrs,
+    )
+    return True
+
+
+def trim_classify_batch(
+    every: np.ndarray,
+    offsets: np.ndarray,
+    alpha_opaque: int,
+    art_min_opaque: float,
+    art_min_level: float,
+    detail_min_level: float,
+    detail_min_spread: float,
+    grey_min_level: float,
+    metal_max_chroma: float,
+    metal_max_spread: float,
+    metal_max_level: float,
+    scale_lut: np.ndarray,
+    *,
+    is_metal_word: bool,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    ev_c = np.ascontiguousarray(every, dtype=np.int16)
+    off_c = np.ascontiguousarray(offsets, dtype=np.int64)
+    lut_c = np.ascontiguousarray(scale_lut, dtype=np.float64)
+    n_tris = len(off_c) - 1
+    out = np.empty(n_tris, dtype=np.int8)
+    rc = lib.dsff_trim_classify_batch(
+        ev_c.ctypes.data_as(_C_I16_P),
+        ev_c.shape[1],
+        off_c.ctypes.data_as(_C_I64_P),
+        n_tris,
+        int(alpha_opaque),
+        float(art_min_opaque),
+        float(art_min_level),
+        float(detail_min_level),
+        float(detail_min_spread),
+        float(grey_min_level),
+        1 if is_metal_word else 0,
+        float(metal_max_chroma),
+        float(metal_max_spread),
+        float(metal_max_level),
+        lut_c.ctypes.data_as(_C_DBL_P),
+        out.ctypes.data_as(_C_I8_P),
+    )
+    return out if rc == 0 else None
+
+
+def car_render_fragments(sx: np.ndarray, sy: np.ndarray, sw: np.ndarray, width: int, height: int):
+    lib = load()
+    if lib is None:
+        return None
+    sx_c = np.ascontiguousarray(sx, dtype=np.float64).reshape(-1, 3)
+    sy_c = np.ascontiguousarray(sy, dtype=np.float64).reshape(-1, 3)
+    sw_c = np.ascontiguousarray(sw, dtype=np.float64).reshape(-1, 3)
+    kp, wp, tp = _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
+    try:
+        total = lib.dsff_car_render_fragments(
+            sx_c.ctypes.data_as(_C_DBL_P),
+            sy_c.ctypes.data_as(_C_DBL_P),
+            sw_c.ctypes.data_as(_C_DBL_P),
+            len(sx_c),
+            int(width),
+            int(height),
+            ctypes.byref(kp),
+            ctypes.byref(wp),
+            ctypes.byref(tp),
+        )
+        if total < 0:
+            raise MemoryError("dsff_car_render_fragments allocation failed")
+        k = _take_array(kp.value or 0, total, np.int64)
+        w = _take_array(wp.value or 0, total, np.float32)
+        t = _take_array(tp.value or 0, total, np.int64)
+    finally:
+        for p in (kp, wp, tp):
+            if p.value:
+                lib.dsff_accel_free(p.value)
+    return k, w, t
+
+
+def car_render_opaque(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sw: np.ndarray,
+    tri_ids: np.ndarray,
+    back: np.ndarray,
+    width: int,
+    height: int,
+    back_bias: float,
+    depth: np.ndarray,
+    tri: np.ndarray,
+    bias_ctx=None,
+    int_bias: tuple[float, float] = (0.0, 0.0),
+    lens_bias: float = 0.0,
+) -> bool:
+    lib = load()
+    if lib is None or width <= 0 or height <= 0:
+        return False
+    size = int(width) * int(height)
+    if not depth.flags.c_contiguous or not depth.flags.writeable or depth.dtype != np.float32 or depth.size != size:
+        return False
+    if not tri.flags.c_contiguous or not tri.flags.writeable or tri.dtype != np.int64 or tri.size != size:
+        return False
+    sx_c = np.ascontiguousarray(sx, dtype=np.float64).reshape(-1, 3)
+    sy_c = np.ascontiguousarray(sy, dtype=np.float64).reshape(-1, 3)
+    sw_c = np.ascontiguousarray(sw, dtype=np.float64).reshape(-1, 3)
+    ids_c = np.ascontiguousarray(tri_ids, dtype=np.int64).ravel()
+    back_c = np.ascontiguousarray(back, dtype=np.uint8).ravel()
+    if bias_ctx is not None:
+        gw_c = np.ascontiguousarray(bias_ctx[0], dtype=np.float32).ravel()
+        lw_c = np.ascontiguousarray(bias_ctx[1], dtype=np.float32).ravel()
+        bl_c = np.ascontiguousarray(bias_ctx[2], dtype=np.uint8).ravel()
+        gw_p = gw_c.ctypes.data_as(_C_FLT_P)
+        lw_p = lw_c.ctypes.data_as(_C_FLT_P)
+        bl_p = bl_c.ctypes.data_as(_C_U8_P)
+    else:
+        gw_p = ctypes.cast(0, _C_FLT_P)
+        lw_p = ctypes.cast(0, _C_FLT_P)
+        bl_p = ctypes.cast(0, _C_U8_P)
+    lib.dsff_car_render_opaque(
+        sx_c.ctypes.data_as(_C_DBL_P),
+        sy_c.ctypes.data_as(_C_DBL_P),
+        sw_c.ctypes.data_as(_C_DBL_P),
+        ids_c.ctypes.data_as(_C_I64_P),
+        len(ids_c),
+        back_c.ctypes.data_as(_C_U8_P),
+        int(width),
+        int(height),
+        float(back_bias),
+        depth.ctypes.data_as(_C_FLT_P),
+        tri.ctypes.data_as(_C_I64_P),
+        gw_p,
+        lw_p,
+        bl_p,
+        float(int_bias[0]),
+        float(int_bias[1]),
+        float(lens_bias),
+    )
+    return True
+
+
+def ima_encode_blocks(x: np.ndarray, start: np.ndarray):
+    lib = load()
+    if lib is None:
+        return None
+    x_c = np.ascontiguousarray(x, dtype=np.int32).reshape(-1, 64)
+    s_c = np.ascontiguousarray(start, dtype=np.int32).ravel()
+    n = len(x_c)
+    nibs = np.empty((n, 64), dtype=np.int32)
+    end_idx = np.empty(n, dtype=np.int64)
+    err = np.empty(n, dtype=np.float64)
+    lib.dsff_ima_encode_blocks(
+        x_c.ctypes.data_as(_C_I32_P),
+        s_c.ctypes.data_as(_C_I32_P),
+        n,
+        nibs.ctypes.data_as(_C_I32_P),
+        end_idx.ctypes.data_as(_C_I64_P),
+        err.ctypes.data_as(_C_DBL_P),
+    )
+    return nibs, end_idx, err
+
+
+def ima_decode_blocks(raw: np.ndarray) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    raw_c = np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1, 36)
+    n = len(raw_c)
+    out = np.empty((n, 64), dtype=np.int64)
+    lib.dsff_ima_decode_blocks(raw_c.ctypes.data_as(_C_U8_P), n, out.ctypes.data_as(_C_I64_P))
+    return out
+
+
+def wheel_side_depth_scatter(
+    tc: np.ndarray, w: np.ndarray, *, all_in: bool, depth_flat: np.ndarray, needed_flat, params
+):
+    lib = load()
+    if (
+        lib is None
+        or not depth_flat.flags.c_contiguous
+        or not depth_flat.flags.writeable
+        or depth_flat.dtype != np.float64
+    ):
+        return None
+    n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
+    ng = int(n_grid)
+    if ng <= 0 or depth_flat.size != ng * ng:
+        return None
+    tc_c = np.ascontiguousarray(tc, dtype=np.float64).reshape(-1, 3, 3)
+    w_c = np.ascontiguousarray(w, dtype=np.float64).reshape(-1, 3)
+    lo0, lo1, lo2, hi0, hi1, hi2 = box
+    if needed_flat is not None:
+        nf_c = np.ascontiguousarray(needed_flat, dtype=np.uint8).ravel()
+        if nf_c.size != ng * ng:
+            return None
+        nf_p = nf_c.ctypes.data_as(_C_U8_P)
+    else:
+        nf_p = ctypes.cast(0, _C_U8_P)
+    rc = int(
+        lib.dsff_wheel_side_depth_scatter(
+            tc_c.ctypes.data_as(_C_DBL_P),
+            len(tc_c),
+            w_c.ctypes.data_as(_C_DBL_P),
+            len(w_c),
+            1 if all_in else 0,
+            nf_p,
+            depth_flat.ctypes.data_as(_C_DBL_P),
+            ng,
+            float(oz),
+            float(oy),
+            float(inv_cell),
+            float(cz),
+            float(cy),
+            float(r2),
+            float(face),
+            float(outboard),
+            float(lo0),
+            float(lo1),
+            float(lo2),
+            float(hi0),
+            float(hi1),
+            float(hi2),
+        )
+    )
+    return rc if rc >= 0 else None
+
+
+def triangles_texels(image: np.ndarray, pts: np.ndarray):
+    lib = load()
+    if (
+        lib is None
+        or image.ndim != 3
+        or image.dtype.hasobject
+        or image.dtype.kind not in ("u", "i", "f", "b")
+        or image.shape[0] <= 0
+        or image.shape[1] <= 0
+    ):
+        return None
+    img_c = np.ascontiguousarray(image)
+    h, w, ch = img_c.shape
+    elem_bytes = ch * img_c.dtype.itemsize
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3, 2)
+    n = len(pts_c)
+    offsets = np.zeros(n + 1, dtype=np.int64)
+    out_p = _C_VOID_P()
+    try:
+        total = lib.dsff_triangles_texels(
+            img_c.ctypes.data_as(_C_U8_P),
+            h,
+            w,
+            elem_bytes,
+            pts_c.ctypes.data_as(_C_DBL_P),
+            n,
+            offsets.ctypes.data_as(_C_I64_P),
+            ctypes.byref(out_p),
+        )
+        if total < 0:
+            raise MemoryError("dsff_triangles_texels allocation failed")
+        raw = _take_array(out_p.value or 0, total * ch, img_c.dtype).reshape(total, ch)
+    finally:
+        if out_p.value:
+            lib.dsff_accel_free(out_p.value)
+    return raw, offsets
+
+
+def single_link(points, gap: float) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 3)
+    n = len(pts_c)
+    roots = np.empty(n, dtype=np.int32)
+    rc = lib.dsff_single_link(pts_c.ctypes.data_as(_C_DBL_P), n, float(gap), roots.ctypes.data_as(_C_I32_P))
+    return roots if rc == 0 else None
+
+
+def plates_rest(
+    d: np.ndarray,
+    y: np.ndarray,
+    s: np.ndarray,
+    t_vals: np.ndarray,
+    abs_t: np.ndarray,
+    b_vals: np.ndarray,
+    opening: float,
+):
+    lib = load()
+    if lib is None or not len(d):
+        return None
+    d_c = np.ascontiguousarray(d, dtype=np.float64).ravel()
+    y_c = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    s_c = np.ascontiguousarray(s, dtype=np.float64).ravel()
+    tv_c = np.ascontiguousarray(t_vals, dtype=np.float64).ravel()
+    at_c = np.ascontiguousarray(abs_t, dtype=np.float64).ravel()
+    bv_c = np.ascontiguousarray(b_vals, dtype=np.float64).ravel()
+    best_ti = _C_I32(0)
+    best_bi = _C_I32(0)
+    lo_best = _C_DBL(0.0)
+    gaps = np.empty(len(d_c), dtype=np.float64)
+    rc = lib.dsff_plates_rest(
+        d_c.ctypes.data_as(_C_DBL_P),
+        y_c.ctypes.data_as(_C_DBL_P),
+        s_c.ctypes.data_as(_C_DBL_P),
+        len(d_c),
+        tv_c.ctypes.data_as(_C_DBL_P),
+        at_c.ctypes.data_as(_C_DBL_P),
+        len(tv_c),
+        bv_c.ctypes.data_as(_C_DBL_P),
+        len(bv_c),
+        float(opening),
+        ctypes.byref(best_ti),
+        ctypes.byref(best_bi),
+        ctypes.byref(lo_best),
+        gaps.ctypes.data_as(_C_DBL_P),
+    )
+    if rc != 0:
+        return None
+    return int(best_ti.value), int(best_bi.value), float(lo_best.value), gaps
+
+
+def cutout_tri(
+    alpha_pass: np.ndarray,
+    pts,
+    tolerance: float,
+    cut_min_hidden: float,
+    cut_min_texels: int,
+    mask_margin: float,
+):
+    lib = load()
+    if lib is None:
+        return None
+    if alpha_pass.dtype == np.bool_ and alpha_pass.flags.c_contiguous:
+        ap_c = alpha_pass.view(np.uint8)
+    elif alpha_pass.dtype == np.uint8 and alpha_pass.flags.c_contiguous:
+        ap_c = alpha_pass
+    else:
+        ap_c = np.ascontiguousarray(alpha_pass, dtype=np.uint8)
+    h, w = ap_c.shape
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).ravel()
+    inside = _C_I32(0)
+    passed = _C_I32(0)
+    fallback = _C_I32(0)
+    tris_p = _C_VOID_P()
+    try:
+        n_tris = lib.dsff_cutout_tri(
+            ap_c.ctypes.data_as(_C_U8_P),
+            w,
+            h,
+            pts_c.ctypes.data_as(_C_DBL_P),
+            float(tolerance),
+            float(cut_min_hidden),
+            int(cut_min_texels),
+            float(mask_margin),
+            ctypes.byref(inside),
+            ctypes.byref(passed),
+            ctypes.byref(fallback),
+            ctypes.byref(tris_p),
+        )
+        if n_tris == -2:
+            return None
+        if n_tris < 0:
+            raise MemoryError("dsff_cutout_tri allocation failed")
+        tris = _take_array(tris_p.value or 0, n_tris * 6, np.float64).reshape(n_tris, 3, 2)
+    finally:
+        if tris_p.value:
+            lib.dsff_accel_free(tris_p.value)
+    return int(inside.value), int(passed.value), bool(fallback.value), tris
+
+
+def glass_filled_and_rim(c_ci: np.ndarray, c_cj: np.ndarray, s0: float, t0: float, cell: float):
+    lib = load()
+    if lib is None:
+        return None
+    ci_c = np.ascontiguousarray(c_ci, dtype=np.int32).ravel()
+    cj_c = np.ascontiguousarray(c_cj, dtype=np.int32).ravel()
+    if len(ci_c) != len(cj_c):
+        return None
+    ni = _C_I32(0)
+    nj = _C_I32(0)
+    f_p = _C_VOID_P()
+    r_p = _C_VOID_P()
+    try:
+        n_rim = lib.dsff_glass_filled_and_rim(
+            ci_c.ctypes.data_as(_C_I32_P),
+            cj_c.ctypes.data_as(_C_I32_P),
+            len(ci_c),
+            float(s0),
+            float(t0),
+            float(cell),
+            ctypes.byref(ni),
+            ctypes.byref(nj),
+            ctypes.byref(f_p),
+            ctypes.byref(r_p),
+        )
+        if n_rim == -2:
+            return None
+        if n_rim < 0:
+            raise MemoryError("dsff_glass_filled_and_rim allocation failed")
+        fh, fw = int(ni.value) + 1, int(nj.value) + 1
+        filled_2d = _take_array(f_p.value or 0, fh * fw, np.uint8).reshape(fh, fw)
+        rim = _take_array(r_p.value or 0, n_rim * 4, np.float64).reshape(n_rim, 4)
+    finally:
+        if f_p.value:
+            lib.dsff_accel_free(f_p.value)
+        if r_p.value:
+            lib.dsff_accel_free(r_p.value)
+    return filled_2d, rim
+
+
+def glass_pane_past_batch(
+    tri_q: np.ndarray,
+    gw: int,
+    gh: int,
+    t_starts: np.ndarray,
+    t_ends: np.ndarray,
+    t_tris: np.ndarray,
+    t_ci: np.ndarray,
+    t_cj: np.ndarray,
+    t_flat: np.ndarray,
+    filled_2d: np.ndarray,
+    s0: float,
+    t0: float,
+    cell: float,
+    qpts: np.ndarray,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    tq_c = np.ascontiguousarray(tri_q, dtype=np.float64).reshape(-1, 3, 2)
+    ts_c = np.ascontiguousarray(t_starts, dtype=np.int32).ravel()
+    te_c = np.ascontiguousarray(t_ends, dtype=np.int32).ravel()
+    tt_c = np.ascontiguousarray(t_tris, dtype=np.int32).ravel()
+    tci_c = np.ascontiguousarray(t_ci, dtype=np.int32).ravel()
+    tcj_c = np.ascontiguousarray(t_cj, dtype=np.int32).ravel()
+    tf_c = np.ascontiguousarray(t_flat, dtype=np.int32).ravel()
+    f2d_c = np.ascontiguousarray(filled_2d, dtype=np.uint8)
+    qp_c = np.ascontiguousarray(qpts, dtype=np.float64).reshape(-1, 2)
+    out = np.empty(len(qp_c), dtype=np.float64)
+    rc = lib.dsff_glass_pane_past_batch(
+        tq_c.ctypes.data_as(_C_DBL_P),
+        len(tq_c),
+        int(gw),
+        int(gh),
+        ts_c.ctypes.data_as(_C_I32_P),
+        te_c.ctypes.data_as(_C_I32_P),
+        tt_c.ctypes.data_as(_C_I32_P),
+        tci_c.ctypes.data_as(_C_I32_P),
+        tcj_c.ctypes.data_as(_C_I32_P),
+        tf_c.ctypes.data_as(_C_I32_P),
+        len(tf_c),
+        f2d_c.ctypes.data_as(_C_U8_P),
+        f2d_c.shape[0],
+        f2d_c.shape[1],
+        float(s0),
+        float(t0),
+        float(cell),
+        qp_c.ctypes.data_as(_C_DBL_P),
+        len(qp_c),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None
+
+
+def glass_pane_lift_batch(
+    tri_q: np.ndarray,
+    tri_pts: np.ndarray,
+    tri_nrm: np.ndarray,
+    outward,
+    gw: int,
+    gh: int,
+    c_starts: np.ndarray,
+    c_ends: np.ndarray,
+    c_tris: np.ndarray,
+    c_ci: np.ndarray,
+    c_cj: np.ndarray,
+    c_flat: np.ndarray,
+    s0: float,
+    t0: float,
+    cell: float,
+    lift: float,
+    qpts: np.ndarray,
+):
+    lib = load()
+    if lib is None:
+        return None
+    tq_c = np.ascontiguousarray(tri_q, dtype=np.float64).reshape(-1, 3, 2)
+    tp_c = np.ascontiguousarray(tri_pts, dtype=np.float64).reshape(-1, 3, 3)
+    tn_c = np.ascontiguousarray(tri_nrm, dtype=np.float64).reshape(-1, 3, 3)
+    out_c = np.ascontiguousarray(outward, dtype=np.float64).ravel()
+    cs_c = np.ascontiguousarray(c_starts, dtype=np.int32).ravel()
+    ce_c = np.ascontiguousarray(c_ends, dtype=np.int32).ravel()
+    ct_c = np.ascontiguousarray(c_tris, dtype=np.int32).ravel()
+    cci_c = np.ascontiguousarray(c_ci, dtype=np.int32).ravel()
+    ccj_c = np.ascontiguousarray(c_cj, dtype=np.int32).ravel()
+    cf_c = np.ascontiguousarray(c_flat, dtype=np.int32).ravel()
+    qp_c = np.ascontiguousarray(qpts, dtype=np.float64).reshape(-1, 2)
+    nq = len(qp_c)
+    ok_out = np.empty(nq, dtype=np.uint8)
+    pos_out = np.empty((nq, 3), dtype=np.float64)
+    nrm_out = np.empty((nq, 3), dtype=np.float64)
+    rc = lib.dsff_glass_pane_lift_batch(
+        tq_c.ctypes.data_as(_C_DBL_P),
+        tp_c.ctypes.data_as(_C_DBL_P),
+        tn_c.ctypes.data_as(_C_DBL_P),
+        len(tq_c),
+        out_c.ctypes.data_as(_C_DBL_P),
+        int(gw),
+        int(gh),
+        cs_c.ctypes.data_as(_C_I32_P),
+        ce_c.ctypes.data_as(_C_I32_P),
+        ct_c.ctypes.data_as(_C_I32_P),
+        cci_c.ctypes.data_as(_C_I32_P),
+        ccj_c.ctypes.data_as(_C_I32_P),
+        cf_c.ctypes.data_as(_C_I32_P),
+        len(cf_c),
+        float(s0),
+        float(t0),
+        float(cell),
+        float(lift),
+        qp_c.ctypes.data_as(_C_DBL_P),
+        nq,
+        ok_out.ctypes.data_as(_C_U8_P),
+        pos_out.ctypes.data_as(_C_DBL_P),
+        nrm_out.ctypes.data_as(_C_DBL_P),
+    )
+    return (ok_out, pos_out, nrm_out) if rc == 0 else None
+
+
+def glass_fin_heights(tris, outward, piece_step: float) -> np.ndarray | None:
+    lib = load()
+    if lib is None or not len(tris):
+        return None
+    t_c = np.ascontiguousarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    o_c = np.ascontiguousarray(outward, dtype=np.float64).ravel()
+    out = np.empty((len(t_c), 3), dtype=np.float64)
+    rc = lib.dsff_glass_fin_heights(
+        t_c.ctypes.data_as(_C_DBL_P),
+        len(t_c),
+        o_c.ctypes.data_as(_C_DBL_P),
+        float(piece_step),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None
+
+
+def dash_quad_blend_sep(
+    dst_rgb: np.ndarray,
+    dst_alpha: np.ndarray | None,
+    img: np.ndarray,
+    tu: np.ndarray,
+    tv: np.ndarray,
+    col3: np.ndarray,
+    op_a: float,
+) -> tuple[int, int] | None:
+    lib = load()
+    if lib is None or img.ndim != 3 or img.shape[2] != 4 or img.dtype != np.float32:
+        return None
+    if (
+        dst_rgb.ndim != 3
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
+        or dst_rgb.strides[1:] != (12, 4)
+        or dst_rgb.strides[0] % 12 != 0
+    ):
+        return None
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    tu_c = np.ascontiguousarray(tu, dtype=np.float32).ravel()
+    tv_c = np.ascontiguousarray(tv, dtype=np.float32).ravel()
+    if dst_rgb.shape[:2] != (len(tv_c), len(tu_c)):
+        return None
+    if dst_alpha is not None and (
+        dst_alpha.shape != (len(tv_c), len(tu_c))
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
+    ):
+        return None
+    hy0 = _C_I32(0)
+    hy1 = _C_I32(0)
+    da_p = dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P)
+    rc = lib.dsff_dash_quad_blend_sep(
+        dst_rgb.ctypes.data_as(_C_FLT_P),
+        da_p,
+        dst_rgb.strides[0] // 12,
+        img_c.ctypes.data_as(_C_FLT_P),
+        img_c.shape[0],
+        img_c.shape[1],
+        tu_c.ctypes.data_as(_C_FLT_P),
+        len(tu_c),
+        tv_c.ctypes.data_as(_C_FLT_P),
+        len(tv_c),
+        float(col3[0]),
+        float(col3[1]),
+        float(col3[2]),
+        float(op_a),
+        ctypes.byref(hy0),
+        ctypes.byref(hy1),
+    )
+    return (int(hy0.value), int(hy1.value)) if rc == 0 else None
+
+
+def dash_shade_mesh(
+    ly: np.ndarray,
+    lx: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    mx0: int,
+    my0: int,
+    tex,
+    col3: np.ndarray,
+    op_a: float,
+):
+    lib = load()
+    if lib is None:
+        return None
+    if isinstance(tex, tuple):
+        _, img, (pu, pv, su, sv) = tex
+        has_xf = 1
+    else:
+        img = tex
+        pu = pv = su = sv = 0.0
+        has_xf = 0
+    if img.ndim != 3 or img.shape[2] != 4 or img.dtype != np.float32:
+        return None
+    ly_c = np.ascontiguousarray(ly, dtype=np.int32).ravel()
+    lx_c = np.ascontiguousarray(lx, dtype=np.int32).ravel()
+    u_c = np.ascontiguousarray(u, dtype=np.float64).ravel()
+    v_c = np.ascontiguousarray(v, dtype=np.float64).ravel()
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    py_p, px_p, rgb_p, cov_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
+    try:
+        cnt = lib.dsff_dash_shade_mesh(
+            ly_c.ctypes.data_as(_C_I32_P),
+            lx_c.ctypes.data_as(_C_I32_P),
+            u_c.ctypes.data_as(_C_DBL_P),
+            v_c.ctypes.data_as(_C_DBL_P),
+            len(ly_c),
+            int(mx0),
+            int(my0),
+            img_c.ctypes.data_as(_C_FLT_P),
+            img_c.shape[0],
+            img_c.shape[1],
+            has_xf,
+            float(pu),
+            float(pv),
+            float(su),
+            float(sv),
+            float(col3[0]),
+            float(col3[1]),
+            float(col3[2]),
+            float(op_a),
+            ctypes.byref(py_p),
+            ctypes.byref(px_p),
+            ctypes.byref(rgb_p),
+            ctypes.byref(cov_p),
+        )
+        if cnt < 0:
+            raise MemoryError("dsff_dash_shade_mesh allocation failed")
+        if cnt == 0:
+            return ()
+        py = _take_array(py_p.value or 0, cnt, np.int32)
+        px = _take_array(px_p.value or 0, cnt, np.int32)
+        rgb = _take_array(rgb_p.value or 0, cnt * 3, np.float32).reshape(cnt, 3)
+        cov = _take_array(cov_p.value or 0, cnt, np.float32)
+    finally:
+        for p in (py_p, px_p, rgb_p, cov_p):
+            if p.value:
+                lib.dsff_accel_free(p.value)
+    return ("sparse", py, px, rgb, cov)
+
+
+def dash_rgb_to_u8(src: np.ndarray, dst: np.ndarray | None = None) -> np.ndarray | None:
+    lib = load()
+    if (
+        lib is None
+        or src.ndim != 3
+        or src.shape[2] != 3
+        or src.dtype != np.float32
+        or src.strides[1:] != (12, 4)
+        or src.strides[0] % 12 != 0
+    ):
+        return None
+    h, w = src.shape[:2]
+    if dst is None:
+        dst = np.empty((h, w, 3), dtype=np.uint8)
+    elif (
+        dst.shape != (h, w, 3)
+        or not dst.flags.writeable
+        or dst.dtype != np.uint8
+        or dst.strides[1:] != (3, 1)
+        or dst.strides[0] % 3 != 0
+    ):
+        return None
+    lib.dsff_dash_rgb_to_u8(
+        src.ctypes.data_as(_C_FLT_P),
+        src.strides[0] // 12,
+        dst.ctypes.data_as(_C_U8_P),
+        dst.strides[0] // 3,
+        h,
+        w,
+    )
+    return dst
+
+
+def dash_write_image_ss2(src: np.ndarray, dst: np.ndarray) -> bool:
+    lib = load()
+    if (
+        lib is None
+        or src.ndim != 3
+        or src.shape[2] != 3
+        or src.dtype != np.float32
+        or src.strides[1:] != (12, 4)
+        or src.strides[0] % 12 != 0
+        or dst.ndim != 3
+        or dst.shape[2] != 3
+        or not dst.flags.writeable
+        or dst.dtype != np.uint8
+        or dst.strides[1:] != (3, 1)
+        or dst.strides[0] % 3 != 0
+    ):
+        return False
+    out_h, out_w = dst.shape[:2]
+    if src.shape[0] < out_h * 2 or src.shape[1] < out_w * 2:
+        return False
+    lib.dsff_dash_write_image_ss2(
+        src.ctypes.data_as(_C_FLT_P),
+        src.strides[0] // 12,
+        dst.ctypes.data_as(_C_U8_P),
+        dst.strides[0] // 3,
+        out_h,
+        out_w,
+    )
+    return True
+
+
+def dash_rpm_diff(
+    k: int,
+    changes: int,
+    thresh: int,
+    inv255: float,
+    crop: np.ndarray,
+    prev: np.ndarray,
+    base: np.ndarray,
+    cur: np.ndarray,
+    ev_step: np.ndarray,
+    ev_col: np.ndarray,
+    count: np.ndarray,
+    flicker: np.ndarray,
+    ov_flags: np.ndarray,
+) -> int | None:
+    lib = load()
+    if lib is None or changes <= 0:
+        return None
+    if count.ndim != 2:
+        return None
+    bh, bw = count.shape
+    if (
+        crop.shape != (bh, bw, 3)
+        or prev.shape != (bh, bw, 3)
+        or base.shape != (bh, bw, 3)
+        or cur.shape != (bh, bw, 3)
+        or ev_step.shape != (changes, bh, bw)
+        or ev_col.shape != (changes, bh, bw, 3)
+        or flicker.shape != (bh, bw)
+        or ov_flags.shape != (bh, bw)
+        or crop.dtype != np.uint8
+        or prev.dtype != np.uint8
+        or base.dtype != np.uint8
+        or cur.dtype != np.uint8
+        or ev_step.dtype != np.int32
+        or ev_col.dtype != np.float32
+        or count.dtype != np.int32
+        or flicker.dtype != np.bool_
+        or ov_flags.dtype != np.uint8
+        or not (
+            crop.flags.c_contiguous
+            and prev.flags.c_contiguous
+            and base.flags.c_contiguous
+            and cur.flags.c_contiguous
+            and cur.flags.writeable
+            and ev_step.flags.c_contiguous
+            and ev_step.flags.writeable
+            and ev_col.flags.c_contiguous
+            and ev_col.flags.writeable
+            and count.flags.c_contiguous
+            and count.flags.writeable
+            and flicker.flags.c_contiguous
+            and flicker.flags.writeable
+            and ov_flags.flags.c_contiguous
+            and ov_flags.flags.writeable
+        )
+    ):
+        return None
+    n = int(count.size)
+    flk_u8 = flicker.view(np.uint8)
+    return int(
+        lib.dsff_dash_rpm_diff(
+            int(k),
+            n,
+            int(changes),
+            int(thresh),
+            float(inv255),
+            crop.ctypes.data_as(_C_U8_P),
+            prev.ctypes.data_as(_C_U8_P),
+            base.ctypes.data_as(_C_U8_P),
+            cur.ctypes.data_as(_C_U8_P),
+            ev_step.ctypes.data_as(_C_I32_P),
+            ev_col.ctypes.data_as(_C_FLT_P),
+            count.ctypes.data_as(_C_I32_P),
+            flk_u8.ctypes.data_as(_C_U8_P),
+            ov_flags.ctypes.data_as(_C_U8_P),
+        )
+    )
+
+
+def car_render_project(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    eye: np.ndarray,
+    fwd: np.ndarray,
+    right: np.ndarray,
+    up: np.ndarray,
+    width: int,
+    height: int,
+    focal: float,
+):
+    lib = load()
+    if lib is None or pos.dtype != np.float32 or nrm.dtype != np.float32:
+        return None
+    pos_c = np.ascontiguousarray(pos, dtype=np.float32).reshape(-1, 3, 3)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32).reshape(-1, 3, 3)
+    eye_c = np.ascontiguousarray(eye, dtype=np.float64).ravel()
+    fwd_c = np.ascontiguousarray(fwd, dtype=np.float64).ravel()
+    right_c = np.ascontiguousarray(right, dtype=np.float64).ravel()
+    up_c = np.ascontiguousarray(up, dtype=np.float64).ravel()
+    nt = len(pos_c)
+    sx = np.empty((nt, 3), dtype=np.float64)
+    sy = np.empty((nt, 3), dtype=np.float64)
+    sw = np.empty((nt, 3), dtype=np.float64)
+    ok = np.empty(nt, dtype=np.uint8)
+    back = np.empty(nt, dtype=np.uint8)
+    lib.dsff_car_render_project(
+        pos_c.ctypes.data_as(_C_FLT_P),
+        nrm_c.ctypes.data_as(_C_FLT_P),
+        nt,
+        eye_c.ctypes.data_as(_C_DBL_P),
+        fwd_c.ctypes.data_as(_C_DBL_P),
+        right_c.ctypes.data_as(_C_DBL_P),
+        up_c.ctypes.data_as(_C_DBL_P),
+        int(width),
+        int(height),
+        float(focal),
+        sx.ctypes.data_as(_C_DBL_P),
+        sy.ctypes.data_as(_C_DBL_P),
+        sw.ctypes.data_as(_C_DBL_P),
+        ok.ctypes.data_as(_C_U8_P),
+        back.ctypes.data_as(_C_U8_P),
+    )
+    return sx, sy, sw, ok.view(np.bool_), back.view(np.bool_)
+
+
+def car_render_surface(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sw: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    ao: np.ndarray,
+    k: np.ndarray,
+    tri: np.ndarray,
+    fwd: np.ndarray,
+    right: np.ndarray,
+    up: np.ndarray,
+    width: int,
+    height: int,
+    focal: float,
+):
+    lib = load()
+    if lib is None or nrm.dtype != np.float32 or uv.dtype != np.float32 or ao.dtype != np.float32:
+        return None
+    sx_c = np.ascontiguousarray(sx, dtype=np.float64).reshape(-1, 3)
+    sy_c = np.ascontiguousarray(sy, dtype=np.float64).reshape(-1, 3)
+    sw_c = np.ascontiguousarray(sw, dtype=np.float64).reshape(-1, 3)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32).reshape(-1, 3, 3)
+    uv_c = np.ascontiguousarray(uv, dtype=np.float32).reshape(-1, 3, 2)
+    ao_c = np.ascontiguousarray(ao, dtype=np.float32).reshape(-1, 3)
+    k_c = np.ascontiguousarray(k, dtype=np.int64).ravel()
+    tri_c = np.ascontiguousarray(tri, dtype=np.int64).ravel()
+    fwd_c = np.ascontiguousarray(fwd, dtype=np.float64).ravel()
+    right_c = np.ascontiguousarray(right, dtype=np.float64).ravel()
+    up_c = np.ascontiguousarray(up, dtype=np.float64).ravel()
+    n = len(k_c)
+    n_out = np.empty((n, 3), dtype=np.float64)
+    uv_out = np.empty((n, 2), dtype=np.float64)
+    ao_out = np.empty(n, dtype=np.float64)
+    ray_out = np.empty((n, 3), dtype=np.float64)
+    lib.dsff_car_render_surface(
+        sx_c.ctypes.data_as(_C_DBL_P),
+        sy_c.ctypes.data_as(_C_DBL_P),
+        sw_c.ctypes.data_as(_C_DBL_P),
+        nrm_c.ctypes.data_as(_C_FLT_P),
+        uv_c.ctypes.data_as(_C_FLT_P),
+        ao_c.ctypes.data_as(_C_FLT_P),
+        k_c.ctypes.data_as(_C_I64_P),
+        tri_c.ctypes.data_as(_C_I64_P),
+        n,
+        fwd_c.ctypes.data_as(_C_DBL_P),
+        right_c.ctypes.data_as(_C_DBL_P),
+        up_c.ctypes.data_as(_C_DBL_P),
+        int(width),
+        int(height),
+        float(focal),
+        n_out.ctypes.data_as(_C_DBL_P),
+        uv_out.ctypes.data_as(_C_DBL_P),
+        ao_out.ctypes.data_as(_C_DBL_P),
+        ray_out.ctypes.data_as(_C_DBL_P),
+    )
+    return n_out, uv_out, ao_out, ray_out
+
+
+def car_render_shadow(
+    k: np.ndarray,
+    eye: np.ndarray,
+    fwd: np.ndarray,
+    right: np.ndarray,
+    up: np.ndarray,
+    width: int,
+    height: int,
+    focal: float,
+    ground: float,
+    cx: float,
+    cz: float,
+    hx: float,
+    hz: float,
+    soft: float,
+    shadow_alpha: float,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    k_c = np.ascontiguousarray(k, dtype=np.int64).ravel()
+    eye_c = np.ascontiguousarray(eye, dtype=np.float64).ravel()
+    fwd_c = np.ascontiguousarray(fwd, dtype=np.float64).ravel()
+    right_c = np.ascontiguousarray(right, dtype=np.float64).ravel()
+    up_c = np.ascontiguousarray(up, dtype=np.float64).ravel()
+    out = np.empty(len(k_c), dtype=np.float64)
+    lib.dsff_car_render_shadow(
+        k_c.ctypes.data_as(_C_I64_P),
+        len(k_c),
+        eye_c.ctypes.data_as(_C_DBL_P),
+        fwd_c.ctypes.data_as(_C_DBL_P),
+        right_c.ctypes.data_as(_C_DBL_P),
+        up_c.ctypes.data_as(_C_DBL_P),
+        int(width),
+        int(height),
+        float(focal),
+        float(ground),
+        float(cx),
+        float(cz),
+        float(hx),
+        float(hz),
+        float(soft),
+        float(shadow_alpha),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out

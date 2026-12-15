@@ -512,6 +512,12 @@ class _Pane:
         self._c_tris: list[int] = []
         self._t_ci = self._t_cj = self._t_flat = None
         self._c_ci = self._c_cj = self._c_flat = None
+        self._filled_2d = None
+        self._tri_q_arr = None
+        self._tri_pts_arr = None
+        self._tri_nrm_arr = None
+        self._t_csr_arr = None
+        self._c_csr_arr = None
         self._past_cache: dict[tuple[float, float], float] = {}
         self._lift_cache: dict[tuple[float, float], object] = {}
         self.span = (0, 0)
@@ -535,10 +541,120 @@ class _Pane:
         # Outside = empty cells reachable from the grid's border; gaps inside the
         # pane (cracks between Forza triangles, cut-outs) count as glass, so
         # neither rim shards nor crack stops appear in the middle of a window.
-        filled_2d, filled = _pane_filled_grid(self._c_ci, self._c_cj)
-        self.filled = filled
-        self.area = len(filled) * CELL * CELL
-        self.rim = _pane_rim(filled_2d, self.s0, self.t0)
+        from dsfforza import _accel
+
+        fast_fr = _accel.glass_filled_and_rim(self._c_ci, self._c_cj, self.s0, self.t0, CELL)
+        if fast_fr is not None:
+            filled_2d, rim_arr = fast_fr
+            self._filled_2d = filled_2d
+            self.area = int(filled_2d.sum()) * CELL * CELL
+            self.rim = [((r[0], r[1]), (r[2], r[3])) for r in rim_arr.tolist()]
+        else:
+            filled_2d, filled = _pane_filled_grid(self._c_ci, self._c_cj)
+            self._filled_2d = filled_2d.astype("uint8")
+            self.filled = filled
+            self.area = len(filled) * CELL * CELL
+            self.rim = _pane_rim(filled_2d, self.s0, self.t0)
+
+    @cached_property
+    def filled(self) -> set:
+        import numpy as np
+
+        if self._filled_2d is None:
+            return set()
+        fi, fj = np.nonzero(self._filled_2d)
+        return set(zip(fi.tolist(), fj.tolist(), strict=True))
+
+    def _ensure_accel_arrays(self):
+        import numpy as np
+
+        if self._tri_q_arr is None:
+            self._tri_q_arr = np.array([t[0] for t in self.tris], dtype=np.float64).reshape(-1, 3, 2)
+        if self._t_csr_arr is None:
+            self._t_csr_arr = (
+                np.asarray(self._t_starts, dtype=np.int32),
+                np.asarray(self._t_ends, dtype=np.int32),
+                np.asarray(self._t_tris, dtype=np.int32),
+            )
+
+    def _ensure_lift_arrays(self):
+        import numpy as np
+
+        self._ensure_accel_arrays()
+        if self._tri_pts_arr is None:
+            self._tri_pts_arr = np.array([t[1] for t in self.tris], dtype=np.float64).reshape(-1, 3, 3)
+            self._tri_nrm_arr = np.array([t[2] for t in self.tris], dtype=np.float64).reshape(-1, 3, 3)
+        if self._c_csr_arr is None:
+            self._c_csr_arr = (
+                np.asarray(self._c_starts, dtype=np.int32),
+                np.asarray(self._c_ends, dtype=np.int32),
+                np.asarray(self._c_tris, dtype=np.int32),
+            )
+
+    def past_many(self, qpts) -> list[float]:
+        from dsfforza import _accel
+
+        if not self.tris:
+            return [math.inf] * len(qpts)
+        if self._filled_2d is not None and _accel.load() is not None:
+            self._ensure_accel_arrays()
+            ts, te, tt = self._t_csr_arr
+            res = _accel.glass_pane_past_batch(
+                self._tri_q_arr,
+                self._gw,
+                self._gh,
+                ts,
+                te,
+                tt,
+                self._t_ci,
+                self._t_cj,
+                self._t_flat,
+                self._filled_2d,
+                self.s0,
+                self.t0,
+                CELL,
+                qpts,
+            )
+            if res is not None:
+                return res.tolist()
+        return [self.past(p) for p in qpts]
+
+    def lift_many(self, qpts):
+        from dsfforza import _accel
+
+        if self._c_flat is None or not len(self._c_flat):
+            return [None] * len(qpts)
+        if _accel.load() is not None:
+            self._ensure_lift_arrays()
+            cs, ce, ct = self._c_csr_arr
+            res = _accel.glass_pane_lift_batch(
+                self._tri_q_arr,
+                self._tri_pts_arr,
+                self._tri_nrm_arr,
+                self.out,
+                self._gw,
+                self._gh,
+                cs,
+                ce,
+                ct,
+                self._c_ci,
+                self._c_cj,
+                self._c_flat,
+                self.s0,
+                self.t0,
+                CELL,
+                LIFT,
+                qpts,
+            )
+            if res is not None:
+                ok, pos, nrm = res
+                pos_l = pos.tolist()
+                nrm_l = nrm.tolist()
+                return [
+                    ((p[0], p[1], p[2]), (n[0], n[1], n[2])) if o else None
+                    for o, p, n in zip(ok.tolist(), pos_l, nrm_l, strict=True)
+                ]
+        return [self.lift(p) for p in qpts]
 
     def _i(self, s):
         return int((s - self.s0) / CELL)
@@ -550,7 +666,11 @@ class _Pane:
         return (self.s0 + (i + 0.5) * CELL, self.t0 + (j + 0.5) * CELL)
 
     def inside(self, p) -> bool:
-        return (self._i(p[0]), self._j(p[1])) in self.filled
+        i, j = self._i(p[0]), self._j(p[1])
+        if self._filled_2d is not None:
+            fh, fw = self._filled_2d.shape
+            return 0 <= i < fh and 0 <= j < fw and bool(self._filled_2d[i, j])
+        return (i, j) in self.filled
 
     def _touch_has(self, i: int, j: int) -> bool:
         if 0 <= i < self._gw and 0 <= j < self._gh:
@@ -744,17 +864,29 @@ class _Rim:
     extents (1 on the box's edges)."""
 
     def __init__(self, pane: _Pane):
-        cells = [pane._centre(i, j) for i, j in pane.filled]
-        s = [c[0] for c in cells]
-        t = [c[1] for c in cells]
+        import numpy as np
+
         half = CELL / 2  # cell centres: the glass reaches half a cell further
-        self.centre = ((min(s) + max(s)) / 2, (min(t) + max(t)) / 2)
-        self.half = ((max(s) - min(s)) / 2 + half, (max(t) - min(t)) / 2 + half)
-        reach = [None] * RIM_BINS
-        for c in cells:
-            theta, rho = self.polar(c)
-            k = self.bin(theta)
-            reach[k] = max(rho, reach[k] or 0.0)
+        if pane._filled_2d is not None:
+            fi, fj = np.nonzero(pane._filled_2d)
+            s = pane.s0 + (fi.astype(np.float64) + 0.5) * CELL
+            t = pane.t0 + (fj.astype(np.float64) + 0.5) * CELL
+        else:
+            cells = [pane._centre(i, j) for i, j in pane.filled]
+            s = np.array([c[0] for c in cells], dtype=np.float64)
+            t = np.array([c[1] for c in cells], dtype=np.float64)
+        s_min, s_max = float(s.min()), float(s.max())
+        t_min, t_max = float(t.min()), float(t.max())
+        self.centre = ((s_min + s_max) / 2, (t_min + t_max) / 2)
+        self.half = ((s_max - s_min) / 2 + half, (t_max - t_min) / 2 + half)
+        x = (s - self.centre[0]) / self.half[0]
+        y = (t - self.centre[1]) / self.half[1]
+        theta = np.arctan2(y, x)
+        rho = np.hypot(x, y)
+        bins = np.floor((theta + math.pi) / (2 * math.pi) * RIM_BINS).astype(np.int64) % RIM_BINS
+        reach_arr = np.full(RIM_BINS, -1.0, dtype=np.float64)
+        np.maximum.at(reach_arr, bins, rho)
+        reach: list[float | None] = [float(v) if v >= 0.0 else None for v in reach_arr.tolist()]
         known = [k for k in range(RIM_BINS) if reach[k] is not None]
         for k in range(RIM_BINS):  # directions with no cell (a notch, a gap): the nearest measured one
             if reach[k] is None:
@@ -885,12 +1017,17 @@ class HostWindow:
         vanilla's sets reach past their window's glass, rooted at its edge
         (research/vehicle-model.md, "How far a set reaches past its window")."""
         ha, hb = self.frame[:2]
-        out = []
+        if not self.overlay:
+            return []
+        qpts = []
         for tri in self.overlay:
-            q = [(_dot(p, ha), _dot(p, hb)) for p in tri[0]]
-            centroid = (sum(x for x, _ in q) / 3, sum(y for _, y in q) / 3)
-            out.append(tuple(self.glass.past(x) for x in (*q, centroid)))
-        return out
+            q0 = (_dot(tri[0][0], ha), _dot(tri[0][0], hb))
+            q1 = (_dot(tri[0][1], ha), _dot(tri[0][1], hb))
+            q2 = (_dot(tri[0][2], ha), _dot(tri[0][2], hb))
+            c = (sum((q0[0], q1[0], q2[0])) / 3, sum((q0[1], q1[1], q2[1])) / 3)
+            qpts.extend((q0, q1, q2, c))
+        dists = self.glass.past_many(qpts)
+        return [(dists[i], dists[i + 1], dists[i + 2], dists[i + 3]) for i in range(0, len(dists), 4)]
 
 
 def _sideways(tris) -> bool:
@@ -1437,18 +1574,75 @@ class InteriorGlass:
         host_frame, frame = (ha, hb, hn), (pane.a, pane.b, pane.out)
         out = []
         flat_tris = [[(_dot(p, ha), _dot(p, hb)) for p in tri[0]] for tri in host.overlay]
+        cands = []
+        past_pts = []
         for piece in host.pieces:
             corners_h = [c for n in piece for c in flat_tris[n]]
             g = (sum(x for x, _ in corners_h) / len(corners_h), sum(y for _, y in corners_h) / len(corners_h))
             along, gp, turn = _carry(hrim, rim, g)
             if along < 0:
                 continue  # past the centre of this window: it would cross to the far side
+            ct, st = math.cos(turn), math.sin(turn)
+            g0, g1, gp0, gp1 = g[0], g[1], gp[0], gp[1]
             for n in piece:
-                tri = host.overlay[n]
-                normals = [
-                    _turn_normal(m, host_frame, frame, turn, flip) for m in (_host_normals(tri) or _own_normals(tri[0]))
-                ]
-                out += self._place(pane, tri, flat_tris[n], g, gp, turn, s9, normals, fin_heights[n], overhang[n])
+                q = flat_tris[n]
+                f0 = (
+                    gp0 + ((q[0][0] - g0) * ct - (q[0][1] - g1) * st),
+                    gp1 + ((q[0][0] - g0) * st + (q[0][1] - g1) * ct),
+                )
+                f1 = (
+                    gp0 + ((q[1][0] - g0) * ct - (q[1][1] - g1) * st),
+                    gp1 + ((q[1][0] - g0) * st + (q[1][1] - g1) * ct),
+                )
+                f2 = (
+                    gp0 + ((q[2][0] - g0) * ct - (q[2][1] - g1) * st),
+                    gp1 + ((q[2][0] - g0) * st + (q[2][1] - g1) * ct),
+                )
+                cent = (sum((f0[0], f1[0], f2[0])) / 3, sum((f0[1], f1[1], f2[1])) / 3)
+                cands.append((n, turn, (f0, f1, f2)))
+                past_pts.extend((f0, f1, f2, cent))
+        if not cands:
+            return []
+        dists = pane.past_many(past_pts)
+        kept = []
+        lift_pts = []
+        for ci, (n, turn, flat) in enumerate(cands):
+            ov = overhang[n]
+            base = ci * 4
+            if (
+                dists[base] > ov[0] + CELL
+                or dists[base + 1] > ov[1] + CELL
+                or dists[base + 2] > ov[2] + CELL
+                or dists[base + 3] > ov[3] + CELL
+            ):
+                continue
+            kept.append((n, turn))
+            lift_pts.extend(flat)
+        if not kept:
+            return []
+        lifted = pane.lift_many(lift_pts)
+        p_out = pane.out
+        for ki, (n, turn) in enumerate(kept):
+            c0, c1, c2 = lifted[ki * 3], lifted[ki * 3 + 1], lifted[ki * 3 + 2]
+            if c0 is None or c1 is None or c2 is None:
+                continue
+            tri = host.overlay[n]
+            normals = [
+                _turn_normal(m, host_frame, frame, turn, flip) for m in (_host_normals(tri) or _own_normals(tri[0]))
+            ]
+            uvs, skies = tri[1], tri[2]
+            heights = fin_heights[n]
+            vertices = [
+                (
+                    (p[0] + h * p_out[0], p[1] + h * p_out[1], p[2] + h * p_out[2]),
+                    tuple(uv),
+                    nrm,
+                    sky,
+                    s9,
+                )
+                for (p, _), uv, sky, nrm, h in zip((c0, c1, c2), uvs, skies, normals, heights)
+            ]
+            out.append((vertices, interior_block(uvs)))
         return out
 
     @staticmethod
@@ -1488,6 +1682,13 @@ def _fin_heights(tris, outward) -> list[list[float]]:
     """How far each corner of tris (host crack and shard triangles, three points
     each) stands outward (along the window's normal) of its fin's root: of the
     nearest corner it shares a triangle with, 0 where that corner is not lower."""
+    if not tris:
+        return []
+    from dsfforza import _accel
+
+    fast = _accel.glass_fin_heights(tris, outward, PIECE_STEP)
+    if fast is not None:
+        return fast.tolist()
     inv_step = 1.0 / PIECE_STEP
     keys = [[(round(p[0] * inv_step), round(p[1] * inv_step), round(p[2] * inv_step)) for p in pts] for pts in tris]
     cells: dict[tuple[int, int, int], list[int]] = defaultdict(list)

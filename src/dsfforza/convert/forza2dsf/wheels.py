@@ -457,14 +457,26 @@ PLAIN_ROTOR_SEGMENTS = 32
 def _rotor_triangles(rotor) -> list:
     """[(3 positions, 3 normals)] of the rotor carbin's drawn triangles (shadows and blur
     left out), in the rotor's own frame."""
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
     out = []
     for section in rotor:
         for sub in section.subsections:
             if "shadow" in sub.material.lower() or "blur" in sub.material.lower():
                 continue
-            pool = section.vertices_for(sub)
-            for tri in sub.triangles():
-                out.append(([pool[i].position for i in tri], [pool[i].normal for i in tri]))
+            t_arr = sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            pos, nrm, *_ = pool_arrays(section.vertices_for(sub))
+            pos_l = pos[t_arr].tolist()
+            nrm_l = nrm[t_arr].tolist()
+            for p, n in zip(pos_l, nrm_l, strict=True):
+                out.append(
+                    (
+                        [(p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])],
+                        [(n[0][0], n[0][1], n[0][2]), (n[1][0], n[1][1], n[1][2]), (n[2][0], n[2][1], n[2][2])],
+                    )
+                )
     return out
 
 
@@ -1019,6 +1031,15 @@ def _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid):
 
 
 def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, params) -> None:
+    from dsfforza import _accel
+
+    if (
+        _accel.wheel_side_depth_scatter(
+            tc, w, all_in=all_in, depth_flat=depth_flat, needed_flat=needed_flat, params=params
+        )
+        is not None
+    ):
+        return
     n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
     lo0, lo1, lo2, hi0, hi1, hi2 = box
     mt = len(tc)
@@ -1066,11 +1087,17 @@ def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, param
 
 
 def _scatter_depth_full(tc, w, *, all_in: bool, depth_flat, params) -> int:
+    from dsfforza import _accel
+
+    fast = _accel.wheel_side_depth_scatter(tc, w, all_in=all_in, depth_flat=depth_flat, needed_flat=None, params=params)
+    if fast is not None:
+        return fast
     n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
     lo0, lo1, lo2, hi0, hi1, hi2 = box
-    px = (w @ tc[:, :, 0].T).ravel()
-    py = (w @ tc[:, :, 1].T).ravel()
-    pz = (w @ tc[:, :, 2].T).ravel()
+    w0, w1, w2 = w[:, 0:1], w[:, 1:2], w[:, 2:3]
+    px = ((w0 * tc[:, 0, 0] + w1 * tc[:, 1, 0]) + w2 * tc[:, 2, 0]).ravel()
+    py = ((w0 * tc[:, 0, 1] + w1 * tc[:, 1, 1]) + w2 * tc[:, 2, 1]).ravel()
+    pz = ((w0 * tc[:, 0, 2] + w1 * tc[:, 1, 2]) + w2 * tc[:, 2, 2]).ravel()
     if all_in:
         cnt = len(px)
     else:

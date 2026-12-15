@@ -1271,13 +1271,20 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
                 ys = curve_at_many(rt["points"], grid)
                 rtpc_grid += np.array([wb.db963_to_db(float(y)) for y in ys]) if rt["scaling"] == 2 else ys
             v_eff_grid = np.minimum(0.0, snd.info["volume"] + anc_vol + rtpc_grid)
-            xf_gain = np.interp(bank_rpm, grid, curve_at_many(xf, grid) / 255) if xf else None
-            nz = np.flatnonzero(xf_gain > 0) if xf_gain is not None else None
-            if nz is not None and not len(nz):
+            xf_grid = curve_at_many(xf, grid) / 255 if xf else None
+            if xf_grid is not None and not (xf_grid > 0).any():
                 continue
             vol_grid = 10.0 ** (v_eff_grid / 20.0)
             step_grid = 2.0 ** (curve_at_many(pitch, grid) / 1200.0)
             src = media[s.media]
+            from dsfforza import _accel
+
+            if _accel.sound_sweep_loop(bank_rpm, grid, xf_grid, vol_grid, step_grid, src, out):
+                continue
+            xf_gain = np.interp(bank_rpm, grid, xf_grid) if xf_grid is not None else None
+            nz = np.flatnonzero(xf_gain > 0) if xf_gain is not None else None
+            if nz is not None and not len(nz):
+                continue
             n_src = len(src)
             cum = np.cumsum(np.interp(bank_rpm, grid, step_grid))
             if nz is not None:

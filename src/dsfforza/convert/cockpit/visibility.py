@@ -675,12 +675,16 @@ def visible_triangles(
     seen = glass.copy()
     half = resolution / 2
     near_sq = near_keep * near_keep
+    from dsfforza import _accel
+
     for eye in eyes:
         ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
         rx = pts_x - ex
         ry = pts_y - ey
         rz = pts_z - ez
         seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
+        if _accel.visible_triangles_eye(rx, ry, rz, glass, resolution, NEAR_PLANE, tiny_slack, seen):
+            continue
         rel_xyz = (rx, ry, rz)
         for axis, sign in CUBE_FACES:
             ids = np.full(resolution * resolution, -1, dtype=np.int64)
