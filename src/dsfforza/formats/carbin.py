@@ -75,8 +75,8 @@ GAUGE_HEADER_OFFSETS = {2: 0x270, 3: 0x274}
 GAUGE_HEADER_STRIDE = 36
 # Cockpit carbin header's CDriverControls RightHandOuterPosition / LeftHandOuterPosition
 # (4 x f32 BE each; FM4 0x8286df00..0x8286e200 at 0x1C8/0x1D8, FH1 +4 header delta).
-# Their midpoint equals CarPartPositions[PartId=9] (the cockpit camera anchor) to <1 mm
-# on 712/718 cached cars and acts as a DB-free fallback when CarPartPositions is absent.
+# Their midpoint is usable on 707/718 cached carbins (701 matching CarPartPositions[PartId=9]
+# within 1 mm) and acts as a DB-free fallback when CarPartPositions is absent.
 DRIVER_HAND_OFFSETS = {2: (0x1C8, 0x1D8), 3: (0x1CC, 0x1DC)}
 # CDriverControls::SteeringWheelPositionLOD0 (4 x f32 BE; FM4 0x8286e0f8 at 0x228,
 # FH1 +4 header delta at 0x22C): exact pivot for ICarPresentation::SetSteeringWheelAngle

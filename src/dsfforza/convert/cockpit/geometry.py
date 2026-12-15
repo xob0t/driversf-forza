@@ -956,8 +956,8 @@ def eye_anchor(
     wheel: Wheel | None = None,
 ) -> tuple[tuple[float, float, float], str]:
     """Forza cockpit camera anchor in carbin space (front -z).
-    CCamDriver::vt[27] (FM4 0x8267ce90, FH1 0x8284cdf8) queries CCar+0x24::vt[7](partId=9)
-    which reads CarPartPositions[PartId=9] (loaded by FM4 0x823c3be0). Falls back to the
+    CCamDriver::vt[27] (FM4 0x8267ce90 via CCar+0x24::vt[7](9), FH1 0x8284cdf8 via
+    CCar+0x28::vt[7](9)) reads CarPartPositions[PartId=9] (loaded by FM4 0x823c3be0). Falls back to the
     carbin header's CDriverControls hand-outer midpoint, then wheel.centre for stubs."""
     for db in gamedbs:
         if not db or not Path(db).exists():

@@ -176,8 +176,9 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
   `0.5 * (RightHandOuterPosition + LeftHandOuterPosition)` from the carbin
   header's `CDriverControls` (`FM4 0x8286df00..0x8286e200` at `0x1C8`/`0x1D8`,
   FH1 at `0x1CC`/`0x1DC`; `read_header_hand_midpoint` returns a usable midpoint
-  on **701/718** cached carbins, including 4 stubs, matching `PartId=9` to
-  `< 1 mm` on all non-stub matches). `PartId=9` sits a median **+5.77 cm higher**
+  on **707/718** cached carbins, with **701** matching `PartId=9` within 1 mm
+  and 6 real cockpits differing by 2.8–67.0 mm, e.g. `CHR_JeepGCSRT8_12` and
+  `FER_FXX_05`, so `CarPartPositions[PartId=9]` stays primary). `PartId=9` sits a median **+5.77 cm higher**
   and **2.16 cm further forward** than `wheel.centre` (total eye delta including
   the default-offset Z change `-0.46 -> -0.51` is `-1.58 cm` in Z; on FH1
   `NIS_370Z_10`, `PartId=9` sits 5.4 cm left of the wheel centre, which
