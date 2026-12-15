@@ -604,7 +604,9 @@ class Reader:
             return []
         end = self.p + n * 12
         if end > len(self.d):
-            raise struct.error(f"unpack_from requires a buffer of at least {n * 12} bytes")
+            complete = max(0, (len(self.d) - self.p) // 12)
+            self.p += complete * 12
+            raise struct.error(f"unpack_from requires a buffer of at least 12 bytes at offset {self.p}")
         out = list(_CURVE_PT.iter_unpack(self.d[self.p : end]))
         self.p = end
         return out

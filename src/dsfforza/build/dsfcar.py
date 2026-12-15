@@ -528,6 +528,7 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
 
     badge_pngs: dict[tuple[str, str], bytes] = {}
     plate_pngs: dict[str, bytes] = {}
+    loaded_plates: set[tuple] = set()
     tasks: list[tuple] = []
     for car in chosen:
         t = texts[car["media"]]
@@ -542,7 +543,8 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
         plate_png = plate_pngs.get(model)
         if plate_png is None:
             for pkey in gui.picture_plate_keys(model):
-                if pkey not in gui._TEXT_PLATES:
+                if pkey not in loaded_plates:
+                    loaded_plates.add(pkey)
                     ckey = json.dumps(["plate", *pkey])
                     if ckey in img_index:
                         img = _load_cached_image(gui, img_index[ckey])
@@ -580,22 +582,36 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
 
     tasks = _prepare_pack_tasks(gui, chosen, texts, _build_images_index(build), isos)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if len(tasks) > 1:
+    # Deduplicate by destination package key before threading so repeated `--media` entries
+    # never race on the same `.tmp` / `.dsfcar` path, then emit results in requested order.
+    unique_tasks: list[tuple] = []
+    key_to_idx: dict[str, int] = {}
+    order_idx: list[int] = []
+    for item in tasks:
+        k = key_of(item[0]["game"], item[0]["media"])
+        idx = key_to_idx.get(k)
+        if idx is None:
+            idx = len(unique_tasks)
+            key_to_idx[k] = idx
+            unique_tasks.append(item)
+        order_idx.append(idx)
+    if len(unique_tasks) > 1:
         if vanilla.is_file():
             car_package.host_vsct_map(vanilla)
-        workers = min(8, os.cpu_count() or 4, len(tasks))
+        workers = min(8, os.cpu_count() or 4, len(unique_tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(
+            unique_results = list(
                 pool.map(
                     lambda item: _pack_one_car(*item, emblem, build, out_dir, version, vanilla),
-                    tasks,
+                    unique_tasks,
                 )
             )
     else:
-        results = [_pack_one_car(*item, emblem, build, out_dir, version, vanilla) for item in tasks]
+        unique_results = [_pack_one_car(*item, emblem, build, out_dir, version, vanilla) for item in unique_tasks]
 
     written = []
-    for path, sp_len, img_names in results:
+    for idx in order_idx:
+        path, sp_len, img_names = unique_results[idx]
         log(f"{path}: {sp_len >> 10} KiB car.sp, {', '.join(img_names)}")
         written.append(path)
     return written

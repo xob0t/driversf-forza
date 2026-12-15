@@ -325,11 +325,14 @@ _UID_HEADER = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "
 _UID_HEADER_BYTES = {k: v.encode("latin-1") for k, v in _UID_HEADER.items()}
 
 
-def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes) -> bytes | None:
-    """Extract the first 8 bytes of child `want_tag` from an in-memory CHNK header slice."""
+def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size: int | None = None) -> bytes | None:
+    """Extract the first 8 bytes of child `want_tag` from an in-memory CHNK header slice,
+    bounded to the resource's declared extent `res_size`."""
     from dsfforza.formats import chnk as chnk_mod
 
     avail = len(buf) - rel
+    if res_size is not None and res_size < avail:
+        avail = res_size
     if avail < chnk_mod.HEADER.size:
         return None
     magic, _total, count, _ver = chnk_mod.HEADER.unpack_from(buf, rel)
@@ -365,7 +368,7 @@ def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
 
     targets = sorted(
         (
-            (c.offset, min(c.size, 512), _UID_HEADER_BYTES[c.tag], _UID_HEADER[c.tag])
+            (c.offset, min(c.size, 512), c.size, _UID_HEADER_BYTES[c.tag], _UID_HEADER[c.tag])
             for c in drsp_ch
             if c.tag in _UID_HEADER
         ),
@@ -389,8 +392,8 @@ def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
         stream.seek(span_start)
         buf = stream.read(span_end - span_start)
         for k in range(i, j):
-            off, _sz, want_b, want_s = targets[k]
-            uid = _extract_child_uid_from_buf(buf, off - span_start, want_b)
+            off, _rlen, res_size, want_b, want_s = targets[k]
+            uid = _extract_child_uid_from_buf(buf, off - span_start, want_b, res_size)
             if uid is None:
                 sub = find(read_chunk(stream, off, depth=0).entries, want_s)
                 uid = _leaf(stream, sub)[:8]
@@ -635,19 +638,27 @@ class LintContext:
             assert vehc is not None
             spool_id = by_vehc[vehc]
         out: dict[int, Entry] = {}
-        for kind in (0, 1, 2):
-            sid = spool_id + kind * 1000
-            if sid in by_id:
-                e = self.entries[by_id[sid]]
-                if e.children is None:
-                    e.children = read_chunk(self.stream, e.offset).entries
-                    patch = self._patches.get(id(e))
-                    if patch is not None:
-                        from dsfforza.build import clone_vehicle
+        try:
+            for kind in (0, 1, 2):
+                sid = spool_id + kind * 1000
+                if sid in by_id:
+                    e = self.entries[by_id[sid]]
+                    if e.children is None:
+                        e.children = read_chunk(self.stream, e.offset).entries
+                        try:
+                            patch = self._patches.get(id(e))
+                            if patch is not None:
+                                from dsfforza.build import clone_vehicle
 
-                        clone_vehicle.patch_ids(self.stream, e, patch[0], patch[1])
-                    self._ephemeral.add(id(e))
-                out[kind] = e
+                                clone_vehicle.patch_ids(self.stream, e, patch[0], patch[1])
+                        except BaseException:
+                            e.children = None
+                            raise
+                        self._ephemeral.add(id(e))
+                    out[kind] = e
+        except BaseException:
+            self.release_kinds(out)
+            raise
         return out
 
     def release_kinds(self, kinds: dict[int, Entry]) -> None:
