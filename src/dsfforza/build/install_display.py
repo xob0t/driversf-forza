@@ -432,7 +432,7 @@ class PlainReporter(Reporter):
     def show_event(self, event: str, data: dict) -> None:
         t = self.tracker
         if event == "convert":
-            mode = "Idle priority, 2 workers at most (out/gentle)" if t.gentle else "Below Normal priority"
+            mode = "Idle priority, 2 workers at most (out/gentle)" if t.gentle else "Idle priority"
             self.line(f"  {t.total} cars: {t.reused} reused, {t.todo} to convert, {t.jobs} at a time ({mode})")
         elif event == "car_start" and not data.get("verify"):
             self.line(f"  start {data['media']}")

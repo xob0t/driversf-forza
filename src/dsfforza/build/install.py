@@ -41,7 +41,7 @@ Stages, each skipped when there is nothing to do:
 
 The terminal shows the stages, a per-car progress bar and the cars each worker is
 converting; everything the tools print goes to out/logs/install-<time>.log.
-Builds run at Below Normal priority; with out/gentle at Idle with at most two workers.
+Builds run at Idle priority; with out/gentle at most two workers.
 """
 
 from __future__ import annotations

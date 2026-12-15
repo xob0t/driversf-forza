@@ -123,7 +123,7 @@ uv run dsff port_batch remerge out/batch/first --out out/batch/first-high --id-p
 
 How a build runs:
 
-- Each car runs in a worker process (`port_car.build_car`) at Below Normal priority. While
+- Each car runs in a worker process (`port_car.build_car`) at Idle priority. While
   `out/gentle` exists (`src/dsfforza/build/gentle.py`), a job object holds every process of
   the build at Idle priority with at most two pool slots, and nothing is pinned to specific
   CPUs (CPU pinning serialized builds across agents: 447 s pinned vs 287 s unpinned; #325).

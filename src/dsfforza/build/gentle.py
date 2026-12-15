@@ -8,8 +8,8 @@ cores are free, and Idle threads only get CPU time no thread of a higher priorit
 wants.
 
 On Windows the process joins a job object whose priority-class limit is Idle, so its
-children stay at Idle even when they ask for another class (port_batch workers set
-Below Normal on themselves). Elsewhere it is nice 19, which children inherit.
+children stay at Idle even when they ask for another class. Elsewhere it is nice 19,
+which children inherit.
 
     touch out/gentle   # on
     rm out/gentle      # off
@@ -83,6 +83,17 @@ def set_priority(priority_class: int) -> bool:
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     return bool(kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), priority_class))
+
+
+def set_idle() -> bool:
+    """Lower this process to Idle priority (Windows) or nice 19 (POSIX)."""
+    if os.name == "nt":
+        return set_priority(IDLE)
+    try:
+        os.nice(19)
+    except (OSError, AttributeError):
+        return False
+    return True
 
 
 def _idle_job() -> None:
