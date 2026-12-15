@@ -25,9 +25,8 @@ constexpr uint32_t kProviderVtable = 0x00E3966C;  // set by both ED/EF construct
 // 24-byte nodes {prev, next, key, spec, state, flag}: 45 of them from +0x260, the sentinel at
 // +0x698 ((0x698 - 0x260) / 24 = 45). Its only insert is operator[] 0086BE10's call 0086BE67 ->
 // 008CCAA0, a bump by 0x18 with no end check. Node 46 lands on the sentinel and past the object.
-// In game the specs come from a 45-object pool (class 0xF8, 0088A4F2), so registration 0086BAB0
-// makes no 46th node while that pool is 45; this hook is a guard (research/traffic.md, "Vehicle
-// spec manager map").
+// Registration 0086BAB0 needs both a class-0xF8 object and a map node. Grow the object
+// pool only with the append hook in place (research/traffic.md, "Vehicle spec manager map").
 constexpr uint32_t kSpecNodeBytes = 24;
 constexpr uint32_t kSpecMap = 0x254;
 constexpr uint32_t kSpecVtable = 0x00E395D0;
@@ -172,8 +171,7 @@ int** __fastcall insert(int* pool, void*, int** out, int* pos, const int* kv)
 
 // 0086BE67: the spec map's node append. A 46th node would land on the sentinel: lookups of
 // lower IDs then miss, and get() 0086B9E0 hands out its fallback, the first listed spec, so
-// construction 008D1380 builds that model (the fixture reproduces it; in game the 45-object
-// spec pool stops registration first; research/traffic.md, "Vehicle spec manager map").
+// construction 008D1380 builds that model (research/traffic.md, "Vehicle spec manager map").
 int* __fastcall spec_append(int* pool, void*, const int* value)
 {
     if (!spec_map(pool)) return ((Append)0x008CCAA0)(pool, value);
@@ -239,7 +237,40 @@ const uint8_t kSpecAppend[] = {0x83, 0x79, 0x04, 0x00, 0x8B, 0x01};
 const uint8_t kSpecBump[] = {0x83, 0x01, 0x18};
 // Vtable 00DE3824's slot 1 (at 00DE3828) is the registration 00556E30.
 constexpr uint32_t kAudioRegisterSlot = 0x00DE3828;
-bool g_audio_installed = false;
+uint32_t g_raised_slots = 0;  // zero for trace-only installation
+
+// 0088A4F2 supplies 45 for both +0x48 (class F8) and +0x64 (unused fourth pool). Hook just
+// the F8 setup call in 00888A10, before 0088A400 allocates the flags and storage and
+// links the free list. Each resident model takes one kind-0 slot and one spec per ID
+// (0086BCF0). Native release, destruction and subsequent construction stay paired.
+constexpr uint32_t kNativeSpecs = 45;
+constexpr uint32_t kSpecBytes = 0x49C0;  // [00F3EE34] at 00888A57
+constexpr uint32_t kSetupSite = 0x00888A60;
+const uint8_t kSetupCall[] = {0xE8, 0x9B, 0x19, 0x00, 0x00};  // call 0088A400
+const uint8_t kSetupArgs[] = {0xA1, 0x34, 0xEE, 0xF3, 0x00, 0x50, 0x8D, 0x4E, 0x38};
+const uint8_t kAllocatorGuard[] = {0x83, 0x3D, 0xFC, 0xBC, 0x44, 0x01, 0, 0x75, 0x4D, 0x6A, 0x70};
+const uint8_t kSetupEntry[] = {0x51, 0xB8, 0x04, 0, 0, 0};  // push ecx / mov eax,4
+const uint8_t kSpecCount[] = {0xBA, 0x2D, 0, 0, 0, 0x89, 0x50, 0x48};  // mov edx,45 / mov [eax+48h],edx
+const uint8_t kPoolSize[] = {0x8B, 0x46, 0x10, 0x0F, 0xAF, 0xC7};  // mov eax,[esi+10h] / imul eax,edi
+
+uint32_t __fastcall setup_specs(uint8_t* pool, void*, uint32_t size)
+{
+    *(uint32_t*)(pool + 0x10) = g_raised_slots;
+    using Setup = uint32_t(__thiscall*)(void*, uint32_t);
+    return ((Setup)0x0088A400)(pool, size);
+}
+
+bool spec_pool_preflight()
+{
+    // 00888A10 skips setup if the allocator already exists. Never resize a live pool.
+    return !*(void**)dsf_addr::kSpecAllocator && *(uint32_t*)0x00F3EE34 == kSpecBytes &&
+           check_bytes(0x00888A10, kAllocatorGuard, sizeof kAllocatorGuard) &&
+           check_bytes(0x0088A4F2, kSpecCount, sizeof kSpecCount) &&
+           check_bytes(0x00888A57, kSetupArgs, sizeof kSetupArgs) &&
+           check_bytes(kSetupSite, kSetupCall, sizeof kSetupCall) &&
+           check_bytes(0x0088A400, kSetupEntry, sizeof kSetupEntry) &&
+           check_bytes(0x0088A437, kPoolSize, sizeof kPoolSize);
+}
 
 // What isn't the vanilla code, or null when every site and layout matches.
 const char* preflight_mismatch()
@@ -275,19 +306,26 @@ bool preflight()
 
 void restore_sites()
 {
+    if (g_raised_slots > kNativeSpecs) patch_bytes(kSetupSite, kSetupCall, sizeof kSetupCall);
+    g_raised_slots = 0;
     for (int i = 0; i < 3; i++) patch_bytes(kSites[i], kCalls[i], 5);
     patch_bytes(kSpecSite, kSpecCall, sizeof kSpecCall);
     patch_bytes(0x00556E30, kRegister, 6);
-    g_installed = g_audio_installed = false;
+    g_installed = false;
 }
 
 }  // namespace
 
-// The insert hooks, and with `audio` the model-audio registration without its 45-entry gate.
-// slots_trace at 35 slots passes audio=false: it only logs the maps' peaks and keeps vanilla's gate.
-bool vehicle_maps_install(bool audio)
+// slots_trace at 35 passes zero for insert hooks only. A slot raise also removes
+// model audio's 45-entry gate and, above 45, grows the class-0xF8 pool.
+bool vehicle_maps_install(uint32_t raised_slots)
 {
-    if (g_installed && (g_audio_installed || !audio)) return true;
+    if (g_installed && !raised_slots) return true;
+    if (g_raised_slots) return raised_slots == g_raised_slots;
+    if (raised_slots > kNativeSpecs && !spec_pool_preflight()) {
+        dsf_log("slots: the spec allocator is already live or its layout changed; cannot raise the spec pool");
+        return false;
+    }
     if (!g_installed) {
         if (!preflight()) return false;
         for (int i = 0; i < 3; i++) {
@@ -304,13 +342,20 @@ bool vehicle_maps_install(bool audio)
         }
         g_installed = true;
     }
-    if (audio) {
+    if (raised_slots) {
         if (!patch_jmp(0x00556E30, (void*)audio_register, 6, kRegister)) {
             restore_sites();
             dsf_log("slots: patching 00556E30 failed; the ID maps keep their 45 nodes");
             return false;
         }
-        g_audio_installed = true;
+        if (raised_slots > kNativeSpecs && !patch_call(kSetupSite, (void*)setup_specs, kSetupCall)) {
+            restore_sites();
+            dsf_log("slots: patching the spec pool setup 00888A60 failed");
+            return false;
+        }
+        g_raised_slots = raised_slots;
+        if (raised_slots > kNativeSpecs)
+            dsf_log("slots: class 0xF8 pool raised from %u to %u vehicle specs", kNativeSpecs, raised_slots);
         dsf_log("slots: ED/EF, spec and model-audio ID maps continue beyond 45 in page storage; native lookup/removal "
                 "retained");
     } else {
@@ -326,17 +371,44 @@ void vehicle_maps_remove()
 }
 
 #ifdef DSF_OFFLINE_TEST
+namespace {
+// The mapped game has no CRT heap or physics resources. Stand in for those
+// only, leaving the manager, allocator, registration and release native.
+void __fastcall destroy_spec(void*, void*, int) {}
+void __cdecl construct_spec(void* spec)
+{
+    static void* vtable[] = {(void*)destroy_spec};
+    *(void***)spec = vtable;
+}
+void __fastcall bind_spec(uint8_t* spec, void*, void* payload, void*, int)
+{
+    *(void**)(spec + 0x4850) = payload;  // 008908AD
+}
+struct FixtureJump {
+    uint32_t site;
+    uint8_t saved[5];
+    bool ok;
+    FixtureJump(uint32_t at, void* target) : site(at)
+    {
+        memcpy(saved, (void*)site, sizeof saved);
+        ok = patch_jmp(site, target);
+    }
+    ~FixtureJump() { patch_bytes(site, saved, sizeof saved); }
+};
+}  // namespace
+
 int vehicle_maps_selftest()
 {
     int failures = 0;
 #define MAP_CHECK(x) do { if (!(x)) { printf("FAIL vehicle maps:%d %s\n", __LINE__, #x); failures++; } } while (0)
-    const bool installed = g_installed, audio_installed = g_audio_installed;
+    const bool installed = g_installed;
+    const uint32_t saved_slots = g_raised_slots;
     // A hook the capacity checks rely on: without it their inserts run past the 45-node fixture
     // (a stack buffer), so stop there instead of corrupting the test's own stack.
 #define MAP_REQUIRE(x) do { if (!(x)) { \
         printf("FAIL vehicle maps:%d %s (stopped before the capacity checks)\n", __LINE__, #x); \
         restore_sites(); \
-        if (installed) vehicle_maps_install(audio_installed); \
+        if (installed) vehicle_maps_install(saved_slots); \
         return failures + 1; } } while (0)
     if (installed) restore_sites();
     const Index index = (Index)0x00556F60;
@@ -410,11 +482,11 @@ int vehicle_maps_selftest()
         return spec ? (int)*(uint32_t*)(*(uint8_t**)(spec + 0x4850) + 0x14) : -1;
     };
     // Every patch site of this file as shipped: the three insert calls, the spec map's append
-    // call 0086BE67 and the model-audio registration 00556E30.
+    // call 0086BE67, model-audio registration 00556E30 and F8 setup call 00888A60.
     auto sites_restored = [&]() {
         bool same = bytes_equal(kSpecSite, kSpecCall, sizeof kSpecCall) && bytes_equal(0x00556E30, kRegister, 6);
         for (int i = 0; i < 3; i++) same &= bytes_equal(kSites[i], kCalls[i], 5);
-        return same;
+        return same && bytes_equal(kSetupSite, kSetupCall, sizeof kSetupCall);
     };
     // As shipped: 45 models resolve to themselves; a 46th (here 151, between two others)
     // overwrites the sentinel, and every lower ID then resolves to another model.
@@ -436,17 +508,21 @@ int vehicle_maps_selftest()
            spec_model(3));
     spec_reset();
 
-    // A late preflight mismatch must leave every site unmodified: one in the model-audio
-    // layout, and the last check, the spec append's bump at 008CCAFA.
-    for (uint32_t at : {0x00556EBBu, 0x008CCAFAu}) {
+    // Refuse a mismatched layout or an existing allocator before changing any site.
+    for (uint32_t at : {0x00556EBBu, 0x008CCAFAu, 0x00888A10u, 0x0088A4F3u, 0x00888A5Fu,
+                        0x0088A400u, 0x0088A437u, 0x00F3EE34u, kSetupSite}) {
         *(uint8_t*)at ^= 1;
-        MAP_CHECK(!vehicle_maps_install(true));
-        MAP_CHECK(sites_restored() && !g_installed && !g_audio_installed);
+        MAP_CHECK(!vehicle_maps_install(60));
         *(uint8_t*)at ^= 1;
+        MAP_CHECK(sites_restored() && !g_installed && !g_raised_slots);
     }
+    *(void**)dsf_addr::kSpecAllocator = spec_owner;
+    MAP_CHECK(!vehicle_maps_install(60) && sites_restored());
+    *(void**)dsf_addr::kSpecAllocator = nullptr;
 
-    // slots_trace (audio=false): ED/EF still continue past 45, model audio keeps vanilla's gate.
-    MAP_REQUIRE(vehicle_maps_install(false) && bytes_equal(0x00556E30, kRegister, 6));
+    // slots_trace: ED/EF still continue past 45, model audio and F8 keep their limits.
+    MAP_REQUIRE(vehicle_maps_install(0) && bytes_equal(0x00556E30, kRegister, 6));
+    MAP_CHECK(bytes_equal(kSetupSite, kSetupCall, sizeof kSetupCall));
     {
         reset(0xEF);
         for (int key = 0; key < 50; key++) *index(pool, &key) = key;
@@ -457,11 +533,60 @@ int vehicle_maps_selftest()
         MAP_CHECK(*(int*)(gated + 12) == 45);
     }
     // vehicle_maps_remove() (a later slot patch failed) restores every site, the audio gate too.
-    MAP_CHECK(vehicle_maps_install(true) && !bytes_equal(0x00556E30, kRegister, 6));
+    MAP_CHECK(vehicle_maps_install(60) && !bytes_equal(0x00556E30, kRegister, 6));
+    MAP_CHECK(!bytes_equal(kSetupSite, kSetupCall, sizeof kSetupCall));
     MAP_CHECK(!bytes_equal(kSpecSite, kSpecCall, sizeof kSpecCall));
     vehicle_maps_remove();
-    MAP_CHECK(sites_restored() && !g_installed && !g_audio_installed);
-    MAP_REQUIRE(vehicle_maps_install(true));
+    MAP_CHECK(sites_restored() && !g_installed && !g_raised_slots);
+
+    {
+        FixtureJump alloc(0x00C28780, (void*)malloc), dealloc(0x00C2875A, (void*)free);
+        FixtureJump arrays(0x00C27A03, (void*)malloc), release_arrays(0x00C296F2, (void*)free);
+        FixtureJump construct(0x00890820, (void*)construct_spec), bind(0x008908A0, (void*)bind_spec);
+        MAP_REQUIRE(alloc.ok && dealloc.ok && arrays.ok && release_arrays.ok && construct.ok && bind.ok);
+        using Resource = void(__thiscall*)(void*, void*);
+        auto load = (Resource)0x0086BCF0;
+        auto unload = (Resource)0x0086BB40;
+        // Native default, no shrinking at 36..45, first extra spec, maximum,
+        // then another manager at the same address without reinstalling.
+        for (int slots : {35, 36, 45, 46, 60, 60}) {
+            if (slots > 35) MAP_REQUIRE(vehicle_maps_install(slots));
+            int capacity = max(slots, (int)kNativeSpecs);
+            MAP_CHECK(bytes_equal(kSetupSite, kSetupCall, sizeof kSetupCall) == (capacity == 45));
+            spec_reset();
+            ((Ctor)0x0086BFA0)(spec_owner);
+            uint8_t* a = *(uint8_t**)dsf_addr::kSpecAllocator;
+            MAP_REQUIRE(a && *(int*)(a + 0x48) == capacity);
+            MAP_CHECK(*(int*)(a + 0x10) == 64 && *(int*)(a + 0x2C) == 64 && *(int*)(a + 0x64) == 45);
+            MAP_CHECK(*(uint32_t*)(a + 0x44) == capacity * kSpecBytes);
+            uint8_t* flags = *(uint8_t**)(a + 0x3C);
+            for (int i = 0; i < capacity; i++) {
+                MAP_CHECK(!flags[i]);
+                load(spec_owner, infos[i]);
+                MAP_CHECK(flags[i] && spec_get(ids[i]) == *(uint8_t**)(a + 0x38) + i * kSpecBytes);
+                load(spec_owner, infos[i]);  // duplicate while room remains must not consume the next object
+            }
+            load(spec_owner, infos[capacity]);
+            MAP_CHECK(spec_pool[2] == capacity && *(int*)(a + 0x50) == -1 && spec_model(ids[capacity]) == 3);
+            for (int i = 0; i < capacity; i++) MAP_CHECK(spec_model(ids[i]) == ids[i]);
+            int last = capacity - 1;
+            uint8_t* old = spec_get(ids[last]);
+            uint32_t duplicate[6] = {};
+            duplicate[5] = ids[last];
+            unload(spec_owner, duplicate);  // same ID, different payload: not the owner
+            MAP_CHECK(spec_get(ids[last]) == old && flags[last]);
+            unload(spec_owner, infos[last]);
+            MAP_CHECK(!flags[last] && spec_model(ids[last]) == 3 && spec_pool[1] == 1);
+            load(spec_owner, infos[capacity]);
+            MAP_CHECK(flags[last] && spec_get(ids[capacity]) == old && spec_pool[1] == 0);
+            for (int i = 0; i <= capacity; i++) unload(spec_owner, infos[i]);
+            MAP_CHECK(!spec_pool[2] && !spec_get(3) && spec_guard());
+            for (int i = 0; i < capacity; i++) MAP_CHECK(!flags[i]);
+            ((void(__thiscall*)(void*, int))0x0086C040)(spec_owner, 0);
+            MAP_CHECK(!*(void**)dsf_addr::kSpecAllocator);
+            if (slots != 60) vehicle_maps_remove();
+        }
+    }
 
     // With the append hooked: 128 specs (45 inline, 83 on a page) all resolve to themselves,
     // the object's end stays untouched, and native erase/re-register recycles both kinds of node.
@@ -633,7 +758,7 @@ int vehicle_maps_selftest()
     for (int key = 0; key < 46; key++) ((Register)0x00556E30)(audio, key, key);
     MAP_CHECK(*(int*)(audio + 12) == 45);
     restore_sites();
-    if (installed) MAP_CHECK(vehicle_maps_install(audio_installed));
+    if (installed) MAP_CHECK(vehicle_maps_install(saved_slots));
     printf("vehicle maps selftest: %d failures\n", failures);
 #undef MAP_CHECK
 #undef MAP_REQUIRE

@@ -176,10 +176,9 @@ bool ready_models(uint8_t* s, uint8_t* ready)
 // requests that spec's model ([[spec+0x4850]+0x14], 0088C8F0; 008D144A, 008D1475).
 // A model's spec registers only once its UPVH has loaded (0086C0C0 -> vtable
 // +0x48), and until then get() returns the first listed spec, the lowest resident
-// ID (research/traffic.md, "Vehicle spec manager map"). A model loaded while 45 specs
-// exist gets none at all: specs come from a 45-object pool (class 0xF8, 0088A4F2) and
-// registration 0086BAB0 skips when it is empty. Vanilla traffic never asks for such a
-// model, since a set is fully loaded before traffic starts and 35 slots stay under 45.
+// ID (research/traffic.md, "Vehicle spec manager map"). A model loaded with the spec
+// pool full gets none at all: registration 0086BAB0 skips when it is empty. Vanilla
+// traffic waits for the entire set to load, and 35 slots stay under 45.
 bool spec_ready(uint32_t id)
 {
     using SpecGet = void**(__thiscall*)(void*, void**, uint32_t);
@@ -195,10 +194,10 @@ bool spec_ready(uint32_t id)
 
 // Free vehicle specs. Registration 0086BAB0 takes each spec from the class-0xF8 pool of the
 // allocator at [0144BCFC] (00888610 -> 00887A90; +0x38 storage, +0x3C one used flag per object,
-// +0x48 count, 45 from 0088A4F2) and registers nothing when it is empty. Its +0x4C only counts
+// +0x48 count, 45 from 0088A4F2 or the raised slots in vehicle_maps.cpp). Its +0x4C only counts
 // down (free 008879F0 never adds back), so count the clear flags (set at 00887AFD, cleared at
-// 00887A28). -1: no allocator (the offline fixture), nothing known.
-constexpr uint32_t kSpecAllocator = 0x0144BCFC;
+// 008879B2 via 00887A6C). -1: no allocator (the offline fixture), nothing known.
+using dsf_addr::kSpecAllocator;
 int spec_free()
 {
     uint8_t* a = *(uint8_t**)kSpecAllocator;
@@ -598,7 +597,7 @@ int mod_traffic_selftest()
     // The spec allocator [0144BCFC] as 0088A4C0 lays out its class-0xF8 pool: storage +0x38,
     // used flags +0x3C, count +0x48, free head +0x50 (-1: none free). Full until a case frees one.
     void* savedAllocator = *(void**)kSpecAllocator;
-    static uint8_t allocator[0x70], specUsed[45], specStorage[16];
+    static uint8_t allocator[0x70], specUsed[60], specStorage[16];
     memset(allocator, 0, sizeof allocator); memset(specUsed, 1, sizeof specUsed);
     *(uint8_t**)(allocator + 0x38) = specStorage; *(uint8_t**)(allocator + 0x3C) = specUsed;
     *(uint32_t*)(allocator + 0x48) = 45; *(int*)(allocator + 0x50) = -1;
@@ -759,13 +758,16 @@ int mod_traffic_selftest()
     *(void**)kSpecAllocator=allocator;
     LIVE_CHECK(spec_free()==0 && !spec_room());
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && !g_pending[700] && *(uint32_t*)(s+0x9A8)==0);
-    specUsed[7]=0; LIVE_CHECK(spec_free()==1 && spec_room());
+    // At 60 slots, even a free object beyond the vanilla 45 permits one lease.
+    specUsed[59]=0; LIVE_CHECK(spec_free()==0);
+    *(uint32_t*)(allocator + 0x48)=60;
+    LIVE_CHECK(spec_free()==1 && spec_room());
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && g_pending[700] && *(uint32_t*)(s+0x9A8)==1);
     forget("spec room fixture",true);
     LIVE_CHECK(!g_pending[700] && *(uint32_t*)(s+0x9A8)==0);
     head[0]=head[1]=(uint32_t)head; *(uint32_t*)(s+0x9A0)=(uint32_t)(s+0x9AC);
     *(uint32_t*)(s+0x9A4)=*(uint32_t*)(s+0x9A8)=0;
-    specUsed[7]=1; *(void**)kSpecAllocator=nullptr;
+    specUsed[59]=1; *(void**)kSpecAllocator=nullptr;
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && g_pending[700]);
     LIVE_CHECK(decide(&range,nullptr,seeds[0])<700 && *(uint32_t*)(s+0x9A8)==1);
     queued=(uint32_t*)head[1]; LIVE_CHECK(queued[2]==700 && queued[3]==0 && queued[4]==1);
