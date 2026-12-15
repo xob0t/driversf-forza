@@ -121,25 +121,24 @@ def car_report(build: Path, media: str) -> dict | None:
 def merge_plan(build: Path) -> tuple[Path, list[dict]] | None:
     """(the vanilla archive, the merge plan) of a build that wrote no dngvehicles.sp
     (port_batch: past 4 GiB, or --no-archive; research/batch.md, "Builds past 4 GiB"), or
-    None. A car's chunk is taken from the build's own work/ when the plan's path is gone:
-    dsff install builds in a staging folder (build.new) and renames it. A build without the
-    plan file (its pack taken whole from an earlier build before the plan was a pack
-    output) gets it from its manifest: plan_from_manifest."""
+    None. Normal builds own their work/ chunks. The recorded path may point at a renamed
+    staging folder or at the other build when two worktrees used the same --out (#615).
+    Older builds without a plan can reconstruct it from their manifest."""
     path = Path(build) / MERGE_PLAN
-    if path.is_file():
-        dsf, plan = port_batch.read_plan(path)
+    if not path.is_file():
+        return plan_from_manifest(build)
+    dsf, plan = port_batch.read_plan(path)
+    work = path.parent / "work"
+    if work.is_dir():
+        for car in plan:
+            car["chunk"] = str(work / Path(car["chunk"]).name)
     else:
-        found = plan_from_manifest(build)
-        if found is None:
-            return None
-        dsf, plan = found
-    cars = []
-    for car in plan:
-        chunk = Path(car["chunk"])
-        if not chunk.is_file():
-            chunk = Path(build) / "work" / chunk.name
-        cars.append({**car, "chunk": str(chunk)})
-    return dsf, cars
+        # port_batch remerge uses the source build's work/. Anchor relative source
+        # paths in the checkout containing the plan, never in the caller's checkout.
+        root = next((p for p in path.resolve().parents if (p / ".git").exists()), path.parent)
+        for car in plan:
+            car["chunk"] = str(root / car["chunk"])
+    return dsf, plan
 
 
 def plan_from_manifest(build: Path) -> tuple[Path, list[dict]] | None:

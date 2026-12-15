@@ -519,6 +519,11 @@ def test_a_build_without_its_archive_is_read_from_its_merge_plan():
         )
         dsf, plan = rc.merge_plan(build)
         assert dsf == Path(tmp) / "vanilla.sp" and plan[0]["chunk"] == str(build / "work" / "CAR_A_10.chnk")
+        # A later install can recreate build.new while this build is being compared.
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(b"next install")
+        _, plan = rc.merge_plan(build)
+        assert Path(plan[0]["chunk"]).read_bytes() == b"chunk"
         archives = rc.BuildArchives(build, Path(tmp) / "shards")
         assert archives.shards is not None
         (build / "dngvehicles.sp").write_bytes(b"archive")
@@ -543,6 +548,55 @@ def test_a_build_without_its_archive_is_read_from_its_merge_plan():
             pass
         else:
             raise AssertionError("a build with neither the archive nor a plan")
+
+
+def test_merge_plan_uses_each_builds_own_chunks():
+    """Both worktrees built out/after. The caller's copy exists even for a missing source chunk."""
+    import tempfile
+    from contextlib import chdir
+    from pathlib import Path
+
+    from dsfforza.build import port_batch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        before, after = Path(tmp) / "before", Path(tmp) / "after"
+        build = Path("out/after")
+        chunk = build / "work/CAR.chnk"
+        for root in (before, after):
+            (root / chunk).parent.mkdir(parents=True)
+            (root / chunk).write_bytes(root.name.encode())
+            port_batch.write_plan(root / build / rc.MERGE_PLAN, root / "vanilla.sp", [{"chunk": str(chunk)}])
+
+        with chdir(after):
+            for folder, expected in ((before / build, b"before"), (build, b"after")):
+                _, plan = rc.merge_plan(folder)
+                assert Path(plan[0]["chunk"]).read_bytes() == expected
+            (before / chunk).unlink()
+            _, plan = rc.merge_plan(before / build)
+            assert Path(plan[0]["chunk"]) == before / chunk
+
+
+def test_merge_plan_remerge_reads_the_source_worktree():
+    """A remerge has no work/ of its own and records the source build's paths."""
+    import tempfile
+    from contextlib import chdir
+    from pathlib import Path
+
+    from dsfforza.build import port_batch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".git").touch()
+        build = root / "out/remerged"
+        build.mkdir(parents=True)
+        chunk = Path("out/source/work/CAR.chnk")
+        (root / chunk).parent.mkdir(parents=True)
+        (root / chunk).write_bytes(b"source")
+        with chdir(build):
+            for source in (chunk, root / chunk):
+                port_batch.write_plan(build / rc.MERGE_PLAN, root / "vanilla.sp", [{"chunk": str(source)}])
+                _, plan = rc.merge_plan(build)
+                assert Path(plan[0]["chunk"]).read_bytes() == b"source"
 
 
 def test_command_line():
