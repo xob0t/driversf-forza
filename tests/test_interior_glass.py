@@ -193,8 +193,8 @@ def test_a_record_with_panes_on_both_sides_is_no_donor():
 
 
 def test_rear_window_does_not_take_the_windscreen():
-    """The host's rear glass has no cracks or shards: the converted rear window keeps its
-    surface only rather than taking the host windscreen's (CodeRabbit, #608)."""
+    """When the host's rear glass has no cracks or shards, the converted rear window
+    keeps just its own surface (#608)."""
     shard = (((0.6, 0.6, 1.0), (0.58, 0.6, 1.0), (0.6, 0.58, 1.0)), SHARD_UV, (0.5,) * 3)
     front = _host_window((0, 5), 1.4, 0.7, 1.0, [shard])
     rear = glass.HostWindow((0, 22), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.6, 0.6, 0.0, 0.4, -1.2)], [])

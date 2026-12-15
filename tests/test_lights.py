@@ -579,8 +579,8 @@ def test_a_bar_joining_the_side_tails_is_a_left_and_a_right_tail():
 
 
 def test_a_clear_lens_bar_joining_the_head_lamps_is_split_without_a_head_technique():
-    # #430 (CodeRabbit on #539): a car with no head lamp technique takes its front clear lenses as
-    # head lamps; a lens bar across the car that reaches the side lenses is those lamps joined, as
+    # A car with no head lamp technique takes its front clear lenses as head lamps (#430, #539).
+    # A lens bar across the car that reaches the side lenses is those lamps joined, as
     # for the planned lamps, so its triangles take their side.
     lenses = [_quad("glassLHL", "detail_glass_clear", 0.6, 2.0), _quad("glassRHL", "detail_glass_clear", -0.6, 2.0)]
     bar = _box("bumperFa", "detail_glass_clear", -0.65, 0.65, 0.42, 0.62, 2.0)
@@ -649,8 +649,8 @@ def test_fh1_wide_lens_over_a_small_stop_strip_is_a_stop_lamp():
 
 
 def test_fh1_red_lens_over_a_white_brake_bulb_is_a_stop_lamp():
-    # CodeRabbit on #559: `white_brake` is a stop lamp already (BRAKE); a red lens over it takes its
-    # state, brake only, like a lens over `tail_light`.
+    # `white_brake` is already a stop lamp (BRAKE). A red lens over it inherits its
+    # brake-only state, like a lens over `tail_light` (#559).
     bulb = _box("trunk", "white_brake", -0.10, 0.10, 0.90, 0.96, -2.2)
     lens = _box("trunk2", "detail_glass_red", -0.10, 0.10, 0.90, 0.96, -2.21)
     plan = lights.LampPlan.build([bulb, lens] + TAILS, _Place(), 0.0, fh1=True)
