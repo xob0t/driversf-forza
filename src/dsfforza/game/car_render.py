@@ -1330,13 +1330,17 @@ def _surface(scene: Scene, view: _View, sx, sy, sw, k: np.ndarray, tri: np.ndarr
     if fast is not None:
         return fast
     lam = _barycentrics(view, sx, sy, sw, k, tri)
-    n = np.einsum("nc,nci->ni", lam, scene.nrm[tri])
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
-    uv = np.einsum("nc,nci->ni", lam, scene.uv[tri])
-    ao = np.einsum("nc,nc->n", lam, scene.ao[tri])
+    l0, l1, l2 = lam[:, 0:1], lam[:, 1:2], lam[:, 2:3]
+    nt = scene.nrm[tri]
+    n = (l0 * nt[:, 0] + l1 * nt[:, 1]) + l2 * nt[:, 2]
+    n /= np.maximum(np.sqrt((n[:, 0] ** 2 + n[:, 1] ** 2) + n[:, 2] ** 2)[:, None], 1e-9)
+    ut = scene.uv[tri]
+    uv = (l0 * ut[:, 0] + l1 * ut[:, 1]) + l2 * ut[:, 2]
+    at = scene.ao[tri]
+    ao = (lam[:, 0] * at[:, 0] + lam[:, 1] * at[:, 1]) + lam[:, 2] * at[:, 2]
     ray = view.rays(k)
     # Double-sided: the normal faces the camera.
-    flip = np.einsum("ni,ni->n", n, ray) > 0
+    flip = ((n[:, 0] * ray[:, 0] + n[:, 1] * ray[:, 1]) + n[:, 2] * ray[:, 2]) > 0
     n[flip] *= -1
     return n, uv, ao, ray
 
@@ -1490,8 +1494,10 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         # Surfaces are drawn from both sides, but a back face loses a tie: a panel's
         # underside (paint, on the engine-bay picture: damage.md) lies on the panel itself
         # and the game culls it.
-        centre = scene.pos.mean(axis=1)
-        back = np.einsum("ni,ni->n", scene.nrm.mean(axis=1), centre - view.eye) > 0
+        centre = ((scene.pos[:, 0] + scene.pos[:, 1]) + scene.pos[:, 2]) / np.float32(3.0)
+        nmean = ((scene.nrm[:, 0] + scene.nrm[:, 1]) + scene.nrm[:, 2]) / np.float32(3.0)
+        cd = centre - view.eye
+        back = ((nmean[:, 0] * cd[:, 0] + nmean[:, 1] * cd[:, 1]) + nmean[:, 2] * cd[:, 2]) > 0
     size = width * height
     glass = scene.transparent
     opaque_t = np.flatnonzero(ok & ~glass)

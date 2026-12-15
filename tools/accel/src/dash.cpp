@@ -498,6 +498,7 @@ DSFF_API int32_t dsff_dash_tex_sample_sep(
 DSFF_API void dsff_dash_blend_sparse(
     float* dst_rgb,
     float* dst_alpha,
+    int64_t dst_h,
     int64_t dst_w,
     int32_t buf_y0,
     int32_t buf_x0,
@@ -515,7 +516,10 @@ DSFF_API void dsff_dash_blend_sparse(
         const float inv = 1.0f - cov;
         if (empty) {
             for (int64_t i = 0; i < n; ++i) {
-                const int64_t idx = static_cast<int64_t>(py[i] - buf_y0) * dst_w + (px[i] - buf_x0);
+                const int64_t ry = static_cast<int64_t>(py[i]) - buf_y0;
+                const int64_t rx = static_cast<int64_t>(px[i]) - buf_x0;
+                if (ry < 0 || ry >= dst_h || rx < 0 || rx >= dst_w) continue;
+                const int64_t idx = ry * dst_w + rx;
                 dst_rgb[idx * 3 + 0] = r0;
                 dst_rgb[idx * 3 + 1] = r1;
                 dst_rgb[idx * 3 + 2] = r2;
@@ -523,7 +527,10 @@ DSFF_API void dsff_dash_blend_sparse(
             }
         } else {
             for (int64_t i = 0; i < n; ++i) {
-                const int64_t idx = static_cast<int64_t>(py[i] - buf_y0) * dst_w + (px[i] - buf_x0);
+                const int64_t ry = static_cast<int64_t>(py[i]) - buf_y0;
+                const int64_t rx = static_cast<int64_t>(px[i]) - buf_x0;
+                if (ry < 0 || ry >= dst_h || rx < 0 || rx >= dst_w) continue;
+                const int64_t idx = ry * dst_w + rx;
                 dst_rgb[idx * 3 + 0] = dst_rgb[idx * 3 + 0] * inv + r0;
                 dst_rgb[idx * 3 + 1] = dst_rgb[idx * 3 + 1] * inv + r1;
                 dst_rgb[idx * 3 + 2] = dst_rgb[idx * 3 + 2] * inv + r2;
@@ -532,7 +539,10 @@ DSFF_API void dsff_dash_blend_sparse(
         }
     } else if (empty) {
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t idx = static_cast<int64_t>(py[i] - buf_y0) * dst_w + (px[i] - buf_x0);
+            const int64_t ry = static_cast<int64_t>(py[i]) - buf_y0;
+            const int64_t rx = static_cast<int64_t>(px[i]) - buf_x0;
+            if (ry < 0 || ry >= dst_h || rx < 0 || rx >= dst_w) continue;
+            const int64_t idx = ry * dst_w + rx;
             dst_rgb[idx * 3 + 0] = src_rgb[i * 3 + 0];
             dst_rgb[idx * 3 + 1] = src_rgb[i * 3 + 1];
             dst_rgb[idx * 3 + 2] = src_rgb[i * 3 + 2];
@@ -540,7 +550,10 @@ DSFF_API void dsff_dash_blend_sparse(
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t idx = static_cast<int64_t>(py[i] - buf_y0) * dst_w + (px[i] - buf_x0);
+            const int64_t ry = static_cast<int64_t>(py[i]) - buf_y0;
+            const int64_t rx = static_cast<int64_t>(px[i]) - buf_x0;
+            if (ry < 0 || ry >= dst_h || rx < 0 || rx >= dst_w) continue;
+            const int64_t idx = ry * dst_w + rx;
             const float cov = src_cov[i];
             const float inv = 1.0f - cov;
             dst_rgb[idx * 3 + 0] = dst_rgb[idx * 3 + 0] * inv + src_rgb[i * 3 + 0];

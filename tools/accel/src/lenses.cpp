@@ -270,6 +270,9 @@ DSFF_API int32_t dsff_lenses_closing(
     double* out
 ) {
     if (n <= 0) return 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (std::isnan(values[i])) return -2;
+    }
     const double inf = HUGE_VAL;
     const double margin = radius * (1.0 + 1e-6);
     const double inv_cell = margin > 0.0 ? (1.0 / margin) : 0.0;

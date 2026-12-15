@@ -17,7 +17,8 @@ static inline double interp_grid(double x, const double* grid, double inv_dx, in
 }
 
 // Single-pass audio loop synthesizer matching engine_sound.render_sweep.
-DSFF_API void dsff_sound_sweep_loop(
+// Returns 0 on success, -2 on invalid inputs (empty src, short grid, non-finite/negative step) without mutating out.
+DSFF_API int32_t dsff_sound_sweep_loop(
     const double* bank_rpm,
     int64_t n,
     const double* grid,
@@ -29,9 +30,23 @@ DSFF_API void dsff_sound_sweep_loop(
     int64_t n_src,
     double* out
 ) {
+    if (n <= 0) return 0;
+    if (n_src <= 0 || grid_n < 2) return -2;
+    for (int32_t i = 0; i < grid_n; ++i) {
+        if (!std::isfinite(grid[i]) || !std::isfinite(step_grid[i]) || step_grid[i] < 0.0) return -2;
+        if (i > 0 && grid[i] < grid[i - 1]) return -2;
+    }
     const double n_src_d = static_cast<double>(n_src);
     const double span = grid[grid_n - 1] - grid[0];
     const double inv_dx = span > 0.0 ? (static_cast<double>(grid_n - 1) / span) : 0.0;
+    // Validate phase remains finite before mutating `out`.
+    double check_cum = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (!std::isfinite(bank_rpm[i])) return -2;
+        check_cum += interp_grid(bank_rpm[i], grid, inv_dx, grid_n, step_grid);
+    }
+    if (!std::isfinite(check_cum)) return -2;
+
     double cum = 0.0;
     for (int64_t i = 0; i < n; ++i) {
         const double rpm = bank_rpm[i];
@@ -42,6 +57,7 @@ DSFF_API void dsff_sound_sweep_loop(
             if (!(xf > 0.0)) continue;
         }
         const double pos = std::fmod(cum, n_src_d);
+        if (!(pos >= 0.0 && pos < n_src_d)) continue;
         const int64_t i0 = static_cast<int64_t>(pos);
         const double frac = pos - static_cast<double>(i0);
         const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
@@ -49,6 +65,7 @@ DSFF_API void dsff_sound_sweep_loop(
         const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
         out[i] += xf_grid ? ((xf * vol) * sample) : (vol * sample);
     }
+    return 0;
 }
 
 static constexpr int32_t IMA_STEPS[89] = {

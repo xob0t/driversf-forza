@@ -42,13 +42,15 @@ static double tri_dist2d(const double* q, double px, double py) {
     return best;
 }
 
-// Python round(x, 4) for non-negative miss values (round-half-to-even via std::nearbyint / lrint?
-// Use exact round-half-to-even matching Python's round(x, 4)).
-static inline double round4(double x) {
-    // IEEE round-to-nearest-even at 1e4 scale (standard default rounding mode).
+// Python round(x, 4) for non-negative miss values; sets ambiguous=true near exact half-steps so
+// caller can fall back to Python's correctly-rounded IEEE decimal round().
+static inline double round4(double x, bool& ambiguous) {
     const double scaled = x * 10000.0;
     const double fl = std::floor(scaled);
     const double diff = scaled - fl;
+    if (std::fabs(diff - 0.5) < 1e-7) {
+        ambiguous = true;
+    }
     double r;
     if (diff < 0.5) r = fl;
     else if (diff > 0.5) r = fl + 1.0;
@@ -95,17 +97,20 @@ DSFF_API int64_t dsff_glass_filled_and_rim(
         if (c_ci[k] > max_i) max_i = c_ci[k];
         if (c_cj[k] > max_j) max_j = c_cj[k];
     }
+    if (max_i < -3 || max_j < -3 || max_i > 16384 || max_j > 16384) return -2;
     const int32_t ni = max_i + 3;
     const int32_t nj = max_j + 3;
     *ni_out = ni;
     *nj_out = nj;
 
-    const int32_t sw = ni + 4;
-    const int32_t sh = nj + 4;
-    const size_t total = static_cast<size_t>(sw) * sh;
+    const int64_t sw = static_cast<int64_t>(ni) + 4;
+    const int64_t sh = static_cast<int64_t>(nj) + 4;
+    constexpr int64_t MAX_CELLS = 64LL * 1024LL * 1024LL;
+    if (sw <= 0 || sh <= 0 || sw > MAX_CELLS / sh) return -2;
+    const size_t total = static_cast<size_t>(sw) * static_cast<size_t>(sh);
     uint8_t* blocked = static_cast<uint8_t*>(std::calloc(total, 1));
     uint8_t* out = static_cast<uint8_t*>(std::calloc(total, 1));
-    int32_t* stack = static_cast<int32_t*>(std::malloc(total * sizeof(int32_t)));
+    int64_t* stack = static_cast<int64_t*>(std::malloc(total * sizeof(int64_t)));
     if (!blocked || !out || !stack) {
         std::free(blocked);
         std::free(out);
@@ -114,26 +119,26 @@ DSFF_API int64_t dsff_glass_filled_and_rim(
     }
 
     std::memset(blocked, 1, static_cast<size_t>(sh));
-    std::memset(blocked + static_cast<size_t>(sw - 1) * sh, 1, static_cast<size_t>(sh));
-    for (int32_t r = 1; r < sw - 1; ++r) {
-        blocked[static_cast<size_t>(r) * sh] = 1;
-        blocked[static_cast<size_t>(r) * sh + (sh - 1)] = 1;
+    std::memset(blocked + static_cast<size_t>(sw - 1) * static_cast<size_t>(sh), 1, static_cast<size_t>(sh));
+    for (int64_t r = 1; r < sw - 1; ++r) {
+        blocked[static_cast<size_t>(r) * static_cast<size_t>(sh)] = 1;
+        blocked[static_cast<size_t>(r) * static_cast<size_t>(sh) + static_cast<size_t>(sh - 1)] = 1;
     }
     for (int64_t k = 0; k < n_c; ++k) {
         const int32_t ci = c_ci[k], cj = c_cj[k];
         if (ci >= -1 && ci <= ni && cj >= -1 && cj <= nj) {
-            blocked[static_cast<size_t>(ci + 2) * sh + (cj + 2)] = 1;
+            blocked[static_cast<size_t>(ci + 2) * static_cast<size_t>(sh) + static_cast<size_t>(cj + 2)] = 1;
         }
     }
 
-    const int32_t start = 2 * sh + 2;
+    const int64_t start = 2 * sh + 2;
     if (!blocked[start]) {
         out[start] = 1;
         int64_t top = 0;
         stack[top++] = start;
         while (top > 0) {
-            const int32_t idx = stack[--top];
-            int32_t nb = idx + sh;
+            const int64_t idx = stack[--top];
+            int64_t nb = idx + sh;
             if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
             nb = idx - sh;
             if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
@@ -401,6 +406,7 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         }
 
         bool has_best = false;
+        bool ambiguous_round = false;
         double best_k0 = HUGE_VAL, best_k1 = HUGE_VAL;
         double best_pos[3] = {0, 0, 0};
         double best_nrm[3] = {ox, oy, oz};
@@ -414,7 +420,7 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
             const double p0 = (w0 * tp[0] + w1 * tp[3]) + w2 * tp[6];
             const double p1 = (w0 * tp[1] + w1 * tp[4]) + w2 * tp[7];
             const double p2 = (w0 * tp[2] + w1 * tp[5]) + w2 * tp[8];
-            const double k0 = round4(miss);
+            const double k0 = round4(miss, ambiguous_round);
             const double k1 = (p0 * ox + p1 * oy) + p2 * oz;
             if (has_best && !(k0 < best_k0 || (k0 == best_k0 && k1 < best_k1))) return;
             const double c0 = w0 > 0.0 ? w0 : 0.0;
@@ -515,6 +521,12 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
             }
         }
 
+        if (ambiguous_round) {
+            ring_k.destroy();
+            std::free(seen);
+            std::free(far_buf);
+            return -2;
+        }
         if (has_best) {
             ok_out[q] = 1;
             pos_out[q * 3 + 0] = best_pos[0] - lift * ox;

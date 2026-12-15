@@ -544,39 +544,39 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
                 pts = [(u_l[t0], v_l[t0]), (u_l[t1], v_l[t1]), (u_l[t2], v_l[t2])]
                 if has_accel:
                     res = _accel.cutout_tri(alpha_pass, pts, tol, CUT_MIN_HIDDEN, CUT_MIN_TEXELS, MASK_MARGIN)
-                    assert res is not None
-                    inside, passed, fallback, out_tris = res
-                    if inside == 0:
-                        indices.extend((t0, t1, t2))
+                    if res is not None:
+                        inside, passed, fallback, out_tris = res
+                        if inside == 0:
+                            indices.extend((t0, t1, t2))
+                            continue
+                        if pool is None:
+                            pool = list(source)
+                            pools[lod0] = pool
+                        corners = [source[t0], source[t1], source[t2]]
+                        cut += 1
+                        stats["cut"] += 1
+                        stats["made"] += len(out_tris)
+                        stats["fallback"] += int(fallback)
+                        p = [c.position for c in corners]
+                        e1 = [p[1][k] - p[0][k] for k in range(3)]
+                        e2 = [p[2][k] - p[0][k] for k in range(3)]
+                        n = (
+                            e1[1] * e2[2] - e1[2] * e2[1],
+                            e1[2] * e2[0] - e1[0] * e2[2],
+                            e1[0] * e2[1] - e1[1] * e2[0],
+                        )
+                        stats["area"] += 0.5 * math.sqrt(sum(c * c for c in n)) * (inside - passed) / inside
+                        made = {}
+                        for tri_pts in out_tris.tolist():
+                            for point in tri_pts:
+                                key = (round(point[0], 4), round(point[1], 4))
+                                idx_v = made.get(key)
+                                if idx_v is None:
+                                    idx_v = len(pool)
+                                    made[key] = idx_v
+                                    pool.append(_blend(corners, pts, point))
+                                indices.append(idx_v)
                         continue
-                    if pool is None:
-                        pool = list(source)
-                        pools[lod0] = pool
-                    corners = [source[t0], source[t1], source[t2]]
-                    cut += 1
-                    stats["cut"] += 1
-                    stats["made"] += len(out_tris)
-                    stats["fallback"] += int(fallback)
-                    p = [c.position for c in corners]
-                    e1 = [p[1][k] - p[0][k] for k in range(3)]
-                    e2 = [p[2][k] - p[0][k] for k in range(3)]
-                    n = (
-                        e1[1] * e2[2] - e1[2] * e2[1],
-                        e1[2] * e2[0] - e1[0] * e2[2],
-                        e1[0] * e2[1] - e1[1] * e2[0],
-                    )
-                    stats["area"] += 0.5 * math.sqrt(sum(c * c for c in n)) * (inside - passed) / inside
-                    made = {}
-                    for tri_pts in out_tris.tolist():
-                        for point in tri_pts:
-                            key = (round(point[0], 4), round(point[1], 4))
-                            idx_v = made.get(key)
-                            if idx_v is None:
-                                idx_v = len(pool)
-                                made[key] = idx_v
-                                pool.append(_blend(corners, pts, point))
-                            indices.append(idx_v)
-                    continue
                 found = _tri_mask(alpha_pass, (width, height), pts)
                 if found is None:
                     indices.extend((t0, t1, t2))

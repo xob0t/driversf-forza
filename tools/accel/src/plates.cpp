@@ -88,7 +88,20 @@ DSFF_API void dsff_plates_depth_map(
 }
 
 // Exact bit-for-bit replacement for plates.py:rest.
-DSFF_API void dsff_plates_rest(
+static double pairwise_sum(const double* a, int64_t n) {
+    if (n <= 8) {
+        double s = 0.0;
+        for (int64_t i = 0; i < n; ++i) s += a[i];
+        return s;
+    }
+    const int64_t mid = n / 2;
+    return pairwise_sum(a, mid) + pairwise_sum(a + mid, n - mid);
+}
+
+// Grid search for plates.rest: finds (best_ti, best_bi, lo_best, gaps_best) minimizing
+// mean(minimum(rel - lo, opening)) + 1e-4 * (abs(tilt) + bend).
+// Returns 0 on success, -1 on allocation failure, -2 when top-2 scores are within 1e-12 (fallback to NumPy).
+DSFF_API int32_t dsff_plates_rest(
     const double* d,
     const double* y,
     const double* s,
@@ -104,9 +117,10 @@ DSFF_API void dsff_plates_rest(
     double* lo_best_out,
     double* gaps_best_out
 ) {
-    if (n <= 0) return;
+    if (n <= 0 || nt <= 0 || nb <= 0) return -2;
     const double n_d = static_cast<double>(n);
     double best_score = HUGE_VAL;
+    double second_score = HUGE_VAL;
     int32_t best_ti = 0;
     int32_t best_bi = 0;
     double* base = static_cast<double*>(std::malloc(static_cast<size_t>(n) * sizeof(double)));
@@ -114,7 +128,7 @@ DSFF_API void dsff_plates_rest(
     if (!base || !rel) {
         std::free(base);
         std::free(rel);
-        return;
+        return -1;
     }
 
     for (int32_t ti = 0; ti < nt; ++ti) {
@@ -131,19 +145,28 @@ DSFF_API void dsff_plates_rest(
                 rel[k] = rv;
                 if (rv < lo) lo = rv;
             }
-            double total = 0.0;
             for (int64_t k = 0; k < n; ++k) {
                 double g = rel[k] - lo;
                 if (g > opening) g = opening;
-                total += g;
+                rel[k] = g;
             }
+            const double total = pairwise_sum(rel, n);
             const double sc = total / n_d + 1e-4 * (atv + bv);
             if (sc < best_score) {
+                second_score = best_score;
                 best_score = sc;
                 best_ti = ti;
                 best_bi = bi;
+            } else if (sc < second_score) {
+                second_score = sc;
             }
         }
+    }
+
+    if (second_score - best_score <= 1e-12 * (1.0 + std::fabs(best_score))) {
+        std::free(base);
+        std::free(rel);
+        return -2;
     }
 
     const double tv = t_vals[best_ti];
@@ -165,4 +188,5 @@ DSFF_API void dsff_plates_rest(
 
     std::free(base);
     std::free(rel);
+    return 0;
 }

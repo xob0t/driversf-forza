@@ -36,37 +36,67 @@ static double poly_area(const Pt* p, int64_t n) {
     return 0.5 * acc;
 }
 
-static bool dp_recurse(const Pt* pts, int64_t s, int64_t e, double tol, PodBuf<Pt>& out) {
-    const int64_t n = e - s;
-    if (n < 3) {
-        for (int64_t i = s; i < e; ++i) {
-            if (!out.push(pts[i])) return false;
+struct DpSpan {
+    int64_t s;
+    int64_t e;
+};
+
+static bool dp_recurse(const Pt* pts, int64_t s0, int64_t e0, double tol, PodBuf<Pt>& out) {
+    PodBuf<DpSpan> stack;
+    if (!stack.push({s0, e0})) return false;
+    bool first_emit = true;
+    while (stack.len > 0) {
+        const DpSpan sp = stack.data[--stack.len];
+        const int64_t s = sp.s, e = sp.e;
+        const int64_t n = e - s;
+        if (n < 3) {
+            const int64_t i0 = first_emit ? s : (s + 1);
+            for (int64_t i = i0; i < e; ++i) {
+                if (!out.push(pts[i])) {
+                    stack.destroy();
+                    return false;
+                }
+            }
+            first_emit = false;
+            continue;
         }
-        return true;
-    }
-    const Pt& a = pts[s];
-    const Pt& b = pts[e - 1];
-    const double dx = b.x - a.x;
-    const double dy = b.y - a.y;
-    const double length = std::hypot(dx, dy);
-    double best = -1.0;
-    int64_t k = 0;
-    for (int64_t j = 1; j < n - 1; ++j) {
-        const Pt& p = pts[s + j];
-        const double d = (length > 1e-12)
-            ? (std::fabs(dx * (a.y - p.y) - dy * (a.x - p.x)) / length)
-            : std::hypot(p.x - a.x, p.y - a.y);
-        if (d > best) {
-            best = d;
-            k = j;
+        const Pt& a = pts[s];
+        const Pt& b = pts[e - 1];
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double length = std::hypot(dx, dy);
+        double best = -1.0;
+        int64_t k = 0;
+        for (int64_t j = 1; j < n - 1; ++j) {
+            const Pt& p = pts[s + j];
+            const double d = (length > 1e-12)
+                ? (std::fabs(dx * (a.y - p.y) - dy * (a.x - p.x)) / length)
+                : std::hypot(p.x - a.x, p.y - a.y);
+            if (d > best) {
+                best = d;
+                k = j;
+            }
+        }
+        if (best <= tol) {
+            if (first_emit && !out.push(a)) {
+                stack.destroy();
+                return false;
+            }
+            if (!out.push(b)) {
+                stack.destroy();
+                return false;
+            }
+            first_emit = false;
+            continue;
+        }
+        // Push right half first so left half is processed first (preserving exact left-to-right order).
+        if (!stack.push({s + k, e}) || !stack.push({s, s + k + 1})) {
+            stack.destroy();
+            return false;
         }
     }
-    if (best <= tol) {
-        return out.push(a) && out.push(b);
-    }
-    if (!dp_recurse(pts, s, s + k + 1, tol, out)) return false;
-    out.len -= 1;  // drop duplicate midpoint
-    return dp_recurse(pts, s + k, e, tol, out);
+    stack.destroy();
+    return true;
 }
 
 static bool simplify_poly(const Pt* poly, int64_t n, double tol, PodBuf<Pt>& out) {
@@ -649,77 +679,6 @@ static bool extract_loops(const uint8_t* mask, int32_t h, int32_t w, PodBuf<Poly
     return ok;
 }
 
-static bool rectangles_fallback(const uint8_t* mask, int32_t h, int32_t w, double x_off, double y_off, PodBuf<Tri2>& tris_out) {
-    struct Run {
-        int32_t a, b, y0;
-        bool active;
-    };
-    PodBuf<Run> open_runs;
-    PodBuf<Run> cur_runs;
-    tris_out.len = 0;
-
-    for (int32_t y = 0; y <= h; ++y) {
-        cur_runs.len = 0;
-        if (y < h) {
-            const uint8_t* row = mask + static_cast<size_t>(y) * w;
-            int32_t x = 0;
-            while (x < w) {
-                if (row[x]) {
-                    int32_t x1 = x;
-                    while (x1 < w && row[x1]) ++x1;
-                    if (!cur_runs.push({x, x1, y, true})) {
-                        open_runs.destroy();
-                        cur_runs.destroy();
-                        return false;
-                    }
-                    x = x1;
-                } else {
-                    ++x;
-                }
-            }
-        }
-        // Close open runs not in cur_runs.
-        int64_t write_i = 0;
-        for (int64_t oi = 0; oi < open_runs.len; ++oi) {
-            const Run r = open_runs.data[oi];
-            bool found = false;
-            for (int64_t ci = 0; ci < cur_runs.len; ++ci) {
-                if (cur_runs.data[ci].a == r.a && cur_runs.data[ci].b == r.b) {
-                    found = true;
-                    cur_runs.data[ci].active = false;  // already open
-                    break;
-                }
-            }
-            if (!found) {
-                const Pt p0 = {r.a + x_off, r.y0 + y_off};
-                const Pt p1 = {r.b + x_off, r.y0 + y_off};
-                const Pt p2 = {r.b + x_off, y + y_off};
-                const Pt p3 = {r.a + x_off, y + y_off};
-                if (!tris_out.push({p0, p1, p2}) || !tris_out.push({p0, p2, p3})) {
-                    open_runs.destroy();
-                    cur_runs.destroy();
-                    return false;
-                }
-            } else {
-                open_runs.data[write_i++] = r;
-            }
-        }
-        open_runs.len = write_i;
-        for (int64_t ci = 0; ci < cur_runs.len; ++ci) {
-            if (cur_runs.data[ci].active) {
-                if (!open_runs.push(cur_runs.data[ci])) {
-                    open_runs.destroy();
-                    cur_runs.destroy();
-                    return false;
-                }
-            }
-        }
-    }
-    open_runs.destroy();
-    cur_runs.destroy();
-    return true;
-}
-
 static int clip_to_triangle(const Tri2& piece, const Pt tri[3], double sign, Pt out_poly[16]) {
     Pt buf_a[16], buf_b[16];
     buf_a[0] = piece.a;
@@ -785,15 +744,25 @@ DSFF_API int64_t dsff_cutout_tri(
     const double ax = pts6[0], ay = pts6[1];
     const double bx = pts6[2], by = pts6[3];
     const double cx = pts6[4], cy = pts6[5];
+    if (!(std::isfinite(ax) && std::isfinite(ay) && std::isfinite(bx) && std::isfinite(by) &&
+          std::isfinite(cx) && std::isfinite(cy) && std::isfinite(mask_margin))) {
+        return -2;
+    }
     const double min_x = std::min(std::min(ax, bx), cx);
     const double max_x = std::max(std::max(ax, bx), cx);
     const double min_y = std::min(std::min(ay, by), cy);
     const double max_y = std::max(std::max(ay, by), cy);
     const double m = mask_margin + 1.0;
-    const int32_t x0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_x - m)));
-    const int32_t x1 = std::min<int32_t>(width, static_cast<int32_t>(std::ceil(max_x + m)) + 1);
-    const int32_t y0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_y - m)));
-    const int32_t y1 = std::min<int32_t>(height, static_cast<int32_t>(std::ceil(max_y + m)) + 1);
+    const double fx0 = std::floor(min_x - m);
+    const double cx1 = std::ceil(max_x + m) + 1.0;
+    const double fy0 = std::floor(min_y - m);
+    const double cy1 = std::ceil(max_y + m) + 1.0;
+    const double wd = static_cast<double>(width);
+    const double hd = static_cast<double>(height);
+    const int32_t x0 = static_cast<int32_t>(std::min(std::max(fx0, 0.0), wd));
+    const int32_t x1 = static_cast<int32_t>(std::min(std::max(cx1, 0.0), wd));
+    const int32_t y0 = static_cast<int32_t>(std::min(std::max(fy0, 0.0), hd));
+    const int32_t y1 = static_cast<int32_t>(std::min(std::max(cy1, 0.0), hd));
     const double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if (x0 >= x1 || y0 >= y1 || std::fabs(area) < 1e-9) return 0;
 
@@ -910,12 +879,10 @@ DSFF_API int64_t dsff_cutout_tri(
     flipped.destroy();
 
     if (!got_tris) {
-        *fallback_out = 1;
-        if (!rectangles_fallback(padded, ph, pw, x_off, y_off, pieces)) {
-            std::free(padded);
-            pieces.destroy();
-            return -1;
-        }
+        // Delegate the rare rectangle fallback to Python so its exact run-merging order is preserved.
+        std::free(padded);
+        pieces.destroy();
+        return -2;
     }
     std::free(padded);
 

@@ -437,7 +437,21 @@ DSFF_API int32_t dsff_single_link(
                             const double d2 = (ddx * ddx + ddy * ddy) + ddz * ddz;
                             bool close = d2 < gap2;
                             if (std::fabs(d2 - gap2) <= gap2_tol) {
-                                close = std::hypot(std::hypot(ddx, ddy), ddz) < gap;
+                                const double ax = std::fabs(ddx), ay = std::fabs(ddy), az = std::fabs(ddz);
+                                const double mx = std::max(std::max(ax, ay), az);
+                                double dist = 0.0;
+                                if (mx > 0.0) {
+                                    const double sx = ax / mx, sy = ay / mx, sz = az / mx;
+                                    dist = mx * std::sqrt((sx * sx + sy * sy) + sz * sz);
+                                }
+                                if (std::fabs(dist - gap) <= 4e-15 * gap) {
+                                    std::free(htab);
+                                    runs.destroy();
+                                    std::free(items);
+                                    std::free(parent);
+                                    return -2;
+                                }
+                                close = dist < gap;
                             }
                             if (close) {
                                 if (ri < rj) parent[rj] = ri;

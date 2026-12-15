@@ -189,10 +189,10 @@ DSFF_API int32_t dsff_trim_classify_batch(
             out_cls[k] = 0;
             continue;
         }
-        const double inv_op = 1.0 / static_cast<double>(n_op);
-        const double m_raw0 = sum_raw[0] * inv_op;
-        const double m_raw1 = sum_raw[1] * inv_op;
-        const double m_raw2 = sum_raw[2] * inv_op;
+        const double n_op_d = static_cast<double>(n_op);
+        const double m_raw0 = sum_raw[0] / n_op_d;
+        const double m_raw1 = sum_raw[1] / n_op_d;
+        const double m_raw2 = sum_raw[2] / n_op_d;
         const double raw_max = std::max(std::max(m_raw0, m_raw1), m_raw2);
 
         if (raw_max >= art_min_level) {
@@ -207,7 +207,7 @@ DSFF_API int32_t dsff_trim_classify_batch(
                             lum_sum += (row[0] * 0.299 + row[1] * 0.587) + row[2] * 0.114;
                         }
                     }
-                    const double lum_mean = lum_sum * inv_op;
+                    const double lum_mean = lum_sum / n_op_d;
                     double var_sum = 0.0;
                     for (int64_t i = s; i < e; ++i) {
                         const int16_t* row = every + i * ncols;
@@ -217,7 +217,7 @@ DSFF_API int32_t dsff_trim_classify_batch(
                             var_sum += diff * diff;
                         }
                     }
-                    if (std::sqrt(var_sum * inv_op) <= metal_max_spread) {
+                    if (std::sqrt(var_sum / n_op_d) <= metal_max_spread) {
                         metal = true;
                     }
                 }
@@ -228,7 +228,7 @@ DSFF_API int32_t dsff_trim_classify_batch(
             }
         }
 
-        const double level = std::max(std::max(sum_sc[0] * inv_op, sum_sc[1] * inv_op), sum_sc[2] * inv_op);
+        const double level = std::max(std::max(sum_sc[0] / n_op_d, sum_sc[1] / n_op_d), sum_sc[2] / n_op_d);
         if (level >= art_min_level) {
             out_cls[k] = 1; // ART
             continue;

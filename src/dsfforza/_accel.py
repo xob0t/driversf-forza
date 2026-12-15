@@ -125,7 +125,21 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         _C_I32,
     ),
     "dsff_dash_blend_sparse": (
-        [_C_FLT_P, _C_FLT_P, _C_I64, _C_I32, _C_I32, _C_I32_P, _C_I32_P, _C_FLT_P, _C_FLT_P, _C_I64, _C_I32, _C_I32],
+        [
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            _C_I32_P,
+            _C_I32_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+        ],
         None,
     ),
     "dsff_plates_depth_map": (
@@ -149,7 +163,7 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     ),
     "dsff_sound_sweep_loop": (
         [_C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P],
-        None,
+        _C_I32,
     ),
     "dsff_ima_encode_blocks": ([_C_I32_P, _C_I32_P, _C_I64, _C_I32_P, _C_I64_P, _C_DBL_P], None),
     "dsff_ima_decode_blocks": ([_C_U8_P, _C_I64, _C_I64_P], None),
@@ -202,7 +216,7 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
             _C_DBL_P,
             _C_DBL_P,
         ],
-        None,
+        _C_I32,
     ),
     "dsff_cutout_tri": (
         [
@@ -880,38 +894,31 @@ def dash_mesh_dedup(tri_arr, px, py, uv, bounds, *, need_uv: bool):
     py_c = np.ascontiguousarray(py, dtype=np.float64)
     uv_c = np.ascontiguousarray(uv, dtype=np.float64).reshape(-1, 2) if need_uv else np.empty((0, 2), np.float64)
     ly_p, lx_p, u_p, v_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
-    cnt = lib.dsff_dash_mesh_dedup(
-        tri_c.ctypes.data_as(_C_I64_P),
-        len(tri_c),
-        px_c.ctypes.data_as(_C_DBL_P),
-        py_c.ctypes.data_as(_C_DBL_P),
-        uv_c.ctypes.data_as(_C_DBL_P),
-        1 if need_uv else 0,
-        int(mx0),
-        int(my0),
-        int(mx1),
-        int(my1),
-        ctypes.byref(ly_p),
-        ctypes.byref(lx_p),
-        ctypes.byref(u_p),
-        ctypes.byref(v_p),
-    )
-    if cnt < 0:
-        for p in (ly_p, lx_p, u_p, v_p):
-            if p.value:
-                lib.dsff_accel_free(p.value)
-        raise MemoryError("dsff_dash_mesh_dedup allocation failed")
-    if cnt == 0:
-        return ()
     try:
-        ly = _take_array(lib, ly_p.value or 0, cnt, np.int32)
-        ly_p.value = 0
-        lx = _take_array(lib, lx_p.value or 0, cnt, np.int32)
-        lx_p.value = 0
-        u = _take_array(lib, u_p.value or 0, cnt, np.float64) if need_uv else None
-        u_p.value = 0
-        v = _take_array(lib, v_p.value or 0, cnt, np.float64) if need_uv else None
-        v_p.value = 0
+        cnt = lib.dsff_dash_mesh_dedup(
+            tri_c.ctypes.data_as(_C_I64_P),
+            len(tri_c),
+            px_c.ctypes.data_as(_C_DBL_P),
+            py_c.ctypes.data_as(_C_DBL_P),
+            uv_c.ctypes.data_as(_C_DBL_P),
+            1 if need_uv else 0,
+            int(mx0),
+            int(my0),
+            int(mx1),
+            int(my1),
+            ctypes.byref(ly_p),
+            ctypes.byref(lx_p),
+            ctypes.byref(u_p),
+            ctypes.byref(v_p),
+        )
+        if cnt < 0:
+            raise MemoryError("dsff_dash_mesh_dedup allocation failed")
+        if cnt == 0:
+            return ()
+        ly = _take_array(ly_p.value or 0, cnt, np.int32)
+        lx = _take_array(lx_p.value or 0, cnt, np.int32)
+        u = _take_array(u_p.value or 0, cnt, np.float64) if need_uv else None
+        v = _take_array(v_p.value or 0, cnt, np.float64) if need_uv else None
     finally:
         for p in (ly_p, lx_p, u_p, v_p):
             if p.value:
@@ -921,13 +928,22 @@ def dash_mesh_dedup(tri_arr, px, py, uv, bounds, *, need_uv: bool):
 
 def dash_sample_bilinear(tex: np.ndarray, u: np.ndarray, v: np.ndarray):
     lib = load()
-    if lib is None or tex.ndim != 3 or tex.dtype != np.float32:
+    if (
+        lib is None
+        or tex.ndim != 3
+        or tex.dtype != np.float32
+        or tex.shape[0] <= 0
+        or tex.shape[1] <= 0
+        or u.shape != v.shape
+        or u.dtype != v.dtype
+        or u.dtype not in (np.float32, np.float64)
+    ):
         return None
     tex_c = np.ascontiguousarray(tex, dtype=np.float32)
     h, w, ch = tex_c.shape
     shape = u.shape
     n = int(u.size)
-    if u.dtype == np.float32 and v.dtype == np.float32:
+    if u.dtype == np.float32:
         uc = np.ascontiguousarray(u, dtype=np.float32).ravel()
         vc = np.ascontiguousarray(v, dtype=np.float32).ravel()
         out = np.empty((n, ch), dtype=np.float64)
@@ -970,7 +986,14 @@ def dash_blend(
     if lib is None:
         return False
     if (
-        dst_rgb.dtype != np.float32
+        dst_rgb.ndim != 3
+        or src_rgb.ndim != 3
+        or src_a.ndim != 2
+        or dst_rgb.shape != src_rgb.shape
+        or dst_rgb.shape[:2] != src_a.shape
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
         or src_rgb.dtype != np.float32
         or src_a.dtype != np.float32
         or dst_rgb.strides[1:] != (12, 4)
@@ -982,7 +1005,11 @@ def dash_blend(
     ):
         return False
     if dst_alpha is not None and (
-        dst_alpha.dtype != np.float32 or dst_alpha.strides[1] != 4 or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
+        dst_alpha.shape != src_a.shape
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
     ):
         return False
     h, w = src_a.shape
@@ -1069,23 +1096,42 @@ def dash_blend_sparse(
     empty: bool,
 ) -> bool:
     lib = load()
-    if lib is None or not dst_rgb.flags.c_contiguous or dst_rgb.dtype != np.float32:
+    if (
+        lib is None
+        or dst_rgb.ndim != 3
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.c_contiguous
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
+    ):
         return False
-    if dst_alpha is not None and (not dst_alpha.flags.c_contiguous or dst_alpha.dtype != np.float32):
+    if dst_alpha is not None and (
+        dst_alpha.shape != dst_rgb.shape[:2]
+        or not dst_alpha.flags.c_contiguous
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+    ):
         return False
     py_c = np.ascontiguousarray(py, dtype=np.int32).ravel()
     px_c = np.ascontiguousarray(px, dtype=np.int32).ravel()
+    if len(py_c) != len(px_c):
+        return False
     scalar = not isinstance(cov_val, np.ndarray)
     if scalar:
         rgb_c = np.ascontiguousarray(rgb_val, dtype=np.float32).ravel()
+        if len(rgb_c) != 3:
+            return False
         cov_c = np.array([cov_val], dtype=np.float32)
     else:
         rgb_c = np.ascontiguousarray(rgb_val, dtype=np.float32).reshape(-1, 3)
         cov_c = np.ascontiguousarray(cov_val, dtype=np.float32).ravel()
+        if len(rgb_c) != len(py_c) or len(cov_c) != len(py_c):
+            return False
     da_p = dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P)
     lib.dsff_dash_blend_sparse(
         dst_rgb.ctypes.data_as(_C_FLT_P),
         da_p,
+        dst_rgb.shape[0],
         dst_rgb.shape[1],
         int(buf_y0),
         int(buf_x0),
@@ -1150,19 +1196,29 @@ def sound_sweep_loop(
     out: np.ndarray,
 ) -> bool:
     lib = load()
-    if lib is None or not out.flags.c_contiguous or out.dtype != np.float64:
+    if lib is None or not out.flags.c_contiguous or not out.flags.writeable or out.dtype != np.float64:
         return False
     rpm_c = np.ascontiguousarray(bank_rpm, dtype=np.float64).ravel()
     grid_c = np.ascontiguousarray(grid, dtype=np.float64).ravel()
     vol_c = np.ascontiguousarray(vol_grid, dtype=np.float64).ravel()
     step_c = np.ascontiguousarray(step_grid, dtype=np.float64).ravel()
     src_c = np.ascontiguousarray(src, dtype=np.float64).ravel()
+    if (
+        len(out) != len(rpm_c)
+        or len(src_c) == 0
+        or len(grid_c) < 2
+        or len(vol_c) != len(grid_c)
+        or len(step_c) != len(grid_c)
+    ):
+        return False
     if xf_grid is not None:
         xf_c = np.ascontiguousarray(xf_grid, dtype=np.float64).ravel()
+        if len(xf_c) != len(grid_c):
+            return False
         xf_p = xf_c.ctypes.data_as(_C_DBL_P)
     else:
         xf_p = ctypes.cast(0, _C_DBL_P)
-    lib.dsff_sound_sweep_loop(
+    rc = lib.dsff_sound_sweep_loop(
         rpm_c.ctypes.data_as(_C_DBL_P),
         len(rpm_c),
         grid_c.ctypes.data_as(_C_DBL_P),
@@ -1174,7 +1230,7 @@ def sound_sweep_loop(
         len(src_c),
         out.ctypes.data_as(_C_DBL_P),
     )
-    return True
+    return rc == 0
 
 
 def trim_fill_views(
@@ -1185,10 +1241,19 @@ def trim_fill_views(
     view_tuples: list[tuple],
 ) -> bool:
     lib = load()
-    if lib is None or len(axis_vecs) > 32:
+    if lib is None:
         return False
-    tris_c = np.ascontiguousarray(tris, dtype=np.float64).reshape(-1, 3, 3)
-    axes_c = np.ascontiguousarray(axis_vecs, dtype=np.float64).reshape(-1, 3)
+    tris_c = np.ascontiguousarray(tris, dtype=np.float64)
+    axes_c = np.ascontiguousarray(axis_vecs, dtype=np.float64)
+    if (
+        tris_c.ndim != 3
+        or tris_c.shape[1:] != (3, 3)
+        or axes_c.ndim != 2
+        or axes_c.shape[1] != 3
+        or not (0 < len(axes_c) <= 32)
+    ):
+        return False
+    n_axes = len(axes_c)
     nv = len(view_tuples)
     v_idx = np.empty((nv, 3), dtype=np.int32)
     v_sgn = np.empty((nv, 3), dtype=np.float64)
@@ -1198,6 +1263,16 @@ def trim_fill_views(
     v_h = np.empty(nv, dtype=np.int32)
     buf_ptrs = (_C_DBL_P * nv)()
     for i, (buf, x0, _x1, y0, _y1, w, h, di, sd, ri, sr, ui, su) in enumerate(view_tuples):
+        if (
+            not (0 <= di < n_axes and 0 <= ri < n_axes and 0 <= ui < n_axes)
+            or w <= 0
+            or h <= 0
+            or not buf.flags.c_contiguous
+            or not buf.flags.writeable
+            or buf.dtype != np.float64
+            or buf.size != int(w) * int(h)
+        ):
+            return False
         v_idx[i] = (di, ri, ui)
         v_sgn[i] = (sd, sr, su)
         v_x0[i] = x0
@@ -1277,29 +1352,23 @@ def car_render_fragments(sx: np.ndarray, sy: np.ndarray, sw: np.ndarray, width: 
     sy_c = np.ascontiguousarray(sy, dtype=np.float64).reshape(-1, 3)
     sw_c = np.ascontiguousarray(sw, dtype=np.float64).reshape(-1, 3)
     kp, wp, tp = _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
-    total = lib.dsff_car_render_fragments(
-        sx_c.ctypes.data_as(_C_DBL_P),
-        sy_c.ctypes.data_as(_C_DBL_P),
-        sw_c.ctypes.data_as(_C_DBL_P),
-        len(sx_c),
-        int(width),
-        int(height),
-        ctypes.byref(kp),
-        ctypes.byref(wp),
-        ctypes.byref(tp),
-    )
-    if total < 0:
-        for p in (kp, wp, tp):
-            if p.value:
-                lib.dsff_accel_free(p.value)
-        raise MemoryError("dsff_car_render_fragments allocation failed")
     try:
-        k = _take_array(lib, kp.value or 0, total, np.int64)
-        kp.value = 0
-        w = _take_array(lib, wp.value or 0, total, np.float32)
-        wp.value = 0
-        t = _take_array(lib, tp.value or 0, total, np.int64)
-        tp.value = 0
+        total = lib.dsff_car_render_fragments(
+            sx_c.ctypes.data_as(_C_DBL_P),
+            sy_c.ctypes.data_as(_C_DBL_P),
+            sw_c.ctypes.data_as(_C_DBL_P),
+            len(sx_c),
+            int(width),
+            int(height),
+            ctypes.byref(kp),
+            ctypes.byref(wp),
+            ctypes.byref(tp),
+        )
+        if total < 0:
+            raise MemoryError("dsff_car_render_fragments allocation failed")
+        k = _take_array(kp.value or 0, total, np.int64)
+        w = _take_array(wp.value or 0, total, np.float32)
+        t = _take_array(tp.value or 0, total, np.int64)
     finally:
         for p in (kp, wp, tp):
             if p.value:
@@ -1323,11 +1392,12 @@ def car_render_opaque(
     lens_bias: float = 0.0,
 ) -> bool:
     lib = load()
-    if lib is None:
+    if lib is None or width <= 0 or height <= 0:
         return False
-    if not depth.flags.c_contiguous or depth.dtype != np.float32:
+    size = int(width) * int(height)
+    if not depth.flags.c_contiguous or not depth.flags.writeable or depth.dtype != np.float32 or depth.size != size:
         return False
-    if not tri.flags.c_contiguous or tri.dtype != np.int64:
+    if not tri.flags.c_contiguous or not tri.flags.writeable or tri.dtype != np.int64 or tri.size != size:
         return False
     sx_c = np.ascontiguousarray(sx, dtype=np.float64).reshape(-1, 3)
     sy_c = np.ascontiguousarray(sy, dtype=np.float64).reshape(-1, 3)
@@ -1403,18 +1473,28 @@ def wheel_side_depth_scatter(
     tc: np.ndarray, w: np.ndarray, *, all_in: bool, depth_flat: np.ndarray, needed_flat, params
 ):
     lib = load()
-    if lib is None or not depth_flat.flags.c_contiguous or depth_flat.dtype != np.float64:
+    if (
+        lib is None
+        or not depth_flat.flags.c_contiguous
+        or not depth_flat.flags.writeable
+        or depth_flat.dtype != np.float64
+    ):
+        return None
+    n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
+    ng = int(n_grid)
+    if ng <= 0 or depth_flat.size != ng * ng:
         return None
     tc_c = np.ascontiguousarray(tc, dtype=np.float64).reshape(-1, 3, 3)
     w_c = np.ascontiguousarray(w, dtype=np.float64).reshape(-1, 3)
-    n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box = params
     lo0, lo1, lo2, hi0, hi1, hi2 = box
     if needed_flat is not None:
         nf_c = np.ascontiguousarray(needed_flat, dtype=np.uint8).ravel()
+        if nf_c.size != ng * ng:
+            return None
         nf_p = nf_c.ctypes.data_as(_C_U8_P)
     else:
         nf_p = ctypes.cast(0, _C_U8_P)
-    return int(
+    rc = int(
         lib.dsff_wheel_side_depth_scatter(
             tc_c.ctypes.data_as(_C_DBL_P),
             len(tc_c),
@@ -1423,7 +1503,7 @@ def wheel_side_depth_scatter(
             1 if all_in else 0,
             nf_p,
             depth_flat.ctypes.data_as(_C_DBL_P),
-            int(n_grid),
+            ng,
             float(oz),
             float(oy),
             float(inv_cell),
@@ -1440,11 +1520,19 @@ def wheel_side_depth_scatter(
             float(hi2),
         )
     )
+    return rc if rc >= 0 else None
 
 
 def triangles_texels(image: np.ndarray, pts: np.ndarray):
     lib = load()
-    if lib is None or image.ndim != 3:
+    if (
+        lib is None
+        or image.ndim != 3
+        or image.dtype.hasobject
+        or image.dtype.kind not in ("u", "i", "f", "b")
+        or image.shape[0] <= 0
+        or image.shape[1] <= 0
+    ):
         return None
     img_c = np.ascontiguousarray(image)
     h, w, ch = img_c.shape
@@ -1453,23 +1541,20 @@ def triangles_texels(image: np.ndarray, pts: np.ndarray):
     n = len(pts_c)
     offsets = np.zeros(n + 1, dtype=np.int64)
     out_p = _C_VOID_P()
-    total = lib.dsff_triangles_texels(
-        img_c.ctypes.data_as(_C_U8_P),
-        h,
-        w,
-        elem_bytes,
-        pts_c.ctypes.data_as(_C_DBL_P),
-        n,
-        offsets.ctypes.data_as(_C_I64_P),
-        ctypes.byref(out_p),
-    )
-    if total < 0:
-        if out_p.value:
-            lib.dsff_accel_free(out_p.value)
-        raise MemoryError("dsff_triangles_texels allocation failed")
     try:
-        raw = _take_array(lib, out_p.value or 0, total * ch, img_c.dtype).reshape(total, ch)
-        out_p.value = 0
+        total = lib.dsff_triangles_texels(
+            img_c.ctypes.data_as(_C_U8_P),
+            h,
+            w,
+            elem_bytes,
+            pts_c.ctypes.data_as(_C_DBL_P),
+            n,
+            offsets.ctypes.data_as(_C_I64_P),
+            ctypes.byref(out_p),
+        )
+        if total < 0:
+            raise MemoryError("dsff_triangles_texels allocation failed")
+        raw = _take_array(out_p.value or 0, total * ch, img_c.dtype).reshape(total, ch)
     finally:
         if out_p.value:
             lib.dsff_accel_free(out_p.value)
@@ -1509,7 +1594,7 @@ def plates_rest(
     best_bi = _C_I32(0)
     lo_best = _C_DBL(0.0)
     gaps = np.empty(len(d_c), dtype=np.float64)
-    lib.dsff_plates_rest(
+    rc = lib.dsff_plates_rest(
         d_c.ctypes.data_as(_C_DBL_P),
         y_c.ctypes.data_as(_C_DBL_P),
         s_c.ctypes.data_as(_C_DBL_P),
@@ -1525,6 +1610,8 @@ def plates_rest(
         ctypes.byref(lo_best),
         gaps.ctypes.data_as(_C_DBL_P),
     )
+    if rc != 0:
+        return None
     return int(best_ti.value), int(best_bi.value), float(lo_best.value), gaps
 
 
@@ -1551,27 +1638,26 @@ def cutout_tri(
     passed = _C_I32(0)
     fallback = _C_I32(0)
     tris_p = _C_VOID_P()
-    n_tris = lib.dsff_cutout_tri(
-        ap_c.ctypes.data_as(_C_U8_P),
-        w,
-        h,
-        pts_c.ctypes.data_as(_C_DBL_P),
-        float(tolerance),
-        float(cut_min_hidden),
-        int(cut_min_texels),
-        float(mask_margin),
-        ctypes.byref(inside),
-        ctypes.byref(passed),
-        ctypes.byref(fallback),
-        ctypes.byref(tris_p),
-    )
-    if n_tris < 0:
-        if tris_p.value:
-            lib.dsff_accel_free(tris_p.value)
-        raise MemoryError("dsff_cutout_tri allocation failed")
     try:
-        tris = _take_array(lib, tris_p.value or 0, n_tris * 6, np.float64).reshape(n_tris, 3, 2)
-        tris_p.value = 0
+        n_tris = lib.dsff_cutout_tri(
+            ap_c.ctypes.data_as(_C_U8_P),
+            w,
+            h,
+            pts_c.ctypes.data_as(_C_DBL_P),
+            float(tolerance),
+            float(cut_min_hidden),
+            int(cut_min_texels),
+            float(mask_margin),
+            ctypes.byref(inside),
+            ctypes.byref(passed),
+            ctypes.byref(fallback),
+            ctypes.byref(tris_p),
+        )
+        if n_tris == -2:
+            return None
+        if n_tris < 0:
+            raise MemoryError("dsff_cutout_tri allocation failed")
+        tris = _take_array(tris_p.value or 0, n_tris * 6, np.float64).reshape(n_tris, 3, 2)
     finally:
         if tris_p.value:
             lib.dsff_accel_free(tris_p.value)
@@ -1584,34 +1670,32 @@ def glass_filled_and_rim(c_ci: np.ndarray, c_cj: np.ndarray, s0: float, t0: floa
         return None
     ci_c = np.ascontiguousarray(c_ci, dtype=np.int32).ravel()
     cj_c = np.ascontiguousarray(c_cj, dtype=np.int32).ravel()
+    if len(ci_c) != len(cj_c):
+        return None
     ni = _C_I32(0)
     nj = _C_I32(0)
     f_p = _C_VOID_P()
     r_p = _C_VOID_P()
-    n_rim = lib.dsff_glass_filled_and_rim(
-        ci_c.ctypes.data_as(_C_I32_P),
-        cj_c.ctypes.data_as(_C_I32_P),
-        len(ci_c),
-        float(s0),
-        float(t0),
-        float(cell),
-        ctypes.byref(ni),
-        ctypes.byref(nj),
-        ctypes.byref(f_p),
-        ctypes.byref(r_p),
-    )
-    if n_rim < 0:
-        if f_p.value:
-            lib.dsff_accel_free(f_p.value)
-        if r_p.value:
-            lib.dsff_accel_free(r_p.value)
-        raise MemoryError("dsff_glass_filled_and_rim allocation failed")
     try:
+        n_rim = lib.dsff_glass_filled_and_rim(
+            ci_c.ctypes.data_as(_C_I32_P),
+            cj_c.ctypes.data_as(_C_I32_P),
+            len(ci_c),
+            float(s0),
+            float(t0),
+            float(cell),
+            ctypes.byref(ni),
+            ctypes.byref(nj),
+            ctypes.byref(f_p),
+            ctypes.byref(r_p),
+        )
+        if n_rim == -2:
+            return None
+        if n_rim < 0:
+            raise MemoryError("dsff_glass_filled_and_rim allocation failed")
         fh, fw = int(ni.value) + 1, int(nj.value) + 1
-        filled_2d = _take_array(lib, f_p.value or 0, fh * fw, np.uint8).reshape(fh, fw)
-        f_p.value = 0
-        rim = _take_array(lib, r_p.value or 0, n_rim * 4, np.float64).reshape(n_rim, 4)
-        r_p.value = 0
+        filled_2d = _take_array(f_p.value or 0, fh * fw, np.uint8).reshape(fh, fw)
+        rim = _take_array(r_p.value or 0, n_rim * 4, np.float64).reshape(n_rim, 4)
     finally:
         if f_p.value:
             lib.dsff_accel_free(f_p.value)
@@ -1768,15 +1852,28 @@ def dash_quad_blend_sep(
     lib = load()
     if lib is None or img.ndim != 3 or img.shape[2] != 4 or img.dtype != np.float32:
         return None
-    if dst_rgb.dtype != np.float32 or dst_rgb.strides[1:] != (12, 4) or dst_rgb.strides[0] % 12 != 0:
-        return None
-    if dst_alpha is not None and (
-        dst_alpha.dtype != np.float32 or dst_alpha.strides[1] != 4 or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
+    if (
+        dst_rgb.ndim != 3
+        or dst_rgb.shape[2] != 3
+        or not dst_rgb.flags.writeable
+        or dst_rgb.dtype != np.float32
+        or dst_rgb.strides[1:] != (12, 4)
+        or dst_rgb.strides[0] % 12 != 0
     ):
         return None
     img_c = np.ascontiguousarray(img, dtype=np.float32)
     tu_c = np.ascontiguousarray(tu, dtype=np.float32).ravel()
     tv_c = np.ascontiguousarray(tv, dtype=np.float32).ravel()
+    if dst_rgb.shape[:2] != (len(tv_c), len(tu_c)):
+        return None
+    if dst_alpha is not None and (
+        dst_alpha.shape != (len(tv_c), len(tu_c))
+        or not dst_alpha.flags.writeable
+        or dst_alpha.dtype != np.float32
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_rgb.strides[0] // 3
+    ):
+        return None
     hy0 = _C_I32(0)
     hy1 = _C_I32(0)
     da_p = dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P)
@@ -1830,47 +1927,40 @@ def dash_shade_mesh(
     v_c = np.ascontiguousarray(v, dtype=np.float64).ravel()
     img_c = np.ascontiguousarray(img, dtype=np.float32)
     py_p, px_p, rgb_p, cov_p = _C_VOID_P(), _C_VOID_P(), _C_VOID_P(), _C_VOID_P()
-    cnt = lib.dsff_dash_shade_mesh(
-        ly_c.ctypes.data_as(_C_I32_P),
-        lx_c.ctypes.data_as(_C_I32_P),
-        u_c.ctypes.data_as(_C_DBL_P),
-        v_c.ctypes.data_as(_C_DBL_P),
-        len(ly_c),
-        int(mx0),
-        int(my0),
-        img_c.ctypes.data_as(_C_FLT_P),
-        img_c.shape[0],
-        img_c.shape[1],
-        has_xf,
-        float(pu),
-        float(pv),
-        float(su),
-        float(sv),
-        float(col3[0]),
-        float(col3[1]),
-        float(col3[2]),
-        float(op_a),
-        ctypes.byref(py_p),
-        ctypes.byref(px_p),
-        ctypes.byref(rgb_p),
-        ctypes.byref(cov_p),
-    )
-    if cnt < 0:
-        for p in (py_p, px_p, rgb_p, cov_p):
-            if p.value:
-                lib.dsff_accel_free(p.value)
-        raise MemoryError("dsff_dash_shade_mesh allocation failed")
-    if cnt == 0:
-        return ()
     try:
-        py = _take_array(lib, py_p.value or 0, cnt, np.int32)
-        py_p.value = 0
-        px = _take_array(lib, px_p.value or 0, cnt, np.int32)
-        px_p.value = 0
-        rgb = _take_array(lib, rgb_p.value or 0, cnt * 3, np.float32).reshape(cnt, 3)
-        rgb_p.value = 0
-        cov = _take_array(lib, cov_p.value or 0, cnt, np.float32)
-        cov_p.value = 0
+        cnt = lib.dsff_dash_shade_mesh(
+            ly_c.ctypes.data_as(_C_I32_P),
+            lx_c.ctypes.data_as(_C_I32_P),
+            u_c.ctypes.data_as(_C_DBL_P),
+            v_c.ctypes.data_as(_C_DBL_P),
+            len(ly_c),
+            int(mx0),
+            int(my0),
+            img_c.ctypes.data_as(_C_FLT_P),
+            img_c.shape[0],
+            img_c.shape[1],
+            has_xf,
+            float(pu),
+            float(pv),
+            float(su),
+            float(sv),
+            float(col3[0]),
+            float(col3[1]),
+            float(col3[2]),
+            float(op_a),
+            ctypes.byref(py_p),
+            ctypes.byref(px_p),
+            ctypes.byref(rgb_p),
+            ctypes.byref(cov_p),
+        )
+        if cnt < 0:
+            raise MemoryError("dsff_dash_shade_mesh allocation failed")
+        if cnt == 0:
+            return ()
+        py = _take_array(py_p.value or 0, cnt, np.int32)
+        px = _take_array(px_p.value or 0, cnt, np.int32)
+        rgb = _take_array(rgb_p.value or 0, cnt * 3, np.float32).reshape(cnt, 3)
+        cov = _take_array(cov_p.value or 0, cnt, np.float32)
     finally:
         for p in (py_p, px_p, rgb_p, cov_p):
             if p.value:
@@ -1892,7 +1982,13 @@ def dash_rgb_to_u8(src: np.ndarray, dst: np.ndarray | None = None) -> np.ndarray
     h, w = src.shape[:2]
     if dst is None:
         dst = np.empty((h, w, 3), dtype=np.uint8)
-    elif dst.shape != (h, w, 3) or dst.dtype != np.uint8 or dst.strides[1:] != (3, 1) or dst.strides[0] % 3 != 0:
+    elif (
+        dst.shape != (h, w, 3)
+        or not dst.flags.writeable
+        or dst.dtype != np.uint8
+        or dst.strides[1:] != (3, 1)
+        or dst.strides[0] % 3 != 0
+    ):
         return None
     lib.dsff_dash_rgb_to_u8(
         src.ctypes.data_as(_C_FLT_P),
@@ -1916,6 +2012,7 @@ def dash_write_image_ss2(src: np.ndarray, dst: np.ndarray) -> bool:
         or src.strides[0] % 12 != 0
         or dst.ndim != 3
         or dst.shape[2] != 3
+        or not dst.flags.writeable
         or dst.dtype != np.uint8
         or dst.strides[1:] != (3, 1)
         or dst.strides[0] % 3 != 0
@@ -1951,18 +2048,46 @@ def dash_rpm_diff(
     ov_flags: np.ndarray,
 ) -> int | None:
     lib = load()
-    if lib is None:
+    if lib is None or changes <= 0:
         return None
-    if not (
-        crop.flags.c_contiguous
-        and prev.flags.c_contiguous
-        and base.flags.c_contiguous
-        and cur.flags.c_contiguous
-        and ev_step.flags.c_contiguous
-        and ev_col.flags.c_contiguous
-        and count.flags.c_contiguous
-        and flicker.flags.c_contiguous
-        and ov_flags.flags.c_contiguous
+    if count.ndim != 2:
+        return None
+    bh, bw = count.shape
+    if (
+        crop.shape != (bh, bw, 3)
+        or prev.shape != (bh, bw, 3)
+        or base.shape != (bh, bw, 3)
+        or cur.shape != (bh, bw, 3)
+        or ev_step.shape != (changes, bh, bw)
+        or ev_col.shape != (changes, bh, bw, 3)
+        or flicker.shape != (bh, bw)
+        or ov_flags.shape != (bh, bw)
+        or crop.dtype != np.uint8
+        or prev.dtype != np.uint8
+        or base.dtype != np.uint8
+        or cur.dtype != np.uint8
+        or ev_step.dtype != np.int32
+        or ev_col.dtype != np.float32
+        or count.dtype != np.int32
+        or flicker.dtype != np.bool_
+        or ov_flags.dtype != np.uint8
+        or not (
+            crop.flags.c_contiguous
+            and prev.flags.c_contiguous
+            and base.flags.c_contiguous
+            and cur.flags.c_contiguous
+            and cur.flags.writeable
+            and ev_step.flags.c_contiguous
+            and ev_step.flags.writeable
+            and ev_col.flags.c_contiguous
+            and ev_col.flags.writeable
+            and count.flags.c_contiguous
+            and count.flags.writeable
+            and flicker.flags.c_contiguous
+            and flicker.flags.writeable
+            and ov_flags.flags.c_contiguous
+            and ov_flags.flags.writeable
+        )
     ):
         return None
     n = int(count.size)

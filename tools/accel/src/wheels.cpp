@@ -230,6 +230,8 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
     double hi1,
     double hi2
 ) {
+    if (n_grid <= 0) return -2;
+    const double ng_d = static_cast<double>(n_grid);
     int64_t cnt = 0;
     for (int64_t t = 0; t < mt; ++t) {
         const double* tr = tc + t * 9;
@@ -243,10 +245,12 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
             const double pz = (w0 * t0z + w1 * t1z) + w2 * t2z;
             const double py = (w0 * t0y + w1 * t1y) + w2 * t2y;
             if (needed_flat) {
-                const int32_t fi = static_cast<int32_t>(std::floor((pz - oz) * inv_cell));
-                if (fi < 0 || fi >= n_grid) continue;
-                const int32_t ui = static_cast<int32_t>(std::floor((py - oy) * inv_cell));
-                if (ui < 0 || ui >= n_grid) continue;
+                const double fi_d = std::floor((pz - oz) * inv_cell);
+                if (!(fi_d >= 0.0 && fi_d < ng_d)) continue;
+                const double ui_d = std::floor((py - oy) * inv_cell);
+                if (!(ui_d >= 0.0 && ui_d < ng_d)) continue;
+                const int32_t fi = static_cast<int32_t>(fi_d);
+                const int32_t ui = static_cast<int32_t>(ui_d);
                 const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
                 if (!needed_flat[flat]) continue;
                 const double px = (w0 * t0x + w1 * t1x) + w2 * t2x;
@@ -267,10 +271,12 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
                     if (px < lo0 || px > hi0 || py < lo1 || py > hi1 || pz < lo2 || pz > hi2) continue;
                 }
                 ++cnt;
-                const int32_t fi = static_cast<int32_t>(std::floor((pz - oz) * inv_cell));
-                if (fi < 0 || fi >= n_grid) continue;
-                const int32_t ui = static_cast<int32_t>(std::floor((py - oy) * inv_cell));
-                if (ui < 0 || ui >= n_grid) continue;
+                const double fi_d = std::floor((pz - oz) * inv_cell);
+                if (!(fi_d >= 0.0 && fi_d < ng_d)) continue;
+                const double ui_d = std::floor((py - oy) * inv_cell);
+                if (!(ui_d >= 0.0 && ui_d < ng_d)) continue;
+                const int32_t fi = static_cast<int32_t>(fi_d);
+                const int32_t ui = static_cast<int32_t>(ui_d);
                 const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
                 const double x = px * outboard;
                 if (x > depth_flat[flat]) {

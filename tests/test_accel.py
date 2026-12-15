@@ -12,7 +12,7 @@ from dsfforza import _accel
 from dsfforza.convert import _geom, cutout, dash_scene, digital_dash, glass, lenses, lights, plates, trim_art
 from dsfforza.convert.cockpit import visibility
 from dsfforza.convert.forza2dsf import wheels
-from dsfforza.formats import dds, wwise_bank
+from dsfforza.formats import carbin, dds, wwise_bank
 from dsfforza.game import car_render
 
 
@@ -70,35 +70,30 @@ class AccelParityTest(unittest.TestCase):
         # Include a near-plane-crossing triangle, a tiny sub-pixel triangle, and glass triangles.
         tris[0] = [[0.0, 0.0, 0.01], [0.2, 0.0, 0.4], [0.0, 0.2, 0.4]]
         tris[1] = [[0.01, 0.01, 1.0], [0.0102, 0.01, 1.0], [0.01, 0.0102, 1.0]]
-        glass_m = rng.random(n) < 0.2
-        rel = (tris[:, :, 0], tris[:, :, 1], tris[:, :, 2])
-        res = 64
-        half = res / 2.0
-        acc = np.zeros(n, dtype=bool)
-        self.assertTrue(
-            _accel.visible_triangles_eye(rel[0], rel[1], rel[2], glass_m, res, visibility.NEAR_PLANE, 0.03, acc)
+        verts = [carbin.Vertex(tuple(p.tolist()), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)) for p in tris.reshape(-1, 3)]
+        idx_opaque = [v for i in range(240) for v in (3 * i, 3 * i + 1, 3 * i + 2)]
+        idx_glass = [v for i in range(240, n) for v in (3 * i, 3 * i + 1, 3 * i + 2)]
+        uv_id = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        sub_opaque = carbin.SubSection(
+            material="interior_plastic", lod=0, index_type=4, uv_transform=uv_id, indices=idx_opaque
         )
-        # Reference: 6 cube-map faces via Python _screen_parts + _raster
-        py = np.zeros(n, dtype=bool)
+        sub_glass = carbin.SubSection(
+            material="window_glass", lod=0, index_type=4, uv_transform=uv_id, indices=idx_glass
+        )
+        sec = carbin.Section(
+            name="cockpit",
+            offset=(0.0, 0.0, 0.0),
+            target_min=(-2.0, -2.0, -2.0),
+            target_max=(2.0, 2.0, 2.0),
+            lod_vertices=verts,
+            lod0_vertices=verts,
+            subsections=[sub_opaque, sub_glass],
+        )
+        eyes = [(0.0, 0.0, 0.0), (0.05, 0.02, -0.03)]
+        acc = visibility.visible_triangles([sec], eyes, resolution=64)
         with _no_accel():
-            for axis in range(3):
-                for sign in (-1, 1):
-                    parts, owner = visibility._screen_parts(rel, axis, sign, half, skip=glass_m, frustum_cull=True)
-                    depth = np.zeros(res * res, dtype=np.float64)
-                    ids = np.full(res * res, -1, dtype=np.int64)
-                    if len(parts):
-                        cov, box = visibility._raster(parts, owner, res, depth, ids)
-                        hit = ids[ids >= 0]
-                        if len(hit):
-                            py[hit] = True
-                        tiny = ~cov & box
-                        if tiny.any():
-                            tp = parts[tiny]
-                            cx = np.clip(np.floor(tp[:, :, 0].mean(axis=1)).astype(np.int64), 0, res - 1)
-                            cy = np.clip(np.floor(tp[:, :, 1].mean(axis=1)).astype(np.int64), 0, res - 1)
-                            cz = tp[:, :, 2].mean(axis=1)
-                            py[owner[tiny][cz >= depth[cy * res + cx] * (1.0 - 0.03)]] = True
-        self.assertTrue(np.array_equal(acc, py))
+            py = visibility.visible_triangles([sec], eyes, resolution=64)
+        self.assertEqual(acc, py)
 
     def test_geom_triangles_cells_texels_and_single_link_parity(self):
         rng = np.random.default_rng(102)
@@ -530,10 +525,140 @@ class AccelParityTest(unittest.TestCase):
         inside[40:60] = True
         scene = car_render.Scene(pos=pos, nrm=nrm, uv=uv, ao=ao, mat=mat, materials=mats, inside=inside)
 
+        view = car_render._View(scene, car_render.VANILLA_CAMERA, 96, 48)
+        frame_a = car_render.rasterize(scene, view)
+        with _no_accel():
+            frame_p = car_render.rasterize(scene, view)
+        self.assertTrue(np.array_equal(frame_a.sx, frame_p.sx))
+        self.assertTrue(np.array_equal(frame_a.sy, frame_p.sy))
+        self.assertTrue(np.array_equal(frame_a.sw, frame_p.sw))
+        self.assertTrue(np.array_equal(frame_a.depth, frame_p.depth))
+        self.assertTrue(np.array_equal(frame_a.tri, frame_p.tri))
+        hit = np.flatnonzero(frame_a.tri >= 0)
+        if len(hit):
+            sa = car_render._surface(scene, view, frame_a.sx, frame_a.sy, frame_a.sw, hit, frame_a.tri[hit])
+            with _no_accel():
+                sp = car_render._surface(scene, view, frame_p.sx, frame_p.sy, frame_p.sw, hit, frame_p.tri[hit])
+            for arr_a, arr_p in zip(sa, sp, strict=True):
+                self.assertTrue(np.array_equal(arr_a, arr_p))
+
         img_a = car_render.render(scene, width=96, height=48)
         with _no_accel():
             img_p = car_render.render(scene, width=96, height=48)
         self.assertTrue(np.array_equal(img_a, img_p))
+
+    def test_pr668_review_regressions(self):
+        # 1. trim_classify_batch: 49 identical (128,128,128,255) opaque texels -> exact mean 128.0 (METAL vs GREY).
+        texels_49 = np.full((49, 4), [128, 128, 128, 255], dtype=np.int16)
+        off_49 = np.array([0, 49], dtype=np.int64)
+        ta = trim_art._classify_sub_texels("plastic2", "trim", texels_49, off_49, 1, 1.0)
+        with _no_accel():
+            tp = trim_art._classify_sub_texels("plastic2", "trim", texels_49, off_49, 1, 1.0)
+        self.assertEqual(ta, tp)
+
+        # 2. single_link: exact Euclidean distance 0.2 boundary.
+        pts_sl = [(0.0, 0.0, 0.0), (0.072, 0.16, 0.096)]
+        ga = lights._single_link(pts_sl, 0.2)
+        with _no_accel():
+            gp = lights._single_link(pts_sl, 0.2)
+        self.assertEqual([sorted(g) for g in ga], [sorted(g) for g in gp])
+
+        # 3. glass_pane_lift_batch: half-step rounding near 0.00005 falls back cleanly to Python round().
+        items = [(((0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)), ((0, 0, 1), (0, 0, 1), (0, 0, 1)), None, None)]
+        pane = glass._Pane(items, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        q_half = [(0.00005, 0.00005)]
+        la = pane.lift_many(q_half)
+        with _no_accel():
+            lp = pane.lift_many(q_half)
+        self.assertEqual(la, lp)
+
+        # 4. lenses_closing: NaN in values propagates identically to NumPy.
+        pos_l = np.array([[i * 0.05, 0.0, 0.0] for i in range(6)], dtype=np.float64)
+        vals = np.array([0.1, np.nan, 0.3, 0.2, 0.4, 0.5], dtype=np.float64)
+        ca = lenses._closing(pos_l, vals, 0.08)
+        with _no_accel():
+            cp = lenses._closing(pos_l, vals, 0.08)
+        self.assertTrue(np.array_equal(ca, cp, equal_nan=True))
+
+        # 5. plates_rest: synthetic 100-cell near-tie falls back cleanly to exact NumPy winner.
+        d = np.array([0.0] + [0.07] * 99, dtype=np.float64)
+        y = np.array([0.0] * 99 + [0.01], dtype=np.float64)
+        s = np.zeros(100, dtype=np.float64)
+        fast_pr = _accel.plates_rest(
+            d, y, s, plates._REST_T_VALS, plates._REST_ABS_T, plates._REST_B_VALS, plates.OPENING
+        )
+        self.assertTrue(fast_pr is None or fast_pr[0] >= 0)
+        dm = plates.DepthMap(
+            end="front",
+            s0=0.0,
+            y1=0.1,
+            depth=d.reshape(10, 10),
+            cls=np.zeros((10, 10), dtype=np.int8),
+            sec=np.zeros((10, 10), dtype=np.int16),
+            names=["body"],
+            feat=np.zeros((10, 10), dtype=np.int8),
+        )
+        ok_dm = np.ones((10, 10), dtype=bool)
+        ra = plates.rest(dm, slice(0, 10), slice(0, 10), (0.0, 0.0), ok_dm)
+        with _no_accel():
+            rp = plates.rest(dm, slice(0, 10), slice(0, 10), (0.0, 0.0), ok_dm)
+        self.assertEqual(ra[:3], rp[:3])
+        self.assertTrue(np.array_equal(ra[3], rp[3]))
+
+        # 6. cutout_tri: extreme finite coords clamp safely without UB; non-finite coords return None.
+        alpha = np.ones((16, 16), dtype=bool)
+        res_big = _accel.cutout_tri(alpha, [(0.0, 0.0), (1e20, 0.0), (0.0, 1.0)], 0.5, 4, 8, 2)
+        self.assertIsNotNone(res_big)
+        self.assertEqual(res_big[:2], (0, 0))
+        self.assertIsNone(_accel.cutout_tri(alpha, [(0.0, 0.0), (float("nan"), 0.0), (0.0, 1.0)], 0.5, 4, 8, 2))
+
+        # 7. Boundary rejections: empty sound src, object/empty image texels, mismatched dash shapes, readonly dst.
+        out_snd = np.zeros(8, dtype=np.float64)
+        self.assertFalse(
+            _accel.sound_sweep_loop(
+                np.zeros(0, dtype=np.float64),
+                np.ones(8),
+                np.ones(8),
+                np.ones(8),
+                np.array([0.0, 1.0]),
+                np.array([1.0, 1.0]),
+                out_snd,
+            )
+        )
+        obj_img = np.empty((4, 4, 1), dtype=object)
+        pts3 = np.zeros((1, 3, 2), dtype=np.float64)
+        self.assertIsNone(_accel.triangles_texels(obj_img, pts3))
+        self.assertIsNone(_accel.triangles_texels(np.zeros((0, 4, 4), dtype=np.uint8), pts3))
+        tex_f = np.zeros((4, 4, 4), dtype=np.float32)
+        self.assertIsNone(_accel.dash_sample_bilinear(tex_f, np.zeros(10, np.float64), np.zeros(1, np.float64)))
+        ro_rgb = np.zeros((4, 4, 3), dtype=np.float32)
+        ro_a = np.zeros((4, 4), dtype=np.float32)
+        ro_rgb.setflags(write=False)
+        self.assertFalse(
+            _accel.dash_blend(ro_rgb, ro_a, np.zeros((4, 4, 3), np.float32), np.zeros((4, 4), np.float32), premul=True)
+        )
+        self.assertFalse(
+            _accel.dash_blend(
+                np.zeros((2, 4, 3), np.float32),
+                np.zeros((2, 4), np.float32),
+                np.zeros((4, 4, 3), np.float32),
+                np.zeros((4, 4), np.float32),
+                premul=True,
+            )
+        )
+        self.assertFalse(
+            _accel.dash_blend_sparse(
+                ro_rgb,
+                ro_a,
+                0,
+                0,
+                np.zeros(2, np.int32),
+                np.zeros(2, np.int32),
+                np.zeros((2, 3), np.float32),
+                np.zeros(2, np.float32),
+                empty=False,
+            )
+        )
 
     def test_boundary_validation_and_edge_cases(self):
         # NaN in visibility raster second/third vertex must not be discarded by std::min/max.
