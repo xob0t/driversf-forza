@@ -132,7 +132,69 @@ so they cannot identify a material parameter or the effect of one light.
 
 The ten original targets cannot be held out from that frozen studio.
 Report all 142 for coverage, 132 outside the search, and separately the
-prefixes the search never saw. Only the latter exclude related models too.
+108 whose prefix the search never saw. Only the latter exclude related
+models too. They exclude all `alfa`, `audi`, `cadillac` and `chevrolet`
+pictures, even when the model itself was never used. Each split below
+gives mean absolute **RGB / tone** error.
+
+| Pictures | Count | Studio | DAY_LIT | Unlit |
+| --- | ---: | ---: | ---: | ---: |
+| All, including tuning | 142 | .20559 / .22031 | .23179 / .19671 | .23900 / .23547 |
+| Outside tuning | 132 | .20927 / .21680 | .23128 / .19101 | .24272 / .23020 |
+| Unseen prefixes | 108 | .20490 / .22025 | .22743 / .19151 | .23784 / .23230 |
+| Unseen, fold 0 | 23 | .21813 / .25505 | .23566 / .21580 | .24707 / .26168 |
+| Unseen, fold 1 | 18 | .23241 / .25263 | .23523 / .19833 | .26376 / .26556 |
+| Unseen, fold 2 | 11 | .19220 / .17711 | .22662 / .17520 | .23343 / .18522 |
+| Unseen, fold 3 | 36 | .18516 / .18705 | .21079 / .16600 | .22418 / .21014 |
+| Unseen, fold 4 | 20 | .20744 / .23459 | .24135 / .21233 | .23089 / .23437 |
+
+On the 132 pictures outside tuning, the studio beats DAY_LIT on RGB for
+85 cars and on tone for 43. Against unlit the counts are 125 and 77.
+Here are the component errors on those pictures.
+
+| Look | V10 | V50 | V90 | V99 | S25 | S50 | S75 | White |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Studio | .06812 | .18604 | .18892 | .16977 | .27121 | .38066 | .43837 | .03131 |
+| DAY_LIT | .14599 | .16509 | .19425 | .13963 | .19715 | .30701 | .33150 | .04748 |
+| Unlit | .07573 | .20288 | .22590 | .15706 | .28489 | .38451 | .44665 | .06395 |
+
+All 142 have overlap (15,497 to 54,362 pixels). The largest tone miss on
+unseen prefixes is the Yellowbird (.4630). Its palette entry zero has two
+grey tints. Matching the picture's hue by inspecting the target would leak
+its colour. Across all five unseen-prefix folds the studio has lower RGB
+error but higher tone error than DAY_LIT. This leaves the authored light
+and tone unvalidated. Keep the existing settings and fit markers. A useful
+next check would isolate paint-independent surfaces by material ID.
+
+**Floor shadow.** In each column use only alpha at y >= 200, below
+`PANEL`. Find the last solid pixel (alpha >= 250) there. Measure downwards
+from that edge, keeping transparent zeros and excluding missing columns
+and samples past the card. All 142 pictures contribute at the offsets
+below. Means give equal weight to each picture.
+
+| Pixels below edge | 1 | 2 | 4 | 8 | 12 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vanilla mean alpha | .740 | .396 | .338 | .202 | .065 | .026 |
+| Studio mean alpha | .862 | .728 | .702 | .633 | .518 | .401 |
+
+The first pixel can mix car and shadow. The median picture peak is
+249/255 on both sides, the highest value the solid cut allows. At offsets
+2 and 4, the median across pictures of the within-picture median is
+94/255 and 92/255 in vanilla versus 191/255 at both in the studio. The
+visible falloff is measurable in pixels. It mixes the footprint, distance
+from body to floor, projection, resampling and opacity. It does not
+uniquely recover an unoccluded peak or a softness in metres.
+
+Compare at the same x and offset from each image's own edge wherever
+both are observed. Average absolute errors per picture, then across
+pictures. A control takes the median vanilla alpha at each offset across
+all columns of the other four folds (zero without samples). Across 142
+pictures, MAE is .35018 for the current floor, .13523 for zero alpha
+and .03813 for the training median. On the 132 outside tuning the errors
+are .34831, .13468 and .03825. The studio loses to both controls on every
+picture. This tests the visible profile only. A screen-space curve lacks
+the shadow beside the car and under columns without a visible lower edge.
+Leave the floor model marked for #550.
 
 #### Material and depth checks (#550)
 
@@ -145,7 +207,9 @@ corresponding pixel programs with `tools/re/gpch.py dis <index>`.
   for diffuse and green for specular (see "Gloss" in `forza-materials.md`).
   Local chassis materials sample RGB. None supplies a textureless class
   colour. `dsf_materials.FLAT` holds preview swatches. The studio explicitly
-  discards chrome's texture, while the physical path restores it. The paint
+  discards chrome's texture, while the physical path restores it. Among
+  the 142 loaded studio scenes chrome is textureless in all 142. No other
+  non-paint, non-glass class lacks a texture in these scenes. The paint
   MACOs (14/26) have default linear Tint2 (0.8, 0, 0) and Tint3 (0, 0, 0).
   This pair doesn't establish a flat sRGB (150, 20, 20) for an absent palette.
 - GPCH 26, `PixelShader.hlsl` lines 337 and 340, takes the power directly
@@ -154,6 +218,9 @@ corresponding pixel programs with `tools/re/gpch.py dis <index>`.
   power. There is no power floor of 2 or bias cap of 0.05. See
   `paint._fresnel` and "Fresnel" in `paint-re.md` for runtime confirmation
   at powers 1.0 and 1.7. This rules out a shader origin for the override.
+  All 142 selected spool IDs have a palette. Comparing `paint_colour` with
+  index 0 and with the garage default, 46 change power or bias, all with
+  distinct tints. These are counts of inputs, irrespective of visibility.
 - Shared paint and trim pass zero have SortMode 0. Glass (46/54) has
   SortMode 1 and `rs_zwriteenable = 0`. These material states say nothing
   about submitting the two opaque shells together. The cockpit-only draw in
@@ -588,10 +655,11 @@ and mesh mismatches. No per-model correction is applied.
 | render 1000x1000; car box at alpha 250 (shadow peaks `0.75*255`) | `RENDER_SIZE`, `render_car` | tooling | |
 | geometry: clean exterior, rest-hub wheels, interior, no blur discs | `load_scene` | derived | `vehicle-model.md`, `wheel_clearance`, `#221` |
 | AO: converter sky term undone | `_shade` | derived | `vehicle-model.md` |
-| light, materials, environment, exposure, glass | `SHADING`, `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE`, `GLASS_*` | fitted (vanilla tone percentiles, "Tone") | `#550` |
-| occlusion floor 0.15 and gain 1.6 | `_shade` | fitted | `#550` |
-| floor shadow: alpha 0.75, footprint 0.92 / 0.95, 0.28 m | `SHADOW_ALPHA`, `_shadow` | fitted | `#550` |
-| untextured colours (trim, tyre, chrome, others), default red | `_load_scene`, `DEFAULT_PAINT_SRGB` | fitted | `#550` |
+| studio light, environment, exposure | `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE` | authored, fails tone comparison | "Tone validation" (`#550`) |
+| material responses, glass | `SHADING`, `GLASS_*` | fitted | `#550` |
+| occlusion floor 0.15 and gain 1.6 | `_sky_occlusion`, `_shade` | fitted | `#550` |
+| floor shadow: alpha 0.75, footprint 0.92 / 0.95, 0.28 m | `SHADOW_ALPHA`, `_shadow` | fitted, fails alpha comparison | "Tone validation" (`#550`) |
+| untextured colours (trim, tyre, chrome, others), default red | `_build_scene`, `DEFAULT_PAINT_SRGB` | fitted | `#550` |
 | low Fresnel powers raised to 2, bias lowered to 0.05 | `picture_paint` | fitted | `#550` |
 | depth biases: back faces, cockpit shell, behind lenses | `BACK_FACE_BIAS`, `INTERIOR_BIAS`, `INTERIOR_LENS_BIAS` | fitted | `#550` |
 | GUI copies require vanilla `vehicleStats` | `require_vanilla_stats` | derived | `#544` |

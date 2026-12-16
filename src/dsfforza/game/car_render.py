@@ -91,8 +91,9 @@ class Shading:
     paint: bool = False  # DSF's paint program instead (_shade_paint), its terms from Material.paint
 
 
-# TODO(fit, #550): studio tone and material responses. See research/gui-assets.md,
-# "Tone validation" for the comparison with DAY_LIT and unlit albedo after #694.
+# TODO(fit, #550): studio light, tone and material responses. On 132 pictures outside
+# tuning, RGB MAE beats DAY_LIT (.20927 vs .23128) but tone MAE loses (.21680 vs
+# .19101). See tools/re/garage_tone_heldout.py and research/gui-assets.md, "Tone validation".
 # Tone calibrated against the vanilla garage pictures (research/gui-assets.md, "Tone"):
 # renders of 10 vanilla cars with saturated paint, from the vanilla archive with the
 # palette entry of the picture's hue, matched to their pictures by the brightness
@@ -127,7 +128,9 @@ KEY_LIGHT = (-0.5, 0.55, 0.55)  # towards the light, car frame before the camera
 KEY_POWER = 0.96
 SKY_AMBIENT, GROUND_AMBIENT = 0.62, 0.007
 EXPOSURE = 0.85
-SHADOW_ALPHA = 0.75  # TODO(fit, #550): see "Tone validation" in research/gui-assets.md
+# TODO(fit, #550): below the car, alpha MAE .35018 vs .03813 for a held-out median
+# profile on 142 cards (research/gui-assets.md, "Tone validation").
+SHADOW_ALPHA = 0.75
 
 
 # --- the scene -----------------------------------------------------------------------
