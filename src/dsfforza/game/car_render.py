@@ -556,6 +556,76 @@ def load_scene(
         return _load_scene(archive, stream, spool_id, entries, interior, entry, mask, physical)
 
 
+def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
+    """Rest wheel hubs and per-exterior-part hub indices for load_silhouette."""
+    from dsfforza.formats import upvh as uv
+
+    h = uv.parse(payload(stream, child(child(full, "NONR"), "UPVH")))
+    hubs = [
+        (
+            np.array(struct.unpack_from("<3f", h.data, h.offsets["wheels"] + i * 0x20), np.float32),
+            struct.unpack_from("<4f", h.data, h.offsets["wheels"] + i * 0x20 + 16),
+        )
+        for i in range(h.counts["wheels"])
+    ]
+    hubs = _rest_hubs(stream, full, hubs)
+    links = h.lod_links()
+    part_ids = uv.modl_part_uids(payload(stream, child(child(ext, "NONR"), "MODL")))
+    part_hubs: dict[int, list[int]] = {}
+    for r in h.records:
+        link = links[r.lod_link][1] if 0 <= r.lod_link < len(links) else None
+        if r.type == 2 and 0 <= r.wheel < len(hubs) and link in part_ids:
+            part_hubs.setdefault(part_ids.index(link), []).append(r.wheel)
+    return hubs, part_hubs
+
+
+def load_silhouette(archive: Path, spool_id: int) -> Scene:
+    """Clean exterior (kind 2) and rest-hub wheels, positions only (no texture or material
+    decoding): the minimal Scene needed by coverage()."""
+    from dsfforza.formats import vehicle_mesh as vm
+    from dsfforza.formats.chnk import parse_entry
+
+    archive = Path(archive)
+    with archive.open("rb") as stream:
+        root_entries, by_id = _shallow_archive(archive, stream)
+        entries = list(root_entries)
+        kinds = {}
+        for kind in (0, 2):
+            idx = by_id[spool_id + kind * 1000]
+            entries[idx] = kinds[kind] = parse_entry(stream, root_entries[idx])
+        hubs, part_hubs = _silhouette_hubs(stream, kinds[0], kinds[2])
+    _, mesh = vm.load(archive, by_id[spool_id + 2000], entries)
+    cache: dict = {}
+    seen: set = set()
+    parts_pos: list[np.ndarray] = []
+    for p, part in enumerate(mesh.parts):
+        subs = [mesh.submodels[n] for lod in part.lods for n in lod.submodels]
+        wheel = any(s.material in TYRE_UIDS or mesh.vertex_buffers[s.vertex_buffer].stride == 20 for s in subs)
+        on = [hubs[i] for i in sorted(set(part_hubs[p]))] if wheel and p in part_hubs else hubs
+        for sub in subs:
+            key = (sub.vertex_buffer, sub.index_buffer, sub.first_index, sub.index_count, sub.base_vertex)
+            if key in seen or (wheel and _fades_in(mesh, sub, cache)):
+                continue
+            seen.add(key)
+            pos, _, _, _ = _submodel_triangles(mesh, sub, cache)
+            if not len(pos):
+                continue
+            if wheel:
+                parts_pos.extend(pos @ _quat_matrix(q).T + hub for hub, q in on)
+            else:
+                parts_pos.append(pos)
+    all_pos = np.concatenate(parts_pos).astype(np.float32)
+    n = len(all_pos)
+    return Scene(
+        all_pos,
+        np.zeros((n, 3, 3), np.float32),
+        np.zeros((n, 3, 2), np.float32),
+        np.zeros((n, 3), np.float32),
+        np.zeros(n, np.int32),
+        [Material("paint", None, np.ones(3, np.float32))],
+    )
+
+
 FULL_MASK = 4  # the full entry's finest detail LOD (masks 4, 8, 16; 1 is the shadow)
 # DSF programs' sun specular per unit of g_hSpecularIntensity (and of the fixed terms of
 # the shared programs), in this renderer's light. harness/forza_render.FORZA_SPECULAR is

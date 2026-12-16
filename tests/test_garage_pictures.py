@@ -424,3 +424,106 @@ def test_plate_coverage_tiles_match_row_by_row():
                 assert g._text_plate(key, height, 0.22).px == expected, (text, tile)
         finally:
             g.PLATE_TILE = saved
+
+
+# --- backdrop recovery (issue #552; gui-assets.md, "Backdrop recovery") -------------------
+
+
+def test_dilate_rect_asymmetric():
+    """_dilate_rect(mask, (left, top, right, bottom)) marks [y-top..y+bottom, x-left..x+right]."""
+    mask = np.zeros((20, 25), bool)
+    mask[8, 10] = True
+    mask[0, 0] = True  # clipped at border
+    pad = (3, 1, 2, 4)
+    got = g._dilate_rect(mask, pad)
+    want = np.zeros_like(mask)
+    want[8 - 1 : 8 + 4 + 1, 10 - 3 : 10 + 2 + 1] = True
+    want[0 : 4 + 1, 0 : 2 + 1] = True
+    np.testing.assert_array_equal(got, want)
+
+
+def test_harmonic_fill_preserves_known_and_bridges_linear_ramp():
+    """_harmonic_fill leaves every known pixel untouched and recovers a linear ramp inside a hole."""
+    h, w = 24, 32
+    yy, xx = np.indices((h, w))
+    ramp = np.stack([20 + 4 * xx, 40 + 3 * yy, 10 + 2 * xx + 2 * yy], axis=-1).astype(np.uint8)
+    known = np.ones((h, w), bool)
+    known[6:18, 8:24] = False
+    corrupted = ramp.copy()
+    corrupted[~known] = (255, 0, 255)
+    filled = g._harmonic_fill(corrupted, known, iters=600)
+    np.testing.assert_array_equal(filled[known], ramp[known])
+    # Discrete Laplace of a linear function is identically 0, so the interior matches within rounding.
+    assert int(np.abs(filled.astype(int) - ramp.astype(int)).max()) <= 1
+
+
+def test_recover_backdrop_from_masks_median_coverage_and_outlier_rejection():
+    """recover_backdrop_from_masks counts unmasked opaque pixels, recovers exact backdrop via
+    pixelwise median for coverage >= min_obs (rejecting a single unmasked outlier at n = 3),
+    and leaves pixels outside the panel transparent with coverage 0."""
+    h, w = 28, 36
+    panel = (1, 1, 33, 25)
+    yy, xx = np.indices((h, w))
+    true_bg = np.stack([30 + 3 * xx, 50 + 4 * yy, 20 + xx + yy], axis=-1).astype(np.uint8)
+    n = 8
+    pics = np.zeros((n, h, w, 4), np.uint8)
+    pics[:, panel[1] : panel[3], panel[0] : panel[2], :3] = true_bg[panel[1] : panel[3], panel[0] : panel[2]]
+    pics[:, panel[1] : panel[3], panel[0] : panel[2], 3] = 255
+    masks = np.zeros((n, h, w), bool)
+    # Every picture has a different car/glyph patch masked out; pictures 0..7 all cover [12:18, 18:26].
+    for i in range(n):
+        masks[i, 12:18, 18:26] = True
+        pics[i, 12:18, 18:26, :3] = (200, 10 + i * 20, 15)
+        # Moving glyph on the left: covered in 5 of 8 pictures -> 3 unmasked observations
+        if i < 5:
+            masks[i, 4:8, 3:9] = True
+            pics[i, 4:8, 3:9, :3] = (255, 255, 255)
+    # Inject a single unmasked outlier on picture 7 inside [4:8, 3:9] (where cov = 3): median rejects it.
+    pics[7, 4:8, 3:9, :3] = (250, 0, 0)
+
+    backdrop, cov = g.recover_backdrop_from_masks(pics, masks, panel, min_obs=3)
+    rgba = backdrop.array()
+    # Outside panel: transparent and coverage 0
+    assert (rgba[0, :, 3] == 0).all() and (rgba[:, 0, 3] == 0).all()
+    assert (cov[0, :] == 0).all() and (cov[:, 0] == 0).all()
+    # Always-covered interior: coverage == 0, opaque harmonic fill (not the red car colours)
+    assert (cov[12:18, 18:26] == 0).all()
+    assert (rgba[12:18, 18:26, 3] == 255).all()
+    assert int(rgba[12:18, 18:26, 0].max()) < 160
+    # Left glyph band: exact coverage 3, exact true backdrop recovered despite 1 unmasked red outlier
+    assert (cov[4:8, 3:9] == 3).all()
+    np.testing.assert_array_equal(rgba[4:8, 3:9, :3], true_bg[4:8, 3:9])
+    # Fully unmasked pixels: coverage == n and exact true backdrop
+    assert int(cov[2, 2]) == n
+    np.testing.assert_array_equal(rgba[2, 2, :3], true_bg[2, 2])
+
+
+def test_match_one_glyph_locates_and_masks_shifted_glyph():
+    """_match_one_glyph locates a glyph shifted from its nominal cell and masks only alpha > 0 pixels."""
+    rng = np.random.default_rng(11)
+    pic = rng.integers(0, 256, (256, 512, 4), dtype=np.uint8)
+    sheet = np.zeros((40, 40, 4), dtype=np.uint8)
+    glyph = rng.integers(0, 256, (12, 16, 4), dtype=np.uint8)
+    glyph[..., 3] = 255
+    glyph[0:3, 0:3, 3] = 0  # transparent corner stays unmasked
+    sheet[5:17, 4:20] = glyph
+    records = {77: [77, 4, 5, 16, 12, 10, 20, 99, 99, 0]}
+    # Place shifted (+3, -4) from nominal BADGE_CELL + offsets = (30, 71) -> (33, 67)
+    tx, ty = 33, 67
+    on = glyph[..., 3] > 0
+    pic[ty : ty + 12, tx : tx + 16, :3][on] = glyph[..., :3][on]
+    ok, mask = g._match_one_glyph(pic, records, sheet, 77, g.BADGE_CELL)
+    assert ok and mask is not None
+    want = np.zeros((256, 512), bool)
+    want[ty : ty + 12, tx : tx + 16] = on
+    np.testing.assert_array_equal(mask, want)
+    # Missing code returns (False, None)
+    assert g._match_one_glyph(pic, records, sheet, 99, g.BADGE_CELL) == (False, None)
+
+
+def test_backdrop_has_no_synthetic_fog_or_text_blend_constants():
+    """Issue #552: synthetic fog and text-area blend constants are removed; PANEL matches vanilla alpha."""
+    assert not hasattr(g, "FOG_FROM")
+    assert not hasattr(g, "FOG_BLEND")
+    assert not hasattr(g, "BACKDROP_TEXT_AREA")
+    assert g.PANEL == (1, 1, 470, 200)
