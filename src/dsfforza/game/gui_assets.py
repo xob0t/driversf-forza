@@ -1151,6 +1151,9 @@ _BACKDROP_WORKER: dict = {}
 
 
 def _init_backdrop_worker(vanilla_sp: Path, ref_rgb: np.ndarray, ref_known: np.ndarray) -> None:
+    from dsfforza.build import gentle
+
+    gentle.set_idle()
     one_blas_thread()
     _BACKDROP_WORKER.update(sp=vanilla_sp, ref_rgb=ref_rgb, ref_known=ref_known)
 
@@ -2547,8 +2550,11 @@ _PICTURE: dict = {}  # a render process's backdrop and DDS template (_start_rend
 
 
 def _start_render_process(backdrop=None, template: bytes | None = None) -> None:
-    """A render process: one BLAS thread (one_blas_thread), the backdrop and template its
+    """A render process: Idle priority, one BLAS thread (one_blas_thread), the backdrop and template its
     pictures are made on."""
+    from dsfforza.build import gentle
+
+    gentle.set_idle()
     one_blas_thread()
     _PICTURE.update(backdrop=backdrop, template=template)
 
@@ -2681,8 +2687,12 @@ class _Renders:
 
 
 def build(*args, **kwargs) -> dict:
-    """_build with numpy's BLAS on one thread in this process and the render processes
+    """_build at Idle priority with numpy's BLAS on one thread in this process and the render processes
     (one_blas_thread)."""
+    from dsfforza.build import gentle
+
+    gentle.set_idle()
+    gentle.apply()
     limits = one_blas_thread()
     try:
         return _build(*args, **kwargs)
@@ -3013,6 +3023,7 @@ def _cmd_backdrop(args) -> None:
 
     from dsfforza.build import gentle
 
+    gentle.set_idle()
     gentle.apply()
     img, cov = vanilla_backdrop_with_coverage(args.gui, rebuild=args.rebuild, jobs=args.jobs, cache_dir=args.cache_dir)
     x0, y0, x1, y1 = PANEL
@@ -3161,6 +3172,7 @@ def main(argv: list[str] | None = None) -> None:
 
         from dsfforza.build import gentle, jobpool
 
+        gentle.set_idle()
         gentle.apply()
         with jobpool.acquire("gui_assets layout"):
             result = measure_layout([n for n in args.cars.split(",") if n] or None)

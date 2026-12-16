@@ -65,7 +65,7 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dsfforza import REPO
+from dsfforza import REPO, _accel
 from dsfforza.build import gentle, install_ops
 from dsfforza.build.install_display import (
     GIB,
@@ -105,6 +105,9 @@ EXE_TEXT = (".text", 0x00001000, 0x009C7171)  # its first section: name, Virtual
 ASI_SOURCE = REPO / "tools" / "asi"
 ASI_OUT = REPO / "out" / "asi" / "dsfcars.asi"
 BUNDLED_ASI = REPO / "plugin" / "dsfcars.asi"  # in a release zip (src/dsfforza/build/package.py)
+ACCEL_SOURCE = REPO / "tools" / "accel"
+ACCEL_OUT = REPO / "out" / "accel" / "dsff_accel.dll"
+BUNDLED_ACCEL = REPO / "plugin" / "dsff_accel.dll"  # in a release zip (src/dsfforza/build/package.py)
 DEFAULT_LIST = REPO / "tools" / "batches" / "all.txt"
 DEFAULT_OUT = REPO / "out" / "build"
 LOG_DIR = REPO / "out" / "logs"
@@ -482,6 +485,21 @@ def plugin_action(state: str, *, vs: bool, rebuild: bool = False) -> str:
     return "missing" if state == "missing" else "use"
 
 
+def accel_sources_digest(source: Path | None = None) -> str:
+    """The native accelerator's sources (tools/accel/src, build.ps1), line ends ignored."""
+    return _accel.sources_digest(ACCEL_SOURCE if source is None else source)
+
+
+def accel_stamp_path(dll: Path) -> Path:
+    """dsff_accel.build.json beside the accelerator DLL: sources digest, file hash and ABI."""
+    return _accel.stamp_path(dll)
+
+
+def accel_state(dll: Path, digest: str | None = None, *, abi_ok: bool | None = None) -> str:
+    """missing, invalid (ABI/stamp error), current, stale, or unverified (no stamp)."""
+    return _accel.stamp_state(dll, digest, abi_ok=abi_ok)
+
+
 def find_vcvars() -> Path | None:
     """vcvars32.bat of Visual Studio (Build Tools) 2022 with the C++ tools, or None."""
     if VCVARS_DEFAULT.is_file():
@@ -649,7 +667,38 @@ class Run:
         info += notes
         if problems:
             raise StageError("\n".join(f"- {p}" for p in problems))
+        if self.building:
+            info += self.check_accel()
         return ", ".join(info)
+
+    def check_accel(self, repo: Path | None = None) -> list[str]:
+        """Check native accelerator availability and stamp integrity without building it."""
+        root = REPO if repo is None else Path(repo)
+        st = _accel.status()
+        if st.state == "disabled":
+            log(_accel.describe(st, repo=root))
+            return []
+        if st.active and repo is not None and st.path is not None:
+            st_kind, st_detail = _accel.check_stamp(st.path, repo=root, abi_ok=True)
+            if st_kind in ("stale", "invalid"):
+                st = _accel.AccelStatus(
+                    state="stale",
+                    path=st.path,
+                    abi=st.abi,
+                    expected_abi=st.expected_abi,
+                    detail=st_detail,
+                    stamp=st_kind,
+                )
+        if st.active:
+            log(_accel.describe(st, repo=root))
+            return [f"accel ABI v{st.abi}"]
+        msg = _accel.warning(st, repo=root)
+        if msg:
+            body = msg.removeprefix("WARNING: ")
+            self.reporter.note(body, "warn")
+            log(msg)
+            self.summary.notes.append(body)
+        return [f"accel ABI v{st.abi} (stale)"] if st.state == "stale" else []
 
     def find_game(self) -> Path:
         """The game folder: --game, else DSF_GAME_DIR; a StageError when unset or without Driver.exe."""
@@ -1387,6 +1436,8 @@ def main(argv: list[str] | None = None) -> int:
         from dsfforza.build import report
 
         return report.main(["--game", str(args.game)] if args.game else [])
+    gentle.set_idle()
+    gentle.apply()
     if args.jobs is None:
         args.jobs = default_jobs(os.cpu_count(), gentle_on=gentle.enabled())
     args.out = Path(args.out).resolve()

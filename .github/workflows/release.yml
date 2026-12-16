@@ -1,5 +1,5 @@
-# Release: build dsfcars.asi, run the tests that need no game or Forza files, and package
-# the player zip (src/dsfforza/build/package.py).
+# Release: build dsfcars.asi and dsff_accel.dll, run the tests that need no game or Forza files,
+# and package the player zip (src/dsfforza/build/package.py).
 #   tag v*            -> a GitHub Release with the zip attached
 #   workflow_dispatch -> the zip as a workflow artifact (no release):
 #                        gh workflow run release.yml --ref <branch>

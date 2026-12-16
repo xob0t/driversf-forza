@@ -85,3 +85,40 @@ def test_gentle_caps_the_jobs():
             os.environ.pop("DSFFORZA_GENTLE", None)
         else:
             os.environ["DSFFORZA_GENTLE"] = saved
+
+
+def test_gui_assets_and_cockpit_survey_use_idle_priority():
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import numpy as np
+
+    from dsfforza.convert import cockpit_survey
+    from dsfforza.game import gui_assets
+
+    # gui_assets workers and entrypoints call gentle.set_idle().
+    with (
+        mock.patch.object(gentle, "set_idle") as set_idle,
+        mock.patch.object(gentle, "apply") as apply,
+        mock.patch.object(gui_assets, "one_blas_thread"),
+    ):
+        gui_assets._init_backdrop_worker(Path("v.sp"), np.zeros((1, 1, 3)), np.zeros((1, 1), bool))
+        gui_assets._start_render_process()
+        assert set_idle.call_count == 2
+
+        with mock.patch.object(gui_assets, "_build", return_value={}):
+            gui_assets.build(Path("m.json"), Path("out"))
+        assert set_idle.call_count == 3 and apply.call_count == 1
+
+        with mock.patch.object(gui_assets, "vanilla_backdrop_with_coverage", side_effect=RuntimeError("stop")):
+            try:
+                gui_assets._cmd_backdrop(SimpleNamespace(gui=None, rebuild=False, jobs=1, cache_dir=None, out=None))
+            except RuntimeError as exc:
+                assert str(exc) == "stop"
+        assert set_idle.call_count == 4 and apply.call_count == 2
+
+    # cockpit_survey uses gentle.set_idle() (Windows Idle + POSIX nice 19).
+    with mock.patch.object(gentle, "set_idle") as set_idle:
+        cockpit_survey._idle_priority()
+        set_idle.assert_called_once_with()

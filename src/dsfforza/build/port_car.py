@@ -80,7 +80,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from dsfforza import REPO
+from dsfforza import REPO, _accel
 from dsfforza.build import (
     _fs,
     clone_vehicle,
@@ -1559,6 +1559,7 @@ def main(argv: list[str] | None = None) -> None:
         args.forza_sound_dir = args.out.with_name(args.out.stem + "-sound")
     if args.share_host_uids and len(args.car) > 1 and args.textures != "none":
         print("warning: --share-host-uids with several textured cars: they share one texture UID", file=sys.stderr)
+    _accel.warn_if_unavailable()
     requests = [parse_car(c) for c in args.car]
     if len({r.media.lower() for r in requests}) != len(requests):
         raise SystemExit("the same car is listed twice")

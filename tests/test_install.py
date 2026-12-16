@@ -728,3 +728,228 @@ def test_port_batch_argv():
         assert "--verify-pack" not in argv
         # port_batch's own parser takes it
         port_batch.build_parser().parse_args(argv)
+
+
+# --- native accelerator (dsff_accel.dll) ----------------------------------------------------------
+
+
+def test_accel_state_from_its_stamp():
+    from dsfforza import _accel
+
+    with _tmp() as tmp:
+        dll = Path(tmp) / "dsff_accel.dll"
+        assert install.accel_state(dll, "abc") == "missing"
+        _touch(dll, b"MZ accel")
+        assert install.accel_state(dll, "abc") == "unverified"
+        assert install.accel_state(dll, "abc", abi_ok=False) == "invalid"
+        stamp = {"sources": "abc", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}
+        install.accel_stamp_path(dll).write_text(json.dumps(stamp), encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "current"
+        assert install.accel_state(dll, "abc", abi_ok=False) == "invalid"
+        assert install.accel_state(dll, "changed sources") == "stale"
+        dll.write_bytes(b"MZ another build")
+        assert install.accel_state(dll, "abc") == "stale"
+        stamp_old_abi = {"sources": "abc", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION - 1}
+        install.accel_stamp_path(dll).write_text(json.dumps(stamp_old_abi), encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "invalid"
+        install.accel_stamp_path(dll).write_text("[]", encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "invalid"
+
+
+def test_accel_sources_digest_ignores_line_ends():
+    with _tmp() as tmp:
+        root = Path(tmp)
+        _touch(root / "src" / "a.cpp", b"int a;\r\nint b;\r\n")
+        _touch(root / "build.ps1", b"x")
+        first = install.accel_sources_digest(root)
+        (root / "src" / "a.cpp").write_bytes(b"int a;\nint b;\n")
+        assert install.accel_sources_digest(root) == first
+        (root / "src" / "a.cpp").write_bytes(b"int a;\nint c;\n")
+        assert install.accel_sources_digest(root) != first
+
+
+def test_install_preflight_checks_accel_without_building():
+    from dsfforza import _accel
+
+    # dsff install has no --no-accel flag and never auto-builds dsff_accel.dll.
+    try:
+        install.build_parser().parse_args(["--no-accel"])
+        raise AssertionError("--no-accel should not exist on dsff install")
+    except SystemExit:
+        pass
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        checkout = root / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        _touch(checkout / "tools" / "accel" / "src" / "a.cpp", b"int a;\n")
+        _touch(checkout / "tools" / "accel" / "build.ps1", b"# b\n")
+        dll = _touch(checkout / "out" / "accel" / "dsff_accel.dll", b"MZ dll")
+        digest = install.accel_sources_digest(checkout / "tools" / "accel")
+        install.accel_stamp_path(dll).write_text(
+            json.dumps({"sources": digest, "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        release = root / "release"
+        _touch(release / "VERSION", b"v1.0.0 deadbeef\n")
+
+        def _check(repo: Path, st: _accel.AccelStatus):
+            stream = io.StringIO()
+            run = install.Run(_args("--build-only", out=root / "build"), install_display.PlainReporter(stream))
+            with (
+                mock.patch.object(_accel, "status", return_value=st),
+                mock.patch.object(install.subprocess, "run", side_effect=AssertionError("must not auto-build")),
+            ):
+                info = run.check_accel(repo)
+            return info, stream.getvalue(), run.summary.notes
+
+        # 1. Loaded & current in checkout -> info only, no warnings.
+        loaded = _accel.AccelStatus(state="loaded", path=dll, abi=_accel.ABI_VERSION)
+        info, out, notes = _check(checkout, loaded)
+        assert info == [f"accel ABI v{_accel.ABI_VERSION}"] and out == "" and notes == []
+
+        # 2. Loaded & stale in checkout -> warns to rebuild with build.ps1, never invokes build.ps1.
+        (checkout / "tools" / "accel" / "src" / "a.cpp").write_bytes(b"int a = 2;\n")
+        info, out, notes = _check(checkout, loaded)
+        assert "stale" in info[0] and "warning:" in out and "build.ps1" in out
+        assert len(notes) == 1 and "stale" in notes[0]
+
+        # 3. Missing / ABI-mismatched / load-error in checkout -> warns with build.ps1.
+        for bad in (
+            _accel.AccelStatus(state="missing", detail="not found at out\\accel\\dsff_accel.dll"),
+            _accel.AccelStatus(
+                state="abi-mismatch", path=dll, abi=_accel.ABI_VERSION - 1, detail="ABI version mismatch"
+            ),
+            _accel.AccelStatus(state="load-error", path=dll, detail="OSError: bad image"),
+        ):
+            info, out, notes = _check(checkout, bad)
+            assert info == [] and "warning:" in out and "build.ps1" in out and "5x slower" in out
+            assert len(notes) == 1 and "build.ps1" in notes[0]
+
+        # 4. Missing in release copy -> warns about antivirus quarantine / re-extracting release zip (not build.ps1).
+        missing_rel = _accel.AccelStatus(state="missing", detail="not found at plugin\\dsff_accel.dll")
+        info, out, notes = _check(release, missing_rel)
+        assert info == [] and "warning:" in out and "quarantine" in out and "build.ps1" not in out
+        assert len(notes) == 1 and "plugin" in notes[0] and "dsff_accel.dll" in notes[0]
+
+        # 5. Corrupted DLL hash in release copy stamp -> warns about integrity check (not build.ps1).
+        rel_dll = _touch(release / "plugin" / "dsff_accel.dll", b"MZ release")
+        install.accel_stamp_path(rel_dll).write_text(
+            json.dumps({"sha256": "0" * 64, "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        loaded_rel = _accel.AccelStatus(state="loaded", path=rel_dll, abi=_accel.ABI_VERSION)
+        info, out, notes = _check(release, loaded_rel)
+        assert "stale" in info[0] and "warning:" in out and "integrity check" in out and "build.ps1" not in out
+        assert len(notes) == 1 and "SHA-256" in notes[0]
+
+        # 6. Disabled via DSFFORZA_NO_ACCEL=1 -> no warning.
+        disabled = _accel.AccelStatus(state="disabled", detail="DSFFORZA_NO_ACCEL=1")
+        info, out, notes = _check(checkout, disabled)
+        assert info == [] and out == "" and notes == []
+
+
+def test_install_main_sets_idle_priority():
+    with _tmp() as tmp:
+        calls = []
+        with (
+            mock.patch.object(install.gentle, "set_idle", side_effect=lambda: calls.append("idle")),
+            mock.patch.object(install.gentle, "apply", side_effect=lambda: calls.append("apply")),
+            mock.patch.object(install, "execute", return_value=0),
+        ):
+            rc = install.main(["--build-only", "--plain", "--out", str(Path(tmp) / "b"), "--log", str(Path(tmp) / "l")])
+        assert rc == 0 and calls == ["idle", "apply"]
+
+
+def test_package_requires_valid_accel_unless_no_accel():
+    from dsfforza import _accel
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        asi = _touch(root / "out" / "asi" / "dsfcars.asi", b"MZ asi")
+        _touch(root / "tools" / "asi" / "dsfcars.ini", b"[archive]\n")
+        _touch(root / "tools" / "accel" / "src" / "a.cpp", b"int a;\n")
+        _touch(root / "tools" / "accel" / "build.ps1", b"# b\n")
+        tracked = [*package.FILES]
+        for rel_file in tracked:
+            _touch(root / rel_file, b"ok")
+        out_dir = root / "dist"
+
+        # 1. Missing accel DLL without --no-accel fails cleanly.
+        with mock.patch.object(package, "commit", return_value="deadbeef"):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit")
+            except SystemExit as err:
+                assert "--no-accel" in str(err)
+
+        # 2. --no-accel omits plugin/dsff_accel.dll and warns on stderr.
+        err_buf = io.StringIO()
+        with mock.patch.object(package, "commit", return_value="deadbeef"), mock.patch("sys.stderr", err_buf):
+            zpath = package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked, no_accel=True)
+        assert "WARNING:" in err_buf.getvalue()
+        with zipfile.ZipFile(zpath) as z:
+            assert "driversf-forza-v1.0.0/plugin/dsff_accel.dll" not in z.namelist()
+
+        # 3. Missing stamp, truncated/non-dict stamp, bad hash, stale sources, and non-Windows host all fail cleanly.
+        dll = _touch(root / "out" / "accel" / "dsff_accel.dll", b"MZ dll")
+        ok_probe = _accel.AccelStatus(state="loaded", path=dll, abi=_accel.ABI_VERSION)
+        digest = install.accel_sources_digest(root / "tools" / "accel")
+
+        # 3a. Missing dsff_accel.build.json must fail (never synthesize a stamp).
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+        ):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit for missing stamp")
+            except SystemExit as err:
+                assert "unverified" in str(err)
+
+        # 3b. Truncated JSON, non-dict JSON ([]), wrong DLL SHA-256, and stale sources all fail.
+        for bad_stamp, needle in (
+            ("{truncated", "invalid"),
+            ("[]", "invalid"),
+            (json.dumps({"sources": digest, "sha256": "0" * 64, "abi": _accel.ABI_VERSION}), "stale"),
+            (json.dumps({"sources": "old", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}), "stale"),
+        ):
+            install.accel_stamp_path(dll).write_text(bad_stamp, encoding="utf-8")
+            with (
+                mock.patch.object(package, "commit", return_value="deadbeef"),
+                mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+            ):
+                try:
+                    package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                    raise AssertionError(f"expected SystemExit for {bad_stamp!r}")
+                except SystemExit as err:
+                    assert needle in str(err), str(err)
+
+        # 3c. Simulated non-Windows host (wrong-arch) fails unless --no-accel is passed.
+        install.accel_stamp_path(dll).write_text(
+            json.dumps({"sources": digest, "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        wrong_arch = _accel.AccelStatus(state="wrong-arch", path=dll, detail="requires 64-bit Windows")
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=wrong_arch),
+        ):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit on non-Windows host")
+            except SystemExit as err:
+                assert "wrong-arch" in str(err) and "--no-accel" in str(err)
+
+        # 4. Valid current accel DLL is bundled with dsff_accel.build.json.
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+        ):
+            zpath2 = package.build_zip(asi, "v1.0.1", out_dir, repo=root, files=tracked)
+        with zipfile.ZipFile(zpath2) as z:
+            names = set(z.namelist())
+            assert "driversf-forza-v1.0.1/plugin/dsff_accel.dll" in names
+            assert "driversf-forza-v1.0.1/plugin/dsff_accel.build.json" in names
+            stamp = json.loads(z.read("driversf-forza-v1.0.1/plugin/dsff_accel.build.json"))
+            assert stamp["abi"] == _accel.ABI_VERSION and stamp["sources"] == digest

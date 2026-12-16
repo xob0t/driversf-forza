@@ -47,4 +47,42 @@ try {
 }
 $dll = Get-Item -LiteralPath (Join-Path $out 'dsff_accel.dll')
 $hash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash
+
+# Write dsff_accel.build.json matching install.accel_sources_digest() (CRLF -> LF, NUL-separated).
+$latin1 = [Text.Encoding]::GetEncoding('iso-8859-1')
+$utf8 = New-Object Text.UTF8Encoding $false
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    $rootPrefix = $PSScriptRoot.TrimEnd('\', '/') + '\'
+    $srcEntries = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force | ForEach-Object {
+        $rel = $_.FullName.Substring($rootPrefix.Length) -replace '\\', '/'
+        if ($rel.Split('/') | Where-Object { $_.StartsWith('.') }) { return }
+        [PSCustomObject]@{ Rel = $rel; Path = $_.FullName }
+    })
+    [Array]::Sort($srcEntries, [Comparison[object]]{ param($a, $b) [StringComparer]::Ordinal.Compare($a.Rel, $b.Rel) })
+    $allEntries = @($srcEntries) + @([PSCustomObject]@{ Rel = 'build.ps1'; Path = (Join-Path $PSScriptRoot 'build.ps1') })
+    $nul = [byte[]]@(0)
+    foreach ($entry in $allEntries) {
+        if (-not (Test-Path -LiteralPath $entry.Path)) { continue }
+        $nameBytes = $utf8.GetBytes($entry.Rel)
+        $sha.TransformBlock($nameBytes, 0, $nameBytes.Length, $null, 0) | Out-Null
+        $sha.TransformBlock($nul, 0, 1, $null, 0) | Out-Null
+        $rawText = $latin1.GetString([IO.File]::ReadAllBytes($entry.Path)).Replace("`r`n", "`n")
+        $dataBytes = $latin1.GetBytes($rawText)
+        $sha.TransformBlock($dataBytes, 0, $dataBytes.Length, $null, 0) | Out-Null
+        $sha.TransformBlock($nul, 0, 1, $null, 0) | Out-Null
+    }
+    $sha.TransformFinalBlock([byte[]]@(), 0, 0) | Out-Null
+    $sourcesDigest = ([BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+} finally {
+    $sha.Dispose()
+}
+$abi = $null
+$accelHeader = Join-Path $src 'accel.h'
+if (Test-Path -LiteralPath $accelHeader) {
+    $m = [regex]::Match([IO.File]::ReadAllText($accelHeader), 'DSFF_ACCEL_ABI_VERSION\s*=\s*(\d+)')
+    if ($m.Success) { $abi = [int]$m.Groups[1].Value }
+}
+$stamp = [ordered]@{ sources = $sourcesDigest; sha256 = $hash; abi = $abi }
+[IO.File]::WriteAllText((Join-Path $out 'dsff_accel.build.json'), ($stamp | ConvertTo-Json) + "`n", $utf8)
 Write-Host ("built {0} ({1} bytes, SHA-256 {2})" -f $dll.FullName, $dll.Length, $hash)
