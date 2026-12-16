@@ -1,4 +1,4 @@
-"""Held-out validation of the fitted handling rules (issues #517, #518, #519, #520, #522;
+"""Held-out validation of the fitted handling rules (issues #516, #517, #518, #519, #520, #522;
 research/handling.md, "Held-out validation of the handling fits").
 
 Handling values are an authored domain (AGENTS.md, "Authored domains"): a rule fitted to
@@ -21,7 +21,7 @@ Errors are as `handling_dsf loo` scores them: |value - Reflections'| / the fleet
 the parameter, clipped at 10 (weights `handling_dsf.WEIGHT`), with |log ratio| and plain
 units where those say more.
 
-    uv run python tools/re/handling_heldout.py [--only inertia,cog,weight,rules,feel,split] [--json out.json]
+    uv run python tools/re/handling_heldout.py [--only inertia,cog,weight,split,torque,p355,p358,drag,rules] [--json out.json]
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from dsfforza import REPO
 from dsfforza.build import gentle, jobpool
 from dsfforza.build import handling as H
 from dsfforza.build import handling_dsf as D
+from dsfforza.build import handling_sim as S
 from dsfforza.build import host_select as HS
 
 VARIANTS = ("civ", "cop", "taxi", "drift", "rally", "towtruck", "jackedup", "ambulance", "fast")
@@ -122,6 +123,10 @@ class Study:
         self._ctx: dict[tuple, D.Context] = {}
         self._fleets: dict[frozenset, dict] = {}
         self._scales: dict[frozenset, dict[int, float]] = {}
+        self._tp_rows: list[tuple[Pair, float, float, float, float]] | None = None
+        self._truth_sims: list[dict[str, float | None]] | None = None
+        self._base_ports: list[dict[int, float]] | None = None
+        self._fold_p18: dict[str, list[float]] = {}
         self.out: dict = {"pairs": len(self.pairs)}
 
     def truth(self, p: Pair) -> dict[int, float]:
@@ -745,11 +750,401 @@ class Study:
             out[name] = {"mae": statistics.mean(a), "median": statistics.median(a), "bias": statistics.mean(e)}
         self.out["split"] = out
 
+    # --- #516: torque TP, engine inertia R, engine friction p358, aero drag M ---------------
+
+    def _tp_data(self) -> list[tuple[Pair, float, float, float, float]]:
+        if self._tp_rows is None:
+            self._tp_rows = [
+                (
+                    p,
+                    math.log(p.car.peak_torque[0]),
+                    math.log(p.car.peak_power[0]),
+                    math.log(D.value(self.truth(p), 18)),
+                    D.value(self.truth(p), 18),
+                )
+                for p in self.pairs
+            ]
+        return self._tp_rows
+
+    @staticmethod
+    def _ols_tp(rows: list[tuple[Pair, float, float, float, float]]) -> list[float]:
+        return D.ridge_fit([[1.0, x1, x2] for _, x1, x2, _, _ in rows], [y for _, _, _, y, _ in rows], 0.0)
+
+    @staticmethod
+    def _ols_t(rows: list[tuple[Pair, float, float, float, float]]) -> list[float]:
+        return D.ridge_fit([[1.0, x1] for _, x1, _, _, _ in rows], [y for _, _, _, y, _ in rows], 0.0)
+
+    def _fold_tp(self, mode: str) -> tuple[list[float], list[list[float]]]:
+        """Zero-leakage grouped LOO predictions of p18 under OLS on (ln Nm, ln kW) or (ln Nm)."""
+        rows = self._tp_data()
+        preds, coefs = [], []
+        for p, x1, x2, _, _ in rows:
+            train = [r for r in rows if r[0].sid not in p.group]
+            if mode.endswith("47"):
+                train = [r for r in train if D.value(self.truth(r[0]), 282) > 1.5]
+            elif mode.endswith("45"):
+                train = [r for r in train if r[0].sid not in (250, 252, 138)]
+            if mode.startswith("TP"):
+                c = self._ols_tp(train)
+                preds.append(math.exp(c[0] + c[1] * x1 + c[2] * x2))
+            else:
+                c = self._ols_t(train)
+                preds.append(math.exp(c[0] + c[1] * x1))
+            coefs.append(c)
+        self._fold_p18[mode] = preds
+        return preds, coefs
+
+    def _truth_sim(self) -> list[dict[str, float | None]]:
+        if self._truth_sims is None:
+            self._truth_sims = [S.metrics(S.accessor(self.truth(p))) for p in self.pairs]
+        return self._truth_sims
+
+    def _clean_bases(self) -> list[dict[int, float]]:
+        """Zero-leakage port VO3Ds for each pair: D.build() on the held-out context with
+        p18, p355 and p358 recomputed from the fold's multi-gear TP fit."""
+        if self._base_ports is None:
+            tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
+            bases = []
+            for p, p18 in zip(self.pairs, tp47):
+                ctx = self.context(p)
+                built, _ = D.build(ctx, feel="medoid")
+                merged = {**ctx.base, **built}
+                merged[18] = p18
+                ratios = [
+                    D.value(r["params"], 355) / D.value(r["params"], 18)
+                    for r in ctx.model.rows
+                    if D.value(r["params"], 18) > 0
+                ]
+                merged[355] = statistics.median(ratios) * p18
+                donor = ctx.drive_donor or ctx.host
+                p18_d = D.value(donor["params"], 18)
+                if p18_d > 0:
+                    merged[358] = D.value(donor["params"], 358) * p18 / p18_d
+                bases.append(merged)
+            self._base_ports = bases
+        return self._base_ports
+
+    def _sim_metrics_for(self, pid: int, vals: list[float]) -> list[dict[str, float | None]]:
+        return [S.metrics(S.accessor({**base, pid: v})) for base, v in zip(self._clean_bases(), vals)]
+
+    def _beh_compare(
+        self,
+        sims_by: dict[str, list[dict[str, float | None]]],
+        baseline: str,
+    ) -> dict[str, dict]:
+        ref = self._truth_sim()
+        base_sims = sims_by[baseline]
+        out: dict[str, dict] = {}
+        for name, sims in sims_by.items():
+            rec: dict = {}
+            parts = []
+            for key, is_log in (("60-100", True), ("60-150", True), ("v20", False), ("v60", False)):
+                errs, better, worse = [], 0, 0
+                for m, bm, r in zip(sims, base_sims, ref):
+                    mv, rv = m.get(key), r.get(key)
+                    if mv is None or rv is None or (is_log and (mv <= 0 or rv <= 0)):
+                        continue
+                    e = abs(math.log(mv / rv)) if is_log else abs(mv - rv)
+                    errs.append(e)
+                    bv = bm.get(key)
+                    if bv is not None and (not is_log or bv > 0):
+                        be = abs(math.log(bv / rv)) if is_log else abs(bv - rv)
+                        if e < be - 1e-9:
+                            better += 1
+                        elif e > be + 1e-9:
+                            worse += 1
+                if not errs:
+                    rec[key] = None
+                    parts.append(f"{key}: -")
+                    continue
+                med, mn = statistics.median(errs), statistics.mean(errs)
+                rec[key] = {"n": len(errs), "median": med, "mean": mn, "better": better, "worse": worse}
+                if is_log:
+                    parts.append(f"{key} {med:.3f}/{mn:.3f}[{len(errs)}]({better}+/{worse}-)")
+                else:
+                    parts.append(f"{key} {med:.1f}/{mn:.1f}({better}+/{worse}-)")
+            print(f"  {name:20s} (vs {baseline}): " + " | ".join(parts))
+            out[name] = rec
+        return out
+
+    def _param_report(
+        self,
+        pid: int,
+        preds: dict[str, list[float]],
+        idxs: list[int],
+        ref_keys: tuple[str, ...],
+        *,
+        use_log: bool = True,
+    ) -> dict[str, dict]:
+        truths = [D.value(self.truth(self.pairs[i]), pid) for i in idxs]
+        refs = {rk: [preds[rk][i] for i in idxs] for rk in ref_keys}
+        out: dict[str, dict] = {}
+        for name, vals in preds.items():
+            sub = [vals[i] for i in idxs]
+            mads = [
+                min(abs(v - t) / self.fold_scales(self.pairs[i].group)[pid], 10.0) for i, v, t in zip(idxs, sub, truths)
+            ]
+            beats = {
+                rk: sum(1 for v, t, r in zip(sub, truths, rv) if abs(v - t) < abs(r - t) - 1e-12)
+                for rk, rv in refs.items()
+            }
+            beats_s = " ".join(f">{rk} {c}/{len(idxs)}" for rk, c in beats.items())
+            if use_log:
+                logs = [abs(math.log(v / t)) for v, t in zip(sub, truths) if v > 0 and t > 0]
+                s = summary(logs)
+                print(
+                    f"  {name:20s} |log| med {s['median']:.4f} (IQR {s['p25']:.4f}..{s['p75']:.4f}) "
+                    f"mean {s['mean']:.4f} | MAD {statistics.mean(mads):.3f} | {beats_s}"
+                )
+                out[name] = {"log": s, "mad": statistics.mean(mads), "beats": beats}
+            else:
+                ae = [abs(v - t) for v, t in zip(sub, truths)]
+                logs = [abs(math.log(v / t)) for v, t in zip(sub, truths) if v > 0 and t > 0]
+                s_ae = summary(ae)
+                print(
+                    f"  {name:20s} MAE {s_ae['mean']:.5f} med {s_ae['median']:.5f} | "
+                    f"|log|({len(logs)}) {statistics.median(logs) if logs else 0.0:.3f} | "
+                    f"MAD {statistics.mean(mads):.3f} | {beats_s}"
+                )
+                out[name] = {
+                    "ae": s_ae,
+                    "log_median": statistics.median(logs) if logs else None,
+                    "log_n": len(logs),
+                    "mad": statistics.mean(mads),
+                    "beats": beats,
+                }
+        return out
+
+    def torque(self) -> None:
+        print("\n## #516 peak torque p18 (rule TP and legacy TORQUE_FIT)")
+        rows = self._tp_data()
+        tp48, c48 = self._fold_tp("TP48")
+        tp47, c47 = self._fold_tp("TP47")
+        tp45, _ = self._fold_tp("TP45")
+        t48, _ = self._fold_tp("T48")
+        t47, ct47 = self._fold_tp("T47")
+        bases = self._clean_bases()
+        preds: dict[str, list[float]] = {
+            "TP held-out (48)": tp48,
+            "TP held-out (47)": tp47,
+            "TP held-out (45)": tp45,
+            "TP shipped (in)": [D.torque_power_rule(p.car) for p in self.pairs],
+            "T held-out (48)": t48,
+            "T held-out (47)": t47,
+            "T shipped (in)": [H.TORQUE_FIT[0] * p.car.peak_torque[0] ** H.TORQUE_FIT[1] for p in self.pairs],
+            "host (H)": [],
+            "host x mass (M)": [],
+            "fleet shift (F)": [],
+            "fleet pred (A)": [],
+            "Forza derived": [],
+            "pace": [],
+        }
+        for p, base in zip(self.pairs, bases):
+            ctx = self.context(p)
+            cand = D.candidates(ctx, 18, {0: p.car.mass})
+            preds["host (H)"].append(cand["H"])
+            preds["host x mass (M)"].append(cand["M"])
+            preds["fleet shift (F)"].append(cand["F"])
+            preds["fleet pred (A)"].append(cand["A"])
+            preds["Forza derived"].append(S.derived_torque(p.car, S.accessor(base))[18])
+            ft = S.forza_times(p.media, self.dbs)
+            pair_obj = S.Pair(p.sid, p.media, p.order[0], self.truth(p), base, p.car, None, ft)
+            preds["pace"].append(S.pace_torque(pair_obj, base).get(18, cand["H"]))
+
+        b48 = self._ols_tp(rows)
+        b47 = self._ols_tp([r for r in rows if D.value(self.truth(r[0]), 282) > 1.5])
+        print(
+            f"full OLS 48: {tuple(round(x, 4) for x in b48)}; 47 (gears>1): {tuple(round(x, 4) for x in b47)}; shipped {D.TORQUE_POWER_FIT}"
+        )
+        print(
+            "fold range TP47: "
+            + ", ".join(f"{min(c[j] for c in c47):.4f}..{max(c[j] for c in c47):.4f}" for j in range(3))
+            + "; TP48: "
+            + ", ".join(f"{min(c[j] for c in c48):.4f}..{max(c[j] for c in c48):.4f}" for j in range(3))
+        )
+        print("parameter error (all 48 pairs):")
+        p48 = self._param_report(18, preds, list(range(len(self.pairs))), ("host (H)",))
+        idx47 = [i for i, p in enumerate(self.pairs) if D.value(self.truth(p), 282) > 1.5]
+        print(f"parameter error ({len(idx47)} multi-gear pairs, p282 > 1):")
+        p47 = self._param_report(18, preds, idx47, ("host (H)",))
+        print("handling_sim behaviour (48 pairs, varying p18 on fold base):")
+        sim_keys = (
+            "TP held-out (48)",
+            "TP held-out (47)",
+            "TP shipped (in)",
+            "T held-out (48)",
+            "T held-out (47)",
+            "T shipped (in)",
+            "host (H)",
+            "host x mass (M)",
+            "fleet shift (F)",
+            "fleet pred (A)",
+            "Forza derived",
+            "pace",
+        )
+        sims = {k: self._sim_metrics_for(18, preds[k]) for k in sim_keys}
+        beh = self._beh_compare(sims, "host (H)")
+        self.out["torque"] = {
+            "full_48": b48,
+            "full_47": b47,
+            "fold_tp48": [(min(c[j] for c in c48), max(c[j] for c in c48)) for j in range(3)],
+            "fold_tp47": [(min(c[j] for c in c47), max(c[j] for c in c47)) for j in range(3)],
+            "fold_t47": [(min(c[j] for c in ct47), max(c[j] for c in ct47)) for j in range(2)],
+            "params_48": p48,
+            "params_47": p47,
+            "sim": beh,
+        }
+
+    def p355(self) -> None:
+        print("\n## #516 engine inertia p355 (rule R)")
+        tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
+        preds: dict[str, list[float]] = {
+            "R (fold TP47)": [],
+            "host (H)": [],
+            "engine medoid": [],
+            "drive donor": [],
+            "drive donor x p18": [],
+            "host x mass (M)": [],
+            "fleet shift (F)": [],
+            "fleet pred (A)": [],
+            "fleet median": [],
+            "Forza inertia": [],
+        }
+        ratios_med = []
+        for p, p18 in zip(self.pairs, tp47):
+            ctx = self.context(p)
+            rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
+            mr = statistics.median(D.value(r["params"], 355) / D.value(r["params"], 18) for r in rows)
+            ratios_med.append(mr)
+            eng = D.feel_donor(ctx, D.FEEL_GROUPS["engine"])
+            drv = ctx.drive_donor or ctx.host
+            cand = D.candidates(ctx, 355, {0: p.car.mass, 18: p18})
+            p18_d = D.value(drv["params"], 18)
+            fi = S.forza_engine_inertia(p.media, self.dbs)
+            preds["R (fold TP47)"].append(mr * p18)
+            preds["host (H)"].append(cand["H"])
+            preds["engine medoid"].append(D.value(eng["params"], 355))
+            preds["drive donor"].append(D.value(drv["params"], 355))
+            preds["drive donor x p18"].append(D.value(drv["params"], 355) * p18 / p18_d if p18_d > 0 else cand["H"])
+            preds["host x mass (M)"].append(cand["M"])
+            preds["fleet shift (F)"].append(cand["F"])
+            preds["fleet pred (A)"].append(cand["A"])
+            preds["fleet median"].append(statistics.median(D.value(r["params"], 355) for r in rows))
+            preds["Forza inertia"].append(fi * S.RPM / (S.IMPULSE * p.car.drive_radius) if fi else cand["H"])
+
+        print(f"fold median p355/p18 ratio: {min(ratios_med):.6e}..{max(ratios_med):.6e}")
+        print("parameter error (all 48 pairs):")
+        p48 = self._param_report(355, preds, list(range(len(self.pairs))), ("host (H)", "engine medoid"))
+        idx47 = [i for i, p in enumerate(self.pairs) if D.value(self.truth(p), 282) > 1.5]
+        print(f"parameter error ({len(idx47)} multi-gear pairs):")
+        p47 = self._param_report(355, preds, idx47, ("host (H)", "engine medoid"))
+        print("handling_sim behaviour (48 pairs, varying p355 on fold base):")
+        sims = {k: self._sim_metrics_for(355, vals) for k, vals in preds.items()}
+        beh = self._beh_compare(sims, "engine medoid")
+        self.out["p355"] = {
+            "ratio_range": (min(ratios_med), max(ratios_med)),
+            "params_48": p48,
+            "params_47": p47,
+            "sim": beh,
+        }
+
+    def p358(self) -> None:
+        print("\n## #516 engine friction p358 (drivetrain donor x p18 ratio)")
+        tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
+        preds: dict[str, list[float]] = {
+            "donor x p18": [],
+            "donor unscaled": [],
+            "host (H)": [],
+            "host x p18": [],
+            "engine medoid": [],
+            "medoid x p18": [],
+            "R (fleet ratio)": [],
+            "host x mass (M)": [],
+            "fleet shift (F)": [],
+            "fleet pred (A)": [],
+            "fleet median": [],
+        }
+        for p, p18 in zip(self.pairs, tp47):
+            ctx = self.context(p)
+            rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
+            mr = statistics.median(D.value(r["params"], 358) / D.value(r["params"], 18) for r in rows)
+            eng = D.feel_donor(ctx, D.FEEL_GROUPS["engine"])
+            drv = ctx.drive_donor or ctx.host
+            cand = D.candidates(ctx, 358, {0: p.car.mass, 18: p18})
+            p18_d = D.value(drv["params"], 18)
+            p18_h = D.value(ctx.host["params"], 18)
+            p18_m = D.value(eng["params"], 18)
+            preds["donor x p18"].append(D.value(drv["params"], 358) * p18 / p18_d if p18_d > 0 else cand["H"])
+            preds["donor unscaled"].append(D.value(drv["params"], 358))
+            preds["host (H)"].append(cand["H"])
+            preds["host x p18"].append(cand["H"] * p18 / p18_h if p18_h > 0 else cand["H"])
+            preds["engine medoid"].append(D.value(eng["params"], 358))
+            preds["medoid x p18"].append(D.value(eng["params"], 358) * p18 / p18_m if p18_m > 0 else cand["H"])
+            preds["R (fleet ratio)"].append(mr * p18)
+            preds["host x mass (M)"].append(cand["M"])
+            preds["fleet shift (F)"].append(cand["F"])
+            preds["fleet pred (A)"].append(cand["A"])
+            preds["fleet median"].append(statistics.median(D.value(r["params"], 358) for r in rows))
+
+        print("parameter error (all 48 pairs):")
+        p48 = self._param_report(358, preds, list(range(len(self.pairs))), ("host (H)", "engine medoid"))
+        idx47 = [i for i, p in enumerate(self.pairs) if D.value(self.truth(p), 282) > 1.5]
+        print(f"parameter error ({len(idx47)} multi-gear pairs):")
+        p47 = self._param_report(358, preds, idx47, ("host (H)", "engine medoid"))
+        print("handling_sim behaviour (48 pairs, varying p358 on fold base):")
+        sims = {k: self._sim_metrics_for(358, vals) for k, vals in preds.items()}
+        beh_med = self._beh_compare(sims, "engine medoid")
+        print("donor x p18 head-to-head against host (H) and donor unscaled:")
+        h2h = {}
+        for ref_name in ("host (H)", "donor unscaled", "host x p18"):
+            h2h[ref_name] = self._beh_compare({"donor x p18": sims["donor x p18"], ref_name: sims[ref_name]}, ref_name)[
+                "donor x p18"
+            ]
+        self.out["p358"] = {"params_48": p48, "params_47": p47, "sim_vs_medoid": beh_med, "head_to_head": h2h}
+
+    def drag(self) -> None:
+        print("\n## #516 aerodynamic drag p509 (rule M)")
+        preds: dict[str, list[float]] = {
+            "host x mass (M)": [],
+            "host (H)": [],
+            "3-host median (N)": [],
+            "fleet shift (F)": [],
+            "fleet pred (A)": [],
+            "fleet median": [],
+            "Forza drag": [],
+        }
+        for p in self.pairs:
+            ctx = self.context(p)
+            cand = D.candidates(ctx, 509, {0: p.car.mass})
+            hv = cand["H"]
+            preds["host x mass (M)"].append(cand.get("M", hv))
+            preds["host (H)"].append(hv)
+            preds["3-host median (N)"].append(cand.get("N", hv))
+            preds["fleet shift (F)"].append(cand.get("F", hv))
+            preds["fleet pred (A)"].append(cand.get("A", hv))
+            preds["fleet median"].append(statistics.median(D.value(r["params"], 509) for r in ctx.model.rows))
+            preds["Forza drag"].append(p.car.drag * S.LBF_MPH2 / S.IMPULSE)
+
+        print("parameter error (all 48 pairs):")
+        p48 = self._param_report(509, preds, list(range(len(self.pairs))), ("host (H)",), use_log=False)
+        print("handling_sim behaviour (48 pairs, varying p509 on fold base):")
+        sims = {k: self._sim_metrics_for(509, vals) for k, vals in preds.items()}
+        beh = self._beh_compare(sims, "host (H)")
+        stalls = {}
+        for name, sim_list in sims.items():
+            stalls[name] = sum(
+                1 for base, m in zip(self._clean_bases(), sim_list) if m["v60"] < 0.90 * S.accessor(base)(160)
+            )
+        print("pairs with v60 < 0.90 x p160:", stalls)
+        self.out["drag"] = {"params_48": p48, "sim": beh, "stalls_90pct": stalls}
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--only", default="inertia,cog,weight,split,rules", help="comma list: inertia,cog,weight,split,rules"
+        "--only",
+        default="inertia,cog,weight,split,torque,p355,p358,drag,rules",
+        help="comma list: inertia,cog,weight,split,torque,p355,p358,drag,rules",
     )
     parser.add_argument("--json", type=Path)
     parser.add_argument("--reuse", action="store_true", help="the folds of the last run (out/handling-heldout.pickle)")
@@ -769,6 +1164,10 @@ def main(argv: list[str] | None = None) -> None:
             "cog": study.cog,
             "weight": study.balance,
             "split": study.split,
+            "torque": study.torque,
+            "p355": study.p355,
+            "p358": study.p358,
+            "drag": study.drag,
             "rules": study.selection,
         }
         for name in args.only.split(","):

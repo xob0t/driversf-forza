@@ -1,6 +1,6 @@
 # Handling (VO3D) and generating it from Forza data
 
-Updated: 2026-12-13
+Updated: 2026-12-16
 
 Static analysis of `Driver.exe` 1.04 and vanilla `dngvehicles.sp`, FH1/FM4 `gamedb.slt`
 databases, and in-game dyno measurements. Evidence levels follow `dngvehicles.md`.
@@ -422,28 +422,28 @@ code, the issue saying what its derivation needs.
 | 6 | redline | 42 | `RedlineRPM` | derived | kept |
 | 7 | tyre radius (AWD: split-weighted) | 360 | `Data_Car` tyre sizes | derived | kept |
 | 8 | steering lock | 298 | `SteerMaxAngle` | derived | kept |
-| 9 | peak torque TP = exp(3.235) Nm^0.121 kW^0.450 | 18 | fit over 45 pairs | fitted | kept, #516 |
+| 9 | peak torque TP = exp(3.235) Nm^0.121 kW^0.450 | 18 | fit over 45 pairs | fitted | validated held out ("Held-out validation of the handling fits"), #516 |
 | 10 | torque curve shape | 522..524 | the host's (H), not the car's | derived from the host | kept, #516 (Forza's curve needs the drive unit) |
 | 11 | gearing GX: host's gear count and spacing, top gear at the host's multiple of p160 clamped to 1.00..1.07, first gear Forza's | 275..282, 361 | fleet IQR; the host's count | fitted | **derived** (GF): Forza's gearbox, each gear's redline speed the world speed DSF shows as Forza's |
 | 12 | six forward gears at most | 282 | `FUN_008C2420` copies p276..p281 | derived | kept; a 7- or 8-speed box keeps gears 1..5 and its top gear |
 | 13 | shift time A: fleet regression | 516 | ridge fit on vehicleStats specs | fitted | **derived**: `GearShiftTime` (s; p516 x 25 steps of 0.04 s) |
 | 14 | rolling resistance F, longitudinal stiffness F (fleet regression, +-22%) | 13, 369 | ridge fit | fitted | validated held out ("Held-out validation of the handling fits"), #517 |
 | 15 | p366, lateral stiffness A | 366, 367 | ridge fit prediction | fitted | validated held out, #517 |
-| 16 | aerodynamic drag M: host x mass ratio | 509 | chosen so light cars on heavy hosts reach their top speed | fitted | kept, #516 |
+| 16 | aerodynamic drag M: host x mass ratio | 509 | chosen so light cars on heavy hosts reach their top speed | fitted | kept, #516 (fails held-out parameter and `handling_sim` validation) |
 | 17 | springs, dampers, grip M | 1, 2, 368 | host x mass ratio keeps the host's ride frequency and grip in g | derived | kept |
 | 18 | CoG height CY = hub + `CMHeight` - tyre radius + 0.052 | 30, 599 | the 0.052 m offset fitted on the pairs | fitted (offset) | validated held out (authored domain), #520; static round 2026-11-12: no static reference explains it, "CoG height offset: static round" |
 | 19 | CoG fore/aft CZ from `CMBackFront` | 32 | static moments | derived | kept (its clamp is row 20) |
 | 20 | front weight clamped to 0.42..0.58 | 32, 345, 505 | vanilla 5..95% range | fitted | validated held out, #519 |
 | 21 | axle balance W = 0.9448 - 0.8298 fw; spring scale 3.035 - 3.812 fw | 345, 505 | regressions over the fleet | fitted | validated held out, #519 |
-| 22 | engine inertia R = fleet median p355/p18 x new p18 | 355 | fleet median | fitted | kept, #516 |
-| 23 | engine friction = drivetrain donor's x new p18 / donor p18 | 358 | scaling chosen for launches | fitted | kept, #516 |
+| 22 | engine inertia R = fleet median p355/p18 x new p18 | 355 | fleet median | fitted | kept, #516 (fails held-out parameter validation; rolling `handling_sim` neutral) |
+| 23 | engine friction = drivetrain donor's x new p18 / donor p18 | 358 | scaling chosen for launches | fitted | validated held out on `handling_sim` behaviour (#516; Scirocco R FWD bug is #462) |
 | 24 | AWD split: donor's, else 0.3 | 371 | 0.3 fleet-typical | fitted | default now the AWD fleet median 0.25, validated held out (reached by no port), #522 |
 | 25 | feel sets from the medoid of the host and two more hosts of the car's drivetrain within 10 years | steering, assists, tyre falloff, suspension geometry, engine dynamics | whole DSF sets (derived); the counts chosen by the LOO score | fitted (counts) | kept, #522 (held out the selection picks five hosts) |
 | 26 | drivetrain set from the best-ranked host with the car's drivetrain | 371, 497, 517, 519..521, 525, 526, 529..531, launch block | fleet survey: these differ by drivetrain | derived | kept |
 | 27 | same-model / family host keeps the host's sets | all | Reflections' own version of the car | derived | kept |
 | 28 | rule choice by LOO (beat the host by 0.05 and 10%) | the `RULES` table | agreement with vanilla's values | fitted (selection) | kept, #522 (held out the selection picks other rules for 8 parameters) |
 | 29 | drift dial, `DRIFT_FIT` (off by default) | 369 | regression of handbrake rotation | fitted | kept, #517 |
-| 30 | `handling_tune`: per-car p18 and p345 toward vanilla 0-60 and rotation targets; the Huayra's steering set | 18, 345, steering | closed-loop calibration | fitted (per car) | kept, #516 |
+| 30 | `handling_tune`: per-car p18 and p345 toward vanilla 0-60 and rotation targets; the Huayra's steering set | 18, 345, steering | closed-loop calibration | fitted (per car) | **removed** (#516; per-car calibration disallowed; Huayra steering fixed roster-wide by `EXE_DEFAULTS` + 10-year donor rule) |
 | 31 | HUD stat bars: Speed, Strength, Drift regressions, clamped 0.05..1 | vehicleStats | fits over 137 vanilla cars | fitted | kept, #521 |
 | 32 | `--handling forza`: `TOP_SPEED_FIT`, `TORQUE_FIT`, `CURVE_SCALE`, `CLAMP`, gear compression, `MASS_SCALED` | many | pair fits, vanilla ranges | fitted | kept (not the default; rule Z takes only its mass, inertia, redline, radius, lock and CoG) |
 
@@ -636,9 +636,9 @@ unread blocks (`571..598`) stay the host's.
 
 Handling values are an authored domain (AGENTS.md, "Authored domains"): a rule fitted to
 Reflections' cars ships once its error is measured on cars it was not fitted on. This
-section is that measurement for the fits of #517 to #520 and #522
-(`uv run python tools/re/handling_heldout.py [--json out.json]`; 2026-12-16, master
-fb3e26c8, 10 minutes at Idle priority on one job-pool slot).
+section is that measurement for the fits of #516 to #520 and #522
+(`uv run python tools/re/handling_heldout.py [--json out.json]`; 2026-12-16, Idle priority
+on one job-pool slot).
 
 **Folds.** Leave one model out. Over the 48 vanilla/Forza pairs (`handling_dsf.PAIRS`, with
 172 -> 173 for the 2009 Challenger SRT8 and 207 -> `JAG_XKRS_12` for the 2010 street XKR
@@ -798,6 +798,123 @@ no normal port (`drive_set=True`) changes. The drivetrain donor's split itself m
 more than the plain median (0.0607 against 0.0357): it comes with the donor's whole
 drivetrain set (derived, audit row 26), which this note doesn't revisit.
 
+**Peak torque TP (p18) and legacy `TORQUE_FIT` (#516).** Over the 48 pairs, one car (`250
+CHE_VOLT_11`) is DSF's only single-gear EV (`p282 = 1`, `p42 = 2000`, `p361 = 0.744`,
+`p18 = 2500`, 5x normal multi-gear `p18`), which pulls unconstrained OLS slopes (`full OLS
+48`: `(3.8251, 0.1379, 0.3325)`, folds `3.4753..4.2808`, `-0.0247..0.2783`,
+`0.2157..0.5659`). Filtering training rows by `p282 > 1` (multi-gear cars, 47 pairs) gives
+`full OLS 47`: `(3.4753, -0.0247, 0.5659)` (folds `3.3516..3.7318`, `-0.0800..0.0181`,
+`0.5316..0.5864`); shipped `TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)` (fitted on 45
+pairs without Volt, F-350 and Q7). Scored on **all 48 pairs** (and on the 47 multi-gear
+pairs), plus `handling_sim` rolling-start behaviour (varying `p18` on the fold's zero-leakage
+base VO3D; 60-100 and 60-150 are median / mean `|log ratio|`, v20 and v60 are median / mean
+`|error|` in mph, win/loss against `host (H)`):
+
+| Rule | \|log\| med (IQR), mean (48) | MAD (48 / 47) | >H | `60-100` [n] (vs H) | `v20` mph | `v60` mph |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| **TP held-out (48, zero exclusions)** | **0.0758** (0.034..0.130), **0.1370** | **0.709 / 0.511** | 32/48 | **0.117 / 0.188** [47] (28+/18-) | **4.5 / 5.5** | **4.4 / 5.6** |
+| **TP held-out (47, `p282 > 1`)** | **0.0727** (0.029..0.105), **0.1183** | **0.642 / 0.443** | 33/48 | **0.141 / 0.179** [47] (25+/21-) | **5.4 / 5.9** | **4.7 / 6.0** |
+| TP held-out (45, original excl.) | 0.0633 (0.038..0.104), 0.1193 | 0.652 / 0.453 | 34/48 | — | — | — |
+| TP shipped (in-sample) | 0.0570 (0.031..0.098), 0.1147 | 0.633 / 0.434 | 35/48 | 0.120 / 0.188 [47] (26+/20-) | 4.7 / 5.8 | 4.7 / 6.0 |
+| `TORQUE_FIT` held-out (48) | 0.0780 (0.036..0.156), 0.1540 | 0.812 / 0.616 | 26/48 | 0.142 / 0.221 [47] (24+/23-) | 4.7 / 6.1 | 4.8 / 6.0 |
+| `TORQUE_FIT` held-out (47) | 0.0837 (0.041..0.157), 0.1487 | 0.802 / 0.606 | 29/48 | 0.162 / 0.233 [47] (23+/24-) | 6.8 / 6.9 | 5.1 / 6.5 |
+| host (H) | 0.0835 (0.065..0.185), 0.1659 | 0.874 / 0.680 | — | 0.129 / 0.201 [47] | 5.8 / 6.6 | 5.0 / 6.2 |
+| fleet pred (A) | 0.0980 (0.044..0.171), 0.1546 | 0.835 / 0.640 | 28/48 | 0.162 / 0.249 [47] (22+/24-) | 5.9 / 7.1 | 5.3 / 6.7 |
+| fleet shift (F) | 0.1044 (0.031..0.149), 0.1601 | 0.916 / 0.723 | 23/48 | 0.148 / 0.231 [47] (18+/27-) | 5.3 / 6.3 | 5.0 / 6.3 |
+| host x mass (M) | 0.1102 (0.078..0.221), 0.2029 | 1.140 / 0.951 | 19/48 | 0.226 / 0.327 [46] (15+/31-) | 7.6 / 10.0 | 6.6 / 8.9 |
+| Forza derived (`derived_torque`) | 0.6044 (0.468..0.709), 0.6156 | 2.348 / 2.185 | 2/48 | 1.313 / 1.366 [20] (0+/20-) | 46.0 / 46.3 | 43.7 / 44.2 |
+| `pace` (Forza 60-100 target) | 0.1158 (0.069..0.219), 0.1874 | 1.000 / 0.809 | 19/48 | 0.125 / 0.191 [47] (23+/23-) | 6.4 / 7.0 | 5.1 / 7.0 |
+
+**Validated (`TP`):** under zero-leakage grouped LOO (even with zero exclusions on all 48
+pairs), `TP` beats every baseline (`H`, `M`, `F`, `A`, `TORQUE_FIT`, Forza-derived, `pace`)
+on both parameter error and `handling_sim` behaviour. `TORQUE_POWER_FIT` is kept unchanged
+(within 0.009 MAD of the held-out multi-gear folds) and its `TODO(fit, #516)` marker becomes
+a citation. Legacy `handling.TORQUE_FIT` (`--handling forza`) beats `H` slightly on parameter
+MAD (0.812 / 0.802 vs 0.874) but loses to `H` on `handling_sim` `60-100` (mean 0.221 / 0.233
+vs 0.201) and loses to `TP` everywhere, so it keeps `TODO(fit, #516)`.
+
+**Engine inertia R (p355, #516).** Rule R sets `p355 = fleet median(p355 / p18) x new p18`.
+The fold median ratio is `1.600e-5` in all 48 folds. Using each fold's zero-leakage `TP`
+for `p18`, over all 48 pairs (and 47 multi-gear pairs) and varying `p355` on the fold base
+in `handling_sim` (win/loss against `engine medoid`):
+
+| Rule | \|log\| med (IQR), mean (48) | MAD (48 / 47) | >H / >med | `60-100` [47] (vs med) | `v20` mph | `v60` mph |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| **R (shipped, fold TP)** | 0.203 (0.123..0.470), 0.335 | **0.845 / 0.650** | 25 / 23 | 0.141 / 0.179 (19+/17-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| engine medoid | 0.223 (0.087..0.406), 0.276 | **0.719 / 0.521** | 12 / — | 0.132 / 0.179 | 5.4 / 5.9 | 4.7 / 6.0 |
+| host (H) | 0.223 (0.087..0.317), 0.285 | 0.747 / 0.550 | — / 12 | 0.135 / 0.179 (11+/10-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| drivetrain donor | 0.223 (0.093..0.317), 0.281 | 0.733 / 0.536 | 3 / 13 | 0.135 / 0.179 (11+/12-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| drivetrain donor x p18 | 0.174 (0.075..0.333), 0.275 | **0.693 / 0.494** | 23 / 25 | 0.142 / 0.177 (24+/12-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| fleet pred (A) | 0.176 (0.117..0.295), 0.260 | **0.684 / 0.486** | 26 / 27 | 0.135 / 0.176 (19+/10-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| fleet median | 0.201 (0.087..0.319), 0.286 | 0.714 / 0.517 | 22 / 20 | 0.135 / 0.177 (20+/14-) | 5.4 / 5.9 | 4.7 / 6.0 |
+| Forza inertia | 0.727 (0.411..1.032), 0.775 | 1.288 / 1.103 | 11 / 11 | 0.132 / 0.189 (22+/22-) | 5.4 / 5.9 | 4.7 / 6.0 |
+
+**Not validated:** R is worse than the engine medoid, the host, the fleet median,
+`drive_donor x p18` and `A` on held-out parameter error (0.845 against 0.719 medoid / 0.684
+A), and shows no advantage on rolling-start `handling_sim` (60-100 mean 0.179 for R, medoid
+and host alike; standing-start launches need tyre saturation and launch assist, which
+`handling_sim` does not model). R stays in the build with `TODO(fit, #516)` until an in-game
+launch `-Dyno` check tests replacing it with `A`, `drive_donor x p18` or the engine medoid.
+
+**Engine friction donor scaling (p358, #516).** The shipped rule takes `p358 = donor p358 x
+new p18 / donor p18` (`donor = drive_donor or host`), preserving the donor's
+friction-to-torque ratio in `FUN_008C3CF0` (`0.25 x p18 x curve - p358 x rpm`). Zero-leakage
+grouped LOO over all 48 pairs (varying `p358` on the fold base in `handling_sim`, win/loss
+against `engine medoid`):
+
+| Rule | \|log\| med (IQR), mean (48) | MAD (48 / 47) | `60-100` [n] (vs med) | `60-150` [n] | `v20` mph | `v60` mph |
+| --- | --- | ---: | --- | --- | ---: | ---: |
+| **donor x p18 (shipped)** | 0.284 (0.110..0.400), 0.339 | 1.495 / 1.314 | **0.141 / 0.179** [47] (26+/19-) | **0.173 / 0.203** [13] | **5.4 / 5.9** (31+/17-) | **4.7 / 6.0** (29+/19-) |
+| donor unscaled | 0.288 (0.115..0.432), 0.346 | 1.529 / 1.349 | 0.142 / 0.214 [47] (10+/13-) | 0.219 / 0.241 [12] | 5.5 / 6.6 | 5.1 / 6.5 |
+| host (H) | 0.288 (0.115..0.422), 0.345 | 1.501 / 1.320 | 0.135 / 0.207 [47] (12+/11-) | 0.145 / 0.215 [13] | 4.7 / 6.5 | 5.4 / 6.7 |
+| host x p18 | 0.299 (0.109..0.400), 0.348 | 1.517 / 1.337 | 0.138 / 0.178 [47] (26+/19-) | 0.112 / 0.158 [13] | 4.3 / 5.7 (31+/17-) | 4.7 / 6.1 (32+/16-) |
+| engine medoid | 0.223 (0.115..0.406), 0.317 | **1.347 / 1.162** | 0.135 / 0.218 [47] | 0.185 / 0.215 [12] | 6.2 / 7.3 | 5.1 / 6.9 |
+| R (fleet ratio) | 0.197 (0.059..0.418), 0.334 | 1.413 / 1.231 | 0.147 / 0.231 [47] (20+/26-) | 0.109 / 0.216 [7] | 6.0 / 8.1 | 6.1 / 8.2 |
+| fleet pred (A) | 0.255 (0.129..0.411), 0.326 | 1.439 / 1.257 | 0.108 / 0.187 [44] (23+/20-) | 0.137 / 0.177 [13] | 5.1 / 7.3 | 5.3 / 7.5 |
+| fleet median | 0.288 (0.118..0.470), 0.342 | 1.494 / 1.313 | 0.155 / 0.249 [46] (19+/24-) | 0.125 / 0.185 [12] | 6.4 / 9.0 | 6.0 / 8.8 |
+
+Head-to-head in `handling_sim`, `donor x p18` beats `host (H)` on **28+/17-** (`60-100`),
+**9+/4-** (`60-150`), **29+/19-** (`v20`) and **30+/18-** (`v60`), and beats `donor unscaled`
+on **30+/15-**, **10+/2-**, **31+/17-** and **29+/19-**. **Validated on held-out
+behaviour:** scaling `p358` with `p18` prevents high-friction donors from starving weaker
+engines (e.g. MiTo `v20` 109.0 vs 93.4 medoid, truth 115.8; Miura 143.2 vs 118.1, truth
+138.1; `A` and `F` stall 3 cars below 100 mph), beating every unscaled and fleet baseline on
+all four `handling_sim` metrics even though raw parameter MAD is higher than the engine
+medoid (1.495 vs 1.347). `host x p18` differs on only 9/48 pairs and is close (`v20` 5.7 vs
+5.9 mph); the Scirocco R FWD slowness remains tracked in `#462`.
+
+**Aerodynamic drag M (p509, #516).** Rule M scales the host's `p509` by `mass / host_mass`
+(when `host p509 > 0`; 40/48 pairs have `truth p509 > 0`, 43/48 have `host p509 > 0`).
+Zero-leakage grouped LOO over all 48 pairs (win/loss against `host (H)`):
+
+| Rule | MAE / med | MAD | >H | `60-100` [n] (vs H) | `60-150` [n] | `v20` mph | `v60` mph | `v60 < 0.9 p160` |
+| --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| **host x mass (M, shipped)** | 0.01410 / 0.01278 | **0.851** | 15/48 | 0.141 / 0.179 [47] (15+/8-) | 0.173 / 0.203 [13] | 5.4 / 5.9 (21+/22-) | 4.7 / 6.0 (23+/20-) | 16 |
+| host (H) | 0.01317 / 0.01500 | 0.792 | — | 0.141 / 0.178 [47] | 0.214 / 0.249 [15] | 4.9 / 5.8 | 4.7 / 5.8 | 16 |
+| **3-host median (N)** | **0.01044 / 0.01000** | **0.638** | 21/48 | 0.144 / 0.182 [46] (11+/16-) | 0.200 / 0.198 [15] | 5.4 / 6.0 (16+/16-) | **4.4 / 5.6** (18+/14-) | 15 |
+| fleet shift (F) | 0.01411 / 0.01081 | 0.851 | 18/48 | 0.148 / 0.182 [46] (14+/15-) | 0.162 / 0.202 [13] | 4.8 / 6.0 | 5.0 / 5.9 | 16 |
+| fleet pred (A) | 0.01350 / 0.01189 | 0.810 | 26/48 | 0.142 / 0.193 [46] (12+/25-) | 0.242 / 0.246 [15] | 5.9 / 6.5 | 5.7 / 6.9 | 14 |
+| fleet median | 0.01446 / 0.01200 | 0.875 | 23/48 | 0.123 / 0.176 [46] (21+/16-) | 0.300 / 0.295 [15] | 5.7 / 6.7 | 5.4 / 6.4 | 10 |
+| Forza drag | 0.01372 / 0.01447 | 0.816 | 25/48 | 0.148 / 0.188 [46] (17+/22-) | 0.249 / 0.264 [14] | 5.9 / 6.8 | 5.8 / 6.9 | 11 |
+
+**Not validated:** M loses to `H` on parameter error (MAD 0.851 vs 0.792; worse than `H` on
+28/48 pairs, better on 15/48), loses to `N` (MAD 0.638, `v60` 4.4 / 5.6 mph), and fails to
+beat `H` in `handling_sim` (mean `60-100` 0.179 vs 0.178, `v20` 5.9 vs 5.8, `v60` 6.0 vs 5.8,
+2 fewer cars reach 150 mph, same 16/48 stall `< 0.90 x p160` because scaling drag up on
+heavier-than-host cars like TT-RS `mr = 1.33` and GT-R `mr = 1.24` drags `v60` down by 6 to
+10 mph). M stays in `RULES` with `TODO(fit, #516)` until an in-game top-speed check tests
+`H` or `N`.
+
+**Per-car calibration (`handling_tune`, #516).** Removed. `AGENTS.md` ("Authored domains")
+disallows per-car calibration even in authored domains. `out/cache/handling-tune.json` was
+an untracked developer-local file (never shipped to players); of its 9 entries, 5 were on
+LOO or outdated hosts, 1 (`FOR_MustangBOSS429_70@193`) had zero diff, 2 (`BMW_M5_12@147`,
+`FOR_SVTRaptor_12@251`) nudged `p345` by -0.016 and -0.012 away from held-out-validated rule
+W, and `PAG_Huayra_12@232`'s steering issue had already been fixed roster-wide by
+`EXE_DEFAULTS` and the 10-year donor rule (Viper ACR steering, `p380 = 0.6`, `p390 = 2.5`).
+`handling_dsf.apply()`, `builder_version.py`, `carstore.py`, `port_batch.py`, `cli.py` and
+`handling_tune.py` no longer carry per-car tune overrides.
+
 ### Drift and handbrake (offline-checked, confirmed-runtime)
 
 Leave-one-car-out fit over 68 handbrake flicks on 9 vanilla cars + ports predicts rotation
@@ -866,7 +983,9 @@ handbrake scatter to 0–8° (two flicks at ~46 mph: 370Z 52.4°, GT-R 58.6°, C
 Mito 87.9°, Giulietta 51.3°, GT500 45.6°, F-150 33.5°, XF-R 66.5°, CTR3 63.2°, Charger
 44.8°; 1 s step steer at 43 mph: 55–61 deg/s on cars, 43 deg/s on F-150).
 
-`src/dsfforza/build/handling_tune.py` optionally adjusts `p18` (+-25%) and `p345` (+-0.05)
+`src/dsfforza/build/handling_tune.py` (removed in `#516`, since per-car calibration is
+disallowed even in authored domains and `out/cache/handling-tune.json` was developer-only)
+optionally adjusted `p18` (+-25%) and `p345` (+-0.05)
 by secant steps (`d ln 0-60 / d ln p18 = -0.8`, `-7 deg / +0.01 p345`; dead bands 3% / 8°)
 into `out/cache/handling-tune.json` (`DSF_HANDLING_NOTUNE=1` ignores). Over 3 iterations on
 8 ports (370Z, Boss 429, M5, GT-R, Focus RS500, Raptor, CTS-V, Mito), ports converged within

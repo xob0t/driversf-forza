@@ -376,7 +376,12 @@ RULES: dict[int, str] = {
     368: "M",
     369: "F",
     516: "Z",
-    509: "M",  # TODO(fit, #516): drag scaled by mass, not from the car
+    # TODO(fit, #516): drag scaled by mass, not from the car. Fails held-out validation
+    # (research/handling.md, "Held-out validation of the handling fits"): MAD error 0.851
+    # against 0.792 for host (H) and 0.638 for 3-host median (N) (nearer than H on 15/48),
+    # and in handling_sim v20/v60 mean error 5.9/6.0 mph vs 5.8/5.8 for H and 6.0/5.6 for N
+    # (same 16/48 stalling < 0.90 x p160). Kept until an in-game top-speed check replaces it.
+    509: "M",
     361: "GF",
     32: "CZ",
     30: "CY",
@@ -406,10 +411,16 @@ COG_HEIGHT_OFFSET = 0.052
 SAME_MODEL_RULES: dict[int, str] = {361: "GH", 32: "CH", 298: "Z"}
 
 
-# p18 from peak torque AND power (Forza curve, Nm and kW): fitted on the 45 pairs (the
-# Volt, F-350 and Q7 left out). Leave-one-out |log error|: median 0.060, 75th
-# percentile 0.102, against 0.075 / 0.175 for the torque-only rule 14.7 x Nm^0.621.
-TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)  # TODO(fit, #516)
+# p18 from peak torque and power (Forza curve, Nm and kW): fitted on the 45 pairs (the
+# Volt, F-350 and Q7 left out). Handling values are an authored domain (AGENTS.md). Held
+# out (research/handling.md, "Held-out validation of the handling fits", #516): refitted
+# without each pair's model over all 48 pairs (and over the 47 multi-gear pairs, p282 > 1,
+# excluding DSF's 1-gear EV Volt), |log error| median 0.0758 / 0.0727 (mean 0.1370 / 0.1183,
+# MAD 0.709 / 0.642, nearer than host on 32 / 33 of 48; shipped in-sample 0.0570 / 0.1147 /
+# 0.633), against 0.0835 / 0.1659 / 0.874 for the host, 0.0980 / 0.1546 / 0.835 for fleet
+# prediction A, 0.6044 / 2.348 for Forza-derived torque, and 0.1158 / 1.000 for pace; in
+# handling_sim 60-100 mean 0.188 / 0.179 and v20 5.5 / 5.9 mph vs 0.201 / 6.6 for the host.
+TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)
 
 
 def torque_power_rule(car: H.ForzaCar) -> float:
@@ -702,17 +713,24 @@ def build(
     # vanilla cars' values (GT-R 0.0103 vs 0.009, Mito 0.0052 vs 0.005).
     if engine_scale and not ctx.same_model:
         # Engine inertia (launch): the fleet's median ratio to p18 x new p18 (rule R).
-        # TODO(fit, #516): R and the friction scaling below follow p18's fit.
+        # TODO(fit, #516): fails held-out validation (research/handling.md, "Held-out
+        # validation of the handling fits"): fold ratio is 1.60e-5 in every fold, MAD error
+        # 0.845 (|log| mean 0.335) against 0.719 (0.276) for the engine medoid, 0.747 (0.285)
+        # for the host, 0.693 for drive_donor x p18 and 0.684 for fleet prediction A; in
+        # handling_sim rolling 60-100 mean is 0.179 for R, medoid and host alike. Kept until
+        # an in-game launch (-Dyno) check tests the alternatives.
         c = candidates(ctx, 355, new)
         if "R" in c:
             put(355, c["R"], "R: fleet median ratio to p18 x new p18")
         # Engine friction: the drivetrain donor's (best-ranked host with the car's
-        # drivetrain), x new p18 / donor p18. The fleet ratio (R) gave the 370Z and the
-        # GT-R 50 to 90% more friction than their vanilla cars and cost them 1.5 to 2 s to
-        # 100 mph; the engine-set medoid gave the Mito a 1971-style
-        # Fiat 500's 0.0055 against its own 0.003, and a weak engine can't afford it
-        # (Mito with the vanilla engine set: 0-60 9.5 -> 6.6 s). Over
-        # the 48 pairs the drivetrain donor is as close as the medoid (1.199 vs 1.201).
+        # drivetrain), x new p18 / donor p18, preserving the donor's friction-to-torque
+        # ratio in FUN_008C3CF0 (0.25 x p18 - p358 x rpm). Held out on straight-line
+        # behaviour (research/handling.md, "Held-out validation of the handling fits", #516):
+        # in handling_sim over all 48 pairs it beats every unscaled and fleet baseline on
+        # 60-100 mean 0.179 (vs 0.218 engine medoid, 26+/19-; 0.214 unscaled donor, 30+/15-;
+        # 0.207 host, 28+/17-; 0.231 R; 0.187 A with 3 stalling <100 mph), v20 5.9 mph (vs
+        # 7.3 medoid, 31+/17-; 6.6 donor; 6.5 host) and v60 6.0 mph (vs 6.9 / 6.5 / 6.7),
+        # though raw parameter MAD is 1.495 vs 1.347 medoid (Scirocco R FWD bug is #462).
         donor = ctx.drive_donor or ctx.host
         p18_new, p18_donor = new.get(18, value(b, 18)), value(donor["params"], 18)
         if p18_donor > 0:
@@ -862,25 +880,6 @@ def apply(
     new, changes = build(ctx, feel=feel)
     out = dict(base)
     out.update(new)
-    # In-game calibration results (src/dsfforza/build/handling_tune.py), per car and host.
-    # TODO(fit, #516): calibrated onto vanilla 0-60 and rotation targets.
-    tuned = {}
-    tune_cache = REPO / "out" / "cache" / "handling-tune.json"
-    if tune_cache.exists() and os.environ.get("DSF_HANDLING_NOTUNE") != "1":
-        entry = json.loads(tune_cache.read_text()).get(f"{media}@{host_id}")
-        if entry:
-            # Any numeric key: in-game calibration (p18, p345) or a hand-set value from
-            # driving feedback ("1": 3000, ...); "scale": {"369": 1.1} multiplies.
-            for key, val in entry.items():
-                # p298 stays Forza's lock (rule Z, the arches' limit) under a hand-set
-                # steering set (PAG_Huayra_12@232: the host's set, with its 40 deg)
-                if key.isdigit() and not (int(key) == 298 and 298 in new):
-                    out[int(key)] = float(val)
-                    tuned[int(key)] = out[int(key)]
-            for key, factor in (entry.get("scale") or {}).items():
-                out[int(key)] = value(out, int(key)) * float(factor)
-                tuned[int(key)] = out[int(key)]
-            log(f"  handling (dsf): in-game tuned values {tuned} from {tune_cache.name}")
     donors = sorted({rule.split(" from ")[1] for _, _, _, rule in changes if " from " in rule})
     log(
         f"  handling (dsf): {len(changes)} parameters changed on host {host_id}"
@@ -896,7 +895,6 @@ def apply(
         "same_model": ctx.same_model,
         "changed": len(changes),
         "bars": bars,
-        "tuned": tuned,
         "feel_donors": donors,
         "changes": [[pid, old, val, rule] for pid, old, val, rule in changes],
     }

@@ -123,23 +123,16 @@ def test_gearbox_is_forzas():
     assert abs(H.displayed_speed(top) - car.redline * math.pi / 30 * car.drive_radius / (0.78 * car.final_drive)) < 1e-6
 
 
-def test_handling_tune_migrates_legacy_db_on_load_vanilla():
-    import json
-    import tempfile
-    from pathlib import Path
-    from unittest import mock
+def test_no_per_car_handling_tune_override():
+    # Issue #516: per-car calibration (handling_tune / out/cache/handling-tune.json) is
+    # removed; builds must not read handling-tune.json or include it in reuse keys.
+    import inspect
 
-    from dsfforza.build import handling_tune
+    from dsfforza import cli
+    from dsfforza.build import builder_version
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        legacy = root / "stock-dyno.json"
-        vanilla = root / "vanilla-dyno.json"
-        legacy.write_text(json.dumps({"126": {"0-60": 5.0}}), encoding="utf-8")
-        with (
-            mock.patch.object(handling_tune, "_LEGACY_DB", legacy),
-            mock.patch.object(handling_tune, "VANILLA_DB", vanilla),
-        ):
-            data = handling_tune.load_vanilla()
-        assert data == {"126": {"0-60": 5.0}}
-        assert vanilla.is_file() and not legacy.exists()
+    assert "handling_tune" not in cli.TOOLS
+    assert not hasattr(builder_version, "load_handling_tune")
+    assert not hasattr(builder_version, "handling_tune_digest")
+    assert "handling_tune" not in builder_version.KEY_NAMES
+    assert "handling-tune.json" not in inspect.getsource(D.apply)
