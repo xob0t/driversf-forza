@@ -462,6 +462,7 @@ def add_geometry(
     *,
     sub_tris: dict[int, list] | None = None,
     glass_slots=None,
+    wheel_arches=None,
 ) -> list[NewSub]:
     """Add every subsection of `sections` at Forza `lod`, one DSF submodel per
     (section, material), and return the submodels.
@@ -495,7 +496,7 @@ def add_geometry(
     tyre_map = skies = None
     if wheel:
         lod = wheel_lod(sections, lod)
-        skies = wheel_skies([s for s in sections if s.name != WHEEL_BLUR_SECTION], lod, wheel_fit)
+        skies = wheel_skies([s for s in sections if s.name != WHEEL_BLUR_SECTION], lod, wheel_fit, arches=wheel_arches)
         tyre_map = TyreMap.build(
             [
                 [wheel_point(s.vertices_for(sub)[i].position, wheel_fit) for i in t]

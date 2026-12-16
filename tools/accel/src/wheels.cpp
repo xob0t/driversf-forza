@@ -7,20 +7,13 @@
 // over deduplicated (pts, nrm).
 // pts: (V, 3) float64, nrm: (V, 3) float64 (unit), tri: (T, 3, 3) float64
 // hemi: (R, 3) float64
-// vis_out: (V,) float64 (mean ray light per vertex, before WHEEL_SKY_OPEN * v rounding)
-DSFF_API int32_t dsff_wheel_sky(
-    const double* pts,
-    const double* nrm,
-    int64_t n_pts,
-    const double* tri,
-    int64_t n_tri,
-    const double* hemi,
-    int32_t n_rays,
-    double h,
-    int32_t skip_voxels,
-    int32_t block_steps,
-    double sky_side,
-    double* vis_out
+// Keep individual escapes for the body sweep. The original mean-only export
+// remains available for ABI 7 callers.
+static int32_t march_wheel(
+    const double* pts, const double* nrm, int64_t n_pts,
+    const double* tri, int64_t n_tri, const double* hemi, int32_t n_rays,
+    double h, int32_t skip_voxels, int32_t block_steps, double sky_side,
+    double* vis_out, bool per_ray
 ) {
     if (n_pts <= 0) return 0;
     if (!(std::isfinite(h) && h > 0.0) || n_rays <= 0 || skip_voxels < 0 || block_steps < 0) return -2;
@@ -155,6 +148,8 @@ DSFF_API int32_t dsff_wheel_sky(
             const double hv = hemi[r * 3 + 1];
             const double hw = hemi[r * 3 + 2];
             const double dir_x = (hu * tx + hv * btx) + hw * nx;
+            const int64_t index = v * n_rays + r;
+            if (per_ray) vis_out[index] = 0.0;
             if (!(dir_x >= 0.0)) continue;
             const double dir_y = (hu * ty + hv * bty) + hw * ny;
             const double dir_z = (hu * tz + hv * btz) + hw * nz;
@@ -192,13 +187,145 @@ DSFF_API int32_t dsff_wheel_sky(
                 cur_y += step_y;
                 cur_z += step_z;
             }
+            if (per_ray) vis_out[index] = ray_light;
             light_sum += ray_light;
         }
-        vis_out[v] = light_sum / static_cast<double>(n_rays);
+        if (!per_ray) vis_out[v] = light_sum / static_cast<double>(n_rays);
     }
 
     std::free(solid);
     ticks.destroy();
+    return 0;
+}
+
+DSFF_API int32_t dsff_wheel_sky(
+    const double* pts,
+    const double* nrm,
+    int64_t n_pts,
+    const double* tri,
+    int64_t n_tri,
+    const double* hemi,
+    int32_t n_rays,
+    double h,
+    int32_t skip_voxels,
+    int32_t block_steps,
+    double sky_side,
+    double* vis_out
+) {
+    return march_wheel(pts, nrm, n_pts, tri, n_tri, hemi, n_rays, h, skip_voxels,
+                       block_steps, sky_side, vis_out, false);
+}
+
+DSFF_API int32_t dsff_wheel_rays(
+    const double* pts,
+    const double* nrm,
+    int64_t n_pts,
+    const double* tri,
+    int64_t n_tri,
+    const double* hemi,
+    int32_t n_rays,
+    double h,
+    int32_t skip_voxels,
+    int32_t block_steps,
+    double sky_side,
+    double* vis_out
+) {
+    return march_wheel(pts, nrm, n_pts, tri, n_tri, hemi, n_rays, h, skip_voxels,
+                       block_steps, sky_side, vis_out, true);
+}
+
+namespace {
+// The four signed volumes in wheels._turn_intervals after substituting
+// t = tan(angle/2). The omitted denominator 1+t*t is always positive.
+struct Quadratic {
+    double a, b, c;
+    double eval(double t) const { return (a*t + b)*t + c; }
+
+    void split(double* cuts, int& count) const {
+        const double disc = b*b - 4*a*c;
+        if (disc <= 0) return; // constant sign, including tangencies
+        const double q = -0.5 * (b + std::copysign(std::sqrt(disc), b));
+        if (std::abs(q) < std::abs(a)) cuts[count++] = q/a;
+        if (std::abs(c) < std::abs(q)) cuts[count++] = c/q;
+    }
+};
+
+struct Interval { double lo, hi; };
+
+bool triangle_turn(const double* ray, const double* tri, PodBuf<Interval>& hits) {
+    const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
+    const double moment = x*dy - y*dx;
+    Quadratic tests[4];
+    double cuts[10] = {-1.0, 1.0}; // two horizon endpoints and at most two roots per test
+    int count = 2;
+    for (int k = 0; k < 4; ++k) {
+        const double* e = tri + 6*k;
+        const double* c = e + 3;
+        const double base = k < 3 ? dx*c[0] - z*dy*e[0] : (c[0]-x)*e[0] + c[1]*e[1] + c[2]*e[2];
+        const double cosine = k < 3 ? dy*c[1] + z*dx*e[1] + moment*e[2] : -y*e[1] - z*e[2];
+        const double sine = k < 3 ? dy*c[2] - moment*e[1] + z*dx*e[2] : z*e[1] - y*e[2];
+        tests[k] = {base - cosine, 2*sine, base + cosine};
+        tests[k].split(cuts, count);
+    }
+    std::sort(cuts, cuts + count);
+    for (int k = 1; k < count; ++k) {
+        if (cuts[k] == cuts[k-1]) continue;
+        const double t = (cuts[k-1] + cuts[k])*0.5;
+        const double a = tests[0].eval(t), b = tests[1].eval(t);
+        const double c = tests[2].eval(t), d = tests[3].eval(t);
+        if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0))
+            && a+b+c != 0 && !hits.push({cuts[k-1], cuts[k]})) return false;
+    }
+    return true;
+}
+
+// Binary tree of axial and radial bounds as in wheels._overlap. Leaves
+// [n, 2*n) store the triangles in order of distance from the axle.
+bool visit_turn(const double* ray, const double* bounds, const double* tri,
+                int64_t n, int64_t node, PodBuf<Interval>& hits) {
+    const double* box = bounds + node*4;
+    const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
+    if (x > box[1]) return true;
+    const double a = y*dx + dy*std::max(0.0, box[0]-x);
+    const double b = y*dx + dy*(box[1]-x);
+    const double near_r = std::max(0.0, std::max(a,-b));
+    const double far_r = std::max(-a,b);
+    if (near_r*near_r > (box[3]-z*z)*(dx*dx) ||
+        (dx != 0 && far_r*far_r < (box[2]-z*z)*(dx*dx))) return true;
+    if (node >= n) return triangle_turn(ray, tri + (node-n)*24, hits);
+    return visit_turn(ray, bounds, tri, n, 2*node, hits)
+        && visit_turn(ray, bounds, tri, n, 2*node+1, hits);
+}
+} // namespace
+
+// rays: (R,5) in the upward frame, bounds: (2*N,4), tri: (N,4,6)
+// (three edges B-A, A cross B and one plane normal, point).
+DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* bounds,
+                                const double* tri, int64_t n, double* blocked) {
+    if (n <= 0) return -2;
+    PodBuf<Interval> hits;
+    for (int64_t i = 0; i < nr; ++i) {
+        hits.len = 0;
+        if (!visit_turn(rays + i*5, bounds, tri, n, 1, hits)) {
+            hits.destroy();
+            return -1;
+        }
+        blocked[i] = 0;
+        if (!hits.len) continue;
+        std::sort(hits.data, hits.data + hits.len,
+                  [](Interval a, Interval b) { return a.lo < b.lo; });
+        Interval span = hits.data[0];
+        for (int64_t j = 1; j < hits.len; ++j) {
+            const Interval next = hits.data[j];
+            if (next.lo <= span.hi) span.hi = std::max(span.hi, next.hi);
+            else {
+                blocked[i] += 2*(std::atan(span.hi) - std::atan(span.lo));
+                span = next;
+            }
+        }
+        blocked[i] += 2*(std::atan(span.hi) - std::atan(span.lo));
+    }
+    hits.destroy();
     return 0;
 }
 

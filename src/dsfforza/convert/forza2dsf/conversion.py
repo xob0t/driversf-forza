@@ -40,6 +40,7 @@ from dsfforza.convert.forza2dsf.wheels import (
     axle_tyres,
     blur_picture_map,
     brake_rotor_section,
+    wheel_arches,
     wheel_blur_section,
     wheel_lod,
 )
@@ -226,6 +227,13 @@ def convert(
     half_track = (dims.track_outer - front_width) / 2
     rear_half_track = ((dims.rear_track_outer or dims.track_outer) - dims.tyre_width * rear_fit[0]) / 2
     rear_hub_y = hw.hub_y + dims.radius * rear_fit[1] - front_radius
+    # patch_hubs' rest positions, in the same frame as the source body.
+    arches = wheel_arches(
+        car.body,
+        place,
+        (half_track, hw.hub_y, axle_mid + dims.wheelbase / 2),
+        (rear_half_track, rear_hub_y, axle_mid - dims.wheelbase / 2),
+    )
     log(
         f"{car.name}: {len(car.body)} vanilla body sections, wheelbase {dims.wheelbase:.3f}, "
         f"tyre radius {front_radius:.3f} (model {dims.radius:.3f}), track {2 * half_track:.3f} ({dims.source})"
@@ -629,6 +637,7 @@ def convert(
                     place,
                     wheel=True,
                     wheel_fit=part_fit(0, wheel_part),
+                    wheel_arches=arches[hw.axles.get((0, wheel_part), "both")],
                     textures=tex_full,
                 )
         part_lods[0][SHADOW_MASK] = add_geometry(
@@ -784,6 +793,7 @@ def convert(
                     place,
                     wheel=True,
                     wheel_fit=part_fit(2, wheel_part),
+                    wheel_arches=arches[hw.axles.get((2, wheel_part), "both")],
                     shared=SHARED_EXTERIOR,
                     textures=tex_ext,
                 )
