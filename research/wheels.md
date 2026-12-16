@@ -339,44 +339,51 @@ Across a 48 mm rest-offset span (`-43` to `+5`), the over-the-top difference shi
 
 Neither MAXData nor gamedb is universally right (`SAL_S7_04`'s MAXData is another car's, putting tyres
 -156 mm inboard and +131 mm low; gamedb puts `AUD_A4Avant_04` 30 mm outside fenders and
-`CHR_JeepGCSRT8_12` 110 mm high). When track or ride height differs by `> 0.5 mm`, `car_dims` runs
-`arch_fit` at both sources on the Forza LOD 1 body at Forza's static pose with `Data_Car` tyres
-(`axle_fits`) and measures two physical quantities across all four wheels (`arch_fit_wheel`, zero
-reference to vanilla's distribution):
+`CHR_JeepGCSRT8_12` 110 mm high). When track or ride height differs by `> 0.5 mm`, `car_dims` evaluates
+each source at its **own coherent 4-wheel pose** (`MAXData.xml` with its own wheelbase and midpoint
+`+ tyre_centre.z`, `Data_CarBody` with its own wheelbase and midpoint) on the Forza LOD 1 body at
+Forza's static pose with `Data_Car` tyres (`axle_fits`), measuring two physical quantities over
+equivalent wheel coverage (`_arch_fit_wheels`, `compare_arch_wheel_fits`, zero reference to vanilla's
+distribution):
 
 1. **Containment violation (`violation_m`):** sum of 3D body penetration `max(0, -gap)`
-   (`wheel_clearance.gap`, outboard half of tyre) and fender protrusion `max(0, lateral)`
-   (`wheel_fit` outer tyre wall past the arch's fender crest). Zero when every tyre clears the body
-   and stays inside its fender.
+   (`wheel_clearance.gap`, outboard half of tyre) over all 4 wheels plus fender protrusion
+   `max(0, lateral)` (`wheel_fit` outer tyre wall past the arch's fender crest) over wheels where
+   both sources detect an arch. Zero when every tyre clears the body and stays inside its fender.
 2. **Arch-opening alignment (`alignment_m`):** sum of `|lateral|` (distance from fender crest) and
    `|dy|` (`arch_vertical_offset`: first-order linear vertical offset of the arch centre from the
-   wheel centre fitted to `d(theta) = R + dy * cos(theta)` over the `[-60°, +60°]` ray fan; stays
-   bounded on non-circular arches). Zero when every tyre is flush and concentric with its arch.
+   wheel centre fitted to `d(theta) = R + dy * cos(theta)` over the `[-60°, +60°]` ray fan,
+   requiring `cos(theta)` to span at least `ARCH_MIN_COS_SPAN = 0.25` — half the fan's 0.50 range —
+   so narrowly clustered top rays cannot blow up) over wheels where both sources have readings.
+   A source with strictly fewer detected arches cannot beat a source that stays under its arches.
 
 `better_arch_fit` prefers strictly smaller `violation_m` when the two sources differ by more than
-one side-depth grid cell (`ARCH_CELL = 5 mm`), and otherwise strictly smaller `alignment_m` (exact
-tie keeps MAXData). `VANILLA_BAND` stays strictly a survey yardstick for `wheel_fit`.
+the 4-wheel quadrature side-depth discretization bound `sqrt(4) * (ARCH_CELL / 2) = ARCH_CELL`
+(5 mm), and otherwise strictly smaller `alignment_m` (exact tie and non-finite inputs keep MAXData).
+Evaluating `MAXData.xml` at its own wheelbase/midpoint prevents wrong-car donor XMLs (such as
+`ASC_KZ1R_12`, which carries `ACU_RSX_06`'s XML with 263 mm penetration at its own hubs,
+`PAN_51_Esperante_05`, `POR_045_GT3RSR_11`, `POR_17_911GT3RSR_11`, and `AST_Virage_12`) from being
+rescued by `Data_CarBody`'s hubs. `VANILLA_BAND` stays strictly a survey yardstick for `wheel_fit`.
 
-**Roster (721 cars: 573 disc + 148 FM4 DLC, 192 disagreeing > 0.5 mm; `survey_526.json`):**
+**Roster (721 cars: 573 disc + 148 FM4 DLC, 192 disagreeing > 0.5 mm):**
 - Before (`VANILLA_BAND`): 52/192 picked gamedb (37 disc, 15 DLC).
-- After (physical `arch_fit`): 124/192 pick gamedb (90 disc, 34 DLC); 78 cars change source
-  (75 MAXData -> gamedb: 55 disc, 20 DLC; 3 gamedb -> MAXData: 2 disc, 1 DLC).
-- Checked visually across all changed cars (orthographic side/front/rear sheets + Forza thumbnails):
+- After (coherent physical `arch_fit`): 129/192 pick gamedb; 81 cars change source vs `master`
+  (79 MAXData -> gamedb, 2 gamedb -> MAXData: `AUD_8_TTR_04` and `MER_63_SauberC9_89` 2.5 mm diff).
+- Checked visually across changed cars (orthographic side/front/rear sheets + Forza thumbnails):
   fixes fender protrusions missed by `VANILLA_BAND` (`PEU_205T16_84` +15/+10 -> -39/-24 mm,
   `MER_C63AMG_12` +16/+13 -> -14/-16, `NIS_510_70` +11/+8 -> -33/-35, `BMW_M6_13` +10/+7 -> -16/-3,
   `MAS_MC12Corsa_08` +10/+15 -> -9/0, `VAU_VX220_04`, `TOY_SupraRZ_98`), wrong-car/sunken poses
-  (`LAM_LP7004_12` -48 -> -5 mm front, `CIT_C1_11` PEU 107 MAXData, `PEU_308GTI_11`,
-  `VIP_91_Viper_13` / `VIP_93_Viper_13`, `BMW_M5Design_12`, `BMW_M5_95`, `AUD_2_SportQuattro_86`,
-  `CHE_CobaltSS_10`, `JAG_Etype_61` -13/-17 -> +25/+7 mm gap), and keeps bad gamedb poses on MAXData
-  (`CHR_JeepGCSRT8_12`, `AUD_A4Avant_04`, `AST_007_AMRLola_09`, `BMW_2_M3GTR_05`, `OPE_5_AstraV8_03`,
-  `KOE_CCGT_08`, `SEA_LeonSupercup_07`, `LAM_008_Gallardo_11`, `BEN_PMContinental_11`).
-- **Misses (4 of 721 cars):** `ASC_KZ1R_12` (gamedb -> MAXData: front sidewall reads +13.9 mm past
-  curved upper fender lip, 27.8 mm violation vs 0 mm on narrow/high MAXData despite 106 vs 817 mm
-  alignment), `AUD_8_TTR_04` (gamedb -> MAXData: rear gap -19 mm + front +4 mm lateral gives 46 vs
-  35 mm violation), `VW_KarmannGhia_67` (MAXData -> gamedb: overhanging rear skirt clips MAXData
-  rear tyre -30 vs -20 mm on narrower gamedb), and pre-existing `PAN_51_Esperante_05` (stays MAXData:
-  slammed gamedb rear gap -3.5 mm yields 5.02 mm violation diff, just above `ARCH_CELL`).
-  `MER_63_SauberC9_89` (gamedb -> MAXData) differs by only 2.5 mm.
+  (`ASC_KZ1R_12` RSX XML, `PAN_51_Esperante_05` road XML, `POR_045_GT3RSR_11` / `POR_17_911GT3RSR_11`
+  997 GT3 RS XML, `AST_Virage_12`, `LAM_LP7004_12` -48 -> -5 mm front, `CIT_C1_11` PEU 107 MAXData,
+  `PEU_308GTI_11`, `VIP_91_Viper_13` / `VIP_93_Viper_13`, `BMW_M5Design_12`, `BMW_M5_95`,
+  `AUD_2_SportQuattro_86`, `CHE_CobaltSS_10`, `JAG_Etype_61` -13/-17 -> +25/+7 mm gap), and keeps
+  bad gamedb poses on MAXData (`CHR_JeepGCSRT8_12`, `AUD_A4Avant_04`, `AST_007_AMRLola_09`,
+  `BMW_2_M3GTR_05`, `OPE_5_AstraV8_03`, `KOE_CCGT_08`, `SEA_LeonSupercup_07`, `LAM_008_Gallardo_11`,
+  `BEN_PMContinental_11`).
+- **Remaining misses (2 of 721 cars):** `AUD_8_TTR_04` (gamedb -> MAXData, 21 mm diff: rear gap
+  -19 mm + front +4 mm lateral gives 46 vs 35 mm violation) and `VW_KarmannGhia_67` (MAXData ->
+  gamedb, 70 mm diff: overhanging rear skirt clips MAXData rear tyre -30 vs -20 mm on narrower
+  gamedb). `MER_63_SauberC9_89` (gamedb -> MAXData) differs by only 2.5 mm.
 
 ## Wheel sky term
 

@@ -1351,11 +1351,17 @@ def measure_wheel(
     return fore_aft, float(c[1] - c0[1]), rad, top_gap, lateral, rms, len(edge)
 
 
+# Minimum vertical cosine span across arch_edge rays for arch_vertical_offset: half of the
+# full [-60 deg, +60 deg] fan's cos(0) - cos(60 deg) = 0.50 span, preventing narrowly
+# clustered top-only rays from amplifying grid jitter into multi-metre vertical slopes.
+ARCH_MIN_COS_SPAN = 0.25
+
+
 def arch_vertical_offset(edge: np.ndarray, centre2: np.ndarray) -> float | None:
     """Vertical offset (m, + arch above wheel) of a round arch's centre from ``centre2``, from
     the first-order relation ``d(theta) = R + dy * cos(theta)`` over the ``arch_edge`` points.
-    Stays bounded on non-circular arches where an unconstrained circle fit diverges. None with
-    fewer than ``ARCH_MIN_LIPS`` edge points."""
+    Avoids circle-fit blowup on flat-topped arches; returns None with fewer than
+    ``ARCH_MIN_LIPS`` edge points or when ``cos(theta)`` spans less than ``ARCH_MIN_COS_SPAN``."""
     if len(edge) < ARCH_MIN_LIPS:
         return None
     df = edge[:, 0] - centre2[0]
@@ -1365,6 +1371,8 @@ def arch_vertical_offset(edge: np.ndarray, centre2: np.ndarray) -> float | None:
     if int(ok.sum()) < ARCH_MIN_LIPS:
         return None
     c = du[ok] / d[ok]
+    if float(c.max() - c.min()) < ARCH_MIN_COS_SPAN:
+        return None
     dc = c - c.mean()
     denom = float((dc * dc).sum())
     if denom <= 1e-9:
