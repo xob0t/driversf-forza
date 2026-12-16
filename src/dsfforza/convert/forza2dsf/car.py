@@ -382,8 +382,9 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
       Front/RearStockRideHeight>, the ride height the mean of both, plus a negative
       BottomCenterWheelbasePos.y: CarDims.ride_height), or the gamedb's (ModelFront/
       RearTrackOuter, the ModelStockRideHeights) when its wheels fit the car's own arches
-      better physically (`arch_fit`, `better_arch_fit`: smaller body penetration + fender
-      protrusion beyond one depth cell, else smaller lateral + vertical offset from the arch
+      better physically (`compare_arch_wheel_fits`, `better_arch_fit`: higher arch coverage
+      first, then strictly smaller body penetration + fender protrusion with zero tie
+      tolerance, breaking exact ties by smaller lateral + vertical offset from the arch
       opening; a tie keeps MAXData.xml). Neither source fits every car: SAL_S7_04's
       MAXData.xml is another car's (track 1.613 against the gamedb's 1.935, tyres 0.16 m
       inboard and 0.13 m low), while the gamedb's track puts AUD_A4Avant_04's tyres 30 mm
