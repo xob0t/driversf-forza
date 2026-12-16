@@ -275,7 +275,7 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     rim 190, inner 5, chrome 239, rotor disc 58 / hub 5):
     - `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias`, and `g_hReflectionAmount`: discrete
       solid-angle L2 fit (41-point trapezoidal quadrature over `mu = N.V in [0, 1]`, 99 candidate
-      knees; converges within `0.0011` relative RMSE and `0.0005` hemispherical mean against a
+      knees; converges within `0.00113` relative RMSE and `0.0005` hemispherical mean against a
       4001-point / 1000-knee reference) of GPCH 120's `A_tot x max(F_min, 1 - mu + bias)` to the
       rim's area-weighted reflection curve, then `A_disc = A_tot / G_tot` from the sRGB-quantized
       disc green;
@@ -353,9 +353,9 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
   total gloss flux are conserved; radial split residual median 33% on reflection, 1.6% on
   specular); GPCH 120's piecewise-linear Fresnel approximates Schlick to 8.5% median relative
   RMSE (2.0% chrome, 0.0% `GLOBAL_Tyre`); the 2 zero-specular chrome rims (`GMC_Vandura_83`,
-  `VW_BEETLE_68`) keep a tiny narrow (`p = 1500`, < 0.2% of ClearDay reflection flux) specular
-  lobe because GPCH 120 lacks a `g_hSpecularIntensity` uniform; one ramp for split front and rear
-  parts.
+  `VW_BEETLE_68`) keep a tiny narrow (`p = 1500`; `1.39%` on `VW_BEETLE_68` and `0.66%` on
+  `GMC_Vandura_83` of ClearDay reflection flux) specular lobe because GPCH 120 lacks a
+  `g_hSpecularIntensity` uniform; one ramp for split front and rear parts.
 - **Cost & verification:** ~48 KB/car (+24–32 KiB full, +16–20 KiB ext), +2 mask-4 SBMCs (max
   123 vs vanilla 129), mean atlas scale 0.992 (unchanged on 46/72). Confirmed in game at 0, 15,
   35, 60 mph (250 GTO, Carlton, 370Z, Veyron SS, Huayra vs vanilla 227).

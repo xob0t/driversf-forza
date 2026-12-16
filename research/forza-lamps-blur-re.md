@@ -403,7 +403,7 @@ via `template` into every port's atlas DDS), so GPCH 114/120 decodes `tex.g` fro
 Running `_wheel_blur_ramp` after `_plan_gloss` gives every rim and rotor sample its actual drawn
 DSF material (`GlossMaterial`, host `Chassis`, or `GLOBAL_Tyre`), deriving
 `(g_hReflectionAmount, g_fCubemapFresnelMin, g_hReflectionFresnelBias)` by discrete solid-angle L2
-fit (41-point trapezoidal quadrature / 99 knees, converging within `0.0011` relative RMSE against
+fit (41-point trapezoidal quadrature / 99 knees, converging within `0.00113` relative RMSE against
 a 4001-point / 1000-knee reference) to the rim's reflection curve over `mu = N.V in [0, 1]`,
 sRGB-encoded per-ring `tex.g(r)` by ClearDay per-ring gloss-flux conservation (with a non-clipping
 DXT5 6-bit RGB565 green LSB fallback on the 4 zero/near-zero-specular chrome wheels), and

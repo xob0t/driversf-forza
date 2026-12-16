@@ -434,7 +434,7 @@ _LUMA = np.array([0.2126, 0.7152, 0.0722])
 # Discrete hemisphere quadrature grid over mu = N.V in [0, 1] (41 trapezoidal samples, uniform in
 # mu = solid angle dOmega = 2 pi dmu) and 99 candidate knees for fitting GPCH 120's piecewise-
 # linear Fresnel max(F_min, 1 - mu + bias). Against a 4001-sample / 1000-knee reference, relative
-# RMSE differs by <= 0.0011 and hemispherical mean by <= 0.0005 across Tyre, rim and chrome curves.
+# RMSE differs by <= 0.00113 and hemispherical mean by <= 0.0005 across Tyre, rim and chrome curves.
 _BLUR_MU = np.linspace(0.0, 1.0, 41)
 _BLUR_W_MU = np.full_like(_BLUR_MU, 1.0 / (len(_BLUR_MU) - 1))
 _BLUR_W_MU[0] *= 0.5
