@@ -836,7 +836,7 @@ def badge_glyph(logo: Image) -> Image:
 PANEL = (1, 1, 470, 200)
 # Height, right and bottom in pixels, each intercept + slope * solid aspect.
 # Theil-Sen, research/gui-assets.md "Framing". Five grouped folds, 142 cards:
-# median absolute height error 12 -> 9 px, mean silhouette IoU 0.7070 -> 0.7345.
+# median absolute height error 12 -> 9 px, mean silhouette IoU 0.7070 -> 0.7349.
 CAR_FRAME = ((287.26807429, -32.23130391), (476.30879332, 11.25485681), (263.03310660, -11.92279800))
 # Original backdrop search seed when no car pixels are observed.
 _BACKDROP_SEED = (100, 14, 498, 244)
@@ -1439,11 +1439,14 @@ def _picture_fit(
     """
     x0, y0, x1, y1 = box
     sw, sh = x1 - x0, y1 - y0
+    if sw <= 0 or sh <= 0:
+        raise ValueError("car solid box must have positive width and height")
     aspect = sw / sh
     height, right, bottom = (round(a + b * aspect) for a, b in frame)
     # Leave a clear pixel at each edge, as on the left and top of PANEL.
-    right = min(right, PICTURE_SIZE[0] - 1)
-    bottom = min(bottom, PICTURE_SIZE[1] - 1)
+    right = min(max(2, right), PICTURE_SIZE[0] - 1)
+    bottom = min(max(2, bottom), PICTURE_SIZE[1] - 1)
+    height = max(1, height)
     limit = min(right - 1, round(min(height, bottom - 1) * aspect))
     rows = np.flatnonzero(solid.any(axis=1))
     edge = solid.argmax(axis=1)[rows]
@@ -1452,6 +1455,8 @@ def _picture_fit(
     src_h, src_w = solid.shape
     for width in range(max(1, limit), 0, -1):
         w, h = max(1, round(width * src_w / sw)), max(1, round(width * src_h / sw))
+        if width == 1 and y1 > 0:
+            h = min(h, max(1, (bottom - 1) * src_h // y1))
         left = right - math.ceil(x1 * w / src_w)
         top = bottom - math.ceil(y1 * h / src_h)
         if left + x0 * w // src_w < 1 or top + y0 * h // src_h < 1:
@@ -1462,6 +1467,19 @@ def _picture_fit(
         if np.array_equal(prefix[stop, x], prefix[start, x]):
             return w, h, left, top
     raise ValueError("no room for the car on the garage picture")
+
+
+def _glyph_layer(badge: Image | None, plate: Image | None) -> Image:
+    """Badge and plate glyphs placed in their 99 x 99 cells at BADGE_CELL / PLATE_CELL,
+    fitting oversized glyphs to CELL - 1 just as add_glyphs does."""
+    glyphs = Image(*PICTURE_SIZE)
+    for img, (cx, cy) in ((badge, BADGE_CELL), (plate, PLATE_CELL)):
+        if img is not None:
+            if img.w > CELL - 1 or img.h > CELL - 1:  # as add_glyphs fits it
+                img = img.fit(CELL - 1, CELL - 1)
+            xo, yo = glyph_offset(img)
+            glyphs.paste(img, cx + xo, cy + yo)
+    return glyphs
 
 
 def _fit_shadow(image: Image, left: int, top: int, right: int, bottom: int) -> Image:
@@ -1487,14 +1505,9 @@ def compose_picture(car: Image, badge: Image | None, plate: Image | None, backdr
     cells at BADGE_CELL and PLATE_CELL."""
     w, h = PICTURE_SIZE
     out = Image(w, h, backdrop.px)
-    glyphs = Image(w, h)
-    for img, (cx, cy) in ((badge, BADGE_CELL), (plate, PLATE_CELL)):
-        if img is not None:
-            if img.w > CELL - 1 or img.h > CELL - 1:  # as add_glyphs fits it
-                img = img.fit(CELL - 1, CELL - 1)
-            xo, yo = glyph_offset(img)
-            glyphs.paste(img, cx + xo, cy + yo)
-    box = getattr(car, "solid", None)
+    glyphs = _glyph_layer(badge, plate)
+    raw_box = getattr(car, "solid", None)
+    box = raw_box if raw_box and raw_box[2] > raw_box[0] and raw_box[3] > raw_box[1] else None
     # Same alpha cuts as render_car and forza_car_image respectively.
     solid = car.array()[..., 3] > (250 if box else 12)
     fw, fh, left, top = _picture_fit(solid, box or (0, 0, car.w, car.h), glyphs.array()[..., 3] > 0)

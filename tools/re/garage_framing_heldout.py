@@ -68,13 +68,10 @@ def glyph_masks(names, stats):
     sheet, records = g.glyph_images()
     masks = []
     for name in names:
-        layer = g.Image(*g.PICTURE_SIZE)
-        for code, kind, (x, y) in zip(stats[name][1:], ("badge", "plate"), (g.BADGE_CELL, g.PLATE_CELL), strict=True):
-            glyph = g.vanilla_glyph(sheet, records, code, kind)
-            if glyph:
-                dx, dy = g.glyph_offset(glyph)
-                layer.paste(glyph, x + dx, y + dy)
-        masks.append(layer.array()[..., 3] > 0)
+        badge_code, plate_code = stats[name][1:]
+        badge = g.vanilla_glyph(sheet, records, badge_code, "badge")
+        plate = g.vanilla_glyph(sheet, records, plate_code, "plate")
+        masks.append(g._glyph_layer(badge, plate).array()[..., 3] > 0)
     return masks
 
 
