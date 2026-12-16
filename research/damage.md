@@ -366,15 +366,16 @@ Full-roster audit on master `d99e5b4d` (721 cached cars: 573 disc + 148 FM4 DLC;
 | | Before | After |
 | --- | --- | --- |
 | Bonnet camera kept from the host (121 lexan cars; 90 disc) | 106 (82 disc) | 21 (17 disc) |
-| Interior glass window groups (cockpit LOD 0, post-#608) | 920 (481 donor-matched) | 448 (335 donor-matched), on 106 cars |
-| Exterior glass triangles on another slot or UV (LOD 1) | | 23,472 of 70,566, on 102 cars |
+| Interior glass window groups (cockpit LOD 0, post-#608, host placement) | 925 | 448, on 106 cars (isolated `donors.fresh(None)` geometry survey: 481 -> 335 donor-matched) |
+| Exterior glass triangles on another slot or UV (LOD 1, host placement) | | 23,442 of 70,566, on 103 cars |
 | Lamps (function, side, triangles) | | unchanged on all 121 |
-| Host pick from side-glass door count (`_carbin_doors_from_car`) | | unchanged on all 90 disc; 1 DLC change (`HYU_VelosterRMR_11`: `None -> 2`, host 127 -> 274) |
+| Host pick from side-glass door count (`_carbin_doors_from_car`) | | 56 raw door hints changed (`None -> 2`); 1 effective host change (`HYU_VelosterRMR_11` DLC: host 127 -> 274; 0 of 90 disc) |
 
 - **Bonnet camera:** 86 cars (65 disc + 21 DLC) now place it on their own
-  windscreen (median 0.175 m all / 0.197 m disc from the host's spot; max 0.988 m
-  on disc for `TOY_3_GT1_99`, and 1.428 m on DLC `LOT_Eleven_56` whose asymmetric
-  single-side aero screen touches `x = 0` at the rear edge, #714). Two cars trip
+  windscreen (production host placement: median 0.174 m all / 0.197 m disc from
+  the host's spot; max 0.988 m on disc for `TOY_3_GT1_99`, and 1.427 m on DLC
+  `LOT_Eleven_56` whose asymmetric single-side aero screen touches `x = 0` at
+  the rear edge, #714). Two cars trip
   `bonnet_position`'s blocked-ray guard (`above` within 2 m or `ahead` within
   1.5 m) and keep the host's camera (`kept: blocked`): `FOR_19_FGFalcon_11`
   (disc: `lexanF` holds all its glazing, hitting `above` 0.12 m and `ahead`

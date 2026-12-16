@@ -950,8 +950,9 @@ def convert(
             cam_report.update({"windscreen": [round(c, 4) for c in windscreen], "rays": rays})
             if rays["above"] is not None or rays["ahead"] is not None:
                 # Inside the cabin or a blocked view (bonnet_position): vanilla cameras never
-                # are, nor is any glassF port's. The FG Falcon #19's lexanF is all its glazing
-                # in one section, so its "windscreen centre" fell under the roof glass (#439).
+                # are, nor are any of the 482 disc glassF ports (1/614 across disc+DLC: AUD_3_R18TDI_11
+                # hits body 0.291 m ahead). The FG Falcon #19's lexanF is all its glazing in one
+                # section, so its "windscreen centre" fell under the roof glass (#439).
                 cam_report["kept"] = "blocked: " + ", ".join(k for k in ("above", "ahead") if rays[k] is not None)
                 log(f"bonnet camera: {tuple(round(c, 3) for c in cam)} is blocked ({rays}); the host's stays")
             else:
