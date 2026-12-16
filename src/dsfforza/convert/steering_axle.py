@@ -161,19 +161,20 @@ def turn_error(pts: list[tuple], pivot, direction, hinge_axis) -> dict:
     }
 
 
-def asi_target(grip, rim, about) -> tuple:
+def asi_target(grip, rim, about, out: float = 0.0) -> tuple:
     """Where dsfcars.asi [hands] puts a grip of the vanilla rig, which the animations turn
-    on a circle about `about`: on `rim` (centre, unit axis, radius) at the grip's angle
-    about `about` (for the cockpit arms `about` is on the column: the nearest point)."""
+    on a circle about `about`: on `rim` (centre, unit axis, radius + out) at the grip's
+    angle about `about` (for the cockpit arms `about` is on the column and `out` is 0;
+    for the full-body occupant `out` is cockpit.BODY_GRIP_OUT, 1.7 cm outside the rim)."""
     centre, axis, radius = rim
     d = cockpit._sub(grip, about)
     d = cockpit._sub(d, cockpit._scale(axis, cockpit._dot(d, axis)))
-    return cockpit._add(centre, cockpit._scale(cockpit._norm(d), radius))
+    return cockpit._add(centre, cockpit._scale(cockpit._norm(d), radius + out))
 
 
-def asi_grip(grip, rim, about) -> tuple:
+def asi_grip(grip, rim, about, out: float = 0.0) -> tuple:
     """asi_target, by ASI_MAX_MOVE at most."""
-    delta = cockpit._sub(asi_target(grip, rim, about), grip)
+    delta = cockpit._sub(asi_target(grip, rim, about, out), grip)
     miss = math.sqrt(cockpit._dot(delta, delta))
     if miss > ASI_MAX_MOVE:
         delta = cockpit._scale(delta, ASI_MAX_MOVE / miss)
@@ -182,16 +183,17 @@ def asi_grip(grip, rim, about) -> tuple:
 
 def rig_grips(anchor, column, seat=None) -> tuple[list[tuple], tuple]:
     """The vanilla rig's grips at rest and the axis the steering turns them about (unit).
-    Cockpit: about `anchor` in the car's axes, turned by the steering matrix about the
-    marker's direction (`column`). Chase views (`seat` = (position, quaternion) of the
-    driver seat marker): the full-body occupant is posed in that marker's frame and grips
-    the same circle about the vanilla steering marker's place there
-    (cockpit.VANILLA_MARKER_FROM_SEAT); his animations turn it about the vanilla column."""
+    Cockpit: about `anchor` in the car's axes (cockpit.ARMS_GRIPS, 0.177 m), turned by
+    the steering matrix about the marker's direction (`column`). Chase views (`seat` =
+    (position, quaternion) of the driver seat marker): the full-body occupant is posed in
+    that marker's frame and grips cockpit.BODY_GRIPS (0.193 m, kBodyCircle) about the
+    vanilla steering marker's place there (cockpit.VANILLA_MARKER_FROM_SEAT); his
+    animations turn it about cockpit.RIG_COLUMN."""
     if seat is None:
         return cockpit.hand_grips(anchor), cockpit._norm(column)
     pos, quat = seat
     grips = [
-        cockpit._add(pos, cockpit.quat_rotate(quat, g)) for g in cockpit.hand_grips(cockpit.VANILLA_MARKER_FROM_SEAT)
+        cockpit._add(pos, cockpit.quat_rotate(quat, g)) for g in cockpit.body_grips(cockpit.VANILLA_MARKER_FROM_SEAT)
     ]
     return grips, cockpit._norm(cockpit.quat_rotate(quat, cockpit.RIG_COLUMN))
 
@@ -202,7 +204,8 @@ def grip_error(anchor, drawn: dict, asi_rim, seat=None) -> dict:
     `turn_off`: how far from the drawn rim's column the animations turn the grips
     (about `anchor`), in the rim's plane. `asi_move`: the largest move the plugin makes
     to a grip, at rest or turned up to TURN_DEG either way (15 degree steps)."""
-    rim = (drawn["centre"], cockpit._norm(drawn["axis"]), drawn["radius"])
+    out_r = cockpit.BODY_GRIP_OUT if seat is not None else 0.0
+    rim = (drawn["centre"], cockpit._norm(drawn["axis"]), drawn["radius"] + out_r)
 
     def miss(p):
         return math.dist(p, cockpit._rim_nearest(p, *rim))
@@ -214,15 +217,15 @@ def grip_error(anchor, drawn: dict, asi_rim, seat=None) -> dict:
     if not asi_rim:
         out["grip_asi"] = out["grip_vanilla"]
         return out
-    out["grip_asi"] = max(miss(asi_grip(g, asi_rim, anchor)) for g in grips)
-    out["asi_rim"] = math.dist(asi_rim[0], rim[0]) + abs(asi_rim[2] - rim[2])
+    out["grip_asi"] = max(miss(asi_grip(g, asi_rim, anchor, out_r)) for g in grips)
+    out["asi_rim"] = math.dist(asi_rim[0], rim[0]) + abs(asi_rim[2] - drawn["radius"])
     moves = []
     for step in range(-TURN_DEG // 15, TURN_DEG // 15 + 1):
         h = math.radians(7.5 * step)
         q = (*cockpit._scale(column, math.sin(h)), math.cos(h))
         for g in grips:
             turned = cockpit._add(anchor, cockpit.quat_rotate(q, cockpit._sub(g, anchor)))
-            moves.append(math.dist(turned, asi_target(turned, asi_rim, anchor)))
+            moves.append(math.dist(turned, asi_target(turned, asi_rim, anchor, out_r)))
     out["asi_move"] = max(moves)
     return out
 

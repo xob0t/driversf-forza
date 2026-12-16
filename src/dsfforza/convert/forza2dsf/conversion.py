@@ -887,8 +887,13 @@ def convert(
         # The driver model sits on the seat marker (role 10) and its hands orbit the
         # vanilla steering-marker point in the seat's frame (VANILLA_MARKER_FROM_SEAT):
         # placing the seat from the steering marker keeps that turn centre on the wheel's
-        # column; dsfcars.asi [hands] moves each fist onto the drawn rim.
-        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye)
+        # column; on the few low-roof cars where Tanner's posed crown cap intersects
+        # Forza's outer roof, roof_drop lowers the seat vertically by that exact depth.
+        cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
+        roof_tris = vehicle_cameras.section_triangles(
+            [s for s in car.body if s.name.lower() not in cabin], place, opts.exterior_lod
+        )
+        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, roof_tris)
         # FUN_0088DF80 case 0x14 places eye relative to the role-0x2F steering marker
         # (steering.pivot, which includes hand_shift along the column).
         camera = cockpit.camera_params(eye, hier["steering"]["pivot"][0])

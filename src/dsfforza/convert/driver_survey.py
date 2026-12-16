@@ -13,8 +13,8 @@ in the vanilla archive) this measures:
 - miss: the largest distance from the driver model's grips (the vanilla hand rig at
   the vanilla point of the seat) to the drawn rim (the cockpit wheel fit, onto which
   the main-carbin wheel is aligned);
-- roof: the room over the driver model's eyes (seat + cockpit.FLEET_EYE_ABOVE_SEAT)
-  up to the first triangle of the Forza body at LOD 1 straight above.
+- roof: the room over John Tanner's posed crown (cockpit.OCCUPANT_CROWN_CAP)
+  up to the outer Forza exterior roof at LOD 1 (cockpit.roof_drop).
 
     uv run dsff driver_survey cars --list tools/batches/testdrive.txt --hosts out/testdrive11/work
     uv run dsff driver_survey vanilla      # roof room of the vanilla fleet, for comparison
@@ -147,15 +147,25 @@ def survey_car(media: str, host: int, stream, root) -> dict:
     old = cockpit._sub(eye, cockpit._sub(seat_info["eye"], seat_info["pos"]))
     old = (eye[0], old[1], old[2])
     new = cockpit.seat_for_marker(pivot, quat)
-    tris = body_triangles(car, ROOF_LOD)
+    cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
+    ext_tris = [
+        tuple(SIDE.point(s.vertices_for(sub)[i].position) for i in t)
+        for s in car.body
+        if s.name.lower() not in cabin
+        for sub in s.subsections
+        if sub.lod == ROOF_LOD
+        for t in sub.triangles()
+    ]
+    drop, _ = cockpit.roof_drop(new, quat, ext_tris)
+    if drop > 0.0:
+        new = (new[0], new[1] - drop, new[2])
     inv = quat_inverse(quat)
     for tag, seat in (("old", old), ("new", new)):
         off = cockpit._sub(cockpit.quat_rotate(inv, cockpit._sub(pivot, seat)), cockpit.VANILLA_MARKER_FROM_SEAT)
         row[f"off_{tag}"] = math.sqrt(cockpit._dot(off, off))
         row[f"off_{tag}_xyz"] = tuple(round(c, 4) for c in off)
         row[f"miss_{tag}"] = chase_miss(seat, quat, centre, axis, radius)
-        body_eye = cockpit._add(seat, cockpit.quat_rotate(quat, cockpit.FLEET_EYE_ABOVE_SEAT))
-        row[f"roof_{tag}"] = roof_room(body_eye, tris)
+        _, row[f"roof_{tag}"] = cockpit.roof_drop(seat, quat, ext_tris)
     row["head_move"] = tuple(round(n - o, 4) for n, o in zip(new, old))
     return row
 
@@ -281,8 +291,7 @@ def cmd_vanilla(args) -> None:
                     for n in lod.submodels:
                         for vb, idx in vehicle_mesh.triangles(mesh, mesh.submodels[n]):
                             tris.append(tuple(vehicle_mesh.position(vb, i) for i in idx))
-            eye = cockpit._add(info["pos"], cockpit.quat_rotate(info["quat"], cockpit.FLEET_EYE_ABOVE_SEAT))
-            room = roof_room(eye, tris)
+            _, room = cockpit.roof_drop(info["pos"], info["quat"], tris)
             rooms.append((room, sid))
             frame = cockpit.quat_rotate(quat_inverse(info["quat"]), cockpit._sub(info["marker"], info["pos"]))
             off.append((math.dist(frame, cockpit.VANILLA_MARKER_FROM_SEAT), sid, frame))

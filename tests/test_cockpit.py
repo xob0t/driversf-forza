@@ -373,8 +373,9 @@ def test_chase_driver_seat_puts_turn_centre_on_wheel_column():
 
 
 def test_pr90_fitted_seat_anchor_is_removed():
-    # Issue #509: PR #90's eye-fitted rig model and caps are replaced by seat_for_marker
-    # on the steering marker.
+    # Issue #509: PR #90's eye-fitted rig model and caps, and the vanilla head-camera
+    # median FLEET_EYE_ABOVE_SEAT, are replaced by seat_for_marker on the steering marker
+    # and the measured occupant head/crown pose.
     for name in (
         "seat_anchor",
         "grip_shift",
@@ -386,8 +387,61 @@ def test_pr90_fitted_seat_anchor_is_removed():
         "VANILLA_RIM_RADIUS",
         "VANILLA_COLUMN",
         "HAND_GRIP_DEG",
+        "FLEET_EYE_ABOVE_SEAT",
     ):
         assert not hasattr(cockpit, name) and not hasattr(cockpit.hierarchy, name), name
+
+
+def test_body_grips_match_probed_occupant_circle():
+    # dsfcars.asi [hands] debug=1 (vm2-20261216-051712): DriverSport and DriverSaloon
+    # occupant fists sit 0.193 m from RIG_COLUMN, 1.7 cm outside a vanilla 0.176 m rim.
+    axis = cockpit._norm(cockpit.RIG_COLUMN)
+    for g in cockpit.body_grips((0.0, 0.0, 0.0)):
+        along = cockpit._dot(g, axis)
+        plane = cockpit._sub(g, cockpit._scale(axis, along))
+        radius = math.sqrt(cockpit._dot(plane, plane))
+        assert abs(along) < 0.002, along
+        assert abs(radius - 0.1935) < 0.002, radius
+
+
+def test_roof_drop_clears_tanner_crown_without_moving_tall_or_open_cars():
+    # Issue #509: on closed cars whose outer exterior roof intersects John Tanner's posed
+    # top-1-cm crown cap (OCCUPANT_CROWN_CAP), roof_drop returns the exact vertical
+    # penetration depth; roofs above the crown and open-top cars get 0.0.
+    seat = (0.336, -0.013, 0.161)
+    identity = (0.0, 0.0, 0.0, 1.0)
+
+    def flat_quad(y: float):
+        return [
+            ((-1.0, y, -1.0), (1.0, y, -1.0), (1.0, y, 1.0)),
+            ((-1.0, y, -1.0), (1.0, y, 1.0), (-1.0, y, 1.0)),
+        ]
+
+    # Open-top car: no roof triangles overhead.
+    assert cockpit.roof_drop(seat, identity, []) == (0.0, None)
+    # Floorpan below the occupant's Head joint is ignored.
+    assert cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.1)) == (0.0, None)
+    # Roof 5 cm above Tanner's crown peak (0.8391 m): 0 drop, +5 cm clearance.
+    drop_hi, clear_hi = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.8891))
+    assert drop_hi == 0.0 and abs(clear_hi - 0.05) < 1e-6, (drop_hi, clear_hi)
+    # Low roof at 0.822 m above seat (like Speed 8's 82.1 cm): drops by exact penetration.
+    drop_lo, clear_lo = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.822))
+    expected = cockpit.OCCUPANT_CROWN_CAP[0][1] - 0.822
+    assert abs(drop_lo - expected) < 1e-6 and abs(clear_lo + expected) < 1e-6, (drop_lo, clear_lo)
+    # Outer roof wins over an interior roll-cage bar below it (AUD_8_TTR_04).
+    drop_cage, clear_cage = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.81) + flat_quad(seat[1] + 0.88))
+    assert drop_cage == 0.0 and clear_cage > 0.04, (drop_cage, clear_cage)
+
+    # patch_seats applies roof_drop to both driver and passenger seats and reports it.
+    marker = tuple(seat[i] + cockpit.VANILLA_MARKER_FROM_SEAT[i] for i in range(3))
+    data = _hierarchy([(47, marker, (0.2, 0, 0, 0.98)), (10, (0, 0, 0), identity), (11, (0, 0, 0), identity)])
+    out, rep = cockpit.patch_seats(data, roof_tris=flat_quad(seat[1] + 0.822))
+    h = upvh.parse(out)
+    drv = struct.unpack_from("<3f", h.table("markers")[1])
+    pax = struct.unpack_from("<3f", h.table("markers")[2])
+    assert abs(drv[1] - (seat[1] - expected)) < 1e-5
+    assert pax == (-drv[0], drv[1], drv[2])
+    assert abs(rep["roof_drop"] - expected) < 2e-4 and abs(rep["crown_clearance"]) < 2e-4, rep
 
 
 def test_arms_grips_are_the_probed_fists():
@@ -452,7 +506,7 @@ def test_seat_follows_the_steering_marker():
     frame = cockpit.quat_rotate((-tilt[0], 0, 0, tilt[3]), tuple(m - s for m, s in zip(marker, seat)))
     assert max(abs(a - b) for a, b in zip(frame, cockpit.VANILLA_MARKER_FROM_SEAT)) < 1e-4
     assert abs(marker[1] - seat[1] - 0.505) < 2e-3 and abs(marker[2] - seat[2] - 0.385) < 2e-3
-    assert report["driver"]["from"] == [0.3, -0.4, -0.12] and "body_eye_from_camera" in report
+    assert report["driver"]["from"] == [0.3, -0.4, -0.12] and "head_from_camera" in report
 
 
 def test_every_steering_marker_moves_to_the_wheel():

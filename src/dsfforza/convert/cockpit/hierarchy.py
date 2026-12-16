@@ -226,6 +226,13 @@ def add_gauge_records(upvh_data: bytes, ids) -> tuple[bytes, list[int]]:
 # seat marker's frame) turn their fists about RIG_COLUMN (26.6 degrees up;
 # tools/asi/src/mod_hands.cpp).
 ARMS_GRIPS = ((0.140, 0.099, 0.044), (-0.133, 0.105, 0.050))  # left (+x), right
+# Full-body occupant fists in the seat marker's frame, relative to VANILLA_MARKER_FROM_SEAT
+# (left then right; confirmed-runtime dsfcars.asi [hands] debug=1, run vm2-20261216-051712:
+# DriverSport E6305618 n=15 and DriverSaloon 452B5315 n=6 agree within 0.7 mm): 0.193 m
+# from RIG_COLUMN, BODY_GRIP_OUT (1.7 cm) outside a vanilla 0.176 m rim (kBodyCircle in
+# tools/asi/src/mod_hands.cpp).
+BODY_GRIPS = ((0.159, 0.100, 0.049), (-0.158, 0.100, 0.049))
+BODY_GRIP_OUT = 0.017
 RIG_COLUMN = (0.0, 0.448, -0.894)  # DSF model space, towards the driver
 HAND_PARAMS = (538, 559)
 
@@ -240,6 +247,12 @@ def hand_grips(pivot) -> list[tuple]:
     """Where the cockpit arms grip (ARMS_GRIPS, left then right) when the steering
     pivot (hinge = marker, p538/p559 zero) is at `pivot` (DSF model space)."""
     return [_add(pivot, g) for g in ARMS_GRIPS]
+
+
+def body_grips(pivot) -> list[tuple]:
+    """Where the full-body occupant's fists grip (BODY_GRIPS, left then right) about
+    `pivot` (VANILLA_MARKER_FROM_SEAT in the seat marker's frame)."""
+    return [_add(pivot, g) for g in BODY_GRIPS]
 
 
 def hand_shift(centre, axis, radius) -> tuple[float, float, float]:
@@ -410,9 +423,22 @@ DRIVER_SEAT_ROLE, PASSENGER_SEAT_ROLE = 10, 11
 # marker's frame within 1 cm, all but two within 2 cm (the seat tilt, 0 or -5 deg,
 # turns the frame; `dsff driver_survey vanilla`).
 VANILLA_MARKER_FROM_SEAT = (0.0, 0.469, 0.428)
-# Head-camera eye in the seat marker's frame, vanilla median (y 0.642..0.841, z -0.286..0.129):
-# about where the driver model's eyes are.
-FLEET_EYE_ABOVE_SEAT = (0.0, 0.738, -0.069)
+# Seated full-body occupant Head joint (j=5, Head) and John Tanner's posed top-1-cm hair
+# crown envelope in the seat marker's frame (research/cockpit.md, "The driver's seat follows
+# the wheel"): DriverSport runtime Head poses (dsfcars.asi [hands] debug=1, run
+# vm2-20261216-051712, n=15 across hosts 226/211/228: Head joint (0.000, 0.665, -0.082))
+# applied to john_tanner_gm (Challenges.sp entry #0, 5,764 tris, crown (-0.0001, 1.7861,
+# 0.0547) relative to character_global.fchunk UPCB+0x4930 joint 5 bind (-0.0001, 1.6147,
+# 0.0090)). Symmetrized peak and lateral/fore/aft bounds of the posed top-1-cm crown cap.
+OCCUPANT_HEAD_ABOVE_SEAT = (0.0, 0.665, -0.082)
+OCCUPANT_CROWN_ABOVE_SEAT = (0.0, 0.839, -0.041)
+OCCUPANT_CROWN_CAP = (
+    (0.0, 0.8391, -0.0407),
+    (-0.0466, 0.8327, -0.0361),
+    (0.0466, 0.8327, -0.0361),
+    (0.0, 0.8296, -0.1127),
+    (0.0, 0.8297, 0.0146),
+)
 
 
 def seat_markers(upvh_data: bytes) -> dict[int, int]:
@@ -433,14 +459,72 @@ def seat_for_marker(marker, seat_quat) -> tuple[float, float, float]:
     return _sub(marker, quat_rotate(seat_quat, VANILLA_MARKER_FROM_SEAT))
 
 
-def patch_seats(upvh_data: bytes, eye_dsf=None) -> tuple[bytes, dict]:
+def _outer_roof_y(px: float, pz: float, min_y: float, tris) -> float | None:
+    """Highest y > min_y where the vertical line (px, pz) meets `tris` ((N, 3, 3) array
+    or sequence of 3-point triangles), or None when no exterior roof lies overhead."""
+    import numpy as np
+
+    arr = np.asarray(tris, dtype=np.float64)
+    if arr.size == 0:
+        return None
+    a, b, c = arr[:, 0, :], arr[:, 1, :], arr[:, 2, :]
+    mask = (
+        (np.maximum(np.maximum(a[:, 1], b[:, 1]), c[:, 1]) > min_y)
+        & (np.minimum(np.minimum(a[:, 0], b[:, 0]), c[:, 0]) <= px)
+        & (np.maximum(np.maximum(a[:, 0], b[:, 0]), c[:, 0]) >= px)
+        & (np.minimum(np.minimum(a[:, 2], b[:, 2]), c[:, 2]) <= pz)
+        & (np.maximum(np.maximum(a[:, 2], b[:, 2]), c[:, 2]) >= pz)
+    )
+    if not np.any(mask):
+        return None
+    a, b, c = a[mask], b[mask], c[mask]
+    det = (b[:, 2] - c[:, 2]) * (a[:, 0] - c[:, 0]) + (c[:, 0] - b[:, 0]) * (a[:, 2] - c[:, 2])
+    ok = np.abs(det) >= 1e-12
+    if not np.any(ok):
+        return None
+    a, b, c, det = a[ok], b[ok], c[ok], det[ok]
+    u = ((b[:, 2] - c[:, 2]) * (px - c[:, 0]) + (c[:, 0] - b[:, 0]) * (pz - c[:, 2])) / det
+    v = ((c[:, 2] - a[:, 2]) * (px - c[:, 0]) + (a[:, 0] - c[:, 0]) * (pz - c[:, 2])) / det
+    w = 1.0 - u - v
+    hit = (u >= -1e-9) & (v >= -1e-9) & (w >= -1e-9)
+    if not np.any(hit):
+        return None
+    ys = u[hit] * a[hit, 1] + v[hit] * b[hit, 1] + w[hit] * c[hit, 1]
+    above = ys[ys > min_y]
+    return float(np.max(above)) if above.size else None
+
+
+def roof_drop(seat, seat_quat, roof_tris) -> tuple[float, float | None]:
+    """How far (m) `seat` must drop vertically so John Tanner's posed top-1-cm crown cap
+    (OCCUPANT_CROWN_CAP) clears Forza's outer exterior roof (`roof_tris`, DSF model space,
+    excluding cabin sections), and the minimum clearance (m) before any drop (None on an
+    open-top car). Returns (0.0, clearance) when the crown already clears the roof."""
+    head_y = _add(seat, quat_rotate(seat_quat, OCCUPANT_HEAD_ABOVE_SEAT))[1]
+    min_clear = None
+    for pt in OCCUPANT_CROWN_CAP:
+        world = _add(seat, quat_rotate(seat_quat, pt))
+        ry = _outer_roof_y(world[0], world[2], head_y, roof_tris)
+        if ry is not None:
+            clear = ry - world[1]
+            if min_clear is None or clear < min_clear:
+                min_clear = clear
+    if min_clear is None:
+        return 0.0, None
+    return max(0.0, -min_clear), min_clear
+
+
+def patch_seats(upvh_data: bytes, eye_dsf=None, roof_tris=None) -> tuple[bytes, dict]:
     """Move the driver's seat marker (role 10, where the game seats the driver
     model) so the steering marker (role 0x2F, last record) sits where vanilla
     cars have it in the seat's frame (VANILLA_MARKER_FROM_SEAT), and the
     passenger's (role 11) to the mirrored x at the same height and depth.
-    Call after patch_hierarchy with VO3D p538/p559 at zero (hand_params). The
-    marker quaternions (seat tilt) stay the host's. `eye_dsf` (the head camera)
-    only goes into the report, against the driver model's eyes."""
+    When `roof_tris` (Forza's outer exterior body triangles in DSF model space,
+    without cabin sections) is given and Tanner's posed crown cap
+    (OCCUPANT_CROWN_CAP) intersects the outer roof, lowers the seat vertically
+    by that exact intersection depth (roof_drop). Call after patch_hierarchy
+    with VO3D p538/p559 at zero (hand_params). The marker quaternions (seat
+    tilt) stay the host's. `eye_dsf` (the head camera) only goes into the
+    report, against the occupant's head joint."""
     from dsfforza.formats import upvh
 
     h = upvh.parse(upvh_data)
@@ -455,6 +539,9 @@ def patch_seats(upvh_data: bytes, eye_dsf=None) -> tuple[bytes, dict]:
     driver_at = h.offsets["markers"] + slots[DRIVER_SEAT_ROLE] * 0x20
     quat = struct.unpack_from("<4f", data, driver_at + 0x10)
     seat = seat_for_marker(marker, quat)
+    drop, clear = roof_drop(seat, quat, roof_tris) if roof_tris is not None else (0.0, None)
+    if drop > 0.0:
+        seat = (seat[0], seat[1] - drop, seat[2])
     for role, pos in ((DRIVER_SEAT_ROLE, seat), (PASSENGER_SEAT_ROLE, (-seat[0], seat[1], seat[2]))):
         if role in slots:
             at = h.offsets["markers"] + slots[role] * 0x20
@@ -463,10 +550,16 @@ def patch_seats(upvh_data: bytes, eye_dsf=None) -> tuple[bytes, dict]:
                 "to": [round(c, 4) for c in pos],
             }
             struct.pack_into("<3f", data, at, *pos)
-    body_eye = _add(seat, quat_rotate(quat, FLEET_EYE_ABOVE_SEAT))
-    report["body_eye"] = [round(c, 4) for c in body_eye]
+    head = _add(seat, quat_rotate(quat, OCCUPANT_HEAD_ABOVE_SEAT))
+    crown = _add(seat, quat_rotate(quat, OCCUPANT_CROWN_ABOVE_SEAT))
+    report["head"] = [round(c, 4) for c in head]
+    report["crown"] = [round(c, 4) for c in crown]
+    if clear is not None:
+        report["crown_clearance"] = round(clear + drop, 4)
+    if drop > 0.0:
+        report["roof_drop"] = round(drop, 4)
     if eye_dsf is not None:
-        report["body_eye_from_camera"] = [round(b - e, 4) for b, e in zip(body_eye, eye_dsf)]
+        report["head_from_camera"] = [round(b - e, 4) for b, e in zip(head, eye_dsf)]
     return bytes(data), report
 
 
