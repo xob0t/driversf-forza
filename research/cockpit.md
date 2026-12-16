@@ -779,7 +779,7 @@ doubled gear glyph immediately after probe speed hold) and **#195** (rare
 1-pixel dark specks inside S2000's lit band; watertight mesh and underlay ruled
 out cracks/gaps).
 
-### Derived display rules (#506, confirmed-static)
+### Derived display rules (#506, confirmed-static; confirmed-runtime)
 
 Static RE of `Driver.exe` 1.04, Forza FM4/FH1 XEX (`out/re3b`), 30 `.dt` vector
 fonts, and all 415 cached `.bgf` dash scenes replaced seven fitted/guessed rules
@@ -841,6 +841,19 @@ in `digital_dash.py` and `dash_scene.py`:
    **159/159** rotating covers, masks, and fans (including `VIP_Viper_13`'s
    combined needle+fan at `2.98` and 30+ race MFDs at `3.18`) have aspect
    `<= 3.18`.
+
+**Confirmed-runtime (VM 2, `vm2-20261216-085934` before vs `vm2-20261216-090301`
+after; `-HoldMph '65,120'` on `MAS_GranTurismoS_10`, `HON_S2000_03`,
+`VIP_Viper_13`, `FER_599XX_10`, `PAN_51_Esperante_05`):** With `dwCaps |= 0x8000`
+and no luminance dimming, `PAN_51_Esperante_05`'s pale turquoise LCD renders
+cleanly with high-contrast black digits and no #161 glare (median face RGB
+`(65, 130, 115)` -> `(61, 150, 112)`), `HON_S2000_03` / `FER_599XX_10` /
+`MAS_GranTurismoS_10` / `VIP_Viper_13` lose the washed-out grey linear-read
+background lift and match their surrounding bezels, and `dg1`/`dg3` curved
+digits (`MAS_GranTurismoS_10` gear `5`, `FER_599XX_10` `65 4.0 67 75`) recover
+their full concave inner contours. Offline `render_compare diff` (`out/rc/digital-dash-506`)
+confirms zero non-display changes across all 5 digital-dash cars and zero byte
+changes on analog control `FOR_MustangBOSS429_70`.
 
 **Remaining fitted rules in #506:** Undriven readouts in
 `dash_scene.apply_state()` (fuel/water/oil/odometer/clock — `g_fDigiData` carries
