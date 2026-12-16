@@ -826,7 +826,7 @@ def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str |
             )
         return (
             f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
-            r"re-extract plugin\dsff_accel.dll from the release archive."
+            r"re-extract plugin\dsff_accel.dll and plugin\dsff_accel.build.json from the release archive."
         )
     if st.state == "abi-mismatch":
         return (

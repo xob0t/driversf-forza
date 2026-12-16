@@ -98,7 +98,11 @@ def _validate_accel(accel_path: Path, repo: Path) -> dict:
             "build on 64-bit Windows with tools\\accel\\build.ps1, or pass --no-accel)"
         )
     accel_src = repo / "tools" / "accel"
-    sources = _accel.sources_digest(accel_src) if (accel_src / "src").is_dir() else None
+    if not (accel_src / "src").is_dir():
+        raise SystemExit(
+            f"{accel_src}: accelerator source directory not found (cannot verify {accel_path}; pass --no-accel)"
+        )
+    sources = _accel.sources_digest(accel_src)
     state, detail = _accel.check_stamp(accel_path, sources, repo=repo, abi_ok=True)
     if state != "current":
         raise SystemExit(
@@ -110,7 +114,7 @@ def _validate_accel(accel_path: Path, repo: Path) -> dict:
     return {
         "sha256": str(stamp["sha256"]).upper(),
         "abi": int(stamp["abi"]),
-        **({"sources": stamp["sources"]} if "sources" in stamp else {}),
+        "sources": stamp["sources"],
     }
 
 

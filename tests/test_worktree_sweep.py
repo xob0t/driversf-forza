@@ -175,12 +175,15 @@ def test_worktree_setup_validates_accel_stamp_before_copying():
         out = run_setup()
         assert "missing dsff_accel.build.json" in out and not wt_dll.exists(), out
 
-        # 2. Non-dict JSON, bad sha256, bad abi, bad sources -> all skipped.
+        # 2. Non-dict JSON, bad sha256, bad abi (including > Int32), bad/non-string sources -> all skipped.
         for bad_text, needle in (
             ("[]", "invalid"),
             (json.dumps({"sources": digest, "sha256": "0" * 64, "abi": _accel.ABI_VERSION}), "SHA-256"),
             (json.dumps({"sources": digest, "sha256": good_sha, "abi": _accel.ABI_VERSION - 1}), "ABI"),
+            (json.dumps({"sources": digest, "sha256": good_sha, "abi": 4294967296}), "ABI"),
             (json.dumps({"sources": "deadbeef", "sha256": good_sha, "abi": _accel.ABI_VERSION}), "sources"),
+            (json.dumps({"sources": [], "sha256": good_sha, "abi": _accel.ABI_VERSION}), "sources"),
+            (json.dumps({"sources": True, "sha256": good_sha, "abi": _accel.ABI_VERSION}), "sources"),
         ):
             main_stamp.write_text(bad_text, encoding="utf-8")
             out = run_setup()

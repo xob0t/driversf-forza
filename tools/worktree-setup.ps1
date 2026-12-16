@@ -172,6 +172,17 @@ function Get-ExpectedAccelAbi([string]$RepoRoot) {
     return $null
 }
 
+function Get-FileSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToUpperInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 $hereAccel = Join-Path $here 'out\accel\dsff_accel.dll'
 $mainAccel = Join-Path $main 'out\accel\dsff_accel.dll'
 if (Test-Path -LiteralPath $hereAccel) {
@@ -193,14 +204,14 @@ if (Test-Path -LiteralPath $hereAccel) {
         }
         $hereDigest = Get-AccelSourcesDigest (Join-Path $here 'tools\accel')
         $expectedAbi = Get-ExpectedAccelAbi $here
-        $actualHash = (Get-FileHash -LiteralPath $mainAccel -Algorithm SHA256).Hash.ToUpperInvariant()
+        $actualHash = Get-FileSha256 $mainAccel
         if ($null -eq $mainStamp) {
             $skipReason = 'invalid dsff_accel.build.json in main'
-        } elseif (-not $hereDigest -or $mainStamp.sources -cne $hereDigest) {
+        } elseif (-not $hereDigest -or ($mainStamp.sources -isnot [string]) -or $mainStamp.sources -cne $hereDigest) {
             $skipReason = 'tools\accel sources differ from main stamp'
-        } elseif (-not $mainStamp.sha256 -or $mainStamp.sha256.ToString().ToUpperInvariant() -cne $actualHash) {
+        } elseif (($mainStamp.sha256 -isnot [string]) -or -not $mainStamp.sha256 -or $mainStamp.sha256.ToUpperInvariant() -cne $actualHash) {
             $skipReason = 'main dsff_accel.dll SHA-256 does not match stamp'
-        } elseif ($null -eq $expectedAbi -or $null -eq $mainStamp.abi -or ($mainStamp.abi -isnot [int] -and $mainStamp.abi -isnot [long]) -or [int]$mainStamp.abi -ne $expectedAbi) {
+        } elseif ($null -eq $expectedAbi -or $null -eq $mainStamp.abi -or ($mainStamp.abi -isnot [int] -and $mainStamp.abi -isnot [long]) -or [long]$mainStamp.abi -ne [long]$expectedAbi) {
             $skipReason = 'main dsff_accel.dll ABI does not match _accel.py'
         }
     }
