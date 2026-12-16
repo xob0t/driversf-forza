@@ -839,12 +839,15 @@ matched-pair means `m=cand/base` and win/loss against `host (H)`):
 **Validated (`TP`):** under zero-leakage grouped LOO (all 48 pairs with zero exclusions,
 47 multi-gear pairs, and the 45-pair fit rule alike), `TP` beats every baseline (`H`, `M`,
 `F`, `A`, `TORQUE_FIT`, Forza-derived, `pace`) on parameter error and beats `H`/`A`/`F`/`M`/
-Forza/`pace` on zero-leakage `handling_sim` `60-100`, `v20` and `v60`. `TORQUE_POWER_FIT`
-stays unchanged (within 0.009 MAD of the held-out multi-gear folds) and its
-`TODO(fit, #516)` marker becomes a citation. Legacy `handling.TORQUE_FIT` (`--handling
-forza`) beats `H` slightly on parameter MAD (0.812 / 0.802 vs 0.874) but loses to `H` on
-`handling_sim` `60-100` (mean 0.212 / 0.231 vs 0.187; 19+/26- and 18+/28-) and loses to
-`TP` everywhere, so it keeps `TODO(fit, #516)`.
+Forza/`pace` on zero-leakage `handling_sim` `60-100`, `v20` and `v60` (on matched `60-150`,
+`TP47` trails `H` 0.242 vs 0.199). `TORQUE_POWER_FIT` stays unchanged (within 0.009 MAD of
+the held-out multi-gear folds) and its `TODO(fit, #516)` marker becomes a citation. Legacy
+`handling.TORQUE_FIT` (`--handling forza`) beats `H` slightly on parameter MAD (0.812 /
+0.802 vs 0.874), loses to `H` on `handling_sim` `60-100` win/loss (19+/26- for `T48`,
+18+/28- for `T47`; matched mean 0.183 vs 0.187 for `T48` and 0.202 vs 0.187 for `T47`,
+while full-completion mean 0.212 / 0.231 includes one additional completion), and trails
+`TP` on parameter error, `60-100` and `v20` (`T48` edges `TP48` on `v60` mean 5.450 vs
+5.505 mph), so it keeps `TODO(fit, #516)`.
 
 **Engine inertia R (p355, #516).** Rule R sets `p355 = fleet median(p355 / p18) x new p18`.
 The fold median ratio is `1.600e-5` in all 48 folds. Using each fold's zero-leakage `TP`
