@@ -269,6 +269,17 @@ def test_pipe_needs_more_wall_than_cap():
     assert exhaust.find_tips([body, _section("bumperRa", tube + cap)], Placement(0, 0)) == []
 
 
+def test_pipe_must_have_depth_and_two_cross_section_dimensions():
+    def tips(tris):
+        return exhaust.find_tips([body, _section("bumperRa", tris)], Placement(0, 0))
+
+    body = _body()
+    assert tips(_tube((0.0, 0.2), 0.03, 2.095, 2.1)) == []  # shallow trim ring
+    assert len(tips(_tube((0.0, 0.2), 0.03, 2.088, 2.1))) == 1
+    narrow = _tube((0.0, 0.2), 0.012, 2.04, 2.1)
+    assert tips([tuple((x * 1.5, y, z) for x, y, z in tri) for tri in narrow]) == []
+
+
 def test_copied_markers_pop_the_hinge_once():
     from dsfforza.convert import damage
 

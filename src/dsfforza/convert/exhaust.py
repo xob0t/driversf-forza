@@ -104,8 +104,7 @@ BACK = (0.0, 0.0, -1.0)  # DSF model space: +z forward, so the flow of a rear pi
 PIPE_MAX_SIZE = 0.25  # m: larger side 0.2025 to 0.3165
 PIPE_REAR = 0.3  # m from the back: 0.2533 to 3.0800 (0.2784 to 0.3559 on the other bodies)
 PIPE_MAX_SIDE_HEIGHT = 0.25  # lower quarter of the body: centre heights 0.2088 to 0.2672
-# TODO(fit, #529): no clear length gap or angular scale for the wall and coverage tests.
-PIPE_MIN_LENGTH = 0.015  # m along the flow
+# TODO(fit, #529): no clear angular scale for the wall and coverage tests.
 PIPE_WALL = 0.5  # |normal . axis| below this: a wall triangle of a tube along the axis
 PIPE_SECTORS = 12  # directions round the axis the walls' normals are counted in
 PIPE_SECTOR_SHARE = 0.02  # of the wall area a direction needs
@@ -289,7 +288,9 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
         # trim (smaller side 0.0103 to 0.0355 m).
         if size.min() < MIN_SIZE or size.max() > PIPE_MAX_SIZE:
             continue
-        if (hi - lo)[axis] < PIPE_MIN_LENGTH:
+        # With both cross-section dimensions and wall majority required,
+        # trim rings end at 0.0054 m and tubes start at 0.0152 m.
+        if (hi - lo)[axis] < MIN_THICK:
             continue
         wall = np.abs(n[:, axis]) < PIPE_WALL
         # More wall than end face (wall shares 0.197 to 0.568).
