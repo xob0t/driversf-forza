@@ -293,16 +293,28 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
 # Fits from the 45 vanilla DSF vehicles that have a Forza counterpart (research/handling.md):
 #   p160 ~ 50.83 + 0.477 * Forza TopSpeed-mph  (residual sd 8.3 mph; DSF caps at 160)
 #   p18  ~ 14.735 * peak_Nm ** 0.621           (DSF torque is "game" torque, compressed)
-#   inertia ~ k * box inertia from Forza's BlockDim (k = 2.30, 2.36, 2.70)
+#   inertia ~ k * box inertia from Forza's BlockDim (k = 2.30, 2.36, 2.70; held out below)
 #   torque at idle / redline ~ 0.92 / 0.87 x Forza's value
 # and the fleet's 5-95% ranges, used as clamps.
 TOP_SPEED_FIT = (50.83, 0.477)  # forza mode only; the DSF-first p160 is dsf_top_speed (#462)
 TOP_SPEED_CAP = 160.0
 TORQUE_FIT = (14.735, 0.621)  # TODO(fit, #516)
-INERTIA_K = (2.30, 2.36, 2.70)  # TODO(fit, #518)
+# Inertia p15..p17 = k x the box inertia of Forza's BlockDim and mass: k the median ratio of
+# Reflections' values to the box over the 48 vanilla/Forza pairs (an authored domain,
+# AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",
+# #518): refitted without each pair's model, k moves 2.294..2.302 / 2.344..2.359 /
+# 2.698..2.700, and the held-out |log error| has median 0.066 / 0.053 / 0.095 against
+# 0.19 / 0.19 / 0.12 for the host's values, 0.12 / 0.10 / 0.10 for host x mass and
+# 0.83 / 0.86 / 0.99 for Forza's plain box (k = 1); nearer than the host on 35 / 38 / 30.
+INERTIA_K = (2.30, 2.36, 2.70)
 CURVE_SCALE = (0.92, 0.87)
 CLAMP = {522: (0.5, 0.87), 523: (0.53, 0.78), 524: (0.38, 0.75), 371: (0.15, 0.3)}
-FRONT_WEIGHT_CLAMP = (0.42, 0.58)  # TODO(fit, #519)
+# Forza's front weight clamped to the vanilla fleet's 5..95% range (137 cars: 0.420..0.575):
+# rule CZ (p32) and rule W (p345, p505). Held out (research/handling.md, "Held-out
+# validation of the handling fits", #519): on the 14 of 48 pairs whose Forza front weight
+# lies outside it, the clamped value is nearer Reflections' on 12 / 11 / 12 (p345 / p505 /
+# p32), mean |error| 0.025 / 0.12 / 0.080 against 0.045 / 0.18 / 0.14 unclamped.
+FRONT_WEIGHT_CLAMP = (0.42, 0.58)
 # Scaled by the mass ratio (new / host): the vanilla fleet keeps these roughly
 # proportional to mass (p368 = 0.65 x mass, IQR 11%), so scaling keeps the host's
 # ride frequency, grip in g, and drivetrain-to-body inertia ratio.

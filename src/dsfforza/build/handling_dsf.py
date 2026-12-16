@@ -293,13 +293,22 @@ def ridge_fit(xs: list[list[float]], ys: list[float], ridge: float) -> list[floa
 
 
 # Largest log change rule F may make (the fleet fit's year term moved a 1969 Charger's
-# tyre stiffness 30% below its host).
-F_LIMIT = 0.22  # TODO(fit, #517)
+# longitudinal tyre stiffness 30% below its host). TODO(fit, #517): chosen on that one car;
+# chosen inside each fold of the nested leave-one-out instead, the limit is 0.5 (no limit
+# scores the same) in all 48 folds, held-out MAD error p13 0.523 / p369 0.479 against
+# 0.534 / 0.498 with 0.22 (research/handling.md, "Held-out validation of the handling
+# fits"). A wider limit changes the launch of the ports it binds on (p369 is the
+# longitudinal slip stiffness), so it waits on a roster check with handling_sim and in game.
+F_LIMIT = 0.22
 
 
 class FleetModel:
-    """Per-parameter least-squares fit over the fleet (ridge 1e-2 on the slopes).
-    TODO(fit, #517): rules F (p13, p369) and A (p366, p367) regress onto the fleet."""
+    """Per-parameter least-squares fit over the fleet (ridge 1e-2 on the slopes): rules F
+    (p13, p369) and A (p366, p367), where the fleet puts a car of the port's specs. Handling
+    values are an authored domain (AGENTS.md). Held out (research/handling.md, "Held-out
+    validation of the handling fits", #517): refitted without each pair's model, mean MAD
+    error over the 48 pairs p13 F 0.534, p369 F 0.498, p366 A 0.576, p367 A 0.396, against
+    0.611, 0.597, 0.669, 0.615 for the host's values."""
 
     def __init__(self, rows: list[dict], exclude: set[int] = frozenset()):
         self.rows = [r for r in rows if r["id"] not in exclude]
@@ -343,7 +352,12 @@ class FleetModel:
 # redline, top speed fit, tyre radius). Springs and dampers follow the mass (M) so the
 # host's static sag and ride frequency carry over (LOO neutral). Parameters not listed,
 # among them every steering, assist, tyre-falloff and suspension-geometry value, keep
-# the host's (H).
+# the host's (H). TODO(fit, #522): a selection tuned on the same pairs it is scored on.
+# Repeated inside each fold (nested leave-one-out, research/handling.md, "Held-out
+# validation of the handling fits"), the selection's held-out error over the 130 table
+# parameters is 0.614 (pool M, F, Z, W) or 0.608 (with A) against 0.613 for this table and
+# 0.624 for the host's values, but on all 48 pairs it picks a different rule for 8 (or 43)
+# parameters, so this table as it stands is not the selection's output.
 RULES: dict[int, str] = {
     0: "Z",
     1: "M",
@@ -377,10 +391,15 @@ RULES: dict[int, str] = {
     # (research/handling.md, "Steering lock").
     298: "Z",
 }
-# CoG height (rule CY): p30 = hub height + Forza CMHeight - drive tyre radius + 0.052 m;
-# on the 48 pairs |error| 0.030 m against 0.054 for the fleet median offset. The CoG is
-# the strongest predictor of handbrake rotation in game (with p32 and the yaw inertia).
-COG_HEIGHT_OFFSET = 0.052  # TODO(fit, #520)
+# CoG height (rule CY): p30 = hub height + Forza CMHeight - drive tyre radius + 0.052 m.
+# The CoG is the strongest predictor of handbrake rotation in game (with p32 and the yaw
+# inertia). Vanilla p30 is whole centimetres, probably hand-set (#598), and no static
+# reference explains the offset ("CoG height offset: static round"): an authored value.
+# Held out (research/handling.md, "Held-out validation of the handling fits", #520): the
+# offset refitted without each pair's model (median residual, 0.049..0.051) misses
+# Reflections' p30 by 0.035 m on average (median 0.026, sd 0.049) over the 48 pairs,
+# against 0.059 m with no offset and 0.038 m for the host's CoG over its own hubs.
+COG_HEIGHT_OFFSET = 0.052
 # On a host of the car's own model the vanilla VO3D is Reflections' version of the car:
 # keep it, only follow the hubs (wheelbase, CoG offset scaled with it) and Forza's lock.
 SAME_MODEL_RULES: dict[int, str] = {361: "GH", 32: "CH", 298: "Z"}
@@ -425,7 +444,7 @@ def stat_bars(params: dict[int, float], specs: Specs) -> dict[str, float]:
 # Handbrake rotation (yaw change in 3 s after a 0.4 s Space+Right flick, degrees) from
 # 46 in-game runs on 9 vanilla cars and 7 ports (runs 20261022-050855, -055824, -063701):
 # 25.3 - 11.56 x p16/p0 + 5.64 x p369/p0 - 41.4 x p368/p0 + 1.68 x mph, R^2 0.63,
-# rms 11 deg. Yaw inertia per kg, lateral stiffness per kg and grip per kg are the dials
+# rms 11 deg. Yaw inertia per kg, longitudinal stiffness per kg and grip per kg are the dials
 # Reflections' cars differ by. drift_index() is the speed-free part.
 DRIFT_FIT = (-11.564, 5.639, -41.438)  # TODO(fit, #517): drift dial, off by default
 
@@ -459,12 +478,25 @@ class Context:
 
 
 TORQUE_SCALED = (355, 358)
+# Drive split of an AWD port without an AWD host or drivetrain donor: the median front share
+# of the 24 AWD vanilla cars. Held out (research/handling.md, "Held-out validation of the
+# handling fits", #522): the median without each pair's model is 0.25 in every fold, and it
+# misses Reflections' split by 0.036 on average over the 14 AWD pairs, against 0.043 for
+# the 0.3 used before and 0.13 for Forza's own split (1 - RearToqueSplit). Every vanilla AWD
+# car is a usable host, so every AWD port has an AWD drivetrain donor and this is a fallback
+# only (no roster car reaches it).
+AWD_SPLIT = 0.25
 # Rule W: parameters Reflections set from the weight distribution (front share fw of the
 # axle load, from p32: 0.5 + (p32 - axle midpoint) / wheelbase), fitted over the fleet.
 # p345 is the base of the axle balance in FUN_008BD9B0 (r = -0.93 with fw, residual sd
-# 0.015 over 136 cars): swapping a GT-R port's 0.58 for the vanilla 0.51 brought its
-# handbrake rotation from 41 to 90 deg (vanilla 72 to 82).
-WEIGHT_BALANCE = {345: (0.9448, -0.8298), 505: (3.035, -3.812)}  # TODO(fit, #519)
+# 0.015 over 137 cars): swapping a GT-R port's 0.58 for the vanilla 0.51 brought its
+# handbrake rotation from 41 to 90 deg (vanilla 72 to 82). Held out (research/handling.md,
+# "Held-out validation of the handling fits", #519): refitted without each vanilla model,
+# the lines' residual sd is 0.0154 (p345) and 0.164 (p505) against 0.042 and 0.24 for the
+# fleet median; on the 48 pairs, from Forza's front weight with the lines refitted without
+# the pair's model, MAD error 0.79 / 0.79 against 1.14 / 0.91 for the host's value and
+# 1.15 / 0.93 for the set donor's.
+WEIGHT_BALANCE = {345: (0.9448, -0.8298), 505: (3.035, -3.812)}
 
 
 def candidates(ctx: Context, pid: int, new: dict[int, float]) -> dict[str, float]:
@@ -705,8 +737,7 @@ def build(
     elif ctx.specs.drive == "RWD":
         put(371, 0.0, "D")
     else:
-        # TODO(fit, #522): 0.3 is a fleet-typical split; Forza states its own.
-        put(371, value(b, 371) if host_drive == "AWD" and value(b, 371) > 0 else 0.3, "D")
+        put(371, value(b, 371) if host_drive == "AWD" and value(b, 371) > 0 else AWD_SPLIT, "D")
     put(392, ctx.car.wheelbase, "Forza wheelbase (hub patch)")
     # CoG fore/aft: the host's offset from its axle midpoint, scaled to the new wheelbase
     # (CH), or Forza's weight distribution (CZ).
@@ -720,7 +751,7 @@ def build(
         put(30, cy, "CY")
         if 599 in b:
             put(599, cy, "CY (p599 = p30)")
-    # Drift dial: move p369 (lateral stiffness) so the car's drift index lands where the
+    # Drift dial: move p369 (longitudinal stiffness) so the car's drift index lands where the
     # fleet puts a car of its specs: "rel" the host's index moved by the fleet model's
     # difference between the two cars' specs, "abs" the fleet model's prediction. At most
     # +-30% on p369. Not on a same-model host (that VO3D is the car).
@@ -761,6 +792,11 @@ def context(
     model = FleetModel(fit_set(fleet), exclude)
 
     # TODO(fit, #522): the counts (two more hosts, 10 years) were picked by the LOO score.
+    # Chosen inside each fold (nested leave-one-out, research/handling.md, "Held-out
+    # validation of the handling fits"), the selection takes five hosts in all 48 folds
+    # (feel-set error 0.473 held out, against 0.531 for three hosts and 10 years and 0.615
+    # for the host's own sets). Five hosts changes the feel sets of most ports: it waits on
+    # the handbrake and drift-recovery runs (rounds 3 and 4).
     # Set donors: the host and the next best-ranked hosts of the car's drivetrain and era
     # (within 10 years); the Mito's second-best host, a 1971 Fiat 500, gave it a launch
     # 3 s slower than its host's, and the Huayra (2012) took the 1997
