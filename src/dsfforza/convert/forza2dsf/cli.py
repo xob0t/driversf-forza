@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> None:
 
         opts.cockpit_opts = cockpit.CockpitOptions(shell_lod=args.cockpit_shell_lod, decimate=args.cockpit_decimate)
 
-    car = load_car(args.car, args.name)
+    car = load_car(args.car, args.name, gamedb=args.gamedb)
     dims = car_dims(car, args.gamedb)
     with args.archive.open("rb") as stream:
         root = read_chunk(stream, 0)

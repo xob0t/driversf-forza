@@ -213,6 +213,49 @@ FORZA_BASE_PARTS: tuple[str, ...] = (
     "exhaustRa",
 )
 
+# Non-upgrade patterns from CarPartAttributes.xml <DefaultParts> (89 entries total, identical
+# in FM4 and FH1, loaded by FM4 0x82906d08 / FH1 0x82daf9a0 and used by SetActiveParts at
+# FM4 0x82906670..0x829066b0 / FH1 0x82daf308..0x82daf348 when the caller passes an empty
+# include vector). Omits the 6 gamedb-controlled upgrade slots (bumperF, bumperR, hood,
+# wing, skirtL, skirtR), raised pop-up lamps (headlightLup, headlightRup), and exhaust*
+# (selected by _apply_exhaust_rule). Keeping these alongside GetPartsList's 72 fixed names
+# preserves stock parts that artists named with `#` -> `a` (e.g. `mirrorRa` on the Minis,
+# `wingcentera` on PAN_050_Abruzzi_11) without admitting any upgrade variant.
+FORZA_DEFAULT_NON_UPGRADE_PARTS: tuple[str, ...] = (
+    "bumper#",
+    "bumperFrameF#",
+    "bumperFrameR#",
+    "mirrorL#",
+    "mirrorR#",
+    "wingendL#",
+    "wingendR#",
+    "wingcenter#",
+    "wheelLF#",
+    "wheelLR#",
+    "wheelRF#",
+    "wheelRR#",
+    "caliperLF#",
+    "caliperLR#",
+    "caliperRF#",
+    "caliperRR#",
+    "interior*",
+    "headlightL#",
+    "headlightR#",
+    "taillightL_LOD#",
+    "taillightR_LOD#",
+    "lampglassL#",
+    "lampglassR#",
+    "suspension",
+    "trunk#",
+    "trunk1#",
+    "grille#",
+    "wing1#",
+    "wing2#",
+    "wing3#",
+    "taillightL#",
+    "taillightR#",
+)
+
 # NonUpgradeableParts entries from CarPartAttributes.xml inside Shared.zip (identical in FM4
 # and FH1), loaded by FM4 0x82906d08 / 0x82905a48 and unconditionally enabled in SetActiveParts
 # (FM4 0x8290693c, FH1 0x82daf5c8).
@@ -380,10 +423,22 @@ def _glob_ci(name: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(name.lower(), pattern.lower())
 
 
-def _apply_exhaust_rule(names: list[str], vis: list[bool]) -> None:
+def _is_placeholder_stub(section: carbin.Section) -> bool:
+    """Turn 10 empty-slot placeholder mesh: every LOD 1 subsection uses the dummy material
+    `<section>_LOD1` (e.g. 8-tri origin cubes on `exhaustLa`/`exhaustRa` of TOY_Camry_07,
+    LAM_ReventonRoadster_09, NIS_Leaf_11 — never a real Forza shader technique)."""
+    l1 = [sub for sub in section.subsections if sub.lod == 1]
+    return bool(l1) and all(sub.material.lower() == f"{section.name.lower()}_lod1" for sub in l1)
+
+
+def _apply_exhaust_rule(sections: list[carbin.Section], vis: list[bool]) -> None:
     """Rear-bumper-keyed exhaust selection (FM4 0x82906974..0x82906cf8, FH1 0x82daf610..0x82daf990):
     extract the suffix after `bumperR` (7 chars) of the active rear bumper, turn off all
-    `exhaust*`, and enable matching L/R (or single centre) exhausts."""
+    `exhaust*`, and enable matching L/R (or single centre) exhausts. Skips Turn 10 `<name>_LOD1`
+    placeholder stubs so empty origin boxes never suppress a real `exhausta`, and if no standard
+    `exhaust[LR]?<suffix|a|>` exists at all, preserves non-upgrade `exhaust*` (e.g. `exhaustaL`/
+    `exhaustaR`) rather than blanking the car's only exhausts."""
+    names = [s.name for s in sections]
     active_br = next((n for n, v in zip(names, vis) if v and _glob_ci(n, "bumperR*")), None)
     if active_br is None:
         return
@@ -394,20 +449,29 @@ def _apply_exhaust_rule(names: list[str], vis: list[bool]) -> None:
     if len(suffix) != 1:
         return
 
-    def enable(pattern: str) -> bool:
+    def enable_real(pattern: str) -> bool:
         hit = False
-        for i, n in enumerate(names):
-            if _glob_ci(n, pattern):
+        for i, sec in enumerate(sections):
+            if not _is_placeholder_stub(sec) and _glob_ci(sec.name, pattern):
                 vis[i] = True
                 hit = True
         return hit
 
     any_lr = False
     for side in ("exhaustL", "exhaustR"):
-        if enable(side + suffix) or enable(side + "a") or enable(side):
+        if enable_real(side + suffix) or enable_real(side + "a") or enable_real(side):
             any_lr = True
-    if not any_lr and not enable("exhaust" + suffix) and not enable("exhausta"):
-        enable("exhaust")
+    matched = any_lr or enable_real("exhaust" + suffix) or enable_real("exhausta") or enable_real("exhaust")
+    if not matched:
+        for i, sec in enumerate(sections):
+            low = sec.name.lower()
+            if (
+                low.startswith("exhaust")
+                and not _is_placeholder_stub(sec)
+                and not low.endswith("race")
+                and not re.fullmatch(r"exhaust[lr]?[b-z]", low)
+            ):
+                vis[i] = True
 
 
 def _select_active_parts(
@@ -427,8 +491,9 @@ def _select_active_parts(
                 hit = True
         return hit
 
-    # 1. Fixed 72 base parts + stock List_PartsStrings positive tokens (FM4 0x829066e4..0x82906854).
-    for item in (*FORZA_BASE_PARTS, *stock_includes):
+    # 1. Fixed 72 base parts + CarPartAttributes.xml non-upgrade <DefaultParts> + stock
+    #    List_PartsStrings positive tokens (FM4 0x82906670..0x82906854).
+    for item in (*FORZA_BASE_PARTS, *FORZA_DEFAULT_NON_UPGRADE_PARTS, *stock_includes):
         pat = item.replace("#", "A")
         if not enable(pat):
             pat = item.replace("#", "")
@@ -451,8 +516,23 @@ def _select_active_parts(
     for pat in FORZA_NON_UPGRADEABLE_PARTS:
         enable(pat)
 
-    # 5. Rear-bumper-keyed exhaust selection.
-    _apply_exhaust_rule(names, vis)
+    # 5. Non-upgrade glazing not listed among GetPartsList's 44 fixed glass*/lexan* names
+    #    (interior bulkhead `glassM` and lowered pop-up covers `glassLHLdown`/`glassRHLdown`):
+    #    preserve unless explicitly excluded, a raised pop-up, or an aftermarket lamp variant.
+    name_set = set(names)
+    for i, n in enumerate(names):
+        low = n.lower()
+        if (
+            not vis[i]
+            and low.startswith(("glass", "lexan"))
+            and not raised_lamp(n, name_set)
+            and not re.fullmatch(r"(glass|lexan)(lhl|rhl|ltl|rtl)[b-z]", low)
+            and not any(_glob_ci(n, exc) for exc in stock_excludes)
+        ):
+            vis[i] = True
+
+    # 6. Rear-bumper-keyed exhaust selection.
+    _apply_exhaust_rule(sections, vis)
     return [s for s, v in zip(sections, vis) if v]
 
 
@@ -461,6 +541,7 @@ def _vanilla_fallback(sections: list[carbin.Section]) -> list[carbin.Section]:
     vanilla_sections() is called without a gamedb/media name."""
     names = {s.name for s in sections}
     low_names = {n.lower() for n in names}
+    base_low = {b.lower() for b in FORZA_BASE_PARTS}
     keep = []
     for s in sections:
         name = s.name
@@ -468,6 +549,9 @@ def _vanilla_fallback(sections: list[carbin.Section]) -> list[carbin.Section]:
         if low.endswith("race") and low != "race":
             continue
         if raised_lamp(name, names):
+            continue
+        if low in base_low:
+            keep.append(s)
             continue
         m_fam = re.fullmatch(r"([a-z]+)([a-z0-9])", low)
         if m_fam and m_fam.group(1) in _UPGRADE_FAMILIES and m_fam.group(2) != "a":

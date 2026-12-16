@@ -287,6 +287,9 @@ def test_dbless_fallback_drops_issue_575_defects_and_keeps_popups():
         "skirtLc",
         "skirtRc",
         "exhausta",
+        "exhaustL",
+        "exhaustR",
+        "exhaustb",
         "exhaustLc",
         "taillightL",
         "taillightLd",
@@ -310,6 +313,8 @@ def test_dbless_fallback_drops_issue_575_defects_and_keeps_popups():
         "doorL",
         "bumperFa",
         "exhausta",
+        "exhaustL",
+        "exhaustR",
         "taillightL",
         "glassLTL",
         "mirrorL",
@@ -320,3 +325,144 @@ def test_dbless_fallback_drops_issue_575_defects_and_keeps_popups():
         "speed_mid",
         "speed_max",
     ], kept
+
+
+def _sec_with_sub(name: str, material: str, lod: int = 1) -> carbin.Section:
+    s = carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0))
+    s.lod0_vertices = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)] if lod == 0 else []
+    s.lod_vertices = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)] if lod > 0 else []
+    s.subsections.append(carbin.SubSection(material, lod, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]))
+    return s
+
+
+def test_gamedb_keeps_default_non_upgrade_parts_and_glazing():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _make_gamedb(Path(tmp) / "gamedb.slt")
+        secs = _secs(
+            [
+                "body",
+                "bumperRa",
+                "mirrorRa",  # AUS_MiniCooperS_65: CarPartAttributes.xml <DefaultParts> mirrorR#
+                "mirrorRc",  # aftermarket mirror: must still drop
+                "winga",
+                "wingcentera",  # PAN_050_Abruzzi_11: CarPartAttributes.xml <DefaultParts> wingcenter#
+                "wingd",  # aftermarket wing: must still drop
+                "glassM",  # HEN_VenomGT_12 / LAM_DiabloSV_97 interior bulkhead glass
+                "glassLHLdown",  # LOT_EspritTurbo_80 / MIT_Starion_88 lowered pop-up lens
+                "glassLHLup",  # raised pop-up lens: must drop
+                "glassLHLb",  # aftermarket headlight lens: must drop
+                "glassLTLd",  # aftermarket taillight lens: must drop
+                "damageglassLTL",  # duplicate damage glass: must drop
+            ]
+        )
+        kept = [s.name for s in vanilla_sections(secs, name="STD_Car_07", gamedb=db)]
+        assert kept == ["body", "bumperRa", "mirrorRa", "winga", "wingcentera", "glassM", "glassLHLdown"], kept
+
+
+def test_gamedb_exhaust_skips_lod1_placeholder_stubs_and_preserves_nonstandard():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _make_gamedb(Path(tmp) / "gamedb.slt")
+        # TOY_Camry_07 / LAM_ReventonRoadster_09: dummy exhaustLa/exhaustRa with <name>_LOD1
+        # material must not suppress real exhausta.
+        camry_secs = [
+            _sec_with_sub("body", "body"),
+            _sec_with_sub("bumperRa", "body"),
+            _sec_with_sub("exhaustLa", "exhaustLa_LOD1"),
+            _sec_with_sub("exhaustRa", "exhaustRa_LOD1"),
+            _sec_with_sub("exhausta", "chrome"),
+        ]
+        kept = [s.name for s in vanilla_sections(camry_secs, name="STD_Car_07", gamedb=db)]
+        assert kept == ["body", "bumperRa", "exhausta"], kept
+
+        # CHE_4_CorvetteC6R_06: only non-standard exhaustaL/exhaustaR exist; do not blank them.
+        c6r_secs = [
+            _sec_with_sub("body", "body"),
+            _sec_with_sub("bumperRa", "body"),
+            _sec_with_sub("exhaustaL", "black"),
+            _sec_with_sub("exhaustaR", "black"),
+        ]
+        kept_c6r = [s.name for s in vanilla_sections(c6r_secs, name="STD_Car_07", gamedb=db)]
+        assert kept_c6r == ["body", "bumperRa", "exhaustaL", "exhaustaR"], kept_c6r
+
+
+def test_downstream_cockpit_preserves_stock_showcase_cage_and_drops_upgrade_cage():
+    from dsfforza.convert import cockpit
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit.geometry import STUB_TRIANGLES
+
+    def _ck_sec(name: str, mat: str, pts: list[tuple[float, float, float]], reps: int = 1) -> carbin.Section:
+        s = carbin.Section(name, (0, 0, 0), (-1, -1, -1), (1, 1, 1))
+        s.lod0_vertices = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)) for p in pts]
+        s.subsections.append(carbin.SubSection(mat, 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2] * reps))
+        return s
+
+    ring = [(-0.35, 0.8, -0.3), (-0.15, 0.8, -0.3), (-0.25, 1.0, -0.3)]
+    big = [(-0.8, 0.0, -0.8), (0.8, 0.0, -0.8), (0.0, 1.2, 0.8)]
+    with tempfile.TemporaryDirectory() as tmp:
+        db = _make_gamedb(Path(tmp) / "gamedb.slt")
+        raw = [
+            _ck_sec("interior", "plastic", big, reps=max(100, STUB_TRIANGLES) + 1),
+            _ck_sec("steering_wheel", "leather", ring),
+            _ck_sec("seatL", "leather", big),
+            _ck_sec("seatR", "leather", big),
+            _ck_sec("cagerace", "metal", big),
+        ]
+
+        # Stock ShowCase rally car: cagerace survives fit -> interior/render filter -> chase cabin.
+        cf_show = cockpit.fit(raw, "FIA_ShowCase500AbarthSS_10", [db])
+        interior_static = {
+            n: s
+            for n, s in cf_show.static.items()
+            if n not in cockpit.SKIP_SECTIONS and not cockpit.LIGHT_SECTIONS.search(n)
+        }
+        assert "cagerace" in interior_static and "seatR" not in interior_static
+        assert any(s.name == "cagerace" for s in chase.cabin_sections(cf_show.static))
+        assert not cockpit.SHELL_SKIP.match("cagerace")
+
+        # Standard car: upgrade cagerace is dropped upstream in fit() before downstream stages.
+        cf_std = cockpit.fit(raw, "STD_Car_07", [db])
+        assert "cagerace" not in cf_std.static
+        assert "seatR" in cf_std.static
+        assert not any(s.name == "cagerace" for s in chase.cabin_sections(cf_std.static))
+
+
+def test_cli_passes_gamedb_to_load_car():
+    from unittest.mock import patch
+
+    from dsfforza.convert.forza2dsf import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_load_car(folder: Path, name: str, gamedb: Path | None = None):
+        captured["folder"] = folder
+        captured["name"] = name
+        captured["gamedb"] = gamedb
+        raise RuntimeError("stop after load_car")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        arch = tmp_p / "in.sp"
+        arch.write_bytes(b"")
+        out = tmp_p / "out.sp"
+        car_dir = tmp_p / "VW_IECorrado_95"
+        car_dir.mkdir()
+        db = _make_gamedb(tmp_p / "gamedb.slt")
+        with patch.object(cli, "load_car", side_effect=fake_load_car):
+            try:
+                cli.main(
+                    [
+                        str(arch),
+                        str(out),
+                        "--id",
+                        "1",
+                        "--car",
+                        str(car_dir),
+                        "--name",
+                        "VW_IECorrado_95",
+                        "--gamedb",
+                        str(db),
+                    ]
+                )
+            except RuntimeError as exc:
+                assert str(exc) == "stop after load_car"
+        assert captured == {"folder": car_dir, "name": "VW_IECorrado_95", "gamedb": db}
