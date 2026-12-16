@@ -406,9 +406,9 @@ def test_build_sound_peak_normalizes_independently_and_zeroes_layer_rtpc():
     loops_b = [
         es.ForzaLoop(f"B{k}", rpms[k], rpms[k] - 500, rpms[k] + 500, 0.8, es.RATE, steady * 1.5) for k in range(4)
     ]
-    dsp_a = fa.VolumeCurve(c_thr=1.0, x0=0.0, y0=0.4, x1=0.5, y1=0.7, x2=1.0, y2=1.0)
-    dsp_b = fa.VolumeCurve(c_thr=1.0, x0=0.0, y0=0.5, x1=0.5, y1=0.75, x2=1.0, y2=1.0)
-    gcv = fa.VolumeCurve(c_thr=1.0, x0=0.0, y0=0.7, x1=0.5, y1=0.85, x2=1.0, y2=1.0)
+    dsp_a = fa.VolumeCurve(c_rpm=1.0, x0=0.0, y0=0.4, x1=0.5, y1=0.7, x2=1.0, y2=1.0)
+    dsp_b = fa.VolumeCurve(c_rpm=1.0, x0=0.0, y0=0.5, x1=0.5, y1=0.75, x2=1.0, y2=1.0)
+    gcv = fa.VolumeCurve(c_rpm=1.0, x0=0.0, y0=0.7, x1=0.5, y1=0.85, x2=1.0, y2=1.0)
     forza = {
         "idle": 900.0,
         "redline": 6000.0,
@@ -542,7 +542,7 @@ def test_build_sound_same_emission_on_both_sets_and_zero_idle_dsp_gain():
     steady = np.sin(2 * np.pi * 125.0 * t) * 0.2
     rpms = [900, 2200, 4200, 6000]
     loops = [es.ForzaLoop(f"L{k}", rpms[k], rpms[k] - 500, rpms[k] + 500, 0.8, es.RATE, steady) for k in range(4)]
-    dsp_zero_idle = fa.VolumeCurve(c_thr=1.0, x0=0.0, y0=0.0, x1=0.5, y1=0.5, x2=1.0, y2=1.0)
+    dsp_zero_idle = fa.VolumeCurve(c_rpm=1.0, x0=0.0, y0=0.0, x1=0.5, y1=0.5, x2=1.0, y2=1.0)
     forza = {
         "idle": 900.0,
         "redline": 6000.0,
