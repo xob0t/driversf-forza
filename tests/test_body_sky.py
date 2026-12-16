@@ -79,6 +79,33 @@ def test_body_sky_native_parity():
         edge_py = v.body_sky(edge_pt, edge_nrm, edge_tri)
     assert v.body_sky(edge_pt, edge_nrm, edge_tri) == edge_py
 
+    # BVH slab-boundary regression point (distant triangles trigger a native BVH split; both
+    # paths must agree bit-for-bit and match the unsplit 4-triangle result).
+    bvh_pt = [[0.9990420222238586, -0.009862812094883317, 0.0019415917646145918]]
+    bvh_nrm = [[0.0, 1.0, 0.0]]
+    bvh_tris = np.concatenate(
+        (_quad(0.0, face_down=True)[:1], _quad(0.0, face_down=True) + [3, 0, 0], _quad(0.0, face_down=True) + [3, 0, 2])
+    )
+    with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+        bvh_py = v.body_sky(bvh_pt, bvh_nrm, bvh_tris)
+    assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris) == bvh_py
+    assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris[:4]) == bvh_py
+
+
+def test_car_render_sky_occlusion_preserves_near_downward_normals():
+    """car_render._sky_occlusion keeps positive hem > 0 (e.g. DSF normal bytes 253..254)
+    instead of cutting off at 1e-3, while clamping singular ny = -1.0 to the 0.15 floor."""
+    from dsfforza.game import car_render as cr
+
+    # Representable near-downward unit normals (bytes 253, 254 -> hem ~ 0.0039, 0.00025) + exact -1.0
+    ny = np.array([-1.0, -0.9999, -0.9995, -0.99607843, -0.99215686, 0.0, 1.0], dtype=np.float32)
+    hem = (1.0 + ny.astype(np.float64)) * 0.5
+    ao = hem.astype(np.float32)
+    occ = cr._sky_occlusion(ao, ny)
+    assert abs(float(occ[0]) - 0.15) < 1e-6  # singular ny == -1.0 keeps floor
+    for idx in range(1, len(ny)):
+        assert abs(float(occ[idx]) - 1.0) < 1e-4, (idx, ny[idx], occ[idx])
+
 
 def test_close_separate_occluder_2mm_not_skipped():
     """A distinct occluder 2 mm above the receiver blocks sky (BODY_SKY_EPS = 0.1 mm)."""

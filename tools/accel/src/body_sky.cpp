@@ -282,7 +282,7 @@ struct SkyBvh {
         if (tzmin > tmin) tmin = tzmin;
         if (tzmax < tmax) tmax = tzmax;
 
-        return tmax >= tmin ? tmin : -1.0;
+        return tmax * (1.0 + 1e-12) >= tmin ? tmin : -1.0;
     }
 
     bool any_hit(Vec3 orig, Vec3 dir, double t_min) const {

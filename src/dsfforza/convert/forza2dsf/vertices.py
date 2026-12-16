@@ -116,18 +116,19 @@ def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[byte
 # baked sky-light term. DSF's pixel shaders multiply ambient by s0.w directly and
 # apply directional occlusion (1 + g_vDirectionalOcclusionAmount * (s0.w - 1)) to
 # sun (GPCH 104, PixelShader.hlsl lines 121, 126, 469; research/wheels.md, "Wheel
-# sky term"). Across 140 four-wheeled vanilla exteriors, s0.w is single-sided
+# sky term"). Across 140 four-wheeled vanilla exteriors, s0.w follows single-sided
 # cosine-weighted sky visibility at full scale 1: the fraction of a cosine-weighted
 # hemisphere about the vertex normal whose rays clear front-facing opaque body
 # triangles (glass and wheels excluded) and point above the horizon (d_y > 0; open
-# limit (1 + n_y) / 2 from n_y = -1 to +1, zero ground bounce; the 0.10..0.25 values
-# below n_y = -0.6 are flat artist constants on detachable bonnet/boot/door
+# limit (1 + n_y) / 2 from n_y = -1 to +1; the 0.10..0.25 values below n_y = -0.6
+# are predominantly flat artist constants on detachable bonnet/boot/door
 # undersides, handled separately by damage/exposed.py).
 #
-# `body_sky` / `body_skies` bakes this exact integral on Forza's own geometry via a
-# single-sided BVH ray trace (`dsff_body_sky` in tools/accel/src/body_sky.cpp),
-# removing any reliance on Forza's multi-bounce L=1 SH PRT bytes (`extra4`/`extra8`)
-# and handling pools without valid AO bytes (FM4 glass and lamp housings) uniformly.
+# `body_sky` / `body_skies` bakes this sky-visibility integral on Forza's own
+# geometry via a single-sided BVH ray trace (`dsff_body_sky` in
+# tools/accel/src/body_sky.cpp), removing reliance on Forza's L=1 SH bytes
+# (`extra4`/`extra8`, inferred to carry multi-bounce PRT) and handling pools
+# without valid AO bytes (FM4 glass and lamp housings) uniformly.
 # `vertex_sky` stays as the per-vertex analytical fallback (Forza AO x (1 + n_y) / 2,
 # open default 1.0 matching vanilla exterior glass) for standalone callers without
 # scene geometry.
@@ -291,7 +292,7 @@ def _hit_aabb_vec(lo, hi, rox, roy, roz, invx, invy, invz, idx):
     tz1 = (hi[2] - roz[idx]) * invz[idx]
     tmin = np.maximum(tmin, np.minimum(tz0, tz1))
     tmax = np.minimum(tmax, np.maximum(tz0, tz1))
-    return tmax >= tmin
+    return tmax * (1.0 + 1e-12) >= tmin
 
 
 def _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:

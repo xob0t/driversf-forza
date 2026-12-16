@@ -1616,8 +1616,11 @@ def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np
 def _sky_occlusion(ao: np.ndarray, ny: np.ndarray) -> np.ndarray:
     """Undo the open-hemisphere sky factor (1 + n_y) / 2 from baked s0.w (#597)."""
     # TODO(fit, #550): the 0.15 floor here and the x 1.6 occlusion gain below are chosen.
-    hem = (1.0 + ny) * 0.5
-    return np.clip(np.where(hem > 1e-3, ao / np.maximum(hem, 1e-3), 0.15), 0.15, 1.0).astype(np.float32, copy=False)
+    hem = (1.0 + np.asarray(ny, dtype=np.float64)) * 0.5
+    ao64 = np.asarray(ao, dtype=np.float64)
+    occ = np.full(np.broadcast(ao64, hem).shape, 0.15, dtype=np.float64)
+    np.divide(ao64, hem, out=occ, where=hem > 0.0)
+    return np.clip(occ, 0.15, 1.0).astype(np.float32, copy=False)
 
 
 def _shade(
