@@ -1,6 +1,6 @@
 # Lamps and paint
 
-Updated: 2026-11-05
+Updated: 2026-12-16
 
 How vanilla DSF cars light their lamps and pick a paint colour, and what the
 converter builds for both. Code: `src/dsfforza/convert/lights.py` (lamp plan
@@ -680,7 +680,120 @@ vehicles' 2,921 lamp pieces and 2,179 light-table entries).
 - **`CLUSTER_GAP` (0.2 m, unknown, kept #515):** Neither vanilla piece gaps
   (touching pairs <1 mm vs single-entry gaps >0.3 m) nor Forza single-link
   merge distances (flat 62–70 edges per 2.5 cm bin across `0.15..0.35 m`) define
-  a threshold.
+  a threshold. The [structural survey](#can-mesh-boundaries-define-a-lamp)
+  below also leaves the fit in place.
+
+### Can mesh boundaries define a lamp?
+
+**#515, confirmed-static, converter `a206d4a0`.** No tested boundary identifies
+one independent DSF light. For example, the left tail of `MAZ_16_B09_10`
+has one `taillightL / tail_light` subsection, **two** vertical strips
+(`x = 0.662..0.687` and `0.886..0.912` m), and **96** disconnected pieces
+(49 and 47). One area centroid per subsection puts the flare between the
+strips (x = 0.785 m, against the two current centres at 0.675 and 0.900).
+One per piece would request 96 entries on that side alone. Neither the strip
+count nor the current split into two proves a general grouping rule.
+
+#### What the gap actually separates
+
+Run `out/515/` (local, Idle, job pool). Use `dsff lights plan` inputs on host
+266 for each cached main carbin, stock body, original atlas texels, no baked
+cover list or post-bake `seen` sampler. This measures the planner before a
+build's lens bake and host selection. Of 722 inputs count the FH1 370Z once
+in preference to FM4's, per `port_car.GAME_PREFERENCE`. That gives 175 FH1
+and 546 FM4 cars. Three give no records (`CHE_2_MonteCarloSS_11`,
+`FOR_1_Fusion_11`, `SUZ_1_SX4_11`).
+
+Take the main `LampPlan._cluster` call after the brake split, before
+`_place_clear`. Exclude the temporary FH1 plan in `_placed_before_split`.
+Within each (function, side, end) take only its minimum LOD number.
+514,508 triangles in 6,120 groups give 6,762 single-link clusters. 586 groups
+on 252 cars split (FH1 268 on 105, FM4 318 on 147). A **split** below counts
+one source unit spanning several clusters. A **merge** counts one cluster
+containing several source units. Count distinct memberships in both directions
+within each group. The last column counts cars with either discrepancy,
+including cases where the total count stays the same.
+
+| Source unit within group | Units | Split (cars) | Merged clusters (cars) | Cars differing |
+| --- | ---: | ---: | ---: | ---: |
+| Section | 8,088 | 123 (62) | 1,336 (483) | 506 |
+| Technique (`sub.material`) | 8,291 | 498 (222) | 1,766 (558) | 589 |
+| Subsection | 9,096 | 97 (48) | 1,873 (570) | 579 |
+| `_pieces` (corners rounded to mm) | 17,315 | 5 (3) | 3,662 (691) | 691 |
+| Exact corner | 18,149 | 5 (3) | 3,797 (702) | 702 |
+| Exact edge | 18,589 | 5 (3) | 3,851 (702) | 702 |
+| Exact edge within subsection | 19,259 | 5 (3) | 3,961 (703) | 703 |
+
+Section name and section object gave identical partitions, as did
+section × technique and subsection. For connectivity take the transitive
+closure of sharing a placed corner or an unordered pair of corners. Of
+1,727 groups with several sections, 1,244 form one cluster, 380 split exactly
+on section boundaries and 103 split differently. In 751 clusters the only
+sections are `glassLTL` and `taillightL` or their right counterparts. On the
+FH1 370Z the left one includes 166 red lens triangles over 48 `taillight2S`
+triangles. The lens filters the lamp (`forza-lenses-re.md`, section 2).
+
+- 178 of 550 front indicator groups split. On `AUD_R8GT_11` the same
+  `indicator_left` drives `mirrorL` and `headlightL` (FH1
+  `dynamicLightsAmount.z`). Mirror sections occur in 39 front indicator groups,
+  34 with multiple clusters. On `FER_250GTO_64` one `body / indicator_left`
+  subsection contains both front clusters on the left (24 and 36 triangles).
+  Its rear indicator in that subsection shares a cluster with `glassLTL`.
+  All 119 groups containing `winga` or `winge` are rear stops or tails.
+- 191 of 1,435 head groups split, 160 of 1,464 rear tail groups and just
+  two of 156 fog groups (both front sides of `LAM_Countach_88`, `body / fogred`
+  and `bumperFa / fogwhite`). On `KEN_T440_12` one `taillightR / slorange`
+  subsection includes eight left rear markers in two rows at y = 0.284
+  and 2.649 m. There is no separate roof section for them.
+- All five split pieces share exact edges across the split. One is
+  `FOR_FocusRS500_10`'s LOD 3 left `glassLTL / white_brake` (14 + 25
+  triangles), three are `MAZ_Furai_08`'s LOD 5 centre `bumperFa / head_light`
+  and one is `MER_E63AMG_10`'s LOD 1 centre `glassR / tail_light` (two
+  triangles per half). Centre distance depends on tessellation. On the
+  Focus, triangles 0 and 19 share an edge but their centres are 228 mm apart.
+
+#### From clusters to entries
+
+`_cluster` measures each cluster then assigns **all** triangles to the nearest
+centroid. Even on the finest LOD this moves 52 triangles (`DOD_ChargerSRT8_12`
+46, `MIT_GTO_97` 6). The split counts then become 129 sections, 103 subsections
+and 11 pieces. After `assign` on 266, counting distinct non-null IDs within
+each group, only 76 sections, 63 subsections and 6 pieces span several IDs.
+186 of the 586 split groups share one ID. Across cars 6,386 entries are used,
+4,511 of flare-capable types. The two R8 left indicators share ID 10 at the
+headlamp (z = 2.127 m), with no second flare at the mirror (0.835 m).
+Replaying 12 inputs including both 370Zs and reading back `patch_upvh` matched
+each owning lamp's position, direction and flags. Shared IDs still allow
+separate glow bakes (`rear_tail_lamp` and `front_head_lamp` key by plan lamp).
+
+DSF creates one object per type-17 record (`0x8E82B0`, 32 objects). Its parent
+controls breakage (`0x8E84A0`). Semantic 9 bytes 0–1 bind geometry to a panel,
+byte 2 selects the light colour and broken bit by ID + 1 (GPCH 130, 32
+colours including zero). Vanilla uses 0–27 entries. The converter keeps the
+host table fixed. The Kenworth's 46 clusters share 15 entries on host 266.
+One request per `_pieces` component would exceed 31 on 125 cars before sharing.
+The vehicle slot limits in `spool-limits.md` count vehicles. The 128
+sprite budget in `draw-distance.md` section 4 is per frame. A lit, eligible,
+camera-facing entry can emit one sprite at distance (`0x8E65D0`, `0x8E8670`,
+`0x8E68E0`), regardless of how many pieces carry its byte.
+
+Check the 150 vanilla full entries, part 0 mask 4, triangles agreeing on
+semantic 9 bytes 0–2, resolving nonzero light bytes to non-siren types
+(`0x01..08, 0x0C, 0x12, 0x14..1D`). Group by identical flags and
+`entry_places`. Of 1,963 represented IDs, 20 span two panel pairs and 331
+span multiple `_pieces`. Conversely 39 pairs on 19 cars have the same parent
+record and panel pair within a group. **14 exact-edge components on seven
+cars carry two IDs**. Spool 266's left `0x18060000` tails share an edge,
+panel (0, 0) and parent record 2 (role 38), with separate flare positions at
+x = 0.757 and 0.521 m (IDs 0 and 1). Spool 231's left tail of the same flags
+uses ID 2 on five `_pieces` components (six by exact edges). Thus even one
+entry per connected region of a panel would contradict vanilla in both directions.
+
+Keep `TODO(fit, #515)`. A useful next check is whether Forza stores emitter
+positions or housing membership outside the decoded draw sections. Test any
+candidate against the two Mazda strips, the Ferrari repeaters and the 370Z
+lens/bulb pair before using it. Shader state alone identifies what switches
+together without locating individual emitters.
 
 ### Open
 
