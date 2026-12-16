@@ -1006,8 +1006,8 @@ last record), mirroring the passenger seat (role 11).
     `1`/`2` -> `DriverSaloon` (`0x452B5315`, 174 ports), `3` -> `DriverTruck`
     (`0xE828471E`, 1 port `BUS_TOUR_12`), `4` -> `DriverSport_t` (`0x4530568C`,
     20 ports including `TVR_Cerbera_98`, `MCL_F1_93`, `LAM_Miura`, `LAN_Stratos_74`).
-  - Full-body male skeleton (`character_global.fchunk` `UPCB+0x4c30`, 60 joints):
-    joint 5 `Head` inverse bind `q=(-0.49992, -0.50007, -0.50000, 0.50002)`,
+  - Full-body male skeleton (`character_global.fchunk` `UPCB+0x4BE0` / `NONR+0x4C30`,
+    60 joints): joint 5 `Head` inverse bind `q=(-0.49992, -0.50007, -0.50000, 0.50002)`,
     `t=(-1.61474, -0.00929, -0.00012)` -> bind position
     `(-0.00008, 1.61474, +0.00902)` (agrees with direct `skin[5]` to `0.003 mm`).
   - John Tanner's player mesh (`Challenges.sp` entry #0 `CHAR`,
@@ -1015,26 +1015,26 @@ last record), mirroring the passenger seat (role 11).
     `bind_j5.y`): bind crown `v[1665]` at `(-0.00009, 1.78613, +0.05472)`
     (`+17.14 cm` Y, `+4.57 cm` Z above `Head` bind).
   - Runtime seated poses (`dsfcars.asi [hands] debug=1`, runs
-    `vm2-20261216-051712` and `vm2-20261216-064437`, stored per rig in
-    `cockpit/occupant.py`):
+    `vm2-20261216-051712` and `vm2-20261216-064437`, exact 3D Qhull positive-Y
+    upper convex hulls stored per rig in `cockpit/occupant.py`):
     - `DriverSport` (`E6305618`, n=15 across hosts 226/211/228): mean `Head`
       `(0.0007, 0.6648, -0.0823)`; posed mesh crown peak `(-0.0043, 0.83906, -0.0407)`,
-      202-vertex 3D upper convex hull across all 15 idle poses; fists relative to
+      221-vertex 3D upper convex hull across all 15 idle poses; fists relative to
       `VANILLA_MARKER_FROM_SEAT` at `((0.1588, 0.1000, 0.0487), (-0.1583, 0.0994, 0.0492))`
       (`0.193 m` from `RIG_COLUMN = (0, 0.448, -0.894)`, `BODY_GRIP_OUT = 0.017 m`
       outside a vanilla `0.176 m` rim, matching `kBodyCircle`).
     - `DriverSaloon` (`452B5315`, n=6, host 136): mean `Head` `(-0.0004, 0.6715, -0.0742)`,
-      complete posed mesh crown peak `(-0.0021, 0.84637, -0.0258)`, 146-vertex upper
+      complete posed mesh crown peak `(-0.0021, 0.84637, -0.0258)`, 157-vertex upper
       hull; mean fists differ from `DriverSport` by `1.07 mm` (left) and `1.09 mm` (right).
     - `DriverTruck` (`E828471E`, n=41 across `051712`+`064437`, host 246): mean
       `Head` `(0.0003, 0.7899, +0.0215)`, posed crown peak `(-0.0069, 0.96472, +0.0434)`,
-      228-vertex upper hull; 9-and-3 fists `((0.2033, 0.0066, 0.0427), (-0.2023, 0.0060, 0.0421))`
+      273-vertex upper hull; 9-and-3 fists `((0.2033, 0.0066, 0.0427), (-0.2023, 0.0060, 0.0421))`
       (`103.5 mm` from `DriverSport`, `0.205 m` from `RIG_COLUMN`).
     - `DriverSport_t` (`4530568C`, n=35 steady across hosts 126/215/217/224, run
       `vm2-20261216-064437`): static reclined pose for Reflections' lowest-roof
       supercars, `Head` `(0.0000, 0.6177, -0.1139)` (`-4.7 cm` lower and `-3.2 cm`
       further back than `DriverSport`), posed crown peak `(0.0000, 0.79170, -0.0792)`,
-      113-vertex upper hull; fists `((0.1341, 0.1208, 0.0553), (-0.1452, 0.1053, 0.0462))`.
+      139-vertex upper hull; fists `((0.1341, 0.1208, 0.0553), (-0.1452, 0.1053, 0.0462))`.
   - Vanilla fleet check (`dsff driver_survey vanilla`, per-rig upper hull): all
     143 closed vanilla cars clear their rig's posed head hull by at least
     `+5.5 cm` (car 205, median `+13.0 cm`, 5th pct `+7.1 cm`; 4 open-top).
@@ -1057,26 +1057,36 @@ last record), mirroring the passenger seat (role 11).
   pure `vm2-20261216-045218`): `BEN_7_Speed8_03`, `LAM_DiabloSV_97` and
   `AUD_3_R18TDI_11` have zero hair poking through the roof in left/right/front
   views with both hands cleanly on the steering wheel rim.
-- **721-car roster survey (vs PR #90 `seat_anchor`, exact submitted per-rig code):**
-  - 717 of 721 cars sit at exact `seat_for_marker` (`turn_off == 0.00 cm`); only
-    4 of 721 trigger `roof_drop` (all `DriverSport`): `BEN_7_Speed8_03`
-    (`1.834 cm`, rise `+5.86 -> +4.03 cm`, `turn_off 1.803 cm`, `asi_move 9.23 cm`),
-    `LAM_DiabloSV_97` (`1.281 cm`, `+5.37 -> +4.09 cm`, `turn_off 1.211 cm`,
-    `asi_move 5.73 cm`), `AUD_3_R18TDI_11` (`0.513 cm`, `+5.38 -> +4.87 cm`,
-    `turn_off 0.513 cm`, `asi_move 12.71 cm` from its narrow LMP1 yoke), and
-    `KOE_CC8_02` (`0.229 cm`, `+3.96 -> +3.73 cm`, `turn_off 0.220 cm`,
-    `asi_move 4.55 cm`). Lowest clear closed cars: `FER_F40Competizione_89`
-    (`+0.77 cm`), `LOT_Esprit_02` (`DriverSaloon`, `+1.57 cm`), `TVR_Cerbera_98`
-    (`DriverSport_t`, `+4.91 cm`).
-  - Seat vertical delta: 544 raised (median `+1.91 cm`, max `+5.89 cm`
-    `JOS_JT1_10`), 168 lowered (median `-1.03 cm`, min `-5.33 cm`
-    `FOR_F350SuperDuty_08`), 9 within `0.5 mm`; overall median `+1.36 cm`.
-  - Chase-view `steering_axle` across 721 cars (per-rig `BODY_GRIPS` +
-    `BODY_GRIP_OUT`): `turn_off` drops from median `1.81 cm` / p90 `4.94 cm` /
-    max `6.000 cm` (`BEN_7_Speed8_03`) to `0.00 cm` on 717 cars (max `1.803 cm`
-    on `BEN_7_Speed8_03`); full-lock `asi_move` drops from median `4.65 cm` /
-    p90 `9.90 cm` / 42 cars `>12 cm` to median `3.18 cm` / p90 `7.45 cm` / 13
-    cars `>12 cm` (max `26.80 cm` `BUS_TOUR_12`, down from `30.50 cm`).
+- **721-car roster survey (718 converted cockpits + 3 retained same-vehicle
+  placeholder interiors, vs PR #90 `seat_anchor`, exact submitted per-rig code):**
+  - 3 same-vehicle placeholder cockpits (`CHE_Express2500Cargo_05`,
+    `FOR_F350SuperDuty_08`, `FOR_TaurusSHO_10`, all `DriverSaloon`) keep the
+    host's vanilla interior (`cf = None` in `conversion.py`) and skip
+    `patch_seats` (seat delta `0`).
+  - Across the 718 converted cockpits (526 `DriverSport`, 171 `DriverSaloon`,
+    20 `DriverSport_t`, 1 `DriverTruck`), 714 sit at exact `seat_for_marker`
+    (modeled-wheel `turn_off == 0.00 cm`); only 4 trigger `roof_drop` (all
+    `DriverSport`): `BEN_7_Speed8_03` (`1.835 cm`, rise `+5.86 -> +4.03 cm`,
+    modeled-wheel `turn_off 1.803 cm`, `asi_move 9.23 cm`), `LAM_DiabloSV_97`
+    (`1.281 cm`, `+5.37 -> +4.09 cm`, modeled-wheel `turn_off 1.211 cm`,
+    `asi_move 5.73 cm`), `AUD_3_R18TDI_11` (`0.512 cm`, `+5.38 -> +4.87 cm`,
+    modeled-wheel `turn_off 0.512 cm`, `asi_move 12.71 cm` from its narrow LMP1
+    yoke), and `KOE_CC8_02` (`0.229 cm`, `+3.96 -> +3.73 cm`, modeled-wheel
+    `turn_off 0.220 cm`, `asi_move 4.55 cm`). Lowest clear closed cars:
+    `FER_F40Competizione_89` (`+0.77 cm`), `LOT_Esprit_02` (`DriverSaloon`,
+    `+1.57 cm`), `TVR_Cerbera_98` (`DriverSport_t`, `+4.91 cm`).
+  - Seat vertical delta (718 converted cockpits): 543 raised (median `+1.92 cm`,
+    max `+5.89 cm` `JOS_JT1_10`), 166 lowered (median `-0.99 cm`, min `-4.89 cm`
+    `CHE_BelAir_57`), 9 within `0.5 mm`; overall median `+1.38 cm`.
+  - Modeled-wheel chase `steering_axle` across 718 converted cockpits (per-rig
+    `BODY_GRIPS` + `BODY_GRIP_OUT`): modeled-wheel `turn_off` drops from median
+    `1.81 cm` / p90 `4.91 cm` / max `6.000 cm` (`BEN_7_Speed8_03`) to `0.00 cm`
+    on 714 cars (max `1.803 cm` on `BEN_7_Speed8_03`; built-archive fitted
+    wheel measurements via `dsff steering_axle` differ slightly where the fitted
+    main-carbin wheel centre shifts, e.g. `2.984 cm` on `AUD_3_R18TDI_11`);
+    full-lock `asi_move` drops from median `4.64 cm` / p90 `9.82 cm` / 41 cars
+    `>12 cm` to median `3.18 cm` / p90 `7.45 cm` / 13 cars `>12 cm` (max
+    `26.80 cm` `BUS_TOUR_12`, down from `30.50 cm`).
 
 ## The steering wheel turns about its hub
 
@@ -1343,7 +1353,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   material (`e012cc80f0aa8829`) + stride 16, `VANILLA_MARKER_FROM_SEAT`
   (138/147), `RIG_COLUMN`, per-rig `OCCUPANT_RIGS` / `VSCT_RIG_MAP` (`0x00567FB9`
   switch) / `BODY_GRIPS` / `BODY_GRIP_OUT` / `crown_hull` (`Challenges.sp`
-  `john_tanner_gm` + `UPCB+0x4c30` joint 5 + `vm2-20261216-051712` /
+  `john_tanner_gm` + `UPCB+0x4BE0` (`NONR+0x4C30`) joint 5 + `vm2-20261216-051712` /
   `vm2-20261216-064437`, #509), mirrored passenger seat (133/146), hinge within
   5 cm of marker (max 5.4 mm).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`

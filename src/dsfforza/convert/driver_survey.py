@@ -34,7 +34,7 @@ import struct
 from pathlib import Path
 
 from dsfforza import REPO
-from dsfforza.build import fm4_dlc
+from dsfforza.build import fm4_dlc, host_select
 from dsfforza.convert import cockpit, forza2dsf, vehicle_cameras
 
 VANILLA_ARCHIVE = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
@@ -116,7 +116,16 @@ def chase_miss(seat, quat, centre, axis, radius, rig=None) -> float:
     return cockpit.chase_grip_error(seat, quat, centre, axis, radius, rig=rig)
 
 
-def survey_car(media: str, host: int, stream, root, rig: int | None = None) -> dict:
+def survey_car(
+    media: str,
+    host: int,
+    stream,
+    root,
+    rig: int | None = None,
+    *,
+    same_vehicle: str | None = None,
+    vanilla: Path = VANILLA_ARCHIVE,
+) -> dict:
     row = {"media": media, "host": host}
     folder = next((CACHE / g / media for g in ("fh1", "fm4") if (CACHE / g / media).is_dir()), None)
     if folder is None:
@@ -136,6 +145,17 @@ def survey_car(media: str, host: int, stream, root, rig: int | None = None) -> d
         folder=folder,
         main_sections=car.sections,
     )
+    if not cf.lod0_atlases:
+        # Matches forza2dsf/conversion.py: a placeholder Forza cockpit on a same-vehicle
+        # host keeps the host's vanilla interior and skips patch_seats (seat delta = 0).
+        same = same_vehicle
+        if same is None:
+            same = host_select.same_vehicle_for(
+                media, host, vanilla, game, folder, {game: gamedb} if gamedb.is_file() else None, car=car
+            )
+        if same:
+            row["retained_vanilla"] = same
+            return row
     centre = SIDE.point(cf.wheel.centre)
     axis = cockpit._norm(SIDE.normal(cf.wheel.axis))
     radius = cf.wheel.radius
@@ -192,8 +212,10 @@ def fmt(v, scale=100.0, digits=1):
 
 
 def summary(rows: list[dict]) -> None:
-    ok = [r for r in rows if "error" not in r]
-    print(f"{len(ok)} cars measured, {len(rows) - len(ok)} skipped")
+    ok = [r for r in rows if "error" not in r and "retained_vanilla" not in r]
+    retained = [r for r in rows if "retained_vanilla" in r]
+    errors = [r for r in rows if "error" in r]
+    print(f"{len(ok)} cars measured, {len(retained)} retained vanilla interiors, {len(errors)} skipped")
     for key, label in (("off", "anchor off the vanilla point"), ("miss", "grips off the drawn rim")):
         for tag in ("old", "new"):
             col = sorted(r[f"{key}_{tag}"] for r in ok)
@@ -231,12 +253,14 @@ def cmd_cars(args) -> None:
                 rows.append({"media": media, "error": "no host in --hosts"})
                 continue
             try:
-                row = survey_car(media, hosts[media], stream, root, rig=rigs.get(hosts[media], 0))
+                row = survey_car(media, hosts[media], stream, root, rig=rigs.get(hosts[media], 0), vanilla=args.vanilla)
             except Exception as error:  # noqa: BLE001 - one car's failure is a row of the survey
                 row = {"media": media, "host": hosts[media], "error": f"{type(error).__name__}: {error}"}
             rows.append(row)
             if "error" in row:
                 print(f"{n:4} {media:32s} {row['error']}")
+            elif "retained_vanilla" in row:
+                print(f"{n:4} {media:32s} host {row['host']:3}  retained vanilla interior ({row['retained_vanilla']})")
             else:
                 print(
                     f"{n:4} {media:32s} host {row['host']:3}  off {fmt(row['off_old'])} -> {fmt(row['off_new'])} cm  "
@@ -246,7 +270,7 @@ def cmd_cars(args) -> None:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         keys = (
-            ["media", "host", "error"]
+            ["media", "host", "retained_vanilla", "error"]
             + [f"{k}_{t}" for k in ("off", "miss", "roof") for t in ("old", "new")]
             + ["off_old_xyz", "head_move"]
         )

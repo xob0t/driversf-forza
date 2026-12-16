@@ -511,6 +511,32 @@ def test_roof_drop_tilted_seat_sloping_roof_and_off_sample_vertex():
     assert cockpit.roof_drop(seat, identity, hoop, rig=0) == (0.0, None)
 
 
+def test_roof_drop_exact_qhull_catches_support_plane_vertex_4258():
+    # Regression test (PR #692 review): DriverSport vertex 4258 (pose 05:19:18.402 in
+    # vm2-20261216-051712) at (-0.06318446, 0.81797604, -0.03378451) penetrates the
+    # support plane -0.63108781x + 0.76434041y + 0.13233257z = 0.6605051612694 by
+    # 0.1454 mm vertically; the exact 3D Qhull upper envelope (221 DriverSport verts)
+    # must detect it with zero remaining penetration on vertex 4258.
+    nx, ny, nz, d = -0.63108781, 0.76434041, 0.13233257, 0.6605051612694
+
+    def plane_y(x: float, z: float) -> float:
+        return (d - nx * x - nz * z) / ny
+
+    tris = [
+        ((-1.0, plane_y(-1.0, -1.0), -1.0), (1.0, plane_y(1.0, -1.0), -1.0), (1.0, plane_y(1.0, 1.0), 1.0)),
+        ((-1.0, plane_y(-1.0, -1.0), -1.0), (1.0, plane_y(1.0, 1.0), 1.0), (-1.0, plane_y(-1.0, 1.0), 1.0)),
+    ]
+    drop, clear = cockpit.roof_drop((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), tris, rig=0)
+    vx, vy, vz = -0.06318446, 0.81797604, -0.03378451
+    expected_v4258 = vy - plane_y(vx, vz)
+    assert expected_v4258 > 0.000145
+    assert drop >= expected_v4258 and abs(clear + drop) < 1e-9, (drop, clear, expected_v4258)
+    assert len(cockpit.occupant_rig(0).crown_hull) == 221
+    assert len(cockpit.occupant_rig(1).crown_hull) == 157
+    assert len(cockpit.occupant_rig(3).crown_hull) == 273
+    assert len(cockpit.occupant_rig(4).crown_hull) == 139
+
+
 def test_roof_drop_rejects_non_finite_triangles():
     seat = (0.0, 0.0, 0.0)
     identity = (0.0, 0.0, 0.0, 1.0)
