@@ -829,7 +829,11 @@ def badge_glyph(logo: Image) -> Image:
 
 # --- the garage picture -----------------------------------------------------------------
 
-PANEL = (0, 0, 471, 198)  # opaque backdrop rectangle of vanilla pictures (x0, y0, x1, y1)
+# Opaque backdrop rectangle of the 142 vanilla garage pictures (x0, y0, x1, y1):
+# all four edges (x = 1, x = 469, y = 1, y = 199) have alpha >= 250 across 100% of pictures
+# (unlicensed_big_rig has 417 interior pixels < 250; y = 200 and x = 470 are opaque only on
+# car overhangs: 43.81% and 40.19% respectively).
+PANEL = (1, 1, 470, 200)
 # Where the car goes: its box without the shadow fitted in, by the right and bottom edges.
 # TODO(fit, #551): the right and bottom edges are near vanilla's medians (the car of the 142
 # vanilla pictures: right 497, bottom 242), the left and top chosen; vanilla's cars are drawn
@@ -844,14 +848,30 @@ CAR_BOX = (100, 14, 498, 244)
 # the plate (x 18 to 23, y 139 to 151).
 BADGE_CELL = (20, 51)
 PLATE_CELL = (20, 147)
-# The area of the backdrop rebuilt from the rows above and below it (vanilla_backdrop): what
-# the earlier text boxes covered, kept so the cached backdrop stays the same. TODO(fit, #552):
-# a synthetic fill where the vanilla pictures' badges and plates hide the photo.
-BACKDROP_TEXT_AREA = (0, 68, 138, 190)
+# Backdrop recovery masks (issue #552; research/gui-assets.md, "Backdrop recovery"):
+# - BACKDROP_SHADOW_PAD (left, top, right, bottom): directional 90th-percentile overhang
+#   (alpha >= 8 beyond alpha >= 250) outside PANEL = (1, 1, 470, 200) across all 142 vanilla
+#   pictures (median (12, 1, 7, 13), p90 (12, 3, 10, 13)); TODO(fit, #552) choice of p90 pad
+#   rather than a decoded shadow kernel.
+# - BACKDROP_GLYPH_PAD / BACKDROP_BADGE_FALLBACK / BACKDROP_PLATE_FALLBACK: halo + DXT5 4x4
+#   block bleed around matched vehicles_font glyphs and cell unions for alternate-art glyphs;
+#   TODO(fit, #552) pad and fallback bounds are not decoded from the font/renderer.
+# - BACKDROP_FIT_RECALL: minimum recall of a car's dilated 3D silhouette on its observable
+#   car pixels to contribute unmasked pixels (excludes the few vehicles whose gui.sp render
+#   has different roof/suspension geometry than dngvehicles.sp kind 2); TODO(fit, #552).
+BACKDROP_SHADOW_PAD = (12, 3, 10, 13)
+BACKDROP_GLYPH_PAD = (2, 2, 2, 3)
+BACKDROP_BADGE_FALLBACK = (10, 40, 132, 155)
+BACKDROP_PLATE_FALLBACK = (10, 135, 132, 200)
+BACKDROP_FIT_RECALL = 0.99
+# Minimum unmasked observations per pixel to keep the pixelwise median: 1 preserves every
+# genuine unmasked backdrop observation rather than discarding cov in {1, 2} pixels to fill.
+# Strictly unseen pixels (cov == 0) remain transparent (alpha = 0) in recovery.
+BACKDROP_MIN_OBS = 1
 CACHE = REPO / "out" / "cache" / "gui"
-# Backdrop columns right of FOG_FROM are synthetic fog, blended in over FOG_BLEND. TODO(fit, #552):
-# chosen; the photo there is hidden by the cars in most vanilla pictures.
-FOG_FROM, FOG_BLEND = 140, 40
+BACKDROP_CACHE = "backdrop-v3.rgba"
+BACKDROP_COV_CACHE = "backdrop-v3.cov"
+BACKDROP_META_CACHE = "backdrop-v3.meta.json"
 VEHICLE_STATS_LUA = REPO / "out" / "lua-src" / "LuaScripts.copy" / "vehiclestats" / "vehiclestats.lua"
 
 
@@ -863,8 +883,8 @@ def vanilla_picture_names() -> list[str]:
     return sorted(set(re.findall(r'Picture1 = "([^"]+)"', VEHICLE_STATS_LUA.read_text(encoding="utf-8"))))
 
 
-def vanilla_pictures(gui: Path | None = None) -> list[Image]:
-    gui = gui or vanilla_file("Install/gui.sp")
+def _vanilla_picture_records(gui: Path) -> list[tuple[str, bytes, np.ndarray]]:
+    """[(name, dds_bytes, (H, W, 4) uint8 RGBA)] for every 512 x 256 vanilla Picture1 in `gui`."""
     out = []
     with gui.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
@@ -874,90 +894,509 @@ def vanilla_pictures(gui: Path | None = None) -> list[Image]:
                 continue
             w, h, px = dds_fmt.decode_dds(dds)
             if (w, h) == PICTURE_SIZE:
-                out.append(Image(w, h, px))
+                out.append((name, dds, np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4)))
     return out
 
 
-def vanilla_backdrop(gui: Path | None = None) -> Image:
+def vanilla_pictures(gui: Path | None = None) -> list[Image]:
     gui = gui or vanilla_file("Install/gui.sp")
-    """The photo strip every vanilla car picture shares, recovered per pixel as
-    the most common colour across the vanilla pictures (the cars cover
-    different parts of it). Pixels no picture shows are filled along their
-    row; the logo and name area is filled from the rows above and below.
-    Cached in out/cache/gui/backdrop.rgba."""
-    cached = CACHE / "backdrop.rgba"
+    return [Image.from_array(rgba) for _, _, rgba in _vanilla_picture_records(gui)]
+
+
+def _dilate_rect(mask: np.ndarray, pad: tuple[int, int, int, int]) -> np.ndarray:
+    """Asymmetric box dilation: a True pixel at (y, x) marks [y-top..y+bottom, x-left..x+right]."""
+    left, top, right, bottom = pad
+    h, w = mask.shape
+    cs_x = np.cumsum(np.pad(mask.astype(np.int32), ((0, 0), (1, 0))), axis=1)
+    xs = np.arange(w)
+    horiz = (cs_x[:, np.minimum(w, xs + left + 1)] - cs_x[:, np.maximum(0, xs - right)]) > 0
+    cs_y = np.cumsum(np.pad(horiz.astype(np.int32), ((1, 0), (0, 0))), axis=0)
+    ys = np.arange(h)
+    return (cs_y[np.minimum(h, ys + top + 1), :] - cs_y[np.maximum(0, ys - bottom), :]) > 0
+
+
+def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, tol: float = 1e-3) -> np.ndarray:
+    """Discrete Laplace continuation (nabla^2 u = 0) strictly on ~known pixels with Dirichlet
+    boundary on `known` and zero-flux Neumann boundary on panel edges; iterates red-black SOR
+    until the maximum per-pixel update falls below `tol` (or `max_iters` is reached).
+    TODO(fit, #552): compositor fallback for unseen cov == 0 interior pixels only."""
+    hole = ~known
+    if not hole.any():
+        return rgb.copy()
+    h, w = known.shape
+    u = rgb.astype(np.float64).copy()
+    xs = np.arange(w)
+    fallback = u[known].mean(axis=0) if known.any() else np.zeros(3, np.float64)
+    for y in range(h):
+        k = known[y]
+        if k.any() and (~k).any():
+            kx = xs[k]
+            for c in range(3):
+                u[y, ~k, c] = np.interp(xs[~k], kx, u[y, k, c])
+        elif not k.any():
+            u[y] = fallback
+    omega = 1.9
+    yy, xx = np.indices((h, w))
+    parities = (hole & (((yy + xx) & 1) == 0), hole & (((yy + xx) & 1) == 1))
+    for it in range(1, max_iters + 1):
+        max_delta = 0.0
+        check = it % 25 == 0
+        for mask in parities:
+            p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+            delta = omega * (avg[mask] - u[mask])
+            u[mask] = u[mask] + delta
+            if check and delta.size:
+                max_delta = max(max_delta, float(np.abs(delta).max()))
+        if check and max_delta < tol:
+            break
+    return np.clip(np.round(u), 0, 255).astype(np.uint8)
+
+
+def _multi_maker_dxt5_ref(
+    dds_list: list[bytes], makers: list[int], *, min_makers: int = 5, min_pics: int = 10
+) -> tuple[np.ndarray, np.ndarray]:
+    """Backdrop-independent anchor pixels from exact 8-byte DXT5 colour blocks (bytes 8..16)
+    shared across at least `min_makers` distinct makers and `min_pics` pictures (excluding
+    uniform 0x0000/0xFFFF blocks; TODO(fit, #552) min_makers/min_pics consensus thresholds).
+    Returns (ref_rgb int16 (H, W, 3), ref_known bool (H, W))."""
     w, h = PICTURE_SIZE
-    if cached.exists():
-        data = cached.read_bytes()
-        if len(data) == w * h * 4:  # else cut short (written in place before): rebuild
-            return Image(w, h, data)
-    pics = vanilla_pictures(gui)
-    x0, y0, x1, y1 = PANEL
-    img = Image(w, h)
-    known = bytearray(w * h)
-    need = max(8, len(pics) // 5)
-    for y in range(y0, y1):
-        for x in range(x0, FOG_FROM):
-            o = (y * w + x) * 4
-            bins: dict = {}
-            for p in pics:
-                if p.px[o + 3] < 250:
+    bw, bh = w // 4, h // 4
+    blocks = np.stack([np.frombuffer(d[dds_fmt.DDS_HEADER_SIZE :], np.uint8).reshape(bh, bw, 16) for d in dds_list])
+    ref_blocks = np.zeros((bh, bw, 16), np.uint8)
+    ref_known = np.zeros((h, w), bool)
+    px0, py0, px1, py1 = PANEL
+    for by in range(py0 // 4, (py1 + 3) // 4):
+        for bx in range(px0 // 4, (px1 + 3) // 4):
+            by_blk: dict[bytes, set[int]] = {}
+            counts: dict[bytes, int] = {}
+            for i, maker in enumerate(makers):
+                b = blocks[i, by, bx, 8:16].tobytes()
+                c0, c1 = int.from_bytes(b[0:2], "little"), int.from_bytes(b[2:4], "little")
+                if c0 == c1 and c0 in (0x0000, 0xFFFF):
                     continue
-                key = (p.px[o] >> 3, p.px[o + 1] >> 3, p.px[o + 2] >> 3)
-                bins.setdefault(key, []).append(p.px[o : o + 3])
-            best, best_n = None, 0
-            for k in bins:
-                n = sum(
-                    len(bins.get((k[0] + a, k[1] + b, k[2] + c), ()))
-                    for a in (-1, 0, 1)
-                    for b in (-1, 0, 1)
-                    for c in (-1, 0, 1)
-                )
-                if n > best_n:
-                    best, best_n = k, n
-            if best is None or best_n < need:
+                counts[b] = counts.get(b, 0) + 1
+                by_blk.setdefault(b, set()).add(maker)
+            if not by_blk:
                 continue
-            members = [
-                m
-                for a in (-1, 0, 1)
-                for b in (-1, 0, 1)
-                for c in (-1, 0, 1)
-                for m in bins.get((best[0] + a, best[1] + b, best[2] + c), ())
-            ]
-            img.px[o : o + 4] = bytes([sum(m[c] for m in members) // len(members) for c in range(3)] + [255])
-            known[y * w + x] = 1
-    # The logo and name area differs per car: rebuild it from the rows around it.
-    lx0, ly0, lx1, ly1 = BACKDROP_TEXT_AREA
-    for x in range(lx0, lx1):
-        top, bottom = (ly0 * w + x) * 4, ((ly1 - 1) * w + x) * 4
-        for y in range(ly0, ly1):
-            t = (y - ly0) / max(1, ly1 - 1 - ly0)
-            o = (y * w + x) * 4
-            img.px[o : o + 4] = bytes(
-                [int(img.px[top + c] * (1 - t) + img.px[bottom + c] * t) for c in range(3)] + [255]
-            )
-            known[y * w + x] = 1
-    # Right of the photo the cars cover the strip in most pictures and the most
-    # common colour there is a dark car part: use the fog gradient of the
-    # photo's columns instead, blended in over FOG_BLEND pixels.
-    fog_x = FOG_FROM
-    for y in range(y0, y1):
-        cols = [x for x in range(8, fog_x) if known[y * w + x]]
-        if not cols:
+            best = max(by_blk, key=lambda b: (len(by_blk[b]), counts[b]))
+            if len(by_blk[best]) >= min_makers and counts[best] >= min_pics:
+                ref_blocks[by, bx, 0:8] = (255, 255, 0, 0, 0, 0, 0, 0)
+                ref_blocks[by, bx, 8:16] = np.frombuffer(best, np.uint8)
+                ref_known[max(py0, by * 4) : min(py1, (by + 1) * 4), max(px0, bx * 4) : min(px1, (bx + 1) * 4)] = True
+    tpl = bytearray(dds_list[0])
+    tpl[dds_fmt.DDS_HEADER_SIZE :] = ref_blocks.tobytes()
+    _, _, px = dds_fmt.decode_dds(bytes(tpl))
+    ref_rgb = np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4)[..., :3].astype(np.int16)
+    return ref_rgb, ref_known
+
+
+def _match_one_glyph(
+    picture: np.ndarray, records: dict, sheet_px: np.ndarray, code: int, cell: tuple[int, int]
+) -> tuple[bool, np.ndarray | None]:
+    """Match one badge or plate glyph in `picture`; returns (matched, (H, W) alpha>0 mask)."""
+    r = records.get(code)
+    if r is None:
+        return False, None
+    gl = sheet_px[r[2] : r[2] + r[4], r[1] : r[1] + r[3]]
+    ex, ey = cell[0] + r[5], cell[1] + r[6]
+    rx0, ry0 = max(0, ex - 16), max(0, ey - 20)
+    rx1, ry1 = min(155, ex + r[3] + 16), min(215, ey + r[4] + 20)
+    if rx1 - rx0 < r[3] or ry1 - ry0 < r[4]:
+        return False, None
+    err, mx, my = match_glyph(picture, gl, (rx0, ry0, rx1, ry1))
+    if err >= LAYOUT_MATCH:
+        return False, None
+    mask = np.zeros(picture.shape[:2], bool)
+    mask[my : my + r[4], mx : mx + r[3]] = gl[..., 3] > 0
+    return True, mask
+
+
+def _vanilla_glyph_masks(
+    pics: list[tuple[str, bytes, np.ndarray]],
+    by_pic_glyph: dict[str, tuple[int, int]],
+    fonts: Path | None = None,
+) -> tuple[np.ndarray, int, int]:
+    """Per-picture boolean mask covering badge and plate glyphs (matched 1:1 to vehicles_font
+    and dilated by BACKDROP_GLYPH_PAD, or the fallback cell union when alternate art is drawn)."""
+    sheet, records = glyph_images(fonts)
+    spx = sheet.array()
+    h, w = PICTURE_SIZE[1], PICTURE_SIZE[0]
+    masks = np.zeros((len(pics), h, w), bool)
+    badges = plates = 0
+    for i, (name, _, im) in enumerate(pics):
+        codes = by_pic_glyph.get(name)
+        if codes is None:
+            bx0, by0, bx1, by1 = BACKDROP_BADGE_FALLBACK
+            px0, py0, px1, py1 = BACKDROP_PLATE_FALLBACK
+            masks[i, by0:by1, bx0:bx1] = True
+            masks[i, py0:py1, px0:px1] = True
             continue
-        mean = [sum(img.px[(y * w + x) * 4 + c] for x in cols) // len(cols) for c in range(3)]
-        for x in range(fog_x - FOG_BLEND, x1):
-            o = (y * w + x) * 4
-            t = min(1.0, max(0.0, (x - (fog_x - FOG_BLEND)) / FOG_BLEND))
-            if not known[y * w + x]:
-                t = 1.0
-            img.px[o : o + 4] = bytes([int(img.px[o + c] * (1 - t) + mean[c] * t) for c in range(3)] + [255])
-    # Atomic: out/cache is shared by every worktree's builds.
+        for idx, (cell, fb) in enumerate(
+            ((BADGE_CELL, BACKDROP_BADGE_FALLBACK), (PLATE_CELL, BACKDROP_PLATE_FALLBACK))
+        ):
+            ok, raw = _match_one_glyph(im, records, spx, codes[idx], cell)
+            if ok and raw is not None:
+                masks[i] |= _dilate_rect(raw, BACKDROP_GLYPH_PAD)
+                badges += int(idx == 0)
+                plates += int(idx == 1)
+            else:
+                fx0, fy0, fx1, fy1 = fb
+                masks[i, fy0:fy1, fx0:fx1] = True
+    return masks, badges, plates
+
+
+def _place_coverage(cov: np.ndarray, tx1: int, ty1: int, height: int, shape: tuple[int, int]) -> np.ndarray:
+    """Place a car_render.coverage mask scaled to `height` with right/bottom edges at (tx1, ty1)."""
+    box = _mask_box(cov)
+    placed = np.zeros(shape, bool)
+    if box is None:
+        return placed
+    x0, y0, x1, y1 = box
+    w = max(1, round((x1 - x0) * height / (y1 - y0)))
+    scaled = _rescale(cov[y0:y1, x0:x1], w, height)
+    top, left = ty1 - height, tx1 - w
+    sy0, sy1 = max(0, -top), min(height, shape[0] - top)
+    sx0, sx1 = max(0, -left), min(w, shape[1] - left)
+    if sy0 < sy1 and sx0 < sx1:
+        placed[top + sy0 : top + sy1, left + sx0 : left + sx1] = scaled[sy0:sy1, sx0:sx1]
+    return placed
+
+
+def _iou_on(placed: np.ndarray, obs_car: np.ndarray, obs_valid: np.ndarray) -> float:
+    a, b = placed & obs_valid, obs_car & obs_valid
+    return int((a & b).sum()) / max(1, int((a | b).sum()))
+
+
+def _refine_box(
+    cov: np.ndarray,
+    box: tuple[int, int, int],
+    obs_car: np.ndarray,
+    obs_valid: np.ndarray,
+    step_xy: int,
+    step_h: int,
+    max_iters: int,
+) -> tuple[int, int, int, float]:
+    tx1, ty1, ch = box
+    shape = obs_car.shape
+    best_s = _iou_on(_place_coverage(cov, tx1, ty1, ch, shape), obs_car, obs_valid)
+    for _ in range(max_iters):
+        improved = False
+        for nx, ny, nh in (
+            (tx1 - step_xy, ty1, ch),
+            (tx1 + step_xy, ty1, ch),
+            (tx1, ty1 - step_xy, ch),
+            (tx1, ty1 + step_xy, ch),
+            (tx1, ty1, max(80, ch - step_h)),
+            (tx1, ty1, min(255, ch + step_h)),
+        ):
+            s = _iou_on(_place_coverage(cov, nx, ny, nh, shape), obs_car, obs_valid)
+            if s > best_s + 1e-5:
+                best_s, tx1, ty1, ch, improved = s, nx, ny, nh, True
+        if not improved:
+            break
+    return tx1, ty1, ch, best_s
+
+
+def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -> tuple[float, np.ndarray]:
+    """Fit a vanilla car's 3D silhouette (yaw, pitch, distance, tx1, ty1, height) against
+    observable car pixels (`obs_car` on `obs_valid`) without depending on an estimated backdrop."""
+    from dsfforza.game import car_render as cr
+
+    shape = obs_car.shape
+    ys = np.flatnonzero(obs_car.sum(axis=1) >= 5)
+    xs = np.flatnonzero(obs_car.sum(axis=0) >= 5)
+    ty0_i, ty1_i = (int(ys[0]), int(ys[-1]) + 1) if len(ys) else (CAR_BOX[1], CAR_BOX[3])
+    tx1_i = int(xs[-1]) + 1 if len(xs) else CAR_BOX[2]
+    h_i = max(100, ty1_i - ty0_i)
+
+    best_s, best_cam, best_box = -1.0, cr.VANILLA_CAMERA, (tx1_i, ty1_i, h_i)
+    for yaw in (28.0, 33.0, 37.0, 41.0):
+        for pitch in (6.0, 11.0, 15.0, 20.0):
+            for dist in (1.0, 1.3, 1.7):
+                cam = cr.Camera(yaw, pitch, dist)
+                cov = cr.coverage(scene, cam, 140, 94)
+                for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4):
+                    for h_try in (h_i - 16, h_i, h_i + 16):
+                        if not (80 <= h_try <= 255):
+                            continue
+                        s = _iou_on(_place_coverage(cov, tx_try, ty1_i, h_try, shape), obs_car, obs_valid)
+                        if s > best_s:
+                            best_s, best_cam, best_box = s, cam, (tx_try, ty1_i, h_try)
+
+    cy, cp, cd = best_cam.yaw, best_cam.pitch, best_cam.distance
+    cur_cov = cr.coverage(scene, best_cam, 260, 174)
+    tx1, ty1, ch, best_s = _refine_box(cur_cov, best_box, obs_car, obs_valid, 4, 4, 8)
+    for dyaw, dpitch, ddist, sxy, sh in ((2.0, 2.0, 0.14, 2, 2), (1.0, 1.0, 0.07, 1, 1)):
+        for _ in range(4):
+            improved = False
+            candidates = (
+                [(cy + d, cp, cd) for d in (-dyaw, dyaw) if 18.0 <= cy + d <= 52.0]
+                + [(cy, cp + d, cd) for d in (-dpitch, dpitch) if 2.0 <= cp + d <= 28.0]
+                + [(cy, cp, cd * m) for m in (1.0 - ddist, 1.0 + ddist) if 0.75 <= cd * m <= 3.0]
+            )
+            for nyaw, npitch, ndist in candidates:
+                cov = cr.coverage(scene, cr.Camera(nyaw, npitch, ndist), 260, 174)
+                nx, ny, nh, s = _refine_box(cov, (tx1, ty1, ch), obs_car, obs_valid, sxy, sh, 6)
+                if s > best_s + 1e-5:
+                    best_s, cy, cp, cd, tx1, ty1, ch, improved = s, nyaw, npitch, ndist, nx, ny, nh, True
+            if not improved:
+                break
+    placed = _place_coverage(cr.coverage(scene, cr.Camera(cy, cp, cd), 360, 240), tx1, ty1, ch, shape)
+    return _iou_on(placed, obs_car, obs_valid), placed
+
+
+_BACKDROP_WORKER: dict = {}
+
+
+def _init_backdrop_worker(vanilla_sp: Path, ref_rgb: np.ndarray, ref_known: np.ndarray) -> None:
+    one_blas_thread()
+    _BACKDROP_WORKER.update(sp=vanilla_sp, ref_rgb=ref_rgb, ref_known=ref_known)
+
+
+def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[np.ndarray, float]:
+    """Worker: fit one vanilla car's 3D silhouette and return (dilated_mask, recall)."""
+    from dsfforza.game import car_render as cr
+
+    sids, im, glyph_m = task
+    vanilla_sp: Path = _BACKDROP_WORKER["sp"]
+    ref_rgb: np.ndarray = _BACKDROP_WORKER["ref_rgb"]
+    ref_known: np.ndarray = _BACKDROP_WORKER["ref_known"]
+    h, w = im.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w]
+    outside = (xx < PANEL[0]) | (yy < PANEL[1]) | (xx >= PANEL[2]) | (yy >= PANEL[3])
+    diff = np.abs(im[..., :3].astype(np.int16) - ref_rgb).max(axis=2)
+    obs_valid = outside | (ref_known & ~glyph_m)
+    # TODO(fit, #552): RGB difference threshold 15 and early-exit IoU 0.88 are mask-fitting heuristics.
+    obs_car = (outside & (im[..., 3] >= 250)) | ((~outside) & ref_known & ~glyph_m & (diff > 15))
+    best_iou, best_placed = -1.0, np.zeros((h, w), bool)
+    for sid in sids[:3]:
+        try:
+            scene = cr.load_silhouette(vanilla_sp, sid)
+        except KeyError:
+            continue
+        iou, placed = _fit_vanilla_silhouette(scene, obs_car, obs_valid)
+        if iou > best_iou:
+            best_iou, best_placed = iou, placed
+        if best_iou >= 0.88:
+            break
+    dilated = _dilate_rect(best_placed, BACKDROP_SHADOW_PAD)
+    recall = float((obs_car & dilated).sum() / max(1, int(obs_car.sum())))
+    return dilated, recall
+
+
+def _file_stamp(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    st = path.stat()
+    return {"path": str(path.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _backdrop_cache_meta(gui: Path, vanilla_sp: Path, fonts: Path) -> dict:
+    return {
+        "gui": _file_stamp(gui),
+        "vanilla_sp": _file_stamp(vanilla_sp),
+        "vehicle_stats_lua": _file_stamp(VEHICLE_STATS_LUA),
+        "fonts": _file_stamp(fonts),
+        "panel": list(PANEL),
+        "shadow_pad": list(BACKDROP_SHADOW_PAD),
+        "glyph_pad": list(BACKDROP_GLYPH_PAD),
+        "badge_fallback": list(BACKDROP_BADGE_FALLBACK),
+        "plate_fallback": list(BACKDROP_PLATE_FALLBACK),
+        "fit_recall": BACKDROP_FIT_RECALL,
+        "min_obs": BACKDROP_MIN_OBS,
+    }
+
+
+def _apply_compositor_fill(img: Image, coverage: np.ndarray, panel: tuple[int, int, int, int] = PANEL) -> Image:
+    """Fill strictly unseen (`coverage == 0`) panel pixels for garage-card compositing.
+    TODO(fit, #552): unknown interior pixels behind narrow/tall cars or glass still rely on
+    harmonic continuation until a non-synthesized compositor policy is settled."""
+    x0, y0, x1, y1 = panel
+    arr = img.array().copy()
+    known = (coverage[y0:y1, x0:x1] >= BACKDROP_MIN_OBS) & (arr[y0:y1, x0:x1, 3] > 0)
+    if (~known).any():
+        arr[y0:y1, x0:x1, :3] = _harmonic_fill(arr[y0:y1, x0:x1, :3], known)
+        arr[y0:y1, x0:x1, 3] = 255
+    return Image.from_array(arr)
+
+
+def recover_backdrop_from_masks(
+    pictures: np.ndarray,
+    masks: np.ndarray,
+    panel: tuple[int, int, int, int] = PANEL,
+    *,
+    min_obs: int = BACKDROP_MIN_OBS,
+    fill_unknown: bool = False,
+) -> tuple[Image, np.ndarray]:
+    """Recover the shared backdrop photo from `(N, H, W, 4)` uint8 pictures and `(N, H, W)`
+    boolean exclusion masks (True = covered by car/shadow/glyph).
+
+    Inside `panel`, every pixel with at least `min_obs` unmasked opaque observations gets the
+    exact pixelwise median of its unmasked RGB observations and `alpha = 255`. Pixels with
+    fewer than `min_obs` unmasked observations keep their true count in the returned `(H, W)`
+    uint8 coverage array and stay explicitly unknown (`RGB = (0, 0, 0), alpha = 0`) unless
+    `fill_unknown=True`, in which case `_harmonic_fill` continues those unknown pixels."""
+    _, h, w, _ = pictures.shape
+    x0, y0, x1, y1 = panel
+    unmasked = (~masks[:, y0:y1, x0:x1]) & (pictures[:, y0:y1, x0:x1, 3] >= 250)
+    cov_panel = np.minimum(255, unmasked.sum(axis=0)).astype(np.uint8)
+    ok = cov_panel >= min_obs
+    med = np.zeros((y1 - y0, x1 - x0, 3), np.uint8)
+    if ok.any():
+        rgb = pictures[:, y0:y1, x0:x1, :3].astype(np.float32)
+        rgb[~unmasked] = np.nan
+        med[ok] = np.round(np.nanmedian(rgb[:, ok], axis=0)).astype(np.uint8)
+    out = np.zeros((h, w, 4), np.uint8)
+    if fill_unknown:
+        out[y0:y1, x0:x1, :3] = _harmonic_fill(med, ok)
+        out[y0:y1, x0:x1, 3] = 255
+    else:
+        out[y0:y1, x0:x1, :3] = med
+        out[y0:y1, x0:x1, 3] = np.where(ok, 255, 0).astype(np.uint8)
+    coverage = np.zeros((h, w), np.uint8)
+    coverage[y0:y1, x0:x1] = cov_panel
+    return Image.from_array(out), coverage
+
+
+def _load_backdrop_cache(cdir: Path, expected_meta: dict) -> tuple[Image, np.ndarray] | None:
+    import hashlib
+    import json
+
+    cached_rgba = cdir / BACKDROP_CACHE
+    cached_cov = cdir / BACKDROP_COV_CACHE
+    cached_meta = cdir / BACKDROP_META_CACHE
+    if not (cached_rgba.exists() and cached_cov.exists() and cached_meta.exists()):
+        return None
+    try:
+        meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    payload_keys = ("rgba_sha256", "cov_sha256")
+    if {k: v for k, v in meta.items() if k not in payload_keys} != expected_meta:
+        return None
+    w, h = PICTURE_SIZE
+    rgba_data, cov_data = cached_rgba.read_bytes(), cached_cov.read_bytes()
+    if len(rgba_data) != w * h * 4 or len(cov_data) != w * h:
+        return None
+    if hashlib.sha256(rgba_data).hexdigest() != meta.get("rgba_sha256") or hashlib.sha256(
+        cov_data
+    ).hexdigest() != meta.get("cov_sha256"):
+        return None
+    return Image(w, h, rgba_data), np.frombuffer(cov_data, np.uint8).reshape(h, w).copy()
+
+
+def _save_backdrop_cache(cdir: Path, img: Image, coverage: np.ndarray, meta: dict) -> None:
+    import hashlib
+    import json
+
     from dsfforza.build._fs import write_atomic
 
-    CACHE.mkdir(parents=True, exist_ok=True)
-    write_atomic(cached, bytes(img.px), keep_if_locked=True)
-    return img
+    rgba_bytes, cov_bytes = bytes(img.px), coverage.tobytes()
+    full_meta = {
+        **meta,
+        "rgba_sha256": hashlib.sha256(rgba_bytes).hexdigest(),
+        "cov_sha256": hashlib.sha256(cov_bytes).hexdigest(),
+    }
+    cdir.mkdir(parents=True, exist_ok=True)
+    write_atomic(cdir / BACKDROP_CACHE, rgba_bytes, keep_if_locked=True)
+    write_atomic(cdir / BACKDROP_COV_CACHE, cov_bytes, keep_if_locked=True)
+    write_atomic(cdir / BACKDROP_META_CACHE, json.dumps(full_meta, indent=1).encode("utf-8"), keep_if_locked=True)
+
+
+def vanilla_backdrop_with_coverage(
+    gui: Path | None = None,
+    *,
+    rebuild: bool = False,
+    jobs: int | None = None,
+    cache_dir: Path | None = None,
+    fill_unknown: bool = False,
+) -> tuple[Image, np.ndarray]:
+    """The shared photo strip of the 142 vanilla garage pictures and its per-pixel unmasked
+    observation count (`(256, 512)` uint8, `0` where every car covers the panel).
+
+    Masks each picture's car (3D silhouette from `dngvehicles.sp` fitted to backdrop-independent
+    overhang + multi-maker DXT5 anchor blocks, dilated by `BACKDROP_SHADOW_PAD`) and its
+    `vehicles_font` badge/plate glyphs (`BACKDROP_GLYPH_PAD`), and takes the pixelwise median
+    of every pixel with at least `BACKDROP_MIN_OBS` unmasked observations across cleanly fitted
+    pictures (`recall >= BACKDROP_FIT_RECALL`). Unseen pixels (`coverage == 0`) remain
+    transparent (`alpha = 0`) in the cached recovery (`out/cache/gui/backdrop-v3.rgba`,
+    `backdrop-v3.cov`, `backdrop-v3.meta.json`); pass `fill_unknown=True` for the compositor's
+    `_harmonic_fill` fallback on those unseen interior pixels."""
+    import os
+
+    from dsfforza.build import jobpool
+
+    gui = gui or vanilla_file("Install/gui.sp")
+    if not gui.exists():
+        raise FileNotFoundError(gui)
+    if not VEHICLE_STATS_LUA.exists():
+        raise FileNotFoundError(
+            f"{VEHICLE_STATS_LUA} missing; run `uv run dsff game_data prepare` before backdrop recovery"
+        )
+    vanilla_sp = game_paths.vanilla(None)
+    fonts = vanilla_file("media/Fonts.fchunk")
+    cdir = cache_dir if cache_dir is not None else CACHE
+    expected_meta = _backdrop_cache_meta(gui, vanilla_sp, fonts)
+    if not rebuild:
+        cached = _load_backdrop_cache(cdir, expected_meta)
+        if cached is not None:
+            img, cov = cached
+            return (_apply_compositor_fill(img, cov, PANEL) if fill_unknown else img), cov
+
+    pics = _vanilla_picture_records(gui)
+    if not pics:
+        w, h = PICTURE_SIZE
+        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui}")
+    if not vanilla_sp.exists():
+        raise FileNotFoundError(vanilla_sp)
+
+    by_pic_sids: dict[str, list[int]] = {}
+    by_pic_glyph: dict[str, tuple[int, int]] = {}
+    for sid, fields in sorted(vanilla_stats().items()):
+        name = str(fields.get("Picture1", "")).strip('"')
+        if not name:
+            continue
+        by_pic_sids.setdefault(name, []).append(sid)
+        if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
+            by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
+
+    makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
+    ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
+    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
+
+    tasks = [(by_pic_sids.get(name, []), im, glyph_masks[i]) for i, (name, _, im) in enumerate(pics)]
+    n_jobs = min(8, os.cpu_count() or 1) if jobs is None else max(1, jobs)
+    if n_jobs > 1 and len(tasks) > 1:
+        with jobpool.executor(
+            n_jobs,
+            "gui_assets",
+            300_000_000,
+            initializer=_init_backdrop_worker,
+            initargs=(vanilla_sp, ref_rgb, ref_known),
+        ) as ex:
+            fitted = list(ex.map(_fit_backdrop_car, tasks))
+    else:
+        with jobpool.acquire("gui_assets", 300_000_000):
+            _init_backdrop_worker(vanilla_sp, ref_rgb, ref_known)
+            fitted = [_fit_backdrop_car(t) for t in tasks]
+
+    arr = np.stack([im for _, _, im in pics])
+    keep = np.array([rec >= BACKDROP_FIT_RECALL for _, rec in fitted], bool)
+    if not keep.any():
+        raise RuntimeError(f"no vanilla picture reached backdrop fit recall >= {BACKDROP_FIT_RECALL}")
+    masks = np.stack([car_m | glyph_masks[i] for i, (car_m, _) in enumerate(fitted)])
+    img, coverage = recover_backdrop_from_masks(arr[keep], masks[keep], PANEL, fill_unknown=False)
+    _save_backdrop_cache(cdir, img, coverage, expected_meta)
+    return (_apply_compositor_fill(img, coverage, PANEL) if fill_unknown else img), coverage
+
+
+def vanilla_backdrop(gui: Path | None = None, *, rebuild: bool = False, jobs: int | None = None) -> Image:
+    """The shared photo strip of the 142 vanilla garage pictures for card compositing (fills
+    strictly unseen `coverage == 0` interior pixels; see `vanilla_backdrop_with_coverage`)."""
+    return vanilla_backdrop_with_coverage(gui, rebuild=rebuild, jobs=jobs, fill_unknown=True)[0]
 
 
 def forza_car_image(ui: ForzaUI, car_id: int) -> Image | None:
@@ -1085,7 +1524,7 @@ def vanilla_car_mask(picture: Image, backdrop: Image):
     backdrop panel or unlike the backdrop)."""
     a = picture.array().astype(int)
     yy, xx = np.mgrid[0 : picture.h, 0 : picture.w]
-    outside = (xx >= PANEL[2]) | (yy >= PANEL[3])
+    outside = (xx < PANEL[0]) | (yy < PANEL[1]) | (xx >= PANEL[2]) | (yy >= PANEL[3])
     diff = np.abs(a[..., :3] - backdrop.array()[..., :3].astype(int)).sum(axis=2)
     mask = (a[..., 3] >= 200) & (outside | (diff > 40))
     mask[:, :FIT_LEFT] = False
@@ -2233,7 +2672,7 @@ def _build(
     ui = ForzaUI.of(isos)
     gui = gui or vanilla_file("Install/gui.sp")
     fonts = fonts or vanilla_file("media/Fonts.fchunk")
-    backdrop = vanilla_backdrop(gui)
+    backdrop = vanilla_backdrop(gui, jobs=jobs)
     with gui.open("rb") as stream:
         template = find_picture(stream, chnk.read_chunk(stream, 0), "nissan_370z")
     texts = car_texts(data["cars"], isos)
@@ -2473,6 +2912,67 @@ def glyph_test(out_dir: Path, ids: list[int], plates: int = 400, badges: int = 4
     return report
 
 
+def _coverage_heatmap(coverage: np.ndarray, panel: tuple[int, int, int, int] = PANEL) -> bytes:
+    """RGBA heatmap of per-pixel unmasked observation counts inside `panel`:
+    black=0 (unseen), red=1, orange=2, yellow=3..4, green=5..9, cyan=10..49, blue=50+."""
+    h, w = coverage.shape
+    x0, y0, x1, y1 = panel
+    out = np.zeros((h, w, 4), np.uint8)
+    sub = coverage[y0:y1, x0:x1]
+    rgb = np.full((*sub.shape, 3), (40, 80, 220), np.uint8)
+    for limit, colour in (
+        (50, (40, 180, 220)),
+        (10, (60, 200, 60)),
+        (5, (240, 220, 40)),
+        (3, (255, 140, 0)),
+        (2, (220, 30, 30)),
+        (1, (20, 20, 20)),
+    ):
+        rgb[sub < limit] = colour
+    out[y0:y1, x0:x1, :3] = rgb
+    out[y0:y1, x0:x1, 3] = 255
+    return out.tobytes()
+
+
+def _cmd_backdrop(args) -> None:
+    import json
+
+    from dsfforza.build import gentle
+
+    gentle.apply()
+    img, cov = vanilla_backdrop_with_coverage(args.gui, rebuild=args.rebuild, jobs=args.jobs, cache_dir=args.cache_dir)
+    x0, y0, x1, y1 = PANEL
+    regions = {
+        "panel": (x0, y0, x1, y1),
+        "left_x_lt_140": (x0, y0, 140, y1),
+        "text_area_0_68_138_190": (max(x0, 0), 68, 138, 190),
+        "right_x_ge_140": (140, y0, x1, y1),
+    }
+    report: dict = {}
+    for label, (rx0, ry0, rx1, ry1) in regions.items():
+        sub = cov[ry0:ry1, rx0:rx1]
+        tot = int(sub.size)
+        report[label] = {
+            "pixels": tot,
+            "zero": int((sub == 0).sum()),
+            "ge_1": int((sub >= 1).sum()),
+            "ge_1_pct": round(100.0 * float((sub >= 1).mean()), 2),
+            "ge_3": int((sub >= 3).sum()),
+            "ge_3_pct": round(100.0 * float((sub >= 3).mean()), 2),
+            "median_obs": float(np.median(sub)),
+        }
+    print(json.dumps(report, indent=1))
+    if args.out is not None:
+        args.out.mkdir(parents=True, exist_ok=True)
+        xds.write_png(args.out / "backdrop.png", img.w, img.h, img.px)
+        unseen = img.array().copy()
+        known = cov[y0:y1, x0:x1] >= BACKDROP_MIN_OBS
+        unseen[y0:y1, x0:x1, :3] = np.where(known[..., None], unseen[y0:y1, x0:x1, :3], (255, 0, 255))
+        unseen[y0:y1, x0:x1, 3] = 255
+        xds.write_png(args.out / "backdrop-unseen.png", img.w, img.h, unseen.tobytes())
+        xds.write_png(args.out / "coverage-heatmap.png", img.w, img.h, _coverage_heatmap(cov))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2542,6 +3042,12 @@ def main(argv: list[str] | None = None) -> None:
     tn.add_argument("--gui", type=Path, required=True, help="a built gui.sp")
     ly = sub.add_parser("layout", help="measure the vanilla pictures' badge and plate cells and the badge box")
     ly.add_argument("--cars", default="", help="comma-separated vanilla picture names (default: all, about 10 min)")
+    bd = sub.add_parser("backdrop", help="recover the vanilla garage backdrop and print per-region coverage")
+    bd.add_argument("--out", type=Path, default=None, help="write backdrop, unseen-mask and heatmap PNGs here")
+    bd.add_argument("--gui", type=Path, default=None)
+    bd.add_argument("--rebuild", action="store_true", help="ignore cache and recompute from the 142 vanilla pictures")
+    bd.add_argument("--jobs", type=int, default=None, help="worker processes for silhouette fitting")
+    bd.add_argument("--cache-dir", type=Path, default=None, help="override cache directory")
     s = sub.add_parser("strings", help="search Locale global.fchunk strings")
     s.add_argument("pattern")
     args = parser.parse_args(argv)
@@ -2585,6 +3091,8 @@ def main(argv: list[str] | None = None) -> None:
         with jobpool.acquire("gui_assets layout"):
             result = measure_layout([n for n in args.cars.split(",") if n] or None)
         print(json.dumps(result, indent=1))
+    elif args.cmd == "backdrop":
+        _cmd_backdrop(args)
     elif args.cmd == "tone":
         vanilla_gui = vanilla_file("Install/gui.sp")
         backdrop = vanilla_backdrop(vanilla_gui)

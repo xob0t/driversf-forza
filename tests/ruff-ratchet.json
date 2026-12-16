@@ -43,7 +43,7 @@
   "src/dsfforza/game/car_render.py": {"C901": 1, "FBT001": 8, "FBT002": 7, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/game/game_data.py": {"C901": 1, "FBT001": 1, "FBT002": 1, "PLR0912": 1},
   "src/dsfforza/game/game_paths.py": {"FBT001": 1, "FBT002": 1},
-  "src/dsfforza/game/gui_assets.py": {"C901": 3, "FBT001": 4, "FBT002": 4, "PLR0912": 2, "PLR0915": 4},
+  "src/dsfforza/game/gui_assets.py": {"C901": 2, "FBT001": 4, "FBT002": 4, "PLR0912": 2, "PLR0915": 4},
   "src/dsfforza/harness/dyno.py": {"C901": 1, "FBT001": 1, "FBT002": 1, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/harness/forza_render.py": {"C901": 2, "FBT001": 9, "FBT002": 5, "PLR0912": 2, "PLR0915": 1},
   "src/dsfforza/harness/render_diff.py": {"FBT001": 1, "FBT002": 1},

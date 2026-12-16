@@ -424,3 +424,231 @@ def test_plate_coverage_tiles_match_row_by_row():
                 assert g._text_plate(key, height, 0.22).px == expected, (text, tile)
         finally:
             g.PLATE_TILE = saved
+
+
+# --- backdrop recovery (issue #552; gui-assets.md, "Backdrop recovery") -------------------
+
+
+def test_dilate_rect_asymmetric():
+    """_dilate_rect(mask, (left, top, right, bottom)) marks [y-top..y+bottom, x-left..x+right]."""
+    mask = np.zeros((20, 25), bool)
+    mask[8, 10] = True
+    mask[0, 0] = True  # clipped at border
+    pad = (3, 1, 2, 4)
+    got = g._dilate_rect(mask, pad)
+    want = np.zeros_like(mask)
+    want[8 - 1 : 8 + 4 + 1, 10 - 3 : 10 + 2 + 1] = True
+    want[0 : 4 + 1, 0 : 2 + 1] = True
+    np.testing.assert_array_equal(got, want)
+
+
+def test_harmonic_fill_preserves_known_and_bridges_2d_harmonic_field():
+    """_harmonic_fill leaves known pixels untouched and converges on a non-linear 2D harmonic
+    field where 1D horizontal interpolation is wrong inside the hole."""
+    h, w = 24, 32
+    yy, xx = np.indices((h, w))
+    # Discrete Laplacian of (x-16)^2 - (y-12)^2 is 2 - 2 = 0 everywhere, while row-wise
+    # linear interpolation across x in [8..24) has a peak error of 0.15 * 8^2 = 9.6 levels.
+    field = np.stack(
+        [
+            128 + 2 * (xx - 16) + 0.15 * ((xx - 16) ** 2 - (yy - 12) ** 2),
+            120 + 3 * (yy - 12) - 0.12 * ((xx - 16) ** 2 - (yy - 12) ** 2),
+            90 + (xx - 16) + (yy - 12),
+        ],
+        axis=-1,
+    )
+    ref = np.clip(np.round(field), 0, 255).astype(np.uint8)
+    known = np.ones((h, w), bool)
+    known[6:18, 8:24] = False
+    # Confirm 1D horizontal interpolation alone would fail by > 8 levels in the hole.
+    xs = np.arange(w)
+    row12_1d = np.interp(xs[8:24], xs[known[12]], ref[12, known[12], 0])
+    assert float(np.abs(row12_1d - ref[12, 8:24, 0]).max()) > 8.0
+
+    corrupted = ref.copy()
+    corrupted[~known] = (255, 0, 255)
+    filled = g._harmonic_fill(corrupted, known)
+    np.testing.assert_array_equal(filled[known], ref[known])
+    assert int(np.abs(filled.astype(int) - ref.astype(int)).max()) <= 1
+
+
+def test_recover_backdrop_from_masks_explicit_unknown_and_observations():
+    """recover_backdrop_from_masks preserves every cov >= 1 observation (including cov == 1 and 2),
+    rejects a single outlier at cov == 3, leaves cov == 0 explicitly transparent by default, and
+    only fills cov == 0 when fill_unknown=True."""
+    h, w = 28, 36
+    panel = (1, 1, 33, 25)
+    yy, xx = np.indices((h, w))
+    true_bg = np.stack([30 + 3 * xx, 50 + 4 * yy, 20 + xx + yy], axis=-1).astype(np.uint8)
+    n = 8
+    pics = np.zeros((n, h, w, 4), np.uint8)
+    pics[:, panel[1] : panel[3], panel[0] : panel[2], :3] = true_bg[panel[1] : panel[3], panel[0] : panel[2]]
+    pics[:, panel[1] : panel[3], panel[0] : panel[2], 3] = 255
+    masks = np.zeros((n, h, w), bool)
+    for i in range(n):
+        # Always covered: cov == 0
+        masks[i, 12:18, 18:26] = True
+        pics[i, 12:18, 18:26, :3] = (200, 10 + i * 20, 15)
+        # Covered in 7 of 8 pictures -> cov == 1
+        if i < 7:
+            masks[i, 18:22, 3:8] = True
+            pics[i, 18:22, 3:8, :3] = (255, 0, 0)
+        # Covered in 6 of 8 pictures -> cov == 2
+        if i < 6:
+            masks[i, 12:16, 3:8] = True
+            pics[i, 12:16, 3:8, :3] = (0, 255, 0)
+        # Covered in 5 of 8 pictures -> cov == 3
+        if i < 5:
+            masks[i, 4:8, 3:9] = True
+            pics[i, 4:8, 3:9, :3] = (255, 255, 255)
+    # Inject a single unmasked outlier on picture 7 inside [4:8, 3:9] (where cov = 3): median rejects it.
+    pics[7, 4:8, 3:9, :3] = (250, 0, 0)
+
+    backdrop, cov = g.recover_backdrop_from_masks(pics, masks, panel)
+    rgba = backdrop.array()
+    # Outside panel: transparent and coverage 0
+    assert (rgba[0, :, 3] == 0).all() and (rgba[:, 0, 3] == 0).all()
+    assert (cov[0, :] == 0).all() and (cov[:, 0] == 0).all()
+    # Always-covered interior: coverage == 0, explicitly unknown (alpha == 0, RGB == 0)
+    assert (cov[12:18, 18:26] == 0).all()
+    assert (rgba[12:18, 18:26] == 0).all()
+    # Single- and two-observation regions: cov == 1 and cov == 2 preserved with exact observed RGB
+    assert (cov[18:22, 3:8] == 1).all()
+    assert (rgba[18:22, 3:8, 3] == 255).all()
+    np.testing.assert_array_equal(rgba[18:22, 3:8, :3], true_bg[18:22, 3:8])
+    assert (cov[12:16, 3:8] == 2).all()
+    assert (rgba[12:16, 3:8, 3] == 255).all()
+    np.testing.assert_array_equal(rgba[12:16, 3:8, :3], true_bg[12:16, 3:8])
+    # Left glyph band: exact coverage 3, exact true backdrop recovered despite 1 unmasked red outlier
+    assert (cov[4:8, 3:9] == 3).all()
+    np.testing.assert_array_equal(rgba[4:8, 3:9, :3], true_bg[4:8, 3:9])
+    # Fully unmasked pixels: coverage == n and exact true backdrop
+    assert int(cov[2, 2]) == n
+    np.testing.assert_array_equal(rgba[2, 2, :3], true_bg[2, 2])
+
+    # Compositor mode (fill_unknown=True) fills only cov == 0 with opaque harmonic continuation.
+    filled, cov2 = g.recover_backdrop_from_masks(pics, masks, panel, fill_unknown=True)
+    frgba = filled.array()
+    np.testing.assert_array_equal(cov2, cov)
+    assert (frgba[12:18, 18:26, 3] == 255).all()
+    assert int(frgba[12:18, 18:26, 0].max()) < 160
+    np.testing.assert_array_equal(frgba[cov >= 1], rgba[cov >= 1])
+
+
+def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
+    """vanilla_backdrop_with_coverage validates gui existence before reading cache, reports missing
+    vehiclestats.lua cleanly, and aborts instead of caching when every silhouette fit fails."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    w, h = g.PICTURE_SIZE
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        cdir = tmp_path / "cache"
+        cdir.mkdir()
+        (cdir / g.BACKDROP_CACHE).write_bytes(bytes(w * h * 4))
+        (cdir / g.BACKDROP_COV_CACHE).write_bytes(bytes(w * h))
+        (cdir / g.BACKDROP_META_CACHE).write_text(json.dumps({"gui": "stale"}), encoding="utf-8")
+
+        # Nonexistent --gui must fail rather than returning a stale cache.
+        try:
+            g.vanilla_backdrop_with_coverage(tmp_path / "missing.sp", cache_dir=cdir)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("expected FileNotFoundError for missing gui.sp")
+
+        fake_gui = tmp_path / "gui.sp"
+        fake_gui.write_bytes(b"fake")
+        fake_sp = tmp_path / "dngvehicles.sp"
+        fake_sp.write_bytes(b"fake")
+        fake_fonts = tmp_path / "Fonts.fchunk"
+        fake_fonts.write_bytes(b"fake")
+        fake_lua = tmp_path / "vehiclestats.lua"
+        fake_lua.write_text("-- stats", encoding="utf-8")
+
+        # Save a valid cache entry, then verify parameter changes, missing Lua, or mixed-generation
+        # payloads all invalidate it.
+        with mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua):
+            meta = g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)
+            img0 = g.Image(w, h, bytes([42] * (w * h * 4)))
+            cov0 = np.ones((h, w), np.uint8)
+            g._save_backdrop_cache(cdir, img0, cov0, meta)
+            assert g._load_backdrop_cache(cdir, meta) is not None
+            # Changing recovery constants invalidates cache metadata.
+            with mock.patch.object(g, "BACKDROP_GLYPH_PAD", (9, 9, 9, 9)):
+                assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
+            with mock.patch.object(g, "BACKDROP_FIT_RECALL", 0.5):
+                assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
+            # Mutating payload without updating metadata (mixed generation) fails SHA-256 check.
+            (cdir / g.BACKDROP_COV_CACHE).write_bytes(bytes(w * h))
+            assert g._load_backdrop_cache(cdir, meta) is None
+
+        # Missing vehiclestats.lua raises FileNotFoundError even when a cache exists.
+        with (
+            mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "VEHICLE_STATS_LUA", tmp_path / "nope.lua"),
+            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
+        ):
+            try:
+                g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1)
+            except FileNotFoundError as exc:
+                assert "game_data prepare" in str(exc)
+            else:
+                raise AssertionError("expected FileNotFoundError when vehiclestats.lua is missing")
+
+        # All rejected fits raise RuntimeError and do not overwrite the cache with contaminated data.
+        cdir2 = tmp_path / "cache2"
+        dummy_pic = np.full((h, w, 4), 128, np.uint8)
+        with (
+            mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua),
+            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
+            mock.patch.object(g, "_vanilla_picture_records", return_value=[("car_a", b"", dummy_pic)] * 3),
+            mock.patch.object(g, "vanilla_stats", dict),
+            mock.patch.object(
+                g, "_multi_maker_dxt5_ref", return_value=(np.zeros((h, w, 3), np.int16), np.zeros((h, w), bool))
+            ),
+            mock.patch.object(g, "_vanilla_glyph_masks", return_value=(np.zeros((3, h, w), bool), 0, 0)),
+            mock.patch.object(g, "_fit_backdrop_car", return_value=(np.zeros((h, w), bool), 0.2)),
+        ):
+            try:
+                g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir2, jobs=1)
+            except RuntimeError as exc:
+                assert "recall" in str(exc)
+            else:
+                raise AssertionError("expected RuntimeError when all fits fail recall")
+        assert not (cdir2 / g.BACKDROP_CACHE).exists()
+
+
+def test_match_one_glyph_locates_and_masks_shifted_glyph():
+    """_match_one_glyph locates a glyph shifted from its nominal cell and masks only alpha > 0 pixels."""
+    rng = np.random.default_rng(11)
+    pic = rng.integers(0, 256, (256, 512, 4), dtype=np.uint8)
+    sheet = np.zeros((40, 40, 4), dtype=np.uint8)
+    glyph = rng.integers(0, 256, (12, 16, 4), dtype=np.uint8)
+    glyph[..., 3] = 255
+    glyph[0:3, 0:3, 3] = 0  # transparent corner stays unmasked
+    sheet[5:17, 4:20] = glyph
+    records = {77: [77, 4, 5, 16, 12, 10, 20, 99, 99, 0]}
+    # Place shifted (+3, -4) from nominal BADGE_CELL + offsets = (30, 71) -> (33, 67)
+    tx, ty = 33, 67
+    on = glyph[..., 3] > 0
+    pic[ty : ty + 12, tx : tx + 16, :3][on] = glyph[..., :3][on]
+    ok, mask = g._match_one_glyph(pic, records, sheet, 77, g.BADGE_CELL)
+    assert ok and mask is not None
+    want = np.zeros((256, 512), bool)
+    want[ty : ty + 12, tx : tx + 16] = on
+    np.testing.assert_array_equal(mask, want)
+    # Missing code returns (False, None)
+    assert g._match_one_glyph(pic, records, sheet, 99, g.BADGE_CELL) == (False, None)
+
+
+def test_backdrop_has_no_synthetic_fog_or_text_blend_constants():
+    """Issue #552: synthetic fog and text-area blend constants are removed; PANEL matches vanilla alpha."""
+    assert not hasattr(g, "FOG_FROM")
+    assert not hasattr(g, "FOG_BLEND")
+    assert not hasattr(g, "BACKDROP_TEXT_AREA")
+    assert g.PANEL == (1, 1, 470, 200)

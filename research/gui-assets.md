@@ -1,6 +1,6 @@
 # Garage pictures, HUD badge and model name
 
-Updated: 2026-12-13
+Updated: 2026-12-16
 
 How DSF shows a car's picture, maker badge and model name, and how ported cars get their
 own. Code: `src/dsfforza/game/gui_assets.py`, `src/dsfforza/game/car_render.py`,
@@ -38,18 +38,20 @@ Name hash is the script-package CRC variant (`lua_scripts.CRC_TABLE`, init `0xFF
 final xor) of the lower-cased name (`nissan_370z` = `0x320E7FF2` = UIDL 694 = SPOI 495).
 142 of 144 `Picture1` names are in `gui.sp` (`chevrolet_camaro_Z28` and `dodge_monaco_cop`
 are absent). Pictures are 512 x 256 DXT5, no mips (DDS flags `0x81007`): an opaque backdrop
-panel (`x 0..470`, `y 0..197`, darkened Golden Gate photo fading to grey fog) with maker
-logo and model name on the left, front three-quarter car on the right (facing right,
-overhanging bottom-right with a soft shadow), transparent elsewhere.
+panel (`x 1..469`, `y 1..199`, monochrome Bay Bridge & San Francisco skyline photo with a
+1-px transparent border at `x = 0`, `y = 0`) with maker logo and model name on the left,
+front three-quarter car on the right (facing right, overhanging bottom-right with a soft
+shadow), transparent elsewhere.
 
 `gui_assets.add_pictures` patches a copy of `gui.sp` without moving vanilla payloads
 (appending new SPOIs with vanilla-shaped UIDs `byte 1 = 0x12`, `byte 7 = 0x2D` and a rebuilt
 SSIC; `append_patch` shifts root payloads down by a multiple of `0x1000` once the 100 free
 root rows fill). Every picture is rendered from the vanilla camera (`render_car`,
 `car_render.py`; `--fh1-thumbnails` still supports legacy 768 x 288 `k_8_8_8_8` FH1
-thumbnails, which are eye-level and mirrored). Backdrop is recovered per pixel as the mode
-across all 142 vanilla pictures; logo and name are the car's 1:1 HUD badge and plate glyphs
-("Picture layout" below).
+thumbnails, which are eye-level and mirrored). Backdrop is recovered per pixel as the
+pixelwise median of unmasked vanilla pictures after masking each car's fitted 3D silhouette
+plus measured drop shadow and its `vehicles_font` badge/plate glyphs ("Backdrop recovery"
+below); logo and name are the car's 1:1 HUD badge and plate glyphs ("Picture layout" below).
 
 ### Camera and render
 
@@ -376,6 +378,27 @@ widths fill up to 97..100 px, heights span 8..47 px (106 one-line, 35 two-line).
 their dimensions are art rather than a formula, `nameplate`'s 34 px cap and 18 px two-line
 threshold stay fitted (`TODO(fit, #139)`).
 
+### Backdrop recovery (`#552`)
+
+Confirmed-static across all 142 vanilla garage pictures in `Install/gui.sp` (`uv run dsff gui_assets backdrop --rebuild`):
+
+- **No standalone source texture:** none of the 512 x 256 textures in `gui.sp`, `GUI_FrontEnd.fchunk`, or `menusmaster.sp` holds an empty backdrop card. The shared photo is strictly monochrome greyscale: across 54,419 multi-maker bit-identical DXT5 anchor pixels (`>= 5` distinct `Manufacturer` codes and `>= 10` pictures sharing the exact 8-byte DXT5 colour block, excluding uniform `0x0000`/`0xFFFF`), `|R - B| = 0` on 100.00% of pixels (`|R - G| <= 8` purely from RGB565's 6-bit green vs 5-bit red/blue).
+- **Exact panel rectangle (`PANEL = (1, 1, 470, 200)`):** all four panel edges (`x = 1`, `x = 469`, `y = 1`, `y = 199`) have `alpha >= 250` across 100.0% of all 142 pictures (one vehicle, `unlicensed_big_rig`, has 417 interior pixels `< 250`, and `y = 200` / `x = 470` are opaque only on car overhangs: 43.81% and 40.19% respectively). Replaces `(0, 0, 471, 198)`, which clipped two bottom rows, included the `x = 470` overhang column, and left a 1-px black border at `x = 0`.
+- **Backdrop-independent masks (mask-fitting heuristics stay `TODO(fit, #552)`):**
+  - *Car silhouette + shadow:* each car's clean exterior and rest-hub wheels (`car_render.load_silhouette`, `coverage`) fitted in `(yaw, pitch, distance, tx1, ty1, height)` against observable car pixels (`outside PANEL` where `alpha >= 250`, plus multi-maker DXT5 anchor blocks where `max|RGB - ref| > 15` outside the glyph mask, stopping early at IoU `0.88`), dilated by `BACKDROP_SHADOW_PAD = (12, 3, 10, 13)` (left, top, right, bottom directional 90th-percentile overhang `alpha >= 8` beyond `alpha >= 250` outside `PANEL` across all 142 pictures; median `(12, 1, 7, 13)`). Vehicles whose dilated 3D silhouette falls below `BACKDROP_FIT_RECALL = 0.99` on observable car pixels (mismatched roof/suspension vs `dngvehicles.sp` kind 2, e.g. `unlicensed_buggy_boxy`, `gmc_sierra_jacked_up`) are excluded; if none passes, recovery aborts with `RuntimeError`.
+  - *Badge & plate glyphs:* `vehicles_font` glyphs matched 1:1 (`121/142` badges, `118/142` plates, `RMS < 30`) and dilated by `BACKDROP_GLYPH_PAD = (2, 2, 2, 3)` for halo + DXT5 4x4 block bleed; unmatched alternate-art glyphs mask their cell union (`BACKDROP_BADGE_FALLBACK`, `BACKDROP_PLATE_FALLBACK`).
+- **Coverage map across `PANEL` (469 x 199 = 93,331 px):**
+
+| Region | Pixels | `cov == 0` (never seen) | `cov >= 1` (recovered) | `cov >= 3` | Median obs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full `PANEL` `(1, 1, 470, 200)` | 93,331 | 23,631 (25.32%) | 69,700 (74.68%) | 62,064 (66.50%) | 14 |
+| Left (`x < 140`) | 27,661 | 0 (0.00%) | 27,661 (100.00%) | 27,657 (99.99%) | 77 |
+| Former `BACKDROP_TEXT_AREA` (`1..138, 68..190`) | 16,714 | 0 (0.00%) | 16,714 (100.00%) | 16,710 (99.98%) | 46 |
+| Right (`x >= 140`) | 65,670 | 23,631 (35.98%) | 42,039 (64.02%) | 34,407 (52.39%) | 3 |
+
+- **Observed medians & explicit unknown interior:** `BACKDROP_MIN_OBS = 1` keeps every genuine unmasked observation (`69,700` pixels, `alpha = 255`, 100.00% of `x < 140` and the badge/plate strip) as its exact pixelwise median: `99.99%` of `cov >= 3` (`62,064` px) satisfy `|R - B| == 0` (`max 5`), `87.14%` of `cov == 2` (`3,064` px, `max 51`), `79.22%` of `cov == 1` (`4,572` px, `max 107` from residual boundary slivers), and `98.06%` across all `cov >= 1` pixels. Strictly unseen interior pixels (`cov == 0`, `23,631` px) stay explicitly transparent (`alpha = 0`, RGB `(0, 0, 0)`) in `recover_backdrop_from_masks` and cached `backdrop-v3.rgba`/`backdrop-v3.cov`/`backdrop-v3.meta.json`. For garage-card compositing (`vanilla_backdrop`, `fill_unknown=True`), strictly `cov == 0` pixels are filled by converged discrete Laplace continuation (`_harmonic_fill`, `tol = 1e-3`, residual `<= 1` level) so translucent glass and narrow/tall cars (e.g. `FIA_500AbarthSS_10`, `FOR_TransitSSV_11`, `FOR_SVTRaptor_12`) do not punch transparent holes; this compositor fallback remains `TODO(fit, #552)`.
+- **Validation vs multi-maker ground truth (`54,419` anchor pixels in `PANEL`):** replacing `FOG_FROM`, `FOG_BLEND`, and `BACKDROP_TEXT_AREA` cut mean max-channel error from `4.65 -> 0.14` overall (`6.53 -> 0.11` in the former text area, `4.92 -> 0.21` right of `x = 140`), `p95` error from `13..17 -> 0.0` everywhere, and exact-0 match from `11.13% -> 97.84%` (`1.94% -> 96.42%` in the text area, `4.08% -> 97.80%` right of `x = 140`). Cached `cov >= 2` coverage totals `3,825,277` unmasked observations.
+
 ### Framing
 
 Measured (`vanilla_car_mask`, 142 vanilla vs 721 ported pictures; stays fitted `#551`):
@@ -400,10 +423,9 @@ making garage-picture framing/look an authored domain). Ported cars come out ~3%
 | name hash, SPOI/SSIC/SSLP layout, one SPOI per picture | `name_hash`, `add_pictures` | derived | confirmed-static; `#540` (pool 19 slots) |
 | 16384 root entries in car manager's `gui.sp` | `car_gui.GUI_ROOT_LIMIT` | derived | `dsfcars.asi [archive] max_entries` |
 | texture UID shape (byte 1 `0x12`, byte 7 `< 0x80`); seed | `_new_uid`, `_font_uid` | derived; tooling | `upvh.md`; any unused value |
-| backdrop panel `(0, 0, 471, 198)` | `PANEL` | derived | vanilla pictures' opaque panel |
-| backdrop mode estimator (5-bit bins, 27 neighbours, `>= max(8, n/5)`) | `vanilla_backdrop` | tooling | estimator of vanilla shared photo |
-| backdrop fog right of x 140, blended over 40 px | `FOG_FROM`, `FOG_BLEND` | fitted | `#552`: masks from vanilla silhouettes/glyph boxes |
-| backdrop text area vertical blend | `BACKDROP_TEXT_AREA` | fitted | `#552` |
+| backdrop panel `(1, 1, 470, 200)` | `PANEL` | **derived (`#552`)** | 142 vanilla pictures' opaque panel edges |
+| backdrop observed recovery: pixelwise median for all `cov >= 1` unmasked observations, explicit `alpha = 0` + coverage map for `cov == 0` | `recover_backdrop_from_masks`, `vanilla_backdrop_with_coverage` | **derived (`#552`)** | "Backdrop recovery"; replaced `FOG_FROM`, `FOG_BLEND`, `BACKDROP_TEXT_AREA` |
+| backdrop mask-fitting heuristics (`BACKDROP_SHADOW_PAD`, `BACKDROP_GLYPH_PAD`, fallback rects, `BACKDROP_FIT_RECALL`, RGB diff 15, IoU 0.88, DXT5 `min_makers`/`min_pics`) & compositor `_harmonic_fill` on `cov == 0` | `gui_assets.py` | fitted (`TODO(fit, #552)`) | `#552` |
 | car framing: fitted into `(100, 14, 498, 244)` by right/bottom edges | `CAR_BOX` | fitted (right/bottom near vanilla medians) | `#551` |
 | badge & plate glyphs at 1:1 in cells `(20, 51)` and `(20, 147)` | `BADGE_CELL`, `PLATE_CELL`, `compose_picture` | **derived (this audit)** | "Picture layout"; replaced `LOGO_BOX`/`PLATE_BOX` |
 | logo badge box 98 x 56 | `BADGE_BOX`, `badge_glyph` | **derived (this audit)** | "Badge glyphs"; replaced 58x58 square |
