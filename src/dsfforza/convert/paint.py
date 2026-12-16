@@ -41,6 +41,7 @@ import argparse
 import copy
 import functools
 import json
+import math
 import os
 import re
 import sqlite3
@@ -406,11 +407,91 @@ FORZA_METALLIC_BODY |= {"SpecularAmount3": 6.0, "SpecularPower3": 4.0}
 # 1.55, times FresnelScalar and reflectionScaler, 1.0 in both games: RE round 3b, #379) 0.042
 # and 0.9: 1.0 matches both ends. Vanilla has 0.5 on 917 of 946 entries.
 REFLECTION = 1.0
-# TODO(fit, #528): for nonzero lobes keep vanilla's p75 scaled by amount and PaintScale,
-# with the amount-weighted power. Forza's lobes point at the sun and sky respectively,
-# with different SH weights. DSF has only one tinted sun lobe (paint-re.md section 7).
-LOBE_SHEEN = 0.3
-LOBE_AMOUNT = FORZA_METALLIC_BODY["SpecularAmount2"] + FORZA_METALLIC_BODY["SpecularAmount3"]
+
+# ClearDay GPCH 26 lighting (research/paint-re.md sections 1-2; specMask 0.565 from the
+# sRGB-decoded (255, 198, 255) atlas paint block).
+_DSF_SUN_DIR = np.array([0.25, 0.76, -0.60])
+_DSF_SUN_DIR = _DSF_SUN_DIR / np.linalg.norm(_DSF_SUN_DIR)
+_DSF_SPEC_DIR = np.array([0.384, 0.768, -0.512])
+_DSF_SPEC_DIR = _DSF_SPEC_DIR / np.linalg.norm(_DSF_SPEC_DIR)
+_DSF_AMB_AXIS = np.array([0.25, 0.76, 0.60])
+_DSF_AMB_AXIS = _DSF_AMB_AXIS / np.linalg.norm(_DSF_AMB_AXIS)
+_DSF_SUN_LUM = float(np.array([3.0, 2.923, 2.554]) @ REC709)
+_DSF_SPEC_LUM = float(0.565 * np.array([40.0, 39.125, 30.194]) @ REC709)
+_DSF_AMB_MID = float(np.array([0.454, 0.517, 0.600]) @ REC709)
+_DSF_AMB_HALF = float(np.array([0.147, 0.170, 0.200]) @ REC709)
+
+# Forza outdoor directional sun luminance (shDirectionalColour . REC709; research/paint-re.md
+# section 7): FM4's 24 outdoor race tracks (.sh probes: iblSunColor * iblDirectScale) have
+# median 0.600 (mean 0.610, range 0.539..0.650); FH1 Colorado TimeOfDayA.xml (SunColor *
+# SunColorMult) gives 0.601 at 15:00 (sun_y 0.760, matching ClearDay's 0.760), 0.592 at 12:00,
+# minute-sampled 10:00..16:00 median 0.597, and minute peak 0.661 at 13:42. On the tested LOD 1
+# body meshes across 12 headings at ClearDay sun elevation, D . REC709 < 0.694 < 1 even at
+# the 13:42 peak, so B2 = SpecularAmount2 * FORZA_SUN_LUM * (R.L)^p2 * D cancels vertex SH d,
+# SHBTransitionLo/Hi (0.2/0.8), and PaintScale identically in the tested outdoor domain.
+FORZA_SUN_LUM = 0.60
+_DSF_SPEC_DOT_FLOOR = 1e-4  # GPCH 26 (761B0520) clamps R.E with max(dot, 1e-4) before pow
+_LOBE_NORMALS, _LOBE_VIEWS = 256, 64
+_LOBE_POWERS = np.geomspace(0.25, 128.0, 200)
+
+
+def _fib_hemisphere(n: int) -> np.ndarray:
+    """Deterministic upper-hemisphere unit directions (y >= 0) via Fibonacci lattice."""
+    i = np.arange(n, dtype=np.float64)
+    y = (i + 0.5) / n
+    r = np.sqrt(np.maximum(0.0, 1.0 - y * y))
+    phi = np.pi * (3.0 - 5.0**0.5) * i
+    return np.stack([r * np.cos(phi), y, r * np.sin(phi)], axis=-1)
+
+
+@functools.cache
+def _lobe_basis() -> tuple[np.ndarray, ...]:
+    """Precomputed sunlit upper-hemisphere (N, E) basis for projecting Forza's B2 + B3 lobes
+    onto DSF's single sun-aligned second-specular lobe (research/paint-re.md section 7)."""
+    n_base = _fib_hemisphere(_LOBE_NORMALS)
+    e_base = _fib_hemisphere(_LOBE_VIEWS)
+    n = np.repeat(n_base, _LOBE_VIEWS, axis=0)
+    e = np.tile(e_base, (_LOBE_NORMALS, 1))
+    ndv = np.sum(n * e, axis=-1)
+    ndl = n @ _DSF_SUN_DIR
+    # Visible (N.E > 0) and sunlit (N.L_sun > 0; geometric sunlit filter approximating GPCH 26's
+    # dirAmount = shadow * (1 + g_vDirectionalOcclusionAmount * (ao - 1)), which zeroes the
+    # shadow side and scales by AO). Neutral-sky H.r ~ H_lum is assumed for B3 (supported by
+    # FH1 midday CarHLColourTop; FM4 .sh probes are slightly tinted).
+    keep = (ndv > 0.0) & (ndl > 0.0)
+    n, e, w, ndl = n[keep], e[keep], ndv[keep], ndl[keep]
+    r = 2.0 * w[:, None] * n - e
+    rdl = np.clip(r @ _DSF_SPEC_DIR, 0.0, 1.0)
+    dsf_rdl = np.maximum(rdl, _DSF_SPEC_DOT_FLOOR)
+    ry = np.clip(r[:, 1], 0.0, 1.0)
+    dir_lum = ndl * _DSF_SUN_LUM
+    amb_lum = _DSF_AMB_MID + (n @ _DSF_AMB_AXIS) * _DSF_AMB_HALF
+    g = _DSF_SPEC_LUM * (dsf_rdl[:, None] ** _LOBE_POWERS[None, :])
+    wg = w[:, None] * g
+    denom = np.sum(wg * g, axis=0)
+    return dir_lum, amb_lum, rdl, ry, wg, denom
+
+
+@functools.cache
+def broad_lobe(amount2: float, power2: float, amount3: float, power3: float) -> tuple[float, float]:
+    """DSF (g_hSecondSpecularIntensity, g_hSecondSpecularPower) whose single sun lobe
+    s2i * specMask * s_LightSpecularColour * max(R.L_spec, 1e-4)^s2p best matches Forza's broad
+    highlights B2 + B3 in ClearDay lighting over visible sunlit upper-hemisphere pairs
+    (N.E-weighted L2 projection; research/paint-re.md section 7)."""
+    if not all(math.isfinite(x) for x in (amount2, power2, amount3, power3)):
+        raise ValueError(f"broad_lobe parameters must be finite: {(amount2, power2, amount3, power3)}")
+    if amount2 <= 0.0 and amount3 <= 0.0:
+        return 0.0, float(power2)
+    dir_lum, amb_lum, rdl, ry, wg, denom = _lobe_basis()
+    target = np.zeros_like(dir_lum)
+    if amount2 > 0.0:
+        target = target + amount2 * FORZA_SUN_LUM * dir_lum * (rdl ** max(power2, 0.0))
+    if amount3 > 0.0:
+        target = target + amount3 * amb_lum * (ry ** max(power3, 0.0))
+    num = target @ wg
+    scales = num / denom
+    best = int(np.argmax(scales * num))
+    return float(scales[best]), float(_LOBE_POWERS[best])
 
 
 def body_settings(colour: ForzaColour) -> dict:
@@ -434,15 +515,14 @@ def two_tone_power(power: float, bias: float) -> float:
 
 def clear_coat(body: dict[str, float]) -> dict[str, float]:
     """The palette's reflection and second specular for Forza `body` parameters."""
-    amount = body["SpecularAmount2"] + body["SpecularAmount3"]
-    if amount > 0:
-        sheen = LOBE_SHEEN * amount / LOBE_AMOUNT * FORZA_METALLIC_BODY["PaintScale"] / max(body["PaintScale"], 0.1)
-        power = body["SpecularAmount2"] * body["SpecularPower2"] + body["SpecularAmount3"] * body["SpecularPower3"]
-        sheen_power = power / amount
-    else:
-        # Both broad terms vanish in the body shaders (FH1 0x7a3e8, FM4 0x16600).
-        # DSF still draws its white glint and reflection. Power is inert at zero intensity.
-        sheen, sheen_power = 0.0, body["SpecularPower2"]
+    # PaintScale multiplies diffuse (D + H) and both broad terms (B2 + B3) equally in the
+    # body shaders (FH1 0x7a3e8, FM4 0x16600), so it cancels out of the highlight ratio.
+    sheen, sheen_power = broad_lobe(
+        body["SpecularAmount2"],
+        body["SpecularPower2"],
+        body["SpecularAmount3"],
+        body["SpecularPower3"],
+    )
     return {
         "g_hCustomFresnelPower": 1.0,
         "g_hCustomReflectionAmount": REFLECTION * body["FresnelScalar"] / FORZA_BODY["FresnelScalar"],

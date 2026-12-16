@@ -651,14 +651,117 @@ With both amounts zero the broad term is identically zero under any lighting.
 DSF therefore gets zero second-specular intensity. Its white glint and
 environment reflection are independent and remain active.
 
-For nonzero amounts the earlier estimate of 3.5 is invalid. PaintScale
-affects both diffuse and highlights. B3 follows the sky even without sun,
-and B2 depends on the directional SH response. DSF has just one tinted lobe
-along its specular light with zero contribution in shadow. There is no
-constant ratio to `3 × A × N.L` across those inputs. Keep the existing
-fit for this case pending a projection of the two responses onto DSF's
-one lobe using actual vertex SH and game lighting, including the runtime
-transition settings. Matching a vanilla percentile cannot establish it.
+For nonzero amounts the earlier estimate of 3.5 is invalid because `PaintScale`
+multiplies diffuse and both broad terms equally, `B2` carries `S × min(1, D · REC709)`,
+and `B3` scales with `H.r` rather than 1.
+
+### In-scene Forza lighting, vertex SH and single-lobe projection (confirmed-static)
+
+Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probes and
+`.carbin` meshes closes the nonzero case:
+
+- **`SHBTransitionLo` / `SHBTransitionHi` stay at their shader defaults (`0.2` / `0.8`).**
+  Neither constant name nor `SHTransition` / `SHTransitionWidth` appears in the FH1 or FM4
+  retail XEXs, and zero of the 721 cars override them in `ColorShaderSettings*.xml`.
+  `Normal.xml` sets `<SHTransition value="0.5"/>` and `<SHTransitionWidth value="0.3"/>`,
+  which do not match the PS CTAB names (`c139`/`c140` in FH1, `c102`/`c103` in FM4).
+- **Vertex SH transfer and `shCompressionFactors` (`c126`).** Both `body` vertex shaders
+  (FH1 `0x7230`, FM4 `0x51ac`) unpack the per-vertex 4-component SH vector as
+  `sh = (0.5 × raw + 0.5).wzyx × c126.y + c126.x` (FH1: 4 signed `int8 / 127`; FM4: 4
+  big-endian signed `int16 / 32767`) and compute `d = oT2.w = max(0, dot(sh, c36))` and
+  `H = max(0, dot(sh, c37..c39))`. On real `.carbin` body meshes (`fh1/NIS_370Z_10`
+  `c126 = (-0.339258, 0.678905)`, `fm4/NIS_370Z_10` `(-0.338994, 0.678613)`,
+  `fh1/TVR_Sagaris_05` `(-0.339659, 0.688118)`), the unoccluded idealization of `sh` is the
+  Order-2 cosine-lobe transfer `T = (1/π)[√π/2, √(π/3)(-n_y, n_z, -n_x)]`, while actual stored
+  per-vertex transfers vary substantially with local self-occlusion.
+- **CPU SH upload and outdoor `shDirectionalColour` (`S`).** Both XEXs evaluate Order-2 SH
+  with `D3DXSHEvalDirectionalLight` (FH1 `0x83097d78`, scaled by `4π/3`, so unoccluded
+  `d = max(0, 1/3 + 2/3 N·L)`) and `D3DXSHEvalHemisphereLight` (FH1 `0x83097ec8`, factor
+  `1.5`, so `H(n) = 0.75(Top + Bot) + 0.50 n_y(Top - Bot)`), rotate them into VS `c36..c40`
+  (FH1 `0x82435130` / `0x8243d340` / `0x82dd3d68`, FM4 `0x82317f30` / `0x823352f8` /
+  `0x82943968`), and upload `shDirectionalColour` to PS `c42` (FH1 `0x8243640c`, FM4
+  `0x823169c4`):
+  - **FH1 Colorado** (`imageBasedLighting Enable="0"`, no `.sh` files on disc): `0x825cb718`
+    evaluates `TimeOfDayA.xml` curves linearly and writes `SunColor × SunColorMult` via
+    `ITrackPresentation::vtable[0xb0]` (`0x82d4f258`, base `this + 0xc0` via `0x8243bc78`).
+    At 15:00 (`sun_y = 0.760`, matching ClearDay's `0.760`), `S = (0.728, 0.590, 0.331)`,
+    `S_lum = S · REC709 = 0.6008`; at 12:00 (`sun_y = 0.805`), `S_lum = 0.5921`;
+    minute-sampled 10:00–16:00 median `0.5968` (`0.596782`), minute peak **`0.6608` at 13:42**
+    (hourly-sample peak `0.6530` at 14:00).
+  - **FM4 outdoor race tracks** (all 24 tracks ship `.sh` probe files sampled via
+    `0x82312f38` -> `0x8291a638` -> `0x822d55d8` and set `S = iblSunColor × iblDirectScale`):
+    across all 24 tracks `S_lum` spans `0.5390..0.6500`, **median `0.6000`**, mean `0.6099`.
+  - Both games converge to **`FORZA_SUN_LUM = 0.60`**.
+- **Cancellation in the tested outdoor domain.** Evaluating all LOD 1 `body` vertices of
+  `fh1/NIS_370Z_10` (16,475 verts), `fm4/NIS_370Z_10` (16,475 verts), and `fh1/TVR_Sagaris_05`
+  (9,653 verts; raw SH bytes unpacked in `[T0, T1, T2, T3]` order as fetched by the vertex
+  shader, i.e. positive DC `T0` in channel 0) across 12 evenly spaced headings at ClearDay sun
+  elevation `sun_y = 0.760` gives `max(d) = 1.046..1.050`, so `max(D · REC709)` is `0.501..0.507`
+  for white `S = (0.60, 0.60, 0.60)`, `0.621..0.624` for FH1 15:00 `S = (0.728, 0.590, 0.331)`,
+  and **`0.690..0.694`** even at FH1's 13:42 peak (`S_lum = 0.6608`), strictly below `1.0` on
+  100% of tested vertices. Whenever `D · REC709 <= 1` (`D = k S` with scalar
+  `k = d × smoothstep(t)`), `min(1, D · REC709) = k S_lum`, giving the exact vector identity
+  ```text
+  B2 = SpecularAmount2 × S_lum × sat(R · L)^SpecularPower2 × D
+  ```
+  and under the neutral-sky approximation `H.r ≈ H_lum` (well supported by FH1 midday
+  `CarHLColourTop`; sampled FM4 `.sh` probes are visibly less neutral),
+  `B3 / H ≈ SpecularAmount3 × sat(R.y)^SpecularPower3`.
+  Both `PaintScale` and the vertex SH / `SHBTransition` factor `k` cancel out identically in
+  this domain!
+- **Projection onto DSF ClearDay's single sun lobe.** Evaluating Forza's relative broad
+  highlights in DSF ClearDay's own sun and ambient lighting (`L_dir = max(0, N·L_sun) ×
+  SUN_LUM`, `L_amb = AMB_MID + AMB_HALF × (N·A_axis)` from section 2; the geometric sunlit
+  filter `N·L_sun > 0` approximates GPCH 26's `dirAmount`, which includes AO and PSSM shadow
+  coverage):
+  ```text
+  T(N, E) = SpecularAmount2 × 0.60 × L_dir(N) × sat(R · L_spec)^SpecularPower2
+          + SpecularAmount3 × L_amb(N) × sat(R.y)^SpecularPower3
+  ```
+  and taking the projected-area (`N·E`) L2 projection onto DSF's single painted sun lobe
+  `s2i × (0.565 × vehSpec · REC709) × max(R · L_spec, 1e-4)^s2p` (matching GPCH 26 hash
+  `761B0520`'s `1e-4` floor before `log_pp` / `exp_pp`, making fractional powers safe) over the
+  8,986 retained visible sunlit upper-hemisphere pairs (`N.y >= 0`, `E.y >= 0`, `N·E > 0`,
+  `N·L_sun > 0`, deterministic Fibonacci lattice `256 × 64`, `s2p` on 200 log-spaced powers in
+  `0.25..128`; `paint.broad_lobe`; weighted centered `R² = 1 - Σ w(T - T̂)² / Σ w(T - T̄)²`):
+  - **Metallic.xml (`7, 6 / 6, 4`)**: `s2i = 0.4815, s2p = 4.614` (`R² = 0.869`, converged to
+    `0.869` on a finer grid; real-mesh cross-check averaged over 12 headings and `5°..25°`
+    camera elevations gives `0.430 / 4.5` on both FH1 and FM4 `NIS_370Z_10` and `0.405 / 4.2`
+    on `TVR_Sagaris_05`).
+  - **370Z silver (`1, 6 / 6, 4`, `PaintScale 0.7`)**: `0.1063 / 1.640` (`R² = 0.411`).
+  - **Focus RS500 matte black (`8, 12 / 40, 4`, `PaintScale 0.3`, `FresnelScalar 0`)**:
+    `0.6440 / 1.589` (`R² = 0.359`; old fit inflated to `1.846 / 5.333` via `0.5 / 0.3`).
+  - **AUD_R8GT_11 satin silver (`2.5, 0.5 / 0.5, 4`, `PaintScale 0.87`)**:
+    `0.1612 / 0.773` (`R² = 0.794`; old fit compressed to `0.0398 / 1.083`).
+  - **KEN_T440_12 #4 (`20, 8 / 4, 4`, `PaintScale 1.1`)**: `1.3017 / 7.619` (`R² = 0.945`;
+    old fit compressed to `0.252 / 7.333` via `0.5 / 1.1`).
+  - **DOD_Dart_68 #1 (`1, 4 / 10, 120`)**: `0.0635 / 3.480` (`R² = 0.670`; old weighted power
+    gave `109.455` because `p3 = 120` dominated the average despite pointing straight up where
+    `0.768^120 ≈ 0` at `L_spec`). Because `p3 = 120` is very narrow, the `256 × 64` / 200-power
+    quadrature has more discretization error here than on common finishes (`s2p` shifts to
+    `~3.303` on a `2048 × 512` grid with 801 candidate powers).
+  - **Irreducible `B3` residual**: `B3` is centred on `+Y` (`39.8°` from ClearDay's `L_spec`)
+    and stays active in shadow, whereas DSF has only one sun-aligned lobe zeroed by PSSM.
+    On `Metallic.xml` finishes (`2,333 / 2,382 = 97.9%` of metallic finishes share the four
+    default lobe parameters; `2,310 / 2,382 = 97.0%` also keep `PaintScale = 0.5`), DSF's single
+    lobe captures `86.9%` of the combined target's linear variance (`R² = 0.869`); on
+    `B3`-dominated finishes (`370Z` silver `R² = 0.411`, `Focus RS500` `R² = 0.359`), `59–64%`
+    of the combined target's linear variance remains unexplained by DSF's single sun-aligned
+    lobe (reflecting the mismatched `B3` sky-axis lobe and ambient/directional weighting).
+
+### Broad-highlight roster check
+
+Across all 721 cars (4,196 picked finishes from merged FH1/FM4/DLC databases):
+
+- **1,799 zero-lobe finishes** (213 solid-only cars plus solid entries on mixed cars) are
+  unchanged (`s2i = 0.0`).
+- **2,397 nonzero-lobe finishes on 508 cars** (286 at palette index 0) update from the
+  fitted `LOBE_SHEEN` rule to `paint.broad_lobe`:
+  - `g_hSecondSpecularIntensity`: old `0.0115..1.8462` (median `0.3000`) -> new
+    `0.0353..1.3017` (median `0.4815`, inside vanilla metallic's `0.01..10.00` range, where
+    32 of 817 vanilla metallic entries sit below `0.10`).
+  - `g_hSecondSpecularPower`: old `1.083..109.455` (median `5.077`) -> new
+    `0.773..7.619` (median `4.614`, removing outliers like `DOD_Dart_68`'s `109.5`).
 
 ### Roster check
 
@@ -700,16 +803,16 @@ numeric, budget, tooling).
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `LOBE_SHEEN` | 0.3 | fitted | nonzero amounts only. Section 7 shows why the relative scale and PaintScale correction still need a projection onto DSF's sun | #528 |
-| The sheen's power, the lobes' powers weighted by their amounts | 5.1 for Metallic.xml | unknown | two lobes drawn as one; inferred | #528 |
-| `g_hCustomFresnelPower` | 1.0 | unknown | inferred (0.5 overshoots the middle, section 6) | #528 |
+| `g_hCustomFresnelPower` | 1.0 | choice | matches GPCH 14's hardcoded linear reflection term `max(0.025, 0.5 - N.E)` (890 of 946 vanilla entries); on GPCH 26 alone, area-weighted L2 against Forza's Schlick (`n = 1.55`) is `1.44` (RMSE `0.027` vs `0.059`) | none |
 | The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
 
 ### Derived or choice (kept)
 
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
-  first clipped bright-pass or grade signal in sunlight and zero broad highlight when
-  both Forza amounts are zero.
+  first clipped bright-pass or grade signal in sunlight, zero broad highlight when
+  both Forza amounts are zero, and `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
+  DSF ClearDay's single sun lobe using `FORZA_SUN_LUM = 0.60` from FM4's 24 outdoor tracks
+  and FH1 Colorado `TimeOfDayA.xml`, with `PaintScale` and vertex SH cancelling identically).
 
 - **DSF engine and runtime:** the SPSR layout and `g_vec4TintColour1_Alpha` (read by no
   shader); the fresnel mix (`apparent`, section 1); the post chain (`REC709`,
@@ -764,7 +867,8 @@ shader, which DSF Enhanced leaves alone.
   hemisphere ambient and the shadow map's edge.
 - Traffic paint (GPCH 14): the same paint maths, a static cube map and the city light map;
   not compared pixel by pixel.
-- Nonzero broad highlights (#528, section 7). The two lobes have different axes
-  and different light sources. A projection onto DSF's one lobe is still open.
+- Broad highlight `B3` sky-axis residual (section 7): DSF's `GLOBAL_Chassis` shader has
+  only one sun-aligned lobe zeroed by PSSM, so the component of Forza's upward `B3` lobe
+  orthogonal to `L_spec` (and active in shadow) has no DSF counterpart.
 - The upload transfer and reflection scaler are known. The path from database
   colour to the input of the upload is still only partly traced.
