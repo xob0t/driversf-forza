@@ -963,21 +963,142 @@ the wheel (nearest vertex: 14.5 cm from hinge on E-Type).
 | Skyline 2003 | 12.5×6.4 cm (0.8), 34°L / 15°D | 7.8×4.0 cm (0.5), 33°L / 12°D, outboard of left hand |
 | Panoz LMP | 8.8×4.3 cm (0.6), 28°R / 19°D | Unchanged (no smaller clear slot fits) |
 
-### The leftovers
+### Derived pod placement rules (#505, #287; confirmed-static; confirmed-runtime)
 
-Displays stuck `under_hud` (R15 TDI, GT-R 10/23, Skyline 2003, Panoz LMP):
+Static RE of `Driver.exe` 1.04, `media/GUI_SinglePlayer.fchunk` (`SDFF[1]` `SDF4`),
+and `Install/character_global.fchunk` (`UPCB+0x7e10` `skel_ica`,
+`tanner_in_car_arms.matxml` / `_ica_new_flesh2.matxml`) plus runtime arm poses
+(`dsfcars.asi [hands] debug=1`, `vm2-20261216-051712`) replaced the fitted pod rules
+in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
 
-- `wheel_display_pod` falls back to `WHEEL_DISPLAY_SMALL_SCALES` (0.5, 0.4) in
-  `POD_HUD_PASSES` with `POD_HAND_CLEAR` (13 cm in wheel plane from both
-  `rim_grips`) so smaller displays stay clear of the left hand/wrist. Frees R15
-  TDI (0.5 on cowl, 25°L/7°D), GT-R 10/23 (0.4, 34°L/10°D) and Skyline 2003
-  (0.5, 33°L/12°D); Panoz LMP still has no clear slot.
-- **Aspect ratios (confirmed-runtime via `TargetAspect`):** Under DSF Enhanced
-  `[Ultrawide]`, HUD keeps screen fractions while 3D hFOV widens (1.344× at
-  21:9 `TargetAspect=2.389`, moving HUD corners outward to ~11°L / 35°R / 16°D),
-  so 16:9-clear pods stay clear at 21:9. At 4:3 (`TargetAspect=1.3333`, ~60°
-  hFOV), screen edges clip far-left moved displays (GT-R 34°L, Skyline 33°L,
-  FLM09 30°L). Open: #287, Panoz LMP, hand keep-out on regular-size pods.
+1. **Camera eye (`place_pod`):** Already resolved by #503 (`camera_eye` and
+   `GaugeSight` removed); `fit.py` passes the exact Forza eye (`cf.eye =
+   eye_point(anchor, ov.eye_offset)`) to `digital_displays` -> `wheel_display_pod`,
+   matching VO3D `p430..p435`. Dead `POD_SIZES` (left over from removed virtual
+   dials, #633) is removed.
+2. **Camera projection, frustum, and near clip (`DSF_HFOV_DEG`, `DSF_ASPECT`,
+   `DSF_NEAR_CLIP`, `project_uv`):** `Driver.exe` `0x005b7a57..0x005b89eb`
+   interpolates cockpit hFOV from VO3D `p436` (`70.0°` on 150/150 vanilla cars) to
+   `p540` (`100.0°` on 149/150) with speed; widening pulls dash pods inward/upward
+   away from screen edges and bottom-corner HUD, so `70.0°` at rest is strictly
+   worst-case. `0x005aba3e..0x005abab3` sets `P[0][0] = 1 / tan(hFOV / 2)` and
+   `P[1][1] = aspect / tan(hFOV / 2)` with 16:9 `0x00de50b0 = 16/9` (`0x005ac2a0`;
+   vanilla 4:3 `0x00de408c = 4/3` keeps the same `70.0°` hFOV and widens vFOV from
+   `42.99°` to `55.44°`, so every 16:9 pod fits with vertical margin; only DSF
+   Enhanced `[Ultrawide] FOVScaling=1` at 4:3 narrows hFOV to `52.5°`). Near clip
+   (`0x005abec2` / `0x0076e855`) is `0x00de2584 = 0.33 m` along camera `-z`.
+   Checking all 4 bezel corners in `[0, 1] × [0, 1]` and `-z >= 0.33 m` replaces
+   `POD_SIDE_DEG` (`35°`), `POD_MAX_DEG` (`40°`), `POD_RANGE[0]` (`0.3 m`), and
+   `pz <= 0.05` (fixing off-screen `PAN_11_LMP_03` at `39.2°` down and right-edge /
+   near-plane clipping on `MAZ_16_B09_09`).
+3. **Exact driving HUD keep-out (`HUD_RECTS`, `in_hud`):** Decoded from
+   `media/GUI_SinglePlayer.fchunk` `SDFF[1]` `SDF4` (`1280×720` Omegame Menus
+   Master canvas, verified to 1 px against `research/img/r8-m5-hud-badge.png`):
+   - Bottom-left tier-4 resource bar (`SP_resource_bar_front_4` `@0x3e9944`,
+     `410×26` at `(331, 642)`): `u ∈ [0, 536/1280], v ∈ [629/720, 1]`.
+   - Bottom-right brand badge (`vehicle_brand_driving` `@0x37f118`, `0.9×0.9` on
+     `98×56` at `(1020, 558)`): `u ∈ [975.9/1280, 1064.1/1280], v ∈ [532.8/720, 583.2/720]`.
+   - Bottom-right speedometer + MPH + damage bar + nameplate (`speedometer_number`
+     `@0x37f88c` top `y = 576`, `2d_car_mph` `@0x3d22ec`, `2d_cardamage_front`
+     `@0x37f2c0` left `x = 977.5`, `vehicle_model_driving`):
+     `u ∈ [977.5/1280, 1], v ∈ [576/720, 1]`.
+   - Top-centre minimap (`2d_MiniMap_front` `@0x3809f0`, `v < 0.27`) never
+     intersects the lower dashboard (`v > 0.5`).
+   Replaces `HUD_DOWN_DEG` (`13.5°`, which missed the brand badge on `ACU_66_ARX02a_09`,
+   `ACU_66_JHARX02a_09`, `AST_009_AMROne_11`, `NIS_12_Skyline_03`), `HUD_LEFT_DEG`,
+   and `HUD_RIGHT_DEG`.
+4. **3D posed cockpit-arms keep-out & fist overhang (`cockpit/arms.py`,
+   `POD_WHEEL_CLEAR = 0.0506 m`):** Measured from `skel_ica` (`UPCB+0x7e10`, 46
+   joints) + `tanner_in_car_arms.matxml` (`SBMC 70134165f8d95a2d`, `VB 40f238b981e4da2d`,
+   2,343 verts, 3,598 tris) skinned with the steady-state runtime rest pose from
+   `vm2-20261216-051712` (identical across spools 1, 2, 3, 6). Clenched-fist radial
+   overhang outside the `0.177 m` vanilla rim is `0.0506 m` (`0.2276 m` R,
+   `0.2248 m` L; `_ica_new_flesh2`: `0.0503 m` R, `0.0475 m` L), replacing fitted
+   `POD_WHEEL_CLEAR = 0.04 m`. Each arm's 3 IK segments (hand, forearm, upper arm)
+   are stored as seam-inclusive 3D convex hulls (446 verts, 868 tris total; `0`
+   missed pixels across all 31 wheel-display cars vs the full 3,598-tri mesh), posed
+   onto each car's Forza rim with `mod_hands.cpp::fix_arm`'s exact 2-bone IK
+   (`posed_arm_triangles`), and rasterised directly into `pod_display`'s 256×256
+   depth buffer in **all** passes (`hands=True` by default), replacing fitted
+   `POD_HAND_CLEAR = 0.13 m` and resolving #287's hand-occlusion issue.
+5. **Visual-angle sizing (`angular_size=(w0, h0, d0)`):** Replaces both hand-picked
+   `WHEEL_DISPLAY_SCALES` (`1.5..0.6`) and `WHEEL_DISPLAY_SMALL_SCALES` (`0.5, 0.4`)
+   with exact eye-distance scaling `k(s) = alpha * (s / d0)`, where `d0 = dist(eye,
+   wheel_display_centre)` preserves Forza's visual angle at `alpha = 1.0`. When
+   `alpha = 1.0` does not fit any free dash/cowl pocket, binary search (`7` steps,
+   `0.8%` precision) finds the exact largest `alpha <= 1.0` that fits clear of
+   wheel, arms, HUD, and frustum.
+6. **Open-cockpit detection (`_is_open_cockpit`) & `far` bound:** Casting `+y` from
+   `eye` against opaque LOD-0 cockpit triangles partitions all 31 wheel-display cars
+   exact 31/31 (12 open-cockpit LMP/FLM/Furai -> `POD_OPEN_PASSES`, 19 closed coupes
+   -> `POD_CLOSED_PASSES`), preventing closed cars from perching halfway over the
+   windscreen on exterior `a_pillar`/`hood`. `far` replaces `POD_RANGE[1] / 0.8`
+   (`1.375 m`) with the exact surface-depth bound `POD_MAX_RANGE + POD_DEPTH`
+   (`1.25 m`).
+7. **Quantisation/raster guards & remaining design choices (`TODO(fit, #505)`):**
+   `WHEEL_DISPLAY_LIFT = 0.001 m` and bezel inset `-0.0008 m` sit 3–4 steps above
+   DSF's 16-bit vertex lattice (`1/4096 m = 0.244 mm`, worst-case plane step
+   `sqrt(3)/4096 = 0.423 mm`; 24-bit Z-buffer ULP at `1.1 m` with `n = 0.33 m` is
+   `0.00022 mm`); `POD_LIFT = 0.004 m` guards half a 256² pixel span (`8.6 mm` at
+   `1.1 m`). Genuine design choices not determined by DSF/Forza data stay unchanged
+   and explicitly marked `TODO(fit, #505)`: `POD_BEZEL` (`0.006`), `POD_DEPTH`
+   (`0.15`), `POD_MAX_RANGE` (`1.1`), `POD_BELOW_EYE` (`-0.05`), and
+   `POD_COWL_SUPPORT` (`0.5`).
+
+**703-car non-stub cockpit roster survey (44 with `digital_gauge` on `steering_wheel`,
+30 wheel-only requiring pods; `AUD_2_R15_11` still skips on missing redline/`TACH_MAX`):**
+
+| Metric | Before (`master`) | After (#505) |
+| --- | ---: | ---: |
+| Wheel-only pods placed | 28 / 30 (`AUD_14_R10_10`, `AUD_2_R10_08` failed) | **30 / 30** (all placed) |
+| Placed `under_hud` | 6 (`AST_007/6_AMRLola`, `NIS_12/23/24/3_GTR`) + 4 badge overlaps | **0 / 30** |
+| Off 16:9 screen / near-clipped | 1 (`PAN_11_LMP_03` at `39.2°` down) + `MAZ_16_B09_09` right/near clip | **0 / 30** |
+| Clear of 3D posed arms in all passes | fallback only (`POD_HAND_CLEAR` 13 cm disc) | **30 / 30** |
+| Non-wheel-display cars changed | — | **0** |
+
+Selected before/after placements (720p rendered display height in parentheses):
+
+| Car | Before (`master`) | After (#505) |
+| --- | --- | --- |
+| `fm4/AUD_14_R10_10` | `NONE` (no live gauges) | `a=0.34`, `6.4×8.8 cm` (`81 px`), cowl, `uv=(0.23, 0.79)` |
+| `fm4/AUD_2_R10_08` | `NONE` (no live gauges) | `a=0.18`, `4.1×5.6 cm` (`64 px`), cowl, `uv=(0.11, 0.79)` |
+| `fm4/PAN_11_LMP_03` | `0.40`, `5.9×2.9 cm`, `39.2°` down (off-screen) | `a=0.19`, `5.8×2.8 cm` (`23 px`), cowl, `uv=(0.95, 0.73)` |
+| `fm4/NIS_12_GTR_10` / `23` / `24` / `3` | `1.00`, `UNDER_HUD` behind left arm | `a=0.23..0.28` (`34..43 px`), right dash above badge, clear of arms & HUD |
+| `fm4/AST_007_AMRLola_09` / `6` | `0.80`, `UNDER_HUD` behind left arm | `a=0.23..0.27` (`49 px`), right dash above badge, clear of arms & HUD |
+| `fm4/ACU_66_ARX02a_09` | `1.50`, cowl overlapping right brand badge | `a=0.76` (`75 px`), cowl above brand badge (`uv=(0.78, 0.64)`) |
+| `fm4/CHE_55/89/99_FLM09_10` | `0.80`, `5.3×4.9 cm`, dash | `a=1.00` (exact Forza angle, `106 px`), cowl, `uv=(0.08, 0.73)` |
+| `fm4/HON_33_Lola_11` | `0.80`, `5.0×4.9 cm`, dash | `a=1.00` (exact Forza angle, `106 px`), dash, `uv=(0.83, 0.61)` |
+| `fm4/MAZ_16_B09_09` | `1.00`, clipped right edge & `0.33 m` near plane | `a=0.74` (`88 px`), dash, `uv=(0.83, 0.64)`, `z >= 0.33 m` |
+
+**Confirmed-runtime (VM 2 with `-Ui` live HUD: `vm2-20261216-105057` before vs
+`vm2-20261216-105553` and `vm2-20261216-110344` [with `dsfcars.asi` `[hands]` +
+`[dash]`] after; `NIS_12_GTR_10`, `AUD_14_R10_10`, `ACU_66_ARX02a_09`,
+`PAN_11_LMP_03`, `CHE_55_FLM09_10`):**
+- `NIS_12_GTR_10`: moved from invisible behind the left arm & boost bar onto the
+  right dash above the Nissan badge and `MPH` readout, completely clear of both
+  hands and the HUD.
+- `AUD_14_R10_10`: recovered from `NONE` onto the left cowl (`81 px`), clear of
+  `~ HINT`, boost bar, and IK-posed left hand (`dsfcars.asi [hands]`).
+- `ACU_66_ARX02a_09`: lifted onto the right cowl top (`75 px`), clear of the
+  right hand and bottom-right HUD.
+- `PAN_11_LMP_03`: recovered from off-screen (`39.2°` down) onto the right cowl
+  inside the 16:9 viewport, clear of the right hand and `MPH` HUD.
+- `CHE_55_FLM09_10`: exact `1.00×` Forza visual angle (`106 px`) on the left
+  cowl, above `~ HINT` and clear of the left hand and boost bar.
+- Offline `render_compare diff` (`out/rc/wheel-pod-505`): 5/5 wheel-display cars
+  changed strictly in pod/cockpit regions; analog control `FOR_MustangBOSS429_70`
+  is byte-identical (`0` changes).
+
+### The leftovers (historical note)
+
+Prior to #505, `wheel_display_pod` fell back to `WHEEL_DISPLAY_SMALL_SCALES`
+(0.5, 0.4) with `POD_HAND_CLEAR` (13 cm disc) only after `POD_PASSES` landed
+`under_hud`, leaving `NIS_*_GTR`, `AST_*_AMRLola` under the HUD, `AUD_*_R10`
+unplaced, and `PAN_11_LMP_03` off the bottom of the 16:9 screen. Under DSF
+Enhanced `[Ultrawide] FOVScaling=1`, 21:9 widens hFOV (`1.344×`) so 16:9-clear
+pods move inward/upward away from HUD corners; at 4:3 with `FOVScaling=1`
+(`52.5°` hFOV), edge pods can still clip because the wheel and arms span most of
+the narrowed width (vanilla 4:3 keeps `70.0°` hFOV unchanged).
 
 ## Cameras
 
@@ -1425,8 +1546,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | fitted (TODO) | fuel tick units (0..20 vs 0..300) and vacuum+boost 0 psi rest pose undecoded across ticked cars; remaining #504 items derived | #504 |
-| `HUD_DOWN_DEG` 13.5, `HUD_LEFT_DEG` 7, `HUD_RIGHT_DEG` 23 | | runtime, approximate | read off 1280×720 shots with unlogged FOV | #505, #287 |
-| `POD_SIZES`, `WHEEL_DISPLAY_SCALES`, `WHEEL_DISPLAY_SMALL_SCALES`, `POD_BEZEL`, `POD_DEPTH`, `POD_RANGE`, `/ 0.8` in `far`, `POD_SIDE_DEG`, `POD_MAX_DEG`, `POD_BELOW_EYE`, `POD_COWL_SUPPORT`, `POD_WHEEL_CLEAR`, `POD_HAND_CLEAR` | | fitted / design | stand-in bounds; hand keep-out needs DSF arms mesh | #505, #287 |
+| `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_MAX_RANGE` (1.1 m), `POD_BELOW_EYE` (-0.05), `POD_COWL_SUPPORT` (0.5) | | design (TODO) | pure design parameters not determined by DSF/Forza data; projection (`DSF_HFOV_DEG` 70°, `DSF_ASPECT` 16:9, `DSF_NEAR_CLIP` 0.33 m), `HUD_RECTS` (`SDF4`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), visual-angle scaling, open-cockpit detection, and `far` bound derived (#505, #287) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `_shown_box` `0.9`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii, static `FLASH` snapshot (`t=150 ms`) & `PROGRESS` clamping (`LOT_EvoraType124_10`) | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
@@ -1449,7 +1569,14 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `0.5 - 0.5 / 512` (half-texel wrap/f16 guard), `DDS_CAPS_SRGB` `0x8000`
   (`Driver.exe` `0xbc017e` -> `0xbc3b3c`, 14/14 vanilla `*_Digital_Dials`),
   `SPEED_SLOTS` 3, `GEAR_CHARS`, why wheel displays move (no
-  skin input on digital program).
+  skin input on digital program), cockpit camera projection (`DSF_HFOV_DEG` 70°
+  `0x005b7a57`, `DSF_ASPECT` 16/9 `0x00de50b0`, `DSF_NEAR_CLIP` 0.33 m
+  `0x00de2584`), `HUD_RECTS` (`GUI_SinglePlayer.fchunk` `SDFF[1]` `SDF4`),
+  cockpit arms 6-segment 3D hulls & `POD_WHEEL_CLEAR` 0.0506 m
+  (`character_global.fchunk` `UPCB+0x7e10` `skel_ica` + `tanner_in_car_arms` +
+  `vm2-20261216-051712` + `mod_hands.cpp::fix_arm`, #505/#287), visual-angle
+  scaling `k = alpha * s / d0`, open-cockpit roof ray `_is_open_cockpit`, and
+  `far` bound `POD_MAX_RANGE + POD_DEPTH`.
 - **Vanilla parts:** `INTERIOR_MASK` 64, `INTERIOR_MDXN_LIMIT` (`0x12D000`),
   `INTERIOR_PAINT` (`10122b9653b14e2a`; #507), glass/trim/chrome materials,
   needle strides 20/16, `DASHBOARD_INSTRUMENT` (`0x75FAD367`), Volt digital
