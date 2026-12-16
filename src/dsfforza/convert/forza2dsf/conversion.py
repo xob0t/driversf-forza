@@ -981,10 +981,12 @@ def convert(
     if cf is not None:
         from dsfforza.convert import cockpit
 
+        vo3d_data = payload(stream, child(child(full, "NONR"), "VO3D"))
         if not exterior_first:
-            from dsfforza.convert.cockpit.chase import ChaseCabin
+            from dsfforza.convert.cockpit.chase import ChaseCabin, chase_camera
 
-            chase = ChaseCabin(place, car.body, opts.exterior_lod)
+            chase_dist, chase_h = chase_camera(vo3d_data)
+            chase = ChaseCabin(place, car.body, opts.exterior_lod, chase_distance=chase_dist, chase_height=chase_h)
         if opts.full_only:  # the interior entry stays the host's (a size check of the full entry)
             interior_report = {"skipped": "full_only"}
         else:
@@ -1024,6 +1026,7 @@ def convert(
                     layout=layout,
                     lights_template=lights_template(stream, full) if opts.textures else None,
                     chase=chase,
+                    vo3d_data=vo3d_data,
                 )
                 if dmg is not None:  # the shell's paint samples the decal atlas at UV1 too
                     dmg.interior_uv1(stream, interior)
