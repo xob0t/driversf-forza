@@ -1510,9 +1510,19 @@ def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v
     # Confirmed-static from FM4 VFont vtable 0x820058dc and Font::MeasureChar 0x823555bc..0x82355820:
     # header[0] = space advance / em (vt[+0x20]), header[1] = nominal em height (14.0, vt[+0x1c/+0x4c]),
     # missing-glyph fallback advance = 10.0 / header[1] (10.0 at 0x82000e9c).
-    hdr = font.header
-    space_adv = float(hdr[0])
-    missing_adv = 10.0 / float(hdr[1]) if hdr[1] > 0 else space_adv
+    hdr = getattr(font, "header", None)
+    if hdr is not None and len(hdr) >= 13:
+        space_adv = float(hdr[0])
+        missing_adv = 10.0 / float(hdr[1]) if hdr[1] > 0 else space_adv
+        # Confirmed-static from FM4 ComputeAlignOffset (0x8234c890..0x8234c980) + VFont::DrawGlyph (0x82339e90):
+        # vt[+0x3c] = header[9] (hhea_ascender), vt[+0x40] = header[10] (hhea_descender),
+        # vt[+0x48] = header[12] (units_per_em). Baseline offset in Y-up Anark coordinates:
+        # valign 0 (top) = -asc, 1 (middle) = -0.5 * (asc + desc), 2 (bottom) = -desc.
+        em = float(hdr[12]) if hdr[12] > 0 else float(getattr(font, "em", 1.0))
+        asc = float(hdr[9]) / em
+        desc = float(hdr[10]) / em
+    else:
+        space_adv = missing_adv = asc = desc = 0.0
     glyphs = [font.glyphs.get(ord(c)) for c in text]
     adv = [
         space_adv * size if c in (" ", "\xa0") else (g.advance * size if g is not None else missing_adv * size)
@@ -1520,13 +1530,6 @@ def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v
     ]
     width = sum(adv) + tracking * max(0, len(text) - 1)
     x = {0: 0.0, 1: -width / 2, 2: -width}.get(halign, 0.0)
-    # Confirmed-static from FM4 ComputeAlignOffset (0x8234c890..0x8234c980) + VFont::DrawGlyph (0x82339e90):
-    # vt[+0x3c] = header[9] (hhea_ascender), vt[+0x40] = header[10] (hhea_descender),
-    # vt[+0x48] = header[12] (units_per_em). Baseline offset in Y-up Anark coordinates:
-    # valign 0 (top) = -asc, 1 (middle) = -0.5 * (asc + desc), 2 (bottom) = -desc.
-    em = float(hdr[12]) if len(hdr) > 12 and hdr[12] > 0 else float(font.em)
-    asc = float(hdr[9]) / em
-    desc = float(hdr[10]) / em
     y = {0: -asc * size, 1: -0.5 * (asc + desc) * size, 2: -desc * size}.get(valign, -0.5 * (asc + desc) * size)
     xy_parts, uv_parts, cv_parts = [], [], []
     for n, (ch, g, a) in enumerate(zip(text, glyphs, adv, strict=True)):
