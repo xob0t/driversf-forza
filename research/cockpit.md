@@ -1429,7 +1429,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `POD_SIZES`, `WHEEL_DISPLAY_SCALES`, `WHEEL_DISPLAY_SMALL_SCALES`, `POD_BEZEL`, `POD_DEPTH`, `POD_RANGE`, `/ 0.8` in `far`, `POD_SIDE_DEG`, `POD_MAX_DEG`, `POD_BELOW_EYE`, `POD_COWL_SUPPORT`, `POD_WHEEL_CLEAR`, `POD_HAND_CLEAR` | | fitted / design | stand-in bounds; hand keep-out needs DSF arms mesh | #505, #287 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
-| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS`, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived | #506 |
+| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `_shown_box` `0.9`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii, static `FLASH` snapshot (`t=150 ms`) & `PROGRESS` clamping (`LOT_EvoraType124_10`) | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
 | `FLAT_COCKPIT` mirror/wood/chrome colours, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted | Forza's own texels or shared chrome | #507 |
 | `visibility.CULL_OFFSETS`, `near_keep` 0.25 m, `tiny_slack` 3%, chase cull 0.5%, `CHASE_DISTANCE`/`CHASE_HEIGHT` | | fitted | DSF head motion unmeasured; chase camera is per car (`p300..302`) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, headlights omitted | | budget / unknown | no engine limit cited | #507 |
@@ -1462,10 +1462,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, dash scene (`RT_W`,
   UIContract hashes, pose pivots), `speed_units` from labels,
-  `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `FLASH` (`FM4 0x82369a38`/`0x826373c8`,
-  `FH1 0x826ae994`/`0x827d82b0`), `Dash.number()` BGF key type nibble
-  `(top >> 3) & 0xF` (`FM4 0x82d3aa80`), Xenos `vfont` `abs(x)` + `sign(x)`
-  curves (`FM4 0x82216220`/`0x82215f00`), `VFont` header metrics
+  `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger (`FM4 0x82369a38`/`0x826373c8`,
+  `FH1 0x826ae994`/`0x827d82b0`), `Dash.number()` 3-bit BGF key type tag
+  `(top >> 3) & 7` (`FM4 0x82aa6df4..0x82aa6e1c`, `FH1 0x82f2683c..0x82f26864`), Xenos `vfont` `abs(x)` + `sign(x)`
+  curves (`FM4 0x82216220`/`0x82215f00`/`0x822166c8`), `VFont` header metrics
   `header[0]/[1]/[9]/[10]/[12]` (`FM4 0x820058dc`/`0x8234c890`/`0x823555bc`),
   needle swatch
   `(252, 45, 8)`, unscaled Forza wheel size, `DEFAULT_EYE_OFFSET`
