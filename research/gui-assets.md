@@ -82,14 +82,18 @@ pitch 13°, distance 1.3 car lengths.
   highlight); SSIC shared textures read channel-packed (`tex.r * lerp(1, paint, tex.b)`,
   `lights.md`), local textures as colour; paint uses palette entry 0 ("Paint colour").
 - **Light & framing:** studio environment + upper-left key + normal-height ambient with
-  un-baked AO (`vertex sky / (0.25 + 0.55*(1+n_y)/2)`) + floor shadow; rendered at 1000x1000.
+  un-baked AO (`vertex sky / ((1+n_y)/2)` for a nonzero hemisphere, #694) + floor
+  shadow, rendered at 1000x1000.
   The projected aspect predicts height and right/bottom alignment, subject to glyph clearance
   (see "Framing" below).
 
 #### Tone
 
-Calibrated against 10 saturated vanilla cars (`uv run dsff gui_assets tone`, coordinate search
-on HSV value/saturation percentiles and white highlight share, cutting score 1.37 -> 0.27):
+The coordinate search in `b6d76e82` used ten saturated vanilla cars, each
+rendered with a palette entry matching the picture's hue. The original list
+survives in this note before #659 (159 Ti, 8C, Giulia TZ2, Spider Duetto, Q7,
+TT RS, XLR-V, C10, Camaro SS and Corvette). Its score on value and saturation
+percentiles and white share fell from 1.37 to 0.27 on those same cars.
 
 - **Paint Fresnel:** `car_render.Paint` mixes colour 2 -> colour 3 by view angle as the
   shader does (`lights.md`), avoiding the washed-out pink of `paint.apparent` (colour 3);
@@ -98,6 +102,68 @@ on HSV value/saturation percentiles and white highlight share, cutting score 1.3
   0.3x, other reflections 0.3, sky ambient 0.62 (was 0.45), key light 0.96 (was 0.8). Red
   ported pairs improved from median saturation 0.18–0.42 (3–7% white) to 0.67–0.84 (0.2–0.3%
   white; vanilla 0.81–0.90, 0.1% white).
+
+#### Tone validation (#550)
+
+After `game_data prepare`, run `uv run python -m tools.re.garage_tone_heldout`.
+The survey writes one set of three projected images per picture, `errors.csv`
+and `shadow.csv` under `out/tone`. It uses the original archives and
+the renderer after #694. It does no tone search.
+
+Use the same lowest spool IDs, five prefix folds and training-only DXT5
+anchors as "Framing". Refit the three framing lines in each training set.
+Hold the camera, palette entry zero and geometry fixed. Never choose a paint
+or camera using a test picture. Fit the studio image to the predicted box
+with glyph clearance, then use the same crop, scale and placement for all
+three images. The alternatives are `physical=True` with `DAY_LIT` (including
+running lights, palette parameters, tone map and grade) and the opaque
+garage base colour converted directly to sRGB with unit exposure. The latter
+has no lighting, shadow or window layer. The physical path still shares
+parts of the studio light, including the environment, key and occlusion.
+
+Only scoring uses the recovered v3 backdrop. Intersect `vanilla_car_mask`
+with alpha at least 250 in **all** three projections. Compute mean absolute
+sRGB channel error on this overlap and the absolute differences in
+`picture_tone`'s four V percentiles, three S percentiles and white fraction.
+Tone error averages the eight differences with equal weight. Both scores
+use 0 to 1 units and weight every picture equally. The figures include wrong
+paint choices, framing and mesh mismatches. They measure the complete look,
+so they cannot identify a material parameter or the effect of one light.
+
+The ten original targets cannot be held out from that frozen studio.
+Report all 142 for coverage, 132 outside the search, and separately the
+prefixes the search never saw. Only the latter exclude related models too.
+
+#### Material and depth checks (#550)
+
+**Confirmed-static.** Read the SSIC MACO first passes with
+`dsf_materials.material_info` and `tools/re/gpch.py materials`, then the
+corresponding pixel programs with `tools/re/gpch.py dis <index>`.
+
+- Trim (GPCH 33/41) and chrome (20/66) bind diffuse map `00122b73d1fa1227`,
+  tyres (96/104) bind `00122b7bf7fa1227`. The shaders sample s0, using red
+  for diffuse and green for specular (see "Gloss" in `forza-materials.md`).
+  Local chassis materials sample RGB. None supplies a textureless class
+  colour. `dsf_materials.FLAT` holds preview swatches. The studio explicitly
+  discards chrome's texture, while the physical path restores it. The paint
+  MACOs (14/26) have default linear Tint2 (0.8, 0, 0) and Tint3 (0, 0, 0).
+  This pair doesn't establish a flat sRGB (150, 20, 20) for an absent palette.
+- GPCH 26, `PixelShader.hlsl` lines 337 and 340, takes the power directly
+  from c44 (`pow_pp`), multiplies by c43 and adds c42 (`mad_pp`), then mixes
+  c16 and c17. The maximum with `c48.y = 0.0001` protects the base of the
+  power. There is no power floor of 2 or bias cap of 0.05. See
+  `paint._fresnel` and "Fresnel" in `paint-re.md` for runtime confirmation
+  at powers 1.0 and 1.7. This rules out a shader origin for the override.
+- Shared paint and trim pass zero have SortMode 0. Glass (46/54) has
+  SortMode 1 and `rs_zwriteenable = 0`. These material states say nothing
+  about submitting the two opaque shells together. The cockpit-only draw in
+  `cockpit.md` doesn't establish the chase-view draw order either. On
+  LOT_Carlton_89, #320 restored the owner of 272/278 plate pixels, with the
+  biased interior still 1.01322 to 1.01361 times the plate's inverse depth
+  ("Interior depth and triangle ownership" in `render-compare.md`). Check
+  which entries DSF submits in an exterior view and their depth and cull
+  states before changing any bias. The lamp lens case belongs to the Forza
+  comparison scene.
 
 ### Paint colour
 
