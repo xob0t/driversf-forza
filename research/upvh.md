@@ -466,16 +466,20 @@ use the 46 fallback bodies (`more.log`, `post.log`).
   candidates would lose one of the 911 Turbo's two rear pipes.
 * Trim tubes need both dimensions across the flow (10.27–35.49 mm
   gap for the smaller one, use the same 30 mm). The larger dimension
-  brackets 250 mm at 202.52–316.53 mm. Wall triangles must account for
-  more area than the rest of the piece combined. Four otherwise passing
-  side pieces have at most 19.73% wall, the 69 accepted pieces at least
-  56.77%. With these tests the short rings end at 5.43 mm and tubes
-  start at 15.22 mm, so the 10 mm thickness check also suffices along
-  the axis. With the old tests that interval was only 14.38–15.22 mm.
+  brackets 250 mm at 202.52–316.53 mm (baseline leave-one-out). Wall
+  triangles must account for more area than the rest of the piece
+  combined. Under the shipped 10 mm axial minimum, two 14.378 mm
+  `PEU_10_908_11` trunk pieces pass every other test and reach 40.75%
+  wall area (19.73% under the old 15 mm minimum), while the 69 accepted
+  pieces start at 56.77%, leaving a 40.75–56.77% gap around the 50%
+  majority rule. With these tests the short rings end at 5.43 mm and
+  tubes start at 15.22 mm, so the 10 mm thickness check also suffices
+  along the axis. With the old tests that interval was only
+  14.38–15.22 mm.
 * Rear pieces lie in the lower half (baseline 35.78–51.53% gap), side
   pieces in the lower quarter (20.88–26.72%). A rear end within 300 mm
-  separates 253.28 from 3,079.95 mm, also 278.43 from 355.86 mm on
-  the other bodies. All 19 lamp rejections have a lamp or glass triangle
+  separates 253.28 from 3,079.95 mm on the 46 fallback bodies (baseline
+  leave-one-out; 278.43 from 355.86 mm across the other bodies). All 19 lamp rejections have a lamp or glass triangle
   centre inside the actual three-dimensional box. The greatest axial
   distance is 55.27 mm, the greatest fraction of half-length 0.998.
   None of the 69 accepted pieces contains one. Drop the 150 mm search.

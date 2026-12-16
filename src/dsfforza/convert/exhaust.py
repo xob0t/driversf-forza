@@ -271,6 +271,8 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
     """Whether a connected piece is a tailpipe (find_pipes): a tube round the
     flow, back or out of the side it is on."""
     lo, hi = tris.reshape(-1, 3).min(axis=0), tris.reshape(-1, 3).max(axis=0)
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        return False
     centre = (lo + hi) / 2
     # Rear pipes in the lower half (0.358 to 0.515), side exits lower still.
     if centre[1] > (floor + top) / 2:
@@ -293,7 +295,7 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
         if (hi - lo)[axis] < MIN_THICK:
             continue
         wall = np.abs(n[:, axis]) < PIPE_WALL
-        # More wall than end face (wall shares 0.197 to 0.568).
+        # More wall than end face (wall shares 0.408 to 0.568 under 10 mm MIN_THICK).
         if area[wall].sum() <= area.sum() / 2:
             continue
         # The walls face every way round the axis: a tube, not a half-pipe, a

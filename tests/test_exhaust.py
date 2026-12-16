@@ -278,6 +278,13 @@ def test_pipe_must_have_depth_and_two_cross_section_dimensions():
     assert len(tips(_tube((0.0, 0.2), 0.03, 2.088, 2.1))) == 1
     narrow = _tube((0.0, 0.2), 0.012, 2.04, 2.1)
     assert tips([tuple((x * 1.5, y, z) for x, y, z in tri) for tri in narrow]) == []
+    # A piece with a non-finite vertex coordinate must be rejected without hiding a valid pipe.
+    valid = _tube((-0.3, 0.2), 0.03, 2.04, 2.1)
+    bad = _tube((0.3, 0.2), 0.03, 2.04, 2.1)
+    a, b, c = bad[0]
+    bad[0] = ((float("nan"), a[1], a[2]), b, c)
+    found = tips(valid + bad)
+    assert len(found) == 1 and abs(found[0].centre[0] - 0.3) < 1e-3
 
 
 def test_copied_markers_pop_the_hinge_once():
