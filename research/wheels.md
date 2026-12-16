@@ -251,13 +251,13 @@ Confirmed-static and confirmed-runtime (#212).
 
 - **Forza data (573 cars):** 567 cars ship `<car>_rotor{LF,RF,LR,RR}_LOD0.carbin` and `_caliper*`
   (missing on PT Cruiser, Explorer, F-350, Focus ZX4, Prius, Beetle 04), LOD 0 only, TypeId 1,
-  hub frame (`RF`/`RR` mirror `LF`/`LR`), sampling shared `rotor0..4.xds`. Median 540 front / 638
+  hub frame (`RF`/`RR` mirror `LF`/`LR`). For texture binding see #524 below. Median 540 front / 638
   rear triangles (p90 2,144 / 2,472; max 9,410 / 4,038). Calipers sit off-axis (median 1,138 /
   1,016 tris) and cannot spin with the wheel.
 - **Converter (`extract_brakes`, `forza2dsf.brake_rotor_section`; `--no-brake-rotors`):** Adds
   `rotorLF_LOD0` (and `rotorLR_LOD0` on split hosts) to each entry's finest LOD (ext LOD 1, full
   mask 4 / LOD 3) at Forza's unscaled size around `tyre_centre`, shaded by `wheel_skies`. Drawn
-  on `GLOBAL_Tyre` swatches: friction ring (`r > 0.6 R`) mid-grey `(0.07, 0.57)` (R 106, G 58),
+  on `GLOBAL_Tyre` swatches: disc mid-grey `(0.07, 0.57)` (R 106, G 58),
   hat/hub inner-rim dark (R 65, G 5). Rotors > `BRAKE_ROTOR_MAX_TRIANGLES (2000)` (145 of 1,146)
   become `plain_rotor` (32 segments, <= 352 tris). Dropped first if over entry limits.
 - **Cost & verification:** +23 KiB median (+75 p90, +112 max). Confirmed in game at rest, 8 mph,
@@ -266,6 +266,92 @@ Confirmed-static and confirmed-runtime (#212).
   under 188, hinge x limit `0.5655`, full MODL part, no exterior LOD link); rear wheels hang
   directly under rear suspension (190). Carrying calipers in the exterior entry requires new LOD
   links and rear hub records.
+
+### The hub and disc boundary (#524)
+
+Confirmed-static on both left axles of 721 cars including DLC. Of 1,442 slots, 12 lack a
+file and nine more have no drawn triangles after excluding shadows and blur. Of 1,421
+drawable rotors, 567 have exactly `hub` and `rotor`, 304 exactly `hub` and `brake`. The
+names alone can mislead. On the FM4 Elise 111S front the hub reaches the outer edge of
+the disc. On the Veyron SS the `brake` mesh extends to the axis on the back.
+
+Use the carbin's triangle assignments when the geometry confirms the two parts meet.
+Intersect their sets of exact decoded positions, ignoring vertex splits for normals or
+UVs. The shared points must surround the spin axis (no empty half-turn). The remaining
+hub points lie inside the joint and the hat projects outboard (-x) of the disc. The
+disc extends beyond the joint. Disc-only points at or inside its radius must be behind
+the whole hub, as on a rear cap. This identifies the modelled parts, not the precise
+contact area of the brake pads.
+
+459 axles on 266 cars pass. As an independent check, intersect the undirected triangle
+edges by endpoint positions. On all 459, every shared point has exactly two shared
+edges, as predicted for a closed boundary. Forza's own disc triangles now stay on the
+disc swatch, including the rear cap. For example, on the 370Z front the 32-point joint
+is at 107.70–107.71 mm. The disc gets the 158 `brake` triangles, down from 242 when
+the centroid cut crossed the hub. On the Veyron SS it gets 350 instead of 450.
+
+50 of those 459 axles use `plain_rotor`. Take the disc's axial extent and the hat's
+outboard face from each part's own triangles (the hat cylinder terminates at the disc's
+front face rather than extending behind the disc, differing from the source hub's rear
+extent on 35 of the 50 simplified axles by up to 18.48 mm). The two cylinders meet at
+the outer radius of the shared vertices, preserving the hub's radial extent. Keep
+generated faces with their part, including the disc's inner wall. The old stand-in left
+an open annulus between the hat and disc. On the Ibiza Cupra front (9,410 source
+triangles) both now meet at 77.92 mm, on the 250 GTO front at 74.92 mm. The Ibiza rear
+retains the fallback because the hub extends past the joint.
+
+Against `39f887e0`, 416 axle sections on 248 cars change (230 front, 186 rear). 43
+already had the same split. All 962 outside the rule retain identical positions,
+normals and subsection indices. The 50 simplified axles span 32 cars. Totals stay at
+860,840 section vertices and 926,092 triangles. Disc triangles go from 547,687 to
+511,990. These counts precede DSF wheel-part reuse and size retries. Reviewed paired
+face-on material plots of all 416 changed sections. The small R18 TDI hubs are in the
+source (20 shared vertices on each axle). No new gaps or broken boundaries seen.
+
+### Rotor textures, calipers and limits (#524)
+
+Confirmed-static. The stock `List_UpgradeBrakes.FrontBrakeTypeID` and `RearBrakeTypeID`
+select part names. FH1 `0x824d24cc`, `0x824d281c` and FM4 `0x823d50bc`, `0x823d5410`
+reference the columns. The `SELECT PartName FROM List_BrakeType` references at
+`0x824d2548` and `0x823d5138` lead to the `.rmb.carbin` suffix and front rotor path
+at +0x6f4 / +0x6e4. IDs 1–5 are Drum, Rotor_Steel, Rotor_Drilled, Rotor_Slotted,
+Rotor_Carbon. Check the generic `media/brakes/14_rotor_*.rmb.carbin` meshes on both
+discs. The largest number of `rotor` triangle UV0 centroids for each design falls
+in its expected quadrant of **the same** texture (96/160 steel, 126 drilled, 130
+slotted, 96 carbon). The car loaders reference the literal `cars/shared/rotor0.xds`
+at FH1 `0x82da29d0` and FM4 `0x828fbe64`, pass the path to the resource load at
+`0x82da2fbc` / `0x828fc454` and copy that resource across wheel records. No evidence
+for a brake type minus one texture index.
+
+Both games' `Shared.zip` has five DXT5 atlases. FH1 rotor0 is 256 square, all others
+512. Each contains drilled and slotted discs above steel and carbon. Rotor1–4 show
+blurred patterns. Rotor0 alpha cuts holes and slots, with opaque hub and disc faces.
+On FM4 rotor0 the mean red bytes in those four quadrants (row order) are 132.7,
+92.9, 156.2, 73.6 on the rings and 12.1, 13.7, 13.8, 18.0 inside. Measured from
+texel centres at radius [85,128) and <83 around each quadrant centre, omitting the
+transition for this measurement only. Across both games and all five images the
+corresponding ring means span 131.8–132.9, 92.0–93.4, 154.8–156.2 and 73.3–73.6.
+These are texture samples, not DSF red/gloss values.
+
+The cached car-specific LOD0 UVs do **not** support the same direct lookup. Apply
+the subsection UV0 offset and scale and wrap the triangle centroids. Of 267,110
+`hub` triangles on the 459 joined axles only 54,538 land inside the central 83 texels
+of a quadrant at 512 resolution. The 370Z front's hub UVs centre around (0.12,0.12),
+the Veyron SS's around (0.10,0.90). Neither matches the quarter/three-quarter atlas
+centres. Car ShaderSettings include `rotor` PaintScale overrides. Trace the actual
+LOD0 sampler, UV transform and shader colour response before changing swatches.
+
+The whole caliper is also a poor proxy. Read the left caliper carbins from the car
+archives and compare the innermost vertex to the outermost shared position on the
+642 paired axles with shared edges. It falls inside on 181, outside on 461 (370Z
+front 102.1 vs 107.7 mm, Veyron SS front 129.0 vs 118.4 mm).
+
+No DSF 2,000-triangle limit found. The largest source rotor would need at most
+28,230 vertices even unshared. `geometry.add_geometry` handles the 16-bit submodel
+vertex bound. `port_car.check_entry` checks the whole entry against per-kind MDXN
+maxima, NONR buffers and aligned VEHC reads (`0x280000` static buffer). These depend
+on the rest of the car. Replacing the budget needs a whole-entry retry with the
+plain disc before dropping rotors, including the matching blur ramp.
 
 ## Tyres in the road
 
@@ -678,10 +764,10 @@ limit), **tooling** (surveys/checks only).
 | --- | --- | --- | --- | --- |
 | Blur disc texels (`wheel_blur_section` UV0 into `wheel2.xds` via `blur_picture_map`; `dsf_materials.wheel_blur_texels`: rim PaintScale, backdrop 60, gloss 0.44, picture mean tint) | — | fitted | derived rule written (`forza-lamps-blur-re.md` 2.4: radial ramp of converted rim rotational mean, tint = chroma); texels live in `dsf_materials` | #407, #419 |
 | `WHEEL_BLUR_SKY` | 0.9 | fitted | vanilla discs' `0.9..1.0` after 0.56 looked dark on 370Z; section 2.4 per-ring rim mean AO requires 2.4's texels | #407 |
-| `ROTOR_RING` | 0.6 of rotor radius | fitted | no gap in roster triangle centroids by `r / outer` (0.5–0.55: 125k, 0.55–0.6: 160k, 0.6–0.65: 128k) | #524 |
-| Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | Forza's `rotor0..4.xds` not read; per-rotor selection untraced | #524 |
-| `plain_rotor` hat radius | 0.85 x ring inner radius | unknown | | #524 |
-| `BRAKE_ROTOR_MAX_TRIANGLES` | 2000 | budget | rotors' 90th percentile, no engine limit cited (145/1,146 rotors replaced) | #524 |
+| `ROTOR_RING` fallback | 0.6 of rotor radius | fitted | 962 axles without a confirmed joint. No gap in centroid radii | #524 |
+| Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | LOD0 sampler and colour response untraced | #524 |
+| `plain_rotor` hat radius fallback | 0.85 x ring inner radius | fitted | 157 simplified axles without a confirmed joint | #524 |
+| `BRAKE_ROTOR_MAX_TRIANGLES` | 2000 | budget | no corresponding engine limit (207/1,421 replaced) | #524 |
 
 ### Derived or choice (kept)
 
@@ -712,5 +798,5 @@ limit), **tooling** (surveys/checks only).
 2. **Blur disc texels (#407, #419):** Replace `wheel2.xds` + backdrop 60 with derived rim
    rotational-mean ramp (`forza-lamps-blur-re.md` 2.4, #423) in `dsf_materials`.
 3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
-4. **Brake rotor materials/geometry (#524):** Decode `rotor0..4.xds` assignment and replace fitted
-   `ROTOR_RING` / swatches / 2000-triangle budget.
+4. **Brake rotor materials/geometry (#524):** Trace car-specific LOD0 texture sampling and
+   replace the fitted swatches, fallback split and hat radius, and 2000-triangle budget.

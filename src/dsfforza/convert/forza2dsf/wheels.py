@@ -436,30 +436,29 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
 # sides there, so the left rotors stand for the right ones (their mirror images). It keeps
 # Forza's own size (the wheel part's fit scales the wheel model, not the rotor) and its place
 # against the tyre's centre. It is drawn on the shared tyre material with plain swatches of the
-# tyre texture (Forza's shared rotor0..4.xds aren't in the car's atlas): the friction ring
-# (triangles beyond ROTOR_RING of the rotor's radius; Forza's technique names don't tell, 201
-# rotors are all `hub` or `misc`) mid grey, the hat and hub dark. It takes the wheel's baked sky
+# tyre texture (Forza's shared rotor0..4.xds aren't in the car's atlas): the disc mid grey,
+# the hat and hub dark. Use the carbin's material boundary where the two parts meet around
+# the axle (_rotor_joint), otherwise fall back to ROTOR_RING. It takes the wheel's baked sky
 # (wheel_skies, with the rotor among the occluders), so it lies in the wheel's shadow like the
-# barrel. A rotor of more than BRAKE_ROTOR_MAX_TRIANGLES (drums, drilled discs: 145 of the 1146
+# barrel. A rotor of more than BRAKE_ROTOR_MAX_TRIANGLES (drums, drilled discs: 207 of 1421
 # front and rear rotors, up to 9410 triangles) is replaced by a plain disc of its size
 # (plain_rotor). Only on each entry's finest LOD (the exterior, the full entry's mask 4). The calipers, which
 # don't turn, are left out.
 ROTOR_CARBINS = {"front": "rotorLF_LOD0.carbin", "rear": "rotorLR_LOD0.carbin"}  # port_car.extract_brakes
 BRAKE_ROTOR_SECTION = "dsf_brake_rotor"
-BRAKE_ROTOR_MAX_TRIANGLES = 2000  # TODO(fit, #524): a budget (the 90th percentile), no engine limit
-# TODO(fit, #524): the rotor's triangle centroids by radius have no gap here (0.55 to 0.65 of the
-# radius is the densest band over the roster); Forza's rotor pictures or its caliper's sweep
-# would say where the friction ring starts.
+BRAKE_ROTOR_MAX_TRIANGLES = 2000  # TODO(fit, #524): a budget, no engine limit (90th pct is 2,471)
+# TODO(fit, #524): without a distinct hub/disc joint, neither the centroid distribution nor
+# the extent of the whole caliper identifies the friction ring. See research/wheels.md.
 ROTOR_RING = 0.6  # share of the rotor's radius where the friction ring starts
 PLAIN_ROTOR_SEGMENTS = 32
 
 
-def _rotor_triangles(rotor) -> list:
-    """[(3 positions, 3 normals)] of the rotor carbin's drawn triangles (shadows and blur
-    left out), in the rotor's own frame."""
+def _rotor_triangles(rotor) -> tuple[list, list[str]]:
+    """Drawn triangles (3 positions, 3 normals) in the hub frame and their Forza techniques."""
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     out = []
+    materials = []
     for section in rotor:
         for sub in section.subsections:
             if "shadow" in sub.material.lower() or "blur" in sub.material.lower():
@@ -468,6 +467,7 @@ def _rotor_triangles(rotor) -> list:
             if not len(t_arr):
                 continue
             pos, nrm, *_ = pool_arrays(section.vertices_for(sub))
+            materials.extend([sub.material] * len(t_arr))
             pos_l = pos[t_arr].tolist()
             nrm_l = nrm[t_arr].tolist()
             for p, n in zip(pos_l, nrm_l, strict=True):
@@ -477,29 +477,72 @@ def _rotor_triangles(rotor) -> list:
                         [(n[0][0], n[0][1], n[0][2]), (n[1][0], n[1][1], n[1][2]), (n[2][0], n[2][1], n[2][2])],
                     )
                 )
-    return out
+    return out, materials
 
 
-def plain_rotor(triangles) -> list:
+def _radius(p):
+    return math.hypot(p[1], p[2])
+
+
+def _rotor_joint(triangles, materials) -> float | None:
+    """Outer radius of the hub where it joins the disc (research/wheels.md, #524).
+
+    Check the two techniques against the mesh. Separate vertex pools and UV seams can
+    duplicate vertices, so match exact decoded positions. All 459 qualifying axles also
+    have a closed loop of shared edges in the 721-car survey.
+    """
+    if set(materials) not in ({"hub", "brake"}, {"hub", "rotor"}):
+        return None
+    hub, disc = set(), set()
+    for (ps, _), material in zip(triangles, materials, strict=True):
+        (hub if material == "hub" else disc).update(ps)
+    joint = hub & disc
+    if not joint or not hub - joint or not disc - joint:
+        return None
+    # The joint surrounds the spin axis iff its points lie in no closed half-plane
+    # through the axis, i.e. no angular gap of half a turn or more.
+    angles = sorted(math.atan2(z, y) for _, y, z in joint)
+    if any(b - a >= math.pi for a, b in zip(angles, [*angles[1:], angles[0] + math.tau], strict=True)):
+        return None
+    inner, outer = min(map(_radius, joint)), max(map(_radius, joint))
+    if max(map(_radius, hub - joint)) >= inner or max(map(_radius, disc)) <= outer:
+        return None
+    # The hat projects outboard (-x). A disc may have a centre vertex on its back
+    # cap, but nothing inside the joint in front of or alongside the hub.
+    if min(hub)[0] >= min(disc)[0]:
+        return None
+    back = max(hub)[0]
+    if any(_radius(p) <= outer and p[0] <= back for p in disc - joint):
+        return None
+    return outer
+
+
+def _fitted_roles(triangles) -> list[str]:
+    outer = max(_radius(p) for ps, _ in triangles for p in ps)
+    return [ROTOR_DISC if _radius(_centroid(ps)) >= ROTOR_RING * outer else ROTOR_HUB for ps, _ in triangles]
+
+
+def plain_rotor(triangles, roles, joint) -> tuple[list, list[str]]:
     """A plain stand-in of the rotor's size: the friction ring (both faces, its rim and its inner
     edge) over the ring triangles' axial extent, and a hat (a cylinder and its face) over the
-    rest's, PLAIN_ROTOR_SEGMENTS round. Same format as _rotor_triangles."""
-    radius = lambda p: math.hypot(p[1], p[2])  # noqa: E731
+    rest's, PLAIN_ROTOR_SEGMENTS round. Returns triangles and their roles."""
     pts = [p for ps, _ in triangles for p in ps]
-    outer = max(radius(p) for p in pts)
-    ring = [p for ps, _ in triangles if radius(_centroid(ps)) >= ROTOR_RING * outer for p in ps]
-    hat = [p for ps, _ in triangles if radius(_centroid(ps)) < ROTOR_RING * outer for p in ps] or ring
-    r0, r1 = ROTOR_RING * outer, outer
+    r1 = max(map(_radius, pts))
+    ring = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == ROTOR_DISC for p in ps]
+    hat = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == ROTOR_HUB for p in ps] or ring
+    r0 = joint if joint is not None else ROTOR_RING * r1
     rx = (
         (min(p[0] for p in ring), max(p[0] for p in ring)) if ring else (min(p[0] for p in pts), max(p[0] for p in pts))
     )
     hx = (min(p[0] for p in hat), max(p[0] for p in hat))
     hub_face = hx[0] if hx[0] < rx[0] else hx[1]  # the hat stands out of the ring towards the hub face
     ring_face = rx[0] if hub_face < rx[0] else rx[1]
-    rh = 0.85 * r0  # TODO(fit, #524): the hat's radius has no source
+    # The disc and hat meet at the same radius on a shared boundary.
+    rh = joint if joint is not None else 0.85 * r0  # TODO(fit, #524): hat without a joint
     n = PLAIN_ROTOR_SEGMENTS
     ang = [2 * math.pi * k / n for k in range(n + 1)]
     out = []
+    generated = []
 
     def tri(a, b, c, normal):
         u = [b[k] - a[k] for k in range(3)]
@@ -528,10 +571,12 @@ def plain_rotor(triangles) -> list:
         quad(at(rx[0], r1, t0), at(rx[1], r1, t0), at(rx[1], r1, t1), at(rx[0], r1, t1), radial)  # rim
         inward = (0.0, -radial[1], -radial[2])
         quad(at(rx[0], r0, t0), at(rx[1], r0, t0), at(rx[1], r0, t1), at(rx[0], r0, t1), inward)
+        generated.extend([ROTOR_DISC] * (len(out) - len(generated)))
         quad(at(ring_face, rh, t0), at(hub_face, rh, t0), at(hub_face, rh, t1), at(ring_face, rh, t1), radial)
         face = (-1.0 if hub_face < ring_face else 1.0, 0.0, 0.0)
         tri(at(hub_face, 0.0, t0), at(hub_face, rh, t0), at(hub_face, rh, t1), face)
-    return out
+        generated.extend([ROTOR_HUB] * (len(out) - len(generated)))
+    return out, generated if joint is not None else _fitted_roles(out)
 
 
 def _winding(triangles) -> bool:
@@ -554,27 +599,27 @@ def _centroid(ps):
 def brake_rotor_section(rotor, lod: int, fit=(1.0, 1.0)) -> carbin.Section | None:
     """The rotor carbin's sections as one wheel section at Forza `lod`, its vertices placed so
     that wheel_point(p, fit) lands them at Forza's own size: the wheel part's fit scales the
-    wheel model, not the rotor. Subsections ROTOR_DISC (the friction ring, ROTOR_RING) and
+    wheel model, not the rotor. Subsections ROTOR_DISC (the disc) and
     ROTOR_HUB; plain_rotor when the rotor has more than BRAKE_ROTOR_MAX_TRIANGLES. The
     section's `plain` says which. None without triangles."""
-    triangles = _rotor_triangles(rotor)
+    triangles, materials = _rotor_triangles(rotor)
     if not triangles:
         return None
+    joint = _rotor_joint(triangles, materials)
+    roles = (
+        [ROTOR_HUB if m == "hub" else ROTOR_DISC for m in materials] if joint is not None else _fitted_roles(triangles)
+    )
     plain = len(triangles) > BRAKE_ROTOR_MAX_TRIANGLES
     if plain:  # wound like the carbin's own triangles
         front = _winding(triangles)
-        triangles = [
-            (ps if _winding([(ps, ns)]) == front else [ps[0], ps[2], ps[1]], ns) for ps, ns in plain_rotor(triangles)
-        ]
+        triangles, roles = plain_rotor(triangles, roles, joint)
+        triangles = [(ps if _winding([(ps, ns)]) == front else [ps[0], ps[2], ps[1]], ns) for ps, ns in triangles]
     ax, rad = fit[0], fit[1]
     cx, cy, cz = fit[2:5] if len(fit) >= 5 else (0.0, 0.0, 0.0)
-    outer = max(math.hypot(p[1], p[2]) for ps, _ in triangles for p in ps)
     verts: list[carbin.Vertex] = []
     remap: dict = {}
     indices: dict[str, list[int]] = {}
-    for ps, ns in triangles:
-        c = _centroid(ps)
-        role = ROTOR_DISC if math.hypot(c[1], c[2]) >= ROTOR_RING * outer else ROTOR_HUB
+    for (ps, ns), role in zip(triangles, roles, strict=True):
         out = indices.setdefault(role, [])
         for (x, y, z), (nx, ny, nz) in zip(ps, ns):
             key = (x, y, z, nx, ny, nz)
