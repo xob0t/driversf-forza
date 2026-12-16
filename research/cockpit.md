@@ -727,7 +727,7 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    watertight zipper-triangulated row runs (`cell_runs`, `run_outline`, `zipper`)
    and convex-hull whole segments (`_segment_labels`, `bar_segments`) for shift
    lights/segmented bars, avoiding static detail (`static_detail`). Up to 16
-   k-means (12-colour) sequence columns; `v = 0.505 - 0.5 × rpm / redline`.
+   k-means (12-colour) sequence columns; `v = (0.5 + 0.5 / 512) - min(BAR_MAX, 0.5 × rpm / redline)`.
 5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
    Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
@@ -745,11 +745,14 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
   digit/gear cells (`_shown_box` >=90% shown, `DisplayPatch.covers`) to actual
   display triangles, eliminating off-face shift lights (Devon GTX: 53 cars -> 0)
   and splitting overlapping digit slots (`_shown_spans`: 65 cars -> 0).
-- **Glare (#161):** Digital dials have an unlit shader variant (SSIC program 163:
-  raw texel clamped at 6, vs lit 151/153/181). Scaling the dial texture to mean
-  luminance <= `DISPLAY_MEAN_LUMINANCE` (48, brightest vanilla digital
-  background; vanilla median 0–47) and p95 <= `DISPLAY_PEAK_LUMINANCE` (160)
-  reduced >48-luma displays from 122 -> 1.
+- **Glare (#161) -> superseded by derived sRGB flag (#506):** Digital dials use
+  unlit SSIC program 163 (`paint.screen` at `la = LA_REF = 0.2`). Originally
+  `dxt5_dds()` left `DDS_HEADER.dwCaps` bit 15 (`0x8000`) clear, so `Driver.exe`
+  sampled sRGB bytes as linear floats (washing out texel `157 -> 213.5`,
+  `108 -> 187.4`, matching #161's measured 205/181 on `PAN_51_Esperante_05`).
+  #161 compensated with fitted luminance scaling (`DISPLAY_MEAN_LUMINANCE = 48`,
+  `DISPLAY_PEAK_LUMINANCE = 160`, reducing >48-luma displays from 122 -> 1);
+  #506 replaced that fit with `dwCaps |= 0x8000` below.
 
 | #161 / #171 metric (300 cars) | Before | After |
 | --- | ---: | ---: |
@@ -775,6 +778,105 @@ GTX and R8 LMS. Open: **#172** (transient stray `1` in hundreds place and
 doubled gear glyph immediately after probe speed hold) and **#195** (rare
 1-pixel dark specks inside S2000's lit band; watertight mesh and underlay ruled
 out cracks/gaps).
+
+### Derived display rules (#506, confirmed-static; confirmed-runtime)
+
+Static RE of `Driver.exe` 1.04, Forza FM4/FH1 XEX (`out/re3b`), 28 directly
+loadable `.dt` vector fonts (30 cached `.dt` files including 2 comparison
+fixtures), and all 415 cached `.bgf` dash scenes replaced seven fitted/guessed
+rules in `digital_dash.py` and `dash_scene.py`:
+
+1. **sRGB sampler flag (`DDS_CAPS_SRGB = 0x8000`):** `Driver.exe`
+   `parse_dds_header` (`0xbc017e`) reads `DDS_HEADER.dwCaps & 0x8000` (offset
+   `0x6C`, bit 15) -> `desc.is_srgb` (`+0x24`) -> `CreateTexture` (`0xbb0c71`)
+   -> `SetPixelTexture` (`0xbb0886`) -> `SamplerStateCache::Flush` (`0xbc3b3c`,
+   `D3DSAMP_SRGBTEXTURE = 0x0B`). All **14/14** vanilla `*_Digital_Dials`
+   textures set bit 15 (`0x409008` or `0x009000`). Setting `dwCaps |= 0x8000`
+   in `dxt5_dds()` causes GPCH 163 (`paint.screen` at `la = LA_REF = 0.2`) to
+   map sRGB texels nearly 1:1 (`48 -> 41.2`, `108 -> 97.1`, `128 -> 120.4`,
+   `157 -> 165.4`, `224 -> 222.1`, `255 -> 231.8`), removing
+   `DISPLAY_MEAN_LUMINANCE` (48) and `DISPLAY_PEAK_LUMINANCE` (160) (which
+   previously dimmed 305/415 scenes, down to `0.210×` on `fh1/SUB_WRXSTi_11`).
+2. **BGF property type (`Dash.number()`):** FM4 loader (`0x82aa6df4..0x82aa6e1c`)
+   and FH1 (`0x82f2683c..0x82f26864`) move file bits 27–29 into runtime bits 2–4,
+   and both games' numeric getters mask `0x1c` (`kind = (top >> 3) & 7`): `1` =
+   signed `int32` (`GetLong_inner` `0x82354f70`, masked tag `4`), `3` = `float32`
+   (`GetFloat_inner` `0x822e4568`, masked tag `12`); non-numeric/non-finite
+   values return `0.0`. Verified across all 415/415 cached scenes (0 mismatches
+   across 2,905 numeric fields).
+3. **Shift lights (`SHIFT_LIGHTS_REDLINE_FRAC = 0.9`):** FM4
+   `CDigitalGauge::Update` (`0x82369a38..0x82369a88`, `0.9` double at
+   `0x820323a8`) + `CShiftLights::SetProgress` (`0x826373c8`) and FH1
+   (`0x826ae994..0x826ae9e0`, `0.9` at `0x82043938`, `0x827d82b0`):
+   `frac = rpm / (0.9 * redline)`; `> 1.0` plays the looping `FLASH` slide over
+   wall-clock time, `<= 1.0` scrubs `PROGRESS` at `frac`. Affects 119/415
+   scenes (all 119 carry both slides). Choosing a single static snapshot frame
+   of `FLASH` (currently `t = 150 ms` in `dash_scene.apply_state()`) and
+   clamping `digital_dash.build_plan()` to `PROGRESS` at `1.0` (which leaves
+   `FLASH`-only lamps such as `LOT_EvoraType124_10` unlit because DSF's
+   `g_fDigiData` cannot blink over time) remain explicitly open under
+   `TODO(fit, #506)`.
+4. **Vector font concave curves (`_glyph_triangles`, `_rasterize_curves_batch`):**
+   FM4 Xenos VS `0x82216220` computes `pos.x = abs(x)` and
+   `sign = (x > 0) - (x < 0)`. Both PS variants evaluate signed `u^2 - v`:
+   `0x822166c8` computes antialiased coverage and `0x82215f00` executes
+   `kill_gt c255.x, r0.x`. Previously `_glyph_right()` dropped all `x < 0`
+   triangles, omitting concave inner counters across **172/415** scenes using
+   `dg1`/`dg3` (**174/415** including other fonts with genuine varying-`u`
+   concave triangles; 409/415 reference fonts with retained `x < 0` triangles,
+   though `dg2`/`dg4`/`dg5` digits yield zero negative-curve coverage).
+   `_glyph_triangles()` now uses `abs(x)` and tags `kind = 0` (solid), `+1`
+   (convex `u^2 - v <= 0`), and `-1` (concave `u^2 - v >= 0`, dropping
+   pure-exterior AA fins where all 3 vertices satisfy `v - u^2 >= 0`), and
+   `_rasterize_curves_batch()` approximates exact shader execution via 4×4
+   supersampled coverage of `(u^2 - v) * sign <= 0`.
+5. **Vector font metrics (`_text_geometry`):** FM4 `VFont` vtable `0x820058dc`,
+   `ComputeAlignOffset` (`0x8234c7d0..0x8234c980`), `VFont::DrawGlyph`
+   (`0x82339e90`), and `Font::MeasureChar` (`0x823555bc..0x82355820`):
+   `header[0]` = space width/em (`vt[+0x20]`), `header[1]` = nominal em height
+   `14.0` (`vt[+0x1c/+0x4c]`; missing-glyph advance `10.0 / header[1]`, `10.0`
+   at `0x82000e9c`), `header[9]` = `hhea_ascender` (`vt[+0x3c]`), `header[10]`
+   = `hhea_descender` (`vt[+0x40]`), `header[12]` = `units_per_em` (`vt[+0x48]`).
+   Y-up Anark baseline: `valign 0: -asc`, `1: -0.5 * (asc + desc)`, `2: -desc`
+   (agrees to `0.000` on FH1 `dg2`/`dg4`/`dg5`/`d`/`e` while fixing FM4 `dg2`
+   `+0.074`, `dg4` `-0.125`, `dg5` `-0.113`, `sym` `-0.414`; shifts 254/415
+   scenes by >1% em).
+6. **RPM bar UV bounds (`BAR_LIT_FROM = 0.5`, `BAR_MAX = 0.5 - 0.5 / 512`):**
+   `BAR_LIT_FROM = 0.5` puts the rest/lit transition at `y = 256` on `H = 512`,
+   an exact DXT5 4×4 block boundary (no cross-block colour bleed). With
+   `lit_v = 0.5 + 0.5 / H` and `BAR_MAX = 0.5 - 0.5 / H`, `v >= 1.0 / H` at
+   rest and `v + 0.5 >= (256 + 1.0) / H` at redline, surviving `f16` UV
+   quantization and bilinear wrap (166/415 scenes).
+7. **Needle vs cover/fan separation (`NEEDLE_ASPECT = 4.0`):** Roster-wide
+   physical criterion over all 172 turning elements in 415 cached dash scenes:
+   all **13/13** plain needles have aspect `>= 4.91` (`4.91..37.39`), while all
+   **159/159** rotating covers, masks, and fans (including `VIP_Viper_13`'s
+   combined needle+fan at `2.98` and 30+ race MFDs at `3.18`) have aspect
+   `<= 3.18`.
+
+**Confirmed-runtime (VM 2, `vm2-20261216-085934` before vs `vm2-20261216-090301`
+after; `-HoldMph '65,120'` on `MAS_GranTurismoS_10`, `HON_S2000_03`,
+`VIP_Viper_13`, `FER_599XX_10`, `PAN_51_Esperante_05`):** With `dwCaps |= 0x8000`
+and no luminance dimming, `PAN_51_Esperante_05`'s pale turquoise LCD renders
+cleanly with high-contrast black digits and no #161 glare (median face RGB
+`(65, 130, 115)` -> `(61, 150, 112)`), `HON_S2000_03` / `FER_599XX_10` /
+`MAS_GranTurismoS_10` / `VIP_Viper_13` lose the washed-out grey linear-read
+background lift and match their surrounding bezels, and `dg1`/`dg3` curved
+digits (`MAS_GranTurismoS_10` gear `5`, `FER_599XX_10` `65 4.0 67 75`) recover
+their full concave inner contours. Offline `render_compare diff` (`out/rc/digital-dash-506`)
+confirms zero non-display changes across all 5 digital-dash cars and zero byte
+changes on analog control `FOR_MustangBOSS429_70`.
+
+**Remaining fitted/open items in #506:** Undriven readouts in
+`dash_scene.apply_state()` (fuel/water/oil/odometer/clock — `g_fDigiData` carries
+rpm/speed/gear only, #513), static `FLASH` shift-light frame selection and
+`FLASH`-only lamps (`LOT_EvoraType124_10`), Forza's `digital_gauge`
+render-target colour transfer, `_shown_box`'s `0.9` display-coverage threshold,
+and RPM-piece pixel-diff/cell/segment discretization thresholds
+(`LIT_DIFFERENCE`, `PIECE_SIZE`, `CELL_SHOWN`, `EDGE_SHOWN`, `SEGMENT_*`,
+`STATIC_*`, `CELL_BLUR`, `MAX_BAR_COLUMNS`, `PALETTE`), because 113 `METER_TACH`
+scenes combine 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks
+and 283 diffuse ramps occluded by textured static overlays.
 
 ### Dash textures with a side of 16 px or less (confirmed-static, 2026-11-19)
 
@@ -1327,9 +1429,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `POD_SIZES`, `WHEEL_DISPLAY_SCALES`, `WHEEL_DISPLAY_SMALL_SCALES`, `POD_BEZEL`, `POD_DEPTH`, `POD_RANGE`, `/ 0.8` in `far`, `POD_SIDE_DEG`, `POD_MAX_DEG`, `POD_BELOW_EYE`, `POD_COWL_SUPPORT`, `POD_WHEEL_CLEAR`, `POD_HAND_CLEAR` | | fitted / design | stand-in bounds; hand keep-out needs DSF arms mesh | #505, #287 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
-| Shift lights (`dash_scene`): top 35% of tach, FLASH 150 ms | | fitted (TODO) | `SHIFT_LIGHTS` behaviour props undecoded | #506 |
-| `digital_dash.DISPLAY_MEAN_LUMINANCE` 48, `DISPLAY_PEAK_LUMINANCE` 160 | | fitted (vanilla brightest bg) | removing brings back #161 glare; points to missing sRGB decode in shaders | #506 |
-| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `NEEDLE_ASPECT`, morphology radii; text centring, curve fill, `Dash.number()`; `BAR_MAX` 0.49 | | fitted / unknown | scene graph tracks/draw order can replace most | #506 |
+| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `_shown_box` `0.9`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii, static `FLASH` snapshot (`t=150 ms`) & `PROGRESS` clamping (`LOT_EvoraType124_10`) | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
 | `FLAT_COCKPIT` mirror/wood/chrome colours, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted | Forza's own texels or shared chrome | #507 |
 | `visibility.CULL_OFFSETS`, `near_keep` 0.25 m, `tiny_slack` 3%, chase cull 0.5%, `CHASE_DISTANCE`/`CHASE_HEIGHT` | | fitted | DSF head motion unmeasured; chase camera is per car (`p300..302`) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, headlights omitted | | budget / unknown | no engine limit cited | #507 |
@@ -1345,7 +1445,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `0x2F` first/last (`FUN_0088D3B0`, `FUN_0088E310`), `p538`/`p559`
   (`FUN_005743E0`), `p95`/`p87` (unused slots for ASI), `camera_params`
   (`FUN_0088DF80`), `g_fDigiData` slots, `DIGIT_PITCH` 23/256, `GEAR_PITCH` 1/7,
-  `BAR_LIT_FROM`, `SPEED_SLOTS` 3, `GEAR_CHARS`, why wheel displays move (no
+  `BAR_LIT_FROM` 0.5 (DXT5 4×4 block boundary `y = 256`), `BAR_MAX`
+  `0.5 - 0.5 / 512` (half-texel wrap/f16 guard), `DDS_CAPS_SRGB` `0x8000`
+  (`Driver.exe` `0xbc017e` -> `0xbc3b3c`, 14/14 vanilla `*_Digital_Dials`),
+  `SPEED_SLOTS` 3, `GEAR_CHARS`, why wheel displays move (no
   skin input on digital program).
 - **Vanilla parts:** `INTERIOR_MASK` 64, `INTERIOR_MDXN_LIMIT` (`0x12D000`),
   `INTERIOR_PAINT` (`10122b9653b14e2a`; #507), glass/trim/chrome materials,
@@ -1358,7 +1461,13 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   5 cm of marker (max 5.4 mm).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, dash scene (`RT_W`,
-  UIContract hashes, pose pivots), `speed_units` from labels, needle swatch
+  UIContract hashes, pose pivots), `speed_units` from labels,
+  `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger (`FM4 0x82369a38`/`0x826373c8`,
+  `FH1 0x826ae994`/`0x827d82b0`), `Dash.number()` 3-bit BGF key type tag
+  `(top >> 3) & 7` (`FM4 0x82aa6df4..0x82aa6e1c`, `FH1 0x82f2683c..0x82f26864`), Xenos `vfont` `abs(x)` + `sign(x)`
+  curves (`FM4 0x82216220`/`0x82215f00`/`0x822166c8`), `VFont` header metrics
+  `header[0]/[1]/[9]/[10]/[12]` (`FM4 0x820058dc`/`0x8234c890`/`0x823555bc`),
+  needle swatch
   `(252, 45, 8)`, unscaled Forza wheel size, `DEFAULT_EYE_OFFSET`
   `(0, 0.21, -0.51)` (`CameraSettings.ini`), all-7-zero override fallback
   (`CCamDriver::vt[28]`), `CarPartPositions[PartId=9]` anchor
@@ -1369,7 +1478,9 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 - **Choices among Forza evidence:** `fit_wheel_points` (`rim_scatter`,
   `COLUMN_DEPTH`), main wheel without `ALPHA_TESTED` decals (#86), `is_stub`
   (`STUB_EXTENT`, `STUB_TRIANGLES`), shell windscreen/lid ray tests (`LID_RAYS`:
-  0 vs >=6), `FACE_MAX_ANISOTROPY`/`FACE_MIN_DENSITY`, `COWL_SECTIONS` (#147).
+  0 vs >=6), `FACE_MAX_ANISOTROPY`/`FACE_MIN_DENSITY`, `COWL_SECTIONS` (#147),
+  `NEEDLE_ASPECT` 4.0 (13/13 plain needles `>= 4.91` vs 159/159 covers/fans
+  `<= 3.18`, #506).
 - **Numeric:** iteration counts/tolerances (`CIRCLE_REFITS`, `CIRCLE_SETTLED`,
   `RIM_REFITS`, Jacobi sweeps), raster/search resolutions (`POD_RESOLUTION`,
   `POD_STEP`, `cull_resolution`, `RASTER_TILE`, `RPM_STEPS`, `SCALE`),
