@@ -27,6 +27,7 @@ from dsfforza.convert.cockpit.geometry import (
     forza_dial_limits,
     gauge_ticks,
     header_gauge,
+    parked_gauge_param,
     promote_lod,
     section_points,
     transform_cockpit_wheel,
@@ -200,10 +201,15 @@ def fit(
     ticks = gauge_ticks(folder)
     limits = forza_dial_limits(name, valid_dbs)
     calibration = {}
-    for f, g in gauges.items():
-        if f not in GAUGE_IDS:
-            continue
-        calibration[f] = calibrate_gauge(g, ticks.get(f), limits.get(f))
+    parked_params = {}
+    for f in needles:
+        if f in GAUGE_IDS:
+            if f in gauges:
+                calibration[f] = calibrate_gauge(gauges[f], ticks.get(f), limits.get(f))
+        else:
+            p = parked_gauge_param(f, ticks.get(f), limits)
+            if p is not None:
+                parked_params[f] = p
     faces = 0
     if lod0:  # the face maps into interior_LOD0; main-carbin cabins have no digital_gauge
         for n, s in static.items():
@@ -252,6 +258,7 @@ def fit(
         anchor_source=anchor_source,
         wheel_offset=ov.wheel_pos if wheel_source == "cockpit" else (0.0, 0.0, 0.0),
         wheel_rotation=ov.wheel_rot if wheel_source == "cockpit" else 0.0,
+        parked_params=parked_params,
     )
 
 

@@ -48,13 +48,18 @@ SPEED_DIAL_PARAM, SPEED_FLOOR_PARAM = 605, 606  # VO3D: speedometer clamp (mph),
 # constants 0x82000fd4, 0x820cfa88, 0x820cfa80) and float32(1/3) exponent (FM4 0x82001480).
 FORZA_DRAG_K = 0.01 * 9.806650161743164 * 0.0002223948516610489
 FORZA_AERO_EXP = struct.unpack(">f", struct.pack(">f", 1.0 / 3.0))[0]
-# Needles with no DSF gauge stay static: half-way for level and temperature
-# gauges, at rest for the others.
-# TODO(fit, #504): parked pose for undriven fuel/boost/power needles. Forza drives
-# fuel with raw current/max fuel (FM4 0x82363da8/0x822c6f60) against tick tables whose
-# units vary (0..20 vs 0..300), and vacuum+boost dials put 0 psi near Param=0.5
-# (FH1 BMW_2002Turbo_73, FM4 BUI_RegalGNX_87). Keep until rest values are derived.
-PARK_MID = re.compile(r"^(fuel|oil|water|temp|volt)", re.I)
+# Forza boost gauge constants (confirmed-static, FM4 / FH1 default.xex):
+# CCar::UpdatePresentation (FM4 0x82344ce8/0x82344d74/0x82344d94, FH1 0x824d5e80/0x824d5f0c/0x824d5f2c)
+# subtracts standard atmospheric pressure 14.7 psi (FM4 0x82008db0 / 0x820cf79c, FH1 0x822368a4)
+# from absolute intake pressure; at idle (throttle = 0), both CTurbo::Update (FM4 0x82305eb8,
+# FH1 0x82d2bad4) and CSupercharger::Update (FM4 0x82305ca4..0x82305cf0, reading 3.675 loaded at
+# FM4 0x8281a004 / FH1 0x82d26974 and stored via stfs to CEngine+0x73c at FM4 0x8281a094 and
+# CEngine+0x740 at FH1 0x82d26a04) drive intake pressure to 3.675 psi (0.25 atm -> -11.025 psi gauge).
+FORZA_ATMOS_PSI = 14.7
+FORZA_IDLE_INTAKE_PSI = 3.675
+# Forza turbo/SC DB loaders (FM4 0x8289ea44, 0x8289eae0): forced induction is disabled when
+# |MaxScale - 1.0| < 0.001 (FM4 0x82000f7c).
+FORZA_FI_EPS = 0.001
 
 
 # Forza digital readouts: a shader picks the digits. UV0 through the
@@ -919,6 +924,66 @@ def header_gauge(
     return fit_gauge(family, poses)
 
 
+def _step_fit_error(xs: list[tuple], ys: list[tuple], pivot: tuple, normal: tuple, theta: float) -> float:
+    deg = math.degrees(theta)
+    return max(math.dist(rotate_about(x, pivot, normal, deg), y) for x, y in zip(xs, ys))
+
+
+def _pose_cloud_error(
+    src: list[tuple],
+    dst: list[tuple],
+    pivot: tuple[float, float, float],
+    normal: tuple[float, float, float],
+    theta: float,
+) -> float:
+    """Mean nearest-point distance from `src` rotated by `theta` (radians) about
+    `(pivot, normal)` onto `dst` — the same geometric registration metric as `_turn_onto`."""
+    import numpy as np
+
+    pa = np.unique(np.round(np.array(src, dtype=np.float64), 6), axis=0) - np.array(pivot)
+    pb = np.unique(np.round(np.array(dst, dtype=np.float64), 6), axis=0) - np.array(pivot)
+    n = np.array(_norm(normal))
+    c, s = math.cos(theta), math.sin(theta)
+    turned = pa * c + np.cross(n, pa) * s + np.outer(pa @ n, n) * (1 - c)
+    d = ((turned[:, None, :] - pb[None, :, :]) ** 2).sum(axis=2)
+    return float(np.sqrt(d.min(axis=1)).mean())
+
+
+def _reordered_mid_fit(
+    order: list[carbin.Section],
+    normal: tuple[float, float, float],
+    pivots: list[tuple[float, float, float]],
+    thetas: list[float | None],
+    step_errs: list[float],
+) -> tuple[tuple[float, float, float], list[float]] | None:
+    """When `min->max` has a matched rigid rotation whose residual beats the worst
+    step error (e.g. FM4 EAG_Talon_98 boost where `mid` reverses vertex order),
+    compare the two pivot models' unordered cloud registration error across
+    `(min->mid, min->max)` and adopt `min->max` strictly when it lowers the residual."""
+    mm = _matched_pose_points(order[0], order[2])
+    if mm is None:
+        return None
+    th_mm, piv_mm = _plane_rotation(*mm, normal)
+    if piv_mm is None:
+        return None
+    err_mm = _step_fit_error(*mm, piv_mm, normal, th_mm)
+    if pivots and not (step_errs and max(step_errs) > err_mm):
+        return None
+    pts0, pts1, pts2 = (section_points(s) for s in order)
+    t2_a = _turn_onto(pts0, pts1, piv_mm, normal)
+    t2_b = _turn_onto(pts1, pts2, piv_mm, normal)
+    if not pivots:
+        return piv_mm, [t2_a, t2_b]
+    p1 = _mean(pivots)
+    t1_a = thetas[0] if thetas[0] is not None else _turn_onto(pts0, pts1, p1, normal)
+    t1_b = thetas[1] if thetas[1] is not None else _turn_onto(pts1, pts2, p1, normal)
+    c1 = _pose_cloud_error(pts0, pts1, p1, normal, t1_a) + _pose_cloud_error(pts0, pts2, p1, normal, t1_a + t1_b)
+    c2 = _pose_cloud_error(pts0, pts1, piv_mm, normal, t2_a) + _pose_cloud_error(
+        pts0, pts2, piv_mm, normal, t2_a + t2_b
+    )
+    return (piv_mm, [t2_a, t2_b]) if c2 < c1 else None
+
+
 def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
     """Pivot and dial normal from the poses of one needle (min, mid, max: the
     same mesh rotated about the pivot). Displacements are perpendicular to
@@ -937,18 +1002,23 @@ def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
     normal = _norm(_eigen_sym3(_covariance(disp))[0][1])
     if normal[2] > 0:
         normal = _scale(normal, -1)  # into the dash: forward in Forza is -z
-    thetas, pivots = [], []
+    thetas, pivots, step_errs = [], [], []
     for _, _, m in steps:
         theta, pivot = _plane_rotation(*m, normal) if m else (None, None)
         thetas.append(theta)
         if pivot is not None:
             pivots.append(pivot)
+            step_errs.append(_step_fit_error(*m, pivot, normal, theta))
+    if len(order) == 3:
+        alt = _reordered_mid_fit(order, normal, pivots, thetas, step_errs)
+        if alt is not None:
+            return Gauge(family, alt[0], normal, math.degrees(sum(alt[1])), poses["min"])
     if not pivots:
         return None
     pivot = _mean(pivots)
     # A pose with extra triangles (FM4 Mini Cooper S 2003, Lancer Evo IX MR, Insignia
-    # VXR: the min pose) has no point-to-point match: its turn is the one that lays
-    # its points onto the next pose's, about the pivot the matched poses give.
+    # VXR: the min pose) or reordered vertices has no point-to-point match: its turn is
+    # the one that lays its points onto the next pose's, about the matched pivot.
     for k, (a, b, m) in enumerate(steps):
         if m is None:
             thetas[k] = _turn_onto(section_points(a), section_points(b), pivot, normal)
@@ -1076,9 +1146,91 @@ def _query_rpm_limits(con: sqlite3.Connection, car_id: int) -> tuple[float, floa
     return None
 
 
+def _dropoff_boost_max_psi(
+    scale_val: float,
+    rpm0: float,
+    rpm1: float,
+    sc0: float,
+    sc1: float,
+    w_mid: float,
+) -> float:
+    """Forza CCarDynamics::GetMaxBoost() - 14.7 (FM4 0x822c7228, FH1 0x82d23568;
+    max_psi_abs from CEngine::LoadICE FM4 0x8281a038..0x8281a0bc / FH1 0x82d269a8..0x82d26a14)."""
+    raw_abs = ((scale_val - 1.0) * 2.0 + 1.0) * FORZA_ATMOS_PSI
+    if raw_abs <= FORZA_ATMOS_PSI:
+        return raw_abs - FORZA_ATMOS_PSI
+    delta = raw_abs - FORZA_ATMOS_PSI
+    p0 = sc0 * delta + FORZA_ATMOS_PSI
+    p1 = sc1 * delta + FORZA_ATMOS_PSI
+    w0, w1 = rpm0 * (math.pi / 30.0), rpm1 * (math.pi / 30.0)
+    w_lo, w_hi = (w0, w1) if w0 <= w1 else (w1, w0)
+    if w_mid <= w_lo or w_hi <= w_lo:
+        abs_p = p0
+    elif w_mid >= w_hi:
+        abs_p = p1
+    else:
+        abs_p = p0 + ((w_mid - w_lo) / (w_hi - w_lo)) * (p1 - p0)
+    return abs_p - FORZA_ATMOS_PSI
+
+
+def _query_forced_induction(con: sqlite3.Connection, engine_id: int, w_mid: float) -> tuple[bool, float]:
+    """(has_forced_induction, max_boost_gauge_psi) per FM4 0x822c7228 / FH1 0x82d23568
+    (checks stock turbo first, then stock DSC/CSC supercharger)."""
+    fi_tables = (
+        ("List_UpgradeEngineTurboSingle", "MaxScale"),
+        ("List_UpgradeEngineTurboTwin", "MaxScale"),
+        ("List_UpgradeEngineTurboQuad", "MaxScale"),
+        ("List_UpgradeEngineDSC", "RedlineRPMScale"),
+        ("List_UpgradeEngineCSC", "RedlineRPMScale"),
+    )
+    for table, col in fi_tables:
+        try:
+            row = con.execute(
+                f"SELECT {col}, TorqueDropOffRPM0, TorqueDropOffRPM1, TorqueDropOffScale0, TorqueDropOffScale1 "
+                f"FROM {table} WHERE EngineID = ? AND IsStock = 1",
+                (engine_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None and row[0] is not None and abs(float(row[0]) - 1.0) >= FORZA_FI_EPS:
+            return True, _dropoff_boost_max_psi(
+                float(row[0]),
+                float(row[1] or 0.0),
+                float(row[2] or 0.0),
+                float(row[3] if row[3] is not None else 1.0),
+                float(row[4] if row[4] is not None else 1.0),
+                w_mid,
+            )
+    return False, 0.0
+
+
+def _query_fuel_and_boost(con: sqlite3.Connection, car_id: int, w_mid: float) -> dict[str, float]:
+    """Fuel tank capacity (Data_Engine.GasTankSize, FM4 0x82819f08 / FH1 0x82becbd8) and
+    forced-induction boost limit (FM4 0x822c7228 / FH1 0x82d23568)."""
+    out: dict[str, float] = {}
+    try:
+        eng = con.execute(
+            "SELECT e.EngineID, e.GasTankSize FROM List_UpgradeEngine u "
+            "JOIN Data_Engine e ON e.EngineID = u.EngineID "
+            "WHERE u.Ordinal = ? AND u.IsStock = 1",
+            (car_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return out
+    if eng is None:
+        return out
+    if eng[1] is not None and float(eng[1]) > 0.0:
+        out["fuel_max"] = float(eng[1])
+    has_fi, boost_max = _query_forced_induction(con, int(eng[0]), w_mid)
+    out["has_forced_induction"] = 1.0 if has_fi else 0.0
+    out["boost_max"] = boost_max
+    return out
+
+
 def _query_forza_limits(con: sqlite3.Connection, name: str) -> dict[str, float] | None:
-    """Forza CCarDynamics::GetMaxSpeed() (mph) and GetMaxRPM() (rpm) from one gamedb
-    (FM4 0x822d5880 / 0x822ca530, FH1 0x82d32268 / 0x82d1d0d0; research/cockpit.md)."""
+    """Forza CCarDynamics::GetMaxSpeed() (mph), GetMaxRPM() (rpm), GetMaxFuel() (GasTankSize),
+    and GetMaxBoost() - 14.7 (psi) from one gamedb (FM4 0x822d5880 / 0x822ca530 / 0x822c6f60 /
+    0x822c7228, FH1 0x82d32268 / 0x82d1d0d0 / 0x82d1d830 / 0x82d23568; research/cockpit.md)."""
     con.row_factory = sqlite3.Row
     car = con.execute("SELECT * FROM Data_Car WHERE lower(MediaName) = lower(?)", (name,)).fetchone()
     if car is None:
@@ -1088,6 +1240,7 @@ def _query_forza_limits(con: sqlite3.Connection, name: str) -> dict[str, float] 
         return None
     max_rpm, redline_rpm, w_mid = rpm_info
     out: dict[str, float] = {"tach": max_rpm, "redline": redline_rpm}
+    out.update(_query_fuel_and_boost(con, car["Id"], w_mid))
     dt = con.execute(
         "SELECT d.DrivetrainID, t.DrivetypeID FROM List_UpgradeDrivetrain d "
         "JOIN Data_Drivetrain t ON t.DrivetrainID = d.DrivetrainID "
@@ -1127,6 +1280,112 @@ def _query_forza_limits(con: sqlite3.Connection, name: str) -> dict[str, float] 
     if v_max_ms > 0:
         out["speed"] = v_max_ms * MPH_PER_MS
     return out
+
+
+def eval_gauge_ticks(
+    ticks: list[tuple[float, float]] | None,
+    val: float,
+    min_val: float,
+    max_val: float,
+) -> float:
+    """Forza's analog gauge tick evaluator (FM4 0x82944320, FH1 0x82dd4bd0).
+    NumTicks == 0 returns linear (val - min_val) / (max_val - min_val) (defensively
+    returning 0.0 when max_val == min_val instead of raw XEX fdivs NaN/inf).
+    Otherwise piecewise linear over [(0.0, min_val), *ticks, (1.0, max_val)] with
+    endpoint params clamped to [-1, 1] and segment fraction clamped to [0, 1] via PPC
+    fsel (FM4 0x829443e0..0x82944400, FH1 0x82dd4c90..0x82dd4cb0): on a zero-span
+    segment hi_v == lo_v, val > lo_v divides to +inf -> fsel 1.0, while val <= lo_v
+    divides to -inf or 0/0 NaN -> fsel 0.0."""
+    if not ticks:
+        return 0.0 if max_val == min_val else (val - min_val) / (max_val - min_val)
+    lo_p, lo_v = 0.0, min_val
+    i = 0
+    n = len(ticks)
+    while i < n:
+        tp, tv = ticks[i]
+        if val < tv:
+            break
+        lo_p, lo_v = tp, tv
+        i += 1
+    hi_p, hi_v = (1.0, max_val) if i == n else ticks[i]
+    lo_p = max(-1.0, min(1.0, lo_p))
+    hi_p = max(-1.0, min(1.0, hi_p))
+    if hi_v == lo_v:
+        t = 1.0 if val > lo_v else 0.0
+    else:
+        t = max(0.0, min(1.0, (val - lo_v) / (hi_v - lo_v)))
+    return lo_p + t * (hi_p - lo_p)
+
+
+def parked_gauge_param(
+    family: str,
+    ticks: list[tuple[float, float]] | None = None,
+    limits: dict[str, float] | None = None,
+) -> float | None:
+    """Derived Forza idle/operating gauge parameter for undriven cockpit needles
+    (CCar::UpdatePresentation FM4 0x82344c60..0x82344e5c / FH1 0x824d5df8..0x824d5ff4 ->
+    SetAnalogGaugeInformation FM4 0x823a4548 / FH1 0x82dd4cc0).
+    Returns None when required engine gamedb fields are unavailable (distinguishing
+    missing DB rows from confirmed NA engines) so callers do not fabricate a pose.
+    - fuel: full tank at spawn (FuelLoad=1.0 FM4 0x8281fe38, TuneGasTankFillMax=1.0 in
+      PhysicsSettings.ini -> fuel_cur = fuel_max = Data_Engine.GasTankSize).
+    - boost: idle intake gauge pressure 3.675 - 14.7 = -11.025 psi for forced-induction
+      cars (0.0 for confirmed NA engines) over [-14.7, boost_max].
+    - power: zero load at idle (0.0 HP).
+    - slots 4..13 (oiltemp, oilpressure, watertemp, volt, gaugea..f): 0.0 (zero-initialized
+      in CCarPresentation's ctor FM4 0x8294bd24 / FH1 0x82dda2e8 and never written)."""
+    fam = family.lower()
+    raw = list(ticks or [])
+    lim = limits or {}
+    if fam == "fuel":
+        fuel_max = lim.get("fuel_max")
+        if fuel_max is None or float(fuel_max) <= 0.0:
+            return None
+        return eval_gauge_ticks(raw, float(fuel_max), 0.0, float(fuel_max))
+    if fam == "boost":
+        if "has_forced_induction" not in lim or "boost_max" not in lim:
+            return None
+        has_fi = bool(lim["has_forced_induction"])
+        val = (FORZA_IDLE_INTAKE_PSI - FORZA_ATMOS_PSI) if has_fi else 0.0
+        return eval_gauge_ticks(raw, val, -FORZA_ATMOS_PSI, float(lim["boost_max"]))
+    if fam == "power":
+        return eval_gauge_ticks(raw, 0.0, 0.0, 1.0)
+    return 0.0
+
+
+def parked_needle(
+    poses: dict[str, carbin.Section],
+    gauge: Gauge | None,
+    param: float,
+) -> carbin.Section:
+    """Pose a static undriven needle at `param` as Forza's runtime does (FM4 0x8236ff50 /
+    FH1 0x8245a870: rotate the `_min` mesh linearly by `MaxRotation * param` about
+    `GaugeAxis` through `GaugePivot`). Falls back to nearest authored pose only for
+    non-rotating gauges where no rotation fit exists (e.g. FM4 NIS_510_70 sliding fuel)."""
+    import copy
+    import dataclasses
+
+    if gauge is not None:
+        deg = gauge.sweep_deg * param
+        if abs(deg) < 1e-6:
+            return gauge.rest
+
+        def turn(v: carbin.Vertex) -> carbin.Vertex:
+            return dataclasses.replace(
+                v,
+                position=rotate_about(v.position, gauge.pivot, gauge.normal, deg),
+                normal=rotate_about(v.normal, _ZERO_VEC3, gauge.normal, deg),
+            )
+
+        out = copy.copy(gauge.rest)
+        out.lod0_vertices = [turn(v) for v in gauge.rest.lod0_vertices]
+        out.lod_vertices = [turn(v) for v in gauge.rest.lod_vertices]
+        return out
+    if param >= 0.75 and "max" in poses:
+        return poses["max"]
+    if 0.25 <= param < 0.75 and "mid" in poses:
+        return poses["mid"]
+    return poses.get("min") or next(iter(poses.values()))
 
 
 def forza_dial_limits(name: str, gamedbs: list[Path]) -> dict[str, float]:
@@ -1415,6 +1674,7 @@ class CockpitFit:
     anchor_source: str = ""
     wheel_offset: tuple[float, float, float] = _ZERO_VEC3  # CockpitWheelPositionOffset (Forza +z fwd)
     wheel_rotation: float = 0.0  # CockpitWheelRotationOffset (rad)
+    parked_params: dict[str, float] = field(default_factory=dict)  # undriven needle family -> Forza idle param
 
 
 # Main-carbin sections that make a cockpit when the cockpit carbin is a stub.

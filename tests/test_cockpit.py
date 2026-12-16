@@ -1856,3 +1856,168 @@ def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
     host147 = patch_vo3d(VO3D(147, {}).build(), {542: 0.15, 583: 0.20})
     off147 = visibility.cull_offsets(host147)
     assert (0.0, 0.0, 0.30) in off147 and (0.10, 0.0, 0.20) in off147
+
+
+def test_park_mid_removed_and_eval_gauge_ticks_matches_forza():
+    # Issue #504: PARK_MID fit is replaced by Forza's exact eval_ticks (FM4 0x82944320 /
+    # FH1 0x82dd4bd0) fed with Forza's idle/operating gauge inputs.
+    assert not hasattr(cockpit, "PARK_MID") and not hasattr(cockpit.geometry, "PARK_MID")
+
+    # NumTicks == 0: linear (val - min_val) / (max_val - min_val)
+    assert abs(cockpit.eval_gauge_ticks([], 80.0, 0.0, 80.0) - 1.0) < 1e-9
+    idle_gauge = cockpit.FORZA_IDLE_INTAKE_PSI - cockpit.FORZA_ATMOS_PSI
+    assert abs(cockpit.eval_gauge_ticks([], idle_gauge, -14.7, 15.0) - (3.675 / 29.7)) < 1e-9
+    assert cockpit.eval_gauge_ticks([], 0.0, 5.0, 5.0) == 0.0
+
+    # Ticked fuel: 0..20 at GasTankSize=80 -> 1.0; 0..300 (BMW_M5E39_03) at 70.03 -> 0.2331
+    assert abs(cockpit.eval_gauge_ticks([(0.0, 0.0), (0.5, 10.0), (1.0, 20.0)], 80.0, 0.0, 80.0) - 1.0) < 1e-9
+    p_m5 = cockpit.eval_gauge_ticks([(0.0, 0.0), (0.5, 150.2), (1.0, 300.0)], 70.03, 0.0, 70.03)
+    assert abs(p_m5 - (0.5 * 70.03 / 150.2)) < 1e-6, p_m5
+
+    # Vacuum+boost (FH1 BMW_2002Turbo_73): -11.025 psi lands near tick 0 (0.19, -11.0)
+    ticks_2002 = [(0.19, -11.000006), (0.5, -5e-06), (0.769999, 8.099984), (1.0, 21.99996)]
+    p_2002 = cockpit.eval_gauge_ticks(ticks_2002, idle_gauge, -14.7, 8.085)
+    assert abs(p_2002 - 0.1887) < 1e-3, p_2002
+    # Boost-only (FH1 FER_F40_87): -11.025 psi clamps to 0.0
+    assert cockpit.eval_gauge_ticks([(0.0, 0.0), (1.0, 21.8)], idle_gauge, -14.7, 16.17) == 0.0
+    # Tesla Roadster power (negative regen ticks): 0.0 HP lands at param 0.0
+    ticks_tes = [(-1.0, -200.0), (0.0, 0.0), (0.23, 32.0), (1.0, 267.0)]
+    assert cockpit.eval_gauge_ticks(ticks_tes, 0.0, 0.0, 1.0) == 0.0
+
+    # Zero-span ticked segments match PPC fdivs + fsel (FM4 0x829443e0..0x82944400):
+    # val > lo_v -> +inf -> fsel 1.0 -> hi_p; val == lo_v -> 0/0 NaN -> fsel 0.0 -> lo_p;
+    # val < lo_v -> -inf -> fsel 0.0 -> lo_p.
+    assert cockpit.eval_gauge_ticks([(0.3, 1.0)], 2.0, 0.0, 1.0) == 1.0
+    assert abs(cockpit.eval_gauge_ticks([(0.3, 1.0)], 1.0, 0.0, 1.0) - 0.3) < 1e-9
+    assert cockpit.eval_gauge_ticks([(0.3, 0.0)], -1.0, 0.0, 1.0) == 0.0
+
+
+def test_forza_dial_limits_fuel_and_boost_and_parked_param():
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "gamedb.slt"
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE Data_Car (
+                Id INT, MediaName TEXT,
+                FrontTireWidthMM REAL, FrontTireAspect REAL, FrontWheelDiameterIN REAL,
+                RearTireWidthMM REAL, RearTireAspect REAL, RearWheelDiameterIN REAL,
+                BodyAeroLongitudinalDrag REAL, GameDragScale REAL, GameTorqueScale REAL,
+                SimPeakPower REAL
+            );
+            CREATE TABLE List_UpgradeEngine (Ordinal INT, EngineID INT, IsStock INT);
+            CREATE TABLE Data_Engine (EngineID INT, GasTankSize REAL);
+            CREATE TABLE List_UpgradeEngineCamshaft (EngineID INT, RedlineRPM REAL, TorqueCurveMaxRPM REAL, IsStock INT);
+            CREATE TABLE List_UpgradeEngineTurboSingle (
+                EngineID INT, IsStock INT, MaxScale REAL,
+                TorqueDropOffRPM0 REAL, TorqueDropOffRPM1 REAL,
+                TorqueDropOffScale0 REAL, TorqueDropOffScale1 REAL
+            );
+            CREATE TABLE List_UpgradeEngineDSC (
+                EngineID INT, IsStock INT, RedlineRPMScale REAL,
+                TorqueDropOffRPM0 REAL, TorqueDropOffRPM1 REAL,
+                TorqueDropOffScale0 REAL, TorqueDropOffScale1 REAL
+            );
+            CREATE TABLE List_UpgradeDrivetrain (Ordinal INT, DrivetrainID INT, IsStock INT);
+            CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT);
+            CREATE TABLE List_UpgradeDrivetrainTransmission (
+                DrivetrainID INT, IsStock INT, NumGears INT, FinalDriveRatio REAL,
+                GearRatio1 REAL, GearRatio2 REAL, CVTShiftTime REAL
+            );
+
+            -- Car 1: Turbo with dropoff at w_mid (Redline=7000, Max=7500 -> mid=7250 between 6000 and 8500)
+            INSERT INTO Data_Car VALUES (1, 'Turbo_Car', 225, 45, 17, 225, 45, 17, 500, 1, 1, 2000);
+            INSERT INTO List_UpgradeEngine VALUES (1, 10, 1);
+            INSERT INTO Data_Engine VALUES (10, 65.0);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (10, 7000.0, 7500.0, 1);
+            INSERT INTO List_UpgradeEngineTurboSingle VALUES (10, 1, 1.5, 6000.0, 8500.0, 1.0, 0.75);
+
+            -- Car 2: DSC supercharger with no dropoff below RPM0
+            INSERT INTO Data_Car VALUES (2, 'SC_Car', 225, 45, 17, 225, 45, 17, 500, 1, 1, 2000);
+            INSERT INTO List_UpgradeEngine VALUES (2, 20, 1);
+            INSERT INTO Data_Engine VALUES (20, 72.0);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (20, 6000.0, 6500.0, 1);
+            INSERT INTO List_UpgradeEngineDSC VALUES (20, 1, 1.4, 7000.0, 9000.0, 1.0, 0.75);
+
+            -- Car 3: NA car (MaxScale == 1.0 -> disabled by FORZA_FI_EPS)
+            INSERT INTO Data_Car VALUES (3, 'NA_Car', 225, 45, 17, 225, 45, 17, 500, 1, 1, 2000);
+            INSERT INTO List_UpgradeEngine VALUES (3, 30, 1);
+            INSERT INTO Data_Engine VALUES (30, 55.0);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (30, 7000.0, 7500.0, 1);
+            INSERT INTO List_UpgradeEngineTurboSingle VALUES (30, 1, 1.0, 6000.0, 8000.0, 1.0, 0.75);
+            """
+        )
+        con.commit()
+        con.close()
+
+        turbo = cockpit.forza_dial_limits("Turbo_Car", [db])
+        assert turbo["fuel_max"] == 65.0 and turbo["has_forced_induction"] == 1.0
+        # raw_abs = ((1.5 - 1)*2 + 1)*14.7 = 29.4 -> delta=14.7, t=(7250-6000)/2500=0.5 -> scale=0.875 -> 12.8625 psi
+        assert abs(turbo["boost_max"] - 12.8625) < 1e-5, turbo["boost_max"]
+        assert abs(cockpit.parked_gauge_param("fuel", [], turbo) - 1.0) < 1e-9
+        assert abs(cockpit.parked_gauge_param("boost", [], turbo) - (3.675 / (12.8625 + 14.7))) < 1e-6
+
+        sc = cockpit.forza_dial_limits("SC_Car", [db])
+        assert sc["fuel_max"] == 72.0 and sc["has_forced_induction"] == 1.0
+        # w_mid=6250 <= rpm0=7000 -> sc0=1.0 -> ((1.4-1)*2)*14.7 = 11.76 psi
+        assert abs(sc["boost_max"] - 11.76) < 1e-5, sc["boost_max"]
+
+        na = cockpit.forza_dial_limits("NA_Car", [db])
+        assert na["fuel_max"] == 55.0 and na["has_forced_induction"] == 0.0 and na["boost_max"] == 0.0
+        assert abs(cockpit.parked_gauge_param("boost", [], na) - 1.0) < 1e-9
+        assert cockpit.parked_gauge_param("oiltemp", [], na) == 0.0
+        assert cockpit.parked_gauge_param("watertemp", [], na) == 0.0
+        assert cockpit.parked_gauge_param("volt", [], na) == 0.0
+        assert cockpit.parked_gauge_param("power", [(0.0, 0.0), (1.0, 1000.0)], na) == 0.0
+
+        # Missing engine DB row (e.g. DLC car queried against disc-only FM4 DB) returns None
+        # instead of silently falling back to full fuel or a confirmed NA engine.
+        missing = cockpit.forza_dial_limits("AUD_2_SportQuattro_86", [db])
+        assert missing == {}
+        assert cockpit.parked_gauge_param("fuel", [(0.0, 0.0), (1.0, 300.0)], missing) is None
+        assert cockpit.parked_gauge_param("fuel", [], missing) is None
+        assert cockpit.parked_gauge_param("boost", [], missing) is None
+        assert cockpit.parked_gauge_param("boost", [(0.0, -11.0), (1.0, 15.0)], missing) is None
+        assert cockpit.parked_gauge_param("power", [(0.0, 0.0), (1.0, 1000.0)], missing) == 0.0
+
+
+def test_parked_needle_rotates_linearly_and_handles_non_rotating_sliding_gauge():
+    min_sec = _needle_pose("boost_min", -120)
+    mid_sec = _needle_pose("boost_mid", 0)
+    max_sec = _needle_pose("boost_max", 120)
+    g = cockpit.Gauge("boost", (0.3, 0.7, -0.7), (0.0, 0.0, -1.0), 240.0, min_sec)
+    poses = {"min": min_sec, "mid": mid_sec, "max": max_sec}
+
+    # param == 0 returns exact rest pose without copying
+    assert cockpit.parked_needle(poses, g, 0.0) is min_sec
+    # param == 0.5 rotates by +120 deg onto mid_sec
+    at_half = cockpit.parked_needle(poses, g, 0.5)
+    for v_got, v_exp in zip(at_half.lod0_vertices, mid_sec.lod0_vertices):
+        assert math.dist(v_got.position, v_exp.position) < 1e-6
+    # param == 0.25 rotates by +60 deg
+    at_q = cockpit.parked_needle(poses, g, 0.25)
+    q_exp = _needle_pose("boost_q", -60)
+    for v_got, v_exp in zip(at_q.lod0_vertices, q_exp.lod0_vertices):
+        assert math.dist(v_got.position, v_exp.position) < 1e-6
+
+    # Non-rotating gauge (gauge=None, e.g. NIS_510_70 sliding fuel ribbon) picks nearest pose
+    assert cockpit.parked_needle(poses, None, 1.0) is max_sec
+    assert cockpit.parked_needle(poses, None, 0.5) is mid_sec
+    assert cockpit.parked_needle(poses, None, 0.0) is min_sec
+
+
+def test_fit_gauge_recovers_sweep_when_mid_pose_reorders_vertices():
+    # Regression for FM4 EAG_Talon_98 boost: mid pose reverses vertex order relative to min/max,
+    # causing min->mid/mid->max point-matched rotation to land +271.5 deg off with a shifted pivot.
+    min_sec = _needle_pose("boost_min", 45)
+    mid_sec = _needle_pose("boost_mid", 0)
+    max_sec = _needle_pose("boost_max", -45)
+    mid_sec.lod0_vertices = list(reversed(mid_sec.lod0_vertices))
+    g = cockpit.fit_gauge("boost", {"min": min_sec, "mid": mid_sec, "max": max_sec})
+    assert g is not None
+    assert abs(g.sweep_deg - (-90.0)) < 0.2, g.sweep_deg
+    assert math.dist(g.pivot, (0.3, 0.7, -0.7)) < 1e-3
