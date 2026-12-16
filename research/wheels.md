@@ -290,13 +290,15 @@ disc swatch, including the rear cap. For example, on the 370Z front the 32-point
 is at 107.70–107.71 mm. The disc gets the 158 `brake` triangles, down from 242 when
 the centroid cut crossed the hub. On the Veyron SS it gets 350 instead of 450.
 
-50 of those 459 axles use `plain_rotor`. Take the axial extent of each part from its
-own triangles. The two cylinders meet at the outer radius of the shared vertices,
-preserving the hub's radial extent. Keep generated faces with their part, including
-the disc's inner wall. The old stand-in left an open annulus between the hat and disc.
-On the Ibiza Cupra front (9,410 source triangles) both now meet at 77.92 mm, on the
-250 GTO front at 74.92 mm. The Ibiza rear retains the fallback because the hub extends
-past the joint.
+50 of those 459 axles use `plain_rotor`. Take the disc's axial extent and the hat's
+outboard face from each part's own triangles (the hat cylinder terminates at the disc's
+front face rather than extending behind the disc, differing from the source hub's rear
+extent on 35 of the 50 simplified axles by up to 18.48 mm). The two cylinders meet at
+the outer radius of the shared vertices, preserving the hub's radial extent. Keep
+generated faces with their part, including the disc's inner wall. The old stand-in left
+an open annulus between the hat and disc. On the Ibiza Cupra front (9,410 source
+triangles) both now meet at 77.92 mm, on the 250 GTO front at 74.92 mm. The Ibiza rear
+retains the fallback because the hub extends past the joint.
 
 Against `39f887e0`, 416 axle sections on 248 cars change (230 front, 186 rear). 43
 already had the same split. All 962 outside the rule retain identical positions,

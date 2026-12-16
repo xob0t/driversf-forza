@@ -446,7 +446,7 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
 # don't turn, are left out.
 ROTOR_CARBINS = {"front": "rotorLF_LOD0.carbin", "rear": "rotorLR_LOD0.carbin"}  # port_car.extract_brakes
 BRAKE_ROTOR_SECTION = "dsf_brake_rotor"
-BRAKE_ROTOR_MAX_TRIANGLES = 2000  # TODO(fit, #524): a budget (the 90th percentile), no engine limit
+BRAKE_ROTOR_MAX_TRIANGLES = 2000  # TODO(fit, #524): a budget, no engine limit (90th pct is 2,471)
 # TODO(fit, #524): without a distinct hub/disc joint, neither the centroid distribution nor
 # the extent of the whole caliper identifies the friction ring. See research/wheels.md.
 ROTOR_RING = 0.6  # share of the rotor's radius where the friction ring starts
