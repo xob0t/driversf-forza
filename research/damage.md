@@ -152,7 +152,8 @@ stride-20 needle buffers with VDCL name hash `0x75FAD367` `DASHBOARD_INSTRUMENT`
     mirrored partner vertices for side test/crush/box; centred record e.g. host 278 exhaust takes
     either side; fallback chassis). Fixed floating/paired mirrors on S2000/RX-7 and paired
     headlights/exhausts across 7 of 8 affected testdrive cars (confirmed-runtime).
-  - `glass<suffix>` and `lexan<suffix>` (`damage.host.glass_name`, #411): `glassF`/`lexanF` ->
+  - `glass<suffix>` and `lexan<suffix>` (`forza_materials.glass_name`, re-exported by `damage.host`;
+    #411): `glassF`/`lexanF` ->
     front glass record (role 8), `glassR`/`lexanR` -> rear glass record (else hatch/boot/chassis
     majority), `glass*HL`/`lexan*HL` -> headlight record, `*TL` -> tail-lamp majority, side glass
     -> door or chassis. `forza2dsf.interior_glass_skin` shares this mapping. Before #411, 430
@@ -349,39 +350,50 @@ car-to-car contacts. Rest height (<= 0.2 mm), 0–60/braking handling, and 100 m
 (Furai) are unaffected; `gameVehicle.height` follows hull top. Roster (573 cars): body protrusion
 > 0.25 m past hull drops from 73 front / 103 rear cars to 3 / 0.
 
-### The other readers of glass names (issue #439, 2026-10-31)
+### The other readers of glass names (issue #439, updated 2026-12-16)
 
 `glass_name` moved to `forza_materials` (`damage.host` re-exports it). It is now
 also used by the bonnet camera (`vehicle_cameras.forza_windscreen`), the glass
 crack slots (`glass.slot_for`: the lookup goes through it, and groups keep the
 section's own name), the lamp-cover check (`dsf_materials.lamp_cover`,
 `WINDOW_SECTIONS`), the head lamp sections (`lights.HEAD_SECTION`), the
-side-glass door count (`host_select._carbin_doors`) and render_compare's window
-and lamp regions (`forza_render`).
+side-glass door count (`host_select._carbin_doors_from_car`) and render_compare's
+window and lamp regions (`forza_render`).
 
-Built before (master e8e0c1b) and after, the 90 cars with a lexan section
-(`out/i439/before`, `out/i439/after`; `out/i439/compare.py`):
+Full-roster audit on master `d99e5b4d` (721 cached cars: 573 disc + 148 FM4 DLC;
+**121 cars** have a `lexan*` section — 90 disc + 31 DLC):
 
 | | Before | After |
 | --- | --- | --- |
-| Bonnet camera kept from the host | 82 cars | 17 |
-| Interior glass window groups | 989 | 571 |
-| Exterior glass triangles on another slot or UV | | 17,325 of 46,708, on 78 cars |
-| Lamps (function, side, triangles) | | unchanged on all 90 |
-| Doors counted from side glass (simulated, `out/i439/doors.py`) | | unchanged on all 90 |
+| Bonnet camera kept from the host (121 lexan cars; 90 disc) | 106 (82 disc) | 21 (17 disc) |
+| Interior glass window groups (cockpit LOD 0, post-#608) | 920 (481 donor-matched) | 448 (335 donor-matched), on 106 cars |
+| Exterior glass triangles on another slot or UV (LOD 1) | | 23,472 of 70,566, on 102 cars |
+| Lamps (function, side, triangles) | | unchanged on all 121 |
+| Host pick from side-glass door count (`_carbin_doors_from_car`) | | unchanged on all 90 disc; 1 DLC change (`HYU_VelosterRMR_11`: `None -> 2`, host 127 -> 274) |
 
-65 cars now place the bonnet camera on their own windscreen (median 0.20 m from
-the host's spot; up to 0.99 m on the Toyota GT-One). The FG Falcon #19's lexanF
-is all of its glazing in one section, so its windscreen centre fell inside the
-cabin: `bonnet_position`'s rays hit 0.12 m above and 0.21 m ahead, which no
-glassF car does (0 of 482). Such a placement now keeps the host's camera
-(`kept: blocked`). Of the 16 others still on the host's camera, 12 have no windscreen to place from: open prototypes, or a small
-one-sided deflector pane called lexanF (FLM09 Corvettes, ARX-02a, Panoz LMP).
-The other 4 are the GT-R GT500s, whose lexanF is two halves with a 2 cm gap on
-the centre line, so `windscreen_centre`'s centre-line rays miss it (#450).
-No lexan window section holds `lights_glass`, so the lamp-cover check changes
-nothing on the roster; lexan head lamp covers hold no reflectors, and no car
-gains or loses a lamp.
+- **Bonnet camera:** 86 cars (65 disc + 21 DLC) now place it on their own
+  windscreen (median 0.175 m all / 0.197 m disc from the host's spot; max 0.988 m
+  on disc for `TOY_3_GT1_99`, and 1.428 m on DLC `LOT_Eleven_56` whose asymmetric
+  single-side aero screen touches `x = 0` at the rear edge, #714). Two cars trip
+  `bonnet_position`'s blocked-ray guard (`above` within 2 m or `ahead` within
+  1.5 m) and keep the host's camera (`kept: blocked`): `FOR_19_FGFalcon_11`
+  (disc: `lexanF` holds all its glazing, hitting `above` 0.12 m and `ahead`
+  0.21 m) and `AUD_3_R18TDI_11` (DLC `glassF` car with `lexanLHL`/`RHL`, hitting
+  `body` `ahead` 0.29 m; the only `glassF` car of 614 across disc+DLC, 0 of 482
+  disc). Of the 19 other lexan cars staying on the host's camera, 15 are open
+  prototypes or small deflectors without a centre-line windscreen (12 disc +
+  3 DLC: `AUD_2_R15_11`, `POR_16_RSSpyder_08`, `POR_7_RSSpyder_08`) and 4 are
+  the GT-R GT500s whose `lexanF` has a 2 cm gap on `x = 0` (#450).
+- **Lamp-cover and head-lamp checks:** no lexan window section holds
+  `lights_glass`, and lexan head lamp covers hold no reflectors, so no car gains
+  or loses a lamp.
+- **Confirmed-runtime (VM):** paired runs `vm1-20261216-235616` (before) and
+  `vm1-20261217-000114` (after) on `TOY_3_GT1_99`, `JOS_JT1_10`, `KOE_CCGT_08`,
+  `HOL_88_CommodoreVE_11`, and `FOR_19_FGFalcon_11`. GT-One, JT1, CCGT, and
+  Commodore VE #88 bonnet views move out of the roof/cabin/wiper onto clear
+  forward views; FG Falcon #19 keeps host 189's camera unchanged; damaged lexan
+  windscreens crack/shatter as one pane (removing the CCGT's floating mid-glass
+  cockpit shards).
 
 ## Risks and open questions
 
