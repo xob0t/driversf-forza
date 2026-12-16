@@ -37,15 +37,15 @@ from dsfforza.formats import carbin
 # CUT_TOLERANCE is half a source texel: marching squares runs on the midpoints between
 # adjacent texel centres, so 0.5 texels is the discrete mask's sampling half-width (tol 0
 # retains every 1-texel staircase corner and pushes 110/721 exteriors and 6/721 full
-# entries past port_car.STATIC_READ_BUFFER 0x280000). Scaling by max(1, LOD - 1) past
-# LOD 2 keeps all 721 full entries (LODs 3-5, where Forza decimates body geometry while
-# badge quads keep full 1024x1024 UV coverage) under STATIC_READ_BUFFER 0x280000 (without
-# it, 4 cars exceed 0x280000 by up to +468 KiB on AST_DBR1_58 and degrade body LODs; LOD 3
-# at 1.0 source texel is half a 512x512 DSF chassis texel).
+# entries past port_car.STATIC_READ_BUFFER 0x280000).
+# TODO(fit, #530): scaling tolerance by max(1, LOD - 1) past LOD 2 is still a fitted
+# budget rule: constant 0.5 overflows port_car.STATIC_READ_BUFFER (0x280000) on 4/721
+# full entries (up to +468 KiB on AST_DBR1_58), but max(1, LOD - 1) is not yet derived
+# from Forza's LOD decimation or aligned entry packing.
 CUT_MIN_HIDDEN = 0.0
 CUT_MIN_TEXELS = 1
 CUT_TOLERANCE = 0.5  # texels (source atlas): outline simplification at LOD 0 to 2,
-# x (LOD - 1) beyond (LOD 3: 1.0, LOD 4: 1.5, LOD 5: 2.0; the full entry's far LODs)
+# x max(1, LOD - 1) beyond (LOD 3: 1.0, LOD 4: 1.5, LOD 5: 2.0; TODO(fit, #530))
 MASK_MARGIN = 2.0  # texels of the mask kept beyond a triangle's edges before clipping
 ALPHA_PASS = 128  # Forza's alpha test drops texels under half alpha (forza-materials.md)
 
@@ -518,6 +518,9 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
             except (FileNotFoundError, OSError):
                 subs.append(sub)
                 continue
+            if width <= 0 or height <= 0:
+                subs.append(sub)
+                continue
             import numpy as np
 
             ap_key = (m.family, id(rgba))
@@ -545,12 +548,14 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
 
             has_accel = _accel.load() is not None
             tol = CUT_TOLERANCE * max(1, sub.lod - 1)
+            # Keep 0.5 / (width * height) fallback when CUT_MIN_HIDDEN == 0 so older
+            # prebuilt _accel DLLs without the passed_n == inside_n check still skip
+            # all-passing triangles.
+            accel_min_hidden = CUT_MIN_HIDDEN or 0.5 / (width * height)
             for t0, t1, t2 in t_arr.tolist():
                 pts = [(u_l[t0], v_l[t0]), (u_l[t1], v_l[t1]), (u_l[t2], v_l[t2])]
                 if has_accel:
-                    res = _accel.cutout_tri(
-                        alpha_pass, pts, tol, CUT_MIN_HIDDEN or 0.5 / (width * height), CUT_MIN_TEXELS, MASK_MARGIN
-                    )
+                    res = _accel.cutout_tri(alpha_pass, pts, tol, accel_min_hidden, CUT_MIN_TEXELS, MASK_MARGIN)
                     if res is not None:
                         inside, passed, fallback, out_tris = res
                         if inside == 0:

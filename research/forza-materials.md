@@ -127,12 +127,15 @@ with `< 20%` hidden), removing opaque fringes up to 431 cm² (`KEN_T440_12` `bod
 triangles at LOD 1): `tol = 0.0` has 0.000% FN / 0.000% FP; `tol = 0.5` has 0.103% FN / 0.450% FP
 with 41% fewer triangles; `tol = 0.75` jumps 12.5x to 1.284% FN / 0.613% FP.
 
-Roster geometry cost (721 cars; worst-case MDXN bytes `6 * dTris + 32 * dVerts` at stride 32):
+Roster geometry cost (721 cars; unaligned raw MDXN geometry estimate `6 * dTris + 32 * dVerts` at
+stride 32; actual packed aligned MDXN deltas can be slightly larger — e.g. `AST_DBR1_58`'s same-cabin
+exterior MDXN grew `0x24b800 -> 0x2bb800`, +448 KiB vs +434.3 KiB raw estimate, and its final fallback
+to `0x203000` is confirmed):
 
-| Variant | Exterior LOD 1 (cars / tris / med / max KiB) | Full LODs 3+4+5 (cars / tris / med / max KiB) | Over `STATIC_READ_BUFFER` (`0x280000`) |
+| Variant | Exterior LOD 1 (cars / tris / med / max KiB) | Full LODs 3+4+5 (cars / tris / med / max KiB) | Est. over `STATIC_READ_BUFFER` (`0x280000`) |
 | --- | --- | --- | --- |
-| Old (`0.2`, `8`, `0.75 * lod`) | 591 / 585k / 15.4 / 657.7 (`FER_330P4_67`) | 697 / 768k / 31.9 / 554.6 (`AUD_2_SportQuattro_86`) | baseline (0 full, 0 ext step-downs) |
-| **Derived (`0`, `1`, `0.5 * lod`)** | 632 / 1,227k / 39.1 / 864.8 (`FER_330P4_67`) | 700 / 943k / 40.0 / 659.0 (`AUD_2_SportQuattro_86`) | **0 full** (max `DEL_DMC12_82` `0x27a888`); 49 ext step `chase_cabin` only (0 rotor/LOD loss) |
+| Old (`0.2`, `8`, `0.75 * max(1, lod - 1)`) | 591 / 585k / 15.4 / 657.7 (`FER_330P4_67`) | 697 / 768k / 31.9 / 554.6 (`AUD_2_SportQuattro_86`) | baseline (0 full, 0 ext step-downs) |
+| **New (`0`, `1`, `0.5 * max(1, lod - 1)`)** | 632 / 1,227k / 39.1 / 864.8 (`FER_330P4_67`) | 700 / 943k / 40.0 / 659.0 (`AUD_2_SportQuattro_86`) | **0 full** est. (max `DEL_DMC12_82` `0x27a888`); 49 ext projected to step `chase_cabin` (0 rotor/LOD loss projected; not packed for all 721) |
 | Constant `0.5` (no LOD scale) | same as above | 700 / 2,183k / 95.8 / 1,451.4 (`AST_DBR1_58`) | **4 full** (`AST_DBR1_58` +468 KiB -> `4:4,8:5,16:5` no rotors; Sport quattro, Country Squire, DMC-12 -> `4:4,8:4,16:5` no rotors) |
 | Exact `0.0` (no simplification) | 632 / 2,127k / 65.1 / 1,485.1 (`AST_DBR1_58`) | 700 / 3,867k / 172.8 / 2,492.0 (`AST_DBR1_58`) | **6 full** (up to +1.5 MiB), **110 ext** |
 
@@ -140,9 +143,10 @@ Engine limits (`spool-limits.md`): cutout replaces triangles in place so NONR (`
 DRSP children (`1100`), graphics pool (`1872`/`32768` nodes), and draw queue (`16384`/frame) add 0;
 max badge vertex delta is 23,483 (`FER_330P4_67`, well below 16-bit 65,536, and `add_geometry`
 splits at 65,533). The binding build check is `port_car.STATIC_READ_BUFFER` (`0x280000`), which
-requires `tol = 0.5` (over `0.0`) and `x max(1, LOD - 1)` past LOD 2 (where Forza decimates body
-meshes by `1.8x`/`2.3x`/`5.3x` linear scale at LODs 3/4/5 while badge quads keep full 1024² UVs;
-LOD 3's 1.0 source texel equals half a 512² DSF chassis texel).
+rules out `tol = 0.0` and constant `0.5` at far LODs (where Forza decimates body meshes by
+`1.8x`/`2.3x`/`5.3x` linear scale at LODs 3/4/5 while badge quads keep full 1024² UVs). Why the
+far-LOD multiplier is `max(1, LOD - 1)` rather than a rule derived from decimation or entry packing
+stays open in #530.
 
 ### Badge plates: fitted-rule audit (2026-12-16)
 
@@ -155,7 +159,7 @@ LOD 3's 1.0 source texel equals half a 512² DSF chassis texel).
 | `CUT_MIN_HIDDEN` | 0.0 (`passed < inside`) | derived | Forza's alpha test hides every texel `< 128`; every partially-hidden triangle is cut (#530) | |
 | `CUT_MIN_TEXELS` | 1 | derived | cut any triangle with `>= 1` passing and `>= 1` hidden texel centre inside (#530) | |
 | `CUT_TOLERANCE` | 0.5 texels | derived | half-texel sampling width of marching squares on the 1-texel lattice (0.10% FN vs 1.28% at 0.75; `tol = 0` pushes 110 ext / 6 full past `0x280000`, #530) | |
-| `x max(1, LOD - 1)` past LOD 2 | 1.0 / 1.5 / 2.0 texels at LOD 3 / 4 / 5 | budget | keeps 721/721 full entries under `port_car.STATIC_READ_BUFFER` (`0x280000`; without it 4 cars degrade full LODs and drop brake rotors); LOD 3's 1.0 source texel = 0.5 DSF 512² texel (#530) | |
+| `x max(1, LOD - 1)` past LOD 2 | 1.0 / 1.5 / 2.0 texels at LOD 3 / 4 / 5 | fit | constant `0.5` overflows `port_car.STATIC_READ_BUFFER` (`0x280000`) on 4/721 full entries, but `max(1, LOD - 1)` itself is not derived from Forza's LOD decimation or aligned packing | #530 |
 | `MASK_MARGIN` | 2 texels | numeric | keeps neighbouring triangle pieces meeting on shared edges | |
 
 (`chassis_variants.py` has no fitted rules: chassis record type 5 and part-0 copies are vanilla's.)
@@ -399,9 +403,9 @@ Z4 sDrive28i 0.940). Confirmed in game via `deck` probe view on F50, F40, and F4
 
 ## Open
 
-1. **Real alpha-test material:** Exterior badges are currently cut as geometry (`cutout.py`, +45 KB
-   avg MDXN). The interior Dials material (`g_hAlphaTestRefValue`) is a candidate template for a
-   zero-geometry alpha-test material.
+1. **Real alpha-test material:** Exterior badges are currently cut as geometry (`cutout.py`, median
+   39 KiB ext / 40 KiB full MDXN, up to 865 KiB). The interior Dials material (`g_hAlphaTestRefValue`)
+   is a candidate template for a zero-geometry alpha-test material.
 2. **Damage textures:** `damage.xds` / `damagelights.xds` and DSF's damage decal path.
 3. **`.fxobj` technique tables:** Parsing technique -> pixel shader -> sampler tables would make
    custom-shader atlas selection and `PaintScale`/`PristinePaintScale` authoritative, and clarify

@@ -817,7 +817,7 @@ DSFF_API int64_t dsff_cutout_tri(
         }
     }
 
-    if (inside_n < cut_min_texels || passed_n == 0 ||
+    if (inside_n < cut_min_texels || passed_n == 0 || passed_n == inside_n ||
         static_cast<double>(inside_n - passed_n) < cut_min_hidden * static_cast<double>(inside_n)) {
         std::free(padded);
         return 0;
