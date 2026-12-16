@@ -228,8 +228,8 @@ source texture lacks interpolation or compression artefacts.
   engine picture together even across triangles that cover only one colour. As in
   `Texturing._art_swatch`, round the mean scaled colour. A picture whose mean maps to
   the shared trim cell is `dsf_trim_detail`, otherwise `dsf_trim_art`.
-- Flat charts with distinct endpoints get separate `dsf_trim_grey` subsections and
-  colour cells. A swatch uses one colour for the subsection. For a match to the
+- Flat charts get separate `dsf_trim_grey` subsections for each distinct solid
+  colour. A swatch uses one colour for the subsection. For a match to the
   shared block (R 24 replicated to RGB, endpoint 3/6/3), leave the triangle on shared
   trim unless gloss requires a cell (`dsf_trim_gloss`). Every moved subsection retains
   the source technique for `Texturing._plan_gloss`.
@@ -248,6 +248,54 @@ in both full and exterior entries of 150 vanilla vehicles (shared chassis textur
 for 20.5%, 17.5%, 14.5% and 11.4% of area. R 24's neighbours are 21 and 26. Nearest
 vanilla grey alone would ignore chroma. Comparing the encoded RGB endpoints also
 distinguishes a coloured swatch from grey, and avoids a fitted brightness cutoff.
+
+**Roster check (#508, exterior LOD 1).** Load each of 721 cached cars (175 FH1, 546
+FM4, preferring FH1 for duplicate names), cut alpha-tested meshes, split trim and
+run `Texturing.plan` on the body without wheels or the lens bake. Compare to
+`8f0fbdd6` by section, material and index list. 720 layouts change. The remaining
+`ASC_KZ1R_12` has all 2,786 eligible triangles rejected by the sample/alpha test.
+All textured and swatch trim inputs resolve to nodamage. No Lights-family trim,
+`engine` or `cage` reaches the pass at this LOD. `misc2`, `matt_colors`,
+`rubber_trime` and other names absent from the effect tables have no proven binding.
+
+Before visibility, 17,865 textured charts vary at solid-block precision, 30,297
+are flat colours different from shared trim, 628 match it and 576 match but need
+gloss. The corresponding flat swatch counts are 2,931, 47 and 44 subsections.
+The existing `fm.resolve` swatch rule is a limitation here. In 256 swatch
+subsections on 118 cars the opaque samples span more than one endpoint, but the atlas
+planner still assigns one colour. Across both kinds 59,460 triangles fail the
+sample/alpha test. After visibility, before applying the atlas budget:
+
+| LOD 1 triangles | Before | After |
+| --- | ---: | ---: |
+| Picture (art + detail) | 242,173 | 467,553 |
+| Flat colour | 88,072 | 1,396,970 |
+| Gloss fallback class | 1,154,479 | 43,208 |
+| Inferred chrome | 106,653 | 0 |
+| Total moved off shared trim | 1,591,377 | 1,907,731 |
+
+The gloss class alone does not count gloss on pictures and other colour cells.
+The planner assigns gloss to 1,365,190 then 1,157,246 trim triangles. In particular,
+290,127 previously moved `rubber_trim` triangles lose the body atlas path. Their
+shader uses a constant colour and dirt. Shared trim still omits their specular.
+
+Median solid cells per car rise from 6 to 8. Final uniform scale drops on 251 cars,
+stays equal on 341 and rises on 129. The median paired ratio is 1.000, the minimum
+0.879 (`AST_V12Zagato_12`). The 90% check compares each car with its own flattened
+layout before floors, so it cannot bound this ratio between versions. Flat fallback
+goes from 550 subsections (28,029 triangles on 106 cars) to 1,049 (135,782 on 156).
+83 cars gain a fallback and 33 lose one.
+
+**Budget.** Estimate the change per exterior from each subsection's unique vertices
+(28 bytes plain or 32 gloss/chrome) plus six index bytes per triangle and about
+12 KiB per extra gloss material. Apply the delta to the 721 historical packed
+exteriors. The largest projected MDXN is 2,603,740 bytes and VEHC 2,616,028 bytes.
+No estimate crosses the MDXN limit (0x2c0000) or static read buffer (0x280000).
+This omits alignment, subsequent mesh splits and merges, and changes in other parts.
+An extra build of the closest car (`AST_VantageV600_98`) passes archive lint at
+0x27b800 MDXN and 0x27e000 VEHC, with 8 KiB buffer space left. The six paired
+builds (Veyron, Crossfire, GTA, Cougar Eliminator, Volt and F40) all pass archive
+lint. Their packed exterior MDXNs shrink by 4–28 KiB and interiors stay unchanged.
 
 **Confirmed-runtime, VM 2.** With palette 0, the Veyron's roof scoops and Crossfire's
 wing strakes should retain their shading without the near-white sky reflection of
@@ -281,8 +329,8 @@ microcode:
   SpecularColor (c125)`. No `N.L` or texel factor. Same Phong form as DSF's `(R.V)^g_hSpecularPower`
   (not Blinn `(N.H)^p`).
 - **Technique -> race pixel shader (#508; FH1 254 techniques, FM4 196; compare the first colour pass
-  where present in each game):** which samplers and constants the shader has, not Normal.xml's parameters, says
-  what a technique draws (Normal.xml gives `misc` a `PaintColor` its shader doesn't have):
+  where present in each game).** Follow the shader's sampler bindings and constant reads.
+  Normal.xml gives `misc` a `PaintColor` its shader doesn't have.
 
   | Techniques | FH1 / FM4 shader | `baseSampler` | Texel scale | Texel alpha |
   | --- | --- | --- | --- | --- |
@@ -305,6 +353,13 @@ microcode:
   | `chrome*`, `lights_chrome` | `0x96898`... / `0x206a4`... | no | — | `ChromeDiffuseScale`, `CubeScale` (cube map at every angle) |
   | `mirrorLeft/Middle/Right` | `0x9fc44`... | no | — | `mirrorSamplerDefault` (render target) |
 
+  - In both games, `misc`, `race_kit_red`, `cage`, `weatherstrip` and `frame` have
+    `FresnelScalar` and `SpecularAmount` in the pixel shader. Of the other 16 body
+    sampler trim techniques, 13 have only `SpecularAmount` of these two and `mottled`,
+    `cloth`, `cloth2` have neither. The car's constants can turn these terms down to
+    zero. None of these 21 shaders has `CubeScale` or `ChromeDiffuseScale`. The five
+    body chrome techniques have both. `CubeScale` alone does not imply chrome
+    (FH1 `numplate` has it too).
   - `forza_materials.texel_scale` follows the shader: `PaintScale` for `TEXEL_PAINT_SCALE`
     (`misc`, `plastic*`, `embossed_plastic*`, `matte*`; a car's `PristinePaintScale` on them, e.g.
     the Volt's `plastic2` 0.6, is not read), none for `TEXEL_UNSCALED` (`dullplastic`, `mottled`,
