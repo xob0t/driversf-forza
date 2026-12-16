@@ -302,18 +302,19 @@ TORQUE_FIT = (14.735, 0.621)  # TODO(fit, #516)
 # Inertia p15..p17 = k x the box inertia of Forza's BlockDim and mass: k the median ratio of
 # Reflections' values to the box over the 48 vanilla/Forza pairs (an authored domain,
 # AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",
-# #518): refitted without each pair's model, k moves 2.294..2.302 / 2.344..2.359 /
-# 2.698..2.700, and the held-out |log error| has median 0.066 / 0.053 / 0.095 against
-# 0.19 / 0.19 / 0.12 for the host's values, 0.12 / 0.10 / 0.10 for host x mass and
-# 0.83 / 0.86 / 0.99 for Forza's plain box (k = 1); nearer than the host on 35 / 38 / 30.
+# #518): refitted without each pair's model, k moves 2.294..2.302 / 2.359..2.363 /
+# 2.698..2.700, and the held-out |log error| has median 0.060 / 0.043 / 0.095 against
+# 0.18 / 0.18 / 0.13 for the host's values, 0.11 / 0.10 / 0.10 for host x mass and
+# 0.83 / 0.86 / 0.99 for Forza's plain box (k = 1); nearer than the host on 37 / 39 / 30.
 INERTIA_K = (2.30, 2.36, 2.70)
 CURVE_SCALE = (0.92, 0.87)
 CLAMP = {522: (0.5, 0.87), 523: (0.53, 0.78), 524: (0.38, 0.75), 371: (0.15, 0.3)}
 # Forza's front weight clamped to the vanilla fleet's 5..95% range (137 cars: 0.420..0.575):
 # rule CZ (p32) and rule W (p345, p505). Held out (research/handling.md, "Held-out
-# validation of the handling fits", #519): on the 14 of 48 pairs whose Forza front weight
-# lies outside it, the clamped value is nearer Reflections' on 12 / 11 / 12 (p345 / p505 /
-# p32), mean |error| 0.025 / 0.12 / 0.080 against 0.045 / 0.18 / 0.14 unclamped.
+# validation of the handling fits", #519): on the 14 of 48 pairs where 0.42..0.58 binds,
+# the shipped clamp is nearer Reflections' on 13 / 11 / 12 (p345 / p505 / p32), mean |error|
+# 0.028 / 0.127 / 0.084 against 0.045 / 0.181 / 0.141 unclamped (fold 5..95% binds on 19
+# pairs: nearer on 16 / 13 / 16, mean |error| 0.025 / 0.109 / 0.076 vs 0.040 / 0.156 / 0.122).
 FRONT_WEIGHT_CLAMP = (0.42, 0.58)
 # Scaled by the mass ratio (new / host): the vanilla fleet keeps these roughly
 # proportional to mass (p368 = 0.65 x mass, IQR 11%), so scaling keeps the host's

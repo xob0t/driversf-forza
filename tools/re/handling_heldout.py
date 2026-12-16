@@ -118,9 +118,9 @@ class Study:
         self.reuse = reuse
         self.fleet, self.dbs, self.pairs = load()
         self.pids = loo_pids(self.fleet)
-        self.scales = {pid: D._scale(D.fit_set(self.fleet), pid) for pid in self.pids}
         self._ctx: dict[tuple, D.Context] = {}
         self._fleets: dict[frozenset, dict] = {}
+        self._scales: dict[frozenset, dict[int, float]] = {}
         self.out: dict = {"pairs": len(self.pairs)}
 
     def truth(self, p: Pair) -> dict[int, float]:
@@ -131,21 +131,29 @@ class Study:
             self._fleets[excl] = {k: v for k, v in self.fleet.items() if k not in excl}
         return self._fleets[excl]
 
+    def fold_scales(self, excl: frozenset[int]) -> dict[int, float]:
+        if excl not in self._scales:
+            rows = D.fit_set(self.fold_fleet(excl))
+            self._scales[excl] = {pid: D._scale(rows, pid) for pid in self.pids}
+        return self._scales[excl]
+
     def context(self, p: Pair, excl: frozenset[int] = frozenset()) -> D.Context:
-        """The leave-one-out context of pair p with the vanilla IDs `excl` (an outer fold's
-        model) gone from the fleet as well."""
-        key = (p.sid, excl)
+        """The leave-one-out context of pair p with both `p.group` and `excl` (an outer
+        fold's model) removed from the fleet, so regressions and donor-distance scales never
+        see either held-out model."""
+        hide = excl | p.group
+        key = (p.sid, hide)
         if key not in self._ctx:
-            fleet = self.fold_fleet(excl)
+            fleet = self.fold_fleet(hide)
             order = [i for i in p.order if i in fleet]
-            self._ctx[key] = D.context(order[0], p.media, fleet, order, exclude=p.group, car=p.car, dbs=self.dbs)
+            self._ctx[key] = D.context(order[0], p.media, fleet, order, exclude=hide, car=p.car, dbs=self.dbs)
         return self._ctx[key]
 
     def host(self, p: Pair) -> dict:
         return self.fleet[p.order[0]]
 
-    def err(self, pid: int, val: float, truth: dict[int, float], scales: dict | None = None) -> float:
-        return min(abs(val - D.value(truth, pid)) / (scales or self.scales)[pid], 10.0)
+    def err(self, pid: int, val: float, truth: dict[int, float], scales: dict[int, float]) -> float:
+        return min(abs(val - D.value(truth, pid)) / scales[pid], 10.0)
 
     # --- #518: inertia multipliers ------------------------------------------------------
 
@@ -186,7 +194,9 @@ class Study:
             res[pid] = {"full": full, "fold_min": min(ks), "fold_max": max(ks)}
             for name, vals in rows.items():
                 logs = [abs(math.log(v / t)) for v, t in zip(vals, truth)]
-                mad = [min(abs(v - t) / self.scales[pid], 10.0) for v, t in zip(vals, truth)]
+                mad = [
+                    min(abs(v - t) / self.fold_scales(p.group)[pid], 10.0) for p, v, t in zip(self.pairs, vals, truth)
+                ]
                 beats = sum(1 for v, t, h in zip(vals, truth, rows["host (H)"]) if abs(v - t) < abs(h - t))
                 print(
                     f"  {name:32s} |log ratio| {fmt(summary(logs))}; MAD error {statistics.mean(mad):.3f}; nearer than host on {beats}/{len(vals)}"
@@ -229,7 +239,7 @@ class Study:
         }
         for name, e in rows.items():
             a = [abs(x) for x in e]
-            mad = statistics.mean(min(x / self.scales[30], 10.0) for x in a)
+            mad = statistics.mean(min(x / self.fold_scales(p.group)[30], 10.0) for p, x in zip(self.pairs, a))
             beats = sum(1 for x, h in zip(a, hosts) if x < abs(h) - 1e-12)
             print(
                 f"  {name:30s} |error| m: mean {statistics.mean(a):.4f}, median {statistics.median(a):.4f}, "
@@ -353,7 +363,7 @@ class Study:
                     )
             res = {}
             for name, e in cells.items():
-                mad = statistics.mean(min(abs(x) / self.scales[pid], 10.0) for x in e)
+                mad = statistics.mean(min(abs(x) / self.fold_scales(p.group)[pid], 10.0) for p, x in zip(self.pairs, e))
                 print(
                     f"  {name:36s} MAD error {mad:.3f}; |error| mean {statistics.mean(abs(x) for x in e):.4f}, median {statistics.median(abs(x) for x in e):.4f}"
                 )
@@ -362,25 +372,37 @@ class Study:
                     "mae": statistics.mean(abs(x) for x in e),
                     "median": statistics.median(abs(x) for x in e),
                 }
-            # The clamp on its own: the pairs it binds on.
-            binding = [
-                n
-                for n, p in enumerate(self.pairs)
-                if not H.FRONT_WEIGHT_CLAMP[0] <= p.car.front_weight <= H.FRONT_WEIGHT_CLAMP[1]
-            ]
-            if binding:
-                c = [abs(cells["held-out, fold 5..95%"][n]) for n in binding]
-                u = [abs(cells["held-out, no clamp"][n]) for n in binding]
-                print(
-                    f"  on the {len(binding)} pairs the clamp binds on: |error| clamped {statistics.mean(c):.4f}, "
-                    f"unclamped {statistics.mean(u):.4f}; clamp nearer on {sum(1 for x, y in zip(c, u) if x < y)}"
-                )
-                res["binding"] = {
-                    "n": len(binding),
-                    "clamped": statistics.mean(c),
-                    "unclamped": statistics.mean(u),
-                    "clamp_nearer": sum(1 for x, y in zip(c, u) if x < y),
-                }
+            # The clamp on its own: report shipped clamp and fold 5..95% clamp separately on
+            # the exact pairs each one binds on.
+            for label, key, binding in (
+                (
+                    "shipped 0.42..0.58",
+                    "held-out, shipped 0.42..0.58",
+                    [
+                        n
+                        for n, p in enumerate(self.pairs)
+                        if not H.FRONT_WEIGHT_CLAMP[0] <= p.car.front_weight <= H.FRONT_WEIGHT_CLAMP[1]
+                    ],
+                ),
+                (
+                    "fold 5..95%",
+                    "held-out, fold 5..95%",
+                    [n for n, p in enumerate(self.pairs) if not fb[n][0] <= p.car.front_weight <= fb[n][1]],
+                ),
+            ):
+                if binding:
+                    c = [abs(cells[key][n]) for n in binding]
+                    u = [abs(cells["held-out, no clamp"][n]) for n in binding]
+                    print(
+                        f"  {label} binds on {len(binding)} pairs: |error| clamped {statistics.mean(c):.4f}, "
+                        f"unclamped {statistics.mean(u):.4f}; clamp nearer on {sum(1 for x, y in zip(c, u) if x < y)}"
+                    )
+                    res[f"binding_{label}"] = {
+                        "n": len(binding),
+                        "clamped": statistics.mean(c),
+                        "unclamped": statistics.mean(u),
+                        "clamp_nearer": sum(1 for x, y in zip(c, u) if x < y),
+                    }
             out[f"pairs_{pid}"] = res
         self.out["weight"] = out
 
@@ -425,11 +447,11 @@ class Study:
             out[pid] = vals
         return out
 
-    def feel_errors(self, p: Pair, excl: frozenset[int], scales: dict) -> dict[str, float]:
+    def feel_errors(self, p: Pair, excl: frozenset[int], scales: dict[int, float]) -> dict[str, float]:
         """Weighted feel-set error of pair p for each donor configuration (host, or the
         medoid of n hosts of the car's drivetrain within y years)."""
         ctx = self.context(p, excl)
-        fleet = self.fold_fleet(excl)
+        fleet = self.fold_fleet(excl | p.group)
         truth = self.truth(p)
         order = [i for i in p.order if i in fleet]
         groups = {
@@ -479,21 +501,21 @@ class Study:
 
     def _folds(self, scope: list[int], t0: float) -> tuple[dict, dict, dict]:
         outer_vals = {p.sid: self.rule_values(p, frozenset(), scope) for p in self.pairs}
-        outer_feel = {p.sid: self.feel_errors(p, frozenset(), self.scales) for p in self.pairs}
-        # Inner folds: for each held-out pair o, every other pair scored without o's model.
+        outer_feel = {p.sid: self.feel_errors(p, frozenset(), self.fold_scales(p.group)) for p in self.pairs}
+        # Inner folds: for each held-out pair o, every other pair p is scored with both
+        # o.group and p.group excluded from contexts and MAD scales.
         inner: dict[int, dict[int, tuple[dict, dict]]] = {}
         for n, o in enumerate(self.pairs):
-            fleet = self.fold_fleet(o.group)
-            scales = {pid: D._scale(D.fit_set(fleet), pid) for pid in self.pids}
             inner[o.sid] = {}
             for p in self.pairs:
                 if p.sid == o.sid or p.sid in o.group:
                     continue
+                scales = self.fold_scales(o.group | p.group)
                 vals = self.rule_values(p, o.group, scope)
                 truth = self.truth(p)
                 errs = {pid: {r: self.err(pid, v, truth, scales) for r, v in rv.items()} for pid, rv in vals.items()}
                 inner[o.sid][p.sid] = (errs, self.feel_errors(p, o.group, scales))
-            self._ctx = {k: v for k, v in self._ctx.items() if not k[1]}  # free the fold's contexts
+            self._ctx = {k: v for k, v in self._ctx.items() if k[1] in {q.group for q in self.pairs}}
             print(f"  fold {n + 1}/{len(self.pairs)} ({o.media}) {time.time() - t0:.0f} s", file=sys.stderr)
         return outer_vals, outer_feel, inner
 
@@ -525,12 +547,13 @@ class Study:
             for o in self.pairs:
                 errs = [e for e, _ in inner[o.sid].values()]
                 truth = self.truth(o)
+                oscales = self.fold_scales(o.group)
                 wsum = {"nested": 0.0, "table": 0.0, "host": 0.0}
                 for pid in scope:
                     r = choose(errs, pid, pool)
                     picks[pid][r] = picks[pid].get(r, 0) + 1
                     vals = outer_vals[o.sid][pid]
-                    e = {k: self.err(pid, v, truth) for k, v in vals.items()}
+                    e = {k: self.err(pid, v, truth, oscales) for k, v in vals.items()}
                     for k, v in e.items():
                         per_pid[pid].setdefault(k, []).append(v)
                     per_pid[pid].setdefault("nested", []).append(e.get(r, e["H"]))
@@ -541,7 +564,9 @@ class Study:
                 nested.append(wsum["nested"] / wt)
                 table.append(wsum["table"] / wt)
                 host.append(wsum["host"] / wt)
-            all_errs = [self._outer_errs(outer_vals[p.sid], self.truth(p)) for p in self.pairs]
+            all_errs = [
+                self._outer_errs(outer_vals[p.sid], self.truth(p), self.fold_scales(p.group)) for p in self.pairs
+            ]
             full_pick = {pid: choose(all_errs, pid, pool) for pid in scope}
             print(f"rule table, pool {label}: weighted mean error per held-out pair over the scope:")
             for name, xs in (
@@ -597,7 +622,9 @@ class Study:
             cells = {}
             for r in ("H", "M", "F", "A", "N", *(f"F@{lim}" for lim in F_LIMITS)):
                 vals = [outer_vals[p.sid][pid][r] for p in self.pairs]
-                mad = statistics.mean(min(abs(v - t) / self.scales[pid], 10.0) for v, t in zip(vals, truth))
+                mad = statistics.mean(
+                    min(abs(v - t) / self.fold_scales(p.group)[pid], 10.0) for p, v, t in zip(self.pairs, vals, truth)
+                )
                 logs = statistics.median(abs(math.log(v / t)) for v, t in zip(vals, truth))
                 beats = sum(
                     1
@@ -618,8 +645,9 @@ class Study:
                 F_LIMITS, key=lambda lim: sum(statistics.mean(x[pid][f"F@{lim}"] for x in errs) for pid in (13, 369))
             )
             lim_picks[best] = lim_picks.get(best, 0) + 1
+            oscales = self.fold_scales(o.group)
             for pid in (13, 369):
-                lim_nested[pid].append(self.err(pid, outer_vals[o.sid][pid][f"F@{best}"], self.truth(o)))
+                lim_nested[pid].append(self.err(pid, outer_vals[o.sid][pid][f"F@{best}"], self.truth(o), oscales))
         print(
             f"  F limit chosen inside each fold: {lim_picks}; held-out MAD error p13 {statistics.mean(lim_nested[13]):.3f}, p369 {statistics.mean(lim_nested[369]):.3f}"
         )
@@ -654,8 +682,10 @@ class Study:
         )
         self.out["feel"] = res522
 
-    def _outer_errs(self, vals: dict[int, dict[str, float]], truth: dict[int, float]) -> dict[int, dict[str, float]]:
-        return {pid: {r: self.err(pid, v, truth) for r, v in rv.items()} for pid, rv in vals.items()}
+    def _outer_errs(
+        self, vals: dict[int, dict[str, float]], truth: dict[int, float], scales: dict[int, float]
+    ) -> dict[int, dict[str, float]]:
+        return {pid: {r: self.err(pid, v, truth, scales) for r, v in rv.items()} for pid, rv in vals.items()}
 
     # --- #522: the AWD split default ---------------------------------------------------------
 

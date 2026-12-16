@@ -63,7 +63,7 @@ PAIRS = {
     161: "CHE_CORVETTE_60",
     160: "CHE_CHEVELLE_70",
     250: "CHE_VOLT_11",
-    172: "DOD_CHALLENGERSRT8_09",
+    173: "DOD_CHALLENGERSRT8_09",
     175: "DOD_CHARGERRT_69",
     181: "DOD_RAMSRT10_06",
     182: "DOD_VIPERSRT10ACR_08",
@@ -72,7 +72,7 @@ PAIRS = {
     196: "FOR_TAURUSSHO_10",
     205: "JAG_ETYPE_61",
     206: "JAG_XFR_10",
-    207: "JAG_33_XKR_10",
+    207: "JAG_XKRS_12",
     210: "LAM_COUNTACH_88",
     211: "LAM_DIABLOSV_97",
     212: "LAM_GALLARDOLP570_11",
@@ -295,8 +295,8 @@ def ridge_fit(xs: list[list[float]], ys: list[float], ridge: float) -> list[floa
 # Largest log change rule F may make (the fleet fit's year term moved a 1969 Charger's
 # longitudinal tyre stiffness 30% below its host). TODO(fit, #517): chosen on that one car;
 # chosen inside each fold of the nested leave-one-out instead, the limit is 0.5 (no limit
-# scores the same) in all 48 folds, held-out MAD error p13 0.523 / p369 0.479 against
-# 0.534 / 0.498 with 0.22 (research/handling.md, "Held-out validation of the handling
+# scores the same) in all 48 folds, held-out MAD error p13 0.491 / p369 0.460 against
+# 0.508 / 0.475 with 0.22 (research/handling.md, "Held-out validation of the handling
 # fits"). A wider limit changes the launch of the ports it binds on (p369 is the
 # longitudinal slip stiffness), so it waits on a roster check with handling_sim and in game.
 F_LIMIT = 0.22
@@ -307,8 +307,8 @@ class FleetModel:
     (p13, p369) and A (p366, p367), where the fleet puts a car of the port's specs. Handling
     values are an authored domain (AGENTS.md). Held out (research/handling.md, "Held-out
     validation of the handling fits", #517): refitted without each pair's model, mean MAD
-    error over the 48 pairs p13 F 0.534, p369 F 0.498, p366 A 0.576, p367 A 0.396, against
-    0.611, 0.597, 0.669, 0.615 for the host's values."""
+    error over the 48 pairs p13 F 0.508, p369 F 0.475, p366 A 0.545, p367 A 0.401, against
+    0.597, 0.594, 0.683, 0.636 for the host's values."""
 
     def __init__(self, rows: list[dict], exclude: set[int] = frozenset()):
         self.rows = [r for r in rows if r["id"] not in exclude]
@@ -355,8 +355,8 @@ class FleetModel:
 # the host's (H). TODO(fit, #522): a selection tuned on the same pairs it is scored on.
 # Repeated inside each fold (nested leave-one-out, research/handling.md, "Held-out
 # validation of the handling fits"), the selection's held-out error over the 130 table
-# parameters is 0.614 (pool M, F, Z, W) or 0.608 (with A) against 0.613 for this table and
-# 0.624 for the host's values, but on all 48 pairs it picks a different rule for 8 (or 43)
+# parameters is 0.622 (pool M, F, Z, W) or 0.611 (with A) against 0.620 for this table and
+# 0.634 for the host's values, but on all 48 pairs it picks a different rule for 8 (or 41)
 # parameters, so this table as it stands is not the selection's output.
 RULES: dict[int, str] = {
     0: "Z",
@@ -396,9 +396,9 @@ RULES: dict[int, str] = {
 # inertia). Vanilla p30 is whole centimetres, probably hand-set (#598), and no static
 # reference explains the offset ("CoG height offset: static round"): an authored value.
 # Held out (research/handling.md, "Held-out validation of the handling fits", #520): the
-# offset refitted without each pair's model (median residual, 0.049..0.051) misses
-# Reflections' p30 by 0.035 m on average (median 0.026, sd 0.049) over the 48 pairs,
-# against 0.059 m with no offset and 0.038 m for the host's CoG over its own hubs.
+# offset refitted without each pair's model (median residual, 0.0488..0.0506) misses
+# Reflections' p30 by 0.032 m on average (median 0.026, sd 0.041) over the 48 pairs,
+# against 0.057 m with no offset and 0.036 m for the host's CoG over its own hubs.
 COG_HEIGHT_OFFSET = 0.052
 # On a host of the car's own model the vanilla VO3D is Reflections' version of the car:
 # keep it, only follow the hubs (wheelbase, CoG offset scaled with it) and Forza's lock.
@@ -494,8 +494,8 @@ AWD_SPLIT = 0.25
 # "Held-out validation of the handling fits", #519): refitted without each vanilla model,
 # the lines' residual sd is 0.0154 (p345) and 0.164 (p505) against 0.042 and 0.24 for the
 # fleet median; on the 48 pairs, from Forza's front weight with the lines refitted without
-# the pair's model, MAD error 0.79 / 0.79 against 1.14 / 0.91 for the host's value and
-# 1.15 / 0.93 for the set donor's.
+# the pair's model, MAD error 0.775 / 0.778 (shipped clamp) and 0.751 / 0.763 (fold 5..95%)
+# against 1.142 / 0.920 for the host's value and 1.159 / 0.941 for the set donor's.
 WEIGHT_BALANCE = {345: (0.9448, -0.8298), 505: (3.035, -3.812)}
 
 
@@ -622,7 +622,7 @@ FEEL_GROUPS = {
 
 # Drivetrain set: what DSF sets differently for AWD, RWD and FWD cars (fleet survey,
 # research/handling.md): the drive split, the handbrake grip (p530 is 0 on every AWD
-# and FWD car, 0.15..0.5 on RWD), the per-axle longitudinal scale and combined-slip
+# and FWD car, 0.15..0.5 on RWD), the rear lateral scale and combined-slip
 # shaping (517, 519..521, 525, 526, used together on AWD cars), 497 (read with the
 # drive split in FUN_008C0DF0). Taken whole from the best-ranked host with the car's
 # own drivetrain, with the launch/burnout block (24, 166, 239, 365, 393, FUN_008BCBB0):
@@ -794,7 +794,7 @@ def context(
     # TODO(fit, #522): the counts (two more hosts, 10 years) were picked by the LOO score.
     # Chosen inside each fold (nested leave-one-out, research/handling.md, "Held-out
     # validation of the handling fits"), the selection takes five hosts in all 48 folds
-    # (feel-set error 0.473 held out, against 0.531 for three hosts and 10 years and 0.615
+    # (feel-set error 0.470 held out, against 0.525 for three hosts and 10 years and 0.610
     # for the host's own sets). Five hosts changes the feel sets of most ports: it waits on
     # the handbrake and drift-recovery runs (rounds 3 and 4).
     # Set donors: the host and the next best-ranked hosts of the car's drivetrain and era
