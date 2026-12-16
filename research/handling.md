@@ -782,7 +782,8 @@ Chosen inside each fold, nested selection takes **5 hosts in 48/48 folds** (20 y
 29/48). Updated to `FEEL_DONOR_COUNT = 5`, `FEEL_YEAR_WINDOW = 20` (`#522`). On
 `PAG_Huayra_12`, the 5-host medoid outvotes the 1997 McLaren F1 (`224`), picking Corvette ZR1
 (`163`, `p380 = 0.6`, `p390 = 3.0`) steering and keeping Zonda (`232`) assists/suspension;
-verified in game below (Huayra drift recovery `3.98 s`, vs unrecovered spin on `3h/10y`).
+verified in game below (lifted handbrake `37.4 deg` vs `50.0 deg` on `3h/10y` and `44.4 deg`
+vanilla, with identical settled CoG).
 
 **AWD split default (#522).** An AWD port takes its drivetrain donor's p371; the default
 applies only without an AWD host or donor. All 24 AWD vanilla cars with specs are usable
@@ -958,9 +959,10 @@ choice (`F_LIMIT`, feel `(n, years)`, 10%-gated table rules, inner-fold `handlin
 selection for `p369`, and `p355` candidate selection) strictly inside each outer fold's 47
 inner pairs alone, reported separately from the **descriptive fixed** configurations:
 
-- Outer-fold nested picks (48 folds): `F_LIMIT = 0.5` (**48/48**); feel **5 hosts** in 48/48
-  (`20y` 30, `15y` 11, `10y` 7); non-set table rules `1 A` (48), `2 A` (48), `13 F` (48),
-  `366 A` (48), `367 A` (48), `368 M` (48), `509 H` (48), `40/183/184/186 H` (48); `p369`
+- Outer-fold nested picks (48 folds, all 14 decoded non-set `GROUPS` rules): `F_LIMIT = 0.5`
+  (**48/48**); feel **5 hosts** in 48/48 (`20y` 30, `15y` 11, `10y` 7); non-set table rules
+  `1 A` (48), `2 A` (48), `13 F` (48), `345 W` (48), `366 A` (48), `367 A` (48), `368 M` (48),
+  `505 W` (47, `H` 1 on Ford GT `189`), `509 H` (48), `40/183/184/186 H` (48); `p369`
   inner-fold `handling_sim` **`F` (48/48)** (MAD alone: `A` 45, `F` 3); `p355` best-MAD
   **`A` (38)** / `donor x p18` (10), 10%-vs-`H` gated `H` (42) / `A` (6).
 
@@ -970,7 +972,7 @@ inner pairs alone, reported separately from the **descriptive fixed** configurat
 | **nested OOF (`p355` best-MAD)** | **0.618 / 0.572** (0.487..0.733) | **0.110 / 0.167** [46/47] (0.167/0.177) | **0.165 / 0.239** [15/16] (0.210/0.204) | **4.8 / 5.9** | **5.0 / 5.9** | 16 |
 | **nested OOF (`p355` 10%-gated)** | **0.618 / 0.572** (0.486..0.726) | **0.106 / 0.166** [46/47] (0.166/0.177) | **0.162 / 0.239** [15/16] (0.208/0.204) | **4.8 / 5.9** | **5.0 / 5.9** | 16 |
 | *Descriptive fixed configurations:* | | | | | | |
-| host (H, no feel/table) | 0.673 / 0.647 (0.539..0.760) | 0.164 / 0.228 [47/47] | 0.194 / 0.201 [14/16] (0.195/0.204) | 5.9 / 6.3 | 4.9 / 6.0 | 15 |
+| host (H, no feel/table) | 0.678 / 0.655 (0.540..0.766) | 0.155 / 0.218 [47/47] | 0.191 / 0.191 [14/16] (0.187/0.204) | 5.4 / 6.1 | 4.9 / 6.0 | 15 |
 | before (`0.22`, `3h/10y`, `1/2/509=M`, `355=R`) | 0.640 / 0.601 (0.510..0.737) | 0.141 / 0.179 [47/47] | 0.173 / 0.204 [13/16] | 5.4 / 5.9 | 4.7 / 6.0 | 16 |
 | shipped (`0.5`, `5h/20y`, `1/2/355=A`, `509=H`) | 0.615 / 0.572 (0.487..0.730) | 0.104 / 0.166 [46/47] (0.166/0.177) | 0.149 / 0.235 [15/16] (0.206/0.204) | 4.8 / 5.9 | 4.9 / 5.9 | 16 |
 | shipped (`p355 = donor x p18`) | 0.615 / 0.569 (0.485..0.726) | 0.101 / 0.164 [46/47] (0.164/0.177) | 0.159 / 0.237 [15/16] (0.207/0.204) | 4.8 / 5.9 | 4.9 / 5.9 | 16 |
@@ -987,60 +989,66 @@ under `M`, matching vanilla's `0.75` max). `F_LIMIT = 0.5` bounds 21 `p13` and 3
 extreme outliers (`max |d| = 1.14 / 0.70`, vs 121 / 50 binding at `0.22`).
 
 **In-game VM verification (`#516`, `#517`, `#522`; confirmed-runtime, 2026-12-16).** Paired
-strictly grouped-LOO dyno + lifted handbrake (`Space+Right:0.4,None:3.5`) + power-drift
-recovery (`Up+Space+Right:0.6,Up+Right:0.6,Up+Left:1.2,Up:5.0`) on VM 1, all timings from
-`dsff dyno` (`dyno.analyse()`, measured `period = 0.008333 s` = 1/120 s on every run):
-vanilla (`vm1-20261216-132151`); strictly grouped-LOO `before` / `after` retest for `304`
-(`{228}`), `306` (`{274, 275}`), `307` (`{173}`) (`vm1-20261216-151851` /
-`vm1-20261216-150943`); exact grouped-LOO `before` / `after` / `after-D` (`p355=donor*p18`)
-for `305` (`{143}`), `308` (`{252}`), `309` (no vanilla pair) (`vm1-20261216-133705` /
-`vm1-20261216-135026` / `vm1-20261216-140418`):
+strictly grouped-LOO, matched-`settle_wheels` (`0.000 mm` `p30`/`p599` delta on all 6 cars)
+dyno + lifted handbrake (`Space+Right:0.4,None:3.5`) + power-drift recovery
+(`Up+Space+Right:0.6,Up+Right:0.6,Up+Left:1.2,Up:5.0`) on VM 1. Both straight-line
+(`dyno.analyse()`) and manoeuvre/drift (`dyno.manoeuvre(r, period=an["period"])`) timings use
+each run's measured sample period (`0.008333 s` = 1/120 s on every run): vanilla
+(`vm1-20261216-132151`); `304` (`{228}`), `306` (`{274, 275}`), `307` (`{173}`)
+(`vm1-20261216-151851` before / `vm1-20261216-150943` after); `305` (`{143}`), `308`
+(`{252}`), `309` (`∅`) (`vm1-20261216-154643` before / `vm1-20261216-161548` after):
 
 | Car (LOO host, excl) | 0-30 s (van / bef / aft) | 0-60 s | 0-100 s | 60-100 s | top mph | 60-0 m | Drift recovery s (slip area deg s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `NIS_GTR_12` (240, `{228}`) | 0.92 / 1.07 / 0.78 | 4.12 / 3.42 / 3.10 | 8.52 / 7.86 / 7.46 | 4.40 / 4.44 / 4.36 | 145.5 / 141.4 / 144.0 | 18.3 / 16.8 / 17.2 | 1.70 (7) / — (215) / 3.83 (151) |
-| `AUD_TTRS_10` (142, `{143}`) | 1.18 / 1.71 / 1.52 | 3.69 / 4.62 / 4.41 | 8.58 / 12.22 / 11.25 | 4.88 / 7.60 / 6.84 | 129.9* / 112.8* / 117.7* | 20.2 / 18.4 / 19.1 | — (139) / 2.30 (75) / 3.38 (143) |
-| `VW_SCIROCCOR_11` (127, `{274,275}`) | 1.38 / 1.38 / 1.31 | 3.75 / 4.42 / 4.55 | 9.26 / 12.54 / 13.07 | 5.51 / 8.12 / 8.52 | 125.7* / 118.0 / 102.0* | 20.4 / 21.0 / 18.8 | 6.26 (24) / 4.14 (117) / — |
-| `DOD_CHALLENGERSRT8_09` (172, `{173}`) | 1.35 / 1.55 / 1.55 | 3.82 / 3.94 / 3.95 | 9.31 / 10.38 / 10.35 | 5.49 / 6.44 / 6.40 | 129.4* / 128.7* / 137.9 | 17.6 / 19.5 / 19.0 | 2.54 (67) / 2.41 (74) / 2.65 (95)† |
-| `FOR_F350SUPERDUTY_08` (251, `{252}`) | 2.09 / 2.28 / 3.18 | 6.14 / 7.12 / 8.90 | — | — | 95.8* / 96.8 / 93.7 | 25.4 / — / 24.6 | 2.94 (14) / — (93) / — (315) |
-| `PAG_Huayra_12` (232, `∅`) | 1.23 / 1.10 / 1.11 | 2.42 / 2.50 / 2.58 | 5.63 / 7.14 / 7.35 | 3.20 / 4.64 / 4.77 | 145.5* / 150.2 / 152.1 | 15.7 / 15.2 / 15.3 | — (48) / — (275) / **3.98 (117)** |
+| `NIS_GTR_12` (240, `{228}`) | 0.92 / 1.07 / 0.78 | 4.12 / 3.42 / 3.10 | 8.52 / 7.86 / 7.46 | 4.40 / 4.44 / 4.36 | 145.5 / 141.4 / 144.0 | 18.3 / 16.8 / 17.2 | 1.77 (7) / — (225) / 3.99 (152) |
+| `AUD_TTRS_10` (142, `{143}`) | 1.18 / 1.69 / 1.48 | 3.69 / 4.61 / 4.39 | 8.58 / 12.17 / 11.19 | 4.88 / 7.56 / 6.80 | 129.9* / 111.2* / 119.0 | 20.2 / 18.2 / 19.5 | — (145) / 2.41 (92) / 2.73 (101) |
+| `VW_SCIROCCOR_11` (127, `{274,275}`) | 1.38 / 1.38 / 1.31 | 3.75 / 4.42 / 4.55 | 9.26 / 12.54 / 13.07 | 5.51 / 8.12 / 8.52 | 125.7* / 118.0 / 102.0* | 20.4 / 21.0 / 18.8 | 6.51 (24) / 4.31 (122) / — |
+| `DOD_CHALLENGERSRT8_09` (172, `{173}`) | 1.35 / 1.55 / 1.55 | 3.82 / 3.94 / 3.95 | 9.31 / 10.38 / 10.35 | 5.49 / 6.44 / 6.40 | 129.4* / 128.7* / 137.9 | 17.6 / 19.5 / 19.0 | 2.64 (69) / 2.50 (77) / 2.75 (99)† |
+| `FOR_F350SUPERDUTY_08` (251, `{252}`) | 2.09 / 2.25 / 3.08 | 6.14 / 7.09 / 8.83 | — | — | 95.8* / 94.1 / 92.9 | 25.4 / 24.9 / 25.3 | 3.05 (15) / — (101) / — (159) |
+| `PAG_Huayra_12` (232, `∅`) | 1.23 / 1.10 / 1.15 | 2.42 / 2.50 / 2.59 | 5.63 / 7.14 / 7.39 | 3.20 / 4.64 / 4.80 | 145.5* / 145.3 / 140.3* | 15.7 / 15.7 / 15.7 | — (50) / — (285)‡ / — (440) |
 
 (*Run 1 wall-clock 25 s ended before 20 s game time on busy host frames: van TT-RS 17.1 s,
-Scirocco 16.0 s, Challenger 19.4 s, F-350 19.9 s, Huayra 15.9 s; bef TT-RS 18.8 s, Challenger
-19.4 s; aft TT-RS 18.3 s, Scirocco 13.8 s. †Challenger `after` Run 3 in `-150943` entered at
-33.8 mph; `-135026` with the identical VO3D entered at 52.0 mph and recovered in `2.65 s`,
-slip area `95`. `after-D` (`p355 = donor x p18`, `-140418`) matched `after` within ~0.1 s on
-304/305/308/309: GT-R `0-60 3.00`, `146.6 mph`; TT-RS `0-60 4.26`, `60-100 6.71`, `123.4 mph`
-in 24.4 s; F-350 `0-60 8.99`; Huayra `0-60 2.55`.)
+Scirocco 16.0 s, Challenger 19.4 s, F-350 19.9 s, Huayra 15.9 s; bef TT-RS 17.3 s, Challenger
+19.4 s; aft Scirocco 13.8 s, Huayra 16.7 s. †Challenger `after` Run 3 in `-150943` entered at
+33.7 mph; `-135026` with the identical VO3D entered at 52.0 mph and recovered in `2.75 s`,
+slip area `99` at its measured `0.008341 s` period. ‡Huayra `before` Run 3 in `-154643` did
+not trigger `r3` manoeuvre threshold; `-133705` with the identical VO3D entered at 49.4 mph
+with slip area `285` unrecovered at its measured `0.008282 s` period.)
 
 Key runtime checks and offline `handling_sim` attributions:
 - `NIS_GTR_12` (4 changed params: `p1, p2, p355, p509`): `mph@20s` rises `137.8 -> 142.6 mph`
   (`+4.8 mph` toward vanilla `144.7 mph`), `60-100` `4.44 -> 4.36 s` (vanilla `4.40 s`), and
-  power-drift recovers in `3.83 s` (vs unrecovered spin before).
-- `AUD_TTRS_10` (6 changed params): `60-100` improves `7.60 -> 6.84 s` (`-0.76 s`), `top_mph`
-  `112.8* -> 117.7* mph` (`123.4 mph` at 24.4 s on `after-D`). Offline `handling_sim`
-  single-parameter decomposition attributes nearly all the high-speed gain to `p509 = H`
-  (`0.0800 -> 0.0600`: `-1.04 s` `60-100`, `+7.59 mph` `v20`, `+10.28 mph` `v60`), with
-  `p355 = A` contributing `-0.36 s` `0-60` and `-0.08 s` `60-100`.
+  power-drift recovers in `3.99 s` (vs unrecovered spin before).
+- `AUD_TTRS_10` (4 changed params: `p1, p2, p355, p509`, matched settled CoG): `60-100`
+  improves `7.56 -> 6.80 s` (`-0.76 s`), `top_mph` `111.2* -> 119.0 mph` (`117.7 mph` at 20 s),
+  `60-0` braking `18.2 -> 19.5 m` (closer to vanilla `20.2 m`), and drift recovery stays clean
+  (`2.41 -> 2.73 s`). Offline `handling_sim` single-parameter decomposition attributes nearly
+  all the high-speed gain to `p509 = H` (`0.0800 -> 0.0600`: `-1.04 s` `60-100`, `+7.59 mph`
+  `v20`, `+10.28 mph` `v60`), with `p355 = A` contributing `-0.36 s` `0-60` and `-0.08 s`
+  `60-100`.
 - `DOD_CHALLENGERSRT8_09` (5 changed params: `p1, p2, p13, p355, p369`): unbinding `p13`
   (`-0.290`) and `p369` (`+0.307`) from `0.22` to `0.5` keeps launch identical (`0-30 1.55 s`,
   `0-60 3.94 -> 3.95 s`), slightly tightens `60-100` (`6.44 -> 6.40 s`) and `60-0` braking
-  (`19.5 -> 19.0 m` toward vanilla `17.6 m`), and keeps drift recovery near vanilla.
+  (`19.5 -> 19.0 m` toward vanilla `17.6 m`), and keeps drift recovery near vanilla (`2.75 s`
+  vs `2.64 s`).
 - `VW_SCIROCCOR_11` (8 changed params, `{274, 275}` excluded in both): `0-30` drops
   `1.38 -> 1.31 s` and braking tightens `21.0 -> 18.8 m`, while `0-60` / `60-100` nudge
   `4.42 -> 4.55 s` / `8.12 -> 8.52 s` (the underlying FWD slowness vs vanilla `5.51 s`
   remains `#462`/`p358`, `TODO(fit, #516)`).
-- `PAG_Huayra_12`: `5h/20y` feel donors fix power-drift recovery (`3.98 s`, slip area `117`
-  vs `275` unrecovered before) and `mph@20s` rises `144.9 -> 148.6 mph` (`+3.7 mph`).
-- `FOR_F350SUPERDUTY_08` (14 changed params, sole lost `60-100` completion in combined
-  `handling_sim`): braking (`24.6 m` vs `25.4 m` van) and lifted handbrake (`29.4 deg` vs
-  `26.5 deg` van) match vanilla, while `0-60` slows `7.12 -> 8.90 s` (`8.99 s` on `after-D`,
-  vanilla `6.14 s`). Offline `handling_sim` single-parameter decomposition (`0-60` `6.00 ->
-  7.48 s`, `+1.48 s`) attributes this primarily to the `5h/20y` engine donor shift (`251 -> 288
-  GMC_Sierra_1998_JackedUp`, `p569 0.50 -> 0.25`: `+1.08 s` `0-60`, `+21.28 s` `60-100`;
-  partially offset by `p357 5 -> 0`: `-0.36 s` `0-60`, `-3.84 s` `60-100`) together with
-  `p355 = A` (`0.0113 -> 0.0179`: `+0.60 s` `0-60`) and `p13` (`17.45 -> 18.44`: `+0.04 s`
-  `0-60`, `+4.88 s` `60-100`).
+- `PAG_Huayra_12` (13 changed params, matched settled CoG): braking matches vanilla exactly
+  (`15.7 / 15.7 / 15.7 m`) and lifted handbrake (`r2`) tightens `50.0 -> 37.4 deg` (vanilla
+  `44.4 deg`); with CoG settlement held fixed (`0.000 mm` delta, removing an unintended
+  `-13.11 mm` CoG drop from an earlier un-settled patch), aggressive power-drift (`r3`)
+  remains unrecovered in both `before` and `after`.
+- `FOR_F350SUPERDUTY_08` (12 changed params, matched settled CoG; sole lost `60-100`
+  completion in combined `handling_sim`): braking (`25.3 m` vs `24.9 m` bef / `25.4 m` van)
+  and lifted handbrake (`28.7 deg` vs `31.9 deg` bef / `26.5 deg` van) move toward vanilla,
+  while `0-60` slows `7.09 -> 8.83 s` (vanilla `6.14 s`). Offline `handling_sim`
+  single-parameter decomposition (`0-60` `6.00 -> 7.48 s`, `+1.48 s`) attributes this primarily
+  to the `5h/20y` engine donor shift (`251 -> 288 GMC_Sierra_1998_JackedUp`, `p569 0.50 ->
+  0.25`: `+1.08 s` `0-60`, `+21.28 s` `60-100`; partially offset by `p357 5 -> 0`: `-0.36 s`
+  `0-60`, `-3.84 s` `60-100`) together with `p355 = A` (`0.0113 -> 0.0179`: `+0.60 s` `0-60`)
+  and `p13` (`17.45 -> 18.44`: `+0.04 s` `0-60`, `+4.88 s` `60-100`).
 
 **Per-car calibration (`handling_tune`, #516).** Removed. `AGENTS.md` ("Authored domains")
 disallows per-car calibration even in authored domains. `out/cache/handling-tune.json` was

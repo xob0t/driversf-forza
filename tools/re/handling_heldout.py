@@ -515,17 +515,18 @@ class Study:
             cache.write_bytes(pickle.dumps((fp, (outer_vals, outer_feel, inner))))
         self._report(scope, outer_vals, outer_feel, inner)
 
-    def _cache_fingerprint(self, scope: list[int]) -> dict:
+    def _cache_fingerprint(self, scope: list[int], pairs: list[tuple[int, str]] | None = None) -> dict:
         """Invalidate out/handling-heldout.pickle whenever active rules, F_LIMIT, feel donor
-        counts, pairs, or scored parameter scope change."""
+        counts, active pair subset, or scored parameter scope change."""
+        active_pairs = [(p.sid, p.media) for p in self.pairs] if pairs is None else list(pairs)
         return {
-            "version": 2,
+            "version": 3,
             "scope": scope,
             "f_limit": D.F_LIMIT,
             "feel_donor_count": D.FEEL_DONOR_COUNT,
             "feel_year_window": D.FEEL_YEAR_WINDOW,
             "rules": sorted(D.RULES.items()),
-            "pairs": sorted(D.PAIRS.items()),
+            "pairs": sorted(active_pairs),
         }
 
     def _folds(self, scope: list[int], t0: float) -> tuple[dict, dict, dict]:
@@ -1432,9 +1433,6 @@ class Study:
         lo, hi = self.bounds(w_fold)
         fw = min(max(p.car.front_weight, lo), hi)
         merged[32] = self.fleet[p.sid]["axle_mid"] + (fw - 0.5) * p.car.wheelbase
-        for wpid in (345, 505):
-            a_, b_ = self.line(w_fold, wpid)
-            merged[wpid] = a_ + b_ * fw
         merged[18] = p18
         mr = p.car.mass / D.value(ctx.base, 0)
         for pid, rule in eff.items():
@@ -1449,6 +1447,9 @@ class Study:
                 )
             elif rule == "A":
                 merged[pid] = ctx.model.predict(pid, ctx.specs)
+            elif rule == "W" and pid in D.WEIGHT_BALANCE:
+                a_, b_ = self.line(w_fold, pid)
+                merged[pid] = a_ + b_ * fw
             else:
                 merged[pid] = hv
         if fn > 1 and not ctx.family:
@@ -1456,7 +1457,7 @@ class Study:
                 donor = D.feel_donor(c2, gpids)
                 if donor["id"] != ctx.host["id"]:
                     for pid in gpids:
-                        if pid not in (298, 345, 505) and eff.get(pid, "H") == "H":
+                        if pid != 298 and eff.get(pid, "H") == "H":
                             merged[pid] = D.value(donor["params"], pid)
         drv = ctx.drive_donor or ctx.host
         p18_d = D.value(drv["params"], 18)
@@ -1498,7 +1499,7 @@ class Study:
         F_LIMIT, feel-donor config (n, years), the 14 decoded non-set GROUPS table rules
         (with inner-fold handling_sim 60-100 check for p369 F vs A), and the p355 rule
         (both best-MAD over candidates and with the 10%-vs-H table gate)."""
-        non_set_pids = (1, 2, 13, 40, 183, 184, 186, 366, 367, 368, 369, 509)
+        non_set_pids = (1, 2, 13, 40, 183, 184, 186, 345, 366, 367, 368, 369, 505, 509)
         p355_cands = ("R", "H", "medoid", "donor_x_p18", "A")
         cfg_by_name = {c[0]: c for c in FEEL_CONFIGS}
         tp_rows = self._tp_data()
@@ -1541,6 +1542,10 @@ class Study:
                         pid_errs[pid].setdefault(f"F@{lim}", []).append(e)
                         if pid in (13, 369):
                             lim_errs[lim].append(e)
+                    if pid in D.WEIGHT_BALANCE:
+                        pid_errs[pid].setdefault("W", []).append(
+                            self.err(pid, self.w_value(pid, p, o.group), truth, scales)
+                        )
                 for cname, fe in self.feel_errors(p, o.group, scales).items():
                     feel_errs[cname].append(fe)
                 inner_data.append((p_idx, p, p18_in, ctx, scales, truth))
@@ -1559,6 +1564,8 @@ class Study:
                     "F": statistics.mean(pid_errs[pid][f"F@{best_lim}"]),
                     "A": statistics.mean(pid_errs[pid]["A"]),
                 }
+                if "W" in pid_errs[pid]:
+                    cands["W"] = statistics.mean(pid_errs[pid]["W"])
                 best_r = min(cands, key=cands.get)
                 pick = best_r if (mh - cands[best_r] >= MARGIN[0] and mh - cands[best_r] >= MARGIN[1] * mh) else "H"
                 rules[pid] = pick
@@ -1623,20 +1630,8 @@ class Study:
                         p355_r=p355_best,
                         p358_r="donor_x_p18",
                     )
-                    v_f = self._build_zero_leakage_vo3d(
-                        p_idx,
-                        p,
-                        p18_in,
-                        boxes,
-                        cog_res_all,
-                        o.group,
-                        f_lim=best_lim,
-                        fn=fn,
-                        fy=fy,
-                        eff={**rules, 369: "F"},
-                        p355_r=p355_best,
-                        p358_r="donor_x_p18",
-                    )
+                    v_f = dict(v_a)
+                    v_f[369] = self.f_values(_ctx, 369, D.value(_ctx.base, 369))[best_lim]
                     ma = S.metrics(S.accessor(v_a), only="60-100").get("60-100")
                     mf = S.metrics(S.accessor(v_f), only="60-100").get("60-100")
                     if ma and mf and ma > 0 and mf > 0:
@@ -1692,8 +1687,8 @@ class Study:
         ]
         nested_choices = self._nested_combined_choices(boxes, cog_res_all)
 
-        fixed_before = {1: "M", 2: "M", 13: "F", 366: "A", 367: "A", 368: "M", 369: "F", 509: "M"}
-        fixed_after = {1: "A", 2: "A", 13: "F", 366: "A", 367: "A", 368: "M", 369: "F", 509: "H"}
+        fixed_before = {1: "M", 2: "M", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "M"}
+        fixed_after = {1: "A", 2: "A", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "H"}
         pipelines = [
             ("host (H, no feel/table)", lambda _p: (0.22, 1, None, {509: "H"}, "H", "host_x_p18")),
             ("before (fixed: 0.22, 3h/10y, M, R)", lambda _p: (0.22, 3, 10, fixed_before, "R", "donor_x_p18")),

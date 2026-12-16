@@ -360,11 +360,12 @@ class FleetModel:
 # over {R, H, medoid, donor*p18, A}, donor*p18 10/48; 10%-vs-H gate picks H 42/48, A 6/48;
 # MAD 0.684 / 0.486 over 48 / 47 multi-gear pairs vs 0.714 / 0.517 nested medoid and
 # 0.747 / 0.550 host; beats host on 26/48 and medoid on 28/48). Combined strictly nested
-# OOF over all 48 pairs (151 scored pids): weighted MAD 0.618 (median 0.572) for both p355
-# best-MAD and 10%-gated (descriptive fixed shipped 0.615 / 0.572) vs 0.640 (0.601) before
-# and 0.673 (0.647) host; handling_sim 60-100 med/mean 0.110/0.167 (best-MAD) / 0.106/0.166
-# (10%-gated) / 0.104/0.166 (fixed shipped) [46/47] (matched 0.167/0.166/0.166 vs 0.177
-# before, 0.228 host), 60-150 15/16 vs 13/16 before, v20 4.8/5.9 vs 5.4/5.9 before.
+# OOF over all 48 pairs (151 scored pids, nesting all 14 non-set GROUPS rules incl. 345 W
+# 48/48 and 505 W 47/48 + H 1/48 on Ford GT 189): weighted MAD 0.618 (median 0.572) for both
+# p355 best-MAD and 10%-gated (descriptive fixed shipped 0.615 / 0.572) vs 0.640 (0.601)
+# before and 0.678 (0.655) host; handling_sim 60-100 med/mean 0.110/0.167 (best-MAD) /
+# 0.106/0.166 (10%-gated) / 0.104/0.166 (fixed shipped) [46/47] (matched 0.167/0.166/0.166
+# vs 0.177 before, 0.218 host), 60-150 15/16 vs 13/16 before, v20 4.8/5.9 vs 5.4/5.9 before.
 # Parameters not listed keep the host's (H) or their feel/drivetrain set.
 RULES: dict[int, str] = {
     0: "Z",
@@ -616,7 +617,7 @@ def gear_rule(ctx: Context, rule: str, p160: float, p42: float, p360: float, z: 
 # chooses 5 hosts in all 48/48 folds (20 years in 30 folds, 15 in 11, 10 in 7), held-out
 # feel-set error 0.470 (0.466 fixed at 5h/20y) against 0.525 for 3 hosts / 10 years and
 # 0.610 for the host's own sets (beats host on 33/48, 3h/10y on 29/48); verified in game
-# on handbrake flicks and drift recovery (including Pagani Huayra recovery in 3.98 s).
+# on handbrake flicks and drift recovery across the 6-car paired VM dyno suite.
 FEEL_DONOR_COUNT = 5
 FEEL_YEAR_WINDOW = 20
 FEEL_GROUPS = {

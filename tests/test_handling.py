@@ -314,12 +314,22 @@ def test_handling_heldout_cache_fingerprint_tracks_config() -> None:
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
 
-    base = mod.Study._cache_fingerprint(None, [1, 2, 13])
-    assert base == mod.Study._cache_fingerprint(None, [1, 2, 13])
-    assert base != mod.Study._cache_fingerprint(None, [1, 2, 13, 509])
+    full_pairs = [SimpleNamespace(sid=227, media="NIS_370Z_10"), SimpleNamespace(sid=128, media="ALF_MITO_09")]
+    partial_pairs = [SimpleNamespace(sid=227, media="NIS_370Z_10")]
+    study_full = SimpleNamespace(pairs=full_pairs)
+    study_partial = SimpleNamespace(pairs=partial_pairs)
+
+    base = mod.Study._cache_fingerprint(study_full, [1, 2, 13])
+    assert base == mod.Study._cache_fingerprint(study_full, [1, 2, 13])
+    assert base != mod.Study._cache_fingerprint(study_full, [1, 2, 13, 509])
+    # Active --pairs subset invalidates cache in both directions (full -> partial and partial -> full).
+    fp_partial = mod.Study._cache_fingerprint(study_partial, [1, 2, 13])
+    assert fp_partial != base
+    assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != fp_partial
+    assert fp_partial["pairs"] == [(227, "NIS_370Z_10")]
     with mock.patch.object(D, "F_LIMIT", 0.22):
-        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base
+        assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != base
     with mock.patch.object(D, "FEEL_DONOR_COUNT", 3):
-        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base
+        assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != base
     with mock.patch.dict(D.RULES, {509: "M"}):
-        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base
+        assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != base
