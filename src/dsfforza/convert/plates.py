@@ -575,11 +575,12 @@ POCKET_ROOM = (0.02, 0.015)
 # plate pocket (bumper pockets' run to about 0.1: the Syclone's, the Chevelle's).
 POCKET_DEEP = 0.2
 # A plate lamp this near a pocket lights it (across, up / down). Measured across all 66
-# rear numplate-lamp cars (721-car roster): all 47 production lamp-lit usable pockets sit
-# at dx <= 0.0126 m (PON_FirebirdTransAm_77 side lamps; 46 others 0.000 m) and
-# dy <= 0.0122 m (0.0270 m including relaxed wide AST_DB5Vantage_64 at w = 0.86 m), while
-# unlit usable pockets sit at dy >= 0.0754 m and unrelated horizontal offset is dx = 0.0376 m;
-# (0.025, 0.05) is the midpoint of those empty gaps.
+# rear numplate-lamp cars (721-car roster): all 48 production lamp-lit usable pockets
+# across 47 cars (BMW_1M_11 has two) sit at dx <= 0.0126 m (PON_FirebirdTransAm_77 side
+# lamps; 46 other cars 0.000 m) and dy <= 0.0122 m (0.0270 m including relaxed wide
+# AST_DB5Vantage_64 at w = 0.86 m), while unlit usable pockets sit at dy >= 0.0754 m and
+# unrelated horizontal offset is dx = 0.0376 m; (0.025, 0.05) is the midpoint of those
+# empty gaps.
 LAMP_REACH = (0.025, 0.05)
 
 

@@ -216,8 +216,9 @@ Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 Forza 
   cars:
   - *Production `pockets()` + `usable_pockets()` pass* (`POCKET_REACH = (0.45, 0.3)`,
     `POCKET_WIDTH = (0.216, 0.80)`, `POCKET_HEIGHT = (0.091, 0.32)`, `side_wall <= 0.20 m`,
-    `y_gnd ∈ [0.15, 1.45]`): 547 total rear pockets, 540 usable; 47 lamp-lit cars, all with
-    `dx <= 0.0126 m` (`PON_FirebirdTransAm_77` side lamps; 46 others `0.000 m`) and
+    `y_gnd ∈ [0.15, 1.45]`): 547 total rear pockets, 540 usable; 48 lamp-lit pockets across
+    47 cars (`BMW_1M_11` has two), all with
+    `dx <= 0.0126 m` (`PON_FirebirdTransAm_77` side lamps; 46 other cars `0.000 m`) and
     `dy <= 0.0122 m` (`MCL_MP412C_11`), while unlit usable pockets sit at `dy >= 0.0754 m`
     (`FOR_FocusZX4_05` sub-pocket; `>= 0.116 m` on separate pockets) and the only unrelated
     horizontal offset is `dx = 0.0376 m` (`CHE_Express2500Cargo_05`, `dy = 0.528 m`).
@@ -232,7 +233,9 @@ Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 Forza 
   All 152 changed cars were visually inspected on contact sheets (`review_moved_and_host189.jpg`,
   `review_forza_mesh.jpg`, `review_bend.jpg`, `review_remaining_1..4.jpg`): 14 moved / host-189 /
   source plates (including `SUB_LegacyB4GT_05` front `ds = 5 mm`), 31 Forza-mesh sizes (17 cars),
-  34 pure `bend 0.20 -> 0.21` plates, 144 pure bevel-excluded width plates (`0.3..4.1 mm`
+  34 bend-changed plates (32 at `0.20 -> 0.21`, plus `JAG_Etype_61` `0.13 -> 0.14` and
+  `SHE_GT500KR_68` `0.06 -> 0.07`; 5 also adjust width, 6 tilt, and 27 depth), 144 pure
+  bevel-excluded width plates (`0.3..4.1 mm`
   narrower), and 6 bevel plates with tiny secondary height/pose deltas (`PON_Firebird_68` rear
   `dh = 1.8 mm, dy = 0.9 mm`; `MAZ_Roadster_07` front `dh = 1.4 mm`; `SUB_LegacyB4GT_10` front
   `dh = 1.2 mm`; `LAM_Murcielago_05` front `dh = 0.2 mm`; `MAZ_MX5SL_10` and
@@ -240,9 +243,10 @@ Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 Forza 
   plates; one floating-LMP miss (`AUD_2_R15_11` rear, #277).
 - **Rules that stay `TODO(fit, #527)` (continuous roster distributions, no clean physical gap):**
   - *`POCKET_OFF_CENTRE = 0.08 m`:* inactive on all 721 cars (production pass: 540 usable
-    pockets, 537 `<= 0.02 m`, 0 `> 0.08 m`, max `0.0750 m` on `LOT_Cortina_66` and
-    `GMC_YukonXL_01`; relaxed pass: 529 in `POCKET_WIDTH x POCKET_HEIGHT`, 0 `> 0.08 m`),
-    retained as a fitted guard against asymmetric off-centre pockets until derived.
+    pockets, 537 `<= 0.02 m` after rounding the 20 mm Koenigsegg boundary, 0 `> 0.08 m`, max
+    `0.0750 m` on `GMC_YukonXL_01`; `LOT_Cortina_66` measures `44.58 mm` in production and
+    `74.58 mm` in the relaxed pass; relaxed pass: 529 in `POCKET_WIDTH x POCKET_HEIGHT`,
+    0 `> 0.08 m`), retained as a fitted guard against asymmetric off-centre pockets until derived.
   - *Pocket upper bounds & ray params:* widths taper smoothly past 0.80 m (real wide pockets
     `0.82..0.86 m` on `LAM_LP7004_12`, `FIA_595_68`, `VOL_XC70_12`, `AST_DB5Vantage_64`
     overlap full-width trunk panels `0.82..0.94 m`); heights taper smoothly past 0.32 m;
