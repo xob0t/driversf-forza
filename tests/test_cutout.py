@@ -323,6 +323,11 @@ def test_lod_scales_matches_non_alpha_tested_edge_ratio():
     # Only alpha-tested or degenerate zero-edge sections -> empty map (caller defaults to 1.0)
     assert cutout._lod_scales([_make_body_tri(1.0, lod=1, material="badge")]) == {}
     assert cutout._lod_scales([_make_body_tri(0.0, lod=1, material="body")]) == {}
+    # Non-finite coordinates in a triangle are ignored so tolerance never becomes inf/NaN
+    inf_sec = _make_body_tri(float("inf"), lod=3, material="body")
+    nan_sec = _make_body_tri(float("nan"), lod=3, material="body")
+    scales_nf = cutout._lod_scales([_make_body_tri(1.0, lod=1), _make_body_tri(2.0, lod=3), inf_sec, nan_sec])
+    assert math.isclose(scales_nf[3], 2.0)
 
 
 def test_cut_alpha_tested_scales_tolerance_by_forza_lod_decimation():
@@ -347,6 +352,9 @@ def test_cut_alpha_tested_scales_tolerance_by_forza_lod_decimation():
         with ctx:
             _, rep1 = cutout.cut_alpha_tested([body_lod1, body_lod3, badge_lod1], atl, lods={1})
             _, rep3 = cutout.cut_alpha_tested([body_lod1, body_lod3, badge_lod3], atl, lods={3})
+            # One-shot generator input is not exhausted by _lod_scales before cutting
+            out_gen, rep3_gen = cutout.cut_alpha_tested((s for s in (body_lod1, body_lod3, badge_lod3)), atl, lods={3})
+            assert len(out_gen) == 3 and rep3_gen == rep3
             _, rep3_no_body = cutout.cut_alpha_tested([badge_lod3], atl, lods={3})
             # LOD 3 with 3x coarser body produces fewer triangles than LOD 1 (tol 1.5 vs 0.5)
             assert rep3["body/badge"]["made"] < rep1["body/badge"]["made"]

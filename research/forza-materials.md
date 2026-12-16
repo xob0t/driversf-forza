@@ -137,8 +137,8 @@ to `0x203000` is confirmed):
 | Variant | Exterior LOD 1 (cars / tris / med / max KiB) | Full LODs 3+4+5 (cars / tris / med / max KiB) | Est. over `STATIC_READ_BUFFER` (`0x280000`) |
 | --- | --- | --- | --- |
 | Old (`0.2`, `8`, `0.75 * max(1, lod - 1)`) | 591 / 585k / 15.4 / 657.7 (`FER_330P4_67`) | 697 / 761k / 31.6 / 554.6 (`AUD_2_SportQuattro_86`) | baseline (0 full, 0 ext step-downs) |
-| PR #683 (`0`, `1`, `0.5 * max(1, lod - 1)`) | 632 / 1,227k / 39.1 / 864.8 (`FER_330P4_67`) | 700 / 937k / 39.9 / 659.0 (`AUD_2_SportQuattro_86`) | **0 full** est. (max `DEL_DMC12_82` `0x27a888`); 49 ext projected to step `chase_cabin` |
-| **Derived (`0`, `1`, `0.5 * _lod_scales`)** | same as above (LOD 1 scale = 1.0) | 700 / 1,047k / 44.8 / 674.3 (`AUD_2_SportQuattro_86`) | **0 full** est. (max `DEL_DMC12_82` `0x27bf3e`, 16.2 KiB headroom; shadow-5 included: 1,110k tris, med 46.8 / max 678.2 KiB) |
+| PR #683 (`0`, `1`, `0.5 * max(1, lod - 1)`) | 632 / 1,227k / 39.1 / 864.8 (`FER_330P4_67`) | 700 / 942,842 / 38.9 / 654.4 (`AUD_2_SportQuattro_86`) | **0 full** est. (max `DEL_DMC12_82` `0x27a888`; shadow-5 included: 1,003,297 tris, med 41.2 / max 658.0 KiB); 49 ext projected to step `chase_cabin` |
+| **Derived (`0`, `1`, `0.5 * _lod_scales`)** | same as above (LOD 1 scale = 1.0) | 700 / 1,054,469 / 44.0 / 669.7 (`AUD_2_SportQuattro_86`) | **0 full** est. (max `DEL_DMC12_82` `0x27bf3e`, 16.2 KiB headroom; shadow-5 included: 1,118,172 tris, med 45.8 / max 673.5 KiB) |
 | Constant `0.5` (no LOD scale) | same as above | 700 / 2,163k / 94.6 / 1,451.4 (`AST_DBR1_58`) | **4 full** (`AST_DBR1_58` +464 KiB -> `4:4,8:5,16:5` no rotors; Sport quattro +102, Country Squire +48, DMC-12 +45 KiB -> `4:4,8:4,16:5` no rotors) |
 | Exact `0.0` (no simplification) | 632 / 2,127k / 65.1 / 1,485.1 (`AST_DBR1_58`) | 700 / 3,867k / 172.8 / 2,492.0 (`AST_DBR1_58`) | **6 full** (up to +1.5 MiB), **110 ext** |
 
@@ -153,14 +153,21 @@ coarsen in mean triangle edge length (`_lod_scales`, 721 cars, all 721 have LOD 
 - LOD 4: min `1.72x`, p10 `2.10x`, median `2.27x`, p90 `2.48x`, max `3.96x`;
 - LOD 5: min `1.70x`, p10 `2.76x`, median `4.54x`, p90 `5.36x`, max `6.38x`.
 
-Scaling `CUT_TOLERANCE` by each car's `_lod_scales` replaces the fitted `max(1, LOD - 1)` multiplier:
-it coarsens baked badge outlines at Forza's linear mesh decimation rate, keeps all 721/721 full entries
-under `STATIC_READ_BUFFER` (0 step-downs, 0 rotor losses), leaves LOD 0/1 byte-identical, and lowers
-far-LOD texel-centre error across 6 badge cars (`PEU_205T16_84`, `PON_TransAm_73`,
+Scaling `CUT_TOLERANCE` by each car's `_lod_scales` replaces the fitted `max(1, LOD - 1)` multiplier
+as an explicit zero-constant geometric approximation: Forza carbin stores no per-car LOD switch
+distances, and even where Forza decimates badge triangles across LODs (e.g. `AST_DBR1_58`
+`body/badge` drops from 258 triangles at LOD 1 to 153 at LOD 3 and 117 at LOD 4), the remaining
+quads still sample full-resolution atlas texels; scaling the source-texel contour tolerance linearly
+with Forza's own non-alpha-tested body mean edge-length ratio coarsens baked badge outlines at the
+car's linear mesh decimation rate without fitted constants. It keeps all 721/721 full entries under
+`STATIC_READ_BUFFER` (0 step-downs, 0 rotor losses), leaves LOD 0/1 cutout geometry identical, and
+lowers far-LOD texel-centre error across 6 badge cars (`PEU_205T16_84`, `PON_TransAm_73`,
 `FOR_MustangBOSS429_70`, `NIS_370Z_10`, `AST_DBR1_58`, `DEL_DMC12_82`): LOD 3 FN `2.05% -> 1.70%` /
-FP `1.82% -> 1.73%`, LOD 4 FN `3.12% -> 2.14%` / FP `2.86% -> 2.09%`. Across 721 cars, 698 change
-at LOD 3–5 (677 at LOD 3, 673 at LOD 4, 244 at LOD 5; max full-entry growth `+73.9 KiB` on
-`SHE_CobraDaytona_65`, max reduction `-11.5 KiB` on `LOT_EvoraType124_10`).
+FP `1.82% -> 1.73%`, LOD 4 FN `3.12% -> 2.14%` / FP `2.86% -> 2.09%`. Across all 721 cars (including
+the 8 cars that exercise Python rectangle fallback), 698 change at LOD 3–5 (680 at LOD 3, 674 at
+LOD 4, 245 at LOD 5 by changed output triangles; max full-entry growth including shadow `+73.9 KiB`
+on `SHE_CobraDaytona_65`, max reduction `-6.7 KiB` on `NIS_Leaf_11`; `LOT_EvoraType124_10` grows
+`+7.4 KiB`).
 
 ### Badge plates: fitted-rule audit (2026-12-16)
 
@@ -173,7 +180,7 @@ at LOD 3–5 (677 at LOD 3, 673 at LOD 4, 244 at LOD 5; max full-entry growth `+
 | `CUT_MIN_HIDDEN` | 0.0 (`passed < inside`) | derived | Forza's alpha test hides every texel `< 128`; every partially-hidden triangle is cut (#530) | |
 | `CUT_MIN_TEXELS` | 1 | derived | cut any triangle with `>= 1` passing and `>= 1` hidden texel centre inside (#530) | |
 | `CUT_TOLERANCE` | 0.5 texels | derived | half-texel sampling width of marching squares on the 1-texel lattice (0.10% FN vs 1.28% at 0.75; `tol = 0` pushes 110 ext / 6 full past `0x280000`, #530) | |
-| Far-LOD tolerance scale (`_lod_scales`) | `mean_edge(lod) / mean_edge(ref)` (non-alpha-tested body) | derived | per-car linear coarsening of Forza's own LOD meshes relative to finest positive LOD (median 1.33 / 1.78 / 2.27 / 4.54x at LOD 2–5 across 721 cars; 0/721 over `0x280000`, #530) | |
+| Far-LOD tolerance scale (`_lod_scales`) | `mean_edge(lod) / mean_edge(ref)` (non-alpha-tested body) | derived (geometric approx.) | zero-constant per-car linear coarsening of Forza's own LOD meshes relative to finest positive LOD (median 1.33 / 1.78 / 2.27 / 4.54x at LOD 2–5 across 721 cars; 0/721 over `0x280000`, #530) | |
 | `MASK_MARGIN` | 2 texels | numeric | keeps neighbouring triangle pieces meeting on shared edges | |
 
 (`chassis_variants.py` has no fitted rules: chassis record type 5 and part-0 copies are vanilla's.)
