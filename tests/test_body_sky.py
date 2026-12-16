@@ -106,16 +106,19 @@ def test_body_skies_excludes_glass_occluders_and_ignores_garbage_ao():
     floor_zero_ao = make_section("floor", "body", floor_pts, floor_nrm, b"\x00\x00\x00\x00")
     floor_ff_ao = make_section("floor", "body", floor_pts, floor_nrm, b"\xff\xff\xff\xff")
     glass_roof = make_section("glassT", "window", roof_pts, roof_nrm, b"\x00\x00\x00\x00")
+    lens_roof = make_section("headlightL", "detail_glass_clear", roof_pts, roof_nrm, b"\x00\x00\x00\x00")
     opaque_roof = make_section("body", "body", roof_pts, roof_nrm, b"\x69\x00\x00\x00")
 
     v._body_sky_cache.clear()
     sk_glass_0 = v.body_skies([floor_zero_ao, glass_roof], 1)
     sk_glass_ff = v.body_skies([floor_ff_ao, glass_roof], 1)
+    sk_lens = v.body_skies([floor_zero_ao, lens_roof], 1)
     sk_opaque = v.body_skies([floor_zero_ao, opaque_roof], 1)
 
-    # Glass roof casts no occlusion: floor vertices see full sky (1.0), independent of AO byte.
+    # Glass and transparent lamp lenses cast no occlusion: floor vertices see full sky (1.0).
     np.testing.assert_allclose(sk_glass_0[id(floor_zero_ao.lod_vertices)], 1.0)
     np.testing.assert_allclose(sk_glass_ff[id(floor_ff_ao.lod_vertices)], 1.0)
+    np.testing.assert_allclose(sk_lens[id(floor_zero_ao.lod_vertices)], 1.0)
     # Opaque roof blocks overhead sky on the floor.
     assert float(np.mean(sk_opaque[id(floor_zero_ao.lod_vertices)])) < 0.7
 

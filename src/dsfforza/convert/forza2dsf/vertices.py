@@ -317,13 +317,18 @@ def body_occluder_triangles(sections, lod: int | None = None):
     import numpy as np
 
     from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert import lenses
     from dsfforza.formats import carbin
 
     parts = []
     for sec in sections:
         sec_lod = min((s.lod for s in sec.subsections if s.lod > 0), default=0) if lod is None else lod
         for sub in sec.subsections:
-            if sub.lod != sec_lod or fm.classify(sub.material)[0] in (fm.SKIP, fm.GLASS):
+            if (
+                sub.lod != sec_lod
+                or fm.classify(sub.material)[0] in (fm.SKIP, fm.GLASS)
+                or lenses.is_glass_technique(sub.material)
+            ):
                 continue
             tris = sub.tri_array()
             if not len(tris):

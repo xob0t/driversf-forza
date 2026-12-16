@@ -492,7 +492,8 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
 - **Derived converter rule (`forza2dsf/vertices.py` `body_sky` / `body_skies`,
   `tools/accel/src/body_sky.cpp` `dsff_body_sky`):** Eliminates all three fitted constants
   (`SKY_FLOOR`, `SKY_RANGE`, `DEFAULT_AO`). For each body/cockpit mesh, builds one binned-SAH
-  BVH over the opaque triangles (`fm.classify(mat)[0] not in (fm.SKIP, fm.GLASS)`) at per-section
+  BVH over the opaque triangles (`fm.classify(mat)[0] not in (fm.SKIP, fm.GLASS)` and not
+  `lenses.is_glass_technique(mat)`) at per-section
   finest positive LOD (0 for cockpits) and traces `BODY_SKY_RAYS = 32` cosine-weighted Fibonacci
   rays from `p + BODY_SKY_EPS * unit(n)` (`3 mm`, matching `WHEEL_AO_VOXEL`; RMSE `0.025` vs 256
   rays). Rays with `d_y <= 0` return 0 immediately; upward rays score 1 iff they clear all
