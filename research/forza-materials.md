@@ -203,12 +203,17 @@ neither plate shader qualifies. There is no substring filter. Unknown bindings s
 shared trim. A shader that uses a different sampler still needs its own material mapping.
 
 **Deferred diffuse inputs (`TODO(fit, #508)`).** Keep `rubber_trim`, `rubber_trim_2`
-and `bumper_frame` on the existing body-atlas path so the host can draw their gloss.
+and `bumper_frame` on the existing mean-colour swatch path so the host can draw their gloss.
 In FH1 0x89034 / 0x897a8 and FM4 0x1c1a0 the rubber shaders blend `DiffuseColor`
 with dirt. FH1 0xd9050 and FM4 0x3ad10 fetch `BumperFrameSampler`. All read
 `SpecularAmount`, `SpecularColor` and `SpecularPower`. The shared trim material
 would discard that term. The body texels used here remain an approximation until
-those inputs can be represented together with the source gloss.
+those inputs can be represented together with the source gloss. None of the three
+shaders uses variation in body RGB, so these swatches never request picture space.
+Allowing that variation to compete for space caused the planner to flatten 36
+subsections on the Crossfire, including 138 LOD 1 exhaust triangles. With the
+swatches, the combined LOD 1/3/4/5 plan keeps all the pictures, including the
+exhaust. The rear trim contrast flag in the comparison disappears.
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
 Two sampling choices and one alpha approximation remain `TODO(fit, #508)`:
@@ -266,55 +271,80 @@ distinguishes a coloured swatch from grey, and avoids a fitted brightness cutoff
 FM4, preferring FH1 for duplicate names), cut alpha-tested meshes, split trim and
 run `Texturing.plan` on the body without wheels or the lens bake. Compare to
 `8f0fbdd6` by section, material and index list. 720 layouts change. The remaining
-`ASC_KZ1R_12` has all 2,786 eligible triangles rejected by the sample/alpha test.
+`ASC_KZ1R_12` has all 2,786 RGB-fetching candidates rejected by the sample/alpha test.
 All textured and swatch trim inputs resolve to nodamage. No Lights-family trim,
 `engine` or `cage` reaches the pass at this LOD. `misc2`, `matt_colors`,
 `rubber_trime` and other names absent from the effect tables have no proven binding.
 
-Before visibility, 17,865 textured charts vary at solid-block precision, 30,297
-are flat colours different from shared trim, 628 match it and 576 match but need
+For the RGB-fetching techniques alone, before visibility, 17,865 textured charts
+vary at solid-block precision, 30,297 are flat colours different from shared
+trim, 628 match it and 576 match but need
 gloss. The corresponding flat swatch counts are 2,931, 47 and 44 subsections.
 The existing `fm.resolve` swatch rule is a limitation here. In 256 swatch
 subsections on 118 cars the opaque samples span more than one endpoint, but the atlas
 planner still assigns one colour. Across both kinds 59,460 triangles fail the
-sample/alpha test. After visibility, before applying the atlas budget:
+sample/alpha test. The following counts include the deferred gloss swatches,
+after visibility and before applying the atlas budget.
 
 | LOD 1 triangles | Before | After |
 | --- | ---: | ---: |
 | Picture (art + detail) | 242,173 | 467,553 |
-| Flat colour | 88,072 | 1,396,970 |
-| Gloss fallback class | 1,154,479 | 43,208 |
+| Flat colour | 88,072 | 1,667,942 |
+| Gloss fallback class | 1,154,479 | 67,296 |
 | Inferred chrome | 106,653 | 0 |
-| Total moved off shared trim | 1,591,377 | 1,907,731 |
+| Total moved off shared trim | 1,591,377 | 2,202,791 |
 
 The gloss class alone does not count gloss on pictures and other colour cells.
-The planner assigns gloss to 1,365,190 then 1,157,246 trim triangles. In particular,
-290,127 previously moved `rubber_trim` triangles lose the body atlas path. Their
-shader uses a constant colour and dirt. Shared trim still omits their specular.
+The planner assigns gloss to 1,365,190 then 1,451,155 trim triangles. For
+`rubber_trim` the counts are 290,125 on 646 cars then 291,949 on 647 cars.
+For `bumper_frame` they are 1,914 then 1,960 on 232 cars. Neither count decreases
+on any car. `POR_911Turbo_82` keeps 4,371 glossy rubber triangles and 11 glossy
+bumper frame triangles. `ALF_GTA_65` keeps 910 glossy rubber triangles.
 
-Median solid cells per car rise from 6 to 8. Final uniform scale drops on 251 cars,
+Median solid cells per car rise from 6 to 9. Final uniform scale drops on 251 cars,
 stays equal on 341 and rises on 129. The median paired ratio is 1.000, the minimum
 0.879 (`AST_V12Zagato_12`). The 90% check compares each car with its own flattened
 layout before floors, so it cannot bound this ratio between versions. Flat fallback
-goes from 550 subsections (28,029 triangles on 106 cars) to 1,049 (135,782 on 156).
-83 cars gain a fallback and 33 lose one.
+goes from 550 subsections (28,029 triangles on 106 cars) to 1,084 (137,535 on 156).
+83 cars gain a fallback and 33 lose one. Of 137 split pictures on 97 cars (13,500
+triangles) that would have resolved as source swatches, 102 keep the picture and
+35 become swatches only through this budget. None collapses before planning.
+
+**Packing control.** Hold the final split, scaled samples and swatch colours fixed.
+For each layout trial, group the triangle footprints by unscaled family before
+`find_regions`, as though different scales could share the same source rectangles.
+This tests packing only. An actual atlas needs distinct copies to draw the different
+colours. The control flattens pictures on 186 cars. Separate scaled families add
+8 fallback cars (all new relative to master) and avoid 38, with 148 common to
+both plans. Merging rectangles can also waste space. Of the 83 new fallback cars,
+75 still flatten pictures in the control.
+
+The only new `render_compare` flag in the nine pairs is on `BMW_Z4GT3_10`.
+Rear trim contrast drops from 2.72 to 1.77, 51% below the reference. The LOD 1
+plan flattens 12 pictures (484 triangles), previously zero. Combining the
+footprints still flattens all 12. The actual build with all body LODs, wheels
+and lenses flattens 31 subsections, including both exhausts and rear bumper trim.
 
 **Budget.** Estimate the change per exterior from each subsection's unique vertices
 (28 bytes plain or 32 gloss/chrome) plus six index bytes per triangle and about
 12 KiB per extra gloss material. Apply the delta to the 721 historical packed
-exteriors. The largest projected MDXN is 2,603,740 bytes and VEHC 2,616,028 bytes.
-No estimate crosses the MDXN limit (0x2c0000) or static read buffer (0x280000).
+exteriors. The largest projected MDXN is 2,617,428 bytes and VEHC 2,629,716 bytes.
+No estimate crosses the MDXN limit (0x2c0000). One exceeds the static buffer (0x280000).
 This omits alignment, subsequent mesh splits and merges, and changes in other parts.
-An extra build of the closest car (`AST_VantageV600_98`) passes archive lint at
-0x27b800 MDXN and 0x27e000 VEHC, with 8 KiB buffer space left. The six paired
-builds (Veyron, Crossfire, GTA, Cougar Eliminator, Volt and F40) all pass archive
-lint. Their packed exterior MDXNs shrink by 4–28 KiB and interiors stay unchanged.
+Paired builds of the three highest estimates against `662384d8` confirm a new
+chase-ring cabin fallback on `AST_VantageV600_98` (#578). The additional gloss copy
+for `misc` takes the whole-cabin MDXN from 0x27c000 to 0x27f000 and VEHC from
+0x27f000 to 0x283000. With the fallback it packs at 0x229800 MDXN, 0x22c000 VEHC.
+`BMW_Z4GT3_10` and `ALF_GTV6_86` use the chase ring in both builds. The original six
+pairs (Veyron, Crossfire, GTA, Cougar Eliminator, Volt and F40) retain the whole
+cabin, with exterior MDXN changes of −4 to +16 KiB. All nine pairs pass archive
+lint and their interior MDXNs stay unchanged.
 
 **Confirmed-runtime, VM 2.** With palette 0, the Veyron's roof scoops and Crossfire's
 wing strakes should retain their shading without the near-white sky reflection of
 shared chrome. The Alfa GTA's white and green cloverleaf should remain a picture but
 darken with the rest of `misc`. All three predictions hold in the paired deck and
-left views in `vm2-20261216-052514` and `vm2-20261216-053932`. These are checks of
+left views in `vm2-20261216-063548` and `vm2-20261216-064141`. These are checks of
 the conversion in DSF. They do not determine Forza's runtime texture gamma.
 
 ## Forza's trim shaders
