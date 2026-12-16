@@ -442,25 +442,40 @@ def test_dilate_rect_asymmetric():
     np.testing.assert_array_equal(got, want)
 
 
-def test_harmonic_fill_preserves_known_and_bridges_linear_ramp():
-    """_harmonic_fill leaves every known pixel untouched and recovers a linear ramp inside a hole."""
+def test_harmonic_fill_preserves_known_and_bridges_2d_harmonic_field():
+    """_harmonic_fill leaves known pixels untouched and converges on a non-linear 2D harmonic
+    field where 1D horizontal interpolation is wrong inside the hole."""
     h, w = 24, 32
     yy, xx = np.indices((h, w))
-    ramp = np.stack([20 + 4 * xx, 40 + 3 * yy, 10 + 2 * xx + 2 * yy], axis=-1).astype(np.uint8)
+    # Discrete Laplacian of (x-16)^2 - (y-12)^2 is 2 - 2 = 0 everywhere, while row-wise
+    # linear interpolation across x in [8..24) has a peak error of 0.15 * 8^2 = 9.6 levels.
+    field = np.stack(
+        [
+            128 + 2 * (xx - 16) + 0.15 * ((xx - 16) ** 2 - (yy - 12) ** 2),
+            120 + 3 * (yy - 12) - 0.12 * ((xx - 16) ** 2 - (yy - 12) ** 2),
+            90 + (xx - 16) + (yy - 12),
+        ],
+        axis=-1,
+    )
+    ref = np.clip(np.round(field), 0, 255).astype(np.uint8)
     known = np.ones((h, w), bool)
     known[6:18, 8:24] = False
-    corrupted = ramp.copy()
+    # Confirm 1D horizontal interpolation alone would fail by > 8 levels in the hole.
+    xs = np.arange(w)
+    row12_1d = np.interp(xs[8:24], xs[known[12]], ref[12, known[12], 0])
+    assert float(np.abs(row12_1d - ref[12, 8:24, 0]).max()) > 8.0
+
+    corrupted = ref.copy()
     corrupted[~known] = (255, 0, 255)
-    filled = g._harmonic_fill(corrupted, known, iters=600)
-    np.testing.assert_array_equal(filled[known], ramp[known])
-    # Discrete Laplace of a linear function is identically 0, so the interior matches within rounding.
-    assert int(np.abs(filled.astype(int) - ramp.astype(int)).max()) <= 1
+    filled = g._harmonic_fill(corrupted, known)
+    np.testing.assert_array_equal(filled[known], ref[known])
+    assert int(np.abs(filled.astype(int) - ref.astype(int)).max()) <= 1
 
 
-def test_recover_backdrop_from_masks_median_coverage_and_outlier_rejection():
-    """recover_backdrop_from_masks counts unmasked opaque pixels, recovers exact backdrop via
-    pixelwise median for coverage >= min_obs (rejecting a single unmasked outlier at n = 3),
-    and leaves pixels outside the panel transparent with coverage 0."""
+def test_recover_backdrop_from_masks_explicit_unknown_and_observations():
+    """recover_backdrop_from_masks preserves every cov >= 1 observation (including cov == 1 and 2),
+    rejects a single outlier at cov == 3, leaves cov == 0 explicitly transparent by default, and
+    only fills cov == 0 when fill_unknown=True."""
     h, w = 28, 36
     panel = (1, 1, 33, 25)
     yy, xx = np.indices((h, w))
@@ -470,32 +485,112 @@ def test_recover_backdrop_from_masks_median_coverage_and_outlier_rejection():
     pics[:, panel[1] : panel[3], panel[0] : panel[2], :3] = true_bg[panel[1] : panel[3], panel[0] : panel[2]]
     pics[:, panel[1] : panel[3], panel[0] : panel[2], 3] = 255
     masks = np.zeros((n, h, w), bool)
-    # Every picture has a different car/glyph patch masked out; pictures 0..7 all cover [12:18, 18:26].
     for i in range(n):
+        # Always covered: cov == 0
         masks[i, 12:18, 18:26] = True
         pics[i, 12:18, 18:26, :3] = (200, 10 + i * 20, 15)
-        # Moving glyph on the left: covered in 5 of 8 pictures -> 3 unmasked observations
+        # Covered in 7 of 8 pictures -> cov == 1
+        if i < 7:
+            masks[i, 18:22, 3:8] = True
+            pics[i, 18:22, 3:8, :3] = (255, 0, 0)
+        # Covered in 5 of 8 pictures -> cov == 3
         if i < 5:
             masks[i, 4:8, 3:9] = True
             pics[i, 4:8, 3:9, :3] = (255, 255, 255)
     # Inject a single unmasked outlier on picture 7 inside [4:8, 3:9] (where cov = 3): median rejects it.
     pics[7, 4:8, 3:9, :3] = (250, 0, 0)
 
-    backdrop, cov = g.recover_backdrop_from_masks(pics, masks, panel, min_obs=3)
+    backdrop, cov = g.recover_backdrop_from_masks(pics, masks, panel)
     rgba = backdrop.array()
     # Outside panel: transparent and coverage 0
     assert (rgba[0, :, 3] == 0).all() and (rgba[:, 0, 3] == 0).all()
     assert (cov[0, :] == 0).all() and (cov[:, 0] == 0).all()
-    # Always-covered interior: coverage == 0, opaque harmonic fill (not the red car colours)
+    # Always-covered interior: coverage == 0, explicitly unknown (alpha == 0, RGB == 0)
     assert (cov[12:18, 18:26] == 0).all()
-    assert (rgba[12:18, 18:26, 3] == 255).all()
-    assert int(rgba[12:18, 18:26, 0].max()) < 160
+    assert (rgba[12:18, 18:26] == 0).all()
+    # Single-observation region: cov == 1 preserved with exact observed RGB and alpha == 255
+    assert (cov[18:22, 3:8] == 1).all()
+    assert (rgba[18:22, 3:8, 3] == 255).all()
+    np.testing.assert_array_equal(rgba[18:22, 3:8, :3], true_bg[18:22, 3:8])
     # Left glyph band: exact coverage 3, exact true backdrop recovered despite 1 unmasked red outlier
     assert (cov[4:8, 3:9] == 3).all()
     np.testing.assert_array_equal(rgba[4:8, 3:9, :3], true_bg[4:8, 3:9])
     # Fully unmasked pixels: coverage == n and exact true backdrop
     assert int(cov[2, 2]) == n
     np.testing.assert_array_equal(rgba[2, 2, :3], true_bg[2, 2])
+
+    # Compositor mode (fill_unknown=True) fills only cov == 0 with opaque harmonic continuation.
+    filled, cov2 = g.recover_backdrop_from_masks(pics, masks, panel, fill_unknown=True)
+    frgba = filled.array()
+    np.testing.assert_array_equal(cov2, cov)
+    assert (frgba[12:18, 18:26, 3] == 255).all()
+    assert int(frgba[12:18, 18:26, 0].max()) < 160
+    np.testing.assert_array_equal(frgba[cov >= 1], rgba[cov >= 1])
+
+
+def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
+    """vanilla_backdrop_with_coverage validates gui existence before reading cache, reports missing
+    vehiclestats.lua cleanly, and aborts instead of caching when every silhouette fit fails."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    w, h = g.PICTURE_SIZE
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        cdir = tmp_path / "cache"
+        cdir.mkdir()
+        (cdir / g.BACKDROP_CACHE).write_bytes(bytes(w * h * 4))
+        (cdir / g.BACKDROP_COV_CACHE).write_bytes(bytes(w * h))
+        (cdir / g.BACKDROP_META_CACHE).write_text(json.dumps({"gui": "stale"}), encoding="utf-8")
+
+        # Nonexistent --gui must fail rather than returning a stale cache.
+        try:
+            g.vanilla_backdrop_with_coverage(tmp_path / "missing.sp", cache_dir=cdir)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("expected FileNotFoundError for missing gui.sp")
+
+        fake_gui = tmp_path / "gui.sp"
+        fake_gui.write_bytes(b"fake")
+        fake_sp = tmp_path / "dngvehicles.sp"
+        fake_sp.write_bytes(b"fake")
+
+        # Missing vehiclestats.lua raises FileNotFoundError instead of a NumPy stack error.
+        with (
+            mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "VEHICLE_STATS_LUA", tmp_path / "nope.lua"),
+            mock.patch.object(g, "_vanilla_picture_records", return_value=[]),
+        ):
+            try:
+                g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1)
+            except FileNotFoundError as exc:
+                assert "game_data prepare" in str(exc)
+            else:
+                raise AssertionError("expected FileNotFoundError when vehiclestats.lua is missing")
+
+        # All rejected fits raise RuntimeError and do not overwrite the cache with contaminated data.
+        cdir2 = tmp_path / "cache2"
+        dummy_pic = np.full((h, w, 4), 128, np.uint8)
+        with (
+            mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "_vanilla_picture_records", return_value=[("car_a", b"", dummy_pic)] * 3),
+            mock.patch.object(g, "vanilla_stats", dict),
+            mock.patch.object(
+                g, "_multi_maker_dxt5_ref", return_value=(np.zeros((h, w, 3), np.int16), np.zeros((h, w), bool))
+            ),
+            mock.patch.object(g, "_vanilla_glyph_masks", return_value=(np.zeros((3, h, w), bool), 0, 0)),
+            mock.patch.object(g, "_fit_backdrop_car", return_value=(np.zeros((h, w), bool), 0.2)),
+        ):
+            try:
+                g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir2, jobs=1)
+            except RuntimeError as exc:
+                assert "recall" in str(exc)
+            else:
+                raise AssertionError("expected RuntimeError when all fits fail recall")
+        assert not (cdir2 / g.BACKDROP_CACHE).exists()
 
 
 def test_match_one_glyph_locates_and_masks_shifted_glyph():
