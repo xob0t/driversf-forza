@@ -3,7 +3,7 @@
 A DSF vehicle's full entry holds NONR/SPSR (research/lights.md, "Paint"):
 
     SPID  u32 vehicle (spool) ID
-    SPSS  paint palette: 1 to 14 SPSP, one per paint choice; the game picks
+    SPSS  paint palette: 1 to 14 SPSP in vanilla, one per paint choice; the game picks
           one per spawned car (garageSpawnVehicle passes the index as `shader`)
           SPSP  9 MARP render parameters (7 on two vehicles):
                 g_vec4TintColour1_Alpha  (x, 1, z, 1) metallic, (0, 0, 0, 1) solid;
@@ -54,7 +54,8 @@ import numpy as np
 from dsfforza import REPO
 from dsfforza.formats.chnk import Entry, child, entry_size, leaf_bytes
 
-MAX_COLOURS = 14  # the largest vanilla palette; TODO(fit, #528): no engine limit cited
+# Driver.exe 1.04, 0x88c1e0: the SPSS reader stops at 16 SPSPs (paint-re.md section 7).
+MAX_COLOURS = 16
 
 
 @dataclass
@@ -136,23 +137,9 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
 
 
 def pick_colours(colours: list[ForzaColour], limit: int = MAX_COLOURS) -> list[ForzaColour]:
-    """At most `limit` colours, in Forza's order. Beyond the limit keep the
-    most distinct ones (farthest-point in sRGB from the first colour on), so a
-    long list like the Charger Daytona's 20 keeps its white, grey and black
-    rather than its first 14."""
-    # TODO(fit, #528): squared sRGB plus 400 for a different metallic flag is a chosen metric.
-    if len(colours) <= limit:
-        return list(colours)
-    chosen = [0]
-
-    def d(i, j):
-        a, b = colours[i], colours[j]
-        return sum((x - y) ** 2 for x, y in zip(a.rgb, b.rgb)) + (0 if a.metallic == b.metallic else 400)
-
-    while len(chosen) < limit:
-        best = max((i for i in range(len(colours)) if i not in chosen), key=lambda i: min(d(i, j) for j in chosen))
-        chosen.append(best)
-    return [colours[i] for i in sorted(chosen)]
+    """Take the first distinct finishes in Combo_Colors.Sequence order (forza_colours).
+    Forza's ordered query and the SPSR reader are in paint-re.md section 7."""
+    return colours[: max(0, min(limit, MAX_COLOURS))]
 
 
 # --- MARP / SPSP ------------------------------------------------------------------
@@ -251,6 +238,10 @@ def apparent(params: dict) -> tuple[float, float, float]:
 # g_vLuminanceControl (HDRTonemapOffset 2, .w 0.3) and g_fMiddleGrey, Reinhard on Rec. 709
 # luminance with white W, the colour grade, sRGB.
 REC709 = np.array([0.2125, 0.7154, 0.0721])
+# Bright pass 0CFF7616 uses unexposed Rec. 601 and ClearDay's g_vThreshold.x
+# (research/lights-re.md, "Bloom threshold").
+REC601 = np.array([0.299, 0.587, 0.114])
+BLOOM_THRESHOLD = 0.5
 TONEMAP_OFFSET, LUMINANCE_W, MIDDLE_GREY, WHITE = 2.0, 0.3, 1.5, 5.0
 # The light on sunlit paint over its albedo in the frames dumped in game (33 sunlit dumps):
 # median 2.13, facing the sun 3.0, turned from it 0.8; their adapted luminance about 0.2.
@@ -341,15 +332,23 @@ def screen(hdr, la: float = LA_REF) -> np.ndarray:
     return encode_srgb(grade3d(tonemap(hdr, exposure(la))))
 
 
-def knee(a) -> float:
-    """The largest albedo channel worth having: past it the median sunlit panel gets no
-    brighter on screen and the shading across the body flattens (a panel facing the sun shows
-    what the median one does). A neutral grey stops gaining near 0.5, a saturated colour (one
-    strong channel) near 0.3 (paint-re.md, "Why bright reds look flat")."""
-    # TODO(fit, #528): a line through two values read off the screen model; the knee per hue
-    # follows from the chain itself (where the grade saturates at LIGHT_SUN).
+def knee(a, la: float = LA_REF) -> float:
+    """Largest albedo peak before the sun-facing panel clips in the bright pass or grade."""
     a = np.asarray(a, np.float64)
-    return 0.5 - 0.2 * (1 - a.min() / max(a.max(), 1e-6))
+    peak = float(a.max())
+    if peak == 0:
+        return 1.0
+    # ClearDay samples the last LUT texel centre at tone-mapped 1 (paint-re.md section 7).
+    # For hue h with max(h) = 1, Y = luminance(h), x = exposure * LIGHT_SUN * peak,
+    # the first channel gets there at x (1 + x Y / W^2) / (1 + x Y) = 1.
+    # Rationalise the positive quadratic root to avoid cancellation near the primaries.
+    hue = a / peak
+    y = float(hue @ REC709)
+    x = 2 / (1 - y + ((1 - y) ** 2 + 4 * y / WHITE**2) ** 0.5)
+    # The other branch clips sat(Y601 - (La + threshold)) before the bloom blur.
+    # On light neutrals this reaches 1 before any grade coordinate does.
+    bright = (1 + la + BLOOM_THRESHOLD) / float(hue @ REC601)
+    return min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
 
 
 def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray:
@@ -369,14 +368,17 @@ def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 
     target = np.asarray(srgb, np.float64)
     t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
     a = _solve(t_lin, light, la, iters)
-    if a.max() <= knee(a) + 1e-3:
+    cap = knee(a, la)
+    # _solve clamps channels to 1. At that bound we must still search for a dimmer
+    # target, or clipped whites would bypass the hue-dependent cap.
+    if a.max() < cap:
         return a
     lo, hi = 0.0, 1.0
-    best = a * knee(a) / a.max()
+    best = a * cap / a.max()
     for _ in range(14):
         k = (lo + hi) / 2
         b = _solve(t_lin * k, light, la, iters)
-        if b.max() <= knee(b) + 1e-3:
+        if b.max() < knee(b, la):
             lo, best = k, b
         else:
             hi = k
@@ -404,14 +406,9 @@ FORZA_METALLIC_BODY |= {"SpecularAmount3": 6.0, "SpecularPower3": 4.0}
 # 1.55, times FresnelScalar and reflectionScaler, 1.0 in both games: RE round 3b, #379) 0.042
 # and 0.9: 1.0 matches both ends. Vanilla has 0.5 on 917 of 946 entries.
 REFLECTION = 1.0
-# The second specular (the sheen, tinted by the paint): vanilla's own scale, relative to
-# Forza's lobes. A colour without lobes takes the common vanilla 0.1 at power 5; the
-# Metallic.xml lobes (7 x lobe^6 + 6 x lobe^4 over a diffuse halved by PaintScale 0.5) take
-# vanilla's p75, 0.3, scaled by the lobes' amount and PaintScale, at their powers weighted
-# by amount (5.1).
-# TODO(fit, #528): vanilla's common value and its 75th percentile ("a starting point to tune",
-# paint-re.md section 6); the literal match needs Forza's light units.
-SOLID_SHEEN = (0.1, 5.0)
+# TODO(fit, #528): for nonzero lobes keep vanilla's p75 scaled by amount and PaintScale,
+# with the amount-weighted power. Forza's lobes point at the sun and sky respectively,
+# with different SH weights. DSF has only one tinted sun lobe (paint-re.md section 7).
 LOBE_SHEEN = 0.3
 LOBE_AMOUNT = FORZA_METALLIC_BODY["SpecularAmount2"] + FORZA_METALLIC_BODY["SpecularAmount3"]
 
@@ -443,7 +440,9 @@ def clear_coat(body: dict[str, float]) -> dict[str, float]:
         power = body["SpecularAmount2"] * body["SpecularPower2"] + body["SpecularAmount3"] * body["SpecularPower3"]
         sheen_power = power / amount
     else:
-        sheen, sheen_power = SOLID_SHEEN
+        # Both broad terms vanish in the body shaders (FH1 0x7a3e8, FM4 0x16600).
+        # DSF still draws its white glint and reflection. Power is inert at zero intensity.
+        sheen, sheen_power = 0.0, body["SpecularPower2"]
     return {
         "g_hCustomFresnelPower": 1.0,
         "g_hCustomReflectionAmount": REFLECTION * body["FresnelScalar"] / FORZA_BODY["FresnelScalar"],

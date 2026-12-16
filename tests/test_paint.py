@@ -5,6 +5,8 @@ at the knee, under Forza's clear coat."""
 from __future__ import annotations
 
 import json
+import sqlite3
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,7 @@ import numpy as np
 from dsfforza.build import port_car
 from dsfforza.build.forza_roster import Source
 from dsfforza.convert import paint
+from dsfforza.formats.chnk import Entry
 
 F50_RED = paint.ForzaColour(1, (0xC0, 0x00, 0x00), False, "Red")  # FER_F50GT_96, the F40
 BLUE = paint.ForzaColour(1, (0x03, 0x6B, 0xE3), True, "Blue")  # NIS_370Z_10
@@ -43,21 +46,35 @@ class Albedo(unittest.TestCase):
         self.assertLess(max(a[1:]), 0.005)
 
     def test_capped_at_the_knee(self):
-        # Colours the screen can't show stop where more albedo would only flatten the body:
-        # 0.3 for a saturated colour, 0.5 for a grey; the hue is kept.
+        # The brightest panel still fits the grade, even after rounding the palette.
         for colour in (BLUE, WHITE):
             a = np.array(paint.swatch_albedo(colour.rgb))
-            self.assertLessEqual(a.max(), paint.knee(a) + 2e-3)
+            coords = paint.tonemap(paint.LIGHT_SUN * a, paint.exposure(paint.LA_REF))
+            self.assertLessEqual(coords.max(), 1 + 5e-5)
         blue = paint.swatch_albedo(BLUE.rgb)
         self.assertGreater(blue[2], 5 * blue[1])
         self.assertLess(blue[0], 0.01)
 
+    def test_solver_clamp_is_not_a_white_solution(self):
+        # At the channel ceiling the solve can return (1,1,1) even when the grade
+        # needs a cooler albedo. Still search for the brightest neutral it can show.
+        a = paint.albedo_for(np.ones(3))
+        self.assertLess(a.max(), 1)
+        self.assertLessEqual(a.max(), paint.knee(a))
+        np.testing.assert_allclose(np.ptp(paint.screen(paint.LIGHT_REF * a)), 0, atol=1 / 255)
+
     def test_black_is_black(self):
         self.assertLess(max(paint.swatch_albedo(BLACK.rgb)), 0.003)
 
-    def test_knee(self):
-        self.assertAlmostEqual(paint.knee(np.array([0.2, 0.2, 0.2])), 0.5)
-        self.assertAlmostEqual(paint.knee(np.array([0.2, 0.0, 0.0])), 0.3)
+    def test_knee_depends_on_luminance_at_the_same_saturation(self):
+        blue, red, green = [paint.knee(hue) for hue in np.eye(3)[[2, 0, 1]]]
+        self.assertLess(blue, red)
+        self.assertLess(red, green)
+        self.assertEqual(paint.knee([0, 0, 0]), 1.0)
+
+    def test_knee_is_independent_of_input_scale(self):
+        hue = np.array([1.0, 0.65, 0.1])
+        self.assertAlmostEqual(paint.knee(hue), paint.knee(0.01 * hue))
 
 
 class ClearCoat(unittest.TestCase):
@@ -69,12 +86,21 @@ class ClearCoat(unittest.TestCase):
 
     def test_sheen_from_the_metallic_lobes(self):
         solid, metallic = paint.shade(F50_RED), paint.shade(BLUE)
-        self.assertEqual((solid["g_hSecondSpecularIntensity"], solid["g_hSecondSpecularPower"]), (0.1, 5.0))
+        self.assertEqual(solid["g_hSecondSpecularIntensity"], 0.0)
         self.assertAlmostEqual(metallic["g_hSecondSpecularIntensity"], 0.3)
         self.assertAlmostEqual(metallic["g_hSecondSpecularPower"], 66 / 13, places=2)
         # The 370Z's silver file (SpecularAmount2 1, PaintScale 0.7): 0.3 x 1 / 13 x 0.5 / 0.7.
         silver = paint.clear_coat(paint.FORZA_BODY | {"SpecularAmount2": 1.0, "SpecularPower2": 6.0, "PaintScale": 0.7})
         self.assertAlmostEqual(silver["g_hSecondSpecularIntensity"], 0.3 / 13 * 0.5 / 0.7, places=3)
+
+    def test_both_lobes_disabled_by_colour_file(self):
+        body = {"SpecularAmount2": 0.0, "SpecularAmount3": 0.0}
+        colour = paint.ForzaColour(1, BLUE.rgb, True, "Blue", body)
+        self.assertEqual(paint.shade(colour)["g_hSecondSpecularIntensity"], 0.0)
+
+    def test_sky_lobe_alone_still_has_sheen(self):
+        body = paint.FORZA_BODY | {"SpecularAmount3": 6.0}
+        self.assertGreater(paint.clear_coat(body)["g_hSecondSpecularIntensity"], 0.0)
 
     def test_metallic_flag_kept(self):
         self.assertTrue(paint.is_metallic(paint.shade(BLUE)))
@@ -94,6 +120,46 @@ class ClearCoat(unittest.TestCase):
             "g_hSecondSpecularPower",
         ):
             self.assertIn(name, q)
+
+
+class Palette(unittest.TestCase):
+    def test_install_keeps_prefix_under_both_limits(self):
+        def chunk(tag, *children):
+            return Entry(tag, 0, 0, 0, 2, None, children=list(children))
+
+        tint = struct.pack("<32s4fI", b"g_vec3TintColour2", 0, 0, 0, 1, 3)
+        template = chunk("SPSP", Entry("MARP", 0, len(tint), 0, 2, None, payload=tint))
+        palette = chunk("SPSS", template)
+        full = chunk("VEHC", chunk("NONR", chunk("SPSR", palette)))
+        colours = [paint.ForzaColour(i, (i, 0, 0), False, "Red") for i in range(1, 21)]
+        report = paint.install(None, full, colours)
+        self.assertEqual(len(palette.children), 16)
+        smaller = paint.install(None, full, colours, nonr_limit=report["nonr"] - 1)
+        self.assertEqual([c["sequence"] for c in smaller["colours"]], list(range(1, 16)))
+
+    def test_sequence_before_limit_with_repeated_liveries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "gamedb.slt")
+            db = sqlite3.connect(path)
+            try:
+                db.executescript("""
+                    CREATE TABLE Data_Car(Id, MediaName);
+                    INSERT INTO Data_Car VALUES(1, 'car');
+                    CREATE TABLE List_ColorClass(ColorClassId, ColorClass);
+                    CREATE TABLE Combo_Colors(Ordinal, Sequence, RGB, Metallic, ColorClassId);
+                """)
+                db.executemany(
+                    "INSERT INTO Combo_Colors VALUES(1, ?, ?, ?, NULL)",
+                    [(i, i, 0) for i in range(19, 3, -1)] + [(3, 1, 1), (2, 1, 0), (1, 1, 0)],
+                )
+                db.commit()
+            finally:
+                db.close()
+            colours = paint.forza_colours(path, "car")
+        self.assertEqual(len(colours), 18)
+        self.assertEqual([c.sequence for c in paint.pick_colours(colours)], [1, *range(3, 18)])
+        self.assertEqual(paint.pick_colours(colours, 2), colours[:2])
+        self.assertEqual(paint.pick_colours(colours, 0), [])
 
 
 class Apparent(unittest.TestCase):
