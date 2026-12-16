@@ -671,8 +671,9 @@ Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probe
   big-endian signed `int16 / 32767`) and compute `d = oT2.w = max(0, dot(sh, c36))` and
   `H = max(0, dot(sh, c37..c39))`. On real `.carbin` body meshes (`fh1/NIS_370Z_10`
   `c126 = (-0.339258, 0.678905)`, `fm4/NIS_370Z_10` `(-0.338994, 0.678613)`,
-  `fh1/TVR_Sagaris_05` `(-0.339659, 0.688118)`), the unpacked `sh` is the standard Order-2
-  cosine-lobe transfer `T = (1/π)[√π/2, √(π/3)(-n_y, n_z, -n_x)]`.
+  `fh1/TVR_Sagaris_05` `(-0.339659, 0.688118)`), the unoccluded idealization of `sh` is the
+  Order-2 cosine-lobe transfer `T = (1/π)[√π/2, √(π/3)(-n_y, n_z, -n_x)]`, while actual stored
+  per-vertex transfers vary substantially with local self-occlusion.
 - **CPU SH upload and outdoor `shDirectionalColour` (`S`).** Both XEXs evaluate Order-2 SH
   with `D3DXSHEvalDirectionalLight` (FH1 `0x83097d78`, scaled by `4π/3`, so unoccluded
   `d = max(0, 1/3 + 2/3 N·L)`) and `D3DXSHEvalHemisphereLight` (FH1 `0x83097ec8`, factor
@@ -684,51 +685,67 @@ Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probe
     evaluates `TimeOfDayA.xml` curves linearly and writes `SunColor × SunColorMult` via
     `ITrackPresentation::vtable[0xb0]` (`0x82d4f258`, base `this + 0xc0` via `0x8243bc78`).
     At 15:00 (`sun_y = 0.760`, matching ClearDay's `0.760`), `S = (0.728, 0.590, 0.331)`,
-    `S_lum = S · REC709 = 0.6008`; at 12:00 (`sun_y = 0.805`), `S_lum = 0.5921`; 10:00–16:00
-    median `0.5921` (peak 14:00: `0.6530`).
+    `S_lum = S · REC709 = 0.6008`; at 12:00 (`sun_y = 0.805`), `S_lum = 0.5921`;
+    minute-sampled 10:00–16:00 median `0.5968` (`0.596782`), minute peak **`0.6608` at 13:42**
+    (hourly-sample peak `0.6530` at 14:00).
   - **FM4 outdoor race tracks** (all 24 tracks ship `.sh` probe files sampled via
     `0x82312f38` -> `0x8291a638` -> `0x822d55d8` and set `S = iblSunColor × iblDirectScale`):
     across all 24 tracks `S_lum` spans `0.5390..0.6500`, **median `0.6000`**, mean `0.6099`.
   - Both games converge to **`FORZA_SUN_LUM = 0.60`**.
-- **Exact cancellation identities.** Across all 12 headings on `fh1/NIS_370Z_10`,
-  `fm4/NIS_370Z_10` and `fh1/TVR_Sagaris_05` body meshes, `max(D · REC709)` is `0.476` at
-  `S_lum = 0.600` (`0.663` even at FH1's 14:00 peak `0.653`), strictly below `1.0` on 100%
-  of vertices. Because `D = k S` with scalar `k = d × smoothstep(t)`, `min(1, D · REC709)
-  = k S_lum`, giving the exact vector identity
+- **Cancellation in the tested outdoor domain.** Evaluating all LOD 1 `body` vertices of
+  `fh1/NIS_370Z_10` (16,475 verts), `fm4/NIS_370Z_10` (16,475 verts), and `fh1/TVR_Sagaris_05`
+  (9,653 verts; raw SH bytes unpacked in `[T0, T1, T2, T3]` order as fetched by the vertex
+  shader, i.e. positive DC `T0` in channel 0) across 12 evenly spaced headings at ClearDay sun
+  elevation `sun_y = 0.760` gives `max(d) = 1.046..1.050`, so `max(D · REC709)` is `0.502..0.507`
+  for white `S = (0.60, 0.60, 0.60)`, `0.621..0.624` for FH1 15:00 `S = (0.728, 0.590, 0.331)`,
+  and **`0.690..0.693`** even at FH1's 13:42 peak (`S_lum = 0.6608`), strictly below `1.0` on
+  100% of tested vertices. Whenever `D · REC709 <= 1` (`D = k S` with scalar
+  `k = d × smoothstep(t)`), `min(1, D · REC709) = k S_lum`, giving the exact vector identity
   ```text
   B2 = SpecularAmount2 × S_lum × sat(R · L)^SpecularPower2 × D
   ```
-  and for neutral sky (`H.r ≈ H_lum`), `B3 / H ≈ SpecularAmount3 × sat(R.y)^SpecularPower3`.
-  Both `PaintScale` and the vertex SH / `SHBTransition` factor `k` cancel out identically!
+  and under the neutral-sky approximation `H.r ≈ H_lum` (well supported by FH1 midday
+  `CarHLColourTop`; sampled FM4 `.sh` probes are visibly less neutral),
+  `B3 / H ≈ SpecularAmount3 × sat(R.y)^SpecularPower3`.
+  Both `PaintScale` and the vertex SH / `SHBTransition` factor `k` cancel out identically in
+  this domain!
 - **Projection onto DSF ClearDay's single sun lobe.** Evaluating Forza's relative broad
   highlights in DSF ClearDay's own sun and ambient lighting (`L_dir = max(0, N·L_sun) ×
-  SUN_LUM`, `L_amb = AMB_MID + AMB_HALF × (N·A_axis)` from section 2; `dirAmount = 1` on
-  sunlit panels `N·L_sun > 0` and `0` in convex self-shadow):
+  SUN_LUM`, `L_amb = AMB_MID + AMB_HALF × (N·A_axis)` from section 2; the geometric sunlit
+  filter `N·L_sun > 0` approximates GPCH 26's `dirAmount`, which includes AO and PSSM shadow
+  coverage):
   ```text
   T(N, E) = SpecularAmount2 × 0.60 × L_dir(N) × sat(R · L_spec)^SpecularPower2
           + SpecularAmount3 × L_amb(N) × sat(R.y)^SpecularPower3
   ```
   and taking the projected-area (`N·E`) L2 projection onto DSF's single painted sun lobe
-  `s2i × (0.565 × vehSpec · REC709) × sat(R · L_spec)^s2p` over the sunlit upper hemisphere
-  (`N.y >= 0`, `E.y >= 0`, `N·E > 0`, `N·L_sun > 0`, deterministic Fibonacci lattice
-  `256 × 64`, `s2p` on 200 log-spaced powers in `0.25..128`; `paint.broad_lobe`):
-  - **Metallic.xml (`7, 6 / 6, 4`)**: `s2i = 0.4815, s2p = 4.614` (`R² = 0.842`; real-mesh
-    cross-check averaged over 12 headings and `5°..25°` camera elevations gives `0.430 / 4.5`
-    on both FH1 and FM4 `NIS_370Z_10` and `0.405 / 4.2` on `TVR_Sagaris_05`).
-  - **370Z silver (`1, 6 / 6, 4`, `PaintScale 0.7`)**: `0.1063 / 1.640` (`R² = 0.378`).
+  `s2i × (0.565 × vehSpec · REC709) × max(R · L_spec, 1e-4)^s2p` (matching GPCH 26 hash
+  `761B0520`'s `1e-4` floor before `log_pp` / `exp_pp`, making fractional powers safe) over the
+  8,986 retained visible sunlit upper-hemisphere pairs (`N.y >= 0`, `E.y >= 0`, `N·E > 0`,
+  `N·L_sun > 0`, deterministic Fibonacci lattice `256 × 64`, `s2p` on 200 log-spaced powers in
+  `0.25..128`; `paint.broad_lobe`; weighted centered `R² = 1 - Σ w(T - T̂)² / Σ w(T - T̄)²`):
+  - **Metallic.xml (`7, 6 / 6, 4`)**: `s2i = 0.4815, s2p = 4.614` (`R² = 0.869`, converged to
+    `0.869` on a finer grid; real-mesh cross-check averaged over 12 headings and `5°..25°`
+    camera elevations gives `0.430 / 4.5` on both FH1 and FM4 `NIS_370Z_10` and `0.405 / 4.2`
+    on `TVR_Sagaris_05`).
+  - **370Z silver (`1, 6 / 6, 4`, `PaintScale 0.7`)**: `0.1063 / 1.640` (`R² = 0.411`).
   - **Focus RS500 matte black (`8, 12 / 40, 4`, `PaintScale 0.3`, `FresnelScalar 0`)**:
-    `0.6440 / 1.589` (`R² = 0.328`; old fit inflated to `1.846 / 5.333` via `0.5 / 0.3`).
-  - **KEN_T440_12 #4 (`20, 8 / 4, 4`, `PaintScale 1.1`)**: `1.3017 / 7.619` (`R² = 0.927`;
+    `0.6440 / 1.589` (`R² = 0.359`; old fit inflated to `1.846 / 5.333` via `0.5 / 0.3`).
+  - **KEN_T440_12 #4 (`20, 8 / 4, 4`, `PaintScale 1.1`)**: `1.3017 / 7.619` (`R² = 0.945`;
     old fit compressed to `0.252 / 7.333` via `0.5 / 1.1`).
-  - **DOD_Dart_68 #1 (`1, 4 / 10, 120`)**: `0.0635 / 3.480` (old weighted power gave
-    `109.455` because `p3 = 120` dominated the average despite pointing straight up where
-    `0.768^120 ≈ 0` at `L_spec`).
+  - **DOD_Dart_68 #1 (`1, 4 / 10, 120`)**: `0.0635 / 3.480` (`R² = 0.670`; old weighted power
+    gave `109.455` because `p3 = 120` dominated the average despite pointing straight up where
+    `0.768^120 ≈ 0` at `L_spec`). Because `p3 = 120` is very narrow, the `256 × 64` / 200-power
+    quadrature has more discretization error here than on common finishes (`s2p` shifts to
+    `~3.303` on a `2048 × 512` grid with 801 candidate powers).
   - **Irreducible `B3` residual**: `B3` is centred on `+Y` (`39.8°` from ClearDay's `L_spec`)
     and stays active in shadow, whereas DSF has only one sun-aligned lobe zeroed by PSSM.
-    On `B2`-dominated finishes (96.4% of metallic finishes use `Metallic.xml`) DSF's single
-    lobe captures 84% of the linear variance (`R² = 0.842`); on `B3`-dominated finishes
-    (`370Z` silver, `Focus RS500`, `KEN_T440_12 #2`), 62–83% of `B3`'s angular variance is
-    orthogonal to DSF's sun lobe and cannot be represented without a second sky-aligned lobe.
+    On `Metallic.xml` finishes (`2,333 / 2,382 = 97.9%` of metallic finishes share the four
+    default lobe parameters; `2,310 / 2,382 = 97.0%` also keep `PaintScale = 0.5`), DSF's single
+    lobe captures `86.9%` of the combined target's linear variance (`R² = 0.869`); on
+    `B3`-dominated finishes (`370Z` silver `R² = 0.411`, `Focus RS500` `R² = 0.359`), `59–64%`
+    of the combined target's variance lies along `+Y` orthogonal to DSF's sun lobe and cannot be
+    represented without a second sky-aligned lobe.
 
 ### Broad-highlight roster check
 
@@ -739,7 +756,8 @@ Across all 721 cars (4,196 picked finishes from merged FH1/FM4/DLC databases):
 - **2,397 nonzero-lobe finishes on 508 cars** (286 at palette index 0) update from the
   fitted `LOBE_SHEEN` rule to `paint.broad_lobe`:
   - `g_hSecondSpecularIntensity`: old `0.0115..1.8462` (median `0.3000`) -> new
-    `0.0353..1.3017` (median `0.4815`, inside vanilla metallic's `0.10..10.00` range).
+    `0.0353..1.3017` (median `0.4815`, inside vanilla metallic's `0.01..10.00` range, where
+    32 of 817 vanilla metallic entries sit below `0.10`).
   - `g_hSecondSpecularPower`: old `1.083..109.455` (median `5.077`) -> new
     `0.773..7.619` (median `4.614`, removing outliers like `DOD_Dart_68`'s `109.5`).
 

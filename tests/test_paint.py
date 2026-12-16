@@ -129,6 +129,16 @@ class ClearCoat(unittest.TestCase):
         body = paint.FORZA_BODY | {"SpecularAmount3": 6.0}
         self.assertGreater(paint.clear_coat(body)["g_hSecondSpecularIntensity"], 0.0)
 
+    def test_broad_lobe_rejects_non_finite(self):
+        for bad in (
+            (float("nan"), 6.0, 0.0, 4.0),
+            (7.0, float("inf"), 6.0, 4.0),
+            (7.0, 6.0, float("inf"), 4.0),
+            (0.0, 6.0, 6.0, float("-inf")),
+        ):
+            with self.assertRaises(ValueError):
+                paint.broad_lobe(*bad)
+
     def test_metallic_flag_kept(self):
         self.assertTrue(paint.is_metallic(paint.shade(BLUE)))
         self.assertFalse(paint.is_metallic(paint.shade(F50_RED)))

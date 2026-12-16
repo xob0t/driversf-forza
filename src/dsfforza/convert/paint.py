@@ -41,6 +41,7 @@ import argparse
 import copy
 import functools
 import json
+import math
 import os
 import re
 import sqlite3
@@ -423,11 +424,13 @@ _DSF_AMB_HALF = float(np.array([0.147, 0.170, 0.200]) @ REC709)
 # Forza outdoor directional sun luminance (shDirectionalColour . REC709; research/paint-re.md
 # section 7): FM4's 24 outdoor race tracks (.sh probes: iblSunColor * iblDirectScale) have
 # median 0.600 (mean 0.610, range 0.539..0.650); FH1 Colorado TimeOfDayA.xml (SunColor *
-# SunColorMult) gives 0.601 at 15:00 (sun_y 0.760, matching ClearDay's 0.760) and 0.592 at
-# 12:00 (10:00..16:00 median 0.592). Because D . REC709 <= 0.663 < 1 across all daytime
-# scenes and car body meshes, B2 = SpecularAmount2 * FORZA_SUN_LUM * (R.L)^p2 * D exactly,
-# cancelling vertex SH d, SHBTransitionLo/Hi (0.2/0.8), and PaintScale identically.
+# SunColorMult) gives 0.601 at 15:00 (sun_y 0.760, matching ClearDay's 0.760), 0.592 at 12:00,
+# minute-sampled 10:00..16:00 median 0.597, and minute peak 0.661 at 13:42. On the tested LOD 1
+# body meshes across 12 headings at ClearDay sun elevation, D . REC709 <= 0.693 < 1 even at
+# the 13:42 peak, so B2 = SpecularAmount2 * FORZA_SUN_LUM * (R.L)^p2 * D cancels vertex SH d,
+# SHBTransitionLo/Hi (0.2/0.8), and PaintScale identically in the tested outdoor domain.
 FORZA_SUN_LUM = 0.60
+_DSF_SPEC_DOT_FLOOR = 1e-4  # GPCH 26 (761B0520) clamps R.E with max(dot, 1e-4) before pow
 _LOBE_NORMALS, _LOBE_VIEWS = 256, 64
 _LOBE_POWERS = np.geomspace(0.25, 128.0, 200)
 
@@ -451,16 +454,19 @@ def _lobe_basis() -> tuple[np.ndarray, ...]:
     e = np.tile(e_base, (_LOBE_NORMALS, 1))
     ndv = np.sum(n * e, axis=-1)
     ndl = n @ _DSF_SUN_DIR
-    # Visible (N.E > 0) and sunlit (N.L_sun > 0; DSF GPCH 26's PSSM dirAmount zeroes the
-    # shadow side, so only sunlit pairs affect the L2 projection of spec2).
+    # Visible (N.E > 0) and sunlit (N.L_sun > 0; geometric sunlit filter approximating GPCH 26's
+    # dirAmount = shadow * (1 + g_vDirectionalOcclusionAmount * (ao - 1)), which zeroes the
+    # shadow side and scales by AO). Neutral-sky H.r ~ H_lum is assumed for B3 (supported by
+    # FH1 midday CarHLColourTop; FM4 .sh probes are slightly tinted).
     keep = (ndv > 0.0) & (ndl > 0.0)
     n, e, w, ndl = n[keep], e[keep], ndv[keep], ndl[keep]
     r = 2.0 * w[:, None] * n - e
     rdl = np.clip(r @ _DSF_SPEC_DIR, 0.0, 1.0)
+    dsf_rdl = np.maximum(rdl, _DSF_SPEC_DOT_FLOOR)
     ry = np.clip(r[:, 1], 0.0, 1.0)
     dir_lum = ndl * _DSF_SUN_LUM
     amb_lum = _DSF_AMB_MID + (n @ _DSF_AMB_AXIS) * _DSF_AMB_HALF
-    g = _DSF_SPEC_LUM * (rdl[:, None] ** _LOBE_POWERS[None, :])
+    g = _DSF_SPEC_LUM * (dsf_rdl[:, None] ** _LOBE_POWERS[None, :])
     wg = w[:, None] * g
     denom = np.sum(wg * g, axis=0)
     return dir_lum, amb_lum, rdl, ry, wg, denom
@@ -469,9 +475,11 @@ def _lobe_basis() -> tuple[np.ndarray, ...]:
 @functools.cache
 def broad_lobe(amount2: float, power2: float, amount3: float, power3: float) -> tuple[float, float]:
     """DSF (g_hSecondSpecularIntensity, g_hSecondSpecularPower) whose single sun lobe
-    s2i * specMask * s_LightSpecularColour * (R.L_spec)^s2p best matches Forza's broad
+    s2i * specMask * s_LightSpecularColour * max(R.L_spec, 1e-4)^s2p best matches Forza's broad
     highlights B2 + B3 in ClearDay lighting over visible sunlit upper-hemisphere pairs
     (N.E-weighted L2 projection; research/paint-re.md section 7)."""
+    if not all(math.isfinite(x) for x in (amount2, power2, amount3, power3)):
+        raise ValueError(f"broad_lobe parameters must be finite: {(amount2, power2, amount3, power3)}")
     if amount2 <= 0.0 and amount3 <= 0.0:
         return 0.0, float(power2)
     dir_lum, amb_lum, rdl, ry, wg, denom = _lobe_basis()
