@@ -982,15 +982,16 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
      `p436` (`70.0°` on 150/150 vanilla cars) to `p540` (`100.0°` on 149/150)
      with speed; widening pulls dash pods inward/upward away from screen edges
      and outer HUD corners, so rest `70.0°` is evaluated (at intermediate speeds
-     `72–77°`, 6 right-dash pods — `AST_009_AMROne_11`, `MAZ_Furai_08`, and the
-     four `NIS_*_GTR` racers — briefly sweep through the bounded interior
-     `vehicle_brand_driving` badge, down from 18 before).
+     `72–77°`, 7 right-dash pods — `AST_009_AMROne_11`, `MAZ_Furai_08`,
+     `HON_33_Lola_11` at `73–76°`, and the four `NIS_*_GTR` racers — briefly
+     sweep through the bounded interior `vehicle_brand_driving` badge; any
+     dynamic HUD rectangle drops `18 -> 7`, brand badge only `9 -> 7`).
    - `0x005aba3e..0x005abab3` sets `P[0][0] = 1 / tan(hFOV / 2)` and
      `P[1][1] = aspect / tan(hFOV / 2)` with 16:9 `0x00de50b0 = 16/9`
      (`0x005ac2a0`; vanilla 4:3 `0x00de408c = 4/3` keeps `70.0°` hFOV and widens
-     vFOV `42.99° -> 55.44°`, so all 30/30 pods fit vanilla 4:3 with vertical
+     vFOV `42.99° -> 55.413°`, so all 31/31 pods fit vanilla 4:3 with vertical
      margin; DSF Enhanced `[Ultrawide] FOVScaling=1` at 4:3 narrows hFOV to
-     `52.5°` or `60°`, where 20/30 and 16/30 faces still cross the narrowed
+     `52.5°` or `60°`, where 21/31 and 17/31 faces still cross the narrowed
      viewport and remain open under #505).
    - Active cockpit near clip (`0x005b8b0c..0x005b8b38` + `0x005aba02..0x005aba31`):
      calls `0x0049a2d0(1)` -> `0.0035` (`[0x00dda8c8]`), blends toward `0.0026`
@@ -1002,7 +1003,7 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
      near plane closer, down to `~0.098 m`).
    - Checking all 4 bezel corners in `[0, 1] × [0, 1]` and `-z >= 0.160428 m`
      replaces `POD_SIDE_DEG` (`35°`), `POD_MAX_DEG` (`40°`), `POD_RANGE[0]`
-     (`0.3 m`), and `pz <= 0.05` (eliminating all 9 face / 10 bezel 16:9 viewport
+     (`0.3 m`), and `pz <= 0.05` (eliminating all 9 face / 9 bezel 16:9 viewport
      crossings, including off-screen `PAN_11_LMP_03`, while recovering full
      `1.00×` planar ratio on both `MAZ_16_B09_09` and `MAZ_16_B09_10`).
 3. **Exact driving HUD keep-out (`HUD_RECTS`, `in_hud`, `_quad_hits_hud`):**
@@ -1082,20 +1083,21 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
    (`1.1`), `POD_BELOW_EYE` (`-0.05`), `POD_COWL_SUPPORT` (`0.5`), and
    `POD_COWL_BASE_FRAC` (`0.25`).
 
-**703-car non-stub cockpit roster survey (44 with `digital_gauge` on `steering_wheel`,
-30 wheel-only requiring pods; `AUD_2_R15_11` still skips on missing redline/`TACH_MAX`):**
+**703-car non-stub cockpit roster survey (production merged FM4/DLC DB; 44 with
+`digital_gauge` on `steering_wheel`, 31 wheel-only requiring pods — including DLC
+`AUD_2_R15_11` with its 5,500 rpm redline and speed+tach):**
 
-| Metric (exact reprojection across 30 wheel-only cars) | Before (`master`) | After (#505) |
+| Metric (exact reprojection across 31 wheel-only cars, production DB) | Before (`master`) | After (#505) |
 | --- | ---: | ---: |
-| Wheel-only pods placed | 28 / 30 (`AUD_14_R10_10`, `AUD_2_R10_08` failed) | **30 / 30** |
+| Wheel-only pods placed | 29 / 31 (`AUD_14_R10_10`, `AUD_2_R10_08` failed) | **31 / 31** |
 | Placed `under_hud` flag | 6 | **0** |
-| 16:9 viewport crossings (face / bezel) | 9 / 10 | **0 / 0** |
+| 16:9 viewport crossings (face / bezel) | 9 / 9 | **0 / 0** |
 | Active near-plane crossings (`-z < 0.1604 m`) | 0 | **0** |
-| Rest `70°` HUD intersections vs `HUD_RECTS` (face / bezel) | 17 / 18 | **0 / 0** |
-| Vanilla 4:3 (`70°` hFOV, `55.44°` vFOV) face crossings | 9 | **0** |
-| DSF Enhanced 4:3 face crossings (`52.5°` / `60°` hFOV; open under #505) | 20 / 12 | 20 / 16 |
-| Speed-FOV (`71–100°`) brief interior badge crossings (bezel) | 18 | **6** (`AST_009`, `Furai`, `NIS_*_GTR`) |
-| Clear of 3D posed arms in all passes | fallback only (`POD_HAND_CLEAR` 13 cm disc) | **30 / 30** |
+| Rest `70°` HUD intersections vs `HUD_RECTS` (face / bezel) | 18 / 19 | **0 / 0** |
+| Vanilla 4:3 (`70°` hFOV, `55.413°` vFOV) face crossings | 9 | **0** |
+| DSF Enhanced 4:3 face crossings (`52.5°` / `60°` hFOV; open under #505) | 20 / 13 | 21 / 17 |
+| Dynamic speed-FOV (`71–100°`) HUD bezel crossings (any rect / brand badge) | 18 / 9 | **7 / 7** (`AST_009`, `Furai`, `HON_33_Lola_11`, `NIS_*_GTR`) |
+| Clear of 3D posed arms in all passes | fallback only (`POD_HAND_CLEAR` 13 cm disc) | **31 / 31** |
 | Non-wheel-display cars changed | — | **0** |
 
 Selected before/after placements (720p rendered display height in parentheses):
@@ -1104,12 +1106,13 @@ Selected before/after placements (720p rendered display height in parentheses):
 | --- | --- | --- |
 | `fm4/AUD_14_R10_10` | `NONE` (no live gauges) | `a=0.34`, `6.4×8.8 cm` (`81 px`), cowl, `uv=(0.23, 0.79)` |
 | `fm4/AUD_2_R10_08` | `NONE` (no live gauges) | `a=0.14`, `2.4×3.3 cm` (`50 px`), cowl, `uv=(0.95, 0.73)` |
+| `fm4/AUD_2_R15_11` | placed (DLC merged DB) | `a=0.734`, `12.4×17.8 cm` (`164 px`), cowl, `uv=(0.18, 0.64)` |
 | `fm4/PAN_11_LMP_03` | `0.40`, `5.9×2.9 cm`, `39.2°` down (off-screen) | `a=0.19`, `5.8×2.8 cm` (`23 px`), cowl, `uv=(0.95, 0.73)` |
 | `fm4/NIS_12_GTR_10` / `23` / `24` / `3` | `1.00`, `UNDER_HUD` behind left arm | `a=0.22..0.28` (`32..43 px`), right dash above badge, clear of arms & HUD |
 | `fm4/AST_007_AMRLola_09` / `6` | `0.80`, `UNDER_HUD` behind left arm | `a=0.22..0.27` (`47..49 px`), right dash above badge, clear of arms & HUD |
 | `fm4/ACU_66_ARX02a_09` | `1.50`, cowl overlapping right brand badge | `a=0.86` (`85 px`), cowl above brand badge (`uv=(0.77, 0.64)`) |
 | `fm4/CHE_55/89/99_FLM09_10` | `0.80`, `5.3×4.9 cm`, behind `~ HINT` | `a=1.00` (full planar ratio, `105 px`), cowl, `uv=(0.08, 0.68)` above `~ HINT` |
-| `fm4/HON_33_Lola_11` | `0.80`, `5.0×4.9 cm`, dash | `a=0.97` (`104 px`), dash, `uv=(0.83, 0.65)` |
+| `fm4/HON_33_Lola_11` | `0.80`, `5.0×4.9 cm`, dash | `a=0.531`, `3.8×3.8 cm` (`119 px`), dash, `uv=(0.92, 0.67)` (intersects brand badge at `73–76°`) |
 | `fm4/MAZ_16_B09_09` / `_10` | `1.00` / `0.80`, right edge crossed 16:9 | `a=1.00` (`120 px` / `108 px`), dash, inside 16:9 & past `0.1604 m` near clip |
 
 **Confirmed-runtime (VM 2 with `-Ui` live HUD & `dsfcars.asi` `[hands]` + `[dash]`:**

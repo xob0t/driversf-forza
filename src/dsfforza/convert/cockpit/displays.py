@@ -710,7 +710,7 @@ def wheel_display_pod(static: dict, eye, wheel: Wheel, gauges: dict, version: in
     wheel: their shader has no skin input and transforms by g_ObjectToWorld alone, and the
     needles' by g_InstrumentTransforms alone (research/cockpit.md, "Displays on the
     steering wheel"). The patches keep their UVs, so they show the same window of the
-    scene; their points move rigidly (and scale by visual-angle ratio `k = alpha * s / d0`)
+    scene; their points move rigidly (and scale by planar size-to-distance ratio `k = alpha * s / d0`)
     from the wheel display's plane onto the virtual display's. Returns (moved patches,
     housing section, report) or ([], None, report)."""
     from dsfforza.convert import digital_dash

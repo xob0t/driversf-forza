@@ -901,8 +901,8 @@ def test_wheel_display_moves_onto_a_virtual_display():
 
 def test_pod_projection_hud_frustum_near_clip_and_arms():
     # Issue #505 / #287: derived DSF 70-deg 16:9 projection, exact GUI_SinglePlayer SDF4
-    # HUD rects, 0.33 m near clip plane, 3D posed cockpit arms keep-out in ALL passes,
-    # and roof-ray open-cockpit detection.
+    # HUD rects, 0.1604 m active cockpit near clip plane, 3D posed cockpit arms keep-out
+    # in ALL passes, and roof-ray open-cockpit detection.
     import numpy as np
 
     # Projection: straight ahead -> (0.5, 0.5); +-35 deg horizontal -> u = 0 / 1.
