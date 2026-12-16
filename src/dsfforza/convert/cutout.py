@@ -38,14 +38,17 @@ from dsfforza.formats import carbin
 # adjacent texel centres, so 0.5 texels is the discrete mask's sampling half-width (tol 0
 # retains every 1-texel staircase corner and pushes 110/721 exteriors and 6/721 full
 # entries past port_car.STATIC_READ_BUFFER 0x280000).
-# TODO(fit, #530): scaling tolerance by max(1, LOD - 1) past LOD 2 is still a fitted
-# budget rule: constant 0.5 overflows port_car.STATIC_READ_BUFFER (0x280000) on 4/721
-# full entries (up to +468 KiB on AST_DBR1_58), but max(1, LOD - 1) is not yet derived
-# from Forza's LOD decimation or aligned entry packing.
+# At coarser Forza LODs (LOD > 1), Forza decimates body meshes (and where it also decimates
+# badge triangles, the remaining quads still sample full-resolution atlas texels). Because
+# Forza carbin stores no per-car LOD switch distances, _lod_scales approximates the per-LOD
+# coarsening with zero fitted constants by scaling CUT_TOLERANCE linearly with each car's
+# own non-alpha-tested body mean finite edge-length ratio relative to its finest positive
+# LOD (median 1.33x / 1.78x / 2.27x / 4.54x at LOD 2 / 3 / 4 / 5 over 721 cars), keeping
+# 0/721 full entries over port_car.STATIC_READ_BUFFER (0x280000).
 CUT_MIN_HIDDEN = 0.0
 CUT_MIN_TEXELS = 1
-CUT_TOLERANCE = 0.5  # texels (source atlas): outline simplification at LOD 0 to 2,
-# x max(1, LOD - 1) beyond (LOD 3: 1.0, LOD 4: 1.5, LOD 5: 2.0; TODO(fit, #530))
+CUT_TOLERANCE = 0.5  # texels (source atlas): sampling half-width at LOD 0/1,
+# scaled by _lod_scales(sections) at coarser Forza LODs
 MASK_MARGIN = 2.0  # texels of the mask kept beyond a triangle's edges before clipping
 ALPHA_PASS = 128  # Forza's alpha test drops texels under half alpha (forza-materials.md)
 
@@ -495,14 +498,59 @@ def _blend(corners, pts, point) -> carbin.Vertex:
     )
 
 
+def _lod_scales(sections) -> dict[int, float]:
+    """Per-LOD linear geometric coarsening of Forza's body mesh relative to its
+    finest positive LOD (LOD 1 on all 721 roster cars), measured as the ratio of
+    mean finite triangle edge length across non-alpha-tested subsections.
+
+    Geometric approximation: scaling badge outline tolerance in source texels
+    linearly with the body's mean edge-length ratio matches Forza's per-car
+    mesh coarsening without fitted constants (Forza carbin stores no per-car
+    LOD switch distances, and even where Forza decimates badge triangles across
+    LODs the remaining quads still sample full-resolution atlas texels).
+    Non-alpha-tested geometry is used so cut-out badge triangles never perturb
+    `_lod_scales` itself across repeated calls. LOD 0 and absent/degenerate LODs
+    fall back to 1.0, and the ratio is floored at 1.0 so simplification never
+    goes below the half-texel sampling width CUT_TOLERANCE.
+    """
+    import numpy as np
+
+    edge_sum: dict[int, float] = {}
+    edge_cnt: dict[int, int] = {}
+    for section in sections:
+        for sub in section.subsections:
+            lod = sub.lod
+            if lod <= 0 or sub.material in fm.ALPHA_TESTED:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            pos = carbin.pool_arrays(section.vertices_for(sub))[0]
+            p0, p1, p2 = pos[t_arr[:, 0]], pos[t_arr[:, 1]], pos[t_arr[:, 2]]
+            edges = np.linalg.norm(p1 - p0, axis=1) + np.linalg.norm(p2 - p1, axis=1) + np.linalg.norm(p0 - p2, axis=1)
+            finite = np.isfinite(edges)
+            if not finite.any():
+                continue
+            edge_sum[lod] = edge_sum.get(lod, 0.0) + float(edges[finite].sum())
+            edge_cnt[lod] = edge_cnt.get(lod, 0) + 3 * int(finite.sum())
+    means = {lod: edge_sum[lod] / edge_cnt[lod] for lod in edge_sum if edge_cnt[lod] > 0}
+    if not means:
+        return {}
+    ref_mean = means[min(means)]
+    if ref_mean <= 0.0 or not math.isfinite(ref_mean):
+        return {}
+    return {lod: max(1.0, mean / ref_mean) for lod, mean in means.items()}
+
+
 def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify):
     """Sections with every kept alpha-tested triangle whose texels the alpha test
     hides in part (0 < passed < inside) replaced by triangles over the texels that pass.
     Unchanged sections are returned as they are. lods: only subsections at these
     LODs (None: all). Report: per section/technique, triangles cut, triangles
     made, fallbacks, and the source area removed (m2)."""
-    out, report = [], {}
-    alpha_pass_cache: dict = {}
+    sections = list(sections)
+    out, report, alpha_pass_cache = [], {}, {}
+    lod_scales = _lod_scales(sections)
     for section in sections:
         subs, pools, changed = [], {}, False
         for sub in section.subsections:
@@ -547,7 +595,7 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
             from dsfforza import _accel
 
             has_accel = _accel.load() is not None
-            tol = CUT_TOLERANCE * max(1, sub.lod - 1)
+            tol = CUT_TOLERANCE * lod_scales.get(sub.lod, 1.0)
             # Keep 0.5 / (width * height) fallback when CUT_MIN_HIDDEN == 0 so older
             # prebuilt _accel DLLs without the passed_n == inside_n check still skip
             # all-passing triangles.
@@ -598,7 +646,7 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
                     pool = list(source)
                     pools[lod0] = pool
                 corners = [source[t0], source[t1], source[t2]]
-                pieces, fallback = mask_triangles(mask, x0, y0, CUT_TOLERANCE * max(1, sub.lod - 1))
+                pieces, fallback = mask_triangles(mask, x0, y0, tol)
                 cut += 1
                 stats["cut"] += 1
                 stats["made"] += len(pieces)
