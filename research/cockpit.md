@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-11-19
+Updated: 2026-12-16
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -56,8 +56,11 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   shifted along the column only, so the wheel turns about its hub and every
   steering marker moves (host 132 has two, #318). `p538`/`p559` = 0; `p95`/`p87`
   pass the rim to `dsfcars.asi [hands]`, which places cockpit arms and chase/AI
-  drivers' hands on it (#99, #117). The driver seat stays at `seat_anchor` (PR
-  #90). Main-carbin wheel aligns onto the cockpit wheel (`align_main_wheel`,
+  drivers' hands on it (#99, #117). The driver seat follows DSF's own
+  `seat_for_marker` relation (`VANILLA_MARKER_FROM_SEAT`) on the steering
+  marker, lowered vertically only where John Tanner's measured posed crown cap
+  (`OCCUPANT_CROWN_CAP`, `roof_drop`) would intersect Forza's outer exterior
+  roof (4 of 721 cars, #509). Main-carbin wheel aligns onto the cockpit wheel (`align_main_wheel`,
   Kasa rim fit without hub decals, #86). Wheel turn scales by steering share of
   `p298` (PR #138).
 - **Exterior chase cabin:** Clean exterior (kind 2) draws Forza's cockpit cabin
@@ -273,7 +276,8 @@ side mirror centres, eye, digital displays, and shell LOD.
 6. **Patches UPVH & VO3D:** Steering hinge and all role-0x2F markers (hub +
    along-column hand shift), `p538`/`p559` = 0, `p95`/`p87` rim for
    `dsfcars.asi`, gauge records/entries + cluster hinge, mirrors table, seat
-   markers (`seat_anchor`, passenger mirrored), and VO3D `p430..435` (position
+   markers (`seat_for_marker` on the steering marker + `roof_drop` against outer
+   exterior roof, passenger mirrored), and VO3D `p430..435` (position
    relative to the steering marker `pivot[0]`, plus level look-at target).
 
 ### Shared-trim garbage, stub cockpits, shell lids and outside badges
@@ -989,11 +993,60 @@ frame tilted by host seat tilt 0° or −5°). Placing the seat under the Forza 
 left hands up to 24.3 cm off the rim (Mustang Boss 429 10.5 cm; 468/562 cars >3
 cm).
 
-**Fix (`cockpit.patch_seats`, `seat_for_marker`):** Places the role-10 seat so
-`VANILLA_MARKER_FROM_SEAT` lands on `seat_anchor` (PR #90's anchor, keeping
-headroom safe; passenger role-11 mirrored). Headroom check across 562 cars:
-median `18.1 cm` (vanilla median `18.1 cm`, 5th pct `12.3`, min `8.7`; verified
-in game on 7 cars <8 cm with no head through roof).
+**Fix (`cockpit.patch_seats`, `seat_for_marker`, `roof_drop`, #509):**
+Replaces PR #90's eye-fitted `seat_anchor` (`pr90_grips`, `grip_shift`,
+`MAX_SEAT_SHIFT`, `MAX_HAND_ALONG`, `SEAT_FIT_TOLERANCE`, `SEAT_SCALE_RANGE`)
+with DSF's own `seat_for_marker` relation on the steering marker (role `0x2F`,
+last record), mirroring the passenger seat (role 11).
+
+- **Measured occupant head & crown geometry (confirmed-static + confirmed-runtime):**
+  - Full-body male skeleton (`character_global.fchunk` `UPCB+0x4930`, 60 joints):
+    joint 5 `Head` bind `(-0.0001, 1.6147, +0.0090)`.
+  - John Tanner's player mesh (`Challenges.sp` entry #0 `CHAR`,
+    `john_tanner_gm.matxml`, 5,764 tris): crown vertex `(-0.0001, 1.7861, +0.0547)`
+    (`+17.14 cm` Y, `+4.57 cm` Z above `Head` bind).
+  - Runtime seated poses (`dsfcars.asi [hands] debug=1`, run
+    `vm2-20261216-051712`):
+    - `DriverSport` (`E6305618`, n=15 across hosts 226/211/228): `Head` joint at
+      `(0.000, 0.665, -0.082)`; posed `john_tanner_gm` crown peak at
+      `(-0.004, 0.8391, -0.0407)`, top-1-cm cap spanning `x ±0.0466`,
+      `z -0.1127..+0.0146` (`OCCUPANT_CROWN_CAP`); fists relative to
+      `VANILLA_MARKER_FROM_SEAT` at `BODY_GRIPS = ((0.159, 0.100, 0.049),
+      (-0.158, 0.100, 0.049))` (`0.193 m` from `RIG_COLUMN = (0, 0.448, -0.894)`,
+      `BODY_GRIP_OUT = 0.017 m` outside a vanilla `0.176 m` rim, matching
+      `kBodyCircle`).
+    - `DriverSaloon` (`452B5315`, n=6, host 136): `Head` joint at
+      `(0.000, 0.672, -0.074)`, crown peak `0.8461 m`; fists agree within `0.7 mm`.
+    - `DriverTruck` (`E828471E`, n=16, host 246): `Head` joint at
+      `(0.000, 0.790, +0.023)`, crown peak `0.9644 m`.
+  - Vanilla fleet check (`dsff driver_survey vanilla`): all 143 closed vanilla
+    cars clear `OCCUPANT_CROWN_CAP` by at least `+4.0 cm` (car 215 Miura, median
+    `+13.6 cm`, 5th pct `+6.0 cm`; 4 open-top).
+- **Physical roof bound (`roof_drop`):** Pure `seat_for_marker` without a roof
+  check poked Tanner's hair through the exterior roof in game (`vm2-20261216-045218`)
+  on `BEN_7_Speed8_03` (outer roof `82.1 cm` above seat, `-1.68 cm` clearance) and
+  `LAM_DiabloSV_97` (`82.8 cm`, `-1.25 cm`), while `AUD_3_R18TDI_11` (`83.5 cm`,
+  `-0.39 cm` at lateral cap edge), `KOE_CCX_06` (`87.1 cm`), `JOS_JT1_10`
+  (`89.0 cm`) and `SUB_WRXSTi_11` (`102.3 cm`) were clean. `roof_drop` casts
+  vertical lines from the 5 `OCCUPANT_CROWN_CAP` points against Forza's outer
+  exterior body triangles (excluding `MAIN_CABIN` so interior headliners/roll
+  cages don't false-trigger) above `OCCUPANT_HEAD_ABOVE_SEAT.y` and lowers
+  `seat.y` by `max(0, -min_clear)`. Confirmed-runtime (`vm2-20261216-055055` vs
+  before `vm2-20261216-034347` and pure `vm2-20261216-045218`): `BEN_7_Speed8_03`,
+  `LAM_DiabloSV_97` and `AUD_3_R18TDI_11` have zero hair poking through the roof
+  in left/right/front views with both hands cleanly on the steering wheel rim.
+- **721-car roster survey (vs PR #90 `seat_anchor`):**
+  - 717 of 721 cars sit at exact `seat_for_marker` (`turn_off == 0.00 cm`); only
+    4 of 721 trigger `roof_drop`: `BEN_7_Speed8_03` (`-1.68 cm`), `LAM_DiabloSV_97`
+    (`-1.25 cm`), `AUD_3_R18TDI_11` (`-0.39 cm`), and `KOE_CC8_02` (`-0.06 cm`).
+  - Seat vertical delta: 544 raised (median `+1.91 cm`, max `+5.89 cm`
+    `JOS_JT1_10`), 168 lowered (median `-1.03 cm`), 9 within `0.5 mm`; overall
+    median `+1.36 cm`.
+  - Chase-view `steering_axle` across 721 cars: `turn_off` drops from median
+    `1.81 cm` (max `6.00 cm`) to `0.00 cm` on 717 cars (max `1.68 cm` on
+    `BEN_7_Speed8_03`); full-lock `asi_move` drops from median `4.25 cm` / p90
+    `9.42 cm` / 36 cars `>12 cm` to median `2.75 cm` / p90 `6.44 cm` / 6 cars
+    `>12 cm`.
 
 ## The steering wheel turns about its hub
 
@@ -1016,8 +1069,9 @@ parameters (`FUN_00575AF0(hash, float)`, e.g. `0x726F64CA`), handed by
 No parameter carries wheel size; grip radius is baked into the animation clips.
 
 **Fix:** `hand_shift` moves the hinge and marker along the column only (so the
-wheel turns about its hub), while `patch_seats` keeps `seat_anchor` (PR #90).
-(`hand_wheel_scale` was later removed by PRs #118/#126 below.)
+wheel turns about its hub). (`hand_wheel_scale` was later removed by PRs
+#118/#126 below, and PR #90's `seat_anchor` was replaced by `seat_for_marker` +
+`roof_drop` in #509.)
 
 **`dsff steering_axle` roster survey:**
 
@@ -1116,7 +1170,8 @@ draw Forza's wheel at its true size.
   (4..9 cm), and caps move at `max_move_mm = 120` (12 cm, covering tour bus
   11.6 cm at rest).
 - Converter removes `chase_wheel_scale`, `hand_reach`, `HAND_FIT_TOLERANCE`,
-  `WHEEL_SCALE_RANGE`; seats stay at `seat_anchor`.
+  `WHEEL_SCALE_RANGE`; seats stayed at `seat_anchor` until #509 switched them to
+  `seat_for_marker` + `roof_drop`.
 - **Roster (573 cars):**
 
 | State | Chase wheel | Hands at rest | While steering (up to ±105°) |
@@ -1239,8 +1294,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `visibility.CULL_OFFSETS`, `near_keep` 0.25 m, `tiny_slack` 3%, chase cull 0.5%, `CHASE_DISTANCE`/`CHASE_HEIGHT` | | fitted | DSF head motion unmeasured; chase camera is per car (`p300..302`) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, headlights omitted | | budget / unknown | no engine limit cited | #507 |
 | `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `WHEEL_DEPTH`, main wheel `blur*` as `black` | | fitted / unknown | `rim_scatter` is the physical criterion | #507 |
-| `seat_anchor` (`pr90_grips`, `MAX_SEAT_SHIFT`, `MAX_HAND_ALONG`, `SEAT_FIT_TOLERANCE`, `SEAT_SCALE_RANGE`) | PR #90 placement | fitted | `seat_for_marker` raises 415 seats; needs chase-view check | #509 |
-| `steering_axle` chase grips, `FLEET_EYE_ABOVE_SEAT`, `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey only | #509 |
+| `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
 | `trim_art` ART/GREY/DETAIL/METAL thresholds, `METAL_WORDS`, `ART_MIN_OPAQUE`, `KEEP_TRIM*`, seen-test views | | fitted / unknown | exterior-wide; depends on `dsf_materials` & shader RE | #508 |
 
 ### Derived or choice (kept)
@@ -1257,7 +1311,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `INTERIOR_PAINT` (`10122b9653b14e2a`; #507), glass/trim/chrome materials,
   needle strides 20/16, `DASHBOARD_INSTRUMENT` (`0x75FAD367`), Volt digital
   material (`e012cc80f0aa8829`) + stride 16, `VANILLA_MARKER_FROM_SEAT`
-  (138/147), mirrored passenger seat (133/146), hinge within 5 cm of marker
+  (138/147), `RIG_COLUMN`, `BODY_GRIPS`/`BODY_GRIP_OUT` (probed `vm2-20261216-051712`),
+  `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`
+  (`Challenges.sp` `john_tanner_gm` + `UPCB+0x4930` joint 5 + `vm2-20261216-051712`,
+  #509), mirrored passenger seat (133/146), hinge within 5 cm of marker
   (max 5.4 mm).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, dash scene (`RT_W`,
@@ -1302,4 +1359,4 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 7. **Label cut-out colour:** Chosen by eye (#507).
 8. **Open issues:** #172 (transient hundreds digit), #195 (S2000 1-px specks),
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
-   #504–#509 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
+   #504–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).

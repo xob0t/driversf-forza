@@ -217,8 +217,8 @@ def summary(rows: list[dict]) -> None:
         if col:
             low = min((r for r in ok if r[f"roof_{tag}"] is not None), key=lambda r: r[f"roof_{tag}"])
             print(
-                f"  room over the driver's eyes ({tag} seat): median {fmt(statistics.median(col))} cm, "
-                f"lowest {fmt(col[0])} cm ({low['media']}), {sum(1 for v in col if v < 0.15)} under 15 cm"
+                f"  room over Tanner's crown ({tag} seat): median {fmt(statistics.median(col))} cm, "
+                f"lowest {fmt(col[0])} cm ({low['media']}), {sum(1 for v in col if v < 0.05)} under 5 cm"
             )
 
 
@@ -297,7 +297,7 @@ def cmd_vanilla(args) -> None:
             off.append((math.dist(frame, cockpit.VANILLA_MARKER_FROM_SEAT), sid, frame))
             print(
                 f"{sid:4} marker in the seat frame ({', '.join(f'{c:.3f}' for c in frame)}), "
-                f"room over the driver's eyes {fmt(room)} cm"
+                f"room over Tanner's crown {fmt(room)} cm"
             )
     odd = [(sid, tuple(round(c, 3) for c in frame)) for d, sid, frame in off if d > 0.01]
     print(
