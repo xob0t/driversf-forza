@@ -222,17 +222,12 @@ def add_gauge_records(upvh_data: bytes, ids) -> tuple[bytes, list[int]]:
 # debug=1 logs it before its move (research/cockpit.md, "Hands on Forza's rim"; run
 # vm1-20261028-174107, the same on both ported cars of the run, rims 0.141 and 0.166 m):
 # 0.177 m from the column, the right fist 49 and the left 52 degrees from the top.
+# Both the cockpit arms (kArmsCircle) and the full-body occupant (kBodyCircle, in the
+# seat marker's frame) turn their fists about RIG_COLUMN (26.6 degrees up;
+# tools/asi/src/mod_hands.cpp).
 ARMS_GRIPS = ((0.140, 0.099, 0.044), (-0.133, 0.105, 0.050))  # left (+x), right
+RIG_COLUMN = (0.0, 0.448, -0.894)  # DSF model space, towards the driver
 HAND_PARAMS = (538, 559)
-# PR #90's model of the rig (a circle of the vanilla wheels' median rim, 0.176 m, at the
-# vanilla column's 24 degrees, gripped 45 degrees either side of the top, read off a
-# screenshot), with its caps. Only seat_anchor uses it, to keep the seats where PR #90
-# put them; the hinge and the hands use ARMS_GRIPS.
-VANILLA_RIM_RADIUS = 0.176
-VANILLA_COLUMN = (0.0, 0.410, -0.912)  # DSF model space, towards the driver
-HAND_GRIP_DEG = 45.0
-MAX_HAND_ALONG = 0.12  # m, along the column
-MAX_SEAT_SHIFT = 0.06  # m, in the wheel plane: grip_shift for the seat (the chase view's driver)
 
 
 def _rim_nearest(p, centre, axis, radius):
@@ -245,24 +240,6 @@ def hand_grips(pivot) -> list[tuple]:
     """Where the cockpit arms grip (ARMS_GRIPS, left then right) when the steering
     pivot (hinge = marker, p538/p559 zero) is at `pivot` (DSF model space)."""
     return [_add(pivot, g) for g in ARMS_GRIPS]
-
-
-def pr90_grips(pivot) -> list[tuple]:
-    """PR #90's model of the grips about `pivot` (VANILLA_RIM_RADIUS, VANILLA_COLUMN,
-    HAND_GRIP_DEG): seat_anchor's, so the seats stay where PR #90 put them."""
-    a = _norm(VANILLA_COLUMN)
-    up = _norm(_sub((0.0, 1.0, 0.0), _scale(a, a[1])))
-    t = math.radians(HAND_GRIP_DEG)
-    return [
-        _add(
-            pivot,
-            _add(
-                _scale((1.0, 0.0, 0.0), s * VANILLA_RIM_RADIUS * math.sin(t)),
-                _scale(up, VANILLA_RIM_RADIUS * math.cos(t)),
-            ),
-        )
-        for s in (1, -1)
-    ]
 
 
 def hand_shift(centre, axis, radius) -> tuple[float, float, float]:
@@ -283,71 +260,9 @@ def hand_shift(centre, axis, radius) -> tuple[float, float, float]:
     return _scale(axis, t)
 
 
-def grip_shift(centre, axis, radius) -> tuple[float, float, float]:
-    """Translation (y and z) from the wheel centre that puts PR #90's grips (pr90_grips) on
-    the rim (least squares), with the in-plane part capped at MAX_SEAT_SHIFT and
-    the part along the column at MAX_HAND_ALONG. Not for the hinge (the wheel
-    would turn about an off-hub point): it places the driver's seat, whose
-    animated driver holds the wheel at the vanilla point of the seat's frame in
-    the chase views (seat_anchor, patch_seats). The same translation placed the
-    hinge and marker before 2026-10-26."""
-    axis = _norm(axis)
-    grips = pr90_grips(centre)
-    shift = (0.0, 0.0, 0.0)
-    for _ in range(8):
-        moves = [_sub(_rim_nearest(_add(g, shift), centre, axis, radius), _add(g, shift)) for g in grips]
-        shift = _add(shift, _mean(moves))
-        shift = (0.0, shift[1], shift[2])
-    along = _scale(axis, _dot(shift, axis))
-    plane = _sub(shift, along)
-    n = math.sqrt(_dot(plane, plane))
-    if n > MAX_SEAT_SHIFT:
-        plane = _scale(plane, MAX_SEAT_SHIFT / n)
-    n = math.sqrt(_dot(along, along))
-    if n > MAX_HAND_ALONG:
-        along = _scale(along, MAX_HAND_ALONG / n)
-    shift = _add(plane, along)
-    return (0.0, shift[1], shift[2])
-
-
-SEAT_FIT_TOLERANCE = 0.005  # m
-SEAT_SCALE_RANGE = (0.8, 1.3)
-
-
-def seat_anchor(centre, axis, forza_radius) -> tuple[float, float, float]:
-    """Where the driver's seat holds the wheel (patch_seats): the point whose
-    vanilla grips land on Forza's rim, as the hinge and marker were placed up to
-    2026-10-26 (grip_shift on the rim scaled the way it was then: by 0.8 to 1.3
-    where that shift left the grips over 5 mm off). Kept so fixing the hinge
-    doesn't move the driver model: the head room stays. The chase views' wheel
-    keeps Forza's size; dsfcars.asi [hands] puts the hands on its rim at the
-    angle the animations give them about this point, so they turn with the
-    wheel about its hub (research/cockpit.md, "Hands in the chase views")."""
-    axis = _norm(axis)
-    k = 1.0
-    for _ in range(6):
-        pivot = _add(centre, grip_shift(centre, axis, forza_radius * k))
-        if _pr90_grip_error(pivot, centre, axis, forza_radius * k) <= SEAT_FIT_TOLERANCE:
-            break
-        reach = []
-        for g in pr90_grips(pivot):
-            d = _sub(g, centre)
-            d = _sub(d, _scale(axis, _dot(d, axis)))
-            reach.append(math.sqrt(_dot(d, d)))
-        new = min(SEAT_SCALE_RANGE[1], max(SEAT_SCALE_RANGE[0], sum(reach) / len(reach) / forza_radius))
-        if abs(new - k) < 1e-4:
-            break
-        k = new
-    return _add(centre, grip_shift(centre, axis, forza_radius * k))
-
-
 def hand_grip_error(pivot, centre, axis, radius) -> float:
     """Largest distance (m) from an arms grip (hand_grips) to the Forza rim."""
     return max(math.dist(g, _rim_nearest(g, centre, _norm(axis), radius)) for g in hand_grips(pivot))
-
-
-def _pr90_grip_error(pivot, centre, axis, radius) -> float:
-    return max(math.dist(g, _rim_nearest(g, centre, _norm(axis), radius)) for g in pr90_grips(pivot))
 
 
 def hand_params(steering: dict | None = None) -> dict[int, float]:
@@ -414,7 +329,6 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         struct.pack_into("<3f", data, marker_at, *pivot)
         struct.pack_into("<4f", data, marker_at + 0x10, *q)
     along = _dot(shift, axis)
-    seat = seat_anchor(centre, axis, cf.wheel.radius)
     report["steering"] = {
         "record": host.wheel_record,
         "hinge": host.wheel_hinge,
@@ -425,7 +339,6 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         "axis": [round(c, 4) for c in axis],
         "radius": round(cf.wheel.radius, 4),
         "skin": list(host.wheel_skin),
-        "seat_anchor": [round(c, 5) for c in seat],  # patch_seats: where the driver model holds the wheel
         "hands": {
             "shift": [round(c, 4) for c in shift],
             "along_column": round(along, 4),
@@ -520,15 +433,14 @@ def seat_for_marker(marker, seat_quat) -> tuple[float, float, float]:
     return _sub(marker, quat_rotate(seat_quat, VANILLA_MARKER_FROM_SEAT))
 
 
-def patch_seats(upvh_data: bytes, eye_dsf=None, anchor=None) -> tuple[bytes, dict]:
+def patch_seats(upvh_data: bytes, eye_dsf=None) -> tuple[bytes, dict]:
     """Move the driver's seat marker (role 10, where the game seats the driver
-    model) so `anchor` (default: the steering marker) sits where the steering
-    marker does in vanilla cars, in the seat's frame (VANILLA_MARKER_FROM_SEAT), and
-    the passenger's (role 11) to the mirrored x at the same height and depth.
-    patch_hierarchy reports the anchor (steering.seat_anchor, seat_anchor()). Call after patch_hierarchy with VO3D
-    p538/p559 at zero (hand_params). The marker
-    quaternions (seat tilt) stay the host's. `eye_dsf` (the head camera) only goes
-    into the report, against the driver model's eyes."""
+    model) so the steering marker (role 0x2F, last record) sits where vanilla
+    cars have it in the seat's frame (VANILLA_MARKER_FROM_SEAT), and the
+    passenger's (role 11) to the mirrored x at the same height and depth.
+    Call after patch_hierarchy with VO3D p538/p559 at zero (hand_params). The
+    marker quaternions (seat tilt) stay the host's. `eye_dsf` (the head camera)
+    only goes into the report, against the driver model's eyes."""
     from dsfforza.formats import upvh
 
     h = upvh.parse(upvh_data)
@@ -539,7 +451,7 @@ def patch_seats(upvh_data: bytes, eye_dsf=None, anchor=None) -> tuple[bytes, dic
         return bytes(data), report
     # The last steering marker: the one the engine turns the hands about (FUN_0088E310).
     rec = [r for r in h.records if r.type == 3 and r.role == STEERING_MARKER_ROLE and r.marker >= 0][-1]
-    marker = anchor or struct.unpack_from("<3f", h.table("markers")[rec.marker])
+    marker = struct.unpack_from("<3f", h.table("markers")[rec.marker])
     driver_at = h.offsets["markers"] + slots[DRIVER_SEAT_ROLE] * 0x20
     quat = struct.unpack_from("<4f", data, driver_at + 0x10)
     seat = seat_for_marker(marker, quat)

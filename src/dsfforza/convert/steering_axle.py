@@ -193,7 +193,7 @@ def rig_grips(anchor, column, seat=None) -> tuple[list[tuple], tuple]:
     grips = [
         cockpit._add(pos, cockpit.quat_rotate(quat, g)) for g in cockpit.hand_grips(cockpit.VANILLA_MARKER_FROM_SEAT)
     ]
-    return grips, cockpit._norm(cockpit.quat_rotate(quat, cockpit.VANILLA_COLUMN))
+    return grips, cockpit._norm(cockpit.quat_rotate(quat, cockpit.RIG_COLUMN))
 
 
 def grip_error(anchor, drawn: dict, asi_rim, seat=None) -> dict:

@@ -884,10 +884,11 @@ def convert(
         if gauges_added:
             hier["gauges_added"] = gauges_added
         eye = place.point(cf.eye)
-        # The driver model sits on the seat marker (role 10) and its hands hold the wheel
-        # only where vanilla cars have it from the seat: the seat goes where its grips
-        # land on Forza's rim (steering.seat_anchor, cockpit.seat_anchor).
-        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, hier["steering"]["seat_anchor"])
+        # The driver model sits on the seat marker (role 10) and its hands orbit the
+        # vanilla steering-marker point in the seat's frame (VANILLA_MARKER_FROM_SEAT):
+        # placing the seat from the steering marker keeps that turn centre on the wheel's
+        # column; dsfcars.asi [hands] moves each fist onto the drawn rim.
+        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye)
         # FUN_0088DF80 case 0x14 places eye relative to the role-0x2F steering marker
         # (steering.pivot, which includes hand_shift along the column).
         camera = cockpit.camera_params(eye, hier["steering"]["pivot"][0])

@@ -12,7 +12,6 @@ import types
 from dsfforza.convert import cockpit, damage
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit import displays
-from dsfforza.convert.cockpit.hierarchy import _rim_nearest
 from dsfforza.formats import carbin, chnk, upvh
 
 
@@ -334,7 +333,7 @@ def test_grip_params_give_dsfforza_asi_the_drawn_rim():
     t = math.radians(24.0)
     axis = (0.0, math.sin(t), -math.cos(t))  # report axis: towards the driver
     centre = (0.4, 0.6, 0.28)
-    for radius in (0.114, cockpit.VANILLA_RIM_RADIUS, 0.220):  # ARX-01b, vanilla, tour bus
+    for radius in (0.114, 0.176, 0.220):  # ARX-01b, vanilla median, tour bus
         shift = cockpit.hand_shift(centre, axis, radius)
         along = cockpit._dot(shift, axis)
         assert math.sqrt(max(0.0, cockpit._dot(shift, shift) - along * along)) < 1e-9  # no orbit
@@ -350,38 +349,45 @@ def test_grip_params_give_dsfforza_asi_the_drawn_rim():
     assert set(cockpit.hand_params()) == set(cockpit.HAND_PARAMS)  # no steering report: p538/p559 only
 
 
-def test_chase_driver_hands_keep_their_angle_on_forza_rim():
-    # The chase views' driver grips the vanilla circle about the seat's anchor
-    # (seat_anchor, off the wheel's column on small or large rims); the chase-view wheel
-    # keeps Forza's size, and dsfcars.asi [hands] puts each hand on its rim at the angle
-    # the animations give it about that anchor, so the hands turn with the wheel.
+def test_chase_driver_seat_puts_turn_centre_on_wheel_column():
+    # Issue #509: placing the driver seat via DSF's own seat_for_marker relation on the
+    # steering marker (hub + along-column hand_shift) puts the occupant's animation turn
+    # centre (VANILLA_MARKER_FROM_SEAT) directly on the wheel's column (turn_off == 0),
+    # so dsfcars.asi [hands] projects each fist straight onto Forza's rim.
     from dsfforza.convert import steering_axle
 
-    side = (0.0, 0.0, 0.0)
-    axis = cockpit._norm(cockpit.VANILLA_COLUMN)
-    for radius in (0.114, 0.200, 0.220):  # ARX-01b, Regal GNX, tour bus
-        anchor = cockpit.seat_anchor(side, axis, radius)
-        rim = (side, axis, radius)
-        drawn = {"centre": side, "axis": axis, "radius": radius}
-        err = steering_axle.grip_error(anchor, drawn, rim)
-        assert err["grip_asi"] < 1e-6 and err["asi_rim"] < 1e-9, (radius, err)
-        for g in cockpit.hand_grips(anchor):
-            t = steering_axle.asi_target(g, rim, anchor)
-            u = cockpit._sub(g, anchor)
-            u = cockpit._norm(cockpit._sub(u, cockpit._scale(axis, cockpit._dot(u, axis))))
-            v = cockpit._norm(cockpit._sub(t, side))
-            assert cockpit._dot(u, v) > 0.9999, radius  # the same angle, about the hub
+    centre = (0.35, 0.55, 0.20)
+    tilt = (-0.0436, 0.0, 0.0, 0.999)  # -5 deg host seat tilt
+    for deg, radius in ((10.6, 0.134), (24.0, 0.176), (51.3, 0.206)):  # Speed 8, vanilla, Kenworth
+        t = math.radians(deg)
+        axis = (0.0, math.sin(t), -math.cos(t))
+        pivot = cockpit._add(centre, cockpit.hand_shift(centre, axis, radius))
+        seat = cockpit.seat_for_marker(pivot, tilt)
+        at = cockpit._add(seat, cockpit.quat_rotate(tilt, cockpit.VANILLA_MARKER_FROM_SEAT))
+        assert math.dist(at, pivot) < 1e-6, (deg, radius)
+        rim = (centre, axis, radius)
+        drawn = {"centre": centre, "axis": axis, "radius": radius}
+        err = steering_axle.grip_error(at, drawn, rim, (seat, tilt))
+        assert err["turn_off"] < 1e-9, (deg, radius, err)
+        assert err["grip_asi"] < 1e-6 and err["asi_rim"] < 1e-9, (deg, radius, err)
 
 
-def test_seat_anchor_puts_the_grips_on_the_rim():
-    # The chase view's driver holds the wheel at the vanilla point of the seat's frame;
-    # the seat goes where PR #90's grips land on the drawn rim (in-plane shift allowed).
-    side = (0.0, 0.0, 0.0)
-    axis = cockpit._norm(cockpit.VANILLA_COLUMN)
-    for radius in (0.150, 0.200):
-        anchor = cockpit.grip_shift(side, axis, radius)
-        grips = cockpit.pr90_grips(anchor)
-        assert max(math.dist(g, _rim_nearest(g, side, axis, radius)) for g in grips) < 0.003
+def test_pr90_fitted_seat_anchor_is_removed():
+    # Issue #509: PR #90's eye-fitted rig model and caps are replaced by seat_for_marker
+    # on the steering marker.
+    for name in (
+        "seat_anchor",
+        "grip_shift",
+        "pr90_grips",
+        "MAX_SEAT_SHIFT",
+        "MAX_HAND_ALONG",
+        "SEAT_FIT_TOLERANCE",
+        "SEAT_SCALE_RANGE",
+        "VANILLA_RIM_RADIUS",
+        "VANILLA_COLUMN",
+        "HAND_GRIP_DEG",
+    ):
+        assert not hasattr(cockpit, name) and not hasattr(cockpit.hierarchy, name), name
 
 
 def test_arms_grips_are_the_probed_fists():
@@ -402,7 +408,7 @@ def test_hand_shift_keeps_the_hinge_on_the_column():
     # grips sit off the rim's plane, and only a move along the column is allowed.
     t = math.radians(10.0)
     axis = (0.0, math.sin(t), -math.cos(t))
-    shift = cockpit.hand_shift((0.3, 0.6, 0.2), axis, cockpit.VANILLA_RIM_RADIUS)
+    shift = cockpit.hand_shift((0.3, 0.6, 0.2), axis, 0.176)
     assert abs(math.sqrt(cockpit._dot(shift, shift)) - abs(cockpit._dot(shift, axis))) < 1e-9
     assert cockpit._dot(shift, shift) > 0.0001  # it does move
 
@@ -711,7 +717,7 @@ def test_virtual_display_keeps_clear_of_the_hands():
     eye = (0.0, 0.0, 0.0)
     static, wheel = _open_cockpit()
     grips = cockpit.rim_grips(wheel)
-    for g in grips:  # on the rim, HAND_GRIP_DEG either side of its top
+    for g in grips:  # on the rim, at the probed ARMS_GRIPS angles either side of its top
         assert abs(math.dist(g, wheel.centre) - wheel.radius) < 1e-9 and g[1] > wheel.centre[1]
     assert grips[0][0] * grips[1][0] < 0
     d, _, _ = cockpit.pod_display(static, eye, wheel, 1, {}, 2, cowl=True, hands=True, sizes=[(0.05, 0.03)])
