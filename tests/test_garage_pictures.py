@@ -346,6 +346,48 @@ def test_garage_picture_shows_sequence_1():
 # --- the picture's badge and plate (gui-assets.md, "Picture layout") ----------------------
 
 
+def test_picture_fit_uses_ink_and_the_solid_outline():
+    # Tall body and a low, wide nose. A badge can sit above the nose.
+    solid = np.ones((100, 200), bool)
+    solid[:50, :50] = False
+    ink = np.zeros((256, 512), bool)
+    ink[80, 110] = True
+    frame = ((210, 0), (500, 0), (240, 0))
+    box = (0, 0, 200, 100)
+    assert g._picture_fit(solid, box, ink, frame) == (420, 210, 80, 30)
+    # A single plate pixel at the same x must clear even a partially
+    # covered destination pixel when the silhouette is resampled.
+    ink[171, 110] = True
+    assert g._picture_fit(solid, box, ink, frame) == (389, 194, 111, 46)
+
+
+def test_picture_frame_respects_card_and_glyphs_with_shadow():
+    for w, h in ((140, 170), (700, 300), (440, 240)):
+        car = g.Image(w + 100, h + 100, fill=(0, 0, 0, 100))
+        car.solid = (15, 0, w + 15, h)
+        car.array()[:h, 15 : w + 15] = (255, 0, 0, 255)
+        badge = g.Image(98, 56, fill=(0, 255, 0, 128))
+        plate = g.Image(98, 30, fill=(0, 255, 0, 128))
+        plate.kind = "plate"
+        pic = g.compose_picture(car, badge, plate, g.Image(*g.PICTURE_SIZE))
+        red, green = pic.array()[..., 0], pic.array()[..., 1]
+        assert not ((red > 0) & (green > 0)).any()
+        x, y, r, b = g._mask_box(red > 0)
+        assert 0 < x < r < pic.w and 0 < y < b < pic.h
+        assert abs((r - x) - (b - y) * w / h) <= 3  # rounding at both ends
+
+
+def test_shadow_overflow_preserves_body_and_includes_far_edge():
+    image = g.Image(100, 80, fill=(255, 0, 0, 255))
+    image.array()[60:] = (0, 0, 0, 100)
+    image.array()[:, 80:] = (0, 0, 0, 100)
+    image.array()[-1, -1] = (0, 255, 0, 100)
+    fitted = g._fit_shadow(image, 422, 186, 80, 60)
+    assert (fitted.w, fitted.h) == (90, 70)
+    assert np.array_equal(fitted.array()[:60, :80], image.array()[:60, :80])
+    assert fitted.array()[-1, -1, 1] > 0
+
+
 def test_picture_places_badge_and_plate_glyphs_in_their_cells():
     """compose_picture draws the badge and plate glyphs at 1:1, each where its cell
     (BADGE_CELL, PLATE_CELL) and the cell offsets put it: a new glyph as add_glyphs places
@@ -379,6 +421,28 @@ def test_picture_places_badge_and_plate_glyphs_in_their_cells():
     pic = g.compose_picture(car, vg, None, backdrop)
     ys, xs = np.nonzero(pic.array()[..., 0] == 255)
     assert (xs.min(), ys.min()) == (bx + 3, by + 70)
+    # Oversized glyphs (> CELL - 1) are fitted to CELL - 1 and re-centred identically by _glyph_layer.
+    wide_sheet = g.Image(110, 50, fill=(255, 0, 0, 255))
+    big = g.vanilla_glyph(wide_sheet, {8: [8, 0, 0, 100, 20, 0, 70, 99, 99, 0]}, 8, "badge")
+    layer = g._glyph_layer(big, None)
+    lys, lxs = np.nonzero(layer.array()[..., 3] > 0)
+    assert int(lxs.max() - lxs.min() + 1) == g.CELL - 1
+    assert int(lys.max() + 1) == by + g.CELL
+    pic_big = g.compose_picture(car, big, None, backdrop)
+    np.testing.assert_array_equal(pic_big.array()[..., 0] == 255, layer.array()[..., 3] > 0)
+
+
+def test_compose_picture_handles_degenerate_solid_and_extreme_aspects():
+    """Zero-area .solid boxes and extreme synthetic 1x300 / 300x1 car images do not crash."""
+    backdrop = g.Image(*g.PICTURE_SIZE, fill=(0, 0, 0, 255))
+    zero_solid = g.Image(40, 20, fill=(0, 0, 255, 255))
+    zero_solid.solid = (10, 10, 10, 10)
+    out = g.compose_picture(zero_solid, None, None, backdrop)
+    assert (out.w, out.h) == g.PICTURE_SIZE
+    for dims in ((1, 300), (300, 1)):
+        extreme = g.Image(*dims, fill=(0, 0, 255, 255))
+        out = g.compose_picture(extreme, None, None, backdrop)
+        assert (out.w, out.h) == g.PICTURE_SIZE
 
 
 def test_badge_box_fills_the_cell_width():
