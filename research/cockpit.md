@@ -544,8 +544,9 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
        - `val = boost_cur`: at idle (`throttle = 0.0`), both `CTurbo::Update`
          (`FM4 0x82305d08 -> 0x82305eb8`, `FH1 0x82d2b920 -> 0x82d2bad4`, blow-off
          valve open) and `CSupercharger::Update` (`FM4 0x82305c78`, reading
-         `3.675` stored to `CEngine+0x73c` at `FM4 0x8281a004` and `CEngine+0x740`
-         at `FH1 0x82d26974`) drive absolute intake pressure to **`3.675 psi`**
+         `3.675` loaded at `FM4 0x8281a004` / `FH1 0x82d26974` and stored via
+         `stfs` to `CEngine+0x73c` at `FM4 0x8281a094` and `CEngine+0x740` at
+         `FH1 0x82d26a04`) drive absolute intake pressure to **`3.675 psi`**
          (0.25 atm -> **`-11.025 psi`** gauge; confirmed NA cars pass `0.0` at
          `FM4 0x82344ccc` / `FH1 0x824d5e64`, while missing engine DB rows return
          `None` so callers never guess NA or full fuel).
@@ -573,7 +574,9 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
        13.2 mm vs 0.0003 mm point error -> comparing unordered cloud registration
        error between `min->mid`/`mid->max` (`15.6 mm`) and `min->max` (`0.002 mm`)
        with zero thresholds recovers the true `-88.55°` CCW sweep, 0/543 `>5 mm`
-       mismatches across the 721-car roster).
+       mismatches across the 721-car roster; the only other effective gauge
+       changed by `_reordered_mid_fit` is `fm4/PON_G8GXP_09` `fuel`, by
+       `0.000111°` / `0.00153 mm` max vertex displacement).
      - **Roster & vanilla DSF check (721 cached cars, 703 non-stub cockpits):**
        Only `tach` (535), `speed` (531), `fuel` (479), `boost` (60), and `power`
        (4) exist as animated needle sections (`oil`/`water`/`temp`/`volt` are

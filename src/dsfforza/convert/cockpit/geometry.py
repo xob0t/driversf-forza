@@ -52,8 +52,9 @@ FORZA_AERO_EXP = struct.unpack(">f", struct.pack(">f", 1.0 / 3.0))[0]
 # CCar::UpdatePresentation (FM4 0x82344ce8/0x82344d74/0x82344d94, FH1 0x824d5e80/0x824d5f0c/0x824d5f2c)
 # subtracts standard atmospheric pressure 14.7 psi (FM4 0x82008db0 / 0x820cf79c, FH1 0x822368a4)
 # from absolute intake pressure; at idle (throttle = 0), both CTurbo::Update (FM4 0x82305eb8,
-# FH1 0x82d2bad4) and CSupercharger::Update (FM4 0x82305ca4..0x82305cf0, CEngine+0x73c set at
-# FM4 0x8281a004 / FH1 0x82d26974) drive intake pressure to 3.675 psi (0.25 atm -> -11.025 psi gauge).
+# FH1 0x82d2bad4) and CSupercharger::Update (FM4 0x82305ca4..0x82305cf0, reading 3.675 loaded at
+# FM4 0x8281a004 / FH1 0x82d26974 and stored via stfs to CEngine+0x73c at FM4 0x8281a094 and
+# CEngine+0x740 at FH1 0x82d26a04) drive intake pressure to 3.675 psi (0.25 atm -> -11.025 psi gauge).
 FORZA_ATMOS_PSI = 14.7
 FORZA_IDLE_INTAKE_PSI = 3.675
 # Forza turbo/SC DB loaders (FM4 0x8289ea44, 0x8289eae0): forced induction is disabled when
