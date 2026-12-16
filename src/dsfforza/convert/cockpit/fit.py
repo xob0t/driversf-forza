@@ -132,6 +132,7 @@ def fit(
     virtual dials")."""
     source, wheel_source, lod0 = "cockpit", "cockpit", True
     dropped: set = set()
+    valid_dbs = _resolve_gamedbs(gamedbs, folder)
     main = {s.name.lower(): s for s in (main_sections or [])}
     if is_stub(sections):
         cabin = [promote_lod(main[n.lower()]) for n in MAIN_CABIN if n.lower() in main]
@@ -158,7 +159,7 @@ def fit(
         # Boss's body-colour race scoop hid hooda's black one from the cockpit.
         from dsfforza.convert import forza2dsf
 
-        sections = forza2dsf.vanilla_sections(sections)
+        sections = forza2dsf.vanilla_sections(sections, name=name, gamedb=valid_dbs)
     static, needles = cockpit_parts(sections)
     if "steering_wheel" not in static:
         borrowed = promote_lod(main["steering_wheel"]) if "steering_wheel" in main else None
@@ -176,7 +177,6 @@ def fit(
     raw_wheel = fit_wheel(static["steering_wheel"])
     version = next((s.version for s in static.values()), 3)
     hdr_gauges, hdr_hand_mid, hdr_wheel_pos = _cockpit_header_data(folder, name, version) if lod0 else ({}, None, None)
-    valid_dbs = _resolve_gamedbs(gamedbs, folder)
     ov = cockpit_overrides(name, valid_dbs)
     wheel = raw_wheel
     if wheel_source == "cockpit":

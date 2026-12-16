@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
+import sqlite3
+from collections import defaultdict
+from collections.abc import Sequence
+from pathlib import Path
 
 from dsfforza.convert.dsf_common import (  # noqa: F401 - re-exported for callers/tests
     CHROME,
@@ -127,20 +132,368 @@ def raised_lamp(name: str, names) -> bool:
     return base + "down" in lowered or base in lowered
 
 
-def vanilla_sections(sections: list[carbin.Section]) -> list[carbin.Section]:
-    """Drop upgrade variants: for parts named <base><letter>, keep variant 'a';
-    drop <base>race and parts that only exist as non-'a' variants. Pop-up head
-    lamps keep only their lowered state (raised_lamp)."""
+# --- Forza stock/upgrade part visibility (FM4 0x828a8a80 / 0x82906630, FH1 0x82bf6988 / 0x82daf2c8) ---
+# Confirmed-static in both retail XEXs and Media/cars/Shared.zip/CarPartAttributes.xml
+# (research/forza-materials.md, "Stock vs upgrade part selection (#575)").
+
+# The 72 fixed base section names pushed by GetPartsList (FM4 0x828a8a80, FH1 0x82bf6988)
+# before appending the installed upgrades' List_PartsStrings tokens.
+FORZA_BASE_PARTS: tuple[str, ...] = (
+    "body",
+    "bumperFrameF",
+    "bumperFrameR",
+    "mirrorL",
+    "mirrorR",
+    "trunk",
+    "trunk1",
+    "grille",
+    "wheelLF",
+    "wheelLR",
+    "wheelRF",
+    "wheelRR",
+    "interior",
+    "seatL",
+    "seatR",
+    "steering_wheel",
+    "headlightL",
+    "headlightR",
+    "headlightLdown",
+    "headlightRdown",
+    "taillightL",
+    "taillightR",
+    "glassF",
+    "glassLF",
+    "glassLM",
+    "glassLR",
+    "glassRF",
+    "glassRM",
+    "glassRR",
+    "glassR",
+    "glassLHL",
+    "glassRHL",
+    "glassLTL",
+    "glassRTL",
+    "glassT",
+    "lexanF",
+    "lexanLF",
+    "lexanLM",
+    "lexanLR",
+    "lexanRF",
+    "lexanRM",
+    "lexanRR",
+    "lexanR",
+    "lexanLHL",
+    "lexanRHL",
+    "lexanLTL",
+    "lexanRTL",
+    "lexanT",
+    "glassFB",
+    "glassLFB",
+    "glassLMB",
+    "glassLRB",
+    "glassRFB",
+    "glassRMB",
+    "glassRRB",
+    "glassRB",
+    "glassTB",
+    "lexanFB",
+    "lexanLFB",
+    "lexanLMB",
+    "lexanLRB",
+    "lexanRFB",
+    "lexanRMB",
+    "lexanRRB",
+    "lexanRB",
+    "lexanTB",
+    "exhaust",
+    "exhaustL",
+    "exhaustR",
+    "exhausta",
+    "exhaustLa",
+    "exhaustRa",
+)
+
+# NonUpgradeableParts entries from CarPartAttributes.xml inside Shared.zip (identical in FM4
+# and FH1), loaded by FM4 0x82906d08 / 0x82905a48 and unconditionally enabled in SetActiveParts
+# (FM4 0x8290693c, FH1 0x82daf5c8).
+FORZA_NON_UPGRADEABLE_PARTS: tuple[str, ...] = (
+    "doorLF*",
+    "doorRF*",
+    "door*",
+    "engine*",
+    "badge*",
+    "undercarriage*",
+    "a_pillar*",
+    "boot*",
+    "roof1*",
+    "roof2*",
+    "roof3*",
+    "hoodR*",
+    "hoodL*",
+)
+
+# The 15 gauge families enabled by SetActiveParts (FM4 0x828f89f4..0x828f8d7c, 0x829068a4;
+# FH1 0x82daf544). Forza enables `<gauge>_min*` and animates it from header poses; DSF's
+# cockpit.fit reads `_min`, `_mid`, and `_max` sections to calibrate each dial's sweep.
+FORZA_GAUGE_NAMES: tuple[str, ...] = (
+    "speed",
+    "tach",
+    "fuel",
+    "boost",
+    "oiltemp",
+    "oilpressure",
+    "watertemp",
+    "volt",
+    "gaugea",
+    "gaugeb",
+    "gaugec",
+    "gauged",
+    "gaugee",
+    "gaugef",
+    "power",
+)
+
+# CarBodyID-keyed upgrade tables with hasParts=1 (FM4 0x82d8a160, FH1 0x832a1cb8) and a
+# PartsStringID column (List_UpgradeRearWing is the 7th, keyed by Ordinal = Data_Car.Id).
+FORZA_CARBODY_PART_TABLES: tuple[str, ...] = (
+    "List_UpgradeCarBodyFrontBumper",
+    "List_UpgradeCarBodyRearBumper",
+    "List_UpgradeCarBodyHood",
+    "List_UpgradeCarBodySideSkirt",
+    "List_UpgradeCarBodyWeight",
+    "List_UpgradeCarBodyChassisStiffness",
+)
+
+# Upgradeable part base names from List_PartsStrings + SetActiveParts, used only by the
+# DB-less fallback when vanilla_sections() is called without a gamedb/media name.
+_UPGRADE_FAMILIES: tuple[str, ...] = (
+    "bumperf",
+    "bumperr",
+    "wing",
+    "skirtl",
+    "skirtr",
+    "hood",
+    "exhaust",
+    "exhaustl",
+    "exhaustr",
+    "taillightl",
+    "taillightr",
+    "glassltl",
+    "glassrtl",
+    "mirrorl",
+    "mirrorr",
+)
+
+# Per-gamedb cache: (resolved_path, mtime_ns, size) -> {media_lower: (includes, excludes)}.
+_STOCK_PARTS_CACHE: dict[tuple[str, int, int], dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {}
+
+
+def _parse_parts_strings(ps_map: dict[int, str], psids: Sequence[int]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split List_PartsStrings rows on ',' (0x2c) and route leading '-' (0x2d) to excludes
+    (FM4 0x828a991c..0x828a9988, FH1 0x82bf7820..0x82bf788c)."""
+    inc: list[str] = []
+    exc: list[str] = []
+    for pid in psids:
+        for raw in ps_map.get(pid, "").split(","):
+            tok = raw.strip()
+            if not tok:
+                continue
+            if tok.startswith("-"):
+                exc.append(tok[1:])
+            else:
+                inc.append(tok)
+    return tuple(inc), tuple(exc)
+
+
+def _carbody_stock_psids(con: sqlite3.Connection) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = defaultdict(list)
+    for tbl in FORZA_CARBODY_PART_TABLES:
+        cols = [r[1] for r in con.execute(f'PRAGMA table_info("{tbl}")')]
+        cb_col = next((c for c in cols if c.lower() == "carbodyid"), None)
+        ps_col = next((c for c in cols if c.lower() == "partsstringid"), None)
+        if cb_col is None or ps_col is None:
+            continue
+        for cbid, psid in con.execute(f'SELECT "{cb_col}", "{ps_col}" FROM "{tbl}" WHERE IsStock = 1'):
+            if psid is not None and int(psid) != 0:
+                out[cbid].append(int(psid))
+    return out
+
+
+def _load_stock_parts_index(db_path: Path) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    st = db_path.stat()
+    key = (str(db_path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _STOCK_PARTS_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        ps = {int(r[0]): r[1] for r in con.execute("SELECT Id, PartsString FROM List_PartsStrings")}
+        cars = con.execute("SELECT Id, MediaName FROM Data_Car").fetchall()
+        body_by_car = dict(con.execute("SELECT Ordinal, CarBodyID FROM List_UpgradeCarBody WHERE IsStock = 1"))
+        rw_by_car: dict[int, list[int]] = defaultdict(list)
+        for cid, psid in con.execute("SELECT Ordinal, PartsStringId FROM List_UpgradeRearWing WHERE IsStock = 1"):
+            if psid is not None and int(psid) != 0:
+                rw_by_car[cid].append(int(psid))
+        cb_psids = _carbody_stock_psids(con)
+
+        index: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        for cid, media in cars:
+            if not media:
+                continue
+            psids = list(rw_by_car.get(cid, ()))
+            cbid = body_by_car.get(cid)
+            if cbid is not None:
+                psids.extend(cb_psids.get(cbid, ()))
+            index[media.lower()] = _parse_parts_strings(ps, psids)
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+
+    _STOCK_PARTS_CACHE[key] = index
+    return index
+
+
+def stock_part_tokens(
+    gamedb: Path | Sequence[Path] | None, name: str | None
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """(include_tokens, exclude_tokens) from Forza's gamedb.slt List_PartsStrings for `name`'s
+    stock (IsStock = 1) rows across the 7 visual upgrade tables (FM4 0x828a8a80, FH1 0x82bf6988).
+    Returns None if `name` is not found or no readable gamedb is given."""
+    if not name or gamedb is None:
+        return None
+    paths = [gamedb] if isinstance(gamedb, (str, Path)) else list(gamedb)
+    low = name.lower()
+    for p in paths:
+        path = Path(p)
+        if not path.is_file():
+            continue
+        hit = _load_stock_parts_index(path).get(low)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _glob_ci(name: str, pattern: str) -> bool:
+    """Case-insensitive `*`/`?` glob match (FM4 0x82937338 with case_sensitive=0)."""
+    return fnmatch.fnmatchcase(name.lower(), pattern.lower())
+
+
+def _apply_exhaust_rule(names: list[str], vis: list[bool]) -> None:
+    """Rear-bumper-keyed exhaust selection (FM4 0x82906974..0x82906cf8, FH1 0x82daf610..0x82daf990):
+    extract the suffix after `bumperR` (7 chars) of the active rear bumper, turn off all
+    `exhaust*`, and enable matching L/R (or single centre) exhausts."""
+    active_br = next((n for n, v in zip(names, vis) if v and _glob_ci(n, "bumperR*")), None)
+    if active_br is None:
+        return
+    suffix = active_br[7:]
+    for i, n in enumerate(names):
+        if _glob_ci(n, "exhaust*"):
+            vis[i] = False
+    if len(suffix) != 1:
+        return
+
+    def enable(pattern: str) -> bool:
+        hit = False
+        for i, n in enumerate(names):
+            if _glob_ci(n, pattern):
+                vis[i] = True
+                hit = True
+        return hit
+
+    any_lr = False
+    for side in ("exhaustL", "exhaustR"):
+        if enable(side + suffix) or enable(side + "a") or enable(side):
+            any_lr = True
+    if not any_lr and not enable("exhaust" + suffix) and not enable("exhausta"):
+        enable("exhaust")
+
+
+def _select_active_parts(
+    sections: list[carbin.Section],
+    stock_includes: Sequence[str],
+    stock_excludes: Sequence[str],
+) -> list[carbin.Section]:
+    """Port of Forza's SetActiveParts (FM4 0x82906630, FH1 0x82daf2c8)."""
+    names = [s.name for s in sections]
+    vis = [False] * len(sections)
+
+    def enable(pattern: str) -> bool:
+        hit = False
+        for i, n in enumerate(names):
+            if _glob_ci(n, pattern):
+                vis[i] = True
+                hit = True
+        return hit
+
+    # 1. Fixed 72 base parts + stock List_PartsStrings positive tokens (FM4 0x829066e4..0x82906854).
+    for item in (*FORZA_BASE_PARTS, *stock_includes):
+        pat = item.replace("#", "A")
+        if not enable(pat):
+            pat = item.replace("#", "")
+            enable(pat)
+        enable(pat + "_*")
+
+    # 2. Stock List_PartsStrings negative tokens, e.g. `-seatL`/`-seatR` (FM4 0x82906858..0x829068a0).
+    for item in stock_excludes:
+        for i, n in enumerate(names):
+            if _glob_ci(n, item):
+                vis[i] = False
+
+    # 3. Cockpit gauge needles (FM4 0x829068a4..0x82906938 enables `<gauge>_min*`; DSF cockpit.fit
+    # also needs `_mid*` and `_max*` to calibrate dial sweep angles).
+    for gauge in FORZA_GAUGE_NAMES:
+        for pose in ("_min*", "_mid*", "_max*"):
+            enable(gauge + pose)
+
+    # 4. NonUpgradeableParts from CarPartAttributes.xml (FM4 0x8290693c..0x82906970).
+    for pat in FORZA_NON_UPGRADEABLE_PARTS:
+        enable(pat)
+
+    # 5. Rear-bumper-keyed exhaust selection.
+    _apply_exhaust_rule(names, vis)
+    return [s for s, v in zip(sections, vis) if v]
+
+
+def _vanilla_fallback(sections: list[carbin.Section]) -> list[carbin.Section]:
+    """DB-less fallback derived from Forza's List_PartsStrings naming conventions when
+    vanilla_sections() is called without a gamedb/media name."""
     names = {s.name for s in sections}
+    low_names = {n.lower() for n in names}
     keep = []
     for s in sections:
         name = s.name
-        if name.endswith("race") and name != "race":
+        low = name.lower()
+        if low.endswith("race") and low != "race":
             continue
         if raised_lamp(name, names):
             continue
-        m = re.fullmatch(r"(.*?)([a-z])", name)  # FM4 goes past d: Skyline R32 bumperFa..Fg, hooda/hoodg
-        if m and m.group(1) and (m.group(1) + "a" in names or m.group(1) + "b" in names) and m.group(2) != "a":
+        m_fam = re.fullmatch(r"([a-z]+)([a-z0-9])", low)
+        if m_fam and m_fam.group(1) in _UPGRADE_FAMILIES and m_fam.group(2) != "a":
+            continue
+        m = re.fullmatch(r"(.*?)([a-z])", name)
+        if (
+            m
+            and m.group(1)
+            and m.group(2) != "a"
+            and (m.group(1).lower() + "a" in low_names or m.group(1).lower() + "b" in low_names)
+        ):
             continue
         keep.append(s)
     return keep
+
+
+def vanilla_sections(
+    sections: list[carbin.Section],
+    *,
+    name: str | None = None,
+    gamedb: Path | Sequence[Path] | None = None,
+) -> list[carbin.Section]:
+    """Keep Forza's stock (vanilla) sections using gamedb.slt + Forza's SetActiveParts rules
+    (FM4 0x828a8a80 / 0x82906630, FH1 0x82bf6988 / 0x82daf2c8). Falls back to List_PartsStrings
+    naming conventions when no gamedb / media name is supplied (standalone tests)."""
+    tokens = stock_part_tokens(gamedb, name)
+    if tokens is not None:
+        return _select_active_parts(sections, tokens[0], tokens[1])
+    return _vanilla_fallback(sections)
