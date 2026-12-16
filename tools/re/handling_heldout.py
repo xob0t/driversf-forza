@@ -48,9 +48,10 @@ from dsfforza.build import host_select as HS
 VARIANTS = ("civ", "cop", "taxi", "drift", "rally", "towtruck", "jackedup", "ambulance", "fast")
 INERTIA = (15, 16, 17)
 # Parameters outside the rule-table selection: Forza fields (mass, redline, top speed, lock,
-# tyre radius, shift time, wheelbase), the joint rules (gearing, CoG, drive split) and the
+# tyre radius, shift time, wheelbase), the joint rules (gearing, CoG, drive split), the
+# torque curve (#516: p522..p524 use fleet-fitted clamps/scales in handling.py), and the
 # fits validated on their own (inertia #518, CoG height #520, torque #516).
-NOT_SELECTED = {0, 15, 16, 17, 18, 30, 32, 42, 160, 298, 360, 371, 392, 516, *D.GEAR_PIDS}
+NOT_SELECTED = {0, 15, 16, 17, 18, 30, 32, 42, 160, 298, 360, 371, 392, 516, 522, 523, 524, *D.GEAR_PIDS}
 # Rule pools the table is chosen from. RULES' comment names the host-relative rules (M, F)
 # and the Forza-derived ones (Z); rule W (#519) is added, and A (the fleet model's own
 # prediction, which the table uses for p366 and p367) in the second pool. N (a

@@ -354,10 +354,11 @@ class FleetModel:
 # among them every steering, assist, tyre-falloff and suspension-geometry value, keep
 # the host's (H). TODO(fit, #522): a selection tuned on the same pairs it is scored on.
 # Repeated inside each fold (nested leave-one-out, research/handling.md, "Held-out
-# validation of the handling fits"), the selection's held-out error over the 130 table
-# parameters is 0.622 (pool M, F, Z, W) or 0.611 (with A) against 0.620 for this table and
-# 0.634 for the host's values, but on all 48 pairs it picks a different rule for 8 (or 41)
-# parameters, so this table as it stands is not the selection's output.
+# validation of the handling fits"), the selection's held-out error over the 127 table
+# parameters (excluding torque curve p522..p524) is 0.618 (pool M, F, Z, W) or 0.607 (with
+# A) against 0.614 for this table and 0.628 for the host's values, and on all 48 pairs it
+# picks a different rule for 7 (or 40) parameters, so this table as it stands is not the
+# selection's output.
 RULES: dict[int, str] = {
     0: "Z",
     1: "M",

@@ -670,8 +670,8 @@ Reflections' value to `Mass (BlockDim_a^2 + BlockDim_b^2) / 12`; refitted per fo
 | 16 | 0.043 (0.023..0.084), 0.142, 39/48 | 0.043, 0.140 | 0.180, 0.505 | 0.096, 0.252 | 0.859, 1.282 |
 | 17 | 0.095 (0.054..0.144), 0.297, 30/48 | 0.094, 0.296 | 0.125, 0.613 | 0.097, 0.380 | 0.993, 1.867 |
 
-Validated: the held-out error is the in-sample one within 0.002, and a third to a half of
-the host's.
+Validated: the held-out error is the in-sample one within 0.004 (at most 0.0026 median log
+error and 0.0038 MAD error on p15), and a third to a half of the host's.
 
 **CoG height offset (#520, p30 = hub + `CMHeight` - drive tyre radius + offset).** The
 residual of Reflections' p30 against the physical part has mean 0.0555, median 0.0497, sd
@@ -734,24 +734,25 @@ the same), held out p13 0.491 and p369 0.460 against 0.508 and 0.475 with 0.22. 
 limit moves p369, the longitudinal slip stiffness, on every port it binds on, and with it
 the launch ("Drive force, drag and coasting"), so it stays `TODO(fit, #517)` until a roster
 check with `handling_sim` and in game. The drift dial (`DRIFT_FIT`, off by default) is a fit
-of measured handbrake rotation, behaviour rather than an authored value; the check above
-still scores it worse than without it (index error 7.8 deg against 6.1), and it stays
+of measured handbrake rotation, behaviour rather than an authored value; `handling_dsf loo`
+still scores it worse than without it (index error 7.5 deg against 5.9), and it stays
 marked too.
 
 **The rule table (#522).** The selection that made `RULES`: a rule other than H where its
-mean error beats the host's by 0.05 and 10%, repeated in each fold over the 130 parameters
-it covers (every scored parameter but the Forza fields, the joint rules and the fits
-validated on their own: 0, 15..18, 30, 32, 42, 160, 298, 360, 371, 392, 516, gearing).
-Weighted mean MAD error per held-out pair over those 130:
+mean error beats the host's by 0.05 and 10%, repeated in each fold over the 127 parameters
+it covers (every scored parameter but the Forza fields, the joint rules, the torque curve
+p522..p524 which uses fleet-fitted clamps/scales under #516, and the fits validated on their
+own: 0, 15..18, 30, 32, 42, 160, 298, 360, 371, 392, 516, 522..524, gearing). Weighted mean
+MAD error per held-out pair over those 127:
 
 | | pool M, F, Z, W (RULES' comment) | pool M, F, A, Z, W |
 | --- | ---: | ---: |
-| nested selection | 0.622 (beats host on 33/48) | 0.611 (33/48) |
-| the shipped table (selected in-sample) | 0.620 (33/48) | 0.620 |
-| host values | 0.634 | 0.634 |
-| parameters where the selection on all 48 pairs differs from `RULES` | 8: p1 (M -> H), p2 (M -> F), p366 (A -> H), p367 (A -> F), p509 (M -> H), p524 (H -> Z), p530, p538 (H -> F) | 41 (A on most of the unread blocks, the steering set and p1, p2, p369) |
+| nested selection | 0.618 (beats host on 31/48) | 0.607 (31/48) |
+| the shipped table (selected in-sample) | 0.614 (33/48) | 0.614 |
+| host values | 0.628 | 0.628 |
+| parameters where the selection on all 48 pairs differs from `RULES` | 7: p1 (M -> H), p2 (M -> F), p366 (A -> H), p367 (A -> F), p509 (M -> H), p530, p538 (H -> F) | 40 (A on most of the unread blocks, the steering set and p1, p2, p369) |
 
-The selection holds up held out (about 0.012–0.023 below the host), but the shipped table is
+The selection holds up held out (0.010–0.021 below the host), but the shipped table is
 not what it picks, so the table stays `TODO(fit, #522)`. Some of its entries come from the
 game rather than the score (p509 M: light ports on heavy hosts stalled below their top speed;
 p1, p2 M: the host's sag and ride frequency), and held out they are worse than H on p1
