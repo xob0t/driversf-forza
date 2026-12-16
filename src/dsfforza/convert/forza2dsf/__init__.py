@@ -84,6 +84,7 @@ from dsfforza.convert.forza2dsf.materials import (
     TYRE_LOD1,
     chrome_grey,
     raised_lamp,
+    stock_part_tokens,
     vanilla_sections,
 )
 from dsfforza.convert.forza2dsf.vertices import (
@@ -202,6 +203,7 @@ __all__ = [
     "settle_wheels",
     "spherical",
     "split_rear_wheel",
+    "stock_part_tokens",
     "vanilla_sections",
     "vertex_sky",
     "wheel_blur_section",

@@ -467,11 +467,13 @@ def derived_flat_colour(
 
 
 # Cockpit sections that are not drawn in DSF's cockpit view by default.
-SKIP_SECTIONS = {"cagerace"}
+# Upgrade cages (`cagerace`/`cageRace`) are filtered upstream by forza2dsf.vanilla_sections
+# from gamedb.slt so stock ShowCase cages survive into cockpit rendering (#575).
+SKIP_SECTIONS: set[str] = set()
 LIGHT_SECTIONS = re.compile(r"(head|tail)light", re.I)
 NEEDLE = re.compile(r"^(?P<family>[a-z]+)_(?P<pose>min|mid|max)$", re.I)
 # Main-carbin sections never copied into the interior shell.
-SHELL_SKIP = re.compile(r"^(wheel|undercarriage|cagerace|blur|.*_plate_(front|rear)$)", re.I)  # plates.py
+SHELL_SKIP = re.compile(r"^(wheel|undercarriage|blur|.*_plate_(front|rear)$)", re.I)  # plates.py
 
 
 # --- small vector helpers -----------------------------------------------------------

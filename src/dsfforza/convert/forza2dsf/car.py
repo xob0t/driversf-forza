@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -57,7 +56,7 @@ def _has_tyre(wheel_sections) -> bool:
     )
 
 
-def load_car(folder: Path, name: str) -> ForzaCar:
+def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
     """The car's main carbin. The wheel is its `wheel` section; without one, the
     vanilla variant of a `wheela`/`wheelb` pair (the Minis), else the `wheel` section
     of the wheel archive's carbin (Ferrari 360 and Dino, Gallardo 05, Esperante,
@@ -70,10 +69,12 @@ def load_car(folder: Path, name: str) -> ForzaCar:
     if path is None:
         raise FileNotFoundError(f"{name}.carbin not in {folder}")
     sections = carbin.parse(path.read_bytes())
-    vanilla = vanilla_sections(sections)
+    db = gamedb if gamedb is not None else cached_gamedb(folder)
+    vanilla = vanilla_sections(sections, name=name, gamedb=db)
     wheel = [s for s in sections if s.name == "wheel"]
     if not wheel:
-        wheel = [s for s in vanilla if re.fullmatch(r"wheel[a-z]", s.name)]
+        # Minis (`AUS_MiniCooperS_65`, `AUS_ShowCaseMiniCooperS_65`) store `wheela`/`wheelb`.
+        wheel = [s for s in sections if s.name.lower() == "wheela"]
     if not _has_tyre(wheel):
         archive = find_file(folder, WHEEL_CARBIN)
         if archive is not None:

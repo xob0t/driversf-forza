@@ -32,7 +32,7 @@ from dsfforza.convert.cockpit.geometry import LIGHT_SECTIONS, SKIP_SECTIONS, pro
 from dsfforza.convert.cockpit.visibility import cull_sections, visible_triangles
 
 # The main carbin's cabin sections, which the cockpit's replace in the exterior entry.
-LOD1_CABIN = ("interior", "seatl", "seatr", "steering_wheel")
+LOD1_CABIN = ("interior", "seatl", "seatr", "steering_wheel", "cagerace")
 # Confirmed-static (Driver.exe 1.04 chase camera, 150-host VO3D audit):
 # - 0x005b2c2f calls FUN_0088DF80(0x11) -> (p300, p301, p302) (camera offset from target;
 #   p300 always 0, p301 0.96..5.20 m med 1.27 m, p302 4.70..18.50 m med 5.88 m).

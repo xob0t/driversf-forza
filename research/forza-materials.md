@@ -581,6 +581,41 @@ Gallardo LP570, XJ220, GT40, R390 GT1, Genesis Coupe RMR; large exterior trim/de
 scale is unchanged on 28/49, median ratio 1.00, < 0.95 on 3 (Genesis Coupe RMR 0.909, F50 0.920,
 Z4 sDrive28i 0.940). Confirmed in game via `deck` probe view on F50, F40, and F430 Scuderia.
 
+## Stock vs upgrade part selection (#575)
+
+**Confirmed-static (`FM4 default.xex`, `FH1 default.xex`, `Media/cars/Shared.zip/CarPartAttributes.xml`, `gamedb.slt`).**
+Forza does not guess stock parts from section name suffixes; both games run the exact same two-stage visibility pipeline on every car's `.carbin` (main and cockpit):
+
+1. **`GetPartsList` (`FM4 0x828a8a80..0x828a99c8`, `FH1 0x82bf6988..0x82bf78a8`):**
+   - Pushes **72 fixed base section names** (`body`, `bumperFrameF/R`, `mirrorL/R`, `trunk`, `trunk1`, `grille`, `wheelLF/LR/RF/RR`, `interior`, `seatL/R`, `steering_wheel`, `headlightL/R`, `headlightLdown/Rdown`, `taillightL/R`, **44** `glass*`/`lexan*` names, `exhaust`, `exhaustL`, `exhaustR`, `exhausta`, `exhaustLa`, `exhaustRa`) into `include`.
+   - Loops over the 43 upgrade slots (`FM4 0x82d8a160`, `FH1 0x832a1cb8`, stride 16, `hasParts` flag at byte `+0x0d`). **14** tables carry a `PartsStringID` column: **7 visual tables** with non-zero rows (`List_UpgradeRearWing`, keyed by `Ordinal = Data_Car.Id`, plus six `CarBodyID`-keyed tables `List_UpgradeCarBodyFrontBumper`, `List_UpgradeCarBodyRearBumper`, `List_UpgradeCarBodyHood`, `List_UpgradeCarBodySideSkirt`, `List_UpgradeCarBodyWeight`, `List_UpgradeCarBodyChassisStiffness`, joined via `List_UpgradeCarBody WHERE IsStock = 1`) and **7 engine tables** (`List_UpgradeEngineCSC`, `DSC`, `Exhaust`, `FuelSystem`, `Ignition`, `Intake`, `Intercooler`) whose `PartsStringID` is always `0`.
+   - For each installed (stock: `IsStock = 1`) row with non-zero `PartsStringID`, queries `SELECT PartsString FROM List_PartsStrings WHERE Id=%d` (`FM4 0x82149178`, `FH1 0x821416ac`), splits on `,` (`0x2c`), and routes `"-<name>"` tokens (`0x2d`, e.g. `-seatL`/`-seatR`) to `exclude` and all others to `include`.
+2. **`SetActiveParts` (`FM4 0x82906630..0x82906d08`, `FH1 0x82daf2c8..0x82daf9a0`, 438 insns in both):**
+   - If the caller passes an empty `include` vector (`FM4 0x82906670..0x829066b0`, `FH1 0x82daf308..0x82daf348`), substitutes the **89 `<DefaultParts>` patterns** loaded from `Media/cars/Shared.zip/CarPartAttributes.xml` (`FM4 0x82906d08`, identical in FM4 and FH1; includes `#`-suffixed defaults such as `mirrorR#` and `wingcenter#`).
+   - Clears `part->visible = 0` (`part+0x108` in FM4, `part+0x118` in FH1) on every section.
+   - Enables every pattern in `include` via case-insensitive `*`/`?` globbing (`FM4 0x82937338`, `case_sensitive = 0`; `FM4 0x828ef730`, `FH1 0x82d94c68`), replacing `#` with `"A"` else `""`, and also enables `matched + "_*"` (`FM4 0x8215132c`; e.g. `hooda_vent`, `headlightL_Cover`).
+   - Disables every pattern in `exclude` (`FM4 0x828ef7b8`, `FH1 0x82d94cf0`).
+   - Enables `<gauge>_min*` for all 15 gauges (`FM4 0x828f89f4..0x828f8d7c`, `0x829068a4`; `FH1 0x82daf544`); DSF's `cockpit.fit` also keeps `_mid*` and `_max*` to calibrate dial sweeps.
+   - Enables the **13 `<NonUpgradeableParts>` globs** from `CarPartAttributes.xml` (`FM4 0x82906d08` / `0x82905a48`, identical in FM4 and FH1): `doorLF*`, `doorRF*`, `door*`, `engine*`, `badge*`, `undercarriage*`, `a_pillar*`, `boot*`, `roof1*`, `roof2*`, `roof3*`, `hoodR*`, `hoodL*`.
+   - Rear-bumper-matched exhausts (`FM4 0x82906974..0x82906cf8`, `FH1 0x82daf610..0x82daf990`): finds the active `bumperR*` section, extracts `suffix = name[7:]`, disables all `exhaust*`, and if `len(suffix) == 1` tries `exhaustL<suffix>` / `exhaustLa` / `exhaustL` and `exhaustR<suffix>` / `exhaustRa` / `exhaustR`, falling back to `exhaust<suffix>` / `exhausta` / `exhaust` only when neither L nor R matched.
+
+**Converter rule (`forza2dsf.vanilla_sections`, `forza2dsf.stock_part_tokens`):**
+`load_car` (via `port_car.prepare_car`, `forza2dsf.cli`, or `cached_gamedb`) and `cockpit.fit` pass `(name, gamedb)` into `vanilla_sections`, running `GetPartsList` + `SetActiveParts` (keeping `_min`/`_mid`/`_max` gauge poses for cockpit calibration, and selecting `wheel` / `wheela` separately in `load_car`). Because static XEX analysis alone did not confirm Forza's runtime rendering on five non-standard stock-part cases, the converter also applies four data-derived preservation rules with no per-car exceptions:
+
+- Unions the **32 non-upgrade `<DefaultParts>` patterns** from `CarPartAttributes.xml` (omitting the 6 `gamedb`-governed upgrade slots, raised pop-ups, and `exhaust*`), preserving `mirrorRa` (`AUS_MiniCooperS_65`, `AUS_ShowCaseMiniCooperS_65`) and `wingcentera` (`PAN_050_Abruzzi_11`) without admitting any upgrade variant.
+- Skips Turn 10 empty-slot placeholder stubs (sections whose LOD 1 subsections all use the dummy material `<section>_LOD1`, e.g. the 8-tri placeholder meshes in sections `exhaustLa`/`exhaustRa` with materials `exhaustLa_LOD1`/`exhaustRa_LOD1`) during exhaust matching, so placeholder meshes do not suppress real `exhausta` on `TOY_Camry_07` and `LAM_ReventonRoadster_09` and are dropped on 9 other FH1 cars.
+- If zero standard `exhaust[LR]?<suffix|a|>` sections exist, preserves non-placeholder, non-upgrade `exhaust*` sections (`CHE_4_CorvetteC6R_06`'s `exhaustaL`/`exhaustaR`).
+- Preserves non-upgrade glazing not listed among the 44 fixed `glass*`/`lexan*` names (`glassM` on `HEN_VenomGT_12`/`LAM_DiabloSV_97`, `glassLHLdown`/`glassRHLdown` on `LOT_EspritTurbo_80`/`MIT_Starion_88`), while still dropping raised pop-ups (`*up`), aftermarket lamp lenses (`glassLHLb`/`glassLTLd`/`glassLTLm`), and duplicate `damageglassLTL`.
+
+Across all **722** cached main carbins and **718** cockpit carbins (`703` non-stub, `15` stub; `0` missing from `gamedb.slt`):
+
+- **55 distinct main carbins change** (`667` unchanged) vs the old suffix heuristic:
+  - **34 distinct cars** drop leaked aftermarket/Forza-aero upgrades (36 category memberships; `fm4/BMW_850CSi_96` and `fm4/SAT_SkyRedline_07` appear in two categories): `cageRace` on 5 FM4 roadsters, `wingRace`/`bumperFRace` on 3 cars, standalone aftermarket `wing[c-g]` on 10 cars, stacked `skirtL/R[c-g]` on 6 cars, digit-suffixed `bumperF0` on `POR_997GT3_07`, aftermarket exhausts on 7 cars, aftermarket taillights/mirrors/glass on 4 cars.
+  - **4 distinct FH1 cars** gain/switch to their `IsStock = 1` stock parts: `VW_IECorrado_95` (`bumperRd`, `skirtLb`/`skirtRb`) and 3 ShowCase cars (`FIA_ShowCase500AbarthSS_10`, `PEU_ShowCase205T16_84`, `AUS_ShowCaseMiniCooperS_65` applying stock `cagerace` and `-seatR`/`-seatL`).
+  - **7 distinct cars** drop unreferenced duplicate/junk sections (`steering_wheel001` x5, including `FIA_ShowCase500AbarthSS_10`; 0-tri `driver` x1; duplicate `damageglassLTL` x1).
+  - **11 distinct FH1 cars** drop Turn 10 eight-triangle placeholder `exhaustLa`/`exhaustRa` meshes (`BUS_TOUR_12`, `CHE_Express2500Cargo_05`, `DOD_Durango_99`, `GMC_YukonXL_01`, `KEN_T440_12`, `LAM_ReventonRoadster_09`, `NIS_Leaf_11`, `TOY_Camry_07`, `TOY_CorollaDX_95`, `TOY_RAV4Sport_04`, `VOL_XC70_12`), preserving real exhausts where present (`BUS_TOUR_12` and `NIS_Leaf_11` have no real exhaust section).
+- **7 non-stub cockpit carbins change** (`696` unchanged): 4 FM4 roadsters (`BMW_507_59`, `JAG_XK120_54`, `MG_MGA_58`, `TRI_TR3_62`) drop leaked `cageRace`; 3 FH1 ShowCase cars apply stock `cagerace` / `-seatL` / `-seatR`. Downstream cockpit filters (`cockpit.geometry.SKIP_SECTIONS`/`SHELL_SKIP`, `cockpit.chase.LOD1_CABIN`) now preserve stock `cagerace` (`1,084` and `932` LOD 0 tris on the two ShowCase rally cars) while upgrade cages are dropped upstream by `vanilla_sections`.
+
 ## Open
 
 1. **Real alpha-test material:** Exterior badges are currently cut as geometry (`cutout.py`, median

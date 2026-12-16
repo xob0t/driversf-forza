@@ -1169,12 +1169,17 @@ def test_chase_cabin_is_the_cockpit_cabin_without_outside_parts_or_glass():
         "hooda": section("hooda", "body"),
         "mirrorL": section("mirrorL", "chrome"),
         "headlightL": section("headlightL", "head_light"),
-        "cagerace": section("cagerace", "metal"),
+        "cagerace": section("cagerace", "metal"),  # stock ShowCase cage (upgrade cages drop in vanilla_sections)
         "lexanF": section("lexanF", "window", "black"),  # FM4's windscreen with its frit (#441: lexan is glass)
         "dsf_dash_panel": section("dsf_dash_panel", "dsf_dial_display"),  # the converter's virtual display
     }
     cabin = {s.name: [u.material for u in s.subsections] for s in chase.cabin_sections(static)}
-    assert cabin == {"interior": ["plastic"], "steering_wheel": ["leather"], "seatL": ["leather"]}
+    assert cabin == {
+        "interior": ["plastic"],
+        "steering_wheel": ["leather"],
+        "seatL": ["leather"],
+        "cagerace": ["metal"],
+    }
 
 
 def test_chase_eyes_ring_the_car_at_the_chase_camera():
