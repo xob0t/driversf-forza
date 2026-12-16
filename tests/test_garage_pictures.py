@@ -247,6 +247,53 @@ def test_shadow_control_ignores_the_entire_test_fold():
     np.testing.assert_allclose(predicted[:, :, 0], [[0.2, 0], [0.2, 0], [0.9, 1]])
 
 
+def test_studio_sensitivity_excludes_tuning_and_paint_families_on_both_sides():
+    from tools.re import garage_tone_heldout as survey
+
+    names = ["audi_q7", "audi_s5", "shelby_cobra_427", "nissan_gt_r", "ford_gt", "ford_rs200", "fiat_500"]
+    seen = []
+    for (group, _), train, test in survey.study_splits(names):
+        if group == "strict":
+            assert set(train) | set(test) == {4, 5, 6}
+            seen.extend(test)
+        assert (4 in train) == (5 in train)
+        assert set(train).isdisjoint(test)
+    assert sorted(seen) == [4, 5, 6]
+
+
+def test_grid_objective_matches_rgb_and_picture_tone():
+    from tools.re import garage_tone_heldout as survey
+
+    rgb = np.array([[0, 0, 0], [255, 255, 255], [80, 33, 10], [205, 200, 210]], np.uint8)
+    target = 255 - rgb
+    loss = survey.grid_loss(cr._srgb_to_linear(np.stack([target, rgb]) / 255) / cr.EXPOSURE, target)
+    expected = np.abs(survey.tone(rgb) - survey.tone(target)).mean() + np.abs(rgb.astype(float) - target).mean() / 255
+    np.testing.assert_allclose(loss, [0, expected], atol=1e-12)
+
+
+def test_garage_shadow_composites_under_glass_without_moving_solids():
+    rgba = np.zeros((40, 50, 4), np.uint8)
+    rgba[5:25, 12:36] = [60, 120, 180, 255]
+    rgba[25, 20] = [100, 140, 200, 128]
+    original = rgba.copy()
+    cr._garage_shadow(rgba, (-2, 6, 1, 94, 20))
+    assert np.array_equal(original[5:25, 12:36], rgba[5:25, 12:36])
+    assert rgba[27, 20].tolist() == [0, 0, 0, 94]
+    alpha = 128 + 127 * 94 / 255
+    assert rgba[25, 20, 3] == round(alpha)
+    assert rgba[25, 20, :3].tolist() == [round(c * 128 / alpha) for c in (100, 140, 200)]
+    assert not rgba[:5].any() and not rgba[:, -1].any()
+
+
+def test_floor_grid_losses_match_direct_alpha_errors():
+    from tools.re import garage_tone_heldout as survey
+
+    coverage = np.array([0, 0, 1, 0.5, 0.75, 1, 1])
+    target = np.array([0, 90, 255, 47, 45, 120, 85], float)
+    expected = np.abs(coverage[:, None] * survey.PEAKS - target[:, None]).mean(axis=0)
+    np.testing.assert_allclose(survey.peak_losses(coverage, target), expected)
+
+
 def test_albedo_control_has_unit_exposure_and_no_lighting():
     from tools.re import garage_tone_heldout as survey
 

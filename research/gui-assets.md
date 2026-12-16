@@ -106,9 +106,9 @@ percentiles and white share fell from 1.37 to 0.27 on those same cars.
 #### Tone validation (#550)
 
 After `game_data prepare`, run `uv run python -m tools.re.garage_tone_heldout`.
-The survey writes one set of three projected images per picture, `errors.csv`
-and `shadow.csv` under `out/tone`. It uses the original archives and
-the renderer after #694. It does no tone search.
+The survey writes the projections per picture, `errors.csv` and `shadow.csv`
+under `out/tone`. The frozen comparisons below use the original archives
+and the renderer after #694. The refits below keep these controls.
 
 Use the same lowest spool IDs, five prefix folds and training-only DXT5
 anchors as "Framing". Refit the three framing lines in each training set.
@@ -189,12 +189,128 @@ Compare at the same x and offset from each image's own edge wherever
 both are observed. Average absolute errors per picture, then across
 pictures. A control takes the median vanilla alpha at each offset across
 all columns of the other four folds (zero without samples). Across 142
-pictures, MAE is .35018 for the current floor, .13523 for zero alpha
+pictures, MAE is .35018 for the old floor, .13523 for zero alpha
 and .03813 for the training median. On the 132 outside tuning the errors
 are .34831, .13468 and .03825. The studio loses to both controls on every
 picture. This tests the visible profile only. A screen-space curve lacks
 the shadow beside the car and under columns without a visible lower edge.
-Leave the floor model marked for #550.
+This motivated fitting a drop shadow to the silhouette.
+
+#### Garage drop shadow (#550)
+
+The vanilla shadow follows the tyre, sill and bumper contours. The old
+floor projects a rectangle from the bounding box, leaving a dark wedge
+in front of the car and filling the space under high bumpers.
+
+Fit a translated Gaussian blur on each training set. For each training
+picture take the solid mask below the panel, extending the first visible
+row upwards. Compare the translated blur to the measured alpha at every
+observable offset from 2 onwards. Exclude only the first, mixed edge
+sample from fitting. Search integer radii 1..5 px, horizontal offsets
+−12..4 px, vertical offsets 3..11 px and even peak bytes 70..120.
+Average absolute errors within each picture, then over training pictures.
+The per-picture loss tables contain no other pictures' data. The search
+and median reference height (DXT5 training anchors as in "Framing") use
+only the other four folds.
+
+All five folds chose 6 px left, 9 px down, radius 2 and peak 92/255.
+Reference heights were 233, 232, 232, 228 and 232 px. Refitting on all
+142 gives the same shadow at 232 px. At render time scale the distances
+by projected solid height divided by reference height. Blur the car
+alpha, translate and composite black behind the straight-alpha render,
+then run the usual crop, glyph clearance, area filter and overflow fit.
+No reference contour is used for prediction. This includes side falloff
+and columns without a visible edge. The metric only tests the strip below
+the panel. Comparison views retain their world-space floor.
+
+The different shadow changes the tight crop and hence resampling. First
+reproduce the original .35018 / .13523 / .03813 controls. Then require
+an observed offset in all three images (vanilla, old and new). Use this
+same set for each column below, including the first pixel.
+
+| Test fold | Cards | Old | Zero | Training median | Rendered drop shadow |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 35 | .36538 | .13184 | .03512 | .03940 |
+| 1 | 33 | .33921 | .13812 | .03754 | .03901 |
+| 2 | 11 | .38003 | .12725 | .03338 | .03809 |
+| 3 | 43 | .34026 | .13802 | .04153 | .05098 |
+| 4 | 20 | .35444 | .13741 | .03978 | .04826 |
+| All | 142 | .35129 | .13560 | .03815 | .04396 |
+
+Mean alpha at 8 px falls from .633 to .219 (vanilla .202). The fit
+beats the old floor on 142 cards, zero on 139 and the one-dimensional
+median on 49. Zero wins on `unlicensed_buggy_boxy` (.265 fitted MAE),
+`unlicensed_stake_truck` (.082) and `volkswagen_baja_beach_buggy` (.224).
+The raised bodies leave a second visible contour above the wheels.
+No car-specific corrections. The median remains a useful lower-error
+control but only describes columns beneath an observed solid edge.
+
+#### Studio search (#550)
+
+Within each training fold use only that fold's training DXT5 anchors for
+framing and foreground masks. Search multipliers of the frozen environment
+(.5, 1, 2, 4), ambient, key and exposure (.5, 1, 2 each) and mix the
+occlusion estimate toward fully lit by 0, .5 or 1. Hold material responses,
+light directions and the paint overrides fixed. For each occlusion level,
+shade three linear basis images with one light at a time. Studio glass
+transmission is independent of these scales. The key includes highlights
+and the ambient includes haze. Exposure multiplies all three, so some
+grid points are equivalent.
+
+Minimize the mean of per-picture RGB MAE plus tone MAE. For speed, use
+256 square projections and 512 evenly spaced row-major samples on the
+training overlap with opaque geometry. Evaluate the selected settings
+at 1000 square, with glass, on the full common overlap as above. Repeat
+from the anchors onwards after excluding the four historical tuning
+prefixes and both paint examples' prefixes (`nissan`, `shelby`) from
+training and scoring. Keep the original fold numbers. This stricter
+split leaves 103 cards and avoids the historical exposure to these
+families in the frozen renderer.
+
+| Test fold | Cards | Studio RGB / tone | DAY_LIT | Refit |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 35 | .22592 / .25100 | .24249 / .21865 | .20438 / .26657 |
+| 1 | 33 | .21729 / .23632 | .24418 / .21028 | .18924 / .24089 |
+| 2 | 11 | .19220 / .17711 | .22662 / .17520 | .17523 / .19991 |
+| 3 | 43 | .18263 / .18744 | .21047 / .16667 | .17100 / .21124 |
+| 4 | 20 | .20744 / .23459 | .24135 / .21233 | .19795 / .26685 |
+| All | 142 | .20559 / .22031 | .23179 / .19671 | .18759 / .23872 |
+| Strict 0 | 23 | .21785 / .25468 | .23545 / .21556 | .20741 / .26800 |
+| Strict 1 | 14 | .19506 / .22510 | .20840 / .15728 | .19462 / .25074 |
+| Strict 2 | 10 | .19825 / .18418 | .23086 / .16706 | .18382 / .19408 |
+| Strict 3 | 36 | .18525 / .18702 | .21101 / .16619 | .17554 / .19275 |
+| Strict 4 | 20 | .20777 / .23416 | .24180 / .21185 | .19802 / .25642 |
+| Strict all | 103 | .19950 / .21618 | .22402 / .18495 | .19042 / .22993 |
+
+On the full set every training split chose environment ×4, exposure ×.5
+and no occlusion lift. Ambient and key scales are 1 and .5, reversed in
+fold 1. The strict fits vary, including full lift in fold 4. In both
+experiments the refit wins RGB and loses tone against both controls in
+every fold. Keep the existing light and its markers. A training objective
+on area-filtered colours would test whether the coarse samples miss the
+effect of averaging highlights and dark texels on saturation.
+
+#### Paint override experiment (#550)
+
+Keep entry zero, the frozen studio, each fold's placement and the same
+rasterized frame. Substitute `Paint` for `picture_paint` to pass through
+power and bias. On the 46 affected cards, mean RGB / tone errors change
+from .23651 / .22951 to .20229 / .22014. RGB improves on 28, tone on
+22 with one tie. RGB improves in every fold on average. Tone regresses
+in fold 2 (.16179 to .17118 on eight cards) and fold 4 (.20219 to .20251
+on nine). Restricting the comparison to the 34 affected cards outside
+all six prefixes gives .21547 / .20647 to .19469 / .20218. Only 12 of
+the 34 improve on tone. Keep the override marked pending a studio model
+that passes both comparisons.
+
+For the November 19 build, compare `paint_colour(stream, full, 0)` and
+the garage default on entry zero of each of 721 work chunks. 719 have
+identical tints and unchanged powers and biases. Only TVR_Sagaris_05
+and TVR_TuscanS_01 change (power 2 to .098, bias 0). On opaque pixels
+of their 1000 square renders, 114,994/166,467 and 111,103/156,226 RGB
+triplets change respectively. Mean absolute channel changes are 10.52
+and 3.31 bytes. Median saturation rises from .241 to .623 and .561
+to .620. These ports have no matching vanilla target.
 
 #### Material and depth checks (#550)
 
@@ -212,6 +328,15 @@ corresponding pixel programs with `tools/re/gpch.py dis <index>`.
   non-paint, non-glass class lacks a texture in these scenes. The paint
   MACOs (14/26) have default linear Tint2 (0.8, 0, 0) and Tint3 (0, 0, 0).
   This pair doesn't establish a flat sRGB (150, 20, 20) for an absent palette.
+- Decode the SSIC TEXC level zero with `car_render._decode_texture`. Both
+  trim and chrome UIDs point at the same 1024 x 512 atlas. Its red bytes
+  at min, p10, median, p90 and max are 0, 8, 54, 222 and 255. Both tyres
+  use the 512 x 512 map with 0, 21, 41, 95 and 222. Mean linear red after
+  the renderer's sRGB decode is .17190 and .04529 respectively. These
+  are atlas-wide statistics, independent of which texels a mesh uses.
+  They supply no class-wide .02, .018 or .85, nor a .3 for local RGB
+  materials. Sampling the chrome atlas also needs a check of the studio's
+  base-colour multiplication on the reflection. No new swatches.
 - GPCH 26, `PixelShader.hlsl` lines 337 and 340, takes the power directly
   from c44 (`pow_pp`), multiplies by c43 and adds c42 (`mad_pp`), then mixes
   c16 and c17. The maximum with `c48.y = 0.0001` protects the base of the
@@ -231,6 +356,21 @@ corresponding pixel programs with `tools/re/gpch.py dis <index>`.
   which entries DSF submits in an exterior view and their depth and cull
   states before changing any bias. The lamp lens case belongs to the Forza
   comparison scene.
+- **Confirmed-static, scope of the sort.** In the November 19 port of
+  LOT_Carlton_89 (495), first MARC passes for Ford_Taurus_SHO_2010_Interior
+  (`701214bc5ffa352d`), Chassis_LOD1 (`801214bc5ffa352d`) and shared
+  GLOBAL_Chassis_LOD1 (`10122b9653b14e2a`) have SortMode 0 and no explicit
+  type-11 Z override. In `Driver.exe`, `uv run dsff xref dis 0x6a58f0 100`
+  shows the bit test at 0x6A590F, property query at 0x6A59DD and swap at
+  0x6A59ED..0x6A5A08 within **one** LOD's UID array. The generic enqueue
+  at 0x6BA880 resolves a submodel (`_SML`, 0x6BA8A6..0x6BA8C7). Neither
+  establishes the caller's active mask or a depth bias. The exterior
+  uses mask 2 and the cockpit uses 64 (`vehicle-model.md`). Both can be
+  resident, and the exterior itself uses the interior material for its
+  cabin (`cockpit.md`, "Chase cabin"). A material name alone cannot tell
+  whether mask 64 was drawn. The next runtime check needs part UIDs by
+  mask and the actual depth and cull states on the chase draws. Keep
+  all three biases marked.
 
 ### Paint colour
 
@@ -652,13 +792,13 @@ and mesh mismatches. No per-model correction is applied.
 | camera yaw 36.5, pitch 13, distance 1.3 car lengths | `VANILLA_CAMERA` | derived | fitted to 24 vanilla pictures (IoU 0.75..0.94) |
 | field of view (bounding sphere fills width) | `_View` | tooling | scaled by `_picture_fit`; distance sets perspective |
 | camera fit: grid, steps, masks (`FIT_LEFT` 135, alpha 200, diff 40) | `fit_camera`, `vanilla_car_mask`, `_vanilla_score` | tooling | measurement |
-| render 1000x1000; car box at alpha 250 (shadow peaks `0.75*255`) | `RENDER_SIZE`, `render_car` | tooling | |
+| render 1000x1000; car box at alpha 250 (shadow alone peaks at 92) | `RENDER_SIZE`, `render_car` | tooling | |
 | geometry: clean exterior, rest-hub wheels, interior, no blur discs | `load_scene` | derived | `vehicle-model.md`, `wheel_clearance`, `#221` |
 | AO: converter sky term undone | `_shade` | derived | `vehicle-model.md` |
 | studio light, environment, exposure | `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE` | authored, fails tone comparison | "Tone validation" (`#550`) |
 | material responses, glass | `SHADING`, `GLASS_*` | fitted | `#550` |
 | occlusion floor 0.15 and gain 1.6 | `_sky_occlusion`, `_shade` | fitted | `#550` |
-| floor shadow: alpha 0.75, footprint 0.92 / 0.95, 0.28 m | `SHADOW_ALPHA`, `_shadow` | fitted, fails alpha comparison | "Tone validation" (`#550`) |
+| silhouette drop shadow | `GARAGE_SHADOW`, `_garage_shadow` | authored, validated | "Garage drop shadow" (#550), five grouped folds |
 | untextured colours (trim, tyre, chrome, others), default red | `_build_scene`, `DEFAULT_PAINT_SRGB` | fitted | `#550` |
 | low Fresnel powers raised to 2, bias lowered to 0.05 | `picture_paint` | fitted | `#550` |
 | depth biases: back faces, cockpit shell, behind lenses | `BACK_FACE_BIAS`, `INTERIOR_BIAS`, `INTERIOR_LENS_BIAS` | fitted | `#550` |

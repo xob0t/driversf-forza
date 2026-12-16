@@ -2,7 +2,8 @@
 
 The garage picture of a car without an FH1 thumbnail is drawn from the ported
 archive: the clean exterior entry (kind 2), the wheel part once per UPVH hub,
-and the interior entry (kind 1), which shows through the glass. numpy only:
+and the interior entry (kind 1), which shows through the glass. NumPy raster
+and shading, Pillow for the garage blur.
 
 - every triangle is cut into pixel tiles and tested against the pixel centres
   (`_fragments`); per pixel the nearest fragment wins (z-buffer, 1 / z);
@@ -15,7 +16,7 @@ and the interior entry (kind 1), which shows through the glass. numpy only:
 - light: a soft studio environment (bright sky, dark floor) seen in
   reflections with Schlick's Fresnel term, a key light from the camera's
   upper left, the vertex sky / AO term (vehicle-model.md) as ambient
-  occlusion, and a soft contact shadow on the floor.
+  occlusion, and the garage cards' soft silhouette shadow.
 
 The camera matches the vanilla garage pictures (`VANILLA_CAMERA`; measured with
 `dsff gui_assets camera`, research/gui-assets.md "Camera").
@@ -128,9 +129,14 @@ KEY_LIGHT = (-0.5, 0.55, 0.55)  # towards the light, car frame before the camera
 KEY_POWER = 0.96
 SKY_AMBIENT, GROUND_AMBIENT = 0.62, 0.007
 EXPOSURE = 0.85
-# TODO(fit, #550): below the car, alpha MAE .35018 vs .03813 for a held-out median
-# profile on 142 cards (research/gui-assets.md, "Tone validation").
-SHADOW_ALPHA = 0.75
+# TODO(fit, #550): the old world-space floor remains in comparison views and
+# the frozen survey control. It lost to the held-out profile (.35018 vs .03813).
+COMPARE_SHADOW_ALPHA = 0.75
+
+# Garage only. Horizontal and vertical offsets, Gaussian radius, peak alpha
+# byte and reference height in card pixels. Five grouped folds, 142 cards,
+# alpha MAE .04396 vs .35129 before (research/gui-assets.md, "Garage drop shadow").
+GARAGE_SHADOW = (-6, 9, 2, 92, 232)
 
 
 # --- the scene -----------------------------------------------------------------------
@@ -478,7 +484,8 @@ def picture_paint(c2, c3, power: float, bias: float, metallic: bool) -> Paint:
 
 
 # TODO(fit, #550): GPCH 26 uses c44 and c42 unchanged (PixelShader.hlsl:337).
-# These picture overrides have no counterpart in the in-game paint shader.
+# Dropping both helps mean RGB but loses tone in two folds on the 46 affected
+# cards (research/gui-assets.md, "Paint override experiment").
 LOW_POWER_FLOOR, LOW_POWER_BIAS = 2.0, 0.05
 
 
@@ -1855,7 +1862,7 @@ def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
         float(half[0] * 0.92),
         float(half[2] * 0.95),
         soft,
-        SHADOW_ALPHA,
+        COMPARE_SHADOW_ALPHA,
     )
     if fast is not None:
         return fast
@@ -1867,7 +1874,7 @@ def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
     outside = np.hypot(np.clip(dx, 0, None), np.clip(dz, 0, None)) + np.minimum(np.maximum(dx, dz), 0)
     a = np.clip(0.5 - outside / soft, 0, 1)
     a = a * a * (3 - 2 * a)
-    return np.where(t > 0, a * SHADOW_ALPHA, 0.0)
+    return np.where(t > 0, a * COMPARE_SHADOW_ALPHA, 0.0)
 
 
 def coverage(scene: Scene, camera: Camera, width: int, height: int) -> np.ndarray:
@@ -1967,9 +1974,35 @@ def to_rgba(colour: np.ndarray, alpha: np.ndarray, width: int, height: int, ligh
     return out.reshape(height, width, 4)
 
 
+def _garage_shadow(rgba: np.ndarray, params: tuple[float, float, float, float, float]) -> None:
+    """Place the studio drop shadow behind the straight-alpha car in place."""
+    from PIL import Image, ImageFilter
+
+    dx, dy, sigma, peak, height = map(float, params)
+    alpha = rgba[..., 3]
+    rows = np.flatnonzero((alpha > 250).any(axis=1))
+    if not len(rows):
+        return
+    # The card compositor scales the solid box (alpha > 250), excluding the
+    # shadow. Work in those same units before the crop and area filter.
+    scale = int(rows[-1] + 1 - rows[0]) / height
+    mask = Image.fromarray(alpha)
+    shadow = Image.new("L", mask.size)
+    shadow.paste(mask.filter(ImageFilter.GaussianBlur(sigma * scale)), (round(dx * scale), round(dy * scale)))
+    coverage = np.asarray(shadow)
+    y, x = np.nonzero((coverage > 0) & (alpha < 255))
+    a = alpha[y, x].astype(float)
+    # Black behind the car changes alpha but preserves premultiplied RGB.
+    combined = a + (1 - a / 255) * coverage[y, x] * (peak / 255)
+    rgba[y, x, :3] = np.rint(rgba[y, x, :3] * (a / combined)[:, None])
+    alpha[y, x] = np.rint(combined)
+
+
 def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, height: int = 480) -> np.ndarray:
     """(height, width, 4) uint8 straight-alpha RGBA: the car, its glass and its
     floor shadow on a transparent background."""
     frame = rasterize(scene, _View(scene, camera, width, height))
-    colour, alpha = shade(scene, frame)
-    return to_rgba(colour, alpha, width, height)
+    colour, alpha = shade(scene, frame, shadow=False)
+    rgba = to_rgba(colour, alpha, width, height)
+    _garage_shadow(rgba, GARAGE_SHADOW)
+    return rgba
