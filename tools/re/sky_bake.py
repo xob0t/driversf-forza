@@ -5,7 +5,9 @@ Reads the clean exterior entry (kind 2) of every four-wheeled vanilla vehicle an
 
 - `body`: per bin of the normal's up component, the median over the vehicles of each
   vehicle's 90th, 97th and 99th percentile of s0.w on the body (the envelope: the bake's
-  value for an unoccluded vertex facing that way), next to (1 + n_y) / 2;
+  value for an unoccluded vertex facing that way), next to (1 + n_y) / 2. `--fixed-only`
+  excludes detachable hinged panels (`bonnet` role 4, `boot` role 5, `doors` 31/32/54/55,
+  `hatch/spoiler` 124) whose undersides carry artist constants (`0.10..0.25`, issue #597);
 - `wheel`: per vehicle, s0.w of the wheel parts against `forza2dsf.wheel_sky`'s visibility
   (each wheel model's own triangles as occluders, the inboard half-space closed) at an open
   level of 1: the least-squares scale k (the vehicle's open level) and the correlation r over
@@ -41,14 +43,17 @@ def _unit(n):
     return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
 
 
+HINGED_PANEL_ROLES = frozenset({4, 5, 31, 32, 54, 55, 124})
+
+
 def _join(recs):
-    return tuple(np.concatenate([r[k] for r in recs]) for k in range(3)) if recs else None
+    return tuple(np.concatenate([r[k] for r in recs]) for k in range(len(recs[0]))) if recs else None
 
 
 def load(archive: Path, sid: int, stream, entries):
-    """Corners of the clean exterior entry: the body as (pos, nrm, s0.w) or None, and the
-    wheels as one such tuple per MODL part (one wheel model each, rim and tyre together).
-    The blur disc (s9 byte 3 = 2, drawn only at speed) is left out."""
+    """Corners of the clean exterior entry: the body as (pos, nrm, s0.w, role) or None, and the
+    wheels as one (pos, nrm, s0.w) tuple per MODL part (one wheel model each, rim and tyre
+    together). The blur disc (s9 byte 3 = 2, drawn only at speed) is left out."""
     from dsfforza.convert import forza2dsf
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
@@ -57,8 +62,14 @@ def load(archive: Path, sid: int, stream, entries):
 
     kinds = uv.entries_for(stream, entries, sid, None)
     full, ext = kinds[0], kinds[2]
+    upvh_bytes = payload(stream, child(child(full, "NONR"), "UPVH"))
+    h_upvh = uv.parse(upvh_bytes)
+    panel_role = {0: 38}
+    for r in h_upvh.records:
+        if r.model not in panel_role:
+            panel_role[r.model] = r.role
     hw = forza2dsf.host_wheels(
-        payload(stream, child(child(full, "NONR"), "UPVH")),
+        upvh_bytes,
         payload(stream, child(child(full, "NONR"), "MODL")),
         payload(stream, child(child(ext, "NONR"), "MODL")),
     )
@@ -75,14 +86,17 @@ def load(archive: Path, sid: int, stream, entries):
             pos, nrm, _, ao = car_render._submodel_triangles(mesh, sub, cache)
             if nrm is None or not len(pos) or car_render._fades_in(mesh, sub, cache):
                 continue
-            rec = (pos.reshape(-1, 3), _unit(nrm.reshape(-1, 3)), ao.reshape(-1))
+            ao_flat = ao.reshape(-1)
             # A wheel model is an exterior part the wheel records link to. Tyre-material
             # submodels elsewhere (8 parts on 119, 208, 215, 217) sit in body parts, in the
             # car's frame: a spare wheel on 208's tailgate, rubber trim. They are body.
             if n in hw.exterior_parts:
-                wheel.setdefault(n, []).append(rec)
+                wheel.setdefault(n, []).append((pos.reshape(-1, 3), _unit(nrm.reshape(-1, 3)), ao_flat))
             else:
-                body.append(rec)
+                s9 = car_render._submodel_s9(mesh, sub, cache)
+                panels = s9.reshape(-1, 4)[:, 1] if s9 is not None else np.zeros(len(ao_flat), dtype=np.uint8)
+                roles = np.fromiter((panel_role.get(int(p), 0) for p in panels), dtype=np.int32, count=len(panels))
+                body.append((pos.reshape(-1, 3), _unit(nrm.reshape(-1, 3)), ao_flat, roles))
     return _join(body), [_join(recs) for recs in wheel.values()]
 
 
@@ -106,14 +120,18 @@ def cmd_body(args) -> None:
     for _, body, _ in vehicles(args.archive, args.ids):
         if body is None:
             continue
-        _, nrm, ao = body
+        _, nrm, ao, roles = body
+        if args.fixed_only:
+            keep = ~np.isin(roles, tuple(HINGED_PANEL_ROLES))
+            nrm, ao = nrm[keep], ao[keep]
         row = []
         for lo, hi in itertools.pairwise(EDGES):
             sel = (nrm[:, 1] >= lo) & ((nrm[:, 1] < hi) | (hi == EDGES[-1]))  # the last bin holds n_y = 1
             row.append(np.percentile(ao[sel], [90, 97, 99]) if sel.sum() >= MIN_BIN else [np.nan] * 3)
         per.append(row)
     p = np.array(per)
-    print(f"{len(per)} vehicles; s0.w envelope of the body by n_y (median over vehicles)")
+    scope = "fixed body (excl. hinged panels)" if args.fixed_only else "body"
+    print(f"{len(per)} vehicles; s0.w envelope of the {scope} by n_y (median over vehicles)")
     print("n_y    (1+n_y)/2   p90    p97    p99")
     for i, (lo, hi) in enumerate(itertools.pairwise(EDGES)):
         m = (lo + hi) / 2
@@ -178,6 +196,7 @@ def main(argv=None) -> None:
     ap.add_argument("--archive", type=Path, default=ARCHIVE)
     ap.add_argument("--ids", type=int, nargs="*")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--fixed-only", action="store_true", help="exclude hinged panels (bonnet, boot, doors, hatch)")
     a = ap.parse_args(argv)
     (cmd_body if a.what == "body" else cmd_wheel)(a)
 

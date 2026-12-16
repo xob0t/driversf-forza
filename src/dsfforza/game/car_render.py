@@ -1613,6 +1613,16 @@ def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np
     return np.broadcast_to(mat.colour, (n, 3))
 
 
+def _sky_occlusion(ao: np.ndarray, ny: np.ndarray) -> np.ndarray:
+    """Undo the open-hemisphere sky factor (1 + n_y) / 2 from baked s0.w (#597)."""
+    # TODO(fit, #550): the 0.15 floor here and the x 1.6 occlusion gain below are chosen.
+    hem = (1.0 + np.asarray(ny, dtype=np.float64)) * 0.5
+    ao64 = np.asarray(ao, dtype=np.float64)
+    occ = np.full(np.broadcast(ao64, hem).shape, 0.15, dtype=np.float64)
+    np.divide(ao64, hem, out=occ, where=hem > 0.0)
+    return np.clip(occ, 0.15, 1.0).astype(np.float32, copy=False)
+
+
 def _shade(
     scene: Scene, view: _View, light, n, uv, ao, ray, mats, lighting: Lighting = DAY, lamp=None, lamp_rgb=None
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1620,9 +1630,7 @@ def _shade(
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
     out = np.zeros((len(n), 3), np.float32)
     fres = np.zeros(len(n), np.float32)
-    # The baked term is Forza's AO times 0.25 + 0.55 (1 + n_y) / 2 (vehicle-model.md): undo the second factor.
-    # TODO(fit, #550): the 0.15 floor here and the x 1.6 occlusion gain below are chosen.
-    occlusion = np.clip(ao / (0.25 + 0.55 * (1 + n[:, 1]) / 2), 0.15, 1.0)
+    occlusion = _sky_occlusion(ao, n[:, 1])
     for m in np.unique(mats):
         sel = np.flatnonzero(mats == m)
         mat = scene.materials[m]
@@ -1920,7 +1928,7 @@ def shade(
             sel = np.flatnonzero(mats == m)
             mat = scene.materials[m]
             if mat.kind == "lens":
-                occ = np.clip(ao[sel] / (0.25 + 0.55 * (1 + n[sel, 1]) / 2), 0.15, 1.0)
+                occ = _sky_occlusion(ao[sel], n[sel, 1])
                 lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
                 add[sel], through[sel] = _shade_lens(
                     mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb

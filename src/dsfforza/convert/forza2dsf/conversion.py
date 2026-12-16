@@ -34,7 +34,7 @@ from dsfforza.convert.forza2dsf.materials import (
     PAINT_UV,
     SHADOW_MASK,
 )
-from dsfforza.convert.forza2dsf.vertices import Placement, host_glass_links, interior_glass_skin
+from dsfforza.convert.forza2dsf.vertices import Placement, body_skies, host_glass_links, interior_glass_skin
 from dsfforza.convert.forza2dsf.wheels import (
     axle_fits,
     axle_tyres,
@@ -607,6 +607,7 @@ def convert(
         )
         report["damage"] = dmg.report
 
+    sky_body = body_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
@@ -614,7 +615,15 @@ def convert(
         for mask, lod in opts.lods.items():
             if dmg is not None:  # per-panel parts plus the merged part 0
                 dmg.full_lod(
-                    builder, part_lods, mask, lod, textures=tex_full, merge=opts.merge_submodels, skin=skin, lamps=lamps
+                    builder,
+                    part_lods,
+                    mask,
+                    lod,
+                    textures=tex_full,
+                    merge=opts.merge_submodels,
+                    skin=skin,
+                    lamps=lamps,
+                    sky_map=sky_body,
                 )
             else:
                 part_lods[0][mask] = add_geometry(
@@ -628,6 +637,7 @@ def convert(
                     skin=skin,
                     glass_links=links,
                     lamps=lamps,
+                    sky_map=sky_body,
                 )
             for wheel_part in hw.full_parts:  # Desanne: part 31; 33 hosts split front/rear
                 part_lods.setdefault(wheel_part, {})[mask] = add_geometry(
@@ -651,6 +661,7 @@ def convert(
             skin=skin,
             glass_links=links,
             lamps=lamps,
+            sky_map=sky_body,
         )
         nonr = child(full, "NONR")
         modl = child(nonr, "MODL")
@@ -746,6 +757,7 @@ def convert(
                     skin=skin,
                     lamps=lamps,
                     shared=SHARED_EXTERIOR,
+                    sky_map=sky_body,
                 )
             else:
                 ext_body = add_geometry(
@@ -760,6 +772,7 @@ def convert(
                     glass_links=links,
                     lamps=lamps,
                     shared=SHARED_EXTERIOR,
+                    sky_map=sky_body,
                 )
             if cabin_sections and body_cache is not None:
                 body_cache["snap"] = (
@@ -771,6 +784,8 @@ def convert(
                 )
         if cabin_sections:
             ext_builder.layout.update(chase.layout)
+            cabin_occ = getattr(chase, "sky_occluders", None) or (*body_sections, *cabin_sections)
+            sky_cabin = body_skies(cabin_sections, 0, occluders=cabin_occ)
             cabin = add_geometry(
                 ext_builder,
                 cabin_sections,
@@ -781,6 +796,7 @@ def convert(
                 merge=True,
                 shared=chase.shared,
                 skin={"steering_wheel": host_cp.wheel_skin},
+                sky_map=sky_cabin,
             )
             ext_body = ext_body + cabin
         ext_lods = {0: {EXTERIOR_MASK: ext_body}}
