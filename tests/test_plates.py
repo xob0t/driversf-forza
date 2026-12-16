@@ -487,3 +487,42 @@ def test_lamp_beside_measured_reach():
     # Distant unlit pockets (dx = 3.8 cm or dy = 7.5 cm) do not match.
     assert not P.lamp_beside(pocket, [(-0.32, -0.288, 0.55, 0.65)])
     assert not P.lamp_beside(pocket, [(-0.10, 0.10, 0.755, 0.77)])
+
+
+def test_off_centre_upper_pocket_rejected_for_centred_lower_pocket():
+    # A wider/taller upper pocket offset 15 cm from x = 0 must not beat a centred lower pocket.
+    upper_off = rear_quad(-0.10, 0.40, 0.72, 0.94, -1.985, name="trunk") + framed(
+        -0.10, 0.40, 0.72, 0.94, -2.0, outer=(-0.8, 0.8, 0.68, 1.05), name="trunk"
+    )
+    lower_cen = rear_quad(-0.20, 0.20, 0.36, 0.50, -1.985, name="bumperRa") + framed(
+        -0.20, 0.20, 0.36, 0.50, -2.0, outer=(-0.8, 0.8, 0.30, 0.68), name="bumperRa"
+    )
+    host = P.HostPlate("rear", (0.0, 0.55, -2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(upper_off + lower_cen, "rear", host, 0.55, 0.0, 0.9)
+    assert plate.source == "pocket" and abs(plate.centre[0]) <= P.POCKET_OFF_CENTRE, plate
+    assert abs(plate.centre[1] - 0.43) < 0.02, plate
+
+
+def test_degenerate_and_non_finite_plate_dimensions_rejected():
+    # Zero-width / non-positive / non-finite host plate sizes raise ValueError cleanly (no ZeroDivisionError).
+    for bad_size in ((0.0, 0.12), (0.26, 0.0), (-0.26, 0.12), (float("nan"), 0.12), (0.26, float("inf"))):
+        host = P.HostPlate("rear", (0.0, 0.5, -2.0), bad_size, (0, 0), 2)
+        try:
+            P.plan_end(boot_lid_pocket(), "rear", host, 0.5, 0.0, 0.9)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid host size {bad_size}")
+
+    # Degenerate (zero-width or zero-height) and non-finite Forza numberplate meshes raise ValueError cleanly.
+    ok_host = P.HostPlate("front", (0.0, 0.5, 2.0), SIZE, (0, 0), 2)
+    zero_w = [[(0.0, 0.4, 2.0), (0.0, 0.4, 2.0), (0.0, 0.6, 2.0)]]
+    zero_h = [[(-0.15, 0.5, 2.0), (0.15, 0.5, 2.0), (0.0, 0.5, 2.0)]]
+    non_fin = [[(-0.15, float("nan"), 2.0), (0.15, 0.4, 2.0), (0.15, 0.6, 2.0)]]
+    for label, mesh in (("zero_w", zero_w), ("zero_h", zero_h), ("non_fin", non_fin), ("empty", [])):
+        try:
+            P.plan_end([], "front", ok_host, 0.5, 0.0, 0.6, forza_mesh=(1, mesh, "bumperFa"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid forza_mesh {label}")
