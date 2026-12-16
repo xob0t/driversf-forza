@@ -999,54 +999,84 @@ Replaces PR #90's eye-fitted `seat_anchor` (`pr90_grips`, `grip_shift`,
 with DSF's own `seat_for_marker` relation on the steering marker (role `0x2F`,
 last record), mirroring the passenger seat (role 11).
 
-- **Measured occupant head & crown geometry (confirmed-static + confirmed-runtime):**
-  - Full-body male skeleton (`character_global.fchunk` `UPCB+0x4930`, 60 joints):
-    joint 5 `Head` bind `(-0.0001, 1.6147, +0.0090)`.
+- **Occupant rig selection & measured head/crown geometry (confirmed-static + confirmed-runtime):**
+  - **VSCT byte `+3` rig switch (`Driver.exe` `0x008DA1FD` -> `0x008DDFD9` ->
+    switch at `0x00567FB9`, jump table `0x00568164`, static anim-set globals
+    `0x01215458..0x01215464`):** `0` -> `DriverSport` (`0xE6305618`, 526 ports),
+    `1`/`2` -> `DriverSaloon` (`0x452B5315`, 174 ports), `3` -> `DriverTruck`
+    (`0xE828471E`, 1 port `BUS_TOUR_12`), `4` -> `DriverSport_t` (`0x4530568C`,
+    20 ports including `TVR_Cerbera_98`, `MCL_F1_93`, `LAM_Miura`, `LAN_Stratos_74`).
+  - Full-body male skeleton (`character_global.fchunk` `UPCB+0x4c30`, 60 joints):
+    joint 5 `Head` inverse bind `q=(-0.49992, -0.50007, -0.50000, 0.50002)`,
+    `t=(-1.61474, -0.00929, -0.00012)` -> bind position
+    `(-0.00008, 1.61474, +0.00902)` (agrees with direct `skin[5]` to `0.003 mm`).
   - John Tanner's player mesh (`Challenges.sp` entry #0 `CHAR`,
-    `john_tanner_gm.matxml`, 5,764 tris): crown vertex `(-0.0001, 1.7861, +0.0547)`
+    `john_tanner_gm.matxml`, 5,299 vertices, 1,990 rigid joint-5 vertices above
+    `bind_j5.y`): bind crown `v[1665]` at `(-0.00009, 1.78613, +0.05472)`
     (`+17.14 cm` Y, `+4.57 cm` Z above `Head` bind).
-  - Runtime seated poses (`dsfcars.asi [hands] debug=1`, run
-    `vm2-20261216-051712`):
-    - `DriverSport` (`E6305618`, n=15 across hosts 226/211/228): `Head` joint at
-      `(0.000, 0.665, -0.082)`; posed `john_tanner_gm` crown peak at
-      `(-0.004, 0.8391, -0.0407)`, top-1-cm cap spanning `x ±0.0466`,
-      `z -0.1127..+0.0146` (`OCCUPANT_CROWN_CAP`); fists relative to
-      `VANILLA_MARKER_FROM_SEAT` at `BODY_GRIPS = ((0.159, 0.100, 0.049),
-      (-0.158, 0.100, 0.049))` (`0.193 m` from `RIG_COLUMN = (0, 0.448, -0.894)`,
-      `BODY_GRIP_OUT = 0.017 m` outside a vanilla `0.176 m` rim, matching
-      `kBodyCircle`).
-    - `DriverSaloon` (`452B5315`, n=6, host 136): `Head` joint at
-      `(0.000, 0.672, -0.074)`, crown peak `0.8461 m`; fists agree within `0.7 mm`.
-    - `DriverTruck` (`E828471E`, n=16, host 246): `Head` joint at
-      `(0.000, 0.790, +0.023)`, crown peak `0.9644 m`.
-  - Vanilla fleet check (`dsff driver_survey vanilla`): all 143 closed vanilla
-    cars clear `OCCUPANT_CROWN_CAP` by at least `+4.0 cm` (car 215 Miura, median
-    `+13.6 cm`, 5th pct `+6.0 cm`; 4 open-top).
+  - Runtime seated poses (`dsfcars.asi [hands] debug=1`, runs
+    `vm2-20261216-051712` and `vm2-20261216-064437`, stored per rig in
+    `cockpit/occupant.py`):
+    - `DriverSport` (`E6305618`, n=15 across hosts 226/211/228): mean `Head`
+      `(0.0007, 0.6648, -0.0823)`; posed mesh crown peak `(-0.0043, 0.83906, -0.0407)`,
+      202-vertex 3D upper convex hull across all 15 idle poses; fists relative to
+      `VANILLA_MARKER_FROM_SEAT` at `((0.1588, 0.1000, 0.0487), (-0.1583, 0.0994, 0.0492))`
+      (`0.193 m` from `RIG_COLUMN = (0, 0.448, -0.894)`, `BODY_GRIP_OUT = 0.017 m`
+      outside a vanilla `0.176 m` rim, matching `kBodyCircle`).
+    - `DriverSaloon` (`452B5315`, n=6, host 136): mean `Head` `(-0.0004, 0.6715, -0.0742)`,
+      complete posed mesh crown peak `(-0.0021, 0.84637, -0.0258)`, 146-vertex upper
+      hull; mean fists differ from `DriverSport` by `1.07 mm` (left) and `1.09 mm` (right).
+    - `DriverTruck` (`E828471E`, n=41 across `051712`+`064437`, host 246): mean
+      `Head` `(0.0003, 0.7899, +0.0215)`, posed crown peak `(-0.0069, 0.96472, +0.0434)`,
+      228-vertex upper hull; 9-and-3 fists `((0.2033, 0.0066, 0.0427), (-0.2023, 0.0060, 0.0421))`
+      (`103.5 mm` from `DriverSport`, `0.205 m` from `RIG_COLUMN`).
+    - `DriverSport_t` (`4530568C`, n=35 steady across hosts 126/215/217/224, run
+      `vm2-20261216-064437`): static reclined pose for Reflections' lowest-roof
+      supercars, `Head` `(0.0000, 0.6177, -0.1139)` (`-4.7 cm` lower and `-3.2 cm`
+      further back than `DriverSport`), posed crown peak `(0.0000, 0.79170, -0.0792)`,
+      113-vertex upper hull; fists `((0.1341, 0.1208, 0.0553), (-0.1452, 0.1053, 0.0462))`.
+  - Vanilla fleet check (`dsff driver_survey vanilla`, per-rig upper hull): all
+    143 closed vanilla cars clear their rig's posed head hull by at least
+    `+5.5 cm` (car 205, median `+13.0 cm`, 5th pct `+7.1 cm`; 4 open-top).
 - **Physical roof bound (`roof_drop`):** Pure `seat_for_marker` without a roof
   check poked Tanner's hair through the exterior roof in game (`vm2-20261216-045218`)
-  on `BEN_7_Speed8_03` (outer roof `82.1 cm` above seat, `-1.68 cm` clearance) and
-  `LAM_DiabloSV_97` (`82.8 cm`, `-1.25 cm`), while `AUD_3_R18TDI_11` (`83.5 cm`,
-  `-0.39 cm` at lateral cap edge), `KOE_CCX_06` (`87.1 cm`), `JOS_JT1_10`
-  (`89.0 cm`) and `SUB_WRXSTi_11` (`102.3 cm`) were clean. `roof_drop` casts
-  vertical lines from the 5 `OCCUPANT_CROWN_CAP` points against Forza's outer
-  exterior body triangles (excluding `MAIN_CABIN` so interior headliners/roll
-  cages don't false-trigger) above `OCCUPANT_HEAD_ABOVE_SEAT.y` and lowers
-  `seat.y` by `max(0, -min_clear)`. Confirmed-runtime (`vm2-20261216-055055` vs
-  before `vm2-20261216-034347` and pure `vm2-20261216-045218`): `BEN_7_Speed8_03`,
-  `LAM_DiabloSV_97` and `AUD_3_R18TDI_11` have zero hair poking through the roof
-  in left/right/front views with both hands cleanly on the steering wheel rim.
-- **721-car roster survey (vs PR #90 `seat_anchor`):**
+  on `BEN_7_Speed8_03` and `LAM_DiabloSV_97`, while `AUD_3_R18TDI_11`,
+  `KOE_CCX_06`, `JOS_JT1_10` and `SUB_WRXSTi_11` were clean. `roof_drop` tests
+  every vertex of the host rig's posed head upper convex hull (`crown_hull`,
+  rotated by `seat_quat`, rejecting non-finite triangles) vertically against
+  Forza's outer exterior body (`car.body` minus `MAIN_CABIN` at `opts.exterior_lod`,
+  taking `max(ys)` above `head.y` so interior headliners/roll cages don't
+  false-trigger). If no exterior triangle lies above the crown peak (`crown_hull[0]`),
+  the car is open-top/open-cockpit (so rear roll hoops behind the head on open
+  LMPs like `POR_16_RSSpyder_08` do not trigger a drop). Otherwise `seat.y`
+  drops by `max(0, -min_clear)`, leaving `0.00 mm` penetration across all 1,990
+  rigid head vertices × all logged poses against the clean exterior (`kind 2`
+  LOD 1; the damageable full entry `kind 0` mask 4 draws coarse LOD 3, which
+  facets `0.5–6.0 mm` lower on the 4 curved LMP/supercar roofs).
+  Confirmed-runtime (`vm2-20261216-055055` vs before `vm2-20261216-034347` and
+  pure `vm2-20261216-045218`): `BEN_7_Speed8_03`, `LAM_DiabloSV_97` and
+  `AUD_3_R18TDI_11` have zero hair poking through the roof in left/right/front
+  views with both hands cleanly on the steering wheel rim.
+- **721-car roster survey (vs PR #90 `seat_anchor`, exact submitted per-rig code):**
   - 717 of 721 cars sit at exact `seat_for_marker` (`turn_off == 0.00 cm`); only
-    4 of 721 trigger `roof_drop`: `BEN_7_Speed8_03` (`-1.68 cm`), `LAM_DiabloSV_97`
-    (`-1.25 cm`), `AUD_3_R18TDI_11` (`-0.39 cm`), and `KOE_CC8_02` (`-0.06 cm`).
+    4 of 721 trigger `roof_drop` (all `DriverSport`): `BEN_7_Speed8_03`
+    (`1.834 cm`, rise `+5.86 -> +4.03 cm`, `turn_off 1.803 cm`, `asi_move 9.23 cm`),
+    `LAM_DiabloSV_97` (`1.281 cm`, `+5.37 -> +4.09 cm`, `turn_off 1.211 cm`,
+    `asi_move 5.73 cm`), `AUD_3_R18TDI_11` (`0.513 cm`, `+5.38 -> +4.87 cm`,
+    `turn_off 0.513 cm`, `asi_move 12.71 cm` from its narrow LMP1 yoke), and
+    `KOE_CC8_02` (`0.229 cm`, `+3.96 -> +3.73 cm`, `turn_off 0.220 cm`,
+    `asi_move 4.55 cm`). Lowest clear closed cars: `FER_F40Competizione_89`
+    (`+0.77 cm`), `LOT_Esprit_02` (`DriverSaloon`, `+1.57 cm`), `TVR_Cerbera_98`
+    (`DriverSport_t`, `+4.91 cm`).
   - Seat vertical delta: 544 raised (median `+1.91 cm`, max `+5.89 cm`
-    `JOS_JT1_10`), 168 lowered (median `-1.03 cm`), 9 within `0.5 mm`; overall
-    median `+1.36 cm`.
-  - Chase-view `steering_axle` across 721 cars: `turn_off` drops from median
-    `1.81 cm` (max `6.00 cm`) to `0.00 cm` on 717 cars (max `1.68 cm` on
-    `BEN_7_Speed8_03`); full-lock `asi_move` drops from median `4.25 cm` / p90
-    `9.42 cm` / 36 cars `>12 cm` to median `2.75 cm` / p90 `6.44 cm` / 6 cars
-    `>12 cm`.
+    `JOS_JT1_10`), 168 lowered (median `-1.03 cm`, min `-5.33 cm`
+    `FOR_F350SuperDuty_08`), 9 within `0.5 mm`; overall median `+1.36 cm`.
+  - Chase-view `steering_axle` across 721 cars (per-rig `BODY_GRIPS` +
+    `BODY_GRIP_OUT`): `turn_off` drops from median `1.81 cm` / p90 `4.94 cm` /
+    max `6.000 cm` (`BEN_7_Speed8_03`) to `0.00 cm` on 717 cars (max `1.803 cm`
+    on `BEN_7_Speed8_03`); full-lock `asi_move` drops from median `4.65 cm` /
+    p90 `9.90 cm` / 42 cars `>12 cm` to median `3.18 cm` / p90 `7.45 cm` / 13
+    cars `>12 cm` (max `26.80 cm` `BUS_TOUR_12`, down from `30.50 cm`).
 
 ## The steering wheel turns about its hub
 
@@ -1311,11 +1341,11 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `INTERIOR_PAINT` (`10122b9653b14e2a`; #507), glass/trim/chrome materials,
   needle strides 20/16, `DASHBOARD_INSTRUMENT` (`0x75FAD367`), Volt digital
   material (`e012cc80f0aa8829`) + stride 16, `VANILLA_MARKER_FROM_SEAT`
-  (138/147), `RIG_COLUMN`, `BODY_GRIPS`/`BODY_GRIP_OUT` (probed `vm2-20261216-051712`),
-  `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`
-  (`Challenges.sp` `john_tanner_gm` + `UPCB+0x4930` joint 5 + `vm2-20261216-051712`,
-  #509), mirrored passenger seat (133/146), hinge within 5 cm of marker
-  (max 5.4 mm).
+  (138/147), `RIG_COLUMN`, per-rig `OCCUPANT_RIGS` / `VSCT_RIG_MAP` (`0x00567FB9`
+  switch) / `BODY_GRIPS` / `BODY_GRIP_OUT` / `crown_hull` (`Challenges.sp`
+  `john_tanner_gm` + `UPCB+0x4c30` joint 5 + `vm2-20261216-051712` /
+  `vm2-20261216-064437`, #509), mirrored passenger seat (133/146), hinge within
+  5 cm of marker (max 5.4 mm).
 - **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, dash scene (`RT_W`,
   UIContract hashes, pose pivots), `speed_units` from labels, needle swatch

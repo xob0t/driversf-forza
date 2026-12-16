@@ -35,7 +35,7 @@ from pathlib import Path
 
 from dsfforza import REPO
 from dsfforza.build import fm4_dlc
-from dsfforza.convert import cockpit, forza2dsf
+from dsfforza.convert import cockpit, forza2dsf, vehicle_cameras
 
 VANILLA_ARCHIVE = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
 CACHE = REPO / "out" / "cache"
@@ -111,13 +111,12 @@ def body_triangles(car, lod: int) -> list:
     return tris
 
 
-def chase_miss(seat, quat, centre, axis, radius) -> float:
-    """Largest distance from the driver model's grips to the drawn rim."""
-    anchor = cockpit._add(seat, cockpit.quat_rotate(quat, cockpit.VANILLA_MARKER_FROM_SEAT))
-    return cockpit.hand_grip_error(anchor, centre, axis, radius)
+def chase_miss(seat, quat, centre, axis, radius, rig=None) -> float:
+    """Largest distance from the driver model's rest grips to the drawn rim (+BODY_GRIP_OUT)."""
+    return cockpit.chase_grip_error(seat, quat, centre, axis, radius, rig=rig)
 
 
-def survey_car(media: str, host: int, stream, root) -> dict:
+def survey_car(media: str, host: int, stream, root, rig: int | None = None) -> dict:
     row = {"media": media, "host": host}
     folder = next((CACHE / g / media for g in ("fh1", "fm4") if (CACHE / g / media).is_dir()), None)
     if folder is None:
@@ -146,17 +145,12 @@ def survey_car(media: str, host: int, stream, root) -> dict:
     # Old placement (cockpit.patch_seats before): under the Forza eye, host's eye-to-seat offset.
     old = cockpit._sub(eye, cockpit._sub(seat_info["eye"], seat_info["pos"]))
     old = (eye[0], old[1], old[2])
+    if rig is None:
+        rig = cockpit.vsct_rig(stream, root.entries, host)
     new = cockpit.seat_for_marker(pivot, quat)
     cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
-    ext_tris = [
-        tuple(SIDE.point(s.vertices_for(sub)[i].position) for i in t)
-        for s in car.body
-        if s.name.lower() not in cabin
-        for sub in s.subsections
-        if sub.lod == ROOF_LOD
-        for t in sub.triangles()
-    ]
-    drop, _ = cockpit.roof_drop(new, quat, ext_tris)
+    ext_tris = vehicle_cameras.section_triangles([s for s in car.body if s.name.lower() not in cabin], SIDE, ROOF_LOD)
+    drop, _ = cockpit.roof_drop(new, quat, ext_tris, rig=rig)
     if drop > 0.0:
         new = (new[0], new[1] - drop, new[2])
     inv = quat_inverse(quat)
@@ -164,8 +158,8 @@ def survey_car(media: str, host: int, stream, root) -> dict:
         off = cockpit._sub(cockpit.quat_rotate(inv, cockpit._sub(pivot, seat)), cockpit.VANILLA_MARKER_FROM_SEAT)
         row[f"off_{tag}"] = math.sqrt(cockpit._dot(off, off))
         row[f"off_{tag}_xyz"] = tuple(round(c, 4) for c in off)
-        row[f"miss_{tag}"] = chase_miss(seat, quat, centre, axis, radius)
-        _, row[f"roof_{tag}"] = cockpit.roof_drop(seat, quat, ext_tris)
+        row[f"miss_{tag}"] = chase_miss(seat, quat, centre, axis, radius, rig=rig)
+        _, row[f"roof_{tag}"] = cockpit.roof_drop(seat, quat, ext_tris, rig=rig)
     row["head_move"] = tuple(round(n - o, 4) for n, o in zip(new, old))
     return row
 
@@ -231,12 +225,13 @@ def cmd_cars(args) -> None:
     rows = []
     with args.vanilla.open("rb") as stream:
         root = read_chunk(stream)
+        rigs = cockpit.vsct_rigs(stream, root.entries)
         for n, media in enumerate(cars, 1):
             if media not in hosts:
                 rows.append({"media": media, "error": "no host in --hosts"})
                 continue
             try:
-                row = survey_car(media, hosts[media], stream, root)
+                row = survey_car(media, hosts[media], stream, root, rig=rigs.get(hosts[media], 0))
             except Exception as error:  # noqa: BLE001 - one car's failure is a row of the survey
                 row = {"media": media, "host": hosts[media], "error": f"{type(error).__name__}: {error}"}
             rows.append(row)
@@ -274,6 +269,7 @@ def cmd_vanilla(args) -> None:
     rooms, off = [], []
     with args.vanilla.open("rb") as stream:
         root = read_chunk(stream)
+        rigs = cockpit.vsct_rigs(stream, root.entries)
         index = {id(e): n for n, e in enumerate(root.entries)}
         for sid in ids:
             info = host_seat(stream, root, sid)
@@ -291,7 +287,7 @@ def cmd_vanilla(args) -> None:
                     for n in lod.submodels:
                         for vb, idx in vehicle_mesh.triangles(mesh, mesh.submodels[n]):
                             tris.append(tuple(vehicle_mesh.position(vb, i) for i in idx))
-            _, room = cockpit.roof_drop(info["pos"], info["quat"], tris)
+            _, room = cockpit.roof_drop(info["pos"], info["quat"], tris, rig=rigs.get(sid, 0))
             rooms.append((room, sid))
             frame = cockpit.quat_rotate(quat_inverse(info["quat"]), cockpit._sub(info["marker"], info["pos"]))
             off.append((math.dist(frame, cockpit.VANILLA_MARKER_FROM_SEAT), sid, frame))

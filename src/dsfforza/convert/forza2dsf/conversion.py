@@ -123,6 +123,9 @@ class ConvertOptions:
     # Optional size check of the full entry: when non-empty (and interior/exterior already
     # fit on an earlier attempt), convert() stops before rebuilding interior/exterior.
     full_check: Callable | None = None
+    # Host vehicle's VSCT byte +3 occupant rig selector (Driver.exe 0x00567FB9 switch:
+    # 0 DriverSport, 1/2 DriverSaloon, 3 DriverTruck, 4 DriverSport_t); None = DriverSport.
+    occupant_rig: int | str | None = None
 
 
 def parse_lods(text: str) -> dict[int, int]:
@@ -887,13 +890,14 @@ def convert(
         # The driver model sits on the seat marker (role 10) and its hands orbit the
         # vanilla steering-marker point in the seat's frame (VANILLA_MARKER_FROM_SEAT):
         # placing the seat from the steering marker keeps that turn centre on the wheel's
-        # column; on the few low-roof cars where Tanner's posed crown cap intersects
-        # Forza's outer roof, roof_drop lowers the seat vertically by that exact depth.
+        # column; on the few low-roof cars where Tanner's posed head upper hull for the
+        # host's VSCT byte +3 rig intersects Forza's outer roof, roof_drop lowers the
+        # seat vertically by that exact depth.
         cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
         roof_tris = vehicle_cameras.section_triangles(
             [s for s in car.body if s.name.lower() not in cabin], place, opts.exterior_lod
         )
-        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, roof_tris)
+        upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, roof_tris, rig=opts.occupant_rig)
         # FUN_0088DF80 case 0x14 places eye relative to the role-0x2F steering marker
         # (steering.pivot, which includes hand_shift along the column).
         camera = cockpit.camera_params(eye, hier["steering"]["pivot"][0])
