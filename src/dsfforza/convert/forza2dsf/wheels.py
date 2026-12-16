@@ -453,7 +453,7 @@ def face_raster(tris, centre, radii, angles: int):
     return index, weights
 
 
-def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None) -> dict:
+def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None, *, sections_at=None) -> dict:
     """{(id(pool), index): s0.w} for the blur disc's vertices at `lod` (wheel_blur_section,
     among `sections`): the baked sky of the rim the disc stands for, ring by ring
     (research/forza-lamps-blur-re.md 2.4; #407).
@@ -473,7 +473,9 @@ def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None) -> dict:
     The rim is the front-most surface along the axle (face_raster) among the subsections
     `drawn(section, sub)` accepts at that LOD, the tyre and the disc left out (the brake rotor
     counts where it is among the sections). A disc LOD without a sharp rim (`always`) stands
-    for the rim of the finest LOD that has one, as its texels do.
+    for the rim of the finest LOD that has one, as its texels do; when `sections_at(source)` is
+    given, that source LOD's sections (including its axle-specific brake rotor) supply the rim
+    geometry independently of the destination LOD's drawn sections.
 
     skies_at(lod) -> {(id(pool), index): s0.w} of that LOD's wheel vertices (wheel_skies);
     albedo(section, sub) -> colours(triangle index, barycentric weights (k, 3)) -> linear RGB
@@ -490,6 +492,7 @@ def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None) -> dict:
             if getattr(sub, "always", False):
                 rims = [d.lod for d in disc_section.subsections if is_blur_disc(d) and not getattr(d, "always", False)]
                 source = min(rims, default=lod)
+            src_sections = sections if source == lod or sections_at is None else sections_at(source)
             pool = disc_section.vertices_for(sub)
             ids = sorted({i for t in sub.triangles() for i in t})
             if not ids:
@@ -499,7 +502,9 @@ def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None) -> dict:
             radius = np.hypot(yz[:, 0] - centre[0], yz[:, 1] - centre[1])
             knots, ring_of = np.unique(np.round(radius, 9), return_inverse=True)
             rr = (np.arange(WHEEL_BLUR_RINGS) + 0.5) / WHEEL_BLUR_RINGS * knots[-1]
-            mean, lit, sky_range = _rim_rings(sections, source, skies_at, drawn, albedo, centre, rr, WHEEL_BLUR_ANGLES)
+            mean, lit, sky_range = _rim_rings(
+                src_sections, source, skies_at, drawn, albedo, centre, rr, WHEEL_BLUR_ANGLES
+            )
             values = _knot_skies(knots, rr, mean, lit, sky_range)
             for i, k in zip(ids, ring_of.reshape(-1), strict=True):
                 out[(id(pool), i)] = round(float(values[k]), 4)
@@ -556,9 +561,10 @@ def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angle
 def _knot_skies(knots, rr, mean, lit, sky_range) -> np.ndarray:
     """The disc's sky at its ring radii `knots` (wheel_blur_skies), linear between them: the least
     squares fit to the rim's weighted sky lit(r) / mean(r) on the rings `rr`, each ring weighted by
-    the light it carries (its area x mean(r)). The interpolation reproduces a constant, so the fit
-    gives the disc's sky x mean the rim's lit exactly over the whole disc (the normal equations
-    summed over the knots), and the profile as closely as the disc's rings can."""
+    the light it carries (its area x mean(r)). The interpolation reproduces a constant, so before
+    clipping to `sky_range` the normal equations summed over the knots conserve the rim's total
+    ambient light exactly over the whole disc, and match the radial profile as closely as the
+    disc's rings can."""
     if mean is None or knots[-1] <= 0:
         return np.zeros(len(knots))
     basis = np.stack([np.interp(rr, knots, np.eye(len(knots))[j]) for j in range(len(knots))], 1)

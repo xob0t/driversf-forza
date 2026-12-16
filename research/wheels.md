@@ -250,10 +250,11 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     So the spinning rim's ring shows `L(S/M) x M`, with `S(r)` the angle mean of sky x
     luminance. The disc's vertex skies are the least-squares fit of `S(r) / M(r)` on 64 rings,
     linear between the dish's rings and weighted by each ring's light (area x M). Summed over
-    the knots, the normal equations give the disc the rim's total ambient light exactly. The
-    values stay within the range of the rim's own skies. A LOD without a sharp rim takes the
-    finest rim's sky, as its texels do. Without a known albedo (a rim drawn all black), covered
-    samples weigh alike.
+    the knots, the normal equations conserve the rim's total ambient light exactly before
+    clipping to the rim's sky range (clipping can shift the ratio slightly, e.g. 1.017 in the
+    bounded test case and 21/669 roster cars outside 0.95..1.05). A LOD without a sharp rim
+    takes the finest rim's sky — including its source-LOD axle brake rotor — as its texels do.
+    Without a known albedo (a rim drawn all black), covered samples weigh alike.
   - **UV0** (#407, replaces Forza's fitted planar `blur_picture_map`): the vanilla disc map
     `u = 0.5 + dz / 2R, v = 0.5 - dy / 2R`, with R the largest edge over the disc's LODs (one
     map, since they share the slot). Under Forza's map 301 of 638 discs had vertices clamped at
@@ -264,20 +265,24 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     green carries both of the rim's terms (#700).
   - 53 roster cars without a wheel archive keep the shared `SpokeDisc` (and the host's colour)
     with the rim's sky. `--no-wheel-blur` disables the disc.
-- **Roster survey** (`tools/re/blur_sky_survey.py`, 722 cached cars, 669 with a disc on the
-  atlas; front wheel part at the exterior LOD, its arches at Forza's static pose). The ratios
-  compare the disc's ambient term with the spinning rim's, area-weighted over the rings:
+- **Isolated sky-rule roster survey** (`tools/re/blur_sky_survey.py`, 722 cached cars, 669 with a
+  disc on the atlas; front wheel part at the exterior LOD, arches at Forza's static pose,
+  split-axle approximated by unequal front/rear tyre fits rather than `split_rear_wheel`). Both
+  baselines share the new per-ring albedo ramp, so `sky 0.9` vs `this rule` isolates the sky
+  change (it does not model master's old Forza UV0 picture map or the 9 previously omitted
+  tiling-rim swatches — e.g. `POR_Cayenne_12` measures 2.94 → 1.00 in this isolated sky check
+  vs 0.76 → 1.00 in the built archives below). Area-weighted ambient ratios over the rings:
 
   | | p10 | p25 | median | p75 | p90 |
   | --- | ---: | ---: | ---: | ---: | ---: |
-  | albedo (texels / M), both | 0.999 | 0.999 | 1.000 | 1.001 | 1.001 |
-  | lit, master (sky 0.9) | 2.18 | 2.35 | 2.57 | 3.01 | 4.40 |
+  | albedo (new texels / M) | 0.999 | 0.999 | 1.000 | 1.001 | 1.001 |
+  | lit, sky 0.9 baseline (new ramp) | 2.18 | 2.35 | 2.57 | 3.01 | 4.40 |
   | lit, this rule | 0.973 | 0.988 | 0.997 | 1.000 | 1.001 |
-  | ring-by-ring error, master | 1.18 | 1.35 | 1.57 | 2.01 | 3.40 |
+  | ring-by-ring error, sky 0.9 baseline | 1.18 | 1.35 | 1.57 | 2.01 | 3.40 |
   | ring-by-ring error, this rule | 0.071 | 0.091 | 0.124 | 0.164 | 0.215 |
 
   - The darkest decile of rims (mean luminance ≤ 0.042) went from 4.8× (p90 7.9) to 0.995.
-  - Named cars, master → this rule: Focus RS500 8.53 → 1.00, 370Z 2.39 → 1.00,
+  - Named cars (isolated sky 0.9 → this rule): Focus RS500 8.53 → 1.00, 370Z 2.39 → 1.00,
     Beetle 68 3.12 → 1.00, LP700-4 10.9 → 1.00, Carlton 2.51 → 0.98, SLR 2.73 → 1.00.
   - 21 cars stay outside 0.95..1.05, where the fit hits the rim's sky range: 0.90..0.95 on 20,
     AUD_R8LMS_09 1.28.

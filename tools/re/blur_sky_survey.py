@@ -1,5 +1,5 @@
-"""Roster survey of the wheel blur disc against the spinning rim it stands for (#407;
-research/forza-lamps-blur-re.md 2.4, research/wheels.md "Speed blur").
+"""Isolated sky-rule roster survey of the wheel blur disc against the spinning rim it stands for
+(#407; research/forza-lamps-blur-re.md 2.4, research/wheels.md "Speed blur").
 
 For each cached car (out/cache/<game>/<car>), offline, as the converter draws the front wheel
 part at the exterior LOD:
@@ -7,15 +7,21 @@ part at the exterior LOD:
 - the rim: the wheel model's drawn non-tyre subsections plus the front brake rotor
   (brake_rotor_section at the axle's fit), its albedo as the build draws it
   (Texturing.wheel_albedo: the wheel atlas after _wheel_paint_scale, the rotor's swatches), its
-  baked sky (wheel_skies with the car's own arches at Forza's static pose, as conversion does);
+  baked sky (wheel_skies with the car's own arches at Forza's static pose, as conversion does;
+  split-axle detection is approximated here by `fits["front"] != fits["rear"]` rather than the
+  converter's host and tyre-size thresholds in `split_rear_wheel`);
 - on 64 rings x 180 angles the front-most surface (face_raster): M(r) = mean luminance,
   S(r) = mean of sky x luminance (the ambient term of the spinning rim; gaps draw nothing);
-- the disc: its texels (wheel_blur_ramp's red, quantised to 8 bits, decoded, times lum(C)) and
-  its sky, before (WHEEL_BLUR_SKY 0.9) and after (wheel_blur_skies at the disc's ring radii,
-  linear between them as the vertex attribute is).
+- the disc: one reconstructed per-ring albedo ramp (wheel_blur_ramp's red, quantised to 8 bits,
+  decoded, times lum(C)) evaluated with the old constant sky (WHEEL_BLUR_SKY 0.9) vs the new
+  per-ring sky (wheel_blur_skies at the disc's ring radii, linear between them). Because both
+  sides share the new albedo ramp, `before` vs `after` isolates the sky change alone (it does
+  not model master's old Forza UV0 picture map or the 9 previously omitted tiling-rim swatches;
+  full end-to-end archive comparisons use `tools/re/dsf_blur.py`).
 
-Ratios, area-weighted over the rings the rim covers: `albedo` = disc / M, `before` and `after`
-= sky x disc / S. Also the old UV0 (Forza's planar picture map) clamping and slot use.
+Ratios, area-weighted over the rings the rim covers: `albedo` = disc / M, `before` (sky 0.9) and
+`after` (per-ring sky) = sky x disc / S. Also logs master's Forza planar picture map clamping and
+slot use.
 
     uv run python tools/re/blur_sky_survey.py [--car NAME ...] [--jobs N] [--out out/blur-survey]
 

@@ -207,8 +207,9 @@ def convert(
         return (*fits[hw.axles.get((kind, part), "both")], *dims.tyre_centre)
 
     rotor_cache: dict = {}
+    recorded_rotors: set = set()
 
-    def wheel_sections(kind: int, part: int, lod: int, finest: bool = True) -> list:
+    def wheel_sections(kind: int, part: int, lod: int, finest: bool = True, *, record: bool = True) -> list:
         """car.wheel, plus the axle's brake rotor (brake_rotor_section) on the entry's finest
         LOD. One rotor section per (axle, fit, LOD), so entries drawing the same LOD share
         wheel_skies."""
@@ -219,12 +220,14 @@ def convert(
         fit = part_fit(kind, part)
         key = (axle, fit, wheel_lod(car.wheel, lod))
         if key not in rotor_cache:
-            rotor_cache[key] = section = brake_rotor_section(rotor, key[2], fit)
-            if section is not None:
-                tris = sum(len(sub.triangles()) for sub in section.subsections)
-                report.setdefault("brake_rotors", {})[f"{axle} LOD {key[2]}"] = tris
-                log(f"brake rotor ({axle}, LOD {key[2]}): {tris} triangles{' (plain disc)' if section.plain else ''}")
-        return car.wheel if rotor_cache[key] is None else [*car.wheel, rotor_cache[key]]
+            rotor_cache[key] = brake_rotor_section(rotor, key[2], fit)
+        section = rotor_cache[key]
+        if record and section is not None and key not in recorded_rotors:
+            recorded_rotors.add(key)
+            tris = sum(len(sub.triangles()) for sub in section.subsections)
+            report.setdefault("brake_rotors", {})[f"{axle} LOD {key[2]}"] = tris
+            log(f"brake rotor ({axle}, LOD {key[2]}): {tris} triangles{' (plain disc)' if section.plain else ''}")
+        return car.wheel if section is None else [*car.wheel, section]
 
     half_track = (dims.track_outer - front_width) / 2
     rear_half_track = ((dims.rear_track_outer or dims.track_outer) - dims.tyre_width * rear_fit[0]) / 2
@@ -649,6 +652,9 @@ def convert(
                     wheel=True,
                     wheel_fit=part_fit(0, wheel_part),
                     wheel_arches=arches[hw.axles.get((0, wheel_part), "both")],
+                    wheel_source_sections=lambda at, wp=wheel_part: wheel_sections(
+                        0, wp, at, finest=True, record=False
+                    ),
                     textures=tex_full,
                 )
         part_lods[0][SHADOW_MASK] = add_geometry(
@@ -811,6 +817,9 @@ def convert(
                     wheel=True,
                     wheel_fit=part_fit(2, wheel_part),
                     wheel_arches=arches[hw.axles.get((2, wheel_part), "both")],
+                    wheel_source_sections=lambda at, wp=wheel_part: wheel_sections(
+                        2, wp, at, finest=True, record=False
+                    ),
                     shared=SHARED_EXTERIOR,
                     textures=tex_ext,
                 )
