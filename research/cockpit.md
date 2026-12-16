@@ -1033,8 +1033,8 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
      intersects the lower dashboard (`v > 0.5`).
    - `_quad_hits_hud` runs an exact 2D SAT intersection test between the 4-corner
      bezel quad and every box in `HUD_RECTS` (eliminating sub-pixel raster-centre
-     misses), cutting rest-FOV face HUD intersections from `17 -> 0` and bezel
-     HUD intersections from `18 -> 0`.
+     misses), cutting rest-FOV face HUD intersections from `18 -> 0` and bezel
+     HUD intersections from `19 -> 0`.
 4. **3D posed cockpit-arms keep-out & fist overhang (`cockpit/arms.py`,
    `POD_WHEEL_CLEAR = 0.0506 m`):** Measured from `skel_ica` (`UPCB+0x7e10`, 46
    joints, inverse-bind quaternion at `0x7e40 + j * 0x70 + 0x50` and translation
