@@ -57,7 +57,7 @@ per-car atlases (`damageSampler` and `DamageLightsSampler` take the damaged vari
 | `window` | `nodamage` | textured | glass | shared GLASS |
 | `glass`, `lights_glass`, `lights_gls_noemit` | `Lights` | textured | glass | shared GLASS, except over lamps (#160): plain `glass` omitted (#163), textured covers baked into lamp texels (#164, `lights.md`) |
 | `black_glass` | `nodamage` | textured | trim | shared TRIM |
-| `black`, `frame`, `bottom`, `plastic2`, `weatherstrip`, `matte_colors`, `misc`, `rubber_trim`, `bumper_frame`, `undercarriage`, `race_kit_red` | `nodamage` | mostly swatch | trim | shared TRIM (`--swatch-trims`: Chassis); techniques whose race shader samples `baseSampler` (`trim_art.BASE_SAMPLER_TRIMS`: `misc`, `frame`, `plastic2`, `matte_colors`, `weatherstrip`, `engine`...) and are seen from outside: pictures -> host Chassis through the atlas, flat colours -> own colour cell, flat shared-trim colour with Forza specular/reflection -> gloss cell ("Trim artwork", "Gloss") |
+| `black`, `frame`, `bottom`, `plastic2`, `weatherstrip`, `matte_colors`, `misc`, `rubber_trim`, `bumper_frame`, `undercarriage`, `race_kit_red` | `nodamage` | mostly swatch | trim | shared TRIM (`--swatch-trims` uses Chassis). Visible `trim_art.BASE_RGB_TRIMS` and legacy `GLOSS_ATLAS_FALLBACK` use the atlas for pictures and colour cells for flat colours or gloss ("Trim artwork", "Gloss") |
 | `chrome`, `chrome_2`, `chrome_3`, `chrome_bump`, `lights_chrome` | `nodamage` / `Lights` | textured or swatch | chrome | `GLOBAL_LOD_Chrome` (full), `GLOBAL_Chassis_Chrome` (exterior) ("Chrome trim") |
 | `carbon_fiber` | global | tiling | trim | shared TRIM |
 | `interior` | `nodamage` | textured | textured | host **Chassis** (stride 28) |
@@ -194,13 +194,21 @@ UV1 damage decal):
 
 ## Trim artwork
 
-**Confirmed-static (#508).** A trim triangle can use the car's body atlas only if its race
-pixel shader samples `baseSampler`. The effect tables below give 21 such trim techniques
-(excluding the depth pass `ZOnly`). `engine` and `cage` qualify. `bottom*`, `undercarriage`,
+**Confirmed-static (#508).** The effect tables below give 21 trim techniques that bind
+`baseSampler` (excluding the depth pass `ZOnly`). Only 18 fetch RGB. The other three
+fetch a stripe mask from alpha. `engine` and `cage` qualify. `bottom*`, `undercarriage`,
 `black*` and the mirrors do not. The plate converter replaces `numberplate` only
 (`plates.FORZA_PLATE_TECHNIQUES`). The separate FH1 shader `numplate` samples Lights, so
 neither plate shader qualifies. There is no substring filter. Unknown bindings stay on
 shared trim. A shader that uses a different sampler still needs its own material mapping.
+
+**Deferred diffuse inputs (`TODO(fit, #508)`).** Keep `rubber_trim`, `rubber_trim_2`
+and `bumper_frame` on the existing body-atlas path so the host can draw their gloss.
+In FH1 0x89034 / 0x897a8 and FM4 0x1c1a0 the rubber shaders blend `DiffuseColor`
+with dirt. FH1 0xd9050 and FM4 0x3ad10 fetch `BumperFrameSampler`. All read
+`SpecularAmount`, `SpecularColor` and `SpecularPower`. The shared trim material
+would discard that term. The body texels used here remain an approximation until
+those inputs can be represented together with the source gloss.
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
 Two sampling choices and one alpha approximation remain `TODO(fit, #508)`:
@@ -217,7 +225,9 @@ Two sampling choices and one alpha approximation remain `TODO(fit, #508)`:
   `_convert_texels_batch` replacing light paint-through filler with plain grey.
 
 **One decision per UV chart.** Scale the RGB samples with the same lookup as
-`fm.AtlasCache.get`. For a solid DXT1 or DXT5 colour block, the endpoint inset in
+`fm.AtlasCache.get`. Both use the four significant digits stored in material and atlas
+keys. For example, green 104 and 105 both give 86 at 0.666666, but give 86 and 87
+at the stored 0.6667, two distinct green endpoints. For a solid DXT1 or DXT5 colour block, the endpoint inset in
 `formats.dds._colour_blocks_chunk` is zero. Each endpoint channel is
 `(c * max + 127) // 255`, with maxima (31, 63, 31). A single solid cell can encode all
 the samples at that precision exactly when the channel minima and maxima give the same
@@ -227,7 +237,10 @@ source texture lacks interpolation or compression artefacts.
 - Distinct endpoints need the atlas. This keeps the bars of a grille and the F40's
   engine picture together even across triangles that cover only one colour. As in
   `Texturing._art_swatch`, round the mean scaled colour. A picture whose mean maps to
-  the shared trim cell is `dsf_trim_detail`, otherwise `dsf_trim_art`.
+  the shared trim cell is `dsf_trim_detail`, otherwise `dsf_trim_art`. Both stay
+  textured in `fm.resolve` even when the visible subset is smaller than the source
+  swatch cutoff. For example, the 31 detail triangles split from `ALF_GTA_65`
+  `body/frame` cover 1.883 by 0.330 reference texels.
 - Flat charts get separate `dsf_trim_grey` subsections for each distinct solid
   colour. A swatch uses one colour for the subsection. For a match to the
   shared block (R 24 replicated to RGB, endpoint 3/6/3), leave the triangle on shared
@@ -339,7 +352,8 @@ microcode:
   | `rotor` | `0xe10c8` / `0x41178` | yes | `PaintScale` (FH1 0.6, FM4 1) | not read |
   | `frame`, `defrost_lines` | `0x8afd8`, `0xb535c` / `0x1cb68`, `0x34280` | yes | `PristinePaintScale` | RGB x alpha (skipped when the runtime bools b129 or b134 are set; the constant table names b1 `premultipliedAlpha`, b6 `psIsStockRaceCar`) |
   | `weatherstrip`, `race_kit_red`, `engine`, `cage` | `0x89f1c`, `0x85a3c`, `0x875c4`, `0x8815c` / `0x19870`, `0x1b4f0` | yes | `PristinePaintScale` | paint blend: `texel*a + PaintColor*PaintScale*(1-a)` |
-  | `dullplastic`, `mottled`, `cloth*` | `0xb425c`, `0xb5b90`, `0xb61c0` / `0x3388c`, `0x34bb4` | yes | none (`PaintScale` scales `PaintColor`) | paint blend |
+  | `dullplastic` | `0xb425c` / `0x3388c` | RGBA | none (`PaintScale` scales `PaintColor`) | paint blend |
+  | `mottled`, `cloth`, `cloth2` | `0xb5b90`, `0xb61c0`, `0xb67f0` / `0x34bb4` | alpha only | no RGB fetch | `tfetch r5.w___` (FM4 `r0.w___`), multiply by `StripeColor.w` to blend paint and stripe |
   | `caliper`, `hub` | `0xe0ab8`, `0xe1718` / `0x40a94` | yes | `PaintScale` | alpha lerps tinted RGB towards untinted RGB (`caliperTintColor`) |
   | `black` | `0x8adf4` / `0x1c9cc` | no | — | `BlackColor` (shader default 0.001, Normal.xml 0.2) x hemispherical light, no texture fetch at all |
   | `black_glass`, `black_glass_breakable` | `0x956e8`, `0x95e20` / `0x1f684`, `0x1fcdc` | no | — | no base diffuse, Phong specular + Fresnel reflection, conditional damage fetch on the breakable variant |
@@ -523,10 +537,10 @@ Z4 sDrive28i 0.940). Confirmed in game via `deck` probe view on F50, F40, and F4
    is a candidate template for a zero-geometry alpha-test material.
 2. **Damage textures:** `damage.xds` / `damagelights.xds` and DSF's damage decal path.
 3. **Custom effects:** Check per-car custom shaders against the shared effect tables above.
-4. **Trim artwork open items (#508):** the opacity test (`ART_MIN_OPAQUE`, `ALPHA_OPAQUE`),
-   UV weld grid and seen test are still `TODO(fit, #508)`; the trims that don't sample `baseSampler`
-   keep the shared trim's 24 although their shaders draw a decodable colour (`BlackColor`,
-   `rubber_trim`'s `DiffuseColor`, `black_glass`'s specular and reflection); the `tf0` gamma
+4. **Trim artwork open items (#508).** The opacity test (`ART_MIN_OPAQUE`, `ALPHA_OPAQUE`),
+   UV weld grid, seen test, 4.0 scale clamp and diffuse inputs for rubber and bumper
+   frames remain `TODO(fit, #508)`. Shared trim still approximates `BlackColor`,
+   the stripe masks and `black_glass`'s specular and reflection. The `tf0` gamma
    (`fm.scale_texels`' sRGB curve vs the shaders' `sqrt` output) is open.
 5. **Gloss limits:** On atlas regions DSF masks reflection by texel green (grille bars reflect more
    than gaps, unlike Forza); `GLOSS_SPECULAR_SCALE` / `GLOSS_REFLECTION_SCALE` were calibrated on
