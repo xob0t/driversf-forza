@@ -386,32 +386,72 @@ def is_atlas_kind(kind) -> bool:
 # The disc's vertex sky on each ring is the rim's there (forza2dsf.wheel_blur_skies), so the light
 # it is drawn with is the rim's too. The disc is blurred, so WHEEL_BLUR_TEXELS across are enough
 # (the slot weighted down to it, which the atlas's uniform scale takes down to 50 to 120 texels).
+# The disc's program (GPCH 114/120, research/forza-lamps-blur-re.md 2.1) samples g_samDiffuseMap
+# with D3DSAMP_SRGBTEXTURE enabled (confirmed-static: Driver.exe 0xbc017e reads
+# DDS_HEADER.dwCaps & 0x8000 -> SamplerStateCache::Flush 0xbc3b2c; vanilla SpokeDisc
+# 0012622354a4c428, GLOBAL_Tyre 00122b7bf7fa1227, and 150/150 vanilla host chassis textures set
+# 0x409008, which dds_file copies via template), so tex.r, tex.g and tex.b are decoded from sRGB
+# to linear while tex.a stays linear.
+# In GPCH 120, tex.g is both the specular intensity (max(R.V, 1e-4)^g_hSpecularPower x tex.g x
+# s_LightSpecularColour x dirAmount) and the reflection mask (tex.g x g_hReflectionAmount x
+# max(g_fCubemapFresnelMin, 1 - N.V + g_hReflectionFresnelBias)). wheel_blur_gloss derives the
+# disc copy's four material floats and per-ring linear tex.g(r) from the rim's own drawn DSF
+# materials (GlossMaterial, Chassis, GLOBAL_Tyre), conserving total specular flux, total
+# reflection across N.V, and per-ring total ClearDay gloss flux (#700).
 WHEEL_BLUR_MAT = "wheel_blur"
 SPOKE_DISC_MATERIALS = (bytes.fromhex("001262258aa7c428"), bytes.fromhex("10122b9e53b14e2a"))  # full, exterior
 SPOKE_DISC_TEXTURE = bytes.fromhex("0012622354a4c428")  # the vanilla disc picture they sample
 WHEEL_BLUR_TEXELS = 128
-# TODO(fit, #700): green (the disc's specular and reflection mask) is red times the vanilla disc's
-# ratio of means (136 red, 60 green). Section 2.4 makes it the gloss the rim has there; but in the
-# disc's program (GPCH 120) one green scales both its specular (power 30, no intensity: green is
-# the intensity) and its reflection (amount 1, Fresnel max(0.2, 1 - N.V)), against the rim's
-# Chassis (0.03 x texel alpha, power 24) or gloss-copy terms, so the rim's gloss maps onto no one
-# green without choosing the disc copy's parameters (#700).
-WHEEL_BLUR_GLOSS = 0.44
 WHEEL_BLUR_LAYOUT = (20, 7)  # stride, MODL flag (alpha-blended)
 # Rings and angles the rim is sampled on (wheel_blur_ramp): finer than the disc's texels (the slot
 # holds at most WHEEL_BLUR_TEXELS across, so a ring per texel of its radius), angles enough for a
 # mean over a dozen spokes.
 WHEEL_BLUR_RINGS = 64
 WHEEL_BLUR_ANGLES = 180
-# What the wheel parts drawn on the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227, red the
-# grey level) are drawn with: its texel red at their forza2dsf.WHEEL_UV swatch, read from the
-# vanilla archive (car_render._decode_texture). The brake rotor (forza2dsf.brake_rotor_section;
-# ROTOR_DISC (0.07, 0.57) 106, ROTOR_HUB (0.4375, 0.0547) 65; which swatches it takes is #524) and
-# the rims without the car's wheel texture, or whose Forza UVs tile (fm.resolve kind "tiling": the
-# Cayenne 12's and the GTO 97's rim), by wheel_role: rim (0.906, 0.0078) 131, inner (0.4375,
-# 0.0547) 65, chrome (0.117, 0.0078) 197.
+# What the wheel parts drawn on the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227: red
+# the grey level, green the specular/reflection mask) are drawn with at their forza2dsf.WHEEL_UV
+# swatches, read from the vanilla archive (car_render._decode_texture). The brake rotor
+# (forza2dsf.brake_rotor_section; ROTOR_DISC (0.07, 0.57) R 106 / G 58, ROTOR_HUB (0.4375, 0.0547)
+# R 65 / G 5; #524) and the rims without the car's wheel texture or whose Forza UVs tile
+# (fm.resolve kind "tiling": the Cayenne 12's and GTO 97's rim), by wheel_role: rim (0.906, 0.0078)
+# R 131 / G 190, inner (0.4375, 0.0547) R 65 / G 5, chrome (0.117, 0.0078) R 197 / G 239.
 TYRE_SWATCH_RED = {"dsf_rotor_disc": 106, "dsf_rotor_hub": 65, "rim": 131, "inner": 65, "chrome": 197}
+TYRE_SWATCH_GREEN = {"dsf_rotor_disc": 58, "dsf_rotor_hub": 5, "rim": 190, "inner": 5, "chrome": 239}
+# Confirmed-static DSF material constants read from vanilla MACOs (all 289 host Chassis, all 287
+# host Lights, and SSIC GLOBAL_Tyre / GLOBAL_Tyre_LOD1).
+CHASSIS_SPECULAR_INTENSITY = 0.03
+CHASSIS_SPECULAR_POWER = 24.0
+TYRE_SPECULAR_POWER = 30.0
+TYRE_REFLECTION_AMOUNT = 0.5
+TYRE_FRESNEL_MIN = 0.2
+LIGHTS_FRESNEL_MIN = 0.2
+LIGHTS_SPECULAR_POWER = 150.0
+# Highest g_hSpecularPower shipped on vanilla vehicle materials (GLOBAL_Chassis(_LOD1) paint and
+# GLOBAL_Glass(_LOD1) in SSIC; research/paint-re.md section 2). Used to cap g_hSpecularPower when
+# lifting tex.g above DXT5's 6-bit green floor for reflection-only/near-zero-specular chrome rims.
+VANILLA_MAX_SPECULAR_POWER = 1500.0
 _LUMA = np.array([0.2126, 0.7152, 0.0722])
+# Discrete hemisphere quadrature grid over mu = N.V in [0, 1] (41 trapezoidal samples, uniform in
+# mu = solid angle dOmega = 2 pi dmu) and 99 candidate knees for fitting GPCH 120's piecewise-
+# linear Fresnel max(F_min, 1 - mu + bias). Against a 4001-sample / 1000-knee reference, relative
+# RMSE differs by <= 0.00113 and hemispherical mean by <= 0.0005 across Tyre, rim and chrome curves.
+_BLUR_MU = np.linspace(0.0, 1.0, 41)
+_BLUR_W_MU = np.full_like(_BLUR_MU, 1.0 / (len(_BLUR_MU) - 1))
+_BLUR_W_MU[0] *= 0.5
+_BLUR_W_MU[-1] *= 0.5
+_BLUR_FRESNEL_KNEES = np.linspace(0.02, 1.0, 99)
+# ClearDay linear-light flux factors for weighting GPCH 120's specular and reflection terms when
+# one per-ring tex.g(r) represents both (confirmed-runtime constants from research/paint-re.md
+# section 2; wheel open sky ao = 0.5 from research/wheels.md, averaged over sunlit and shaded
+# sides of the car; SSIC cubemap 00122b6970fa1227 mean linear Rec. 709 luminance 0.2126):
+#   s_LightSpecularColour = (40, 39.125, 30.194) -> luma 38.6662068;
+#   dirAmount_sun = 1 + 0.66 * (0.5 - 1) = 0.67 (g_vDirectionalOcclusionAmount = 0.66)
+#     -> _BLUR_SPEC_FLUX = 38.6662068 * 0.5 * 0.67 = 12.953179278;
+#   shadowMod_sun = 0.638 * 0.67 + 0.112 * 0.5 + 0.25 = 0.73346;
+#   shadowMod_shade = 0.112 * 0.5 + 0.25 = 0.3060; g_fTexMul2.z = 3.0 (vehEnvmapmultiplier)
+#     -> _BLUR_REFL_FLUX = 0.2126 * 3.0 * 0.5 * (0.73346 + 0.3060) = 0.331483794.
+_BLUR_SPEC_FLUX = float(np.array([40.0, 39.125, 30.194]) @ _LUMA) * (0.5 * (1.0 + 0.66 * (0.5 - 1.0)))
+_BLUR_REFL_FLUX = 0.2126 * 3.0 * (0.5 * ((0.638 * 0.67 + 0.112 * 0.5 + 0.25) + (0.112 * 0.5 + 0.25)))
 
 
 def _srgb_decode(c: np.ndarray) -> np.ndarray:
@@ -421,6 +461,135 @@ def _srgb_decode(c: np.ndarray) -> np.ndarray:
 def _srgb_encode(c: np.ndarray) -> np.ndarray:
     c = np.clip(c, 0.0, 1.0)
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+
+
+# Smallest nonzero RGB565 6-bit green endpoint in DXT5 (g6 = 1 -> 8-bit 4, formats/dds.py): flat
+# blocks below 3 round to 0, so zero/near-zero-specular chrome rims fall back to the rim's own
+# reflection-weighted g_hReflectionAmount instead of collapsing their green channel to 0.
+_DXT5_GREEN_LSB = float(_srgb_decode(np.array(4 / 255.0)))
+
+
+def _fit_disc_fresnel(refl_mu: np.ndarray) -> tuple[float, float, float]:
+    """Discrete solid-angle L2 fit (41-point trapezoidal quadrature on _BLUR_MU, 99 candidate
+    knees on _BLUR_FRESNEL_KNEES) of GPCH 120's piecewise-linear Fresnel curve
+    A * max(F_min, 1 - mu + bias) = c0 + A * max(0, mu_k - mu) to the rim's area-weighted
+    reflection curve `refl_mu`. Returns (A_tot, F_min, bias)."""
+    y = np.asarray(refl_mu, dtype=np.float64)
+    y = np.where(np.isfinite(y), np.maximum(y, 0.0), 0.0)
+    y_mean = float(y @ _BLUR_W_MU)
+    if y_mean <= 1e-12:
+        return 0.0, TYRE_FRESNEL_MIN, 0.0
+    # Flat-Fresnel candidate (chrome: max(1, 1 - mu - 1) = 1 for all mu >= 0)
+    best = (y_mean, 1.0, -1.0)
+    best_err = float(((y - y_mean) ** 2) @ _BLUR_W_MU)
+    ramp = np.maximum(0.0, _BLUR_FRESNEL_KNEES[:, None] - _BLUR_MU[None, :])
+    r_mean = ramp @ _BLUR_W_MU
+    dr = ramp - r_mean[:, None]
+    denom = (dr * dr) @ _BLUR_W_MU
+    valid = denom > 1e-18
+    slope = np.where(valid, ((dr * (y - y_mean)[None, :]) @ _BLUR_W_MU) / np.where(valid, denom, 1.0), 0.0)
+    c0 = y_mean - slope * r_mean
+    ok = valid & (c0 >= 0.0) & (slope > 1e-12)
+    if ok.any():
+        yhat = c0[ok, None] + slope[ok, None] * ramp[ok]
+        errs = ((yhat - y[None, :]) ** 2) @ _BLUR_W_MU
+        k = int(np.argmin(errs))
+        if float(errs[k]) < best_err:
+            a = float(slope[ok][k])
+            f_min = float(c0[ok][k]) / a
+            mu_k = float(_BLUR_FRESNEL_KNEES[ok][k])
+            best = (a, f_min, f_min + mu_k - 1.0)
+    return best
+
+
+def _sanitize_nonneg(arr: np.ndarray) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    return np.where(np.isfinite(a), np.maximum(a, 0.0), 0.0)
+
+
+def _fallback_reflection_green(
+    r_ring_hem: np.ndarray,
+    r_tot_hem: float,
+    e_tot: float,
+    refl_amt_w: np.ndarray,
+    w_r: np.ndarray,
+) -> np.ndarray:
+    """Per-ring linear green for reflection-dominated wheels whose specular mean s_tot lies below
+    _DXT5_GREEN_LSB: follows r_ring_hem without clipping 1.0, scaled to stay cleanly representable
+    in DXT5 6-bit green while allowing g_hSpecularPower <= VANILLA_MAX_SPECULAR_POWER to conserve
+    hemispherical specular flux e_tot (or minimizing the residual lobe when e_tot == 0)."""
+    g_unit = r_ring_hem / r_tot_hem
+    g_cap = 1.0 / max(float(g_unit.max()), 1e-12)
+    if e_tot > 1e-12:
+        g_target = min(g_cap, max(_DXT5_GREEN_LSB, e_tot * (VANILLA_MAX_SPECULAR_POWER + 1.0)))
+    else:
+        a_rim = float(refl_amt_w @ w_r) / r_tot_hem
+        g_rim = (r_tot_hem / a_rim) if a_rim > 1e-12 else r_tot_hem
+        g_target = min(g_cap, max(_DXT5_GREEN_LSB, g_rim))
+    return g_target * g_unit
+
+
+def wheel_blur_gloss(
+    rr: np.ndarray,
+    spec_i: np.ndarray,
+    spec_e: np.ndarray,
+    refl_mu: np.ndarray,
+    refl_amt_w: np.ndarray,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Derive the blur disc's per-ring linear green channel g(r) and GPCH 120 MACO float
+    parameters from the spinning rim's per-ring rotational means (#700):
+    - spec_i(r): mean specular intensity s;
+    - spec_e(r): mean hemispherical specular flux s / (p + 1);
+    - refl_mu(r, mu): mean reflection coefficient over _BLUR_MU;
+    - refl_amt_w(r): mean of (hemispherical reflection x material g_hReflectionAmount).
+    Computes g_hSpecularPower and g_hReflectionAmount against the quantized disc green G_tot so
+    hemispherical specular flux (G_tot / (p + 1) = E_tot, capped at VANILLA_MAX_SPECULAR_POWER)
+    and total reflection across viewing angles are conserved together."""
+    rr_c = _sanitize_nonneg(rr)
+    spec_i_c = _sanitize_nonneg(spec_i)
+    spec_e_c = _sanitize_nonneg(spec_e)
+    refl_mu_c = _sanitize_nonneg(refl_mu)
+    refl_amt_c = _sanitize_nonneg(refl_amt_w)
+    if not len(rr_c):
+        return np.zeros(0, dtype=np.float64), {
+            "g_hSpecularPower": VANILLA_MAX_SPECULAR_POWER,
+            "g_hReflectionAmount": 0.0,
+            "g_fCubemapFresnelMin": TYRE_FRESNEL_MIN,
+            "g_hReflectionFresnelBias": 0.0,
+        }
+    area = rr_c * (rr_c[1] - rr_c[0] if len(rr_c) > 1 else 1.0)
+    area_sum = float(area.sum())
+    w_r = (area / area_sum) if area_sum > 1e-12 else np.full(len(rr_c), 1.0 / len(rr_c))
+    s_tot = float(spec_i_c @ w_r)
+    e_tot = float(spec_e_c @ w_r)
+    r_tot_mu = w_r @ refl_mu_c
+    r_ring_hem = refl_mu_c @ _BLUR_W_MU
+    r_tot_hem = float(r_ring_hem @ w_r)
+    a_tot, f_min, bias = _fit_disc_fresnel(r_tot_mu)
+    if r_tot_hem > 1e-12 and s_tot < _DXT5_GREEN_LSB:
+        g_raw = _fallback_reflection_green(r_ring_hem, r_tot_hem, e_tot, refl_amt_c, w_r)
+    elif s_tot > 0.0:
+        flux = _BLUR_SPEC_FLUX * spec_e_c + _BLUR_REFL_FLUX * r_ring_hem
+        flux_tot = float(flux @ w_r)
+        g_raw = (s_tot * flux / flux_tot) if flux_tot > 1e-18 else spec_i_c
+    else:
+        g_raw = np.zeros_like(spec_i_c)
+    green = np.clip(g_raw, 0.0, 1.0)
+    g_q = _srgb_decode(np.rint(_srgb_encode(green) * 255.0) / 255.0)
+    g_tot = float(g_q @ w_r)
+    a_disc = (a_tot / g_tot) if g_tot > 1e-12 and a_tot > 0.0 else 0.0
+    p_disc = (
+        min(VANILLA_MAX_SPECULAR_POWER, max(1.0, g_tot / e_tot - 1.0))
+        if e_tot > 1e-12 and g_tot > 1e-12
+        else VANILLA_MAX_SPECULAR_POWER
+    )
+    params = {
+        "g_hSpecularPower": float(p_disc),
+        "g_hReflectionAmount": float(a_disc),
+        "g_fCubemapFresnelMin": float(f_min),
+        "g_hReflectionFresnelBias": float(bias),
+    }
+    return green, params
 
 
 def rim_rotational_mean(tris, colours, centre, radius: float, rings=WHEEL_BLUR_RINGS, angles=WHEEL_BLUR_ANGLES):
@@ -464,13 +633,13 @@ def _disc_map(sections):
 
 
 def wheel_blur_ramp(
-    radius_of_texel: np.ndarray, rr: np.ndarray, mean: np.ndarray
+    radius_of_texel: np.ndarray, rr: np.ndarray, mean: np.ndarray, green: np.ndarray | None = None
 ) -> tuple[bytearray, tuple[float, float, float]]:
-    """The disc's texels from the rim's rotational mean (rim_rotational_mean): per texel, its
-    radius on the wheel (radius_of_texel, (h, w) in metres; NaN off the disc) -> red
-    encode_sRGB(lum(M(r)) / lum(C)) with C the area-weighted mean of M, its largest channel 1
-    (g_vec4WheelBlurColour); green red x WHEEL_BLUR_GLOSS; blue and alpha 255 (opaque).
-    Returns (RGBA bytes, C)."""
+    """The disc's texels from the rim's rotational mean (rim_rotational_mean, wheel_blur_gloss):
+    per texel, its radius on the wheel (radius_of_texel, (h, w) in metres; NaN off the disc) ->
+    red encode_sRGB(lum(M(r)) / lum(C)) with C the area-weighted mean of M, its largest channel 1
+    (g_vec4WheelBlurColour); green encode_sRGB(green(r)) (0 when omitted); blue and alpha 255
+    (opaque). Returns (RGBA bytes, C)."""
     area = rr * (rr[1] - rr[0] if len(rr) > 1 else 1.0)  # a ring's area is 2 pi r dr
     mean_rgb = (mean * area[:, None]).sum(0) / max(float(area.sum()), 1e-12)
     tint = mean_rgb / mean_rgb.max() if mean_rgb.max() > 0 else np.ones(3)
@@ -480,18 +649,27 @@ def wheel_blur_ramp(
     h, w = radius_of_texel.shape
     out = np.empty((h, w, 4), dtype=np.uint8)
     out[..., 0] = np.rint(red * 255)
-    out[..., 1] = np.clip(np.rint(out[..., 0] * WHEEL_BLUR_GLOSS), 0, 255)
+    if green is not None:
+        out[..., 1] = np.rint(_srgb_encode(np.interp(r, rr, green)) * 255)
+    else:
+        out[..., 1] = 0
     out[..., 2] = 255
     out[..., 3] = 255
     return bytearray(out.tobytes()), (float(tint[0]), float(tint[1]), float(tint[2]))
 
 
-def blur_disc_material(stream, drsp: Entry, source: Entry, texture: bytes, uid: bytes) -> bytes:
+def blur_disc_material(
+    stream, drsp: Entry, source: Entry, texture: bytes, uid: bytes, params: dict[str, float] | None = None
+) -> bytes:
     """Add to `drsp` (after its last TEXC/MACO) a copy of the shared SpokeDisc MACO `source`
-    sampling `texture` under `uid`; returns the UID."""
+    sampling `texture` under `uid`, with float `params` applied (set_material_params); returns
+    the UID."""
     kids = list(drsp.children)
     at = max([i for i, e in enumerate(kids) if e.tag in ("TEXC", "MACO")], default=-1) + 1
-    kids.insert(at, retarget_material(stream, source, {SPOKE_DISC_TEXTURE: texture}, uid))
+    maco = retarget_material(stream, source, {SPOKE_DISC_TEXTURE: texture}, uid)
+    if params:
+        set_material_params(stream, maco, params)
+    kids.insert(at, maco)
     drsp.children = kids
     return uid
 
@@ -1244,6 +1422,7 @@ class Texturing:
     wheel_paint: dict = field(default_factory=dict)  # rim technique -> PaintScale applied (_wheel_paint_scale)
     # The wheel's blur disc (WHEEL_BLUR_MAT): plan(wheel_blur=True) puts the picture in the atlas.
     wheel_blur_tint: tuple | None = None  # g_vec4WheelBlurColour RGB (wheel_blur_ramp)
+    wheel_blur_params: dict[str, float] | None = None  # GPCH 120 MACO float params (wheel_blur_gloss)
     # "front"/"rear" -> the wheel part's fit the build draws that axle's rotor with
     # (forza2dsf conversion's part_fit: axial, radial, tyre centre); prepare(rotor_fits=...).
     # An axle without one: identity, the wheel model at its own size.
@@ -1305,14 +1484,13 @@ class Texturing:
             self.wheel_ids |= {id(section) for section in wheels[0]}
             work += [(section, set(wheels[1])) for section in wheels[0]]
             self.wheel_paint = self._wheel_paint_scale(wheels[0], set(wheels[1]))
+        blur_slot = None
         if wheels is not None and wheel_blur and self._has(fm.WHEEL_BLUR):
             if fm.WHEEL_BLUR not in self.families:
                 self.families = tuple(self.families) + (fm.WHEEL_BLUR,)
-            w, h, rgba = self.atlases.get(fm.WHEEL_BLUR)
+            w, h, _ = self.atlases.get(fm.WHEEL_BLUR)
             self.weights.setdefault(fm.WHEEL_BLUR, min(1.0, WHEEL_BLUR_TEXELS / max(w, h)))
-            ramp = self._wheel_blur_ramp(wheels[0], set(wheels[1]), w, h)
-            if ramp is not None:
-                rgba[:], self.wheel_blur_tint = ramp
+            blur_slot = (w, h)
             if not self.wheel_ids:
                 self.wheel_ids |= {id(section) for section in wheels[0]}
                 work += [(section, set(wheels[1])) for section in wheels[0]]
@@ -1468,6 +1646,11 @@ class Texturing:
                 if m is not None:
                     self.planned[id(sub)] = (sub, m)
         self._plan_gloss(work)
+        if blur_slot is not None:
+            ramp = self._wheel_blur_ramp(wheels[0], set(wheels[1]), *blur_slot)
+            if ramp is not None:
+                self.atlases.get(fm.WHEEL_BLUR)[2][:] = ramp[0]
+                self.wheel_blur_tint, self.wheel_blur_params = ramp[1], ramp[2]
         return self
 
     def _plan_gloss(self, work) -> None:
@@ -1544,14 +1727,15 @@ class Texturing:
             per[k] = per.get(k, 0) + n
 
     def _wheel_blur_ramp(self, sections, lods, w: int, h: int):
-        """The blur disc's texels for the picture slot (w x h) from the converted rim spinning
-        (rim_rotational_mean, wheel_blur_ramp): the rim is the finest LOD's non-disc, non-tyre
-        wheel subsections as the build draws them (_drawn_wheel, wheel_albedo: atlas texels
-        already scaled by the rim's PaintScale, or GLOBAL_Tyre swatches), decoded from sRGB. A
-        texel's radius comes
-        from the disc's own map (_disc_map). Where the spokes leave a gap, the front brake rotor is
-        what is drawn there (_front_rotor, TYRE_SWATCH_RED). None without a disc or a rim."""
+        """The blur disc's texels, tint and GPCH 120 MACO float parameters for the picture slot
+        (w x h) from the converted rim spinning (wheel_blur_gloss, wheel_blur_ramp): the rim is
+        the finest LOD's non-disc, non-tyre wheel subsections as the build draws them
+        (_drawn_wheel, wheel_albedo, wheel_gloss) plus the front brake rotor (_front_rotor).
+        A texel's radius comes from the disc's own map (_disc_map). Runs after _plan_gloss so each
+        subsection's GlossMaterial / Chassis / GLOBAL_Tyre assignment is final. None without a
+        disc or a rim."""
         from dsfforza.convert.forza2dsf.car import tyre_centre
+        from dsfforza.convert.forza2dsf.wheels import face_raster
 
         disc_map = _disc_map(sections)
         if disc_map is None:
@@ -1563,21 +1747,33 @@ class Texturing:
         except ValueError:
             cy, cz = 0.0, 0.0
         finest = min(lods)
-        tris, colours = self._drawn_wheel(rims, finest)
+        tris, colours, gloss_eval = self._drawn_wheel(rims, finest)
         if tris is None:
             return None
         radius = float(max(np.hypot(disc_yz[:, 0] - cy, disc_yz[:, 1] - cz).max(), 1e-3))
-        rr, mean = rim_rotational_mean(tris, colours, (cy, cz), radius)
+        rr = (np.arange(WHEEL_BLUR_RINGS) + 0.5) / WHEEL_BLUR_RINGS * radius
+        index, weights = face_raster(tris, (cy, cz), rr, WHEEL_BLUR_ANGLES)
+        rgb = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, 3))
+        spec_i = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
+        spec_e = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
+        refl_mu = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, len(_BLUR_MU)))
+        refl_amt_w = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
+        for t in np.unique(index[index >= 0]):
+            sel = index == t
+            wts = weights[sel]
+            rgb[sel] = colours(int(t), wts)
+            spec_i[sel], spec_e[sel], refl_mu[sel], refl_amt_w[sel] = gloss_eval(int(t), wts)
+        green, params = wheel_blur_gloss(rr, spec_i.mean(1), spec_e.mean(1), refl_mu.mean(1), refl_amt_w.mean(1))
         gu, gv = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
         yz = np.stack([gu, gv, np.ones_like(gu)], -1) @ to_yz
         texel_r = np.minimum(np.hypot(yz[..., 0] - cy, yz[..., 1] - cz), radius)
-        return wheel_blur_ramp(texel_r, rr, mean)
+        rgba, tint = wheel_blur_ramp(texel_r, rr, rgb.mean(1), green)
+        return rgba, tint, params
 
     def _drawn_wheel(self, rims, lod: int):
-        """(triangles (n, 3, 3), colours) of the wheel as the build draws it at `lod`: the rim
-        subsections (on the wheel atlas or GLOBAL_Tyre's swatches, wheel_albedo) and the front
-        brake rotor (its swatches); colours as rim_rotational_mean takes them. (None, None)
-        without a rim."""
+        """(triangles (n, 3, 3), colours, gloss) of the wheel as the build draws it at `lod`: the
+        rim subsections (on the wheel atlas or GLOBAL_Tyre's swatches, wheel_albedo / wheel_gloss)
+        and the front brake rotor (its swatches). (None, None, None) without a rim."""
         from dsfforza.convert.forza2dsf.wheels import is_blur_disc, wheel_role
 
         tris, owner = [], []
@@ -1588,24 +1784,131 @@ class Texturing:
                 fn = self.wheel_albedo(s, sub)
                 if fn is None:  # not drawn (Forza's blur discs, shadows)
                     continue
+                gfn = self.wheel_gloss(s, sub)
                 pool = s.vertices_for(sub)
                 for k, t in enumerate(sub.triangles()):
                     tris.append([pool[i].position for i in t])
-                    owner.append((fn, k))
+                    owner.append((fn, gfn, k))
         if not tris:
-            return None, None
+            return None, None, None
         rotor = self._front_rotor(lod)  # the brake rotor behind the spokes, as it is drawn
         for sub in rotor.subsections if rotor is not None else ():
             fn = self.wheel_albedo(rotor, sub)
+            gfn = self.wheel_gloss(rotor, sub)
             for k, t in enumerate(sub.triangles()):
                 tris.append([rotor.lod_vertices[i].position for i in t])
-                owner.append((fn, k))
+                owner.append((fn, gfn, k))
 
         def colours(t, wts):
-            fn, k = owner[t]
+            fn, _, k = owner[t]
             return fn(k, wts)
 
-        return np.array(tris, dtype=np.float64), colours
+        def gloss_eval(t, wts):
+            _, gfn, k = owner[t]
+            return gfn(k, wts)
+
+        return np.array(tris, dtype=np.float64), colours, gloss_eval
+
+    def wheel_gloss(self, section, sub):
+        """gloss(triangle index k, barycentric weights (n, 3)) -> (spec_i, spec_e, refl_mu,
+        refl_amt_w) for triangle k of `sub` as DSF draws it (GlossMaterial GPCH 155, host Chassis
+        GPCH 133, or GLOBAL_Tyre GPCH 104). None when wheel_albedo is None."""
+        from dsfforza.convert.forza2dsf.wheels import is_blur_disc, is_rotor, wheel_role
+
+        m = self.submaterial(section, sub)
+        atlas = (
+            not is_rotor(sub)
+            and m.family == fm.WHEEL
+            and m.kind in ("textured", "swatch")
+            and self.atlases is not None
+            and self.wheel_texture()
+        )
+        if not atlas:
+            role = sub.material if is_rotor(sub) else wheel_role(sub.material)
+            if is_blur_disc(sub) or role not in TYRE_SWATCH_GREEN:
+                return None
+            g_lin = float(_srgb_decode(np.array(TYRE_SWATCH_GREEN[role] / 255.0)))
+            fres = np.maximum(TYRE_FRESNEL_MIN, 1.0 - _BLUR_MU)
+            r_m = g_lin * TYRE_REFLECTION_AMOUNT * fres
+            r_amt = float(r_m @ _BLUR_W_MU) * TYRE_REFLECTION_AMOUNT
+            s_e = g_lin / (TYRE_SPECULAR_POWER + 1.0)
+            return lambda _k, wts: (
+                np.full(len(wts), g_lin),
+                np.full(len(wts), s_e),
+                np.broadcast_to(r_m, (len(wts), len(_BLUR_MU))),
+                np.full(len(wts), r_amt),
+            )
+        mat_kind = self.material(section, sub)
+        g_lin_map, chassis_a_map = self._wheel_gloss_maps()
+        th, tw = g_lin_map.shape
+        if m.kind == "swatch" and m.colour is not None:
+            conv = self._convert_texel(m.family, *m.colour)
+            swatch_g = float(_srgb_decode(np.array(conv[1] / 255.0)))
+            swatch_a = conv[3] / 255.0
+            sources = None
+        else:
+            pool = section.vertices_for(sub)
+            sources = np.array([[m.uv(pool[i].uv0) for i in t] for t in sub.triangles()], dtype=np.float64)
+            swatch_g = swatch_a = 0.0
+        if mat_kind.startswith(GLOSS_PREFIX):
+            gm = self.gloss_materials[int(mat_kind[len(GLOSS_PREFIX) :])]
+            fres = np.maximum(LIGHTS_FRESNEL_MIN, (1.0 - _BLUR_MU) ** gm.fresnel_power + gm.bias)
+            fres_hem = float(fres @ _BLUR_W_MU)
+            s_e = gm.intensity / (gm.power + 1.0)
+
+            def eval_gloss(k, wts):
+                n = len(wts)
+                if sources is None:
+                    g_lin = np.full(n, swatch_g)
+                else:
+                    uv = wts @ sources[k]
+                    x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
+                    y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
+                    g_lin = g_lin_map[y, x]
+                rb = g_lin * gm.reflection
+                return (
+                    np.full(n, gm.intensity),
+                    np.full(n, s_e),
+                    rb[:, None] * fres[None, :],
+                    rb * (fres_hem * gm.reflection),
+                )
+
+            return eval_gloss
+
+        zero_mu = np.zeros(len(_BLUR_MU))
+
+        def eval_chassis(k, wts):
+            n = len(wts)
+            if sources is None:
+                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
+            else:
+                uv = wts @ sources[k]
+                x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
+                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
+            return (
+                s_val,
+                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
+                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
+                np.zeros(n),
+            )
+
+        return eval_chassis
+
+    def _wheel_gloss_maps(self) -> tuple[np.ndarray, np.ndarray]:
+        """(linear green (h, w), linear Chassis alpha (h, w)) of the wheel atlas after
+        _wheel_paint_scale, cached once per plan."""
+        tw, th, texels = self.atlases.get(fm.WHEEL)
+        key = (id(texels), tw, th)
+        hit = self.__dict__.get("_wheel_gloss_cache")
+        if hit is None or hit[0] != key:
+            px = np.frombuffer(bytes(texels), dtype=np.uint8).reshape(th, tw, 4)
+            g_lin = _srgb_decode(px[..., 1] / 255.0)
+            lum = px[..., :3].mean(-1)
+            a_lin = np.clip(((lum - CHASSIS_ALPHA_LUM) * CHASSIS_ALPHA_GAIN).astype(np.int64), 0, 255) / 255.0
+            hit = (key, (g_lin, a_lin))
+            self.__dict__["_wheel_gloss_cache"] = hit
+        return hit[1]
 
     def wheel_albedo(self, section, sub):
         """colours(triangle index k, barycentric weights (n, 3)) -> the linear RGB (n, 3) the
@@ -3108,9 +3411,10 @@ def install_full(
     return _with_blur(stream, drsp, installed, blur)
 
 
-def _with_blur(stream, drsp: Entry, installed: Installed, blur: tuple[Entry, bytes] | None) -> Installed:
+def _with_blur(stream, drsp: Entry, installed: Installed, blur: tuple | None) -> Installed:
     if blur is not None:
-        uid = blur_disc_material(stream, drsp, blur[0], installed.texture, blur[1])
+        params = blur[2] if len(blur) > 2 else None
+        uid = blur_disc_material(stream, drsp, blur[0], installed.texture, blur[1], params=params)
         installed.materials[WHEEL_BLUR_MAT] = uid
         installed.layout[uid] = WHEEL_BLUR_LAYOUT
     return installed
@@ -3364,7 +3668,10 @@ def prepare(
 
     def blur(n: int, xor: int):
         source = blur_materials.get(SPOKE_DISC_MATERIALS[n])
-        return (source, gloss_uid(seed[:3] + bytes([seed[3] ^ xor]), 0)) if blurred and source else None
+        if not (blurred and source):
+            return None
+        uid = gloss_uid(seed[:3] + bytes([seed[3] ^ xor]), 0)
+        return (source, uid, t.wheel_blur_params) if t.wheel_blur_params else (source, uid)
 
     full = install_full(
         stream,

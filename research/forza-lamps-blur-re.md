@@ -262,13 +262,16 @@ per wheel, not traced).
 Pixel shader 120 (disc), annotated from its debug lines:
 
 ```text
-tex   = g_samDiffuseMap(uv)                      // the disc texture (sRGB decoded: inferred,
-                                                 //  as measured for paint and Lights)
+tex   = g_samDiffuseMap(uv)                      // the disc texture (sRGB-decoded on RGB:
+                                                 //  confirmed-static via Driver.exe 0xbc017e ->
+                                                 //  0xbc3b2c, dwCaps 0x409008 & 0x8000 on SpokeDisc,
+                                                 //  GLOBAL_Tyre, and 150/150 host chassis DDS)
 oC0.w = tex.b x opacity                          // Vehicles_Functions.hlsl line 112
 amb   = (lightmap.x x 0.4 + 0.6) x ao x lerp(ambLower, ambUpper, N.-ambDir)
-dir   = max(N.-sunDir, 0) x sunColour x shadow x (1 + g_vDirectionalOcclusionAmount (ao - 1))
+dirA  = shadow x (1 + g_vDirectionalOcclusionAmount (ao - 1))   // scalar directional shadow/AO
+dir   = max(N.-sunDir, 0) x sunColour x dirA
 rgb   = (amb + dir) x tex.r x g_vec4WheelBlurColour.rgb      // line 97 typeSpecificData x c35
-      + (R.V)^power x tex.g x specColour x dir
+      + max(R.V, 0.0001)^power x tex.g x specColour x dirA
       + sat(cube(R) x boost x tex.g x max(min, 1 - N.V + bias) x amount x shadowMod x texMul2.z)
 then fog, the final tint
 ```
@@ -391,10 +394,28 @@ scaled by the rim's PaintScale) in the picture's atlas slot:
 - The texel's radius comes from the disc's own UV0 map, inverted by a least-squares fit of its vertices
   (u, v, 1) -> (y, z) (the vertices clamped at the picture's edge left out).
 
-Kept, marked `TODO(fit, #700)`:
-- green: red x `WHEEL_BLUR_GLOSS` (0.44, the vanilla disc's ratio of means), not the rim's own gloss.
-  In GPCH 120 green is both the specular intensity (power 30) and the reflection mask (amount 1,
-  Fresnel `max(0.2, 1 - N.V)`), which no one value maps the rim's Chassis or gloss terms onto.
+**Implemented (#700): the disc's green channel and GPCH 120 material parameters.**
+`dsf_materials.wheel_blur_gloss` and `blur_disc_material(..., params=...)` replace
+`WHEEL_BLUR_GLOSS` (0.44). Static check confirms `DDS_HEADER.dwCaps & 0x8000` (`0x409008`,
+`Driver.exe` `0xbc017e` -> `SamplerStateCache::Flush` `0xbc3b2c` `D3DSAMP_SRGBTEXTURE`) is set on
+vanilla `SpokeDisc`, `Disc`, `GLOBAL_Tyre`, and all 150/150 vanilla host chassis textures (copied
+via `template` into every port's atlas DDS), so GPCH 114/120 decodes `tex.g` from sRGB to linear.
+Running `_wheel_blur_ramp` after `_plan_gloss` gives every rim and rotor sample its actual drawn
+DSF material (`GlossMaterial`, host `Chassis`, or `GLOBAL_Tyre`), deriving
+`(g_hReflectionAmount, g_fCubemapFresnelMin, g_hReflectionFresnelBias)` by discrete solid-angle L2
+fit (41-point trapezoidal quadrature / 99 knees, converging within `0.00113` relative RMSE against
+a 4001-point / 1000-knee reference) to the rim's reflection curve over `mu = N.V in [0, 1]`,
+sRGB-encoded per-ring `tex.g(r)` by ClearDay per-ring gloss-flux conservation (with a non-clipping
+DXT5 6-bit RGB565 green LSB fallback on the 4 zero/near-zero-specular chrome wheels), and
+`g_hSpecularPower = min(1500.0, max(1.0, G_tot / E_tot - 1))` against the quantized disc green
+`G_tot` (capped at vanilla's highest `g_hSpecularPower` `1500.0`, `GLOBAL_Chassis` / `GLOBAL_Glass`)
+so hemispherical specular flux is conserved across all 667 non-zero-specular wheels. Across all
+669 custom-disc cars of the 722-car roster (`wheels.md`, "Speed blur"): total specular flux
+`0.146 -> 1.000` (`1.0000..1.0056` min..max), total reflection `1.228 -> 1.000` (`0.153 -> 1.000`
+chrome, `0.185 -> 1.000` tiling `GLOBAL_Tyre`; RGB565 endpoint approximation median `1.002`, worst
+`0.905`), per-ring ClearDay gloss flux error `80.9% -> 0.7%` (max `4.6%`). Built packed-atlas
+DXT5-compressed bilinear-sampled verification across 6 cars: specular `0.027..326.95 -> 0.911..0.976`
+and reflection `0.072..1.339 -> 0.870..0.976`.
 
 **Implemented (#407): the disc's sky.** `forza2dsf.wheel_blur_skies` replaces `WHEEL_BLUR_SKY` (0.9).
 The light function is affine in the vertex sky, so a ring of the spinning rim shows
@@ -486,8 +507,10 @@ Not needed for the rule above.
   needed to translate a Forza clear glass texel's brightness, and isn't decoded.
 - **Lamps:** FH1's `dynamicLights2.x` by day is inferred from `TimeOfDayA.xml`, not traced in
   `default.xex`.
-- **Blur:** the sRGB-read state of the disc's sampler is inferred (measured for paint and
-  Lights only). The blend factors of the disc materials are inferred. DSF's `b` (the engine's
-  per-wheel `.y`) is not traced.
-- **Blur:** chrome rims need a rotational mean of the drawn colour with reflection, not the
-  albedo.
+- **Blur:** the blend factors of the disc materials are inferred. DSF's `b` (the engine's
+  per-wheel `.y`) is not traced. (The sRGB-read state of the disc's sampler is now
+  confirmed-static via `Driver.exe` `0xbc017e` and `dwCaps = 0x409008` on vanilla `SpokeDisc`,
+  `GLOBAL_Tyre`, and 150/150 host chassis textures.)
+- **Blur:** on mixed-material rims, GPCH 120's single `tex.g(r)` cannot separate radial specular
+  and reflection profiles, and `SpokeDisc_LOD1` samples cubemap `00122b6970fa1227` rather than
+  `Lights_LOD1`'s live spherical env map.

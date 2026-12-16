@@ -260,9 +260,57 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     map, since they share the slot). Under Forza's map 301 of 638 discs had vertices clamped at
     the picture's edge, and the slot's radius was 0.47 / 0.50 / 0.60 (p10/50/90) of the
     disc's. UV1 stays the per-LOD vanilla map, for the shared SpokeDisc.
-  - **Green** stays `red x WHEEL_BLUR_GLOSS` (0.44, `TODO(fit, #700)`). Its specular has no
-    intensity, so green is the intensity, and one green also scales the reflection. No one
-    green carries both of the rim's terms (#700).
+  - **Green & disc material parameters** (#700, replaces the fitted `WHEEL_BLUR_GLOSS` 0.44):
+    confirmed-static via `Driver.exe` `0xbc017e` (`DDS_HEADER.dwCaps & 0x8000` ->
+    `SamplerStateCache::Flush` `D3DSAMP_SRGBTEXTURE = 0x0B` at `0xbc3b2c`), vanilla `SpokeDisc`
+    (`0012622354a4c428`), `GLOBAL_Tyre` (`00122b7bf7fa1227`), and all 150/150 vanilla host chassis
+    textures set `dwCaps = 0x409008` (sRGB=True, copied via `template` into every port's atlas
+    DDS), so GPCH 114/120 decodes `tex.r`, `tex.g`, `tex.b` from sRGB to linear (while `Chassis`
+    `tex.a` stays linear). GPCH 120's specular term is
+    `max(R.V, 0.0001)^g_hSpecularPower x tex.g x s_LightSpecularColour x dirAmount` (where
+    `dirAmount = shadow x (1 + g_vDirectionalOcclusionAmount (ao - 1))` is the scalar directional
+    shadow/occlusion factor). `dsf_materials.wheel_blur_gloss` runs after `_plan_gloss` so every
+    rim and rotor triangle carries its actual drawn DSF material (`GlossMaterial` GPCH 155, host
+    `Chassis` GPCH 133 `0.03 x tex.a x (R.V)^24`, or `GLOBAL_Tyre` GPCH 104 `TYRE_SWATCH_GREEN`:
+    rim 190, inner 5, chrome 239, rotor disc 58 / hub 5):
+    - `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias`, and `g_hReflectionAmount`: discrete
+      solid-angle L2 fit (41-point trapezoidal quadrature over `mu = N.V in [0, 1]`, 99 candidate
+      knees; converges within `0.00113` relative RMSE and `0.0005` hemispherical mean against a
+      4001-point / 1000-knee reference) of GPCH 120's `A_tot x max(F_min, 1 - mu + bias)` to the
+      rim's area-weighted reflection curve, then `A_disc = A_tot / G_tot` from the sRGB-quantized
+      disc green;
+    - per-ring linear green `g(r) = S_tot x (K_spec E(r) + K_refl R_hem(r)) / L_tot` (ClearDay
+      confirmed-runtime `s_LightSpecularColour` `(40, 39.125, 30.194)` Rec. 709 luma
+      `38.6662068`, `g_vDirectionalOcclusionAmount = 0.66` -> `K_spec = 12.953179278`;
+      `g_vecShadowModifier = (0.638, 0.112, 0.25)`, `g_fTexMul2.z = 3.0`, wheel open sky `0.5`,
+      and SSIC cubemap `00122b6970fa1227` linear luma `0.2126` -> `K_refl = 0.331483794`). For
+      reflection-dominated chrome rims whose specular mean `S_tot` lies below DXT5's 6-bit RGB565
+      green LSB (`g6 = 1 -> 4/255`; 4 cars: `FOR_F350SuperDuty_08`, `VW_Beetle_66`, `VW_BEETLE_68`,
+      `GMC_Vandura_83`), `g(r)` follows the radial reflection profile normalized to `<= 1.0`
+      (preventing ring clipping) and scaled so it clears the DXT5 floor while conserving
+      hemispherical specular flux within `VANILLA_MAX_SPECULAR_POWER = 1500.0` (the highest
+      `g_hSpecularPower` shipped on vanilla vehicle materials: `GLOBAL_Chassis(_LOD1)` and
+      `GLOBAL_Glass(_LOD1)`). Low representable specular-only inputs without reflection stay on
+      the specular path;
+    - `g_hSpecularPower = min(1500.0, max(1.0, G_tot / E_tot - 1))` computed against the quantized
+      disc green `G_tot` (exact hemispherical Phong flux conservation
+      `int (R.V)^p dOmega = 2 pi / (p + 1)`; `1500.0` when `E_tot == 0`), conserving specular flux
+      even when `g(r)` is lifted on the chrome fallback or shifted by sRGB quantization.
+    - **722-car shipping survey (669 custom discs, 0 failures; 624 `gloss_normal`, 38
+      `gloss_chrome`, 6 `tyre_rim`, 1 `chassis`):** total specular flux ratio `0.146 -> 1.000`
+      median (`1.0000..1.0056` min..max across all 667 non-zero-specular cars; worst
+      `FOR_F350SuperDuty_08` `1.0056`); total reflection ratio `1.228 -> 1.000` (`0.153 -> 1.000`
+      on `gloss_chrome`, `0.185 -> 1.000` on `tyre_rim`; RGB565 6-bit endpoint quantization
+      approximation median `1.002`, worst `0.905` on `SAL_S331Supercab_08`); per-ring ClearDay
+      gloss flux error `80.9% -> 0.7%` median (`0.5%..1.0%` p10..p90, max `4.6%`).
+    - **Built packed-atlas verification** (resized DXT5-compressed exterior atlas, bilinear-sampled
+      directly from built `dngvehicles.sp`, before -> after):
+      - `FOR_FocusRS500_10`: spec `0.027 -> 0.930`, refl `1.184 -> 0.935`
+      - `NIS_370Z_10`: spec `0.094 -> 0.937`, refl `1.339 -> 0.950`
+      - `FER_250GT_60`: spec `0.802 -> 0.918`, refl `0.277 -> 0.963`
+      - `FOR_F350SuperDuty_08`: spec `26.81 -> 0.950`, refl `0.072 -> 0.956`
+      - `VW_Beetle_66`: spec `326.95 -> 0.911`, refl `1.230 -> 0.870`
+      - `POR_Cayenne_12`: spec `0.086 -> 0.976`, refl `0.173 -> 0.976`
   - 53 roster cars without a wheel archive keep the shared `SpokeDisc` (and the host's colour)
     with the rim's sky. `--no-wheel-blur` disables the disc.
 - **Isolated sky-rule roster survey** (`tools/re/blur_sky_survey.py`, 722 cached cars, 669 with a
@@ -300,8 +348,14 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
   The LP700-4's rear part (albedo 1.30 on both builds) shows a residual: a split car's two
   parts share one ramp, computed with the front rotor.
 - **Residuals:** the direct term's `N.L` (flat disc normals against the rim's); per-ring chroma
-  reduced to one `C` per car; chrome rims are reflection-dominated, but M takes their albedo; the
-  green (#700); one ramp for split front and rear parts.
+  reduced to one `C` per car; on mixed-material/two-tone rims GPCH 120's single `tex.g(r)`
+  cannot split specular and reflection radially (total specular, total reflection, and per-ring
+  total gloss flux are conserved; radial split residual median 33% on reflection, 1.6% on
+  specular); GPCH 120's piecewise-linear Fresnel approximates Schlick to 8.5% median relative
+  RMSE (2.0% chrome, 0.0% `GLOBAL_Tyre`); the 2 zero-specular chrome rims (`GMC_Vandura_83`,
+  `VW_BEETLE_68`) keep a tiny narrow (`p = 1500`; `1.39%` on `VW_BEETLE_68` and `0.66%` on
+  `GMC_Vandura_83` of ClearDay reflection flux) specular lobe because GPCH 120 lacks a
+  `g_hSpecularIntensity` uniform; one ramp for split front and rear parts.
 - **Cost & verification:** ~48 KB/car (+24–32 KiB full, +16–20 KiB ext), +2 mask-4 SBMCs (max
   123 vs vanilla 129), mean atlas scale 0.992 (unchanged on 46/72). Confirmed in game at 0, 15,
   35, 60 mph (250 GTO, Carlton, 370Z, Veyron SS, Huayra vs vanilla 227).
@@ -820,12 +874,12 @@ limit), **tooling** (surveys/checks only).
 | Body sky (#597) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | single-sided BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, and 8 matched cockpits ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
 | Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
 | Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
+| Blur disc texel green & params (#700) | `WHEEL_BLUR_GLOSS` 0.44 x red; cloned vanilla `SpokeDisc` params unchanged | per-ring linear `tex.g(r)` + cloned MACO's `g_hSpecularPower`, `g_hReflectionAmount`, `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias` (`wheel_blur_gloss`) | GPCH 120 shader + `Driver.exe` `0xbc017e` -> `0xbc3b2c` sRGB decode + rim's own drawn `GlossMaterial` / `Chassis` / `GLOBAL_Tyre` terms ("Speed blur") |
 
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| Blur disc texel green (`dsf_materials.WHEEL_BLUR_GLOSS`) | 0.44 x red | fitted | the vanilla disc's ratio of means; one green scales the disc program's specular (no intensity) and reflection, which the rim's Chassis / gloss terms don't map onto ("Speed blur") | #700 |
 | `ROTOR_RING` fallback | 0.6 of rotor radius | fitted | 962 axles without a confirmed joint. No gap in centroid radii | #524 |
 | Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | LOD0 sampler and colour response untraced | #524 |
 | `plain_rotor` hat radius fallback | 0.85 x ring inner radius | fitted | 157 simplified axles without a confirmed joint | #524 |
@@ -857,9 +911,6 @@ limit), **tooling** (surveys/checks only).
 
 1. **Brake calipers (#212):** Unconverted; exterior entry lacks hub parts/LOD links to carry
    non-spinning steering calipers.
-2. **Blur disc green (#700):** the disc's specular and reflection mask is still red x 0.44.
-   Deriving it from the rim's gloss needs the disc copy's material parameters chosen against
-   the rim's Chassis or gloss terms ("Speed blur").
-3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
-4. **Brake rotor materials/geometry (#524):** Trace car-specific LOD0 texture sampling and
+2. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
+3. **Brake rotor materials/geometry (#524):** Trace car-specific LOD0 texture sampling and
    replace the fitted swatches, fallback split and hat radius, and 2000-triangle budget.
