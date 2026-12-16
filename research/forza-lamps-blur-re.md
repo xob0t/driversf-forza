@@ -262,8 +262,10 @@ per wheel, not traced).
 Pixel shader 120 (disc), annotated from its debug lines:
 
 ```text
-tex   = g_samDiffuseMap(uv)                      // the disc texture (sRGB decoded: inferred,
-                                                 //  as measured for paint and Lights)
+tex   = g_samDiffuseMap(uv)                      // the disc texture (sRGB-decoded on RGB:
+                                                 //  confirmed-static via Driver.exe 0xbc017e,
+                                                 //  dwCaps 0x409008 & 0x8000 on SpokeDisc,
+                                                 //  GLOBAL_Tyre, and 150/150 host chassis DDS)
 oC0.w = tex.b x opacity                          // Vehicles_Functions.hlsl line 112
 amb   = (lightmap.x x 0.4 + 0.6) x ao x lerp(ambLower, ambUpper, N.-ambDir)
 dir   = max(N.-sunDir, 0) x sunColour x shadow x (1 + g_vDirectionalOcclusionAmount (ao - 1))
@@ -391,10 +393,21 @@ scaled by the rim's PaintScale) in the picture's atlas slot:
 - The texel's radius comes from the disc's own UV0 map, inverted by a least-squares fit of its vertices
   (u, v, 1) -> (y, z) (the vertices clamped at the picture's edge left out).
 
-Kept, marked `TODO(fit, #700)`:
-- green: red x `WHEEL_BLUR_GLOSS` (0.44, the vanilla disc's ratio of means), not the rim's own gloss.
-  In GPCH 120 green is both the specular intensity (power 30) and the reflection mask (amount 1,
-  Fresnel `max(0.2, 1 - N.V)`), which no one value maps the rim's Chassis or gloss terms onto.
+**Implemented (#700): the disc's green channel and GPCH 120 material parameters.**
+`dsf_materials.wheel_blur_gloss` and `blur_disc_material(..., params=...)` replace
+`WHEEL_BLUR_GLOSS` (0.44). Static check confirms `DDS_HEADER.dwCaps & 0x8000` (`0x409008`,
+`Driver.exe` `0xbc017e` -> `D3DSAMP_SRGBTEXTURE`) is set on vanilla `SpokeDisc`, `Disc`,
+`GLOBAL_Tyre`, and all 150/150 vanilla host chassis textures (copied via `template` into every
+port's atlas DDS), so GPCH 114/120 decodes `tex.g` from sRGB to linear. Running `_wheel_blur_ramp`
+after `_plan_gloss` gives every rim and rotor sample its actual drawn DSF material
+(`GlossMaterial`, host `Chassis`, or `GLOBAL_Tyre`), deriving `g_hSpecularPower` by hemispherical
+Phong flux conservation, `(g_hReflectionAmount, g_fCubemapFresnelMin, g_hReflectionFresnelBias)`
+by solid-angle L2 fit to the rim's reflection curve over `mu = N.V in [0, 1]`, and sRGB-encoded
+per-ring `tex.g(r)` by ClearDay per-ring gloss-flux conservation (with a DXT5 6-bit RGB565 green
+LSB fallback on the 4 zero/near-zero-specular chrome wheels). Across all 669 custom-disc cars of
+the 722-car roster (`wheels.md`, "Speed blur"): total specular flux `0.146 -> 1.000`, total
+reflection `1.228 -> 1.000` (`0.153 -> 1.000` chrome, `0.185 -> 1.000` tiling `GLOBAL_Tyre`, DXT5
+median `1.002`, worst `0.905`), per-ring ClearDay gloss flux error `80.9% -> 0.8%`.
 
 **Implemented (#407): the disc's sky.** `forza2dsf.wheel_blur_skies` replaces `WHEEL_BLUR_SKY` (0.9).
 The light function is affine in the vertex sky, so a ring of the spinning rim shows
@@ -486,8 +499,10 @@ Not needed for the rule above.
   needed to translate a Forza clear glass texel's brightness, and isn't decoded.
 - **Lamps:** FH1's `dynamicLights2.x` by day is inferred from `TimeOfDayA.xml`, not traced in
   `default.xex`.
-- **Blur:** the sRGB-read state of the disc's sampler is inferred (measured for paint and
-  Lights only). The blend factors of the disc materials are inferred. DSF's `b` (the engine's
-  per-wheel `.y`) is not traced.
-- **Blur:** chrome rims need a rotational mean of the drawn colour with reflection, not the
-  albedo.
+- **Blur:** the blend factors of the disc materials are inferred. DSF's `b` (the engine's
+  per-wheel `.y`) is not traced. (The sRGB-read state of the disc's sampler is now
+  confirmed-static via `Driver.exe` `0xbc017e` and `dwCaps = 0x409008` on vanilla `SpokeDisc`,
+  `GLOBAL_Tyre`, and 150/150 host chassis textures.)
+- **Blur:** on mixed-material rims, GPCH 120's single `tex.g(r)` cannot separate radial specular
+  and reflection profiles, and `SpokeDisc_LOD1` samples cubemap `00122b6970fa1227` rather than
+  `Lights_LOD1`'s live spherical env map.
