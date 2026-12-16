@@ -993,7 +993,7 @@ strictly grouped-LOO, matched-`settle_wheels` (`0.000 mm` `p30`/`p599` delta on 
 dyno + lifted handbrake (`Space+Right:0.4,None:3.5`) + power-drift recovery
 (`Up+Space+Right:0.6,Up+Right:0.6,Up+Left:1.2,Up:5.0`) on VM 1. Both straight-line
 (`dyno.analyse()`) and manoeuvre/drift (`dyno.manoeuvre(r, period=an["period"])`) timings use
-each run's measured sample period (`0.008333 s` = 1/120 s on every run): vanilla
+each run's measured sample period (approximately `1/120 s`, `0.008262..0.008360 s`): vanilla
 (`vm1-20261216-132151`); `304` (`{228}`), `306` (`{274, 275}`), `307` (`{173}`)
 (`vm1-20261216-151851` before / `vm1-20261216-150943` after); `305` (`{143}`), `308`
 (`{252}`), `309` (`∅`) (`vm1-20261216-154643` before / `vm1-20261216-161548` after):
