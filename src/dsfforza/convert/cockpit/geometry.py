@@ -150,7 +150,7 @@ CABIN_PAINT_SCALE: dict[str, tuple[str, float]] = {
 CARBON_FIBER_COLORS = ((0.05, 0.05, 0.05), (0.10, 0.10, 0.10))  # cockpit_carbon_fiber, carbon_fiber{,2,3}
 CARBON_FIBER2_COLORS = ((0.20, 0.20, 0.20), (0.30, 0.30, 0.30))  # cockpit_carbon_fiber{2,3} (Normal.xml)
 # Confirmed-static (FH1 0xaca1c/0xad508, FM4 0x2e078, verified to 2.2e-16 via xenos.Machine):
-# carbonFiber.xds (64x64 DXT5) splits pixels 50/50 on alpha > 0.5 (2048/4096 tangent T,
+# carbonFiber.xds (64x64 DXT5) splits pixels 50/50 on alpha >= 0.5 (2048/4096 tangent T,
 # 2048/4096 bitangent B); direct diffuse uses lerp(c1, c2, 0.5 + 0.5*(V.w)) (mean 0.5 over
 # the 50/50 weave halves and symmetric tangent azimuths), while ambient uses c1 alone.
 # Exact full-sphere projected-area (N.V > 0) L2 projection onto a single flat diffuse albedo

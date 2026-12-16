@@ -1673,7 +1673,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   linear CTAB default `StitchColor=0.70` vs sRGB XML overrides, `cockpit_wood`
   `0xac154`/`0x2d740` `PaintScale=0.25` × `wood.xds`, `cockpit_carbon_fiber`
   `0xaca1c`/`0x2e078` 0.05/0.10 and `cockpit_carbon_fiber{2,3}` `0xad508`/`0xadff4`
-  0.20/0.30 (verified to `2.2e-16` with `xenos.Machine`: `carbonFiber.xds` `alpha > 0.5`
+  0.20/0.30 (verified to `2.2e-16` with `xenos.Machine`: `carbonFiber.xds` `alpha >= 0.5`
   splits 2048/4096 pixels 50/50 between tangent `T` and bitangent `B`, direct diffuse
   uses `lerp(c1, c2, 0.5 + 0.5*(V·w))` while ambient uses `c1` alone; exact full-sphere
   projected-area L2 projection in DSF ClearDay lighting gives `CARBON_FIBER_MIX = 0.36585913`,

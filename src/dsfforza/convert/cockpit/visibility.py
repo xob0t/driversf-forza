@@ -263,7 +263,8 @@ NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
 #   = 1 + (-1.7) = -0.7 (|dx| <= 0.10 m, |dy| <= 0.07 m, |dz| <= 0.10 m).
 # - 0x005b8a3e..0x005b8b06: speed pullback shifts backward (-forward = +z Forza)
 #   by p542 * speed_frac * (1 - look_frac) on top of sway; across 150 vanilla hosts
-#   p542 is 0.125..0.275 m (default 0.20 m, 15 hosts > 0.20 m, max 0.275 m on host 286).
+#   p542 is 0.125..0.275 m (default 0.20 m, 12 hosts > 0.20 m; with 3 more via p583,
+#   15 hosts have max(p542, p583) > 0.20 m, max 0.275 m on host 286).
 # - 0x005b8180..0x005b82a7: sideways look shifts backward by clamp(-look, 0, 1) * p583
 #   (0.0..0.25 m, median 0.20 m), mutually exclusive with speed pullback via (1 - look_frac),
 #   so per-host backward travel is max(p542, p583) combined with G-force sway.
