@@ -425,8 +425,8 @@ def _glob_ci(name: str, pattern: str) -> bool:
 
 def _is_placeholder_stub(section: carbin.Section) -> bool:
     """Turn 10 empty-slot placeholder mesh: every LOD 1 subsection uses the dummy material
-    `<section>_LOD1` (e.g. 8-tri origin cubes on `exhaustLa`/`exhaustRa` of TOY_Camry_07,
-    LAM_ReventonRoadster_09, NIS_Leaf_11 — never a real Forza shader technique)."""
+    `<section>_LOD1` (e.g. 8-tri placeholder meshes on `exhaustLa`/`exhaustRa` of TOY_Camry_07,
+    LAM_ReventonRoadster_09, KEN_T440_12, NIS_Leaf_11 — never a real Forza shader technique)."""
     l1 = [sub for sub in section.subsections if sub.lod == 1]
     return bool(l1) and all(sub.material.lower() == f"{section.name.lower()}_lod1" for sub in l1)
 
@@ -435,7 +435,7 @@ def _apply_exhaust_rule(sections: list[carbin.Section], vis: list[bool]) -> None
     """Rear-bumper-keyed exhaust selection (FM4 0x82906974..0x82906cf8, FH1 0x82daf610..0x82daf990):
     extract the suffix after `bumperR` (7 chars) of the active rear bumper, turn off all
     `exhaust*`, and enable matching L/R (or single centre) exhausts. Skips Turn 10 `<name>_LOD1`
-    placeholder stubs so empty origin boxes never suppress a real `exhausta`, and if no standard
+    placeholder stubs so empty placeholder meshes never suppress a real `exhausta`, and if no standard
     `exhaust[LR]?<suffix|a|>` exists at all, preserves non-upgrade `exhaust*` (e.g. `exhaustaL`/
     `exhaustaR`) rather than blanking the car's only exhausts."""
     names = [s.name for s in sections]
