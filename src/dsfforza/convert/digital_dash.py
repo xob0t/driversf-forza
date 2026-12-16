@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import struct
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -44,8 +45,18 @@ KMH_DIGITS = [(3, k) for k in range(4)]  # km/h digits: dsfcars.asi [dash] write
 STATIC = (5, 0)  # never written: no offset
 DIGIT_PITCH = 23 / 256  # v between digit cells (blank, 0..9)
 GEAR_PITCH = 1 / 7  # v between gear cells (R, 1..6)
-BAR_LIT_FROM = 0.505  # bar columns: lit from this v up, transparent below
-BAR_MAX = 0.49  # largest threshold (rpm at the redline gives 0.5)
+# Bar columns (height H = 512): rest occupies rows 0..255 and lit rows 256..511, placing the
+# boundary at y = 256 (an exact DXT5 4x4 block boundary, zero cross-block colour bleed).
+# With D3D9 bilinear wrap filtering (texel k centre at (k + 0.5) / H) and f16 UV storage
+# (ULP 0.25 texels around 0.5), placing a piece's base v at (BAR_LIT_FROM + 0.5 / H) - min(BAR_MAX, t)
+# with BAR_MAX = 0.5 - 0.5 / H ensures v >= 1.0 / H at rest (zero wrap into row 511) and
+# v + 0.5 >= (256 + 1.0) / H at redline (100% lit, surviving f16 rounding).
+BAR_LIT_FROM = 0.5
+BAR_MAX = 0.5 - 0.5 / 512  # half-texel below DSF's redline offset 0.5 (FUN_00891670)
+# Reflections's DDS sRGB flag: Driver.exe parse_dds_header (0xbc017e) reads bit 15 (0x8000) of
+# DDS_HEADER.dwCaps (offset 0x6c) into desc.is_srgb -> SamplerStateCache::Flush (0xbc3b3c) sets
+# D3DSAMP_SRGBTEXTURE = 1. Set on 14/14 vanilla *_Digital_Dials textures (0x409008 / 0x009000).
+DDS_CAPS_SRGB = 0x8000
 # km per mile: the international mile is 1609.344 m exactly (1959 international yard
 # and pound agreement); dsfcars.asi's km/h digits use the same (mod_dash.cpp kKmhPerMph).
 KMH_PER_MPH = 1.609344
@@ -90,12 +101,15 @@ class DigitalPlan:
 
 
 def dxt5_dds(width: int, height: int, rgba: bytes | bytearray, template: bytes | None = None) -> bytes:
-    """A single-mip DXT5 DDS (the vanilla digital textures are DXT5/DXT1; a single
-    mip is never dropped by the texture-quality setting and keeps the cells and
-    bar columns from bleeding into each other)."""
+    """A single-mip sRGB DXT5 DDS (the vanilla digital textures are DXT5/DXT1 with
+    dwCaps bit 15 = 0x8000 set so Driver.exe enables D3DSAMP_SRGBTEXTURE; a single mip
+    is never dropped by texture-quality and keeps cells and bar columns from bleeding)."""
     from dsfforza.formats.dds import dds_file
 
-    return dds_file(rgba, width, height, 1, template)
+    raw = bytearray(dds_file(rgba, width, height, 1, template))
+    (caps,) = struct.unpack_from("<I", raw, 0x6C)
+    struct.pack_into("<I", raw, 0x6C, caps | DDS_CAPS_SRGB)
+    return bytes(raw)
 
 
 VANILLA_STRIDE = 16  # the Volt's digital buffer: s0 position 4 x i16, s8 4 x f16 (u, v, id, comp)
@@ -196,6 +210,8 @@ TEXTURE_SIZE = (512, 512)
 RT_W, RT_H = 1280, 720  # the scene's presentation (render-target) size
 SCALE = 2  # render-target pixels are drawn this many texels wide before fitting
 RPM_STEPS = 40  # rpm thresholds tried for the bar pieces (0 .. the scene's tach full scale)
+# TODO(fit, #506): RPM-piece discretization heuristics below stay until a scene-graph
+# extraction handles both discrete opacity segments and continuous rotating/sliding/UV masks.
 LIT_DIFFERENCE = 0.06  # a pixel is lit when its colour moved this far from the rest state
 MAX_BAR_COLUMNS = 16  # bar columns at most (rarer colour sequences fold onto these)
 PALETTE = 12  # flat colours of the bar pieces (one texture column each)
@@ -205,14 +221,9 @@ CELL_MARGIN = 2  # texels kept clear round each digit/gear cell
 # are stored in 1/4096 m (0.24 mm) steps, so layers sit 0.8 mm apart or more.
 PIECE_LIFT = 0.0008
 DIGIT_LIFT = 0.0016
-# Bar pieces are cells this size (m) at the least, each with its pixels' mean colours.
-# Forza's bars have detail finer than a screen pixel (the S2000's arc is radial stripes
-# 1 to 2 render-target pixels wide, 0.27 mm). Drawn as pieces, those were thinner than
-# the 0.24 mm position step and than a pixel, and shimmered as the head camera moved.
-# 1 mm is about a pixel in the cockpit view at 1600 x 900 (the S2000's
-# 255 mm display spans 340 pixels) and 4 position steps; the vanilla Zonda's rpm
-# segments are 1.6 mm at their thinnest. Coarser cells (1.5 mm) shimmered no less and
-# blurred the Viper 2013's fan more.
+# TODO(fit, #506): bar-piece cell/segment/static-detail thresholds below are tuned on
+# S2000, GranTurismo S, Viper 2013, and Zonda Cinque; keep until scene-graph extraction
+# replaces pixel-diff segmentation.
 PIECE_SIZE = 0.001
 CELL_SHOWN = 0.9  # share of a cell on the displays' triangles for it to be drawn
 EDGE_SHOWN = 0.6  # share of an edge piece's box on the display
@@ -224,16 +235,6 @@ STATIC_DETAIL = 0.2  # rest luminance (0..1) off the bar's that makes a never-li
 STATIC_SHARE = 0.05  # share of a cell that may be static detail for it to be drawn
 CELL_BLUR = 0.4  # cell colours are blurred first, by a Gaussian this many cells wide (sigma)
 CHANGES = 2  # colour changes per pixel the rpm makes (rest -> lit -> warning)
-# The digital dials draw their texel unlit (shader program 163 has no light term) in a
-# dim, lit cabin, and the game's tone curve flattens bright texels: the Panoz's face at
-# texel luminance 157 shows at 205, at 108 still at 181 (runs vm1-20261028-124014,
-# -124528). Vanilla digital textures are dark screens with bright glyphs (backgrounds at
-# median luminance 0 to 47); Forza's LCD scenes are often pale (Panoz, Acura ARX, Devon:
-# 120 to 190) and the LFA's ring is white. The whole texture is scaled down until the
-# displays' mean luminance is at most the brightest vanilla background and their 95th
-# percentile at most:
-DISPLAY_MEAN_LUMINANCE = 48.0
-DISPLAY_PEAK_LUMINANCE = 160.0
 SPEED_SLOTS = 3  # digits laid out for the speed readout (units, tens, hundreds)
 GEAR_CHARS = "R123456"  # g_fDigiData gear: 0 = reverse, then 1..6 (no neutral in DSF)
 BLANK_TEXT = (  # readouts DSF has no value for: drawn empty
@@ -899,7 +900,11 @@ def _layer(dash, element: int, view, only=None):
     return np.asarray(ds.render(dash, RT_W * SCALE, keep=lambda i: i == element, only=only, alpha=True, view=view))
 
 
-NEEDLE_ASPECT = 4.0  # a turning element this much longer than wide is a needle, not a cover
+# Roster-wide physical criterion across all 172 turning elements in 415 cached dash scenes:
+# all 13 plain needles have aspect >= 4.91 (4.91..37.39), while all 159 rotating bar covers,
+# masks, and fans (incl. Viper 2013's combined needle+fan at 2.98 and 30+ race MFDs at 3.18)
+# have aspect <= 3.18.
+NEEDLE_ASPECT = 4.0
 NEEDLE_SAMPLES = 12  # poses the needle fit samples, up to full scale
 NEEDLE_LIFT = 0.0025  # m towards the eye: a converted needle over the display
 NEEDLE_METERS = {"METER_TACH": "tach", "METER_SPEED": "speed"}
@@ -1341,10 +1346,13 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     meters = [k for k in RPM_METERS if dash.bound(k) is not None]
     frame_drawables = [[d for d in dash.drawables() if keep_rpm(d[-2])]]
     if meters:
+        shift_ref = ds.SHIFT_LIGHTS_REDLINE_FRAC * max(1.0, redline)
         for rpm in steps:
             _rest_state(dash, tach_max)
             for key in meters:
-                dash.progress(key, rpm / tach_max)
+                # Confirmed-static (FM4 0x82369a38, FH1 0x826ae994): SHIFT_LIGHTS uses rpm / (0.9 * redline);
+                # clamped to 1.0 on PROGRESS so lights stay lit cleanly up to redline instead of blinking.
+                dash.progress(key, rpm / shift_ref if key == "METER_SHIFT_LIGHTS" else rpm / tach_max)
             frame_drawables.append([d for d in dash.drawables() if keep_rpm(d[-2])])
         _rest_state(dash, tach_max)
     # Free ss=2 layers cached during base/needle renders before the ss=1 RPM sweep.
@@ -1545,6 +1553,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         col_of = {s_idx: k for k, s_idx in enumerate(signatures)}
         runs = cell_runs(g_step[0], sig_img, lit)
         pieces, shared = 0, {}  # shared: rt point -> its Forza point, the same for every piece
+        lit_v = BAR_LIT_FROM + 0.5 / H  # centre of first lit texel (row 256)
         for i, row in enumerate(runs):
             y0, y1 = uy0 + i * cell_px, uy0 + (i + 1) * cell_px
             for run in row:
@@ -1555,7 +1564,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 p = patch_for((x0 + x1) / 2, (y0 + y1) / 2)
                 if p is None:
                     continue
-                v = BAR_LIT_FROM - min(BAR_MAX, 0.5 * steps[k] / max(1.0, redline))
+                v = lit_v - min(BAR_MAX, 0.5 * steps[k] / max(1.0, redline))
                 u = (bar_x + col_of[s_idx] * COLUMN + COLUMN / 2) / W
                 above, below = run_outline(runs, i, run)
                 rt = [(float(ux0 + e * cell_px), float(y0)) for e in above]
@@ -1571,7 +1580,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             p = patch_for(sum(q[0] for q in rt) / len(rt), sum(q[1] for q in rt) / len(rt))
             if p is None:
                 continue
-            v = BAR_LIT_FROM - min(BAR_MAX, 0.5 * steps[e_steps[0]] / max(1.0, redline))
+            v = lit_v - min(BAR_MAX, 0.5 * steps[e_steps[0]] / max(1.0, redline))
             u = (bar_x + col_of[int(s_idx)] * COLUMN + COLUMN / 2) / W
             corners = [p.point(x, y, PIECE_LIFT) for x, y in rt]
             fan = [(0, i, i + 1) for i in range(1, len(rt) - 1)]
@@ -1582,7 +1591,8 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         report["bar_segments"] = len(segments)
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
-    # Dim pale and glaring displays (DISPLAY_MEAN_LUMINANCE); dark ones stay as they are.
+    # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
+    # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
     big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
     if big.any():
         lum = (
@@ -1591,14 +1601,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             @ np.array([0.299, 0.587, 0.114], np.float32)
             * 255
         )
-        mean, peak = float(lum.mean()), float(np.percentile(lum, 95))
-        gain = min(1.0, DISPLAY_MEAN_LUMINANCE / max(1.0, mean), DISPLAY_PEAK_LUMINANCE / max(1.0, peak))
-        report["luminance"] = [round(mean, 1), round(peak, 1)]
-        if gain < 1.0:
-            texels = np.frombuffer(bytes(plan.rgba), np.uint8).reshape(-1, 4).copy()
-            texels[:, :3] = np.clip(texels[:, :3] * gain + 0.5, 0, 255).astype(np.uint8)
-            plan.rgba = bytearray(texels.tobytes())
-            report["gain"] = round(gain, 3)
+        report["luminance"] = [round(float(lum.mean()), 1), round(float(np.percentile(lum, 95)), 1)]
     plan.report = report
     plan.needles = found
     plan.patches = patches

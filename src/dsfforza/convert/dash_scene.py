@@ -22,6 +22,9 @@ from dsfforza.formats import anark, xds
 from dsfforza.formats.anark import h24
 
 PRES_W, PRES_H = 1280, 720
+# Confirmed-static (FM4 0x820323a8 via CDigitalGauge::Update 0x82369a78; FH1 0x82043938 via 0x826ae9cc):
+# CShiftLights::SetProgress receives rpm / (0.9 * redline); > 1.0 plays FLASH, <= 1.0 scrubs PROGRESS.
+SHIFT_LIGHTS_REDLINE_FRAC = 0.9
 
 P = {
     name: h24(name)
@@ -298,15 +301,20 @@ class Dash:
         return self.resolve(self.S[idx])
 
     def number(self, key: str) -> float:
+        """Read a numeric UIContract property using its BGF key type nibble: FM4 0x82d3aa80
+        masks property hashes to 27 bits and stores the type in (key >> 27) & 0xF (top >> 3):
+        1 = signed int32 (GetLong_inner 0x82354f70), 3 = float32 (GetFloat_inner 0x822e4568)."""
         v = self.field(key)
         if not v:
             return 0.0
-        _, raw = v
-        x = u32(raw)
-        if x < 0x01000000:
-            return float(x)
-        y = f32(raw)
-        return 0.0 if math.isnan(y) else y
+        top, raw = v
+        kind = (top >> 3) & 0xF
+        if kind == 1:
+            return float(struct.unpack(">i", raw)[0])
+        if kind == 3:
+            y = f32(raw)
+            return 0.0 if math.isnan(y) else y
+        return float(u32(raw))
 
     # -- control
     def set_slide(self, comp: int, name: str, frac: float | None = None, t: float | None = None):
@@ -347,6 +355,7 @@ class Dash:
         kmh=False,
         tach_max_default=10000.0,
         extra_text: dict | None = None,
+        redline: float | None = None,
     ):
         speed = mph * 1.609344 if kmh else mph
         self.text("TEXT_SPEED", f"{speed:.0f}")
@@ -414,16 +423,16 @@ class Dash:
                 self.set_slide(c, "ON" if lights else "OFF")
         sl = self.bound("METER_SHIFT_LIGHTS")
         if sl is not None and self.behaviours.get(sl) == "SHIFT_LIGHTS":
-            # TODO(fit, #506): the lights cover the top 35 % of the tach range, then flash (FLASH
-            # slide). The SHIFT_LIGHTS behaviour's props are undecoded.
-            frac = (rpm / tmax - 0.60) / 0.35
-            if frac >= 1.0 and self.set_slide(sl, "FLASH", t=150.0):
-                self.log.append(f"METER_SHIFT_LIGHTS -> {self.ename(sl)} FLASH")
+            # Confirmed-static (FM4 CDigitalGauge::Update 0x82369a38..0x82369a88 + CShiftLights::SetProgress
+            # 0x826373c8; FH1 0x826ae994..0x826ae9e0 + 0x827d82b0): frac = rpm / (0.9 * redline);
+            # > 1.0 plays FLASH, <= 1.0 scrubs PROGRESS at frac.
+            shift_ref = redline if redline and redline > 0 else tmax
+            frac = rpm / (SHIFT_LIGHTS_REDLINE_FRAC * shift_ref) if shift_ref > 0 else 0.0
+            if frac > 1.0 and self.set_slide(sl, "FLASH", frac=0.5):
+                self.log.append(f"METER_SHIFT_LIGHTS -> {self.ename(sl)} FLASH (frac {frac:.3f})")
             else:
                 self.set_slide(sl, "PROGRESS", frac=frac)
-                self.log.append(
-                    f"METER_SHIFT_LIGHTS -> {self.ename(sl)} PROGRESS fraction {max(0, min(1, frac)):.2f} (guessed mapping)"
-                )
+                self.log.append(f"METER_SHIFT_LIGHTS -> {self.ename(sl)} PROGRESS fraction {max(0, min(1, frac)):.3f}")
 
     # -- property evaluation
     def owner(self, i: int) -> int | None:
@@ -1065,14 +1074,19 @@ class Canvas:
         k = 4  # coverage supersampling
         bw, bh = (x1 - x0) * k, (y1 - y0) * k
         c_arr = np.asarray(curved, dtype=np.int8)
-        has_curved = bool((c_arr != 0).any())
+        has_pos_curve = bool((c_arr > 0).any())
+        has_neg_curve = bool((c_arr < 0).any())
         has_straight = bool((c_arr == 0).any())
         cov = None
-        if has_curved:
+        if has_pos_curve or has_neg_curve:
             cov = np.zeros((bh, bw), np.float32)
-            c_mask = c_arr != 0
-            pts_c = (tris_px[c_mask] - np.array([x0, y0], dtype=np.float64)) * k
-            _rasterize_curves_batch(cov, pts_c, uv[c_mask])
+            origin = np.array([x0, y0], dtype=np.float64)
+            if has_pos_curve:
+                c_mask = c_arr > 0
+                _rasterize_curves_batch(cov, (tris_px[c_mask] - origin) * k, uv[c_mask], sign=1)
+            if has_neg_curve:
+                c_mask = c_arr < 0
+                _rasterize_curves_batch(cov, (tris_px[c_mask] - origin) * k, uv[c_mask], sign=-1)
         if has_straight:
             mask = Image.new("L", (bw, bh), 0)
             dr = ImageDraw.Draw(mask)
@@ -1268,14 +1282,16 @@ def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
     return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a)
 
 
-def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray) -> None:
-    """Vectorized Loop-Blinn curve triangle rasterization into `cov` (exact rasterize_curve parity)."""
+def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray, *, sign: int = 1) -> None:
+    """Vectorized Loop-Blinn curve triangle rasterization into `cov` (FM4 Xenos vfont PS
+    0x82215f00 / 0x822166c8: inside where (u*u - v) * sign <= 0)."""
     if not len(pts_c):
         return
-    from dsfforza import _accel
+    if sign > 0:
+        from dsfforza import _accel
 
-    if _accel.dash_curves_raster(cov, pts_c, uv_c):
-        return
+        if _accel.dash_curves_raster(cov, pts_c, uv_c):
+            return
     ch, cw = cov.shape
     ax, ay = pts_c[:, 0, 0], pts_c[:, 0, 1]
     bx, by = pts_c[:, 1, 0], pts_c[:, 1, 1]
@@ -1317,13 +1333,13 @@ def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray
         l1_i, l2_i, l3_i = l1[ins], l2[ins], l3[ins]
         u = l1_i * uv_c[ti, 0, 0] + l2_i * uv_c[ti, 1, 0] + l3_i * uv_c[ti, 2, 0]
         v = l1_i * uv_c[ti, 0, 1] + l2_i * uv_c[ti, 1, 1] + l3_i * uv_c[ti, 2, 1]
-        hit = (u * u - v) <= 0
+        hit = (u * u - v) <= 0 if sign > 0 else (u * u - v) >= 0
         if hit.any():
             h_ins = ins[hit]
             cov[iy[h_ins], ix[h_ins]] = 1.0
 
 
-def rasterize_curve(cov, pts, tuv):
+def rasterize_curve(cov, pts, tuv, *, sign: int = 1):
     x0, y0 = np.floor(pts.min(0)).astype(int)
     x1, y1 = np.ceil(pts.max(0)).astype(int) + 1
     x0, y0 = max(x0, 0), max(y0, 0)
@@ -1341,10 +1357,10 @@ def rasterize_curve(cov, pts, tuv):
     inside = (l1 >= 0) & (l2 >= 0) & (l3 >= 0)
     u = l1 * tuv[0, 0] + l2 * tuv[1, 0] + l3 * tuv[2, 0]
     v = l1 * tuv[0, 1] + l2 * tuv[1, 1] + l3 * tuv[2, 1]
-    # Curve triangles carry (u, v) = (-1, 1), (0, -1), (1, 1): the curve is v = u^2. Which side is
-    # filled follows the triangle's winding (pixel space, y down).
-    f = u * u - v
-    hit = inside & (f <= 0)  # winding-dependent fill made it worse (see NOTES)
+    # FM4 Xenos vfont PS (0x82215f00 / 0x822166c8): d = (u*u - v) * sign <= 0,
+    # where sign = +1 for x > 0 triangles and -1 for x < 0 triangles (VS 0x82216220).
+    f = (u * u - v) * sign
+    hit = inside & (f <= 0)
     cov[y0:y1, x0:x1] = np.maximum(cov[y0:y1, x0:x1], hit.astype(np.float32))
 
 
@@ -1437,34 +1453,47 @@ def sample_bilinear(tex, u, v, clamp=True):
     return out
 
 
-def _glyph_right(g):
-    """Precompute right-half triangles (xy, uv, curved) once per vector font glyph."""
-    cached = getattr(g, "_right_cache", None)
+def _glyph_triangles(g):
+    """Precompute glyph triangles (xy, uv, kind) once per vector font glyph.
+
+    Confirmed-static from FM4 Xenos vfont shaders (VS 0x82216220, PS 0x82215f00 / 0x822166c8):
+    each vertex stores its curve sign in the sign of x (pos.x = |x|, sign = (x > 0) - (x < 0)),
+    and the pixel shader fills where d = (u*u - v) * sign <= 0.
+    - kind ==  0: x > 0 straight interior triangle (all u == 0, all v >= 0 -> d <= 0 everywhere).
+    - kind == +1: x > 0 convex curve triangle (u*u - v <= 0).
+    - kind == -1: x < 0 concave curve/edge triangle (u*u - v >= 0); pure-exterior x < 0 AA fins
+      where all three vertex d = v - u*u >= 0 are dropped (v - u*u is concave, so d >= 0 inside).
+    """
+    cached = getattr(g, "_tri_cache", None)
     if cached is not None:
         return cached
     V = g.verts
     tris = g.tris
     if not len(tris):
         res = (np.empty((0, 3, 2), V.dtype), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
-        g._right_cache = res
+        g._tri_cache = res
         return res
-    keep = V[tris, 0].mean(axis=1) > 0
-    rtris = tris[keep]
-    if not len(rtris):
+    tv = V[tris]  # (T, 3, 4): (x, y, u, v)
+    pos = tv[:, 0, 0] > 0
+    us, vs = tv[:, :, 2], tv[:, :, 3]
+    # For x < 0 (sign = -1), d = v - u*u is concave: if all 3 vertices have d >= 0, no interior pixel has d < 0.
+    neg_keep = (~pos) & ((vs - us * us) < 0).any(axis=1)
+    keep = pos | neg_keep
+    if not keep.any():
         res = (np.empty((0, 3, 2), V.dtype), np.empty((0, 3, 2), V.dtype), np.empty(0, np.int8))
-        g._right_cache = res
+        g._tri_cache = res
         return res
-    rxy = np.ascontiguousarray(V[rtris, :2])
-    ruvs = V[rtris, 2:4]
-    curved = np.zeros(len(rtris), dtype=np.int8)
-    has_u = (V[rtris, 2] != 0).any(axis=1)
-    for idx in np.flatnonzero(has_u):
-        tri = rtris[idx]
-        o = sorted(tri, key=lambda k: V[k, 2])
-        e1, e2 = V[o[1], :2] - V[o[0], :2], V[o[2], :2] - V[o[0], :2]
-        curved[idx] = 1 if e1[0] * e2[1] - e1[1] * e2[0] > 0 else -1
-    res = (rxy, ruvs, curved)
-    g._right_cache = res
+    ktv = tv[keep]
+    kpos = pos[keep]
+    xy = np.empty((len(ktv), 3, 2), dtype=V.dtype)
+    xy[..., 0] = np.abs(ktv[..., 0])
+    xy[..., 1] = ktv[..., 1]
+    uvs = np.ascontiguousarray(ktv[..., 2:4])
+    ku, kv = ktv[..., 2], ktv[..., 3]
+    solid = kpos & (ku == 0).all(axis=1) & (kv >= 0).all(axis=1)
+    kind = np.where(solid, 0, np.where(kpos, 1, -1)).astype(np.int8)
+    res = (xy, uvs, kind)
+    g._tri_cache = res
     return res
 
 
@@ -1478,19 +1507,31 @@ def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v
     tracking = v.get("tracking", p["tracking"])
     halign = int(v.get("horzalign", p["halign"]))
     valign = int(v.get("vertalign", p["valign"]))
+    # Confirmed-static from FM4 VFont vtable 0x820058dc and Font::MeasureChar 0x823555bc..0x82355820:
+    # header[0] = space advance / em (vt[+0x20]), header[1] = nominal em height (14.0, vt[+0x1c/+0x4c]),
+    # missing-glyph fallback advance = 10.0 / header[1] (10.0 at 0x82000e9c).
+    hdr = font.header
+    space_adv = float(hdr[0])
+    missing_adv = 10.0 / float(hdr[1]) if hdr[1] > 0 else space_adv
     glyphs = [font.glyphs.get(ord(c)) for c in text]
-    adv = [g.advance * size if g else 0.30 * size for g in glyphs]
+    adv = [
+        space_adv * size if c in (" ", "\xa0") else (g.advance * size if g is not None else missing_adv * size)
+        for c, g in zip(text, glyphs, strict=True)
+    ]
     width = sum(adv) + tracking * max(0, len(text) - 1)
     x = {0: 0.0, 1: -width / 2, 2: -width}.get(halign, 0.0)
-    # vertical: centre on the digit '8' (glyph mesh extents, right half), a guess
-    ref = font.glyphs.get(ord("8")) or next(iter(font.glyphs.values()))
-    rv = ref.verts[ref.verts[:, 0] >= 0]
-    top, bot = float(rv[:, 1].max()), float(rv[:, 1].min())
-    y = {0: -top * size, 1: -(top + bot) / 2 * size, 2: -bot * size}.get(valign, -(top + bot) / 2 * size)
+    # Confirmed-static from FM4 ComputeAlignOffset (0x8234c890..0x8234c980) + VFont::DrawGlyph (0x82339e90):
+    # vt[+0x3c] = header[9] (hhea_ascender), vt[+0x40] = header[10] (hhea_descender),
+    # vt[+0x48] = header[12] (units_per_em). Baseline offset in Y-up Anark coordinates:
+    # valign 0 (top) = -asc, 1 (middle) = -0.5 * (asc + desc), 2 (bottom) = -desc.
+    em = float(hdr[12]) if len(hdr) > 12 and hdr[12] > 0 else float(font.em)
+    asc = float(hdr[9]) / em
+    desc = float(hdr[10]) / em
+    y = {0: -asc * size, 1: -0.5 * (asc + desc) * size, 2: -desc * size}.get(valign, -0.5 * (asc + desc) * size)
     xy_parts, uv_parts, cv_parts = [], [], []
-    for n, (ch, g, a) in enumerate(zip(text, glyphs, adv)):
-        if g is not None and ch != " " and (only is None or n in only):  # the space glyph holds a big box, not drawn
-            rxy, ruvs, rcv = _glyph_right(g)
+    for n, (ch, g, a) in enumerate(zip(text, glyphs, adv, strict=True)):
+        if g is not None and ch not in (" ", "\xa0") and (only is None or n in only):  # space holds a box, not drawn
+            rxy, ruvs, rcv = _glyph_triangles(g)
             if len(rxy):
                 # Keep V's native dtype (float32 from anark) so x + vx * size matches scalar NumPy 2 rounding.
                 xy = np.empty_like(rxy)

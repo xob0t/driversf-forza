@@ -251,9 +251,137 @@ def test_digit_cells_keep_to_the_display():
 
 
 def test_texture_files():
+    import struct
+
     rgba = bytearray(range(256)) * 64  # 64 x 64 texels
     dxt = dd.dxt5_dds(64, 64, rgba)
     assert dxt[84:88] == b"DXT5" and len(dxt) == 128 + 64 * 64
+    # Driver.exe parse_dds_header (0xbc017e) reads dwCaps bit 15 (0x8000) -> D3DSAMP_SRGBTEXTURE.
+    (caps,) = struct.unpack_from("<I", dxt, 0x6C)
+    assert caps & dd.DDS_CAPS_SRGB
+
+
+def test_bar_column_uv_bounds_and_dxt5_block_alignment():
+    H = dd.TEXTURE_SIZE[1]
+    y_lit = int(math.ceil(dd.BAR_LIT_FROM * H))
+    assert y_lit % 4 == 0  # exact DXT5 4x4 block boundary (no rest/lit bleed)
+    lit_v = dd.BAR_LIT_FROM + 0.5 / H
+    # Piece lighting right at redline (step == redline -> threshold 0.5):
+    v_redline = lit_v - min(dd.BAR_MAX, 0.5)
+    assert v_redline >= 1.0 / H  # at rpm = 0: safely inside row 0..255 (no wrap into row 511)
+    assert v_redline + 0.5 >= (y_lit + 1.0) / H  # at rpm = redline: safely inside lit half
+
+
+def test_dash_number_uses_contract_type_nibble():
+    import struct
+
+    dash = object.__new__(ds.Dash)
+    # Type nibble (top >> 3) & 0xF: 1 = signed int32, 3 = float32 (FM4 0x82d3aa80 / 0x82354f70 / 0x822e4568).
+    dash.contract = {
+        ds.F["TACH_MAX"]: (0x88, struct.pack(">i", 0x02000000)),  # large int >= 2^24
+        ds.F["SPEED_MAX"]: (0x8F, struct.pack(">i", -50)),  # negative signed int32
+        ds.F["OIL_TEMP_MIN"]: (0x98, struct.pack(">f", 1e-40)),  # tiny float whose u32 < 2^24
+        ds.F["OIL_TEMP_MAX"]: (0x99, struct.pack(">f", 260.5)),
+    }
+    assert dash.number("TACH_MAX") == float(0x02000000)
+    assert dash.number("SPEED_MAX") == -50.0
+    assert abs(dash.number("OIL_TEMP_MIN") - 1e-40) < 1e-45
+    assert abs(dash.number("OIL_TEMP_MAX") - 260.5) < 1e-4
+
+
+def test_shift_lights_uses_redline_fraction_and_flash():
+    # Confirmed-static FM4 0x82369a38 / FH1 0x826ae994: frac = rpm / (0.9 * redline); > 1.0 plays FLASH.
+    dash = object.__new__(ds.Dash)
+    dash.E = [
+        anark.Elem(0, 0, 0, -1, 0, 0, 0, 0, 0, []),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0, 0, 0, []),
+    ]
+    dash.S = ["parent.Shift"]
+    dash.objs = {1: anark.Obj(7, 1, "Shift", 0, {})}
+    dash.nodes = {}
+    dash.children = {0: [1]}
+    dash.slides = {1: [{"name": "Master", "dur": 0}, {"name": "PROGRESS", "dur": 1000}, {"name": "FLASH", "dur": 600}]}
+    dash.contract = {
+        ds.F["TACH_MAX"]: (0x88, (10000).to_bytes(4, "big")),
+        ds.F["METER_SHIFT_LIGHTS"]: (0xA8, (0).to_bytes(4, "big")),
+    }
+    dash.behaviours = {1: "SHIFT_LIGHTS"}
+    dash.comp_state = {1: (1, 0.0)}
+    dash.text_override = {}
+    dash.log = []
+
+    dash.apply_state(rpm=3600.0, redline=8000.0)
+    assert dash.comp_state[1][0] == 1  # PROGRESS
+    assert abs(dash.comp_state[1][1] - 500.0) < 1e-6  # 3600 / (0.9 * 8000) = 0.5 -> 500 ms
+
+    dash.apply_state(rpm=7200.0, redline=8000.0)
+    assert dash.comp_state[1] == (1, 1000.0)  # frac == 1.0 -> end of PROGRESS
+
+    dash.apply_state(rpm=7201.0, redline=8000.0)
+    assert dash.comp_state[1] == (2, 300.0)  # frac > 1.0 -> FLASH midpoint (0.5 * 600 ms)
+
+
+def test_vfont_concave_curves_and_header_metrics():
+    # Concave curve triangle (x < 0 -> sign = -1): pos.x = |x|, inside where u*u - v >= 0.
+    # Pure-exterior x < 0 AA fin (u = 0, v = 1 -> d = v - u^2 = +1 >= 0 everywhere) is dropped.
+    verts = np.array(
+        [
+            # Convex curve (x > 0): (-1,1), (0,-1), (1,1) -> filled where u^2 - v <= 0 (near chord y=0)
+            [0.05, 0.0, -1.0, 1.0],
+            [0.25, 1.0, 0.0, -1.0],
+            [0.45, 0.0, 1.0, 1.0],
+            # Concave curve (x < 0): mirrors onto x in [0.55, 0.95], filled where u^2 - v >= 0 (near apex y=1)
+            [-0.55, 0.0, -1.0, 1.0],
+            [-0.75, 1.0, 0.0, -1.0],
+            [-0.95, 0.0, 1.0, 1.0],
+            # Pure-exterior AA fin (x < 0): u = 0, v >= 0 -> d = v >= 0 -> dropped
+            [-0.10, 0.0, 0.0, 0.0],
+            [-0.20, 0.5, 0.0, 1.0],
+            [-0.30, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    tris = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], dtype=np.int64)
+    g = anark.Glyph(ord("0"), 1.0, verts, tris, (0.0, 0.0, 0.0))
+    xy, _uv, kind = ds._glyph_triangles(g)
+    assert len(xy) == 2 and (xy[..., 0] >= 0).all()
+    assert kind.tolist() == [1, -1]  # convex +1, concave -1, exterior fin dropped
+
+    # Rasterize both triangles: convex fills chord side (y near 0), concave fills apex side (y near 1)
+    cov_pos = np.zeros((40, 40), dtype=np.float32)
+    cov_neg = np.zeros((40, 40), dtype=np.float32)
+    pts = np.array([[0.0, 0.0], [20.0, 40.0], [40.0, 0.0]], dtype=np.float64)
+    uv = np.array([[-1.0, 1.0], [0.0, -1.0], [1.0, 1.0]], dtype=np.float32)
+    ds._rasterize_curves_batch(cov_pos, pts[None], uv[None], sign=1)
+    ds._rasterize_curves_batch(cov_neg, pts[None], uv[None], sign=-1)
+    assert cov_pos[4, 20] == 1.0 and cov_pos[32, 20] == 0.0
+    assert cov_neg[4, 20] == 0.0 and cov_neg[32, 20] == 1.0
+
+    # Vertical alignment & space/missing-glyph advance from VFont header (FM4 0x8234c890 / 0x823557a0):
+    # header[0]=0.25 space, header[1]=14.0 em height, header[9]=1500 asc, header[10]=-500 desc, header[12]=2000 em
+    # -> asc=0.75, desc=-0.25 -> valign 0: -0.75, valign 1: -0.25, valign 2: +0.25
+    hdr = (0.25, 14.0, 0.7, 8, 1500, 500, 1500, -500, 0, 1500, -500, 0, 2000, 32)
+    vf = anark.VFont("test", {ord("0"): g}, hdr, 2000)
+
+    class _Assets:
+        def font(self, _name):
+            return vf
+
+    dash = object.__new__(ds.Dash)
+    dash.assets = _Assets()
+    obj = anark.Obj(4, 1, "T", 0, {"font": "test", "size": 100.0, "tracking": 0.0, "halign": 0, "valign": 1})
+    m = np.eye(4, dtype=np.float64)
+    # Check baseline y for valign = 0, 1, 2 using vertex y = 0.0 -> world y = baseline
+    for va, want_y in ((0, -75.0), (1, -25.0), (2, 25.0)):
+        tris_px, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, "0", obj, {"vertalign": va})
+        # tris_px[:, :, 1] = PRES_H/2 - (baseline + vy * size); for vertex 0 (vy=0), y_px = 360 - baseline
+        assert abs((ds.PRES_H / 2 - tris_px[0, 0, 1]) - want_y) < 1e-4
+    # Space uses header[0] = 0.25 -> " 0" shifts '0' right by 25.0; missing glyph '?' uses 10/14 * 100
+    t0, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, "0", obj, {})
+    ts, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, " 0", obj, {})
+    tm, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, "?0", obj, {})
+    assert abs((ts[0, 0, 0] - t0[0, 0, 0]) - 25.0) < 1e-4
+    assert abs((tm[0, 0, 0] - t0[0, 0, 0]) - (10.0 / 14.0) * 100.0) < 1e-3
 
 
 # --- dash_scene.sample_bilinear -----------------------------------------------------------
