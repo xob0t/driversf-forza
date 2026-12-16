@@ -374,12 +374,13 @@ Confirmed-static and confirmed-runtime (#212).
   `rotorLF_LOD0` (and `rotorLR_LOD0` on split hosts) to each entry's finest LOD (ext LOD 1, full
   mask 4 / LOD 3) at Forza's unscaled size around `tyre_centre`, shaded by `wheel_skies`. Drawn
   on `GLOBAL_Tyre` (`00122b7bf7fa1227`) mip0..mip3-consistent flat swatches (`ROTOR_TYRE_SWATCHES`,
-  all 43 distinct RG pairs) derived per UV chart from the car's Xenos-decoded `nodamage_LOD0.xds`
-  and Forza's `rotor` shader (see #524 below; Xenos-decoded `shared/rotor0.xds` fallbacks: FH1
-  `ROTOR_DISC` R 131 / G 190 and `ROTOR_HUB` R 21 / G 0; FM4 R 161 / G 38 and R 28 / G 6). Full
-  source rotor geometry is kept unless an entry hits DSF limits in `port_car.check_entry` or crowds
-  out the LOD-0 chase cabin, in which case `port_car.build_car` retries with `plain_rotor` (32
-  segments, `<= 352` tris, rebuilding the matching blur ramp and gloss) before dropping rotors.
+  all 68 distinct RG pairs within one DXT1 RGB565 quantization step) derived per UV chart from the
+  car's Xenos-decoded `nodamage_LOD0.xds` and Forza's `rotor` shader (see #524 below; Xenos-decoded
+  `shared/rotor0.xds` fallbacks: FH1 `ROTOR_DISC` R 128 / G 240 and `ROTOR_HUB` R 21 / G 0; FM4
+  R 161 / G 38 and R 28 / G 4). Full source rotor geometry is kept unless an entry hits DSF limits
+  in `port_car.check_entry` or crowds out the LOD-0 chase cabin, in which case `port_car.build_car`
+  retries with `plain_rotor` (32 segments, `<= 448` tris, rebuilding the matching blur ramp and
+  gloss) before dropping rotors.
 - **Cost & verification:** +23 KiB median (+75 p90, +112 max). Confirmed in game at rest, 8 mph,
   night, locked steering, and damage (370Z, Veyron SS, Ibiza, 250 GTO, Beetle, 205).
 - **Calipers (unconverted):** Front wheel records hang under front hub records (roles 155/156
@@ -546,9 +547,11 @@ axles outside `_rotor_joint` (182 sharing triangle edges, 229 edge-disjoint; e.g
 front and cleanly rejecting `r_disc - r_hub = 3.5394 um`; minimum real ring width is `30.50 mm`).
 `plain_rotor` computes disc/hat axial extents via `hub_mask` so stepped hats stay stepped even when
 hub and disc map to the same swatch, preserves both outboard and inboard protrusions independently
-on two-sided hats (41 axles / 37 simplifiable `> 448` tris, e.g. `AST_Rapide_10`, `BMW_M5_12`, at
-`14 * 32 = 448` tris), and emits no cylindrical hat wall inside `[rx[0], rx[1]]` when the hat is
-recessed/flush (e.g. `SAL_S5SRaptor_10`: zero overlapping or opposing walls across all 1,421 axles).
+on two-sided hats (50 axles under strict `hx[0] < rx[0]` / `hx[1] > rx[1]`: 41 macroscopic plus 9
+sub-micrometre, all 9 below 448 tris, so 37 simplifiable `> 448` tris, e.g. `AST_Rapide_10`,
+`BMW_M5_12`, at `14 * 32 = 448` tris), and emits no cylindrical hat wall inside `[rx[0], rx[1]]`
+when the hat is recessed/flush (e.g. `SAL_S5SRaptor_10`: zero overlapping or opposing walls across
+all 1,421 axles).
 On single-material rotors, `drum` subsections build a uniform closed cylinder and non-drum rotors
 split radially by two-level linear least squares when the two halves map to distinct swatches.
 
@@ -564,7 +567,8 @@ split radially by two-level linear least squares when the two halves map to dist
   edge-disjoint), two-level radial least squares on 411 (177), uniform `drum` cylinder on 111
   (111), uniform single-swatch cylinder on 5 (5), and untextured fallback on 24 (0 simplifiable).
   Verified 0 overlapping/opposing wall triangles and `<= 448` tris across all 1,421 axles under
-  `plain=True` (including all 41 two-sided protruding hats).
+  `plain=True` (including all 50 two-sided protruding hats: 41 macroscopic + 9 sub-micrometre, 37
+  simplifiable `> 448` tris).
 - **Geometry totals (before DSF wheel-part reuse / limit retries):** triangles `926,092 -> 1,431,375`,
   vertices `860,747 -> 1,252,165`, stride-20 + IB bytes per car delta: median `+0.0 KiB`, p90
   `+69.8 KiB`, p95 `+90.8 KiB`, max `+227.2 KiB` (`HOL_HSVGTS_11`).
@@ -580,7 +584,11 @@ split radially by two-level linear least squares when the two halves map to dist
   unchanged and every drawn difference strictly in `wheels` (`BUG_VeyronSS_11` side 9%,
   `NIS_370Z_10` side 6% / front3q 3%, `FER_250GTO_64` side 3% / front3q 2%). Confirmed in-game
   across all 6 rotor cars in both static `wheel` and `wheel+mph35` views (including Holden 35 mph)
-  with zero crashes.
+  with zero crashes. Note: these paired builds, `render_compare diff`, and VM captures were taken at
+  `a816c73d` (the 43-swatch palette); expanding to the 68-swatch DXT1 RGB565 palette at HEAD refines
+  swatch granularity on five of the verification cars (`SEA_IbizaCupra_09` and `FER_250GTO_64` gain
+  `R98/G53`, `NIS_370Z_10` / `BUG_VeyronSS_11` / `AUS_MiniCooperS_65` gain `R68/G6`, while
+  `HOL_HSVGTS_11`'s simplified rotor is unchanged).
 
 ## Tyres in the road
 
