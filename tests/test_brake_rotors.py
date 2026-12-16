@@ -131,8 +131,7 @@ class Section(unittest.TestCase):
     def test_plain_hat_meets_the_disc_at_the_source_joint(self):
         from dsfforza.convert.forza2dsf import wheels
 
-        with mock.patch.object(wheels, "BRAKE_ROTOR_MAX_TRIANGLES", 1):
-            section = forza2dsf.brake_rotor_section(_joined_rotor(), 1)
+        section = forza2dsf.brake_rotor_section(_joined_rotor(), 1, plain=True)
         self.assertTrue(section.plain)
         parts = {sub.material: {section.lod_vertices[i].position for i in sub.indices} for sub in section.subsections}
         hub, disc = parts[forza2dsf.ROTOR_HUB], parts[forza2dsf.ROTOR_DISC]
@@ -140,16 +139,25 @@ class Section(unittest.TestCase):
         self.assertAlmostEqual(min(math.hypot(y, z) for _, y, z in disc), 0.11)
         self.assertGreaterEqual(len(hub & disc), wheels.PLAIN_ROTOR_SEGMENTS)
 
-    def test_heavy_rotor_gets_a_plain_disc(self):
-        rotor = _rotor(count=forza2dsf.BRAKE_ROTOR_MAX_TRIANGLES)  # 4 triangles per segment
-        section = forza2dsf.brake_rotor_section(rotor, 1)
+    def test_heavy_rotor_kept_by_default_and_simplified_when_plain(self):
+        rotor = _rotor(count=600)  # 2,400 triangles: kept unless an entry hits DSF limits
+        full = forza2dsf.brake_rotor_section(rotor, 1)
+        self.assertFalse(full.plain)
+        self.assertEqual(sum(len(sub.triangles()) for sub in full.subsections), 2400)
+
+        section = forza2dsf.brake_rotor_section(rotor, 1, plain=True)
         self.assertTrue(section.plain)
         tris = sum(len(sub.triangles()) for sub in section.subsections)
-        self.assertLess(tris, 400)
+        self.assertLessEqual(tris, forza2dsf.PLAIN_ROTOR_MAX_TRIANGLES)
         pts = [v.position for v in section.lod_vertices]
         self.assertAlmostEqual(max(math.hypot(p[1], p[2]) for p in pts), 0.14, places=3)
         self.assertAlmostEqual(min(p[0] for p in pts), -0.03, places=6)
         self.assertAlmostEqual(max(p[0] for p in pts), 0.02, places=6)
+        # hat and disc meet cleanly at r0 even without a closed mesh joint (no 0.85 * r0 gap)
+        parts = {sub.material: {section.lod_vertices[i].position for i in sub.indices} for sub in section.subsections}
+        hub_r = max(math.hypot(y, z) for _, y, z in parts[forza2dsf.ROTOR_HUB])
+        disc_r = min(math.hypot(y, z) for _, y, z in parts[forza2dsf.ROTOR_DISC])
+        self.assertAlmostEqual(hub_r, disc_r, places=6)
         # wound like the carbin: every triangle counter-clockwise about its normal (_rotor's)
         for sub in section.subsections:
             pool = section.vertices_for(sub)
@@ -232,6 +240,112 @@ class BlurRamp(unittest.TestCase):
         outer = max(math.hypot(v.position[1], v.position[2]) for v in section.lod_vertices)
         self.assertAlmostEqual(outer, 0.14, places=6)
         self.assertIsNone(self._ramp_rotor({}, {"front": (1.0, 0.9)}))
+
+    def test_front_rotor_follows_brake_rotor_mode(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        heavy = {"front": _rotor(count=200)}  # 800 tris > PLAIN_ROTOR_MAX_TRIANGLES
+        with mock.patch("dsfforza.convert.forza2dsf.car.load_rotors", return_value=heavy):
+            full = dm.Texturing(Path(), brake_rotors=True)._front_rotor(1)
+            plain = dm.Texturing(Path(), brake_rotors="plain")._front_rotor(1)
+            off = dm.Texturing(Path(), brake_rotors=False)._front_rotor(1)
+        self.assertFalse(full.plain)
+        self.assertTrue(plain.plain)
+        self.assertIsNone(off)
+
+
+class TextureDerivedSwatches(unittest.TestCase):
+    """Swatches and radial splits derived from Forza's nodamage_LOD0.xds and `rotor` shader (#524)."""
+
+    @staticmethod
+    def _textured_rotor(version: int = 3, *, single_material: bool = False):
+        """A rotor with UV0s inside [0.05..0.15]: outer disc in left half (u=0.07), inner hub in
+        right half (u=0.13) of a synthetic 64x64 nodamage_LOD0 image."""
+        verts: list[carbin.Vertex] = []
+        disc = _annulus(verts, 0.09, 0.14, 0.02, 16, (1.0, 0.0, 0.0))
+        for v in verts:
+            v.uv0 = (0.07, 0.07)
+        hub_start = len(verts)
+        hub = _annulus(verts, 0.01, 0.07, -0.03, 16, (-1.0, 0.0, 0.0))
+        for v in verts[hub_start:]:
+            v.uv0 = (0.13, 0.07)
+        if single_material:
+            # Weld hub outer ring to disc inner ring so both form one connected component
+            for i in range(16):
+                verts[hub_start + 16 + i].position = verts[i].position
+            subs = [carbin.SubSection("rotor", 0, 4, IDENTITY_UV, disc + hub)]
+        else:
+            subs = [
+                carbin.SubSection("rotor", 0, 4, IDENTITY_UV, disc),
+                carbin.SubSection("hub", 0, 4, IDENTITY_UV, hub),
+            ]
+        return [
+            carbin.Section("rotorLF", (0.0,) * 3, (-0.03, -0.14, -0.14), (0.02, 0.14, 0.14), [], verts, subs, version)
+        ]
+
+    @staticmethod
+    def _mock_atlas(left_rgb: int, right_rgb: int) -> tuple[int, int, bytes]:
+        import numpy as np
+
+        img = np.zeros((64, 64, 4), dtype=np.uint8)
+        img[:, :6, :3] = left_rgb  # u < 0.09375 -> left_rgb (u=0.07 hits x=4)
+        img[:, 6:, :3] = right_rgb  # u >= 0.09375 -> right_rgb (u=0.13 hits x=8)
+        img[:, :, 3] = 255
+        return 64, 64, img.tobytes()
+
+    def test_paint_scale_fh1_vs_fm4_and_swatches_in_tyre_table(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(130, 30)):
+                fh1 = forza2dsf.brake_rotor_section(self._textured_rotor(version=3), 1, car_dir=d)
+                fm4 = forza2dsf.brake_rotor_section(self._textured_rotor(version=2), 1, car_dir=d)
+        fh1_reds = sorted(dm.TYRE_SWATCH_RED[sub.material] for sub in fh1.subsections)
+        fm4_reds = sorted(dm.TYRE_SWATCH_RED[sub.material] for sub in fm4.subsections)
+        # FM4 PaintScale 1.0 draws brighter than FH1 PaintScale 0.6 for identical nodamage_LOD0 texels
+        self.assertGreater(fm4_reds[-1], fh1_reds[-1])
+        self.assertGreater(fh1_reds[-1], fh1_reds[0])
+        for sec in (fh1, fm4):
+            for sub in sec.subsections:
+                self.assertTrue(forza2dsf.is_rotor(sub))
+                self.assertIn(sub.material, forza2dsf.WHEEL_UV)
+                self.assertIn(sub.material, dm.TYRE_SWATCH_RED)
+                self.assertIn(sub.material, dm.TYRE_SWATCH_GREEN)
+
+    def test_welded_single_subsection_splits_by_radial_luminance_and_uniform_drum_stays_uniform(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            rotor = self._textured_rotor(version=2, single_material=True)
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(140, 20)):
+                split_sec = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d)
+                plain_disc = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d, plain=True)
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(25, 25)):
+                drum_sec = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d)
+                plain_drum = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d, plain=True)
+        self.assertEqual(len(split_sec.subsections), 2)
+        self.assertEqual(len(plain_disc.subsections), 2)
+        self.assertEqual(len(drum_sec.subsections), 1)
+        self.assertEqual(len(plain_drum.subsections), 1)
+        self.assertLessEqual(dm.TYRE_SWATCH_RED[drum_sec.subsections[0].material], 32)
+
+    def test_unmapped_full_atlas_uv_falls_back_to_default_swatches(self):
+        rotor = _rotor()
+        verts = rotor[0].vertices_for(rotor[0].subsections[0])
+        # Give the first triangle UV area 0.5 (like the 12 FH1 traffic placeholder boxes)
+        t0 = rotor[0].subsections[0].triangles()[0]
+        verts[t0[0]].uv0, verts[t0[1]].uv0, verts[t0[2]].uv0 = (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            with mock.patch("dsfforza.convert.forza_materials._decoded") as dec:
+                sec = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d)
+        dec.assert_not_called()
+        self.assertEqual({sub.material for sub in sec.subsections}, {forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB})
 
 
 if __name__ == "__main__":

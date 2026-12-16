@@ -111,8 +111,9 @@ class ConvertOptions:
     # the wheel spins, like vanilla wheels' spoke discs.
     wheel_blur: bool = True
     # Brake rotors (brake_rotor_section): Forza's front and rear rotor in the wheel parts, behind
-    # the spokes, at the finest wheel LODs.
-    brake_rotors: bool = True
+    # the spokes, at the finest wheel LODs. True/"full" keeps source geometry, "plain" simplifies
+    # rotors larger than plain_rotor when an entry hits DSF limits, False/"none" omits rotors.
+    brake_rotors: bool | str = True
     # The archive's shared GLOBAL_Wheel_Blur_SpokeDisc MACOs ({uid: Entry},
     # dsf_materials.shared_macos): with them and --textures the disc draws Forza's own
     # spinning-wheel picture; without, the shared disc and its texture.
@@ -213,19 +214,31 @@ def convert(
         """car.wheel, plus the axle's brake rotor (brake_rotor_section) on the entry's finest
         LOD. One rotor section per (axle, fit, LOD), so entries drawing the same LOD share
         wheel_skies."""
+        from dsfforza.convert.forza2dsf.wheels import PLAIN_ROTOR_MAX_TRIANGLES, _rotor_triangles
+
         axle = "rear" if hw.axles.get((kind, part)) == "rear" else "front"
-        rotor = car.rotors.get(axle) if opts.brake_rotors else None
+        use_rotors = bool(opts.brake_rotors) and opts.brake_rotors != "none"
+        rotor = car.rotors.get(axle) if use_rotors else None
         if not rotor or not finest:
             return car.wheel
         fit = part_fit(kind, part)
         key = (axle, fit, wheel_lod(car.wheel, lod))
         if key not in rotor_cache:
-            rotor_cache[key] = brake_rotor_section(rotor, key[2], fit)
+            want_plain = opts.brake_rotors == "plain" and len(_rotor_triangles(rotor)[0]) > PLAIN_ROTOR_MAX_TRIANGLES
+            rotor_cache[key] = brake_rotor_section(
+                rotor,
+                key[2],
+                fit,
+                car_dir=car.folder if opts.textures else None,
+                plain=want_plain,
+            )
         section = rotor_cache[key]
         if record and section is not None and key not in recorded_rotors:
             recorded_rotors.add(key)
             tris = sum(len(sub.triangles()) for sub in section.subsections)
             report.setdefault("brake_rotors", {})[f"{axle} LOD {key[2]}"] = tris
+            if not section.plain and tris > PLAIN_ROTOR_MAX_TRIANGLES:
+                report["brake_rotors_simplifiable"] = True
             log(f"brake rotor ({axle}, LOD {key[2]}): {tris} triangles{' (plain disc)' if section.plain else ''}")
         return car.wheel if section is None else [*car.wheel, section]
 
@@ -362,6 +375,7 @@ def convert(
             blur_materials=opts.blur_materials,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
             rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *dims.tyre_centre)},
+            brake_rotors=opts.brake_rotors,
             defer_dds=bool(opts.lights),
             retry_cache=rcache,
         )
@@ -860,6 +874,8 @@ def convert(
                     "flat_triangles": chase.binding.flat_triangles,
                 }
                 report["chase_cabin"] = {**chase.report, "cabin": name, "mdxn": size, **(flat if sections else {})}
+                if sections is None and report.get("brake_rotors_simplifiable"):
+                    report["brake_rotors_crowded_cabin"] = True
                 log(
                     f"exterior entry: the cabin from {name}, MDXN {size:#x}"
                     + (
