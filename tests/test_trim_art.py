@@ -214,7 +214,7 @@ def test_chart_scale_matches_the_serialized_atlas():
     assert result == [(trim_art.ART, None)]
 
 
-def _planned_trim(image, names, uvs):
+def _planned_trim(image, names, uvs, settings=None):
     from pathlib import Path
     from unittest.mock import patch
 
@@ -232,7 +232,7 @@ def _planned_trim(image, names, uvs):
             verts.append(carbin.Vertex(pos, uv, (0, 0), (0, 1, 0)))
         subs.append(carbin.SubSection(name, 1, 4, (0, 1, 0, 1), list(range(start, len(verts)))))
     section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
-    (out,), _ = trim_art.split_trim_art([section], cache, settings={})
+    (out,), _ = trim_art.split_trim_art([section], cache, settings=settings or {})
     with patch.object(fm, "AtlasCache", return_value=cache):
         plan = dm.Texturing(Path(), bake_lenses=False).plan([out], {1})
     return out, plan
@@ -275,6 +275,32 @@ def test_picture_stays_textured_when_split_below_swatch_size():
     assert id(detail) in plan.atlas_subs
     assert plan.submaterial(section, detail).kind == "textured"
     assert plan.submaterial(section, grey).kind == "swatch"
+
+
+def test_small_flat_charts_sample_triangles_not_bbox():
+    # A split dsf_trim_grey or dsf_trim_gloss chart smaller than SWATCH_TEXELS must still
+    # reach _art_swatch's triangle sampler instead of averaging contrasting neighbours in
+    # its UV bounding rectangle (e.g. POR_045_GT3RSR_11 bumperFa/matte_colors).
+    pts = [(200.2, 100.2), (202.8, 102.8), (202.7, 102.9), (502, 502), (518, 502), (502, 518)]
+    uvs = [(u / 1024, v / 1024) for u, v in pts]
+    cases = (
+        ("frame", "dsf_trim_grey", 8, {}),
+        ("plastic2", "dsf_trim_gloss", 24, {"plastic2": {"PaintScale": 1.0}}),
+    )
+    for technique, prefix, level, settings in cases:
+        image = np.full((1024, 1024, 4), 255, np.uint8)
+        image[..., :3] = 240
+        # Thin diagonal strip (3 texels across, < SWATCH_TEXELS) inside a bright 3x3 bbox.
+        for k in range(3):
+            image[100 + k, 200 + k, :3] = level
+        # Keep another large triangle so the source subsection starts as textured before split.
+        image[500:520, 500:520, :3] = 120
+        section, plan = _planned_trim(image, [technique], uvs, settings=settings)
+        small = next(s for s in section.subsections if s.indices == [0, 1, 2])
+        assert small.material.startswith(prefix), small.material
+        subm = plan.submaterial(section, small)
+        assert subm.kind == "swatch"
+        assert subm.colour[:3] == (level, level, level), (technique, subm.colour)
 
 
 def test_two_solid_charts_and_a_non_glossy_swatch():

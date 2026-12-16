@@ -211,8 +211,9 @@ class _Materials:
     """One car_render.Material per (technique, family, UV kind, swatch colour)."""
 
     def __init__(self, folder: Path, paint: cr.Paint, lod0: bool = False, classifier=None, paint_trims: bool = True):
-        """paint_trims: the paint shows through the low-alpha texels of the paint-shader
-        trims (misc, plastic2...); not in the cockpit, whose PaintColor isn't the body's."""
+        """paint_trims: the paint shows through the low-alpha texels of paint-blending
+        techniques (PAINT_TECHNIQUES, e.g. liveries, trim_decal); not in the cockpit, whose
+        PaintColor isn't the body's."""
         from dsfforza.convert import forza_materials as fm
 
         self.paint_trims = paint_trims

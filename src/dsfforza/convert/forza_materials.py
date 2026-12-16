@@ -605,9 +605,17 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
     u0, u1 = u_min_raw * x_scale + x_off, u_max_raw * x_scale + x_off
     v0, v1 = v_min_raw * y_scale + y_off, v_max_raw * y_scale + y_off
     bounds = (u0 if u0 <= u1 else u1, v0 if v0 <= v1 else v1, u1 if u0 <= u1 else u0, v1 if v0 <= v1 else v0)
-    if technique_scale(sub.material)[0] in ("dsf_trim_art", "dsf_trim_detail", "dsf_trim_art_lights"):
-        # A visible subset of a picture can be smaller than SWATCH_TEXELS
-        # (GTA body/frame). Only Texturing.plan's artwork budget may flatten it.
+    if technique_scale(sub.material)[0] in (
+        "dsf_trim_art",
+        "dsf_trim_detail",
+        "dsf_trim_art_lights",
+        "dsf_trim_grey",
+        "dsf_trim_gloss",
+    ):
+        # A split trim-art subset can be smaller than SWATCH_TEXELS (GTA body/frame,
+        # GT3RSR bumperFa/matte_colors): pictures stay textured until Texturing.plan's
+        # budget, and flat charts must reach _art_swatch's triangle sampler rather than
+        # averaging unrelated texels in their UV bounding rectangle.
         kind = "textured"
     elif abs(x_scale) < 1e-5 and abs(y_scale) < 1e-5:
         kind = "swatch"  # every vertex samples one point
