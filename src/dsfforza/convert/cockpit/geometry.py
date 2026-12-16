@@ -107,8 +107,17 @@ INTERIOR_MIRROR = bytes.fromhex("00128338d7fd1027")
 # cockpit_wood (FH1 0xac154, FM4 0x2d740) multiplies wood.xds by PaintScale = 0.25.
 CABIN_BASE_PAINT_SCALE = 0.50
 MOTTLED_PAINT_SCALE = 0.35
-STITCH_COLOR_DEFAULT = (0.7, 0.7, 0.7)
+# Confirmed-static (FH1 0xa5148 / FM4 0x29fb4 CTAB; absent from Normal.xml in both games):
+# Forza runs srgb_to_linear only on ShaderSettings XML vector parameters (FH1 0x82c44740 ->
+# 0x8244d220, FM4 0x8285cfd0 -> 0x82346b90, research/forza-lenses-re.md section 7), so the
+# compiled CTAB default (0.7, 0.7, 0.7) is already in linear shader space.
+STITCH_COLOR_LINEAR = (0.7, 0.7, 0.7)
 WOOD_PAINT_SCALE = 0.25
+# Confirmed-static (FH1 0xa41a0 / FM4 0x28f3c + Shared.zip/textures.xml + clouds_s_LOD0.xds):
+# cockpit_suede multiplies interior_LOD0 by DiffuseColorMultiply (Normal.xml 1.0) and
+# lerp(MottleLight=0, MottleDark=1, CloudsSampler); clouds_s_LOD0.xds linear mean is 0.3913.
+SUEDE_DIFFUSE_MULTIPLY = 1.0
+SUEDE_CLOUDS_LIN = 0.3913
 # Confirmed-static (FH1/FM4 shaders_v16.fxobj + Shared.zip ShaderSettings/Normal.xml):
 # diffuse scale parameter and default for cabin car-atlas shaders (applied relative to
 # CABIN_BASE_PAINT_SCALE = 0.50 used by textured interior_LOD0 subsections).
@@ -119,6 +128,8 @@ CABIN_PAINT_SCALE: dict[str, tuple[str, float]] = {
     "cloth": ("PaintScale", CABIN_BASE_PAINT_SCALE),  # FH1 0xa8890
     "solid": ("PaintScale", CABIN_BASE_PAINT_SCALE),  # FH1 0xaba4c
     "stitching": ("PaintScale", CABIN_BASE_PAINT_SCALE),  # FH1 0xa321c, FM4 0x27ec0
+    "metal": ("PaintScale", 0.002),  # FH1 0xa76f0, FM4 0x2b3a4 (Normal.xml 0.002)
+    "metal2": ("PaintScale", 0.010),  # FH1 0xa7fc0, FM4 0x2b3a4 (Normal.xml 0.010)
     "rubber": ("PaintScale", CABIN_BASE_PAINT_SCALE),
     "reflector": ("PaintScale", CABIN_BASE_PAINT_SCALE),
     "bump_leather": ("CockpitPaintScale", CABIN_BASE_PAINT_SCALE),  # FH1 0xa48c4
@@ -128,17 +139,28 @@ CABIN_PAINT_SCALE: dict[str, tuple[str, float]] = {
     "bump_plastic2": ("CockpitPaintScale", CABIN_BASE_PAINT_SCALE),
     "bump_plastic3": ("CockpitPaintScale", 0.30),
 }
-# Confirmed-static (Normal.xml + FH1/FM4 shaders_v16.fxobj + Shared.zip DXT5 means):
-# procedural / shared-texture shaders with no car-atlas diffuse fetch (XML RGBs are sRGB 0..1,
-# matching Forza's colour loader in paint.py).
-CARBON_FIBER_COLORS = ((0.05, 0.05, 0.05), (0.10, 0.10, 0.10))  # cockpit_carbon_fiber / carbon_fiber*
+# Confirmed-static (Normal.xml + FH1/FM4 shaders_v16.fxobj + Shared.zip/textures.xml DXT5 means):
+# procedural / shared-texture shaders with no car-atlas diffuse fetch. XML RGBs are sRGB 0..1;
+# compiled FXL CTAB defaults absent from Normal.xml (cockpit_carbon_fiber_no_env) are linear.
+CARBON_FIBER_COLORS = ((0.05, 0.05, 0.05), (0.10, 0.10, 0.10))  # cockpit_carbon_fiber, carbon_fiber{,2,3}
+CARBON_FIBER2_COLORS = ((0.20, 0.20, 0.20), (0.30, 0.30, 0.30))  # cockpit_carbon_fiber{2,3} (Normal.xml)
 CARBON_FIBER_MIX = 126.9 / 255.0  # Shared.zip/carbonFiber.xds (64x64 DXT5) mean alpha
-UNICOLOR_CARBON_COLOR = (0.10, 0.10, 0.10)  # cockpit_unicolor_carbon_fiber (FH1 0xaf7f0, FM4 0x2fa80)
+UNICOLOR_CARBON_COLOR = (0.10, 0.10, 0.10)  # cockpit_unicolor_carbon_fiber (Normal.xml, sRGB)
+CARBON_NO_ENV_LINEAR = (0.20, 0.20, 0.20)  # cockpit_carbon_fiber_no_env CTAB (FH1 0xb0194 / FM4 0x30468, linear)
 HEADLINER_COLOR = (0.24, 0.24, 0.24)  # cockpit_headliner (FH1 0xa9530, FM4 0x2ca5c)
 BLACK_COLOR = (0.20, 0.20, 0.20)  # black (FH1 0x8adf4, FM4 0x1c9cc)
 RUBBER_TRIM_COLOR = (0.15, 0.15, 0.15)  # rubber_trim (FH1 0x89034, FM4 0x1c1a0)
-GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille1/grille2 (FH1 0xd7ae0/0xd8598, FM4 0x391a0)
-GRILLE_TEXEL_MEAN = 81.3 / 255.0  # Shared.zip/grille{1,2}_s_LOD0.xds (128x128 DXT5) mean RGB
+GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille{1,2}{,_alpha} (Normal.xml, sRGB)
+# Confirmed-static (FH1 & FM4 Shared.zip/textures.xml): Grille1Sampler -> grille1_alpha.xds,
+# Grille2Sampler -> grille2_alpha.xds (64x64 DXT5, identical in both games; *_s_LOD0.xds are
+# SuperLOD Grille*DiffuseSampler). Linear RGB means (all-pixel for opaque grille1/2; alpha-
+# composited over black cavity `mean(tex_lin * alpha)` for SRCALPHA-blended grille1/2_alpha).
+GRILLE_TEXEL_LIN: dict[str, tuple[float, float, float]] = {
+    "grille1": (0.02177, 0.02249, 0.02177),  # FH1 0xd7ae0, FM4 0x391a0
+    "grille1_alpha": (0.02082, 0.02131, 0.02082),  # FH1 0xd803c, FM4 0x39888
+    "grille2": (0.00828, 0.00845, 0.00828),  # FH1 0xd8598, FM4 0x39f58
+    "grille2_alpha": (0.00800, 0.00811, 0.00800),  # FH1 0xd8af4, FM4 0x3a640
+}
 # Detail techniques whose UVs run along thin strips or noise tiles of the
 # atlas (stitching lines, mottled plastic): at the cockpit atlas's scale they
 # smear into neighbouring cells (white blocks on the Raptor's wheel, a
@@ -277,6 +299,38 @@ def _scale_srgb_rgb(rgb: tuple[float, float, float], scales: tuple[float, float,
     )
 
 
+def _carbon_flat_colour(
+    tech: str,
+    cc: dict[str, dict[str, tuple[float, float, float]]],
+    *,
+    outside: bool,
+) -> tuple[int, int, int, int]:
+    """Forza-derived RGBA for carbon_fiber* shaders with exact per-technique defaults
+    and no cross-leakage between exterior and cockpit ShaderSettings overrides."""
+    from dsfforza.convert.paint import srgb_to_linear
+
+    key = tech if outside else f"cockpit_{tech}"
+    own = cc.get(key, {})
+    if "carbon_fiber_no_env" in tech:
+        # Single diffuse colour, no CarbonFiberDiffuseSampler; absent from Normal.xml so
+        # compiled CTAB default (0.2, 0.2, 0.2) is linear while XML overrides are sRGB.
+        if "CarbonFiberDiffuseColor" in own:
+            return tuple(max(0, min(255, round(c * 255))) for c in own["CarbonFiberDiffuseColor"]) + (255,)
+        return tuple(_srgb_byte(c) for c in CARBON_NO_ENV_LINEAR) + (255,)
+    if "unicolor_carbon_fiber" in tech:
+        rgb = own.get("CarbonFiberDiffuseColor", UNICOLOR_CARBON_COLOR)
+        return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
+    defaults = (
+        CARBON_FIBER2_COLORS if (not outside and tech in ("carbon_fiber2", "carbon_fiber3")) else CARBON_FIBER_COLORS
+    )
+    c1 = own.get("CarbonFiberDiffuseColor", defaults[0])
+    c2 = own.get("CarbonFiberDiffuseColor2", defaults[1])
+    return tuple(
+        _srgb_byte((1.0 - CARBON_FIBER_MIX) * srgb_to_linear(a) + CARBON_FIBER_MIX * srgb_to_linear(b))
+        for a, b in zip(c1, c2)
+    ) + (255,)
+
+
 def _procedural_flat_colour(
     tech: str,
     ss: dict[str, dict[str, float]],
@@ -289,24 +343,10 @@ def _procedural_flat_colour(
     fetch in shaders_v16.fxobj; None for car-atlas shaders."""
     from dsfforza.convert.paint import srgb_to_linear
 
-    if "unicolor_carbon_fiber" in tech:
-        names = (
-            ("unicolor_carbon_fiber", "cockpit_unicolor_carbon_fiber")
-            if outside
-            else ("cockpit_unicolor_carbon_fiber", "unicolor_carbon_fiber")
-        )
-        rgb = _rgb_param(cc, names, "CarbonFiberDiffuseColor", UNICOLOR_CARBON_COLOR)
-        return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
     if "carbon_fiber" in tech:
-        names = (tech, "carbon_fiber") if outside else (f"cockpit_{tech}", "cockpit_carbon_fiber", tech, "carbon_fiber")
-        c1 = _rgb_param(cc, names, "CarbonFiberDiffuseColor", CARBON_FIBER_COLORS[0])
-        c2 = _rgb_param(cc, names, "CarbonFiberDiffuseColor2", CARBON_FIBER_COLORS[1])
-        return tuple(
-            _srgb_byte((1.0 - CARBON_FIBER_MIX) * srgb_to_linear(a) + CARBON_FIBER_MIX * srgb_to_linear(b))
-            for a, b in zip(c1, c2)
-        ) + (255,)
+        return _carbon_flat_colour(tech, cc, outside=outside)
     if tech == "headliner":
-        rgb = _rgb_param(cc, ("cockpit_headliner", "headliner"), "CockpitHeadlinerColor", HEADLINER_COLOR)
+        rgb = _rgb_param(cc, ("cockpit_headliner",), "CockpitHeadlinerColor", HEADLINER_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
     if tech.startswith("black_glass"):
         # Confirmed-static (FH1 0x956e8 / 0x95e20): black_glass has no base sampler and no
@@ -314,25 +354,52 @@ def _procedural_flat_colour(
         return (0, 0, 0, 255)
     if tech in ("bottom", "bottom_2"):
         # Confirmed-static (FH1 0x81b48): bottom reads BottomColor (default 0, no baseSampler).
-        rgb = _rgb_param(cc, (tech, "bottom"), "BottomColor", (0.0, 0.0, 0.0))
+        rgb = _rgb_param(cc, (tech,), "BottomColor", (0.0, 0.0, 0.0))
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
     if tech == "black":
         rgb = _rgb_param(cc, ("black",), "BlackColor", BLACK_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
     if tech.startswith("rubber_trim"):
-        rgb = _rgb_param(cc, (tech, "rubber_trim"), "DiffuseColor", RUBBER_TRIM_COLOR)
+        rgb = _rgb_param(cc, (tech,), "DiffuseColor", RUBBER_TRIM_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
-    if tech.startswith(("grille1", "grille2")):
-        base = "grille1" if tech.startswith("grille1") else "grille2"
-        gcol = _rgb_param(cc, (tech, base), "GrilleColor", GRILLE_COLOR)
-        t_lin = srgb_to_linear(GRILLE_TEXEL_MEAN)
-        return tuple(_srgb_byte(t_lin * srgb_to_linear(c)) for c in gcol) + (255,)
+    if tech in GRILLE_TEXEL_LIN:
+        gcol = _rgb_param(cc, (tech,), "GrilleColor", GRILLE_COLOR)
+        t_lin = GRILLE_TEXEL_LIN[tech]
+        return tuple(_srgb_byte(tl * srgb_to_linear(c)) for tl, c in zip(t_lin, gcol)) + (255,)
     if "wood" in tech:
         if wood_rgb is not None:
-            ps = _scalar_param(ss, ("cockpit_wood", "wood"), "PaintScale", WOOD_PAINT_SCALE)
+            ps = _scalar_param(ss, ("cockpit_wood",), "PaintScale", WOOD_PAINT_SCALE)
             k = ps / CABIN_BASE_PAINT_SCALE
             return _scale_srgb_rgb(wood_rgb, (k, k, k))
         return flat_colour(tech)
+    return None
+
+
+def _cabin_atlas_scale(
+    tech: str,
+    ss: dict[str, dict[str, float]],
+    cc: dict[str, dict[str, tuple[float, float, float]]],
+) -> tuple[float, float, float] | None:
+    """Linear RGB scale relative to CABIN_BASE_PAINT_SCALE (0.50) for cabin car-atlas shaders."""
+    from dsfforza.convert.paint import srgb_to_linear
+
+    if tech == "bump_stitching":
+        xml_sc = cc.get("cockpit_bump_stitching", {}).get("StitchColor")
+        if xml_sc is not None:
+            return tuple(srgb_to_linear(c) / CABIN_BASE_PAINT_SCALE for c in xml_sc)
+        return tuple(c / CABIN_BASE_PAINT_SCALE for c in STITCH_COLOR_LINEAR)
+    if tech == "suede":
+        dmul = _scalar_param(ss, ("cockpit_suede",), "DiffuseColorMultiply", SUEDE_DIFFUSE_MULTIPLY)
+        ml = _scalar_param(ss, ("cockpit_suede",), "MottleLight", 0.0)
+        md = _scalar_param(ss, ("cockpit_suede",), "MottleDark", 1.0)
+        k = dmul * (ml + (md - ml) * SUEDE_CLOUDS_LIN) / CABIN_BASE_PAINT_SCALE
+        return (k, k, k)
+    spec = CABIN_PAINT_SCALE.get(tech)
+    if spec is not None:
+        param, default = spec
+        ps = _scalar_param(ss, (f"cockpit_{tech}",), param, default)
+        k = ps / CABIN_BASE_PAINT_SCALE
+        return (k, k, k)
     return None
 
 
@@ -350,7 +417,6 @@ def derived_flat_colour(
     """Forza-derived RGBA for a flat cockpit subsection (no eye-chosen fallback where Forza's
     shaders, Normal.xml / ShaderSettings.xml, Shared.zip means, or car atlases supply it)."""
     from dsfforza.convert import forza_materials as fm
-    from dsfforza.convert.paint import srgb_to_linear
 
     tech = sub.material.lower()
     if tech in ("dsf_dial_display", "dsf_dial_bezel"):
@@ -361,7 +427,7 @@ def derived_flat_colour(
     if proc is not None:
         return proc
 
-    # Car-atlas shaders (mottled, stitching, bump_stitching, tiling metal/plastic/leather/etc.):
+    # Car-atlas shaders (mottled, stitching, bump_stitching, tiling metal/plastic/leather/suede):
     # sample the subsection's own Forza atlas texels. Only cockpit_stitching / cockpit_bump_stitching
     # exist in shaders_v16.fxobj (no exterior variants), so they always sample interior_LOD0 even on
     # a_pillar (FH1 FER_F40_87).
@@ -369,17 +435,10 @@ def derived_flat_colour(
     sample_cls = (lambda _n, _s=None: (fm.TEXTURED, fm.INTERIOR)) if tech in ("stitching", "bump_stitching") else cls
     sampled = _sample_subsection_rgb(section, sub, atlases, sample_cls)
     if sampled is not None:
-        if tech == "bump_stitching":
-            sc = _rgb_param(cc, ("cockpit_bump_stitching",), "StitchColor", STITCH_COLOR_DEFAULT)
-            return _scale_srgb_rgb(sampled, tuple(srgb_to_linear(c) / CABIN_BASE_PAINT_SCALE for c in sc))
-        if not outside or tech == "stitching":
-            spec = CABIN_PAINT_SCALE.get(tech)
-            if spec is not None:
-                param, default = spec
-                ps = _scalar_param(ss, (f"cockpit_{tech}",), param, default)
-                k = ps / CABIN_BASE_PAINT_SCALE
-                if k != 1.0:
-                    return _scale_srgb_rgb(sampled, (k, k, k))
+        if not outside or tech in ("stitching", "bump_stitching"):
+            scales = _cabin_atlas_scale(tech, ss, cc)
+            if scales is not None and scales != (1.0, 1.0, 1.0):
+                return _scale_srgb_rgb(sampled, scales)
         elif outside:
             k = fm.texel_scale(ss, sub.material)
             if k != 1.0:

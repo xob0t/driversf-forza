@@ -29,7 +29,7 @@ from dsfforza.convert.cockpit.geometry import (
     rotate_about,
 )
 from dsfforza.convert.cockpit.visibility import (
-    CULL_OFFSETS,
+    cull_offsets,
     cull_sections,
     decimate_section,
     shell_closes,
@@ -230,7 +230,7 @@ class CockpitBinding:
         return getattr(section, "flat", False) and self.texturing.material(section, sub) not in (fm.PAINT, fm.GLASS)
 
     def _flat_colour(self, section, sub) -> tuple[int, int, int, int]:
-        return self.flat_map.get((section.name, sub.material, sub.uv_transform)) or flat_colour(sub.material)
+        return self.flat_map.get((section.name, sub.lod, sub.material, sub.uv_transform)) or flat_colour(sub.material)
 
     def material(self, section, sub, shared):
         from dsfforza.convert import dsf_materials as dm
@@ -361,6 +361,7 @@ def convert_interior(
     layout: dict | None = None,
     lights_template=None,
     chase=None,
+    vo3d_data: bytes | None = None,
 ) -> dict:
     """Rebuild the interior entry (kind 1) from the Forza cockpit, in place.
 
@@ -418,7 +419,7 @@ def convert_interior(
         # From the head camera (cf.camera if overridden, else cf.eye) and a
         # head-movement volume around it.
         e = cf.camera or cf.eye
-        eyes = [_add(e, o) for o in CULL_OFFSETS] + ([cf.eye] if cf.camera else [])
+        eyes = [_add(e, o) for o in cull_offsets(vo3d_data)] + ([cf.eye] if cf.camera else [])
         before = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
         sections = cull_sections(sections, visible_triangles(sections, eyes, opts.cull_resolution))
         after = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
@@ -481,9 +482,32 @@ def convert_interior(
         bonnet, A-pillars and mirrors (fm.COCKPIT_EXTERIOR_SECTIONS), and the shell."""
         return id(section) in shell_ids or bool(fm.COCKPIT_EXTERIOR_SECTIONS.match(section.name))
 
+    def gloss_filter(section, sub) -> bool:  # chrome takes the shared chrome (CockpitBinding)
+        return outside(section) and fm.classify(sub.material)[0] != fm.CHROME
+
+    # Every vanilla interior window with crack lines and rim shards (stream is the vanilla
+    # archive): each converted window takes the set of the one it matches best
+    # (glass.InteriorGlass, glass.donor_library, #459).
+    host_glass = glass.donor_library(stream)
+    shell_lod = opts.shell_lod
+    # Step to finer shell LODs while the shell closes the windscreen or the cockpit.
+    while shell and shell_lod > 1:
+        closed = shell_closes(shell, max((l for l in shell_lods if l <= shell_lod), default=shell_lod), cf)
+        if not closed:
+            break
+        log(f"cockpit shell: LOD {shell_lod} closes the {closed}; trying LOD {shell_lod - 1}")
+        shell_lod -= 1
+    ladder = [(cell, shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
+    if shell_lods and max(shell_lods) > shell_lod and not shell_closes(shell, max(shell_lods), cf):
+        ladder.append((ladder[-1][0], max(shell_lods)))
+    used_shell_lods = {
+        max((l for l in shell_lods if l <= sl), default=shell_lods[0] if shell_lods else 0) for _, sl in ladder
+    }
+
     # Precompute Forza-derived flat colours for every subsection that may draw flat
-    # (FORCE_FLAT, borrowed section.flat, tiling trims, or shell subsections outside the
-    # planned LOD-0 atlas), reserving only the solid cells actually used plus FLAT_DEFAULT.
+    # (FORCE_FLAT, borrowed section.flat, tiling trims, or selected-LOD shell subsections
+    # outside the planned LOD-0 atlas), keyed by (name, lod, material, uv_transform) so
+    # coarser shell LODs never alias finer LODs.
     car_settings = fm.shader_settings(car.folder)
     car_colours = parse_shader_colours(car.folder)
     wood_rgb = _load_wood_rgb(car.folder)
@@ -493,14 +517,17 @@ def convert_interior(
         is_out = outside(s)
         sub_cls = fm.classify if is_shell else classifier
         for sub in s.subsections:
-            if not is_shell and sub.lod != 0:
+            if is_shell:
+                if sub.lod not in used_shell_lods:
+                    continue
+            elif sub.lod != 0:
                 continue
             if not sub.triangles():
                 continue
             low = sub.material.lower()
             if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):
                 continue
-            key = (s.name, sub.material, sub.uv_transform)
+            key = (s.name, sub.lod, sub.material, sub.uv_transform)
             if key in flat_map:
                 continue
             m = fm.resolve(s, sub, sub_cls)
@@ -527,25 +554,6 @@ def convert_interior(
                 )
     for colour in set(flat_map.values()) | {FLAT_DEFAULT}:
         needle_colours[("flat",) + colour] = colour
-
-    def gloss_filter(section, sub) -> bool:  # chrome takes the shared chrome (CockpitBinding)
-        return outside(section) and fm.classify(sub.material)[0] != fm.CHROME
-
-    # Every vanilla interior window with crack lines and rim shards (stream is the vanilla
-    # archive): each converted window takes the set of the one it matches best
-    # (glass.InteriorGlass, glass.donor_library, #459).
-    host_glass = glass.donor_library(stream)
-    shell_lod = opts.shell_lod
-    # Step to finer shell LODs while the shell closes the windscreen or the cockpit.
-    while shell and shell_lod > 1:
-        closed = shell_closes(shell, max((l for l in shell_lods if l <= shell_lod), default=shell_lod), cf)
-        if not closed:
-            break
-        log(f"cockpit shell: LOD {shell_lod} closes the {closed}; trying LOD {shell_lod - 1}")
-        shell_lod -= 1
-    ladder = [(cell, shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
-    if shell_lods and max(shell_lods) > shell_lod and not shell_closes(shell, max(shell_lods), cf):
-        ladder.append((ladder[-1][0], max(shell_lods)))
     # Precompute loop-invariant digital-dash texture/geometry once across ladder attempts.
     digital_pre = None
     if cf.digital_plan is not None and mats.needles is not None:

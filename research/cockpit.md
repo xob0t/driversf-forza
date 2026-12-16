@@ -32,10 +32,12 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   one DXT1 atlas on local `_Interior` (`forza_materials.classify_cockpit`). On
   outside parts and the shell, chrome uses `GLOBAL_LOD_Chrome` and specular/
   reflective trims use up to 6 (`COCKPIT_GLOSS_MATERIALS`) copies of the full
-  entry's Lights material (#232). Mirrors, tiling detail and stitching use flat
-  atlas cells (`CockpitBinding`). Paint uses `GLOBAL_Chassis_LOD1`
-  (`INTERIOR_PAINT`); glass uses `GLOBAL_Glass_LOD5` in the three-layer damage
-  layout (`vehicle-model.md`, "Interior glass").
+  entry's Lights material (#232). Rearview and side mirrors use
+  `GLOBAL_Chassis_Chrome` (`INTERIOR_MIRROR`, 147/147 vanilla interiors), tiling
+  cabin chrome uses `GLOBAL_LOD_Chrome`, and flat detail/tiling/stitching trims
+  use Forza-derived flat atlas cells (`CockpitBinding`, #507). Paint uses
+  `GLOBAL_Chassis_LOD1` (`INTERIOR_PAINT`); glass uses `GLOBAL_Glass_LOD5` in
+  the three-layer damage layout (`vehicle-model.md`, "Interior glass").
 - **Gauges & displays:** Speed and tach needles go on `_Dials` (gauge ids 2 and 1)
   calibrated from `CarAttribs.xml` tick tables; one-gauge hosts receive the
   missing UPVH gauge record (`add_gauge_records`, #62). Other needles are parked
@@ -165,7 +167,7 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
 | Cabin sections' `leather`, `plastic`, `metal`, `headliner`, `bump_*`, `reflector`, ... | `interior_LOD0.xds` (cabin artwork and colour swatches) |
 | Outside sections (`a_pillar`, `hood*`, `mirrorL/R`): `chrome`, `black`, `plastic2`, `badge`, ... | `nodamage_LOD0.xds` (2048²) |
 | Lamps | `lights_LOD0.xds` |
-| `mirrorLeft/Middle/Right` | Render targets in Forza (drawn flat in DSF) |
+| `mirrorLeft/Middle/Right` | Render targets in Forza (`GLOBAL_Chassis_Chrome` dynamic cubemap in DSF, 147/147 vanilla interiors) |
 
 **Eye point and cockpit wheel overrides (confirmed-static, #503).**
 - **Anchor (`CarPartPositions[PartId=9]`):** `CCamDriver::vt[27]` (`FM4
@@ -264,8 +266,9 @@ side mirror centres, eye, digital displays, and shell LOD.
    with `-GlassLadder`, superseding the old `INTERIOR_GLASS_RECT` flat-block
    workaround for windscreen streaks).
 4. **Visibility culling (`visible_triangles`):** 256² cube-map ID buffer from the
-   head camera (`cf.eye`) + `CULL_OFFSETS` (12 cm sideways, 8 cm up, 6 cm down,
-   8 cm fore/aft), glass transparent, near-plane triangle clipping, sub-pixel
+   head camera (`cf.eye`) + `cull_offsets(vo3d)` (`Driver.exe` 1.04 G-force sway
+   `±10 cm` X/Z, `±7 cm` Y, combined with host backward pullback `max(p542, p583)`,
+   up to `27.5 cm`), glass transparent, near-plane triangle clipping, sub-pixel
    triangles kept within 3% depth slack, everything within 25 cm + 1-ring
    neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
    (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
@@ -283,12 +286,15 @@ side mirror centres, eye, digital displays, and shell LOD.
 ### Shared-trim garbage, stub cockpits, shell lids and outside badges
 
 - **Shared-trim garbage & interior paint (`CockpitBinding`):** Sending
-  unpacked cockpit subsections (mirrors, tiling `wood`, `bump_stitching`,
-  `mottled`) to a host shared trim caused scrambled UVs (e.g. host 193 picked
-  `Chassis_LOD1`). All such subsections now take flat atlas cells on `_Interior`
-  (`FORCE_FLAT`); no converted interior uses a shared trim. Interior paint
-  explicitly picks `INTERIOR_PAINT` (`10122b9653b14e2a`) rather than "largest
-  stride-32 shared material" (host 193 had more `GLOBAL_LOD_Chrome` than paint).
+  unpacked cockpit subsections (tiling `wood`, `bump_stitching`, `mottled`,
+  tiling cabin trims) to a host shared trim caused scrambled UVs (e.g. host 193
+  picked `Chassis_LOD1`). Mirror glass uses `GLOBAL_Chassis_Chrome`
+  (`INTERIOR_MIRROR`), tiling cabin chrome uses `GLOBAL_LOD_Chrome`, and all
+  other flat subsections take Forza-derived flat atlas cells on `_Interior`
+  (`FORCE_FLAT`, `derived_flat_colour`); no converted interior uses a shared
+  trim. Interior paint explicitly picks `INTERIOR_PAINT` (`10122b9653b14e2a`,
+  145/147 vanilla interiors) rather than "largest stride-32 shared material"
+  (host 193 had more `GLOBAL_LOD_Chrome` than paint).
 - **Stub / missing cockpit carbins & shell lids (`is_stub`, `shell_closes`):**
   18 FH1 traffic cars have placeholder 17-vertex/8-triangle or missing cockpit
   carbins (with leftover Prius `_LOD0` atlases). `is_stub` (<1000 tris,
@@ -1623,16 +1629,17 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `SPEED_SLOTS` 3, `GEAR_CHARS`, why wheel displays move (no
   skin input on digital program), cockpit camera projection (`DSF_HFOV_DEG` 70°
   `0x005b7a57`, `DSF_ASPECT` 16/9 `0x00de50b0`, active `DSF_NEAR_CLIP` 0.1604 m
-  `0x005b8b0c` + `0x005aba02`), cockpit head motion (`visibility.CULL_OFFSETS` /
-  `previews.HEAD_OFFSETS`: G-force sway `[0x00f08c88]=0.10 m`, vertical scale
-  `|1 + [0x00f08c94]| = 0.7 -> 0.07 m` at `0x005b84c2..0x005b8870`; backward
-  speed pullback `p542` default `0.20 m` at `0x005b8a3e..0x005b8b06` / sideways
-  look lean `p583` median `0.20 m` at `0x005b8180..0x005b82a7`, mutually exclusive
-  via `1 - look_frac`; collision clamp `0x005b6c20` `x=0, y=±0.125, z=-0.30..+0.125`),
-  per-host chase camera (`chase.chase_camera`: `p302` distance `4.70..18.50 m`
+  `0x005b8b0c` + `0x005aba02`), cockpit head motion (`visibility.cull_offsets` /
+  `CULL_OFFSETS` / `previews.HEAD_OFFSETS`: G-force sway `[0x00f08c88]=0.10 m`,
+  vertical scale `|1 + [0x00f08c94]| = 0.7 -> 0.07 m` at `0x005b84c2..0x005b8870`,
+  combined with per-host backward pullback `max(p542, p583)` from `0x005b8a3e..0x005b8b06`
+  and `0x005b8180..0x005b82a7`, `0.125..0.275 m` across 150 hosts, 15 hosts > `0.20 m`,
+  max `0.275 m` on host 286; collision clamp `0x005b6c20` `x=0, y=±0.125, z=-0.30..+0.125`),
+  per-host rest chase camera (`chase.chase_camera`: `p302` distance `4.70..18.50 m`
   med `5.88 m`, `p301 + p304` height `1.25..8.32 m` med `1.71 m`, `Driver.exe`
-  `0x005b2c2f` `FUN_0088DF80(0x11)` & `0x005af51b` `FUN_0088E230(0x11)`, speed
-  pull-in `p600=1.0 m` at `0x005b2c97`, #507), `HUD_RECTS` (`GUI_SinglePlayer.fchunk`
+  `0x005b2c2f` `FUN_0088DF80(0x11)` & `0x005af51b` `FUN_0088E230(0x11)`; `0x005b2c97`
+  subtracts up to `p600=1.0 m` at speed, and post-conversion `settle_wheels` shifts
+  body-relative height by ~10–25 mm when both `p301` and `p304` are present, #507), `HUD_RECTS` (`GUI_SinglePlayer.fchunk`
   `SDFF[0]` `SDF4` incl. `~ HINT`), cockpit arms 6-segment 3D hulls & `POD_WHEEL_CLEAR`
   0.0506 m (`character_global.fchunk` `UPCB+0x7e10` `skel_ica` +
   `tanner_in_car_arms` + `vm2-20261216-051712` + `mod_hands.cpp::fix_arm`, #505),
@@ -1656,17 +1663,22 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   (`cagerace`), upgrade bonnets, mirror techniques, derived flat cockpit colours
   (`geometry.derived_flat_colour`: `cockpit_mottled` FH1 `0xa8dd0`/FM4 `0x2c274`
   `CockpitPlasticPaintScale=0.35`, `cockpit_plastic` `0xa0f84` `0.50`,
-  `cockpit_leather` `0xa2b14` `PaintScale=0.50`, `cockpit_bump_leather` `0xa48c4`
-  `0.50`, `cockpit_bump_plastic` `0xa3924` `0.30`, `cockpit_cloth` `0xa8890` /
-  `cockpit_solid` `0xaba4c` / `cockpit_stitching` `0xa321c`/`0x27ec0`
-  `PaintScale=0.50`, `cockpit_bump_stitching` `0xa5148`/`0x29fb4`
-  `StitchColor=0.70`, `cockpit_wood` `0xac154`/`0x2d740` `PaintScale=0.25` ×
-  `wood.xds`, `cockpit_carbon_fiber` `0xaca1c`/`0x2e078` 0.05/0.10 mixed by
-  `Shared.zip/carbonFiber.xds` alpha `126.9/255`, `cockpit_unicolor_carbon_fiber`
-  `0xaf7f0`/`0x2fa80` `0.10`, `cockpit_headliner` `0xa9530`/`0x2ca5c` `0.24`,
-  `black` `0x8adf4`/`0x1c9cc` `0.20`, `rubber_trim` `0x89034`/`0x1c1a0` `0.15`,
-  `grille1/2` `0xd7ae0`/`0xd8598` `Shared.zip/grille{1,2}_s_LOD0.xds` `81.3/255` ×
-  `GrilleColor=0.80`, overridden by per-car `ShaderSettings.xml`; #507), dash scene (`RT_W`,
+  `cockpit_leather` `0xa2b14` `PaintScale=0.50`, `cockpit_metal` `0xa76f0`/`0x2b3a4`
+  `PaintScale=0.002` (`cockpit_metal2` `0.010`), `cockpit_suede` `0xa41a0`/`0x28f3c`
+  `DiffuseColorMultiply=1.0` × `lerp(MottleLight=0, MottleDark=1, clouds_s_LOD0=0.3913)`,
+  `cockpit_bump_leather` `0xa48c4` `0.50`, `cockpit_bump_plastic` `0xa3924` `0.30`,
+  `cockpit_cloth` `0xa8890` / `cockpit_solid` `0xaba4c` / `cockpit_stitching`
+  `0xa321c`/`0x27ec0` `PaintScale=0.50`, `cockpit_bump_stitching` `0xa5148`/`0x29fb4`
+  linear CTAB default `StitchColor=0.70` vs sRGB XML overrides, `cockpit_wood`
+  `0xac154`/`0x2d740` `PaintScale=0.25` × `wood.xds`, `cockpit_carbon_fiber`
+  `0xaca1c`/`0x2e078` 0.05/0.10 and `cockpit_carbon_fiber{2,3}` `0xad508`/`0xadff4`
+  0.20/0.30 mixed by `Shared.zip/carbonFiber.xds` alpha `126.9/255` with exact
+  per-technique lookup, `cockpit_unicolor_carbon_fiber` `0xaf7f0`/`0x2fa80` `0.10`,
+  `cockpit_carbon_fiber_no_env` `0xb0194`/`0x30468` single linear CTAB `0.20`,
+  `cockpit_headliner` `0xa9530`/`0x2ca5c` `0.24`, `black` `0x8adf4`/`0x1c9cc` `0.20`,
+  `rubber_trim` `0x89034`/`0x1c1a0` `0.15`, `grille{1,2}{,_alpha}` `0xd7ae0`/`0xd803c`/
+  `0xd8598`/`0xd8af4` `Shared.zip/grille{1,2}_alpha.xds` (`Grille{1,2}Sampler`) linear
+  means × `GrilleColor=0.80`, overridden by per-car `ShaderSettings.xml`; #507), dash scene (`RT_W`,
   UIContract hashes, pose pivots), `speed_units` from labels,
   `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger (`FM4 0x82369a38`/`0x826373c8`,
   `FH1 0x826ae994`/`0x827d82b0`), `Dash.number()` 3-bit BGF key type tag

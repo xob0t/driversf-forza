@@ -262,27 +262,59 @@ NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
 #   <= [0x00f08c88] = 0.10 m, with vertical component scaled by 1 + [0x00f08c94]
 #   = 1 + (-1.7) = -0.7 (|dx| <= 0.10 m, |dy| <= 0.07 m, |dz| <= 0.10 m).
 # - 0x005b8a3e..0x005b8b06: speed pullback shifts backward (-forward = +z Forza)
-#   by p542 * speed_frac * (1 - look_frac); p542 default = 0.20 m (83/150 hosts
-#   override 0.125..0.275 m, median 0.175 m).
+#   by p542 * speed_frac * (1 - look_frac) on top of sway; across 150 vanilla hosts
+#   p542 is 0.125..0.275 m (default 0.20 m, 15 hosts > 0.20 m, max 0.275 m on host 286).
 # - 0x005b8180..0x005b82a7: sideways look shifts backward by clamp(-look, 0, 1) * p583
-#   (143/150 hosts 0.10..0.25 m, median 0.20 m), mutually exclusive with speed pullback
-#   via (1 - look_frac), so backward travel is bounded by max(p542, p583) = 0.20 m.
+#   (0.0..0.25 m, median 0.20 m), mutually exclusive with speed pullback via (1 - look_frac),
+#   so per-host backward travel is max(p542, p583) combined with G-force sway.
 # - 0x005b6c20: collision-spring clamp keeps x=0, y in [-p462, +p461] = +-0.125 m,
 #   z in [-p418, +p419] = [-0.30, +0.125] m; longitudinal surge 0x005b6a50 params
 #   (p442/446/447/449/450) are 0 on 150/150 vanilla hosts.
 GFORCE_SWAY_MAX = 0.10
 GFORCE_SWAY_Y_SCALE = 0.7
 SPEED_PULLBACK_DEFAULT = 0.20
-CULL_OFFSETS = [
-    (0.0, 0.0, 0.0),
-    (GFORCE_SWAY_MAX, 0.0, 0.0),
-    (-GFORCE_SWAY_MAX, 0.0, 0.0),
-    (0.0, round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6), 0.0),
-    (0.0, -round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6), 0.0),
-    (0.0, 0.0, -GFORCE_SWAY_MAX),
-    (0.0, 0.0, GFORCE_SWAY_MAX),
-    (0.0, 0.0, SPEED_PULLBACK_DEFAULT),
-]
+SPEED_PULLBACK_MAX = 0.275  # 150-host max of max(p542, p583) (host 286)
+
+
+def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, float]]:
+    """Cockpit head-motion envelope (Forza space, m) derived from Driver.exe 1.04:
+    G-force sway (+-0.10 X/Z, +-0.07 Y) at rest and combined with the host's backward
+    pullback max(p542, p583) (falling back to the 150-host max 0.275 m when no VO3D
+    is given)."""
+    pullback = SPEED_PULLBACK_MAX
+    if vo3d_data is not None:
+        from dsfforza.formats.vo3d import VO3D
+
+        v = VO3D.parse(vo3d_data)
+        p542 = float(v.get(542))
+        p583 = float(v.get(583))
+        if p542 > 0.0 or p583 > 0.0:
+            pullback = max(0.0, p542, p583)
+    dy = round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6)
+    pb = round(pullback, 6)
+    offsets = [
+        (0.0, 0.0, 0.0),
+        (GFORCE_SWAY_MAX, 0.0, 0.0),
+        (-GFORCE_SWAY_MAX, 0.0, 0.0),
+        (0.0, dy, 0.0),
+        (0.0, -dy, 0.0),
+        (0.0, 0.0, -GFORCE_SWAY_MAX),
+        (0.0, 0.0, GFORCE_SWAY_MAX),
+    ]
+    if pb > 0.0:
+        offsets.extend(
+            [
+                (0.0, 0.0, round(pb + GFORCE_SWAY_MAX, 6)),
+                (GFORCE_SWAY_MAX, 0.0, pb),
+                (-GFORCE_SWAY_MAX, 0.0, pb),
+                (0.0, dy, pb),
+                (0.0, -dy, pb),
+            ]
+        )
+    return offsets
+
+
+CULL_OFFSETS = cull_offsets()
 
 
 def _clip_near(poly: list[tuple], near: float = NEAR_PLANE) -> list[tuple]:

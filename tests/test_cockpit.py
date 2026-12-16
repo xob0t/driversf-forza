@@ -1693,51 +1693,81 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
             "unicolor_carbon_fiber",
             "headliner",
             "wood",
+            "carbon_fiber_no_env",
+            "carbon_fiber2",
+            "suede",
         ),
     )
-    # mottled scales by 0.35 / 0.50 in linear light; stitching stays 0.50 / 0.50; metal raw.
+    # mottled scales by 0.35 / 0.50; stitching stays 0.50 / 0.50; bump_stitching uses
+    # compiled CTAB linear default 0.7 / 0.50 = 1.4x (no sRGB decode); metal defaults to
+    # PaintScale 0.002 / 0.50; suede scales by DiffuseColorMultiply * clouds_lin / 0.50.
     c_mottled = cg.derived_flat_colour(sec, sec.subsections[0], red_atlases)
     c_stitch = cg.derived_flat_colour(sec, sec.subsections[1], red_atlases)
     c_bump = cg.derived_flat_colour(sec, sec.subsections[2], red_atlases)
     c_metal = cg.derived_flat_colour(sec, sec.subsections[3], red_atlases)
+    c_suede = cg.derived_flat_colour(sec, sec.subsections[10], red_atlases)
     assert c_stitch == (220, 40, 30, 255), c_stitch
-    assert c_metal == (220, 40, 30, 255), c_metal
     assert 180 <= c_mottled[0] <= 195 and c_mottled[1] < 40 and c_mottled[3] == 255, c_mottled
-    assert 200 <= c_bump[0] <= 218 and c_bump[3] == 255, c_bump
+    assert c_bump[0] >= 245 and c_bump[1] > 40 and c_bump[3] == 255, c_bump
+    assert c_metal[0] < 35 and c_metal[3] == 255, c_metal
+    assert 190 <= c_suede[0] <= 205 and c_suede[3] == 255, c_suede
 
-    # Procedural/shared defaults from Normal.xml + Shared.zip
+    # Procedural/shared defaults from Normal.xml + FXL CTAB + Shared.zip
     assert cg.derived_flat_colour(sec, sec.subsections[4]) == (20, 20, 20, 255)
     assert cg.derived_flat_colour(sec, sec.subsections[5]) == (26, 26, 26, 255)
     assert cg.derived_flat_colour(sec, sec.subsections[6]) == (61, 61, 61, 255)
+    # cockpit_carbon_fiber_no_env: single linear CTAB default 0.20 -> sRGB 124
+    assert cg.derived_flat_colour(sec, sec.subsections[8]) == (124, 124, 124, 255)
+    # cockpit_carbon_fiber2: Normal.xml defaults 0.20 / 0.30 (distinct from base 0.05 / 0.10)
+    c_cf2 = cg.derived_flat_colour(sec, sec.subsections[9])
+    assert 63 <= c_cf2[0] <= 67 and c_cf2[0] == c_cf2[1] == c_cf2[2], c_cf2
     # Wood falls back when wood_rgb is None, and scales wood_rgb by PaintScale / 0.50 when given.
     assert cg.derived_flat_colour(sec, sec.subsections[7]) == (84, 48, 26, 255)
     c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_rgb=(168.0, 96.0, 34.0))
     assert 115 <= c_wood[0] <= 130 and 65 <= c_wood[1] <= 78 and c_wood[2] < 32, c_wood
 
-    # Outside procedural shaders: black, rubber_trim, grille1
-    out_sec = _quad_section("hooda", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("black", "rubber_trim", "grille1"))
+    # Outside procedural shaders: black, rubber_trim, grille1/grille1_alpha/grille2/grille2_alpha
+    # (bound to grille1_alpha.xds / grille2_alpha.xds, NOT SuperLOD *_s_LOD0.xds).
+    out_sec = _quad_section(
+        "hooda",
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+        ("black", "rubber_trim", "grille1", "grille1_alpha", "grille2", "grille2_alpha"),
+    )
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[0], outside=True) == (51, 51, 51, 255)
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[1], outside=True) == (38, 38, 38, 255)
-    c_grille = cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True)
-    assert 60 <= c_grille[0] <= 66 and c_grille[0] == c_grille[1] == c_grille[2], c_grille
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True) == (30, 31, 30, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[3], outside=True) == (29, 30, 29, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[4], outside=True) == (16, 16, 16, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[5], outside=True) == (15, 15, 15, 255)
 
-    # Per-car ShaderSettings.xml RGB & cabin PaintScale overrides (e.g. KOE_Agera_11 cockpit_leather=0.30)
+    # Per-car ShaderSettings.xml RGB & cabin PaintScale overrides:
+    # - exterior carbon_fiber override must NOT leak into cockpit_carbon_fiber
+    # - XML StitchColor override IS sRGB-decoded (unlike the linear CTAB default)
+    # - cockpit_metal PaintScale override (e.g. Chevelle 0.109) scales metal properly
     with tempfile.TemporaryDirectory() as tmp:
         car_dir = Path(tmp)
         (car_dir / "ShaderSettings.xml").write_text(
             "<ShaderSettings>"
             '<carbon_fiber><CarbonFiberDiffuseColor r="0.20" g="0.20" b="0.20" a="1"/>'
             '<CarbonFiberDiffuseColor2 r="0.20" g="0.20" b="0.20" a="1"/></carbon_fiber>'
-            '<cockpit_carbon_fiber><CarbonFiberDiffuseColor r="0.12" g="0.12" b="0.12" a="1"/>'
-            '<CarbonFiberDiffuseColor2 r="0.12" g="0.12" b="0.12" a="1"/></cockpit_carbon_fiber>'
             '<cockpit_leather><PaintScale value="0.30"/></cockpit_leather>'
+            '<cockpit_metal><PaintScale value="0.109"/></cockpit_metal>'
+            '<cockpit_bump_stitching><StitchColor r="0.70" g="0.70" b="0.70" a="1"/></cockpit_bump_stitching>'
             "</ShaderSettings>",
             encoding="utf-8",
         )
         cc = cg.parse_shader_colours(car_dir)
         ss = fm.shader_settings(car_dir)
-        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=False) == (31, 31, 31, 255)
+        # Exterior carbon_fiber gets its override (51), cockpit_carbon_fiber keeps default (20)
         assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=True) == (51, 51, 51, 255)
+        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=False) == (20, 20, 20, 255)
+        # XML StitchColor=0.70 is sRGB-decoded (linear 0.448 < CTAB 0.70 -> darker than default)
+        c_bump_xml = cg.derived_flat_colour(sec, sec.subsections[2], red_atlases, colours=cc)
+        assert 200 <= c_bump_xml[0] <= 218 and c_bump_xml[0] < c_bump[0], (c_bump_xml, c_bump)
+        # Metal override (Chevelle 0.109 on (177, 179, 181) -> ~88)
+        grey_m = FakeAtlases(bytes([177, 179, 181, 255]) * 16)
+        c_metal_ov = cg.derived_flat_colour(sec, sec.subsections[3], grey_m, settings=ss)
+        assert 85 <= c_metal_ov[0] <= 90 and c_metal_ov[3] == 255, c_metal_ov
         grey_atlases = FakeAtlases(bytes([107, 107, 108, 255]) * 16)
         sec_l = _quad_section("interior", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("leather", "bump_plastic"))
         c_leather = cg.derived_flat_colour(sec_l, sec_l.subsections[0], grey_atlases, settings=ss)
@@ -1745,14 +1775,38 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
         assert 83 <= c_leather[0] <= 87 and c_leather == c_bplast, (c_leather, c_bplast)
 
 
+def test_flat_map_keys_by_lod_without_aliasing():
+    # Issue #507 review: shell sections have subsections at LOD 1..5 with the same
+    # (section.name, material, uv_transform); flat_map must key by sub.lod so LOD 1
+    # never shadows the selected LOD 5 colour.
+    from dsfforza.convert.cockpit import interior as ci
+
+    sec = _quad_section("body", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("matte_colors", "matte_colors"))
+    sub_lod1, sub_lod5 = sec.subsections
+    sub_lod1.lod, sub_lod5.lod = 1, 5
+    mats = ci.InteriorMaterials(
+        textured=b"T" * 8, needles=None, texture=b"X" * 8, shared={}, layout={}, needle_part=None, cabin_part=0
+    )
+    flat_map = {
+        ("body", 1, "matte_colors", sub_lod1.uv_transform): (18, 17, 18, 255),
+        ("body", 5, "matte_colors", sub_lod5.uv_transform): (255, 255, 255, 255),
+    }
+    binding = ci.CockpitBinding(None, mats, (0.0, 0.0), flat_map=flat_map)
+    assert binding._flat_colour(sec, sub_lod1) == (18, 17, 18, 255)
+    assert binding._flat_colour(sec, sub_lod5) == (255, 255, 255, 255)
+
+
 def test_chase_camera_reads_vo3d_p301_p302_p304():
     # Issue #507: Driver.exe 0x005b2c2f / 0x005af51b reads chase distance = p302 and
-    # chase height = p301 + p304 per host vehicle.
+    # chase height = p301 + p304 per host vehicle, guarding None / non-positive inputs.
     from dsfforza.convert.cockpit import chase
     from dsfforza.convert.forza2dsf.vertices import Placement
     from dsfforza.formats.vo3d import VO3D, patch_vo3d
 
+    assert chase.chase_camera(None) == (chase.CHASE_DISTANCE, chase.CHASE_HEIGHT)
     base = VO3D(147, {}).build()
+    bad = patch_vo3d(base, {301: -1.0, 302: 0.0, 304: 0.0})
+    assert chase.chase_camera(bad) == (chase.CHASE_DISTANCE, chase.CHASE_HEIGHT)
     host147 = patch_vo3d(base, {301: 1.27, 302: 6.10, 304: 0.41})
     dist, height = chase.chase_camera(host147)
     assert abs(dist - 6.10) < 1e-5 and abs(height - 1.68) < 1e-5, (dist, height)
@@ -1769,19 +1823,28 @@ def test_chase_camera_reads_vo3d_p301_p302_p304():
 
 
 def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
-    # Issue #507: visibility.CULL_OFFSETS matches Driver.exe 1.04 G-force sway
-    # ([0x00f08c88]=0.10 m, vertical scale |1 + (-1.7)| = 0.7 -> 0.07 m) and backward
-    # speed pullback / look-lean max(p542, p583) = 0.20 m; previews.HEAD_OFFSETS matches.
+    # Issue #507: visibility.cull_offsets / CULL_OFFSETS matches Driver.exe 1.04 G-force sway
+    # ([0x00f08c88]=0.10 m, vertical scale |1 + (-1.7)| = 0.7 -> 0.07 m) combined with per-host
+    # backward pullback max(p542, p583) (defaulting to 150-host max 0.275 m); previews.HEAD_OFFSETS
+    # applies Placement's 180-degree Y turn (-x, y, -z).
     from dsfforza.convert.cockpit import previews, visibility
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
 
     assert visibility.GFORCE_SWAY_MAX == 0.10
     assert visibility.GFORCE_SWAY_Y_SCALE == 0.7
-    assert visibility.SPEED_PULLBACK_DEFAULT == 0.20
+    assert visibility.SPEED_PULLBACK_MAX == 0.275
     assert (0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
     assert (-0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
     assert (0.0, 0.07, 0.0) in visibility.CULL_OFFSETS
     assert (0.0, -0.07, 0.0) in visibility.CULL_OFFSETS
     assert (0.0, 0.0, -0.10) in visibility.CULL_OFFSETS
     assert (0.0, 0.0, 0.10) in visibility.CULL_OFFSETS
-    assert (0.0, 0.0, 0.20) in visibility.CULL_OFFSETS
-    assert [(x, y, -z) for x, y, z in visibility.CULL_OFFSETS] == previews.HEAD_OFFSETS
+    assert (0.0, 0.0, 0.375) in visibility.CULL_OFFSETS  # 0.275 pullback + 0.10 sway
+    assert (0.10, 0.0, 0.275) in visibility.CULL_OFFSETS
+    assert [(-x, y, -z) for x, y, z in visibility.CULL_OFFSETS] == previews.HEAD_OFFSETS
+
+    host286 = patch_vo3d(VO3D(286, {}).build(), {542: 0.275, 583: 0.175})
+    assert (0.0, 0.0, 0.375) in visibility.cull_offsets(host286)
+    host147 = patch_vo3d(VO3D(147, {}).build(), {542: 0.15, 583: 0.20})
+    off147 = visibility.cull_offsets(host147)
+    assert (0.0, 0.0, 0.30) in off147 and (0.10, 0.0, 0.20) in off147

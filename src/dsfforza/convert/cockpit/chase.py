@@ -37,9 +37,11 @@ LOD1_CABIN = ("interior", "seatl", "seatr", "steering_wheel")
 # - 0x005b2c2f calls FUN_0088DF80(0x11) -> (p300, p301, p302) (camera offset from target;
 #   p300 always 0, p301 0.96..5.20 m med 1.27 m, p302 4.70..18.50 m med 5.88 m).
 # - 0x005af51b calls FUN_0088E230(0x11) -> (p303, p304, p305) (target offset; p304
-#   0.00..3.32 m med 0.45 m). Camera height above car origin is p301 + p304 (1.25..8.32 m,
+#   0.00..3.32 m med 0.45 m). Rest camera height above car origin is p301 + p304 (1.25..8.32 m,
 #   med 1.71 m; matches clonetest.lua probe 1.65..1.77 m on hosts 134/147/266).
-# - 0x005b2c97 pulls z closer by clamp(speed_frac, 0, 1) * p600 (1.0 m on 149/150 hosts).
+# - Note: 0x005b2c97 subtracts clamp(speed_frac, 0, 1) * p600 (1.0 m on 149/150 hosts) from
+#   p302 at speed, and post-conversion settle_wheels shifts body-relative height by ~10..25 mm
+#   where both p301 and p304 are present in the final post-handling VO3D.
 # Fallback values below are the 150-host vanilla medians when no host VO3D is given.
 CHASE_CAMERA_PARAMS = (301, 302, 304)
 CHASE_DISTANCE = 5.88
@@ -49,14 +51,22 @@ CHASE_HEIGHT = 1.71
 CHASE_AZIMUTHS = 12
 
 
-def chase_camera(vo3d_data: bytes) -> tuple[float, float]:
-    """(distance, height) of DSF's Normal chase camera in car-origin space from a host's
-    VO3D: distance = p302 behind origin, height = p301 + p304 above origin (Driver.exe
-    0x005b2c2f / 0x005af51b)."""
+def chase_camera(vo3d_data: bytes | None) -> tuple[float, float]:
+    """(distance, height) of DSF's rest Normal chase camera in car-origin space from a
+    host's VO3D: distance = p302 behind origin, height = p301 + p304 above origin
+    (Driver.exe 0x005b2c2f / 0x005af51b). Falls back to (CHASE_DISTANCE, CHASE_HEIGHT)
+    when `vo3d_data` is None or yields non-positive distance/height."""
+    if not vo3d_data:
+        return CHASE_DISTANCE, CHASE_HEIGHT
     from dsfforza.formats.vo3d import VO3D
 
     v = VO3D.parse(vo3d_data)
-    return v.get(302), v.get(301) + v.get(304)
+    dist = float(v.get(302))
+    height = float(v.get(301)) + float(v.get(304))
+    return (
+        dist if dist > 0.0 else CHASE_DISTANCE,
+        height if height > 0.0 else CHASE_HEIGHT,
+    )
 
 
 def chase_eyes(
