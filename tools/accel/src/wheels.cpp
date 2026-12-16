@@ -243,7 +243,7 @@ struct Quadratic {
 
     void split(double* cuts, int& count) const {
         const double disc = b*b - 4*a*c;
-        if (disc <= 0) return; // constant sign, including tangencies
+        if (disc < 0) return; // no real roots; keep tangencies (disc == 0) as interval cuts
         const double q = -0.5 * (b + std::copysign(std::sqrt(disc), b));
         if (std::abs(q) < std::abs(a)) cuts[count++] = q/a;
         if (std::abs(c) < std::abs(q)) cuts[count++] = c/q;

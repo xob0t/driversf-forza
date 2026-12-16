@@ -105,3 +105,37 @@ def test_equal_fits_do_not_share_different_arch_bakes():
     assert min(front.values()) < min(rear.values()) == 0.5
     assert w.wheel_skies([rim], 1, arches=w.wheel_arches([body], *hubs)["front"]) is front
     assert w.wheel_skies([rim], 1, arches=w.wheel_arches([], *hubs)["front"]) == rear
+
+
+def test_tangency_double_root_does_not_block_interval():
+    """A single grazing tangency at an interval midpoint must block 0 radians, not pi,
+    in both pure-NumPy and native _accel paths."""
+    import contextlib
+
+    s = 1.0 / math.sqrt(2.0)
+    rays = np.array([[0.0, 0.0, 0.0, s, s]])
+    tri = np.array([[[1.0, 1.0, -2.0], [1.0, 1.0, 2.0], [1.0, 2.0, 0.0]]])
+    hemi = w._hemisphere(w.WHEEL_AO_RAYS)
+    r_max = float(np.max(np.hypot(hemi[:, 0], hemi[:, 1]) / hemi[:, 2]))
+    tri_tangent = np.array([[[1.0, r_max, -2.0], [1.0, r_max, 2.0], [1.0, r_max + 1.0, 0.0]]])
+    backends = [False, True] if hasattr(_accel.load(), "dsff_wheel_turn") else [False]
+    for use_accel in backends:
+        ctx = contextlib.nullcontext() if use_accel else mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1")
+        with ctx:
+            np.testing.assert_allclose(w._blocked_turn(rays, tri), [0.0], atol=1e-14)
+            assert w.wheel_sky([[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]], [], arches=(tri_tangent,)) == [0.5]
+
+
+def test_nonfinite_body_triangles_filtered_consistently():
+    """Malformed body triangles with NaN coordinates must be dropped before building the
+    arch bounds tree so Python and native paths agree and sibling geometry stays active."""
+    valid = _roof(0.25)
+    bad = valid.copy()
+    bad[0, 0, 1] = float("nan")
+    mixed = np.concatenate((valid, bad))
+    with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+        ref = w.wheel_sky([[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]], [], arches=(valid,))
+        got_py = w.wheel_sky([[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]], [], arches=(mixed,))
+    assert got_py == ref and got_py[0] < 0.5
+    if hasattr(_accel.load(), "dsff_wheel_turn"):
+        assert w.wheel_sky([[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]], [], arches=(mixed,)) == ref

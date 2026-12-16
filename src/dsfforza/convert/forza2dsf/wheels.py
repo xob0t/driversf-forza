@@ -919,7 +919,7 @@ def _turn_intervals(rays, tri):
     disc = b * b - 4 * a * c
     q = -0.5 * (b + np.copysign(np.sqrt(np.maximum(0, disc)), b))
     roots = np.hstack(
-        [np.divide(u, v, out=np.ones_like(u), where=(disc > 0) & (abs(u) < abs(v))) for u, v in ((q, a), (c, q))]
+        [np.divide(u, v, out=np.ones_like(u), where=(disc >= 0) & (abs(u) < abs(v))) for u, v in ((q, a), (c, q))]
     )
     cuts = np.sort(roots, axis=1)
     lo = np.pad(cuts, ((0, 0), (1, 0)), constant_values=-1)
@@ -937,6 +937,7 @@ def _blocked_turn(rays, tri):
     """Measure the union of blocked intervals on each ray's upper half-turn."""
     from dsfforza import _accel
 
+    tri = tri[np.isfinite(tri).all((1, 2))]
     tri = tri[tri[:, :, 0].max(1) >= rays[:, 0].min()]
     if not len(tri):
         return np.zeros(len(rays))
