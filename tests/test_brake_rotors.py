@@ -58,6 +58,15 @@ def _rotor(count: int = 16, material_disc: str = "rotor", material_hub: str = "h
     return [carbin.Section("rotorLF", (0.0, 0.0, 0.0), (-0.03, -0.14, -0.14), (0.02, 0.14, 0.14), [], verts, subs, 3)]
 
 
+def _joined_rotor(material: str = "brake"):
+    """The hub flares out to the disc's inner edge. The UV/normal split duplicates that edge."""
+    rotor = _rotor(material_disc=material)
+    verts = rotor[0].vertices_for(rotor[0].subsections[0])
+    for i, p in enumerate(_ring(0.11, 0.02, 16)):
+        verts[i].position = verts[48 + i].position = p
+    return rotor
+
+
 class Section(unittest.TestCase):
     def test_forza_size_whatever_the_fit(self):
         """The wheel part's fit scales the wheel model, not the rotor: through wheel_point the
@@ -81,6 +90,55 @@ class Section(unittest.TestCase):
             self.assertLessEqual(max(r), hi + 1e-6)
         self.assertTrue(all(sub.lod == 1 for sub in section.subsections))
         self.assertFalse(section.plain)
+
+    def test_joined_hub_keeps_its_outer_triangles(self):
+        for material in ("brake", "rotor"):
+            with self.subTest(material=material):
+                rotor = _joined_rotor(material)
+                section = forza2dsf.brake_rotor_section(rotor, 1)
+                parts = {sub.material: sub for sub in section.subsections}
+                for role, source in zip((forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB), rotor[0].subsections, strict=True):
+                    self.assertEqual(
+                        [section.lod_vertices[i].position for i in parts[role].indices],
+                        [rotor[0].vertices_for(source)[i].position for i in source.indices],
+                    )
+
+    def test_back_cap_can_reach_the_axis_only_behind_the_hub(self):
+        from dsfforza.convert.forza2dsf import wheels
+
+        for x, expected in ((0.03, 0.11), (-0.01, None)):
+            rotor = _joined_rotor()
+            disc = rotor[0].subsections[0]
+            verts = rotor[0].vertices_for(disc)
+            disc.indices.extend([16, 17, len(verts)])
+            verts.append(carbin.Vertex((x, 0, 0), (0, 0), (0, 0), (1, 0, 0)))
+            joint = wheels._rotor_joint(*wheels._rotor_triangles(rotor))
+            self.assertAlmostEqual(joint, expected)
+
+    def test_partial_arc_and_overlapping_parts_keep_the_fallback(self):
+        from dsfforza.convert.forza2dsf import wheels
+
+        for overlap in (False, True):
+            rotor = _joined_rotor()
+            verts = rotor[0].vertices_for(rotor[0].subsections[0])
+            if overlap:
+                verts[32].position = (-0.03, 0, 0.13)
+            else:
+                for i in range(8):
+                    verts[48 + i].position = (-0.01, *verts[i].position[1:])
+            self.assertIsNone(wheels._rotor_joint(*wheels._rotor_triangles(rotor)))
+
+    def test_plain_hat_meets_the_disc_at_the_source_joint(self):
+        from dsfforza.convert.forza2dsf import wheels
+
+        with mock.patch.object(wheels, "BRAKE_ROTOR_MAX_TRIANGLES", 1):
+            section = forza2dsf.brake_rotor_section(_joined_rotor(), 1)
+        self.assertTrue(section.plain)
+        parts = {sub.material: {section.lod_vertices[i].position for i in sub.indices} for sub in section.subsections}
+        hub, disc = parts[forza2dsf.ROTOR_HUB], parts[forza2dsf.ROTOR_DISC]
+        self.assertAlmostEqual(max(math.hypot(y, z) for _, y, z in hub), 0.11)
+        self.assertAlmostEqual(min(math.hypot(y, z) for _, y, z in disc), 0.11)
+        self.assertGreaterEqual(len(hub & disc), wheels.PLAIN_ROTOR_SEGMENTS)
 
     def test_heavy_rotor_gets_a_plain_disc(self):
         rotor = _rotor(count=forza2dsf.BRAKE_ROTOR_MAX_TRIANGLES)  # 4 triangles per segment
