@@ -78,16 +78,18 @@ from dsfforza.formats import carbin
 
 PLATE_TECHNIQUE = "dsf_plate"
 SECTION_SUFFIX = "_plate_"  # <surface>_plate_front / _plate_rear
-# The plate in the shared paint atlas 00122b73d1fa1227: u0, v0, u1, v1 (vanilla 227's quads).
+# The plate in the shared paint atlas 00122b73d1fa1227: u0, v0, u1, v1 (texels 505..613 x 454..510).
 PLATE_UV = (0.4929, 0.8867, 0.5986, 0.9971)
-DEFAULT_SIZE = (0.26, 0.122)  # vanilla median quad; TODO(fit, #527): a fleet median used per car
 FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)
-# TODO(fit, #527): the search's thresholds, bands and costs below (FLAT_RMS to LOD_PUSH_LIMIT,
-# the POCKET_* bounds but VANILLA_MIN_PLATE and POCKET_DEEP, the window search's score and walks,
-# the 0.15..1.45 m height band, face_cells' 0.3 m) were set on named cars as each report came in.
-# FACE_DOWN, MAX_TILT, MIN_WIDTH, PROUD and PLATE_AO are vanilla's plates (research/plates.md,
-# "Fitted-rule audit").
+# TODO(fit, #527): the search's remaining thresholds, bands and costs below (FLAT_RMS, COPLANAR,
+# RECESS_STEP, BRACKET_TILT, OPENING, PRIOR_BAND..FLAT_BAND, MIN_FIT, fallback costs and margins,
+# LOD_PUSH_LIMIT, POCKET_RISE/GAP/WALL/ROOM, POCKET_OFF_CENTRE, upper bounds of POCKET_WIDTH/HEIGHT,
+# choose_pocket's most-rows rule, the window search's score and walks, the 0.15..1.45 m height band,
+# face_cells' 0.3 m) were set on named cars and show continuous distributions across the 721-car
+# roster without clean physical gaps. FACE_DOWN, MAX_TILT, BEND_MAX, MIN_WIDTH, PROUD and PLATE_AO
+# are vanilla's plates; LAMP_REACH and POCKET_DEEP sit in measured 721-car roster gaps
+# (research/plates.md, "Fitted-rule audit").
 FLAT_RMS = 0.003  # plane-fit RMS of a usable mounting face
 COPLANAR = 0.004  # recess region: within this of the plane
 PROUD = 0.003  # plate in front of the face
@@ -101,10 +103,12 @@ MAX_TILT = 0.8  # dd/dy of a plate facing up (about 39 degrees)
 FACE_DOWN = 0.4  # about 22 degrees
 BRACKET_TILT = 0.25  # |dz/dy| of a fallback plate on a bracket (about 14 degrees)
 # A fallback plate on a bumper that curves back towards the sides bends at its centre
-# line, each half turned back by up to this dd/ds (about 11 degrees). Vanilla
-# bends plates so: 25 of 120 front plates in two halves turn by over 2 degrees, the
-# '68 Camaro's by 24, the Eldorado's by 14 (research/plates.md, "Bent plates").
-BEND_MAX = 0.2
+# line, each half turned back by up to this dd/d|s|. Derived from all 150 vanilla cars
+# (exact PLATE_UV face triangles, |nz| > 0.5): vanilla's steepest bent plate ('68 Camaro,
+# 158 front) turns 23.65 deg between halves (11.825 deg per half, tan = 0.2094, 0.21 on
+# rest()'s 0.01 grid; next Eldorado 149 at 0.1238; rear max 0.0463 / 5.31 deg on 135;
+# research/plates.md, "Bent plates").
+BEND_MAX = 0.21
 OPENING = 0.1  # a cell this far behind the plate is a hole (grille, gap), not its face
 PRIOR_BAND = 0.3  # recesses searched within this of the host's plate height (m)
 WIDE_BAND = 0.5  # ... and within this when there is none nearer
@@ -196,7 +200,9 @@ def host_plates(stream, vehc) -> HostPlates:
                 e8 = vb.element(8)
                 uvs = [vb.read(e8, i)[:2] for i in tri]
                 cu, cv = sum(u for u, _ in uvs) / 3, sum(v for _, v in uvs) / 3
-                if not (u0 - 0.005 < cu < u1 + 0.005 and v0 - 0.005 < cv < v1 + 0.003):
+                # Exact plate face rect in shared atlas 00122b73d1fa1227 (texels 505..613 x 454..510);
+                # a margin outside u0 bleeds into the dark seam at x=500 (vanilla 189 front fenders).
+                if not (u0 <= cu <= u1 and v0 <= cv <= v1):
                     continue
                 e9 = vb.element(9)
                 s9 = tuple(vb.read(e9, tri[0])[:2]) if e9 is not None else (0, 0)
@@ -555,7 +561,7 @@ POCKET_REACH = (0.45, 0.3)  # rays across and up / down (m)
 VANILLA_MIN_PLATE = (0.226, 0.101)
 POCKET_WIDTH = (VANILLA_MIN_PLATE[0] - PX, 0.80)
 POCKET_HEIGHT = (VANILLA_MIN_PLATE[1] - PX, 0.32)
-POCKET_OFF_CENTRE = 0.08  # pocket centre within this of x = 0
+POCKET_OFF_CENTRE = 0.08  # pocket centre within this of x = 0; TODO(fit, #527): inactive on all 721 cars
 POCKET_MERGE = 0.03  # seeds whose pockets agree within this are one pocket
 # Rear plates only: at the front the closed openings are air intakes and grilles whose
 # mesh is texture, not geometry (the RSX's and F40's lower intakes, the 135i's kidneys,
@@ -568,7 +574,14 @@ POCKET_ROOM = (0.02, 0.015)
 # (the M3 GTR race car's 1.4 m, the ARX-02a's 0.36, the Corvette Z06's 0.21), not a
 # plate pocket (bumper pockets' run to about 0.1: the Syclone's, the Chevelle's).
 POCKET_DEEP = 0.2
-LAMP_REACH = (0.02, 0.06)  # a plate lamp this near a pocket lights it (across, up / down)
+# A plate lamp this near a pocket lights it (across, up / down). Measured across all 66
+# rear numplate-lamp cars (721-car roster): all 48 production lamp-lit usable pockets
+# across 47 cars (BMW_1M_11 has two) sit at dx <= 0.0126 m (PON_FirebirdTransAm_77 side
+# lamps; 46 other cars 0.000 m) and dy <= 0.0122 m (0.0270 m including relaxed wide
+# AST_DB5Vantage_64 at w = 0.86 m), while unlit usable pockets sit at dy >= 0.0754 m and
+# unrelated horizontal offset is dx = 0.0376 m; (0.025, 0.05) is the midpoint of those
+# empty gaps.
+LAMP_REACH = (0.025, 0.05)
 
 
 @dataclass
@@ -740,6 +753,7 @@ def choose_pocket(found: list[Pocket], prior_y: float, lamps=()) -> Pocket | Non
     if not found:
         return None
     lit = [p for p in found if lamp_beside(p, lamps)]
+    # TODO(fit, #527): most centre-line seed rows ranking was set on multi-pocket rears (#408, #446).
     return max(lit or found, key=lambda p: (p.seeds, -abs(p.centre[1] - prior_y)))
 
 
@@ -825,13 +839,19 @@ class Plate:
         }
 
 
-def _fit_size(base: tuple[float, float], room: tuple[float | None, float | None], allow_up: bool = False):
+def _fit_size(base: tuple[float, float], room: tuple[float | None, float | None]):
     """Host plate size scaled (aspect kept) to fit `room` (None = unbounded)."""
     w, h = base
-    k = 1.0 if not allow_up else 1.3
-    if room[0]:
+    if not (math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0):
+        raise ValueError(f"invalid plate size {base!r}")
+    k = 1.0
+    if room[0] is not None:
+        if not math.isfinite(room[0]) or room[0] <= 0:
+            raise ValueError(f"invalid plate width room {room[0]!r}")
         k = min(k, room[0] / w)
-    if room[1]:
+    if room[1] is not None:
+        if not math.isfinite(room[1]) or room[1] <= 0:
+            raise ValueError(f"invalid plate height room {room[1]!r}")
         k = min(k, room[1] / h)
     return (w * max(MIN_FIT, k), h * max(MIN_FIT, k))
 
@@ -1111,18 +1131,24 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
 def plan_end(
     tris, end: str, host: HostPlate, prior_y: float, ground: float, half_width: float, forza_mesh=None, lamps=()
 ) -> Plate:
-    base = host.size if host.size[0] > 0.15 else DEFAULT_SIZE
-    if base[0] > 0.45:  # a vanilla oddity (Super Car 01's front: 0.99 m, several pieces)
-        base = DEFAULT_SIZE
+    base = host.size
+    if not (math.isfinite(base[0]) and math.isfinite(base[1]) and base[0] > 0 and base[1] > 0):
+        raise ValueError(f"{end} plate: invalid host plate size {base!r}")
     if forza_mesh is not None:
         _, mesh, name = forza_mesh
-        v = np.array([view_coords(end, p) for t in mesh for p in t])
+        v = np.array([view_coords(end, p) for t in mesh for p in t], dtype=float)
+        if not v.size or not np.isfinite(v).all():
+            raise ValueError(f"{end} plate: non-finite Forza plate mesh on {name}")
         lo, hi = v.min(axis=0), v.max(axis=0)
+        # Forza's own plate quad dimensions (all 34 quads across the 721-car roster have
+        # aspect 1.83..2.11, matching DSF's 108 x 57 = 1.90:1 plate atlas rect).
+        size = (float(hi[0] - lo[0]), float(hi[1] - lo[1]))
+        if not (size[0] > 0 and size[1] > 0):
+            raise ValueError(f"{end} plate: degenerate Forza plate mesh on {name} ({size[0]:.4f} x {size[1]:.4f})")
         a = np.c_[v[:, 1], np.ones(len(v))]
         (b, _), *_ = np.linalg.lstsq(a, v[:, 2], rcond=None)
         b = float(np.clip(b, -MAX_TILT, MAX_TILT))
         cs, cy = float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2
-        size = _fit_size(base, (float(hi[0] - lo[0]), float(hi[1] - lo[1])), allow_up=True)
         depth = float(min(v[:, 2] - b * (v[:, 1] - cy))) - 0.002
         return Plate(end, (cs, cy), size, b, depth, "forza-mesh", name)
 
