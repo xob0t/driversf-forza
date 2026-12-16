@@ -16,7 +16,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -526,9 +526,6 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
 
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     for name, (argtypes, restype) in _SIGNATURES.items():
-        # Older ABI 7 builds lack newer sky exports. Keep other kernels available.
-        if name in ("dsff_wheel_turn", "dsff_wheel_rays", "dsff_body_sky") and not hasattr(lib, name):
-            continue
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
@@ -834,22 +831,23 @@ def body_sky(
     hemi: np.ndarray,
     normal_eps: float,
 ) -> np.ndarray | None:
+    hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
+    if hemi_c.ndim != 2 or hemi_c.shape[1] != 3 or len(hemi_c) == 0:
+        raise ValueError("hemi must be a non-empty (n_rays, 3) array")
     lib = load()
-    if lib is None or not hasattr(lib, "dsff_body_sky"):
+    if lib is None:
         return None
     pts_c = np.ascontiguousarray(pts, dtype=np.float64)
     nrm_c = np.ascontiguousarray(nrm, dtype=np.float64)
     tri_c = np.ascontiguousarray(tri, dtype=np.float64)
-    hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
     if (
         pts_c.ndim != 2
         or pts_c.shape[1] != 3
         or nrm_c.shape != pts_c.shape
         or tri_c.ndim != 3
         or tri_c.shape[1:] != (3, 3)
-        or hemi_c.ndim != 2
-        or hemi_c.shape[1] != 3
-        or len(hemi_c) == 0
+        or len(hemi_c) > (0x7FFFFFFF // 3)
+        or len(tri_c) > (0x7FFFFFFF // 2)
     ):
         return None
     sky = np.empty(len(pts_c), dtype=np.float64)

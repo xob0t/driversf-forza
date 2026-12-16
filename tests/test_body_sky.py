@@ -57,8 +57,11 @@ def test_single_sided_occlusion_and_ground_plane():
 
 
 def test_body_sky_native_parity():
-    """Native dsff_body_sky matches pure-NumPy _body_sky_py bit-for-bit."""
-    if not hasattr(_accel.load(), "dsff_body_sky"):
+    """Native dsff_body_sky matches pure-NumPy _body_sky_py bit-for-bit, including on exact edges."""
+    lib = _accel.load()
+    if lib is None or not hasattr(lib, "dsff_body_sky"):
+        if os.environ.get("DSFFORZA_REQUIRE_ACCEL") == "1":
+            raise AssertionError("DSFFORZA_REQUIRE_ACCEL=1 but dsff_body_sky is unavailable")
         raise unittest.SkipTest("body sky accelerator not built")
     rng = np.random.default_rng(597)
     pts = rng.uniform(-1.0, 1.0, (96, 3))
@@ -67,6 +70,73 @@ def test_body_sky_native_parity():
     with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
         ref = v.body_sky(pts, nrm, tris)
     assert v.body_sky(pts, nrm, tris) == ref
+
+    # Exact triangle-boundary regression point (must agree bit-for-bit between C++ and NumPy).
+    edge_pt = [[0.011650405297665346, -0.10221567416492217, -0.004529686126005999]]
+    edge_nrm = [[0.0, 1.0, 0.0]]
+    edge_tri = _quad(0.0, face_down=True)[:1]
+    with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+        edge_py = v.body_sky(edge_pt, edge_nrm, edge_tri)
+    assert v.body_sky(edge_pt, edge_nrm, edge_tri) == edge_py
+
+
+def test_close_separate_occluder_2mm_not_skipped():
+    """A distinct occluder 2 mm above the receiver blocks sky (BODY_SKY_EPS = 0.1 mm)."""
+    assert v.BODY_SKY_EPS == 1e-4
+    (blocked,) = v.body_sky([[0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]], _quad(0.002, face_down=True))
+    assert blocked < 0.05
+
+
+def test_exact_deduplication_is_order_independent():
+    """Close distinct vertices (< 0.1 mm apart) are not merged by rounded deduplication."""
+    y_quad = v.BODY_SKY_EPS + 2e-5
+    pts = [[0.0, 0.0, 0.0], [0.0, 4e-5, 0.0]]
+    nrm = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    tri = _quad(y_quad, face_down=True)
+    fwd = v.body_sky(pts, nrm, tri)
+    rev = v.body_sky(pts[::-1], nrm[::-1], tri)
+    # y=0 starts at eps < y_quad (blocked); y=4e-5 starts at eps+4e-5 > y_quad (unblocked = 1.0).
+    assert fwd[0] < 0.1 and fwd[1] == 1.0
+    assert rev == fwd[::-1]
+
+
+def test_invalid_ray_count_raises_value_error():
+    """rays <= 0 raises ValueError in both native and NumPy paths (even on empty points)."""
+    for bad in (0, -1):
+        for env in ({}, {"DSFFORZA_NO_ACCEL": "1"}):
+            with mock.patch.dict(os.environ, env):
+                try:
+                    v.body_sky([], [], [], rays=bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"body_sky accepted rays={bad} with env={env}")
+    try:
+        _accel.body_sky(np.zeros((1, 3)), np.ones((1, 3)), np.empty((0, 3, 3)), np.empty((0, 3)), 1e-4)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("_accel.body_sky accepted empty hemi")
+
+
+def test_uncropped_occluders_invariant_to_culling():
+    """Passing complete uncropped occluders keeps sky identical after section culling."""
+
+    def make_sec(name: str, pts, nrm) -> carbin.Section:
+        verts = [
+            carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), tuple(n), b"\x69\x00\x00\x00")
+            for p, n in zip(pts, nrm, strict=True)
+        ]
+        sub = carbin.SubSection("body", 0, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])
+        z = (0.0, 0.0, 0.0)
+        return carbin.Section(name, z, z, z, [], verts, [sub])
+
+    floor = make_sec("dash", [(-0.5, 0.0, -0.5), (0.5, 0.0, 0.5), (0.5, 0.0, -0.5), (-0.5, 0.0, 0.5)], [(0, 1, 0)] * 4)
+    roof = make_sec("roof", [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)], [(0, -1, 0)] * 4)
+    v._body_sky_cache.clear()
+    sk_full = v.body_skies([floor, roof], 0, occluders=(floor, roof))
+    sk_culled = v.body_skies([floor], 0, occluders=(floor, roof))
+    np.testing.assert_array_equal(sk_culled[id(floor.lod0_vertices)], sk_full[id(floor.lod0_vertices)])
 
 
 def test_nonfinite_triangles_and_normals_handled_consistently():

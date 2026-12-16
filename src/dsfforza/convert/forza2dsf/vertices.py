@@ -135,9 +135,14 @@ FORZA_AO_FULL = 105  # Forza PRT c0 byte (~105..107 / 127) for a fully open vert
 DEFAULT_AO = 1.0  # open-hemisphere sky factor when no AO byte is present (vanilla exterior glass median 0.961)
 SKY_FLOOR, SKY_RANGE = 0.0, 1.0  # cosine-weighted sky visibility above the horizon: (1 + n_y) / 2
 BODY_SKY_RAYS = 32  # cosine-weighted Fibonacci hemisphere directions (RMSE 0.025 vs 256 rays)
-BODY_SKY_EPS = 0.003  # m; ray-origin offset along unit normal (same 3 mm scale as wheels.WHEEL_AO_VOXEL)
+# Ray-origin offset along unit normal (0.1 mm): just above one carbin int16 position quantum
+# (~5 m / 65535 ~= 7.6e-5 m across a full-length body pool), clearing quantized seams without
+# skipping real panels separated by 1-2 mm (research/wheels.md).
+BODY_SKY_EPS = 1e-4
 _BODY_SKY_T_MIN = 1e-6
 _BODY_SKY_DET_MIN = 1e-12
+_BODY_SKY_LEAF = 32
+_BODY_SKY_CHUNK = 16384
 _BODY_SKY_CACHE_KEEP = 8
 _ao_valid: dict[int, tuple[list, bool]] = {}  # id(pool) -> (the pool, so its id stays its own; valid)
 AO_VALID_KEEP = 1024  # pools remembered (a car has a few hundred)
@@ -175,6 +180,8 @@ def vertex_sky(vertex, pool, normal_dsf) -> float:
 
 def _body_hemisphere(n: int):
     """`n` cosine-weighted Fibonacci hemisphere directions (z along normal)."""
+    if n <= 0:
+        raise ValueError(f"rays must be positive, got {n}")
     hit = _body_hemi_cache.get(n)
     if hit is not None:
         return hit
@@ -192,90 +199,274 @@ def _body_hemisphere(n: int):
     return hemi
 
 
-def _ray_hits_any_tri(orig, direction, a, e1, e2, box_lo, box_hi) -> bool:
-    """Single-sided Moller-Trumbore intersection (det > 1e-12, t >= 1e-6) against triangle arrays."""
+def _dedup_pos_nrm(pts, nrm):
+    """Exact deduplication of `(pts, nrm)` float64 rows, canonicalising -0.0 to +0.0."""
     import numpy as np
 
-    inv = np.where(np.abs(direction) > 1e-18, 1.0 / np.where(np.abs(direction) > 1e-18, direction, 1.0), 1e18)
-    inv = np.where((np.abs(direction) <= 1e-18) & (direction < 0.0), -1e18, inv)
-    t0 = (box_lo - orig) * inv
-    t1 = (box_hi - orig) * inv
-    tmin = np.maximum(
-        np.maximum(np.minimum(t0[:, 0], t1[:, 0]), np.minimum(t0[:, 1], t1[:, 1])), np.minimum(t0[:, 2], t1[:, 2])
+    keys = np.ascontiguousarray(np.concatenate((pts, nrm), axis=1) + 0.0, dtype=np.float64)
+    _, first, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    return (
+        np.ascontiguousarray(pts[first], dtype=np.float64),
+        np.ascontiguousarray(nrm[first], dtype=np.float64),
+        inv,
     )
-    tmax = np.minimum(
-        np.minimum(np.maximum(t0[:, 0], t1[:, 0]), np.maximum(t0[:, 1], t1[:, 1])), np.maximum(t0[:, 2], t1[:, 2])
+
+
+def _build_sky_bvh(valid_tri):
+    """Compact binary BVH over finite triangles (N, 3, 3) for vectorized packet traversal."""
+    import numpy as np
+
+    n = len(valid_tri)
+    a0 = valid_tri[:, 0]
+    e10 = valid_tri[:, 1] - a0
+    e20 = valid_tri[:, 2] - a0
+    t_lo = valid_tri.min(axis=1)
+    t_hi = valid_tri.max(axis=1)
+    cent = ((valid_tri[:, 0] + valid_tri[:, 1]) + valid_tri[:, 2]) / 3.0
+    order = np.arange(n, dtype=np.int32)
+
+    node_lo: list = []
+    node_hi: list = []
+    node_left: list[int] = []
+    node_right: list[int] = []
+    node_start: list[int] = []
+    node_count: list[int] = []
+
+    def add_node(start: int, count: int, depth: int) -> int:
+        ni = len(node_left)
+        sl = order[start : start + count]
+        node_lo.append(t_lo[sl].min(axis=0))
+        node_hi.append(t_hi[sl].max(axis=0))
+        node_left.append(-1)
+        node_right.append(-1)
+        node_start.append(start)
+        node_count.append(count)
+        if count <= _BODY_SKY_LEAF or depth >= 48:
+            return ni
+        c_sub = cent[sl]
+        spans = c_sub.max(axis=0) - c_sub.min(axis=0)
+        axis = int(np.argmax(spans))
+        if not (spans[axis] > 1e-12):
+            return ni
+        mid = count // 2
+        part = np.argpartition(c_sub[:, axis], mid)
+        order[start : start + count] = sl[part]
+        left = add_node(start, mid, depth + 1)
+        right = add_node(start + mid, count - mid, depth + 1)
+        node_left[ni] = left
+        node_right[ni] = right
+        node_start[ni] = 0
+        node_count[ni] = 0
+        return ni
+
+    add_node(0, n, 0)
+    return (
+        np.asarray(node_lo, dtype=np.float64),
+        np.asarray(node_hi, dtype=np.float64),
+        node_left,
+        node_right,
+        node_start,
+        node_count,
+        np.ascontiguousarray(a0[order], dtype=np.float64),
+        np.ascontiguousarray(e10[order], dtype=np.float64),
+        np.ascontiguousarray(e20[order], dtype=np.float64),
     )
-    cand = np.flatnonzero(tmax >= np.maximum(tmin, _BODY_SKY_T_MIN))
-    if not len(cand):
-        return False
-    a_c, e1_c, e2_c = a[cand], e1[cand], e2[cand]
-    pvec = np.cross(direction, e2_c)
-    det = np.einsum("ij,ij->i", e1_c, pvec)
-    ok = det > _BODY_SKY_DET_MIN
-    if not np.any(ok):
-        return False
-    a_c, e1_c, e2_c, pvec, det = a_c[ok], e1_c[ok], e2_c[ok], pvec[ok], det[ok]
-    inv_det = 1.0 / det
-    tvec = orig - a_c
-    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-    ok = (u >= 0.0) & (u <= 1.0)
-    if not np.any(ok):
-        return False
-    tvec, e1_c, e2_c, inv_det, u = tvec[ok], e1_c[ok], e2_c[ok], inv_det[ok], u[ok]
-    qvec = np.cross(tvec, e1_c)
-    v = (qvec @ direction) * inv_det
-    ok = (v >= 0.0) & (u + v <= 1.0)
-    if not np.any(ok):
-        return False
-    dist = np.einsum("ij,ij->i", e2_c[ok], qvec[ok]) * inv_det[ok]
-    return bool(np.any(dist >= _BODY_SKY_T_MIN))
+
+
+def _hit_aabb_vec(lo, hi, rox, roy, roz, invx, invy, invz, idx):
+    """Slab-test rays `idx` against one AABB (lo, hi); returns hit mask and entry distance."""
+    import numpy as np
+
+    tx0 = (lo[0] - rox[idx]) * invx[idx]
+    tx1 = (hi[0] - rox[idx]) * invx[idx]
+    tmin = np.maximum(np.minimum(tx0, tx1), _BODY_SKY_T_MIN)
+    tmax = np.maximum(tx0, tx1)
+
+    ty0 = (lo[1] - roy[idx]) * invy[idx]
+    ty1 = (hi[1] - roy[idx]) * invy[idx]
+    tmin = np.maximum(tmin, np.minimum(ty0, ty1))
+    tmax = np.minimum(tmax, np.maximum(ty0, ty1))
+
+    tz0 = (lo[2] - roz[idx]) * invz[idx]
+    tz1 = (hi[2] - roz[idx]) * invz[idx]
+    tmin = np.maximum(tmin, np.minimum(tz0, tz1))
+    tmax = np.minimum(tmax, np.maximum(tz0, tz1))
+    return tmax >= tmin
+
+
+def _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
+    """Broadcast Moller-Trumbore over a small ray packet and all triangles in one BVH leaf."""
+    import numpy as np
+
+    sl = slice(start, start + count)
+    r_dx, r_dy, r_dz = dx[active, None], dy[active, None], dz[active, None]
+    e1x, e1y, e1z = e1[sl, 0][None, :], e1[sl, 1][None, :], e1[sl, 2][None, :]
+    e2x, e2y, e2z = e2[sl, 0][None, :], e2[sl, 1][None, :], e2[sl, 2][None, :]
+    px, py, pz = r_dy * e2z - r_dz * e2y, r_dz * e2x - r_dx * e2z, r_dx * e2y - r_dy * e2x
+    det = (e1x * px + e1y * py) + e1z * pz
+    ri, ti = np.nonzero(det > _BODY_SKY_DET_MIN)
+    if not len(ri):
+        return
+    inv_det = 1.0 / det[ri, ti]
+    sub, t_abs = active[ri], start + ti
+    tvx, tvy, tvz = rox[sub] - a[t_abs, 0], roy[sub] - a[t_abs, 1], roz[sub] - a[t_abs, 2]
+    u = ((tvx * px[ri, ti] + tvy * py[ri, ti]) + tvz * pz[ri, ti]) * inv_det
+    m2 = (u >= 0.0) & (u <= 1.0)
+    if not np.any(m2):
+        return
+    sub, t_abs, tvx, tvy, tvz, inv_det, u = sub[m2], t_abs[m2], tvx[m2], tvy[m2], tvz[m2], inv_det[m2], u[m2]
+    qx = tvy * e1[t_abs, 2] - tvz * e1[t_abs, 1]
+    qy = tvz * e1[t_abs, 0] - tvx * e1[t_abs, 2]
+    qz = tvx * e1[t_abs, 1] - tvy * e1[t_abs, 0]
+    v = ((dx[sub] * qx + dy[sub] * qy) + dz[sub] * qz) * inv_det
+    m3 = (v >= 0.0) & (u + v <= 1.0)
+    if not np.any(m3):
+        return
+    sub, t_abs, qx, qy, qz, inv_det = sub[m3], t_abs[m3], qx[m3], qy[m3], qz[m3], inv_det[m3]
+    dist = ((e2[t_abs, 0] * qx + e2[t_abs, 1] * qy) + e2[t_abs, 2] * qz) * inv_det
+    if np.any(dist >= _BODY_SKY_T_MIN):
+        hit[sub[dist >= _BODY_SKY_T_MIN]] = True
+
+
+def _leaf_any_hit(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
+    """Single-sided Moller-Trumbore over a BVH leaf with exact C++ IEEE-754 operation order."""
+    import numpy as np
+
+    if len(active) <= 64 and count > 1:
+        _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz)
+        return
+
+    for ti in range(start, start + count):
+        ax, ay, az = float(a[ti, 0]), float(a[ti, 1]), float(a[ti, 2])
+        e1x, e1y, e1z = float(e1[ti, 0]), float(e1[ti, 1]), float(e1[ti, 2])
+        e2x, e2y, e2z = float(e2[ti, 0]), float(e2[ti, 1]), float(e2[ti, 2])
+        px = dy[active] * e2z - dz[active] * e2y
+        py = dz[active] * e2x - dx[active] * e2z
+        pz = dx[active] * e2y - dy[active] * e2x
+        det = (e1x * px + e1y * py) + e1z * pz
+        m = det > _BODY_SKY_DET_MIN
+        if not np.any(m):
+            continue
+        sub = active[m]
+        inv_det = 1.0 / det[m]
+        tvx = rox[sub] - ax
+        tvy = roy[sub] - ay
+        tvz = roz[sub] - az
+        u = ((tvx * px[m] + tvy * py[m]) + tvz * pz[m]) * inv_det
+        m2 = (u >= 0.0) & (u <= 1.0)
+        if not np.any(m2):
+            continue
+        sub, tvx, tvy, tvz, inv_det, u = sub[m2], tvx[m2], tvy[m2], tvz[m2], inv_det[m2], u[m2]
+        qx = tvy * e1z - tvz * e1y
+        qy = tvz * e1x - tvx * e1z
+        qz = tvx * e1y - tvy * e1x
+        v = ((dx[sub] * qx + dy[sub] * qy) + dz[sub] * qz) * inv_det
+        m3 = (v >= 0.0) & (u + v <= 1.0)
+        if not np.any(m3):
+            continue
+        sub, qx, qy, qz, inv_det = sub[m3], qx[m3], qy[m3], qz[m3], inv_det[m3]
+        dist = ((e2x * qx + e2y * qy) + e2z * qz) * inv_det
+        m4 = dist >= _BODY_SKY_T_MIN
+        if np.any(m4):
+            hit[sub[m4]] = True
+            active = active[~hit[active]]
+            if not len(active):
+                return
+
+
+def _trace_packet_bvh(bvh, rox, roy, roz, dx, dy, dz):
+    """Trace a batch of upward rays against `bvh`, returning boolean hit mask."""
+    import numpy as np
+
+    node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
+    invx = np.where(np.abs(dx) > 1e-18, 1.0 / np.where(np.abs(dx) > 1e-18, dx, 1.0), np.where(dx < 0.0, -1e18, 1e18))
+    invy = np.where(np.abs(dy) > 1e-18, 1.0 / np.where(np.abs(dy) > 1e-18, dy, 1.0), np.where(dy < 0.0, -1e18, 1e18))
+    invz = np.where(np.abs(dz) > 1e-18, 1.0 / np.where(np.abs(dz) > 1e-18, dz, 1.0), np.where(dz < 0.0, -1e18, 1e18))
+    n_rays = len(dx)
+    hit = np.zeros(n_rays, dtype=bool)
+    all_idx = np.arange(n_rays, dtype=np.int32)
+    root_m = _hit_aabb_vec(node_lo[0], node_hi[0], rox, roy, roz, invx, invy, invz, all_idx)
+    root_idx = all_idx[root_m]
+    if not len(root_idx):
+        return hit
+    stack = [(0, root_idx)]
+    while stack:
+        ni, idx = stack.pop()
+        idx = idx[~hit[idx]]
+        if not len(idx):
+            continue
+        left = node_left[ni]
+        if left < 0:
+            _leaf_any_hit(idx, hit, node_start[ni], node_count[ni], a, e1, e2, rox, roy, roz, dx, dy, dz)
+            continue
+        right = node_right[ni]
+        rm = _hit_aabb_vec(node_lo[right], node_hi[right], rox, roy, roz, invx, invy, invz, idx)
+        if np.any(rm):
+            stack.append((right, idx[rm]))
+        lm = _hit_aabb_vec(node_lo[left], node_hi[left], rox, roy, roz, invx, invy, invz, idx)
+        if np.any(lm):
+            stack.append((left, idx[lm]))
+    return hit
+
+
+def _tangent_basis(n_ok, nl):
+    """Unit normal and orthonormal tangent basis matching body_sky.cpp IEEE-754 order."""
+    import numpy as np
+
+    nx, ny, nz = n_ok[:, 0] / nl, n_ok[:, 1] / nl, n_ok[:, 2] / nl
+    lt = np.abs(nx) < 0.9
+    hx, hy = np.where(lt, 1.0, 0.0), np.where(lt, 0.0, 1.0)
+    tx, ty, tz = -nz * hy, nz * hx, nx * hy - ny * hx
+    tl = np.sqrt((tx * tx + ty * ty) + tz * tz)
+    tx, ty, tz = tx / tl, ty / tl, tz / tl
+    btx, bty, btz = ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx
+    return nx, ny, nz, tx, ty, tz, btx, bty, btz
 
 
 def _body_sky_py(pts, nrm, tris, hemi, eps: float):
-    """Pure-NumPy single-sided sky visibility, matching tools/accel/src/body_sky.cpp."""
+    """Pure-NumPy BVH single-sided sky visibility, bit-for-bit identical to body_sky.cpp."""
     import numpy as np
 
-    n_pts = len(pts)
     n_rays = len(hemi)
+    if n_rays <= 0:
+        raise ValueError("rays must be positive")
+    n_pts = len(pts)
     out = np.zeros(n_pts, dtype=np.float64)
     if n_pts == 0:
         return out
     valid_tri = tris[np.all(np.isfinite(tris), axis=(1, 2))] if len(tris) else tris
-    has_tris = len(valid_tri) > 0
-    if has_tris:
-        a = valid_tri[:, 0]
-        e1 = valid_tri[:, 1] - a
-        e2 = valid_tri[:, 2] - a
-        box_lo = valid_tri.min(axis=1)
-        box_hi = valid_tri.max(axis=1)
-    else:
-        a = e1 = e2 = box_lo = box_hi = None
-
+    bvh = _build_sky_bvh(valid_tri) if len(valid_tri) else None
     inv_rays = 1.0 / float(n_rays)
-    for idx in range(n_pts):
-        p = pts[idx]
-        n = nrm[idx]
-        if not (np.all(np.isfinite(p)) and np.all(np.isfinite(n))):
+    hu, hv, hw = hemi[:, 0], hemi[:, 1], hemi[:, 2]
+    # Spatially order finite vertices along length (z) so each chunk hits fewer BVH subtrees.
+    finite = np.all(np.isfinite(pts), axis=1) & np.all(np.isfinite(nrm), axis=1)
+    order_all = np.flatnonzero(finite)
+    if len(order_all) > _BODY_SKY_CHUNK and bvh is not None:
+        order_all = order_all[np.argsort(pts[order_all, 2], kind="mergesort")]
+
+    for c0 in range(0, len(order_all), _BODY_SKY_CHUNK):
+        chunk = order_all[c0 : c0 + _BODY_SKY_CHUNK]
+        p_ok, n_ok = pts[chunk], nrm[chunk]
+        nl = np.sqrt((n_ok[:, 0] * n_ok[:, 0] + n_ok[:, 1] * n_ok[:, 1]) + n_ok[:, 2] * n_ok[:, 2])
+        pos_nl = nl > 0.0
+        if not np.any(pos_nl):
             continue
-        nl = float(np.linalg.norm(n))
-        if not (nl > 0.0):
+        ok_idx = chunk[pos_nl]
+        p_ok, n_ok, nl = p_ok[pos_nl], n_ok[pos_nl], nl[pos_nl]
+        nx, ny, nz, tx, ty, tz, btx, bty, btz = _tangent_basis(n_ok, nl)
+        dy_all = (hu[None, :] * ty[:, None] + hv[None, :] * bty[:, None]) + hw[None, :] * ny[:, None]
+        up_v, up_r = np.nonzero(dy_all > 0.0)
+        if not len(up_v):
             continue
-        nu = n / nl
-        orig = p + nu * eps
-        helper = np.array((1.0, 0.0, 0.0)) if abs(nu[0]) < 0.9 else np.array((0.0, 1.0, 0.0))
-        t = np.cross(nu, helper)
-        t = t / float(np.linalg.norm(t))
-        bt = np.cross(nu, t)
-        dirs = hemi[:, 0:1] * t + hemi[:, 1:2] * bt + hemi[:, 2:3] * nu
-        up = dirs[dirs[:, 1] > 0.0]
-        if not len(up):
+        if bvh is None:
+            out[ok_idx] = np.bincount(up_v, minlength=len(ok_idx)) * inv_rays
             continue
-        if not has_tris:
-            out[idx] = len(up) * inv_rays
-            continue
-        open_sky = sum(1 for d in up if not _ray_hits_any_tri(orig, d, a, e1, e2, box_lo, box_hi))
-        out[idx] = open_sky * inv_rays
+        ox, oy, oz = p_ok[:, 0] + nx * eps, p_ok[:, 1] + ny * eps, p_ok[:, 2] + nz * eps
+        dx = (hu[up_r] * tx[up_v] + hv[up_r] * btx[up_v]) + hw[up_r] * nx[up_v]
+        dy = dy_all[up_v, up_r]
+        dz = (hu[up_r] * tz[up_v] + hv[up_r] * btz[up_v]) + hw[up_r] * nz[up_v]
+        hit = _trace_packet_bvh(bvh, ox[up_v], oy[up_v], oz[up_v], dx, dy, dz)
+        out[ok_idx] = np.bincount(up_v[~hit], minlength=len(ok_idx)) * inv_rays
     return out
 
 
@@ -290,17 +481,14 @@ def body_sky(points, normals, triangles, *, rays: int = BODY_SKY_RAYS, eps: floa
 
     from dsfforza import _accel
 
+    hemi = _body_hemisphere(rays)
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     nrm = np.asarray(normals, dtype=np.float64).reshape(-1, 3)
     if not len(pts):
         return []
     tri = np.asarray(triangles, dtype=np.float64).reshape(-1, 3, 3)
-    hemi = _body_hemisphere(rays)
 
-    keys = np.round(np.concatenate((pts, nrm), axis=1), 4)
-    _, first, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    u_pts = np.ascontiguousarray(pts[first], dtype=np.float64)
-    u_nrm = np.ascontiguousarray(nrm[first], dtype=np.float64)
+    u_pts, u_nrm, inv = _dedup_pos_nrm(pts, nrm)
     vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, eps)
     if vis is None:
         vis = _body_sky_py(u_pts, u_nrm, tri, hemi, eps)
@@ -397,10 +585,7 @@ def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = Non
     tri = body_occluder_triangles(occ_secs, occluder_lod)
     hemi = _body_hemisphere(BODY_SKY_RAYS)
 
-    dedup_keys = np.round(np.concatenate((all_pos, all_nrm), axis=1), 4)
-    _, first, inv = np.unique(dedup_keys, axis=0, return_index=True, return_inverse=True)
-    u_pts = np.ascontiguousarray(all_pos[first], dtype=np.float64)
-    u_nrm = np.ascontiguousarray(all_nrm[first], dtype=np.float64)
+    u_pts, u_nrm, inv = _dedup_pos_nrm(all_pos, all_nrm)
     vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
     if vis is None:
         vis = _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)

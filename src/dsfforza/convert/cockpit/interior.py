@@ -352,7 +352,8 @@ def convert_interior(
         pose = poses.get("mid" if PARK_MID.match(family) else "min") or next(iter(poses.values()))
         static[pose.name] = pose
     names = list(static)
-    sections = [static[n] for n in names]
+    uncropped_sections = [static[n] for n in names]
+    sections = list(uncropped_sections)
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
@@ -416,6 +417,15 @@ def convert_interior(
         shell = [s for s in car.body if s.name.lower() not in skip and not SHELL_SKIP.match(s.name)]
     shell_lods = sorted({sub.lod for s in shell for sub in s.subsections if sub.lod > 0})
     shell_ids = {id(s) for s in shell}
+    from dsfforza.convert.cockpit.chase import LOD1_CABIN
+
+    # Complete uncropped car occluders (exterior body minus coarse LOD-1 cabin & wheels,
+    # plus full uncropped static cockpit before head-camera culling or decimation) so sky
+    # visibility on interior, shell, and chase-cabin variants never depends on camera culling (#597).
+    cockpit_occluders = (
+        *(s for s in car.body if s.name.lower() not in LOD1_CABIN and not s.name.lower().startswith(("wheel", "blur"))),
+        *uncropped_sections,
+    )
 
     def outside(section) -> bool:
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
@@ -529,6 +539,7 @@ def convert_interior(
             glass_links=glass_links,
             glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
             host_glass=host_left,
+            sky_map=forza2dsf.body_skies(current, 0, occluders=cockpit_occluders),
         )
         lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
         if shell:
@@ -545,6 +556,7 @@ def convert_interior(
                 glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
                 skin=glass_skin,
                 host_glass=host_left,
+                sky_map=forza2dsf.body_skies(shell, lod, occluders=cockpit_occluders),
             )
         needle_subs = []
         for family, g in animated.items():
@@ -616,6 +628,7 @@ def convert_interior(
         from dsfforza.convert.cockpit.chase import ChaseBinding
 
         chase.sections = chase_current
+        chase.sky_occluders = cockpit_occluders
         chase._lazy_cell = cell
         chase.binding, chase.shared = ChaseBinding(binding, flats), mats.shared
         chase.report["flat_subsections"] = sum(1 for k in flats if isinstance(k, int))

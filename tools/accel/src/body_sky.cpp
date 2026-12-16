@@ -356,11 +356,15 @@ DSFF_API int32_t dsff_body_sky(
     double normal_eps,
     double* sky_out
 ) {
-    if (n_pts <= 0) return 0;
-    if (n_rays <= 0 || n_tris < 0 || !(std::isfinite(normal_eps) && normal_eps >= 0.0)) return -2;
-    for (int32_t i = 0; i < n_rays * 3; ++i) {
+    if (n_rays <= 0 || n_rays > (INT32_MAX / 3) || n_tris < 0 || n_tris > (INT32_MAX / 2) ||
+        !(std::isfinite(normal_eps) && normal_eps >= 0.0) || hemi == nullptr) {
+        return -2;
+    }
+    for (int64_t i = 0; i < static_cast<int64_t>(n_rays) * 3; ++i) {
         if (!std::isfinite(hemi[i])) return -2;
     }
+    if (n_pts <= 0) return 0;
+    if (pts == nullptr || nrm == nullptr || sky_out == nullptr || (n_tris > 0 && tris == nullptr)) return -2;
 
     SkyBvh bvh;
     if (!bvh.build(tris, n_tris)) {

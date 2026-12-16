@@ -429,20 +429,22 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
 
 - **No ground bounce or floor below `n_y = -0.6` (#597):** Splitting all 43,632 unique downward
   paint vertices (`n_y < -0.92`, where `(1 + n_y)/2 <= 0.040`) across the 140 exteriors by UPVH
-  panel role (`damage/core.py` `ROLES`) shows that the `0.13..0.25` envelope came entirely from
-  flat artist-painted constant `s0.w` values (sharp `int16` spikes at `1024 = 0.2500`, `410 =
+  panel role (`damage/core.py` `ROLES`) shows that the `0.13..0.25` envelope comes predominantly
+  from flat artist-painted constant `s0.w` values (sharp `int16` spikes at `1024 = 0.2500`, `410 =
   0.1001`, `819 = 0.2000`, `369 = 0.0901`, `328 = 0.0801`) on the hidden undersides of detachable
   hinged panels so they are not pitch-black when popped open: `bonnet` (role 4: 72.9% > 0.08,
   p50 0.105, p75 0.250), `boot` (role 5: 53.7% > 0.08, p90 0.251), `hatch/spoiler` (role 124:
   22.6% > 0.08, p90 0.197), and `doors` (roles 31/32/54/55: 20–23% > 0.08). On fixed exterior
-  panels, `s0.w` follows `(1 + n_y)/2` all the way to `n_y = -1`: `chassis` (role 38: p50 0.006,
-  p75 0.024, p90 0.040), `front bumper` (role 35: p50 0.005, p90 0.036), `rear bumper` (role 36:
-  p50 0.009, p90 0.039), `front structure` (role 37: p50 0.002, p90 0.032). Tall flat vertical
-  walls (buses/vans `h = 0..2.8 m`, `n_y = 0`) stay height-independent at `0.514`, ruling out a
-  finite ground plane or distance cutoff. Converted cars already paint detached inner faces
-  separately in `damage/exposed.py` (`INNER_SKY = 0.2`).
+  panels, `s0.w` follows `(1 + n_y)/2` to `n_y = -1` through p90 (`chassis` role 38: p50 0.006,
+  p75 0.024, p90 0.040; `front bumper` role 35: p50 0.005, p90 0.036; `rear bumper` role 36:
+  p50 0.009, p90 0.039; `front structure` role 37: p50 0.002, p90 0.032; fixed-only `n_y = -0.95`
+  p90 drops from `0.130` to `0.052`, with a small tail p97 `0.157` from residual fixed undersides).
+  Tall flat vertical walls (buses/vans `h = 0..2.8 m`, `n_y = 0`) stay height-independent at
+  `0.514`, ruling out a finite ground plane or distance cutoff. Converted cars already paint
+  detached inner faces separately in `damage/exposed.py` (`INNER_SKY = 0.2`).
 - **Single-sided cosine sky visibility (confirmed-static, 16 vanilla exteriors, 206,793 opaque
-  vertices; 64 cosine-weighted Fibonacci rays):** Exact BVH ray tracing on vanilla's own geometry
+  vertices; SIDs `125, 135, 139, 146, 147, 162, 167, 173, 175, 181, 182, 189, 205, 227, 257, 274`;
+  64 cosine-weighted Fibonacci rays):** Exact BVH ray tracing on vanilla's own geometry
   confirms Reflections baked **single-sided** front-face occlusion (`det > 0`), **excluding
   glass** (adding glass degrades RMSE `0.222 -> 0.255`) and **excluding wheels** (adding wheels
   degrades arch RMSE `0.203 -> 0.215`), with rays below the horizon (`d_y <= 0`) blocked by the
@@ -460,23 +462,30 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
 
 ### Forza's PRT bytes and body sky derivation (#597)
 
-- **What Forza's trailing vertex bytes actually hold (confirmed-static):** `carbin.Vertex.extra`
-  (FH1 4 bytes = `4 x int8 / 127`, FM4 8 bytes = `4 x >int16 / 32767`) holds **DirectX L=1
-  Spherical Harmonics (PRT)** coefficients `(c_0, c_1, c_2, c_3)` in Forza space (`Y_0^0`,
-  `Y_1^{-1} ~ -y`, `Y_1^0 ~ +z`, `Y_1^1 ~ -x`). Across 19 matched pairs, open `c_0` p99 is
-  `0.835` (`106/127`), `c_1` p01 is `-0.958`, and `-c_1 / c_0 = 1.151` matches exact D3DXSH L=1
-  theory `2 / sqrt(3) = 1.1547`. Because Turn 10 baked multi-bounce PRT (inter-reflection light;
-  e.g. `DOD_CHALLENGERSRT8_09` body has `min(c_0) = 0.235`, `AO >= 0.28` everywhere, and `c_1 ~ 0`
-  on downward faces), Forza's `c_0` byte stays systematically brighter than direct occlusion in
-  crevices (`bias +0.184` vs direct ray-traced occlusion on Forza's own meshes, `r = 0.545`).
+- **What Forza's trailing vertex bytes hold (measured data & inference):** `carbin.Vertex.extra`
+  (FH1 4 bytes = `4 x int8 / 127`, FM4 8 bytes = `4 x >int16 / 32767`) exhibits the axis signs and
+  band ratio of **DirectX L=1 Spherical Harmonics** `(c_0, c_1, c_2, c_3)` in Forza space
+  (`Y_0^0`, `Y_1^{-1} ~ -y`, `Y_1^0 ~ +z`, `Y_1^1 ~ -x`): across the 19 matched pairs, open `c_0`
+  p99 is `0.835` (`106/127`), `c_1` p01 is `-0.958`, and `-c_1 / c_0 = 1.151` matches D3DXSH L=1
+  `2 / sqrt(3) = 1.1547`. In crevices and undersides, Forza's `c_0` stays systematically brighter
+  than direct ray-traced occlusion on the same mesh (bias `+0.184`, `r = 0.545`; e.g. FM4
+  `DOD_CHALLENGERSRT8_09` LOD-1 `bumperFa/body` has `min(c_0) = 0.19889`, and `c_1 ~ 0` on
+  downward faces, making SH sky evaluation fail on undersides with `r = 0.032`). This bright floor
+  is consistent with an inferred multi-bounce / inter-reflection bake (not confirmed by baker
+  disassembly).
 - **Pools without valid AO bytes (80 FH1 + 80 FM4 cars, LOD 0/1):** In FM4, glass and lamp
   subsections carry unbaked constant `0`/`1`/`253`/`254`/`255` (`window` 90%, `tail_light` 69%,
   `reverse_light` 71%, `lights_glass` 70%, `glass` 58%, `textured_reflector` 37%, `black` 8%).
   In FH1, `_pool_has_ao`'s `len >= 3` check also rejected 24% of `window` and 12% of `glass`
   pools whose byte was uniformly `105..106` (open = `1.0`), downgrading them to `DEFAULT_AO = 0.8`.
-- **19 vanilla/Forza matched pairs (`handling_dsf.PAIRS`, stock Forza body only, 36,396 matched
-  paint-to-paint vertices within 3.5 cm and `dot(n) >= 0.96`; plus 8 matched cockpits, 166,855
-  vertices):**
+- **19 vanilla/Forza matched pairs (`handling_dsf.PAIRS`, stock Forza body only; SIDs `125`
+  `ALF_8C_08`, `128` `ALF_MITO_09`, `134` `AST_RAPIDE_10`, `135` `AST_V12VANTAGE_10`, `139`
+  `AUD_R8V10_10`, `143` `AUD_TTRS_10`, `146` `CHE_CAMAROSS_69`, `147` `CAD_CTSV_09`, `160`
+  `CHE_CHEVELLE_70`, `173` `DOD_CHALLENGERSRT8_09`, `175` `DOD_CHARGERRT_69`, `181`
+  `DOD_RAMSRT10_06`, `182` `DOD_VIPERSRT10ACR_08`, `189` `FOR_GT_05`, `196` `FOR_TAURUSSHO_10`,
+  `205` `JAG_ETYPE_61`, `206` `JAG_XFR_10`, `227` `NIS_370Z_10`, `255` `AUD_RS6_09`; 36,396
+  matched paint-to-paint vertices within 3.5 cm and `dot(n) >= 0.96`; plus 8 matched cockpits
+  SIDs `125, 139, 173, 182, 189, 206, 227, 255`, 166,855 vertices):**
 
 | Region | Old fit `AO*(0.25+0.55h)` (RMSE / MAE / Bias) | `ForzaAO * (1+ny)/2` (RMSE / MAE / Bias) | Derived `body_sky` (1-side) (RMSE / MAE / Bias) | Vanilla `V_sky` ref |
 | --- | --- | --- | --- | --- |
@@ -493,39 +502,48 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
   `tools/accel/src/body_sky.cpp` `dsff_body_sky`):** Eliminates all three fitted constants
   (`SKY_FLOOR`, `SKY_RANGE`, `DEFAULT_AO`). For each body/cockpit mesh, builds one binned-SAH
   BVH over the opaque triangles (`fm.classify(mat)[0] not in (fm.SKIP, fm.GLASS)` and not
-  `lenses.is_glass_technique(mat)`) at per-section
-  finest positive LOD (0 for cockpits) and traces `BODY_SKY_RAYS = 32` cosine-weighted Fibonacci
-  rays from `p + BODY_SKY_EPS * unit(n)` (`3 mm`, matching `WHEEL_AO_VOXEL`; RMSE `0.025` vs 256
-  rays). Rays with `d_y <= 0` return 0 immediately; upward rays score 1 iff they clear all
-  front-facing triangles (`det > 1e-12`). Works identically in Forza space (`Placement` is a proper
-  180° rotation about `+y`). Chase-view cabins trace against `(*body_sections, *cabin_sections)`
-  so the roof and pillars shadow the interior. Standalone `vertex_sky` fallback (e.g.
-  `forza_render.py`) uses `SKY_FLOOR = 0.0`, `SKY_RANGE = 1.0`, `DEFAULT_AO = 1.0`.
-- **CPU cost (native `dsff_body_sky`, binned-SAH compact BVH):** `0.28–0.36 s` per car for all
-  four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` 356 ms, `DOD_CHALLENGERSRT8_09` 284 ms,
-  `AUD_R8V10_10` 360 ms, `PEU_205T16_84` 313 ms).
+  `lenses.is_glass_technique(mat)`) at per-section finest positive LOD (0 for cockpits) and traces
+  `BODY_SKY_RAYS = 32` cosine-weighted Fibonacci rays from `p + BODY_SKY_EPS * unit(n)`
+  (`BODY_SKY_EPS = 1e-4` m = `0.1 mm`, just above one Forza carbin `int16` normalized position
+  quantum `~5 m / 65535 ~= 7.6e-5 m`, sitting in the self-intersection plateau `[5e-5, 2e-4]`
+  across all 5 test cars without skipping real panels separated by 1–2 mm; RMSE `0.025` vs 256
+  rays). Vertices are deduplicated on exact `(pos, nrm)` (no rounding). Rays with `d_y <= 0`
+  return 0 immediately; upward rays score 1 iff they clear all front-facing triangles
+  (`det > 1e-12`). Works identically in Forza space (`Placement` is a proper 180° rotation about
+  `+y`). Interior, shell, and chase-cabin variants all trace against the complete uncropped car
+  (`car.body` minus `LOD1_CABIN`/wheels plus uncropped static cockpit before head-camera culling
+  or decimation) so camera culling never alters sky visibility. Standalone `vertex_sky` fallback
+  (e.g. `forza_render.py`) uses `SKY_FLOOR = 0.0`, `SKY_RANGE = 1.0`, `DEFAULT_AO = 1.0`, and
+  `car_render._sky_occlusion` undoes `(1 + n_y) / 2` consistently across vanilla, ported, and
+  Forza reference scenes.
+- **CPU cost:** Native `dsff_body_sky` (ABI 8, binned-SAH compact BVH) takes `0.27–0.36 s` per
+  car for all four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` `0.271 s` body, `1.235 s`
+  full uncropped cockpit against body+cockpit). Pure-NumPy packet-BVH fallback (`_body_sky_py`,
+  bit-for-bit identical) takes `6.872 s` on `NIS_370Z_10` body (4 LODs) and `32.804 s` on the
+  full cockpit; a complete end-to-end `DSFFORZA_NO_ACCEL=1` single-car `port_batch build` of
+  `NIS_370Z_10` finishes in `210 s` convert / `259 s` total (well under the 45-min batch timeout).
 
 ### Converted body survey & in-game check (#597, confirmed-runtime)
 
-Five-car before/after `port_batch build` (`8f0fbdd6` vs `507baae`, `out/before` and `out/after`).
-Decoded clean exterior paint `s0.w` medians (roof `n_y > 0.7` p50/p90, side `|n_y| < 0.2`, sill
-`n_y in [-0.7, -0.3]`, under `n_y < -0.7`), exterior glass, and cockpit interior against each
-car's vanilla counterpart:
+Five-car before/after `port_batch build` (`8f0fbdd6` vs updated `fix/body-sky-597`, `out/before`
+and `out/after-v3`). Decoded clean exterior paint `s0.w` medians (roof `n_y > 0.7` p50/p90, side
+`|n_y| <= 0.3`, sill `n_y in [-0.7, -0.3)`, under `n_y < -0.7`), exterior glass, and cockpit
+interior opaque surfaces against each car's vanilla counterpart:
 
 | Car (vanilla ID) | Roof p50 (p90) | Side | Sill | Under | Ext glass | Interior |
 | --- | --- | --- | --- | --- | --- | --- |
-| `NIS_370Z_10` (227) | 0.767 -> 0.938 (0.796 -> 1.000; v 0.90/0.99) | 0.496 -> 0.500 (v 0.47) | 0.304 -> 0.219 (v 0.25) | 0.184 -> 0.094 (v 0.02) | 0.695 -> 0.875 (v 0.78) | 0.256 -> 0.156 (v 0.13) |
-| `DOD_ChallengerSRT8_09` (173) | 0.779 -> 0.938 (0.798 -> 1.000; v 0.92/0.99) | 0.496 -> 0.438 (v 0.46) | 0.334 -> 0.250 (v 0.26) | 0.218 -> 0.094 (v 0.04) | 0.508 -> 0.562 (v 0.67) | 0.207 -> 0.125 (v 0.16) |
-| `aud_r8v10_10` (139) | 0.765 -> 0.938 (0.795 -> 1.000; v 0.88/0.98) | 0.512 -> 0.500 (v 0.48) | 0.338 -> 0.250 (v 0.22) | 0.200 -> 0.062 (v 0.01) | 0.584 -> 0.781 (v 0.76) | 0.215 -> 0.156 (v 0.18) |
-| `PEU_205T16_84` (—) | 0.765 -> 0.875 (0.799 -> 1.000) | 0.495 -> 0.469 | 0.298 -> 0.200 | 0.200 -> 0.062 | 0.712 -> 0.750 | 0.260 -> 0.188 |
-| `VW_SciroccoR_11` (274) | 0.753 -> 0.875 (0.784 -> 1.000; v 0.85/0.98) | 0.487 -> 0.500 (v 0.48) | 0.293 -> 0.219 (v 0.21) | 0.168 -> 0.062 (v 0.06) | 0.661 -> 0.750 (v 0.62) | 0.208 -> 0.156 (v 0.18) |
+| `NIS_370Z_10` (227) | 0.767 -> 0.906 (0.796 -> 1.000; v 0.90/0.99) | 0.496 -> 0.500 (v 0.47) | 0.304 -> 0.219 (v 0.25) | 0.184 -> 0.094 (v 0.02) | 0.695 -> 0.875 (v 0.78) | 0.258 -> 0.125 (v 0.14) |
+| `DOD_ChallengerSRT8_09` (173) | 0.779 -> 0.938 (0.798 -> 1.000; v 0.92/0.99) | 0.496 -> 0.438 (v 0.46) | 0.334 -> 0.250 (v 0.26) | 0.218 -> 0.094 (v 0.04) | 0.508 -> 0.500 (v 0.67) | 0.207 -> 0.125 (v 0.16) |
+| `aud_r8v10_10` (139) | 0.765 -> 0.906 (0.795 -> 1.000; v 0.88/0.98) | 0.512 -> 0.500 (v 0.48) | 0.338 -> 0.250 (v 0.22) | 0.200 -> 0.062 (v 0.01) | 0.584 -> 0.781 (v 0.76) | 0.217 -> 0.125 (v 0.19) |
+| `PEU_205T16_84` (—) | 0.765 -> 0.875 (0.799 -> 1.000) | 0.495 -> 0.469 | 0.298 -> 0.200 | 0.200 -> 0.062 | 0.712 -> 0.750 | 0.262 -> 0.156 |
+| `VW_SciroccoR_11` (274) | 0.753 -> 0.875 (0.784 -> 1.000; v 0.85/0.98) | 0.487 -> 0.500 (v 0.48) | 0.293 -> 0.219 (v 0.21) | 0.168 -> 0.062 (v 0.06) | 0.661 -> 0.719 (v 0.62) | 0.210 -> 0.125 (v 0.18) |
 
-- **`render_compare diff` (`out/rc/body-sky-597-v2`, 5/5 changed):** `NIS_370Z_10` `2.268 -> 1.799`,
-  `aud_r8v10_10` `4.598 -> 4.111`, `PEU_205T16_84` `2.419 -> 2.419`, `VW_SciroccoR_11`
-  `1.792 -> 1.856`, `DOD_ChallengerSRT8_09` `2.909 -> 4.018` (front recessed grille chrome
-  `s0.w` moved `0.405 -> 0.125`, matching vanilla 173 front chrome `0.143`; `render_compare`
-  scores against Forza's multi-bounce PRT chrome and `car_render.py` lines 1555/1853 still
-  divide `ao` by the old `0.25 + 0.55*(1 + n_y)/2`, tracked in #550).
+- **`render_compare diff` (`out/rc/body-sky-597-v3`, 5/5 changed, with `car_render._sky_occlusion`
+  decoding `(1 + n_y) / 2` consistently):** `aud_r8v10_10` `4.516 -> 4.045`, `NIS_370Z_10`
+  `2.297 -> 2.300`, `PEU_205T16_84` `2.424 -> 2.429`, `VW_SciroccoR_11` `1.791 -> 1.873`,
+  `DOD_ChallengerSRT8_09` `2.480 -> 2.758` (front recessed grille chrome `s0.w` moved
+  `0.405 -> 0.125`, matching vanilla 173 front chrome `0.143`; `render_compare` compares against
+  Forza's brighter crevice `c_0` byte).
 - **In-game VM 2 verification (`vm2-20261216-060644` before, `vm2-20261216-061147` after):**
   probed `227, 1, 173, 2, 139, 3` (`top, left, exhaust, cockpit, chase`, 0 crashes). Roofs and
   hoods brighten to match vanilla; sills, rear diffusers, undersides, and cockpit A-pillars /
