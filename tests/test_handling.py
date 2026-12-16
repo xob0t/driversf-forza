@@ -299,3 +299,27 @@ def test_f_limit_clamps_at_half_and_rules_apply():
     assert math.isclose(out[2], ctx.model.predict(2, specs), rel_tol=1e-6)
     # Cockpit hand anchors 538/559 are untouched.
     assert out[538] == 0.05 and out[559] == -0.05
+
+
+def test_handling_heldout_cache_fingerprint_tracks_config() -> None:
+    import importlib.util
+    import sys
+    from unittest import mock
+
+    from dsfforza import REPO
+
+    spec = importlib.util.spec_from_file_location("handling_heldout", REPO / "tools" / "re" / "handling_heldout.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    base = mod.Study._cache_fingerprint(None, [1, 2, 13])
+    assert base == mod.Study._cache_fingerprint(None, [1, 2, 13])
+    assert base != mod.Study._cache_fingerprint(None, [1, 2, 13, 509])
+    with mock.patch.object(D, "F_LIMIT", 0.22):
+        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base
+    with mock.patch.object(D, "FEEL_DONOR_COUNT", 3):
+        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base
+    with mock.patch.dict(D.RULES, {509: "M"}):
+        assert mod.Study._cache_fingerprint(None, [1, 2, 13]) != base

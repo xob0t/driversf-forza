@@ -13,7 +13,8 @@ say must change, by the rules the vanilla fleet itself follows:
        (log weight, log power, log torque, model year, FWD, AWD); the new value is
        the host's times exp(f(new) - f(host)), or plus f(new) - f(host)
     A  the fleet model's absolute prediction for the new car's specs
-    N  the median of the three best-ranked hosts
+    N  the median of the feel-donor hosts (the host and the next FEEL_DONOR_COUNT - 1
+       best-ranked hosts of the same drivetrain within FEEL_YEAR_WINDOW model years)
     Z  Forza-derived (src/dsfforza/build/handling.py, the old mapping)
 
 and a few joint rules: gearing (G*: the host's gear set and its top-gear-to-limit
@@ -344,21 +345,26 @@ class FleetModel:
 # validated fits, and the 14 decoded non-set parameters of GROUPS: 1, 2, 13, 40, 183, 184,
 # 186, 345, 366, 367, 368, 369, 505, 509, plus engine inertia 355). Handling values are an
 # authored domain (AGENTS.md). Held out (research/handling.md, "Held-out validation of the
-# handling fits", #516, #517, #522): nested leave-one-model-out selection (beat host by 0.05
-# and 10% over pool M, F@0.5, A, Z, W) selects 1 A (48/48, 0.517 vs 0.856 M / 0.815 H;
-# static sag stays safer across 720 roster cars, max 0.62 vs 0.75 of travel), 2 A (48/48,
-# 0.566 vs 0.752 M / 0.822 H), 13 F (48/48, 0.491 vs 0.597 H), 345 W (48/48, 0.751 vs
-# 1.142 H), 366 A (48/48, 0.545 vs 0.683 H), 367 A (48/48, 0.401 vs 0.636 H), 368 M
-# (44/48 M + 4/48 identical Z, 0.353 vs 0.646 H), 505 W (47/48, 0.763 vs 0.920 H), 509 H
-# (48/48, 0.792 vs 0.851 M; beats M in zero-leakage handling_sim and in-game top speed),
-# and 40/183/184/186 H (48/48); 369 keeps F (48/48 in M, F@0.5, Z, W; 0.460 vs 0.594 H)
-# because A degrades handling_sim 60-100 (0.184 vs 0.166). Engine inertia 355 uses A (MAD
-# 0.684 / 0.486 over 48 / 47 multi-gear pairs vs 0.845 / 0.650 for rule R, 0.714 / 0.517
-# for nested engine medoid and 0.747 / 0.550 for host; beats host on 26/48 and medoid on
-# 28/48). Combined zero-leakage full pipeline over all 48 pairs (151 scored pids): weighted
-# MAD 0.615 (median 0.572) vs 0.640 (0.601) shipped before and 0.673 (0.647) host;
-# handling_sim 60-100 median/mean 0.104/0.166 (matched 0.166 vs 0.177 before, 0.228 host),
-# v20/v60 mean 5.9/5.9 vs 5.9/6.0 before and 6.3/6.0 host, 15/16 vs 13/16 reaching 150 mph.
+# handling fits", #516, #517, #522): truly nested leave-one-model-out selection (repeating
+# F_LIMIT, feel-donor window, 10%-vs-H table rules over {M, F, A, Z, W}, inner-fold
+# handling_sim 60-100 for p369, and p355 candidate choice strictly on the 47 inner pairs of
+# each outer fold) selects F_LIMIT=0.5 (48/48), 5 feel hosts (48/48; 20y 30, 15y 11, 10y 7),
+# 1 A (48/48, 0.517 vs 0.856 M / 0.815 H; static sag max 0.62 vs 0.75 of travel across 720
+# roster cars), 2 A (48/48, 0.566 vs 0.752 M / 0.822 H), 13 F (48/48, 0.491 vs 0.597 H),
+# 345 W (48/48, 0.751 vs 1.142 H), 366 A (48/48, 0.545 vs 0.683 H), 367 A (48/48, 0.401 vs
+# 0.636 H), 368 M (48/48, 0.353 vs 0.646 H), 505 W (47/48, 0.763 vs 0.920 H), 509 H (48/48,
+# 0.792 vs 0.851 M; beats M in handling_sim and in-game top speed), and 40/183/184/186 H
+# (48/48); 369 keeps F (48/48 outer folds by inner-fold handling_sim 60-100 on the 47 inner
+# pairs alone; MAD alone picks A 45/48, F 3/48; 0.460 vs 0.594 H). Engine inertia 355
+# replaces failed rule R (0.845 / 0.650) with A (38/48 outer folds by inner-fold best-MAD
+# over {R, H, medoid, donor*p18, A}, donor*p18 10/48; 10%-vs-H gate picks H 42/48, A 6/48;
+# MAD 0.684 / 0.486 over 48 / 47 multi-gear pairs vs 0.714 / 0.517 nested medoid and
+# 0.747 / 0.550 host; beats host on 26/48 and medoid on 28/48). Combined strictly nested
+# OOF over all 48 pairs (151 scored pids): weighted MAD 0.618 (median 0.572) for both p355
+# best-MAD and 10%-gated (descriptive fixed shipped 0.615 / 0.572) vs 0.640 (0.601) before
+# and 0.673 (0.647) host; handling_sim 60-100 med/mean 0.110/0.167 (best-MAD) / 0.106/0.166
+# (10%-gated) / 0.104/0.166 (fixed shipped) [46/47] (matched 0.167/0.166/0.166 vs 0.177
+# before, 0.228 host), 60-150 15/16 vs 13/16 before, v20 4.8/5.9 vs 5.4/5.9 before.
 # Parameters not listed keep the host's (H) or their feel/drivetrain set.
 RULES: dict[int, str] = {
     0: "Z",
@@ -708,7 +714,7 @@ def build(
         # of the handling fits"), it beats unscaled baselines on 60-100 / v20 / v60 (matched
         # 60-100 0.165 vs 0.197 host, 0.206 unscaled donor; 0.161 vs 0.187 nested medoid;
         # v20 5.9 vs 6.7 / 6.7 / 7.2 mph), but loses raw parameter MAD (1.495 vs 1.340
-        # nested medoid / 1.347 3h-10y medoid), loses matched 60-150 to fleet pred A (0.214
+        # nested medoid / 1.361 3h-10y medoid with ctx.family), loses matched 60-150 to fleet pred A (0.214
         # vs 0.149, 2+/9-) and fleet median (0.202 vs 0.151, 3+/8-), and leaves the Scirocco
         # R FWD slowness (#462).
         donor = ctx.drive_donor or ctx.host
