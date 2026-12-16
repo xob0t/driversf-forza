@@ -285,3 +285,73 @@ def test_all_passing_inside_triangle_is_untouched_with_transparent_neighbours():
                 cutout.MASK_MARGIN,
             )
             assert res is not None and res[0] == 0
+
+
+def _make_body_tri(scale: float, lod: int, material: str = "body"):
+    from dsfforza.formats import carbin
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\x64\x00\x00\x00"),
+        carbin.Vertex((scale, 0.0, 0.0), (1.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\x64\x00\x00\x00"),
+        carbin.Vertex((0.0, scale, 0.0), (0.0, 1.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\x64\x00\x00\x00"),
+    ]
+    transform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    sub = carbin.SubSection(material, lod, 4, transform, [0, 1, 2])
+    return carbin.Section(f"sec_{material}_{lod}", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [sub])
+
+
+def test_lod_scales_matches_non_alpha_tested_edge_ratio():
+    """_lod_scales measures mean edge length relative to the finest positive LOD across
+    non-alpha-tested subsections only (ignoring badge geometry and LOD 0, flooring at 1.0)."""
+    import math
+
+    sections = [
+        _make_body_tri(0.5, lod=0, material="body"),  # LOD 0 ignored as ref
+        _make_body_tri(1.0, lod=1, material="body"),
+        _make_body_tri(2.0, lod=3, material="body"),
+        _make_body_tri(4.5, lod=5, material="body"),
+        _make_body_tri(0.25, lod=2, material="body"),  # shorter than ref -> floored at 1.0
+        _make_body_tri(99.0, lod=3, material="badge"),  # alpha-tested -> ignored
+    ]
+    scales = cutout._lod_scales(sections)
+    assert math.isclose(scales[1], 1.0)
+    assert math.isclose(scales[2], 1.0)
+    assert math.isclose(scales[3], 2.0)
+    assert math.isclose(scales[5], 4.5)
+    assert 0 not in scales
+
+    # Only alpha-tested or degenerate zero-edge sections -> empty map (caller defaults to 1.0)
+    assert cutout._lod_scales([_make_body_tri(1.0, lod=1, material="badge")]) == {}
+    assert cutout._lod_scales([_make_body_tri(0.0, lod=1, material="body")]) == {}
+
+
+def test_cut_alpha_tested_scales_tolerance_by_forza_lod_decimation():
+    """Coarser Forza LODs simplify badge outlines by CUT_TOLERANCE * _lod_scales(sections),
+    agreeing between pure-Python and native _accel paths (issue #530)."""
+    import contextlib
+    from unittest import mock
+
+    from dsfforza import _accel
+
+    # Jagged circular blob with many staircase vertices so a larger tolerance simplifies more.
+    atl = _make_atlas(64, lambda x, y: (x - 32.0) ** 2 + (y - 32.0) ** 2 <= 18.0**2)
+    badge_lod1 = _make_badge_section([(4.0, 4.0), (60.0, 4.0), (4.0, 60.0)], size=64, lod=1)
+    badge_lod3 = _make_badge_section([(4.0, 4.0), (60.0, 4.0), (4.0, 60.0)], size=64, lod=3)
+    body_lod1 = _make_body_tri(1.0, lod=1, material="body")
+    body_lod3 = _make_body_tri(3.0, lod=3, material="body")  # 3x coarser -> tol = 1.5
+
+    results = []
+    backends = [False, True] if _accel.load() is not None else [False]
+    for use_accel in backends:
+        ctx = mock.patch.object(_accel, "load", return_value=None) if not use_accel else contextlib.nullcontext()
+        with ctx:
+            _, rep1 = cutout.cut_alpha_tested([body_lod1, body_lod3, badge_lod1], atl, lods={1})
+            _, rep3 = cutout.cut_alpha_tested([body_lod1, body_lod3, badge_lod3], atl, lods={3})
+            _, rep3_no_body = cutout.cut_alpha_tested([badge_lod3], atl, lods={3})
+            # LOD 3 with 3x coarser body produces fewer triangles than LOD 1 (tol 1.5 vs 0.5)
+            assert rep3["body/badge"]["made"] < rep1["body/badge"]["made"]
+            # Without body LODs, LOD 3 defaults to scale 1.0 and matches LOD 1 exactly
+            assert rep3_no_body["body/badge"]["made"] == rep1["body/badge"]["made"]
+            results.append((rep1["body/badge"]["made"], rep3["body/badge"]["made"]))
+    if len(results) == 2:
+        assert results[0] == results[1]
