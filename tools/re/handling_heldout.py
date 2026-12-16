@@ -63,7 +63,7 @@ F_LIMITS = (0.1, 0.15, 0.22, 0.3, 0.5, math.inf)
 FEEL_CONFIGS = (("host", 1, None),) + tuple(
     (f"{n} hosts, {'any' if y is None else y} years", n, y) for n in (3, 4, 5) for y in (5, 10, 15, 20, None)
 )
-SHIPPED_FEEL = "3 hosts, 10 years"
+SHIPPED_FEEL = "5 hosts, 20 years"
 MARGIN = (0.05, 0.10)  # RULES: a rule other than H where it beats the host by 0.05 and 10%
 
 
@@ -1307,9 +1307,10 @@ class Study:
             best_lim = nested[p.sid][0]
             cand = D.candidates(ctx, 509, {0: p.car.mass})
             hv = cand["H"]
+            nbs3 = self._feel_neighbors(ctx, p, frozenset(), 3, 10)
             preds["host x mass (M)"].append(cand.get("M", hv))
             preds["host (H)"].append(hv)
-            preds["3-host median (N)"].append(cand.get("N", hv))
+            preds["3-host median (N)"].append(statistics.median(D.value(nb["params"], 509) for nb in nbs3))
             preds["fleet shift (F)"].append(self.f_values(ctx, 509, hv)[best_lim])
             preds["fleet pred (A)"].append(cand.get("A", hv))
             preds["fleet median"].append(statistics.median(D.value(r["params"], 509) for r in ctx.model.rows))
@@ -1328,13 +1329,178 @@ class Study:
         print("pairs with v60 < 0.90 x p160:", stalls)
         self.out["drag"] = {"params_48": p48, "sim": beh, "stalls_90pct": stalls}
 
+    def combined(self) -> None:
+        """Strictly zero-leakage full-pipeline comparison across all 48 pairs (no calls to
+        handling_dsf.build() or in-sample constants): host baseline vs previous shipped rules
+        (F_LIMIT=0.22, 3h/10y, p1/p2/p509=M, p355=R) vs current shipped rules (F_LIMIT=0.5,
+        5h/20y, p1/p2/p355=A, p509=H) and p355=donor*p18."""
+        print("\n## Combined zero-leakage full-pipeline check (#516, #517, #522)")
+        tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
+        # Precompute fold-refitted inertia ratios and CoG offsets per pair (zero leakage)
+        boxes = []
+        for p in self.pairs:
+            w, h, length = p.car.block
+            m = p.car.mass
+            boxes.append(
+                (m * (h * h + length * length) / 12, m * (w * w + length * length) / 12, m * (w * w + h * h) / 12)
+            )
+        cog_res_all = [
+            D.value(self.truth(p), 30) - (self.fleet[p.sid]["hub_y"] + p.car.cm_height - p.car.drive_radius)
+            for p in self.pairs
+        ]
+
+        configs = [
+            ("host (H, no feel/table)", 0.22, 1, None, {}, "H", "host_x_p18", "H"),
+            (
+                "before (0.22, 3h/10y, M, R)",
+                0.22,
+                3,
+                10,
+                {1: "M", 2: "M", 13: "F", 366: "A", 367: "A", 368: "M", 369: "F"},
+                "R",
+                "donor_x_p18",
+                "M",
+            ),
+            (
+                "after (0.5, 5h/20y, A, H)",
+                0.5,
+                5,
+                20,
+                {1: "A", 2: "A", 13: "F", 366: "A", 367: "A", 368: "M", 369: "F"},
+                "A",
+                "donor_x_p18",
+                "H",
+            ),
+            (
+                "after (p355=donor*p18)",
+                0.5,
+                5,
+                20,
+                {1: "A", 2: "A", 13: "F", 366: "A", 367: "A", 368: "M", 369: "F"},
+                "donor_x_p18",
+                "donor_x_p18",
+                "H",
+            ),
+        ]
+        sims_by: dict[str, list[dict[str, float | None]]] = {}
+        res_out: dict[str, dict] = {}
+        for label, f_lim, fn, fy, rules_ov, p355_r, p358_r, p509_r in configs:
+            per_car_mad: list[float] = []
+            sims: list[dict[str, float | None]] = []
+            stalls = 0
+            eff = {**rules_ov, 509: p509_r}
+            for idx, (p, p18) in enumerate(zip(self.pairs, tp47)):
+                ctx = self.context(p)
+                scales = self.fold_scales(p.group)
+                truth = self.truth(p)
+                nbs = self._feel_neighbors(ctx, p, frozenset(), fn, fy)
+                c2 = dataclasses.replace(ctx, neighbors=nbs, scales=scales)
+                merged = dict(ctx.base)
+                merged[0] = p.car.mass
+                merged[42] = p.car.redline
+                merged[160] = H.dsf_top_speed(p.car)
+                merged[298] = p.car.steer_max_angle
+                merged[360] = p.car.drive_radius
+                merged[392] = p.car.wheelbase
+                merged[516] = p.car.shift_time
+                rels, reverse, p361 = H.dsf_gearbox(p.car)
+                merged[361], merged[275], merged[282] = p361, reverse, float(len(rels))
+                for i, r in enumerate(rels):
+                    merged[276 + i] = r
+                for j, ipid in enumerate(INERTIA):
+                    ks = [
+                        D.value(self.truth(q), ipid) / boxes[k][j]
+                        for k, q in enumerate(self.pairs)
+                        if q.sid not in p.group
+                    ]
+                    merged[ipid] = statistics.median(ks) * boxes[idx][j]
+                cog_off = statistics.median(r for k, r in enumerate(cog_res_all) if self.pairs[k].sid not in p.group)
+                cy = self.fleet[p.sid]["hub_y"] + p.car.cm_height - p.car.drive_radius + cog_off
+                merged[30] = cy
+                if 599 in ctx.base:
+                    merged[599] = cy
+                w_fold = self.w_rows(p.group)
+                lo, hi = self.bounds(w_fold)
+                fw = min(max(p.car.front_weight, lo), hi)
+                merged[32] = self.fleet[p.sid]["axle_mid"] + (fw - 0.5) * p.car.wheelbase
+                for wpid in (345, 505):
+                    a_, b_ = self.line(w_fold, wpid)
+                    merged[wpid] = a_ + b_ * fw
+                merged[18] = p18
+                mr = p.car.mass / D.value(ctx.base, 0)
+                for pid, rule in eff.items():
+                    hv = D.value(ctx.base, pid)
+                    if rule == "M" and hv > 0:
+                        merged[pid] = hv * mr
+                    elif rule == "F":
+                        log, beta = ctx.model.coefficients(pid)
+                        d = sum(bi * (xn - xh) for bi, xn, xh in zip(beta, ctx.specs.x(), ctx.host_specs.x()))
+                        merged[pid] = (
+                            hv * math.exp(max(-f_lim, min(f_lim, d)))
+                            if (log and hv > 0)
+                            else (hv + d if not log else hv)
+                        )
+                    elif rule == "A":
+                        merged[pid] = ctx.model.predict(pid, ctx.specs)
+                    else:
+                        merged[pid] = hv
+                if fn > 1 and not ctx.family:
+                    for gpids in D.FEEL_GROUPS.values():
+                        donor = D.feel_donor(c2, gpids)
+                        if donor["id"] != ctx.host["id"]:
+                            for pid in gpids:
+                                if pid not in (298, 345, 505) and eff.get(pid, "H") == "H":
+                                    merged[pid] = D.value(donor["params"], pid)
+                drv = ctx.drive_donor or ctx.host
+                p18_d = D.value(drv["params"], 18)
+                p18_h = D.value(ctx.host["params"], 18)
+                if p355_r == "R":
+                    ratios = [
+                        D.value(r["params"], 355) / D.value(r["params"], 18)
+                        for r in ctx.model.rows
+                        if D.value(r["params"], 18) > 0
+                    ]
+                    merged[355] = statistics.median(ratios) * p18
+                elif p355_r == "A":
+                    merged[355] = ctx.model.predict(355, ctx.specs)
+                elif p355_r == "donor_x_p18" and p18_d > 0:
+                    merged[355] = D.value(drv["params"], 355) * p18 / p18_d
+                if p358_r == "donor_x_p18" and p18_d > 0:
+                    merged[358] = D.value(drv["params"], 358) * p18 / p18_d
+                elif p358_r == "host_x_p18" and p18_h > 0:
+                    merged[358] = D.value(ctx.host["params"], 358) * p18 / p18_h
+                if ctx.drive_donor is not None and ctx.drive_donor["id"] != ctx.host["id"]:
+                    for pid in D.DRIVE_GROUP:
+                        merged[pid] = D.value(ctx.drive_donor["params"], pid)
+                elif p.car.drive == "FWD":
+                    merged[371] = 1.0
+                elif p.car.drive == "RWD":
+                    merged[371] = 0.0
+                wsum = sum(weight(pid) * self.err(pid, D.value(merged, pid), truth, scales) for pid in self.pids)
+                wtot = sum(weight(pid) for pid in self.pids)
+                per_car_mad.append(wsum / wtot)
+                m_sim = S.metrics(S.accessor(merged))
+                sims.append(m_sim)
+                if m_sim["v60"] < 0.90 * S.accessor(merged)(160):
+                    stalls += 1
+            sims_by[label] = sims
+            res_out[label] = {"mad": summary(per_car_mad), "stalls_90pct": stalls}
+            print(
+                f"  {label:30s} weighted MAD ({len(self.pids)} pids): {fmt(summary(per_car_mad))}; v60<0.9*p160: {stalls}"
+            )
+        print("handling_sim behaviour vs previous shipped rules:")
+        beh = self._beh_compare(sims_by, "before (0.22, 3h/10y, M, R)")
+        for k, entry in res_out.items():
+            entry["sim"] = beh[k]
+        self.out["combined"] = res_out
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--only",
-        default="inertia,cog,weight,split,torque,p355,p358,drag,rules",
-        help="comma list: inertia,cog,weight,split,torque,p355,p358,drag,rules",
+        default="inertia,cog,weight,split,torque,p355,p358,drag,rules,combined",
+        help="comma list: inertia,cog,weight,split,torque,p355,p358,drag,rules,combined",
     )
     parser.add_argument("--json", type=Path)
     parser.add_argument("--reuse", action="store_true", help="the folds of the last run (out/handling-heldout.pickle)")
@@ -1359,6 +1525,7 @@ def main(argv: list[str] | None = None) -> None:
             "p358": study.p358,
             "drag": study.drag,
             "rules": study.selection,
+            "combined": study.combined,
         }
         for name in args.only.split(","):
             steps[name.strip()]()

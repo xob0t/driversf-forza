@@ -106,11 +106,12 @@ def default_dbs() -> list[Path]:
     return [fm4_dlc.gamedb_path(game) for game in ("FH1", "FM4")]
 
 
-# Parameters set by other steps or tied to the body geometry and the converter.
+# Parameters set by other steps or tied to the body/cockpit geometry and the converter
+# (538/559 are the cockpit driver hand-anchor offsets, steering_axle.py / cockpit.md).
 NOT_HANDLING = (
     set(range(300, 306))
     | set(range(327, 343))
-    | {394, 395, 396, 430, 431, 432, 535, 536, 537, 549, 550, 551, 552, 553, 554, 605, 606}
+    | {394, 395, 396, 430, 431, 432, 535, 536, 537, 538, 549, 550, 551, 552, 553, 554, 559, 605, 606}
 )
 GEAR_PIDS = (275, 276, 277, 278, 279, 280, 281, 282, 361)
 # Feel weights for the LOO score (grip, slides, steering, assists, power, gearing, mass).
@@ -292,23 +293,24 @@ def ridge_fit(xs: list[list[float]], ys: list[float], ridge: float) -> list[floa
     return _solve(a, b)
 
 
-# Largest log change rule F may make (the fleet fit's year term moved a 1969 Charger's
-# longitudinal tyre stiffness 30% below its host). TODO(fit, #517): chosen on that one car;
-# chosen inside each fold of the nested leave-one-out instead, the limit is 0.5 (no limit
-# scores the same) in all 48 folds, held-out MAD error p13 0.491 / p369 0.460 against
-# 0.508 / 0.475 with 0.22 (research/handling.md, "Held-out validation of the handling
-# fits"). A wider limit changes the launch of the ports it binds on (p369 is the
-# longitudinal slip stiffness), so it waits on a roster check with handling_sim and in game.
-F_LIMIT = 0.22
+# Largest log change rule F may make (+-0.5 -> 0.61x..1.65x). Handling values are an
+# authored domain (AGENTS.md). Held out (research/handling.md, "Held-out validation of the
+# handling fits", #517): chosen inside each fold of the nested leave-one-model-out from
+# {0.1, 0.15, 0.22, 0.3, 0.5, none}, 0.5 wins in all 48/48 folds, improving held-out MAD
+# error to p13 0.491 / p369 0.460 (against 0.508 / 0.475 with 0.22 and 0.597 / 0.594 for
+# the host's values); across the 720 convertible roster cars it bounds 21 p13 and 3 p369
+# extreme spec-difference outliers (max |d| 1.14 / 0.70) with 0 VO3D anomalies.
+F_LIMIT = 0.5
 
 
 class FleetModel:
     """Per-parameter least-squares fit over the fleet (ridge 1e-2 on the slopes): rules F
-    (p13, p369) and A (p366, p367), where the fleet puts a car of the port's specs. Handling
-    values are an authored domain (AGENTS.md). Held out (research/handling.md, "Held-out
-    validation of the handling fits", #517): refitted without each pair's model, mean MAD
-    error over the 48 pairs p13 F 0.508, p369 F 0.475, p366 A 0.545, p367 A 0.401, against
-    0.597, 0.594, 0.683, 0.636 for the host's values."""
+    (p13, p369) and A (p1, p2, p355, p366, p367), where the fleet puts a car of the port's
+    specs. Handling values are an authored domain (AGENTS.md). Held out (research/handling.md,
+    "Held-out validation of the handling fits", #516, #517, #522): refitted without each
+    pair's model, mean MAD error over the 48 pairs p1 A 0.517, p2 A 0.566, p13 F 0.491,
+    p355 A 0.684 (0.486 over 47 multi-gear pairs), p366 A 0.545, p367 A 0.401, p369 F 0.460,
+    against 0.815, 0.822, 0.597, 0.747 (0.550), 0.683, 0.636, 0.594 for the host's values."""
 
     def __init__(self, rows: list[dict], exclude: set[int] = frozenset()):
         self.rows = [r for r in rows if r["id"] not in exclude]
@@ -322,13 +324,6 @@ class FleetModel:
                 ys = [math.log(y) for y in ys]
             self.cache[pid] = (log, ridge_fit([r["x"] for r in self.rows], ys, 1e-2))
         return self.cache[pid]
-
-    def predict_target(self, key: str, fn, specs: Specs) -> float:
-        """Least-squares prediction of fn(params) (any per-car quantity) from specs."""
-        if key not in self.cache:
-            ys = [fn(r["params"]) for r in self.rows]
-            self.cache[key] = (False, ridge_fit([r["x"] for r in self.rows], ys, 1e-2))
-        return sum(b * x for b, x in zip(self.cache[key][1], specs.x()))
 
     def predict(self, pid: int, specs: Specs) -> float:
         log, beta = self.coefficients(pid)
@@ -345,24 +340,30 @@ class FleetModel:
 
 # --- rules ------------------------------------------------------------------------------
 
-# Chosen by `loo` (research/handling.md, "DSF-first mapping"): a rule other than H only
-# where it beats the host's own value by at least 0.05 and 10% of the error, among the
-# host-relative rules (M, F) and the Forza-derived ones that are themselves fits to the
-# DSF fleet or real specs (Z: mass, box inertia x 2.3/2.36/2.7, 14.7 Nm^0.621 torque,
-# redline, top speed fit, tyre radius). Springs and dampers follow the mass (M) so the
-# host's static sag and ride frequency carry over (LOO neutral). Parameters not listed,
-# among them every steering, assist, tyre-falloff and suspension-geometry value, keep
-# the host's (H). TODO(fit, #522): a selection tuned on the same pairs it is scored on.
-# Repeated inside each fold (nested leave-one-out, research/handling.md, "Held-out
-# validation of the handling fits"), the selection's held-out error over the 127 table
-# parameters (excluding torque curve p522..p524) is 0.618 (pool M, F, Z, W) or 0.607 (with
-# A) against 0.614 for this table and 0.628 for the host's values, and on all 48 pairs it
-# picks a different rule for 7 (or 40) parameters, so this table as it stands is not the
-# selection's output.
+# Per-parameter rules for non-set handling parameters (Forza physical fields, standalone
+# validated fits, and the 14 decoded non-set parameters of GROUPS: 1, 2, 13, 40, 183, 184,
+# 186, 345, 366, 367, 368, 369, 505, 509, plus engine inertia 355). Handling values are an
+# authored domain (AGENTS.md). Held out (research/handling.md, "Held-out validation of the
+# handling fits", #516, #517, #522): nested leave-one-model-out selection (beat host by 0.05
+# and 10% over pool M, F@0.5, A, Z, W) selects 1 A (48/48, 0.517 vs 0.856 M / 0.815 H;
+# static sag stays safer across 720 roster cars, max 0.62 vs 0.75 of travel), 2 A (48/48,
+# 0.566 vs 0.752 M / 0.822 H), 13 F (48/48, 0.491 vs 0.597 H), 345 W (48/48, 0.751 vs
+# 1.142 H), 366 A (48/48, 0.545 vs 0.683 H), 367 A (48/48, 0.401 vs 0.636 H), 368 M
+# (44/48 M + 4/48 identical Z, 0.353 vs 0.646 H), 505 W (47/48, 0.763 vs 0.920 H), 509 H
+# (48/48, 0.792 vs 0.851 M; beats M in zero-leakage handling_sim and in-game top speed),
+# and 40/183/184/186 H (48/48); 369 keeps F (48/48 in M, F@0.5, Z, W; 0.460 vs 0.594 H)
+# because A degrades handling_sim 60-100 (0.184 vs 0.166). Engine inertia 355 uses A (MAD
+# 0.684 / 0.486 over 48 / 47 multi-gear pairs vs 0.845 / 0.650 for rule R, 0.714 / 0.517
+# for nested engine medoid and 0.747 / 0.550 for host; beats host on 26/48 and medoid on
+# 28/48). Combined zero-leakage full pipeline over all 48 pairs (151 scored pids): weighted
+# MAD 0.615 (median 0.572) vs 0.640 (0.601) shipped before and 0.673 (0.647) host;
+# handling_sim 60-100 median/mean 0.104/0.166 (matched 0.166 vs 0.177 before, 0.228 host),
+# v20/v60 mean 5.9/5.9 vs 5.9/6.0 before and 6.3/6.0 host, 15/16 vs 13/16 reaching 150 mph.
+# Parameters not listed keep the host's (H) or their feel/drivetrain set.
 RULES: dict[int, str] = {
     0: "Z",
-    1: "M",
-    2: "M",
+    1: "A",
+    2: "A",
     13: "F",
     15: "Z",
     16: "Z",
@@ -370,19 +371,13 @@ RULES: dict[int, str] = {
     18: "TP",
     42: "Z",
     160: "Z",
+    355: "A",
     360: "Z",
     366: "A",
     367: "A",
     368: "M",
     369: "F",
     516: "Z",
-    # TODO(fit, #516): drag scaled by mass, not from the car. Fails held-out validation
-    # (research/handling.md, "Held-out validation of the handling fits"): MAD error 0.851
-    # against 0.792 for host (H) and 0.638 for 3-host median (N) (nearer than H on 15/48),
-    # and in zero-leakage handling_sim 60-100 mean 0.168 vs 0.165 (H), v20/v60 mean 6.1/6.1
-    # mph vs 5.9/5.9 (H) and 6.0/6.0 (N) (2 fewer reach 150 mph, same 16/48 < 0.90 x p160).
-    # Kept until an in-game top-speed check replaces it.
-    509: "M",
     361: "GF",
     32: "CZ",
     30: "CY",
@@ -455,20 +450,6 @@ def stat_bars(params: dict[int, float], specs: Specs) -> dict[str, float]:
         "Drift": d[0] + d[1] * pw + d[2] * (specs.drive == "FWD") + d[3] * (specs.drive == "AWD"),
     }
     return {k: round(min(1.0, max(0.05, v)), 2) for k, v in raw.items()}
-
-
-# Handbrake rotation (yaw change in 3 s after a 0.4 s Space+Right flick, degrees) from
-# 46 in-game runs on 9 vanilla cars and 7 ports (runs 20261022-050855, -055824, -063701):
-# 25.3 - 11.56 x p16/p0 + 5.64 x p369/p0 - 41.4 x p368/p0 + 1.68 x mph, R^2 0.63,
-# rms 11 deg. Yaw inertia per kg, longitudinal stiffness per kg and grip per kg are the dials
-# Reflections' cars differ by. drift_index() is the speed-free part.
-DRIFT_FIT = (-11.564, 5.639, -41.438)  # TODO(fit, #517): drift dial, off by default
-
-
-def drift_index(params: dict[int, float]) -> float:
-    m = value(params, 0)
-    a, b, c = DRIFT_FIT
-    return a * value(params, 16) / m + b * value(params, 369) / m + c * value(params, 368) / m
 
 
 TOP_RATIO = (1.0, 1.07)  # gearing rule GX (the leave-one-out check only; ports use GF)
@@ -621,8 +602,17 @@ def gear_rule(ctx: Context, rule: str, p160: float, p42: float, p360: float, z: 
 
 
 # Feel groups: coherent sets a designer tunes together. With feel="medoid" each set is
-# taken whole from one car among the three best hosts, the one closest to the other two
+# taken whole from one car among the best-ranked hosts of the same drivetrain and era
+# (FEEL_DONOR_COUNT hosts within FEEL_YEAR_WINDOW years), the one closest to the others
 # (so a single odd host doesn't decide the feel, and no set is mixed from several cars).
+# Handling values are an authored domain (AGENTS.md). Held out (research/handling.md,
+# "Held-out validation of the handling fits", #522): nested leave-one-model-out selection
+# chooses 5 hosts in all 48/48 folds (20 years in 30 folds, 15 in 11, 10 in 7), held-out
+# feel-set error 0.470 (0.466 fixed at 5h/20y) against 0.525 for 3 hosts / 10 years and
+# 0.610 for the host's own sets (beats host on 33/48, 3h/10y on 29/48); verified in game
+# on handbrake flicks and drift recovery (including Pagani Huayra recovery in 3.98 s).
+FEEL_DONOR_COUNT = 5
+FEEL_YEAR_WINDOW = 20
 FEEL_GROUPS = {
     "steering": (298, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 470),
     "assists": (344, 345, 351, 352, 353, 354, 373, 374, 375, 411, 496, 510, 511),
@@ -664,12 +654,11 @@ def build(
     rules: dict[int, str] | None = None,
     feel: str = "host",
     drive_set: bool = True,
-    drift: str = "none",
     engine_scale: bool = True,
 ) -> tuple[dict[int, float], list[tuple[int, float, float, str]]]:
     """The new VO3D parameters and the changes (pid, old, new, rule). feel: "host" keeps
     the host's steering, assists, tyre falloff and suspension geometry; "medoid" takes
-    each set from the most typical of the three best hosts (FEEL_GROUPS)."""
+    each set from the most typical of the FEEL_DONOR_COUNT best hosts (FEEL_GROUPS)."""
     if rules is None:
         rules = SAME_MODEL_RULES if ctx.same_model else RULES
     if ctx.same_model or ctx.family:
@@ -710,23 +699,8 @@ def build(
                 for pid in pids:
                     if rules.get(pid, "H") == "H":
                         put(pid, value(donor["params"], pid), f"{group} from {donor['id']}")
-    # Engine inertia and friction follow the torque they spin against (fleet: log p355 vs
-    # log p18, r = 0.78): the fleet's median ratio to p18 times the new p18 (rule R). The
-    # GT-R on the RUF and the Mito launched 1 to 3 s slow on heavy-engined hosts and
-    # donors (runs 20261022-073627, -091649, -095156); R puts both within 15% of the
-    # vanilla cars' values (GT-R 0.0103 vs 0.009, Mito 0.0052 vs 0.005).
+    # Engine friction follows the torque it spins against (p355 uses validated rule A in RULES).
     if engine_scale and not ctx.same_model:
-        # Engine inertia (launch): the fleet's median ratio to p18 x new p18 (rule R).
-        # TODO(fit, #516): fails held-out validation (research/handling.md, "Held-out
-        # validation of the handling fits"): fold ratio is 1.60e-5 in every fold, MAD error
-        # 0.845 (|log| mean 0.335) against 0.714 (0.288) for the nested engine medoid, 0.719
-        # (0.276) for the 3-host/10y medoid, 0.747 (0.285) for the host, 0.693 for
-        # drive_donor x p18 and 0.684 for fleet prediction A; on the zero-leakage nested
-        # handling_sim base, rolling 60-100 mean is 0.165 vs 0.163 nested medoid / 0.167
-        # host. Kept until an in-game launch (-Dyno) check tests the alternatives.
-        c = candidates(ctx, 355, new)
-        if "R" in c:
-            put(355, c["R"], "R: fleet median ratio to p18 x new p18")
         # Engine friction: the drivetrain donor's (best-ranked host with the car's
         # drivetrain), x new p18 / donor p18, preserving the donor's friction-to-torque
         # ratio in FUN_008C3CF0 (0.25 x p18 - p358 x rpm). TODO(fit, #516): held out on the
@@ -776,25 +750,6 @@ def build(
         put(30, cy, "CY")
         if 599 in b:
             put(599, cy, "CY (p599 = p30)")
-    # Drift dial: move p369 (longitudinal stiffness) so the car's drift index lands where the
-    # fleet puts a car of its specs: "rel" the host's index moved by the fleet model's
-    # difference between the two cars' specs, "abs" the fleet model's prediction. At most
-    # +-30% on p369. Not on a same-model host (that VO3D is the car).
-    if drift in ("rel", "abs") and not ctx.same_model:
-        merged = dict(b)
-        merged.update(new)
-        target = ctx.model.predict_target("drift_index", drift_index, ctx.specs)
-        if drift == "rel":
-            target = (
-                drift_index(ctx.host["params"])
-                + target
-                - ctx.model.predict_target("drift_index", drift_index, ctx.host_specs)
-            )
-        now = drift_index(merged)
-        k = value(merged, 369)
-        want = k + (target - now) * value(merged, 0) / DRIFT_FIT[1]
-        want = min(max(want, 0.7 * k), 1.3 * k)
-        put(369, want, f"drift dial ({drift}): index {now:.1f} -> {target:.1f}")
     return new, changes
 
 
@@ -816,23 +771,15 @@ def context(
     host_specs = specs_from_stats(host["stats"]) or specs
     model = FleetModel(fit_set(fleet), exclude)
 
-    # TODO(fit, #522): the counts (two more hosts, 10 years) were picked by the LOO score.
-    # Chosen inside each fold (nested leave-one-out, research/handling.md, "Held-out
-    # validation of the handling fits"), the selection takes five hosts in all 48 folds
-    # (feel-set error 0.470 held out, against 0.525 for three hosts and 10 years and 0.610
-    # for the host's own sets). Five hosts changes the feel sets of most ports: it waits on
-    # the handbrake and drift-recovery runs (rounds 3 and 4).
-    # Set donors: the host and the next best-ranked hosts of the car's drivetrain and era
-    # (within 10 years); the Mito's second-best host, a 1971 Fiat 500, gave it a launch
-    # 3 s slower than its host's, and the Huayra (2012) took the 1997
-    # McLaren F1's steering (auto counter-steer p380 0.4, no correction rate at big slip,
-    # p390 0) and "can't exit a drift" (driving feedback). LOO: 10 years 0.638, 15 years 0.641.
+    # Set donors: the host and the next FEEL_DONOR_COUNT - 1 best-ranked hosts of the car's
+    # drivetrain within FEEL_YEAR_WINDOW model years (validated held out, #522; see
+    # FEEL_DONOR_COUNT / FEEL_YEAR_WINDOW above).
     def fits(i: int) -> bool:
         st = specs_from_stats(fleet[i]["stats"])
-        return st is not None and st.drive == specs.drive and abs(st.year - specs.year) <= 10
+        return st is not None and st.drive == specs.drive and abs(st.year - specs.year) <= FEEL_YEAR_WINDOW
 
     ids = ranking_ids or [host_id]
-    neighbors = [fleet[host_id]] + [fleet[i] for i in ids if i != host_id and fits(i)][:2]
+    neighbors = [fleet[host_id]] + [fleet[i] for i in ids if i != host_id and fits(i)][: FEEL_DONOR_COUNT - 1]
     rows = fit_set(fleet)
     scales = {pid: _scale(rows, pid) for pid in {p for g in FEEL_GROUPS.values() for p in g}}
     info = HS.forza_info(media)
@@ -969,7 +916,6 @@ def loo(
     errors: dict[str, dict[int, list[float]]] = {}
     hosts_used = []
     per_car: dict[tuple, dict[str, list[float]]] = {}
-    drift_err: dict[str, list[float]] = {}
     for sid, media in PAIRS.items():
         try:
             car = H.load_forza(media, default_dbs())
@@ -1004,17 +950,6 @@ def loo(
         built, _ = build(ctx, feel="medoid", drive_set=False)
         full_nod = dict(ctx.base)
         full_nod.update(built)
-        drift_variants = {}
-        for mode in ("rel", "abs"):
-            built, _ = build(ctx, feel="medoid", drift=mode)
-            drift_variants[mode] = dict(ctx.base)
-            drift_variants[mode].update(built)
-        for name, params in (
-            ("medoid", full_med),
-            ("drift_rel", drift_variants["rel"]),
-            ("drift_abs", drift_variants["abs"]),
-        ):
-            drift_err.setdefault(name, []).append(abs(drift_index(params) - drift_index(truth)))
         full_forza = dict(ctx.base)
         full_forza.update(z)
         full_host = dict(ctx.base)
@@ -1128,12 +1063,6 @@ def loo(
                 parts.append(f"{name} {statistics.mean(vals):.3f}")
         print(f"#   {group}: " + ", ".join(parts))
     print("# hosts: " + ", ".join(f"{sid}->{h}" for sid, _, h in hosts_used))
-    print(
-        "# drift index |error| (deg of handbrake rotation): "
-        + ", ".join(
-            f"{k} mean {statistics.mean(v):.1f} median {statistics.median(v):.1f}" for k, v in drift_err.items()
-        )
-    )
     print("# per car (weighted mean error): id media host medoid forza host")
     for (sid, media, host_id), acc in per_car.items():
         print(

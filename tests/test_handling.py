@@ -179,3 +179,123 @@ def test_no_per_car_handling_tune_override():
     assert out_stray == out_clean
     assert out_stray[18] != 9999.0 and out_stray[345] != 0.123
     assert "tuned" not in rep_clean and "tuned" not in rep_stray
+
+
+def test_heldout_validated_rules_and_limits():
+    # Issues #516, #517, #522: held-out-validated handling replacements.
+    # F_LIMIT = 0.5 (48/48 folds) and dead DRIFT_FIT / drift_index removed (#517).
+    assert D.F_LIMIT == 0.5
+    assert not hasattr(D, "DRIFT_FIT")
+    assert not hasattr(D, "drift_index")
+    assert not hasattr(D.FleetModel, "predict_target")
+    # Cockpit driver hand anchors (538/559) are excluded from handling rules (#522).
+    assert 538 in D.NOT_HANDLING and 559 in D.NOT_HANDLING
+    # Nested-selected table rules and engine inertia A / aero drag H (#516, #522).
+    assert D.RULES[1] == "A"
+    assert D.RULES[2] == "A"
+    assert D.RULES[355] == "A"
+    assert 509 not in D.RULES  # keeps host value (H)
+    assert D.RULES[13] == "F" and D.RULES[369] == "F"
+    assert D.RULES[366] == "A" and D.RULES[367] == "A" and D.RULES[368] == "M"
+    # Feel-set donor counts: 5 hosts within 20 model years (48/48 folds for 5 hosts, #522).
+    assert D.FEEL_DONOR_COUNT == 5
+    assert D.FEEL_YEAR_WINDOW == 20
+
+
+def test_f_limit_clamps_at_half_and_rules_apply():
+    # Verify FleetModel.shift clamps at +-0.5 (not +-0.22) and build() applies p355=A, p509=H.
+    from unittest import mock
+
+    from dsfforza.build import host_select as HS
+
+    car = _forza_car(42.0)
+    car.mass = 2000.0  # heavier than host 1200 kg: p509 must stay host's (H), not mass-scaled
+    fleet = {}
+    for i, (w, p, t, yr, p1, p2, p13, p355, p358, p369, p509) in enumerate(
+        (
+            (1200.0, 150.0, 220.0, 1995.0, 2000.0, 2200.0, 6.0, 0.006, 0.005, 7000.0, 0.04),
+            (1500.0, 250.0, 380.0, 2005.0, 2600.0, 2900.0, 9.0, 0.009, 0.007, 9000.0, 0.03),
+            (1800.0, 350.0, 520.0, 2010.0, 3200.0, 3500.0, 13.0, 0.012, 0.009, 11000.0, 0.02),
+            (2200.0, 420.0, 650.0, 2012.0, 3800.0, 4200.0, 18.0, 0.015, 0.011, 13000.0, 0.015),
+            (1600.0, 280.0, 410.0, 2008.0, 2800.0, 3100.0, 10.0, 0.010, 0.008, 9500.0, 0.025),
+            (1400.0, 220.0, 340.0, 1980.0, 2300.0, 2500.0, 8.0, 0.008, 0.006, 8000.0, 0.02),
+        ),
+        start=200,
+    ):
+        fleet[i] = {
+            "id": i,
+            "params": {
+                0: w,
+                1: p1,
+                2: p2,
+                13: p13,
+                18: 600.0,
+                40: 700.0,
+                42: 7000.0,
+                160: 140.0,
+                275: -0.3,
+                276: 0.35,
+                277: 0.55,
+                278: 0.75,
+                279: 1.0,
+                282: 4.0,
+                298: 40.0,
+                345: 0.5,
+                355: p355,
+                356: 0.01,
+                358: p358,
+                360: 0.33,
+                361: 0.25,
+                366: 0.2,
+                367: 8500.0,
+                368: 1000.0,
+                369: p369,
+                392: 2.6,
+                505: 1.1,
+                509: p509,
+                538: 0.05,
+                559: -0.05,
+            },
+            "stats": {
+                "WeightMetric": str(w),
+                "PowerMetric": str(p),
+                "TorqueMetric": str(t),
+                "Drivetrain": "RWD",
+                "Year": str(int(yr)),
+            },
+            "wheelbase": 2.6,
+            "track": 1.55,
+            "hub_y": -0.35,
+            "axle_mid": 0.0,
+            "wheels": 4,
+            "category": "Sports",
+            "model": f"Test_Host_{i}",
+            "problems": [],
+        }
+
+    specs = D.Specs(2000.0, 400.0, 600.0, "RWD", 2010.0)
+    with (
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[]),
+    ):
+        # Host 200 (1995) + 201..204 (2005..2012, within 20y of 2010) -> 5 neighbors; 205 (1980, 30y away) excluded.
+        ctx = D.context(200, car.media, fleet, [200, 201, 202, 203, 204, 205], car=car, dbs=[])
+    assert [n["id"] for n in ctx.neighbors] == [200, 201, 202, 203, 204]
+    # Shift on p13 moves further than +-0.22 (old F_LIMIT) and caps at +-0.5.
+    shifted = ctx.model.shift(13, 6.0, ctx.host_specs, specs)
+    assert shifted > 6.0 * math.exp(0.22)
+    assert shifted <= 6.0 * math.exp(0.5) + 1e-9
+
+    new, _ = D.build(ctx, feel="medoid")
+    out = dict(ctx.base)
+    out.update(new)
+    # p509 keeps host 200's 0.04 (not mass-scaled to 0.04 * 2000/1200 = 0.0667).
+    assert math.isclose(out[509], 0.04, rel_tol=1e-6)
+    # p355 uses FleetModel rule A prediction (not rule R).
+    assert math.isclose(out[355], ctx.model.predict(355, specs), rel_tol=1e-6)
+    # p1 and p2 use FleetModel rule A prediction.
+    assert math.isclose(out[1], ctx.model.predict(1, specs), rel_tol=1e-6)
+    assert math.isclose(out[2], ctx.model.predict(2, specs), rel_tol=1e-6)
+    # Cockpit hand anchors 538/559 are untouched.
+    assert out[538] == 0.05 and out[559] == -0.05
