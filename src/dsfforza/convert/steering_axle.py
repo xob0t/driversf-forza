@@ -161,73 +161,73 @@ def turn_error(pts: list[tuple], pivot, direction, hinge_axis) -> dict:
     }
 
 
-def asi_target(grip, rim, about) -> tuple:
+def asi_target(grip, rim, about, out: float = 0.0) -> tuple:
     """Where dsfcars.asi [hands] puts a grip of the vanilla rig, which the animations turn
-    on a circle about `about`: on `rim` (centre, unit axis, radius) at the grip's angle
-    about `about` (for the cockpit arms `about` is on the column: the nearest point)."""
+    on a circle about `about`: on `rim` (centre, unit axis, radius + out) at the grip's
+    angle about `about` (for the cockpit arms `about` is on the column and `out` is 0;
+    for the full-body occupant `out` is cockpit.BODY_GRIP_OUT, 1.7 cm outside the rim)."""
     centre, axis, radius = rim
     d = cockpit._sub(grip, about)
     d = cockpit._sub(d, cockpit._scale(axis, cockpit._dot(d, axis)))
-    return cockpit._add(centre, cockpit._scale(cockpit._norm(d), radius))
+    return cockpit._add(centre, cockpit._scale(cockpit._norm(d), radius + out))
 
 
-def asi_grip(grip, rim, about) -> tuple:
+def asi_grip(grip, rim, about, out: float = 0.0) -> tuple:
     """asi_target, by ASI_MAX_MOVE at most."""
-    delta = cockpit._sub(asi_target(grip, rim, about), grip)
+    delta = cockpit._sub(asi_target(grip, rim, about, out), grip)
     miss = math.sqrt(cockpit._dot(delta, delta))
     if miss > ASI_MAX_MOVE:
         delta = cockpit._scale(delta, ASI_MAX_MOVE / miss)
     return cockpit._add(grip, delta)
 
 
-def rig_grips(anchor, column, seat=None) -> tuple[list[tuple], tuple]:
+def rig_grips(anchor, column, seat=None, rig=None) -> tuple[list[tuple], tuple]:
     """The vanilla rig's grips at rest and the axis the steering turns them about (unit).
-    Cockpit: about `anchor` in the car's axes, turned by the steering matrix about the
-    marker's direction (`column`). Chase views (`seat` = (position, quaternion) of the
-    driver seat marker): the full-body occupant is posed in that marker's frame and grips
-    the same circle about the vanilla steering marker's place there
-    (cockpit.VANILLA_MARKER_FROM_SEAT); his animations turn it about the vanilla column."""
+    Cockpit: about `anchor` in the car's axes (cockpit.ARMS_GRIPS, 0.177 m), turned by
+    the steering matrix about the marker's direction (`column`). Chase views (`seat` =
+    (position, quaternion) of the driver seat marker): the full-body occupant is posed in
+    that marker's frame and grips `cockpit.occupant_rig(rig).grips` about the vanilla
+    steering marker's place there (cockpit.VANILLA_MARKER_FROM_SEAT); his animations turn
+    it about cockpit.RIG_COLUMN."""
     if seat is None:
         return cockpit.hand_grips(anchor), cockpit._norm(column)
     pos, quat = seat
-    grips = [
-        cockpit._add(pos, cockpit.quat_rotate(quat, g)) for g in cockpit.hand_grips(cockpit.VANILLA_MARKER_FROM_SEAT)
-    ]
-    return grips, cockpit._norm(cockpit.quat_rotate(quat, cockpit.VANILLA_COLUMN))
+    return cockpit.chase_grips(pos, quat, rig)
 
 
-def grip_error(anchor, drawn: dict, asi_rim, seat=None) -> dict:
+def grip_error(anchor, drawn: dict, asi_rim, seat=None, rig=None) -> dict:
     """The hand rig's grips about `anchor` against the drawn rim, without and with
     dsfcars.asi (asi_rim: the rim from the car's VO3D, or None for a car without it).
     `turn_off`: how far from the drawn rim's column the animations turn the grips
     (about `anchor`), in the rim's plane. `asi_move`: the largest move the plugin makes
     to a grip, at rest or turned up to TURN_DEG either way (15 degree steps)."""
-    rim = (drawn["centre"], cockpit._norm(drawn["axis"]), drawn["radius"])
+    out_r = cockpit.BODY_GRIP_OUT if seat is not None else 0.0
+    rim = (drawn["centre"], cockpit._norm(drawn["axis"]), drawn["radius"] + out_r)
 
     def miss(p):
         return math.dist(p, cockpit._rim_nearest(p, *rim))
 
-    grips, column = rig_grips(anchor, asi_rim[1] if asi_rim else rim[1], seat)
+    grips, column = rig_grips(anchor, asi_rim[1] if asi_rim else rim[1], seat, rig=rig)
     d = cockpit._sub(anchor, rim[0])
     d = cockpit._sub(d, cockpit._scale(rim[1], cockpit._dot(d, rim[1])))
     out = {"grip_vanilla": max(miss(g) for g in grips), "turn_off": math.sqrt(cockpit._dot(d, d))}
     if not asi_rim:
         out["grip_asi"] = out["grip_vanilla"]
         return out
-    out["grip_asi"] = max(miss(asi_grip(g, asi_rim, anchor)) for g in grips)
-    out["asi_rim"] = math.dist(asi_rim[0], rim[0]) + abs(asi_rim[2] - rim[2])
+    out["grip_asi"] = max(miss(asi_grip(g, asi_rim, anchor, out_r)) for g in grips)
+    out["asi_rim"] = math.dist(asi_rim[0], rim[0]) + abs(asi_rim[2] - drawn["radius"])
     moves = []
     for step in range(-TURN_DEG // 15, TURN_DEG // 15 + 1):
         h = math.radians(7.5 * step)
         q = (*cockpit._scale(column, math.sin(h)), math.cos(h))
         for g in grips:
             turned = cockpit._add(anchor, cockpit.quat_rotate(q, cockpit._sub(g, anchor)))
-            moves.append(math.dist(turned, asi_target(turned, asi_rim, anchor)))
+            moves.append(math.dist(turned, asi_target(turned, asi_rim, anchor, out_r)))
     out["asi_move"] = max(moves)
     return out
 
 
-def survey_vehicle(archive: Path, stream, root, spool_id: int) -> dict:
+def survey_vehicle(archive: Path, stream, root, spool_id: int, rig: int | None = None) -> dict:
     from dsfforza.formats import upvh
     from dsfforza.formats import vehicle_mesh as vm
 
@@ -294,7 +294,7 @@ def survey_vehicle(archive: Path, stream, root, spool_id: int) -> dict:
         elif seat is not None:
             pos, quat = seat
             at = cockpit._add(pos, cockpit.quat_rotate(quat, cockpit.VANILLA_MARKER_FROM_SEAT))
-            row[view].update(grip_error(at, row[view], asi_rim, seat))
+            row[view].update(grip_error(at, row[view], asi_rim, seat, rig=rig))
     return row
 
 
@@ -377,9 +377,10 @@ def main(argv: list[str] | None = None) -> None:
     rows = []
     with args.archive.open("rb") as stream:
         root = read_chunk(stream, 0)
+        rigs = cockpit.vsct_rigs(stream, root.entries)
         for sid, name, host in cars:
             try:
-                row = survey_vehicle(args.archive, stream, root, sid)
+                row = survey_vehicle(args.archive, stream, root, sid, rig=rigs.get(sid))
             except Exception as error:  # noqa: BLE001 - a row of the survey (a vanilla car without a steering marker, ...)
                 row = {"error": f"{type(error).__name__}: {error}"}
             row.update({"id": sid, "name": name, "host": host})

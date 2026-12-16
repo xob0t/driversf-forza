@@ -923,6 +923,7 @@ def build_car(
     retry_cache: dict = {}
     interior_ok = exterior_ok = False
     blur_materials = dsf_materials.shared_macos(stream, entries, dsf_materials.SPOKE_DISC_MATERIALS)
+    host_rig = cockpit.vsct_rig(stream, entries, host)
     while True:
         probe = len(attempts) < probes  # the full entry alone (see above)
         lods = clamp_lods(full_ladder[fi], available)
@@ -961,6 +962,7 @@ def build_car(
             blur_materials=blur_materials,
             full_only=probe,
             retry_cache=retry_cache,
+            occupant_rig=host_rig,
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage

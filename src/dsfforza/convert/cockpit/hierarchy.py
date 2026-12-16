@@ -23,6 +23,10 @@ from dsfforza.convert.cockpit.geometry import (
     quat_from_to,
     quat_rotate,
 )
+from dsfforza.convert.cockpit.occupant import (
+    OccupantRig,
+    occupant_rig,
+)
 from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for cockpit.__init__
 
 # --- DSF hierarchy and camera --------------------------------------------------------
@@ -222,17 +226,18 @@ def add_gauge_records(upvh_data: bytes, ids) -> tuple[bytes, list[int]]:
 # debug=1 logs it before its move (research/cockpit.md, "Hands on Forza's rim"; run
 # vm1-20261028-174107, the same on both ported cars of the run, rims 0.141 and 0.166 m):
 # 0.177 m from the column, the right fist 49 and the left 52 degrees from the top.
+# Both the cockpit arms (kArmsCircle) and the full-body occupant (kBodyCircle, in the
+# seat marker's frame) turn their fists about RIG_COLUMN (26.6 degrees up;
+# tools/asi/src/mod_hands.cpp).
 ARMS_GRIPS = ((0.140, 0.099, 0.044), (-0.133, 0.105, 0.050))  # left (+x), right
+# Full-body occupant fists in the seat marker's frame, relative to VANILLA_MARKER_FROM_SEAT
+# (left then right; DriverSport default; per-rig measured poses in occupant.OCCUPANT_RIGS):
+# DriverSport is 0.193 m from RIG_COLUMN, BODY_GRIP_OUT (1.7 cm) outside a vanilla 0.176 m
+# rim (kBodyCircle in tools/asi/src/mod_hands.cpp).
+BODY_GRIPS = occupant_rig("DriverSport").grips
+BODY_GRIP_OUT = 0.017
+RIG_COLUMN = (0.0, 0.448, -0.894)  # DSF model space, towards the driver
 HAND_PARAMS = (538, 559)
-# PR #90's model of the rig (a circle of the vanilla wheels' median rim, 0.176 m, at the
-# vanilla column's 24 degrees, gripped 45 degrees either side of the top, read off a
-# screenshot), with its caps. Only seat_anchor uses it, to keep the seats where PR #90
-# put them; the hinge and the hands use ARMS_GRIPS.
-VANILLA_RIM_RADIUS = 0.176
-VANILLA_COLUMN = (0.0, 0.410, -0.912)  # DSF model space, towards the driver
-HAND_GRIP_DEG = 45.0
-MAX_HAND_ALONG = 0.12  # m, along the column
-MAX_SEAT_SHIFT = 0.06  # m, in the wheel plane: grip_shift for the seat (the chase view's driver)
 
 
 def _rim_nearest(p, centre, axis, radius):
@@ -247,22 +252,25 @@ def hand_grips(pivot) -> list[tuple]:
     return [_add(pivot, g) for g in ARMS_GRIPS]
 
 
-def pr90_grips(pivot) -> list[tuple]:
-    """PR #90's model of the grips about `pivot` (VANILLA_RIM_RADIUS, VANILLA_COLUMN,
-    HAND_GRIP_DEG): seat_anchor's, so the seats stay where PR #90 put them."""
-    a = _norm(VANILLA_COLUMN)
-    up = _norm(_sub((0.0, 1.0, 0.0), _scale(a, a[1])))
-    t = math.radians(HAND_GRIP_DEG)
-    return [
-        _add(
-            pivot,
-            _add(
-                _scale((1.0, 0.0, 0.0), s * VANILLA_RIM_RADIUS * math.sin(t)),
-                _scale(up, VANILLA_RIM_RADIUS * math.cos(t)),
-            ),
-        )
-        for s in (1, -1)
-    ]
+def body_grips(pivot, rig: int | str | OccupantRig | None = None) -> list[tuple]:
+    """Where the full-body occupant's fists grip (left then right) about `pivot`
+    (VANILLA_MARKER_FROM_SEAT in the seat marker's frame) for `rig`."""
+    return [_add(pivot, g) for g in occupant_rig(rig).grips]
+
+
+def chase_grips(seat, seat_quat, rig: int | str | OccupantRig | None = None) -> tuple[list[tuple], tuple]:
+    """The full-body occupant's rest fists and turn axis (unit) in car model space,
+    posed from the driver seat marker `(seat, seat_quat)` for `rig` (VSCT byte +3)."""
+    grips = [_add(seat, quat_rotate(seat_quat, g)) for g in body_grips(VANILLA_MARKER_FROM_SEAT, rig)]
+    return grips, _norm(quat_rotate(seat_quat, RIG_COLUMN))
+
+
+def chase_grip_error(seat, seat_quat, centre, axis, radius, rig: int | str | OccupantRig | None = None) -> float:
+    """Largest distance (m) from the full-body occupant's rest fists (chase_grips)
+    to the drawn rim circle shifted outward by BODY_GRIP_OUT (kBodyCircle)."""
+    grips, _ = chase_grips(seat, seat_quat, rig)
+    unit_axis = _norm(axis)
+    return max(math.dist(g, _rim_nearest(g, centre, unit_axis, radius + BODY_GRIP_OUT)) for g in grips)
 
 
 def hand_shift(centre, axis, radius) -> tuple[float, float, float]:
@@ -283,71 +291,9 @@ def hand_shift(centre, axis, radius) -> tuple[float, float, float]:
     return _scale(axis, t)
 
 
-def grip_shift(centre, axis, radius) -> tuple[float, float, float]:
-    """Translation (y and z) from the wheel centre that puts PR #90's grips (pr90_grips) on
-    the rim (least squares), with the in-plane part capped at MAX_SEAT_SHIFT and
-    the part along the column at MAX_HAND_ALONG. Not for the hinge (the wheel
-    would turn about an off-hub point): it places the driver's seat, whose
-    animated driver holds the wheel at the vanilla point of the seat's frame in
-    the chase views (seat_anchor, patch_seats). The same translation placed the
-    hinge and marker before 2026-10-26."""
-    axis = _norm(axis)
-    grips = pr90_grips(centre)
-    shift = (0.0, 0.0, 0.0)
-    for _ in range(8):
-        moves = [_sub(_rim_nearest(_add(g, shift), centre, axis, radius), _add(g, shift)) for g in grips]
-        shift = _add(shift, _mean(moves))
-        shift = (0.0, shift[1], shift[2])
-    along = _scale(axis, _dot(shift, axis))
-    plane = _sub(shift, along)
-    n = math.sqrt(_dot(plane, plane))
-    if n > MAX_SEAT_SHIFT:
-        plane = _scale(plane, MAX_SEAT_SHIFT / n)
-    n = math.sqrt(_dot(along, along))
-    if n > MAX_HAND_ALONG:
-        along = _scale(along, MAX_HAND_ALONG / n)
-    shift = _add(plane, along)
-    return (0.0, shift[1], shift[2])
-
-
-SEAT_FIT_TOLERANCE = 0.005  # m
-SEAT_SCALE_RANGE = (0.8, 1.3)
-
-
-def seat_anchor(centre, axis, forza_radius) -> tuple[float, float, float]:
-    """Where the driver's seat holds the wheel (patch_seats): the point whose
-    vanilla grips land on Forza's rim, as the hinge and marker were placed up to
-    2026-10-26 (grip_shift on the rim scaled the way it was then: by 0.8 to 1.3
-    where that shift left the grips over 5 mm off). Kept so fixing the hinge
-    doesn't move the driver model: the head room stays. The chase views' wheel
-    keeps Forza's size; dsfcars.asi [hands] puts the hands on its rim at the
-    angle the animations give them about this point, so they turn with the
-    wheel about its hub (research/cockpit.md, "Hands in the chase views")."""
-    axis = _norm(axis)
-    k = 1.0
-    for _ in range(6):
-        pivot = _add(centre, grip_shift(centre, axis, forza_radius * k))
-        if _pr90_grip_error(pivot, centre, axis, forza_radius * k) <= SEAT_FIT_TOLERANCE:
-            break
-        reach = []
-        for g in pr90_grips(pivot):
-            d = _sub(g, centre)
-            d = _sub(d, _scale(axis, _dot(d, axis)))
-            reach.append(math.sqrt(_dot(d, d)))
-        new = min(SEAT_SCALE_RANGE[1], max(SEAT_SCALE_RANGE[0], sum(reach) / len(reach) / forza_radius))
-        if abs(new - k) < 1e-4:
-            break
-        k = new
-    return _add(centre, grip_shift(centre, axis, forza_radius * k))
-
-
 def hand_grip_error(pivot, centre, axis, radius) -> float:
     """Largest distance (m) from an arms grip (hand_grips) to the Forza rim."""
     return max(math.dist(g, _rim_nearest(g, centre, _norm(axis), radius)) for g in hand_grips(pivot))
-
-
-def _pr90_grip_error(pivot, centre, axis, radius) -> float:
-    return max(math.dist(g, _rim_nearest(g, centre, _norm(axis), radius)) for g in pr90_grips(pivot))
 
 
 def hand_params(steering: dict | None = None) -> dict[int, float]:
@@ -414,7 +360,6 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         struct.pack_into("<3f", data, marker_at, *pivot)
         struct.pack_into("<4f", data, marker_at + 0x10, *q)
     along = _dot(shift, axis)
-    seat = seat_anchor(centre, axis, cf.wheel.radius)
     report["steering"] = {
         "record": host.wheel_record,
         "hinge": host.wheel_hinge,
@@ -425,7 +370,6 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         "axis": [round(c, 4) for c in axis],
         "radius": round(cf.wheel.radius, 4),
         "skin": list(host.wheel_skin),
-        "seat_anchor": [round(c, 5) for c in seat],  # patch_seats: where the driver model holds the wheel
         "hands": {
             "shift": [round(c, 4) for c in shift],
             "along_column": round(along, 4),
@@ -497,9 +441,11 @@ DRIVER_SEAT_ROLE, PASSENGER_SEAT_ROLE = 10, 11
 # marker's frame within 1 cm, all but two within 2 cm (the seat tilt, 0 or -5 deg,
 # turns the frame; `dsff driver_survey vanilla`).
 VANILLA_MARKER_FROM_SEAT = (0.0, 0.469, 0.428)
-# Head-camera eye in the seat marker's frame, vanilla median (y 0.642..0.841, z -0.286..0.129):
-# about where the driver model's eyes are.
-FLEET_EYE_ABOVE_SEAT = (0.0, 0.738, -0.069)
+# DriverSport defaults (per-rig Head joint, peak crown, and full 3D upper convex hull of
+# John Tanner's posed head mesh live in occupant.OCCUPANT_RIGS).
+OCCUPANT_HEAD_ABOVE_SEAT = occupant_rig("DriverSport").head
+OCCUPANT_CROWN_ABOVE_SEAT = occupant_rig("DriverSport").crown
+OCCUPANT_CROWN_CAP = occupant_rig("DriverSport").crown_hull
 
 
 def seat_markers(upvh_data: bytes) -> dict[int, int]:
@@ -520,29 +466,120 @@ def seat_for_marker(marker, seat_quat) -> tuple[float, float, float]:
     return _sub(marker, quat_rotate(seat_quat, VANILLA_MARKER_FROM_SEAT))
 
 
-def patch_seats(upvh_data: bytes, eye_dsf=None, anchor=None) -> tuple[bytes, dict]:
+def _outer_roof_ys(pts_xz, min_y: float, tris):
+    """Vectorized highest y > min_y where each vertical line (px, pz) in `pts_xz`
+    ((M, 2) array) meets `tris` ((N, 3, 3) array or sequence of 3-point triangles),
+    rejecting non-finite triangles. Returns an (M,) float64 array with NaN where no
+    exterior roof lies overhead."""
+    import numpy as np
+
+    xz = np.asarray(pts_xz, dtype=np.float64)
+    if xz.size == 0:
+        return np.empty(0, dtype=np.float64)
+    arr = np.asarray(tris, dtype=np.float64)
+    if arr.size == 0:
+        return np.full(len(xz), np.nan)
+    finite = np.all(np.isfinite(arr), axis=(1, 2))
+    arr = arr[finite]
+    if arr.size == 0:
+        return np.full(len(xz), np.nan)
+    a, b, c = arr[:, 0, :], arr[:, 1, :], arr[:, 2, :]
+    px_min, px_max = float(np.min(xz[:, 0])), float(np.max(xz[:, 0]))
+    pz_min, pz_max = float(np.min(xz[:, 1])), float(np.max(xz[:, 1]))
+    mask = (
+        (np.maximum(np.maximum(a[:, 1], b[:, 1]), c[:, 1]) > min_y)
+        & (np.minimum(np.minimum(a[:, 0], b[:, 0]), c[:, 0]) <= px_max)
+        & (np.maximum(np.maximum(a[:, 0], b[:, 0]), c[:, 0]) >= px_min)
+        & (np.minimum(np.minimum(a[:, 2], b[:, 2]), c[:, 2]) <= pz_max)
+        & (np.maximum(np.maximum(a[:, 2], b[:, 2]), c[:, 2]) >= pz_min)
+    )
+    if not np.any(mask):
+        return np.full(len(xz), np.nan)
+    a, b, c = a[mask], b[mask], c[mask]
+    det = (b[:, 2] - c[:, 2]) * (a[:, 0] - c[:, 0]) + (c[:, 0] - b[:, 0]) * (a[:, 2] - c[:, 2])
+    ok = np.abs(det) >= 1e-12
+    if not np.any(ok):
+        return np.full(len(xz), np.nan)
+    a, b, c, det = a[ok], b[ok], c[ok], det[ok]
+    px = xz[:, 0:1]
+    pz = xz[:, 1:2]
+    u = ((b[:, 2] - c[:, 2]) * (px - c[:, 0]) + (c[:, 0] - b[:, 0]) * (pz - c[:, 2])) / det
+    v = ((c[:, 2] - a[:, 2]) * (px - c[:, 0]) + (a[:, 0] - c[:, 0]) * (pz - c[:, 2])) / det
+    w = 1.0 - u - v
+    hit = (u >= -1e-9) & (v >= -1e-9) & (w >= -1e-9)
+    ys = u * a[:, 1] + v * b[:, 1] + w * c[:, 1]
+    ys_valid = np.where(hit & (ys > min_y), ys, -np.inf)
+    out = np.max(ys_valid, axis=1)
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def _outer_roof_y(px: float, pz: float, min_y: float, tris) -> float | None:
+    """Single-point wrapper over _outer_roof_ys."""
+    val = float(_outer_roof_ys([(px, pz)], min_y, tris)[0])
+    return val if math.isfinite(val) else None
+
+
+def roof_drop(seat, seat_quat, roof_tris, rig: int | str | OccupantRig | None = None) -> tuple[float, float | None]:
+    """How far (m) `seat` must drop vertically so every vertex of John Tanner's posed
+    head upper convex hull (`occupant_rig(rig).crown_hull`, index 0 = peak `r.crown`)
+    clears Forza's outer exterior roof (`roof_tris`, DSF model space, excluding cabin
+    sections), and the minimum clearance (m) before any drop (None on an open-top car).
+    An open-top / open-cockpit car has no exterior triangle directly above `r.crown`
+    (index 0), so rear headrest fairings and roll hoops behind the head do not trigger
+    a drop. Returns (0.0, clearance) when the posed head already clears the roof."""
+    import numpy as np
+
+    r = occupant_rig(rig)
+    head_y = _add(seat, quat_rotate(seat_quat, r.head))[1]
+    hull = np.asarray(r.crown_hull, dtype=np.float64)
+    qx, qy, qz, qw = seat_quat
+    u = np.array([qx, qy, qz], dtype=np.float64)
+    t = 2.0 * np.cross(u, hull)
+    world = np.asarray(seat, dtype=np.float64) + hull + qw * t + np.cross(u, t)
+    rys = _outer_roof_ys(world[:, [0, 2]], head_y, roof_tris)
+    if not np.isfinite(rys[0]):
+        return 0.0, None
+    valid = np.isfinite(rys)
+    min_clear = float(np.min(rys[valid] - world[valid, 1]))
+    return max(0.0, -min_clear), min_clear
+
+
+def patch_seats(
+    upvh_data: bytes,
+    eye_dsf=None,
+    roof_tris=None,
+    rig: int | str | OccupantRig | None = None,
+) -> tuple[bytes, dict]:
     """Move the driver's seat marker (role 10, where the game seats the driver
-    model) so `anchor` (default: the steering marker) sits where the steering
-    marker does in vanilla cars, in the seat's frame (VANILLA_MARKER_FROM_SEAT), and
-    the passenger's (role 11) to the mirrored x at the same height and depth.
-    patch_hierarchy reports the anchor (steering.seat_anchor, seat_anchor()). Call after patch_hierarchy with VO3D
-    p538/p559 at zero (hand_params). The marker
-    quaternions (seat tilt) stay the host's. `eye_dsf` (the head camera) only goes
-    into the report, against the driver model's eyes."""
+    model) so the steering marker (role 0x2F, last record) sits where vanilla
+    cars have it in the seat's frame (VANILLA_MARKER_FROM_SEAT), and the
+    passenger's (role 11) to the mirrored x at the same height and depth.
+    When `roof_tris` (Forza's outer exterior body triangles in DSF model space,
+    without cabin sections) is given and Tanner's posed head upper hull for
+    `rig` (VSCT byte +3) intersects the outer roof, lowers the seat vertically
+    by that exact intersection depth (roof_drop). Call after patch_hierarchy
+    with VO3D p538/p559 at zero (hand_params). The marker quaternions (seat
+    tilt) stay the host's. `eye_dsf` (the head camera) only goes into the
+    report, against the occupant's head joint."""
     from dsfforza.formats import upvh
 
+    r = occupant_rig(rig)
     h = upvh.parse(upvh_data)
     slots = seat_markers(upvh_data)
     data = bytearray(upvh_data)
-    report = {}
+    report: dict = {}
     if DRIVER_SEAT_ROLE not in slots:
         return bytes(data), report
     # The last steering marker: the one the engine turns the hands about (FUN_0088E310).
-    rec = [r for r in h.records if r.type == 3 and r.role == STEERING_MARKER_ROLE and r.marker >= 0][-1]
-    marker = anchor or struct.unpack_from("<3f", h.table("markers")[rec.marker])
+    rec = [r_ for r_ in h.records if r_.type == 3 and r_.role == STEERING_MARKER_ROLE and r_.marker >= 0][-1]
+    marker = struct.unpack_from("<3f", h.table("markers")[rec.marker])
     driver_at = h.offsets["markers"] + slots[DRIVER_SEAT_ROLE] * 0x20
     quat = struct.unpack_from("<4f", data, driver_at + 0x10)
     seat = seat_for_marker(marker, quat)
+    drop, clear = roof_drop(seat, quat, roof_tris, rig=r) if roof_tris is not None else (0.0, None)
+    if drop > 0.0:
+        seat = (seat[0], seat[1] - drop, seat[2])
     for role, pos in ((DRIVER_SEAT_ROLE, seat), (PASSENGER_SEAT_ROLE, (-seat[0], seat[1], seat[2]))):
         if role in slots:
             at = h.offsets["markers"] + slots[role] * 0x20
@@ -551,10 +588,17 @@ def patch_seats(upvh_data: bytes, eye_dsf=None, anchor=None) -> tuple[bytes, dic
                 "to": [round(c, 4) for c in pos],
             }
             struct.pack_into("<3f", data, at, *pos)
-    body_eye = _add(seat, quat_rotate(quat, FLEET_EYE_ABOVE_SEAT))
-    report["body_eye"] = [round(c, 4) for c in body_eye]
+    head = _add(seat, quat_rotate(quat, r.head))
+    crown = _add(seat, quat_rotate(quat, r.crown))
+    report["rig"] = r.name
+    report["head"] = [round(c, 4) for c in head]
+    report["crown"] = [round(c, 4) for c in crown]
+    if clear is not None:
+        report["crown_clearance"] = round(clear + drop, 4)
+    if drop > 0.0:
+        report["roof_drop"] = round(drop, 4)
     if eye_dsf is not None:
-        report["body_eye_from_camera"] = [round(b - e, 4) for b, e in zip(body_eye, eye_dsf)]
+        report["head_from_camera"] = [round(b - e, 4) for b, e in zip(head, eye_dsf)]
     return bytes(data), report
 
 

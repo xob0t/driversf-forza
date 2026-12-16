@@ -12,7 +12,6 @@ import types
 from dsfforza.convert import cockpit, damage
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.cockpit import displays
-from dsfforza.convert.cockpit.hierarchy import _rim_nearest
 from dsfforza.formats import carbin, chnk, upvh
 
 
@@ -334,7 +333,7 @@ def test_grip_params_give_dsfforza_asi_the_drawn_rim():
     t = math.radians(24.0)
     axis = (0.0, math.sin(t), -math.cos(t))  # report axis: towards the driver
     centre = (0.4, 0.6, 0.28)
-    for radius in (0.114, cockpit.VANILLA_RIM_RADIUS, 0.220):  # ARX-01b, vanilla, tour bus
+    for radius in (0.114, 0.176, 0.220):  # ARX-01b, vanilla median, tour bus
         shift = cockpit.hand_shift(centre, axis, radius)
         along = cockpit._dot(shift, axis)
         assert math.sqrt(max(0.0, cockpit._dot(shift, shift) - along * along)) < 1e-9  # no orbit
@@ -350,38 +349,259 @@ def test_grip_params_give_dsfforza_asi_the_drawn_rim():
     assert set(cockpit.hand_params()) == set(cockpit.HAND_PARAMS)  # no steering report: p538/p559 only
 
 
-def test_chase_driver_hands_keep_their_angle_on_forza_rim():
-    # The chase views' driver grips the vanilla circle about the seat's anchor
-    # (seat_anchor, off the wheel's column on small or large rims); the chase-view wheel
-    # keeps Forza's size, and dsfcars.asi [hands] puts each hand on its rim at the angle
-    # the animations give it about that anchor, so the hands turn with the wheel.
+def test_chase_driver_seat_puts_turn_centre_on_wheel_column():
+    # Issue #509: placing the driver seat via DSF's own seat_for_marker relation on the
+    # steering marker (hub + along-column hand_shift) puts the occupant's animation turn
+    # centre (VANILLA_MARKER_FROM_SEAT) directly on the wheel's column (turn_off == 0),
+    # so dsfcars.asi [hands] projects each fist straight onto Forza's rim.
     from dsfforza.convert import steering_axle
 
-    side = (0.0, 0.0, 0.0)
-    axis = cockpit._norm(cockpit.VANILLA_COLUMN)
-    for radius in (0.114, 0.200, 0.220):  # ARX-01b, Regal GNX, tour bus
-        anchor = cockpit.seat_anchor(side, axis, radius)
-        rim = (side, axis, radius)
-        drawn = {"centre": side, "axis": axis, "radius": radius}
-        err = steering_axle.grip_error(anchor, drawn, rim)
-        assert err["grip_asi"] < 1e-6 and err["asi_rim"] < 1e-9, (radius, err)
-        for g in cockpit.hand_grips(anchor):
-            t = steering_axle.asi_target(g, rim, anchor)
-            u = cockpit._sub(g, anchor)
-            u = cockpit._norm(cockpit._sub(u, cockpit._scale(axis, cockpit._dot(u, axis))))
-            v = cockpit._norm(cockpit._sub(t, side))
-            assert cockpit._dot(u, v) > 0.9999, radius  # the same angle, about the hub
+    centre = (0.35, 0.55, 0.20)
+    tilt = (-0.0436, 0.0, 0.0, 0.999)  # -5 deg host seat tilt
+    for deg, radius in ((10.6, 0.134), (24.0, 0.176), (51.3, 0.206)):  # Speed 8, vanilla, Kenworth
+        t = math.radians(deg)
+        axis = (0.0, math.sin(t), -math.cos(t))
+        pivot = cockpit._add(centre, cockpit.hand_shift(centre, axis, radius))
+        seat = cockpit.seat_for_marker(pivot, tilt)
+        at = cockpit._add(seat, cockpit.quat_rotate(tilt, cockpit.VANILLA_MARKER_FROM_SEAT))
+        assert math.dist(at, pivot) < 1e-6, (deg, radius)
+        rim = (centre, axis, radius)
+        drawn = {"centre": centre, "axis": axis, "radius": radius}
+        err = steering_axle.grip_error(at, drawn, rim, (seat, tilt))
+        assert err["turn_off"] < 1e-9, (deg, radius, err)
+        assert err["grip_asi"] < 1e-6 and err["asi_rim"] < 1e-9, (deg, radius, err)
 
 
-def test_seat_anchor_puts_the_grips_on_the_rim():
-    # The chase view's driver holds the wheel at the vanilla point of the seat's frame;
-    # the seat goes where PR #90's grips land on the drawn rim (in-plane shift allowed).
-    side = (0.0, 0.0, 0.0)
-    axis = cockpit._norm(cockpit.VANILLA_COLUMN)
-    for radius in (0.150, 0.200):
-        anchor = cockpit.grip_shift(side, axis, radius)
-        grips = cockpit.pr90_grips(anchor)
-        assert max(math.dist(g, _rim_nearest(g, side, axis, radius)) for g in grips) < 0.003
+def test_pr90_fitted_seat_anchor_is_removed():
+    # Issue #509: PR #90's eye-fitted rig model and caps, and the vanilla head-camera
+    # median FLEET_EYE_ABOVE_SEAT, are replaced by seat_for_marker on the steering marker
+    # and the measured occupant head/crown pose.
+    for name in (
+        "seat_anchor",
+        "grip_shift",
+        "pr90_grips",
+        "MAX_SEAT_SHIFT",
+        "MAX_HAND_ALONG",
+        "SEAT_FIT_TOLERANCE",
+        "SEAT_SCALE_RANGE",
+        "VANILLA_RIM_RADIUS",
+        "VANILLA_COLUMN",
+        "HAND_GRIP_DEG",
+        "FLEET_EYE_ABOVE_SEAT",
+    ):
+        assert not hasattr(cockpit, name) and not hasattr(cockpit.hierarchy, name), name
+
+
+def test_body_grips_match_probed_occupant_circle():
+    # dsfcars.asi [hands] debug=1 (vm2-20261216-051712): DriverSport and DriverSaloon
+    # occupant fists sit 0.193 m from RIG_COLUMN, 1.7 cm outside a vanilla 0.176 m rim.
+    axis = cockpit._norm(cockpit.RIG_COLUMN)
+    for g in cockpit.body_grips((0.0, 0.0, 0.0)):
+        along = cockpit._dot(g, axis)
+        plane = cockpit._sub(g, cockpit._scale(axis, along))
+        radius = math.sqrt(cockpit._dot(plane, plane))
+        assert abs(along) < 0.002, along
+        assert abs(radius - 0.1935) < 0.002, radius
+
+
+def test_roof_drop_clears_tanner_crown_without_moving_tall_or_open_cars():
+    # Issue #509: on closed cars whose outer exterior roof intersects John Tanner's posed
+    # head upper convex hull (occupant.OCCUPANT_RIGS), roof_drop returns the exact vertical
+    # penetration depth; roofs above the crown and open-top cars get 0.0.
+    seat = (0.336, -0.013, 0.161)
+    identity = (0.0, 0.0, 0.0, 1.0)
+    peak_y = cockpit.OCCUPANT_CROWN_ABOVE_SEAT[1]
+
+    def flat_quad(y: float):
+        return [
+            ((-1.0, y, -1.0), (1.0, y, -1.0), (1.0, y, 1.0)),
+            ((-1.0, y, -1.0), (1.0, y, 1.0), (-1.0, y, 1.0)),
+        ]
+
+    # Open-top car: no roof triangles overhead.
+    assert cockpit.roof_drop(seat, identity, []) == (0.0, None)
+    # Floorpan below the occupant's Head joint is ignored.
+    assert cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.1)) == (0.0, None)
+    # Roof 5 cm above Tanner's crown peak: 0 drop, +5 cm clearance.
+    drop_hi, clear_hi = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + peak_y + 0.05))
+    assert drop_hi == 0.0 and abs(clear_hi - 0.05) < 1e-6, (drop_hi, clear_hi)
+    # Low roof at 0.822 m above seat (like Speed 8's 82.1 cm): drops by exact penetration.
+    drop_lo, clear_lo = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.822))
+    expected = peak_y - 0.822
+    assert abs(drop_lo - expected) < 1e-6 and abs(clear_lo + expected) < 1e-6, (drop_lo, clear_lo)
+    # Outer roof wins over an interior roll-cage bar below it (AUD_8_TTR_04).
+    drop_cage, clear_cage = cockpit.roof_drop(seat, identity, flat_quad(seat[1] + 0.81) + flat_quad(seat[1] + 0.88))
+    assert drop_cage == 0.0 and clear_cage > 0.04, (drop_cage, clear_cage)
+
+    # patch_seats applies roof_drop to both driver and passenger seats and reports it.
+    marker = tuple(seat[i] + cockpit.VANILLA_MARKER_FROM_SEAT[i] for i in range(3))
+    data = _hierarchy([(47, marker, (0.2, 0, 0, 0.98)), (10, (0, 0, 0), identity), (11, (0, 0, 0), identity)])
+    out, rep = cockpit.patch_seats(data, roof_tris=flat_quad(seat[1] + 0.822))
+    h = upvh.parse(out)
+    drv = struct.unpack_from("<3f", h.table("markers")[1])
+    pax = struct.unpack_from("<3f", h.table("markers")[2])
+    assert abs(drv[1] - (seat[1] - expected)) < 1e-5
+    assert pax == (-drv[0], drv[1], drv[2])
+    assert rep["rig"] == "DriverSport"
+    assert abs(rep["roof_drop"] - expected) < 2e-4 and abs(rep["crown_clearance"]) < 2e-4, rep
+
+
+def test_roof_drop_tilted_seat_sloping_roof_and_off_sample_vertex():
+    # Issue #509: tilted seat (-5 deg around x, matching reclined vanilla hosts) under a
+    # forward-sloping roof (y = y0 - slope * z), plus a localized roof dip at (-0.017, -0.048)
+    # in seat frame (between the 5 legacy sample points where posed v[1665] landed on Speed 8).
+    seat = (0.3, -0.1, 0.2)
+    half = math.radians(-5.0) / 2.0
+    tilt = (math.sin(half), 0.0, 0.0, math.cos(half))
+    slope = 0.25  # roof drops 25 cm per metre forward (+z)
+    y0 = seat[1] + 0.89
+
+    def sloping_plane(z: float) -> float:
+        return y0 - slope * (z - seat[2])
+
+    tris = [
+        ((-1.0, sloping_plane(-1.0), -1.0), (1.0, sloping_plane(-1.0), -1.0), (1.0, sloping_plane(1.0), 1.0)),
+        ((-1.0, sloping_plane(-1.0), -1.0), (1.0, sloping_plane(1.0), 1.0), (-1.0, sloping_plane(1.0), 1.0)),
+    ]
+    drop, clear = cockpit.roof_drop(seat, tilt, tris, rig=0)
+    # Exact analytical minimum across all posed DriverSport hull vertices rotated by `tilt`.
+    world_pts = [cockpit._add(seat, cockpit.quat_rotate(tilt, p)) for p in cockpit.occupant_rig(0).crown_hull]
+    exact_clear = min(sloping_plane(p[2]) - p[1] for p in world_pts)
+    assert abs(clear - exact_clear) < 1e-6, (clear, exact_clear)
+    assert abs(drop - max(0.0, -exact_clear)) < 1e-6
+
+    # Localized low dip centred at (-0.017, -0.048) in seat frame on a closed roof
+    # (missing the legacy 5 points (0, -0.0407) and (+-0.0466, -0.0361)), proves the
+    # full upper convex hull catches off-axis vertices.
+    identity = (0.0, 0.0, 0.0, 1.0)
+    cx, cz, r_patch, y_low = seat[0] - 0.017, seat[2] - 0.048, 0.012, seat[1] + 0.825
+    y_hi = seat[1] + 0.90
+    # Outer roof with a hole over the dip, filled at y_low, so _outer_roof_ys sees y_low at the dip.
+    ring = [
+        ((-1.0, y_hi, -1.0), (1.0, y_hi, -1.0), (1.0, y_hi, cz - r_patch)),
+        ((-1.0, y_hi, -1.0), (1.0, y_hi, cz - r_patch), (-1.0, y_hi, cz - r_patch)),
+        ((-1.0, y_hi, cz + r_patch), (1.0, y_hi, cz + r_patch), (1.0, y_hi, 1.0)),
+        ((-1.0, y_hi, cz + r_patch), (1.0, y_hi, 1.0), (-1.0, y_hi, 1.0)),
+        ((-1.0, y_hi, cz - r_patch), (cx - r_patch, y_hi, cz - r_patch), (cx - r_patch, y_hi, cz + r_patch)),
+        ((-1.0, y_hi, cz - r_patch), (cx - r_patch, y_hi, cz + r_patch), (-1.0, y_hi, cz + r_patch)),
+        ((cx + r_patch, y_hi, cz - r_patch), (1.0, y_hi, cz - r_patch), (1.0, y_hi, cz + r_patch)),
+        ((cx + r_patch, y_hi, cz - r_patch), (1.0, y_hi, cz + r_patch), (cx + r_patch, y_hi, cz + r_patch)),
+    ]
+    patch = [
+        ((cx - r_patch, y_low, cz - r_patch), (cx + r_patch, y_low, cz - r_patch), (cx + r_patch, y_low, cz + r_patch)),
+        ((cx - r_patch, y_low, cz - r_patch), (cx + r_patch, y_low, cz + r_patch), (cx - r_patch, y_low, cz + r_patch)),
+    ]
+    drop_p, clear_p = cockpit.roof_drop(seat, identity, ring + patch, rig=0)
+    assert drop_p > 0.012 and clear_p < -0.012, (drop_p, clear_p)
+
+    # Open-cockpit car with a rear roll hoop / headrest fairing behind the head (open sky
+    # above the crown peak at z=-0.041): returns (0.0, None) without dropping the seat.
+    hoop = [
+        (
+            (-0.5, seat[1] + 0.78, seat[2] - 0.30),
+            (0.5, seat[1] + 0.78, seat[2] - 0.30),
+            (0.5, seat[1] + 0.78, seat[2] - 0.12),
+        ),
+        (
+            (-0.5, seat[1] + 0.78, seat[2] - 0.30),
+            (0.5, seat[1] + 0.78, seat[2] - 0.12),
+            (-0.5, seat[1] + 0.78, seat[2] - 0.12),
+        ),
+    ]
+    assert cockpit.roof_drop(seat, identity, hoop, rig=0) == (0.0, None)
+
+
+def test_roof_drop_exact_qhull_catches_support_plane_vertex_4258():
+    # Regression test (PR #692 review): DriverSport vertex 4258 (pose 05:19:18.402 in
+    # vm2-20261216-051712) at (-0.06318446, 0.81797604, -0.03378451) penetrates the
+    # support plane -0.63108781x + 0.76434041y + 0.13233257z = 0.6605051612694 by
+    # 0.1454 mm vertically; the exact 3D Qhull upper envelope (221 DriverSport verts)
+    # must detect it with zero remaining penetration on vertex 4258.
+    nx, ny, nz, d = -0.63108781, 0.76434041, 0.13233257, 0.6605051612694
+
+    def plane_y(x: float, z: float) -> float:
+        return (d - nx * x - nz * z) / ny
+
+    tris = [
+        ((-1.0, plane_y(-1.0, -1.0), -1.0), (1.0, plane_y(1.0, -1.0), -1.0), (1.0, plane_y(1.0, 1.0), 1.0)),
+        ((-1.0, plane_y(-1.0, -1.0), -1.0), (1.0, plane_y(1.0, 1.0), 1.0), (-1.0, plane_y(-1.0, 1.0), 1.0)),
+    ]
+    drop, clear = cockpit.roof_drop((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), tris, rig=0)
+    vx, vy, vz = -0.06318446, 0.81797604, -0.03378451
+    expected_v4258 = vy - plane_y(vx, vz)
+    assert expected_v4258 > 0.000145
+    assert drop >= expected_v4258 and abs(clear + drop) < 1e-9, (drop, clear, expected_v4258)
+    assert len(cockpit.occupant_rig(0).crown_hull) == 221
+    assert len(cockpit.occupant_rig(1).crown_hull) == 157
+    assert len(cockpit.occupant_rig(3).crown_hull) == 273
+    assert len(cockpit.occupant_rig(4).crown_hull) == 139
+
+
+def test_roof_drop_rejects_non_finite_triangles():
+    seat = (0.0, 0.0, 0.0)
+    identity = (0.0, 0.0, 0.0, 1.0)
+    bad = [
+        ((float("nan"), 0.9, -1.0), (1.0, 0.9, -1.0), (1.0, 0.9, 1.0)),
+        ((-1.0, float("inf"), -1.0), (1.0, 0.9, -1.0), (1.0, 0.9, 1.0)),
+        ((-1.0, float("-inf"), -1.0), (1.0, 0.9, -1.0), (1.0, 0.9, 1.0)),
+    ]
+    assert cockpit.roof_drop(seat, identity, bad) == (0.0, None)
+    good = [
+        ((-1.0, 0.82, -1.0), (1.0, 0.82, -1.0), (1.0, 0.82, 1.0)),
+        ((-1.0, 0.82, -1.0), (1.0, 0.82, 1.0), (-1.0, 0.82, 1.0)),
+    ]
+    drop, clear = cockpit.roof_drop(seat, identity, bad + good)
+    expected = cockpit.OCCUPANT_CROWN_ABOVE_SEAT[1] - 0.82
+    assert abs(drop - expected) < 1e-6 and abs(clear + expected) < 1e-6
+
+
+def test_occupant_rigs_vsct_mapping_and_shared_chase_grips():
+    from dsfforza.convert import driver_survey, steering_axle
+
+    # Driver.exe 0x00567FB9 switch: 0 Sport, 1/2 Saloon, 3 Truck, 4 Sport_t.
+    assert cockpit.occupant_rig(0).name == "DriverSport"
+    assert cockpit.occupant_rig(1).name == "DriverSaloon"
+    assert cockpit.occupant_rig(2).name == "DriverSaloon"
+    assert cockpit.occupant_rig(3).name == "DriverTruck"
+    assert cockpit.occupant_rig(4).name == "DriverSport_t"
+    assert cockpit.occupant_rig(99).name == "DriverSport"
+
+    # DriverSport_t sits ~4.7 cm lower than DriverSport: clears a 0.82 m roof that Sport hits.
+    seat = (0.3, 0.0, 0.0)
+    identity = (0.0, 0.0, 0.0, 1.0)
+    roof82 = [
+        ((-1.0, 0.82, -1.0), (1.0, 0.82, -1.0), (1.0, 0.82, 1.0)),
+        ((-1.0, 0.82, -1.0), (1.0, 0.82, 1.0), (-1.0, 0.82, 1.0)),
+    ]
+    drop_sport, _ = cockpit.roof_drop(seat, identity, roof82, rig=0)
+    drop_sport_t, clear_sport_t = cockpit.roof_drop(seat, identity, roof82, rig=4)
+    drop_truck, _ = cockpit.roof_drop(seat, identity, roof82, rig=3)
+    assert drop_sport > 0.015
+    assert drop_sport_t == 0.0 and clear_sport_t > 0.025
+    assert drop_truck > drop_sport + 0.12
+
+    # patch_seats respects VSCT rig selection.
+    marker = tuple(seat[i] + cockpit.VANILLA_MARKER_FROM_SEAT[i] for i in range(3))
+    data = _hierarchy([(47, marker, (0.2, 0, 0, 0.98)), (10, (0, 0, 0), identity)])
+    _, rep = cockpit.patch_seats(data, roof_tris=roof82, rig=4)
+    assert rep["rig"] == "DriverSport_t" and "roof_drop" not in rep
+
+    # steering_axle and driver_survey share the exact same rig-aware chase grip model.
+    half = math.radians(-5.0) / 2.0
+    tilt = (math.sin(half), 0.0, 0.0, math.cos(half))
+    drawn = {"centre": (0.32, 0.51, 0.41), "axis": (0.0, 0.42, -0.91), "radius": 0.165}
+    anchor = cockpit._add(seat, cockpit.quat_rotate(tilt, cockpit.VANILLA_MARKER_FROM_SEAT))
+    for b3 in (0, 1, 3, 4):
+        sa = steering_axle.grip_error(anchor, drawn, None, (seat, tilt), rig=b3)["grip_vanilla"]
+        ds = driver_survey.chase_miss(seat, tilt, drawn["centre"], drawn["axis"], drawn["radius"], rig=b3)
+        assert abs(sa - ds) < 1e-12, (b3, sa, ds)
+    # Truck fists sit >10 cm from Sport fists (9-and-3 at 0.205 m vs 10-and-2 at 0.193 m).
+    sport_g, _ = cockpit.chase_grips(seat, tilt, rig=0)
+    truck_g, _ = cockpit.chase_grips(seat, tilt, rig=3)
+    assert math.dist(sport_g[0], truck_g[0]) > 0.10
+    sport_m = driver_survey.chase_miss(seat, tilt, drawn["centre"], drawn["axis"], drawn["radius"], rig=0)
+    truck_m = driver_survey.chase_miss(seat, tilt, drawn["centre"], drawn["axis"], drawn["radius"], rig=3)
+    assert abs(truck_m - sport_m) > 0.005, (sport_m, truck_m)
 
 
 def test_arms_grips_are_the_probed_fists():
@@ -402,7 +622,7 @@ def test_hand_shift_keeps_the_hinge_on_the_column():
     # grips sit off the rim's plane, and only a move along the column is allowed.
     t = math.radians(10.0)
     axis = (0.0, math.sin(t), -math.cos(t))
-    shift = cockpit.hand_shift((0.3, 0.6, 0.2), axis, cockpit.VANILLA_RIM_RADIUS)
+    shift = cockpit.hand_shift((0.3, 0.6, 0.2), axis, 0.176)
     assert abs(math.sqrt(cockpit._dot(shift, shift)) - abs(cockpit._dot(shift, axis))) < 1e-9
     assert cockpit._dot(shift, shift) > 0.0001  # it does move
 
@@ -446,7 +666,7 @@ def test_seat_follows_the_steering_marker():
     frame = cockpit.quat_rotate((-tilt[0], 0, 0, tilt[3]), tuple(m - s for m, s in zip(marker, seat)))
     assert max(abs(a - b) for a, b in zip(frame, cockpit.VANILLA_MARKER_FROM_SEAT)) < 1e-4
     assert abs(marker[1] - seat[1] - 0.505) < 2e-3 and abs(marker[2] - seat[2] - 0.385) < 2e-3
-    assert report["driver"]["from"] == [0.3, -0.4, -0.12] and "body_eye_from_camera" in report
+    assert report["driver"]["from"] == [0.3, -0.4, -0.12] and "head_from_camera" in report
 
 
 def test_every_steering_marker_moves_to_the_wheel():
@@ -711,7 +931,7 @@ def test_virtual_display_keeps_clear_of_the_hands():
     eye = (0.0, 0.0, 0.0)
     static, wheel = _open_cockpit()
     grips = cockpit.rim_grips(wheel)
-    for g in grips:  # on the rim, HAND_GRIP_DEG either side of its top
+    for g in grips:  # on the rim, at the probed ARMS_GRIPS angles either side of its top
         assert abs(math.dist(g, wheel.centre) - wheel.radius) < 1e-9 and g[1] > wheel.centre[1]
     assert grips[0][0] * grips[1][0] < 0
     d, _, _ = cockpit.pod_display(static, eye, wheel, 1, {}, 2, cowl=True, hands=True, sizes=[(0.05, 0.03)])

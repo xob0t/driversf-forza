@@ -100,6 +100,8 @@ def main(argv: list[str] | None = None) -> None:
         full = root.entries[index_by_id[args.id]]
         exterior = root.entries[index_by_id[args.id + 2000]]
         interior = root.entries[index_by_id[args.id + 1000]]
+        if args.cockpit:
+            opts.occupant_rig = cockpit.vsct_rig(stream, root.entries, args.id)
         convert(stream, full, exterior, car, dims, opts, interior=interior)
 
         # Check sizes against the largest vanilla entries; oversized entries crash the game.
