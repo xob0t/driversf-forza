@@ -3,7 +3,9 @@ and axle fits."""
 
 from __future__ import annotations
 
+import contextlib
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,42 +37,66 @@ from dsfforza.formats.vo3d import VO3D
 # grey, bright chrome (research/wheels.md); every rim came out plain silver that way.
 # The brake rotor (brake_rotor_section) draws on the shared tyre material (GLOBAL_Tyre,
 # 00122b7bf7fa1227, stride 20). Forza's stock <car>_rotor*_LOD0.carbin meshes bind the car's own
-# nodamage_LOD0.xds (FH1 0x82da3394, FM4 0x828fc82c) and rewrite drawn subsections to the `rotor`
-# technique in races (FH1 0x82da0514, FM4 0x828f9cb0; PS FH1 0xe10c8 / FM4 0x41178: diffuse
-# tex.rgb * PaintScale, Phong specular, zero cubemap reflection). Each rotor part's area-weighted
-# Forza luminance and specular flux are matched to the closest mip0..mip3-consistent flat swatch
-# of vanilla GLOBAL_Tyre (ROTOR_TYRE_SWATCHES, measured directly from 00122b7bf7fa1227). Without
-# nodamage_LOD0.xds (untextured builds, unmapped traffic boxes), ROTOR_DISC and ROTOR_HUB take
-# the swatches matching Forza's shared/rotor0.xds (FH1 0x82da29d0, FM4 0x828fbe64) steel ring
-# (sRGB ~132..156 * 0.6 -> R 106, G 58) and hub centre (sRGB ~12..18 * 0.6 -> R 21, G 0).
-ROTOR_DISC = "dsf_rotor_disc"  # fallback disc swatch (shared/rotor0.xds ring)
-ROTOR_HUB = "dsf_rotor_hub"  # fallback hub swatch (shared/rotor0.xds centre)
-# Mip0..mip3-consistent uniform 8x8 swatches measured from vanilla GLOBAL_Tyre (SSIC
-# 00122b7bf7fa1227, 512x512 DXT1, 4 mips; texel-centre UVs, 8x8 mip0 span <= 4, max mip0..3
-# drift <= 6): (role_name, (u, v), red_srgb, green_srgb).
+# nodamage_LOD0.xds (FH1 0x82da3394, FM4 0x828fc82c; Xenos piecewise-linear gamma fetch sign_xyz=3,
+# research/forza-lenses-re.md) and rewrite drawn subsections to the `rotor` technique in races
+# (FH1 0x82da0514, FM4 0x828f9cb0; PS FH1 0xe10c8 / FM4 0x41178: diffuse PWL(tex.rgb) * PaintScale,
+# Phong specular, zero cubemap reflection). Each rotor UV chart's area-weighted Forza linear
+# luminance and derived specular flux are matched to the closest mip0..mip3-consistent flat swatch
+# of vanilla GLOBAL_Tyre (all 43 distinct RG pairs in ROTOR_TYRE_SWATCHES, measured directly from
+# 00122b7bf7fa1227). Without nodamage_LOD0.xds (untextured builds, unmapped traffic boxes), fallback
+# swatches come from Xenos-decoded shared/rotor0.xds (FH1 0x82da29d0, FM4 0x828fbe64) steel ring
+# and hub centre: FH1 PaintScale 0.6 -> R 131 / G 190 and R 21 / G 0 (ROTOR_DISC / ROTOR_HUB);
+# FM4 PaintScale 1.0 -> R 161 / G 38 and R 28 / G 6.
+ROTOR_DISC = "dsf_rotor_disc"  # FH1 fallback disc swatch (shared/rotor0.xds steel ring, R 131, G 190)
+ROTOR_HUB = "dsf_rotor_hub"  # FH1 fallback hub swatch (shared/rotor0.xds centre, R 21, G 0)
+_ROTOR_DISC_FM4 = "dsf_rotor_r161_g38"  # FM4 fallback disc swatch (shared/rotor0.xds steel ring)
+_ROTOR_HUB_FM4 = "dsf_rotor_r28_g6"  # FM4 fallback hub swatch (shared/rotor0.xds centre)
+# All 43 distinct (R, G) mip0..mip3-consistent aligned 8x8 swatches measured from vanilla
+# GLOBAL_Tyre (SSIC 00122b7bf7fa1227, 512x512 DXT1, 4 mips; texel-centre UVs, 8x8 mip0 span <= 4,
+# max mip0..3 drift relative to mip0 mean <= 6; best (drift, span0) block per distinct centre RG):
+# (role_name, (u, v), red_srgb, green_srgb).
 ROTOR_TYRE_SWATCHES: tuple[tuple[str, tuple[float, float], int, int], ...] = (
     ("dsf_rotor_r21_g0", (0.196289, 0.008789), 21, 0),
     ("dsf_rotor_r26_g1", (0.133789, 0.993164), 26, 1),
+    ("dsf_rotor_r26_g2", (0.180664, 0.383789), 26, 2),
+    ("dsf_rotor_r26_g4", (0.821289, 0.415039), 26, 4),
     ("dsf_rotor_r26_g5", (0.618164, 0.196289), 26, 5),
-    ("dsf_rotor_r28_g6", (0.915039, 0.633789), 28, 6),
+    ("dsf_rotor_r28_g2", (0.165039, 0.430664), 28, 2),
+    ("dsf_rotor_r28_g4", (0.180664, 0.399414), 28, 4),
+    ("dsf_rotor_r28_g6", (0.915039, 0.618164), 28, 6),
+    ("dsf_rotor_r29_g2", (0.290039, 0.227539), 29, 2),
+    ("dsf_rotor_r29_g5", (0.477539, 0.180664), 29, 5),
     ("dsf_rotor_r32_g1", (0.743164, 0.743164), 32, 1),
-    ("dsf_rotor_r32_g4", (0.180664, 0.915039), 32, 4),
+    ("dsf_rotor_r32_g2", (0.727539, 0.727539), 32, 2),
+    ("dsf_rotor_r32_g4", (0.821289, 0.915039), 32, 4),
+    ("dsf_rotor_r32_g5", (0.305664, 0.243164), 32, 5),
+    ("dsf_rotor_r35_g1", (0.133789, 0.477539), 35, 1),
+    ("dsf_rotor_r35_g5", (0.180664, 0.946289), 35, 5),
     ("dsf_rotor_r38_g1", (0.868164, 0.493164), 38, 1),
-    ("dsf_rotor_r38_g2", (0.524414, 0.133789), 38, 2),
+    ("dsf_rotor_r38_g2", (0.868164, 0.477539), 38, 2),
     ("dsf_rotor_r38_g25", (0.915039, 0.555664), 38, 25),
+    ("dsf_rotor_r40_g2", (0.758789, 0.196289), 40, 2),
+    ("dsf_rotor_r41_g2", (0.571289, 0.102539), 41, 2),
     ("dsf_rotor_r43_g1", (0.477539, 0.899414), 43, 1),
+    ("dsf_rotor_r43_g2", (0.602539, 0.118164), 43, 2),
     ("dsf_rotor_r43_g4", (0.055664, 0.993164), 43, 4),
+    ("dsf_rotor_r45_g4", (0.961914, 0.352539), 45, 4),
+    ("dsf_rotor_r46_g2", (0.649414, 0.040039), 46, 2),
+    ("dsf_rotor_r46_g4", (0.461914, 0.524414), 46, 4),
     ("dsf_rotor_r49_g2", (0.540039, 0.524414), 49, 2),
-    ("dsf_rotor_r49_g5", (0.571289, 0.571289), 49, 5),
-    ("dsf_rotor_r53_g4", (0.352539, 0.915039), 53, 4),
-    ("dsf_rotor_r59_g5", (0.930664, 0.368164), 59, 5),
+    ("dsf_rotor_r49_g4", (0.477539, 0.571289), 49, 4),
+    ("dsf_rotor_r49_g5", (0.618164, 0.586914), 49, 5),
+    ("dsf_rotor_r51_g2", (0.430664, 0.930664), 51, 2),
+    ("dsf_rotor_r53_g4", (0.305664, 0.977539), 53, 4),
+    ("dsf_rotor_r59_g5", (0.415039, 0.055664), 59, 5),
     ("dsf_rotor_r62_g5", (0.633789, 0.071289), 62, 5),
-    ("dsf_rotor_r62_g6", (0.524414, 0.055664), 62, 6),
+    ("dsf_rotor_r62_g6", (0.243164, 0.133789), 62, 6),
     ("dsf_rotor_r65_g4", (0.446289, 0.055664), 65, 4),
     ("dsf_rotor_r90_g42", (0.165039, 0.602539), 90, 42),
     ("dsf_rotor_r102_g56", (0.149414, 0.540039), 102, 56),
-    ("dsf_rotor_r106_g58", (0.071289, 0.571289), 106, 58),
-    ("dsf_rotor_r158_g37", (0.477539, 0.258789), 158, 37),
+    ("dsf_rotor_r106_g58", (0.008789, 0.571289), 106, 58),
+    ("dsf_rotor_r131_g190", (0.899414, 0.008789), 131, 190),
+    ("dsf_rotor_r158_g37", (0.415039, 0.274414), 158, 37),
     ("dsf_rotor_r161_g38", (0.258789, 0.446289), 161, 38),
     ("dsf_rotor_r164_g38", (0.368164, 0.274414), 164, 38),
 )
@@ -79,7 +105,7 @@ WHEEL_UV = {
     "rim": (0.906, 0.0078),
     "inner": (0.4375, 0.0547),
     "chrome": (0.117, 0.0078),
-    ROTOR_DISC: (0.071289, 0.571289),
+    ROTOR_DISC: (0.899414, 0.008789),
     ROTOR_HUB: (0.196289, 0.008789),
     **{name: uv for name, uv, _, _ in ROTOR_TYRE_SWATCHES},
 }
@@ -640,10 +666,25 @@ ROTOR_RING = 0.6  # share of the rotor's radius where the friction ring starts
 PLAIN_ROTOR_SEGMENTS = 32
 # Exact upper triangle count of a 32-segment plain_rotor: 4 disc quads (8) + hat side (2) + face (1).
 PLAIN_ROTOR_MAX_TRIANGLES = 11 * PLAIN_ROTOR_SEGMENTS
-# FH1 traffic placeholder rotors (12 cars, 8 tris) span half the unit square (0.5) per triangle;
-# all 1,397 real car rotors have every triangle's UV area < 0.02.
-_ROTOR_UNMAPPED_UV_AREA = 0.25
+# Exact half-sheet quad area (0.5 minus one 16-bit UV quantisation step): the 12 FH1 8-tri
+# traffic placeholder boxes cover half the [0, 1]^2 exterior atlas per triangle (area = 0.50),
+# whereas every mapped car rotor (1,397 axles) has max triangle UV area <= 0.010985.
+_ROTOR_HALF_ATLAS_AREA = 0.5 - 1.0 / 65535.0
 _ROTOR_LUMA = np.array([0.2126, 0.7152, 0.0722])
+# Confirmed-static/runtime outdoor sun & specular luminance constants (research/paint-re.md
+# sections 2 & 7; GPCH 104 TYRE_SPECULAR_POWER = 30.0):
+#   DSF ClearDay s_LightDirectionalColour = (3, 2.923, 2.554) -> D_sun = 2.9128588
+#   DSF ClearDay s_LightSpecularColour = (40, 39.125, 30.194) -> D_spec = 38.6662068
+#   Forza outdoor sun shDirectionalColour luma = 0.60 (FH1 15:00 0.6008, FM4 24 tracks median 0.6000)
+_DSF_SUN_LUM = float(np.array([3.0, 2.923, 2.554]) @ _ROTOR_LUMA)
+_DSF_SPEC_LUM = float(np.array([40.0, 39.125, 30.194]) @ _ROTOR_LUMA)
+_DSF_TYRE_SPEC_POWER = 30.0
+_FORZA_SUN_LUM = 0.60
+# Normal.xml <rotor><SpecularColor r="1" g="0.95" b="0.8"/> (before CPU sRGB-to-linear upload).
+_ROTOR_DEFAULT_SPEC_RGB = (1.0, 0.95, 0.8)
+_ROTOR_XML_BLOCK = re.compile(r"<rotor\b[^>]*>(.*?)</rotor>", re.IGNORECASE | re.DOTALL)
+_ROTOR_XML_TAG = re.compile(r"<\s*([A-Za-z_]\w*)([^<>]*)/?>")
+_ROTOR_XML_ATTR = re.compile(r'([A-Za-z_]\w*)\s*=\s*"([^"]*)"')
 _ROTOR_SWATCH_NAMES = tuple(name for name, _, _, _ in ROTOR_TYRE_SWATCHES)
 _ROTOR_SWATCH_D = np.array(
     [
@@ -659,6 +700,78 @@ _ROTOR_SWATCH_G = np.array(
     ],
     dtype=np.float64,
 )
+
+
+def _pwl_gamma_to_linear(u8: np.ndarray) -> np.ndarray:
+    """Xbox 360 Xenos piecewise-linear gamma decode (PWLGammaToLinear, research/forza-lenses-re.md
+    section 1, tools/re/forza_lens.py:56): nodamage_LOD0.xds and shared/rotor0.xds fetch constants
+    set sign_x/y/z = 3 (gamma) and sign_w = 0."""
+    g = np.clip(u8.astype(np.float64) / 255.0, 0.0, 1.0)
+    scale = np.where(
+        g >= 192.0 / 255.0,
+        8.0 / 1024.0,
+        np.where(g >= 96.0 / 255.0, 4.0 / 1024.0, np.where(g >= 64.0 / 255.0, 2.0 / 1024.0, 1.0 / 1024.0)),
+    )
+    offset = np.where(
+        g >= 192.0 / 255.0,
+        -1024.0,
+        np.where(g >= 96.0 / 255.0, -256.0, np.where(g >= 64.0 / 255.0, -64.0, 0.0)),
+    )
+    v = g * (255.0 * 1024.0 * scale) + offset
+    v = v + np.trunc(v * scale)
+    return v / 1023.0
+
+
+def _srgb_scalar_to_linear(c: float) -> float:
+    """CPU sRGB-to-linear transfer Forza applies to float4 ShaderSettings RGB before upload
+    (research/forza-lenses-re.md section 7: FH1 0x8244d220, FM4 0x82346b90)."""
+    c = max(0.0, c)
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _rotor_shader_params(car_dir: Path, *, is_fm4: bool) -> tuple[float, float, float, float]:
+    """Read unclamped <rotor> PaintScale, SpecularAmount, SpecularPower, and CPU-linearised
+    SpecularColor Rec.709 luminance from car ShaderSettings.xml over Normal.xml defaults."""
+    paint_scale = 1.0 if is_fm4 else 0.6
+    spec_amount = 0.9 if is_fm4 else 2.0
+    spec_power = 10.0
+    spec_rgb = _ROTOR_DEFAULT_SPEC_RGB
+    for name in ("ShaderSettings.xml", "shadersettings.xml"):
+        path = car_dir / name
+        if path.is_file():
+            text = re.sub(r"<!--.*?-->", "", path.read_text(encoding="latin-1", errors="replace"), flags=re.DOTALL)
+            for block in _ROTOR_XML_BLOCK.finditer(text):
+                for tag_m in _ROTOR_XML_TAG.finditer(block.group(1)):
+                    tag = tag_m.group(1).lower()
+                    attrs = {k.lower(): v for k, v in _ROTOR_XML_ATTR.findall(tag_m.group(2))}
+                    if tag == "paintscale" and "value" in attrs:
+                        with contextlib.suppress(ValueError):
+                            paint_scale = max(0.0, float(attrs["value"]))
+                    elif tag == "specularamount" and "value" in attrs:
+                        with contextlib.suppress(ValueError):
+                            spec_amount = max(0.0, float(attrs["value"]))
+                    elif tag == "specularpower" and "value" in attrs:
+                        with contextlib.suppress(ValueError):
+                            spec_power = max(0.0, float(attrs["value"]))
+                    elif tag == "specularcolor" and {"r", "g", "b"} <= attrs.keys():
+                        with contextlib.suppress(ValueError):
+                            spec_rgb = (float(attrs["r"]), float(attrs["g"]), float(attrs["b"]))
+            break
+    spec_lin = np.array([_srgb_scalar_to_linear(c) for c in spec_rgb], dtype=np.float64)
+    spec_col_lum = float(spec_lin @ _ROTOR_LUMA)
+    return paint_scale, spec_amount, spec_power, spec_col_lum
+
+
+def _rotor_radial_quantisation(rotor) -> float:
+    """One 16-bit carbin radial position quantisation step in the rotor's (y, z) plane, derived
+    from each section's int16 bounding box (target_max - target_min) / 65535."""
+    return max(
+        (
+            math.hypot((s.target_max[1] - s.target_min[1]) / 65535.0, (s.target_max[2] - s.target_min[2]) / 65535.0)
+            for s in rotor
+        ),
+        default=0.0,
+    )
 
 
 def _rotor_triangles_and_uvs(rotor) -> tuple[list, list[str], list]:
@@ -710,8 +823,9 @@ def _pick_rotor_swatch(linear_luma: float, g_target_lin: float) -> str:
     return _ROTOR_SWATCH_NAMES[best]
 
 
-def _connected_components(positions: list) -> list[list[int]]:
-    """Partition triangle indices into 3D position-connected components."""
+def _uv_charts(positions: list, uvs: list) -> list[list[int]]:
+    """Partition triangle indices into Forza's authored UV charts: components connected by shared
+    (3D position, UV0) vertex pairs."""
     n = len(positions)
     parent = list(range(n))
 
@@ -722,11 +836,12 @@ def _connected_components(positions: list) -> list[list[int]]:
         return x
 
     vmap: dict = {}
-    for k, ps in enumerate(positions):
-        for p in ps:
-            prev = vmap.get(p)
+    for k, (ps, us) in enumerate(zip(positions, uvs, strict=True)):
+        for p, u in zip(ps, us, strict=True):
+            key = (p, u)
+            prev = vmap.get(key)
             if prev is None:
-                vmap[p] = k
+                vmap[key] = k
             else:
                 ra, rb = find(prev), find(k)
                 if ra != rb:
@@ -737,29 +852,25 @@ def _connected_components(positions: list) -> list[list[int]]:
     return list(groups.values())
 
 
-def _radial_otsu_split(
+def _radial_two_level_split(
     idxs: list[int],
     tri_r: np.ndarray,
-    tri_srgb: np.ndarray,
+    tri_lf: np.ndarray,
     tri_area: np.ndarray,
+    q_rad: float,
 ) -> tuple[list[int], list[int], float] | None:
-    """Split `idxs` at the radius maximizing area-weighted between-class luminance variance when
-    the two-level step explains strictly more variance than the residual (bcv > wcv, SNR > 1)."""
-    if len(idxs) < 4:
-        return None
-    r, y, w = tri_r[idxs], tri_srgb[idxs], tri_area[idxs]
+    """Two-level least-squares radial partition of `idxs` in linear luminance `tri_lf` (separating
+    distinct radii past one carbin int16 radial quantisation step `q_rad`). Returns None when all
+    triangles share one radius or identical luminance."""
+    r, y, w = tri_r[idxs], tri_lf[idxs], tri_area[idxs]
     w_tot = float(w.sum())
-    if w_tot <= 0.0:
-        return None
-    mean = float((w * y).sum() / w_tot)
-    var = float((w * (y - mean) ** 2).sum() / w_tot)
-    if var <= 1e-6:
+    if w_tot <= 0.0 or float(y.max() - y.min()) <= 0.0:
         return None
     order = np.argsort(r)
     rs, ys, ws = r[order], y[order], w[order]
     cw = np.cumsum(ws)
     cy = np.cumsum(ws * ys)
-    valid = np.flatnonzero((rs[:-1] < rs[1:] - 1e-5) & (cw[:-1] > 0.0) & (cw[:-1] < w_tot))
+    valid = np.flatnonzero((rs[:-1] < rs[1:] - q_rad) & (cw[:-1] > 0.0) & (cw[:-1] < w_tot))
     if not len(valid):
         return None
     w0 = cw[valid]
@@ -768,7 +879,7 @@ def _radial_otsu_split(
     m1 = (cy[-1] - cy[valid]) / w1
     bcv = (w0 * w1 / (w_tot * w_tot)) * (m0 - m1) ** 2
     best = int(np.argmax(bcv))
-    if float(bcv[best]) <= 0.5 * var:
+    if float(bcv[best]) <= 0.0:
         return None
     cut = int(valid[best]) + 1
     r_cut = 0.5 * (float(rs[cut - 1]) + float(rs[cut]))
@@ -780,10 +891,11 @@ def _sample_rotor_texture(
     uvs: list,
     car_dir: Path | None,
     version: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None:
-    """Sample Forza's nodamage_LOD0.xds (FH1 0x82da3394, FM4 0x828fc82c) with the `rotor` shader
-    PaintScale (FH1 0xe10c8, FM4 0x41178). Returns (tri_lf, tri_srgb, tri_r, tri_area, g_rotor)
-    or None when no valid car rotor texture is present."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Sample Forza's nodamage_LOD0.xds (FH1 0x82da3394, FM4 0x828fc82c) through Xenos
+    piecewise-linear gamma (`sign_xyz = 3`) and the `rotor` pixel shader (FH1 0xe10c8, FM4
+    0x41178). Returns (tri_lf, tri_r, tri_area, g_rotor) or None when no valid car rotor texture
+    is present."""
     if car_dir is None or not uvs:
         return None
     from dsfforza.convert import forza_materials as fm
@@ -795,12 +907,13 @@ def _sample_rotor_texture(
     if not tex_path.is_file() or tex_path.name.lower() != "nodamage_lod0.xds":
         return None
     uv_arr = np.asarray(uvs, dtype=np.float64)
-    # Reject unmapped placeholder meshes (the 12 FH1 8-tri traffic boxes have UV area 0.5/tri).
+    # Reject unmapped full-atlas placeholder meshes (the 12 FH1 8-tri traffic boxes have UV area
+    # 0.5/tri = half the unit exterior sheet; all 1,397 mapped rotors have max area <= 0.010985).
     du1 = uv_arr[:, 1, 0] - uv_arr[:, 0, 0]
     dv1 = uv_arr[:, 1, 1] - uv_arr[:, 0, 1]
     du2 = uv_arr[:, 2, 0] - uv_arr[:, 0, 0]
     dv2 = uv_arr[:, 2, 1] - uv_arr[:, 0, 1]
-    if float((0.5 * np.abs(du1 * dv2 - du2 * dv1)).max()) >= _ROTOR_UNMAPPED_UV_AREA:
+    if float((0.5 * np.abs(du1 * dv2 - du2 * dv1)).max()) >= _ROTOR_HALF_ATLAS_AREA:
         return None
     try:
         width, height, rgba = fm._decoded(tex_path)
@@ -808,57 +921,72 @@ def _sample_rotor_texture(
         return None
     img = np.frombuffer(rgba, dtype=np.uint8).reshape(height, width, 4)
     is_fm4 = version == 2  # carbin.SECTION_VERSIONS: 2 = FM4, 3 = FH1
-    settings = fm.shader_settings(Path(car_dir))
-    paint_scale = fm.texel_scale(settings, "rotor", fm4=is_fm4)
-    r_cfg = settings.get("rotor", {})
-    spec_amount = float(r_cfg.get("SpecularAmount", 0.9 if is_fm4 else 2.0))
-    spec_power = float(r_cfg.get("SpecularPower", 10.0))
-    # Hemispherical Phong specular flux matched to GLOBAL_Tyre (TYRE_SPECULAR_POWER = 30).
-    g_rotor = (spec_amount * fm.SPECULAR_COLOUR_DEFAULTS["rotor"] * 0.01 / (spec_power + 1.0)) * 31.0
+    paint_scale, spec_amount, spec_power, spec_col_lum = _rotor_shader_params(Path(car_dir), is_fm4=is_fm4)
+    # Exact hemispherical specular-to-sun-diffuse flux transfer from Forza `rotor` PS (FH1 0xe10c8:
+    # specular carries shDirectionalColourAndLum.w so S_lum cancels; FM4 0x41178: specular omits
+    # S_lum so divide by FORZA_SUN_LUM = 0.60, research/paint-re.md section 7) to DSF GLOBAL_Tyre
+    # (GPCH 104 ClearDay D_sun / D_spec and TYRE_SPECULAR_POWER = 30.0).
+    forza_spec_rel = (spec_amount / _FORZA_SUN_LUM if is_fm4 else spec_amount) * spec_col_lum / (spec_power + 1.0)
+    g_rotor = forza_spec_rel * (_DSF_SUN_LUM / _DSF_SPEC_LUM) * (_DSF_TYRE_SPEC_POWER + 1.0)
     # Four interior barycentric samples per triangle: centroid + 3 half-to-vertex midpoints.
     bary = np.array([[1 / 3, 1 / 3, 1 / 3], [0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]])
     samples = np.einsum("kc,ncd->nkd", bary, uv_arr)
     xs = np.clip(((samples[..., 0] % 1.0) * width).astype(np.int64), 0, width - 1)
     ys = np.clip(((samples[..., 1] % 1.0) * height).astype(np.int64), 0, height - 1)
     px = img[ys, xs, :3]
-    lin_rgb = fm.srgb_to_linear(px / 255.0).mean(axis=1) * paint_scale
+    lin_rgb = _pwl_gamma_to_linear(px).mean(axis=1) * paint_scale
     tri_lf = np.maximum(lin_rgb @ _ROTOR_LUMA, 0.0)
-    tri_srgb = fm.linear_to_srgb(tri_lf) * 255.0
     pos_arr = np.asarray([ps for ps, _ in triangles], dtype=np.float64)
     tri_area = 0.5 * np.linalg.norm(np.cross(pos_arr[:, 1] - pos_arr[:, 0], pos_arr[:, 2] - pos_arr[:, 0]), axis=1)
     cen = pos_arr.mean(axis=1)
     tri_r = np.hypot(cen[:, 1], cen[:, 2])
-    return tri_lf, tri_srgb, tri_r, tri_area, g_rotor
+    return tri_lf, tri_r, tri_area, g_rotor
 
 
 def _textured_roles(
     triangles: list,
     materials: list[str],
+    uvs: list,
     tri_lf: np.ndarray,
-    tri_srgb: np.ndarray,
     tri_r: np.ndarray,
     tri_area: np.ndarray,
     g_rotor: float,
+    q_rad: float,
 ) -> list[str]:
-    """Derive GLOBAL_Tyre swatch roles per (Forza subsection, 3D connected component), splitting
-    welded components along a radial luminance step when bcv > wcv."""
-    g_hub = (0.3 * 0.01 / 26.0) * 31.0  # Normal.xml <hub>: SpecularAmount 0.3, SpecularPower 25
+    """Derive GLOBAL_Tyre swatch roles per (Forza subsection, UV chart). All drawn race rotor
+    subsections use the `rotor` shader's specular flux (FH1 0x82da03d0, FM4 0x828f9c30). When an
+    entire non-drum rotor sits on one single UV chart (planar-projected hub+disc), split radially
+    by two-level least-squares linear luminance if the two halves map to distinct swatches."""
+
+    def part_swatch(idxs: list[int]) -> str:
+        w = tri_area[idxs]
+        lf_mean = float(np.average(tri_lf[idxs], weights=w)) if w.sum() > 0.0 else float(tri_lf[idxs].mean())
+        return _pick_rotor_swatch(lf_mean, g_rotor)
+
     by_mat: dict[str, list[int]] = {}
     for k, m in enumerate(materials):
         by_mat.setdefault(m, []).append(k)
-    roles = [ROTOR_DISC] * len(triangles)
+    charts_all: list[tuple[str, list[int]]] = []
     for m, idxs in by_mat.items():
-        g_target = g_hub if m == "hub" else g_rotor
-        for comp in _connected_components([triangles[k][0] for k in idxs]):
-            c_idxs = [idxs[i] for i in comp]
-            split = _radial_otsu_split(c_idxs, tri_r, tri_srgb, tri_area)
-            parts = (split[0], split[1]) if split is not None else (c_idxs,)
-            for part in parts:
-                w = tri_area[part]
-                lf_mean = float(np.average(tri_lf[part], weights=w)) if w.sum() > 0.0 else float(tri_lf[part].mean())
-                swatch = _pick_rotor_swatch(lf_mean, g_target)
-                for k in part:
-                    roles[k] = swatch
+        for chart in _uv_charts([triangles[k][0] for k in idxs], [uvs[k] for k in idxs]):
+            charts_all.append((m, [idxs[i] for i in chart]))
+
+    roles = [ROTOR_DISC] * len(triangles)
+    if len(charts_all) == 1 and charts_all[0][0].lower() != "drum":
+        c_idxs = charts_all[0][1]
+        split = _radial_two_level_split(c_idxs, tri_r, tri_lf, tri_area, q_rad)
+        if split is not None:
+            s0, s1 = part_swatch(split[0]), part_swatch(split[1])
+            if s0 != s1:
+                for k in split[0]:
+                    roles[k] = s0
+                for k in split[1]:
+                    roles[k] = s1
+                return roles
+    for _, c_idxs in charts_all:
+        swatch = part_swatch(c_idxs)
+        for k in c_idxs:
+            roles[k] = swatch
     return roles
 
 
@@ -899,12 +1027,13 @@ def _rotor_joint(triangles, materials) -> float | None:
     return outer
 
 
-def _rotor_hub_boundary(triangles, materials) -> float | None:
+def _rotor_hub_boundary(triangles, materials, q_rad: float = 0.0) -> float | None:
     """Outer radius of Forza's `hub` subsection when it forms a full inner hat inside the disc:
-    either welded along a closed seam (_rotor_joint, 459 axles) or a separate non-welded hub shell
-    surrounding the spin axis strictly inside the disc's outer radius (411 additional two-piece
-    rotors such as HOL_HSVGTS_11 and AST_One77_10; rejects LOT_Elise111S_05 where `hub` reaches
-    the outer rim)."""
+    either meeting along a closed seam (_rotor_joint, 459 axles) or an additional two-material
+    (`hub` + `brake`/`rotor`) axle whose `hub` surrounds the spin axis strictly inside the disc's
+    outer radius beyond one carbin int16 radial quantisation step `q_rad` (411 axles: 182 sharing
+    edges and 229 edge-disjoint; rejects LOT_Elise111S_05 front where `hub` reaches the outer rim
+    within 3.5 um <= q_rad = 6.5 um)."""
     joint = _rotor_joint(triangles, materials)
     if joint is not None:
         return joint
@@ -916,19 +1045,17 @@ def _rotor_hub_boundary(triangles, materials) -> float | None:
         return None
     r_hub = max(map(_radius, hub))
     r_disc = max(map(_radius, disc))
-    # Require a non-degenerate friction ring outside the hub (> 1 mm, clearing 16-bit vertex
-    # quantisation so outer-rim hubs like LOT_Elise111S_05 with r_disc - r_hub = 3.5 um reject).
-    if r_hub <= 0.0 or r_disc - r_hub <= 1e-3:
+    if r_hub <= 0.0 or r_disc - r_hub <= q_rad:
         return None
-    angles = sorted(math.atan2(p[2], p[1]) for p in hub if _radius(p) > 1e-4)
+    angles = sorted(math.atan2(p[2], p[1]) for p in hub if _radius(p) > q_rad)
     if not angles or any(b - a >= math.pi for a, b in zip(angles, [*angles[1:], angles[0] + math.tau], strict=True)):
         return None
     return r_hub
 
 
-def _fitted_roles(triangles) -> list[str]:
+def _fitted_roles(triangles, *, disc_role: str = ROTOR_DISC, hub_role: str = ROTOR_HUB) -> list[str]:
     outer = max(_radius(p) for ps, _ in triangles for p in ps)
-    return [ROTOR_DISC if _radius(_centroid(ps)) >= ROTOR_RING * outer else ROTOR_HUB for ps, _ in triangles]
+    return [disc_role if _radius(_centroid(ps)) >= ROTOR_RING * outer else hub_role for ps, _ in triangles]
 
 
 def plain_rotor(
@@ -995,10 +1122,13 @@ def plain_rotor(
         (min(p[0] for p in ring), max(p[0] for p in ring)) if ring else (min(p[0] for p in pts), max(p[0] for p in pts))
     )
     hx = (min(p[0] for p in hat), max(p[0] for p in hat))
-    hub_face = hx[0] if hx[0] < rx[0] else hx[1]  # the hat stands out of the ring towards the hub face
-    ring_face = rx[0] if hub_face < rx[0] else rx[1]
     # Hat and disc always meet cleanly at r0 (no floating gap between hat and friction ring).
+    # Protruding hats emit a cylinder wall strictly outside [rx[0], rx[1]]; recessed/flush hats
+    # (hx[0] >= rx[0] and hx[1] <= rx[1], e.g. SAL_S5SRaptor_10) sit inside the disc's own inner
+    # bore wall with no overlapping cylindrical wall and close the bore with cap(s) only.
     rh = r0
+    protrudes_out = hx[0] < rx[0]
+    protrudes_in = not protrudes_out and hx[1] > rx[1]
     for k in range(n):
         t0, t1 = ang[k], ang[k + 1]
         tm = (t0 + t1) / 2
@@ -1009,11 +1139,24 @@ def plain_rotor(
         inward = (0.0, -radial[1], -radial[2])
         quad(at(rx[0], r0, t0), at(rx[1], r0, t0), at(rx[1], r0, t1), at(rx[0], r0, t1), inward)
         generated.extend([d_role] * (len(out) - len(generated)))
-        quad(at(ring_face, rh, t0), at(hub_face, rh, t0), at(hub_face, rh, t1), at(ring_face, rh, t1), radial)
-        face = (-1.0 if hub_face < ring_face else 1.0, 0.0, 0.0)
-        tri(at(hub_face, 0.0, t0), at(hub_face, rh, t0), at(hub_face, rh, t1), face)
+        if protrudes_out:
+            quad(at(rx[0], rh, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), at(rx[0], rh, t1), radial)
+            tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (-1.0, 0.0, 0.0))
+        elif protrudes_in:
+            quad(at(rx[1], rh, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), at(rx[1], rh, t1), radial)
+            tri(at(hx[1], 0.0, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), (1.0, 0.0, 0.0))
+        else:
+            out_nx = 1.0 if hx[0] == hx[1] == rx[1] and rx[1] > rx[0] else -1.0
+            tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (out_nx, 0.0, 0.0))
+            if hx[1] > hx[0]:
+                tri(at(hx[1], 0.0, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), (1.0, 0.0, 0.0))
         generated.extend([h_role] * (len(out) - len(generated)))
-    return out, generated if (joint is not None or disc_role is not None) else _fitted_roles(out)
+    return (
+        out,
+        generated
+        if (joint is not None or disc_role is not None)
+        else _fitted_roles(out, disc_role=d_role, hub_role=h_role),
+    )
 
 
 def _winding(triangles) -> bool:
@@ -1033,22 +1176,21 @@ def _centroid(ps):
     return tuple(sum(p[k] for p in ps) / 3 for k in range(3))
 
 
-def _plain_rotor_from_texture(triangles, materials, joint, tex) -> tuple[list, list[str]]:
-    """Build plain_rotor with boundary and swatches derived from Forza's mesh seam or
-    nodamage_LOD0.xds radial brightness step (uniform drum when unimodal)."""
-    tri_lf, tri_srgb, tri_r, tri_area, g_rotor = tex
-    g_hub = (0.3 * 0.01 / 26.0) * 31.0
+def _plain_rotor_from_texture(triangles, materials, joint, tex, q_rad: float) -> tuple[list, list[str]]:
+    """Build plain_rotor with boundary and swatches derived from Forza's `hub`/`disc` geometry or
+    nodamage_LOD0.xds radial brightness step (uniform drum for `drum` or single-swatch rotors)."""
+    tri_lf, tri_r, tri_area, g_rotor = tex
 
-    def part_swatch(idxs: list[int], g_t: float) -> str:
+    def part_swatch(idxs: list[int]) -> str:
         w = tri_area[idxs]
         lf = float(np.average(tri_lf[idxs], weights=w)) if w.sum() > 0.0 else float(tri_lf[idxs].mean())
-        return _pick_rotor_swatch(lf, g_t)
+        return _pick_rotor_swatch(lf, g_rotor)
 
     if joint is not None:
         hub_i = [k for k, m in enumerate(materials) if m == "hub"]
         disc_i = [k for k, m in enumerate(materials) if m != "hub"]
-        h_role = part_swatch(hub_i, g_hub)
-        d_role = part_swatch(disc_i, g_rotor)
+        h_role = part_swatch(hub_i)
+        d_role = part_swatch(disc_i)
         roles = [h_role if m == "hub" else d_role for m in materials]
         return plain_rotor(
             triangles,
@@ -1058,25 +1200,30 @@ def _plain_rotor_from_texture(triangles, materials, joint, tex) -> tuple[list, l
             hub_role=h_role,
             hub_mask=[m == "hub" for m in materials],
         )
-    split = _radial_otsu_split(list(range(len(triangles))), tri_r, tri_srgb, tri_area)
-    if split is None:
-        u_role = part_swatch(list(range(len(triangles))), g_rotor)
+    all_i = list(range(len(triangles)))
+    if {m.lower() for m in materials} == {"drum"}:
+        u_role = part_swatch(all_i)
         return plain_rotor(triangles, [u_role] * len(triangles), None, uniform_role=u_role)
-    inner_i, outer_i, r_cut = split
-    inner_set = set(inner_i)
-    h_role = part_swatch(inner_i, g_hub)
-    d_role = part_swatch(outer_i, g_rotor)
-    roles = [d_role] * len(triangles)
-    for k in inner_i:
-        roles[k] = h_role
-    return plain_rotor(
-        triangles,
-        roles,
-        r_cut,
-        disc_role=d_role,
-        hub_role=h_role,
-        hub_mask=[k in inner_set for k in range(len(triangles))],
-    )
+    split = _radial_two_level_split(all_i, tri_r, tri_lf, tri_area, q_rad)
+    if split is not None:
+        inner_i, outer_i, r_cut = split
+        h_role = part_swatch(inner_i)
+        d_role = part_swatch(outer_i)
+        if h_role != d_role:
+            inner_set = set(inner_i)
+            roles = [d_role] * len(triangles)
+            for k in inner_i:
+                roles[k] = h_role
+            return plain_rotor(
+                triangles,
+                roles,
+                r_cut,
+                disc_role=d_role,
+                hub_role=h_role,
+                hub_mask=[k in inner_set for k in range(len(triangles))],
+            )
+    u_role = part_swatch(all_i)
+    return plain_rotor(triangles, [u_role] * len(triangles), None, uniform_role=u_role)
 
 
 def brake_rotor_section(
@@ -1090,34 +1237,43 @@ def brake_rotor_section(
     """The rotor carbin's sections as one wheel section at Forza `lod`, its vertices placed so
     that wheel_point(p, fit) lands them at Forza's own size: the wheel part's fit scales the
     wheel model, not the rotor. With `car_dir`, swatches and radial splits derive from the car's
-    nodamage_LOD0.xds and Forza's `rotor` shader; without it, ROTOR_DISC and ROTOR_HUB take the
-    shared/rotor0.xds-derived swatches. Full source geometry is kept unless `plain=True`
-    (engine-limit fallback in port_car.build_car). The section's `plain` says which. None without
-    triangles."""
+    nodamage_LOD0.xds and Forza's `rotor` shader; without it, fallback swatches come from
+    Xenos-decoded shared/rotor0.xds (ROTOR_DISC/ROTOR_HUB for FH1, R 161/28 for FM4). Full source
+    geometry is kept unless `plain=True` (engine-limit fallback in port_car.build_car). The
+    section's `plain` says which. None without triangles."""
     triangles, materials, uvs = _rotor_triangles_and_uvs(rotor)
     if not triangles:
         return None
-    joint = _rotor_hub_boundary(triangles, materials)
-    tex = _sample_rotor_texture(triangles, uvs, car_dir, rotor[0].version)
+    q_rad = _rotor_radial_quantisation(rotor)
+    joint = _rotor_hub_boundary(triangles, materials, q_rad)
+    version = rotor[0].version
+    tex = _sample_rotor_texture(triangles, uvs, car_dir, version)
+    fb_disc, fb_hub = (_ROTOR_DISC_FM4, _ROTOR_HUB_FM4) if version == 2 else (ROTOR_DISC, ROTOR_HUB)
     if plain:  # wound like the carbin's own triangles
         front = _winding(triangles)
         if tex is not None:
-            triangles, roles = _plain_rotor_from_texture(triangles, materials, joint, tex)
+            triangles, roles = _plain_rotor_from_texture(triangles, materials, joint, tex, q_rad)
         else:
             roles = (
-                [ROTOR_HUB if m == "hub" else ROTOR_DISC for m in materials]
+                [fb_hub if m == "hub" else fb_disc for m in materials]
                 if joint is not None
-                else _fitted_roles(triangles)
+                else _fitted_roles(triangles, disc_role=fb_disc, hub_role=fb_hub)
             )
-            triangles, roles = plain_rotor(triangles, roles, joint)
+            triangles, roles = plain_rotor(
+                triangles,
+                roles,
+                joint,
+                disc_role=fb_disc,
+                hub_role=fb_hub,
+            )
         triangles = [(ps if _winding([(ps, ns)]) == front else [ps[0], ps[2], ps[1]], ns) for ps, ns in triangles]
     elif tex is not None:
-        roles = _textured_roles(triangles, materials, *tex)
+        roles = _textured_roles(triangles, materials, uvs, *tex, q_rad)
     else:
         roles = (
-            [ROTOR_HUB if m == "hub" else ROTOR_DISC for m in materials]
+            [fb_hub if m == "hub" else fb_disc for m in materials]
             if joint is not None
-            else _fitted_roles(triangles)
+            else _fitted_roles(triangles, disc_role=fb_disc, hub_role=fb_hub)
         )
     ax, rad = fit[0], fit[1]
     cx, cy, cz = fit[2:5] if len(fit) >= 5 else (0.0, 0.0, 0.0)

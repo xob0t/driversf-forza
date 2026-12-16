@@ -373,7 +373,8 @@ class TextureDerivedSwatches(unittest.TestCase):
         self.assertEqual(len(plain_disc.subsections), 2)
         self.assertEqual(len(drum_sec.subsections), 1)
         self.assertEqual(len(plain_drum.subsections), 1)
-        self.assertLessEqual(dm.TYRE_SWATCH_RED[drum_sec.subsections[0].material], 32)
+        # Under Xenos PWL gamma, byte 25 -> 25/1023 = 0.02444 linear -> DSF sRGB R 43 (lin 0.02416)
+        self.assertEqual(dm.TYRE_SWATCH_RED[drum_sec.subsections[0].material], 43)
 
     def test_unmapped_full_atlas_uv_falls_back_to_default_swatches(self):
         rotor = _rotor()
@@ -408,11 +409,95 @@ class TextureDerivedSwatches(unittest.TestCase):
         inner_x = {round(v.position[0], 6) for v in plain.lod_vertices if math.hypot(*v.position[1:]) <= 0.075}
         self.assertEqual(outer_x, {0.02})
         self.assertEqual(min(inner_x), -0.03)
-        # Reject if hub reaches the outer disc radius (like LOT_Elise111S_05)
+        # Reject if hub reaches the outer disc radius within one int16 quantisation step (LOT_Elise111S_05)
         bad_rotor = self._textured_rotor(version=2, single_material=False)
+        q_rad = wheels._rotor_radial_quantisation(bad_rotor)
         verts = bad_rotor[0].vertices_for(bad_rotor[0].subsections[1])
-        verts[-1].position = (-0.03, 0.14, 0.0)
-        self.assertIsNone(wheels._rotor_hub_boundary(*wheels._rotor_triangles(bad_rotor)))
+        verts[-1].position = (-0.03, 0.14 - 0.5 * q_rad, 0.0)
+        self.assertIsNone(wheels._rotor_hub_boundary(*wheels._rotor_triangles(bad_rotor), q_rad))
+
+    def test_pwl_gamma_decode_matches_xenos_segments(self):
+        import numpy as np
+
+        from dsfforza.convert.forza2dsf import wheels
+
+        # Reference xenia PWLGammaToLinear values at segment boundaries
+        vals = wheels._pwl_gamma_to_linear(np.array([0, 63, 64, 95, 96, 128, 191, 192, 255], dtype=np.uint8))
+        expected = [0.0, 63 / 1023, 64 / 1023, 126 / 1023, 128 / 1023, 257 / 1023, 509 / 1023, 516 / 1023, 1.0]
+        np.testing.assert_allclose(vals, expected, atol=1e-12)
+
+    def test_unclamped_paint_scale_linearised_specular_and_race_technique_for_hub(self):
+        """<rotor> PaintScale > 4.0 (e.g. TOY_Aygo_11 = 5.0) is unclamped; SpecularColor is
+        CPU-linearised per channel; race `hub` uses `rotor` gloss rather than showroom `hub`."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert.forza2dsf import wheels
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            # PaintScale 5.0 vs 4.0 on dim texel (PWL(50)=50/1023=0.04888; *4=0.1955 -> R131, *5=0.2444 -> R131;
+            # pick texel 68 -> PWL(68)=72/1023=0.07038: *4=0.2815 -> R131, *5=0.3519 -> R161!)
+            (d / "ShaderSettings.xml").write_text(
+                '<root><rotor><PaintScale value="5.0"/><SpecularColor r="0.8" g="0.8" b="0.8"/></rotor></root>',
+                encoding="utf-8",
+            )
+            ps, sa, sp, scol = wheels._rotor_shader_params(d, is_fm4=True)
+            self.assertEqual(ps, 5.0)
+            self.assertEqual(sa, 0.9)
+            self.assertEqual(sp, 10.0)
+            self.assertAlmostEqual(scol, wheels._srgb_scalar_to_linear(0.8), places=6)
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(68, 20)):
+                sec5 = forza2dsf.brake_rotor_section(self._textured_rotor(version=2), 1, car_dir=d)
+            # 68 * 5.0 -> lin 0.3519 -> R161 (would be R131 if clamped at 4.0)
+            self.assertIn(161, {dm.TYRE_SWATCH_RED[sub.material] for sub in sec5.subsections})
+            # At R=38 (lin=0.01938 -> PWL(20)=20/1023=0.01955 at PaintScale=1.0), race `hub` gets
+            # `rotor` specular target (~0.28) and picks G=25 over G=1/G=2 (no showroom `hub` gloss).
+            (d / "ShaderSettings.xml").write_text("<root><rotor/></root>", encoding="utf-8")
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(20, 20)):
+                sec_hub = forza2dsf.brake_rotor_section(self._textured_rotor(version=2), 1, car_dir=d)
+            self.assertEqual({dm.TYRE_SWATCH_GREEN[sub.material] for sub in sec_hub.subsections}, {25})
+
+    def test_fm4_vs_fh1_untextured_fallback_swatches(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        fh1 = forza2dsf.brake_rotor_section(_rotor(), 1)  # version 3 = FH1
+        fm4_rot = _rotor()
+        fm4_rot[0].version = 2
+        fm4 = forza2dsf.brake_rotor_section(fm4_rot, 1)
+        self.assertEqual({sub.material for sub in fh1.subsections}, {forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB})
+        self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fh1.subsections}, {131, 21})
+        self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fm4.subsections}, {161, 28})
+
+    def test_recessed_hat_plain_rotor_has_no_overlapping_walls(self):
+        """A recessed hat (hx inside rx, e.g. SAL_S5SRaptor_10) must not emit an outward-facing
+        cylinder wall at r0 overlapping the disc's inward-facing inner bore wall."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        verts: list[carbin.Vertex] = []
+        disc_f = _annulus(verts, 0.12, 0.19, -0.016, 16, (-1.0, 0.0, 0.0))
+        disc_b = _annulus(verts, 0.12, 0.19, 0.016, 16, (1.0, 0.0, 0.0))
+        hub_f = _annulus(verts, 0.01, 0.10, -0.010, 16, (-1.0, 0.0, 0.0))
+        hub_b = _annulus(verts, 0.01, 0.10, -0.008, 16, (1.0, 0.0, 0.0))
+        subs = [
+            carbin.SubSection("brake", 0, 4, IDENTITY_UV, disc_f + disc_b),
+            carbin.SubSection("hub", 0, 4, IDENTITY_UV, hub_f + hub_b),
+        ]
+        rotor = [carbin.Section("rotorLF", (0.0,) * 3, (-0.016, -0.19, -0.19), (0.016, 0.19, 0.19), [], verts, subs, 2)]
+        plain = forza2dsf.brake_rotor_section(rotor, 1, plain=True)
+        self.assertTrue(plain.plain)
+        self.assertLessEqual(sum(len(s.triangles()) for s in plain.subsections), wheels.PLAIN_ROTOR_MAX_TRIANGLES)
+        # Check every triangle with all vertices near r = 0.10 and radial normal (|nx| < 0.5):
+        # every such wall triangle must face INWARD (dot(pos_yz, n_yz) < 0), never outward!
+        for sub in plain.subsections:
+            pool = plain.vertices_for(sub)
+            for a, b, c in sub.triangles():
+                ps = [pool[i].position for i in (a, b, c)]
+                ns = [pool[i].normal for i in (a, b, c)]
+                if abs(ns[0][0]) < 0.5 and all(abs(math.hypot(p[1], p[2]) - 0.10) < 1e-4 for p in ps):
+                    # In hub frame, wheel_point flips x; y/z stay aligned so p.y*n.y + p.z*n.z < 0 is inward
+                    cx = sum(p[1] for p in ps) / 3.0
+                    cz = sum(p[2] for p in ps) / 3.0
+                    self.assertLess(cx * ns[0][1] + cz * ns[0][2], 0.0)
 
 
 if __name__ == "__main__":

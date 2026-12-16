@@ -413,16 +413,16 @@ WHEEL_BLUR_ANGLES = 180
 # What the wheel parts drawn on the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227: red
 # the grey level, green the specular/reflection mask) are drawn with at their forza2dsf.WHEEL_UV
 # swatches, read from the vanilla archive (car_render._decode_texture). The brake rotor
-# (forza2dsf.brake_rotor_section; ROTOR_TYRE_SWATCHES plus fallback ROTOR_DISC R 106 / G 58 and
-# ROTOR_HUB R 21 / G 0 derived from shared/rotor0.xds; #524) and the rims without the car's wheel
-# texture or whose Forza UVs tile (fm.resolve kind "tiling": the Cayenne 12's and GTO 97's rim),
-# by wheel_role: rim (0.906, 0.0078) R 131 / G 190, inner (0.4375, 0.0547) R 65 / G 5, chrome
-# (0.117, 0.0078) R 197 / G 239.
+# (forza2dsf.brake_rotor_section; all 43 ROTOR_TYRE_SWATCHES plus Xenos-decoded shared/rotor0.xds
+# FH1 fallbacks ROTOR_DISC R 131 / G 190 and ROTOR_HUB R 21 / G 0; #524) and the rims without the
+# car's wheel texture or whose Forza UVs tile (fm.resolve kind "tiling": the Cayenne 12's and
+# GTO 97's rim), by wheel_role: rim (0.906, 0.0078) R 131 / G 190, inner (0.4375, 0.0547) R 65 /
+# G 5, chrome (0.117, 0.0078) R 197 / G 239.
 def _build_tyre_swatches() -> tuple[dict[str, int], dict[str, int]]:
     from dsfforza.convert.forza2dsf.wheels import ROTOR_TYRE_SWATCHES
 
-    red = {"dsf_rotor_disc": 106, "dsf_rotor_hub": 21, "rim": 131, "inner": 65, "chrome": 197}
-    green = {"dsf_rotor_disc": 58, "dsf_rotor_hub": 0, "rim": 190, "inner": 5, "chrome": 239}
+    red = {"dsf_rotor_disc": 131, "dsf_rotor_hub": 21, "rim": 131, "inner": 65, "chrome": 197}
+    green = {"dsf_rotor_disc": 190, "dsf_rotor_hub": 0, "rim": 190, "inner": 5, "chrome": 239}
     for name, _, r, g in ROTOR_TYRE_SWATCHES:
         red[name] = r
         green[name] = g
