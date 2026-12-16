@@ -123,6 +123,10 @@ TEMPLATE_SLOTS = range(6, 9)  # loops per set of a usable template ("370Z layout
 ID_NAMESPACE_BITS = 22
 MAX_SECONDS = (1.1, 0.8, 0.6)  # loop lengths tried in turn against the NONR budget
 EMISSION_GROUP = {"Exhaust": "ExhaustL", "EngineAmbient": "EngineAmbient", "EngineIntake": "EngineIntake"}
+# FH1 default.xex 0x824d688c..0x824d68ac -> 0x82bccac4..0x82bccaec -> 0x82bcb180..0x82bcb1d0;
+# FM4 default.xex 0x823d388c..0x823d38a4 -> 0x82a859bc..0x82a859e0 -> 0x82a801f0..0x82a8023c:
+# EngineAmbient always reads L0; EngineIntake and Exhaust unconditionally index L3 (literal 3).
+EMISSION_LEVEL = {"EngineAmbient": "L0", "EngineIntake": "L3", "Exhaust": "L3"}
 # Emission per set, first one the car has (race cars often lack one).
 SET_EMISSIONS = {"A": ("EngineAmbient", "EngineIntake", "Exhaust"), "B": ("Exhaust", "EngineAmbient", "EngineIntake")}
 VANILLA_INDEX_VERSION = 2
@@ -700,6 +704,27 @@ def package_content_id(package: Path) -> str:
         return stream.read(20).hex().upper()
 
 
+def _resolve_upgrade_ht(et, emission: str) -> tuple[str, str | None]:
+    """(level_key, ht_name) for `emission` per FH1/FM4 XEX (EngineAmbient=L0, Exhaust/Intake=L3)."""
+    em_upgrades = et.upgrades.get(emission, {})
+    level_key = EMISSION_LEVEL.get(emission, "L0")
+    if level_key not in em_upgrades:
+        level_key = "L0"
+    return level_key, em_upgrades.get(level_key)
+
+
+def _dsp_volume_for(et, ht, emission: str) -> tuple:
+    """(VolumeCurve, source label) for `emission` (FH1 default.xex 0x82bcd048 / 0x82bc97ec / 0x82bbe9b0)."""
+    from dsfforza.formats import forza_audio as fa
+
+    group_idx = fa.EMISSION_GROUP_INDEX.get(emission)
+    if group_idx is not None and group_idx in et.harmonic_volume:
+        return et.harmonic_volume[group_idx], f"ET:EmissionGroup{group_idx}"
+    if ht.dsp_volume is not None:
+        return ht.dsp_volume, "HT:DSP"
+    return fa.IDENTITY_VOLUME_CURVE, "identity"
+
+
 def forza_engine(
     car: str,
     game: str,
@@ -709,11 +734,12 @@ def forza_engine(
     vgmstream: str | None = None,
     package: Path | str | None = None,
 ) -> dict:
-    """Idle, redline and the decoded audible (volume > 0) L0 loops of a Forza car's
-    emissions (default: every emission its ET file names). package: a DLC car's own pack
-    file (its forza_roster.Source.package), read before the discs; the banks taken from it
-    are cached apart, under <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when
-    the car's audio can't be resolved."""
+    """Idle, redline and the decoded audible (volume > 0) loops of a Forza car's emissions
+    (default: every emission its ET file names; EngineAmbient=L0, EngineIntake/Exhaust=L3 per
+    FH1 0x824d688c/0x82bcb180 and FM4 0x823d388c/0x82a801f0). `package`: a DLC car's own pack
+    file (its forza_roster.Source.package), read before the discs; the banks taken from it are
+    cached apart, under <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when the
+    car's audio can't be resolved."""
     from dsfforza.formats import forza_audio as fa
 
     game = game.lower()
@@ -739,9 +765,11 @@ def forza_engine(
         except SystemExit as error:
             raise LookupError(str(error)) from None
         for emission in emissions or list(EMISSION_GROUP):
-            ht_name = et.upgrades.get(emission, {}).get("L0")
+            level_key, ht_name = _resolve_upgrade_ht(et, emission)
             if not ht_name or ht_name.lower() in ("na.xml", "na"):
-                out["missing"][emission] = f"no {emission} L0 in {et.file}" + (f" ({ht_name})" if ht_name else "")
+                out["missing"][emission] = f"no {emission} {level_key} in {et.file}" + (
+                    f" ({ht_name})" if ht_name else ""
+                )
                 continue
             try:
                 ht, _ = tuning.harmonic(ht_name)
@@ -762,32 +790,26 @@ def forza_engine(
             by_index = {int(w.name.split("_", 1)[0]): w for w in wavs}
             group = EMISSION_GROUP[emission]
             matched = [lp for lp in ht.loops if lp.group == group and lp.index in by_index]
-            # Forza disables unwanted subsongs of a shared FSB in a car's HT by setting
-            # volume="0.000000" and widening an adjacent active loop's rpm_min..rpm_max to
-            # bridge the gap (research/engine-sound.md, "Muted HT loops"). Skipping them
-            # here avoids encoding literal silence and lets pick_emissions fall back to
-            # another emission if an HT ever mutes every loop.
-            loops = []
-            for lp in (lp for lp in matched if lp.volume > 0):
-                pcm, rate = read_wav(by_index[lp.index])
-                loops.append(
-                    ForzaLoop(fsb.subsongs[lp.index].name, lp.rpm_sample, lp.rpm_min, lp.rpm_max, lp.volume, rate, pcm)
+            loops = [
+                ForzaLoop(
+                    fsb.subsongs[lp.index].name,
+                    lp.rpm_sample,
+                    lp.rpm_min,
+                    lp.rpm_max,
+                    lp.volume,
+                    *read_wav(by_index[lp.index])[::-1],
                 )
+                for lp in matched
+                if lp.volume > 0
+            ]
             if not loops:
                 why = f"all {len(matched)} {group} loops muted (volume <= 0)" if matched else f"no {group} loops"
                 out["missing"][emission] = f"{ht_name}: {why}"
                 continue
-            # FH1 default.xex 0x82bcd048 / 0x82bc97ec / 0x82bbe9b0: when ET <HarmonicTunings>
-            # is present, its EmissionGroup{0..3}/Volume/Gain overrides HT <DSP><Volume><Gain>.
-            group_idx = fa.EMISSION_GROUP_INDEX.get(emission)
-            if group_idx is not None and group_idx in et.harmonic_volume:
-                dsp_volume, dsp_source = et.harmonic_volume[group_idx], f"ET:EmissionGroup{group_idx}"
-            elif ht.dsp_volume is not None:
-                dsp_volume, dsp_source = ht.dsp_volume, "HT:DSP"
-            else:
-                dsp_volume, dsp_source = fa.IDENTITY_VOLUME_CURVE, "identity"
+            dsp_volume, dsp_source = _dsp_volume_for(et, ht, emission)
             out["emissions"][emission] = {
                 "ht": ht_name,
+                "upgrade_level": level_key,
                 "bank": ht.bank,
                 "loops": sorted(loops, key=lambda l: l.rpm),
                 "dsp_volume": dsp_volume,
@@ -859,6 +881,7 @@ def pick_loops(loops: list[ForzaLoop], n: int, redline: float) -> list[ForzaLoop
 
 
 CUT_SLACK = 1e-9  # far above the float error of a correlation (about 1e-12 for 3000 samples)
+XMA_FRAME_SAMPLES = 512  # Xbox 360 XMA2 MDCT frame size (4 x 128-sample subframes)
 
 
 def _cut_candidates(x: np.ndarray, xf: int, lengths: range, tail_ref: np.ndarray):
@@ -879,25 +902,54 @@ def _cut_candidates(x: np.ndarray, xf: int, lengths: range, tail_ref: np.ndarray
     return (lo + np.flatnonzero(approx >= approx.max() - CUT_SLACK)).tolist()
 
 
-def seamless(x: np.ndarray, rate: int, max_seconds: float, fade: float = 0.06) -> np.ndarray:
-    """A loop of at most max_seconds from a whole-sample loop x: keep x if short
-    enough, else cut a segment whose tail crossfades into the material just
-    before x's start (x is circular), at the cut length that correlates best."""
+def seamless(x: np.ndarray, rate: int, max_seconds: float, fade: float = 0.06, rpm: float | None = None) -> np.ndarray:
+    """A seamless loop of at most max_seconds cut from the continuous interior of x.
+
+    Forza FSB4 subsongs are Xbox 360 XMA2 (512-sample MDCT frames): decoding from
+    sample 0 starts with zero overlap-add history and ends at frame truncation, so
+    x[-1] -> x[0] often carries a step discontinuity (even when len(x) <= max_seconds).
+    Starting past XMA_FRAME_SAMPLES and the `fade` prefix makes `pre = x[start-xf:start]`
+    exact-continuous with `x[start]`; crossfading the best-correlating tail into `pre`
+    produces a zero-step wrap across both value and slope. Choosing `start` at a calm
+    low-amplitude/low-slope point keeps resampling and IMA ADPCM block wrapping clean.
+    When `rpm` is given, the tail search covers one 4-stroke firing cycle (2 crank
+    revolutions = 120 / rpm seconds, at least `fade`).
+    """
     n = len(x)
-    if n <= max_seconds * rate:
-        return x
-    xf = int(fade * rate)
-    target = int(max_seconds * rate)
-    tail_ref = x[n - xf :]
-    best, best_len = -2.0, target
-    for length in _cut_candidates(x, xf, range(max(xf * 2, target - rate // 10), target + 1), tail_ref):
-        seg = x[length - xf : length]
-        c = float(np.dot(seg, tail_ref) / (np.linalg.norm(seg) * np.linalg.norm(tail_ref) + 1e-12))
+    cap = int(max_seconds * rate)
+    if cap < 1:
+        return x[:0]
+    xf = min(int(fade * rate), cap // 3)
+    margin = max(XMA_FRAME_SAMPLES, xf)
+    if xf < 1 or n < margin + xf * 2 + wb.BLOCK_SAMPLES:
+        return x if n <= cap else x[:cap]
+    s_hi = min(margin + 2 * XMA_FRAME_SAMPLES, n - xf * 2 - wb.BLOCK_SAMPLES)
+    if s_hi > margin:
+        win = x[margin : s_hi + 1]
+        slope = np.abs(win - x[margin - 1 : s_hi])
+        start = margin + int(np.argmin(np.abs(win) + slope))
+    else:
+        start = margin
+    pre = x[start - xf : start]
+    end_lim = n - XMA_FRAME_SAMPLES if (n - start - XMA_FRAME_SAMPLES) >= xf * 2 + wb.BLOCK_SAMPLES else n
+    max_len = min(cap, end_lim - start)
+    if max_len < xf * 2:
+        return x[start : start + cap] if start + cap <= n else x[:cap]
+    if rpm is not None and rpm > 0:
+        search = min(max_len - xf * 2, max(xf, int(math.ceil(120.0 / rpm * rate))))
+    else:
+        search = min(max_len - xf * 2, max(rate // 10, max_len // 3))
+    lo = max(xf * 2, max_len - search)
+    body = x[start : start + max_len]
+    best, best_len = -2.0, max_len
+    for length in _cut_candidates(body, xf, range(lo, max_len + 1), pre):
+        seg = body[length - xf : length]
+        c = float(np.dot(seg, pre) / (np.linalg.norm(seg) * np.linalg.norm(pre) + 1e-12))
         if c > best:
             best, best_len = c, length
-    y = x[:best_len].copy()
+    y = body[:best_len].copy()
     w = np.sin(np.linspace(0, math.pi / 2, xf)) ** 2
-    y[best_len - xf :] = y[best_len - xf :] * (1 - w) + tail_ref * w
+    y[best_len - xf :] = y[best_len - xf :] * (1 - w) + pre * w
     return y
 
 
@@ -926,6 +978,10 @@ def rms(x: np.ndarray) -> float:
 
 
 def warp(points: list[tuple[float, float]], x: float) -> float:
+    """Piecewise-linear curve evaluation clamped at both ends, matching Wwise v48
+    CAkConversionTable::Convert (Driver.exe 0x00c65970)."""
+    if x <= points[0][0]:
+        return points[0][1]
     for (x0, y0), (x1, y1) in itertools.pairwise(points):
         if x <= x1:
             return y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
@@ -933,10 +989,13 @@ def warp(points: list[tuple[float, float]], x: float) -> float:
 
 
 def warp_many(points: list[tuple[float, float]], xs: np.ndarray) -> np.ndarray:
-    """[warp(points, x) for x in xs] as a float array: each x takes the first
-    segment it is at or below the end of, with warp's float operations."""
-    out = np.empty(len(xs))
-    left = np.ones(len(xs), dtype=bool)
+    """[warp(points, x) for x in xs] as a float array: clamped below points[0][0]
+    and above points[-1][0], taking the first bracketing segment with warp's float
+    operations."""
+    out = np.empty(len(xs), dtype=np.float64)
+    below = xs <= points[0][0]
+    out[below] = points[0][1]
+    left = ~below
     for (x0, y0), (x1, y1) in itertools.pairwise(points):
         at = left & (xs <= x1)
         out[at] = y0 if x1 == x0 else y0 + (y1 - y0) * (xs[at] - x0) / (x1 - x0)
@@ -1065,6 +1124,72 @@ def _pitch_groups(groups: list[dict], pitch: list, owner: dict[int, str]) -> lis
     return merged
 
 
+def _eligible_slot0_sounds(
+    bank: wb.Bank, vsvh: bytes, sets: dict[str, list[Slot]], slot0_min: dict[str, float] | None
+) -> dict[int, str]:
+    """Slot-0 Sound ID -> set name for Sounds eligible for Forza's rpm_min cutoff.
+
+    Only applies to a slot-0 Sound when EVERY Switch branch reaching it (e.g. player
+    exterior/interior audio_mode + cameratype) also plays another set that covers idle.
+    Wwise AI mode (audio_mode=0xa34e9eb1) has Set B only (0 Set A sounds on all 122
+    vanilla templates), so Set B's AI Sounds are excluded and stay audible at idle.
+    """
+    if not slot0_min:
+        return {}
+    objs = bank.by_id()
+    sound_paths: dict[tuple[str, int], set[tuple]] = {}
+    path_sets: dict[tuple, set[str]] = {}
+    for name, off in zip("AB", VSVH_EVENTS):
+        root = play_target(bank, struct.unpack_from("<I", vsvh, off)[0])
+        if root is None:
+            continue
+        stack: list[tuple[int, tuple]] = [(root, ())]
+        seen: set[tuple[int, tuple]] = set()
+        while stack:
+            oid, path = stack.pop()
+            if (oid, path) in seen or oid not in objs:
+                continue
+            seen.add((oid, path))
+            o = objs[oid]
+            if o.type == 6:
+                grp = o.info["group"]
+                for sw, chs in o.info["switches"]:
+                    for ch in chs:
+                        stack.append((ch, (*path, (grp, sw))))
+            elif o.type == 2:
+                sound_paths.setdefault((name, oid), set()).add(path)
+                path_sets.setdefault(path, set()).add(name)
+            else:
+                for ch in o.info.get("children", []):
+                    stack.append((ch, path))
+    eligible: dict[int, str] = {}
+    for name, slots in sets.items():
+        if name not in slot0_min or not slots:
+            continue
+        for sid in slots[0].sounds:
+            paths = sound_paths.get((name, sid))
+            if paths and all(any(other != name and other not in slot0_min for other in path_sets[p]) for p in paths):
+                eligible[sid] = name
+    return eligible
+
+
+def _apply_slot0_rpm_min(
+    wpts: list[tuple[float, float, int]], child: int, slot0_sounds: dict[int, str], slot0_min: dict[str, float] | None
+) -> bool:
+    """Apply Forza's HT rpm_min cutoff to slot 0's warped crossfade in place; returns True if applied."""
+    if not slot0_min or child not in slot0_sounds or len(wpts) < 3:
+        return False
+    cut = slot0_min.get(slot0_sounds[child])
+    if cut is None:
+        return False
+    cut_x = min(cut, wpts[1][0] - 1.0)
+    if cut_x <= 0.0:
+        return False
+    # AkCurveInterpolation_Sine (1): fade in from 0 at Forza's rpm_min to 255 at slot 0's recording rpm.
+    wpts[0] = (cut_x, 0.0, 1)
+    return True
+
+
 def retune(
     bank: wb.Bank,
     vsvh: bytes,
@@ -1073,13 +1198,16 @@ def retune(
     lo_hi_old: tuple[float, float],
     lo_hi_new: tuple[float, float],
     span: tuple[float, float] | None = None,
+    slot0_min: dict[str, float] | None = None,
 ) -> dict:
     """Every vehicle_rpm curve and layer crossfade but the loops' pitch warped from the
     template's rpm points to the new ones (a loop set's from its loops' recording rpms, the
     rest from VSVH+94/+98), so each crossfade peaks at its loop's Forza recording rpm as
-    vanilla's peak at theirs. Then the pitch curves, 1200 * log2(x / R) for the new R on x
-    points shared by the loops of each crossfade layer (shared_grid) over `span`, the
-    vehicle_rpm range the game sends (vehicle_rpm_span; default VSVH+94..+98)."""
+    vanilla's peak at theirs. `slot0_min`: optional per-set Forza rpm_min cutoff above idle
+    (FH1 default.xex 0x82bc4f14 mutes a loop below its rpm_min), applied to slot 0's
+    crossfade when the other set covers idle. Then the pitch curves, 1200 * log2(x / R) for
+    the new R on x points shared by the loops of each crossfade layer (shared_grid) over
+    `span`, the vehicle_rpm range the game sends (vehicle_rpm_span; default VSVH+94..+98)."""
     maps = {
         name: warp_map([s.recording for s in slots], [new_rpm[s.media] for s in slots])
         for name, slots in sets.items()
@@ -1089,7 +1217,8 @@ def retune(
     span = span or (float(lo_hi_new[0]), float(lo_hi_new[1]))
     owner = set_of_objects(bank, vsvh)
     sound_media = {sid: s.media for slots in sets.values() for s in slots for sid in s.sounds}
-    counts = {"pitch": 0, "warped": 0, "xfade": 0, "shared_grid": 0, "layer_vol_zeroed": 0}
+    slot0_sounds = _eligible_slot0_sounds(bank, vsvh, sets, slot0_min)
+    counts = {"pitch": 0, "warped": 0, "xfade": 0, "shared_grid": 0, "layer_vol_zeroed": 0, "slot0_rpm_min": 0}
     pitch = []  # (Sound, its pitch curve)
     groups = []  # per rpm crossfade layer: {Sound: (a, b)}
 
@@ -1107,10 +1236,12 @@ def retune(
         for layer in (lay for lay in o.info.get("layers", []) if lay["xfade_rtpc"] == RPM):
             group = {}
             for child, points, at in layer["assoc"]:
-                bank.set_points(o, at, warped(m, points))
+                wpts = warped(m, points)
+                counts["slot0_rpm_min"] += _apply_slot0_rpm_min(wpts, child, slot0_sounds, slot0_min)
+                bank.set_points(o, at, wpts)
                 counts["xfade"] += 1
                 if child in sound_media:
-                    group[child] = support(warped(m, points))
+                    group[child] = support(wpts)
             groups.append(group)
             for rt in (rt for rt in layer["rtpcs"] if rt["rtpc"] == RPM):
                 if rt["param"] == 0:
@@ -1224,7 +1355,9 @@ def pitch_ranges(bank: wb.Bank, vsvh: bytes) -> dict[str, dict]:
         loops, all_ratios = [], []
         gains = np.array([[curve_at(xf, g) / 255 for g in grid] if xf else [1.0] * len(grid) for _, _, xf in rows])
         cents = np.array([[curve_at(pitch, g) for g in grid] for _, pitch, _ in rows])
-        main = 2 ** (cents[gains.argmax(axis=0), np.arange(len(grid))] / 1200)
+        active = gains.max(axis=0) > 0.01
+        cols = np.flatnonzero(active) if active.any() else np.arange(len(grid))
+        main = 2 ** (cents[gains[:, cols].argmax(axis=0), cols] / 1200)
         for (s, pitch, _xf), gain in zip(rows, gains):
             live = grid[gain > 0.01]
             if not len(live):
@@ -1420,13 +1553,15 @@ def _apply_volume_mix(
         emission, _loops, chosen, raw_rms, _pcms = picked[name]
         dsp_curve = forza["emissions"][emission].get("dsp_volume") or fa.IDENTITY_VOLUME_CURVE
         rows = []
-        for k, (loop, r_rms) in enumerate(zip(chosen, raw_rms)):
+        for loop, r_rms in zip(chosen, raw_rms):
             rpm_norm = max(0.0, min(1.0, (loop.rpm - idle) / (redline - idle))) if redline > idle else 0.0
-            # Forza idles at throttle=0 (DSP/Volume/Gain * GlobalCarVolume attenuates idle),
-            # whereas DSF FUN_00552920 forces vehicle_engineload=1.0 below 1.1*p40.
-            throttle = 0.0 if k == 0 else 1.0
-            dsp_g = dsp_curve.eval(rpm_norm, throttle)
-            gcv_g = gcv_curve.eval(rpm_norm, throttle)
+            # Driver.exe FUN_00552920 (0x00552f62..0x00552fc0) sends vehicle_engineload=1.0
+            # both at idle (< 1.1*p40) and on full throttle, and 0 of 122 templates have a
+            # Volume(vehicle_engineload) RTPC (load is dynamic Parametric EQ only). Evaluating
+            # Forza's curves at uniform throttle=1.0 preserves the true per-RPM contour without
+            # baking an unphysical throttle=0 -> 1 step discontinuity between slot 0 and slot 1.
+            dsp_g = dsp_curve.eval(rpm_norm, 1.0)
+            gcv_g = gcv_curve.eval(rpm_norm, 1.0)
             rows.append((r_rms * loop.volume * dsp_g * gcv_g, dsp_g, gcv_g))
         forza_slot[name] = rows
         half = len(slots) // 2
@@ -1522,7 +1657,7 @@ def build_sound(
         emission = emissions[name]
         loops = forza["emissions"][emission]["loops"]
         chosen = pick_loops(loops, len(slots), redline)
-        cut = [seamless(l.pcm, l.rate, max_seconds) for l in chosen]
+        cut = [seamless(l.pcm, l.rate, max_seconds, rpm=l.rpm) for l in chosen]
         resampled = [to_bank_rate(c, l.rate) for c, l in zip(cut, chosen)]
         raw_rms = [rms(r) for r in resampled]
         normed = [_peak_normalize(r) for r in resampled]
@@ -1568,6 +1703,7 @@ def build_sound(
             "emission": emission,
             "bank": forza["emissions"][emission]["bank"],
             "ht": forza["emissions"][emission]["ht"],
+            "upgrade_level": forza["emissions"][emission].get("upgrade_level", "L0"),
             "dsp_source": forza["emissions"][emission].get("dsp_source", "identity"),
             "anc_vol_ext_db": round(tpl_mix[name][0][0], 2),
             "available": len(loops),
@@ -1579,7 +1715,15 @@ def build_sound(
     lo_new, hi_new = int(round(idle)), int(round(redline))
     span = vehicle_rpm_span(lo_new, hi_new, engine_rpm)
     report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
-    report["curves"] = retune(bank, bytes(vsvh), sets, new_rpm, (lo_old, hi_old), (lo_new, hi_new), span)
+    # FH1 default.xex 0x82bc4f00..0x82bc4f34 mutes any loop below its HT rpm_min. Apply that
+    # cutoff to a set's slot 0 when the other set covers idle (never mute both sets at idle).
+    covers_idle = {name: picked[name][2][0].rpm_min <= idle for name in sets}
+    slot0_min = {
+        name: float(picked[name][2][0].rpm_min) for name in sets if not covers_idle[name] and any(covers_idle.values())
+    }
+    report["curves"] = retune(
+        bank, bytes(vsvh), sets, new_rpm, (lo_old, hi_old), (lo_new, hi_new), span, slot0_min=slot0_min or None
+    )
     struct.pack_into("<II", vsvh, 0x94, lo_new, hi_new)
     old_type = struct.unpack_from("<I", vsvh, ENGINE_TYPE_FIELD)[0]
     if engine is not None:

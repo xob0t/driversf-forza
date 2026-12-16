@@ -1,0 +1,386 @@
+"""Idle engine sound fixes (Part of #571, Fixes #650, Fixes #548):
+- warp and warp_many lower-endpoint clamping matching Wwise CAkConversionTable::Convert (#650);
+- EngineAmbient=L0, Exhaust/EngineIntake=L3 HT selection matching FH1/FM4 default.xex;
+- uniform full-load (throttle=1.0) evaluation matching Driver.exe FUN_00552920;
+- Forza HT rpm_min cutoff on slot 0 per Switch branch (never muting AI-only Set B);
+- interior-start XMA2-clean seamless() loop trimming with rpm-derived cycle window and strict max_seconds cap.
+
+No game data is read.
+
+uv run python -m tests engine_sound     # or every test: uv run python -m tests
+"""
+
+from __future__ import annotations
+
+import struct
+import tempfile
+import wave
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from tests.test_discs import FM4, _disc
+from tests.test_dlc import _zip
+from tests.test_engine_sound_muted import ENGINES, LOD1, _fsb
+from tests.test_engine_sound_volume import (
+    _pack_action_play,
+    _pack_event,
+    _pack_layer_container,
+    _pack_node_base,
+    _pack_sound,
+    _synthetic_bank,
+    _wem,
+)
+
+from dsfforza.convert import engine_sound as es
+from dsfforza.formats import forza_audio as fa
+from dsfforza.formats import wwise_bank as wb
+
+
+def _pack_switch(bus: int, group: int, children: list[int], switches: list[tuple[int, list[int]]]) -> bytes:
+    out = bytearray(_pack_node_base(bus=bus, parent=0, volume=0.0))
+    out += struct.pack("<IIIB", 1, group, 0, 0)
+    out += struct.pack("<I", len(children)) + b"".join(struct.pack("<I", c) for c in children)
+    out += struct.pack("<I", len(switches))
+    for sw_id, chs in switches:
+        out += struct.pack("<II", sw_id, len(chs)) + b"".join(struct.pack("<I", c) for c in chs)
+    out += struct.pack("<I", 0)
+    return bytes(out)
+
+
+def _xf_pts(rpms: tuple[float, ...], k: int) -> list[tuple[float, float, int]]:
+    r = rpms[k]
+    if k == 0:
+        return [(0.0, 255.0, 9), (r, 255.0, 4), (rpms[1], 0.0, 9)]
+    if k == len(rpms) - 1:
+        return [(rpms[k - 1], 0.0, 1), (r, 255.0, 9), (12000.0, 255.0, 9)]
+    return [(rpms[k - 1], 0.0, 1), (r, 255.0, 7), (rpms[k + 1], 0.0, 9)]
+
+
+def _synthetic_bank_with_ai(rpms: tuple[float, ...] = (900.0, 2200.0, 4200.0, 6000.0)) -> tuple[bytes, bytes]:
+    """Minimal v48 bank matching all 122 vanilla templates' audio_mode switch layout:
+    Player (0x12e47f22) plays both Set A and Set B; AI (0xa34e9eb1) plays Set B only."""
+    audio_mode, sw_player, sw_ai = 0xBF71C30C, 0x12E47F22, 0xA34E9EB1
+    bank_id = 0x10000002
+    t = np.arange(512) / es.RATE
+    wem = _wem(np.sin(2 * np.pi * 125.0 * t) * 0.4)
+    media = [[0x6100 + k, wem] for k in range(len(rpms))] + [[0x7100 + k, wem] for k in range(len(rpms))]
+    objects: list[wb.HircObject] = []
+
+    def add_layer(bus: int, parent: int, lay_obj_id: int, lay_id: int, sid_base: int, mid_base: int) -> None:
+        sids = [sid_base + k for k in range(len(rpms))]
+        assocs = [(sids[k], _xf_pts(rpms, k)) for k in range(len(rpms))]
+        for k, r in enumerate(rpms):
+            objects.append(
+                wb.HircObject(
+                    2,
+                    sids[k],
+                    _pack_sound(media_id=mid_base + k, bank_id=bank_id, parent=lay_obj_id, volume=0.0, rpm=r),
+                )
+            )
+        objects.append(
+            wb.HircObject(
+                9,
+                lay_obj_id,
+                _pack_layer_container(
+                    bus=bus, parent=parent, volume=-2.0, children=sids, layer_id=lay_id, layer_rtpcs=[], assocs=assocs
+                ),
+            )
+        )
+
+    add_layer(0x043E8270, 0x3801, 0x4001, 0x5001, 0x6001, 0x6100)  # Player Set A
+    add_layer(0x3168B708, 0x3802, 0x4002, 0x5002, 0x7001, 0x7100)  # Player Set B
+    add_layer(0x25694F2E, 0x3802, 0x4003, 0x5003, 0x7201, 0x7100)  # AI Set B (shares Set B media)
+    objects.append(
+        wb.HircObject(6, 0x3801, _pack_switch(0, audio_mode, [0x4001], [(sw_player, [0x4001]), (sw_ai, [])]))
+    )
+    objects.append(
+        wb.HircObject(
+            6, 0x3802, _pack_switch(0, audio_mode, [0x4002, 0x4003], [(sw_player, [0x4002]), (sw_ai, [0x4003])])
+        )
+    )
+    objects.append(wb.HircObject(3, 0x3001, _pack_action_play(0x3801, bank_id)))
+    objects.append(wb.HircObject(4, 0x2001, _pack_event([0x3001])))
+    objects.append(wb.HircObject(3, 0x3002, _pack_action_play(0x3802, bank_id)))
+    objects.append(wb.HircObject(4, 0x2002, _pack_event([0x3002])))
+
+    bkhd = struct.pack("<IIII", wb.VERSION, bank_id, 0, 0)
+    stid_name = b"test_ai_bank"
+    stid = struct.pack("<IIIB", 1, 1, bank_id, len(stid_name)) + stid_name
+    bank = wb.Bank([["BKHD", bkhd], ["DIDX", b""], ["DATA", b""], ["HIRC", b""], ["STID", stid]], media, objects)
+    bank.reparse()
+    sbak = bank.build()
+    vsvh = bytearray(es.VSVH_SIZE)
+    struct.pack_into("<I", vsvh, 0x00, 249)
+    struct.pack_into("<I", vsvh, 0x04, 0x2001)
+    struct.pack_into("<I", vsvh, 0x0C, 0x2002)
+    struct.pack_into("<II", vsvh, 0x94, int(rpms[0]), int(rpms[-1]))
+    return sbak, bytes(vsvh)
+
+
+def test_warp_and_warp_many_clamp_below_first_knot():
+    # Issue #650: crossfade [(1465, 0), (2115, 255), (2792, 0)] previously returned -221.65 at 900 rpm
+    xf = [(1465.0, 0.0), (2115.0, 255.0), (2792.0, 0.0)]
+    xs = np.array([0.0, 500.0, 900.0, 1465.0, 1790.0, 2115.0, 2792.0, 5000.0])
+    for x in (0.0, 500.0, 900.0, 1465.0):
+        assert es.warp(xf, x) == 0.0
+    got = es.warp_many(xf, xs)
+    assert np.allclose(got[:4], 0.0)
+    assert abs(got[4] - 127.5) < 1e-6
+    assert abs(got[5] - 255.0) < 1e-6
+    assert np.allclose(got[6:], 0.0)
+
+    # Descending first segment: must clamp to 255.0 below 900, never extrapolate > 255!
+    desc = [(900.0, 255.0), (1500.0, 0.0)]
+    assert es.warp(desc, 0.0) == 255.0
+    assert es.warp(desc, 450.0) == 255.0
+    assert np.allclose(
+        es.warp_many(desc, np.array([0.0, 450.0, 900.0, 1200.0, 2000.0])), [255.0, 255.0, 255.0, 127.5, 0.0]
+    )
+
+    # Pitch and volume curves also clamp at both ends
+    pitch = [(500.0, -1200.0), (1000.0, 0.0), (2000.0, 1200.0)]
+    assert es.warp(pitch, 0.0) == -1200.0
+    assert es.warp(pitch, 250.0) == -1200.0
+    assert es.warp(pitch, 4000.0) == 1200.0
+    assert np.array_equal(
+        es.warp_many(pitch, np.array([0.0, 250.0, 500.0, 1000.0, 4000.0])),
+        np.array([-1200.0, -1200.0, -1200.0, 0.0, 1200.0]),
+    )
+    vol = [(800.0, -20.0), (2000.0, 0.0)]
+    assert es.warp(vol, 0.0) == -20.0
+    assert es.warp_many(vol, np.array([0.0, 400.0, 800.0])).tolist() == [-20.0, -20.0, -20.0]
+
+
+def test_forza_engine_selects_l3_for_exhaust_and_intake():
+    # FH1 0x824d688c/0x82bcb180 and FM4 0x823d388c/0x82a801f0: EngineAmbient=L0, Exhaust/Intake=L3
+    et_xml = (
+        b"<EngineTuning>"
+        b'<EngineSettings audio_rpm_idle="800" audio_rpm_redline="8000"/>'
+        b'<EngineAmbient><Upgrade L0="AMB_HT.xml"/></EngineAmbient>'
+        b'<EngineIntake><Upgrade L0="NA.xml" L1="NA.xml" L2="INT_L2_HT.xml" L3="INT_L3_HT.xml"/></EngineIntake>'
+        b'<Exhaust><Upgrade L0="NA.xml" L1="NA.xml" L2="NA.xml" L3="EXH_L3_HT.xml"/></Exhaust>'
+        b"</EngineTuning>"
+    )
+    ht_amb = (
+        b'<Soundbank name="AMB.fsb"><EngineAmbient>'
+        b'<Loop wavebankindex="0" rpm_min="2000" rpm_sample="3000" rpm_max="5000" volume="0.8"/>'
+        b"</EngineAmbient></Soundbank>"
+    )
+    ht_exh = (
+        b'<Soundbank name="EXH.fsb"><ExhaustL>'
+        b'<Loop wavebankindex="0" rpm_min="500" rpm_sample="900" rpm_max="3000" volume="1.0"/>'
+        b"</ExhaustL></Soundbank>"
+    )
+    ht_int = (
+        b'<Soundbank name="INT.fsb"><EngineIntake>'
+        b'<Loop wavebankindex="0" rpm_min="500" rpm_sample="1000" rpm_max="3000" volume="0.8"/>'
+        b"</EngineIntake></Soundbank>"
+    )
+
+    def _fake_decode(_fsb_path: Path, fsb, folder: Path, _vgm: Path) -> list[Path]:
+        folder.mkdir(parents=True, exist_ok=True)
+        out = []
+        for s in fsb.subsongs:
+            p = folder / f"{s.index:02d}_{s.name}.wav"
+            with wave.open(str(p), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(s.rate)
+                w.writeframes(struct.pack(f"<{s.samples}h", *([2000] * s.samples)))
+            out.append(p)
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        disc = _disc(
+            root / "fm4 disc 1.iso",
+            FM4,
+            1,
+            2,
+            files={
+                f"{ENGINES}/enginetuning.zip": _zip({"TST_Super_11_ET.xml": et_xml}),
+                f"{ENGINES}/harmonictuning.zip": _zip(
+                    {"AMB_HT.xml": ht_amb, "EXH_L3_HT.xml": ht_exh, "INT_L3_HT.xml": ht_int}
+                ),
+                f"{LOD1}/AMB.fsb": _fsb(["A0"]),
+                f"{LOD1}/EXH.fsb": _fsb(["E0"]),
+                f"{LOD1}/INT.fsb": _fsb(["I0"]),
+            },
+        )
+        with (
+            mock.patch.object(es, "_decoded", _fake_decode),
+            mock.patch.object(fa, "vgmstream_path", lambda _g: Path("vgmstream-cli.exe")),
+        ):
+            forza = es.forza_engine("TST_Super_11", "fm4", [disc], root / "cache")
+            assert forza["emissions"]["EngineAmbient"]["ht"] == "AMB_HT.xml"
+            assert forza["emissions"]["EngineAmbient"]["upgrade_level"] == "L0"
+            assert forza["emissions"]["Exhaust"]["ht"] == "EXH_L3_HT.xml"
+            assert forza["emissions"]["Exhaust"]["upgrade_level"] == "L3"
+            assert forza["emissions"]["EngineIntake"]["ht"] == "INT_L3_HT.xml"
+            assert forza["emissions"]["EngineIntake"]["upgrade_level"] == "L3"
+
+    # Fallback to L0 when an ET XML only defines L0
+    et_l0_only = fa.EngineTuning("x", "x.xml", {}, {}, {"Exhaust": {"L0": "ONLY_L0.xml"}}, b"")
+    assert es._resolve_upgrade_ht(et_l0_only, "Exhaust") == ("L0", "ONLY_L0.xml")
+
+
+def test_uniform_full_load_eliminates_slot0_throttle_cliff():
+    # Mirrors SAL_S7_04 / DOD_ChargerSRT8_12: throttle-only DSP curve with huge y0 -> y2 ratio
+    sbak, vsvh = _synthetic_bank(anc_vol_a=-2.0, anc_vol_b=-2.0)
+    t = np.arange(1024) / es.RATE
+    steady = np.sin(2 * np.pi * 125.0 * t) * 0.2
+    rpms = [900, 2200, 4200, 6000]
+    loops_a = [es.ForzaLoop(f"A{k}", rpms[k], 500, rpms[k] + 500, 0.8, es.RATE, steady) for k in range(4)]
+    loops_b = [es.ForzaLoop(f"B{k}", rpms[k], 500, rpms[k] + 500, 0.8, es.RATE, steady) for k in range(4)]
+    dsp_thr_only = fa.VolumeCurve(c_rpm=0.0, c_thr=1.0, x0=0.0, y0=0.10, x1=0.5, y1=0.35, x2=1.0, y2=0.80)
+    gcv_thr_only = fa.VolumeCurve(c_rpm=0.0, c_thr=1.0, x0=0.0, y0=0.50, x1=0.5, y1=0.60, x2=1.0, y2=0.80)
+    forza = {
+        "idle": 900.0,
+        "redline": 6000.0,
+        "et": "test_ET.xml",
+        "global_volume": gcv_thr_only,
+        "emissions": {
+            "EngineAmbient": {"ht": "A.xml", "bank": "A.fsb", "loops": loops_a, "dsp_volume": dsp_thr_only},
+            "Exhaust": {"ht": "B.xml", "bank": "B.fsb", "loops": loops_b, "dsp_volume": dsp_thr_only},
+        },
+        "missing": {},
+    }
+    built = es.build_sound(sbak, vsvh, forza, namespace=3, reserved=set(), tag="test")
+    for sn in ("A", "B"):
+        lps = built.report["sets"][sn]["loops"]
+        assert abs(lps[0]["dsp_gain"] - 0.8) < 1e-4
+        assert abs(lps[0]["gcv_gain"] - 0.8) < 1e-4
+        # Zero cliff between identical slot 0 and slot 1!
+        assert abs(lps[1]["effective_db"] - lps[0]["effective_db"]) < 0.15
+
+
+def test_slot0_rpm_min_cutoff_applied_only_when_other_set_covers_idle():
+    sbak, vsvh = _synthetic_bank()
+    t = np.arange(1024) / es.RATE
+    steady = np.sin(2 * np.pi * 125.0 * t) * 0.2
+    rpms_a = [2400, 3500, 4800, 6000]
+    rpms_b = [900, 2200, 4200, 6000]
+    # Case 1: A0 has rpm_min = 1800 > idle (800), while B0 covers idle (rpm_min = 500 <= 800)
+    loops_a = [
+        es.ForzaLoop(f"A{k}", rpms_a[k], 1800 if k == 0 else rpms_a[k] - 500, rpms_a[k] + 500, 0.8, es.RATE, steady)
+        for k in range(4)
+    ]
+    loops_b = [
+        es.ForzaLoop(f"B{k}", rpms_b[k], 500 if k == 0 else rpms_b[k] - 500, rpms_b[k] + 500, 0.8, es.RATE, steady)
+        for k in range(4)
+    ]
+    forza = {
+        "idle": 800.0,
+        "redline": 6000.0,
+        "et": "test_ET.xml",
+        "global_volume": fa.IDENTITY_VOLUME_CURVE,
+        "emissions": {
+            "EngineAmbient": {"ht": "A.xml", "bank": "A.fsb", "loops": loops_a},
+            "Exhaust": {"ht": "B.xml", "bank": "B.fsb", "loops": loops_b},
+        },
+        "missing": {},
+    }
+    built = es.build_sound(sbak, vsvh, forza, namespace=4, reserved=set(), tag="test")
+    assert built.report["curves"]["slot0_rpm_min"] == 1
+    new_bank = wb.Bank.parse(built.sbak)
+    sc = es.slot_curves(new_bank, built.vsvh)
+    xf_a0 = sc["A"][0][2]
+    xf_b0 = sc["B"][0][2]
+    # Set A slot 0 fades in from (1800, 0, Sine=1) to (2400, 255); silent at idle (800)
+    assert abs(xf_a0[0][0] - 1800.0) < 1e-3 and xf_a0[0][1] == 0.0 and xf_a0[0][2] == 1
+    assert es.curve_at(xf_a0, 800.0) == 0.0
+    assert es.curve_at(xf_a0, 2400.0) == 255.0
+    # Set B slot 0 stays active at idle (800)
+    assert es.curve_at(xf_b0, 800.0) == 255.0
+    # Pitch_main min of Set A reflects audible range (>= 1800 / 2400 = 0.75), not bogus 800 / 2400 = 0.33!
+    assert built.report["pitch"]["A"]["pitch_main"][0] >= 0.74
+    assert built.report["pitch_error"]["detune"] == 0.0
+
+    # Case 2: BOTH A0 and B0 have rpm_min > idle -> neither is muted so idle is never silent
+    loops_b_hi = [
+        es.ForzaLoop(f"B{k}", rpms_a[k], 1800 if k == 0 else rpms_a[k] - 500, rpms_a[k] + 500, 0.8, es.RATE, steady)
+        for k in range(4)
+    ]
+    forza_both = {
+        **forza,
+        "emissions": {**forza["emissions"], "Exhaust": {"ht": "B.xml", "bank": "B.fsb", "loops": loops_b_hi}},
+    }
+    built_both = es.build_sound(sbak, vsvh, forza_both, namespace=5, reserved=set(), tag="test")
+    assert built_both.report["curves"]["slot0_rpm_min"] == 0
+    sc_both = es.slot_curves(wb.Bank.parse(built_both.sbak), built_both.vsvh)
+    assert es.curve_at(sc_both["A"][0][2], 800.0) == 255.0
+    assert es.curve_at(sc_both["B"][0][2], 800.0) == 255.0
+
+
+def test_slot0_rpm_min_never_mutes_ai_mode_set_b():
+    # Mirrors SMA_ForTwo_12 on template 249 (idle=800, Set A covers idle, Set B rpm_min=846 > 800):
+    # Wwise AI mode (audio_mode=0xa34e9eb1) has Set B only and 0 Set A sounds -> AI B0 must stay 255 at idle!
+    sbak, vsvh = _synthetic_bank_with_ai()
+    t = np.arange(1024) / es.RATE
+    steady = np.sin(2 * np.pi * 125.0 * t) * 0.2
+    rpms_a = [800, 2200, 4200, 6000]
+    rpms_b = [1000, 2200, 4200, 6000]
+    loops_a = [es.ForzaLoop(f"A{k}", rpms_a[k], 500, rpms_a[k] + 500, 0.8, es.RATE, steady) for k in range(4)]
+    loops_b = [
+        es.ForzaLoop(f"B{k}", rpms_b[k], 846 if k == 0 else rpms_b[k] - 500, rpms_b[k] + 500, 0.8, es.RATE, steady)
+        for k in range(4)
+    ]
+    forza = {
+        "idle": 800.0,
+        "redline": 6000.0,
+        "et": "test_ET.xml",
+        "global_volume": fa.IDENTITY_VOLUME_CURVE,
+        "emissions": {
+            "EngineAmbient": {"ht": "A.xml", "bank": "A.fsb", "loops": loops_a},
+            "Exhaust": {"ht": "B.xml", "bank": "B.fsb", "loops": loops_b},
+        },
+        "missing": {},
+    }
+    built = es.build_sound(sbak, vsvh, forza, namespace=6, reserved=set(), tag="test")
+    # Only the Player Set B LayerCntr gets the cutoff (1), NOT the AI Set B LayerCntr!
+    assert built.report["curves"]["slot0_rpm_min"] == 1
+    new_bank = wb.Bank.parse(built.sbak)
+    objs = new_bank.by_id()
+    sw_b = objs[es.play_target(new_bank, struct.unpack_from("<I", built.vsvh, es.VSVH_EVENTS[1])[0])]
+    sw_map = dict(sw_b.info["switches"])
+    pl_layer = objs[sw_map[0x12E47F22][0]].info["layers"][0]
+    ai_layer = objs[sw_map[0xA34E9EB1][0]].info["layers"][0]
+    pl_idle_gains = [es.curve_at(pts, 800.0) for _cid, pts, _at in pl_layer["assoc"]]
+    ai_idle_gains = [es.curve_at(pts, 800.0) for _cid, pts, _at in ai_layer["assoc"]]
+    assert max(pl_idle_gains) == 0.0  # Player Set B muted below 846 rpm (Set A carries idle)
+    assert max(ai_idle_gains) == 255.0  # AI Set B stays full gain at idle!
+    assert built.report["pitch_error"]["detune"] == 0.0
+
+
+def test_seamless_removes_xma2_boundary_step_on_short_and_long_loops():
+    rate = 36000
+    for duration in (0.95, 2.4):  # both shorter than 1.1s (EngB_01463) and longer than 1.1s (Exh0_01006)
+        n = int(duration * rate)
+        t = np.arange(n) / rate
+        # Periodic 12 Hz engine idle (720 rpm) with harmonics + deliberate XMA2 boundary step at start/end
+        sig = 0.3 * np.sin(2 * np.pi * 12.0 * t + 0.7) + 0.15 * np.sin(2 * np.pi * 36.0 * t + 1.2)
+        sig[:128] *= np.linspace(0.0, 1.0, 128)  # cold-start MDCT ramp
+        sig[-1] = sig[0] + 0.35  # sharp XMA2 boundary truncation step
+        assert abs(sig[-1] - sig[0]) > 0.30
+
+        cut = es.seamless(sig, rate, 1.1, rpm=720.0)
+        assert len(cut) <= int(1.1 * rate)
+        res = es._peak_normalize(es.to_bank_rate(cut, rate))
+        pcm16 = np.clip(np.round(res * 32767), -32768, 32767).astype(int)
+        dec = wb.decode_ima_arrays(wb.encode_ima(pcm16), 1)[0].astype(np.float64) / 32768.0
+        wrap_jump = abs(float(dec[-1] - dec[0]))
+        assert wrap_jump < 0.02, f"duration={duration}s: wrap jump {wrap_jump:.4f} too large"
+
+
+def test_seamless_respects_short_max_seconds():
+    rate = 32000
+    t = np.arange(40000) / rate
+    sig = 0.4 * np.sin(2 * np.pi * 100.0 * t)
+    # Short max_seconds where default fade (0.06s = 1920) has 2*xf > cap (3200) must still respect max_seconds!
+    cut = es.seamless(sig, rate, max_seconds=0.1, rpm=1200.0)
+    assert 0 < len(cut) <= int(0.1 * rate)
+    assert abs(float(cut[-1] - cut[0])) < 0.05
+    # Very short cap (below XMA2 margin + 2*xf + block) still never exceeds cap
+    tiny = es.seamless(sig, rate, max_seconds=0.01)
+    assert len(tiny) <= int(0.01 * rate)

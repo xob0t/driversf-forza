@@ -471,20 +471,37 @@ def test_wav_writer_matches_the_sample_loop():
 
 def _seamless_reference(x, rate, max_seconds, fade=0.06):
     n = len(x)
-    if n <= max_seconds * rate:
-        return x
-    xf = int(fade * rate)
-    target = int(max_seconds * rate)
-    tail_ref = x[n - xf :]
-    best, best_len = -2.0, target
-    for length in range(max(xf * 2, target - rate // 10), target + 1):
-        seg = x[length - xf : length]
-        c = float(np.dot(seg, tail_ref) / (np.linalg.norm(seg) * np.linalg.norm(tail_ref) + 1e-12))
+    cap = int(max_seconds * rate)
+    if cap < 1:
+        return x[:0]
+    xf = min(int(fade * rate), cap // 3)
+    margin = max(engine_sound.XMA_FRAME_SAMPLES, xf)
+    if xf < 1 or n < margin + xf * 2 + 64:
+        return x[:cap]
+    s_hi = min(margin + 2 * engine_sound.XMA_FRAME_SAMPLES, n - xf * 2 - 64)
+    if s_hi > margin:
+        win = x[margin : s_hi + 1]
+        slope = np.abs(win - x[margin - 1 : s_hi])
+        start = margin + int(np.argmin(np.abs(win) + slope))
+    else:
+        start = margin
+    pre = x[start - xf : start]
+    end_lim = n - engine_sound.XMA_FRAME_SAMPLES if (n - start - engine_sound.XMA_FRAME_SAMPLES) >= xf * 2 + 64 else n
+    max_len = min(cap, end_lim - start)
+    if max_len < xf * 2:
+        return x[start : start + cap] if start + cap <= n else x[:cap]
+    search = min(max_len - xf * 2, max(rate // 10, max_len // 3))
+    lo = max(xf * 2, max_len - search)
+    body = x[start : start + max_len]
+    best, best_len = -2.0, max_len
+    for length in range(lo, max_len + 1):
+        seg = body[length - xf : length]
+        c = float(np.dot(seg, pre) / (np.linalg.norm(seg) * np.linalg.norm(pre) + 1e-12))
         if c > best:
             best, best_len = c, length
-    y = x[:best_len].copy()
+    y = body[:best_len].copy()
     w = np.sin(np.linspace(0, math.pi / 2, xf)) ** 2
-    y[best_len - xf :] = y[best_len - xf :] * (1 - w) + tail_ref * w
+    y[best_len - xf :] = y[best_len - xf :] * (1 - w) + pre * w
     return y
 
 
