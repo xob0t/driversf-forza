@@ -207,7 +207,9 @@ def fit(
             if f in gauges:
                 calibration[f] = calibrate_gauge(gauges[f], ticks.get(f), limits.get(f))
         else:
-            parked_params[f] = parked_gauge_param(f, ticks.get(f), limits)
+            p = parked_gauge_param(f, ticks.get(f), limits)
+            if p is not None:
+                parked_params[f] = p
     faces = 0
     if lod0:  # the face maps into interior_LOD0; main-carbin cabins have no digital_gauge
         for n, s in static.items():

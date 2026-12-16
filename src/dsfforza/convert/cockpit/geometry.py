@@ -928,6 +928,61 @@ def _step_fit_error(xs: list[tuple], ys: list[tuple], pivot: tuple, normal: tupl
     return max(math.dist(rotate_about(x, pivot, normal, deg), y) for x, y in zip(xs, ys))
 
 
+def _pose_cloud_error(
+    src: list[tuple],
+    dst: list[tuple],
+    pivot: tuple[float, float, float],
+    normal: tuple[float, float, float],
+    theta: float,
+) -> float:
+    """Mean nearest-point distance from `src` rotated by `theta` (radians) about
+    `(pivot, normal)` onto `dst` — the same geometric registration metric as `_turn_onto`."""
+    import numpy as np
+
+    pa = np.unique(np.round(np.array(src, dtype=np.float64), 6), axis=0) - np.array(pivot)
+    pb = np.unique(np.round(np.array(dst, dtype=np.float64), 6), axis=0) - np.array(pivot)
+    n = np.array(_norm(normal))
+    c, s = math.cos(theta), math.sin(theta)
+    turned = pa * c + np.cross(n, pa) * s + np.outer(pa @ n, n) * (1 - c)
+    d = ((turned[:, None, :] - pb[None, :, :]) ** 2).sum(axis=2)
+    return float(np.sqrt(d.min(axis=1)).mean())
+
+
+def _reordered_mid_fit(
+    order: list[carbin.Section],
+    normal: tuple[float, float, float],
+    pivots: list[tuple[float, float, float]],
+    thetas: list[float | None],
+    step_errs: list[float],
+) -> tuple[tuple[float, float, float], list[float]] | None:
+    """When `min->max` has a matched rigid rotation whose residual beats the worst
+    step error (e.g. FM4 EAG_Talon_98 boost where `mid` reverses vertex order),
+    compare the two pivot models' unordered cloud registration error across
+    `(min->mid, min->max)` and adopt `min->max` strictly when it lowers the residual."""
+    mm = _matched_pose_points(order[0], order[2])
+    if mm is None:
+        return None
+    th_mm, piv_mm = _plane_rotation(*mm, normal)
+    if piv_mm is None:
+        return None
+    err_mm = _step_fit_error(*mm, piv_mm, normal, th_mm)
+    if pivots and not (step_errs and max(step_errs) > err_mm):
+        return None
+    pts0, pts1, pts2 = (section_points(s) for s in order)
+    t2_a = _turn_onto(pts0, pts1, piv_mm, normal)
+    t2_b = _turn_onto(pts1, pts2, piv_mm, normal)
+    if not pivots:
+        return piv_mm, [t2_a, t2_b]
+    p1 = _mean(pivots)
+    t1_a = thetas[0] if thetas[0] is not None else _turn_onto(pts0, pts1, p1, normal)
+    t1_b = thetas[1] if thetas[1] is not None else _turn_onto(pts1, pts2, p1, normal)
+    c1 = _pose_cloud_error(pts0, pts1, p1, normal, t1_a) + _pose_cloud_error(pts0, pts2, p1, normal, t1_a + t1_b)
+    c2 = _pose_cloud_error(pts0, pts1, piv_mm, normal, t2_a) + _pose_cloud_error(
+        pts0, pts2, piv_mm, normal, t2_a + t2_b
+    )
+    return (piv_mm, [t2_a, t2_b]) if c2 < c1 else None
+
+
 def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
     """Pivot and dial normal from the poses of one needle (min, mid, max: the
     same mesh rotated about the pivot). Displacements are perpendicular to
@@ -953,18 +1008,10 @@ def fit_gauge(family: str, poses: dict[str, carbin.Section]) -> Gauge | None:
         if pivot is not None:
             pivots.append(pivot)
             step_errs.append(_step_fit_error(*m, pivot, normal, theta))
-    # If the mid pose has scrambled vertex ordering relative to min/max (FM4 EAG_Talon_98
-    # boost: min->mid/mid->max point error 13.2 mm vs min->max 0.0003 mm), derive the
-    # pivot from min->max and match the steps geometrically via _turn_onto.
     if len(order) == 3:
-        mm = _matched_pose_points(order[0], order[2])
-        if mm is not None:
-            th_mm, piv_mm = _plane_rotation(*mm, normal)
-            if piv_mm is not None:
-                err_mm = _step_fit_error(*mm, piv_mm, normal, th_mm)
-                if not pivots or (step_errs and max(step_errs) > 10.0 * max(err_mm, 1e-4)):
-                    pivots = [piv_mm]
-                    steps = [(a, b, None) for a, b, _ in steps]
+        alt = _reordered_mid_fit(order, normal, pivots, thetas, step_errs)
+        if alt is not None:
+            return Gauge(family, alt[0], normal, math.degrees(sum(alt[1])), poses["min"])
     if not pivots:
         return None
     pivot = _mean(pivots)
@@ -1241,9 +1288,13 @@ def eval_gauge_ticks(
     max_val: float,
 ) -> float:
     """Forza's analog gauge tick evaluator (FM4 0x82944320, FH1 0x82dd4bd0).
-    NumTicks == 0 returns linear (val - min_val) / (max_val - min_val); otherwise piecewise
-    linear over [(0.0, min_val), *ticks, (1.0, max_val)] with endpoint params clamped to
-    [-1, 1] and each segment fraction clamped to [0, 1]."""
+    NumTicks == 0 returns linear (val - min_val) / (max_val - min_val) (defensively
+    returning 0.0 when max_val == min_val instead of raw XEX fdivs NaN/inf).
+    Otherwise piecewise linear over [(0.0, min_val), *ticks, (1.0, max_val)] with
+    endpoint params clamped to [-1, 1] and segment fraction clamped to [0, 1] via PPC
+    fsel (FM4 0x829443e0..0x82944400, FH1 0x82dd4c90..0x82dd4cb0): on a zero-span
+    segment hi_v == lo_v, val > lo_v divides to +inf -> fsel 1.0, while val <= lo_v
+    divides to -inf or 0/0 NaN -> fsel 0.0."""
     if not ticks:
         return 0.0 if max_val == min_val else (val - min_val) / (max_val - min_val)
     lo_p, lo_v = 0.0, min_val
@@ -1258,7 +1309,10 @@ def eval_gauge_ticks(
     hi_p, hi_v = (1.0, max_val) if i == n else ticks[i]
     lo_p = max(-1.0, min(1.0, lo_p))
     hi_p = max(-1.0, min(1.0, hi_p))
-    t = 0.0 if hi_v == lo_v else max(0.0, min(1.0, (val - lo_v) / (hi_v - lo_v)))
+    if hi_v == lo_v:
+        t = 1.0 if val > lo_v else 0.0
+    else:
+        t = max(0.0, min(1.0, (val - lo_v) / (hi_v - lo_v)))
     return lo_p + t * (hi_p - lo_p)
 
 
@@ -1266,14 +1320,16 @@ def parked_gauge_param(
     family: str,
     ticks: list[tuple[float, float]] | None = None,
     limits: dict[str, float] | None = None,
-) -> float:
+) -> float | None:
     """Derived Forza idle/operating gauge parameter for undriven cockpit needles
     (CCar::UpdatePresentation FM4 0x82344c60..0x82344e5c / FH1 0x824d5df8..0x824d5ff4 ->
     SetAnalogGaugeInformation FM4 0x823a4548 / FH1 0x82dd4cc0).
+    Returns None when required engine gamedb fields are unavailable (distinguishing
+    missing DB rows from confirmed NA engines) so callers do not fabricate a pose.
     - fuel: full tank at spawn (FuelLoad=1.0 FM4 0x8281fe38, TuneGasTankFillMax=1.0 in
       PhysicsSettings.ini -> fuel_cur = fuel_max = Data_Engine.GasTankSize).
     - boost: idle intake gauge pressure 3.675 - 14.7 = -11.025 psi for forced-induction
-      cars (0.0 otherwise) over [-14.7, boost_max].
+      cars (0.0 for confirmed NA engines) over [-14.7, boost_max].
     - power: zero load at idle (0.0 HP).
     - slots 4..13 (oiltemp, oilpressure, watertemp, volt, gaugea..f): 0.0 (zero-initialized
       in CCarPresentation's ctor FM4 0x8294bd24 / FH1 0x82dda2e8 and never written)."""
@@ -1281,15 +1337,16 @@ def parked_gauge_param(
     raw = list(ticks or [])
     lim = limits or {}
     if fam == "fuel":
-        fuel_max = float(lim.get("fuel_max", 0.0))
-        if fuel_max > 0.0:
-            return eval_gauge_ticks(raw, fuel_max, 0.0, fuel_max)
-        return 1.0
+        fuel_max = lim.get("fuel_max")
+        if fuel_max is None or float(fuel_max) <= 0.0:
+            return None
+        return eval_gauge_ticks(raw, float(fuel_max), 0.0, float(fuel_max))
     if fam == "boost":
-        has_fi = bool(lim.get("has_forced_induction", 0.0))
+        if "has_forced_induction" not in lim or "boost_max" not in lim:
+            return None
+        has_fi = bool(lim["has_forced_induction"])
         val = (FORZA_IDLE_INTAKE_PSI - FORZA_ATMOS_PSI) if has_fi else 0.0
-        boost_max = float(lim.get("boost_max", 0.0))
-        return eval_gauge_ticks(raw, val, -FORZA_ATMOS_PSI, boost_max)
+        return eval_gauge_ticks(raw, val, -FORZA_ATMOS_PSI, float(lim["boost_max"]))
     if fam == "power":
         return eval_gauge_ticks(raw, 0.0, 0.0, 1.0)
     return 0.0

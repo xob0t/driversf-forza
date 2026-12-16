@@ -1884,6 +1884,13 @@ def test_park_mid_removed_and_eval_gauge_ticks_matches_forza():
     ticks_tes = [(-1.0, -200.0), (0.0, 0.0), (0.23, 32.0), (1.0, 267.0)]
     assert cockpit.eval_gauge_ticks(ticks_tes, 0.0, 0.0, 1.0) == 0.0
 
+    # Zero-span ticked segments match PPC fdivs + fsel (FM4 0x829443e0..0x82944400):
+    # val > lo_v -> +inf -> fsel 1.0 -> hi_p; val == lo_v -> 0/0 NaN -> fsel 0.0 -> lo_p;
+    # val < lo_v -> -inf -> fsel 0.0 -> lo_p.
+    assert cockpit.eval_gauge_ticks([(0.3, 1.0)], 2.0, 0.0, 1.0) == 1.0
+    assert abs(cockpit.eval_gauge_ticks([(0.3, 1.0)], 1.0, 0.0, 1.0) - 0.3) < 1e-9
+    assert cockpit.eval_gauge_ticks([(0.3, 0.0)], -1.0, 0.0, 1.0) == 0.0
+
 
 def test_forza_dial_limits_fuel_and_boost_and_parked_param():
     import sqlite3
@@ -1961,10 +1968,21 @@ def test_forza_dial_limits_fuel_and_boost_and_parked_param():
 
         na = cockpit.forza_dial_limits("NA_Car", [db])
         assert na["fuel_max"] == 55.0 and na["has_forced_induction"] == 0.0 and na["boost_max"] == 0.0
+        assert abs(cockpit.parked_gauge_param("boost", [], na) - 1.0) < 1e-9
         assert cockpit.parked_gauge_param("oiltemp", [], na) == 0.0
         assert cockpit.parked_gauge_param("watertemp", [], na) == 0.0
         assert cockpit.parked_gauge_param("volt", [], na) == 0.0
         assert cockpit.parked_gauge_param("power", [(0.0, 0.0), (1.0, 1000.0)], na) == 0.0
+
+        # Missing engine DB row (e.g. DLC car queried against disc-only FM4 DB) returns None
+        # instead of silently falling back to full fuel or a confirmed NA engine.
+        missing = cockpit.forza_dial_limits("AUD_2_SportQuattro_86", [db])
+        assert missing == {}
+        assert cockpit.parked_gauge_param("fuel", [(0.0, 0.0), (1.0, 300.0)], missing) is None
+        assert cockpit.parked_gauge_param("fuel", [], missing) is None
+        assert cockpit.parked_gauge_param("boost", [], missing) is None
+        assert cockpit.parked_gauge_param("boost", [(0.0, -11.0), (1.0, 15.0)], missing) is None
+        assert cockpit.parked_gauge_param("power", [(0.0, 0.0), (1.0, 1000.0)], missing) == 0.0
 
 
 def test_parked_needle_rotates_linearly_and_handles_non_rotating_sliding_gauge():

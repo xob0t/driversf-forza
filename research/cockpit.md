@@ -505,10 +505,10 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
      `vm1-20261216-171644` on `BMW_2002Turbo_73`, `BUI_RegalGNX_87`,
      `BMW_M5E39_03`, `BMW_M5_12`, `FOR_GT_05`, closes #504):**
      - **Fuel (`idx 2`, 479/703 non-stub roster cockpits: 91 ticked, 388 unticked):**
-       `Data_Engine.GasTankSize` is loaded unmodified into `CEngine+0x760`
-       (`CCarDynamics+0x8a4` = `GetMaxFuel()`, `FM4 0x8289eff0 -> 0x82819f08 /
-       0x822c6f60`; `FH1 0x82becbb8 -> 0x82d1d830`; 0/479 missing across merged
-       gamedbs). `CEngine::Initialize` (`FM4 0x8281a650..0x8281a670`) sets
+       `Data_Engine.GasTankSize` is loaded unmodified into `CEngine+0x760` /
+       `CCarDynamics+0x8a4` in FM4 (`0x8289eff0 -> 0x82819f08 / 0x822c6f60`) and
+       `CEngine+0x764` / `CCarDynamics+0x8a8` in FH1 (`0x82becbb8 -> 0x82d1d830`,
+       `GetMaxFuel()`; 0/479 missing across merged gamedbs). `CEngine::Initialize` (`FM4 0x8281a650..0x8281a670`) sets
        `fuel_cur = fuel_init = (TuneGasTankFillMin + FuelLoad ×
        (TuneGasTankFillMax - TuneGasTankFillMin)) × fuel_max`, with default
        `FuelLoad = 1.0` (`FM4 0x8281fe38..0x8281fe54`) and `PhysicsSettings.ini`
@@ -526,8 +526,10 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
      - **Boost (`idx 3`, 60/703 non-stub cockpits: 36 ticked, 24 unticked; 60/60
        have stock forced induction):**
        `CCar::UpdatePresentation` (`FM4 0x82344c98..0x82344da0`, `FH1
-       0x824d5e30..0x824d5f38`) subtracts `14.7 psi` (`FM4 0x82008db0 / 0x820cf79c`,
-       `FH1 0x822368a4`) from absolute intake pressure:
+       0x824d5e30..0x824d5f38`) subtracts `14.7 psi` (`FM4 0x82008db0` in
+       `UpdatePresentation` / `0x820cf79c` in `GetMaxBoost`, `FH1 0x82006c74` in
+       `UpdatePresentation` / `0x822368a4` in `GetMaxBoost`) from absolute intake
+       pressure:
        - `minVal = vt[0x1a4]() - 14.7 = 0.0 - 14.7 = -14.7 psi` (`FM4 0x828b7588`,
          `FH1 0x82b72fe8`).
        - `maxVal = GetMaxBoost() - 14.7` (`FM4 0x822c7228`, `FH1 0x82d23568`):
@@ -541,10 +543,12 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
          × (π/30)`.
        - `val = boost_cur`: at idle (`throttle = 0.0`), both `CTurbo::Update`
          (`FM4 0x82305d08 -> 0x82305eb8`, `FH1 0x82d2b920 -> 0x82d2bad4`, blow-off
-         valve open) and `CSupercharger::Update` (`FM4 0x82305c78`, using
-         `CEngine+0x73c = 3.675` set at `FM4 0x8281a004` / `FH1 0x82d26974`) drive
-         absolute intake pressure to **`3.675 psi`** (0.25 atm -> **`-11.025 psi`**
-         gauge; NA cars pass `0.0` at `FM4 0x82344ccc` / `FH1 0x824d5e64`).
+         valve open) and `CSupercharger::Update` (`FM4 0x82305c78`, reading
+         `3.675` stored to `CEngine+0x73c` at `FM4 0x8281a004` and `CEngine+0x740`
+         at `FH1 0x82d26974`) drive absolute intake pressure to **`3.675 psi`**
+         (0.25 atm -> **`-11.025 psi`** gauge; confirmed NA cars pass `0.0` at
+         `FM4 0x82344ccc` / `FH1 0x824d5e64`, while missing engine DB rows return
+         `None` so callers never guess NA or full fuel).
          Turn 10's own `CarAttribs.xml` vacuum+boost ticks confirm `-11.0 psi` as
          the exact idle mark (`fh1/BMW_2002Turbo_73` `(0.19, -11.0)`,
          `fm4/SAA_99Turbo_78` `(0.115, -11.0)`, `fm4/VOL_242Turbo_83` `(0.16, -11.0)`,
@@ -554,7 +558,7 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
          `FOR_GT_05` `0.124`, `BUI_RegalGNX_87` `0.123`) and unticked dials
          (`KOE_CCXR_09`, `AUD_2_SportQuattro_86`, `GMC_Typhoon_93`, ...), it lands
          directly on Forza's idle vacuum reading (`param = -0.0025..0.1887`,
-         median `0.0993`).
+         median `0.0977`).
      - **Power (`idx 14`, 4/703 non-stub cockpits, all ticked: `fh1/BUG_VeyronSS_11`,
        `fh1/SSC_UltimateAero_10`, `fm4/BUG_Veyron_09`, `fm4/TES_RoadsterS_11`):**
        At idle zero load (`power_cur = 0.0 HP`), all 4 cars include `(0.0, 0.0)` in
@@ -566,18 +570,20 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
        sliding fuel ribbon -> `fuel_max`, and `fh1/LAM_ReventonRoadster_09` origin
        dummy box). Also fixes `fit_gauge` on `fm4/EAG_Talon_98` `boost` (header
        `MaxRotation = 0`, `mid` pose vertex order reversed relative to `min`/`max`:
-       13.2 mm vs 0.0003 mm point error -> using `min->max` pivot + `_turn_onto`
-       recovers the true `-88.55°` CCW sweep, 0/543 `>5 mm` mismatches across the
-       721-car roster).
+       13.2 mm vs 0.0003 mm point error -> comparing unordered cloud registration
+       error between `min->mid`/`mid->max` (`15.6 mm`) and `min->max` (`0.002 mm`)
+       with zero thresholds recovers the true `-88.55°` CCW sweep, 0/543 `>5 mm`
+       mismatches across the 721-car roster).
      - **Roster & vanilla DSF check (721 cached cars, 703 non-stub cockpits):**
        Only `tach` (535), `speed` (531), `fuel` (479), `boost` (60), and `power`
        (4) exist as animated needle sections (`oil`/`water`/`temp`/`volt` are
        baked static into Forza's `interior`, 0 animated sections; vanilla DSF
-       kind-1 interiors likewise drive only UPVH gauge ids `1`/`2` — 125 tach,
-       143 speed across 147 interiors — and bake static 3D operating needles into
-       the cabin, e.g. vanilla `142` Sport Quattro and `229` Skyline GT-R).
-       Replacing `PARK_MID` moves **519 undriven needles across 480 unique cars**
-       (`fuel`: 477/479, median `42.5°`, max `134.3°`; `boost`: 42/60, median
+       kind-1 interiors likewise drive only UPVH gauge ids `1`/`2` — 144 speed,
+       126 tach, 0 other IDs across 147 non-trailer interiors — and bake static
+       3D operating needles into the cabin, e.g. vanilla `142` Sport Quattro and
+       `229` Skyline GT-R). Replacing `PARK_MID` moves **519 undriven needles
+       across 480 unique cars** (`fuel`: 477/479, actual `mid`-mesh angular delta
+       median `42.6°`, max `149.5°` on `FOR_1_Fusion_11`; `boost`: 42/60, median
        `11.4°`, max `51.8°` on `BMW_2002Turbo_73`; `power`: 0/4; 0 out-of-range
        params).
 3. **Needle animation & carbin header `Gauges` table (`FM4 0x8236fed8 -> 0x8236ff50`,
