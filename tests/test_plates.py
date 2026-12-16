@@ -449,3 +449,41 @@ def test_lod_depths_filter_drops_nothing_the_map_draws():
         kept = [tris[i] for i in P.window_triangles(corners, end, *window)]
         assert len(kept) < len(tris)
         _same_depth_map(P.depth_map(kept, end, *window), P.depth_map(tris, end, *window))
+
+
+def test_forza_mesh_keeps_forza_quad_size():
+    # Forza numberplate quads use their own dimensions rather than scaling host.size up to 1.3x
+    # (e.g. KEN_T440_12 front 0.40 x 0.22 m on a 0.26 x 0.12 m host, BUS_TOUR_12 rear 0.46 x 0.24 m).
+    host = P.HostPlate("front", (0.0, 0.5, 2.0), (0.256, 0.123), (0, 0), 2)
+    q = [
+        [(-0.20, 0.40, 2.0), (0.20, 0.40, 2.0), (0.20, 0.62, 2.0)],
+        [(-0.20, 0.40, 2.0), (0.20, 0.62, 2.0), (-0.20, 0.62, 2.0)],
+    ]
+    plate = P.plan_end([], "front", host, 0.5, 0.0, 0.6, forza_mesh=(1, q, "bumperFa"))
+    assert plate.source == "forza-mesh"
+    assert abs(plate.size[0] - 0.40) < 1e-6 and abs(plate.size[1] - 0.22) < 1e-6
+
+
+def test_host_size_not_clamped_above_0_45():
+    # Vanilla 246 (Bus 01) carries a genuine 0.460 x 0.230 m rear plate.
+    host = P.HostPlate("rear", (0.0, 0.5, -2.0), (0.46, 0.23), (0, 0), 2)
+    plate = P.plan_end(rear_quad(-0.8, 0.8, 0.1, 0.9, -2.0), "rear", host, 0.5, 0.0, 0.9)
+    assert abs(plate.size[0] - 0.46) < 1e-6 and abs(plate.size[1] - 0.23) < 1e-6
+
+
+def test_bend_max_reaches_vanilla_half_bend():
+    # Vanilla 158 ('68 Camaro) front plate turns 23.65 deg between halves (tan(11.825 deg) = 0.2094).
+    assert P.BEND_MAX == 0.21
+    host = P.HostPlate("front", (0.0, 0.4, 2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(curved_bumper(4.0), "front", host, 0.4, 0.0, 0.6)
+    assert plate.source == "host" and abs(plate.bend - 0.21) < 1e-6, plate
+
+
+def test_lamp_beside_measured_reach():
+    pocket = P.Pocket((0.0, 0.6), (0.50, 0.16), ("wall", "wall", "wall", "wall"), 0.0, 1.0, (0.03, 0.03, 0.03, 0.03))
+    # Side lamp 1.3 cm outside left wall (Firebird 77) and upper lamp 2.7 cm above top wall match.
+    assert P.lamp_beside(pocket, [(-0.28, -0.263, 0.55, 0.65)])
+    assert P.lamp_beside(pocket, [(-0.10, 0.10, 0.707, 0.72)])
+    # Distant unlit pockets (dx = 3.8 cm or dy = 7.5 cm) do not match.
+    assert not P.lamp_beside(pocket, [(-0.32, -0.288, 0.55, 0.65)])
+    assert not P.lamp_beside(pocket, [(-0.10, 0.10, 0.755, 0.77)])

@@ -211,7 +211,7 @@ def forza_plates(body, place, ground, hp) -> dict:
         lamps = pm.plate_lamps(body, end, place, z_mid)
         mesh = pm._forza_mesh(body, end, place, z_mid)
         kind, centre, size = "none", None, None
-        base = hplate.size if hplate is not None and 0.15 < hplate.size[0] <= 0.45 else pm.DEFAULT_SIZE
+        base = hplate.size if hplate is not None else pm.VANILLA_MIN_PLATE
         usable = pm.usable_pockets(found)
         if lamps and end in pm.POCKET_ENDS:
             prior = pm.lamp_height(lamps, hplate.size[1] if hplate is not None else base[1])
