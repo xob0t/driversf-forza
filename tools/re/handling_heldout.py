@@ -63,7 +63,7 @@ F_LIMITS = (0.1, 0.15, 0.22, 0.3, 0.5, math.inf)
 FEEL_CONFIGS = (("host", 1, None),) + tuple(
     (f"{n} hosts, {'any' if y is None else y} years", n, y) for n in (3, 4, 5) for y in (5, 10, 15, 20, None)
 )
-SHIPPED_FEEL = "3 hosts, 10 years"
+SHIPPED_FEEL = "5 hosts, 20 years"
 MARGIN = (0.05, 0.10)  # RULES: a rule other than H where it beats the host by 0.05 and 10%
 
 
@@ -498,13 +498,36 @@ class Study:
         )
         t0 = time.time()
         cache = REPO / "out" / "handling-heldout.pickle"
+        fp = self._cache_fingerprint(scope)
+        loaded = None
         if self.reuse and cache.exists():
-            outer_vals, outer_feel, inner = pickle.loads(cache.read_bytes())
+            try:
+                raw = pickle.loads(cache.read_bytes())
+                if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == fp:
+                    loaded = raw[1]
+            except (OSError, pickle.UnpicklingError, ValueError):
+                loaded = None
+        if loaded is not None:
+            outer_vals, outer_feel, inner = loaded
         else:
             outer_vals, outer_feel, inner = self._folds(scope, t0)
             cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_bytes(pickle.dumps((outer_vals, outer_feel, inner)))
+            cache.write_bytes(pickle.dumps((fp, (outer_vals, outer_feel, inner))))
         self._report(scope, outer_vals, outer_feel, inner)
+
+    def _cache_fingerprint(self, scope: list[int], pairs: list[tuple[int, str]] | None = None) -> dict:
+        """Invalidate out/handling-heldout.pickle whenever active rules, F_LIMIT, feel donor
+        counts, active pair subset, or scored parameter scope change."""
+        active_pairs = [(p.sid, p.media) for p in self.pairs] if pairs is None else list(pairs)
+        return {
+            "version": 3,
+            "scope": scope,
+            "f_limit": D.F_LIMIT,
+            "feel_donor_count": D.FEEL_DONOR_COUNT,
+            "feel_year_window": D.FEEL_YEAR_WINDOW,
+            "rules": sorted(D.RULES.items()),
+            "pairs": sorted(active_pairs),
+        }
 
     def _folds(self, scope: list[int], t0: float) -> tuple[dict, dict, dict]:
         outer_vals = {p.sid: self.rule_values(p, frozenset(), scope) for p in self.pairs}
@@ -800,8 +823,17 @@ class Study:
             self._truth_sims = [S.metrics(S.accessor(self.truth(p))) for p in self.pairs]
         return self._truth_sims
 
-    def _feel_neighbors(self, ctx: D.Context, p: Pair, excl: frozenset[int], n: int, years: int | None) -> list[dict]:
-        if n <= 1 or ctx.family:
+    def _feel_neighbors(
+        self,
+        ctx: D.Context,
+        p: Pair,
+        excl: frozenset[int],
+        n: int,
+        years: int | None,
+        *,
+        keep_family: bool = True,
+    ) -> list[dict]:
+        if n <= 1 or (keep_family and ctx.family):
             return [ctx.host]
         fleet = self.fold_fleet(excl | p.group)
         order = [i for i in p.order if i in fleet]
@@ -1177,10 +1209,23 @@ class Study:
             rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
             mr = statistics.median(D.value(r["params"], 355) / D.value(r["params"], 18) for r in rows)
             ratios_med.append(mr)
-            eng_ship = D.feel_donor(ctx, D.FEEL_GROUPS["engine"])
-            eng_nest = D.feel_donor(
-                dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), fn, fyears)),
-                D.FEEL_GROUPS["engine"],
+            # Explicit legacy 3h/10y neighbors (independent of handling_dsf.FEEL_DONOR_COUNT/FEEL_YEAR_WINDOW;
+            # family hosts keep ctx.host, matching build()).
+            eng_ship = (
+                ctx.host
+                if ctx.family
+                else D.feel_donor(
+                    dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), 3, 10)),
+                    D.FEEL_GROUPS["engine"],
+                )
+            )
+            eng_nest = (
+                ctx.host
+                if ctx.family
+                else D.feel_donor(
+                    dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), fn, fyears)),
+                    D.FEEL_GROUPS["engine"],
+                )
             )
             drv = ctx.drive_donor or ctx.host
             cand = D.candidates(ctx, 355, {0: p.car.mass, 18: p18})
@@ -1239,10 +1284,23 @@ class Study:
             best_lim, _, (_, fn, fyears) = nested[p.sid]
             rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
             mr = statistics.median(D.value(r["params"], 358) / D.value(r["params"], 18) for r in rows)
-            eng_ship = D.feel_donor(ctx, D.FEEL_GROUPS["engine"])
-            eng_nest = D.feel_donor(
-                dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), fn, fyears)),
-                D.FEEL_GROUPS["engine"],
+            # Explicit legacy 3h/10y neighbors (independent of handling_dsf.FEEL_DONOR_COUNT/FEEL_YEAR_WINDOW;
+            # family hosts keep ctx.host, matching build()).
+            eng_ship = (
+                ctx.host
+                if ctx.family
+                else D.feel_donor(
+                    dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), 3, 10)),
+                    D.FEEL_GROUPS["engine"],
+                )
+            )
+            eng_nest = (
+                ctx.host
+                if ctx.family
+                else D.feel_donor(
+                    dataclasses.replace(ctx, neighbors=self._feel_neighbors(ctx, p, frozenset(), fn, fyears)),
+                    D.FEEL_GROUPS["engine"],
+                )
             )
             drv = ctx.drive_donor or ctx.host
             cand = D.candidates(ctx, 358, {0: p.car.mass, 18: p18})
@@ -1307,9 +1365,10 @@ class Study:
             best_lim = nested[p.sid][0]
             cand = D.candidates(ctx, 509, {0: p.car.mass})
             hv = cand["H"]
+            nbs3 = self._feel_neighbors(ctx, p, frozenset(), 3, 10, keep_family=False)
             preds["host x mass (M)"].append(cand.get("M", hv))
             preds["host (H)"].append(hv)
-            preds["3-host median (N)"].append(cand.get("N", hv))
+            preds["3-host median (N)"].append(statistics.median(D.value(nb["params"], 509) for nb in nbs3))
             preds["fleet shift (F)"].append(self.f_values(ctx, 509, hv)[best_lim])
             preds["fleet pred (A)"].append(cand.get("A", hv))
             preds["fleet median"].append(statistics.median(D.value(r["params"], 509) for r in ctx.model.rows))
@@ -1328,13 +1387,385 @@ class Study:
         print("pairs with v60 < 0.90 x p160:", stalls)
         self.out["drag"] = {"params_48": p48, "sim": beh, "stalls_90pct": stalls}
 
+    def _build_zero_leakage_vo3d(
+        self,
+        idx: int,
+        p: Pair,
+        p18: float,
+        boxes: list[tuple[float, float, float]],
+        cog_res_all: list[float],
+        excl: frozenset[int],
+        *,
+        f_lim: float,
+        fn: int,
+        fy: int | None,
+        eff: dict[int, str],
+        p355_r: str,
+        p358_r: str,
+    ) -> dict[int, float]:
+        """Assemble one VO3D using only data outside `excl | p.group` (zero leakage)."""
+        hide = excl | p.group
+        ctx = self.context(p, excl)
+        scales = self.fold_scales(hide)
+        nbs = self._feel_neighbors(ctx, p, excl, fn, fy)
+        c2 = dataclasses.replace(ctx, neighbors=nbs, scales=scales)
+        merged = dict(ctx.base)
+        merged[0] = p.car.mass
+        merged[42] = p.car.redline
+        merged[160] = H.dsf_top_speed(p.car)
+        merged[298] = p.car.steer_max_angle
+        merged[360] = p.car.drive_radius
+        merged[392] = p.car.wheelbase
+        merged[516] = p.car.shift_time
+        rels, reverse, p361 = H.dsf_gearbox(p.car)
+        merged[361], merged[275], merged[282] = p361, reverse, float(len(rels))
+        for i, r in enumerate(rels):
+            merged[276 + i] = r
+        for j, ipid in enumerate(INERTIA):
+            ks = [D.value(self.truth(q), ipid) / boxes[k][j] for k, q in enumerate(self.pairs) if q.sid not in hide]
+            merged[ipid] = statistics.median(ks) * boxes[idx][j]
+        cog_off = statistics.median(r for k, r in enumerate(cog_res_all) if self.pairs[k].sid not in hide)
+        cy = self.fleet[p.sid]["hub_y"] + p.car.cm_height - p.car.drive_radius + cog_off
+        merged[30] = cy
+        if 599 in ctx.base:
+            merged[599] = cy
+        w_fold = self.w_rows(hide)
+        lo, hi = self.bounds(w_fold)
+        fw = min(max(p.car.front_weight, lo), hi)
+        merged[32] = self.fleet[p.sid]["axle_mid"] + (fw - 0.5) * p.car.wheelbase
+        merged[18] = p18
+        mr = p.car.mass / D.value(ctx.base, 0)
+        for pid, rule in eff.items():
+            hv = D.value(ctx.base, pid)
+            if rule == "M" and hv > 0:
+                merged[pid] = hv * mr
+            elif rule == "F":
+                log, beta = ctx.model.coefficients(pid)
+                d = sum(bi * (xn - xh) for bi, xn, xh in zip(beta, ctx.specs.x(), ctx.host_specs.x()))
+                merged[pid] = (
+                    hv * math.exp(max(-f_lim, min(f_lim, d))) if (log and hv > 0) else (hv + d if not log else hv)
+                )
+            elif rule == "A":
+                merged[pid] = ctx.model.predict(pid, ctx.specs)
+            elif rule == "W" and pid in D.WEIGHT_BALANCE:
+                a_, b_ = self.line(w_fold, pid)
+                merged[pid] = a_ + b_ * fw
+            else:
+                merged[pid] = hv
+        if fn > 1 and not ctx.family:
+            for gpids in D.FEEL_GROUPS.values():
+                donor = D.feel_donor(c2, gpids)
+                if donor["id"] != ctx.host["id"]:
+                    for pid in gpids:
+                        if pid != 298 and eff.get(pid, "H") == "H":
+                            merged[pid] = D.value(donor["params"], pid)
+        drv = ctx.drive_donor or ctx.host
+        p18_d = D.value(drv["params"], 18)
+        p18_h = D.value(ctx.host["params"], 18)
+        if p355_r == "R":
+            ratios = [
+                D.value(r["params"], 355) / D.value(r["params"], 18)
+                for r in ctx.model.rows
+                if D.value(r["params"], 18) > 0
+            ]
+            merged[355] = statistics.median(ratios) * p18
+        elif p355_r == "A":
+            merged[355] = ctx.model.predict(355, ctx.specs)
+        elif p355_r == "donor_x_p18" and p18_d > 0:
+            merged[355] = D.value(drv["params"], 355) * p18 / p18_d
+        elif p355_r == "H":
+            merged[355] = D.value(ctx.base, 355)
+        elif p355_r == "medoid":
+            eng = ctx.host if ctx.family else D.feel_donor(c2, D.FEEL_GROUPS["engine"])
+            merged[355] = D.value(eng["params"], 355)
+        if p358_r == "donor_x_p18" and p18_d > 0:
+            merged[358] = D.value(drv["params"], 358) * p18 / p18_d
+        elif p358_r == "host_x_p18" and p18_h > 0:
+            merged[358] = D.value(ctx.host["params"], 358) * p18 / p18_h
+        if ctx.drive_donor is not None and ctx.drive_donor["id"] != ctx.host["id"]:
+            for pid in D.DRIVE_GROUP:
+                merged[pid] = D.value(ctx.drive_donor["params"], pid)
+        elif p.car.drive == "FWD":
+            merged[371] = 1.0
+        elif p.car.drive == "RWD":
+            merged[371] = 0.0
+        return merged
+
+    def _nested_combined_choices(
+        self, boxes: list[tuple[float, float, float]], cog_res_all: list[float]
+    ) -> dict[int, dict]:
+        """Strictly out-of-fold nested selection of EVERY combined-pipeline choice inside each
+        outer fold o (using only the 47 inner pairs and fleets excluding o.group | p.group):
+        F_LIMIT, feel-donor config (n, years), the 14 decoded non-set GROUPS table rules
+        (with inner-fold handling_sim 60-100 check for p369 F vs A), and the p355 rule
+        (both best-MAD over candidates and with the 10%-vs-H table gate)."""
+        non_set_pids = (1, 2, 13, 40, 183, 184, 186, 345, 366, 367, 368, 369, 505, 509)
+        p355_cands = ("R", "H", "medoid", "donor_x_p18", "A")
+        cfg_by_name = {c[0]: c for c in FEEL_CONFIGS}
+        tp_rows = self._tp_data()
+        truth_sims = self._truth_sim()
+        choices: dict[int, dict] = {}
+        counts = {
+            "f_limit": {},
+            "feel": {},
+            "p369_sim": {},
+            "p355_best": {},
+            "p355_gated": {},
+            "rules": {pid: {} for pid in non_set_pids},
+        }
+        for o in self.pairs:
+            lim_errs: dict[float, list[float]] = {lim: [] for lim in F_LIMITS}
+            feel_errs: dict[str, list[float]] = {c[0]: [] for c in FEEL_CONFIGS}
+            pid_errs: dict[int, dict[str, list[float]]] = {pid: {} for pid in non_set_pids}
+            inner_data = []
+            for p_idx, p in enumerate(self.pairs):
+                if p.sid == o.sid or p.sid in o.group:
+                    continue
+                hide = o.group | p.group
+                train_tp = [r for r in tp_rows if r[0].sid not in hide and D.value(self.truth(r[0]), 282) > 1.5]
+                c_tp = self._ols_tp(train_tp)
+                p18_in = math.exp(c_tp[0] + c_tp[1] * tp_rows[p_idx][1] + c_tp[2] * tp_rows[p_idx][2])
+                ctx = self.context(p, o.group)
+                scales = self.fold_scales(hide)
+                truth = self.truth(p)
+                mr = p.car.mass / D.value(ctx.base, 0)
+                for pid in non_set_pids:
+                    hv = D.value(ctx.base, pid)
+                    pid_errs[pid].setdefault("H", []).append(self.err(pid, hv, truth, scales))
+                    mv = hv * mr if hv > 0 else hv
+                    pid_errs[pid].setdefault("M", []).append(self.err(pid, mv, truth, scales))
+                    pid_errs[pid].setdefault("A", []).append(
+                        self.err(pid, ctx.model.predict(pid, ctx.specs), truth, scales)
+                    )
+                    for lim, val in self.f_values(ctx, pid, hv).items():
+                        e = self.err(pid, val, truth, scales)
+                        pid_errs[pid].setdefault(f"F@{lim}", []).append(e)
+                        if pid in (13, 369):
+                            lim_errs[lim].append(e)
+                    if pid in D.WEIGHT_BALANCE:
+                        pid_errs[pid].setdefault("W", []).append(
+                            self.err(pid, self.w_value(pid, p, o.group), truth, scales)
+                        )
+                for cname, fe in self.feel_errors(p, o.group, scales).items():
+                    feel_errs[cname].append(fe)
+                inner_data.append((p_idx, p, p18_in, ctx, scales, truth))
+
+            best_lim = min(F_LIMITS, key=lambda lim: statistics.mean(lim_errs[lim]))
+            counts["f_limit"][best_lim] = counts["f_limit"].get(best_lim, 0) + 1
+            best_feel_name = min(feel_errs, key=lambda c: statistics.mean(feel_errs[c]))
+            counts["feel"][best_feel_name] = counts["feel"].get(best_feel_name, 0) + 1
+            _, fn, fy = cfg_by_name[best_feel_name]
+
+            rules: dict[int, str] = {}
+            for pid in non_set_pids:
+                mh = statistics.mean(pid_errs[pid]["H"])
+                cands = {
+                    "M": statistics.mean(pid_errs[pid]["M"]),
+                    "F": statistics.mean(pid_errs[pid][f"F@{best_lim}"]),
+                    "A": statistics.mean(pid_errs[pid]["A"]),
+                }
+                if "W" in pid_errs[pid]:
+                    cands["W"] = statistics.mean(pid_errs[pid]["W"])
+                best_r = min(cands, key=cands.get)
+                pick = best_r if (mh - cands[best_r] >= MARGIN[0] and mh - cands[best_r] >= MARGIN[1] * mh) else "H"
+                rules[pid] = pick
+                counts["rules"][pid][pick] = counts["rules"][pid].get(pick, 0) + 1
+
+            p355_errs: dict[str, list[float]] = {k: [] for k in p355_cands}
+            for _p_idx, p, p18_in, ctx, scales, truth in inner_data:
+                rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
+                mr355 = statistics.median(D.value(r["params"], 355) / D.value(r["params"], 18) for r in rows)
+                drv = ctx.drive_donor or ctx.host
+                p18_d = D.value(drv["params"], 18)
+                nbs = self._feel_neighbors(ctx, p, o.group, fn, fy)
+                eng = (
+                    ctx.host
+                    if ctx.family
+                    else D.feel_donor(dataclasses.replace(ctx, neighbors=nbs), D.FEEL_GROUPS["engine"])
+                )
+                vals355 = {
+                    "R": mr355 * p18_in,
+                    "H": D.value(ctx.base, 355),
+                    "medoid": D.value(eng["params"], 355),
+                    "donor_x_p18": D.value(drv["params"], 355) * p18_in / p18_d
+                    if p18_d > 0
+                    else D.value(ctx.base, 355),
+                    "A": ctx.model.predict(355, ctx.specs),
+                }
+                for k, v in vals355.items():
+                    p355_errs[k].append(self.err(355, v, truth, scales))
+            p355_means = {k: statistics.mean(v) for k, v in p355_errs.items()}
+            p355_best = min(p355_means, key=p355_means.get)
+            p355_gated = (
+                p355_best
+                if (
+                    p355_best != "H"
+                    and p355_means["H"] - p355_means[p355_best] >= MARGIN[0]
+                    and p355_means["H"] - p355_means[p355_best] >= MARGIN[1] * p355_means["H"]
+                )
+                else "H"
+            )
+            counts["p355_best"][p355_best] = counts["p355_best"].get(p355_best, 0) + 1
+            counts["p355_gated"][p355_gated] = counts["p355_gated"].get(p355_gated, 0) + 1
+
+            # Inner-fold handling_sim 60-100 check for p369 (F vs A) strictly on the 47 inner pairs.
+            p369_pick = rules[369]
+            if rules[369] in ("A", "F"):
+                e_a, e_f = [], []
+                for p_idx, p, p18_in, _ctx, _scales, _truth in inner_data:
+                    rv = truth_sims[p_idx].get("60-100")
+                    if rv is None or rv <= 0:
+                        continue
+                    v_a = self._build_zero_leakage_vo3d(
+                        p_idx,
+                        p,
+                        p18_in,
+                        boxes,
+                        cog_res_all,
+                        o.group,
+                        f_lim=best_lim,
+                        fn=fn,
+                        fy=fy,
+                        eff={**rules, 369: "A"},
+                        p355_r=p355_best,
+                        p358_r="donor_x_p18",
+                    )
+                    v_f = dict(v_a)
+                    v_f[369] = self.f_values(_ctx, 369, D.value(_ctx.base, 369))[best_lim]
+                    ma = S.metrics(S.accessor(v_a), only="60-100").get("60-100")
+                    mf = S.metrics(S.accessor(v_f), only="60-100").get("60-100")
+                    if ma and mf and ma > 0 and mf > 0:
+                        e_a.append(abs(math.log(ma / rv)))
+                        e_f.append(abs(math.log(mf / rv)))
+                if e_a and e_f and statistics.mean(e_f) < statistics.mean(e_a):
+                    p369_pick = "F"
+                else:
+                    p369_pick = "A"
+            counts["p369_sim"][p369_pick] = counts["p369_sim"].get(p369_pick, 0) + 1
+            choices[o.sid] = {
+                "f_lim": best_lim,
+                "feel": (best_feel_name, fn, fy),
+                "rules": {**rules, 369: p369_pick},
+                "p355_best": p355_best,
+                "p355_gated": p355_gated,
+            }
+            self._ctx = {k: v for k, v in self._ctx.items() if k[1] in {q.group for q in self.pairs}}
+        print(
+            f"# truly nested outer-fold choices (48 folds): F_LIMIT {counts['f_limit']}; "
+            f"feel {counts['feel']}; p369 (inner sim) {counts['p369_sim']}; "
+            f"p355 best-MAD {counts['p355_best']}; p355 10%-gated {counts['p355_gated']}",
+            file=sys.stderr,
+        )
+        self.out["nested_combined_choices"] = {
+            "f_limit": {str(k): v for k, v in counts["f_limit"].items()},
+            "feel": counts["feel"],
+            "p369_sim": counts["p369_sim"],
+            "p355_best": counts["p355_best"],
+            "p355_gated": counts["p355_gated"],
+            "rules": counts["rules"],
+        }
+        return choices
+
+    def combined(self) -> None:
+        """Strictly zero-leakage full-pipeline comparison across all 48 pairs:
+        (1) truly nested out-of-fold selection (every rule/limit/donor/sim choice repeated
+            inside each outer fold on the 47 inner pairs alone), reported separately from
+        (2) descriptive fixed configurations (host baseline, previous shipped rules, and
+            current shipped rules)."""
+        print("\n## Combined zero-leakage full-pipeline check (#516, #517, #522)")
+        tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
+        boxes = []
+        for p in self.pairs:
+            w, h, length = p.car.block
+            m = p.car.mass
+            boxes.append(
+                (m * (h * h + length * length) / 12, m * (w * w + length * length) / 12, m * (w * w + h * h) / 12)
+            )
+        cog_res_all = [
+            D.value(self.truth(p), 30) - (self.fleet[p.sid]["hub_y"] + p.car.cm_height - p.car.drive_radius)
+            for p in self.pairs
+        ]
+        nested_choices = self._nested_combined_choices(boxes, cog_res_all)
+
+        fixed_before = {1: "M", 2: "M", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "M"}
+        fixed_after = {1: "A", 2: "A", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "H"}
+        pipelines = [
+            ("host (H, no feel/table)", lambda _p: (0.22, 1, None, {509: "H"}, "H", "host_x_p18")),
+            ("before (fixed: 0.22, 3h/10y, M, R)", lambda _p: (0.22, 3, 10, fixed_before, "R", "donor_x_p18")),
+            (
+                "nested (strict OOF, p355 best-MAD)",
+                lambda p: (
+                    nested_choices[p.sid]["f_lim"],
+                    nested_choices[p.sid]["feel"][1],
+                    nested_choices[p.sid]["feel"][2],
+                    nested_choices[p.sid]["rules"],
+                    nested_choices[p.sid]["p355_best"],
+                    "donor_x_p18",
+                ),
+            ),
+            (
+                "nested (strict OOF, p355 10%-gated)",
+                lambda p: (
+                    nested_choices[p.sid]["f_lim"],
+                    nested_choices[p.sid]["feel"][1],
+                    nested_choices[p.sid]["feel"][2],
+                    nested_choices[p.sid]["rules"],
+                    nested_choices[p.sid]["p355_gated"],
+                    "donor_x_p18",
+                ),
+            ),
+            ("shipped (fixed: 0.5, 5h/20y, A, H)", lambda _p: (0.5, 5, 20, fixed_after, "A", "donor_x_p18")),
+            ("shipped (fixed, p355=donor*p18)", lambda _p: (0.5, 5, 20, fixed_after, "donor_x_p18", "donor_x_p18")),
+        ]
+        sims_by: dict[str, list[dict[str, float | None]]] = {}
+        res_out: dict[str, dict] = {}
+        for label, spec_fn in pipelines:
+            per_car_mad: list[float] = []
+            sims: list[dict[str, float | None]] = []
+            stalls = 0
+            for idx, (p, p18) in enumerate(zip(self.pairs, tp47)):
+                f_lim, fn, fy, eff, p355_r, p358_r = spec_fn(p)
+                merged = self._build_zero_leakage_vo3d(
+                    idx,
+                    p,
+                    p18,
+                    boxes,
+                    cog_res_all,
+                    frozenset(),
+                    f_lim=f_lim,
+                    fn=fn,
+                    fy=fy,
+                    eff=eff,
+                    p355_r=p355_r,
+                    p358_r=p358_r,
+                )
+                scales = self.fold_scales(p.group)
+                truth = self.truth(p)
+                wsum = sum(weight(pid) * self.err(pid, D.value(merged, pid), truth, scales) for pid in self.pids)
+                wtot = sum(weight(pid) for pid in self.pids)
+                per_car_mad.append(wsum / wtot)
+                m_sim = S.metrics(S.accessor(merged))
+                sims.append(m_sim)
+                if m_sim["v60"] < 0.90 * S.accessor(merged)(160):
+                    stalls += 1
+            sims_by[label] = sims
+            res_out[label] = {"mad": summary(per_car_mad), "stalls_90pct": stalls}
+            print(
+                f"  {label:38s} weighted MAD ({len(self.pids)} pids): {fmt(summary(per_car_mad))}; v60<0.9*p160: {stalls}"
+            )
+        print("handling_sim behaviour vs previous shipped rules:")
+        beh = self._beh_compare(sims_by, "before (fixed: 0.22, 3h/10y, M, R)")
+        for k, entry in res_out.items():
+            entry["sim"] = beh[k]
+        self.out["combined"] = res_out
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--only",
-        default="inertia,cog,weight,split,torque,p355,p358,drag,rules",
-        help="comma list: inertia,cog,weight,split,torque,p355,p358,drag,rules",
+        default="inertia,cog,weight,split,torque,p355,p358,drag,rules,combined",
+        help="comma list: inertia,cog,weight,split,torque,p355,p358,drag,rules,combined",
     )
     parser.add_argument("--json", type=Path)
     parser.add_argument("--reuse", action="store_true", help="the folds of the last run (out/handling-heldout.pickle)")
@@ -1359,6 +1790,7 @@ def main(argv: list[str] | None = None) -> None:
             "p358": study.p358,
             "drag": study.drag,
             "rules": study.selection,
+            "combined": study.combined,
         }
         for name in args.only.split(","):
             steps[name.strip()]()
