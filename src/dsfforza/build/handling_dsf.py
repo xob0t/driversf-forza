@@ -379,8 +379,9 @@ RULES: dict[int, str] = {
     # TODO(fit, #516): drag scaled by mass, not from the car. Fails held-out validation
     # (research/handling.md, "Held-out validation of the handling fits"): MAD error 0.851
     # against 0.792 for host (H) and 0.638 for 3-host median (N) (nearer than H on 15/48),
-    # and in handling_sim v20/v60 mean error 5.9/6.0 mph vs 5.8/5.8 for H and 6.0/5.6 for N
-    # (same 16/48 stalling < 0.90 x p160). Kept until an in-game top-speed check replaces it.
+    # and in zero-leakage handling_sim 60-100 mean 0.168 vs 0.165 (H), v20/v60 mean 6.1/6.1
+    # mph vs 5.9/5.9 (H) and 6.0/6.0 (N) (2 fewer reach 150 mph, same 16/48 < 0.90 x p160).
+    # Kept until an in-game top-speed check replaces it.
     509: "M",
     361: "GF",
     32: "CZ",
@@ -411,15 +412,18 @@ COG_HEIGHT_OFFSET = 0.052
 SAME_MODEL_RULES: dict[int, str] = {361: "GH", 32: "CH", 298: "Z"}
 
 
-# p18 from peak torque and power (Forza curve, Nm and kW): fitted on the 45 pairs (the
-# Volt, F-350 and Q7 left out). Handling values are an authored domain (AGENTS.md). Held
-# out (research/handling.md, "Held-out validation of the handling fits", #516): refitted
-# without each pair's model over all 48 pairs (and over the 47 multi-gear pairs, p282 > 1,
-# excluding DSF's 1-gear EV Volt), |log error| median 0.0758 / 0.0727 (mean 0.1370 / 0.1183,
-# MAD 0.709 / 0.642, nearer than host on 32 / 33 of 48; shipped in-sample 0.0570 / 0.1147 /
-# 0.633), against 0.0835 / 0.1659 / 0.874 for the host, 0.0980 / 0.1546 / 0.835 for fleet
-# prediction A, 0.6044 / 2.348 for Forza-derived torque, and 0.1158 / 1.000 for pace; in
-# handling_sim 60-100 mean 0.188 / 0.179 and v20 5.5 / 5.9 mph vs 0.201 / 6.6 for the host.
+# p18 from peak torque and power (Forza curve, Nm and kW): fitted on the pre-#688 45 pairs
+# (Volt, F-350 and Q7 left out; refitting the current 45 pairs after #688's Challenger and
+# Jaguar fixes gives 3.2699, 0.1023, 0.4639). Handling values are an authored domain
+# (AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",
+# #516): refitted without each pair's model over all 48 pairs / 47 multi-gear pairs
+# (p282 > 1) / 45 pairs, |log error| median 0.0758 / 0.0727 / 0.0633 (mean 0.1370 / 0.1183 /
+# 0.1193, MAD 0.709 / 0.642 / 0.652, nearer than host on 32 / 33 / 34 of 48; shipped
+# in-sample 0.0570 / 0.1147 / 0.633), against 0.0835 / 0.1659 / 0.874 for the host,
+# 0.0980 / 0.1546 / 0.835 for fleet prediction A, 0.6044 / 2.351 for Forza-derived torque,
+# and 0.1018 / 0.983 for pace; on the zero-leakage nested handling_sim base, 60-100 mean
+# 0.168 / 0.165 / 0.171 (matched 0.145 / 0.165 / 0.163 vs 0.187 host) and v20 5.1 / 5.9 /
+# 5.6 mph vs 6.2 for the host.
 TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)
 
 
@@ -715,22 +719,24 @@ def build(
         # Engine inertia (launch): the fleet's median ratio to p18 x new p18 (rule R).
         # TODO(fit, #516): fails held-out validation (research/handling.md, "Held-out
         # validation of the handling fits"): fold ratio is 1.60e-5 in every fold, MAD error
-        # 0.845 (|log| mean 0.335) against 0.719 (0.276) for the engine medoid, 0.747 (0.285)
-        # for the host, 0.693 for drive_donor x p18 and 0.684 for fleet prediction A; in
-        # handling_sim rolling 60-100 mean is 0.179 for R, medoid and host alike. Kept until
-        # an in-game launch (-Dyno) check tests the alternatives.
+        # 0.845 (|log| mean 0.335) against 0.714 (0.288) for the nested engine medoid, 0.719
+        # (0.276) for the 3-host/10y medoid, 0.747 (0.285) for the host, 0.693 for
+        # drive_donor x p18 and 0.684 for fleet prediction A; on the zero-leakage nested
+        # handling_sim base, rolling 60-100 mean is 0.165 vs 0.163 nested medoid / 0.167
+        # host. Kept until an in-game launch (-Dyno) check tests the alternatives.
         c = candidates(ctx, 355, new)
         if "R" in c:
             put(355, c["R"], "R: fleet median ratio to p18 x new p18")
         # Engine friction: the drivetrain donor's (best-ranked host with the car's
         # drivetrain), x new p18 / donor p18, preserving the donor's friction-to-torque
-        # ratio in FUN_008C3CF0 (0.25 x p18 - p358 x rpm). Held out on straight-line
-        # behaviour (research/handling.md, "Held-out validation of the handling fits", #516):
-        # in handling_sim over all 48 pairs it beats every unscaled and fleet baseline on
-        # 60-100 mean 0.179 (vs 0.218 engine medoid, 26+/19-; 0.214 unscaled donor, 30+/15-;
-        # 0.207 host, 28+/17-; 0.231 R; 0.187 A with 3 stalling <100 mph), v20 5.9 mph (vs
-        # 7.3 medoid, 31+/17-; 6.6 donor; 6.5 host) and v60 6.0 mph (vs 6.9 / 6.5 / 6.7),
-        # though raw parameter MAD is 1.495 vs 1.347 medoid (Scirocco R FWD bug is #462).
+        # ratio in FUN_008C3CF0 (0.25 x p18 - p358 x rpm). TODO(fit, #516): held out on the
+        # zero-leakage nested handling_sim base (research/handling.md, "Held-out validation
+        # of the handling fits"), it beats unscaled baselines on 60-100 / v20 / v60 (matched
+        # 60-100 0.165 vs 0.197 host, 0.206 unscaled donor; 0.161 vs 0.187 nested medoid;
+        # v20 5.9 vs 6.7 / 6.7 / 7.2 mph), but loses raw parameter MAD (1.495 vs 1.340
+        # nested medoid / 1.347 3h-10y medoid), loses matched 60-150 to fleet pred A (0.214
+        # vs 0.149, 2+/9-) and fleet median (0.202 vs 0.151, 3+/8-), and leaves the Scirocco
+        # R FWD slowness (#462).
         donor = ctx.drive_donor or ctx.host
         p18_new, p18_donor = new.get(18, value(b, 18)), value(donor["params"], 18)
         if p18_donor > 0:

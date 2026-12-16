@@ -125,14 +125,57 @@ def test_gearbox_is_forzas():
 
 def test_no_per_car_handling_tune_override():
     # Issue #516: per-car calibration (handling_tune / out/cache/handling-tune.json) is
-    # removed; builds must not read handling-tune.json or include it in reuse keys.
-    import inspect
+    # removed; builds must ignore any stray handling-tune.json and omit it from reuse keys.
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
 
     from dsfforza import cli
     from dsfforza.build import builder_version
+    from dsfforza.build import host_select as HS
 
     assert "handling_tune" not in cli.TOOLS
     assert not hasattr(builder_version, "load_handling_tune")
     assert not hasattr(builder_version, "handling_tune_digest")
     assert "handling_tune" not in builder_version.KEY_NAMES
-    assert "handling-tune.json" not in inspect.getsource(D.apply)
+
+    car = _forza_car(42.0)
+    base = {0: 1400.0, 18: 600.0, 345: 0.5, 298: 40.0, 355: 0.01, 358: 0.006, 360: 0.33, 361: 0.25, 392: 2.6}
+    stats = {"WeightMetric": "1400", "PowerMetric": "250", "TorqueMetric": "400", "Drivetrain": "RWD", "Year": "2010"}
+    host_rec = {
+        "id": 200,
+        "params": dict(base),
+        "stats": stats,
+        "wheelbase": 2.6,
+        "track": 1.55,
+        "hub_y": -0.35,
+        "axle_mid": 0.0,
+        "wheels": 4,
+        "category": "Sports",
+        "model": "Test_Host_2010",
+        "problems": [],
+    }
+    fleet = {200: host_rec}
+    specs = D.Specs(1400.0, 250.0, 400.0, "RWD", 2010.0)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(D, "REPO", Path(tmp)),
+        mock.patch.object(D, "load_fleet", return_value=fleet),
+        mock.patch.object(H, "load_forza", return_value=car),
+        mock.patch.object(D, "ranked_hosts", return_value=([200], set())),
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[]),
+    ):
+        out_clean, rep_clean = D.apply(base, 200, car.media, [], log=lambda *_: None)
+        tune_path = Path(tmp) / "out" / "cache" / "handling-tune.json"
+        tune_path.parent.mkdir(parents=True)
+        tune_path.write_text(
+            json.dumps({f"{car.media}@200": {"18": 9999.0, "345": 0.123, "scale": {"369": 2.0}}}),
+            encoding="utf-8",
+        )
+        out_stray, rep_stray = D.apply(base, 200, car.media, [], log=lambda *_: None)
+    assert out_stray == out_clean
+    assert out_stray[18] != 9999.0 and out_stray[345] != 0.123
+    assert "tuned" not in rep_clean and "tuned" not in rep_stray

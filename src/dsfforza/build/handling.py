@@ -300,9 +300,9 @@ TOP_SPEED_FIT = (50.83, 0.477)  # forza mode only; the DSF-first p160 is dsf_top
 TOP_SPEED_CAP = 160.0
 # Legacy --handling forza torque-only fit (superseded by handling_dsf.TORQUE_POWER_FIT).
 # TODO(fit, #516): held out (research/handling.md, "Held-out validation of the handling
-# fits"), MAD error is 0.812 / 0.802 (48 / 47 multi-gear pairs) vs 0.874 host, but
-# handling_sim 60-100 mean is worse than the host (0.221 / 0.233 vs 0.201) and beaten
-# everywhere by TP.
+# fits"), MAD error is 0.812 / 0.802 (48 / 47 multi-gear pairs) vs 0.874 host, but on the
+# zero-leakage nested handling_sim base 60-100 mean is worse than the host (0.212 / 0.231
+# vs 0.187; 19+/26- and 18+/28-) and beaten everywhere by TP.
 TORQUE_FIT = (14.735, 0.621)
 # Inertia p15..p17 = k x the box inertia of Forza's BlockDim and mass: k the median ratio of
 # Reflections' values to the box over the 48 vanilla/Forza pairs (an authored domain,
