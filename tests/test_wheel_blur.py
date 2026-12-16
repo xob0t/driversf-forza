@@ -519,18 +519,24 @@ class Picture(unittest.TestCase):
         refl_amt_w = (refl_mu @ w_mu) * dm.TYRE_REFLECTION_AMOUNT
         green, params = dm.wheel_blur_gloss(rr, spec_i, spec_e, refl_mu, refl_amt_w)
         np.testing.assert_allclose(green, spec_i, atol=1e-6)
-        self.assertAlmostEqual(params["g_hSpecularPower"], 30.0, places=5)
+        g_t_q = dm._srgb_decode(np.rint(dm._srgb_encode(green) * 255.0) / 255.0)
+        self.assertAlmostEqual(params["g_hSpecularPower"], 30.0, places=0)
+        self.assertAlmostEqual(float(g_t_q @ w_r) / (params["g_hSpecularPower"] + 1.0), float(spec_e @ w_r), places=6)
         self.assertAlmostEqual(params["g_hReflectionAmount"], 0.5, places=2)
         self.assertAlmostEqual(params["g_fCubemapFresnelMin"], 0.2, places=3)
         self.assertAlmostEqual(params["g_hReflectionFresnelBias"], 0.0, places=3)
 
-        # 2. Pure Chassis rim: power 24, reflection 0, green = 0.03 * alpha * cover
+        # 2. Pure Chassis rim: power ~24, reflection 0, green = 0.03 * alpha * cover, exact specular flux
         spec_i_c = 0.03 * 0.5 * cover
         green_c, params_c = dm.wheel_blur_gloss(
             rr, spec_i_c, spec_i_c / 25.0, np.zeros((len(rr), len(mu))), np.zeros(len(rr))
         )
         np.testing.assert_allclose(green_c, spec_i_c, atol=1e-6)
-        self.assertAlmostEqual(params_c["g_hSpecularPower"], 24.0, places=5)
+        g_c_q = dm._srgb_decode(np.rint(dm._srgb_encode(green_c) * 255.0) / 255.0)
+        self.assertAlmostEqual(params_c["g_hSpecularPower"], 24.0, places=0)
+        self.assertAlmostEqual(
+            float(g_c_q @ w_r) / (params_c["g_hSpecularPower"] + 1.0), float((spec_i_c / 25.0) @ w_r), places=6
+        )
         self.assertEqual(params_c["g_hReflectionAmount"], 0.0)
 
         # 3. Mixed-power GlossMaterial (p=5.66) + rotor (p=30): conserves total specular flux and reflection
@@ -542,20 +548,21 @@ class Picture(unittest.TestCase):
         refl_m = (0.04 * np.where(rr >= 0.08, 0.6, 0.0))[:, None] * fres_g[None, :]
         green_m, params_m = dm.wheel_blur_gloss(rr, spec_i_m, spec_e_m, refl_m, (refl_m @ w_mu) * 0.25)
         g_q = dm._srgb_decode(np.rint(dm._srgb_encode(green_m) * 255.0) / 255.0)
-        expected_p = float(spec_i_m @ w_r) / float(spec_e_m @ w_r) - 1.0
+        expected_p = float(g_q @ w_r) / float(spec_e_m @ w_r) - 1.0
         self.assertAlmostEqual(params_m["g_hSpecularPower"], expected_p, places=5)
-        self.assertAlmostEqual(float(g_q @ w_r) / (params_m["g_hSpecularPower"] + 1.0), float(spec_e_m @ w_r), places=4)
+        self.assertAlmostEqual(float(g_q @ w_r) / (params_m["g_hSpecularPower"] + 1.0), float(spec_e_m @ w_r), places=6)
         disc_fres = np.maximum(params_m["g_fCubemapFresnelMin"], 1.0 - mu + params_m["g_hReflectionFresnelBias"])
         disc_refl_tot = float((g_q @ w_r) * params_m["g_hReflectionAmount"] * (disc_fres @ w_mu))
         rim_refl_tot = float((refl_m @ w_mu) @ w_r)
         self.assertAlmostEqual(disc_refl_tot, rim_refl_tot, places=5)
 
-        # 4. Pure-reflection chrome rim (S_tot = 0): stays above DXT5 LSB, flat Fresnel, conserves reflection
+        # 4. Pure-reflection chrome rim (S_tot = 0, like VW_BEETLE_68 / GMC_Vandura_83): stays above DXT5 LSB,
+        # flat Fresnel, conserves reflection, uses VANILLA_MAX_SPECULAR_POWER to keep residual spec tiny.
         refl_ch = (0.025 * cover)[:, None] * np.ones((1, len(mu)))
         green_ch, params_ch = dm.wheel_blur_gloss(
             rr, np.zeros(len(rr)), np.zeros(len(rr)), refl_ch, (refl_ch @ w_mu) * 4.0
         )
-        self.assertEqual(params_ch["g_hSpecularPower"], dm.LIGHTS_SPECULAR_POWER)
+        self.assertEqual(params_ch["g_hSpecularPower"], dm.VANILLA_MAX_SPECULAR_POWER)
         self.assertAlmostEqual(params_ch["g_fCubemapFresnelMin"], 1.0, places=5)
         self.assertAlmostEqual(params_ch["g_hReflectionFresnelBias"], -1.0, places=5)
         g_ch_q = dm._srgb_decode(np.rint(dm._srgb_encode(green_ch) * 255.0) / 255.0)
@@ -563,6 +570,79 @@ class Picture(unittest.TestCase):
         self.assertAlmostEqual(
             float((g_ch_q @ w_r) * params_ch["g_hReflectionAmount"]), float((refl_ch @ w_mu) @ w_r), places=5
         )
+        # Residual ClearDay specular flux stays well below 2% of reflection flux
+        resid_spec = dm._BLUR_SPEC_FLUX * float(g_ch_q @ w_r) / (params_ch["g_hSpecularPower"] + 1.0)
+        refl_flux = dm._BLUR_REFL_FLUX * float((refl_ch @ w_mu) @ w_r)
+        self.assertLess(resid_spec / refl_flux, 0.02)
+
+    def test_wheel_blur_gloss_near_zero_spec_chrome(self):
+        """Near-zero-specular chrome rims (FOR_F350SuperDuty_08 / VW_Beetle_66): the DXT5-LSB
+        fallback raises tex.g without clipping 1.0 and solves g_hSpecularPower against the final
+        quantized green so hemispherical specular flux AND total reflection are both conserved."""
+        import numpy as np
+
+        rr = np.linspace(0.02, 0.20, 64)
+        area = rr * (rr[1] - rr[0])
+        w_r = area / area.sum()
+        mu, w_mu = dm._BLUR_MU, dm._BLUR_W_MU
+        # Tiny centre cap with specular (power 128) + strongly peaked chrome reflection profile
+        spec_i = np.where(rr < 0.04, 0.0312, 0.0)
+        spec_e = spec_i / 129.0
+        self.assertLess(float(spec_i @ w_r), dm._DXT5_GREEN_LSB)
+        # Sharp radial reflection spike (previously clipped raw_g > 2.5 on VW_Beetle_66)
+        peak = np.where((rr > 0.08) & (rr < 0.10), 0.35, 0.015)
+        fres_ch = np.maximum(0.2, (1.0 - mu) ** 16 + 1.0)
+        refl_mu = peak[:, None] * fres_ch[None, :]
+        green, params = dm.wheel_blur_gloss(rr, spec_i, spec_e, refl_mu, (refl_mu @ w_mu) * 4.0)
+        # Never clips 1.0 and preserves the peak/trough radial ratio
+        self.assertLessEqual(float(green.max()), 1.0)
+        self.assertAlmostEqual(float(green.max() / green.min()), float(peak.max() / peak.min()), places=3)
+        g_q = dm._srgb_decode(np.rint(dm._srgb_encode(green) * 255.0) / 255.0)
+        g_tot = float(g_q @ w_r)
+        self.assertGreaterEqual(g_tot, dm._DXT5_GREEN_LSB)
+        # Specular flux conserved (not amplified 50-80x!) and reflection conserved
+        disc_spec_e = g_tot / (params["g_hSpecularPower"] + 1.0)
+        self.assertAlmostEqual(disc_spec_e / float(spec_e @ w_r), 1.0, places=1)
+        self.assertLessEqual(params["g_hSpecularPower"], dm.VANILLA_MAX_SPECULAR_POWER)
+        disc_fres = np.maximum(params["g_fCubemapFresnelMin"], 1.0 - mu + params["g_hReflectionFresnelBias"])
+        disc_refl = g_tot * params["g_hReflectionAmount"] * float(disc_fres @ w_mu)
+        self.assertAlmostEqual(disc_refl, float((refl_mu @ w_mu) @ w_r), places=5)
+
+    def test_wheel_blur_gloss_low_spec_only_and_nonfinite(self):
+        """A low representable specular-only rim (0.0009 < _DXT5_GREEN_LSB, zero reflection) is
+        preserved rather than zeroed; non-finite inputs never produce NaN or infinite params."""
+        import numpy as np
+
+        rr = np.linspace(0.02, 0.20, 16)
+        area = rr * (rr[1] - rr[0])
+        w_r = area / area.sum()
+        mu = dm._BLUR_MU
+        spec_i = np.full(len(rr), 0.0009)
+        spec_e = spec_i / 25.0
+        zeros_mu = np.zeros((len(rr), len(mu)))
+        green, params = dm.wheel_blur_gloss(rr, spec_i, spec_e, zeros_mu, np.zeros(len(rr)))
+        np.testing.assert_allclose(green, spec_i, atol=1e-6)
+        g_q = dm._srgb_decode(np.rint(dm._srgb_encode(green) * 255.0) / 255.0)
+        self.assertGreater(float(g_q @ w_r), 0.0)
+        self.assertAlmostEqual(float(g_q @ w_r) / (params["g_hSpecularPower"] + 1.0), float(spec_e @ w_r), places=6)
+        self.assertEqual(params["g_hReflectionAmount"], 0.0)
+
+        # Non-finite inputs (NaN, +inf, -inf) must yield finite non-negative outputs
+        bad_spec = np.array([float("nan"), float("inf"), float("-inf"), 0.05] * 4)
+        bad_refl = np.full((len(rr), len(mu)), float("nan"))
+        bad_refl[3] = 0.02
+        bad_amt = np.array([float("inf"), float("nan"), -1.0, 0.02] * 4)
+        g_bad, p_bad = dm.wheel_blur_gloss(rr, bad_spec, bad_spec / 10.0, bad_refl, bad_amt)
+        self.assertTrue(np.isfinite(g_bad).all())
+        self.assertTrue((g_bad >= 0.0).all() and (g_bad <= 1.0).all())
+        for k, v in p_bad.items():
+            self.assertTrue(math.isfinite(v), (k, v))
+        self.assertGreaterEqual(p_bad["g_hSpecularPower"], 1.0)
+        self.assertGreaterEqual(p_bad["g_hReflectionAmount"], 0.0)
+        self.assertGreaterEqual(p_bad["g_fCubemapFresnelMin"], 0.0)
+        # _fit_disc_fresnel directly on NaN/inf
+        a, f_min, bias = dm._fit_disc_fresnel(np.array([float("nan"), float("inf"), -1.0] + [0.02] * (len(mu) - 3)))
+        self.assertTrue(all(math.isfinite(x) for x in (a, f_min, bias)))
 
 
 class Atlas(unittest.TestCase):
@@ -626,7 +706,7 @@ class Atlas(unittest.TestCase):
         self.assertTrue(0 < green < 255, green)
         self.assertEqual((blue, alpha), (255, 255))
         self.assertIsNotNone(t.wheel_blur_params)
-        self.assertAlmostEqual(t.wheel_blur_params["g_hSpecularPower"], 5.66, places=2)
+        self.assertAlmostEqual(t.wheel_blur_params["g_hSpecularPower"], 5.66, delta=0.2)
         self.assertGreater(t.wheel_blur_params["g_hReflectionAmount"], 0.0)
 
     def test_without_the_picture(self):

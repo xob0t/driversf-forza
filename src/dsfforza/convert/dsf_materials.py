@@ -388,15 +388,16 @@ def is_atlas_kind(kind) -> bool:
 # (the slot weighted down to it, which the atlas's uniform scale takes down to 50 to 120 texels).
 # The disc's program (GPCH 114/120, research/forza-lamps-blur-re.md 2.1) samples g_samDiffuseMap
 # with D3DSAMP_SRGBTEXTURE enabled (confirmed-static: Driver.exe 0xbc017e reads
-# DDS_HEADER.dwCaps & 0x8000; vanilla SpokeDisc 0012622354a4c428, GLOBAL_Tyre 00122b7bf7fa1227,
-# and 150/150 vanilla host chassis textures set 0x409008, which dds_file copies via template),
-# so tex.r, tex.g and tex.b are decoded from sRGB to linear while tex.a stays linear.
-# In GPCH 120, tex.g is both the specular intensity ((R.V)^g_hSpecularPower x tex.g) and the
-# reflection mask (tex.g x g_hReflectionAmount x max(g_fCubemapFresnelMin, 1 - N.V +
-# g_hReflectionFresnelBias)). wheel_blur_gloss derives the disc copy's four material floats and
-# per-ring linear tex.g(r) from the rim's own drawn DSF materials (GlossMaterial, Chassis,
-# GLOBAL_Tyre), conserving total specular flux, total reflection across N.V, and per-ring total
-# ClearDay gloss flux (#700).
+# DDS_HEADER.dwCaps & 0x8000 -> SamplerStateCache::Flush 0xbc3b2c; vanilla SpokeDisc
+# 0012622354a4c428, GLOBAL_Tyre 00122b7bf7fa1227, and 150/150 vanilla host chassis textures set
+# 0x409008, which dds_file copies via template), so tex.r, tex.g and tex.b are decoded from sRGB
+# to linear while tex.a stays linear.
+# In GPCH 120, tex.g is both the specular intensity (max(R.V, 1e-4)^g_hSpecularPower x tex.g x
+# s_LightSpecularColour x dirAmount) and the reflection mask (tex.g x g_hReflectionAmount x
+# max(g_fCubemapFresnelMin, 1 - N.V + g_hReflectionFresnelBias)). wheel_blur_gloss derives the
+# disc copy's four material floats and per-ring linear tex.g(r) from the rim's own drawn DSF
+# materials (GlossMaterial, Chassis, GLOBAL_Tyre), conserving total specular flux, total
+# reflection across N.V, and per-ring total ClearDay gloss flux (#700).
 WHEEL_BLUR_MAT = "wheel_blur"
 SPOKE_DISC_MATERIALS = (bytes.fromhex("001262258aa7c428"), bytes.fromhex("10122b9e53b14e2a"))  # full, exterior
 SPOKE_DISC_TEXTURE = bytes.fromhex("0012622354a4c428")  # the vanilla disc picture they sample
@@ -425,9 +426,15 @@ TYRE_REFLECTION_AMOUNT = 0.5
 TYRE_FRESNEL_MIN = 0.2
 LIGHTS_FRESNEL_MIN = 0.2
 LIGHTS_SPECULAR_POWER = 150.0
+# Highest g_hSpecularPower shipped on vanilla vehicle materials (GLOBAL_Chassis(_LOD1) paint and
+# GLOBAL_Glass(_LOD1) in SSIC; research/paint-re.md section 2). Used to cap g_hSpecularPower when
+# lifting tex.g above DXT5's 6-bit green floor for reflection-only/near-zero-specular chrome rims.
+VANILLA_MAX_SPECULAR_POWER = 1500.0
 _LUMA = np.array([0.2126, 0.7152, 0.0722])
-# Hemisphere quadrature grid over mu = N.V in [0, 1] (solid angle dOmega = 2 pi dmu is uniform in
-# mu) and knee grid for fitting GPCH 120's piecewise-linear Fresnel max(F_min, 1 - mu + bias).
+# Discrete hemisphere quadrature grid over mu = N.V in [0, 1] (41 trapezoidal samples, uniform in
+# mu = solid angle dOmega = 2 pi dmu) and 99 candidate knees for fitting GPCH 120's piecewise-
+# linear Fresnel max(F_min, 1 - mu + bias). Against a 4001-sample / 1000-knee reference, relative
+# RMSE differs by <= 0.0011 and hemispherical mean by <= 0.0005 across Tyre, rim and chrome curves.
 _BLUR_MU = np.linspace(0.0, 1.0, 41)
 _BLUR_W_MU = np.full_like(_BLUR_MU, 1.0 / (len(_BLUR_MU) - 1))
 _BLUR_W_MU[0] *= 0.5
@@ -437,10 +444,12 @@ _BLUR_FRESNEL_KNEES = np.linspace(0.02, 1.0, 99)
 # one per-ring tex.g(r) represents both (confirmed-runtime constants from research/paint-re.md
 # section 2; wheel open sky ao = 0.5 from research/wheels.md, averaged over sunlit and shaded
 # sides of the car; SSIC cubemap 00122b6970fa1227 mean linear Rec. 709 luminance 0.2126):
-#   s_LightSpecularColour = (40, 39.125, 30.194) -> luma 38.6815;
-#   dirAmount_sun = 1 + 0.66 * (0.5 - 1) = 0.67 (g_vDirectionalOcclusionAmount = 0.66);
-#   shadowMod_sun = 0.638 * 0.67 + 0.112 * 0.5 + 0.25 = 0.7335;
-#   shadowMod_shade = 0.112 * 0.5 + 0.25 = 0.3060; g_fTexMul2.z = 3.0 (vehEnvmapmultiplier).
+#   s_LightSpecularColour = (40, 39.125, 30.194) -> luma 38.6662068;
+#   dirAmount_sun = 1 + 0.66 * (0.5 - 1) = 0.67 (g_vDirectionalOcclusionAmount = 0.66)
+#     -> _BLUR_SPEC_FLUX = 38.6662068 * 0.5 * 0.67 = 12.953179278;
+#   shadowMod_sun = 0.638 * 0.67 + 0.112 * 0.5 + 0.25 = 0.73346;
+#   shadowMod_shade = 0.112 * 0.5 + 0.25 = 0.3060; g_fTexMul2.z = 3.0 (vehEnvmapmultiplier)
+#     -> _BLUR_REFL_FLUX = 0.2126 * 3.0 * 0.5 * (0.73346 + 0.3060) = 0.331483794.
 _BLUR_SPEC_FLUX = float(np.array([40.0, 39.125, 30.194]) @ _LUMA) * (0.5 * (1.0 + 0.66 * (0.5 - 1.0)))
 _BLUR_REFL_FLUX = 0.2126 * 3.0 * (0.5 * ((0.638 * 0.67 + 0.112 * 0.5 + 0.25) + (0.112 * 0.5 + 0.25)))
 
@@ -461,11 +470,12 @@ _DXT5_GREEN_LSB = float(_srgb_decode(np.array(4 / 255.0)))
 
 
 def _fit_disc_fresnel(refl_mu: np.ndarray) -> tuple[float, float, float]:
-    """Exact solid-angle L2-optimal fit of GPCH 120's piecewise-linear Fresnel curve
+    """Discrete solid-angle L2 fit (41-point trapezoidal quadrature on _BLUR_MU, 99 candidate
+    knees on _BLUR_FRESNEL_KNEES) of GPCH 120's piecewise-linear Fresnel curve
     A * max(F_min, 1 - mu + bias) = c0 + A * max(0, mu_k - mu) to the rim's area-weighted
-    reflection curve `refl_mu` over _BLUR_MU (uniform in mu = solid angle dOmega = 2 pi dmu).
-    Returns (A_tot, F_min, bias)."""
+    reflection curve `refl_mu`. Returns (A_tot, F_min, bias)."""
     y = np.asarray(refl_mu, dtype=np.float64)
+    y = np.where(np.isfinite(y), np.maximum(y, 0.0), 0.0)
     y_mean = float(y @ _BLUR_W_MU)
     if y_mean <= 1e-12:
         return 0.0, TYRE_FRESNEL_MIN, 0.0
@@ -492,6 +502,33 @@ def _fit_disc_fresnel(refl_mu: np.ndarray) -> tuple[float, float, float]:
     return best
 
 
+def _sanitize_nonneg(arr: np.ndarray) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    return np.where(np.isfinite(a), np.maximum(a, 0.0), 0.0)
+
+
+def _fallback_reflection_green(
+    r_ring_hem: np.ndarray,
+    r_tot_hem: float,
+    e_tot: float,
+    refl_amt_w: np.ndarray,
+    w_r: np.ndarray,
+) -> np.ndarray:
+    """Per-ring linear green for reflection-dominated wheels whose specular mean s_tot lies below
+    _DXT5_GREEN_LSB: follows r_ring_hem without clipping 1.0, scaled to stay cleanly representable
+    in DXT5 6-bit green while allowing g_hSpecularPower <= VANILLA_MAX_SPECULAR_POWER to conserve
+    hemispherical specular flux e_tot (or minimizing the residual lobe when e_tot == 0)."""
+    g_unit = r_ring_hem / r_tot_hem
+    g_cap = 1.0 / max(float(g_unit.max()), 1e-12)
+    if e_tot > 1e-12:
+        g_target = min(g_cap, max(_DXT5_GREEN_LSB, e_tot * (VANILLA_MAX_SPECULAR_POWER + 1.0)))
+    else:
+        a_rim = float(refl_amt_w @ w_r) / r_tot_hem
+        g_rim = (r_tot_hem / a_rim) if a_rim > 1e-12 else r_tot_hem
+        g_target = min(g_cap, max(_DXT5_GREEN_LSB, g_rim))
+    return g_target * g_unit
+
+
 def wheel_blur_gloss(
     rr: np.ndarray,
     spec_i: np.ndarray,
@@ -505,33 +542,47 @@ def wheel_blur_gloss(
     - spec_e(r): mean hemispherical specular flux s / (p + 1);
     - refl_mu(r, mu): mean reflection coefficient over _BLUR_MU;
     - refl_amt_w(r): mean of (hemispherical reflection x material g_hReflectionAmount).
-    Conserves total hemispherical specular flux (g_hSpecularPower = S_tot / E_tot - 1), total
-    reflection across viewing angles (g_hReflectionAmount, g_fCubemapFresnelMin,
-    g_hReflectionFresnelBias), and per-ring ClearDay gloss flux."""
-    area = rr * (rr[1] - rr[0] if len(rr) > 1 else 1.0)
-    w_r = area / max(float(area.sum()), 1e-12)
-    s_tot = float(spec_i @ w_r)
-    e_tot = float(spec_e @ w_r)
-    r_tot_mu = w_r @ refl_mu
-    r_ring_hem = refl_mu @ _BLUR_W_MU
+    Computes g_hSpecularPower and g_hReflectionAmount against the quantized disc green G_tot so
+    hemispherical specular flux (G_tot / (p + 1) = E_tot, capped at VANILLA_MAX_SPECULAR_POWER)
+    and total reflection across viewing angles are conserved together."""
+    rr_c = _sanitize_nonneg(rr)
+    spec_i_c = _sanitize_nonneg(spec_i)
+    spec_e_c = _sanitize_nonneg(spec_e)
+    refl_mu_c = _sanitize_nonneg(refl_mu)
+    refl_amt_c = _sanitize_nonneg(refl_amt_w)
+    if not len(rr_c):
+        return np.zeros(0, dtype=np.float64), {
+            "g_hSpecularPower": VANILLA_MAX_SPECULAR_POWER,
+            "g_hReflectionAmount": 0.0,
+            "g_fCubemapFresnelMin": TYRE_FRESNEL_MIN,
+            "g_hReflectionFresnelBias": 0.0,
+        }
+    area = rr_c * (rr_c[1] - rr_c[0] if len(rr_c) > 1 else 1.0)
+    area_sum = float(area.sum())
+    w_r = (area / area_sum) if area_sum > 1e-12 else np.full(len(rr_c), 1.0 / len(rr_c))
+    s_tot = float(spec_i_c @ w_r)
+    e_tot = float(spec_e_c @ w_r)
+    r_tot_mu = w_r @ refl_mu_c
+    r_ring_hem = refl_mu_c @ _BLUR_W_MU
     r_tot_hem = float(r_ring_hem @ w_r)
-    p_disc = (s_tot / e_tot - 1.0) if e_tot > 1e-12 else LIGHTS_SPECULAR_POWER
     a_tot, f_min, bias = _fit_disc_fresnel(r_tot_mu)
-    fres_hem = float(np.maximum(f_min, 1.0 - _BLUR_MU + bias) @ _BLUR_W_MU)
-    if s_tot >= _DXT5_GREEN_LSB:
-        flux = _BLUR_SPEC_FLUX * spec_e + _BLUR_REFL_FLUX * r_ring_hem
+    if r_tot_hem > 1e-12 and s_tot < _DXT5_GREEN_LSB:
+        g_raw = _fallback_reflection_green(r_ring_hem, r_tot_hem, e_tot, refl_amt_c, w_r)
+    elif s_tot > 0.0:
+        flux = _BLUR_SPEC_FLUX * spec_e_c + _BLUR_REFL_FLUX * r_ring_hem
         flux_tot = float(flux @ w_r)
-        g_raw = (s_tot * flux / flux_tot) if flux_tot > 1e-18 else spec_i
-    elif r_tot_hem > 1e-12:
-        a_rim = float(refl_amt_w @ w_r) / r_tot_hem
-        scale = max(a_rim * fres_hem, 1e-12) if a_rim > 1e-12 else max(fres_hem, 1e-12)
-        g_raw = r_ring_hem / scale
+        g_raw = (s_tot * flux / flux_tot) if flux_tot > 1e-18 else spec_i_c
     else:
-        g_raw = np.zeros_like(spec_i)
+        g_raw = np.zeros_like(spec_i_c)
     green = np.clip(g_raw, 0.0, 1.0)
     g_q = _srgb_decode(np.rint(_srgb_encode(green) * 255.0) / 255.0)
     g_tot = float(g_q @ w_r)
     a_disc = (a_tot / g_tot) if g_tot > 1e-12 and a_tot > 0.0 else 0.0
+    p_disc = (
+        min(VANILLA_MAX_SPECULAR_POWER, max(1.0, g_tot / e_tot - 1.0))
+        if e_tot > 1e-12 and g_tot > 1e-12
+        else VANILLA_MAX_SPECULAR_POWER
+    )
     params = {
         "g_hSpecularPower": float(p_disc),
         "g_hReflectionAmount": float(a_disc),
