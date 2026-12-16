@@ -916,20 +916,31 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
     assert abs(u[0] - 0.5) < 1e-9 and abs(v[0] - 0.5) < 1e-9
     assert abs(u[1] - 0.0) < 1e-9 and abs(u[2] - 1.0) < 1e-9
 
-    # HUD_RECTS cover the bottom-left resource bar, bottom-right brand badge, and speed/damage panel,
-    # while leaving the upper/mid cockpit and the clear gap above the badge free.
+    # HUD_RECTS cover the bottom-left resource bar, bottom-left ~HINT prompt, bottom-right
+    # brand badge, and speed/damage panel, while leaving the mid cockpit and gap above speed free.
     assert bool(cockpit.in_hud([0.25], [0.89])[0])  # resource bar
+    assert bool(cockpit.in_hud([0.13], [0.82])[0])  # ~HINT icon + text
     assert bool(cockpit.in_hud([0.80], [0.77])[0])  # brand badge
     assert bool(cockpit.in_hud([0.90], [0.85])[0])  # speed + damage
     assert not bool(cockpit.in_hud([0.50], [0.50])[0])  # centre
     assert not bool(cockpit.in_hud([0.90], [0.72])[0])  # clear dash right of wheel, above speed
 
-    # Near clip (Driver.exe 0x00de2584 = 0.33 m): a dash at z = -0.31 m is rejected.
+    # Exact 2D SAT bezel-quad vs HUD_RECTS check catches overlap even when corners straddle a HUD box.
+    cu_hit = np.array([0.75, 0.84, 0.84, 0.75])
+    cv_hit = np.array([0.76, 0.76, 0.79, 0.79])
+    assert displays._quad_hits_hud(cu_hit, cv_hit)
+    cu_clr = np.array([0.85, 0.95, 0.95, 0.85])
+    cv_clr = np.array([0.68, 0.68, 0.75, 0.75])
+    assert not displays._quad_hits_hud(cu_clr, cv_clr)
+
+    # Active cockpit near clip (Driver.exe 0x005b8b0c + 0x005aba02: 0.0035 * 56 / rad(70) ~ 0.1604 m):
+    # a dash at z = -0.14 m is rejected.
+    assert abs(cockpit.DSF_NEAR_CLIP - 0.0035 * (56.0 / math.radians(70.0))) < 1e-12
     eye = (0.0, 0.0, 0.0)
     axis = cockpit._norm((0.0, 0.36, 0.93))
     wheel = cockpit.Wheel((0.0, -0.25, -0.45), axis, 0.15)
     too_close = _quad_section(
-        "interior", [(-0.5, -0.5, -0.31), (0.5, -0.5, -0.31), (0.5, 0.0, -0.31), (-0.5, 0.0, -0.31)]
+        "interior", [(-0.5, -0.5, -0.14), (0.5, -0.5, -0.14), (0.5, 0.0, -0.14), (-0.5, 0.0, -0.14)]
     )
     d_near, _, _ = cockpit.pod_display(
         {"interior": too_close, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
@@ -937,7 +948,7 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
         wheel,
         {},
         2,
-        sizes=((0.06, 0.03),),
+        sizes=((0.04, 0.02),),
     )
     assert d_near is None
 
@@ -973,6 +984,66 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
         "WHEEL_DISPLAY_SMALL_SCALES",
     ):
         assert not hasattr(cockpit, dead) and not hasattr(displays, dead), dead
+
+
+def test_pod_non_monotonic_alpha_and_degenerate_inputs():
+    from unittest.mock import patch
+
+    eye = (0.0, 0.0, 0.0)
+    static_open, wheel_open = _open_cockpit("a_pillar")
+    real_find = displays._find_on_view
+
+    # Non-monotonic feasibility over alpha (0.25, 0.50, 1.00 fail while 0.75 succeeds):
+    # descending scan finds the feasible 0.75 island instead of binary-searching away from it.
+    def non_monotonic_find(view, size_fn, *, cowl, hud):
+        w_at_1, _ = size_fn(1.0)
+        alpha = w_at_1 / 0.10
+        if 0.70 <= alpha <= 0.78:
+            return real_find(view, lambda _s: (0.06, 0.03), cowl=cowl, hud=hud)
+        return None
+
+    with patch.object(displays, "_find_on_view", side_effect=non_monotonic_find):
+        d_nm, _, rep_nm = cockpit.pod_display(
+            static_open, eye, wheel_open, {}, 2, angular_size=(0.10, 0.05, 1.0), cowl=True
+        )
+    assert d_nm is not None and 0.70 <= rep_nm["virtual_display"]["visual_angle_ratio"] <= 0.78
+
+    # Degenerate inputs (zero/negative/non-finite angular_size, sizes, eye) raise ValueError cleanly.
+    for bad_kw in (
+        {"angular_size": (0.1, 0.05, 0.0)},
+        {"angular_size": (0.0, 0.05, 0.5)},
+        {"angular_size": (0.1, float("nan"), 0.5)},
+        {"sizes": ((0.0, 0.05),)},
+        {"sizes": ((float("inf"), 0.05),)},
+    ):
+        try:
+            cockpit.pod_display(static_open, eye, wheel_open, {}, 2, **bad_kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad_kw}")
+    try:
+        cockpit.pod_display(static_open, (float("nan"), 0.0, 0.0), wheel_open, {}, 2, sizes=((0.06, 0.03),))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for non-finite eye")
+
+    # Degenerate wheel display centred right on `eye` (d0 == 0) returns cleanly without ZeroDivisionError.
+    patches = cockpit.display_patches(static_open, eye, on_wheel=True)
+    pts = [q for p in patches for tri in p.points for q in tri]
+    n = cockpit._scale(patches[0].towards_eye, -1)
+    up = cockpit._norm(cockpit._sub((0.0, 1.0, 0.0), cockpit._scale(n, n[1])))
+    rt = cockpit._cross(n, up)
+    c0 = cockpit._mean(pts)
+    us = [cockpit._dot(cockpit._sub(q, c0), rt) for q in pts]
+    vs = [cockpit._dot(cockpit._sub(q, c0), up) for q in pts]
+    box_centre = cockpit._add(
+        cockpit._add(c0, cockpit._scale(rt, (max(us) + min(us)) / 2)),
+        cockpit._scale(up, (max(vs) + min(vs)) / 2),
+    )
+    moved_deg, housing_deg, rep_deg = cockpit.wheel_display_pod(static_open, box_centre, wheel_open, {}, 2)
+    assert moved_deg == [] and housing_deg is None and rep_deg == {"virtual_display": "degenerate wheel display"}
 
 
 def test_no_generic_gauges():

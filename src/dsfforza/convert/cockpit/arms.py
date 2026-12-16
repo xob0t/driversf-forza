@@ -3,7 +3,8 @@
 
 Static geometry from Install/character_global.fchunk:
   - 46-joint skeleton `skel_ica` (NONR/UPCB+0x7e10, hash 0xcdc8d4d2; inverse bind
-    poses at 0x7e40 + j * 0x70 + 0x30).
+    quaternion at 0x7e40 + j * 0x70 + 0x50 and translation at +0x60, matching the
+    runtime skeleton's +0x80).
   - Player cockpit arms `tanner_in_car_arms.matxml` (SBMC 70134165f8d95a2d,
     VB 40f238b981e4da2d, stride 32, 2,343 verts, 3,598 tris; clenched-fist radial
     overhang outside the 0.177 m vanilla rim: L +0.0478 m, R +0.0506 m, matching
@@ -12,10 +13,13 @@ Static geometry from Install/character_global.fchunk:
 Runtime rest pose logged by dsfcars.asi [hands] debug=1 (vm2-20261216-051712,
 steady-state car pose with release=(0, 0), identical across spools 1, 2, 3, 6).
 Each arm's three IK segments (hand, forearm, upper arm) are stored as exact
-seam-inclusive 3D convex hulls (446 vertices, 868 triangles total), verified to
-cover 100% of the 3,598-triangle posed mesh (0 missed pixels on 256x256 depth
-rasters across all 31 wheel-display cars). Posing onto any Forza rim mirrors
-tools/asi/src/mod_hands.cpp::fix_arm (lines 428-489, max_move = 0.12 m).
+seam-inclusive 3D convex hulls (446 vertices, 868 triangles total): 0 missed pixels
+against rigid-group IK across all 31 wheel-display cars; against per-bone blended
+skinning of the full 3,598-triangle mesh, 18 missed pixels on sample 1 (all outside
+the 16:9 viewport) and 43 on sample 2 (2 in-view), with 0 placed display pixels
+occluded in either sample. Full animated steering coverage beyond the held rest
+pose and 360-degree rigid fist sweep remains unproven. Posing onto any Forza rim
+mirrors tools/asi/src/mod_hands.cpp::fix_arm (lines 428-489, max_move = 0.12 m).
 """
 
 from __future__ import annotations
