@@ -242,12 +242,16 @@ def test_specular_fallback_keeps_source_gloss():
     names = ["rubber_trim", "rubber_trim_2", "bumper_frame"]
     image = np.full((32, 32, 4), 255, np.uint8)
     image[..., :3] = 24
+    # Body artwork under these UVs must not compete for picture space.
+    image[8:, :, :3] = 128
     section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)])
     assert set(plan.gloss_report) == set(names)
     for name, sub in zip(names, section.subsections, strict=True):
         assert name not in trim_art.BASE_RGB_TRIMS
         assert fm.technique_source(sub.material) == name
         assert id(sub) in plan.gloss
+        assert id(sub) not in plan.art_flat
+        assert plan.submaterial(section, sub).kind == "swatch"
 
 
 def test_stripe_masks_do_not_use_body_rgb():

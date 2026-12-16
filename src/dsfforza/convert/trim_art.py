@@ -53,10 +53,10 @@ BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
     "cage",
     "rotor",
 }
-# TODO(fit, #508): keep the existing body-atlas approximation for these specular
-# trims until their own diffuse inputs can be drawn with gloss. Shared trim would
-# lose the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). The body
-# texels are not evidence for DiffuseColor or BumperFrameSampler.
+# TODO(fit, #508): keep the existing mean body colour as a gloss swatch until
+# DiffuseColor and BumperFrameSampler can be drawn with gloss. Shared trim loses
+# the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). Neither shader
+# reads body RGB, so variation under those UVs cannot justify a picture.
 GLOSS_ATLAS_FALLBACK = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
 # formats.dds._colour_blocks_chunk writes RGB565 endpoints for DXT1 and DXT5.
 # For a uniform block the inset is zero, so the rounded channel codes below are
@@ -878,7 +878,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             pool = section.vertices_for(sub)
             tris = sub.triangles()
             every, offsets = triangles_texels(image, texel_points(m, pool, tris, width, height))
-            swatch = m.kind == "swatch"  # one colour for the whole subsection (fm.resolve)
+            # One colour per source swatch or deferred gloss subsection.
+            swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
             charts = [list(range(len(tris)))] if swatch else uv_charts(pool, tris)
             classes = classify_charts(
                 charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
