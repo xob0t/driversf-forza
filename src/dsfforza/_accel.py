@@ -97,6 +97,10 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_I32, _C_DBL, _C_DBL_P],
         _C_I32,
     ),
+    "dsff_body_sky": (
+        [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_DBL_P],
+        _C_I32,
+    ),
     "dsff_dash_curves_raster": ([_C_FLT_P, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P, _C_I64], None),
     "dsff_dash_mesh_dedup": (
         [
@@ -522,8 +526,8 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
 
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     for name, (argtypes, restype) in _SIGNATURES.items():
-        # Older ABI 7 builds lack the per-ray wheel exports. Keep other kernels available.
-        if name in ("dsff_wheel_turn", "dsff_wheel_rays") and not hasattr(lib, name):
+        # Older ABI 7 builds lack newer sky exports. Keep other kernels available.
+        if name in ("dsff_wheel_turn", "dsff_wheel_rays", "dsff_body_sky") and not hasattr(lib, name):
             continue
         fn = getattr(lib, name)
         fn.argtypes = argtypes
@@ -821,6 +825,48 @@ def dds_encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes |
     out = np.empty(((w // 4) * (h // 4), 16), dtype=np.uint8)
     lib.dsff_dds_encode_dxt5(src.ctypes.data_as(_C_U8_P), w, h, out.ctypes.data_as(_C_U8_P))
     return out.tobytes()
+
+
+def body_sky(
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    tri: np.ndarray,
+    hemi: np.ndarray,
+    normal_eps: float,
+) -> np.ndarray | None:
+    lib = load()
+    if lib is None or not hasattr(lib, "dsff_body_sky"):
+        return None
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float64)
+    tri_c = np.ascontiguousarray(tri, dtype=np.float64)
+    hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
+    if (
+        pts_c.ndim != 2
+        or pts_c.shape[1] != 3
+        or nrm_c.shape != pts_c.shape
+        or tri_c.ndim != 3
+        or tri_c.shape[1:] != (3, 3)
+        or hemi_c.ndim != 2
+        or hemi_c.shape[1] != 3
+        or len(hemi_c) == 0
+    ):
+        return None
+    sky = np.empty(len(pts_c), dtype=np.float64)
+    if len(pts_c) == 0:
+        return sky
+    rc = lib.dsff_body_sky(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        len(pts_c),
+        tri_c.ctypes.data_as(_C_DBL_P),
+        len(tri_c),
+        hemi_c.ctypes.data_as(_C_DBL_P),
+        len(hemi_c),
+        float(normal_eps),
+        sky.ctypes.data_as(_C_DBL_P),
+    )
+    return sky if rc == 0 else None
 
 
 def wheel_turn(rays, bounds, triangles):

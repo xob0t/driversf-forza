@@ -24,6 +24,7 @@ from dsfforza.convert.forza2dsf.vertices import (
     SKY_RANGE,
     Placement,
     _pool_has_ao,
+    body_skies,
     encode_vertices_batch,
     glass_link,
     vertex_sky,
@@ -298,6 +299,7 @@ def _append_sub_attrs(
     is_chrome: bool,
     paint_uv_val,
     grey_uv,
+    pool_skies: dict | None = None,
 ) -> None:
     import numpy as np
 
@@ -326,15 +328,33 @@ def _append_sub_attrs(
         paint_uv_val=paint_uv_val,
         grey_uv=grey_uv,
     )
-    ao = (
-        np.minimum(1.0, p_ao[new_i].astype(np.float64) / FORZA_AO_FULL)
-        if (_pool_has_ao(pool) and p_ao is not None)
-        else DEFAULT_AO
-    )
-    length = np.sqrt(nrm_arr[:, 0] ** 2 + nrm_arr[:, 1] ** 2 + nrm_arr[:, 2] ** 2)
-    sky_arr = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + nrm_arr[:, 1] / np.where(length == 0.0, 1.0, length)) / 2.0))
+    baked = pool_skies.get(id(pool)) if pool_skies is not None else None
+    if baked is not None:
+        sky_arr = baked[new_i]
+    else:
+        ao = (
+            np.minimum(1.0, p_ao[new_i].astype(np.float64) / FORZA_AO_FULL)
+            if (_pool_has_ao(pool) and p_ao is not None)
+            else DEFAULT_AO
+        )
+        length = np.sqrt(nrm_arr[:, 0] ** 2 + nrm_arr[:, 1] ** 2 + nrm_arr[:, 2] ** 2)
+        sky_arr = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + nrm_arr[:, 1] / np.where(length == 0.0, 1.0, length)) / 2.0))
     for dst, arr in zip(chunks[:6], (pos_arr, uv0_arr, uv1_arr, nrm_arr, new_s9, sky_arr)):
         dst.append(arr)
+
+
+def _lookup_sky(pool_skies, skies, pool_id: int, idx: int, pool, normal, *, disc: bool) -> float:
+    if disc:
+        return WHEEL_BLUR_SKY
+    if skies is not None:
+        hit = skies.get((pool_id, idx))
+        if hit is not None:
+            return hit
+    if pool_skies is not None:
+        arr = pool_skies.get(pool_id)
+        if arr is not None:
+            return float(arr[idx])
+    return vertex_sky(pool[idx], pool, normal)
 
 
 def _try_add_material_fast(
@@ -355,6 +375,7 @@ def _try_add_material_fast(
     is_trim: bool,
     is_chrome: bool,
     paint_uv_val: tuple[float, float],
+    pool_skies: dict | None = None,
 ) -> list[NewSub] | None:
     """Vectorized fast path for add_geometry on non-wheel, non-glass, non-keep batches.
     Returns list[NewSub] on success, or None to fall back to the per-triangle loop."""
@@ -431,6 +452,7 @@ def _try_add_material_fast(
                 is_chrome=is_chrome,
                 paint_uv_val=paint_uv_val,
                 grey_uv=grey_uv,
+                pool_skies=pool_skies,
             )
 
     if cur_verts > 0xFFFF:
@@ -463,6 +485,7 @@ def add_geometry(
     sub_tris: dict[int, list] | None = None,
     glass_slots=None,
     wheel_arches=None,
+    sky_map: dict | None = None,
 ) -> list[NewSub]:
     """Add every subsection of `sections` at Forza `lod`, one DSF submodel per
     (section, material), and return the submodels.
@@ -493,7 +516,7 @@ def add_geometry(
     builder.interior_glass), with the cracks and shards of the vanilla windows
     they match (host_glass: glass.donor_library)."""
     textured = textures is not None
-    tyre_map = skies = None
+    tyre_map = skies = pool_skies = None
     if wheel:
         lod = wheel_lod(sections, lod)
         skies = wheel_skies([s for s in sections if s.name != WHEEL_BLUR_SECTION], lod, wheel_fit, arches=wheel_arches)
@@ -506,6 +529,8 @@ def add_geometry(
                 for t in sub.triangles()
             ]
         )
+    else:
+        pool_skies = body_skies(sections, lod) if sky_map is None else sky_map
     shared = SHARED if shared is None else shared
     glass_materials = {GLASS} | ({shared["glass"]} if shared.get("glass") else set())
     skin = skin or {}
@@ -545,8 +570,6 @@ def add_geometry(
     # rebuilt in the vanilla interior layout (glass.InteriorGlass: smear surface,
     # and the host window's crack lines for states 1-2 and rim shards for state 3),
     # each window on its own s9 so the panel's crack state shows from the cockpit.
-    import math
-
     interior_glass = not wheel and glass_rect == INTERIOR_GLASS_RECT
     added = []
     paint_mats = {PAINT, shared.get("paint")}
@@ -557,7 +580,6 @@ def add_geometry(
     sub_uv_batch_fn = getattr(textures, "sub_uv_batch", None) if textured else None
     p_point = place.point
     p_normal = place.normal
-    sqrt = math.sqrt
     for groups in batches:
         for material, items in groups.items():
             stride = builder.layout[material][0]
@@ -583,6 +605,7 @@ def add_geometry(
                     is_trim=is_trim,
                     is_chrome=is_chrome,
                     paint_uv_val=paint_uv_val,
+                    pool_skies=pool_skies,
                 )
                 if fast_added is not None:
                     added.extend(fast_added)
@@ -625,7 +648,6 @@ def add_geometry(
                     tri_pairs = None
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)
-                has_ao = _pool_has_ao(pool)
                 x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
                 role = wheel_role(sub.material) if wheel else None
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
@@ -677,7 +699,10 @@ def add_geometry(
                             section.name,
                             [p_point(pool[i].position) for i in tri],
                             normals,
-                            [vertex_sky(pool[i], pool, n) for i, n in zip(tri, normals)],
+                            [
+                                _lookup_sky(pool_skies, skies, pool_id, i, pool, n, disc=False)
+                                for i, n in zip(tri, normals)
+                            ],
                             s9,
                             sub.material,
                         )
@@ -721,14 +746,7 @@ def add_geometry(
                             idx = len(v_pos)
                             remap[key] = idx
                             normal = wheel_normal(v.normal, wheel_fit) if wheel else p_normal(v.normal)
-                            sky = skies.get((pool_id, i)) if skies is not None else None
-                            if disc:
-                                sky = WHEEL_BLUR_SKY
-                            if sky is None:
-                                ao = min(1.0, v.extra[0] / FORZA_AO_FULL) if has_ao else DEFAULT_AO
-                                nx, ny, nz = normal
-                                length = sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-                                sky = ao * (SKY_FLOOR + SKY_RANGE * ((1 + ny / length) / 2))
+                            sky = _lookup_sky(pool_skies, skies, pool_id, i, pool, normal, disc=disc)
                             v_pos.append(pos)
                             v_uv0.append(uv0)
                             v_uv1.append(uv1)

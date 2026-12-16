@@ -417,43 +417,92 @@ from the runtime normal and defines no open level itself.
 Confirmed-static across 140 four-wheeled clean exteriors (`sky_bake.py body`, excluding wheel
 parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; closed top bin):
 
-| `n_y` | `(1 + n_y) / 2` | Body p90 (median of 140 vehicles) |
-| --- | ---: | ---: |
-| +0.95 | 0.975 | 0.986 (p97 0.996, p99 0.998) |
-| +0.55 | 0.775 | 0.789 |
-| +0.15 | 0.575 | 0.589 |
-| -0.05 | 0.475 | 0.496 |
-| -0.25 | 0.375 | 0.397 |
-| -0.55 | 0.225 | 0.251 |
-| -0.95 | 0.025 | 0.130 |
+| `n_y` | `(1 + n_y) / 2` | All panels p90 | Fixed body p90 (`--fixed-only`) |
+| --- | ---: | ---: | ---: |
+| +0.95 | 0.975 | 0.986 (p97 0.996, p99 0.998) | 0.984 |
+| +0.55 | 0.775 | 0.789 | 0.790 |
+| +0.15 | 0.575 | 0.589 | 0.589 |
+| -0.05 | 0.475 | 0.496 | 0.495 |
+| -0.25 | 0.375 | 0.397 | 0.398 |
+| -0.55 | 0.225 | 0.251 | 0.253 |
+| -0.95 | 0.025 | 0.130 (p97 0.248) | **0.052** (bin top 0.050) |
 
-From `n_y = -0.6` upward, the envelope matches `(1 + n_y) / 2` — exact cosine-weighted sky
-visibility above the horizon at scale `1.0` (95%+ of vehicles reach `1.000`). Below `n_y = -0.6`,
-an unexplained floor of `0.13..0.25` remains (possible ground bounce or bake normals). Ports
-currently write `Forza AO * (0.25 + 0.55 * (1 + n_y) / 2)` (`TODO(fit, #597)` in `vertices.py`).
+- **No ground bounce or floor below `n_y = -0.6` (#597):** Splitting all 43,632 unique downward
+  paint vertices (`n_y < -0.92`, where `(1 + n_y)/2 <= 0.040`) across the 140 exteriors by UPVH
+  panel role (`damage/core.py` `ROLES`) shows that the `0.13..0.25` envelope came entirely from
+  flat artist-painted constant `s0.w` values (sharp `int16` spikes at `1024 = 0.2500`, `410 =
+  0.1001`, `819 = 0.2000`, `369 = 0.0901`, `328 = 0.0801`) on the hidden undersides of detachable
+  hinged panels so they are not pitch-black when popped open: `bonnet` (role 4: 72.9% > 0.08,
+  p50 0.105, p75 0.250), `boot` (role 5: 53.7% > 0.08, p90 0.251), `hatch/spoiler` (role 124:
+  22.6% > 0.08, p90 0.197), and `doors` (roles 31/32/54/55: 20–23% > 0.08). On fixed exterior
+  panels, `s0.w` follows `(1 + n_y)/2` all the way to `n_y = -1`: `chassis` (role 38: p50 0.006,
+  p75 0.024, p90 0.040), `front bumper` (role 35: p50 0.005, p90 0.036), `rear bumper` (role 36:
+  p50 0.009, p90 0.039), `front structure` (role 37: p50 0.002, p90 0.032). Tall flat vertical
+  walls (buses/vans `h = 0..2.8 m`, `n_y = 0`) stay height-independent at `0.514`, ruling out a
+  finite ground plane or distance cutoff. Converted cars already paint detached inner faces
+  separately in `damage/exposed.py` (`INNER_SKY = 0.2`).
+- **Single-sided cosine sky visibility (confirmed-static, 16 vanilla exteriors, 206,793 opaque
+  vertices; 64 cosine-weighted Fibonacci rays):** Exact BVH ray tracing on vanilla's own geometry
+  confirms Reflections baked **single-sided** front-face occlusion (`det > 0`), **excluding
+  glass** (adding glass degrades RMSE `0.222 -> 0.255`) and **excluding wheels** (adding wheels
+  degrades arch RMSE `0.203 -> 0.215`), with rays below the horizon (`d_y <= 0`) blocked by the
+  ground plane. On clean paint (`SID 227`, 7,475 vertices): single-sided `V_sky` gives RMSE
+  `0.1374`, MAE `0.0659`, bias `-0.0066`, `r = 0.900` (vs double-sided RMSE `0.1831`, bias
+  `-0.0547`). Across the 39,006 vertices of the 16 vehicles where `V_sky` and `AO_noground *
+  (1 + n_y)/2` disagree by `> 0.05`, `V_sky` beats the product decisively (MAE `0.084` vs `0.137`,
+  bias `-0.035` vs `-0.086`, `r = 0.835` vs `0.780`).
+- **Vanilla glass & interior (`kind 1` & `kind 2`, 140 vehicles):** Exterior glass (`kind 2`,
+  171,057 corners) follows unoccluded sky visibility at scale 1 (`s0.w / ((1 + n_y)/2)` median
+  `0.961`, IQR `0.882..0.999`). Interior glass (`kind 1`, `GLOBAL_Glass_LOD5`, 845,763 corners)
+  is nearly flat around `0.60` (`p25 0.568`, `p50 0.603`, `p75 0.672`, independent of `n_y`).
+  Interior opaque surfaces (`*_interior*`, 5.17M corners) have `p25 0.068`, `p50 0.166`, `p75
+  0.318`, `p90 0.488` (other interior opaque: `p50 0.372`).
 
-### Forza's AO byte against the body bake
+### Forza's PRT bytes and body sky derivation (#597)
 
-Issue #597; measured on 3 cached exterior bodies (`carbin.Vertex.extra[0] / 105` per `n_y` bin):
+- **What Forza's trailing vertex bytes actually hold (confirmed-static):** `carbin.Vertex.extra`
+  (FH1 4 bytes = `4 x int8 / 127`, FM4 8 bytes = `4 x >int16 / 32767`) holds **DirectX L=1
+  Spherical Harmonics (PRT)** coefficients `(c_0, c_1, c_2, c_3)` in Forza space (`Y_0^0`,
+  `Y_1^{-1} ~ -y`, `Y_1^0 ~ +z`, `Y_1^1 ~ -x`). Across 19 matched pairs, open `c_0` p99 is
+  `0.835` (`106/127`), `c_1` p01 is `-0.958`, and `-c_1 / c_0 = 1.151` matches exact D3DXSH L=1
+  theory `2 / sqrt(3) = 1.1547`. Because Turn 10 baked multi-bounce PRT (inter-reflection light;
+  e.g. `DOD_CHALLENGERSRT8_09` body has `min(c_0) = 0.235`, `AO >= 0.28` everywhere, and `c_1 ~ 0`
+  on downward faces), Forza's `c_0` byte stays systematically brighter than direct occlusion in
+  crevices (`bias +0.184` vs direct ray-traced occlusion on Forza's own meshes, `r = 0.545`).
+- **Pools without valid AO bytes (80 FH1 + 80 FM4 cars, LOD 0/1):** In FM4, glass and lamp
+  subsections carry unbaked constant `0`/`1`/`253`/`254`/`255` (`window` 90%, `tail_light` 69%,
+  `reverse_light` 71%, `lights_glass` 70%, `glass` 58%, `textured_reflector` 37%, `black` 8%).
+  In FH1, `_pool_has_ao`'s `len >= 3` check also rejected 24% of `window` and 12% of `glass`
+  pools whose byte was uniformly `105..106` (open = `1.0`), downgrading them to `DEFAULT_AO = 0.8`.
+- **19 vanilla/Forza matched pairs (`handling_dsf.PAIRS`, stock Forza body only, 36,396 matched
+  paint-to-paint vertices within 3.5 cm and `dot(n) >= 0.96`; plus 8 matched cockpits, 166,855
+  vertices):**
 
-| `n_y` | `(1 + n_y) / 2` | `FER_F151_11` (FH1) p50/p90 | `MER_S65AMG_12` (FH1) p50/p90 | `NIS_370Z_10` (FM4) p50/p90 |
-| --- | ---: | --- | --- | --- |
-| +0.95 | 0.975 | 0.93 / 1.01 | 0.97 / 1.00 | 0.98 / 1.00 |
-| +0.55 | 0.775 | 1.00 / 1.01 | 0.98 / 1.00 | 1.00 / 1.01 |
-| +0.15 | 0.575 | 0.96 / 1.01 | 0.96 / 1.00 | 0.97 / 1.00 |
-| -0.05 | 0.475 | 0.83 / 0.99 | 0.91 / 0.98 | 0.92 / 0.99 |
-| -0.25 | 0.375 | 0.80 / 0.95 | 0.85 / 0.97 | 0.83 / 0.97 |
-| -0.55 | 0.225 | 0.66 / 0.91 | 0.71 / 0.95 | 0.81 / 0.99 |
-| -0.95 | 0.025 | 0.50 / 0.91 | 0.64 / 0.97 | 0.51 / 0.97 |
+| Region | Old fit `AO*(0.25+0.55h)` (RMSE / MAE / Bias) | `ForzaAO * (1+ny)/2` (RMSE / MAE / Bias) | Derived `body_sky` (1-side) (RMSE / MAE / Bias) | Vanilla `V_sky` ref |
+| --- | --- | --- | --- | --- |
+| All paint (36,396) | 0.139 / 0.101 / +0.003 | 0.140 / 0.083 / +0.033 | **0.133 / 0.077 / +0.004** | 0.113 / 0.050 / +0.002 |
+| Open paint (22,469) | 0.123 / 0.088 / -0.045 | 0.107 / 0.060 / -0.004 | **0.110 / 0.059 / -0.008** | 0.097 / 0.036 / +0.017 |
+| Occluded paint (4,095) | 0.220 / 0.178 / +0.127 | 0.258 / 0.193 / +0.158 | **0.224 / 0.157 / +0.016** | 0.198 / 0.130 / -0.077 |
+| Roofs/hoods (`n_y>0.7`) | 0.198 / 0.163 / -0.071 | 0.208 / 0.116 / +0.100 | **0.195 / 0.103 / +0.026** | 0.177 / 0.083 / +0.019 |
+| Sides (`\|n_y\|<=0.3`) | 0.102 / 0.068 / +0.028 | 0.100 / 0.068 / +0.008 | **0.098 / 0.066 / -0.003** | 0.076 / 0.037 / -0.002 |
+| Sills (`-0.7..-0.3`) | 0.108 / 0.086 / +0.063 | 0.091 / 0.071 / -0.041 | **0.082 / 0.061 / -0.019** | 0.060 / 0.032 / -0.011 |
+| Undersides (`n_y<-0.7`) | 0.142 / 0.122 / +0.113 | 0.069 / 0.045 / -0.031 | **0.064 / 0.040 / -0.021** | 0.044 / 0.023 / -0.012 |
+| Cockpits (8 pairs, 166,855) | 0.183 / 0.136 / +0.011 | 0.202 / 0.138 / +0.039 | **0.199 / 0.127 / -0.043** | — |
 
-- **No ground term:** Open downward faces still read `0.91..0.97` (correlation 0.33–0.43 comes
-  from occluded undersides), so Forza's AO is car-only hemisphere occlusion and `(1 + n_y) / 2`
-  does not double-count the ground.
-- **Open for #597:** On occluded vertices `AO * (1 + n_y)/2` approximates the joint sky-visibility
-  integral only if car occluders are symmetric across the horizon; vanilla's `0.13..0.25` floor
-  below `n_y = -0.6` and `DEFAULT_AO = 0.8` (constant-AO pools like FM4 glass) remain unexplained.
-  Replacing the fit predicts roofs +25% (`0.80 -> 1.0`), sides -5% (`0.525 -> 0.5`), undersides
-  `0.25 -> ~0.02`.
+- **Derived converter rule (`forza2dsf/vertices.py` `body_sky` / `body_skies`,
+  `tools/accel/src/body_sky.cpp` `dsff_body_sky`):** Eliminates all three fitted constants
+  (`SKY_FLOOR`, `SKY_RANGE`, `DEFAULT_AO`). For each body/cockpit mesh, builds one binned-SAH
+  BVH over the opaque triangles (`fm.classify(mat)[0] not in (fm.SKIP, fm.GLASS)`) at per-section
+  finest positive LOD (0 for cockpits) and traces `BODY_SKY_RAYS = 32` cosine-weighted Fibonacci
+  rays from `p + BODY_SKY_EPS * unit(n)` (`3 mm`, matching `WHEEL_AO_VOXEL`; RMSE `0.025` vs 256
+  rays). Rays with `d_y <= 0` return 0 immediately; upward rays score 1 iff they clear all
+  front-facing triangles (`det > 1e-12`). Works identically in Forza space (`Placement` is a proper
+  180° rotation about `+y`). Chase-view cabins trace against `(*body_sections, *cabin_sections)`
+  so the roof and pillars shadow the interior. Standalone `vertex_sky` fallback (e.g.
+  `forza_render.py`) uses `SKY_FLOOR = 0.0`, `SKY_RANGE = 1.0`, `DEFAULT_AO = 1.0`.
+- **CPU cost (native `dsff_body_sky`, binned-SAH compact BVH):** `0.28–0.36 s` per car for all
+  four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` 356 ms, `DOD_CHALLENGERSRT8_09` 284 ms,
+  `AUD_R8V10_10` 360 ms, `PEU_205T16_84` 313 ms).
 
 ### Vanilla wheel bake and derivation (confirmed-static / derived)
 
@@ -576,6 +625,7 @@ limit), **tooling** (surveys/checks only).
 | `axle_fits`: wheel scaling to `Data_Car` tyre | clamped `0.6..1.6` width, `0.77..1.3` radial | unclamped | Forza draws its wheel at exact `Data_Car` size. Roster radial `0.865..1.202` (never clamped), axial `0.637..1.654` (clamped only on rear of `AST_007_AMRLola_09`, `AST_6_AMRLola_11`, `AUD_2_R15TDI_09`: +12.2 / +12.2 / +10.8 mm wider, hubs 6.1 / 6.1 / 5.4 mm inboard; outer wall unchanged) |
 | `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | coherent per-source pose, coverage first then strict lexicographic containment violation (`gap`, `lateral`) and arch alignment (`\|lateral\| + \|dy\|`), zero tie tolerance | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 134/192 pick gamedb, 85 cars change vs master (83 MAXData -> gamedb, 2 gamedb -> MAXData), 6 listed misses ("Track and ride height per car") |
 | Wheel sky (#525) | open 0.64, side share 0.5 | open 0.5, body visibility integrated per ray | Cosine sky and the port's own arches at every hub sharing the part ("Wheel sky term") |
+| Body sky (#597) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | single-sided BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, and 8 matched cockpits ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
 
 ### Left fitted or unknown, with their issues
 
@@ -617,6 +667,5 @@ limit), **tooling** (surveys/checks only).
 2. **Blur disc texels (#407, #419):** Replace `wheel2.xds` + backdrop 60 with derived rim
    rotational-mean ramp (`forza-lamps-blur-re.md` 2.4, #423) in `dsf_materials`.
 3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
-4. **Body sky bake (#597):** Resolve the floor below `n_y = -0.6` and the occluded-vertex integral.
-5. **Brake rotor materials/geometry (#524):** Decode `rotor0..4.xds` assignment and replace fitted
+4. **Brake rotor materials/geometry (#524):** Decode `rotor0..4.xds` assignment and replace fitted
    `ROTOR_RING` / swatches / 2000-triangle budget.
