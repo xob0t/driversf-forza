@@ -10,6 +10,7 @@ import numpy as np
 from dsfforza import _accel
 from dsfforza.convert.dsf_common import Placement
 from dsfforza.convert.forza2dsf import wheels as w
+from dsfforza.formats import carbin
 
 
 def _roof(height=1.0):
@@ -82,3 +83,25 @@ def test_wheel_turn_native_parity():
     with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
         reference = w.wheel_sky(pts, normals, wheel, arches=(body,))
     assert w.wheel_sky(pts, normals, wheel, arches=(body,)) == reference
+
+
+def test_equal_fits_do_not_share_different_arch_bakes():
+    def section(material, points):
+        zero = (0.0, 0.0, 0.0)
+        verts = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (-1.0, 0.0, 0.0)) for p in points]
+        sub = carbin.SubSection(material, 1, 4, (0.0,) * 8, [0, 1, 2])
+        return carbin.Section(material, zero, zero, zero, verts, [], [sub])
+
+    # One overhanging fender, only at the +x DSF front wheel.
+    rim = section("rim", [(0, 0, 0), (0, 0.1, 0), (0, 0, 0.1)])
+    body = section("body", [(-0.8, 0.2, -1), (-1.2, 0.2, -1), (-0.8, 0.2, -1.4)])
+    hubs = (Placement(0, 0), (0.8, 0, 1), (0.8, 0, -1))
+    arches = w.wheel_arches([body], *hubs)
+    left, right = arches["front"].frames()
+    np.testing.assert_allclose(left[0, 2], [0, 0.2, 0.4])
+    np.testing.assert_allclose(right[0, 2], [-1.6, 0.2, -0.4])
+    front = w.wheel_skies([rim], 1, arches=arches["front"])
+    rear = w.wheel_skies([rim], 1, arches=arches["rear"])
+    assert min(front.values()) < min(rear.values()) == 0.5
+    assert w.wheel_skies([rim], 1, arches=w.wheel_arches([body], *hubs)["front"]) is front
+    assert w.wheel_skies([rim], 1, arches=w.wheel_arches([], *hubs)["front"]) == rear

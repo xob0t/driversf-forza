@@ -1,6 +1,6 @@
 # Wheels: the Forza wheel model in DSF
 
-Updated: 2026-11-13
+Updated: 2026-12-16
 
 How vanilla DSF wheels work, how Forza wheels map onto them, and every conversion rule in
 `src/dsfforza/convert/forza2dsf/wheels.py`, `car.py`, `wheel_clearance.py`, and `wheel_fit.py`.
@@ -68,20 +68,21 @@ Confirmed-static unless noted.
 Confirmed-static and confirmed-runtime. Forza wheel vertices carry AO byte 0 everywhere. Without
 self-occlusion, the inside barrel lit as brightly as the rim face (making e.g. `PEU_205T16_84`'s
 white wheels look flat with bright holes). Median `s0.w` across all 140 vanilla four-wheeled
-exteriors vs `wheel_sky`:
+exteriors and the two earlier port bakes (historical comparison):
 
-| Surface (DSF wheel frame) | Vanilla (140 cars) | Old flat AO | `wheel_sky` (40 cars) |
+| Surface (DSF wheel frame) | Vanilla (140 cars) | Old flat AO | Previous `wheel_sky` (40 cars) |
 | --- | ---: | ---: | ---: |
 | outward faces (`+x`) | 0.64 (tyre), 0.635 (caps) | 0.42 | 0.56 (rim), 0.61 (tyre) |
 | inward faces (`-x`) | 0.02 | 0.42 | 0.00 |
 | facing axle (barrel interior) | 0.15 | 0.42 | 0.24 |
 | tread (radial outward) | 0.29 | 0.42 | 0.29 |
 
-**Rule (`forza2dsf.wheel_sky`, `wheel_skies`):** `WHEEL_SKY_OPEN (0.64)` x share of 24
-cosine-weighted hemisphere rays escaping a 3 mm voxel grid of the wheel's triangles + brake rotor
-(skipping hits < 3 voxels; inboard rays blocked; rays past tyre radius count `WHEEL_SKY_SIDE =
-0.5`). Agrees with exact ray-triangle to 0.03 mean (r = 0.97) in ~0.4 s/LOD. See "Wheel sky term"
-(#525) for the derived `0.5` open level and per-arch side term.
+**Current bake (#525).** `wheel_sky` keeps the 24 cosine-weighted hemisphere rays and the
+3 mm wheel and rotor voxel grid (skip hits closer than three voxels, close the inboard
+half-space). The previous comparison of this wheel march with direct triangle intersections
+gave 0.03 mean error and r = 0.97. Each escaping ray now contributes the fraction of a
+revolution for which it is above the horizon and clears the car at its hub. The open limit
+is 0.5. See "Wheel sky term" for the integral, shared wheel parts and measured change.
 
 ## Wheel clearance
 
@@ -462,22 +463,63 @@ Issue #597; measured on 3 cached exterior bodies (`carbin.Vertex.extra[0] / 105`
   hosts `0.88`, 33 two-part `0.84`). Per-vehicle scale `k` varies per asset: `0.46 / 0.55 / 0.64 /
   0.75 / 0.85` (p5/p25/p50/p75/p95; 370Z 0.46, Scirocco 0.68, R8 0.71, GT-R 0.76; max `0.59..0.98`),
   so `WHEEL_SKY_OPEN = 0.64` is a fleet median fit.
-- **Derivation:** Averaging the body's sky-visibility rule over wheel rotation `phi` about `x`
-  (`w_y cos phi - w_z sin phi > 0` for exactly half a revolution for any direction `w` off the
-  axle) yields:
-  ```text
-  s0.w = 0.5 * (cosine-weighted share of hemisphere not blocked by wheel or car)
-  ```
-  - **Open level = `0.5`** (matches open body side panels `(1 + 0)/2` and vanilla 370Z `0.46`;
-    scales non-SIDE vertices by `0.5 / 0.64 = 0.78`, -22% wheel ambient).
-  - **Inboard rays = `0`** (blocked by car).
-  - **`WHEEL_SKY_SIDE`:** Share of upper half-turn where radial rays past tyre radius escape the
-    port's body arch (`0` is only a lower bound and makes treads black; needs arch-ray march before
-    removing `TODO(fit, #525)`).
+### Continuous turn integral (#525, derived)
 
-**Prediction (`wheel_sky` `(0.64, 0.5)` vs `(0.5, 0)` lower bound, LOD 1 cached wheels):**
+For unit normal `n` and up vector `Y`, let `S` be the intersection of the unit hemispheres
+centred on `n` and `Y`. A cosine-weighted sample already has density `n.u / pi` there.
+Its sky test is simply `u.y > 0`. By the vector area formula,
+`integral_S u dOmega = (1/2) integral_boundary u cross du`. The two boundary semicircles
+contribute `pi*n` and `pi*Y`, respectively. Taking the dot product with `n/pi` gives
+`(1 + n.y)/2`, including the parallel cases by continuity. In `tests/test_wheel_sky.py`
+65,536 cosine samples at each of nine inclinations reproduce this to within 0.001.
 
-| Car | Faces | Current p50 (p90) | Derived p50 (p90) |
+Rotate both the ray origin (the voxel march's vertex plus its one-voxel normal offset)
+and direction around the axle. Choose the angle origin separately for each ray so that its
+direction is `d = (dx, dy, 0)`, `dy > 0`. In that frame let its origin be `p = (x,y,z)`.
+At angle `alpha`, world up sees `dy*cos(alpha)`. The upper half-turn spans
+`(-pi/2, pi/2)` and a precisely axial direction stays on the horizon. For each escaping
+ray and hub the contribution is
+
+```text
+(pi - length(union of blocked intervals within the upper half-turn)) / (2*pi).
+```
+
+Average over all rays (including zero for wheel hits and inboard rays) and hubs. This
+counts the ground once. Both front and lateral exits from the wheel's rectangular voxel
+box can encounter bodywork. Test the original forward ray for both, since an arch can
+lie inside the box corners. The `WHEEL_SKY_SIDE` export remains only for the isolated
+wheel experiment in `sky_bake.py`, which compares open and closed box sides.
+
+For oriented body triangle `ABC`, plane normal `N = (B-A) cross (C-A)`, the three
+cyclic edge tests `d . ((A-p) cross (B-p))` sum to `d.N`. A hit requires a nonzero sum,
+all edges of its sign or zero, and the forward numerator `(A-p).N` of that sign or zero.
+Expand each edge as `d . (A cross B) + (p cross d) . (B-A)`. Both `d` and `p cross d`
+rotate rigidly, so all four tests have form `k + c*cos(alpha) + s*sin(alpha)`.
+With `t = tan(alpha/2)` their signs are those of
+`(k-c)*t^2 + 2*s*t + k+c`. Split `[-1,1]` at the real roots, test each interval once
+and merge overlaps before measuring angle by `2*atan(t)`. The turn integral is analytic
+for each ray. Sampling remains in the hemisphere and wheel voxel march. A binary tree
+rejects triangle groups using their axial and radial bounds, since at distance `l`
+the squared radius is `(y+l*dy)^2 + z^2` at every angle. No distance cutoff is needed.
+
+`conversion.convert` supplies the same straight-ahead rest hubs as `patch_hubs`, before
+the suspension compensation described under "Wheel clearance". Use the selected Forza
+body's finest positive LOD for all wheel LODs, excluding skipped and glass techniques.
+`Placement.forza` gives each centre in that mesh. On the DSF +x side turn the offsets
+180 degrees about y. On the -x side the UPVH turn cancels that rotation. Even matching
+left and right arches may meet the ray at different angles, so test both. A shared part
+uses all four hubs at their own track and height, a split one uses its two. The cache
+key includes body section identity and the participating hubs. As a static bake this
+holds steering, suspension and body damage at rest.
+
+The tests check overlapping double-sided plates, a slit with half-width 0.00001 at
+unit height, and direct plane intersections at 65,536 angles for 24 offset rays.
+The native and NumPy paths also agree on the final four-decimal values on the 370Z
+and 205 T16 front LOD 1 wheels (2,842 and 2,691 input vertices).
+
+**Earlier lower-bound prediction (`wheel_sky` `(0.64, 0.5)` vs `(0.5, 0)` lower bound, LOD 1 cached wheels):**
+
+| Car | Faces | Previous p50 (p90) | Derived p50 (p90) |
 | --- | --- | --- | --- |
 | `PEU_205T16_84` | outward (`n_x > 0.9`, 732 verts) | 0.613 (0.640) | 0.479 (0.500) |
 | `PEU_205T16_84` | barrel (facing axle) | 0.053 (0.293) | 0.042 (0.229) |
@@ -504,6 +546,7 @@ limit), **tooling** (surveys/checks only).
 | --- | --- | --- | --- |
 | `axle_fits`: wheel scaling to `Data_Car` tyre | clamped `0.6..1.6` width, `0.77..1.3` radial | unclamped | Forza draws its wheel at exact `Data_Car` size. Roster radial `0.865..1.202` (never clamped), axial `0.637..1.654` (clamped only on rear of `AST_007_AMRLola_09`, `AST_6_AMRLola_11`, `AUD_2_R15TDI_09`: +12.2 / +12.2 / +10.8 mm wider, hubs 6.1 / 6.1 / 5.4 mm inboard; outer wall unchanged) |
 | `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | coherent per-source pose, coverage first then strict lexicographic containment violation (`gap`, `lateral`) and arch alignment (`\|lateral\| + \|dy\|`), zero tie tolerance | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 134/192 pick gamedb, 85 cars change vs master (83 MAXData -> gamedb, 2 gamedb -> MAXData), 6 listed misses ("Track and ride height per car") |
+| Wheel sky (#525) | open 0.64, side share 0.5 | open 0.5, body visibility integrated per ray | Cosine sky and the port's own arches at every hub sharing the part ("Wheel sky term") |
 
 ### Left fitted or unknown, with their issues
 
@@ -511,7 +554,6 @@ limit), **tooling** (surveys/checks only).
 | --- | --- | --- | --- | --- |
 | Blur disc texels (`wheel_blur_section` UV0 into `wheel2.xds` via `blur_picture_map`; `dsf_materials.wheel_blur_texels`: rim PaintScale, backdrop 60, gloss 0.44, picture mean tint) | — | fitted | derived rule written (`forza-lamps-blur-re.md` 2.4: radial ramp of converted rim rotational mean, tint = chroma); texels live in `dsf_materials` | #407, #419 |
 | `WHEEL_BLUR_SKY` | 0.9 | fitted | vanilla discs' `0.9..1.0` after 0.56 looked dark on 370Z; section 2.4 per-ring rim mean AO requires 2.4's texels | #407 |
-| `WHEEL_SKY_OPEN`, `WHEEL_SKY_SIDE` | 0.64, 0.5 | fitted | vanilla outward median of medians and tread match; ray march itself is derived. Open level derived as 0.5; side share needs arch ray march ("Wheel sky term") | #525 |
 | `ROTOR_RING` | 0.6 of rotor radius | fitted | no gap in roster triangle centroids by `r / outer` (0.5–0.55: 125k, 0.55–0.6: 160k, 0.6–0.65: 128k) | #524 |
 | Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | Forza's `rotor0..4.xds` not read; per-rotor selection untraced | #524 |
 | `plain_rotor` hat radius | 0.85 x ring inner radius | unknown | | #524 |
@@ -546,7 +588,6 @@ limit), **tooling** (surveys/checks only).
 2. **Blur disc texels (#407, #419):** Replace `wheel2.xds` + backdrop 60 with derived rim
    rotational-mean ramp (`forza-lamps-blur-re.md` 2.4, #423) in `dsf_materials`.
 3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
-4. **Sky bake (#525, #597):** Implement `WHEEL_SKY_OPEN = 0.5` + per-wheel arch-ray escape share
-   for `WHEEL_SKY_SIDE`; resolve body bake floor below `n_y = -0.6` and occluded-vertex integral.
+4. **Body sky bake (#597):** Resolve the floor below `n_y = -0.6` and the occluded-vertex integral.
 5. **Brake rotor materials/geometry (#524):** Decode `rotor0..4.xds` assignment and replace fitted
    `ROTOR_RING` / swatches / 2000-triangle budget.
