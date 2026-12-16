@@ -205,38 +205,38 @@ class PhysicalArchFit(unittest.TestCase):
         self.assertAlmostEqual(lat_out, 0.03, delta=1e-6)
 
     def test_better_arch_fit_ordering(self):
-        """Violation difference > ARCH_CELL decides first; within one cell, alignment decides;
-        exact ties, boundary 5 mm, and non-finite inputs behave consistently."""
+        """Strict lexicographic ordering: arch coverage first, then containment violation
+        (zero tolerance), then alignment; exact ties and non-finite inputs keep here."""
         from dsfforza.convert.forza2dsf.car import better_arch_fit, compare_arch_wheel_fits
 
         # Clearer source wins even if tucked further from fender (e.g. PEU_205T16_84)
         self.assertTrue(better_arch_fit((0.0, 0.47), (0.048, 0.39)))
         self.assertFalse(better_arch_fit((0.048, 0.39), (0.0, 0.47)))
+        # Strict violation comparison with zero tie tolerance
+        self.assertFalse(better_arch_fit((0.004, 0.05), (0.0, 0.23)))
+        self.assertTrue(better_arch_fit((0.043, 0.18), (0.044, 0.06)))
 
-        # Both clear (0 == 0): closer alignment wins (e.g. CHR_JeepGCSRT8_12, CIT_C1_11)
+        # Equal violation (e.g. both clear at 0.0): closer alignment wins
         self.assertTrue(better_arch_fit((0.0, 0.13), (0.0, 0.37)))
         self.assertFalse(better_arch_fit((0.0, 0.37), (0.0, 0.13)))
-
-        # Violation difference within one depth cell (ARCH_CELL = 5 mm) falls through to alignment
-        self.assertFalse(better_arch_fit((0.043, 0.18), (0.044, 0.06)))
-        self.assertTrue(better_arch_fit((0.004, 0.05), (0.0, 0.23)))
-        # Exact 5 mm boundary (including float subtraction 0.045 - 0.040) consistently uses alignment
-        self.assertTrue(better_arch_fit((0.045, 0.05), (0.040, 0.20)))
-        self.assertTrue(better_arch_fit((0.005, 0.05), (0.0, 0.20)))
+        self.assertTrue(better_arch_fit((0.02, 0.10), (0.02, 0.20)))
 
         # Exact tie and non-finite inputs keep here (MAXData.xml)
         self.assertFalse(better_arch_fit((0.0, 0.15), (0.0, 0.15)))
         self.assertFalse(better_arch_fit((float("nan"), 0.01), (0.0, 0.20)))
         self.assertFalse(better_arch_fit((0.0, 0.01), (float("nan"), 0.20)))
 
-        # Asymmetric missing coverage cannot beat a candidate that stays under its arches
+        # Asymmetric missing coverage cannot beat a candidate that stays under its arches,
+        # even when the full-coverage pose has non-zero penetration
         here_full = ((0.05, -0.02, 0.01),) * 4
         there_missing = ((0.05, None, None),) * 4
-        pick, _, _ = compare_arch_wheel_fits(there_missing, here_full)
-        self.assertFalse(pick)
-        # Conversely, a candidate that finds all 4 arches beats one that missed them
-        pick_rev, _, _ = compare_arch_wheel_fits(here_full, there_missing)
-        self.assertTrue(pick_rev)
+        self.assertFalse(compare_arch_wheel_fits(there_missing, here_full)[0])
+        self.assertTrue(compare_arch_wheel_fits(here_full, there_missing)[0])
+
+        missing_inf = ((float("inf"), None, None),) * 4
+        full_pen = ((-0.002, -0.020, 0.010),) * 4
+        self.assertFalse(compare_arch_wheel_fits(missing_inf, full_pen)[0])
+        self.assertTrue(compare_arch_wheel_fits(full_pen, missing_inf)[0])
 
     def test_arch_fit_cache_separates_empty_and_loaded_body(self):
         """An empty-body arch_fit call must not poison a subsequent call with the loaded body."""

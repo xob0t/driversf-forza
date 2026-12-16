@@ -225,17 +225,14 @@ _FIT_CACHE: dict = {}
 
 def better_arch_fit(there: tuple[float, float], here: tuple[float, float]) -> bool:
     """Whether ``there`` fits the car's arches better than ``here`` (each ``(violation_m,
-    alignment_m)``): strictly smaller physical containment violation beyond the 4-wheel
-    quadrature discretization bound ``sqrt(4) * (ARCH_CELL / 2) = ARCH_CELL`` (5 mm), else
-    strictly smaller alignment offset to the arch opening. Non-finite inputs and ties keep
-    ``here`` (MAXData.xml)."""
+    alignment_m)``): strictly smaller physical containment violation (3D body penetration
+    plus fender protrusion), breaking ties by strictly smaller alignment offset to the arch
+    opening. Non-finite inputs and exact ties keep ``here`` (MAXData.xml)."""
     import math
-
-    from dsfforza.convert.forza2dsf.wheels import ARCH_CELL
 
     if not all(math.isfinite(x) for x in (*there, *here)):
         return False
-    if round(abs(there[0] - here[0]), 9) > ARCH_CELL:
+    if there[0] != here[0]:
         return there[0] < here[0]
     return there[1] < here[1]
 
@@ -303,13 +300,11 @@ def compare_arch_wheel_fits(
     there_wheels: tuple[tuple[float, float | None, float | None], ...],
     here_wheels: tuple[tuple[float, float | None, float | None], ...],
 ) -> tuple[bool, tuple[float, float], tuple[float, float]]:
-    """Compare two 4-wheel poses over equivalent evidence: 3D body penetration over all 4
-    wheels plus lateral/vertical arch readings only on wheels where both poses found an arch.
-    A pose that loses arch coverage (strictly fewer lateral readings) cannot win over a pose
-    that stays under its arches."""
+    """Compare two 4-wheel poses over equivalent evidence: arch coverage first (a pose that
+    detects strictly more arches wins), then 3D body penetration over all 4 wheels plus
+    fender protrusion on shared arches, breaking ties by lateral/vertical alignment on shared
+    arches."""
     import math
-
-    from dsfforza.convert.forza2dsf.wheels import ARCH_CELL
 
     h_viol = t_viol = h_align = t_align = 0.0
     h_cov = t_cov = 0
@@ -334,7 +329,7 @@ def compare_arch_wheel_fits(
             t_align += abs(tdy)
     here_score = (h_viol, h_align)
     there_score = (t_viol, t_align)
-    if t_cov != h_cov and round(abs(t_viol - h_viol), 9) <= ARCH_CELL:
+    if t_cov != h_cov:
         return t_cov > h_cov, there_score, here_score
     return better_arch_fit(there_score, here_score), there_score, here_score
 
