@@ -232,11 +232,14 @@ class TyreMap:
 # (only the blur programs read byte 3, and they draw grey). So the port keeps its sharp rim
 # and gets the disc only: a dish just in front of the rim face (the face's outer envelope,
 # WHEEL_BLUR_LIFT out), out to the rim's edge, on a copy of GLOBAL_Wheel_Blur_SpokeDisc that
-# samples the car's atlas, where the middle of Forza's own spinning-wheel pictures
-# (wheel2.xds, fm.WHEEL_BLUR) goes, laid over a dark backdrop so the disc is opaque once
-# faded in: the rim under it is hidden as vanilla's faded-out rim is. Without that picture
-# (no wheel archive, --textures none) the disc uses the shared SpokeDisc and its own texture,
-# mapped like vanilla discs (u = 0.5 - z / 2R, v = 0.5 - y / 2R in the DSF wheel frame).
+# samples the car's atlas, opaque once faded in: the rim under it is hidden as vanilla's
+# faded-out rim is. Its texels are the converted rim spinning (dsf_materials.Texturing.
+# _wheel_blur_ramp, research/forza-lamps-blur-re.md 2.4), written into an atlas slot of the size
+# of Forza's spinning-wheel picture (wheel2.xds, fm.WHEEL_BLUR; none of its texels are kept).
+# Both UVs map the disc like vanilla discs (u = 0.5 - z / 2R, v = 0.5 - y / 2R in the DSF wheel
+# frame): UV0 into that slot, R the largest edge of the disc's LODs (one map for all of them,
+# as they share the slot's ramp); UV1 onto the shared SpokeDisc's texture, R each LOD's edge.
+# Without the picture (no wheel archive, --textures none) the disc uses the shared SpokeDisc.
 # Forza's own LOD 5 wheel (503 of the 573 roster cars; 17 at LOD 3) has no sharp rim at all,
 # only its blur_rim disc; there the disc is the rim and stays (byte 3 = 1).
 WHEEL_BLUR_SECTION = "dsf_wheel_blur"
@@ -246,13 +249,6 @@ WHEEL_BLUR_RINGS = 6  # rings of the dish, centre to rim edge (fewer where the f
 WHEEL_BLUR_FLAT = 0.001  # m: a ring this close to the line through its neighbours is left out
 WHEEL_BLUR_SEGMENTS = 24
 WHEEL_BLUR_LIFT = 0.003  # m in front of the rim face
-# Baked sky of the disc's vertices, as on vanilla discs (0.9 to 1.0; their rims 0.64). With the
-# converted rim's 0.56 the faded-in disc came out darker than the rim it covers (370Z in game:
-# mean grey of the wheel face 90 at rest, 70 at 60 mph; the vanilla 370Z's 103 and 146).
-# TODO(fit, #407): vanilla's convention and a 370Z shot; the derived rule (forza-lamps-blur-re.md
-# 2.4) gives each ring the rim's mean AO there, as the disc texels take the rim's own rotational
-# mean (dsf_materials.Texturing._wheel_blur_ramp).
-WHEEL_BLUR_SKY = 0.9
 # Barycentric samples of each triangle for the rim face's envelope: corners, edge midpoints,
 # centroid.
 _FACE_SAMPLES = (
@@ -296,32 +292,6 @@ def wheel_has_rim(sections, lod: int, centre=(0.0, 0.0, 0.0)) -> bool:
     return rim > 0 and rim >= 0.5 * whole
 
 
-def blur_picture_map(sections):
-    """((u0, u_y, u_z), (v0, v_y, v_z)): Forza's planar map of its spinning-wheel pictures,
-    fitted to the blur_rim vertices (Forza wheel frame; residual 0 on all but a few roster
-    cars), or None (no blur_rim, or one that is not a plain planar map)."""
-    import numpy as np
-
-    subs = sorted(
-        ((s, sub) for s in sections for sub in s.subsections if sub.lod > 0 and sub.material.lower() == "blur_rim"),
-        key=lambda item: item[1].lod,
-    )
-    for section, sub in subs:
-        pool = section.vertices_for(sub)
-        ids = sorted({i for t in sub.triangles() for i in t})
-        if len(ids) < 3:
-            continue
-        xo, xs, yo, ys = sub.uv_transform[:4]
-        a = np.array([(1.0, pool[i].position[1], pool[i].position[2]) for i in ids])
-        uv = np.array([(pool[i].uv0[0] * xs + xo, pool[i].uv0[1] * ys + yo) for i in ids])
-        cu = np.linalg.lstsq(a, uv[:, 0], rcond=None)[0]
-        cv = np.linalg.lstsq(a, uv[:, 1], rcond=None)[0]
-        rms = float(np.sqrt(((a @ cu - uv[:, 0]) ** 2 + (a @ cv - uv[:, 1]) ** 2).mean()))
-        if rms <= 0.01 and abs(cu[1] * cv[2] - cu[2] * cv[1]) > 1.0:
-            return tuple(float(c) for c in cu), tuple(float(c) for c in cv)
-    return None
-
-
 def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section | None:
     """The speed-blur disc of the Forza wheel model (Forza wheel frame, like the model):
     for each Forza wheel LOD in `lods`, a dish of WHEEL_BLUR_RINGS x WHEEL_BLUR_SEGMENTS
@@ -329,21 +299,17 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
     of the rim face (-x; per ring the outermost point of every non-tyre subsection within
     a ring of it, so the dish never cuts a spoke), out to the rim's edge (the rim's largest
     radius, at most the tyre's smallest). One subsection per LOD, technique
-    fm.WHEEL_BLUR_TECHNIQUE: UV0 in Forza's blur picture (blur_picture_map, else the
-    vanilla disc map), UV1 the vanilla disc map (the shared SpokeDisc's texture), and
-    `always` when the LOD has no sharp rim (wheel_has_rim). None without a rim."""
+    fm.WHEEL_BLUR_TECHNIQUE: UV0 the vanilla disc map over the largest edge of all the
+    LODs (the slot dsf_materials writes the disc's texels into), UV1 the vanilla disc map
+    over the LOD's own edge (the shared SpokeDisc's texture), and `always` when the LOD has
+    no sharp rim (wheel_has_rim). None without a rim."""
     import numpy as np
 
     from dsfforza.convert import forza_materials as fm
 
-    # UV0 maps the disc onto the slot of Forza's blur picture, where dsf_materials writes the
-    # radial ramp of the converted rim's rotational mean (Texturing._wheel_blur_ramp,
-    # forza-lamps-blur-re.md 2.4); the map only places the disc in that slot.
-    picture = blur_picture_map(sections)
     _, cy, cz = centre  # the face's x is the model's own
     weights = np.array(_FACE_SAMPLES)
-    verts: list[carbin.Vertex] = []
-    subs = []
+    dishes = []  # (lod, ring radii, face x per ring, edge)
     for lod in sorted(set(lods)):
         pts, tyre_r = [], []
         for s in sections:
@@ -388,17 +354,19 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
             if bend[n] >= WHEEL_BLUR_FLAT:
                 break
             del keep[n + 1]
-        rings, face = rings[keep], [face[k] for k in keep]
+        dishes.append((lod, rings[keep], [face[k] for k in keep], edge))
+    # UV0: one map for every LOD, the largest edge at the slot's border, so the LODs share the
+    # slot's radial ramp (dsf_materials._disc_map inverts it) and no vertex leaves the slot.
+    slot = max((d[3] for d in dishes), default=1.0)
+    verts: list[carbin.Vertex] = []
+    subs = []
+    for lod, rings, face, edge in dishes:
         base = len(verts)
 
         def add(x, y, z, edge=edge):
             dy, dz = y - cy, z - cz
             plain = (0.5 + dz / (2 * edge), 0.5 - dy / (2 * edge))  # the vanilla map, before the turn
-            uv0 = plain
-            if picture is not None:
-                (u0, uy, uz), (v0, vy, vz) = picture
-                uv0 = (u0 + uy * y + uz * z, v0 + vy * y + vz * z)
-            uv0 = tuple(min(1.0, max(0.0, c)) for c in uv0)  # the picture ends at the rim's edge
+            uv0 = (0.5 + dz / (2 * slot), 0.5 - dy / (2 * slot))
             verts.append(carbin.Vertex((x, y, z), uv0, plain, (-1.0, 0.0, 0.0)))
 
         add(face[0] - WHEEL_BLUR_LIFT, cy, cz)
@@ -425,6 +393,185 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
     hi = tuple(max(v.position[k] for v in verts) for k in range(3))
     version = sections[0].version if sections else 0
     return carbin.Section(WHEEL_BLUR_SECTION, (0.0, 0.0, 0.0), lo, hi, verts, [], subs, version)
+
+
+_RASTER_CELLS = 1 << 21  # (triangle, angle) pairs tested at a time (memory only)
+# Barycentric slack: a sample on an edge two triangles share is inside both despite rounding
+# (without it the samples on a fan's spokes fell through to the surface behind).
+_EDGE = 1e-9
+
+
+def face_raster(tris, centre, radii, angles: int):
+    """What a spinning wheel shows round the axle: on each ring of `radii` round `centre`
+    ((y, z), Forza wheel frame: axle along x, the face toward -x), at `angles` angles
+    ((k + 0.5) / angles of a turn), the front-most triangle of `tris` ((n, 3, 3) positions)
+    along the axle (smallest x). Triangles seen edge on (no area across the axle) or with
+    non-finite corners cover nothing. Returns (triangle index (rings, angles), -1 where
+    none covers the sample; barycentric weights of the sample in it (rings, angles, 3))."""
+    tris = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    radii = np.asarray(radii, dtype=np.float64).reshape(-1)
+    index = np.full((len(radii), angles), -1, dtype=np.int64)
+    weights = np.zeros((len(radii), angles, 3))
+    if not len(tris) or not len(radii):
+        return index, weights
+    y = tris[..., 1] - centre[0]
+    z = tris[..., 2] - centre[1]
+    x = tris[..., 0]
+    d = (z[:, 1] - z[:, 2]) * (y[:, 0] - y[:, 2]) + (y[:, 2] - y[:, 1]) * (z[:, 0] - z[:, 2])
+    ok = np.isfinite(tris).all((1, 2)) & (np.abs(d) > 1e-12)
+    lo_y, hi_y, lo_z, hi_z = y.min(1), y.max(1), z.min(1), z.max(1)
+    # The ring crosses the triangle's box only between the box's nearest and farthest points.
+    near = np.hypot(np.maximum(0.0, np.maximum(lo_y, -hi_y)), np.maximum(0.0, np.maximum(lo_z, -hi_z)))
+    far = np.hypot(np.maximum(np.abs(lo_y), np.abs(hi_y)), np.maximum(np.abs(lo_z), np.abs(hi_z)))
+    theta = (np.arange(angles) + 0.5) / angles * 2 * np.pi
+    cos, sin = np.cos(theta), np.sin(theta)
+    every = np.arange(angles)
+    for k, r in enumerate(radii):
+        cand = np.flatnonzero(ok & (near <= r) & (far >= r))
+        if not len(cand):
+            continue
+        py, pz = r * cos, r * sin
+        depth = np.full(angles, np.inf)
+        step = max(1, _RASTER_CELLS // angles)
+        for s0 in range(0, len(cand), step):
+            c = cand[s0 : s0 + step]
+            qy = py[None, :] - y[c, 2:3]
+            qz = pz[None, :] - z[c, 2:3]
+            l1 = ((z[c, 1:2] - z[c, 2:3]) * qy + (y[c, 2:3] - y[c, 1:2]) * qz) / d[c, None]
+            l2 = ((z[c, 2:3] - z[c, 0:1]) * qy + (y[c, 0:1] - y[c, 2:3]) * qz) / d[c, None]
+            l3 = 1.0 - l1 - l2
+            at = l1 * x[c, 0:1] + l2 * x[c, 1:2] + l3 * x[c, 2:3]
+            at = np.where((l1 >= -_EDGE) & (l2 >= -_EDGE) & (l3 >= -_EDGE), at, np.inf)
+            j = np.argmin(at, axis=0)  # the first of equals, as a strict test in triangle order
+            best = at[j, every]
+            nearer = best < depth
+            if not nearer.any():
+                continue
+            depth[nearer] = best[nearer]
+            index[k, nearer] = c[j[nearer]]
+            weights[k, nearer] = np.stack([l1[j, every], l2[j, every], l3[j, every]], 1)[nearer]
+    return index, weights
+
+
+def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None) -> dict:
+    """{(id(pool), index): s0.w} for the blur disc's vertices at `lod` (wheel_blur_section,
+    among `sections`): the baked sky of the rim the disc stands for, ring by ring
+    (research/forza-lamps-blur-re.md 2.4; #407).
+
+    The disc and the rim draw with the same light function (GPCH 120 and 124, the Lights and
+    Chassis programs: research/wheels.md, "What the engine does with s0.w"), which is affine
+    in the vertex's sky `ao`: `L(ao) = amb x ao + dir x (1 + k (ao - 1))`. Round a ring of
+    radius r the spinning rim shows mean(L(ao) x albedo) = L(S(r) / M(r)) x M(r), with
+    M(r) = mean(albedo) and S(r) = mean(ao x albedo) (luminance; gaps draw nothing), and the
+    disc's texels give it M(r) (dsf_materials.wheel_blur_ramp). So the disc's sky at r is
+    S(r) / M(r), the rim's sky weighted by the luminance it is drawn with there. The disc
+    interpolates its vertex skies linearly between its rings, so they are the values whose
+    interpolation brings ao(r) x M(r) closest to S(r) over the disc's area (least squares on
+    dsf_materials.WHEEL_BLUR_RINGS rings out to the disc's edge), kept within the range of the
+    rim's own skies.
+
+    The rim is the front-most surface along the axle (face_raster) among the subsections
+    `drawn(section, sub)` accepts at that LOD, the tyre and the disc left out (the brake rotor
+    counts where it is among the sections). A disc LOD without a sharp rim (`always`) stands
+    for the rim of the finest LOD that has one, as its texels do.
+
+    skies_at(lod) -> {(id(pool), index): s0.w} of that LOD's wheel vertices (wheel_skies);
+    albedo(section, sub) -> colours(triangle index, barycentric weights (k, 3)) -> linear RGB
+    (k, 3), or None where it isn't known (then, as on a rim drawn all black, every covered
+    sample weighs alike). A disc nothing covers draws black texels; its sky is 0."""
+    from dsfforza.convert.dsf_materials import WHEEL_BLUR_ANGLES, WHEEL_BLUR_RINGS
+
+    out: dict = {}
+    for disc_section in sections:
+        for sub in disc_section.subsections:
+            if sub.lod != lod or not is_blur_disc(sub):
+                continue
+            source = lod
+            if getattr(sub, "always", False):
+                rims = [d.lod for d in disc_section.subsections if is_blur_disc(d) and not getattr(d, "always", False)]
+                source = min(rims, default=lod)
+            pool = disc_section.vertices_for(sub)
+            ids = sorted({i for t in sub.triangles() for i in t})
+            if not ids:
+                continue
+            yz = np.array([pool[i].position[1:] for i in ids], dtype=np.float64)
+            centre = yz.mean(0)  # the dish is rings of evenly spaced vertices round the axle
+            radius = np.hypot(yz[:, 0] - centre[0], yz[:, 1] - centre[1])
+            knots, ring_of = np.unique(np.round(radius, 9), return_inverse=True)
+            rr = (np.arange(WHEEL_BLUR_RINGS) + 0.5) / WHEEL_BLUR_RINGS * knots[-1]
+            mean, lit, sky_range = _rim_rings(sections, source, skies_at, drawn, albedo, centre, rr, WHEEL_BLUR_ANGLES)
+            values = _knot_skies(knots, rr, mean, lit, sky_range)
+            for i, k in zip(ids, ring_of.reshape(-1), strict=True):
+                out[(id(pool), i)] = round(float(values[k]), 4)
+    return out
+
+
+def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angles: int):
+    """(M, S, (lowest, highest) sky) of the rim on each ring of `radii` (wheel_blur_skies): M the
+    mean luminance it is drawn with, S the mean of sky x luminance (gaps 0); by coverage (1 where
+    covered) when the albedo isn't known or is black wherever the rim is. None without a rim."""
+    from dsfforza.convert.dsf_materials import _LUMA
+
+    tris, sky, owner = [], [], []
+    known = albedo is not None
+    skies = None
+    for section in sections:
+        for sub in section.subsections:
+            if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
+                continue
+            if not drawn(section, sub):
+                continue
+            if skies is None:
+                skies = skies_at(lod)
+            pool = section.vertices_for(sub)
+            fn = albedo(section, sub) if known else None
+            known = known and fn is not None
+            for k, t in enumerate(sub.triangles()):
+                tris.append([pool[i].position for i in t])
+                sky.append([skies.get((id(pool), i), np.nan) for i in t])
+                owner.append((fn, k))
+    if not tris:
+        return None, None, None
+    index, w = face_raster(tris, centre, radii, angles)
+    sky = np.asarray(sky, dtype=np.float64)
+    covered = index >= 0
+    ao = (w * sky[np.where(covered, index, 0)]).sum(-1)
+    covered &= np.isfinite(ao)
+    if not covered.any():
+        return None, None, None
+    ao = np.where(covered, ao, 0.0)
+    weight = covered.astype(np.float64)
+    if known:
+        lum = np.zeros(index.shape)
+        for tri in np.unique(index[covered]):
+            sel = covered & (index == tri)
+            fn, k = owner[tri]
+            lum[sel] = np.asarray(fn(k, w[sel]), dtype=np.float64) @ _LUMA
+        lum = np.where(covered, np.nan_to_num(np.maximum(lum, 0.0)), 0.0)
+        if lum.any():
+            weight = lum
+    return weight.mean(1), (weight * ao).mean(1), (float(ao[covered].min()), float(ao[covered].max()))
+
+
+def _knot_skies(knots, rr, mean, lit, sky_range) -> np.ndarray:
+    """The disc's sky at its ring radii `knots` (wheel_blur_skies), linear between them: the least
+    squares fit to the rim's weighted sky lit(r) / mean(r) on the rings `rr`, each ring weighted by
+    the light it carries (its area x mean(r)). The interpolation reproduces a constant, so the fit
+    gives the disc's sky x mean the rim's lit exactly over the whole disc (the normal equations
+    summed over the knots), and the profile as closely as the disc's rings can."""
+    if mean is None or knots[-1] <= 0:
+        return np.zeros(len(knots))
+    basis = np.stack([np.interp(rr, knots, np.eye(len(knots))[j]) for j in range(len(knots))], 1)
+    weight = rr * mean  # a ring's area is 2 pi r dr
+    on = weight > 0
+    values = np.zeros(len(knots))
+    root = np.sqrt(weight[on])
+    a = basis[on] * root[:, None]
+    seen = np.abs(a).sum(0) > 0
+    if seen.any():
+        values[seen] = np.linalg.lstsq(a[:, seen], lit[on] / mean[on] * root, rcond=None)[0]
+        values = np.interp(knots, knots[seen], values[seen])  # a ring nothing lights: its neighbours'
+    return np.clip(values, *sky_range)
 
 
 # Brake rotors (research/wheels.md, "Brake rotors"). Forza draws the disc and hub behind the

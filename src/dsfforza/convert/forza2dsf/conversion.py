@@ -38,7 +38,6 @@ from dsfforza.convert.forza2dsf.vertices import Placement, body_skies, host_glas
 from dsfforza.convert.forza2dsf.wheels import (
     axle_fits,
     axle_tyres,
-    blur_picture_map,
     brake_rotor_section,
     wheel_arches,
     wheel_blur_section,
@@ -268,7 +267,6 @@ def convert(
                     f"LOD {sub.lod} {'always (no sharp rim)' if sub.always else 'fades in'}"
                     for sub in blur_disc.subsections
                 )
-                + ("" if blur_picture_map(car.wheel) else "; no blur_rim to map Forza's picture: the vanilla map")
             )
     report: dict = {
         "placement": {
