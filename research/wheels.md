@@ -531,6 +531,35 @@ and 205 T16 front LOD 1 wheels (2,842 and 2,691 input vertices).
 Ruled out: engine-defined open level (shader passes `s0.w` directly), single vanilla wheel level
 (per-asset spread `0.45..0.90`), and rest-angle `(1 + n_y)/2` (turns with wheel).
 
+### Converted wheel survey (#525, confirmed-static)
+
+Compared `fb3e26c8` with `d237bd33` in `out/before` and `out/after` (five-car
+`port_batch build --gui --packages --jobs 2`). Medians of decoded clean exterior
+`s0.w` over distinct position/normal pairs per submodel, pooling both wheel parts when
+split. Omit the fade-in disc and the rotor UV swatches. Outward means `n.x > 0.9`.
+Barrel and tread mean radial normal below -0.9 on the rim and above 0.9 on the tyre.
+These bins describe the survey only. Position, normal and UV arrays match in every pair.
+
+| Car | Parts | Rim face | Tyre face | Barrel | Tread |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NIS_370Z_10 | 2 | 0.613 -> 0.479 | 0.627 -> 0.490 | 0.133 -> 0.104 | 0.280 -> 0.153 |
+| PEU_205T16_84 | 1 | 0.613 -> 0.479 | 0.613 -> 0.479 | 0.133 -> 0.104 | 0.320 -> 0.243 |
+| AUD_R8V10_10 | 2 | 0.587 -> 0.458 | 0.627 -> 0.500 | 0.160 -> 0.125 | 0.307 -> 0.225 |
+| VW_SciroccoR_11 | 1 | 0.627 -> 0.499 | 0.627 -> 0.497 | 0.080 -> 0.063 | 0.267 -> 0.262 |
+| FER_F40_87 | 2 | 0.560 -> 0.438 | 0.600 -> 0.479 | 0.320 -> 0.250 | 0.300 -> 0.278 |
+
+Inward medians stayed zero. The two predicted 0.479 rim faces match, and all five
+treads retain sky. Vanilla 227, 139 and 274 have tread medians 0.273, 0.238 and 0.390.
+The 140-vehicle `sky_bake.py wheel` rerun gives open-side scale p5/median/p95
+0.456/0.641/0.852. The new wheel bake is darker than many vanilla assets. No
+per-vehicle adjustment or additional ground light enters the integral.
+
+On these five source wheels the native front LOD 1 bake without the rotor took
+0.188-0.219 CPU seconds including both front hubs, versus 0.031-0.063 without body
+tests (per-car median of three alternating calls with the bake cache cleared).
+The side-by-side build totals include the shared RAM queue and store, so they
+cannot isolate the cost of the integral.
+
 ## Fitted-rule audit
 
 Audited 2026-11-05 across `forza2dsf/wheels.py`, `wheel_fit.py`, `wheel_clearance.py`, and wheel
