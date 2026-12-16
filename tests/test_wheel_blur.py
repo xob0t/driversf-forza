@@ -418,7 +418,10 @@ class Picture(unittest.TestCase):
         np.testing.assert_allclose(rim, dm._srgb_decode(np.full((1, 3), 131 / 255)))
         self.assertIsNone(t.wheel_albedo(wheel, by["blur_rim"]))
         rotor = carbin.SubSection(forza2dsf.ROTOR_DISC, 1, 4, IDENTITY_UV, [0, 1, 2])
-        np.testing.assert_allclose(t.wheel_albedo(wheel, rotor)(0, w), dm._srgb_decode(np.full((1, 3), 106 / 255)))
+        np.testing.assert_allclose(
+            t.wheel_albedo(wheel, rotor)(0, w),
+            dm._srgb_decode(np.full((1, 3), dm.TYRE_SWATCH_RED[forza2dsf.ROTOR_DISC] / 255)),
+        )
 
     def test_rotational_mean(self):
         """M(r) (forza-lamps-blur-re.md 2.4): a ring wholly covered by one colour has that colour;

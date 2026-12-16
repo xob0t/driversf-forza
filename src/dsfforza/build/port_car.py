@@ -919,7 +919,7 @@ def build_car(
     fi = ei = 0
     attempts = []
     use_cockpit = not args.no_cockpit
-    use_rotors = not getattr(args, "no_brake_rotors", False)
+    rotor_mode: bool | str = not getattr(args, "no_brake_rotors", False)
     retry_cache: dict = {}
     interior_ok = exterior_ok = False
     blur_materials = dsf_materials.shared_macos(stream, entries, dsf_materials.SPOKE_DISC_MATERIALS)
@@ -958,7 +958,7 @@ def build_car(
             split_rear_wheel=not getattr(args, "no_rear_wheel_part", False),
             cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1]) if use_cockpit else None,
             wheel_blur=not getattr(args, "no_wheel_blur", False),
-            brake_rotors=use_rotors,
+            brake_rotors=rotor_mode,
             blur_materials=blur_materials,
             full_only=probe,
             retry_cache=retry_cache,
@@ -1018,6 +1018,11 @@ def build_car(
             )
         over = {kind for kind, (_, problems) in checks.items() if problems}
         if not over:
+            if rotor_mode is True and report.get("brake_rotors_crowded_cabin"):
+                # keep the LOD-0 chase cabin over heavy rotor detail behind the spokes
+                log(f"{car.name}: full brake rotors crowded out the chase cabin; retrying with plain brake rotors")
+                rotor_mode = "plain"
+                continue
             break
         if 1 in over:
             if not use_cockpit:
@@ -1025,10 +1030,15 @@ def build_car(
             log(f"{car.name}: the converted interior is over the limits; keeping the host's interior")
             use_cockpit = False
             continue
-        if use_rotors and over & {0, 2} and report.get("brake_rotors"):
+        if rotor_mode is True and over & {0, 2} and report.get("brake_rotors_simplifiable"):
+            # simplify heavy rotors to plain discs (rebuilding the matching blur ramp) before dropping them
+            log(f"{car.name}: over the limits; retrying with plain brake rotors")
+            rotor_mode = "plain"
+            continue
+        if rotor_mode and over & {0, 2} and report.get("brake_rotors"):
             # the brake rotors give way before the body's detail does
             log(f"{car.name}: over the limits; retrying without the brake rotors")
-            use_rotors = False
+            rotor_mode = False
             continue
         stepped = False
         if 0 in over and fi + 1 < len(full_ladder):

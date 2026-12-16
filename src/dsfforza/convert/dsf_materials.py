@@ -408,15 +408,28 @@ WHEEL_BLUR_LAYOUT = (20, 7)  # stride, MODL flag (alpha-blended)
 # mean over a dozen spokes.
 WHEEL_BLUR_RINGS = 64
 WHEEL_BLUR_ANGLES = 180
+
+
 # What the wheel parts drawn on the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227: red
 # the grey level, green the specular/reflection mask) are drawn with at their forza2dsf.WHEEL_UV
 # swatches, read from the vanilla archive (car_render._decode_texture). The brake rotor
-# (forza2dsf.brake_rotor_section; ROTOR_DISC (0.07, 0.57) R 106 / G 58, ROTOR_HUB (0.4375, 0.0547)
-# R 65 / G 5; #524) and the rims without the car's wheel texture or whose Forza UVs tile
-# (fm.resolve kind "tiling": the Cayenne 12's and GTO 97's rim), by wheel_role: rim (0.906, 0.0078)
-# R 131 / G 190, inner (0.4375, 0.0547) R 65 / G 5, chrome (0.117, 0.0078) R 197 / G 239.
-TYRE_SWATCH_RED = {"dsf_rotor_disc": 106, "dsf_rotor_hub": 65, "rim": 131, "inner": 65, "chrome": 197}
-TYRE_SWATCH_GREEN = {"dsf_rotor_disc": 58, "dsf_rotor_hub": 5, "rim": 190, "inner": 5, "chrome": 239}
+# (forza2dsf.brake_rotor_section; all 68 ROTOR_TYRE_SWATCHES plus Xenos-decoded shared/rotor0.xds
+# FH1 fallbacks ROTOR_DISC R 128 / G 240 and ROTOR_HUB R 21 / G 0; #524) and the rims without the
+# car's wheel texture or whose Forza UVs tile (fm.resolve kind "tiling": the Cayenne 12's and
+# GTO 97's rim), by wheel_role: rim (0.906, 0.0078) R 131 / G 190, inner (0.4375, 0.0547) R 65 /
+# G 5, chrome (0.117, 0.0078) R 197 / G 239.
+def _build_tyre_swatches() -> tuple[dict[str, int], dict[str, int]]:
+    from dsfforza.convert.forza2dsf.wheels import ROTOR_TYRE_SWATCHES
+
+    red = {"dsf_rotor_disc": 128, "dsf_rotor_hub": 21, "rim": 131, "inner": 65, "chrome": 197}
+    green = {"dsf_rotor_disc": 240, "dsf_rotor_hub": 0, "rim": 190, "inner": 5, "chrome": 239}
+    for name, _, r, g in ROTOR_TYRE_SWATCHES:
+        red[name] = r
+        green[name] = g
+    return red, green
+
+
+TYRE_SWATCH_RED, TYRE_SWATCH_GREEN = _build_tyre_swatches()
 # Confirmed-static DSF material constants read from vanilla MACOs (all 289 host Chassis, all 287
 # host Lights, and SSIC GLOBAL_Tyre / GLOBAL_Tyre_LOD1).
 CHASSIS_SPECULAR_INTENSITY = 0.03
@@ -1427,6 +1440,8 @@ class Texturing:
     # (forza2dsf conversion's part_fit: axial, radial, tyre centre); prepare(rotor_fits=...).
     # An axle without one: identity, the wheel model at its own size.
     rotor_fits: dict = field(default_factory=dict)
+    # Matching brake rotor mode for the blur ramp (True/"full", "plain", False/"none").
+    brake_rotors: bool | str = True
     # Exterior only: lamp lenses baked over what lies behind them (src/dsfforza/convert/lenses.py).
     bake_lenses: bool = True
     lens_report: dict = field(default_factory=dict)  # lenses.bake's report
@@ -1966,15 +1981,25 @@ class Texturing:
         scaled by it, so against the unscaled rim the rotor is 1 / fit of its own size, as on
         the car (research/wheels.md, "Brake rotors"; #596)."""
         from dsfforza.convert.forza2dsf.car import load_rotors
-        from dsfforza.convert.forza2dsf.wheels import brake_rotor_section
+        from dsfforza.convert.forza2dsf.wheels import (
+            PLAIN_ROTOR_MAX_TRIANGLES,
+            _rotor_triangles,
+            brake_rotor_section,
+        )
 
+        if not self.brake_rotors or self.brake_rotors == "none":
+            return None
         try:
             rotors = load_rotors(self.car_dir)
         except (OSError, ValueError):
             return None
         axle = "front" if rotors.get("front") else "rear"
         rotor = rotors.get(axle)
-        return brake_rotor_section(rotor, lod, self.rotor_fits.get(axle, (1.0, 1.0))) if rotor else None
+        if not rotor:
+            return None
+        want_plain = self.brake_rotors == "plain" and len(_rotor_triangles(rotor)[0]) > PLAIN_ROTOR_MAX_TRIANGLES
+        car_dir = self.car_dir if self.car_dir.is_dir() else None
+        return brake_rotor_section(rotor, lod, self.rotor_fits.get(axle, (1.0, 1.0)), car_dir=car_dir, plain=want_plain)
 
     def _wheel_paint_scale(self, sections, lods) -> dict[str, float]:
         """Scale, in place, the RGB of the wheel texture's texels by the PaintScale
@@ -3597,6 +3622,7 @@ def prepare(
     blur_materials: dict | None = None,
     rotor_fits: dict | None = None,
     *,
+    brake_rotors: bool | str = True,
     defer_dds: bool = False,
     retry_cache: dict | None = None,
 ) -> tuple[Binding, Binding | None]:
@@ -3632,6 +3658,7 @@ def prepare(
             size,
             mips,
             tuple(sorted((rotor_fits or {}).items())),
+            brake_rotors,
             tuple(id(s) for s in sections),
         )
         if retry_cache is not None
@@ -3639,7 +3666,14 @@ def prepare(
     )
     t = retry_cache.get(tex_key) if tex_key is not None else None
     if t is None:
-        t = Texturing(Path(car_dir), size=size, mips=mips, plain=plain, rotor_fits=dict(rotor_fits or {}))
+        t = Texturing(
+            Path(car_dir),
+            size=size,
+            mips=mips,
+            plain=plain,
+            rotor_fits=dict(rotor_fits or {}),
+            brake_rotors=brake_rotors,
+        )
         t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur, retry_cache=retry_cache)
         if tex_key is not None:
             retry_cache[tex_key] = t

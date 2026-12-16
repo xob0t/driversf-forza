@@ -97,10 +97,11 @@ from dsfforza.convert.forza2dsf.vertices import (
     vertex_sky,
 )
 from dsfforza.convert.forza2dsf.wheels import (
-    BRAKE_ROTOR_MAX_TRIANGLES,
+    PLAIN_ROTOR_MAX_TRIANGLES,
     ROTOR_CARBINS,
     ROTOR_DISC,
     ROTOR_HUB,
+    ROTOR_TYRE_SWATCHES,
     SPOKE_DISC,
     SPOKE_DISC_LOD1,
     WHEEL_AO_RAYS,
@@ -134,7 +135,6 @@ from dsfforza.convert.forza2dsf.wheels import (
 __all__ = [
     "BODY_SKY_EPS",
     "BODY_SKY_RAYS",
-    "BRAKE_ROTOR_MAX_TRIANGLES",
     "CHROME",
     "CHROME_GREYS",
     "CHROME_LOD1",
@@ -143,10 +143,12 @@ __all__ = [
     "INTERIOR_GLASS_RECT",
     "MATERIAL_LAYOUT",
     "PAINT",
+    "PLAIN_ROTOR_MAX_TRIANGLES",
     "POSITION_SCALE",
     "ROTOR_CARBINS",
     "ROTOR_DISC",
     "ROTOR_HUB",
+    "ROTOR_TYRE_SWATCHES",
     "SHARED",
     "SHARED_EXTERIOR",
     "SPOKE_DISC",
