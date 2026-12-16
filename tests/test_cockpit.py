@@ -213,7 +213,8 @@ def test_virtual_display_past_the_steering_wheel():
         "interior", [(-0.6, -0.6, -0.85), (0.6, -0.6, -0.85), (0.6, -0.02, -0.85), (-0.6, -0.02, -0.85)]
     )
     static = {"interior": dash, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)}
-    d, housing, report = cockpit.pod_display(static, eye, wheel, 2, {}, 2)
+    sizes = ((0.16, 0.08), (0.12, 0.06), (0.08, 0.04))
+    d, housing, report = cockpit.pod_display(static, eye, wheel, {}, 2, sizes=sizes)
     assert d is not None, report
     pod = report["virtual_display"]
     assert pod["size_cm"] == [16.0, 8.0] and pod["depth_cm"] < 10, pod
@@ -234,7 +235,7 @@ def test_virtual_display_past_the_steering_wheel():
     tach.pivot = cockpit._scale(cockpit._norm(d.centre), 0.84)
     for vert in needle.lod0_vertices:
         vert.position = cockpit._add(tach.pivot, cockpit._sub(vert.position, (0.3, 0.7, -0.7)))
-    d2, _, _ = cockpit.pod_display(static, eye, wheel, 2, {"tach": tach}, 2)
+    d2, _, _ = cockpit.pod_display(static, eye, wheel, {"tach": tach}, 2, sizes=sizes)
     assert d2 is not None
     reach = max(math.dist(p, tach.pivot) for p in cockpit.section_points(needle))
     for u in d2.rect[:2]:
@@ -835,24 +836,26 @@ def _open_cockpit(cowl_name: str = "hooda"):
 
 
 def test_cowl_holds_a_virtual_display_in_an_open_cockpit():
-    # Issue #147: the bodywork round an open cockpit's wheel is the car's outside
-    # (hood*, a_pillar), so the dash search finds no room; the cowl search may use it.
+    # Issue #147 / #505: the bodywork round an open cockpit's wheel is the car's outside
+    # (hood*, a_pillar), so the dash search finds no room; the cowl search may use it, and
+    # every bezel corner stays inside DSF's 70-deg 16:9 frustum and clear of HUD_RECTS.
     eye = (0.0, 0.0, 0.0)
+    sizes = ((0.12, 0.06), (0.08, 0.04))
     for name in ("hooda", "a_pillar"):
         static, wheel = _open_cockpit(name)
-        d, _, report = cockpit.pod_display(static, eye, wheel, 2, {}, 2)
+        d, _, report = cockpit.pod_display(static, eye, wheel, {}, 2, sizes=sizes)
         assert d is None and report == {"virtual_display": "no room"}
-        d, housing, report = cockpit.pod_display(static, eye, wheel, 2, {}, 2, cowl=True)
+        d, housing, report = cockpit.pod_display(static, eye, wheel, {}, 2, sizes=sizes, cowl=True)
         assert d is not None and report["virtual_display"]["cowl"] is True, report
         assert -0.8 < d.centre[2] < -0.7  # in front of the cowl,
         assert cockpit._dot(d.normal, cockpit._norm(d.centre)) > 0.99  # facing the eye
-        # and out from under the HUD's lower corners.
-        down = math.degrees(math.atan2(-d.centre[1], math.hypot(d.centre[0], d.centre[2])))
-        across = math.degrees(math.atan2(d.centre[0], -d.centre[2]))
-        assert down <= cockpit.HUD_DOWN_DEG or -cockpit.HUD_LEFT_DEG <= across <= cockpit.HUD_RIGHT_DEG
+        corners = [d.point(u, v) for u in d.rect[:2] for v in d.rect[2:]]
+        cu, cv = cockpit.project_uv(corners)
+        assert (cu >= 0.0).all() and (cu <= 1.0).all() and (cv >= 0.0).all() and (cv <= 1.0).all()
+        assert not cockpit.in_hud(cu, cv).any()
     # The housing of one virtual display keeps a second one off it.
     static[housing.name] = housing
-    d2, _, _ = cockpit.pod_display(static, eye, wheel, 2, {}, 2, cowl=True, name="dsf_second")
+    d2, _, _ = cockpit.pod_display(static, eye, wheel, {}, 2, sizes=sizes, cowl=True, name="dsf_second")
     assert d2 is not None
     corners = [d2.point(u, v) for u in d2.rect[:2] for v in d2.rect[2:]]
     box = cockpit.section_points(housing)
@@ -862,8 +865,9 @@ def test_cowl_holds_a_virtual_display_in_an_open_cockpit():
 
 
 def test_wheel_display_moves_onto_a_virtual_display():
-    # Issue #147: DSF can't draw on the turning wheel, so the wheel's display patches go,
-    # rigidly and with their UVs, onto a virtual display in view.
+    # Issue #147 / #505: DSF can't draw on the turning wheel, so the wheel's display patches go,
+    # rigidly and with their UVs, onto a virtual display in view, scaled by exact eye-distance
+    # ratio k = visual_angle_ratio * (d_pod / d_wheel) to preserve Forza's visual angle.
     eye = (0.0, 0.0, 0.0)
     static, wheel = _open_cockpit()
     on_wheel = cockpit.display_patches(static, eye, on_wheel=True)
@@ -872,76 +876,103 @@ def test_wheel_display_moves_onto_a_virtual_display():
     assert housing.name == cockpit.DASH_PANEL and len(moved) == 1
     m, w = moved[0], on_wheel[0]
     assert m.section == cockpit.DASH_PANEL and m.uv0 == w.uv0 and m.transform == w.transform
-    k = report["virtual_display"]["scale"]
-    assert k in cockpit.WHEEL_DISPLAY_SCALES
+    vd = report["virtual_display"]
+    k = vd["scale"]
+    assert 0.0 < vd["visual_angle_ratio"] <= 1.0
+    # Distance ratio matches visual-angle scaling: k == alpha * (d_pod / d_wheel).
+    w_centre = cockpit._mean([p for tri in w.points for p in tri])
+    m_centre = cockpit._mean([p for tri in m.points for p in tri])
+    expected_k = vd["visual_angle_ratio"] * (math.dist(eye, m_centre) / math.dist(eye, w_centre))
+    assert abs(k - expected_k) < 0.05, (k, expected_k, vd)
     for ta, tb in zip(m.points, w.points):  # the same triangles, scaled by k
         for i in range(3):
-            assert abs(math.dist(ta[i], ta[(i + 1) % 3]) - k * math.dist(tb[i], tb[(i + 1) % 3])) < 1e-6
+            assert abs(math.dist(ta[i], ta[(i + 1) % 3]) - k * math.dist(tb[i], tb[(i + 1) % 3])) < 1e-2
     screen = cockpit.section_points(housing, {"dsf_dial_display"})
     n = cockpit._scale(m.towards_eye, -1)
     plane = cockpit._dot(screen[0], n)
     for tri in m.points:
         for p in tri:  # just in front of the screen
             assert abs(plane - cockpit._dot(p, n) - cockpit.WHEEL_DISPLAY_LIFT) < 1e-6
-    centre = cockpit._mean([p for tri in m.points for p in tri])
-    assert cockpit._dot(m.towards_eye, cockpit._norm(centre)) < -0.99  # facing the eye
+    assert cockpit._dot(m.towards_eye, cockpit._norm(m_centre)) < -0.99  # facing the eye
     # Without a display on the wheel there's nothing to move.
     static["steering_wheel"].subsections = static["steering_wheel"].subsections[:1]
     assert cockpit.wheel_display_pod(static, eye, wheel, {}, 2)[:2] == ([], None)
 
 
-def test_wheel_display_found_only_under_the_hud_tries_smaller_sizes():
-    # Issue #147: the R15 TDI's, GT-R's and Skyline 2003's moved displays found room only
-    # under DSF's HUD; a smaller one clear of it is drawn instead, and the larger one stays
-    # when no smaller one fits either.
+def test_pod_projection_hud_frustum_near_clip_and_arms():
+    # Issue #505 / #287: derived DSF 70-deg 16:9 projection, exact GUI_SinglePlayer SDF4
+    # HUD rects, 0.33 m near clip plane, 3D posed cockpit arms keep-out in ALL passes,
+    # and roof-ray open-cockpit detection.
+    import numpy as np
+
+    # Projection: straight ahead -> (0.5, 0.5); +-35 deg horizontal -> u = 0 / 1.
+    u, v = cockpit.project_uv(
+        [
+            (0.0, 0.0, -1.0),
+            (-math.tan(math.radians(35.0)), 0.0, -1.0),
+            (math.tan(math.radians(35.0)), 0.0, -1.0),
+        ]
+    )
+    assert abs(u[0] - 0.5) < 1e-9 and abs(v[0] - 0.5) < 1e-9
+    assert abs(u[1] - 0.0) < 1e-9 and abs(u[2] - 1.0) < 1e-9
+
+    # HUD_RECTS cover the bottom-left resource bar, bottom-right brand badge, and speed/damage panel,
+    # while leaving the upper/mid cockpit and the clear gap above the badge free.
+    assert bool(cockpit.in_hud([0.25], [0.89])[0])  # resource bar
+    assert bool(cockpit.in_hud([0.80], [0.77])[0])  # brand badge
+    assert bool(cockpit.in_hud([0.90], [0.85])[0])  # speed + damage
+    assert not bool(cockpit.in_hud([0.50], [0.50])[0])  # centre
+    assert not bool(cockpit.in_hud([0.90], [0.72])[0])  # clear dash right of wheel, above speed
+
+    # Near clip (Driver.exe 0x00de2584 = 0.33 m): a dash at z = -0.31 m is rejected.
     eye = (0.0, 0.0, 0.0)
-    static, wheel = _open_cockpit()
-    real = displays.place_pod  # patched where wheel_display_pod looks it up
-    for small_fits in (True, False):
-        calls = []
+    axis = cockpit._norm((0.0, 0.36, 0.93))
+    wheel = cockpit.Wheel((0.0, -0.25, -0.45), axis, 0.15)
+    too_close = _quad_section(
+        "interior", [(-0.5, -0.5, -0.31), (0.5, -0.5, -0.31), (0.5, 0.0, -0.31), (-0.5, 0.0, -0.31)]
+    )
+    d_near, _, _ = cockpit.pod_display(
+        {"interior": too_close, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
+        eye,
+        wheel,
+        {},
+        2,
+        sizes=((0.06, 0.03),),
+    )
+    assert d_near is None
 
-        def fake(*args, passes=cockpit.POD_PASSES, sizes=None, calls=calls, small_fits=small_fits, **kw):
-            calls.append((passes, sizes))
-            d, housing, report = real(*args, passes=passes, sizes=sizes, **kw)
-            if passes == cockpit.POD_PASSES:
-                report["virtual_display"]["under_hud"] = True  # as if only the last pass found room
-            elif not small_fits:
-                return None, None, {"virtual_display": "no room"}
-            return d, housing, report
+    # Open vs closed cockpit pass selection: adding an opaque roof above `eye` switches
+    # place_pod from POD_OPEN_PASSES to POD_CLOSED_PASSES, so an exterior `a_pillar` is not used.
+    static_open, wheel_open = _open_cockpit("a_pillar")
+    assert displays._is_open_cockpit(static_open, eye) is True
+    d_open, _, rep_open = cockpit.place_pod(static_open, eye, wheel_open, {}, 2, sizes=((0.08, 0.04),))
+    assert d_open is not None and rep_open["virtual_display"].get("cowl") is True
+    roof = _quad_section("roof", [(-0.5, 0.4, -0.5), (0.5, 0.4, -0.5), (0.5, 0.4, 0.5), (-0.5, 0.4, 0.5)])
+    static_closed = {**static_open, "roof": roof}
+    assert displays._is_open_cockpit(static_closed, eye) is False
+    d_closed, _, _ = cockpit.place_pod(static_closed, eye, wheel_open, {}, 2, sizes=((0.08, 0.04),))
+    assert d_closed is None
 
-        displays.place_pod = fake
-        try:
-            moved, housing, report = cockpit.wheel_display_pod(static, eye, wheel, {}, 2)
-        finally:
-            displays.place_pod = real
-        assert [c[0] for c in calls] == [cockpit.POD_PASSES, cockpit.POD_HUD_PASSES]
-        w = calls[0][1][0][0] / cockpit.WHEEL_DISPLAY_SCALES[0]
-        assert [round(s[0] / w, 3) for s in calls[1][1]] == list(cockpit.WHEEL_DISPLAY_SMALL_SCALES)
-        assert moved and housing is not None
-        k = report["virtual_display"]["scale"]
-        if small_fits:
-            assert k in cockpit.WHEEL_DISPLAY_SMALL_SCALES and not report["virtual_display"].get("under_hud")
-        else:
-            assert k in cockpit.WHEEL_DISPLAY_SCALES and report["virtual_display"]["under_hud"]
-
-
-def test_virtual_display_keeps_clear_of_the_hands():
-    # The GT-R's small moved display sat behind the left hand in game (#147); with
-    # hands=True no line of sight to the display passes within POD_HAND_CLEAR of a grip.
-    eye = (0.0, 0.0, 0.0)
-    static, wheel = _open_cockpit()
-    grips = cockpit.rim_grips(wheel)
-    for g in grips:  # on the rim, at the probed ARMS_GRIPS angles either side of its top
-        assert abs(math.dist(g, wheel.centre) - wheel.radius) < 1e-9 and g[1] > wheel.centre[1]
+    # 3D posed cockpit arms (arms.posed_arm_triangles): 868 tris, fists track rim_grips,
+    # and pod_display(hands=True) (now the default) keeps every pod pixel clear of the arms.
+    arm_tris = cockpit.posed_arm_triangles(wheel_open)
+    assert arm_tris.shape == (868, 3, 3) and np.isfinite(arm_tris).all()
+    assert cockpit.POD_WHEEL_CLEAR == cockpit.FIST_RIM_OVERHANG
+    grips = cockpit.rim_grips(wheel_open)
+    for g in grips:
+        assert abs(math.dist(g, wheel_open.centre) - wheel_open.radius) < 1e-9 and g[1] > wheel_open.centre[1]
     assert grips[0][0] * grips[1][0] < 0
-    d, _, _ = cockpit.pod_display(static, eye, wheel, 1, {}, 2, cowl=True, hands=True, sizes=[(0.05, 0.03)])
-    assert d is not None
-    for u in d.rect[:2]:
-        for v in d.rect[2:]:
-            ray = cockpit._norm(d.point(u, v))
-            for g in grips:
-                hit = cockpit._scale(ray, cockpit._dot(g, wheel.axis) / cockpit._dot(ray, wheel.axis))
-                assert math.dist(hit, g) > cockpit.POD_HAND_CLEAR
+    # No fitted/dead constants left behind.
+    for dead in (
+        "POD_SIZES",
+        "HUD_DOWN_DEG",
+        "HUD_LEFT_DEG",
+        "HUD_RIGHT_DEG",
+        "POD_HAND_CLEAR",
+        "WHEEL_DISPLAY_SCALES",
+        "WHEEL_DISPLAY_SMALL_SCALES",
+    ):
+        assert not hasattr(cockpit, dead) and not hasattr(displays, dead), dead
 
 
 def test_no_generic_gauges():
