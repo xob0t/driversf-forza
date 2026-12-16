@@ -149,7 +149,7 @@ _add(PAINT, None, "dsf_plate dsf_inner")  # dsf_inner: damage.split_exposed (pan
 # badges are `misc` triangles on white and green texels): drawn through the atlas.
 _add(TEXTURED, NODAMAGE, "dsf_trim_art")
 _add(TEXTURED, LIGHTS, "dsf_trim_art_lights")
-_add(CHROME, NODAMAGE, "dsf_trim_metal")  # bare-metal artwork (trim_art.is_metal): shared chrome
+_add(CHROME, NODAMAGE, "dsf_trim_metal")  # legacy bare-metal artwork: shared chrome
 # Dark trims with detail (the Cougar Eliminator's grille bars) through the atlas, flat
 # mid-grey ones as one colour cell (trim_art.classify_texels).
 _add(TEXTURED, NODAMAGE, "dsf_trim_detail dsf_trim_grey")
@@ -164,7 +164,7 @@ SCALE_SUFFIX = "@"
 # ... and "<technique>~<source>" with the Forza technique the triangles came from, whose
 # gloss (gloss_params) they keep: "dsf_trim_detail@0.2~misc".
 SOURCE_SUFFIX = "~"
-# ... and bare metal (trim_art.METAL_TECHNIQUE) "<technique>#<grey>" with the grey of the
+# ... and legacy bare metal "<technique>#<grey>" with the grey of the
 # shared chrome's texel it draws on (forza2dsf.chrome_uv): "dsf_trim_metal#156".
 GREY_SUFFIX = "#"
 
@@ -633,18 +633,10 @@ def texture_path(car_dir: Path, family: str, lod0: bool = False, damaged: bool =
 
 # --- the trim shaders' texel scale -------------------------------------------------
 #
-# What Forza's car shaders do with the base texel (research/forza-materials.md,
-# "Forza's trim shaders and flat black grilles"; shaders_v16.fxobj through dsff
-# fxobj), by the parameters the technique has in the shared Shared.zip
-# ShaderSettings/Normal.xml (FH1 and FM4 alike for these):
-# - with PaintScale and no PaintColor (rim, badge, smooth_metal, rubber...): the texel
-#   times PaintScale (WHEEL_PAINT_SCALE for the wheel ones, Tire/Normal.xml's);
-# - with PaintColor (PAINT_TECHNIQUES: misc, plastic2, matte_colors, weatherstrip...):
-#   the paint shaders, texel x PristinePaintScale + paint x PaintScale where the
-#   texel's alpha is low. PaintScale there scales the paint: the Cougar Eliminator's
-#   `misc` 0.2 doesn't darken its grille;
-# - neither (frame, black, rubber_trim, bumper_frame): no scale in the shared file;
-#   some cars set PristinePaintScale on `frame` (the Veyron 0.3), taken as set.
+# Race shaders that blend body paint behind translucent texels. The shader's
+# constant table decides this, not just Shared.zip/ShaderSettings/Normal.xml:
+# it lists PaintColor for misc, plastic and matte whose pixel shaders never read it.
+# See research/forza-materials.md, "Forza's trim shaders".
 PAINT_TECHNIQUES = frozenset(
     [
         "badge2",
@@ -663,43 +655,66 @@ PAINT_TECHNIQUES = frozenset(
         "debugspecular2",
         "dullplastic",
         "emblem",
-        "embossed_plastic",
-        "embossed_plastic2",
         "engine",
         "engine_body",
         "engine_reflective",
         "headlight_paint",
         "lights_body",
         "liverybadge",
-        "matte",
-        "matte_colors",
-        "matte_colors2",
-        "misc",
         "mottled",
-        "plastic",
-        "plastic2",
         "plastic_simple",
         "race_kit_red",
         "weatherstrip",
     ]
 )
 # Normal.xml's PaintScale for the trim-role techniques with no PaintColor.
-TRIM_PAINT_SCALE = {"smooth_metal": 1.0, "rubber": 1.0, "hub": 1.0, "scaling_text": 1.0}
+TRIM_PAINT_SCALE = {"smooth_metal": 1.0, "rubber": 1.0, "scaling_text": 1.0}
+# The trim techniques whose race pixel shader multiplies the base texel by PaintScale and
+# has no PaintColor and no PristinePaintScale (confirmed-static: the technique table of
+# media/shaders/cars/shaders_v16.fxobj, FH1 and FM4 alike, `tools/re/fxl.py techniques`; FH1
+# misc runs 0x86914: `tfetch r6.xyz_, tf0` ... `mul r6.xyz_, r6.xyzz, c159{PaintScale}.x`;
+# plastic2 0xb4b30, matte_colors 0xdf550, FM4's all on 0x1a7ec / 0x32f70; research/
+# forza-materials.md, "Forza's trim shaders"), with Normal.xml's PaintScale (FH1 and FM4
+# agree). A car's PristinePaintScale on them (the Volt's plastic2 0.6) is not read.
+TEXEL_PAINT_SCALE = {
+    "caliper": 1.0,
+    "hub": 1.0,
+    "misc": 0.25,
+    "plastic": 0.75,
+    "plastic2": 0.75,
+    "embossed_plastic": 1.0,
+    "embossed_plastic2": 1.0,
+    "matte": 1.0,
+    "matte_colors": 1.0,
+    "matte_colors2": 1.0,
+}
+# Paint shaders with PaintColor and PaintScale and no PristinePaintScale (dullplastic 0xb425c,
+# mottled, cloth, cloth2): PaintScale scales the paint colour behind the texel, the texel
+# itself is drawn as it is.
+TEXEL_UNSCALED = frozenset({"dullplastic", "mottled", "cloth", "cloth2"})
 TEXEL_SCALE_MAX = 4.0
 
 
-def texel_scale(settings: dict[str, dict[str, float]], technique: str) -> float:
+def texel_scale(settings: dict[str, dict[str, float]], technique: str, *, fm4: bool = False) -> float:
     """The factor Forza's shader applies to this technique's opaque texels (linear
     light), from the car's ShaderSettings (shader_settings) over the shared defaults:
-    PristinePaintScale for the paint shaders (PAINT_TECHNIQUES) and the techniques
-    without a scale, PaintScale for the others (TRIM_PAINT_SCALE, wheel_paint_scale);
-    1 when nothing applies."""
+    PaintScale for the shaders that scale the texel by it (TEXEL_PAINT_SCALE,
+    TRIM_PAINT_SCALE, wheel_paint_scale), 1 for the paint shaders without a texel scale
+    (TEXEL_UNSCALED), PristinePaintScale for the others (the paint shaders with it:
+    race_kit_red, engine, cage, weatherstrip; frame, defrost_lines); 1 when nothing applies."""
     n = technique.lower()
     params = settings.get(n, {})
-    if n in PAINT_TECHNIQUES or n not in TRIM_PAINT_SCALE:
-        value = params.get("PristinePaintScale", 1.0)
-    else:
+    if n in TEXEL_UNSCALED:
+        value = 1.0
+    elif n == "rotor":
+        # Normal.xml differs here (FH1 0xe10c8 and FM4 0x41178 both scale tf0.rgb).
+        value = params.get("PaintScale", 1.0 if fm4 else 0.6)
+    elif n in TEXEL_PAINT_SCALE:
+        value = params.get("PaintScale", TEXEL_PAINT_SCALE[n])
+    elif n in TRIM_PAINT_SCALE:
         value = params.get("PaintScale", TRIM_PAINT_SCALE[n])
+    else:
+        value = params.get("PristinePaintScale", 1.0)
     return min(TEXEL_SCALE_MAX, max(0.0, value))
 
 

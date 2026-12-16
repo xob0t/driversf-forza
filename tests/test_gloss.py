@@ -298,7 +298,7 @@ class TrimArtGloss(unittest.TestCase):
 
         size = 16
         px = np.zeros((size, size, 4), np.uint8)
-        px[..., :3] = 5
+        px[..., :3] = 24  # the shared trim's colour
         px[..., 3] = 255
         atlas = (size, size, bytearray(px.tobytes()))
 
@@ -325,7 +325,9 @@ class TrimArtGloss(unittest.TestCase):
         plastic2 = carbin.SubSection("plastic2", 1, 4, swatch, quad(0.0, 0.1, 0.3, (0.0, 0.0)))
         frame = carbin.SubSection("frame", 1, 4, swatch, quad(0.0, 0.35, 0.45, (0.0, 0.0)))
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [misc, plastic2, frame])
-        (out,), report = trim_art.split_trim_art([section], FakeAtlases(), settings={})
+        # PaintScale 1: drawn at the shared trim's colour (Normal.xml's 0.25 and 0.75 would draw them darker)
+        settings = {"misc": {"PaintScale": 1.0}, "plastic2": {"PaintScale": 1.0}}
+        (out,), report = trim_art.split_trim_art([section], FakeAtlases(), settings=settings)
         names = [s.material for s in out.subsections]
         self.assertEqual(
             names,

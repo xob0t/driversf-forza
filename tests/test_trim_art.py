@@ -138,68 +138,117 @@ def test_seen_from_outside_matches_the_original_buffers():
     assert len(trim_art.seen_from_outside(_scene(rng, 5), np.zeros((0, 3, 3)))) == 0
 
 
-def _rows(n: int, grey: int, high: int, low: int, alpha: int = 255) -> np.ndarray:
-    """n texel rows as triangles_texels gives them from with_contrast: RGBA, the
-    window's largest and smallest luminance."""
-    return np.tile(np.array([grey, grey, grey, alpha, high, low], dtype=np.int64), (n, 1))
+def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
+    """n texel rows (RGBA) of one colour, as triangles_texels gives them."""
+    return np.tile(np.array([*rgb, alpha], dtype=np.int64), (n, 1))
+
+
+def test_base_sampler_techniques_keep_or_judge():
+    # The race shaders that don't sample baseSampler draw no atlas texel: they keep the shared trim.
+    for name in ("black", "black_glass", "black_glass_breakable", "bottom", "bottom_2", "undercarriage"):
+        assert trim_art.keeps_trim(name), name
+    for name in ("numberplate", "numplate", "mirrorLeft", "rubber_trim", "bumper_frame", "smooth_metal"):
+        assert trim_art.keeps_trim(name), name
+    assert trim_art.keeps_trim("grille1") and trim_art.keeps_trim("carbon_fiber")
+    assert trim_art.keeps_trim("not_a_forza_technique")  # no verified atlas binding
+    # The ones that do are judged by their texels, the engine bay's and the cage's too.
+    for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "weatherstrip", "engine", "cage"):
+        assert not trim_art.keeps_trim(name), name
+
+
+def test_cells_match_dxt_encoder():
+    from dsfforza.formats import dds
+
+    rgb = np.arange(256, dtype=np.uint8)
+    px = np.repeat(rgb[:, None, None], 16, axis=1).repeat(3, axis=2)
+    blocks = dds._colour_blocks(px)
+    for level, block in enumerate(blocks):
+        r, g, b = trim_art.dxt_cell((level,) * 3)
+        assert (r << 11 | g << 5 | b) == int.from_bytes(block[:2], "little")
+        assert block[:2].tolist() == block[2:4].tolist()
+    assert trim_art.TRIM_CELL == (3, 6, 3)
+    assert not trim_art.is_varying(np.array([[22, 23, 24], [27, 26, 28]]))
+    assert trim_art.is_varying(np.array([[24, 26, 24], [24, 27, 24]]))
+
+
+def test_classify_charts_by_scaled_colour():
+    def classify(rows, scale=1.0, **kwargs):
+        return trim_art.classify_charts([[0]], rows, np.array([0, len(rows)]), scale, **kwargs)[0]
+
+    assert classify(_rows(8, (24, 24, 24))) is None
+    assert classify(_rows(8, (24, 24, 24)), glossy=True) == (trim_art.GLOSS, trim_art.TRIM_CELL)
+    for rgb in ((12, 12, 12), (200, 200, 200), (24, 27, 24), (48, 24, 24)):
+        assert classify(_rows(8, rgb)) == (trim_art.GREY, trim_art.dxt_cell(rgb))
+    assert classify(_rows(8, (60, 60, 60)), 0.2) is None  # scaled to the trim cell
+    assert classify(_rows(8, (200, 200, 200), alpha=0), glossy=True) is None
+    grille = np.concatenate([_rows(6, (16, 16, 16)), _rows(2, (48, 48, 48))])
+    assert classify(grille) == (trim_art.DETAIL, None)
+    assert classify(grille, 0) == (trim_art.GREY, (0, 0, 0))
+    art = np.concatenate([_rows(4, (240, 240, 240)), _rows(4, (20, 150, 40))])
+    assert classify(art) == (trim_art.ART, None)
+    assert classify(art, flat=True)[0] == trim_art.GREY
+    image = np.zeros((8, 8, 4), np.uint8)
+    none = trim_art.triangle_texels(image, [(float("inf"), 1.0), (2.0, 2.0), (1.0, 3.0)])
+    assert len(none) == 0 and classify(none, glossy=True) is None
+
+
+def test_shader_scale_defaults():
+    assert fm.texel_scale({}, "rotor") == 0.6
+    assert fm.texel_scale({}, "rotor", fm4=True) == 1.0
+    assert fm.texel_scale({"rotor": {"PaintScale": 0.4}}, "rotor", fm4=True) == 0.4
+    assert fm.texel_scale({"matte_colors": {"PaintScale": 0.1}}, "matte_colors") == 0.1
+    assert "misc" not in fm.PAINT_TECHNIQUES
+
+
+def test_two_solid_charts_and_a_non_glossy_swatch():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dsfforza.convert import dsf_materials as dm
+
+    # frame has no gloss. Two disconnected RGB565 colours on one textured
+    # subsection must not get averaged together, even with the same output name.
+    image = np.full((32, 32, 4), 255, np.uint8)
+    image[:, :16, :3] = 73
+    image[:, 16:, :3] = 177
+    cache = fm.AtlasCache(Path())
+    cache._cache[fm.NODAMAGE] = cache._cache[fm.LIGHTS] = (32, 32, bytearray(image.tobytes()))
+    verts = []
+    for j, u in enumerate((0.1, 0.6, 0.1)):
+        for dx, dz in ((0, 0), (1, 0), (0, 1)):
+            verts.append(carbin.Vertex((j + 0.5 * dx, 0, dz), (u + 0.2 * dx, 0.2 + 0.2 * dz), (0, 0), (0, 1, 0)))
+    textured = carbin.SubSection("frame", 1, 4, (0, 1, 0, 1), list(range(6)))
+    swatch = carbin.SubSection("frame", 1, 4, (0.75, 0, 0.5, 0), [6, 7, 8])
+    section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [textured, swatch])
+    (out,), report = trim_art.split_trim_art([section], cache, settings={})
+    assert report["body/frame"]["grey"] == 3
+    assert [s.indices for s in out.subsections] == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+    with patch.object(fm, "AtlasCache", return_value=cache):
+        plan = dm.Texturing(Path(), bake_lenses=False).plan([out], {1})
+    assert [plan.submaterial(out, sub).colour[0] for sub in out.subsections] == [73, 177, 177]
 
 
 def test_a_picture_split_over_triangles_goes_whole():
     from dsfforza.formats import carbin
 
-    # The F40's engine picture: one quad of four triangles round a centre vertex, two with
-    # detail past DETAIL_MIN_LEVEL and two just short; and a lone dark triangle apart.
+    # The F40's engine picture: one quad of four triangles round a centre vertex, two of them
+    # on flat texels of the shared trim's colour and two with light bars; and a lone flat
+    # triangle apart.
     corners = [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1), (0.5, 0, 0.5), (3, 0, 0), (4, 0, 0), (3, 0, 1)]
     pool = [carbin.Vertex(p, (p[0] / 4, p[2]), (0.0, 0.0), (0.0, 1.0, 0.0)) for p in corners]
     tris = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4], [5, 6, 7]]
-    rows = [_rows(40, 19, 18, 7), _rows(40, 58, 112, 40), _rows(40, 28, 35, 13), _rows(40, 41, 56, 22)]
-    rows.append(_rows(40, 20, 24, 10))
+    bars = np.concatenate([_rows(30, (10, 10, 10)), _rows(10, (60, 60, 60))])
+    rows = [_rows(40, (24, 24, 24)), bars, _rows(40, (24, 24, 24)), bars, _rows(40, (24, 24, 24))]
     every = np.concatenate(rows)
     offsets = np.arange(0, 41 * 5, 40)[:6]
-    classes = [trim_art.classify_texels("frame", r) for r in rows]
-    assert classes == [None, trim_art.DETAIL, None, trim_art.DETAIL, None]
-    assert [len(c) for c in sorted(trim_art.uv_charts(pool, tris), key=len)] == [1, 4]
-    trim_art.whole_charts(classes, pool, tris, every, offsets, "frame", 1.0, fm.NODAMAGE)
-    assert classes == [trim_art.DETAIL] * 4 + [None]
-    # A chart that is mostly flat black with one triangle of detail stays as it was.
-    flat = [_rows(40, 19, 18, 7), _rows(40, 58, 112, 40), _rows(40, 19, 18, 7), _rows(40, 19, 18, 7)]
-    classes = [trim_art.classify_texels("frame", r) for r in flat]
-    trim_art.whole_charts(classes, pool, tris[:4], np.concatenate(flat), offsets[:5], "frame", 1.0, fm.NODAMAGE)
-    assert classes == [None, trim_art.DETAIL, None, None]
-
-
-# --- local_contrast separable window equivalence -----------------------------------------
-
-
-def _local_contrast_reference(image):
-    """The original: the window's max and min over all its offsets."""
-    lum = np.rint(image[..., :3].astype(np.float64) @ (0.299, 0.587, 0.114)).astype(np.int64)
-    opaque = image[..., 3] >= trim_art.ALPHA_OPAQUE
-    r = trim_art.DETAIL_WINDOW // 2
-    hi_src = np.where(opaque, lum, -1)
-    lo_src = np.where(opaque, lum, 256)
-    hi, lo = hi_src.copy(), lo_src.copy()
-    padded_hi = np.pad(hi_src, r, mode="edge")
-    padded_lo = np.pad(lo_src, r, mode="edge")
-    h, w = lum.shape
-    for dy in range(trim_art.DETAIL_WINDOW):
-        for dx in range(trim_art.DETAIL_WINDOW):
-            hi = np.maximum(hi, padded_hi[dy : dy + h, dx : dx + w])
-            lo = np.minimum(lo, padded_lo[dy : dy + h, dx : dx + w])
-    hi = np.where(hi < 0, lum, hi)
-    lo = np.where(lo > 255, lum, lo)
-    return np.stack((hi, lo), axis=-1)
-
-
-def test_local_contrast_matches_the_window_loop():
-    rng = np.random.default_rng(13)
-    for h, w in ((1, 1), (1, 7), (3, 2), (17, 33), (128, 64)):
-        image = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
-        image[..., 3] = np.where(rng.random((h, w)) < 0.4, 0, 255)
-        got, want = trim_art.local_contrast(image), _local_contrast_reference(image)
-        assert got.dtype == want.dtype and np.array_equal(got, want), (h, w)
-        image[..., 3] = 0
-        assert np.array_equal(trim_art.local_contrast(image), _local_contrast_reference(image))
+    charts = trim_art.uv_charts(pool, tris)
+    assert sorted(len(c) for c in charts) == [1, 4]
+    classes = trim_art.classify_charts(charts, every, offsets, 1.0)
+    assert classes == [(trim_art.DETAIL, None)] * 4 + [None]
+    # Transparent triangles take no class and don't count.
+    rows[0] = _rows(40, (250, 250, 250), alpha=0)
+    classes = trim_art.classify_charts(charts, np.concatenate(rows), offsets, 1.0)
+    assert classes == [None] + [(trim_art.DETAIL, None)] * 3 + [None]
 
 
 # --- seen_from_outside view-order equivalence --------------------------------------------

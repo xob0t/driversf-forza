@@ -126,23 +126,19 @@ class ChromeTrim(unittest.TestCase):
         """Bare metal draws on the shared chrome's texel nearest its Forza grey (#154), as
         vanilla chrome picks its grey per part; Forza's chrome keeps CHROME_UV. Two greys on
         one vertex pool keep their own UV0."""
-        import numpy as np
 
         self.assertEqual(forza2dsf.chrome_grey(177), 135)  # the Veyron's scoops: the lightest one
         self.assertEqual(forza2dsf.chrome_grey(240), 135)
         self.assertNotIn(156, forza2dsf.CHROME_GREYS)  # G 198: large panels bloomed (#302)
         self.assertEqual(forza2dsf.chrome_grey(100), 98)
         self.assertEqual(forza2dsf.chrome_grey(20), 45)
-        # the Veyron's 227 frame at PristinePaintScale 0.3, as Forza draws it
-        self.assertAlmostEqual(trim_art.metal_grey(np.array([[227, 227, 227, 255]] * 3), 0.3), 133, delta=1)
-        self.assertAlmostEqual(trim_art.metal_grey(np.array([[177, 176, 177, 255], [0, 0, 0, 0]])), 176.4, 1)
         self.assertEqual(fm.technique_grey("dsf_trim_metal#74"), 74)
         self.assertIsNone(fm.technique_grey("dsf_trim_metal"))
         self.assertEqual(fm.technique_scale("dsf_trim_metal#74"), ("dsf_trim_metal", 1.0))
         transform = (0.0, 1.0, 0.0, 1.0)
-        subs = [
-            carbin.SubSection(fm.with_grey(trim_art.METAL_TECHNIQUE, g), 1, 4, transform, [0, 1, 2]) for g in (135, 74)
-        ] + [carbin.SubSection("chrome", 1, 4, transform, [0, 1, 2])]
+        subs = [carbin.SubSection(fm.with_grey("dsf_trim_metal", g), 1, 4, transform, [0, 1, 2]) for g in (135, 74)] + [
+            carbin.SubSection("chrome", 1, 4, transform, [0, 1, 2])
+        ]
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.section.lod_vertices, [], subs)
         t = dm.Texturing(Path())
         for sub in subs:
@@ -436,10 +432,12 @@ class TrimArt(unittest.TestCase):
             for x in range(size):
                 if y >= 32:
                     data += bytes((250, 250, 250, 0))  # paint-through filler: white, alpha 0
+                elif x < 32 and 8 <= x < 16 and 8 <= y < 16:
+                    data += bytes((20, 150, 40, 255))  # the badge's green cloverleaf
                 elif x < 32:
                     data += bytes((240, 240, 240, 255))  # white badge artwork
                 else:
-                    data += bytes((20, 20, 20, 255))  # dark trim swatch
+                    data += bytes((24, 24, 24, 255))  # dark trim swatch: the shared trim's colour
         atlas = (size, size, data)
 
         class FakeAtlases:
@@ -479,42 +477,23 @@ class TrimArt(unittest.TestCase):
         for name in ("misc", "frame", "matte_colors", "plastic2"):
             self.assertFalse(trim_art.keeps_trim(name), name)
 
-    def test_is_artwork(self):
-        import numpy as np
-
-        self.assertTrue(trim_art.is_artwork(np.array([[240, 240, 240, 255]] * 4)))
-        self.assertTrue(trim_art.is_artwork(np.array([[20, 150, 40, 255]] * 4)))  # the green cloverleaf
-        self.assertFalse(trim_art.is_artwork(np.array([[20, 20, 20, 255]] * 4)))
-        self.assertFalse(trim_art.is_artwork(np.array([[250, 250, 250, 0]] * 4)))  # filler
-        # bare metal: a flat neutral grey (the Veyron's scoops: one texel of 177; the
-        # Crossfire's strakes); painted artwork: colour, detail or white
-        self.assertTrue(trim_art.is_metal("misc", np.array([[177, 176, 177, 255]] * 4)))
-        self.assertTrue(trim_art.is_metal("misc", np.array([[212, 206, 198, 255], [205, 200, 191, 255]])))
-        self.assertTrue(trim_art.is_metal("smooth_metal", np.array([[20, 150, 40, 255]] * 4)))
-        self.assertFalse(trim_art.is_metal("misc", np.array([[160, 213, 175, 255]] * 4)))  # cloverleaf green
-        self.assertFalse(trim_art.is_metal("misc", np.array([[250, 250, 250, 255]] * 4)))  # white
-        self.assertFalse(
-            trim_art.is_metal("misc", np.array([[200, 200, 200, 255], [40, 40, 40, 255]] * 2))
-        )  # lettering
-        image = np.zeros((8, 8, 4), np.uint8)
-        none = trim_art.triangle_texels(image, [(float("inf"), 1.0), (2.0, 2.0), (1.0, 3.0)])
-        self.assertEqual(len(none), 0)  # non-finite UVs (a GMC_YukonXL_01 trim)
-        self.assertFalse(trim_art.is_artwork(none))
-
     def test_visible_artwork_moves(self):
         paint = carbin.SubSection("body", 1, 4, self.transform, self.box(0.5))
-        white = self.top(0.52, -0.3, -0.1, (4, 4, 28, 28))  # on the roof: a white badge
+        white = self.top(0.52, -0.3, -0.1, (4, 4, 28, 28))  # on the roof: a white badge with a cloverleaf
         dark = self.top(0.52, 0.1, 0.3, (36, 4, 60, 28))  # on the roof: dark trim
         filler = self.top(0.52, 0.32, 0.45, (4, 36, 28, 60))  # white but alpha 0
         hidden = self.top(0.0, -0.3, 0.3, (4, 4, 28, 28))  # white, inside the box
-        # dark: flat near black, and misc has a specular in Forza: a gloss cell (tests/test_gloss.py)
+        # dark: flat near black (24, drawn at 11 by misc's PaintScale 0.25), darker than the
+        # shared trim: a colour cell of its own
         misc = carbin.SubSection("misc", 1, 4, self.transform, white + dark + filler + hidden)
         black = carbin.SubSection("black", 1, 4, self.transform, list(white))
         lod3 = carbin.SubSection("misc", 3, 4, self.transform, list(white))
-        handle = self.top(0.52, -0.45, -0.35, (4, 4, 28, 28))  # on the roof: a metal part
+        handle = self.top(0.52, -0.45, -0.35, (4, 4, 28, 28))  # on the roof, but drawn from the cockpit atlas
         metal = carbin.SubSection("smooth_metal", 1, 4, self.transform, handle)
+        light = self.top(0.52, 0.47, 0.49, (18, 18, 28, 28))  # on the roof: flat white frame
+        frame = carbin.SubSection("frame", 1, 4, self.transform, light)
         section = carbin.Section(
-            "body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.verts, [], [paint, misc, black, lod3, metal]
+            "body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.verts, [], [paint, misc, black, lod3, metal, frame]
         )
         (out,), report = trim_art.split_trim_art([section], self.atlases, lods={1})
         self.assertEqual(
@@ -524,16 +503,15 @@ class TrimArt(unittest.TestCase):
                     "triangles": 4,
                     "metal": 0,
                     "detail": 0,
-                    "grey": 0,
-                    "gloss": 2,
+                    "grey": 2,
+                    "gloss": 0,
                     "area": unittest.mock.ANY,
                 },
-                "body/smooth_metal": {
+                "body/frame": {
                     "triangles": 2,
-                    "metal": 2,
-                    "metal_greys": {"135": 2},  # white 240: the lightest chrome grey
+                    "metal": 0,
                     "detail": 0,
-                    "grey": 0,
+                    "grey": 2,
                     "gloss": 0,
                     "area": unittest.mock.ANY,
                 },
@@ -541,19 +519,20 @@ class TrimArt(unittest.TestCase):
         )
         self.assertAlmostEqual(report["body/misc"]["area"], 2 * 0.2 * 0.2, places=6)
         names = [s.material for s in out.subsections]
-        art = fm.with_source(trim_art.ART_TECHNIQUE[fm.NODAMAGE], "misc")
-        gloss = fm.with_source(trim_art.GLOSS_TECHNIQUE, "misc")
-        metal = fm.with_grey(trim_art.METAL_TECHNIQUE, 135)
-        self.assertEqual(names, ["body", "misc", art, gloss, "black", "misc", metal])
-        self.assertEqual(fm.classify(metal)[0], fm.CHROME)  # DSF's shared chrome
-        self.assertEqual(fm.classify(trim_art.METAL_TECHNIQUE)[0], fm.CHROME)
+        # misc scales its texels by PaintScale (Normal.xml's 0.25), frame by PristinePaintScale (1)
+        art = fm.with_source(fm.with_scale(trim_art.ART_TECHNIQUE[fm.NODAMAGE], 0.25), "misc")
+        cell = fm.with_source(fm.with_scale(trim_art.GREY_TECHNIQUE, 0.25), "misc")
+        grey = fm.with_source(trim_art.GREY_TECHNIQUE, "frame")
+        self.assertEqual(names, ["body", "misc", art, cell, "black", "misc", "smooth_metal", grey])
         self.assertIs(out.subsections[0], paint)
         self.assertIs(out.subsections[4], black)  # black* stays trim
         self.assertIs(out.subsections[5], lod3)  # not a requested LOD
+        self.assertIs(out.subsections[6], metal)  # smooth_metal doesn't draw the nodamage atlas
         self.assertEqual(out.subsections[1].indices, filler + hidden)
         self.assertEqual(out.subsections[2].indices, white)
         self.assertEqual(out.subsections[2].uv_transform, self.transform)
         self.assertEqual(out.subsections[3].indices, dark)
+        self.assertEqual(out.subsections[7].indices, light)
 
     def test_nothing_to_move(self):
         dark = self.top(0.0, 0.1, 0.3, (36, 4, 60, 28))
@@ -597,7 +576,7 @@ class TrimArt(unittest.TestCase):
         self.assertEqual(t.material(section, art), dm.CHASSIS)
         uvs, tag = t.triangle_uvs(section, art, 0, [section.lod_vertices[i].uv0 for i in art.indices[:3]])
         self.assertEqual(tag[0], "swatch")
-        self.assertEqual(tag[1:4], (240, 240, 240))  # the artwork's mean colour
+        self.assertEqual(tag[1:4], (214, 229, 216))  # the artwork's mean colour: white with the green cloverleaf
         self.assertEqual(len(set(uvs)), 1)
 
     def test_flat_artwork_cells_in_carbin_order(self):
@@ -694,14 +673,18 @@ class TrimTexels(unittest.TestCase):
         # SpecularColor as its RGB mean (the gloss specular, #176)
         self.assertEqual(settings["misc"], {"SpecularAmount": 0.5, "PaintScale": 0.2, "SpecularColor": 1.0})
         self.assertEqual(settings["badge"], {"FresnelIndex": 1.0})  # mismatched close tag
-        # misc is a paint shader: PaintScale scales the paint, the texel stays
-        self.assertEqual(fm.texel_scale(settings, "misc"), 1.0)
-        self.assertEqual(fm.texel_scale(settings, "MISC"), 1.0)
+        # misc's shader (0x86914) scales the texel by PaintScale and has no PaintColor
+        self.assertEqual(fm.texel_scale(settings, "misc"), 0.2)
+        self.assertEqual(fm.texel_scale(settings, "MISC"), 0.2)
+        self.assertEqual(fm.texel_scale({}, "misc"), 0.25)  # Normal.xml's
         self.assertEqual(fm.texel_scale(settings, "weatherstrip"), 0.05)  # PristinePaintScale
         self.assertEqual(fm.texel_scale(settings, "smooth_metal"), 0.4)  # a texel-scaling shader
         self.assertEqual(fm.texel_scale(settings, "rubber"), 1.0)  # not a number: the default
         self.assertEqual(fm.texel_scale(settings, "frame"), 0.3)
-        self.assertEqual(fm.texel_scale(settings, "plastic2"), 1.0)
+        self.assertEqual(fm.texel_scale(settings, "plastic2"), 0.75)  # Normal.xml's PaintScale
+        # the Volt's plastic2 PristinePaintScale 0.6: not a parameter of plastic2's shader
+        self.assertEqual(fm.texel_scale({"plastic2": {"PristinePaintScale": 0.6}}, "plastic2"), 0.75)
+        self.assertEqual(fm.texel_scale({"dullplastic": {"PristinePaintScale": 0.5}}, "dullplastic"), 1.0)
 
     def test_scaled_names(self):
         import numpy as np
@@ -716,36 +699,6 @@ class TrimTexels(unittest.TestCase):
         # 0.2 in linear light: sRGB 255 -> 124, 100 -> 47, 0 -> 0
         self.assertEqual(fm.scale_texels(np.array([255, 100, 0]), 0.2).tolist(), [124, 44, 0])
 
-    def test_classes(self):
-        import numpy as np
-
-        def rows(rgb, n=8, contrast=None):
-            px = np.array([list(rgb) + [255]] * n)
-            hi, lo = contrast if contrast else (int(np.mean(rgb)), int(np.mean(rgb)))
-            return np.concatenate([px, np.array([[hi, lo]] * n)], axis=1)
-
-        self.assertIsNone(trim_art.classify_texels("misc", rows((12, 12, 12))))  # flat black: shared trim
-        self.assertEqual(trim_art.classify_texels("misc", rows((73, 73, 73))), trim_art.GREY)  # the Volt's bumpers
-        self.assertIsNone(trim_art.classify_texels("misc", rows((73, 73, 73)), 0.2))  # Forza draws it dark
-        grille = rows((20, 20, 20), contrast=(90, 5))  # bars of 90 a texel or two away
-        self.assertEqual(trim_art.classify_texels("misc", grille), trim_art.DETAIL)
-        self.assertIsNone(trim_art.classify_texels("misc", grille, 0.05))
-        self.assertEqual(trim_art.classify_texels("misc", rows((240, 240, 240))), trim_art.ART)
-        self.assertEqual(trim_art.classify_texels("misc", rows((177, 177, 177)), 0.15), trim_art.METAL)
-        self.assertIsNone(trim_art.classify_texels("misc", rows((200, 200, 200)) * [1, 1, 1, 0, 1, 1]))
-
-    def test_local_contrast(self):
-        import numpy as np
-
-        image = np.zeros((9, 9, 4), np.uint8)
-        image[..., 3] = 255
-        image[4, :, :3] = 100  # one light bar
-        image[0, 0] = (255, 255, 255, 0)  # transparent: ignored
-        c = trim_art.local_contrast(image)
-        self.assertEqual(c[2, 4].tolist(), [100, 0])  # two texels from the bar
-        self.assertEqual(c[7, 4].tolist(), [0, 0])  # three texels away
-        self.assertEqual(c[1, 1].tolist(), [0, 0])
-
     def test_grey_and_detail_in_the_atlas(self):
         import numpy as np
 
@@ -754,7 +707,7 @@ class TrimTexels(unittest.TestCase):
         px[..., 3] = 255
         px[:24, :24, :3] = 80  # flat mid-grey
         px[24:, :24, :3] = 10
-        px[24:, :24:3, :3] = 120  # dark with light bars
+        px[24:, :24:3, :3] = 62  # dark with light bars: drawn at the shared trim's 24 on average
         atlas = (size, size, bytearray(px.tobytes()))
 
         class FakeAtlases:
@@ -786,7 +739,7 @@ class TrimTexels(unittest.TestCase):
             [],
             [carbin.SubSection("misc", 1, 4, transform, grey + grille)],
         )
-        (out,), report = trim_art.split_trim_art([section], atlases, settings={"misc": {"PristinePaintScale": 0.8}})
+        (out,), report = trim_art.split_trim_art([section], atlases, settings={"misc": {"PaintScale": 0.8}})
         names = [s.material for s in out.subsections]
         self.assertEqual(
             names,
