@@ -505,6 +505,32 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
   four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` 356 ms, `DOD_CHALLENGERSRT8_09` 284 ms,
   `AUD_R8V10_10` 360 ms, `PEU_205T16_84` 313 ms).
 
+### Converted body survey & in-game check (#597, confirmed-runtime)
+
+Five-car before/after `port_batch build` (`8f0fbdd6` vs `507baae`, `out/before` and `out/after`).
+Decoded clean exterior paint `s0.w` medians (roof `n_y > 0.7` p50/p90, side `|n_y| < 0.2`, sill
+`n_y in [-0.7, -0.3]`, under `n_y < -0.7`), exterior glass, and cockpit interior against each
+car's vanilla counterpart:
+
+| Car (vanilla ID) | Roof p50 (p90) | Side | Sill | Under | Ext glass | Interior |
+| --- | --- | --- | --- | --- | --- | --- |
+| `NIS_370Z_10` (227) | 0.767 -> 0.938 (0.796 -> 1.000; v 0.90/0.99) | 0.496 -> 0.500 (v 0.47) | 0.304 -> 0.219 (v 0.25) | 0.184 -> 0.094 (v 0.02) | 0.695 -> 0.875 (v 0.78) | 0.256 -> 0.156 (v 0.13) |
+| `DOD_ChallengerSRT8_09` (173) | 0.779 -> 0.938 (0.798 -> 1.000; v 0.92/0.99) | 0.496 -> 0.438 (v 0.46) | 0.334 -> 0.250 (v 0.26) | 0.218 -> 0.094 (v 0.04) | 0.508 -> 0.562 (v 0.67) | 0.207 -> 0.125 (v 0.16) |
+| `aud_r8v10_10` (139) | 0.765 -> 0.938 (0.795 -> 1.000; v 0.88/0.98) | 0.512 -> 0.500 (v 0.48) | 0.338 -> 0.250 (v 0.22) | 0.200 -> 0.062 (v 0.01) | 0.584 -> 0.781 (v 0.76) | 0.215 -> 0.156 (v 0.18) |
+| `PEU_205T16_84` (—) | 0.765 -> 0.875 (0.799 -> 1.000) | 0.495 -> 0.469 | 0.298 -> 0.200 | 0.200 -> 0.062 | 0.712 -> 0.750 | 0.260 -> 0.188 |
+| `VW_SciroccoR_11` (274) | 0.753 -> 0.875 (0.784 -> 1.000; v 0.85/0.98) | 0.487 -> 0.500 (v 0.48) | 0.293 -> 0.219 (v 0.21) | 0.168 -> 0.062 (v 0.06) | 0.661 -> 0.750 (v 0.62) | 0.208 -> 0.156 (v 0.18) |
+
+- **`render_compare diff` (`out/rc/body-sky-597-v2`, 5/5 changed):** `NIS_370Z_10` `2.268 -> 1.799`,
+  `aud_r8v10_10` `4.598 -> 4.111`, `PEU_205T16_84` `2.419 -> 2.419`, `VW_SciroccoR_11`
+  `1.792 -> 1.856`, `DOD_ChallengerSRT8_09` `2.909 -> 4.018` (front recessed grille chrome
+  `s0.w` moved `0.405 -> 0.125`, matching vanilla 173 front chrome `0.143`; `render_compare`
+  scores against Forza's multi-bounce PRT chrome and `car_render.py` lines 1555/1853 still
+  divide `ao` by the old `0.25 + 0.55*(1 + n_y)/2`, tracked in #550).
+- **In-game VM 2 verification (`vm2-20261216-060644` before, `vm2-20261216-061147` after):**
+  probed `227, 1, 173, 2, 139, 3` (`top, left, exhaust, cockpit, chase`, 0 crashes). Roofs and
+  hoods brighten to match vanilla; sills, rear diffusers, undersides, and cockpit A-pillars /
+  lower dash ground cleanly toward vanilla; FM4 glass, sunroof, and lamp lenses stay artifact-free.
+
 ### Vanilla wheel bake and derivation (confirmed-static / derived)
 
 - **Vanilla wheel bake (140 vehicles, `sky_bake.py wheel` per part):** No rotation-angle term
