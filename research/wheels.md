@@ -372,13 +372,13 @@ Confirmed-static and confirmed-runtime (#212).
 - **Converter (`extract_brakes`, `forza2dsf.brake_rotor_section`; `--no-brake-rotors`):** Adds
   `rotorLF_LOD0` (and `rotorLR_LOD0` on split hosts) to each entry's finest LOD (ext LOD 1, full
   mask 4 / LOD 3) at Forza's unscaled size around `tyre_centre`, shaded by `wheel_skies`. Drawn
-  on `GLOBAL_Tyre` (`00122b7bf7fa1227`) mip0..mip3-consistent flat swatches (`ROTOR_TYRE_SWATCHES`)
-  derived per rotor part from the car's `nodamage_LOD0.xds` and Forza's `rotor` shader (see #524
-  below; fallback swatches `ROTOR_DISC` R 106 / G 58 and `ROTOR_HUB` R 21 / G 0 from
-  `shared/rotor0.xds`). Full source rotor geometry is kept unless an entry hits DSF limits in
-  `port_car.check_entry` or crowds out the LOD-0 chase cabin, in which case `port_car.build_car`
-  retries with `plain_rotor` (32 segments, `<= 352` tris, rebuilding the matching blur ramp and
-  gloss) before dropping rotors.
+  on `GLOBAL_Tyre` (`00122b7bf7fa1227`) mip0..mip3-consistent flat swatches (`ROTOR_TYRE_SWATCHES`,
+  all 43 distinct RG pairs) derived per UV chart from the car's Xenos-decoded `nodamage_LOD0.xds`
+  and Forza's `rotor` shader (see #524 below; Xenos-decoded `shared/rotor0.xds` fallbacks: FH1
+  `ROTOR_DISC` R 131 / G 190 and `ROTOR_HUB` R 21 / G 0; FM4 R 161 / G 38 and R 28 / G 6). Full
+  source rotor geometry is kept unless an entry hits DSF limits in `port_car.check_entry` or crowds
+  out the LOD-0 chase cabin, in which case `port_car.build_car` retries with `plain_rotor` (32
+  segments, `<= 352` tris, rebuilding the matching blur ramp and gloss) before dropping rotors.
 - **Cost & verification:** +23 KiB median (+75 p90, +112 max). Confirmed in game at rest, 8 mph,
   night, locked steering, and damage (370Z, Veyron SS, Ibiza, 250 GTO, Beetle, 205).
 - **Calipers (unconverted):** Front wheel records hang under front hub records (roles 155/156
@@ -416,8 +416,10 @@ extent on 35 of the 50 simplified axles by up to 18.48 mm). The two cylinders me
 the outer radius of the shared vertices, preserving the hub's radial extent. Keep
 generated faces with their part, including the disc's inner wall. The old stand-in left
 an open annulus between the hat and disc. On the Ibiza Cupra front (9,410 source
-triangles) both now meet at 77.92 mm, on the 250 GTO front at 74.92 mm. The Ibiza rear
-retains the fallback because the hub extends past the joint.
+triangles) both now meet at 77.92 mm, on the 250 GTO front at 74.92 mm. Under `_rotor_joint` alone
+the Ibiza rear (1,040 source triangles) fell outside because the hub extends past the shared joint;
+with the follow-up `_rotor_hub_boundary` rule and engine-limit retry below, its full 1,040-triangle
+mesh is kept and any `plain_rotor` simplification places its hat at `max(r_hub) = 70.88 mm`.
 
 Against `39f887e0`, 416 axle sections on 248 cars change (230 front, 186 rear). 43
 already had the same split. All 962 outside the rule retain identical positions,
@@ -470,33 +472,47 @@ than `ghost`, `geoShadowBrake`, `shadowMap`, `SMask` (FH1), `dropShadowBrake`, a
 is rewritten to technique `"rotor"` in normal race rendering (`!(lod == 0 && hi && showroom)`).
 The `rotor` vertex shader (`FH1 0x5f62c`, `FM4 0xf594`) outputs standard decompressed UV0 (`uv *
 scale + offset`, no extra UV transform), and its pixel shader (`FH1 0xe10c8`, `FM4 0x41178`)
-fetches `tf0.rgb` (ignoring alpha), scales linear diffuse RGB by `PaintScale` (`Normal.xml`: `0.6`
-FH1, `1.0` FM4, overridden by car `ShaderSettings.xml` `<rotor>`), adds Phong specular
-`SpecularAmount * SpecularColor * (R.L)^SpecularPower` (`2.0 * 0.917, p = 10` FH1; `0.9 * 0.917,
-p = 10` FM4; `<hub>` in showroom uses `0.3, p = 25`), and adds zero cubemap reflection
-(`CubeScale = 0`).
+fetches `tf0.rgb` via Xbox 360 Xenos piecewise-linear gamma (`sign_x/y/z = 3`, `sign_w = 0`,
+`PWLGammaToLinear`, `research/forza-lenses-re.md` section 1; ignoring alpha), scales linear diffuse
+RGB by unclamped `PaintScale` (`Normal.xml`: `0.6` FH1, `1.0` FM4, overridden by car
+`ShaderSettings.xml` `<rotor>` — e.g. `TOY_Aygo_11` `5.0`, no 4.0 clamp), adds Phong specular
+(`FH1`: `SpecularAmount * SpecularColor_lin * shDirectionalColourAndLum.w * (R.L)^SpecularPower`;
+`FM4`: `SpecularAmount * SpecularColor_lin * (R.L)^SpecularPower`, where `Normal.xml` sets
+`SpecularAmount = 2.0` FH1 / `0.9` FM4, `SpecularPower = 10`, and `SpecularColor = (1, 0.95, 0.8)`
+CPU-linearised per channel to `(1.0, 0.8900, 0.6038)`, Rec. 709 luma `0.8927`, RGB mean `0.8313`,
+per `forza-lenses-re.md` section 7), and adds zero cubemap reflection (`CubeScale = 0`).
 
 **Derived swatches and part split (`wheels._sample_rotor_texture`, `_textured_roles`,
 `ROTOR_TYRE_SWATCHES`):**
-- Sample `nodamage_LOD0.xds` at four interior barycentric points per triangle (rejecting unmapped
-  placeholder meshes where a single triangle covers `>= 0.25` of the unit square: the 12 FH1
-  traffic cars whose 8-triangle boxes have UV area `0.50`/tri, vs `< 0.02`/tri on all 1,397 real
-  rotors), convert sRGB RGB to linear luminance times `PaintScale`, and group triangles by
-  `(Forza subsection material, 3D position-connected component)`.
-- When a connected component's triangles have a bimodal radial luminance step in `nodamage_LOD0.xds`
-  whose two-level radial partition explains strictly more area-weighted variance than the residual
-  (`bcv > wcv`, Otsu's exact variance criterion, SNR > 1), split it at that radius (separating
-  welded single-subsection discs like `AUD_SportQuattro_83` while keeping uniform drum brakes like
-  `AUS_MiniCooperS_65` rear and `PON_TransAm_73` rear uniform).
-- Match each part's area-weighted linear luminance to the closest of the 24 mip0..mip3-consistent
-  uniform 8×8 swatches measured directly from vanilla `GLOBAL_Tyre` (`00122b7bf7fa1227`, 512² DXT1,
-  4 mips, `span0 <= 4`, max mip0..3 drift `<= 6`), breaking equal-diffuse ties by closest gloss
-  matching Forza's hemispherical Phong specular flux (`(SpecularAmount * SpecularColor * 0.01 /
-  (SpecularPower + 1)) * 31`). `dsf_materials.TYRE_SWATCH_RED` / `TYRE_SWATCH_GREEN` are built from
-  the same `ROTOR_TYRE_SWATCHES` table so the wheel blur ramp and gloss match automatically.
-- Without `nodamage_LOD0.xds` (untextured builds, unmapped traffic boxes, synthetic tests), fallback
-  swatches `ROTOR_DISC` (`R 106, G 58`) and `ROTOR_HUB` (`R 21, G 0`) come from `shared/rotor0.xds`
-  ring (`132..156 * 0.6`) and hub centre (`12..18 * 0.6`).
+- Sample `nodamage_LOD0.xds` at four interior barycentric points per triangle, rejecting unmapped
+  full-atlas placeholder meshes whose max triangle UV area is `>= 0.5 - 1/65535` (half the `[0,1]^2`
+  unit exterior sheet minus one 16-bit UV quantisation step: exactly the 12 FH1 traffic cars whose
+  8-triangle boxes have UV area `0.50`/tri — `AUD_A4Avant_04`, `BUS_TOUR_12`,
+  `CHE_Express2500Cargo_05`, `DOD_Durango_99`, `FOR_TaurusSHO_10`, `GMC_YukonXL_01`, `KEN_T440_12`,
+  `NIS_Leaf_11`, `TOY_Camry_07`, `TOY_CorollaDX_95`, `TOY_RAV4Sport_04`, `VOL_XC70_12` — vs
+  `<= 0.010985`/tri on all 1,397 mapped rotors). Decode RGB with Xenos `PWLGammaToLinear`, multiply
+  by unclamped `<rotor> PaintScale`, and group triangles by Forza's own authored UV charts
+  (`(Forza subsection material, (3D position, UV0) connected component)`). On the 62 rotors where
+  the entire non-drum rotor lies on a single planar UV chart (e.g. `FOR_GT_05`, `TOY_Altezza_04`),
+  partition radially by two-level area-weighted linear-luminance least squares (over radii past one
+  `.carbin` int16 radial quantisation step `q_rad`) if the two halves map to distinct swatches.
+- Match each chart's area-weighted linear luminance to the closest of all **43** distinct `(R, G)`
+  mip0..mip3-consistent aligned 8×8 swatches measured directly from vanilla `GLOBAL_Tyre`
+  (`00122b7bf7fa1227`, 512² DXT1, 4 mips, `span0 <= 4`, max mip0..3 drift relative to mip0 mean
+  `<= 6`, including `R 131 / G 190` at `(460, 4)`), decoded with DSF's sRGB transfer. Equal-diffuse
+  ties break by closest linear green to the derived Forza-to-`GPCH 104` hemispherical specular-to-sun
+  flux ratio: `g_lin = (forza_spec_rel) * (D_sun / D_spec) * (30 + 1)`, where `forza_spec_rel` is
+  `SpecularAmount * SpecularColor_lum / (SpecularPower + 1)` in FH1 (`S_lum` cancels) and divided by
+  `FORZA_SUN_LUM = 0.60` (`research/paint-re.md` section 7) in FM4, with ClearDay `D_sun = 2.9129`
+  and `D_spec = 38.6662` (`research/paint-re.md` section 2). All drawn race rotor subsections use
+  `rotor` gloss (respecting the race technique remapper; no showroom `<hub>` override).
+  `dsf_materials.TYRE_SWATCH_RED` / `TYRE_SWATCH_GREEN` are built from `ROTOR_TYRE_SWATCHES` so the
+  wheel blur ramp and gloss match automatically.
+- Without `nodamage_LOD0.xds` (untextured builds, the 12 unmapped FH1 traffic boxes, synthetic
+  tests), fallback swatches come from Xenos-decoded `shared/rotor0.xds` steel quadrant: FH1
+  (`PaintScale = 0.6`, ring `0.2161`, hub `0.0070`) -> `ROTOR_DISC` (`R 131, G 190`) and
+  `ROTOR_HUB` (`R 21, G 0`); FM4 (`PaintScale = 1.0`, ring `0.3601`, hub `0.0117`) -> `R 161, G 38`
+  and `R 28, G 6`.
 
 The whole caliper is also a poor proxy. Read the left caliper carbins from the car
 archives and compare the innermost vertex to the outermost shared position on the
@@ -511,42 +527,47 @@ simplifying axles larger than `PLAIN_ROTOR_MAX_TRIANGLES = 352`, rebuilding the 
 and wheel gloss via `dsf_materials.prepare`'s `tex_key`) if an entry hits `check_entry` limits or
 crowds out the exterior's LOD-0 chase cabin (`conversion.py`), before falling back to dropping
 rotors. In `plain_rotor`, the hat always meets the disc cleanly at `r0` (removing the fitted
-`0.85 * r0` gap). For `r0`, `_rotor_hub_boundary` uses `_rotor_joint` on welded two-material
-rotors (459 axles) and `max(r_hub)` on non-welded two-piece rotors whose `hub` surrounds the spin
-axis with `> 1 mm` friction-ring clearance (411 additional axles, e.g. `HOL_HSVGTS_11` and
-`AST_One77_10`; rejects `LOT_Elise111S_05` front where `hub` reaches the outer rim at 3.5 um
-quantisation). When `hub` and `disc` map to the same swatch (such as `HOL_HSVGTS_11`'s silver hat
-and silver disc), `plain_rotor` still computes their axial extents from `hub_mask` so the stepped
-hat profile is preserved. On single-material rotors, `nodamage_LOD0.xds` supplies either the radial
-Otsu cut radius (`bcv > wcv`) or a single closed uniform cylinder (drum brakes).
+`0.85 * r0` gap). For `r0`, `_rotor_hub_boundary` uses `_rotor_joint` on closed-seam two-material
+rotors (459 axles) and `max(r_hub)` on the 411 additional two-material (`hub` + `brake`/`rotor`)
+axles outside `_rotor_joint` (182 sharing triangle edges, 229 edge-disjoint; e.g. `HOL_HSVGTS_11`,
+`AST_One77_10`, `SEA_IbizaCupra_09` rear) whose `hub` surrounds the spin axis strictly inside
+`r_disc` beyond one `.carbin` int16 radial quantisation step `q_rad = hypot(dy/65535, dz/65535)`
+(rejects `LOT_Elise111S_05` front where `r_disc - r_hub = 3.5 um <= q_rad = 6.5 um`; minimum real
+ring width is `30.50 mm`). `plain_rotor` computes disc/hat axial extents via `hub_mask` so stepped
+hats stay stepped even when hub and disc map to the same swatch, and emits no cylindrical hat wall
+inside `[rx[0], rx[1]]` when the hat is recessed/flush (e.g. `SAL_S5SRaptor_10` and 19 other axles:
+zero overlapping or opposing walls across all 1,421 axles). On single-material rotors, `drum`
+subsections build a uniform closed cylinder and non-drum rotors split radially by two-level linear
+least squares when the two halves map to distinct swatches.
 
 **721-car canonical roster survey (`fm4_dlc.for_source`, merged FM4/DLC DBs):**
 - 711 cars with drawable rotors (1,421 axles), 10 cars without.
 - **Texture-derived swatches:** 1,397 of 1,421 axles (699 of 711 cars, 98.3%) derive swatches and
-  part boundaries directly from `nodamage_LOD0.xds` + Forza's `rotor` shader; only 24 axles (12 FH1
-  traffic cars, all 8-tri placeholder boxes with UV area `0.50`) use the `shared/rotor0.xds`
-  fallback. All 711 cars (1,421 axles) update swatches and/or geometry vs master.
+  part boundaries directly from Xenos-decoded `nodamage_LOD0.xds` + Forza's `rotor` shader; only 24
+  axles (the 12 FH1 8-tri traffic boxes listed above) use the `shared/rotor0.xds` fallback. All 711
+  cars (1,421 axles) update swatches and/or geometry vs master.
 - **Unconditional `plain_rotor` simplifications:** 207 axles (135 cars) before -> **0** after.
-  Across all 1,421 axles, `plain_rotor`'s boundary uses `_rotor_joint` on 459, non-welded
-  `_rotor_hub_boundary` on 411 (870 from Forza's own `hub`/`disc` geometry), radial Otsu on 231,
-  uniform drum cylinder on 296, and fallback on the 24 8-tri traffic boxes; on the 1,050
-  simplifiable (`> 352` tris) axles, the split is 343 welded + 325 non-welded + 151 radial Otsu +
-  231 uniform drum cylinder + **0** untextured `ROTOR_RING` fallbacks.
+  Across all 1,421 axles (1,050 simplifiable `> 352` tris), `plain_rotor` uses `_rotor_joint` on
+  459 (343), additional two-material `_rotor_hub_boundary` on 411 (325; 182 edge-sharing, 229
+  edge-disjoint), two-level radial least squares on 406 (263), uniform `drum` cylinder on 111
+  (111), uniform single-swatch cylinder on 10 (8), and untextured fallback on 24 (0 simplifiable).
+  Verified 0 overlapping/opposing wall triangles across all 1,421 axles under `plain=True`.
 - **Geometry totals (before DSF wheel-part reuse / limit retries):** triangles `926,092 -> 1,431,375`,
-  vertices `886,928 -> 1,272,489`, stride-20 + IB bytes per car delta: median `+0.0 KiB`, p90
-  `+69.8 KiB`, p95 `+92.9 KiB`, max `+227.2 KiB` (`HOL_HSVGTS_11`).
-- **Paired build, `render_compare diff`, and VM verification (`out/rc/brake-rotors-524`,
-  `vm1-20261216-143519` before vs `vm1-20261216-144019` after):** Built 7 cars on `origin/master`
-  vs this branch (`SEA_IbizaCupra_09`, `FER_250GTO_64`, `NIS_370Z_10`, `BUG_VeyronSS_11`,
+  vertices `860,747 -> 1,252,165`, stride-20 + IB bytes per car delta: median `+0.0 KiB`, p90
+  `+69.8 KiB`, p95 `+90.8 KiB`, max `+227.2 KiB` (`HOL_HSVGTS_11`).
+- **Paired build, `render_compare diff`, and VM verification (`out/rc/brake-rotors-524-v2`,
+  `vm1-20261216-155829` before on `990cea8c` vs `vm1-20261216-160524` after on `a816c73d`):**
+  Built 7 cars (`SEA_IbizaCupra_09`, `FER_250GTO_64`, `NIS_370Z_10`, `BUG_VeyronSS_11`,
   `AUS_MiniCooperS_65`, `HOL_HSVGTS_11`, and no-rotor control `FOR_F350SuperDuty_08`; 7/7 lint ok).
   `SEA_IbizaCupra_09` (9,410 tris) and `FER_250GTO_64` (2,944 × 2 tris) both kept full source
-  rotors and `"whole cockpit cabin"` on attempt 1 (`+408 KiB` and `+156 KiB` `.chnk`);
-  `HOL_HSVGTS_11` (4,840 × 2 tris) detected chase-cabin overflow (`VEHC 0x282000 > 0x280000`) and
-  retried cleanly with stepped 352-tri `plain_rotor` + rebuilt blur ramp, preserving `"chase ring"`
-  (`+0` bytes). `render_compare diff` reported `FOR_F350SuperDuty_08` unchanged and every drawn
-  difference strictly in `wheels` (`BUG_VeyronSS_11` side 9%, `NIS_370Z_10` side 7% / front3q 3%,
-  `FER_250GTO_64` side 3% / front3q 2%). Confirmed in-game in both static `wheel` and `wheel+mph35`
-  views with zero crashes across all 6 rotor cars.
+  rotors and `"whole cockpit cabin"` on attempt 1 (`+392 KiB` and `+152 KiB` `.chnk`);
+  `HOL_HSVGTS_11` (4,840 × 2 tris) caught exterior `VEHC` static buffer overflow
+  (`0x282000 > 0x280000`) and retried cleanly with stepped 352-tri `plain_rotor` + rebuilt blur
+  ramp, preserving `"chase ring"` (`+0` bytes). `render_compare diff` reported `FOR_F350SuperDuty_08`
+  unchanged and every drawn difference strictly in `wheels` (`BUG_VeyronSS_11` side 9%,
+  `NIS_370Z_10` side 6% / front3q 3%, `FER_250GTO_64` side 3% / front3q 2%). Confirmed in-game
+  across all 6 rotor cars in both static `wheel` and `wheel+mph35` views (including Holden 35 mph)
+  with zero crashes.
 
 ## Tyres in the road
 
@@ -955,15 +976,13 @@ limit), **tooling** (surveys/checks only).
 | Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
 | Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
 | Blur disc texel green & params (#700) | `WHEEL_BLUR_GLOSS` 0.44 x red; cloned vanilla `SpokeDisc` params unchanged | per-ring linear `tex.g(r)` + cloned MACO's `g_hSpecularPower`, `g_hReflectionAmount`, `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias` (`wheel_blur_gloss`) | GPCH 120 shader + `Driver.exe` `0xbc017e` -> `0xbc3b2c` sRGB decode + rim's own drawn `GlossMaterial` / `Chassis` / `GLOBAL_Tyre` terms ("Speed blur") |
+| Brake rotor swatches, geometry & limits (#524) | 2 fitted swatches (`R 106/G 58`, `R 65/G 5`), `0.85 * r0` hat gap, `BRAKE_ROTOR_MAX_TRIANGLES = 2000` | all 43 uniform `GLOBAL_Tyre` swatches derived per UV chart from Xenos-decoded `nodamage_LOD0.xds` + `rotor` PS; full geometry kept unless whole-entry limits / chase cabin trigger `plain_rotor` retry (`rh = r0`, `_rotor_hub_boundary`, recessed-hat bore caps) | FH1 `0x82da2938`/`0x82da3394`/`0x82da03d0`/`0xe10c8`, FM4 `0x828fbdd8`/`0x828fc82c`/`0x828f9c30`/`0x41178`, `GPCH 104`, Xenos PWL gamma, `shared/rotor0.xds` ("Rotor textures, calipers and limits") |
 
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `ROTOR_RING` fallback | 0.6 of rotor radius | fitted | 962 axles without a confirmed joint. No gap in centroid radii | #524 |
-| Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | LOD0 sampler and colour response untraced | #524 |
-| `plain_rotor` hat radius fallback | 0.85 x ring inner radius | fitted | 157 simplified axles without a confirmed joint | #524 |
-| `BRAKE_ROTOR_MAX_TRIANGLES` | 2000 | budget | no corresponding engine limit (207/1,421 replaced) | #524 |
+| `ROTOR_RING` untextured fallback | 0.6 of rotor radius | fitted | Untextured/unmapped fallback only (`--textures none`, synthetic rotors, and 12 FH1 8-tri traffic boxes; 0 playable textured cars) | #524 |
 
 ### Derived or choice (kept)
 
@@ -992,5 +1011,7 @@ limit), **tooling** (surveys/checks only).
 1. **Brake calipers (#212):** Unconverted; exterior entry lacks hub parts/LOD links to carry
    non-spinning steering calipers.
 2. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
-3. **Brake rotor materials/geometry (#524):** Trace car-specific LOD0 texture sampling and
-   replace the fitted swatches, fallback split and hat radius, and 2000-triangle budget.
+3. **Brake rotor untextured fallback (#524):** Only `ROTOR_RING = 0.6` remains as an untextured /
+   unmapped fallback (`--textures none`, synthetic rotors, and the 12 FH1 8-tri traffic boxes; 0
+   playable textured cars). Swatches, Xenos PWL gamma, specular flux transfer, `plain_rotor`
+   boundaries/recessed hats, and whole-entry limit retries are resolved.
