@@ -166,10 +166,10 @@ class _VertexPool:
     """Lazy Sequence[Vertex] backed by decoded numpy arrays so vectorized passes avoid
     allocating hundreds of thousands of Python Vertex objects unless actually indexed."""
 
-    __slots__ = ("_arrays", "_extra_arr", "_items", "_n")
+    __slots__ = ("_arrays", "_extra_arr", "_items", "_n", "_position_step")
     __hash__ = None
 
-    def __init__(self, items=None, arrays=None, *, extra_arr=None):
+    def __init__(self, items=None, arrays=None, *, extra_arr=None, position_step=None):
         if items is not None:
             self._items: list[Vertex] | None = list(items)
             self._n = len(self._items)
@@ -178,6 +178,12 @@ class _VertexPool:
             self._n = len(arrays[0]) if arrays is not None else 0
         self._arrays = arrays
         self._extra_arr = extra_arr
+        self._position_step: tuple[float, float, float] | None = position_step
+
+    @property
+    def position_step(self) -> tuple[float, float, float] | None:
+        """Per-axis upper bound on 16-bit encoded XYZ quantisation step from the decoded pool."""
+        return self._position_step
 
     def _invalidate(self) -> None:
         self._arrays = None
@@ -507,6 +513,8 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
     n0_u, n1_u, n2_u = n0 / length, n1 / length, n2 / length
     nrm_arr = np.column_stack((n0_u, n1_u, n2_u))
     world_arrs = []
+    max_abs_scale = float(np.abs(scale).max())
+    pos_steps = []
     for a in range(3):
         values = spos[a]
         lo = values[np.flatnonzero(values == values.min())[0]]  # min(): the first of equal values
@@ -515,6 +523,7 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
         t = (values - lo) / span if abs(span) > 1e-12 else np.zeros(count)
         tmin, tmax = section.target_min[a], section.target_max[a]
         world_arrs.append(tmin + t * (tmax - tmin) + section.offset[a])
+        pos_steps.append(abs(tmax - tmin) / abs(span) * (max_abs_scale / 32767.0) if abs(span) > 1e-12 else 0.0)
     pos_arr = np.column_stack(world_arrs)
     uv0_arr = np.ascontiguousarray(uv[:, :2])
     uv1_arr = np.ascontiguousarray(uv[:, 2:])
@@ -525,7 +534,9 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
         else None
     )
     ao_arr = np.ascontiguousarray(extra_arr[:, 0]) if extra_arr is not None else None
-    return _VertexPool(None, (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr), extra_arr=extra_arr)
+    return _VertexPool(
+        None, (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr), extra_arr=extra_arr, position_step=tuple(pos_steps)
+    )
 
 
 def _neumaier3(a, b, c):

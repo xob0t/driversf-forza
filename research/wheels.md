@@ -240,7 +240,8 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
   draws it: the front-most non-disc, non-tyre surface along the axle (`face_raster`), the brake
   rotor behind the spokes included. Its albedo is `Texturing.wheel_albedo`: the wheel atlas after
   `_wheel_paint_scale`, or GLOBAL_Tyre's swatch (`TYRE_SWATCH_RED`, read from the vanilla
-  texture: rim 131, inner 65, chrome 197, rotor 106 / 65) for the rotor and rims off the atlas.
+  texture: rim 131, inner 65, chrome 197, plus `ROTOR_TYRE_SWATCHES` and fallbacks `ROTOR_DISC` /
+  `ROTOR_HUB`) for the rotor and rims off the atlas.
   - **Texels** (#560): red `encode_sRGB(lum(M(r)) / lum(C))`, blue 255. `M(r)` is the angle mean
     of the drawn albedo. `C` (`g_vec4WheelBlurColour`, `paint.set_wheel_blur_colour`) is M's
     area-weighted chroma, largest channel 1. The texels go into an atlas slot the size of
@@ -272,7 +273,7 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     shadow/occlusion factor). `dsf_materials.wheel_blur_gloss` runs after `_plan_gloss` so every
     rim and rotor triangle carries its actual drawn DSF material (`GlossMaterial` GPCH 155, host
     `Chassis` GPCH 133 `0.03 x tex.a x (R.V)^24`, or `GLOBAL_Tyre` GPCH 104 `TYRE_SWATCH_GREEN`:
-    rim 190, inner 5, chrome 239, rotor disc 58 / hub 5):
+    rim 190, inner 5, chrome 239, plus `ROTOR_TYRE_SWATCHES` / `ROTOR_DISC` / `ROTOR_HUB`):
     - `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias`, and `g_hReflectionAmount`: discrete
       solid-angle L2 fit (41-point trapezoidal quadrature over `mu = N.V in [0, 1]`, 99 candidate
       knees; converges within `0.00113` relative RMSE and `0.0005` hemispherical mean against a
@@ -492,27 +493,35 @@ per `forza-lenses-re.md` section 7), and adds zero cubemap reflection (`CubeScal
   `NIS_Leaf_11`, `TOY_Camry_07`, `TOY_CorollaDX_95`, `TOY_RAV4Sport_04`, `VOL_XC70_12` — vs
   `<= 0.010985`/tri on all 1,397 mapped rotors). Decode RGB with Xenos `PWLGammaToLinear`, multiply
   by unclamped `<rotor> PaintScale`, and group triangles by Forza's own authored UV charts
-  (`(Forza subsection material, (3D position, UV0) connected component)`). On the 62 rotors where
-  the entire non-drum rotor lies on a single planar UV chart (e.g. `FOR_GT_05`, `TOY_Altezza_04`),
-  partition radially by two-level area-weighted linear-luminance least squares (over radii past one
-  `.carbin` int16 radial quantisation step `q_rad`) if the two halves map to distinct swatches.
-- Match each chart's area-weighted linear luminance to the closest of all **43** distinct `(R, G)`
-  mip0..mip3-consistent aligned 8×8 swatches measured directly from vanilla `GLOBAL_Tyre`
-  (`00122b7bf7fa1227`, 512² DXT1, 4 mips, `span0 <= 4`, max mip0..3 drift relative to mip0 mean
-  `<= 6`, including `R 131 / G 190` at `(460, 4)`), decoded with DSF's sRGB transfer. Equal-diffuse
-  ties break by closest linear green to the derived Forza-to-`GPCH 104` hemispherical specular-to-sun
-  flux ratio: `g_lin = (forza_spec_rel) * (D_sun / D_spec) * (30 + 1)`, where `forza_spec_rel` is
-  `SpecularAmount * SpecularColor_lum / (SpecularPower + 1)` in FH1 (`S_lum` cancels) and divided by
-  `FORZA_SUN_LUM = 0.60` (`research/paint-re.md` section 7) in FM4, with ClearDay `D_sun = 2.9129`
-  and `D_spec = 38.6662` (`research/paint-re.md` section 2). All drawn race rotor subsections use
-  `rotor` gloss (respecting the race technique remapper; no showroom `<hub>` override).
-  `dsf_materials.TYRE_SWATCH_RED` / `TYRE_SWATCH_GREEN` are built from `ROTOR_TYRE_SWATCHES` so the
-  wheel blur ramp and gloss match automatically.
+  (`(Forza subsection material, (3D position, UV0) connected component)`). Across the 62
+  single-chart axles (4 drums, 24 unmapped traffic placeholders, and **34 mapped non-drum axles**
+  such as `FOR_GT_05` and `TOY_Altezza_04`), the 34 mapped non-drum rotors partition radially by
+  two-level area-weighted linear-luminance least squares (over radii past one `.carbin` encoded
+  vertex-pool radial quantisation step `q_rad`) when the two halves map to distinct swatches (all
+  34 split).
+- Match each chart's area-weighted linear luminance to the closest of all **68** distinct `(R, G)`
+  DXT1-RGB565-uniform 4-mip swatches measured directly from vanilla `GLOBAL_Tyre`
+  (`00122b7bf7fa1227`, 512² DXT1, 4 mips): aligned 8×8 mip-0 blocks (the footprint of one mip-3
+  texel) whose total min-to-max spread across all 4 mips stays within one DXT1 RGB565 quantization
+  step (`R <= 255/31`, `G <= 255/63`), picking the block with smallest normalized RGB565 spread per
+  distinct centre `(R, G)` and decoding with DSF's sRGB transfer. Equal-diffuse ties break by
+  closest linear green to the derived Forza-to-`GPCH 104` hemispherical specular-to-sun flux ratio:
+  `g_lin = (forza_spec_rel) * (D_sun / D_spec) * (30 + 1)`, with ClearDay `D_sun = 2.9127`
+  (`2.9127284`) and `D_spec = 38.6662` (`38.6662068`, `research/paint-re.md` section 2). In FH1,
+  `c42.w` (`shDirectionalColourAndLum.w`) is computed on the CPU using Rec. 601 `(0.299, 0.587,
+  0.114)` (`0x82001110`, `vmsum3fp128` at `0x824363d0`, upload at `0x82436424`), so
+  `c42.w / S_lum_709` cancels exactly for neutral sunlight and within ~0.18% for coloured 15:00
+  sunlight (`0.601736` vs `0.600639`, zero swatch changes), giving
+  `forza_spec_rel = SpecularAmount * SpecularColor_lum / (SpecularPower + 1)`. In FM4 (`0x41178`),
+  specular omits `c42.w`, so `forza_spec_rel` divides by `FORZA_SUN_LUM = 0.60` (`research/paint-re.md`
+  section 7). All drawn race rotor subsections use `rotor` gloss (respecting the race technique
+  remapper; no showroom `<hub>` override). `dsf_materials.TYRE_SWATCH_RED` / `TYRE_SWATCH_GREEN`
+  are built from `ROTOR_TYRE_SWATCHES` so the wheel blur ramp and gloss match automatically.
 - Without `nodamage_LOD0.xds` (untextured builds, the 12 unmapped FH1 traffic boxes, synthetic
-  tests), fallback swatches come from Xenos-decoded `shared/rotor0.xds` steel quadrant: FH1
-  (`PaintScale = 0.6`, ring `0.2161`, hub `0.0070`) -> `ROTOR_DISC` (`R 131, G 190`) and
-  `ROTOR_HUB` (`R 21, G 0`); FM4 (`PaintScale = 1.0`, ring `0.3601`, hub `0.0117`) -> `R 161, G 38`
-  and `R 28, G 6`.
+  tests), fallback swatches come from Xenos-decoded `shared/rotor0.xds` steel quadrant matched
+  against the 68 swatches: FH1 (`PaintScale = 0.6`, ring `0.2161`, hub `0.0070`) -> `ROTOR_DISC`
+  (`R 128, G 240`) and `ROTOR_HUB` (`R 21, G 0`); FM4 (`PaintScale = 1.0`, ring `0.3601`, hub
+  `0.0117`) -> `R 161, G 38` and `R 28, G 4`.
 
 The whole caliper is also a poor proxy. Read the left caliper carbins from the car
 archives and compare the innermost vertex to the outermost shared position on the
@@ -523,7 +532,7 @@ front 102.1 vs 107.7 mm, Veyron SS front 129.0 vs 118.4 mm).
 exists. The largest source rotor (`SEA_IbizaCupra_09` front, 9,410 tris / 8,320 unique vertices) is
 well under `geometry.add_geometry`'s 16-bit submodel vertex bound. `brake_rotor_section` now keeps
 full source geometry by default; `port_car.build_car` retries with `brake_rotors="plain"` (only
-simplifying axles larger than `PLAIN_ROTOR_MAX_TRIANGLES = 352`, rebuilding the matching blur ramp
+simplifying axles larger than `PLAIN_ROTOR_MAX_TRIANGLES = 448`, rebuilding the matching blur ramp
 and wheel gloss via `dsf_materials.prepare`'s `tex_key`) if an entry hits `check_entry` limits or
 crowds out the exterior's LOD-0 chase cabin (`conversion.py`), before falling back to dropping
 rotors. In `plain_rotor`, the hat always meets the disc cleanly at `r0` (removing the fitted
@@ -531,14 +540,17 @@ rotors. In `plain_rotor`, the hat always meets the disc cleanly at `r0` (removin
 rotors (459 axles) and `max(r_hub)` on the 411 additional two-material (`hub` + `brake`/`rotor`)
 axles outside `_rotor_joint` (182 sharing triangle edges, 229 edge-disjoint; e.g. `HOL_HSVGTS_11`,
 `AST_One77_10`, `SEA_IbizaCupra_09` rear) whose `hub` surrounds the spin axis strictly inside
-`r_disc` beyond one `.carbin` int16 radial quantisation step `q_rad = hypot(dy/65535, dz/65535)`
-(rejects `LOT_Elise111S_05` front where `r_disc - r_hub = 3.5 um <= q_rad = 6.5 um`; minimum real
-ring width is `30.50 mm`). `plain_rotor` computes disc/hat axial extents via `hub_mask` so stepped
-hats stay stepped even when hub and disc map to the same swatch, and emits no cylindrical hat wall
-inside `[rx[0], rx[1]]` when the hat is recessed/flush (e.g. `SAL_S5SRaptor_10` and 19 other axles:
-zero overlapping or opposing walls across all 1,421 axles). On single-material rotors, `drum`
-subsections build a uniform closed cylinder and non-drum rotors split radially by two-level linear
-least squares when the two halves map to distinct swatches.
+`r_disc` beyond one `.carbin` encoded vertex-pool radial quantisation step
+(`carbin._decode_pool` stores per-axis `step_a = |tmax - tmin| / |span| * max(|s|) / 32767` on
+`_VertexPool.position_step`, giving `q_rad = hypot(step_y, step_z) = 6.6304 um` on `LOT_Elise111S_05`
+front and cleanly rejecting `r_disc - r_hub = 3.5394 um`; minimum real ring width is `30.50 mm`).
+`plain_rotor` computes disc/hat axial extents via `hub_mask` so stepped hats stay stepped even when
+hub and disc map to the same swatch, preserves both outboard and inboard protrusions independently
+on two-sided hats (41 axles / 37 simplifiable `> 448` tris, e.g. `AST_Rapide_10`, `BMW_M5_12`, at
+`14 * 32 = 448` tris), and emits no cylindrical hat wall inside `[rx[0], rx[1]]` when the hat is
+recessed/flush (e.g. `SAL_S5SRaptor_10`: zero overlapping or opposing walls across all 1,421 axles).
+On single-material rotors, `drum` subsections build a uniform closed cylinder and non-drum rotors
+split radially by two-level linear least squares when the two halves map to distinct swatches.
 
 **721-car canonical roster survey (`fm4_dlc.for_source`, merged FM4/DLC DBs):**
 - 711 cars with drawable rotors (1,421 axles), 10 cars without.
@@ -547,11 +559,12 @@ least squares when the two halves map to distinct swatches.
   axles (the 12 FH1 8-tri traffic boxes listed above) use the `shared/rotor0.xds` fallback. All 711
   cars (1,421 axles) update swatches and/or geometry vs master.
 - **Unconditional `plain_rotor` simplifications:** 207 axles (135 cars) before -> **0** after.
-  Across all 1,421 axles (1,050 simplifiable `> 352` tris), `plain_rotor` uses `_rotor_joint` on
-  459 (343), additional two-material `_rotor_hub_boundary` on 411 (325; 182 edge-sharing, 229
-  edge-disjoint), two-level radial least squares on 406 (263), uniform `drum` cylinder on 111
-  (111), uniform single-swatch cylinder on 10 (8), and untextured fallback on 24 (0 simplifiable).
-  Verified 0 overlapping/opposing wall triangles across all 1,421 axles under `plain=True`.
+  Across all 1,421 axles (835 simplifiable `> 448` tris), `plain_rotor` uses `_rotor_joint` on
+  459 (284), additional two-material `_rotor_hub_boundary` on 411 (258; 182 edge-sharing, 229
+  edge-disjoint), two-level radial least squares on 411 (177), uniform `drum` cylinder on 111
+  (111), uniform single-swatch cylinder on 5 (5), and untextured fallback on 24 (0 simplifiable).
+  Verified 0 overlapping/opposing wall triangles and `<= 448` tris across all 1,421 axles under
+  `plain=True` (including all 41 two-sided protruding hats).
 - **Geometry totals (before DSF wheel-part reuse / limit retries):** triangles `926,092 -> 1,431,375`,
   vertices `860,747 -> 1,252,165`, stride-20 + IB bytes per car delta: median `+0.0 KiB`, p90
   `+69.8 KiB`, p95 `+90.8 KiB`, max `+227.2 KiB` (`HOL_HSVGTS_11`).
@@ -976,7 +989,7 @@ limit), **tooling** (surveys/checks only).
 | Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
 | Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
 | Blur disc texel green & params (#700) | `WHEEL_BLUR_GLOSS` 0.44 x red; cloned vanilla `SpokeDisc` params unchanged | per-ring linear `tex.g(r)` + cloned MACO's `g_hSpecularPower`, `g_hReflectionAmount`, `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias` (`wheel_blur_gloss`) | GPCH 120 shader + `Driver.exe` `0xbc017e` -> `0xbc3b2c` sRGB decode + rim's own drawn `GlossMaterial` / `Chassis` / `GLOBAL_Tyre` terms ("Speed blur") |
-| Brake rotor swatches, geometry & limits (#524) | 2 fitted swatches (`R 106/G 58`, `R 65/G 5`), `0.85 * r0` hat gap, `BRAKE_ROTOR_MAX_TRIANGLES = 2000` | all 43 uniform `GLOBAL_Tyre` swatches derived per UV chart from Xenos-decoded `nodamage_LOD0.xds` + `rotor` PS; full geometry kept unless whole-entry limits / chase cabin trigger `plain_rotor` retry (`rh = r0`, `_rotor_hub_boundary`, recessed-hat bore caps) | FH1 `0x82da2938`/`0x82da3394`/`0x82da03d0`/`0xe10c8`, FM4 `0x828fbdd8`/`0x828fc82c`/`0x828f9c30`/`0x41178`, `GPCH 104`, Xenos PWL gamma, `shared/rotor0.xds` ("Rotor textures, calipers and limits") |
+| Brake rotor swatches, geometry & limits (#524) | 2 fitted swatches (`R 106/G 58`, `R 65/G 5`), `0.85 * r0` hat gap, `BRAKE_ROTOR_MAX_TRIANGLES = 2000` | all 68 DXT1-RGB565-uniform 4-mip `GLOBAL_Tyre` swatches derived per UV chart from Xenos-decoded `nodamage_LOD0.xds` + `rotor` PS; full geometry kept unless whole-entry limits / chase cabin trigger `plain_rotor` retry (`rh = r0`, `_rotor_hub_boundary` using `_VertexPool.position_step`, two-sided & recessed hat handling) | FH1 `0x82da2938`/`0x82da3394`/`0x82da03d0`/`0xe10c8`/`0x82001110`, FM4 `0x828fbdd8`/`0x828fc82c`/`0x828f9c30`/`0x41178`, `GPCH 104`, Xenos PWL gamma, DXT1 RGB565, `shared/rotor0.xds` ("Rotor textures, calipers and limits") |
 
 ### Left fitted or unknown, with their issues
 

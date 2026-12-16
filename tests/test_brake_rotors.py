@@ -301,20 +301,24 @@ class TextureDerivedSwatches(unittest.TestCase):
 
     @staticmethod
     def _textured_rotor(version: int = 3, *, single_material: bool = False):
-        """A rotor with UV0s inside [0.05..0.15]: outer disc in left half (u=0.07), inner hub in
-        right half (u=0.13) of a synthetic 64x64 nodamage_LOD0 image."""
+        """A rotor with UV0s inside [0.05..0.15]: outer disc in left half (u=0.06), inner hub in
+        right half (u=0.14) of a synthetic 64x64 nodamage_LOD0 image (split at x=6, u=0.09375)."""
         verts: list[carbin.Vertex] = []
         disc = _annulus(verts, 0.09, 0.14, 0.02, 16, (1.0, 0.0, 0.0))
         for v in verts:
-            v.uv0 = (0.07, 0.07)
+            v.uv0 = (0.06, 0.07)
         hub_start = len(verts)
         hub = _annulus(verts, 0.01, 0.07, -0.03, 16, (-1.0, 0.0, 0.0))
         for v in verts[hub_start:]:
-            v.uv0 = (0.13, 0.07)
+            v.uv0 = (0.14, 0.07)
         if single_material:
-            # Weld hub outer ring to disc inner ring so both form one connected component
+            # Weld both 3D position and UV0 along the shared boundary (u=0.095 so disc tri samples
+            # stay < 0.09375 in the left half and hub tri samples stay >= 0.09375 in the right half)
+            # so `_uv_charts` returns 1 single chart and exercises the radial luminance split.
             for i in range(16):
+                verts[i].uv0 = (0.095, 0.07)
                 verts[hub_start + 16 + i].position = verts[i].position
+                verts[hub_start + 16 + i].uv0 = verts[i].uv0
             subs = [carbin.SubSection("rotor", 0, 4, IDENTITY_UV, disc + hub)]
         else:
             subs = [
@@ -358,11 +362,14 @@ class TextureDerivedSwatches(unittest.TestCase):
 
     def test_welded_single_subsection_splits_by_radial_luminance_and_uniform_drum_stays_uniform(self):
         from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert.forza2dsf import wheels
 
         with tempfile.TemporaryDirectory() as folder:
             d = Path(folder)
             (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
             rotor = self._textured_rotor(version=2, single_material=True)
+            tris, _, uvs = wheels._rotor_triangles_and_uvs(rotor)
+            self.assertEqual(len(wheels._uv_charts([ps for ps, _ in tris], uvs)), 1)
             with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(140, 20)):
                 split_sec = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d)
                 plain_disc = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d, plain=True)
@@ -450,12 +457,12 @@ class TextureDerivedSwatches(unittest.TestCase):
                 sec5 = forza2dsf.brake_rotor_section(self._textured_rotor(version=2), 1, car_dir=d)
             # 68 * 5.0 -> lin 0.3519 -> R161 (would be R131 if clamped at 4.0)
             self.assertIn(161, {dm.TYRE_SWATCH_RED[sub.material] for sub in sec5.subsections})
-            # At R=38 (lin=0.01938 -> PWL(20)=20/1023=0.01955 at PaintScale=1.0), race `hub` gets
-            # `rotor` specular target (~0.28) and picks G=25 over G=1/G=2 (no showroom `hub` gloss).
+            # At R=29 (lin=0.01229 -> PWL(13)=13/1023=0.01271 at PaintScale=1.0), race `hub` gets
+            # `rotor` specular target (~0.28) and picks G=10 over G=1/2/4/5 (no showroom `hub` gloss).
             (d / "ShaderSettings.xml").write_text("<root><rotor/></root>", encoding="utf-8")
-            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(20, 20)):
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(13, 13)):
                 sec_hub = forza2dsf.brake_rotor_section(self._textured_rotor(version=2), 1, car_dir=d)
-            self.assertEqual({dm.TYRE_SWATCH_GREEN[sub.material] for sub in sec_hub.subsections}, {25})
+            self.assertEqual({dm.TYRE_SWATCH_GREEN[sub.material] for sub in sec_hub.subsections}, {10})
 
     def test_fm4_vs_fh1_untextured_fallback_swatches(self):
         from dsfforza.convert import dsf_materials as dm
@@ -465,7 +472,7 @@ class TextureDerivedSwatches(unittest.TestCase):
         fm4_rot[0].version = 2
         fm4 = forza2dsf.brake_rotor_section(fm4_rot, 1)
         self.assertEqual({sub.material for sub in fh1.subsections}, {forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB})
-        self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fh1.subsections}, {131, 21})
+        self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fh1.subsections}, {128, 21})
         self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fm4.subsections}, {161, 28})
 
     def test_recessed_hat_plain_rotor_has_no_overlapping_walls(self):
@@ -498,6 +505,51 @@ class TextureDerivedSwatches(unittest.TestCase):
                     cx = sum(p[1] for p in ps) / 3.0
                     cz = sum(p[2] for p in ps) / 3.0
                     self.assertLess(cx * ns[0][1] + cz * ns[0][2], 0.0)
+
+    def test_two_sided_protruding_hat_preserves_both_sides_without_overlap(self):
+        """A hat protruding past both disc faces (e.g. AST_Rapide_10, BMW_M5_12) emits outboard
+        and inboard cylinder walls strictly outside [rx[0], rx[1]] with zero bore overlap."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        verts: list[carbin.Vertex] = []
+        disc_f = _annulus(verts, 0.11, 0.19, -0.015, 16, (-1.0, 0.0, 0.0))
+        disc_b = _annulus(verts, 0.11, 0.19, 0.015, 16, (1.0, 0.0, 0.0))
+        hub_f = _annulus(verts, 0.01, 0.10, -0.045, 16, (-1.0, 0.0, 0.0))
+        hub_b = _annulus(verts, 0.01, 0.10, 0.025, 16, (1.0, 0.0, 0.0))
+        subs = [
+            carbin.SubSection("brake", 0, 4, IDENTITY_UV, disc_f + disc_b),
+            carbin.SubSection("hub", 0, 4, IDENTITY_UV, hub_f + hub_b),
+        ]
+        rotor = [carbin.Section("rotorLF", (0.0,) * 3, (-0.045, -0.19, -0.19), (0.025, 0.19, 0.19), [], verts, subs, 2)]
+        plain = forza2dsf.brake_rotor_section(rotor, 1, plain=True)
+        self.assertEqual(sum(len(s.triangles()) for s in plain.subsections), wheels.PLAIN_ROTOR_MAX_TRIANGLES)
+        xs = [round(v.position[0], 6) for v in plain.lod_vertices]
+        self.assertEqual(min(xs), -0.045)
+        self.assertEqual(max(xs), 0.025)
+        # Every radial wall triangle inside the disc bore (-0.015..+0.015) must face inward;
+        # every radial wall triangle outside (-0.045..-0.015 or +0.015..+0.025) must face outward.
+        for sub in plain.subsections:
+            pool = plain.vertices_for(sub)
+            for a, b, c in sub.triangles():
+                ps = [pool[i].position for i in (a, b, c)]
+                ns = [pool[i].normal for i in (a, b, c)]
+                if abs(ns[0][0]) < 0.5 and all(abs(math.hypot(p[1], p[2]) - 0.10) < 1e-4 for p in ps):
+                    x_mid = sum(p[0] for p in ps) / 3.0
+                    dot = (sum(p[1] for p in ps) / 3.0) * ns[0][1] + (sum(p[2] for p in ps) / 3.0) * ns[0][2]
+                    if -0.015 < x_mid < 0.015:
+                        self.assertLess(dot, 0.0)
+                    else:
+                        self.assertGreater(dot, 0.0)
+
+    def test_radial_quantisation_uses_encoded_pool_position_step(self):
+        """_rotor_radial_quantisation uses the decoded _VertexPool.position_step (reflecting
+        carbin per-vertex scale & pool extrema) when present, overriding target_max - target_min."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        rotor = self._textured_rotor(version=2, single_material=False)
+        pool = carbin._VertexPool(rotor[0].lod_vertices, position_step=(4e-6, 4.6884e-6, 4.6884e-6))
+        rotor[0].lod_vertices = pool
+        self.assertAlmostEqual(wheels._rotor_radial_quantisation(rotor), math.hypot(4.6884e-6, 4.6884e-6), places=12)
 
 
 if __name__ == "__main__":

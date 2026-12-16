@@ -41,63 +41,89 @@ from dsfforza.formats.vo3d import VO3D
 # research/forza-lenses-re.md) and rewrite drawn subsections to the `rotor` technique in races
 # (FH1 0x82da0514, FM4 0x828f9cb0; PS FH1 0xe10c8 / FM4 0x41178: diffuse PWL(tex.rgb) * PaintScale,
 # Phong specular, zero cubemap reflection). Each rotor UV chart's area-weighted Forza linear
-# luminance and derived specular flux are matched to the closest mip0..mip3-consistent flat swatch
-# of vanilla GLOBAL_Tyre (all 43 distinct RG pairs in ROTOR_TYRE_SWATCHES, measured directly from
+# luminance and derived specular flux are matched to the closest DXT1-RGB565-uniform 4-mip swatch
+# of vanilla GLOBAL_Tyre (all 68 distinct RG pairs in ROTOR_TYRE_SWATCHES, measured directly from
 # 00122b7bf7fa1227). Without nodamage_LOD0.xds (untextured builds, unmapped traffic boxes), fallback
 # swatches come from Xenos-decoded shared/rotor0.xds (FH1 0x82da29d0, FM4 0x828fbe64) steel ring
-# and hub centre: FH1 PaintScale 0.6 -> R 131 / G 190 and R 21 / G 0 (ROTOR_DISC / ROTOR_HUB);
-# FM4 PaintScale 1.0 -> R 161 / G 38 and R 28 / G 6.
-ROTOR_DISC = "dsf_rotor_disc"  # FH1 fallback disc swatch (shared/rotor0.xds steel ring, R 131, G 190)
+# and hub centre: FH1 PaintScale 0.6 -> R 128 / G 240 and R 21 / G 0 (ROTOR_DISC / ROTOR_HUB);
+# FM4 PaintScale 1.0 -> R 161 / G 38 and R 28 / G 4.
+ROTOR_DISC = "dsf_rotor_disc"  # FH1 fallback disc swatch (shared/rotor0.xds steel ring, R 128, G 240)
 ROTOR_HUB = "dsf_rotor_hub"  # FH1 fallback hub swatch (shared/rotor0.xds centre, R 21, G 0)
 _ROTOR_DISC_FM4 = "dsf_rotor_r161_g38"  # FM4 fallback disc swatch (shared/rotor0.xds steel ring)
-_ROTOR_HUB_FM4 = "dsf_rotor_r28_g6"  # FM4 fallback hub swatch (shared/rotor0.xds centre)
-# All 43 distinct (R, G) mip0..mip3-consistent aligned 8x8 swatches measured from vanilla
-# GLOBAL_Tyre (SSIC 00122b7bf7fa1227, 512x512 DXT1, 4 mips; texel-centre UVs, 8x8 mip0 span <= 4,
-# max mip0..3 drift relative to mip0 mean <= 6; best (drift, span0) block per distinct centre RG):
-# (role_name, (u, v), red_srgb, green_srgb).
+_ROTOR_HUB_FM4 = "dsf_rotor_r28_g4"  # FM4 fallback hub swatch (shared/rotor0.xds centre)
+# All 68 distinct (R, G) DXT1-RGB565-uniform 4-mip swatches measured from vanilla GLOBAL_Tyre
+# (SSIC 00122b7bf7fa1227, 512x512 DXT1, 4 mips): aligned 8x8 mip0 blocks (one mip3 texel) whose
+# total min-to-max spread across all 4 mips stays within one DXT1 RGB565 quantization step
+# (R <= 255/31, G <= 255/63), picking the block with smallest normalized RGB565 spread per distinct
+# centre RG (texel-centre UVs): (role_name, (u, v), red_srgb, green_srgb).
 ROTOR_TYRE_SWATCHES: tuple[tuple[str, tuple[float, float], int, int], ...] = (
-    ("dsf_rotor_r21_g0", (0.196289, 0.008789), 21, 0),
+    ("dsf_rotor_r21_g0", (0.008789, 0.696289), 21, 0),
     ("dsf_rotor_r26_g1", (0.133789, 0.993164), 26, 1),
-    ("dsf_rotor_r26_g2", (0.180664, 0.383789), 26, 2),
+    ("dsf_rotor_r26_g2", (0.165039, 0.446289), 26, 2),
     ("dsf_rotor_r26_g4", (0.821289, 0.415039), 26, 4),
     ("dsf_rotor_r26_g5", (0.618164, 0.196289), 26, 5),
-    ("dsf_rotor_r28_g2", (0.165039, 0.430664), 28, 2),
-    ("dsf_rotor_r28_g4", (0.180664, 0.399414), 28, 4),
-    ("dsf_rotor_r28_g6", (0.915039, 0.618164), 28, 6),
+    ("dsf_rotor_r28_g2", (0.165039, 0.415039), 28, 2),
+    ("dsf_rotor_r28_g4", (0.274414, 0.258789), 28, 4),
+    ("dsf_rotor_r29_g1", (0.852539, 0.852539), 29, 1),
     ("dsf_rotor_r29_g2", (0.290039, 0.227539), 29, 2),
-    ("dsf_rotor_r29_g5", (0.477539, 0.180664), 29, 5),
-    ("dsf_rotor_r32_g1", (0.743164, 0.743164), 32, 1),
-    ("dsf_rotor_r32_g2", (0.727539, 0.727539), 32, 2),
-    ("dsf_rotor_r32_g4", (0.821289, 0.915039), 32, 4),
-    ("dsf_rotor_r32_g5", (0.305664, 0.243164), 32, 5),
-    ("dsf_rotor_r35_g1", (0.133789, 0.477539), 35, 1),
+    ("dsf_rotor_r29_g4", (0.227539, 0.305664), 29, 4),
+    ("dsf_rotor_r29_g5", (0.555664, 0.180664), 29, 5),
+    ("dsf_rotor_r29_g10", (0.915039, 0.602539), 29, 10),
+    ("dsf_rotor_r32_g1", (0.243164, 0.758789), 32, 1),
+    ("dsf_rotor_r32_g2", (0.227539, 0.774414), 32, 2),
+    ("dsf_rotor_r32_g4", (0.727539, 0.258789), 32, 4),
+    ("dsf_rotor_r32_g5", (0.446289, 0.180664), 32, 5),
+    ("dsf_rotor_r35_g1", (0.508789, 0.133789), 35, 1),
+    ("dsf_rotor_r35_g2", (0.211914, 0.805664), 35, 2),
     ("dsf_rotor_r35_g5", (0.180664, 0.946289), 35, 5),
-    ("dsf_rotor_r38_g1", (0.868164, 0.493164), 38, 1),
+    ("dsf_rotor_r36_g2", (0.227539, 0.727539), 36, 2),
+    ("dsf_rotor_r37_g1", (0.165039, 0.290039), 37, 1),
+    ("dsf_rotor_r37_g2", (0.102539, 0.477539), 37, 2),
+    ("dsf_rotor_r38_g1", (0.227539, 0.258789), 38, 1),
     ("dsf_rotor_r38_g2", (0.868164, 0.477539), 38, 2),
-    ("dsf_rotor_r38_g25", (0.915039, 0.555664), 38, 25),
     ("dsf_rotor_r40_g2", (0.758789, 0.196289), 40, 2),
-    ("dsf_rotor_r41_g2", (0.571289, 0.102539), 41, 2),
+    ("dsf_rotor_r41_g2", (0.883789, 0.383789), 41, 2),
+    ("dsf_rotor_r41_g4", (0.086914, 0.946289), 41, 4),
     ("dsf_rotor_r43_g1", (0.477539, 0.899414), 43, 1),
     ("dsf_rotor_r43_g2", (0.602539, 0.118164), 43, 2),
-    ("dsf_rotor_r43_g4", (0.055664, 0.993164), 43, 4),
-    ("dsf_rotor_r45_g4", (0.961914, 0.352539), 45, 4),
-    ("dsf_rotor_r46_g2", (0.649414, 0.040039), 46, 2),
+    ("dsf_rotor_r43_g4", (0.118164, 0.774414), 43, 4),
+    ("dsf_rotor_r45_g2", (0.196289, 0.243164), 45, 2),
+    ("dsf_rotor_r45_g4", (0.836914, 0.649414), 45, 4),
+    ("dsf_rotor_r46_g2", (0.243164, 0.086914), 46, 2),
     ("dsf_rotor_r46_g4", (0.461914, 0.524414), 46, 4),
-    ("dsf_rotor_r49_g2", (0.540039, 0.524414), 49, 2),
-    ("dsf_rotor_r49_g4", (0.477539, 0.571289), 49, 4),
-    ("dsf_rotor_r49_g5", (0.618164, 0.586914), 49, 5),
+    ("dsf_rotor_r46_g5", (0.040039, 0.977539), 46, 5),
+    ("dsf_rotor_r49_g2", (0.211914, 0.118164), 49, 2),
+    ("dsf_rotor_r49_g4", (0.071289, 0.930664), 49, 4),
+    ("dsf_rotor_r49_g5", (0.102539, 0.836914), 49, 5),
     ("dsf_rotor_r51_g2", (0.430664, 0.930664), 51, 2),
+    ("dsf_rotor_r51_g4", (0.961914, 0.415039), 51, 4),
+    ("dsf_rotor_r51_g5", (0.321289, 0.602539), 51, 5),
     ("dsf_rotor_r53_g4", (0.305664, 0.977539), 53, 4),
-    ("dsf_rotor_r59_g5", (0.415039, 0.055664), 59, 5),
+    ("dsf_rotor_r54_g4", (0.040039, 0.415039), 54, 4),
+    ("dsf_rotor_r54_g5", (0.415039, 0.071289), 54, 5),
+    ("dsf_rotor_r57_g4", (0.946289, 0.477539), 57, 4),
+    ("dsf_rotor_r59_g5", (0.055664, 0.415039), 59, 5),
+    ("dsf_rotor_r59_g6", (0.821289, 0.211914), 59, 6),
+    ("dsf_rotor_r61_g6", (0.118164, 0.274414), 61, 6),
+    ("dsf_rotor_r62_g4", (0.493164, 0.055664), 62, 4),
     ("dsf_rotor_r62_g5", (0.633789, 0.071289), 62, 5),
     ("dsf_rotor_r62_g6", (0.243164, 0.133789), 62, 6),
     ("dsf_rotor_r65_g4", (0.446289, 0.055664), 65, 4),
+    ("dsf_rotor_r65_g6", (0.899414, 0.290039), 65, 6),
+    ("dsf_rotor_r65_g8", (0.290039, 0.102539), 65, 8),
+    ("dsf_rotor_r68_g6", (0.868164, 0.243164), 68, 6),
     ("dsf_rotor_r90_g42", (0.165039, 0.602539), 90, 42),
+    ("dsf_rotor_r98_g53", (0.165039, 0.555664), 98, 53),
     ("dsf_rotor_r102_g56", (0.149414, 0.540039), 102, 56),
     ("dsf_rotor_r106_g58", (0.008789, 0.571289), 106, 58),
+    ("dsf_rotor_r115_g26", (0.352539, 0.399414), 115, 26),
+    ("dsf_rotor_r119_g28", (0.461914, 0.321289), 119, 28),
+    ("dsf_rotor_r128_g240", (0.993164, 0.024414), 128, 240),
     ("dsf_rotor_r131_g190", (0.899414, 0.008789), 131, 190),
-    ("dsf_rotor_r158_g37", (0.415039, 0.274414), 158, 37),
-    ("dsf_rotor_r161_g38", (0.258789, 0.446289), 161, 38),
+    ("dsf_rotor_r131_g240", (0.993164, 0.008789), 131, 240),
+    ("dsf_rotor_r156_g36", (0.446289, 0.274414), 156, 36),
+    ("dsf_rotor_r158_g37", (0.274414, 0.430664), 158, 37),
+    ("dsf_rotor_r161_g38", (0.290039, 0.368164), 161, 38),
     ("dsf_rotor_r164_g38", (0.368164, 0.274414), 164, 38),
 )
 WHEEL_UV = {
@@ -105,8 +131,8 @@ WHEEL_UV = {
     "rim": (0.906, 0.0078),
     "inner": (0.4375, 0.0547),
     "chrome": (0.117, 0.0078),
-    ROTOR_DISC: (0.899414, 0.008789),
-    ROTOR_HUB: (0.196289, 0.008789),
+    ROTOR_DISC: (0.993164, 0.024414),
+    ROTOR_HUB: (0.008789, 0.696289),
     **{name: uv for name, uv, _, _ in ROTOR_TYRE_SWATCHES},
 }
 
@@ -664,8 +690,9 @@ BRAKE_ROTOR_SECTION = "dsf_brake_rotor"
 # 12 FH1 traffic cars whose 8-triangle boxes carry unmapped unit-square UVs).
 ROTOR_RING = 0.6  # share of the rotor's radius where the friction ring starts
 PLAIN_ROTOR_SEGMENTS = 32
-# Exact upper triangle count of a 32-segment plain_rotor: 4 disc quads (8) + hat side (2) + face (1).
-PLAIN_ROTOR_MAX_TRIANGLES = 11 * PLAIN_ROTOR_SEGMENTS
+# Exact upper triangle count of a 32-segment plain_rotor: 4 disc quads (8) + up to 2 protruding
+# hat walls (4) + 2 caps (2).
+PLAIN_ROTOR_MAX_TRIANGLES = 14 * PLAIN_ROTOR_SEGMENTS
 # Exact half-sheet quad area (0.5 minus one 16-bit UV quantisation step): the 12 FH1 8-tri
 # traffic placeholder boxes cover half the [0, 1]^2 exterior atlas per triangle (area = 0.50),
 # whereas every mapped car rotor (1,397 axles) has max triangle UV area <= 0.010985.
@@ -673,9 +700,9 @@ _ROTOR_HALF_ATLAS_AREA = 0.5 - 1.0 / 65535.0
 _ROTOR_LUMA = np.array([0.2126, 0.7152, 0.0722])
 # Confirmed-static/runtime outdoor sun & specular luminance constants (research/paint-re.md
 # sections 2 & 7; GPCH 104 TYRE_SPECULAR_POWER = 30.0):
-#   DSF ClearDay s_LightDirectionalColour = (3, 2.923, 2.554) -> D_sun = 2.9128588
+#   DSF ClearDay s_LightDirectionalColour = (3, 2.923, 2.554) -> D_sun = 2.9127284
 #   DSF ClearDay s_LightSpecularColour = (40, 39.125, 30.194) -> D_spec = 38.6662068
-#   Forza outdoor sun shDirectionalColour luma = 0.60 (FH1 15:00 0.6008, FM4 24 tracks median 0.6000)
+#   Forza outdoor sun shDirectionalColour luma = 0.60 (FH1 15:00 0.6006, FM4 24 tracks median 0.6000)
 _DSF_SUN_LUM = float(np.array([3.0, 2.923, 2.554]) @ _ROTOR_LUMA)
 _DSF_SPEC_LUM = float(np.array([40.0, 39.125, 30.194]) @ _ROTOR_LUMA)
 _DSF_TYRE_SPEC_POWER = 30.0
@@ -763,15 +790,26 @@ def _rotor_shader_params(car_dir: Path, *, is_fm4: bool) -> tuple[float, float, 
 
 
 def _rotor_radial_quantisation(rotor) -> float:
-    """One 16-bit carbin radial position quantisation step in the rotor's (y, z) plane, derived
-    from each section's int16 bounding box (target_max - target_min) / 65535."""
-    return max(
-        (
-            math.hypot((s.target_max[1] - s.target_min[1]) / 65535.0, (s.target_max[2] - s.target_min[2]) / 65535.0)
-            for s in rotor
-        ),
-        default=0.0,
-    )
+    """Upper bound on one 16-bit carbin radial position quantisation step in the rotor's (y, z)
+    plane, derived from each section's decoded vertex pool (`carbin._decode_pool` scale and pool
+    extrema: (tmax - tmin) / span * max(|s|) / 32767) with a fallback to the section's int16
+    bounding box `(target_max - target_min) / 65535` for synthetic sections."""
+    q_max = 0.0
+    for s in rotor:
+        used_pool = False
+        for pool in (s.lod0_vertices, s.lod_vertices):
+            step = getattr(pool, "position_step", None)
+            if step is not None:
+                q_max = max(q_max, math.hypot(step[1], step[2]))
+                used_pool = True
+        if not used_pool:
+            q_max = max(
+                q_max,
+                math.hypot(
+                    (s.target_max[1] - s.target_min[1]) / 65535.0, (s.target_max[2] - s.target_min[2]) / 65535.0
+                ),
+            )
+    return q_max
 
 
 def _rotor_triangles_and_uvs(rotor) -> tuple[list, list[str], list]:
@@ -922,10 +960,13 @@ def _sample_rotor_texture(
     img = np.frombuffer(rgba, dtype=np.uint8).reshape(height, width, 4)
     is_fm4 = version == 2  # carbin.SECTION_VERSIONS: 2 = FM4, 3 = FH1
     paint_scale, spec_amount, spec_power, spec_col_lum = _rotor_shader_params(Path(car_dir), is_fm4=is_fm4)
-    # Exact hemispherical specular-to-sun-diffuse flux transfer from Forza `rotor` PS (FH1 0xe10c8:
-    # specular carries shDirectionalColourAndLum.w so S_lum cancels; FM4 0x41178: specular omits
-    # S_lum so divide by FORZA_SUN_LUM = 0.60, research/paint-re.md section 7) to DSF GLOBAL_Tyre
+    # Hemispherical specular-to-sun-diffuse flux transfer from Forza `rotor` PS to DSF GLOBAL_Tyre
     # (GPCH 104 ClearDay D_sun / D_spec and TYRE_SPECULAR_POWER = 30.0).
+    # FH1 0xe10c8 multiplies specular by c42.w (shDirectionalColourAndLum.w), which FH1 CPU computes
+    # with Rec. 601 (0.299, 0.587, 0.114) at 0x82001110 (vmsum3fp128 @ 0x824363d0, upload @
+    # 0x82436424): c42.w / Rec.709 sun luma cancels exactly for neutral light and within ~0.18% for
+    # coloured 15:00 sunlight (0.601736 vs 0.600639, zero swatch changes). FM4 0x41178 omits c42.w,
+    # so divide by FORZA_SUN_LUM = 0.60 (research/paint-re.md section 7).
     forza_spec_rel = (spec_amount / _FORZA_SUN_LUM if is_fm4 else spec_amount) * spec_col_lum / (spec_power + 1.0)
     g_rotor = forza_spec_rel * (_DSF_SUN_LUM / _DSF_SPEC_LUM) * (_DSF_TYRE_SPEC_POWER + 1.0)
     # Four interior barycentric samples per triangle: centroid + 3 half-to-vertex midpoints.
@@ -1033,7 +1074,7 @@ def _rotor_hub_boundary(triangles, materials, q_rad: float = 0.0) -> float | Non
     (`hub` + `brake`/`rotor`) axle whose `hub` surrounds the spin axis strictly inside the disc's
     outer radius beyond one carbin int16 radial quantisation step `q_rad` (411 axles: 182 sharing
     edges and 229 edge-disjoint; rejects LOT_Elise111S_05 front where `hub` reaches the outer rim
-    within 3.5 um <= q_rad = 6.5 um)."""
+    within 3.54 um <= q_rad = 6.63 um)."""
     joint = _rotor_joint(triangles, materials)
     if joint is not None:
         return joint
@@ -1123,12 +1164,14 @@ def plain_rotor(
     )
     hx = (min(p[0] for p in hat), max(p[0] for p in hat))
     # Hat and disc always meet cleanly at r0 (no floating gap between hat and friction ring).
-    # Protruding hats emit a cylinder wall strictly outside [rx[0], rx[1]]; recessed/flush hats
-    # (hx[0] >= rx[0] and hx[1] <= rx[1], e.g. SAL_S5SRaptor_10) sit inside the disc's own inner
-    # bore wall with no overlapping cylindrical wall and close the bore with cap(s) only.
+    # Protruding sides emit cylinder walls strictly outside [rx[0], rx[1]] (both outboard and
+    # inboard when a hat protrudes past both disc faces, e.g. AST_Rapide_10, BMW_M5_12); recessed
+    # or flush hats (hx[0] >= rx[0] and hx[1] <= rx[1], e.g. SAL_S5SRaptor_10) sit inside the
+    # disc's own inner bore wall with no overlapping cylindrical wall and close the bore with
+    # cap(s) only.
     rh = r0
     protrudes_out = hx[0] < rx[0]
-    protrudes_in = not protrudes_out and hx[1] > rx[1]
+    protrudes_in = hx[1] > rx[1]
     for k in range(n):
         t0, t1 = ang[k], ang[k + 1]
         tm = (t0 + t1) / 2
@@ -1142,10 +1185,10 @@ def plain_rotor(
         if protrudes_out:
             quad(at(rx[0], rh, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), at(rx[0], rh, t1), radial)
             tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (-1.0, 0.0, 0.0))
-        elif protrudes_in:
+        if protrudes_in:
             quad(at(rx[1], rh, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), at(rx[1], rh, t1), radial)
             tri(at(hx[1], 0.0, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), (1.0, 0.0, 0.0))
-        else:
+        if not protrudes_out and not protrudes_in:
             out_nx = 1.0 if hx[0] == hx[1] == rx[1] and rx[1] > rx[0] else -1.0
             tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (out_nx, 0.0, 0.0))
             if hx[1] > hx[0]:
