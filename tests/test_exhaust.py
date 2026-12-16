@@ -157,6 +157,27 @@ def test_side_exit_points_out():
     assert abs(tip.centre[2] - 0.7) < 1e-3  # DSF z = -Forza z
 
 
+def test_rear_stagger_and_small_fittings():
+    # Two staggered outlets, a bend farther forward and a small fitting at the rim.
+    pipes = (
+        _tube((-0.3, 0.2), 0.04, 1.6, 2.1)
+        + _tube((0.3, 0.2), 0.04, 1.6, 2.04)
+        + _tube((-0.3, 0.1), 0.04, 1.6, 2.0)
+        + _tube((0.4, 0.2), 0.011, 1.95, 2.1)
+    )
+    tips = exhaust.find_tips([_body(), _section("exhausta", pipes)], Placement(0, 0))
+    assert [t.centre[2] for t in tips] == [-2.04, -2.1]
+
+
+def test_rear_pair_with_one_pipe_flush_at_the_side():
+    # The outer pipe is closer to the side than the back. Its side wall
+    # passes the size test, but the two mouths both face backwards.
+    pipes = _tube((0.72, 0.2), 0.035, 1.75, 2.06) + _tube((0.85, 0.2), 0.035, 1.75, 2.03)
+    tips = exhaust.find_tips([_body(), _section("exhausta", pipes)], Placement(0, 0))
+    assert [t.direction for t in tips] == [exhaust.BACK, exhaust.BACK]
+    assert [t.centre[2] for t in tips] == [-2.03, -2.06]
+
+
 def test_twin_opening_takes_both_host_markers():
     # One piece with two openings side by side (the Focus ST's trapezoid): two markers at its halves.
     twin = _tube((0.07, 0.15), 0.035, 1.9, 2.1) + _tube((-0.07, 0.15), 0.035, 1.9, 2.1)
@@ -223,6 +244,9 @@ def test_round_parts_that_are_no_pipes():
     lamp = _section("trunk", [((0.6, 0.35, 2.1), (0.62, 0.35, 2.1), (0.6, 0.37, 2.1))], "taillight2S")
     assert tips(bezel, lamp) == []
     assert len(tips(bezel)) == 1
+    # Same projection, but the lamp lies behind the tube, outside its axial bounds.
+    inset = _section("trunk", [((0.6, 0.35, 2.0), (0.62, 0.35, 2.0), (0.6, 0.37, 2.0))], "taillight2S")
+    assert len(tips(bezel, inset)) == 1
     # High on the body (a wing mount), far ahead of the rear, or in the underbody.
     assert tips(_section("trunk", _tube((0.0, 0.9), 0.03, 1.95, 2.12))) == []
     assert tips(_section("bumperRa", _tube((0.3, 0.2), 0.03, 1.2, 1.4))) == []
@@ -233,6 +257,34 @@ def test_round_parts_that_are_no_pipes():
         _section("bumperRa", _tube((-0.1, 0.17), 0.03, 1.95, 2.12)),
     )
     assert [round(t.centre[0], 3) for t in found] == [-0.45]
+
+
+def test_pipe_needs_more_wall_than_cap():
+    # One disc on a short tube. The normals still cover every direction,
+    # but the cap has more area than the walls.
+    tube = _tube((0, 0.2), 0.06, 2.08, 2.10)
+    cap = [(a, c, (0, 0.2, 2.08)) for a, _, c in tube[::2]]
+    body = _body()
+    assert len(exhaust.find_tips([body, _section("bumperRa", tube)], Placement(0, 0))) == 1
+    assert exhaust.find_tips([body, _section("bumperRa", tube + cap)], Placement(0, 0)) == []
+
+
+def test_pipe_must_have_depth_and_two_cross_section_dimensions():
+    def tips(tris):
+        return exhaust.find_tips([body, _section("bumperRa", tris)], Placement(0, 0))
+
+    body = _body()
+    assert tips(_tube((0.0, 0.2), 0.03, 2.095, 2.1)) == []  # shallow trim ring
+    assert len(tips(_tube((0.0, 0.2), 0.03, 2.088, 2.1))) == 1
+    narrow = _tube((0.0, 0.2), 0.012, 2.04, 2.1)
+    assert tips([tuple((x * 1.5, y, z) for x, y, z in tri) for tri in narrow]) == []
+    # A piece with a non-finite vertex coordinate must be rejected without hiding a valid pipe.
+    valid = _tube((-0.3, 0.2), 0.03, 2.04, 2.1)
+    bad = _tube((0.3, 0.2), 0.03, 2.04, 2.1)
+    a, b, c = bad[0]
+    bad[0] = ((float("nan"), a[1], a[2]), b, c)
+    found = tips(valid + bad)
+    assert len(found) == 1 and abs(found[0].centre[0] - 0.3) < 1e-3
 
 
 def test_copied_markers_pop_the_hinge_once():

@@ -291,7 +291,7 @@ smoke and backfire came out where the host's pipes were. The Focus ST
 its only outlet is the twin-tip trapezoid in the middle of the diffuser
 (`img/exhaust-focusst-before-after.jpg`).
 
-**Fix** (`src/dsfforza/convert/exhaust.py`, last UPVH edit in
+**Original fix** (`src/dsfforza/convert/exhaust.py`, last UPVH edit in
 `forza2dsf.convert`): the Forza `exhaust*` sections of the vanilla variant
 give the openings: each connected piece's outermost 4 cm along its flow
 (straight back, or out of the side when the piece ends within 8 cm of the
@@ -390,17 +390,146 @@ as `damage.move_subtree` does). AUD_R8_08 (host 139): `upvh lint` failed on
 record 71 in master's build, passes now; inserting and then removing a copy
 gives back the host's bytes (hosts 139, 214, 127, 225).
 
-**Fitted-rule audit (2026-11-05).** Every rule and constant of `convert/exhaust.py`, against
-AGENTS.md "Rules come from data, never from fitting" (classes as in `wheels.md`'s audit). Nothing
-is changed here.
+**Roster measurements (#529, 2026-12-16, confirmed-static).** The original
+opening rules counted bends and fittings as outlets. The fallback pipe
+search also used a fixed depth for lamp bezels and a fixed distance from
+the centre line for side exits. These are choices among Forza meshes.
+The marker format and the game's four slots are unchanged.
+
+Baseline `9f477464`, local run `out/529/`. Enumerate the main carbin under
+each cached FH1 and FM4 media folder and load its vanilla body with
+`forza2dsf.load_car`. That gives the 573 disc and 148 DLC entries plus
+FM4's second copy of `NIS_370Z_10`. Measure each section at its finest
+LOD in DSF space with `Placement(0, 0)`. Replay both detectors with the
+721 placements and host marker counts from the build's work reports
+as well, since a translation before the 1 mm weld can change connectivity.
+Both comparisons change the same nine cars.
+
+For openings, record every box returned by `_openings`, including failed
+side attempts. Keep the original overlap order. Of 2,136 connected
+pieces, 2,162 flow attempts gave 2,263 boxes and 1,616 survived overlap
+and direction selection. For pipes, split each trim and chrome subsection
+separately and measure every nondegenerate piece along both axes, even on
+bodies whose exhaust sections suffice. Excluding wheel and interior sections,
+undercarriage and weatherstrip leaves 86,879 pieces. Of the 46 bodies that
+actually need the fallback, 35 have no exhaust mesh and 11 have no accepted
+opening. They contribute 5,223 pieces. Of these bodies, 26 recover tips.
+The other 20 still have none.
+
+Baseline distributions (`summary.log`, `depth.log`, `shadow.log`). Distances
+in mm. Lamp distance is the nearest axial distance to a glass or light
+triangle centre projected inside the piece, finite on 72,797 of 173,758
+axis tests. The body distance for a rear pipe spans all x in its height
+window, while a rear opening uses nearby x only.
+
+| Population and property | Min | Median | p90 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| Pieces, absolute x of centre | 0 | 453.2 | 738.9 | 1,164.6 |
+| Pieces, side / rear gap | 0 / 0 | 303.5 / 88.6 | 661.7 / 1,294.2 | 1,152.9 / 7,900.4 |
+| Triangle nearest depth (225,467) | 0 | 15.4 | 211.0 | 3,037.2 |
+| Corners of triangles in the end band (442,650) | 0 | 12.0 | 138.5 | 838.4 |
+| Opening larger / smaller side | 7.8 / 0 | 88.8 / 73.7 | 238.4 / 113.5 | 2,587.4 / 230.4 |
+| Opening box depth / body gap | 0 / 0 | 58.2 / 65.5 | 112.7 / 312.6 | 120.0 / 7,900.4 |
+| Kept boxes, gap beyond the nearest | 0 | 0 | 30.8 | 2,648.5 |
+| Rear tips, stagger from rearmost | 0 | 0 | 12.3 | 145.4 |
+| Tips, width / height ratio | 0.355 | 1.025 | 2.055 | 10.842 |
+| Trim, smaller / larger side | 0 / 0.1 | 53.0 / 158.2 | 330.9 / 1,041.6 | 2,500.1 / 13,715 |
+| Trim, axial length | 0 | 111.7 | 1,018.1 | 13,715 |
+| Trim, centre height / body height from floor | 0.00004 | 0.440 | 0.742 | 1.000 |
+| Trim, wall area fraction / occupied sectors | 0 / 0 | 0.699 / 3 | 1 / 7 | 1 / 12 |
+| Trim, side / rear gap | 0 / 0 | 176.2 / 2,507.3 | 607.5 / 4,368.7 | 1,236.1 / 13,848.7 |
+| Trim, projected lamp distance | 0 | 31.8 | 1,661.6 | 13,739.2 |
+
+**Selection.** To see which observations can affect a decision, omit one
+test at a time and inspect the candidates passing the others. The gaps
+apply only to these candidates. The opening measurements
+below use the first pass before resolving mixed directions. The pipe gaps
+use the 46 fallback bodies (`more.log`, `post.log`).
+
+* The smaller fittings reach 23.37 mm across. The next opening is 33.68 mm
+  (the Beetle's two small tailpipes). Use 30 mm on the larger dimension.
+  The flat piece at 3.69 mm and next thickness at 19.11 mm bracket 10 mm.
+  Keep the 450 mm upper limit between 441.24 and 484.96 mm.
+* Rear stagger runs to 62.08 mm on the four-tip FF. The next group starts
+  at 97.90 mm with an attachment and includes bends and bumper faces.
+  Use 80 mm. Retain the independent 150 mm extra body inset and 1 m
+  absolute inset. Baseline brackets were 146.20–158.95 and 920.17–1,048.22 mm.
+  Dropping relative inset after the other changes adds recessed ends on the
+  F-350 and SVT Raptor even with the stagger check.
+* A piece crossing x = 0 has no unique outward side. Among pieces nearer
+  the side and within 80 mm, three centred pieces have centres within
+  0.007 mm of zero. All 213 others clear the centre line by at least
+  248 mm even at their inner edge. Use the edges instead of a 100 mm
+  centre cutoff. Only three cars have both side and rear tips. In all
+  three the rear view and underside show rear mouths and side walls.
+  Recut the pieces along -z in this case. Simply discarding the side
+  candidates would lose one of the 911 Turbo's two rear pipes.
+* Trim tubes need both dimensions across the flow (10.27–35.49 mm
+  gap for the smaller one, use the same 30 mm). The larger dimension
+  brackets 250 mm at 202.52–316.53 mm (baseline leave-one-out). Wall
+  triangles must account for more area than the rest of the piece
+  combined. Under the shipped 10 mm axial minimum, two 14.378 mm
+  `PEU_10_908_11` trunk pieces pass every other test and reach 40.75%
+  wall area (19.73% under the old 15 mm minimum), while the 69 accepted
+  pieces start at 56.77%, leaving a 40.75–56.77% gap around the 50%
+  majority rule. With these tests the short rings end at 5.43 mm and
+  tubes start at 15.22 mm, so the 10 mm thickness check also suffices
+  along the axis. With the old tests that interval was only
+  14.38–15.22 mm.
+* Rear pieces lie in the lower half (baseline 35.78–51.53% gap), side
+  pieces in the lower quarter (20.88–26.72%). A rear end within 300 mm
+  separates 253.28 from 3,079.95 mm on the 46 fallback bodies (baseline
+  leave-one-out; 278.43 from 355.86 mm across the other bodies). All 19 lamp rejections have a lamp or glass triangle
+  centre inside the actual three-dimensional box. The greatest axial
+  distance is 55.27 mm, the greatest fraction of half-length 0.998.
+  None of the 69 accepted pieces contains one. Drop the 150 mm search.
+  Forza's section and technique names exclude the cabin, wheels, door
+  seals and suspension. Including undercarriage alone would admit eight
+  side pieces under the new tests.
+* Still fitted under #529. Within 1 mm of the 40 mm depth are 1,594 triangle
+  ends, and within 1 mm of 120 mm are 805 band corners. Body vertices
+  straddle both 100 and 200 mm windows by less than 0.001 mm. Side gaps
+  straddle 80 mm at 79.47 and 82.45 mm. Twin ratios straddle 1.8 at
+  1.7952 and 1.8010. There is no clean geometric separation here.
+  On the fallback bodies 494 of 10,446 axis tests cover at least ten
+  sectors. Both nine and ten occur among otherwise passing pieces.
+  The tenth sector's share jumps from 1.40 to 2.25% there, but only
+  1.92 to 2.01% on rear controls. The 12 directions and wall angle
+  remain unproved. Of 334,086 normal components on fallback pieces
+  in the original height band, 276 are within 0.001 of the 0.5 cutoff.
+
+**Review.** Across the 721 roster placements, 1,456 openings become
+1,439 and 1,494 tip-based marker targets become 1,482. The additional
+FM4 370Z keeps its two tips. Per-car counts for 0/1/2/3/4/10 tips go
+from 20/176/410/6/108/1 to 20/178/413/5/105/0. The 44 rear and 25 side
+fallback pieces stay the same. The two marker sheets in `out/529/`
+project the old and new targets over identical Forza renders.
+
+| Car | Tips | What the views show |
+| --- | --- | --- |
+| AH_3000_65 | 4 → 2 | Two bends below the outlets removed |
+| DOD_ShelbyOmniGLHS_86 | 2 → 1 | Fitting removed, remaining marker high on the downturned lip (#684) |
+| FER_250TestaRossa_57 | 10 → 4 | Four markers now at the four rear mouths, clear of the sill pipes |
+| JOS_JT1_10 | 3 → 2 | Two top outlets, no split marker on the deck between them |
+| LIN_Continental_62 | 4 → 2 | Rear ends only, clear of the sides of the pipes |
+| POR_045_GT3RSR_11, POR_17_911GT3RSR_11 | 4 → 2 each | Centre pair only, clear of the painted bumper |
+| POR_911Turbo_82 | 2 → 2 | Outer marker moves from a side wall to the second rear mouth |
+| SUB_S204_06 | 2 → 1 | Small fitting alongside the single mouth removed |
+
+
+
+**Fitted-rule audit (2026-11-05, updated 2026-12-16).** Classes as in
+`wheels.md`, with the roster evidence above for #529.
 
 | Rule | Class | Note | Issue |
 | --- | --- | --- | --- |
 | `ROLE` 0x4D, `MAX_MARKERS` 4, `MARKER_TYPE` 3, the flow along the marker's -z, `quaternion` | derived | FUN_0088E310, FUN_00881DD0; vanilla markers | |
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
 | The flow straight back, or out of the side (`BACK`, `_outward`) | choice | vanilla markers are identity on rear pipes; the low-poly tips' wall normals gave no stable axis | |
-| Openings: `DEPTH` 4 cm, `BOX_DEPTH` 12 cm, `REACH` 15 cm, `REAR_REACH` 15 cm, `MAX_GAP` 1 m, `BODY_WINDOW` 20 cm, `SIDE_MIN_X` 10 cm, `SIDE_GAP` 8 cm, `MIN_SIZE` / `MAX_SIZE` 2 / 45 cm, `MIN_THICK` 1 cm, `TWIN_ASPECT` 1.8, `_outward`'s 0.1 m windows | fitted | set between named cars (M5, Camaro SS, Legacy, Leaf, GT1, V8 Supercar, DTM), not in the gaps of a roster distribution | #529 |
-| Pipes outside the exhaust sections (`find_pipes`, `_is_pipe`): `PIPE_WALL`, `PIPE_WALL_SHARE`, `PIPE_SECTORS` / `PIPE_SECTOR_SHARE` / `PIPE_SECTORS_MISSED`, `PIPE_MAX_SIZE`, `PIPE_MAX_HEIGHT`, `PIPE_MAX_SIDE_HEIGHT`, `PIPE_MIN_LENGTH`, `PIPE_REAR`, `PIPE_LAMP_DEPTH`, `PIPE_SKIP_*` | fitted | set on the F40, 360, Corvette 60, Cerbera, C5-R, Esperante GTLM, R390 (#65) | #529 |
+| Opening size, thickness, relative / absolute body inset and rear stagger | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
+| `DEPTH`, `BOX_DEPTH`, `BODY_WINDOW`, `HORIZONTAL_WINDOW`, `SIDE_GAP`, `TWIN_ASPECT` | fitted | No clear separation in the measured distributions | #529 |
+| Trim tube dimensions, wall majority, height and rear position, lamp containment, `PIPE_SKIP_*` | choice | Roster gaps, containment in the piece itself and Forza part names | #529 |
+| `PIPE_WALL`, `PIPE_SECTORS`, `PIPE_SECTOR_SHARE`, `PIPE_SECTORS_MISSED` | fitted | Wall direction and angular sampling unresolved | #529 |
 | Markers per tip, the twin split at the quarter widths, neighbour merging, outside-in doubling (`targets`, `set_count`) | choice | geometric definitions over Forza's tips and the host's records | |
 | No tip: the damage plan's body box map | choice | | |
 | `WELD` 1 mm | numeric | | |

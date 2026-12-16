@@ -31,8 +31,10 @@ variant the body uses) and moves the host's markers onto them:
    Openings much deeper inside the body than the outermost one (REACH), rear
    ones well ahead of the rearmost (REAR_REACH: pipe ends at the bumper's
    corners), flat ones and ones too big for a pipe don't count. The flow is
-   straight back or straight out: vanilla markers are identity on rear pipes
-   too, and the wall normals of these low-poly tips gave no stable axis.
+   straight back or straight out. When both survive, recheck the side pieces
+   from behind (sill pipes feeding the rear tips). Vanilla markers are
+   identity on rear pipes too, and the wall normals of these low-poly tips
+   gave no stable axis.
    A car whose exhaust sections give no opening (or that has none: the F40,
    the 360, the Corvette 60 model their pipes in the bumper or body) takes
    the openings of its pipes elsewhere (find_pipes: tubes round the flow at
@@ -81,34 +83,33 @@ MAX_MARKERS = 4  # slots at spec+0x39A0, 0x2C each, up to the role-0x57 array at
 MARKER_TYPE = 3
 SECTION = re.compile(r"exhaus", re.IGNORECASE)  # exhaustLa, exhaustRa, exhausta; `exhausb` on five FM4 cars
 WELD = 1e-3  # m: vertices this close are one (pieces are found by shared vertices)
-# TODO(fit, #529): the opening and pipe thresholds below (DEPTH to TWIN_ASPECT, PIPE_*) were set
-# between the named cars that broke, not in the gaps of a roster-wide distribution.
-DEPTH = 0.04  # m: the rear end of a piece that counts as its opening
-REACH = 0.15  # m: openings this much deeper inside the body than the outermost one are not tailpipes (silencers)
-REAR_REACH = 0.15  # m: rear openings this far ahead of the rearmost one are not tailpipes
-MAX_GAP = 1.0  # m: an end this far inside the body is no tailpipe (the Leaf's `exhaust` panel 2 m in; 60s saloons' pipes end 0.6-0.8 m ahead of the bumper)
-BODY_WINDOW = 0.2  # m: the body around a pipe that its gap is measured to
-SIDE_MIN_X = 0.1  # m: pipes nearer the centre line than this exit at the back
-SIDE_GAP = 0.08  # m: a side exit ends this close to the body's side (GT1 0.05, V8 Supercar 0.01, DTM 0.07)
-BOX_DEPTH = 0.12  # m: the part of the opening's triangles that gives its cross-section
-MIN_SIZE, MAX_SIZE = 0.02, 0.45  # m: the opening's larger side
-MIN_THICK = 0.01  # m: its smaller side
+# Candidate gaps in metres, measured with each test omitted on the 722 cached models
+# (research/upvh.md, "Exhaust markers", #529). Keep the two reach tests independent:
+# an end can be near the curved bumper there but well ahead of the rearmost tip.
+REACH = 0.15  # extra inset relative to the nearest opening: 0.1462 to 0.1590
+REAR_REACH = 0.08  # forward of the rearmost opening: 0.0621 to 0.0979
+MAX_GAP = 1.0  # absolute inset from the local body: 0.9202 to 1.0482
+MIN_SIZE, MAX_SIZE = 0.03, 0.45  # larger side: 0.0234 to 0.0337 and 0.4412 to 0.4850
+MIN_THICK = 0.01  # smaller side: 0.0037 to 0.0191
+# TODO(fit, #529): no clear separation of twins from ovals.
 TWIN_ASPECT = 1.8  # an opening this many times wider than tall can take two markers
+# TODO(fit, #529): triangle depths, body vertex distances and side gaps are continuous here.
+DEPTH = 0.04  # m: the rear end of a piece that counts as its opening
+BOX_DEPTH = 0.12  # m: the part of the opening's triangles that gives its cross-section
+BODY_WINDOW = 0.2  # m vertically around the piece
+HORIZONTAL_WINDOW = 0.1  # m laterally at the rear or longitudinally at the side
+SIDE_GAP = 0.08  # m: how close to the body's side a side exit ends
 BACK = (0.0, 0.0, -1.0)  # DSF model space: +z forward, so the flow of a rear pipe is -z
-# find_pipes: tailpipes modelled outside the exhaust sections.
+# find_pipes: 46 models reach this fallback. Gaps below are for trim and chrome on those bodies.
+PIPE_MAX_SIZE = 0.25  # m: larger side 0.2025 to 0.3165
+PIPE_REAR = 0.3  # m from the back: 0.2533 to 3.0800 (0.2784 to 0.3559 on the other bodies)
+PIPE_MAX_SIDE_HEIGHT = 0.25  # lower quarter of the body: centre heights 0.2088 to 0.2672
+# TODO(fit, #529): no clear angular scale for the wall and coverage tests.
 PIPE_WALL = 0.5  # |normal . axis| below this: a wall triangle of a tube along the axis
-PIPE_WALL_SHARE = 0.3  # of the piece's area at least
 PIPE_SECTORS = 12  # directions round the axis the walls' normals are counted in
 PIPE_SECTOR_SHARE = 0.02  # of the wall area a direction needs
-PIPE_SECTORS_MISSED = 2  # directions a tube may miss (the F40's: none; the 360's oval housings: one)
-PIPE_MAX_SIZE = 0.25  # m across: larger round parts are no pipes
-PIPE_MAX_HEIGHT = 0.45  # of the body's height above its lowest point (F40 0.19, Corvette 60 0.31)
-PIPE_MAX_SIDE_HEIGHT = (
-    0.25  # side exits sit in the sill (Cerbera 0.13 and 0.2, C5-R 0.11); the Esperante GTLM's fender vents 0.47
-)
-PIPE_MIN_LENGTH = 0.015  # m along the flow (Corvette 60's bumper ends 0.02, F40 0.037); R390's badge ring 0.006
-PIPE_REAR = 0.3  # m: a rear pipe's end this far ahead of the body's rearmost point nearby at most
-PIPE_LAMP_DEPTH = 0.15  # m: lamp triangles this close along the axis, inside its cross-section: a bezel
+PIPE_SECTORS_MISSED = 2  # directions a tube may miss
+# Forza's names exclude wheels, the cabin, suspension tubes and door seals.
 PIPE_SKIP_SECTIONS = ("wheel", "interior")
 PIPE_SKIP_TECHNIQUES = frozenset({"undercarriage", "weatherstrip"})
 
@@ -197,18 +198,20 @@ def _pieces_of(vid: np.ndarray, subset: np.ndarray) -> list[np.ndarray]:
 
 def _outward(pts: np.ndarray, body: np.ndarray) -> list[tuple[tuple[float, float, float], float]]:
     """A piece's flow directions to try, each with how far the piece's end
-    stays inside the body that way: straight back, or first out of the side
+    stays inside the body that way: straight back (always last), or first out of the side
     it is on when its outer end is nearer the body's side there than its rear
     end is to the body's back (GT1 cars' pipes behind the front wheels)."""
     lo, hi = pts.min(axis=0), pts.max(axis=0)
     centre = (lo + hi) / 2
     tall = (body[:, 1] >= lo[1] - BODY_WINDOW) & (body[:, 1] <= hi[1] + BODY_WINDOW)
-    behind = body[tall & (body[:, 0] >= lo[0] - 0.1) & (body[:, 0] <= hi[0] + 0.1)]
+    behind = body[tall & (body[:, 0] >= lo[0] - HORIZONTAL_WINDOW) & (body[:, 0] <= hi[0] + HORIZONTAL_WINDOW)]
     rear_gap = max(0.0, float(lo[2] - behind[:, 2].min())) if len(behind) else 0.0
-    if abs(centre[0]) < SIDE_MIN_X:
+    # A piece spanning the centre line has no unique outward side. All 213
+    # side candidates lie wholly on one side (at least 0.248 m clear).
+    if lo[0] <= 0 <= hi[0]:
         return [(BACK, rear_gap)]
     side = 1.0 if centre[0] > 0 else -1.0
-    beside = body[tall & (body[:, 2] >= lo[2] - 0.1) & (body[:, 2] <= hi[2] + 0.1)]
+    beside = body[tall & (body[:, 2] >= lo[2] - HORIZONTAL_WINDOW) & (body[:, 2] <= hi[2] + HORIZONTAL_WINDOW)]
     side_gap = max(0.0, float((side * beside[:, 0]).max() - (side * pts[:, 0]).max())) if len(beside) else 0.0
     if side_gap < min(rear_gap, SIDE_GAP):
         return [((side, 0.0, 0.0), side_gap), (BACK, rear_gap)]
@@ -268,8 +271,11 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
     """Whether a connected piece is a tailpipe (find_pipes): a tube round the
     flow, back or out of the side it is on."""
     lo, hi = tris.reshape(-1, 3).min(axis=0), tris.reshape(-1, 3).max(axis=0)
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        return False
     centre = (lo + hi) / 2
-    if centre[1] > floor + PIPE_MAX_HEIGHT * (top - floor):
+    # Rear pipes in the lower half (0.358 to 0.515), side exits lower still.
+    if centre[1] > (floor + top) / 2:
         return False
     n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     area = np.linalg.norm(n, axis=1)
@@ -280,12 +286,17 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
     near = body[(body[:, 1] >= lo[1] - BODY_WINDOW) & (body[:, 1] <= hi[1] + BODY_WINDOW)]
     for axis, across in ((2, (0, 1)), (0, (2, 1))):
         size = (hi - lo)[list(across)]
-        if not (size.min() >= MIN_THICK and MIN_SIZE <= size.max() <= PIPE_MAX_SIZE):
+        # MIN_SIZE also separates both dimensions of tubes from narrow
+        # trim (smaller side 0.0103 to 0.0355 m).
+        if size.min() < MIN_SIZE or size.max() > PIPE_MAX_SIZE:
             continue
-        if (hi - lo)[axis] < PIPE_MIN_LENGTH:
+        # With both cross-section dimensions and wall majority required,
+        # trim rings end at 0.0054 m and tubes start at 0.0152 m.
+        if (hi - lo)[axis] < MIN_THICK:
             continue
         wall = np.abs(n[:, axis]) < PIPE_WALL
-        if area[wall].sum() < PIPE_WALL_SHARE * area.sum():
+        # More wall than end face (wall shares 0.408 to 0.568 under 10 mm MIN_THICK).
+        if area[wall].sum() <= area.sum() / 2:
             continue
         # The walls face every way round the axis: a tube, not a half-pipe, a
         # scoop or a ring of louvres.
@@ -301,20 +312,16 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
             if len(near) and lo[2] - near[:, 2].min() > PIPE_REAR:
                 continue
         else:
-            beside = near[(near[:, 2] >= lo[2] - 0.1) & (near[:, 2] <= hi[2] + 0.1)]
-            if abs(centre[0]) < SIDE_MIN_X or not len(beside):
+            beside = near[(near[:, 2] >= lo[2] - HORIZONTAL_WINDOW) & (near[:, 2] <= hi[2] + HORIZONTAL_WINDOW)]
+            if lo[0] <= 0 <= hi[0] or not len(beside):
                 continue
             if centre[1] > floor + PIPE_MAX_SIDE_HEIGHT * (top - floor):
                 continue
             if (side * beside[:, 0]).max() - (side * tris[:, :, 0]).max() > SIDE_GAP:
                 continue
-        # A lamp's bezel has the lamp inside it.
-        if len(lamps):
-            k = list(across)
-            inside = np.all((lamps[:, k] > lo[k]) & (lamps[:, k] < hi[k]), axis=1)
-            if (inside & (np.abs(lamps[:, axis] - centre[axis]) < PIPE_LAMP_DEPTH)).any():
-                continue
-        return True
+        # A bezel surrounds a lamp in all three dimensions. All 19 such
+        # pieces contain a lamp centre, none of the 69 tubes do.
+        return not ((lamps > lo) & (lamps < hi)).all(axis=1).any()
     return False
 
 
@@ -361,10 +368,20 @@ def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
     if not len(tris):
         return []
     vid = _welded(tris)
+    pieces = [(p, _outward(tris[p].reshape(-1, 3), others)) for p in _pieces(vid)]
+    tips = _select_tips(tris, vid, pieces)
+    # All three mixed sets in the roster are rear exits. A sill pipe can
+    # run flush with the side on its way back. Recut along -z to recover
+    # its actual mouth, including a rear pair split across the two axes.
+    rear = sum(t.direction == BACK for t in tips)
+    if 0 < rear < len(tips):
+        return _select_tips(tris, vid, [(p, tries[-1:]) for p, tries in pieces]) or tips
+    return tips
+
+
+def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[Tip]:
     cands = []  # [direction, lo, hi (3D box of the opening), outermost, gap]
-    for piece in _pieces(vid):
-        # A pipe along the sill has its whole length at the side: it exits at its rear end.
-        tries = _outward(tris[piece].reshape(-1, 3), others)
+    for piece, tries in pieces:
         for k, (direction, gap) in enumerate(tries):
             found = [[*c, gap] for c in _openings(tris, vid, piece, direction)]
             if k == len(tries) - 1 or any(_fits(c[2] - c[1], direction) for c in found):
@@ -391,8 +408,7 @@ def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
         centre[a] = end * direction[a]  # the outermost point along the flow
         tips.append(Tip(tuple(float(c) for c in centre), direction, (float(size[0]), float(size[1])), gap))
     # Pipe ends at the rounded corners of the bumper are near the body there but
-    # well ahead of the tailpipes (M5, Camaro SS, Legacy): rear tips must be near
-    # the rearmost one.
+    # well ahead of the tailpipes. Keep the stagger of the rear outlets.
     rearmost = min((t.centre[2] for t in tips if t.direction == BACK), default=0.0)
     tips = [t for t in tips if t.direction != BACK or t.centre[2] <= rearmost + REAR_REACH]
     return sorted(tips, key=lambda t: t.centre[0])
