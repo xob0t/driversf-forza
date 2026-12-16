@@ -333,7 +333,7 @@ class AccelParityTest(unittest.TestCase):
 
     def test_trim_art_and_plates_parity(self):
         rng = np.random.default_rng(108)
-        # trim_fill_views & trim_classify_batch
+        # trim_fill_views and the RGBA samples used by the chart classifier
         tris = rng.uniform(-1.0, 1.0, (120, 3, 3))
         axes = np.eye(3, dtype=np.float64)
         inv_px = 1.0 / trim_art.VIEW_PIXEL
@@ -345,13 +345,12 @@ class AccelParityTest(unittest.TestCase):
             trim_art._fill_occ_views(entry_p, [0], v_axes, axes, inv_px)
         self.assertTrue(np.array_equal(entry_a["views"][0][0], entry_p["views"][0][0]))
 
-        every = rng.integers(0, 256, (800, 4), dtype=np.int16)
-        offsets = np.sort(rng.integers(0, 801, 25, dtype=np.int64))
-        offsets[0] = 0
-        offsets[-1] = 800
-        ca = trim_art._classify_sub_texels("plastic2", "trim", every, offsets, 24, 1.0)
+        image = rng.integers(0, 256, (32, 32, 4), dtype=np.uint8)
+        points = rng.uniform(0, 32, (24, 3, 2))
+        charts = [list(range(k, k + 3)) for k in range(0, len(points), 3)]
+        ca = trim_art.classify_charts(charts, *trim_art.triangles_texels(image, points), 0.25)
         with _no_accel():
-            cp = trim_art._classify_sub_texels("plastic2", "trim", every, offsets, 24, 1.0)
+            cp = trim_art.classify_charts(charts, *trim_art.triangles_texels(image, points), 0.25)
         self.assertEqual(ca, cp)
 
         # plates depth_map & rest
@@ -548,13 +547,12 @@ class AccelParityTest(unittest.TestCase):
         self.assertTrue(np.array_equal(img_a, img_p))
 
     def test_pr668_review_regressions(self):
-        # 1. trim_classify_batch: 49 identical (128,128,128,255) opaque texels -> exact mean 128.0 (METAL vs GREY).
-        texels_49 = np.full((49, 4), [128, 128, 128, 255], dtype=np.int16)
-        off_49 = np.array([0, 49], dtype=np.int64)
-        ta = trim_art._classify_sub_texels("plastic2", "trim", texels_49, off_49, 1, 1.0)
-        with _no_accel():
-            tp = trim_art._classify_sub_texels("plastic2", "trim", texels_49, off_49, 1, 1.0)
-        self.assertEqual(ta, tp)
+        # 1. Exact 128 mean over 49 texels now produces one solid colour cell.
+        texels = np.full((49, 4), [128, 128, 128, 255], dtype=np.int16)
+        self.assertEqual(
+            trim_art.classify_charts([[0]], texels, np.array([0, 49]), 1.0),
+            [(trim_art.GREY, (16, 32, 16))],
+        )
 
         # 2. single_link: exact Euclidean distance 0.2 boundary.
         pts_sl = [(0.0, 0.0, 0.0), (0.072, 0.16, 0.096)]

@@ -1,42 +1,14 @@
-"""Trim triangles that carry Forza artwork on the outside, moved to the car's atlas.
+"""Map visible trim to shared trim, solid atlas cells or textured UV charts.
 
-The converter draws Forza's trim techniques (misc, frame, matte_colors,
-plastic2...) with DSF's shared trim material on one dark texel
-(`forza2dsf.TRIM_UV`): right for the near-black swatches and plastics most of
-them sample, wrong where a trim technique's UVs land on light artwork. The Alfa
-Romeo GTA's quadrifoglio badges (a white triangle with the green cloverleaf on
-each front wing, one on the tail) are `misc` triangles on opaque white and green
-texels of `nodamage.xds`; drawn as trim they are solid black triangles
-(research/forza-materials.md, "Trim artwork").
+Only race techniques that sample baseSampler RGB have body artwork at their UVs.
+A single shared texel cannot represent both the white and green of the Alfa GTA's
+quadrifoglio, or even two different flat greys. Compare the scaled samples of a
+whole UV chart at the precision of the destination's solid cells. Keep the source
+technique on every moved subsection so Texturing can apply its gloss.
 
-`split_trim_art` moves the trim triangles that can be seen from outside the car
-and that the shared trim misdraws into subsections of their own
-(classify_texels): light artwork to ART_TECHNIQUE[family] and dark detail (the
-Cougar Eliminator's grille bars, flat black as trim) to DETAIL_TECHNIQUE,
-both of which `forza_materials` classifies as textured, so `dsf_materials.Texturing`
-draws them through the atlas (host Chassis or Lights material) like badges; flat
-mid-grey to GREY_TECHNIQUE (one colour cell); bare metal to METAL_TECHNIQUE (the
-shared chrome). Some of Forza's shaders scale the texel (PristinePaintScale, or
-PaintScale in the ones without paint: fm.texel_scale, research/forza-materials.md
-"Forza's trim shaders and flat black grilles"), so the classes see the scaled colours and the textured
-subsections are named with the scale (fm.with_scale). Run it before the atlas is
-planned.
-
-- Artwork: at least ART_MIN_OPAQUE of the texel centres inside the triangle's UV
-  triangle (its corners and centroid if it holds none) have alpha >= 128, and the
-  brightest channel of their mean colour is ART_MIN_LEVEL or more (the shared
-  trim's dark block is about 24). Mid-grey plastics stay trim (the DMC-12's and
-  the Volt's bumpers, 73 to 90). Alpha-0 texels are paint-through filler, not
-  trim colour (forza-materials.md).
-- Seen: `seen_from_outside`, orthographic depth buffers of the LOD's body from
-  around and above the car (glass doesn't hide anything). Light frames under the
-  bonnet and in the boot (the Lancer Evo VI's 1.3 m2 of `frame` there) stay trim:
-  no atlas room for them, and damage.split_exposed still projects the engine bay
-  when the bonnet comes off.
-- Techniques whose name says what they look like stay trim: black*, the
-  underbody and the engine bay (KEEP_TRIM), and so do the plates (keeps_trim).
-
-    split_trim_art(sections, atlases, lods) -> (sections, report)
+Run split_trim_art before atlas planning. The visibility pass leaves hidden trim
+available for damage.split_exposed when panels detach. See research/forza-materials.md,
+"Trim artwork" and "Forza's trim shaders".
 """
 
 from __future__ import annotations
@@ -49,53 +21,67 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin
 
 ART_TECHNIQUE = {fm.NODAMAGE: "dsf_trim_art", fm.LIGHTS: "dsf_trim_art_lights"}
-ART_MIN_OPAQUE = 0.5  # share of the triangle's texels with alpha >= ALPHA_OPAQUE
-ART_MIN_LEVEL = 128  # brightest channel of the opaque texels' mean RGB
+# TODO(fit, #508): which texels are trim colour. Half the triangle's texel centres (its
+# corners and centroid if it holds none) at alpha 128 or more, and only those texels
+# count. The decoded race shaders differ (research/forza-materials.md, "Forza's trim
+# shaders", alpha): misc, plastic2, matte_colors... don't read the texel's alpha (they
+# draw the paint-through filler's RGB), frame multiplies the RGB by it, the paint
+# shaders (weatherstrip, engine, cage) blend PaintColor x PaintScale behind it. Following
+# them needs dsf_materials to handle the same alpha modes in _art_swatch and
+# _convert_texels_batch (which substitutes plain grey for light paint-through filler).
+ART_MIN_OPAQUE = 0.5
 ALPHA_OPAQUE = 128
-# Light artwork that is bare metal (is_metal) takes DSF's shared chrome instead of the
-# atlas, as Forza's chrome techniques do (research/forza-materials.md, "Chrome trim"):
-# on the host Chassis material (specular 0.03, no reflection) the Veyron's grey 177
-# scoops read as flat white in game. Each triangle on the chrome texel nearest its Forza
-# grey as drawn (metal_grey; forza2dsf.CHROME_GREYS, vanilla's chrome greys), named
-# "dsf_trim_metal#<grey>" (fm.with_grey), not one shared grey for every car.
-METAL_TECHNIQUE = "dsf_trim_metal"
-METAL_WORDS = ("metal", "alum", "steel")
-METAL_MAX_CHROMA = 24  # brightest minus darkest channel of the mean colour
-METAL_MAX_SPREAD = 12  # standard deviation of the texels' luminance
-METAL_MAX_LEVEL = 240  # white is paint
-# Dark trims that aren't one flat near-black (research/forza-materials.md, "Flat black
-# grilles"). Forza draws every trim texel times the technique's texel scale
-# (fm.texel_scale) times its lighting; the shared trim is one dark texel (about 24) for
-# all of them, which keeps the outline of a grille and loses its bars. On the texels
-# after the scale:
-# - detail: around the triangle's texels the atlas has contrast. Per texel, the
-#   luminance's maximum and minimum over a window of DETAIL_WINDOW texels
-#   (local_contrast); the median texel's maximum is DETAIL_MIN_LEVEL or more and lies
-#   DETAIL_MIN_SPREAD or more above its minimum (the Cougar Eliminator's hidden-headlamp
-#   doors: bars of 40 to 90 three texels apart on black, drawn by triangles too small
-#   to hold a bar each): through the atlas like artwork (DETAIL_TECHNIQUE);
-# - grey: one flat colour whose brightest channel is GREY_MIN_LEVEL or more (the Volt's
-#   and the DMC-12's mid-grey bumpers): a flat colour cell (GREY_TECHNIQUE);
-# - darker and flat stays on the shared trim, which looks the same.
+# The trim techniques whose race pixel shader samples baseSampler (tf0) RGB, the atlas
+# texel (confirmed-static: the technique table of media/shaders/cars/shaders_v16.fxobj,
+# FH1 and FM4 alike, `tools/re/fxl.py techniques` and `dis`; research/forza-materials.md,
+# "Forza's trim shaders"). The other trim techniques draw something else at their UVs:
+# black BlackColor x the ambient light (0x8adf4: no texture fetch at all), black_glass
+# and black_glass_breakable only a specular and a reflection (0x956e8, 0x95e20), bottom
+# BottomColor, undercarriage UndercarriageSampler, rubber_trim DiffuseColor and its
+# dirt, bumper_frame BumperFrameSampler, grille1/2 their grille textures, carbon_fiber
+# its weave, smooth_metal and rubber the cockpit atlas, numplate the Lights atlas,
+# numberplate NumplateSampler, the mirrors their render target, scaling_text the tyre
+# sidewall. mottled, cloth and cloth2 read only alpha as a stripe mask (0xb5b90,
+# 0xb61c0, 0xb67f0 / FM4 0x34bb4). Unknown techniques lack a verified binding.
+BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
+    "dullplastic",
+    "frame",
+    "defrost_lines",
+    "weatherstrip",
+    "race_kit_red",
+    "engine",
+    "cage",
+    "rotor",
+}
+# TODO(fit, #508): keep the existing mean body colour as a gloss swatch until
+# DiffuseColor and BumperFrameSampler can be drawn with gloss. Shared trim loses
+# the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). Neither shader
+# reads body RGB, so variation under those UVs cannot justify a picture.
+GLOSS_ATLAS_FALLBACK = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
+# formats.dds._colour_blocks_chunk writes RGB565 endpoints for DXT1 and DXT5.
+# For a uniform block the inset is zero, so the rounded channel codes below are
+# exactly what the encoder writes. Compare *scaled* texels before pooling colours.
+RGB565_MAX = (31, 63, 31)
+# The grey of the shared trim's dark block (forza2dsf.TRIM_UV: R and G about 24 in SSIC
+# 00122b73d1fa1227; GLOBAL_Chassis_Simple(_LOD1) draws `light * tex.R`). A flat colour
+# that DXT5 stores as the same RGB565 colour (dxt_cell) looks the same on the shared trim
+# as in a colour cell of DSF's own DXT5 chassis texture (TRIM_CELL); any other is drawn in
+# its own colour. Vanilla trims draw many greys besides (research/forza-materials.md,
+# "Trim artwork", vanilla trim greys: 0 to 65 every 2 to 5 levels), so DSF tells them apart.
+TRIM_GREY = 24
 DETAIL_TECHNIQUE = "dsf_trim_detail"
 GREY_TECHNIQUE = "dsf_trim_grey"
-# Flat dark trims whose Forza technique has a specular or a reflection (fm.gloss_params:
-# the Cougar Eliminator's satin-black scoop, `misc` on texels of 2 to 7): one colour
-# cell each, drawn with a gloss material (dsf_materials.GLOSS) instead of the shared
-# trim, which has next to no specular (research/forza-materials.md, "Gloss"). Swatch
-# subsections (one texel for the whole subsection) are taken too, by triangle.
+# A flat match still needs a gloss cell if the source technique adds specular
+# or reflection. The shared material has no reflection (see "Gloss").
 GLOSS_TECHNIQUE = "dsf_trim_gloss"
-DETAIL_WINDOW = 5  # texels (odd)
-DETAIL_MIN_LEVEL = 40
-DETAIL_MIN_SPREAD = 20
-GREY_MIN_LEVEL = 48
-CHART_WELD = 1e-4  # uv_charts: corners this close in position (m) and UV0 are one
-KEEP_TRIM = frozenset({"undercarriage", "engine", "cage", "bottom", "bottom_2"})
-# black, black_glass, black_glass_breakable; mirror glass (a render target in Forza).
-KEEP_TRIM_PREFIX = ("black", "mirror")
+# TODO(fit, #508): rounding grid for welding UV0 and position (m) across split vertices.
+CHART_WELD = 1e-4
 
 # seen_from_outside: views around the car (azimuth step VIEW_AZIMUTH_STEP degrees)
 # level and from VIEW_ELEVATION above, plus one from straight above; none from below.
+# TODO(fit, #508): the view set, the depth buffers' pixel and slack, the probes' quarter
+# pull-in and the 3x3 hole fill are sampling choices shared with damage.exposed, not
+# derived from where DSF's cameras can be.
 VIEW_AZIMUTH_STEP = 45
 VIEW_ELEVATION = 35
 VIEW_PIXEL = 0.02  # m per depth-buffer pixel
@@ -155,126 +141,35 @@ def triangles_texels(image, pts):
     return rows, offsets
 
 
-def is_artwork(texels) -> bool:
-    """Whether these texels (triangle_texels) are light opaque artwork, not dark trim."""
-    opaque = texels[texels[:, 3] >= ALPHA_OPAQUE]
-    if len(opaque) == 0 or len(opaque) < ART_MIN_OPAQUE * len(texels):
-        return False
-    return float(opaque[:, :3].mean(0).max()) >= ART_MIN_LEVEL
+ART, DETAIL, GREY, GLOSS = "art", "detail", "grey", "gloss"
 
 
-def is_metal(technique: str, texels) -> bool:
-    """Whether artwork texels (is_artwork) are bare metal rather than paint: a
-    technique named for metal, or one flat (luminance spread METAL_MAX_SPREAD or
-    less) neutral (chroma METAL_MAX_CHROMA or less) grey below METAL_MAX_LEVEL.
-    Forza draws its polished parts this way: the Veyron's roof scoops and engine
-    cover are `misc` triangles on one texel of grey 177, its fuel cap and
-    window frames `frame` on grey 227, the Crossfire's vent strakes `misc` on a
-    strip of (205, 200, 191). Painted artwork has colour (the quadrifoglio's
-    green), detail (lettering) or is white."""
-    n = technique.lower()
-    if any(word in n for word in METAL_WORDS):
-        return True
-    opaque = texels[texels[:, 3] >= ALPHA_OPAQUE][:, :3].astype(float)
-    if len(opaque) == 0:
-        return False
-    mean = opaque.mean(0)
-    lum = opaque @ (0.299, 0.587, 0.114)
-    return (
-        float(mean.max() - mean.min()) <= METAL_MAX_CHROMA
-        and float(lum.std()) <= METAL_MAX_SPREAD
-        and float(mean.max()) < METAL_MAX_LEVEL
-    )
+def dxt_cell(colour) -> tuple[int, int, int]:
+    """RGB565 endpoint of a solid atlas cell, including _art_swatch's rounding."""
+    return tuple((round(float(c)) * m + 127) // 255 for c, m in zip(colour[:3], RGB565_MAX, strict=True))
 
 
-ART, METAL, DETAIL, GREY, GLOSS = "art", "metal", "detail", "grey", "gloss"
+TRIM_CELL = dxt_cell((TRIM_GREY,) * 3)
 
 
-def metal_grey(texels, scale: float = 1.0) -> float:
-    """The grey level (sRGB, 0..255) Forza draws bare-metal texels (triangle_texels) at:
-    the luminance of their opaque texels' mean, times the technique's texel scale in
-    linear light (fm.scale_texels: the Veyron's 227 `frame` at PristinePaintScale 0.3 is
-    drawn at 133)."""
-    import numpy as np
-
-    opaque = texels[texels[:, 3] >= ALPHA_OPAQUE]
-    rows = opaque if len(opaque) else texels
-    mean = rows[:, :3].astype(float).mean(0)
-    lum = float(np.dot(fm.scale_texels(mean, scale), (0.299, 0.587, 0.114)))
-    return min(255.0, max(0.0, lum))
+def is_varying(rgb) -> bool:
+    """Whether the samples require distinct solid cells. RGB565 is monotone per channel."""
+    return bool(len(rgb)) and dxt_cell(rgb.min(0)) != dxt_cell(rgb.max(0))
 
 
-def local_contrast(image):
-    """(height, width, 2) int: per texel the largest and the smallest luminance of the
-    opaque texels in the DETAIL_WINDOW square around it (transparent texels count as
-    the texel itself)."""
-    import numpy as np
-
-    lum = np.rint(image[..., :3].astype(np.float64) @ (0.299, 0.587, 0.114)).astype(np.int64)
-    opaque = image[..., 3] >= ALPHA_OPAQUE
-    r = DETAIL_WINDOW // 2
-    h, w = lum.shape
-    # The window's max (min) as the max over its rows of the max over its columns: the same
-    # values (-1..256 fit int16), a tenth of the passes.
-    out = []
-    for src, reduce in ((np.where(opaque, lum, -1), np.maximum), (np.where(opaque, lum, 256), np.minimum)):
-        padded = np.pad(src.astype(np.int16), r, mode="edge")
-        rows = padded[:h].copy()
-        for dy in range(1, DETAIL_WINDOW):
-            reduce(rows, padded[dy : dy + h], out=rows)
-        win = rows[:, :w].copy()
-        for dx in range(1, DETAIL_WINDOW):
-            reduce(win, rows[:, dx : dx + w], out=win)
-        out.append(win.astype(np.int64))
-    hi, lo = out
-    hi = np.where(hi < 0, lum, hi)
-    lo = np.where(lo > 255, lum, lo)
-    return np.stack((hi, lo), axis=-1)
-
-
-def with_contrast(image):
-    """The atlas (h, w, 4) with local_contrast's two channels appended: triangle_texels
-    of it gives the rows classify_texels reads."""
-    import numpy as np
-
-    return np.concatenate((image.astype(np.int16), local_contrast(image).astype(np.int16)), axis=-1)
-
-
-def classify_texels(technique: str, texels, scale: float = 1.0) -> str | None:
-    """What a trim triangle on these texels (triangle_texels) becomes: ART (light
-    artwork, the atlas), METAL (bare metal, the shared chrome), DETAIL (dark with
-    detail, the atlas), GREY (one flat mid-grey, a colour cell) or None (stays on the
-    shared trim). `scale` is the technique's texel scale (fm.texel_scale): Forza draws
-    the texels that much darker (linear light), so the classes after the metal test see
-    the scaled colours. DETAIL needs rows with local_contrast's columns (with_contrast).
-    Bare metal is judged on the texels as painted (the Veyron's 177-grey `frame`
-    parts at PristinePaintScale 0.3 with a specular: a polished metal, not a dark
-    grey)."""
-    import numpy as np
-
-    opaque = texels[texels[:, 3] >= ALPHA_OPAQUE]
-    if len(opaque) == 0 or len(opaque) < ART_MIN_OPAQUE * len(texels):
-        return None
-    if is_artwork(texels) and is_metal(technique, texels):
-        return METAL
-    rgb = fm.scale_texels(opaque[:, :3], scale)
-    level = float(rgb.mean(0).max())
-    if level >= ART_MIN_LEVEL:
-        return ART
-    if texels.shape[1] >= 6:  # with_contrast rows
-        rows = texels[texels[:, 3] >= ALPHA_OPAQUE]
-        high = fm.scale_texels(rows[:, 4], scale)
-        low = fm.scale_texels(rows[:, 5], scale)
-        if np.median(high) >= DETAIL_MIN_LEVEL and np.median(high - low) >= DETAIL_MIN_SPREAD:
-            return DETAIL
-    if level >= GREY_MIN_LEVEL:
-        return GREY
-    return None
+def classify_texels(rgb, *, flat: bool = False):
+    """Class and cell of a chart's scaled, opaque RGB samples. A picture with
+    the shared trim's mean gets the detail fallback priority in Texturing.plan.
+    A swatch already has a single source colour in fm.resolve."""
+    cell = dxt_cell(rgb.mean(0))
+    if not flat and is_varying(rgb):
+        return (DETAIL if cell == TRIM_CELL else ART), None
+    return (None if cell == TRIM_CELL else GREY), cell
 
 
 def uv_charts(pool, tris) -> list[list[int]]:
     """The triangles (indices into tris) of a subsection's UV charts: joined where they
-    share a vertex, or a corner with the same position and UV0 (CHART_WELD apart at most)."""
+    share a vertex, or a corner with position and UV0 in the same CHART_WELD grid cell."""
     import numpy as np
 
     index = np.array(tris, dtype=np.int64).reshape(-1, 3)
@@ -304,30 +199,36 @@ def uv_charts(pool, tris) -> list[list[int]]:
     return list(charts.values())
 
 
-def whole_charts(classes, pool, tris, every, offsets, technique: str, scale: float, family) -> None:
-    """Draw a picture whole: in a UV chart (uv_charts) with triangles for the atlas (ART,
-    DETAIL) whose texels together pass classify_texels as ART or DETAIL, the chart's
-    other opaque triangles that would stay on the shared trim or take a flat grey cell
-    take that class too (`classes`, per triangle, in place). Judged per triangle, the
-    F40's engine picture under its rear cover (one `frame` quad of four triangles, two
-    with detail past DETAIL_MIN_LEVEL and two just short) was drawn half from the atlas
-    and half as the trim's dark texel, split along the diagonals."""
+def classify_charts(charts, every, offsets, scale: float, *, flat: bool = False, glossy: bool = False):
+    """Pool opaque triangles by UV chart before deciding between a picture
+    and a solid cell. Return (class, cell) per triangle, with None for shared trim."""
     import numpy as np
 
-    atlas = (ART, DETAIL) if family == fm.NODAMAGE else (ART,)
-    for chart in uv_charts(pool, tris):
-        if len(chart) < 2 or not any(classes[k] in atlas for k in chart):
+    # Same lookup as fm.AtlasCache.get for a scaled family. Empty footprints
+    # (non-finite UVs) have no samples and must stay on shared trim.
+    lut = fm.scale_texels(np.arange(256), float(fm.scale_key(scale)))
+    mask = every[:, 3] >= ALPHA_OPAQUE
+    counts = np.empty(len(mask) + 1, np.int64)
+    counts[0] = 0
+    np.cumsum(mask, out=counts[1:])
+    bounds = counts[offsets]
+    passed = np.diff(bounds)
+    opaque = (passed > 0) & (passed >= ART_MIN_OPAQUE * np.diff(offsets))
+    rgb = lut[every[mask, :3]]
+    classes = [None] * len(opaque)
+    for chart in charts:
+        keep = [k for k in chart if opaque[k]]
+        if not keep:
             continue
-        rest = [k for k in chart if classes[k] in (None, GREY)]
-        if not rest:
-            continue
-        texels = np.concatenate([every[offsets[k] : offsets[k + 1]] for k in chart])
-        kind = classify_texels(technique, texels, scale)
-        if kind not in atlas:
-            continue
-        for k in rest:
-            if is_opaque(every[offsets[k] : offsets[k + 1]]):
-                classes[k] = kind
+        samples = np.concatenate([rgb[bounds[k] : bounds[k + 1]] for k in keep])
+        kind, cell = classify_texels(samples, flat=flat)
+        if kind is None:
+            if not glossy:
+                continue
+            kind = GLOSS
+        for k in keep:
+            classes[k] = kind, cell
+    return classes
 
 
 def has_gloss(settings, technique: str) -> bool:
@@ -340,17 +241,10 @@ def has_gloss(settings, technique: str) -> bool:
     return g is not None and dsf_materials.gloss_material(g, 255) is not None
 
 
-def is_opaque(texels) -> bool:
-    """Half the texels or more opaque: trim colour, not paint-through filler."""
-    return len(texels) > 0 and int((texels[:, 3] >= ALPHA_OPAQUE).sum()) >= ART_MIN_OPAQUE * len(texels)
-
-
 def keeps_trim(technique: str) -> bool:
-    """Techniques left as they are: KEEP_TRIM, KEEP_TRIM_PREFIX, and the plates
-    (plates.apply replaces Forza's numberplate quads by name; numplate is the plate
-    lamp strip)."""
-    n = technique.lower()
-    return n in KEEP_TRIM or n.startswith(KEEP_TRIM_PREFIX) or "plate" in n
+    """Leave non-RGB techniques on shared trim except the legacy gloss fallback."""
+    name = technique.lower()
+    return name not in BASE_RGB_TRIMS and name not in GLOSS_ATLAS_FALLBACK
 
 
 def _view_directions():
@@ -934,56 +828,25 @@ def lod_triangles(sections, lod):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
-def _classify_sub_texels(technique: str, m_kind: str, every, offsets, n_tris: int, scale: float) -> list:
-    if m_kind == "swatch":
-        return [GLOSS if is_opaque(every[offsets[k] : offsets[k + 1]]) else None for k in range(n_tris)]
-    import numpy as np
-
-    from dsfforza import _accel
-
-    lut = fm.scale_texels(np.arange(256, dtype=np.float64), scale)
-    metal_word = any(word in technique.lower() for word in METAL_WORDS)
-    raw = _accel.trim_classify_batch(
-        every,
-        offsets,
-        ALPHA_OPAQUE,
-        ART_MIN_OPAQUE,
-        ART_MIN_LEVEL,
-        DETAIL_MIN_LEVEL,
-        DETAIL_MIN_SPREAD,
-        GREY_MIN_LEVEL,
-        METAL_MAX_CHROMA,
-        METAL_MAX_SPREAD,
-        METAL_MAX_LEVEL,
-        lut,
-        is_metal_word=metal_word,
-    )
-    if raw is not None:
-        table = (None, ART, METAL, DETAIL, GREY)
-        return [table[c] for c in raw.tolist()]
-    return [classify_texels(technique, every[offsets[k] : offsets[k + 1]], scale) for k in range(n_tris)]
-
-
 def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None):
-    """Sections with every trim triangle that classify_texels sends off the shared
+    """Sections with every trim triangle that classify_charts sends off the shared
     trim and that is seen from outside (seen_from_outside) moved into a subsection
-    of its own at the same LOD with the same UV transform: ART_TECHNIQUE[family]
-    (light artwork), METAL_TECHNIQUE (bare metal), DETAIL_TECHNIQUE (dark detail)
-    or GREY_TECHNIQUE (flat mid-grey), the textured ones named with the
-    technique's texel scale (fm.with_scale; `settings`: the car's ShaderSettings,
-    read from the atlases' folder when None). The other triangles keep theirs.
-    Only textured trims of the main atlases at `lods` (None: all); on the Lights
-    atlas only artwork, unscaled. Bare metal goes into one subsection per chrome grey
-    (forza2dsf.chrome_grey of metal_grey: METAL_TECHNIQUE#<grey>). Unchanged sections
-    are returned as they are. Report: per section/technique, the triangles moved, how
-    many of them as metal (and per chrome grey, metal_greys), detail and grey, and their
-    area (m2)."""
+    of its own at the same LOD with the same UV transform: ART_TECHNIQUE (a picture),
+    DETAIL_TECHNIQUE (a dark picture), GREY_TECHNIQUE (one flat colour that isn't the
+    shared trim's) or GLOSS_TECHNIQUE (a flat shared-trim colour with Forza's gloss),
+    named with the technique's texel scale (fm.with_scale; `settings`: the car's
+    ShaderSettings, read from the atlases' folder when None) and its source technique
+    (fm.with_source). The other triangles keep theirs. Only the textured and swatch
+    subsections of BASE_RGB_TRIMS and GLOSS_ATLAS_FALLBACK on nodamage at `lods` (None: all).
+    Unchanged sections are returned as they are. Report: per section/technique, the
+    triangles moved, how many of them as detail, grey and gloss, and their area (m2)."""
     import numpy as np
 
-    from dsfforza.convert import forza2dsf
+    from dsfforza.convert import dsf_materials
 
+    car_dir = getattr(atlases, "car_dir", None)
+    fm4 = car_dir is not None and dsf_materials.fm4_car(car_dir)
     if settings is None:
-        car_dir = getattr(atlases, "car_dir", None)
         try:
             settings = fm.shader_settings(car_dir) if car_dir is not None else {}
         except OSError:
@@ -996,12 +859,9 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             if lods is not None and sub.lod not in lods:
                 continue
             m = fm.resolve(section, sub)
-            if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family not in ART_TECHNIQUE:
+            if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family != fm.NODAMAGE:
                 continue
             if keeps_trim(sub.material):
-                continue
-            glossy = m.family == fm.NODAMAGE and has_gloss(settings, sub.material)
-            if m.kind == "swatch" and not glossy:
                 continue
             if m.family not in images:
                 try:
@@ -1009,31 +869,30 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 except (FileNotFoundError, OSError):
                     images[m.family] = None
                 else:
-                    image = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(height, width, 4)
-                    images[m.family] = with_contrast(image) if m.family == fm.NODAMAGE else image
+                    images[m.family] = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(height, width, 4)
             image = images[m.family]
             if image is None:
                 continue
-            scale = fm.texel_scale(settings, sub.material) if m.family == fm.NODAMAGE else 1.0
+            scale = fm.texel_scale(settings, sub.material, fm4=fm4)
             height, width = image.shape[:2]
             pool = section.vertices_for(sub)
             tris = sub.triangles()
             every, offsets = triangles_texels(image, texel_points(m, pool, tris, width, height))
-            classes = _classify_sub_texels(sub.material, m.kind, every, offsets, len(tris), scale)
-            if m.kind != "swatch":
-                whole_charts(classes, pool, tris, every, offsets, sub.material, scale, m.family)
+            # One colour per source swatch or deferred gloss subsection.
+            swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
+            charts = [list(range(len(tris)))] if swatch else uv_charts(pool, tris)
+            classes = classify_charts(
+                charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
+            )
             for k, tri in enumerate(tris):
                 kind = classes[k]
-                texels = every[offsets[k] : offsets[k + 1]]
-                # The gloss fallback after whole_charts: a glossy picture goes whole too.
-                if kind is None and glossy and m.kind != "swatch" and is_opaque(texels):
-                    kind = GLOSS
-                if kind is None or (m.family != fm.NODAMAGE and kind in (DETAIL, GREY)):
+                if kind is None:
                     continue
                 entry = found.setdefault((si, ui), (m.family, scale, [], [], {}))
                 entry[2].append(k)
                 entry[3].append([pool[i].position for i in tri])
-                entry[4][k] = (METAL, forza2dsf.chrome_grey(metal_grey(texels, scale))) if kind == METAL else kind
+                # flat colours: a subsection (a colour cell) per colour
+                entry[4][k] = kind
     if not found:
         return list(sections), {}
     moved: dict = {}  # (si, ui) -> set of triangle indices
@@ -1061,7 +920,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 subs.append(sub)
                 continue
             family, scale, _, _, kinds = found[(si, ui)]
-            keep, parts = [], {ART: [], DETAIL: [], GREY: [], GLOSS: []}
+            keep, parts = [], {}
             pool = section.vertices_for(sub)
             for k, tri in enumerate(sub.triangles()):
                 if k not in picked:
@@ -1084,23 +943,21 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 GREY: fm.with_source(fm.with_scale(GREY_TECHNIQUE, scale), sub.material),
                 GLOSS: fm.with_source(fm.with_scale(GLOSS_TECHNIQUE, scale), sub.material),
             }
-            metal = sorted(kind for kind in parts if isinstance(kind, tuple))  # (METAL, grey), darkest first
-            for kind in [ART, *metal, DETAIL, GREY, GLOSS]:
-                if parts[kind]:
-                    name = fm.with_grey(METAL_TECHNIQUE, kind[1]) if kind in metal else names[kind]
-                    subs.append(carbin.SubSection(name, sub.lod, 4, sub.uv_transform, parts[kind]))
+            counts = dict.fromkeys(names, 0)
+            for kind, name in names.items():
+                for key in sorted(k for k in parts if k[0] == kind):
+                    indices = parts[key]
+                    subs.append(carbin.SubSection(name, sub.lod, 4, sub.uv_transform, indices))
+                    counts[kind] += len(indices) // 3
+            # conversion.convert still logs the legacy metal count.
             stats = report.setdefault(
                 f"{section.name}/{sub.material}",
                 {"triangles": 0, "metal": 0, "detail": 0, "grey": 0, "gloss": 0, "area": 0.0},
             )
-            stats["triangles"] += sum(len(v) for v in parts.values()) // 3
-            stats["metal"] += sum(len(parts[kind]) for kind in metal) // 3
-            for kind in metal:
-                greys = stats.setdefault("metal_greys", {})
-                greys[str(kind[1])] = greys.get(str(kind[1]), 0) + len(parts[kind]) // 3
-            stats["detail"] += len(parts[DETAIL]) // 3
-            stats["grey"] += len(parts[GREY]) // 3
-            stats["gloss"] += len(parts[GLOSS]) // 3
+            stats["triangles"] += sum(counts.values())
+            stats["detail"] += counts[DETAIL]
+            stats["grey"] += counts[GREY]
+            stats["gloss"] += counts[GLOSS]
             stats["area"] += area
         out.append(dataclasses.replace(section, subsections=subs))
     return out, report
