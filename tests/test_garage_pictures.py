@@ -198,6 +198,66 @@ def test_camera_front_right():
     assert top[1][0] < bottom[1][0]  # up is up
 
 
+def test_tone_holdout_excludes_tuning_families():
+    from tools.re import garage_tone_heldout as survey
+
+    names = ["unlicensed_bus", "audi_q7", "unlicensed_van", "audi_s5", "ford_gt"]
+    folds, holdout, unseen = survey.split(names)
+    assert folds.tolist() == [2, 0, 2, 0, 1]
+    assert holdout.tolist() == [True, False, True, True, True]
+    assert unseen.tolist() == [True, False, True, False, True]
+
+
+def test_tone_errors_use_identical_opaque_pixels_including_black():
+    from tools.re import garage_tone_heldout as survey
+
+    target = np.zeros((1, g.FIT_LEFT + 3, 4), np.uint8)
+    target[..., 3] = 255
+    bright = np.full_like(target, 255)
+    partial = target.copy()
+    partial[0, -1, 3] = 191
+    bright[0, -1, :3] = 0
+    rows = survey.errors(target, {"bright": bright, "partial": partial}, g.Image.from_array(target))
+    assert rows["bright"][-1] == 2
+    assert rows["bright"][0] == 1
+    assert rows["bright"][1] == 5 / 8  # four V percentiles and white, identical saturation
+    assert rows["partial"][:2] == [0, 0]
+
+
+def test_shadow_profile_excludes_panel_and_clipped_samples():
+    from tools.re import garage_tone_heldout as survey
+
+    alpha = np.zeros((g.PANEL[3] + 4, 3), np.uint8)
+    alpha[: g.PANEL[3]] = 255
+    alpha[-4:, 0] = [250, 128, 0, 0]
+    alpha[-4:, 1] = [255, 0, 255, 64]
+    alpha[-4:, 2] = [191, 32, 0, 0]
+    values = survey.profile(alpha)
+    np.testing.assert_allclose(values[:, 0], [128 / 255, 0, 0])
+    assert values[0, 1] == 64 / 255
+    assert np.isnan(values[1:, 1]).all()
+    assert np.isnan(values[:, 2]).all()
+
+
+def test_shadow_control_ignores_the_entire_test_fold():
+    from tools.re import garage_tone_heldout as survey
+
+    profiles = np.array([[[1], [1]], [[0.8], [1]], [[0.2], [np.nan]]])
+    predicted = survey.median_profiles(profiles, np.array([0, 0, 1]))
+    np.testing.assert_allclose(predicted[:, :, 0], [[0.2, 0], [0.2, 0], [0.9, 1]])
+
+
+def test_albedo_control_has_unit_exposure_and_no_lighting():
+    from tools.re import garage_tone_heldout as survey
+
+    paint = cr.Paint.flat((125, 30, 15))
+    scene = _scene([(_quad(-1, 1, 0, 1, 0), 0)], [cr.Material("paint", None, np.zeros(3), paint=paint)])
+    frame = cr.rasterize(scene, cr._View(scene, cr.Camera(0, 0, 3), 80, 40))
+    rgba = survey.albedo(scene, frame)
+    assert rgba[20, 40].tolist() == [125, 30, 15, 255]
+    assert not rgba[0, 0].any()
+
+
 def test_glass_shows_what_is_behind():
     """A glass pane half in front of a red panel: through the glass the panel shows,
     darker; beside it the glass alone is partly transparent; the panel alone is opaque."""

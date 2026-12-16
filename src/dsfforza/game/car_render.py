@@ -91,9 +91,9 @@ class Shading:
     paint: bool = False  # DSF's paint program instead (_shade_paint), its terms from Material.paint
 
 
-# TODO(fit, #550): the garage picture's light, materials and tone below (SHADING through
-# SHADOW_ALPHA, the shadow's footprint, the base colours, picture_paint's low-power floor, the
-# occlusion gain and the rasteriser's interior biases) are fitted, not derived.
+# TODO(fit, #550): studio light, tone and material responses. On 132 pictures outside
+# tuning, RGB MAE beats DAY_LIT (.20927 vs .23128) but tone MAE loses (.21680 vs
+# .19101). See tools/re/garage_tone_heldout.py and research/gui-assets.md, "Tone validation".
 # Tone calibrated against the vanilla garage pictures (research/gui-assets.md, "Tone"):
 # renders of 10 vanilla cars with saturated paint, from the vanilla archive with the
 # palette entry of the picture's hue, matched to their pictures by the brightness
@@ -128,6 +128,8 @@ KEY_LIGHT = (-0.5, 0.55, 0.55)  # towards the light, car frame before the camera
 KEY_POWER = 0.96
 SKY_AMBIENT, GROUND_AMBIENT = 0.62, 0.007
 EXPOSURE = 0.85
+# TODO(fit, #550): below the car, alpha MAE .35018 vs .03813 for a held-out median
+# profile on 142 cards (research/gui-assets.md, "Tone validation").
 SHADOW_ALPHA = 0.75
 
 
@@ -456,13 +458,14 @@ class Paint:
         return c2[None] + f[:, None] * (c3 - c2)[None]
 
 
-DEFAULT_PAINT_SRGB = (150, 20, 20)  # a car without a palette; TODO(fit, #550): chosen
+# TODO(fit, #550): GPCH 14/26's materials have two tints. No flat no-palette red is established.
+DEFAULT_PAINT_SRGB = (150, 20, 20)
 
 
 def picture_paint(c2, c3, power: float, bias: float, metallic: bool) -> Paint:
     """The palette entry as the vanilla garage pictures show it. An entry with a
-    fresnel power of 1 or more (the usual dark colour 2, lighter colour 3 at the
-    edges: the Volt's red) is mixed by the view angle as the shader does; the
+    Fresnel power of at least LOW_POWER_FLOOR and bias at most LOW_POWER_BIAS
+    (e.g. the Volt's red) is mixed by the view angle as the shader does; the
     pictures show its colour 2 with lighter edges. Taken literally, an entry
     with a low power or a high bias shows colour 3 almost everywhere, near black
     for most of them, but the vanilla pictures of such colours (370Z blue, power
@@ -474,7 +477,9 @@ def picture_paint(c2, c3, power: float, bias: float, metallic: bool) -> Paint:
     return Paint(tuple(c2), tuple(c3), power, bias, metallic)
 
 
-LOW_POWER_FLOOR, LOW_POWER_BIAS = 2.0, 0.05  # TODO(fit, #550)
+# TODO(fit, #550): GPCH 26 uses c44 and c42 unchanged (PixelShader.hlsl:337).
+# These picture overrides have no counterpart in the in-game paint shader.
+LOW_POWER_FLOOR, LOW_POWER_BIAS = 2.0, 0.05
 
 
 def paint_colour(stream, full, index: int | None = None) -> Paint:
@@ -899,7 +904,9 @@ def _build_scene(
             kind = "textured"
         key = (uid, kind)
         if key not in mat_index:
-            base = {  # TODO(fit, #550): the untextured classes' colours are chosen
+            # TODO(fit, #550): GPCH 41/104/66 sample the diffuse map's red channel.
+            # These fallback colours (always used for studio chrome) are chosen.
+            base = {
                 "paint": paint_lin,
                 "metallic": paint_lin,
                 "trim": np.array([0.02, 0.02, 0.022]),
@@ -1044,6 +1051,7 @@ def _linear_to_srgb(c):
 TILE = 16  # largest tile side, pixels
 # TODO(fit, #550): the three depth biases are chosen to hide the cockpit's copy of the shell and
 # panel undersides; how the game keeps the interior entry behind the exterior isn't decoded.
+# The Carlton's interior still wins on 272/278 plate pixels (research/render-compare.md, #320).
 BACK_FACE_BIAS = 4e-4  # relative depth: about 2 mm at the camera's distance
 INTERIOR_BIAS = (2e-3, 3e-2)  # behind glass, elsewhere: about 1.3 cm and 20 cm
 INTERIOR_LENS_BIAS = 0.5  # behind lamp glass (kind "lens"): the interior loses to any exterior surface
