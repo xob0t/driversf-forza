@@ -1,18 +1,20 @@
-"""The release zip: the code, the prebuilt dsfcars.asi and the install.cmd launcher.
+"""The release zip: the code, the prebuilt dsfcars.asi and dsff_accel.dll, and the install.cmd launcher.
 
     uv run dsff package --asi out/asi/dsfcars.asi --version v1.2.0 --out dist
 
-.github/workflows/release.yml runs this after building the plugin. The zip holds the
-git-tracked files a player's install needs (the Python package, pyproject.toml and
-uv.lock, tools/install.ps1, the registration Lua, the car lists, the launcher) plus:
+.github/workflows/release.yml runs this after building the plugin and native accelerator.
+The zip holds the git-tracked files a player's install needs (the Python package,
+pyproject.toml and uv.lock, tools/install.ps1, the registration Lua, the car lists,
+the launcher) plus:
 
     plugin/dsfcars.asi, plugin/dsfcars.ini, plugin/dsfcars.build.json
+    plugin/dsff_accel.dll, plugin/dsff_accel.build.json
     assets/PUT-YOUR-FORZA-ISOS-HERE.txt
 
 Nothing from the game or Forza, and no third-party binaries: DriverNGHook, the ASI
 loader and vgmstream are downloaded at install time, pinned by version and SHA-256
 (src/dsfforza/build/thirdparty.py). `uv run dsff install` in the unzipped folder uses
-plugin/dsfcars.asi (src/dsfforza/build/install.py).
+plugin/dsfcars.asi and plugin/dsff_accel.dll (src/dsfforza/build/install.py).
 """
 
 from __future__ import annotations

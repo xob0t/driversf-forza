@@ -191,7 +191,7 @@ if (Test-Path -LiteralPath $hereAccel) {
         "skip out\accel\dsff_accel.dll (tools\accel differs from main; run .\tools\accel\build.ps1)"
     }
 } else {
-    "note: out\accel\dsff_accel.dll not found in main checkout; run .\tools\accel\build.ps1 (or uv run dsff install builds it automatically)"
+    "note: out\accel\dsff_accel.dll not found in main checkout; run .\tools\accel\build.ps1 to build it (~5x faster car conversion)"
 }
 
 # Derived data (only missing files; reads the game folder, $env:DSF_GAME_DIR or

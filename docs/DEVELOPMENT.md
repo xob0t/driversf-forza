@@ -38,9 +38,9 @@ The Python package is `src/dsfforza/` (`formats/`, `convert/`, `build/`,
 - `DSF_GAME_DIR`: the game folder (the one with `Driver.exe`). Every tool
   reads it; there is no built-in default.
 - Visual Studio 2022 Build Tools with the C++ workload, to build `dsfcars.asi`
-  (a checkout has no prebuilt plugin; a release zip does) and the native x64
-  conversion accelerator `dsff_accel.dll` (optional, ~5x faster than the pure
-  Python fallback; `dsff install` builds it automatically when MSVC is present).
+  and the native x64 conversion accelerator `dsff_accel.dll` (a checkout has no
+  prebuilt binaries; a release zip ships both under `plugin/`, and `dsff_accel.dll`
+  is optional with a ~5x slower pure-Python fallback).
 
 ## Build and install: `dsff install`
 
@@ -63,10 +63,7 @@ loader present or downloadable, another mod's bootstrap.lua), prepare
 (`out/asi/dsfcars.asi`, rebuilt with `tools/asi/build.ps1 -Test` when
 `out/asi/dsfcars.build.json` doesn't match the sources and Visual Studio
 Build Tools are installed, else used as it is; a release uses its
-bundled `plugin/dsfcars.asi`), accelerator (`out/accel/dsff_accel.dll`,
-rebuilt with `tools/accel/build.ps1` when missing or stale and Visual Studio
-Build Tools are installed, else warns and falls back to pure Python; a release
-uses its bundled `plugin/dsff_accel.dll`), build and pack (`port_batch build --packages`
+bundled `plugin/dsfcars.asi`), build and pack (`port_batch build --packages`
 into `out/build.new`, renamed to `out/build` when it finishes), install (save
 backup, then `tools/install.ps1`, which installs the plugin and the Lua and hands
 `out/build/packages` to the car manager). The install replaces no game file;
@@ -192,7 +189,8 @@ Options and the other modes (VM, host): `research/in-game-tests.md`.
 
 `.github/workflows/release.yml` runs on a pushed `v*` tag: it builds
 `dsfcars.asi` (`tools/asi/build.ps1 -Test -NoRun`: the offline test is
-compiled, not run, as CI has no `Driver.exe`), runs `uv run python -m tests
+compiled, not run, as CI has no `Driver.exe`) and `dsff_accel.dll`
+(`tools/accel/build.ps1`), runs `uv run python -m tests
 --ci`, packages the zip (`uv run dsff package`, `src/dsfforza/build/package.py`)
 and attaches it to a draft GitHub Release. `gh workflow run release.yml --ref
 <branch>` runs the same steps and uploads the zip as a workflow artifact
@@ -254,6 +252,7 @@ not include a "Known issues" section.
 The zip holds the git-tracked files a player's install needs (the package,
 `pyproject.toml`, `uv.lock`, `tools/install.ps1`, the registration Lua, the car
 lists, `install.cmd` and `tools/release/launcher.ps1`), the built
-`plugin/dsfcars.asi` with its ini and `dsfcars.build.json`, and an `assets/`
+`plugin/dsfcars.asi` with its ini and `dsfcars.build.json`, the built
+`plugin/dsff_accel.dll` with `dsff_accel.build.json`, and an `assets/`
 folder that holds only `PUT-YOUR-FORZA-ISOS-HERE.txt`. Check what
 goes in with `uv run dsff package --list --version x`.

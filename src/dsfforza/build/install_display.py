@@ -22,7 +22,6 @@ STAGES = (
     ("preflight", "Preflight"),
     ("prepare", "Prepare"),
     ("plugin", "Plugin"),
-    ("accel", "Accelerator"),
     ("build", "Build cars"),
     ("pack", "Pack"),
     ("install", "Install"),
