@@ -129,8 +129,8 @@ KEY_LIGHT = (-0.5, 0.55, 0.55)  # towards the light, car frame before the camera
 KEY_POWER = 0.96
 SKY_AMBIENT, GROUND_AMBIENT = 0.62, 0.007
 EXPOSURE = 0.85
-# TODO(fit, #550): the old world-space floor remains in comparison views and
-# the frozen survey control. It lost to the held-out profile (.35018 vs .03813).
+# TODO(fit, #550): the old world-space floor remains available through shade() and
+# serves as the frozen survey control. It lost to the held-out profile (.35018 vs .03813).
 COMPARE_SHADOW_ALPHA = 0.75
 
 # Garage only. Horizontal and vertical offsets, Gaussian radius, peak alpha

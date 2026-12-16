@@ -221,7 +221,8 @@ alpha, translate and composite black behind the straight-alpha render,
 then run the usual crop, glyph clearance, area filter and overflow fit.
 No reference contour is used for prediction. This includes side falloff
 and columns without a visible edge. The metric only tests the strip below
-the panel. Comparison views retain their world-space floor.
+the panel. The old world-space floor remains available through `shade()`
+and serves as the frozen survey control (`render_compare` disables shadows).
 
 The different shadow changes the tight crop and hence resampling. First
 reproduce the original .35018 / .13523 / .03813 controls. Then require
@@ -232,7 +233,7 @@ same set for each column below, including the first pixel.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 0 | 35 | .36538 | .13184 | .03512 | .03940 |
 | 1 | 33 | .33921 | .13812 | .03754 | .03901 |
-| 2 | 11 | .38003 | .12725 | .03338 | .03809 |
+| 2 | 11 | .38003 | .12725 | .03337 | .03809 |
 | 3 | 43 | .34026 | .13802 | .04153 | .05098 |
 | 4 | 20 | .35444 | .13741 | .03978 | .04826 |
 | All | 142 | .35129 | .13560 | .03815 | .04396 |
@@ -295,7 +296,7 @@ effect of averaging highlights and dark texels on saturation.
 Keep entry zero, the frozen studio, each fold's placement and the same
 rasterized frame. Substitute `Paint` for `picture_paint` to pass through
 power and bias. On the 46 affected cards, mean RGB / tone errors change
-from .23651 / .22951 to .20229 / .22014. RGB improves on 28, tone on
+from .23651 / .22950 to .20229 / .22014. RGB improves on 28, tone on
 22 with one tie. RGB improves in every fold on average. Tone regresses
 in fold 2 (.16179 to .17118 on eight cards) and fold 4 (.20219 to .20251
 on nine). Restricting the comparison to the 34 affected cards outside
