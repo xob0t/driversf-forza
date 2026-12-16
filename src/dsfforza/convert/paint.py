@@ -426,7 +426,7 @@ _DSF_AMB_HALF = float(np.array([0.147, 0.170, 0.200]) @ REC709)
 # median 0.600 (mean 0.610, range 0.539..0.650); FH1 Colorado TimeOfDayA.xml (SunColor *
 # SunColorMult) gives 0.601 at 15:00 (sun_y 0.760, matching ClearDay's 0.760), 0.592 at 12:00,
 # minute-sampled 10:00..16:00 median 0.597, and minute peak 0.661 at 13:42. On the tested LOD 1
-# body meshes across 12 headings at ClearDay sun elevation, D . REC709 <= 0.693 < 1 even at
+# body meshes across 12 headings at ClearDay sun elevation, D . REC709 < 0.694 < 1 even at
 # the 13:42 peak, so B2 = SpecularAmount2 * FORZA_SUN_LUM * (R.L)^p2 * D cancels vertex SH d,
 # SHBTransitionLo/Hi (0.2/0.8), and PaintScale identically in the tested outdoor domain.
 FORZA_SUN_LUM = 0.60

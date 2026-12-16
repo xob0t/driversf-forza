@@ -696,9 +696,9 @@ Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probe
   `fh1/NIS_370Z_10` (16,475 verts), `fm4/NIS_370Z_10` (16,475 verts), and `fh1/TVR_Sagaris_05`
   (9,653 verts; raw SH bytes unpacked in `[T0, T1, T2, T3]` order as fetched by the vertex
   shader, i.e. positive DC `T0` in channel 0) across 12 evenly spaced headings at ClearDay sun
-  elevation `sun_y = 0.760` gives `max(d) = 1.046..1.050`, so `max(D · REC709)` is `0.502..0.507`
+  elevation `sun_y = 0.760` gives `max(d) = 1.046..1.050`, so `max(D · REC709)` is `0.501..0.507`
   for white `S = (0.60, 0.60, 0.60)`, `0.621..0.624` for FH1 15:00 `S = (0.728, 0.590, 0.331)`,
-  and **`0.690..0.693`** even at FH1's 13:42 peak (`S_lum = 0.6608`), strictly below `1.0` on
+  and **`0.690..0.694`** even at FH1's 13:42 peak (`S_lum = 0.6608`), strictly below `1.0` on
   100% of tested vertices. Whenever `D · REC709 <= 1` (`D = k S` with scalar
   `k = d × smoothstep(t)`), `min(1, D · REC709) = k S_lum`, giving the exact vector identity
   ```text
@@ -731,6 +731,8 @@ Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probe
   - **370Z silver (`1, 6 / 6, 4`, `PaintScale 0.7`)**: `0.1063 / 1.640` (`R² = 0.411`).
   - **Focus RS500 matte black (`8, 12 / 40, 4`, `PaintScale 0.3`, `FresnelScalar 0`)**:
     `0.6440 / 1.589` (`R² = 0.359`; old fit inflated to `1.846 / 5.333` via `0.5 / 0.3`).
+  - **AUD_R8GT_11 satin silver (`2.5, 0.5 / 0.5, 4`, `PaintScale 0.87`)**:
+    `0.1612 / 0.773` (`R² = 0.794`; old fit compressed to `0.0398 / 1.083`).
   - **KEN_T440_12 #4 (`20, 8 / 4, 4`, `PaintScale 1.1`)**: `1.3017 / 7.619` (`R² = 0.945`;
     old fit compressed to `0.252 / 7.333` via `0.5 / 1.1`).
   - **DOD_Dart_68 #1 (`1, 4 / 10, 120`)**: `0.0635 / 3.480` (`R² = 0.670`; old weighted power
@@ -744,8 +746,8 @@ Recovering the missing scene terms from both retail XEXs, disc XMLs, `.sh` probe
     default lobe parameters; `2,310 / 2,382 = 97.0%` also keep `PaintScale = 0.5`), DSF's single
     lobe captures `86.9%` of the combined target's linear variance (`R² = 0.869`); on
     `B3`-dominated finishes (`370Z` silver `R² = 0.411`, `Focus RS500` `R² = 0.359`), `59–64%`
-    of the combined target's variance lies along `+Y` orthogonal to DSF's sun lobe and cannot be
-    represented without a second sky-aligned lobe.
+    of the combined target's linear variance remains unexplained by DSF's single sun-aligned
+    lobe (reflecting the mismatched `B3` sky-axis lobe and ambient/directional weighting).
 
 ### Broad-highlight roster check
 
