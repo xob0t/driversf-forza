@@ -89,9 +89,13 @@ PARAMS: dict[int, Param] = {
     364: Param("rev_limit_band", "x idle", 0.2, "S: gearbox E[0x15]"),
     365: Param("launch_ramp", "?", 100, "S: launch/burnout assist"),
     366: Param("p366", "0..1", 0.2, "S: FUN_008B2DF0 (1 - p366) x 0.8; D: rises with model year"),
-    367: Param("tyre_long_stiffness", "game", 9000, "S: tyre model FUN_008B8110"),
+    367: Param(
+        "tyre_lat_stiffness", "game", 9000, "S: FUN_008B8110 lateral force = slip angle (+0x130) x p367 (x p517 rear)"
+    ),
     368: Param("tyre_grip", "game", 1080, "S: tyre force limit x load; D: r 0.95 with mass"),
-    369: Param("tyre_lat_stiffness", "game", 9000, "S: tyre model, x 4"),
+    369: Param(
+        "tyre_long_stiffness", "game", 9000, "S: FUN_008B8110 longitudinal force = slip ratio (+0x13C) x 4 p369 x 10"
+    ),
     371: Param("front_drive_share", "0..1", 0, "S: drive split (1 - p371) rear, p371 front; D: 1 on every FWD car"),
     376: Param("tyre_mu_slip_scale", "m/s", 10, "S: mu = p376 p378 / (p376 + slip) + p377"),
     377: Param("tyre_mu_sliding", "x", 0.9, "S: see p376"),
@@ -104,7 +108,7 @@ PARAMS: dict[int, Param] = {
     508: Param("damper_rebound_scale", "x", 2, "S: damper force when extending"),
     509: Param("aero_drag", "game", 0, "S: force -= p509 v^2 (spec printer)"),
     516: Param("shift_time", "s", 0.2, "S: gearbox E[0x1D] = p516 x 25 frames"),
-    517: Param("tyre_long_scale", "x", 1, "S: tyre model, one axle"),
+    517: Param("tyre_rear_lat_scale", "x", 1, "S: FUN_008B8110 multiplies p367 on the rear wheels (+0x15C = 0)"),
     522: Param("torque_at_idle", "x peak", 0.6, "S: torque curve value at p40"),
     523: Param("torque_at_redline", "x peak", 0.75, "S: torque curve value at p42"),
     524: Param("torque_peak_position", "0..1", 0.45, "S: (rpm - p40) / (p42 - p40) where torque = p18"),

@@ -31,6 +31,14 @@ def test_exe_defaults():
     assert H.RECORD.pack(239, H.FILL, H.EXE_DEFAULTS[239])[4:] == (1).to_bytes(4, "little")
 
 
+def test_tyre_stiffness_names():
+    # FUN_008B8110 (research/handling.md, "Drive force, drag and coasting", #517): the slip
+    # ratio's force takes 4 x p369, the slip angle's p367, times p517 on the rear wheels.
+    assert H.name(369) == "tyre_long_stiffness"
+    assert H.name(367) == "tyre_lat_stiffness"
+    assert H.name(517) == "tyre_rear_lat_scale"
+
+
 def test_value_reads_the_exe_default():
     params = {0: 1500.0, 526: 1.2}
     assert D.value(params, 526) == 1.2
