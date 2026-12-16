@@ -301,20 +301,22 @@ class Dash:
         return self.resolve(self.S[idx])
 
     def number(self, key: str) -> float:
-        """Read a numeric UIContract property using its BGF key type nibble: FM4 0x82d3aa80
-        masks property hashes to 27 bits and stores the type in (key >> 27) & 0xF (top >> 3):
-        1 = signed int32 (GetLong_inner 0x82354f70), 3 = float32 (GetFloat_inner 0x822e4568)."""
+        """Read a numeric UIContract property using its 3-bit BGF key type tag: FM4 loader
+        0x82aa6df4..0x82aa6e1c and FH1 0x82f2683c..0x82f26864 shift file bits 27..29 into
+        runtime bits 2..4, and the numeric getters mask 0x1c (kind = (top >> 3) & 7):
+        1 = signed int32 (GetLong_inner 0x82354f70, tag 4),
+        3 = float32 (GetFloat_inner 0x822e4568, tag 12)."""
         v = self.field(key)
         if not v:
             return 0.0
         top, raw = v
-        kind = (top >> 3) & 0xF
+        kind = (top >> 3) & 0x7
         if kind == 1:
             return float(struct.unpack(">i", raw)[0])
         if kind == 3:
             y = f32(raw)
-            return 0.0 if math.isnan(y) else y
-        return float(u32(raw))
+            return y if math.isfinite(y) else 0.0
+        return 0.0
 
     # -- control
     def set_slide(self, comp: int, name: str, frac: float | None = None, t: float | None = None):
@@ -425,10 +427,13 @@ class Dash:
         if sl is not None and self.behaviours.get(sl) == "SHIFT_LIGHTS":
             # Confirmed-static (FM4 CDigitalGauge::Update 0x82369a38..0x82369a88 + CShiftLights::SetProgress
             # 0x826373c8; FH1 0x826ae994..0x826ae9e0 + 0x827d82b0): frac = rpm / (0.9 * redline);
-            # > 1.0 plays FLASH, <= 1.0 scrubs PROGRESS at frac.
+            # > 1.0 plays looping FLASH over wall-clock time, <= 1.0 scrubs PROGRESS at frac.
+            # TODO(fit, #506): FLASH is a looping wall-clock animation with per-scene phase (e.g.
+            # FER_F50GT_96 peaks at 200/300 ms, PAN_050_Abruzzi_11 dips at 125/250 ms); choosing
+            # a single static snapshot timestamp (t=150 ms) is not derived from the XEX.
             shift_ref = redline if redline and redline > 0 else tmax
             frac = rpm / (SHIFT_LIGHTS_REDLINE_FRAC * shift_ref) if shift_ref > 0 else 0.0
-            if frac > 1.0 and self.set_slide(sl, "FLASH", frac=0.5):
+            if frac > 1.0 and self.set_slide(sl, "FLASH", t=150.0):
                 self.log.append(f"METER_SHIFT_LIGHTS -> {self.ename(sl)} FLASH (frac {frac:.3f})")
             else:
                 self.set_slide(sl, "PROGRESS", frac=frac)
@@ -1518,7 +1523,9 @@ def _text_geometry(scale: float, ox: float, oy: float, dash: Dash, m, text, o, v
         # vt[+0x3c] = header[9] (hhea_ascender), vt[+0x40] = header[10] (hhea_descender),
         # vt[+0x48] = header[12] (units_per_em). Baseline offset in Y-up Anark coordinates:
         # valign 0 (top) = -asc, 1 (middle) = -0.5 * (asc + desc), 2 (bottom) = -desc.
-        em = float(hdr[12]) if hdr[12] > 0 else float(getattr(font, "em", 1.0))
+        em = float(hdr[12]) if hdr[12] > 0 else float(getattr(font, "em", 0.0))
+        if em <= 0:
+            em = 2048.0  # production loader fallback (formats/anark.py:load_font)
         asc = float(hdr[9]) / em
         desc = float(hdr[10]) / em
     else:

@@ -727,7 +727,7 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    watertight zipper-triangulated row runs (`cell_runs`, `run_outline`, `zipper`)
    and convex-hull whole segments (`_segment_labels`, `bar_segments`) for shift
    lights/segmented bars, avoiding static detail (`static_detail`). Up to 16
-   k-means (12-colour) sequence columns; `v = 0.505 - 0.5 × rpm / redline`.
+   k-means (12-colour) sequence columns; `v = (0.5 + 0.5 / 512) - min(BAR_MAX, 0.5 × rpm / redline)`.
 5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
    Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
@@ -781,9 +781,10 @@ out cracks/gaps).
 
 ### Derived display rules (#506, confirmed-static; confirmed-runtime)
 
-Static RE of `Driver.exe` 1.04, Forza FM4/FH1 XEX (`out/re3b`), 30 `.dt` vector
-fonts, and all 415 cached `.bgf` dash scenes replaced seven fitted/guessed rules
-in `digital_dash.py` and `dash_scene.py`:
+Static RE of `Driver.exe` 1.04, Forza FM4/FH1 XEX (`out/re3b`), 28 directly
+loadable `.dt` vector fonts (30 cached `.dt` files including 2 comparison
+fixtures), and all 415 cached `.bgf` dash scenes replaced seven fitted/guessed
+rules in `digital_dash.py` and `dash_scene.py`:
 
 1. **sRGB sampler flag (`DDS_CAPS_SRGB = 0x8000`):** `Driver.exe`
    `parse_dds_header` (`0xbc017e`) reads `DDS_HEADER.dwCaps & 0x8000` (offset
@@ -796,28 +797,39 @@ in `digital_dash.py` and `dash_scene.py`:
    `157 -> 165.4`, `224 -> 222.1`, `255 -> 231.8`), removing
    `DISPLAY_MEAN_LUMINANCE` (48) and `DISPLAY_PEAK_LUMINANCE` (160) (which
    previously dimmed 305/415 scenes, down to `0.210×` on `fh1/SUB_WRXSTi_11`).
-2. **BGF property type (`Dash.number()`):** FM4 `0x82d3aa80` masks Anark
-   property hashes to 27 bits (`clrlwi r11, r11, 5`) and stores the value type
-   in `(top >> 3) & 0xF`: `1` = signed `int32` (`GetLong_inner` `0x82354f70`),
-   `3` = `float32` (`GetFloat_inner` `0x822e4568`). Verified across all 415/415
-   cached scenes (0 mismatches).
+2. **BGF property type (`Dash.number()`):** FM4 loader (`0x82aa6df4..0x82aa6e1c`)
+   and FH1 (`0x82f2683c..0x82f26864`) move file bits 27–29 into runtime bits 2–4,
+   and both games' numeric getters mask `0x1c` (`kind = (top >> 3) & 7`): `1` =
+   signed `int32` (`GetLong_inner` `0x82354f70`, masked tag `4`), `3` = `float32`
+   (`GetFloat_inner` `0x822e4568`, masked tag `12`); non-numeric/non-finite
+   values return `0.0`. Verified across all 415/415 cached scenes (0 mismatches
+   across 2,905 numeric fields).
 3. **Shift lights (`SHIFT_LIGHTS_REDLINE_FRAC = 0.9`):** FM4
    `CDigitalGauge::Update` (`0x82369a38..0x82369a88`, `0.9` double at
    `0x820323a8`) + `CShiftLights::SetProgress` (`0x826373c8`) and FH1
    (`0x826ae994..0x826ae9e0`, `0.9` at `0x82043938`, `0x827d82b0`):
-   `frac = rpm / (0.9 * redline)`; `> 1.0` plays `FLASH` (`0 -> 100 -> 0`,
-   midpoint `frac = 0.5`), `<= 1.0` scrubs `PROGRESS` at `frac`. In
-   `digital_dash.build_plan()`, `METER_SHIFT_LIGHTS` scrubs `PROGRESS` at
-   `rpm / (0.9 * redline)` (clamped to `1.0` so lights stay lit cleanly up to
-   redline without blinking). Affects 119/415 scenes.
+   `frac = rpm / (0.9 * redline)`; `> 1.0` plays the looping `FLASH` slide over
+   wall-clock time, `<= 1.0` scrubs `PROGRESS` at `frac`. Affects 119/415
+   scenes (all 119 carry both slides). Choosing a single static snapshot frame
+   of `FLASH` (currently `t = 150 ms` in `dash_scene.apply_state()`) and
+   clamping `digital_dash.build_plan()` to `PROGRESS` at `1.0` (which leaves
+   `FLASH`-only lamps such as `LOT_EvoraType124_10` unlit because DSF's
+   `g_fDigiData` cannot blink over time) remain explicitly open under
+   `TODO(fit, #506)`.
 4. **Vector font concave curves (`_glyph_triangles`, `_rasterize_curves_batch`):**
    FM4 Xenos VS `0x82216220` computes `pos.x = abs(x)` and
-   `sign = (x > 0) - (x < 0)`; PS `0x82215f00`/`0x822166c8` fills where
-   `(u^2 - v) * sign <= 0`. Previously `_glyph_right()` dropped all `x < 0`
-   triangles, omitting concave inner counters across 409/415 scenes (`dg1`/`dg3`
-   digits). `_glyph_triangles()` now uses `abs(x)` and tags `kind = 0` (solid),
-   `+1` (convex `u^2 - v <= 0`), and `-1` (concave `u^2 - v >= 0`, dropping
-   pure-exterior AA fins where all 3 vertices satisfy `v - u^2 >= 0`).
+   `sign = (x > 0) - (x < 0)`. Both PS variants evaluate signed `u^2 - v`:
+   `0x822166c8` computes antialiased coverage and `0x82215f00` executes
+   `kill_gt c255.x, r0.x`. Previously `_glyph_right()` dropped all `x < 0`
+   triangles, omitting concave inner counters across **172/415** scenes using
+   `dg1`/`dg3` (**174/415** including other fonts with genuine varying-`u`
+   concave triangles; 409/415 reference fonts with retained `x < 0` triangles,
+   though `dg2`/`dg4`/`dg5` digits yield zero negative-curve coverage).
+   `_glyph_triangles()` now uses `abs(x)` and tags `kind = 0` (solid), `+1`
+   (convex `u^2 - v <= 0`), and `-1` (concave `u^2 - v >= 0`, dropping
+   pure-exterior AA fins where all 3 vertices satisfy `v - u^2 >= 0`), and
+   `_rasterize_curves_batch()` approximates exact shader execution via 4×4
+   supersampled coverage of `(u^2 - v) * sign <= 0`.
 5. **Vector font metrics (`_text_geometry`):** FM4 `VFont` vtable `0x820058dc`,
    `ComputeAlignOffset` (`0x8234c7d0..0x8234c980`), `VFont::DrawGlyph`
    (`0x82339e90`), and `Font::MeasureChar` (`0x823555bc..0x82355820`):
@@ -855,13 +867,16 @@ their full concave inner contours. Offline `render_compare diff` (`out/rc/digita
 confirms zero non-display changes across all 5 digital-dash cars and zero byte
 changes on analog control `FOR_MustangBOSS429_70`.
 
-**Remaining fitted rules in #506:** Undriven readouts in
+**Remaining fitted/open items in #506:** Undriven readouts in
 `dash_scene.apply_state()` (fuel/water/oil/odometer/clock — `g_fDigiData` carries
-rpm/speed/gear only, #513) and RPM-piece pixel-diff/cell/segment discretization
-thresholds (`LIT_DIFFERENCE`, `PIECE_SIZE`, `CELL_SHOWN`, `EDGE_SHOWN`,
-`SEGMENT_*`, `STATIC_*`, `CELL_BLUR`, `MAX_BAR_COLUMNS`, `PALETTE`), because
-113 `METER_TACH` scenes combine 350+ continuous rotating/sliding/scaling/UV-scroll
-mask tracks and 283 diffuse ramps occluded by textured static overlays.
+rpm/speed/gear only, #513), static `FLASH` shift-light frame selection and
+`FLASH`-only lamps (`LOT_EvoraType124_10`), Forza's `digital_gauge`
+render-target colour transfer, `_shown_box`'s `0.9` display-coverage threshold,
+and RPM-piece pixel-diff/cell/segment discretization thresholds
+(`LIT_DIFFERENCE`, `PIECE_SIZE`, `CELL_SHOWN`, `EDGE_SHOWN`, `SEGMENT_*`,
+`STATIC_*`, `CELL_BLUR`, `MAX_BAR_COLUMNS`, `PALETTE`), because 113 `METER_TACH`
+scenes combine 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks
+and 283 diffuse ramps occluded by textured static overlays.
 
 ### Dash textures with a side of 16 px or less (confirmed-static, 2026-11-19)
 

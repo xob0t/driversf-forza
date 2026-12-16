@@ -272,21 +272,26 @@ def test_bar_column_uv_bounds_and_dxt5_block_alignment():
     assert v_redline + 0.5 >= (y_lit + 1.0) / H  # at rpm = redline: safely inside lit half
 
 
-def test_dash_number_uses_contract_type_nibble():
+def test_dash_number_uses_contract_type_bits():
     import struct
 
     dash = object.__new__(ds.Dash)
-    # Type nibble (top >> 3) & 0xF: 1 = signed int32, 3 = float32 (FM4 0x82d3aa80 / 0x82354f70 / 0x822e4568).
+    # 3-bit type tag (top >> 3) & 7: 1 = signed int32, 3 = float32
+    # (FM4 0x82aa6df4 / FH1 0x82f2683c shift bits 27..29 -> bits 2..4; getters mask 0x1c).
     dash.contract = {
-        ds.F["TACH_MAX"]: (0x88, struct.pack(">i", 0x02000000)),  # large int >= 2^24
-        ds.F["SPEED_MAX"]: (0x8F, struct.pack(">i", -50)),  # negative signed int32
-        ds.F["OIL_TEMP_MIN"]: (0x98, struct.pack(">f", 1e-40)),  # tiny float whose u32 < 2^24
-        ds.F["OIL_TEMP_MAX"]: (0x99, struct.pack(">f", 260.5)),
+        ds.F["TACH_MAX"]: (0x88, struct.pack(">i", 0x02000000)),  # large int >= 2^24 (kind 1)
+        ds.F["SPEED_MAX"]: (0xC8, struct.pack(">i", -50)),  # bit 6 set -> still 3-bit kind 1
+        ds.F["OIL_TEMP_MIN"]: (0x98, struct.pack(">f", 1e-40)),  # tiny float whose u32 < 2^24 (kind 3)
+        ds.F["OIL_TEMP_MAX"]: (0xD8, struct.pack(">f", 100.0)),  # bit 6 set -> still 3-bit kind 3
+        ds.F["WATER_TEMP_MIN"]: (0x98, struct.pack(">f", float("inf"))),  # non-finite -> 0.0
+        ds.F["WATER_TEMP_MAX"]: (0xA8, struct.pack(">I", 12345)),  # non-numeric kind 5 -> 0.0
     }
     assert dash.number("TACH_MAX") == float(0x02000000)
     assert dash.number("SPEED_MAX") == -50.0
     assert abs(dash.number("OIL_TEMP_MIN") - 1e-40) < 1e-45
-    assert abs(dash.number("OIL_TEMP_MAX") - 260.5) < 1e-4
+    assert abs(dash.number("OIL_TEMP_MAX") - 100.0) < 1e-4
+    assert dash.number("WATER_TEMP_MIN") == 0.0
+    assert dash.number("WATER_TEMP_MAX") == 0.0
 
 
 def test_shift_lights_uses_redline_fraction_and_flash():
@@ -318,7 +323,7 @@ def test_shift_lights_uses_redline_fraction_and_flash():
     assert dash.comp_state[1] == (1, 1000.0)  # frac == 1.0 -> end of PROGRESS
 
     dash.apply_state(rpm=7201.0, redline=8000.0)
-    assert dash.comp_state[1] == (2, 300.0)  # frac > 1.0 -> FLASH midpoint (0.5 * 600 ms)
+    assert dash.comp_state[1][0] == 2  # frac > 1.0 switches to FLASH slide
 
 
 def test_vfont_concave_curves_and_header_metrics():
@@ -382,6 +387,13 @@ def test_vfont_concave_curves_and_header_metrics():
     tm, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, "?0", obj, {})
     assert abs((ts[0, 0, 0] - t0[0, 0, 0]) - 25.0) < 1e-4
     assert abs((tm[0, 0, 0] - t0[0, 0, 0]) - (10.0 / 14.0) * 100.0) < 1e-3
+    # Zero header[12] and zero font.em fall back to 2048 without ZeroDivisionError.
+    vf_zero = anark.VFont("zero", {ord("0"): g}, (*hdr[:12], 0, 32), 0)
+    vf_orig = vf
+    dash.assets.font = lambda _name: vf_zero
+    tz, _, _ = ds._text_geometry(1.0, 0.0, 0.0, dash, m, "0", obj, {})
+    assert tz.shape == t0.shape and np.isfinite(tz).all()
+    dash.assets.font = lambda _name: vf_orig
 
 
 # --- dash_scene.sample_bilinear -----------------------------------------------------------

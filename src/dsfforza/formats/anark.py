@@ -90,12 +90,11 @@ glyph records (40 bytes): u32 char, f32 advance (em), u16 0xffff, u16, u32 verte
 u32 vertex count, u32 first index, u32 triangle count, f32, f32 0, f32 1.
 .gpu: vertices (4 x f16: x, y in em with y up, u, v) then u16 indices. Character set of every DG
 font: space , - . / 0-9 : D N P R.
-Each glyph mesh has two halves: x > 0 is the glyph (drawn), x < 0 a mirrored complement inside
-the glyph box (not drawn here; purpose unknown). (u, v): flat triangles u = 0, v a 0..1 edge
-ramp (v = 0 on the outline); curve triangles (u, v) = (-1,1), (0,-1), (1,1): quadratic, inside
-where u*u - v <= 0. That rule is exact for the straight-edged LCD fonts (dg2, dg4, dg5); the
-curved ones (dg1, dg3) keep small artifacts in counters (not solved). The space glyph holds a
-large box: not drawn."""
+Each glyph mesh encodes curve sign in the sign of vertex x (confirmed-static from FM4 Xenos VS
+0x82216220 / PS 0x82215f00, 0x822166c8): position x is |x| and sign = (x > 0) - (x < 0). (u, v):
+flat triangles u = 0, v a 0..1 edge ramp (v = 0 on the outline); quadratic curve triangles have
+(u, v) = (-1,1), (0,-1), (1,1), filled where (u*u - v) * sign <= 0 (x > 0 convex, x < 0 concave).
+The space glyph holds a large box: not drawn."""
 
 from __future__ import annotations
 

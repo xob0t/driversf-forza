@@ -839,6 +839,7 @@ def _shown_spans(slots: list) -> list:
     return [tuple(s) for s in spans]
 
 
+# TODO(fit, #506): 0.9 row/column display-coverage threshold for trimming digit/gear boxes is fitted.
 def _shown_box(shown, rect, full: float = 0.9) -> tuple:
     """The part of `rect` (x0, x1, y0, y1, pixels of the `shown` mask) to keep on the
     display: ((x0, x1), (y0, y1)), first the rows at least `full` shown, then, in those,
@@ -1350,8 +1351,11 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         for rpm in steps:
             _rest_state(dash, tach_max)
             for key in meters:
-                # Confirmed-static (FM4 0x82369a38, FH1 0x826ae994): SHIFT_LIGHTS uses rpm / (0.9 * redline);
-                # clamped to 1.0 on PROGRESS so lights stay lit cleanly up to redline instead of blinking.
+                # Confirmed-static (FM4 0x82369a38, FH1 0x826ae994): SHIFT_LIGHTS uses rpm / (0.9 * redline),
+                # scrubbing PROGRESS for <= 1.0 and playing looping FLASH for > 1.0.
+                # TODO(fit, #506): DSF's g_fDigiData cannot blink over time; clamping to PROGRESS at 1.0
+                # leaves FLASH-only lamps (e.g. LOT_EvoraType124_10) unlit until a static illuminated
+                # state is derived from the authored FLASH tracks.
                 dash.progress(key, rpm / shift_ref if key == "METER_SHIFT_LIGHTS" else rpm / tach_max)
             frame_drawables.append([d for d in dash.drawables() if keep_rpm(d[-2])])
         _rest_state(dash, tach_max)
