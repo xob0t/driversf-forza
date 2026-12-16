@@ -87,11 +87,38 @@ class ClearCoat(unittest.TestCase):
     def test_sheen_from_the_metallic_lobes(self):
         solid, metallic = paint.shade(F50_RED), paint.shade(BLUE)
         self.assertEqual(solid["g_hSecondSpecularIntensity"], 0.0)
-        self.assertAlmostEqual(metallic["g_hSecondSpecularIntensity"], 0.3)
-        self.assertAlmostEqual(metallic["g_hSecondSpecularPower"], 66 / 13, places=2)
-        # The 370Z's silver file (SpecularAmount2 1, PaintScale 0.7): 0.3 x 1 / 13 x 0.5 / 0.7.
-        silver = paint.clear_coat(paint.FORZA_BODY | {"SpecularAmount2": 1.0, "SpecularPower2": 6.0, "PaintScale": 0.7})
-        self.assertAlmostEqual(silver["g_hSecondSpecularIntensity"], 0.3 / 13 * 0.5 / 0.7, places=3)
+        self.assertAlmostEqual(metallic["g_hSecondSpecularIntensity"], 0.4815, places=3)
+        self.assertAlmostEqual(metallic["g_hSecondSpecularPower"], 4.614, places=2)
+        # 370Z silver (SpecularAmount2 1, SpecularAmount3 6): lower sun lobe, broader power.
+        silver = paint.clear_coat(
+            paint.FORZA_BODY | paint.FORZA_METALLIC_BODY | {"SpecularAmount2": 1.0, "PaintScale": 0.7}
+        )
+        self.assertAlmostEqual(silver["g_hSecondSpecularIntensity"], 0.106, places=2)
+        self.assertLess(silver["g_hSecondSpecularPower"], metallic["g_hSecondSpecularPower"])
+
+    def test_sheen_is_independent_of_paint_scale(self):
+        # PaintScale multiplies diffuse (D + H) and both broad lobes (B2 + B3) equally.
+        base = paint.clear_coat(paint.FORZA_BODY | paint.FORZA_METALLIC_BODY | {"PaintScale": 0.5})
+        for ps in (0.3, 0.65, 1.3):
+            other = paint.clear_coat(paint.FORZA_BODY | paint.FORZA_METALLIC_BODY | {"PaintScale": ps})
+            self.assertEqual(other["g_hSecondSpecularIntensity"], base["g_hSecondSpecularIntensity"])
+            self.assertEqual(other["g_hSecondSpecularPower"], base["g_hSecondSpecularPower"])
+
+    def test_sheen_scales_linearly_with_both_amounts(self):
+        one = paint.broad_lobe(7.0, 6.0, 6.0, 4.0)
+        two = paint.broad_lobe(14.0, 6.0, 12.0, 4.0)
+        self.assertAlmostEqual(two[0], 2.0 * one[0], places=6)
+        self.assertEqual(two[1], one[1])
+
+    def test_sun_lobe_only_and_sky_lobe_only(self):
+        b2_only = paint.broad_lobe(7.0, 6.0, 0.0, 4.0)
+        both = paint.broad_lobe(7.0, 6.0, 6.0, 4.0)
+        b3_only = paint.broad_lobe(0.0, 6.0, 6.0, 4.0)
+        self.assertGreater(b2_only[0], 0.0)
+        self.assertLess(b2_only[0], both[0])
+        self.assertGreater(b2_only[1], 6.0)  # N.L_sun narrows B2 relative to (R.L)^p2 alone
+        self.assertGreater(b3_only[0], 0.0)
+        self.assertLess(b3_only[1], 1.5)
 
     def test_both_lobes_disabled_by_colour_file(self):
         body = {"SpecularAmount2": 0.0, "SpecularAmount3": 0.0}
@@ -222,8 +249,10 @@ class ColourSettings(unittest.TestCase):
         self.assertGreater(q["g_vec3TintColour2"][0], q["g_vec3TintColour3"][0])  # browner facing
         self.assertLess(q["g_fresnelpower"], 0.5)  # Forza's weight drops off just past facing
         self.assertEqual(q["g_fresnelbias"], 0.0)
-        # the lobes and PaintScale of the file: 0.3 x 13 / 13 x 0.5 / 0.65
-        self.assertAlmostEqual(q["g_hSecondSpecularIntensity"], 0.3 * 0.5 / 0.65, places=3)
+        # Sagaris has the Metallic.xml lobe amounts with PaintScale 0.65; PaintScale cancels.
+        metallic = paint.shade(BLUE)
+        self.assertEqual(q["g_hSecondSpecularIntensity"], metallic["g_hSecondSpecularIntensity"])
+        self.assertEqual(q["g_hSecondSpecularPower"], metallic["g_hSecondSpecularPower"])
 
     def test_two_tone_power_follows_forzas_curve(self):
         self.assertAlmostEqual(paint.two_tone_power(2.0, 0.0), 0.58, delta=0.05)
