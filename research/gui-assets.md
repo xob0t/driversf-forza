@@ -82,8 +82,9 @@ pitch 13°, distance 1.3 car lengths.
   highlight); SSIC shared textures read channel-packed (`tex.r * lerp(1, paint, tex.b)`,
   `lights.md`), local textures as colour; paint uses palette entry 0 ("Paint colour").
 - **Light & framing:** studio environment + upper-left key + normal-height ambient with
-  un-baked AO (`vertex sky / (0.25 + 0.55*(1+n_y)/2)`) + floor shadow; rendered at 1000x560,
-  fitted into `CAR_BOX` by right/bottom edges (vanilla medians 497, 242).
+  un-baked AO (`vertex sky / (0.25 + 0.55*(1+n_y)/2)`) + floor shadow; rendered at 1000x1000.
+  The projected aspect predicts height and right/bottom alignment, subject to glyph clearance
+  (see "Framing" below).
 
 #### Tone
 
@@ -401,19 +402,85 @@ Confirmed-static across all 142 vanilla garage pictures in `Install/gui.sp` (`uv
 
 ### Framing
 
-Measured (`vanilla_car_mask`, 142 vanilla vs 721 ported pictures; stays fitted `#551`):
+Garage framing is authored. The camera fit above found distances of 1.07 to 2.0 car
+lengths. For #551 run `uv run python tools/re/garage_framing_heldout.py` after
+`game_data prepare`. It writes the measurements and predictions for each picture
+to `out/framing/frames.csv` and checks the full fit against `CAR_FRAME`.
 
-| | vanilla (142) | ported (721) |
-| --- | --- | --- |
-| height, median (10th–90th pct) | 232 (211..244) | 225 (201..230) |
-| width | 400 (336..459) | at most 398 |
-| right edge | 497 (487..503) | 498 (497..498) |
-| bottom edge | 242 (235..249) | 244 (244..245) |
-| top edge | 9.5 (1..28) | 20 (14..43) |
+**Measurements.** Take one row per existing `Picture1` in vanilla `Install/gui.sp`
+(lowest spool ID for a shared picture). Measure the exclusive right and bottom
+edges and inclusive top of `vanilla_car_mask` against the filled v3 backdrop.
+Keep all 142, even the pictures rejected for backdrop recovery. In particular,
+the raised Sierra and boxy buggy score 0.7403 and 0.4500 IoU with the new framing.
+Their mismatch with the clean mesh still counts against the prediction.
 
-Vanilla height has the lowest CV (0.058 vs width 0.128, px/m 0.22), yet `CAR_BOX` predicts
-only 30/142 heights within 5 px (no box predicts most; vanilla cars were framed by hand,
-making garage-picture framing/look an authored domain). Ported cars come out ~3% smaller.
+Use `load_silhouette` and `coverage` on the original `dngvehicles.sp`, at the
+fixed production `VANILLA_CAMERA`. No camera is optimized against the test picture.
+`_View` fits a bounding sphere to the width. A square of the same width preserves
+the projection and includes its full vertical extent. The former 1000x560 window
+cut into 24 of 142 silhouettes. All rules below get the same uncut silhouettes
+to isolate the effect of placement.
+
+The glyphs obscure the left edge. As in the original audit, implied width is
+round(height times rendered aspect). This is a proxy and its error is correlated
+with height error. Six implied left edges even fall outside the image (Audi S5,
+Cadillac Eldorado, Ford RS200, Jeep Wrangler, Lamborghini Jalpa and Miura).
+IoU instead compares the placed silhouette directly to visible picture pixels
+at `x >= FIT_LEFT`, using the same nearest-neighbour resampling as the camera fit.
+The mask includes compression and shadow residuals and can miss low-contrast edges.
+
+| Pixels | 10th percentile | Median | 90th percentile |
+| --- | ---: | ---: | ---: |
+| Height | 211 | 232 | 244 |
+| Implied width | 335.2 | 399.5 | 458.4 |
+| Right | 487 | 497 | 503 |
+| Bottom | 235.1 | 242 | 248.9 |
+| Top | 1.1 | 9.5 | 28 |
+
+**Held-out validation.** Sort the 30 distinct prefixes before the first underscore
+in `Picture1` and assign them round-robin to five folds (35, 33, 11, 43, 20 cards).
+All variants stay together, including all `unlicensed_*`. Rebuild
+`_multi_maker_dxt5_ref` from training DDS blocks alone in each fold. Measure
+training boxes using the same alpha and RGB tests restricted to outside the panel
+or known anchors. Only evaluation uses the shared v3 backdrop. On all pictures
+the anchor method differs from v3 on five heights and five right edges, with
+identical bottoms. The largest height discrepancy is 69 px on the E-Type, whose
+roof reaches a region with few shared blocks. This motivates a robust estimator.
+
+- The old box fits 398 x 230 at (498, 244). The median box fits training medians
+  of width and height against training medians of right and bottom. Median height
+  removes the width limit apart from the card. Length replaces the constant height
+  with a Theil-Sen line on the mesh extent along z.
+- Aspect fits independent Theil-Sen lines for height, right and bottom on projected
+  width/height. Each slope is the median over distinct-aspect pairs and each
+  intercept the median residual. Fit on the other four folds for every prediction.
+  The final coefficients in code use all cards, rounded to eight decimal places.
+- Clearance uses the production fit. In descending integer widths, take the first
+  placement keeping the solid car inside the card with one pixel to spare and
+  to the right of all nontransparent glyph pixels on each covered row. The font
+  glyphs in their production cells are inputs. They can differ from alternate
+  art baked into vanilla pictures. The floor shadow does not determine scale.
+  Where it overflows, area-average the shadow-only right and bottom strips into
+  the remaining card margins, preserving every pixel in the fitted body box.
+
+Each error cell gives **median/mean absolute pixels (percent within 5/10 px)**,
+pooled over the 142 predictions. IoU gives median/mean. Overlap counts silhouettes
+touching badge or plate ink.
+
+| Rule | Height | Width | Right | Bottom | Top | IoU | Overlap |
+| --- | --- | --- | --- | --- | --- | --- | ---: |
+| Old box | 12/15.13 (21.1/42.3%) | 20/28.75 (15.5/24.6%) | 5/7.08 (57.0/87.3%) | 4/4.92 (64.1/90.1%) | 11/16.24 (17.6/47.9%) | 0.7205/0.7070 | 45 |
+| Median box | 12/14.89 (20.4/43.0%) | 20/28.17 (12.0/23.9%) | 5/7.03 (56.3/89.4%) | 4/4.89 (67.6/91.5%) | 9/14.31 (25.4/56.3%) | 0.7369/0.7194 | 49 |
+| Median height | 9/11.20 (27.5/57.0%) | 16/19.92 (13.4/29.6%) | 5/7.03 (56.3/89.4%) | 4/4.89 (67.6/91.5%) | 6/8.39 (44.4/75.4%) | 0.7603/0.7447 | 76 |
+| Length | 8/9.63 (33.1/63.4%) | 14/17.25 (20.4/36.6%) | 5/7.03 (56.3/89.4%) | 4/4.89 (67.6/91.5%) | 6/7.95 (46.5/72.5%) | 0.7661/0.7461 | 77 |
+| Aspect | 6/8.27 (43.7/73.2%) | 11/14.96 (31.0/47.2%) | 5/6.68 (59.2/90.1%) | 3/4.23 (71.8/95.1%) | 5/6.80 (55.6/81.7%) | 0.7839/0.7632 | 81 |
+| Aspect + clearance | 9/14.17 (31.7/51.4%) | 16/27.51 (24.6/34.5%) | 5/6.68 (59.2/90.1%) | 3/4.23 (71.8/95.1%) | 8/13.32 (40.8/56.3%) | 0.7546/0.7345 | 0 |
+
+The unrestricted aspect fit has the lowest height error but intersects lettering
+or badges on 81 cards. With clearance, mean error falls on all five measures
+against the old box. Heights within 5 px rise from 30 to 45 and within 10 px
+from 60 to 73. The remaining spread includes hand placement, camera differences
+and mesh mismatches. No per-model correction is applied.
 
 ### The table
 
@@ -426,7 +493,7 @@ making garage-picture framing/look an authored domain). Ported cars come out ~3%
 | backdrop panel `(1, 1, 470, 200)` | `PANEL` | **derived (`#552`)** | 142 vanilla pictures' opaque panel edges |
 | backdrop observed recovery: pixelwise median for all `cov >= 1` unmasked observations, explicit `alpha = 0` + coverage map for `cov == 0` | `recover_backdrop_from_masks`, `vanilla_backdrop_with_coverage` | **derived (`#552`)** | "Backdrop recovery"; replaced `FOG_FROM`, `FOG_BLEND`, `BACKDROP_TEXT_AREA` |
 | backdrop mask-fitting heuristics (`BACKDROP_SHADOW_PAD`, `BACKDROP_GLYPH_PAD`, fallback rects, `BACKDROP_FIT_RECALL`, RGB diff 15, IoU 0.88, DXT5 `min_makers`/`min_pics`) & compositor `_harmonic_fill` on `cov == 0` | `gui_assets.py` | fitted (`TODO(fit, #552)`) | `#552` |
-| car framing: fitted into `(100, 14, 498, 244)` by right/bottom edges | `CAR_BOX` | fitted (right/bottom near vanilla medians) | `#551` |
+| car framing by projected aspect with glyph clearance | `CAR_FRAME`, `_picture_fit` | authored, validated | "Framing" (#551), five grouped folds |
 | badge & plate glyphs at 1:1 in cells `(20, 51)` and `(20, 147)` | `BADGE_CELL`, `PLATE_CELL`, `compose_picture` | **derived (this audit)** | "Picture layout"; replaced `LOGO_BOX`/`PLATE_BOX` |
 | logo badge box 98 x 56 | `BADGE_BOX`, `badge_glyph` | **derived (this audit)** | "Badge glyphs"; replaced 58x58 square |
 | badge on cell bottom, plate centred on y 25, both centred across | `glyph_y`, `add_glyphs` | derived | vanilla glyph records |
@@ -450,9 +517,9 @@ making garage-picture framing/look an authored domain). Ported cars come out ~3%
 | one emblem: majority among enabled packages | `car_gui.generate` | tooling | plugin binds one texture |
 | picture paint: palette entry 0 | `paint_colour` | derived | `#402` (Sequence 1) |
 | camera yaw 36.5, pitch 13, distance 1.3 car lengths | `VANILLA_CAMERA` | derived | fitted to 24 vanilla pictures (IoU 0.75..0.94) |
-| field of view (bounding sphere fills width) | `_View` | tooling | scaled by `CAR_BOX`; distance sets perspective |
+| field of view (bounding sphere fills width) | `_View` | tooling | scaled by `_picture_fit`; distance sets perspective |
 | camera fit: grid, steps, masks (`FIT_LEFT` 135, alpha 200, diff 40) | `fit_camera`, `vanilla_car_mask`, `_vanilla_score` | tooling | measurement |
-| render 1000x560; car box at alpha 250 (shadow peaks `0.75*255`) | `RENDER_SIZE`, `render_car` | tooling | |
+| render 1000x1000; car box at alpha 250 (shadow peaks `0.75*255`) | `RENDER_SIZE`, `render_car` | tooling | |
 | geometry: clean exterior, rest-hub wheels, interior, no blur discs | `load_scene` | derived | `vehicle-model.md`, `wheel_clearance`, `#221` |
 | AO: converter sky term undone | `_shade` | derived | `vehicle-model.md` |
 | light, materials, environment, exposure, glass | `SHADING`, `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE`, `GLASS_*` | fitted (vanilla tone percentiles, "Tone") | `#550` |

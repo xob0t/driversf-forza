@@ -834,11 +834,12 @@ def badge_glyph(logo: Image) -> Image:
 # (unlicensed_big_rig has 417 interior pixels < 250; y = 200 and x = 470 are opaque only on
 # car overhangs: 43.81% and 40.19% respectively).
 PANEL = (1, 1, 470, 200)
-# Where the car goes: its box without the shadow fitted in, by the right and bottom edges.
-# TODO(fit, #551): the right and bottom edges are near vanilla's medians (the car of the 142
-# vanilla pictures: right 497, bottom 242), the left and top chosen; vanilla's cars are drawn
-# larger (median height 232 against 225 for the 721 ported pictures) and by no box rule found.
-CAR_BOX = (100, 14, 498, 244)
+# Height, right and bottom in pixels, each intercept + slope * solid aspect.
+# Theil-Sen, research/gui-assets.md "Framing". Five grouped folds, 142 cards:
+# median absolute height error 12 -> 9 px, mean silhouette IoU 0.7070 -> 0.7345.
+CAR_FRAME = ((287.26807429, -32.23130391), (476.30879332, 11.25485681), (263.03310660, -11.92279800))
+# Original backdrop search seed when no car pixels are observed.
+_BACKDROP_SEED = (100, 14, 498, 244)
 # The badge and the plate (research/gui-assets.md, "Picture layout"): every vanilla picture
 # shows its car's own vehicles_font badge and plate glyphs at 1:1, each placed in its 99 x 99
 # cell as the font places it (the record's x and y offsets). Matched pixel for pixel in the
@@ -1106,8 +1107,8 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
     shape = obs_car.shape
     ys = np.flatnonzero(obs_car.sum(axis=1) >= 5)
     xs = np.flatnonzero(obs_car.sum(axis=0) >= 5)
-    ty0_i, ty1_i = (int(ys[0]), int(ys[-1]) + 1) if len(ys) else (CAR_BOX[1], CAR_BOX[3])
-    tx1_i = int(xs[-1]) + 1 if len(xs) else CAR_BOX[2]
+    ty0_i, ty1_i = (int(ys[0]), int(ys[-1]) + 1) if len(ys) else (_BACKDROP_SEED[1], _BACKDROP_SEED[3])
+    tx1_i = int(xs[-1]) + 1 if len(xs) else _BACKDROP_SEED[2]
     h_i = max(100, ty1_i - ty0_i)
 
     best_s, best_cam, best_box = -1.0, cr.VANILLA_CAMERA, (tx1_i, ty1_i, h_i)
@@ -1426,25 +1427,83 @@ def glyph_offset(img: Image) -> tuple[int, int]:
     return cell if cell is not None else ((CELL - img.w) // 2, glyph_y(img, img.h))
 
 
+def _picture_fit(
+    solid: np.ndarray, box: tuple[int, int, int, int], glyphs: np.ndarray, frame=CAR_FRAME
+) -> tuple[int, int, int, int]:
+    """Resize and paste coordinates for the largest fit clear of the glyphs.
+
+    Each solid source row covers a half-open range of destination rows under
+    Image.resize's area filter. At its leftmost pixel check the entire span
+    for glyph ink at or to the right. Column prefix sums handle enlargement
+    as well as empty rows between letters.
+    """
+    x0, y0, x1, y1 = box
+    sw, sh = x1 - x0, y1 - y0
+    aspect = sw / sh
+    height, right, bottom = (round(a + b * aspect) for a, b in frame)
+    # Leave a clear pixel at each edge, as on the left and top of PANEL.
+    right = min(right, PICTURE_SIZE[0] - 1)
+    bottom = min(bottom, PICTURE_SIZE[1] - 1)
+    limit = min(right - 1, round(min(height, bottom - 1) * aspect))
+    rows = np.flatnonzero(solid.any(axis=1))
+    edge = solid.argmax(axis=1)[rows]
+    blocked = np.logical_or.accumulate(glyphs[:, ::-1], axis=1)[:, ::-1]
+    prefix = np.pad(blocked.cumsum(axis=0, dtype=np.int32), ((1, 0), (0, 0)))
+    src_h, src_w = solid.shape
+    for width in range(max(1, limit), 0, -1):
+        w, h = max(1, round(width * src_w / sw)), max(1, round(width * src_h / sw))
+        left = right - math.ceil(x1 * w / src_w)
+        top = bottom - math.ceil(y1 * h / src_h)
+        if left + x0 * w // src_w < 1 or top + y0 * h // src_h < 1:
+            continue
+        x = left + edge * w // src_w
+        start = top + rows * h // src_h
+        stop = top + ((rows + 1) * h + src_h - 1) // src_h
+        if np.array_equal(prefix[stop, x], prefix[start, x]):
+            return w, h, left, top
+    raise ValueError("no room for the car on the garage picture")
+
+
+def _fit_shadow(image: Image, left: int, top: int, right: int, bottom: int) -> Image:
+    """Fit overflowing shadow-only margins in the space left on the card.
+
+    _picture_fit guarantees the solid pixels fit. Keep their scale and
+    area-average only the strips beyond them, including the far penumbra.
+    """
+    w, h = PICTURE_SIZE
+    x, y = left + image.w, top + image.h
+    if x > w:
+        tail = image.crop(right, 0, image.w, image.h).resize(w - left - right, image.h)
+        image = Image.from_array(np.concatenate((image.array()[:, :right], tail.array()), axis=1))
+    if y > h:
+        tail = image.crop(0, bottom, image.w, image.h).resize(image.w, h - top - bottom)
+        image = Image.from_array(np.concatenate((image.array()[:bottom], tail.array()), axis=0))
+    return image
+
+
 def compose_picture(car: Image, badge: Image | None, plate: Image | None, backdrop: Image) -> Image:
     """The garage picture: the car over the backdrop, its badge and plate glyphs (as the HUD
     shows them: badge_glyph or a vanilla badge, nameplate or a vanilla plate) at 1:1 in their
     cells at BADGE_CELL and PLATE_CELL."""
     w, h = PICTURE_SIZE
     out = Image(w, h, backdrop.px)
-    # The car's own box (render_car: without its floor shadow) fits CAR_BOX's
-    # right and bottom edges; the rest of the image (the shadow) goes around it.
-    bx0, by0, bx1, by1 = CAR_BOX
-    sx0, sy0, sx1, sy1 = getattr(car, "solid", None) or (0, 0, car.w, car.h)
-    scale = min((bx1 - bx0) / (sx1 - sx0), (by1 - by0) / (sy1 - sy0))
-    fitted = car.resize(max(1, round(car.w * scale)), max(1, round(car.h * scale)))
-    out.paste(fitted, bx1 - round(sx1 * scale), by1 - round(sy1 * scale))
+    glyphs = Image(w, h)
     for img, (cx, cy) in ((badge, BADGE_CELL), (plate, PLATE_CELL)):
         if img is not None:
             if img.w > CELL - 1 or img.h > CELL - 1:  # as add_glyphs fits it
                 img = img.fit(CELL - 1, CELL - 1)
             xo, yo = glyph_offset(img)
-            out.paste(img, cx + xo, cy + yo)
+            glyphs.paste(img, cx + xo, cy + yo)
+    box = getattr(car, "solid", None)
+    # Same alpha cuts as render_car and forza_car_image respectively.
+    solid = car.array()[..., 3] > (250 if box else 12)
+    fw, fh, left, top = _picture_fit(solid, box or (0, 0, car.w, car.h), glyphs.array()[..., 3] > 0)
+    fitted = car.resize(fw, fh)
+    if box:
+        right, bottom = math.ceil(box[2] * fw / car.w), math.ceil(box[3] * fh / car.h)
+        fitted = _fit_shadow(fitted, left, top, right, bottom)
+    out.paste(fitted, left, top)
+    out.paste(glyphs, 0, 0)
     return out
 
 
@@ -1481,7 +1540,9 @@ def picture_dds(img: Image, template: bytes | None = None) -> bytes:
 
 # --- software render of a converted car (car_render.py) ---------------------------------
 
-RENDER_SIZE = (1000, 560)  # about 2.4 x the car's size in the picture: the fit averages it down
+# _View fits the bounding sphere to the width. A square preserves that
+# sphere vertically too (560 cropped 24/142 vanilla silhouettes, "Framing").
+RENDER_SIZE = (1000, 1000)
 
 
 def render_car(archive: Path, spool_id: int, size: tuple[int, int] = RENDER_SIZE, camera=None) -> Image:
