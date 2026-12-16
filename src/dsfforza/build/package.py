@@ -83,6 +83,34 @@ def commit(repo: Path = REPO) -> str:
     ).stdout.strip()
 
 
+def _validate_accel(accel_path: Path, repo: Path) -> dict | None:
+    """Validate an accelerator DLL before bundling it into a release zip; return its stamp fields."""
+    from dsfforza import _accel
+    from dsfforza.build import install
+
+    if not accel_path.is_file():
+        raise SystemExit(f"{accel_path}: no accelerator DLL (build with tools\\accel\\build.ps1, or pass --no-accel)")
+    probe = _accel.probe_dll(accel_path)
+    if probe.state != "wrong-arch" and not probe.active:
+        raise SystemExit(
+            f"{accel_path}: unusable accelerator DLL ({probe.state}: {probe.detail}; "
+            "rebuild with tools\\accel\\build.ps1, or pass --no-accel)"
+        )
+    accel_src = repo / "tools" / "accel"
+    sources = install.accel_sources_digest(accel_src) if (accel_src / "src").is_dir() else None
+    if sources is not None and install.accel_stamp_path(accel_path).is_file():
+        state = install.accel_state(accel_path, sources, abi_ok=True)
+        if state in ("stale", "invalid"):
+            raise SystemExit(
+                f"{accel_path}: {state} against tools\\accel (rebuild with tools\\accel\\build.ps1, or pass --no-accel)"
+            )
+    return {
+        "sha256": sha256(accel_path),
+        "abi": probe.abi if probe.abi is not None else _accel.ABI_VERSION,
+        **({"sources": sources} if sources is not None else {}),
+    }
+
+
 def build_zip(
     asi: Path,
     version: str,
@@ -90,16 +118,24 @@ def build_zip(
     repo: Path = REPO,
     files: list[str] | None = None,
     accel: Path | None = None,
+    *,
+    no_accel: bool = False,
 ) -> Path:
     from dsfforza.build import install
 
     asi = Path(asi)
     if not asi.is_file():
         raise SystemExit(f"{asi}: no plugin (tools\\asi\\build.ps1)")
-    accel_explicit = accel is not None
-    accel_path = Path(accel) if accel_explicit else (repo / "out" / "accel" / "dsff_accel.dll")
-    if accel_explicit and not accel_path.is_file():
-        raise SystemExit(f"{accel_path}: no accelerator DLL (tools\\accel\\build.ps1)")
+    accel_path: Path | None = None
+    accel_stamp: dict | None = None
+    if no_accel:
+        print(
+            "WARNING: packaging without dsff_accel.dll (--no-accel); players will convert ~5x slower in pure Python",
+            file=sys.stderr,
+        )
+    else:
+        accel_path = Path(accel) if accel is not None else (repo / "out" / "accel" / "dsff_accel.dll")
+        accel_stamp = _validate_accel(accel_path, repo)
     files = select(tracked(repo) if files is None else files)
     name = f"driversf-forza-{version}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -115,8 +151,12 @@ def build_zip(
             z.write(repo / f, f"{name}/{f}")
         z.write(asi, f"{name}/plugin/dsfcars.asi")
         z.write(repo / "tools" / "asi" / "dsfcars.ini", f"{name}/plugin/dsfcars.ini")
-        if accel_path.is_file():
+        if accel_path is not None and accel_stamp is not None:
             z.write(accel_path, f"{name}/plugin/dsff_accel.dll")
+            z.writestr(
+                f"{name}/plugin/dsff_accel.build.json",
+                json.dumps({"version": version, "commit": stamp["commit"], **accel_stamp}, indent=1) + "\n",
+            )
         z.writestr(f"{name}/plugin/dsfcars.build.json", json.dumps(stamp, indent=1) + "\n")
         z.writestr(f"{name}/assets/PUT-YOUR-FORZA-ISOS-HERE.txt", ASSETS_NOTE.replace("\n", "\r\n"))
         # The builder version a player's builds reuse cars by (builder_version.read: its first word).
@@ -129,8 +169,17 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__
     )
     parser.add_argument("--asi", type=Path, default=REPO / "out" / "asi" / "dsfcars.asi", help="the built plugin")
-    parser.add_argument(
-        "--accel", type=Path, default=None, help="native x64 accelerator DLL (must exist when explicitly passed)"
+    accel_group = parser.add_mutually_exclusive_group()
+    accel_group.add_argument(
+        "--accel",
+        type=Path,
+        default=None,
+        help="native x64 accelerator DLL (default: out/accel/dsff_accel.dll)",
+    )
+    accel_group.add_argument(
+        "--no-accel",
+        action="store_true",
+        help="omit plugin/dsff_accel.dll from the zip (not recommended: players convert ~5x slower)",
     )
     parser.add_argument("--version", required=True, help="e.g. v1.2.0 (the tag) or a dev label")
     parser.add_argument("--out", type=Path, default=REPO / "dist", help="output folder (default: dist)")
@@ -139,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         print("\n".join(select(tracked())))
         return 0
-    target = build_zip(args.asi, args.version, args.out, accel=args.accel)
+    target = build_zip(args.asi, args.version, args.out, accel=args.accel, no_accel=args.no_accel)
     with zipfile.ZipFile(target) as z:
         count = len(z.namelist())
     print(f"wrote {target} ({target.stat().st_size / 2**20:.1f} MiB, {count} files)")

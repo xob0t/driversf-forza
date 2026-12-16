@@ -252,7 +252,7 @@ def log_run(path: Path) -> dict:
     stages = out.get("stages", {})
     if out["outcome"] == "unfinished or interrupted" and stages:
         last = list(stages)[-1]
-        if last == "install" or (last == "plugin" and "--build-only" in out.get("arguments", "")):
+        if last == "install" or (last in ("plugin", "accel") and "--build-only" in out.get("arguments", "")):
             out["outcome"] = "finished"
     if "--status" in out.get("arguments", "") or "--uninstall" in out.get("arguments", ""):
         out["outcome"] = "status/uninstall"

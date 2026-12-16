@@ -14,8 +14,8 @@ Selection (combinable; a list keeps its order, filters keep roster order):
     --year 1960-1979            --no-counterpart / --counterpart (a vanilla DSF car of the same model)
     --exclude NAME ...          --diverse N (round-robin over body classes, N cars)  --max N
 
-Every car is built by port_car.build_car in its own worker process (Below
-Normal priority, at most --jobs at a time, a new one only while the job pool's RAM
+Every car is built by port_car.build_car in its own worker process (Idle
+priority, at most --jobs at a time, a new one only while the job pool's RAM
 budget has its peak, WORKER_RAM; jobpool.py), which writes the car's three VEHC entries to work/<media>.chnk and
 a report. The merge then registers them into one copy of the vanilla archive
 (SSLP/VSCT records), checks the root entry limit (--root-limit, default 1100:
@@ -88,7 +88,7 @@ import traceback
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from dsfforza import REPO, safe_stdio
+from dsfforza import REPO, _accel, safe_stdio
 from dsfforza.build import _fs, builder_version, forza_roster, gentle
 from dsfforza.formats.chnk import ENTRY_LIMIT
 from dsfforza.game import game_paths
@@ -2480,6 +2480,15 @@ def convert_message(todo: int, jobs: int, reused: dict, reuse: Reuse | None) -> 
     return text + f"; {len(reused)} reused from the last run"
 
 
+def report_accel_status() -> None:
+    """Log whether the native accelerator is active, or warn prominently on stderr."""
+    st = _accel.status()
+    if st.active or st.state == "disabled":
+        print(_accel.describe(st))
+    else:
+        _accel.warn_if_unavailable()
+
+
 def convert_cars(
     jobs: list[dict], reused: dict, work: Path, parallel: int, reuse: Reuse | None, *, progress
 ) -> dict[str, dict]:
@@ -2489,6 +2498,8 @@ def convert_cars(
     print(convert_message(len(todo), parallel, reused, reuse))
     if reuse is not None:
         reuse.summary()
+    if todo:
+        report_accel_status()
     emit(
         progress,
         "convert",

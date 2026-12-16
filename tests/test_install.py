@@ -728,3 +728,250 @@ def test_port_batch_argv():
         assert "--verify-pack" not in argv
         # port_batch's own parser takes it
         port_batch.build_parser().parse_args(argv)
+
+
+# --- native accelerator (dsff_accel.dll) ----------------------------------------------------------
+
+
+def test_accel_state_from_its_stamp():
+    from dsfforza import _accel
+
+    with _tmp() as tmp:
+        dll = Path(tmp) / "dsff_accel.dll"
+        assert install.accel_state(dll, "abc") == "missing"
+        _touch(dll, b"MZ accel")
+        assert install.accel_state(dll, "abc") == "unverified"
+        assert install.accel_state(dll, "abc", abi_ok=False) == "invalid"
+        stamp = {"sources": "abc", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}
+        install.accel_stamp_path(dll).write_text(json.dumps(stamp), encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "current"
+        assert install.accel_state(dll, "abc", abi_ok=False) == "invalid"
+        assert install.accel_state(dll, "changed sources") == "stale"
+        dll.write_bytes(b"MZ another build")
+        assert install.accel_state(dll, "abc") == "stale"
+        stamp_old_abi = {"sources": "abc", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION - 1}
+        install.accel_stamp_path(dll).write_text(json.dumps(stamp_old_abi), encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "invalid"
+
+
+def test_accel_action_builds_only_when_it_must_and_can():
+    assert install.accel_action("current", vs=True) == "keep"
+    assert install.accel_action("current", vs=False) == "keep"
+    assert install.accel_action("stale", vs=True) == "build"
+    assert install.accel_action("unverified", vs=True) == "build"
+    assert install.accel_action("missing", vs=True) == "build"
+    assert install.accel_action("invalid", vs=True) == "build"
+    assert install.accel_action("stale", vs=False) == "use"
+    assert install.accel_action("unverified", vs=False) == "use"
+    assert install.accel_action("missing", vs=False) == "missing"
+    assert install.accel_action("invalid", vs=False) == "missing"
+    assert install.accel_action("current", vs=True, rebuild=True) == "build"
+    assert install.accel_action("current", vs=False, rebuild=True) == "use"
+    assert install.accel_action("missing", vs=False, rebuild=True) == "missing"
+    assert install.accel_action("invalid", vs=False, rebuild=True) == "missing"
+
+
+def test_accel_sources_digest_ignores_line_ends():
+    with _tmp() as tmp:
+        root = Path(tmp)
+        _touch(root / "src" / "a.cpp", b"int a;\r\nint b;\r\n")
+        _touch(root / "build.ps1", b"x")
+        first = install.accel_sources_digest(root)
+        (root / "src" / "a.cpp").write_bytes(b"int a;\nint b;\n")
+        assert install.accel_sources_digest(root) == first
+        (root / "src" / "a.cpp").write_bytes(b"int a;\nint c;\n")
+        assert install.accel_sources_digest(root) != first
+
+
+def test_accel_stage_skips_bundled_and_current_and_builds_when_missing():
+    from dsfforza import _accel
+
+    with _tmp() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("DSFFORZA_NO_ACCEL", None)
+        root = Path(tmp)
+        src = root / "tools" / "accel"
+        _touch(src / "src" / "a.cpp", b"int a;\n")
+        _touch(src / "build.ps1", b"# build\n")
+        dll = root / "out" / "accel" / "dsff_accel.dll"
+        bundled = root / "plugin" / "dsff_accel.dll"
+        ok_probe = _accel.AccelStatus(state="loaded", path=dll, abi=_accel.ABI_VERSION)
+        bundled_probe = _accel.AccelStatus(state="loaded", path=bundled, abi=_accel.ABI_VERSION)
+
+        # 1. Bundled plugin/dsff_accel.dll with matching ABI skips build without Visual Studio.
+        _touch(bundled, b"MZ bundled")
+        run = _run(_args("--build-only", out=root / "build"))
+        with (
+            mock.patch.multiple(install, ACCEL_SOURCE=src, ACCEL_OUT=dll, BUNDLED_ACCEL=bundled),
+            mock.patch.object(_accel, "probe_dll", return_value=bundled_probe),
+            mock.patch.object(install, "find_vcvars", return_value=None),
+            mock.patch.object(install.sys, "platform", "win32"),
+            mock.patch.object(install.ctypes, "sizeof", return_value=8),
+        ):
+            state, detail = run.accel_stage()
+        assert state == "skipped" and "comes with this release" in detail
+        bundled.unlink()
+
+        # 2. Missing DLL + Visual Studio present -> auto-builds and writes stamp.
+        built_cmds = []
+
+        def fake_run(cmd, **_kw):
+            built_cmds.append(cmd)
+            _touch(dll, b"MZ built")
+            return mock.Mock(returncode=0)
+
+        run = _run(_args("--build-only", out=root / "build"))
+        with (
+            mock.patch.multiple(install, ACCEL_SOURCE=src, ACCEL_OUT=dll, BUNDLED_ACCEL=bundled),
+            mock.patch.object(install, "find_vcvars", return_value=root / "vcvars64.bat"),
+            mock.patch.object(install.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+            mock.patch.object(install.sys, "platform", "win32"),
+            mock.patch.object(install.ctypes, "sizeof", return_value=8),
+        ):
+            state, detail = run.accel_stage()
+            assert state == "done" and "built" in detail and len(built_cmds) == 1
+            assert install.accel_stamp_path(dll).is_file()
+            # 3. Running again sees current stamp and skips build.
+            state2, detail2 = run.accel_stage()
+            assert state2 == "skipped" and "up to date" in detail2 and len(built_cmds) == 1
+
+        # 4. --dry-run does not invoke build.ps1 when stale.
+        (src / "src" / "a.cpp").write_bytes(b"int a = 2;\n")
+        run_dry = _run(_args("--build-only", "--dry-run", out=root / "build"))
+        with (
+            mock.patch.multiple(install, ACCEL_SOURCE=src, ACCEL_OUT=dll, BUNDLED_ACCEL=bundled),
+            mock.patch.object(install, "find_vcvars", return_value=root / "vcvars64.bat"),
+            mock.patch.object(install.subprocess, "run", side_effect=AssertionError("should not run")),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+            mock.patch.object(install.sys, "platform", "win32"),
+            mock.patch.object(install.ctypes, "sizeof", return_value=8),
+        ):
+            state_dry, detail_dry = run_dry.accel_stage()
+            assert state_dry == "skipped" and "dry-run" in detail_dry
+
+        # 5. --no-accel skips and sets DSFFORZA_NO_ACCEL=1.
+        run_no = _run(_args("--build-only", "--no-accel", out=root / "build"))
+        state_no, detail_no = run_no.accel_stage()
+        assert state_no == "skipped" and "--no-accel" in detail_no
+        assert os.environ.get("DSFFORZA_NO_ACCEL") == "1"
+
+
+def test_accel_stage_warns_and_continues_when_msvc_missing_or_build_fails():
+    from dsfforza import _accel
+
+    with _tmp() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("DSFFORZA_NO_ACCEL", None)
+        root = Path(tmp)
+        src = root / "tools" / "accel"
+        _touch(src / "src" / "a.cpp", b"int a;\n")
+        _touch(src / "build.ps1", b"# build\n")
+        dll = root / "out" / "accel" / "dsff_accel.dll"
+        bundled = root / "plugin" / "dsff_accel.dll"
+
+        # No Visual Studio -> warns prominently and continues without raising StageError.
+        stream = io.StringIO()
+        run = install.Run(_args("--build-only", out=root / "build"), install_display.PlainReporter(stream))
+        with (
+            mock.patch.multiple(install, ACCEL_SOURCE=src, ACCEL_OUT=dll, BUNDLED_ACCEL=bundled),
+            mock.patch.object(install, "find_vcvars", return_value=None),
+            mock.patch.object(install.sys, "platform", "win32"),
+            mock.patch.object(install.ctypes, "sizeof", return_value=8),
+        ):
+            state, detail = run.accel_stage()
+        assert state == "skipped" and "pure Python" in detail
+        assert any("dsff_accel.dll" in n and "5x slower" in n for n in run.summary.notes)
+        assert "warning:" in stream.getvalue()
+
+        # Visual Studio present but build.ps1 fails -> warns prominently and continues.
+        stream2 = io.StringIO()
+        run2 = install.Run(_args("--build-only", out=root / "build"), install_display.PlainReporter(stream2))
+        with (
+            mock.patch.multiple(install, ACCEL_SOURCE=src, ACCEL_OUT=dll, BUNDLED_ACCEL=bundled),
+            mock.patch.object(install, "find_vcvars", return_value=root / "vcvars64.bat"),
+            mock.patch.object(install.subprocess, "run", return_value=mock.Mock(returncode=2)),
+            mock.patch.object(install.sys, "platform", "win32"),
+            mock.patch.object(install.ctypes, "sizeof", return_value=8),
+        ):
+            state2, detail2 = run2.accel_stage()
+        assert state2 == "skipped" and "build failed" in detail2
+        assert any("build.ps1 failed" in n for n in run2.summary.notes)
+        assert "warning:" in stream2.getvalue()
+        _accel.reset()
+
+
+def test_install_main_sets_idle_priority():
+    with _tmp() as tmp:
+        calls = []
+        with (
+            mock.patch.object(install.gentle, "set_idle", side_effect=lambda: calls.append("idle")),
+            mock.patch.object(install.gentle, "apply", side_effect=lambda: calls.append("apply")),
+            mock.patch.object(install, "execute", return_value=0),
+        ):
+            rc = install.main(["--build-only", "--plain", "--out", str(Path(tmp) / "b"), "--log", str(Path(tmp) / "l")])
+        assert rc == 0 and calls == ["idle", "apply"]
+
+
+def test_package_requires_valid_accel_unless_no_accel():
+    from dsfforza import _accel
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        asi = _touch(root / "out" / "asi" / "dsfcars.asi", b"MZ asi")
+        _touch(root / "tools" / "asi" / "dsfcars.ini", b"[archive]\n")
+        _touch(root / "tools" / "accel" / "src" / "a.cpp", b"int a;\n")
+        _touch(root / "tools" / "accel" / "build.ps1", b"# b\n")
+        tracked = [*package.FILES]
+        for rel_file in tracked:
+            _touch(root / rel_file, b"ok")
+        out_dir = root / "dist"
+
+        # 1. Missing accel DLL without --no-accel fails cleanly.
+        with mock.patch.object(package, "commit", return_value="deadbeef"):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit")
+            except SystemExit as err:
+                assert "--no-accel" in str(err)
+
+        # 2. --no-accel omits plugin/dsff_accel.dll and warns on stderr.
+        err_buf = io.StringIO()
+        with mock.patch.object(package, "commit", return_value="deadbeef"), mock.patch("sys.stderr", err_buf):
+            zpath = package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked, no_accel=True)
+        assert "WARNING:" in err_buf.getvalue()
+        with zipfile.ZipFile(zpath) as z:
+            assert "driversf-forza-v1.0.0/plugin/dsff_accel.dll" not in z.namelist()
+
+        # 3. Stale accel DLL fails cleanly.
+        dll = _touch(root / "out" / "accel" / "dsff_accel.dll", b"MZ dll")
+        install.accel_stamp_path(dll).write_text(
+            json.dumps({"sources": "old", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        ok_probe = _accel.AccelStatus(state="loaded", path=dll, abi=_accel.ABI_VERSION)
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+        ):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit")
+            except SystemExit as err:
+                assert "stale" in str(err)
+
+        # 4. Valid current accel DLL is bundled with dsff_accel.build.json.
+        digest = install.accel_sources_digest(root / "tools" / "accel")
+        install.accel_stamp_path(dll).write_text(
+            json.dumps({"sources": digest, "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+        ):
+            zpath2 = package.build_zip(asi, "v1.0.1", out_dir, repo=root, files=tracked)
+        with zipfile.ZipFile(zpath2) as z:
+            names = set(z.namelist())
+            assert "driversf-forza-v1.0.1/plugin/dsff_accel.dll" in names
+            assert "driversf-forza-v1.0.1/plugin/dsff_accel.build.json" in names
+            stamp = json.loads(z.read("driversf-forza-v1.0.1/plugin/dsff_accel.build.json"))
+            assert stamp["abi"] == _accel.ABI_VERSION and stamp["sources"] == digest

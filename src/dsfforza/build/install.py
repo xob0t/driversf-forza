@@ -65,7 +65,7 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dsfforza import REPO
+from dsfforza import REPO, _accel
 from dsfforza.build import gentle, install_ops
 from dsfforza.build.install_display import (
     GIB,
@@ -105,6 +105,9 @@ EXE_TEXT = (".text", 0x00001000, 0x009C7171)  # its first section: name, Virtual
 ASI_SOURCE = REPO / "tools" / "asi"
 ASI_OUT = REPO / "out" / "asi" / "dsfcars.asi"
 BUNDLED_ASI = REPO / "plugin" / "dsfcars.asi"  # in a release zip (src/dsfforza/build/package.py)
+ACCEL_SOURCE = REPO / "tools" / "accel"
+ACCEL_OUT = REPO / "out" / "accel" / "dsff_accel.dll"
+BUNDLED_ACCEL = REPO / "plugin" / "dsff_accel.dll"  # in a release zip (src/dsfforza/build/package.py)
 DEFAULT_LIST = REPO / "tools" / "batches" / "all.txt"
 DEFAULT_OUT = REPO / "out" / "build"
 LOG_DIR = REPO / "out" / "logs"
@@ -112,6 +115,9 @@ SAVE_BACKUPS = REPO / "out" / "save-backups"
 ASI_ROOT_LIMIT = 3003  # every base ID below 1000 (3 entries each) plus SSIC, DMWK, BINF
 VS_INSTALLER = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer")
 VCVARS_DEFAULT = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat")
+VCVARS64_DEFAULT = Path(
+    r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+)
 
 __all__ = [
     "ASI_LOADER_NAMES",
@@ -482,10 +488,62 @@ def plugin_action(state: str, *, vs: bool, rebuild: bool = False) -> str:
     return "missing" if state == "missing" else "use"
 
 
-def find_vcvars() -> Path | None:
-    """vcvars32.bat of Visual Studio (Build Tools) 2022 with the C++ tools, or None."""
-    if VCVARS_DEFAULT.is_file():
-        return VCVARS_DEFAULT
+def accel_sources_digest(source: Path | None = None) -> str:
+    """The native accelerator's sources (tools/accel/src, build.ps1), line ends ignored."""
+    root = ACCEL_SOURCE if source is None else Path(source)
+    digest = hashlib.sha256()
+    src_files = sorted(
+        (p for p in (root / "src").rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    files = [*src_files, root / "build.ps1"]
+    for path in files:
+        if not path.is_file():
+            continue
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def accel_stamp_path(dll: Path) -> Path:
+    """dsff_accel.build.json beside the accelerator DLL: sources digest, file hash and ABI."""
+    return Path(dll).with_name("dsff_accel.build.json")
+
+
+def accel_state(dll: Path, digest: str, *, abi_ok: bool | None = None) -> str:
+    """missing, invalid (ABI mismatch or unloadable), current, stale, or unverified (no stamp)."""
+    dll = Path(dll)
+    if not dll.is_file():
+        return "missing"
+    if abi_ok is False:
+        return "invalid"
+    try:
+        stamp = json.loads(accel_stamp_path(dll).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unverified"
+    if stamp.get("abi") != _accel.ABI_VERSION:
+        return "invalid" if abi_ok is None else "stale"
+    if stamp.get("sources") == digest and stamp.get("sha256") == sha256(dll):
+        return "current"
+    return "stale"
+
+
+def accel_action(state: str, *, vs: bool, rebuild: bool = False) -> str:
+    """keep (current), build, use (as it is, matching ABI), or missing (pure Python fallback)."""
+    if rebuild:
+        return "build" if vs else ("missing" if state in ("missing", "invalid") else "use")
+    if state == "current":
+        return "keep"
+    if vs:
+        return "build"
+    return "missing" if state in ("missing", "invalid") else "use"
+
+
+def find_vcvars(script: str = "vcvars32.bat") -> Path | None:
+    """vcvars32.bat / vcvars64.bat of Visual Studio (Build Tools) 2022 with C++ tools, or None."""
+    default = VCVARS64_DEFAULT if script == "vcvars64.bat" else VCVARS_DEFAULT
+    if default.is_file():
+        return default
     vswhere = VS_INSTALLER / "vswhere.exe"
     if not vswhere.is_file():
         return None
@@ -500,7 +558,7 @@ def find_vcvars() -> Path | None:
     except (OSError, subprocess.SubprocessError):
         return None
     for line in text.splitlines():
-        candidate = Path(line.strip()) / "VC" / "Auxiliary" / "Build" / "vcvars32.bat"
+        candidate = Path(line.strip()) / "VC" / "Auxiliary" / "Build" / script
         if candidate.is_file():
             return candidate
     return None
@@ -923,6 +981,108 @@ class Run:
             json.dumps({"sources": asi_sources_digest(), "sha256": sha256(ASI_OUT)}, indent=1) + "\n", encoding="utf-8"
         )
 
+    # 3b. accelerator -----------------------------------------------------------------------------------
+
+    def _warn_no_accel(self, reason: str) -> None:
+        msg = (
+            f"native accelerator (dsff_accel.dll) is not active ({reason}); "
+            r"conversion will run ~5x slower in pure Python. Build it with .\tools\accel\build.ps1"
+        )
+        self.reporter.note(msg, "warn")
+        log(f"WARNING: {msg}")
+        self.summary.notes.append(msg)
+
+    def _accel_bundled_or_prebuilt(self) -> tuple[str, str] | None:
+        """Use a bundled release DLL when present and valid, or handle non-checkout folders."""
+        args = self.args
+        if BUNDLED_ACCEL.is_file() and not args.rebuild_plugin:
+            probe = _accel.probe_dll(BUNDLED_ACCEL)
+            if probe.active:
+                return "skipped", f"{rel(BUNDLED_ACCEL)} (comes with this release, ABI v{probe.abi})"
+            log(f"accel: bundled {rel(BUNDLED_ACCEL)} unusable ({probe.state}: {probe.detail})")
+        if not (ACCEL_SOURCE / "build.ps1").is_file():
+            if ACCEL_OUT.is_file():
+                probe = _accel.probe_dll(ACCEL_OUT)
+                if probe.active:
+                    return "skipped", f"{rel(ACCEL_OUT)} (prebuilt, ABI v{probe.abi})"
+                self._warn_no_accel(f"{rel(ACCEL_OUT)}: {probe.detail or probe.state}")
+            else:
+                self._warn_no_accel(f"{rel(BUNDLED_ACCEL)} missing")
+            return "skipped", "unavailable; using pure Python (~5x slower)"
+        return None
+
+    def accel_stage(self) -> tuple[str, str]:
+        """Stage 3b: ensure out/accel/dsff_accel.dll (or bundled plugin/dsff_accel.dll) is ready."""
+        args = self.args
+        if getattr(args, "no_accel", False):
+            os.environ["DSFFORZA_NO_ACCEL"] = "1"
+            _accel.reset()
+            return "skipped", "disabled (--no-accel)"
+        if os.environ.get("DSFFORZA_NO_ACCEL") == "1":
+            return "skipped", "disabled (DSFFORZA_NO_ACCEL=1)"
+        if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+            return "skipped", "64-bit Windows only"
+        shortcut = self._accel_bundled_or_prebuilt()
+        if shortcut is not None:
+            return shortcut
+        probe = _accel.probe_dll(ACCEL_OUT) if ACCEL_OUT.is_file() else None
+        digest = accel_sources_digest()
+        state = accel_state(ACCEL_OUT, digest, abi_ok=probe.active if probe is not None else None)
+        vcvars = find_vcvars("vcvars64.bat")
+        action = accel_action(state, vs=vcvars is not None, rebuild=args.rebuild_plugin)
+        log(f"accel: {state}, Visual Studio x64 {'found' if vcvars else 'not found'} -> {action}")
+        if action == "keep":
+            return "skipped", f"{rel(ACCEL_OUT)} is up to date (ABI v{_accel.ABI_VERSION})"
+        if action == "use":
+            self.summary.notes.append(
+                f"{rel(ACCEL_OUT)} could not be checked against tools/accel ({state}); Visual Studio Build Tools "
+                "would rebuild it."
+            )
+            return "done", f"{rel(ACCEL_OUT)} (prebuilt, {state}: no Visual Studio to rebuild it)"
+        if action == "missing":
+            why = (
+                f"{rel(ACCEL_OUT)}: {probe.detail or probe.state}; Visual Studio Build Tools not found"
+                if probe is not None and not probe.active
+                else "Visual Studio 2022 Build Tools (x64 C++) not found"
+            )
+            self._warn_no_accel(why)
+            return "skipped", "not built (no Visual Studio); using pure Python (~5x slower)"
+        if getattr(args, "dry_run", False):
+            return "skipped", f"dry-run (would build {rel(ACCEL_OUT)})"
+        error = self.build_accel(vcvars, digest)
+        if error:
+            self._warn_no_accel(error)
+            return "skipped", "build failed; using pure Python (~5x slower)"
+        return "done", f"built {rel(ACCEL_OUT)} (ABI v{_accel.ABI_VERSION})"
+
+    def build_accel(self, vcvars: Path, digest: str | None = None) -> str | None:
+        """Build out/accel/dsff_accel.dll (tools/accel/build.ps1) and stamp it. Returns an
+        error string on failure (never raises StageError: pure Python fallback keeps working)."""
+        env = dict(os.environ)
+        env["PATH"] = str(VS_INSTALLER) + os.pathsep + env.get("PATH", "")
+        command = powershell_script(ACCEL_SOURCE / "build.ps1", "-VcVars", str(vcvars))
+        log("accel: " + " ".join(command))
+        result = subprocess.run(command, env=env, cwd=str(REPO), check=False)
+        _accel.reset()
+        if result.returncode != 0 or not ACCEL_OUT.is_file():
+            return f"tools\\accel\\build.ps1 failed (exit code {result.returncode})"
+        probe = _accel.probe_dll(ACCEL_OUT)
+        if not probe.active:
+            return f"built {rel(ACCEL_OUT)} failed check ({probe.detail or probe.state})"
+        accel_stamp_path(ACCEL_OUT).write_text(
+            json.dumps(
+                {
+                    "sources": accel_sources_digest() if digest is None else digest,
+                    "sha256": sha256(ACCEL_OUT),
+                    "abi": _accel.ABI_VERSION,
+                },
+                indent=1,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return None
+
     # 4-5. build and pack -------------------------------------------------------------------------------
 
     def build(self) -> None:
@@ -1217,6 +1377,11 @@ def execute(run: Run) -> int:
             reporter.stage("prepare", "skipped", "--install-only")
         current = "plugin"
         run_stage(run, "plugin", run.plugin_stage)
+        current = "accel"
+        if run.building:
+            run_stage(run, "accel", run.accel_stage)
+        else:
+            reporter.stage("accel", "skipped", "--install-only")
         current = "build"
         if run.building:
             reporter.stage("build", "running")
@@ -1327,7 +1492,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build.add_argument("--asi", type=Path, help="install this dsfcars.asi instead of out/asi's")
     build.add_argument(
-        "--rebuild-plugin", action="store_true", help="build dsfcars.asi here (needs Visual Studio Build Tools)"
+        "--rebuild-plugin",
+        action="store_true",
+        help="build dsfcars.asi and dsff_accel.dll here (needs Visual Studio Build Tools)",
+    )
+    build.add_argument(
+        "--no-accel",
+        action="store_true",
+        help="don't build or use the native accelerator dsff_accel.dll (pure Python fallback, ~5x slower)",
     )
     inst = parser.add_argument_group("install")
     inst.add_argument("--build", type=Path, help="with --install-only: the build folder to install")
@@ -1387,6 +1559,8 @@ def main(argv: list[str] | None = None) -> int:
         from dsfforza.build import report
 
         return report.main(["--game", str(args.game)] if args.game else [])
+    gentle.set_idle()
+    gentle.apply()
     if args.jobs is None:
         args.jobs = default_jobs(os.cpu_count(), gentle_on=gentle.enabled())
     args.out = Path(args.out).resolve()

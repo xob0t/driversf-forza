@@ -690,9 +690,175 @@ class AccelParityTest(unittest.TestCase):
 
 
 class AccelLoaderTest(unittest.TestCase):
+    def tearDown(self):
+        _accel.reset()
+
     def test_no_accel_env_disables_load(self):
         with _no_accel():
             self.assertIsNone(_accel.load())
+            st = _accel.status()
+            self.assertEqual(st.state, "disabled")
+            self.assertFalse(st.active)
+            self.assertIsNone(_accel.warning())
+            self.assertIn("DSFFORZA_NO_ACCEL=1", _accel.describe())
+
+    def test_status_and_warning_missing(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = (Path(tmp) / "out" / "dsff_accel.dll", Path(tmp) / "plugin" / "dsff_accel.dll")
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "_dll_candidates", return_value=missing),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "missing")
+                self.assertFalse(st.active)
+                warn = _accel.warning()
+                self.assertIsNotNone(warn)
+                self.assertIn("WARNING:", warn)
+                self.assertIn("dsff_accel.dll", warn)
+                self.assertIn("build.ps1", warn)
+
+    def test_status_and_warning_abi_mismatch(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION - 1
+
+        class FakeLib:
+            dsff_accel_abi_version = FakeFn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dll = Path(tmp) / "dsff_accel.dll"
+            dll.write_bytes(b"MZ")
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "abi-mismatch")
+                self.assertEqual(st.abi, _accel.ABI_VERSION - 1)
+                self.assertEqual(st.expected_abi, _accel.ABI_VERSION)
+                self.assertEqual(st.path, dll)
+                warn = _accel.warning()
+                self.assertIsNotNone(warn)
+                self.assertIn(f"ABI version {_accel.ABI_VERSION - 1}", warn)
+                self.assertIn("build.ps1", warn)
+
+    def test_status_and_warning_load_error(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dll = Path(tmp) / "dsff_accel.dll"
+            dll.write_bytes(b"bad")
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.ctypes, "CDLL", side_effect=OSError("bad image")),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "load-error")
+                self.assertIn("bad image", st.detail)
+                warn = _accel.warning()
+                self.assertIsNotNone(warn)
+                self.assertIn("failed to load", warn)
+                self.assertIn("bad image", warn)
+
+    def test_status_and_warning_wrong_arch(self):
+        from unittest import mock
+
+        _accel.reset()
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(_accel.sys, "platform", "linux"),
+        ):
+            os.environ.pop("DSFFORZA_NO_ACCEL", None)
+            self.assertIsNone(_accel.load())
+            st = _accel.status()
+            self.assertEqual(st.state, "wrong-arch")
+            self.assertIn("64-bit Windows", st.detail)
+            warn = _accel.warning()
+            self.assertIsNotNone(warn)
+            self.assertIn("WARNING:", warn)
+
+    def test_status_loaded_and_warn_if_unavailable(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self):
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dll = Path(tmp) / "dsff_accel.dll"
+            dll.write_bytes(b"MZ")
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNotNone(_accel.load())
+                st = _accel.status()
+                self.assertTrue(st.active)
+                self.assertEqual(st.state, "loaded")
+                self.assertEqual(st.abi, _accel.ABI_VERSION)
+                self.assertIsNone(_accel.warning())
+                self.assertIn(f"ABI v{_accel.ABI_VERSION}", _accel.describe())
+                buf = io.StringIO()
+                self.assertIsNone(_accel.warn_if_unavailable(buf))
+                self.assertEqual(buf.getvalue(), "")
+
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(Path(tmp) / "nope.dll",)),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                buf = io.StringIO()
+                msg = _accel.warn_if_unavailable(buf)
+                self.assertIsNotNone(msg)
+                self.assertIn("WARNING:", buf.getvalue())
+                with _no_accel():
+                    buf2 = io.StringIO()
+                    self.assertIsNone(_accel.warn_if_unavailable(buf2))
+                    self.assertEqual(buf2.getvalue(), "")
 
 
 if __name__ == "__main__":

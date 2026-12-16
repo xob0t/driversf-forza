@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +35,53 @@ _C_FLT_P = ctypes.POINTER(ctypes.c_float)
 _C_DBL_P = ctypes.POINTER(ctypes.c_double)
 
 _CACHE: list[ctypes.CDLL | None] = []
+_STATUS: list[AccelStatus] = []
+
+
+@dataclass(frozen=True)
+class AccelStatus:
+    """Diagnostic state of the native accelerator DLL."""
+
+    state: str  # "loaded", "disabled", "wrong-arch", "missing", "abi-mismatch", "load-error"
+    path: Path | None = None
+    abi: int | None = None
+    expected_abi: int = ABI_VERSION
+    detail: str = ""
+
+    @property
+    def active(self) -> bool:
+        return self.state == "loaded"
+
+
+def _display_path(path: Path | None) -> str:
+    if path is None:
+        return "dsff_accel.dll"
+    try:
+        return str(path.resolve().relative_to(REPO.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _free_library(lib: ctypes.CDLL) -> None:
+    """Release a loaded Windows DLL handle so failed/probed files are not left locked."""
+    handle = getattr(lib, "_handle", None)
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+        k32.FreeLibrary.restype = wintypes.BOOL
+        k32.FreeLibrary(wintypes.HMODULE(handle))
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def reset() -> None:
+    """Clear the cached accelerator handle and status (e.g. after building the DLL)."""
+    _CACHE.clear()
+    _STATUS.clear()
 
 
 def _dll_candidates() -> tuple[Path, ...]:
@@ -532,28 +580,141 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _try_load_dll(path: Path, *, unload: bool) -> tuple[ctypes.CDLL | None, AccelStatus]:
+    """Attempt to load `path`, verify its ABI version and exports, and optionally unload it."""
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        bits = ctypes.sizeof(ctypes.c_void_p) * 8
+        return None, AccelStatus(
+            state="wrong-arch",
+            path=path,
+            detail=f"requires 64-bit Windows (got {sys.platform} {bits}-bit)",
+        )
+    if not path.is_file():
+        return None, AccelStatus(state="missing", path=path, detail=f"not found at {_display_path(path)}")
+    raw: ctypes.CDLL | None = None
+    try:
+        raw = ctypes.CDLL(str(path))
+        abi_fn = raw.dsff_accel_abi_version
+        abi_fn.argtypes = []
+        abi_fn.restype = _C_I32
+        got_abi = int(abi_fn())
+        if got_abi != ABI_VERSION:
+            _free_library(raw)
+            return None, AccelStatus(
+                state="abi-mismatch",
+                path=path,
+                abi=got_abi,
+                expected_abi=ABI_VERSION,
+                detail=f"ABI version {got_abi} != expected {ABI_VERSION}",
+            )
+        lib = _configure(raw)
+    except (OSError, AttributeError) as exc:
+        if raw is not None:
+            _free_library(raw)
+        return None, AccelStatus(state="load-error", path=path, detail=f"{type(exc).__name__}: {exc}")
+    st = AccelStatus(state="loaded", path=path, abi=got_abi, expected_abi=ABI_VERSION)
+    if unload:
+        _free_library(lib)
+        return None, st
+    return lib, st
+
+
+def probe_dll(path: Path) -> AccelStatus:
+    """Check whether `path` is a loadable accelerator DLL with matching ABI, without locking it."""
+    _, st = _try_load_dll(Path(path), unload=True)
+    return st
+
+
+def _resolve() -> None:
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        bits = ctypes.sizeof(ctypes.c_void_p) * 8
+        _CACHE.append(None)
+        _STATUS.append(
+            AccelStatus(state="wrong-arch", detail=f"requires 64-bit Windows (got {sys.platform} {bits}-bit)")
+        )
+        return
+    candidates = _dll_candidates()
+    first_error: AccelStatus | None = None
+    for path in candidates:
+        if not path.is_file():
+            continue
+        lib, st = _try_load_dll(path, unload=False)
+        if lib is not None:
+            _CACHE.append(lib)
+            _STATUS.append(st)
+            return
+        if first_error is None:
+            first_error = st
+    _CACHE.append(None)
+    if first_error is not None:
+        _STATUS.append(first_error)
+        return
+    where = ", ".join(_display_path(p) for p in candidates)
+    _STATUS.append(AccelStatus(state="missing", detail=f"not found at {where}"))
+
+
 def load() -> ctypes.CDLL | None:
     """Return the loaded native accelerator DLL, or None when unavailable/disabled."""
     if os.environ.get("DSFFORZA_NO_ACCEL") == "1":
         return None
-    if _CACHE:
-        return _CACHE[0]
-    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
-        _CACHE.append(None)
+    if not _CACHE:
+        _resolve()
+    return _CACHE[0]
+
+
+def status() -> AccelStatus:
+    """Return why the native accelerator is active or unavailable."""
+    if os.environ.get("DSFFORZA_NO_ACCEL") == "1":
+        return AccelStatus(state="disabled", detail="DSFFORZA_NO_ACCEL=1")
+    if not _STATUS:
+        _resolve()
+    return _STATUS[0]
+
+
+def warning(st: AccelStatus | None = None) -> str | None:
+    """Single-line warning when the accelerator is unavailable (None when active or disabled)."""
+    st = status() if st is None else st
+    if st.state in ("loaded", "disabled"):
         return None
-    for path in _dll_candidates():
-        if not path.is_file():
-            continue
-        try:
-            lib = _configure(ctypes.CDLL(str(path)))
-            if lib.dsff_accel_abi_version() != ABI_VERSION:
-                continue
-        except (OSError, AttributeError):
-            continue
-        _CACHE.append(lib)
-        return lib
-    _CACHE.append(None)
-    return None
+    if st.state == "wrong-arch":
+        return (
+            f"WARNING: native accelerator (dsff_accel.dll) is not active ({st.detail}); "
+            "falling back to pure Python (~5x slower)."
+        )
+    if st.state == "abi-mismatch":
+        return (
+            f"WARNING: native accelerator (dsff_accel.dll) is not active "
+            f"({_display_path(st.path)}: {st.detail}); falling back to pure Python (~5x slower). "
+            r"Rebuild it with .\tools\accel\build.ps1"
+        )
+    if st.state == "load-error":
+        return (
+            f"WARNING: native accelerator (dsff_accel.dll) is not active "
+            f"(failed to load {_display_path(st.path)}: {st.detail}); falling back to pure Python (~5x slower). "
+            r"Rebuild it with .\tools\accel\build.ps1"
+        )
+    return (
+        f"WARNING: native accelerator (dsff_accel.dll) is not active ({st.detail}); "
+        r"falling back to pure Python (~5x slower). Build it with .\tools\accel\build.ps1"
+    )
+
+
+def describe(st: AccelStatus | None = None) -> str:
+    """Concise status line for logs and banners."""
+    st = status() if st is None else st
+    if st.active:
+        return f"native accelerator: {_display_path(st.path)} (ABI v{st.abi})"
+    if st.state == "disabled":
+        return "native accelerator: disabled (DSFFORZA_NO_ACCEL=1)"
+    return warning(st) or f"native accelerator: {st.state}"
+
+
+def warn_if_unavailable(stream=None) -> str | None:
+    """Emit a single-line warning when the accelerator is unavailable (not disabled)."""
+    msg = warning()
+    if msg:
+        print(msg, file=sys.stderr if stream is None else stream, flush=True)
+    return msg
 
 
 def _take_array(ptr_val: int, count: int, dtype) -> np.ndarray:

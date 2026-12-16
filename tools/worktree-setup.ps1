@@ -128,6 +128,72 @@ foreach ($rel in $links) {
     "linked $rel -> $source"
 }
 if ($Unlink) { return }
+
+# Copy out\accel\dsff_accel.dll (never junction out\accel: a worktree rebuilding it must not
+# write into the main checkout) when the main checkout has one and tools\accel matches.
+function Get-AccelSourcesDigest([string]$AccelRoot) {
+    $srcDir = Join-Path $AccelRoot 'src'
+    if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) { return $null }
+    $latin1 = [Text.Encoding]::GetEncoding('iso-8859-1')
+    $utf8 = New-Object Text.UTF8Encoding $false
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $rootPrefix = $AccelRoot.TrimEnd('\', '/') + '\'
+        $srcEntries = @(Get-ChildItem -LiteralPath $srcDir -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($rootPrefix.Length) -replace '\\', '/'
+            [PSCustomObject]@{ Rel = $rel; Path = $_.FullName }
+        })
+        [Array]::Sort($srcEntries, [Comparison[object]]{ param($a, $b) [StringComparer]::Ordinal.Compare($a.Rel, $b.Rel) })
+        $allEntries = @($srcEntries) + @([PSCustomObject]@{ Rel = 'build.ps1'; Path = (Join-Path $AccelRoot 'build.ps1') })
+        $nul = [byte[]]@(0)
+        foreach ($entry in $allEntries) {
+            if (-not (Test-Path -LiteralPath $entry.Path)) { continue }
+            $nameBytes = $utf8.GetBytes($entry.Rel)
+            $sha.TransformBlock($nameBytes, 0, $nameBytes.Length, $null, 0) | Out-Null
+            $sha.TransformBlock($nul, 0, 1, $null, 0) | Out-Null
+            $rawText = $latin1.GetString([IO.File]::ReadAllBytes($entry.Path)).Replace("`r`n", "`n")
+            $dataBytes = $latin1.GetBytes($rawText)
+            $sha.TransformBlock($dataBytes, 0, $dataBytes.Length, $null, 0) | Out-Null
+            $sha.TransformBlock($nul, 0, 1, $null, 0) | Out-Null
+        }
+        $sha.TransformFinalBlock([byte[]]@(), 0, 0) | Out-Null
+        return ([BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+$hereAccel = Join-Path $here 'out\accel\dsff_accel.dll'
+$mainAccel = Join-Path $main 'out\accel\dsff_accel.dll'
+if (Test-Path -LiteralPath $hereAccel) {
+    "keep out\accel\dsff_accel.dll (exists)"
+} elseif (Test-Path -LiteralPath $mainAccel) {
+    $hereDigest = Get-AccelSourcesDigest (Join-Path $here 'tools\accel')
+    $mainDigest = Get-AccelSourcesDigest (Join-Path $main 'tools\accel')
+    $mainStampPath = Join-Path $main 'out\accel\dsff_accel.build.json'
+    $stampMatches = $true
+    if (Test-Path -LiteralPath $mainStampPath) {
+        try {
+            $mainStamp = Get-Content -LiteralPath $mainStampPath -Raw | ConvertFrom-Json
+            if ($mainStamp.sources -and $hereDigest -and $mainStamp.sources -ne $hereDigest) { $stampMatches = $false }
+        } catch {
+            $stampMatches = $false
+        }
+    }
+    if ($hereDigest -and $hereDigest -eq $mainDigest -and $stampMatches) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $hereAccel) | Out-Null
+        Copy-Item -LiteralPath $mainAccel -Destination $hereAccel -Force
+        if (Test-Path -LiteralPath $mainStampPath) {
+            Copy-Item -LiteralPath $mainStampPath -Destination (Join-Path $here 'out\accel\dsff_accel.build.json') -Force
+        }
+        "copied out\accel\dsff_accel.dll from $main"
+    } else {
+        "skip out\accel\dsff_accel.dll (tools\accel differs from main; run .\tools\accel\build.ps1)"
+    }
+} else {
+    "note: out\accel\dsff_accel.dll not found in main checkout; run .\tools\accel\build.ps1 (or uv run dsff install builds it automatically)"
+}
+
 # Derived data (only missing files; reads the game folder, $env:DSF_GAME_DIR or
 # the default, and the disc images). A failure only warns: the links are made.
 $uv = Get-Command uv -ErrorAction SilentlyContinue

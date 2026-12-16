@@ -34,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dsfforza import _accel
 from dsfforza.build import port_batch
 from dsfforza.build.port_batch import MERGE_PLAN
 from dsfforza.game import car_render as cr
@@ -1218,6 +1219,8 @@ def run(
     from the build's archive or, for a build without one, its shards. Writes
     out/roster.json with every car --out has and returns the ranking, worst first."""
     out.mkdir(parents=True, exist_ok=True)
+    if cars:
+        _accel.warn_if_unavailable()
     archives = BuildArchives(build, out / "shards")
     try:
         where = archives.of([c["spool_id"] for c in cars])
@@ -1406,6 +1409,7 @@ def cmd_rescore(args) -> int:
 
 def cmd_thumbnail(args) -> int:
     """render_compare thumbnail: Forza's own picture beside the reference and ours, per car."""
+    _accel.warn_if_unavailable()
     for media in args.cars.split(","):
         print(media, thumbnail_check(args.build, media.strip(), args.out))
     return 0

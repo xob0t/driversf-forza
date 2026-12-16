@@ -116,10 +116,10 @@ def survey_one(source, media: str, work: Path, dbs: list[Path]) -> dict:
     return row
 
 
-def _below_normal() -> None:
+def _idle_priority() -> None:
     from dsfforza.build import gentle
 
-    gentle.set_priority(gentle.BELOW_NORMAL)
+    gentle.set_priority(gentle.IDLE)
 
 
 def _survey_task(task) -> dict:
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     from dsfforza.build import gentle
 
-    gentle.set_priority(gentle.BELOW_NORMAL)
+    gentle.set_priority(gentle.IDLE)
     from dsfforza.build.forza_roster import default_images, roster
 
     isos = default_images()
@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> None:
     tasks = [_task(cars, key, args.work, dbs) for key in names]
     if args.jobs > 1 and len(tasks) > 1:
         pool = jobpool.executor(
-            min(args.jobs, len(tasks)), "cockpit_survey", COCKPIT_SURVEY_RAM, initializer=_below_normal
+            min(args.jobs, len(tasks)), "cockpit_survey", COCKPIT_SURVEY_RAM, initializer=_idle_priority
         )
         results = pool.map(_survey_task, tasks)
     else:

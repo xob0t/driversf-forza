@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dsfforza import _accel
 from dsfforza.formats import chnk
 from dsfforza.harness import render_compare as rc
 
@@ -259,6 +260,7 @@ def run(
     todo = changed[:limit] if limit else changed
     results: list = []
     if todo:
+        _accel.warn_if_unavailable()
         # The archives the cars are drawn from: each build's, or archives of the changed cars
         # for a build that wrote none (a packages build past 4 GiB: rc.BuildArchives).
         archives = [rc.BuildArchives(before, out / "shards-before"), rc.BuildArchives(after, out / "shards-after")]

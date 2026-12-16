@@ -38,7 +38,9 @@ The Python package is `src/dsfforza/` (`formats/`, `convert/`, `build/`,
 - `DSF_GAME_DIR`: the game folder (the one with `Driver.exe`). Every tool
   reads it; there is no built-in default.
 - Visual Studio 2022 Build Tools with the C++ workload, to build `dsfcars.asi`
-  (a checkout has no prebuilt plugin; a release zip does).
+  (a checkout has no prebuilt plugin; a release zip does) and the native x64
+  conversion accelerator `dsff_accel.dll` (optional, ~5x faster than the pure
+  Python fallback; `dsff install` builds it automatically when MSVC is present).
 
 ## Build and install: `dsff install`
 
@@ -61,7 +63,10 @@ loader present or downloadable, another mod's bootstrap.lua), prepare
 (`out/asi/dsfcars.asi`, rebuilt with `tools/asi/build.ps1 -Test` when
 `out/asi/dsfcars.build.json` doesn't match the sources and Visual Studio
 Build Tools are installed, else used as it is; a release uses its
-bundled `plugin/dsfcars.asi`), build and pack (`port_batch build --packages`
+bundled `plugin/dsfcars.asi`), accelerator (`out/accel/dsff_accel.dll`,
+rebuilt with `tools/accel/build.ps1` when missing or stale and Visual Studio
+Build Tools are installed, else warns and falls back to pure Python; a release
+uses its bundled `plugin/dsff_accel.dll`), build and pack (`port_batch build --packages`
 into `out/build.new`, renamed to `out/build` when it finishes), install (save
 backup, then `tools/install.ps1`, which installs the plugin and the Lua and hands
 `out/build/packages` to the car manager). The install replaces no game file;
@@ -94,8 +99,9 @@ uv run dsff port_batch build --list tools/batches/all.txt --gui --wide-glyphs --
 # One car into an archive (--car NAME@fh1 / @fm4 picks the game when a car is on both)
 uv run dsff port_car --dsf "$env:DSF_GAME_DIR\Install\dngvehicles.sp" --out out/one.sp --car NIS_370Z_10
 
-# The plugin
+# The plugin and native accelerator
 .\tools\asi\build.ps1 -Test       # out\asi\dsfcars.asi, patch-tested against Driver.exe
+.\tools\accel\build.ps1           # out\accel\dsff_accel.dll (x64, ~5x faster car conversion)
 
 # Install a build folder's car packages (<build>\packages, port_batch --packages) with the
 # plugin (-AsiPath, default out\asi\dsfcars.asi); no game file is replaced
