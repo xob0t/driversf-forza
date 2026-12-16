@@ -113,11 +113,16 @@ MOTTLED_PAINT_SCALE = 0.35
 # compiled CTAB default (0.7, 0.7, 0.7) is already in linear shader space.
 STITCH_COLOR_LINEAR = (0.7, 0.7, 0.7)
 WOOD_PAINT_SCALE = 0.25
-# Confirmed-static (FH1 0xa41a0 / FM4 0x28f3c + Shared.zip/textures.xml + clouds_s_LOD0.xds):
+# Confirmed-static (FH1 0xa41a0 / FM4 0x28f3c + Shared.zip/ShaderSettings/Normal.xml +
+# Shared.zip/textures.xml + clouds_s_LOD0.xds, fetch dword 0x810000FE):
 # cockpit_suede multiplies interior_LOD0 by DiffuseColorMultiply (Normal.xml 1.0) and
-# lerp(MottleLight=0, MottleDark=1, CloudsSampler); clouds_s_LOD0.xds linear mean is 0.3913.
+# MottleLight + (MottleDark - MottleLight) * PWL(CloudsSampler.r); both games' Normal.xml
+# set MottleLight = 0.52 and MottleDark = 0.05 (superseding CTAB 0 / 1), and clouds_s_LOD0.xds
+# has Xenos PWL red-channel mean 0.40501713 -> default scale 0.329642 / 0.50 = 0.659284.
 SUEDE_DIFFUSE_MULTIPLY = 1.0
-SUEDE_CLOUDS_LIN = 0.3913
+SUEDE_MOTTLE_LIGHT = 0.52
+SUEDE_MOTTLE_DARK = 0.05
+SUEDE_CLOUDS_LIN = 0.40501713
 # Confirmed-static (FH1/FM4 shaders_v16.fxobj + Shared.zip ShaderSettings/Normal.xml):
 # diffuse scale parameter and default for cabin car-atlas shaders (applied relative to
 # CABIN_BASE_PAINT_SCALE = 0.50 used by textured interior_LOD0 subsections).
@@ -139,12 +144,20 @@ CABIN_PAINT_SCALE: dict[str, tuple[str, float]] = {
     "bump_plastic2": ("CockpitPaintScale", CABIN_BASE_PAINT_SCALE),
     "bump_plastic3": ("CockpitPaintScale", 0.30),
 }
-# Confirmed-static (Normal.xml + FH1/FM4 shaders_v16.fxobj + Shared.zip/textures.xml DXT5 means):
+# Confirmed-static (Normal.xml + FH1/FM4 shaders_v16.fxobj + Shared.zip/textures.xml):
 # procedural / shared-texture shaders with no car-atlas diffuse fetch. XML RGBs are sRGB 0..1;
 # compiled FXL CTAB defaults absent from Normal.xml (cockpit_carbon_fiber_no_env) are linear.
 CARBON_FIBER_COLORS = ((0.05, 0.05, 0.05), (0.10, 0.10, 0.10))  # cockpit_carbon_fiber, carbon_fiber{,2,3}
 CARBON_FIBER2_COLORS = ((0.20, 0.20, 0.20), (0.30, 0.30, 0.30))  # cockpit_carbon_fiber{2,3} (Normal.xml)
-CARBON_FIBER_MIX = 126.9 / 255.0  # Shared.zip/carbonFiber.xds (64x64 DXT5) mean alpha
+# Confirmed-static (FH1 0xaca1c/0xad508, FM4 0x2e078, verified to 2.2e-16 via xenos.Machine):
+# carbonFiber.xds (64x64 DXT5) splits pixels 50/50 on alpha > 0.5 (2048/4096 tangent T,
+# 2048/4096 bitangent B); direct diffuse uses lerp(c1, c2, 0.5 + 0.5*(V.w)) (mean 0.5 over
+# the 50/50 weave halves and symmetric tangent azimuths), while ambient uses c1 alone.
+# Exact full-sphere projected-area (N.V > 0) L2 projection onto a single flat diffuse albedo
+# (L_amb + L_dir) * c_eff in DSF ClearDay lighting (paint._DSF_SUN_LUM, _DSF_AMB_MID,
+# _DSF_AMB_HALF, _DSF_SUN_DIR . _DSF_AMB_AXIS; research/cockpit.md) gives:
+#   w2 = 0.5 * (E[L_amb * L_dir] + E[L_dir^2]) / E[(L_amb + L_dir)^2] = 0.36585913 (R^2 = 0.914).
+CARBON_FIBER_MIX = 0.36585913
 UNICOLOR_CARBON_COLOR = (0.10, 0.10, 0.10)  # cockpit_unicolor_carbon_fiber (Normal.xml, sRGB)
 CARBON_NO_ENV_LINEAR = (0.20, 0.20, 0.20)  # cockpit_carbon_fiber_no_env CTAB (FH1 0xb0194 / FM4 0x30468, linear)
 HEADLINER_COLOR = (0.24, 0.24, 0.24)  # cockpit_headliner (FH1 0xa9530, FM4 0x2ca5c)
@@ -152,14 +165,15 @@ BLACK_COLOR = (0.20, 0.20, 0.20)  # black (FH1 0x8adf4, FM4 0x1c9cc)
 RUBBER_TRIM_COLOR = (0.15, 0.15, 0.15)  # rubber_trim (FH1 0x89034, FM4 0x1c1a0)
 GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille{1,2}{,_alpha} (Normal.xml, sRGB)
 # Confirmed-static (FH1 & FM4 Shared.zip/textures.xml): Grille1Sampler -> grille1_alpha.xds,
-# Grille2Sampler -> grille2_alpha.xds (64x64 DXT5, identical in both games; *_s_LOD0.xds are
-# SuperLOD Grille*DiffuseSampler). Linear RGB means (all-pixel for opaque grille1/2; alpha-
-# composited over black cavity `mean(tex_lin * alpha)` for SRCALPHA-blended grille1/2_alpha).
+# Grille2Sampler -> grille2_alpha.xds (64x64 DXT5, fetch dword 0x810000FE: Xenos PWL gamma RGB
+# and raw alpha, identical in both games; *_s_LOD0.xds are SuperLOD Grille*DiffuseSampler).
+# Alpha variants emit sqrt(linear) with SRCALPHA blend, so compositing over a black cavity and
+# returning to linear light gives mean(PWL(rgb) * alpha^2); opaque variants emit alpha = 1.
 GRILLE_TEXEL_LIN: dict[str, tuple[float, float, float]] = {
-    "grille1": (0.02177, 0.02249, 0.02177),  # FH1 0xd7ae0, FM4 0x391a0
-    "grille1_alpha": (0.02082, 0.02131, 0.02082),  # FH1 0xd803c, FM4 0x39888
-    "grille2": (0.00828, 0.00845, 0.00828),  # FH1 0xd8598, FM4 0x39f58
-    "grille2_alpha": (0.00800, 0.00811, 0.00800),  # FH1 0xd8af4, FM4 0x3a640
+    "grille1": (0.028846, 0.030107, 0.028846),  # FH1 0xd7ae0, FM4 0x391a0
+    "grille1_alpha": (0.025726, 0.026222, 0.025726),  # FH1 0xd803c, FM4 0x39888
+    "grille2": (0.012115, 0.012418, 0.012115),  # FH1 0xd8598, FM4 0x39f58
+    "grille2_alpha": (0.011136, 0.011246, 0.011136),  # FH1 0xd8af4, FM4 0x3a640
 }
 # Detail techniques whose UVs run along thin strips or noise tiles of the
 # atlas (stitching lines, mottled plastic): at the cockpit atlas's scale they
@@ -390,8 +404,8 @@ def _cabin_atlas_scale(
         return tuple(c / CABIN_BASE_PAINT_SCALE for c in STITCH_COLOR_LINEAR)
     if tech == "suede":
         dmul = _scalar_param(ss, ("cockpit_suede",), "DiffuseColorMultiply", SUEDE_DIFFUSE_MULTIPLY)
-        ml = _scalar_param(ss, ("cockpit_suede",), "MottleLight", 0.0)
-        md = _scalar_param(ss, ("cockpit_suede",), "MottleDark", 1.0)
+        ml = _scalar_param(ss, ("cockpit_suede",), "MottleLight", SUEDE_MOTTLE_LIGHT)
+        md = _scalar_param(ss, ("cockpit_suede",), "MottleDark", SUEDE_MOTTLE_DARK)
         k = dmul * (ml + (md - ml) * SUEDE_CLOUDS_LIN) / CABIN_BASE_PAINT_SCALE
         return (k, k, k)
     spec = CABIN_PAINT_SCALE.get(tech)

@@ -1700,7 +1700,8 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
     )
     # mottled scales by 0.35 / 0.50; stitching stays 0.50 / 0.50; bump_stitching uses
     # compiled CTAB linear default 0.7 / 0.50 = 1.4x (no sRGB decode); metal defaults to
-    # PaintScale 0.002 / 0.50; suede scales by DiffuseColorMultiply * clouds_lin / 0.50.
+    # PaintScale 0.002 / 0.50; suede uses Normal.xml MottleLight=0.52, MottleDark=0.05
+    # with PWL clouds_s_LOD0 mean 0.40501713 -> scale 0.659284.
     c_mottled = cg.derived_flat_colour(sec, sec.subsections[0], red_atlases)
     c_stitch = cg.derived_flat_colour(sec, sec.subsections[1], red_atlases)
     c_bump = cg.derived_flat_colour(sec, sec.subsections[2], red_atlases)
@@ -1710,24 +1711,31 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
     assert 180 <= c_mottled[0] <= 195 and c_mottled[1] < 40 and c_mottled[3] == 255, c_mottled
     assert c_bump[0] >= 245 and c_bump[1] > 40 and c_bump[3] == 255, c_bump
     assert c_metal[0] < 35 and c_metal[3] == 255, c_metal
-    assert 190 <= c_suede[0] <= 205 and c_suede[3] == 255, c_suede
+    assert 178 <= c_suede[0] <= 188 and c_suede[3] == 255, c_suede
 
-    # Procedural/shared defaults from Normal.xml + FXL CTAB + Shared.zip
-    assert cg.derived_flat_colour(sec, sec.subsections[4]) == (20, 20, 20, 255)
+    # Procedural/shared defaults from Normal.xml + FXL CTAB + Shared.zip; verify
+    # CARBON_FIBER_MIX matches the exact closed-form ClearDay full-sphere integral.
+    from dsfforza.convert import paint
+
+    s_lum, a0, a1 = paint._DSF_SUN_LUM, paint._DSF_AMB_MID, paint._DSF_AMB_HALF
+    cos_a = float(paint._DSF_SUN_DIR @ paint._DSF_AMB_AXIS)
+    e_ld2, e_la2, e_lald = s_lum * s_lum / 6.0, a0 * a0 + a1 * a1 / 3.0, s_lum * (a0 / 4.0 + a1 * cos_a / 6.0)
+    expected_cf_mix = 0.5 * (e_lald + e_ld2) / (e_la2 + 2.0 * e_lald + e_ld2)
+    assert abs(cg.CARBON_FIBER_MIX - expected_cf_mix) < 1e-6
+    assert cg.derived_flat_colour(sec, sec.subsections[4]) == (18, 18, 18, 255)
     assert cg.derived_flat_colour(sec, sec.subsections[5]) == (26, 26, 26, 255)
     assert cg.derived_flat_colour(sec, sec.subsections[6]) == (61, 61, 61, 255)
     # cockpit_carbon_fiber_no_env: single linear CTAB default 0.20 -> sRGB 124
     assert cg.derived_flat_colour(sec, sec.subsections[8]) == (124, 124, 124, 255)
-    # cockpit_carbon_fiber2: Normal.xml defaults 0.20 / 0.30 (distinct from base 0.05 / 0.10)
-    c_cf2 = cg.derived_flat_colour(sec, sec.subsections[9])
-    assert 63 <= c_cf2[0] <= 67 and c_cf2[0] == c_cf2[1] == c_cf2[2], c_cf2
+    # cockpit_carbon_fiber2: Normal.xml defaults 0.20 / 0.30 -> sRGB 62 under ClearDay weave mix
+    assert cg.derived_flat_colour(sec, sec.subsections[9]) == (62, 62, 62, 255)
     # Wood falls back when wood_rgb is None, and scales wood_rgb by PaintScale / 0.50 when given.
     assert cg.derived_flat_colour(sec, sec.subsections[7]) == (84, 48, 26, 255)
     c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_rgb=(168.0, 96.0, 34.0))
     assert 115 <= c_wood[0] <= 130 and 65 <= c_wood[1] <= 78 and c_wood[2] < 32, c_wood
 
     # Outside procedural shaders: black, rubber_trim, grille1/grille1_alpha/grille2/grille2_alpha
-    # (bound to grille1_alpha.xds / grille2_alpha.xds, NOT SuperLOD *_s_LOD0.xds).
+    # (Xenos PWL gamma on grille{1,2}_alpha.xds, alpha^2 over black cavity on _alpha variants).
     out_sec = _quad_section(
         "hooda",
         [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
@@ -1735,10 +1743,10 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
     )
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[0], outside=True) == (51, 51, 51, 255)
     assert cg.derived_flat_colour(out_sec, out_sec.subsections[1], outside=True) == (38, 38, 38, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True) == (30, 31, 30, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[3], outside=True) == (29, 30, 29, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[4], outside=True) == (16, 16, 16, 255)
-    assert cg.derived_flat_colour(out_sec, out_sec.subsections[5], outside=True) == (15, 15, 15, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True) == (36, 37, 36, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[3], outside=True) == (33, 34, 33, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[4], outside=True) == (21, 21, 21, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[5], outside=True) == (19, 20, 19, 255)
 
     # Per-car ShaderSettings.xml RGB & cabin PaintScale overrides:
     # - exterior carbon_fiber override must NOT leak into cockpit_carbon_fiber
@@ -1758,9 +1766,9 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
         )
         cc = cg.parse_shader_colours(car_dir)
         ss = fm.shader_settings(car_dir)
-        # Exterior carbon_fiber gets its override (51), cockpit_carbon_fiber keeps default (20)
+        # Exterior carbon_fiber gets its override (51), cockpit_carbon_fiber keeps default (18)
         assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=True) == (51, 51, 51, 255)
-        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=False) == (20, 20, 20, 255)
+        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=False) == (18, 18, 18, 255)
         # XML StitchColor=0.70 is sRGB-decoded (linear 0.448 < CTAB 0.70 -> darker than default)
         c_bump_xml = cg.derived_flat_colour(sec, sec.subsections[2], red_atlases, colours=cc)
         assert 200 <= c_bump_xml[0] <= 218 and c_bump_xml[0] < c_bump[0], (c_bump_xml, c_bump)

@@ -1633,7 +1633,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `CULL_OFFSETS` / `previews.HEAD_OFFSETS`: G-force sway `[0x00f08c88]=0.10 m`,
   vertical scale `|1 + [0x00f08c94]| = 0.7 -> 0.07 m` at `0x005b84c2..0x005b8870`,
   combined with per-host backward pullback `max(p542, p583)` from `0x005b8a3e..0x005b8b06`
-  and `0x005b8180..0x005b82a7`, `0.125..0.275 m` across 150 hosts, 15 hosts > `0.20 m`,
+  and `0x005b8180..0x005b82a7`, `0.150..0.275 m` across 150 hosts, 15 hosts > `0.20 m`,
   max `0.275 m` on host 286; collision clamp `0x005b6c20` `x=0, y=±0.125, z=-0.30..+0.125`),
   per-host rest chase camera (`chase.chase_camera`: `p302` distance `4.70..18.50 m`
   med `5.88 m`, `p301 + p304` height `1.25..8.32 m` med `1.71 m`, `Driver.exe`
@@ -1665,20 +1665,26 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `CockpitPlasticPaintScale=0.35`, `cockpit_plastic` `0xa0f84` `0.50`,
   `cockpit_leather` `0xa2b14` `PaintScale=0.50`, `cockpit_metal` `0xa76f0`/`0x2b3a4`
   `PaintScale=0.002` (`cockpit_metal2` `0.010`), `cockpit_suede` `0xa41a0`/`0x28f3c`
-  `DiffuseColorMultiply=1.0` × `lerp(MottleLight=0, MottleDark=1, clouds_s_LOD0=0.3913)`,
+  `DiffuseColorMultiply=1.0` × `lerp(MottleLight=0.52, MottleDark=0.05, PWL(clouds_s_LOD0.r)=0.40501713)`
+  (Normal.xml overrides CTAB 0/1, fetch `0x810000FE` -> scale `0.659284`),
   `cockpit_bump_leather` `0xa48c4` `0.50`, `cockpit_bump_plastic` `0xa3924` `0.30`,
   `cockpit_cloth` `0xa8890` / `cockpit_solid` `0xaba4c` / `cockpit_stitching`
   `0xa321c`/`0x27ec0` `PaintScale=0.50`, `cockpit_bump_stitching` `0xa5148`/`0x29fb4`
   linear CTAB default `StitchColor=0.70` vs sRGB XML overrides, `cockpit_wood`
   `0xac154`/`0x2d740` `PaintScale=0.25` × `wood.xds`, `cockpit_carbon_fiber`
   `0xaca1c`/`0x2e078` 0.05/0.10 and `cockpit_carbon_fiber{2,3}` `0xad508`/`0xadff4`
-  0.20/0.30 mixed by `Shared.zip/carbonFiber.xds` alpha `126.9/255` with exact
-  per-technique lookup, `cockpit_unicolor_carbon_fiber` `0xaf7f0`/`0x2fa80` `0.10`,
+  0.20/0.30 (verified to `2.2e-16` with `xenos.Machine`: `carbonFiber.xds` `alpha > 0.5`
+  splits 2048/4096 pixels 50/50 between tangent `T` and bitangent `B`, direct diffuse
+  uses `lerp(c1, c2, 0.5 + 0.5*(V·w))` while ambient uses `c1` alone; exact full-sphere
+  projected-area L2 projection in DSF ClearDay lighting gives `CARBON_FIBER_MIX = 0.36585913`,
+  `R² = 0.914`, matching explicit 8-azimuth × `{T, B}` `512×128` quadrature `0.365831`;
+  exact per-technique lookup), `cockpit_unicolor_carbon_fiber` `0xaf7f0`/`0x2fa80` `0.10`,
   `cockpit_carbon_fiber_no_env` `0xb0194`/`0x30468` single linear CTAB `0.20`,
   `cockpit_headliner` `0xa9530`/`0x2ca5c` `0.24`, `black` `0x8adf4`/`0x1c9cc` `0.20`,
-  `rubber_trim` `0x89034`/`0x1c1a0` `0.15`, `grille{1,2}{,_alpha}` `0xd7ae0`/`0xd803c`/
-  `0xd8598`/`0xd8af4` `Shared.zip/grille{1,2}_alpha.xds` (`Grille{1,2}Sampler`) linear
-  means × `GrilleColor=0.80`, overridden by per-car `ShaderSettings.xml`; #507), dash scene (`RT_W`,
+  `rubber_trim` `0x89034`/`0x1c1a0` `DiffuseColor=0.15`, `grille{1,2}{,_alpha}` `0xd7ae0`/`0xd803c`/
+  `0xd8598`/`0xd8af4` `Shared.zip/grille{1,2}_alpha.xds` (`Grille{1,2}Sampler`, fetch `0x810000FE`
+  Xenos PWL gamma; opaque mean `PWL(rgb)` and SRCALPHA `sqrt(lin)` cavity-composited mean
+  `PWL(rgb) * alpha²`) × `GrilleColor=0.80`, overridden by per-car `ShaderSettings.xml`; #507), dash scene (`RT_W`,
   UIContract hashes, pose pivots), `speed_units` from labels,
   `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger (`FM4 0x82369a38`/`0x826373c8`,
   `FH1 0x826ae994`/`0x827d82b0`), `Dash.number()` 3-bit BGF key type tag
@@ -1719,10 +1725,11 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
    pass 0 PS multiplies `g_hSpecularIntensity` (`0.03`, power 24) by diffuse
    alpha `r2.w`. DXT1 forces full `0.03` specular across the cabin to save
    175 KiB toward `INTERIOR_MDXN_LIMIT` (`0x12D000`) (`TODO(fit, #507)`).
-3. **Visibility culling:** `CULL_OFFSETS` now covers `Driver.exe` 1.04's
-   G-force head sway (`±0.10 m` X/Z, `±0.07 m` Y) and `0.20 m` backward speed
-   pullback / sideways look lean; look-back (`0x005b6420`, `p451..453`) jumps
-   behind the cabin and is not included.
+3. **Visibility culling:** `cull_offsets(vo3d)` covers `Driver.exe` 1.04's
+   G-force head sway (`±0.10 m` X/Z, `±0.07 m` Y) combined with per-host
+   backward speed pullback / sideways look lean `max(p542, p583)` (`0.150..0.275 m`
+   across 150 vanilla hosts; `CULL_OFFSETS` defaults to the 150-host max `0.275 m`);
+   look-back (`0x005b6420`, `p451..453`) jumps behind the cabin and is not included.
 4. **Interior paint:** Samples `PAINT_TEXEL_UV` on `GLOBAL_Chassis_LOD1`, as
    vanilla interiors do (`lights.md`, "Paint").
 5. **Right-hand drive:** Confirmed working in game (FG Falcon, host-132 ports
