@@ -937,6 +937,7 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
         return None
     try:
         from dsfforza.convert import forza2dsf
+        from dsfforza.convert.forza_materials import glass_name
 
         dims = forza2dsf.car_dims(car, fit_arches=False)
     except (OSError, ValueError):
@@ -946,7 +947,7 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
     sign = 0.0
     panes = []
     for s in car.sections:
-        if not re.fullmatch(r"glassL[FMR]", s.name):
+        if not re.fullmatch(r"glassl[fmr]", glass_name(s.name)):  # lexanLF..: race cars' (#439)
             continue
         subs = [sub for sub in s.subsections if sub.lod > 0]
         if not subs:
