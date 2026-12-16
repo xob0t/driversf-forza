@@ -1,6 +1,6 @@
 # Licence plates
 
-Updated: 2026-11-05
+Updated: 2026-12-16
 
 How vanilla DSF cars draw licence plates, what Forza cars carry, and how
 `src/dsfforza/convert/plates.py` places plates on converted cars
@@ -22,21 +22,27 @@ Confirmed-static across all 150 vanilla cars.
 - **Orientation:** Viewed from outside, u grows towards -x on rear plates and +x on front
   plates (DSF +x is car left), v grows downward, CCW winding (outward normal).
 - **Size, position, tilt:** Flat quad, 2–26 triangles per end (median 2 rear, 4 front),
-  centred on x = 0. Median 0.262 x 0.123 m (front 0.232..0.32 m wide except one 0.99 m oddity;
-  rear 0.226..0.46 m, smallest 0.226 x 0.101 m on vanilla 199); ~2.1:1 vs the 108 x 57 texel
-  rect (1.9:1). Area-weighted tilt (`dd/dy`, + = faces up): front -0.70..+0.28 (median -0.02;
-  below -0.36 only the Stratos, 217), rear -0.36..+0.63 (median +0.08; '68 Camaro 146 lowest,
-  Beetle 257 highest). No vanilla plate faces the road by more than 20° except the Stratos front
-  (#179).
+  centred on x = 0. Inside exact `PLATE_UV` (texels 505..613 x 454..510, excluding the 2 mm
+  edge-bevel rim and dark seam at x = 500): front 0.232..0.356 m wide (Super Car 01 is
+  0.265 x 0.115 m at y = -0.079; its earlier 0.99 m box came from a ±0.005 UV margin catching
+  4 front-fender triangles at u = 0.488); rear 0.226..0.460 m (Bus 01 is 0.460 x 0.230 m,
+  all cars/trucks/vans 0.226..0.375 m, smallest 0.226 x 0.101 m on vanilla 199); ~2.1:1 vs
+  the 108 x 57 texel rect (1.9:1). Height over ground: front 0.085..1.091 m (p5 0.152), rear
+  0.121..0.993 m (p5 0.262). Area-weighted tilt (`dd/dy`, + = faces up): front -0.70..+0.28
+  (median -0.02; below -0.36 only the Stratos, 217), rear -0.36..+0.63 (median +0.08; '68
+  Camaro 146 lowest, Beetle 257 highest). No vanilla plate faces the road by more than 20°
+  except the Stratos front (#179).
 - **Presence:** 130 cars carry front and rear plates, 11 rear only, 1 front only (Van 06),
   8 none (trucks, vans, buggy, Classic 13).
 
 ### Bent plates
 
 Plates split at x = 0 frequently bend round a curved bumper: of 120 front plates with both
-halves, 25 turn by > 2° between halves, 4 by > 5° ('68 Camaro 158: 24°, Eldorado 149: 14°,
-DB9 133: 10°, Challenger 173: 6°). Rears: 20 > 2°, 1 > 5° (V12 Vantage, 5). Converted
-fallback plates bend the same way (#213).
+halves, 25 turn by > 2° between halves, 4 by > 5° ('68 Camaro 158: 23.65° between halves =
+11.825° per half, `dd/d|s| = tan(11.825°) = 0.2094`; Eldorado 149: 14.11° / `0.1238`; DB9
+133: 9.67° / `0.0846`; Challenger 173: 6°). Rears: 20 > 2°, max 9.92° / `0.0868` (132).
+Converted fallback plates bend up to vanilla's per-half maximum (`BEND_MAX = 0.21`; #213,
+#527).
 
 ### Vertex semantics
 
@@ -71,27 +77,28 @@ the full roster; 2 of 40 testdrive cars, `DOD_Durango_99` and `CHE_Express2500Ca
 trim artwork):
 
 1. **Host plates (`host_plates`):** Read from the host's full entry (part 0, mask 4) by UV0
-   centroid on shared-atlas materials. An end gets a plate only if the host has one. Size is
-   the host's plate size, falling back to `DEFAULT_SIZE` (0.26 x 0.122 m) if width < 0.15 or
-   > 0.45 m.
+   centroid inside exact `PLATE_UV` on shared-atlas materials. An end gets a plate only if the
+   host has one. Size is the host's plate size directly (all 272 vanilla plates lie in
+   0.226..0.460 m).
 2. **Placement per end (in DSF coordinates after `Placement`):**
-   - **Forza `numberplate` quad:** Uses its centre, tilt and size (host aspect, scaled
-     0.7..1.3 to fit), 2 mm proud; the Forza quad is dropped.
+   - **Forza `numberplate` quad:** Uses its centre, tilt and exact quad size `(w, h)` (all 34
+     Forza quads across 721 cars have aspect 1.83..2.11, matching DSF's 1.90:1 atlas rect),
+     2 mm proud; the Forza quad is dropped.
    - **Rear Forza plate pocket (#408):** Rear only (front closed openings are texture-meshed
      intakes that depth cannot distinguish from pockets). From each flat centre-line paint/trim
      cell on the 1 cm LOD-1 depth map, rays walk left, right, up and down to the first wall
      (surface rises 4 mm within 3 cells, floor tilt removed vertically), gap (hole or 2 cm
      step), or stop (lamp, glass, grille, exhaust); badges/artwork decals are ignored. A
      pocket needs left/right walls and an upper or lower wall (other side wall or gap),
-     centred within 8 cm, <= 0.80 x 0.32 m, tilt within the recess limits, large enough for
-     vanilla's smallest rear plate (0.226 x 0.101 m minus one cell for ray-stop offset), and
-     side walls <= 0.2 m deep (excludes diffuser channels/exhaust surrounds). Among multiple
-     usable pockets: lamp-lit first (`numplate` strip within 2 cm across, 6 cm vertically),
-     then most centre-line seed rows, then nearest the host height. Plate shrinks to clear
-     walls by 2 cm horizontally and 1.5 cm vertically, and shifts vertically to avoid emblems
-     or lamps. Without a usable pocket, a rear `numplate` sets the height prior (just below a
-     horizontal strip — 30/38 strips lighting a pocket sit in its upper wall — or level with
-     vertical strips).
+     <= 0.80 x 0.32 m, tilt within the recess limits, large enough for vanilla's smallest rear
+     plate (0.226 x 0.101 m minus one cell for ray-stop offset), and side walls <= 0.2 m deep
+     (excludes diffuser channels/exhaust surrounds). Among multiple usable pockets: lamp-lit
+     first (`numplate` strip within `LAMP_REACH` = 2.5 cm across, 5 cm vertically), then most
+     centre-line seed rows, then nearest the host height. Plate shrinks to clear walls by 2 cm
+     horizontally and 1.5 cm vertically, and shifts vertically to avoid emblems or lamps.
+     Without a usable pocket, a rear `numplate` sets the height prior (just below a horizontal
+     strip — 30/38 strips lighting a pocket sit in its upper wall — or level with vertical
+     strips).
    - **Depth-map window search:** 1 cm LOD-1 depth map recording material class, section and
      feature (`FEAT_*`: badge/emblem, lamp, grille, exhaust). Flat `trim_art` trims
      (`dsf_trim_gloss`, `dsf_trim_grey`) count as faces; detail trims (`dsf_trim_detail`)
@@ -103,7 +110,8 @@ trim artwork):
    - **Host fallback (`fallback_height`, `rest`; #159, #213, #241, #251, #259):** Searches
      within 0.3 m of prior height and scales (1.0, 0.9, 0.8, min width 0.23 m). Each candidate
      **rests** on the surface `d + tilt*(y - cy) + bend*|s|` (|tilt| <= 14°, each half bent
-     back <= 11°), touching the nearest cell and minimising mean gap (capped at 10 cm). Cost =
+     back <= `BEND_MAX` = 0.21, vanilla 158's max), touching the nearest cell and minimising
+     mean gap (capped at 10 cm). Cost =
      `2 * mean_gap + 0.1 * |dy| + 1.0 * hidden_share + (0.02 if emblem_share > 0.005) +
      0.1 * mixed_section_or_class + 0.05 * shrink`. Hidden features: emblems (badge runs
      <= 0.4 m wide; wider bands are grille artwork), lamps plus a 2 cm `LAMP_MARGIN`, glass,
@@ -167,39 +175,97 @@ Measured on the 568 surveyed cars with a host rear plate (392 with a usable pock
 ## Fitted-rule audit
 
 Every rule, constant, threshold and placement heuristic of `convert/plates.py` (and
-`plates_survey.py`), audited 2026-11-05 against AGENTS.md "Rules come from data, never from
-fitting". Classes as in `wheels.md` (derived, choice, fitted, unknown, numeric, budget,
+`plates_survey.py`), audited 2026-11-05 and surveyed across all 150 vanilla vehicles and all
+721 cached Forza cars (FH1 + FM4) on 2026-12-16 against AGENTS.md "Rules come from data, never
+from fitting". Classes as in `wheels.md` (derived, choice, fitted, unknown, numeric, budget,
 tooling).
 
-Forza draws no plate on most cars, so placement chooses among Forza's own evidence (`numberplate`
-quads, `numplate` lamps, body recesses/faces). Because the search thresholds and costs were
-set on named cars (#159, #179, #213, #241, #251, #259, #408), they remain fitted and marked
-`TODO(fit, #527)` until replaced by a roster-derived rule.
+### 721-car physical survey (#527)
+
+Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 Forza cars:
+
+- **Exact `PLATE_UV` in `host_plates` (removes `DEFAULT_SIZE` and 0.15 / 0.45 m clamps):**
+  In shared chassis atlas `00122b73d1fa1227` (1024 x 512), texel x = 500 (u = 0.4883) is the
+  dark seam outside the plate border (x = 503), while `PLATE_UV` covers the plate face
+  (texels 505..613 x 454..510). The old ±0.005 UV margin swept 4 front-fender triangles
+  (`cu = 0.4882..0.4886`, x = ±0.48 m) on vanilla 189 (`Super Car 01`, host for 9 Forza cars)
+  into its front plate, inflating it from 0.265 x 0.115 m (y = -0.079, tilt = -0.396) to
+  0.986 x 0.468 m (y = +0.097). Exact `u0 <= cu <= u1 and v0 <= cv <= v1` recovers all 272/272
+  vanilla plates with widths strictly in 0.2256..0.4604 m (vanilla 246 `Bus 01` is genuinely
+  0.4604 x 0.2302 m, matching `BUS_TOUR_12`'s 0.4627 x 0.2382 m Forza quad), eliminating
+  `DEFAULT_SIZE` and the 0.15 / 0.45 m width clamps.
+- **`BEND_MAX = 0.21` (vanilla max per-half bend):** All 150 vanilla vehicles peak on vanilla
+  158 (`'68 Camaro`, front) at 23.65° *between* halves = 11.825° per half
+  (`tan(11.825°) = 0.2094`, `0.21` on `rest()`'s 0.01 grid; next Eldorado 149 at `0.1238`;
+  rear max `0.0868`). Unconstrained Forza front fallback bend across 445 cars also has
+  p95 = 0.210.
+- **Forza `numberplate` quad size (removes `allow_up` / 1.3 up-scale):** All 34 Forza
+  `numberplate` quads (18 rear, 16 front across 18 cars) measure 0.293..0.463 x 0.144..0.238 m
+  with aspect ratios 1.832..2.109 (DSF's 108 x 57 atlas plate is 1.895:1). Using Forza's own
+  quad dimensions directly fixes under-sized plates on `BUS_TOUR_12`, `KEN_T440_12`,
+  `TOY_CorollaDX_95`, and `CHE_Express2500Cargo_05`.
+- **`LAMP_REACH = (0.025, 0.05)` (measured roster gap):** Across all 66 rear `numplate`-lamp
+  cars, every lamp-lit real pocket (50/50 within `POCKET_WIDTH`; 51/51 including
+  `AST_DB5Vantage_64` at w = 0.86 m) has `dx <= 0.0126 m` (`PON_FirebirdTransAm_77` side
+  lamps; 49 others 0.000 m) and `dy <= 0.0122 m` (`MCL_MP412C_11`; `0.0270 m` on DB5). Every
+  unlit/unrelated pocket sits at `dx = 0.0376 m` (`CHE_Express2500Cargo_05`) and
+  `dy >= 0.075 m` (`FOR_FocusZX4_05` sub-pocket; `>= 0.116 m` on separate pockets).
+  `(0.025, 0.05)` is the midpoint of `(0.0126, 0.0376) x (0.0270, 0.0750)` (0/721 cars change).
+- **`POCKET_OFF_CENTRE` removed:** Across 849 relaxed rear pockets on all 721 cars, 0/721
+  pockets inside `POCKET_WIDTH x POCKET_HEIGHT` exceed `|s| = 0.08 m` (519 `<= 0.020 m`, max
+  `0.075 m` on `LOT_Cortina_66` and `GMC_YukonXL_01`; 0/721 cars change).
+- **Rules that stay `TODO(fit, #527)` (continuous roster distributions, no clean physical gap):**
+  - *Pocket upper bounds & ray params:* widths taper smoothly past 0.80 m (real wide pockets
+    `0.82..0.86 m` on `LAM_LP7004_12`, `FIA_595_68`, `VOL_XC70_12`, `AST_DB5Vantage_64`
+    overlap full-width trunk panels `0.82..0.94 m`); heights taper smoothly past 0.32 m;
+    `POCKET_RISE` finds 32/37/38/37/37 of 38 lamp-lit pockets for 1..5 cells; `POCKET_GAP`
+    is flat 38/38 over 0.01..0.03 m.
+  - *`choose_pocket` most-rows rule:* 48 multi-pocket rears across 721 cars (note `#693`
+    already eliminated `KOE_CC8_02`'s false lower trapezoid), but `PAG_ZondaCinque_09` (6 vs 5)
+    and `#446` misses remain.
+  - *Height band 0.15..1.45 m:* vanilla spans 0.085..1.091 m, Forza quads 0.338..1.183 m,
+    Forza lamps 0.385..1.324 m; removing 1.45 changes 0/721 cars, while lowering 0.15 lets
+    `SHE_CobraDaytona_65` front take a `tilt = +0.74` lower nose lip at 0.145 m.
+  - *Window search & prior:* on 38 ground-truth lamp-lit rear pockets, `surf_cover` is
+    0.9965..1.000, `rms` is 0..3.3 mm (p95 2.5 mm), `proud` is 0..0.61 (p50 0.23); host prior
+    `|actual_y - host_y|` is smooth (p50 10..21 cm, p90 17..39 cm, max 65 cm).
+  - *Fallback costs, `BRACKET_TILT`, `BADGE_BAND`, `face_cells`:* `BRACKET_TILT = 0.25` is hit
+    by 180/445 front and 38/95 rear fallbacks (continuous unconstrained tilt up to 0.80);
+    `BADGE_BAND = 0.4 m` sits inside a smooth run-width distribution (0.15..0.95 m) where wide
+    wordmarks/bezels overlap grille strips; `face_cells` depth from frontmost centre surface
+    runs continuously to 0.28 m front and 0.99 m rear.
+  - *`LOD_PUSH_LIMIT = 0.08 m`:* true `LOD k vs LOD 1` surface shift on the plate window peaks
+    at 4.27 cm (rear) / 3.36 cm (front) on LOD 3 across all 721 cars, but LOD 5 forms a smooth
+    tail up to 21.17 cm (p95 6.3 cm, p99 11.7 cm, ~30 plates > 8 cm, no gap); on LOD 1 itself
+    re-rasterizing on the plate window can hit narrow fins falling between `plan_end` cell
+    centres (`POR_17_962C_87` centre fin, 16.7 cm).
 
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | Fallback costs (`fallback_height`): `GAP_COST`, `HIDE_COST`, `HIDE_STEP` / `HIDE_NONE`, `MIX_COST`, `SHRINK_COST`, 0.1 x distance from prior, `FALLBACK_SCALES` | 2, 1, 0.02 / 0.005, 0.1, 0.05, 0.1, (1, 0.9, 0.8) | fitted | weights of a sum set on named cars (Delta S4, Cougar Eliminator, Evora) | #527 |
-| `LAMP_MARGIN`, `LAMP_DROP`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 10%, 15%, 0.4 m, 0.1 m | fitted | the Viper GTS-R, ARX-01b, Evora, BMW M1 | #527 |
-| `rest`: `BRACKET_TILT`, `BEND_MAX` | 0.25, 0.2 | fitted | vanilla bends up to 24° (above); the cap is not vanilla's | #527 |
-| Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `MIN_FIT`, forza-mesh 1.3 up-scale | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
-| Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_OFF_CENTRE`, `POCKET_ROOM`, `LAMP_REACH`; `choose_pocket`'s most-rows rule | 3, 2 cm, 8, 0.80 / 0.32 m, 8 cm, (2, 1.5) cm, (2, 6) cm | fitted | set on E46 M3, Focus RS500, Joss JT1 (#408); CC8 picks wrong pocket of two | #527, #446 |
-| Height band of pockets and windows | 0.15..1.45 m over the ground | fitted | | #527 |
+| `LAMP_MARGIN`, `LAMP_DROP`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 10%, 15%, 0.4 m, 0.1 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
+| `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 180/445 front and 38/95 rear fallbacks; not vanilla's tilt limit | #527 |
+| Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
+| Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_ROOM`; `choose_pocket`'s most-rows rule | 3, 2 cm, 8, 0.80 / 0.32 m, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m; multi-pocket misses (#446) | #527, #446 |
+| Height band of pockets and windows | 0.15..1.45 m over the ground | fitted | lower bound still protects `SHE_CobraDaytona_65` front (0.145 m lip) | #527 |
 | Height prior (`plan`) | host plate's share of host body box mapped onto Forza body box | fitted | vanilla geometry as prior for Forza plate location (replaced by rear plate lamp when present) | #527 |
-| `DEFAULT_SIZE` for hosts with width < 0.15 or > 0.45 m | 0.26 x 0.122 m (vanilla median) | fitted | fleet median used per car (Super Car 01's 0.99 m front) | #527 |
-| `LOD_PUSH_LIMIT` | 8 cm | unknown | | #527 |
+| `LOD_PUSH_LIMIT` | 8 cm | unknown | LOD 3 max 4.27 cm across 721 cars; LOD 5 tail smooth to 21.2 cm | #527 |
 
 ### Derived or choice (kept)
 
-- **Vanilla parts:** `PLATE_UV`, `SHARED_ATLAS_MATERIALS`, host plate presence/size,
-  orientation, winding, material, panel and crush (`plate_section`, `damage.section_rule`),
-  `VANILLA_MIN_PLATE` (0.226 x 0.101 m), `MIN_WIDTH` (0.23 m), `PROUD` (3 mm), `PLATE_AO`
-  (~0.5), `FACE_DOWN` and `MAX_TILT` (vanilla tilts; host tilt where lower).
-- **Forza data:** `numberplate` quads (`FORZA_PLATE_TECHNIQUES`), `numplate` plate lamps
-  (`plate_lamps`, `lamp_height`), technique classes (`CLASS`, `feature`).
+- **Vanilla parts:** `PLATE_UV` (exact face rect in `host_plates`, eliminating `DEFAULT_SIZE`),
+  `SHARED_ATLAS_MATERIALS`, host plate presence/size, orientation, winding, material, panel
+  and crush (`plate_section`, `damage.section_rule`), `VANILLA_MIN_PLATE` (0.226 x 0.101 m),
+  `MIN_WIDTH` (0.23 m), `PROUD` (3 mm), `PLATE_AO` (~0.5), `FACE_DOWN` and `MAX_TILT`
+  (vanilla tilts; host tilt where lower), `BEND_MAX` (0.21, vanilla 158's per-half bend).
+- **Forza data:** `numberplate` quads and their exact size (`FORZA_PLATE_TECHNIQUES`),
+  `numplate` plate lamps (`plate_lamps`, `lamp_height`), technique classes (`CLASS`,
+  `feature`).
 - **Roster-surveyed choices:** `POCKET_DEEP` 0.2 m (#445), `POCKET_ENDS` rear only (#408),
-  lamp-lit pocket first.
+  `LAMP_REACH` (0.025, 0.05) m (#527, midpoint of measured 721-car gap), lamp-lit pocket first
+  (`POCKET_OFF_CENTRE` removed: 0/721 cars exceed 0.08 m).
 - **Numeric / tooling:** `PX` 1 cm, `DEPTH_CHUNK`, `POCKET_REACH`, `POCKET_MERGE`, depth-map
   range, `half_width` 0.9 m; `plates_survey` (`NEAR` 5 cm, flags).
 
