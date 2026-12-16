@@ -899,6 +899,33 @@ def _rotor_joint(triangles, materials) -> float | None:
     return outer
 
 
+def _rotor_hub_boundary(triangles, materials) -> float | None:
+    """Outer radius of Forza's `hub` subsection when it forms a full inner hat inside the disc:
+    either welded along a closed seam (_rotor_joint, 459 axles) or a separate non-welded hub shell
+    surrounding the spin axis strictly inside the disc's outer radius (411 additional two-piece
+    rotors such as HOL_HSVGTS_11 and AST_One77_10; rejects LOT_Elise111S_05 where `hub` reaches
+    the outer rim)."""
+    joint = _rotor_joint(triangles, materials)
+    if joint is not None:
+        return joint
+    if set(materials) not in ({"hub", "brake"}, {"hub", "rotor"}):
+        return None
+    hub = [p for (ps, _), material in zip(triangles, materials, strict=True) if material == "hub" for p in ps]
+    disc = [p for (ps, _), material in zip(triangles, materials, strict=True) if material != "hub" for p in ps]
+    if not hub or not disc:
+        return None
+    r_hub = max(map(_radius, hub))
+    r_disc = max(map(_radius, disc))
+    # Require a non-degenerate friction ring outside the hub (> 1 mm, clearing 16-bit vertex
+    # quantisation so outer-rim hubs like LOT_Elise111S_05 with r_disc - r_hub = 3.5 um reject).
+    if r_hub <= 0.0 or r_disc - r_hub <= 1e-3:
+        return None
+    angles = sorted(math.atan2(p[2], p[1]) for p in hub if _radius(p) > 1e-4)
+    if not angles or any(b - a >= math.pi for a, b in zip(angles, [*angles[1:], angles[0] + math.tau], strict=True)):
+        return None
+    return r_hub
+
+
 def _fitted_roles(triangles) -> list[str]:
     outer = max(_radius(p) for ps, _ in triangles for p in ps)
     return [ROTOR_DISC if _radius(_centroid(ps)) >= ROTOR_RING * outer else ROTOR_HUB for ps, _ in triangles]
@@ -912,6 +939,7 @@ def plain_rotor(
     disc_role: str | None = None,
     hub_role: str | None = None,
     uniform_role: str | None = None,
+    hub_mask: list[bool] | None = None,
 ) -> tuple[list, list[str]]:
     """A plain stand-in of the rotor's size: the friction ring (both faces, its rim and its inner
     edge) over the ring triangles' axial extent, and a hat (a cylinder and its face) over the
@@ -956,8 +984,12 @@ def plain_rotor(
             quad(at(x0, r1, t0), at(x1, r1, t0), at(x1, r1, t1), at(x0, r1, t1), radial)
         return out, [uniform_role] * len(out)
 
-    ring = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == d_role for p in ps]
-    hat = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == h_role for p in ps] or ring
+    if hub_mask is not None:
+        ring = [p for (ps, _), is_h in zip(triangles, hub_mask, strict=True) if not is_h for p in ps]
+        hat = [p for (ps, _), is_h in zip(triangles, hub_mask, strict=True) if is_h for p in ps] or ring
+    else:
+        ring = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == d_role for p in ps]
+        hat = [p for (ps, _), role in zip(triangles, roles, strict=True) if role == h_role for p in ps] or ring
     r0 = joint if joint is not None else ROTOR_RING * r1
     rx = (
         (min(p[0] for p in ring), max(p[0] for p in ring)) if ring else (min(p[0] for p in pts), max(p[0] for p in pts))
@@ -1018,18 +1050,33 @@ def _plain_rotor_from_texture(triangles, materials, joint, tex) -> tuple[list, l
         h_role = part_swatch(hub_i, g_hub)
         d_role = part_swatch(disc_i, g_rotor)
         roles = [h_role if m == "hub" else d_role for m in materials]
-        return plain_rotor(triangles, roles, joint, disc_role=d_role, hub_role=h_role)
+        return plain_rotor(
+            triangles,
+            roles,
+            joint,
+            disc_role=d_role,
+            hub_role=h_role,
+            hub_mask=[m == "hub" for m in materials],
+        )
     split = _radial_otsu_split(list(range(len(triangles))), tri_r, tri_srgb, tri_area)
     if split is None:
         u_role = part_swatch(list(range(len(triangles))), g_rotor)
         return plain_rotor(triangles, [u_role] * len(triangles), None, uniform_role=u_role)
     inner_i, outer_i, r_cut = split
+    inner_set = set(inner_i)
     h_role = part_swatch(inner_i, g_hub)
     d_role = part_swatch(outer_i, g_rotor)
     roles = [d_role] * len(triangles)
     for k in inner_i:
         roles[k] = h_role
-    return plain_rotor(triangles, roles, r_cut, disc_role=d_role, hub_role=h_role)
+    return plain_rotor(
+        triangles,
+        roles,
+        r_cut,
+        disc_role=d_role,
+        hub_role=h_role,
+        hub_mask=[k in inner_set for k in range(len(triangles))],
+    )
 
 
 def brake_rotor_section(
@@ -1050,7 +1097,7 @@ def brake_rotor_section(
     triangles, materials, uvs = _rotor_triangles_and_uvs(rotor)
     if not triangles:
         return None
-    joint = _rotor_joint(triangles, materials)
+    joint = _rotor_hub_boundary(triangles, materials)
     tex = _sample_rotor_texture(triangles, uvs, car_dir, rotor[0].version)
     if plain:  # wound like the carbin's own triangles
         front = _winding(triangles)

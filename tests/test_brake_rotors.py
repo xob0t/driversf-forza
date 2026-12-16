@@ -253,6 +253,48 @@ class BlurRamp(unittest.TestCase):
         self.assertTrue(plain.plain)
         self.assertIsNone(off)
 
+    def test_prepare_cache_key_separates_brake_rotor_modes(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        class _DummyTex:
+            def __init__(self, mode):
+                self.mode = mode
+                self.lens_report = {}
+                self.families = {}
+                self.gloss_materials = []
+                self.gloss_report = {}
+
+            def plan(self, *_args, **_kwargs):
+                pass
+
+            def dds(self, **_kwargs):
+                return b""
+
+            def summary(self):
+                return ""
+
+        cache: dict = {}
+        installed = mock.Mock(texture=b"\x00" * 8)
+        with (
+            mock.patch.object(dm, "child", return_value=None),
+            mock.patch.object(dm, "host_texture", return_value=None),
+            mock.patch.object(dm, "install_full", return_value=installed),
+            mock.patch.object(dm, "Texturing", side_effect=lambda *_a, **kw: _DummyTex(kw["brake_rotors"])),
+        ):
+            full, _ = dm.prepare(
+                None, None, None, Path(), [], {1}, log=lambda _s: None, brake_rotors=True, retry_cache=cache
+            )
+            plain, _ = dm.prepare(
+                None, None, None, Path(), [], {1}, log=lambda _s: None, brake_rotors="plain", retry_cache=cache
+            )
+            full_again, _ = dm.prepare(
+                None, None, None, Path(), [], {1}, log=lambda _s: None, brake_rotors=True, retry_cache=cache
+            )
+        self.assertIsNot(full.texturing, plain.texturing)
+        self.assertIs(full.texturing, full_again.texturing)
+        self.assertEqual(full.texturing.mode, True)
+        self.assertEqual(plain.texturing.mode, "plain")
+
 
 class TextureDerivedSwatches(unittest.TestCase):
     """Swatches and radial splits derived from Forza's nodamage_LOD0.xds and `rotor` shader (#524)."""
@@ -346,6 +388,31 @@ class TextureDerivedSwatches(unittest.TestCase):
                 sec = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d)
         dec.assert_not_called()
         self.assertEqual({sub.material for sub in sec.subsections}, {forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB})
+
+    def test_non_welded_two_piece_rotor_keeps_stepped_hat_even_when_same_swatch(self):
+        """A floating two-piece rotor (hub strictly inside disc, no shared vertices, e.g.
+        HOL_HSVGTS_11) keeps its exact hub radius and axial step in plain_rotor even when hub
+        and disc map to the same GLOBAL_Tyre swatch; a hub reaching the outer rim is rejected."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        rotor = self._textured_rotor(version=2, single_material=False)
+        self.assertIsNone(wheels._rotor_joint(*wheels._rotor_triangles(rotor)))
+        self.assertAlmostEqual(wheels._rotor_hub_boundary(*wheels._rotor_triangles(rotor)), 0.07, places=6)
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=self._mock_atlas(100, 100)):
+                plain = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d, plain=True)
+        # Outer ring (r > 0.07) stays at disc's x=+0.02; inner hat steps out to x=-0.03
+        outer_x = {round(v.position[0], 6) for v in plain.lod_vertices if math.hypot(*v.position[1:]) > 0.075}
+        inner_x = {round(v.position[0], 6) for v in plain.lod_vertices if math.hypot(*v.position[1:]) <= 0.075}
+        self.assertEqual(outer_x, {0.02})
+        self.assertEqual(min(inner_x), -0.03)
+        # Reject if hub reaches the outer disc radius (like LOT_Elise111S_05)
+        bad_rotor = self._textured_rotor(version=2, single_material=False)
+        verts = bad_rotor[0].vertices_for(bad_rotor[0].subsections[1])
+        verts[-1].position = (-0.03, 0.14, 0.0)
+        self.assertIsNone(wheels._rotor_hub_boundary(*wheels._rotor_triangles(bad_rotor)))
 
 
 if __name__ == "__main__":
