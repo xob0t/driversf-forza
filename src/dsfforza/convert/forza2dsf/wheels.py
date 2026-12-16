@@ -4,7 +4,7 @@ and axle fits."""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -612,17 +612,13 @@ def is_rotor(sub) -> bool:
 # barrel's inside 0.15, the tread 0.29, with no up/down term (the wheel turns). With
 # the flat 0.42 the inside of a wheel lit like its face: the 205 T16's white rim read
 # as a plain disc, its holes showing the white barrel behind (research/wheels.md,
-# "Wheel shading"). wheel_sky gives each vertex WHEEL_SKY_OPEN x the share of a
-# cosine-weighted hemisphere that escapes: rays into the wheel's own triangles are
-# blocked (marched through a WHEEL_AO_VOXEL grid of them; hits closer than
-# WHEEL_AO_SKIP voxels are the vertex's own surface), rays heading inboard (-x
-# in the DSF wheel frame) end on the car, and rays leaving past the tyre's radius
-# count WHEEL_SKY_SIDE (the arch above, the road below): the tread comes out at
-# about 0.3 like vanilla instead of 0.45.
-# TODO(fit, #525): both levels are vanilla's (the outward faces' median of medians; a side
-# share that puts the tread near vanilla's 0.29), not the engine's lighting.
-WHEEL_SKY_OPEN = 0.64
-WHEEL_SKY_SIDE = 0.5
+# "Wheel shading"). Each escaping ray points above the horizon for half a
+# revolution. Its upper half-turn is then clipped against the body at each hub
+# sharing the part (research/wheels.md, "Wheel sky term", #525).
+WHEEL_SKY_OPEN = 0.5
+# The isolated wheel has no arch. tools/re/sky_bake.py varies this diagnostic
+# weight for exits through the sides of the voxel box. Ports test ALL exits.
+WHEEL_SKY_SIDE = 1.0
 WHEEL_AO_RAYS = 24
 WHEEL_AO_VOXEL = 0.003  # metres
 WHEEL_AO_SKIP = 3  # voxels
@@ -658,10 +654,12 @@ def _voxel_uv(n: int):
     return hit
 
 
-def wheel_sky(points, normals, triangles) -> list[float]:
+def wheel_sky(points, normals, triangles, *, arches=()) -> list[float]:
     """s0.w for wheel vertices (DSF wheel frame: outboard +x): WHEEL_SKY_OPEN x the
     unoccluded share of each vertex's hemisphere, the wheel's own `triangles`
-    ((n, 3, 3) positions) as occluders and the inboard half-space closed."""
+    ((n, 3, 3) positions) as occluders and the inboard half-space closed.
+    Each arch is the body in one hub frame. Average the clear upper arc
+    of each surviving ray over all instances of this part."""
     import numpy as np
 
     pts = np.asarray(points, float).reshape(-1, 3)
@@ -683,15 +681,19 @@ def wheel_sky(points, normals, triangles) -> list[float]:
     h = WHEEL_AO_VOXEL
     from dsfforza import _accel
 
-    vis = _accel.wheel_sky(pts, nrm, tri, _hemisphere(WHEEL_AO_RAYS), h, WHEEL_AO_SKIP, WHEEL_AO_BLOCK, WHEEL_SKY_SIDE)
-    if vis is None:
-        vis = _wheel_sky_py(pts, nrm, tri, h)
+    side = 1.0 if arches else WHEEL_SKY_SIDE
+    light = _accel.wheel_rays(pts, nrm, tri, _hemisphere(WHEEL_AO_RAYS), h, WHEEL_AO_SKIP, WHEEL_AO_BLOCK, side)
+    if light is None:
+        light = _wheel_rays_py(pts, nrm, tri, h, side)
+    if arches:
+        _shade_escapes(light, pts, nrm, arches)
+    vis = light.mean(axis=1)
     if inv_idx is not None:
         vis = vis[inv_idx]
     return [round(float(WHEEL_SKY_OPEN * v), 4) for v in vis]
 
 
-def _wheel_sky_py(pts, nrm, tri, h: float):
+def _wheel_rays_py(pts, nrm, tri, h: float, side: float):
     import numpy as np
 
     corners = np.concatenate([tri.reshape(-1, 3), pts])
@@ -721,14 +723,7 @@ def _wheel_sky_py(pts, nrm, tri, h: float):
                 k = np.floor(s, out=s).astype(np.int32)
                 cell = k if cell is None else cell * dim_t[x] + k
             solid[cell.reshape(-1)] = True
-    hemi = _hemisphere(WHEEL_AO_RAYS)
-    helper = np.where(np.abs(nrm[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
-    t = np.cross(nrm, helper)
-    t /= np.linalg.norm(t, axis=1, keepdims=True)
-    bt = np.cross(nrm, t)
-    dirs = (
-        hemi[None, :, :1] * t[:, None] + hemi[None, :, 1:2] * bt[:, None] + hemi[None, :, 2:] * nrm[:, None]
-    ).reshape(-1, 3)
+    dirs = _wheel_directions(nrm)
     pos = np.repeat(pts + nrm * h, WHEEL_AO_RAYS, 0)
     light = np.zeros(len(dirs))  # per ray: 1 out of the wheel's face, WHEEL_SKY_SIDE out of its side
     # Each ray steps h along its direction until it leaves the grid, or (once
@@ -778,23 +773,214 @@ def _wheel_sky_py(pts, nrm, tri, h: float):
             out = ~inside[rays, at]
             if out.any():
                 ro = rays[out]
-                light[idx[ro]] = np.where(front[ro, at[out]], 1.0, WHEEL_SKY_SIDE)
+                light[idx[ro]] = np.where(front[ro, at[out]], 1.0, side)
             go = ~stops
             idx, pos, step = idx[go], [c[go] for c in pos], [c[go] for c in step]
-    return light.reshape(-1, WHEEL_AO_RAYS).mean(1)
+    return light.reshape(-1, WHEEL_AO_RAYS)
+
+
+def _wheel_directions(nrm):
+    hemi = _hemisphere(WHEEL_AO_RAYS)
+    helper = np.where(np.abs(nrm[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    t = np.cross(nrm, helper)
+    t /= np.linalg.norm(t, axis=1, keepdims=True)
+    bt = np.cross(nrm, t)
+    return (
+        hemi[None, :, :1] * t[:, None] + hemi[None, :, 1:2] * bt[:, None] + hemi[None, :, 2:] * nrm[:, None]
+    ).reshape(-1, 3)
+
+
+@dataclass(frozen=True)
+class WheelArches:
+    """The unsteered hubs that share one bake, in Forza body coordinates."""
+
+    sections: tuple = field(compare=False)
+    hubs: tuple
+    body_ids: tuple = field(init=False)
+
+    def __post_init__(self):
+        # Keep the sections alive for as long as their IDs are in the bake cache.
+        object.__setattr__(self, "body_ids", tuple(map(id, self.sections)))
+
+    def frames(self):
+        from dsfforza.convert import forza_materials as fm
+
+        # The same finest exterior geometry for every wheel LOD (as in car._arch_fit_wheels).
+        lod = min((s.lod for section in self.sections for s in section.subsections if s.lod > 0), default=1)
+        parts = [
+            carbin.pool_arrays(section.vertices_for(sub))[0][sub.tri_array()]
+            for section in self.sections
+            for sub in section.subsections
+            if sub.lod == lod and fm.classify(sub.material)[0] not in (fm.SKIP, fm.GLASS)
+        ]
+        body = np.concatenate(parts) if parts else np.empty((0, 3, 3))
+        # Placement turns about y. The negative DSF side turns back again (UPVH).
+        return tuple((body - hub) * (side, 1, side) for hub, side in self.hubs)
+
+
+def wheel_arches(body, place, front, rear):
+    def pair(half_track, y, z):
+        return tuple((place.forza((side * half_track, y, z)), -side) for side in (1, -1))
+
+    f, r = pair(*front), pair(*rear)
+    return {k: WheelArches(tuple(body), hubs) for k, hubs in (("front", f), ("rear", r), ("both", f + r))}
+
+
+def _shade_escapes(light, pts, nrm, arches):
+    """The wheel rotates rigidly. Only the rays surviving its march need a body test."""
+    idx = np.flatnonzero(light)
+    if not len(idx):
+        return
+    p = (pts + nrm * WHEEL_AO_VOXEL)[idx // WHEEL_AO_RAYS]
+    d = _wheel_directions(nrm)[idx]
+    # Shift the start angle for each ray so d points up in yz. Then sky is
+    # -pi/2 < angle < pi/2. Rotate the origin by the SAME angle as the ray.
+    r = np.hypot(d[:, 1], d[:, 2])
+    # Exactly axial directions stay on the horizon for the whole turn.
+    if np.any(r == 0):
+        light.flat[idx[r == 0]] = 0
+        keep = r > 0
+        idx, p, d, r = idx[keep], p[keep], d[keep], r[keep]
+        if not len(idx):
+            return
+    rays = np.column_stack(
+        (p[:, 0], (p[:, 1] * d[:, 1] + p[:, 2] * d[:, 2]) / r, (p[:, 2] * d[:, 1] - p[:, 1] * d[:, 2]) / r, d[:, 0], r)
+    )
+    blocked = sum(_blocked_turn(rays, tri) for tri in arches)
+    light.flat[idx] = np.maximum(0, 1 - blocked / (len(arches) * np.pi))
+
+
+def _arch_bounds(tri):
+    """Conservative axial and squared-radius bounds of each triangle."""
+    lo, hi = tri.min(1), tri.max(1)
+    near = np.maximum(0, np.maximum(lo[:, 1:], -hi[:, 1:]))
+    return np.column_stack((lo[:, 0], hi[:, 0], (near**2).sum(1), (tri[:, :, 1:] ** 2).sum(2).max(1)))
+
+
+def _overlap(rays, bounds):
+    # In the ray's frame r(t)^2 = (y + t*dy)^2 + z^2. Test its range in the
+    # triangle's x slab, scaling by dx^2 to include even axial-plane rays.
+    x, y, z, dx, dy = rays.T
+    lo, hi, rmin, rmax = bounds.T
+    a = y * dx + dy * np.maximum(0, lo - x)
+    b = y * dx + dy * (hi - x)
+    near = np.maximum(0, np.maximum(a, -b))
+    far = np.maximum(-a, b)
+    return (x <= hi) & (near**2 <= (rmax - z * z) * dx**2) & ((dx == 0) | (far**2 >= (rmin - z * z) * dx**2))
+
+
+def _arch_tree(tri):
+    """Binary bounds tree, leaves n..2n-1 ordered by distance from axle."""
+    n = len(tri)
+    bounds = np.zeros((2 * n, 4))
+    boxes = _arch_bounds(tri)
+    order = np.argsort(boxes[:, 2] + boxes[:, 3])
+    bounds[n:] = boxes[order]
+    stop = n
+    while stop > 1:
+        start = (stop + 1) // 2
+        children = bounds[2 * start : 2 * stop].reshape(-1, 2, 4)
+        bounds[start:stop, ::2] = children[:, :, ::2].min(1)
+        bounds[start:stop, 1::2] = children[:, :, 1::2].max(1)
+        stop = start
+    a = tri[order]
+    b = a[:, [1, 2, 0]]
+    normal = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
+    edges = np.concatenate((b - a, np.cross(a, b)), axis=2)
+    plane = np.column_stack((normal, a[:, 0]))
+    return bounds, np.concatenate((edges, plane[:, None, :]), axis=1)
+
+
+def _arch_pairs(rays, bounds):
+    n = len(bounds) // 2
+    i = np.arange(len(rays))
+    j = np.ones(len(i), int)
+    while len(i):
+        hit = _overlap(rays[i], bounds[j])
+        leaf = hit & (j >= n)
+        if leaf.any():
+            yield i[leaf], j[leaf] - n
+        branch = hit & (j < n)
+        i = np.tile(i[branch], 2)
+        j = np.concatenate((2 * j[branch], 2 * j[branch] + 1))
+
+
+def _turn_intervals(rays, tri):
+    """For each edge test dot(d, cross(A-p,B-p)) and the plane test
+    dot(A-p,N), split at its zeros in t = tan(angle/2). See wheels.md."""
+    x, y, z, dx, dy = rays.T[:, :, None]
+    ex, ey, ez, cx, cy, cz = np.moveaxis(tri[:, :3], 2, 0)
+    nx, ny, nz, ax, ay, az = tri[:, 3].T[:, :, None]
+    # dot(d, cross(A,B)) + dot(cross(p,d), B-A), plus the plane numerator.
+    const = np.hstack((dx * cx - z * dy * ex, (ax - x) * nx + ay * ny + az * nz))
+    cos = np.hstack((dy * cy + z * dx * ey + (x * dy - y * dx) * ez, -y * ny - z * nz))
+    sin = np.hstack((dy * cz - (x * dy - y * dx) * ey + z * dx * ez, z * ny - y * nz))
+    a, b, c = const - cos, 2 * sin, const + cos
+    disc = b * b - 4 * a * c
+    q = -0.5 * (b + np.copysign(np.sqrt(np.maximum(0, disc)), b))
+    roots = np.hstack(
+        [np.divide(u, v, out=np.ones_like(u), where=(disc >= 0) & (abs(u) < abs(v))) for u, v in ((q, a), (c, q))]
+    )
+    cuts = np.sort(roots, axis=1)
+    lo = np.pad(cuts, ((0, 0), (1, 0)), constant_values=-1)
+    hi = np.pad(cuts, ((0, 0), (0, 1)), constant_values=1)
+    pair, k = np.nonzero(hi > lo)
+    left, right = lo[pair, k], hi[pair, k]
+    mid = ((left + right) / 2)[:, None]
+    value = (a[pair] * mid + b[pair]) * mid + c[pair]
+    hit = (value >= 0).all(1) | (value <= 0).all(1)
+    hit &= value[:, :3].sum(1) != 0
+    return pair[hit], left[hit], right[hit]
+
+
+def _blocked_turn(rays, tri):
+    """Measure the union of blocked intervals on each ray's upper half-turn."""
+    from dsfforza import _accel
+
+    tri = tri[np.isfinite(tri).all((1, 2))]
+    tri = tri[tri[:, :, 0].max(1) >= rays[:, 0].min()]
+    if not len(tri):
+        return np.zeros(len(rays))
+    bounds, faces = _arch_tree(tri)
+    blocked = _accel.wheel_turn(rays, bounds, faces)
+    if blocked is not None:
+        return blocked
+    out = np.zeros(len(rays))
+    # Bound peak scratch space in the NumPy fallback.
+    block_size = 512
+    for start in range(0, len(rays), block_size):
+        block = rays[start : start + block_size]
+        pairs = list(_arch_pairs(block, bounds))
+        if not pairs:
+            continue
+        i, j = map(np.concatenate, zip(*pairs))
+        pair, a, b = _turn_intervals(block[i], faces[j])
+        if not len(pair):
+            continue
+        # Sort all starts and ends together. The bracket count returns to
+        # zero at each union boundary (and always between different rays).
+        ids = np.tile(i[pair], 2)
+        ends = np.concatenate((a, b))
+        order = np.lexsort((ends, ids))
+        depth = np.cumsum(np.where(order < len(a), 1, -1))
+        end = order[depth == 0]
+        begin = order[np.roll(depth == 0, 1)]
+        angles = 2 * (np.arctan(ends[end]) - np.arctan(ends[begin]))
+        out[start : start + len(block)] = np.bincount(ids[end], angles, minlength=len(block))
+    return out
 
 
 _wheel_sky_cache: dict = {}
 
 
-def wheel_skies(sections, lod: int, fit=(1.0, 1.0)) -> dict:
+def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     """{(id(pool), index): s0.w} for the vertices of the wheel model's drawn
     subsections at `lod` (wheel_sky over those triangles, in the fitted frame).
-    Cached per (sections, lod, fit): the full and exterior entries draw the same LODs."""
+    Cached per (sections, lod, fit, arches): the full and exterior entries draw the same LODs."""
     from dsfforza.convert import forza_materials as fm
 
     non_blur = [s for s in sections if not (s.subsections and all(is_blur_disc(sub) for sub in s.subsections))]
-    key = (tuple(id(s) for s in non_blur), lod, tuple(fit))
+    key = (tuple(id(s) for s in non_blur), lod, tuple(fit), arches)
     hit = _wheel_sky_cache.get(key)
     if hit is not None and all(a is b for a, b in zip(hit[0], non_blur)):
         return hit[1]
@@ -809,9 +995,12 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0)) -> dict:
                 for i in t:
                     verts.setdefault((id(pool), i), pool[i])
     keys = list(verts)
-    skies = wheel_sky(
-        [wheel_point(verts[k].position, fit) for k in keys], [wheel_normal(verts[k].normal, fit) for k in keys], tris
-    )
+    points = [wheel_point(verts[k].position, fit) for k in keys]
+    normals = [wheel_normal(verts[k].normal, fit) for k in keys]
+    if arches is None:
+        skies = wheel_sky(points, normals, tris)
+    else:
+        skies = wheel_sky(points, normals, tris, arches=arches.frames())
     out = dict(zip(keys, skies))
     if len(_wheel_sky_cache) > 32:
         _wheel_sky_cache.clear()

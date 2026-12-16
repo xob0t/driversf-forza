@@ -92,7 +92,8 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     "dsff_dds_alpha_blocks": ([_C_U8_P, _C_I64, _C_U8_P], None),
     "dsff_dds_encode_dxt1": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
     "dsff_dds_encode_dxt5": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
-    "dsff_wheel_sky": (
+    "dsff_wheel_turn": ([_C_DBL_P, _C_I64, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P], _C_I32),
+    "dsff_wheel_rays": (
         [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_I32, _C_DBL, _C_DBL_P],
         _C_I32,
     ),
@@ -521,6 +522,9 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
 
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     for name, (argtypes, restype) in _SIGNATURES.items():
+        # Older ABI 7 builds lack the per-ray wheel exports. Keep other kernels available.
+        if name in ("dsff_wheel_turn", "dsff_wheel_rays") and not hasattr(lib, name):
+            continue
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
@@ -819,7 +823,27 @@ def dds_encode_dxt5(rgba: bytes | bytearray, width: int, height: int) -> bytes |
     return out.tobytes()
 
 
-def wheel_sky(
+def wheel_turn(rays, bounds, triangles):
+    lib = load()
+    if lib is None or not hasattr(lib, "dsff_wheel_turn"):
+        return None
+    rays, bounds, triangles = (np.ascontiguousarray(a, dtype=np.float64) for a in (rays, bounds, triangles))
+    n = len(triangles)
+    if rays.shape != (len(rays), 5) or bounds.shape != (2 * n, 4) or triangles.shape != (n, 4, 6):
+        return None
+    blocked = np.empty(len(rays), dtype=np.float64)
+    rc = lib.dsff_wheel_turn(
+        rays.ctypes.data_as(_C_DBL_P),
+        len(rays),
+        bounds.ctypes.data_as(_C_DBL_P),
+        triangles.ctypes.data_as(_C_DBL_P),
+        n,
+        blocked.ctypes.data_as(_C_DBL_P),
+    )
+    return blocked if rc == 0 else None
+
+
+def wheel_rays(
     pts: np.ndarray,
     nrm: np.ndarray,
     tri: np.ndarray,
@@ -830,7 +854,7 @@ def wheel_sky(
     sky_side: float,
 ) -> np.ndarray | None:
     lib = load()
-    if lib is None:
+    if lib is None or not hasattr(lib, "dsff_wheel_rays"):
         return None
     pts_c = np.ascontiguousarray(pts, dtype=np.float64)
     nrm_c = np.ascontiguousarray(nrm, dtype=np.float64)
@@ -847,8 +871,8 @@ def wheel_sky(
         or len(hemi_c) == 0
     ):
         return None
-    vis = np.empty(len(pts_c), dtype=np.float64)
-    rc = lib.dsff_wheel_sky(
+    vis = np.empty((len(pts_c), len(hemi_c)), dtype=np.float64)
+    rc = lib.dsff_wheel_rays(
         pts_c.ctypes.data_as(_C_DBL_P),
         nrm_c.ctypes.data_as(_C_DBL_P),
         len(pts_c),
