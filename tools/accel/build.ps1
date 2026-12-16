@@ -54,8 +54,9 @@ $utf8 = New-Object Text.UTF8Encoding $false
 $sha = [Security.Cryptography.SHA256]::Create()
 try {
     $rootPrefix = $PSScriptRoot.TrimEnd('\', '/') + '\'
-    $srcEntries = @(Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {
+    $srcEntries = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($rootPrefix.Length) -replace '\\', '/'
+        if ($rel.Split('/') | Where-Object { $_.StartsWith('.') }) { return }
         [PSCustomObject]@{ Rel = $rel; Path = $_.FullName }
     })
     [Array]::Sort($srcEntries, [Comparison[object]]{ param($a, $b) [StringComparer]::Ordinal.Compare($a.Rel, $b.Rel) })

@@ -629,6 +629,9 @@ def test_render_compare_warns_once_when_accel_unavailable():
     from dsfforza.harness import render_diff
 
     missing = _accel.AccelStatus(state="missing", detail="not found")
+    stale = _accel.AccelStatus(
+        state="stale", path=Path("out/accel/dsff_accel.dll"), abi=_accel.ABI_VERSION, detail="sources changed"
+    )
     loaded = _accel.AccelStatus(state="loaded", path=Path("out/accel/dsff_accel.dll"), abi=_accel.ABI_VERSION)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -640,14 +643,15 @@ def test_render_compare_warns_once_when_accel_unavailable():
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DSFFORZA_NO_ACCEL", None)
-            err = io.StringIO()
-            with (
-                mock.patch.object(_accel, "status", return_value=missing),
-                mock.patch.object(rc, "_run", return_value=[]),
-                mock.patch("sys.stderr", err),
-            ):
-                rc.run(build, out, cars)
-            assert err.getvalue().count("WARNING:") == 1
+            for bad in (missing, stale):
+                err = io.StringIO()
+                with (
+                    mock.patch.object(_accel, "status", return_value=bad),
+                    mock.patch.object(rc, "_run", return_value=[]),
+                    mock.patch("sys.stderr", err),
+                ):
+                    rc.run(build, out, cars)
+                assert err.getvalue().count("WARNING:") == 1
 
             # Empty car list -> no warning.
             err_empty = io.StringIO()
@@ -669,18 +673,19 @@ def test_render_compare_warns_once_when_accel_unavailable():
                 rc.run(build, out, cars)
             assert err_ok.getvalue() == ""
 
-            # render_diff.run warns once when changed cars are rendered, silent when none changed.
-            err_diff = io.StringIO()
+            # render_diff.run warns once when changed cars are rendered (missing or stale), silent when none changed.
             changed = [{"media": "CAR_1", "spool_id": 1, "before_spool_id": 1}]
             counts = {"changed": 1, "unchanged": 0, "new": [], "gone": []}
-            with (
-                mock.patch.object(_accel, "status", return_value=missing),
-                mock.patch.object(render_diff, "changed_cars", return_value=(changed, counts)),
-                mock.patch.object(render_diff, "_worker", return_value=[]),
-                mock.patch("sys.stderr", err_diff),
-            ):
-                render_diff.run(build, build, root / "diff")
-            assert err_diff.getvalue().count("WARNING:") == 1
+            for bad in (missing, stale):
+                err_diff = io.StringIO()
+                with (
+                    mock.patch.object(_accel, "status", return_value=bad),
+                    mock.patch.object(render_diff, "changed_cars", return_value=(changed, counts)),
+                    mock.patch.object(render_diff, "_worker", return_value=[]),
+                    mock.patch("sys.stderr", err_diff),
+                ):
+                    render_diff.run(build, build, root / "diff")
+                assert err_diff.getvalue().count("WARNING:") == 1
 
             err_same = io.StringIO()
             with (

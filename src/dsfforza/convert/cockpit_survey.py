@@ -119,7 +119,7 @@ def survey_one(source, media: str, work: Path, dbs: list[Path]) -> dict:
 def _idle_priority() -> None:
     from dsfforza.build import gentle
 
-    gentle.set_priority(gentle.IDLE)
+    gentle.set_idle()
 
 
 def _survey_task(task) -> dict:
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     from dsfforza.build import gentle
 
-    gentle.set_priority(gentle.IDLE)
+    gentle.set_idle()
     from dsfforza.build.forza_roster import default_images, roster
 
     isos = default_images()

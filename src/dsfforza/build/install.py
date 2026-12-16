@@ -487,42 +487,17 @@ def plugin_action(state: str, *, vs: bool, rebuild: bool = False) -> str:
 
 def accel_sources_digest(source: Path | None = None) -> str:
     """The native accelerator's sources (tools/accel/src, build.ps1), line ends ignored."""
-    root = ACCEL_SOURCE if source is None else Path(source)
-    digest = hashlib.sha256()
-    src_files = sorted(
-        (p for p in (root / "src").rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(root).as_posix(),
-    )
-    files = [*src_files, root / "build.ps1"]
-    for path in files:
-        if not path.is_file():
-            continue
-        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    return digest.hexdigest()
+    return _accel.sources_digest(ACCEL_SOURCE if source is None else source)
 
 
 def accel_stamp_path(dll: Path) -> Path:
     """dsff_accel.build.json beside the accelerator DLL: sources digest, file hash and ABI."""
-    return Path(dll).with_name("dsff_accel.build.json")
+    return _accel.stamp_path(dll)
 
 
-def accel_state(dll: Path, digest: str, *, abi_ok: bool | None = None) -> str:
-    """missing, invalid (ABI mismatch or unloadable), current, stale, or unverified (no stamp)."""
-    dll = Path(dll)
-    if not dll.is_file():
-        return "missing"
-    if abi_ok is False:
-        return "invalid"
-    try:
-        stamp = json.loads(accel_stamp_path(dll).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "unverified"
-    if stamp.get("abi") != _accel.ABI_VERSION:
-        return "invalid" if abi_ok is None else "stale"
-    if stamp.get("sources") == digest and stamp.get("sha256") == sha256(dll):
-        return "current"
-    return "stale"
+def accel_state(dll: Path, digest: str | None = None, *, abi_ok: bool | None = None) -> str:
+    """missing, invalid (ABI/stamp error), current, stale, or unverified (no stamp)."""
+    return _accel.stamp_state(dll, digest, abi_ok=abi_ok)
 
 
 def find_vcvars() -> Path | None:
@@ -696,47 +671,34 @@ class Run:
             info += self.check_accel()
         return ", ".join(info)
 
-    def _warn_accel(self, msg: str) -> None:
-        self.reporter.note(msg, "warn")
-        log(f"WARNING: {msg}")
-        self.summary.notes.append(msg)
-
     def check_accel(self, repo: Path | None = None) -> list[str]:
-        """Check native accelerator availability (and checkout staleness) without building it."""
+        """Check native accelerator availability and stamp integrity without building it."""
         root = REPO if repo is None else Path(repo)
         st = _accel.status()
         if st.state == "disabled":
-            log(_accel.describe(st))
+            log(_accel.describe(st, repo=root))
             return []
+        if st.active and repo is not None and st.path is not None:
+            st_kind, st_detail = _accel.check_stamp(st.path, repo=root, abi_ok=True)
+            if st_kind in ("stale", "invalid"):
+                st = _accel.AccelStatus(
+                    state="stale",
+                    path=st.path,
+                    abi=st.abi,
+                    expected_abi=st.expected_abi,
+                    detail=st_detail,
+                    stamp=st_kind,
+                )
         if st.active:
-            log(_accel.describe(st))
-            accel_src = root / "tools" / "accel"
-            if (root / ".git").exists() and (accel_src / "src").is_dir() and st.path is not None:
-                state = accel_state(st.path, accel_sources_digest(accel_src), abi_ok=True)
-                if state == "stale":
-                    self._warn_accel(
-                        f"native accelerator ({rel(st.path)}) is stale against tools\\accel; "
-                        r"rebuild it with .\tools\accel\build.ps1"
-                    )
-                    return [f"accel ABI v{st.abi} (stale)"]
+            log(_accel.describe(st, repo=root))
             return [f"accel ABI v{st.abi}"]
-        if st.state == "wrong-arch":
-            self._warn_accel(
-                f"native accelerator (dsff_accel.dll) is not active ({st.detail}); "
-                "conversion will run ~5x slower in pure Python."
-            )
-            return []
-        reason = f"{rel(st.path)}: {st.detail}" if st.path is not None else st.detail
-        if (root / ".git").exists():
-            hint = r"Build it with .\tools\accel\build.ps1"
-        else:
-            bundled = BUNDLED_ACCEL.relative_to(REPO)
-            hint = f"Check your antivirus quarantine for {bundled} or unzip the release archive again."
-        self._warn_accel(
-            f"native accelerator (dsff_accel.dll) is not active ({reason}); "
-            f"conversion will run ~5x slower in pure Python. {hint}"
-        )
-        return []
+        msg = _accel.warning(st, repo=root)
+        if msg:
+            body = msg.removeprefix("WARNING: ")
+            self.reporter.note(body, "warn")
+            log(msg)
+            self.summary.notes.append(body)
+        return [f"accel ABI v{st.abi} (stale)"] if st.state == "stale" else []
 
     def find_game(self) -> Path:
         """The game folder: --game, else DSF_GAME_DIR; a StageError when unset or without Driver.exe."""

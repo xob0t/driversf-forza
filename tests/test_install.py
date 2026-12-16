@@ -752,6 +752,8 @@ def test_accel_state_from_its_stamp():
         stamp_old_abi = {"sources": "abc", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION - 1}
         install.accel_stamp_path(dll).write_text(json.dumps(stamp_old_abi), encoding="utf-8")
         assert install.accel_state(dll, "abc") == "invalid"
+        install.accel_stamp_path(dll).write_text("[]", encoding="utf-8")
+        assert install.accel_state(dll, "abc") == "invalid"
 
 
 def test_accel_sources_digest_ignores_line_ends():
@@ -830,7 +832,18 @@ def test_install_preflight_checks_accel_without_building():
         assert info == [] and "warning:" in out and "quarantine" in out and "build.ps1" not in out
         assert len(notes) == 1 and "plugin" in notes[0] and "dsff_accel.dll" in notes[0]
 
-        # 5. Disabled via DSFFORZA_NO_ACCEL=1 -> no warning.
+        # 5. Corrupted DLL hash in release copy stamp -> warns about integrity check (not build.ps1).
+        rel_dll = _touch(release / "plugin" / "dsff_accel.dll", b"MZ release")
+        install.accel_stamp_path(rel_dll).write_text(
+            json.dumps({"sha256": "0" * 64, "abi": _accel.ABI_VERSION}),
+            encoding="utf-8",
+        )
+        loaded_rel = _accel.AccelStatus(state="loaded", path=rel_dll, abi=_accel.ABI_VERSION)
+        info, out, notes = _check(release, loaded_rel)
+        assert "stale" in info[0] and "warning:" in out and "integrity check" in out and "build.ps1" not in out
+        assert len(notes) == 1 and "SHA-256" in notes[0]
+
+        # 6. Disabled via DSFFORZA_NO_ACCEL=1 -> no warning.
         disabled = _accel.AccelStatus(state="disabled", detail="DSFFORZA_NO_ACCEL=1")
         info, out, notes = _check(checkout, disabled)
         assert info == [] and out == "" and notes == []
@@ -878,29 +891,57 @@ def test_package_requires_valid_accel_unless_no_accel():
         with zipfile.ZipFile(zpath) as z:
             assert "driversf-forza-v1.0.0/plugin/dsff_accel.dll" not in z.namelist()
 
-        # 3. Stale accel DLL fails cleanly.
+        # 3. Missing stamp, truncated/non-dict stamp, bad hash, stale sources, and non-Windows host all fail cleanly.
         dll = _touch(root / "out" / "accel" / "dsff_accel.dll", b"MZ dll")
-        install.accel_stamp_path(dll).write_text(
-            json.dumps({"sources": "old", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
-            encoding="utf-8",
-        )
         ok_probe = _accel.AccelStatus(state="loaded", path=dll, abi=_accel.ABI_VERSION)
+        digest = install.accel_sources_digest(root / "tools" / "accel")
+
+        # 3a. Missing dsff_accel.build.json must fail (never synthesize a stamp).
         with (
             mock.patch.object(package, "commit", return_value="deadbeef"),
             mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
         ):
             try:
                 package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
-                raise AssertionError("expected SystemExit")
+                raise AssertionError("expected SystemExit for missing stamp")
             except SystemExit as err:
-                assert "stale" in str(err)
+                assert "unverified" in str(err)
 
-        # 4. Valid current accel DLL is bundled with dsff_accel.build.json.
-        digest = install.accel_sources_digest(root / "tools" / "accel")
+        # 3b. Truncated JSON, non-dict JSON ([]), wrong DLL SHA-256, and stale sources all fail.
+        for bad_stamp, needle in (
+            ("{truncated", "invalid"),
+            ("[]", "invalid"),
+            (json.dumps({"sources": digest, "sha256": "0" * 64, "abi": _accel.ABI_VERSION}), "stale"),
+            (json.dumps({"sources": "old", "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}), "stale"),
+        ):
+            install.accel_stamp_path(dll).write_text(bad_stamp, encoding="utf-8")
+            with (
+                mock.patch.object(package, "commit", return_value="deadbeef"),
+                mock.patch.object(_accel, "probe_dll", return_value=ok_probe),
+            ):
+                try:
+                    package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                    raise AssertionError(f"expected SystemExit for {bad_stamp!r}")
+                except SystemExit as err:
+                    assert needle in str(err), str(err)
+
+        # 3c. Simulated non-Windows host (wrong-arch) fails unless --no-accel is passed.
         install.accel_stamp_path(dll).write_text(
             json.dumps({"sources": digest, "sha256": install.sha256(dll), "abi": _accel.ABI_VERSION}),
             encoding="utf-8",
         )
+        wrong_arch = _accel.AccelStatus(state="wrong-arch", path=dll, detail="requires 64-bit Windows")
+        with (
+            mock.patch.object(package, "commit", return_value="deadbeef"),
+            mock.patch.object(_accel, "probe_dll", return_value=wrong_arch),
+        ):
+            try:
+                package.build_zip(asi, "v1.0.0", out_dir, repo=root, files=tracked)
+                raise AssertionError("expected SystemExit on non-Windows host")
+            except SystemExit as err:
+                assert "wrong-arch" in str(err) and "--no-accel" in str(err)
+
+        # 4. Valid current accel DLL is bundled with dsff_accel.build.json.
         with (
             mock.patch.object(package, "commit", return_value="deadbeef"),
             mock.patch.object(_accel, "probe_dll", return_value=ok_probe),

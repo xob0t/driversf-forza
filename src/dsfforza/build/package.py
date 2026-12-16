@@ -85,31 +85,32 @@ def commit(repo: Path = REPO) -> str:
     ).stdout.strip()
 
 
-def _validate_accel(accel_path: Path, repo: Path) -> dict | None:
-    """Validate an accelerator DLL before bundling it into a release zip; return its stamp fields."""
+def _validate_accel(accel_path: Path, repo: Path) -> dict:
+    """Validate an accelerator DLL and its dsff_accel.build.json stamp before bundling."""
     from dsfforza import _accel
-    from dsfforza.build import install
 
     if not accel_path.is_file():
         raise SystemExit(f"{accel_path}: no accelerator DLL (build with tools\\accel\\build.ps1, or pass --no-accel)")
     probe = _accel.probe_dll(accel_path)
-    if probe.state != "wrong-arch" and not probe.active:
+    if not probe.active:
         raise SystemExit(
-            f"{accel_path}: unusable accelerator DLL ({probe.state}: {probe.detail}; "
-            "rebuild with tools\\accel\\build.ps1, or pass --no-accel)"
+            f"{accel_path}: cannot verify accelerator DLL ({probe.state}: {probe.detail}; "
+            "build on 64-bit Windows with tools\\accel\\build.ps1, or pass --no-accel)"
         )
     accel_src = repo / "tools" / "accel"
-    sources = install.accel_sources_digest(accel_src) if (accel_src / "src").is_dir() else None
-    if sources is not None and install.accel_stamp_path(accel_path).is_file():
-        state = install.accel_state(accel_path, sources, abi_ok=True)
-        if state in ("stale", "invalid"):
-            raise SystemExit(
-                f"{accel_path}: {state} against tools\\accel (rebuild with tools\\accel\\build.ps1, or pass --no-accel)"
-            )
+    sources = _accel.sources_digest(accel_src) if (accel_src / "src").is_dir() else None
+    state, detail = _accel.check_stamp(accel_path, sources, repo=repo, abi_ok=True)
+    if state != "current":
+        raise SystemExit(
+            f"{accel_path}: accelerator build stamp is {state} ({detail}; "
+            "rebuild with tools\\accel\\build.ps1, or pass --no-accel)"
+        )
+    stamp = _accel.read_stamp(accel_path)
+    assert stamp is not None
     return {
-        "sha256": sha256(accel_path),
-        "abi": probe.abi if probe.abi is not None else _accel.ABI_VERSION,
-        **({"sources": sources} if sources is not None else {}),
+        "sha256": str(stamp["sha256"]).upper(),
+        "abi": int(stamp["abi"]),
+        **({"sources": stamp["sources"]} if "sources" in stamp else {}),
     }
 
 

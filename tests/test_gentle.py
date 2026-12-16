@@ -118,7 +118,7 @@ def test_gui_assets_and_cockpit_survey_use_idle_priority():
                 assert str(exc) == "stop"
         assert set_idle.call_count == 4 and apply.call_count == 2
 
-    # cockpit_survey uses gentle.IDLE (not BELOW_NORMAL).
-    with mock.patch.object(gentle, "set_priority") as set_prio:
+    # cockpit_survey uses gentle.set_idle() (Windows Idle + POSIX nice 19).
+    with mock.patch.object(gentle, "set_idle") as set_idle:
         cockpit_survey._idle_priority()
-        set_prio.assert_called_once_with(gentle.IDLE)
+        set_idle.assert_called_once_with()

@@ -2481,12 +2481,8 @@ def convert_message(todo: int, jobs: int, reused: dict, reuse: Reuse | None) -> 
 
 
 def report_accel_status() -> None:
-    """Log whether the native accelerator is active, or warn prominently on stderr."""
-    st = _accel.status()
-    if st.active or st.state == "disabled":
-        print(_accel.describe(st))
-    else:
-        _accel.warn_if_unavailable()
+    """Warn on stderr when the native accelerator is missing, stale, or unloadable."""
+    _accel.warn_if_unavailable()
 
 
 def convert_cars(

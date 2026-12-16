@@ -130,7 +130,7 @@ foreach ($rel in $links) {
 if ($Unlink) { return }
 
 # Copy out\accel\dsff_accel.dll (never junction out\accel: a worktree rebuilding it must not
-# write into the main checkout) when the main checkout has one and tools\accel matches.
+# write into the main checkout) only when main has a verified, matching dsff_accel.build.json.
 function Get-AccelSourcesDigest([string]$AccelRoot) {
     $srcDir = Join-Path $AccelRoot 'src'
     if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) { return $null }
@@ -139,8 +139,9 @@ function Get-AccelSourcesDigest([string]$AccelRoot) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $rootPrefix = $AccelRoot.TrimEnd('\', '/') + '\'
-        $srcEntries = @(Get-ChildItem -LiteralPath $srcDir -Recurse -File | ForEach-Object {
+        $srcEntries = @(Get-ChildItem -LiteralPath $srcDir -Recurse -File -Force | ForEach-Object {
             $rel = $_.FullName.Substring($rootPrefix.Length) -replace '\\', '/'
+            if ($rel.Split('/') | Where-Object { $_.StartsWith('.') }) { return }
             [PSCustomObject]@{ Rel = $rel; Path = $_.FullName }
         })
         [Array]::Sort($srcEntries, [Comparison[object]]{ param($a, $b) [StringComparer]::Ordinal.Compare($a.Rel, $b.Rel) })
@@ -163,32 +164,53 @@ function Get-AccelSourcesDigest([string]$AccelRoot) {
     }
 }
 
+function Get-ExpectedAccelAbi([string]$RepoRoot) {
+    $accelPy = Join-Path $RepoRoot 'src\dsfforza\_accel.py'
+    if (-not (Test-Path -LiteralPath $accelPy -PathType Leaf)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($accelPy), '(?m)^ABI_VERSION\s*=\s*(\d+)')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    return $null
+}
+
 $hereAccel = Join-Path $here 'out\accel\dsff_accel.dll'
 $mainAccel = Join-Path $main 'out\accel\dsff_accel.dll'
 if (Test-Path -LiteralPath $hereAccel) {
     "keep out\accel\dsff_accel.dll (exists)"
 } elseif (Test-Path -LiteralPath $mainAccel) {
-    $hereDigest = Get-AccelSourcesDigest (Join-Path $here 'tools\accel')
-    $mainDigest = Get-AccelSourcesDigest (Join-Path $main 'tools\accel')
     $mainStampPath = Join-Path $main 'out\accel\dsff_accel.build.json'
-    $stampMatches = $true
-    if (Test-Path -LiteralPath $mainStampPath) {
+    $skipReason = $null
+    if (-not (Test-Path -LiteralPath $mainStampPath -PathType Leaf)) {
+        $skipReason = 'missing dsff_accel.build.json in main'
+    } else {
+        $mainStamp = $null
         try {
-            $mainStamp = Get-Content -LiteralPath $mainStampPath -Raw | ConvertFrom-Json
-            if ($mainStamp.sources -and $hereDigest -and $mainStamp.sources -ne $hereDigest) { $stampMatches = $false }
+            $parsed = ConvertFrom-Json (Get-Content -LiteralPath $mainStampPath -Raw)
+            if ($null -ne $parsed -and ($parsed.PSObject.TypeNames -contains 'System.Management.Automation.PSCustomObject')) {
+                $mainStamp = $parsed
+            }
         } catch {
-            $stampMatches = $false
+            $mainStamp = $null
+        }
+        $hereDigest = Get-AccelSourcesDigest (Join-Path $here 'tools\accel')
+        $expectedAbi = Get-ExpectedAccelAbi $here
+        $actualHash = (Get-FileHash -LiteralPath $mainAccel -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($null -eq $mainStamp) {
+            $skipReason = 'invalid dsff_accel.build.json in main'
+        } elseif (-not $hereDigest -or $mainStamp.sources -cne $hereDigest) {
+            $skipReason = 'tools\accel sources differ from main stamp'
+        } elseif (-not $mainStamp.sha256 -or $mainStamp.sha256.ToString().ToUpperInvariant() -cne $actualHash) {
+            $skipReason = 'main dsff_accel.dll SHA-256 does not match stamp'
+        } elseif ($null -eq $expectedAbi -or $null -eq $mainStamp.abi -or ($mainStamp.abi -isnot [int] -and $mainStamp.abi -isnot [long]) -or [int]$mainStamp.abi -ne $expectedAbi) {
+            $skipReason = 'main dsff_accel.dll ABI does not match _accel.py'
         }
     }
-    if ($hereDigest -and $hereDigest -eq $mainDigest -and $stampMatches) {
+    if ($null -eq $skipReason) {
         New-Item -ItemType Directory -Force -Path (Split-Path $hereAccel) | Out-Null
         Copy-Item -LiteralPath $mainAccel -Destination $hereAccel -Force
-        if (Test-Path -LiteralPath $mainStampPath) {
-            Copy-Item -LiteralPath $mainStampPath -Destination (Join-Path $here 'out\accel\dsff_accel.build.json') -Force
-        }
+        Copy-Item -LiteralPath $mainStampPath -Destination (Join-Path $here 'out\accel\dsff_accel.build.json') -Force
         "copied out\accel\dsff_accel.dll from $main"
     } else {
-        "skip out\accel\dsff_accel.dll (tools\accel differs from main; run .\tools\accel\build.ps1)"
+        "skip out\accel\dsff_accel.dll ($skipReason; run .\tools\accel\build.ps1)"
     }
 } else {
     "note: out\accel\dsff_accel.dll not found in main checkout; run .\tools\accel\build.ps1 to build it (~5x faster car conversion)"

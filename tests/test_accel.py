@@ -860,6 +860,102 @@ class AccelLoaderTest(unittest.TestCase):
                     self.assertIsNone(_accel.warn_if_unavailable(buf2))
                     self.assertEqual(buf2.getvalue(), "")
 
+    def test_stale_stamp_and_release_warning_wording(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self):
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Checkout with stale sources -> status is "stale" and warning mentions build.ps1.
+            checkout = root / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            (checkout / "tools" / "accel" / "src").mkdir(parents=True)
+            (checkout / "tools" / "accel" / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
+            (checkout / "tools" / "accel" / "src" / ".hidden.cpp").write_bytes(b"ignored\n")
+            (checkout / "tools" / "accel" / "build.ps1").write_bytes(b"# b\n")
+            d1 = _accel.sources_digest(checkout / "tools" / "accel")
+            (checkout / "tools" / "accel" / "src" / ".hidden.cpp").write_bytes(b"still ignored\n")
+            self.assertEqual(_accel.sources_digest(checkout / "tools" / "accel"), d1)
+
+            dll = checkout / "out" / "accel" / "dsff_accel.dll"
+            dll.parent.mkdir(parents=True)
+            dll.write_bytes(b"MZ dll")
+            _accel.stamp_path(dll).write_text(
+                json.dumps({"sources": "old-digest", "sha256": _accel.sha256_file(dll), "abi": _accel.ABI_VERSION}),
+                encoding="utf-8",
+            )
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNotNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "stale")
+                self.assertFalse(st.active)
+                warn = _accel.warning()
+                self.assertIsNotNone(warn)
+                self.assertIn("stale", warn)
+                self.assertIn("build.ps1", warn)
+
+            # 2. Valid non-dict JSON ([]) in stamp -> handled cleanly as "invalid" (no AttributeError).
+            _accel.stamp_path(dll).write_text("[]", encoding="utf-8")
+            self.assertIsNone(_accel.read_stamp(dll))
+            self.assertEqual(_accel.stamp_state(dll, d1), "invalid")
+
+            # 3. Release copy (no .git): missing warning never mentions build.ps1; corrupted DLL hash detected.
+            release = root / "release"
+            release.mkdir()
+            (release / "VERSION").write_text("v1.0.0 deadbeef\n", encoding="utf-8")
+            missing_st = _accel.AccelStatus(state="missing", detail="not found at plugin\\dsff_accel.dll")
+            rel_warn = _accel.warning(missing_st, repo=release)
+            self.assertIsNotNone(rel_warn)
+            self.assertIn("quarantine", rel_warn)
+            self.assertIn("plugin\\dsff_accel.dll", rel_warn)
+            self.assertNotIn("build.ps1", rel_warn)
+
+            rel_dll = release / "plugin" / "dsff_accel.dll"
+            rel_dll.parent.mkdir(parents=True)
+            rel_dll.write_bytes(b"MZ release")
+            _accel.stamp_path(rel_dll).write_text(
+                json.dumps({"sha256": "0" * 64, "abi": _accel.ABI_VERSION}),
+                encoding="utf-8",
+            )
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "REPO", release),
+                mock.patch.object(_accel, "_dll_candidates", return_value=(rel_dll,)),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "win32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                st_rel = _accel.status()
+                self.assertEqual(st_rel.state, "stale")
+                self.assertIn("SHA-256", st_rel.detail)
+                warn_rel = _accel.warning()
+                self.assertIsNotNone(warn_rel)
+                self.assertIn("integrity check", warn_rel)
+                self.assertIn("plugin\\dsff_accel.dll", warn_rel)
+                self.assertNotIn("build.ps1", warn_rel)
+
 
 if __name__ == "__main__":
     unittest.main()

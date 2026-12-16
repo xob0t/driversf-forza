@@ -236,26 +236,32 @@ def test_convert_cars_warns_when_accel_unavailable():
             return stdout.getvalue(), stderr.getvalue()
 
         missing = _accel.AccelStatus(state="missing", detail="not found at out\\accel\\dsff_accel.dll")
+        stale = _accel.AccelStatus(
+            state="stale", path=Path("out/accel/dsff_accel.dll"), abi=_accel.ABI_VERSION, detail="sources changed"
+        )
         loaded = _accel.AccelStatus(state="loaded", path=Path("out/accel/dsff_accel.dll"), abi=_accel.ABI_VERSION)
         disabled = _accel.AccelStatus(state="disabled", detail="DSFFORZA_NO_ACCEL=1")
 
-        # 1. Converting >0 cars without accel emits WARNING on stderr.
+        # 1. Converting >0 cars without accel or with stale accel emits WARNING on stderr.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DSFFORZA_NO_ACCEL", None)
             _, err = _call({}, missing)
             assert "WARNING:" in err and "build.ps1" in err
 
+            _, err_stale = _call({}, stale)
+            assert "WARNING:" in err_stale and "stale" in err_stale
+
             # 2. All cars reused (0 to convert) -> no warning.
             _, err_reused = _call({"AAA_ONE_01": {"ok": True}}, missing)
             assert err_reused == ""
 
-            # 3. Accel loaded -> info on stdout, no stderr warning.
+            # 3. Accel loaded -> silent on stdout (no accel banner) and stderr.
             out_ok, err_ok = _call({}, loaded)
-            assert "native accelerator:" in out_ok and err_ok == ""
+            assert "native accelerator" not in out_ok and err_ok == ""
 
-            # 4. Disabled via env -> info on stdout, no stderr warning.
+            # 4. Disabled via env -> silent on stdout (no accel banner) and stderr.
             out_dis, err_dis = _call({}, disabled)
-            assert "disabled" in out_dis and err_dis == ""
+            assert "native accelerator" not in out_dis and err_dis == ""
 
 
 def test_port_car_main_warns_once_when_accel_unavailable():
@@ -269,20 +275,25 @@ def test_port_car_main_warns_once_when_accel_unavailable():
         dsf = Path(tmp) / "dngvehicles.sp"
         out = Path(tmp) / "out.sp"
         dsf.write_bytes(b"")
-        missing = _accel.AccelStatus(state="missing", detail="not found")
-        err_buf = io.StringIO()
-        with (
-            mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch.object(_accel, "status", return_value=missing),
-            mock.patch.object(port_car.gentle, "set_idle"),
-            mock.patch.object(port_car.gentle, "apply"),
-            mock.patch.object(port_car.game_paths, "vanilla", return_value=dsf),
-            mock.patch.object(port_car, "roster", side_effect=RuntimeError("stop-after-warning")),
-            mock.patch("sys.stderr", err_buf),
+        for st in (
+            _accel.AccelStatus(state="missing", detail="not found"),
+            _accel.AccelStatus(
+                state="stale", path=Path("out/accel/dsff_accel.dll"), abi=_accel.ABI_VERSION, detail="sources changed"
+            ),
         ):
-            os.environ.pop("DSFFORZA_NO_ACCEL", None)
-            try:
-                port_car.main(["--dsf", str(dsf), "--out", str(out), "--car", "NIS_370Z_10"])
-            except RuntimeError as exc:
-                assert str(exc) == "stop-after-warning"
-        assert err_buf.getvalue().count("WARNING:") == 1
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "status", return_value=st),
+                mock.patch.object(port_car.gentle, "set_idle"),
+                mock.patch.object(port_car.gentle, "apply"),
+                mock.patch.object(port_car.game_paths, "vanilla", return_value=dsf),
+                mock.patch.object(port_car, "roster", side_effect=RuntimeError("stop-after-warning")),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                try:
+                    port_car.main(["--dsf", str(dsf), "--out", str(out), "--car", "NIS_370Z_10"])
+                except RuntimeError as exc:
+                    assert str(exc) == "stop-after-warning"
+            assert err_buf.getvalue().count("WARNING:") == 1
