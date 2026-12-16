@@ -830,8 +830,9 @@ def badge_glyph(logo: Image) -> Image:
 # --- the garage picture -----------------------------------------------------------------
 
 # Opaque backdrop rectangle of the 142 vanilla garage pictures (x0, y0, x1, y1):
-# alpha >= 250 across 100% of pictures on x 1..469, y 1..199; 0% on x=0, y=0, y=200
-# and 0.5% on x=470 (car overhangs only).
+# all four edges (x = 1, x = 469, y = 1, y = 199) have alpha >= 250 across 100% of pictures
+# (unlicensed_big_rig has 417 interior pixels < 250; y = 200 and x = 470 are opaque only on
+# car overhangs: 43.81% and 40.19% respectively).
 PANEL = (1, 1, 470, 200)
 # Where the car goes: its box without the shadow fitted in, by the right and bottom edges.
 # TODO(fit, #551): the right and bottom edges are near vanilla's medians (the car of the 142
@@ -1184,20 +1185,27 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
     return dilated, recall
 
 
-def _backdrop_cache_meta(gui: Path, vanilla_sp: Path) -> dict:
-    gst = gui.stat()
-    meta: dict = {
-        "gui": str(gui.resolve()),
-        "gui_size": gst.st_size,
-        "gui_mtime_ns": gst.st_mtime_ns,
+def _file_stamp(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    st = path.stat()
+    return {"path": str(path.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _backdrop_cache_meta(gui: Path, vanilla_sp: Path, fonts: Path) -> dict:
+    return {
+        "gui": _file_stamp(gui),
+        "vanilla_sp": _file_stamp(vanilla_sp),
+        "vehicle_stats_lua": _file_stamp(VEHICLE_STATS_LUA),
+        "fonts": _file_stamp(fonts),
         "panel": list(PANEL),
         "shadow_pad": list(BACKDROP_SHADOW_PAD),
+        "glyph_pad": list(BACKDROP_GLYPH_PAD),
+        "badge_fallback": list(BACKDROP_BADGE_FALLBACK),
+        "plate_fallback": list(BACKDROP_PLATE_FALLBACK),
+        "fit_recall": BACKDROP_FIT_RECALL,
         "min_obs": BACKDROP_MIN_OBS,
     }
-    if vanilla_sp.exists():
-        vst = vanilla_sp.stat()
-        meta.update(vanilla_sp=str(vanilla_sp.resolve()), vanilla_size=vst.st_size, vanilla_mtime_ns=vst.st_mtime_ns)
-    return meta
 
 
 def _apply_compositor_fill(img: Image, coverage: np.ndarray, panel: tuple[int, int, int, int] = PANEL) -> Image:
@@ -1252,6 +1260,7 @@ def recover_backdrop_from_masks(
 
 
 def _load_backdrop_cache(cdir: Path, expected_meta: dict) -> tuple[Image, np.ndarray] | None:
+    import hashlib
     import json
 
     cached_rgba = cdir / BACKDROP_CACHE
@@ -1263,24 +1272,38 @@ def _load_backdrop_cache(cdir: Path, expected_meta: dict) -> tuple[Image, np.nda
         meta = json.loads(cached_meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if meta != expected_meta:
+    if not isinstance(meta, dict):
+        return None
+    payload_keys = ("rgba_sha256", "cov_sha256")
+    if {k: v for k, v in meta.items() if k not in payload_keys} != expected_meta:
         return None
     w, h = PICTURE_SIZE
     rgba_data, cov_data = cached_rgba.read_bytes(), cached_cov.read_bytes()
     if len(rgba_data) != w * h * 4 or len(cov_data) != w * h:
         return None
+    if hashlib.sha256(rgba_data).hexdigest() != meta.get("rgba_sha256") or hashlib.sha256(
+        cov_data
+    ).hexdigest() != meta.get("cov_sha256"):
+        return None
     return Image(w, h, rgba_data), np.frombuffer(cov_data, np.uint8).reshape(h, w).copy()
 
 
 def _save_backdrop_cache(cdir: Path, img: Image, coverage: np.ndarray, meta: dict) -> None:
+    import hashlib
     import json
 
     from dsfforza.build._fs import write_atomic
 
+    rgba_bytes, cov_bytes = bytes(img.px), coverage.tobytes()
+    full_meta = {
+        **meta,
+        "rgba_sha256": hashlib.sha256(rgba_bytes).hexdigest(),
+        "cov_sha256": hashlib.sha256(cov_bytes).hexdigest(),
+    }
     cdir.mkdir(parents=True, exist_ok=True)
-    write_atomic(cdir / BACKDROP_CACHE, bytes(img.px), keep_if_locked=True)
-    write_atomic(cdir / BACKDROP_COV_CACHE, coverage.tobytes(), keep_if_locked=True)
-    write_atomic(cdir / BACKDROP_META_CACHE, json.dumps(meta, indent=1).encode("utf-8"), keep_if_locked=True)
+    write_atomic(cdir / BACKDROP_CACHE, rgba_bytes, keep_if_locked=True)
+    write_atomic(cdir / BACKDROP_COV_CACHE, cov_bytes, keep_if_locked=True)
+    write_atomic(cdir / BACKDROP_META_CACHE, json.dumps(full_meta, indent=1).encode("utf-8"), keep_if_locked=True)
 
 
 def vanilla_backdrop_with_coverage(
@@ -1309,9 +1332,14 @@ def vanilla_backdrop_with_coverage(
     gui = gui or vanilla_file("Install/gui.sp")
     if not gui.exists():
         raise FileNotFoundError(gui)
+    if not VEHICLE_STATS_LUA.exists():
+        raise FileNotFoundError(
+            f"{VEHICLE_STATS_LUA} missing; run `uv run dsff game_data prepare` before backdrop recovery"
+        )
     vanilla_sp = game_paths.vanilla(None)
+    fonts = vanilla_file("media/Fonts.fchunk")
     cdir = cache_dir if cache_dir is not None else CACHE
-    expected_meta = _backdrop_cache_meta(gui, vanilla_sp)
+    expected_meta = _backdrop_cache_meta(gui, vanilla_sp, fonts)
     if not rebuild:
         cached = _load_backdrop_cache(cdir, expected_meta)
         if cached is not None:
@@ -1320,10 +1348,6 @@ def vanilla_backdrop_with_coverage(
 
     pics = _vanilla_picture_records(gui)
     if not pics:
-        if not VEHICLE_STATS_LUA.exists():
-            raise FileNotFoundError(
-                f"{VEHICLE_STATS_LUA} missing; run `uv run dsff game_data prepare` before backdrop recovery"
-            )
         w, h = PICTURE_SIZE
         raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui}")
     if not vanilla_sp.exists():
@@ -1341,7 +1365,7 @@ def vanilla_backdrop_with_coverage(
 
     makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
     ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
-    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph)
+    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
 
     tasks = [(by_pic_sids.get(name, []), im, glyph_masks[i]) for i, (name, _, im) in enumerate(pics)]
     n_jobs = min(8, os.cpu_count() or 1) if jobs is None else max(1, jobs)

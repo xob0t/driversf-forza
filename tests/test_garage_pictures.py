@@ -493,6 +493,10 @@ def test_recover_backdrop_from_masks_explicit_unknown_and_observations():
         if i < 7:
             masks[i, 18:22, 3:8] = True
             pics[i, 18:22, 3:8, :3] = (255, 0, 0)
+        # Covered in 6 of 8 pictures -> cov == 2
+        if i < 6:
+            masks[i, 12:16, 3:8] = True
+            pics[i, 12:16, 3:8, :3] = (0, 255, 0)
         # Covered in 5 of 8 pictures -> cov == 3
         if i < 5:
             masks[i, 4:8, 3:9] = True
@@ -508,10 +512,13 @@ def test_recover_backdrop_from_masks_explicit_unknown_and_observations():
     # Always-covered interior: coverage == 0, explicitly unknown (alpha == 0, RGB == 0)
     assert (cov[12:18, 18:26] == 0).all()
     assert (rgba[12:18, 18:26] == 0).all()
-    # Single-observation region: cov == 1 preserved with exact observed RGB and alpha == 255
+    # Single- and two-observation regions: cov == 1 and cov == 2 preserved with exact observed RGB
     assert (cov[18:22, 3:8] == 1).all()
     assert (rgba[18:22, 3:8, 3] == 255).all()
     np.testing.assert_array_equal(rgba[18:22, 3:8, :3], true_bg[18:22, 3:8])
+    assert (cov[12:16, 3:8] == 2).all()
+    assert (rgba[12:16, 3:8, 3] == 255).all()
+    np.testing.assert_array_equal(rgba[12:16, 3:8, :3], true_bg[12:16, 3:8])
     # Left glyph band: exact coverage 3, exact true backdrop recovered despite 1 unmasked red outlier
     assert (cov[4:8, 3:9] == 3).all()
     np.testing.assert_array_equal(rgba[4:8, 3:9, :3], true_bg[4:8, 3:9])
@@ -557,12 +564,33 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
         fake_gui.write_bytes(b"fake")
         fake_sp = tmp_path / "dngvehicles.sp"
         fake_sp.write_bytes(b"fake")
+        fake_fonts = tmp_path / "Fonts.fchunk"
+        fake_fonts.write_bytes(b"fake")
+        fake_lua = tmp_path / "vehiclestats.lua"
+        fake_lua.write_text("-- stats", encoding="utf-8")
 
-        # Missing vehiclestats.lua raises FileNotFoundError instead of a NumPy stack error.
+        # Save a valid cache entry, then verify parameter changes, missing Lua, or mixed-generation
+        # payloads all invalidate it.
+        with mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua):
+            meta = g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)
+            img0 = g.Image(w, h, bytes([42] * (w * h * 4)))
+            cov0 = np.ones((h, w), np.uint8)
+            g._save_backdrop_cache(cdir, img0, cov0, meta)
+            assert g._load_backdrop_cache(cdir, meta) is not None
+            # Changing recovery constants invalidates cache metadata.
+            with mock.patch.object(g, "BACKDROP_GLYPH_PAD", (9, 9, 9, 9)):
+                assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
+            with mock.patch.object(g, "BACKDROP_FIT_RECALL", 0.5):
+                assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
+            # Mutating payload without updating metadata (mixed generation) fails SHA-256 check.
+            (cdir / g.BACKDROP_COV_CACHE).write_bytes(bytes(w * h))
+            assert g._load_backdrop_cache(cdir, meta) is None
+
+        # Missing vehiclestats.lua raises FileNotFoundError even when a cache exists.
         with (
             mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
             mock.patch.object(g, "VEHICLE_STATS_LUA", tmp_path / "nope.lua"),
-            mock.patch.object(g, "_vanilla_picture_records", return_value=[]),
+            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
         ):
             try:
                 g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1)
@@ -576,6 +604,8 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
         dummy_pic = np.full((h, w, 4), 128, np.uint8)
         with (
             mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua),
+            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
             mock.patch.object(g, "_vanilla_picture_records", return_value=[("car_a", b"", dummy_pic)] * 3),
             mock.patch.object(g, "vanilla_stats", dict),
             mock.patch.object(
