@@ -24,6 +24,7 @@ from dsfforza.convert.cockpit.geometry import (
 )
 from dsfforza.convert.cockpit.hierarchy import gauge_records, head_camera
 from dsfforza.convert.cockpit.interior import local_material_kind
+from dsfforza.convert.cockpit.visibility import CULL_OFFSETS
 
 # --- previews -------------------------------------------------------------------------
 
@@ -448,9 +449,9 @@ def render(archive: Path, spool_id: int, png: Path | None, eye_png: Path | None,
 
 
 # Head positions (DSF model space offsets from the head camera; +x is the
-# driver's left, +z forward) and look directions for the hole check. DSF's
-# cockpit camera bobs and looks left and right.
-HEAD_OFFSETS = [(0.0, 0.0, 0.0), (0.10, 0.0, 0.0), (-0.10, 0.0, 0.0), (0.0, 0.06, -0.06)]
+# driver's left, +z forward) and look directions for the hole check, aligned
+# with Driver.exe 1.04's derived cockpit head-motion envelope (visibility.CULL_OFFSETS).
+HEAD_OFFSETS = [(x, y, -z) for x, y, z in CULL_OFFSETS]
 HEAD_LOOKS = [
     ("ahead", (0.0, 0.0, 1.0), -8),
     ("left", (0.7, 0.0, 0.7), -10),

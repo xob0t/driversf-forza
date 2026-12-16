@@ -982,9 +982,10 @@ def convert(
         from dsfforza.convert import cockpit
 
         if not exterior_first:
-            from dsfforza.convert.cockpit.chase import ChaseCabin
+            from dsfforza.convert.cockpit.chase import ChaseCabin, chase_camera
 
-            chase = ChaseCabin(place, car.body, opts.exterior_lod)
+            chase_dist, chase_h = chase_camera(payload(stream, child(child(full, "NONR"), "VO3D")))
+            chase = ChaseCabin(place, car.body, opts.exterior_lod, chase_distance=chase_dist, chase_height=chase_h)
         if opts.full_only:  # the interior entry stays the host's (a size check of the full entry)
             interior_report = {"skipped": "full_only"}
         else:

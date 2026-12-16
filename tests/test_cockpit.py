@@ -1619,3 +1619,169 @@ def test_transform_cockpit_wheel_position_and_rotation():
     c, s = math.cos(0.1), math.sin(0.1)
     expected_ax = (0.0, ax0[1] * c + ax0[2] * s, -ax0[1] * s + ax0[2] * c)
     assert math.dist(w_tilted.axis, expected_ax) < 1e-3
+
+
+def test_interior_mirror_and_tiling_chrome_use_shared_chrome():
+    # Issue #507: 147/147 vanilla interiors draw mirror glass with GLOBAL_Chassis_Chrome
+    # (INTERIOR_MIRROR = 00128338d7fd1027) at CHROME_UV; tiling cabin chrome uses
+    # GLOBAL_LOD_Chrome (forza2dsf.CHROME, 99/147 vanilla interiors; cockpit_chrome reads
+    # no base texture). Neither stays in FLAT_COCKPIT.
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import geometry as cg
+    from dsfforza.convert.cockpit import interior as ci
+
+    assert not any(p.search(m) for p, _ in cg.FLAT_COCKPIT for m in ("mirrorLeft", "mirrorMiddle", "chrome", "metal"))
+    assert cg.INTERIOR_MIRROR == bytes.fromhex("00128338d7fd1027") == forza2dsf.CHROME_LOD1
+
+    class FakeTexturing:
+        def __init__(self, kinds):
+            self._kinds = kinds
+
+        def material(self, _sec, sub):
+            return self._kinds.get(sub.material, fm.TRIM)
+
+    mats = ci.InteriorMaterials(
+        textured=b"T" * 8,
+        needles=None,
+        texture=b"X" * 8,
+        shared={"chrome": cg.INTERIOR_MIRROR, "paint": cg.INTERIOR_PAINT},
+        layout={},
+        needle_part=None,
+        cabin_part=0,
+    )
+    t = FakeTexturing({"chrome": fm.TRIM, "chrome_tex": "chassis"})
+    binding = ci.CockpitBinding(t, mats, (0.0, 0.0), outside=lambda s: s.name == "mirrorL")
+    sec_out = _quad_section("mirrorL", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("mirrorLeft", "chrome"))
+    sec_cab = _quad_section("interior", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("mirrorMiddle", "chrome"))
+    assert binding.material(sec_out, sec_out.subsections[0], mats.shared) == cg.INTERIOR_MIRROR
+    assert binding.material(sec_cab, sec_cab.subsections[0], mats.shared) == cg.INTERIOR_MIRROR
+    assert binding.material(sec_out, sec_out.subsections[1], mats.shared) == forza2dsf.CHROME
+    assert binding.material(sec_cab, sec_cab.subsections[1], mats.shared) == forza2dsf.CHROME
+    assert binding._chrome(sec_cab, sec_cab.subsections[0]) is True
+    assert binding._chrome(sec_cab, sec_cab.subsections[1]) is True
+
+
+def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
+    # Issue #507: Forza procedural/shared shaders derive flat RGB from Normal.xml +
+    # ShaderSettings.xml + Shared.zip means; car-atlas flat techniques (mottled,
+    # stitching, bump_stitching, tiling metal) sample the subsection's own atlas texels.
+    import tempfile
+    from pathlib import Path
+
+    from dsfforza.convert.cockpit import geometry as cg
+
+    class FakeAtlases:
+        def __init__(self, rgba_bytes: bytes, size: int = 4):
+            self._data = (size, size, rgba_bytes)
+
+        def get(self, family: str):
+            if family == fm.INTERIOR:
+                return self._data
+            raise FileNotFoundError(family)
+
+    # 4x4 interior_LOD0 filled with bright red (220, 40, 30, 255)
+    red_atlases = FakeAtlases(bytes([220, 40, 30, 255]) * 16)
+    sec = _quad_section(
+        "interior",
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+        (
+            "mottled",
+            "stitching",
+            "bump_stitching",
+            "metal",
+            "carbon_fiber",
+            "unicolor_carbon_fiber",
+            "headliner",
+            "wood",
+        ),
+    )
+    # mottled scales by 0.35 / 0.50 in linear light; stitching stays 0.50 / 0.50; metal raw.
+    c_mottled = cg.derived_flat_colour(sec, sec.subsections[0], red_atlases)
+    c_stitch = cg.derived_flat_colour(sec, sec.subsections[1], red_atlases)
+    c_bump = cg.derived_flat_colour(sec, sec.subsections[2], red_atlases)
+    c_metal = cg.derived_flat_colour(sec, sec.subsections[3], red_atlases)
+    assert c_stitch == (220, 40, 30, 255), c_stitch
+    assert c_metal == (220, 40, 30, 255), c_metal
+    assert 180 <= c_mottled[0] <= 195 and c_mottled[1] < 40 and c_mottled[3] == 255, c_mottled
+    assert 200 <= c_bump[0] <= 218 and c_bump[3] == 255, c_bump
+
+    # Procedural/shared defaults from Normal.xml + Shared.zip
+    assert cg.derived_flat_colour(sec, sec.subsections[4]) == (20, 20, 20, 255)
+    assert cg.derived_flat_colour(sec, sec.subsections[5]) == (26, 26, 26, 255)
+    assert cg.derived_flat_colour(sec, sec.subsections[6]) == (61, 61, 61, 255)
+    # Wood falls back when wood_rgb is None, and scales wood_rgb by PaintScale / 0.50 when given.
+    assert cg.derived_flat_colour(sec, sec.subsections[7]) == (84, 48, 26, 255)
+    c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_rgb=(168.0, 96.0, 34.0))
+    assert 115 <= c_wood[0] <= 130 and 65 <= c_wood[1] <= 78 and c_wood[2] < 32, c_wood
+
+    # Outside procedural shaders: black, rubber_trim, grille1
+    out_sec = _quad_section("hooda", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("black", "rubber_trim", "grille1"))
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[0], outside=True) == (51, 51, 51, 255)
+    assert cg.derived_flat_colour(out_sec, out_sec.subsections[1], outside=True) == (38, 38, 38, 255)
+    c_grille = cg.derived_flat_colour(out_sec, out_sec.subsections[2], outside=True)
+    assert 60 <= c_grille[0] <= 66 and c_grille[0] == c_grille[1] == c_grille[2], c_grille
+
+    # Per-car ShaderSettings.xml RGB & cabin PaintScale overrides (e.g. KOE_Agera_11 cockpit_leather=0.30)
+    with tempfile.TemporaryDirectory() as tmp:
+        car_dir = Path(tmp)
+        (car_dir / "ShaderSettings.xml").write_text(
+            "<ShaderSettings>"
+            '<carbon_fiber><CarbonFiberDiffuseColor r="0.20" g="0.20" b="0.20" a="1"/>'
+            '<CarbonFiberDiffuseColor2 r="0.20" g="0.20" b="0.20" a="1"/></carbon_fiber>'
+            '<cockpit_carbon_fiber><CarbonFiberDiffuseColor r="0.12" g="0.12" b="0.12" a="1"/>'
+            '<CarbonFiberDiffuseColor2 r="0.12" g="0.12" b="0.12" a="1"/></cockpit_carbon_fiber>'
+            '<cockpit_leather><PaintScale value="0.30"/></cockpit_leather>'
+            "</ShaderSettings>",
+            encoding="utf-8",
+        )
+        cc = cg.parse_shader_colours(car_dir)
+        ss = fm.shader_settings(car_dir)
+        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=False) == (31, 31, 31, 255)
+        assert cg.derived_flat_colour(sec, sec.subsections[4], colours=cc, outside=True) == (51, 51, 51, 255)
+        grey_atlases = FakeAtlases(bytes([107, 107, 108, 255]) * 16)
+        sec_l = _quad_section("interior", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("leather", "bump_plastic"))
+        c_leather = cg.derived_flat_colour(sec_l, sec_l.subsections[0], grey_atlases, settings=ss)
+        c_bplast = cg.derived_flat_colour(sec_l, sec_l.subsections[1], grey_atlases)
+        assert 83 <= c_leather[0] <= 87 and c_leather == c_bplast, (c_leather, c_bplast)
+
+
+def test_chase_camera_reads_vo3d_p301_p302_p304():
+    # Issue #507: Driver.exe 0x005b2c2f / 0x005af51b reads chase distance = p302 and
+    # chase height = p301 + p304 per host vehicle.
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.forza2dsf.vertices import Placement
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
+
+    base = VO3D(147, {}).build()
+    host147 = patch_vo3d(base, {301: 1.27, 302: 6.10, 304: 0.41})
+    dist, height = chase.chase_camera(host147)
+    assert abs(dist - 6.10) < 1e-5 and abs(height - 1.68) < 1e-5, (dist, height)
+    truck152 = patch_vo3d(base, {301: 2.88, 302: 11.00, 304: 0.78})
+    dist_t, height_t = chase.chase_camera(truck152)
+    assert abs(dist_t - 11.00) < 1e-5 and abs(height_t - 3.66) < 1e-5, (dist_t, height_t)
+
+    place = Placement(dy=-0.6, dz=0.05)
+    eyes = chase.chase_eyes(place, distance=dist_t, height=height_t)
+    assert len(eyes) == chase.CHASE_AZIMUTHS
+    for e in eyes:
+        d = place.point(e)
+        assert abs(math.hypot(d[0], d[2]) - dist_t) < 1e-6 and abs(d[1] - height_t) < 1e-6
+
+
+def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
+    # Issue #507: visibility.CULL_OFFSETS matches Driver.exe 1.04 G-force sway
+    # ([0x00f08c88]=0.10 m, vertical scale |1 + (-1.7)| = 0.7 -> 0.07 m) and backward
+    # speed pullback / look-lean max(p542, p583) = 0.20 m; previews.HEAD_OFFSETS matches.
+    from dsfforza.convert.cockpit import previews, visibility
+
+    assert visibility.GFORCE_SWAY_MAX == 0.10
+    assert visibility.GFORCE_SWAY_Y_SCALE == 0.7
+    assert visibility.SPEED_PULLBACK_DEFAULT == 0.20
+    assert (0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
+    assert (-0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
+    assert (0.0, 0.07, 0.0) in visibility.CULL_OFFSETS
+    assert (0.0, -0.07, 0.0) in visibility.CULL_OFFSETS
+    assert (0.0, 0.0, -0.10) in visibility.CULL_OFFSETS
+    assert (0.0, 0.0, 0.10) in visibility.CULL_OFFSETS
+    assert (0.0, 0.0, 0.20) in visibility.CULL_OFFSETS
+    assert [(x, y, -z) for x, y, z in visibility.CULL_OFFSETS] == previews.HEAD_OFFSETS

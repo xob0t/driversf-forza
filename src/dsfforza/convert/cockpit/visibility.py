@@ -257,17 +257,31 @@ def shell_closes(shell: list[carbin.Section], lod: int, cf: CockpitFit) -> str |
 
 
 NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
-# Head-movement volume for the visibility pass (Forza space, m): DSF's cockpit
-# camera bobs, leans and looks around (holes in the IS F and M3 when only
-# the Forza eye and 8 cm either side were used, below the raised camera).
+# Confirmed-static (Driver.exe 1.04 cockpit camera):
+# - 0x005b84c2..0x005b8870: 3D G-force sway vector is clamped to Euclidean norm
+#   <= [0x00f08c88] = 0.10 m, with vertical component scaled by 1 + [0x00f08c94]
+#   = 1 + (-1.7) = -0.7 (|dx| <= 0.10 m, |dy| <= 0.07 m, |dz| <= 0.10 m).
+# - 0x005b8a3e..0x005b8b06: speed pullback shifts backward (-forward = +z Forza)
+#   by p542 * speed_frac * (1 - look_frac); p542 default = 0.20 m (83/150 hosts
+#   override 0.125..0.275 m, median 0.175 m).
+# - 0x005b8180..0x005b82a7: sideways look shifts backward by clamp(-look, 0, 1) * p583
+#   (143/150 hosts 0.10..0.25 m, median 0.20 m), mutually exclusive with speed pullback
+#   via (1 - look_frac), so backward travel is bounded by max(p542, p583) = 0.20 m.
+# - 0x005b6c20: collision-spring clamp keeps x=0, y in [-p462, +p461] = +-0.125 m,
+#   z in [-p418, +p419] = [-0.30, +0.125] m; longitudinal surge 0x005b6a50 params
+#   (p442/446/447/449/450) are 0 on 150/150 vanilla hosts.
+GFORCE_SWAY_MAX = 0.10
+GFORCE_SWAY_Y_SCALE = 0.7
+SPEED_PULLBACK_DEFAULT = 0.20
 CULL_OFFSETS = [
     (0.0, 0.0, 0.0),
-    (0.12, 0.0, 0.0),
-    (-0.12, 0.0, 0.0),
-    (0.0, 0.08, 0.0),
-    (0.0, -0.06, 0.0),
-    (0.0, 0.0, 0.08),
-    (0.0, 0.0, -0.08),
+    (GFORCE_SWAY_MAX, 0.0, 0.0),
+    (-GFORCE_SWAY_MAX, 0.0, 0.0),
+    (0.0, round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6), 0.0),
+    (0.0, -round(GFORCE_SWAY_MAX * GFORCE_SWAY_Y_SCALE, 6), 0.0),
+    (0.0, 0.0, -GFORCE_SWAY_MAX),
+    (0.0, 0.0, GFORCE_SWAY_MAX),
+    (0.0, 0.0, SPEED_PULLBACK_DEFAULT),
 ]
 
 
@@ -633,6 +647,8 @@ def visible_triangles(
     sections: list[carbin.Section],
     eyes: list[tuple],
     resolution: int = 256,
+    # TODO(fit, #507): near_keep (25 cm vertex keep radius around each eye) and tiny_slack
+    # (3% relative depth tolerance for sub-pixel triangles) are rasteriser visibility guards.
     near_keep: float = 0.25,
     tiny_slack: float = 0.03,
 ) -> dict[tuple[int, int], set[int]]:

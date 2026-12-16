@@ -11,20 +11,21 @@ from dsfforza.convert import glass
 from dsfforza.convert.cockpit.geometry import (
     DIGITAL_TECHNIQUES,
     DISPLAY_COLOUR,
-    FLAT_COCKPIT,
     FLAT_DEFAULT,
     FORCE_FLAT,
     GAUGE_IDS,
     INTERIOR_MASK,
+    INTERIOR_MIRROR,
     INTERIOR_PAINT,
     LIGHT_SECTIONS,
     PARK_MID,
     SHELL_SKIP,
     SKIP_SECTIONS,
-    VIRTUAL_ONLY_FLAT,
     CockpitFit,
     _add,
+    derived_flat_colour,
     flat_colour,
+    parse_shader_colours,
     rotate_about,
 )
 from dsfforza.convert.cockpit.visibility import (
@@ -109,17 +110,19 @@ def host_interior(stream, interior, known: dict | None = None) -> InteriorMateri
         return max(found, key=lambda m: sizes[m]) if found else fallback
 
     glass = pick(28, 7, forza2dsf.GLASS)
-    # Every vanilla interior paints with INTERIOR_PAINT; picking the largest
-    # stride-32 material instead took GLOBAL_LOD_Chrome (a012f01306d57a2a) on
-    # hosts that use more chrome than paint (193, the Mustang's host).
+    # 145/147 vanilla kind-1 interiors paint with INTERIOR_PAINT (GLOBAL_Chassis_LOD1;
+    # the other 2, Fire_Truck and VW_Camper_1965, have no exterior paint in kind 1).
+    # Picking the largest stride-32 material instead took GLOBAL_LOD_Chrome on hosts
+    # that use more chrome than paint (193, the Mustang's host).
     paint = INTERIOR_PAINT if INTERIOR_PAINT in shared_used else pick(32, 5, forza2dsf.PAINT)
     # Without the engine trim the largest stride-28 material can be a chassis
     # one (193: Chassis_LOD1); keep the engine trim, MATERIAL_LAYOUT has its layout.
     trim = forza2dsf.TRIM
-    # Outside chrome seen from the seat (A-pillar trim, window frames, bonnet strips): the
-    # shared chrome vanilla interiors use (host 193: 3,700 triangles).
-    chrome = forza2dsf.CHROME
-    for uid in (glass, paint, trim, chrome):
+    # 147/147 vanilla interiors use INTERIOR_MIRROR (GLOBAL_Chassis_Chrome, dynamic cubemap)
+    # on mirror glass; 99/147 also use forza2dsf.CHROME (GLOBAL_LOD_Chrome, static cubemap)
+    # on chrome trim. Both share stride 32 / MODL flag 5 and CHROME_UV.
+    chrome = INTERIOR_MIRROR
+    for uid in (glass, paint, trim, chrome, forza2dsf.CHROME):
         layout.setdefault(uid, (forza2dsf.MATERIAL_LAYOUT if known is None else known).get(uid, (28, 5)))
     tex = next(iter(local["interior"]["textures"]))
     if tex not in texc:
@@ -152,6 +155,8 @@ def _needle_vertex(pos, uv, gauge_id: int, normal, stride: int = 20, comp: int =
 
 # Gloss materials (copies of the car's Lights material, about 11 KB each) the interior
 # entry takes at most for the outside parts it holds.
+# TODO(fit, #507): MDXN budget cap (0/703 cars exceed 6 on cockpit outside sections alone;
+# 3 exceed 6 with shell sections included); no hard DSF material-count limit decoded.
 COCKPIT_GLOSS_MATERIALS = 6
 # Vertex-cluster cells (m) tried in turn until the interior MDXN fits.
 DECIMATE_LADDER = (0.0, 0.004, 0.007, 0.01, 0.015, 0.02, 0.03)
@@ -161,13 +166,21 @@ INTERIOR_MDXN_LIMIT = 0x12D000
 
 @dataclass
 class CockpitOptions:
+    # TODO(fit, #507): shell_lod, headlights, atlas_format and atlas_weights are MDXN/resolution
+    # budget choices toward INTERIOR_MDXN_LIMIT (0x12D000).
     shell_lod: int = 5  # main-carbin LOD for the outer body seen through the windows
     shell: bool = True
+    # 147/703 cached cars (all FH1) carry headlight* sections in cockpit.carbin, 28 with
+    # non-glass triangles visible from the eye; kept off by default so lights_LOD0 does not
+    # take a third atlas family or keep 3-7k uncullable lights_glass tris (and kept skipped
+    # from the un-culled LOD-5 shell so coarse shell headlights cannot poke through exterior
+    # LOD-1 headlights when kind 1 renders inside kind 2).
     headlights: bool = False  # the cockpit carbin's headlight sections (lights_LOD0)
     atlas_size: tuple[int, int] | None = None
-    # DXT1 halves the atlas (vanilla interiors ship DXT1 textures too); the
-    # Interior material then loses its alpha specular mask, and needle cells
-    # stay opaque for the alpha-tested Dials material.
+    # DXT1 halves the atlas (175 KiB vs 349 KiB for 512^2 w/ mips toward INTERIOR_MDXN_LIMIT).
+    # Confirmed-static: 147/147 vanilla _Interior textures are 512^2 DXT5 (the 9 kind-1 DXT1
+    # textures are small digital-dial textures), and GPCH 169 pass 0 PS multiplies specular
+    # intensity (0.03, power 24) by diffuse alpha (r2.w), so DXT1 forces full 0.03 specular.
     atlas_format: str = "DXT1"
     # interior_LOD0 holds the whole cabin (trims, dials, labels); nodamage_LOD0
     # only the outside parts seen through the windows (A-pillars, mirrors,
@@ -189,16 +202,26 @@ class CockpitBinding:
     """dsf_materials.Binding-like object for add_geometry: textured cockpit
     subsections use the interior's own material through the cockpit atlas,
     the rest the host interior's paint/glass/trim. Paint samples the shared
-    paint atlas at paint_uv (the converted exterior's paint texel). On the
-    outside parts (`outside(section)`: the cockpit carbin's bonnet, A-pillars and
-    mirrors, and the shell), chrome takes the shared chrome and the atlas trims
-    Texturing gave a gloss material take its copy of the Lights material (`gloss`:
-    Texturing kind -> UID), as on the exterior."""
+    paint atlas at paint_uv (the converted exterior's paint texel). Mirror glass
+    uses GLOBAL_Chassis_Chrome (shared["chrome"], dynamic cubemap, 147/147 vanilla
+    interiors). On the outside parts (`outside(section)`) and tiling cabin chrome,
+    chrome takes GLOBAL_LOD_Chrome (forza2dsf.CHROME, 99/147 vanilla interiors),
+    and the atlas trims Texturing gave a gloss material take its copy of the
+    Lights material (`gloss`: Texturing kind -> UID), as on the exterior."""
 
-    def __init__(self, texturing, materials: InteriorMaterials, paint_uv, gloss: dict | None = None, outside=None):
+    def __init__(
+        self,
+        texturing,
+        materials: InteriorMaterials,
+        paint_uv,
+        gloss: dict | None = None,
+        outside=None,
+        flat_map: dict[tuple, tuple[int, int, int, int]] | None = None,
+    ):
         self.texturing, self.materials, self._paint_uv = texturing, materials, paint_uv
         self.gloss = gloss or {}
         self.outside = outside or (lambda _section: False)
+        self.flat_map = flat_map or {}
 
     def _flat(self, section, sub) -> bool:
         """Borrowed main-carbin sections (`section.flat`, a steering wheel
@@ -206,11 +229,17 @@ class CockpitBinding:
         everything but paint and glass is drawn flat."""
         return getattr(section, "flat", False) and self.texturing.material(section, sub) not in (fm.PAINT, fm.GLASS)
 
+    def _flat_colour(self, section, sub) -> tuple[int, int, int, int]:
+        return self.flat_map.get((section.name, sub.material, sub.uv_transform)) or flat_colour(sub.material)
+
     def material(self, section, sub, shared):
         from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza2dsf
 
         if sub.material.lower() in DIGITAL_TECHNIQUES:
             return self.materials.textured
+        if sub.material.lower().startswith("mirror") and shared.get("chrome"):
+            return shared["chrome"]  # GLOBAL_Chassis_Chrome (147/147 vanilla interiors' mirror glass)
         if FORCE_FLAT.match(sub.material) or self._flat(section, sub):
             return self.materials.textured
         kind = self.texturing.material(section, sub)
@@ -220,7 +249,14 @@ class CockpitBinding:
             and self.outside(section)
             and fm.classify(sub.material)[0] == fm.CHROME
         ):
-            return shared["chrome"]  # add_geometry puts UV0 on its grey texel (forza2dsf.CHROME_UV)
+            return forza2dsf.CHROME  # GLOBAL_LOD_Chrome at CHROME_UV (#232)
+        if (
+            kind == fm.TRIM
+            and shared.get("chrome")
+            and not self.outside(section)
+            and fm.classify(sub.material)[0] == fm.CHROME
+        ):
+            return forza2dsf.CHROME  # tiling cockpit_chrome (ps 0xaa82c has no base texture)
         if kind in self.gloss:
             return self.gloss[kind]
         if dm.is_atlas_kind(kind) or kind == fm.TRIM:
@@ -237,7 +273,7 @@ class CockpitBinding:
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
-            key = ("flat",) + flat_colour(sub.material)
+            key = ("flat",) + self._flat_colour(section, sub)
             suv = self.texturing.solid_uv(key)
             return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
         return self.texturing.sub_uv_fn(section, sub)
@@ -251,7 +287,7 @@ class CockpitBinding:
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
-            key = ("flat",) + flat_colour(sub.material)
+            key = ("flat",) + self._flat_colour(section, sub)
             return None, self.texturing.solid_uv(key), None, (key,)
         return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
 
@@ -264,16 +300,39 @@ class CockpitBinding:
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
-            key = ("flat",) + flat_colour(sub.material)
+            key = ("flat",) + self._flat_colour(section, sub)
             return [self.texturing.solid_uv(key)] * len(raw_uvs), key
         return self.texturing.triangle_uvs(section, sub, triangle_index, raw_uvs)
 
     def _chrome(self, section, sub) -> bool:
-        return self.outside(section) and fm.classify(sub.material)[0] == fm.CHROME
+        if sub.material.lower().startswith("mirror"):
+            return True
+        if fm.classify(sub.material)[0] != fm.CHROME:
+            return False
+        return self.outside(section) or self.texturing.material(section, sub) == fm.TRIM
 
     @property
     def paint_uv(self):
         return self._paint_uv
+
+
+def _load_wood_rgb(car_folder) -> tuple[float, float, float] | None:
+    """Mean sRGB (0..255) of `<car_folder>/wood.xds` (CockpitWoodSampler) if present, else None."""
+    from pathlib import Path
+
+    if car_folder is None or not Path(car_folder).is_dir():
+        return None
+    path = next((p for p in Path(car_folder).iterdir() if p.name.lower() == "wood.xds"), None)
+    if path is None:
+        return None
+    import numpy as np
+
+    from dsfforza.formats import xds
+
+    blocks, w, h, fourcc = xds.untile(path.read_bytes())
+    arr = np.frombuffer(xds.decode_rgba(blocks, w, h, fourcc), dtype=np.uint8).reshape(h, w, 4)
+    mean = arr[..., :3].mean(axis=(0, 1))
+    return (float(mean[0]), float(mean[1]), float(mean[2]))
 
 
 def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
@@ -385,16 +444,6 @@ def convert_interior(
         for c in [_needle_colour(atlases, g.rest, sub)]
     }
     needle_colours[("display",) + DISPLAY_COLOUR] = DISPLAY_COLOUR
-    # The flat cells every interior's atlas has; a virtual display (a steering-wheel
-    # display moved onto the dash) adds its own only where it is drawn.
-    used = {sub.material for s in [*sections, *chase_whole] for sub in s.subsections}
-    flat = {
-        c
-        for pattern, c in FLAT_COCKPIT
-        if pattern.pattern not in VIRTUAL_ONLY_FLAT or any(pattern.search(m) for m in used)
-    }
-    for colour in flat | {FLAT_DEFAULT}:
-        needle_colours[("flat",) + colour] = colour
     families = (fm.NODAMAGE, fm.INTERIOR) + ((fm.LIGHTS,) if opts.headlights else ())
     classifier = fm.classify_cockpit
     if not cf.lod0_atlases:
@@ -431,6 +480,53 @@ def convert_interior(
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
         bonnet, A-pillars and mirrors (fm.COCKPIT_EXTERIOR_SECTIONS), and the shell."""
         return id(section) in shell_ids or bool(fm.COCKPIT_EXTERIOR_SECTIONS.match(section.name))
+
+    # Precompute Forza-derived flat colours for every subsection that may draw flat
+    # (FORCE_FLAT, borrowed section.flat, tiling trims, or shell subsections outside the
+    # planned LOD-0 atlas), reserving only the solid cells actually used plus FLAT_DEFAULT.
+    car_settings = fm.shader_settings(car.folder)
+    car_colours = parse_shader_colours(car.folder)
+    wood_rgb = _load_wood_rgb(car.folder)
+    flat_map: dict[tuple, tuple[int, int, int, int]] = {}
+    for s in (*sections, *shell, *chase_whole):
+        is_shell = id(s) in shell_ids
+        is_out = outside(s)
+        sub_cls = fm.classify if is_shell else classifier
+        for sub in s.subsections:
+            if not is_shell and sub.lod != 0:
+                continue
+            if not sub.triangles():
+                continue
+            low = sub.material.lower()
+            if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):
+                continue
+            key = (s.name, sub.material, sub.uv_transform)
+            if key in flat_map:
+                continue
+            m = fm.resolve(s, sub, sub_cls)
+            if m.role in (fm.PAINT, fm.GLASS, fm.SKIP):
+                continue
+            if (is_out or m.kind == "tiling") and fm.classify(sub.material)[0] == fm.CHROME:
+                continue
+            if (
+                FORCE_FLAT.match(sub.material)
+                or getattr(s, "flat", False)
+                or m.kind == "tiling"
+                or m.role == fm.TRIM
+                or m.family not in families
+            ):
+                flat_map[key] = derived_flat_colour(
+                    s,
+                    sub,
+                    atlases,
+                    car_settings,
+                    car_colours,
+                    outside=is_out,
+                    classifier=sub_cls,
+                    wood_rgb=wood_rgb,
+                )
+    for colour in set(flat_map.values()) | {FLAT_DEFAULT}:
+        needle_colours[("flat",) + colour] = colour
 
     def gloss_filter(section, sub) -> bool:  # chrome takes the shared chrome (CockpitBinding)
         return outside(section) and fm.classify(sub.material)[0] != fm.CHROME
@@ -496,6 +592,8 @@ def convert_interior(
                 families=families,
                 weights=dict(opts.atlas_weights),
                 fourcc=opts.atlas_format.encode(),
+                # TODO(fit, #507): single global backing colour for alpha-tested cabin labels
+                # in Texturing (varies per surface across the cabin; needs per-region backing).
                 cutout_colour=(34, 34, 36, 0),
                 gloss_enabled=lights_template is not None,
                 gloss_filter=gloss_filter,
@@ -521,7 +619,7 @@ def convert_interior(
             prefix = seed[:3] + bytes([seed[3] ^ 0x2B])
             gloss = dm.add_gloss(stream, drsp, template, t.gloss_materials, prefix, {template_tex: mats.texture})
             layout.update(dict.fromkeys(gloss.values(), dm.STRIDES[dm.LIGHTS_MAT]))
-        binding = CockpitBinding(t, mats, paint_uv, gloss, outside)
+        binding = CockpitBinding(t, mats, paint_uv, gloss, outside, flat_map=flat_map)
         builder = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]), layout=layout)
         # Each vanilla window to one converted window, cockpit sections first; side glass
         # behind the driver's eye takes none (glass.InteriorGlass._kind).
@@ -673,7 +771,9 @@ def convert_interior(
         **({"digital_displays": digital_report} if digital_report else {}),
         "atlas": t.summary(),
         **({"gloss": {k: sum(v.values()) for k, v in t.gloss_report.items()}} if t.gloss_materials else {}),
-        "chrome_triangles": sum(b.index_count // 3 for b in builder.subs if b.material == mats.shared["chrome"]),
+        "chrome_triangles": sum(
+            b.index_count // 3 for b in builder.subs if b.material in {mats.shared["chrome"], forza2dsf.CHROME}
+        ),
         "visibility": culled_report,
         "attempts": attempts,
         "decimate": attempts[-1]["decimate"],

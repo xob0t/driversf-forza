@@ -33,24 +33,46 @@ from dsfforza.convert.cockpit.visibility import cull_sections, visible_triangles
 
 # The main carbin's cabin sections, which the cockpit's replace in the exterior entry.
 LOD1_CABIN = ("interior", "seatl", "seatr", "steering_wheel")
-# DSF's chase camera (cameraMode Normal) in the car's frame, logged by the probe
-# (clonetest.lua) on runs vm1-20261031-093257 and -093720: 5.5 to 5.8 m behind the car's
-# origin, 1.65 to 1.77 m above it.
-CHASE_DISTANCE = 5.8
-CHASE_HEIGHT = 1.7
-# The ring of eyes about the car at that distance: the chase camera swings with the
-# steering, and Shift, the garage and replays show the car from every side.
+# Confirmed-static (Driver.exe 1.04 chase camera, 150-host VO3D audit):
+# - 0x005b2c2f calls FUN_0088DF80(0x11) -> (p300, p301, p302) (camera offset from target;
+#   p300 always 0, p301 0.96..5.20 m med 1.27 m, p302 4.70..18.50 m med 5.88 m).
+# - 0x005af51b calls FUN_0088E230(0x11) -> (p303, p304, p305) (target offset; p304
+#   0.00..3.32 m med 0.45 m). Camera height above car origin is p301 + p304 (1.25..8.32 m,
+#   med 1.71 m; matches clonetest.lua probe 1.65..1.77 m on hosts 134/147/266).
+# - 0x005b2c97 pulls z closer by clamp(speed_frac, 0, 1) * p600 (1.0 m on 149/150 hosts).
+# Fallback values below are the 150-host vanilla medians when no host VO3D is given.
+CHASE_CAMERA_PARAMS = (301, 302, 304)
+CHASE_DISTANCE = 5.88
+CHASE_HEIGHT = 1.71
+# TODO(fit, #507): azimuth sampling count around the chase ring (discretisation) and
+# chase tiny_slack (0.005) in _cull_variant.
 CHASE_AZIMUTHS = 12
 
 
-def chase_eyes(place, *, rear: bool = False) -> list[tuple]:
-    """Eyes (Forza space) on a ring CHASE_DISTANCE about the car's origin at CHASE_HEIGHT;
+def chase_camera(vo3d_data: bytes) -> tuple[float, float]:
+    """(distance, height) of DSF's Normal chase camera in car-origin space from a host's
+    VO3D: distance = p302 behind origin, height = p301 + p304 above origin (Driver.exe
+    0x005b2c2f / 0x005af51b)."""
+    from dsfforza.formats.vo3d import VO3D
+
+    v = VO3D.parse(vo3d_data)
+    return v.get(302), v.get(301) + v.get(304)
+
+
+def chase_eyes(
+    place,
+    *,
+    rear: bool = False,
+    distance: float = CHASE_DISTANCE,
+    height: float = CHASE_HEIGHT,
+) -> list[tuple]:
+    """Eyes (Forza space) on a ring `distance` about the car's origin at `height`;
     `rear`: only those beside and behind the car (DSF z <= 0), where the chase camera
     looks from as it swings with the steering."""
     eyes = []
     for k in range(CHASE_AZIMUTHS):
         a = 2 * math.pi * k / CHASE_AZIMUTHS
-        dsf = (CHASE_DISTANCE * math.sin(a), CHASE_HEIGHT, CHASE_DISTANCE * math.cos(a))
+        dsf = (distance * math.sin(a), height, distance * math.cos(a))
         if rear and dsf[2] > 1e-9:
             continue
         eyes.append(place.forza(dsf))
@@ -59,13 +81,16 @@ def chase_eyes(place, *, rear: bool = False) -> list[tuple]:
 
 @dataclass
 class ChaseCabin:
-    """In: the conversion's placement and the main carbin's body (the occluder of the
-    fallback cullings) at the exterior's LOD. Out (convert_interior): the cabin sections,
-    whole and culled, the interior's binding and shared materials, and a report."""
+    """In: the conversion's placement, the main carbin's body (the occluder of the
+    fallback cullings) at the exterior's LOD, and the host's chase camera distance/height
+    (chase_camera). Out (convert_interior): the cabin sections, whole and culled, the
+    interior's binding and shared materials, and a report."""
 
     place: object
     body: list
     lod: int
+    chase_distance: float = CHASE_DISTANCE
+    chase_height: float = CHASE_HEIGHT
     sections: list = field(default_factory=list)  # the whole cabin
     # For an exterior the whole cabin puts over the size checks: culled to the chase ring,
     # then to its rear half (computed lazily when the whole cabin overflows).
@@ -147,9 +172,9 @@ def _chase_occluders(chase: ChaseCabin) -> list:
 
 def _cull_variant(chase: ChaseCabin, cabin: list, *, rear: bool, resolution: int = 512) -> list:
     occluders = _chase_occluders(chase)
-    kept = visible_triangles(
-        cabin + occluders, chase_eyes(chase.place, rear=rear), resolution, near_keep=0.0, tiny_slack=0.005
-    )
+    eyes = chase_eyes(chase.place, rear=rear, distance=chase.chase_distance, height=chase.chase_height)
+    # TODO(fit, #507): tiny_slack = 0.005 (3 cm at chase distance) is a rasteriser visibility guard.
+    kept = visible_triangles(cabin + occluders, eyes, resolution, near_keep=0.0, tiny_slack=0.005)
     culled = cull_sections(cabin, {k: v for k, v in kept.items() if k[0] < len(cabin)})
     return [s for s in culled if s.subsections]
 
