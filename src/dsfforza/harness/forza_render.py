@@ -260,6 +260,7 @@ class _Materials:
         return self.index[key], sm.role, sm.family
 
     def _make(self, tech: str, sm, swatch, flat: bool, wheel: bool) -> cr.Material:
+        from dsfforza.convert import dsf_materials
         from dsfforza.convert import forza_materials as fm
 
         t = tech.lower()
@@ -334,7 +335,7 @@ class _Materials:
         if wheel:
             m.scale = fm.wheel_paint_scale(tech, settings)
         elif sm.role in (fm.TRIM, fm.TEXTURED) and sm.family != fm.LIGHTS:
-            m.scale = fm.texel_scale(settings, tech)
+            m.scale = fm.texel_scale(settings, tech, fm4=dsf_materials.fm4_car(self.atlases.raw.car_dir))
         if sm.family == fm.LIGHTS:
             m.shading = LAMP_SHADING
             m.emissive = True

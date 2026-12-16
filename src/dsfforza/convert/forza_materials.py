@@ -185,8 +185,13 @@ def technique_scale(name: str) -> tuple[str, float]:
     return name, 1.0
 
 
+def scale_key(scale: float) -> str:
+    """Four-significant-digit scale shared by the classifier, material and atlas keys."""
+    return f"{scale:.4g}"
+
+
 def with_scale(technique: str, scale: float) -> str:
-    return technique if scale == 1.0 else f"{technique}{SCALE_SUFFIX}{scale:.4g}"
+    return technique if scale == 1.0 else f"{technique}{SCALE_SUFFIX}{scale_key(scale)}"
 
 
 def with_source(technique: str, source: str) -> str:
@@ -600,7 +605,11 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
     u0, u1 = u_min_raw * x_scale + x_off, u_max_raw * x_scale + x_off
     v0, v1 = v_min_raw * y_scale + y_off, v_max_raw * y_scale + y_off
     bounds = (u0 if u0 <= u1 else u1, v0 if v0 <= v1 else v1, u1 if u0 <= u1 else u0, v1 if v0 <= v1 else v0)
-    if abs(x_scale) < 1e-5 and abs(y_scale) < 1e-5:
+    if technique_scale(sub.material)[0] in ("dsf_trim_art", "dsf_trim_detail", "dsf_trim_art_lights"):
+        # A visible subset of a picture can be smaller than SWATCH_TEXELS
+        # (GTA body/frame). Only Texturing.plan's artwork budget may flatten it.
+        kind = "textured"
+    elif abs(x_scale) < 1e-5 and abs(y_scale) < 1e-5:
         kind = "swatch"  # every vertex samples one point
     elif min(bounds) < -(TILING_LIMIT - 1) or max(bounds) > TILING_LIMIT:
         kind = "tiling"
@@ -688,10 +697,10 @@ TEXEL_PAINT_SCALE = {
     "matte_colors": 1.0,
     "matte_colors2": 1.0,
 }
-# Paint shaders with PaintColor and PaintScale and no PristinePaintScale (dullplastic 0xb425c,
-# mottled, cloth, cloth2): PaintScale scales the paint colour behind the texel, the texel
-# itself is drawn as it is.
+# dullplastic (0xb425c) scales only the paint behind the RGBA texel. The other
+# three read tf0.w alone to mix paint and stripe, with no RGB texel to scale.
 TEXEL_UNSCALED = frozenset({"dullplastic", "mottled", "cloth", "cloth2"})
+# TODO(fit, #508): the existing upper clamp has no verified shader limit.
 TEXEL_SCALE_MAX = 4.0
 
 
@@ -889,7 +898,7 @@ SCALED_SEP = "*"
 
 
 def scaled_family(family: str, scale: float) -> str:
-    return family if scale == 1.0 else f"{family}{SCALED_SEP}{scale:.4g}"
+    return family if scale == 1.0 else f"{family}{SCALED_SEP}{scale_key(scale)}"
 
 
 def base_family(family: str | None) -> str | None:

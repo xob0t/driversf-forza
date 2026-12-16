@@ -144,15 +144,15 @@ def _rows(n: int, rgb, alpha: int = 255) -> np.ndarray:
 
 
 def test_base_sampler_techniques_keep_or_judge():
-    # The race shaders that don't sample baseSampler draw no atlas texel: they keep the shared trim.
+    # Shaders that don't fetch RGB, except for the deferred gloss approximation.
     for name in ("black", "black_glass", "black_glass_breakable", "bottom", "bottom_2", "undercarriage"):
         assert trim_art.keeps_trim(name), name
-    for name in ("numberplate", "numplate", "mirrorLeft", "rubber_trim", "bumper_frame", "smooth_metal"):
+    for name in ("numberplate", "numplate", "mirrorLeft", "smooth_metal", "mottled", "cloth", "cloth2"):
         assert trim_art.keeps_trim(name), name
     assert trim_art.keeps_trim("grille1") and trim_art.keeps_trim("carbon_fiber")
     assert trim_art.keeps_trim("not_a_forza_technique")  # no verified atlas binding
     # The ones that do are judged by their texels, the engine bay's and the cage's too.
-    for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "weatherstrip", "engine", "cage"):
+    for name in ("misc", "MISC", "frame", "matte_colors", "plastic2", "weatherstrip", "engine", "cage", "dullplastic"):
         assert not trim_art.keeps_trim(name), name
 
 
@@ -198,6 +198,79 @@ def test_shader_scale_defaults():
     assert fm.texel_scale({"rotor": {"PaintScale": 0.4}}, "rotor", fm4=True) == 0.4
     assert fm.texel_scale({"matte_colors": {"PaintScale": 0.1}}, "matte_colors") == 0.1
     assert "misc" not in fm.PAINT_TECHNIQUES
+
+
+def test_chart_scale_matches_the_serialized_atlas():
+    # Four significant digits change the green endpoint at this boundary.
+    scale = 0.666666
+    rgb = np.array([104, 105])
+    name = fm.with_scale("dsf_trim_art", scale)
+    stored = fm.family_scale(fm.scaled_family(fm.NODAMAGE, fm.technique_scale(name)[1]))
+    assert stored == 0.6667
+    assert fm.scale_texels(rgb, scale).tolist() == [86, 86]
+    assert fm.scale_texels(rgb, stored).tolist() == [86, 87]
+    rows = np.vstack([_rows(1, (c, c, c)) for c in rgb])
+    result = trim_art.classify_charts([[0]], rows, np.array([0, 2]), scale)
+    assert result == [(trim_art.ART, None)]
+
+
+def _planned_trim(image, names, uvs):
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dsfforza.convert import dsf_materials as dm
+
+    cache = fm.AtlasCache(Path())
+    cache._cache[fm.NODAMAGE] = cache._cache[fm.LIGHTS] = (*image.shape[:2][::-1], bytearray(image.tobytes()))
+    verts = []
+    subs = []
+    for name in names:
+        start = len(verts)
+        for j, uv in enumerate(uvs):
+            i = len(verts) // 3
+            pos = (i + (j % 3 == 1) * 0.5, 0, (j % 3 == 2) * 0.5)
+            verts.append(carbin.Vertex(pos, uv, (0, 0), (0, 1, 0)))
+        subs.append(carbin.SubSection(name, 1, 4, (0, 1, 0, 1), list(range(start, len(verts)))))
+    section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
+    (out,), _ = trim_art.split_trim_art([section], cache, settings={})
+    with patch.object(fm, "AtlasCache", return_value=cache):
+        plan = dm.Texturing(Path(), bake_lenses=False).plan([out], {1})
+    return out, plan
+
+
+def test_specular_fallback_keeps_source_gloss():
+    names = ["rubber_trim", "rubber_trim_2", "bumper_frame"]
+    image = np.full((32, 32, 4), 255, np.uint8)
+    image[..., :3] = 24
+    section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)])
+    assert set(plan.gloss_report) == set(names)
+    for name, sub in zip(names, section.subsections, strict=True):
+        assert name not in trim_art.BASE_RGB_TRIMS
+        assert fm.technique_source(sub.material) == name
+        assert id(sub) in plan.gloss
+
+
+def test_stripe_masks_do_not_use_body_rgb():
+    names = ["mottled", "cloth", "cloth2"]
+    image = np.full((32, 32, 4), 255, np.uint8)
+    image[8:, :, :3] = 0
+    section, _ = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)])
+    assert [s.material for s in section.subsections] == names
+
+
+def test_picture_stays_textured_when_split_below_swatch_size():
+    # ALF_GTA_65 body/frame leaves a detail footprint 1.883 x 0.330 reference texels.
+    image = np.full((1024, 1024, 4), 255, np.uint8)
+    image[105, 102:104, :3] = 16
+    image[105, 104, :3] = 48
+    points = [(102.15, 105.1), (104.033, 105.1), (102.15, 105.43), (500, 500), (510, 500), (500, 510)]
+    section, plan = _planned_trim(image, ["frame"], [(u / 1024, v / 1024) for u, v in points])
+    detail, grey = section.subsections
+    assert detail.material == "dsf_trim_detail~frame"
+    assert not plan.art_flat
+    assert id(detail) in plan.atlas_subs
+    assert plan.submaterial(section, detail).kind == "textured"
+    assert plan.submaterial(section, grey).kind == "swatch"
 
 
 def test_two_solid_charts_and_a_non_glossy_swatch():

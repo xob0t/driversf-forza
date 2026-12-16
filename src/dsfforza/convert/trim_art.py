@@ -1,6 +1,6 @@
 """Map visible trim to shared trim, solid atlas cells or textured UV charts.
 
-Only race techniques that sample baseSampler have body artwork at their UVs.
+Only race techniques that sample baseSampler RGB have body artwork at their UVs.
 A single shared texel cannot represent both the white and green of the Alfa GTA's
 quadrifoglio, or even two different flat greys. Compare the scaled samples of a
 whole UV chart at the precision of the destination's solid cells. Keep the source
@@ -31,7 +31,7 @@ ART_TECHNIQUE = {fm.NODAMAGE: "dsf_trim_art", fm.LIGHTS: "dsf_trim_art_lights"}
 # _convert_texels_batch (which substitutes plain grey for light paint-through filler).
 ART_MIN_OPAQUE = 0.5
 ALPHA_OPAQUE = 128
-# The trim techniques whose race pixel shader samples baseSampler (tf0), the atlas
+# The trim techniques whose race pixel shader samples baseSampler (tf0) RGB, the atlas
 # texel (confirmed-static: the technique table of media/shaders/cars/shaders_v16.fxobj,
 # FH1 and FM4 alike, `tools/re/fxl.py techniques` and `dis`; research/forza-materials.md,
 # "Forza's trim shaders"). The other trim techniques draw something else at their UVs:
@@ -41,21 +41,23 @@ ALPHA_OPAQUE = 128
 # dirt, bumper_frame BumperFrameSampler, grille1/2 their grille textures, carbon_fiber
 # its weave, smooth_metal and rubber the cockpit atlas, numplate the Lights atlas,
 # numberplate NumplateSampler, the mirrors their render target, scaling_text the tyre
-# sidewall; unknown techniques lack a verified binding. Their
-# nodamage texels say nothing about how they look, so they keep the shared trim.
-BASE_SAMPLER_TRIMS = (
-    fm.TEXEL_PAINT_SCALE.keys()
-    | fm.TEXEL_UNSCALED
-    | {
-        "frame",
-        "defrost_lines",
-        "weatherstrip",
-        "race_kit_red",
-        "engine",
-        "cage",
-        "rotor",
-    }
-)
+# sidewall. mottled, cloth and cloth2 read only alpha as a stripe mask (0xb5b90,
+# 0xb61c0, 0xb67f0 / FM4 0x34bb4). Unknown techniques lack a verified binding.
+BASE_RGB_TRIMS = fm.TEXEL_PAINT_SCALE.keys() | {
+    "dullplastic",
+    "frame",
+    "defrost_lines",
+    "weatherstrip",
+    "race_kit_red",
+    "engine",
+    "cage",
+    "rotor",
+}
+# TODO(fit, #508): keep the existing body-atlas approximation for these specular
+# trims until their own diffuse inputs can be drawn with gloss. Shared trim would
+# lose the specular term (rubber_trim 0x89034, bumper_frame 0xd9050). The body
+# texels are not evidence for DiffuseColor or BumperFrameSampler.
+GLOSS_ATLAS_FALLBACK = frozenset({"rubber_trim", "rubber_trim_2", "bumper_frame"})
 # formats.dds._colour_blocks_chunk writes RGB565 endpoints for DXT1 and DXT5.
 # For a uniform block the inset is zero, so the rounded channel codes below are
 # exactly what the encoder writes. Compare *scaled* texels before pooling colours.
@@ -204,7 +206,7 @@ def classify_charts(charts, every, offsets, scale: float, *, flat: bool = False,
 
     # Same lookup as fm.AtlasCache.get for a scaled family. Empty footprints
     # (non-finite UVs) have no samples and must stay on shared trim.
-    lut = fm.scale_texels(np.arange(256), scale)
+    lut = fm.scale_texels(np.arange(256), float(fm.scale_key(scale)))
     mask = every[:, 3] >= ALPHA_OPAQUE
     counts = np.empty(len(mask) + 1, np.int64)
     counts[0] = 0
@@ -240,10 +242,9 @@ def has_gloss(settings, technique: str) -> bool:
 
 
 def keeps_trim(technique: str) -> bool:
-    """Techniques left as they are: those whose race shader doesn't sample the atlas
-    (not in BASE_SAMPLER_TRIMS: black*, bottom*, undercarriage, the plates and the
-    mirrors among them)."""
-    return technique.lower() not in BASE_SAMPLER_TRIMS
+    """Leave non-RGB techniques on shared trim except the legacy gloss fallback."""
+    name = technique.lower()
+    return name not in BASE_RGB_TRIMS and name not in GLOSS_ATLAS_FALLBACK
 
 
 def _view_directions():
@@ -836,7 +837,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
     named with the technique's texel scale (fm.with_scale; `settings`: the car's
     ShaderSettings, read from the atlases' folder when None) and its source technique
     (fm.with_source). The other triangles keep theirs. Only the textured and swatch
-    subsections of BASE_SAMPLER_TRIMS on the nodamage atlas at `lods` (None: all).
+    subsections of BASE_RGB_TRIMS and GLOSS_ATLAS_FALLBACK on nodamage at `lods` (None: all).
     Unchanged sections are returned as they are. Report: per section/technique, the
     triangles moved, how many of them as detail, grey and gloss, and their area (m2)."""
     import numpy as np
