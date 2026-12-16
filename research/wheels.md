@@ -224,7 +224,7 @@ Confirmed-static and confirmed-runtime (#211).
   Disc (byte 3 = 2, shallow dish mapped `u = 0.5 - z/2R, v = 0.5 - y/2R`, normal `+x`, sky
   0.9–1.0), 111 cap on `Chassis` (byte 3 = 1).
 
-### Converter (`forza2dsf.wheel_blur_section`, `dsf_materials.wheel_blur_texels`)
+### Converter (`forza2dsf.wheel_blur_section`, `wheel_blur_skies`, `dsf_materials.Texturing._wheel_blur_ramp`)
 
 Forza ships `wheel0..3.xds` on 520 cars (planar `blur_rim` on all but 23) and uses `blur_rim` as
 the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 526/539/15 cars).
@@ -232,18 +232,79 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
 - **Geometry:** Dish `WHEEL_BLUR_LIFT (3 mm)` proud of all non-tyre rim geometry per ring out to
   rim edge (24–264 triangles, median 168; flat rings pruned).
 - **Material & binding:** Cloned `GLOBAL_Wheel_Blur_SpokeDisc` (`_LOD1` ext) pointing at car's
-  atlas (stride 20, MODL flag 7, sky 0.9). `s9 = (0, 0, 0, 2)` (fades in), or `(0, 0, 0, 1)`
-  (always drawn) on LODs with no sharp rim (`wheel_has_rim`). `car_render` omits fading discs for
-  garage renders (#221/#222).
-- **Texture & tint:** Currently samples `wheel2.xds` (`fm.WHEEL_BLUR`) scaled by rim `PaintScale`
-  over a mid-grey backdrop (60), `G = 0.44 * R`, `B = 255`, packed at weight `128 / size`;
-  `paint.set_wheel_blur_colour` sets `g_vec4WheelBlurColour` to coverage-weighted mean chroma.
-  52 cars without a wheel archive fall back to shared `SpokeDisc`. `--no-wheel-blur` disables.
+  atlas (stride 20, MODL flag 7). `s9 = (0, 0, 0, 2)` (fades in), or `(0, 0, 0, 1)` (always
+  drawn) on LODs with no sharp rim (`wheel_has_rim`). `car_render` omits fading discs for garage
+  renders (#221/#222).
+- **The rule** (`forza-lamps-blur-re.md` 2.4, derived from the decoded programs; #407, #419):
+  the disc is the converted rim spinning. Everything comes from the port's own wheel as the build
+  draws it: the front-most non-disc, non-tyre surface along the axle (`face_raster`), the brake
+  rotor behind the spokes included. Its albedo is `Texturing.wheel_albedo`: the wheel atlas after
+  `_wheel_paint_scale`, or GLOBAL_Tyre's swatch (`TYRE_SWATCH_RED`, read from the vanilla
+  texture: rim 131, inner 65, chrome 197, rotor 106 / 65) for the rotor and rims off the atlas.
+  - **Texels** (#560): red `encode_sRGB(lum(M(r)) / lum(C))`, blue 255. `M(r)` is the angle mean
+    of the drawn albedo. `C` (`g_vec4WheelBlurColour`, `paint.set_wheel_blur_colour`) is M's
+    area-weighted chroma, largest channel 1. The texels go into an atlas slot the size of
+    Forza's `wheel2.xds`; none of its texels are kept.
+  - **Sky** (#407, replaces the fitted `WHEEL_BLUR_SKY` 0.9): the disc and the rim draw with the
+    same light function, affine in the vertex sky (`L(ao) = amb ao + dir (1 + k (ao - 1))`).
+    So the spinning rim's ring shows `L(S/M) x M`, with `S(r)` the angle mean of sky x
+    luminance. The disc's vertex skies are the least-squares fit of `S(r) / M(r)` on 64 rings,
+    linear between the dish's rings and weighted by each ring's light (area x M). Summed over
+    the knots, the normal equations conserve the rim's total ambient light exactly before
+    clipping to the rim's sky range (clipping can shift the ratio slightly, e.g. 1.017 in the
+    bounded test case and 21/669 roster cars outside 0.95..1.05). A LOD without a sharp rim
+    takes the finest rim's sky — including its source-LOD axle brake rotor — as its texels do.
+    Without a known albedo (a rim drawn all black), covered samples weigh alike.
+  - **UV0** (#407, replaces Forza's fitted planar `blur_picture_map`): the vanilla disc map
+    `u = 0.5 + dz / 2R, v = 0.5 - dy / 2R`, with R the largest edge over the disc's LODs (one
+    map, since they share the slot). Under Forza's map 301 of 638 discs had vertices clamped at
+    the picture's edge, and the slot's radius was 0.47 / 0.50 / 0.60 (p10/50/90) of the
+    disc's. UV1 stays the per-LOD vanilla map, for the shared SpokeDisc.
+  - **Green** stays `red x WHEEL_BLUR_GLOSS` (0.44, `TODO(fit, #700)`). Its specular has no
+    intensity, so green is the intensity, and one green also scales the reflection. No one
+    green carries both of the rim's terms (#700).
+  - 53 roster cars without a wheel archive keep the shared `SpokeDisc` (and the host's colour)
+    with the rim's sky. `--no-wheel-blur` disables the disc.
+- **Isolated sky-rule roster survey** (`tools/re/blur_sky_survey.py`, 722 cached cars, 669 with a
+  disc on the atlas; front wheel part at the exterior LOD, arches at Forza's static pose,
+  split-axle approximated by unequal front/rear tyre fits rather than `split_rear_wheel`). Both
+  baselines share the new per-ring albedo ramp, so `sky 0.9` vs `this rule` isolates the sky
+  change (it does not model master's old Forza UV0 picture map or the 9 previously omitted
+  tiling-rim swatches — e.g. `POR_Cayenne_12` measures 2.94 → 1.00 in this isolated sky check
+  vs 0.76 → 1.00 in the built archives below). Area-weighted ambient ratios over the rings:
+
+  | | p10 | p25 | median | p75 | p90 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | albedo (new texels / M) | 0.999 | 0.999 | 1.000 | 1.001 | 1.001 |
+  | lit, sky 0.9 baseline (new ramp) | 2.18 | 2.35 | 2.57 | 3.01 | 4.40 |
+  | lit, this rule | 0.973 | 0.988 | 0.997 | 1.000 | 1.001 |
+  | ring-by-ring error, sky 0.9 baseline | 1.18 | 1.35 | 1.57 | 2.01 | 3.40 |
+  | ring-by-ring error, this rule | 0.071 | 0.091 | 0.124 | 0.164 | 0.215 |
+
+  - The darkest decile of rims (mean luminance ≤ 0.042) went from 4.8× (p90 7.9) to 0.995.
+  - Named cars (isolated sky 0.9 → this rule): Focus RS500 8.53 → 1.00, 370Z 2.39 → 1.00,
+    Beetle 68 3.12 → 1.00, LP700-4 10.9 → 1.00, Carlton 2.51 → 0.98, SLR 2.73 → 1.00.
+  - 21 cars stay outside 0.95..1.05, where the fit hits the rim's sky range: 0.90..0.95 on 20,
+    AUD_R8LMS_09 1.28.
+  - 11 cars clip a ring at red 1 (up to level 1.12, POR_17_962C_87).
+  - Nine cars' rims were left out of M on master: their Forza UVs tile (`fm.resolve` kind
+    "tiling"), so the build draws them on GLOBAL_Tyre's rim swatch. They are POR_Cayenne_12,
+    MIT_GTO_97, BMW_MCoupe_02, REN_Clio_03 and AST_DB5Vantage_64 (`rim`), JAG_XK120_54
+    (`chrome_rim`), and AMC_JavelinAMX_71, BMW_2_M3GTR_05 and CHE_CorvetteGrandSport_96
+    (`inner_rim`). `wheel_albedo` now gives them their swatch: the Cayenne's built disc /
+    rim albedo went from 0.25 to 0.95 (`dsf_blur.py`).
+- **Built check** (`dsf_blur.py vanilla`, one car per run, `blur407-before/out/before` vs
+  `out/after`). Disc / spinning rim lit with AO, per wheel part: Focus RS500 8.26 → 0.96,
+  370Z 2.22 / 2.28 → 0.94 / 0.94, Beetle 68 2.61 → 0.87, LP700-4 10.6 / 13.9 → 0.97 / 1.78,
+  Carlton 2.36 / 2.41 → 0.95 / 0.95, SLR 2.44 / 2.57 → 0.91 / 0.93, Cayenne 0.76 → 1.00.
+  The LP700-4's rear part (albedo 1.30 on both builds) shows a residual: a split car's two
+  parts share one ramp, computed with the front rotor.
+- **Residuals:** the direct term's `N.L` (flat disc normals against the rim's); per-ring chroma
+  reduced to one `C` per car; chrome rims are reflection-dominated, but M takes their albedo; the
+  green (#700); one ramp for split front and rear parts.
 - **Cost & verification:** ~48 KB/car (+24–32 KiB full, +16–20 KiB ext), +2 mask-4 SBMCs (max
   123 vs vanilla 129), mean atlas scale 0.992 (unchanged on 46/72). Confirmed in game at 0, 15,
-  35, 60 mph (250 GTO, Carlton, 370Z, Veyron SS, Huayra vs vanilla 227). Open: replace fitted
-  `wheel2.xds` + backdrop with derived rim rotational-mean ramp (`forza-lamps-blur-re.md` 2.4;
-  #407, #419).
+  35, 60 mph (250 GTO, Carlton, 370Z, Veyron SS, Huayra vs vanilla 227).
 
 ## Brake rotors
 
@@ -757,13 +818,14 @@ limit), **tooling** (surveys/checks only).
 | `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | coherent per-source pose, coverage first then strict lexicographic containment violation (`gap`, `lateral`) and arch alignment (`\|lateral\| + \|dy\|`), zero tie tolerance | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 134/192 pick gamedb, 85 cars change vs master (83 MAXData -> gamedb, 2 gamedb -> MAXData), 6 listed misses ("Track and ride height per car") |
 | Wheel sky (#525) | open 0.64, side share 0.5 | open 0.5, body visibility integrated per ray | Cosine sky and the port's own arches at every hub sharing the part ("Wheel sky term") |
 | Body sky (#597) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | single-sided BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, and 8 matched cockpits ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
+| Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
+| Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
 
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| Blur disc texels (`wheel_blur_section` UV0 into `wheel2.xds` via `blur_picture_map`; `dsf_materials.wheel_blur_texels`: rim PaintScale, backdrop 60, gloss 0.44, picture mean tint) | — | fitted | derived rule written (`forza-lamps-blur-re.md` 2.4: radial ramp of converted rim rotational mean, tint = chroma); texels live in `dsf_materials` | #407, #419 |
-| `WHEEL_BLUR_SKY` | 0.9 | fitted | vanilla discs' `0.9..1.0` after 0.56 looked dark on 370Z; section 2.4 per-ring rim mean AO requires 2.4's texels | #407 |
+| Blur disc texel green (`dsf_materials.WHEEL_BLUR_GLOSS`) | 0.44 x red | fitted | the vanilla disc's ratio of means; one green scales the disc program's specular (no intensity) and reflection, which the rim's Chassis / gloss terms don't map onto ("Speed blur") | #700 |
 | `ROTOR_RING` fallback | 0.6 of rotor radius | fitted | 962 axles without a confirmed joint. No gap in centroid radii | #524 |
 | Rotor swatches (`WHEEL_UV[ROTOR_DISC]`, `[ROTOR_HUB]`) | mid grey (106, gloss 58), inner-rim dark | fitted | LOD0 sampler and colour response untraced | #524 |
 | `plain_rotor` hat radius fallback | 0.85 x ring inner radius | fitted | 157 simplified axles without a confirmed joint | #524 |
@@ -786,7 +848,7 @@ limit), **tooling** (surveys/checks only).
   aspect; `car.arch_fit` / `better_arch_fit` (physical containment violation + arch-opening
   alignment on Forza's own body, #526).
 - **Numeric / tooling:** `WHEEL_BLUR_RINGS` 6, `WHEEL_BLUR_SEGMENTS` 24, `WHEEL_BLUR_FLAT` 1 mm,
-  `WHEEL_BLUR_LIFT` 3 mm, `blur_picture_map` planar test (rms 0.01, det > 1), `WHEEL_AO_RAYS` /
+  `WHEEL_BLUR_LIFT` 3 mm, `face_raster`'s edge slack (1e-9), `WHEEL_AO_RAYS` /
   `VOXEL` / `SKIP` / `BLOCK`, `PLAIN_ROTOR_SEGMENTS`, `tyre_centre` 1 mm, `rest_offsets` CoG
   guard (`0.05..0.95`); `wheel_fit` (`ARCH_*`) and `wheel_clearance` (`TYRE_CORE`, `SAMPLE_STEP`,
   `tyre_dims` 0.85, `as_fixed`).
@@ -795,8 +857,9 @@ limit), **tooling** (surveys/checks only).
 
 1. **Brake calipers (#212):** Unconverted; exterior entry lacks hub parts/LOD links to carry
    non-spinning steering calipers.
-2. **Blur disc texels (#407, #419):** Replace `wheel2.xds` + backdrop 60 with derived rim
-   rotational-mean ramp (`forza-lamps-blur-re.md` 2.4, #423) in `dsf_materials`.
+2. **Blur disc green (#700):** the disc's specular and reflection mask is still red x 0.44.
+   Deriving it from the rim's gloss needs the disc copy's material parameters chosen against
+   the rim's Chassis or gloss terms ("Speed blur").
 3. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
 4. **Brake rotor materials/geometry (#524):** Trace car-specific LOD0 texture sampling and
    replace the fitted swatches, fallback split and hat radius, and 2000-triangle budget.

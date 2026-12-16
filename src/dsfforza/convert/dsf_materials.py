@@ -383,15 +383,19 @@ def is_atlas_kind(kind) -> bool:
 #             where the spokes leave a gap)
 #     C     = one RGB per car, g_vec4WheelBlurColour: M's area-weighted mean, its largest channel 1
 #     tex.r = encode_sRGB(lum(M(r)) / lum(C)), clipped at 1
-# The disc is blurred, so WHEEL_BLUR_TEXELS across are enough (the picture's slot weighted down to
-# it, which the atlas's uniform scale takes down to 50 to 120 texels).
+# The disc's vertex sky on each ring is the rim's there (forza2dsf.wheel_blur_skies), so the light
+# it is drawn with is the rim's too. The disc is blurred, so WHEEL_BLUR_TEXELS across are enough
+# (the slot weighted down to it, which the atlas's uniform scale takes down to 50 to 120 texels).
 WHEEL_BLUR_MAT = "wheel_blur"
 SPOKE_DISC_MATERIALS = (bytes.fromhex("001262258aa7c428"), bytes.fromhex("10122b9e53b14e2a"))  # full, exterior
 SPOKE_DISC_TEXTURE = bytes.fromhex("0012622354a4c428")  # the vanilla disc picture they sample
 WHEEL_BLUR_TEXELS = 128
-# TODO(fit, #407): green (the disc's specular and reflection mask) is red times the vanilla disc's
-# ratio of means (136 red, 60 green). Section 2.4 makes it the gloss the rim has there; that needs
-# the rim's own mask as its programs read it (texel alpha on Chassis, green on the gloss copies).
+# TODO(fit, #700): green (the disc's specular and reflection mask) is red times the vanilla disc's
+# ratio of means (136 red, 60 green). Section 2.4 makes it the gloss the rim has there; but in the
+# disc's program (GPCH 120) one green scales both its specular (power 30, no intensity: green is
+# the intensity) and its reflection (amount 1, Fresnel max(0.2, 1 - N.V)), against the rim's
+# Chassis (0.03 x texel alpha, power 24) or gloss-copy terms, so the rim's gloss maps onto no one
+# green without choosing the disc copy's parameters (#700).
 WHEEL_BLUR_GLOSS = 0.44
 WHEEL_BLUR_LAYOUT = (20, 7)  # stride, MODL flag (alpha-blended)
 # Rings and angles the rim is sampled on (wheel_blur_ramp): finer than the disc's texels (the slot
@@ -399,11 +403,14 @@ WHEEL_BLUR_LAYOUT = (20, 7)  # stride, MODL flag (alpha-blended)
 # mean over a dozen spokes.
 WHEEL_BLUR_RINGS = 64
 WHEEL_BLUR_ANGLES = 180
-# What the port's brake rotor (forza2dsf.brake_rotor_section) is drawn with, seen through the gaps
-# between the spokes: the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227, red the grey level)
-# at the rotor's swatches forza2dsf.WHEEL_UV[ROTOR_DISC] (0.07, 0.57) and [ROTOR_HUB] (0.4375,
-# 0.0547), read from the vanilla archive: red 106 and 65. (Which swatches the rotor takes is #524.)
-ROTOR_RED = {"dsf_rotor_disc": 106, "dsf_rotor_hub": 65}
+# What the wheel parts drawn on the shared tyre texture GLOBAL_Tyre (SSIC 00122b7bf7fa1227, red the
+# grey level) are drawn with: its texel red at their forza2dsf.WHEEL_UV swatch, read from the
+# vanilla archive (car_render._decode_texture). The brake rotor (forza2dsf.brake_rotor_section;
+# ROTOR_DISC (0.07, 0.57) 106, ROTOR_HUB (0.4375, 0.0547) 65; which swatches it takes is #524) and
+# the rims without the car's wheel texture, or whose Forza UVs tile (fm.resolve kind "tiling": the
+# Cayenne 12's and the GTO 97's rim), by wheel_role: rim (0.906, 0.0078) 131, inner (0.4375,
+# 0.0547) 65, chrome (0.117, 0.0078) 197.
+TYRE_SWATCH_RED = {"dsf_rotor_disc": 106, "dsf_rotor_hub": 65, "rim": 131, "inner": 65, "chrome": 197}
 _LUMA = np.array([0.2126, 0.7152, 0.0722])
 
 
@@ -422,40 +429,17 @@ def rim_rotational_mean(tris, colours, centre, radius: float, rings=WHEEL_BLUR_R
     face toward -x); colours: (triangle index, barycentric weights (k, 3)) -> the linear RGB the
     rim is drawn with there (k, 3). On `rings` rings
     from the centre (y, z) to `radius`, `angles` samples each, the front-most triangle along the
-    axle (smallest x) gives the colour; a sample no triangle covers counts as 0 (nothing drawn
-    there). Returns (ring radii (rings,), M (rings, 3))."""
-    tris = np.asarray(tris, dtype=np.float64)
+    axle (smallest x, forza2dsf.face_raster) gives the colour; a sample no triangle covers counts
+    as 0 (nothing drawn there). Returns (ring radii (rings,), M (rings, 3))."""
+    from dsfforza.convert.forza2dsf.wheels import face_raster
+
     rr = (np.arange(rings) + 0.5) / rings * radius
-    th = (np.arange(angles) + 0.5) / angles * 2 * np.pi
-    R, T = np.meshgrid(rr, th, indexing="ij")
-    py = centre[0] + (R * np.cos(T)).ravel()
-    pz = centre[1] + (R * np.sin(T)).ravel()
-    depth = np.full(len(py), np.inf)
-    rgb = np.zeros((len(py), 3))
-    if len(tris):
-        a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
-        d = (b[:, 2] - c[:, 2]) * (a[:, 1] - c[:, 1]) + (c[:, 1] - b[:, 1]) * (a[:, 2] - c[:, 2])
-        lo, hi = tris[..., 1:].min(1), tris[..., 1:].max(1)
-        for t in np.nonzero(np.abs(d) > 1e-12)[0]:
-            sel = np.nonzero((py >= lo[t, 0]) & (py <= hi[t, 0]) & (pz >= lo[t, 1]) & (pz <= hi[t, 1]))[0]
-            if not len(sel):
-                continue
-            qy, qz = py[sel], pz[sel]
-            l1 = ((b[t, 2] - c[t, 2]) * (qy - c[t, 1]) + (c[t, 1] - b[t, 1]) * (qz - c[t, 2])) / d[t]
-            l2 = ((c[t, 2] - a[t, 2]) * (qy - c[t, 1]) + (a[t, 1] - c[t, 1]) * (qz - c[t, 2])) / d[t]
-            w = np.stack([l1, l2, 1 - l1 - l2], 1)
-            inside = (w >= 0).all(1)
-            if not inside.any():
-                continue
-            sel, w = sel[inside], w[inside]
-            x = w @ tris[t, :, 0]
-            nearer = x < depth[sel]
-            if not nearer.any():
-                continue
-            sel, w = sel[nearer], w[nearer]
-            depth[sel] = x[nearer]
-            rgb[sel] = colours(t, w)
-    return rr, rgb.reshape(rings, angles, 3).mean(1)
+    index, weights = face_raster(tris, centre, rr, angles)
+    rgb = np.zeros((rings, angles, 3))
+    for t in np.unique(index[index >= 0]):
+        sel = index == t
+        rgb[sel] = colours(int(t), weights[sel])
+    return rr, rgb.mean(1)
 
 
 def _disc_map(sections):
@@ -1562,10 +1546,11 @@ class Texturing:
     def _wheel_blur_ramp(self, sections, lods, w: int, h: int):
         """The blur disc's texels for the picture slot (w x h) from the converted rim spinning
         (rim_rotational_mean, wheel_blur_ramp): the rim is the finest LOD's non-disc, non-tyre
-        wheel subsections that sample the wheel atlas (its texels already scaled by the rim's
-        PaintScale, _wheel_paint_scale), drawn texel decoded from sRGB. A texel's radius comes
+        wheel subsections as the build draws them (_drawn_wheel, wheel_albedo: atlas texels
+        already scaled by the rim's PaintScale, or GLOBAL_Tyre swatches), decoded from sRGB. A
+        texel's radius comes
         from the disc's own map (_disc_map). Where the spokes leave a gap, the front brake rotor is
-        what is drawn there (_front_rotor, ROTOR_RED). None without a disc or a rim."""
+        what is drawn there (_front_rotor, TYRE_SWATCH_RED). None without a disc or a rim."""
         from dsfforza.convert.forza2dsf.car import tyre_centre
 
         disc_map = _disc_map(sections)
@@ -1590,43 +1575,86 @@ class Texturing:
 
     def _drawn_wheel(self, rims, lod: int):
         """(triangles (n, 3, 3), colours) of the wheel as the build draws it at `lod`: the rim
-        subsections on the wheel atlas, their texels decoded from sRGB, and the front brake rotor
-        at its GLOBAL_Tyre swatches (ROTOR_RED); colours as rim_rotational_mean takes them.
-        (None, None) without a rim."""
-        tris, sources = [], []
-        tw, th, texels = self.atlases.get(fm.WHEEL)
+        subsections (on the wheel atlas or GLOBAL_Tyre's swatches, wheel_albedo) and the front
+        brake rotor (its swatches); colours as rim_rotational_mean takes them. (None, None)
+        without a rim."""
+        from dsfforza.convert.forza2dsf.wheels import is_blur_disc, wheel_role
+
+        tris, owner = [], []
         for s in rims:
             for sub in s.subsections:
-                m = fm.resolve(s, sub, fm.classify_wheel)
-                if sub.lod != lod or m.family != fm.WHEEL or m.kind not in ("textured", "swatch"):
+                if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
+                    continue
+                fn = self.wheel_albedo(s, sub)
+                if fn is None:  # not drawn (Forza's blur discs, shadows)
                     continue
                 pool = s.vertices_for(sub)
-                for t in sub.triangles():
+                for k, t in enumerate(sub.triangles()):
                     tris.append([pool[i].position for i in t])
-                    sources.append([m.uv(pool[i].uv0) for i in t])
+                    owner.append((fn, k))
         if not tris:
             return None, None
-        rim = len(tris)
-        flat = []  # the brake rotor behind the spokes: linear grey per triangle, as it is drawn
-        rotor = self._front_rotor(lod)
+        rotor = self._front_rotor(lod)  # the brake rotor behind the spokes, as it is drawn
         for sub in rotor.subsections if rotor is not None else ():
-            grey = float(_srgb_decode(np.array(ROTOR_RED.get(sub.material, 0) / 255.0)))
-            for t in sub.triangles():
+            fn = self.wheel_albedo(rotor, sub)
+            for k, t in enumerate(sub.triangles()):
                 tris.append([rotor.lod_vertices[i].position for i in t])
-                flat.append(grey)
-        sources = np.array(sources, dtype=np.float64)
-        px = np.frombuffer(bytes(texels), dtype=np.uint8).reshape(th, tw, 4)
-        linear = _srgb_decode(px[..., :3] / 255.0)
+                owner.append((fn, k))
 
         def colours(t, wts):
-            if t >= rim:
-                return np.full((len(wts), 3), flat[t - rim])
-            uv = wts @ sources[t]
+            fn, k = owner[t]
+            return fn(k, wts)
+
+        return np.array(tris, dtype=np.float64), colours
+
+    def wheel_albedo(self, section, sub):
+        """colours(triangle index k, barycentric weights (n, 3)) -> the linear RGB (n, 3) the
+        build draws triangle k of the wheel subsection `sub` with (forza2dsf.wheel_material):
+        a rim on the wheel atlas (fm.resolve kind textured or swatch, with the car's wheel
+        texture) its texel (Forza's texel x PaintScale, _wheel_paint_scale) decoded from sRGB,
+        nearest-sampled; a brake rotor (forza2dsf.brake_rotor_section) or a rim on GLOBAL_Tyre
+        (no wheel texture, or Forza UVs that tile) its swatch grey (TYRE_SWATCH_RED). None for
+        what isn't drawn (Forza's blur discs, shadows; an emblem off the atlas) and the tyre."""
+        from dsfforza.convert.forza2dsf.wheels import is_blur_disc, is_rotor, wheel_role
+
+        m = fm.resolve(section, sub, fm.classify_wheel)
+        atlas = (
+            not is_rotor(sub)
+            and m.family == fm.WHEEL
+            and m.kind in ("textured", "swatch")
+            and self.atlases is not None
+            and self.wheel_texture()
+        )
+        if not atlas:
+            role = sub.material if is_rotor(sub) else wheel_role(sub.material)
+            if is_blur_disc(sub) or role not in TYRE_SWATCH_RED:
+                return None
+            grey = float(_srgb_decode(np.array(TYRE_SWATCH_RED[role] / 255.0)))
+            return lambda _k, wts: np.full((len(wts), 3), grey)
+        linear = self._wheel_linear()
+        th, tw = linear.shape[:2]
+        pool = section.vertices_for(sub)
+        sources = np.array([[m.uv(pool[i].uv0) for i in t] for t in sub.triangles()], dtype=np.float64)
+
+        def colours(k, wts):
+            uv = wts @ sources[k]
             x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
             y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
             return linear[y, x]
 
-        return np.array(tris, dtype=np.float64), colours
+        return colours
+
+    def _wheel_linear(self) -> np.ndarray:
+        """The wheel atlas's RGB decoded from sRGB, (h, w, 3), once per plan (after
+        _wheel_paint_scale has scaled it)."""
+        tw, th, texels = self.atlases.get(fm.WHEEL)
+        key = (id(texels), tw, th)
+        hit = self.__dict__.get("_wheel_linear_cache")
+        if hit is None or hit[0] != key:
+            px = np.frombuffer(bytes(texels), dtype=np.uint8).reshape(th, tw, 4)
+            hit = (key, _srgb_decode(px[..., :3] / 255.0))
+            self.__dict__["_wheel_linear_cache"] = hit
+        return hit[1]
 
     def _front_rotor(self, lod: int):
         """The front brake rotor section as the build draws it (forza2dsf.brake_rotor_section of

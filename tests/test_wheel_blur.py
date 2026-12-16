@@ -108,15 +108,16 @@ class Disc(unittest.TestCase):
         self.assertEqual(len(self.by_lod[5].triangles()), forza2dsf.WHEEL_BLUR_SEGMENTS)
 
     def test_uvs(self):
-        """UV0: Forza's own map of its picture (fitted to blur_rim); UV1: the vanilla disc map
-        (picture radius 0.5 at the disc's edge), for the shared SpokeDisc texture."""
-        self.assertIsNotNone(forza2dsf.blur_picture_map([self.wheel]))
-        for v in self.points(1):
-            _, y, z = v.position
-            self.assertAlmostEqual(v.uv0[0], min(1.0, max(0.0, 0.5 + z / 0.4)), places=4)
-            self.assertAlmostEqual(v.uv0[1], min(1.0, max(0.0, 0.5 - y / 0.4)), places=4)
-            self.assertAlmostEqual(v.uv1[0], 0.5 + z / 0.4, places=4)  # the edge is at 0.2 m here too
-            self.assertAlmostEqual(v.uv1[1], 0.5 - y / 0.4, places=4)
+        """UV0: the vanilla disc map over the largest edge of the LODs (0.2 m: LOD 1's lip; one
+        map for the slot they share), never clamped; UV1: the vanilla disc map over each LOD's
+        own edge (picture radius 0.5 there), for the shared SpokeDisc texture."""
+        for lod, edge in ((1, 0.2), (5, 0.15)):  # LOD 5's face is Forza's blur_rim, r 0.15
+            for v in self.points(lod):
+                _, y, z = v.position
+                self.assertAlmostEqual(v.uv0[0], 0.5 + z / 0.4, places=4)
+                self.assertAlmostEqual(v.uv0[1], 0.5 - y / 0.4, places=4)
+                self.assertAlmostEqual(v.uv1[0], 0.5 + z / (2 * edge), places=4)
+                self.assertAlmostEqual(v.uv1[1], 0.5 - y / (2 * edge), places=4)
 
     def test_no_rim_geometry_no_disc(self):
         tyre_only = carbin.Section("wheel", (0, 0, 0), (0, 0, 0), (0, 0, 0), self.wheel.lod_vertices, [], [])
@@ -159,7 +160,7 @@ class Disc(unittest.TestCase):
 
 class Geometry(unittest.TestCase):
     """add_geometry writes the disc like vanilla discs: stride 20, MODL flag 7, semantic 9
-    byte 3 = 2 (fades in) or 1 (always), the rim's outward sky."""
+    byte 3 = 2 (fades in) or 1 (always), and the rim's sky ring by ring (wheel_blur_skies)."""
 
     def build(self, textures=None, shared=None):
         wheel = _wheel()
@@ -171,6 +172,7 @@ class Geometry(unittest.TestCase):
                 builder, [wheel, disc], lod, forza2dsf.Placement(0.0, 0.0), wheel=True, textures=textures, shared=shared
             )
             out[lod] = (builder, subs)
+        self.wheel, self.disc = wheel, disc
         return out
 
     def disc_vertices(self, builder, subs, material):
@@ -183,13 +185,21 @@ class Geometry(unittest.TestCase):
 
     def test_shared_disc_without_textures(self):
         built = self.build()
+        skies = forza2dsf.wheel_skies([self.wheel], 1)
         for lod, byte3 in ((1, 2), (5, 1)):
             builder, subs = built[lod]
             verts = self.disc_vertices(builder, subs, forza2dsf.SPOKE_DISC)
+            # LOD 5 has no sharp rim: its disc takes LOD 1's rim's sky, as its texels do
+            want = forza2dsf.wheel_blur_skies(
+                [self.wheel, self.disc], lod, lambda at: skies if at == 1 else {}, lambda _s, _u: True
+            )
+            self.assertTrue(want)
+            levels = {round(w * 4096) for w in want.values()}
             for v in verts:
                 x, _, _, w = struct.unpack_from("<4h", v)
                 self.assertEqual(v[12:16], bytes((0, 0, 0, byte3)))  # semantic 9 after position and UV
-                self.assertEqual(w, round(forza2dsf.WHEEL_BLUR_SKY * 4096))
+                self.assertIn(w, levels)
+                self.assertTrue(0 < w <= round(forza2dsf.WHEEL_SKY_OPEN * 4096))  # the rim face's sky
                 self.assertGreater(x, 0)  # turned to face +x, like vanilla discs
 
     def test_exterior_uses_the_lod1_disc(self):
@@ -199,11 +209,216 @@ class Geometry(unittest.TestCase):
         self.assertEqual(forza2dsf.MATERIAL_LAYOUT[forza2dsf.SPOKE_DISC_LOD1], (20, 7))
 
 
+def _annulus(r0, r1, x, a0=0.0, a1=2 * math.pi, n=72):
+    """Triangles (3 positions each) of a flat annulus facing the axle, at x."""
+    tris = []
+    for k in range(n):
+        t0, t1 = a0 + (a1 - a0) * k / n, a0 + (a1 - a0) * (k + 1) / n
+        p = [(x, r * math.cos(t), r * math.sin(t)) for r in (r0, r1) for t in (t0, t1)]
+        tris += [[p[0], p[1], p[2]], [p[1], p[3], p[2]]]
+    return tris
+
+
+def _section(name, parts):
+    """A carbin section of (material, lod, triangles) parts, each its own vertices."""
+    verts, subs = [], []
+    for material, lod, tris in parts:
+        base = len(verts)
+        for t in tris:
+            verts += [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (-1.0, 0.0, 0.0)) for p in t]
+        subs.append(carbin.SubSection(material, lod, 4, IDENTITY_UV, list(range(base, len(verts)))))
+    return carbin.Section(name, (0.0, 0.0, 0.0), (-0.1, -0.3, -0.3), (0.1, 0.3, 0.3), verts, [], subs, 3)
+
+
+def _dish(radii, lods=(1,), always=()):
+    """A blur disc (wheel_blur_section's layout) with rings at `radii` (the first 0)."""
+    verts, subs = [], []
+    count = forza2dsf.WHEEL_BLUR_SEGMENTS
+    for lod in lods:
+        base = len(verts)
+        verts.append(carbin.Vertex((-0.11, 0.0, 0.0), (0.5, 0.5), (0.5, 0.5), (-1.0, 0.0, 0.0)))
+        for r in radii[1:]:
+            for j in range(count):
+                a = 2 * math.pi * j / count
+                verts.append(carbin.Vertex((-0.11, r * math.sin(a), r * math.cos(a)), (0, 0), (0, 0), (-1, 0, 0)))
+        idx = [i for j in range(count) for i in (base, base + 1 + j, base + 1 + (j + 1) % count)]
+        for k in range(1, len(radii) - 1):
+            inner, outer = base + 1 + (k - 1) * count, base + 1 + k * count
+            for j in range(count):
+                a, b, c, d = inner + j, inner + (j + 1) % count, outer + j, outer + (j + 1) % count
+                idx += [a, c, d, a, d, b]
+        sub = carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, lod, 4, IDENTITY_UV, idx)
+        sub.always = lod in always
+        subs.append(sub)
+    return carbin.Section(forza2dsf.WHEEL_BLUR_SECTION, (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [], subs, 3)
+
+
+# DiscSky's rim: its parts' baked skies and albedos
+_SKY = {"bright": 0.4, "dark": 0.1, "hidden": 0.9}
+_ALBEDO = {"bright": 1.0, "dark": 0.0, "hidden": 1.0}
+
+
+class DiscSky(unittest.TestCase):
+    """The disc's baked sky (wheel_blur_skies, forza-lamps-blur-re.md 2.4): the rim's sky weighted
+    by the luminance the rim is drawn with, so that the affine light function times the disc's mean
+    albedo gives the spinning rim's light back; linear between the disc's rings, a fit of it."""
+
+    def setUp(self):
+        # A bright half and a dark half to r 0.2; behind them (x -0.05) a surface they hide; a
+        # tyre outside.
+        self.rim = _section(
+            "wheel",
+            [
+                ("bright", 1, _annulus(0.0, 0.2, -0.10, 0.0, math.pi)),
+                ("dark", 1, _annulus(0.0, 0.2, -0.10, math.pi, 2 * math.pi)),
+                ("hidden", 1, _annulus(0.0, 0.2, -0.05)),
+                ("tire", 1, _annulus(0.21, 0.3, -0.10)),
+            ],
+        )
+        self.skies = {}
+        for sub in self.rim.subsections:
+            for i in sub.indices:
+                self.skies[(id(self.rim.lod_vertices), i)] = _SKY.get(sub.material, 0.0)
+
+    def rings(self, disc, lod=1, albedo=None, skies_at=None):
+        out = forza2dsf.wheel_blur_skies(
+            [self.rim, disc], lod, skies_at or (lambda _at: self.skies), lambda _s, _u: True, albedo=albedo
+        )
+        pool = disc.lod_vertices
+        by_r = {}
+        for (pid, i), w in out.items():
+            self.assertEqual(pid, id(pool))
+            by_r.setdefault(round(math.hypot(*pool[i].position[1:]), 4), set()).add(w)
+        for values in by_r.values():
+            self.assertEqual(len(values), 1)  # one sky per ring
+        return {r: values.pop() for r, values in by_r.items()}
+
+    def albedo(self, _section, sub):
+        grey = _ALBEDO[sub.material]
+        return lambda _k, w: [[grey] * 3] * len(w)
+
+    def test_weighted_by_the_drawn_luminance(self):
+        rings = self.rings(_dish([0.0, 0.05, 0.15]), albedo=self.albedo)
+        for r in (0.0, 0.05, 0.15):
+            self.assertAlmostEqual(rings[r], 0.4, places=3)  # the dark half draws nothing to light
+
+    def test_covered_samples_alike_without_albedo(self):
+        rings = self.rings(_dish([0.0, 0.05, 0.15]))
+        for r in (0.0, 0.05, 0.15):
+            self.assertAlmostEqual(rings[r], 0.25, places=3)  # half bright, half dark; not what they hide
+
+    def test_fit_keeps_the_rims_light(self):
+        """A step the disc's rings can't follow: the fit still gives the disc the rim's light
+        summed over its area (sky x mean against lit), within the rim's own skies."""
+        import numpy as np
+
+        knots = np.array([0.0, 0.05, 0.15])
+        rr = (np.arange(64) + 0.5) / 64 * 0.15
+        mean = np.where(rr < 0.1, 0.5, 0.25)
+        lit = np.where(rr < 0.1, 0.5 * 0.3, 0.25 * 0.4)
+        values = f2d_wheels._knot_skies(knots, rr, mean, lit, (0.0, 1.0))
+        sky = np.interp(rr, knots, values)
+        self.assertAlmostEqual(float((sky * mean * rr).sum()), float((lit * rr).sum()), places=6)
+        values = f2d_wheels._knot_skies(knots, rr, mean, lit, (0.3, 0.4))  # the rim's skies bound it
+        self.assertTrue(((values >= 0.3) & (values <= 0.4)).all())
+        np.testing.assert_allclose(f2d_wheels._knot_skies(knots, rr, None, None, None), 0.0)  # no rim: black
+
+    def test_lod_without_a_rim_takes_the_finest_rims(self):
+        disc = _dish([0.0, 0.05, 0.15], lods=(1, 5), always=(5,))
+        asked = []
+
+        def skies_at(at):
+            asked.append(at)
+            return self.skies
+
+        rings = self.rings(disc, lod=5, albedo=self.albedo, skies_at=skies_at)
+        self.assertEqual(set(asked), {1})
+        self.assertAlmostEqual(rings[0.15], 0.4, places=3)
+
+    def test_always_disc_includes_source_lod_rotor_behind_dark_spokes(self):
+        """A lower-LOD always-visible disc omits the rotor from its drawn sections, but its sky
+        must still see the source LOD's axle rotor behind dark spokes (matching the shared ramp)."""
+        # LOD 1 dark spokes cover half the disc at high sky (0.8) with very low albedo (0.01);
+        # the rotor sits behind them at low sky (0.1) with bright albedo (0.5).
+        spokes = _section("wheel", [("dark_spoke", 1, _annulus(0.0, 0.2, -0.10, 0.0, math.pi))])
+        rotor = _section("brake_rotor", [("rotor_disc", 1, _annulus(0.0, 0.2, -0.02))])
+        disc = _dish([0.0, 0.05, 0.15], lods=(1, 5), always=(5,))
+        skies = {}
+        for i in spokes.subsections[0].indices:
+            skies[(id(spokes.lod_vertices), i)] = 0.8
+        for i in rotor.subsections[0].indices:
+            skies[(id(rotor.lod_vertices), i)] = 0.1
+        alb = {"dark_spoke": 0.01, "rotor_disc": 0.5}
+
+        def albedo(_s, sub):
+            return lambda _k, w, v=alb[sub.material]: [[v] * 3] * len(w)
+
+        # Without sections_at (old bug): rotor missing at LOD 5 -> disc takes spokes' sky 0.8 (~7x too bright).
+        without = forza2dsf.wheel_blur_skies([spokes, disc], 5, lambda _at: skies, lambda _s, _u: True, albedo=albedo)
+        # With sections_at(1) supplying [spokes, rotor]: rotor dominates luminance -> sky near (0.01*0.8 + 0.5*0.1)/(0.01 + 0.5) = 0.1137.
+        with_rotor = forza2dsf.wheel_blur_skies(
+            [spokes, disc],
+            5,
+            lambda _at: skies,
+            lambda _s, _u: True,
+            albedo=albedo,
+            sections_at=lambda at: [spokes, rotor] if at == 1 else [spokes],
+        )
+        expected = (0.01 * 0.8 + 0.5 * 0.1) / (0.01 + 0.5)
+        self.assertGreater(min(without.values()), 0.75)
+        for v in with_rotor.values():
+            self.assertAlmostEqual(v, expected, places=2)
+
+    def test_past_the_face_and_nothing_at_all(self):
+        rings = self.rings(_dish([0.0, 0.05, 0.15, 0.25]), albedo=self.albedo)
+        self.assertAlmostEqual(rings[0.25], 0.4, places=3)  # lit only from inside, by the fit
+        empty = _section("wheel", [("tire", 1, _annulus(0.21, 0.3, -0.10))])
+        out = forza2dsf.wheel_blur_skies([empty, _dish([0.0, 0.1])], 1, lambda _at: {}, lambda _s, _u: True)
+        self.assertEqual(set(out.values()), {0.0})
+
+    def test_non_finite_sky_left_out(self):
+        for sub in self.rim.subsections:
+            if sub.material == "dark":
+                for i in sub.indices:
+                    self.skies[(id(self.rim.lod_vertices), i)] = float("nan")
+        rings = self.rings(_dish([0.0, 0.05, 0.15]))
+        self.assertAlmostEqual(rings[0.15], 0.4, places=3)
+
+    def test_face_raster(self):
+        """The front-most triangle along the axle; edge-on and non-finite ones cover nothing."""
+        import numpy as np
+
+        front = [[(-0.2, -1.0, -1.0), (-0.2, 1.0, -1.0), (-0.2, 0.0, 1.0)]]
+        back = [[(0.0, -1.0, -1.0), (0.0, 1.0, -1.0), (0.0, 0.0, 1.0)]]
+        edge_on = [[(-0.5, 0.0, -1.0), (0.5, 0.0, -1.0), (-0.5, 0.0, 1.0)]]
+        broken = [[(-0.9, -1.0, -1.0), (-0.9, 1.0, -1.0), (-0.9, float("nan"), 1.0)]]
+        index, w = forza2dsf.face_raster(back + edge_on + broken + front, (0.0, 0.0), [0.0, 0.1, 5.0], 8)
+        np.testing.assert_array_equal(index[:2], 3)
+        np.testing.assert_array_equal(index[2], -1)  # outside every triangle
+        np.testing.assert_allclose(w[:2].sum(-1), 1.0)
+
+
 class Picture(unittest.TestCase):
     def test_classify(self):
         self.assertEqual(fm.classify_wheel(fm.WHEEL_BLUR_TECHNIQUE), (fm.TEXTURED, fm.WHEEL_BLUR))
         self.assertEqual(fm.classify_wheel("blur_rim")[0], fm.SKIP)  # Forza's own discs stay out
         self.assertTrue(dm.is_atlas_kind(dm.WHEEL_BLUR_MAT))
+
+    def test_swatch_albedo(self):
+        """What a wheel part draws with off the wheel atlas: GLOBAL_Tyre's swatch at its
+        wheel_role (a rim without the wheel texture or whose UVs tile; the brake rotor);
+        nothing for what isn't drawn."""
+        import numpy as np
+
+        t = dm.Texturing(Path())
+        wheel = _wheel()
+        by = {sub.material: sub for sub in wheel.subsections if sub.lod == 1}
+        w = np.array([[1.0, 0.0, 0.0]])
+        rim = t.wheel_albedo(wheel, by["rim"])(0, w)
+        np.testing.assert_allclose(rim, dm._srgb_decode(np.full((1, 3), 131 / 255)))
+        self.assertIsNone(t.wheel_albedo(wheel, by["blur_rim"]))
+        rotor = carbin.SubSection(forza2dsf.ROTOR_DISC, 1, 4, IDENTITY_UV, [0, 1, 2])
+        np.testing.assert_allclose(t.wheel_albedo(wheel, rotor)(0, w), dm._srgb_decode(np.full((1, 3), 106 / 255)))
 
     def test_rotational_mean(self):
         """M(r) (forza-lamps-blur-re.md 2.4): a ring wholly covered by one colour has that colour;

@@ -391,17 +391,30 @@ scaled by the rim's PaintScale) in the picture's atlas slot:
 - The texel's radius comes from the disc's own UV0 map, inverted by a least-squares fit of its vertices
   (u, v, 1) -> (y, z) (the vertices clamped at the picture's edge left out).
 
-Kept, marked `TODO(fit, #407)`:
-- green: red x `WHEEL_BLUR_GLOSS` (0.44, the vanilla disc's ratio of means), not the rim's own gloss;
-- the disc's vertex AO (`forza2dsf.wheels.WHEEL_BLUR_SKY`, 0.9), not the rim's mean AO per ring.
+Kept, marked `TODO(fit, #700)`:
+- green: red x `WHEEL_BLUR_GLOSS` (0.44, the vanilla disc's ratio of means), not the rim's own gloss.
+  In GPCH 120 green is both the specular intensity (power 30) and the reflection mask (amount 1,
+  Fresnel `max(0.2, 1 - N.V)`), which no one value maps the rim's Chassis or gloss terms onto.
+
+**Implemented (#407): the disc's sky.** `forza2dsf.wheel_blur_skies` replaces `WHEEL_BLUR_SKY` (0.9).
+The light function is affine in the vertex sky, so a ring of the spinning rim shows
+`L(S(r) / M(r)) x M(r)`, with S the angle mean of sky x luminance. The dish's vertex skies are the
+least-squares fit of `S / M` (linear between its rings, each fine ring weighted by area x M). Before
+clipping to the rim's sky range, the normal equations conserve the rim's total ambient light exactly
+(clipping can shift the ratio slightly where the unconstrained fit leaves the rim's sky range). The
+disc's UV0 is the vanilla disc map over the largest LOD edge, no longer Forza's picture map. Survey
+and built checks: `wheels.md`, "Speed blur" (isolated sky-rule roster survey 2.57 -> 0.997 median;
+built `dsf_blur.py` 0.76..13.9 -> 0.87..1.00 on front/shared parts, 1.78 on LP700-4's split rear
+part where both axles share the front-rotor ramp). The texels now also count rims the build draws on
+GLOBAL_Tyre's swatches (Forza UVs that tile: 9 cars).
 Not covered: chrome rims' reflection (their albedo is the texel, as for every rim); cars without
 Forza's blur picture keep the shared vanilla disc.
 
-Checked on section 2.3's cars (`dsf_blur.py vanilla`, one car per run: a run of several cars mixes
-cars whose atlases carry the host's texture UID), disc / spinning rim, master -> this rule:
+Historical texel-only check (#560, before #407 derived the sky; `dsf_blur.py vanilla`, one car per
+run: a run of several cars mixes cars whose atlases carry the host's texture UID), disc / spinning
+rim albedo, master -> #560 texel rule:
 Focus RS500 2.93 -> 0.99, 370Z 0.64 -> 0.94 (rings 0.72 to 1.31), Beetle 68 1.01 -> 0.90 (rings 0 to
-416 -> 0.15 to 1.34), LP700-4 0.51 -> 0.73, Carlton 0.83 -> 1.00 (rings 0.91 to 1.23). The AO term
-(`WHEEL_BLUR_SKY`) still differs.
+416 -> 0.15 to 1.34), LP700-4 0.51 -> 0.73, Carlton 0.83 -> 1.00 (rings 0.91 to 1.23).
 
 ### 2.5 Which ShaderSettings a Forza wheel reads (confirmed-static, both games)
 

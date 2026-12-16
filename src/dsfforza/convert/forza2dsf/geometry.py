@@ -33,11 +33,11 @@ from dsfforza.convert.forza2dsf.wheels import (
     WHEEL_BLUR_ALWAYS,
     WHEEL_BLUR_FADE_IN,
     WHEEL_BLUR_SECTION,
-    WHEEL_BLUR_SKY,
     WHEEL_UV,
     TyreMap,
     is_blur_disc,
     is_rotor,
+    wheel_blur_skies,
     wheel_lod,
     wheel_material,
     wheel_normal,
@@ -343,9 +343,9 @@ def _append_sub_attrs(
         dst.append(arr)
 
 
-def _lookup_sky(pool_skies, skies, pool_id: int, idx: int, pool, normal, *, disc: bool) -> float:
-    if disc:
-        return WHEEL_BLUR_SKY
+def _lookup_sky(pool_skies, skies, pool_id: int, idx: int, pool, normal, *, disc: dict | None = None) -> float:
+    if disc is not None:
+        return disc[(pool_id, idx)]  # wheel_blur_skies: the rim's sky ring by ring
     if skies is not None:
         hit = skies.get((pool_id, idx))
         if hit is not None:
@@ -485,6 +485,7 @@ def add_geometry(
     sub_tris: dict[int, list] | None = None,
     glass_slots=None,
     wheel_arches=None,
+    wheel_source_sections=None,
     sky_map: dict | None = None,
 ) -> list[NewSub]:
     """Add every subsection of `sections` at Forza `lod`, one DSF submodel per
@@ -516,10 +517,11 @@ def add_geometry(
     builder.interior_glass), with the cracks and shards of the vanilla windows
     they match (host_glass: glass.donor_library)."""
     textured = textures is not None
-    tyre_map = skies = pool_skies = None
+    tyre_map = skies = pool_skies = disc_skies = None
     if wheel:
         lod = wheel_lod(sections, lod)
-        skies = wheel_skies([s for s in sections if s.name != WHEEL_BLUR_SECTION], lod, wheel_fit, arches=wheel_arches)
+        rims = [s for s in sections if s.name != WHEEL_BLUR_SECTION]
+        skies = wheel_skies(rims, lod, wheel_fit, arches=wheel_arches)
         tyre_map = TyreMap.build(
             [
                 [wheel_point(s.vertices_for(sub)[i].position, wheel_fit) for i in t]
@@ -532,6 +534,30 @@ def add_geometry(
     else:
         pool_skies = body_skies(sections, lod) if sky_map is None else sky_map
     shared = SHARED if shared is None else shared
+    if wheel and any(is_blur_disc(sub) and sub.lod == lod for s in sections for sub in s.subsections):
+        # The blur disc's sky: the rim's, ring by ring (wheel_blur_skies), as drawn here.
+        # For an always-visible lower-LOD disc, `wheel_source_sections(source)` supplies the
+        # source sharp-rim LOD's sections (including its axle-specific brake rotor) even when
+        # the destination LOD omits the rotor.
+        sky_at = {lod: skies}
+
+        def source_sections(at: int) -> list:
+            return sections if at == lod or wheel_source_sections is None else wheel_source_sections(at)
+
+        def skies_at(at: int) -> dict:
+            if at not in sky_at:
+                src_rims = [s for s in source_sections(at) if s.name != WHEEL_BLUR_SECTION]
+                sky_at[at] = wheel_skies(src_rims, at, wheel_fit, arches=wheel_arches)
+            return sky_at[at]
+
+        disc_skies = wheel_blur_skies(
+            sections,
+            lod,
+            skies_at,
+            lambda s, u: wheel_material(textures, s, u, shared) is not None,
+            albedo=getattr(getattr(textures, "texturing", None), "wheel_albedo", None),
+            sections_at=source_sections,
+        )
     glass_materials = {GLASS} | ({shared["glass"]} if shared.get("glass") else set())
     skin = skin or {}
     batches: list[dict[bytes, list]] = []  # per batch: material -> [(section, sub)]
@@ -699,10 +725,7 @@ def add_geometry(
                             section.name,
                             [p_point(pool[i].position) for i in tri],
                             normals,
-                            [
-                                _lookup_sky(pool_skies, skies, pool_id, i, pool, n, disc=False)
-                                for i, n in zip(tri, normals)
-                            ],
+                            [_lookup_sky(pool_skies, skies, pool_id, i, pool, n) for i, n in zip(tri, normals)],
                             s9,
                             sub.material,
                         )
@@ -746,7 +769,9 @@ def add_geometry(
                             idx = len(v_pos)
                             remap[key] = idx
                             normal = wheel_normal(v.normal, wheel_fit) if wheel else p_normal(v.normal)
-                            sky = _lookup_sky(pool_skies, skies, pool_id, i, pool, normal, disc=disc)
+                            sky = _lookup_sky(
+                                pool_skies, skies, pool_id, i, pool, normal, disc=disc_skies if disc else None
+                            )
                             v_pos.append(pos)
                             v_uv0.append(uv0)
                             v_uv1.append(uv1)
