@@ -610,7 +610,7 @@ def cockpit_scene(
         n: s for n, s in cf.static.items() if n not in cockpit.SKIP_SECTIONS and not cockpit.LIGHT_SECTIONS.search(n)
     }
     for family, poses in cf.needles.items():
-        pose = poses.get("mid" if cockpit.PARK_MID.match(family) else "min") or next(iter(poses.values()))
+        pose = cockpit.parked_needle(poses, cf.gauges.get(family), cf.parked_params.get(family, 0.0))
         static[pose.name] = pose
     classifier = fm.classify_cockpit
     if not cf.lod0_atlases:

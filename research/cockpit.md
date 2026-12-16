@@ -40,8 +40,9 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   the three-layer damage layout (`vehicle-model.md`, "Interior glass").
 - **Gauges & displays:** Speed and tach needles go on `_Dials` (gauge ids 2 and 1)
   calibrated from `CarAttribs.xml` tick tables; one-gauge hosts receive the
-  missing UPVH gauge record (`add_gauge_records`, #62). Other needles are parked
-  (`PARK_MID`). Digital displays draw Forza's Anark dash scenes live on DSF's
+  missing UPVH gauge record (`add_gauge_records`, #62). Other undriven needles
+  (`fuel`, `boost`, `power`) are posed statically at Forza's derived idle/operating
+  parameter (`parked_gauge_param` / `parked_needle`, #504). Digital displays draw Forza's Anark dash scenes live on DSF's
   digital dials (`digital_dash`), with 1 mm watertight cells and convex-hull
   segments (#188). No virtual dials are generated where no Forza needle or scene
   drives a readout (removed 2026-11-19). Steering-wheel-only displays move live
@@ -253,7 +254,8 @@ side mirror centres, eye, digital displays, and shell LOD.
    the host's steering record.
 2. **Rebuilds interior entry** with cockpit sections minus `cagerace`, upgrade
    bonnets (`hoodb`.., `hoodCIrace`, `hoodPSrace` present on 112/572 cockpit
-   carbins) and headlights; static non-speed/tach needles (`PARK_MID`); outer
+   carbins) and headlights; static non-speed/tach needles posed at Forza's derived
+   idle/operating angle (`parked_needle`, #504); outer
    shell from main carbin at LOD 5 (stepping finer while `shell_blocks_view` or
    `shell_lids_cockpit` fails); speed/tach needles in host needle part on
    `_Dials`; dash-scene plan in the same part on a copy of the Volt's digital
@@ -498,20 +500,86 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
      8000+overmark (`8500`). Across `with_ticks` cars, median
      `TorqueCurveMaxRPM / dial_max` is 1.000 (FH1) and 1.045 (FM4). All 703
      non-stub cached cars resolve in the merged FM4/FH1 gamedbs (0 missing).
-   - **Fuel (`idx 2`), Boost (`idx 3`) & Power (`idx 14`):** `fuel` calls
-     `eval_ticks(ticks, current_fuel, 0.0, max_fuel)` (`0x82363da8` /
-     `0x822c6f60`), where some ticked cars use `0..20` and 3 cars
-     (`BMW_M5E39_03`, `DOD_ChargerDaytona_69`, `PON_FirebirdTransAm_69`) use
-     `0..300` while `GasTankSize` is `68..70`. `boost` uses `(intake_psi -
-     14.7)` over `[-14.7, max_boost - 14.7]`, so vacuum+boost dials place
-     atmospheric `0 psi` near `Param=0.5` (`fh1/BMW_2002Turbo_73`,
-     `fm4/BUI_RegalGNX_87`), not at `min`. Because DSF has no fuel/boost/power
-     simulation and these rest values remain undecoded across all ticked cars,
-     `PARK_MID` stays marked `TODO(fit, #504)`.
-   - **Roster needle families (718 cockpits):** Only `tach` (547), `speed`
-     (543), `fuel` (491), `boost` (60), and `power` (4) exist as animated
-     needle sections; `oil`/`water`/`temp`/`volt` needles are baked static into
-     `interior` by Forza (matching 0 animated sections).
+   - **Fuel (`idx 2`), Boost (`idx 3`) & Power (`idx 14`) — derived parked poses
+     (confirmed-static; confirmed-runtime `vm1-20261216-171301` vs
+     `vm1-20261216-171644` on `BMW_2002Turbo_73`, `BUI_RegalGNX_87`,
+     `BMW_M5E39_03`, `BMW_M5_12`, `FOR_GT_05`, closes #504):**
+     - **Fuel (`idx 2`, 479/703 non-stub roster cockpits: 91 ticked, 388 unticked):**
+       `Data_Engine.GasTankSize` is loaded unmodified into `CEngine+0x760`
+       (`CCarDynamics+0x8a4` = `GetMaxFuel()`, `FM4 0x8289eff0 -> 0x82819f08 /
+       0x822c6f60`; `FH1 0x82becbb8 -> 0x82d1d830`; 0/479 missing across merged
+       gamedbs). `CEngine::Initialize` (`FM4 0x8281a650..0x8281a670`) sets
+       `fuel_cur = fuel_init = (TuneGasTankFillMin + FuelLoad ×
+       (TuneGasTankFillMax - TuneGasTankFillMin)) × fuel_max`, with default
+       `FuelLoad = 1.0` (`FM4 0x8281fe38..0x8281fe54`) and `PhysicsSettings.ini`
+       (both FM4 and FH1) `TuneGasTankFillMin = 0.3`, `TuneGasTankFillMax = 1.0`,
+       so at spawn `fuel_cur = fuel_max = GasTankSize`. `SetAnalogGaugeInformation`
+       (`FM4 0x823a45b0`, `FH1 0x82dd4d28`) calls
+       `eval_ticks(fuel_ticks, fuel_max, 0.0, fuel_max)`:
+       - All 388 unticked cars and 88/91 ticked cars (`0..20`, `0..1`,
+         `MCL_F1_93` `[(0,0)]`, incl. `PAG_Huayra_12` and `BUG_VeyronSS_11`)
+         evaluate to `param = 1.0` (Full).
+       - The 3 FM4 cars with `0..300` fuel ticks (`BMW_M5E39_03` `GasTankSize=70.03`,
+         `DOD_ChargerDaytona_69` `68.0`, `PON_FirebirdTransAm_69` `70.03`) evaluate
+         verbatim under Forza's own `eval_ticks` to `param = 0.233 / 0.227 / 0.233`
+         (quarter tank, pointing inside the fuel arc).
+     - **Boost (`idx 3`, 60/703 non-stub cockpits: 36 ticked, 24 unticked; 60/60
+       have stock forced induction):**
+       `CCar::UpdatePresentation` (`FM4 0x82344c98..0x82344da0`, `FH1
+       0x824d5e30..0x824d5f38`) subtracts `14.7 psi` (`FM4 0x82008db0 / 0x820cf79c`,
+       `FH1 0x822368a4`) from absolute intake pressure:
+       - `minVal = vt[0x1a4]() - 14.7 = 0.0 - 14.7 = -14.7 psi` (`FM4 0x828b7588`,
+         `FH1 0x82b72fe8`).
+       - `maxVal = GetMaxBoost() - 14.7` (`FM4 0x822c7228`, `FH1 0x82d23568`):
+         checks stock turbo (`List_UpgradeEngineTurbo{Single,Twin,Quad}.MaxScale`,
+         `FM4 0x8289e6d0`, disabled if `|MaxScale - 1| < 0.001` at `0x8289ea44`)
+         then stock supercharger (`List_UpgradeEngine{DSC,CSC}.RedlineRPMScale`,
+         `FM4 0x8289eae0`), converts `raw_abs = ((scale - 1) × 2 + 1) × 14.7`
+         (`FM4 0x8281a038..0x8281a0bc`, `FH1 0x82d269a8..0x82d26a14`), and applies
+         the linear RPM torque drop-off (`TorqueDropOffRPM{0,1}`,
+         `TorqueDropOffScale{0,1}`) at `w_mid = 0.5 × (RedlineRPM + TorqueCurveMaxRPM)
+         × (π/30)`.
+       - `val = boost_cur`: at idle (`throttle = 0.0`), both `CTurbo::Update`
+         (`FM4 0x82305d08 -> 0x82305eb8`, `FH1 0x82d2b920 -> 0x82d2bad4`, blow-off
+         valve open) and `CSupercharger::Update` (`FM4 0x82305c78`, using
+         `CEngine+0x73c = 3.675` set at `FM4 0x8281a004` / `FH1 0x82d26974`) drive
+         absolute intake pressure to **`3.675 psi`** (0.25 atm -> **`-11.025 psi`**
+         gauge; NA cars pass `0.0` at `FM4 0x82344ccc` / `FH1 0x824d5e64`).
+         Turn 10's own `CarAttribs.xml` vacuum+boost ticks confirm `-11.0 psi` as
+         the exact idle mark (`fh1/BMW_2002Turbo_73` `(0.19, -11.0)`,
+         `fm4/SAA_99Turbo_78` `(0.115, -11.0)`, `fm4/VOL_242Turbo_83` `(0.16, -11.0)`,
+         `fm4/TOY_CelicaST185_90` `(0.0, -11.0)`). On boost-only ticked dials
+         (`FER_F40_87`, `FOR_FocusRS_09`, ...), `eval_ticks` clamps `-11.025` to
+         `param = 0.0`; on vacuum+boost ticked dials (`BMW_2002Turbo_73` `0.189`,
+         `FOR_GT_05` `0.124`, `BUI_RegalGNX_87` `0.123`) and unticked dials
+         (`KOE_CCXR_09`, `AUD_2_SportQuattro_86`, `GMC_Typhoon_93`, ...), it lands
+         directly on Forza's idle vacuum reading (`param = -0.0025..0.1887`,
+         median `0.0993`).
+     - **Power (`idx 14`, 4/703 non-stub cockpits, all ticked: `fh1/BUG_VeyronSS_11`,
+       `fh1/SSC_UltimateAero_10`, `fm4/BUG_Veyron_09`, `fm4/TES_RoadsterS_11`):**
+       At idle zero load (`power_cur = 0.0 HP`), all 4 cars include `(0.0, 0.0)` in
+       `CarAttribs.xml` and evaluate to `param = 0.0`.
+     - **Needle pose application (`parked_needle`):** Rotates `_min` (`g.rest`)
+       linearly by `g.sweep_deg × param` about `(g.pivot, g.normal)`, matching
+       `FM4 0x8236ff50` / `FH1 0x8245a870` (falling back to nearest authored pose
+       only for non-rotating gauges where `g is None`: `fm4/NIS_510_70` horizontal
+       sliding fuel ribbon -> `fuel_max`, and `fh1/LAM_ReventonRoadster_09` origin
+       dummy box). Also fixes `fit_gauge` on `fm4/EAG_Talon_98` `boost` (header
+       `MaxRotation = 0`, `mid` pose vertex order reversed relative to `min`/`max`:
+       13.2 mm vs 0.0003 mm point error -> using `min->max` pivot + `_turn_onto`
+       recovers the true `-88.55°` CCW sweep, 0/543 `>5 mm` mismatches across the
+       721-car roster).
+     - **Roster & vanilla DSF check (721 cached cars, 703 non-stub cockpits):**
+       Only `tach` (535), `speed` (531), `fuel` (479), `boost` (60), and `power`
+       (4) exist as animated needle sections (`oil`/`water`/`temp`/`volt` are
+       baked static into Forza's `interior`, 0 animated sections; vanilla DSF
+       kind-1 interiors likewise drive only UPVH gauge ids `1`/`2` — 125 tach,
+       143 speed across 147 interiors — and bake static 3D operating needles into
+       the cabin, e.g. vanilla `142` Sport Quattro and `229` Skyline GT-R).
+       Replacing `PARK_MID` moves **519 undriven needles across 480 unique cars**
+       (`fuel`: 477/479, median `42.5°`, max `134.3°`; `boost`: 42/60, median
+       `11.4°`, max `51.8°` on `BMW_2002Turbo_73`; `power`: 0/4; 0 out-of-range
+       params).
 3. **Needle animation & carbin header `Gauges` table (`FM4 0x8236fed8 -> 0x8236ff50`,
    `FH1 0x8245a7f8 -> 0x8245a870`):** Forza never interpolates `_mid` or `_max`
    meshes at runtime. Instead, the carbin header carries a 15-entry `Gauges`
@@ -572,7 +640,8 @@ decoded `interior_lod0.xds` dial faces (`ACU_NSX_05`, `AST_DB9_05`,
   `[(0.0, 0.0), *ticks, (1.0, maxVal)]`.
 - Non-linear dials are linearly approximated (unweighted OLS over the full
   scale, for both analog tick tables and digital-dash needles).
-- Non-speed/tach needles stay static (`PARK_MID`, `TODO(fit, #504)`).
+- Non-speed/tach needles stay static, rotated from `_min` by
+  `MaxRotation × parked_gauge_param(...)` (`parked_needle`, #504).
 - Verification: `uv run dsff cockpit gauges <archive> --id N --png out.png --at 0,0 --at 60,4000`
   renders exact engine rotations; confirmed-runtime across test fleet.
 
@@ -1603,7 +1672,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | fitted (TODO) | fuel tick units (0..20 vs 0..300) and vacuum+boost 0 psi rest pose undecoded across ticked cars; remaining #504 items derived | #504 |
+| `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | derived (#504) | replaced by `eval_gauge_ticks` + `parked_gauge_param` + `parked_needle` from FM4/FH1 XEX (`GasTankSize`, `FuelLoad=1.0`, idle intake `3.675 - 14.7 = -11.025 psi`, `GetMaxBoost`, `0 HP`, `MaxRotation × param`) | #504 |
 | `POD_LIFT` (4 mm), `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_BACK_EXTEND` (5 mm), `POD_MAX_RANGE` (1.1 m), `POD_BELOW_EYE` (-0.05), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | pure design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m), `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), planar size-to-distance scaling, open-cockpit detection, and axial `far` bound derived (#505) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
@@ -1739,4 +1808,4 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 7. **Label cut-out colour:** Chosen by eye (#507).
 8. **Open issues:** #172 (transient hundreds digit), #195 (S2000 1-px specks),
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
-   #504–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
+   #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).

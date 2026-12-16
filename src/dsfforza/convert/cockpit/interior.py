@@ -18,13 +18,13 @@ from dsfforza.convert.cockpit.geometry import (
     INTERIOR_MIRROR,
     INTERIOR_PAINT,
     LIGHT_SECTIONS,
-    PARK_MID,
     SHELL_SKIP,
     SKIP_SECTIONS,
     CockpitFit,
     _add,
     derived_flat_colour,
     flat_colour,
+    parked_needle,
     parse_shader_colours,
     rotate_about,
 )
@@ -404,12 +404,12 @@ def convert_interior(
         if n not in SKIP_SECTIONS and (opts.headlights or not LIGHT_SECTIONS.search(n))
     }
     animated = {f: g for f, g in cf.gauges.items() if f in GAUGE_IDS and mats.needles is not None}
-    # Needles without a DSF gauge stay as static geometry (level and temperature
-    # gauges at half, others at rest; TODO(fit, #504) on PARK_MID).
+    # Needles without a DSF gauge stay as static geometry at Forza's derived idle/operating
+    # pose (CCar::UpdatePresentation FM4 0x82344c60 / FH1 0x824d5df8 -> eval_ticks).
     for family, poses in cf.needles.items():
         if family in animated:
             continue
-        pose = poses.get("mid" if PARK_MID.match(family) else "min") or next(iter(poses.values()))
+        pose = parked_needle(poses, cf.gauges.get(family), cf.parked_params.get(family, 0.0))
         static[pose.name] = pose
     names = list(static)
     uncropped_sections = [static[n] for n in names]
