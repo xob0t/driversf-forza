@@ -298,7 +298,13 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
 # and the fleet's 5-95% ranges, used as clamps.
 TOP_SPEED_FIT = (50.83, 0.477)  # forza mode only; the DSF-first p160 is dsf_top_speed (#462)
 TOP_SPEED_CAP = 160.0
-TORQUE_FIT = (14.735, 0.621)  # TODO(fit, #516)
+# Legacy --handling forza torque-only fit (superseded by handling_dsf.TORQUE_POWER_FIT).
+# TODO(fit, #516): held out (research/handling.md, "Held-out validation of the handling
+# fits"), MAD error is 0.812 / 0.802 (48 / 47 multi-gear pairs) vs 0.874 host; on the
+# zero-leakage nested handling_sim base, 60-100 loses to the host on win/loss (19+/26- for
+# T48, 18+/28- for T47; matched mean 0.183 / 0.202 vs 0.187, full-completion 0.212 / 0.231)
+# and trails TP on parameter error, 60-100 and v20 (T48 edges TP48 on v60: 5.450 vs 5.505).
+TORQUE_FIT = (14.735, 0.621)
 # Inertia p15..p17 = k x the box inertia of Forza's BlockDim and mass: k the median ratio of
 # Reflections' values to the box over the 48 vanilla/Forza pairs (an authored domain,
 # AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",

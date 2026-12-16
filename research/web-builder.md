@@ -62,7 +62,6 @@ mounted file, counted in `run-car.mjs`):
 | `out/cache/<game>/<media>/` | about 7 MB per car | whole | written by the worker itself (extraction from the disc) |
 | `out/cache` shared files: `host-survey.json`, `dsf-fleet.json`, `damage-host/`, `sound/vanilla-banks.json` | under 1 MB each, `damage-host` 4 MB per host | whole | made from the vanilla archive and game folder on first use (Pyodide made all of them in the cold run) |
 | `out/cache/sound/<game>/<bank>/*.wav` | 0.1 to 0.2 MB per loop | the car's banks | **vgmstream output**; the one cache a browser can't make |
-| `out/cache/handling-tune.json` | 16 KB | whole | developer-only in-game calibration (9 cars, `TODO(fit, #516)`); a player's build doesn't have it either |
 | `research/*.tsv`, `tools/batches/*.txt`, `src/dsfforza/data/paint_grade.json` | small | some | repo files: ship with the page |
 | `out/tools-dl/` (vgmstream, DriverNGHook, ASI loader) | 18 MB | vgmstream: the exe's existence is checked (`engine_sound.py:660`) before the WAV cache is looked at | not runnable in a browser |
 | `_ref/` | 37 MB | nothing on the build path (a fallback place for the DriverNGHook archive) | n/a |
