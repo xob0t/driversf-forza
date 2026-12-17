@@ -124,6 +124,9 @@ void* alloc_exec(size_t n);
 //   archive.lamp_shaders  runtime injection of custom lamp-optics GPCH shaders into dngvehicles.sp's
 //                     SSIC (ssic_optics.cpp), so .dsfcar packages render native Forza lamp optics
 //                     beside unmodified vanilla Install\dngvehicles.sp (#716)
+//   lua.bootstrap     [lua] bootstrap: built-in Lua bootstrapper hooking OpenScriptLoader
+//                     (0x005E7E04) to run Common\UserLuaScripts\bootstrap.lua and log print()
+//                     to Driver.log without DriverNGHook.asi or VC++ x86 redistributable
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap"
 extern const char dsf_capabilities[];

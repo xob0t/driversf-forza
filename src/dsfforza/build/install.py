@@ -13,8 +13,9 @@ Stages, each skipped when there is nothing to do:
 1. preflight: DSF_GAME_DIR (or --game) is Driver: San Francisco 1.04, with its vanilla
    vehicle archive when building (the build reads it), the Forza disc images are there
    (assets/*.iso or --iso), there is disk space, and for an install: the game isn't
-   running, the VC++ x86 runtime, DriverNGHook and an ASI loader are there or can be
-   downloaded, and another mod's bootstrap.lua is replaced only with --force.
+   running, an ASI loader is there or can be downloaded (DriverNGHook and VC++ x86 are
+   only needed with an older plugin without lua.bootstrap), and another mod's
+   bootstrap.lua is replaced only with --force.
 2. prepare: src/dsfforza/game/game_data.py prepare, when its files under out/ are
    missing or older than the game's scripts.
 3. plugin: out/asi/dsfcars.asi (tools/asi). Kept when out/asi/dsfcars.build.json
@@ -836,6 +837,19 @@ class Run:
         except (OSError, ValueError, KeyError):
             return []
 
+    def plugin_will_bootstrap(self) -> bool:
+        """Whether the dsfcars.asi this run will install advertises `lua.bootstrap`."""
+        args = self.args
+        if args.asi:
+            return install_ops.plugin_has_lua_bootstrap(Path(args.asi))
+        if BUNDLED_ASI.is_file() and not args.rebuild_plugin:
+            return install_ops.plugin_has_lua_bootstrap(BUNDLED_ASI)
+        if (REPO / ".git").exists():
+            if not args.rebuild_plugin and ASI_OUT.is_file() and find_vcvars() is None:
+                return install_ops.plugin_has_lua_bootstrap(ASI_OUT)
+            return True
+        return install_ops.plugin_has_lua_bootstrap(ASI_OUT)
+
     def install_checks(self) -> list[str]:
         """Install prerequisites checked up front before an hour of building."""
         args, game, problems = self.args, self.game, []
@@ -843,24 +857,36 @@ class Run:
             problems.append("Driver.exe is running from the game folder: close the game first.")
         ours = installed(self.record)
         if not args.skip_hook:
-            if not self.probes.vc_runtime():
-                problems.append(
-                    "DriverNGHook needs the Microsoft Visual C++ 2015-2022 Redistributable, x86 (32-bit): "
-                    f"{VC_REDIST_URL}"
-                )
             from dsfforza.build import thirdparty
 
-            if args.hook_archive and not hook_source(Path(args.hook_archive)):
-                problems.append(
-                    f"--hook-archive {args.hook_archive}: no such file, nor a folder with plugins\\DriverNGHook.asi in it."
-                )
-            hook = self.game_has_hook() or args.hook_archive or thirdparty.ready("dnghook")
-            if not hook and args.no_download:
-                tool = thirdparty.TOOLS["dnghook"]
-                problems.append(
-                    f"DriverNGHook {tool.version} is needed: download {tool.url} and pass --hook-archive FILE "
-                    "(or leave out --no-download)."
-                )
+            has_bootstrap = self.plugin_will_bootstrap()
+            third_party_hook = self.game_has_hook()
+            if has_bootstrap:
+                if third_party_hook and not self.probes.vc_runtime():
+                    note = (
+                        "A pre-existing plugins\\DriverNGHook.asi was found, which needs the Microsoft Visual C++ "
+                        f"2015-2022 Redistributable, x86 (32-bit): {VC_REDIST_URL}"
+                    )
+                    self.reporter.note(note, "warn")
+                    log(f"WARNING: {note}")
+                    self.summary.notes.append(note)
+            else:
+                if not self.probes.vc_runtime():
+                    problems.append(
+                        "DriverNGHook needs the Microsoft Visual C++ 2015-2022 Redistributable, x86 (32-bit): "
+                        f"{VC_REDIST_URL}"
+                    )
+                if args.hook_archive and not hook_source(Path(args.hook_archive)):
+                    problems.append(
+                        f"--hook-archive {args.hook_archive}: no such file, nor a folder with plugins\\DriverNGHook.asi in it."
+                    )
+                hook = third_party_hook or args.hook_archive or thirdparty.ready("dnghook")
+                if not hook and args.no_download:
+                    tool = thirdparty.TOOLS["dnghook"]
+                    problems.append(
+                        f"DriverNGHook {tool.version} is needed: download {tool.url} and pass --hook-archive FILE "
+                        "(or leave out --no-download)."
+                    )
             loader = self.game_has_loader() or args.asi_loader or thirdparty.ready("asi-loader")
             if not loader and args.no_download:
                 problems.append(
@@ -1109,13 +1135,15 @@ class Run:
         args = self.args
         if args.skip_hook:
             return None, None
-        hook, loader = args.hook_archive, args.asi_loader
+        has_bootstrap = install_ops.plugin_has_lua_bootstrap(self.plugin)
+        hook, loader = (None if has_bootstrap else args.hook_archive), args.asi_loader
         try:
-            if hook and Path(hook).is_file():
-                hook = thirdparty.unpack(Path(hook), Path(tempfile.mkdtemp(prefix="dsfforza-hook-")))
-            if not hook and not self.game_has_hook():
-                self.reporter.stage("install", "running", "DriverNGHook")
-                hook = thirdparty.fetch("dnghook", log=log)
+            if not has_bootstrap:
+                if hook and Path(hook).is_file():
+                    hook = thirdparty.unpack(Path(hook), Path(tempfile.mkdtemp(prefix="dsfforza-hook-")))
+                if not hook and not self.game_has_hook():
+                    self.reporter.stage("install", "running", "DriverNGHook")
+                    hook = thirdparty.fetch("dnghook", log=log)
             if not loader and not self.game_has_loader():
                 self.reporter.stage("install", "running", "Ultimate ASI Loader")
                 loader = thirdparty.fetch("asi-loader", log=log)

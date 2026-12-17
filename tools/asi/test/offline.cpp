@@ -21,6 +21,7 @@ int mod_hands_selftest();
 int mod_garage_keys_selftest();
 int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
+int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
 long mod_render_dropped();
 
@@ -206,9 +207,13 @@ static int mismatch_test()
     *(BYTE*)0x00711411 ^= 0xFF;   // garage: maker index read, late in the maker-group edits
     *(BYTE*)0x007118A5 ^= 0xFF;   // hud: card emblem site (checked after the picture-slot calls)
     *(BYTE*)0x00BB5A96 ^= 0xFF;   // render: the trap branch (checked after both push calls)
+    static const BYTE kFakeHook[5] = {0xE8, 0x11, 0x22, 0x33, 0x44};
+    memcpy((void*)0x005E7E04, kFakeHook, 5);   // lua: OpenScriptLoader call already patched (e.g. DriverNGHook)
 #define DSF_MODULE(name) printf("init %s (changed sites)\n", #name); mod_##name##_init();
 #include "../src/modules.h"
 #undef DSF_MODULE
+    CHECK(memcmp((void*)0x005E7E04, kFakeHook, 5) == 0);               // lua bootstrap: stood down cleanly
+    CHECK(*(BYTE*)0x005E7DB7 == 0x68 && *(unsigned*)0x005E7DB8 != 0x005E4AB0);  // lua heap still applied
     CHECK(*(BYTE*)0x008FB340 == 0x8B && *(BYTE*)0x008FBE90 == 0x53);    // archive: no site replaced
     CHECK(*(BYTE*)0x0085A9B2 == 0xEB);                                 // large_files is its own patch
     CHECK(*(unsigned*)(0x006C7D90 + 1) == 0x3728);                     // garage object size vanilla
@@ -440,6 +445,7 @@ int main(int argc, char** argv)
     // Card browser keys: every world's menu gets its Right/Left wrapped (issue #574).
     CHECK(mod_garage_keys_selftest() == 0);
     lua_heap_test();
+    CHECK(mod_lua_bootstrap_selftest(dsf_plugin_dir()) == 0);
     // Hands: the arms' pose call goes through the plugin; the IK on a synthetic arm.
     CHECK(*(BYTE*)0x005676FF == 0xE8 && *(int*)0x00567700 != (int)(0x008609C0 - 0x00567704));
     // The occupant (chase views, AI drivers): his pose task and its two skin builds.

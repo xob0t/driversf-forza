@@ -13,8 +13,6 @@ project ships no game or Forza files.
   packages; [details](INSTALL.md#forza-motorsport-4-dlc-packages)). A car that
   is only on a disc you don't have is skipped. Forza Horizon 2 isn't used yet
   ([#162](https://github.com/xob0t/driversf-forza/issues/162)).
-- The Microsoft Visual C++ 2015-2022 Redistributable, **x86**
-  (<https://aka.ms/vs/17/release/vc_redist.x86.exe>). The installer checks for it.
 - About 22 GB of free disk space (the installer checks it before it starts). The
   first build takes one to a few hours, depending on the PC; it runs at low
   priority, so the PC stays usable.
@@ -59,7 +57,7 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
   [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3),
   [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4) and
   [#5](https://github.com/ReHamster/DriverNGToolkit/issues/5)):
-  DriverNGHook, which runs the registration Lua.
+  Lua C-API research and `UserLuaScripts` bootstrap contract (no longer required at runtime; `dsfcars.asi` stands down automatically if a third-party `DriverNGHook.asi` is installed).
 - [Driver-SF-Traffic-Extension](https://github.com/F3nd3rB3nd3r/Driver-SF-Traffic-Extension)
   (F3nd3rB3nd3r): research into vehicle-provider maps, the model-audio registry
   and traffic streaming limits, used to correct the optional vehicle-slot raise.

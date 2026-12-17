@@ -17,8 +17,10 @@ game's files under an ID of its own, and `dsfcars.asi` loads beside the vanilla
 - handling derived from the car's specs on the host's DSF tuning;
 - garage pictures, HUD badges and names.
 
-DriverNGHook runs the Lua that registers the cars. The native plugin
-`tools/asi` (`dsfcars.asi`) loads the car packages, opens the car manager's
+The native plugin `tools/asi` (`dsfcars.asi`) bootstraps the registration Lua
+directly (standing down automatically when a third-party `DriverNGHook.asi` is
+installed, so neither `DriverNGHook.asi` nor the VC++ x86 redistributable is
+needed), loads the car packages, opens the car manager's
 GUI copies in place of the game's, lifts the archive, garage, save, HUD and Lua heap
 limits, puts the driver's hands on each car's own steering rim, shows km/h on
 the converted digital dashboards, and drops draws past the per-frame draw
@@ -57,8 +59,8 @@ uv run dsff install --uninstall
 ```
 
 Stages: preflight (game 1.04, vanilla archive for a build, discs, disk space,
-and for an install: game not running, VC++ x86 runtime, DriverNGHook and an ASI
-loader present or downloadable, another mod's bootstrap.lua), prepare
+and for an install: game not running, an ASI loader present or downloadable,
+another mod's bootstrap.lua), prepare
 (`game_data prepare` when its files are missing or stale; vgmstream), plugin
 (`out/asi/dsfcars.asi`, rebuilt with `tools/asi/build.ps1 -Test` when
 `out/asi/dsfcars.build.json` doesn't match the sources and Visual Studio

@@ -41,6 +41,7 @@ param(
                                   # root files too ('dsf_enhanced.asi=out\x\dsf_enhanced.asi;dsf_enhanced.ini=out\x\test.ini')
     [string]$Asi,                 # repo-relative plugin, e.g. out\asi\dsfcars.asi (its .ini is copied too)
     [switch]$NoAsi,               # run an archive past the vanilla reader without -Asi anyway (it crashes; see below)
+    [switch]$NoHook,              # do not copy DriverNGHook.asi into the run folder (test dsfcars.asi's built-in Lua bootstrapper)
     [string]$LuaFiles,            # UserLuaScripts files replaced after the repo copy: 'dsfcars\hud.lua=out\x\hud.lua;dsfcars\ported.lua=out\x\dngvehicles.lua'
     [switch]$ArchiveOnly,         # an archive named dngvehicles.sp goes with its build's dngvehicles.lua and gui\ (each car's
                                   # vehicleStats entry, badge and plate) unless this is set (run-test.ps1)
@@ -173,11 +174,13 @@ if ($Vm) {
 # the pinned DriverNGHook from out\tools-dl\dnghook-0.7.2-fix2\plugins. Ensure it is cached
 # here on the host before taking a VM slot so a missing download never wastes a VM launch.
 $needsDefaultHook = $false
-for ($i = 0; $i -lt $Archives.Count; $i++) {
-    $ov = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$i] } else { '' }
-    if (-not $ov -or -not (Test-Path -LiteralPath (Join-Path $ov 'plugins\DriverNGHook.asi'))) {
-        $needsDefaultHook = $true
-        break
+if (-not $NoHook) {
+    for ($i = 0; $i -lt $Archives.Count; $i++) {
+        $ov = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$i] } else { '' }
+        if (-not $ov -or -not (Test-Path -LiteralPath (Join-Path $ov 'plugins\DriverNGHook.asi'))) {
+            $needsDefaultHook = $true
+            break
+        }
     }
 }
 if ($needsDefaultHook) {
@@ -261,7 +264,7 @@ function Get-SeenPairs([string]$pairs) {
 
 function Get-GuestArgs([string]$archive, [int]$index) {
     # run-test.ps1's arguments for one archive, by name; run-series' own defaults always go.
-    $values = [ordered]@{ Archive = (Get-SeenPath $archive); Hook = $true; Probe = $true
+    $values = [ordered]@{ Archive = (Get-SeenPath $archive); Hook = (-not $NoHook); Probe = $true
         ProbeIds = $ProbeIds; ZoomPresses = $ZoomPresses; ShotSeconds = $ShotSeconds; WaitSeconds = $WaitSeconds }
     $values.ShotLabel = if ($Labels -and $index -ge 0 -and $index -lt $Labels.Count) { "$($Labels[$index]): $($archive.Trim())" } else { $archive.Trim() }
     foreach ($name in $passThrough) { if ($seriesArgs.ContainsKey($name)) { $values[$name] = $seriesArgs[$name] } }

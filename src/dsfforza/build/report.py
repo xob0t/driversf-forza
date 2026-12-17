@@ -10,7 +10,7 @@ the checkout) and prints a summary. The zip holds:
     summary.txt   the summary the console shows
     report.json   everything below, as data
     logs/         the last install logs (out/logs/install-*.log), plugins/dsfcars.log,
-                  the DriverNGHook log (Driver.log in the game folder), the failed cars'
+                  the Lua log (Driver.log in the game folder), the failed cars'
                   build logs, each cut to its first and last part when long
     files/        small settings: plugins/dsfcars.ini, the install record
                   (dsfcars-backup/install.json), the game's graphics.ini
@@ -56,7 +56,7 @@ FAILED_CAR_LOGS = 10
 HASH_LIMIT = 600 * install.MIB  # bigger files (a ported archive) are compared by size and date
 VANILLA_ARCHIVE_SIZE = 483_110_912  # Install\dngvehicles.sp 1.04
 DUMP_LIMIT = 64 * install.MIB
-DSF_LOGS = ("Driver.log",)  # DriverNGHook's log (with the game's Lua output), in the game folder
+DSF_LOGS = ("Driver.log",)  # Lua output log (dsfcars.asi [lua] bootstrap or DriverNGHook), in the game folder
 # (and their names in an install from before the rename to dsfcars, which install.ps1 -Migrate moves)
 SETTINGS = (
     "plugins/dsfcars.ini",
@@ -877,9 +877,15 @@ def summary_lines(r: dict) -> list[str]:
             f"PC:         {s.get('cpu')}, {s.get('logical_cpus')} threads, {size_text(s.get('ram_bytes'))} RAM; free: "
             + ", ".join(f"{d.rstrip(chr(92))} {size_text(v['free'])}" for d, v in (s.get("free_space") or {}).items())
         )
+        hook_present = bool(((r.get("game") or {}).get("mods") or {}).get("drivernghook", {}).get("present"))
+        if s.get("vc_runtime_x86"):
+            vc_text = "present"
+        elif hook_present:
+            vc_text = "MISSING (needed by DriverNGHook)"
+        else:
+            vc_text = "not installed (not needed)"
         lines.append(
-            f"Tools:      Python {s.get('python')}, {s.get('uv') or 'uv not found'}, VC++ x86 runtime "
-            + ("present" if s.get("vc_runtime_x86") else "MISSING")
+            f"Tools:      Python {s.get('python')}, {s.get('uv') or 'uv not found'}, VC++ x86 runtime {vc_text}"
         )
     g = r.get("game") or {}
     if not g.get("path"):
@@ -916,7 +922,7 @@ def summary_lines(r: dict) -> list[str]:
         if m:
             parts = [f"ASI loader {m.get('asi_loader') or 'none'}"]
             hook = m.get("drivernghook") or {}
-            parts.append("DriverNGHook " + ("present" if hook.get("present") else "missing"))
+            parts.append("DriverNGHook " + ("present" if hook.get("present") else "not installed"))
             parts.append(f"bootstrap.lua {m.get('bootstrap_lua')}")
             if m.get("other_asi"):
                 parts.append("other .asi: " + ", ".join(a["path"] for a in m["other_asi"]))

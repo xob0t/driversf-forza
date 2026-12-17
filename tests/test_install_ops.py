@@ -86,11 +86,11 @@ class InstallOpsTest(unittest.TestCase):
         (build / "batch-report.json").write_text(json.dumps({"timings_s": {"packages": len(cars)}}), encoding="utf-8")
         return build
 
-    def _make_plugin(self) -> Path:
-        plugin = self.tmp / "plugin"
-        plugin.mkdir()
+    def _make_plugin(self, caps: bytes = b"archive.packages archive.ids lua.packages") -> Path:
+        plugin = self.tmp / f"plugin-{abs(hash(caps)) & 0xFFFF:04x}"
+        plugin.mkdir(exist_ok=True)
         asi = plugin / "dsfcars.asi"
-        asi.write_bytes(b"plugin\0" + car_manager.CAPABILITIES_MARKER + b"archive.packages archive.ids lua.packages\0")
+        asi.write_bytes(b"plugin\0" + car_manager.CAPABILITIES_MARKER + caps + b"\0")
         (plugin / "dsfcars.ini").write_text("[archive]\npackages=0\n", encoding="utf-8")
         return asi
 
@@ -379,6 +379,121 @@ class InstallOpsTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         self.assertIn("would install", res.stdout)
+
+    def test_lua_bootstrap_install_skips_drivernghook_and_vc_redist(self):
+        asi_boot = self._make_plugin(b"archive.packages archive.ids lua.packages lua.bootstrap")
+        logs: list[str] = []
+        record = install_ops.install_build(
+            self._opts(
+                asi_path=asi_boot,
+                skip_hook=False,
+                asi_loader=self.loader_zip,
+                download=False,
+            ),
+            vc_check=lambda: False,
+            log=logs.append,
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record["state"], "installed")
+        self.assertTrue((self.game / "dinput8.dll").is_file())
+        self.assertTrue((self.game / "plugins" / "dsfcars.asi").is_file())
+        self.assertFalse((self.game / "plugins" / "DriverNGHook.asi").exists())
+        self.assertFalse((self.game / "plugins" / "DriverNGHook").exists())
+        self.assertFalse(any("WARNING" in line for line in logs), logs)
+
+        status_lines: list[str] = []
+        install_ops.show_status(self.game, vc_check=lambda: False, log=status_lines.append)
+        status_text = "\n".join(status_lines)
+        self.assertIn("built-in Lua bootstrap", status_text)
+        self.assertIn("VC++ x86 runtime: not installed (not needed)", status_text)
+
+    def test_lua_bootstrap_upgrade_removes_our_old_drivernghook(self):
+        # First install with an older plugin (no lua.bootstrap): installs our DriverNGHook.asi + scripts.
+        install_ops.install_build(
+            self._opts(
+                skip_hook=False,
+                hook_archive=self.hook_dir,
+                asi_loader=self.loader_zip,
+            ),
+            vc_check=lambda: True,
+            log=lambda _: None,
+        )
+        self.assertTrue((self.game / "plugins" / "DriverNGHook.asi").is_file())
+        self.assertTrue((self.game / "plugins" / "DriverNGHook" / "init.lua").is_file())
+
+        # Upgrade with a lua.bootstrap plugin (even without VC++ x86): removes our old DriverNGHook cleanly.
+        asi_boot = self._make_plugin(b"archive.packages archive.ids lua.packages lua.bootstrap")
+        logs: list[str] = []
+        install_ops.install_build(
+            self._opts(
+                asi_path=asi_boot,
+                skip_hook=False,
+                asi_loader=self.loader_zip,
+                force=True,
+            ),
+            vc_check=lambda: False,
+            log=logs.append,
+        )
+        self.assertFalse((self.game / "plugins" / "DriverNGHook.asi").exists())
+        self.assertFalse((self.game / "plugins" / "DriverNGHook").exists())
+        self.assertTrue((self.game / "dinput8.dll").is_file())
+        self.assertTrue((self.game / "plugins" / "dsfcars.asi").is_file())
+        self.assertFalse(any("WARNING" in line for line in logs), logs)
+
+    def test_lua_bootstrap_preserves_third_party_drivernghook_and_warns_without_vc(self):
+        # Pre-existing third-party DriverNGHook.asi (not installed by us) must never be deleted.
+        third_party_hook = self.game / "plugins" / "DriverNGHook.asi"
+        third_party_hook.parent.mkdir(parents=True, exist_ok=True)
+        third_party_hook.write_bytes(b"MZ felony rework hook")
+
+        asi_boot = self._make_plugin(b"archive.packages archive.ids lua.packages lua.bootstrap")
+        logs: list[str] = []
+        record = install_ops.install_build(
+            self._opts(
+                asi_path=asi_boot,
+                skip_hook=False,
+                asi_loader=self.loader_zip,
+            ),
+            vc_check=lambda: False,
+            log=logs.append,
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(third_party_hook.read_bytes(), b"MZ felony rework hook")
+        self.assertTrue(any("WARNING" in line and "DriverNGHook.asi" in line for line in logs), logs)
+        self.assertTrue(any("stands down" in line for line in logs), logs)
+
+        # Uninstall also preserves the third-party DriverNGHook.asi.
+        install_ops.uninstall_game(self.game, check_running=False, log=lambda _: None)
+        self.assertEqual(third_party_hook.read_bytes(), b"MZ felony rework hook")
+
+    def test_lua_bootstrap_upgrade_preserves_modified_drivernghook(self):
+        # We installed DriverNGHook.asi earlier, then another mod replaced it on disk.
+        install_ops.install_build(
+            self._opts(
+                skip_hook=False,
+                hook_archive=self.hook_dir,
+                asi_loader=self.loader_zip,
+            ),
+            vc_check=lambda: True,
+            log=lambda _: None,
+        )
+        hook_path = self.game / "plugins" / "DriverNGHook.asi"
+        hook_path.write_bytes(b"MZ replaced by felony rework")
+
+        asi_boot = self._make_plugin(b"archive.packages archive.ids lua.packages lua.bootstrap")
+        logs: list[str] = []
+        install_ops.install_build(
+            self._opts(
+                asi_path=asi_boot,
+                skip_hook=False,
+                asi_loader=self.loader_zip,
+                force=True,
+            ),
+            vc_check=lambda: False,
+            log=logs.append,
+        )
+        self.assertEqual(hook_path.read_bytes(), b"MZ replaced by felony rework")
+        self.assertTrue(any("WARNING" in line and "VC++ x86" in line for line in logs), logs)
 
 
 if __name__ == "__main__":

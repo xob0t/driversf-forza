@@ -14,7 +14,7 @@ when `-Asi` is given. Evidence tags as in `dngvehicles.md`.
 | `archive` | 1100 entries per CHNK → 16384 (`dngvehicles.sp` past 365 vehicles), archive files past 2 GiB | [Archive size](#archive-size) |
 | `garage` | garage list IDs 0..303 → 0..999, 40 → 120 maker groups, 20 → any number of cars per maker group (the vehicles screen's 20 cards become a moving window), save flags for IDs 304..999 | [Garage and save](#garage-and-save) |
 | `hud` | HUD/Shift/garage-shop maker badge and model plate: one-byte glyph codes → 16-bit (`ManufacturerGlyph`/`ModelGlyph`); garage card emblem: Forza logo instead of the SF disc (`GarageEmblem`) | [HUD badges and plates](#hud-badges-and-plates) |
-| `lua` | the game's Lua heap: one fixed 10 MB block → overflows into a private heap when full | [Lua heap](#lua-heap) |
+| `lua` | the game's Lua heap: one fixed 10 MB block → overflows into a private heap when full; built-in `UserLuaScripts\bootstrap.lua` bootstrapper + `Driver.log` `print()` logger (no DriverNGHook or VC++ x86 required; stands down if DriverNGHook is present) | [Lua heap](#lua-heap), [Lua bootstrapper](#lua-bootstrapper) |
 | `hands` | the cockpit arms grip DSF's 0.177 m circle → each ported car's rim (VO3D p95/p87), arm through a two-bone IK | [Hands on the rim](#hands-on-the-rim) |
 | `dash` | digital dashboards: km/h digits for converted Forza displays (the game only fills mph digits) | [Digital dashboards](#digital-dashboards) |
 | `render` | a frame's draw queue (16384 draws): a draw past the limit is dropped instead of ending the game on an `INT3` | [Draw queue](#draw-queue) |
@@ -834,6 +834,71 @@ Module `lua` (`tools/asi/src/mod_lua.cpp`). Issue #56; runs and symptoms in
 | `vm1-20261026-145055` | 32 MB + overflow | 63 maker rows opened: Lua peak 9 MB, nothing refused, no fault |
 | `vm1-20261026-142558` | 32 MB + overflow, vanilla archive | the issue's browse: Lua peak 6 MB, no fault |
 | `vm1-20261026-152238` | the same, rebased on master | the issue's browse: Lua peak 9 MB, nothing refused, no fault |
+
+## Lua bootstrapper
+
+Module `lua` (`tools/asi/src/mod_lua.cpp`, `[lua] bootstrap=1`, capability `lua.bootstrap`).
+Removes the runtime dependency on `DriverNGHook.asi` and the Microsoft Visual C++ 2015–2022
+Redistributable (x86) on clean Windows installs: `DriverNGHook.asi` was the sole binary in the
+runtime stack importing `VCRUNTIME140.dll` / `MSVCP140.dll`, whereas `dsfcars.asi` links the
+static CRT (`/MT`, `KERNEL32.dll` + `USER32.dll` only).
+
+### What the vanilla game does (confirmed-static)
+
+- During Lua VM init (`0x005E7DB7`..`0x005E7E1A`), `Driver.exe` 1.04 creates the Lua 5.1.2 state,
+  runs `luaL_openlibs` (`0x00602060`) and engine libs (`0x005E9190`), sets `MediaPath = "COM:"`
+  (`0x005E7DD7`..`0x005E7DF9`, `LUA_GLOBALSINDEX = -10002`), calls `OpenScriptLoader(L)` at
+  `0x005E7E04` (`E8 07 2A 07 00` → `0x0065A810`), and immediately runs
+  `COM:luaScripts\loadFiles.lua` (`0x005E7E15`).
+- `OpenScriptLoader` registers the `ScriptLoader` library (`0x00F0DCB8`), including
+  `ScriptLoader.ri_dofilefromdisk` (`0x0065A7D0`), which calls `luaL_loadfile` (`0x00607800`)
+  and `pcall` (`0x005E4760` → `0x005F1CA0`) and returns 2 stack values: `(fullpath, table/fn)`
+  on a returned value, `(ri_dofilefromdisk, fullpath)` when the chunk returns nothing, or
+  `(fullpath, errmsg)` on a load/runtime error.
+- Lua 5.1.2 C-API addresses used directly (no external Lua headers or `.lib`, matching
+  `_ref/DriverNGToolkit/DriverLuaShim/DriverLuaShim.c` and the 20-byte `ZIO` struct in
+  `src_dependency/lua/src/lzio.h:56`):
+  `luaD_protectedparser` `0x00607730`, `lua_pcall` `0x005F1CA0`, `lua_tolstring` `0x005F2D20`,
+  `lua_settop` `0x005E9310`, `lua_gettop` `0x005E9300`, `lua_pushcclosure` `0x00601540`,
+  `lua_setfield` `0x005EF6D0`, `lua_getfield` `0x005EF640`, `lua_pushvalue` `0x005E93E0`.
+
+### The patch and coexistence
+
+- Hooks the call at `0x005E7E04` (`patch_call`, byte-checked against `E8 07 2A 07 00`).
+- **Automatic stand-down:** at init time, if `GetModuleHandleA("DriverNGHook.asi") != nullptr`
+  or the 5 bytes at `0x005E7E04` differ, the bootstrapper leaves `0x005E7E04` vanilla and logs
+  why. Inside the hook it re-checks `GetModuleHandleA("DriverNGHook.asi") != nullptr` (reverse
+  load order) before touching the Lua state or `Driver.log`.
+- **Re-entry across reloads:** `0x005E7E04` fires again whenever the game recreates the Lua
+  state (quit to main menu → reload Story). `Driver.log` is truncated once per process startup
+  on the first active state init and appended thereafter; each new `lua_State*` receives a fresh
+  `print` closure and bootstrapper chunk with no cross-state references.
+- **`print(...)` logger (`[lua] lua_log=1`, `log_file=Driver.log`):** registers a C-closure on
+  `_G.print` that formats arguments via `tostring` separated by tabs and appends
+  `[Lua] <line>\r\n` to `<game>\<log_file>` with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`,
+  closed per line so the test harness and `dsff report` read it unchanged.
+- **Embedded Lua bootstrapper:** defines `UserLuaMediaPath = MediaPath .. "UserLuaScripts\\"`,
+  `user_fileExists(filename)` (via `io.open`), `user_open(filename)` (wrapping
+  `ScriptLoader.ri_dofilefromdisk` with `collectgarbage("stop")`/`"restart"`, matching
+  DriverNGHook's `(ok, result)` contract), and a `_G` metatable (`__index`/`__newindex`)
+  intercepting `launchScripts` (defined by `configuration\configselector.lua`) to load
+  `Common\UserLuaScripts\bootstrap.lua`, call `Bootstrapper.Init()` and `Bootstrapper.Launch()`
+  in `pcall` (logging status/errors to both `Driver.log` and `dsfcars.log`), and then call the
+  original `launchScripts(...)`.
+- **Offline (`build.ps1 -Test`):** verifies `0x005E7E04` patches to `open_script_loader_hook`,
+  exercises the `Driver.log` writer, and in the mismatch run pre-patches `0x005E7E04` to check
+  that the bootstrapper stands down while the Lua heap patches still apply.
+
+### In game (confirmed-runtime, headless VM)
+
+2-car test archive (`BMW_M3E30_91` ID 1, `NIS_370Z_10` ID 2, `out\vmtest\dngvehicles.sp` + GUI)
+with `out\asi\dsfcars.asi` (PE imports: `KERNEL32.dll`, `USER32.dll` only):
+
+| Run | Mode | Result |
+| --- | --- | --- |
+| `vm1-20261217-155527` | `-NoHook` (no `DriverNGHook.asi`) | `dsfcars.log`: hooked `0x005E7E04`, state #1 bootstrapped, `bootstrap.lua launched`; `Driver.log`: `[Lua]` registration output, IDs 1 & 2 spooled, spawned, driven (chase + cockpit), 0 crashes |
+| `vm1-20261217-155926` | `-NoHook`, garage + 2 quit-to-main-menu reloads | `stage=finished`, `reloads=2`, 0 crashes; `dsfcars.log`: states #1 (`1AC483D0`), #2 (`1AC493D0`), #3 (`1AC463D0`) all bootstrapped cleanly; `Driver.log`: garage list queried IDs 1 & 2 (`Selectable true`), appended across all 3 states |
+| `vm1-20261217-160656` | with `DriverNGHook.asi` 0.7.2-fix2 | `dsfcars.log`: `DriverNGHook.asi is already loaded; standing down`; `Driver.log`: DriverNGHook active (`System overrides added`), `bootstrap init` and `register.lua` each ran once, ID 1 spawned and driven, 0 crashes |
 
 ## Hands on the rim
 
