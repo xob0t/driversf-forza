@@ -35,6 +35,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
+import zipfile
 from pathlib import Path
 
 from dsfforza import REPO
@@ -229,9 +231,10 @@ def car_names(media: list[str], isos: list[Path] | None = None, cache: Path | No
     packs = packages()
     if not packs or not media:
         return {}
-    disc_db = (Path(cache) if cache else REPO / "out" / "cache") / "fm4" / "gamedb.slt"
+    cache_root = Path(cache) if cache else REPO / "out" / "cache"
+    disc_db = cache_root / "fm4" / "gamedb.slt"
     try:
-        disc_strings = forza_strings.Strings("fm4", isos=isos)
+        disc_strings = forza_strings.Strings("fm4", cache=cache_root / "fm4" / "strings", isos=isos)
     except LookupError:  # no FM4 disc: the packs' own tables only
         disc_strings = None
     wanted = {m.lower(): m for m in media}
@@ -240,6 +243,83 @@ def car_names(media: list[str], isos: list[Path] | None = None, cache: Path | No
         info = forza_roster.pack_info(pack, disc_db if disc_db.is_file() else None, disc_strings)
         out.update({wanted[k]: v for k, v in info.items() if k in wanted and wanted[k] not in out})
     return out
+
+
+_SOURCE_INFO: dict[tuple, dict[str, dict]] = {}
+
+
+def _pack_info_cached(pack, pack_key: tuple, disc_db: Path | None = None, disc_strings=None, disc_key=None) -> dict:
+    """Cached forza_roster.pack_info keyed by the pack file and optional disc DB/strings."""
+    from dsfforza.build import forza_roster
+
+    key = (pack_key, disc_key)
+    hit = _SOURCE_INFO.get(key)
+    if hit is not None:
+        return hit
+    info = forza_roster.pack_info(pack, disc_db, disc_strings)
+    _SOURCE_INFO[key] = info
+    return info
+
+
+def _disc_lookup(cache: Path | None, isos: list[Path] | None) -> tuple[Path | None, object, tuple | None]:
+    """FM4's disc gamedb and EN string tables for a pack car whose maker row lives on the disc
+    (e.g. JEE_Wrangler_12 -> Jeep). Returns (None, None, None) when no disc gamedb is available."""
+    from dsfforza.build import port_car
+    from dsfforza.formats import forza_strings
+
+    root = Path(cache) if cache else REPO / "out" / "cache"
+    disc_db = root / "fm4" / "gamedb.slt"
+    if not disc_db.is_file() and isos:
+        extracted = port_car.extract_gamedb(isos, "FM4", root)
+        if extracted is not None:
+            disc_db = extracted
+    if not disc_db.is_file():
+        return None, None, None
+    st = disc_db.stat()
+    db_key = (os.path.normcase(str(disc_db.resolve())), st.st_size, st.st_mtime_ns)
+    strings_dir = root / "fm4" / "strings"
+    try:
+        disc_strings = forza_strings.Strings("fm4", cache=strings_dir, isos=isos)
+    except (LookupError, OSError, ValueError):
+        disc_strings = None
+    str_key = (os.path.normcase(str(strings_dir.resolve())), disc_strings is not None)
+    return disc_db, disc_strings, (db_key, str_key)
+
+
+def source_make(source, media: str, cache: Path | None = None, isos: list[Path] | None = None) -> str | None:
+    """A DLC car's maker name (List_CarMake.DisplayName) from its own pack (forza_roster.pack_info),
+    falling back to FM4's disc gamedb and EN string tables when the maker row lives on the disc
+    (e.g. JEE_Wrangler_12 -> "Jeep"). None when `source` isn't a readable DLC package or lacks it."""
+    from dsfforza.build import forza_roster
+
+    if not getattr(source, "dlc", False) or not getattr(source, "package", ""):
+        return None
+    pack_path = Path(source.package)
+    try:
+        st = pack_path.stat()
+    except OSError:
+        return None
+    pack = forza_roster.identify_package(pack_path)
+    if pack is None or pack.game is None:
+        return None
+    pack_key = (os.path.normcase(str(pack_path.resolve())), st.st_size, st.st_mtime_ns)
+    media_l = media.lower()
+    try:
+        info = _pack_info_cached(pack, pack_key)
+    except (OSError, LookupError, ValueError, sqlite3.Error, struct.error, zipfile.BadZipFile):
+        return None
+    make = (info.get(media_l) or {}).get("make")
+    if make:
+        return make
+    # Maker row lives on FM4's disc (e.g. Jeep for JEE_Wrangler_12): retry with the disc DB/strings.
+    disc_db, disc_strings, disc_key = _disc_lookup(cache, isos)
+    if disc_db is None:
+        return None
+    try:
+        info = _pack_info_cached(pack, pack_key, disc_db, disc_strings, disc_key)
+    except (OSError, LookupError, ValueError, sqlite3.Error, struct.error, zipfile.BadZipFile):
+        return None
+    return (info.get(media_l) or {}).get("make") or None
 
 
 class PackUI:

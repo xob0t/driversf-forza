@@ -220,6 +220,30 @@ class DiscoverTest(unittest.TestCase):
         self.assertEqual(by_key["forza.fh1.AUD_R8_10"]["status"], "disabled")
         self.assertFalse(by_key["forza.fh1.AUD_R8_10"]["on_disc"])
 
+    def test_discover_dlc_fallback_uses_pack_make_when_car_texts_empty(self) -> None:
+        from tests.test_dlc import _assets
+
+        assets = _assets(self.tmp)
+        packs = forza_roster.unique_packages(forza_roster.dlc_packages(assets))
+        cars, _ = forza_roster.roster([], packs)
+
+        with (
+            mock.patch.object(
+                worker_py,
+                "classify_forza_files",
+                return_value=([], packs, [], [{"name": "Test Car Pack", "valid": True}], []),
+            ),
+            mock.patch("dsfforza.build.forza_roster.roster", return_value=(cars, [])),
+            mock.patch("dsfforza.game.gui_assets.car_texts", return_value={}),
+            mock.patch("dsfforza.build.builder_version.read", return_value="release v0.4.0"),
+        ):
+            res = worker_py.discover(self.game, [packs[0].path], self.cache)
+
+        by_key = {c["key"]: c for c in res["cars"]}
+        row = by_key["forza.fm4.POR_959_87"]
+        self.assertEqual(row["make"], "PORSCHE")
+        self.assertEqual(row["display"], "Porsche 959 (1987)")
+
 
 class ApplyManagerTest(unittest.TestCase):
     def setUp(self) -> None:

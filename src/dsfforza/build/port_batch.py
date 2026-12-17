@@ -787,6 +787,7 @@ def worker(job_path: Path) -> int:
                         host,
                         names[host],
                         built,
+                        isos=isos,
                     ),
                     **({"batch_fallback": job["fallback"]} if job.get("fallback") else {}),
                 },
@@ -2289,6 +2290,7 @@ def refresh_entry(report: dict, job: dict) -> dict:
         entry.get("host"),
         entry.get("host_name"),
         {},
+        isos=[Path(p) for p in job["isos"]] if "isos" in job else None,
     )
     return {**report, "entry": {**entry, **{k: fresh[k] for k in ENTRY_FROM_JOB}}}
 

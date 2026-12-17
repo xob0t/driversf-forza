@@ -247,6 +247,7 @@ def test_a_dlc_car_is_extracted_like_a_disc_car():
         entry = port_car.car_entry("POR_959_87", 1987, "FM4", source, cache, 700, 1, "host", {})
         # the manifest names the package by its file name, not this machine's path
         assert entry["source"]["package"] == "E3470A83732B9093D220BF7D6506FB30517900064D"
+        assert entry["name"] == "Porsche 959 (1987)"
 
 
 def test_a_car_in_fh1_and_a_dlc_pack_is_built_from_the_version_with_its_files():
