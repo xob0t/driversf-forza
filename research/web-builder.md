@@ -221,17 +221,17 @@ files (`<input type="file">`):
 1. **Game folder inspection & runtime checklist** (driven by `manifest.json`):
    - Verifies `Driver.exe` and `Install/dngvehicles.sp` (1.04 SHA-256 check).
    - Checks `plugins/dsfcars.asi` (existence, SHA-256, and required capabilities:
-     `archive.packages`, `archive.ids`, `lua.packages`, `archive.lamp_shaders`) and writes
-     `assets/dsfcars.asi` + `assets/dsfcars.ini` (with `packages=1`) when missing or outdated.
-   - Checks `plugins/DriverNGHook.asi` and any ASI loader (`install_ops.ASI_LOADER_NAMES`):
-     shows direct download links with SHA-256 verification and accepts user-dropped `.7z`/`.zip`
-     archives (unpacked in-browser via pure-Python `formats/sevenzip.py` / `zipfile`) whenever
-     CORS prevents direct GitHub Release fetches.
+     `archive.packages`, `archive.ids`, `lua.packages`, `lua.bootstrap`, `archive.lamp_shaders`)
+     and offers `assets/dsfcars.asi` + writes `assets/dsfcars.ini` (with `packages=1`) when missing
+     or outdated. Because `dsfcars.asi` with `lua.bootstrap` (#729) bootstraps Lua itself with a
+     static CRT, neither `DriverNGHook.asi` nor the VC++ 2015-2022 x86 runtime is required on
+     clean installs.
+   - Checks for an ASI loader (`install_ops.ASI_LOADER_NAMES`) and shows a direct download link
+     for Ultimate ASI Loader when missing.
    - Ensures `Common/UserLuaScripts/bootstrap.lua` and `Common/UserLuaScripts/dsfcars/register.lua`
-     match the bundled Lua files.
-   - Displays the two OS-level reminders a web page cannot probe: close `Driver.exe` before
-     writing, and ensure the Microsoft Visual C++ 2015-2022 x86 runtime (`vc_redist_x86_url`)
-     is installed for `DriverNGHook.asi`.
+     match the bundled Lua files (chaining any foreign `bootstrap.lua`).
+   - Reminds the user to close `Driver.exe` before writing, and surfaces a soft VC++ 2015-2022 x86
+     (`vc_redist_x86_url`) info note only if a third-party `plugins/DriverNGHook.asi` is detected.
 2. **Car selection, build & direct install**:
    - Lists available Forza cars from the picked ISOs/DLCs and already-installed `.dsfcar`
      packages (with `source.builder` version comparison from #722 to flag outdated cars).

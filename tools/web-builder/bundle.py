@@ -43,6 +43,7 @@ REQUIRED_CAPABILITIES = (
     "archive.packages",
     "archive.ids",
     "lua.packages",
+    "lua.bootstrap",
     "archive.lamp_shaders",
 )
 
