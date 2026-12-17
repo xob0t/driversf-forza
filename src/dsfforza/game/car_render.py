@@ -1172,7 +1172,19 @@ INTERIOR_LENS_BIAS = 0.5  # behind lamp glass (kind "lens"): the interior loses 
 _MAX_TRI = np.iinfo(np.int64).max
 
 
-def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int):
+def _top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2):
+    """D3D9 top-left fill rule on oriented screen edges so shared edges emit once."""
+    sgn = np.where(a < 0, 1.0, -1.0)
+    dx0, dy0 = sgn * (cx - bx), sgn * (cy - by)
+    dx1, dy1 = sgn * (ax - cx), sgn * (ay - cy)
+    dx2, dy2 = sgn * (bx - ax), sgn * (by - ay)
+    tl0 = (dy0 > 0) | ((dy0 == 0) & (dx0 < 0))
+    tl1 = (dy1 > 0) | ((dy1 == 0) & (dx1 < 0))
+    tl2 = (dy2 > 0) | ((dy2 == 0) & (dx2 < 0))
+    return ((l0 > 0) | ((l0 == 0) & tl0)) & ((l1 > 0) | ((l1 == 0) & tl1)) & ((l2 > 0) | ((l2 == 0) & tl2))
+
+
+def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int, *, top_left: bool = False):
     """Fast 1D fragment generator for triangles whose pixel bbox is 1x1."""
     for start in range(0, len(items), chunk):
         t = items[start : start + chunk]
@@ -1182,8 +1194,12 @@ def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int)
         a = area[t]
         l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
         l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
-        l2 = 1 - l0 - l1
-        f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
+        if top_left:
+            l2 = ((ax - xc) * (by - yc) - (ay - yc) * (bx - xc)) / a
+            f = np.flatnonzero(_top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2))
+        else:
+            l2 = 1 - l0 - l1
+            f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
         if not len(f):
             continue
         tri = t[f]
@@ -1191,7 +1207,17 @@ def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int)
         yield y0[tri] * width + x0[tri], w.astype(np.float32), tri
 
 
-def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, largest_first: bool = False):
+def _iter_fragments(
+    sx,
+    sy,
+    sw,
+    width: int,
+    height: int,
+    chunk: int = 1 << 18,
+    *,
+    largest_first: bool = False,
+    top_left: bool = False,
+):
     """Yield `(k, w, t)` fragment chunks for every pixel centre `(x + 0.5, y + 0.5)` inside
     a screen triangle `(T, 3)`. Triangles are cut into power-of-two tiles up to `TILE` pixels;
     1x1 tiles take a direct 1D path without 3D broadcasting."""
@@ -1217,7 +1243,7 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
             if not len(sel):
                 continue
             if side_w == 1 and side_h == 1:
-                yield from _iter_fragments_1x1(sx, sy, sw, x0, y0, area, drawn[sel], width, chunk)
+                yield from _iter_fragments_1x1(sx, sy, sw, x0, y0, area, drawn[sel], width, chunk, top_left=top_left)
                 continue
             count = nx[sel] * ny[sel]
             item = np.repeat(drawn[sel], count)
@@ -1238,8 +1264,12 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
                 a = area[t]
                 l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
                 l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
-                l2 = 1 - l0 - l1
-                f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
+                if top_left:
+                    l2 = ((ax - xc) * (by - yc) - (ay - yc) * (bx - xc)) / a
+                    f = np.flatnonzero(_top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2))
+                else:
+                    l2 = 1 - l0 - l1
+                    f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
                 if not len(f):
                     continue
                 f32 = f.astype(np.int32)
@@ -1251,16 +1281,17 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
                 yield y[r, n] * width + x[c, n], w.astype(np.float32), tri
 
 
-def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
+def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, top_left: bool = False):
     """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
     (pixel index y * width + x, 1 / z there, triangle index)."""
-    from dsfforza import _accel
+    if not top_left:
+        from dsfforza import _accel
 
-    fast = _accel.car_render_fragments(sx, sy, sw, width, height)
-    if fast is not None:
-        return fast
+        fast = _accel.car_render_fragments(sx, sy, sw, width, height)
+        if fast is not None:
+            return fast
     ks, ws, ts = [], [], []
-    for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk):
+    for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk, top_left=top_left):
         ks.append(k)
         ws.append(w)
         ts.append(t)
@@ -1670,10 +1701,15 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     is_optics_mat = np.array([m.kind in OPTICS_KINDS for m in scene.materials])
     has_optics = bool(is_optics_mat.any())
     opaque_t = np.flatnonzero(ok & ~glass)
-    # Native FORZA_* lamp optics shaders render with D3DCULL_CW (rs_cullmode = 2).
-    glass_keep = ok & glass & ~(is_optics_mat[scene.mat] & back) if has_optics else ok & glass
+    # Native FORZA_* lamp optics shaders render with D3DCULL_CW (rs_cullmode = 2):
+    # DSF meshes are CCW front-facing, which has negative signed area in Y-down screen space.
+    if has_optics:
+        proj_area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
+        glass_keep = ok & glass & ~(is_optics_mat[scene.mat] & (proj_area >= 0))
+    else:
+        glass_keep = ok & glass
     glass_t = np.flatnonzero(glass_keep)
-    gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height)
+    gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics)
     gt = glass_t[gt]
     has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
     depth = np.full(size, -np.inf, np.float32)

@@ -1387,6 +1387,7 @@ def bake(
             lod,
             tuple(id(s) for s in sections),
             tuple(id(sub) for _, sub, _ in surf.lens_subs),
+            tuple(sorted(skip_ids)) if skip_ids else (),
             used.tobytes(),
             glow is not None,
             dropped is not None,
@@ -1406,7 +1407,15 @@ def bake(
     lit = _GlowSum(h, w, glow, owners) if glow is not None else None
     report = {}
     samples = [(section, sub, m, _lens_samples(section, sub, m, w, h)) for section, sub, m in surf.lens_subs]
-    scrambled = _scrambled(samples, h, w)
+    scramble_samples = list(samples)
+    if skip_ids:
+        for section in sections:
+            for sub in section.subsections:
+                if sub.lod == lod and id(sub) in skip_ids and is_glass_technique(sub.material):
+                    m = _resolve(section, sub, atlases)
+                    if m.family == fm.LIGHTS and m.kind == "textured":
+                        scramble_samples.append((section, sub, m, _lens_samples(section, sub, m, w, h)))
+    scrambled = _scrambled(scramble_samples, h, w)
     tints = []  # (behind triangles, lens_filter) of the swatch lenses left out
     for section, sub, _m, got in samples:
         if got is None:

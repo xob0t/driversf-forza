@@ -843,10 +843,10 @@ class TestReviewFixes(unittest.TestCase):
             carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
             carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
             carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
-            # Sibling native detail_glass_red sharing the SAME left-half UVs (like NIS_GTR_12 tails)
-            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((1.0, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
+            # Sibling native detail_glass_red on its own bottom-left UV patch (like NIS_GTR_12 tails)
+            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.55), (0.05, 0.55), (0.0, 0.0, 1.0)),
+            carbin.Vertex((1.0, 0.0, 2.0), (0.45, 0.55), (0.45, 0.55), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.95), (0.05, 0.95), (0.0, 0.0, 1.0)),
         ]
         sub_fb = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
         sub_bg = carbin.SubSection("fogred", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
@@ -900,12 +900,13 @@ class TestReviewFixes(unittest.TestCase):
         t.optics_mul_map = {id(sub_fb): 0, id(sub_nat): 0}
         t.optics_sub_info = {id(sub_fb): (sec.name, sub_fb.material), id(sub_nat): (sec.name, sub_nat.material)}
         t.atlas_subs = {id(sub_fb), id(sub_nat)}
-        tri_uv = [(0.05, 0.05), (0.45, 0.05), (0.05, 0.45)]
+        tri_uv_fb = [(0.05, 0.05), (0.45, 0.05), (0.05, 0.45)]
+        tri_uv_nat = [(0.05, 0.55), (0.45, 0.55), (0.05, 0.95)]
         t.native_lens_tris = [
-            (1, [verts[0].position, verts[1].position, verts[2].position], tri_uv, 0, id(sub_fb)),
-            (1, [verts[6].position, verts[7].position, verts[8].position], tri_uv, 0, id(sub_nat)),
+            (1, [verts[0].position, verts[1].position, verts[2].position], tri_uv_fb, 0, id(sub_fb)),
+            (1, [verts[6].position, verts[7].position, verts[8].position], tri_uv_nat, 0, id(sub_nat)),
         ]
-        tris = {fm.LIGHTS: [], fm.LIGHTS_RAW: [tri_uv, tri_uv]}
+        tris = {fm.LIGHTS: [], fm.LIGHTS_RAW: [tri_uv_fb, tri_uv_nat]}
         keys = {fm.LIGHTS: [], fm.LIGHTS_RAW: [(id(sub_fb), 0), (id(sub_nat), 0)]}
         tested = {fm.LIGHTS: [], fm.LIGHTS_RAW: [False, False]}
         t._layout(tris, keys, tested, [], None)
@@ -921,6 +922,104 @@ class TestReviewFixes(unittest.TestCase):
         r = t.regions[fm.LIGHTS][0]
         block = atlas[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]]
         self.assertGreater(float(block[..., 3].mean()), 0.0)
+
+    def test_top_left_fill_rule_4x4_quad_both_rasterizers(self) -> None:
+        """P2: Shared diagonal edge of a 4x4 quad emits exactly 16 fragments (zero double-counting)."""
+        from dsfforza.convert import dsf_materials as dm
+
+        sx = np.array([[0.0, 0.0, 4.0], [0.0, 4.0, 4.0]])
+        sy = np.array([[0.0, 4.0, 4.0], [0.0, 4.0, 0.0]])
+        sw = np.ones((2, 3))
+        k, _, _ = cr._fragments(sx, sy, sw, 4, 4, top_left=True)
+        self.assertEqual(len(k), 16)
+        self.assertEqual(len(np.unique(k)), 16)
+
+        step = dm.VISIBLE_STEP
+        pos = np.array(
+            [
+                [[0.0, 0.0, 1.0], [4 * step, 0.0, 1.0], [4 * step, 4 * step, 1.0]],
+                [[0.0, 0.0, 1.0], [4 * step, 4 * step, 1.0], [0.0, 4 * step, 1.0]],
+            ]
+        )
+        s, _, _, _ = dm._zbuffer_fragments(pos, np.zeros((2, 3, 2)), 0.0, 0.0, 4, 4, cull_sign=1)
+        self.assertEqual(len(s), 16)
+        self.assertEqual(len(np.unique(s)), 16)
+
+    def test_car_render_optics_culling_uses_projected_winding(self) -> None:
+        """P2: Optics D3DCULL_CW culls by screen-space projected winding even if vertex normals face camera."""
+        # Two optics triangles at z=0 facing camera at +z; tri 0 is CCW (front), tri 1 is CW (back),
+        # while BOTH carry vertex normals pointing toward the camera (+z).
+        pos = np.array(
+            [
+                [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]],  # CCW in world -> area < 0 in Y-down
+                [[-0.5, -0.5, 0.0], [0.0, 0.5, 0.0], [0.5, -0.5, 0.0]],  # CW in world -> area > 0 (culled!)
+            ],
+            dtype=np.float32,
+        )
+        nrm = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (2, 3, 1))
+        uv = np.zeros((2, 3, 2), np.float32)
+        ao = np.ones((2, 3), np.float32)
+        opt = cr.Optics("mul", scale=(0.5, 0.5, 0.5), bias=(0.0, 0.0, 0.0))
+        tex = np.full((2, 2, 4), 255, np.uint8)
+        mat = cr.Material("optics_mul", tex, np.ones(3, np.float32), optics=opt)
+        scene = cr.Scene(
+            pos,
+            nrm,
+            uv,
+            ao,
+            np.array([0, 0], np.int32),
+            [mat],
+            trans_order=np.array([0, 0], np.int32),
+        )
+        cam = cr.Camera(0.0, 0.0, 0.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        frame = cr.rasterize(scene, cr._View(scene, cam, 32, 32))
+        emitted_tris = set()
+        for _, gtri in frame.layers:
+            emitted_tris.update(gtri.tolist())
+        self.assertEqual(emitted_tris, {0})
+
+    def test_fallback_bake_preserves_scrambled_shared_texels_with_skip_ids(self) -> None:
+        """P1: lenses.bake(..., skip_ids=...) preserves raw alpha on texels shared with a skipped native lens."""
+        from dsfforza.convert import lenses
+
+        # 8x8 LIGHTS atlas: fallback lens has raw alpha=218; opaque backing has alpha=0.
+        arr = np.zeros((8, 8, 4), dtype=np.uint8)
+        arr[:, :4] = [180, 180, 180, 218]
+        arr[:, 4:] = [20, 20, 20, 0]
+        lights_buf = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (8, 8, lights_buf)
+
+        # Fallback lens covers [0..0.45] at z=2.0; skipped native lens shares [0..0.2] far away at x=0.8.
+        verts = [
+            carbin.Vertex((0.0, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((1.0, 0.0, 2.0), (0.20, 0.05), (0.20, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.20), (0.05, 0.20), (0.0, 0.0, 1.0)),
+        ]
+        sub_fb = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
+        sub_nat = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [6, 7, 8])
+        sec = carbin.Section(
+            "hooda",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=verts,
+            subsections=[sub_fb, sub_bg, sub_nat],
+        )
+        lenses.bake([sec], {1}, _Atlases(), {id(sub_fb)}, Path(), skip_ids={id(sub_nat)})
+        out = np.frombuffer(bytes(lights_buf), np.uint8).reshape(8, 8, 4)
+        # Shared texel (0, 0) keeps raw alpha=218 (not wiped to 0 by dark backing); unshared texel (3, 0) bakes to 0.
+        self.assertEqual(int(out[0, 0, 3]), 218)
+        self.assertEqual(int(out[0, 3, 3]), 0)
 
 
 if __name__ == "__main__":

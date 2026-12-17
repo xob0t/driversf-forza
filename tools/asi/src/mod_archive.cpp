@@ -2114,7 +2114,8 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         dsf_log("optics: DRSP[%u] build failed (error %lu); disabling packages requiring archive.lamp_shaders and "
                 "falling back to vanilla read",
                 i, GetLastError());
-        e->size = (i == 0) ? g_ssic_plan.drsp0_orig_size : g_ssic_plan.drsp4_orig_size;
+        if (g_ssic_plan.drsp0_orig_size && r->count > 0) E(r, 0)->size = g_ssic_plan.drsp0_orig_size;
+        if (g_ssic_plan.drsp4_orig_size && r->count > 4) E(r, 4)->size = g_ssic_plan.drsp4_orig_size;
         size = align_up(entry_span(e), sector);
     }
     h_seek(r, nullptr, (int)e->offset);

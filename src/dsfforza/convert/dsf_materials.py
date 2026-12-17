@@ -1304,6 +1304,18 @@ def lights_image(atlases: fm.AtlasCache | None) -> np.ndarray | None:
 ZBUFFER_CHUNK = 1 << 21  # _zbuffer: bounding-box samples tested at a time
 
 
+def _top_left_inside(xt: np.ndarray, yt: np.ndarray, a: np.ndarray, w0, w1, w2) -> np.ndarray:
+    """D3D9 top-left fill rule on oriented 2D triangle edges so shared edges emit once."""
+    sgn = np.where(a < 0, 1.0, -1.0)
+    dx0, dy0 = sgn * (xt[:, 2] - xt[:, 1]), sgn * (yt[:, 2] - yt[:, 1])
+    dx1, dy1 = sgn * (xt[:, 0] - xt[:, 2]), sgn * (yt[:, 0] - yt[:, 2])
+    dx2, dy2 = sgn * (xt[:, 1] - xt[:, 0]), sgn * (yt[:, 1] - yt[:, 0])
+    tl0 = (dy0 > 0) | ((dy0 == 0) & (dx0 < 0))
+    tl1 = (dy1 > 0) | ((dy1 == 0) & (dx1 < 0))
+    tl2 = (dy2 > 0) | ((dy2 == 0) & (dx2 < 0))
+    return ((w0 > 0) | ((w0 == 0) & tl0)) & ((w1 > 0) | ((w1 == 0) & tl1)) & ((w2 > 0) | ((w2 == 0) & tl2))
+
+
 def _zbuffer_fragments(
     pos: np.ndarray,
     uvs: np.ndarray,
@@ -1360,13 +1372,12 @@ def _zbuffer_fragments(
         Xt, Yt, a = X[tri], Y[tri], area[tri]
         w0 = ((Xt[:, 1] - gx) * (Yt[:, 2] - gy) - (Yt[:, 1] - gy) * (Xt[:, 2] - gx)) / a
         w1 = ((Xt[:, 2] - gx) * (Yt[:, 0] - gy) - (Yt[:, 2] - gy) * (Xt[:, 0] - gx)) / a
-        w2 = 1 - w0 - w1
+        w2 = ((Xt[:, 0] - gx) * (Yt[:, 1] - gy) - (Yt[:, 0] - gy) * (Xt[:, 1] - gx)) / a
+        inside = _top_left_inside(Xt, Yt, a, w0, w1, w2)
         Zt = Z[tri]
         z = w0 * Zt[:, 0] + w1 * Zt[:, 1] + w2 * Zt[:, 2]
         ix, iy = gx.astype(np.int64), gy.astype(np.int64)
-        ok = np.nonzero(
-            (w0 >= 0) & (w1 >= 0) & (w2 >= 0) & (ix >= 0) & (iy >= 0) & (ix < W) & (iy < H) & (z > -np.inf)
-        )[0]
+        ok = np.nonzero(inside & (ix >= 0) & (iy >= 0) & (ix < W) & (iy < H) & (z > -np.inf))[0]
         if not len(ok):
             continue
         Ut = U[tri[ok]]
@@ -2773,7 +2784,7 @@ class Texturing:
             reverted_raw,
             self.car_dir,
             glow=glow,
-            dropped=self.dropped_lenses,
+            dropped=None,
             owners=self.glow_owners,
             filters=self.lens_filters,
             skip_ids=self.native_lens_subs,
@@ -2811,6 +2822,7 @@ class Texturing:
         self._repack_reverted_raw(reverted_raw)
         self.__dict__.pop("_mul_mask_kept", None)
         self.__dict__.pop("_glow_kept", None)
+        self._red_curve_done = False
         self._glow_done = False
 
     def material(self, section, sub) -> str:
@@ -3071,6 +3083,51 @@ class Texturing:
         return mapped, (m.family, n)
 
     # -- rendering --
+    def _red_lamp_curve_native(self, sw: int, sh: int, src):
+        """Post-lens red lamp curve when native GPU optics are active: sample only emitting
+        fm.LIGHTS texels (excluding raw opacity-alpha LIGHTS_RAW/plain-glass native optics) and
+        attenuate FORZA_LensMultiply-covered backing texels by their linear filter F (rgb by
+        sqrt(F), glow alpha by F), matching the visible red lamp distribution in game."""
+        from dsfforza.convert import lenses
+
+        body = getattr(self, "_plan_body", None)
+        lods = getattr(self, "_plan_lods", None)
+        if not body or not lods:
+            return None
+        im = np.frombuffer(bytes(src), np.uint8).reshape(sh, sw, 4).astype(np.float64)
+        if self.native_lens_tris:
+            for front in (False, True):
+                vd = self._lamp_view(front=front, grid=True, with_depth=True)
+                if vd is None:
+                    continue
+                fm_map = self._rear_lens_filter_map(vd, include_covers=False)
+                if fm_map is not None:
+                    cov = np.isfinite(fm_map[..., 0])
+                    f_lin = np.clip(fm_map[cov], 0.0, 1.0)
+                    im[cov, :3] *= np.sqrt(f_lin)
+                    im[cov, 3] *= f_lin.max(axis=-1)
+        used = np.zeros((sh, sw), dtype=bool)
+        native_subs = self.native_lens_subs
+        for section in body:
+            for sub in section.subsections:
+                if sub.lod not in lods or id(sub) in native_subs:
+                    continue
+                m = self.submaterial(section, sub)
+                if m.kind != "textured" or m.family != fm.LIGHTS:
+                    continue
+                ix, iy, _, _ = lenses._sub_texels(m, section.vertices_for(sub), sub.triangles(), sw, sh)
+                used[iy.clip(0, sh - 1), ix.clip(0, sw - 1)] = True
+        ys, xs = np.nonzero(used)
+        if not len(ys):
+            return []
+        px = im[ys, xs]
+        r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
+        is_red = (r > 1.6 * g) & (r > 1.6 * b)
+        if not is_red.any():
+            return []
+        sc = (a[is_red] / 255.0) * (0.6 + 0.4 * np.maximum(np.maximum(r[is_red], g[is_red]), b[is_red]) / 255.0)
+        return sc.tolist()
+
     def _red_lamp_curve(self):
         """This car's red lamp curve (red_lamp_curve) from the red texels inside its
         lights regions; None until the regions are known."""
@@ -3080,16 +3137,18 @@ class Texturing:
         if not regions or self.atlases is None:
             return None
         sw, sh, src = self.atlases.get(fm.LIGHTS)
-        area = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) for r in regions)
-        step = max(1, int((area / RED_CURVE_SAMPLES) ** 0.5))
-        scores = []
-        for reg in regions:
-            for y in range(reg.src[1], min(sh, reg.src[3]), step):
-                for x in range(reg.src[0], min(sw, reg.src[2]), step):
-                    o = (y * sw + x) * 4
-                    r, g, b, a = src[o], src[o + 1], src[o + 2], src[o + 3]
-                    if lamp_hue(r, g, b) == "red":
-                        scores.append(lamp_score(r, g, b, a))
+        scores = self._red_lamp_curve_native(sw, sh, src) if self.native_optics else None
+        if scores is None:
+            area = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) for r in regions)
+            step = max(1, int((area / RED_CURVE_SAMPLES) ** 0.5))
+            scores = []
+            for reg in regions:
+                for y in range(reg.src[1], min(sh, reg.src[3]), step):
+                    for x in range(reg.src[0], min(sw, reg.src[2]), step):
+                        o = (y * sw + x) * 4
+                        r, g, b, a = src[o], src[o + 1], src[o + 2], src[o + 3]
+                        if lamp_hue(r, g, b) == "red":
+                            scores.append(lamp_score(r, g, b, a))
         self._red_curve, self._red_curve_done = red_lamp_curve(scores), True
         return self._red_curve
 
