@@ -633,15 +633,20 @@ tbody tr.row-selected:hover { background: #372b19; }
   bottom: 20px;
   margin: 28px auto 0;
   width: min(860px, 100%);
-  padding: 14px 16px 14px 22px;
-  border: 1px solid #504637;
-  border-radius: 13px;
-  background: #202122;
-  box-shadow: 0 8px 40px #000b, inset 0 1px #ffffff0d;
+  padding: 14px 18px 14px 22px;
+  border: 1.5px solid #ffb830b3;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #2d2417f5, #1e1912f5);
+  box-shadow: 0 14px 44px #000e, 0 0 28px #ffb83024, inset 0 1px #ffd58433;
+  backdrop-filter: blur(10px);
   z-index: 4;
   gap: 18px;
   justify-content: space-between;
+  animation: bar-in .18s ease-out;
 }
+@keyframes bar-in { from { opacity: 0; transform: translateY(10px); } }
+#selected-count { font-size: 15px; color: var(--gold); }
+#action-bar #estimate { color: #cfc5b4; }
 .action-bar-controls {
   display: flex;
   align-items: center;
@@ -649,8 +654,34 @@ tbody tr.row-selected:hover { background: #372b19; }
   flex-wrap: wrap;
   margin-left: auto;
 }
-#action-bar label { color: #c6c7c9; font-size: 13px; }
-#action-bar button.danger:hover:enabled { color: var(--red); border-color: #ff938b66; background: #2d1b1b; }
+#action-bar label { color: #dfd4c2; font-size: 13px; }
+#action-bar button:not(.primary):not(.link) {
+  background: #332a1d;
+  border-color: #6b593a;
+  color: var(--text);
+}
+#action-bar button:not(.primary):not(.link):hover:enabled {
+  background: #423625;
+  border-color: #9e8250;
+}
+#action-bar #btn-batch-enable {
+  border-color: #65dba955;
+  color: #b7f3d8;
+}
+#action-bar #btn-batch-enable:hover:enabled {
+  background: #1f332a;
+  border-color: var(--green);
+  color: var(--green);
+}
+#action-bar button.danger {
+  border-color: #ff938b55;
+  color: #ffb8b2;
+}
+#action-bar button.danger:hover:enabled {
+  color: var(--red);
+  border-color: var(--red);
+  background: #381e1d;
+}
 #worker-count { margin-left: 6px; background: #161718; font-family: var(--mono); padding-inline: 8px; }
 #estimate { display: block; margin-top: 3px; }
 
