@@ -215,20 +215,37 @@ MAKES = {
 }
 
 
-def make_model(media: str) -> tuple[str, str]:
-    """ "NIS_SkylineGTR_93" -> ("Nissan", "SkylineGTR"). Make and model names are
-    string IDs in the games' LSB2 tables (not decoded), so they are built from
-    the media name."""
+def make_model(media: str, make: str | None = None) -> tuple[str, str]:
+    """ "NIS_SkylineGTR_93" -> ("Nissan", "SkylineGTR"). Make comes from MAKES
+    (the disc maker codes), falling back to `make` (a DLC pack's List_CarMake
+    name via forza_roster.pack_info), else the media code."""
     parts = media.split("_")
-    make = MAKES.get(parts[0].upper(), parts[0])
+    resolved = MAKES.get(parts[0].upper()) or make or parts[0]
     model = " ".join(p for p in parts[1:-1]) if len(parts) > 2 else (parts[1] if len(parts) > 1 else "")
-    return make, model
+    return resolved, model
 
 
-def display_name(media: str, year: int | None) -> str:
+def display_name(media: str, year: int | None, make: str | None = None) -> str:
     """ "NIS_SkylineGTR_93", 1993 -> "Nissan SkylineGTR (1993)"."""
-    make, model = make_model(media)
-    return f"{make} {model}".strip() + (f" ({year})" if year else "")
+    resolved, model = make_model(media, make=make)
+    return f"{resolved} {model}".strip() + (f" ({year})" if year else "")
+
+
+def _entry_make(entry: dict) -> tuple[str, str]:
+    """(make, model) for a manifest car entry: recovers a pack-derived make from
+    entry["name"] when the media code isn't in MAKES."""
+    make, model = make_model(entry["media"])
+    if entry["media"].split("_", 1)[0].upper() in MAKES:
+        return make, model
+    name = entry.get("name") or ""
+    year = entry.get("year")
+    if year and name.endswith(f" ({year})"):
+        name = name[: -len(f" ({year})")]
+    if model and name.endswith(f" {model}"):
+        resolved = name[: -len(f" {model}")].strip()
+        if resolved:
+            return resolved, model
+    return make, model
 
 
 def car_entry(
@@ -241,11 +258,18 @@ def car_entry(
     host: int,
     host_name: str,
     report: dict,
+    *,
+    isos: list[Path] | None = None,
+    make: str | None = None,
 ) -> dict:
     """One car's record in the manifest's "cars" (port_car and port_batch)."""
+    if make is None and media.split("_", 1)[0].upper() not in MAKES and source.dlc:
+        from dsfforza.build import fm4_dlc
+
+        make = fm4_dlc.source_make(source, media, cache=cache, isos=isos)
     return {
         "media": media,
-        "name": display_name(media, year),
+        "name": display_name(media, year, make=make),
         "year": year,
         "game": source.game,
         "games_available": games,
@@ -1169,7 +1193,7 @@ def lua_snippet(manifest: dict) -> str:
         "\tcars = {",
     ]
     for c in manifest["cars"]:
-        make, model = make_model(c["media"])
+        make, model = _entry_make(c)
         bars = (c.get("handling") or {}).get("bars") or {}  # handling_dsf.stat_bars: HUD bars
         extra = "".join(f", {k.lower()} = {v}" for k, v in bars.items())
         lines.append(
@@ -1621,6 +1645,7 @@ def main(argv: list[str] | None = None) -> None:
                     prep.host,
                     names[prep.host],
                     report,
+                    isos=isos,
                 )
             )
         # Root indices shift as clones are inserted; look them up once all are in.

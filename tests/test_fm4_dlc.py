@@ -212,3 +212,138 @@ def test_pack_ui_finds_a_makers_logo_by_its_icon_key():
         assert ui.keys == {"austin-healey": "AUS"}
         assert ui.read("UI4/Logos/Manufacturer_Logos/L_MAN_AUS_Logo.xds") == b"logo bytes"
         assert ui.read("UI4/Logos/Manufacturer_Logos/L_MAN_MG_Logo.xds") is None
+
+
+def test_dlc_display_name_uses_pack_make_and_disc_fallback():
+    """Issue #502: DLC cars whose maker code isn't in port_car.MAKES take their make from the
+    pack's List_CarMake (POR, AH, TES, SMA, ...), falling back to FM4's disc List_CarMake for
+    a maker that already exists on the disc (JEE -> Jeep), while disc makers stay unchanged."""
+    from tests.test_dlc import _live, _lsb2, _merge_db, _zip
+
+    from dsfforza.build import port_car
+
+    car_strings, car_refs = _lsb2(
+        "Data_Car",
+        {
+            "IDS_D1": "Sprite MkI",
+            "IDS_D2": "Roadster Sport",
+            "IDS_D3": "fortwo",
+            "IDS_D4": "Wrangler Rubicon",
+            "IDS_D5": "#91 SRT Motorsport GTS-R",
+        },
+    )
+    make_strings, make_refs = _lsb2(
+        "List_CarMake",
+        {"IDS_M1": "Austin-Healey", "IDS_M2": "Tesla", "IDS_M3": "smart", "IDS_M4": "Viper"},
+    )
+    merge = _merge_db(
+        [
+            (101, 1958, 97, car_refs["IDS_D1"], car_refs["IDS_D1"], "AH_Sprite_58", 0),
+            (102, 2011, 98, car_refs["IDS_D2"], car_refs["IDS_D2"], "TES_RoadsterS_11", 0),
+            (103, 2010, 99, car_refs["IDS_D3"], car_refs["IDS_D3"], "SMA_ForTwo_12", 0),
+            (104, 2012, 42, car_refs["IDS_D4"], car_refs["IDS_D4"], "JEE_Wrangler_12", 0),
+            (105, 2013, 100, car_refs["IDS_D5"], car_refs["IDS_D5"], "VIP_91_Viper_13", 0),
+        ],
+        [
+            (97, make_refs["IDS_M1"]),
+            (98, make_refs["IDS_M2"]),
+            (99, make_refs["IDS_M3"]),
+            (100, make_refs["IDS_M4"]),
+        ],
+    )
+    inner = _zip(
+        {
+            "media/cars/AH_Sprite_58/ah_sprite_58.carbin": b"c",
+            "media/cars/TES_RoadsterS_11/tes_roadsters_11.carbin": b"c",
+            "media/cars/SMA_ForTwo_12/sma_fortwo_12.carbin": b"c",
+            "media/cars/JEE_Wrangler_12/jee_wrangler_12.carbin": b"c",
+            "media/cars/VIP_91_Viper_13/vip_91_viper_13.carbin": b"c",
+            "media/db/patch/35000_merge.slt": merge,
+        }
+    )
+    strings = _zip({"EN/Data_Car.str": car_strings, "EN/List_CarMake.str": make_strings})
+    pack_bytes = _live(
+        {"Media/DLCZips/35_pri_65.zip": inner, "Media/DLCZips/StringTables_pri_35.zip": strings},
+        "Mixed DLC Pack",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        assets = _assets(root)
+        extra_pack = assets / "mixed_dlc_pack"
+        extra_pack.write_bytes(pack_bytes)
+        cache = root / "cache"
+        # FM4 disc gamedb + EN string tables for the disc-defined Jeep maker (ID 42).
+        disc_make_str, disc_make_refs = _lsb2("List_CarMake", {"IDS_Jeep": "Jeep"})
+        disc_car_str, _ = _lsb2("Data_Car", {"IDS_Dummy": "Dummy"})
+        disc_fam_str, _ = _lsb2("List_FamilyModel", {"IDS_Fam": "None"})
+        disc_db = _disc_db(cache / "fm4" / "gamedb.slt")
+        db = sqlite3.connect(disc_db)
+        db.execute("CREATE TABLE [List_CarMake] ([ID] INTEGER PRIMARY KEY, [DisplayName] TEXT)")
+        db.execute("INSERT INTO List_CarMake VALUES (42, ?)", (disc_make_refs["IDS_Jeep"],))
+        db.commit()
+        db.close()
+        strings_dir = cache / "fm4" / "strings"
+        strings_dir.mkdir(parents=True, exist_ok=True)
+        (strings_dir / "Data_Car.str").write_bytes(disc_car_str)
+        (strings_dir / "List_CarMake.str").write_bytes(disc_make_str)
+        (strings_dir / "List_FamilyModel.str").write_bytes(disc_fam_str)
+
+        packs = forza_roster.unique_packages(forza_roster.dlc_packages(assets))
+        cars, _ = forza_roster.roster([], packs)
+
+        expected = {
+            "POR_959_87": ("Porsche 959 (1987)", "Porsche"),
+            "AH_Sprite_58": ("Austin-Healey Sprite (1958)", "Austin-Healey"),
+            "TES_RoadsterS_11": ("Tesla RoadsterS (2011)", "Tesla"),
+            "SMA_ForTwo_12": ("smart ForTwo (2010)", "smart"),
+            "JEE_Wrangler_12": ("Jeep Wrangler (2012)", "Jeep"),
+            # Disc maker code in MAKES keeps the disc style ("SRT", matching VIP_Viper_13).
+            "VIP_91_Viper_13": ("SRT 91 Viper (2013)", "SRT"),
+        }
+        entries = []
+        for idx, (media, (want_name, want_make)) in enumerate(expected.items(), start=1):
+            car = cars[media.lower()]
+            source = car.sources[0]
+            entry = port_car.car_entry(media, car.year, "FM4", source, cache, idx, 205, "host", {}, isos=[])
+            assert entry["name"] == want_name, f"{media}: got {entry['name']!r}, want {want_name!r}"
+            entries.append(entry)
+            lua = port_car.lua_snippet({"archive": "dngvehicles.sp", "cars": [entry]})
+            assert f'name = "{want_name}"' in lua
+            assert f'make = "{want_make}"' in lua
+
+        # Disc cars keep their exact display names without touching any DLC pack.
+        disc_source = forza_roster.Source("FM4", "FM4 disc 1", "Media/cars/ALF_155_92.zip", 0, 0, "car", "fm4.iso")
+        disc_entry = port_car.car_entry("ALF_155_92", 1992, "FM4", disc_source, cache, 50, 205, "host", {}, isos=[])
+        assert disc_entry["name"] == "Alfa Romeo 155 (1992)"
+        bmw_source = forza_roster.Source("FH1", "FH1", "media/cars/BMW_M3E30_91.zip", 0, 0, "car", "fh1.iso")
+        bmw_entry = port_car.car_entry("BMW_M3E30_91", 1991, "FH1", bmw_source, cache, 51, 205, "host", {}, isos=[])
+        assert bmw_entry["name"] == "BMW M3E30 (1991)"
+
+        # Reused DLC car reports have their stale display name refreshed from the pack.
+        por_src = cars["por_959_87"].sources[0]
+        stale_report = {
+            "media": "POR_959_87",
+            "ok": True,
+            "entry": {"media": "POR_959_87", "name": "POR 959 (1987)", "host": 205, "host_name": "host"},
+        }
+        job = {
+            "media": "POR_959_87",
+            "year": 1987,
+            "games": "FM4",
+            "source": {
+                "game": por_src.game,
+                "where": por_src.where,
+                "path": por_src.path,
+                "size": por_src.size,
+                "files": por_src.files,
+                "kind": por_src.kind,
+                "iso": por_src.iso,
+                "package": por_src.package,
+            },
+            "cache": str(cache),
+            "spool_id": 700,
+            "isos": [],
+        }
+        refreshed = port_batch.refresh_entry(stale_report, job)["entry"]
+        assert refreshed["name"] == "Porsche 959 (1987)"

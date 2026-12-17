@@ -444,9 +444,10 @@ def _build_roster_rows(
     isos: list[Path],
     installed_by_key: dict[str, dict[str, Any]],
     current_builder: str | None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Merge discovered Forza cars with installed manager status into UI-ready rows."""
-    from dsfforza.build import dsfcar, port_car
+    from dsfforza.build import dsfcar, fm4_dlc, port_car
     from dsfforza.game import gui_assets
 
     chosen_list: list[tuple[Any, Any]] = []
@@ -468,8 +469,14 @@ def _build_roster_rows(
         key = dsfcar.key_of(source.game, car.name)
         seen_keys.add(key)
         t = texts.get(car.name, {})
-        make = t.get("make") or port_car.make_model(car.name)[0].upper()
-        model = t.get("model") or gui_assets.pretty_model(port_car.make_model(car.name)[1])
+        pack_make = (
+            fm4_dlc.source_make(source, car.name, cache=cache_dir, isos=isos)
+            if not t.get("make") and source.dlc
+            else None
+        )
+        fallback_make, fallback_model = port_car.make_model(car.name, make=pack_make)
+        make = t.get("make") or fallback_make.upper()
+        model = t.get("model") or gui_assets.pretty_model(fallback_model)
         year = car.year if isinstance(car.year, int) else t.get("year")
         display = f"{make.title()} {model}" + (f" ({year})" if year else "")
         inst = installed_by_key.get(key)
@@ -565,7 +572,7 @@ def discover(
         notes.extend(mgr_warnings)
         installed_by_key = {c["key"]: c for c in installed_summary["cars"]}
         current_builder = builder_version.read()
-        rows = _build_roster_rows(roster_cars, isos, installed_by_key, current_builder)
+        rows = _build_roster_rows(roster_cars, isos, installed_by_key, current_builder, cache_dir=cache)
 
     return {
         "ok": True,
