@@ -320,7 +320,8 @@ On the 2,282 windows with sets before and after, median RMS move drops from 58 t
 
 Confirmed-static (#626). Vanilla rim shards are rooted at the edge and overhang the window
 frame; measured in the window plane against the window's glass (interior smear + same-record
-exterior glass; 517/527 donors have exterior glass, 2 have neither):
+exterior glass; 516/527 donors have exterior glass, 11 lack it, and 2 have neither — `231 (0, 0)`
+rear and `278 (7, 9)` side):
 
 | Window | Triangles with corner past glass | Corner reach (p90 / p99 / max) | Centroid past glass |
 | --- | --- | --- | --- |
@@ -338,8 +339,8 @@ half-cell rim quantisation on each window). `_Pane.lift` extends the glass plane
 > 3 cells outside.
 - **Identity move (215,734 tris):** drops fall from 12,685 -> 0 on full interior frame, and
   16,441 -> 1,140 on glass-only pane with the old `frame[3]` rim, then **1,140 -> 0** (0 / 0 / 0
-  across front / rear / side; 15,583 -> 0 even at 0-cell slack) once `HostWindow.rim` measures
-  `HostWindow.glass` (#629, below).
+  across front / rear / side; `15,583 -> 0` at `1e-9 m` float-noise tolerance) once
+  `HostWindow.rim` measures `HostWindow.glass` (#629, below).
 - **Roster (2,733 windows, 691 cars):** dropped triangles fall for windscreens (26,529 ->
   12,229, median 4.9% -> 1.4%), rear (15,737 -> 6,264, 4.3% -> 0.5%), and side (15,635 ->
   8,001, 3.1% -> 0.0%). Overhang matches vanilla (p99 10–12 mm, max 114 mm).
@@ -352,19 +353,24 @@ on `HostWindow.frame[3]` included the vanilla window's own overhanging crack/sha
 `HostWindow.glass`; e.g. donor `139`: `0.249 m²` vs `0.770 m²`), whereas a converted window's
 rim `_Rim(pane)` is measured on its glass alone. Because the donor rim was inflated outward
 around overhanging shards, `_carry` pulled rim-rooted shards inward into open glass (on own
-glass across all 141 front donors: 68/141 shifted >= 20 mm inward, 25/141 >= 40 mm, median
-19.5 mm, p90 50.3 mm, max 80.0 mm on car 179; e.g. `MAZ_RX7_90` matching donor `139`, pulling
-`piece[5]` 66.2 mm downward into open sky and `piece[0]` 32.6 mm above the wipers).
+glass across all 141 front donors: 68/141 shifted >= 20 mm, 25/141 >= 40 mm, absolute centroid
+displacement p50 `19.5 mm`, p90 `50.3 mm`, max `80.0 mm` on car `179`; radial inward
+displacement p50 `14.4 mm`, p90 `44.3 mm`, max `80.0 mm`; e.g. `MAZ_RX7_90` matching donor
+`139`, pulling `piece[5]` 66.2 mm downward into open sky and `piece[0]` 32.6 mm above the
+wipers).
 
 **Rule (`HostWindow.rim`, `donor_library`, `DONOR_CACHE_VERSION = 2`):** Build `HostWindow.rim`
-from `HostWindow.glass` (smear + same-record exterior glass, falling back to `frame[3]` only
-when neither exists, as on 2/527 vanilla windows) and pass each car's exterior VEHC entry into
-`host_windows` during `donor_library`'s cold build as well as `load(car, s9)`.
+from `HostWindow.glass` (smear + same-record exterior glass; 516/527 donors have exterior glass,
+falling back to `frame[3]` only when neither exists, on `231 (0, 0)` rear and `278 (7, 9)`
+side) and pass each car's exterior VEHC entry into `host_windows` during `donor_library`'s cold
+build as well as `load(car, s9)`.
 
 - **Identity test (all 150 vanilla interiors, 527 single-pane donor windows, 215,734 tris onto
   own `HostWindow.glass`):** dropped triangles fall `1,140` (`542` front / `278` rear / `320`
-  side) -> **`0 / 0 / 0`** (0-cell slack: `15,583 -> 0`); front shard-piece max inward shift
-  falls `p50 19.5 / p90 50.3 / max 80.0 mm` -> **`0.0 mm`**.
+  side) -> **`0 / 0 / 0`** (at `1e-9 m` float-noise tolerance: `15,583 -> 0`; literal `0.0`
+  tolerance triggers IEEE rounding noise); front shard-piece max absolute centroid displacement
+  falls `p50 19.5 / p90 50.3 / max 80.0 mm` (radial inward `14.4 / 44.3 / 80.0 mm`) ->
+  **`0.0 mm`**.
 - **Held-out check (all 527 vanilla windows, port-like target `HostWindow.glass`):**
   - Partner ranking (UV-multiset bands): 80–100% (`n = 386`, chance `6.1%`) top-1 rises
     `40.9% -> 45.3%` (median rank `1.44% -> 0.79%`); 50–80% (`n = 97`, chance `23.9%`)
@@ -373,14 +379,22 @@ when neither exists, as on 2/527 vanilla windows) and pass each car's exterior V
     falls `p50 14.9 -> 12.2 mm`, `p90 41.7 -> 40.5 mm`; per-window drop rate `p50 0.00% ->
     0.00%`, `p90 9.43% -> 9.23%` (total dropped `2.61% -> 2.98%` as shards sit at the true rim
     instead of pulled inward away from it).
-- **Roster survey (710 cached cars, 3,708 windows; `frame[3]` rim -> `HostWindow.glass` rim):**
-  1,015 windows (27.4%) change donor (`343/712` front, `229/595` rear, `443/2,401` side).
-  - Windscreen shard inward pull (`donor_max_past - placed_max_past`): `p50 8.9 -> 4.0 mm`,
-    `p90 40.4 -> 12.8 mm`, `max 76.0 -> 33.6 mm`, windows >= 20 mm **`244 -> 22`** (-91%);
-    mismatch RMS `p50 22.2 -> 20.6 mm`, `p90 55.6 -> 52.9 mm`.
-  - Rear shard inward pull: `p50 7.5 -> 2.6 mm`, `p90 23.2 -> 11.9 mm`, `max 61.7 -> 36.3 mm`,
-    windows >= 20 mm **`103 -> 20`** (-81%).
-  - Side shard inward pull: `p90 4.5 -> 3.4 mm`.
+- **Roster survey (710 cached cars, 2,750 windows using converter `Placement` `(-x, y, -z)` and
+  `load_car` body filtering; verified 27/27 exact window & donor match across the 7 built cars;
+  `frame[3]` rim -> `HostWindow.glass` rim):**
+  1,041 windows (37.9%) change donor (`342/697` front, `240/609` rear, `459/1,444` side).
+  - Windscreen shard inward pull (`donor_max_past - placed_max_past`): `p50 9.0 -> 4.1 mm`,
+    `p90 40.5 -> 13.3 mm`, `max 76.0 -> 33.6 mm`, windows >= 20 mm **`242 -> 22`** (-91%);
+    mismatch RMS `p50 21.9 -> 20.4 mm`, `p90 49.8 -> 49.5 mm`; dropped tris `3.03% -> 4.28%`.
+  - Rear shard inward pull: `p50 7.5 -> 2.5 mm`, `p90 22.9 -> 12.0 mm`, `max 61.7 -> 36.3 mm`,
+    windows >= 20 mm **`105 -> 21`** (-80%); mismatch RMS `p50 23.5 -> 23.6 mm`.
+  - Side shard inward pull: `p50 0.9 -> 0.0 mm`, `p90 6.2 -> 3.6 mm`, `max 29.4 -> 17.1 mm`,
+    windows >= 20 mm **`16 -> 0`** (-100%); mismatch RMS `p50 12.7 -> 12.4 mm`; dropped tris
+    `3.29% -> 3.22%`.
+  - Notable per-car regressions from donor re-ranking: `AST_Rapide_10` (`249 -> 135`, pull
+    `0.0 -> 29.4 mm`), `HOL_HSVw427_09` (`143 -> 135`, pull `4.5 -> 30.6 mm`), and Citroën DS3
+    (`CIT_DS3_11` / `CIT_DS3Racing_11`, `128 -> 179`, dropped `2/508 -> 121/689` while inward
+    pull falls `38.5 -> 8.9 mm`).
 - **In-game verification (`-Vm -GlassLadder`, `vm1-20261218-012600` before vs
   `vm1-20261218-013038` after):** `MAZ_RX7_90` (donor `139 -> 147`, pull `46.1 -> 2.1 mm`)
   and `FOR_Fiesta_09` (same donor `179 -> 179`, pull `74.7 -> 4.9 mm`) both root their top-right
@@ -472,4 +486,3 @@ Common parameters: `g_hSpecularIntensity`, `g_hSpecularPower`, `g_shadowCastOffs
    at spawn.
 2. Meaning of the per-submodel `u32` list after the UID list in `MODL`.
 3. `MARH` fields besides the technique hash, and pass mapping per technique.
-4. Donor rim measurement on glass-only pane for identity overhang (#629).
