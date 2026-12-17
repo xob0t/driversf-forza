@@ -384,3 +384,68 @@ def test_seamless_respects_short_max_seconds():
     # Very short cap (below XMA2 margin + 2*xf + block) still never exceeds cap
     tiny = es.seamless(sig, rate, max_seconds=0.01)
     assert len(tiny) <= int(0.01 * rate)
+
+
+def test_ima_lookahead_tracks_interior_pulses_without_trading_block_or_wrap_error():
+    pulse = np.zeros(2 * wb.BLOCK_SAMPLES, dtype=np.int64)
+    pulse[32:36] = [2500, 15000, 27000, 25000]
+    pulse[36:48] = 20000
+    rng = np.random.default_rng(571)
+    noise = rng.integers(-32768, 32768, size=wb.BLOCK_SAMPLES * 10)
+    noise[1:3] = [-32768, 32767]  # beyond even the largest index's range
+    sounds = [pulse, [], -pulse, noise, np.zeros_like(pulse)]
+    baseline = wb.encode_ima_many(sounds)
+    improved = wb.encode_ima_many(sounds, lookahead=True)
+    assert improved == [wb.encode_ima_many([s], lookahead=True)[0] for s in sounds]
+    for samples, before, after in zip(sounds, baseline, improved):
+        assert len(before) == len(after)
+        if not len(samples):
+            continue
+        old, new = (wb.decode_ima_arrays(data)[0] for data in (before, after))
+        assert np.array_equal(new[:: wb.BLOCK_SAMPLES], samples[:: wb.BLOCK_SAMPLES])
+        assert abs(new[-1] - new[0]) <= abs(old[-1] - old[0])
+        a, b = ((pcm - samples).reshape(-1, wb.BLOCK_SAMPLES) for pcm in (old, new))
+        assert np.all((b * b).sum(axis=1) <= (a * a).sum(axis=1))
+        assert np.all(np.abs(b).max(axis=1) <= np.abs(a).max(axis=1))
+        if samples is pulse:
+            assert np.abs(b).max() < np.abs(a).max()
+    assert improved[-1] == baseline[-1]
+
+
+def test_idle_ht_overlap_ends_before_recording_rpm_and_preserves_next_handoff():
+    sbak, vsvh = _synthetic_bank_with_ai()
+    pcm = np.sin(2 * np.pi * 125 * np.arange(1024) / es.RATE)
+    # FH1 RX-7 exhaust, and the Pantera case where even the zero-cent
+    # crossing lies *outside* the audible range of the first recording.
+    for first, start, end, second in ((1000, 799, 1000, 1185), (1520, 962, 1084, 1635)):
+        loops = [
+            es.ForzaLoop("idle", first, 500, end, 1, es.RATE, pcm, ht_order=0),
+            es.ForzaLoop("next", second, start, 2100, 1, es.RATE, pcm, ht_order=1),
+            es.ForzaLoop("mid", 3200, 2000, 4600, 1, es.RATE, pcm, ht_order=2),
+            es.ForzaLoop("high", 6000, 4500, 12000, 1, es.RATE, pcm, ht_order=3),
+        ]
+        forza = {
+            "idle": 800,
+            "redline": 6000,
+            "et": "test_ET.xml",
+            "emissions": {"Exhaust": {"ht": "E.xml", "bank": "E.fsb", "loops": loops}},
+        }
+        sound = es.build_sound(sbak, vsvh, forza, namespace=5, reserved=set(), tag="test")
+        bank = wb.Bank.parse(sound.sbak)
+        assert not bank.validate()
+        assert sound.report["curves"]["idle_overlap"] == 3
+        assert sound.report["pitch_error"]["detune"] == 0
+        for rows in es.slot_curves(bank, sound.vsvh).values():
+            assert [round(s.recording) for s, _, _ in rows] == [first, second, 3200, 6000]
+            left, right, third = [xf for _, _, xf in rows[:3]]
+            assert left[1:] == [(start, 255.0, 4), (end, 0.0, 9)]
+            assert right[:2] == [(start, 0.0, 1), (end, 255.0, 9)]
+            assert es.curve_at(right, (end + second) / 2) == 255
+            assert right[2][0] == third[0][0]
+            assert right[3][0] == third[1][0]
+        # Muted or skipped HT neighbours, and synthetic splits, must not
+        # inherit the overlap of the original pair.
+        for order in (4, None):
+            loops[1].ht_order = order
+            assert es._idle_overlap(loops, 800) is None
+        assert not es._idle_curves(es.loop_sets(bank, sound.vsvh)["B"], (start, end), {})
