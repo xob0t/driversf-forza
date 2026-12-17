@@ -27,12 +27,15 @@ const real = (p) => fs.realpathSync.native(p);
 const gameDir = process.env.DSF_GAME_DIR;
 if (!gameDir) throw new Error("DSF_GAME_DIR is not set");
 
+const accelDir = path.join(repo, "out", "accel");
+const hasAccelDir = fs.existsSync(accelDir);
 const mounts = [
   ["/repo/src", path.join(repo, "src")],
   ["/repo/tools", path.join(repo, "tools")],
   ["/repo/research", path.join(repo, "research")],
   ["/repo/out/db", path.join(repo, "out", "db")],
   ["/repo/out/lua-src", path.join(repo, "out", "lua-src")], // host_select's vehiclestats.lua (dsff game_data prepare)
+  ...(hasAccelDir ? [["/repo/out/accel", accelDir]] : []),
   ["/repo/out/cache", path.resolve(args.cache)],
   ["/repo/out/vanilla", real(path.join(repo, "out", "vanilla"))],
   ["/assets", real(path.join(repo, "assets"))],
@@ -95,6 +98,21 @@ for (const [g, h] of mounts) {
   FS.mkdirTree(g);
   FS.mount(NODEFS, { root: h }, g);
 }
+const accelSo = "/repo/out/accel/dsff_accel.so";
+const accelDisabled = process.env.DSFFORZA_NO_ACCEL === "1";
+if (!accelDisabled && hasAccelDir && fs.existsSync(path.join(accelDir, "dsff_accel.so"))) {
+  await py._module.loadDynamicLibrary(accelSo, {
+    loadAsync: true,
+    global: false,
+    nodelete: true,
+    fs: FS,
+  });
+}
+const forwardedEnv = Object.fromEntries(
+  ["DSFFORZA_NO_ACCEL", "DSFFORZA_REQUIRE_ACCEL", "DSFFORZA_ACCEL_PATH"]
+    .filter((k) => process.env[k] !== undefined)
+    .map((k) => [k, process.env[k]]),
+);
 // Count the bytes read from each mounted file (mmap reads through stream_ops.read too).
 const bytesRead = new Map();
 const read = NODEFS.stream_ops.read;
@@ -112,7 +130,8 @@ const convertStarted = performance.now();
 let code;
 try {
   code = py.runPython(`
-import sys
+import os, sys
+os.environ.update(${JSON.stringify(forwardedEnv)})
 sys.path.insert(0, "/repo/tools/web-builder")
 import web_worker
 ${args.gui ? `web_worker.gui("/build", "/work/gui", ${JSON.stringify(guestJob.isos)})` : 'web_worker.main("/work/job.json")'}

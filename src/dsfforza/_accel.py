@@ -1,8 +1,10 @@
-"""Optional native x64 accelerator DLL (`dsff_accel.dll`, built by `tools/accel/build.ps1`).
+"""Optional native accelerator (`dsff_accel.dll` on 64-bit Windows, `dsff_accel.so` on Emscripten wasm32).
 
-Every kernel matches the pure-Python/NumPy implementation bit-for-bit under MSVC `/fp:precise`.
-If the DLL is missing, wrong architecture, ABI-mismatched, or disabled via `DSFFORZA_NO_ACCEL=1`,
-`load()` returns `None` and callers fall back transparently to Python/NumPy.
+Built by `tools/accel/build.ps1` (MSVC x64) or `tools/accel/build-wasm.ps1` / `build-wasm.sh`
+(Emscripten 5.0.3 SIDE_MODULE). Every kernel matches the pure-Python/NumPy implementation
+bit-for-bit under strict IEEE-754 semantics (`/fp:precise` or `-fno-fast-math -ffp-contract=off`).
+If the library is missing, wrong architecture, ABI-mismatched, or disabled via
+`DSFFORZA_NO_ACCEL=1`, `load()` returns `None` and callers fall back transparently to Python/NumPy.
 """
 
 from __future__ import annotations
@@ -11,7 +13,9 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,9 +60,32 @@ class AccelStatus:
         return self.state == "loaded"
 
 
+def _is_emscripten() -> bool:
+    return sys.platform == "emscripten"
+
+
+def _is_supported_platform() -> bool:
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    return (sys.platform == "win32" and ptr_size == 8) or (sys.platform == "emscripten" and ptr_size == 4)
+
+
+def _runtime_emscripten_platform() -> str | None:
+    if not _is_emscripten():
+        return None
+    plat = sysconfig.get_platform()
+    m = re.match(r"^emscripten[-_](\d+)[._](\d+)[._](\d+)\b", plat)
+    if not m:
+        return None
+    return f"emscripten_{m.group(1)}_{m.group(2)}_{m.group(3)}"
+
+
+def _default_lib_name() -> str:
+    return "dsff_accel.so" if _is_emscripten() else "dsff_accel.dll"
+
+
 def _display_path(path: Path | None, repo: Path | None = None) -> str:
     if path is None:
-        return "dsff_accel.dll"
+        return _default_lib_name()
     root = REPO if repo is None else Path(repo)
     try:
         return str(path.resolve().relative_to(root.resolve()))
@@ -81,8 +108,8 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
-def sources_digest(source: Path | None = None) -> str:
-    """SHA-256 digest of `tools/accel/src` (skipping dot-files/dirs) and `build.ps1`, LF-normalized."""
+def sources_digest(source: Path | None = None, *, wasm: bool = False) -> str:
+    """SHA-256 digest of `tools/accel/src` (skipping dot-files/dirs) and its build script(s), LF-normalized."""
     root = (REPO / "tools" / "accel") if source is None else Path(source)
     digest = hashlib.sha256()
     src_dir = root / "src"
@@ -94,7 +121,8 @@ def sources_digest(source: Path | None = None) -> str:
         ),
         key=lambda p: p.relative_to(root).as_posix(),
     )
-    files = [*src_files, root / "build.ps1"]
+    scripts = [root / "build-wasm.ps1", root / "build-wasm.sh"] if wasm else [root / "build.ps1"]
+    files = [*src_files, *scripts]
     for path in files:
         if not path.is_file():
             continue
@@ -104,12 +132,14 @@ def sources_digest(source: Path | None = None) -> str:
 
 
 def stamp_path(dll: Path) -> Path:
-    """`dsff_accel.build.json` beside the accelerator DLL: sources digest, file hash and ABI."""
-    return Path(dll).with_name("dsff_accel.build.json")
+    """Build stamp beside the accelerator library: `dsff_accel.build.json` (DLL) or `dsff_accel.wasm.build.json` (WASM)."""
+    path = Path(dll)
+    name = "dsff_accel.wasm.build.json" if path.suffix.lower() == ".so" else "dsff_accel.build.json"
+    return path.with_name(name)
 
 
 def read_stamp(dll: Path) -> dict | None:
-    """Read `dsff_accel.build.json` as a dict, or None when missing/corrupt/non-dict."""
+    """Read the accelerator build stamp JSON as a dict, or None when missing/corrupt/non-dict."""
     try:
         data = json.loads(stamp_path(dll).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -124,20 +154,22 @@ def check_stamp(
     repo: Path | None = None,
     abi_ok: bool | None = None,
 ) -> tuple[str, str]:
-    """Validate `dll` against its `dsff_accel.build.json` stamp.
+    """Validate `dll` against its build stamp (`dsff_accel.build.json` or `dsff_accel.wasm.build.json`).
 
     Returns `(state, detail)` where `state` is one of:
     - `"missing"`: `dll` does not exist
-    - `"unverified"`: `dsff_accel.build.json` is absent
+    - `"unverified"`: build stamp JSON is absent
     - `"invalid"`: `abi_ok is False`, stamp JSON is corrupt/non-dict, or stamp ABI != `ABI_VERSION`
-    - `"stale"`: DLL SHA-256 differs from stamp, or (in a checkout) `sources` differs from `tools/accel`
-    - `"current"`: stamp matches DLL SHA-256, `ABI_VERSION`, and (in a checkout) `tools/accel` sources
+    - `"stale"`: SHA-256 differs from stamp, platform differs on Emscripten, or (in a checkout) `sources` differs
+    - `"current"`: stamp matches SHA-256, `ABI_VERSION`, platform (on Emscripten), and (in a checkout) `tools/accel` sources
     """
     dll = Path(dll)
+    is_wasm = dll.suffix.lower() == ".so"
+    label = "WASM module" if is_wasm else "DLL"
     if not dll.is_file():
         return "missing", f"not found at {_display_path(dll, repo)}"
     if abi_ok is False:
-        return "invalid", "DLL failed ABI/load check"
+        return "invalid", f"{label} failed ABI/load check"
     sp = stamp_path(dll)
     if not sp.is_file():
         return "unverified", f"missing {sp.name}"
@@ -148,11 +180,16 @@ def check_stamp(
         return "invalid", f"stamp ABI {stamp.get('abi')!r} != expected {ABI_VERSION}"
     stamp_sha = stamp.get("sha256")
     if not isinstance(stamp_sha, str) or stamp_sha.upper() != sha256_file(dll):
-        return "stale", f"DLL SHA-256 does not match {sp.name}"
+        return "stale", f"{label} SHA-256 does not match {sp.name}"
+    if is_wasm and _is_emscripten():
+        stamp_plat = stamp.get("platform")
+        rt_plat = _runtime_emscripten_platform()
+        if isinstance(stamp_plat, str) and stamp_plat and rt_plat is not None and stamp_plat != rt_plat:
+            return "stale", f"stamp platform {stamp_plat!r} != runtime {rt_plat!r}"
     if digest is None and repo is not None and is_checkout(repo):
         accel_src = Path(repo) / "tools" / "accel"
         if (accel_src / "src").is_dir():
-            digest = sources_digest(accel_src)
+            digest = sources_digest(accel_src, wasm=is_wasm)
     if digest is not None and stamp.get("sources") != digest:
         return "stale", "does not match tools/accel sources"
     return "current", ""
@@ -197,9 +234,13 @@ def reset() -> None:
 
 
 def _dll_candidates() -> tuple[Path, ...]:
+    override = os.environ.get("DSFFORZA_ACCEL_PATH")
+    if override:
+        return (Path(override),)
+    name = _default_lib_name()
     return (
-        REPO / "out" / "accel" / "dsff_accel.dll",
-        REPO / "plugin" / "dsff_accel.dll",
+        REPO / "out" / "accel" / name,
+        REPO / "plugin" / name,
     )
 
 
@@ -694,12 +735,12 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 def _try_load_dll(path: Path, *, unload: bool) -> tuple[ctypes.CDLL | None, AccelStatus]:
     """Attempt to load `path`, verify its ABI version and exports, and optionally unload it."""
-    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+    if not _is_supported_platform():
         bits = ctypes.sizeof(ctypes.c_void_p) * 8
         return None, AccelStatus(
             state="wrong-arch",
             path=path,
-            detail=f"requires 64-bit Windows (got {sys.platform} {bits}-bit)",
+            detail=f"requires 64-bit Windows or Emscripten wasm32 (got {sys.platform} {bits}-bit)",
         )
     if not path.is_file():
         return None, AccelStatus(state="missing", path=path, detail=f"not found at {_display_path(path)}")
@@ -738,11 +779,14 @@ def probe_dll(path: Path) -> AccelStatus:
 
 
 def _resolve() -> None:
-    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+    if not _is_supported_platform():
         bits = ctypes.sizeof(ctypes.c_void_p) * 8
         _CACHE.append(None)
         _STATUS.append(
-            AccelStatus(state="wrong-arch", detail=f"requires 64-bit Windows (got {sys.platform} {bits}-bit)")
+            AccelStatus(
+                state="wrong-arch",
+                detail=f"requires 64-bit Windows or Emscripten wasm32 (got {sys.platform} {bits}-bit)",
+            )
         )
         return
     candidates = _dll_candidates()
@@ -802,6 +846,10 @@ def status() -> AccelStatus:
 
 
 def _guidance(repo: Path | None, *, verb: str = "Build") -> str:
+    if _is_emscripten():
+        if is_checkout(repo):
+            return f"{verb} it with tools/accel/build-wasm.ps1 (or build-wasm.sh)"
+        return "Ensure plugin/dsff_accel.so is mounted alongside the web builder."
     if is_checkout(repo):
         return rf"{verb} it with .\tools\accel\build.ps1"
     return r"Check your antivirus quarantine for plugin\dsff_accel.dll or unzip the release archive again."
@@ -812,13 +860,24 @@ def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str |
     st = status() if st is None else st
     if st.state in ("loaded", "disabled"):
         return None
+    lib_name = _default_lib_name()
     if st.state == "wrong-arch":
         return (
-            f"WARNING: native accelerator (dsff_accel.dll) is not active ({st.detail}); "
+            f"WARNING: native accelerator ({lib_name}) is not active ({st.detail}); "
             "falling back to pure Python (~5x slower)."
         )
     if st.state == "stale":
         loc = _display_path(st.path, repo)
+        if _is_emscripten():
+            if is_checkout(repo):
+                return (
+                    f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
+                    "rebuild it with tools/accel/build-wasm.ps1 (or build-wasm.sh)"
+                )
+            return (
+                f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
+                "refresh plugin/dsff_accel.so and plugin/dsff_accel.wasm.build.json."
+            )
         if is_checkout(repo):
             return (
                 f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
@@ -830,18 +889,18 @@ def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str |
         )
     if st.state == "abi-mismatch":
         return (
-            f"WARNING: native accelerator (dsff_accel.dll) is not active "
+            f"WARNING: native accelerator ({lib_name}) is not active "
             f"({_display_path(st.path, repo)}: {st.detail}); falling back to pure Python (~5x slower). "
             f"{_guidance(repo, verb='Rebuild')}"
         )
     if st.state == "load-error":
         return (
-            f"WARNING: native accelerator (dsff_accel.dll) is not active "
+            f"WARNING: native accelerator ({lib_name}) is not active "
             f"(failed to load {_display_path(st.path, repo)}: {st.detail}); falling back to pure Python (~5x slower). "
             f"{_guidance(repo, verb='Rebuild')}"
         )
     return (
-        f"WARNING: native accelerator (dsff_accel.dll) is not active ({st.detail}); "
+        f"WARNING: native accelerator ({lib_name}) is not active ({st.detail}); "
         f"falling back to pure Python (~5x slower). {_guidance(repo, verb='Build')}"
     )
 
@@ -970,7 +1029,7 @@ def triangles_cells(height: int, width: int, pts: np.ndarray):
             lib.dsff_accel_free(rows_p.value)
         if cols_p.value:
             lib.dsff_accel_free(cols_p.value)
-    return rows, cols, offsets
+    return rows, cols, offsets.astype(np.intp, copy=False)
 
 
 def texels_many(uv_px: np.ndarray):
@@ -1003,7 +1062,7 @@ def texels_many(uv_px: np.ndarray):
         for p in (ix_p, iy_p, bary_p):
             if p.value:
                 lib.dsff_accel_free(p.value)
-    return ix, iy, bary, offsets
+    return ix, iy, bary, offsets.astype(np.intp, copy=False)
 
 
 def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_margin: float):
@@ -1038,8 +1097,8 @@ def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_
         )
         if hits < 0:
             raise MemoryError("dsff_lenses_intersect allocation failed")
-        ri = _take_array(ri_p.value or 0, hits, np.intp)
-        ti = _take_array(ti_p.value or 0, hits, np.intp)
+        ri = _take_array(ri_p.value or 0, hits, np.int64).astype(np.intp, copy=False)
+        ti = _take_array(ti_p.value or 0, hits, np.int64).astype(np.intp, copy=False)
         ts = _take_array(t_p.value or 0, hits, np.float64)
         us = _take_array(u_p.value or 0, hits, np.float64)
         vs = _take_array(v_p.value or 0, hits, np.float64)
@@ -1934,7 +1993,7 @@ def triangles_texels(image: np.ndarray, pts: np.ndarray):
     finally:
         if out_p.value:
             lib.dsff_accel_free(out_p.value)
-    return raw, offsets
+    return raw, offsets.astype(np.intp, copy=False)
 
 
 def single_link(points, gap: float) -> np.ndarray | None:
