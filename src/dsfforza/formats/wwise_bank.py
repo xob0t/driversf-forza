@@ -391,8 +391,67 @@ def encode_ima(samples: list[int]) -> bytes:
     return encode_ima_many([samples])[0]
 
 
-def encode_ima_many(sounds: list) -> list[bytes]:
-    """encode_ima for each of `sounds`, with the same bytes.
+def _pack_blocks(x, starts):
+    import numpy as np
+
+    nibs, _, _ = _encode_blocks(x, starts)
+    out = np.zeros((len(x), BLOCK), dtype=np.uint8)
+    out[:, :2] = x[:, :1].astype("<i2").view(np.uint8)
+    out[:, 2] = starts
+    out[:, 4:] = nibs[:, 0::2] | (nibs[:, 1::2] << 4)
+    return out
+
+
+def _lookahead_blocks(x, blocks, lengths):
+    """Try a second IMA path that builds step size *before* a steep edge.
+
+    At index i the largest representable delta is _DIFF[i][7]. Work backwards
+    from the PCM slopes: one nibble can raise the index by at most INDEX_ADJ[7].
+    These are requirements for tracking the input slopes, not exact predictions
+    of the decoder (which also carries quantization error). Check both paths
+    against the real decoder before replacing any block.
+    """
+    import numpy as np
+
+    diff, steps, adjust = np.asarray(_DIFF), np.asarray(STEPS), np.asarray(INDEX_ADJ)
+    slopes = np.abs(np.diff(x, axis=1))
+    need = np.searchsorted(diff[:, -1], slopes).clip(max=len(steps) - 1)
+    for i in range(need.shape[1] - 2, -1, -1):
+        need[:, i] = np.maximum(need[:, i], need[:, i + 1] - adjust[-1])
+
+    trial = blocks.copy()
+    idx = np.maximum(blocks[:, 2], need[:, 0])
+    trial[:, 2] = idx
+    pred = x[:, 0]
+    for i in range(1, BLOCK_SAMPLES):
+        delta = x[:, i] - pred
+        mag = np.minimum(7, np.abs(delta) * 4 // steps[idx])
+        if i < BLOCK_SAMPLES - 1:
+            # Smallest magnitude whose index adjustment reaches the next slope.
+            required = np.searchsorted(adjust, need[:, i] - idx)
+            mag = np.maximum(mag, np.where(need[:, i] == 0, 0, required))
+        change = diff[idx, mag]
+        pred = np.clip(pred + np.where(delta < 0, -change, change), -32768, 32767)
+        idx = np.clip(idx + adjust[mag], 0, len(steps) - 1)
+        nib = (mag | ((delta < 0) * 8)).astype(np.uint8)
+        byte = 4 + (i - 1) // 2
+        if i % 2:
+            trial[:, byte] = nib
+        else:
+            trial[:, byte] |= nib << 4
+
+    old, new = (decode_ima_arrays(b.tobytes())[0].reshape(x.shape) for b in (blocks, trial))
+    a, b = old - x, new - x
+    better = ((b * b).sum(axis=1) < (a * a).sum(axis=1)) & (np.abs(b).max(axis=1) <= np.abs(a).max(axis=1))
+    # The first predictor is exact. Don't trade a cleaner block for a bigger loop step.
+    ends = np.cumsum(lengths)[np.asarray(lengths) > 0]
+    first = x[np.r_[0, ends[:-1]], 0]
+    better[ends - 1] &= np.abs(new[ends - 1, -1] - first) <= np.abs(old[ends - 1, -1] - first)
+    blocks[better] = trial[better]
+
+
+def encode_ima_many(sounds: list, *, lookahead: bool = False) -> list[bytes]:
+    """encode_ima for each of `sounds`, optionally refining engine loops with _lookahead_blocks.
 
     The loop is sequential: a block's candidates are _NEAR[the index the best
     candidate of the block before ended at]. But a block's best end index
@@ -467,11 +526,9 @@ def encode_ima_many(sounds: list) -> list[bytes]:
                     best = (end, err, c)
             idx = best[0]
             starts[b] = best[2]
-    nibs, _, _ = _encode_blocks(x, starts)
-    out = np.zeros((count, BLOCK), dtype=np.uint8)
-    out[:, :2] = x[:, :1].astype("<i2").view(np.uint8)
-    out[:, 2] = starts
-    out[:, 4:] = nibs[:, 0::2] | (nibs[:, 1::2] << 4)
+    out = _pack_blocks(x, starts)
+    if lookahead:
+        _lookahead_blocks(x, out, lengths)
     data = out.tobytes()
     bounds = np.cumsum([0, *lengths]) * BLOCK
     return [data[bounds[i] : bounds[i + 1]] for i in range(len(sounds))]

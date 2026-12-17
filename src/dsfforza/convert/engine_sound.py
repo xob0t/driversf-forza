@@ -20,7 +20,8 @@ layers, load and speed RTPCs) and replaces the loops of both sets:
    blocks, scaled to the template set's loudness and encoded to Wwise IMA ADPCM.
 3. Crossfade and other vehicle_rpm curves are warped from the template's rpm
    points (its loops' recording rpms) to the Forza ones, so each crossfade peaks
-   at its loop's Forza recording rpm, as vanilla's do. The pitch curves are
+   at its loop's Forza recording rpm, as vanilla's do. When the idle recording
+   already ends there, use its HT overlap with the next loop. The pitch curves are
    1200*log2(rpm / Forza recording rpm) on x points the loops of a crossfade layer
    share (shared_grid), so loops heard together stay in tune with each other, as
    in every vanilla set. VSVH+94/+98 become the ET's audio idle/redline, and
@@ -580,6 +581,7 @@ class ForzaLoop:
     volume: float
     rate: int
     pcm: np.ndarray  # float, channel 0, -1..1
+    ht_order: int | None = None  # position in the HT group before dropping muted/missing loops
 
 
 def read_wav(path: Path) -> tuple[np.ndarray, int]:
@@ -807,7 +809,8 @@ def forza_engine(
             wavs = _decoded(fsb_path, fsb, folder / Path(ht.bank).stem, vgm)
             by_index = {int(w.name.split("_", 1)[0]): w for w in wavs}
             group = EMISSION_GROUP[emission]
-            matched = [lp for lp in ht.loops if lp.group == group and lp.index in by_index]
+            group_loops = (lp for lp in ht.loops if lp.group == group)
+            matched = [(order, lp) for order, lp in enumerate(group_loops) if lp.index in by_index]
             loops = [
                 ForzaLoop(
                     fsb.subsongs[lp.index].name,
@@ -816,8 +819,9 @@ def forza_engine(
                     lp.rpm_max,
                     lp.volume,
                     *read_wav(by_index[lp.index])[::-1],
+                    ht_order=order,
                 )
-                for lp in matched
+                for order, lp in matched
                 if lp.volume > 0
             ]
             if not loops:
@@ -1208,6 +1212,41 @@ def _apply_slot0_rpm_min(
     return True
 
 
+def _idle_overlap(chosen: list[ForzaLoop], idle: float) -> tuple[int, int] | None:
+    """An idle loop whose entire DSF fade would play past its HT limit.
+
+    FH1 0x82bc4f00..0x82bc4fdc: loop 0 fades from loop 1's rpm_min to its
+    own rpm_max. Only use that interval with the actual neighbouring pair.
+    A skipped recording or a synthetic gap split needs the DSF handoff.
+    """
+    if len(chosen) < 2 or (chosen[0].ht_order, chosen[1].ht_order) != (0, 1):
+        return None
+    first, second = chosen[:2]
+    if first.rpm_min <= idle and first.rpm_min < second.rpm_min < first.rpm_max <= first.rpm < second.rpm:
+        return second.rpm_min, first.rpm_max
+    return None
+
+
+def _idle_curves(slots, overlap, curves):
+    """Move just the first handoff. Preserve DSF interpolation and the next
+    handoff by holding slot 1 at full gain until its old peak. AI layers
+    missing the second recording keep their own wider crossfade."""
+    if not overlap:
+        return {}
+    pair = [next((sid for sid in s.sounds if sid in curves), None) for s in slots[:2]]
+    if None in pair:
+        return {}
+    a, b = pair
+    left, right = curves[a], curves[b]
+    start, end = overlap
+    if len(left) != 3 or len(right) != 3 or end >= right[1][0]:
+        return {}
+    return {
+        a: [left[0], (start, *left[1][1:]), (end, *left[2][1:])],
+        b: [(start, *right[0][1:]), (end, 255.0, 9), *right[1:]],  # Wwise Constant = 9
+    }
+
+
 def retune(
     bank: wb.Bank,
     vsvh: bytes,
@@ -1217,6 +1256,7 @@ def retune(
     lo_hi_new: tuple[float, float],
     span: tuple[float, float] | None = None,
     slot0_min: dict[str, float] | None = None,
+    idle_overlaps: dict[str, tuple[int, int]] | None = None,
 ) -> dict:
     """Every vehicle_rpm curve and layer crossfade but the loops' pitch warped from the
     template's rpm points to the new ones (a loop set's from its loops' recording rpms, the
@@ -1236,7 +1276,15 @@ def retune(
     owner = set_of_objects(bank, vsvh)
     sound_media = {sid: s.media for slots in sets.values() for s in slots for sid in s.sounds}
     slot0_sounds = _eligible_slot0_sounds(bank, vsvh, sets, slot0_min)
-    counts = {"pitch": 0, "warped": 0, "xfade": 0, "shared_grid": 0, "layer_vol_zeroed": 0, "slot0_rpm_min": 0}
+    counts = {
+        "pitch": 0,
+        "warped": 0,
+        "xfade": 0,
+        "shared_grid": 0,
+        "layer_vol_zeroed": 0,
+        "slot0_rpm_min": 0,
+        "idle_overlap": 0,
+    }
     pitch = []  # (Sound, its pitch curve)
     groups = []  # per rpm crossfade layer: {Sound: (a, b)}
 
@@ -1244,7 +1292,9 @@ def retune(
         return [(warp(m, x), y, i) for x, y, i in points]
 
     for o in bank.objects:
-        m = maps.get(owner.get(o.id), other)
+        name = owner.get(o.id)
+        m = maps.get(name, other)
+        resized = []
         for rt in o.info.get("rtpcs", []):
             if rt["rtpc"] == RPM and rt["param"] == 2 and o.id in sound_media:
                 pitch.append((o, rt))
@@ -1253,13 +1303,22 @@ def retune(
                 counts["warped"] += 1
         for layer in (lay for lay in o.info.get("layers", []) if lay["xfade_rtpc"] == RPM):
             group = {}
+            curves = {sid: warped(m, pts) for sid, pts, _ in layer["assoc"]}
+            overrides = _idle_curves(sets.get(name), (idle_overlaps or {}).get(name), curves)
+            counts["idle_overlap"] += int(bool(overrides))
             for child, points, at in layer["assoc"]:
-                wpts = warped(m, points)
+                wpts = overrides.get(child, curves[child])
                 counts["slot0_rpm_min"] += _apply_slot0_rpm_min(wpts, child, slot0_sounds, slot0_min)
-                bank.set_points(o, at, wpts)
+                if len(wpts) == len(points):
+                    bank.set_points(o, at, wpts)
+                else:
+                    resized.append((at, len(points), wpts))
                 counts["xfade"] += 1
                 if child in sound_media:
-                    group[child] = support(wpts)
+                    a, b = support(wpts)
+                    # Even a loop muted before R needs its 0-cent crossing:
+                    # sound_rpm uses it to identify and order the bank's slots.
+                    group[child] = (a, max(b, new_rpm[sound_media[child]]))
             groups.append(group)
             for rt in (rt for rt in layer["rtpcs"] if rt["rtpc"] == RPM):
                 if rt["param"] == 0:
@@ -1271,6 +1330,11 @@ def retune(
                 else:
                     bank.set_points(o, rt["at"], warped(m, rt["points"]))
                     counts["warped"] += 1
+        # v48 layer associations are u32 count + count * (float x, float y,
+        # u32 interpolation). Grow them last, backwards, so old offsets stay valid.
+        for at, old_count, pts in reversed(resized):
+            data = struct.pack("<I", len(pts)) + b"".join(struct.pack("<ffI", *p) for p in pts)
+            o.body = o.body[: at - 4] + data + o.body[at + 12 * old_count :]
     sizes = {o.id: len(rt["points"]) for o, rt in pitch}
     grid = {}
     for g in _pitch_groups(groups, pitch, owner):
@@ -1475,7 +1539,7 @@ def write_wav(path: Path, x: np.ndarray, rate: int = RATE) -> None:
 
 def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_bank: int) -> list[str]:
     """The new bank must be the template's hierarchy under the ID mapping: same objects
-    in the same order and sizes, same parsed fields; only curve points, Sound initial
+    in the same order and sizes apart from layer crossfade points, same parsed fields; only curve points, Sound initial
     volume, media offsets/sizes and IDs may differ."""
     m = dict(mapping)
     m[old_bank] = new.bank_id
@@ -1493,11 +1557,16 @@ def same_structure(host: wb.Bank, new: wb.Bank, mapping: dict[int, int], old_ban
             return m.get(v, v)
         return v
 
+    def fixed_size(obj):
+        return len(obj.body) - 12 * sum(
+            len(pts) for layer in obj.info.get("layers", []) for _, pts, _ in layer["assoc"]
+        )
+
     problems = []
     if len(host.objects) != len(new.objects):
         return [f"object count {len(host.objects)} -> {len(new.objects)}"]
     for a, b in zip(host.objects, new.objects):
-        if a.type != b.type or m.get(a.id) != b.id or len(a.body) != len(b.body):
+        if a.type != b.type or m.get(a.id) != b.id or fixed_size(a) != fixed_size(b):
             problems.append(f"{a.kind} {a.id:08x}: type/id/size changed")
             continue
         allow_vol = a.type == 2
@@ -1681,8 +1750,8 @@ def build_sound(
         normed = [_peak_normalize(r) for r in resampled]
         pcms = [np.clip(np.round(x * 32767), -32768, 32767).astype(int) for x in normed]
         picked[name] = (emission, loops, chosen, raw_rms, pcms)
-    # Every loop of both sets in one call (the same bytes as encode_ima one by one).
-    encoded = iter(wb.encode_ima_many([pcm for *_, pcms in picked.values() for pcm in pcms]))
+    # Check for slope overload inside IMA blocks, including away from loop boundaries.
+    encoded = iter(wb.encode_ima_many([pcm for *_, pcms in picked.values() for pcm in pcms], lookahead=True))
     decoded_rms: dict[str, list[float]] = {}
     loop_rows: dict[str, list[dict]] = {}
     for name, slots in sets.items():
@@ -1739,8 +1808,19 @@ def build_sound(
     slot0_min = {
         name: float(picked[name][2][0].rpm_min) for name in sets if not covers_idle[name] and any(covers_idle.values())
     }
+    idle_overlaps = {
+        name: overlap for name, (_, _, chosen, *_) in picked.items() if (overlap := _idle_overlap(chosen, idle))
+    }
     report["curves"] = retune(
-        bank, bytes(vsvh), sets, new_rpm, (lo_old, hi_old), (lo_new, hi_new), span, slot0_min=slot0_min or None
+        bank,
+        bytes(vsvh),
+        sets,
+        new_rpm,
+        (lo_old, hi_old),
+        (lo_new, hi_new),
+        span,
+        slot0_min=slot0_min or None,
+        idle_overlaps=idle_overlaps,
     )
     struct.pack_into("<II", vsvh, 0x94, lo_new, hi_new)
     old_type = struct.unpack_from("<I", vsvh, ENGINE_TYPE_FIELD)[0]

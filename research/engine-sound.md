@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated: 2026-12-16 (idle engine sound fixes: L3 Exhaust/Intake selection, uniform full-load volume, per-branch HT `rpm_min` cutoff, XMA2 interior loop cutting, Wwise lower-end clamp; Part of #571, Fixes #650, Fixes #548)
+Updated 2026-12-17. See “Idle handoffs and IMA pulse errors” for the RX-7 and M3 audit (#571, #461).
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -676,6 +676,116 @@ Showcase cars (`sweep_new.wav` idle RMS and idle-vs-mid dB, `B1 - B0`, `A0`/`B0`
 | `SUB_WRXSTi_11` | `-59.5 → -55.5` | `-12.8 → -12.9` | `-1.7 → -1.6` | `0.009→0.001 / 0.004→0.000` | `0.174→0.192` (`+0.9 → -0.4`) | `255` |
 | `MCL_F1_93` | `-42.1 → -34.6` | `-39.1 → -27.7` | `+21.1 → +9.6` | `0.025→0.022 / 0.015→0.007` | `0.012→0.038` (`-23.8 → -13.6`) | `255` |
 | `SMA_ForTwo_12` | `-22.3 → -18.4` | `-28.3 → -26.6` | `+1.8 → +0.0` | `0.004→0.003 / 0.007→0.004` | `0.070→0.113` (`-9.4 → -4.9`) | `255` |
+
+## Idle handoffs and IMA pulse errors (#571, #461)
+
+### The RX-7 idle interval (confirmed-static)
+
+In FH1 `0x82bc4f00..0x82bc4f34` the active interval is the HT's
+`[rpm_min, rpm_max]`. The records are 0x20 bytes each. For the first loop,
+`0x82bc4f38..0x82bc4f50` reads the next record's minimum at +0x28. For the
+second, `0x82bc4f54` reads the previous maximum at −0x10. The blend fractions
+at `0x82bc4f9c..0x82bc4fc4` use these two endpoints. The recording RPM at
++0x0c enters pitch separately at `0x82bc5008`.
+
+FH1 MAZ_RX7_97 uses the RX-8 ambient bank and `2RT2_RX7_Exh.fsb`. Its first
+two ExhaustL records give (min, sample, max) of (500, 1000, 1000) and
+(799, 1185, 1514). The old B0 fade ran from 999.79 to 1185.03, effectively
+all past the point where Forza had already finished with B0. The new B0
+and B1 transition runs from 799 to 1000. At 1000 the respective Wwise
+gains are 0 and 255. B1 then holds 255 to the original peak, preserving
+the B1/B2 transition. The DSF template still supplies interpolation shapes.
+The extra plateau point costs 12 bytes per layer (v48 association count
+followed by float x, float y, u32 interpolation). Reparse before remapping
+IDs so all reference offsets include this point.
+
+Apply this only when the idle loop covers the lower end, its maximum is
+at or below its recording RPM, and both original HT neighbours with a
+positive overlap survive in this layer. HT order precedes filtering.
+FER_F430Scuderia_07, for instance, mutes indices 1..3. Its index 4 at
+3300 RPM cannot stand in for index 1 when reading those bounds. Retain
+the 0-cent knot even if it lies beyond the audible interval, since
+`sound_rpm` uses the crossing to identify a slot. DET_Pantera_71 A0
+stops at 1084 but crosses zero at 1520.
+
+### Wwise IMA slope overload (confirmed-static, offline-checked)
+
+The 64-sample Wwise block starts with an exact predictor and a fresh
+index. In the M3 E92 B3 loop at 3279 RPM the largest error is at sample
+12114, offset 18 within a block. The normalized PCM goes from −0.187 to
+−0.055, +0.354, +0.714. The previous encoder decodes to −0.184, −0.150,
+−0.077, +0.080. Its step had shrunk during the quiet lead-in. The large
+error repeats with exhaust pulses. The loop wrap here is only 0.0023.
+
+`wwise_bank._lookahead_blocks` uses the decoder's own reachable deltas.
+At index i the largest is `(15 * STEPS[i]) >> 3`. For each PCM slope take
+the lowest index that can span it, saturating at the last table entry.
+Work backwards inside the block with `need[k] = max(need[k], need[k+1] - 8)`
+because +8 is the largest IMA index adjustment. Try an alternative path
+starting at least that high and raising each magnitude just enough to
+reach the following required index. Predictor error makes this only a
+candidate. Decode both paths and replace a block only for strictly lower
+squared error and no larger peak absolute error against the s16 input.
+On the last block also require a non-increasing absolute loop step.
+All existing accelerated kernels are unchanged.
+
+### Roster and listening (offline-checked)
+
+Local runs in `out/audit/{before,final}` used the 721 production choices
+of game, package, template, cap and VO3D (40, 42, 364), rebuilding the
+717 Forza banks against b0cea089 and this change. The Leaf, Volt, CR-Z
+and Tesla Roadster retain host audio (#497). The three additional FM4
+versions of the FH1 RX-7, E30 and E92 are outside these counts. Decode
+each SBAK WEM, compare with the same peak-normalized bank-rate PCM and
+run `render_sweep` at full load with seconds (1, 4, 0.5, 2, 0.5).
+Preview gains use straight lines between knots. These are offline
+comparisons, with no live Wwise EQ, camera mix, traffic or gear events.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Loop peak absolute error, median / p95 / maximum | .0850 / .3765 / .9750 | .0637 / .2720 / .6479 |
+| Error at sample 63 of blocks, p95 of per-loop maxima | .1769 | .1250 |
+| Median loop signal-to-noise ratio (dB) | 36.43 | 36.66 |
+| Absolute wrap ≥ .05 / maximum | 111 / .376 | 107 / .180 |
+| Player idle median / minimum (dB, A+B power) | −14.83 / −29.53 | −14.83 / −29.53 |
+| AI silent at idle / silent 50 ms sweep windows | 0 / 0 | 0 / 0 |
+| B1−B0 ≥ 5 dB / median (dB) | 99 / 1.04 | 99 / 1.04 |
+| Largest adjacent 1 RPM change in preview power (dB) | .138 | .138 |
+| Worst pitch error / within-layer detune (cents) | 12.6 / 0 | 12.6 / 0 |
+
+All 11,330 slots on all 717 cars improved in signal-to-noise ratio.
+The table compares floating PCM before s16 rounding. Two peak errors
+increased by less than one s16 unit on that scale (GUM_ApolloS_10 A6,
+LAM_MiuraP400_67 B1). No decoded wrap grew. Of the remaining 107 large
+steps, even the most extreme is at the 85.1st percentile of its own
+loop's absolute adjacent differences. A large step alone does not show
+an audible click. The largest DC offset (FOR_SVTRaptor_12 B3, −.2011)
+is present before IMA. No DC filter or gain correction was added.
+
+Only ten cars changed handoff timing, each adding 36 bytes with at
+least 0x10b90 bytes of prior NONR headroom. They are MAZ_RX7_97,
+AST_V12Zagato_12, DET_Pantera_71, FER_599XX_10, FER_FXX_05,
+MAS_MC12Corsa_08, SAL_2_S7_03, VOL_S60R_04, MER_63_SauberC9_89 and
+VW_KarmannGhia_67. Idle level moved by at most .033 dB over all cars.
+Independent vgmstream decodes matched sample for sample for the RX-7,
+E30, E92, SLS and Pantera test WEMs. wwiser read the new RX-7 bank.
+Median additional encoding time on those five cars was about 45 ms
+per bank with acceleration (three alternating trials per path).
+
+Listening to three repeats of the source and decoded loops, sweeps
+and isolated coding errors showed a much quieter tick in the E92 B3
+error track (.634 → .128 peak, 27.79 → 34.04 dB SNR). E30 B6 improved
+from .264 to .198, M3 GTR B5 from .021 to .017. FH1 RX-7 B0 improved
+from .263 to .117. Its strongly pulsing rasp at idle is in both source
+channels and remains audible. FM4's RX-7 1990, 1997 and Spirit R use
+the smoother RX-8 exhaust recording instead. Other checks included
+CHE_3_CorvetteC5R_04 A6 (worst old peak, .975 → .549), CHE_CorvetteZ06_06
+A6 (worst new peak, shared with HOL_HSVw427_09), MER_SLSAMG_11 B7
+(wrap .376 → .158), BMW_M5_12, AUD_2_SportQuattro_86, CHR_PTCruiser_04
+and MCL_MP412C_11. The latter's B2 transient is also in the decoded
+source. Whole sweeps sound much closer than the isolated errors do.
+Whether these changes resolve the driving report needs unmuted in-game
+listening. The 99 large slot-level differences remain open under #571.
 
 ## Routes, ranked
 
