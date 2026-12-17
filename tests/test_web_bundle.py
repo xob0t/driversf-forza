@@ -418,6 +418,62 @@ assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /D
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
+    def test_dds_decode_js_matches_python_dxt5_and_dxt1_bit_for_bit(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        from dsfforza.formats import dds as dds_fmt
+
+        # Build an 8x8 DXT5 DDS exercising both a0 > a1 and a0 <= a1 alpha modes and all color indices,
+        # plus an 8x8 DXT1 DDS (c0 > c1 four-color mode).
+        blocks_dxt5 = bytearray()
+        # Block 0: a0=240 > a1=20, c0=0xF800 (red) > c1=0x001F (blue), all 16 indices varied
+        blocks_dxt5 += bytes(
+            [240, 20, 0x88, 0xC6, 0xFA, 0x10, 0x53, 0x9C, 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xB1, 0x6C, 0x39]
+        )
+        # Block 1: a0=40 <= a1=200 (6-entry + 0/255 alpha mode), c0=0x07E0 <= c1=0xFFE0 (still 4-color in DXT5!)
+        blocks_dxt5 += bytes(
+            [40, 200, 0xF8, 0x8D, 0x53, 0xCA, 0x71, 0x24, 0xE0, 0x07, 0xE0, 0xFF, 0x1B, 0x4E, 0xD2, 0x87]
+        )
+        # Block 2 & 3: encoded through dds.encode_dxt5 from a synthetic gradient
+        grad = bytes((x * 37 + y * 53) & 255 for y in range(4) for x in range(8) for _ in range(1))
+        rgba_half = bytearray(8 * 4 * 4)
+        for i in range(8 * 4):
+            rgba_half[4 * i : 4 * i + 4] = [grad[i], (grad[i] * 3) & 255, (255 - grad[i]) & 255, (i * 8) & 255]
+        blocks_dxt5 += dds_fmt.encode_dxt5(rgba_half, 8, 4)
+        dxt5_dds = dds_fmt.dds_header(8, 8, 1, fourcc=b"DXT5") + bytes(blocks_dxt5)
+        w5, h5, py_rgba5 = dds_fmt.decode_dds(dxt5_dds)
+
+        rgba_full = rgba_half + rgba_half
+        dxt1_dds = dds_fmt.dds_file(rgba_full, 8, 8, mips=1, fourcc=b"DXT1")
+        w1, h1, py_rgba1 = dds_fmt.decode_dds(dxt1_dds)
+
+        dds_decode_url = (REPO / "web" / "dds-decode.js").resolve().as_uri()
+        with tempfile.TemporaryDirectory() as tmp:
+            p5 = Path(tmp) / "test5.dds"
+            p1 = Path(tmp) / "test1.dds"
+            p5.write_bytes(dxt5_dds)
+            p1.write_bytes(dxt1_dds)
+            script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {{ decodeDds }} from {json.dumps(dds_decode_url)};
+
+const d5 = decodeDds(fs.readFileSync({json.dumps(str(p5))}));
+assert.equal(d5.width, {w5});
+assert.equal(d5.height, {h5});
+assert.deepEqual(Buffer.from(d5.rgba), Buffer.from({json.dumps(py_rgba5.hex())}, "hex"));
+
+const d1 = decodeDds(fs.readFileSync({json.dumps(str(p1))}));
+assert.equal(d1.width, {w1});
+assert.equal(d1.height, {h1});
+assert.deepEqual(Buffer.from(d1.rgba), Buffer.from({json.dumps(py_rgba1.hex())}, "hex"));
+"""
+            res = subprocess.run(
+                [node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

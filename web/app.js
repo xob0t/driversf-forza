@@ -16,6 +16,7 @@ import {
   checkGameRuntime,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
+import { ddsFileToObjectUrl } from "./dds-decode.js";
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
 
@@ -103,9 +104,18 @@ const state = {
   building: false,
   cancelRequested: false,
   busy: false,
+  checklistBusy: false,
   accelerated: false,
   status: "",
   source: "",
+  viewMode: (() => {
+    try {
+      return localStorage.getItem("dsfforza.viewMode") === "list" ? "list" : "grid";
+    } catch {
+      return "grid";
+    }
+  })(),
+  carThumbs: new Map(), // key -> { stamp, url } | { stamp, missing: true }
   wakeLock: null,
   overlayBlob: null,
   thumbUrls: [],
@@ -160,6 +170,10 @@ const dom = {
   discoverProgress: $("discover-progress"),
   discoverProgressText: $("discover-progress-text"),
   chkHead: $("chk-head"),
+  viewMode: $("view-mode"),
+  rosterView: $("roster-view"),
+  rosterGrid: $("roster-grid"),
+  rosterTable: $("roster-table"),
   rosterTbody: $("roster-tbody"),
 
   buildProgress: $("build-progress"),
@@ -381,11 +395,13 @@ function renderSources(result) {
 }
 
 // Keep the active game folder and worker mounts stable throughout a scan, install or build.
+// Intentionally excludes the Runtime Setup modal so download/update links and setup actions stay usable
+// immediately even while Pyodide discovery is still booting in the background.
 async function runOperation(task) {
   if (state.busy) return;
   state.busy = true;
   clearTimeout(focusTimer);
-  const controls = document.querySelectorAll(".connections, #workspace-alerts, #checklist-grid, .setup-foot, #section-roster, #welcome, #settings");
+  const controls = document.querySelectorAll(".connections, #workspace-alerts, #section-roster, #welcome, #settings");
   for (const el of controls) el.inert = true;
   try {
     await task();
@@ -419,10 +435,22 @@ async function refreshRoster(checklist) {
 async function recheck() {
   const previous = state.checklist?.gameValid;
   const checklist = await runRuntimeChecklist();
-  if (previous !== checklist.gameValid) await refreshRoster(checklist);
+  if (checklist && previous !== checklist.gameValid && !state.discovering && !state.building) {
+    await runOperation(() => refreshRoster(checklist));
+  }
+}
+
+function clearCarThumbs() {
+  for (const entry of state.carThumbs.values()) {
+    if (entry?.url) URL.revokeObjectURL(entry.url);
+  }
+  state.carThumbs.clear();
+  thumbQueue.length = 0;
+  thumbPending.clear();
 }
 
 async function onGameSourceSelected(gameSource) {
+  clearCarThumbs();
   state.gameSource = gameSource;
   state.autoForza = [];
   state.roster = [];
@@ -457,7 +485,10 @@ async function onGameSourceSelected(gameSource) {
 // --- Step 2: Runtime & Game Integrity Checklist ---------------------------------------------
 
 async function runRuntimeChecklist() {
+  if (!state.gameSource || state.checklistBusy) return state.checklist;
   const firstCheck = !state.checklist;
+  state.checklistBusy = true;
+  dom.btnRecheck.disabled = true;
   dom.btnRecheck.textContent = "Checking…";
   try {
     const res = await checkGameRuntime(state.gameSource, state.manifest, msg => {
@@ -468,6 +499,8 @@ async function runRuntimeChecklist() {
     if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
     return res;
   } finally {
+    state.checklistBusy = false;
+    dom.btnRecheck.disabled = false;
     dom.btnRecheck.textContent = "Re-check";
     $("runtime-status").title = "Runtime setup";
   }
@@ -657,14 +690,19 @@ function showFeedback(message, kind) {
 }
 
 async function handleInstallTextRuntime() {
-  if (!state.gameSource || !state.manifest) return;
+  if (!state.gameSource || !state.manifest || state.checklistBusy || state.building) return;
+  state.checklistBusy = true;
   const buttons = [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")];
-  for (const b of buttons) b.disabled = true;
+  for (const b of buttons) {
+    b.disabled = true;
+    if (b.hasAttribute("data-install-text")) b.textContent = "Installing…";
+  }
   try {
     if (state.gameSource.writable) {
       const written = await installTextRuntimeFiles(state.gameSource, state.manifest);
       appendLog(`Installed text runtime files: ${written.join(", ")}`);
       showFeedback(`Installed Lua & INI into ${state.gameSource.name}.`, "ok");
+      state.checklistBusy = false;
       await runRuntimeChecklist();
     } else {
       const files = await buildTextRuntimeFiles(state.gameSource, state.manifest);
@@ -675,6 +713,7 @@ async function handleInstallTextRuntime() {
   } catch (err) {
     showFeedback(`Failed to install Lua & INI files: ${err.message}`, "err");
   } finally {
+    state.checklistBusy = false;
     const enabled = Boolean(state.checklist?.gameValid && state.manifest);
     for (const b of [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")]) {
       b.disabled = !enabled;
@@ -685,10 +724,10 @@ async function handleInstallTextRuntime() {
 // Auto re-check when returning to the browser tab after dropping .asi/.dll files.
 let focusTimer = null;
 window.addEventListener("focus", () => {
-  if (!state.gameSource || state.busy) return;
+  if (!state.gameSource || state.building || state.checklistBusy) return;
   clearTimeout(focusTimer);
   focusTimer = setTimeout(() => {
-    runOperation(recheck);
+    recheck().catch(err => showFeedback(err.message, "err"));
   }, 350);
 });
 
@@ -800,47 +839,240 @@ function statusBadgeHtml(car) {
   return `<span class="dot ${style}">${label}${badge}</span>`;
 }
 
+// --- Lazy DXT5 thumbnail loader for installed cars ------------------------------------------
+
+const thumbQueue = [];
+const thumbPending = new Set();
+let thumbActive = 0;
+const THUMB_CONCURRENCY = 4;
+
+const thumbObserver =
+  typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver(
+        entries => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const slot = entry.target;
+            thumbObserver.unobserve(slot);
+            const key = slot.dataset.thumbKey;
+            if (key) enqueueCarThumb(key);
+          }
+        },
+        { rootMargin: "320px 0px" },
+      )
+    : null;
+
+function applyThumbToDom(key, url) {
+  for (const slot of dom.rosterView.querySelectorAll(`.car-thumb-slot[data-thumb-key="${CSS.escape(key)}"]`)) {
+    const existing = slot.querySelector("img.car-thumb-img");
+    if (existing && existing.src === url) continue;
+    const img = document.createElement("img");
+    img.className = "car-thumb-img";
+    img.alt = "";
+    img.decoding = "async";
+    img.src = url;
+    img.onload = () => img.classList.add("loaded");
+    if (img.complete) img.classList.add("loaded");
+    slot.replaceChildren(img);
+  }
+}
+
+function enqueueCarThumb(key) {
+  const cached = state.carThumbs.get(key);
+  if (cached?.url) {
+    applyThumbToDom(key, cached.url);
+    return;
+  }
+  if (cached?.missing || thumbPending.has(key)) return;
+  thumbPending.add(key);
+  thumbQueue.push(key);
+  drainThumbQueue();
+}
+
+function drainThumbQueue() {
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length > 0) {
+    const key = thumbQueue.shift();
+    thumbActive++;
+    loadCarThumb(key)
+      .catch(() => {})
+      .finally(() => {
+        thumbActive--;
+        thumbPending.delete(key);
+        drainThumbQueue();
+      });
+  }
+}
+
+async function loadCarThumb(key) {
+  const gs = state.gameSource;
+  if (!gs) return;
+  const file = await gs.getFile(`dsfcars/cars/${key}/picture.dds`);
+  if (!file) {
+    state.carThumbs.set(key, { stamp: "none", missing: true });
+    return;
+  }
+  const stamp = `${file.size}:${file.lastModified}`;
+  const prev = state.carThumbs.get(key);
+  if (prev?.stamp === stamp && prev.url) {
+    applyThumbToDom(key, prev.url);
+    return;
+  }
+  const url = await ddsFileToObjectUrl(file);
+  if (state.gameSource !== gs) {
+    URL.revokeObjectURL(url);
+    return;
+  }
+  if (prev?.url) URL.revokeObjectURL(prev.url);
+  state.carThumbs.set(key, { stamp, url });
+  applyThumbToDom(key, url);
+}
+
+function observeThumbSlots() {
+  const slots = dom.rosterView.querySelectorAll(".car-thumb-slot[data-thumb-key]");
+  for (const slot of slots) {
+    const key = slot.dataset.thumbKey;
+    const cached = state.carThumbs.get(key);
+    if (cached?.url) {
+      applyThumbToDom(key, cached.url);
+    } else if (!cached?.missing) {
+      if (thumbObserver) thumbObserver.observe(slot);
+      else enqueueCarThumb(key);
+    }
+  }
+}
+
+function carActionsHtml(car) {
+  if (!car.installed) return "";
+  const action = car.enabled ? "disable" : "enable";
+  return `<details class="menu row-actions">
+    <summary aria-label="Manage ${escapeHtml(car.display || car.media)}" title="Manage car">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="4"/></svg>
+    </summary>
+    <div class="popup">
+      <button data-act="${action}">${car.enabled ? "Disable" : "Enable"}</button>
+      <button data-act="remove">Remove</button>
+    </div>
+  </details>`;
+}
+
+function placeholderHtml(car) {
+  return `<div class="car-thumb-placeholder" aria-hidden="true">
+    <span class="car-thumb-make">${escapeHtml(car.make || car.source_label || "Forza")}</span>
+    ${car.year ? `<span class="car-thumb-year">${escapeHtml(car.year)}</span>` : ""}
+  </div>`;
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode === "list" ? "list" : "grid";
+  try {
+    localStorage.setItem("dsfforza.viewMode", state.viewMode);
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+  for (const btn of dom.viewMode.querySelectorAll("button[data-view]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.view === state.viewMode));
+  }
+  renderRosterTable();
+}
+
 function renderRosterTable() {
   const validKeys = new Set(state.roster.filter(canBuild).map(c => c.key));
   for (const key of state.selectedKeys) {
     if (!validKeys.has(key)) state.selectedKeys.delete(key);
   }
+  const isGrid = state.viewMode !== "list";
+  dom.rosterGrid.hidden = !isGrid;
+  dom.rosterTable.hidden = isGrid;
+  if (thumbObserver) thumbObserver.disconnect();
+
+  const emptyHint = state.roster.length
+    ? "No cars match your filters."
+    : !state.checklist?.gameValid
+      ? "Waiting for a valid game folder."
+      : "Add a Forza folder to discover cars.";
+
   if (!state.filteredRoster.length) {
-    const hint = state.roster.length ? "No cars match your filters." :
-      !state.checklist?.gameValid ? "Waiting for a valid game folder." :
-      "Add Forza disc images or DLC packs to discover cars.";
-    dom.rosterTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">${hint}</td></tr>`;
+    if (isGrid) {
+      dom.rosterGrid.innerHTML = `<div class="garage-empty">${emptyHint}</div>`;
+      dom.rosterTbody.replaceChildren();
+    } else {
+      dom.rosterTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">${emptyHint}</td></tr>`;
+      dom.rosterGrid.replaceChildren();
+    }
     return;
   }
 
-  dom.rosterTbody.innerHTML = state.filteredRoster.map(car => {
-    const checked = state.selectedKeys.has(car.key);
-    const action = car.enabled ? "disable" : "enable";
-    const actions = car.installed ? `<details class="menu row-actions">
-      <summary aria-label="Manage ${escapeHtml(car.display || car.media)}" title="Manage car">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="4"/></svg>
-      </summary>
-      <div class="popup">
-        <button data-act="${action}">${car.enabled ? "Disable" : "Enable"}</button>
-        <button data-act="remove">Remove</button>
-      </div>
-    </details>` : "";
-    const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
-      car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
-    return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
-        class="${canBuild(car) ? "selectable" : ""} ${checked ? "row-selected" : ""}">
-      <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
-        ${checked ? "checked" : ""} ${canBuild(car) ? "" : "disabled title='Source not mounted'"} /></td>
-      <td>
-        <span class="make">${escapeHtml(car.make)}</span>
-        <span class="cell-model">${escapeHtml(car.model)}</span>
-        <span class="year">${escapeHtml(car.year)}</span>
-        <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>${canBuild(car) ? "" : " · Offline"}
-      </td>
-      <td class="status">${statusBadgeHtml(car)}</td>
-      <td class="col-actions">${actions}</td>
-    </tr>`;
-  }).join("");
+  if (isGrid) {
+    dom.rosterTbody.replaceChildren();
+    dom.rosterGrid.innerHTML = state.filteredRoster.map(car => {
+      const checked = state.selectedKeys.has(car.key);
+      const buildable = canBuild(car);
+      const disabled = car.installed && !car.enabled;
+      const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
+        car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
+      const mediaInner = car.installed
+        ? `<div class="car-thumb-slot" data-thumb-key="${escapeHtml(car.key)}">${placeholderHtml(car)}</div>`
+        : placeholderHtml(car);
+      return `<article data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
+          class="garage-card ${buildable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
+        <div class="garage-card-media">
+          ${mediaInner}
+        </div>
+        <div class="card-overlay-top">
+          <label class="card-check" title="${buildable ? "Select car" : "Source not mounted"}">
+            <input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
+              ${checked ? "checked" : ""} ${buildable ? "" : "disabled"} />
+          </label>
+          <div class="card-overlay-right">
+            <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>
+            ${carActionsHtml(car)}
+          </div>
+        </div>
+        <div class="garage-card-body">
+          <div class="garage-card-head">
+            <span class="make">${escapeHtml(car.make)}</span>
+            <span class="cell-model">${escapeHtml(car.model)}</span>
+            <span class="year">${escapeHtml(car.year)}</span>${buildable ? "" : " · Offline"}
+          </div>
+          <div class="garage-card-foot">
+            ${statusBadgeHtml(car)}
+          </div>
+        </div>
+      </article>`;
+    }).join("");
+  } else {
+    dom.rosterGrid.replaceChildren();
+    dom.rosterTbody.innerHTML = state.filteredRoster.map(car => {
+      const checked = state.selectedKeys.has(car.key);
+      const buildable = canBuild(car);
+      const disabled = car.installed && !car.enabled;
+      const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
+        car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
+      const thumb = car.installed
+        ? `<div class="list-thumb car-thumb-slot" data-thumb-key="${escapeHtml(car.key)}"></div>`
+        : "";
+      return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
+          class="${buildable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
+        <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
+          ${checked ? "checked" : ""} ${buildable ? "" : "disabled title='Source not mounted'"} /></td>
+        <td>
+          <div class="list-car-cell">
+            ${thumb}
+            <div>
+              <span class="make">${escapeHtml(car.make)}</span>
+              <span class="cell-model">${escapeHtml(car.model)}</span>
+              <span class="year">${escapeHtml(car.year)}</span>
+              <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>${buildable ? "" : " · Offline"}
+            </div>
+          </div>
+        </td>
+        <td class="status">${statusBadgeHtml(car)}</td>
+        <td class="col-actions">${carActionsHtml(car)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  observeThumbSlots();
 }
 
 function updateBuildButton() {
@@ -985,6 +1217,11 @@ function appendBuildCard(res) {
     const url = URL.createObjectURL(blob);
     state.thumbUrls.push(url);
     thumbHtml = `<div class="car-thumb"><img src="${url}" alt="${escapeHtml(res.display || res.media)}" loading="lazy" /></div>`;
+    if (res.ok && res.key) {
+      const prev = state.carThumbs.get(res.key);
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      state.carThumbs.set(res.key, { stamp: `built:${Date.now()}`, url: URL.createObjectURL(blob) });
+    }
   }
 
   const sizeText = res.dsfcar_bytes ? formatBytes(res.dsfcar_bytes.byteLength) : "";
@@ -1387,11 +1624,11 @@ function wireEvents() {
     if (state.checklist?.gameValid) await runDiscover();
   }));
   dom.btnRescan.addEventListener("click", () => runOperation(rescan));
-  dom.btnRecheck.addEventListener("click", () => runOperation(recheck));
+  dom.btnRecheck.addEventListener("click", () => recheck().catch(err => showFeedback(err.message, "err")));
   dom.alertRuntimeOpen.addEventListener("click", () => dom.sectionChecklist.showModal());
-  dom.btnReinstallTextRuntime.addEventListener("click", () => runOperation(handleInstallTextRuntime));
+  dom.btnReinstallTextRuntime.addEventListener("click", () => handleInstallTextRuntime());
   dom.checklistGrid.addEventListener("click", e => {
-    if (e.target.closest("[data-install-text]")) runOperation(handleInstallTextRuntime);
+    if (e.target.closest("[data-install-text]")) handleInstallTextRuntime();
   });
 
   dom.btnClearCache.addEventListener("click", async () => {
@@ -1468,17 +1705,22 @@ function wireEvents() {
       updateBuildButton();
     });
   }
-  dom.rosterTbody.addEventListener("change", e => {
+  for (const btn of dom.viewMode.querySelectorAll("button[data-view]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.view === state.viewMode));
+    btn.addEventListener("click", () => setViewMode(btn.dataset.view));
+  }
+  dom.rosterView.addEventListener("change", e => {
     const chk = e.target.closest(".row-chk");
     if (!chk) return;
-    const row = chk.closest("tr");
-    if (chk.checked) state.selectedKeys.add(row.dataset.key);
-    else state.selectedKeys.delete(row.dataset.key);
-    row.classList.toggle("row-selected", chk.checked);
+    const item = chk.closest("[data-key]");
+    if (!item) return;
+    if (chk.checked) state.selectedKeys.add(item.dataset.key);
+    else state.selectedKeys.delete(item.dataset.key);
+    item.classList.toggle("row-selected", chk.checked);
     updateBuildButton();
   });
-  // Open upwards near the end of the list, including when the selection bar is visible.
-  dom.rosterTbody.addEventListener("toggle", e => {
+  // Open upwards near the end of the list/grid, including when the selection bar is visible.
+  dom.rosterView.addEventListener("toggle", e => {
     const menu = e.target;
     if (!menu.matches(".row-actions[open]")) return;
     const popup = menu.querySelector(".popup");
@@ -1487,12 +1729,12 @@ function wireEvents() {
     menu.classList.remove("above");
     menu.classList.toggle("above", popup.getBoundingClientRect().bottom > limit);
   }, true);
-  dom.rosterTbody.addEventListener("click", e => {
-    const row = e.target.closest("tr[data-key]");
-    if (!row || e.target.closest("input")) return;
+  dom.rosterView.addEventListener("click", e => {
+    const item = e.target.closest("[data-key]");
+    if (!item || e.target.closest("input, label.card-check")) return;
     const button = e.target.closest("button[data-act]");
-    if (button) runOperation(() => handleRowAction(button.dataset.act, row.dataset.key));
-    else if (!e.target.closest(".row-actions")) row.querySelector(".row-chk").click();
+    if (button) runOperation(() => handleRowAction(button.dataset.act, item.dataset.key));
+    else if (!e.target.closest(".row-actions")) item.querySelector(".row-chk")?.click();
   });
 
   $("btn-results").addEventListener("click", () => showStudio(true));
