@@ -187,7 +187,7 @@ class CockpitOptions:
     # bonnet), so the cabin gets four times the texel density.
     atlas_weights: dict = field(default_factory=lambda: {fm.NODAMAGE: 1.0, fm.LIGHTS: 1.0, fm.INTERIOR: 4.0})
     # nodamage_LOD0 holds, in the cockpit atlas, just the outside parts seen through
-    # the windows (A-pillars, mirrors, bonnet; fm.COCKPIT_EXTERIOR_SECTIONS), the
+    # the windows (A-pillars, mirrors, bonnet, glazing; fm.is_cockpit_exterior), the
     # same texels the exterior draws them with: they are converted as the exterior
     # converts them (dsf_materials.Texturing's defaults: no lift, tone or filler, the
     # exterior's plain texel for paint-through). Cabin trims come from interior_LOD0
@@ -479,8 +479,11 @@ def convert_interior(
 
     def outside(section) -> bool:
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
-        bonnet, A-pillars and mirrors (fm.COCKPIT_EXTERIOR_SECTIONS), and the shell."""
-        return id(section) in shell_ids or bool(fm.COCKPIT_EXTERIOR_SECTIONS.match(section.name))
+        exterior sections (bonnet, A-pillars, mirrors, glazing; fm.is_cockpit_exterior),
+        and the shell. Synthetic converter cabin pods (`dsf_*`) stay inside."""
+        if id(section) in shell_ids:
+            return True
+        return not section.name.lower().startswith("dsf_") and fm.is_cockpit_exterior(section.name)
 
     def gloss_filter(section, sub) -> bool:  # chrome takes the shared chrome (CockpitBinding)
         return outside(section) and fm.classify(sub.material)[0] != fm.CHROME

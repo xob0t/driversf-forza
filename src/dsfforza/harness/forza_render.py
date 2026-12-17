@@ -584,7 +584,7 @@ def cockpit_region(section: str, technique: str, role: str, family: str | None, 
         return DISPLAYS, ""  # drawn live (Forza's dash scene, DSF's digital dials): not compared
     if GAUGE_TECHNIQUE.match(t) or cockpit.NEEDLE.match(section):
         return GAUGES, ""
-    if not fm.COCKPIT_EXTERIOR_SECTIONS.match(section):
+    if fm.is_cockpit_cabin(section) or section.lower().startswith("dsf_"):
         return COCKPIT, ""
     region, function = region_of(section, technique, role, family, front)
     return (COCKPIT if region == CABIN else region), function

@@ -142,22 +142,19 @@ class ChaseCabin:
 
 
 def cabin_sections(static: dict) -> list:
-    """The cockpit carbin's cabin: its static sections minus the outside parts
-    (fm.COCKPIT_EXTERIOR_SECTIONS), the upgrades (SKIP_SECTIONS), the lamps, the glass
-    sections (glass* and FM4's lexan*, damage.host.glass_name) and every glass
-    subsection: the exterior entry has the main carbin's. Sections the converter makes
-    for the cockpit view (dsf_*: virtual displays and their panels, moved wheel displays)
-    stay out too: they stand in for Forza's displays from the driver's seat, and a panel
-    on the ARX-02a's dash stood up through its bodywork from outside."""
-    from dsfforza.convert.damage.host import glass_name
-
+    """The cockpit carbin's cabin: its static cabin sections (fm.is_cockpit_cabin) plus
+    stock roll cages (`cagerace`, which LOD1_CABIN replaces from the main carbin, #575),
+    minus SKIP_SECTIONS, any lamp section, and every glass subsection: the exterior entry
+    has the main carbin's outside parts and glass. Sections the converter makes for the
+    cockpit view (dsf_*: virtual displays and their panels, moved wheel displays) stay
+    out too: they stand in for Forza's displays from the driver's seat, and a panel on
+    the ARX-02a's dash stood up through its bodywork from outside."""
     out = []
     for name, s in static.items():
         if (
-            fm.COCKPIT_EXTERIOR_SECTIONS.match(name)
+            (fm.is_cockpit_exterior(name) and name.lower() != "cagerace")
             or name in SKIP_SECTIONS
             or LIGHT_SECTIONS.search(name)
-            or glass_name(name).startswith("glass")
             or name.lower().startswith("dsf_")
         ):
             continue

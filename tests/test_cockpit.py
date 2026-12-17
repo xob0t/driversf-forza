@@ -2026,3 +2026,137 @@ def test_fit_gauge_recovers_sweep_when_mid_pose_reorders_vertices():
     assert g is not None
     assert abs(g.sweep_deg - (-90.0)) < 0.2, g.sweep_deg
     assert math.dist(g.pivot, (0.3, 0.7, -0.7)) < 1e-3
+
+
+def test_cockpit_cabin_vs_exterior_sections_follow_forza_xex_rule():
+    # Confirmed-static (FH1 0x82da03d0, FM4 0x828f9c30): Forza's 20-substring stristr
+    # cabin allowlist decides cockpit_<tech> (interior_LOD0) vs exterior (nodamage_LOD0 /
+    # lights_LOD0). Issue #443: lexan* glazing and cagerace stay exterior.
+    cabin_sections = (
+        "interior",
+        "INTERIOR",
+        "steering_wheel",
+        "seatL",
+        "seatR",
+        "doorCard",
+        "doorcardL",
+        "boot",
+        "speed_min",
+        "speed_mid",
+        "speed_max",
+        "tach_min",
+        "tach_mid",
+        "tach_max",
+        "fuel_min",
+        "boost_mid",
+        "power_max",
+        "oiltemp_min",
+        "oilpressure_mid",
+        "watertemp_max",
+        "volt_min",
+        "gaugea_min",
+        "gaugeb_mid",
+        "gaugec_max",
+        "gauged_min",
+        "gaugee_mid",
+        "gaugef_max",
+    )
+    exterior_sections = (
+        "a_pillar",
+        "hooda",
+        "hoodCIrace",
+        "mirrorL",
+        "mirrorR",
+        "glassF",
+        "glassLF",
+        "glassRF",
+        "lexanF",
+        "lexanLF",
+        "lexanRF",
+        "lexanLM",
+        "lexanRM",
+        "LEXANf",
+        "headlightL",
+        "taillightR",
+        "cagerace",
+        "cageRace",
+        "",
+        "unknown_part",
+        "dsf_dash_panel",
+    )
+    for sec in cabin_sections:
+        assert fm.is_cockpit_cabin(sec), sec
+        assert not fm.is_cockpit_exterior(sec), sec
+    for sec in exterior_sections:
+        assert not fm.is_cockpit_cabin(sec), sec
+        assert fm.is_cockpit_exterior(sec), sec
+
+    # Race cars' lexan glazing sections sample nodamage_LOD0 / lights_LOD0, never interior_LOD0.
+    for sec in ("lexanF", "lexanLF", "lexanRF", "lexanLM", "lexanRM", "glassF", "a_pillar", "cagerace"):
+        for tech in ("matte_colors", "black_glass", "black_glass_breakable", "misc", "chrome", "chrome_2", "black"):
+            assert fm.classify_cockpit(tech, sec) == (fm.TEXTURED, fm.NODAMAGE), (sec, tech)
+        assert fm.classify_cockpit("badge", sec) == (fm.TEXTURED, fm.NODAMAGE), sec
+        assert fm.classify_cockpit("plastic2", sec) == (fm.TEXTURED, fm.NODAMAGE), sec
+        assert fm.classify_cockpit("grille1_alpha", sec) == (fm.TEXTURED, fm.NODAMAGE), sec
+        assert fm.classify_cockpit("reflector", sec) == (fm.TEXTURED, fm.LIGHTS), sec
+        assert fm.classify_cockpit("window", sec) == (fm.GLASS, fm.NODAMAGE), sec
+        assert fm.classify_cockpit("liveryBadge", sec) == (fm.SKIP, None), sec
+
+    # Cabin sections map trim/textured/chrome/badge/reflector techniques onto interior_LOD0.
+    for sec in ("interior", "steering_wheel", "seatL", "seatR", "tach_min"):
+        for tech in ("plastic", "leather", "matte_colors", "chrome", "badge", "reflector"):
+            assert fm.classify_cockpit(tech, sec) == (fm.TEXTURED, fm.INTERIOR), (sec, tech)
+
+
+def test_cockpit_callers_handle_lexan_cagerace_and_synthetic_pods():
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.harness import forza_render
+
+    quad = [(0.0, 0.0, -0.5), (0.2, 0.0, -0.5), (0.2, 0.2, -0.5), (0.0, 0.2, -0.5)]
+    static = {
+        "interior": _quad_section("interior", quad, ("plastic",)),
+        "seatL": _quad_section("seatL", quad, ("leather",)),
+        "lexanF": _quad_section("lexanF", quad, ("window", "black_glass", "matte_colors")),
+        "lexanLF": _quad_section("lexanLF", quad, ("window", "misc")),
+        "cagerace": _quad_section("cagerace", quad, ("rubber_trim",)),
+        "a_pillar": _quad_section("a_pillar", quad, ("body", "black")),
+        "dsf_dash_panel": _quad_section("dsf_dash_panel", quad, ("dsf_dial_display", "dsf_dial_bezel")),
+    }
+    # chase.cabin_sections keeps cabin sections + stock cagerace (matching LOD1_CABIN, #575),
+    # and drops lexan*, a_pillar, dsf_*.
+    assert [s.name for s in chase.cabin_sections(static)] == ["interior", "seatL", "cagerace"]
+
+    # displays._collect_pod_triangles marks lexan* and cagerace as bad (cannot host a pod),
+    # even when cowl=True (only hood*/a_pillar qualify as open-cockpit cowl).
+    wheel = cockpit.Wheel((0.0, -0.25, -0.45), cockpit._norm((0.0, 0.36, 0.93)), 0.17)
+    for sec_name, expect_bad_closed, expect_bad_cowl in (
+        ("interior", False, False),
+        ("a_pillar", True, False),
+        ("hooda", True, False),
+        ("lexanF", True, True),
+        ("lexanLF", True, True),
+        ("cagerace", True, True),
+        ("dsf_dash_panel", True, True),
+    ):
+        sec = _quad_section(sec_name, quad, ("matte_colors",))
+        _, flags_closed = displays._collect_pod_triangles([sec], wheel, None, cowl=False, hands=False)
+        _, flags_cowl = displays._collect_pod_triangles([sec], wheel, None, cowl=True, hands=False)
+        assert bool(flags_closed.all()) is expect_bad_closed, sec_name
+        assert bool(flags_cowl.all()) is expect_bad_cowl, sec_name
+
+    # forza_render.cockpit_region maps lexan* trims/glass to exterior body regions (matching glass*),
+    # while cabin sections and synthetic dsf_* pods stay in COCKPIT.
+    assert forza_render.cockpit_region("lexanF", "black_glass", fm.TEXTURED, fm.NODAMAGE, True) == (
+        forza_render.TRIMS,
+        "",
+    )
+    assert forza_render.cockpit_region("lexanF", "window", fm.GLASS, fm.NODAMAGE, True) == (forza_render.GLASS, "")
+    assert forza_render.cockpit_region("lexanLF", "badge", fm.TEXTURED, fm.NODAMAGE, True) == (forza_render.BADGES, "")
+    assert forza_render.cockpit_region("interior", "plastic", fm.TEXTURED, fm.INTERIOR, True) == (
+        forza_render.COCKPIT,
+        "",
+    )
+    assert forza_render.cockpit_region("dsf_dash_panel", "dsf_dial_bezel", fm.TEXTURED, fm.NODAMAGE, True) == (
+        forza_render.COCKPIT,
+        "",
+    )

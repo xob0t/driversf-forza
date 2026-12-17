@@ -381,36 +381,73 @@ def classify(name: str) -> tuple[str, str | None]:
     return TRIM, NODAMAGE
 
 
-# Cockpit-carbin sections that are parts of the car's outside seen through
-# the windows (A-pillars, bonnet variants, side mirrors, glass, headlamps).
-# They use the exterior techniques and nodamage_LOD0; every other section
-# (interior, seatL/R, steering_wheel, needles, cagerace) is the cabin.
-COCKPIT_EXTERIOR_SECTIONS = re.compile(r"^(a_pillar|hood|mirror|glass|headlight|taillight)", re.I)
+# Confirmed-static (FH1 default.xex 0x82da03d0 at 0x82da069c..0x82da0a6c, FM4 default.xex
+# 0x828f9c30 at 0x828f9e0c..0x828fa1c4): Forza's technique remapper tests a LOD-0 section's
+# name with case-insensitive stristr (FH1 0x82c01680, FM4 0x82938238) against these 20
+# substrings (structural cabin parts + the 15 carbin header gauge slots). Matched sections
+# prepend "cockpit_" to their technique (sampling CockpitInteriorHiSampler = interior_LOD0);
+# every other cockpit-carbin section (a_pillar, hood*, mirror*, glass*, lexan*, headlight*,
+# taillight*, cagerace) keeps its exterior technique on nodamage_LOD0 / lights_LOD0
+# (research/cockpit.md, "Cabin trims sample interior_LOD0").
+COCKPIT_CABIN_SECTIONS: tuple[str, ...] = (
+    "interior",
+    "seat",
+    "steering_wheel",
+    "speed",
+    "fuel",
+    "boost",
+    "oiltemp",
+    "oilpressure",
+    "watertemp",
+    "volt",
+    "gaugea",
+    "gaugeb",
+    "gaugec",
+    "gauged",
+    "gaugee",
+    "gaugef",
+    "power",
+    "doorcard",  # "doorCard" in XEX (compared case-insensitively)
+    "tach",
+    "boot",
+)
+
+
+def is_cockpit_cabin(section: str) -> bool:
+    """True when Forza's LOD-0 technique remapper (FH1 0x82da03d0, FM4 0x828f9c30) prepends
+    `cockpit_` to `section`'s techniques (sampling interior_LOD0)."""
+    low = section.lower()
+    return any(key in low for key in COCKPIT_CABIN_SECTIONS)
+
+
+def is_cockpit_exterior(section: str) -> bool:
+    """True when a cockpit-carbin section keeps its exterior technique (nodamage_LOD0 /
+    lights_LOD0) rather than remapping to `cockpit_<technique>`."""
+    return not is_cockpit_cabin(section)
 
 
 def classify_cockpit(name: str, section: str | None = None) -> tuple[str, str | None]:
-    """classify() for <car>_cockpit.carbin subsections, by drawing each
-    technique's UV triangles over every candidate texture
-    (research/cockpit.md, "Cabin trims sample interior_LOD0"):
+    """classify() for <car>_cockpit.carbin subsections, following Forza's LOD-0
+    technique remapper (FH1 0x82da03d0, FM4 0x828f9c30; research/cockpit.md,
+    "Cabin trims sample interior_LOD0"):
 
-    - cabin sections (`section` not in COCKPIT_EXTERIOR_SECTIONS): every
-      technique there has a `cockpit_<name>` variant in shaders_v16 (plastic,
-      leather, metal, bump_*, headliner, reflector, gauge*, badge...), and
-      those sample CockpitInteriorHiSampler = interior_LOD0: dial faces,
-      labels, and the cabin's leather, plastic and metal artwork and colour
-      swatches. Their UV islands land on matching artwork there (M5 dial
-      bezels and pedal, 370Z seat leather band, Range Rover clock face) and
-      on unrelated nodamage_LOD0 content (white filler, a brake disc, the
-      Mustang's red badge swatch);
-    - exterior sections (A-pillars, bonnets, side mirrors) keep the exterior
-      techniques on nodamage_LOD0 (chrome window trim on its chrome swatch);
+    - cabin sections (`is_cockpit_cabin(section)`): Forza prepends `cockpit_`
+      to their technique (plastic, leather, metal, bump_*, headliner, reflector,
+      gauge*, badge...), binding CockpitInteriorHiSampler = interior_LOD0: dial
+      faces, labels, and the cabin's leather, plastic and metal artwork and colour
+      swatches. Their UV islands land on matching artwork there (M5 dial bezels
+      and pedal, 370Z seat leather band, Range Rover clock face) and on unrelated
+      nodamage_LOD0 content (white filler, a brake disc, the Mustang's red badge
+      swatch);
+    - exterior sections (`is_cockpit_exterior(section)`: A-pillars, bonnets,
+      side mirrors, glass/lexan glazing, lamps, roll cage) keep their exterior
+      techniques on nodamage_LOD0 / lights_LOD0;
     - gauge faces, needles and labels sample interior_LOD0 in any section;
-      badges in the cabin too, but badges on the outside sections (the
-      Firebird's bonnet decal, the M5 E28's mirror badge, the SVT Raptor's
-      F-150 lettering, the Agera's bonnet livery) land on their artwork in
-      nodamage_LOD0 and on unrelated interior_LOD0 content, like the
-      exterior's badges (research/cockpit.md, "Badges seen through the
-      windscreen");
+      badges in the cabin too, but badges on exterior sections (the Firebird's
+      bonnet decal, the M5 E28's mirror badge, the SVT Raptor's F-150 lettering,
+      lexan window badges) land on their artwork in nodamage_LOD0 and on
+      unrelated interior_LOD0 content, like the exterior's badges
+      (research/cockpit.md, "Badges seen through the windscreen");
     - mirror glass (mirrorLeft/Middle/Right) is a render target in Forza:
       flat trim.
     Without `section` every non-gauge trim maps to nodamage_LOD0 (the old
@@ -419,7 +456,7 @@ def classify_cockpit(name: str, section: str | None = None) -> tuple[str, str | 
     n = name.lower()
     if TECHNIQUES.get(name, (None,))[0] == SKIP:
         return SKIP, None
-    outside = section is not None and bool(COCKPIT_EXTERIOR_SECTIONS.match(section))
+    outside = section is not None and is_cockpit_exterior(section)
     if n.startswith(("gauge", "z_gauge", "digital_gauge")) or ("badge" in n and not outside):
         return TEXTURED, INTERIOR
     if n.startswith("mirror"):
@@ -427,7 +464,7 @@ def classify_cockpit(name: str, section: str | None = None) -> tuple[str, str | 
     role, family = classify(name)
     if role == CHROME:
         role = TRIM
-    if section is not None and not COCKPIT_EXTERIOR_SECTIONS.match(section):
+    if section is not None and not outside:
         if role in (TRIM, TEXTURED) and family is not None:
             return TEXTURED, INTERIOR
         return role, family
