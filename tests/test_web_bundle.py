@@ -308,11 +308,31 @@ class TestWebBundle(unittest.TestCase):
             parsed = yaml.safe_load(text)
             self.assertIsInstance(parsed, dict)
             self.assertIn("jobs", parsed)
+            on_cfg = parsed.get("on") if "on" in parsed else parsed.get(True)
+            self.assertIsInstance(on_cfg, dict)
+            self.assertEqual(on_cfg["push"], {"tags": ["v*"]})
+            deploy_input = on_cfg["workflow_dispatch"]["inputs"]["deploy_pages"]
+            self.assertEqual(deploy_input["type"], "boolean")
+            self.assertIs(deploy_input["default"], False)
+            upload_step = next(
+                s for s in parsed["jobs"]["bundle"]["steps"] if s.get("name") == "Upload GitHub Pages artifact"
+            )
+            self.assertEqual(upload_step["if"], "github.ref_type == 'tag' || inputs.deploy_pages == true")
+            self.assertEqual(
+                parsed["jobs"]["deploy-pages"]["if"],
+                "github.ref_type == 'tag' || inputs.deploy_pages == true",
+            )
 
-        self.assertIn("workflow_dispatch:", sections["on"])
-        self.assertIn('tags: ["v*"]', sections["on"])
-        self.assertNotIn("deploy_pages", text)
+        on_section = sections["on"]
+        self.assertIn("workflow_dispatch:", on_section)
+        self.assertIn('tags: ["v*"]', on_section)
+        self.assertNotIn("branches:", on_section)
+        self.assertRegex(
+            on_section,
+            r"(?ms)workflow_dispatch:\s+inputs:\s+deploy_pages:.*?\btype:\s*boolean\b.*?\bdefault:\s*false\b",
+        )
         jobs = sections["jobs"]
+        deploy_cond = "if: github.ref_type == 'tag' || inputs.deploy_pages == true"
         for expected in (
             "build-asi:",
             "build-wasm:",
@@ -330,10 +350,18 @@ class TestWebBundle(unittest.TestCase):
             "actions/deploy-pages",
             "pages: write",
             "id-token: write",
-            "if: github.ref_type == 'tag'",
+            deploy_cond,
         ):
             self.assertIn(expected, jobs)
-        self.assertEqual(jobs.count("if: github.ref_type == 'tag'"), 2)
+        self.assertEqual(jobs.count(deploy_cond), 2)
+        self.assertRegex(
+            jobs,
+            r"(?ms)- name: Upload GitHub Pages artifact\s+" + re.escape(deploy_cond),
+        )
+        self.assertRegex(
+            jobs,
+            r"(?ms)^  deploy-pages:\n(?:    [^\n]+\n)*?    " + re.escape(deploy_cond) + r"\b",
+        )
 
     def test_run_car_mjs_wires_xma_wasm(self) -> None:
         text = RUN_CAR_PATH.read_text(encoding="utf-8")
