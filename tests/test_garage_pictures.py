@@ -823,3 +823,25 @@ def test_backdrop_has_no_synthetic_fog_or_text_blend_constants():
     assert not hasattr(g, "FOG_BLEND")
     assert not hasattr(g, "BACKDROP_TEXT_AREA")
     assert g.PANEL == (1, 1, 470, 200)
+
+
+def test_render_car_loads_exterior_without_kind_1_interior():
+    """render_car must pass interior=False to car_render.load_scene so kind-1 host interiors
+    never composite over kind-2 clean exteriors (CLI builds and Web Builder alike)."""
+    from pathlib import Path
+    from unittest import mock
+
+    fake_rgba = np.zeros((16, 20, 4), dtype=np.uint8)
+    fake_rgba[4:12, 5:15] = (180, 20, 20, 255)
+    fake_rgba[12:14, 4:14] = (0, 0, 0, 80)  # drop shadow
+
+    for archive in (Path("merged.sp"), (Path("vanilla.sp"), Path("car.chnk"))):
+        with (
+            mock.patch.object(cr, "load_scene", return_value="scene") as load_mock,
+            mock.patch.object(cr, "render", return_value=fake_rgba) as render_mock,
+        ):
+            out = g.render_car(archive, 709, size=(20, 16))
+        load_mock.assert_called_once_with(archive, 709, interior=False)
+        render_mock.assert_called_once_with("scene", cr.VANILLA_CAMERA, 20, 16)
+        assert (out.w, out.h) == (11, 10)
+        assert out.solid == (1, 0, 11, 8)
