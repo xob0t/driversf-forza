@@ -1563,11 +1563,14 @@ RENDER_SIZE = (1000, 1000)
 
 def render_car(archive: Path, spool_id: int, size: tuple[int, int] = RENDER_SIZE, camera=None) -> Image:
     """The converted car as the vanilla garage pictures show theirs (car_render.py:
-    exterior, interior through the glass, floor shadow), cropped; `.solid` is the
+    clean exterior with its cabin and wheels, garage shadow), cropped; `.solid` is the
     car's own box in the image (without the shadow), which compose_picture fits."""
     from dsfforza.game import car_render
 
-    scene = car_render.load_scene(archive, spool_id)
+    # Kind 2 (clean exterior) already holds every car's own cabin (converted chase cabin or
+    # Forza LOD-1 cabin, like vanilla vehicles). Compositing kind 1 on top draws the host's
+    # vanilla interior through any port that fell back to its host's kind-1 interior.
+    scene = car_render.load_scene(archive, spool_id, interior=False)
     rgba = car_render.render(scene, camera or car_render.VANILLA_CAMERA, *size)
     img = Image.from_array(rgba)
     solid = img.bbox(250)

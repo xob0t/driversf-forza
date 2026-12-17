@@ -1,9 +1,10 @@
 """Software render of a converted car for its garage picture (research/gui-assets.md).
 
 The garage picture of a car without an FH1 thumbnail is drawn from the ported
-archive: the clean exterior entry (kind 2), the wheel part once per UPVH hub,
-and the interior entry (kind 1), which shows through the glass. NumPy raster
-and shading, Pillow for the garage blur.
+archive: the clean exterior entry (kind 2, which holds its own cabin) and the
+wheel part once per UPVH hub (`interior=False`; `load_scene` also supports
+compositing kind 1 for `render_compare`). NumPy raster and shading, Pillow for
+the garage blur.
 
 - every triangle is cut into pixel tiles and tested against the pixel centres
   (`_fragments`); per pixel the nearest fragment wins (z-buffer, 1 / z);

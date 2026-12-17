@@ -1,6 +1,6 @@
 # Garage pictures, HUD badge and model name
 
-Updated: 2026-12-16
+Updated: 2026-12-17
 
 How DSF shows a car's picture, maker badge and model name, and how ported cars get their
 own. Code: `src/dsfforza/game/gui_assets.py`, `src/dsfforza/game/car_render.py`,
@@ -72,12 +72,16 @@ pitch 13°, distance 1.3 car lengths.
 
 **Renderer (`src/dsfforza/game/car_render.py`, ~1 s/car in numpy):**
 
-- **Geometry:** clean exterior (kind 2), wheel part placed on every UPVH hub quaternion, and
-  interior (kind 1) without glass or gauge needles. Wheel-part submodels whose vertices all
-  have semantic 9 byte 3 = 2 are skipped (`_fades_in`, speed-blur discs `#211`/`#221`).
-- **Raster & depth bias:** 1–16 px tiles, two-sided with back faces losing depth ties;
-  interior fragments win only when nearer by 0.2% behind glass, 3% elsewhere (prevents
-  cockpit shell poking through exterior bonnets).
+- **Geometry:** clean exterior (kind 2) and wheel part placed on every UPVH hub quaternion
+  (`render_car` calls `load_scene(..., interior=False)`). Kind 2 already contains every car's
+  own cabin (the converted cockpit cabin / chase ring for converted-cockpit ports, Forza's
+  LOD-1 cabin for non-cockpit ports, and the vanilla chase cabin for stock vehicles); loading
+  kind 1 on top drew the host car's vanilla interior (hood, roof, sunroof, mirrors) through
+  ports that keep their host's kind-1 interior. Wheel-part submodels whose vertices all have
+  semantic 9 byte 3 = 2 are skipped (`_fades_in`, speed-blur discs `#211`/`#221`).
+- **Raster & depth bias:** 1–16 px tiles, two-sided with back faces losing depth ties
+  (when `load_scene(..., interior=True)` is used by `render_compare`, interior fragments win
+  only when nearer by 0.2% behind glass, 3% elsewhere).
 - **Glass & materials:** two transparent layers (~58% transmission + Schlick Fresnel +
   highlight); SSIC shared textures read channel-packed (`tex.r * lerp(1, paint, tex.b)`,
   `lights.md`), local textures as colour; paint uses palette entry 0 ("Paint colour").
@@ -794,7 +798,7 @@ and mesh mismatches. No per-model correction is applied.
 | field of view (bounding sphere fills width) | `_View` | tooling | scaled by `_picture_fit`; distance sets perspective |
 | camera fit: grid, steps, masks (`FIT_LEFT` 135, alpha 200, diff 40) | `fit_camera`, `vanilla_car_mask`, `_vanilla_score` | tooling | measurement |
 | render 1000x1000; car box at alpha 250 (shadow alone peaks at 92) | `RENDER_SIZE`, `render_car` | tooling | |
-| geometry: clean exterior, rest-hub wheels, interior, no blur discs | `load_scene` | derived | `vehicle-model.md`, `wheel_clearance`, `#221` |
+| geometry: clean exterior (with its own cabin), rest-hub wheels, no kind-1 overlay, no blur discs | `render_car`, `load_scene` | derived | `vehicle-model.md`, `cockpit.md`, `wheel_clearance`, `#221` |
 | AO: converter sky term undone | `_shade` | derived | `vehicle-model.md` |
 | studio light, environment, exposure | `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE` | authored, fails tone comparison | "Tone validation" (`#550`) |
 | material responses, glass | `SHADING`, `GLASS_*` | fitted | `#550` |
