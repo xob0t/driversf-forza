@@ -57,15 +57,9 @@
           </div>
         </details>
         <button id="runtime-status" class="dot" aria-haspopup="dialog" aria-controls="section-checklist">Checking…</button>
-        <details class="menu" id="add-forza">
-          <summary class="button" aria-label="Add Forza">
-            <svg class="icon" aria-hidden="true"><use href="#plus"/></svg><span>Add Forza</span>
-          </summary>
-          <div class="popup">
-            <button id="btn-add-forza-dir">Add folder</button>
-            <button data-add-files>Add files (ISO / DLC)</button>
-          </div>
-        </details>
+        <button id="btn-add-forza" data-add-forza title="Add a folder containing Forza ISOs or DLCs" aria-label="Add Forza folder">
+          <svg class="icon" aria-hidden="true"><use href="#plus"/></svg><span>Add Forza</span>
+        </button>
       </div>
       <details class="menu" id="settings">
         <summary aria-label="Settings" title="Settings">
@@ -92,7 +86,7 @@
       <div id="global-banner" class="hidden" role="status"></div>
       <div id="picker-fallback" class="hidden" role="alert"></div>
       <input type="file" id="input-readonly-game" webkitdirectory directory multiple hidden />
-      <input type="file" id="input-forza-files" multiple hidden />
+      <input type="file" id="input-forza-dir" webkitdirectory directory multiple hidden />
 
       <section id="welcome">
         <!-- San Francisco at dusk. -->
@@ -165,7 +159,7 @@
             ZIP export
           </button>
           <span aria-hidden="true">·</span>
-          <button class="link" data-add-files>Add Forza files</button>
+          <button class="link" data-add-forza>Add Forza folder</button>
         </div>
         <div id="pending-files" role="status"></div>
         <p class="tip">Drop Forza ISOs in <code>dsfcars\sources\</code> or add them anytime<span>Runs locally in your browser</span></p>
@@ -178,17 +172,39 @@
             <button id="close-setup" class="link" autofocus aria-label="Close runtime setup">×</button>
           </div>
           <p id="check-hint"></p>
-          <div class="runtime-actions">
-            <button id="btn-install-text-runtime" class="primary">Install Lua &amp; INI</button>
-            <button id="btn-recheck">Re-check</button>
-          </div>
           <div id="setup-feedback" class="hidden" role="status"></div>
           <div id="checklist-grid"></div>
-          <details id="runtime-details">
-            <summary>Details</summary>
-            <div id="check-details"></div>
-          </details>
+          <div class="setup-foot">
+            <span id="setup-summary"></span>
+            <div class="setup-foot-actions">
+              <button id="btn-reinstall-text-runtime" class="link" hidden>Reinstall Lua &amp; INI</button>
+              <button id="btn-recheck">Re-check</button>
+            </div>
+          </div>
         </dialog>
+        <div id="workspace-alerts" class="workspace-alerts" aria-live="polite">
+          <div id="alert-runtime" class="callout warn" hidden>
+            <div class="callout-body">
+              <strong id="alert-runtime-title" class="dot warn"></strong>
+              <p id="alert-runtime-text"></p>
+            </div>
+            <div class="callout-actions">
+              <a id="alert-runtime-download" class="button primary" hidden>Update</a>
+              <button id="alert-runtime-open" type="button">Open setup</button>
+            </div>
+          </div>
+          <div id="alert-forza" class="callout warn" hidden>
+            <div class="callout-body">
+              <strong class="dot warn">No Forza game data found</strong>
+              <p>Add a folder with Forza Horizon or Motorsport 4 <code>.iso</code> / DLC files (or place them in <code>dsfcars\sources\</code>) to browse and build cars.</p>
+            </div>
+            <div class="callout-actions">
+              <button type="button" class="primary" data-add-forza>
+                <svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza folder
+              </button>
+            </div>
+          </div>
+        </div>
         <div id="discover-progress" class="hidden" role="status">
           <span class="spinner"></span><span id="discover-progress-text"></span>
         </div>

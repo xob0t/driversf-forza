@@ -22,6 +22,6 @@ Zero-build-step static browser app that converts Xbox 360 Forza (FH1 / FM4 / FM4
 
 - `index.html`, `styles.css`, `app.js` — UI, roster filtering, Screen Wake Lock, and Pyodide Web Worker pool orchestration.
 - `fs-bridge.js` — File System Access API (`showDirectoryPicker`) + `<input webkitdirectory>` fallback, XISO/STFS header scanner, and zero-dependency stored ZIP reader/writer.
-- `runtime-check.js` — Instant browser-side game integrity check (Web Crypto SHA-256 on `Install/dngvehicles.sp`, `DSFCARS-CAPABILITIES:` scan on `plugins/dsfcars.asi` including built-in `lua.bootstrap`, ASI loader check, optional VC++ x86 reminder only when a third-party `DriverNGHook.asi` is present, and one-click Lua/INI installer).
+- `runtime-check.js` — Instant browser-side game integrity check (Web Crypto SHA-256 on `Install/dngvehicles.sp`, `DSFCARS-CAPABILITIES:` scan on `plugins/dsfcars.asi` including built-in `lua.bootstrap`, ASI loader check, and one-click Lua/INI installer).
 - `worker.js` — Dedicated ES Module Web Worker running Pyodide 314.0.8, lazy `WORKERFS` mounts, OPFS shared cache persistence, optional `dsff_accel.so` C++17 WASM accelerator, and optional `xma_wasm` FSB4/XMA2 audio decoder.
 - `worker_py.py` — Pure Python worker API (`discover`, `prewarm`, `build_car`, `apply_manager`), unit-tested under CPython (`tests/test_web_worker_py.py`) and verified in Pyodide.

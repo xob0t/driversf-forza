@@ -230,8 +230,9 @@ files (`<input type="file">`):
      for Ultimate ASI Loader when missing.
    - Ensures `Common/UserLuaScripts/bootstrap.lua` and `Common/UserLuaScripts/dsfcars/register.lua`
      match the bundled Lua files (chaining any foreign `bootstrap.lua`).
-   - Reminds the user to close `Driver.exe` before writing, and surfaces a soft VC++ 2015-2022 x86
-     (`vc_redist_x86_url`) info note only if a third-party `plugins/DriverNGHook.asi` is detected.
+   - Reminds the user to close `Driver.exe` before writing (no `DriverNGHook.asi` or VC++ x86
+     runtime row is shown, since `dsfcars.asi` bootstraps Lua itself and stands down automatically
+     if a third-party `DriverNGHook.asi` is present).
 2. **Car selection, build & direct install**:
    - Lists available Forza cars from the picked ISOs/DLCs and already-installed `.dsfcar`
      packages (with `source.builder` version comparison from #722 to flag outdated cars).
