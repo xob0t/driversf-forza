@@ -3106,47 +3106,103 @@ class Texturing:
                 used_emit[iy.clip(0, sh - 1), ix.clip(0, sw - 1)] = True
         return in_raw & ~used_emit
 
+    def _accum_native_lens_view(
+        self,
+        *,
+        front: bool,
+        sw: int,
+        sh: int,
+        im1: np.ndarray,
+        raw_img: np.ndarray,
+        acc: np.ndarray,
+        cnt: np.ndarray,
+    ) -> None:
+        """Pull-sample the orthographic opaque lamp view at every native FORZA_LensMultiply
+        texel and accumulate the GPU post-lens RGBA (behind * filter) into (acc, cnt)."""
+        from dsfforza.convert import _geom, lenses
+
+        vd = self._lamp_view(front=front, grid=True, with_depth=True)
+        if vd is None:
+            return
+        (rows, cols), hit, (x0, y0), step, depth_opaque = vd
+        H, W = hit.shape
+        bg_row = np.full((H, W), -1, dtype=np.int64)
+        bg_col = np.full((H, W), -1, dtype=np.int64)
+        bg_row[hit] = rows
+        bg_col[hit] = cols
+        pwl_lut = _pwl_lin_lut()
+        housing = np.array(lenses.HOUSING, dtype=np.float64)
+        for spec_idx, (p_list, u_list) in self._group_optics_tris(self.native_lens_tris, front=front).items():
+            P = np.array(p_list, dtype=np.float64)
+            U = np.array(u_list, dtype=np.float64)
+            ix, iy, bary, at = _geom.texels_many(U * (sw, sh))
+            if not len(ix):
+                continue
+            owner = np.repeat(np.arange(len(P)), np.diff(at))
+            ok = (ix >= 0) & (ix < sw) & (iy >= 0) & (iy < sh)
+            ix, iy, bary, owner = ix[ok], iy[ok], bary[ok], owner[ok]
+            pos = np.einsum("ij,ijk->ik", bary, P[owner])
+            gx = np.floor((pos[:, 0] - x0) / step).astype(np.int64)
+            gy = np.floor((pos[:, 1] - y0) / step).astype(np.int64)
+            in_grid = (gx >= 0) & (gx < W) & (gy >= 0) & (gy < H)
+            bg = np.broadcast_to(housing, (len(ix), 4)).copy()
+            if in_grid.any():
+                ig_gx, ig_gy = gx[in_grid], gy[in_grid]
+                ig_hit = hit[ig_gy, ig_gx] & (pos[in_grid, 2] > depth_opaque[ig_gy, ig_gx] - 1e-4)
+                if ig_hit.any():
+                    idx_hit = np.flatnonzero(in_grid)[ig_hit]
+                    bg[idx_hit] = im1[bg_row[ig_gy[ig_hit], ig_gx[ig_hit]], bg_col[ig_gy[ig_hit], ig_gx[ig_hit]]]
+            spec = self.optics_mul_specs[spec_idx]
+            flt = np.clip(pwl_lut[raw_img[iy, ix, :3]] * np.asarray(spec.scale) + np.asarray(spec.bias), 0.0, 1.0)
+            out_px = np.empty_like(bg)
+            out_px[:, :3] = bg[:, :3] * np.sqrt(flt)
+            out_px[:, 3] = bg[:, 3] * flt.max(axis=-1)
+            np.add.at(acc, (iy, ix), out_px)
+            np.add.at(cnt, (iy, ix), 1.0)
+
     def _red_lamp_curve_native(self, sw: int, sh: int, src, regions):
-        """Post-lens red lamp curve when native GPU optics are active: keep the car's
-        fm.LIGHTS region scan, exclude LIGHTS_RAW-only opacity rects not sampled by any
-        emitting fm.LIGHTS subsection, and attenuate FORZA_LensMultiply-covered backing
-        texels by their linear filter F (rgb by sqrt(F), glow alpha by F)."""
+        """Post-lens red lamp curve when native GPU optics are active: pull-sample the
+        orthographic opaque backing onto every native FORZA_LensMultiply lens texel
+        (LIGHTS_RAW-only pixels) through its decoded linear filter F (rgb * sqrt(F),
+        alpha * max(F)), then scan the deduplicated union of fm.LIGHTS and fm.LIGHTS_RAW
+        regions while skipping unprojected LIGHTS_RAW-only padding texels."""
         body = getattr(self, "_plan_body", None)
         lods = getattr(self, "_plan_lods", None)
         if not body or not lods:
             return None
-        im = np.frombuffer(bytes(src), np.uint8).reshape(sh, sw, 4).astype(np.float64)
-        if self.native_lens_tris:
-            for front in (False, True):
-                vd = self._lamp_view(front=front, grid=True, with_depth=True)
-                if vd is None:
-                    continue
-                fm_map = self._rear_lens_filter_map(vd, front=front, include_covers=False)
-                if fm_map is not None:
-                    cov = np.isfinite(fm_map[..., 0])
-                    f_lin = np.clip(fm_map[cov], 0.0, 1.0)
-                    im[cov, :3] *= np.sqrt(f_lin)
-                    im[cov, 3] *= f_lin.max(axis=-1)
         raw_only = self._raw_only_lights_mask(sw, sh, body, lods)
-        area = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) for r in regions)
+        if raw_only is None or not raw_only.any():
+            return None
+        im1 = np.frombuffer(bytes(src), np.uint8).reshape(sh, sw, 4)
+        im_est = im1.astype(np.float64).copy()
+        projected = np.zeros((sh, sw), dtype=bool)
+        if fm.LIGHTS_RAW in self.families and self.native_lens_tris:
+            raw_img = np.frombuffer(bytes(self.atlases.get(fm.LIGHTS_RAW)[2]), np.uint8).reshape(sh, sw, 4)
+            acc = np.zeros((sh, sw, 4), dtype=np.float64)
+            cnt = np.zeros((sh, sw), dtype=np.float64)
+            for front in (False, True):
+                self._accum_native_lens_view(front=front, sw=sw, sh=sh, im1=im1, raw_img=raw_img, acc=acc, cnt=cnt)
+            proj = raw_only & (cnt > 0)
+            if proj.any():
+                im_est[proj] = acc[proj] / cnt[proj, None]
+                projected = proj
+        in_reg = np.zeros((sh, sw), dtype=bool)
+        for reg in (*regions, *self.regions.get(fm.LIGHTS_RAW, ())):
+            in_reg[max(0, reg.src[1]) : min(sh, reg.src[3]), max(0, reg.src[0]) : min(sw, reg.src[2])] = True
+        in_reg &= ~(raw_only & ~projected)
+        area = int(in_reg.sum())
+        if area <= 0:
+            return []
         step = max(1, int((area / RED_CURVE_SAMPLES) ** 0.5))
-        scores = []
-        for reg in regions:
-            ys = slice(reg.src[1], min(sh, reg.src[3]), step)
-            xs = slice(reg.src[0], min(sw, reg.src[2]), step)
-            px = im[ys, xs]
-            if raw_only is not None:
-                px = px[~raw_only[ys, xs]]
-            else:
-                px = px.reshape(-1, 4)
-            if not len(px):
-                continue
-            r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
-            is_red = (r > 1.6 * g) & (r > 1.6 * b)
-            if is_red.any():
-                sc = (a[is_red] / 255.0) * (0.6 + 0.4 * np.maximum(np.maximum(r[is_red], g[is_red]), b[is_red]) / 255.0)
-                scores.extend(sc.tolist())
-        return scores
+        px = im_est[::step, ::step][in_reg[::step, ::step]]
+        if not len(px):
+            return []
+        r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
+        is_red = (r > 1.6 * g) & (r > 1.6 * b)
+        if not is_red.any():
+            return []
+        sc = (a[is_red] / 255.0) * (0.6 + 0.4 * np.maximum(np.maximum(r[is_red], g[is_red]), b[is_red]) / 255.0)
+        return sc.tolist()
 
     def _red_lamp_curve(self):
         """This car's red lamp curve (red_lamp_curve) from the red texels inside its

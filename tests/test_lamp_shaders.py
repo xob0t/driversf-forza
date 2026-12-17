@@ -1060,6 +1060,108 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIsNotNone(got)
         np.testing.assert_allclose(got[1, 1, 0], float(dm._pwl_lin_lut()[186]), atol=1e-6)
 
+    def test_red_lamp_curve_native_projects_lens_texels_and_dedups_regions(self) -> None:
+        """_red_lamp_curve_native pull-samples backing bulbs onto raw_only lens texels without double-counting."""
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 16, 16
+        # Backing bulb region [0..8, 0..16]: bright red (255, 0, 0, 200).
+        # Raw lens region [8..16, 0..16]: raw red swatch (200, 0, 0, 255).
+        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr[:, :8] = [255, 0, 0, 200]
+        arr[:, 8:] = [200, 0, 0, 255]
+        raw_bytes = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw_bytes)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        # Rear backing bulb quad at z=1.9, UV [0..0.5, 0..1]; front-facing lens quad at z=2.0, UV [0.5..1.0, 0..1]
+        verts = [
+            carbin.Vertex((0.0, 0.0, 1.9), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 1.9), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.2, 1.9), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 1.9), (0.0, 1.0), (0.0, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.0, 2.0), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 2.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.2, 2.0), (1.0, 1.0), (1.0, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 2.0), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
+        ]
+        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
+        sub_lens = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
+        sec = carbin.Section(
+            "body",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=verts,
+            subsections=[sub_bg, sub_lens],
+        )
+        t._plan_body = [sec]
+        t._plan_lods = {1}
+        t.optics_mul_map = {id(sub_lens): 0}
+        t.resolved[(id(sec), id(sub_bg))] = fm.SubMaterial(
+            "textured_reflector", "lights", fm.LIGHTS, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
+        )
+        t.resolved[(id(sec), id(sub_lens))] = fm.SubMaterial(
+            "detail_glass_red", "lights", fm.LIGHTS_RAW, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
+        )
+        t.lamp_tris = [
+            (
+                1,
+                [verts[0].position, verts[1].position, verts[2].position],
+                [verts[0].uv0, verts[1].uv0, verts[2].uv0],
+                ("body", "textured_reflector"),
+            ),
+            (
+                1,
+                [verts[0].position, verts[2].position, verts[3].position],
+                [verts[0].uv0, verts[2].uv0, verts[3].uv0],
+                ("body", "textured_reflector"),
+            ),
+        ]
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(0.5, 0.0, 0.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        t.native_lens_tris = [
+            (
+                1,
+                [verts[4].position, verts[5].position, verts[6].position],
+                [verts[4].uv0, verts[5].uv0, verts[6].uv0],
+                0,
+                id(sub_lens),
+            ),
+            (
+                1,
+                [verts[4].position, verts[6].position, verts[7].position],
+                [verts[4].uv0, verts[6].uv0, verts[7].uv0],
+                0,
+                id(sub_lens),
+            ),
+        ]
+        # Overlapping LIGHTS [0..16, 0..16] and LIGHTS_RAW [8..16, 0..16]: must deduplicate to <= 256 samples.
+        t.regions = {
+            fm.LIGHTS: [dm.Region(fm.LIGHTS, (0, 0, 16, 16))],
+            fm.LIGHTS_RAW: [dm.Region(fm.LIGHTS_RAW, (8, 0, 16, 16))],
+        }
+        scores = t._red_lamp_curve_native(sw, sh, raw_bytes, t.regions[fm.LIGHTS])
+        self.assertIsNotNone(scores)
+        self.assertLessEqual(len(scores), sw * sh)
+        # Backing bulb has score ~ (200/255)*1.0 = 0.784; projected lens texels are attenuated well below 0.5.
+        self.assertGreater(sum(1 for s in scores if s < 0.5), 64)
+        self.assertGreater(sum(1 for s in scores if s > 0.7), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

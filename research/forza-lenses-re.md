@@ -681,10 +681,12 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      715 cars use native optics (`649` multiply+reflect, `541` plain `glass` cover, `184`
      `lights_glass`); `45` cars retain non-native fallback for at least one lamp with no drawn
      emitting backing (`0` cars left on `fm.LIGHTS_RAW`, `0` cars lose any drawn LOD1
-     HEAD/TAIL/BRAKE/REV/IND function; fallback lamps verified including `fh1/NIS_GTR_12`
-     `1,696/1,700` nonzero, `fm4/CAD_CTSV_04` `4,501/5,442`, `fm4/MER_CLKGTR_98` `21/113`,
-     `fh1/LEX_LFA_10` `13,728/13,772`, `fh1/CHR_Cuda426_71` `12,628/12,628` & `11,148/12,672`,
-     and `fh1/CHE_CorvetteGSC_10` `19,447/23,437`); max transparent submodels per LOD `T = 9`
+     HEAD/TAIL/BRAKE/REV/IND function; decoded 1024² DXT5 DDS fallback lamps verified including
+     `fh1/NIS_GTR_12` `1,696/1,700` (mean `20.38`), `fm4/CAD_CTSV_04` `4,997/5,442` (`15.86`),
+     `fm4/NIS_SkylineMinesR32_93` `8,497/8,510` (`59.69`) & `8,500/8,500` (`58.29`),
+     `fm4/MER_CLKGTR_98` `21/113` (`4.74`), `fh1/LEX_LFA_10` `13,726/13,772` (`7.99`),
+     `fh1/CHR_Cuda426_71` `12,628/12,628` (`90.06`) & `9,538/12,672` (`13.64`), and
+     `fh1/CHE_CorvetteGSC_10` `20,077/23,437` (`31.47`)); max transparent submodels per LOD `T = 9`
      (strictly `< 16` on all 722 cars).
    - **XML trailing-block edge case (converter consistency check):**
      `fm4/DOD_126_ViperGTSR_03/ShaderSettings.xml` has an orphan
