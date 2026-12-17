@@ -513,7 +513,7 @@ export async function pickGameDirectory() {
   }
   try {
     const handle = await window.showDirectoryPicker({ id: "dsf-game-folder", mode: "readwrite" });
-    return { source: new DirectoryGameSource(handle, "readwrite"), error: null, fallbackReason: null };
+    return { source: new DirectoryGameSource(handle, "readwrite"), handle, error: null, fallbackReason: null };
   } catch (err) {
     if (err?.name === "AbortError") {
       return { source: null, error: null, fallbackReason: null };
@@ -535,24 +535,166 @@ export async function pickGameDirectory() {
 }
 
 /**
+ * Scan a previously obtained Forza `FileSystemDirectoryHandle` for Xbox 360 ISOs / STFS DLC packs.
+ */
+export async function scanForzaDirectoryHandle(handle) {
+  const results = [];
+  const seen = new Set();
+  await scanDirectoryHandleForForza(handle, `external/${handle.name}`, results, seen, 5, 0);
+  return results;
+}
+
+/**
  * Pick an external folder containing Forza ISOs / FM4 DLC packs (read-only).
  */
 export async function pickExternalForzaDirectory() {
   if (!hasDirectoryPicker()) {
-    return { files: [], cancelled: false, unsupported: true };
+    return { files: [], handle: null, cancelled: false, unsupported: true };
   }
   try {
     const handle = await window.showDirectoryPicker({ id: "forza-sources-folder", mode: "read" });
-    const results = [];
-    const seen = new Set();
-    await scanDirectoryHandleForForza(handle, `external/${handle.name}`, results, seen, 5, 0);
-    return { files: results, cancelled: false, unsupported: false, folderName: handle.name };
+    const results = await scanForzaDirectoryHandle(handle);
+    return { files: results, handle, cancelled: false, unsupported: false, folderName: handle.name };
   } catch (err) {
     if (err?.name === "AbortError") {
-      return { files: [], cancelled: true, unsupported: false };
+      return { files: [], handle: null, cancelled: true, unsupported: false };
     }
     throw err;
   }
+}
+
+export function openGameSourceFromHandle(handle) {
+  return new DirectoryGameSource(handle, "readwrite");
+}
+
+export async function queryHandlePermission(handle, mode = "read") {
+  if (!handle || typeof handle.queryPermission !== "function") return "prompt";
+  try {
+    return await handle.queryPermission({ mode });
+  } catch {
+    return "denied";
+  }
+}
+
+export async function requestHandlePermission(handle, mode = "read") {
+  if (!handle || typeof handle.requestPermission !== "function") return false;
+  try {
+    return (await handle.requestPermission({ mode })) === "granted";
+  } catch {
+    return false;
+  }
+}
+
+// --- IndexedDB persistence for FileSystemDirectoryHandle ------------------------------------
+
+const HANDLES_DB = "dsfforza-web-handles-v1";
+const HANDLES_STORE = "handles";
+
+function openHandlesDb() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(HANDLES_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(HANDLES_STORE)) {
+          db.createObjectStore(HANDLES_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGet(key) {
+  const db = await openHandlesDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDLES_STORE, "readonly");
+      const req = tx.objectStore(HANDLES_STORE).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPut(key, value) {
+  const db = await openHandlesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDLES_STORE, "readwrite");
+      tx.objectStore(HANDLES_STORE).put(value, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbDelete(key) {
+  const db = await openHandlesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDLES_STORE, "readwrite");
+      tx.objectStore(HANDLES_STORE).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function saveGameHandle(handle) {
+  if (!handle) return false;
+  return idbPut("game", { handle, name: handle.name || "Driver: San Francisco", savedAt: Date.now() });
+}
+
+export async function loadGameHandle() {
+  const rec = await idbGet("game");
+  return rec?.handle ? rec : null;
+}
+
+export async function clearGameHandle() {
+  return idbDelete("game");
+}
+
+export async function loadSavedForzaHandles() {
+  const list = await idbGet("forza");
+  if (!Array.isArray(list)) return [];
+  return list.filter((item) => item?.handle);
+}
+
+export async function addSavedForzaHandle(handle) {
+  if (!handle) return false;
+  const existing = await loadSavedForzaHandles();
+  const kept = [];
+  for (const item of existing) {
+    let same = false;
+    try {
+      same = typeof item.handle.isSameEntry === "function"
+        ? await item.handle.isSameEntry(handle)
+        : item.name === handle.name;
+    } catch {
+      same = item.name === handle.name;
+    }
+    if (!same) kept.push(item);
+  }
+  kept.push({ handle, name: handle.name || "Forza", savedAt: Date.now() });
+  return idbPut("forza", kept);
+}
+
+export async function clearSavedForzaHandles() {
+  return idbDelete("forza");
 }
 
 /**

@@ -153,6 +153,32 @@ h1 {
 .intro { margin: 12px auto 32px; font-size: 17px; color: #c1c2c5; text-wrap: balance; }
 #btn-open-game { padding: 15px 28px; gap: 11px; border-radius: 9px; font-size: 16px; }
 #btn-open-game .icon { font-size: 18px; stroke-width: 2; }
+.saved-resume {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#saved-resume-meta {
+  font-size: 13px;
+  color: var(--muted);
+}
+#saved-resume:not([hidden]) + #btn-open-game {
+  background: #222426;
+  border-color: #393b3d;
+  color: #e4e4e4;
+  min-height: 40px;
+  padding: 8px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: none;
+}
+#saved-resume:not([hidden]) + #btn-open-game:hover:enabled {
+  background: #303235;
+  border-color: #57595d;
+  box-shadow: none;
+}
 .alternate { color: #777a7e; gap: 15px; margin: 12px auto 0; }
 #pending-files { color: var(--green); font-size: 13px; }
 .tip { margin-top: auto; padding-top: 48px; color: #96999f; font-size: 13px; }
