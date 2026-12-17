@@ -191,7 +191,16 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
   const asiPath = asiCfg.path || "plugins/dsfcars.asi";
   const reqCaps = Array.isArray(asiCfg.required_capabilities)
     ? asiCfg.required_capabilities
-    : ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"];
+    : [
+        "archive.packages",
+        "archive.ids",
+        "archive.gui_pictures",
+        "lua.packages",
+        "lua.bootstrap",
+        "locale.strings",
+        "hud.fonts",
+        "archive.lamp_shaders",
+      ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);
   const hasLegacyAsi = await gameSource.exists("plugins/dsfforza.asi");

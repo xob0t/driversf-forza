@@ -591,7 +591,7 @@ async function handleApplyManager(id, payload) {
     }
   }
 
-  sendProgress(id, "manager", "Running car_manager & regenerating GUI/locale files...");
+  sendProgress(id, "manager", "Updating car list and plugin files...");
   py.globals.set("_dsff_actions_json", JSON.stringify(payload.actions || []));
   py.globals.set("_dsff_allow_missing", Boolean(payload.allowMissingPlugin));
   const resJson = py.runPython(`

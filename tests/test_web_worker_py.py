@@ -302,6 +302,27 @@ class ApplyManagerTest(unittest.TestCase):
         self.assertEqual(res["status"]["cars"][0]["key"], key)
         self.assertEqual(res["status"]["cars"][0]["id"], 3)
 
+    def test_collect_staged_writes_tracks_virtual_gui_lists(self) -> None:
+        stage = self.tmp / "stage-vgui"
+        (stage / "dsfcars" / "cars").mkdir(parents=True)
+        for name in ("manager.json", "cars.txt", "pictures.txt", "strings.txt", "glyphs.txt"):
+            (stage / "dsfcars" / "cars" / name).write_text("ok\n", encoding="utf-8")
+        writes, deletes = worker_py._collect_staged_writes(stage, set(), set())
+        self.assertIn("dsfcars/cars/pictures.txt", writes)
+        self.assertIn("dsfcars/cars/strings.txt", writes)
+        self.assertIn("dsfcars/cars/glyphs.txt", writes)
+        self.assertIn("dsfcars/generated", deletes)
+        self.assertNotIn("dsfcars/cars/pictures.txt", deletes)
+
+        # When virtual lists are absent (e.g. zero enabled cars), they are marked for deletion.
+        for name in ("pictures.txt", "strings.txt", "glyphs.txt"):
+            (stage / "dsfcars" / "cars" / name).unlink()
+        writes2, deletes2 = worker_py._collect_staged_writes(stage, set(), set())
+        self.assertNotIn("dsfcars/cars/pictures.txt", writes2)
+        self.assertIn("dsfcars/cars/pictures.txt", deletes2)
+        self.assertIn("dsfcars/cars/strings.txt", deletes2)
+        self.assertIn("dsfcars/cars/glyphs.txt", deletes2)
+
     def test_missing_plugin_gate_and_override(self) -> None:
         (self.game / car_manager.PLUGIN).unlink()
         pkgs = self.tmp / "pkgs"
