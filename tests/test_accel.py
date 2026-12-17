@@ -713,6 +713,7 @@ class AccelLoaderTest(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
                 mock.patch.object(_accel, "_dll_candidates", return_value=missing),
+                mock.patch.object(_accel, "is_checkout", return_value=True),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
             ):
@@ -746,6 +747,7 @@ class AccelLoaderTest(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
                 mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel, "is_checkout", return_value=True),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -827,6 +829,7 @@ class AccelLoaderTest(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
                 mock.patch.object(_accel, "_dll_candidates", return_value=(dll,)),
+                mock.patch.object(_accel, "is_checkout", return_value=True),
                 mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
                 mock.patch.object(_accel.sys, "platform", "win32"),
                 mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
@@ -924,7 +927,8 @@ class AccelLoaderTest(unittest.TestCase):
             release.mkdir()
             (release / "VERSION").write_text("v1.0.0 deadbeef\n", encoding="utf-8")
             missing_st = _accel.AccelStatus(state="missing", detail="not found at plugin\\dsff_accel.dll")
-            rel_warn = _accel.warning(missing_st, repo=release)
+            with mock.patch.object(_accel.sys, "platform", "win32"):
+                rel_warn = _accel.warning(missing_st, repo=release)
             self.assertIsNotNone(rel_warn)
             self.assertIn("quarantine", rel_warn)
             self.assertIn("plugin\\dsff_accel.dll", rel_warn)
@@ -955,6 +959,116 @@ class AccelLoaderTest(unittest.TestCase):
                 self.assertIn("integrity check", warn_rel)
                 self.assertIn("plugin\\dsff_accel.dll", warn_rel)
                 self.assertNotIn("build.ps1", warn_rel)
+
+    def test_emscripten_loader_candidates_stamps_and_warnings(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self):
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            (checkout / "tools" / "accel" / "src").mkdir(parents=True)
+            (checkout / "tools" / "accel" / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
+            (checkout / "tools" / "accel" / "build-wasm.ps1").write_bytes(b"# ps1\n")
+            (checkout / "tools" / "accel" / "build-wasm.sh").write_bytes(b"# sh\n")
+            wasm_digest = _accel.sources_digest(checkout / "tools" / "accel", wasm=True)
+
+            so = checkout / "out" / "accel" / "dsff_accel.so"
+            so.parent.mkdir(parents=True)
+            so.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            self.assertEqual(_accel.stamp_path(so).name, "dsff_accel.wasm.build.json")
+
+            # Current stamp loads cleanly under emscripten wasm32 (4-byte pointers).
+            _accel.stamp_path(so).write_text(
+                json.dumps(
+                    {
+                        "sources": wasm_digest,
+                        "sha256": _accel.sha256_file(so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "emscripten_5_0_3",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "emscripten"),
+                mock.patch.object(_accel.sysconfig, "get_platform", return_value="emscripten-5.0.3-wasm32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=4),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                os.environ.pop("DSFFORZA_ACCEL_PATH", None)
+                self.assertEqual(
+                    _accel._dll_candidates(),
+                    (checkout / "out" / "accel" / "dsff_accel.so", checkout / "plugin" / "dsff_accel.so"),
+                )
+                self.assertIsNotNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "loaded")
+                self.assertEqual(st.stamp, "current")
+                self.assertTrue(st.active)
+                self.assertIsNone(_accel.warning())
+
+            # Platform mismatch in WASM stamp flags stale with build-wasm guidance.
+            _accel.stamp_path(so).write_text(
+                json.dumps(
+                    {
+                        "sources": wasm_digest,
+                        "sha256": _accel.sha256_file(so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "emscripten_4_0_0",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "emscripten"),
+                mock.patch.object(_accel.sysconfig, "get_platform", return_value="emscripten-5.0.3-wasm32"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=4),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                os.environ.pop("DSFFORZA_ACCEL_PATH", None)
+                st_plat = _accel.status()
+                self.assertEqual(st_plat.state, "stale")
+                self.assertIn("platform", st_plat.detail)
+                warn_plat = _accel.warning()
+                self.assertIsNotNone(warn_plat)
+                self.assertIn("build-wasm", warn_plat)
+
+            # DSFFORZA_ACCEL_PATH overrides default candidates.
+            custom = root / "custom" / "dsff_accel.so"
+            with mock.patch.dict(os.environ, {"DSFFORZA_ACCEL_PATH": str(custom)}, clear=False):
+                self.assertEqual(_accel._dll_candidates(), (custom,))
+
+            # 64-bit pointer size on emscripten is rejected as wrong-arch.
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel.sys, "platform", "emscripten"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNone(_accel.load())
+                self.assertEqual(_accel.status().state, "wrong-arch")
 
 
 if __name__ == "__main__":
