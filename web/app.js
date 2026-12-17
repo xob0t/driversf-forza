@@ -445,7 +445,7 @@ function renderSources(result) {
     `<li>${escapeHtml(f.name)}
       <span class="src-meta">${formatBytes(f.size)} · ${f.kind === "stfs" ? "STFS" : "XISO"} · ${escapeHtml(f.origin)}</span>
     </li>`
-  ).join("") || "<li>Add an Xbox 360 ISO or DLC pack, or rescan after copying files into dsfcars\\sources\\.</li>";
+  ).join("") || "<li>Add an Xbox 360 ISO or DLC pack, or rescan after copying files into dsfcars/sources/.</li>";
 }
 
 // Keep the active game folder and worker mounts stable throughout a scan, install or build.
@@ -578,14 +578,14 @@ function checklistRowMeta(item, res, writable) {
       return {
         name,
         note: res.hasExe || res.gameValid
-          ? "Restore the original 1.04 Install\\dngvehicles.sp archive."
+          ? "Restore the original 1.04 Install/dngvehicles.sp archive."
           : "Choose the game folder containing Driver.exe.",
         actionLabel: null,
       };
     case "legacy_layout":
       return {
         name,
-        note: "Run tools\\install.ps1 -Migrate first so cars keep their save IDs.",
+        note: "Run tools/install.ps1 -Migrate first so cars keep their save IDs.",
         actionLabel: null,
       };
     case "dsfcars_asi": {
@@ -596,22 +596,22 @@ function checklistRowMeta(item, res, writable) {
         return {
           name,
           note: missing
-            ? `Missing ${missing} — download and replace plugins\\dsfcars.asi.`
-            : "Installed plugin is outdated — download and replace plugins\\dsfcars.asi.",
+            ? `Missing ${missing} — download and replace plugins/dsfcars.asi.`
+            : "Installed plugin is outdated — download and replace plugins/dsfcars.asi.",
           actionLabel: "Update",
         };
       }
       if (item.badge === "Update available") {
         return {
           name,
-          note: "Newer release available — download and replace plugins\\dsfcars.asi.",
+          note: "Newer release available — download and replace plugins/dsfcars.asi.",
           actionLabel: "Update",
         };
       }
       if (item.status === "error") {
         return {
           name,
-          note: "Replace legacy plugin with the current plugins\\dsfcars.asi.",
+          note: "Replace legacy plugin with the current plugins/dsfcars.asi.",
           actionLabel: "Download",
         };
       }
@@ -625,7 +625,7 @@ function checklistRowMeta(item, res, writable) {
       return {
         name,
         note: item.status === "warn"
-          ? "DLL found, but not recognized as Ultimate ASI Loader — verify it loads plugins\\*.asi or replace it."
+          ? "DLL found, but not recognized as Ultimate ASI Loader — verify it loads plugins/*.asi or replace it."
           : "Download Win32 Ultimate ASI Loader and copy dinput8.dll into the game folder.",
         actionLabel: "Download",
       };

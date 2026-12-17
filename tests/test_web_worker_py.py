@@ -367,9 +367,14 @@ class ApplyManagerTest(unittest.TestCase):
 
     def test_refuses_legacy_layout(self) -> None:
         (self.game / "dsfforza").mkdir()
+        (self.game / "plugins").mkdir(exist_ok=True)
+        (self.game / "plugins" / "dsfforza.asi").write_bytes(b"MZ")
         res = worker_py.apply_manager(self.game, [], None)
         self.assertFalse(res["ok"])
         self.assertIn("Legacy", res["error"])
+        self.assertIn("plugins/dsfforza.asi", res["error"])
+        self.assertIn("tools/install.ps1", res["error"])
+        self.assertNotIn("\\", res["error"])
 
 
 class BuildCarTest(unittest.TestCase):

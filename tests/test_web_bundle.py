@@ -427,6 +427,29 @@ assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v2/);
 assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
+
+// 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
+const missingAndLegacy = await checkGameRuntime(makeSource({{
+  "Driver.exe": "MZ",
+  "Install/dngvehicles.sp": spBytes,
+  "dsfforza": "dir",
+  "dinput8.dll": "MZ other-dll",
+}}), manifest);
+assert.match(missingAndLegacy.items.find((i) => i.id === "legacy_layout").detail, /tools\\/install\\.ps1/);
+assert.match(missingAndLegacy.items.find((i) => i.id === "dsfcars_asi").detail, /<game>\\/plugins\\/dsfcars\\.asi/);
+assert.match(missingAndLegacy.items.find((i) => i.id === "asi_loader").detail, /plugins\\/\\*\\.asi/);
+for (const item of missingAndLegacy.items) {{
+  assert.doesNotMatch(item.detail, /\\\\/);
+}}
+
+const legacyCapAsi = "MZ\\0DSFFORZA-CAPABILITIES: archive.packages\\0";
+const withLegacyCap = await checkGameRuntime(makeSource({{
+  "Driver.exe": "MZ",
+  "Install/dngvehicles.sp": spBytes,
+  "plugins/dsfcars.asi": legacyCapAsi,
+}}), manifest);
+assert.match(withLegacyCap.items.find((i) => i.id === "dsfcars_asi").detail, /dsfforza\\/cars\\//);
+assert.doesNotMatch(withLegacyCap.items.find((i) => i.id === "dsfcars_asi").detail, /\\\\/);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

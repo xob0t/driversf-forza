@@ -181,7 +181,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
       title: "Legacy dsfforza/ layout",
       status: "error",
       badge: "Migration required",
-      detail: `Found pre-rename files (${legacyPaths.join(", ")}). Run tools\\install.ps1 -Migrate from a release first so cars keep their save IDs.`,
+      detail: `Found pre-rename files (${legacyPaths.join(", ")}). Run tools/install.ps1 -Migrate from a release first so cars keep their save IDs.`,
     });
   }
 
@@ -213,7 +213,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
       badge: hasLegacyAsi ? "Legacy dsfforza.asi" : "Missing",
       detail: hasLegacyAsi
         ? "Found legacy plugins/dsfforza.asi. Replace it with dsfcars.asi after migrating."
-        : "Download dsfcars.asi and copy it into <game>\\plugins\\dsfcars.asi.",
+        : "Download dsfcars.asi and copy it into <game>/plugins/dsfcars.asi.",
       actionLink: asiCfg.download ? { label: "Download dsfcars.asi", href: asiCfg.download, download: "dsfcars.asi" } : null,
     });
   } else {
@@ -229,7 +229,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         title: "plugins/dsfcars.asi",
         status: "error",
         badge: "Legacy plugin",
-        detail: "This plugin carries legacy DSFFORZA-CAPABILITIES (reads dsfforza\\cars\\). Replace it with the current dsfcars.asi.",
+        detail: "This plugin carries legacy DSFFORZA-CAPABILITIES (reads dsfforza/cars/). Replace it with the current dsfcars.asi.",
         actionLink: asiCfg.download ? { label: "Download dsfcars.asi", href: asiCfg.download, download: "dsfcars.asi" } : null,
       });
     } else if (missingCaps.length > 0) {
@@ -295,7 +295,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
       title: "Ultimate ASI Loader",
       status: "warn",
       badge: `Unverified (${foundLoaderUnverified})`,
-      detail: `${foundLoaderUnverified} is present, but no Ultimate ASI Loader signature was found. Confirm it loads plugins\\*.asi or install Ultimate ASI Loader ${loaderCfg.version || ""}.`,
+      detail: `${foundLoaderUnverified} is present, but no Ultimate ASI Loader signature was found. Confirm it loads plugins/*.asi or install Ultimate ASI Loader ${loaderCfg.version || ""}.`,
       actionLink: loaderCfg.url ? { label: `Get ASI Loader ${loaderCfg.version || ""}`.trim(), href: loaderCfg.url } : null,
     });
   } else {

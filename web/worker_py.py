@@ -1143,13 +1143,13 @@ def apply_manager(
     logs: list[str] = []
     warnings: list[str] = []
 
-    legacy = car_manager.old_layout(game)
+    legacy = [p.as_posix() for p in car_manager.old_layout(game)]
     if legacy:
         return {
             "ok": False,
             "error": (
-                f"Legacy dsfforza/ layout detected ({', '.join(map(str, legacy))}). "
-                "Migrate with tools\\install.ps1 -Migrate first."
+                f"Legacy dsfforza/ layout detected ({', '.join(legacy)}). "
+                "Migrate with tools/install.ps1 -Migrate first."
             ),
             "status": None,
             "writes": [],
