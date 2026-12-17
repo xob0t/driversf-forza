@@ -1104,6 +1104,12 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 version=version,
                 builder=resolved_builder,
             )
+            if job_dict.get("check_plugin"):
+                from dsfforza.build import car_manager
+
+                plugin = game_dir / car_manager.PLUGIN
+                if plugin.is_file():
+                    car_manager.check_plugin(plugin, manifest["requires"], manifest["key"])
             return {
                 "ok": True,
                 "key": manifest["key"],

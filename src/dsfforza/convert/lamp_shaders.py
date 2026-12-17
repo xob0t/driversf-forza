@@ -78,6 +78,22 @@ SHADER_UIDS: dict[str, bytes] = {
 }
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
 
+# Retired custom GPCH UIDs no longer shipped by dsfcars.asi (v1 #716, v2 LampCover #732).
+# Packaging and validation reject car.sp archives referencing any retired UID so stale
+# pre-v3 chunks cannot silently produce packages that fail to render at runtime.
+RETIRED_GPCH_UIDS = frozenset(
+    struct.pack("<II", h, 100)
+    for h in (
+        0xF024A001,
+        0xF024A002,
+        0xF024A003,
+        0xF024A004,
+        0xF024A005,
+        0xF024A014,
+        0xF024A015,
+    )
+)
+
 # MARP type-11 render-state enum indices (Driver.exe 0x00E985C4 & 0x00E98600).
 RS_BLEND_ZERO = 0  # D3DBLEND_ZERO (1)
 RS_BLEND_ONE = 1  # D3DBLEND_ONE (2)
@@ -483,6 +499,7 @@ struct VS_OUT {{
     float4 nrmB     : TEXCOORD1;
     float4 viewF    : TEXCOORD2;
     float3 lightCol : TEXCOORD3;
+    float3 emUV     : TEXCOORD4;
     float2 lmUV     : TEXCOORD6;
 {vs_out_extra}
 }};
@@ -492,10 +509,12 @@ VS_OUT mainVS(VS_IN i) {{
     float3 wp, wn, vv;
     float fg, brk;
     unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
+    float3 p0 = i.pos.xyz * 0.000244140625;
     o.uv = i.uv;
     o.nrmB = float4(wn, brk);
     o.viewF = float4(vv, fg);
     o.lightCol = g_v4LightColours[(int)i.s9.z].rgb;
+    o.emUV = float3(p0.xy * g_v4CoverEmitUv.xy + g_v4CoverEmitUv.zw, step(p0.z, g_v4CoverEmitParams.y));
     o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
 {vs_compute_extra}
     return o;
@@ -569,10 +588,10 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     a *= decalA;
     float a_lin = saturate(a * (2.0 - a));
     float3 premulRgb = (a * a) * coverRgb;
-    float2 emUV = i.uv.xy * g_v4CoverEmitUv.xy + g_v4CoverEmitUv.zw;
-    float4 em = tex2D(g_samCoverEmitMap, emUV);
-    float mEmit = (em.r * em.r) * g_v4CoverEmitParams.x;
-    float mDsf = em.a;
+    float4 em = tex2D(g_samCoverEmitMap, i.emUV.xy);
+    float emRear = step(0.5, i.emUV.z);
+    float mEmit = (em.r * em.r) * g_v4CoverEmitParams.x * emRear;
+    float mDsf = em.a * emRear;
     float3 lc = max(i.lightCol, 0.0);
     float3 bForza = mEmit * lc;
     float3 bExcess = max(mEmit - mDsf, 0.0) * lc * decalA;
@@ -1374,14 +1393,15 @@ def make_cover_marps(
     lod1: bool,
     emit_tex_uid: bytes | None = None,
     emit_max: float = 0.0,
-    emit_uv: tuple[float, float, float, float] = (1.0, 1.0, 0.0, 0.0),
+    emit_mid_z: float = 0.0,
+    emit_uv: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> list[bytes]:
     marps = [
         marp_vec4("g_v4CoverGlassColor", (*spec.glass_rgb_lin, spec.glass_w)),
         marp_vec4("g_v4CoverParams", (spec.paint_scale, spec.max_opacity, spec.f0, spec.fresnel_scalar)),
         marp_vec4("g_v4CoverFlags", (1.0 if spec.is_textured else 0.0, spec.env_dampner, 0.0, 0.0)),
         marp_vec4("g_v4CoverSpecColor", (*spec.spec_rgb_lin, 0.0)),
-        marp_vec4("g_v4CoverEmitParams", (emit_max, 0.0, 0.0, 0.0)),
+        marp_vec4("g_v4CoverEmitParams", (emit_max, emit_mid_z, 0.0, 0.0)),
         marp_vec4("g_v4CoverEmitUv", emit_uv),
         marp_vec4("g_vec4FinalTintColour", (1.0, 1.0, 1.0, 0.0)),
         marp_float("g_hCubemapLuminanceBoost", 1.0),

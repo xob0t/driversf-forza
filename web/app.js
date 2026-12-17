@@ -23,7 +23,9 @@ import {
 } from "./fs-bridge.js";
 import {
   buildTextRuntimeFiles,
+  canWriteUnpackedPackage,
   checkGameRuntime,
+  checkPluginCapabilitiesForRequires,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
 import { ddsFileToObjectUrl } from "./dds-decode.js";
@@ -1428,6 +1430,18 @@ async function startBuild() {
   const selectedCars = state.roster.filter((c) => state.selectedKeys.has(c.key) && c.on_disc && c.source);
   if (!selectedCars.length) return;
 
+  // Refuse direct writable installation before touching any file when an outdated/legacy
+  // plugins/dsfcars.asi is present (prevents overwriting an enabled car before finalize fails).
+  if (state.gameSource.writable) {
+    const reqCaps = state.manifest?.runtime?.dsfcars_asi?.required_capabilities || [];
+    const preCheck = checkPluginCapabilitiesForRequires(state.checklist, reqCaps);
+    if (!preCheck.ok) {
+      showBanner(dom.globalBanner, preCheck.reason, "error");
+      appendLog(`[install] Blocked: ${preCheck.reason}`);
+      return;
+    }
+  }
+
   resetBuild();
   state.building = true;
   state.cancelRequested = false;
@@ -1589,6 +1603,7 @@ async function startBuild() {
           dlc_files: mountedDlc,
           builder: state.currentBuilder,
           render_picture: true,
+          check_plugin: Boolean(state.gameSource.writable),
         };
 
         let res;
@@ -1614,6 +1629,10 @@ async function startBuild() {
               slotStates[slotIdx].text = "Installing";
               renderWorkerSlots(slotStates);
               const members = readStoredZip(res.dsfcar_bytes);
+              const compat = canWriteUnpackedPackage(state.checklist, members);
+              if (!compat.ok) {
+                throw new Error(compat.reason);
+              }
               const lightFiles = [];
               for (const [memberName, memberBytes] of members.entries()) {
                 await state.gameSource.writeFile(`dsfcars/cars/${res.key}/${memberName}`, memberBytes);

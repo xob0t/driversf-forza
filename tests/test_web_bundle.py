@@ -351,7 +351,7 @@ class TestWebBundle(unittest.TestCase):
         runtime_check_url = (REPO / "web" / "runtime-check.js").resolve().as_uri()
         script = f"""
 import assert from "node:assert/strict";
-import {{ checkGameRuntime }} from {json.dumps(runtime_check_url)};
+import {{ canWriteUnpackedPackage, checkGameRuntime, checkPluginCapabilitiesForRequires }} from {json.dumps(runtime_check_url)};
 
 function makeFile(data) {{
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -427,6 +427,25 @@ assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v3/);
 assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
+
+// 3b. P2 #1: Writable install compatibility gate blocks v2 ASI BEFORE any file is written,
+// while allowing missing ASI (pre-install before copying plugin) and v3 ASI.
+const v2Asi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\\0";
+const v2Check = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": v2Asi }}), manifest);
+assert.equal(v2Check.asiPresent, true);
+assert.equal(v2Check.dsfcarsAsiReady, false);
+const v3Members = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"] }}))]]);
+const v2Pre = checkPluginCapabilitiesForRequires(v2Check, manifest.runtime.dsfcars_asi.required_capabilities);
+assert.equal(v2Pre.ok, false);
+assert.deepEqual(v2Pre.missing, ["archive.lamp_shaders_v3"]);
+const v2Write = canWriteUnpackedPackage(v2Check, v3Members);
+assert.equal(v2Write.ok, false);
+assert.match(v2Write.reason, /archive\\.lamp_shaders_v3/);
+const cleanWrite = canWriteUnpackedPackage(clean, v3Members);
+assert.equal(cleanWrite.ok, true);
+const noAsiCheck = await checkGameRuntime(makeSource({{ "Driver.exe": "MZ", "Install/dngvehicles.sp": spBytes }}), manifest);
+assert.equal(noAsiCheck.asiPresent, false);
+assert.equal(canWriteUnpackedPackage(noAsiCheck, v3Members).ok, true);
 
 // 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
 const missingAndLegacy = await checkGameRuntime(makeSource({{

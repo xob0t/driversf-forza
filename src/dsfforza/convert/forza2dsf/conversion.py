@@ -618,7 +618,7 @@ def convert(
                     )
                 else:
                     tex_full.finalize_dds(stream, full, log=log)
-                cover_emit = tex_full.install_cover_emit(stream, full, exterior, tex_ext, car.body, lamps)
+                cover_emit = tex_full.install_cover_emit(stream, full, exterior, tex_ext, car.body, lamps, place=place)
                 if cover_emit is not None:
                     log(
                         f"lights: rear lamp-cover emit map installed (M_max={cover_emit[1]:.2f}, {len(cover_emit[0]):#x} bytes)"

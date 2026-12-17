@@ -2149,15 +2149,217 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
 
             got = tex.build_cover_emit_map([sec], SimpleNamespace(light_byte=_lb))
             self.assertIsNotNone(got)
-            emit_dds, m_max, emit_uv = got
+            emit_dds, m_max, mid_z_dsf, emit_uv = got
             self.assertEqual(struct.unpack_from("<I", emit_dds, 0x6C)[0] & 0x8000, 0)
             self.assertAlmostEqual(m_max, 19.72985 / ls.DSF_BRAKE_RED_LIN, places=2)
+            self.assertAlmostEqual(mid_z_dsf, 0.0, places=5)
             ew, eh, px = dds_fmt.decode_dds(emit_dds)
             arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4)
             self.assertGreater(float(arr[eh // 4 : 3 * eh // 4, ew // 8 : 3 * ew // 8, 0].mean()), 200.0)
             self.assertLess(float(arr[eh // 4 : 3 * eh // 4, 5 * ew // 8 : 7 * ew // 8, 0].mean()), 5.0)
-            self.assertGreater(emit_uv[0], 1.0)
+            self.assertLess(emit_uv[0], 0.0)  # DSF x = -x_forza flips horizontal scale
             self.assertGreater(emit_uv[1], 1.0)
+
+    def test_shared_uv_distinct_pods_stay_isolated_in_xy_emit_map(self) -> None:
+        """P1 #1: Distinct rear lamps sharing identical Forza UV0s (ULT_GTR_12 / FER_360_99 /
+        LOT_EspritTurbo_80 pattern) never mix emission; front-half p0.z > mid_z gets 0."""
+        import tempfile
+        from types import SimpleNamespace
+
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats import dds as dds_fmt
+
+        def _quad(x0: float, x1: float, z: float):
+            # All pods reuse the EXACT same Forza UV0 [0.1, 0.9] x [0.1, 0.9]!
+            return [
+                SimpleNamespace(position=(x0, 0.4, z), normal=(0.0, 0.0, 1.0), uv0=(0.1, 0.1)),
+                SimpleNamespace(position=(x1, 0.4, z), normal=(0.0, 0.0, 1.0), uv0=(0.9, 0.1)),
+                SimpleNamespace(position=(x1, 0.7, z), normal=(0.0, 0.0, 1.0), uv0=(0.9, 0.9)),
+                SimpleNamespace(position=(x0, 0.7, z), normal=(0.0, 0.0, 1.0), uv0=(0.1, 0.9)),
+            ]
+
+        qt = [(0, 1, 2), (0, 2, 3)]
+        subs = [
+            SimpleNamespace(lod=0, material=m, triangles=lambda: qt)
+            for m in ("tail_light_on", "reverse_light", "lights_glass", "lights_glass", "lights_glass")
+        ]
+        sub_tail, sub_rev, sub_cov_t, sub_cov_r, sub_cov_rej = subs
+        pools = {
+            id(sub_tail): _quad(-0.8, -0.4, 2.0),
+            id(sub_rev): _quad(-0.3, 0.1, 2.0),
+            id(sub_cov_t): _quad(-0.8, -0.4, 2.05),
+            id(sub_cov_r): _quad(-0.3, 0.1, 2.05),
+            id(sub_cov_rej): _quad(0.2, 0.6, 2.05),
+        }
+        sec = SimpleNamespace(name="taillightL", subsections=subs, vertices_for=lambda s: pools[id(s)])
+        w = h = 64
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[:, :, 0], img[:, :, 3] = 255, 230
+        raw_bytes, place = img.tobytes(), forza2dsf.Placement(0.15, -0.25)
+
+        with tempfile.TemporaryDirectory() as td:
+            car_dir = Path(td) / "fm4" / "TEST_SharedUV_99"
+            car_dir.mkdir(parents=True)
+            (car_dir / "ShaderSettings.xml").write_text("<ShaderSettings/>", encoding="utf-8")
+            tex = dm.Texturing(car_dir, size=(256, 256), native_optics=True)
+            tex.families, tex.src_sizes = (fm.LIGHTS, fm.LIGHTS_RAW), {fm.LIGHTS: (w, h), fm.LIGHTS_RAW: (w, h)}
+            tex.atlases = SimpleNamespace(get=lambda _f: (w, h, bytearray(raw_bytes)))
+            tex._raw_lights_rgba = raw_bytes
+            r_raw = dm.Region(fm.LIGHTS_RAW, (0, 0, w, h))
+            r_raw.dst, r_raw.size = (0, 0), (w, h)
+            tex.regions, tex.scale = {fm.LIGHTS: [r_raw], fm.LIGHTS_RAW: [r_raw]}, {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
+            tex.optics_cov_specs = [ls.cover_spec("lights_glass", {}, is_rear=True)]
+            tex.optics_cov_map = {id(sub_cov_t): 0, id(sub_cov_r): 0, id(sub_cov_rej): 0}
+            uv_id = (0.0, 1.0, 0.0, 1.0)
+            tex.resolved = {
+                (id(sec), id(s)): fm.SubMaterial(
+                    s.material,
+                    fm.TEXTURED,
+                    fm.LIGHTS_RAW if s.material == "lights_glass" else fm.LIGHTS,
+                    "textured",
+                    uv_id,
+                    uv_id,
+                )
+                for s in subs
+            }
+            tex._glow_done, tex._lamp_glow = True, np.full((h, w), 255.0, dtype=np.float64)
+            lb_map = {id(sub_tail): 1, id(sub_cov_t): 1, id(sub_rev): 4, id(sub_cov_r): 4, id(sub_cov_rej): 3}
+            got = tex.build_cover_emit_map([sec], SimpleNamespace(light_byte=lambda s, _k: lb_map[id(s)]), place=place)
+            self.assertIsNotNone(got)
+            emit_dds, m_max, mid_z_dsf, emit_uv = got
+            ew, eh, px = dds_fmt.decode_dds(emit_dds)
+            arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4).astype(np.float32) / 255.0
+
+            def _sample_forza_xy(xf: float, yf: float) -> float:
+                dx, dy, _ = place.point((xf, yf, 2.05))
+                ix = int(np.clip((dx * emit_uv[0] + emit_uv[2]) * ew, 0, ew - 1))
+                iy = int(np.clip((dy * emit_uv[1] + emit_uv[3]) * eh, 0, eh - 1))
+                return float((arr[iy, ix, 0] ** 2) * m_max)
+
+            self.assertAlmostEqual(_sample_forza_xy(-0.6, 0.55), 19.72985 / ls.DSF_BRAKE_RED_LIN, delta=0.25)
+            self.assertAlmostEqual(_sample_forza_xy(-0.1, 0.55), 1.0 / ls.DSF_REV_WHITE_LIN, delta=0.05)
+            self.assertEqual(_sample_forza_xy(0.4, 0.55), 0.0)
+
+            n = np.array([[0.0, 0.0, 1.0]], np.float32)
+            opt = cr.Optics(
+                "cover",
+                is_textured=True,
+                max_opacity=0.90,
+                env_dampner=0.0,
+                emit_max=m_max,
+                emit_mid_z=mid_z_dsf,
+                emit_uv=emit_uv,
+            )
+            mat = cr.Material(
+                "optics_cover", np.ones((2, 2, 4), np.float32), np.zeros(3, np.float32), optics=opt, emit_texture=arr
+            )
+            p_rear, p_front = (
+                np.array([place.point((-0.6, 0.55, 2.05))], np.float32),
+                np.array([place.point((-0.6, 0.55, -2.05))], np.float32),
+            )
+            lamp, lrgb = np.array([0], np.int32), np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
+            args = (
+                mat,
+                n[0],
+                n,
+                np.array([[0.5, 0.5]], np.float32),
+                -n,
+                np.array([0.5], np.float32),
+                cr.Lighting(),
+                lamp,
+            )
+            add_rear, _ = cr._shade_optics_cover(*args, lrgb, p_rear)
+            add_front, _ = cr._shade_optics_cover(*args, lrgb, p_front)
+            add_zero, _ = cr._shade_optics_cover(*args, np.zeros((1, 3), np.float32), p_rear)
+            # a=0.90: (1-a)^2*(19.73-1.67) + 2*a*(1-a)*sqrt(c_cover*19.73) ~= 0.27 > 15x add_front
+            self.assertGreater(float(add_rear[0, 0]), float(add_front[0, 0]) + 0.2)
+            self.assertGreater(float(add_rear[0, 0]), float(add_front[0, 0]) * 10.0)
+            np.testing.assert_allclose(add_front, add_zero, atol=1e-6)
+
+    def test_encode_cover_emit_dds_preserves_linear_energy_across_mips(self) -> None:
+        """P2 #2: Linear-space downsampling before sqrt encoding preserves mip-1 emission energy."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.formats import dds as dds_fmt
+
+        # Alternating 2x2 / 1x1 pattern of M_emit=0 and M_emit=8 (M_dsf=0 and 1): true mean = 4.0, excess = 3.5
+        ew, eh = 64, 32
+        m_f = np.zeros((eh, ew), dtype=np.float64)
+        m_d = np.zeros((eh, ew), dtype=np.float64)
+        m_f[:, ::2] = 8.0
+        m_d[:, ::2] = 1.0
+        got = dm.Texturing._encode_cover_emit_dds(m_f, m_d, ew, eh)
+        self.assertIsNotNone(got)
+        emit_dds, m_max = got
+        self.assertAlmostEqual(m_max, 8.0, places=5)
+        mips = struct.unpack_from("<I", emit_dds, 28)[0]
+        self.assertGreaterEqual(mips, 2)
+        # Decode mip 1 directly (skip 128-byte header + mip-0 DXT5 payload of ew * eh bytes)
+        mip1_off = 128 + ew * eh
+        mip1_w, mip1_h = ew // 2, eh // 2
+        mip1_dds = (
+            dm.dds_header(mip1_w, mip1_h, 1, template=None, fourcc=b"DXT5")
+            + emit_dds[mip1_off : mip1_off + mip1_w * mip1_h]
+        )
+        _, _, px1 = dds_fmt.decode_dds(mip1_dds)
+        arr1 = np.frombuffer(bytes(px1), np.uint8).reshape(mip1_h, mip1_w, 4).astype(np.float64) / 255.0
+        m_emit_1 = (arr1[..., 0] ** 2) * m_max
+        m_dsf_1 = arr1[..., 3]
+        self.assertAlmostEqual(float(m_emit_1.mean()), 4.0, delta=0.15)
+        self.assertAlmostEqual(float(np.maximum(m_emit_1 - m_dsf_1, 0.0).mean()), 3.5, delta=0.15)
+
+    def test_dsfcar_rejects_retired_v1_and_v2_lamp_gpch_uids(self) -> None:
+        """P1 #2: Packaging and validation refuse retired v1 (A001..A005) and v2 cover (A014..A015) UIDs."""
+        import tempfile
+
+        from tests.test_dsfcar import vehc as make_vehc
+
+        from dsfforza.build import dsfcar
+        from dsfforza.formats.vehicles import VSCT_RECORD
+
+        def _pkg_car_sp(gp_uid: bytes) -> bytes:
+            marh_data = bytearray(40)
+            struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+            marh_data[16:24] = gp_uid
+            full_v = make_vehc(1)
+            full_v.children.append(
+                _container(
+                    "MDXN",
+                    [_container("DRSP", [_container("MACO", [_container("MARC", [_leaf("MARH", bytes(marh_data))])])])],
+                )
+            )
+            records = b"".join(VSCT_RECORD.pack(266, 1, 2, 3, b"host", *range(6)) for _ in range(3))
+            out = io.BytesIO()
+            chnk.write_chunk(out, None, [full_v, make_vehc(None), make_vehc(None), _leaf("VSCT", records)])
+            return out.getvalue()
+
+        for retired_hash in (0xF024A001, 0xF024A004, 0xF024A014, 0xF024A015):
+            uid = struct.pack("<II", retired_hash, 100)
+            car_sp = _pkg_car_sp(uid)
+            with self.assertRaises(ValueError):
+                dsfcar._car_sp_uses_lamp_shaders(car_sp)
+            probs = dsfcar.car_sp_problems(car_sp, 1, 266)
+            self.assertTrue(any("retired lamp-optics GPCH" in p for p in probs), probs)
+
+        # Active v3 UID without archive.lamp_shaders_v3 in manifest.requires fails write()
+        v3_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL)
+        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(v3_sp))
+        manifest = {
+            "format": dsfcar.FORMAT,
+            "format_version": dsfcar.FORMAT_VERSION,
+            "key": "forza.fm4.TEST_Car_90",
+            "version": 1,
+            "requires": ["archive.packages", "archive.ids"],
+            "car": {"file": dsfcar.CAR, "sha256": "0" * 64, "model_id": 1, "host": 266},
+            "names": {"display": "Test", "make": "Test", "model": "Car", "maker_group": "TEST"},
+            "garage": {"speed": 0.5, "strength": 0.5, "drift": 0.5},
+            "images": {},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError) as ctx:
+                dsfcar.write(Path(td) / "bad.dsfcar", manifest, v3_sp, {})
+            self.assertIn("archive.lamp_shaders_v3", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -921,45 +921,82 @@ multi-layer lamp stack natively on the GPU:
        `O_Forza = (a * sqrt(C) + (1 - a) * sqrt(B))^2 = a^2 * C + (1 - a)^2 * (B_base + B_emit) + 2*a*(1 - a)*sqrt(C * B)`.
      - v2 DSF `Lights` + `FORZA_LampCover` produced `a^2 * C + (1 - a)^2 * (B_base + B_emit_dsf)`, missing
        two large exact terms:
-       1. **Clipped HDR emission excess `(1 - a)^2 * max(B_emit_forza - B_emit_dsf, 0)`:** Turn 10 authored
-          `BrakeColor` up to `15.0` (`589.7` linear on `FER_512TR_91`, `25.3` on `CHE_CorvetteZ06_02`,
-          `19.7` on `MAZ_RX7_90` `tail_light_on`, `12.8` on `ACU_NSX_05`) and `ReverseLightColor` up to `7.0`
-          (`95.6` linear) specifically to punch through `a = 0.90..0.99` `lights_glass` covers, whereas DSF
-          `Lights` 8-bit `alpha <= 255` clips `B_emit_dsf` to `2.94` braking / `0.588` running (losing up
-          to 99% of emission).
+       1. **Clipped HDR emission excess `(1 - a)^2 * max(B_emit_forza - B_emit_dsf, 0)`:** Across the 722
+          cached cars, Turn 10 authored `BrakeColor` behind `lights_glass` up to `20.0` (`1173.62` linear
+          before Xbox 360 `7e3` `[0, 1024)` EDRAM clamp on `TES_RoadsterS_11`, `18.0` / `912.07` linear on
+          `AMC_Pacer_77`, `15.0` / `589.70` on `FER_512TR_91`, `4.0` / `25.31` on `CHE_CorvetteZ06_02`,
+          `3.6` / `19.73` on `MAZ_RX7_90` `tail_light_on`, `3.0` / `12.83` on `ACU_NSX_05`; overall roster
+          max `60.0` on `LEX_1_SC430_10`, without `lights_glass`) and `ReverseLightColor` up to `10.0`
+          (`223.83` linear on `AMC_Pacer_77`, `7.0` / `95.63` on `FER_512TR_91`) specifically to punch
+          through `a = 0.75..0.99` covers, whereas DSF `Lights` 8-bit `alpha <= 255` clips `B_emit_dsf` to
+          `2.94` braking / `0.588` running (losing up to 99% of emission).
        2. **`sqrt`-space cross-term `2 * a * (1 - a) * sqrt(C * B_emit_forza)`:** at `a = 0.90..0.97`,
           `2 * a * (1 - a)` is `18×` to `65×` larger than `(1 - a)^2`.
+     - **Known intentional parity boundaries (by DSF render-pass design):**
+       1. The cover shader does not read the opaque framebuffer, so the `sqrt` cross-term uses
+          `B_emit_forza` alone (omitting diffuse unlit backing `B_base` inside `sqrt(C * B)`).
+       2. Additive excess is floored at `max(mEmit - mDsf, 0)`: because the cover uses standard
+          premultiplied alpha (`ONE, INVSRCALPHA`) rather than subtractive blending, it cannot subtract
+          excess backing emission when `mDsf > mEmit` (on unlit/over-scaled backing texels).
+       3. Emission scales DSF's live `g_v4LightColours.rgb` (`o.lightCol`), preserving DSF's native lamp
+          chromaticity (e.g., DSF reverse white `(1.0, 0.9576, 0.7605)` vs Forza `(1, 1, 1)`) so cover
+          emission matches the backing `Lights` colour identically across off/running/braking/reverse/
+          indicator states.
 - **Derived implementation (v3 `FORZA_LampCover`, `0xF024A024` / `0xF024A025`, capability `archive.lamp_shaders_v3`):**
   - `g_v4CoverFlags.y` carries `DynamicEnvLightmapDampner` (`0.0` on `lights_glass`, `0.3` on `glass`,
     with per-car `ShaderSettings.xml` override support): `envLit = saturate(env) * lerp(1.0, shadowMod, g_v4CoverFlags.y)`.
   - `FORZA_LampCover` VS passes `o.lightCol = g_v4LightColours[(int)i.s9.z].rgb` (`TEXCOORD3`), so
     live game lamp state (off / running / braking / reverse / indicator / broken) drives cover emission
     with zero custom runtime hooks.
-  - For rear textured `lights_glass` (`CoverSpec.is_rear = True`, isolating the 4 FM4 cars whose front
-    and rear `lights_glass` share `lights.xds` UV0 texels: `ACU_IntegraR_01`, `DOD_ShelbyOmniGLHS_86`,
-    `LIN_Continental_62`, `VW_SciroccoS_81`), `Texturing.build_cover_emit_map()` rasterizes finest-LOD
-    rear opaque `Lights` / `LIGHTS_REAR[#N]` backing triangles with GPU backface culling (`cull_sign = 1`,
-    excluding transparent `detail_glass_*` swatch lenses such as `FER_360_99`) and pull-samples onto
-    a compact linear DXT5 `TEXC` (`g_texCoverEmitMap`, `caps & 0x8000 == 0`, 64–512 px power-of-2 sized
-    to the packed atlas UV bbox, `0` bytes on non-emitting cars):
-    - `R = G = B = round(255 * sqrt(M_emit / M_max))` (unclamped Forza ratio `cover_glow_scale * mask`,
-      covering tail/brake, reverse, and indicator techniques);
-    - `A = round(255 * M_dsf)` (actual DSF backing `Lights` alpha written to the vehicle atlas);
-    - Strict `grid_lb == cover_lb` guard rejects non-emitting bezels and prevents straddling cover
-      triangles (e.g. `FER_512TR_91`, `ACU_NSX_05`) from bleeding neighbouring lamp colours.
-  - `FORZA_LampCover` PS adds `(1 - a)^2 * max(mEmit - mDsf, 0) * lc * decalA + 2 * a * (1 - a) * sqrt(max(coverRgb, 0) * mEmit * lc)`
-    (mip-safe and branchless; zero when `M_max = 0` or `lc = 0`).
-- **Roster survey (all 722 cached cars, 0 errors):**
-  - `150` cars have rear textured `lights_glass` (`61` also have front `lights_glass`); **`139` cars**
-    receive `g_texCoverEmitMap` (the remaining `11` are bezel-only / side-reflector `lights_glass` with
-    no emitting backing directly behind them, e.g. `POR_911Turbo_82` centre reflector bar, `BMW_M3E30_91`,
-    `FER_F50_95`, `MER_SLSAMG_11`).
-  - Braking-in-shadow linear output / exact Forza Xenos output:
-    - Before (v2): `p10 = 10.1%`, `p50 = 42.0%`, `p90 = 75.5%` (`96 / 133` `< 50%` of Forza);
-      e.g. `FER_512TR_91` `1.0%`, `CHE_CorvetteZ06_02` `21.9%`, `MAZ_RX7_90` `22.0%`, `ACU_NSX_05` `26.2%`.
-    - After (v3): `p10 = 100.0%`, `p50 = 100.0%` (`0` cars `< 95%` of Forza);
-      `MAZ_RX7_90`, `FER_512TR_91`, `ACU_NSX_05`, `CHE_CorvetteZ06_02`, `DOD_126_ViperGTSR_03`, `HON_NSXR_05`
-      all match exact Forza Xenos output (`100.0%`).
+  - **Car-local rear `(X, Y)` emission coordinates (`TEXCOORD4`):** Many Forza cars share identical
+    `lights.xds` UV0 rectangles across distinct rear lamp functions or unlit pods (e.g., `FH1:ULT_GTR_12`
+    brake + reverse, `FM4:FER_360_99` tail + reverse, `FM4:LOT_EspritTurbo_80` tail + reverse + rejected
+    indicator), and 4 FM4 cars share UV0s between front and rear `lights_glass` (`ACU_IntegraR_01`,
+    `DOD_ShelbyOmniGLHS_86`, `LIN_Continental_62`, `VW_SciroccoS_81`). Indexing `g_texCoverEmitMap` by
+    undeformed rest-pose car-local `(X, Y)` (`p0 = i.pos.xyz * 0.000244140625`, which `damage/plan.py`
+    preserves for both chassis and detachable parts so emission stays pinned when trunks open or panels
+    crush) with rear-half gating `step(p0.z, g_v4CoverEmitParams.y)` eliminates 100% of shared-UV
+    cross-lamp mixing (`145 / 147` rear `lights_glass` cars have `0.00%` cross-lamp XY overlap; the 2
+    stacked-glass cases resolve cleanly via frontmost cover z-buffer) and shrinks the DDS 2×–4×.
+  - `Texturing.build_cover_emit_map()` rasterizes both finest-LOD rear opaque `Lights` / `LIGHTS_REAR[#N]`
+    backing emitters (excluding transparent `detail_glass_*` swatch lenses such as `FER_360_99`) and
+    frontmost rear textured `FORZA_LampCover` triangles directly onto a compact power-of-2 `(eh, ew)`
+    grid (`ew ∈ [64, 512]`, `eh ∈ [32, 256]`, 2-texel zero border for `CLAMP`, `cull_sign = 1` backface
+    culling, strict `bak_lb == cov_lb` and `cov_z >= bak_z - 1e-4` guard) into a linear DXT5 `TEXC`
+    (`g_texCoverEmitMap`, `caps & 0x8000 == 0`, `0` bytes on non-emitting cars):
+    - **Linear-space mip generation:** `_encode_cover_emit_dds()` box-averages linear float64 `(M_emit, M_dsf)`
+      for each mip level *before* applying `R = G = B = round(255 * sqrt(M_emit / M_max))` and
+      `A = round(255 * M_dsf)` + DXT5 encoding, preserving mean linear energy across mip levels instead
+      of losing energy to post-`sqrt` box filtering.
+  - `FORZA_LampCover` PS gates `emRear = step(0.5, i.emUV.z)` and adds
+    `(1 - a)^2 * max(mEmit - mDsf, 0) * lc * decalA + 2 * a * (1 - a) * sqrt(max(coverRgb, 0) * mEmit * lc)`
+    (mip-safe and branchless; zero when `M_max = 0`, `lc = 0`, or front half `p0.z > mid_z_dsf`).
+  - **Packaging & web-install compatibility guards:** `dsfcar.py` rejects any `car.sp` containing retired
+    v1 (`0xF024A001..05`) or retired v2 cover (`0xF024A014..15`) GPCH UIDs during package write and
+    validation (preventing stale v2 repacks from shipping missing cover shaders). In writable web-builder
+    mode (`web/runtime-check.js`, `web/app.js`, `web/worker_py.py`), `plugins/dsfcars.asi` capabilities
+    (`archive.lamp_shaders_v3`) are checked before starting the build and before any incremental per-car
+    file write so an outdated v2 ASI never leaves an installed car overwritten and broken.
+- **Production-settings roster survey (all 722 cached cars, host 135, `lods = {1, 3, 5}`, `512×512` atlas, 0 errors):**
+  - `153` cars have rear `lights_glass` in vanilla `car.body` (`62` also have front `lights_glass`);
+    `152` have rear textured `FORZA_LampCover`; **`138` cars** receive `g_texCoverEmitMap` (the
+    remaining `14` are bezel-only / side-reflector `lights_glass` with no emitting backing directly
+    behind them, e.g. `POR_911Turbo_82`, `BMW_M3E30_91`, `MER_SLSAMG_11`).
+  - Map sizes: `512×64` (68), `512×32` (42), `512×128` (15), smaller (12), `512×256` (1); DDS size
+    `p50 = 42.8 KiB`, `p90 = 85.4 KiB`, `max = 170.8 KiB`.
+  - Unbound/rejected cover triangles (`lb == 0`): **`0 / 214` bleed (`0` cars)**.
+  - Shared-UV review cars (decoded DXT5 `M_emit` sum / true uncompressed `M_forza` sum on LOD-1 triangles):
+    - `FH1:ULT_GTR_12`: brake `96.9%`, reverse `98.0%`, unlit tail housing `0 / 198` non-zero (`0.0%`).
+    - `FM4:FER_360_99`: reverse `89.3%` (`max 0.061`), tail `101.4%`.
+    - `FM4:LOT_EspritTurbo_80`: rejected indicator `0 / 478` non-zero (`0.0%`, `max 0.000`).
+  - Braking-in-shadow decoded DXT5 output vs true uncompressed Forza Xenos output on actual `tail`/`brake`
+    LOD-1 cover triangles (`121` cars):
+    - Before (v2): `p10 = 11.5%`, `p50 = 42.6%`, `p90 = 72.7%` (`75 / 121` `< 50%` of Forza;
+      `FER_512TR_91` `1.7%`, `ACU_NSX_05` `22.8%`, `CHE_CorvetteZ06_02` `23.7%`, `MAZ_RX7_90` `45.1%`).
+    - After (v3, decoded DXT5): `min = 89.6%`, `p10 = 97.1%`, **`p50 = 99.6%`**, `p90 = 101.3%`,
+      `max = 142.7%` (`7 / 121` `< 95%` and `2 / 121` `> 105%` from DXT5 4×4 block rounding at narrow
+      bezel transitions; `FER_512TR_91` `98.2%`, `MAZ_RX7_90` `98.2%`, `CHE_CorvetteZ06_02` `97.2%`,
+      `ACU_NSX_05` `96.9%`, `ULT_GTR_12` `99.2%`).
 - **Verification:**
   - `upvh lint` passes (`0 problem(s)`) on all 7 build-check cars (`MAZ_RX7_90`, `FER_512TR_91`,
     `ACU_NSX_05`, `CHE_CorvetteZ06_02`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
