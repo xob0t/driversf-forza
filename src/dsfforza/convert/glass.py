@@ -358,12 +358,12 @@ def _bin_pane_csr(tris, s0: float, t0: float):
     done = 0
     chunk = 1 << 18
     while done < n:
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
-        sel = np.arange(done, end, dtype=np.int64)
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:], dtype=np.int64), chunk, "right")))
+        sel = np.arange(done, end, dtype=np.intp)
         done = end
-        k_sz = size[sel]
+        k_sz = size[sel].astype(np.intp, copy=False)
         tri = np.repeat(sel, k_sz)
-        local = np.arange(int(k_sz.sum()), dtype=np.int64) - np.repeat(np.cumsum(k_sz) - k_sz, k_sz)
+        local = np.arange(int(k_sz.sum()), dtype=np.intp) - np.repeat(np.cumsum(k_sz) - k_sz, k_sz)
         bht = bh[tri]
         ci = i0[tri] + local // bht
         cj = j0[tri] + local % bht

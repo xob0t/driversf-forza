@@ -1191,14 +1191,14 @@ def _raster_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
     ly_parts, lx_parts, u_parts, v_parts = [], [], [], []
     done, n, chunk = 0, len(size), 1 << 18
     while done < n:
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:], dtype=np.int64), chunk, "right")))
         sel = np.arange(done, end)[size[done:end] > 0]
         done = end
         if not len(sel):
             continue
-        k = size[sel]
+        k = size[sel].astype(np.intp, copy=False)
         t = np.repeat(sel, k)
-        local = np.arange(int(k.sum()), dtype=np.int64) - np.repeat(np.cumsum(k) - k, k)
+        local = np.arange(int(k.sum()), dtype=np.intp) - np.repeat(np.cumsum(k) - k, k)
         w = bw[t]
         gx = (local % w + x0[t]) + 0.5
         gy = (local // w + y0[t]) + 0.5
@@ -1314,14 +1314,14 @@ def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray
     size = np.where(valid, bw * bh, 0)
     done, n, chunk = 0, len(size), 1 << 18
     while done < n:
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:], dtype=np.int64), chunk, "right")))
         sel = np.arange(done, end)[size[done:end] > 0]
         done = end
         if not len(sel):
             continue
-        k = size[sel]
+        k = size[sel].astype(np.intp, copy=False)
         t = np.repeat(sel, k)
-        local = np.arange(int(k.sum()), dtype=np.int64) - np.repeat(np.cumsum(k) - k, k)
+        local = np.arange(int(k.sum()), dtype=np.intp) - np.repeat(np.cumsum(k) - k, k)
         w = bw[t]
         ix = local % w + x0[t]
         iy = local // w + y0[t]

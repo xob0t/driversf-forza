@@ -31,9 +31,6 @@ const mounts = [
   ["/repo/src", path.join(repo, "src")],
   ["/repo/tools", path.join(repo, "tools")],
   ["/repo/research", path.join(repo, "research")],
-  // Only for forza_audio.vgmstream_path's existence check: the .exe can't run here, and
-  // the decoded WAVs come from the cache (research/web-builder.md, "Engine sound").
-  ["/repo/out/tools-dl", real(path.join(repo, "out", "tools-dl"))],
   ["/repo/out/db", path.join(repo, "out", "db")],
   ["/repo/out/lua-src", path.join(repo, "out", "lua-src")], // host_select's vehiclestats.lua (dsff game_data prepare)
   ["/repo/out/cache", path.resolve(args.cache)],

@@ -449,3 +449,88 @@ def test_idle_ht_overlap_ends_before_recording_rpm_and_preserves_next_handoff():
             loops[1].ht_order = order
             assert es._idle_overlap(loops, 800) is None
         assert not es._idle_curves(es.loop_sets(bank, sound.vsvh)["B"], (start, end), {})
+
+
+def _write_test_wav(path: Path, samples: int = 256, rate: int = 32000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack(f"<{samples}h", *([1500] * samples)))
+
+
+def test_decoded_and_forza_engine_use_cached_wavs_without_vgmstream():
+    """Complete cached WAVs must satisfy _decoded() and forza_engine() without
+    vgmstream-cli.exe on disk; missing/incomplete WAVs with absent vgmstream still
+    raise LookupError."""
+    et_xml = (
+        b"<EngineTuning>"
+        b'<EngineSettings audio_rpm_idle="800" audio_rpm_redline="6000"/>'
+        b'<Exhaust><Upgrade L0="EXH_HT.xml"/></Exhaust>'
+        b"</EngineTuning>"
+    )
+    ht_exh = (
+        b'<Soundbank name="EXH.fsb"><ExhaustL>'
+        b'<Loop wavebankindex="0" rpm_min="500" rpm_sample="1000" rpm_max="3000" volume="0.8"/>'
+        b'<Loop wavebankindex="1" rpm_min="2000" rpm_sample="4000" rpm_max="6500" volume="0.9"/>'
+        b"</ExhaustL></Soundbank>"
+    )
+    fsb_bytes = _fsb(["E0", "E1"])
+    fsb = fa.parse_fsb(fsb_bytes)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        missing_vgm = root / "does-not-exist" / "vgmstream-cli.exe"
+        cache = root / "cache"
+        wav_dir = cache / "fm4" / "EXH"
+        fsb_path = cache / "fm4" / "EXH.fsb"
+        fsb_path.parent.mkdir(parents=True, exist_ok=True)
+        fsb_path.write_bytes(fsb_bytes)
+
+        # Missing cache dir + missing vgmstream -> LookupError
+        try:
+            es._decoded(fsb_path, fsb, wav_dir, str(missing_vgm))
+        except LookupError as err:
+            assert "vgmstream-cli not found" in str(err)
+        else:
+            raise AssertionError("expected LookupError when cache dir is missing")
+
+        # Incomplete cache dir (1 of 2 WAVs) + missing vgmstream -> LookupError
+        _write_test_wav(wav_dir / "00_E0.wav")
+        try:
+            es._decoded(fsb_path, fsb, wav_dir, str(missing_vgm))
+        except LookupError as err:
+            assert "vgmstream-cli not found" in str(err)
+        else:
+            raise AssertionError("expected LookupError when cached WAVs are incomplete")
+
+        # Complete cache dir (2 of 2 WAVs) + missing vgmstream -> succeeds without calling vgmstream_path
+        _write_test_wav(wav_dir / "01_E1.wav")
+        with mock.patch.object(fa, "vgmstream_path", side_effect=AssertionError("should not probe vgmstream")):
+            got = es._decoded(fsb_path, fsb, wav_dir, str(missing_vgm))
+            assert [p.name for p in got] == ["00_E0.wav", "01_E1.wav"]
+
+        # End-to-end forza_engine() with complete cached WAVs and absent default vgmstream
+        disc = _disc(
+            root / "fm4 disc 1.iso",
+            FM4,
+            1,
+            2,
+            files={
+                f"{ENGINES}/enginetuning.zip": _zip({"TST_Cache_12_ET.xml": et_xml}),
+                f"{ENGINES}/harmonictuning.zip": _zip({"EXH_HT.xml": ht_exh}),
+                f"{LOD1}/EXH.fsb": fsb_bytes,
+            },
+        )
+        with mock.patch.object(fa, "DEFAULT_VGMSTREAM", missing_vgm):
+            forza = es.forza_engine("TST_Cache_12", "fm4", [disc], cache, emissions=["Exhaust"])
+            assert len(forza["emissions"]["Exhaust"]["loops"]) == 2
+            # Removing one cached WAV causes forza_engine() to raise LookupError again
+            (wav_dir / "01_E1.wav").unlink()
+            try:
+                es.forza_engine("TST_Cache_12", "fm4", [disc], cache, emissions=["Exhaust"])
+            except LookupError as err:
+                assert "vgmstream-cli not found" in str(err)
+            else:
+                raise AssertionError("expected LookupError when cached WAV is removed")

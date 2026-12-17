@@ -1390,7 +1390,7 @@ def _zbuffer_fragments(
         done = end
         if not len(sel):
             continue
-        k = size[sel]
+        k = size[sel].astype(np.intp, copy=False)
         tri = np.repeat(sel, k)
         local = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
         w = bw[tri]
@@ -1458,7 +1458,7 @@ def _zbuffer(pos: np.ndarray, uvs: np.ndarray, x0: float, y0: float, width: int,
         done = end
         if not len(sel):
             continue
-        k = size[sel]
+        k = size[sel].astype(np.intp, copy=False)
         tri = np.repeat(sel, k)
         local = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
         w = bw[tri]
