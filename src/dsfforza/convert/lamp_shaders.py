@@ -66,9 +66,12 @@ DAMAGED_COLOUR_PASSES = frozenset({0x57937537, 0xAF357C52})
 UID_LENS_MUL = struct.pack("<II", 0xF024A011, 100)
 UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A012, 100)
 UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A013, 100)
+UID_LAMP_COVER_FULL_V2 = struct.pack("<II", 0xF024A014, 100)
+UID_LAMP_COVER_LOD1_V2 = struct.pack("<II", 0xF024A015, 100)
 UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A024, 100)
 UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A025, 100)
 
+# Active GPCHs emitted by newly converted cars (v3).
 SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LensMultiply": UID_LENS_MUL,
     "FORZA_LensReflect_Full": UID_LENS_REFL_FULL,
@@ -76,23 +79,24 @@ SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LampCover_Full": UID_LAMP_COVER_FULL,
     "FORZA_LampCover_LOD1": UID_LAMP_COVER_LOD1,
 }
+# Runtime-compatibility GPCHs retained in dsfcars.asi so already-installed v2 .dsfcar
+# packages continue resolving 0xF024A014..0xF024A015 alongside new v3 packages.
+COMPAT_SHADER_UIDS: dict[str, bytes] = {
+    "FORZA_LampCover_Full_v2": UID_LAMP_COVER_FULL_V2,
+    "FORZA_LampCover_LOD1_v2": UID_LAMP_COVER_LOD1_V2,
+}
+ALL_SHADER_UIDS: dict[str, bytes] = {**SHADER_UIDS, **COMPAT_SHADER_UIDS}
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
+SHARED_LENS_UIDS = frozenset({UID_LENS_MUL, UID_LENS_REFL_FULL, UID_LENS_REFL_LOD1})
+V2_COMPAT_COVER_UIDS = frozenset(COMPAT_SHADER_UIDS.values())
+V3_COVER_UIDS = frozenset({UID_LAMP_COVER_FULL, UID_LAMP_COVER_LOD1})
 
-# Retired custom GPCH UIDs no longer shipped by dsfcars.asi (v1 #716, v2 LampCover #732).
-# Packaging and validation reject car.sp archives referencing any retired UID so stale
-# pre-v3 chunks cannot silently produce packages that fail to render at runtime.
-RETIRED_GPCH_UIDS = frozenset(
-    struct.pack("<II", h, 100)
-    for h in (
-        0xF024A001,
-        0xF024A002,
-        0xF024A003,
-        0xF024A004,
-        0xF024A005,
-        0xF024A014,
-        0xF024A015,
-    )
+# Truly retired v1 GPCH UIDs (not shipped by dsfcars.asi v2 or v3).
+RETIRED_V1_UIDS = frozenset(
+    struct.pack("<II", h, 100) for h in (0xF024A001, 0xF024A002, 0xF024A003, 0xF024A004, 0xF024A005)
 )
+# GPCH UIDs refused when creating/repacking new packages (stale v1 or pre-v3 v2 covers).
+RETIRED_GPCH_UIDS = RETIRED_V1_UIDS | V2_COMPAT_COVER_UIDS
 
 # MARP type-11 render-state enum indices (Driver.exe 0x00E985C4 & 0x00E98600).
 RS_BLEND_ZERO = 0  # D3DBLEND_ZERO (1)
@@ -461,8 +465,8 @@ def _make_lamp_cover_fx(*, lod1: bool) -> str:
 // g_v4CoverParams     = (PaintScale, GlassMaxOpacity, F0, FresnelScalar)
 // g_v4CoverFlags      = (isTextured [0=plain glass, 1=lights_glass], envDampner, 0, 0)
 // g_v4CoverSpecColor  = (SpecularColor_lin.rgb, 0)
-// g_v4CoverEmitParams = (M_max [0=disabled], 0, 0, 0)
-// g_v4CoverEmitUv     = (scaleU, scaleV, biasU, biasV) mapping atlas UV0 -> [0,1]^2 emit map
+// g_v4CoverEmitParams = (M_max [0=disabled], mid_z_dsf, 0, 0)
+// g_v4CoverEmitUv     = (scaleX, scaleY, biasX, biasY) mapping car-local rest p0.xy -> [0,1]^2 emit map
 float4 g_v4CoverGlassColor = float4(0.01, 0.01, 0.01, 0.3);
 float4 g_v4CoverParams     = float4(1.0, 1.0, 0.3141, 0.6);
 float4 g_v4CoverFlags      = float4(0.0, 0.3, 0.0, 0.0);
@@ -613,12 +617,127 @@ technique Tech {{
     )
 
 
+def _make_lamp_cover_v2_fx(*, lod1: bool) -> str:
+    """v2 FORZA_LampCover HLSL retained in dsfcars.asi for runtime backward compatibility
+    with already-installed v2 .dsfcar packages referencing 0xF024A014..0xF024A015."""
+    env_decl, vs_out_extra, vs_compute_extra, ps_env_sample = _env_snippets(lod1=lod1)
+    return (
+        _COMMON_VS_DECL
+        + env_decl
+        + f"""
+float4 g_v4CoverGlassColor = float4(0.01, 0.01, 0.01, 0.3);
+float4 g_v4CoverParams     = float4(1.0, 1.0, 0.3141, 0.6);
+float4 g_v4CoverFlags      = float4(0.0, 0.0, 0.0, 0.0);
+float4 g_v4CoverSpecColor  = float4(1.0, 1.0, 1.0, 0.0);
+
+float4 s_LightDirectionalColour;
+float4 s_LightDirectionalDirection;
+float4 s_LightSpecularColour;
+float4 s_LightSpecularDirection;
+float4 g_LightAmbVariationDirection;
+float4 g_LightAmbVariationColBoundLower;
+float4 g_LightAmbVariationColBoundUpper;
+float4 s_FogColour;
+float4 g_vec4FinalTintColour = float4(1, 1, 1, 0);
+float4 g_vecShadowModifier = float4(0.5, 0.5, 0.0, 0.0);
+float  g_hCubemapLuminanceBoost = 1.0;
+float  g_hSpecularPower = 50.0;
+float  g_hSpecularIntensity = 0.0;
+
+texture g_texDiffuseMap;
+sampler2D g_samDiffuseMap = sampler_state {{ Texture = <g_texDiffuseMap>; }};
+texture g_texLightMap;
+sampler2D g_samLightMap = sampler_state {{ Texture = <g_texLightMap>; }};
+texture g_texDecalNormalMap;
+sampler2D g_samDecalNormalMap = sampler_state {{ Texture = <g_texDecalNormalMap>; }};
+
+struct VS_OUT {{
+    float4 pos   : POSITION;
+    float4 uv    : TEXCOORD0;
+    float4 nrmB  : TEXCOORD1;
+    float4 viewF : TEXCOORD2;
+    float2 lmUV  : TEXCOORD6;
+{vs_out_extra}
+}};
+
+VS_OUT mainVS(VS_IN i) {{
+    VS_OUT o;
+    float3 wp, wn, vv;
+    float fg, brk;
+    unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
+    o.uv = i.uv;
+    o.nrmB = float4(wn, brk);
+    o.viewF = float4(vv, fg);
+    o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
+{vs_compute_extra}
+    return o;
+}}
+
+float4 mainPS(VS_OUT i) : COLOR0 {{
+    float3 N = normalize(i.nrmB.xyz);
+    float3 V = normalize(i.viewF.xyz);
+    float ndv = saturate(dot(N, V));
+
+    float2 lm = tex2D(g_samLightMap, i.lmUV).xy;
+    float ambAmt = lm.x * 0.4 + 0.6;
+    float dirAmt = saturate(lm.y * 2.0);
+    float shadowMod = dirAmt * g_vecShadowModifier.x + ambAmt * g_vecShadowModifier.y + g_vecShadowModifier.z;
+
+    float4 tex = tex2D(g_samDiffuseMap, i.uv.xy);
+    float rawDecalA = tex2D(g_samDecalNormalMap, i.uv.zw).a;
+    float decalA = (i.nrmB.w > 0.005) ? rawDecalA : 1.0;
+    float isTex = g_v4CoverFlags.x;
+
+    float F0 = g_v4CoverParams.z;
+    float F  = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
+    float Fr_raw = g_v4CoverParams.w * F;
+    float Fr = saturate(Fr_raw);
+
+    float hl = saturate(0.5 * dot(N, -s_LightDirectionalDirection.xyz) + 0.5);
+    hl = hl * hl;
+    float3 dir = hl * s_LightDirectionalColour.rgb * dirAmt;
+
+    float3 Rl = reflect(s_LightSpecularDirection.xyz, N);
+    float rdl = saturate(dot(Rl, V));
+    float spPow = (rdl > 0.0) ? pow(rdl, g_hSpecularPower) : ((g_hSpecularPower == 0.0) ? 1.0 : 0.0);
+    float sp = spPow * g_hSpecularIntensity * dirAmt;
+{ps_env_sample}
+    float3 envLit = saturate(env) * shadowMod;
+
+    float3 plainBase = g_v4CoverGlassColor.rgb * (0.4 + 0.6 * hl)
+                     + sp * g_v4CoverSpecColor.rgb * s_LightSpecularColour.rgb;
+    float3 texBase = tex.rgb * g_v4CoverParams.x * g_v4CoverGlassColor.rgb * dir;
+    float3 litBase = lerp(plainBase, texBase, isTex);
+    float3 envTerm = lerp(envLit, envLit * tex.rgb, isTex);
+    float3 coverRgb = lerp(litBase, envTerm, Fr);
+
+    float a = min(max(max(tex.a * isTex, g_v4CoverGlassColor.w) + sp + Fr_raw, 0.0), g_v4CoverParams.y);
+    a *= decalA;
+    float a_lin = saturate(a * (2.0 - a));
+    float3 premulRgb = (a * a) * coverRgb;
+    float3 outRgb = lerp(premulRgb, a_lin * s_FogColour.rgb, i.viewF.w);
+    outRgb = lerp(outRgb, a_lin * g_vec4FinalTintColour.rgb, g_vec4FinalTintColour.a);
+    return float4(max(outRgb, 0.0), a_lin);
+}}
+
+technique Tech {{
+    pass P0 {{
+        VertexShader = compile vs_3_0 mainVS();
+        PixelShader  = compile ps_3_0 mainPS();
+    }}
+}}
+"""
+    )
+
+
 HLSL_SOURCES: dict[str, str] = {
     "FORZA_LensMultiply": FX_LENS_MULTIPLY,
     "FORZA_LensReflect_Full": _make_lens_reflect_fx(lod1=False),
     "FORZA_LensReflect_LOD1": _make_lens_reflect_fx(lod1=True),
     "FORZA_LampCover_Full": _make_lamp_cover_fx(lod1=False),
     "FORZA_LampCover_LOD1": _make_lamp_cover_fx(lod1=True),
+    "FORZA_LampCover_Full_v2": _make_lamp_cover_v2_fx(lod1=False),
+    "FORZA_LampCover_LOD1_v2": _make_lamp_cover_v2_fx(lod1=True),
 }
 
 
@@ -999,7 +1118,7 @@ def compile_all(out_dir: Path = SHADERS_DIR, asi_header: Path | None = ASI_HEADE
         blob = compile_fx(src)
         (out_dir / f"{name}.fxb").write_bytes(blob)
         manifest[name] = {
-            "uid": SHADER_UIDS[name].hex(),
+            "uid": ALL_SHADER_UIDS[name].hex(),
             "bytes": len(blob),
             "hlsl_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
             "fxb_sha256": hashlib.sha256(blob).hexdigest(),
@@ -1044,7 +1163,7 @@ def verify_manifest(shaders_dir: Path = SHADERS_DIR, asi_header: Path | None = A
             issues.append(f"{name}: {fxb.name} digest mismatch")
         if entry.get("bytes") != len(raw):
             issues.append(f"{name}: {fxb.name} length {len(raw)} != {entry.get('bytes')}")
-        if entry.get("uid") != SHADER_UIDS[name].hex():
+        if entry.get("uid") != ALL_SHADER_UIDS[name].hex():
             issues.append(f"{name}: UID mismatch")
     if asi_header is not None and not issues:
         expected_hdr = format_asi_header(shaders_dir)
@@ -1146,8 +1265,70 @@ def _common_vs_gppm(*, lod1: bool) -> list[bytes]:
     return recs
 
 
+def _cover_gpch_entry(name: str, uid: bytes, *, lod1: bool, is_v2: bool, shaders_dir: Path) -> Entry:
+    gpus = load_gpus(name, shaders_dir)
+    recs = [
+        _gppm_rec("g_v4CoverGlassColor", 2, (0.01, 0.01, 0.01, 0.3)),
+        _gppm_rec("g_v4CoverParams", 2, (1.0, 1.0, 0.3141, 0.6)),
+        _gppm_rec("g_v4CoverFlags", 2, (0.0, 0.0 if is_v2 else 0.3, 0.0, 0.0)),
+        _gppm_rec("g_v4CoverSpecColor", 2, (1.0, 1.0, 1.0, 0.0)),
+    ]
+    if not is_v2:
+        recs += [
+            _gppm_rec("g_v4CoverEmitParams", 2, (0.0, 0.0, 0.0, 0.0)),
+            _gppm_rec("g_v4CoverEmitUv", 2, (1.0, 1.0, 0.0, 0.0)),
+        ]
+    recs += [
+        _gppm_rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1.0)),
+        _gppm_rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1.0)),
+        _gppm_rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1.0)),
+        _gppm_rec("s_LightDirectionalColour", 2),
+        _gppm_rec("s_LightDirectionalDirection", 2),
+        _gppm_rec("s_LightSpecularColour", 2),
+        _gppm_rec("s_LightSpecularDirection", 2),
+        _gppm_rec("s_FogColour", 2),
+        _gppm_rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
+        _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
+        _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_hSpecularPower", 1, (50.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_hSpecularIntensity", 1, (0.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_samDiffuseMap", 8),
+        *(() if is_v2 else (_gppm_rec("g_samCoverEmitMap", 8),)),
+        _gppm_rec("g_samLightMap", 8),
+        _gppm_rec("g_samDecalNormalMap", 8),
+        *(
+            (
+                _gppm_rec("g_vec4ViewportBoundaries", 2, (0.0, 0.0, 1.0, 1.0)),
+                _gppm_rec("g_samSphericalEnvMap", 8),
+            )
+            if lod1
+            else (_gppm_rec("g_samCubeMap", 8),)
+        ),
+        *_common_vs_gppm(lod1=lod1),
+        _gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)),
+        _gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)),
+        (
+            _gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0))
+            if lod1
+            else _gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0))
+        ),
+        _gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)),
+        *(() if is_v2 else (_gppm_rec("g_texCoverEmitMap", 12, vals_u=(dsf_crc32("g_samCoverEmitMap"), 0, 0, 0)),)),
+        *_ss_recs("g_texDiffuseMap", address_clamp=False),
+        *(() if is_v2 else _ss_recs("g_texCoverEmitMap", address_clamp=True)),
+        *_ss_recs("g_texDecalNormalMap", address_clamp=False),
+        *(
+            _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
+            if lod1
+            else _ss_recs("g_texCubeMap", address_clamp=True, is_cube=True)
+        ),
+        *_ss_recs("g_texLightMap", address_clamp=False)[:3],
+    ]
+    return _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0])
+
+
 def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes, Entry]]:
-    """Build all 5 custom GPCH CHNK entries from precompiled .fxb blobs."""
+    """Build all 7 custom GPCH CHNK entries (5 active v3 + 2 v2 compat LampCover) from .fxb blobs."""
     out: dict[str, tuple[bytes, Entry]] = {}
 
     # 1. FORZA_LensMultiply
@@ -1209,65 +1390,14 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0]),
         )
 
-    # 4 & 5. FORZA_LampCover (Full + LOD1)
-    for name, uid, lod1 in (
-        ("FORZA_LampCover_Full", UID_LAMP_COVER_FULL, False),
-        ("FORZA_LampCover_LOD1", UID_LAMP_COVER_LOD1, True),
+    # 4..7. FORZA_LampCover v3 (Full + LOD1) + v2 compat (Full + LOD1)
+    for name, uid, lod1, is_v2 in (
+        ("FORZA_LampCover_Full", UID_LAMP_COVER_FULL, False, False),
+        ("FORZA_LampCover_LOD1", UID_LAMP_COVER_LOD1, True, False),
+        ("FORZA_LampCover_Full_v2", UID_LAMP_COVER_FULL_V2, False, True),
+        ("FORZA_LampCover_LOD1_v2", UID_LAMP_COVER_LOD1_V2, True, True),
     ):
-        gpus = load_gpus(name, shaders_dir)
-        recs = [
-            _gppm_rec("g_v4CoverGlassColor", 2, (0.01, 0.01, 0.01, 0.3)),
-            _gppm_rec("g_v4CoverParams", 2, (1.0, 1.0, 0.3141, 0.6)),
-            _gppm_rec("g_v4CoverFlags", 2, (0.0, 0.3, 0.0, 0.0)),
-            _gppm_rec("g_v4CoverSpecColor", 2, (1.0, 1.0, 1.0, 0.0)),
-            _gppm_rec("g_v4CoverEmitParams", 2, (0.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_v4CoverEmitUv", 2, (1.0, 1.0, 0.0, 0.0)),
-            _gppm_rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1.0)),
-            _gppm_rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1.0)),
-            _gppm_rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1.0)),
-            _gppm_rec("s_LightDirectionalColour", 2),
-            _gppm_rec("s_LightDirectionalDirection", 2),
-            _gppm_rec("s_LightSpecularColour", 2),
-            _gppm_rec("s_LightSpecularDirection", 2),
-            _gppm_rec("s_FogColour", 2),
-            _gppm_rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
-            _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
-            _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_hSpecularPower", 1, (50.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_hSpecularIntensity", 1, (0.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_samDiffuseMap", 8),
-            _gppm_rec("g_samCoverEmitMap", 8),
-            _gppm_rec("g_samLightMap", 8),
-            _gppm_rec("g_samDecalNormalMap", 8),
-        ]
-        if lod1:
-            recs += [
-                _gppm_rec("g_vec4ViewportBoundaries", 2, (0.0, 0.0, 1.0, 1.0)),
-                _gppm_rec("g_samSphericalEnvMap", 8),
-            ]
-        else:
-            recs.append(_gppm_rec("g_samCubeMap", 8))
-        recs += _common_vs_gppm(lod1=lod1)
-        recs.append(_gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)))
-        recs.append(_gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)))
-        if lod1:
-            recs.append(_gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0)))
-        else:
-            recs.append(_gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0)))
-        recs.append(_gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)))
-        recs.append(_gppm_rec("g_texCoverEmitMap", 12, vals_u=(dsf_crc32("g_samCoverEmitMap"), 0, 0, 0)))
-        recs += _ss_recs("g_texDiffuseMap", address_clamp=False)
-        recs += _ss_recs("g_texCoverEmitMap", address_clamp=True)
-        recs += _ss_recs("g_texDecalNormalMap", address_clamp=False)
-        if lod1:
-            recs += _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
-        else:
-            recs += _ss_recs("g_texCubeMap", address_clamp=True, is_cube=True)
-        recs += _ss_recs("g_texLightMap", address_clamp=False)[:3]
-        out[name] = (
-            uid,
-            _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0]),
-        )
+        out[name] = (uid, _cover_gpch_entry(name, uid, lod1=lod1, is_v2=is_v2, shaders_dir=shaders_dir))
 
     return out
 

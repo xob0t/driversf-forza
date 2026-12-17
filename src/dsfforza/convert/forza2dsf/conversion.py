@@ -571,6 +571,9 @@ def convert(
                 tex_full.install_dds_bytes(stream, full, cached_dds)
             if tex_full is not None and cached_cover_emit is not None:
                 tex_full.install_cover_emit_data(stream, full, exterior, tex_ext, cached_cover_emit)
+                layout.update(tex_full.layout)
+                if tex_ext is not None:
+                    layout.update(tex_ext.layout)
             if tinted:
                 log(
                     "lights: head lamp colour through their lenses: "
@@ -620,9 +623,14 @@ def convert(
                     tex_full.finalize_dds(stream, full, log=log)
                 cover_emit = tex_full.install_cover_emit(stream, full, exterior, tex_ext, car.body, lamps, place=place)
                 if cover_emit is not None:
-                    log(
-                        f"lights: rear lamp-cover emit map installed (M_max={cover_emit[1]:.2f}, {len(cover_emit[0]):#x} bytes)"
+                    layout.update(tex_full.layout)
+                    if tex_ext is not None:
+                        layout.update(tex_ext.layout)
+                    desc = ", ".join(
+                        f"{fn}(M_max={m_max:.2f}, {len(dds):#x}B)"
+                        for fn, (dds, m_max, _, _) in sorted(cover_emit.maps.items())
                     )
+                    log(f"lights: rear lamp-cover emit maps installed: {desc}")
                 # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
                 tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
                 if tinted:

@@ -560,7 +560,10 @@ def add_geometry(
         )
     glass_materials = {GLASS} | ({shared["glass"]} if shared.get("glass") else set())
     skin = skin or {}
-    batches: list[dict[bytes, list]] = []  # per batch: material -> [(section, sub)]
+    batches: list[dict[bytes, list]] = []  # per batch: material -> [(section, sub, only_ks_or_None)]
+    cover_split_fn = (
+        getattr(textures, "has_cover_emit_split", None) if (textured and not wheel and lamps is not None) else None
+    )
     for section in sections:
         if not merge or not batches:
             batches.append({})
@@ -576,7 +579,22 @@ def add_geometry(
                 material = shared.get(ROLE_OF[material], material) if material in ROLE_OF else material
             if material is None:
                 continue
-            batches[-1].setdefault(material, []).append((section, sub))
+            if cover_split_fn is not None and cover_split_fn(material):
+                ks_src = (
+                    [k for k, _ in sub_tris.get(id(sub), ())] if sub_tris is not None else range(len(sub.triangles()))
+                )
+                by_target: dict[bytes, list[int]] = {}
+                for k in ks_src:
+                    target = textures.cover_emit_material(material, lamps.light_byte(sub, k))
+                    by_target.setdefault(target, []).append(k)
+                if len(by_target) == 1:
+                    only_target = next(iter(by_target))
+                    batches[-1].setdefault(only_target, []).append((section, sub, None))
+                else:
+                    for target, ks in by_target.items():
+                        batches[-1].setdefault(target, []).append((section, sub, frozenset(ks)))
+            else:
+                batches[-1].setdefault(material, []).append((section, sub, None))
     # Exterior/full glass: each window mapped by its own shape onto its panel
     # slot of the glass texture (src/dsfforza/convert/glass.py), from all of the section's
     # glass triangles, so per-panel calls (keep) agree on the mapping.
@@ -588,7 +606,7 @@ def add_geometry(
         for groups in batches:
             for material, items in groups.items():
                 if material in glass_materials:
-                    for section, sub in items:
+                    for section, sub, _ in items:
                         pool = section.vertices_for(sub)
                         for tri in sub.triangles():
                             slots.add(section.name, [place.point(pool[i].position) for i in tri], sub.material)
@@ -613,12 +631,12 @@ def add_geometry(
             is_paint = material in paint_mats
             is_trim = material in trim_mats
             is_chrome = material in chrome_mats
-            if not wheel and not is_glass and keep is None:
+            if not wheel and not is_glass and keep is None and all(ok is None for _, _, ok in items):
                 fast_added = _try_add_material_fast(
                     builder,
                     material,
                     stride,
-                    items,
+                    [(s, u) for s, u, _ in items],
                     place,
                     merge=merge,
                     textured=textured,
@@ -665,7 +683,7 @@ def add_geometry(
 
             do_glass_links = bool(glass_links and is_glass and not wheel)
             do_slots = bool(slots is not None and is_glass)
-            for section, sub in items:
+            for section, sub, only_ks in items:
                 if sub_tris is not None:
                     tri_pairs = sub_tris.get(id(sub))
                     if not tri_pairs:
@@ -698,6 +716,8 @@ def add_geometry(
                 do_lamps = lamps is not None and not wheel
                 sub_key = (pool_id, x_off, x_scale, y_off, y_scale, role, shown, grey_uv)
                 for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
+                    if only_ks is not None and k not in only_ks:
+                        continue
                     if keep is not None and not keep(section, sub, k, tri):
                         continue  # damage.DamagePlan: another panel's triangle
                     if merge and len(v_pos) > 0xFFFF - 3:
