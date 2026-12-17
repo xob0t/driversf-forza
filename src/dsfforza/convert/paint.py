@@ -104,13 +104,51 @@ def colour_settings(folder: Path | None, sequence: int) -> dict:
     return parse_body(path.read_text(encoding="utf-8", errors="replace")) if path else {}
 
 
+def _finish_key(colour: ForzaColour) -> tuple:
+    """Equivalence key for the DSF GPCH 26 paint parameters shade(colour) emits.
+    When Tint2 == Tint3 the fresnel mix drops out identically; when s2i == 0 the
+    broad specular power drops out identically (paint-re.md section 1)."""
+    params = shade(colour)
+    c2, c3 = params["g_vec3TintColour2"], params["g_vec3TintColour3"]
+    s2i = params["g_hSecondSpecularIntensity"]
+    return (
+        c2,
+        c3,
+        (params["g_fresnelpower"], params["g_fresnelbias"]) if c2 != c3 else (),
+        params["g_hCustomFresnelPower"],
+        params["g_hCustomReflectionAmount"],
+        s2i,
+        params["g_hSecondSpecularPower"] if s2i > 0 else 0.0,
+    )
+
+
+def _add_distinct_finish(colour: ForzaColour, group: list[tuple[ForzaColour, tuple | None]]) -> bool:
+    """Append `colour` to `group` (same (RGB, metallic)) and return True if its resolved
+    DSF finish differs from every earlier entry in `group`; otherwise return False.
+    Checks layered Forza body settings first to skip shading identical livery repeats."""
+    body = body_settings(colour)
+    if any(body_settings(prev) == body for prev, _ in group):
+        return False
+    finish = _finish_key(colour)
+    for i, (prev, prev_key) in enumerate(group):
+        if prev_key is None:
+            prev_key = _finish_key(prev)
+            group[i] = (prev, prev_key)
+        if prev_key == finish:
+            return False
+    group.append((colour, finish))
+    return True
+
+
 def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[ForzaColour]:
     """The car's factory colours, in the game's order (Combo_Colors.Sequence), each with its
     own `body` settings from the car folder (colour_settings).
 
     Repeats are dropped: some cars list each colour once per livery texture
     (BaseTexture: stripes), e.g. the FH1 Challenger SRT8 392's 26 rows are 7
-    colours, the 500 Abarth's 13 are 5."""
+    colours, the 500 Abarth's 13 are 5. Rows that share (RGB, metallic) but resolve
+    to distinct DSF finishes via per-sequence ColorShaderSettings<Sequence>.xml are
+    kept in Sequence order."""
     db = sqlite3.connect(f"file:{Path(gamedb).as_posix()}?mode=ro", uri=True)
     try:
         row = db.execute("SELECT Id FROM Data_Car WHERE lower(MediaName) = lower(?)", (media,)).fetchone()
@@ -126,14 +164,18 @@ def forza_colours(gamedb: Path, media: str, folder: Path | None = None) -> list[
         return []
     finally:
         db.close()
-    out, seen = [], set()
+    out: list[ForzaColour] = []
+    seen: dict[tuple[int, bool], list[tuple[ForzaColour, tuple | None]]] = {}
     for seq, rgb, metallic, cls in rows:
-        key = (rgb & 0xFFFFFF, bool(metallic))
-        if key in seen:
-            continue
-        seen.add(key)
+        base = (rgb & 0xFFFFFF, bool(metallic))
         swatch = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
-        out.append(ForzaColour(seq, swatch, bool(metallic), cls, colour_settings(folder, seq)))
+        colour = ForzaColour(seq, swatch, bool(metallic), cls, colour_settings(folder, seq))
+        group = seen.get(base)
+        if group is None:
+            seen[base] = [(colour, None)]
+            out.append(colour)
+        elif _add_distinct_finish(colour, group):
+            out.append(colour)
     return out
 
 
