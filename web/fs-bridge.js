@@ -1,0 +1,741 @@
+// Browser File System Access API bridge + read-only fallback + Forza source scanner
+// + zero-dependency stored ZIP reader/writer for .dsfcar packages and overlay downloads.
+
+const XISO_MAGIC = "MICROSOFT*XBOX*MEDIA";
+// Partition offsets from src/dsfforza/formats/xiso.py (each volume descriptor sits at +0x10000).
+const XISO_DESCRIPTOR_OFFSETS = [0x02090000, 0x0fda0000, 0x18310000, 0x00010000];
+const STFS_MAGICS = new Set(["CON ", "LIVE", "PIRS"]);
+
+const IGNORED_FORZA_EXTENSIONS = new Set([
+  ".dll",
+  ".exe",
+  ".asi",
+  ".ini",
+  ".lua",
+  ".txt",
+  ".json",
+  ".log",
+  ".dds",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".fchunk",
+  ".sp",
+  ".pck",
+  ".dsfcar",
+  ".bik",
+  ".bnk",
+  ".cfg",
+  ".xml",
+  ".dat",
+  ".md",
+]);
+
+const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
+
+export const LEGACY_PATHS = [
+  "dsfforza",
+  "Common/UserLuaScripts/dsfforza",
+  "plugins/dsfforza.asi",
+  "plugins/dsfforza.ini",
+  "dsfforza-backup",
+];
+
+export function hasDirectoryPicker() {
+  return typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
+}
+
+function splitPath(relPath) {
+  return String(relPath)
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((s) => s && s !== ".");
+}
+
+function extOf(name) {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+}
+
+async function readAsciiSlice(file, start, length) {
+  if (file.size < start + length) return "";
+  const buf = await file.slice(start, start + length).arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+/**
+ * Inspect a browser `File` by header bytes (without assuming extensions).
+ * Returns `"stfs"`, `"xiso"`, or `null`.
+ */
+export async function probeForzaFile(file) {
+  if (!file || file.size < 0x1000) return null;
+  const ext = extOf(file.name);
+  if (IGNORED_FORZA_EXTENSIONS.has(ext)) return null;
+
+  const head4 = await readAsciiSlice(file, 0, 4);
+  if (STFS_MAGICS.has(head4)) {
+    return "stfs";
+  }
+
+  // Only probe XDVDFS descriptor offsets for .iso files or large disc-sized images (>= 100 MiB).
+  if (ext === ".iso" || file.size >= 100 * 1024 * 1024) {
+    for (const off of XISO_DESCRIPTOR_OFFSETS) {
+      if (file.size < off + XISO_MAGIC.length) continue;
+      const sig = await readAsciiSlice(file, off, XISO_MAGIC.length);
+      if (sig === XISO_MAGIC) {
+        return "xiso";
+      }
+    }
+  }
+  return null;
+}
+
+// --- Chromium FileSystemDirectoryHandle helpers ---------------------------------------------
+
+async function findChildCaseInsensitive(dirHandle, name, wantKind = null) {
+  // Fast path: exact match first.
+  try {
+    if (wantKind === "file") {
+      return await dirHandle.getFileHandle(name);
+    }
+    if (wantKind === "directory") {
+      return await dirHandle.getDirectoryHandle(name);
+    }
+  } catch {
+    // Fall through to case-insensitive scan.
+  }
+  const target = name.toLowerCase();
+  for await (const [entryName, handle] of dirHandle.entries()) {
+    if (entryName.toLowerCase() === target && (!wantKind || handle.kind === wantKind)) {
+      return handle;
+    }
+  }
+  return null;
+}
+
+async function resolveHandle(rootHandle, relPath, wantKind = null) {
+  const parts = splitPath(relPath);
+  let cur = rootHandle;
+  for (let i = 0; i < parts.length; i++) {
+    const isLast = i === parts.length - 1;
+    const child = await findChildCaseInsensitive(cur, parts[i], isLast ? wantKind : "directory");
+    if (!child) return null;
+    cur = child;
+  }
+  return cur;
+}
+
+async function ensureDir(rootHandle, parts) {
+  let cur = rootHandle;
+  for (const part of parts) {
+    const existing = await findChildCaseInsensitive(cur, part, "directory");
+    cur = existing ?? (await cur.getDirectoryHandle(part, { create: true }));
+  }
+  return cur;
+}
+
+async function scanDirectoryHandleForForza(dirHandle, originLabel, results, seenKeys, maxDepth = 4, depth = 0) {
+  if (depth > maxDepth) return;
+  for await (const [name, handle] of dirHandle.entries()) {
+    const low = name.toLowerCase();
+    if (handle.kind === "directory") {
+      // Skip huge irrelevant game folders when scanning the game root.
+      if (
+        depth === 0 &&
+        originLabel.endsWith("(root)") &&
+        !["dsfcars", "assets", "sources", "forza", "dlc"].includes(low)
+      ) {
+        continue;
+      }
+      await scanDirectoryHandleForForza(handle, `${originLabel}/${name}`, results, seenKeys, maxDepth, depth + 1);
+      continue;
+    }
+    let file;
+    try {
+      file = await handle.getFile();
+    } catch {
+      continue;
+    }
+    const kind = await probeForzaFile(file);
+    if (!kind) continue;
+    const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    results.push({
+      id: `${results.length}-${file.name}`,
+      file,
+      name: file.name,
+      size: file.size,
+      kind,
+      origin: originLabel,
+    });
+  }
+}
+
+/**
+ * Game folder source backed by a Chromium `FileSystemDirectoryHandle`.
+ */
+export class DirectoryGameSource {
+  constructor(rootHandle, mode = "readwrite") {
+    this.rootHandle = rootHandle;
+    this.mode = mode;
+    this.name = rootHandle.name;
+  }
+
+  get writable() {
+    return this.mode === "readwrite";
+  }
+
+  async getFile(relPath) {
+    const handle = await resolveHandle(this.rootHandle, relPath, "file");
+    return handle ? await handle.getFile() : null;
+  }
+
+  async exists(relPath) {
+    return (await resolveHandle(this.rootHandle, relPath, "file")) !== null;
+  }
+
+  async dirExists(relPath) {
+    return (await resolveHandle(this.rootHandle, relPath, "directory")) !== null;
+  }
+
+  async pathExists(relPath) {
+    return (await resolveHandle(this.rootHandle, relPath, null)) !== null;
+  }
+
+  async listDir(relPath) {
+    const dir = relPath ? await resolveHandle(this.rootHandle, relPath, "directory") : this.rootHandle;
+    if (!dir) return [];
+    const out = [];
+    for await (const [name, handle] of dir.entries()) {
+      out.push({ name, kind: handle.kind, handle });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+  }
+
+  async writeFile(relPath, data) {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const parts = splitPath(relPath);
+    if (!parts.length) throw new Error(`Invalid path: ${relPath}`);
+    const fileName = parts.pop();
+    const dir = await ensureDir(this.rootHandle, parts);
+    const handle = await dir.getFileHandle(fileName, { create: true });
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(data);
+    } finally {
+      await writable.close();
+    }
+  }
+
+  async removePath(relPath) {
+    if (!this.writable) return;
+    const parts = splitPath(relPath);
+    if (!parts.length) return;
+    const targetName = parts.pop();
+    const parent = parts.length ? await resolveHandle(this.rootHandle, parts.join("/"), "directory") : this.rootHandle;
+    if (!parent) return;
+    const child = await findChildCaseInsensitive(parent, targetName, null);
+    if (!child) return;
+    await parent.removeEntry(child.name, { recursive: child.kind === "directory" });
+  }
+
+  /**
+   * Auto-discover Forza ISOs and FM4 DLC STFS packs under:
+   * `<game>/dsfcars/sources/`, `<game>/assets/`, and `<game>/` root.
+   */
+  async scanForzaSources() {
+    const results = [];
+    const seen = new Set();
+
+    const subdirs = [
+      ["dsfcars/sources", "game/dsfcars/sources"],
+      ["assets", "game/assets"],
+    ];
+    for (const [rel, label] of subdirs) {
+      const dir = await resolveHandle(this.rootHandle, rel, "directory");
+      if (dir) {
+        await scanDirectoryHandleForForza(dir, label, results, seen, 5, 0);
+      }
+    }
+
+    // Check top-level files in the game root (non-recursive).
+    for await (const [name, handle] of this.rootHandle.entries()) {
+      if (handle.kind !== "file") continue;
+      let file;
+      try {
+        file = await handle.getFile();
+      } catch {
+        continue;
+      }
+      const kind = await probeForzaFile(file);
+      if (!kind) continue;
+      const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      results.push({
+        id: `${results.length}-${file.name}`,
+        file,
+        name: file.name,
+        size: file.size,
+        kind,
+        origin: "game root",
+      });
+    }
+    return results;
+  }
+
+  /**
+   * Collect the canonical `/game/...` files that Pyodide Web Workers mount lazily via WORKERFS.
+   * Returns `Array<{ path: string, file: File }>` using exact POSIX casing expected by `dsfforza`.
+   */
+  async collectWorkerFiles() {
+    const files = [];
+    const addIfPresent = async (sourceRel, guestPath = sourceRel) => {
+      const f = await this.getFile(sourceRel);
+      if (f) files.push({ path: guestPath, file: f });
+    };
+
+    await addIfPresent("Install/dngvehicles.sp", "Install/dngvehicles.sp");
+    await addIfPresent("Install/gui.sp", "Install/gui.sp");
+    await addIfPresent("media/ScriptsLuaScripts.fchunk", "media/ScriptsLuaScripts.fchunk");
+    await addIfPresent("media/Fonts.fchunk", "media/Fonts.fchunk");
+    await addIfPresent("media/SfxMisc.fchunk", "media/SfxMisc.fchunk");
+    await addIfPresent("media/WWiseDefault.pck", "media/WWiseDefault.pck");
+    await addIfPresent("plugins/dsfcars.asi", "plugins/dsfcars.asi");
+    await addIfPresent("dsfcars/cars/manager.json", "dsfcars/cars/manager.json");
+
+    // All installed languages under Locale/<Lang>/global.fchunk
+    const localeDir = await resolveHandle(this.rootHandle, "Locale", "directory");
+    if (localeDir) {
+      for await (const [lang, handle] of localeDir.entries()) {
+        if (handle.kind !== "directory") continue;
+        const gf = await findChildCaseInsensitive(handle, "global.fchunk", "file");
+        if (gf) {
+          files.push({ path: `Locale/${lang}/global.fchunk`, file: await gf.getFile() });
+        }
+      }
+    }
+
+    // Installed car lightweight metadata & images (skip huge car.sp blobs in worker mounts).
+    const carsDir = await resolveHandle(this.rootHandle, "dsfcars/cars", "directory");
+    if (carsDir) {
+      for await (const [carKey, handle] of carsDir.entries()) {
+        if (handle.kind !== "directory") continue;
+        for await (const [fname, fhandle] of handle.entries()) {
+          if (fhandle.kind !== "file") continue;
+          if (!LIGHTWEIGHT_CAR_FILES.has(fname.toLowerCase())) continue;
+          files.push({
+            path: `dsfcars/cars/${carKey}/${fname.toLowerCase()}`,
+            file: await fhandle.getFile(),
+          });
+        }
+      }
+    }
+
+    // Optional traffic state files.
+    const trafficDir = await resolveHandle(this.rootHandle, "dsfcars/traffic", "directory");
+    if (trafficDir) {
+      for await (const [fname, fhandle] of trafficDir.entries()) {
+        if (fhandle.kind !== "file") continue;
+        files.push({ path: `dsfcars/traffic/${fname}`, file: await fhandle.getFile() });
+      }
+    }
+
+    return files;
+  }
+}
+
+/**
+ * Read-only fallback `GameSource` built from `<input type="file" webkitdirectory>`
+ * (works on Firefox, Safari, or when Chromium blocks `C:\Program Files (x86)`).
+ */
+export class FileListGameSource {
+  constructor(fileList, folderName = "Driver San Francisco") {
+    this.mode = "readonly";
+    this.name = folderName;
+    /** @type {Map<string, { rel: string, file: File }>} */
+    this.byLower = new Map();
+    /** @type {Set<string>} */
+    this.dirsLower = new Set();
+
+    const all = Array.from(fileList || []);
+    if (all.length && all[0].webkitRelativePath) {
+      const firstRoot = all[0].webkitRelativePath.split("/")[0];
+      if (firstRoot) this.name = firstRoot;
+    }
+
+    for (const file of all) {
+      let rel = (file.webkitRelativePath || file.name).replaceAll("\\", "/");
+      const slash = rel.indexOf("/");
+      if (slash > 0 && file.webkitRelativePath) {
+        rel = rel.slice(slash + 1);
+      }
+      const norm = splitPath(rel).join("/");
+      if (!norm) continue;
+      this.byLower.set(norm.toLowerCase(), { rel: norm, file });
+      const parts = norm.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        this.dirsLower.add(parts.slice(0, i).join("/").toLowerCase());
+      }
+    }
+  }
+
+  get writable() {
+    return false;
+  }
+
+  async getFile(relPath) {
+    const key = splitPath(relPath).join("/").toLowerCase();
+    return this.byLower.get(key)?.file ?? null;
+  }
+
+  async exists(relPath) {
+    return this.byLower.has(splitPath(relPath).join("/").toLowerCase());
+  }
+
+  async dirExists(relPath) {
+    return this.dirsLower.has(splitPath(relPath).join("/").toLowerCase());
+  }
+
+  async pathExists(relPath) {
+    const key = splitPath(relPath).join("/").toLowerCase();
+    return this.byLower.has(key) || this.dirsLower.has(key);
+  }
+
+  async listDir(relPath) {
+    const prefix = splitPath(relPath).join("/").toLowerCase();
+    const seen = new Map();
+    for (const { rel } of this.byLower.values()) {
+      const low = rel.toLowerCase();
+      if (prefix && !low.startsWith(prefix + "/")) continue;
+      const rest = prefix ? rel.slice(prefix.length + 1) : rel;
+      const slash = rest.indexOf("/");
+      if (slash < 0) {
+        seen.set(rest.toLowerCase(), { name: rest, kind: "file" });
+      } else {
+        const sub = rest.slice(0, slash);
+        seen.set(sub.toLowerCase(), { name: sub, kind: "directory" });
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async writeFile() {
+    throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
+  }
+
+  async removePath() {
+    throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
+  }
+
+  async scanForzaSources() {
+    const results = [];
+    const seen = new Set();
+    for (const { rel, file } of this.byLower.values()) {
+      const low = rel.toLowerCase();
+      const inSources = low.startsWith("dsfcars/sources/") || low.startsWith("assets/") || !low.includes("/");
+      if (!inSources) continue;
+      const kind = await probeForzaFile(file);
+      if (!kind) continue;
+      const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      results.push({
+        id: `${results.length}-${file.name}`,
+        file,
+        name: file.name,
+        size: file.size,
+        kind,
+        origin: rel.includes("/") ? `game/${rel.slice(0, rel.lastIndexOf("/"))}` : "game root",
+      });
+    }
+    return results;
+  }
+
+  async collectWorkerFiles() {
+    const files = [];
+    const addIfPresent = async (sourceRel, guestPath = sourceRel) => {
+      const f = await this.getFile(sourceRel);
+      if (f) files.push({ path: guestPath, file: f });
+    };
+
+    await addIfPresent("Install/dngvehicles.sp", "Install/dngvehicles.sp");
+    await addIfPresent("Install/gui.sp", "Install/gui.sp");
+    await addIfPresent("media/ScriptsLuaScripts.fchunk", "media/ScriptsLuaScripts.fchunk");
+    await addIfPresent("media/Fonts.fchunk", "media/Fonts.fchunk");
+    await addIfPresent("media/SfxMisc.fchunk", "media/SfxMisc.fchunk");
+    await addIfPresent("media/WWiseDefault.pck", "media/WWiseDefault.pck");
+    await addIfPresent("plugins/dsfcars.asi", "plugins/dsfcars.asi");
+    await addIfPresent("dsfcars/cars/manager.json", "dsfcars/cars/manager.json");
+
+    for (const { rel, file } of this.byLower.values()) {
+      const parts = rel.split("/");
+      if (parts.length === 3 && parts[0].toLowerCase() === "locale" && parts[2].toLowerCase() === "global.fchunk") {
+        files.push({ path: `Locale/${parts[1]}/global.fchunk`, file });
+      } else if (
+        parts.length === 4 &&
+        parts[0].toLowerCase() === "dsfcars" &&
+        parts[1].toLowerCase() === "cars" &&
+        LIGHTWEIGHT_CAR_FILES.has(parts[3].toLowerCase())
+      ) {
+        files.push({ path: `dsfcars/cars/${parts[2]}/${parts[3].toLowerCase()}`, file });
+      } else if (parts.length === 3 && parts[0].toLowerCase() === "dsfcars" && parts[1].toLowerCase() === "traffic") {
+        files.push({ path: `dsfcars/traffic/${parts[2]}`, file });
+      }
+    }
+    return files;
+  }
+}
+
+// --- Picker entry points --------------------------------------------------------------------
+
+/**
+ * Open the Driver: San Francisco game folder via Chromium's File System Access API.
+ * Returns `{ source, error, fallbackReason }`.
+ */
+export async function pickGameDirectory() {
+  if (!hasDirectoryPicker()) {
+    return {
+      source: null,
+      error: null,
+      fallbackReason:
+        "This browser does not support direct folder writes (File System Access API requires Chromium: Chrome, Edge, or Brave). Use the Read-Only Folder picker below to build and download a ready-to-extract dsfcars overlay zip.",
+    };
+  }
+  try {
+    const handle = await window.showDirectoryPicker({ id: "dsf-game-folder", mode: "readwrite" });
+    return { source: new DirectoryGameSource(handle, "readwrite"), error: null, fallbackReason: null };
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      return { source: null, error: null, fallbackReason: null };
+    }
+    if (err?.name === "SecurityError") {
+      return {
+        source: null,
+        error: err.message,
+        fallbackReason:
+          "Chromium blocked write access to this protected folder (for example C:\\Program Files (x86)). You can either move Driver: San Francisco outside Program Files (e.g. C:\\Games\\Driver San Francisco), or use the Read-Only Folder picker below and extract the downloaded dsfcars overlay zip.",
+      };
+    }
+    return {
+      source: null,
+      error: err?.message || String(err),
+      fallbackReason: "Could not open folder with write access. Try the Read-Only Folder picker below instead.",
+    };
+  }
+}
+
+/**
+ * Pick an external folder containing Forza ISOs / FM4 DLC packs (read-only).
+ */
+export async function pickExternalForzaDirectory() {
+  if (!hasDirectoryPicker()) {
+    return { files: [], cancelled: false, unsupported: true };
+  }
+  try {
+    const handle = await window.showDirectoryPicker({ id: "forza-sources-folder", mode: "read" });
+    const results = [];
+    const seen = new Set();
+    await scanDirectoryHandleForForza(handle, `external/${handle.name}`, results, seen, 5, 0);
+    return { files: results, cancelled: false, unsupported: false, folderName: handle.name };
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      return { files: [], cancelled: true, unsupported: false };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Probe an array/FileList of user-picked files (e.g. from `<input type="file" multiple>`).
+ */
+export async function probePickedForzaFiles(fileList, originLabel = "picked files") {
+  const results = [];
+  const seen = new Set();
+  for (const file of Array.from(fileList || [])) {
+    const kind = await probeForzaFile(file);
+    if (!kind) continue;
+    const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    results.push({
+      id: `${results.length}-${file.name}`,
+      file,
+      name: file.name,
+      size: file.size,
+      kind,
+      origin: originLabel,
+    });
+  }
+  return results;
+}
+
+// --- Zero-dependency stored ZIP reader & writer (for .dsfcar and overlay zip downloads) -----
+
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+export function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Unpack an uncompressed (ZIP_STORED) archive such as a `.dsfcar` package.
+ * Returns `Map<string, Uint8Array>`.
+ */
+export function readStoredZip(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from the tail.
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.byteLength - 65557);
+  for (let pos = bytes.byteLength - 22; pos >= minPos; pos--) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      eocd = pos;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Not a valid ZIP file (missing EOCD)");
+
+  const totalEntries = view.getUint16(eocd + 10, true);
+  let cdPos = view.getUint32(eocd + 16, true);
+  const members = new Map();
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (view.getUint32(cdPos, true) !== 0x02014b50) {
+      throw new Error("Corrupt ZIP central directory header");
+    }
+    const method = view.getUint16(cdPos + 10, true);
+    const compSize = view.getUint32(cdPos + 20, true);
+    const nameLen = view.getUint16(cdPos + 28, true);
+    const extraLen = view.getUint16(cdPos + 30, true);
+    const commentLen = view.getUint16(cdPos + 32, true);
+    const localOffset = view.getUint32(cdPos + 42, true);
+    const name = decoder.decode(bytes.subarray(cdPos + 46, cdPos + 46 + nameLen));
+    cdPos += 46 + nameLen + extraLen + commentLen;
+
+    if (method !== 0) {
+      throw new Error(`ZIP member ${name} uses compression method ${method} (expected stored=0)`);
+    }
+    if (view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error(`Corrupt local header for ${name}`);
+    }
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    members.set(name, bytes.slice(dataStart, dataStart + compSize));
+  }
+  return members;
+}
+
+/**
+ * Build an uncompressed (ZIP_STORED) Blob from `Array<{ path: string, data: Uint8Array | string }>`.
+ * Ideal for `dsfcars` overlay downloads (car.sp, gui.sp, DDS and PNGs are already compressed).
+ */
+export function buildStoredZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const normPath = entry.path.replaceAll("\\", "/").replace(/^\/+/, "");
+    const nameBytes = encoder.encode(normPath);
+    const payload = typeof entry.data === "string" ? encoder.encode(entry.data) : new Uint8Array(entry.data);
+    const checksum = crc32(payload);
+    const size = payload.byteLength;
+
+    const lfh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true); // version needed
+    lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+    lv.setUint16(8, 0, true); // method: stored
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lfh.set(nameBytes, 30);
+
+    const cdh = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    localParts.push(lfh, payload);
+    centralParts.push(cdh);
+    offset += lfh.byteLength + size;
+  }
+
+  let cdSize = 0;
+  for (const c of centralParts) cdSize += c.byteLength;
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+}
+
+export function triggerDownload(blobOrUrl, filename) {
+  const isUrl = typeof blobOrUrl === "string";
+  const url = isUrl ? blobOrUrl : URL.createObjectURL(blobOrUrl);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  if (!isUrl) {
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
+}
+
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let val = bytes;
+  let u = 0;
+  while (val >= 1024 && u < units.length - 1) {
+    val /= 1024;
+    u++;
+  }
+  return `${val.toFixed(u === 0 ? 0 : u >= 3 ? 2 : 1)} ${units[u]}`;
+}

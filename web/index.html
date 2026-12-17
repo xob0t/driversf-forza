@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Driver: San Francisco — Forza Car Builder</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">SF</div>
+          <div>
+            <h1>Driver: San Francisco &mdash; Forza Car Builder</h1>
+            <p class="subtitle">
+              Convert Xbox 360 Forza (FH1 / FM4 / DLC) cars directly in your browser. Your game files and discs never leave your PC.
+            </p>
+          </div>
+        </div>
+        <div class="telemetry">
+          <span class="pill" id="pill-builder" title="Converter builder version">Builder: loading&hellip;</span>
+          <span class="pill pill-muted" id="pill-pyodide" title="Pyodide WASM Python runtime">Pyodide: idle</span>
+          <span class="pill pill-muted" id="pill-accel" title="C++17 WASM accelerator">Accel: &mdash;</span>
+          <span class="pill pill-muted" id="pill-xma" title="WASM XMA2/FSB4 engine sound decoder">XMA2: &mdash;</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-cache" title="Clear browser OPFS cache">
+            Clear Cache
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Global notice / error banner -->
+      <div id="global-banner" class="banner hidden" role="status"></div>
+
+      <!-- Step 1: Game Folder & Forza Sources -->
+      <section class="card" aria-labelledby="sec-sources">
+        <div class="card-header">
+          <div>
+            <span class="step-tag">Step 1</span>
+            <h2 id="sec-sources">Game Folder &amp; Forza Sources</h2>
+          </div>
+          <div class="header-actions">
+            <span class="mode-badge hidden" id="mode-badge"></span>
+          </div>
+        </div>
+
+        <div class="source-controls">
+          <button type="button" class="btn btn-primary" id="btn-open-game">
+            Open Driver: San Francisco Folder
+          </button>
+          <label class="btn btn-secondary file-btn" id="lbl-readonly-game" title="Fallback for Firefox, Safari, or protected Program Files folders">
+            Open Read-Only Folder (ZIP Export)
+            <input type="file" id="input-readonly-game" webkitdirectory directory multiple hidden />
+          </label>
+          <button type="button" class="btn btn-secondary" id="btn-add-forza-dir" disabled>
+            Add External Forza Folder
+          </button>
+          <label class="btn btn-secondary file-btn" id="lbl-add-forza-files">
+            Add Forza Files (ISO / DLC)
+            <input type="file" id="input-forza-files" multiple hidden />
+          </label>
+          <button type="button" class="btn btn-accent hidden" id="btn-rescan">
+            Scan / Refresh Roster
+          </button>
+        </div>
+
+        <div id="picker-fallback" class="banner banner-warn hidden"></div>
+
+        <div class="sources-grid">
+          <div class="source-box">
+            <h3>Selected Game Folder</h3>
+            <p id="game-folder-summary" class="muted">
+              No folder selected yet. Pick your Driver: San Francisco 1.04 folder (the one containing <code>Driver.exe</code>).
+            </p>
+            <p class="hint">
+              Forza <code>.iso</code> discs and FM4 DLC packs inside <code>dsfcars\sources\</code>, <code>assets\</code>, or the game root are detected automatically. Keep them on another drive? Use <strong>Add External Forza Folder</strong>.
+            </p>
+          </div>
+          <div class="source-box">
+            <div class="source-box-head">
+              <h3>Detected Forza Sources (<span id="forza-count">0</span>)</h3>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-forza">Clear External</button>
+            </div>
+            <ul id="forza-list" class="source-list">
+              <li class="muted">No Forza discs or DLC packs detected yet.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: Runtime & Game Integrity Checklist -->
+      <section class="card hidden" id="section-checklist" aria-labelledby="sec-checklist">
+        <div class="card-header">
+          <div>
+            <span class="step-tag">Step 2</span>
+            <h2 id="sec-checklist">Runtime &amp; Game Integrity Checklist</h2>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-install-text-runtime">
+              Install / Update Lua &amp; INI
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-recheck">
+              Re-check
+            </button>
+          </div>
+        </div>
+        <p class="hint">
+          Verified locally in your browser via SHA-256 and binary capability scan. Drop downloaded <code>.asi</code>/<code>.dll</code> files into the game folder and switch back to this tab &mdash; the checklist refreshes automatically.
+        </p>
+        <div id="checklist-grid" class="checklist-grid"></div>
+      </section>
+
+      <!-- Step 3: Roster Browser & Installed Car Manager -->
+      <section class="card hidden" id="section-roster" aria-labelledby="sec-roster">
+        <div class="card-header">
+          <div>
+            <span class="step-tag">Step 3</span>
+            <h2 id="sec-roster">Forza Roster &amp; Installed Cars</h2>
+          </div>
+          <div class="roster-stats" id="roster-stats"></div>
+        </div>
+
+        <div class="roster-toolbar">
+          <input
+            type="search"
+            id="filter-search"
+            class="input"
+            placeholder="Search make, model, media name, year..."
+            autocomplete="off"
+          />
+          <select id="filter-make" class="select" aria-label="Filter by make">
+            <option value="">All Makes</option>
+          </select>
+          <select id="filter-source" class="select" aria-label="Filter by source">
+            <option value="">All Sources</option>
+            <option value="FH1">FH1</option>
+            <option value="FM4">FM4</option>
+            <option value="DLC">DLC</option>
+          </select>
+          <select id="filter-status" class="select" aria-label="Filter by status">
+            <option value="">All Statuses</option>
+            <option value="not_installed">Not installed</option>
+            <option value="update_available">Update available</option>
+            <option value="installed">Installed (current)</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+
+        <div class="action-bar">
+          <div class="selection-buttons">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-all">Select All</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-updates">Select Updates</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-filtered">Select Filtered</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-clear">Clear</button>
+            <span class="muted" id="selected-count">0 selected</span>
+          </div>
+
+          <div class="build-controls">
+            <label class="slider-control" for="worker-count" title="Parallel Pyodide Web Workers (each uses ~0.8-1.5 GB RAM)">
+              <span>Workers: <strong id="worker-count-val">2</strong></span>
+              <input type="range" id="worker-count" min="1" max="8" step="1" value="2" />
+            </label>
+            <button type="button" class="btn btn-primary" id="btn-build" disabled>
+              Build &amp; Install Selected (0)
+            </button>
+          </div>
+        </div>
+
+        <div id="discover-progress" class="progress-inline hidden">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="discover-progress-text">Booting Pyodide...</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="roster-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="chk-head" aria-label="Toggle visible cars" /></th>
+                <th>Make</th>
+                <th>Model</th>
+                <th class="col-num">Year</th>
+                <th>Source</th>
+                <th>Status</th>
+                <th>Installed Builder</th>
+                <th class="col-num">Model ID</th>
+                <th class="col-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="roster-tbody">
+              <tr>
+                <td colspan="9" class="empty-cell">Open your game folder and Forza sources to discover cars.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Step 4: Live Build Queue & Results -->
+      <section class="card hidden" id="section-build" aria-labelledby="sec-build">
+        <div class="card-header">
+          <div>
+            <span class="step-tag">Build</span>
+            <h2 id="sec-build">Live Conversion &amp; Install</h2>
+          </div>
+          <div class="header-actions">
+            <span class="pill pill-muted hidden" id="pill-wakelock">Wake Lock: off</span>
+            <button type="button" class="btn btn-accent hidden" id="btn-download-overlay">
+              Download dsfcars-overlay.zip
+            </button>
+            <button type="button" class="btn btn-danger btn-sm hidden" id="btn-cancel-build">
+              Cancel Build
+            </button>
+          </div>
+        </div>
+
+        <div class="progress-block">
+          <div class="progress-meta">
+            <span id="build-summary-text">Preparing...</span>
+            <span id="build-eta-text" class="muted"></span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="build-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="worker-slots" class="worker-slots"></div>
+        <div id="build-feed" class="build-feed"></div>
+
+        <details class="log-panel" id="log-panel">
+          <summary>Activity Log (<span id="log-count">0</span> lines)</summary>
+          <pre id="build-log"></pre>
+        </details>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>
+        <code>driversf-forza</code> Web Builder &mdash; runs 100% client-side in WebAssembly (Pyodide). No game or Forza assets are ever uploaded.
+      </p>
+    </footer>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
