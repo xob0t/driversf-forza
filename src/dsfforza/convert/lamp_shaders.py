@@ -665,6 +665,54 @@ def cover_spec(technique: str, settings: dict[str, dict[str, object]]) -> CoverS
     )
 
 
+# Confirmed-static Forza shared ShaderSettings defaults for red rear tail/brake glow
+# (research/forza-lenses-re.md §2, authored sRGB values before CPU sRGB->linear upload §7).
+# Each entry is (param_name, default_authored_r, is_running_only).
+REAR_GLOW_DEFAULTS: dict[str, tuple[str, float, bool]] = {
+    "tail_light": ("brakecolor", 2.0, False),
+    "tail_light_lod0": ("brakecolor", 2.0, False),
+    "tail_light_on": ("brakecolor", 3.6, False),
+    "tail_light2": ("brakecolor", 0.6, False),
+    "taillight2s": ("brakecolor", 1.5, False),
+    "taillightst": ("taillightcolor", 0.4, True),
+    "fogred": ("fogredcolor", 1.0, False),
+    "brinl": ("brakecolor", 1.5, False),
+    "brinr": ("brakecolor", 1.5, False),
+    "lindtailside": ("brakecolor", 1.5, False),
+    "rindtailside": ("brakecolor", 1.5, False),
+    "lights_gls_tail_light": ("brakecolor", 0.7, False),
+    "lights_gls_taillight2s": ("brakecolor", 0.7, False),
+    "lights_gls_taillightst": ("taillightcolor", 0.5, True),
+    "lights_gls_brinl": ("brakecolor", 0.7, False),
+    "lights_gls_brinr": ("brakecolor", 0.7, False),
+}
+
+# Confirmed-static DSF linear red lamp emission constants (research/lights-re.md & lights.py):
+# VEH_COLOUR_BOOST (5.0) * LAMP_COLOUR[6].r (0.587755) * level (1.0 braking / 0.2 running 0x18).
+DSF_BRAKE_RED_LIN = 5.0 * 0.587755
+DSF_RUN_RED_LIN = 5.0 * 0.587755 * 0.2
+
+
+def rear_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> float | None:
+    """Ratio of Forza's linear red emission (at mask=1) to DSF's 0x18/0x02 linear red scale.
+
+    Returns None for non-emitting techniques (textured_reflector, reflector, head_light*)
+    and fallback lenses (detail_glass_*). Uses per-car ShaderSettings.xml overrides when
+    present, linearised via sRGB->linear as Forza's CPU upload does (forza-lenses-re.md §7).
+    """
+    t = technique.lower()
+    entry = REAR_GLOW_DEFAULTS.get(t)
+    if entry is None:
+        return None
+    param, default_r, running_only = entry
+    s = settings.get(t, {})
+    raw = s.get(param)
+    authored_r = float(raw[0]) if isinstance(raw, tuple) and raw else default_r
+    lin_r = max(0.0, _srgb_to_lin_scalar(authored_r))
+    dsf_scale = DSF_RUN_RED_LIN if running_only else DSF_BRAKE_RED_LIN
+    return lin_r / dsf_scale
+
+
 def is_lamp_cover_glass(section_name: str, material: str, window_sections: frozenset[str] | set[str]) -> bool:
     """Whether a plain ``glass`` subsection is an exterior lamp cover (not a cabin window)."""
     if material.lower() != "glass":
