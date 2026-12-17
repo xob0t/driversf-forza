@@ -18,8 +18,9 @@ from tests.test_car_manager import archive, plugin
 from tests.test_dsfcar import car_sp, dds, manifest, png
 
 from dsfforza import REPO
-from dsfforza.build import car_manager, dsfcar, forza_roster
+from dsfforza.build import car_gui, car_manager, dsfcar, forza_roster
 from dsfforza.formats import forza_audio as fa
+from dsfforza.game import gui_assets
 
 
 def _load_worker_py():
@@ -43,6 +44,7 @@ def _make_package(
     car_id: int = 1,
     host: int = 205,
     builder: str | None = "release v0.4.0",
+    emblem: bytes | None = None,
 ) -> Path:
     sp = car_sp(tmp / f"{media}-v{version}.sp", car=car_id, host=host)
     m = manifest(key=dsfcar.key_of(game, media), version=version)
@@ -52,6 +54,8 @@ def _make_package(
         source["builder"] = builder
     m["source"] = source
     images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+    if emblem is not None:
+        images[dsfcar.EMBLEM] = emblem
     return dsfcar.write(tmp / f"{m['key']}{dsfcar.SUFFIX}", m, sp, images)
 
 
@@ -375,6 +379,173 @@ class ApplyManagerTest(unittest.TestCase):
         self.assertIn("plugins/dsfforza.asi", res["error"])
         self.assertIn("tools/install.ps1", res["error"])
         self.assertNotIn("\\", res["error"])
+
+    def _setup_gui_game(self, game: Path, caps: str) -> None:
+        archive(game / "Install" / "dngvehicles.sp", [1, 2, 62])
+        plugin(game, capabilities=caps)
+        (game / "Install" / "gui.sp").write_bytes(b"gui")
+        (game / "media").mkdir(parents=True, exist_ok=True)
+        (game / "media" / "Fonts.fchunk").write_bytes(b"fonts")
+        (game / "Locale" / "English").mkdir(parents=True, exist_ok=True)
+        (game / "Locale" / "English" / "global.fchunk").write_bytes(b"loc")
+
+    def test_staged_virtual_gui_matches_direct_byte_for_byte(self) -> None:
+        caps = "archive.packages archive.ids lua.packages archive.gui_pictures locale.strings hud.fonts"
+        emblem_bytes = dds()
+        pkgs = self.tmp / "vgui-pkgs"
+        pkgs.mkdir()
+        pkg_a = _make_package(pkgs, "LAM_Reventon_08", emblem=emblem_bytes)
+        pkg_b = _make_package(pkgs, "BMW_M3E30_91", emblem=emblem_bytes)
+        pkg_c = _make_package(pkgs, "AUD_R8_10", emblem=None)
+
+        direct_game = self.tmp / "direct-game"
+        staged_game = self.tmp / "staged-game"
+        for g in (direct_game, staged_game):
+            self._setup_gui_game(g, caps)
+            mgr = car_manager.Manager(g, log=lambda *_: None)
+            with (
+                mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+                mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+                mock.patch.object(gui_assets, "read_strings", return_value={}),
+                mock.patch.object(gui_assets, "require_vanilla_stats"),
+                mgr.batch(),
+            ):
+                mgr.install(pkg_a)
+                mgr.install(pkg_b)
+                mgr.install(pkg_c)
+
+        stage = self.tmp / "stage-virtual"
+        actions = [{"type": "disable", "key": "forza.fh1.BMW_M3E30_91"}]
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={}),
+            mock.patch.object(gui_assets, "require_vanilla_stats"),
+        ):
+            res_direct = worker_py.apply_manager(direct_game, actions)
+            res_staged = worker_py.apply_manager(staged_game, actions, out_dir=stage)
+
+        self.assertTrue(res_direct["ok"], res_direct.get("error"))
+        self.assertTrue(res_staged["ok"], res_staged.get("error"))
+        self.assertEqual(res_staged["status"], res_direct["status"])
+
+        # Staging must not copy heavy image bytes into stage_dir in virtual GUI mode.
+        staged_car = stage / car_manager.CARS_DIR / "forza.fh1.LAM_Reventon_08"
+        for img in (dsfcar.PICTURE, dsfcar.BADGE, dsfcar.PLATE, dsfcar.EMBLEM):
+            self.assertTrue((staged_car / img).is_file())
+            self.assertEqual((staged_car / img).stat().st_size, 0, f"{img} should be a 0-byte stub in staging")
+
+        # Every output file must be byte-identical to direct mode and contain game-relative paths.
+        compared = (
+            "dsfcars/cars/manager.json",
+            "dsfcars/cars/cars.txt",
+            "dsfcars/cars/pictures.txt",
+            "dsfcars/cars/strings.txt",
+            "dsfcars/cars/glyphs.txt",
+            "Common/UserLuaScripts/dsfcars/packages.lua",
+            "Common/UserLuaScripts/dsfcars/packages_hud.lua",
+        )
+        for rel in compared:
+            self.assertIn(rel, res_staged["writes"])
+            self.assertEqual(
+                (stage / rel).read_bytes(),
+                (direct_game / rel).read_bytes(),
+                f"staged {rel} differed from direct mode",
+            )
+
+        pics_txt = (stage / "dsfcars/cars/pictures.txt").read_text(encoding="utf-8")
+        self.assertIn(r"dsfforza_lam_reventon_08 dsfcars\cars\forza.fh1.LAM_Reventon_08\picture.dds", pics_txt)
+        glyphs_txt = (stage / "dsfcars/cars/glyphs.txt").read_text(encoding="utf-8")
+        self.assertIn(r"dsfcars\cars\forza.fh1.LAM_Reventon_08\badge.png", glyphs_txt)
+        self.assertIn(r"dsfcars\cars\forza.fh1.LAM_Reventon_08\plate.png", glyphs_txt)
+        self.assertIn(r"emblem dsfcars\cars\forza.fh1.LAM_Reventon_08\emblem.dds", glyphs_txt)
+        hud_lua = (stage / "Common/UserLuaScripts/dsfcars/packages_hud.lua").read_text(encoding="utf-8")
+        self.assertIn("GarageEmblem = 1", hud_lua)
+        self.assertIn("dsfcars/generated", res_staged["deletes"])
+
+    def test_staged_legacy_plugin_reads_real_images_and_emblem(self) -> None:
+        caps = "archive.packages archive.ids lua.packages"
+        emblem_bytes = dds()
+        pkgs = self.tmp / "legacy-pkgs"
+        pkgs.mkdir()
+        pkg_a = _make_package(pkgs, "CAR_LEG_01", emblem=emblem_bytes)
+        pkg_b = _make_package(pkgs, "CAR_LEG_02", emblem=emblem_bytes)
+
+        game = self.tmp / "legacy-game"
+        self._setup_gui_game(game, caps)
+
+        def fake_copy(*args, **_kwargs):
+            args[1].write_bytes(b"copy")
+            return {}
+
+        mgr = car_manager.Manager(game, log=lambda *_: None)
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={}),
+            mock.patch.object(gui_assets, "require_vanilla_stats"),
+            mock.patch.object(gui_assets, "add_pictures", side_effect=fake_copy),
+            mock.patch.object(gui_assets, "add_glyphs", side_effect=fake_copy),
+            mock.patch.object(gui_assets, "add_strings", side_effect=fake_copy),
+            mgr.batch(),
+        ):
+            mgr.install(pkg_a)
+            mgr.install(pkg_b)
+
+        stage = self.tmp / "stage-legacy"
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={}),
+            mock.patch.object(gui_assets, "require_vanilla_stats"),
+            mock.patch.object(gui_assets, "add_pictures", side_effect=fake_copy) as add_pic,
+            mock.patch.object(gui_assets, "add_glyphs", side_effect=fake_copy) as add_fnt,
+            mock.patch.object(gui_assets, "add_strings", side_effect=fake_copy) as add_str,
+        ):
+            res = worker_py.apply_manager(
+                game,
+                [{"type": "disable", "key": "forza.fh1.CAR_LEG_02"}],
+                out_dir=stage,
+            )
+
+        self.assertTrue(res["ok"], res.get("error"))
+        add_pic.assert_called_once()
+        add_fnt.assert_called_once()
+        add_str.assert_called_once()
+        self.assertIn("dsfforza_car_leg_01", add_pic.call_args.args[2])
+        self.assertEqual(len(add_pic.call_args.args[2]["dsfforza_car_leg_01"]), len(emblem_bytes))
+        self.assertEqual(add_fnt.call_args.args[3], {gui_assets.FORZA_LOGO_UID: emblem_bytes})
+        self.assertIn("dsfcars/generated/gui.sp", res["writes"])
+        self.assertIn("dsfcars/generated/Fonts.fchunk", res["writes"])
+        self.assertIn("dsfcars/generated/redirect.txt", res["writes"])
+
+    def test_staged_emblem_cache_and_unpacked_override(self) -> None:
+        worker_py._EMBLEM_CACHE.clear()
+        emblem_a = dds()
+        emblem_b = emblem_a[:-1] + b"\xff"
+        key_seeded = "forza.fh1.CAR_SEEDED"
+        key_new = "forza.fh1.CAR_NEW"
+
+        game = self.tmp / "cache-game"
+        stage = self.tmp / "cache-stage"
+        (game / car_manager.CARS_DIR / key_seeded).mkdir(parents=True)
+        (game / car_manager.CARS_DIR / key_seeded / dsfcar.EMBLEM).write_bytes(emblem_a)
+        (stage / car_manager.CARS_DIR / key_seeded).mkdir(parents=True)
+        (stage / car_manager.CARS_DIR / key_seeded / dsfcar.EMBLEM).write_bytes(b"")
+        (stage / car_manager.CARS_DIR / key_new).mkdir(parents=True)
+        (stage / car_manager.CARS_DIR / key_new / dsfcar.EMBLEM).write_bytes(emblem_b)
+
+        cars = [
+            {"id": 1, "key": key_seeded, "folder": stage / car_manager.CARS_DIR / key_seeded},
+            {"id": 2, "key": key_new, "folder": stage / car_manager.CARS_DIR / key_new},
+        ]
+        with worker_py._with_staged_emblems(game, {key_seeded}, use_cache=True):
+            first = car_gui.emblems(cars)
+            self.assertEqual(first, {1: emblem_a, 2: emblem_b})
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("should hit emblem cache")):
+                cached_only = car_gui.emblems([cars[0]])
+            self.assertEqual(cached_only, {1: emblem_a})
+        worker_py._EMBLEM_CACHE.clear()
 
 
 class BuildCarTest(unittest.TestCase):

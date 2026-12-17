@@ -215,6 +215,14 @@ async function opfsWriteFile(root, relPath, bytes) {
   }
 }
 
+function hasMemfsFile(FS, path) {
+  try {
+    return FS.isFile(FS.stat(path).mode);
+  } catch {
+    return false;
+  }
+}
+
 async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
   for await (const [name, handle] of dirHandle.entries()) {
     if (!prefix && name === MTIMES_FILE) continue;
@@ -224,9 +232,19 @@ async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
       await opfsWalkRestore(handle, rel, FS, mtimes);
     } else {
       try {
+        const target = `/repo/out/${rel}`;
+        if (typeof mtimes[rel] === "number") {
+          try {
+            const st = FS.stat(target);
+            if (FS.isFile(st.mode) && st.mtime instanceof Date && Math.abs(st.mtime.getTime() - mtimes[rel]) < 1000) {
+              continue;
+            }
+          } catch {
+            // Not yet in MEMFS; restore below.
+          }
+        }
         const file = await handle.getFile();
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const target = `/repo/out/${rel}`;
         const parent = target.slice(0, target.lastIndexOf("/"));
         FS.mkdirTree(parent);
         FS.writeFile(target, bytes);
@@ -567,7 +585,9 @@ pic_bytes = res.pop("picture_png_bytes", None)
 
 async function handleApplyManager(id, payload) {
   sendProgress(id, "mount", "Preparing car manager staging...");
-  await syncFromOpfs(py.FS);
+  if (!hasMemfsFile(py.FS, "/repo/out/lua-src/LuaScripts.copy/vehiclestats/vehiclestats.lua")) {
+    await syncFromOpfs(py.FS);
+  }
   await mountUserFiles(py.FS, payload.gameFiles, []);
 
   const FS = py.FS;

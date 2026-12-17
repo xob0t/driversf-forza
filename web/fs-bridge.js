@@ -32,6 +32,89 @@ const IGNORED_FORZA_EXTENSIONS = new Set([
 ]);
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
+const CAR_MANIFEST_FILE = "car.json";
+const CAR_PICTURE_FILE = "picture.dds";
+const CAR_GLYPH_FILES = new Set(["badge.png", "plate.png"]);
+const CAR_SCAN_CONCURRENCY = 32;
+const DSFCARS_CAPABILITIES_MARKER = "DSFCARS-CAPABILITIES: ";
+const CAP_GUI_PICTURES = "archive.gui_pictures";
+const CAP_HUD_FONTS = "hud.fonts";
+const BASE_WORKER_FILES = [
+  "Install/dngvehicles.sp",
+  "Install/gui.sp",
+  "media/ScriptsLuaScripts.fchunk",
+  "media/Fonts.fchunk",
+  "media/SfxMisc.fchunk",
+  "media/WWiseDefault.pck",
+  "plugins/dsfcars.asi",
+  "dsfcars/cars/manager.json",
+];
+
+function parseDsfcarsCapabilities(bytes) {
+  const mLen = DSFCARS_CAPABILITIES_MARKER.length;
+  const first = DSFCARS_CAPABILITIES_MARKER.charCodeAt(0);
+  let at = -1;
+  outer: for (let i = 0; i <= bytes.length - mLen; i++) {
+    if (bytes[i] !== first) continue;
+    for (let j = 1; j < mLen; j++) {
+      if (bytes[i + j] !== DSFCARS_CAPABILITIES_MARKER.charCodeAt(j)) continue outer;
+    }
+    at = i;
+    break;
+  }
+  if (at < 0) return new Set();
+  let end = at + mLen;
+  while (end < bytes.length && bytes[end] !== 0) end++;
+  let text = "";
+  for (let i = at + mLen; i < end; i++) {
+    text += String.fromCharCode(bytes[i]);
+  }
+  return new Set(text.trim().split(/\s+/).filter(Boolean));
+}
+
+async function resolveCarImagePolicy(includeCarImages, asiFile) {
+  if (includeCarImages === false) {
+    return { includeImages: false, stubPictures: false, stubGlyphs: false };
+  }
+  if (includeCarImages === "virtual") {
+    return { includeImages: true, stubPictures: true, stubGlyphs: true };
+  }
+  if (includeCarImages === "auto") {
+    if (!asiFile) {
+      return { includeImages: true, stubPictures: false, stubGlyphs: false };
+    }
+    try {
+      const bytes = new Uint8Array(await asiFile.arrayBuffer());
+      const caps = parseDsfcarsCapabilities(bytes);
+      return {
+        includeImages: true,
+        stubPictures: caps.has(CAP_GUI_PICTURES),
+        stubGlyphs: caps.has(CAP_HUD_FONTS),
+      };
+    } catch {
+      return { includeImages: true, stubPictures: false, stubGlyphs: false };
+    }
+  }
+  return { includeImages: true, stubPictures: false, stubGlyphs: false };
+}
+
+function shouldStubCarFile(lowerName, policy) {
+  return (policy.stubPictures && lowerName === CAR_PICTURE_FILE) || (policy.stubGlyphs && CAR_GLYPH_FILES.has(lowerName));
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let next = 0;
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 export const LEGACY_PATHS = [
   "dsfforza",
@@ -296,58 +379,99 @@ export class DirectoryGameSource {
   /**
    * Collect the canonical `/game/...` files that Pyodide Web Workers mount lazily via WORKERFS.
    * Returns `Array<{ path: string, file: File }>` using exact POSIX casing expected by `dsfforza`.
+   *
+   * Options:
+   * - `includeCars` (default `true`): include `dsfcars/cars/<key>/...` entries.
+   * - `includeCarImages` (default `true`):
+   *   - `true`: call `getFile()` for all lightweight car files (legacy parity).
+   *   - `false`: only collect `car.json` per car (used by `discover`).
+   *   - `"virtual"`: substitute 0-byte `File` stubs for `picture.dds`, `badge.png`, `plate.png`
+   *     without calling `getFile()` (real `File` kept for `car.json` and `emblem.dds`).
+   *   - `"auto"`: inspect `plugins/dsfcars.asi` capabilities and stub `picture.dds` when
+   *     `archive.gui_pictures` is present and `badge.png`/`plate.png` when `hud.fonts` is present.
+   * - `concurrency` (default 32): max parallel car folder scans.
    */
-  async collectWorkerFiles() {
+  async collectWorkerFiles(options = {}) {
+    const { includeCars = true, includeCarImages = true, concurrency = CAR_SCAN_CONCURRENCY } = options || {};
     const files = [];
-    const addIfPresent = async (sourceRel, guestPath = sourceRel) => {
-      const f = await this.getFile(sourceRel);
-      if (f) files.push({ path: guestPath, file: f });
-    };
+    const basePaths = includeCars
+      ? BASE_WORKER_FILES
+      : BASE_WORKER_FILES.filter((p) => p !== "dsfcars/cars/manager.json");
 
-    await addIfPresent("Install/dngvehicles.sp", "Install/dngvehicles.sp");
-    await addIfPresent("Install/gui.sp", "Install/gui.sp");
-    await addIfPresent("media/ScriptsLuaScripts.fchunk", "media/ScriptsLuaScripts.fchunk");
-    await addIfPresent("media/Fonts.fchunk", "media/Fonts.fchunk");
-    await addIfPresent("media/SfxMisc.fchunk", "media/SfxMisc.fchunk");
-    await addIfPresent("media/WWiseDefault.pck", "media/WWiseDefault.pck");
-    await addIfPresent("plugins/dsfcars.asi", "plugins/dsfcars.asi");
-    await addIfPresent("dsfcars/cars/manager.json", "dsfcars/cars/manager.json");
+    const [baseResults, localeDir, carsDir, trafficDir] = await Promise.all([
+      Promise.all(basePaths.map(async (rel) => ({ path: rel, file: await this.getFile(rel) }))),
+      resolveHandle(this.rootHandle, "Locale", "directory"),
+      includeCars ? resolveHandle(this.rootHandle, "dsfcars/cars", "directory") : Promise.resolve(null),
+      resolveHandle(this.rootHandle, "dsfcars/traffic", "directory"),
+    ]);
+
+    let asiFile = null;
+    for (const item of baseResults) {
+      if (item.file) {
+        files.push(item);
+        if (item.path === "plugins/dsfcars.asi") asiFile = item.file;
+      }
+    }
 
     // All installed languages under Locale/<Lang>/global.fchunk
-    const localeDir = await resolveHandle(this.rootHandle, "Locale", "directory");
     if (localeDir) {
+      const langDirs = [];
       for await (const [lang, handle] of localeDir.entries()) {
-        if (handle.kind !== "directory") continue;
-        const gf = await findChildCaseInsensitive(handle, "global.fchunk", "file");
-        if (gf) {
-          files.push({ path: `Locale/${lang}/global.fchunk`, file: await gf.getFile() });
-        }
+        if (handle.kind === "directory") langDirs.push([lang, handle]);
+      }
+      const localeFiles = await Promise.all(
+        langDirs.map(async ([lang, handle]) => {
+          const gf = await findChildCaseInsensitive(handle, "global.fchunk", "file");
+          return gf ? { path: `Locale/${lang}/global.fchunk`, file: await gf.getFile() } : null;
+        }),
+      );
+      for (const item of localeFiles) {
+        if (item) files.push(item);
       }
     }
 
     // Installed car lightweight metadata & images (skip huge car.sp blobs in worker mounts).
-    const carsDir = await resolveHandle(this.rootHandle, "dsfcars/cars", "directory");
-    if (carsDir) {
+    if (includeCars && carsDir) {
+      const policy = await resolveCarImagePolicy(includeCarImages, asiFile);
+      const carDirs = [];
       for await (const [carKey, handle] of carsDir.entries()) {
-        if (handle.kind !== "directory") continue;
+        if (handle.kind === "directory") carDirs.push([carKey, handle]);
+      }
+      const perCar = await mapWithConcurrency(carDirs, concurrency, async ([carKey, handle]) => {
+        if (!policy.includeImages) {
+          const manifestHandle = await findChildCaseInsensitive(handle, CAR_MANIFEST_FILE, "file");
+          return manifestHandle
+            ? [{ path: `dsfcars/cars/${carKey}/${CAR_MANIFEST_FILE}`, file: await manifestHandle.getFile() }]
+            : [];
+        }
+        const entries = [];
         for await (const [fname, fhandle] of handle.entries()) {
           if (fhandle.kind !== "file") continue;
-          if (!LIGHTWEIGHT_CAR_FILES.has(fname.toLowerCase())) continue;
-          files.push({
-            path: `dsfcars/cars/${carKey}/${fname.toLowerCase()}`,
-            file: await fhandle.getFile(),
-          });
+          const low = fname.toLowerCase();
+          if (!LIGHTWEIGHT_CAR_FILES.has(low)) continue;
+          const file = shouldStubCarFile(low, policy) ? new File([], low) : await fhandle.getFile();
+          entries.push({ path: `dsfcars/cars/${carKey}/${low}`, file });
         }
+        return entries;
+      });
+      for (const entries of perCar) {
+        for (const item of entries) files.push(item);
       }
     }
 
     // Optional traffic state files.
-    const trafficDir = await resolveHandle(this.rootHandle, "dsfcars/traffic", "directory");
     if (trafficDir) {
+      const trafficHandles = [];
       for await (const [fname, fhandle] of trafficDir.entries()) {
-        if (fhandle.kind !== "file") continue;
-        files.push({ path: `dsfcars/traffic/${fname}`, file: await fhandle.getFile() });
+        if (fhandle.kind === "file") trafficHandles.push([fname, fhandle]);
       }
+      const trafficFiles = await Promise.all(
+        trafficHandles.map(async ([fname, fhandle]) => ({
+          path: `dsfcars/traffic/${fname}`,
+          file: await fhandle.getFile(),
+        })),
+      );
+      for (const item of trafficFiles) files.push(item);
     }
 
     return files;
@@ -461,33 +585,39 @@ export class FileListGameSource {
     return results;
   }
 
-  async collectWorkerFiles() {
+  async collectWorkerFiles(options = {}) {
+    const { includeCars = true, includeCarImages = true } = options || {};
     const files = [];
-    const addIfPresent = async (sourceRel, guestPath = sourceRel) => {
-      const f = await this.getFile(sourceRel);
-      if (f) files.push({ path: guestPath, file: f });
-    };
+    let asiFile = null;
+    const basePaths = includeCars
+      ? BASE_WORKER_FILES
+      : BASE_WORKER_FILES.filter((p) => p !== "dsfcars/cars/manager.json");
 
-    await addIfPresent("Install/dngvehicles.sp", "Install/dngvehicles.sp");
-    await addIfPresent("Install/gui.sp", "Install/gui.sp");
-    await addIfPresent("media/ScriptsLuaScripts.fchunk", "media/ScriptsLuaScripts.fchunk");
-    await addIfPresent("media/Fonts.fchunk", "media/Fonts.fchunk");
-    await addIfPresent("media/SfxMisc.fchunk", "media/SfxMisc.fchunk");
-    await addIfPresent("media/WWiseDefault.pck", "media/WWiseDefault.pck");
-    await addIfPresent("plugins/dsfcars.asi", "plugins/dsfcars.asi");
-    await addIfPresent("dsfcars/cars/manager.json", "dsfcars/cars/manager.json");
+    for (const rel of basePaths) {
+      const f = await this.getFile(rel);
+      if (f) {
+        files.push({ path: rel, file: f });
+        if (rel === "plugins/dsfcars.asi") asiFile = f;
+      }
+    }
+
+    const policy = includeCars ? await resolveCarImagePolicy(includeCarImages, asiFile) : null;
 
     for (const { rel, file } of this.byLower.values()) {
       const parts = rel.split("/");
       if (parts.length === 3 && parts[0].toLowerCase() === "locale" && parts[2].toLowerCase() === "global.fchunk") {
         files.push({ path: `Locale/${parts[1]}/global.fchunk`, file });
       } else if (
+        includeCars &&
         parts.length === 4 &&
         parts[0].toLowerCase() === "dsfcars" &&
         parts[1].toLowerCase() === "cars" &&
         LIGHTWEIGHT_CAR_FILES.has(parts[3].toLowerCase())
       ) {
-        files.push({ path: `dsfcars/cars/${parts[2]}/${parts[3].toLowerCase()}`, file });
+        const low = parts[3].toLowerCase();
+        if (!policy.includeImages && low !== CAR_MANIFEST_FILE) continue;
+        const outFile = shouldStubCarFile(low, policy) ? new File([], low) : file;
+        files.push({ path: `dsfcars/cars/${parts[2]}/${low}`, file: outFile });
       } else if (parts.length === 3 && parts[0].toLowerCase() === "dsfcars" && parts[1].toLowerCase() === "traffic") {
         files.push({ path: `dsfcars/traffic/${parts[2]}`, file });
       }

@@ -662,6 +662,206 @@ assert.equal(await mod.loadGameHandle(), null);
             self.assertIn("archive.lamp_shaders_v2", manifest["requires"])
             self.assertNotIn("archive.lamp_shaders", manifest["requires"])
 
+    def test_web_js_files_pass_node_syntax_check(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        js_files = sorted((REPO / "web").glob("*.js"))
+        self.assertTrue(js_files, "expected JS modules under web/")
+        for path in js_files:
+            with self.subTest(file=path.name):
+                res = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, f"{path.name}: {res.stderr}")
+
+    def test_fs_bridge_collect_worker_files_options_and_concurrency(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource, FileListGameSource }} from {json.dumps(fs_bridge_url)};
+
+function makeFileHandle(name, content, tracker) {{
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  return {{
+    kind: "file",
+    name,
+    async getFile() {{
+      tracker.inFlight++;
+      if (tracker.inFlight > tracker.maxInFlight) tracker.maxInFlight = tracker.inFlight;
+      tracker.byName.set(name, (tracker.byName.get(name) || 0) + 1);
+      await new Promise((r) => setTimeout(r, 2));
+      tracker.inFlight--;
+      return new File([bytes], name, {{ lastModified: 1700000000000 }});
+    }},
+  }};
+}}
+
+function makeDirHandle(name, children) {{
+  const map = new Map(Object.entries(children));
+  return {{
+    kind: "directory",
+    name,
+    async getFileHandle(childName) {{
+      const h = map.get(childName);
+      if (!h || h.kind !== "file") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async getDirectoryHandle(childName) {{
+      const h = map.get(childName);
+      if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async *entries() {{
+      for (const [k, v] of map.entries()) yield [k, v];
+    }},
+  }};
+}}
+
+function buildTree(asiCaps, carCount = 36) {{
+  const tracker = {{ inFlight: 0, maxInFlight: 0, byName: new Map() }};
+  const cars = {{
+    "manager.json": makeFileHandle("manager.json", '{{}}', tracker),
+  }};
+  for (let i = 0; i < carCount; i++) {{
+    const key = `forza.fh1.CAR_${{String(i).padStart(2, "0")}}`;
+    cars[key] = makeDirHandle(key, {{
+      "car.json": makeFileHandle("car.json", `{{"key":"${{key}}"}}`, tracker),
+      "car.sp": makeFileHandle("car.sp", "HUGE-SP", tracker),
+      "picture.dds": makeFileHandle("picture.dds", "DDS-PIC-DATA", tracker),
+      "badge.png": makeFileHandle("badge.png", "PNG-BADGE", tracker),
+      "plate.png": makeFileHandle("plate.png", "PNG-PLATE", tracker),
+      "emblem.dds": makeFileHandle("emblem.dds", "DDS-EMBLEM-DATA", tracker),
+    }});
+  }}
+  const asiBytes = asiCaps == null ? "MZ-OLD" : `MZ\\0DSFCARS-CAPABILITIES: ${{asiCaps}}\\0`;
+  const root = makeDirHandle("Driver San Francisco", {{
+    Install: makeDirHandle("Install", {{
+      "dngvehicles.sp": makeFileHandle("dngvehicles.sp", "SP", tracker),
+      "gui.sp": makeFileHandle("gui.sp", "GUI", tracker),
+    }}),
+    media: makeDirHandle("media", {{
+      "Fonts.fchunk": makeFileHandle("Fonts.fchunk", "FONTS", tracker),
+    }}),
+    Locale: makeDirHandle("Locale", {{
+      English: makeDirHandle("English", {{
+        "global.fchunk": makeFileHandle("global.fchunk", "LOC", tracker),
+      }}),
+    }}),
+    plugins: makeDirHandle("plugins", {{
+      "dsfcars.asi": makeFileHandle("dsfcars.asi", asiBytes, tracker),
+    }}),
+    dsfcars: makeDirHandle("dsfcars", {{
+      cars: makeDirHandle("cars", cars),
+      traffic: makeDirHandle("traffic", {{
+        "san_franciscoAI.fchunk.slots": makeFileHandle("san_franciscoAI.fchunk.slots", "35", tracker),
+      }}),
+    }}),
+  }});
+  return {{ source: new DirectoryGameSource(root, "readwrite"), tracker }};
+}}
+
+// 1. Bounded concurrency + includeCarImages: false (discover mode)
+{{
+  const {{ source, tracker }} = buildTree("archive.gui_pictures locale.strings hud.fonts", 36);
+  const files = await source.collectWorkerFiles({{ includeCarImages: false, concurrency: 8 }});
+  assert.ok(tracker.maxInFlight > 1, `expected parallel scans, got maxInFlight=${{tracker.maxInFlight}}`);
+  assert.ok(tracker.maxInFlight <= 8, `expected bounded concurrency <= 8, got ${{tracker.maxInFlight}}`);
+  assert.equal(tracker.byName.get("car.json"), 36);
+  for (const skipped of ["picture.dds", "badge.png", "plate.png", "emblem.dds", "car.sp"]) {{
+    assert.equal(tracker.byName.get(skipped) || 0, 0, `${{skipped}} should not be fetched when includeCarImages=false`);
+  }}
+  const carPaths = files.filter((f) => f.path.startsWith("dsfcars/cars/forza."));
+  assert.equal(carPaths.length, 36);
+  assert.ok(carPaths.every((f) => f.path.endsWith("/car.json")));
+}}
+
+// 2. includeCars: false (prewarm / prepareBuild mode)
+{{
+  const {{ source, tracker }} = buildTree("archive.gui_pictures locale.strings hud.fonts", 12);
+  const files = await source.collectWorkerFiles({{ includeCars: false }});
+  assert.equal(tracker.byName.get("car.json") || 0, 0);
+  assert.equal(tracker.byName.get("manager.json") || 0, 0);
+  assert.equal(files.filter((f) => f.path.startsWith("dsfcars/cars/")).length, 0);
+  assert.ok(files.some((f) => f.path === "Install/dngvehicles.sp"));
+}}
+
+// 3. includeCarImages: "auto" with full virtual GUI plugin -> stubs picture/badge/plate, real car.json + emblem.dds
+{{
+  const {{ source, tracker }} = buildTree("archive.packages archive.gui_pictures locale.strings hud.fonts", 16);
+  const files = await source.collectWorkerFiles({{ includeCarImages: "auto", concurrency: 8 }});
+  assert.equal(tracker.byName.get("car.json"), 16);
+  assert.equal(tracker.byName.get("emblem.dds"), 16);
+  assert.equal(tracker.byName.get("picture.dds") || 0, 0);
+  assert.equal(tracker.byName.get("badge.png") || 0, 0);
+  assert.equal(tracker.byName.get("plate.png") || 0, 0);
+  const byPath = new Map(files.map((f) => [f.path, f.file]));
+  assert.equal(byPath.get("dsfcars/cars/forza.fh1.CAR_00/picture.dds").size, 0);
+  assert.equal(byPath.get("dsfcars/cars/forza.fh1.CAR_00/badge.png").size, 0);
+  assert.equal(byPath.get("dsfcars/cars/forza.fh1.CAR_00/plate.png").size, 0);
+  assert.ok(byPath.get("dsfcars/cars/forza.fh1.CAR_00/car.json").size > 0);
+  assert.ok(byPath.get("dsfcars/cars/forza.fh1.CAR_00/emblem.dds").size > 0);
+}}
+
+// 4. includeCarImages: "auto" with partial virtual GUI (pictures only, no hud.fonts)
+{{
+  const {{ source, tracker }} = buildTree("archive.packages archive.gui_pictures", 4);
+  const files = await source.collectWorkerFiles({{ includeCarImages: "auto" }});
+  assert.equal(tracker.byName.get("picture.dds") || 0, 0);
+  assert.equal(tracker.byName.get("badge.png"), 4);
+  assert.equal(tracker.byName.get("plate.png"), 4);
+  assert.equal(tracker.byName.get("emblem.dds"), 4);
+  const byPath = new Map(files.map((f) => [f.path, f.file]));
+  assert.equal(byPath.get("dsfcars/cars/forza.fh1.CAR_00/picture.dds").size, 0);
+  assert.ok(byPath.get("dsfcars/cars/forza.fh1.CAR_00/badge.png").size > 0);
+}}
+
+// 5. includeCarImages: "auto" with legacy plugin (no virtual GUI caps) -> full getFile() on all 5 files
+{{
+  const {{ source, tracker }} = buildTree("archive.packages archive.ids lua.packages", 4);
+  const files = await source.collectWorkerFiles({{ includeCarImages: "auto" }});
+  for (const name of ["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]) {{
+    assert.equal(tracker.byName.get(name), 4, `legacy plugin must fetch real ${{name}}`);
+  }}
+  const byPath = new Map(files.map((f) => [f.path, f.file]));
+  assert.ok(byPath.get("dsfcars/cars/forza.fh1.CAR_00/picture.dds").size > 0);
+}}
+
+// 6. FileListGameSource (read-only ZIP overlay fallback) honors the same options
+{{
+  function mkListFile(relPath, text) {{
+    const f = new File([text], relPath.split("/").pop());
+    Object.defineProperty(f, "webkitRelativePath", {{ value: `DSF/${{relPath}}` }});
+    return f;
+  }}
+  const src = new FileListGameSource([
+    mkListFile("Install/dngvehicles.sp", "SP"),
+    mkListFile("plugins/dsfcars.asi", "MZ\\0DSFCARS-CAPABILITIES: archive.gui_pictures hud.fonts\\0"),
+    mkListFile("dsfcars/cars/manager.json", '{{}}'),
+    mkListFile("dsfcars/cars/forza.fh1.CAR_00/car.json", '{{}}'),
+    mkListFile("dsfcars/cars/forza.fh1.CAR_00/picture.dds", "DDS-PIC"),
+    mkListFile("dsfcars/cars/forza.fh1.CAR_00/badge.png", "PNG-BADGE"),
+    mkListFile("dsfcars/cars/forza.fh1.CAR_00/plate.png", "PNG-PLATE"),
+    mkListFile("dsfcars/cars/forza.fh1.CAR_00/emblem.dds", "DDS-EMB"),
+  ]);
+  const noImgs = await src.collectWorkerFiles({{ includeCarImages: false }});
+  assert.deepEqual(
+    noImgs.filter((f) => f.path.startsWith("dsfcars/cars/forza.")).map((f) => f.path),
+    ["dsfcars/cars/forza.fh1.CAR_00/car.json"],
+  );
+  const noCars = await src.collectWorkerFiles({{ includeCars: false }});
+  assert.equal(noCars.filter((f) => f.path.startsWith("dsfcars/cars/")).length, 0);
+  const autoFiles = new Map((await src.collectWorkerFiles({{ includeCarImages: "auto" }})).map((f) => [f.path, f.file]));
+  assert.equal(autoFiles.get("dsfcars/cars/forza.fh1.CAR_00/picture.dds").size, 0);
+  assert.equal(autoFiles.get("dsfcars/cars/forza.fh1.CAR_00/badge.png").size, 0);
+  assert.equal(autoFiles.get("dsfcars/cars/forza.fh1.CAR_00/plate.png").size, 0);
+  assert.ok(autoFiles.get("dsfcars/cars/forza.fh1.CAR_00/emblem.dds").size > 0);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -550,6 +550,7 @@ def discover(
     """Extract derived game data, scan Forza discs/DLC, and merge with installed manager state."""
     from dsfforza.build import builder_version, fm4_dlc, forza_roster
 
+    _EMBLEM_CACHE.clear()
     started = time.time()
     game = Path(game_dir)
     runtime = configure_runtime(game, cache_dir)
@@ -957,13 +958,69 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
 # --- 4. apply_manager -----------------------------------------------------------------------
 
 _LIGHTWEIGHT_CAR_FILES = ("car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds")
+# Emscripten WORKERFS emblem cache: (path, size, mtime_ns) -> interned valid emblem bytes or None.
+_EMBLEM_CACHE: dict[tuple[str, int, int], bytes | None] = {}
 
 
-def _seed_staging(game_dir: Path, stage_dir: Path) -> None:
-    """Copy lightweight manager state, car metadata/images, traffic, and plugin into `stage_dir`."""
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Symlink `dst -> src` (zero-copy across WORKERFS -> MEMFS), falling back to file copy."""
+    try:
+        dst.symlink_to(src.resolve())
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def _staging_stub_files(game_dir: Path) -> set[str]:
+    """Car files seeded as 0-byte regular files inside `stage_dir`.
+
+    `car_gui._rel_to_game()` calls `path.resolve().relative_to(stage_dir.resolve())`, so files
+    referenced by runtime lists (`pictures.txt`, `glyphs.txt`) must be regular files inside
+    `stage_dir` rather than symlinks pointing back to `game_dir`. `emblem.dds` is always
+    stubbed here and read from `game_dir` via `_with_staged_emblems()` so 700+ cars never copy
+    ~95 MB of identical emblems into MEMFS.
+    """
+    from dsfforza.build import car_gui, car_manager, dsfcar
+
+    caps = car_manager.plugin_capabilities(game_dir / car_manager.PLUGIN) or set()
+    stubs = {dsfcar.EMBLEM}
+    if car_gui.CAP_GUI_PICTURES in caps:
+        stubs.add(dsfcar.PICTURE)
+    if car_gui.CAP_HUD_FONTS in caps:
+        stubs.update((dsfcar.BADGE, dsfcar.PLATE))
+    return stubs
+
+
+def _seed_car_folder(src_car: Path, dst_car: Path, *, stub_files: set[str]) -> bool:
+    """Populate one car folder in `stage_dir` without copying unneeded image bytes."""
+    from dsfforza.build import dsfcar
+
+    dst_car.mkdir(parents=True, exist_ok=True)
+    seeded_emblem = False
+    for name in _LIGHTWEIGHT_CAR_FILES:
+        src_f = src_car / name
+        if not src_f.is_file():
+            continue
+        dst_f = dst_car / name
+        if name in stub_files:
+            dst_f.write_bytes(b"")
+            if name == dsfcar.EMBLEM:
+                seeded_emblem = True
+        else:
+            _link_or_copy(src_f, dst_f)
+    return seeded_emblem
+
+
+def _seed_staging(game_dir: Path, stage_dir: Path) -> set[str]:
+    """Seed lightweight manager state, car metadata/stubs, traffic, and plugin into `stage_dir`.
+
+    Returns the set of car keys whose `emblem.dds` was seeded as a 0-byte stub (real bytes live
+    in `game_dir` and are read on demand by `_with_staged_emblems()`).
+    """
     from dsfforza.build import car_manager
 
     stage_dir.mkdir(parents=True, exist_ok=True)
+    stub_files = _staging_stub_files(game_dir)
+    seeded_emblem_keys: set[str] = set()
     src_cars = game_dir / car_manager.CARS_DIR
     dst_cars = stage_dir / car_manager.CARS_DIR
     if src_cars.is_dir():
@@ -971,18 +1028,15 @@ def _seed_staging(game_dir: Path, stage_dir: Path) -> None:
         state_file = src_cars / car_manager.STATE
         dst_state = dst_cars / car_manager.STATE
         if state_file.is_file() and not dst_state.exists():
-            shutil.copy2(state_file, dst_state)
+            shutil.copyfile(state_file, dst_state)
         for child in sorted(src_cars.iterdir()):
             if not child.is_dir():
                 continue
             target_car = dst_cars / child.name
             if target_car.exists():
                 continue
-            target_car.mkdir(parents=True, exist_ok=True)
-            for name in _LIGHTWEIGHT_CAR_FILES:
-                src_f = child / name
-                if src_f.is_file():
-                    shutil.copy2(src_f, target_car / name)
+            if _seed_car_folder(child, target_car, stub_files=stub_files):
+                seeded_emblem_keys.add(child.name)
 
     src_traffic = game_dir / "dsfcars" / "traffic"
     if src_traffic.is_dir():
@@ -992,7 +1046,68 @@ def _seed_staging(game_dir: Path, stage_dir: Path) -> None:
     if plugin_src.is_file():
         plugin_dst = stage_dir / car_manager.PLUGIN
         plugin_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(plugin_src, plugin_dst)
+        _link_or_copy(plugin_src, plugin_dst)
+
+    return seeded_emblem_keys
+
+
+def _read_valid_emblem(path: Path, intern: dict[bytes, bytes], *, use_cache: bool) -> bytes | None:
+    """Read and validate one `emblem.dds`, interning identical bytes to keep RAM & compares O(1)."""
+    from dsfforza.build import dsfcar
+
+    cache_key: tuple[str, int, int] | None = None
+    if use_cache:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache_key = (str(path), st.st_size, st.st_mtime_ns)
+        if cache_key in _EMBLEM_CACHE:
+            cached = _EMBLEM_CACHE[cache_key]
+            return intern.setdefault(cached, cached) if cached is not None else None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    valid = None if dsfcar.emblem_problems(data) else intern.setdefault(data, data)
+    if cache_key is not None:
+        _EMBLEM_CACHE[cache_key] = valid
+    return valid
+
+
+@contextlib.contextmanager
+def _with_staged_emblems(
+    game_dir: Path,
+    seeded_emblem_keys: set[str],
+    *,
+    use_cache: bool | None = None,
+):
+    """Resolve 0-byte staged `emblem.dds` stubs back to `game_dir` without copying ~95 MB to MEMFS."""
+    from dsfforza.build import car_gui, car_manager, dsfcar
+
+    orig_emblems = car_gui.emblems
+    cache_enabled = (sys.platform == "emscripten") if use_cache is None else use_cache
+
+    def _staged_emblems(cars: list[dict]) -> dict[int, bytes]:
+        out: dict[int, bytes] = {}
+        intern: dict[bytes, bytes] = {}
+        for car in cars:
+            staged_path = Path(car["folder"]) / dsfcar.EMBLEM
+            if not staged_path.is_file():
+                continue
+            key = str(car["key"])
+            is_stub = key in seeded_emblem_keys and staged_path.stat().st_size == 0
+            real_path = (game_dir / car_manager.CARS_DIR / key / dsfcar.EMBLEM) if is_stub else staged_path
+            data = _read_valid_emblem(real_path, intern, use_cache=cache_enabled and is_stub)
+            if data is not None:
+                out[car["id"]] = data
+        return out
+
+    car_gui.emblems = _staged_emblems
+    try:
+        yield
+    finally:
+        car_gui.emblems = orig_emblems
 
 
 def _install_unpacked_car(manager: Any, key: str, *, force: bool = False) -> None:
@@ -1088,6 +1203,7 @@ def _execute_manager_actions(
     pkg_dir: Path | None,
     installed_full_keys: set[str],
     removed_keys: set[str],
+    seeded_emblem_keys: set[str] | None = None,
 ) -> None:
     """Execute a list of manager actions inside `manager.batch()`."""
     for item in actions:
@@ -1103,10 +1219,14 @@ def _execute_manager_actions(
             key = manager.install(pkg_path, force=force)
             installed_full_keys.add(key)
             removed_keys.discard(key)
+            if seeded_emblem_keys is not None:
+                seeded_emblem_keys.discard(key)
         elif kind == "install_unpacked":
             key = str(item["key"])
             _install_unpacked_car(manager, key, force=force)
             removed_keys.discard(key)
+            if seeded_emblem_keys is not None:
+                seeded_emblem_keys.discard(key)
         elif kind == "enable":
             manager.set_enabled(str(item["key"]), enabled=True)
         elif kind == "disable":
@@ -1116,6 +1236,8 @@ def _execute_manager_actions(
             manager.remove(key)
             removed_keys.add(key)
             installed_full_keys.discard(key)
+            if seeded_emblem_keys is not None:
+                seeded_emblem_keys.discard(key)
         else:
             raise ValueError(f"unknown manager action: {kind!r}")
 
@@ -1160,14 +1282,14 @@ def apply_manager(
 
     staged = out_dir is not None
     target_dir = Path(out_dir) if staged else game
-    if staged:
-        _seed_staging(game, target_dir)
+    seeded_emblem_keys = _seed_staging(game, target_dir) if staged else set()
 
     out_ctx = _with_out_paths(cache_dir) if cache_dir is not None else contextlib.nullcontext()
+    emblem_ctx = _with_staged_emblems(game, seeded_emblem_keys) if staged else contextlib.nullcontext()
     installed_full_keys: set[str] = set()
     removed_keys: set[str] = set()
 
-    with out_ctx:
+    with out_ctx, emblem_ctx:
         manager = car_manager.Manager(
             target_dir,
             archive=game / car_manager.ARCHIVE,
@@ -1182,7 +1304,9 @@ def apply_manager(
             if manager.has_gui_files():
                 manager.require_gui_data()
             with manager.batch():
-                _execute_manager_actions(manager, actions, pkg_dir, installed_full_keys, removed_keys)
+                _execute_manager_actions(
+                    manager, actions, pkg_dir, installed_full_keys, removed_keys, seeded_emblem_keys
+                )
         except (SystemExit, ValueError, OSError) as error:
             return {
                 "ok": False,
