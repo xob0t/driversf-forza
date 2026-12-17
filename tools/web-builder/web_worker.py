@@ -17,11 +17,95 @@ from pathlib import Path
 sys.path.insert(0, "/repo/src")
 
 
+def _proxy_to_bytes(obj) -> bytes:
+    """Copy a Pyodide JsProxy (Uint8Array) or Python buffer into `bytes`."""
+    if hasattr(obj, "to_bytes"):
+        data = obj.to_bytes()
+        if hasattr(obj, "destroy"):
+            obj.destroy()
+        return data
+    return bytes(obj)
+
+
+def _bytes_to_js(data: bytes):
+    """Pass `bytes` cleanly to JS (as a Uint8Array in Pyodide, unchanged in CPython)."""
+    try:
+        from pyodide.ffi import to_js  # type: ignore[import-not-found]
+    except ImportError:
+        return data
+    return to_js(data)
+
+
+def _find_xma_bridge():
+    """Find a JS/WASM FSB4 decoder registered via `pyodide.registerJsModule("dsff_xma", ...)`
+    or exposed on `globalThis.dsffXmaDecoder`."""
+    try:
+        import dsff_xma  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        return dsff_xma
+    try:
+        import js  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    else:
+        return getattr(js, "dsffXmaDecoder", None)
+
+
+def install_xma_decoder(bridge=None) -> bool:
+    """Register the JS/WASM FSB4 XMA decoder with `forza_audio` when available.
+
+    Returns True when a decoder bridge was installed, False otherwise.
+    """
+    bridge = bridge if bridge is not None else _find_xma_bridge()
+    if bridge is None:
+        return False
+
+    decode_bank_js = getattr(bridge, "decodeFsbBank", None)
+    decode_subsong_js = getattr(bridge, "decodeFsbSubsong", None)
+    if decode_bank_js is None and decode_subsong_js is None:
+        return False
+
+    from dsfforza.formats import forza_audio as fa
+
+    def _decode_bank(fsb_path: Path, fsb: fa.Fsb, out_dir: Path) -> list[Path]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fsb_arg = _bytes_to_js(fsb_path.read_bytes())
+        written: list[Path] = []
+        if decode_bank_js is not None:
+            entries = decode_bank_js(fsb_arg)
+            by_index = {s.index: s for s in fsb.subsongs}
+            try:
+                for entry in entries:
+                    idx = int(entry.index if hasattr(entry, "index") else entry["index"])
+                    sub = by_index[idx]
+                    wav_obj = entry.wavBytes if hasattr(entry, "wavBytes") else entry["wavBytes"]
+                    target = (out_dir / f"{sub.index:02d}_{fa.safe(sub.name)}.wav").resolve()
+                    target.write_bytes(_proxy_to_bytes(wav_obj))
+                    written.append(target)
+            finally:
+                if hasattr(entries, "destroy"):
+                    entries.destroy()
+            written.sort()
+        else:
+            for sub in fsb.subsongs:
+                wav_obj = decode_subsong_js(fsb_arg, sub.index)
+                target = (out_dir / f"{sub.index:02d}_{fa.safe(sub.name)}.wav").resolve()
+                target.write_bytes(_proxy_to_bytes(wav_obj))
+                written.append(target)
+        return written
+
+    fa.set_bank_decoder(_decode_bank)
+    return True
+
+
 def main(job: str) -> int:
     started = time.time()
     from dsfforza.build import port_batch
 
     port_batch.lower_priority = lambda: None
+    install_xma_decoder()
     with Path("/work/worker.log").open("w", encoding="utf-8") as out:  # what the native parent captures
         sys.stdout = sys.stderr = out
         try:
