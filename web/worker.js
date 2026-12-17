@@ -7,6 +7,10 @@ let siteBaseUrl = null;
 let manifestData = null;
 let runtimeInfo = { xmaWasm: false, accel: "unloaded", pyodideVersion: null };
 let activeMounts = [];
+let lastMountKey = null;
+let lastMountedForzaPaths = [];
+let lastOpfsMtimesText = null;
+let hasSyncedOpfs = false;
 
 const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
 const MTIMES_FILE = ".mtimes.json";
@@ -31,6 +35,8 @@ const SHARED_CACHE_DIRS = [
   "cache/gui",
   "cache/fh1/strings",
   "cache/fm4/strings",
+  "cache/fh1/dash_media",
+  "cache/fm4/dash_media",
 ];
 
 function assetUrl(relPath) {
@@ -77,6 +83,23 @@ function unmountAll(FS) {
     }
   }
   activeMounts = [];
+  lastMountKey = null;
+  lastMountedForzaPaths = [];
+}
+
+function mountSignature(gameFiles, forzaFiles) {
+  const gParts = (gameFiles || [])
+    .map((item) => {
+      const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
+      const f = item.file;
+      return `${clean}|${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+    })
+    .sort();
+  const fParts = (forzaFiles || []).map((item) => {
+    const f = item.file || item;
+    return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+  });
+  return `${gParts.join("\n")}\0${fParts.join("\n")}`;
 }
 
 function normalizeFileForMount(file, canonicalName) {
@@ -88,8 +111,13 @@ function normalizeFileForMount(file, canonicalName) {
 /**
  * Mount user game files at `/game/...` and Forza disc/DLC files at `/repo/assets/...`
  * via Emscripten WORKERFS (lazy `File.slice()` reads, preserving `lastModified`).
+ * Skips unmount/remount when the mounted file set is unchanged in this worker.
  */
 async function mountUserFiles(FS, gameFiles, forzaFiles) {
+  const sig = mountSignature(gameFiles, forzaFiles);
+  if (sig === lastMountKey && activeMounts.length > 0) {
+    return lastMountedForzaPaths.slice();
+  }
   unmountAll(FS);
   safeUnlinkTree(FS, "/game");
   safeUnlinkTree(FS, "/repo/assets");
@@ -166,6 +194,8 @@ async function mountUserFiles(FS, gameFiles, forzaFiles) {
     activeMounts.push("/repo/assets/main");
   }
 
+  lastMountKey = sig;
+  lastMountedForzaPaths = mountedForzaPaths.slice();
   return mountedForzaPaths;
 }
 
@@ -223,6 +253,16 @@ function hasMemfsFile(FS, path) {
   }
 }
 
+function parseOpfsMetaEntry(raw) {
+  if (typeof raw === "number") {
+    return { mtimeMs: raw, size: null };
+  }
+  if (raw && typeof raw === "object" && typeof raw.mtimeMs === "number") {
+    return { mtimeMs: raw.mtimeMs, size: typeof raw.size === "number" ? raw.size : null };
+  }
+  return null;
+}
+
 async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
   for await (const [name, handle] of dirHandle.entries()) {
     if (!prefix && name === MTIMES_FILE) continue;
@@ -233,10 +273,13 @@ async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
     } else {
       try {
         const target = `/repo/out/${rel}`;
-        if (typeof mtimes[rel] === "number") {
+        const meta = parseOpfsMetaEntry(mtimes[rel]);
+        if (meta) {
           try {
             const st = FS.stat(target);
-            if (FS.isFile(st.mode) && st.mtime instanceof Date && Math.abs(st.mtime.getTime() - mtimes[rel]) < 1000) {
+            const sameMtime = st.mtime instanceof Date && Math.abs(st.mtime.getTime() - meta.mtimeMs) < 1;
+            const sameSize = meta.size === null || st.size === meta.size;
+            if (FS.isFile(st.mode) && sameMtime && sameSize) {
               continue;
             }
           } catch {
@@ -248,9 +291,9 @@ async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
         const parent = target.slice(0, target.lastIndexOf("/"));
         FS.mkdirTree(parent);
         FS.writeFile(target, bytes);
-        if (typeof mtimes[rel] === "number") {
+        if (meta) {
           try {
-            FS.utime(target, mtimes[rel], mtimes[rel]);
+            FS.utime(target, meta.mtimeMs, meta.mtimeMs);
           } catch {
             // Ignore.
           }
@@ -265,14 +308,23 @@ async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
 async function syncFromOpfs(FS) {
   const root = await getOpfsRoot(false);
   if (!root) return 0;
+  let mtimesText = null;
   let mtimes = {};
   try {
     const mf = await root.getFileHandle(MTIMES_FILE);
-    mtimes = JSON.parse(await (await mf.getFile()).text());
+    mtimesText = await (await mf.getFile()).text();
+    if (hasSyncedOpfs && mtimesText === lastOpfsMtimesText) {
+      return Object.keys(JSON.parse(mtimesText)).length;
+    }
+    mtimes = JSON.parse(mtimesText);
   } catch {
     mtimes = {};
   }
   await opfsWalkRestore(root, "", FS, mtimes);
+  if (mtimesText !== null) {
+    lastOpfsMtimesText = mtimesText;
+    hasSyncedOpfs = true;
+  }
   return Object.keys(mtimes).length;
 }
 
@@ -284,7 +336,12 @@ function listMemfsFilesRecursive(FS, rootPath, basePrefix, out) {
     return;
   }
   if (!FS.isDir(stat.mode)) {
-    out.push({ rel: basePrefix, full: rootPath, mtimeMs: stat.mtime instanceof Date ? stat.mtime.getTime() : Date.now() });
+    out.push({
+      rel: basePrefix,
+      full: rootPath,
+      mtimeMs: stat.mtime instanceof Date ? stat.mtime.getTime() : Date.now(),
+      size: typeof stat.size === "number" ? stat.size : null,
+    });
     return;
   }
   for (const name of FS.readdir(rootPath)) {
@@ -311,7 +368,12 @@ async function syncToOpfs(FS) {
     try {
       const st = FS.stat(full);
       if (FS.isFile(st.mode)) {
-        toSync.push({ rel, full, mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now() });
+        toSync.push({
+          rel,
+          full,
+          mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
+          size: typeof st.size === "number" ? st.size : null,
+        });
       }
     } catch {
       // Absent.
@@ -333,18 +395,30 @@ async function syncToOpfs(FS) {
     // Absent.
   }
 
+  let written = 0;
   for (const entry of toSync) {
+    const prev = parseOpfsMetaEntry(mtimes[entry.rel]);
+    if (prev && prev.mtimeMs === entry.mtimeMs && prev.size !== null && prev.size === entry.size) {
+      continue;
+    }
     const bytes = FS.readFile(entry.full);
     await opfsWriteFile(root, entry.rel, bytes);
-    mtimes[entry.rel] = entry.mtimeMs;
+    mtimes[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
+    written++;
   }
 
-  const mtimesBytes = new TextEncoder().encode(JSON.stringify(mtimes, null, 1));
-  await opfsWriteFile(root, MTIMES_FILE, mtimesBytes);
-  return toSync.length;
+  if (written > 0) {
+    const mtimesText = JSON.stringify(mtimes, null, 1);
+    await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
+    lastOpfsMtimesText = mtimesText;
+    hasSyncedOpfs = true;
+  }
+  return written;
 }
 
 async function clearOpfsCache() {
+  lastOpfsMtimesText = null;
+  hasSyncedOpfs = false;
   if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") return false;
   try {
     const storageRoot = await navigator.storage.getDirectory();
@@ -368,6 +442,50 @@ async function initPyodide(id, { manifest, baseUrl }) {
   const indexURL = pyCfg.indexURL || "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/";
   runtimeInfo.pyodideVersion = pyCfg.version || "unknown";
 
+  // Prefetch static converter assets and XMA WASM decoder in parallel with Pyodide boot.
+  const zipRel = manifest?.assets?.dsfforza_zip || "assets/dsfforza.zip";
+  const zipPromise = fetch(assetUrl(zipRel))
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`Failed to fetch ${zipRel}: HTTP ${res.status}`);
+      return { ok: true, bytes: new Uint8Array(await res.arrayBuffer()) };
+    })
+    .catch((err) => ({ ok: false, err }));
+  const workerPyPromise = fetch(new URL("./worker_py.py", import.meta.url).href)
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`Failed to fetch worker_py.py: HTTP ${res.status}`);
+      return { ok: true, bytes: new Uint8Array(await res.arrayBuffer()) };
+    })
+    .catch((err) => ({ ok: false, err }));
+  const accelSoPromise = manifest?.assets?.accel_so
+    ? fetch(assetUrl(manifest.assets.accel_so))
+        .then(async (res) => (res.ok ? { ok: true, bytes: new Uint8Array(await res.arrayBuffer()) } : { ok: false, status: res.status }))
+        .catch((err) => ({ ok: false, error: err }))
+    : null;
+  const accelStampPromise =
+    manifest?.assets?.accel_so && manifest?.assets?.accel_stamp
+      ? fetch(assetUrl(manifest.assets.accel_stamp))
+          .then(async (res) => (res.ok ? new Uint8Array(await res.arrayBuffer()) : null))
+          .catch(() => null)
+      : null;
+  const xmaDecoderPromise =
+    manifest?.assets?.xma_decode && manifest?.assets?.xma_mjs
+      ? (async () => {
+          const decodeMod = await import(assetUrl(manifest.assets.xma_decode));
+          const moduleUrl = assetUrl(manifest.assets.xma_mjs);
+          const wasmUrl = manifest.assets.xma_wasm ? assetUrl(manifest.assets.xma_wasm) : null;
+          return decodeMod.createFsbDecoder({
+            moduleUrl,
+            moduleArgs: wasmUrl
+              ? {
+                  locateFile(fname) {
+                    return fname.endsWith(".wasm") ? wasmUrl : new URL(fname, moduleUrl).href;
+                  },
+                }
+              : {},
+          });
+        })().catch(() => null)
+      : null;
+
   sendProgress(id, "boot", `Loading Pyodide ${runtimeInfo.pyodideVersion}...`);
   const { loadPyodide } = await import(new URL("pyodide.mjs", indexURL).href);
   py = await loadPyodide({
@@ -385,17 +503,12 @@ async function initPyodide(id, { manifest, baseUrl }) {
   FS.mkdirTree("/repo/out/accel");
   FS.mkdirTree("/tmp");
 
-  // Fetch and unpack dsfforza.zip into `/repo`.
-  const zipRel = manifest?.assets?.dsfforza_zip || "assets/dsfforza.zip";
-  sendProgress(id, "bundle", `Fetching ${zipRel}...`);
-  const zipRes = await fetch(assetUrl(zipRel));
-  if (!zipRes.ok) throw new Error(`Failed to fetch ${zipRel}: HTTP ${zipRes.status}`);
-  FS.writeFile("/tmp/dsfforza.zip", new Uint8Array(await zipRes.arrayBuffer()));
-
-  // Fetch worker_py.py alongside worker.js.
-  const workerPyRes = await fetch(new URL("./worker_py.py", import.meta.url).href);
-  if (!workerPyRes.ok) throw new Error(`Failed to fetch worker_py.py: HTTP ${workerPyRes.status}`);
-  FS.writeFile("/repo/web/worker_py.py", new Uint8Array(await workerPyRes.arrayBuffer()));
+  sendProgress(id, "bundle", `Unpacking ${zipRel}...`);
+  const [zipRes, workerPyRes] = await Promise.all([zipPromise, workerPyPromise]);
+  if (!zipRes.ok) throw zipRes.err;
+  if (!workerPyRes.ok) throw workerPyRes.err;
+  FS.writeFile("/tmp/dsfforza.zip", zipRes.bytes);
+  FS.writeFile("/repo/web/worker_py.py", workerPyRes.bytes);
 
   sendProgress(id, "unpack", "Unpacking converter bundle into /repo...");
   py.runPython(`
@@ -413,17 +526,14 @@ for p in ("/repo/src", "/repo/web"):
   }
 
   // Optional C++17 WASM accelerator (`dsff_accel.so`).
-  if (manifest?.assets?.accel_so) {
+  if (accelSoPromise) {
     sendProgress(id, "accel", "Loading WASM accelerator (dsff_accel.so)...");
     try {
-      const soRes = await fetch(assetUrl(manifest.assets.accel_so));
+      const [soRes, stampBytes] = await Promise.all([accelSoPromise, accelStampPromise]);
       if (soRes.ok) {
-        FS.writeFile("/repo/out/accel/dsff_accel.so", new Uint8Array(await soRes.arrayBuffer()));
-        if (manifest.assets.accel_stamp) {
-          const stampRes = await fetch(assetUrl(manifest.assets.accel_stamp));
-          if (stampRes.ok) {
-            FS.writeFile("/repo/out/accel/dsff_accel.wasm.build.json", new Uint8Array(await stampRes.arrayBuffer()));
-          }
+        FS.writeFile("/repo/out/accel/dsff_accel.so", soRes.bytes);
+        if (stampBytes) {
+          FS.writeFile("/repo/out/accel/dsff_accel.wasm.build.json", stampBytes);
         }
         await py._module.loadDynamicLibrary("/repo/out/accel/dsff_accel.so", {
           loadAsync: true,
@@ -432,6 +542,8 @@ for p in ("/repo/src", "/repo/web"):
           fs: FS,
         });
         runtimeInfo.accel = "loaded";
+      } else if (soRes.error) {
+        runtimeInfo.accel = `fallback (${soRes.error?.message || soRes.error})`;
       } else {
         runtimeInfo.accel = `http-${soRes.status}`;
       }
@@ -443,28 +555,16 @@ for p in ("/repo/src", "/repo/web"):
   }
 
   // Optional WASM XMA2/FSB4 decoder (`decode.mjs` + `xma_wasm.mjs` + `xma_wasm.wasm`).
-  if (manifest?.assets?.xma_decode && manifest?.assets?.xma_mjs) {
-    sendProgress(id, "xma", "Loading WASM XMA2 audio decoder...");
-    try {
-      const decodeMod = await import(assetUrl(manifest.assets.xma_decode));
-      const moduleUrl = assetUrl(manifest.assets.xma_mjs);
-      const wasmUrl = manifest.assets.xma_wasm ? assetUrl(manifest.assets.xma_wasm) : null;
-      const decoder = await decodeMod.createFsbDecoder({
-        moduleUrl,
-        moduleArgs: wasmUrl
-          ? {
-              locateFile(fname) {
-                return fname.endsWith(".wasm") ? wasmUrl : new URL(fname, moduleUrl).href;
-              },
-            }
-          : {},
-      });
+  if (xmaDecoderPromise) {
+    sendProgress(id, "xma", "Registering WASM XMA2 audio decoder...");
+    const decoder = await xmaDecoderPromise;
+    if (decoder) {
       py.registerJsModule("dsff_xma", {
         decodeFsbBank: (fsbBytes) => decoder.decodeFsbBank(fsbBytes),
         decodeFsbSubsong: (fsbBytes, idx) => decoder.decodeFsbSubsong(fsbBytes, idx),
       });
       runtimeInfo.xmaWasm = true;
-    } catch {
+    } else {
       runtimeInfo.xmaWasm = false;
     }
   }

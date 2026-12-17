@@ -186,6 +186,9 @@ def specs_from_forza(media: str, car: H.ForzaCar, dbs: list[Path] | None = None)
 # --- the vanilla fleet --------------------------------------------------------------------
 
 
+_FLEET_MEMO: dict[tuple[str, str, int], dict[int, dict]] = {}
+
+
 def load_fleet(dsf: Path | None = None, lua: Path = HS.DEFAULT_LUA, refresh: bool = False) -> dict[int, dict]:
     """Every vanilla base vehicle: VO3D, vehicleStats, hub geometry and host facts."""
     # The original archive when a dsfforza install replaced it (the installed one carries the
@@ -197,12 +200,23 @@ def load_fleet(dsf: Path | None = None, lua: Path = HS.DEFAULT_LUA, refresh: boo
     # from its backup (dsfcars-backup) after, and a rewritten cache is a changed input of every car.
     key = f"{FLEET_VERSION}:{stat.st_size}:{int(stat.st_mtime)}"
     if FLEET_CACHE.exists() and not refresh:
+        cache_path = str(FLEET_CACHE)
+        try:
+            cache_mtime = FLEET_CACHE.stat().st_mtime_ns
+        except OSError:
+            cache_mtime = -1
+        memo_key = (cache_path, key, cache_mtime)
+        if memo_key in _FLEET_MEMO:
+            return _FLEET_MEMO[memo_key]
         try:
             data = json.loads(FLEET_CACHE.read_text())
         except (OSError, ValueError):  # cut short (written in place before): build it again
             data = {}
         if data.get("key") == key:
-            return {int(k): _thaw(v) for k, v in data["fleet"].items()}
+            fleet = {int(k): _thaw(v) for k, v in data["fleet"].items()}
+            _FLEET_MEMO.clear()
+            _FLEET_MEMO[memo_key] = fleet
+            return fleet
     stats = H.lua_stats(lua) if lua and Path(lua).exists() else {}
     fleet = {}
     with dsf.open("rb") as stream:
@@ -282,14 +296,29 @@ def _solve(a: list[list[float]], b: list[float]) -> list[float]:
     return [m[i][n] / m[i][i] if abs(m[i][i]) > 1e-12 else 0.0 for i in range(n)]
 
 
-def ridge_fit(xs: list[list[float]], ys: list[float], ridge: float) -> list[float]:
+def _ridge_matrix(xs: list[list[float]], ridge: float) -> list[list[float]]:
+    """Normal-equations matrix X^T X + ridge * n * diag(0, 1, ..., 1)."""
+    k = len(xs[0])
+    n = len(xs)
+    a = [[0.0] * k for _ in range(k)]
+    for i in range(k):
+        xi = [x[i] for x in xs]
+        for j in range(i, k):
+            val = sum(a_v * b_v for a_v, b_v in zip(xi, (x[j] for x in xs))) if j != i else sum(a_v * a_v for a_v in xi)
+            if i == j and i > 0:
+                val += ridge * n
+            a[i][j] = val
+            a[j][i] = val
+    return a
+
+
+def ridge_fit(
+    xs: list[list[float]], ys: list[float], ridge: float, *, _a: list[list[float]] | None = None
+) -> list[float]:
     """Least squares of ys on xs (x[0] = 1, the intercept), `ridge` x n added to the
     diagonal of every slope."""
     k = len(xs[0])
-    a = [
-        [sum(x[i] * x[j] for x in xs) + (ridge * len(xs) if i == j and i > 0 else 0) for j in range(k)]
-        for i in range(k)
-    ]
+    a = _ridge_matrix(xs, ridge) if _a is None else _a
     b = [sum(x[i] * y for x, y in zip(xs, ys)) for i in range(k)]
     return _solve(a, b)
 
@@ -316,6 +345,8 @@ class FleetModel:
     def __init__(self, rows: list[dict], exclude: set[int] = frozenset()):
         self.rows = [r for r in rows if r["id"] not in exclude]
         self.cache: dict[int, tuple[bool, list[float]]] = {}
+        self._xs: list[list[float]] = [r["x"] for r in self.rows]
+        self._a: list[list[float]] | None = _ridge_matrix(self._xs, 1e-2) if self._xs else None
 
     def coefficients(self, pid: int) -> tuple[bool, list[float]]:
         if pid not in self.cache:
@@ -323,7 +354,7 @@ class FleetModel:
             log = all(y > 0 for y in ys)
             if log:
                 ys = [math.log(y) for y in ys]
-            self.cache[pid] = (log, ridge_fit([r["x"] for r in self.rows], ys, 1e-2))
+            self.cache[pid] = (log, ridge_fit(self._xs, ys, 1e-2, _a=self._a))
         return self.cache[pid]
 
     def predict(self, pid: int, specs: Specs) -> float:

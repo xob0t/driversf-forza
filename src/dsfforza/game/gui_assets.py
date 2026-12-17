@@ -873,6 +873,8 @@ CACHE = REPO / "out" / "cache" / "gui"
 BACKDROP_CACHE = "backdrop-v3.rgba"
 BACKDROP_COV_CACHE = "backdrop-v3.cov"
 BACKDROP_META_CACHE = "backdrop-v3.meta.json"
+BACKDROP_FILLED_CACHE = "backdrop-v3-filled.rgba"
+BACKDROP_FILLED_META_CACHE = "backdrop-v3-filled.meta.json"
 VEHICLE_STATS_LUA = REPO / "out" / "lua-src" / "LuaScripts.copy" / "vehiclestats" / "vehiclestats.lua"
 
 
@@ -916,14 +918,7 @@ def _dilate_rect(mask: np.ndarray, pad: tuple[int, int, int, int]) -> np.ndarray
     return (cs_y[np.minimum(h, ys + top + 1), :] - cs_y[np.maximum(0, ys - bottom), :]) > 0
 
 
-def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, tol: float = 1e-3) -> np.ndarray:
-    """Discrete Laplace continuation (nabla^2 u = 0) strictly on ~known pixels with Dirichlet
-    boundary on `known` and zero-flux Neumann boundary on panel edges; iterates red-black SOR
-    until the maximum per-pixel update falls below `tol` (or `max_iters` is reached).
-    TODO(fit, #552): compositor fallback for unseen cov == 0 interior pixels only."""
-    hole = ~known
-    if not hole.any():
-        return rgb.copy()
+def _harmonic_init(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
     h, w = known.shape
     u = rgb.astype(np.float64).copy()
     xs = np.arange(w)
@@ -936,22 +931,61 @@ def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, to
                 u[y, ~k, c] = np.interp(xs[~k], kx, u[y, k, c])
         elif not k.any():
             u[y] = fallback
+    return u
+
+
+def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, tol: float = 1e-3) -> np.ndarray:
+    """Discrete Laplace continuation (nabla^2 u = 0) strictly on ~known pixels with Dirichlet
+    boundary on `known` and zero-flux Neumann boundary on panel edges; iterates red-black SOR
+    until the maximum per-pixel update falls below `tol` (or `max_iters` is reached).
+    TODO(fit, #552): compositor fallback for unseen cov == 0 interior pixels only."""
+    hole = ~known
+    if not hole.any():
+        return rgb.copy()
+    h, w = known.shape
+    u = _harmonic_init(rgb, known)
     omega = 1.9
     yy, xx = np.indices((h, w))
     parities = (hole & (((yy + xx) & 1) == 0), hole & (((yy + xx) & 1) == 1))
+    stride = w + 2
+    p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    pf = p.reshape(-1, 3)
+    parity_info = []
+    for mask in parities:
+        ry, rx = np.nonzero(mask)
+        idx = (ry.astype(np.intp) + 1) * stride + (rx.astype(np.intp) + 1)
+        parity_info.append(
+            (
+                idx,
+                bool(mask[0].any()),
+                bool(mask[-1].any()),
+                bool(mask[:, 0].any()),
+                bool(mask[:, -1].any()),
+            )
+        )
     for it in range(1, max_iters + 1):
         max_delta = 0.0
         check = it % 25 == 0
-        for mask in parities:
-            p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
-            avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
-            delta = omega * (avg[mask] - u[mask])
-            u[mask] = u[mask] + delta
-            if check and delta.size:
+        for idx, top, bot, left, right in parity_info:
+            if not idx.size:
+                continue
+            avg = 0.25 * (pf[idx - stride] + pf[idx + stride] + pf[idx - 1] + pf[idx + 1])
+            cur = pf[idx]
+            delta = omega * (avg - cur)
+            pf[idx] = cur + delta
+            if top:
+                p[0, 1:-1] = p[1, 1:-1]
+            if bot:
+                p[-1, 1:-1] = p[-2, 1:-1]
+            if left:
+                p[1:-1, 0] = p[1:-1, 1]
+            if right:
+                p[1:-1, -1] = p[1:-1, -2]
+            if check:
                 max_delta = max(max_delta, float(np.abs(delta).max()))
         if check and max_delta < tol:
             break
-    return np.clip(np.round(u), 0, 255).astype(np.uint8)
+    return np.clip(np.round(p[1:-1, 1:-1]), 0, 255).astype(np.uint8)
 
 
 def _multi_maker_dxt5_ref(
@@ -1310,6 +1344,61 @@ def _save_backdrop_cache(cdir: Path, img: Image, coverage: np.ndarray, meta: dic
     write_atomic(cdir / BACKDROP_META_CACHE, json.dumps(full_meta, indent=1).encode("utf-8"), keep_if_locked=True)
 
 
+def _load_filled_backdrop_cache(cdir: Path, img: Image, coverage: np.ndarray) -> Image | None:
+    import hashlib
+    import json
+
+    cached_filled = cdir / BACKDROP_FILLED_CACHE
+    cached_meta = cdir / BACKDROP_FILLED_META_CACHE
+    if not (cached_filled.exists() and cached_meta.exists()):
+        return None
+    try:
+        meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+        filled_data = cached_filled.read_bytes()
+    except (OSError, ValueError):
+        return None
+    w, h = PICTURE_SIZE
+    if not isinstance(meta, dict) or len(filled_data) != w * h * 4:
+        return None
+    if (
+        meta.get("rgba_sha256") != hashlib.sha256(bytes(img.px)).hexdigest()
+        or meta.get("cov_sha256") != hashlib.sha256(coverage.tobytes()).hexdigest()
+        or meta.get("filled_sha256") != hashlib.sha256(filled_data).hexdigest()
+    ):
+        return None
+    return Image(w, h, filled_data)
+
+
+def _save_filled_backdrop_cache(cdir: Path, img: Image, coverage: np.ndarray, filled: Image) -> None:
+    import hashlib
+    import json
+
+    from dsfforza.build._fs import write_atomic
+
+    filled_bytes = bytes(filled.px)
+    meta = {
+        "rgba_sha256": hashlib.sha256(bytes(img.px)).hexdigest(),
+        "cov_sha256": hashlib.sha256(coverage.tobytes()).hexdigest(),
+        "filled_sha256": hashlib.sha256(filled_bytes).hexdigest(),
+    }
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_atomic(cdir / BACKDROP_FILLED_CACHE, filled_bytes, keep_if_locked=True)
+        write_atomic(cdir / BACKDROP_FILLED_META_CACHE, json.dumps(meta, indent=1).encode("utf-8"), keep_if_locked=True)
+    except OSError:
+        pass
+
+
+def _filled_backdrop(cdir: Path, img: Image, coverage: np.ndarray, *, rebuild: bool = False) -> Image:
+    if not rebuild:
+        cached = _load_filled_backdrop_cache(cdir, img, coverage)
+        if cached is not None:
+            return cached
+    filled = _apply_compositor_fill(img, coverage, PANEL)
+    _save_filled_backdrop_cache(cdir, img, coverage, filled)
+    return filled
+
+
 def vanilla_backdrop_with_coverage(
     gui: Path | None = None,
     *,
@@ -1348,7 +1437,7 @@ def vanilla_backdrop_with_coverage(
         cached = _load_backdrop_cache(cdir, expected_meta)
         if cached is not None:
             img, cov = cached
-            return (_apply_compositor_fill(img, cov, PANEL) if fill_unknown else img), cov
+            return (_filled_backdrop(cdir, img, cov) if fill_unknown else img), cov
 
     pics = _vanilla_picture_records(gui)
     if not pics:
@@ -1394,7 +1483,7 @@ def vanilla_backdrop_with_coverage(
     masks = np.stack([car_m | glyph_masks[i] for i, (car_m, _) in enumerate(fitted)])
     img, coverage = recover_backdrop_from_masks(arr[keep], masks[keep], PANEL, fill_unknown=False)
     _save_backdrop_cache(cdir, img, coverage, expected_meta)
-    return (_apply_compositor_fill(img, coverage, PANEL) if fill_unknown else img), coverage
+    return (_filled_backdrop(cdir, img, coverage, rebuild=True) if fill_unknown else img), coverage
 
 
 def vanilla_backdrop(gui: Path | None = None, *, rebuild: bool = False, jobs: int | None = None) -> Image:

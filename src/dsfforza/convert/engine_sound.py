@@ -448,6 +448,32 @@ def bank_ids(bank: wb.Bank, references: bool = True) -> set[int]:
     return out
 
 
+_VANILLA_INDEX_MEMO: dict[tuple[str, str, int], dict] = {}
+
+
+def _read_vanilla_index_cache(cache: Path, key: str) -> dict | None:
+    if not cache.is_file():
+        return None
+    try:
+        cache_mtime = cache.stat().st_mtime_ns
+    except OSError:
+        cache_mtime = -1
+    memo_key = (str(cache), key, cache_mtime)
+    if memo_key in _VANILLA_INDEX_MEMO:
+        return _VANILLA_INDEX_MEMO[memo_key]
+    try:
+        data = json.loads(cache.read_text())
+        if data.get("key") == key:
+            data["reserved"] = set(data["reserved"])
+            data["banks"] = {int(k): v for k, v in data["banks"].items()}
+            _VANILLA_INDEX_MEMO.clear()
+            _VANILLA_INDEX_MEMO[memo_key] = data
+            return data
+    except (ValueError, KeyError, OSError):
+        pass
+    return None
+
+
 def vanilla_index(
     dsf: Path = DEFAULT_DSF, cache: Path = CACHE / "vanilla-banks.json", game: Path | None = None
 ) -> dict:
@@ -463,15 +489,9 @@ def vanilla_index(
     if pck:
         pck_stat = pck.stat()
         key += f":{pck_stat.st_size}:{int(pck_stat.st_mtime)}"
-    if cache.is_file():
-        try:
-            data = json.loads(cache.read_text())
-            if data.get("key") == key:
-                data["reserved"] = set(data["reserved"])
-                data["banks"] = {int(k): v for k, v in data["banks"].items()}
-                return data
-        except (ValueError, KeyError):
-            pass
+    cached = _read_vanilla_index_cache(cache, key)
+    if cached is not None:
+        return cached
     from dsfforza.build import clone_vehicle as cv
     from dsfforza.formats.vehicles import find
 

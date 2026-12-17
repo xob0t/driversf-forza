@@ -1448,6 +1448,7 @@ async function startBuild() {
   const extraWorkers = [];
   const completedUnpacked = []; // for direct incremental install
   const completedPackages = []; // for read-only zip install
+  let finalMgrStatus = null;
   let okCount = 0;
   let failCount = 0;
   const total = selectedCars.length;
@@ -1487,7 +1488,32 @@ async function startBuild() {
     const gameFiles = await state.gameSource.collectWorkerFiles({ includeCars: false });
     const forzaFiles = allForzaFiles();
 
-    // Step A: Prewarm shared caches ONCE on the discovery worker and persist to OPFS.
+    // Step A & B (overlapped): Spawn and boot extra conversion workers in parallel with
+    // `prewarm()` on the discovery worker so Pyodide/package startup is hidden behind prewarm.
+    const workers = [discovery];
+    const workerInitPromises = [Promise.resolve({ ok: true })];
+    for (let i = 1; i < poolSize; i++) {
+      const w = new PyodideWorkerClient(
+        i,
+        (slot, line) => appendLog(`[worker ${slot}] ${line}`),
+        onProgress,
+      );
+      extraWorkers.push(w);
+      workers.push(w);
+      slotStates[i] = { busy: true, text: "loading Pyodide..." };
+      const idx = i;
+      workerInitPromises.push(
+        w.ensureInit(state.manifest).then(
+          () => {
+            slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
+            renderWorkerSlots(slotStates);
+            return { ok: true };
+          },
+          (err) => ({ ok: false, err }),
+        ),
+      );
+    }
+
     slotStates[0] = { busy: true, text: "prewarming shared caches..." };
     renderWorkerSlots(slotStates);
     const prewarmRes = await discovery.call("prewarm", {
@@ -1501,26 +1527,12 @@ async function startBuild() {
       return;
     }
 
-    // Step B: Boot additional build workers (reusing the discovery worker as slot 0).
-    dom.buildSummaryText.textContent = `Initializing ${poolSize} Pyodide worker${poolSize > 1 ? "s" : ""}...`;
-    const workers = [discovery];
-    for (let i = 1; i < poolSize; i++) {
-      const w = new PyodideWorkerClient(
-        i,
-        (slot, line) => appendLog(`[worker ${slot}] ${line}`),
-        onProgress,
-      );
-      extraWorkers.push(w);
-      workers.push(w);
-    }
-
+    // Wait for any still-booting extra workers, then sync OPFS caches and mount sources.
+    dom.buildSummaryText.textContent = `Preparing ${poolSize} Pyodide worker${poolSize > 1 ? "s" : ""}...`;
     const mountedForzaPerSlot = await Promise.all(
       workers.map(async (w, idx) => {
-        if (!w.initialized) {
-          slotStates[idx] = { busy: true, text: "loading Pyodide..." };
-          renderWorkerSlots(slotStates);
-          await w.ensureInit(state.manifest);
-        }
+        const initRes = await workerInitPromises[idx];
+        if (!initRes.ok) throw initRes.err;
         slotStates[idx] = { busy: true, text: "mounting sources..." };
         renderWorkerSlots(slotStates);
         const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
@@ -1643,6 +1655,7 @@ async function startBuild() {
       }
 
       const mgrOut = await applyManagerAndSync({ actions, packages, unpackedCars });
+      finalMgrStatus = mgrOut.status || null;
       const note = state.cancelRequested ? " Completed cars were kept." : "";
       const failed = failCount ? ` ${failCount} failed.` : "";
       let summary;
@@ -1681,7 +1694,13 @@ async function startBuild() {
     dom.btnRescan.disabled = false;
     updateBuildButton();
     await releaseWakeLock();
-    if (okCount && state.gameSource.writable) await runDiscover();
+    if (okCount && state.gameSource.writable) {
+      if (finalMgrStatus) {
+        applyManagerStatusToRoster(finalMgrStatus);
+      } else {
+        await runDiscover();
+      }
+    }
   }
 }
 

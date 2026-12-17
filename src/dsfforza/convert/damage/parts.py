@@ -26,22 +26,41 @@ PART_MIN_AREA = 0.15  # m2 of whole components a door or wing needs to be a Forz
 
 def part_components(keys: list) -> list[int]:
     """Component id per triangle: triangles joined through shared vertex keys."""
-    parent: dict = {}
-
-    def find(x):
-        while parent.get(x, x) != x:
-            parent[x] = parent.get(parent[x], parent[x])
-            x = parent[x]
-        return x
+    n = len(keys)
+    parent = list(range(n))
+    first: dict = {}
+    first_get = first.get
 
     for t, ks in enumerate(keys):
         for k in ks:
-            a, b = find(("t", t)), find(k)
-            if a != b:
-                parent[a] = b
-    roots = [find(("t", t)) for t in range(len(keys))]
-    ids = {}
-    return [ids.setdefault(r, len(ids)) for r in roots]
+            m = first_get(k)
+            if m is None:
+                first[k] = t
+            elif m != t:
+                a = t
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                b = m
+                while parent[b] != b:
+                    parent[b] = parent[parent[b]]
+                    b = parent[b]
+                if a != b:
+                    parent[a] = b
+
+    ids: dict[int, int] = {}
+    out: list[int] = [0] * n
+    for t in range(n):
+        r = t
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        cid = ids.get(r)
+        if cid is None:
+            cid = len(ids)
+            ids[r] = cid
+        out[t] = cid
+    return out
 
 
 def _component_votes(labels, areas, comps) -> dict:

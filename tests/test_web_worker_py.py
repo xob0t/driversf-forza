@@ -719,5 +719,96 @@ class XmaBridgeTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class RenderCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-rcache-"))
+        self.game = self.tmp / "game"
+        (self.game / "Install").mkdir(parents=True)
+        (self.game / "media").mkdir(parents=True)
+        (self.game / "Locale" / "English").mkdir(parents=True)
+        self.dsf = self.game / "Install" / "dngvehicles.sp"
+        self.gui_sp = self.game / "Install" / "gui.sp"
+        self.fonts = self.game / "media" / "Fonts.fchunk"
+        self.locale = self.game / "Locale" / "English" / "global.fchunk"
+        for p in (self.dsf, self.gui_sp, self.fonts, self.locale):
+            p.write_bytes(b"stub")
+        self.iso = self.tmp / "FH1.iso"
+        self.iso.write_bytes(b"iso")
+        worker_py._RENDER_CACHE.clear()
+
+    def tearDown(self) -> None:
+        worker_py._RENDER_CACHE.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_render_car_images_reuses_worker_invariant_assets_and_invalidates(self) -> None:
+        class FakeUI:
+            closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_ui = FakeUI()
+        fake_backdrop = gui_assets.Image(512, 256, fill=(10, 20, 30, 255))
+        fake_badge = gui_assets.Image(40, 40, fill=(200, 10, 10, 255))
+        fake_plate = gui_assets.Image(80, 20, fill=(220, 220, 220, 255))
+        fake_car = gui_assets.Image(100, 50, fill=(0, 255, 0, 255))
+        fake_font = gui_assets.Image(64, 64, fill=(0, 0, 0, 0))
+        fake_pic = gui_assets.Image(512, 256, fill=(50, 60, 70, 255))
+        fake_dds = dds()
+
+        entry_a = {"media": "BMW_M3E30_91", "game": "FH1", "spool_id": 1}
+        entry_b = {"media": "BMW_M5_12", "game": "FH1", "spool_id": 2}
+        chunk_path = self.tmp / "car.chnk"
+        chunk_path.write_bytes(b"CHNK")
+
+        with (
+            mock.patch.object(worker_py._RENDER_CACHE, "get_template", return_value=fake_dds) as m_tpl,
+            mock.patch.object(gui_assets.ForzaUI, "of", return_value=fake_ui) as m_ui,
+            mock.patch.object(gui_assets, "logo_image", return_value=fake_badge) as m_logo,
+            mock.patch.object(gui_assets, "badge_glyph", return_value=fake_badge),
+            mock.patch.object(gui_assets, "nameplate", return_value=fake_plate),
+            mock.patch.object(gui_assets, "emblem_dds", return_value=(fake_dds, fake_badge)) as m_emb,
+            mock.patch.object(gui_assets, "vanilla_backdrop", return_value=fake_backdrop) as m_bd,
+            mock.patch.object(gui_assets, "read_strings", return_value={1: "BMW"}) as m_str,
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})) as m_codes,
+            mock.patch.object(gui_assets, "glyph_images", return_value=(fake_font, {})) as m_fonts,
+            mock.patch.object(
+                gui_assets,
+                "car_texts",
+                side_effect=lambda entries, _isos: {
+                    e["media"]: {"make": "BMW", "model": e["media"], "family": None, "year": 1991} for e in entries
+                },
+            ),
+            mock.patch.object(gui_assets, "render_car", return_value=fake_car),
+            mock.patch.object(gui_assets, "compose_picture", return_value=fake_pic),
+            mock.patch.object(gui_assets, "picture_dds", return_value=fake_dds),
+        ):
+            worker_py._render_car_images(entry_a, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)
+            worker_py._render_car_images(entry_b, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)
+
+            self.assertEqual(m_tpl.call_count, 2)
+            # Invariant assets computed once across both cars!
+            m_ui.assert_called_once()
+            m_emb.assert_called_once()
+            m_bd.assert_called_once()
+            m_str.assert_called_once()
+            m_codes.assert_called_once()
+            m_fonts.assert_called_once()
+            # Same make ("Bmw"): logo fetched once across both BMW cars!
+            m_logo.assert_called_once()
+
+            # Mutating Fonts.fchunk invalidates the font sheet and backdrop caches.
+            self.fonts.write_bytes(b"stub-updated")
+            worker_py._render_car_images(entry_b, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)
+            self.assertEqual(m_fonts.call_count, 2)
+            self.assertEqual(m_bd.call_count, 2)
+            m_ui.assert_called_once()
+
+        # Clearing cache closes open ForzaUI handles.
+        self.assertFalse(fake_ui.closed)
+        worker_py._RENDER_CACHE.clear()
+        self.assertTrue(fake_ui.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,7 @@ are moved to match.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -325,15 +326,28 @@ def pick_source(cars: dict, request: CarRequest):
     raise SystemExit(f"{request.media}: not on the {request.game} discs (only {car.games})")
 
 
-def open_car_zip(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
-    """(handle to close, zip, folder prefix inside the zip) for a roster source: a car zip
-    on a disc, or a car folder in a pack (on disc 2, or a DLC package file)."""
+_SHARED_ZIP_STACK: list[list] = []
+
+
+def _open_car_zip_raw(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
     if source.package:
         handle, package = open_package(source)
         inner, folder = source.path.split("::", 1)
         return handle, ForzaZip(package.open(inner)), folder.lower()
     image = XIso(source.iso)
     return image, ForzaZip(image.open(image.find(source.path))), ""
+
+
+def open_car_zip(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
+    """(handle to close, zip, folder prefix inside the zip) for a roster source: a car zip
+    on a disc, or a car folder in a pack (on disc 2, or a DLC package file)."""
+    if _SHARED_ZIP_STACK and _SHARED_ZIP_STACK[-1][0] == source:
+        slot = _SHARED_ZIP_STACK[-1]
+        if slot[1] is None:
+            slot[1] = _open_car_zip_raw(source)
+        _, archive, prefix = slot[1]
+        return _BorrowedHandle(), archive, prefix  # type: ignore[return-value]
+    return _open_car_zip_raw(source)
 
 
 def colour_variants(names: set[str], written: set[str]) -> dict[str, str]:
@@ -1320,16 +1334,38 @@ class PreparedCar:
     choice: dict
 
 
+class _BorrowedHandle:
+    """No-op close wrapper so a shared car zip handle stays open across extraction steps."""
+
+    def close(self) -> None:
+        return None
+
+
+@contextlib.contextmanager
+def _shared_car_zip(source: Source):
+    """Open `source`'s car zip at most once across extract_car/brakes/colour_settings/dash."""
+    slot: list = [source, None]
+    _SHARED_ZIP_STACK.append(slot)
+    try:
+        yield
+    finally:
+        _SHARED_ZIP_STACK.pop()
+        if slot[1] is not None:
+            slot[1][0].close()
+
+
 def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCar:
     """Extract the car's files (cached), load and measure it (MAXData.xml, else the
     game's gamedb.slt), get the gamedb for the cockpit eye point and the handling,
     and pick its hosts. Shared by main and every port_batch worker."""
-    folder = extract_car(source, media, args.cache, log)
-    # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
-    extract_wheel(source, media, args.cache, log)
-    extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
-    extract_colour_settings(source, media, args.cache, log)  # per-colour paint (paint.colour_settings)
-    if not args.no_cockpit and extract_dash(source, media, args.cache, log):  # cockpit digital displays
+    with _shared_car_zip(source):
+        folder = extract_car(source, media, args.cache, log)
+        # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
+        extract_wheel(source, media, args.cache, log)
+        extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
+        extract_colour_settings(source, media, args.cache, log)  # per-colour paint (paint.colour_settings)
+        has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log))
+    if has_dash:  # cockpit digital displays
         extract_dash_media(isos, source.game, args.cache)
     # Wheelbase and its midpoint (car_dims), stock part selection (load_car -> vanilla_sections),
     # the cockpit eye point and the handling: the disc gamedb for a disc car, FM4's with the DLC
