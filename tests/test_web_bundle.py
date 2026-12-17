@@ -503,31 +503,186 @@ assert.doesNotMatch(withLegacyCap.items.find((i) => i.id === "dsfcars_asi").deta
         dxt1_dds = dds_fmt.dds_file(rgba_full, 8, 8, mips=1, fourcc=b"DXT1")
         w1, h1, py_rgba1 = dds_fmt.decode_dds(dxt1_dds)
 
+        # Non-multiple-of-4 DXT5 (7x5 -> 2x2 blocks, exercising both a0 > a1 and a0 <= a1 plus edge clamping)
+        dxt5_odd_dds = dds_fmt.dds_header(7, 5, 1, fourcc=b"DXT5") + bytes(blocks_dxt5)
+        wo5, ho5, py_rgba_odd5 = dds_fmt.decode_dds(dxt5_odd_dds)
+
+        # Non-multiple-of-4 DXT1 (5x7 -> 2x2 blocks, four-color c0 > c1)
+        dxt1_odd_blocks = dxt1_dds[dds_fmt.DDS_HEADER_SIZE : dds_fmt.DDS_HEADER_SIZE + 4 * 8]
+        dxt1_odd_dds = dds_fmt.dds_header(5, 7, 1, fourcc=b"DXT1") + dxt1_odd_blocks
+        wo1, ho1, py_rgba_odd1 = dds_fmt.decode_dds(dxt1_odd_dds)
+
+        # DXT1 3-color transparency (c0 <= c1): ci=3 must decode to RGBA(0, 0, 0, 0), ci=2 to midpoint with A=255.
+        # Block 0: c0=0x001F (blue: 0,0,255) <= c1=0xF800 (red: 255,0,0), indices cycle 0,1,2,3 across row 0
+        # Block 1: c0=0x07E0 == c1=0x07E0 (green: 0,255,0), indices cycle 3,2,1,0
+        dxt1_alpha_blocks = bytes(
+            [
+                0x1F,
+                0x00,
+                0x00,
+                0xF8,
+                0xE4,
+                0xE4,
+                0xE4,
+                0xE4,  # row-repeated [0, 1, 2, 3]
+                0xE0,
+                0x07,
+                0xE0,
+                0x07,
+                0x1B,
+                0x1B,
+                0x1B,
+                0x1B,  # row-repeated [3, 2, 1, 0]
+            ]
+        )
+        dxt1_alpha_dds = dds_fmt.dds_header(6, 3, 1, fourcc=b"DXT1") + dxt1_alpha_blocks
+
         dds_decode_url = (REPO / "web" / "dds-decode.js").resolve().as_uri()
         with tempfile.TemporaryDirectory() as tmp:
             p5 = Path(tmp) / "test5.dds"
             p1 = Path(tmp) / "test1.dds"
+            po5 = Path(tmp) / "test5_odd.dds"
+            po1 = Path(tmp) / "test1_odd.dds"
+            pa1 = Path(tmp) / "test1_alpha.dds"
             p5.write_bytes(dxt5_dds)
             p1.write_bytes(dxt1_dds)
+            po5.write_bytes(dxt5_odd_dds)
+            po1.write_bytes(dxt1_odd_dds)
+            pa1.write_bytes(dxt1_alpha_dds)
             script = f"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {{ decodeDds }} from {json.dumps(dds_decode_url)};
 
-const d5 = decodeDds(fs.readFileSync({json.dumps(str(p5))}));
+const b5 = fs.readFileSync({json.dumps(str(p5))});
+const d5 = decodeDds(b5);
 assert.equal(d5.width, {w5});
 assert.equal(d5.height, {h5});
 assert.deepEqual(Buffer.from(d5.rgba), Buffer.from({json.dumps(py_rgba5.hex())}, "hex"));
+
+// Non-zero byteOffset subarray + reusable output buffer parity
+const padded = new Uint8Array(b5.byteLength + 7);
+padded.set(b5, 7);
+const reuse = new Uint8ClampedArray({w5} * {h5} * 4);
+const d5Reuse = decodeDds(padded.subarray(7), reuse);
+assert.equal(d5Reuse.rgba, reuse);
+assert.deepEqual(Buffer.from(d5Reuse.rgba), Buffer.from({json.dumps(py_rgba5.hex())}, "hex"));
 
 const d1 = decodeDds(fs.readFileSync({json.dumps(str(p1))}));
 assert.equal(d1.width, {w1});
 assert.equal(d1.height, {h1});
 assert.deepEqual(Buffer.from(d1.rgba), Buffer.from({json.dumps(py_rgba1.hex())}, "hex"));
+
+// Non-multiple-of-4 DXT5 and DXT1
+const do5 = decodeDds(fs.readFileSync({json.dumps(str(po5))}));
+assert.equal(do5.width, {wo5});
+assert.equal(do5.height, {ho5});
+assert.deepEqual(Buffer.from(do5.rgba), Buffer.from({json.dumps(py_rgba_odd5.hex())}, "hex"));
+
+const do1 = decodeDds(fs.readFileSync({json.dumps(str(po1))}));
+assert.equal(do1.width, {wo1});
+assert.equal(do1.height, {ho1});
+assert.deepEqual(Buffer.from(do1.rgba), Buffer.from({json.dumps(py_rgba_odd1.hex())}, "hex"));
+
+// DXT1 3-color transparency (6x3 edge-clamped, c0 < c1 and c0 == c1)
+const da1 = decodeDds(fs.readFileSync({json.dumps(str(pa1))}));
+assert.equal(da1.width, 6);
+assert.equal(da1.height, 3);
+const px = (x, y) => Array.from(da1.rgba.subarray((y * 6 + x) * 4, (y * 6 + x) * 4 + 4));
+for (let y = 0; y < 3; y++) {{
+  assert.deepEqual(px(0, y), [0, 0, 255, 255]);    // ci=0: c0 (blue)
+  assert.deepEqual(px(1, y), [255, 0, 0, 255]);    // ci=1: c1 (red)
+  assert.deepEqual(px(2, y), [127, 0, 127, 255]);  // ci=2: (c0+c1)>>1
+  assert.deepEqual(px(3, y), [0, 0, 0, 0]);        // ci=3: transparent
+  assert.deepEqual(px(4, y), [0, 0, 0, 0]);        // block 1 ci=3: transparent (c0==c1)
+  assert.deepEqual(px(5, y), [0, 255, 0, 255]);    // block 1 ci=2: midpoint (green)
+}}
 """
             res = subprocess.run(
                 [node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False
             )
             self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_dds_decode_worker_pool_and_webp_png_fallback(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        from dsfforza.formats import dds as dds_fmt
+
+        rgba = bytes([255, 0, 0, 200] * 16)
+        dxt5_dds = dds_fmt.dds_file(rgba, 4, 4, mips=1, fourcc=b"DXT5")
+        dds_decode_url = (REPO / "web" / "dds-decode.js").resolve().as_uri()
+        thumb_worker_url = (REPO / "web" / "thumb-worker.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+
+const ddsHex = {json.dumps(dxt5_dds.hex())};
+const makeBuf = () => {{
+  const b = Buffer.from(ddsHex, "hex");
+  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+}};
+
+// 1. Main-thread fallback with OffscreenCanvas WebP -> PNG automatic fallback when WebP returns PNG
+{{
+  const calls = [];
+  globalThis.ImageData = class ImageData {{
+    constructor(data, width, height) {{ this.data = data; this.width = width; this.height = height; }}
+  }};
+  globalThis.OffscreenCanvas = class OffscreenCanvas {{
+    constructor(w, h) {{ this.width = w; this.height = h; }}
+    getContext() {{ return {{ putImageData() {{}} }}; }}
+    async convertToBlob(opts) {{
+      calls.push(opts.type);
+      // Simulate browser that does not support WebP encode: returns image/png instead
+      return new Blob([new Uint8Array([137, 80, 78, 71])], {{ type: "image/png" }});
+    }}
+  }};
+  delete globalThis.Worker;
+  const mod = await import({json.dumps(dds_decode_url)} + "?case=main");
+  const blob1 = await mod.ddsBufferToBlob(makeBuf());
+  const blob2 = await mod.ddsBufferToBlob(makeBuf());
+  assert.equal(blob1.type, "image/png");
+  assert.equal(blob2.type, "image/png");
+  // First call tries image/webp (and detects PNG fallback); second skips WebP and requests image/png directly.
+  assert.deepEqual(calls, ["image/webp", "image/png"]);
+}}
+
+// 2. thumb-worker.js reuses one OffscreenCanvas + ImageData and prefers WebP
+{{
+  let canvasCreates = 0;
+  let imgDataCreates = 0;
+  const encodeTypes = [];
+  const posted = [];
+  globalThis.self = {{
+    postMessage(msg) {{ posted.push(msg); }},
+    onmessage: null,
+  }};
+  globalThis.ImageData = class ImageData {{
+    constructor(data, width, height) {{ imgDataCreates++; this.data = data; this.width = width; this.height = height; }}
+  }};
+  globalThis.OffscreenCanvas = class OffscreenCanvas {{
+    constructor(w, h) {{ canvasCreates++; this.width = w; this.height = h; }}
+    getContext() {{ return {{ putImageData() {{}} }}; }}
+    async convertToBlob(opts) {{
+      encodeTypes.push(opts.type);
+      return new Blob([new Uint8Array([82, 73, 70, 70])], {{ type: opts.type }});
+    }}
+  }};
+  await import({json.dumps(thumb_worker_url)});
+  await globalThis.self.onmessage({{ data: {{ id: 1, buffer: makeBuf() }} }});
+  await globalThis.self.onmessage({{ data: {{ id: 2, buffer: makeBuf() }} }});
+  assert.equal(canvasCreates, 1);
+  assert.equal(imgDataCreates, 1);
+  assert.deepEqual(encodeTypes, ["image/webp", "image/webp"]);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].id, 1);
+  assert.equal(posted[0].blob.type, "image/webp");
+  assert.equal(posted[1].id, 2);
+  assert.equal(posted[1].blob.type, "image/webp");
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
     def test_fs_bridge_persists_game_and_forza_handles(self) -> None:
         node = shutil.which("node")
@@ -899,8 +1054,332 @@ function buildTree(asiCaps, carCount = 36) {{
             "applyManagerStatusToRoster(finalMgrStatus)",
             "wireRosterSelection",
             "state.lastSelectedKey = null",
+            "ViewportThumbQueue",
+            "PersistentThumbCache",
+            "ddsFileToBlob",
+            "getCarFile",
         ):
             self.assertIn(needle, app_text)
+
+    def test_bundle_copies_thumb_worker_and_queue_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "web-dist"
+            missing = root / "missing"
+            self.bundle.build_bundle(
+                out_dir,
+                version="v0.5.0",
+                asi=missing / "dsfcars.asi",
+                accel_so=missing / "dsff_accel.so",
+                xma_dir=missing / "xma",
+                web_dir=REPO / "web",
+                require_all=False,
+            )
+            for name in ("dds-decode.js", "thumb-worker.js", "thumb-queue.js", "fs-bridge.js", "app.js"):
+                self.assertTrue((out_dir / name).is_file(), f"missing bundled web/{name}")
+
+    def test_fs_bridge_get_car_file_caching_and_invalidation(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource, FileListGameSource }} from {json.dumps(fs_bridge_url)};
+
+function makeFileHandle(name, content) {{
+  let data = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  return {{
+    kind: "file",
+    name,
+    async getFile() {{ return new File([data], name, {{ lastModified: 1700000000000 }}); }},
+    async createWritable() {{
+      return {{
+        async write(next) {{
+          data = typeof next === "string" ? new TextEncoder().encode(next) : new Uint8Array(next);
+        }},
+        async close() {{}},
+      }};
+    }},
+  }};
+}}
+
+function makeDirHandle(name, initialChildren = {{}}, counters = {{ dirLookups: 0, entriesScans: 0 }}) {{
+  const map = new Map(Object.entries(initialChildren));
+  let stale = false;
+  return {{
+    kind: "directory",
+    name,
+    _map: map,
+    _markStale() {{ stale = true; }},
+    async getFileHandle(childName, opts = {{}}) {{
+      if (stale) throw new DOMException("stale", "NotFoundError");
+      let h = map.get(childName);
+      if (!h && opts.create) {{
+        h = makeFileHandle(childName, "");
+        map.set(childName, h);
+      }}
+      if (!h || h.kind !== "file") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async getDirectoryHandle(childName, opts = {{}}) {{
+      counters.dirLookups++;
+      if (stale) throw new DOMException("stale", "NotFoundError");
+      let h = map.get(childName);
+      if (!h && opts.create) {{
+        h = makeDirHandle(childName, {{}}, counters);
+        map.set(childName, h);
+      }}
+      if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async removeEntry(childName) {{
+      const h = map.get(childName);
+      if (h?._markStale) h._markStale();
+      map.delete(childName);
+    }},
+    async *entries() {{
+      counters.entriesScans++;
+      if (stale) throw new DOMException("stale", "NotFoundError");
+      for (const [k, v] of map.entries()) yield [k, v];
+    }},
+  }};
+}}
+
+// 1. DirectoryGameSource caches dsfcars/cars + per-car handles and avoids walking root repeatedly
+{{
+  const rootCounters = {{ dirLookups: 0, entriesScans: 0 }};
+  const carsCounters = {{ dirLookups: 0, entriesScans: 0 }};
+  const carA = makeDirHandle("forza.fh1.CAR_A", {{ "picture.dds": makeFileHandle("picture.dds", "DDS-A") }});
+  const carB = makeDirHandle("forza.fh1.CAR_B", {{ "picture.dds": makeFileHandle("picture.dds", "DDS-B") }});
+  const carsDir = makeDirHandle("cars", {{ "forza.fh1.CAR_A": carA, "forza.fh1.CAR_B": carB }}, carsCounters);
+  const dsfcarsDir = makeDirHandle("dsfcars", {{ cars: carsDir }}, rootCounters);
+  const root = makeDirHandle("Driver San Francisco", {{ dsfcars: dsfcarsDir }}, rootCounters);
+
+  const src = new DirectoryGameSource(root, "readwrite");
+  const fA1 = await src.getCarFile("forza.fh1.CAR_A", "picture.dds");
+  assert.equal(await fA1.text(), "DDS-A");
+  assert.equal(rootCounters.dirLookups, 2); // root->dsfcars, dsfcars->cars
+  assert.equal(carsCounters.dirLookups, 1); // cars->CAR_A
+
+  // Second read of CAR_A hits cached per-car handle: 0 root lookups, 0 cars lookups!
+  const fA2 = await src.getCarFile("forza.fh1.CAR_A", "picture.dds");
+  assert.equal(await fA2.text(), "DDS-A");
+  assert.equal(rootCounters.dirLookups, 2);
+  assert.equal(carsCounters.dirLookups, 1);
+
+  // Reading CAR_B reuses cached carsDir (0 extra root lookups, only 1 cars lookup)
+  const fB = await src.getCarFile("forza.fh1.CAR_B", "picture.dds");
+  assert.equal(await fB.text(), "DDS-B");
+  assert.equal(rootCounters.dirLookups, 2);
+  assert.equal(carsCounters.dirLookups, 2);
+
+  // Missing car and missing file return null cleanly
+  assert.equal(await src.getCarFile("forza.fh1.MISSING", "picture.dds"), null);
+  assert.equal(await src.getCarFile("forza.fh1.CAR_A", "missing.dds"), null);
+
+  // removeCarDir invalidates cached handle and removes the directory
+  await src.removeCarDir("forza.fh1.CAR_A");
+  assert.equal(await src.getCarFile("forza.fh1.CAR_A", "picture.dds"), null);
+
+  // writeFile creates a new car dir and caches it immediately
+  await src.writeFile("dsfcars/cars/forza.fh1.CAR_C/picture.dds", "DDS-C");
+  const beforeC = rootCounters.dirLookups;
+  const fC = await src.getCarFile("forza.fh1.CAR_C", "picture.dds");
+  assert.equal(await fC.text(), "DDS-C");
+  assert.equal(rootCounters.dirLookups, beforeC);
+
+  // External directory replacement (stale cached handle) invalidates and retries once from root
+  const freshCarB = makeDirHandle("forza.fh1.CAR_B", {{ "picture.dds": makeFileHandle("picture.dds", "DDS-B-NEW") }});
+  carB._markStale();
+  carsDir._map.set("forza.fh1.CAR_B", freshCarB);
+  const fBNew = await src.getCarFile("forza.fh1.CAR_B", "picture.dds");
+  assert.equal(await fBNew.text(), "DDS-B-NEW");
+}}
+
+// 2. collectWorkerFiles pre-seeds per-car handles so getCarFile does 0 directory walks
+{{
+  const rootCounters = {{ dirLookups: 0, entriesScans: 0 }};
+  const carsCounters = {{ dirLookups: 0, entriesScans: 0 }};
+  const car0 = makeDirHandle("forza.fh1.CAR_0", {{
+    "car.json": makeFileHandle("car.json", '{{}}'),
+    "picture.dds": makeFileHandle("picture.dds", "DDS-0"),
+  }});
+  const carsDir = makeDirHandle("cars", {{ "forza.fh1.CAR_0": car0 }}, carsCounters);
+  const root = makeDirHandle("DSF", {{
+    dsfcars: makeDirHandle("dsfcars", {{ cars: carsDir }}, rootCounters),
+  }}, rootCounters);
+  const src = new DirectoryGameSource(root, "readwrite");
+  await src.collectWorkerFiles({{ includeCarImages: false }});
+  const rootBefore = rootCounters.dirLookups;
+  const carsBefore = carsCounters.dirLookups;
+  const pic = await src.getCarFile("forza.fh1.CAR_0", "picture.dds");
+  assert.equal(await pic.text(), "DDS-0");
+  assert.equal(rootCounters.dirLookups, rootBefore);
+  assert.equal(carsCounters.dirLookups, carsBefore);
+}}
+
+// 3. FileListGameSource.getCarFile works case-insensitively and handles missing cars
+{{
+  const mkFile = (rel, txt) => {{
+    const f = new File([txt], rel.split("/").pop());
+    Object.defineProperty(f, "webkitRelativePath", {{ value: `DSF/${{rel}}` }});
+    return f;
+  }};
+  const src = new FileListGameSource([
+    mkFile("dsfcars/cars/forza.fh1.CAR_00/picture.dds", "DDS-LIST"),
+  ]);
+  const hit = await src.getCarFile("FORZA.FH1.CAR_00", "PICTURE.DDS");
+  assert.equal(await hit.text(), "DDS-LIST");
+  assert.equal(await src.getCarFile("forza.fh1.NOPE", "picture.dds"), null);
+  await assert.rejects(() => src.removeCarDir("forza.fh1.CAR_00"), /read-only/i);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_viewport_thumb_queue_and_persistent_cache(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        queue_url = (REPO / "web" / "thumb-queue.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  PersistentThumbCache,
+  THUMB_CACHE_NAME,
+  ViewportThumbQueue,
+}} from {json.dumps(queue_url)};
+
+// --- 1. ViewportThumbQueue: visible prioritized strictly ahead of off-screen + fast-scroll drop ---
+{{
+  const started = [];
+  const gates = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const q = new ViewportThumbQueue({{
+    concurrency: 2,
+    load: (key) => {{
+      started.push(key);
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      return new Promise((resolve) => {{
+        gates.set(key, () => {{
+          inFlight--;
+          resolve();
+        }});
+      }});
+    }},
+  }});
+
+  // Enqueue off-screen first, then visible in the same turn -> visible MUST start first
+  q.enqueueOffscreen("off-1");
+  q.enqueueOffscreen("off-2");
+  q.markVisible("vis-1");
+  q.markVisible("vis-2");
+  q.markVisible("vis-3");
+  q.markVisible("vis-4");
+  // Fast scroll: vis-3 and vis-4 scroll out before starting; new visible vis-99 enters
+  q.markHidden("vis-3");
+  q.markHidden("vis-4");
+  q.markVisible("vis-99");
+
+  await Promise.resolve(); // allow microtask drain
+  assert.deepEqual(started, ["vis-1", "vis-2"]);
+  assert.equal(maxInFlight, 2);
+
+  // Finish vis-1 -> vis-99 starts (vis-3 & vis-4 were dropped, off-1 & off-2 still behind visible!)
+  gates.get("vis-1")();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(started, ["vis-1", "vis-2", "vis-99"]);
+
+  // Finish vis-2 and vis-99 -> off-1 and off-2 finally drain
+  gates.get("vis-2")();
+  gates.get("vis-99")();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(started, ["vis-1", "vis-2", "vis-99", "off-1", "off-2"]);
+  assert.equal(maxInFlight, 2);
+  gates.get("off-1")();
+  gates.get("off-2")();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(q.activeCount, 0);
+
+  // clear() advances generation and allows re-enqueuing same key immediately even if old run is still active
+  const seenGens = [];
+  let releaseOld = null;
+  const q2 = new ViewportThumbQueue({{
+    concurrency: 2,
+    load: (key, gen) => {{
+      seenGens.push([key, gen]);
+      if (gen === 0) return new Promise((r) => {{ releaseOld = r; }});
+    }},
+  }});
+  q2.markVisible("car-1");
+  await Promise.resolve();
+  assert.deepEqual(seenGens, [["car-1", 0]]);
+  q2.clear();
+  q2.markVisible("car-1");
+  await Promise.resolve();
+  assert.deepEqual(seenGens, [["car-1", 0], ["car-1", 1]]);
+  releaseOld();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(q2.activeCount, 0);
+}}
+
+// --- 2. PersistentThumbCache: hit, stamp invalidation, overwrite, delete, folder scoping, error safety ---
+{{
+  const buckets = new Map();
+  const fakeCaches = {{
+    async open(name) {{
+      if (!buckets.has(name)) buckets.set(name, new Map());
+      const map = buckets.get(name);
+      return {{
+        async match(url) {{ return map.get(url) ?? undefined; }},
+        async put(url, res) {{ map.set(url, res); }},
+        async delete(url) {{ return map.delete(url); }},
+      }};
+    }},
+    async delete(name) {{ return buckets.delete(name); }},
+  }};
+
+  const cache = new PersistentThumbCache({{ cachesApi: fakeCaches, origin: "https://example.test" }});
+  const blob1 = new Blob([new Uint8Array([1, 2, 3, 4])], {{ type: "image/webp" }});
+  assert.equal(await cache.put("readwrite:DSF", "forza.fh1.A", "100:1000", blob1), true);
+  assert.equal(buckets.has(THUMB_CACHE_NAME), true);
+
+  // Matching stamp -> cache hit
+  const hit = await cache.get("readwrite:DSF", "forza.fh1.A", "100:1000");
+  assert.ok(hit);
+  assert.equal(hit.type, "image/webp");
+  assert.deepEqual(Array.from(new Uint8Array(await hit.arrayBuffer())), [1, 2, 3, 4]);
+
+  // Different folder scope -> miss
+  assert.equal(await cache.get("readwrite:OtherDSF", "forza.fh1.A", "100:1000"), null);
+
+  // Changed stamp (rebuilt car) -> miss, and put overwrites in place without leaking old keys
+  assert.equal(await cache.get("readwrite:DSF", "forza.fh1.A", "104:2000"), null);
+  const blob2 = new Blob([new Uint8Array([9, 8, 7])], {{ type: "image/webp" }});
+  assert.equal(await cache.put("readwrite:DSF", "forza.fh1.A", "104:2000", blob2), true);
+  assert.equal(buckets.get(THUMB_CACHE_NAME).size, 1);
+  const hit2 = await cache.get("readwrite:DSF", "forza.fh1.A", "104:2000");
+  assert.deepEqual(Array.from(new Uint8Array(await hit2.arrayBuffer())), [9, 8, 7]);
+
+  // Delete evicts removed car
+  assert.equal(await cache.delete("readwrite:DSF", "forza.fh1.A"), true);
+  assert.equal(await cache.get("readwrite:DSF", "forza.fh1.A", "104:2000"), null);
+
+  // Restricted/throwing caches API never throws
+  const broken = new PersistentThumbCache({{
+    cachesApi: {{ async open() {{ throw new Error("SecurityError"); }} }},
+  }});
+  assert.equal(await broken.get("s", "k", "1:1"), null);
+  assert.equal(await broken.put("s", "k", "1:1", blob1), false);
+  assert.equal(await broken.delete("s", "k"), false);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
     def test_roster_selection_range_and_dom_interactions(self) -> None:
         node = shutil.which("node")

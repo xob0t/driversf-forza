@@ -28,7 +28,8 @@ import {
   checkPluginCapabilitiesForRequires,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
-import { ddsFileToObjectUrl } from "./dds-decode.js";
+import { ddsFileToBlob, terminateThumbWorkers } from "./dds-decode.js";
+import { PersistentThumbCache, ViewportThumbQueue } from "./thumb-queue.js";
 import { wireRosterSelection } from "./roster-selection.js";
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
@@ -474,6 +475,8 @@ async function runOperation(task) {
 }
 
 async function rescan() {
+  state.gameSource?.invalidateCarHandleCache?.();
+  clearCarThumbs();
   const [checklist, autoForza] = await Promise.all([
     runRuntimeChecklist(),
     state.gameSource.scanForzaSources(),
@@ -503,8 +506,8 @@ function clearCarThumbs() {
     if (entry?.url) URL.revokeObjectURL(entry.url);
   }
   state.carThumbs.clear();
-  thumbQueue.length = 0;
-  thumbPending.clear();
+  thumbQueue.clear();
+  if (thumbObserver) thumbObserver.disconnect();
 }
 
 async function onGameSourceSelected(gameSource) {
@@ -908,21 +911,46 @@ function statusBadgeHtml(car) {
 
 // --- Lazy DXT5 thumbnail loader for installed cars ------------------------------------------
 
-const thumbQueue = [];
-const thumbPending = new Set();
-let thumbActive = 0;
-const THUMB_CONCURRENCY = 4;
+const THUMB_CONCURRENCY = 8;
+const thumbCache = new PersistentThumbCache();
+const thumbQueue = new ViewportThumbQueue({
+  concurrency: THUMB_CONCURRENCY,
+  load: (key, gen) => loadCarThumb(key, gen),
+});
+
+function thumbFolderScope(gs = state.gameSource) {
+  if (!gs) return "default";
+  return `${gs.mode || "readonly"}:${gs.name || "default"}`;
+}
+
+function unobserveThumbSlots(key) {
+  if (!thumbObserver) return;
+  for (const slot of dom.rosterView.querySelectorAll(`.car-thumb-slot[data-thumb-key="${CSS.escape(key)}"]`)) {
+    thumbObserver.unobserve(slot);
+  }
+}
 
 const thumbObserver =
   typeof IntersectionObserver !== "undefined"
     ? new IntersectionObserver(
         entries => {
           for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
             const slot = entry.target;
-            thumbObserver.unobserve(slot);
             const key = slot.dataset.thumbKey;
-            if (key) enqueueCarThumb(key);
+            if (!key) continue;
+            if (entry.isIntersecting) {
+              const cached = state.carThumbs.get(key);
+              if (cached?.url) {
+                applyThumbToDom(key, cached.url);
+                thumbObserver.unobserve(slot);
+              } else if (cached?.missing) {
+                thumbObserver.unobserve(slot);
+              } else {
+                thumbQueue.markVisible(key);
+              }
+            } else {
+              thumbQueue.markHidden(key);
+            }
           }
         },
         { rootMargin: "320px 0px" },
@@ -931,6 +959,7 @@ const thumbObserver =
 
 function applyThumbToDom(key, url) {
   for (const slot of dom.rosterView.querySelectorAll(`.car-thumb-slot[data-thumb-key="${CSS.escape(key)}"]`)) {
+    if (thumbObserver) thumbObserver.unobserve(slot);
     const existing = slot.querySelector("img.car-thumb-img");
     if (existing && existing.src === url) continue;
     const img = document.createElement("img");
@@ -944,52 +973,42 @@ function applyThumbToDom(key, url) {
   }
 }
 
-function enqueueCarThumb(key) {
-  const cached = state.carThumbs.get(key);
-  if (cached?.url) {
-    applyThumbToDom(key, cached.url);
-    return;
-  }
-  if (cached?.missing || thumbPending.has(key)) return;
-  thumbPending.add(key);
-  thumbQueue.push(key);
-  drainThumbQueue();
-}
-
-function drainThumbQueue() {
-  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length > 0) {
-    const key = thumbQueue.shift();
-    thumbActive++;
-    loadCarThumb(key)
-      .catch(() => {})
-      .finally(() => {
-        thumbActive--;
-        thumbPending.delete(key);
-        drainThumbQueue();
-      });
-  }
-}
-
-async function loadCarThumb(key) {
+async function loadCarThumb(key, gen) {
   const gs = state.gameSource;
   if (!gs) return;
-  const file = await gs.getFile(`dsfcars/cars/${key}/picture.dds`);
+  const file =
+    typeof gs.getCarFile === "function"
+      ? await gs.getCarFile(key, "picture.dds")
+      : await gs.getFile(`dsfcars/cars/${key}/picture.dds`);
+  if (state.gameSource !== gs || gen !== thumbQueue.generation) return;
+
+  const scope = thumbFolderScope(gs);
   if (!file) {
     state.carThumbs.set(key, { stamp: "none", missing: true });
+    unobserveThumbSlots(key);
+    thumbCache.delete(scope, key).catch(() => {});
     return;
   }
+
   const stamp = `${file.size}:${file.lastModified}`;
   const prev = state.carThumbs.get(key);
   if (prev?.stamp === stamp && prev.url) {
     applyThumbToDom(key, prev.url);
     return;
   }
-  const url = await ddsFileToObjectUrl(file);
-  if (state.gameSource !== gs) {
-    URL.revokeObjectURL(url);
-    return;
+
+  let blob = await thumbCache.get(scope, key, stamp);
+  if (state.gameSource !== gs || gen !== thumbQueue.generation) return;
+
+  if (!blob) {
+    blob = await ddsFileToBlob(file);
+    if (state.gameSource !== gs || gen !== thumbQueue.generation) return;
+    thumbCache.put(scope, key, stamp, blob).catch(() => {});
   }
-  if (prev?.url) URL.revokeObjectURL(prev.url);
+
+  const url = URL.createObjectURL(blob);
+  const current = state.carThumbs.get(key);
+  if (current?.url) URL.revokeObjectURL(current.url);
   state.carThumbs.set(key, { stamp, url });
   applyThumbToDom(key, url);
 }
@@ -1003,7 +1022,7 @@ function observeThumbSlots() {
       applyThumbToDom(key, cached.url);
     } else if (!cached?.missing) {
       if (thumbObserver) thumbObserver.observe(slot);
-      else enqueueCarThumb(key);
+      else thumbQueue.enqueueOffscreen(key);
     }
   }
 }
@@ -1054,6 +1073,7 @@ function renderRosterTable() {
   dom.rosterGrid.hidden = !isGrid;
   dom.rosterTable.hidden = isGrid;
   if (thumbObserver) thumbObserver.disconnect();
+  thumbQueue.clear();
 
   const emptyHint = state.roster.length
     ? "No cars match your filters."
@@ -1225,8 +1245,12 @@ function applyManagerStatusToRoster(status) {
       nextRoster.push(row);
     } else {
       const cachedThumb = state.carThumbs.get(row.key);
-      if (cachedThumb?.url) URL.revokeObjectURL(cachedThumb.url);
-      state.carThumbs.delete(row.key);
+      if (row.installed || cachedThumb) {
+        if (cachedThumb?.url) URL.revokeObjectURL(cachedThumb.url);
+        state.carThumbs.delete(row.key);
+        thumbQueue.cancel(row.key);
+        thumbCache.delete(thumbFolderScope(), row.key).catch(() => {});
+      }
       if (!row.on_disc) {
         state.selectedKeys.delete(row.key);
         if (state.lastSelectedKey === row.key) state.lastSelectedKey = null;
@@ -1388,7 +1412,15 @@ function appendBuildCard(res) {
       const prev = state.carThumbs.get(res.key);
       if (prev?.url) URL.revokeObjectURL(prev.url);
       state.carThumbs.set(res.key, { stamp: `built:${Date.now()}`, url: URL.createObjectURL(blob) });
+      thumbQueue.cancel(res.key);
+      thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
     }
+  } else if (res.ok && res.key) {
+    const prev = state.carThumbs.get(res.key);
+    if (prev?.url) URL.revokeObjectURL(prev.url);
+    state.carThumbs.delete(res.key);
+    thumbQueue.cancel(res.key);
+    thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
   }
 
   const sizeText = res.dsfcar_bytes ? formatBytes(res.dsfcar_bytes.byteLength) : "";
@@ -1958,7 +1990,10 @@ function wireEvents() {
         const root = await navigator.storage.getDirectory();
         await root.removeEntry("dsfforza-web-cache-v1", { recursive: true }).catch(() => {});
       }
-      showBanner(dom.globalBanner, "Cleared browser OPFS shared cache.", "ok");
+      await thumbCache.clearAll();
+      clearCarThumbs();
+      if (state.gameSource && state.roster.length) renderRosterTable();
+      showBanner(dom.globalBanner, "Cleared browser OPFS shared cache and thumbnail cache.", "ok");
     } catch (err) {
       showBanner(dom.globalBanner, `Could not clear cache: ${err.message}`, "err");
     }
@@ -2078,6 +2113,10 @@ function wireEvents() {
     if (state.overlayBlob) {
       triggerDownload(state.overlayBlob, "dsfcars-overlay.zip");
     }
+  });
+
+  window.addEventListener("pagehide", () => {
+    terminateThumbWorkers();
   });
 }
 
