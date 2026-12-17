@@ -474,6 +474,93 @@ assert.deepEqual(Buffer.from(d1.rgba), Buffer.from({json.dumps(py_rgba1.hex())},
             )
             self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
+    def test_fs_bridge_persists_game_and_forza_handles(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+
+const store = new Map();
+globalThis.indexedDB = {{
+  open() {{
+    const req = {{ result: null, onupgradeneeded: null, onsuccess: null, onerror: null }};
+    queueMicrotask(() => {{
+      const db = {{
+        objectStoreNames: {{ contains: () => true }},
+        createObjectStore() {{}},
+        transaction() {{
+          const tx = {{ oncomplete: null, onerror: null }};
+          return {{
+            set oncomplete(fn) {{ tx.oncomplete = fn; }},
+            get oncomplete() {{ return tx.oncomplete; }},
+            set onerror(fn) {{ tx.onerror = fn; }},
+            objectStore() {{
+              return {{
+                get(k) {{
+                  const r = {{ result: store.get(k), onsuccess: null, onerror: null }};
+                  queueMicrotask(() => r.onsuccess?.());
+                  return r;
+                }},
+                put(v, k) {{
+                  store.set(k, v);
+                  queueMicrotask(() => tx.oncomplete?.());
+                }},
+                delete(k) {{
+                  store.delete(k);
+                  queueMicrotask(() => tx.oncomplete?.());
+                }},
+              }};
+            }},
+          }};
+        }},
+      }};
+      req.result = db;
+      req.onsuccess?.();
+    }});
+    return req;
+  }},
+}};
+
+const mod = await import({json.dumps(fs_bridge_url)});
+
+const mkHandle = (id, name, perm = "prompt") => ({{
+  id,
+  name,
+  async isSameEntry(other) {{ return other?.id === id; }},
+  async queryPermission() {{ return perm; }},
+  async requestPermission() {{ return perm === "denied" ? "denied" : "granted"; }},
+}});
+
+const gameH = mkHandle("g1", "Driver San Francisco", "granted");
+assert.equal(await mod.saveGameHandle(gameH), true);
+const loadedGame = await mod.loadGameHandle();
+assert.equal(loadedGame.name, "Driver San Francisco");
+assert.equal(loadedGame.handle.id, "g1");
+assert.equal(await mod.queryHandlePermission(loadedGame.handle, "readwrite"), "granted");
+
+const forza1 = mkHandle("f1", "ForzaISOs", "prompt");
+const forza1Dup = mkHandle("f1", "ForzaISOs", "granted");
+const forza2 = mkHandle("f2", "FM4_DLC", "denied");
+await mod.addSavedForzaHandle(forza1);
+await mod.addSavedForzaHandle(forza2);
+await mod.addSavedForzaHandle(forza1Dup);
+
+const savedForza = await mod.loadSavedForzaHandles();
+assert.equal(savedForza.length, 2);
+assert.deepEqual(savedForza.map((x) => x.name), ["FM4_DLC", "ForzaISOs"]);
+assert.equal(await mod.requestHandlePermission(forza1, "read"), true);
+assert.equal(await mod.requestHandlePermission(forza2, "read"), false);
+
+await mod.clearSavedForzaHandles();
+assert.deepEqual(await mod.loadSavedForzaHandles(), []);
+await mod.clearGameHandle();
+assert.equal(await mod.loadGameHandle(), null);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

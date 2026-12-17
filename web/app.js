@@ -2,13 +2,23 @@
 
 import {
   FileListGameSource,
+  addSavedForzaHandle,
   buildStoredZipBlob,
+  clearGameHandle,
+  clearSavedForzaHandles,
   formatBytes,
   hasDirectoryPicker,
+  loadGameHandle,
+  loadSavedForzaHandles,
+  openGameSourceFromHandle,
   pickExternalForzaDirectory,
   pickGameDirectory,
   probePickedForzaFiles,
+  queryHandlePermission,
   readStoredZip,
+  requestHandlePermission,
+  saveGameHandle,
+  scanForzaDirectoryHandle,
   triggerDownload,
 } from "./fs-bridge.js";
 import {
@@ -94,6 +104,8 @@ const state = {
   gameSource: null,
   autoForza: [], // discovered inside game folder
   externalForza: [], // user-added external folder/files
+  savedGameRec: null, // { handle, name } persisted in IndexedDB
+  pendingForzaHandles: [], // saved Forza handles awaiting read permission
   checklist: null,
   roster: [],
   filteredRoster: [],
@@ -136,6 +148,15 @@ const dom = {
 
   inputReadonlyGame: $("input-readonly-game"),
   inputForzaDir: $("input-forza-dir"),
+  savedResume: $("saved-resume"),
+  btnReopenSaved: $("btn-reopen-saved"),
+  btnReopenSavedLabel: $("btn-reopen-saved-label"),
+  savedResumeMeta: $("saved-resume-meta"),
+  forgetSavedSep: $("forget-saved-sep"),
+  btnForgetSaved: $("btn-forget-saved"),
+  btnReconnectForza: $("btn-reconnect-forza"),
+  btnReconnectForzaMenu: $("btn-reconnect-forza-menu"),
+  btnAlertAddForza: $("btn-alert-add-forza"),
   btnRescan: $("btn-rescan"),
   btnClearForza: $("btn-clear-forza"),
   modeBadge: $("mode-badge"),
@@ -363,12 +384,41 @@ async function getDiscoveryWorker() {
 
 // --- Step 1: Game folder & Forza sources ----------------------------------------------------
 
+function updateSavedControls() {
+  const hasSavedGame = Boolean(state.savedGameRec?.handle);
+  const pendingForza = state.pendingForzaHandles;
+  dom.savedResume.hidden = !hasSavedGame;
+  dom.forgetSavedSep.hidden = !hasSavedGame && !pendingForza.length;
+  dom.btnForgetSaved.hidden = !hasSavedGame && !pendingForza.length;
+  if (hasSavedGame) {
+    dom.btnReopenSavedLabel.textContent = `Reopen ${state.savedGameRec.name}`;
+    if (pendingForza.length === 1) {
+      dom.savedResumeMeta.textContent = `Includes saved Forza folder: ${pendingForza[0].name}`;
+    } else if (pendingForza.length > 1) {
+      dom.savedResumeMeta.textContent = `Includes ${pendingForza.length} saved Forza folders`;
+    } else {
+      dom.savedResumeMeta.textContent = "Last used Driver: San Francisco folder";
+    }
+  }
+
+  const hasPendingForza = pendingForza.length > 0;
+  const reconnectLabel = pendingForza.length === 1
+    ? `Reconnect ${pendingForza[0].name}`
+    : `Reconnect ${pendingForza.length} saved Forza folders`;
+  dom.btnReconnectForza.hidden = !hasPendingForza;
+  dom.btnReconnectForza.textContent = reconnectLabel;
+  dom.btnAlertAddForza.className = hasPendingForza ? "" : "primary";
+  dom.btnReconnectForzaMenu.hidden = !hasPendingForza;
+  dom.btnReconnectForzaMenu.textContent = reconnectLabel;
+}
+
 function renderSources(result) {
   const gs = state.gameSource;
   const files = allForzaFiles();
   $("welcome").hidden = Boolean(gs);
   $("workspace").hidden = !gs;
   document.querySelector(".connections").hidden = !gs;
+  updateSavedControls();
   if (!gs) {
     $("pending-files").textContent = files.length
       ? `${files.length} Forza file${files.length === 1 ? "" : "s"} added. Open your game folder to continue.`
@@ -390,7 +440,7 @@ function renderSources(result) {
   $("sources").classList.toggle("warn", files.length === 0);
   dom.alertForza.hidden = files.length > 0;
   dom.forzaCount.textContent = String(files.length);
-  dom.btnClearForza.hidden = !state.externalForza.length;
+  dom.btnClearForza.hidden = !state.externalForza.length && !state.pendingForzaHandles.length;
   dom.forzaList.innerHTML = files.map(f =>
     `<li>${escapeHtml(f.name)}
       <span class="src-meta">${formatBytes(f.size)} · ${f.kind === "stfs" ? "STFS" : "XISO"} · ${escapeHtml(f.origin)}</span>
@@ -1597,6 +1647,78 @@ function addSources(files) {
 
 const compactFilters = window.matchMedia("(max-width: 1020px)");
 
+async function reconnectPendingForza({ requestPermission = true } = {}) {
+  if (!state.pendingForzaHandles.length) return 0;
+  const remaining = [];
+  const addedFiles = [];
+  for (const rec of state.pendingForzaHandles) {
+    const perm = await queryHandlePermission(rec.handle, "read");
+    let granted = perm === "granted";
+    if (!granted && requestPermission) {
+      granted = await requestHandlePermission(rec.handle, "read");
+    }
+    if (granted) {
+      try {
+        const scanned = await scanForzaDirectoryHandle(rec.handle);
+        addedFiles.push(...scanned);
+      } catch (err) {
+        appendLog(`[forza] Could not read saved folder ${rec.name}: ${err.message}`);
+        remaining.push(rec);
+      }
+    } else {
+      remaining.push(rec);
+    }
+  }
+  state.pendingForzaHandles = remaining;
+  if (addedFiles.length) {
+    state.externalForza.push(...addedFiles);
+  }
+  renderSources();
+  return addedFiles.length;
+}
+
+async function restoreSavedFoldersOnBoot() {
+  if (!hasDirectoryPicker()) return;
+  const [savedGame, savedForza] = await Promise.all([loadGameHandle(), loadSavedForzaHandles()]);
+  state.savedGameRec = savedGame;
+
+  // Auto-scan any saved Forza folders that already have granted read permission.
+  const stillPending = [];
+  for (const rec of savedForza) {
+    if ((await queryHandlePermission(rec.handle, "read")) === "granted") {
+      try {
+        const scanned = await scanForzaDirectoryHandle(rec.handle);
+        state.externalForza.push(...scanned);
+      } catch {
+        stillPending.push(rec);
+      }
+    } else {
+      stillPending.push(rec);
+    }
+  }
+  state.pendingForzaHandles = stillPending;
+  renderSources();
+
+  // If the browser still holds readwrite permission for the last game folder, reopen automatically.
+  if (savedGame && (await queryHandlePermission(savedGame.handle, "readwrite")) === "granted") {
+    await runOperation(() => onGameSourceSelected(openGameSourceFromHandle(savedGame.handle)));
+  }
+}
+
+async function reopenSavedSession() {
+  const rec = state.savedGameRec;
+  if (!rec?.handle) return;
+  const perm = await queryHandlePermission(rec.handle, "readwrite");
+  const granted = perm === "granted" || (await requestHandlePermission(rec.handle, "readwrite"));
+  if (!granted) {
+    showBanner(dom.pickerFallback, `Permission was not granted for "${rec.name}". Click Reopen again or choose a folder.`, "warn");
+    return;
+  }
+  // Also request permission for any saved Forza folders while we have a user gesture.
+  await reconnectPendingForza({ requestPermission: true });
+  await runOperation(() => onGameSourceSelected(openGameSourceFromHandle(rec.handle)));
+}
+
 function wireEvents() {
   dom.workerCount.value = String(Math.min(Math.max(1, (navigator.hardwareConcurrency || 4) - 1), 4));
   dom.workerCount.addEventListener("change", updateBuildButton);
@@ -1635,9 +1757,15 @@ function wireEvents() {
         dom.inputReadonlyGame.click();
         return;
       }
-      const { source, fallbackReason } = await pickGameDirectory();
+      const { source, handle, fallbackReason } = await pickGameDirectory();
       if (fallbackReason) showBanner(dom.pickerFallback, fallbackReason, "warn");
-      if (source) await runOperation(() => onGameSourceSelected(source));
+      if (source) {
+        if (handle) {
+          await saveGameHandle(handle);
+          state.savedGameRec = { handle, name: handle.name || source.name };
+        }
+        await runOperation(() => onGameSourceSelected(source));
+      }
     });
   }
   for (const button of document.querySelectorAll("[data-readonly]")) {
@@ -1650,6 +1778,22 @@ function wireEvents() {
     runOperation(() => onGameSourceSelected(source));
   });
 
+  dom.btnReopenSaved.addEventListener("click", () => {
+    reopenSavedSession().catch(err => showBanner(dom.pickerFallback, err.message, "err"));
+  });
+  dom.btnForgetSaved.addEventListener("click", async () => {
+    await Promise.all([clearGameHandle(), clearSavedForzaHandles()]);
+    state.savedGameRec = null;
+    state.pendingForzaHandles = [];
+    state.externalForza = [];
+    renderSources();
+  });
+  for (const btn of [dom.btnReconnectForza, dom.btnReconnectForzaMenu]) {
+    btn.addEventListener("click", () => runOperation(async () => {
+      const added = await reconnectPendingForza({ requestPermission: true });
+      if (added > 0 && state.checklist?.gameValid) await runDiscover();
+    }));
+  }
   for (const button of document.querySelectorAll("[data-add-forza]")) {
     button.addEventListener("click", () => {
       if (!hasDirectoryPicker()) {
@@ -1658,7 +1802,26 @@ function wireEvents() {
       }
       runOperation(async () => {
         const res = await pickExternalForzaDirectory();
-        if (!res.cancelled && !res.unsupported) await addSources(res.files);
+        if (!res.cancelled && !res.unsupported) {
+          if (res.handle) {
+            await addSavedForzaHandle(res.handle);
+            // Drop any matching entry from pendingForzaHandles now that it's actively loaded.
+            const kept = [];
+            for (const rec of state.pendingForzaHandles) {
+              let same = false;
+              try {
+                same = typeof rec.handle.isSameEntry === "function"
+                  ? await rec.handle.isSameEntry(res.handle)
+                  : rec.name === res.handle.name;
+              } catch {
+                same = rec.name === res.handle.name;
+              }
+              if (!same) kept.push(rec);
+            }
+            state.pendingForzaHandles = kept;
+          }
+          await addSources(res.files);
+        }
       });
     });
   }
@@ -1671,6 +1834,8 @@ function wireEvents() {
   });
   dom.btnClearForza.addEventListener("click", () => runOperation(async () => {
     state.externalForza = [];
+    state.pendingForzaHandles = [];
+    await clearSavedForzaHandles();
     renderSources();
     if (state.checklist?.gameValid) await runDiscover();
   }));
@@ -1824,3 +1989,4 @@ function wireEvents() {
 
 await loadManifest();
 wireEvents();
+await restoreSavedFoldersOnBoot();

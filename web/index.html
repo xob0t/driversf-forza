@@ -52,6 +52,7 @@
             <strong>Forza files (<span id="forza-count"></span>)</strong>
             <p id="disc-list"></p>
             <ul id="forza-list"></ul>
+            <button id="btn-reconnect-forza-menu" hidden>Reconnect saved Forza folder</button>
             <button id="btn-rescan">Rescan sources and cars</button>
             <button id="btn-clear-forza">Clear external files</button>
           </div>
@@ -150,6 +151,13 @@
         </svg>
         <h1>Forza Car Builder</h1>
         <p class="intro">Bring Forza Horizon and Motorsport&nbsp;4 cars to Driver: San Francisco.</p>
+        <div id="saved-resume" class="saved-resume" hidden>
+          <button id="btn-reopen-saved" class="primary" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
+            <span id="btn-reopen-saved-label">Reopen last folder</span>
+          </button>
+          <p id="saved-resume-meta"></p>
+        </div>
         <button id="btn-open-game" class="primary" data-open-game>
           <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
           Open Driver: San Francisco Folder
@@ -160,6 +168,8 @@
           </button>
           <span aria-hidden="true">·</span>
           <button class="link" data-add-forza>Add Forza folder</button>
+          <span id="forget-saved-sep" aria-hidden="true" hidden>·</span>
+          <button id="btn-forget-saved" class="link" type="button" hidden>Forget saved folders</button>
         </div>
         <div id="pending-files" role="status"></div>
         <p class="tip">Drop Forza ISOs in <code>dsfcars\sources\</code> or add them anytime<span>Runs locally in your browser</span></p>
@@ -199,7 +209,8 @@
               <p>Add a folder with Forza Horizon or Motorsport 4 <code>.iso</code> / DLC files (or place them in <code>dsfcars\sources\</code>) to browse and build cars.</p>
             </div>
             <div class="callout-actions">
-              <button type="button" class="primary" data-add-forza>
+              <button id="btn-reconnect-forza" type="button" class="primary" hidden>Reconnect saved folder</button>
+              <button type="button" class="primary" id="btn-alert-add-forza" data-add-forza>
                 <svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza folder
               </button>
             </div>
