@@ -1221,10 +1221,10 @@ def _iter_fragments(
     """Yield `(k, w, t)` fragment chunks for every pixel centre `(x + 0.5, y + 0.5)` inside
     a screen triangle `(T, 3)`. Triangles are cut into power-of-two tiles up to `TILE` pixels;
     1x1 tiles take a direct 1D path without 3D broadcasting."""
-    x0 = np.clip(np.ceil(sx.min(axis=1) - 0.5), 0, width).astype(np.int64)
-    x1 = np.clip(np.floor(sx.max(axis=1) - 0.5) + 1, 0, width).astype(np.int64)
-    y0 = np.clip(np.ceil(sy.min(axis=1) - 0.5), 0, height).astype(np.int64)
-    y1 = np.clip(np.floor(sy.max(axis=1) - 0.5) + 1, 0, height).astype(np.int64)
+    x0 = np.clip(np.ceil(sx.min(axis=1) - 0.5), 0, width).astype(np.intp)
+    x1 = np.clip(np.floor(sx.max(axis=1) - 0.5) + 1, 0, width).astype(np.intp)
+    y0 = np.clip(np.ceil(sy.min(axis=1) - 0.5), 0, height).astype(np.intp)
+    y1 = np.clip(np.floor(sy.max(axis=1) - 0.5) + 1, 0, height).astype(np.intp)
     area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
     drawn = np.flatnonzero((x0 < x1) & (y0 < y1) & (np.abs(area) > 1e-12))
     if not len(drawn):
@@ -1247,13 +1247,13 @@ def _iter_fragments(
                 continue
             count = nx[sel] * ny[sel]
             item = np.repeat(drawn[sel], count)
-            local = np.arange(len(item), dtype=np.int64) - np.repeat(np.cumsum(count) - count, count)
+            local = np.arange(len(item), dtype=np.intp) - np.repeat(np.cumsum(count) - count, count)
             item_nx = np.repeat(nx[sel], count)
             item_x = x0[item] + (local % item_nx) * side_w
             item_y = y0[item] + (local // item_nx) * side_h
             step = max(1, chunk // (side_w * side_h))
-            cols = np.arange(side_w, dtype=np.int64)[:, None]
-            rows = np.arange(side_h, dtype=np.int64)[:, None]
+            cols = np.arange(side_w, dtype=np.intp)[:, None]
+            rows = np.arange(side_h, dtype=np.intp)[:, None]
             for start in range(0, len(item), step):
                 t = item[start : start + step]
                 x = cols + item_x[start : start + step]  # (side_w, n)
@@ -1779,7 +1779,7 @@ def _peel_modl_ordered(
         order = np.lexsort((st, sk))
         sk_s, st_s = sk[order], st[order]
         starts = np.flatnonzero(np.concatenate(([True], sk_s[1:] != sk_s[:-1])))
-        runs = np.diff(np.append(starts, len(sk_s)))
+        runs = np.diff(np.append(starts, np.intp(len(sk_s))))
         occ = np.arange(len(sk_s)) - np.repeat(starts, runs)
         for rank in range(int(occ.max()) + 1):
             m = occ == rank

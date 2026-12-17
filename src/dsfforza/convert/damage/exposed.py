@@ -222,7 +222,7 @@ def _samples_of(tris, step: float) -> tuple[np.ndarray, np.ndarray]:
         for pts in tris
     ]
     corners = np.array(tris, dtype=np.float64).reshape(-1, 3, 3)
-    ns = np.array(ns, dtype=np.int64)
+    ns = np.array(ns, dtype=np.intp)
     counts = (ns + 1) * (ns + 2) // 2
     start = np.cumsum(counts) - counts
     out = np.empty((int(counts.sum()), 3), dtype=np.float64)

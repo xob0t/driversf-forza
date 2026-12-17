@@ -560,7 +560,7 @@ class DamagePlan:
             ukeys, inv, found = self._vote_candidates(qkey[todo], lo_cols, hi_cols, rmax)
             if not found:
                 (undecided if rmax < VOTE_RINGS[-1] else slow).append(todo)
-                todo = np.concatenate(undecided) if undecided else np.empty(0, dtype=np.int64)
+                todo = np.concatenate(undecided) if undecided else np.empty(0, dtype=np.intp)
                 if not len(todo):
                     break
                 continue
@@ -570,7 +570,11 @@ class DamagePlan:
             # The points by cell, in chunks of about VOTE_CHUNK candidates.
             rows = np.argsort(inv, kind="stable")
             lens = cnt[inv[rows]]
-            ends = np.searchsorted(np.cumsum(lens), np.arange(VOTE_CHUNK, int(lens.sum()), VOTE_CHUNK))
+            total_cands = int(lens.sum(dtype=np.int64))
+            ends = np.searchsorted(
+                np.cumsum(lens, dtype=np.int64),
+                np.arange(VOTE_CHUNK, total_cands, VOTE_CHUNK, dtype=np.int64),
+            )
             for rs in np.split(rows, np.unique(ends)):
                 if not len(rs):
                     continue

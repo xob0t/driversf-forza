@@ -235,9 +235,9 @@ class Grid:
     def _ensure_arrays(self):
         if self._arrays is None:
             members = list(self.cells.values())
-            ccount = np.array([len(m) for m in members], dtype=np.int64)
+            ccount = np.array([len(m) for m in members], dtype=np.intp)
             ckeys = np.array(list(self.cells), dtype=np.int64).reshape(-1, 3)
-            corder = np.array([n for m in members for n in m], dtype=np.int64)
+            corder = np.array([n for m in members for n in m], dtype=np.intp)
             pkeys = np.empty((len(self.points), 3), dtype=np.int64)
             pkeys[corder] = np.repeat(ckeys, ccount, axis=0)
             pts = np.array(self.points, dtype=np.float64).reshape(-1, 3)
@@ -261,7 +261,7 @@ class Grid:
         n_ps, total = len(q), len(pts)
         want = min(k, total)
         out_d = np.empty((n_ps, want), dtype=np.float64)
-        out_i = np.empty((n_ps, want), dtype=np.int64)
+        out_i = np.empty((n_ps, want), dtype=np.intp)
         slack = NEAREST_SLACK
         p2_max = float(p2.max()) if total else 0.0
         # Fast exact squared distance via BLAS gemm for pre-selection, then exact dx^2+dy^2+dz^2 on top candidates.
@@ -280,7 +280,7 @@ class Grid:
                 cand = np.argpartition(d2_approx, extra - 1, axis=1)[:, :extra]
                 cand.sort(axis=1)
             else:
-                cand = np.broadcast_to(np.arange(total, dtype=np.int64), (m, total))
+                cand = np.broadcast_to(np.arange(total, dtype=np.intp), (m, total))
             dx = qc[:, 0:1] - px[cand]
             dy = qc[:, 1:2] - py[cand]
             dz = qc[:, 2:3] - pz[cand]
@@ -321,7 +321,7 @@ class Grid:
                 out_d[i, col_j] = dv
                 out_i[i, col_j] = nv
         self._resort_inner_ties(ps, out_d, out_i, None)
-        return out_d.reshape(-1), out_i.reshape(-1), np.full(n_ps, want, dtype=np.int64)
+        return out_d.reshape(-1), out_i.reshape(-1), np.full(n_ps, want, dtype=np.intp)
 
     def _resort_inner_ties(self, ps, out_d: np.ndarray, out_i: np.ndarray, out_c: np.ndarray | None) -> None:
         """Re-sort rows whose selected k candidates contain near-equal distances using exact
@@ -366,7 +366,7 @@ class Grid:
                 z1 = np.minimum(u[:, 2] + rmax, hi[2]) - lo[2]
                 a = np.searchsorted(codes, row + z0[:, None], "left")
                 n = np.where(inside & (z0 <= z1)[:, None], np.searchsorted(codes, row + z1[:, None], "right") - a, 0)
-                pu.append(np.repeat(np.arange(u0, u0 + len(u)), n.sum(axis=1)))
+                pu.append(np.repeat(np.arange(u0, u0 + len(u)), n.sum(axis=1, dtype=np.intp)))
                 pc.append(sort[_ranges(a.reshape(-1), n.reshape(-1))])
         else:
             step = max(1, NEAREST_CHUNK // len(ckeys))
@@ -376,7 +376,7 @@ class Grid:
                 pu.append(ku + u0)
                 pc.append(kc)
         pu, pc = np.concatenate(pu), np.concatenate(pc)
-        ucount = np.bincount(pu, weights=ccount[pc], minlength=len(ukeys)).astype(np.int64)
+        ucount = np.bincount(pu, weights=ccount[pc], minlength=len(ukeys)).astype(np.intp)
         upts = corder[_ranges(cstart[pc], ccount[pc])]
         ustart = (np.cumsum(ucount) - ucount)[inv]
         return upts, ustart, ucount[inv]
@@ -455,7 +455,7 @@ class Grid:
                 out_i[dst_rows] = jk[rng].reshape(len(ok), want)
             else:
                 row_idx = np.repeat(dst_rows, take)
-                col_idx = _ranges(np.zeros(len(ok), dtype=np.int64), take)
+                col_idx = _ranges(np.zeros(len(ok), dtype=np.intp), take)
                 out_d[row_idx, col_idx] = dk[rng]
                 out_i[row_idx, col_idx] = jk[rng]
         return slow_out, undec_out
@@ -466,11 +466,11 @@ class Grid:
         tuple/math.dist overhead for non-tie points)."""
         if not self.points or len(ps) < NEAREST_FEW:
             hits = [self.nearest(p, k) for p in ps]
-            lens = np.array([len(h) for h in hits], dtype=np.int64)
+            lens = np.array([len(h) for h in hits], dtype=np.intp)
             if not int(lens.sum()):
-                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64), lens
+                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), lens
             dists = np.fromiter((d for h in hits for d, _ in h), dtype=np.float64, count=int(lens.sum()))
-            idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.int64, count=int(lens.sum()))
+            idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.intp, count=int(lens.sum()))
             return dists, idxs, lens
         n_ps, total = len(ps), len(self.points)
         q = np.asarray(ps, dtype=np.float64).reshape(-1, 3)
@@ -485,20 +485,24 @@ class Grid:
         reach = np.full(n_ps, NEAREST_RINGS, dtype=np.int64)
         todo, slow = np.arange(n_ps), []
         out_d = np.empty((n_ps, want), dtype=np.float64)
-        out_i = np.empty((n_ps, want), dtype=np.int64)
-        out_c = np.zeros(n_ps, dtype=np.int64)
+        out_i = np.empty((n_ps, want), dtype=np.intp)
+        out_c = np.zeros(n_ps, dtype=np.intp)
         while len(todo):
             undecided = []
             for rmax in np.unique(reach[todo]).tolist():
                 part = todo[reach[todo] == rmax]
                 every = rmax >= last[part].max()
                 if every:
-                    lens = np.full(len(part), total, dtype=np.int64)
-                    ustart = np.zeros(len(part), dtype=np.int64)
-                    upts = np.arange(total, dtype=np.int64)
+                    lens = np.full(len(part), total, dtype=np.intp)
+                    ustart = np.zeros(len(part), dtype=np.intp)
+                    upts = np.arange(total, dtype=np.intp)
                 else:
                     upts, ustart, lens = self._ring_candidates(qkey[part], rmax, cell_info, pt_info)
-                ends = np.searchsorted(np.cumsum(lens), np.arange(NEAREST_CHUNK, int(lens.sum()), NEAREST_CHUNK))
+                total_pairs = int(lens.sum(dtype=np.int64))
+                ends = np.searchsorted(
+                    np.cumsum(lens, dtype=np.int64),
+                    np.arange(NEAREST_CHUNK, total_pairs, NEAREST_CHUNK, dtype=np.int64),
+                )
                 for rows in np.split(np.arange(len(part)), np.unique(ends)):
                     if not len(rows):
                         continue
@@ -551,10 +555,10 @@ class Grid:
 
 def _ranges(starts, counts) -> np.ndarray:
     """The concatenated ranges starts[i] .. starts[i] + counts[i] - 1."""
-    counts = np.asarray(counts, dtype=np.int64)
+    counts = np.asarray(counts, dtype=np.intp)
     ends = np.cumsum(counts)
-    return np.arange(int(ends[-1]) if len(ends) else 0, dtype=np.int64) + np.repeat(
-        np.asarray(starts, dtype=np.int64) - (ends - counts), counts
+    return np.arange(int(ends[-1]) if len(ends) else 0, dtype=np.intp) + np.repeat(
+        np.asarray(starts, dtype=np.intp) - (ends - counts), counts
     )
 
 

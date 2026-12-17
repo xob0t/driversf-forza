@@ -599,14 +599,20 @@ def isos_for(game: str, isos: list[Path]) -> list[Path]:
     return discs_of(isos, game)
 
 
-def _decoded(fsb_path: Path, fsb, folder: Path, vgm: Path) -> list[Path]:
+def _decoded(fsb_path: Path, fsb, folder: Path, vgmstream: str | Path | None) -> list[Path]:
     """The FSB's subsongs as WAVs in folder (decoded once; workers racing on the
-    same bank each decode to their own folder and the first rename wins)."""
+    same bank each decode to their own folder and the first rename wins). Resolves
+    `vgmstream` only when decoding is needed, so complete cached WAVs work without
+    vgmstream-cli on disk."""
     from dsfforza.formats import forza_audio as fa
 
     wavs = sorted(folder.glob("*.wav")) if folder.is_dir() else []
     if len(wavs) == len(fsb.subsongs):
         return wavs
+    try:
+        vgm = fa.vgmstream_path(str(vgmstream) if vgmstream is not None else None)
+    except SystemExit as error:
+        raise LookupError(str(error)) from None
     temp = folder.with_name(f"{folder.name}.{os.getpid()}.tmp")
     shutil.rmtree(temp, ignore_errors=True)
     fa.decode_bank(fsb_path, fsb, temp, vgm)
@@ -780,10 +786,6 @@ def forza_engine(
         }
         if substitute:
             out["et_substitute"] = substitute
-        try:
-            vgm = fa.vgmstream_path(vgmstream)
-        except SystemExit as error:
-            raise LookupError(str(error)) from None
         for emission in emissions or list(EMISSION_GROUP):
             level_key, ht_name = _resolve_upgrade_ht(et, emission)
             if not ht_name or ht_name.lower() in ("na.xml", "na"):
@@ -806,7 +808,7 @@ def forza_engine(
             if not fsb_path.is_file():
                 write_atomic(fsb_path, hits[0][1].read())
             fsb = fa.parse_fsb(fsb_path.read_bytes())
-            wavs = _decoded(fsb_path, fsb, folder / Path(ht.bank).stem, vgm)
+            wavs = _decoded(fsb_path, fsb, folder / Path(ht.bank).stem, vgmstream)
             by_index = {int(w.name.split("_", 1)[0]): w for w in wavs}
             group = EMISSION_GROUP[emission]
             group_loops = (lp for lp in ht.loops if lp.group == group)

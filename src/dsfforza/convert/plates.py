@@ -473,10 +473,11 @@ def _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth,
         stop = int(np.searchsorted(ends, (ends[start - 1] if start else 0) + DEPTH_CHUNK, "right"))
         stop = max(stop, start + 1)
         cnt_s = count[start:stop]
-        t = np.repeat(live[start:stop], cnt_s)
+        cnt_p = cnt_s.astype(np.intp, copy=False)
+        t = np.repeat(live[start:stop], cnt_p)
         cnt32 = cnt_s.astype(np.int32)
         k = np.arange(len(t), dtype=np.int32) - np.repeat(np.cumsum(cnt32) - cnt32, cnt32)
-        dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_s))
+        dy_k, dx_k = np.divmod(k, np.repeat(bw_i[start:stop], cnt_p))
         px = cx0_i[t] + dx_k
         py = cy0_i[t] + dy_k
         xs, ys = px + 0.5, py + 0.5
@@ -500,7 +501,7 @@ def _depth_map_py(tri_names, v, tri_cls, tri_feat, s0, y1, width, height, depth,
         order = np.lexsort((t, cell))
         ts, ds, cs = t[order], d[order], cell[order]
         rank = np.unique(ds, return_inverse=True)[1].astype(np.int64)
-        group = np.cumsum(np.r_[True, cs[1:] != cs[:-1]])
+        group = np.cumsum(np.r_[True, cs[1:] != cs[:-1]], dtype=np.int64)
         key = (group[-1] + 1 - group) * (int(rank.max()) + 1) + rank
         before = np.r_[np.iinfo(np.int64).max, np.minimum.accumulate(key)[:-1]]
         writes.append(np.unique(ts[key < before]))

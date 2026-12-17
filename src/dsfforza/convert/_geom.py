@@ -93,12 +93,12 @@ def _rasterize_chunks(
     n = len(size)
     done = 0
     while done < n:
-        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:]), chunk, "right")))
+        end = done + max(1, int(np.searchsorted(np.cumsum(size[done:], dtype=np.int64), chunk, "right")))
         sel = np.arange(done, end)[size[done:end] > 0]
         done = end
         if not len(sel):
             continue
-        k = size[sel]
+        k = size[sel].astype(np.intp, copy=False)
         if (k == 1).all():
             tri = sel
             gy = y0[tri] + 0.5
@@ -178,13 +178,13 @@ def triangles_cells(shape, pts, *, chunk: int = CELLS_CHUNK, one_by_one: int = C
     boxed = finite & (x0 < x1) & (y0 < y1) & (np.abs(area) > 1e-12)
     bw = np.where(boxed, x1 - x0, 0)
     size = bw * np.where(boxed, y1 - y0, 0)
-    count = np.zeros(n, np.int64)
+    count = np.zeros(n, np.intp)
     rows, cols, owner = [], [], []
     for k in np.nonzero(size > one_by_one)[0].tolist():
         r, c = triangle_cells(shape, [tuple(p) for p in pts[k].tolist()])
         rows.append(r)
         cols.append(c)
-        owner.append(np.full(len(r), k, np.int64))
+        owner.append(np.full(len(r), k, np.intp))
         count[k] = len(r)
     size = np.where(size > one_by_one, 0, size)
     for r, c, _, o in _rasterize_chunks(xs, ys, area, x0, y0, bw, size, chunk):
@@ -203,9 +203,9 @@ def triangles_cells(shape, pts, *, chunk: int = CELLS_CHUNK, one_by_one: int = C
         owner.append(np.repeat(corner, 4))
         count[corner] = 4
     if not owner:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(n + 1, np.int64)
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(n + 1, np.intp)
     order = np.argsort(np.concatenate(owner), kind="stable")  # by triangle, each one's texels in the order found
-    offsets = np.zeros(n + 1, np.int64)
+    offsets = np.zeros(n + 1, np.intp)
     np.cumsum(count, out=offsets[1:])
     return np.concatenate(rows)[order], np.concatenate(cols)[order], offsets
 
@@ -253,7 +253,7 @@ def texels(uv_px: np.ndarray):
 def texels_each(uv_px: np.ndarray):
     """texels_many by texels, one triangle at a time."""
     got = [texels(t) for t in uv_px]
-    offsets = np.zeros(len(uv_px) + 1, np.int64)
+    offsets = np.zeros(len(uv_px) + 1, np.intp)
     np.cumsum([len(g[0]) for g in got], out=offsets[1:])
     if not got:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), offsets
@@ -293,13 +293,13 @@ def texels_many(
     if int(((size > 0) & (size <= one_by_one)).sum()) < batch_min:
         return texels_each(uv_px)
     x0, y0 = np.where(boxed, x0, 0).astype(np.int64), np.where(boxed, y0, 0).astype(np.int64)
-    count = np.zeros(n, np.int64)
+    count = np.zeros(n, np.intp)
     ix, iy, bary, owner = [], [], [], []
     for k in np.nonzero(size > one_by_one)[0].tolist():
         got = texels(uv_px[k])
         for out, part in zip((ix, iy, bary), got, strict=True):
             out.append(part)
-        owner.append(np.full(len(got[0]), k, np.int64))
+        owner.append(np.full(len(got[0]), k, np.intp))
         count[k] = len(got[0])
     size = np.where(size > one_by_one, 0, size)
     for r, c, b, o in _rasterize_chunks(xs, ys, area, x0, y0, bw, size, chunk, with_bary=True):
@@ -319,7 +319,7 @@ def texels_many(
         bary.append(np.full((len(centre), 3), 1 / 3))
         owner.append(centre)
         count[centre] = 1
-    offsets = np.zeros(n + 1, np.int64)
+    offsets = np.zeros(n + 1, np.intp)
     np.cumsum(count, out=offsets[1:])
     if not owner:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), offsets

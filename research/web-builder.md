@@ -1,6 +1,6 @@
 # Web builder: the converter in the player's browser (Pyodide)
 
-Updated: 2026-11-14
+Updated: 2026-12-17
 
 Can the converter run in a static web page, in Pyodide, on the player's own files (the
 Forza discs and the DSF game folder), so players don't have to install uv and Python
@@ -10,37 +10,42 @@ The prototype scripts are in `tools/web-builder/` ("Prototype" below).
 
 ## Answer
 
-**Partly.** The conversion runs in Pyodide today with three small numpy shims, but two
-steps don't yet:
+**Mostly.** Full conversion (including `--damage`, digital dashes, and `--gui` garage
+pictures) now runs in Pyodide with **zero numpy shims** and no `out/tools-dl` mount; one
+major blocker remains:
 
-- **Runs:** the per-car conversion of a car without `--damage`, end to end: extraction
-  from the disc image, host choice, meshes, atlases, lights, cockpit, handling, Forza
-  engine sound from decoded WAVs. The garage-picture step runs too. All of it is pure
-  Python, numpy and Pillow, and every module of the build path imports in Pyodide 314.0.8
-  (Python 3.14.2, numpy 2.4.6, Pillow 12.2.0).
+- **Runs:** the full per-car conversion with `--damage`, end to end: extraction from the
+  disc image, host choice, meshes, atlases, lights, cockpit, digital dash, damage,
+  handling, and Forza engine sound from complete cached WAVs without `vgmstream-cli.exe`
+  on disk. The `--gui` garage-picture step runs too. All of it is pure Python, numpy and
+  Pillow, and every module of the build path imports in Pyodide 314.0.8 (Python 3.14.2,
+  numpy 2.4.6, Pillow 12.2.0).
 - **Disc reads are no problem.** The ISO, STFS and Forza zip readers already read by
   seek and read. Emscripten mounts the user's files lazily (WORKERFS in a browser, NODEFS
-  in Node), so the 8.3 GB discs work unchanged. A car reads 47 to 64 MiB of them.
-- **Blocker 1, damage (`--damage`, every default build): wasm32 numpy.** `np.intp` is
-  int32 there. The converter's int64 count and index arrays fail numpy's 'safe' casts in
-  `np.repeat` and `ufunc.reduceat`, and with those shimmed, `damage.core.Grid.nearest_many`
-  returns a different candidate set (an out-of-bounds `reduceat` index). The code assumes
-  64-bit `intp`. It needs a 32-bit audit, because there is no wasm64 Pyodide.
+  in Node), so the 8.3 GB discs work unchanged. A car reads 47 to 105 MiB of them.
+- **Blocker 1, wasm32 numpy (`--damage`, zero shims): resolved.** `np.intp` is int32 on
+  wasm32. Count and index arrays meeting `np.repeat` and `ufunc.reduceat` across
+  `convert/` and `game/car_render.py` now use `np.intp` (preserving `int64` for chunk
+  prefix sums and bit-packed keys to avoid 32-bit overflow). `VW_Beetle_04@fh1`,
+  `VIP_Viper_13@fh1` (digital dash), `BMW_M3GTR_05@fm4` (all with `--damage`) and `--gui`
+  all run cleanly with zero numpy shims, while native x64 outputs stay 100% byte-identical.
 - **Blocker 2, engine sound from the discs: vgmstream.** Forza's XMA loops are decoded by
-  `vgmstream-cli.exe` (a subprocess, which Emscripten doesn't support). vgmstream builds to
-  WASM with Emscripten, but XMA needs its FFmpeg build, and whether that works under
-  Emscripten is unverified. Until then a car gets the host's sound (`port_batch`'s
-  existing `--no-forza-sound` fallback).
-- **Output is close but not byte-identical.** Same size and tree, and 2,658 of 2,661 CHNK
-  leaves identical; the diffs are two DXT textures and one vertex buffer. The garage
-  pictures are identical, but 822 alpha pixels of the badge glyphs differ. Native builds
-  with Pyodide's numpy and Pillow versions match native master byte for byte, so the
-  differences come from running in wasm (libm or SIMD paths), not from the package
-  versions.
-- **Speed and memory.** About 1.6 to 2.9 times native, and memory fits wasm32 for this
-  car: a 655 MB wasm heap in steady state, 1.84 GB on the run that builds the sound-bank
-  index. Whole-file `mmap` copies dominate it (native peak per-car RSS has since been
-  reduced to ~860 MiB on large cars, down from 3.3 GB when this study ran).
+  `vgmstream-cli.exe` (a subprocess, which Emscripten doesn't support). `engine_sound`
+  now uses complete cached WAVs without checking for `vgmstream-cli.exe`, so cached audio
+  works without `out/tools-dl`. Decoding directly from the discs in a browser still needs
+  a WASM XMA2 decoder (e.g. vgmstream with FFmpeg under Emscripten, unverified); until
+  then a car without cached WAVs falls back to the host's sound (`--no-forza-sound`).
+- **Output is close but not byte-identical.** Same size and CHNK tree: 3,531/3,533 leaves
+  identical on `VW_Beetle_04`, 3,607/3,611 on `VIP_Viper_13`, and 4,061/4,066 on
+  `BMW_M3GTR_05` (only DXT textures and vertex buffers differ slightly from wasm libm /
+  non-SIMD float paths; garage pictures differ by 3 to 13 single-LSB pixels out of
+  131,072). Native builds with Pyodide's numpy and Pillow versions match native master
+  byte for byte.
+- **Speed and memory.** With whole-file `mmap` removed under Emscripten, wasm heap fits
+  easily in wasm32 even on large cars: 338 MB on `VW_Beetle_04` (34.3 s warm / 69.4 s
+  cold with `--damage`), 584 MB on both `VIP_Viper_13` (174.9 s) and `BMW_M3GTR_05`
+  (146.9 s), and 1.11 GB on `--gui` for 3 cars (743.8 s single-threaded without
+  `dsff_accel` WASM).
 - **Install steps that need native code.** Writing into the game folder works only in
   Chromium (File System Access API). A few install checks need native code (is
   Driver.exe running, the VC++ x86 runtime), and so do the third-party DLL downloads.
@@ -182,14 +187,15 @@ directory handle.
 Scripts (`tools/web-builder/`):
 
 - `run-car.mjs`: loads Pyodide in Node and mounts the repo's `src`, `tools`, `research`,
-  `out/db`, `out/lua-src`, a cache folder, `out/vanilla`, `assets/`, `DSF_GAME_DIR` and
-  `out/tools-dl` with NODEFS. These are lazy reads, as WORKERFS gives a browser. It
+  `out/db`, `out/lua-src`, a cache folder, `out/vanilla`, `assets/` and `DSF_GAME_DIR`
+  with NODEFS (no `out/tools-dl` mount). These are lazy reads, as WORKERFS gives a browser. It
   rewrites a native job (`work/<media>.job.json`) onto those paths and runs
   `web_worker.main` (or with `--gui <build>`, `web_worker.gui`). It counts the bytes read
   per file and writes `web-stats-js.json`: times, the wasm heap, Node's peak RSS and the
   reads.
-- `web_worker.py`: runs inside Pyodide. It applies the shims, calls
-  `port_batch.worker(job)` and puts the worker's log where the native parent puts it.
+- `web_worker.py`: runs inside Pyodide. It disables only `port_batch.lower_priority` (no
+  numpy shims), calls `port_batch.worker(job)` and puts the worker's log where the native
+  parent puts it.
 - `pool_run.py`: runs any command in a job-pool slot and reports its peak commit
   (`PeakProcessMemoryUsed` of jobpool's job object, the measure `port_batch.WORKER_RAM` uses).
 - `seed_cache.py`: copies the `out/cache` files a native car read (its fingerprint, which
@@ -218,26 +224,18 @@ Forza disc (4T2_Esprit_Exh, 9 loops). It was built without `--damage` because of
 blocker 1. With `--damage` (the default port options), the native worker takes 16 s; in
 Pyodide it stopped in `damage.uv.lookup_many` after 15.9 s.
 
-### Shims (each one is a converter finding)
+### Shims
 
-`web_worker.py` changes nothing in the converter. It wraps only:
+`web_worker.py` changes nothing in the converter and carries **no numpy shims**. It wraps
+only:
 
 1. `port_batch.lower_priority`: there is no `os.nice` in Emscripten, and a Web Worker has
    no priority.
-2. `np.repeat(a, repeats)` with int64 `repeats`, in `trim_art.triangles_cells` (`size` is
-   `np.int64`): TypeError "Cannot cast array data from dtype('int64') to dtype('int32')
-   according to the rule 'safe'". The shim casts to `intp`.
-3. `np.add.reduceat` / `np.minimum.reduceat` with int64 `indices`, in `lights._texels`
-   (`at`) and `damage.uv.lookup_many` (`first`): the same TypeError. The shim casts.
 
-With all three in place, the `--damage` run still fails: `IndexError: index 720
-out-of-bounds in minimum.reduceat [0, 720)` in `damage.uv.lookup_many`. An item there has
-no candidates from `damage.core.Grid.nearest_many`, which natively always gives some. That
-function mixes int64 arrays with `intp` results (`np.argmax`, `np.searchsorted`,
-`np.unique(return_inverse=True)`, `np.bincount`) and an `np.iinfo(np.int64).max`
-sentinel; where it goes wrong on wasm32 is not isolated yet. The converter has 147
-explicit `int64`s under `convert/`, `build/` and `formats/`, and 95 calls of
-`repeat`/`bincount`/`add.at`/`cumsum`.
+The earlier 2026-11-14 prototype shimmed `np.repeat` and `ufunc.reduceat` for int64 count
+and index arrays and failed on `--damage` in `damage.uv.lookup_many`. Both are fixed in
+the converter and renderer (`np.intp` counts/indices, `int64` chunk prefix sums, and
+32-bit `intp` unit tests in `tests/test_wasm32_intp.py`).
 
 ### Harness setup found on the way
 
@@ -245,17 +243,25 @@ explicit `int64`s under `convert/`, `build/` and `formats/`, and 95 calls of
   vanilla car's model or engine and picks another host (275 instead of 258, score 36
   instead of 84). A player's install makes it (`dsff game_data prepare`); a web builder
   must too.
-- `engine_sound` asks for `vgmstream-cli.exe` before it looks at the WAV cache
-  (`fa.vgmstream_path` at engine_sound.py:660, `_decoded` at :501). Without the exe, cached
-  WAVs aren't used and the car keeps the host's sound. The prototype mounts `out/tools-dl`
-  only so that check passes. The exe never runs: the WAVs are complete in the cache.
 - `_decoded` takes a bank's folder only with one WAV per subsong. A car may use fewer
-  (8 of 9 here), so `seed_cache.py` copies whole folders.
+  (8 of 9 here), so `seed_cache.py` copies whole folders. Since `engine_sound` now checks
+  the WAV cache before `vgmstream_path`, `out/tools-dl` is no longer mounted.
 
 ### Measurements
 
-Same job (VW_Beetle_04, spool ID 1, `--mdxn-limit 0x2C0000`, no `--damage`), each run in a
-job-pool slot, 2026-11-14, Ryzen 5800X3D (16 threads) with other agents' VMs running:
+**2026-12-17, Pyodide 314.0.8, default options (`--damage`), zero numpy shims, no
+`out/tools-dl` mount** (each run in a job-pool slot; cached WAVs seeded per car):
+
+| Run | Convert time | Peak commit | wasm heap | Bytes read | CHNK leaves vs native |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `VW_Beetle_04@fh1` (cold cache) | 69.4 s | 802 MB | 338 MB | 1.03 GB | 3,531 / 3,533 identical (1 DXTC, 1 VXDT) |
+| `VW_Beetle_04@fh1` (warm cache) | 34.3 s | 794 MB | 338 MB | 123 MB | 3,531 / 3,533 identical (byte-identical to cold) |
+| `VIP_Viper_13@fh1` (digital dash) | 174.9 s | 1.24 GB | 584 MB | 164 MB | 3,607 / 3,611 identical (2 DXTC, 2 VXDT) |
+| `BMW_M3GTR_05@fm4` (FM4) | 146.9 s | 1.24 GB | 584 MB | 216 MB | 4,061 / 4,066 identical (1 DXTC, 4 VXDT) |
+| `--gui` (3 cars above, `jobs=1`) | 743.8 s | 2.29 GB | 1.11 GB | 633 MB | `hud.lua`/`global.fchunk` identical; pictures 3-13 px at max diff 1/255 |
+
+Earlier 2026-11-14 baseline (no `--damage`, before lazy `mmap` and `intp` fixes), same
+job (`VW_Beetle_04`, spool ID 1, `--mdxn-limit 0x2C0000`, no `--damage`), Ryzen 5800X3D:
 
 | Run | Worker time | Peak commit | wasm heap at the end | Bytes read |
 | --- | ---: | ---: | ---: | ---: |
@@ -346,9 +352,13 @@ into the game folder.
   1.19 GB to 2.25 MB (18 reads), `dngvehicles.sp` dropped from 71.7+ GB (lazy-entry mmap
   regression on `b0cea089`, timed out) to 938 MB cold / 47.2 MB warm (4,815 reads), and
   wasm heap dropped from 1.84 GB cold / 655 MB warm to 338 MB (peak commit ~790 MB).
-- **Integer width.** Use `np.intp` for counts and indices (or cast where they meet
-  `repeat`, `reduceat`, `bincount` and indexing), and test on wasm32.
-- **Engine sound cache first.** `engine_sound` should use complete cached WAVs before it
-  needs `vgmstream-cli` (engine_sound.py:660).
+- **Integer width (done).** Count and index arrays passed to `np.repeat` and
+  `ufunc.reduceat` across `convert/` (`_geom`, `dash_scene`, `dsf_materials`, `glass`,
+  `plates`, `damage/{core,exposed,plan,uv}`) and `game/car_render.py` use `np.intp`,
+  keeping `int64` for large prefix sums and bit-packed keys. Verified on Pyodide 314.0.8
+  with zero numpy shims and guarded in offline CI by `tests/test_wasm32_intp.py`.
+- **Engine sound cache first (done).** `engine_sound._decoded` checks the cached WAV
+  folder before resolving `fa.vgmstream_path(vgmstream)`, so complete cached WAVs work
+  without `vgmstream-cli.exe` on disk (and `run-car.mjs` no longer mounts `out/tools-dl`).
 - **`vanilla-banks.json` key (done).** Keyed by pck size and mtime only (not its path),
   matching the archive key, so a new mount point reuses the index.

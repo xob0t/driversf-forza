@@ -383,7 +383,7 @@ class Uv1Field:
         _, n_idx, lens = grid.nearest_arrays(pts_list, 16)
         values_arr = grid.__dict__.get("_values_arr")
         if values_arr is None:
-            values_arr = np.array(grid.values, dtype=np.int64)
+            values_arr = np.array(grid.values, dtype=np.intp)
             grid._values_arr = values_arr
         tri = values_arr[n_idx]
         m_pts = len(idx)
@@ -423,7 +423,7 @@ class Uv1Field:
             )
             dot = nrm[:, 0] * tnormals[0][tri] + nrm[:, 1] * tnormals[1][tri] + nrm[:, 2] * tnormals[2][tri]
             score = np.sqrt(d) + np.where(has, FACING_WEIGHT * (1 - dot), 0.0)
-            first = np.cumsum(lens) - lens
+            first = (np.cumsum(lens) - lens).astype(np.intp, copy=False)
             bad = np.bincount(g, weights=(~np.isfinite(score)).astype(np.float64), minlength=m_pts) > 0
             low = np.minimum.reduceat(np.where(np.isfinite(score), score, 0.0), first)
             at = np.flatnonzero(score == low[g])
