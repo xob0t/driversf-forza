@@ -44,10 +44,13 @@ const char* gui_virtual_spoi_name(uint8_t* out_len);
 
 // Builds extended UIDL, SPOL, SSLP buffers from gui.sp's vanilla SSIC/NONR tables.
 // `gui_root_base` is the root entry index where virtual SPOIs start.
-// Owned by gui_virtual (valid until the next call or gui_virtual_drop_all).
+// Caller owns the HeapAlloc'd buffers in `out` and releases them with gui_virtual_free_nonr
+// when the gui.sp reader closes (so multiple concurrent gui.sp readers never alias).
 bool gui_virtual_build_nonr(const uint8_t* vanilla_uidl, uint32_t vanilla_uidl_size, const uint8_t* vanilla_spol,
                             uint32_t vanilla_spol_size, const uint8_t* vanilla_sslp, uint32_t vanilla_sslp_size,
                             uint32_t gui_root_base, GuiNonrExt* out);
+
+void gui_virtual_free_nonr(GuiNonrExt* ext);
 
 // Reads picture `idx`'s DDS from disk and writes the complete SPOI CHNK + trailing
 // "Spoolable Item" name into `buf` (sector-aligned capacity `buf_size`, tail zeroed).

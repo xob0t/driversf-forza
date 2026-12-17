@@ -54,6 +54,9 @@ bool font_virtual_build_mdxn(const char* fonts_path, uint8_t* dst, uint32_t dst_
 // Extended FNTD payload owned by font_virtual (valid for the lifetime of vehicles_font).
 uint8_t* font_virtual_fntd(uint32_t* out_size);
 
+// Releases temporary DXT5 page/emblem staging buffers once Fonts.fchunk closes (keeps FNTD).
+void font_virtual_release_textures();
+
 #ifdef DSF_OFFLINE_TEST
 int font_virtual_selftest(const char* dir);
 #endif

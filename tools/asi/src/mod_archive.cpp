@@ -358,10 +358,19 @@ uint32_t g_pkg_read_max_us = 0;  // slowest package read so far
 
 // Virtual Install\gui.sp garage pictures (gui_virtual.cpp) and virtual
 // media\Fonts.fchunk glyph pages/emblem (font_virtual.cpp).
-Reader* g_gui_reader = nullptr;
-uint32_t g_gui_first = 0;
-uint32_t g_gui_ssic_idx = UINT32_MAX;
-void* g_gui_nonr_buf = nullptr;
+// Driver.exe opens gui.sp in two distinct spool readers (main menu + Story), so keep
+// per-reader state (up to 4 concurrent readers) and release each reader's NONR tables
+// only when that reader closes.
+struct GuiReaderSlot {
+    Reader* reader;
+    uint32_t first;
+    uint32_t ssic_idx;
+    void* nonr_buf;
+    GuiNonrExt ext;
+};
+const int kMaxGuiReaders = 4;
+GuiReaderSlot g_gui_readers[kMaxGuiReaders] = {};
+volatile LONG g_gui_spoi_reads = 0;
 bool g_gui_open_hooked = false;
 
 Reader* g_fonts_reader = nullptr;
@@ -846,19 +855,65 @@ bool is_ssic_mdxn_reader(const Reader* r)
            r->parent_index < p->count && E(p, r->parent_index)->tag == kMDXN;
 }
 
+GuiReaderSlot* gui_slot_of(const Reader* r)
+{
+    if (!r) return nullptr;
+    for (int i = 0; i < kMaxGuiReaders; i++)
+        if (g_gui_readers[i].reader == r) return &g_gui_readers[i];
+    return nullptr;
+}
+
+GuiReaderSlot* gui_slot_acquire(Reader* r)
+{
+    if (GuiReaderSlot* s = gui_slot_of(r)) {
+        gui_virtual_free_nonr(&s->ext);
+        s->first = 0;
+        s->ssic_idx = UINT32_MAX;
+        s->nonr_buf = nullptr;
+        return s;
+    }
+    for (int i = 0; i < kMaxGuiReaders; i++) {
+        if (!g_gui_readers[i].reader) {
+            GuiReaderSlot* s = &g_gui_readers[i];
+            memset(s, 0, sizeof *s);
+            s->reader = r;
+            s->ssic_idx = UINT32_MAX;
+            return s;
+        }
+    }
+    // Fallback: reuse slot 0 if all 4 were somehow occupied without closing.
+    GuiReaderSlot* s = &g_gui_readers[0];
+    gui_virtual_free_nonr(&s->ext);
+    memset(s, 0, sizeof *s);
+    s->reader = r;
+    s->ssic_idx = UINT32_MAX;
+    return s;
+}
+
+void gui_slot_release(Reader* r)
+{
+    if (GuiReaderSlot* s = gui_slot_of(r)) {
+        gui_virtual_free_nonr(&s->ext);
+        memset(s, 0, sizeof *s);
+    }
+}
+
 bool is_gui_spoi(const Reader* r, uint32_t i, uint32_t* out_idx)
 {
-    if (!g_gui_first || r != g_gui_reader || i < g_gui_first) return false;
-    uint32_t idx = i - g_gui_first;
+    GuiReaderSlot* s = gui_slot_of(r);
+    if (!s || !s->first || i < s->first) return false;
+    uint32_t idx = i - s->first;
     if (idx >= gui_virtual_count()) return false;
     if (out_idx) *out_idx = idx;
     return true;
 }
 
-bool is_gui_ssic_reader(const Reader* r)
+GuiReaderSlot* gui_ssic_slot_of(const Reader* r)
 {
-    return g_gui_reader && g_gui_first && g_gui_ssic_idx != UINT32_MAX && r && r->mode == 3 &&
-           r->parent == g_gui_reader && r->parent_index == g_gui_ssic_idx;
+    if (!r || r->mode != 3 || !r->parent) return nullptr;
+    GuiReaderSlot* s = gui_slot_of(r->parent);
+    if (s && s->first && s->ssic_idx != UINT32_MAX && r->parent_index == s->ssic_idx) return s;
+    return nullptr;
 }
 
 bool is_fonts_pckg_reader(const Reader* r)
@@ -875,8 +930,9 @@ bool is_fonts_mdxn_reader(const Reader* r)
 
 void gui_inject(Reader* r)
 {
+    GuiReaderSlot* s = gui_slot_of(r);
     uint32_t n = gui_virtual_count();
-    if (!n) return;
+    if (!s || !n) return;
     uint32_t ssic_idx = UINT32_MAX;
     for (uint32_t i = 0; i < r->count; i++) {
         if (E(r, i)->tag == kSSIC) {
@@ -911,8 +967,8 @@ void gui_inject(Reader* r)
         e->size = gui_virtual_spoi_size(j);
         *P(r, base + j) = nullptr;
     }
-    g_gui_ssic_idx = ssic_idx;
-    g_gui_first = base;
+    s->ssic_idx = ssic_idx;
+    s->first = base;
     dsf_log("gui: reader %p: root entries %u..%u are %u virtual garage pictures (SSIC at %u)", r, base, count - 1, n,
             ssic_idx);
 }
@@ -1890,17 +1946,14 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
         g_ssic_idx = UINT32_MAX;
         resolve_game_path(name, g_veh_path, sizeof g_veh_path);
     } else if (is_gui) {
-        g_gui_reader = r;
-        g_gui_first = 0;
-        g_gui_ssic_idx = UINT32_MAX;
-        g_gui_nonr_buf = nullptr;
+        gui_slot_acquire(r);
     }
     uint32_t ok = reader_open(r, nullptr, name, async, flag);
     if (is_veh) {
         if (!(ok & 0xFF)) g_veh_reader = nullptr;
         dsf_log("packages: vehicle archive '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
     } else if (is_gui) {
-        if (!(ok & 0xFF)) g_gui_reader = nullptr;
+        if (!(ok & 0xFF)) gui_slot_release(r);
         dsf_log("gui: '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
     }
     return ok;
@@ -2124,16 +2177,12 @@ void __fastcall h_close(Reader* r, void*)
         g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
     }
-    if (r == g_gui_reader) {
-        g_gui_reader = nullptr;
-        g_gui_first = 0;
-        g_gui_ssic_idx = UINT32_MAX;
-        g_gui_nonr_buf = nullptr;
-    }
+    gui_slot_release(r);
     if (r == g_fonts_reader) {
         g_fonts_reader = nullptr;
         g_fonts_plan.active = false;
         g_fonts_nonr_buf = nullptr;
+        font_virtual_release_textures();
     }
     ext_drop(r);
 }
@@ -2252,7 +2301,10 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
     }
     uint32_t gui_idx = 0;
     if (is_gui_spoi(r, i, &gui_idx)) {
-        gui_virtual_read_spoi(gui_idx, (uint8_t*)buf, size);
+        bool ok = gui_virtual_read_spoi(gui_idx, (uint8_t*)buf, size);
+        if (InterlockedIncrement(&g_gui_spoi_reads) <= 16 || !ok)
+            dsf_log("gui: served virtual SPOI #%u (root %u, %u bytes, reader %p) %s", gui_idx, i, size, r,
+                    ok ? "ok" : "FAILED");
         if (store == 1) *P(r, i) = buf;
         return buf;
     }
@@ -2318,7 +2370,9 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         file_read(r->file, buf, size);
     else if (r->mode == 3)
         chain_read(r->parent, nullptr, buf, size);
-    if (is_gui_ssic_reader(r) && e->tag == kNONR) g_gui_nonr_buf = buf;
+    if (GuiReaderSlot* gs = gui_ssic_slot_of(r)) {
+        if (e->tag == kNONR) gs->nonr_buf = buf;
+    }
     if (is_fonts_pckg_reader(r) && i == g_fonts_plan.nonr_idx) g_fonts_nonr_buf = buf;
     if (store == 1) *P(r, i) = buf;
     return buf;
@@ -2422,7 +2476,7 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         if (r == g_veh_reader) {
             ssic_prepare(r);
             pkg_inject(r);
-        } else if (r == g_gui_reader) {
+        } else if (gui_slot_of(r)) {
             gui_inject(r);
         } else if (r == g_fonts_reader) {
             font_virtual_prepare(g_fonts_path, &g_fonts_plan);
@@ -2487,8 +2541,15 @@ uint32_t __fastcall h_load_mem(Reader* r, void*, uint32_t* p, int flag, int)
             E(r, i)->size = size;
         }
     }
-    if (g_gui_nonr_buf && (void*)p == g_gui_nonr_buf && g_gui_first) {
-        g_gui_nonr_buf = nullptr;
+    GuiReaderSlot* gui_nonr_slot = nullptr;
+    for (int k = 0; k < kMaxGuiReaders; k++) {
+        if (g_gui_readers[k].reader && g_gui_readers[k].first && g_gui_readers[k].nonr_buf == (void*)p) {
+            gui_nonr_slot = &g_gui_readers[k];
+            break;
+        }
+    }
+    if (gui_nonr_slot) {
+        gui_nonr_slot->nonr_buf = nullptr;
         uint32_t uidl_i = UINT32_MAX, spol_i = UINT32_MAX, sslp_i = UINT32_MAX;
         for (uint32_t i = 0; i < r->count; i++) {
             uint32_t tag = E(r, i)->tag;
@@ -2500,7 +2561,9 @@ uint32_t __fastcall h_load_mem(Reader* r, void*, uint32_t* p, int flag, int)
             GuiNonrExt ext = {};
             if (gui_virtual_build_nonr((const uint8_t*)*P(r, uidl_i), E(r, uidl_i)->size,
                                        (const uint8_t*)*P(r, spol_i), E(r, spol_i)->size,
-                                       (const uint8_t*)*P(r, sslp_i), E(r, sslp_i)->size, g_gui_first, &ext)) {
+                                       (const uint8_t*)*P(r, sslp_i), E(r, sslp_i)->size, gui_nonr_slot->first, &ext)) {
+                gui_virtual_free_nonr(&gui_nonr_slot->ext);
+                gui_nonr_slot->ext = ext;
                 auto swap_child = [&](uint32_t idx, uint8_t* buf, uint32_t sz) {
                     Entry* ce = E(r, idx);
                     if (ce->flag != 1 && *P(r, idx)) game_free(*P(r, idx));
@@ -2512,8 +2575,8 @@ uint32_t __fastcall h_load_mem(Reader* r, void*, uint32_t* p, int flag, int)
                 swap_child(uidl_i, ext.uidl, ext.uidl_size);
                 swap_child(spol_i, ext.spol, ext.spol_size);
                 swap_child(sslp_i, ext.sslp, ext.sslp_size);
-                dsf_log("gui: extended SSIC/NONR (UIDL %u B, SPOL %u B, SSLP %u B) with %u virtual pictures",
-                        ext.uidl_size, ext.spol_size, ext.sslp_size, ext.added);
+                dsf_log("gui: extended SSIC/NONR for reader %p (UIDL %u B, SPOL %u B, SSLP %u B) with %u virtual pictures",
+                        gui_nonr_slot->reader, ext.uidl_size, ext.spol_size, ext.sslp_size, ext.added);
             }
         }
     } else if (g_fonts_nonr_buf && (void*)p == g_fonts_nonr_buf && g_fonts_plan.active) {

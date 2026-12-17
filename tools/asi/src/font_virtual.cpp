@@ -1443,6 +1443,8 @@ uint8_t* font_virtual_fntd(uint32_t* out_size)
     return g_ext_fntd;
 }
 
+void font_virtual_release_textures() { free_plan_textures(); }
+
 #ifdef DSF_OFFLINE_TEST
 int font_virtual_selftest(const char* dir)
 {

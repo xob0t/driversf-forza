@@ -72,11 +72,6 @@ struct GuiPic {
 GuiPic* g_pics = nullptr;
 uint32_t g_pic_count = 0;
 
-// Owned extended SSIC/NONR tables (live until the next gui.sp load or drop_all).
-uint8_t* g_uidl_buf = nullptr;
-uint8_t* g_spol_buf = nullptr;
-uint8_t* g_sslp_buf = nullptr;
-
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 uint32_t crc_table_entry(uint32_t index)
@@ -186,22 +181,6 @@ bool uid_in_array(uint64_t u, const uint64_t* arr, uint32_t n)
     return false;
 }
 
-void free_nonr_buffers()
-{
-    if (g_uidl_buf) {
-        HeapFree(GetProcessHeap(), 0, g_uidl_buf);
-        g_uidl_buf = nullptr;
-    }
-    if (g_spol_buf) {
-        HeapFree(GetProcessHeap(), 0, g_spol_buf);
-        g_spol_buf = nullptr;
-    }
-    if (g_sslp_buf) {
-        HeapFree(GetProcessHeap(), 0, g_sslp_buf);
-        g_sslp_buf = nullptr;
-    }
-}
-
 }  // namespace
 
 uint32_t gui_name_hash(const char* name)
@@ -288,12 +267,20 @@ uint32_t gui_virtual_load_config()
 
 void gui_virtual_drop_all()
 {
-    free_nonr_buffers();
     if (g_pics) {
         HeapFree(GetProcessHeap(), 0, g_pics);
         g_pics = nullptr;
     }
     g_pic_count = 0;
+}
+
+void gui_virtual_free_nonr(GuiNonrExt* ext)
+{
+    if (!ext) return;
+    if (ext->uidl) HeapFree(GetProcessHeap(), 0, ext->uidl);
+    if (ext->spol) HeapFree(GetProcessHeap(), 0, ext->spol);
+    if (ext->sslp) HeapFree(GetProcessHeap(), 0, ext->sslp);
+    memset(ext, 0, sizeof *ext);
 }
 
 uint32_t gui_virtual_count() { return g_pic_count; }
@@ -425,11 +412,6 @@ bool gui_virtual_build_nonr(const uint8_t* vanilla_uidl, uint32_t vanilla_uidl_s
     memcpy(spol, &spol_pos, 4);
     uint16_t total_sslp = (uint16_t)(sslp_n + kept);
     memcpy(sslp + 2, &total_sslp, 2);
-
-    free_nonr_buffers();
-    g_uidl_buf = uidl;
-    g_spol_buf = spol;
-    g_sslp_buf = sslp;
 
     out->uidl = uidl;
     out->uidl_size = new_uidl_sz;
@@ -607,6 +589,7 @@ int gui_virtual_selftest(const char* dir)
             GV_CHECK(texc[0x40 + 128] == 0x5A && texc[0x40 + kDdsLen - 1] == 0xA5);
             HeapFree(GetProcessHeap(), 0, spoi);
         }
+        gui_virtual_free_nonr(&ext);
         gui_virtual_drop_all();
         HeapFree(GetProcessHeap(), 0, dds);
     }
