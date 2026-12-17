@@ -14,13 +14,10 @@
           <path d="M3 18V5a1 1 0 0 1 1-1h5l3 3h7a1 1 0 0 1 1 1v2M3 19l3-8h16l-3 9H4Z"/>
         </symbol>
         <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
-        <symbol id="zip" viewBox="0 0 24 24">
-          <path d="M5 3h10l4 4v14H5zM10 3v3h3v3h-3v3h3M10 15h3v3h-3z"/>
+        <symbol id="disc" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/><path d="M6 12a6 6 0 0 1 6-6"/>
         </symbol>
         <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
-        <symbol id="lock" viewBox="0 0 24 24">
-          <rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>
-        </symbol>
       </defs>
     </svg>
     <header class="topbar">
@@ -31,13 +28,46 @@
         </svg>
         <div>Driver <span>San Francisco</span></div>
       </div>
-      <div class="telemetry">
-        <span id="pill-builder">Builder</span>
-        <span id="pill-pyodide" class="dot" title="Idle">Pyodide</span>
-        <span id="pill-accel" class="dot" title="Idle">Accel</span>
-        <span id="pill-xma" class="dot" title="Idle">XMA2</span>
+      <div class="connections" hidden>
+        <details class="menu" id="location">
+          <summary title="Switch game folder">
+            <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
+            <span id="game-folder-summary"></span>
+            <svg class="icon chevron" aria-hidden="true"><use href="#down"/></svg>
+          </summary>
+          <div class="popup">
+            <strong id="folder-name"></strong>
+            <p id="mode-badge"></p>
+            <button data-open-game>Switch folder</button>
+            <button data-readonly>Read-only / ZIP export</button>
+          </div>
+        </details>
+        <details class="menu" id="sources">
+          <summary title="Forza sources">
+            <svg class="icon" aria-hidden="true"><use href="#disc"/></svg>
+            <span id="source-chips"></span>
+            <svg class="icon chevron" aria-hidden="true"><use href="#down"/></svg>
+          </summary>
+          <div class="popup">
+            <strong>Forza files (<span id="forza-count"></span>)</strong>
+            <p id="disc-list"></p>
+            <ul id="forza-list"></ul>
+            <button id="btn-rescan">Rescan sources and cars</button>
+            <button id="btn-clear-forza">Clear external files</button>
+          </div>
+        </details>
+        <button id="runtime-status" class="dot" aria-haspopup="dialog" aria-controls="section-checklist">Checking…</button>
+        <details class="menu" id="add-forza">
+          <summary class="button" aria-label="Add Forza">
+            <svg class="icon" aria-hidden="true"><use href="#plus"/></svg><span>Add Forza</span>
+          </summary>
+          <div class="popup">
+            <button id="btn-add-forza-dir">Add folder</button>
+            <button data-add-files>Add files (ISO / DLC)</button>
+          </div>
+        </details>
       </div>
-      <details class="menu">
+      <details class="menu" id="settings">
         <summary aria-label="Settings" title="Settings">
           <svg viewBox="0 0 24 24" class="icon" aria-hidden="true">
             <path d="m10 2-.7 2.3-2 1.2-2.4-.6-2 3.5 1.7 1.9v3.4l-1.7 1.9 2 3.5 2.4-.6 2 1.2L10 22h4l.7-2.3 2-1.2 2.4.6 2-3.5-1.7-1.9v-3.4l1.7-1.9-2-3.5-2.4.6-2-1.2L14 2Z"/>
@@ -45,6 +75,12 @@
           </svg>
         </summary>
         <div class="popup">
+          <strong id="pill-builder">Builder</strong>
+          <div class="telemetry">
+            <span id="pill-pyodide" class="dot" title="Idle">Pyodide</span>
+            <span id="pill-accel" class="dot" title="Idle">Accel</span>
+            <span id="pill-xma" class="dot" title="Idle">XMA2</span>
+          </div>
           <strong>Browser storage</strong>
           <p>Clear cached game data to rebuild it on the next scan. Installed cars stay in place.</p>
           <button id="btn-clear-cache">Clear cache</button>
@@ -119,93 +155,40 @@
           <path stroke="#291e18" stroke-width="2" fill="none" d="m668 79 6 3 5-5m7 17 5 2 4-4m-51-6 4 1 4-3"/>
         </svg>
         <h1>Forza Car Builder</h1>
-        <p class="intro">Bring cars from Forza Horizon and Motorsport 4 to Driver: San Francisco.</p>
+        <p class="intro">Bring Forza Horizon and Motorsport&nbsp;4 cars to Driver: San Francisco.</p>
         <button id="btn-open-game" class="primary" data-open-game>
           <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
           Open Driver: San Francisco Folder
         </button>
         <div class="alternate">
           <button class="link" data-readonly title="For Firefox, Safari or protected game folders such as Program Files (x86)">
-            <svg class="icon" aria-hidden="true"><use href="#zip"/></svg>Read-only / ZIP export
+            ZIP export
           </button>
-          <button class="link" data-add-files>
-            <svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza files
-          </button>
+          <span aria-hidden="true">·</span>
+          <button class="link" data-add-files>Add Forza files</button>
         </div>
         <div id="pending-files" role="status"></div>
-        <ol class="steps">
-          <li>
-            <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
-            <div><span>01</span>Pick your DSF folder</div>
-          </li>
-          <li>
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m3 10 3-6h12l3 6v9h-3v-2H6v2H3zM3 10h18M2 8l2 1m18-1-2 1M6 13h2m8 0h2"/>
-            </svg>
-            <div><span>02</span>Choose your Forza cars</div>
-          </li>
-          <li>
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M4 22V3m0 1q4-3 8-1t8 0v11q-4 2-8 0t-8 1"/>
-              <path fill="currentColor" stroke="none" d="M4 4l5-2v5l-5 2zm5 3h5v6l-5-1zm5-3h6v5h-6z"/>
-            </svg>
-            <div><span>03</span>Build &amp; drive</div>
-          </li>
-        </ol>
-        <p class="tip">Forza <code>.iso</code> and DLC files in <code>dsfcars\sources\</code> are detected automatically. You can also add files from another drive.</p>
-        <p class="privacy"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>Runs locally in your browser · Files never leave your PC</p>
+        <p class="tip">Drop Forza ISOs in <code>dsfcars\sources\</code> or add them anytime<span>Runs locally in your browser</span></p>
       </section>
 
       <section id="workspace" hidden>
-        <div class="connections">
-          <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
-          <div class="location">
-            <strong id="game-folder-summary"></strong>
-            <div id="mode-badge"></div>
+        <dialog id="section-checklist" aria-labelledby="setup-title">
+          <div class="setup-head">
+            <h2 id="setup-title">Runtime setup</h2>
+            <button id="close-setup" class="link" autofocus aria-label="Close runtime setup">×</button>
           </div>
-          <details class="menu" id="sources">
-            <summary>
-              <span id="source-chips"></span>
-              <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
-            </summary>
-            <div class="popup">
-              <strong>Forza files (<span id="forza-count"></span>)</strong>
-              <ul id="forza-list"></ul>
-              <button id="btn-clear-forza">Clear external files</button>
-            </div>
-          </details>
-          <div class="controls">
-            <details class="menu">
-              <summary class="button"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza</summary>
-              <div class="popup">
-                <button id="btn-add-forza-dir">Add folder</button>
-                <button data-add-files>Add files (ISO / DLC)</button>
-              </div>
-            </details>
-            <details class="menu">
-              <summary class="button">Switch folder<svg class="icon" aria-hidden="true"><use href="#down"/></svg></summary>
-              <div class="popup">
-                <button data-open-game>Direct install</button>
-                <button data-readonly>Read-only / ZIP export</button>
-              </div>
-            </details>
-            <button id="btn-rescan" title="Rescan sources and installed cars" aria-label="Rescan">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg>
-            </button>
-          </div>
-        </div>
-        <details id="section-checklist">
-          <summary>
-            <span id="runtime-status" class="dot">Checking runtime…</span>
-            <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
-          </summary>
+          <p id="check-hint"></p>
           <div class="runtime-actions">
-            <span id="check-hint"></span>
-            <button id="btn-install-text-runtime">Install Lua &amp; INI</button>
+            <button id="btn-install-text-runtime" class="primary">Install Lua &amp; INI</button>
             <button id="btn-recheck">Re-check</button>
           </div>
+          <div id="setup-feedback" class="hidden" role="status"></div>
           <div id="checklist-grid"></div>
-        </details>
+          <details id="runtime-details">
+            <summary>Details</summary>
+            <div id="check-details"></div>
+          </details>
+        </dialog>
         <div id="discover-progress" class="hidden" role="status">
           <span class="spinner"></span><span id="discover-progress-text"></span>
         </div>
@@ -213,7 +196,6 @@
         <section id="section-build" class="hidden" aria-label="Build studio">
           <div class="build-head">
             <h2 id="build-title" tabindex="-1">Build studio</h2>
-            <span class="hidden" id="pill-wakelock"></span>
             <button class="primary hidden" id="btn-download-overlay">Download overlay ZIP</button>
             <button class="hidden" id="btn-cancel-build" aria-describedby="cancel-note">Cancel</button>
             <button id="btn-garage">Back to garage</button>
@@ -225,7 +207,13 @@
           </div>
           <progress id="build-progress" aria-label="Cars processed" value="0" max="1"></progress>
           <p id="cancel-note">Cancelling finishes active cars and keeps completed ones.</p>
-          <div id="worker-slots"></div>
+          <div class="activity">
+            <details id="workers">
+              <summary id="worker-summary"></summary>
+              <div id="worker-slots"></div>
+            </details>
+            <span class="hidden" id="pill-wakelock"></span>
+          </div>
           <details id="log-panel">
             <summary>Activity log <span id="log-count">0</span></summary>
             <pre id="build-log"></pre>
@@ -234,48 +222,57 @@
         </section>
 
         <section id="section-roster">
-          <div class="garage-head">
-            <h2 tabindex="-1" id="garage-title">Garage</h2>
-            <span id="roster-stats"></span>
+          <h2 tabindex="-1" class="sr-only" id="garage-title">Garage</h2>
+          <div class="filters">
+            <div class="selection">
+              <input type="checkbox" id="chk-head" aria-label="Toggle visible cars" />
+              <details class="menu">
+                <summary aria-label="Selection options" title="Selection options">
+                  <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+                </summary>
+                <div class="popup">
+                  <p id="roster-stats"></p>
+                  <button id="btn-sel-all" hidden>Select all</button>
+                  <button id="btn-sel-filtered">Select visible</button>
+                  <button id="btn-sel-updates" title="Select all available updates, including disabled cars">Select updates</button>
+                  <button data-clear>Clear selection</button>
+                </div>
+              </details>
+            </div>
+            <div class="search">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+              <input type="search" id="filter-search" aria-label="Search cars" aria-keyshortcuts="/" placeholder="Search cars, years, IDs…" autocomplete="off" />
+              <kbd>/</kbd>
+              <button id="clear-search" class="link" aria-label="Clear search">×</button>
+            </div>
+            <div id="filter-status" role="group" aria-label="Filter by status">
+              <button data-value="" aria-pressed="true">All <span></span></button>
+              <button data-value="not_installed">Not installed <span></span></button>
+              <button data-value="update_available">Updates <span></span></button>
+              <button data-value="installed">Installed <span></span></button>
+              <button data-value="disabled">Disabled <span></span></button>
+            </div>
+            <details class="menu" id="more-filters">
+              <summary class="button" title="Filter cars" aria-label="Filter cars">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>
+                </svg>
+                <span>Filters</span><span id="filter-count"></span>
+              </summary>
+              <div class="popup">
+                <select id="filter-make" aria-label="Filter by make"><option value="">All makes</option></select>
+                <div id="filter-source" role="group" aria-label="Filter by source">
+                  <button data-value="FH1" aria-pressed="false">FH1</button>
+                  <button data-value="FM4" aria-pressed="false">FM4</button>
+                  <button data-value="DLC" aria-pressed="false">DLC</button>
+                </div>
+              </div>
+            </details>
             <button id="btn-results" hidden>Last build</button>
           </div>
-          <div class="filters">
-            <div class="filter-row">
-              <div class="search">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-                <input type="search" id="filter-search" aria-label="Search cars" aria-keyshortcuts="/" placeholder="Search cars, years, IDs…" autocomplete="off" />
-                <kbd>/</kbd>
-                <button id="clear-search" class="link" aria-label="Clear search">×</button>
-              </div>
-              <select id="filter-make" aria-label="Filter by make"><option value="">All makes</option></select>
-              <div id="filter-source" role="group" aria-label="Filter by source">
-                <button data-value="FH1" aria-pressed="false">FH1</button>
-                <button data-value="FM4" aria-pressed="false">FM4</button>
-                <button data-value="DLC" aria-pressed="false">DLC</button>
-              </div>
-            </div>
-            <div class="filter-row">
-              <div id="filter-status" role="group" aria-label="Filter by status">
-                <button data-value="" aria-pressed="true">All <span></span></button>
-                <button data-value="not_installed">Not installed <span></span></button>
-                <button data-value="update_available">Updates <span></span></button>
-                <button data-value="installed">Installed <span></span></button>
-                <button data-value="disabled">Disabled <span></span></button>
-              </div>
-              <div class="selection">
-                <button class="link" id="btn-sel-all" hidden>Select all</button>
-                <button class="link" id="btn-sel-filtered">Select visible</button>
-                <button class="link" id="btn-sel-updates" title="Select all available updates, including disabled cars">Select updates</button>
-                <button class="link" data-clear>Clear</button>
-              </div>
-            </div>
-          </div>
           <table aria-label="Cars">
-            <thead>
-              <tr>
-                <th><input type="checkbox" id="chk-head" aria-label="Toggle visible cars" /></th>
-                <th>Car</th><th>Year</th><th>Source</th><th>Status</th><th>Builder</th><th>Model ID</th><th>Actions</th>
-              </tr>
+            <thead class="sr-only">
+              <tr><th>Selection</th><th>Car</th><th>Status</th><th>Actions</th></tr>
             </thead>
             <tbody id="roster-tbody"></tbody>
           </table>

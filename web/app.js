@@ -257,13 +257,13 @@ async function acquireWakeLock() {
       return;
     }
     state.wakeLock = lock;
-    dom.pillWakelock.textContent = "Wake Lock: active";
+    dom.pillWakelock.textContent = "Keeping screen on";
     dom.pillWakelock.className = "pill pill-ok";
     dom.pillWakelock.classList.remove("hidden");
     lock.addEventListener("release", () => {
       if (state.wakeLock !== lock) return;
       state.wakeLock = null;
-      dom.pillWakelock.textContent = "Wake Lock: released";
+      dom.pillWakelock.textContent = "Screen lock released";
       dom.pillWakelock.className = "pill pill-muted";
     });
   } catch {
@@ -339,27 +339,30 @@ async function getDiscoveryWorker() {
 
 // --- Step 1: Game folder & Forza sources ----------------------------------------------------
 
-function sourceChip(label, source) {
-  return `<span class="source" data-source="${escapeHtml(source)}">${escapeHtml(label)}</span>`;
-}
-
 function renderSources(result) {
   const gs = state.gameSource;
   const files = allForzaFiles();
   $("welcome").hidden = Boolean(gs);
   $("workspace").hidden = !gs;
+  document.querySelector(".connections").hidden = !gs;
   if (!gs) {
     $("pending-files").textContent = files.length
       ? `${files.length} Forza file${files.length === 1 ? "" : "s"} added. Open your game folder to continue.`
       : "";
     return;
   }
-  dom.gameFolderSummary.textContent = gs.name;
+  $("folder-name").textContent = gs.name;
+  dom.gameFolderSummary.textContent = gs.writable ? gs.name : "ZIP export";
   dom.modeBadge.textContent = gs.writable ? "Direct install" : "Read-only · ZIP export";
-  const chips = (result?.discs || []).map(d => sourceChip(d.where.replace("disc", "Disc"), d.game));
+  $("location").querySelector("summary").title = gs.name + " · " + dom.modeBadge.textContent;
+  const discs = result?.discs || [];
+  const sources = [...new Set(discs.map(d => d.game.toUpperCase()))];
   const packs = result?.dlc_packs?.filter(p => p.valid).length || 0;
-  if (packs) chips.push(sourceChip(`${packs} DLC pack${packs === 1 ? "" : "s"}`, "DLC"));
-  $("source-chips").innerHTML = chips.join("") || (files.length ? `${files.length} source files` : "No Forza files");
+  if (packs) sources.push(`${packs} DLC`);
+  const discNames = discs.map(d => d.where);
+  if (packs) discNames.push(`${packs} DLC`);
+  $("disc-list").textContent = discNames.join(" · ");
+  $("source-chips").textContent = sources.join(" · ") || (files.length ? `${files.length} files` : "No Forza files");
   dom.forzaCount.textContent = String(files.length);
   dom.btnClearForza.hidden = !state.externalForza.length;
   dom.forzaList.innerHTML = files.map(f =>
@@ -374,12 +377,12 @@ async function runOperation(task) {
   if (state.busy) return;
   state.busy = true;
   clearTimeout(focusTimer);
-  const controls = document.querySelectorAll(".connections, #section-checklist button, #section-roster, #welcome, .topbar .menu");
+  const controls = document.querySelectorAll(".connections, .runtime-actions, #section-roster, #welcome, #settings");
   for (const el of controls) el.inert = true;
   try {
     await task();
   } catch (err) {
-    showBanner(dom.globalBanner, err.message, "err");
+    showFeedback(err.message, "err");
     appendLog(err.message);
   } finally {
     state.busy = false;
@@ -421,9 +424,11 @@ async function onGameSourceSelected(gameSource) {
   state.status = "";
   dom.filterSearch.value = "";
   dom.filterMake.value = "";
-  dom.sectionChecklist.open = false;
-  dom.sectionChecklist.classList.remove("healthy");
-  $("runtime-status").textContent = "Checking runtime…";
+  dom.sectionChecklist.close();
+  $("runtime-details").open = false;
+  $("check-details").replaceChildren();
+  showBanner($("setup-feedback"), "");
+  $("runtime-status").textContent = "Checking…";
   $("runtime-status").className = "dot";
   dom.checklistGrid.replaceChildren();
   resetBuild();
@@ -441,62 +446,69 @@ async function onGameSourceSelected(gameSource) {
 // --- Step 2: Runtime & Game Integrity Checklist ---------------------------------------------
 
 async function runRuntimeChecklist() {
-  const res = await checkGameRuntime(state.gameSource, state.manifest, (msg) => {
-    $("runtime-status").textContent = msg;
-  });
-  const changed = !state.checklist || state.checklist.ok !== res.ok ||
-    state.checklist.items.some((item, i) => item.badge !== res.items[i]?.badge);
-  state.checklist = res;
-  if (changed) dom.sectionChecklist.open = !res.ok;
-  renderChecklist(res);
-  return res;
+  const firstCheck = !state.checklist;
+  dom.btnRecheck.textContent = "Checking…";
+  try {
+    const res = await checkGameRuntime(state.gameSource, state.manifest, msg => {
+      $("runtime-status").title = msg;
+    });
+    state.checklist = res;
+    renderChecklist(res);
+    if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
+    return res;
+  } finally {
+    dom.btnRecheck.textContent = "Re-check";
+    $("runtime-status").title = "Runtime setup";
+  }
 }
 
 function renderChecklist(res) {
   const issues = res.items.filter(i => !["ok", "info"].includes(i.status)).length;
-  dom.sectionChecklist.classList.toggle("healthy", res.ok);
   $("runtime-status").className = res.ok ? "dot ready" : "dot warn";
-  $("runtime-status").textContent = res.ok ? "Runtime ready" :
-    !res.gameValid ? "Check your game folder" : `Runtime setup · ${issues} ${issues === 1 ? "item needs" : "items need"} attention`;
+  $("runtime-status").textContent = res.ok ? "Runtime ready" : `Setup · ${issues} ${issues === 1 ? "item" : "items"}`;
   const writable = state.gameSource.writable;
   $("check-hint").textContent = writable
-    ? "Close the game before installing. Copy downloads into your game folder, then return here to re-check."
-    : "Extract ZIPs into your game folder. Reopen it to pick up new files in read-only mode.";
+    ? "Close the game before installing. Re-check after copying downloads."
+    : "Extract ZIPs into your game folder, then reopen it to see changes.";
   dom.btnInstallTextRuntime.disabled = !res.gameValid || !state.manifest;
   dom.btnInstallTextRuntime.textContent = writable ? "Install Lua & INI" : "Download Lua & INI ZIP";
 
-  const statusBadgeClass = (status) => {
-    if (status === "ok") return "badge-ok";
-    if (status === "warn") return "badge-warn";
-    if (status === "info") return "badge-info";
-    return "badge-err";
+  const guidance = {
+    vanilla_archive: ["Game archive", res.hasExe || res.gameValid ? "Restore the original 1.04 archive." : "Choose the game folder containing Driver.exe."],
+    legacy_layout: ["Legacy installation", "Migrate the old layout first to keep your save IDs."],
+    dsfcars_asi: ["Car plugin", "Copy dsfcars.asi into the plugins folder."],
+    dnghook: ["DriverNGHook", "Extract the archive into the game folder."],
+    asi_loader: ["Ultimate ASI Loader", "Put Win32 dinput8.dll in the game folder."],
+    vc_redist: ["Visual C++ (x86)", "Install once if plugins fail to load."],
+    text_runtime: ["Lua & INI", writable ? "Use Install Lua & INI above." : "Extract the Lua & INI ZIP into the game folder."],
   };
+  dom.checklistGrid.innerHTML = res.items.map(item => {
+    const [name, hint] = guidance[item.id] || [item.title, item.detail];
+    const status = item.status === "ok" ? "ready" : item.status === "info" ? "" : "warn";
+    const link = item.actionLink;
+    const action = link ? `<a class="button" href="${escapeHtml(link.href)}"
+        aria-label="${escapeHtml(link.label)}" title="${escapeHtml(link.label)}"
+        ${link.download ? `download="${escapeHtml(link.download)}"` : 'target="_blank" rel="noopener noreferrer"'}>Download</a>` : "";
+    return `<article class="check-item">
+      <div>
+        <strong class="dot ${status}">${escapeHtml(name)}</strong>
+        <p>${escapeHtml(item.status === "ok" ? item.badge : hint)}</p>
+      </div>
+      ${action}
+    </article>`;
+  }).join("");
+  $("check-details").innerHTML = res.items.map(item => {
+    const paths = item.id === "text_runtime"
+      ? "<code>plugins\\dsfcars.ini</code><code>Common\\UserLuaScripts\\bootstrap.lua</code><code>Common\\UserLuaScripts\\dsfcars\\register.lua</code>"
+      : "";
+    const detail = item.detail.replace(/ Click "Install .+$/, "");
+    return `<p><strong>${escapeHtml(item.title)} · ${escapeHtml(item.badge)}</strong>
+      ${escapeHtml(detail)}${paths}</p>`;
+  }).join("");
+}
 
-  dom.checklistGrid.innerHTML = res.items
-    .map((item) => {
-      const paths = item.id === "text_runtime"
-        ? "<code>plugins\\dsfcars.ini</code><code>Common\\UserLuaScripts\\bootstrap.lua</code><code>Common\\UserLuaScripts\\dsfcars\\register.lua</code>"
-        : "";
-      const detail = item.detail.replace(/ Click "Install .+$/, "");
-      const linkHtml = item.actionLink
-        ? `<div class="check-actions">
-             <a class="button" href="${escapeHtml(item.actionLink.href)}" ${
-               item.actionLink.download
-                 ? `download="${escapeHtml(item.actionLink.download)}"`
-                 : 'target="_blank" rel="noopener noreferrer"'
-             }>${escapeHtml(item.actionLink.label)}</a>
-           </div>`
-        : "";
-      return `<article class="check-item status-${escapeHtml(item.status)}">
-        <div class="check-top">
-          <span class="check-title">${escapeHtml(item.title.replaceAll("/", "\\"))}</span>
-          <span class="badge ${statusBadgeClass(item.status)}">${escapeHtml(item.badge)}</span>
-        </div>
-        <p class="check-detail">${escapeHtml(detail)}${paths}</p>
-        ${linkHtml}
-      </article>`;
-    })
-    .join("");
+function showFeedback(message, kind) {
+  showBanner(dom.sectionChecklist.open ? $("setup-feedback") : dom.globalBanner, message, kind);
 }
 
 async function handleInstallTextRuntime() {
@@ -506,22 +518,18 @@ async function handleInstallTextRuntime() {
     if (state.gameSource.writable) {
       const written = await installTextRuntimeFiles(state.gameSource, state.manifest);
       appendLog(`Installed text runtime files: ${written.join(", ")}`);
-      showBanner(dom.globalBanner, `Installed ${written.join(", ")} into ${state.gameSource.name}.`, "ok");
+      showFeedback(`Installed Lua & INI into ${state.gameSource.name}.`, "ok");
       await runRuntimeChecklist();
     } else {
       const files = await buildTextRuntimeFiles(state.gameSource, state.manifest);
       const blob = buildStoredZipBlob(files.map((f) => ({ path: f.path, data: f.content })));
       triggerDownload(blob, "dsfcars-lua-ini.zip");
-      showBanner(
-        dom.globalBanner,
-        "Downloaded dsfcars-lua-ini.zip. Extract it into your Driver: San Francisco folder.",
-        "ok",
-      );
+      showFeedback("Downloaded dsfcars-lua-ini.zip. Extract it into your Driver: San Francisco folder.", "ok");
     }
   } catch (err) {
-    showBanner(dom.globalBanner, `Failed to install Lua & INI files: ${err.message}`, "err");
+    showFeedback(`Failed to install Lua & INI files: ${err.message}`, "err");
   } finally {
-    dom.btnInstallTextRuntime.disabled = false;
+    dom.btnInstallTextRuntime.disabled = !state.checklist?.gameValid || !state.manifest;
   }
 }
 
@@ -620,6 +628,8 @@ function applyFilters() {
   for (const button of dom.filterSource.children) {
     button.setAttribute("aria-pressed", state.source === button.dataset.value);
   }
+  const filterCount = [make, state.source, compactFilters.matches && state.status].filter(Boolean).length;
+  $("filter-count").textContent = filterCount || "";
   state.filteredRoster = candidates.filter(c => !state.status || c.status === state.status);
   dom.rosterStats.textContent = `${state.filteredRoster.length} of ${state.roster.length} cars`;
   $("btn-sel-all").hidden = state.filteredRoster.length === state.roster.length;
@@ -629,10 +639,16 @@ function applyFilters() {
 }
 
 function statusBadgeHtml(car) {
-  if (car.status === "installed") return '<span class="badge badge-ok">Installed</span>';
-  if (car.status === "update_available") return '<span class="badge badge-warn">Update available</span>';
-  if (car.status === "disabled") return '<span class="badge badge-muted">Disabled</span>';
-  return '<span class="badge badge-muted">Not installed</span>';
+  const statuses = {
+    installed: ["ready", "Installed"],
+    update_available: ["warn", "Update available"],
+    disabled: car.update_available ? ["warn", "Disabled · Update available"] : ["", "Disabled"],
+    not_installed: ["", "Not installed"],
+  };
+  const [style, label] = statuses[car.status] || statuses.not_installed;
+  const version = car.installed_builder?.replace(/^release /, "").replace(/^(?:git )?([a-f0-9]{7})[a-f0-9]{33}/i, "$1");
+  const badge = version && style ? `<span class="version">${escapeHtml(version)}</span>` : "";
+  return `<span class="dot ${style}">${label}${badge}</span>`;
 }
 
 function renderRosterTable() {
@@ -644,33 +660,35 @@ function renderRosterTable() {
     const hint = state.roster.length ? "No cars match your filters." :
       !state.checklist?.gameValid ? "Waiting for a valid game folder." :
       "Add Forza disc images or DLC packs to discover cars.";
-    dom.rosterTbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${hint}</td></tr>`;
+    dom.rosterTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">${hint}</td></tr>`;
     return;
   }
 
   dom.rosterTbody.innerHTML = state.filteredRoster.map(car => {
     const checked = state.selectedKeys.has(car.key);
     const action = car.enabled ? "disable" : "enable";
-    const actions = car.installed ? `<div class="row-actions">
-      <button class="link" data-act="${action}">${car.enabled ? "Disable" : "Enable"}</button>
-      <button class="link" data-act="remove">Remove</button>
-    </div>` : "";
-    const source = car.source_label || car.game || "?";
-    const builder = car.installed ? escapeHtml(car.installed_builder || "unknown") : "";
-    const update = car.update_available ? ` <span>→ ${escapeHtml(state.currentBuilder || "current")}</span>` : "";
-    return `<tr data-key="${escapeHtml(car.key)}" class="${canBuild(car) ? "selectable" : ""} ${checked ? "row-selected" : ""}">
+    const actions = car.installed ? `<details class="menu row-actions">
+      <summary aria-label="Manage ${escapeHtml(car.display || car.media)}" title="Manage car">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="4"/></svg>
+      </summary>
+      <div class="popup">
+        <button data-act="${action}">${car.enabled ? "Disable" : "Enable"}</button>
+        <button data-act="remove">Remove</button>
+      </div>
+    </details>` : "";
+    const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
+      car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
+    return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
+        class="${canBuild(car) ? "selectable" : ""} ${checked ? "row-selected" : ""}">
       <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
         ${checked ? "checked" : ""} ${canBuild(car) ? "" : "disabled title='Source not mounted'"} /></td>
       <td>
         <span class="make">${escapeHtml(car.make)}</span>
         <span class="cell-model">${escapeHtml(car.model)}</span>
-        <span class="cell-media">${escapeHtml(car.media)}</span>
+        <span class="year">${escapeHtml(car.year)}</span>
+        <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>${canBuild(car) ? "" : " · Offline"}
       </td>
-      <td class="year">${escapeHtml(car.year ?? "—")}</td>
-      <td title="${escapeHtml(car.where)}">${sourceChip(source, source)}${canBuild(car) ? "" : " · Offline"}</td>
-      <td>${statusBadgeHtml(car)}</td>
-      <td class="cell-builder">${builder}${update}</td>
-      <td>${car.model_id == null ? "" : `<span class="model-id">#${escapeHtml(car.model_id)}</span>`}</td>
+      <td class="status">${statusBadgeHtml(car)}</td>
       <td class="col-actions">${actions}</td>
     </tr>`;
   }).join("");
@@ -792,14 +810,17 @@ function resetBuild() {
   dom.buildFeed.replaceChildren();
   dom.btnDownloadOverlay.classList.add("hidden");
   $("log-panel").open = false;
+  $("workers").open = false;
 }
 
 function renderWorkerSlots(slotStates) {
+  const active = slotStates.filter(s => s.busy).length;
+  $("worker-summary").textContent = slotStates.length === 1
+    ? (active ? "1 worker active" : "1 worker idle")
+    : `${active} of ${slotStates.length} workers active`;
   dom.workerSlots.innerHTML = slotStates.map((s, i) =>
-    `<div class="slot-chip ${s.busy ? "active" : ""}">
-       <span class="dot">Worker ${i + 1}</span>
-       <strong>${escapeHtml(s.car || (s.busy ? "Preparing" : "Idle"))}</strong>
-       ${escapeHtml(s.text)}
+    `<div class="dot ${s.busy ? "ready" : ""}">
+       Worker ${i + 1} · ${escapeHtml(s.car ? s.car + " · " : "")}${escapeHtml(s.text)}
      </div>`
   ).join("");
 }
@@ -817,9 +838,9 @@ function appendBuildCard(res) {
   }
 
   const sizeText = res.dsfcar_bytes ? formatBytes(res.dsfcar_bytes.byteLength) : "";
-  const hostInfo = res.report?.host ? `Host #${res.report.host}` : "";
+  if (res.report?.host) card.title = `Host #${res.report.host}`;
   const metaLine = res.ok
-    ? [hostInfo, `${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
+    ? [`${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
     : res.error || "Conversion failed";
 
   card.innerHTML = `
@@ -1136,26 +1157,31 @@ function addSources(files) {
   if (state.checklist?.gameValid) return runDiscover();
 }
 
+const compactFilters = window.matchMedia("(max-width: 1020px)");
+
 function wireEvents() {
   dom.workerCount.value = String(Math.min(Math.max(1, (navigator.hardwareConcurrency || 4) - 1), 4));
   dom.workerCount.addEventListener("change", updateBuildButton);
   $("log-panel").addEventListener("toggle", renderLog);
 
-  const menus = document.querySelectorAll(".menu");
+  $("runtime-status").addEventListener("click", () => dom.sectionChecklist.showModal());
+  dom.sectionChecklist.addEventListener("close", () => showBanner($("setup-feedback"), ""));
+  $("close-setup").addEventListener("click", () => dom.sectionChecklist.close());
+
   document.addEventListener("click", e => {
-    for (const menu of menus) {
-      if (!menu.contains(e.target) || e.target.closest("button")) menu.open = false;
+    for (const menu of document.querySelectorAll(".menu[open]")) {
+      if (!menu.contains(e.target) || (e.target.closest("button") && menu.id !== "more-filters")) menu.open = false;
     }
   });
   document.addEventListener("keydown", e => {
     if (e.key === "Escape") {
-      for (const menu of menus) {
-        if (menu.open) menu.querySelector("summary").focus();
+      for (const menu of document.querySelectorAll(".menu[open]")) {
+        menu.querySelector("summary").focus();
         menu.open = false;
       }
     }
     if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || e.target.matches?.("input, select")) return;
-    if (!state.gameSource || state.busy || dom.sectionRoster.hidden) return;
+    if (!state.gameSource || state.busy || dom.sectionRoster.hidden || dom.sectionChecklist.open) return;
     e.preventDefault();
     dom.filterSearch.focus();
     dom.filterSearch.select();
@@ -1163,7 +1189,7 @@ function wireEvents() {
 
   if (!hasDirectoryPicker()) {
     dom.btnAddForzaDir.hidden = true;
-    document.querySelector(".controls [data-open-game]").hidden = true;
+    document.querySelector("#location [data-open-game]").hidden = true;
     showBanner(dom.pickerFallback, "This browser will open your game folder read-only and export a ZIP. Use Chrome or Edge for direct installation.");
   }
   for (const button of document.querySelectorAll("[data-open-game]")) {
@@ -1222,7 +1248,15 @@ function wireEvents() {
     }
   });
 
-  // Filters
+  // Share the status buttons between the wide toolbar and the narrow filter menu.
+  function placeStatusFilter() {
+    if (compactFilters.matches) $("more-filters").querySelector(".popup").prepend(dom.filterStatus);
+    else $("more-filters").before(dom.filterStatus);
+    applyFilters();
+  }
+  compactFilters.addEventListener("change", placeStatusFilter);
+  placeStatusFilter();
+
   function filterFromTop() {
     if (dom.sectionRoster.getBoundingClientRect().top < 0) dom.sectionRoster.scrollIntoView();
     applyFilters();
@@ -1283,12 +1317,22 @@ function wireEvents() {
     row.classList.toggle("row-selected", chk.checked);
     updateBuildButton();
   });
+  // Open upwards near the end of the list, including when the selection bar is visible.
+  dom.rosterTbody.addEventListener("toggle", e => {
+    const menu = e.target;
+    if (!menu.matches(".row-actions[open]")) return;
+    const popup = menu.querySelector(".popup");
+    const bar = $("action-bar");
+    const limit = bar.hidden ? window.innerHeight : bar.getBoundingClientRect().top;
+    menu.classList.remove("above");
+    menu.classList.toggle("above", popup.getBoundingClientRect().bottom > limit);
+  }, true);
   dom.rosterTbody.addEventListener("click", e => {
     const row = e.target.closest("tr[data-key]");
     if (!row || e.target.closest("input")) return;
     const button = e.target.closest("button[data-act]");
     if (button) runOperation(() => handleRowAction(button.dataset.act, row.dataset.key));
-    else row.querySelector(".row-chk").click();
+    else if (!e.target.closest(".row-actions")) row.querySelector(".row-chk").click();
   });
 
   $("btn-results").addEventListener("click", () => showStudio(true));
