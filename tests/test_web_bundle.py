@@ -124,7 +124,7 @@ class TestWebBundle(unittest.TestCase):
                     "lua.bootstrap",
                     "locale.strings",
                     "hud.fonts",
-                    "archive.lamp_shaders",
+                    "archive.lamp_shaders_v2",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -372,7 +372,7 @@ function makeSource(entries) {{
 const spBytes = new TextEncoder().encode("vanilla-104-sp");
 const spDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spBytes)))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
-const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders\\0";
+const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\\0";
 const oldAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\\0";
 const goodAsiSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(goodAsi))))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -384,7 +384,7 @@ const manifest = {{
       path: "plugins/dsfcars.asi",
       download: "assets/dsfcars.asi",
       sha256: goodAsiSha,
-      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"],
+      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders_v2"],
     }},
     dnghook: {{ path: "plugins/DriverNGHook.asi", version: "0.7.2-fix2", url: "https://example.invalid/hook.7z" }},
     asi_loader: {{ names: ["dinput8.dll"], version: "v9.7.4", url: "https://example.invalid/loader.zip" }},
@@ -412,16 +412,17 @@ const withHook = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/Dri
 assert.equal(withHook.ok, true);
 assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
-// 3. Outdated dsfcars.asi (missing lua.bootstrap) and missing loader: no DriverNGHook requirement.
+// 3. Outdated dsfcars.asi (v1 lamp_shaders, missing lua.bootstrap & v2) and fallback default capabilities.
 const outdated = await checkGameRuntime(makeSource({{
   "Driver.exe": "MZ",
   "Install/dngvehicles.sp": spBytes,
   "plugins/dsfcars.asi": oldAsi,
-}}), manifest);
+}}), {{ vanilla: manifest.vanilla, runtime: {{}} }});
 assert.equal(outdated.ok, false);
 assert.equal(outdated.items.some((i) => i.id === "dnghook" || i.id === "vc_redist"), false);
 assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
+assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v2/);
 assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
@@ -569,6 +570,71 @@ assert.equal(await mod.loadGameHandle(), null);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_web_worker_pack_single_dsfcar_requires_lamp_shaders_v2(self) -> None:
+        """P1 #2: web/worker_py.py _pack_single_dsfcar() requires archive.lamp_shaders_v2 (not v1) for optics cars."""
+        import importlib.util
+        import io
+        import struct
+
+        from tests.test_dsfcar import vehc as make_vehc
+
+        from dsfforza.convert import lamp_shaders as ls
+        from dsfforza.formats import chnk
+        from dsfforza.formats.vehicles import VSCT_RECORD
+
+        spec = importlib.util.spec_from_file_location("web_worker_py", REPO / "web" / "worker_py.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def _leaf(tag: str, data: bytes) -> chnk.Entry:
+            return chnk.Entry(
+                tag=tag, offset=0, size=len(data), version=0, align_log2=4, name="", name_raw=b"", payload=data
+            )
+
+        def _cont(tag: str, kids: list[chnk.Entry]) -> chnk.Entry:
+            return chnk.Entry(
+                tag=tag,
+                offset=0,
+                size=0,
+                version=0,
+                align_log2=4,
+                name="",
+                name_raw=b"",
+                chunk_version=3,
+                children=kids,
+            )
+
+        marh_data = bytearray(40)
+        struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+        marh_data[16:24] = ls.UID_LENS_MUL
+        full_v = make_vehc(304)
+        full_v.children.append(
+            _cont("MDXN", [_cont("DRSP", [_cont("MACO", [_cont("MARC", [_leaf("MARH", bytes(marh_data))])])])])
+        )
+        records = b"".join(VSCT_RECORD.pack(266, 1, 2, 3, b"host", *range(6)) for _ in range(3))
+        buf = io.BytesIO()
+        chnk.write_chunk(buf, None, [full_v, make_vehc(None), make_vehc(None), _leaf("VSCT", records)])
+        car_sp = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "test.dsfcar"
+            entry = {
+                "game": "FH1",
+                "media": "TEST_Car_12",
+                "spool_id": 304,
+                "host": 266,
+                "name": "Test Car (2012)",
+                "year": 2012,
+                "handling": {"bars": {"speed": 0.5, "strength": 0.5, "drift": 0.5}},
+            }
+            t_info = {"make": "Test", "model": "Car", "family": "Test", "year": 2012}
+            manifest, _ = mod._pack_single_dsfcar(
+                entry, t_info, "Test", car_sp, {}, out_path, version=1, builder="test"
+            )
+            self.assertIn("archive.lamp_shaders_v2", manifest["requires"])
+            self.assertNotIn("archive.lamp_shaders", manifest["requires"])
 
 
 if __name__ == "__main__":

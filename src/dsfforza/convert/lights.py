@@ -1116,6 +1116,7 @@ class LampPlan:
     unlit: list = field(default_factory=list)  # lamp keys that got no entry
     slots: list = field(default_factory=list)  # per host light entry: (offset, id, Lamp | None)
     fallback_lenses: set = field(default_factory=set)  # id(sub) of native lenses kept on Lights (no drawn backing)
+    optics_tri_lamp: dict = field(default_factory=dict)  # (id(sub), tri_idx) -> lamp key (non-emitting shatter/s9 only)
 
     @classmethod
     def build(
@@ -1861,8 +1862,118 @@ class LampPlan:
                 lamp.colour = new
         return changed
 
+    def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
+        """Collect (surface_cache, own, by_end_side) of already-assigned emitting backing lamps."""
+        import numpy as np
+
+        surfaces: dict[tuple[int, bool], tuple[list, list]] = {}
+        own: dict[tuple[str, int, bool], set] = {}
+        by_end_side: dict[tuple[bool, str], set] = {}
+        for section in sections:
+            for sub in section.subsections:
+                sid = id(sub)
+                if sid in optics_subs:
+                    continue
+                pool = section.vertices_for(sub)
+                for k, t in enumerate(sub.triangles()):
+                    key = self.tri_lamp.get((sid, k))
+                    lamp = self.lamps.get(key) if key is not None else None
+                    if lamp is None or lamp.light_id is None:
+                        continue
+                    pts = tuple(place.point(pool[i].position) for i in t)
+                    front = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0 > mid_z
+                    s_pts, s_keys = surfaces.setdefault((sub.lod, front), ([], []))
+                    s_pts.append(pts)
+                    s_keys.append(key)
+                    own.setdefault((section.name, sub.lod, front), set()).add(key)
+                    by_end_side.setdefault((front, lamp.side), set()).add(key)
+        surface_cache: dict[tuple[int, bool], tuple[np.ndarray, list, np.ndarray]] = {}
+        for sk, (pts_list, key_list) in surfaces.items():
+            arr = np.array(pts_list, dtype=np.float64).reshape(-1, 3, 3)
+            surface_cache[sk] = (arr, key_list, arr[:, :, 2].mean(1))
+        return surface_cache, own, by_end_side
+
+    def _bind_optics_piece(self, rs, corners, keys, z, sec_keys, same_side) -> None:
+        import numpy as np
+
+        got = _inside_xy_batch(rs, corners, keys, z)
+        behind = set(got.values())
+        if not behind and sec_keys:
+            behind = {
+                k for k in sec_keys if any(math.dist(self.lamps[k].position, r.centre) < CLEAR_LENS_REACH for r in rs)
+            }
+        if not behind:
+            pts = np.array([r.pts for r in rs], dtype=np.float64).reshape(-1, 3)
+            lo, hi = pts.min(0), pts.max(0)
+            c_lo, c_hi = corners.min(1), corners.max(1)
+            hit = (
+                (c_lo[:, 0] < hi[0])
+                & (c_hi[:, 0] > lo[0])
+                & (c_lo[:, 1] < hi[1])
+                & (c_hi[:, 1] > lo[1])
+                & (c_hi[:, 2] > lo[2] - CLEAR_LENS_REACH)
+                & (c_lo[:, 2] < hi[2] + CLEAR_LENS_REACH)
+            )
+            behind = {keys[i] for i in np.nonzero(hit)[0]}
+        if not behind and same_side:
+            behind = {
+                k for k in same_side if any(math.dist(self.lamps[k].position, r.centre) < CLEAR_LENS_REACH for r in rs)
+            }
+        if not behind:
+            return
+        sid = id(rs[0].sub)
+        for r in rs:
+            key = got.get(id(r)) or min(behind, key=lambda k: (math.dist(self.lamps[k].position, r.centre), k))
+            self.optics_tri_lamp[(sid, r.k)] = key
+
+    def bind_native_optics(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]) -> LampPlan:
+        """Assign s9.byte2 (`lightId + 1`) to non-emitting native-optics triangles (detail_glass_*,
+        lights_glass, lamp-cover glass) from the already-assigned backing lamp behind each piece.
+
+        Populates only `self.optics_tri_lamp`, leaving `self.lamps`, `self.tri_lamp`, `self.slots`,
+        `rear_tail_lamp()`, `front_head_lamp()`, `report()`, and `patch_upvh()` untouched. Triangles
+        with no assigned backing lamp within CLEAR_LENS_REACH stay at s9.byte2 = 0 (they still crush
+        via s12, but do not shatter on lamp break)."""
+        self.optics_tri_lamp.clear()
+        self.__dict__.pop("_by_sub_light", None)
+        if not optics_subs or not self.tri_lamp:
+            return self
+        surface_cache, own, by_end_side = self._assigned_lamp_surfaces(sections, place, mid_z, optics_subs)
+        if not surface_cache:
+            return self
+
+        for section in sections:
+            for sub in section.subsections:
+                if id(sub) not in optics_subs:
+                    continue
+                pool = section.vertices_for(sub)
+                by_end: dict[tuple[bool, str], list[Tri]] = {}
+                for k, t in enumerate(sub.triangles()):
+                    pts = tuple(place.point(pool[i].position) for i in t)
+                    area, centre, normal = _tri_geometry(pts, [place.normal(pool[i].normal) for i in t])
+                    front = centre[2] > mid_z
+                    side = "L" if centre[0] > 0 else "R"
+                    by_end.setdefault((front, side), []).append(
+                        Tri(sub, k, LENS, side, front, WHITE, area, centre, normal, sub.lod, pts)
+                    )
+                for (front, side), group in by_end.items():
+                    surf = surface_cache.get((sub.lod, front))
+                    if surf is None:
+                        cands = [sl for (sl, sf) in surface_cache if sf == front]
+                        surf = surface_cache[(min(cands, key=lambda sl: abs(sl - sub.lod)), front)] if cands else None
+                    if surf is None:
+                        continue
+                    corners, keys, z = surf
+                    sec_keys = own.get((section.name, sub.lod, front), set())
+                    same_side = by_end_side.get((front, side), set()) | by_end_side.get((front, "C"), set())
+                    for members in _pieces([r.pts for r in group]):
+                        self._bind_optics_piece([group[m] for m in members], corners, keys, z, sec_keys, same_side)
+        return self
+
     def light_byte(self, sub, k) -> int:
         key = self.tri_lamp.get((id(sub), k))
+        if key is None:
+            key = self.optics_tri_lamp.get((id(sub), k))
         if key is None:
             return 0
         lamp = self.lamps.get(key)
@@ -1878,6 +1989,10 @@ class LampPlan:
                 lamp = lamps.get(key)
                 if lamp is not None and lamp.light_id is not None:
                     by_sub.setdefault(sid, {})[k] = lamp.light_id + 1
+            for (sid, k), key in self.optics_tri_lamp.items():
+                lamp = lamps.get(key)
+                if lamp is not None and lamp.light_id is not None:
+                    by_sub.setdefault(sid, {}).setdefault(k, lamp.light_id + 1)
             self._by_sub_light = by_sub
         return by_sub.get(id(sub))
 

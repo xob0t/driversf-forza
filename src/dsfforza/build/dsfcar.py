@@ -78,8 +78,6 @@ SUFFIX = ".dsfcar"
 # "Telling Lua the plugin is there"); register.lua registers no package car without it.
 # "archive.slots": [archive] vehicle_slots, more vehicle models at once than the vanilla 35
 # (research/traffic.md, "The spool slot limit"); the car manager's traffic budget needs it.
-# "archive.lamp_shaders": runtime injection of custom lamp-optics GPCH shaders into SSIC
-# (tools/asi/src/ssic_optics.cpp) so .dsfcar packages work on unmodified vanilla dngvehicles.sp.
 # "lua.bootstrap": [lua] bootstrap, built-in Lua bootstrapper hooking OpenScriptLoader (0x005E7E04)
 # so dsfcars.asi loads Common\UserLuaScripts\bootstrap.lua and logs print() without DriverNGHook.
 # "archive.gui_pictures": [archive] pictures_list, virtual Install\gui.sp SPOI injection from per-car
@@ -88,17 +86,20 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
+# "archive.lamp_shaders_v2": runtime injection of v2 (0xF024A011..0xF024A015) stride-32 lamp-optics
+# GPCHs into SSIC (tools/asi/src/ssic_optics.cpp), with pass-gated s12 crush morph, broken-lamp UV1
+# shatter (g_texDecalNormalMap), and exact sqrt-RT pass-1 reflection energy.
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
     "archive.redirect_chain",
     "lua.packages",
     "archive.slots",
-    "archive.lamp_shaders",
     "lua.bootstrap",
     "archive.gui_pictures",
     "locale.strings",
     "hud.fonts",
+    "archive.lamp_shaders_v2",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -579,7 +580,7 @@ def _pack_one_car(
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     if _car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders")
+        requires.append("archive.lamp_shaders_v2")
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:

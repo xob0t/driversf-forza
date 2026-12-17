@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 
 from dsfforza.convert.damage.core import (
     FACING_WEIGHT,
+    PAINT_MATERIALS,
     Box,
     Grid,
     _angles_of,
@@ -17,8 +19,100 @@ from dsfforza.convert.damage.core import (
     _sub,
     load_mesh,
 )
+from dsfforza.convert.dsf_common import SHARED, SHARED_EXTERIOR
 from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child, payload
+
+_SHARED_DECAL_MATS = frozenset(SHARED.values()) | frozenset(SHARED_EXTERIOR.values()) | frozenset(PAINT_MATERIALS)
+_DECAL_TEXTURE = bytes.fromhex("00122b6db3fa1227")  # SSIC: shared dent-normal / scratch-mask (alpha) atlas
+# Decoded 00122b6db3fa1227 alpha separation across all 150 vanilla hosts: every shatter-bearing lit chart
+# has min(alpha) <= 126, while clean/opaque lit charts have >= 163 (and u >= 0.92, v <= 0.15 is alpha == 255).
+_SHATTER_ALPHA_LIMIT = 128
+_DECAL_CLEAN_CORNER_U = 0.92
+_DECAL_CLEAN_CORNER_V = 0.15
+_DECAL_ALPHA_CACHE: dict[tuple[str, int, int], np.ndarray | None] = {}
+
+
+def _decal_alpha(stream) -> np.ndarray | None:
+    """Decode and cache the alpha channel (H, W) uint8 of SSIC's shared damage decal atlas."""
+    cache_key: tuple[str, int, int] | None = None
+    name = getattr(stream, "name", None)
+    if isinstance(name, (str, Path)):
+        try:
+            path = Path(name)
+            st = path.stat()
+            cache_key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+            if cache_key in _DECAL_ALPHA_CACHE:
+                return _DECAL_ALPHA_CACHE[cache_key]
+        except OSError:
+            cache_key = None
+
+    from dsfforza.formats.chnk import read_chunk, walk
+    from dsfforza.formats.dds import decode_dds
+
+    pos0 = stream.tell()
+    alpha: np.ndarray | None = None
+    try:
+        root = read_chunk(stream, 0, depth=1)
+        ssic = next((e for e in root.entries if e.tag == "SSIC"), None)
+        if ssic is not None:
+            ssic_chunk = read_chunk(stream, ssic.offset)
+            dds = next(
+                (
+                    payload(stream, child(e, "DXTC"))
+                    for _, e in walk(ssic_chunk.entries)
+                    if e.tag == "TEXC" and payload(stream, child(e, "UIDC"))[:8] == _DECAL_TEXTURE
+                ),
+                None,
+            )
+            if dds is not None:
+                w, h, rgba = decode_dds(dds)
+                alpha = np.frombuffer(rgba, np.uint8).reshape(h, w, 4)[:, :, 3].copy()
+    except (OSError, ValueError, KeyError, StopIteration):
+        alpha = None
+    finally:
+        stream.seek(pos0)
+    if cache_key is not None:
+        _DECAL_ALPHA_CACHE[cache_key] = alpha
+    return alpha
+
+
+def _chart_has_shatter(tris: list, ns: list[int], decal_alpha: np.ndarray | None) -> bool:
+    """Whether a host lit-lamp UV1 chart samples a shatter-bearing cavity (alpha < 128) on 00122b6db3fa1227."""
+    if decal_alpha is None:
+        return any(not (u >= _DECAL_CLEAN_CORNER_U and v <= _DECAL_CLEAN_CORNER_V) for n in ns for u, v in tris[n][1])
+    h, w = decal_alpha.shape
+    for n in ns:
+        (u0, v0), (u1, v1), (u2, v2) = tris[n][1]
+        samples = (
+            (u0, v0),
+            (u1, v1),
+            (u2, v2),
+            ((u0 + u1) * 0.5, (v0 + v1) * 0.5),
+            ((u1 + u2) * 0.5, (v1 + v2) * 0.5),
+            ((u2 + u0) * 0.5, (v2 + v0) * 0.5),
+            ((u0 + u1 + u2) / 3.0, (v0 + v1 + v2) / 3.0),
+        )
+        for u, v in samples:
+            ui = min(w - 1, max(0, int((u % 1.0) * w)))
+            vi = min(h - 1, max(0, int((v % 1.0) * h)))
+            if int(decal_alpha[vi, ui]) < _SHATTER_ALPHA_LIMIT:
+                return True
+    return False
+
+
+def _shatter_lamp_tris(
+    tris: list, chart: list[int], lamp_candidates: list[int], decal_alpha: np.ndarray | None
+) -> list[int]:
+    """Filter lit-lamp candidates to charts that contain broken-lamp shatter alpha on 00122b6db3fa1227."""
+    if not lamp_candidates:
+        return []
+    by_chart: dict[int, list[int]] = defaultdict(list)
+    for n in lamp_candidates:
+        by_chart[chart[n]].append(n)
+    kept = [n for ns in by_chart.values() if _chart_has_shatter(tris, ns, decal_alpha) for n in ns]
+    return kept or lamp_candidates
+
 
 # --- decal / scratch UVs ------------------------------------------------------------
 #
@@ -183,11 +277,19 @@ class Uv1Field:
     coordinates normalised by the host car box, grouped for lookups by
     (panel pair, material), material class and all."""
 
-    def __init__(self, tris, box: Box):
+    def __init__(
+        self,
+        tris,
+        box: Box,
+        lamp_tris: set[int] | frozenset[int] | None = None,
+        decal_alpha: np.ndarray | None = None,
+    ):
         self.box = box
         self.tris = tris  # (normalised a, b, c), (uv a, b, c), pair, material, local, unit normal
         self.groups: dict[tuple, Grid] = {}
         keys = defaultdict(list)
+        lamp_set = lamp_tris or ()
+        lamp_candidates: list[int] = []
         for n, t in enumerate(tris):
             uvs = t[1]
             # Triangles whose UV1 collapses to one texel are the surfaces
@@ -211,6 +313,8 @@ class Uv1Field:
             keys[("pc", t[2], t[4])].append(n)
             keys[("c", t[4])].append(n)
             keys[("all",)].append(n)
+            if n in lamp_set:
+                lamp_candidates.append(n)
         # Charts: triangles joined through vertices with the same position and UV1.
         parent = list(range(len(tris)))
 
@@ -233,6 +337,9 @@ class Uv1Field:
                 else:
                     owner[key] = n
         self.chart = [find(n) for n in range(len(tris))]
+        for n in _shatter_lamp_tris(tris, self.chart, lamp_candidates, decal_alpha):
+            keys[("lamp_p", tris[n][2])].append(n)
+            keys[("lamp",)].append(n)
         for n in keys[("all",)]:
             keys[("chart", self.chart[n])].append(n)
         centroids = [
@@ -268,12 +375,17 @@ class Uv1Field:
                         pos = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
                         uv1 = vm.element_array(vb, e8)[:, 2:4].astype(np.float64)
                         e9 = vb.element(9)
-                        arr9 = vm.element_array(vb, e9)[:, :2] if e9 is not None else None
-                        cached = (pos, uv1, arr9)
+                        if e9 is not None:
+                            s9_all = vm.element_array(vb, e9)
+                            arr9 = s9_all[:, :2]
+                            arr9_light = s9_all[:, 2]
+                        else:
+                            arr9 = arr9_light = None
+                        cached = (pos, uv1, arr9, arr9_light)
                     vb_cache[vb.uid] = cached
                 if cached is False:
                     continue
-                pos, uv1, arr9 = cached
+                pos, uv1, arr9, arr9_light = cached
                 tris = vm.submodel_tris(mesh, sub)
                 if not len(tris):
                     continue
@@ -290,12 +402,18 @@ class Uv1Field:
                 tris_ok = tris[ok]
                 chunks_pts.append(tp[ok])
                 ln_ok = ln[ok]
+                lit_tri = (
+                    (arr9_light[tris_ok] > 0).any(axis=1).tolist()
+                    if (arr9_light is not None and mask in (4, 2) and sub.material not in _SHARED_DECAL_MATS)
+                    else None
+                )
                 meta.append(
                     (
                         uv1[tris_ok].tolist(),
                         arr9[tris_ok[:, 0]].tolist() if arr9 is not None else None,
                         sub.material,
                         sub.material in local_materials,
+                        lit_tri,
                         (cx[ok] / ln_ok).tolist(),
                         (cy[ok] / ln_ok).tolist(),
                         (cz[ok] / ln_ok).tolist(),
@@ -311,14 +429,27 @@ class Uv1Field:
         c_arr = np.array(box.centre, dtype=np.float64)
         hs_arr = np.array(box.size, dtype=np.float64) / 2.0
         norm_pts = ((all_pts - c_arr) / hs_arr).tolist()
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(norm_pts, meta)
+        decal_alpha = _decal_alpha(stream) if lamp_tris else None
+        return Uv1Field(out_tris, box, lamp_tris=lamp_tris, decal_alpha=decal_alpha)
+
+    @staticmethod
+    def _build_uv1_tris(norm_pts: list, meta: list) -> tuple[list, set[int]]:
+        """Build the general UV1 triangle list (100% untouched for paint/chassis/shared/unlit)
+        and the dedicated index set of host lit-lamp triangles (s9.byte2 > 0 on non-shared
+        Lights materials) for broken-lamp UV1 lookups."""
         out_tris = []
+        lamp_tris: set[int] = set()
         offset = 0
-        for uvs_list, s9_list, mat, is_loc, nx, ny, nz in meta:
+        for uvs_list, s9_list, mat, is_loc, lit_tri, nx, ny, nz in meta:
             m = len(uvs_list)
             pts_slice = norm_pts[offset : offset + m]
             offset += m
-            if s9_list is not None:
-                out_tris.extend(
+            s9_iter = s9_list if s9_list is not None else [(0, 0)] * m
+            for i, (p, u, s, x, y, z) in enumerate(zip(pts_slice, uvs_list, s9_iter, nx, ny, nz, strict=True)):
+                if lit_tri is not None and lit_tri[i]:
+                    lamp_tris.add(len(out_tris))
+                out_tris.append(
                     (
                         ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
                         [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
@@ -327,29 +458,28 @@ class Uv1Field:
                         is_loc,
                         (x, y, z),
                     )
-                    for p, u, s, x, y, z in zip(pts_slice, uvs_list, s9_list, nx, ny, nz, strict=True)
                 )
-            else:
-                out_tris.extend(
-                    (
-                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
-                        [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
-                        (0, 0),
-                        mat,
-                        is_loc,
-                        (x, y, z),
-                    )
-                    for p, u, x, y, z in zip(pts_slice, uvs_list, nx, ny, nz, strict=True)
-                )
-        return Uv1Field(out_tris, box)
+        return out_tris, lamp_tris
 
     def lookup(
-        self, q, pair, material: bytes, local: bool, any_panel: bool = False, normal=None, chart: int | None = None
+        self,
+        q,
+        pair,
+        material: bytes,
+        local: bool,
+        any_panel: bool = False,
+        normal=None,
+        chart: int | None = None,
+        *,
+        lamp: bool = False,
     ):
         """(UV1, chart) at normalised point q from the nearest host triangle
         facing the same way (`normal`, car space): same panel and material, else
-        same panel and material class, else same class; only `chart` if given."""
-        for key in self._keys(pair, material, local, any_panel, chart):
+        same panel and material class, else same class; only `chart` if given.
+        When `lamp` is True (vertices with s9.byte2 > 0), prefers the dedicated
+        host lit-lamp triangle pool so broken-lamp UV1 never drifts onto paint
+        or non-lamp Lights trims."""
+        for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
             grid = self.groups.get(key)
             if grid is None:
                 continue
@@ -369,10 +499,12 @@ class Uv1Field:
         return None
 
     @staticmethod
-    def _keys(pair, material: bytes, local: bool, any_panel: bool, chart: int | None) -> list:
+    def _keys(pair, material: bytes, local: bool, any_panel: bool, chart: int | None, *, lamp: bool = False) -> list:
         """The groups lookup tries, in order."""
+        lamp_keys = (([] if any_panel else [("lamp_p", pair)]) + [("lamp",)]) if lamp else []
         return (
             ([("chart", chart)] if chart is not None else [])
+            + lamp_keys
             + ([] if any_panel else [("pm", pair, material), ("pc", pair, local)])
             + [("c", local), ("all",), ("tiled",)]
         )
@@ -460,8 +592,10 @@ class Uv1Field:
         non-finite score goes to lookup."""
         out: list = [None] * len(items)
         by_group = defaultdict(list)
-        for i, (_, pair, material, local, any_panel, _, chart) in enumerate(items):
-            for key in self._keys(pair, material, local, any_panel, chart):
+        for i, item in enumerate(items):
+            _, pair, material, local, any_panel, _, chart = item[:7]
+            lamp = item[7] if len(item) > 7 else False
+            for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
                 grid = self.groups.get(key)
                 if grid is not None and grid.points:
                     by_group[key].append(i)
@@ -485,7 +619,8 @@ class Uv1Field:
         for key, idx in by_group.items():
             self._lookup_group(self.groups[key], items, idx, corners, edges, tnormals, tuvs, out, slow)
         for i in slow:
-            out[i] = self.lookup(*items[i])
+            it = items[i]
+            out[i] = self.lookup(*it[:7], lamp=bool(it[7]) if len(it) > 7 else False)
         return out
 
 

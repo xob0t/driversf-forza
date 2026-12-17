@@ -584,11 +584,13 @@ default state onto `GLOBAL_Glass`.
 
 ### Custom shader set (`src/dsfforza/convert/lamp_shaders.py`)
 
-Five custom `GPCH` effects (compiled with `d3dx9_36.dll` `fx_2_0`, `technique Tech`, standard
-4-element `GPVD` matching `GLOBAL_Glass` GPCH 46/54, DSF `g_PanelTransforms` + spherical normal
-unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GPU:
+Five custom `GPCH` effects (compiled with `d3dx9_36.dll` `fx_2_0`, `technique Tech`, 5-element
+stride-32 `GPVD` matching `Lights_LOD1` GPCH 173 `0xa7ca67ec` and `Lights` GPCH 130 `0x0c8319be`,
+DSF `g_PanelTransforms` + `g_v4PerPanelData` `s12` crush morph + `s5.zw` normal-delta unpack +
+`g_v4LightColours` broken-lamp shatter via `g_samDecalNormalMap` + linear fog) reproduce Forza's
+multi-layer lamp stack natively on the GPU:
 
-1. **`FORZA_LensMultiply` (`0xF024A001`)**: `detail_glass_clear`, `_amber`, `_red` pass 0 —
+1. **`FORZA_LensMultiply` (`0xF024A011`, v2)**: `detail_glass_clear`, `_amber`, `_red` pass 0 —
    `DESTCOLOR, ZERO`, `rs_zwriteenable=0`, `rs_cullmode=2`, `SortMode=1`.
    Samples the lens texel `L` from `g_samDiffuseMap` (hardware sRGB-decoded) and outputs
    `lerp(max(L * scale + bias, 0), 1, fog)` (lower clamp at 0 matches Forza's `sqrt(max(..., 0))`
@@ -598,22 +600,34 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
    - `detail_glass_red`: `scale = (LightValues - DarkValues, 1, 1)`, `bias = (DarkValues, 0, 0)` (shared defaults `DarkValues=0`, `LightValues=1`).
    In DSF's linear HDR scene target this multiplies what lies behind (lit reflector + bulb
    emission) by the exact linear Forza filter (`(sqrt(B) * sqrt(flt))^2 = B * flt`).
-2. **`FORZA_LensReflect_Full` / `_LOD1` (`0xF024A002` / `0xF024A003`)**: `detail_glass_*` pass 1 —
+   On damaged passes (`g_fDamageEnabled = 1.0`), when `g_v4LightColours[s9.z].w > 0.005`
+   (lamp broken), blends `flt = lerp(1.0, flt, decalA)` using `tex2D(g_samDecalNormalMap, uv1).a`
+   so shattered-away glass (`decalA -> 0`) stops filtering while the backing `Lights` mesh applies
+   `decal.a` once without double attenuation.
+2. **`FORZA_LensReflect_Full` / `_LOD1` (`0xF024A012` / `0xF024A013`, v2)**: `detail_glass_*` pass 1 —
    `ONE, ONE`, `rs_zwriteenable=0`, `rs_cullmode=2`, `SortMode=1`, sharing the exact same
    VB/IB slice as its `FORZA_LensMultiply` twin (zero extra geometry).
    Computes Forza's decoded `detail_glass_*` pass-1 Fresnel clearcoat without artificial upper
-   clamps (`shaders_v16.fxobj` PS microcode):
-   `f = FresnelScale * ndv^FresnelPower + FresnelBiasA` (unsaturated, exact `ndv > 0` power),
-   `k = max(lerp(Glancing, Direct, f), 0)` (lower clamp at 0 matches Xbox 360 unsigned `7e3`
-   EDRAM `D3DFMT_A2B10G10R10F_EDRAM` `0x1A2201BF` [section 1] clamping negative outputs on cars
-   like `FOR_Explorer_10` (`-2.900`) and `AST_DB4GT_60` (`-0.429`) so DSF's signed
-   `A16B16G16R16F` RT never subtracts light),
-   sampling `g_texCubeMap` (Full) or `g_texSphericalEnvMap` (LOD1), attenuated by `(1 - fog)`.
+   clamps (`shaders_v16.fxobj` PS microcode, `tools/re/forza_lens.py:390`, `reflectionScaler = 1.0`):
+   - `f = FresnelScale * ndv^FresnelPower + FresnelBiasA` (unsaturated, exact `ndv > 0` power),
+   - `k = max(lerp(Glancing, Direct, f), 0)` (lower clamp at 0 matches Xbox 360 unsigned `7e3`
+     EDRAM `D3DFMT_A2B10G10R10F_EDRAM` `0x1A2201BF` [section 1] clamping negative outputs on cars
+     like `FOR_Explorer_10` (`-2.900`) and `AST_DB4GT_60` (`-0.429`) so DSF's signed
+     `A16B16G16R16F` RT never subtracts light),
+   - `envLdr = saturate(env)` — clamps DSF's HDR `A16B16G16R16F` live `g_texSphericalEnvMap` `T#6`
+     to `[0, 1]` before weighting (distinct from vanilla `Lights_LOD1` `GPCH 173`'s post-weight
+     `mul_sat_pp`, which clamps after multiplying by `tex.g * g_fTexMul2.z`); `g_fTexMul2.z = 3.0`
+     is NOT applied because Forza uses `reflectionScaler = 1.0`,
+   - `reflTerm = envLdr * k; refl = (reflTerm * reflTerm) * shadowMod` — Forza's `detail_glass_*`
+     pass 1 writes `E² * k` **without `sqrt()`** directly into its `sqrt(linear)` RT, so its
+     linear-light reflection energy (on `B = 0`) is `(E² * k)²` (`0.01` facing to `0.16` grazing
+     for defaults `Direct=0.1, Glancing=0.4`), attenuated by `(1 - fog)` and by `decal.a` when
+     `broken > 0.005`.
    *Encoding-space note:* in Forza's `sqrt(linear)` RT, additive pass 1 produces
-   `(sqrt(B*F) + E*k)^2 = B*F + 2*E*k*sqrt(B*F) + (E*k)^2`; DSF's linear HDR RT produces
-   `B*F + E_lin*k` (no cross term `2*E*k*sqrt(B*F)`), which cannot be represented by a single
-   fixed-function D3D9 blend on a linear RT.
-3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A004` / `0xF024A005`)**: exterior `glass` lamp covers
+   `(sqrt(B*F) + E²*k)^2 = B*F + 2*E²*k*sqrt(B*F) + (E²*k)^2`; DSF's linear HDR RT produces
+   `B*F + (E_ldr*k)^2` (matching both endpoints; the cross term `2*E²*k*sqrt(B*F)` cannot be
+   represented by a single fixed-function D3D9 blend on a linear RT).
+3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A014` / `0xF024A015`, v2)**: exterior `glass` lamp covers
    (`glass[LR][HT]L`, `lexan[LR][HT]L`, lamp-host sections) and non-window `lights_glass` covers —
    premultiplied alpha **`ONE, INVSRCALPHA`** (`rs_srcblend=1`, `rs_destblend=5`), `rs_zwriteenable=0`,
    `rs_cullmode=2`, `SortMode=1`.
@@ -623,13 +637,17 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      `sp = SpecularAmount * dirAmt * rdl^SpecularPower`:
      - on plain `glass` (`isTex = 0`), diffuse is `GlassColor * (0.4 + 0.6 * hl)` (no sun colour
        `S`, no SH ambient `H`), `sp * SpecularColor_lin * s_LightSpecularColour` adds to `litBase`,
-       `sp` adds to alpha `a`, and `envLit` is untinted;
+       `sp` adds to alpha `a`, and `envLit = saturate(env) * shadowMod` (pre-weight `[0, 1]` clamp,
+       no DSF 3× `g_fTexMul2.z`) is untinted;
      - on textured `lights_glass` (`isTex = 1`), SH ambient is zero (its VS leaves `H = 0`),
        diffuse is `tex.rgb * PaintScale * GlassColor * (hl * S * dirAmt)`, `sp` enters alpha `a`
        ONLY (not RGB), and `envLit` is multiplied by `tex.rgb` (`lerp(litBase, envLit * tex.rgb, Fr)`)
        so black stencil texels output 0 RGB;
    - Schlick Fresnel `Fr_raw = FresnelScalar * (F0 + (1 - F0)*(1 - ndv)^5)`, `Fr = sat(Fr_raw)`,
      `a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0), GlassMaxOpacity)`;
+   - On damaged passes (`g_fDamageEnabled = 1.0`), when `broken > 0.005`, scales `a *= decalA`
+     so missing glass (`decalA -> 0`) drops cover opacity to ~0 and exposes the backing `Lights`
+     mesh's single `decal.a` darkening without double attenuation;
    - Premultiplied linear HDR output: `RGB = a^2 * coverRgb`, `A = a_lin = sat(a*(2 - a)) = 1 - (1 - a)^2`.
 
 ### Two physics resolutions from static analysis & prototype testing (zero fitting)
@@ -759,6 +777,110 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      `CHR_Cuda426_71`, `CHE_CORVETTEGSC_10`, and `NIS_SkylineMinesR32_93`, and within 0.0–2.7 on
      `CAD_CTSV_04`), and earlier-head (`812f9d99` pre-review) paired headless VM `-Lights` captures
      (`vm1-20261217-120159` before vs `vm1-20261217-121044` after, `crashed=False`).
+
+4. **Reflection bloom fix, `s12` crush deformation, and broken-lamp shattering (confirmed-static + confirmed-runtime):**
+   - **Reflection energy (`FORZA_LensReflect` & `FORZA_LampCover`):**
+     1. In Forza's `shaders_v16.fxobj` microcode (`tools/re/forza_lens.py:390`, verified to 0.0 error
+        against the Xenos emulator), `detail_glass_*` pass 1 writes `E² * k` **without `sqrt()`**
+        directly into the `sqrt(linear)` RT, so its linear-light reflection energy on `B = 0` is
+        `(E² * k)²` (`k² = 0.01` facing to `0.16` grazing for defaults `Direct=0.1, Glancing=0.4`),
+        not `E² * k`.
+     2. DSF sets `g_fTexMul2.z = vehEnvmapmultiplier = 3.0` in ClearDay (`research/paint-re.md`)
+        for vanilla materials (`GLOBAL_Glass_LOD1` `g_hReflectionAmount = 0.25`, `Lights_LOD1`
+        masked by `tex.g ≈ 0.03`), whereas Forza's decoded shaders use `reflectionScaler = 1.0`.
+        Multiplying by `g_fTexMul2.z` tripled both `FORZA_LensReflect` and `FORZA_LampCover`.
+     3. On the player's car, `g_texSphericalEnvMap` is the live HDR `A16B16G16R16F` target `T#6`
+        (`research/paint-re.md`), where sunlit surfaces exceed `1.0`. The custom shaders clamp
+        `g_texSphericalEnvMap` to `[0, 1]` before weighting (`saturate(env)`), distinct from
+        vanilla `GPCH 173`'s post-weight `mul_sat_pp` (which saturates after multiplying by
+        `tex.g * g_fTexMul2.z`). Removing `g_fTexMul2.z`, clamping `env` with `saturate(env)`,
+        and squaring `(saturate(env) * k)` in `FORZA_LensReflect` eliminates ClearDay bloom above
+        `La + 0.5 ≈ 0.67` on `BMW_M5_12`, `LAN_037Stradale_82`, and the rest of the roster.
+        `src/dsfforza/game/car_render.py` implements these updated intact reflection formulas
+        under approximate studio lighting and does not simulate the GPU's broken-decal pass.
+   - **Stride-32 `s12` crush deformation & `s9.byte2` broken-lamp shatter (`GPCH 173` `0xa7ca67ec` & `Driver.exe`):**
+     - Disassembly of vanilla `Lights_LOD1` (`GPCH 173`, `0xa7ca67ec`) and `Lights` (`GPCH 130`,
+       `0x0c8319be`) confirms the exact 5-element stride-32 `GPVD` (`sem=0 cnt=4 fmt=1`,
+       `sem=8 cnt=4 fmt=8` `[UV0, UV1]`, `sem=9 cnt=4 fmt=2` `[panel, damagePanel, lightId+1, 1]`,
+       `sem=5 cnt=4 fmt=6`, `sem=12 cnt=4 fmt=8` `TEXCOORD4` in car metres), the exact unclamped
+       crush morph (`iScratch = trunc(data.w * 0.1); fDamageOffset = data.w - 10 * iScratch - 0.5;
+       fDamage = data.x - fDamageOffset * p0.x; p = p0 + fDamage * (dmgPos.xyz - p0)`), the exact
+       normal-delta rotation (`angles.xy + fDamage * angles.zw`), and the branchless broken check
+       (`broken = g_v4LightColours[s9.z].w > 0.005`, unconditionally sampling `g_samDecalNormalMap`
+       `00122b6db3fa1227` at `UV1`).
+     - **Per-pass damage gating (`g_fDamageEnabled`):** Disassembly of `Driver.exe` confirms that
+       undamaged world draws (`0x008A8DA0`, loop `0x008A8F25..0x008A8F4A`) and frontend/garage
+       draws (`0x00594B93..0x00594BA2`) zero-fill `g_v4PerPanelData[0..63]` to `(0, 0, 0, 0)`
+       (and garage `0x00594BA7..0x00594BFA` sets `g_v4LightColours.w = 1.0`). Evaluating
+       `fDamageOffset = (0 - 0) - 0.5 = -0.5` on Pass 0 produces `fDamage = +0.5 * p0.x` (shifting
+       undamaged left/right lenses inward/outward). Vanilla `Lights_LOD1` enables `g_v4PerPanelData`
+       and `g_texDecalNormalMap` ONLY on the 2 damaged passes (`0x57937537`, `0xAF357C52`) and
+       disables them on the 4 undamaged colour passes (`0x4E7019C2`, `0x529FB1C6`, `0x81A34B93`,
+       `0x7AB40164`). All 5 custom shaders take per-pass MARP float `g_fDamageEnabled` (`0.0` on
+       undamaged passes, `1.0` on damaged passes), guard untouched zero-filled slots via
+       `(pData.x != 0.0 || pData.w != 0.0)`, and gate `broken = g_fDamageEnabled * g_v4LightColours[s9.z].w`.
+     - Vanilla depth pass `GPCH 48` (`GPVD n=3`: `sem 0, 9, 12`) and shadow pass `GPCH 53`
+       (`GPVD n=2`: `sem 0, 9`) already consume stride-32 buffers natively, and `GPCH 48` already
+       executes the `s12` crush morph.
+     - Disassembly of `Driver.exe` constant uploaders (`0x00594E70`, `0x008A8208`, `0x008AA5F8`;
+       constant hash table `0x00F400F4` `g_PanelTransforms`, `0x00F40108` `g_v4PerPanelData`,
+       `0x00F4010C` `g_v4LightColours`, `0x00F40114` `g_texDecalNormalMap`) confirms all three
+       vehicle constant arrays are bound unconditionally on every vehicle draw regardless of pass.
+     - Visual inspection of vanilla `00122b6db3fa1227` confirms the broken-lamp shatter tile lies
+       at `u ∈ [0.62, 0.67], v ∈ [0.25, 0.43]` (three jagged shatter silhouettes with `alpha ≈ 16/255`
+       inside broken holes and `255/255` on intact glass rims). When `broken > 0.005`:
+       `FORZA_LensMultiply` blends `lerp(1, flt, decalA)`, `FORZA_LensReflect` scales `refl *= decalA`,
+       and `FORZA_LampCover` scales `a *= decalA` so shattered holes stop filtering/reflecting/covering
+       while the backing `Lights` mesh applies `decal.a` once (zero double attenuation).
+     - `LampPlan.bind_native_optics()` propagates `s9.byte2 = lightId + 1` from finalized backing
+       lamps to overlying native-optics triangles without modifying `lamps`, `tri_lamp`, UPVH
+       type-17 records, or glow baking. Across all 722 cached cars (`0` errors): `715` have active
+       native optics, `708` bind `>= 1` optics triangle (`460,410 / 467,321` = `98.5%` of LOD1
+       optics triangles; `100.0%` on all 6 build-check cars), `0` lamp regressions, max transparent
+       submodels/LOD `T = 9` (`LAN_Delta_92`, `< 16`).
+     - **Dedicated host lit-lamp UV1 pool (`damage/uv.py` & `damage/plan.py`):** On 40 vanilla
+       hosts (including Host 195 `Ford_RS200_1985` -> `LAN_037Stradale_82` and Host 139
+       `Audi_R8_V10_2010` -> `AUD_R8GT_11`), Reflections stored `*_Lights_LOD1` MACOs inside the
+       `interior` (`kind 1`) entry rather than `exterior` (`kind 2`), and host `Lights` submodels
+       mix `s9.byte2 > 0` lamp triangles (broken-lamp tile) with `s9.byte2 == 0` non-lamp trims on
+       the clean texel `(0.98, 0.01)`. Rather than altering `host_cache.py` or filtering triangles
+       out of the general `Uv1Field` pool (which preserves vehicle-specific chassis, shared trims,
+       and unlit `Lights` UV1s bit-for-bit across all 150 hosts), `Uv1Field` indexes host
+       non-shared `s9.byte2 > 0` triangles into dedicated `("lamp_p", pair)` / `("lamp",)` groups
+       queried ONLY for vertices with `s9.byte2 > 0` (`lamp=True`), and filters those dedicated
+       lamp groups to shatter-bearing host charts whose decoded `00122b6db3fa1227` alpha reaches
+       `< 128` (excluding clean-corner opaque lit charts such as Host 147 `(20, 23)`, Host 195
+       `(11, 14)`, and Host 278 `(21, 24)` where `alpha == 255` throughout; fallback excludes the
+       `u >= 0.92, v <= 0.15` clean corner when `SSIC` is absent). Across the 6 build-check cars,
+       clean-corner exterior optics drop from `1,172 / 3,730` triangles (`436 / 436` on
+       `MAZ_RX7_97` `FORZA_LampCover_LOD1_0`) to **`0 / 3,730`** (`0 / 4,096` vertices) with
+       **`0 / 102,224`** unlit stride-32 UV1 regressions.
+     - **v2 GPCH UIDs & capability (`archive.lamp_shaders_v2`):** All 5 custom GPCH UIDs are
+       versioned to `0xF024A011..0xF024A015` (v100, distinct from v1 `0xF024A001..0xF024A005`) so
+       `inject_ssic_gpchs` and `ssic_optics` always inject v2 even into archives containing v1.
+       `dsfcars.asi` advertises `archive.lamp_shaders_v2` (dropping stale v1 `archive.lamp_shaders`),
+       and both desktop (`dsfcar.py`) and web-builder (`web/worker_py.py`, `web/runtime-check.js`,
+       `tools/web-builder/bundle.py`) require `archive.lamp_shaders_v2`.
+   - **Verification (confirmed-runtime):**
+     - `upvh lint` passes (`0 problem(s)`) on all 6 before/after build-check cars (`BMW_M5_12`, `LAN_037Stradale_82`,
+       `MAZ_RX7_97`, `HOL_1_CommodoreVE_11`, `FER_F50_95`, `AUD_R8GT_11`), with `0 / 210,273` raw unlit
+       stride-32 UV1 regressions across all 3 variants (`0 / 102,224` unique unlit keys on full+ext). `render_compare diff`
+       (`out/rc/lamp-optics-refl-damage`) reports `6 changed (0 drawn differently, 6 alike)`,
+       confirming zero unintended intact-mesh geometry/texture/material regressions while both
+       builds share the updated `car_render.py` formulas.
+     - Paired headless VM captures (`tools/wsb/run-series.ps1 -Vm -Palette 0`, all `stage=finished`,
+       `crashed=False`):
+       - **Daylight reflections, Pass-0 flush alignment & partial `+hitfront` (`BMW_M5_12`, `MAZ_RX7_97`, `LAN_037Stradale_82`):**
+         `vm1-20261217-182144` (before) vs `vm1-20261217-182500` (after) — confirms 100% flush
+         undamaged lenses on Pass 0 (zero extrusion/sinking), eliminates silver-white bloom/glare
+         on `BMW_M5_12` and `LAN_037Stradale_82` `detail_glass_*` lenses and chalky sky haze on
+         `MAZ_RX7_97` `FORZA_LampCover` covers, and keeps untouched rear lenses 100% flush on Pass 1
+         after front-only `+hitfront` damage.
+       - **Crash deformation & broken-lamp shattering (`LAN_037Stradale_82`, `BMW_M5_12`, `-Damage -Palette 0`):**
+         `vm1-20261217-183843` (before) vs `vm1-20261217-184115` (after) — eliminates floating
+         uncrushed rear/front lenses on both cars (`s12` crush morph moves both `FORZA_Lens*` and
+         `FORZA_LampCover` flush with crumpled panels) and shatters broken lamps cleanly via
+         `g_samDecalNormalMap` at `UV1` without double-attenuating the backing `Lights` mesh.
 
 ## Open
 

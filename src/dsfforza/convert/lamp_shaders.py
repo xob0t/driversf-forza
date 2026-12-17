@@ -47,17 +47,25 @@ ASI_HEADER_PATH = REPO / "tools/asi/src/lamp_shaders_data.h"
 
 # Shared cubemap texture UID used by vanilla GLOBAL_Glass (Full) in SSIC.
 SHARED_CUBEMAP_UID = bytes.fromhex("00122b6970fa1227")
+# Shared damage/broken-lamp decal normal map UID in SSIC (1024x1024 DXT5; alpha = broken-lamp shatter mask).
+SHARED_DECAL_NORMAL_UID = bytes.fromhex("00122b6db3fa1227")
 
-# Vanilla GLOBAL_Glass(_LOD1) MACO colour pass hashes (passes 0, 1, 3, 4, 5, 6);
-# passes 2 (0xC41D2DA4 depth) and 7 (0x55B3FEFD shadow) keep vanilla stride-28 GPCH.
+# Vanilla Lights_LOD1 / GLOBAL_Glass(_LOD1) MACO colour pass hashes (passes 0, 1, 3, 4, 5, 6);
+# passes 2 (0xC41D2DA4 depth, GPCH 48 GPVD sem 0/9/12) and 7 (0x55B3FEFD shadow, GPCH 53 GPVD sem 0/9)
+# accept stride-32 vehicle buffers natively and GPCH 48 already applies s12 crush morph.
+# Only passes 0x57937537 and 0xAF357C52 are damaged passes (g_v4PerPanelData + broken-lamp decal active);
+# the other 4 colour passes are undamaged (Driver.exe leaves g_v4PerPanelData zeroed on 0x008A8DA0 & 0x00594B93).
 COLOUR_PASSES = frozenset({0x4E7019C2, 0x57937537, 0x529FB1C6, 0xAF357C52, 0x81A34B93, 0x7AB40164})
+DAMAGED_COLOUR_PASSES = frozenset({0x57937537, 0xAF357C52})
 
-# GPCI UIDs: {u32 hash, u32 100}
-UID_LENS_MUL = struct.pack("<II", 0xF024A001, 100)
-UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A002, 100)
-UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A003, 100)
-UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A004, 100)
-UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A005, 100)
+# GPCI UIDs (v2 stride-32 + damage-gated): {u32 hash, u32 100}
+# Distinct from v1 (0xF024A001..0xF024A005) so inject_ssic_gpchs and ssic_optics always append v2
+# even into archives that already carry v1 GPCHs.
+UID_LENS_MUL = struct.pack("<II", 0xF024A011, 100)
+UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A012, 100)
+UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A013, 100)
+UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A014, 100)
+UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A015, 100)
 
 SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LensMultiply": UID_LENS_MUL,
@@ -79,27 +87,30 @@ RS_CULL_NONE = 0  # D3DCULL_NONE (1)
 RS_CULL_CCW = 1  # D3DCULL_CCW (3)
 RS_CULL_CW = 2  # D3DCULL_CW (2) - backface cull for DSF's CCW front-facing meshes
 
-# Standard 4-element GPVD matching GLOBAL_Glass (GPCH 46/54) & Lights_LOD1 (GPCH 155).
-# Compatible with both stride-28 and stride-32 vehicle vertex buffers.
+# Standard 5-element stride-32 GPVD matching vanilla Lights (GPCH 130) & Lights_LOD1 (GPCH 173, 0xa7ca67ec).
 GPVD_STANDARD = struct.pack(
-    "<I16I",
-    4,
+    "<I20I",
+    5,
     0,
     4,
     1,
-    0x1C27938A,  # POSITION: short4 (pos / 4096)
+    0x1C27938A,  # POSITION:  short4  (pos / 4096)
     8,
-    2,
+    4,
     8,
-    0x90DEEC72,  # TEXCOORD0: half2 (UV0)
+    0xD1E1A9A5,  # TEXCOORD0: half4   (UV0.xy, UV1.zw)
     9,
     4,
     2,
-    0x7C473A57,  # TEXCOORD1: ubyte4 (panel, damage, lightId+1, blur)
+    0x7C473A57,  # TEXCOORD1: ubyte4  (panel, damage, lightId+1, blur)
     5,
     4,
     6,
-    0xC0384D2E,  # NORMAL: ubyte4n (spherical normal angles)
+    0xC0384D2E,  # NORMAL:    ubyte4n (spherical intact.xy, damage delta.zw)
+    12,
+    4,
+    8,
+    0x90DEEC72,  # TEXCOORD4: half4   (vec3DamagePos in car metres)
 )
 
 # Material naming prefixes embedded in MATX (used by car_render & upvh lint).
@@ -165,9 +176,13 @@ PWL_TO_SRGB_LUT = np.array([_linear_to_srgb_byte(_pwl_gamma_to_linear(i)) for i 
 
 # --- Canonical HLSL sources ---------------------------------------------------
 
-# Shared vehicle vertex unpacking (exact match to vanilla GPCH 46 / GPCH 54).
+# Shared vehicle vertex unpacking (exact match to vanilla Lights_LOD1 GPCH 173, 0xa7ca67ec:
+# g_v4PerPanelData[s9.y] crush morph of s12, s5.zw normal-delta rotation, g_v4LightColours[s9.z].w broken flag).
 _COMMON_VS_DECL = """
 float4 g_PanelTransforms[96];
+float4 g_v4PerPanelData[64];
+float4 g_v4LightColours[32];
+float  g_fDamageEnabled = 0.0;
 float4x4 g_mtxWorldRotationToScreen;
 float4x4 g_ObjectToWorld;
 float3 s_CamPos;
@@ -175,14 +190,41 @@ float4 g_vLightMapOffsetScale;
 float4 s_FogParams;
 
 struct VS_IN {
-    float4 pos : POSITION;
-    float2 uv  : TEXCOORD0;
-    float4 s9  : TEXCOORD1;
-    float4 nrm : NORMAL;
+    float4 pos    : POSITION;
+    float4 uv     : TEXCOORD0;
+    float4 s9     : TEXCOORD1;
+    float4 nrm    : NORMAL;
+    float4 dmgPos : TEXCOORD4;
 };
 
-void unpackVehicleVert(VS_IN i, out float4 clipPos, out float3 worldPos, out float3 worldN, out float3 viewVec, out float fog) {
-    float4 p = float4(i.pos.xyz * 0.000244140625, 1.0);
+void unpackVehicleVert(
+    VS_IN i,
+    out float4 clipPos,
+    out float3 worldPos,
+    out float3 worldN,
+    out float3 viewVec,
+    out float fog,
+    out float broken
+) {
+    // Exact DSF crush morph (GPCH 173 Vehicles_Functions.hlsl lines 505-559):
+    // Driver.exe zeroes g_v4PerPanelData (0x00F40108) on undamaged cars (0x008A8DA0) and in the
+    // frontend/garage (0x00594B93), and fills g_v4LightColours.w = 1.0 in the garage (0x00594BA7).
+    // Vanilla Lights_LOD1 only enables crush/decal on damaged passes 0x57937537 and 0xAF357C52.
+    // Gate by per-pass g_fDamageEnabled AND guard zero-filled untouched panel slots where
+    // pData.w == 0 would otherwise evaluate fDamageOffset = -0.5.
+    int dataIdx = (int)i.s9.y;
+    float4 pData = g_v4PerPanelData[dataIdx];
+    float panelActive = (pData.x != 0.0 || pData.w != 0.0) ? g_fDamageEnabled : 0.0;
+    float iScratch = trunc(pData.w * 0.1);
+    float fDamageOffset = (pData.w - 10.0 * iScratch) - 0.5;
+
+    float3 p0 = i.pos.xyz * 0.000244140625;
+    float fDamage = (pData.x - fDamageOffset * p0.x) * panelActive;
+    float4 p = float4(p0 + fDamage * (i.dmgPos.xyz - p0), 1.0);
+
+    int lightIdx = (int)i.s9.z;
+    broken = g_fDamageEnabled * g_v4LightColours[lightIdx].w;
+
     int idx = (int)(i.s9.x * 3.0);
     float3 rotP;
     rotP.x = dot(g_PanelTransforms[idx + 0], p);
@@ -195,9 +237,10 @@ void unpackVehicleVert(VS_IN i, out float4 clipPos, out float3 worldPos, out flo
     worldPos = rotP + objPos;
     viewVec = s_CamPos - worldPos;
 
-    // Exact DSF spherical normal unpack (GPCH 46 lines 75-91):
-    // angles = nrm.xy * 2pi - pi; n_obj = (sin(y)*sin(x), cos(x), cos(y)*sin(x))
-    float2 ang = i.nrm.xy * 6.28318548 - 3.14159274;
+    // Exact DSF spherical normal unpack + damage normal-delta (GPCH 173 lines 567-577):
+    // angles = nrm * 2pi - pi; phi_theta = angles.xy + fDamage * angles.zw
+    float4 angles = i.nrm * 6.28318548 - 3.14159274;
+    float2 ang = angles.xy + fDamage * angles.zw;
     float sT, cT, sP, cP;
     sincos(ang.y, sT, cT);
     sincos(ang.x, sP, cP);
@@ -218,32 +261,41 @@ float4 g_v4LensFilterScale = float4(1, 1, 1, 0);
 float4 g_v4LensFilterBias  = float4(0, 0, 0, 0);
 texture g_texDiffuseMap;
 sampler2D g_samDiffuseMap = sampler_state { Texture = <g_texDiffuseMap>; };
+texture g_texDecalNormalMap;
+sampler2D g_samDecalNormalMap = sampler_state { Texture = <g_texDecalNormalMap>; };
 
 struct VS_OUT {
-    float4 pos : POSITION;
-    float2 uv  : TEXCOORD0;
-    float  fog : TEXCOORD1;
+    float4 pos       : POSITION;
+    float4 uv        : TEXCOORD0;
+    float2 fogBroken : TEXCOORD1;
 };
 
 VS_OUT mainVS(VS_IN i) {
     VS_OUT o;
     float3 wp, wn, vv;
-    float fg;
-    unpackVehicleVert(i, o.pos, wp, wn, vv, fg);
+    float fg, brk;
+    unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
     o.uv = i.uv;
-    o.fog = fg;
+    o.fogBroken = float2(fg, brk);
     return o;
 }
 
 float4 mainPS(VS_OUT i) : COLOR0 {
-    float3 L = tex2D(g_samDiffuseMap, i.uv).rgb;
+    float3 L = tex2D(g_samDiffuseMap, i.uv.xy).rgb;
+    // Vanilla Lights_LOD1 GPCH 173 broken-lamp mask (Vehicles_Functions.hlsl lines 160-166):
+    // sample g_samDecalNormalMap(UV1).a unconditionally (mip-safe), apply when broken > 0.005.
+    float rawDecalA = tex2D(g_samDecalNormalMap, i.uv.zw).a;
+    float decalA = (i.fogBroken.y > 0.005) ? rawDecalA : 1.0;
     // Forza detail_glass_clear/_amber: L + GlassColor_lin
     // Forza detail_glass_red:          (DarkValues + (LightValues - DarkValues)*L.r, L.g, L.b)
     // Lower clamp at 0.0 matches Xbox 360 EDRAM 7e3 unsigned-float RT; no upper clamp
     // (Forza LightValues > 1.0, e.g. BMW_M6_13 3.999998, passes verbatim).
     float3 flt = max(L * g_v4LensFilterScale.rgb + g_v4LensFilterBias.rgb, 0.0);
+    // When broken > 0.005, missing glass (decalA -> 0) stops filtering (flt -> 1.0) so the
+    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
+    flt = lerp(float3(1.0, 1.0, 1.0), flt, decalA);
     // Fade filter toward identity (1.0) in distance fog so fogged surfaces don't darken
-    flt = lerp(flt, float3(1.0, 1.0, 1.0), i.fog);
+    flt = lerp(flt, float3(1.0, 1.0, 1.0), i.fogBroken.x);
     return float4(flt, 1.0);
 }
 
@@ -310,26 +362,29 @@ def _make_lens_reflect_fx(*, lod1: bool) -> str:
 float4 g_v4LensFresnel = float4(0.1, 0.4, 1.0, 5.0); // (Direct, Glancing, FresnelScale, FresnelPower)
 float  g_fLensFresnelBiasA = 0.0;
 float  g_hCubemapLuminanceBoost = 1.0;
-float4 g_fTexMul2 = float4(1, 1, 1, 0);
 float4 g_vecShadowModifier = float4(0.5, 0.5, 0.0, 0.0);
 texture g_texLightMap;
 sampler2D g_samLightMap = sampler_state {{ Texture = <g_texLightMap>; }};
+texture g_texDecalNormalMap;
+sampler2D g_samDecalNormalMap = sampler_state {{ Texture = <g_texDecalNormalMap>; }};
 
 struct VS_OUT {{
-    float4 pos   : POSITION;
-    float3 nrm   : TEXCOORD1;
-    float4 viewF : TEXCOORD2;
-    float2 lmUV  : TEXCOORD6;
+    float4 pos       : POSITION;
+    float3 nrm       : TEXCOORD1;
+    float4 viewF     : TEXCOORD2;
+    float3 uv1Broken : TEXCOORD3;
+    float2 lmUV      : TEXCOORD6;
 {vs_out_extra}
 }};
 
 VS_OUT mainVS(VS_IN i) {{
     VS_OUT o;
     float3 wp, wn, vv;
-    float fg;
-    unpackVehicleVert(i, o.pos, wp, wn, vv, fg);
+    float fg, brk;
+    unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
     o.nrm = wn;
     o.viewF = float4(vv, fg);
+    o.uv1Broken = float3(i.uv.zw, brk);
     o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
 {vs_compute_extra}
     return o;
@@ -345,16 +400,22 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float dirAmt = saturate(lm.y * 2.0);
     float shadowMod = dirAmt * g_vecShadowModifier.x + ambAmt * g_vecShadowModifier.y + g_vecShadowModifier.z;
 
-    // Forza detail_glass_* pass 1 Fresnel clearcoat (shaders_v16.fxobj PS microcode):
-    // f = FresnelScale * ndv^FresnelPower + FresnelBiasA (unsaturated in Forza PS);
-    // k = max(lerp(Glancing, Direct, f), 0.0): lower clamp at 0.0 matches Xbox 360
-    // EDRAM 7e3 unsigned-float RT clamping negative outputs (e.g. FOR_Explorer_10,
-    // AST_DB4GT_60) so signed A16B16G16R16F DSF HDR RT never subtracts light.
+    float rawDecalA = tex2D(g_samDecalNormalMap, i.uv1Broken.xy).a;
+    float decalA = (i.uv1Broken.z > 0.005) ? rawDecalA : 1.0;
+
+    // Forza detail_glass_* pass 1 Fresnel clearcoat (shaders_v16.fxobj PS microcode,
+    // tools/re/forza_lens.py:390): writes E^2 * k without sqrt() into Forza's sqrt(linear) RT,
+    // so linear energy (at B=0) is (E^2 * k)^2. Clamp DSF's HDR spherical envmap (T#6) to LDR
+    // [0, 1] matching Forza's LDR E^2 and vanilla DSF vehicle shaders' sat() reflection clamp;
+    // Forza uses reflectionScaler = 1.0 (forza-lenses-re.md §7), not DSF's g_fTexMul2.z (3.0).
+    // k = max(lerp(Glancing, Direct, f), 0.0) matches Xbox 360 EDRAM 7e3 unsigned-float RT.
     float p = (ndv > 0.0) ? pow(ndv, g_v4LensFresnel.w) : ((g_v4LensFresnel.w == 0.0) ? 1.0 : 0.0);
     float f = g_v4LensFresnel.z * p + g_fLensFresnelBiasA;
     float k = max(lerp(g_v4LensFresnel.y, g_v4LensFresnel.x, f), 0.0);
 {ps_env_sample}
-    float3 refl = env * k * shadowMod * g_fTexMul2.z;
+    float3 envLdr = saturate(env);
+    float3 reflTerm = envLdr * k;
+    float3 refl = (reflTerm * reflTerm) * shadowMod * decalA;
 
     // Additive pass: attenuate by (1 - fog) instead of adding fog colour
     float3 outRgb = max(refl * (1.0 - i.viewF.w), 0.0);
@@ -396,7 +457,6 @@ float4 g_LightAmbVariationColBoundLower;
 float4 g_LightAmbVariationColBoundUpper;
 float4 s_FogColour;
 float4 g_vec4FinalTintColour = float4(1, 1, 1, 0);
-float4 g_fTexMul2 = float4(1, 1, 1, 0);
 float4 g_vecShadowModifier = float4(0.5, 0.5, 0.0, 0.0);
 float  g_hCubemapLuminanceBoost = 1.0;
 float  g_hSpecularPower = 50.0;
@@ -406,11 +466,13 @@ texture g_texDiffuseMap;
 sampler2D g_samDiffuseMap = sampler_state {{ Texture = <g_texDiffuseMap>; }};
 texture g_texLightMap;
 sampler2D g_samLightMap = sampler_state {{ Texture = <g_texLightMap>; }};
+texture g_texDecalNormalMap;
+sampler2D g_samDecalNormalMap = sampler_state {{ Texture = <g_texDecalNormalMap>; }};
 
 struct VS_OUT {{
     float4 pos   : POSITION;
-    float2 uv    : TEXCOORD0;
-    float3 nrm   : TEXCOORD1;
+    float4 uv    : TEXCOORD0;
+    float4 nrmB  : TEXCOORD1;
     float4 viewF : TEXCOORD2;
     float2 lmUV  : TEXCOORD6;
 {vs_out_extra}
@@ -419,10 +481,10 @@ struct VS_OUT {{
 VS_OUT mainVS(VS_IN i) {{
     VS_OUT o;
     float3 wp, wn, vv;
-    float fg;
-    unpackVehicleVert(i, o.pos, wp, wn, vv, fg);
+    float fg, brk;
+    unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
     o.uv = i.uv;
-    o.nrm = wn;
+    o.nrmB = float4(wn, brk);
     o.viewF = float4(vv, fg);
     o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
 {vs_compute_extra}
@@ -430,7 +492,7 @@ VS_OUT mainVS(VS_IN i) {{
 }}
 
 float4 mainPS(VS_OUT i) : COLOR0 {{
-    float3 N = normalize(i.nrm);
+    float3 N = normalize(i.nrmB.xyz);
     float3 V = normalize(i.viewF.xyz);
     float ndv = saturate(dot(N, V));
 
@@ -439,7 +501,9 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float dirAmt = saturate(lm.y * 2.0);
     float shadowMod = dirAmt * g_vecShadowModifier.x + ambAmt * g_vecShadowModifier.y + g_vecShadowModifier.z;
 
-    float4 tex = tex2D(g_samDiffuseMap, i.uv);
+    float4 tex = tex2D(g_samDiffuseMap, i.uv.xy);
+    float rawDecalA = tex2D(g_samDecalNormalMap, i.uv.zw).a;
+    float decalA = (i.nrmB.w > 0.005) ? rawDecalA : 1.0;
     float isTex = g_v4CoverFlags.x;
 
     // Schlick Fresnel (Forza glass/lights_glass PS: F = F0 + (1 - F0)*(1 - ndv)^5;
@@ -465,7 +529,9 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float spPow = (rdl > 0.0) ? pow(rdl, g_hSpecularPower) : ((g_hSpecularPower == 0.0) ? 1.0 : 0.0);
     float sp = spPow * g_hSpecularIntensity * dirAmt;
 {ps_env_sample}
-    float3 envLit = max(env * shadowMod * g_fTexMul2.z, 0.0);
+    // Clamp DSF's HDR spherical envmap (T#6) to LDR [0, 1] matching Forza's LDR E^2 and
+    // vanilla DSF sat() reflection clamp; Forza uses reflectionScaler = 1.0, not g_fTexMul2.z (3.0).
+    float3 envLit = saturate(env) * shadowMod;
 
     float3 plainBase = g_v4CoverGlassColor.rgb * (0.4 + 0.6 * hl)
                      + sp * g_v4CoverSpecColor.rgb * s_LightSpecularColour.rgb;
@@ -476,11 +542,13 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
 
     // Forza opacity in sqrt-blend space:
     //   a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0.0), GlassMaxOpacity)
+    // When broken > 0.005, missing glass (decalA -> 0) scales cover opacity by decalA so the
+    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
     // Premultiplied alpha (rs_srcblend = ONE, rs_destblend = INVSRCALPHA):
     //   RGB_out = a^2 * coverRgb, A_out = 1 - (1 - a)^2 = a*(2 - a)
     //   => HDR_out = a^2 * coverRgb + (1 - a)^2 * B_lin
-    // Matches Forza's (a*sqrt(coverRgb) + (1 - a)*sqrt(B_lin))^2 exactly at both endpoints.
     float a = min(max(max(tex.a * isTex, g_v4CoverGlassColor.w) + sp + Fr_raw, 0.0), g_v4CoverParams.y);
+    a *= decalA;
     float a_lin = saturate(a * (2.0 - a));
     float3 premulRgb = (a * a) * coverRgb;
     float3 outRgb = lerp(premulRgb, a_lin * s_FogColour.rgb, i.viewF.w);
@@ -981,6 +1049,9 @@ def _common_vs_gppm(*, lod1: bool) -> list[bytes]:
     recs = [
         _gppm_rec("g_ObjectToWorld", 3),
         _gppm_rec("g_PanelTransforms", 6, vals_u=(0, 96, 0, 0)),
+        _gppm_rec("g_v4PerPanelData", 6, vals_u=(0, 64, 0, 0)),
+        _gppm_rec("g_v4LightColours", 6, vals_u=(0, 32, 0, 0)),
+        _gppm_rec("g_fDamageEnabled", 1, (0.0, 0.0, 0.0, 0.0)),
         _gppm_rec("g_mtxWorldRotationToScreen", 3),
         _gppm_rec("g_vLightMapOffsetScale", 2),
         _gppm_rec("s_CamPos", 2),
@@ -1002,14 +1073,19 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             _gppm_rec("g_v4LensFilterScale", 2, (1.0, 1.0, 1.0, 0.0)),
             _gppm_rec("g_v4LensFilterBias", 2, (0.0, 0.0, 0.0, 0.0)),
             _gppm_rec("g_samDiffuseMap", 8),
+            _gppm_rec("g_samDecalNormalMap", 8),
         ]
         + _common_vs_gppm(lod1=False)
-        + [_gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0))]
+        + [
+            _gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)),
+            _gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)),
+        ]
         + _ss_recs("g_texDiffuseMap", address_clamp=False)
+        + _ss_recs("g_texDecalNormalMap", address_clamp=False)
     )
     out["FORZA_LensMultiply"] = (
         UID_LENS_MUL,
-        _build_gpch_entry(UID_LENS_MUL, GPVD_STANDARD, gppm_mul, gpus_mul, 0xF024A001),
+        _build_gpch_entry(UID_LENS_MUL, GPVD_STANDARD, gppm_mul, gpus_mul, struct.unpack("<I", UID_LENS_MUL[:4])[0]),
     )
 
     # 2 & 3. FORZA_LensReflect (Full + LOD1)
@@ -1022,9 +1098,9 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             _gppm_rec("g_v4LensFresnel", 2, (0.1, 0.4, 1.0, 5.0)),
             _gppm_rec("g_fLensFresnelBiasA", 1, (0.0, 0.0, 0.0, 0.0)),
             _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_fTexMul2", 2, (1.0, 1.0, 1.0, 0.0)),
             _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
             _gppm_rec("g_samLightMap", 8),
+            _gppm_rec("g_samDecalNormalMap", 8),
         ]
         if lod1:
             recs += [
@@ -1035,6 +1111,7 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             recs.append(_gppm_rec("g_samCubeMap", 8))
         recs += _common_vs_gppm(lod1=lod1)
         recs.append(_gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)))
+        recs.append(_gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)))
         if lod1:
             recs.append(_gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0)))
             recs += _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
@@ -1042,6 +1119,7 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             recs.append(_gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0)))
             recs += _ss_recs("g_texCubeMap", address_clamp=True, is_cube=True)
         recs += _ss_recs("g_texLightMap", address_clamp=False)[:3]
+        recs += _ss_recs("g_texDecalNormalMap", address_clamp=False)
         out[name] = (
             uid,
             _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0]),
@@ -1067,13 +1145,13 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             _gppm_rec("s_LightSpecularDirection", 2),
             _gppm_rec("s_FogColour", 2),
             _gppm_rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
-            _gppm_rec("g_fTexMul2", 2, (1.0, 1.0, 1.0, 0.0)),
             _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
             _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
             _gppm_rec("g_hSpecularPower", 1, (50.0, 0.0, 0.0, 0.0)),
             _gppm_rec("g_hSpecularIntensity", 1, (0.0, 0.0, 0.0, 0.0)),
             _gppm_rec("g_samDiffuseMap", 8),
             _gppm_rec("g_samLightMap", 8),
+            _gppm_rec("g_samDecalNormalMap", 8),
         ]
         if lod1:
             recs += [
@@ -1084,12 +1162,14 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             recs.append(_gppm_rec("g_samCubeMap", 8))
         recs += _common_vs_gppm(lod1=lod1)
         recs.append(_gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)))
+        recs.append(_gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)))
         if lod1:
             recs.append(_gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0)))
         else:
             recs.append(_gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0)))
         recs.append(_gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)))
         recs += _ss_recs("g_texDiffuseMap", address_clamp=False)
+        recs += _ss_recs("g_texDecalNormalMap", address_clamp=False)
         if lod1:
             recs += _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
         else:
@@ -1185,6 +1265,7 @@ def make_mul_marps(spec: LensMulSpec, tex_uid: bytes) -> list[bytes]:
         marp_vec4("g_v4LensFilterScale", (*spec.scale, 0.0)),
         marp_vec4("g_v4LensFilterBias", (*spec.bias, 0.0)),
         marp_tex("g_texDiffuseMap", tex_uid),
+        marp_tex("g_texDecalNormalMap", SHARED_DECAL_NORMAL_UID),
         marp_rs("rs_alphablendenable", 1),
         marp_rs("rs_srcblend", RS_BLEND_DESTCOLOR),
         marp_rs("rs_destblend", RS_BLEND_ZERO),
@@ -1200,6 +1281,7 @@ def make_refl_marps(spec: LensMulSpec, *, lod1: bool) -> list[bytes]:
         marp_vec4("g_v4LensFresnel", (spec.direct, spec.glancing, spec.fresnel_scale, spec.fresnel_power)),
         marp_float("g_fLensFresnelBiasA", spec.fresnel_bias_a),
         marp_float("g_hCubemapLuminanceBoost", 1.0),
+        marp_tex("g_texDecalNormalMap", SHARED_DECAL_NORMAL_UID),
     ]
     if not lod1:
         marps.append(marp_tex("g_texCubeMap", SHARED_CUBEMAP_UID))
@@ -1226,6 +1308,7 @@ def make_cover_marps(spec: CoverSpec, tex_uid: bytes, *, lod1: bool) -> list[byt
         marp_float("g_hSpecularPower", spec.spec_power),
         marp_float("g_hSpecularIntensity", spec.spec_amount),
         marp_tex("g_texDiffuseMap", tex_uid),
+        marp_tex("g_texDecalNormalMap", SHARED_DECAL_NORMAL_UID),
     ]
     if not lod1:
         marps.append(marp_tex("g_texCubeMap", SHARED_CUBEMAP_UID))
@@ -1273,11 +1356,13 @@ def build_optics_maco(
         mh = list(struct.unpack_from("<10I", leaf_bytes(stream, marh)))
         pass_hash = mh[0]
         if pass_hash in COLOUR_PASSES:
+            dmg_flag = 1.0 if pass_hash in DAMAGED_COLOUR_PASSES else 0.0
+            pass_marps = [*colour_marps, marp_float("g_fDamageEnabled", dmg_flag)]
             mh[4], mh[5] = gp_h, gp_v
             mh[6] = pass_hash
-            mh[8] = len(colour_marps)
+            mh[8] = len(pass_marps)
             marh.payload = struct.pack("<10I", *mh)
-            marc.children = [marh] + [_make_marp_entry(sample_marp, d) for d in colour_marps]
+            marc.children = [marh] + [_make_marp_entry(sample_marp, d) for d in pass_marps]
         else:
             depth_marps = [
                 marp_rs("rs_alphablendenable", 1),

@@ -542,7 +542,8 @@ class TestUpvhOpticsLint(unittest.TestCase):
         mahe = _leaf("MAHE", mahe_uid + bytes(8))
         matx = _leaf("MATX", name.encode("latin-1") + b"\0")
         marh_data = bytearray(40)
-        struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+        pass_hash = next(iter(ls.COLOUR_PASSES - ls.DAMAGED_COLOUR_PASSES))
+        struct.pack_into("<I", marh_data, 0, pass_hash)
         marh_data[16:24] = gp_uid
         marh = _leaf("MARH", bytes(marh_data))
         marps = [
@@ -553,6 +554,8 @@ class TestUpvhOpticsLint(unittest.TestCase):
             rs("rs_cullmode", ls.RS_CULL_CW),
             rs("rs_zwriteenable", zwrite),
             rs("SortMode", 1, ptype=10),
+            _leaf("MARP", ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID)),
+            _leaf("MARP", ls.marp_float("g_fDamageEnabled", 0.0)),
         ]
         marc = _container("MARC", [marh, *marps])
         return _container("MACO", [mahe, matx, marc])
@@ -685,7 +688,7 @@ class TestUpvhOpticsLint(unittest.TestCase):
 
 class TestReviewFixes(unittest.TestCase):
     def test_dsfcar_requires_lamp_shaders_and_check_plugin(self) -> None:
-        """P1.1: car.sp referencing FORZA_* GPCH requires archive.lamp_shaders; check_plugin enforces it."""
+        """P1.1: car.sp referencing FORZA_* v2 GPCH requires archive.lamp_shaders_v2; check_plugin enforces it."""
         import tempfile
 
         from dsfforza.build import car_manager, dsfcar
@@ -710,14 +713,24 @@ class TestReviewFixes(unittest.TestCase):
             old_asi = Path(tmp) / "old.asi"
             old_asi.write_bytes(b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0")
             with self.assertRaises(SystemExit) as ctx:
-                car_manager.check_plugin(old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders"], "test")
-            self.assertIn("archive.lamp_shaders", str(ctx.exception))
+                car_manager.check_plugin(
+                    old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], "test"
+                )
+            self.assertIn("archive.lamp_shaders_v2", str(ctx.exception))
+
+            v1_asi = Path(tmp) / "v1.asi"
+            v1_asi.write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\0"
+            )
+            with self.assertRaises(SystemExit) as ctx_v1:
+                car_manager.check_plugin(v1_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], "test")
+            self.assertIn("archive.lamp_shaders_v2", str(ctx_v1.exception))
 
             new_asi = Path(tmp) / "new.asi"
             new_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\0"
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\0"
             )
-            car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders"], "test")
+            car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], "test")
 
     def test_cover_diffuse_matches_decoded_forza_equations(self) -> None:
         """P1.3: Plain glass uses GlassColor*(0.4 + 0.6*hl) (no ambient/sun colour); lights_glass has zero ambient."""
@@ -1465,6 +1478,454 @@ class TestReviewFixes(unittest.TestCase):
             dm.VISIBLE_STEP,
         )
         np.testing.assert_allclose(z_proj[0], 1.0016, atol=1e-7)
+
+
+class TestLampOpticsReflAndDamage(unittest.TestCase):
+    """Tests for Fix 1 (sqrt-RT pass-1 squaring, LDR clamp, no g_fTexMul2.z) and Fix 2
+    (stride-32 GPVD, s12 crush + normal delta, s9.byte2 optics binding, broken-lamp UV1)."""
+
+    def test_gpvd_gppm_and_marps_match_vanilla_stride32_lights_lod1(self) -> None:
+        # Exact 5-element stride-32 GPVD matching vanilla Lights_LOD1 GPCH 173 (0xa7ca67ec)
+        n_el = struct.unpack_from("<I", ls.GPVD_STANDARD, 0)[0]
+        self.assertEqual(n_el, 5)
+        elems = [struct.unpack_from("<4I", ls.GPVD_STANDARD, 4 + 16 * i) for i in range(n_el)]
+        self.assertEqual(
+            elems,
+            [
+                (0, 4, 1, 0x1C27938A),  # POSITION
+                (8, 4, 8, 0xD1E1A9A5),  # TEXCOORD0 (UV0 + UV1)
+                (9, 4, 2, 0x7C473A57),  # TEXCOORD1 (s9)
+                (5, 4, 6, 0xC0384D2E),  # NORMAL (s5)
+                (12, 4, 8, 0x90DEEC72),  # TEXCOORD4 (s12 vec3DamagePos)
+            ],
+        )
+
+        # Every custom GPCH GPPM declares g_v4PerPanelData, g_v4LightColours, g_texDecalNormalMap,
+        # and drops unused g_fTexMul2 from FORZA_LensReflect / FORZA_LampCover.
+        for name, (_, gpch) in ls.build_gpch_entries().items():
+            gppm = gpch.children[2].payload
+            count = struct.unpack_from("<4I", gppm, 0)[2]
+            names = {
+                gppm[16 + i * 64 + 36 : 16 + i * 64 + 64].split(b"\0", 1)[0].decode("latin-1") for i in range(count)
+            }
+            self.assertIn("g_v4PerPanelData", names, name)
+            self.assertIn("g_v4LightColours", names, name)
+            self.assertIn("g_fDamageEnabled", names, name)
+            self.assertIn("g_samDecalNormalMap", names, name)
+            self.assertIn("g_texDecalNormalMap", names, name)
+            self.assertNotIn("g_fTexMul2", names, name)
+
+        # Every MARP list binds g_texDecalNormalMap -> 00122b6db3fa1227
+        spec_mul = ls.lens_mul_spec("detail_glass_red", {})
+        spec_cov = ls.cover_spec("glass", {})
+        for label, marps in (
+            ("mul", ls.make_mul_marps(spec_mul, b"\x01" * 8)),
+            ("refl_full", ls.make_refl_marps(spec_mul, lod1=False)),
+            ("refl_lod1", ls.make_refl_marps(spec_mul, lod1=True)),
+            ("cover_full", ls.make_cover_marps(spec_cov, b"\x01" * 8, lod1=False)),
+            ("cover_lod1", ls.make_cover_marps(spec_cov, b"\x01" * 8, lod1=True)),
+        ):
+            texs = {
+                m[:32].split(b"\0", 1)[0].decode("latin-1"): m[32:40]
+                for m in marps
+                if struct.unpack_from("<I", m, 48)[0] == 9
+            }
+            self.assertEqual(texs.get("g_texDecalNormalMap"), ls.SHARED_DECAL_NORMAL_UID, label)
+
+    def test_car_render_optics_refl_squares_ldr_env_and_cover_clamps_hdr_env(self) -> None:
+        # FORZA_LensReflect: (saturate(env) * k)^2 * shadowMod (matches Forza sqrt-RT pass 1)
+        m_refl = cr.Material(
+            "optics_refl",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics("refl", direct=0.1, glancing=0.4, fresnel_scale=1.0, fresnel_power=5.0),
+        )
+        n = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], np.float32)
+        # Facing (ndv=1 -> k=0.1) and grazing (ndv=0 -> k=0.4)
+        ray = np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], np.float32)
+        occ = np.array([1.0, 1.0], np.float32)
+        # Extreme HDR env=10.0 must clamp to 1.0 so facing = 0.1^2 = 0.01, grazing = 0.4^2 = 0.16
+        hdr_lt = cr.Lighting(key=0.0, ambient=0.0, env=10.0)
+        with mock.patch.object(cr, "_environment", return_value=np.ones((2, 3), np.float32)):
+            out_r = cr._shade_optics_refl(m_refl, n, ray, occ, hdr_lt)
+        np.testing.assert_allclose(out_r[0], 0.01, atol=1e-5)
+        np.testing.assert_allclose(out_r[1], 0.16, atol=1e-5)
+
+        # FORZA_LampCover: envLit = saturate(env) * lit (HDR env=10.0 clamps to 1.0)
+        m_cov = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                is_textured=False,
+                glass_color=(0.0, 0.0, 0.0, 0.3),
+                max_opacity=1.0,
+                f0=1.0,
+                fresnel_scalar=1.0,  # Fr = 1.0 -> coverRgb = envLit, a = 1.0 -> add = 1.0 * envLit
+                spec_intensity=0.0,
+            ),
+        )
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        uv = np.zeros((2, 2), np.float32)
+        with mock.patch.object(cr, "_environment", return_value=np.ones((2, 3), np.float32)):
+            add_c, _ = cr._shade_optics_cover(m_cov, light, n, uv, ray, occ, hdr_lt)
+        np.testing.assert_allclose(add_c, 1.0, atol=1e-5)
+
+    def test_bind_native_optics_propagates_s9_without_altering_lamps(self) -> None:
+        sec = TestLampPlanNativeFallback._make_section(
+            "taillightL",
+            [
+                ("tail_light", 1, (0.6, 0.5, 2.0)),  # backing bulb (Forza +z -> DSF -z rear)
+                ("detail_glass_red", 1, (0.6, 0.5, 2.05)),  # lens right in front (rearward) of bulb
+                ("glass", 1, (0.6, 0.5, 2.08)),  # cover over lens
+                ("detail_glass_clear", 1, (-0.6, 0.5, 2.05)),  # opposite-side orphan lens, no backing lamp
+            ],
+        )
+
+        class _Place:
+            def point(self, p):
+                return (p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (n[0], n[1], -n[2])
+
+        sub_bulb, sub_lens, sub_cov, sub_orphan = sec.subsections
+        native = frozenset({id(sub_lens), id(sub_cov), id(sub_orphan)})
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1}))
+        # Assign a synthetic light_id = 4 to the single rear tail lamp
+        self.assertEqual(len(plan.lamps), 1)
+        lamp = next(iter(plan.lamps.values()))
+        lamp.light_id = 4
+        before_lamps = dict(plan.lamps)
+        before_tri_lamp = dict(plan.tri_lamp)
+        before_report = plan.report()
+
+        plan.bind_native_optics([sec], _Place(), 0.0, native)
+
+        # Zero regressions in LampPlan lamps, tri_lamp, or report
+        self.assertEqual(plan.lamps, before_lamps)
+        self.assertEqual(plan.tri_lamp, before_tri_lamp)
+        self.assertEqual(plan.report(), before_report)
+        self.assertIsNone(plan.rear_tail_lamp(sub_lens, 0))
+        self.assertIsNone(plan.rear_tail_lamp(sub_cov, 0))
+
+        # Lens and cover behind the bulb get lightId + 1 = 5; orphan stays 0
+        self.assertEqual(plan.light_byte(sub_bulb, 0), 5)
+        self.assertEqual(plan.light_byte(sub_lens, 0), 5)
+        self.assertEqual(plan.light_byte(sub_cov, 0), 5)
+        self.assertEqual(plan.light_byte(sub_orphan, 0), 0)
+        self.assertEqual(plan.sub_light_map(sub_lens), {0: 5})
+        self.assertEqual(plan.sub_light_map(sub_cov), {0: 5})
+        self.assertIsNone(plan.sub_light_map(sub_orphan))
+
+    def test_damage_plan_uv1_routes_optics_s9_to_local_broken_lamp_tile(self) -> None:
+        """Stride-32 optics vertices with s9.byte2 > 0 query host local (broken-lamp) UV1;
+        s9.byte2 == 0 falls back to paint UV1, and s12 crush target is written to both."""
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert.damage.core import Box, Grid
+        from dsfforza.convert.damage.host import HostField
+        from dsfforza.convert.damage.plan import DamageOptions, DamagePlan
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        host_lights_mat = b"\xaa" * 8
+        paint_mat = forza2dsf.PAINT
+        optics_mat = b"\xfe\x12\x00\x01\x02\x03\x04\x2d"  # custom optics UID (not in SHARED)
+
+        # Build minimal HostField with one host Lights triangle (local=True, UV1=(0.64, 0.35))
+        # and one shared paint triangle (local=False, UV1=(0.98, 0.01)).
+        tri_pts = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        uvf = Uv1Field(
+            [
+                (tri_pts, [(0.64, 0.35), (0.64, 0.35), (0.64, 0.35)], (0, 0), host_lights_mat, True, (0.0, 0.0, 1.0)),
+                (tri_pts, [(0.98, 0.01), (0.98, 0.01), (0.98, 0.01)], (0, 0), paint_mat, False, (0.0, 0.0, 1.0)),
+            ],
+            Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)),
+        )
+        f = HostField(
+            points=[(0.0, 0.0, 0.0)],
+            disp=[(0.0, 0.0, -0.2)],
+            pairs=[(0, 0)],
+            box=Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)),
+            by_pair={(0, 0): Grid([(0.0, 0.0, 0.0)], [0])},
+            all_grid=Grid([(0.0, 0.0, 0.0)], [0]),
+            uv1=uvf,
+            local={host_lights_mat},
+        )
+        dp = object.__new__(DamagePlan)
+        dp.f2d = forza2dsf
+        dp.opts = DamageOptions()
+        dp.forza_box = Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+        dp.panels = {}
+        dp.swings = set()
+        dp.mirror = {}
+        dp._seam = {}
+        dp._seam_rep = {}
+        dp._seam_written = set()
+        dp._pin = {}
+        dp.exposed_boxes = {}
+        dp.report = {}
+        dp.bound = lambda pair: pair
+        dp._rigid = lambda _pair: False
+        dp._pin_weight = lambda _pair, _p: 1.0
+
+        self.assertTrue(dp._is_local(f, optics_mat))
+
+        # Two stride-32 optics vertices: v0 has s9.byte2=5 (lamp), v1 has s9.byte2=0 (no lamp)
+        def make_v32(x: float, y: float, light_b: int) -> bytes:
+            b = bytearray(32)
+            struct.pack_into("<4h", b, 0, round(x * 4096), round(y * 4096), 0, 4096)
+            struct.pack_into("<4B", b, 16, 0, 0, light_b, 1)
+            struct.pack_into("<4B", b, 20, 128, 128, 128, 128)
+            return bytes(b)
+
+        builder = forza2dsf.Builder(b"\x01\x02\x03\x04", layout={optics_mat: (32, 7)})
+        sub_lit = builder.add(
+            optics_mat, [make_v32(0.0, 0.0, 5), make_v32(0.1, 0.0, 5), make_v32(0.0, 0.1, 5)], [(0, 1, 2)]
+        )
+        sub_unlit = builder.add(
+            optics_mat, [make_v32(0.0, 0.0, 0), make_v32(0.1, 0.0, 0), make_v32(0.0, 0.1, 0)], [(0, 1, 2)]
+        )
+        dp._finish(builder, [sub_lit, sub_unlit], (0, 0), f)
+
+        buf = builder.buffers[32]
+        # v0 (lit optics) got host broken-lamp UV1 (0.64, 0.35) and s12.z = -0.2
+        uv1_lit = struct.unpack_from("<2e", buf, 0 * 32 + 12)
+        s12_lit = struct.unpack_from("<4e", buf, 0 * 32 + 24)
+        self.assertAlmostEqual(uv1_lit[0], 0.64, places=2)
+        self.assertAlmostEqual(uv1_lit[1], 0.35, places=2)
+        self.assertAlmostEqual(s12_lit[2], -0.2, places=2)
+        # v3 (unlit optics) got shared paint UV1 (0.98, 0.01) and s12.z = -0.2
+        uv1_unlit = struct.unpack_from("<2e", buf, 3 * 32 + 12)
+        s12_unlit = struct.unpack_from("<4e", buf, 3 * 32 + 24)
+        self.assertAlmostEqual(uv1_unlit[0], 0.98, places=2)
+        self.assertAlmostEqual(uv1_unlit[1], 0.01, places=2)
+        self.assertAlmostEqual(s12_unlit[2], -0.2, places=2)
+
+    def test_build_optics_maco_sets_per_pass_damage_enabled_flag(self) -> None:
+        """P1 #1: build_optics_maco sets g_fDamageEnabled=0.0 on the 4 undamaged passes and 1.0 on the 2 damaged passes."""
+        sample_marp = _leaf("MARP", ls.marp_float("dummy", 0.0))
+        marcs = []
+        for pass_hash in sorted(ls.COLOUR_PASSES):
+            marh_data = bytearray(40)
+            struct.pack_into("<I", marh_data, 0, pass_hash)
+            marcs.append(_container("MARC", [_leaf("MARH", bytes(marh_data)), sample_marp]))
+        # Also include a depth pass (non-colour)
+        depth_marh = bytearray(40)
+        struct.pack_into("<I", depth_marh, 0, 0xC41D2DA4)
+        marcs.append(_container("MARC", [_leaf("MARH", bytes(depth_marh)), sample_marp]))
+        template = _container("MACO", [_leaf("MAHE", b"\x00" * 16), _leaf("MATX", b"R:\\Glass.matxml\0"), *marcs])
+
+        spec = ls.lens_mul_spec("detail_glass_red", {})
+        maco = ls.build_optics_maco(
+            io.BytesIO(),
+            template,
+            b"\x55" * 8,
+            "FORZA_LensMultiply_0",
+            ls.UID_LENS_MUL,
+            ls.make_mul_marps(spec, b"\x01" * 8),
+        )
+        seen_passes: dict[int, float] = {}
+        for marc in maco.children:
+            if marc.tag != "MARC":
+                continue
+            ph = struct.unpack_from("<I", marc.children[0].payload, 0)[0]
+            if ph not in ls.COLOUR_PASSES:
+                continue
+            floats = {
+                p.payload[:32].split(b"\0", 1)[0].decode("latin-1"): struct.unpack_from("<f", p.payload, 32)[0]
+                for p in marc.children[1:]
+                if struct.unpack_from("<I", p.payload, 48)[0] == 1
+            }
+            self.assertIn("g_fDamageEnabled", floats, hex(ph))
+            seen_passes[ph] = floats["g_fDamageEnabled"]
+
+        self.assertEqual(set(seen_passes), ls.COLOUR_PASSES)
+        for ph in ls.COLOUR_PASSES - ls.DAMAGED_COLOUR_PASSES:
+            self.assertEqual(seen_passes[ph], 0.0, f"undamaged pass {ph:#x} must have g_fDamageEnabled=0.0")
+        for ph in ls.DAMAGED_COLOUR_PASSES:
+            self.assertEqual(seen_passes[ph], 1.0, f"damaged pass {ph:#x} must have g_fDamageEnabled=1.0")
+        self.assertEqual(ls.DAMAGED_COLOUR_PASSES, frozenset({0x57937537, 0xAF357C52}))
+
+    def test_v2_gpch_uids_upgrade_archive_with_v1_gpchs(self) -> None:
+        """P2 #2: v2 GPCH UIDs (0xF024A011..0xF024A015) are distinct from v1 and append cleanly beside v1."""
+        v1_uids = {struct.pack("<II", h, 100) for h in range(0xF024A001, 0xF024A006)}
+        v2_uids = {struct.pack("<II", h, 100) for h in range(0xF024A011, 0xF024A016)}
+        self.assertEqual(ls.ALL_GPCH_UIDS, v2_uids)
+        self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v1_uids))
+
+        # Seed a synthetic SSIC with all 5 v1 GPCH UIDs already present in DRSP[0] and MDID
+        stream, ssic = _synthetic_ssic()
+        mdxn = ssic.children[0]
+        drsp0, drsp4 = mdxn.children[0], mdxn.children[4]
+        for u in sorted(v1_uids):
+            drsp0.children.append(_container("GPCH", [_leaf("GPCI", u)]))
+        mdid = drsp4.children[0]
+        mdid.payload = mdid.payload + b"".join(sorted(v1_uids))
+
+        added = ls.inject_ssic_gpchs(stream, ssic)
+        self.assertEqual(added, 5)
+        gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
+        self.assertTrue(v2_uids.issubset(gpci_all))
+        self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
+
+    def test_uv1_field_dedicated_lamp_pool_preserves_chassis_shared_and_unlit_lights(self) -> None:
+        """P2 #1: General Uv1Field pool keeps vehicle-specific chassis, shared trims, and unlit Lights 100%
+        untouched; lit lamp vertices (lamp=True) query the dedicated host lit-lamp UV1 pool."""
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert.damage.core import Box
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        host_lights_mat = b"\xaa" * 8
+        host_chassis_mat = b"\xbb" * 8
+        shared_mirror_mat = b"\xcc" * 8
+        paint_mat = forza2dsf.PAINT
+        pts = [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 0: lit lamp tri (broken-lamp tile)
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 1: unlit trim on Lights (clean texel)
+            [[0.5, 0.0, 0.0], [1.5, 0.0, 0.0], [0.5, 1.0, 0.0]],  # 2: vehicle-specific chassis tri (host 197/198)
+            [[0.5, 0.5, 0.0], [1.5, 0.5, 0.0], [0.5, 1.5, 0.0]],  # 3: shared mirror/prop tri
+            [[0.2, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.0, 0.0]],  # 4: shared paint tri
+        ]
+        meta = [
+            # Host Lights submodel defined in interior (is_loc=False on ext), 1 lit + 1 unlit trim
+            (
+                [[[0.64, 0.35]] * 3, [[0.98, 0.01]] * 3],
+                [(0, 0), (0, 0)],
+                host_lights_mat,
+                False,
+                [True, False],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+            ),
+            # Vehicle-specific chassis (is_loc=True, lit_tri=[False])
+            (
+                [[[0.33, 0.44]] * 3],
+                [(0, 0)],
+                host_chassis_mat,
+                True,
+                [False],
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+            # Shared mirror/prop (is_loc=False, lit_tri=[False])
+            (
+                [[[0.22, 0.88]] * 3],
+                [(0, 0)],
+                shared_mirror_mat,
+                False,
+                [False],
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+            # Shared paint (lit_tri=None)
+            (
+                [[[0.10, 0.20]] * 3],
+                [(0, 0)],
+                paint_mat,
+                False,
+                None,
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+        ]
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(pts, meta)
+        # All 5 triangles remain in the general pool untouched; only index 0 is in lamp_tris
+        self.assertEqual(len(out_tris), 5)
+        self.assertEqual(lamp_tris, {0})
+        self.assertFalse(out_tris[0][4])  # is_loc unchanged!
+        self.assertTrue(out_tris[2][4])  # chassis local flag preserved!
+
+        box = Box((-2.0, -2.0, -2.0), (2.0, 2.0, 2.0))
+        uvf = Uv1Field(out_tris, box, lamp_tris=lamp_tris)
+        uvf_base = Uv1Field(out_tris, box)  # without lamp_tris
+
+        # Every non-lamp query (chassis, shared mirror, unlit Lights, paint) matches baseline bit-for-bit
+        for q, mat, is_loc in (
+            ((0.6, 0.1, 0.0), host_chassis_mat, True),
+            ((0.6, 0.6, 0.0), shared_mirror_mat, False),
+            ((0.2, 0.1, 0.0), paint_mat, False),
+            ((0.05, 0.05, 0.0), host_lights_mat, False),
+        ):
+            self.assertEqual(
+                uvf.lookup(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, lamp=False),
+                uvf_base.lookup(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, lamp=False),
+            )
+            self.assertEqual(
+                uvf.lookup_many([(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, False)]),
+                uvf_base.lookup_many([(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None)]),
+            )
+
+        # Lit lamp query (lamp=True) hits the dedicated broken-lamp UV1 (0.64, 0.35) even when local=False
+        # and even on an unrelated custom optics material UID!
+        optics_uid = b"\xfe\x12\x00\x01\x02\x03\x04\x2d"
+        hit_scalar = uvf.lookup((0.6, 0.1, 0.0), (0, 0), optics_uid, False, False, (0.0, 0.0, 1.0), None, lamp=True)
+        hit_batch = uvf.lookup_many([((0.6, 0.1, 0.0), (0, 0), optics_uid, False, False, (0.0, 0.0, 1.0), None, True)])[
+            0
+        ]
+        self.assertEqual(hit_scalar, hit_batch)
+        self.assertAlmostEqual(hit_scalar[0][0], 0.64, places=5)
+        self.assertAlmostEqual(hit_scalar[0][1], 0.35, places=5)
+
+    def test_uv1_field_dedicated_lamp_pool_excludes_clean_lit_charts(self) -> None:
+        """P2: Lit host triangles on clean/opaque decal regions (e.g. (0.98, 0.01) or opaque bumper strip)
+        are excluded from the dedicated lamp shatter pool while preserving the general scratch pool."""
+        from dsfforza.convert.damage.core import Box
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        host_lights_mat = b"\xaa" * 8
+        # Synthetic 64x64 decal alpha: opaque (255) everywhere except shatter cavity around u=0.625..0.6875, v=0.3125..0.4375
+        decal_alpha = np.full((64, 64), 255, dtype=np.uint8)
+        decal_alpha[20:28, 40:44] = 16
+
+        pts = [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 0: clean-corner lit tri on panel (21, 24)
+            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0]],  # 1: opaque non-corner lit tri on panel (21, 24)
+            [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-1.0, 1.0, 0.0]],  # 2: shatter-bearing lit tri on panel (15, 18)
+        ]
+        meta = [
+            (
+                [[[0.98, 0.01]] * 3, [[0.20, 0.02]] * 3, [[0.65, 0.36]] * 3],
+                [(21, 24), (21, 24), (15, 18)],
+                host_lights_mat,
+                True,
+                [True, True, True],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ),
+        ]
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(pts, meta)
+        self.assertEqual(lamp_tris, {0, 1, 2})
+        box = Box((-2.0, -2.0, -2.0), (2.0, 2.0, 2.0))
+
+        # 1. With decoded decal_alpha: both clean-corner (0) and opaque strip (1) are excluded from lamp pool
+        uvf = Uv1Field(out_tris, box, lamp_tris=lamp_tris, decal_alpha=decal_alpha)
+        self.assertNotIn(("lamp_p", (21, 24)), uvf.groups)
+        self.assertIn(("lamp_p", (15, 18)), uvf.groups)
+        self.assertEqual(uvf.groups[("lamp",)].values, [2])
+
+        # Querying near triangle 0 with lamp=True routes onto shatter-bearing triangle 2 (0.65, 0.36)
+        optics_uid = b"\xfe\x12\x00\x01\x02\x03\x04\x2d"
+        hit = uvf.lookup((0.2, 0.2, 0.0), (21, 24), optics_uid, False, False, (0.0, 0.0, 1.0), None, lamp=True)
+        self.assertAlmostEqual(hit[0][0], 0.65, places=5)
+        self.assertAlmostEqual(hit[0][1], 0.36, places=5)
+
+        # General non-lamp pool still contains all 3 triangles unchanged
+        uvf_base = Uv1Field(out_tris, box)
+        self.assertEqual(
+            uvf.lookup((0.2, 0.2, 0.0), (21, 24), host_lights_mat, True, False, (0.0, 0.0, 1.0), None, lamp=False),
+            uvf_base.lookup((0.2, 0.2, 0.0), (21, 24), host_lights_mat, True, False, (0.0, 0.0, 1.0), None, lamp=False),
+        )
+
+        # 2. Fallback when decal_alpha is None still excludes the clean opaque corner (0.98, 0.01)
+        uvf_fallback = Uv1Field(out_tris, box, lamp_tris=lamp_tris, decal_alpha=None)
+        self.assertNotIn(0, uvf_fallback.groups[("lamp",)].values)
+        self.assertIn(2, uvf_fallback.groups[("lamp",)].values)
 
 
 if __name__ == "__main__":

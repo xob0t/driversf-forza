@@ -4813,8 +4813,8 @@ def _install_optics_macos(
         )
         added.extend([mul_maco, refl_maco])
         installed.materials[f"{OPTICS_MUL_PREFIX}{k}"] = mul_uid
-        installed.layout[mul_uid] = (28, 7)
-        installed.layout[refl_uid] = (28, 7)
+        installed.layout[mul_uid] = (32, 7)
+        installed.layout[refl_uid] = (32, 7)
         installed.mul_to_refl[mul_uid] = refl_uid
         installed.optics_order[mul_uid] = 0
         installed.optics_order[refl_uid] = 1
@@ -4834,7 +4834,7 @@ def _install_optics_macos(
         added.append(cov_maco)
         key = f"{OPTICS_COV_TEX_PREFIX}{k}" if spec.is_textured else f"{OPTICS_COV_PLAIN_PREFIX}{k}"
         installed.materials[key] = cov_uid
-        installed.layout[cov_uid] = (28, 7)
+        installed.layout[cov_uid] = (32, 7)
         installed.optics_order[cov_uid] = 2
 
     kids[at:at] = added
