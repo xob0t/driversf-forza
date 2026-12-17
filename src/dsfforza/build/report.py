@@ -19,7 +19,9 @@ report.json: this copy's version (the release's VERSION, or the git commit and i
 changes), how the cars were installed (install.cmd, dsff install, or tools/install.ps1 by
 hand), Windows, locale, CPU, RAM, free disk space, uv and Python, the VC++ x86 runtime;
 the game folder: Driver.exe (1.04 or not), each installed file as tools/install.ps1
--Status checks it and whether it is the last build's, other mods (ASI loaders,
+-Status checks it and whether it is the last build's, installed car packages (car_manager
+status/verify, builder versions, cars.txt, virtual GUI lists or redirect.txt, and key
+dsfcars.log lines), other mods (ASI loaders,
 DriverNGHook, other .asi files, another bootstrap.lua, changed vanilla files), crash dumps
 (a summary of the newest, never the dump); the disc images (names, sizes and what
 each one is, never the images); the last build (cars, failed cars and why, options).
@@ -40,6 +42,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -66,6 +69,28 @@ SETTINGS = (
 )
 ASI_FOLDERS = ("", "plugins", "scripts")  # where the Ultimate ASI Loader looks for .asi files
 OURS_ASI = {"dsfcars.asi", "dsfforza.asi", "drivernghook.asi"}
+PLUGIN_LOG_PREFIXES = (
+    "packages:",
+    "redirect:",
+    "gui:",
+    "gui_virtual:",
+    "locale:",
+    "fonts:",
+    "font_virtual:",
+    "optics:",
+)
+PLUGIN_LOG_LIMIT = 80  # max matching plugin log lines stored in report.json
+SUMMARY_PACKAGES = 15  # max car status lines shown in summary.txt
+SUMMARY_VERIFY = 10  # max verify problem lines shown in summary.txt
+SUMMARY_PLUGIN_LOG = 15  # max plugin log lines shown in summary.txt
+_PLUGIN_LOG_TS = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d{3}\s+")
+_PLUGIN_LOG_SKIP = (
+    re.compile(r"^packages:\s+\d+\s+.*:\s+VEHC\s+"),
+    re.compile(r"^packages:\s+\d+:\s+\d+\s+bytes\s+at\s+"),
+    re.compile(r"^packages:\s+\d+:\s+VEHC\s+0\s+read\s+whole\b(?!.*no model-ID)"),
+    re.compile(r"^gui:\s+served\s+virtual\s+SPOI\s+#"),
+    re.compile(r"^redirect:\s+'.*'\s+opened\s+as\s+"),
+)
 
 
 # --- privacy --------------------------------------------------------------------------------------
@@ -259,10 +284,12 @@ def log_run(path: Path) -> dict:
     return out
 
 
-def install_method(record: dict | None, runs: list[dict], repo: Path) -> str:
-    """How the installed cars got there: by install.cmd, dsff install, or tools/install.ps1 run
-    by hand (the old README's way, which builds into out/install-build)."""
+def install_method(record: dict | None, runs: list[dict], repo: Path, *, has_packages: bool = False) -> str:
+    """How the installed cars got there: by install.cmd, dsff install, car_manager/Web Builder,
+    or tools/install.ps1 run by hand (the old README's way, which builds into out/install-build)."""
     if not install.installed(record):
+        if has_packages:
+            return "car packages without install.json (car_manager or Web Builder)"
         state = (record or {}).get("state")
         return "not installed" + (f" ({state})" if state else "")
     built = str(record.get("build") or "")
@@ -456,7 +483,7 @@ def build_source(relative: str, build: Path | None, repo: Path) -> Path | None:
     if rel.startswith("locale\\") and rel.endswith("\\global.fchunk") and gui:
         return gui / Path(*relative.replace("\\", "/").split("/"))
     if rel == "plugins\\dsfcars.asi":
-        for path in (repo / "plugin" / "dsfcars.asi", repo / "out" / "asi" / "dsfcars.asi"):
+        for path in (repo / "out" / "asi" / "dsfcars.asi", repo / "plugin" / "dsfcars.asi"):
             if path.is_file():
                 return path
     return None
@@ -480,12 +507,13 @@ def install_status(game: Path, record: dict | None, build: Path | None, repo: Pa
     out: dict = {
         "state": (record or {}).get("state") or ("installed" if record else "not installed"),
         "installed": (record or {}).get("installed"),
+        "packages": bool((record or {}).get("packages")),
         "cars": len((record or {}).get("cars") or []),
         "from_build": (record or {}).get("build"),
         "files": [],
     }
     for e in (record or {}).get("entries") or []:
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or e.get("done") == "migrated":
             continue
         relative = str(e.get("path", ""))
         target = Path(game) / Path(*relative.replace("\\", "/").split("/"))
@@ -643,6 +671,194 @@ def dump_summary(path: Path) -> str:
     return buffer.getvalue()
 
 
+def _list_file_info(path: Path, *, include_lines: bool = False) -> dict:
+    """Existence and non-comment entry count of a car_manager text list file."""
+    if not path.is_file():
+        return {"exists": False, "entries": 0}
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        size = path.stat().st_size
+    except OSError as error:
+        return {"exists": True, "entries": None, "error": str(error)}
+    items = [line.strip() for line in raw if line.strip() and not line.lstrip().startswith("#")]
+    out: dict = {"exists": True, "entries": len(items), "bytes": size}
+    if include_lines:
+        out["lines"] = items[:50]
+    return out
+
+
+def _detect_package_layout(game: Path, record: dict | None) -> str | None:
+    """'dsfcars', 'dsfforza' (pre-rename), or None when no package install or files exist."""
+    from dsfforza.build import car_gui, car_manager
+
+    game = Path(game)
+    current = (
+        game / car_manager.CARS_DIR / car_manager.STATE,
+        game / car_manager.CARS_DIR / car_manager.LIST,
+        game / car_gui.PICTURES_LIST,
+        game / car_gui.STRINGS_LIST,
+        game / car_gui.GLYPHS_LIST,
+        game / car_gui.GENERATED / car_gui.REDIRECT,
+    )
+    if any(p.is_file() for p in current):
+        return "dsfcars"
+    legacy = (
+        game / "dsfforza" / "cars" / car_manager.STATE,
+        game / "dsfforza" / "cars" / car_manager.LIST,
+        game / "dsfforza" / "generated" / car_gui.REDIRECT,
+    )
+    if any(p.is_file() for p in legacy):
+        return "dsfforza"
+    if (record or {}).get("packages"):
+        return "dsfcars"
+    return None
+
+
+def _readonly_manager(game: Path, raw: dict, *, cars_dir: Path | None = None):
+    """In-memory car_manager.Manager that never upgrades or writes manager.json on disk."""
+    from dsfforza.build import car_manager, dsfcar
+
+    mgr = object.__new__(car_manager.Manager)
+    mgr.game = Path(game)
+    mgr.cars_dir = cars_dir or (mgr.game / car_manager.CARS_DIR)
+    mgr.archive = mgr.game / car_manager.ARCHIVE
+    mgr.gui_base = mgr.game
+    mgr.defer_gui = False
+    mgr.log = print
+    mgr._manifests = {}
+    cars_out = {}
+    for key, car in (raw.get("cars") or {}).items():
+        if not isinstance(car, dict):
+            continue
+        if isinstance(car.get("manifest"), dict) and not (mgr.cars_dir / key / dsfcar.MANIFEST).exists():
+            mgr._manifests[key] = car["manifest"]
+        cars_out[key] = {k: car[k] for k in car_manager.CAR_FIELDS if k in car}
+    mgr.state = {
+        "format": car_manager.STATE_FORMAT,
+        "ids": dict(raw.get("ids") or {}),
+        "cars": cars_out,
+    }
+    return mgr
+
+
+def _load_manager_readonly(game: Path, state_path: Path, *, layout: str):
+    """Return `(manager, state_format, error)` without ever writing to the game folder."""
+    from dsfforza.build import car_manager
+
+    if not state_path.is_file():
+        if layout == "dsfcars":
+            return car_manager.Manager(game), None, None
+        return None, None, None
+    raw = read_json(state_path)
+    if raw is None:
+        return None, None, f"{state_path.name} is unreadable or not a JSON object"
+    fmt = raw.get("format")
+    if fmt == car_manager.STATE_FORMAT and layout == "dsfcars":
+        return car_manager.Manager(game), fmt, None
+    if fmt in (1, car_manager.STATE_FORMAT):
+        return _readonly_manager(game, raw, cars_dir=state_path.parent), fmt, None
+    return None, fmt, f"unsupported {state_path.name} format {fmt!r}"
+
+
+def _populate_manager_data(out: dict, mgr, *, layout: str) -> None:
+    """Fill `out` with status, status_data counts, builder versions and verify results."""
+    try:
+        data = mgr.status_data()
+        status_lines = mgr.status()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        out["status_error"] = f"{type(error).__name__}: {error}"
+        return
+    cars = data["cars"]
+    removed = data["removed"]
+    enabled = sum(1 for c in cars if c.get("enabled"))
+    builders: dict[str, int] = {}
+    for car in cars:
+        label = car.get("builder") or "unknown"
+        builders[label] = builders.get(label, 0) + 1
+    out.update(
+        {
+            "installed": len(cars),
+            "enabled": enabled,
+            "disabled": len(cars) - enabled,
+            "removed": len(removed),
+            "builders": dict(sorted(builders.items())),
+            "status": status_lines,
+            "cars": cars,
+            "removed_ids": removed,
+        }
+    )
+    if layout != "dsfcars":
+        out["verify"] = ["legacy dsfforza\\ layout (from before the rename to dsfcars; run install.ps1 -Migrate)"]
+        return
+    try:
+        out["verify"] = mgr.verify()
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, struct.error) as error:
+        out["verify"] = None
+        out["verify_error"] = f"{type(error).__name__}: {error}"
+
+
+def packages_info(game: Path, record: dict | None) -> dict | None:
+    """Read-only summary of installed car packages (manager.json, cars.txt, virtual GUI lists,
+    legacy redirect.txt, and car_manager status/verify). None when no package install exists."""
+    from dsfforza.build import car_gui, car_manager
+
+    game = Path(game)
+    layout = _detect_package_layout(game, record)
+    if layout is None:
+        return None
+    cars_dir = game / car_manager.CARS_DIR if layout == "dsfcars" else game / "dsfforza" / "cars"
+    gen_dir = game / car_gui.GENERATED if layout == "dsfcars" else game / "dsfforza" / "generated"
+    state_path = cars_dir / car_manager.STATE
+    caps = car_manager.plugin_capabilities(game / car_manager.PLUGIN)
+    out: dict = {
+        "layout": layout,
+        "manager_json": state_path.is_file(),
+        "state_format": None,
+        "plugin_capabilities": sorted(caps) if caps is not None else None,
+        "cars_txt": _list_file_info(cars_dir / car_manager.LIST),
+        "gui_lists": {
+            "pictures": _list_file_info(game / car_gui.PICTURES_LIST),
+            "strings": _list_file_info(game / car_gui.STRINGS_LIST),
+            "glyphs": _list_file_info(game / car_gui.GLYPHS_LIST),
+        },
+        "redirect_txt": _list_file_info(gen_dir / car_gui.REDIRECT, include_lines=True),
+    }
+    mgr, fmt, error = _load_manager_readonly(game, state_path, layout=layout)
+    out["state_format"] = fmt
+    if error:
+        out["error"] = error
+        return out
+    if mgr is not None:
+        _populate_manager_data(out, mgr, layout=layout)
+    return out
+
+
+def plugin_log_lines(path: Path, *, limit: int = PLUGIN_LOG_LIMIT) -> list[str]:
+    """Key diagnostic lines from plugins/dsfcars.log (or dsfforza.log): packages, redirect,
+    virtual GUI/locale/fonts, and optics, skipping per-car/per-open trace spam."""
+    if not Path(path).is_file():
+        return []
+    kept: list[str] = []
+    extra = 0
+    try:
+        with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                body = _PLUGIN_LOG_TS.sub("", raw.strip())
+                if not body.startswith(PLUGIN_LOG_PREFIXES):
+                    continue
+                if any(pat.match(body) for pat in _PLUGIN_LOG_SKIP):
+                    continue
+                if len(kept) < limit:
+                    kept.append(body)
+                else:
+                    extra += 1
+    except OSError:
+        return []
+    if extra:
+        kept.append(f"... {extra} more matching lines in {Path(path).name}")
+    return kept
+
+
 def game_info(game: Path | None, how: str, repo: Path, build: Path | None, files: dict[str, str]) -> dict:
     if game is None:
         return {"path": None, "found_by": how}
@@ -657,6 +873,7 @@ def game_info(game: Path | None, how: str, repo: Path, build: Path | None, files
             "driver_exe": exe_info(game),
             "archive": archive_state(game, status),
             "dsfforza": status,
+            "packages": packages_info(game, record),
             "mods": other_mods(game, record, repo),
             "root": root_listing(game),
             "under_program_files": "program files" in str(Path(game).resolve()).lower(),
@@ -666,6 +883,7 @@ def game_info(game: Path | None, how: str, repo: Path, build: Path | None, files
     if not asi_log.is_file() and (Path(game) / "plugins" / "dsfforza.log").is_file():
         asi_log = Path(game) / "plugins" / "dsfforza.log"  # an install from before the rename to dsfcars
     out["dsfforza_log"] = file_entry(asi_log) if asi_log.is_file() else None
+    out["plugin_log_lines"] = plugin_log_lines(asi_log) if asi_log.is_file() else []
     if asi_log.is_file():
         files[f"logs/{asi_log.name}"] = trimmed(asi_log)
     from dsfforza.build import car_manager
@@ -837,13 +1055,19 @@ def collect(repo: Path = REPO, game: Path | None = None, now: datetime.datetime 
     recorded = Path(record["build"]) if record and record.get("build") else None
     compare = recorded if recorded and recorded.is_dir() else build
     extra_isos = [p for run in runs[:5] for p in iso_args(run.get("port_batch"))]
+    game_data = part("game", game_info, game, how, repo, compare, files, default={"path": str(game)})
+    has_packages = bool(((game_data or {}).get("packages") or {}).get("installed"))
     report = {
         "report": {"created": now.isoformat(timespec="seconds"), "folder": str(repo)},
         "version": part("version", version_info, repo, default={"kind": "?"}),
-        "installed_by": part("installed_by", install_method, record, runs, repo, default="?"),
+        "installed_by": part(
+            "installed_by",
+            lambda: install_method(record, runs, repo, has_packages=has_packages),
+            default="?",
+        ),
         "install_runs": runs[:10],
         "system": part("system", system_info, repo, game, default={}),
-        "game": part("game", game_info, game, how, repo, compare, files, default={"path": str(game)}),
+        "game": game_data,
         "save": part("save", save_info, default={}),
         "discs": part("discs", disc_info, repo, extra_isos, default={}),
         "build": part("build", build_info, build, files, default={}),
@@ -857,6 +1081,81 @@ def collect(repo: Path = REPO, game: Path | None = None, now: datetime.datetime 
         files["files/graphics.ini"] = part("graphics.ini", ini.read_text, "utf-8", "replace", default="")
     report["errors"] = errors
     return report, files
+
+
+def _gui_lists_summary(pkgs: dict) -> str:
+    cars_txt = pkgs.get("cars_txt") or {}
+    parts = [f"cars.txt: {cars_txt.get('entries')}" if cars_txt.get("exists") else "cars.txt: missing"]
+    gui_lists = pkgs.get("gui_lists") or {}
+    present_gui = [
+        f"{name} {info.get('entries')}"
+        for name in ("pictures", "strings", "glyphs")
+        for info in (gui_lists.get(name) or {},)
+        if info.get("exists")
+    ]
+    if present_gui:
+        parts.append("virtual GUI: " + ", ".join(present_gui))
+    redir = pkgs.get("redirect_txt") or {}
+    if redir.get("exists"):
+        parts.append(f"redirect.txt: {redir.get('entries')}")
+    elif not present_gui:
+        parts.append("no virtual GUI lists or redirect.txt")
+    return "; ".join(parts)
+
+
+def _packages_summary_head(pkgs: dict) -> str:
+    if pkgs.get("error"):
+        return f"error reading manager.json ({pkgs['error']})"
+    if pkgs.get("status_error"):
+        return f"error reading car status ({pkgs['status_error']})"
+    if not pkgs.get("manager_json"):
+        return "no manager.json"
+    counts = (
+        f"{pkgs.get('installed', 0)} installed ({pkgs.get('enabled', 0)} enabled, {pkgs.get('disabled', 0)} disabled"
+    )
+    if pkgs.get("removed"):
+        counts += f", {pkgs['removed']} removed"
+    counts += ")"
+    parts = [counts]
+    builders = pkgs.get("builders") or {}
+    if builders:
+        parts.append("builders: " + ", ".join(f"{k} ({v})" for k, v in builders.items()))
+    verify = pkgs.get("verify")
+    if pkgs.get("verify_error"):
+        parts.append(f"verify failed ({pkgs['verify_error']})")
+    elif verify:
+        parts.append(f"verify: {len(verify)} problem(s)")
+    elif verify == []:
+        parts.append("verify: ok")
+    return "; ".join(parts)
+
+
+def _packages_summary(pkgs: dict | None) -> list[str]:
+    if not pkgs:
+        return []
+    head = _packages_summary_head(pkgs)
+    if pkgs.get("layout") == "dsfforza":
+        head = f"[legacy dsfforza\\] {head}"
+    out = [f"Packages:   {head}", f"              {_gui_lists_summary(pkgs)}"]
+    verify_items = pkgs.get("verify") or []
+    out += [f"              verify: {item}" for item in verify_items[:SUMMARY_VERIFY]]
+    if len(verify_items) > SUMMARY_VERIFY:
+        out.append(f"              ... {len(verify_items) - SUMMARY_VERIFY} more verify problems in report.json")
+    status_items = pkgs.get("status") or []
+    out += [f"              {item}" for item in status_items[:SUMMARY_PACKAGES]]
+    if len(status_items) > SUMMARY_PACKAGES:
+        out.append(f"              ... {len(status_items) - SUMMARY_PACKAGES} more cars in report.json")
+    return out
+
+
+def _plugin_log_summary(log_lines: list[str]) -> list[str]:
+    if not log_lines:
+        return []
+    out = [f"Plugin log: {log_lines[0]}"]
+    out += [f"            {line}" for line in log_lines[1:SUMMARY_PLUGIN_LOG]]
+    if len(log_lines) > SUMMARY_PLUGIN_LOG:
+        out.append(f"            ... {len(log_lines) - SUMMARY_PLUGIN_LOG} more in report.json")
+    return out
 
 
 def summary_lines(r: dict) -> list[str]:
@@ -904,7 +1203,8 @@ def summary_lines(r: dict) -> list[str]:
         if rows:
             changed = [x["path"] for x in rows if x.get("now") in ("missing", "CHANGED since install")]
             other = [x["path"] for x in rows if x.get("matches_build") is False]
-            text = f"{d.get('state')} {d.get('installed') or ''}, {d.get('cars')} cars, {len(rows)} files"
+            mode = " (packages)" if d.get("packages") else ""
+            text = f"{d.get('state')} {d.get('installed') or ''}{mode}, {d.get('cars')} cars, {len(rows)} files"
             text += f"; changed or missing: {', '.join(changed)}" if changed else "; all as installed"
             text += (
                 f"; not the files of the build it came from: {', '.join(other)}"
@@ -913,7 +1213,11 @@ def summary_lines(r: dict) -> list[str]:
             )
             lines.append(f"dsfforza:   {text}")
         else:
-            lines.append(f"dsfforza:   {d.get('state', 'not installed')}")
+            state_text = d.get("state", "not installed")
+            if (g.get("packages") or {}).get("installed"):
+                state_text += " (no install.json; car packages present)"
+            lines.append(f"dsfforza:   {state_text}")
+        lines += _packages_summary(g.get("packages"))
         if g.get("old_names"):
             lines.append(
                 f"Old names:  {', '.join(g['old_names'])} (from before the rename to dsfcars; install.ps1 -Migrate)"
@@ -928,7 +1232,7 @@ def summary_lines(r: dict) -> list[str]:
                 parts.append("other .asi: " + ", ".join(a["path"] for a in m["other_asi"]))
             files = m.get("vanilla_files") or m.get("stock_files") or {}  # stock_*: reports before v0.1.3
             changed = [k for k, v in files.items() if v not in ("vanilla", "stock")]
-            if changed and not rows:
+            if changed and (not rows or d.get("packages")):
                 parts.append("not vanilla: " + ", ".join(changed))
             lines.append(f"Mods:       {'; '.join(parts)}")
         logs = [f"dsfcars.log {stamp_text(g.get('dsfforza_log'))}" if g.get("dsfforza_log") else "no dsfcars.log"]
@@ -937,6 +1241,7 @@ def summary_lines(r: dict) -> list[str]:
         if dumps:
             logs.append(f"crash dumps: {len(dumps)}, newest {dumps[0]['modified'][:16].replace('T', ' ')}")
         lines.append(f"Game logs:  {', '.join(logs)}")
+        lines += _plugin_log_summary(g.get("plugin_log_lines") or [])
     discs = r.get("discs") or {}
     images = discs.get("images") or []
     if images:

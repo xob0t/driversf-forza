@@ -16,8 +16,12 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from tests.test_car_manager import archive as fake_archive
+from tests.test_car_manager import plugin as fake_plugin
+from tests.test_dsfcar import car_sp, dds, manifest, png
+
 from dsfforza import REPO
-from dsfforza.build import install, report
+from dsfforza.build import car_gui, car_manager, dsfcar, install, report
 
 PROFILE = r"C:\Users\Jane Doe"
 
@@ -255,6 +259,9 @@ def test_collect_and_zip_a_fake_setup():
         assert data["version"]["version"] == "v0.2.0"
         g = data["game"]
         assert g["driver_exe"]["is_1_04"] and g["found_by"] == "--game"
+        assert g["dsfforza"]["packages"] is False
+        assert g["packages"] is None
+        assert g["plugin_log_lines"] == []
         rows = {r["path"]: r for r in g["dsfforza"]["files"]}
         assert rows["Install\\dngvehicles.sp"]["now"] == "as installed"
         assert rows["Install\\dngvehicles.sp"]["matches_build"] is True
@@ -352,3 +359,376 @@ def test_dsff_install_report_runs_the_report():
     with mock.patch.object(report, "main", return_value=0) as run:
         assert install.main(["--report"]) == 0
         run.assert_called_once_with([])
+
+
+# --- car packages ----------------------------------------------------------------------------------
+
+
+def _make_package(tmp: Path, media: str, *, builder: str | None = None, version: int = 1) -> Path:
+    tmp.mkdir(parents=True, exist_ok=True)
+    sp = car_sp(tmp / f"{media}.sp", car=1, host=205)
+    m = manifest(key=f"forza.fh1.{media}", version=version)
+    m["car"].update(model_id=1, host=205)
+    source = {"pipeline": "dsfforza", "game": "FH1", "media": media}
+    if builder is not None:
+        source["builder"] = builder
+    m["source"] = source
+    m["names"]["display"] = f"Display {media}"
+    images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 56), dsfcar.PLATE: png(98, 34)}
+    return dsfcar.write(tmp / f"{media}.dsfcar", m, sp, images)
+
+
+def _collect_isolated(repo: Path, game: Path, tmp: Path) -> tuple[dict, dict]:
+    with (
+        mock.patch.object(install, "documents_dir", lambda: tmp / "nodocs"),
+        mock.patch.object(install, "default_save_dir", lambda: tmp / "nosave"),
+        mock.patch.object(report, "find_uv", lambda: None),
+    ):
+        return report.collect(repo, game)
+
+
+def _setup_package_game(root: Path, *, with_install_json: bool) -> tuple[Path, Path]:
+    """A fake game folder with installed car packages (enabled, disabled, removed), optional
+    install.json, and a synthetic vehicle archive."""
+    repo, game, pkgs_tmp = root / "repo", root / "game", root / "pkgs"
+    repo.mkdir(parents=True, exist_ok=True)
+    _touch(repo / "VERSION", b"v0.3.2 deadbeef\n")
+    _touch(repo / "tools" / "game" / "lua" / "player" / "bootstrap.lua", b"-- ours\n")
+    _touch(repo / "tools" / "game" / "lua" / "dsfcars" / "register.lua", b"-- register\n")
+
+    _exe(game / "Driver.exe")
+    fake_archive(game / "Install" / "dngvehicles.sp", [1, 2, 4, 62])
+    fake_plugin(
+        game,
+        "archive.packages archive.ids lua.packages archive.gui_pictures locale.strings hud.fonts",
+    )
+    _touch(game / "plugins" / "dsfcars.ini", b"[archive]\npackages=1\n")
+    _touch(game / "Common" / "UserLuaScripts" / "bootstrap.lua", b"-- ours\n")
+    _touch(game / "Common" / "UserLuaScripts" / "dsfcars" / "register.lua", b"-- register\n")
+
+    mgr = car_manager.Manager(game, log=lambda *_a: None)
+    key_a = mgr.install(_make_package(pkgs_tmp, "CAR_A_10", builder="release v0.3.2"))
+    key_b = mgr.install(_make_package(pkgs_tmp, "CAR_B_10", builder=None))
+    key_c = mgr.install(_make_package(pkgs_tmp, "CAR_C_10", builder="release v0.3.2"))
+    mgr.set_enabled(key_b, enabled=False)
+    mgr.remove(key_c)
+    assert key_a == "forza.fh1.CAR_A_10"
+
+    if with_install_json:
+        entries = []
+        for rel in (
+            "plugins\\dsfcars.asi",
+            "Common\\UserLuaScripts\\bootstrap.lua",
+            "Common\\UserLuaScripts\\dsfcars\\register.lua",
+        ):
+            target = game / Path(*rel.split("\\"))
+            entries.append({"path": rel, "action": "created", "installed_sha256": _sha(target.read_bytes())})
+        record = {
+            "state": "installed",
+            "installed": "2026-12-17T10:00:00",
+            "build": str(repo / "out" / "build"),
+            "cars": ["forza.fh1.CAR_A_10", "forza.fh1.CAR_B_10", "forza.fh1.CAR_C_10"],
+            "entries": entries,
+            "packages": True,
+        }
+        _touch(game / "dsfcars-backup" / "install.json", json.dumps(record).encode())
+    return repo, game
+
+
+def test_package_install_with_install_json_and_virtual_gui_lists():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = _setup_package_game(root, with_install_json=True)
+        _touch(
+            game / car_gui.PICTURES_LIST,
+            b"# comment\ndsfforza_car_a_10 dsfcars\\cars\\forza.fh1.CAR_A_10\\picture.dds\n",
+        )
+        _touch(
+            game / car_gui.STRINGS_LIST,
+            b"# comment\n700000 CAR A\n700001 MAKE A\n900256 \\u0100\n",
+        )
+        _touch(
+            game / car_gui.GLYPHS_LIST,
+            b"# comment\nglyph 256 badge dsfcars\\cars\\forza.fh1.CAR_A_10\\badge.png\n"
+            b"emblem dsfcars\\cars\\forza.fh1.CAR_A_10\\emblem.dds\n",
+        )
+        _touch(
+            game / "plugins" / "dsfcars.log",
+            "\n".join(
+                [
+                    "18:44:03.001 dsfcars.asi v0.3.2, ini dsfcars.ini",
+                    "18:44:03.010 packages: 3 dsfcars\\cars\\forza.fh1.CAR_A_10\\car.sp: VEHC 100/10/10 bytes, NONR 0x10/0x10/0x10",
+                    f"18:44:03.011 packages: 1 car packages from {PROFILE}\\game\\dsfcars\\cars\\cars.txt",
+                    "18:44:03.012 optics: SSIC entry 0 already holds all custom GPCH shaders",
+                    "18:44:03.020 gui_virtual: 1 garage pictures from dsfcars\\cars\\pictures.txt",
+                    "18:44:03.021 gui: 005A13C4 spool open hooked; 1 virtual garage pictures",
+                    "18:44:03.022 gui: served virtual SPOI #0 (root 1100, 143360 bytes, reader 0123) dsfforza_car_a_10",
+                    "18:44:03.030 locale: 3 runtime strings from dsfcars\\cars\\strings.txt",
+                    "18:44:03.040 font_virtual: 1 glyphs + emblem from dsfcars\\cars\\glyphs.txt",
+                    "18:44:03.041 fonts: 00496DC6/00497256 fchunk open hooked for virtual vehicles_font",
+                ]
+            ).encode(),
+        )
+
+        data, files = _collect_isolated(repo, game, root)
+        assert data["errors"] == {}
+        g = data["game"]
+        assert g["dsfforza"]["packages"] is True
+        pkgs = g["packages"]
+        assert pkgs is not None
+        assert pkgs["layout"] == "dsfcars"
+        assert pkgs["manager_json"] is True
+        assert pkgs["state_format"] == car_manager.STATE_FORMAT
+        assert (pkgs["installed"], pkgs["enabled"], pkgs["disabled"], pkgs["removed"]) == (2, 1, 1, 1)
+        assert pkgs["builders"] == {"release v0.3.2": 1, "unknown": 1}
+        assert pkgs["verify"] == []
+        assert pkgs["cars_txt"]["exists"] is True and pkgs["cars_txt"]["entries"] == 1
+        assert pkgs["gui_lists"]["pictures"]["entries"] == 1
+        assert pkgs["gui_lists"]["strings"]["entries"] == 3
+        assert pkgs["gui_lists"]["glyphs"]["entries"] == 2
+        assert pkgs["redirect_txt"]["exists"] is False and pkgs["redirect_txt"]["entries"] == 0
+        assert "archive.gui_pictures" in pkgs["plugin_capabilities"]
+
+        # Per-car VEHC and per-picture served SPOI spam are filtered; key summary lines are kept.
+        log_lines = g["plugin_log_lines"]
+        assert any(line.startswith("packages: 1 car packages from ") for line in log_lines)
+        assert not any("VEHC 100/10/10" in line for line in log_lines)
+        assert not any("served virtual SPOI" in line for line in log_lines)
+        assert any(line.startswith("optics:") for line in log_lines)
+        assert any(line.startswith("gui_virtual:") for line in log_lines)
+        assert any(line.startswith("gui: 005A13C4") for line in log_lines)
+        assert any(line.startswith("locale: 3 runtime strings") for line in log_lines)
+        assert any(line.startswith("font_virtual:") for line in log_lines)
+        assert any(line.startswith("fonts: 00496DC6") for line in log_lines)
+
+        lines = report.summary_lines(data)
+        text = "\n".join(lines)
+        assert "(packages)" in text
+        assert "Packages:   2 installed (1 enabled, 1 disabled, 1 removed)" in text
+        assert "builders: release v0.3.2 (1), unknown (1)" in text
+        assert "verify: ok" in text
+        assert "cars.txt: 1; virtual GUI: pictures 1, strings 3, glyphs 2" in text
+        assert "forza.fh1.CAR_A_10 v1  Display CAR_A_10  [release v0.3.2]" in text
+        assert "forza.fh1.CAR_B_10 v1  Display CAR_B_10" in text
+        assert "forza.fh1.CAR_C_10 (removed; ID reserved)" in text
+        assert "Plugin log: packages: 1 car packages from " in text
+
+        # Redaction scrubs PROFILE paths from summary.txt, report.json, and dsfcars.log inside the zip.
+        target = report.write_zip(data, files, lines, root / "out" / "r.zip", report.Redactor(PROFILE, "Jane Doe"))
+        with zipfile.ZipFile(target) as z:
+            blob = b"".join(z.read(n) for n in z.namelist())
+        assert b"Jane Doe" not in blob and b"%USERPROFILE%" in blob
+
+
+def test_web_builder_packages_without_install_json():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = _setup_package_game(root, with_install_json=False)
+
+        data, _ = _collect_isolated(repo, game, root)
+        assert data["errors"] == {}
+        assert data["installed_by"] == "car packages without install.json (car_manager or Web Builder)"
+        g = data["game"]
+        assert g["dsfforza"]["state"] == "not installed"
+        pkgs = g["packages"]
+        assert pkgs is not None
+        assert pkgs["installed"] == 2 and pkgs["enabled"] == 1 and pkgs["disabled"] == 1
+        assert pkgs["verify"] == []
+
+        text = "\n".join(report.summary_lines(data))
+        assert "Installed:  car packages without install.json (car_manager or Web Builder)" in text
+        assert "dsfforza:   not installed (no install.json; car packages present)" in text
+        assert "Packages:   2 installed (1 enabled, 1 disabled, 1 removed)" in text
+
+
+def test_legacy_redirect_txt_fallback_and_redirect_log_lines():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = _setup_package_game(root, with_install_json=True)
+        _touch(
+            game / car_gui.GENERATED / car_gui.REDIRECT,
+            b"# written by dsff car_manager\n"
+            b"Install\\gui.sp|dsfcars\\generated\\gui.sp\n"
+            b"media\\Fonts.fchunk|dsfcars\\generated\\Fonts.fchunk\n"
+            b"Locale\\English\\global.fchunk|dsfcars\\generated\\Locale\\English\\global.fchunk\n",
+        )
+        _touch(
+            game / "plugins" / "dsfcars.log",
+            "\n".join(
+                [
+                    "12:00:00.001 redirect: Install\\gui.sp -> dsfcars\\generated\\gui.sp",
+                    "12:00:00.002 redirect: 0085AC1E CreateFileA -> 01234567; 3 files replaced",
+                    "12:00:00.003 redirect: 'Install\\gui.sp' opened as D:\\game\\dsfcars\\generated\\gui.sp",
+                ]
+            ).encode(),
+        )
+
+        data, _ = _collect_isolated(repo, game, root)
+        pkgs = data["game"]["packages"]
+        assert pkgs["gui_lists"]["pictures"]["exists"] is False
+        assert pkgs["gui_lists"]["strings"]["exists"] is False
+        assert pkgs["gui_lists"]["glyphs"]["exists"] is False
+        assert pkgs["redirect_txt"]["exists"] is True
+        assert pkgs["redirect_txt"]["entries"] == 3
+        assert pkgs["redirect_txt"]["lines"][0] == "Install\\gui.sp|dsfcars\\generated\\gui.sp"
+
+        log_lines = data["game"]["plugin_log_lines"]
+        assert log_lines == [
+            "redirect: Install\\gui.sp -> dsfcars\\generated\\gui.sp",
+            "redirect: 0085AC1E CreateFileA -> 01234567; 3 files replaced",
+        ]
+
+        text = "\n".join(report.summary_lines(data))
+        assert "cars.txt: 1; redirect.txt: 3" in text
+        assert "virtual GUI:" not in text
+        assert "Plugin log: redirect: Install\\gui.sp -> dsfcars\\generated\\gui.sp" in text
+
+
+def test_package_verify_reports_missing_sp_changed_sp_id_clash_and_list_mismatch():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = _setup_package_game(root, with_install_json=True)
+        # Break CAR_A_10 (ID 3): change car.sp bytes, add ID 3 to dngvehicles.sp (clash), and wipe cars.txt.
+        # Break CAR_B_10 (ID 5, disabled): delete car.sp.
+        (game / car_manager.CARS_DIR / "forza.fh1.CAR_A_10" / "car.sp").write_bytes(b"TAMPERED")
+        (game / car_manager.CARS_DIR / "forza.fh1.CAR_B_10" / "car.sp").unlink()
+        fake_archive(game / "Install" / "dngvehicles.sp", [1, 2, 3, 4, 62])
+        (game / car_manager.CARS_DIR / car_manager.LIST).write_text("# empty\n", encoding="utf-8")
+
+        data, _ = _collect_isolated(repo, game, root)
+        pkgs = data["game"]["packages"]
+        problems = pkgs["verify"]
+        assert any("CAR_A_10" in p and "changed since it was installed" in p for p in problems), problems
+        assert any("CAR_A_10" in p and "ID 3 is in" in p for p in problems), problems
+        assert any("CAR_B_10" in p and "is missing" in p for p in problems), problems
+        assert any("cars.txt: ID 3 lists nothing" in p for p in problems), problems
+
+        text = "\n".join(report.summary_lines(data))
+        assert f"verify: {len(problems)} problem(s)" in text
+        assert "verify: forza.fh1.CAR_B_10:" in text
+
+
+def test_report_is_strictly_readonly_for_format1_and_legacy_dsfforza_layout():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = root / "repo", root / "game"
+        repo.mkdir()
+        _exe(game / "Driver.exe")
+        fake_archive(game / "Install" / "dngvehicles.sp", [1, 2])
+
+        # Format-1 manager.json with embedded manifest and NO car.json in the car folder.
+        state_path = game / car_manager.CARS_DIR / car_manager.STATE
+        car_folder = game / car_manager.CARS_DIR / "forza.fh1.OLD_CAR_99"
+        sp_bytes = b"SPDATA"
+        _touch(car_folder / "car.sp", sp_bytes)
+        fmt1 = {
+            "format": 1,
+            "ids": {"forza.fh1.OLD_CAR_99": 3},
+            "cars": {
+                "forza.fh1.OLD_CAR_99": {
+                    "id": 3,
+                    "version": 1,
+                    "enabled": True,
+                    "sha256": dsfcar.sha256(sp_bytes),
+                    "manifest": {
+                        "names": {"display": "Old Car 99"},
+                        "car": {"sha256": dsfcar.sha256(sp_bytes)},
+                        "source": {"game": "FH1", "media": "OLD_CAR_99"},
+                    },
+                }
+            },
+        }
+        original_bytes = json.dumps(fmt1).encode()
+        _touch(state_path, original_bytes)
+        _touch(game / car_manager.CARS_DIR / car_manager.LIST, b"3 dsfcars\\cars\\forza.fh1.OLD_CAR_99\\car.sp\n")
+
+        data, _ = _collect_isolated(repo, game, root)
+        # Must NOT have upgraded manager.json or written car.json!
+        assert state_path.read_bytes() == original_bytes
+        assert not (car_folder / "car.json").exists()
+        pkgs = data["game"]["packages"]
+        assert pkgs["state_format"] == 1
+        assert pkgs["installed"] == 1 and pkgs["cars"][0]["display"] == "Old Car 99"
+
+        # Legacy pre-rename dsfforza\ layout + plugins\dsfforza.log
+        legacy_game = root / "legacy_game"
+        _exe(legacy_game / "Driver.exe")
+        legacy_state = legacy_game / "dsfforza" / "cars" / "manager.json"
+        _touch(legacy_state, original_bytes)
+        _touch(legacy_game / "dsfforza" / "cars" / "cars.txt", b"3 dsfforza\\cars\\forza.fh1.OLD_CAR_99\\car.sp\n")
+        _touch(
+            legacy_game / "dsfforza" / "generated" / "redirect.txt", b"Install\\gui.sp|dsfforza\\generated\\gui.sp\n"
+        )
+        _touch(legacy_game / "plugins" / "dsfforza.log", b"10:00:00.000 packages: 1 car packages from cars.txt\n")
+
+        legacy_data, _ = _collect_isolated(repo, legacy_game, root)
+        assert legacy_state.read_bytes() == original_bytes
+        lpkgs = legacy_data["game"]["packages"]
+        assert lpkgs["layout"] == "dsfforza"
+        assert lpkgs["installed"] == 1
+        assert lpkgs["cars_txt"]["entries"] == 1
+        assert lpkgs["redirect_txt"]["entries"] == 1
+        assert legacy_data["game"]["plugin_log_lines"] == ["packages: 1 car packages from cars.txt"]
+        assert "[legacy dsfforza\\]" in "\n".join(report.summary_lines(legacy_data))
+
+
+def test_corrupt_manager_json_and_unreadable_archive_do_not_crash_report():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo, game = root / "repo", root / "game"
+        repo.mkdir()
+        _exe(game / "Driver.exe")
+        _touch(game / car_manager.CARS_DIR / car_manager.STATE, b"{not json")
+
+        data, _ = _collect_isolated(repo, game, root)
+        assert data["errors"] == {}
+        assert data["game"]["packages"]["error"]
+        assert "error reading manager.json" in "\n".join(report.summary_lines(data))
+
+        # Valid manager.json with non-CHNK dngvehicles.sp: status succeeds, verify_error recorded.
+        repo2, game2 = _setup_package_game(root / "bad_archive", with_install_json=False)
+        _touch(game2 / "Install" / "dngvehicles.sp", b"NOT_A_CHNK")
+        data2, _ = _collect_isolated(repo2, game2, root)
+        assert data2["errors"] == {}
+        pkgs2 = data2["game"]["packages"]
+        assert pkgs2["installed"] == 2
+        assert pkgs2["verify"] is None and pkgs2["verify_error"]
+        assert "verify failed" in "\n".join(report.summary_lines(data2))
+
+
+def test_combined_virtual_gui_with_traffic_redirect_and_summary_caps():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log = _touch(
+            root / "dsfcars.log",
+            "\n".join(f"12:00:00.{i:03d} packages: line {i}" for i in range(25)).encode(),
+        )
+        capped = report.plugin_log_lines(log, limit=5)
+        assert len(capped) == 6
+        assert capped[-1] == "... 20 more matching lines in dsfcars.log"
+
+        pkgs = {
+            "layout": "dsfcars",
+            "manager_json": True,
+            "installed": 20,
+            "enabled": 20,
+            "disabled": 0,
+            "removed": 0,
+            "builders": {"release v0.3.2": 20},
+            "verify": [f"problem {i}" for i in range(12)],
+            "status": [f"{i:4} on  forza.fh1.CAR_{i} v1  Car {i}" for i in range(20)],
+            "cars_txt": {"exists": True, "entries": 20},
+            "gui_lists": {
+                "pictures": {"exists": True, "entries": 20},
+                "strings": {"exists": True, "entries": 40},
+                "glyphs": {"exists": True, "entries": 10},
+            },
+            "redirect_txt": {"exists": True, "entries": 1},
+        }
+        summary = "\n".join(report._packages_summary(pkgs))
+        assert "cars.txt: 20; virtual GUI: pictures 20, strings 40, glyphs 10; redirect.txt: 1" in summary
+        assert "... 2 more verify problems in report.json" in summary
+        assert "... 5 more cars in report.json" in summary
+
+        log_summary = "\n".join(report._plugin_log_summary([f"packages: {i}" for i in range(20)]))
+        assert f"... {20 - report.SUMMARY_PLUGIN_LOG} more in report.json" in log_summary
