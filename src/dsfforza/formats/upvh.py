@@ -900,11 +900,28 @@ def _lint_vehicle_body(
     _lint_lamp_optics(ctx, kinds, modls, report)
 
 
+def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int] | None:
+    """Return expected (gpch_uid, rs_srcblend, rs_destblend, rs_cullmode) for a FORZA_* MACO."""
+    from dsfforza.convert import lamp_shaders as ls
+
+    lod1 = kind == 2
+    if name.startswith(ls.MAT_PREFIX_MUL):
+        return (ls.UID_LENS_MUL, ls.RS_BLEND_DESTCOLOR, ls.RS_BLEND_ZERO, ls.RS_CULL_CW)
+    if name.startswith(ls.MAT_PREFIX_REFL):
+        uid = ls.UID_LENS_REFL_LOD1 if lod1 else ls.UID_LENS_REFL_FULL
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_ONE, ls.RS_CULL_CW)
+    if name.startswith(ls.MAT_PREFIX_COVER):
+        uid = ls.UID_LAMP_COVER_LOD1 if lod1 else ls.UID_LAMP_COVER_FULL
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_INVSRCALPHA, ls.RS_CULL_CW)
+    return None
+
+
 def _check_optics_maco(
     stream, kind: int, name: str, maco: Entry, gpch_uids: set[bytes], mdid_uids: set[bytes]
 ) -> tuple[list[str], list[str]]:
     from dsfforza.convert import lamp_shaders
 
+    expected = _expected_optics_spec(kind, name)
     missing: list[str] = []
     bad_marps: list[str] = []
     for marc in maco.children:
@@ -916,6 +933,8 @@ def _check_optics_maco(
         gp_uid = struct.pack("<II", mh[4], mh[5])
         if gp_uid not in gpch_uids or gp_uid not in mdid_uids:
             missing.append(f"kind {kind} {name} -> {gp_uid.hex()}")
+        if expected is not None and gp_uid != expected[0]:
+            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: GPCH {gp_uid.hex()} != {expected[0].hex()}")
         rs: dict[str, int] = {}
         for marp in marc.children:
             if marp.tag != "MARP":
@@ -925,37 +944,73 @@ def _check_optics_maco(
             if ptype in (10, 11):
                 pname = p[:32].split(b"\0")[0].decode("latin-1", "replace")
                 rs[pname] = struct.unpack_from("<I", p, 36)[0]
+        want_src, want_dst, want_cull = expected[1:] if expected is not None else (-1, -1, -1)
         if (
             rs.get("rs_alphablendenable") != 1
             or rs.get("rs_zwriteenable") != 0
+            or rs.get("rs_blendfunction") != lamp_shaders.RS_BLENDOP_ADD
             or rs.get("SortMode") != 1
-            or rs.get("rs_srcblend", -1) not in range(15)
-            or rs.get("rs_destblend", -1) not in range(15)
-            or rs.get("rs_cullmode", -1) not in range(6)
+            or rs.get("rs_srcblend") != want_src
+            or rs.get("rs_destblend") != want_dst
+            or rs.get("rs_cullmode") != want_cull
         ):
             bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: {rs}")
     return missing, bad_marps
 
 
-def _check_optics_modl(kind: int, modl: bytes) -> list[str]:
+def _check_optics_modl(
+    kind: int,
+    modl: bytes,
+    uid_role: dict[bytes, str] | None = None,
+    sub_by_uid: dict[bytes, tuple[bytes, tuple]] | None = None,
+) -> list[str]:
+    """Validate MODL transparent submodel ordering (0..T-1, T < 16), strict pass rank
+    (mul <= refl <= cover <= glass), and twin mul/refl shared VB/IB slices."""
     bad: list[str] = []
+    role_rank = {"mul": 0, "refl": 1, "cover": 2, "glass": 3}
     part_count = struct.unpack_from("<I", modl)[0]
     for p in range(part_count):
-        count, offset = struct.unpack_from("<II", modl, 0x10 + p * 0x60 + 0x48)
-        for k in range(count):
-            mask, n_subs, _, extra_off = struct.unpack_from("<4I", modl, offset + k * 16)
+        lod_count, lod_offset = struct.unpack_from("<II", modl, 0x10 + p * 0x60 + 0x48)
+        for k in range(lod_count):
+            mask, n_subs, uid_off, extra_off = struct.unpack_from("<4I", modl, lod_offset + k * 16)
             flags = [struct.unpack_from("<I", modl, extra_off + i * 4)[0] for i in range(n_subs)]
             trans = [i for i, fl in enumerate(flags) if fl == 7]
             if len(trans) >= 16:
                 bad.append(f"kind {kind} part {p} mask {mask}: {len(trans)} transparent (>= 16)")
             elif trans and trans != list(range(len(trans))):
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent indices {trans} not 0..T-1")
+            if not uid_role or not sub_by_uid or not trans:
+                continue
+            ranks: list[int] = []
+            mul_slices: set[tuple] = set()
+            refl_slices: set[tuple] = set()
+            for i in trans:
+                suid = modl[uid_off + i * 8 : uid_off + (i + 1) * 8]
+                info = sub_by_uid.get(suid)
+                if info is None:
+                    continue
+                mat_uid, sl = info
+                role = uid_role.get(mat_uid, "glass")
+                ranks.append(role_rank[role])
+                if role == "mul":
+                    mul_slices.add(sl)
+                elif role == "refl":
+                    refl_slices.add(sl)
+            if ranks != sorted(ranks):
+                bad.append(f"kind {kind} part {p} mask {mask}: transparent pass ranks {ranks} out of order")
+            if mul_slices != refl_slices:
+                bad.append(
+                    f"kind {kind} part {p} mask {mask}: mul/refl slices mismatch "
+                    f"({len(mul_slices)} mul vs {len(refl_slices)} refl)"
+                )
     return bad
 
 
 def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int, bytes], report) -> None:
-    """Validate custom FORZA_* lamp-optics MACOs (GPCH bindings, MARP states) and MODL
-    transparent submodel ordering (0..T-1, T < 16)."""
+    """Validate custom FORZA_* lamp-optics MACOs (GPCH bindings, shader-specific MARP states)
+    and MODL transparent submodel ordering (0..T-1, T < 16, pass order, twin mul/refl slices)."""
+    from dsfforza.convert import lamp_shaders as ls
+
     stream = ctx.stream
     gpch_uids, mdid_uids = ctx.ssic_gpchs()
     missing_gpch: list[str] = []
@@ -969,20 +1024,35 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
             continue
         drsp = child(child(vehc, "MDXN"), "DRSP")
         has_optics = False
-        for maco in drsp.children:
-            if maco.tag != "MACO":
+        uid_role: dict[bytes, str] = {}
+        sub_by_uid: dict[bytes, tuple[bytes, tuple]] = {}
+        for entry in drsp.children:
+            if entry.tag == "SBMC":
+                d = leaf_bytes(stream, child(entry, "SBBH"))
+                (base_v,) = struct.unpack_from("<I", d, 0x20)
+                first, count = struct.unpack_from("<II", d, 0x38)
+                sub_by_uid[d[0:8]] = (d[8:16], (d[16:24], d[0x30:0x38], first, count, base_v))
                 continue
-            matx = leaf_bytes(stream, child(maco, "MATX")).split(b"\0")[0].decode("latin-1", "replace")
+            if entry.tag != "MACO":
+                continue
+            matx = leaf_bytes(stream, child(entry, "MATX")).split(b"\0")[0].decode("latin-1", "replace")
             name = matx.rsplit("\\", 1)[-1]
-            if not name.startswith(("FORZA_LensMultiply_", "FORZA_LensReflect_", "FORZA_LampCover_")):
+            if not name.startswith((ls.MAT_PREFIX_MUL, ls.MAT_PREFIX_REFL, ls.MAT_PREFIX_COVER)):
                 continue
             has_optics = True
             custom_count += 1
-            miss, bad = _check_optics_maco(stream, kind, name, maco, gpch_uids, mdid_uids)
+            uid = leaf_bytes(stream, child(entry, "MAHE"))[:8]
+            if name.startswith(ls.MAT_PREFIX_MUL):
+                uid_role[uid] = "mul"
+            elif name.startswith(ls.MAT_PREFIX_REFL):
+                uid_role[uid] = "refl"
+            elif name.startswith(ls.MAT_PREFIX_COVER):
+                uid_role[uid] = "cover"
+            miss, bad = _check_optics_maco(stream, kind, name, entry, gpch_uids, mdid_uids)
             missing_gpch.extend(miss)
             bad_marps.extend(bad)
         if has_optics and kind in modls:
-            bad_modl.extend(_check_optics_modl(kind, modls[kind]))
+            bad_modl.extend(_check_optics_modl(kind, modls[kind], uid_role, sub_by_uid))
 
     if custom_count:
         report(
@@ -992,11 +1062,12 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
         )
         report(
             not bad_marps,
-            f"lamp optics: all custom FORZA_* MARP render states are valid (bad: {bad_marps[:3]})",
+            f"lamp optics: all custom FORZA_* MARP render states & GPCH bindings are valid (bad: {bad_marps[:3]})",
         )
         report(
             not bad_modl,
-            f"lamp optics: all MODL transparent submodels sit at 0..T-1 with T < 16 (bad: {bad_modl[:3]})",
+            f"lamp optics: all MODL transparent submodels sit at 0..T-1 (T < 16) in strict pass order "
+            f"with twin mul/refl slices (bad: {bad_modl[:3]})",
         )
 
 

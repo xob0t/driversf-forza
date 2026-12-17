@@ -35,6 +35,9 @@
 #include "game_addrs.h"
 #include "patch.h"
 #include "shared.h"
+#include "ssic_optics.h"
+
+static const char* redirect_of(const char* name);
 
 bool vehicle_maps_install(uint32_t raised_slots);
 void vehicle_maps_remove();
@@ -331,6 +334,10 @@ Pkg* g_pkgs = nullptr;
 uint32_t g_pkg_count = 0;
 Reader* g_veh_reader = nullptr;  // the vehicle archive's root reader
 uint32_t g_pkg_first = 0;        // root index of the first package entry (0: none injected)
+char g_veh_path[MAX_PATH] = {};  // resolved path of dngvehicles.sp (for runtime SSIC GPCH injection)
+uint32_t g_ssic_idx = UINT32_MAX;
+bool g_ssic_active = false;
+SsicOpticsPlan g_ssic_plan = {};
 uint8_t* g_sslp = nullptr;       // the extended SSLP (header + records)
 uint8_t* g_vsct = nullptr;       // the extended VSCT
 // What register.lua asks through mod_garage's magic query (archive_packages_active,
@@ -371,6 +378,8 @@ void* __fastcall h_ptr(Reader* r, void*, uint32_t i);
 const uint32_t kVEHC = 0x43484556;
 const uint32_t kNONR = 0x524E4F4E;
 const uint32_t kVSCT = 0x54435356;
+const uint32_t kSSIC = 0x43495353;
+const uint32_t kMDXN = 0x4E58444D;
 
 bool pread(HANDLE h, uint32_t pos, void* buf, uint32_t n, uint32_t* got)
 {
@@ -733,6 +742,54 @@ void pkg_inject(Reader* r)
         }
     g_pkg_first = base;
     dsf_log("packages: reader %p: root entries %u..%u are the %u car packages", r, base, count - 1, g_pkg_count);
+}
+
+// Inspects dngvehicles.sp's SSIC root entry once the root table is loaded. If any of our
+// 5 custom lamp-optics GPCH shaders are missing (e.g. unmodified vanilla dngvehicles.sp in
+// .dsfcar package mode), remembers the plan; when the graphics streamer opens the nested
+// MDXN reader (0x019B645C, parent = SSIC nested reader, parent->parent = g_veh_reader),
+// h_poll raises DRSP[0]/DRSP[4]'s sizes and h_read_entry streams the patched DRSP chunks
+// directly into the shared spool buffer (#716).
+void ssic_prepare(Reader* r)
+{
+    g_ssic_active = false;
+    g_ssic_idx = UINT32_MAX;
+    if (!g_veh_path[0]) return;
+    uint32_t ssic_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < r->count; i++) {
+        if (E(r, i)->tag == kSSIC) {
+            ssic_idx = i;
+            break;
+        }
+    }
+    if (ssic_idx == UINT32_MAX) return;
+    Entry* e = E(r, ssic_idx);
+    HANDLE h = CreateFileA(g_veh_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        dsf_log("optics: cannot open '%s' to inspect SSIC (error %lu)", g_veh_path, GetLastError());
+        return;
+    }
+    SsicOpticsPlan plan = {};
+    bool need = ssic_optics_plan_file(h, e->offset, e->size, &plan);
+    CloseHandle(h);
+    if (need) {
+        g_ssic_idx = ssic_idx;
+        g_ssic_plan = plan;
+        g_ssic_active = true;
+        dsf_log("optics: SSIC entry %u needs %u custom GPCH shader(s) (DRSP[0] %u -> %u, DRSP[4] %u -> %u)", ssic_idx,
+                plan.added_gpch, plan.drsp0_orig_size, plan.drsp0_new_size, plan.drsp4_orig_size, plan.drsp4_new_size);
+    } else {
+        dsf_log("optics: SSIC entry %u already holds all custom GPCH shaders", ssic_idx);
+    }
+}
+
+bool is_ssic_mdxn_reader(const Reader* r)
+{
+    if (!g_ssic_active || !r || r->mode != 3 || !r->parent) return false;
+    Reader* p = r->parent;
+    return p->mode == 3 && p->parent == g_veh_reader && p->parent_index == g_ssic_idx &&
+           r->parent_index < p->count && E(p, r->parent_index)->tag == kMDXN;
 }
 
 // ---- vehicle spool slots ([archive] vehicle_slots) ---------------------------
@@ -1663,6 +1720,25 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
     if (n >= sizeof kName - 1 && _stricmp(name + n - (sizeof kName - 1), kName) == 0) {
         g_veh_reader = r;
         g_pkg_first = 0;
+        g_ssic_active = false;
+        g_ssic_idx = UINT32_MAX;
+        g_veh_path[0] = 0;
+        const char* redir = redirect_of(name);
+        if (redir) {
+            strncpy_s(g_veh_path, sizeof g_veh_path, redir, _TRUNCATE);
+        } else if ((name[0] && name[1] == ':') || name[0] == '\\' || name[0] == '/') {
+            strncpy_s(g_veh_path, sizeof g_veh_path, name, _TRUNCATE);
+        } else {
+            char base[MAX_PATH];
+            DWORD bn = GetModuleFileNameA(nullptr, base, MAX_PATH);
+            char* slash = (bn && bn < MAX_PATH) ? strrchr(base, '\\') : nullptr;
+            if (slash) {
+                slash[1] = 0;
+                _snprintf_s(g_veh_path, sizeof g_veh_path, _TRUNCATE, "%s%s", base, name);
+            } else {
+                strncpy_s(g_veh_path, sizeof g_veh_path, name, _TRUNCATE);
+            }
+        }
         dsf_log("packages: vehicle archive '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
     }
     return ok;
@@ -1858,7 +1934,11 @@ void __fastcall h_close(Reader* r, void*)
     r->mode = 0;
     r->count = 0;
     r->ptr_count = 0;
-    if (r == g_veh_reader) g_pkg_first = 0;
+    if (r == g_veh_reader) {
+        g_pkg_first = 0;
+        g_ssic_active = false;
+        g_ssic_idx = UINT32_MAX;
+    }
     ext_drop(r);
 }
 
@@ -1882,6 +1962,18 @@ void __fastcall h_name(Reader* r, void*, uint32_t i, char* buf)
     Entry* e = E(r, i);
     uint32_t size = e->size;
     uint8_t len = e->name_len;
+    if (is_ssic_mdxn_reader(r)) {
+        if (i == 0 && g_ssic_plan.added_gpch) {
+            memcpy(buf, g_ssic_plan.drsp0_name, g_ssic_plan.drsp0_name_len);
+            buf[g_ssic_plan.drsp0_name_len] = 0;
+            return;
+        }
+        if (i == 4 && g_ssic_plan.added_mdid) {
+            memcpy(buf, g_ssic_plan.drsp4_name, g_ssic_plan.drsp4_name_len);
+            buf[g_ssic_plan.drsp4_name_len] = 0;
+            return;
+        }
+    }
     if (Pkg* p = pkg_of(r, i, nullptr)) {
         uint32_t got = 0;
         pread(p->file, e->offset + size, buf, len, &got);
@@ -1944,6 +2036,29 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         }
         if (store == 1) *P(r, i) = buf;
         return buf;
+    }
+    if (is_ssic_mdxn_reader(r) && ((i == 0 && g_ssic_plan.added_gpch) || (i == 4 && g_ssic_plan.added_mdid))) {
+        HANDLE h = CreateFileA(g_veh_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool ok = false;
+        if (h != INVALID_HANDLE_VALUE) {
+            ok = (i == 0) ? ssic_optics_build_drsp0_file(h, g_ssic_plan, (uint8_t*)buf, size)
+                          : ssic_optics_build_drsp4_file(h, g_ssic_plan, (uint8_t*)buf, size);
+            CloseHandle(h);
+        }
+        if (ok) {
+            if (i == 0)
+                dsf_log("optics: injected %u custom GPCH shader(s) into SSIC/MDXN/DRSP[0] (%u -> %u bytes)",
+                        g_ssic_plan.added_gpch, g_ssic_plan.drsp0_orig_size, g_ssic_plan.drsp0_new_size);
+            else
+                dsf_log("optics: appended %u custom GPCH UID(s) to SSIC/MDXN/DRSP[4]/MDID (%u -> %u bytes)",
+                        g_ssic_plan.added_mdid, g_ssic_plan.drsp4_orig_size, g_ssic_plan.drsp4_new_size);
+            if (store == 1) *P(r, i) = buf;
+            return buf;
+        }
+        dsf_log("optics: DRSP[%u] build failed (error %lu); falling back to vanilla read", i, GetLastError());
+        e->size = (i == 0) ? g_ssic_plan.drsp0_orig_size : g_ssic_plan.drsp4_orig_size;
+        size = align_up(entry_span(e), sector);
     }
     h_seek(r, nullptr, (int)e->offset);
     if (r->mode == 1)
@@ -2049,7 +2164,15 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         *g_busy = nullptr;
         result = 0;
         r->ok = 1;
-        if (r == g_veh_reader) pkg_inject(r);
+        if (r == g_veh_reader) {
+            pkg_inject(r);
+            ssic_prepare(r);
+        } else if (is_ssic_mdxn_reader(r) && r->count >= 5) {
+            if (g_ssic_plan.added_gpch) E(r, 0)->size = g_ssic_plan.drsp0_new_size;
+            if (g_ssic_plan.added_mdid) E(r, 4)->size = g_ssic_plan.drsp4_new_size;
+            dsf_log("optics: MDXN reader %p patched: DRSP[0] -> %u bytes, DRSP[4] -> %u bytes", r, E(r, 0)->size,
+                    E(r, 4)->size);
+        }
         break;
     }
     default:
@@ -3348,7 +3471,8 @@ int mod_archive_pkg_selftest(const char* dir)
         patch_bytes(0x005A0B50, kSslpExpect, 5);
         g_sslp_hooked = false;
     }
-    int slot_failures = slots_selftest() + vehicle_maps_selftest() + resource_usage_selftest();
+    int slot_failures =
+        slots_selftest() + vehicle_maps_selftest() + resource_usage_selftest() + ssic_optics_selftest();
     g_st_fail = 0;
     char d[MAX_PATH], path[MAX_PATH], list[MAX_PATH];
     _snprintf_s(d, sizeof d, _TRUNCATE, "%s\\pkgtest\\", dir);

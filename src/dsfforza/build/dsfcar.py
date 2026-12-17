@@ -78,7 +78,16 @@ SUFFIX = ".dsfcar"
 # "Telling Lua the plugin is there"); register.lua registers no package car without it.
 # "archive.slots": [archive] vehicle_slots, more vehicle models at once than the vanilla 35
 # (research/traffic.md, "The spool slot limit"); the car manager's traffic budget needs it.
-CAPABILITIES = {"archive.packages", "archive.ids", "archive.redirect_chain", "lua.packages", "archive.slots"}
+# "archive.lamp_shaders": runtime injection of custom lamp-optics GPCH shaders into SSIC
+# (tools/asi/src/ssic_optics.cpp) so .dsfcar packages work on unmodified vanilla dngvehicles.sp.
+CAPABILITIES = {
+    "archive.packages",
+    "archive.ids",
+    "archive.redirect_chain",
+    "lua.packages",
+    "archive.slots",
+    "archive.lamp_shaders",
+}
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
 KEY = re.compile(r"^[a-z0-9]+\.[a-z0-9]+\.[A-Za-z0-9_\-]+$")

@@ -566,11 +566,12 @@ default state onto `GLOBAL_Glass`.
 | --- | --- |
 | `0x00BB9F40` | `GPCH` container loader (`GPCI`, `GPVD`, `GPPM`, `GPTS`, `GPUS` from `SSIC` `DRSP[0]` indexed by `MDID` in `DRSP[4]`) |
 | `0x00BBB984` | Streaming / resource load loop caller of `0x00BB9F40` |
-| `0x00BC4A10` | `GPUS` D3DX `fx_2_0` effect loader (`D3DXCreateEffect` with `D3DXSHADER_NO_PRESHADER`) |
+| `0x00BC4306` (`0x00BC42FA`) | `GPUS` D3DX `fx_2_0` effect loader (`push 0x107` [`D3DXSHADER_NO_PRESHADER` \| `0x7`] at `0x00BC42FA`, `call 0x00CE4E6C` [`D3DXCreateEffect`] at `0x00BC4306`) |
 | `0x00BBC491` (`0x00BBC380`) | Default D3D9 render-state setup / restore (`rs_srcblend=4` `SRCALPHA`, `rs_destblend=5` `INVSRCALPHA`, `rs_cullmode=2` `D3DCULL_CW`) restoring state after custom `MARP` type-11 overrides |
 | `0x00E985C4` | `rs_srcblend` / `rs_destblend` LUT (15 `u32`): `[1(ZERO), 2(ONE), 3(SRCCOLOR), 4(INVSRCCOLOR), 5(SRCALPHA), 6(INVSRCALPHA), 9(DESTCOLOR), 10(INVDESTCOLOR), 7(DESTALPHA), 8(INVDESTALPHA), 11, 14, 14, 15, 15]` — so MARP values `0=ZERO`, `1=ONE`, `4=SRCALPHA`, `5=INVSRCALPHA`, `6=DESTCOLOR` |
 | `0x00E98600` | `rs_cullmode` LUT (6 `u32`): `[1(NONE), 3(CCW), 2(CW), 1, 2, 3]` — so MARP `2 = D3DCULL_CW` (backface cull for DSF's CCW front-facing meshes) |
-| `0x006C1EC0` (`0x006C2400`) | `MODL` submodel sort-key builder; reads `SortMode` and `MODL` submodel `extra = 0x7` for transparent draws, preserving exact `0..T-1` transparent layer order before opaque submodels (`extra = 0x5`) whenever `T < 16` per LOD |
+| `0x006C1EC0` (`0x006C2625..0x006C2666`) | `MODL` submodel sort-key builder: loads `extra[i]` at `0x006C2625`, tests bit 1 `(extra[i] >> 1) & 1` at `0x006C262A..0x006C262F` (set on `0x7`, clear on `0x5`), and packs the submodel index masked to 4 bits (`0x006C2660: mov eax, [ebp-4]`; `0x006C2663: and eax, 0xf`; `0x006C2666: mov [ebp-0x74], ax`), preserving exact `0..T-1` transparent layer order before opaque submodels whenever `T < 16` per LOD |
+| `0x00857AF1`, `0x00BB9290` (`0x019B645C`) | `SSIC` graphics-streamer path: `SceneModelType1` (`0x00857AF1`) opens a nested reader on root `dngvehicles.sp` entry `SSIC` (`0x43495353`), and the graphics streamer opens a second nested reader (`0x019B645C`) on its `MDXN` child, reading `DRSP[0]` (`GPCH` shaders) and `DRSP[4]` (`MDID` UID table) via `FUN_00BB9290` -> `h_read_size` (`0x008FB720`) + `h_read_entry` (`0x008FBE90`). In `.dsfcar` package mode against unmodified vanilla `Install\dngvehicles.sp`, `dsfcars.asi` (`tools/asi/src/ssic_optics.cpp`) intercepts that nested `MDXN` reader and streams the 5 embedded `GPCH` chunks into `DRSP[0]` and their 5 UIDs into `DRSP[4]/MDID` in memory with zero disk writes (#716) |
 
 ### Custom shader set (`src/dsfforza/convert/lamp_shaders.py`)
 
@@ -581,21 +582,43 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
 1. **`FORZA_LensMultiply` (`0xF024A001`)**: `detail_glass_clear`, `_amber`, `_red` pass 0 —
    `DESTCOLOR, ZERO`, `rs_zwriteenable=0`, `rs_cullmode=2`, `SortMode=1`.
    Samples the lens texel `L` from `g_samDiffuseMap` (hardware sRGB-decoded) and outputs
-   `lerp(clamp(L * scale + bias, 0, 1.5), 1, fog)`:
+   `lerp(max(L * scale + bias, 0), 1, fog)` (lower clamp at 0 matches Xbox 360 EDRAM `7e3`
+   unsigned-float RT; no upper clamp so overrides such as FH1 `BMW_M6_13` `LightValues=3.999998`
+   pass verbatim):
    - `detail_glass_clear` / `_amber`: `scale = (1, 1, 1)`, `bias = srgb_to_linear(GlassColor.rgb)` (shared defaults 0.2 -> 0.0331 for clear, 0 for amber).
    - `detail_glass_red`: `scale = (LightValues - DarkValues, 1, 1)`, `bias = (DarkValues, 0, 0)` (shared defaults `DarkValues=0`, `LightValues=1`).
    In DSF's linear HDR scene target this multiplies what lies behind (lit reflector + bulb
-   emission) by the exact linear Forza filter (`sqrt(B) * sqrt(flt) = sqrt(B * flt)`).
+   emission) by the exact linear Forza filter (`(sqrt(B) * sqrt(flt))^2 = B * flt`).
 2. **`FORZA_LensReflect_Full` / `_LOD1` (`0xF024A002` / `0xF024A003`)**: `detail_glass_*` pass 1 —
    `ONE, ONE`, `rs_zwriteenable=0`, `rs_cullmode=2`, `SortMode=1`, sharing the exact same
    VB/IB slice as its `FORZA_LensMultiply` twin (zero extra geometry).
-   Computes Forza's clearcoat Fresnel reflection `E * (Glancing + (Direct - Glancing) * sat(FresnelScale * ndv^FresnelPower + FresnelBiasA))`,
+   Computes Forza's decoded `detail_glass_*` pass-1 Fresnel clearcoat without artificial upper
+   clamps (`shaders_v16.fxobj` PS microcode):
+   `f = FresnelScale * ndv^FresnelPower + FresnelBiasA` (unsaturated, exact `ndv > 0` power),
+   `k = max(lerp(Glancing, Direct, f), 0)` (lower clamp at 0 matches Xbox 360 EDRAM `7e3`
+   unsigned-float RT clamping negative outputs on cars like `FOR_Explorer_10` (`-2.900`) and
+   `AST_DB4GT_60` (`-0.429`) so DSF's signed `A16B16G16R16F` RT never subtracts light),
    sampling `g_texCubeMap` (Full) or `g_texSphericalEnvMap` (LOD1), attenuated by `(1 - fog)`.
+   *Encoding-space note:* in Forza's `sqrt(linear)` RT, additive pass 1 produces
+   `(sqrt(B*F) + E*k)^2 = B*F + 2*E*k*sqrt(B*F) + (E*k)^2`; DSF's linear HDR RT produces
+   `B*F + E_lin*k` (no cross term `2*E*k*sqrt(B*F)`), which cannot be represented by a single
+   fixed-function D3D9 blend on a linear RT.
 3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A004` / `0xF024A005`)**: exterior `glass` lamp covers
    (`glass[LR][HT]L`, `lexan[LR][HT]L`, lamp-host sections) and non-window `lights_glass` covers —
-   `SRCALPHA, INVSRCALPHA`, `rs_zwriteenable=0`, `rs_cullmode=2`, `SortMode=1`.
-   Computes Forza's Schlick Fresnel `Fr = sat(FresnelScalar * (F0 + (1 - F0)*(1 - ndv)^5))` and
-   `sqrt`-space opacity `a = min(max(tex.a * isTex, GlassColor.w) + Fr, GlassMaxOpacity)`.
+   premultiplied alpha **`ONE, INVSRCALPHA`** (`rs_srcblend=1`, `rs_destblend=5`), `rs_zwriteenable=0`,
+   `rs_cullmode=2`, `SortMode=1`.
+   Matches Forza's decoded `shaders_v16.fxobj` `glass` and `lights_glass` pixel shaders verbatim
+   (zero fitted constants):
+   - Half-Lambert squared diffuse `hl = sat(0.5 * dot(N, L) + 0.5)^2`;
+   - Exact Forza Phong specular `sp = SpecularAmount * dirAmt * rdl^SpecularPower`:
+     - on plain `glass` (`isTex = 0`), `sp * SpecularColor_lin * s_LightSpecularColour` adds to
+       `litBase` AND `sp` adds to alpha `a`;
+     - on textured `lights_glass` (`isTex = 1`), `sp` enters alpha `a` ONLY (not RGB), and
+       `envLit` is multiplied by `tex.rgb` (`lerp(litBase, envLit * tex.rgb, Fr)`) so black
+       stencil texels output 0 RGB;
+   - Schlick Fresnel `Fr_raw = FresnelScalar * (F0 + (1 - F0)*(1 - ndv)^5)`, `Fr = sat(Fr_raw)`,
+     `a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0), GlassMaxOpacity)`;
+   - Premultiplied linear HDR output: `RGB = a^2 * coverRgb`, `A = a_lin = sat(a*(2 - a)) = 1 - (1 - a)^2`.
 
 ### Two physics resolutions from static analysis & prototype testing (zero fitting)
 
@@ -609,31 +632,43 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
    (`"lights#raw"`) packs them into their own atlas rectangles with zero UV corruption, keeps full
    off-state darkening + glow alpha on opaque `fm.LIGHTS`, preserves raw Forza opacity alpha for
    `lights_glass`, and converts RGB through `srgb_encode(PWLGammaToLinear(b))` so D3D9's hardware
-   sRGB sampler reproduces Xenos's exact `PWLGammaToLinear(b)` transfer curve (e.g. byte 16 -> 33).
-2. **`FORZA_LampCover` linear-HDR blend & `FORZA_LensMultiply` rear-glow compensation:**
+   sRGB sampler reproduces Xenos's exact `PWLGammaToLinear(b)` transfer curve (e.g. byte 16 -> 34).
+2. **`FORZA_LampCover` premultiplied linear-HDR blend & `FORZA_LensMultiply` rear-glow compensation:**
    - In Forza's `sqrt(linear)` render target, `SRCALPHA, INVSRCALPHA` produces linear output
      `O = (a*sqrt(C) + (1 - a)*sqrt(B))^2 = a^2*C + 2*a*(1 - a)*sqrt(C*B) + (1 - a)^2*B`.
-     Dropping the cross term (`a^2*C + (1 - a)^2*B` via `outRgb = C * a / (2 - a)`) is not
-     energy-conserving (`a^2 + (1 - a)^2 = 0.5` at `a = 0.5`), darkening daytime covers by up to 50%.
-     Using energy-conserving linear alpha `a_lin = 1 - (1 - a)^2 = a*(2 - a)` with unscaled
-     `outRgb = C` gives `a*(2 - a)*C + (1 - a)^2*B`, preserving Forza's exact `(1 - a)^2`
-     background/glow transmission while conserving energy (`a_lin + (1 - a_lin) = 1`) in daylight.
+     Using premultiplied alpha (`rs_srcblend = ONE`, `rs_destblend = INVSRCALPHA`) with
+     `RGB_out = a^2 * C`, `A_out = a*(2 - a) = 1 - (1 - a)^2` yields `a^2 * C + (1 - a)^2 * B`:
+     this matches Forza's linear equation **exactly at both endpoints** (`B = 0 -> a^2 * C`,
+     `C = 0 -> (1 - a)^2 * B`; e.g., at `a = 0.5`, `B = 0, C = 1` gives `0.25`, not `0.75` as
+     non-premultiplied `a*(2-a)*C` gave). The cross term `2*a*(1 - a)*sqrt(B*C)` is a nonlinear
+     function of the destination pixel `B` and cannot be expressed in fixed-function D3D9 alpha
+     blending on a linear HDR target.
    - On `MAZ_RX7_97`, `taillight2S` (`A = 255`, `BrakeColor = 1.75` -> 3.63 linear) sits behind
      dark smoked `detail_glass_red` (`R_med = 76`, `PWL = 0.086`; `R_p90 = 114`, `PWL = 0.196`)
      and `glassLTL`/`glassRTL` (`a = 0.49`, `(1 - a)^2 = 0.261`). Running `rear_lamp_glow()`
      unmodified on the backing bulb ranked its alpha down to vanilla's **post-lens** `TAIL_RED_ALPHA`
      (`p50 = 30/255`), and GPU `FORZA_LensMultiply` then multiplied that by `0.086` (double-attenuating
      RX-7's brake glow by ~14x relative to Forza's own `0.10..0.21` linear output). Dividing a
-     backing bulb's post-lens target alpha by the covering lens's linear channel filter `F`
-     (`alpha_bulb = min(255, alpha_target / F)`) cancels the double attenuation so outgoing light
-     `alpha_bulb * C_dsf * F` matches vanilla's post-lens `TAIL_RED_ALPHA` (and on RX-7 brings
-     `taillight2S` to `alpha = 255`, matching Forza's own `taillight2S` alpha). Front `0x1D`
-     `day_glow` runs `lamp_glow` with `passed = 1` on the backing headlamp, so GPU `FORZA_LensMultiply`
-     naturally applies `* F` (matching `lenses.day_glow`'s post-ranking `* passed`).
-   - Across all 722 cached cars, 0 lenses have inverted winding (`dot(face_n, vert_n) < 0`), confirming
-     `rs_cullmode = 2` (`D3DCULL_CW`) is safe roster-wide, and the maximum transparent submodel count
-     per LOD after grouping identical specs is `T = 9` (`RUF_Yellowbird_87`), safely below the
-     engine's `T < 16` limit.
+     backing bulb's post-lens target alpha by the mean linear transmission `F` across all visible
+     samples of that backing texel (`alpha_bulb = min(255, alpha_target / F)` for `F > 0`, leaving
+     zero-transmission `F == 0` texels uncompensated with no artificial floor) cancels the double
+     attenuation up to DSF's 8-bit `255` alpha hardware ceiling. Front `0x1D` `day_glow` runs
+     `lamp_glow` with `passed = 1` on the backing headlamp, and front headlamps behind native
+     `FORZA_LensMultiply` lenses keep untinted white `UPVH` `b2` so selective-yellow lenses (e.g.
+     `DOD_126_ViperGTSR_03`) tint the bulb once on the GPU rather than twice.
+   - **Winding & `rs_cullmode = 2` audit (722 cars, LOD1 stock body):** 0 of 722 cars have an
+     inverted whole lens/cover mesh (`mean dot(face_n, vert_n) < 0`). Across all LOD1 `detail_glass_*`,
+     `lights_glass`, and lamp-cover `glass` subsections, 12 subsections across 7 cars contain 1–2
+     degenerate sliver triangles with `dot(face_n, vert_n) < 0` (`fh1/FER_Dino246_69`,
+     `fh1/FOR_RS500_87` L+R, `fm4/AUD_RS6_03` L+R, `fm4/BMW_507_59`, `fm4/FOR_Mustang_95` L+R,
+     `fm4/FOR_TransitSSV_11` L+R, `fm4/SAA_93Aero_02` L+R), while every one of those 12 meshes has
+     mean `dot(face_n, vert_n)` between `+0.951` and `+0.989`, confirming `rs_cullmode = 2`
+     (`D3DCULL_CW`) matches Forza's own backface culling roster-wide.
+   - **XML trailing-block edge case:** `fm4/DOD_126_ViperGTSR_03/ShaderSettings.xml` has an orphan
+     `<lights_glass><GlassMaxOpacity value="0.870000"/></lights_glass>` block after the closing
+     `</ShaderSettings>` root tag. `parse_lamp_settings` (matching `forza_materials.parse_shader_settings`,
+     `lenses.glass_settings`, and standard XML DOM termination at root close) ignores tags outside
+     `<ShaderSettings>`.
 
 ## Open
 

@@ -1465,9 +1465,10 @@ class Texturing:
     optics_mul_map: dict = field(default_factory=dict)  # id(sub) -> index into optics_mul_specs
     optics_cov_specs: list = field(default_factory=list)  # [lamp_shaders.CoverSpec]
     optics_cov_map: dict = field(default_factory=dict)  # id(sub) -> index into optics_cov_specs
-    # (lod, positions, uvs, mul_spec_idx) of native detail_glass_* triangles for lens-filter compensation
+    fallback_lights_subs: set = field(default_factory=set)  # id(sub) of native lenses reverted to Lights (no backing)
+    # (lod, positions, uvs, mul_spec_idx, sub_id) of native detail_glass_* triangles for lens-filter compensation
     native_lens_tris: list = field(default_factory=list)
-    # (lod, positions, uvs, cov_spec_idx) of native FORZA_LampCover triangles for cover transmission
+    # (lod, positions, uvs, cov_spec_idx, sub_id) of native FORZA_LampCover triangles for cover transmission
     native_cover_tris: list = field(default_factory=list)
     lens_report: dict = field(default_factory=dict)  # lenses.bake's report
     # (section name, technique) of swatch lenses left out, their tint on the lamp behind (lenses.bake)
@@ -1642,6 +1643,7 @@ class Texturing:
                                     ],
                                     uvs,
                                     mul_idx,
+                                    sid,
                                 )
                             )
                         fam_tested.append(alpha_tested)
@@ -2092,7 +2094,7 @@ class Texturing:
         for tri in sub.triangles():
             pts = [pool[i].position for i in tri]
             uvs = [m.uv(pool[i].uv0) for i in tri] if is_tex else [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
-            self.native_cover_tris.append((sub.lod, pts, uvs, cov_idx))
+            self.native_cover_tris.append((sub.lod, pts, uvs, cov_idx, id(sub)))
 
     def _collect_native_optics(self, body, settings, ids: set) -> None:
         """Route detail_glass_*, non-window lights_glass, and lamp-cover glass to native GPU
@@ -2609,6 +2611,26 @@ class Texturing:
         """id(sub) of subsections rendered via native GPU optics (cannot emit light themselves)."""
         return frozenset(self.optics_mul_map) | frozenset(self.optics_cov_map)
 
+    def drop_native_optics(self, sub_ids: set[int] | frozenset[int]) -> None:
+        """Revert fallback lens/cover subsections with no drawn emitting backing back to
+        non-native DSF materials (Lights / Glass) so their lamps remain visible."""
+        if not sub_ids:
+            return
+        changed = False
+        for sid in sub_ids:
+            if sid in self.optics_mul_map:
+                del self.optics_mul_map[sid]
+                changed = True
+            if sid in self.optics_cov_map:
+                del self.optics_cov_map[sid]
+                changed = True
+            self.fallback_lights_subs.add(sid)
+        if changed:
+            self.native_lens_tris = [t for t in self.native_lens_tris if t[4] not in sub_ids]
+            self.native_cover_tris = [t for t in self.native_cover_tris if t[4] not in sub_ids]
+            self.__dict__.pop("_mul_mask_kept", None)
+            self.__dict__.pop("_glow_kept", None)
+
     def material(self, section, sub) -> str:
         sid = id(sub)
         if sid in self.cutout or self.dropped_lens(section, sub):
@@ -2624,10 +2646,12 @@ class Texturing:
             else:
                 return f"{OPTICS_COV_PLAIN_PREFIX}{idx}"
         m = self.submaterial(section, sub)
+        if sid in self.fallback_lights_subs and m.family == fm.LIGHTS_RAW and sid in self.atlas_subs:
+            return LIGHTS_MAT
         if self._uses_atlas(m) and (
             (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
         ):
-            if m.family == fm.LIGHTS:
+            if m.family in (fm.LIGHTS, fm.LIGHTS_RAW):
                 return LIGHTS_MAT
             if m.family == fm.WHEEL_BLUR:
                 return WHEEL_BLUR_MAT
@@ -3005,7 +3029,7 @@ class Texturing:
             return {}
         lod = min(t[0] for t in tris)
         by_spec: dict[int, tuple[list, list]] = {}
-        for t_lod, pts, uvs, spec_idx in tris:
+        for t_lod, pts, uvs, spec_idx, _sid in tris:
             if t_lod != lod:
                 continue
             mz = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0
@@ -3056,10 +3080,9 @@ class Texturing:
             lv = (uv_lens[in_front, 1].clip(0, 1) * sh).astype(int).clip(0, sh - 1)
             px = raw_img[lv, lu, :3]
             spec = self.optics_mul_specs[spec_idx]
-            flt = np.clip(
+            flt = np.maximum(
                 pwl_lut[px] * np.asarray(spec.scale, dtype=np.float64) + np.asarray(spec.bias, dtype=np.float64),
                 0.0,
-                1.5,
             )
             grid_flt[in_front] *= flt
             covered |= in_front
@@ -3071,15 +3094,15 @@ class Texturing:
             if not in_front.any():
                 continue
             spec = self.optics_cov_specs[spec_idx]
-            fr = min(1.0, max(0.0, spec.fresnel_scalar * spec.f0))
+            fr_raw = spec.fresnel_scalar * spec.f0
             if spec.is_textured and raw_img is not None:
                 lu = (uv_cov[in_front, 0].clip(0, 1) * sw).astype(int).clip(0, sw - 1)
                 lv = (uv_cov[in_front, 1].clip(0, 1) * sh).astype(int).clip(0, sh - 1)
                 tex_a = raw_img[lv, lu, 3].astype(np.float64) / 255.0
-                a = np.minimum(np.maximum(tex_a, spec.glass_w) + fr, spec.max_opacity)
+                a = np.minimum(np.maximum(np.maximum(tex_a, spec.glass_w) + fr_raw, 0.0), spec.max_opacity)
                 trans = ((1.0 - a) ** 2)[:, None]
             else:
-                a = min(spec.glass_w + fr, spec.max_opacity)
+                a = min(max(spec.glass_w + fr_raw, 0.0), spec.max_opacity)
                 trans = (1.0 - a) ** 2
             grid_flt[in_front] *= trans
             covered |= in_front
@@ -3087,7 +3110,8 @@ class Texturing:
 
     def _rear_lens_filter_map(self, view_with_depth, *, include_covers: bool = True) -> np.ndarray | None:
         """Per-texel (sh, sw, 3) mean linear RGB transmission of native FORZA_LensMultiply
-        and FORZA_LampCover layers covering rear-visible opaque LIGHTS texels; NaN uncovered."""
+        and FORZA_LampCover layers over all rear-visible samples of any covered opaque LIGHTS
+        texel (uncovered samples of a shared backing texel contribute 1.0); NaN if never covered."""
         got = self._native_lens_filter_grid(view_with_depth, front=False, include_covers=include_covers)
         if got is None:
             return None
@@ -3097,15 +3121,15 @@ class Texturing:
         cov_samples = covered[hit]
         if not cov_samples.any():
             return None
-        r_cov = rows[cov_samples]
-        c_cov = cols[cov_samples]
-        f_cov = grid_flt[hit][cov_samples]
+        f_all = grid_flt[hit]
         acc = np.zeros((sh, sw, 3), dtype=np.float64)
         cnt = np.zeros((sh, sw), dtype=np.float64)
-        np.add.at(acc, (r_cov, c_cov), f_cov)
-        np.add.at(cnt, (r_cov, c_cov), 1.0)
+        has_cov = np.zeros((sh, sw), dtype=bool)
+        np.add.at(acc, (rows, cols), f_all)
+        np.add.at(cnt, (rows, cols), 1.0)
+        has_cov[rows[cov_samples], cols[cov_samples]] = True
         out = np.full((sh, sw, 3), np.nan, dtype=np.float64)
-        ok = cnt > 0
+        ok = has_cov & (cnt > 0)
         out[ok] = acc[ok] / cnt[ok, None]
         return out
 
@@ -3237,10 +3261,10 @@ class Texturing:
                     rear = np.full((sh, sw), np.nan, dtype=np.float64)
                 else:
                     rear = rear.copy()
-                ranked = cov & np.isfinite(rear)
+                ranked = cov & np.isfinite(rear) & (f_red > 0.0)
                 if ranked.any():
-                    rear[ranked] = np.clip(rear[ranked] / np.maximum(f_red[ranked], 0.05), 0.0, 255.0)
-                unranked = cov & ~np.isfinite(rear)
+                    rear[ranked] = np.clip(rear[ranked] / f_red[ranked], 0.0, 255.0)
+                unranked = cov & ~np.isfinite(rear) & (f_eff_unranked > 0.0)
                 if unranked.any():
                     base_a = self._convert_lights_batch(
                         colour[unranked, 0].astype(np.int64),
@@ -3248,7 +3272,7 @@ class Texturing:
                         colour[unranked, 2].astype(np.int64),
                         colour[unranked, 3].astype(np.int64),
                     )[..., 3].astype(np.float64)
-                    rear[unranked] = np.clip(base_a / np.maximum(f_eff_unranked[unranked], 0.05), 0.0, 255.0)
+                    rear[unranked] = np.clip(base_a / f_eff_unranked[unranked], 0.0, 255.0)
         self._glow_kept = (key, front, rear)
         return front, rear
 
@@ -3293,7 +3317,7 @@ class Texturing:
         if tris is None or view is None:
             return {}
         uvs, ids, _ = tris
-        (rows, cols), hit = view[0], view[1]
+        rows, cols = view[0]
         from dsfforza.convert import _geom
 
         sw, sh, src = self.atlases.get(fm.LIGHTS)
@@ -3314,12 +3338,12 @@ class Texturing:
             alpha[unset] = [
                 self._convert_texel(fm.LIGHTS, *map(int, colour[y, x]))[3] for y, x in zip(rows_s[unset], cols_s[unset])
             ]
+        # Behind a native GPU FORZA_LensMultiply lens, the GPU already multiplies the emitted
+        # bulb light by the lens filter (e.g. DOD_126_ViperGTSR_03's yellow lexan). Only
+        # software-baked lenses (self.lens_filters) need UPVH b2 tinting so the backing bulb
+        # isn't double-tinted.
         filt = np.ones((len(rows_s), 3))
-        if self.native_lens_tris:
-            got_grid = self._native_lens_filter_grid(view, front=True)
-            if got_grid is not None:
-                filt = got_grid[0][hit][seen]
-        elif self.lens_filters is not None:
+        if self.lens_filters is not None:
             got = self.lens_filters[rows_s, cols_s]
             filt = np.where(np.isfinite(got), got, 1.0)
         out = {}

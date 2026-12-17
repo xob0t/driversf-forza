@@ -182,6 +182,7 @@ class Optics:
     is_textured: bool = False
     spec_power: float = 50.0
     spec_intensity: float = 0.0
+    spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,7 @@ class Scene:
     lamps: list[LampInfo] | None = None
     tag: np.ndarray | None = None
     info: dict | None = None  # what load_scene read: hubs, entry kinds, paint
+    trans_order: np.ndarray | None = None  # (T,) int32: MODL extra=0x7 draw order (0..T-1), -1 none
 
     @property
     def glass(self) -> np.ndarray:
@@ -263,6 +265,7 @@ class Scene:
             self.lamps,
             cut(self.tag),
             self.info,
+            cut(self.trans_order),
         )
 
     @staticmethod
@@ -285,9 +288,11 @@ class Scene:
                     s.inside if s.inside is not None else np.zeros(n, bool),
                     np.where(lamp >= 0, lamp + l0, -1).astype(np.int32),
                     s.tag if s.tag is not None else np.full(n, -1, np.int64),
+                    s.trans_order if s.trans_order is not None else np.full(n, -1, np.int32),
                 )
             )
         cols = list(zip(*parts))
+        has_order = any(s.trans_order is not None for s in scenes)
         return Scene(
             *(np.concatenate(c) for c in cols[:5]),
             materials,
@@ -296,6 +301,7 @@ class Scene:
             lamps,
             np.concatenate(cols[7]),
             scenes[0].info if scenes else None,
+            np.concatenate(cols[8]) if has_order else None,
         )
 
 
@@ -729,6 +735,7 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
         gc = vec4s.get("g_v4CoverGlassColor", (0.01, 0.01, 0.01, 0.3))
         cp = vec4s.get("g_v4CoverParams", (1.0, 1.0, 0.3141, 0.6))
         cf = vec4s.get("g_v4CoverFlags", (0.0, 0.0, 0.0, 0.0))
+        sc = vec4s.get("g_v4CoverSpecColor", (1.0, 1.0, 1.0, 0.0))
         return "optics_cover", Optics(
             "cover",
             glass_color=gc,
@@ -737,8 +744,9 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
             f0=cp[2],
             fresnel_scalar=cp[3],
             is_textured=cf[0] >= 0.5,
-            spec_power=max(1.0, floats.get("g_hSpecularPower", 50.0)),
+            spec_power=max(0.0, floats.get("g_hSpecularPower", 50.0)),
             spec_intensity=max(0.0, floats.get("g_hSpecularIntensity", 0.0)),
+            spec_color=(sc[0], sc[1], sc[2]),
         )
     return None
 
@@ -1005,15 +1013,16 @@ def _build_scene(
         return mat_index[key]
 
     parts_pos, parts_nrm, parts_uv, parts_ao, parts_mat, parts_in, parts_lamp = [], [], [], [], [], [], []
-    parts_wheel = []
+    parts_wheel, parts_torder = [], []
     lamps: list[LampInfo] = []
     lamp_index: dict[int, int] = {}
 
-    def add(pos, nrm, uvs, ao, m, inside=False, s9=None, wheel=False):
+    def add(pos, nrm, uvs, ao, m, inside=False, s9=None, wheel=False, t_order=-1):
         if not len(pos):
             return
         parts_in.append(np.full(len(pos), inside))
         parts_wheel.append(np.full(len(pos), wheel))
+        parts_torder.append(np.full(len(pos), t_order, np.int32))
         parts_pos.append(pos)
         parts_nrm.append(nrm if nrm is not None else _face_normals(pos))
         parts_uv.append(uvs)
@@ -1042,14 +1051,19 @@ def _build_scene(
         cache, seen = {}, set()
         for p, part in enumerate(mesh.parts):
             lods = [lod for lod in part.lods if lod.mask == (mask or FULL_MASK)] if kind == 0 else part.lods
-            subs = [mesh.submodels[n] for lod in lods for n in lod.submodels]
+            sub_entries = [
+                (mesh.submodels[n], sub_idx if ex == 7 else -1)
+                for lod in lods
+                for sub_idx, (n, ex) in enumerate(zip(lod.submodels, lod.extra))
+            ]
+            subs = [s for s, _ in sub_entries]
             wheel = kind in (0, 2) and any(
                 s.material in TYRE_UIDS or mesh.vertex_buffers[s.vertex_buffer].stride == 20 for s in subs
             )
             if kind == 0 and p != 0 and not wheel:
                 continue  # damage panel parts and chassis variants: part 0 again
             on = [hubs[i] for i in sorted(set(part_hubs[p]))] if wheel and p in part_hubs else hubs
-            for sub in subs:
+            for sub, t_order in sub_entries:
                 # Include sub.material so twin FORZA_LensMultiply / FORZA_LensReflect submodels
                 # sharing one VB/IB slice both stay in the scene.
                 key = (
@@ -1083,7 +1097,7 @@ def _build_scene(
                         r = _quat_matrix(q)
                         add(pos @ r.T + hub, None if nrm is None else nrm @ r.T, uvs, ao, m, wheel=True)
                 else:
-                    add(pos, nrm, uvs, ao, m, kind == 1, s9)
+                    add(pos, nrm, uvs, ao, m, kind == 1, s9, t_order=t_order if kind != 1 else -1)
     return Scene(
         np.concatenate(parts_pos).astype(np.float32),
         np.concatenate(parts_nrm).astype(np.float32),
@@ -1103,6 +1117,7 @@ def _build_scene(
             "mask": mask,
             "wheel": np.concatenate(parts_wheel),  # (T,): on a wheel part (set on the hubs)
         },
+        np.concatenate(parts_torder),
     )
 
 
@@ -1697,6 +1712,39 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     return Frame(view, sx, sy, sw, depth, tri, out)
 
 
+def _peel_simple(gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, layers: int) -> list:
+    out = []
+    for _ in range(layers):
+        if not len(gk):
+            break
+        gdepth, gtri = _nearest(gk, gw, gt, size)
+        on = np.flatnonzero(gtri >= 0)
+        if not len(on):
+            break
+        out.append((on, gtri[on]))
+        behind = gw < gdepth[gk] * (1 - 1e-4)
+        gk, gw, gt = gk[behind], gw[behind], gt[behind]
+    return out
+
+
+def _peel_modl_ordered(
+    gord: np.ndarray, gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, layers: int
+) -> list:
+    """Emit archive MODL extra=0x7 submodels in ascending order 0..T-1 (reversed for shade())."""
+    ordered = gord >= 0
+    draw_seq: list[tuple[np.ndarray, np.ndarray]] = []
+    for o in np.unique(gord[ordered]).tolist():
+        sel = gord == o
+        _, gtri = _nearest(gk[sel], gw[sel], gt[sel], size)
+        on = np.flatnonzero(gtri >= 0)
+        if len(on):
+            draw_seq.append((on, gtri[on]))
+    if (~ordered).any():
+        draw_seq.extend(reversed(_peel_simple(gk[~ordered], gw[~ordered], gt[~ordered], size, layers)))
+    draw_seq.reverse()
+    return draw_seq
+
+
 def _peel_transparent(
     scene: Scene,
     gk: np.ndarray,
@@ -1708,31 +1756,32 @@ def _peel_transparent(
     *,
     has_optics: bool,
 ) -> list:
-    """Peel see-through layers in front of opaque depth, nearest first (composited far first).
-    With native FORZA_* optics, supports coplanar mul/refl twins (same depth, refl on top of
-    mul) and up to 5 stacked layers (mul -> refl -> cover -> window)."""
+    """Resolve see-through layers in front of opaque depth.
+
+    When ``scene.trans_order`` records archive MODL ``extra = 0x7`` submodel indices
+    (Driver.exe 0x006C2663 ``i & 0xF`` sort key), transparent submodels are emitted in
+    exact archive submodel order ``0..T-1`` (reversed into ``frame.layers`` because
+    ``shade()`` composites ``reversed(frame.layers)``), matching GPU draw order without
+    depth-reordering or a 5-layer cap. Synthetic/Forza scenes without ``trans_order``
+    fall back to depth peeling (with rank tie-breaking for coplanar optics twins)."""
     if not len(gk):
         return []
     front = gw > depth[gk]
     gk, gw, gt = gk[front], gw[front], gt[front]
-    out = []
+    if not len(gk):
+        return []
+    if scene.trans_order is not None and has_optics:
+        gord = scene.trans_order[gt]
+        if (gord >= 0).any():
+            return _peel_modl_ordered(gord, gk, gw, gt, size, layers)
     if not has_optics:
-        for _ in range(layers):
-            if not len(gk):
-                break
-            gdepth, gtri = _nearest(gk, gw, gt, size)
-            on = np.flatnonzero(gtri >= 0)
-            out.append((on, gtri[on]))
-            behind = gw < gdepth[gk] * (1 - 1e-4)
-            gk, gw, gt = gk[behind], gw[behind], gt[behind]
-        return out
+        return _peel_simple(gk, gw, gt, size, layers)
     mat_rank = np.array([_OPTICS_RANK.get(m.kind, 3) for m in scene.materials], np.int32)
-    n_layers = max(layers, 5)
-    for _ in range(n_layers):
+    out = []
+    for _ in range(max(layers, 5)):
         if not len(gk):
             break
         grank = mat_rank[scene.mat[gt]]
-        # Prefer higher compositing rank (glass > cover > refl > mul) on coplanar twins.
         gw_key = gw * (1.0 + grank.astype(np.float32) * 1e-6)
         _, gtri = _nearest(gk, gw_key, gt, size)
         on = np.flatnonzero(gtri >= 0)
@@ -1976,7 +2025,7 @@ def _shade_lens(mat: Material, light, n, uv, ray, occlusion, lighting: Lighting,
 
 
 def _shade_optics_mul(mat: Material, uv: np.ndarray) -> np.ndarray:
-    """FORZA_LensMultiply (DESTCOLOR, ZERO): clamp(srgb_to_linear(tex.rgb) * scale + bias, 0, 1.5)."""
+    """FORZA_LensMultiply (DESTCOLOR, ZERO): max(srgb_to_linear(tex.rgb) * scale + bias, 0)."""
     opt = mat.optics or Optics("mul")
     lin = (
         _srgb_to_linear(_sample(mat.texture, uv)[:, :3])
@@ -1985,20 +2034,24 @@ def _shade_optics_mul(mat: Material, uv: np.ndarray) -> np.ndarray:
     )
     scale = np.asarray(opt.scale, np.float32)
     bias = np.asarray(opt.bias, np.float32)
-    return np.clip(lin * scale + bias, 0.0, 1.5).astype(np.float32)
+    return np.maximum(lin * scale + bias, 0.0).astype(np.float32)
 
 
 def _shade_optics_refl(
     mat: Material, n: np.ndarray, ray: np.ndarray, occlusion: np.ndarray, lighting: Lighting
 ) -> np.ndarray:
-    """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat."""
+    """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat (unsaturated
+    fresnel lerp clamped >= 0 matching Xbox 360 EDRAM 7e3 unsigned-float RT)."""
     opt = mat.optics or Optics("refl")
     cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
-    f = np.clip(opt.fresnel_scale * np.maximum(cos_v, 1e-4) ** opt.fresnel_power + opt.fresnel_bias_a, 0.0, 1.0)
-    k = opt.glancing + (opt.direct - opt.glancing) * f
+    p = np.where(
+        cos_v > 0.0, np.power(np.maximum(cos_v, 0.0), opt.fresnel_power), 1.0 if opt.fresnel_power == 0.0 else 0.0
+    )
+    f = opt.fresnel_scale * p + opt.fresnel_bias_a
+    k = np.maximum(opt.glancing + (opt.direct - opt.glancing) * f, 0.0)
     refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
     lit = np.clip(occlusion * 1.6, 0.0, 1.0)[:, None]
-    return np.clip(_environment(refl) * lighting.env * k[:, None] * lit, 0.0, 1.0).astype(np.float32)
+    return np.maximum(_environment(refl) * lighting.env * k[:, None] * lit, 0.0).astype(np.float32)
 
 
 def _shade_optics_cover(
@@ -2010,35 +2063,47 @@ def _shade_optics_cover(
     occlusion: np.ndarray,
     lighting: Lighting,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """FORZA_LampCover (SRCALPHA, INVSRCALPHA): energy-conserving linear cover matching Forza's
-    (1 - a)^2 transmission (a_lin = a * (2 - a)). Returns (premul_add, through)."""
+    """FORZA_LampCover (ONE, INVSRCALPHA premul): decoded Forza glass / lights_glass shader.
+    Outputs premultiplied a^2 * cover_rgb and transmittance (1 - a)^2 matching Forza's
+    (a*sqrt(C) + (1 - a)*sqrt(B))^2 at both endpoints."""
     opt = mat.optics or Optics("cover")
     cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
     fres = opt.f0 + (1.0 - opt.f0) * (1.0 - cos_v) ** 5
-    fr = np.clip(opt.fresnel_scalar * fres, 0.0, 1.0)
+    fr_raw = opt.fresnel_scalar * fres
+    fr = np.clip(fr_raw, 0.0, 1.0)
     if opt.is_textured and mat.texture is not None:
         t = _sample(mat.texture, uv)
-        albedo = _srgb_to_linear(t[:, :3]) * opt.paint_scale
+        tex_lin = _srgb_to_linear(t[:, :3])
+        albedo = tex_lin * opt.paint_scale
         tex_a = t[:, 3]
     else:
-        albedo = np.ones((len(n), 3), np.float32)
+        tex_lin = np.ones((len(n), 3), np.float32)
+        albedo = tex_lin
         tex_a = np.zeros(len(n), np.float32)
     gc_rgb = np.asarray(opt.glass_color[:3], np.float32)
     gc_w = opt.glass_color[3]
+    spec_rgb = np.asarray(opt.spec_color, np.float32)
     occ = occlusion[:, None]
     lit = np.clip(occ * 1.6, 0.0, 1.0)
     ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + n[:, 1:2]) / 2) * occ * lighting.ambient
-    lambert = np.clip(n @ light, 0.0, None)[:, None] * KEY_POWER * lighting.key
-    lit_base = albedo * gc_rgb * (ambient + lambert * lit)
+    hl = np.clip(0.5 * (n @ light) + 0.5, 0.0, 1.0) ** 2
+    dir_light = hl[:, None] * KEY_POWER * lighting.key * lit
     refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
-    env_lit = np.clip(_environment(refl) * lighting.env * lit, 0.0, 1.0)
-    spec = (np.clip(refl @ light, 1e-4, None) ** opt.spec_power * (opt.spec_intensity * DSF_SPECULAR) * lighting.key)[
-        :, None
-    ] * occ
-    cover_rgb = lit_base * (1.0 - fr[:, None]) + env_lit * fr[:, None] + spec
-    a = np.minimum(np.maximum(tex_a, gc_w) + fr, opt.max_opacity)
+    rdl = np.clip(refl @ light, 0.0, 1.0)
+    sp_pow = np.where(rdl > 0.0, np.power(rdl, opt.spec_power), 1.0 if opt.spec_power == 0.0 else 0.0)
+    sp = sp_pow * opt.spec_intensity * lighting.key * occ[:, 0]
+    env_lit = np.maximum(_environment(refl) * lighting.env * lit, 0.0)
+    if opt.is_textured:
+        lit_base = albedo * gc_rgb * (ambient + dir_light)
+        env_term = env_lit * tex_lin
+        a = np.minimum(np.maximum(np.maximum(tex_a, gc_w) + sp + fr_raw, 0.0), opt.max_opacity)
+    else:
+        lit_base = gc_rgb * (ambient + dir_light) + (sp[:, None] * spec_rgb)
+        env_term = env_lit
+        a = np.minimum(np.maximum(gc_w + sp + fr_raw, 0.0), opt.max_opacity)
+    cover_rgb = lit_base * (1.0 - fr[:, None]) + env_term * fr[:, None]
     a_lin = np.clip(a * (2.0 - a), 0.0, 1.0).astype(np.float32)
-    add = cover_rgb * a_lin[:, None]
+    add = np.maximum((a * a)[:, None] * cover_rgb, 0.0)
     through = np.repeat((1.0 - a_lin)[:, None], 3, axis=1)
     return add.astype(np.float32), through.astype(np.float32)
 

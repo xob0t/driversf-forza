@@ -16,8 +16,9 @@ import numpy as np
 from dsfforza.build import package
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import lamp_shaders as ls
+from dsfforza.convert import lights
 from dsfforza.convert.forza2dsf import entry as f2d_entry
-from dsfforza.formats import chnk, upvh
+from dsfforza.formats import carbin, chnk, upvh
 from dsfforza.game import car_render as cr
 
 
@@ -80,6 +81,12 @@ class TestManifestAndBytecode(unittest.TestCase):
             self.assertGreater(len(blob), 256, name)
             self.assertEqual(struct.unpack_from("<I", blob, 0)[0], 0xFEFF0901, f"{name}: bad fx_2_0 magic")
 
+    def test_asi_header_matches_compiled_shaders_byte_for_byte(self) -> None:
+        self.assertTrue(ls.ASI_HEADER_PATH.is_file(), f"missing {ls.ASI_HEADER_PATH}")
+        expected = ls.format_asi_header()
+        actual = ls.ASI_HEADER_PATH.read_text(encoding="utf-8")
+        self.assertEqual(actual, expected, "tools/asi/src/lamp_shaders_data.h is out of sync with shaders/")
+
     def test_release_package_selects_shader_blobs_and_manifest(self) -> None:
         shader_files = [f"src/dsfforza/convert/shaders/{name}.fxb" for name in ls.SHADER_UIDS]
         shader_files.append("src/dsfforza/convert/shaders/manifest.json")
@@ -140,12 +147,108 @@ class TestForzaOpticsMath(unittest.TestCase):
         self.assertFalse(cov.is_textured)
         self.assertAlmostEqual(cov.glass_w, 0.07, places=4)
         self.assertAlmostEqual(cov.max_opacity, 0.3, places=4)
-        self.assertEqual(cov.spec_intensity, 0.0)
+        self.assertEqual(cov.spec_amount, 0.0)
 
         cov_tex = ls.cover_spec("lights_glass", {})
         self.assertTrue(cov_tex.is_textured)
         self.assertAlmostEqual(cov_tex.spec_power, 128.0, places=2)
-        self.assertAlmostEqual(cov_tex.spec_intensity, 0.04, places=4)
+        self.assertAlmostEqual(cov_tex.spec_amount, 4.0, places=4)
+
+    def test_parse_lamp_settings_ignores_trailing_block_after_root_close(self) -> None:
+        # Matches DOD_126_ViperGTSR_03/ShaderSettings.xml (trailing <lights_glass> after </ShaderSettings>)
+        xml = """
+        <ShaderSettings>
+          <glass><GlassMaxOpacity value="0.5"/></glass>
+        </ShaderSettings>
+          <lights_glass><GlassMaxOpacity value="0.87"/></lights_glass>
+        """
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "ShaderSettings.xml").write_text(xml, encoding="utf-8")
+            parsed = ls.parse_lamp_settings(Path(td))
+        self.assertIn("glass", parsed)
+        self.assertNotIn("lights_glass", parsed)
+
+    def test_optics_shader_math_no_artificial_clamps_and_premul_cover(self) -> None:
+        # P1.3: FORZA_LensMultiply passes LightValues > 1.5 verbatim (e.g. BMW_M6_13 LightValues=4.0)
+        white = np.ones((4, 4, 4), np.float32)
+        m_mul = cr.Material("optics_mul", white, np.ones(3, np.float32), optics=cr.Optics("mul", scale=(4.0, 1.0, 1.0)))
+        flt = cr._shade_optics_mul(m_mul, np.array([[0.5, 0.5]], np.float32))
+        self.assertAlmostEqual(float(flt[0, 0]), 4.0, places=4)
+
+        # P1.3: FORZA_LensReflect unsaturated Fresnel clamps negative k to 0 (FOR_Explorer_10: -2.9 -> 0)
+        m_refl = cr.Material(
+            "optics_refl",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics("refl", direct=0.1, glancing=0.4, fresnel_scale=11.0, fresnel_power=1.0),
+        )
+        n = np.array([[0.0, 0.0, 1.0]], np.float32)
+        ray = np.array([[0.0, 0.0, -1.0]], np.float32)
+        occ = np.array([1.0], np.float32)
+        out_r = cr._shade_optics_refl(m_refl, n, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertTrue(np.allclose(out_r, 0.0))
+
+        # P1.4: lights_glass multiplies env by tex.rgb (black texel -> 0 RGB) & couples specular into alpha
+        black_tex = np.zeros((4, 4, 4), np.float32)
+        m_lg = cr.Material(
+            "optics_cover",
+            black_tex,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(0.214, 0.214, 0.214, 0.0),
+                paint_scale=1.0,
+                max_opacity=1.0,
+                f0=0.06016,
+                fresnel_scalar=1.0,
+                is_textured=True,
+                spec_power=128.0,
+                spec_intensity=4.0,
+            ),
+        )
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        uv = np.array([[0.5, 0.5]], np.float32)
+        add_lg, through_lg = cr._shade_optics_cover(m_lg, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertTrue(np.allclose(add_lg, 0.0), f"black lights_glass must emit 0 RGB, got {add_lg}")
+        # SpecularAlignment (rdl=1, spec_amount=4) pushes a -> 1.0 so through -> 0.0
+        self.assertAlmostEqual(float(through_lg[0, 0]), 0.0, places=4)
+
+        # P2.3: premultiplied cover output is a^2 * coverRgb (not a*(2-a)*coverRgb)
+        m_g0 = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(1.0, 1.0, 1.0, 0.5),
+                max_opacity=1.0,
+                f0=0.0,
+                fresnel_scalar=0.0,
+                is_textured=False,
+                spec_power=50.0,
+                spec_intensity=0.0,
+            ),
+        )
+        add_half, through_half = cr._shade_optics_cover(m_g0, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertAlmostEqual(float(through_half[0, 0]), 0.25, places=4)
+        # Compare a=0.5 vs a=1.0: premul ratio must equal (0.5)^2 / 1^2 = 0.25 (not 0.75)
+        m_g1 = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(1.0, 1.0, 1.0, 1.0),
+                max_opacity=1.0,
+                f0=0.0,
+                fresnel_scalar=0.0,
+                is_textured=False,
+                spec_power=50.0,
+                spec_intensity=0.0,
+            ),
+        )
+        add_full, _ = cr._shade_optics_cover(m_g1, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertAlmostEqual(float(add_half[0, 0] / add_full[0, 0]), 0.25, places=4)
 
     def test_is_lamp_cover_glass_separates_cabin_windows(self) -> None:
         win = set(dm.WINDOW_SECTIONS)
@@ -311,9 +414,121 @@ class TestCarRenderOptics(unittest.TestCase):
         expected = float(lamp_rgb[0, 0]) * 0.5 * (1.0 - a_cov) ** 2
         self.assertAlmostEqual(delta_r, expected, places=3)
 
+    def test_rasterize_respects_exact_modl_trans_order(self) -> None:
+        """MODL extra=0x7 submodels composite in exact archive order 0..T-1 regardless of Z."""
+
+        def quad(z: float):
+            p = np.array(
+                [
+                    [[-0.5, -0.5, z], [0.5, -0.5, z], [0.5, 0.5, z]],
+                    [[-0.5, -0.5, z], [0.5, 0.5, z], [-0.5, 0.5, z]],
+                ],
+                np.float32,
+            )
+            n = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), p.shape).copy()
+            uv = np.zeros((2, 3, 2), np.float32)
+            ao = np.ones((2, 3), np.float32)
+            return p, n, uv, ao
+
+        # Deliberately put trans_order=0 (mul) closer than trans_order=2 (cover) to prove
+        # exact archive submodel order overrides depth sorting.
+        p_op, n_op, u_op, a_op = quad(0.0)
+        p_m0, n_m0, u_m0, a_m0 = quad(0.5)
+        p_m1, n_m1, u_m1, a_m1 = quad(0.3)
+        p_m2, n_m2, u_m2, a_m2 = quad(0.2)
+        mats = [
+            cr.Material("lights", None, np.ones(3, np.float32), emissive=True),
+            cr.Material("optics_mul", None, np.ones(3, np.float32), optics=cr.Optics("mul")),
+            cr.Material("optics_refl", None, np.ones(3, np.float32), optics=cr.Optics("refl")),
+            cr.Material("optics_cover", None, np.ones(3, np.float32), optics=cr.Optics("cover")),
+        ]
+        scene = cr.Scene(
+            np.concatenate([p_op, p_m0, p_m1, p_m2]),
+            np.concatenate([n_op, n_m0, n_m1, n_m2]),
+            np.concatenate([u_op, u_m0, u_m1, u_m2]),
+            np.concatenate([a_op, a_m0, a_m1, a_m2]),
+            np.array([0, 0, 1, 1, 2, 2, 3, 3], np.int32),
+            mats,
+            trans_order=np.array([-1, -1, 0, 0, 1, 1, 2, 2], np.int32),
+        )
+        cam = cr.Camera(0.0, 0.0, 0.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        frame = cr.rasterize(scene, cr._View(scene, cam, 16, 16))
+        center = 8 * 16 + 8
+        # frame.layers is stored last-drawn-first (reversed by shade()), so [3, 2, 1] -> draws 0, 1, 2
+        got = [int(scene.mat[gtri[np.flatnonzero(on == center)[0]]]) for on, gtri in frame.layers]
+        self.assertEqual(got, [3, 2, 1])
+
+
+class TestLampPlanNativeFallback(unittest.TestCase):
+    @staticmethod
+    def _make_section(name: str, subs_spec: list[tuple[str, int, tuple[float, float, float]]]) -> carbin.Section:
+        verts: list[carbin.Vertex] = []
+        subs: list[carbin.SubSection] = []
+        for mat, lod, (x, y, z) in subs_spec:
+            base = len(verts)
+            for dx, dy in ((-0.05, -0.05), (0.05, -0.05), (0.0, 0.05)):
+                verts.append(carbin.Vertex((x + dx, y + dy, z), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0, -1.0)))
+            subs.append(carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), [base, base + 1, base + 2]))
+        return carbin.Section(
+            name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), lod_vertices=verts, subsections=subs
+        )
+
+    def test_unused_lod2_lens_does_not_suppress_lod1_reflector_headlamp(self) -> None:
+        """P1.2: CHE_3_CorvetteC5R_04 / MER_CLKGTR_98 pattern — LOD2 clear lens is outside
+        drawn_lods {1,3,4,5}; LOD1 reflector behind native LOD1 cover must still light HEAD."""
+        sec = self._make_section(
+            "headlightL",
+            [
+                ("detail_glass_clear", 1, (0.6, 0.5, -2.0)),
+                ("detail_glass_clear", 2, (0.6, 0.5, -2.0)),  # unused LOD2!
+                ("textured_reflector", 1, (0.6, 0.5, -1.9)),
+            ],
+        )
+
+        class _Place:
+            def point(self, p):
+                return (p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (n[0], n[1], -n[2])
+
+        native = frozenset({id(sec.subsections[0])})  # only drawn LOD1 lens is native
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
+        lod1_head = [
+            k for (sid, _), k in plan.tri_lamp.items() if sid == id(sec.subsections[2]) and k[0] == lights.HEAD
+        ]
+        self.assertEqual(len(lod1_head), 1)
+        self.assertEqual(plan.fallback_lenses, set())
+
+    def test_cover_only_headlamp_falls_back_instead_of_losing_lamp(self) -> None:
+        """P1.2: MIT_HKS_06 pattern — cover-only headlamp with zero opaque backing preserves
+        the lamp and reports the cover in plan.fallback_lenses."""
+        sec = self._make_section("headlightL", [("glass", 1, (0.6, 0.5, -2.0))])
+
+        class _Place:
+            def point(self, p):
+                return (p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (n[0], n[1], -n[2])
+
+        native = frozenset({id(sec.subsections[0])})
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
+        self.assertIn((id(sec.subsections[0]), 0), plan.tri_lamp)
+        self.assertIn(id(sec.subsections[0]), plan.fallback_lenses)
+
 
 class TestUpvhOpticsLint(unittest.TestCase):
-    def _make_maco(self, name: str, gp_uid: bytes, zwrite: int = 0) -> chnk.Entry:
+    def _make_maco(
+        self,
+        name: str,
+        gp_uid: bytes,
+        mahe_uid: bytes,
+        *,
+        src_blend: int = ls.RS_BLEND_DESTCOLOR,
+        dst_blend: int = ls.RS_BLEND_ZERO,
+        zwrite: int = 0,
+    ) -> chnk.Entry:
         def rs(pname: str, val: int, ptype: int = 11) -> chnk.Entry:
             buf = bytearray(56)
             nb = pname.encode("latin-1")[:31]
@@ -322,6 +537,7 @@ class TestUpvhOpticsLint(unittest.TestCase):
             struct.pack_into("<I", buf, 48, ptype)
             return _leaf("MARP", bytes(buf))
 
+        mahe = _leaf("MAHE", mahe_uid + bytes(8))
         matx = _leaf("MATX", name.encode("latin-1") + b"\0")
         marh_data = bytearray(40)
         struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
@@ -329,22 +545,28 @@ class TestUpvhOpticsLint(unittest.TestCase):
         marh = _leaf("MARH", bytes(marh_data))
         marps = [
             rs("rs_alphablendenable", 1),
-            rs("rs_srcblend", ls.RS_BLEND_DESTCOLOR),
-            rs("rs_destblend", ls.RS_BLEND_ZERO),
+            rs("rs_srcblend", src_blend),
+            rs("rs_destblend", dst_blend),
+            rs("rs_blendfunction", ls.RS_BLENDOP_ADD),
             rs("rs_cullmode", ls.RS_CULL_CW),
             rs("rs_zwriteenable", zwrite),
             rs("SortMode", 1, ptype=10),
         ]
         marc = _container("MARC", [marh, *marps])
-        return _container("MACO", [matx, marc])
+        return _container("MACO", [mahe, matx, marc])
 
     def test_lint_lamp_optics_pass_and_failures(self) -> None:
         stream, ssic = _synthetic_ssic()
         ls.inject_ssic_gpchs(stream, ssic)
 
-        def run_lint(maco: chnk.Entry, flags: list[int]) -> list[tuple[bool, str]]:
-            vehc = _container("VEHC", [_container("MDXN", [_container("DRSP", [maco])])])
-            n = len(flags)
+        mul_mat_uid = b"\x11\x00\x00\x00\x00\x00\x00\x01"
+        refl_mat_uid = b"\x22\x00\x00\x00\x00\x00\x00\x01"
+        cov_mat_uid = b"\x33\x00\x00\x00\x00\x00\x00\x01"
+        op_mat_uid = b"\x44\x00\x00\x00\x00\x00\x00\x01"
+
+        def build_modl_and_sbmcs(subs: list[tuple[bytes, int, int]]) -> tuple[bytes, list[chnk.Entry]]:
+            """subs: [(mat_uid, first_index, extra_flag)]"""
+            n = len(subs)
             lod_off = 0x70
             uid_off = 0x80
             ext_off = uid_off + n * 8
@@ -352,31 +574,89 @@ class TestUpvhOpticsLint(unittest.TestCase):
             struct.pack_into("<I", buf, 0, 1)
             struct.pack_into("<II", buf, 0x10 + 0x48, 1, lod_off)
             struct.pack_into("<4I", buf, lod_off, 4, n, uid_off, ext_off)
-            for i, fl in enumerate(flags):
-                struct.pack_into("<Q", buf, uid_off + i * 8, i + 1)
+            sbmcs: list[chnk.Entry] = []
+            for i, (muid, first_idx, fl) in enumerate(subs):
+                suid = struct.pack("<Q", i + 1)
+                struct.pack_into("<8s", buf, uid_off + i * 8, suid)
                 struct.pack_into("<I", buf, ext_off + i * 4, fl)
+                sbbh = bytearray(0x40)
+                sbbh[0:8] = suid
+                sbbh[8:16] = muid
+                sbbh[16:24] = b"\xaa" * 8
+                struct.pack_into("<I", sbbh, 0x20, 0)
+                sbbh[0x30:0x38] = b"\xbb" * 8
+                struct.pack_into("<II", sbbh, 0x38, first_idx, 3)
+                sbmcs.append(_container("SBMC", [_leaf("SBBH", bytes(sbbh))]))
+            return bytes(buf), sbmcs
+
+        def run_lint(maco_list: list[chnk.Entry], subs: list[tuple[bytes, int, int]]) -> list[tuple[bool, str]]:
+            modl_b, sbmcs = build_modl_and_sbmcs(subs)
+            vehc = _container("VEHC", [_container("MDXN", [_container("DRSP", [*maco_list, *sbmcs])])])
             ctx = upvh.LintContext(stream, [ssic])
             rows: list[tuple[bool, str]] = []
-            upvh._lint_lamp_optics(ctx, {0: vehc}, {0: bytes(buf)}, lambda ok, msg: rows.append((ok, msg)))
+            upvh._lint_lamp_optics(ctx, {0: vehc}, {0: modl_b}, lambda ok, msg: rows.append((ok, msg)))
             return rows
 
-        mul_uid = ls.SHADER_UIDS["FORZA_LensMultiply"]
-        ok_rows = run_lint(self._make_maco("R:\\FORZA_LensMultiply_0.matxml", mul_uid, zwrite=0), [7, 7, 0])
+        m_mul = self._make_maco("R:\\FORZA_LensMultiply_0.matxml", ls.UID_LENS_MUL, mul_mat_uid)
+        m_refl = self._make_maco(
+            "R:\\FORZA_LensReflect_0.matxml",
+            ls.UID_LENS_REFL_FULL,
+            refl_mat_uid,
+            src_blend=ls.RS_BLEND_ONE,
+            dst_blend=ls.RS_BLEND_ONE,
+        )
+        m_cov = self._make_maco(
+            "R:\\FORZA_LampCover_0.matxml",
+            ls.UID_LAMP_COVER_FULL,
+            cov_mat_uid,
+            src_blend=ls.RS_BLEND_ONE,
+            dst_blend=ls.RS_BLEND_INVSRCALPHA,
+        )
+        ok_rows = run_lint(
+            [m_mul, m_refl, m_cov],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 0, 7), (cov_mat_uid, 3, 7), (op_mat_uid, 6, 0)],
+        )
         self.assertEqual(len(ok_rows), 3)
         self.assertTrue(all(ok for ok, _ in ok_rows), ok_rows)
 
+        # Missing GPCH UID
         bad_gpch = run_lint(
-            self._make_maco("R:\\FORZA_LensMultiply_0.matxml", b"\xde\xad\xbe\xef\x00\x00\x00\x00"), [7, 0]
+            [self._make_maco("R:\\FORZA_LensMultiply_0.matxml", b"\xde\xad\xbe\xef\x00\x00\x00\x00", mul_mat_uid)],
+            [(mul_mat_uid, 0, 7), (op_mat_uid, 6, 0)],
         )
         self.assertFalse(bad_gpch[0][0])
 
-        bad_rs = run_lint(self._make_maco("R:\\FORZA_LensMultiply_0.matxml", mul_uid, zwrite=1), [7, 0])
-        self.assertFalse(bad_rs[1][0])
+        # Wrong blend enum for FORZA_LampCover (SRCALPHA instead of ONE premul)
+        bad_blend = run_lint(
+            [
+                self._make_maco(
+                    "R:\\FORZA_LampCover_0.matxml",
+                    ls.UID_LAMP_COVER_FULL,
+                    cov_mat_uid,
+                    src_blend=ls.RS_BLEND_SRCALPHA,
+                    dst_blend=ls.RS_BLEND_INVSRCALPHA,
+                )
+            ],
+            [(cov_mat_uid, 3, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_blend[1][0])
 
-        bad_ord = run_lint(self._make_maco("R:\\FORZA_LensMultiply_0.matxml", mul_uid), [0, 7])
-        self.assertFalse(bad_ord[2][0])
+        # Out-of-order transparent pass ranks (refl before mul)
+        bad_rank = run_lint(
+            [m_mul, m_refl],
+            [(refl_mat_uid, 0, 7), (mul_mat_uid, 0, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_rank[2][0])
 
-        bad_t = run_lint(self._make_maco("R:\\FORZA_LensMultiply_0.matxml", mul_uid), [7] * 16 + [0])
+        # Mismatched twin mul/refl slices
+        bad_twin = run_lint(
+            [m_mul, m_refl],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 9, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_twin[2][0])
+
+        # Too many transparent submodels (>= 16)
+        bad_t = run_lint([m_cov], [(cov_mat_uid, i * 3, 7) for i in range(16)] + [(op_mat_uid, 99, 0)])
         self.assertFalse(bad_t[2][0])
 
 
