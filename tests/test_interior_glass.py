@@ -396,3 +396,109 @@ def test_cockpit_glass_takes_the_lexan_binding():
     skin = interior_glass_skin(dmg, car, SimpleNamespace(lods={"full": 1}))
     assert skin["glassF"] == skin["lexanF"] == bytes((0, 4, 0, 1))
     assert skin["glassR"] == bytes((0, 20, 0, 1))  # a glass section of its own keeps its own
+
+
+def test_host_rim_uses_glass_not_overlay():
+    """HostWindow.rim and DonorSet measure the window's glass (HostWindow.glass),
+    not its overhanging crack/shard set (#629)."""
+    z = 1.0
+    overhanging = (
+        ((-0.75, 0.70, z), (-0.70, 0.75, z), (-0.68, 0.68, z)),
+        SHARD_UV,
+        (0.5,) * 3,
+    )
+    host = _host_window((0, 3), 1.4, 0.7, z, [overhanging])
+    glass_rim = glass._Rim(host.glass)
+    frame_rim = glass._Rim(host.frame[3])
+    assert host.rim.centre == glass_rim.centre
+    assert host.rim.half == glass_rim.half
+    assert host.rim.reach == glass_rim.reach
+    assert frame_rim.half[0] > glass_rim.half[0] + 0.01  # frame[3] was inflated by the shard
+    assert frame_rim.half[1] > glass_rim.half[1] + 0.01
+    ds = glass.donor_set(host)
+    assert ds is not None
+    assert ds.centre == glass_rim.centre and ds.half == glass_rim.half and ds.reach == tuple(glass_rim.reach)
+
+
+def test_open_centre_windscreen_with_overhanging_shards_is_identity_on_own_glass():
+    """A vanilla open-centre windscreen (top smear + exterior glass) with overhanging
+    shards placed onto a converted windscreen of the same shape drops 0 triangles and
+    places every shard at 0.0 mm inward shift (#629)."""
+    z = 1.0
+    top_smear = [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.7, 0.7, 0.55, 0.7, z)]
+    left_pillar = [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.62, 0.7, 0.0, 0.55, z)]
+    right_pillar = [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.7, -0.62, 0.0, 0.55, z)]
+    # Top-right shard overhanging 4.6 cm past top edge; bottom-centre shard 2.8 cm past bottom edge.
+    top_right = (((-0.60, 0.69, z), (-0.56, 0.69, z), (-0.58, 0.746, z)), SHARD_UV, (0.5,) * 3)
+    bot_centre = (((-0.02, 0.01, z), (0.02, 0.01, z), (0.0, -0.028, z)), SHARD_UV, (0.5,) * 3)
+    overlay = [top_right, bot_centre]
+    host = glass.HostWindow(
+        (0, 3),
+        top_smear + left_pillar + right_pillar + overlay,
+        overlay,
+        car=139,
+        exterior=_quad(-0.7, 0.7, 0.0, 0.7, z + 0.005),
+    )
+    g = _windscreen(1.4, 0.7, z, [host])
+    placed = [[c[0] for c in corners] for corners, r in g.triangles() if r != "surface"]
+    assert len(placed) == 2
+    assert g.report["glassf/windscreen"]["donor_rms_mm"] == 0.0
+    # Each shard corner keeps its exact (x, y) on the glass (0.0 mm inward pull)
+    placed_xy = sorted(tuple(sorted((round(p[0], 5), round(p[1], 5)) for p in tri)) for tri in placed)
+    orig_xy = sorted(tuple(sorted((round(p[0], 5), round(p[1], 5)) for p in tri[0])) for tri in overlay)
+    assert placed_xy == orig_xy
+
+
+def test_host_rim_falls_back_when_no_smear_or_exterior():
+    """A vanilla window with overlay triangles only (no smear and no exterior glass)
+    still builds a rim from its fallback pane and produces a DonorSet."""
+    z = 1.0
+    overlay = [(p, SHARD_UV, (0.5,) * 3) for p in _quad(-0.4, 0.4, 0.0, 0.3, z)]
+    host = glass.HostWindow((0, 0), list(overlay), overlay, car=231)
+    assert host.rim is not None
+    assert glass.donor_set(host) is not None
+
+
+def test_donor_library_passes_exterior_when_building_sets():
+    """donor_library passes each car's exterior VEHC entry into host_windows when
+    building DonorSets (and bumps DONOR_CACHE_VERSION >= 2 so stale pickles are ignored)."""
+    import tempfile
+    from unittest import mock
+
+    from dsfforza.formats import chnk, vehicles
+
+    assert glass.DONOR_CACHE_VERSION >= 2
+    seen_calls: list[tuple[int, object]] = []
+
+    def fake_open_shallow(_stream, ssic_depth=2):
+        assert ssic_depth == 2
+        return ["int_10", "ext_10", "int_20"], None, [(1010, 0, 1), (2010, 1, 2), (1020, 2, 1)]
+
+    def fake_parse_entry(_stream, entry):
+        return f"parsed:{entry}"
+
+    def fake_host_windows(_stream, _vehc, car=None, exterior=None):
+        seen_calls.append((car, exterior))
+        shard = (((0.6, 0.6, 1.0), (0.58, 0.6, 1.0), (0.6, 0.58, 1.0)), SHARD_UV, (0.5,) * 3)
+        w = _host_window((0, 5), 1.4, 0.7, 1.0, [shard])
+        w.car = car
+        w.kind = "front"
+        return [w]
+
+    with tempfile.TemporaryFile() as fh:
+        fh.write(b"fake")
+        fh.flush()
+        with (
+            mock.patch.dict(glass._LIBRARY, {}, clear=True),
+            mock.patch.object(glass, "_donor_cache_dir", return_value=None),
+            mock.patch.object(vehicles, "open_shallow", side_effect=fake_open_shallow),
+            mock.patch.object(chnk, "parse_entry", side_effect=fake_parse_entry),
+            mock.patch.object(glass, "host_windows", side_effect=fake_host_windows),
+        ):
+            donors = glass.donor_library(fh)
+            assert seen_calls == [(10, "parsed:ext_10"), (20, None)]
+            assert len(donors.sets) == 2
+            seen_calls.clear()
+            w10 = donors.window(donors.sets[0])
+            assert w10.car == 10
+            assert seen_calls == [(10, "parsed:ext_10")]

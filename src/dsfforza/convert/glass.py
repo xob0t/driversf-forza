@@ -1042,7 +1042,11 @@ class HostWindow:
 
     @cached_property
     def rim(self):
-        pane = self.frame[3]
+        """Rim of the window's glass (HostWindow.glass), matching the converted
+        window's rim (_Rim(pane) on its glass alone): measuring on frame[3]
+        included the overhanging crack/shard set and left windscreens with an
+        open-centre smear frame (#629)."""
+        pane = self.glass
         return _Rim(pane) if pane.filled else None
 
     @cached_property
@@ -1212,15 +1216,16 @@ def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[Ho
 # vehicle-model.md, "Which vanilla window a converted window takes its set from").
 
 DONOR_CACHE_ENV = "DSFF_GLASS_DONOR_CACHE"  # a folder, or "off"; default out/cache/glass-donors
-DONOR_CACHE_VERSION = 1  # raise when what donor_set makes changes through code outside this file
+DONOR_CACHE_VERSION = 2  # raise when what donor_set makes changes through code outside this file
 
 
 @dataclass(frozen=True)
 class DonorSet:
     """What choosing a donor needs of a vanilla window with a crack and shard set,
-    in the window's own frame (HostWindow.frame): its rim (centre and half extents
-    of its box, reach per direction) and per piece (_pieces) the centroid (s, t
-    metres), the number of corners and their mean squared distance from it."""
+    in the window's own frame (HostWindow.frame): its glass rim (HostWindow.rim:
+    centre and half extents of its box, reach per direction) and per piece
+    (_pieces) the centroid (s, t metres), the number of corners and their mean
+    squared distance from it."""
 
     car: int | None
     s9: tuple
@@ -1385,7 +1390,12 @@ def donor_library(stream) -> Donors:
             sets = [
                 d
                 for car in sorted(interiors)
-                for w in host_windows(stream, parse_entry(stream, interiors[car]), car)
+                for w in host_windows(
+                    stream,
+                    parse_entry(stream, interiors[car]),
+                    car,
+                    parse_entry(stream, exteriors[car]) if car in exteriors else None,
+                )
                 if (d := donor_set(w)) is not None
             ]
             if path is not None:
@@ -1709,8 +1719,8 @@ class InteriorGlass:
         than `overhang` (the host's own, per corner and centroid) lets it, to one
         CELL: the move knows each window's rim to half a cell (_Rim measures it on
         cell centres), so where a piece lands against the true edge is known to a
-        cell. Without that cell the vanilla sets placed on their own windows'
-        glass lose 12,750 of 215,734 triangles, with it 1,140
+        cell. With HostWindow.rim measured on HostWindow.glass (#629), vanilla
+        sets placed on their own windows' glass lose 0 of 215,734 triangles
         (research/vehicle-model.md, "How far a set reaches past its window")."""
         uvs, skies = tri[1], tri[2]
         flat = []
