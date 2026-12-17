@@ -12,6 +12,8 @@ repeated offsets persist).
 
 from __future__ import annotations
 
+import struct
+
 MIN_MATCH = 2
 NUM_CHARS = 256
 VERBATIM, ALIGNED, UNCOMPRESSED = 1, 2, 3
@@ -19,6 +21,8 @@ PRETREE_SYMBOLS = 20
 ALIGNED_SYMBOLS = 8
 LENGTH_SYMBOLS = 249 + 1
 POSITION_SLOTS = {15: 30, 16: 32, 17: 34, 18: 36, 19: 38, 20: 42, 21: 50}
+_MASKS = tuple((1 << _i) - 1 for _i in range(33))
+_BYTE_TABLE = tuple(bytes((_i,)) for _i in range(256))
 
 EXTRA_BITS = []
 _j = 0
@@ -75,20 +79,26 @@ def _build_table(lengths: list[int]) -> tuple[list[int], int]:
     max_len = max(lengths) if lengths else 0
     if max_len == 0:
         return [], 0
-    table = [0] * (1 << max_len)
+    table_size = 1 << max_len
+    table = [0] * table_size
+    by_len: list[list[int]] = [[] for _ in range(max_len + 1)]
+    for symbol, symbol_len in enumerate(lengths):
+        if symbol_len:
+            by_len[symbol_len].append(symbol)
     code = 0
     for length in range(1, max_len + 1):
-        for symbol, symbol_len in enumerate(lengths):
-            if symbol_len != length:
-                continue
-            start = code << (max_len - length)
-            end = (code + 1) << (max_len - length)
-            if end > len(table):
-                raise LzxError("over-subscribed Huffman table")
-            entry = symbol | (length << 16)
-            for k in range(start, end):
-                table[k] = entry
-            code += 1
+        syms = by_len[length]
+        if syms:
+            shift = max_len - length
+            span = 1 << shift
+            len_hi = length << 16
+            for symbol in syms:
+                start = code << shift
+                end = start + span
+                if end > table_size:
+                    raise LzxError("over-subscribed Huffman table")
+                table[start:end] = [symbol | len_hi] * span
+                code += 1
         code <<= 1
     return table, max_len
 
@@ -184,7 +194,13 @@ class LzxDecoder:
                 self.intel_filesize = (bits.read(16) << 16) | bits.read(16)
             self.header_read = True
 
-        window, mask = self.window, self.window_size - 1
+        window, win_size = self.window, self.window_size
+        mask = win_size - 1
+        masks = _MASKS
+        extra_bits = EXTRA_BITS
+        pos_base = POSITION_BASE
+        words: tuple[int, ...] | None = None
+        nwords = 0
         # A match that ran past the previous frame's end already decoded the
         # first bytes of this one.
         start_pos = self.frame_pos
@@ -201,62 +217,262 @@ class LzxDecoder:
                 chunk = data[bits.pos : bits.pos + this_run]
                 if len(chunk) < this_run:
                     raise LzxError(f"uncompressed block: {this_run} bytes wanted, {len(chunk)} left in the chunk")
-                for b in chunk:
-                    window[wp] = b
-                    wp = (wp + 1) & mask
+                first = min(this_run, win_size - wp)
+                window[wp : wp + first] = chunk[:first]
+                if first < this_run:
+                    rem = this_run - first
+                    window[:rem] = chunk[first:]
+                    wp = rem & mask
+                else:
+                    wp = (wp + first) & mask
                 bits.pos += this_run
                 self.window_pos = wp
                 continue
 
+            if words is None and (bits.pos & 1) == 0:
+                padded = data + b"\x00" if len(data) & 1 else data
+                nwords = len(padded) >> 1
+                words = struct.unpack(f"<{nwords}H", padded) if nwords else ()
+
             main_table, main_len = self.main_table
             length_table, length_len = self.length_table
+            main_mask = masks[main_len]
+            length_mask = masks[length_len]
             aligned = self.block_type == ALIGNED
             if aligned:
                 aligned_table, aligned_len = self.aligned_table
+                aligned_mask = masks[aligned_len]
             r0, r1, r2 = self.r0, self.r1, self.r2
-            while this_run > 0:
-                element = _read_symbol(bits, main_table, main_len)
-                if element < NUM_CHARS:
-                    window[wp] = element
-                    wp = (wp + 1) & mask
-                    this_run -= 1
-                    continue
-                element -= NUM_CHARS
-                match_length = element & 7
-                if match_length == 7:
-                    match_length += _read_symbol(bits, length_table, length_len)
-                match_length += MIN_MATCH
-                slot = element >> 3
-                if slot > 2:
-                    extra = EXTRA_BITS[slot]
-                    if not aligned:
-                        offset = POSITION_BASE[slot] - 2 + bits.read(extra) if slot != 3 else 1
-                    else:
-                        offset = POSITION_BASE[slot] - 2
-                        if extra > 3:
-                            offset += bits.read(extra - 3) << 3
-                            offset += _read_symbol(bits, aligned_table, aligned_len)
-                        elif extra == 3:
-                            offset += _read_symbol(bits, aligned_table, aligned_len)
-                        elif extra > 0:
-                            offset += bits.read(extra)
+
+            if words is not None and (bits.pos & 1) == 0:
+                buf, left, wpos = bits.buf, bits.left, bits.pos >> 1
+                if not aligned:
+                    while this_run > 0:
+                        if left < main_len:
+                            buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                            wpos += 1
+                            left += 16
+                        entry = main_table[(buf >> (left - main_len)) & main_mask]
+                        if not entry:
+                            raise LzxError("invalid Huffman code")
+                        left -= entry >> 16
+                        element = entry & 0xFFFF
+                        if element < NUM_CHARS:
+                            window[wp] = element
+                            wp = (wp + 1) & mask
+                            this_run -= 1
+                            continue
+                        element -= NUM_CHARS
+                        match_length = element & 7
+                        if match_length == 7:
+                            if left < length_len:
+                                buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                wpos += 1
+                                left += 16
+                            lentry = length_table[(buf >> (left - length_len)) & length_mask]
+                            if not lentry:
+                                raise LzxError("invalid Huffman code")
+                            left -= lentry >> 16
+                            match_length += lentry & 0xFFFF
+                        match_length += MIN_MATCH
+                        slot = element >> 3
+                        if slot > 2:
+                            if slot != 3:
+                                extra = extra_bits[slot]
+                                if extra:
+                                    while left < extra:
+                                        buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                        wpos += 1
+                                        left += 16
+                                    left -= extra
+                                    offset = pos_base[slot] - 2 + ((buf >> left) & masks[extra])
+                                else:
+                                    offset = pos_base[slot] - 2
+                            else:
+                                offset = 1
+                            r2, r1, r0 = r1, r0, offset
+                        elif slot == 0:
+                            offset = r0
+                        elif slot == 1:
+                            offset = r1
+                            r1, r0 = r0, offset
                         else:
-                            offset = 1
-                    r2, r1, r0 = r1, r0, offset
-                elif slot == 0:
-                    offset = r0
-                elif slot == 1:
-                    offset = r1
-                    r1, r0 = r0, offset
+                            offset = r2
+                            r2, r0 = r0, offset
+                        src = (wp - offset) & mask
+                        if wp + match_length <= win_size and src + match_length <= win_size:
+                            if offset >= match_length:
+                                window[wp : wp + match_length] = window[src : src + match_length]
+                                wp = (wp + match_length) & mask
+                            elif offset == 1:
+                                window[wp : wp + match_length] = _BYTE_TABLE[window[src]] * match_length
+                                wp = (wp + match_length) & mask
+                            else:
+                                end_wp = wp + match_length
+                                window[wp : wp + offset] = window[src : src + offset]
+                                cur = wp + offset
+                                step = offset
+                                while cur < end_wp:
+                                    take = step if step < end_wp - cur else end_wp - cur
+                                    window[cur : cur + take] = window[wp : wp + take]
+                                    cur += take
+                                    step <<= 1
+                                wp = end_wp & mask
+                        else:
+                            for _ in range(match_length):
+                                window[wp] = window[src]
+                                wp = (wp + 1) & mask
+                                src = (src + 1) & mask
+                        this_run -= match_length
                 else:
-                    offset = r2
-                    r2, r0 = r0, offset
-                src = (wp - offset) & mask
-                for _ in range(match_length):
-                    window[wp] = window[src]
-                    wp = (wp + 1) & mask
-                    src = (src + 1) & mask
-                this_run -= match_length
+                    while this_run > 0:
+                        if left < main_len:
+                            buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                            wpos += 1
+                            left += 16
+                        entry = main_table[(buf >> (left - main_len)) & main_mask]
+                        if not entry:
+                            raise LzxError("invalid Huffman code")
+                        left -= entry >> 16
+                        element = entry & 0xFFFF
+                        if element < NUM_CHARS:
+                            window[wp] = element
+                            wp = (wp + 1) & mask
+                            this_run -= 1
+                            continue
+                        element -= NUM_CHARS
+                        match_length = element & 7
+                        if match_length == 7:
+                            if left < length_len:
+                                buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                wpos += 1
+                                left += 16
+                            lentry = length_table[(buf >> (left - length_len)) & length_mask]
+                            if not lentry:
+                                raise LzxError("invalid Huffman code")
+                            left -= lentry >> 16
+                            match_length += lentry & 0xFFFF
+                        match_length += MIN_MATCH
+                        slot = element >> 3
+                        if slot > 2:
+                            extra = extra_bits[slot]
+                            if extra > 3:
+                                verbatim_bits = extra - 3
+                                while left < verbatim_bits:
+                                    buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                    wpos += 1
+                                    left += 16
+                                left -= verbatim_bits
+                                offset = pos_base[slot] - 2 + (((buf >> left) & masks[verbatim_bits]) << 3)
+                                if left < aligned_len:
+                                    buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                    wpos += 1
+                                    left += 16
+                                aentry = aligned_table[(buf >> (left - aligned_len)) & aligned_mask]
+                                if not aentry:
+                                    raise LzxError("invalid Huffman code")
+                                left -= aentry >> 16
+                                offset += aentry & 0xFFFF
+                            elif extra == 3:
+                                if left < aligned_len:
+                                    buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                    wpos += 1
+                                    left += 16
+                                aentry = aligned_table[(buf >> (left - aligned_len)) & aligned_mask]
+                                if not aentry:
+                                    raise LzxError("invalid Huffman code")
+                                left -= aentry >> 16
+                                offset = pos_base[slot] - 2 + (aentry & 0xFFFF)
+                            elif extra > 0:
+                                while left < extra:
+                                    buf = ((buf & masks[left]) << 16) | (words[wpos] if wpos < nwords else 0)
+                                    wpos += 1
+                                    left += 16
+                                left -= extra
+                                offset = pos_base[slot] - 2 + ((buf >> left) & masks[extra])
+                            else:
+                                offset = 1
+                            r2, r1, r0 = r1, r0, offset
+                        elif slot == 0:
+                            offset = r0
+                        elif slot == 1:
+                            offset = r1
+                            r1, r0 = r0, offset
+                        else:
+                            offset = r2
+                            r2, r0 = r0, offset
+                        src = (wp - offset) & mask
+                        if wp + match_length <= win_size and src + match_length <= win_size:
+                            if offset >= match_length:
+                                window[wp : wp + match_length] = window[src : src + match_length]
+                                wp = (wp + match_length) & mask
+                            elif offset == 1:
+                                window[wp : wp + match_length] = _BYTE_TABLE[window[src]] * match_length
+                                wp = (wp + match_length) & mask
+                            else:
+                                end_wp = wp + match_length
+                                window[wp : wp + offset] = window[src : src + offset]
+                                cur = wp + offset
+                                step = offset
+                                while cur < end_wp:
+                                    take = step if step < end_wp - cur else end_wp - cur
+                                    window[cur : cur + take] = window[wp : wp + take]
+                                    cur += take
+                                    step <<= 1
+                                wp = end_wp & mask
+                        else:
+                            for _ in range(match_length):
+                                window[wp] = window[src]
+                                wp = (wp + 1) & mask
+                                src = (src + 1) & mask
+                        this_run -= match_length
+                bits.buf = buf & masks[left]
+                bits.left = left
+                bits.pos = wpos << 1
+            else:
+                while this_run > 0:
+                    element = _read_symbol(bits, main_table, main_len)
+                    if element < NUM_CHARS:
+                        window[wp] = element
+                        wp = (wp + 1) & mask
+                        this_run -= 1
+                        continue
+                    element -= NUM_CHARS
+                    match_length = element & 7
+                    if match_length == 7:
+                        match_length += _read_symbol(bits, length_table, length_len)
+                    match_length += MIN_MATCH
+                    slot = element >> 3
+                    if slot > 2:
+                        extra = extra_bits[slot]
+                        if not aligned:
+                            offset = pos_base[slot] - 2 + bits.read(extra) if slot != 3 else 1
+                        else:
+                            offset = pos_base[slot] - 2
+                            if extra > 3:
+                                offset += bits.read(extra - 3) << 3
+                                offset += _read_symbol(bits, aligned_table, aligned_len)
+                            elif extra == 3:
+                                offset += _read_symbol(bits, aligned_table, aligned_len)
+                            elif extra > 0:
+                                offset += bits.read(extra)
+                            else:
+                                offset = 1
+                        r2, r1, r0 = r1, r0, offset
+                    elif slot == 0:
+                        offset = r0
+                    elif slot == 1:
+                        offset = r1
+                        r1, r0 = r0, offset
+                    else:
+                        offset = r2
+                        r2, r0 = r0, offset
+                    src = (wp - offset) & mask
+                    for _ in range(match_length):
+                        window[wp] = window[src]
+                        wp = (wp + 1) & mask
+                        src = (src + 1) & mask
+                    this_run -= match_length
             self.r0, self.r1, self.r2 = r0, r1, r2
             self.window_pos = wp
             if this_run < 0:
@@ -266,10 +482,10 @@ class LzxDecoder:
                 togo += this_run
 
         self.frame_pos = (start_pos + out_len) & mask
-        if start_pos + out_len <= self.window_size:
+        if start_pos + out_len <= win_size:
             out = bytearray(window[start_pos : start_pos + out_len])
         else:
-            out = bytearray(window[start_pos:]) + window[: out_len - (self.window_size - start_pos)]
+            out = bytearray(window[start_pos:]) + window[: out_len - (win_size - start_pos)]
         if self.intel_filesize and self.intel_started and out_len > 10:
             self._undo_e8(out)
         self.intel_curpos += out_len
@@ -278,10 +494,10 @@ class LzxDecoder:
     def _undo_e8(self, out: bytearray) -> None:
         curpos, size = self.intel_curpos, self.intel_filesize
         i, end = 0, len(out) - 10
-        while i < end:
-            if out[i] != 0xE8:
-                i += 1
-                continue
+        while True:
+            i = out.find(0xE8, i, end)
+            if i < 0:
+                break
             absolute = int.from_bytes(out[i + 1 : i + 5], "little", signed=True)
             if -curpos - i <= absolute < size:
                 relative = absolute - (curpos + i) if absolute >= 0 else absolute + size

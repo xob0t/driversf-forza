@@ -144,8 +144,11 @@ class SlotMapper:
         self._normals: dict[str, tuple] = {}
 
     def classify(self, section: str, pts, material: str | None = None) -> tuple[str, str]:
-        c = tuple(sum(p[a] for p in pts) / 3 for a in range(3))
-        nrm = _cross(_sub(pts[1], pts[0]), _sub(pts[2], pts[0]))
+        p0, p1, p2 = pts
+        c = ((p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0)
+        ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+        nrm = (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
         return slot_for(section, c, nrm, material)
 
     def add(self, section: str, pts, material: str | None = None) -> str:
@@ -159,16 +162,26 @@ class SlotMapper:
         if group in self._frames:
             return self._frames[group]
         slot, tris = self._slot[group], self._tris[group]
-        n = [0.0, 0.0, 0.0]
-        for p in tris:
-            c = _cross(_sub(p[1], p[0]), _sub(p[2], p[0]))
+        nx = ny = nz = 0.0
+        for p0, p1, p2 in tris:
+            ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            cx = ay * bz - az * by
+            cy = az * bx - ax * bz
+            cz = ax * by - ay * bx
             # Consistent orientation: outward-ish = away from the car's centre line.
-            centre = tuple(sum(q[a] for q in p) / 3 for a in range(3))
-            if _dot(c, (centre[0], 0.3 * centre[1], 0.5 * centre[2])) < 0:
-                c = (-c[0], -c[1], -c[2])
-            for a in range(3):
-                n[a] += c[a]
-        normal = _unit(n) or (0.0, 1.0, 0.0)
+            mx = (p0[0] + p1[0] + p2[0]) / 3.0
+            my = (p0[1] + p1[1] + p2[1]) / 3.0
+            mz = (p0[2] + p1[2] + p2[2]) / 3.0
+            if cx * mx + cy * (0.3 * my) + cz * (0.5 * mz) < 0.0:
+                nx -= cx
+                ny -= cy
+                nz -= cz
+            else:
+                nx += cx
+                ny += cy
+                nz += cz
+        normal = _unit((nx, ny, nz)) or (0.0, 1.0, 0.0)
         along = (1.0, 0.0, 0.0) if slot in ("windscreen", "rear") else (0.0, 0.0, -1.0)
         a_axis = _unit(_sub(along, tuple(normal[i] * _dot(along, normal) for i in range(3))))
         if a_axis is None:  # facing along `along` (a lamp cover facing forward): fall back to x
@@ -178,9 +191,19 @@ class SlotMapper:
         down = -b_axis[1] if abs(b_axis[1]) > 0.2 else -b_axis[2]  # flat roofs: v toward the rear
         if down < 0:
             b_axis = (-b_axis[0], -b_axis[1], -b_axis[2])
-        s = [_dot(q, a_axis) for p in tris for q in p]
-        t = [_dot(q, b_axis) for p in tris for q in p]
-        frame = (SLOTS[slot], a_axis, b_axis, min(s), max(s), min(t), max(t))
+        a0, a1, a2 = a_axis
+        b0, b1, b2 = b_axis
+        s0 = t0 = math.inf
+        s1 = t1 = -math.inf
+        for tri in tris:
+            for qx, qy, qz in tri:
+                sv = qx * a0 + qy * a1 + qz * a2
+                tv = qx * b0 + qy * b1 + qz * b2
+                s0 = min(s0, sv)
+                s1 = max(s1, sv)
+                t0 = min(t0, tv)
+                t1 = max(t1, tv)
+        frame = (SLOTS[slot], a_axis, b_axis, s0, s1, t0, t1)
         self._frames[group] = frame
         self._normals[group] = normal
         return frame
@@ -258,6 +281,36 @@ PIECE_STEP = 1 / 4096
 
 def interior_block(uvs, tol: float = 0.001) -> str | None:
     """The INTERIOR_BLOCKS key all of a triangle's UVs fall in, else None."""
+    if len(uvs) == 3:
+        (u0, v0), (u1, v1), (u2, v2) = uvs
+        u_lo, u_hi = -tol, 0.125 + tol
+        v_lo, v_hi = -tol, 0.25 + tol
+        if not (
+            u_lo <= u0 <= u_hi
+            and u_lo <= u1 <= u_hi
+            and u_lo <= u2 <= u_hi
+            and v_lo <= v0 <= v_hi
+            and v_lo <= v1 <= v_hi
+            and v_lo <= v2 <= v_hi
+        ):
+            return None
+        umin = u0 if u0 <= u1 else u1
+        umin = min(umin, u2)
+        umax = u0 if u0 >= u1 else u1
+        umax = max(umax, u2)
+        vmin = v0 if v0 <= v1 else v1
+        vmin = min(vmin, v2)
+        vmax = v0 if v0 >= v1 else v1
+        vmax = max(vmax, v2)
+        if vmax <= 0.0625 + tol:
+            return "surface"
+        if umax <= 0.0625 + tol and vmin >= 0.125 - tol:
+            return "crack"
+        if vmin >= 0.0625 - tol and vmax <= 0.125 + tol:
+            return "shard_dull"
+        if umin >= 0.0625 - tol and vmin >= 0.125 - tol:
+            return "shard_bright"
+        return None
     for name, (u0, u1, v0, v1) in INTERIOR_BLOCKS.items():
         if all(u0 - tol <= u <= u1 + tol and v0 - tol <= v <= v1 + tol for u, v in uvs):
             return name
@@ -1759,37 +1812,93 @@ def _turn_normal(m, host_frame, frame, turn, flip):
     return _unit(tuple(sign * (s * a[i] + t * b[i] + w * n[i]) for i in range(3))) or n
 
 
-_NEIGHBOR_27 = tuple(itertools.product((-1, 0, 1), repeat=3))
+_PIECE_BIAS = 1 << 20
+_PIECE_LIMIT = _PIECE_BIAS - 2
+_HALF_NEIGHBOR_13 = tuple(
+    (dx, dy, dz)
+    for dx, dy, dz in itertools.product((-1, 0, 1), repeat=3)
+    if dx > 0 or (dx == 0 and (dy > 0 or (dy == 0 and dz > 0)))
+)
+_HALF_NEIGHBOR_13_PACKED = tuple((dx << 42) + (dy << 21) + dz for dx, dy, dz in _HALF_NEIGHBOR_13)
+
+
+def _pieces_fallback(tris, step: float) -> list[list[int]]:
+    parent = list(range(len(tris)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    t_rep: dict[tuple[int, int, int], int] = {}
+    t_get = t_rep.get
+    for n, tri in enumerate(tris):
+        for p in tri:
+            tkey = (round(p[0] / step), round(p[1] / step), round(p[2] / step))
+            rep = t_get(tkey)
+            if rep is None:
+                t_rep[tkey] = n
+            elif rep != n:
+                a, b = root(n), root(rep)
+                if a != b:
+                    parent[a] = b
+    for (kx, ky, kz), rep in t_rep.items():
+        for dx, dy, dz in _HALF_NEIGHBOR_13:
+            other = t_get((kx + dx, ky + dy, kz + dz))
+            if other is not None:
+                a, b = root(rep), root(other)
+                if a != b:
+                    parent[a] = b
+    groups: dict[int, list[int]] = defaultdict(list)
+    for n in range(len(tris)):
+        groups[root(n)].append(n)
+    return list(groups.values())
 
 
 def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
     """Indices of tris (three points each, decoded host positions) grouped into
     pieces: triangles that share a vertex (two corners no coordinate of which
     differs by more than one position step) are one piece."""
-    parent = list(range(len(tris)))
+    n_tris = len(tris)
+    if not n_tris:
+        return []
+    parent = list(range(n_tris))
 
-    def root(i):
+    def root(i: int) -> int:
         while parent[i] != i:
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
 
-    cells: dict[tuple[int, int, int], list[int]] = defaultdict(list)
-    cells_get = cells.get
+    bias = _PIECE_BIAS
+    limit = _PIECE_LIMIT
+    cell_rep: dict[int, int] = {}
+    cell_get = cell_rep.get
     for n, tri in enumerate(tris):
         for p in tri:
             kx, ky, kz = round(p[0] / step), round(p[1] / step), round(p[2] / step)
-            for dx, dy, dz in _NEIGHBOR_27:
-                bucket = cells_get((kx + dx, ky + dy, kz + dz))
-                if bucket is None:
-                    continue
-                for m in bucket:
-                    a, b = root(n), root(m)
-                    if a != b:
-                        parent[a] = b
-            cells[(kx, ky, kz)].append(n)
+            if not (-limit <= kx <= limit and -limit <= ky <= limit and -limit <= kz <= limit):
+                return _pieces_fallback(tris, step)
+            key = ((kx + bias) << 42) | ((ky + bias) << 21) | (kz + bias)
+            rep = cell_get(key)
+            if rep is None:
+                cell_rep[key] = n
+            elif rep != n:
+                a, b = root(n), root(rep)
+                if a != b:
+                    parent[a] = b
+
+    for key, rep in cell_rep.items():
+        for d in _HALF_NEIGHBOR_13_PACKED:
+            other = cell_get(key + d)
+            if other is not None:
+                a, b = root(rep), root(other)
+                if a != b:
+                    parent[a] = b
+
     groups: dict[int, list[int]] = defaultdict(list)
-    for n in range(len(tris)):
+    for n in range(n_tris):
         groups[root(n)].append(n)
     return list(groups.values())
 

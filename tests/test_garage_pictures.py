@@ -845,3 +845,52 @@ def test_render_car_loads_exterior_without_kind_1_interior():
         render_mock.assert_called_once_with("scene", cr.VANILLA_CAMERA, 20, 16)
         assert (out.w, out.h) == (11, 10)
         assert out.solid == (1, 0, 11, 8)
+
+
+def test_filled_backdrop_cache_reuses_and_invalidates():
+    """vanilla_backdrop_with_coverage(..., fill_unknown=True) caches the compositor-filled
+    backdrop beside backdrop-v3.rgba and invalidates whenever backdrop-v3.rgba or .cov changes."""
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    w, h = g.PICTURE_SIZE
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        cdir = tmp_path / "gui"
+        fake_gui = tmp_path / "gui.sp"
+        fake_sp = tmp_path / "dngvehicles.sp"
+        fake_fonts = tmp_path / "Fonts.fchunk"
+        fake_lua = tmp_path / "vehiclestats.lua"
+        for p in (fake_gui, fake_sp, fake_fonts, fake_lua):
+            p.write_bytes(b"stub")
+
+        rgba = np.zeros((h, w, 4), np.uint8)
+        rgba[1:200, 1:470] = (120, 130, 140, 255)
+        rgba[50:60, 100:110] = (0, 0, 0, 0)
+        cov = np.ones((h, w), np.uint8)
+        cov[50:60, 100:110] = 0
+        img0 = g.Image.from_array(rgba)
+
+        with (
+            mock.patch.object(g.game_paths, "vanilla", return_value=fake_sp),
+            mock.patch.object(g, "VEHICLE_STATS_LUA", fake_lua),
+            mock.patch.object(g, "vanilla_file", return_value=fake_fonts),
+        ):
+            meta = g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)
+            g._save_backdrop_cache(cdir, img0, cov, meta)
+            with mock.patch.object(g, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy:
+                filled1, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
+                filled2, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
+            assert fill_spy.call_count == 1
+            assert filled1.px == filled2.px
+            assert (cdir / g.BACKDROP_FILLED_CACHE).is_file()
+
+            # Mutating the underlying backdrop invalidates the filled cache.
+            rgba2 = rgba.copy()
+            rgba2[10, 10, :3] = (200, 100, 50)
+            g._save_backdrop_cache(cdir, g.Image.from_array(rgba2), cov, meta)
+            with mock.patch.object(g, "_apply_compositor_fill", wraps=g._apply_compositor_fill) as fill_spy2:
+                filled3, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
+            assert fill_spy2.call_count == 1
+            assert tuple(filled3.array()[10, 10, :3]) == (200, 100, 50)

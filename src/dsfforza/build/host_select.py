@@ -474,12 +474,17 @@ def _dsf_body(cls: str, model: str) -> str:
     return body
 
 
+_SURVEY_MEMO: dict[tuple[str, str, int], list[dict]] = {}
+
+
 def survey(
     dsf: Path | None = None, lua: Path | None = DEFAULT_LUA, cache: Path | None = SURVEY_CACHE, refresh: bool = False
 ) -> list[dict]:
     """One record per vanilla base vehicle: identity, category, engine (vehicleStats),
     hierarchy facts (UPVH), size, VO3D mass, sound (VSRT), and what the converter
     needs (problems: why it can't be a host). Cached by archive size and mtime."""
+    import contextlib
+
     dsf = game_paths.vanilla(Path(dsf) if dsf else None, quiet=True)  # not an installed dsfforza archive (its ports)
     stat = dsf.stat()
     # Not the path: the same archive is read from the game folder or its dsfcars-backup copy
@@ -488,11 +493,21 @@ def survey(
         f"{lua.stat().st_size}" if lua and lua.exists() else "-"
     )
     if cache and cache.exists() and not refresh:
+        cache_path = str(cache)
+        try:
+            cache_mtime = cache.stat().st_mtime_ns
+        except OSError:
+            cache_mtime = -1
+        memo_key = (cache_path, key, cache_mtime)
+        if memo_key in _SURVEY_MEMO:
+            return _SURVEY_MEMO[memo_key]
         try:
             data = json.loads(cache.read_text())
         except (OSError, ValueError):  # cut short: survey again
             data = {}
         if data.get("key") == key:
+            _SURVEY_MEMO.clear()
+            _SURVEY_MEMO[memo_key] = data["hosts"]
             return data["hosts"]
     hosts = _survey(dsf, lua if lua and lua.exists() else None)
     if cache:
@@ -501,6 +516,9 @@ def survey(
 
         cache.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(cache, json.dumps({"key": key, "hosts": hosts}, indent=0).encode(), keep_if_locked=True)
+        with contextlib.suppress(OSError):
+            _SURVEY_MEMO.clear()
+            _SURVEY_MEMO[(str(cache), key, cache.stat().st_mtime_ns)] = hosts
     return hosts
 
 

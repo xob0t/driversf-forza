@@ -862,6 +862,21 @@ function buildTree(asiCaps, carCount = 36) {{
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
+    def test_web_worker_and_app_perf_wiring(self) -> None:
+        worker_text = (REPO / "web" / "worker.js").read_text(encoding="utf-8")
+        app_text = (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            '"cache/fh1/dash_media"',
+            '"cache/fm4/dash_media"',
+            "mountSignature(",
+            "parseOpfsMetaEntry(",
+            "lastOpfsMtimesText",
+            "zipPromise",
+        ):
+            self.assertIn(needle, worker_text)
+        for needle in ("workerInitPromises", "applyManagerStatusToRoster(finalMgrStatus)"):
+            self.assertIn(needle, app_text)
+
 
 if __name__ == "__main__":
     unittest.main()

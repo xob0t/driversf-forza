@@ -221,6 +221,175 @@ def _with_dlc_packages(packages: list[Any]):
         fm4_dlc.packages = orig
 
 
+def _path_stamp(path: Path) -> tuple[str, int, int] | None:
+    """Cache stamp `(path, size, mtime_ns)` for a file, or None when absent."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_size, st.st_mtime_ns)
+
+
+class _RenderAssetsCache:
+    """Worker-local cache for car-invariant GUI assets used by `_render_car_images`.
+
+    Every entry is keyed by the source files' `(path, size, mtime_ns)` stamps so changes to
+    mounted game files or Forza ISOs invalidate automatically. Calling `clear()` (e.g. from
+    `discover()`) closes open ISO/ZIP handles and releases all cached buffers.
+    """
+
+    def __init__(self) -> None:
+        self.template_key: Any = None
+        self.template: bytes | None = None
+        self.ui_key: Any = None
+        self.ui: Any = None
+        self.logos: dict[str, Any] = {}
+        self.emblem_key: Any = None
+        self.emblem: bytes | None = None
+        self.backdrop_key: Any = None
+        self.backdrop: Any = None
+        self.codes_key: Any = None
+        self.codes: tuple[dict[str, Any], dict[Any, Any]] | None = None
+        self.fonts_key: Any = None
+        self.fonts: tuple[Any, dict[Any, Any]] | None = None
+        self.texts_key: Any = None
+        self.texts: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def clear(self) -> None:
+        if self.ui is not None:
+            with contextlib.suppress(Exception):  # noqa: BLE001
+                self.ui.close()
+        self.template_key = None
+        self.template = None
+        self.ui_key = None
+        self.ui = None
+        self.logos.clear()
+        self.emblem_key = None
+        self.emblem = None
+        self.backdrop_key = None
+        self.backdrop = None
+        self.codes_key = None
+        self.codes = None
+        self.fonts_key = None
+        self.fonts = None
+        self.texts_key = None
+        self.texts.clear()
+
+    def get_template(self, gui_sp: Path) -> bytes | None:
+        from dsfforza.formats import chnk
+        from dsfforza.game import gui_assets
+
+        key = _path_stamp(gui_sp)
+        if key is None:
+            self.template_key = None
+            self.template = None
+            return None
+        if self.template_key != key:
+            with gui_sp.open("rb") as stream:
+                root = chnk.read_chunk(stream, 0, depth=0)
+                ssic_idx = next((i for i, e in enumerate(root.entries) if e.tag == "SSIC"), None)
+                if ssic_idx is None:
+                    self.template = None
+                else:
+                    root.entries[ssic_idx] = chnk.parse_entry(stream, root.entries[ssic_idx], depth=2)
+                    tables = gui_assets.read_tables(stream, root)
+                    uid = tables["names"].get(gui_assets.name_hash("nissan_370z"))
+                    if uid is None:
+                        self.template = None
+                    else:
+                        index = tables["order"].index(uid)
+                        root_index = next(r[1] for r in tables["records"] if r[0] == index)
+                        root.entries[root_index] = chnk.parse_entry(stream, root.entries[root_index])
+                        self.template = gui_assets.find_picture(stream, root, "nissan_370z")
+            self.template_key = key
+        return self.template
+
+    def get_ui(self, isos: list[Path]) -> tuple[Any, Any]:
+        from dsfforza.build import fm4_dlc
+        from dsfforza.game import gui_assets
+
+        pkgs = fm4_dlc.packages()
+        key = (
+            tuple(_path_stamp(p) for p in isos),
+            tuple(_path_stamp(Path(getattr(p, "path", p))) for p in pkgs),
+        )
+        if self.ui is None or self.ui_key != key:
+            if self.ui is not None:
+                with contextlib.suppress(Exception):  # noqa: BLE001
+                    self.ui.close()
+            self.ui = gui_assets.ForzaUI.of(isos)
+            self.ui_key = key
+            self.logos.clear()
+            self.emblem_key = None
+            self.emblem = None
+        return self.ui, key
+
+    def get_logo(self, ui: Any, name: str) -> Any:
+        from dsfforza.game import gui_assets
+
+        if name not in self.logos:
+            self.logos[name] = gui_assets.logo_image(ui, name)
+        return self.logos[name]
+
+    def get_emblem(self, ui: Any, ui_key: Any, template: bytes | None, gui_key: Any) -> bytes:
+        from dsfforza.game import gui_assets
+
+        key = (ui_key, gui_key)
+        if self.emblem is None or self.emblem_key != key:
+            self.emblem, _ = gui_assets.emblem_dds(ui, template)
+            self.emblem_key = key
+        return self.emblem
+
+    def get_backdrop(self, gui_sp: Path, dsf: Path, fonts_path: Path) -> Any:
+        from dsfforza.game import gui_assets
+
+        key = (
+            _path_stamp(gui_sp),
+            _path_stamp(dsf),
+            _path_stamp(fonts_path),
+            _path_stamp(gui_assets.VEHICLE_STATS_LUA),
+            str(gui_assets.CACHE),
+        )
+        if self.backdrop is None or self.backdrop_key != key:
+            self.backdrop = gui_assets.vanilla_backdrop(gui_sp, jobs=1)
+            self.backdrop_key = key
+        return self.backdrop
+
+    def get_vanilla_codes(self, locale_eng: Path) -> tuple[dict[str, Any], dict[Any, Any]]:
+        from dsfforza.game import gui_assets
+
+        key = (_path_stamp(locale_eng), _path_stamp(gui_assets.VEHICLE_STATS_LUA))
+        if self.codes is None or self.codes_key != key:
+            strings = gui_assets.read_strings(locale_eng) if locale_eng.is_file() else {}
+            self.codes = gui_assets.vanilla_codes(strings)
+            self.codes_key = key
+        return self.codes
+
+    def get_fonts(self, fonts_path: Path) -> tuple[Any, dict[Any, Any]]:
+        from dsfforza.game import gui_assets
+
+        key = _path_stamp(fonts_path)
+        if self.fonts is None or self.fonts_key != key:
+            self.fonts = gui_assets.glyph_images(fonts_path)
+            self.fonts_key = key
+        return self.fonts
+
+    def get_car_text(self, entry: dict[str, Any], isos: list[Path], ui_key: Any) -> dict[str, Any]:
+        from dsfforza.game import gui_assets
+
+        if self.texts_key != ui_key:
+            self.texts.clear()
+            self.texts_key = ui_key
+        tkey = (str(entry.get("game", "")), str(entry["media"]))
+        if tkey not in self.texts:
+            self.texts[tkey] = gui_assets.car_texts([entry], isos)[entry["media"]]
+        return self.texts[tkey]
+
+
+_RENDER_CACHE = _RenderAssetsCache()
+_CLASSIFY_CACHE: dict[Any, tuple[list[Path], list[Any], list[dict[str, Any]], list[dict[str, Any]], list[str]]] = {}
+
+
 # --- Forza source classification & game data ------------------------------------------------
 
 
@@ -230,8 +399,15 @@ def classify_forza_files(
     """Classify mounted Forza files into disc ISOs and STFS DLC packages by content."""
     from dsfforza.build import forza_roster
 
+    cache_key = tuple((os.path.normcase(str(Path(raw))), _path_stamp(Path(raw))) for raw in forza_files)
+    cached = _CLASSIFY_CACHE.get(cache_key)
+    if cached is not None:
+        isos, packages, discs_info, packs_info, notes = cached
+        return list(isos), list(packages), [dict(d) for d in discs_info], [dict(p) for p in packs_info], list(notes)
+
     isos: list[Path] = []
     packages: list[Any] = []
+    discs: list[Any] = []
     discs_info: list[dict[str, Any]] = []
     packs_info: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -267,6 +443,7 @@ def classify_forza_files(
         disc = forza_roster.identify(path)
         if disc.game is not None:
             isos.append(path)
+            discs.append(disc)
             discs_info.append(
                 {
                     "path": str(path),
@@ -280,10 +457,13 @@ def classify_forza_files(
         else:
             notes.append(f"{path.name}: {disc.where}; skipped")
 
-    _, disc_notes = forza_roster.disc_summary([forza_roster.identify(p) for p in isos]) if isos else ([], [])
+    _, disc_notes = forza_roster.disc_summary(discs) if discs else ([], [])
     _, pack_notes = forza_roster.package_summary(packages) if packages else ([], [])
     notes.extend(disc_notes)
     notes.extend(pack_notes)
+    if len(_CLASSIFY_CACHE) >= 8:
+        _CLASSIFY_CACHE.clear()
+    _CLASSIFY_CACHE[cache_key] = (list(isos), list(packages), list(discs_info), list(packs_info), list(notes))
     return isos, packages, discs_info, packs_info, notes
 
 
@@ -551,6 +731,8 @@ def discover(
     from dsfforza.build import builder_version, fm4_dlc, forza_roster
 
     _EMBLEM_CACHE.clear()
+    _RENDER_CACHE.clear()
+    _CLASSIFY_CACHE.clear()
     started = time.time()
     game = Path(game_dir)
     runtime = configure_runtime(game, cache_dir)
@@ -601,7 +783,7 @@ def prewarm(
     include_backdrop: bool = True,
 ) -> dict[str, Any]:
     """Build shared caches once before fanning out conversion workers."""
-    from dsfforza.build import fm4_dlc, forza_roster, handling_dsf, host_select
+    from dsfforza.build import fm4_dlc, forza_roster, handling_dsf, host_select, port_car
     from dsfforza.convert import engine_sound, glass
     from dsfforza.game import gui_assets
 
@@ -609,7 +791,7 @@ def prewarm(
     game = Path(game_dir)
     dsf = game / "Install" / "dngvehicles.sp"
     runtime = configure_runtime(game, cache_dir)
-    isos, packages, _, _, notes = classify_forza_files(forza_files)
+    isos, packages, discs_info, _, notes = classify_forza_files(forza_files)
     timings: dict[str, float] = {}
     caches: list[str] = []
 
@@ -621,6 +803,17 @@ def prewarm(
             with contextlib.suppress(Exception):  # noqa: BLE001 - FM4 disc optional
                 fm4_dlc.merged_gamedb(isos, cache, valid_packs, log=notes.append)
         timings["game_data"] = round(time.time() - t0, 2)
+
+        disc_games = sorted({str(d["game"]).upper() for d in discs_info if d.get("game")})
+        if disc_games and isos:
+            t0 = time.time()
+            extracted_dash: list[str] = []
+            for game_name in disc_games:
+                if port_car.extract_dash_media(isos, game_name, cache) is not None:
+                    extracted_dash.append(f"{game_name.lower()}/dash_media")
+            if extracted_dash:
+                timings["dash_media"] = round(time.time() - t0, 2)
+                caches.extend(extracted_dash)
 
         if dsf.is_file():
             t0 = time.time()
@@ -710,34 +903,26 @@ def _render_car_images(
 ) -> tuple[dict[str, str | int | None], str, dict[str, bytes], bytes | None]:
     """Render badge, plate, emblem, and garage picture DDS + preview PNG for one car."""
     from dsfforza.build import dsfcar
-    from dsfforza.formats import chnk, xds
+    from dsfforza.formats import xds
     from dsfforza.game import gui_assets
 
-    texts = gui_assets.car_texts([entry], isos)
-    t = texts[entry["media"]]
-    group = gui_assets.dsf_make(t["make"], t["model"])
     gui_sp = game_dir / "Install" / "gui.sp"
     fonts_path = game_dir / "media" / "Fonts.fchunk"
+    template = _RENDER_CACHE.get_template(gui_sp)
+    ui, ui_key = _RENDER_CACHE.get_ui(isos)
+    t = _RENDER_CACHE.get_car_text(entry, isos, ui_key)
+    group = gui_assets.dsf_make(t["make"], t["model"])
 
-    template: bytes | None = None
-    if gui_sp.is_file():
-        with gui_sp.open("rb") as stream:
-            template = gui_assets.find_picture(stream, chnk.read_chunk(stream, 0), "nissan_370z")
-
-    ui = gui_assets.ForzaUI.of(isos)
-    try:
-        logo_img = (
-            gui_assets.logo_image(ui, group.title())
-            or gui_assets.logo_image(ui, group)
-            or gui_assets.logo_image(ui, t["make"].title())
-            or gui_assets.logo_image(ui, t["make"])
-        )
-        badge_img = gui_assets.badge_glyph(logo_img or gui_assets.maker_badge(group))
-        plate_img = gui_assets.nameplate(t["model"])
-        plate_img.kind = "plate"
-        emblem_bytes, _ = gui_assets.emblem_dds(ui, template)
-    finally:
-        ui.close()
+    logo_img = (
+        _RENDER_CACHE.get_logo(ui, group.title())
+        or _RENDER_CACHE.get_logo(ui, group)
+        or _RENDER_CACHE.get_logo(ui, t["make"].title())
+        or _RENDER_CACHE.get_logo(ui, t["make"])
+    )
+    badge_img = gui_assets.badge_glyph(logo_img or gui_assets.maker_badge(group))
+    plate_img = gui_assets.nameplate(t["model"])
+    plate_img.kind = "plate"
+    emblem_bytes = _RENDER_CACHE.get_emblem(ui, ui_key, template, _RENDER_CACHE.template_key)
 
     images: dict[str, bytes] = {
         dsfcar.BADGE: xds.png_bytes(badge_img.w, badge_img.h, bytearray(badge_img.px)),
@@ -748,11 +933,10 @@ def _render_car_images(
 
     preview_png: bytes | None = None
     if render_picture and gui_sp.is_file() and fonts_path.is_file():
-        backdrop = gui_assets.vanilla_backdrop(gui_sp, jobs=1)
+        backdrop = _RENDER_CACHE.get_backdrop(gui_sp, dsf, fonts_path)
         locale_eng = game_dir / "Locale" / "English" / "global.fchunk"
-        strings = gui_assets.read_strings(locale_eng) if locale_eng.is_file() else {}
-        makes, models = gui_assets.vanilla_codes(strings)
-        font_sheet, font_records = gui_assets.glyph_images(fonts_path)
+        makes, models = _RENDER_CACHE.get_vanilla_codes(locale_eng)
+        font_sheet, font_records = _RENDER_CACHE.get_fonts(fonts_path)
 
         pic_badge = (
             gui_assets.vanilla_glyph(font_sheet, font_records, makes[group][0], "badge") if group in makes else None

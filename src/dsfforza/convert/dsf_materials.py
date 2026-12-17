@@ -2124,7 +2124,12 @@ class Texturing:
             if is_blur_disc(sub) or role not in TYRE_SWATCH_RED:
                 return None
             grey = float(_srgb_decode(np.array(TYRE_SWATCH_RED[role] / 255.0)))
-            return lambda _k, wts: np.full((len(wts), 3), grey)
+
+            def const_colours(_k, wts):
+                return np.full((len(wts), 3), grey)
+
+            const_colours.batch = const_colours
+            return const_colours
         linear = self._wheel_linear()
         th, tw = linear.shape[:2]
         pool = section.vertices_for(sub)
@@ -2136,6 +2141,15 @@ class Texturing:
             y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
             return linear[y, x]
 
+        def colours_batch(ks, wts):
+            s = sources[ks]
+            u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
+            v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
+            x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
+            y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
+            return linear[y, x]
+
+        colours.batch = colours_batch
         return colours
 
     def _wheel_linear(self) -> np.ndarray:
