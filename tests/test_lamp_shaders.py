@@ -1329,9 +1329,10 @@ class TestReviewFixes(unittest.TestCase):
             front_uv[:, :4] = True
             t._front_lights_uv = front_uv
 
-            rear_main, rear_split = t._native_rear_lamp_glow(arr_baked)
+            rear_main, rear_splits = t._native_rear_lamp_glow(arr_baked)
             self.assertIsNotNone(rear_main)
-            self.assertIsNotNone(rear_split)
+            self.assertIn(fm.LIGHTS_REAR, rear_splits)
+            rear_split = rear_splits[fm.LIGHTS_REAR]
             # Uses unmodified raw A=200 (NOT baked A=140!)
             expected_fh1 = (1.0 / ls.DSF_BRAKE_RED_LIN) * (200.0 / 255.0) * 255.0
             np.testing.assert_allclose(rear_main[8, 6], expected_fh1, atol=1e-4)
@@ -1389,6 +1390,81 @@ class TestReviewFixes(unittest.TestCase):
                 min(1.0, (ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN) * float(dm._pwl_lin_lut()[186])) * 255.0
             )
             np.testing.assert_allclose(glow_fm4[8, 4], expected_fm4, atol=1e-4)
+
+    def test_rear_bucket_scale_separation_per_family_mul_mask_and_plane_z(self) -> None:
+        """Incompatible rear emitter scales split cleanly, mul_mask stays per family, and small tris project."""
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 16, 16
+        raw = bytes([186, 186, 186, 255] * (sw * sh))
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw)
+
+        # Incompatible scales sharing UVs split into separate buckets; identical scales share one bucket.
+        ex_ov = np.array([1, 2, 3], dtype=np.int64)
+        ey_ov = np.array([1, 1, 1], dtype=np.int64)
+        assigned = dm.Texturing._assign_rear_buckets(
+            [
+                ("bumperRa", "taillight2S", ex_ov, ey_ov),
+                ("bumperRa", "taillightst", ex_ov, ey_ov),
+                ("taillightR", "taillight2S", ex_ov, ey_ov),
+            ],
+            np.zeros((sh, sw), dtype=bool),
+            {},
+            sh,
+            sw,
+        )
+        self.assertNotIn(("bumperRa", "taillight2S"), assigned)
+        self.assertNotIn(("taillightR", "taillight2S"), assigned)
+        self.assertEqual(assigned[("bumperRa", "taillightst")], fm.LIGHTS_REAR)
+
+        # Per-family _native_mul_mask isolates RGB coverage across fm.LIGHTS vs fm.LIGHTS_REAR.
+        t_cov = dm.Texturing(Path(), native_optics=True)
+        t_cov.atlases = _Atlases()
+        t_cov.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
+        t_cov.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        pa = [(0.0, 0.0, 1.9), (0.05, 0.0, 1.9), (0.05, 0.05, 1.9), (0.0, 0.05, 1.9)]
+        pb = [(0.10, 0.0, 1.9), (0.15, 0.0, 1.9), (0.15, 0.05, 1.9), (0.10, 0.05, 1.9)]
+        pl = [(0.0, 0.0, 2.0), (0.05, 0.0, 2.0), (0.05, 0.05, 2.0), (0.0, 0.05, 2.0)]
+        uv_sh = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
+        t_cov.lamp_tris = [
+            (1, [pa[0], pa[1], pa[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
+            (1, [pa[0], pa[2], pa[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
+            (1, [pb[0], pb[1], pb[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("bumperRa", "reverse_light"), fm.LIGHTS),
+            (1, [pb[0], pb[2], pb[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("bumperRa", "reverse_light"), fm.LIGHTS),
+        ]
+        t_cov.native_lens_tris = [
+            (1, [pl[0], pl[1], pl[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], 0, 99),
+            (1, [pl[0], pl[2], pl[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], 0, 99),
+        ]
+        m_rear = t_cov._native_mul_mask(fm.LIGHTS_REAR)
+        self.assertIsNotNone(m_rear)
+        self.assertTrue(bool(m_rear[8, 4]))
+        self.assertIsNone(t_cov._native_mul_mask(fm.LIGHTS))
+
+        # Small triangles (area ~ 5e-7 m^2 >> 1e-9 * step^2) use plane-z projection, not texel depth.
+        small_tri = np.array([[[0.0, 0.0, 1.0], [1e-3, 0.0, 1.002], [0.0, 5e-4, 1.0]]], dtype=np.float64)
+        z_proj = dm.Texturing._cell_plane_z(
+            small_tri,
+            np.array([0]),
+            np.array([[2e-4, 1e-4, 1.0004]]),
+            np.array([8e-4]),
+            np.array([1e-4]),
+            dm.VISIBLE_STEP,
+        )
+        np.testing.assert_allclose(z_proj[0], 1.0016, atol=1e-7)
 
 
 if __name__ == "__main__":

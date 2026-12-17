@@ -928,10 +928,15 @@ def scaled_family(family: str, scale: float) -> str:
     return family if scale == 1.0 else f"{family}{SCALED_SEP}{scale_key(scale)}"
 
 
+def is_lights_rear(family: str | None) -> bool:
+    """Whether `family` is a split rear-red LIGHTS virtual family (lights#rear or lights#rear#N)."""
+    return bool(family) and (family == LIGHTS_REAR or family.startswith(LIGHTS_REAR + "#"))
+
+
 def base_family(family: str | None) -> str | None:
     if not family:
         return family
-    if family in (LIGHTS_RAW, LIGHTS_REAR):
+    if family == LIGHTS_RAW or is_lights_rear(family):
         return LIGHTS
     return family.split(SCALED_SEP, 1)[0]
 
@@ -956,7 +961,7 @@ class AtlasCache:
             if family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
                 self._cache[family] = (width, height, bytearray(rgba))
-            elif family == LIGHTS_REAR:
+            elif is_lights_rear(family):
                 return self.get(LIGHTS)
             else:
                 base = base_family(family)
