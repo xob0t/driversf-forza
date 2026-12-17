@@ -1700,6 +1700,68 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         self.assertAlmostEqual(uv1_unlit[1], 0.01, places=2)
         self.assertAlmostEqual(s12_unlit[2], -0.2, places=2)
 
+    def test_uv1_field_filters_non_lamp_trims_and_unions_interior_local_materials(self) -> None:
+        """Broken-lamp UV1 pool keeps only s9.byte2 > 0 host lamp tris and exterior unions interior MACOs."""
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert.damage import host_cache
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        host_lights_mat = b"\xaa" * 8
+        paint_mat = forza2dsf.PAINT
+        pts = [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # lit lamp tri (broken-lamp tile)
+            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0]],  # unlit trim on Lights (clean texel)
+            [[0.2, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.0, 0.0]],  # shared paint tri
+        ]
+        meta = [
+            # Host Lights submodel defined in interior entry (is_loc=False on ext) with 1 lit + 1 unlit trim
+            (
+                [[[0.64, 0.35]] * 3, [[0.98, 0.01]] * 3],
+                [(0, 0), (0, 0)],
+                host_lights_mat,
+                False,
+                [True, False],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+            ),
+            # Shared paint submodel (lit_tri=None)
+            (
+                [[[0.10, 0.20]] * 3],
+                [(0, 0)],
+                paint_mat,
+                False,
+                None,
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+        ]
+        out = Uv1Field._build_uv1_tris(pts, meta, mask=2)
+        # Non-lamp trim triangle is skipped; lit lamp triangle is promoted to local=True; paint stays local=False
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0][3], host_lights_mat)
+        self.assertTrue(out[0][4])
+        self.assertAlmostEqual(out[0][1][0][0], 0.64)
+        self.assertEqual(out[1][3], paint_mat)
+        self.assertFalse(out[1][4])
+
+        # _entry_local unions interior MACOs into exterior (idx=1) when exterior holds no MACOs itself
+        def _fake_vehc(uid: bytes | None) -> chnk.Entry:
+            children = []
+            if uid is not None:
+                children.append(_container("MACO", [_leaf("MAHE", uid + b"\0" * 24)]))
+            return _container("VEHC", [_container("MDXN", [_container("DRSP", children)])])
+
+        e_full = _fake_vehc(b"\x11" * 8)
+        e_ext = _fake_vehc(None)
+        e_int = _fake_vehc(host_lights_mat)
+        buf = io.BytesIO()
+        entries = [e_full, e_ext, e_int]
+        self.assertEqual(host_cache._entry_local(buf, entries, 0), {b"\x11" * 8})
+        self.assertEqual(host_cache._entry_local(buf, entries, 1), {host_lights_mat})
+        self.assertEqual(host_cache._entry_local(buf, entries, 2), {host_lights_mat})
+
 
 if __name__ == "__main__":
     unittest.main()
