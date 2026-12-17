@@ -2217,3 +2217,96 @@ def test_sample_subsection_rgb_handles_non_finite_uv_transforms_and_coords():
         "interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=bad_verts, subsections=[sub_partial]
     )
     assert cg._sample_subsection_rgb(sec_partial, sub_partial, atlases, fm.classify_cockpit) == (220.0, 40.0, 30.0)
+
+
+def test_wood_swatch_and_fallback_flat_colours_never_keyerror():
+    # Regression (MIN_Clubman_11): cockpit_wood (FH1 0xac154 / FM4 0x2d740) samples
+    # CockpitWoodSampler (wood.xds), never interior_LOD0 or nodamage_LOD0. When its UVs
+    # stayed inside [0, 1] (swatch on MIN_Clubman_11, textured on 7 other cars), it skipped
+    # flat_map, then an unplanned chase_whole copy hit t.material() == fm.TRIM ->
+    # flat_colour("wood") = (84, 48, 26, 255) -> KeyError in Texturing.solid_uv().
+    import numpy as np
+
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit import geometry as cg
+    from dsfforza.convert.cockpit import interior as ci
+
+    assert cg.FORCE_FLAT.match("wood")
+    assert cg.FORCE_FLAT.match("WOOD")
+
+    uvs = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+    verts = [carbin.Vertex((u, v, 0.0), (u, v), (0.0, 0.0), (0.0, 0.0, 1.0)) for u, v in uvs]
+    swatch_tf = (0.16614, 0.00046, 0.01695, 0.00019) * 2
+    tex_tf = (0.0146, 0.9791, 0.2942, 0.4880) * 2
+    sub_wood_swatch = carbin.SubSection("wood", 0, 4, swatch_tf, [0, 1, 2, 0, 2, 3])
+    sub_wood_tex = carbin.SubSection("wood", 0, 4, tex_tf, [0, 1, 2, 0, 2, 3])
+    # Unplanned copy with a distinct Python object id (as chase_whole holds after cull_sections)
+    sub_wood_chase = carbin.SubSection("wood", 0, 4, swatch_tf, [0, 1, 2, 0, 2, 3])
+    # Non-FORCE_FLAT technique whose flat_colour() is non-FLAT_DEFAULT (matches r"wood")
+    sub_wood_variant = carbin.SubSection("custom_wood", 0, 4, swatch_tf, [0, 1, 2, 0, 2, 3])
+
+    sec_head = carbin.Section(
+        "interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=verts, subsections=[sub_wood_swatch, sub_wood_tex]
+    )
+    sec_chase = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=verts,
+        subsections=[sub_wood_chase, sub_wood_variant],
+    )
+
+    flat_map, fallback_colours = ci._collect_flat_colours(
+        [sec_head],
+        [],
+        [sec_chase],
+        shell_ids=set(),
+        used_shell_lods=set(),
+        outside=lambda _s: False,
+        classifier=fm.classify_cockpit,
+        families=(fm.NODAMAGE, fm.INTERIOR),
+        atlases=None,
+        car_settings={},
+        car_colours={},
+        wood_rgb=None,
+    )
+    wood_rgba = (84, 48, 26, 255)
+    assert flat_map[("interior", 0, "wood", swatch_tf)] == wood_rgba
+    assert flat_map[("interior", 0, "wood", tex_tf)] == wood_rgba
+    # Non-FORCE_FLAT swatch outside flat_map still registers its fallback colour in fallback_colours
+    assert ("interior", 0, "custom_wood", swatch_tf) not in flat_map
+    assert wood_rgba in fallback_colours
+    assert cg.FLAT_DEFAULT in fallback_colours
+
+    solids = {("flat",) + c: (0.25, 0.75) for c in set(flat_map.values()) | fallback_colours}
+
+    class FakeTexturing:
+        def material(self, _s, _sub):
+            return fm.TRIM
+
+        def submaterial(self, s, sub):
+            return fm.resolve(s, sub, fm.classify_cockpit)
+
+        def _uses_atlas(self, m):
+            return m.family in (fm.NODAMAGE, fm.INTERIOR)
+
+        def solid_uv(self, key):
+            return solids[key]
+
+    mats = ci.InteriorMaterials(
+        textured=b"T" * 8, needles=None, texture=b"X" * 8, shared={}, layout={}, needle_part=None, cabin_part=0
+    )
+    inner = ci.CockpitBinding(FakeTexturing(), mats, (0.0, 0.0), flat_map=flat_map)
+    cb = chase.ChaseBinding(inner, {})
+    raw_batch = np.zeros((2, 3, 2), dtype=np.float64)
+    k_arr = np.arange(2, dtype=np.int32)
+    for sub in (sub_wood_chase, sub_wood_variant):
+        assert cb.material(sec_chase, sub, mats.shared) == mats.textured
+        _, suv, _, tags = cb.sub_uv_batch(sec_chase, sub, k_arr, raw_batch)
+        assert suv == (0.25, 0.75) and tags == (("flat",) + wood_rgba,)
+        fn = cb.sub_uv_fn(sec_chase, sub)
+        uv_out, tag = fn(0, [(0.0, 0.0)] * 3)
+        assert uv_out == [(0.25, 0.75)] * 3 and tag == ("flat",) + wood_rgba
+        uv_out2, tag2 = cb.triangle_uvs(sec_chase, sub, 0, [(0.0, 0.0)] * 3)
+        assert uv_out2 == [(0.25, 0.75)] * 3 and tag2 == ("flat",) + wood_rgba

@@ -335,6 +335,70 @@ def _load_wood_rgb(car_folder) -> tuple[float, float, float] | None:
     return (float(mean[0]), float(mean[1]), float(mean[2]))
 
 
+def _collect_flat_colours(
+    sections,
+    shell,
+    chase_whole,
+    *,
+    shell_ids: set[int],
+    used_shell_lods: set[int],
+    outside,
+    classifier,
+    families: tuple[str, ...],
+    atlases,
+    car_settings: dict,
+    car_colours: dict,
+    wood_rgb: tuple[float, float, float] | None,
+) -> tuple[dict[tuple, tuple[int, int, int, int]], set[tuple[int, int, int, int]]]:
+    """Precompute Forza-derived flat colours for every subsection that may draw flat
+    (FORCE_FLAT, borrowed section.flat, tiling trims, or subsections outside the
+    planned atlas families), keyed by (name, lod, material, uv_transform) so coarser
+    shell LODs never alias finer LODs. Also collects every fallback colour
+    `CockpitBinding._flat_colour` can return for subsections outside `flat_map` so
+    `Texturing.solid_uv(("flat",) + colour)` can never raise KeyError."""
+    flat_map: dict[tuple, tuple[int, int, int, int]] = {}
+    fallback_colours: set[tuple[int, int, int, int]] = {FLAT_DEFAULT}
+    for s in (*sections, *shell, *chase_whole):
+        is_shell = id(s) in shell_ids
+        is_out = outside(s)
+        sub_cls = fm.classify if is_shell else classifier
+        want_lods = used_shell_lods if is_shell else {0}
+        for sub in s.subsections:
+            if sub.lod not in want_lods or not sub.triangles():
+                continue
+            low = sub.material.lower()
+            if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):
+                continue
+            key = (s.name, sub.lod, sub.material, sub.uv_transform)
+            if key in flat_map:
+                continue
+            m = fm.resolve(s, sub, sub_cls)
+            if m.role in (fm.PAINT, fm.GLASS, fm.SKIP) or (
+                (is_out or m.kind == "tiling") and fm.classify(sub.material)[0] == fm.CHROME
+            ):
+                continue
+            if (
+                FORCE_FLAT.match(sub.material)
+                or getattr(s, "flat", False)
+                or m.kind == "tiling"
+                or m.role == fm.TRIM
+                or m.family not in families
+            ):
+                flat_map[key] = derived_flat_colour(
+                    s,
+                    sub,
+                    atlases,
+                    car_settings,
+                    car_colours,
+                    outside=is_out,
+                    classifier=sub_cls,
+                    wood_rgb=wood_rgb,
+                )
+            else:
+                fallback_colours.add(flat_colour(sub.material))
+    return flat_map, fallback_colours
+
+
 def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     if getattr(sub, "needle_rgba", None) is not None:  # a dash scene's needle (dash_needles)
         return sub.needle_rgba
@@ -507,55 +571,24 @@ def convert_interior(
         max((l for l in shell_lods if l <= sl), default=shell_lods[0] if shell_lods else 0) for _, sl in ladder
     }
 
-    # Precompute Forza-derived flat colours for every subsection that may draw flat
-    # (FORCE_FLAT, borrowed section.flat, tiling trims, or selected-LOD shell subsections
-    # outside the planned LOD-0 atlas), keyed by (name, lod, material, uv_transform) so
-    # coarser shell LODs never alias finer LODs.
     car_settings = fm.shader_settings(car.folder)
     car_colours = parse_shader_colours(car.folder)
     wood_rgb = _load_wood_rgb(car.folder)
-    flat_map: dict[tuple, tuple[int, int, int, int]] = {}
-    for s in (*sections, *shell, *chase_whole):
-        is_shell = id(s) in shell_ids
-        is_out = outside(s)
-        sub_cls = fm.classify if is_shell else classifier
-        for sub in s.subsections:
-            if is_shell:
-                if sub.lod not in used_shell_lods:
-                    continue
-            elif sub.lod != 0:
-                continue
-            if not sub.triangles():
-                continue
-            low = sub.material.lower()
-            if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):
-                continue
-            key = (s.name, sub.lod, sub.material, sub.uv_transform)
-            if key in flat_map:
-                continue
-            m = fm.resolve(s, sub, sub_cls)
-            if m.role in (fm.PAINT, fm.GLASS, fm.SKIP):
-                continue
-            if (is_out or m.kind == "tiling") and fm.classify(sub.material)[0] == fm.CHROME:
-                continue
-            if (
-                FORCE_FLAT.match(sub.material)
-                or getattr(s, "flat", False)
-                or m.kind == "tiling"
-                or m.role == fm.TRIM
-                or m.family not in families
-            ):
-                flat_map[key] = derived_flat_colour(
-                    s,
-                    sub,
-                    atlases,
-                    car_settings,
-                    car_colours,
-                    outside=is_out,
-                    classifier=sub_cls,
-                    wood_rgb=wood_rgb,
-                )
-    for colour in set(flat_map.values()) | {FLAT_DEFAULT}:
+    flat_map, fallback_colours = _collect_flat_colours(
+        sections,
+        shell,
+        chase_whole,
+        shell_ids=shell_ids,
+        used_shell_lods=used_shell_lods,
+        outside=outside,
+        classifier=classifier,
+        families=families,
+        atlases=atlases,
+        car_settings=car_settings,
+        car_colours=car_colours,
+        wood_rgb=wood_rgb,
+    )
+    for colour in set(flat_map.values()) | fallback_colours:
         needle_colours[("flat",) + colour] = colour
     # Precompute loop-invariant digital-dash texture/geometry once across ladder attempts.
     digital_pre = None

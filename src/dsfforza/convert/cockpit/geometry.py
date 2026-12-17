@@ -183,9 +183,12 @@ GRILLE_TEXEL_LIN: dict[str, tuple[float, float, float]] = {
 # Detail techniques whose UVs run along thin strips or noise tiles of the
 # atlas (stitching lines, mottled plastic): at the cockpit atlas's scale they
 # smear into neighbouring cells (white blocks on the Raptor's wheel, a
-# speckled band under the M5's cluster). Drawn flat in their derived Forza colour.
+# speckled band under the M5's cluster). Also `wood` (cockpit_wood, FH1 0xac154 /
+# FM4 0x2d740: samples CockpitWoodSampler = wood.xds, never interior_LOD0 or
+# nodamage_LOD0, even when its UVs stay inside [0, 1]). Drawn flat in their
+# derived Forza colour.
 FORCE_FLAT = re.compile(
-    r"^(mottled|bump_stitching|stitching|dsf_dial_display|dsf_dial_bezel)$",
+    r"^(mottled|bump_stitching|stitching|wood|dsf_dial_display|dsf_dial_bezel)$",
     re.I,
 )
 DASHBOARD_INSTRUMENT = 0x75FAD367  # VDCL name hash of the needle buffers' semantic 8 (u, v, gauge id, 0)
