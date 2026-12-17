@@ -4,243 +4,298 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Driver: San Francisco — Forza Car Builder</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ffb830' d='M9 5h23L22 27H0l6-13h9l-3 6h5l4-8H6Z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
+    <svg width="0" height="0" class="symbols" aria-hidden="true">
+      <defs>
+        <symbol id="folder" viewBox="0 0 24 24">
+          <path d="M3 18V5a1 1 0 0 1 1-1h5l3 3h7a1 1 0 0 1 1 1v2M3 19l3-8h16l-3 9H4Z"/>
+        </symbol>
+        <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+        <symbol id="zip" viewBox="0 0 24 24">
+          <path d="M5 3h10l4 4v14H5zM10 3v3h3v3h-3v3h3M10 15h3v3h-3z"/>
+        </symbol>
+        <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+        <symbol id="lock" viewBox="0 0 24 24">
+          <rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>
+        </symbol>
+      </defs>
+    </svg>
     <header class="topbar">
-      <div class="topbar-inner">
-        <div class="brand">
-          <div class="brand-mark" aria-hidden="true">SF</div>
-          <div>
-            <h1>Driver: San Francisco &mdash; Forza Car Builder</h1>
-            <p class="subtitle">
-              Convert Xbox 360 Forza (FH1 / FM4 / DLC) cars directly in your browser. Your game files and discs never leave your PC.
-            </p>
-          </div>
-        </div>
-        <div class="telemetry">
-          <span class="pill" id="pill-builder" title="Converter builder version">Builder: loading&hellip;</span>
-          <span class="pill pill-muted" id="pill-pyodide" title="Pyodide WASM Python runtime">Pyodide: idle</span>
-          <span class="pill pill-muted" id="pill-accel" title="C++17 WASM accelerator">Accel: &mdash;</span>
-          <span class="pill pill-muted" id="pill-xma" title="WASM XMA2/FSB4 engine sound decoder">XMA2: &mdash;</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-cache" title="Clear browser OPFS cache">
-            Clear Cache
-          </button>
-        </div>
+      <div class="brand">
+        <svg viewBox="0 0 58 30" width="52" aria-hidden="true" fill="currentColor">
+          <path d="M15 2h32q12 0 7 10l-4 9q-3 7-12 7H11l8-16h11l-4 8h12l5-10H11Z"/>
+          <path d="M8 12h7L7 28H0Z"/>
+        </svg>
+        <div>Driver <span>San Francisco</span></div>
       </div>
+      <div class="telemetry">
+        <span id="pill-builder">Builder</span>
+        <span id="pill-pyodide" class="dot" title="Idle">Pyodide</span>
+        <span id="pill-accel" class="dot" title="Idle">Accel</span>
+        <span id="pill-xma" class="dot" title="Idle">XMA2</span>
+      </div>
+      <details class="menu">
+        <summary aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true">
+            <path d="m10 2-.7 2.3-2 1.2-2.4-.6-2 3.5 1.7 1.9v3.4l-1.7 1.9 2 3.5 2.4-.6 2 1.2L10 22h4l.7-2.3 2-1.2 2.4.6 2-3.5-1.7-1.9v-3.4l1.7-1.9-2-3.5-2.4.6-2-1.2L14 2Z"/>
+            <circle cx="12" cy="12" r="3.4"/>
+          </svg>
+        </summary>
+        <div class="popup">
+          <strong>Browser storage</strong>
+          <p>Clear cached game data to rebuild it on the next scan. Installed cars stay in place.</p>
+          <button id="btn-clear-cache">Clear cache</button>
+        </div>
+      </details>
     </header>
 
-    <main class="container">
-      <!-- Global notice / error banner -->
-      <div id="global-banner" class="banner hidden" role="status"></div>
+    <main>
+      <div id="global-banner" class="hidden" role="status"></div>
+      <div id="picker-fallback" class="hidden" role="alert"></div>
+      <input type="file" id="input-readonly-game" webkitdirectory directory multiple hidden />
+      <input type="file" id="input-forza-files" multiple hidden />
 
-      <!-- Step 1: Game Folder & Forza Sources -->
-      <section class="card" aria-labelledby="sec-sources">
-        <div class="card-header">
-          <div>
-            <span class="step-tag">Step 1</span>
-            <h2 id="sec-sources">Game Folder &amp; Forza Sources</h2>
-          </div>
-          <div class="header-actions">
-            <span class="mode-badge hidden" id="mode-badge"></span>
-          </div>
+      <section id="welcome">
+        <!-- San Francisco at dusk. -->
+        <svg class="panorama" viewBox="0 0 1200 292" aria-hidden="true">
+          <defs>
+            <radialGradient id="dusk" cx=".51" cy=".63" r=".51">
+              <stop stop-color="#da8639"/><stop offset=".45" stop-color="#633d26"/>
+              <stop offset=".8" stop-color="#271f19"/><stop offset="1" stop-color="#101112"/>
+            </radialGradient>
+            <linearGradient id="sunset" x2="0" y2="1">
+              <stop stop-color="#ffcc71"/><stop offset="1" stop-color="#d85817"/>
+            </linearGradient>
+            <linearGradient id="bay" x2="0" y2="1">
+              <stop stop-color="#694028"/><stop offset=".65" stop-color="#231e1a"/><stop offset="1" stop-color="#101112"/>
+            </linearGradient>
+            <linearGradient id="reflection" x2="0" y2="1">
+              <stop stop-color="#ffa637"/><stop offset="1" stop-color="#f98d18" stop-opacity="0"/>
+            </linearGradient>
+            <pattern id="waves" width="69" height="15" patternUnits="userSpaceOnUse">
+              <path stroke="#101112" d="M0 1h27m10 2h32M3 6h40m8 1h2M21 10h47M7 13h8" opacity=".48"/>
+            </pattern>
+            <pattern id="windows" width="8" height="9" patternUnits="userSpaceOnUse">
+              <path stroke="#d49754" d="M1 1h2m1 4h1" opacity=".45"/>
+            </pattern>
+            <pattern id="cables" width="11" height="150" patternUnits="userSpaceOnUse">
+              <path stroke="#221c18" d="M1 0v150"/>
+            </pattern>
+            <g id="tower" fill="#1b1716">
+              <path d="M0 175 3 0h7l2 175zm31 0L33 0h7l3 175Z"/>
+              <path d="M8 4h27v7H8zm0 23h27v7H8zm0 24h27v7H8zm0 25h27v7H8zm0 27h27v7H8z"/>
+              <path stroke="#b66e39" d="M3 1 0 152M33 2l-1 112"/>
+              <path stroke="#ff9853" stroke-width="2" d="M5 0h3m27 0h3"/>
+            </g>
+          </defs>
+          <path fill="url(#dusk)" d="M0 0h1200v292H0Z"/>
+          <circle cx="628" cy="135" r="93" fill="url(#sunset)"/>
+          <path fill="#64351f" opacity=".46" d="m252 83 287-3 55 3zm118 11 207-4 94 4zm265-25 134-5 101 5zm-7 36 258-6 85 6z"/>
+          <path fill="#40291f" d="m0 104 151 15 64-13 73 16 67-5 70 13 63-7 47 25 105 7 69-20 106 7 121-34 264 40v95H0Z"/>
+          <path fill="#2c201c" d="m0 172 189-34 83-4 58 17 92-6 63 18 107 9 109-9 90-17 93-28 93 16 223-3v107H0Z"/>
+          <!-- Bridge, fog and waterfront -->
+          <g transform="translate(116 -10) scale(.82 1.07)">
+          <path d="M44 138Q193 138 297 38Q457 225 598 90Q637 133 715 147V159L44 149Z" fill="url(#cables)"/>
+          <path fill="none" stroke="#251b16" stroke-width="2" d="M44 138Q193 138 297 38Q457 225 598 90Q637 133 715 147M52 136Q163 136 271 38Q439 224 580 90Q623 135 712 148"/>
+          <use href="#tower" transform="translate(263 33)"/>
+          <use href="#tower" transform="translate(575 88) scale(.53)"/>
+          <path fill="#181617" d="m0 149 724 10v5L0 161Z"/>
+          <path stroke="#eea44f" stroke-dasharray="2 11" d="m40 149 679 9"/>
+          </g>
+          <defs><path id="skyline" d="M654 195v-43h34v-9h8v-21h16v14h8v-26h17v-5h7v5h6v47h5v-30h12l14-64 9 64h7v-14h12v25h7V92h20v-8h6v9h7v51h9v-27h15v-17h10v-5h9v6h7v39h9v-16h9v-8h23v15h19v-27h19v39h10v-25h27v17h20v-6h18v18h54v48Z"/></defs>
+          <use href="#skyline" fill="#1b1818"/>
+          <use href="#skyline" fill="url(#windows)"/>
+          <path fill="#181716" d="M0 176 187 149 238 159 336 182 390 178 530 194 642 179 710 183 790 160 840 173 920 154 1022 172 1120 119 1200 110V234H0Z"/>
+          <path fill="url(#bay)" d="M0 188H1200V290H0Z"/>
+          <path fill="url(#reflection)" d="m547 189 162 1-39 3 48 1-9 4-31 1 10 3-51 2 86 1-7 3-29 2 6 2-59 2 80 2-22 2 63 3-160 3 91 3-21 2 41 2-46 4 23 1 34 4-154 3 58 2-96 4 146 6-76 6 43 8-126-11 14-6-45-6 47-6-22-4 56-4-92-5 41-4-15-4 64-3-96-5 28-3-17-2 31-2-15-2 54-2-71-4 49-1Z"/>
+          <path fill="url(#waves)" d="M0 188H1200V290H0Z"/>
+          <path fill="#171616" d="m0 199 230 2 115 8 80-1 57 6-215 7 183 11-450 4zm1200 3-148-4-173 7-99 2 73 4-66 12 413-9Z"/>
+          <path fill="#101112" d="M0 142 183 153 240 172 269 173 283 185 350 192 394 207 410 220 432 223 480 248 620 277 714 256 811 230 938 213 1053 169 1200 138V292H0Z"/>
+          <path fill="#161616" d="M322 174h55v10h-55zm262-18h24v25h-24zm-4 20h33v7h-33z"/>
+          <path stroke="#ffb351" stroke-dasharray="2 9 1 5 3 31" d="M329 180h130m222 3h285m-190-4h116m-174 18h98m-451 3h116"/>
+          <path stroke="#291e18" stroke-width="2" fill="none" d="m668 79 6 3 5-5m7 17 5 2 4-4m-51-6 4 1 4-3"/>
+        </svg>
+        <h1>Forza Car Builder</h1>
+        <p class="intro">Bring cars from Forza Horizon and Motorsport 4 to Driver: San Francisco.</p>
+        <button id="btn-open-game" class="primary" data-open-game>
+          <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
+          Open Driver: San Francisco Folder
+        </button>
+        <div class="alternate">
+          <button class="link" data-readonly title="For Firefox, Safari or protected game folders such as Program Files (x86)">
+            <svg class="icon" aria-hidden="true"><use href="#zip"/></svg>Read-only / ZIP export
+          </button>
+          <button class="link" data-add-files>
+            <svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza files
+          </button>
         </div>
+        <div id="pending-files" role="status"></div>
+        <ol class="steps">
+          <li>
+            <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
+            <div><span>01</span>Pick your DSF folder</div>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m3 10 3-6h12l3 6v9h-3v-2H6v2H3zM3 10h18M2 8l2 1m18-1-2 1M6 13h2m8 0h2"/>
+            </svg>
+            <div><span>02</span>Choose your Forza cars</div>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 22V3m0 1q4-3 8-1t8 0v11q-4 2-8 0t-8 1"/>
+              <path fill="currentColor" stroke="none" d="M4 4l5-2v5l-5 2zm5 3h5v6l-5-1zm5-3h6v5h-6z"/>
+            </svg>
+            <div><span>03</span>Build &amp; drive</div>
+          </li>
+        </ol>
+        <p class="tip">Forza <code>.iso</code> and DLC files in <code>dsfcars\sources\</code> are detected automatically. You can also add files from another drive.</p>
+        <p class="privacy"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>Runs locally in your browser · Files never leave your PC</p>
+      </section>
 
-        <div class="source-controls">
-          <button type="button" class="btn btn-primary" id="btn-open-game">
-            Open Driver: San Francisco Folder
-          </button>
-          <label class="btn btn-secondary file-btn" id="lbl-readonly-game" title="Fallback for Firefox, Safari, or protected Program Files folders">
-            Open Read-Only Folder (ZIP Export)
-            <input type="file" id="input-readonly-game" webkitdirectory directory multiple hidden />
-          </label>
-          <button type="button" class="btn btn-secondary" id="btn-add-forza-dir" disabled>
-            Add External Forza Folder
-          </button>
-          <label class="btn btn-secondary file-btn" id="lbl-add-forza-files">
-            Add Forza Files (ISO / DLC)
-            <input type="file" id="input-forza-files" multiple hidden />
-          </label>
-          <button type="button" class="btn btn-accent hidden" id="btn-rescan">
-            Scan / Refresh Roster
-          </button>
-        </div>
-
-        <div id="picker-fallback" class="banner banner-warn hidden"></div>
-
-        <div class="sources-grid">
-          <div class="source-box">
-            <h3>Selected Game Folder</h3>
-            <p id="game-folder-summary" class="muted">
-              No folder selected yet. Pick your Driver: San Francisco 1.04 folder (the one containing <code>Driver.exe</code>).
-            </p>
-            <p class="hint">
-              Forza <code>.iso</code> discs and FM4 DLC packs inside <code>dsfcars\sources\</code>, <code>assets\</code>, or the game root are detected automatically. Keep them on another drive? Use <strong>Add External Forza Folder</strong>.
-            </p>
+      <section id="workspace" hidden>
+        <div class="connections">
+          <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>
+          <div class="location">
+            <strong id="game-folder-summary"></strong>
+            <div id="mode-badge"></div>
           </div>
-          <div class="source-box">
-            <div class="source-box-head">
-              <h3>Detected Forza Sources (<span id="forza-count">0</span>)</h3>
-              <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-forza">Clear External</button>
+          <details class="menu" id="sources">
+            <summary>
+              <span id="source-chips"></span>
+              <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+            </summary>
+            <div class="popup">
+              <strong>Forza files (<span id="forza-count"></span>)</strong>
+              <ul id="forza-list"></ul>
+              <button id="btn-clear-forza">Clear external files</button>
             </div>
-            <ul id="forza-list" class="source-list">
-              <li class="muted">No Forza discs or DLC packs detected yet.</li>
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      <!-- Step 2: Runtime & Game Integrity Checklist -->
-      <section class="card hidden" id="section-checklist" aria-labelledby="sec-checklist">
-        <div class="card-header">
-          <div>
-            <span class="step-tag">Step 2</span>
-            <h2 id="sec-checklist">Runtime &amp; Game Integrity Checklist</h2>
-          </div>
-          <div class="header-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-install-text-runtime">
-              Install / Update Lua &amp; INI
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-recheck">
-              Re-check
+          </details>
+          <div class="controls">
+            <details class="menu">
+              <summary class="button"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Add Forza</summary>
+              <div class="popup">
+                <button id="btn-add-forza-dir">Add folder</button>
+                <button data-add-files>Add files (ISO / DLC)</button>
+              </div>
+            </details>
+            <details class="menu">
+              <summary class="button">Switch folder<svg class="icon" aria-hidden="true"><use href="#down"/></svg></summary>
+              <div class="popup">
+                <button data-open-game>Direct install</button>
+                <button data-readonly>Read-only / ZIP export</button>
+              </div>
+            </details>
+            <button id="btn-rescan" title="Rescan sources and installed cars" aria-label="Rescan">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg>
             </button>
           </div>
         </div>
-        <p class="hint">
-          Verified locally in your browser via SHA-256 and binary capability scan. Drop downloaded <code>.asi</code>/<code>.dll</code> files into the game folder and switch back to this tab &mdash; the checklist refreshes automatically.
-        </p>
-        <div id="checklist-grid" class="checklist-grid"></div>
-      </section>
-
-      <!-- Step 3: Roster Browser & Installed Car Manager -->
-      <section class="card hidden" id="section-roster" aria-labelledby="sec-roster">
-        <div class="card-header">
-          <div>
-            <span class="step-tag">Step 3</span>
-            <h2 id="sec-roster">Forza Roster &amp; Installed Cars</h2>
+        <details id="section-checklist">
+          <summary>
+            <span id="runtime-status" class="dot">Checking runtime…</span>
+            <svg class="icon" aria-hidden="true"><use href="#down"/></svg>
+          </summary>
+          <div class="runtime-actions">
+            <span id="check-hint"></span>
+            <button id="btn-install-text-runtime">Install Lua &amp; INI</button>
+            <button id="btn-recheck">Re-check</button>
           </div>
-          <div class="roster-stats" id="roster-stats"></div>
+          <div id="checklist-grid"></div>
+        </details>
+        <div id="discover-progress" class="hidden" role="status">
+          <span class="spinner"></span><span id="discover-progress-text"></span>
         </div>
 
-        <div class="roster-toolbar">
-          <input
-            type="search"
-            id="filter-search"
-            class="input"
-            placeholder="Search make, model, media name, year..."
-            autocomplete="off"
-          />
-          <select id="filter-make" class="select" aria-label="Filter by make">
-            <option value="">All Makes</option>
-          </select>
-          <select id="filter-source" class="select" aria-label="Filter by source">
-            <option value="">All Sources</option>
-            <option value="FH1">FH1</option>
-            <option value="FM4">FM4</option>
-            <option value="DLC">DLC</option>
-          </select>
-          <select id="filter-status" class="select" aria-label="Filter by status">
-            <option value="">All Statuses</option>
-            <option value="not_installed">Not installed</option>
-            <option value="update_available">Update available</option>
-            <option value="installed">Installed (current)</option>
-            <option value="disabled">Disabled</option>
-          </select>
-        </div>
-
-        <div class="action-bar">
-          <div class="selection-buttons">
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-all">Select All</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-updates">Select Updates</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-filtered">Select Filtered</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-sel-clear">Clear</button>
-            <span class="muted" id="selected-count">0 selected</span>
+        <section id="section-build" class="hidden" aria-label="Build studio">
+          <div class="build-head">
+            <h2 id="build-title" tabindex="-1">Build studio</h2>
+            <span class="hidden" id="pill-wakelock"></span>
+            <button class="primary hidden" id="btn-download-overlay">Download overlay ZIP</button>
+            <button class="hidden" id="btn-cancel-build" aria-describedby="cancel-note">Cancel</button>
+            <button id="btn-garage">Back to garage</button>
           </div>
-
-          <div class="build-controls">
-            <label class="slider-control" for="worker-count" title="Parallel Pyodide Web Workers (each uses ~0.8-1.5 GB RAM)">
-              <span>Workers: <strong id="worker-count-val">2</strong></span>
-              <input type="range" id="worker-count" min="1" max="8" step="1" value="2" />
-            </label>
-            <button type="button" class="btn btn-primary" id="btn-build" disabled>
-              Build &amp; Install Selected (0)
-            </button>
+          <div class="progress-meta">
+            <strong id="build-count"></strong>
+            <span id="build-summary-text" role="status"></span>
+            <span id="build-eta-text"></span>
           </div>
-        </div>
+          <progress id="build-progress" aria-label="Cars processed" value="0" max="1"></progress>
+          <p id="cancel-note">Cancelling finishes active cars and keeps completed ones.</p>
+          <div id="worker-slots"></div>
+          <details id="log-panel">
+            <summary>Activity log <span id="log-count">0</span></summary>
+            <pre id="build-log"></pre>
+          </details>
+          <div id="build-feed"></div>
+        </section>
 
-        <div id="discover-progress" class="progress-inline hidden">
-          <span class="spinner" aria-hidden="true"></span>
-          <span id="discover-progress-text">Booting Pyodide...</span>
-        </div>
-
-        <div class="table-wrap">
-          <table class="roster-table">
+        <section id="section-roster">
+          <div class="garage-head">
+            <h2 tabindex="-1" id="garage-title">Garage</h2>
+            <span id="roster-stats"></span>
+            <button id="btn-results" hidden>Last build</button>
+          </div>
+          <div class="filters">
+            <div class="filter-row">
+              <div class="search">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+                <input type="search" id="filter-search" aria-label="Search cars" aria-keyshortcuts="/" placeholder="Search cars, years, IDs…" autocomplete="off" />
+                <kbd>/</kbd>
+                <button id="clear-search" class="link" aria-label="Clear search">×</button>
+              </div>
+              <select id="filter-make" aria-label="Filter by make"><option value="">All makes</option></select>
+              <div id="filter-source" role="group" aria-label="Filter by source">
+                <button data-value="FH1" aria-pressed="false">FH1</button>
+                <button data-value="FM4" aria-pressed="false">FM4</button>
+                <button data-value="DLC" aria-pressed="false">DLC</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <div id="filter-status" role="group" aria-label="Filter by status">
+                <button data-value="" aria-pressed="true">All <span></span></button>
+                <button data-value="not_installed">Not installed <span></span></button>
+                <button data-value="update_available">Updates <span></span></button>
+                <button data-value="installed">Installed <span></span></button>
+                <button data-value="disabled">Disabled <span></span></button>
+              </div>
+              <div class="selection">
+                <button class="link" id="btn-sel-all" hidden>Select all</button>
+                <button class="link" id="btn-sel-filtered">Select visible</button>
+                <button class="link" id="btn-sel-updates" title="Select all available updates, including disabled cars">Select updates</button>
+                <button class="link" data-clear>Clear</button>
+              </div>
+            </div>
+          </div>
+          <table aria-label="Cars">
             <thead>
               <tr>
-                <th class="col-check"><input type="checkbox" id="chk-head" aria-label="Toggle visible cars" /></th>
-                <th>Make</th>
-                <th>Model</th>
-                <th class="col-num">Year</th>
-                <th>Source</th>
-                <th>Status</th>
-                <th>Installed Builder</th>
-                <th class="col-num">Model ID</th>
-                <th class="col-actions">Actions</th>
+                <th><input type="checkbox" id="chk-head" aria-label="Toggle visible cars" /></th>
+                <th>Car</th><th>Year</th><th>Source</th><th>Status</th><th>Builder</th><th>Model ID</th><th>Actions</th>
               </tr>
             </thead>
-            <tbody id="roster-tbody">
-              <tr>
-                <td colspan="9" class="empty-cell">Open your game folder and Forza sources to discover cars.</td>
-              </tr>
-            </tbody>
+            <tbody id="roster-tbody"></tbody>
           </table>
-        </div>
-      </section>
-
-      <!-- Step 4: Live Build Queue & Results -->
-      <section class="card hidden" id="section-build" aria-labelledby="sec-build">
-        <div class="card-header">
-          <div>
-            <span class="step-tag">Build</span>
-            <h2 id="sec-build">Live Conversion &amp; Install</h2>
+          <div id="action-bar" hidden>
+            <div>
+              <strong id="selected-count" aria-live="polite"></strong>
+              <span id="estimate" title="Warm conversion estimate. The first build may take several extra minutes to prepare caches."></span>
+            </div>
+            <label title="Each worker uses about 0.8–1.5 GB of RAM">Workers
+              <select id="worker-count">
+                <option>1</option><option>2</option><option>3</option><option>4</option>
+                <option>5</option><option>6</option><option>7</option><option>8</option>
+              </select>
+            </label>
+            <button class="link" data-clear>Clear</button>
+            <button class="primary" id="btn-build" disabled>Build</button>
           </div>
-          <div class="header-actions">
-            <span class="pill pill-muted hidden" id="pill-wakelock">Wake Lock: off</span>
-            <button type="button" class="btn btn-accent hidden" id="btn-download-overlay">
-              Download dsfcars-overlay.zip
-            </button>
-            <button type="button" class="btn btn-danger btn-sm hidden" id="btn-cancel-build">
-              Cancel Build
-            </button>
-          </div>
-        </div>
-
-        <div class="progress-block">
-          <div class="progress-meta">
-            <span id="build-summary-text">Preparing...</span>
-            <span id="build-eta-text" class="muted"></span>
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill" id="build-progress-fill" style="width: 0%"></div>
-          </div>
-        </div>
-
-        <div id="worker-slots" class="worker-slots"></div>
-        <div id="build-feed" class="build-feed"></div>
-
-        <details class="log-panel" id="log-panel">
-          <summary>Activity Log (<span id="log-count">0</span> lines)</summary>
-          <pre id="build-log"></pre>
-        </details>
+        </section>
       </section>
     </main>
-
-    <footer class="footer">
-      <p>
-        <code>driversf-forza</code> Web Builder &mdash; runs 100% client-side in WebAssembly (Pyodide). No game or Forza assets are ever uploaded.
-      </p>
-    </footer>
-
     <script type="module" src="./app.js"></script>
   </body>
 </html>
