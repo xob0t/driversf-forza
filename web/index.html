@@ -313,14 +313,19 @@
               <strong id="selected-count" aria-live="polite"></strong>
               <span id="estimate" title="Warm conversion estimate. The first build may take several extra minutes to prepare caches."></span>
             </div>
-            <label title="Each worker uses about 0.8–1.5 GB of RAM">Workers
-              <select id="worker-count">
-                <option>1</option><option>2</option><option>3</option><option>4</option>
-                <option>5</option><option>6</option><option>7</option><option>8</option>
-              </select>
-            </label>
-            <button class="link" data-clear>Clear</button>
-            <button class="primary" id="btn-build" disabled>Build</button>
+            <div class="action-bar-controls">
+              <button type="button" id="btn-batch-enable" hidden>Enable</button>
+              <button type="button" id="btn-batch-disable" hidden>Disable</button>
+              <button type="button" id="btn-batch-remove" class="danger" hidden>Remove</button>
+              <label id="worker-control" title="Each worker uses about 0.8–1.5 GB of RAM">Workers
+                <select id="worker-count">
+                  <option>1</option><option>2</option><option>3</option><option>4</option>
+                  <option>5</option><option>6</option><option>7</option><option>8</option>
+                </select>
+              </label>
+              <button class="link" data-clear>Clear</button>
+              <button class="primary" id="btn-build" disabled>Build</button>
+            </div>
           </div>
         </section>
       </section>

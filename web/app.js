@@ -165,7 +165,11 @@ const dom = {
   btnSelUpdates: $("btn-sel-updates"),
   btnSelFiltered: $("btn-sel-filtered"),
   selectedCount: $("selected-count"),
+  workerControl: $("worker-control"),
   workerCount: $("worker-count"),
+  btnBatchEnable: $("btn-batch-enable"),
+  btnBatchDisable: $("btn-batch-disable"),
+  btnBatchRemove: $("btn-batch-remove"),
   btnBuild: $("btn-build"),
   discoverProgress: $("discover-progress"),
   discoverProgressText: $("discover-progress-text"),
@@ -797,6 +801,10 @@ function canBuild(car) {
   return Boolean(car.on_disc && car.source);
 }
 
+function canSelect(car) {
+  return canBuild(car) || Boolean(car.installed);
+}
+
 function applyFilters() {
   const q = dom.filterSearch.value.trim().toLowerCase();
   const make = dom.filterMake.value;
@@ -827,14 +835,18 @@ function applyFilters() {
 }
 
 function statusBadgeHtml(car) {
+  const version = car.installed_builder?.replace(/^release /, "").replace(/^(?:git )?([a-f0-9]{7})[a-f0-9]{33}/i, "$1");
+  if (car.status === "disabled") {
+    const upd = car.update_available ? '<span class="dot warn">Update available</span>' : "";
+    const ver = version ? `<span class="version">${escapeHtml(version)}</span>` : "";
+    return `<span class="status-disabled">Disabled</span>${ver}${upd}`;
+  }
   const statuses = {
     installed: ["ready", "Installed"],
     update_available: ["warn", "Update available"],
-    disabled: car.update_available ? ["warn", "Disabled · Update available"] : ["", "Disabled"],
     not_installed: ["", "Not installed"],
   };
   const [style, label] = statuses[car.status] || statuses.not_installed;
-  const version = car.installed_builder?.replace(/^release /, "").replace(/^(?:git )?([a-f0-9]{7})[a-f0-9]{33}/i, "$1");
   const badge = version && style ? `<span class="version">${escapeHtml(version)}</span>` : "";
   return `<span class="dot ${style}">${label}${badge}</span>`;
 }
@@ -976,7 +988,7 @@ function setViewMode(mode) {
 }
 
 function renderRosterTable() {
-  const validKeys = new Set(state.roster.filter(canBuild).map(c => c.key));
+  const validKeys = new Set(state.roster.filter(canSelect).map(c => c.key));
   for (const key of state.selectedKeys) {
     if (!validKeys.has(key)) state.selectedKeys.delete(key);
   }
@@ -1006,6 +1018,7 @@ function renderRosterTable() {
     dom.rosterTbody.replaceChildren();
     dom.rosterGrid.innerHTML = state.filteredRoster.map(car => {
       const checked = state.selectedKeys.has(car.key);
+      const selectable = canSelect(car);
       const buildable = canBuild(car);
       const disabled = car.installed && !car.enabled;
       const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
@@ -1013,15 +1026,17 @@ function renderRosterTable() {
       const mediaInner = car.installed
         ? `<div class="car-thumb-slot" data-thumb-key="${escapeHtml(car.key)}">${placeholderHtml(car)}</div>`
         : placeholderHtml(car);
+      const disabledRibbon = disabled ? '<span class="card-disabled-ribbon">Disabled</span>' : "";
       return `<article data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
-          class="garage-card ${buildable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
+          class="garage-card ${selectable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
         <div class="garage-card-media">
           ${mediaInner}
+          ${disabledRibbon}
         </div>
         <div class="card-overlay-top">
-          <label class="card-check" title="${buildable ? "Select car" : "Source not mounted"}">
+          <label class="card-check" title="${selectable ? "Select car" : "Unavailable"}">
             <input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
-              ${checked ? "checked" : ""} ${buildable ? "" : "disabled"} />
+              ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} />
           </label>
           <div class="card-overlay-right">
             <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>
@@ -1044,6 +1059,7 @@ function renderRosterTable() {
     dom.rosterGrid.replaceChildren();
     dom.rosterTbody.innerHTML = state.filteredRoster.map(car => {
       const checked = state.selectedKeys.has(car.key);
+      const selectable = canSelect(car);
       const buildable = canBuild(car);
       const disabled = car.installed && !car.enabled;
       const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
@@ -1052,9 +1068,9 @@ function renderRosterTable() {
         ? `<div class="list-thumb car-thumb-slot" data-thumb-key="${escapeHtml(car.key)}"></div>`
         : "";
       return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
-          class="${buildable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
+          class="${selectable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
         <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
-          ${checked ? "checked" : ""} ${buildable ? "" : "disabled title='Source not mounted'"} /></td>
+          ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} /></td>
         <td>
           <div class="list-car-cell">
             ${thumb}
@@ -1076,24 +1092,52 @@ function renderRosterTable() {
 }
 
 function updateBuildButton() {
-  const visible = state.filteredRoster.filter(canBuild);
+  const visible = state.filteredRoster.filter(canSelect);
   const selected = visible.filter(c => state.selectedKeys.has(c.key)).length;
   dom.chkHead.disabled = dom.btnSelFiltered.disabled = visible.length === 0;
   dom.chkHead.checked = selected > 0 && selected === visible.length;
   dom.chkHead.indeterminate = selected > 0 && selected < visible.length;
 
-  const n = state.selectedKeys.size;
+  const selectedCars = state.roster.filter(c => state.selectedKeys.has(c.key));
+  const buildableCars = selectedCars.filter(canBuild);
+  const installedCars = selectedCars.filter(c => c.installed);
+  const enabledCars = installedCars.filter(c => c.enabled);
+  const disabledCars = installedCars.filter(c => !c.enabled);
+
+  const n = selectedCars.length;
+  const nb = buildableCars.length;
+  const actionDisabled = state.busy || !state.checklist?.gameValid;
   for (const button of document.querySelectorAll("[data-clear]")) button.disabled = !n;
   $("action-bar").hidden = !n || state.building;
   dom.selectedCount.textContent = `${n} selected`;
-  // Rough planning estimates only. Warm conversions in research/web-builder.md, Measurements
-  // range from 12–27s with acceleration and 34–175s without, excluding cache setup.
-  const batches = Math.ceil(n / Number(dom.workerCount.value));
-  const seconds = state.accelerated ? 25 : 90;
-  $("estimate").textContent = `~${formatDuration(batches * seconds)} conversion`;
-  const verb = state.gameSource?.writable ? "Build & Install" : "Build ZIP for";
-  dom.btnBuild.textContent = `${verb} ${n} ${n === 1 ? "Car" : "Cars"}`;
-  dom.btnBuild.disabled = !n || state.busy || !state.checklist?.gameValid;
+
+  dom.btnBatchEnable.hidden = disabledCars.length === 0;
+  dom.btnBatchEnable.disabled = actionDisabled;
+  dom.btnBatchEnable.textContent = disabledCars.length === n ? "Enable" : `Enable (${disabledCars.length})`;
+
+  dom.btnBatchDisable.hidden = enabledCars.length === 0;
+  dom.btnBatchDisable.disabled = actionDisabled;
+  dom.btnBatchDisable.textContent = enabledCars.length === n ? "Disable" : `Disable (${enabledCars.length})`;
+
+  dom.btnBatchRemove.hidden = installedCars.length === 0;
+  dom.btnBatchRemove.disabled = actionDisabled;
+  dom.btnBatchRemove.textContent = installedCars.length === n ? "Remove" : `Remove (${installedCars.length})`;
+
+  dom.workerControl.hidden = nb === 0;
+  dom.btnBuild.hidden = nb === 0;
+  if (nb > 0) {
+    // Rough planning estimates only. Warm conversions in research/web-builder.md, Measurements
+    // range from 12–27s with acceleration and 34–175s without, excluding cache setup.
+    const batches = Math.ceil(nb / Number(dom.workerCount.value));
+    const seconds = state.accelerated ? 25 : 90;
+    $("estimate").textContent = `~${formatDuration(batches * seconds)} conversion`;
+    const verb = state.gameSource?.writable ? "Build & Install" : "Build ZIP for";
+    dom.btnBuild.textContent = `${verb} ${nb} ${nb === 1 ? "Car" : "Cars"}`;
+    dom.btnBuild.disabled = actionDisabled;
+  } else {
+    $("estimate").textContent = "Batch manage · 1 GUI update";
+    dom.btnBuild.disabled = true;
+  }
 }
 // --- Installed Car Manager Actions (Enable / Disable / Remove) ------------------------------
 
@@ -1146,24 +1190,29 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   return { mode: "zip", written: zipEntries.length, warnings: res.warnings || [] };
 }
 
-async function handleRowAction(action, key) {
-  if (state.building || state.discovering || !state.gameSource) return;
-  if (action === "remove" && !window.confirm(`Remove ${key} from your game folder? (Its model ID stays reserved for save compatibility.)`)) {
+async function handleBatchAction(action, keys) {
+  if (state.building || state.discovering || !state.gameSource || !keys.length) return;
+  const label = keys.length === 1 ? keys[0] : `${keys.length} cars`;
+  if (
+    action === "remove" &&
+    !window.confirm(`Remove ${label} from your game folder? (Model IDs stay reserved for save compatibility.)`)
+  ) {
     return;
   }
   dom.discoverProgress.classList.remove("hidden");
-  dom.discoverProgressText.textContent = `Applying ${action} on ${key}...`;
+  dom.discoverProgressText.textContent = `Applying ${action} to ${label}...`;
   try {
-    const out = await applyManagerAndSync({ actions: [{ type: action, key }] });
+    const out = await applyManagerAndSync({ actions: keys.map(key => ({ type: action, key })) });
+    for (const key of keys) state.selectedKeys.delete(key);
     if (out.mode === "zip") {
       triggerDownload(state.overlayBlob, "dsfcars-overlay.zip");
       showBanner(
         dom.globalBanner,
-        `Prepared updated dsfcars-overlay.zip (${action}: ${key}). Extract it into your Driver: San Francisco folder.`,
+        `Prepared updated dsfcars-overlay.zip (${action}: ${label}). Extract it into your Driver: San Francisco folder.`,
         "ok",
       );
     } else {
-      showBanner(dom.globalBanner, `Applied ${action} to ${key} and regenerated GUI files.`, "ok");
+      showBanner(dom.globalBanner, `Applied ${action} to ${label} and regenerated GUI files.`, "ok");
     }
     await runDiscover();
   } catch (err) {
@@ -1171,6 +1220,10 @@ async function handleRowAction(action, key) {
   } finally {
     dom.discoverProgress.classList.add("hidden");
   }
+}
+
+async function handleRowAction(action, key) {
+  return handleBatchAction(action, [key]);
 }
 
 // --- Step 4: Worker Pool Build Orchestration ------------------------------------------------
@@ -1680,7 +1733,7 @@ function wireEvents() {
 
   function selectCars(cars, check) {
     for (const car of cars) {
-      if (!canBuild(car)) continue;
+      if (!canSelect(car)) continue;
       if (check) state.selectedKeys.add(car.key);
       else state.selectedKeys.delete(car.key);
     }
@@ -1743,6 +1796,18 @@ function wireEvents() {
     $("garage-title").focus();
   });
   dom.btnBuild.addEventListener("click", () => runOperation(startBuild));
+  dom.btnBatchEnable.addEventListener("click", () => {
+    const keys = state.roster.filter(c => state.selectedKeys.has(c.key) && c.installed && !c.enabled).map(c => c.key);
+    runOperation(() => handleBatchAction("enable", keys));
+  });
+  dom.btnBatchDisable.addEventListener("click", () => {
+    const keys = state.roster.filter(c => state.selectedKeys.has(c.key) && c.installed && c.enabled).map(c => c.key);
+    runOperation(() => handleBatchAction("disable", keys));
+  });
+  dom.btnBatchRemove.addEventListener("click", () => {
+    const keys = state.roster.filter(c => state.selectedKeys.has(c.key) && c.installed).map(c => c.key);
+    runOperation(() => handleBatchAction("remove", keys));
+  });
   dom.btnCancelBuild.addEventListener("click", () => {
     state.cancelRequested = true;
     dom.btnCancelBuild.disabled = true;
