@@ -998,12 +998,15 @@ multi-layer lamp stack natively on the GPU:
       bezel transitions; `FER_512TR_91` `98.2%`, `MAZ_RX7_90` `98.2%`, `CHE_CorvetteZ06_02` `97.2%`,
       `ACU_NSX_05` `96.9%`, `ULT_GTR_12` `99.2%`).
 - **Verification:**
-  - `upvh lint` passes (`0 problem(s)`) on all 7 build-check cars (`MAZ_RX7_90`, `FER_512TR_91`,
-    `ACU_NSX_05`, `CHE_CorvetteZ06_02`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
-  - `render_compare diff` (`out/rc/lamp-cover-751`): `7 changed (4 drawn differently, 3 alike)`:
-    all 4 affected cars change **only** in `rear_lamps rear day_lit` / `rear3q day_lit`
-    (`CHE_CorvetteZ06_02` 53%/50%, `ACU_NSX_05` 18%/11%, `MAZ_RX7_90` 12%/11%, `FER_512TR_91` 10%/7%);
-    all 3 controls (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
+  - `upvh lint` passes (`0 problem(s)`) on all 10 build-check cars (`MAZ_RX7_90`, `FER_512TR_91`,
+    `ACU_NSX_05`, `CHE_CorvetteZ06_02`, shared-UV review cars `ULT_GTR_12`, `FER_360_99`,
+    `LOT_EspritTurbo_80`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
+  - `render_compare diff` (`out/rc/lamp-cover-751`, `origin/master` `6331da5a` vs clean code commit
+    `b1671d63`): `10 changed (5 drawn differently, 5 alike)`:
+    all 5 changed cars change **only** in `rear_lamps rear day_lit` / `rear3q day_lit`
+    (`CHE_CorvetteZ06_02` 53%/50%, `LOT_EspritTurbo_80` 24%/23%, `ACU_NSX_05` 17%/11%,
+    `MAZ_RX7_90` 11%/10%, `FER_512TR_91` 10%/7%); `ULT_GTR_12`, `FER_360_99`, and all 3 controls
+    (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
   - Paired headless VM `-Lights -Palette 0` captures (`vm1-20261217-215746` before vs
     `vm1-20261217-221008` after, both `stage=finished`, `crashed=False`): confirms bright, crisp
     taillight/brake/reverse glow through `lights_glass` on `MAZ_RX7_90` (matching the `detail_glass_red`
