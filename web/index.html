@@ -284,14 +284,30 @@
                 </div>
               </div>
             </details>
+            <div id="view-mode" class="view-toggle" role="group" aria-label="View layout">
+              <button type="button" data-view="grid" aria-pressed="true" title="Grid view" aria-label="Grid view">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/>
+                  <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+                </svg>
+              </button>
+              <button type="button" data-view="list" aria-pressed="false" title="List view" aria-label="List view">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 7h16M4 12h16M4 17h16"/>
+                </svg>
+              </button>
+            </div>
             <button id="btn-results" hidden>Last build</button>
           </div>
-          <table aria-label="Cars">
-            <thead class="sr-only">
-              <tr><th>Selection</th><th>Car</th><th>Status</th><th>Actions</th></tr>
-            </thead>
-            <tbody id="roster-tbody"></tbody>
-          </table>
+          <div id="roster-view">
+            <div id="roster-grid" class="garage-grid" aria-label="Cars"></div>
+            <table id="roster-table" aria-label="Cars" hidden>
+              <thead class="sr-only">
+                <tr><th>Selection</th><th>Car</th><th>Status</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="roster-tbody"></tbody>
+            </table>
+          </div>
           <div id="action-bar" hidden>
             <div>
               <strong id="selected-count" aria-live="polite"></strong>
