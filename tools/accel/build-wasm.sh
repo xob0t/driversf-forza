@@ -19,12 +19,26 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -z "$EMSDK_DIR" ] && [ -f "$REPO_DIR/out/emsdk/emsdk_env.sh" ]; then
+if [ -z "$EMSDK_DIR" ] && [ -d "$REPO_DIR/out/emsdk" ]; then
     EMSDK_DIR="$REPO_DIR/out/emsdk"
 fi
-if [ -n "$EMSDK_DIR" ] && [ -f "$EMSDK_DIR/emsdk_env.sh" ]; then
-    # shellcheck disable=SC1091
-    . "$EMSDK_DIR/emsdk_env.sh" >/dev/null 2>&1
+if [ -n "$EMSDK_DIR" ] && [ -d "$EMSDK_DIR" ]; then
+    EMSDK_DIR=$(CDPATH= cd -- "$EMSDK_DIR" && pwd)
+    if [ -f "$EMSDK_DIR/emsdk_env.sh" ]; then
+        # emsdk_env.sh relies on BASH_SOURCE/ZSH_VERSION/KSH_VERSION and falls back to "."
+        # under POSIX dash (/bin/sh on Ubuntu), so source it from inside $EMSDK_DIR.
+        OLD_PWD=$(pwd)
+        cd "$EMSDK_DIR"
+        # shellcheck disable=SC1091
+        . ./emsdk_env.sh >/dev/null 2>&1 || true
+        cd "$OLD_PWD"
+    fi
+    if ! command -v em++ >/dev/null 2>&1 && [ -d "$EMSDK_DIR/upstream/emscripten" ]; then
+        export EMSDK="$EMSDK_DIR"
+        export EM_CONFIG="$EMSDK_DIR/.emscripten"
+        PATH="$EMSDK_DIR/upstream/emscripten:$EMSDK_DIR/upstream/bin:$EMSDK_DIR:$PATH"
+        export PATH
+    fi
 fi
 if ! command -v em++ >/dev/null 2>&1; then
     echo "Emscripten not found. Install emsdk 5.0.3 into out/emsdk or pass --emsdk <dir>." >&2
