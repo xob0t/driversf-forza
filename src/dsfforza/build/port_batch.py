@@ -1604,8 +1604,11 @@ SHARDS = "shards"  # <build>/shards/: the garage renders' archives then (removed
 def _register_clones_bulk(stream, entries: list, ssic, records: list, all_clones: list, car_specs: list) -> None:
     """Insert `all_clones` after the last VEHC and rebuild SSLP and VSCT in one O(N) pass."""
     from dsfforza.build.clone_vehicle import KIND_OFFSETS, read_leaf
+    from dsfforza.convert import lamp_shaders
     from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD, find
 
+    if ssic.children is not None and find(ssic.children, "MDXN", None) is not None:
+        lamp_shaders.inject_ssic_gpchs(stream, ssic)
     nonr = find(ssic.children, "NONR")
     sslp_entry = find(nonr.children, "SSLP")
     vsct_entry = find(nonr.children, "VSCT")

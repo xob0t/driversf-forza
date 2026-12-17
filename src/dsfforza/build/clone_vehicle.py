@@ -263,8 +263,14 @@ def copy_sound(stream, entries: list[Entry], full_clone: Entry, sound_id: int, n
 
 def register_clones(stream, entries: list[Entry], clones: list[Entry], source_id: int, new_id: int) -> range:
     """Insert three cloned VEHC entries after the last VEHC and add their SSLP
-    and VSCT records. Returns the root indices of the new entries."""
-    nonr = find(find(entries, "SSIC").children, "NONR")
+    and VSCT records. Also idempotently ensures the shared native lamp-optics
+    GPCH entries are present in SSIC. Returns the root indices of the new entries."""
+    from dsfforza.convert import lamp_shaders
+
+    ssic = find(entries, "SSIC")
+    if ssic.children is not None and find(ssic.children, "MDXN", None) is not None:
+        lamp_shaders.inject_ssic_gpchs(stream, ssic)
+    nonr = find(ssic.children, "NONR")
     sslp_entry = find(nonr.children, "SSLP")
     vsct_entry = find(nonr.children, "VSCT")
     sslp_data = read_leaf(stream, sslp_entry)

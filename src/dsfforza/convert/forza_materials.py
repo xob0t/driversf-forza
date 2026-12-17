@@ -55,6 +55,10 @@ PAINT, GLASS, TRIM, TYRE, TEXTURED, SKIP = "paint", "glass", "trim", "tyre", "te
 CHROME = "chrome"
 # Texture families (the atlas the technique's baseSampler is bound to).
 NODAMAGE, LIGHTS = "nodamage", "lights"
+# Virtual family for native GPU lamp lenses/covers (detail_glass_*, lights_glass):
+# backed by the untouched raw Forza Lights.xds so they pack into separate atlas
+# rectangles with zero UV overlap against opaque LIGHTS off-state darkening.
+LIGHTS_RAW = "lights#raw"
 # Cockpit carbins only: dial faces, needles, switch labels (interior_LOD0.xds;
 # its alpha is the label cut-out mask).
 INTERIOR = "interior"
@@ -920,7 +924,11 @@ def scaled_family(family: str, scale: float) -> str:
 
 
 def base_family(family: str | None) -> str | None:
-    return family.split(SCALED_SEP, 1)[0] if family else family
+    if not family:
+        return family
+    if family == LIGHTS_RAW:
+        return LIGHTS
+    return family.split(SCALED_SEP, 1)[0]
 
 
 def family_scale(family: str) -> float:
@@ -931,25 +939,31 @@ class AtlasCache:
     """Decoded Forza atlases (RGBA, top mip) for one car folder. Each cache has
     its own copy of the texels (callers change them: fill_transparent); the
     decoding is shared by every cache of the process (_decoded). A scaled family
-    (scaled_family) is its base family's atlas with the RGB scaled (alpha kept)."""
+    (scaled_family) is its base family's atlas with the RGB scaled (alpha kept).
+    LIGHTS_RAW reads the untouched decoded Lights atlas independently of any
+    in-place edits made to LIGHTS."""
 
     def __init__(self, car_dir: Path, lod0: bool = False):
         self.car_dir, self.lod0, self._cache = car_dir, lod0, {}
 
     def get(self, family: str) -> tuple[int, int, bytearray]:
         if family not in self._cache:
-            base = base_family(family)
-            if base != family:
-                import numpy as np
-
-                width, height, rgba = self.get(base)
-                px = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(-1, 4).copy()
-                lut = scale_texels(np.arange(256), family_scale(family)).astype(np.uint8)
-                px[:, :3] = lut[px[:, :3]]
-                self._cache[family] = (width, height, bytearray(px.tobytes()))
-            else:
-                width, height, rgba = _decoded(texture_path(self.car_dir, family, self.lod0))
+            if family == LIGHTS_RAW:
+                width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
                 self._cache[family] = (width, height, bytearray(rgba))
+            else:
+                base = base_family(family)
+                if base != family:
+                    import numpy as np
+
+                    width, height, rgba = self.get(base)
+                    px = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(-1, 4).copy()
+                    lut = scale_texels(np.arange(256), family_scale(family)).astype(np.uint8)
+                    px[:, :3] = lut[px[:, :3]]
+                    self._cache[family] = (width, height, bytearray(px.tobytes()))
+                else:
+                    width, height, rgba = _decoded(texture_path(self.car_dir, family, self.lod0))
+                    self._cache[family] = (width, height, bytearray(rgba))
         return self._cache[family]
 
 

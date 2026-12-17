@@ -39,11 +39,36 @@ def rebuild_drsp(
     builder: Builder,
     keep_host_materials: bool,
     templates: dict | None = None,
-) -> None:
+    *,
+    mul_to_refl: dict[bytes, bytes] | None = None,
+) -> dict[bytes, NewSub]:
     """Replace SBMC/VXCK/IXCK/MDID in a DRSP with the builder's contents. The
     host's own textures and materials are dropped unless keep_host_materials.
     `templates` (stride -> VXCK) sets the vertex declaration of that stride's
-    buffer whatever the host has."""
+    buffer whatever the host has.
+    `mul_to_refl` (mul material UID -> refl material UID): duplicates every
+    FORZA_LensMultiply submodel into its twin FORZA_LensReflect submodel sharing
+    the exact same VB/IB slice (zero extra vertex/index bytes), returning
+    {mul_sub_uid: refl_twin_NewSub}."""
+    sub_twins: dict[bytes, NewSub] = {}
+    if mul_to_refl:
+        twins: list[NewSub] = []
+        for sub in list(builder.subs):
+            refl_mat = mul_to_refl.get(sub.material)
+            if refl_mat is not None:
+                twin = NewSub(
+                    uid=builder.new_uid(),
+                    material=refl_mat,
+                    stride=sub.stride,
+                    base_vertex=sub.base_vertex,
+                    first_index=sub.first_index,
+                    index_count=sub.index_count,
+                    flag=7,
+                )
+                twins.append(twin)
+                sub_twins[sub.uid] = twin
+        if twins:
+            builder.subs.extend(twins)
     old = drsp.children
     keep_tags = {"TEXC", "MACO"} if keep_host_materials else set()
     tex_mat = [e for e in old if e.tag in keep_tags]
@@ -119,19 +144,63 @@ def rebuild_drsp(
     )
     new_children.append(entry_like(mdid_t, b"".join(mdid_uids)))
     drsp.children = new_children
+    return sub_twins
 
 
-def rebuild_modl(template: bytes, part_lods: dict[int, dict[int, list[NewSub]]]) -> bytes:
+# Engine transparent submodel limit per MODL LOD (Driver.exe 0x006C1EC0; forza-lenses-re.md section 8).
+MAX_TRANSPARENT_SUBS = 15
+
+
+def rebuild_modl(
+    template: bytes,
+    part_lods: dict[int, dict[int, list[NewSub]]],
+    *,
+    sub_twins: dict[bytes, NewSub] | None = None,
+    optics_order: dict[bytes, int] | None = None,
+) -> bytes:
     """Keep the part records; rewrite the LOD tables. part_lods maps part index
-    -> {mask: submodels}. Other LOD entries are emptied."""
+    -> {mask: submodels}. Other LOD entries are emptied.
+
+    When `sub_twins` or `optics_order` is given, twin FORZA_LensReflect submodels
+    are expanded alongside their FORZA_LensMultiply sources and all transparent
+    submodels (flag == 7) are ordered strictly at 0..T-1 (mul -> refl -> cover ->
+    GLOBAL_Glass) before opaque submodels, asserting T < 16 per LOD."""
     part_count, _lod_count, lod_offset, _ = struct.unpack_from("<4I", template)
     out = bytearray(template[:lod_offset])
     lods = []  # (mask, [(uid, flag)])
+    sort_transparent = bool(sub_twins or optics_order)
+    order_map = optics_order or {}
+
+    def _sub_key(s: NewSub) -> int:
+        o = order_map.get(s.material)
+        if o is not None:
+            return o
+        return 3 if s.flag == 7 else 4
+
     for p in range(part_count):
         r = 0x10 + p * 0x60
         count, offset = struct.unpack_from("<II", template, r + 0x48)
         host_masks = list(dict.fromkeys(struct.unpack_from("<I", template, offset + k * 16)[0] for k in range(count)))
-        wanted = {mask: [(s.uid, s.flag) for s in subs] for mask, subs in part_lods.get(p, {}).items()}
+        wanted: dict[int, list[tuple[bytes, int]]] = {}
+        for mask, subs in part_lods.get(p, {}).items():
+            if sort_transparent:
+                expanded: list[NewSub] = []
+                for s in subs:
+                    expanded.append(s)
+                    if sub_twins:
+                        tw = sub_twins.get(s.uid)
+                        if tw is not None:
+                            expanded.append(tw)
+                expanded.sort(key=_sub_key)
+                n_trans = sum(1 for s in expanded if s.flag == 7)
+                if n_trans > MAX_TRANSPARENT_SUBS:
+                    raise ValueError(
+                        f"MODL part {p} mask {mask} has {n_trans} transparent submodels "
+                        f"(limit {MAX_TRANSPARENT_SUBS}, engine requires T < 16)"
+                    )
+                wanted[mask] = [(s.uid, s.flag) for s in expanded]
+            else:
+                wanted[mask] = [(s.uid, s.flag) for s in subs]
         masks = host_masks + [m for m in wanted if m not in host_masks]
         struct.pack_into("<II", out, r + 0x48, len(masks), lod_offset + len(lods) * 16)
         for mask in masks:

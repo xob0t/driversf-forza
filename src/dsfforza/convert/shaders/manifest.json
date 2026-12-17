@@ -1,0 +1,32 @@
+{
+  "FORZA_LampCover_Full": {
+    "bytes": 9388,
+    "fxb_sha256": "6bf3e60170843b651782e70577bb906f79b61ed857f1338c867698f7212bf1d6",
+    "hlsl_sha256": "1d9202670ef7150e32c92a8f064f72e896cdc515a9d6a937f97e1656b1d219da",
+    "uid": "04a024f064000000"
+  },
+  "FORZA_LampCover_LOD1": {
+    "bytes": 9968,
+    "fxb_sha256": "47ef34c760b80c4d1981da34d1dd122da47a1670256de9dac228d76c31397323",
+    "hlsl_sha256": "cfd1c9a415b2b71b307e9eb1ea3e425ee8449e43286c05b2345fc0a220a9f09c",
+    "uid": "05a024f064000000"
+  },
+  "FORZA_LensMultiply": {
+    "bytes": 5464,
+    "fxb_sha256": "398bb447138f35b6ebaa4ffe799b298fe3c21a58759323d7846432d88cc51e04",
+    "hlsl_sha256": "47ced8be133c224abc0e602f23fa073c6302c82881eb5ca95074f2e8ac805e98",
+    "uid": "01a024f064000000"
+  },
+  "FORZA_LensReflect_Full": {
+    "bytes": 6940,
+    "fxb_sha256": "d3d5849a1e5d8c7bbc04fe7e6b79a1130f731bd5e07c4051d055f0ebfa663a4c",
+    "hlsl_sha256": "788ef7d9b449bcad4ee49c1207eddecd0c3bec0b25c3b5b4bee264215a85886c",
+    "uid": "02a024f064000000"
+  },
+  "FORZA_LensReflect_LOD1": {
+    "bytes": 7528,
+    "fxb_sha256": "d17defc99dd98bd8d1966b20311cf4cd96ca96a91354f2d27f68b9b5c2c9d316",
+    "hlsl_sha256": "d8bcf075ad420299ff7a845777d834724b370d2aed18f6561b7f50410fe633e0",
+    "uid": "03a024f064000000"
+  }
+}

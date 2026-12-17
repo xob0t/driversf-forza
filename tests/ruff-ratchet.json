@@ -37,7 +37,7 @@
   "src/dsfforza/formats/lzx.py": {"C901": 1, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/formats/minidump.py": {"C901": 1},
   "src/dsfforza/formats/stfs.py": {"FBT001": 6, "FBT002": 5},
-  "src/dsfforza/formats/upvh.py": {"C901": 1, "FBT001": 1, "PLR0912": 1},
+  "src/dsfforza/formats/upvh.py": {"FBT001": 1},
   "src/dsfforza/formats/wwise_bank.py": {"C901": 2, "FBT001": 5, "FBT002": 2, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/game/car_render.py": {"C901": 1, "FBT001": 8, "FBT002": 7, "PLR0912": 1, "PLR0915": 1},
   "src/dsfforza/game/game_data.py": {"C901": 1, "FBT001": 1, "FBT002": 1, "PLR0912": 1},
