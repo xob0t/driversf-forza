@@ -65,7 +65,7 @@ def display_patches(static: dict, eye, *, on_wheel: bool = False) -> list:
 
     out = []
     for name, s in static.items():
-        if fm.COCKPIT_EXTERIOR_SECTIONS.match(name) or (name.lower() == "steering_wheel") != on_wheel:
+        if fm.is_cockpit_exterior(name) or (name.lower() == "steering_wheel") != on_wheel:
             continue
         for ui, sub in enumerate(s.subsections):
             m = sub.material.lower()
@@ -321,7 +321,7 @@ def _collect_pod_triangles(sections, wheel: Wheel, avoid, *, cowl: bool, hands: 
             bad = (
                 section == "steering_wheel"
                 or section.startswith("dsf_")  # another virtual display's housing
-                or (bool(fm.COCKPIT_EXTERIOR_SECTIONS.match(section)) and not (cowl and COWL_SECTIONS.match(section)))
+                or (fm.is_cockpit_exterior(section) and not (cowl and COWL_SECTIONS.match(section)))
                 or m in DIGITAL_TECHNIQUES
                 or m == DISPLAY_FACE
                 or m.startswith(("gauge", "z_gauge"))

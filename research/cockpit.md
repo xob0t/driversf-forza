@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-12-16
+Updated: 2026-12-17
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -27,8 +27,11 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   - Placeholder Forza cockpit (`is_stub`): main carbin's cabin at finest LOD, or
     the host's vanilla interior when `same_vehicle` is true (Express, F-350,
     Taurus SHO).
-- **Materials:** Cabin trims and dial faces sample `interior_LOD0`; outside
-  sections (`a_pillar`, `hood*`, `mirror*`) sample `nodamage_LOD0`, packed into
+- **Materials:** Cabin sections matching Forza's 20-substring LOD-0 cabin allowlist
+  (`forza_materials.COCKPIT_CABIN_SECTIONS` / `is_cockpit_cabin`, decoded from FH1
+  `0x82da03d0` and FM4 `0x828f9c30`) sample `interior_LOD0`; all other cockpit-carbin
+  sections (`a_pillar`, `hood*`, `mirror*`, `glass*`, `lexan*`, `headlight*`, `cagerace`)
+  keep their exterior techniques on `nodamage_LOD0` / `lights_LOD0`, packed into
   one DXT1 atlas on local `_Interior` (`forza_materials.classify_cockpit`). On
   outside parts and the shell, chrome uses `GLOBAL_LOD_Chrome` and specular/
   reflective trims use up to 6 (`COCKPIT_GLOSS_MATERIALS`) copies of the full
@@ -366,14 +369,55 @@ all cabin-section trims map to `interior_LOD0`:
 | `FOR_MustangBOSS429_70` | Dark plastic & leather (34–52) | Red badge swatch `(249, 0, 0)` |
 | `DOD_ChargerDaytona_69` | Wood-grain panel, hub/horn logo, clock | White filler |
 
-Forza's shader library confirms this: every cabin technique has a
-`cockpit_<name>` variant in `shaders_v16.fxobj` / `CustomCarShaders.xml` (79
-names, binding `CockpitInteriorHiSampler`), whereas outside sections
-(`COCKPIT_EXTERIOR_SECTIONS`: `^(a_pillar|hood|mirror|glass|headlight|taillight)`)
-keep exterior techniques on `nodamage_LOD0`.
+Forza's Xbox 360 executables settle the exact section rule (confirmed-static, #443):
+the LOD-0 technique remapper (`FH1 0x82da03d0` at `0x82da069c..0x82da0a6c`,
+`FM4 0x828f9c30` at `0x828f9e0c..0x828fa1c4`, called from `FH1 0x82da1148` /
+`FM4 0x828fa8a8` when `subsection->+0x20 == 0` and `car_is_lod0 != 0`) uses an
+explicit **20-substring cabin allowlist**, never an exterior-section blacklist. It
+tests `section->name` (`section + 0x04`) with case-insensitive substring search
+`stristr` (`FH1 0x82c01680`, `FM4 0x82938238`) against the identical 20 strings
+in both games (in binary order):
+
+`interior`, `seat`, `steering_wheel`, `speed`, `fuel`, `boost`, `oiltemp`,
+`oilpressure`, `watertemp`, `volt`, `gaugea`, `gaugeb`, `gaugec`, `gauged`,
+`gaugee`, `gaugef`, `power`, `doorCard`, `tach`, `boot` (structural cabin parts
+plus all 15 carbin-header gauge slots).
+
+Matched sections prepend `"cockpit_"` to the technique name (`FH1 0x82da0a34`,
+`FM4 0x828fa18c`; FH1 skips `shadowMap`), selecting the `cockpit_<name>` variant
+in `shaders_v16.fxobj` / `CustomCarShaders.xml` (binding `CockpitInteriorHiSampler`
+= `interior_LOD0`). Every other section (`a_pillar`, `hood*`, `mirror*`, `glass*`,
+`lexan*`, `headlight*`, `taillight*`, `cagerace`/`cageRace`) keeps its exterior
+technique on `nodamage_LOD0` / `lights_LOD0` (and `glassF` / `lexanF` remap
+`window` -> `frontwindow`, `window_2` -> `frontwindow_2` at `FH1 0x82da0bc4..0x82da0c44`
+/ `FM4 0x828fa31c..0x828fa39c`).
+
+**Roster check (718 cached `<car>_cockpit.carbin`, 54 distinct LOD-0 section names, #443):**
+Replacing the old exterior-prefix regex (`^(a_pillar|hood|mirror|glass|headlight|taillight)`)
+with `forza_materials.is_cockpit_cabin` / `is_cockpit_exterior` changes only:
+- `lexanF` (96 cars), `lexanLF` (91), `lexanRF` (92), `lexanLM` (14), `lexanRM` (15):
+  **54 cars** have non-glass trim/badge/chrome/reflector subsections on `lexan*`
+  whose `classify_cockpit` changes (`50,899` triangles across 12 techniques:
+  `matte_colors` 19,467 tris / 18 cars, `black_glass` 12,670 / 27, `misc` 8,049 / 15,
+  `chrome` 6,016 / 8, `chrome_2` 1,744 / 5, `black` 894 / 8, `black_glass_breakable`
+  856 / 1, `plastic2` 690 / 2, `emblem` 192 / 1, `badge` 140 / 3, `reflector` 125 / 5
+  -> `lights_LOD0`, `grille1_alpha` 56 / 1). Previously these sampled `interior_LOD0`
+  (e.g. `CHE_4_CorvetteC6R_06` `lexanF/black` landing on bright red needle swatch
+  `(255, 47, 10)` vs `(2, 4, 2)` on `nodamage_LOD0`; `MAZ_16_B09_09` `lexan*/matte_colors`
+  on olive green `(106, 125, 46)` vs dark grey `(23..58)`; `FER_F40Competizione_89`
+  `lexanLM/RM/chrome` on maroon `(127, 63, 63)` vs chrome `(189, 188, 186)`), and their
+  chrome/gloss trims now route through `interior.py`'s `outside(section)` predicate;
+- `cagerace` (543 cars) / `cageRace` (4 cars): also absent from Forza's 20-string
+  allowlist and authored with exterior-only techniques (`misc`, `rubber_trim`, `black`,
+  `plastic2`, `chrome_2`). Only 2 stock ShowCase cars (`fh1/FIA_ShowCase500AbarthSS_10`
+  `rubber_trim` 1,084 tris, `fh1/PEU_ShowCase205T16_84` `black` 932 tris) keep
+  `cagerace` after `vanilla_sections`; those now sample `nodamage_LOD0` with exterior
+  shading while `chase.cabin_sections` still carries stock `cagerace` to match
+  `LOD1_CABIN` (#575).
 
 **Fix:** `forza_materials.classify_cockpit(name, section)` (`section_aware`)
-maps every cabin trim/textured technique to `interior_LOD0` (unchanged texels;
+uses `is_cockpit_exterior(section)` (`not is_cockpit_cabin(section)`) to map every
+cabin trim/textured technique to `interior_LOD0` (unchanged texels;
 dark cabins land at luminance 25–60 vs Desanne median 44; `atlas_weights`
 interior = 4, capped 1:1 per family). Stub cockpits keep technique-only mapping
 on main atlases.
@@ -385,7 +429,7 @@ texels — matching Forza.
 ## Gloss and chrome on the outside parts
 
 Issue #232 (closing out #136's exterior-only gloss in #143; #178). Because the
-cockpit view draws the interior entry alone, outside trims (`COCKPIT_EXTERIOR_SECTIONS`
+cockpit view draws the interior entry alone, outside trims (`forza_materials.is_cockpit_exterior`
 and the outer shell) lacked reflection on `_Interior` (specular 0.03, power 24).
 
 **Fix (`cockpit.convert_interior`, `CockpitBinding`, `Texturing.gloss_filter` /
@@ -1737,7 +1781,10 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `john_tanner_gm` + `UPCB+0x4BE0` (`NONR+0x4C30`) joint 5 + `vm2-20261216-051712` /
   `vm2-20261216-064437`, #509), mirrored passenger seat (133/146), hinge within
   5 cm of marker (max 5.4 mm).
-- **Forza data:** needle sections/poses, tick tables, `SKIP_SECTIONS`
+- **Forza data:** cockpit cabin section allowlist (`forza_materials.COCKPIT_CABIN_SECTIONS` /
+  `is_cockpit_cabin` / `is_cockpit_exterior`: 20-string `stristr` list in `FH1 0x82da03d0`
+  at `0x82da069c..0x82da0a6c` and `FM4 0x828f9c30` at `0x828f9e0c..0x828fa1c4`, #443),
+  needle sections/poses, tick tables, `SKIP_SECTIONS`
   (`cagerace`), upgrade bonnets, mirror techniques, derived flat cockpit colours
   (`geometry.derived_flat_colour`: `cockpit_mottled` FH1 `0xa8dd0`/FM4 `0x2c274`
   `CockpitPlasticPaintScale=0.35`, `cockpit_plastic` `0xa0f84` `0.50`,
