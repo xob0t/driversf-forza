@@ -50,17 +50,22 @@ SHARED_CUBEMAP_UID = bytes.fromhex("00122b6970fa1227")
 # Shared damage/broken-lamp decal normal map UID in SSIC (1024x1024 DXT5; alpha = broken-lamp shatter mask).
 SHARED_DECAL_NORMAL_UID = bytes.fromhex("00122b6db3fa1227")
 
-# Vanilla GLOBAL_Glass(_LOD1) MACO colour pass hashes (passes 0, 1, 3, 4, 5, 6);
+# Vanilla Lights_LOD1 / GLOBAL_Glass(_LOD1) MACO colour pass hashes (passes 0, 1, 3, 4, 5, 6);
 # passes 2 (0xC41D2DA4 depth, GPCH 48 GPVD sem 0/9/12) and 7 (0x55B3FEFD shadow, GPCH 53 GPVD sem 0/9)
 # accept stride-32 vehicle buffers natively and GPCH 48 already applies s12 crush morph.
+# Only passes 0x57937537 and 0xAF357C52 are damaged passes (g_v4PerPanelData + broken-lamp decal active);
+# the other 4 colour passes are undamaged (Driver.exe leaves g_v4PerPanelData zeroed on 0x008A8DA0 & 0x00594B93).
 COLOUR_PASSES = frozenset({0x4E7019C2, 0x57937537, 0x529FB1C6, 0xAF357C52, 0x81A34B93, 0x7AB40164})
+DAMAGED_COLOUR_PASSES = frozenset({0x57937537, 0xAF357C52})
 
-# GPCI UIDs: {u32 hash, u32 100}
-UID_LENS_MUL = struct.pack("<II", 0xF024A001, 100)
-UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A002, 100)
-UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A003, 100)
-UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A004, 100)
-UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A005, 100)
+# GPCI UIDs (v2 stride-32 + damage-gated): {u32 hash, u32 100}
+# Distinct from v1 (0xF024A001..0xF024A005) so inject_ssic_gpchs and ssic_optics always append v2
+# even into archives that already carry v1 GPCHs.
+UID_LENS_MUL = struct.pack("<II", 0xF024A011, 100)
+UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A012, 100)
+UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A013, 100)
+UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A014, 100)
+UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A015, 100)
 
 SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LensMultiply": UID_LENS_MUL,
@@ -177,6 +182,7 @@ _COMMON_VS_DECL = """
 float4 g_PanelTransforms[96];
 float4 g_v4PerPanelData[64];
 float4 g_v4LightColours[32];
+float  g_fDamageEnabled = 0.0;
 float4x4 g_mtxWorldRotationToScreen;
 float4x4 g_ObjectToWorld;
 float3 s_CamPos;
@@ -201,19 +207,23 @@ void unpackVehicleVert(
     out float broken
 ) {
     // Exact DSF crush morph (GPCH 173 Vehicles_Functions.hlsl lines 505-559):
-    // Driver.exe unconditionally binds g_v4PerPanelData (0x00F40108) and g_v4LightColours
-    // (0x00F4010C) alongside g_PanelTransforms (0x00F400F4) in 0x00594E70 / 0x008A8208 / 0x008AA5F8.
+    // Driver.exe zeroes g_v4PerPanelData (0x00F40108) on undamaged cars (0x008A8DA0) and in the
+    // frontend/garage (0x00594B93), and fills g_v4LightColours.w = 1.0 in the garage (0x00594BA7).
+    // Vanilla Lights_LOD1 only enables crush/decal on damaged passes 0x57937537 and 0xAF357C52.
+    // Gate by per-pass g_fDamageEnabled AND guard zero-filled untouched panel slots where
+    // pData.w == 0 would otherwise evaluate fDamageOffset = -0.5.
     int dataIdx = (int)i.s9.y;
     float4 pData = g_v4PerPanelData[dataIdx];
+    float panelActive = (pData.x != 0.0 || pData.w != 0.0) ? g_fDamageEnabled : 0.0;
     float iScratch = trunc(pData.w * 0.1);
     float fDamageOffset = (pData.w - 10.0 * iScratch) - 0.5;
 
     float3 p0 = i.pos.xyz * 0.000244140625;
-    float fDamage = pData.x - fDamageOffset * p0.x;
+    float fDamage = (pData.x - fDamageOffset * p0.x) * panelActive;
     float4 p = float4(p0 + fDamage * (i.dmgPos.xyz - p0), 1.0);
 
     int lightIdx = (int)i.s9.z;
-    broken = g_v4LightColours[lightIdx].w;
+    broken = g_fDamageEnabled * g_v4LightColours[lightIdx].w;
 
     int idx = (int)(i.s9.x * 3.0);
     float3 rotP;
@@ -280,7 +290,10 @@ float4 mainPS(VS_OUT i) : COLOR0 {
     // Forza detail_glass_red:          (DarkValues + (LightValues - DarkValues)*L.r, L.g, L.b)
     // Lower clamp at 0.0 matches Xbox 360 EDRAM 7e3 unsigned-float RT; no upper clamp
     // (Forza LightValues > 1.0, e.g. BMW_M6_13 3.999998, passes verbatim).
-    float3 flt = max(L * g_v4LensFilterScale.rgb + g_v4LensFilterBias.rgb, 0.0) * decalA;
+    float3 flt = max(L * g_v4LensFilterScale.rgb + g_v4LensFilterBias.rgb, 0.0);
+    // When broken > 0.005, missing glass (decalA -> 0) stops filtering (flt -> 1.0) so the
+    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
+    flt = lerp(float3(1.0, 1.0, 1.0), flt, decalA);
     // Fade filter toward identity (1.0) in distance fog so fogged surfaces don't darken
     flt = lerp(flt, float3(1.0, 1.0, 1.0), i.fogBroken.x);
     return float4(flt, 1.0);
@@ -529,15 +542,15 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
 
     // Forza opacity in sqrt-blend space:
     //   a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0.0), GlassMaxOpacity)
+    // When broken > 0.005, missing glass (decalA -> 0) scales cover opacity by decalA so the
+    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
     // Premultiplied alpha (rs_srcblend = ONE, rs_destblend = INVSRCALPHA):
     //   RGB_out = a^2 * coverRgb, A_out = 1 - (1 - a)^2 = a*(2 - a)
     //   => HDR_out = a^2 * coverRgb + (1 - a)^2 * B_lin
-    // When broken > 0.005, scaling both premulRgb and (1 - a_lin) by decalA multiplies the
-    // composited lamp stack by decalA (matching vanilla Lights_LOD1 GPCH 173).
     float a = min(max(max(tex.a * isTex, g_v4CoverGlassColor.w) + sp + Fr_raw, 0.0), g_v4CoverParams.y);
+    a *= decalA;
     float a_lin = saturate(a * (2.0 - a));
-    float3 premulRgb = (a * a) * coverRgb * decalA;
-    a_lin = 1.0 - decalA * (1.0 - a_lin);
+    float3 premulRgb = (a * a) * coverRgb;
     float3 outRgb = lerp(premulRgb, a_lin * s_FogColour.rgb, i.viewF.w);
     outRgb = lerp(outRgb, a_lin * g_vec4FinalTintColour.rgb, g_vec4FinalTintColour.a);
     return float4(max(outRgb, 0.0), a_lin);
@@ -1038,6 +1051,7 @@ def _common_vs_gppm(*, lod1: bool) -> list[bytes]:
         _gppm_rec("g_PanelTransforms", 6, vals_u=(0, 96, 0, 0)),
         _gppm_rec("g_v4PerPanelData", 6, vals_u=(0, 64, 0, 0)),
         _gppm_rec("g_v4LightColours", 6, vals_u=(0, 32, 0, 0)),
+        _gppm_rec("g_fDamageEnabled", 1, (0.0, 0.0, 0.0, 0.0)),
         _gppm_rec("g_mtxWorldRotationToScreen", 3),
         _gppm_rec("g_vLightMapOffsetScale", 2),
         _gppm_rec("s_CamPos", 2),
@@ -1071,7 +1085,7 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
     )
     out["FORZA_LensMultiply"] = (
         UID_LENS_MUL,
-        _build_gpch_entry(UID_LENS_MUL, GPVD_STANDARD, gppm_mul, gpus_mul, 0xF024A001),
+        _build_gpch_entry(UID_LENS_MUL, GPVD_STANDARD, gppm_mul, gpus_mul, struct.unpack("<I", UID_LENS_MUL[:4])[0]),
     )
 
     # 2 & 3. FORZA_LensReflect (Full + LOD1)
@@ -1342,11 +1356,13 @@ def build_optics_maco(
         mh = list(struct.unpack_from("<10I", leaf_bytes(stream, marh)))
         pass_hash = mh[0]
         if pass_hash in COLOUR_PASSES:
+            dmg_flag = 1.0 if pass_hash in DAMAGED_COLOUR_PASSES else 0.0
+            pass_marps = [*colour_marps, marp_float("g_fDamageEnabled", dmg_flag)]
             mh[4], mh[5] = gp_h, gp_v
             mh[6] = pass_hash
-            mh[8] = len(colour_marps)
+            mh[8] = len(pass_marps)
             marh.payload = struct.pack("<10I", *mh)
-            marc.children = [marh] + [_make_marp_entry(sample_marp, d) for d in colour_marps]
+            marc.children = [marh] + [_make_marp_entry(sample_marp, d) for d in pass_marps]
         else:
             depth_marps = [
                 marp_rs("rs_alphablendenable", 1),

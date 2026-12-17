@@ -1455,31 +1455,50 @@ class DamagePlan:
         return material not in cached[1]
 
     def _uv1(
-        self, f: HostField, p, pair, material: bytes, any_panel: bool = False, normal=None, chart: int | None = None
+        self,
+        f: HostField,
+        p,
+        pair,
+        material: bytes,
+        any_panel: bool = False,
+        normal=None,
+        chart: int | None = None,
+        *,
+        lamp: bool = False,
     ):
         """(UV1, host chart) or None."""
-        key = (id(f), pair, material, p, any_panel, normal, chart)
+        key = (
+            (id(f), pair, material, p, any_panel, normal, chart, True)
+            if lamp
+            else (id(f), pair, material, p, any_panel, normal, chart)
+        )
         cache = self.__dict__.setdefault("_uv1_cache", {})
         if key not in cache:
             cache[key] = f.uv1.lookup(
-                self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart
+                self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart, lamp=lamp
             )
         return cache[key]
 
     def _uv1_prefetch(self, f: HostField, items) -> None:
-        """_uv1 for many (p, pair, material, any_panel, normal, chart) at once into
+        """_uv1 for many (p, pair, material, any_panel, normal, chart[, lamp]) at once into
         its cache (Uv1Field.lookup_many)."""
         cache = self.__dict__.setdefault("_uv1_cache", {})
         fid = id(f)
         todo_keys = []
         todo_raw = []
         seen = set()
-        for p, pair, material, any_panel, normal, chart in items:
-            key = (fid, pair, material, p, any_panel, normal, chart)
+        for item in items:
+            p, pair, material, any_panel, normal, chart = item[:6]
+            lamp = bool(item[6]) if len(item) > 6 else False
+            key = (
+                (fid, pair, material, p, any_panel, normal, chart, True)
+                if lamp
+                else (fid, pair, material, p, any_panel, normal, chart)
+            )
             if key not in cache and key not in seen:
                 seen.add(key)
                 todo_keys.append(key)
-                todo_raw.append((p, pair, material, any_panel, normal, chart))
+                todo_raw.append((p, pair, material, any_panel, normal, chart, lamp))
         if not todo_keys:
             return
         if "_forza_norm" not in self.__dict__ and hasattr(self, "forza_box"):
@@ -1487,13 +1506,13 @@ class DamagePlan:
             fhs = np.asarray(self.forza_box.size, dtype=np.float64) / 2.0
             normed = ((np.array([r[0] for r in todo_raw], dtype=np.float64) - fc) / fhs).tolist()
             vals = [
-                (tuple(qn), pair, material, self._is_local(f, material), any_panel, normal, chart)
-                for qn, (_, pair, material, any_panel, normal, chart) in zip(normed, todo_raw, strict=True)
+                (tuple(qn), pair, material, self._is_local(f, material), any_panel, normal, chart, lamp)
+                for qn, (_, pair, material, any_panel, normal, chart, lamp) in zip(normed, todo_raw, strict=True)
             ]
         else:
             vals = [
-                (self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart)
-                for p, pair, material, any_panel, normal, chart in todo_raw
+                (self._forza_norm(p), pair, material, self._is_local(f, material), any_panel, normal, chart, lamp)
+                for p, pair, material, any_panel, normal, chart, lamp in todo_raw
             ]
         for key, hit in zip(todo_keys, f.uv1.lookup_many(vals), strict=True):
             cache[key] = hit
@@ -1540,12 +1559,13 @@ class DamagePlan:
                     at_p = None
                     disp.append((pair, p))
                 if do_uv1:
-                    material = paint_mat if (buf[at + o9 + 2] == 0 and sub_local) else sub.material
+                    is_lamp = buf[at + o9 + 2] > 0
+                    material = paint_mat if (not is_lamp and sub_local) else sub.material
                     nrm = stored_normal(buf, at + o5)
-                    uv1.append((p, pair, material, False, nrm, None))
-                    rows.append((v, at, raw, p, others, at_p, material, nrm))
+                    uv1.append((p, pair, material, False, nrm, None, is_lamp))
+                    rows.append((v, at, raw, p, others, at_p, material, nrm, is_lamp))
                 else:
-                    rows.append((v, at, raw, p, others, at_p, None, None))
+                    rows.append((v, at, raw, p, others, at_p, None, None, False))
             parsed.append((idx, verts, rows))
         self._disp_prefetch(f, disp)
         if uv1:
@@ -1575,7 +1595,7 @@ class DamagePlan:
             idx, verts, rows = item
             do_uv1 = stride == 32 and f.uv1 is not None
             pos, dmg, charts = {}, {}, {}
-            for v, at, raw, p, others, at_p, material, nrm in rows:
+            for v, at, raw, p, others, at_p, material, nrm, is_lamp in rows:
                 pos[v] = p
                 # A position shared with other never-swinging panels (a seam inside
                 # one Forza surface) gets the same crushed position on each, so the
@@ -1606,7 +1626,12 @@ class DamagePlan:
                 buf[at + o9 + 1] = b1_bnd
                 pack_4e(buf, at + o12, q[0], q[1], q[2], 1.0)
                 if do_uv1:
-                    hit = uv1_cache[(fid, pair, material, p, False, nrm, None)]
+                    uv_key = (
+                        (fid, pair, material, p, False, nrm, None, True)
+                        if is_lamp
+                        else (fid, pair, material, p, False, nrm, None)
+                    )
+                    hit = uv1_cache[uv_key]
                     if hit is not None:
                         pack_2e(buf, at + 12, hit[0][0], hit[0][1])  # semantic 8 components 2, 3
                         charts[v] = hit[1]
@@ -1637,10 +1662,19 @@ class DamagePlan:
             chart = Counter(cs).most_common(1)[0][0]
             for j, v in enumerate(tri):
                 if cs[j] != chart and (v, chart) not in asks:
+                    is_lamp = buf[v * stride + LAYOUT[stride][0] + 2] > 0
                     material = sub.material
-                    if buf[v * stride + LAYOUT[stride][0] + 2] == 0 and self._is_local(f, material):
+                    if not is_lamp and self._is_local(f, material):
                         material = self.f2d.PAINT
-                    asks[(v, chart)] = (pos[v], pair, material, False, stored_normal(buf, v * stride + o5), chart)
+                    asks[(v, chart)] = (
+                        pos[v],
+                        pair,
+                        material,
+                        False,
+                        stored_normal(buf, v * stride + o5),
+                        chart,
+                        is_lamp,
+                    )
         if asks:
             self._uv1_prefetch(f, list(asks.values()))
         copies: dict[tuple, int | None] = {}
@@ -1656,10 +1690,13 @@ class DamagePlan:
                 key = (v, chart)
                 if key not in copies:
                     copies[key] = None
+                    is_lamp = buf[v * stride + LAYOUT[stride][0] + 2] > 0
                     material = sub.material
-                    if buf[v * stride + LAYOUT[stride][0] + 2] == 0 and self._is_local(f, material):
+                    if not is_lamp and self._is_local(f, material):
                         material = self.f2d.PAINT  # as in _finish: non-lamp Lights triangles
-                    hit = self._uv1(f, pos[v], pair, material, normal=stored_normal(buf, v * stride + o5), chart=chart)
+                    hit = self._uv1(
+                        f, pos[v], pair, material, normal=stored_normal(buf, v * stride + o5), chart=chart, lamp=is_lamp
+                    )
                     new = len(buf) // stride
                     why = (
                         "no hit"

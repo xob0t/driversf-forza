@@ -121,9 +121,6 @@ void* alloc_exec(size_t n);
 //                     without that answer (#511)
 //   archive.slots     [archive] vehicle_slots: more kind-0 spool slots (vehicle models held at once)
 //                     than the vanilla 35, so traffic sets can take more models (mod_archive.cpp)
-//   archive.lamp_shaders  runtime injection of custom lamp-optics GPCH shaders into dngvehicles.sp's
-//                     SSIC (ssic_optics.cpp), so .dsfcar packages render native Forza lamp optics
-//                     beside unmodified vanilla Install\dngvehicles.sp (#716)
 //   lua.bootstrap     [lua] bootstrap: built-in Lua bootstrapper hooking OpenScriptLoader
 //                     (0x005E7E04) to run Common\UserLuaScripts\bootstrap.lua and log print()
 //                     to Driver.log without DriverNGHook.asi or VC++ x86 redistributable
@@ -133,8 +130,9 @@ void* alloc_exec(size_t n);
 //                     (mod_locale.cpp), removing copied Locale\<lang>\global.fchunk files
 //   hud.fonts         [archive] glyphs_list: virtual media\Fonts.fchunk extra glyph pages and card
 //                     emblem injection (font_virtual.cpp), removing dsfcars\generated\Fonts.fchunk
-//   archive.lamp_shaders_v2  stride-32 lamp-optics GPCHs with s12 crush morph, broken-lamp UV1
-//                     shatter (g_texDecalNormalMap), and exact sqrt-RT pass-1 reflection energy
+//   archive.lamp_shaders_v2  runtime injection of v2 (0xF024A011..0xF024A015) stride-32 lamp-optics
+//                     GPCHs into dngvehicles.sp's SSIC (ssic_optics.cpp), with pass-gated s12
+//                     crush morph, broken-lamp UV1 shatter, and exact sqrt-RT pass-1 reflection
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v2"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v2"
 extern const char dsf_capabilities[];

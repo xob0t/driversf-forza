@@ -542,7 +542,8 @@ class TestUpvhOpticsLint(unittest.TestCase):
         mahe = _leaf("MAHE", mahe_uid + bytes(8))
         matx = _leaf("MATX", name.encode("latin-1") + b"\0")
         marh_data = bytearray(40)
-        struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+        pass_hash = next(iter(ls.COLOUR_PASSES - ls.DAMAGED_COLOUR_PASSES))
+        struct.pack_into("<I", marh_data, 0, pass_hash)
         marh_data[16:24] = gp_uid
         marh = _leaf("MARH", bytes(marh_data))
         marps = [
@@ -554,6 +555,7 @@ class TestUpvhOpticsLint(unittest.TestCase):
             rs("rs_zwriteenable", zwrite),
             rs("SortMode", 1, ptype=10),
             _leaf("MARP", ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID)),
+            _leaf("MARP", ls.marp_float("g_fDamageEnabled", 0.0)),
         ]
         marc = _container("MARC", [marh, *marps])
         return _container("MACO", [mahe, matx, marc])
@@ -686,7 +688,7 @@ class TestUpvhOpticsLint(unittest.TestCase):
 
 class TestReviewFixes(unittest.TestCase):
     def test_dsfcar_requires_lamp_shaders_and_check_plugin(self) -> None:
-        """P1.1: car.sp referencing FORZA_* GPCH requires archive.lamp_shaders; check_plugin enforces it."""
+        """P1.1: car.sp referencing FORZA_* v2 GPCH requires archive.lamp_shaders_v2; check_plugin enforces it."""
         import tempfile
 
         from dsfforza.build import car_manager, dsfcar
@@ -726,8 +728,7 @@ class TestReviewFixes(unittest.TestCase):
 
             new_asi = Path(tmp) / "new.asi"
             new_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages "
-                b"archive.lamp_shaders archive.lamp_shaders_v2\0"
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\0"
             )
             car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], "test")
 
@@ -1509,6 +1510,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
             }
             self.assertIn("g_v4PerPanelData", names, name)
             self.assertIn("g_v4LightColours", names, name)
+            self.assertIn("g_fDamageEnabled", names, name)
             self.assertIn("g_samDecalNormalMap", names, name)
             self.assertIn("g_texDecalNormalMap", names, name)
             self.assertNotIn("g_fTexMul2", names, name)
@@ -1700,21 +1702,93 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         self.assertAlmostEqual(uv1_unlit[1], 0.01, places=2)
         self.assertAlmostEqual(s12_unlit[2], -0.2, places=2)
 
-    def test_uv1_field_filters_non_lamp_trims_and_unions_interior_local_materials(self) -> None:
-        """Broken-lamp UV1 pool keeps only s9.byte2 > 0 host lamp tris and exterior unions interior MACOs."""
+    def test_build_optics_maco_sets_per_pass_damage_enabled_flag(self) -> None:
+        """P1 #1: build_optics_maco sets g_fDamageEnabled=0.0 on the 4 undamaged passes and 1.0 on the 2 damaged passes."""
+        sample_marp = _leaf("MARP", ls.marp_float("dummy", 0.0))
+        marcs = []
+        for pass_hash in sorted(ls.COLOUR_PASSES):
+            marh_data = bytearray(40)
+            struct.pack_into("<I", marh_data, 0, pass_hash)
+            marcs.append(_container("MARC", [_leaf("MARH", bytes(marh_data)), sample_marp]))
+        # Also include a depth pass (non-colour)
+        depth_marh = bytearray(40)
+        struct.pack_into("<I", depth_marh, 0, 0xC41D2DA4)
+        marcs.append(_container("MARC", [_leaf("MARH", bytes(depth_marh)), sample_marp]))
+        template = _container("MACO", [_leaf("MAHE", b"\x00" * 16), _leaf("MATX", b"R:\\Glass.matxml\0"), *marcs])
+
+        spec = ls.lens_mul_spec("detail_glass_red", {})
+        maco = ls.build_optics_maco(
+            io.BytesIO(),
+            template,
+            b"\x55" * 8,
+            "FORZA_LensMultiply_0",
+            ls.UID_LENS_MUL,
+            ls.make_mul_marps(spec, b"\x01" * 8),
+        )
+        seen_passes: dict[int, float] = {}
+        for marc in maco.children:
+            if marc.tag != "MARC":
+                continue
+            ph = struct.unpack_from("<I", marc.children[0].payload, 0)[0]
+            if ph not in ls.COLOUR_PASSES:
+                continue
+            floats = {
+                p.payload[:32].split(b"\0", 1)[0].decode("latin-1"): struct.unpack_from("<f", p.payload, 32)[0]
+                for p in marc.children[1:]
+                if struct.unpack_from("<I", p.payload, 48)[0] == 1
+            }
+            self.assertIn("g_fDamageEnabled", floats, hex(ph))
+            seen_passes[ph] = floats["g_fDamageEnabled"]
+
+        self.assertEqual(set(seen_passes), ls.COLOUR_PASSES)
+        for ph in ls.COLOUR_PASSES - ls.DAMAGED_COLOUR_PASSES:
+            self.assertEqual(seen_passes[ph], 0.0, f"undamaged pass {ph:#x} must have g_fDamageEnabled=0.0")
+        for ph in ls.DAMAGED_COLOUR_PASSES:
+            self.assertEqual(seen_passes[ph], 1.0, f"damaged pass {ph:#x} must have g_fDamageEnabled=1.0")
+        self.assertEqual(ls.DAMAGED_COLOUR_PASSES, frozenset({0x57937537, 0xAF357C52}))
+
+    def test_v2_gpch_uids_upgrade_archive_with_v1_gpchs(self) -> None:
+        """P2 #2: v2 GPCH UIDs (0xF024A011..0xF024A015) are distinct from v1 and append cleanly beside v1."""
+        v1_uids = {struct.pack("<II", h, 100) for h in range(0xF024A001, 0xF024A006)}
+        v2_uids = {struct.pack("<II", h, 100) for h in range(0xF024A011, 0xF024A016)}
+        self.assertEqual(ls.ALL_GPCH_UIDS, v2_uids)
+        self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v1_uids))
+
+        # Seed a synthetic SSIC with all 5 v1 GPCH UIDs already present in DRSP[0] and MDID
+        stream, ssic = _synthetic_ssic()
+        mdxn = ssic.children[0]
+        drsp0, drsp4 = mdxn.children[0], mdxn.children[4]
+        for u in sorted(v1_uids):
+            drsp0.children.append(_container("GPCH", [_leaf("GPCI", u)]))
+        mdid = drsp4.children[0]
+        mdid.payload = mdid.payload + b"".join(sorted(v1_uids))
+
+        added = ls.inject_ssic_gpchs(stream, ssic)
+        self.assertEqual(added, 5)
+        gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
+        self.assertTrue(v2_uids.issubset(gpci_all))
+        self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
+
+    def test_uv1_field_dedicated_lamp_pool_preserves_chassis_shared_and_unlit_lights(self) -> None:
+        """P2 #1: General Uv1Field pool keeps vehicle-specific chassis, shared trims, and unlit Lights 100%
+        untouched; lit lamp vertices (lamp=True) query the dedicated host lit-lamp UV1 pool."""
         from dsfforza.convert import forza2dsf
-        from dsfforza.convert.damage import host_cache
+        from dsfforza.convert.damage.core import Box
         from dsfforza.convert.damage.uv import Uv1Field
 
         host_lights_mat = b"\xaa" * 8
+        host_chassis_mat = b"\xbb" * 8
+        shared_mirror_mat = b"\xcc" * 8
         paint_mat = forza2dsf.PAINT
         pts = [
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # lit lamp tri (broken-lamp tile)
-            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0]],  # unlit trim on Lights (clean texel)
-            [[0.2, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.0, 0.0]],  # shared paint tri
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 0: lit lamp tri (broken-lamp tile)
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 1: unlit trim on Lights (clean texel)
+            [[0.5, 0.0, 0.0], [1.5, 0.0, 0.0], [0.5, 1.0, 0.0]],  # 2: vehicle-specific chassis tri (host 197/198)
+            [[0.5, 0.5, 0.0], [1.5, 0.5, 0.0], [0.5, 1.5, 0.0]],  # 3: shared mirror/prop tri
+            [[0.2, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.0, 0.0]],  # 4: shared paint tri
         ]
         meta = [
-            # Host Lights submodel defined in interior entry (is_loc=False on ext) with 1 lit + 1 unlit trim
+            # Host Lights submodel defined in interior (is_loc=False on ext), 1 lit + 1 unlit trim
             (
                 [[[0.64, 0.35]] * 3, [[0.98, 0.01]] * 3],
                 [(0, 0), (0, 0)],
@@ -1725,7 +1799,29 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
                 [0.0, 0.0],
                 [1.0, 1.0],
             ),
-            # Shared paint submodel (lit_tri=None)
+            # Vehicle-specific chassis (is_loc=True, lit_tri=[False])
+            (
+                [[[0.33, 0.44]] * 3],
+                [(0, 0)],
+                host_chassis_mat,
+                True,
+                [False],
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+            # Shared mirror/prop (is_loc=False, lit_tri=[False])
+            (
+                [[[0.22, 0.88]] * 3],
+                [(0, 0)],
+                shared_mirror_mat,
+                False,
+                [False],
+                [0.0],
+                [0.0],
+                [1.0],
+            ),
+            # Shared paint (lit_tri=None)
             (
                 [[[0.10, 0.20]] * 3],
                 [(0, 0)],
@@ -1737,30 +1833,43 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
                 [1.0],
             ),
         ]
-        out = Uv1Field._build_uv1_tris(pts, meta, mask=2)
-        # Non-lamp trim triangle is skipped; lit lamp triangle is promoted to local=True; paint stays local=False
-        self.assertEqual(len(out), 2)
-        self.assertEqual(out[0][3], host_lights_mat)
-        self.assertTrue(out[0][4])
-        self.assertAlmostEqual(out[0][1][0][0], 0.64)
-        self.assertEqual(out[1][3], paint_mat)
-        self.assertFalse(out[1][4])
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(pts, meta)
+        # All 5 triangles remain in the general pool untouched; only index 0 is in lamp_tris
+        self.assertEqual(len(out_tris), 5)
+        self.assertEqual(lamp_tris, {0})
+        self.assertFalse(out_tris[0][4])  # is_loc unchanged!
+        self.assertTrue(out_tris[2][4])  # chassis local flag preserved!
 
-        # _entry_local unions interior MACOs into exterior (idx=1) when exterior holds no MACOs itself
-        def _fake_vehc(uid: bytes | None) -> chnk.Entry:
-            children = []
-            if uid is not None:
-                children.append(_container("MACO", [_leaf("MAHE", uid + b"\0" * 24)]))
-            return _container("VEHC", [_container("MDXN", [_container("DRSP", children)])])
+        box = Box((-2.0, -2.0, -2.0), (2.0, 2.0, 2.0))
+        uvf = Uv1Field(out_tris, box, lamp_tris=lamp_tris)
+        uvf_base = Uv1Field(out_tris, box)  # without lamp_tris
 
-        e_full = _fake_vehc(b"\x11" * 8)
-        e_ext = _fake_vehc(None)
-        e_int = _fake_vehc(host_lights_mat)
-        buf = io.BytesIO()
-        entries = [e_full, e_ext, e_int]
-        self.assertEqual(host_cache._entry_local(buf, entries, 0), {b"\x11" * 8})
-        self.assertEqual(host_cache._entry_local(buf, entries, 1), {host_lights_mat})
-        self.assertEqual(host_cache._entry_local(buf, entries, 2), {host_lights_mat})
+        # Every non-lamp query (chassis, shared mirror, unlit Lights, paint) matches baseline bit-for-bit
+        for q, mat, is_loc in (
+            ((0.6, 0.1, 0.0), host_chassis_mat, True),
+            ((0.6, 0.6, 0.0), shared_mirror_mat, False),
+            ((0.2, 0.1, 0.0), paint_mat, False),
+            ((0.05, 0.05, 0.0), host_lights_mat, False),
+        ):
+            self.assertEqual(
+                uvf.lookup(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, lamp=False),
+                uvf_base.lookup(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, lamp=False),
+            )
+            self.assertEqual(
+                uvf.lookup_many([(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None, False)]),
+                uvf_base.lookup_many([(q, (0, 0), mat, is_loc, False, (0.0, 0.0, 1.0), None)]),
+            )
+
+        # Lit lamp query (lamp=True) hits the dedicated broken-lamp UV1 (0.64, 0.35) even when local=False
+        # and even on an unrelated custom optics material UID!
+        optics_uid = b"\xfe\x12\x00\x01\x02\x03\x04\x2d"
+        hit_scalar = uvf.lookup((0.6, 0.1, 0.0), (0, 0), optics_uid, False, False, (0.0, 0.0, 1.0), None, lamp=True)
+        hit_batch = uvf.lookup_many([((0.6, 0.1, 0.0), (0, 0), optics_uid, False, False, (0.0, 0.0, 1.0), None, True)])[
+            0
+        ]
+        self.assertEqual(hit_scalar, hit_batch)
+        self.assertAlmostEqual(hit_scalar[0][0], 0.64, places=5)
+        self.assertAlmostEqual(hit_scalar[0][1], 0.35, places=5)
 
 
 if __name__ == "__main__":

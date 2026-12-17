@@ -1,32 +1,32 @@
 {
   "FORZA_LampCover_Full": {
-    "bytes": 13520,
-    "fxb_sha256": "d809cc8d3ddaad4e3c7202444a015e6347f1241f967b6dd0645113c395a09369",
-    "hlsl_sha256": "32dde9d8a45ab25375c8c941b4d23f5268644ac312c4a2f52796c970ad379c32",
-    "uid": "04a024f064000000"
+    "bytes": 13728,
+    "fxb_sha256": "7d3f2ef2817473371b8a4ddc70814b5a23774ea1eac5391f50b81e7acad9e771",
+    "hlsl_sha256": "0088d7efea2068fdfe951ceef2666bac06e37a6f10834e7c6cd2a1a540b1d55f",
+    "uid": "14a024f064000000"
   },
   "FORZA_LampCover_LOD1": {
-    "bytes": 14104,
-    "fxb_sha256": "cca605b5b17d93190d0c039a9da8bf1aa3b1eb2f6d4a6a3138f24bea8ceb73d7",
-    "hlsl_sha256": "28b29ce86d6e2a3c4fafaef13923495d697775e3eccc28406952719637cdb206",
-    "uid": "05a024f064000000"
+    "bytes": 14308,
+    "fxb_sha256": "0a69a39257282c56ca2ce93c997ee5ae9a675d303c623d0e52a5f78dba08dfdc",
+    "hlsl_sha256": "a6da39d0d0271b313e6a29aeb1179b5c76c18e1d82e20d55c467cda357cf0450",
+    "uid": "15a024f064000000"
   },
   "FORZA_LensMultiply": {
-    "bytes": 9492,
-    "fxb_sha256": "da8853677f2017eccb1c4982a66470469702dbe89958de9cb5a0f8969f135a35",
-    "hlsl_sha256": "2fd4b8cf0ff6e6d176fdd2e5bd15ff9d2a31d478da0f1b72573949af284b767f",
-    "uid": "01a024f064000000"
+    "bytes": 9748,
+    "fxb_sha256": "c8898d2f20c04db56f6bbef765947cdb623b3ff3943c41263b065c9b337b46cc",
+    "hlsl_sha256": "2962e250565f8851520ff75163a25cce3ccea6633252512b74988813fbfda794",
+    "uid": "11a024f064000000"
   },
   "FORZA_LensReflect_Full": {
-    "bytes": 10972,
-    "fxb_sha256": "7e9c87dde6aa18d431fc0842ba41a45365b134e2c1563d1db783cc7b59a79726",
-    "hlsl_sha256": "4966b6f594438ef2c542fa3ce2171443f753b58282af73ec8b3488200cbcc74a",
-    "uid": "02a024f064000000"
+    "bytes": 11212,
+    "fxb_sha256": "eb6dd977ca17741f6f8aed2e44bd2e956ed035f1f2b5879ac93dc053199bf3bc",
+    "hlsl_sha256": "15df54e225e8c92ebeef4b13acb17757ebacbdb4aa8fd22b5516ffaab8d09c02",
+    "uid": "12a024f064000000"
   },
   "FORZA_LensReflect_LOD1": {
-    "bytes": 11560,
-    "fxb_sha256": "cbc5ab829f8c29fe3cf2f4931e361bc1ad2ef065c518ae6eb8e3115cd7e57581",
-    "hlsl_sha256": "2737fbd81e6e2b212fcfbdb056b12ca2d576e891d4700275d7f00893b0c64351",
-    "uid": "03a024f064000000"
+    "bytes": 11796,
+    "fxb_sha256": "8bdc277c6ba7848df93cbd2513de6774dce9fd6f61046a5ceabd84cc9aebbe42",
+    "hlsl_sha256": "60de6ee83cd9894991d84254bc9d38bd9b12a8100a29c4aaa3f6a45e04db9783",
+    "uid": "13a024f064000000"
   }
 }

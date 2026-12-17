@@ -187,11 +187,12 @@ class Uv1Field:
     coordinates normalised by the host car box, grouped for lookups by
     (panel pair, material), material class and all."""
 
-    def __init__(self, tris, box: Box):
+    def __init__(self, tris, box: Box, lamp_tris: set[int] | frozenset[int] | None = None):
         self.box = box
         self.tris = tris  # (normalised a, b, c), (uv a, b, c), pair, material, local, unit normal
         self.groups: dict[tuple, Grid] = {}
         keys = defaultdict(list)
+        lamp_set = lamp_tris or ()
         for n, t in enumerate(tris):
             uvs = t[1]
             # Triangles whose UV1 collapses to one texel are the surfaces
@@ -215,6 +216,9 @@ class Uv1Field:
             keys[("pc", t[2], t[4])].append(n)
             keys[("c", t[4])].append(n)
             keys[("all",)].append(n)
+            if n in lamp_set:
+                keys[("lamp_p", t[2])].append(n)
+                keys[("lamp",)].append(n)
         # Charts: triangles joined through vertices with the same position and UV1.
         parent = list(range(len(tris)))
 
@@ -326,45 +330,56 @@ class Uv1Field:
         c_arr = np.array(box.centre, dtype=np.float64)
         hs_arr = np.array(box.size, dtype=np.float64) / 2.0
         norm_pts = ((all_pts - c_arr) / hs_arr).tolist()
-        return Uv1Field(Uv1Field._build_uv1_tris(norm_pts, meta, mask), box)
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(norm_pts, meta)
+        return Uv1Field(out_tris, box, lamp_tris=lamp_tris)
 
     @staticmethod
-    def _build_uv1_tris(norm_pts: list, meta: list, mask: int) -> list:
-        # On exterior/full entries (mask 4/2), only host lamp triangles (s9.byte2 > 0 on non-shared
-        # Lights materials) belong in the broken-lamp UV1 pool; non-lamp triangles on Lights carry
-        # the clean texel (0.98, 0.01) and variant hosts may define Lights_LOD1 in another entry.
-        has_any_lit = mask in (4, 2) and any(lt is not None and any(lt) for _, _, _, _, lt, _, _, _ in meta)
+    def _build_uv1_tris(norm_pts: list, meta: list) -> tuple[list, set[int]]:
+        """Build the general UV1 triangle list (100% untouched for paint/chassis/shared/unlit)
+        and the dedicated index set of host lit-lamp triangles (s9.byte2 > 0 on non-shared
+        Lights materials) for broken-lamp UV1 lookups."""
         out_tris = []
+        lamp_tris: set[int] = set()
         offset = 0
         for uvs_list, s9_list, mat, is_loc, lit_tri, nx, ny, nz in meta:
             m = len(uvs_list)
             pts_slice = norm_pts[offset : offset + m]
             offset += m
-            keep = lit_tri if (has_any_lit and lit_tri is not None) else None
-            loc_val = True if keep is not None else is_loc
             s9_iter = s9_list if s9_list is not None else [(0, 0)] * m
             for i, (p, u, s, x, y, z) in enumerate(zip(pts_slice, uvs_list, s9_iter, nx, ny, nz, strict=True)):
-                if keep is not None and not keep[i]:
-                    continue
+                if lit_tri is not None and lit_tri[i]:
+                    lamp_tris.add(len(out_tris))
                 out_tris.append(
                     (
                         ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
                         [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
                         (s[0], s[1]),
                         mat,
-                        loc_val,
+                        is_loc,
                         (x, y, z),
                     )
                 )
-        return out_tris
+        return out_tris, lamp_tris
 
     def lookup(
-        self, q, pair, material: bytes, local: bool, any_panel: bool = False, normal=None, chart: int | None = None
+        self,
+        q,
+        pair,
+        material: bytes,
+        local: bool,
+        any_panel: bool = False,
+        normal=None,
+        chart: int | None = None,
+        *,
+        lamp: bool = False,
     ):
         """(UV1, chart) at normalised point q from the nearest host triangle
         facing the same way (`normal`, car space): same panel and material, else
-        same panel and material class, else same class; only `chart` if given."""
-        for key in self._keys(pair, material, local, any_panel, chart):
+        same panel and material class, else same class; only `chart` if given.
+        When `lamp` is True (vertices with s9.byte2 > 0), prefers the dedicated
+        host lit-lamp triangle pool so broken-lamp UV1 never drifts onto paint
+        or non-lamp Lights trims."""
+        for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
             grid = self.groups.get(key)
             if grid is None:
                 continue
@@ -384,10 +399,12 @@ class Uv1Field:
         return None
 
     @staticmethod
-    def _keys(pair, material: bytes, local: bool, any_panel: bool, chart: int | None) -> list:
+    def _keys(pair, material: bytes, local: bool, any_panel: bool, chart: int | None, *, lamp: bool = False) -> list:
         """The groups lookup tries, in order."""
+        lamp_keys = (([] if any_panel else [("lamp_p", pair)]) + [("lamp",)]) if lamp else []
         return (
             ([("chart", chart)] if chart is not None else [])
+            + lamp_keys
             + ([] if any_panel else [("pm", pair, material), ("pc", pair, local)])
             + [("c", local), ("all",), ("tiled",)]
         )
@@ -475,8 +492,10 @@ class Uv1Field:
         non-finite score goes to lookup."""
         out: list = [None] * len(items)
         by_group = defaultdict(list)
-        for i, (_, pair, material, local, any_panel, _, chart) in enumerate(items):
-            for key in self._keys(pair, material, local, any_panel, chart):
+        for i, item in enumerate(items):
+            _, pair, material, local, any_panel, _, chart = item[:7]
+            lamp = item[7] if len(item) > 7 else False
+            for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
                 grid = self.groups.get(key)
                 if grid is not None and grid.points:
                     by_group[key].append(i)
@@ -500,7 +519,8 @@ class Uv1Field:
         for key, idx in by_group.items():
             self._lookup_group(self.groups[key], items, idx, corners, edges, tnormals, tuvs, out, slow)
         for i in slow:
-            out[i] = self.lookup(*items[i])
+            it = items[i]
+            out[i] = self.lookup(*it[:7], lamp=bool(it[7]) if len(it) > 7 else False)
         return out
 
 

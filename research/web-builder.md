@@ -221,7 +221,7 @@ files (`<input type="file">`):
 1. **Game folder inspection & runtime checklist** (driven by `manifest.json`):
    - Verifies `Driver.exe` and `Install/dngvehicles.sp` (1.04 SHA-256 check).
    - Checks `plugins/dsfcars.asi` (existence, SHA-256, and required capabilities:
-     `archive.packages`, `archive.ids`, `lua.packages`, `lua.bootstrap`, `archive.lamp_shaders`)
+     `archive.packages`, `archive.ids`, `lua.packages`, `lua.bootstrap`, `archive.lamp_shaders_v2`)
      and offers `assets/dsfcars.asi` + writes `assets/dsfcars.ini` (with `packages=1`) when missing
      or outdated. Because `dsfcars.asi` with `lua.bootstrap` (#729) bootstraps Lua itself with a
      static CRT, neither `DriverNGHook.asi` nor the VC++ 2015-2022 x86 runtime is required on

@@ -937,17 +937,21 @@ def _check_optics_maco(
             bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: GPCH {gp_uid.hex()} != {expected[0].hex()}")
         rs: dict[str, int] = {}
         tex_uids: dict[str, bytes] = {}
+        floats: dict[str, float] = {}
         for marp in marc.children:
             if marp.tag != "MARP":
                 continue
             p = leaf_bytes(stream, marp)
             ptype = struct.unpack_from("<I", p, 48)[0]
             pname = p[:32].split(b"\0")[0].decode("latin-1", "replace")
-            if ptype in (10, 11):
+            if ptype == 1:
+                floats[pname] = struct.unpack_from("<f", p, 32)[0]
+            elif ptype in (10, 11):
                 rs[pname] = struct.unpack_from("<I", p, 36)[0]
             elif ptype == 9:
                 tex_uids[pname] = p[32:40]
         want_src, want_dst, want_cull = expected[1:] if expected is not None else (-1, -1, -1)
+        want_dmg = 1.0 if mh[0] in lamp_shaders.DAMAGED_COLOUR_PASSES else 0.0
         if (
             rs.get("rs_alphablendenable") != 1
             or rs.get("rs_zwriteenable") != 0
@@ -957,8 +961,12 @@ def _check_optics_maco(
             or rs.get("rs_destblend") != want_dst
             or rs.get("rs_cullmode") != want_cull
             or tex_uids.get("g_texDecalNormalMap") != lamp_shaders.SHARED_DECAL_NORMAL_UID
+            or floats.get("g_fDamageEnabled") != want_dmg
         ):
-            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: rs={rs} decal={tex_uids.get('g_texDecalNormalMap')}")
+            bad_marps.append(
+                f"kind {kind} {name} pass {mh[0]:#x}: rs={rs} decal={tex_uids.get('g_texDecalNormalMap')} "
+                f"dmg={floats.get('g_fDamageEnabled')}!={want_dmg}"
+            )
     return missing, bad_marps
 
 
