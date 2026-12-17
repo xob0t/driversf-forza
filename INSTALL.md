@@ -7,8 +7,10 @@ your game and your save, and what the added cars can't do.
 ## What install.cmd does
 
 1. Checks the game (Driver: San Francisco 1.04, original vehicle archive, not
-   running), the disc images, the Visual C++ x86 runtime and the disk space, and
-   stops with what to fix before anything is built or changed.
+   running), the disc images and the disk space, and stops with what to fix
+   before anything is built or changed. (The Visual C++ x86 redistributable is
+   not required; if a third-party `DriverNGHook.asi` is already installed, the
+   installer notes if the runtime is missing.)
 2. Builds every car from your discs into `out\build` (at Below Normal priority),
    each car as a package of its own (`out\build\packages\`). A later run reuses
    every car whose inputs and code didn't change.
@@ -90,8 +92,7 @@ checked against its SHA-256 (they are not in the zip):
 | --- | --- | --- |
 | [uv](https://docs.astral.sh/uv/) | 0.13.5 | runs the installer with its own Python (only if uv is missing) |
 | [vgmstream](https://github.com/vgmstream/vgmstream) | r2117 | decoding Forza's engine sound |
-| [DriverNGHook](https://github.com/xob0t/DriverNGToolkit) | 0.7.2-fix2 | runs the Lua that registers the cars (only if not installed; fork carrying fixes for upstream [#2](https://github.com/ReHamster/DriverNGToolkit/issues/2), [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3), [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4) and [#5](https://github.com/ReHamster/DriverNGToolkit/issues/5)) |
-| [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) | v9.7.4 | loads DriverNGHook and the dsfcars plugin (only if the game has no ASI loader) |
+| [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) | v9.7.4 | loads `dsfcars.asi` (only if the game has no ASI loader) |
 
 ### The car manager: cars and traffic
 
@@ -167,8 +168,7 @@ How the game picks traffic: [research/traffic.md](research/traffic.md) and
 | `dsfcars\cars\cars.txt`, `manager.json` | the list of installed cars and the ID each car keeps for good |
 | `dsfcars\generated\` | copies of the game's `Install\gui.sp`, `media\Fonts.fchunk` and `Locale\<language>\global.fchunk` with the cars' pictures, badges, nameplates, names and the garage card emblem added; the plugin opens them in place of the game's files |
 | `dinput8.dll` | Ultimate ASI Loader, only if no ASI loader is installed |
-| `plugins\DriverNGHook.asi`, `plugins\DriverNGHook\` | DriverNGHook, only if not installed |
-| `plugins\dsfcars.asi`, `plugins\dsfcars.ini` | the dsfcars plugin (below) |
+| `plugins\dsfcars.asi`, `plugins\dsfcars.ini` | the dsfcars plugin (below; includes the built-in Lua bootstrapper, so `DriverNGHook.asi` and the VC++ x86 redistributable are not needed; upgrades remove a `DriverNGHook.asi` installed by an earlier release while leaving any third-party copy alone) |
 | `Common\UserLuaScripts\bootstrap.lua` | loads `dsfcars\register.lua` (no test or debug scripts), after another mod's bootstrap it replaced (`dsfcars\chained-bootstrap.lua`) |
 | `Common\UserLuaScripts\dsfcars\` | `register.lua`, `packages.lua` (the car list), `packages_hud.lua` (names, badges, pictures), `config.lua`, `traffic.lua` (who comes as an interesting vehicle; the car manager writes it) |
 | `dsfcars\traffic\san_franciscoAI.fchunk`, `dsfcars\traffic\pools.bin` | only with traffic settings: the patched traffic sets copy (redirected over `media\san_franciscoAI.fchunk`) and the live-pool table read by `dsfcars.asi` |
@@ -181,7 +181,9 @@ install (`install.json`) and, if one was replaced, another mod's
 **The dsfcars plugin** (`dsfcars.asi`, in the zip) patches `Driver.exe` 1.04
 in memory while the game runs; the exe file itself is never changed. It loads
 each car from its own file beside the game's vehicle archive, opens the
-generated copies of the GUI files in place of the game's, and lifts the limits
+generated copies of the GUI files in place of the game's, runs the registration
+Lua (`Common\UserLuaScripts\bootstrap.lua`, standing down automatically if a
+third-party `DriverNGHook.asi` is installed), and lifts the limits
 a full roster needs: a garage that lists every added car (IDs up to 999, up to
 120 makers), and save flags for them. The cars don't load without it. Its
 settings are in `plugins\dsfcars.ini` (each part can be switched off), and it
@@ -235,7 +237,7 @@ The zip holds:
   dump;
 - the names and sizes of your disc images and what each one is;
 - the last build: the cars, the ones that failed and why;
-- the last install logs, `plugins\dsfcars.log`, DriverNGHook's `Driver.log`
+- the last install logs, `plugins\dsfcars.log`, the Lua log (`Driver.log`)
   and the game's `graphics.ini` (long logs are cut down to their start and end).
 
 No save files, disc images or game files go in, only their names and sizes.

@@ -330,9 +330,42 @@ def test_preflight_lists_every_problem_at_once():
         assert "not the vanilla 1.04 vehicle archive" in text
         assert "Disc image not found" in text
         assert "Driver.exe is running" in text
-        assert "Visual C++" in text
+        # Built-in lua.bootstrap removes the VC++ x86 requirement on clean installs.
+        assert "Visual C++" not in text
         assert "Not enough disk space" in text
-        assert text.count("\n- ") >= 5
+        assert text.count("\n- ") >= 4
+
+
+def test_preflight_vc_runtime_only_for_older_plugin_or_soft_warning_for_third_party_hook():
+    from dsfforza.build import car_manager
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        game = _fake_game(root)
+        old_asi = _touch(
+            root / "old.asi",
+            b"MZ" + car_manager.CAPABILITIES_MARKER + b"archive.packages archive.ids lua.packages\0",
+        )
+        new_asi = _touch(
+            root / "new.asi",
+            b"MZ" + car_manager.CAPABILITIES_MARKER + b"archive.packages archive.ids lua.packages lua.bootstrap\0",
+        )
+        # Older plugin without lua.bootstrap still requires VC++ x86 and DriverNGHook.
+        args_old = _args("--install-only", "--no-download", "--game", str(game), "--asi", str(old_asi), out=root / "b")
+        text_old = _problems(_run(args_old, vc=False, loader="dinput8.dll"))
+        assert "Visual C++" in text_old
+
+        # New plugin with lua.bootstrap passes preflight without VC++ x86 and without DriverNGHook.
+        args_new = _args("--install-only", "--no-download", "--game", str(game), "--asi", str(new_asi), out=root / "b")
+        run_new = _run(args_new, vc=False, loader="dinput8.dll")
+        assert _problems(run_new) == ""
+        assert not run_new.summary.notes
+
+        # With a pre-existing third-party DriverNGHook.asi and no VC++ x86: soft warning, not a blocker.
+        _touch(game / "plugins" / "DriverNGHook.asi", b"MZ third party")
+        run_tp = _run(args_new, vc=False, loader="dinput8.dll")
+        assert _problems(run_tp) == ""
+        assert any("DriverNGHook.asi" in n and "Visual C++" in n for n in run_tp.summary.notes)
 
 
 def test_preflight_build_only_skips_the_install_checks():

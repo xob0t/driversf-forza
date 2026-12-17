@@ -506,6 +506,16 @@ def check_build_packages(build: Path) -> tuple[list[Path], dict[str, Any]]:
     return files, manifest
 
 
+def plugin_has_lua_bootstrap(asi_path: Path | None) -> bool:
+    """Whether `asi_path` advertises the built-in `lua.bootstrap` capability."""
+    if asi_path is None or not Path(asi_path).is_file():
+        return False
+    from dsfforza.build import car_manager
+
+    caps = car_manager.plugin_capabilities(Path(asi_path))
+    return bool(caps and "lua.bootstrap" in caps)
+
+
 def resolve_plugin(
     asi_path: Path | None,
     package_files: list[Path] | None = None,
@@ -624,7 +634,7 @@ def get_asi_loader_dll(
             "asi-loader",
             download=download,
             missing_msg=(
-                f"No ASI loader in the game folder. DriverNGHook needs the Ultimate ASI Loader: "
+                f"No ASI loader in the game folder. dsfcars.asi needs the Ultimate ASI Loader: "
                 f"download {tool.url} and pass --asi-loader <zip or dinput8.dll>, or allow download."
             ),
             repo=repo,
@@ -1095,6 +1105,33 @@ def _archive_state(game: Path, manifest: dict[str, Any] | None) -> str:
     return "unknown (not the 1.04 vanilla archive)"
 
 
+def _log_runtime_status(game_dir: Path, *, vc_check, loader_check, log) -> None:
+    loader = loader_check(game_dir) or "none found"
+    log(f"ASI loader: {loader}")
+    asi_path = game_dir / "plugins" / "dsfcars.asi"
+    has_bootstrap = plugin_has_lua_bootstrap(asi_path)
+    has_hook = (game_dir / "plugins" / "DriverNGHook.asi").is_file()
+    if asi_path.is_file():
+        asi_log = game_dir / "plugins" / "dsfcars.log"
+        if asi_log.is_file():
+            mtime = datetime.datetime.fromtimestamp(asi_log.stat().st_mtime).isoformat(timespec="seconds")
+            last = f"; plugins\\dsfcars.log from {mtime}"
+        else:
+            last = "; no plugins\\dsfcars.log yet (game not started since)"
+        boot_note = " (built-in Lua bootstrap)" if has_bootstrap and not has_hook else ""
+        log(f"dsfcars.asi: present{boot_note}{last}")
+    for relative in LEGACY_PLUGIN:
+        if rel_path(game_dir, relative).is_file():
+            log(f"{relative}: present (the old name; --migrate removes it)")
+    if vc_check():
+        vc_state = "present"
+    elif has_hook or not has_bootstrap:
+        vc_state = "missing"
+    else:
+        vc_state = "not installed (not needed)"
+    log(f"VC++ x86 runtime: {vc_state}")
+
+
 def show_status(
     game: Path,
     *,
@@ -1148,20 +1185,7 @@ def show_status(
         else:
             now = "CHANGED since install"
         log(f"  {entry.get('action') or ''!s:<8} {entry.get('path') or ''!s:<50} {now}")
-    loader = loader_check(game_dir) or "none found"
-    log(f"ASI loader: {loader}")
-    if (game_dir / "plugins" / "dsfcars.asi").is_file():
-        asi_log = game_dir / "plugins" / "dsfcars.log"
-        if asi_log.is_file():
-            mtime = datetime.datetime.fromtimestamp(asi_log.stat().st_mtime).isoformat(timespec="seconds")
-            last = f"; plugins\\dsfcars.log from {mtime}"
-        else:
-            last = "; no plugins\\dsfcars.log yet (game not started since)"
-        log(f"dsfcars.asi: present{last}")
-    for relative in LEGACY_PLUGIN:
-        if rel_path(game_dir, relative).is_file():
-            log(f"{relative}: present (the old name; --migrate removes it)")
-    log(f"VC++ x86 runtime: {'present' if vc_check() else 'missing'}")
+    _log_runtime_status(game_dir, vc_check=vc_check, loader_check=loader_check, log=log)
 
 
 # --- install --------------------------------------------------------------------------------
@@ -1220,6 +1244,7 @@ def _prepare_hook_prereqs(
     opts: InstallOptions,
     ours: set[str],
     *,
+    has_lua_bootstrap: bool = False,
     vc_check,
     loader_check,
     log,
@@ -1227,21 +1252,27 @@ def _prepare_hook_prereqs(
     """Validate VC++ runtime, ASI loader and DriverNGHook before modifying `game`."""
     if opts.skip_hook:
         return None, None
-    if not vc_check():
+    loader_now = loader_check(game)
+    loader_stays = bool(loader_now) and loader_now.lower() not in ours
+    hook_stays = (game / "plugins" / "DriverNGHook.asi").is_file() and "plugins\\drivernghook.asi" not in ours
+    if has_lua_bootstrap:
+        if hook_stays and not vc_check():
+            log(
+                "  WARNING: pre-existing plugins\\DriverNGHook.asi needs the Microsoft Visual C++ 2015-2022 "
+                f"Redistributable (x86): {VC_REDIST_URL}"
+            )
+    elif not vc_check():
         raise InstallError(
             "DriverNGHook needs the Microsoft Visual C++ 2015-2022 Redistributable (x86, 32-bit; the game is "
             f"32-bit, so the x64 one is not enough). Install it from {VC_REDIST_URL} and run this again."
         )
-    loader_now = loader_check(game)
-    loader_stays = bool(loader_now) and loader_now.lower() not in ours
-    hook_stays = (game / "plugins" / "DriverNGHook.asi").is_file() and "plugins\\drivernghook.asi" not in ours
     if not loader_stays and not opts.asi_loader and not opts.download:
         from dsfforza.build import thirdparty
 
         if not thirdparty.ready("asi-loader", repo=opts.repo):
             # Raises the standard descriptive InstallError without modifying anything.
             get_asi_loader_dll(None, download=False, repo=opts.repo, log=log)
-    if not hook_stays:
+    if not has_lua_bootstrap and not hook_stays:
         return get_hook_dir(opts.hook_archive, download=opts.download, repo=opts.repo, log=log)
     return None, None
 
@@ -1325,6 +1356,7 @@ def _install_hook_and_loader(
     extra_tmps: list[Path],
     *,
     hook_installed: bool,
+    has_lua_bootstrap: bool = False,
     log,
 ) -> None:
     if opts.skip_hook:
@@ -1336,7 +1368,12 @@ def _install_hook_and_loader(
         writer.install_file(dll, "dinput8.dll")
     else:
         log(f"  ASI loader already present ({loader})")
-    if not hook_installed and hook_dir is not None:
+    if has_lua_bootstrap:
+        if hook_installed:
+            log("  DriverNGHook already present (left as is; dsfcars.asi stands down)")
+        else:
+            log("  using dsfcars.asi built-in Lua bootstrapper (DriverNGHook not needed)")
+    elif not hook_installed and hook_dir is not None:
         _copy_hook_files(writer, hook_dir)
     else:
         log("  DriverNGHook already present (left as is)")
@@ -1350,6 +1387,7 @@ def _apply_install(
     ini_text: str,
     hook_dir: Path | None,
     *,
+    has_lua_bootstrap: bool = False,
     loader_check,
     log,
 ) -> dict[str, Any]:
@@ -1361,7 +1399,7 @@ def _apply_install(
     loader = loader_check(game)
     hook_installed = (game / "plugins" / "DriverNGHook.asi").is_file()
     extra_tmps: list[Path] = []
-    if not opts.skip_hook and not hook_installed and hook_dir is None:
+    if not opts.skip_hook and not has_lua_bootstrap and not hook_installed and hook_dir is None:
         hook_dir, tmp = get_hook_dir(opts.hook_archive, download=opts.download, repo=opts.repo, log=log)
         if tmp is not None:
             extra_tmps.append(tmp)
@@ -1369,6 +1407,8 @@ def _apply_install(
     log(f"Installing {len(package_files)} car packages into {game} (the car manager picks their IDs)")
     created_dirs: list[str] = []
     for folder in CREATED_DIR_CANDIDATES:
+        if has_lua_bootstrap and folder == "plugins\\DriverNGHook":
+            continue
         if not rel_path(game, folder).exists():
             created_dirs.insert(0, folder)
 
@@ -1386,7 +1426,16 @@ def _apply_install(
     write_manifest(game, manifest)
     writer = ManifestWriter(game, manifest, log=log)
     try:
-        _install_hook_and_loader(writer, opts, hook_dir, loader, extra_tmps, hook_installed=hook_installed, log=log)
+        _install_hook_and_loader(
+            writer,
+            opts,
+            hook_dir,
+            loader,
+            extra_tmps,
+            hook_installed=hook_installed,
+            has_lua_bootstrap=has_lua_bootstrap,
+            log=log,
+        )
         writer.install_file(asi_file, "plugins\\dsfcars.asi")
         writer.install_text(ini_text, "plugins\\dsfcars.ini")
 
@@ -1428,6 +1477,7 @@ def install_build(
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
     asi_file, ini_text = resolve_plugin(opts.asi_path, package_files, repo=opts.repo)
+    has_lua_bootstrap = plugin_has_lua_bootstrap(asi_file)
     existing = read_install_record(game, strict=True)
     our_bootstrap_sha = sha256(Path(opts.repo) / "tools" / "game" / "lua" / "player" / "bootstrap.lua")
     ours = _check_foreign_bootstrap_before(game, existing, our_bootstrap_sha, force=opts.force)
@@ -1436,21 +1486,43 @@ def install_build(
     hook_tmp: Path | None = None
     try:
         hook_dir, hook_tmp = _prepare_hook_prereqs(
-            game, opts, ours, vc_check=vc_check, loader_check=loader_check, log=log
+            game,
+            opts,
+            ours,
+            has_lua_bootstrap=has_lua_bootstrap,
+            vc_check=vc_check,
+            loader_check=loader_check,
+            log=log,
         )
         if opts.dry_run:
             log(f"[dry-run] would install {len(package_files)} car packages into {game} using {asi_file}")
             return None
         _handle_previous_install(game, opts, asi_file, ini_text, log=log)
         manifest = _apply_install(
-            game, opts, package_files, asi_file, ini_text, hook_dir, loader_check=loader_check, log=log
+            game,
+            opts,
+            package_files,
+            asi_file,
+            ini_text,
+            hook_dir,
+            has_lua_bootstrap=has_lua_bootstrap,
+            loader_check=loader_check,
+            log=log,
         )
     finally:
         if hook_tmp is not None:
             shutil.rmtree(hook_tmp, ignore_errors=True)
 
-    if not opts.skip_hook and not vc_check():
-        log(f"WARNING: install the VC++ x86 runtime: {VC_REDIST_URL}")
+    # Warn if a kept/modified third-party DriverNGHook.asi survived uninstall without VC++ x86.
+    if (
+        not opts.skip_hook
+        and not vc_check()
+        and (
+            not has_lua_bootstrap
+            or ((game / "plugins" / "DriverNGHook.asi").is_file() and "plugins\\drivernghook.asi" in ours)
+        )
+    ):
+        log(f"WARNING: DriverNGHook.asi needs the VC++ x86 runtime: {VC_REDIST_URL}")
     log(f"Done. Start the game as usual. Uninstall: uv run dsff install --uninstall --game '{game}'")
     return manifest
 

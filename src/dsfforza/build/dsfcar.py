@@ -80,6 +80,8 @@ SUFFIX = ".dsfcar"
 # (research/traffic.md, "The spool slot limit"); the car manager's traffic budget needs it.
 # "archive.lamp_shaders": runtime injection of custom lamp-optics GPCH shaders into SSIC
 # (tools/asi/src/ssic_optics.cpp) so .dsfcar packages work on unmodified vanilla dngvehicles.sp.
+# "lua.bootstrap": [lua] bootstrap, built-in Lua bootstrapper hooking OpenScriptLoader (0x005E7E04)
+# so dsfcars.asi loads Common\UserLuaScripts\bootstrap.lua and logs print() without DriverNGHook.
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -87,6 +89,7 @@ CAPABILITIES = {
     "lua.packages",
     "archive.slots",
     "archive.lamp_shaders",
+    "lua.bootstrap",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
