@@ -1,0 +1,674 @@
+// Dedicated ES Module Web Worker running Pyodide 314.0.8 + dsfforza (`worker_py.py`).
+// Supports lazy File.slice() WORKERFS mounts, OPFS shared cache persistence (preserving mtimes),
+// optional dsff_accel.so WASM accelerator, and optional xma_wasm FSB4/XMA2 decoder.
+
+let py = null;
+let siteBaseUrl = null;
+let manifestData = null;
+let runtimeInfo = { xmaWasm: false, accel: "unloaded", pyodideVersion: null };
+let activeMounts = [];
+
+const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
+const MTIMES_FILE = ".mtimes.json";
+
+// Shared cache files/folders synced between OPFS and `/repo/out` across workers & reloads.
+const SHARED_CACHE_FILES = [
+  "lua-src/LuaScripts/vehiclestats/vehiclestats.lua",
+  "lua-src/LuaScripts.copy/vehiclestats/vehiclestats.lua",
+  "db/fh1_gamedb.slt",
+  "db/fm4_gamedb.slt",
+  "cache/host-survey.json",
+  "cache/dsf-fleet.json",
+  "cache/forza-roster.json",
+  "cache/carbin-doors.json",
+  "cache/sound/vanilla-banks.json",
+  "cache/fh1/gamedb.slt",
+  "cache/fm4/gamedb.slt",
+];
+
+const SHARED_CACHE_DIRS = [
+  "cache/glass-donors",
+  "cache/gui",
+  "cache/fh1/strings",
+  "cache/fm4/strings",
+];
+
+function assetUrl(relPath) {
+  return new URL(relPath, siteBaseUrl).href;
+}
+
+function sendProgress(id, stage, detail = "") {
+  self.postMessage({ type: "progress", id, stage, detail });
+}
+
+function safeUnlinkTree(FS, targetPath) {
+  let stat;
+  try {
+    stat = FS.lstat(targetPath);
+  } catch {
+    return;
+  }
+  if (FS.isDir(stat.mode)) {
+    for (const name of FS.readdir(targetPath)) {
+      if (name === "." || name === "..") continue;
+      safeUnlinkTree(FS, `${targetPath}/${name}`);
+    }
+    try {
+      FS.rmdir(targetPath);
+    } catch {
+      // Ignore if mount point or non-empty.
+    }
+  } else {
+    try {
+      FS.unlink(targetPath);
+    } catch {
+      // Ignore.
+    }
+  }
+}
+
+function unmountAll(FS) {
+  for (let i = activeMounts.length - 1; i >= 0; i--) {
+    const mp = activeMounts[i];
+    try {
+      FS.unmount(mp);
+    } catch {
+      // Ignore if already unmounted.
+    }
+  }
+  activeMounts = [];
+}
+
+function normalizeFileForMount(file, canonicalName) {
+  if (file.name === canonicalName) return file;
+  // Lazy wrapper preserving exact File.lastModified without copying file bytes.
+  return new File([file], canonicalName, { lastModified: file.lastModified });
+}
+
+/**
+ * Mount user game files at `/game/...` and Forza disc/DLC files at `/repo/assets/...`
+ * via Emscripten WORKERFS (lazy `File.slice()` reads, preserving `lastModified`).
+ */
+async function mountUserFiles(FS, gameFiles, forzaFiles) {
+  unmountAll(FS);
+  safeUnlinkTree(FS, "/game");
+  safeUnlinkTree(FS, "/repo/assets");
+  FS.mkdirTree("/game");
+  FS.mkdirTree("/repo/assets");
+
+  const WORKERFS = FS.filesystems.WORKERFS;
+
+  // Separate leaf directories (mounted via WORKERFS) from directories that also hold subdirs.
+  const dirHasSubdirs = new Set();
+  const byDir = new Map();
+  for (const item of gameFiles || []) {
+    const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
+    const parts = clean.split("/").filter(Boolean);
+    if (!parts.length) continue;
+    const baseName = parts.pop();
+    const dirRel = parts.join("/");
+    for (let i = 0; i < parts.length; i++) {
+      dirHasSubdirs.add(parts.slice(0, i).join("/"));
+    }
+    if (!byDir.has(dirRel)) byDir.set(dirRel, []);
+    byDir.get(dirRel).push({ baseName, file: item.file });
+  }
+
+  for (const [dirRel, entries] of byDir.entries()) {
+    const mountPath = dirRel ? `/game/${dirRel}` : "/game";
+    FS.mkdirTree(mountPath);
+    if (dirHasSubdirs.has(dirRel)) {
+      // Directory contains subdirectories (e.g. dsfcars/cars holds manager.json + <key>/):
+      // copy small files directly into MEMFS so subdirs remain mountable/writable.
+      for (const { baseName, file } of entries) {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        FS.writeFile(`${mountPath}/${baseName}`, buf);
+        const sec = Math.floor((file.lastModified || Date.now()) / 1000);
+        try {
+          FS.utime(`${mountPath}/${baseName}`, sec * 1000, sec * 1000);
+        } catch {
+          // Ignore utime failure on older builds.
+        }
+      }
+    } else {
+      const mountFiles = entries.map(({ baseName, file }) => normalizeFileForMount(file, baseName));
+      FS.mount(WORKERFS, { files: mountFiles }, mountPath);
+      activeMounts.push(mountPath);
+    }
+  }
+
+  // Mount Forza ISOs and DLC STFS packs under `/repo/assets/s<N>/` to avoid filename collisions.
+  const mountedForzaPaths = [];
+  const usedNames = new Set();
+  const rootBatch = [];
+  let collisionIdx = 0;
+
+  for (const item of forzaFiles || []) {
+    const file = item.file || item;
+    const name = file.name;
+    const low = name.toLowerCase();
+    if (!usedNames.has(low)) {
+      usedNames.add(low);
+      rootBatch.push(file);
+      mountedForzaPaths.push(`/repo/assets/main/${name}`);
+    } else {
+      const subDir = `/repo/assets/extra_${collisionIdx++}`;
+      FS.mkdirTree(subDir);
+      FS.mount(WORKERFS, { files: [file] }, subDir);
+      activeMounts.push(subDir);
+      mountedForzaPaths.push(`${subDir}/${name}`);
+    }
+  }
+
+  if (rootBatch.length) {
+    FS.mkdirTree("/repo/assets/main");
+    FS.mount(WORKERFS, { files: rootBatch }, "/repo/assets/main");
+    activeMounts.push("/repo/assets/main");
+  }
+
+  return mountedForzaPaths;
+}
+
+// --- OPFS shared cache sync (with mtime preservation) ---------------------------------------
+
+async function getOpfsRoot(create = false) {
+  if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") {
+    return null;
+  }
+  try {
+    const storageRoot = await navigator.storage.getDirectory();
+    return await storageRoot.getDirectoryHandle(OPFS_ROOT_NAME, { create });
+  } catch {
+    return null;
+  }
+}
+
+async function opfsEnsureDir(root, parts) {
+  let cur = root;
+  for (const p of parts) {
+    cur = await cur.getDirectoryHandle(p, { create: true });
+  }
+  return cur;
+}
+
+async function opfsWriteFile(root, relPath, bytes) {
+  const parts = relPath.split("/").filter(Boolean);
+  const name = parts.pop();
+  const dir = await opfsEnsureDir(root, parts);
+  const fh = await dir.getFileHandle(name, { create: true });
+  if (typeof fh.createSyncAccessHandle === "function") {
+    const sync = await fh.createSyncAccessHandle();
+    try {
+      sync.truncate(0);
+      sync.write(bytes, { at: 0 });
+      sync.flush();
+    } finally {
+      sync.close();
+    }
+  } else {
+    const writable = await fh.createWritable();
+    try {
+      await writable.write(bytes);
+    } finally {
+      await writable.close();
+    }
+  }
+}
+
+async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (!prefix && name === MTIMES_FILE) continue;
+    const rel = prefix ? `${prefix}/${name}` : name;
+    if (handle.kind === "directory") {
+      FS.mkdirTree(`/repo/out/${rel}`);
+      await opfsWalkRestore(handle, rel, FS, mtimes);
+    } else {
+      try {
+        const file = await handle.getFile();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const target = `/repo/out/${rel}`;
+        const parent = target.slice(0, target.lastIndexOf("/"));
+        FS.mkdirTree(parent);
+        FS.writeFile(target, bytes);
+        if (typeof mtimes[rel] === "number") {
+          try {
+            FS.utime(target, mtimes[rel], mtimes[rel]);
+          } catch {
+            // Ignore.
+          }
+        }
+      } catch {
+        // Skip unreadable cache entry.
+      }
+    }
+  }
+}
+
+async function syncFromOpfs(FS) {
+  const root = await getOpfsRoot(false);
+  if (!root) return 0;
+  let mtimes = {};
+  try {
+    const mf = await root.getFileHandle(MTIMES_FILE);
+    mtimes = JSON.parse(await (await mf.getFile()).text());
+  } catch {
+    mtimes = {};
+  }
+  await opfsWalkRestore(root, "", FS, mtimes);
+  return Object.keys(mtimes).length;
+}
+
+function listMemfsFilesRecursive(FS, rootPath, basePrefix, out) {
+  let stat;
+  try {
+    stat = FS.stat(rootPath);
+  } catch {
+    return;
+  }
+  if (!FS.isDir(stat.mode)) {
+    out.push({ rel: basePrefix, full: rootPath, mtimeMs: stat.mtime instanceof Date ? stat.mtime.getTime() : Date.now() });
+    return;
+  }
+  for (const name of FS.readdir(rootPath)) {
+    if (name === "." || name === "..") continue;
+    listMemfsFilesRecursive(FS, `${rootPath}/${name}`, basePrefix ? `${basePrefix}/${name}` : name, out);
+  }
+}
+
+async function syncToOpfs(FS) {
+  const root = await getOpfsRoot(true);
+  if (!root) return 0;
+
+  let mtimes = {};
+  try {
+    const mf = await root.getFileHandle(MTIMES_FILE);
+    mtimes = JSON.parse(await (await mf.getFile()).text());
+  } catch {
+    mtimes = {};
+  }
+
+  const toSync = [];
+  for (const rel of SHARED_CACHE_FILES) {
+    const full = `/repo/out/${rel}`;
+    try {
+      const st = FS.stat(full);
+      if (FS.isFile(st.mode)) {
+        toSync.push({ rel, full, mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now() });
+      }
+    } catch {
+      // Absent.
+    }
+  }
+  for (const dirRel of SHARED_CACHE_DIRS) {
+    listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, dirRel, toSync);
+  }
+
+  // Also persist merged FM4 DLC gamedbs under `/repo/out/cache/fm4/dlc-*`.
+  try {
+    const fm4Dir = "/repo/out/cache/fm4";
+    for (const name of FS.readdir(fm4Dir)) {
+      if (name.startsWith("dlc-")) {
+        listMemfsFilesRecursive(FS, `${fm4Dir}/${name}`, `cache/fm4/${name}`, toSync);
+      }
+    }
+  } catch {
+    // Absent.
+  }
+
+  for (const entry of toSync) {
+    const bytes = FS.readFile(entry.full);
+    await opfsWriteFile(root, entry.rel, bytes);
+    mtimes[entry.rel] = entry.mtimeMs;
+  }
+
+  const mtimesBytes = new TextEncoder().encode(JSON.stringify(mtimes, null, 1));
+  await opfsWriteFile(root, MTIMES_FILE, mtimesBytes);
+  return toSync.length;
+}
+
+async function clearOpfsCache() {
+  if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") return false;
+  try {
+    const storageRoot = await navigator.storage.getDirectory();
+    await storageRoot.removeEntry(OPFS_ROOT_NAME, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// --- Initialization -------------------------------------------------------------------------
+
+async function initPyodide(id, { manifest, baseUrl }) {
+  if (py) {
+    return { ok: true, runtime: runtimeInfo };
+  }
+  manifestData = manifest;
+  siteBaseUrl = baseUrl;
+
+  const pyCfg = manifest?.pyodide || {};
+  const indexURL = pyCfg.indexURL || "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/";
+  runtimeInfo.pyodideVersion = pyCfg.version || "unknown";
+
+  sendProgress(id, "boot", `Loading Pyodide ${runtimeInfo.pyodideVersion}...`);
+  const { loadPyodide } = await import(new URL("pyodide.mjs", indexURL).href);
+  py = await loadPyodide({
+    indexURL,
+    stdout: (line) => self.postMessage({ type: "log", id, stream: "stdout", line }),
+    stderr: (line) => self.postMessage({ type: "log", id, stream: "stderr", line }),
+  });
+
+  sendProgress(id, "packages", "Loading NumPy, Pillow, threadpoolctl...");
+  await py.loadPackage(["numpy", "pillow", "threadpoolctl"]);
+
+  const FS = py.FS;
+  FS.mkdirTree("/repo/web");
+  FS.mkdirTree("/repo/out/cache");
+  FS.mkdirTree("/repo/out/accel");
+  FS.mkdirTree("/tmp");
+
+  // Fetch and unpack dsfforza.zip into `/repo`.
+  const zipRel = manifest?.assets?.dsfforza_zip || "assets/dsfforza.zip";
+  sendProgress(id, "bundle", `Fetching ${zipRel}...`);
+  const zipRes = await fetch(assetUrl(zipRel));
+  if (!zipRes.ok) throw new Error(`Failed to fetch ${zipRel}: HTTP ${zipRes.status}`);
+  FS.writeFile("/tmp/dsfforza.zip", new Uint8Array(await zipRes.arrayBuffer()));
+
+  // Fetch worker_py.py alongside worker.js.
+  const workerPyRes = await fetch(new URL("./worker_py.py", import.meta.url).href);
+  if (!workerPyRes.ok) throw new Error(`Failed to fetch worker_py.py: HTTP ${workerPyRes.status}`);
+  FS.writeFile("/repo/web/worker_py.py", new Uint8Array(await workerPyRes.arrayBuffer()));
+
+  sendProgress(id, "unpack", "Unpacking converter bundle into /repo...");
+  py.runPython(`
+import sys, zipfile
+with zipfile.ZipFile("/tmp/dsfforza.zip") as z:
+    z.extractall("/repo")
+for p in ("/repo/src", "/repo/web"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+`);
+  try {
+    FS.unlink("/tmp/dsfforza.zip");
+  } catch {
+    // Ignore.
+  }
+
+  // Optional C++17 WASM accelerator (`dsff_accel.so`).
+  if (manifest?.assets?.accel_so) {
+    sendProgress(id, "accel", "Loading WASM accelerator (dsff_accel.so)...");
+    try {
+      const soRes = await fetch(assetUrl(manifest.assets.accel_so));
+      if (soRes.ok) {
+        FS.writeFile("/repo/out/accel/dsff_accel.so", new Uint8Array(await soRes.arrayBuffer()));
+        if (manifest.assets.accel_stamp) {
+          const stampRes = await fetch(assetUrl(manifest.assets.accel_stamp));
+          if (stampRes.ok) {
+            FS.writeFile("/repo/out/accel/dsff_accel.wasm.build.json", new Uint8Array(await stampRes.arrayBuffer()));
+          }
+        }
+        await py._module.loadDynamicLibrary("/repo/out/accel/dsff_accel.so", {
+          loadAsync: true,
+          global: false,
+          nodelete: true,
+          fs: FS,
+        });
+        runtimeInfo.accel = "loaded";
+      } else {
+        runtimeInfo.accel = `http-${soRes.status}`;
+      }
+    } catch (err) {
+      runtimeInfo.accel = `fallback (${err?.message || err})`;
+    }
+  } else {
+    runtimeInfo.accel = "not-bundled";
+  }
+
+  // Optional WASM XMA2/FSB4 decoder (`decode.mjs` + `xma_wasm.mjs` + `xma_wasm.wasm`).
+  if (manifest?.assets?.xma_decode && manifest?.assets?.xma_mjs) {
+    sendProgress(id, "xma", "Loading WASM XMA2 audio decoder...");
+    try {
+      const decodeMod = await import(assetUrl(manifest.assets.xma_decode));
+      const moduleUrl = assetUrl(manifest.assets.xma_mjs);
+      const wasmUrl = manifest.assets.xma_wasm ? assetUrl(manifest.assets.xma_wasm) : null;
+      const decoder = await decodeMod.createFsbDecoder({
+        moduleUrl,
+        moduleArgs: wasmUrl
+          ? {
+              locateFile(fname) {
+                return fname.endsWith(".wasm") ? wasmUrl : new URL(fname, moduleUrl).href;
+              },
+            }
+          : {},
+      });
+      py.registerJsModule("dsff_xma", {
+        decodeFsbBank: (fsbBytes) => decoder.decodeFsbBank(fsbBytes),
+        decodeFsbSubsong: (fsbBytes, idx) => decoder.decodeFsbSubsong(fsbBytes, idx),
+      });
+      runtimeInfo.xmaWasm = true;
+    } catch {
+      runtimeInfo.xmaWasm = false;
+    }
+  }
+
+  sendProgress(id, "cache", "Restoring shared caches from OPFS...");
+  await syncFromOpfs(FS);
+
+  return { ok: true, runtime: runtimeInfo };
+}
+
+// --- Task handlers --------------------------------------------------------------------------
+
+async function handleDiscover(id, payload) {
+  sendProgress(id, "mount", "Mounting game folder and Forza sources...");
+  await syncFromOpfs(py.FS);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+
+  sendProgress(id, "discover", "Extracting game data and scanning Forza discs...");
+  py.globals.set("_dsff_forza_files", py.toPy(mountedForza));
+  const jsonResult = py.runPython(`
+import json, worker_py
+res = worker_py.discover("/game", list(_dsff_forza_files), "/repo/out/cache")
+json.dumps(res)
+`);
+  py.globals.delete("_dsff_forza_files");
+
+  sendProgress(id, "cache", "Saving derived game data to OPFS...");
+  await syncToOpfs(py.FS);
+  return JSON.parse(jsonResult);
+}
+
+async function handlePrewarm(id, payload) {
+  sendProgress(id, "mount", "Mounting game folder and Forza sources...");
+  await syncFromOpfs(py.FS);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+
+  sendProgress(id, "prewarm", "Building shared caches (hosts, fleet, sound banks, glass, backdrop)...");
+  py.globals.set("_dsff_forza_files", py.toPy(mountedForza));
+  py.globals.set("_dsff_include_backdrop", payload.includeBackdrop !== false);
+  const jsonResult = py.runPython(`
+import json, worker_py
+res = worker_py.prewarm(
+    "/game",
+    list(_dsff_forza_files),
+    "/repo/out/cache",
+    include_backdrop=bool(_dsff_include_backdrop),
+)
+json.dumps(res)
+`);
+  py.globals.delete("_dsff_forza_files");
+  py.globals.delete("_dsff_include_backdrop");
+
+  sendProgress(id, "cache", "Persisting shared caches to OPFS...");
+  await syncToOpfs(py.FS);
+  return JSON.parse(jsonResult);
+}
+
+async function handlePrepareBuild(id, payload) {
+  sendProgress(id, "mount", "Mounting game folder and Forza sources for build slot...");
+  await syncFromOpfs(py.FS);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+  return { ok: true, mountedForza };
+}
+
+async function handleBuildCar(id, payload) {
+  const { job } = payload;
+  sendProgress(id, "convert", `Converting ${job.media}...`);
+
+  py.globals.set("_dsff_job_json", JSON.stringify(job));
+  const proxy = py.runPython(`
+import json, worker_py
+job = json.loads(_dsff_job_json)
+res = worker_py.build_car(job)
+dsfcar_bytes = res.pop("dsfcar_bytes", None)
+pic_bytes = res.pop("picture_png_bytes", None)
+(json.dumps(res, default=str), dsfcar_bytes, pic_bytes)
+`);
+  py.globals.delete("_dsff_job_json");
+
+  let metaJson;
+  let dsfcarBytes = null;
+  let picturePngBytes = null;
+  try {
+    metaJson = proxy.get(0);
+    const rawPkg = proxy.get(1);
+    if (rawPkg) {
+      dsfcarBytes = rawPkg.toJs({ create_proxies: false });
+      rawPkg.destroy?.();
+    }
+    const rawPic = proxy.get(2);
+    if (rawPic) {
+      picturePngBytes = rawPic.toJs({ create_proxies: false });
+      rawPic.destroy?.();
+    }
+  } finally {
+    proxy.destroy?.();
+  }
+
+  // Clean per-car extracted folder under `/repo/out/cache/<game>/<media>` to keep MEMFS lean.
+  if (job.game && job.media) {
+    safeUnlinkTree(py.FS, `/repo/out/cache/${String(job.game).toLowerCase()}/${job.media}`);
+  }
+
+  const meta = JSON.parse(metaJson);
+  const transfer = [];
+  if (dsfcarBytes instanceof Uint8Array) transfer.push(dsfcarBytes.buffer);
+  if (picturePngBytes instanceof Uint8Array) transfer.push(picturePngBytes.buffer);
+
+  return {
+    result: {
+      ...meta,
+      dsfcar_bytes: dsfcarBytes,
+      picture_png_bytes: picturePngBytes,
+    },
+    transfer,
+  };
+}
+
+async function handleApplyManager(id, payload) {
+  sendProgress(id, "mount", "Preparing car manager staging...");
+  await syncFromOpfs(py.FS);
+  await mountUserFiles(py.FS, payload.gameFiles, []);
+
+  const FS = py.FS;
+  safeUnlinkTree(FS, "/stage");
+  safeUnlinkTree(FS, "/stage_pkgs");
+  FS.mkdirTree("/stage");
+  FS.mkdirTree("/stage_pkgs");
+
+  // Write any `.dsfcar` packages passed from JS into `/stage_pkgs/`.
+  for (const pkg of payload.packages || []) {
+    FS.writeFile(`/stage_pkgs/${pkg.name}`, new Uint8Array(pkg.bytes));
+  }
+
+  // Write any incrementally unpacked cars (`car.json`, `picture.dds`, `badge.png`, `plate.png`, `emblem.dds`)
+  // into `/stage/dsfcars/cars/<key>/` before calling apply_manager.
+  for (const car of payload.unpackedCars || []) {
+    const dir = `/stage/dsfcars/cars/${car.key}`;
+    FS.mkdirTree(dir);
+    for (const f of car.files || []) {
+      FS.writeFile(`${dir}/${f.name}`, new Uint8Array(f.bytes));
+    }
+  }
+
+  sendProgress(id, "manager", "Running car_manager & regenerating GUI/locale files...");
+  py.globals.set("_dsff_actions_json", JSON.stringify(payload.actions || []));
+  py.globals.set("_dsff_allow_missing", Boolean(payload.allowMissingPlugin));
+  const resJson = py.runPython(`
+import json, worker_py
+res = worker_py.apply_manager(
+    "/game",
+    json.loads(_dsff_actions_json),
+    "/stage_pkgs",
+    out_dir="/stage",
+    cache_dir="/repo/out/cache",
+    allow_missing_plugin=bool(_dsff_allow_missing),
+)
+json.dumps(res)
+`);
+  py.globals.delete("_dsff_actions_json");
+  py.globals.delete("_dsff_allow_missing");
+
+  const res = JSON.parse(resJson);
+  const files = [];
+  const transfer = [];
+  if (res.ok && Array.isArray(res.writes)) {
+    for (const rel of res.writes) {
+      const data = FS.readFile(`/stage/${rel}`);
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      files.push({ path: rel, bytes: copy });
+      transfer.push(copy.buffer);
+    }
+  }
+
+  safeUnlinkTree(FS, "/stage");
+  safeUnlinkTree(FS, "/stage_pkgs");
+
+  return {
+    result: {
+      ...res,
+      files,
+    },
+    transfer,
+  };
+}
+
+// --- Message dispatcher ---------------------------------------------------------------------
+
+self.onmessage = async (event) => {
+  const { id, type, payload } = event.data || {};
+  try {
+    if (type === "init") {
+      const result = await initPyodide(id, payload);
+      self.postMessage({ type: "result", id, result });
+    } else if (type === "discover") {
+      const result = await handleDiscover(id, payload);
+      self.postMessage({ type: "result", id, result });
+    } else if (type === "prewarm") {
+      const result = await handlePrewarm(id, payload);
+      self.postMessage({ type: "result", id, result });
+    } else if (type === "prepareBuild") {
+      const result = await handlePrepareBuild(id, payload);
+      self.postMessage({ type: "result", id, result });
+    } else if (type === "buildCar") {
+      const { result, transfer } = await handleBuildCar(id, payload);
+      self.postMessage({ type: "result", id, result }, transfer);
+    } else if (type === "applyManager") {
+      const { result, transfer } = await handleApplyManager(id, payload);
+      self.postMessage({ type: "result", id, result }, transfer);
+    } else if (type === "clearCache") {
+      const cleared = await clearOpfsCache();
+      self.postMessage({ type: "result", id, result: { ok: true, cleared } });
+    } else {
+      throw new Error(`Unknown worker message type: ${type}`);
+    }
+  } catch (err) {
+    self.postMessage({
+      type: "error",
+      id,
+      error: err?.message || String(err),
+      stack: err?.stack || "",
+    });
+  }
+};

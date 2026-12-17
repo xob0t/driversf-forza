@@ -1,0 +1,502 @@
+"""Unit tests for `web/worker_py.py` (browser Web Builder Pyodide worker engine).
+
+Runs completely offline with synthetic archives, packages, and mocks (no game folder or
+Forza discs required).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests.test_car_manager import archive, plugin
+from tests.test_dsfcar import car_sp, dds, manifest, png
+
+from dsfforza import REPO
+from dsfforza.build import car_manager, dsfcar, forza_roster
+from dsfforza.formats import forza_audio as fa
+
+
+def _load_worker_py():
+    path = REPO / "web" / "worker_py.py"
+    spec = importlib.util.spec_from_file_location("dsff_web_worker_py", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+worker_py = _load_worker_py()
+
+
+def _make_package(
+    tmp: Path,
+    media: str,
+    *,
+    game: str = "FH1",
+    version: int = 1,
+    car_id: int = 1,
+    host: int = 205,
+    builder: str | None = "release v0.4.0",
+) -> Path:
+    sp = car_sp(tmp / f"{media}-v{version}.sp", car=car_id, host=host)
+    m = manifest(key=dsfcar.key_of(game, media), version=version)
+    m["car"].update(model_id=car_id, host=host)
+    source = {"pipeline": "dsfforza", "game": game, "media": media}
+    if builder is not None:
+        source["builder"] = builder
+    m["source"] = source
+    images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+    return dsfcar.write(tmp / f"{m['key']}{dsfcar.SUFFIX}", m, sp, images)
+
+
+class ReadInstalledStateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-test-"))
+        self.game = self.tmp / "game"
+        self.game.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_missing_manager_json(self) -> None:
+        status, legacy, warnings = worker_py.read_installed_state(self.game)
+        self.assertEqual(status, {"cars": [], "removed": []})
+        self.assertEqual(legacy, [])
+        self.assertEqual(warnings, [])
+
+    def test_corrupt_manager_json_returns_warning(self) -> None:
+        state_path = self.game / car_manager.CARS_DIR / car_manager.STATE
+        state_path.parent.mkdir(parents=True)
+        state_path.write_text("{not valid json", encoding="utf-8")
+
+        status, legacy, warnings = worker_py.read_installed_state(self.game)
+        self.assertEqual(status, {"cars": [], "removed": []})
+        self.assertEqual(legacy, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("manager.json", warnings[0])
+
+    def test_legacy_format_1_read_only(self) -> None:
+        """Format-1 manager.json (inline manifest, no car.json) is read without mutating disk."""
+        cars_dir = self.game / car_manager.CARS_DIR
+        cars_dir.mkdir(parents=True)
+        key = "forza.fh1.VW_Beetle_04"
+        inline_manifest = manifest(key=key, version=1)
+        inline_manifest["source"] = {
+            "pipeline": "dsfforza",
+            "game": "FH1",
+            "media": "VW_Beetle_04",
+            "builder": "release v0.2.0",
+        }
+        state_payload = {
+            "format": 1,
+            "ids": {key: 3, "forza.fm4.BMW_M3_08": 5},
+            "cars": {
+                key: {
+                    "id": 3,
+                    "version": 1,
+                    "enabled": True,
+                    "sha256": "a" * 64,
+                    "manifest": inline_manifest,
+                }
+            },
+        }
+        state_path = cars_dir / car_manager.STATE
+        raw_text = json.dumps(state_payload)
+        state_path.write_text(raw_text, encoding="utf-8")
+
+        status, legacy, warnings = worker_py.read_installed_state(self.game)
+        self.assertEqual(legacy, [])
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(status["cars"]), 1)
+        self.assertEqual(status["cars"][0]["key"], key)
+        self.assertEqual(status["cars"][0]["id"], 3)
+        self.assertEqual(status["cars"][0]["builder"], "release v0.2.0")
+        self.assertEqual(status["removed"], [{"key": "forza.fm4.BMW_M3_08", "id": 5}])
+        # Must stay completely read-only (no format-2 rewrite on disk).
+        self.assertEqual(state_path.read_text(encoding="utf-8"), raw_text)
+
+    def test_legacy_layout_detected(self) -> None:
+        (self.game / "dsfforza").mkdir()
+        (self.game / "plugins").mkdir()
+        (self.game / "plugins" / "dsfforza.asi").write_bytes(b"MZ")
+
+        _, legacy, _ = worker_py.read_installed_state(self.game)
+        self.assertIn("dsfforza", legacy)
+        self.assertIn("plugins/dsfforza.asi", legacy)
+
+
+class DiscoverTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-disc-"))
+        self.game = self.tmp / "game"
+        self.cache = self.tmp / "out" / "cache"
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62])
+        plugin(self.game)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_discover_merges_roster_and_installed_statuses(self) -> None:
+        # Install two cars: one current, one outdated, and one disabled-only (not on disc).
+        pkg_cur = _make_package(self.tmp, "VW_Beetle_04", builder="release v0.4.0")
+        pkg_old = _make_package(self.tmp, "BMW_M3_08", game="FM4", builder="release v0.3.0")
+        pkg_off = _make_package(self.tmp, "AUD_R8_10", game="FH1", builder="release v0.4.0")
+        mgr = car_manager.Manager(self.game, log=lambda *_: None)
+        with mgr.batch():
+            mgr.install(pkg_cur)
+            mgr.install(pkg_old)
+            off_key = mgr.install(pkg_off)
+            mgr.set_enabled(off_key, enabled=False)
+
+        fake_iso = self.tmp / "FH1.iso"
+        fake_iso.write_bytes(b"\0" * 16)
+        fake_roster = {
+            "vw_beetle_04": forza_roster.Car(
+                "VW_Beetle_04",
+                [forza_roster.Source("FH1", "FH1", "media/cars/VW_Beetle_04.zip", 1000, 10, "car", iso=str(fake_iso))],
+                year=2004,
+            ),
+            "bmw_m3_08": forza_roster.Car(
+                "BMW_M3_08",
+                [
+                    forza_roster.Source(
+                        "FM4", "FM4 disc 1", "media/cars/BMW_M3_08.zip", 1000, 10, "car", iso=str(fake_iso)
+                    )
+                ],
+                year=2008,
+            ),
+            "por_911_12": forza_roster.Car(
+                "POR_911_12",
+                [
+                    forza_roster.Source(
+                        "FM4",
+                        "FM4 DLC / Porsche",
+                        "Media/DLCZips/p.zip::media/cars/POR_911_12/",
+                        1000,
+                        10,
+                        "car",
+                        package="/tmp/porsche",
+                    )
+                ],
+                year=2012,
+            ),
+        }
+
+        with (
+            mock.patch.object(
+                worker_py,
+                "classify_forza_files",
+                return_value=([fake_iso], [], [{"file": "FH1.iso", "game": "FH1", "where": "FH1"}], [], []),
+            ),
+            mock.patch("dsfforza.build.forza_roster.roster", return_value=(fake_roster, ["scanned 3 cars"])),
+            mock.patch(
+                "dsfforza.game.gui_assets.car_texts",
+                return_value={
+                    "VW_Beetle_04": {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004},
+                    "BMW_M3_08": {"make": "BMW", "model": "M3", "family": "M3", "year": 2008},
+                    "POR_911_12": {"make": "PORSCHE", "model": "911", "family": None, "year": 2012},
+                },
+            ),
+            mock.patch("dsfforza.build.builder_version.read", return_value="release v0.4.0"),
+        ):
+            res = worker_py.discover(self.game, [fake_iso], self.cache)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["builder"], "release v0.4.0")
+        by_key = {c["key"]: c for c in res["cars"]}
+        self.assertEqual(by_key["forza.fh1.VW_Beetle_04"]["status"], "installed")
+        self.assertFalse(by_key["forza.fh1.VW_Beetle_04"]["update_available"])
+        self.assertEqual(by_key["forza.fm4.BMW_M3_08"]["status"], "update_available")
+        self.assertTrue(by_key["forza.fm4.BMW_M3_08"]["update_available"])
+        self.assertEqual(by_key["forza.fm4.POR_911_12"]["status"], "not_installed")
+        self.assertEqual(by_key["forza.fm4.POR_911_12"]["source_label"], "DLC")
+        # Installed-only car (AUD_R8_10) is also surfaced so the user can manage it.
+        self.assertEqual(by_key["forza.fh1.AUD_R8_10"]["status"], "disabled")
+        self.assertFalse(by_key["forza.fh1.AUD_R8_10"]["on_disc"])
+
+
+class ApplyManagerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-mgr-"))
+        self.game = self.tmp / "game"
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62])
+        plugin(self.game)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_staged_install_enable_disable_remove_keeps_game_readonly(self) -> None:
+        pkgs = self.tmp / "pkgs"
+        pkgs.mkdir()
+        pkg_a = _make_package(pkgs, "CAR_A_10", builder="release v0.4.0")
+        pkg_b = _make_package(pkgs, "CAR_B_10", builder="release v0.4.0")
+        stage = self.tmp / "stage"
+
+        res = worker_py.apply_manager(
+            self.game,
+            [
+                {"type": "install", "package": pkg_a.name},
+                {"type": "install", "package": pkg_b.name},
+                {"type": "disable", "key": "forza.fh1.CAR_B_10"},
+            ],
+            pkgs,
+            out_dir=stage,
+        )
+        self.assertTrue(res["ok"], res.get("error"))
+        # Read-only game_dir was NOT touched.
+        self.assertFalse((self.game / "dsfcars").exists())
+        # Stage contains manager.json, cars.txt, packages.lua, and both cars' unpacked folders.
+        self.assertIn("dsfcars/cars/manager.json", res["writes"])
+        self.assertIn("dsfcars/cars/cars.txt", res["writes"])
+        self.assertIn("Common/UserLuaScripts/dsfcars/packages.lua", res["writes"])
+        self.assertIn("dsfcars/cars/forza.fh1.CAR_A_10/car.sp", res["writes"])
+
+        cars = {c["key"]: c for c in res["status"]["cars"]}
+        self.assertTrue(cars["forza.fh1.CAR_A_10"]["enabled"])
+        self.assertFalse(cars["forza.fh1.CAR_B_10"]["enabled"])
+
+        # Copy staged outputs into game, then test remove in a second staged pass.
+        for rel in res["writes"]:
+            dst = self.game / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(stage / rel, dst)
+
+        stage2 = self.tmp / "stage2"
+        res2 = worker_py.apply_manager(
+            self.game,
+            [{"type": "remove", "key": "forza.fh1.CAR_B_10"}],
+            out_dir=stage2,
+        )
+        self.assertTrue(res2["ok"], res2.get("error"))
+        self.assertIn("dsfcars/cars/forza.fh1.CAR_B_10", res2["deletes"])
+        self.assertEqual([c["key"] for c in res2["status"]["cars"]], ["forza.fh1.CAR_A_10"])
+        self.assertEqual([r["key"] for r in res2["status"]["removed"]], ["forza.fh1.CAR_B_10"])
+
+    def test_install_unpacked_incremental_flow(self) -> None:
+        pkgs = self.tmp / "pkgs"
+        pkgs.mkdir()
+        pkg = _make_package(pkgs, "VW_Beetle_04", builder="release v0.4.0")
+        m, _, images = dsfcar.read(pkg)
+        key = m["key"]
+
+        stage = self.tmp / "stage"
+        car_dir = stage / car_manager.CARS_DIR / key
+        car_dir.mkdir(parents=True)
+        (car_dir / dsfcar.MANIFEST).write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        for name, data in images.items():
+            (car_dir / name).write_bytes(data)
+
+        res = worker_py.apply_manager(
+            self.game,
+            [{"type": "install_unpacked", "key": key}],
+            out_dir=stage,
+        )
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(len(res["status"]["cars"]), 1)
+        self.assertEqual(res["status"]["cars"][0]["key"], key)
+        self.assertEqual(res["status"]["cars"][0]["id"], 3)
+
+    def test_missing_plugin_gate_and_override(self) -> None:
+        (self.game / car_manager.PLUGIN).unlink()
+        pkgs = self.tmp / "pkgs"
+        pkgs.mkdir()
+        pkg = _make_package(pkgs, "CAR_X_10")
+
+        blocked = worker_py.apply_manager(
+            self.game, [{"type": "install", "package": pkg.name}], pkgs, allow_missing_plugin=False
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("dsfcars.asi", blocked["error"])
+
+        allowed = worker_py.apply_manager(
+            self.game, [{"type": "install", "package": pkg.name}], pkgs, allow_missing_plugin=True
+        )
+        self.assertTrue(allowed["ok"], allowed.get("error"))
+        self.assertEqual(len(allowed["warnings"]), 1)
+
+    def test_refuses_legacy_layout(self) -> None:
+        (self.game / "dsfforza").mkdir()
+        res = worker_py.apply_manager(self.game, [], None)
+        self.assertFalse(res["ok"])
+        self.assertIn("Legacy", res["error"])
+
+
+class BuildCarTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-build-"))
+        self.game = self.tmp / "game"
+        self.cache = self.tmp / "out" / "cache"
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62])
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_build_car_retries_fallback_and_packs_valid_dsfcar(self) -> None:
+        attempts: list[list[str]] = []
+
+        def fake_worker(job_path: Path) -> int:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            attempts.append(list(job["port_options"]))
+            report_path = Path(job["report"])
+            chunk_path = Path(job["chunk"])
+            if "--damage" in job["port_options"]:
+                report = {
+                    "ok": False,
+                    "media": job["media"],
+                    "error": "ValueError: panel split failed",
+                    "traceback": 'File "src/dsfforza/convert/damage/core.py", line 10',
+                }
+                report_path.write_text(json.dumps(report), encoding="utf-8")
+                return 1
+
+            chunk_path.write_bytes(b"FAKECHNK")
+            report = {
+                "ok": True,
+                "media": job["media"],
+                "game": job["game"],
+                "spool_id": job["spool_id"],
+                "host": 205,
+                "entry": {
+                    "media": job["media"],
+                    "game": job["game"],
+                    "name": "Volkswagen Beetle (2004)",
+                    "year": 2004,
+                    "host": 205,
+                    "spool_id": job["spool_id"],
+                    "handling": {"bars": {"Speed": 0.4, "Strength": 0.5, "Drift": 0.6}},
+                    "sound": {"sound_host": 205},
+                },
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            return 0
+
+        sp_bytes = car_sp(self.tmp / "built.sp", car=1, host=205)
+        fake_images = {
+            dsfcar.BADGE: png(58, 58),
+            dsfcar.PLATE: png(98, 34),
+            dsfcar.PICTURE: dds(),
+        }
+        fake_preview = png(512, 256)
+
+        job_dict = {
+            "media": "VW_Beetle_04",
+            "game": "FH1",
+            "year": 2004,
+            "games": "FH1",
+            "source": {
+                "game": "FH1",
+                "where": "FH1",
+                "path": "media/cars/VW_Beetle_04.zip",
+                "size": 1,
+                "files": 1,
+                "kind": "car",
+                "iso": "/repo/assets/FH1.iso",
+                "package": "",
+            },
+            "spool_id": 1,
+            "game_dir": str(self.game),
+            "cache": str(self.cache),
+            "isos": [],
+            "builder": "release v0.4.0",
+        }
+
+        with (
+            mock.patch("dsfforza.build.port_batch.worker", side_effect=fake_worker),
+            mock.patch("dsfforza.build.car_package.make_bytes", return_value=(1, sp_bytes)),
+            mock.patch.object(
+                worker_py,
+                "_render_car_images",
+                return_value=(
+                    {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004},
+                    "VOLKSWAGEN",
+                    fake_images,
+                    fake_preview,
+                ),
+            ),
+        ):
+            res = worker_py.build_car(job_dict)
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("--damage", attempts[0])
+        self.assertNotIn("--damage", attempts[1])
+        self.assertEqual(res["key"], "forza.fh1.VW_Beetle_04")
+        self.assertEqual(res["picture_png_bytes"], fake_preview)
+        self.assertIsNotNone(res["dsfcar_bytes"])
+
+        # Validate the packed .dsfcar bytes end-to-end with dsfcar.validate.
+        out_pkg = self.tmp / "out.dsfcar"
+        out_pkg.write_bytes(res["dsfcar_bytes"])
+        self.assertEqual(dsfcar.validate(out_pkg), [])
+        m, _, _ = dsfcar.read(out_pkg)
+        self.assertEqual(m["source"]["builder"], "release v0.4.0")
+        self.assertEqual(m["garage"], {"speed": 0.4, "strength": 0.5, "drift": 0.6})
+
+    def test_build_car_failure_returns_error_dict(self) -> None:
+        def fail_worker(job_path: Path) -> int:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            Path(job["report"]).write_text(json.dumps({"ok": False, "error": "boom"}), encoding="utf-8")
+            return 1
+
+        job_dict = {
+            "media": "BAD_CAR_99",
+            "game": "FH1",
+            "source": {
+                "game": "FH1",
+                "where": "FH1",
+                "path": "x",
+                "size": 1,
+                "files": 1,
+                "kind": "car",
+                "iso": "",
+                "package": "",
+            },
+            "game_dir": str(self.game),
+            "cache": str(self.cache),
+            "isos": [],
+        }
+        with mock.patch("dsfforza.build.port_batch.worker", side_effect=fail_worker):
+            res = worker_py.build_car(job_dict)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "boom")
+        self.assertIsNone(res["dsfcar_bytes"])
+
+
+class XmaBridgeTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        fa.set_bank_decoder(None)
+
+    def test_install_xma_decoder_bank_bridge(self) -> None:
+        class FakeBridge:
+            def decodeFsbBank(self, _data):  # noqa: N802 - matches JS bridge method name
+                return [{"index": 0, "wavBytes": b"RIFFfakewav"}]
+
+        tmp = Path(tempfile.mkdtemp(prefix="dsff-web-xma-"))
+        try:
+            fsb_file = tmp / "bank.fsb"
+            fsb_file.write_bytes(b"FSB4dummy")
+            out_dir = tmp / "wavs"
+            fake_fsb = fa.Fsb(
+                version=0x40000,
+                flags=0,
+                header_bytes=0,
+                data_bytes=0,
+                subsongs=[fa.Subsong(0, "idle_loop", 100, 100, 0, 99, 0, 44100, 1, 0, 0)],
+            )
+            self.assertTrue(worker_py.install_xma_decoder(FakeBridge()))
+            written = fa.decode_bank(fsb_file, fake_fsb, out_dir)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(written[0].read_bytes(), b"RIFFfakewav")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
