@@ -602,17 +602,20 @@ def isos_for(game: str, isos: list[Path]) -> list[Path]:
 def _decoded(fsb_path: Path, fsb, folder: Path, vgmstream: str | Path | None) -> list[Path]:
     """The FSB's subsongs as WAVs in folder (decoded once; workers racing on the
     same bank each decode to their own folder and the first rename wins). Resolves
-    `vgmstream` only when decoding is needed, so complete cached WAVs work without
+    `vgmstream` only when decoding is needed and no in-process decoder hook is
+    registered, so complete cached WAVs and WASM builds work without
     vgmstream-cli on disk."""
     from dsfforza.formats import forza_audio as fa
 
     wavs = sorted(folder.glob("*.wav")) if folder.is_dir() else []
     if len(wavs) == len(fsb.subsongs):
         return wavs
-    try:
-        vgm = fa.vgmstream_path(str(vgmstream) if vgmstream is not None else None)
-    except SystemExit as error:
-        raise LookupError(str(error)) from None
+    vgm: Path | None = None
+    if fa.get_bank_decoder() is None:
+        try:
+            vgm = fa.vgmstream_path(str(vgmstream) if vgmstream is not None else None)
+        except SystemExit as error:
+            raise LookupError(str(error)) from None
     temp = folder.with_name(f"{folder.name}.{os.getpid()}.tmp")
     shutil.rmtree(temp, ignore_errors=True)
     fa.decode_bank(fsb_path, fsb, temp, vgm)

@@ -533,6 +533,25 @@ class Tuning:
 # --------------------------------------------------------------------------- decoding
 
 
+BankDecoder = Callable[[Path, Fsb, Path], list[Path]]
+_BANK_DECODER: list[BankDecoder | None] = [None]
+
+
+def set_bank_decoder(decoder: BankDecoder | None) -> None:
+    """Register (or clear with None) an in-process FSB4 bank decoder callback.
+
+    When set, `decode_bank` invokes `decoder(fsb_path, fsb, out_dir)` instead of
+    spawning `vgmstream-cli.exe` (e.g. for Pyodide/WASM where subprocesses are
+    unavailable).
+    """
+    _BANK_DECODER[0] = decoder
+
+
+def get_bank_decoder() -> BankDecoder | None:
+    """Return the currently registered bank decoder callback, or None."""
+    return _BANK_DECODER[0]
+
+
 def vgmstream_path(given: str | None) -> Path:
     path = Path(given) if given else DEFAULT_VGMSTREAM
     if not path.is_file():
@@ -544,9 +563,21 @@ def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
 
 
-def decode_bank(fsb_path: Path, fsb: Fsb, out_dir: Path, vgmstream: Path) -> list[Path]:
-    """One WAV per subsong, named <index>_<sample name>.wav. vgmstream runs from the caller's cwd."""
+def decode_bank(fsb_path: Path, fsb: Fsb, out_dir: Path, vgmstream: Path | None = None) -> list[Path]:
+    """One WAV per subsong, named <index>_<sample name>.wav.
+
+    Uses the registered bank decoder (`set_bank_decoder`) when set; otherwise
+    invokes `vgmstream-cli` (which runs from the caller's cwd).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
+    decoder = _BANK_DECODER[0]
+    if decoder is not None:
+        written = list(decoder(fsb_path, fsb, out_dir))
+        if len(written) != len(fsb.subsongs) or any(not p.is_file() for p in written):
+            raise RuntimeError(f"bank decoder failed on {fsb_path}: wrote {len(written)} of {len(fsb.subsongs)} WAVs")
+        return written
+    if vgmstream is None:
+        vgmstream = vgmstream_path(None)
     written = []
     for s in fsb.subsongs:
         target = (out_dir / f"{s.index:02d}_{safe(s.name)}.wav").resolve()
