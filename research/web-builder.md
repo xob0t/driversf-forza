@@ -333,17 +333,22 @@ accepted as their own platform, checked with `render_compare`.
 the Driver.exe-running and VC++ runtime checks, and in Firefox and Safari, the writes
 into the game folder.
 
-## Proposed converter changes (not made here)
+## Proposed converter changes
 
-- **No whole-file mmap on the build path.** `chnk._mapped` already falls back to seek
-  and read when `mmap` fails. Under Emscripten it should take that path, or `read_chunk`
-  should read the root and entry headers by ranges. `engine_sound.pck_ids` needs only the
-  AKPK header, the lookup tables and each bank's chunk headers, so it can read those by
-  seek. Together these cut the heap from 1.84 GB to under 0.2 GB plus the conversion
-  itself, and the cold reads from 3.75 GB to well under 1 GB.
+- **No whole-file mmap on the build path (done).** `chnk._mapped` and
+  `port_batch.MultiStream.mapped_part` return `None` when `sys.platform == "emscripten"`;
+  `chnk._read_chunk_lazy_root` parses root + depth-1 entries into `_LazyEntry` nodes via
+  seek/read (`os.pread` with a single `st_blksize` = 4 KiB window to avoid Python 3.14's
+  128 KiB `BufferedReader` read-ahead on random header seeks); and `engine_sound.pck_ids`
+  reads the AKPK header, LUTs, and `BKHD`/`DIDX`/`HIRC` headers by seek/read (skipping
+  `DATA` payloads), while `engine_sound.vanilla_index` shares `chnk.read_root`. On
+  Pyodide 314.0.8 (`VW_Beetle_04` with `--damage`): `WWiseDefault.pck` dropped from
+  1.19 GB to 2.25 MB (18 reads), `dngvehicles.sp` dropped from 71.7+ GB (lazy-entry mmap
+  regression on `b0cea089`, timed out) to 938 MB cold / 47.2 MB warm (4,815 reads), and
+  wasm heap dropped from 1.84 GB cold / 655 MB warm to 338 MB (peak commit ~790 MB).
 - **Integer width.** Use `np.intp` for counts and indices (or cast where they meet
   `repeat`, `reduceat`, `bincount` and indexing), and test on wasm32.
 - **Engine sound cache first.** `engine_sound` should use complete cached WAVs before it
   needs `vgmstream-cli` (engine_sound.py:660).
-- **`vanilla-banks.json` key.** Key the pck by size and mtime only, not its path (as the
-  archive is), so a new mount point doesn't rebuild the index and copy the 1.19 GB file.
+- **`vanilla-banks.json` key (done).** Keyed by pck size and mtime only (not its path),
+  matching the archive key, so a new mount point reuses the index.

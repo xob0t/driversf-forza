@@ -1405,6 +1405,9 @@ class MultiStream:
         """Return (mmap, part_start) for the file containing ``pos``, or None."""
         import mmap
 
+        # Under Emscripten/Pyodide, mmap copies the entire file into the wasm heap on every call.
+        if sys.platform == "emscripten":
+            return None
         k = bisect.bisect_right(self.starts, pos) - 1
         if k < 0:
             return None
