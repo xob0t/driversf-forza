@@ -189,7 +189,9 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
   onProgress?.("Checking plugins/dsfcars.asi...");
   const asiCfg = manifest?.runtime?.dsfcars_asi || {};
   const asiPath = asiCfg.path || "plugins/dsfcars.asi";
-  const reqCaps = Array.isArray(asiCfg.required_capabilities) ? asiCfg.required_capabilities : ["archive.packages", "archive.ids", "lua.packages"];
+  const reqCaps = Array.isArray(asiCfg.required_capabilities)
+    ? asiCfg.required_capabilities
+    : ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);
   const hasLegacyAsi = await gameSource.exists("plugins/dsfforza.asi");
@@ -250,20 +252,12 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
     }
   }
 
-  // 3. plugins/DriverNGHook.asi
+  // 3. Optional third-party plugins/DriverNGHook.asi detection.
+  // dsfcars.asi with `lua.bootstrap` bootstraps UserLuaScripts itself with static CRT (/MT),
+  // so DriverNGHook.asi and the VC++ 2015-2022 x86 runtime are no longer required on clean installs.
   const hookCfg = manifest?.runtime?.dnghook || {};
   const hookPath = hookCfg.path || "plugins/DriverNGHook.asi";
   const hasHook = await gameSource.exists(hookPath);
-  items.push({
-    id: "dnghook",
-    title: "plugins/DriverNGHook.asi",
-    status: hasHook ? "ok" : "missing",
-    badge: hasHook ? "Installed" : "Missing",
-    detail: hasHook
-      ? "DriverNGHook.asi detected in plugins\\."
-      : `Required to run car registration Lua scripts. Download DriverNGHook ${hookCfg.version || "0.7.2-fix2"} and extract into the game folder.`,
-    actionLink: !hasHook && hookCfg.url ? { label: `Get DriverNGHook ${hookCfg.version || ""}`.trim(), href: hookCfg.url } : null,
-  });
 
   // 4. ASI loader DLL in game root
   const loaderCfg = manifest?.runtime?.asi_loader || {};
@@ -307,21 +301,25 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
       title: "Ultimate ASI Loader",
       status: "missing",
       badge: "Missing",
-      detail: `Required to load DriverNGHook.asi and dsfcars.asi. Download Win32 Ultimate ASI Loader (${loaderCfg.version || "v9.7.4"}) and copy dinput8.dll into the game root.`,
+      detail: `Required to load dsfcars.asi. Download Win32 Ultimate ASI Loader (${loaderCfg.version || "v9.7.4"}) and copy dinput8.dll into the game root.`,
       actionLink: loaderCfg.url ? { label: `Get ASI Loader ${loaderCfg.version || ""}`.trim(), href: loaderCfg.url } : null,
     });
   }
 
-  // 5. VC++ 2015-2022 x86 runtime (browser cannot inspect Windows registry)
-  const vcUrl = manifest?.runtime?.vc_redist_x86_url || "https://aka.ms/vs/17/release/vc_redist.x86.exe";
-  items.push({
-    id: "vc_redist",
-    title: "VC++ 2015–2022 Redistributable (x86)",
-    status: "info",
-    badge: "Info",
-    detail: "Driver.exe and DriverNGHook are 32-bit and require the x86 (32-bit) VC++ runtime. Browsers cannot check the Windows registry — install it once if the game does not load plugins.",
-    actionLink: { label: "Download vc_redist.x86.exe", href: vcUrl },
-  });
+  // 5. VC++ 2015-2022 x86 runtime — only relevant when a third-party DriverNGHook.asi is present
+  // (Driver.exe, Ultimate ASI Loader, and dsfcars.asi have zero VCRUNTIME140/MSVCP140 imports).
+  if (hasHook) {
+    const vcUrl = manifest?.runtime?.vc_redist_x86_url || "https://aka.ms/vs/17/release/vc_redist.x86.exe";
+    items.push({
+      id: "vc_redist",
+      title: "VC++ 2015–2022 Redistributable (x86)",
+      status: "info",
+      badge: "Third-party hook",
+      detail:
+        "plugins\\DriverNGHook.asi is present (dsfcars.asi stands down automatically). DriverNGHook requires the 32-bit VC++ 2015–2022 runtime — install it once if plugins fail to load, or remove DriverNGHook.asi if no other mod needs it.",
+      actionLink: { label: "Download vc_redist.x86.exe", href: vcUrl },
+    });
+  }
 
   // 6. Text runtime files (dsfcars.ini with packages=1, bootstrap.lua, register.lua)
   onProgress?.("Checking Lua & INI runtime files...");

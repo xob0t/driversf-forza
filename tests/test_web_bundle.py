@@ -116,7 +116,7 @@ class TestWebBundle(unittest.TestCase):
             self.assertIsNone(asi_entry["sha256"])
             self.assertEqual(
                 asi_entry["required_capabilities"],
-                ["archive.packages", "archive.ids", "lua.packages", "archive.lamp_shaders"],
+                ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
 
@@ -331,6 +331,93 @@ class TestWebBundle(unittest.TestCase):
         if node:
             res = subprocess.run([node, "--check", str(RUN_CAR_PATH)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_runtime_check_drops_dnghook_and_vc_redist_on_clean_install(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        runtime_check_url = (REPO / "web" / "runtime-check.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ checkGameRuntime }} from {json.dumps(runtime_check_url)};
+
+function makeFile(data) {{
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  return {{
+    size: bytes.byteLength,
+    async arrayBuffer() {{ return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); }},
+    async text() {{ return new TextDecoder().decode(bytes); }},
+    slice(start, end) {{ return makeFile(bytes.subarray(start, end)); }},
+  }};
+}}
+
+function makeSource(entries) {{
+  const map = new Map(Object.entries(entries).map(([k, v]) => [k.toLowerCase(), makeFile(v)]));
+  return {{
+    async exists(p) {{ return map.has(p.toLowerCase()); }},
+    async pathExists(p) {{ return map.has(p.toLowerCase()); }},
+    async getFile(p) {{ return map.get(p.toLowerCase()) ?? null; }},
+  }};
+}}
+
+const spBytes = new TextEncoder().encode("vanilla-104-sp");
+const spDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spBytes)))
+  .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders\\0";
+const oldAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\\0";
+const goodAsiSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(goodAsi))))
+  .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+
+const manifest = {{
+  vanilla: {{ dngvehicles_sha256: spDigest }},
+  runtime: {{
+    dsfcars_asi: {{
+      path: "plugins/dsfcars.asi",
+      download: "assets/dsfcars.asi",
+      sha256: goodAsiSha,
+      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"],
+    }},
+    dnghook: {{ path: "plugins/DriverNGHook.asi", version: "0.7.2-fix2", url: "https://example.invalid/hook.7z" }},
+    asi_loader: {{ names: ["dinput8.dll"], version: "v9.7.4", url: "https://example.invalid/loader.zip" }},
+    vc_redist_x86_url: "https://example.invalid/vc_redist.x86.exe",
+  }},
+}};
+
+const baseFiles = {{
+  "Driver.exe": "MZ",
+  "Install/dngvehicles.sp": spBytes,
+  "plugins/dsfcars.asi": goodAsi,
+  "dinput8.dll": "MZ InitializeASI",
+  "plugins/dsfcars.ini": "[archive]\\npackages=1\\n",
+  "Common/UserLuaScripts/bootstrap.lua": "-- dsfcars player bootstrap: registers the added cars with the game.\\n",
+  "Common/UserLuaScripts/dsfcars/register.lua": "-- register\\n",
+}};
+
+// 1. Clean install: no DriverNGHook.asi, no VC++ x86 row.
+const clean = await checkGameRuntime(makeSource(baseFiles), manifest);
+assert.equal(clean.ok, true);
+assert.deepEqual(clean.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
+
+// 2. Third-party DriverNGHook.asi present: non-blocking VC++ x86 info row appears.
+const withHook = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/DriverNGHook.asi": "MZ" }}), manifest);
+assert.equal(withHook.ok, true);
+assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "vc_redist", "text_runtime"]);
+assert.equal(withHook.items.find((i) => i.id === "vc_redist").status, "info");
+
+// 3. Outdated dsfcars.asi (missing lua.bootstrap) and missing loader: no DriverNGHook requirement.
+const outdated = await checkGameRuntime(makeSource({{
+  "Driver.exe": "MZ",
+  "Install/dngvehicles.sp": spBytes,
+  "plugins/dsfcars.asi": oldAsi,
+}}), manifest);
+assert.equal(outdated.ok, false);
+assert.equal(outdated.items.some((i) => i.id === "dnghook" || i.id === "vc_redist"), false);
+assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
+assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
+assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":

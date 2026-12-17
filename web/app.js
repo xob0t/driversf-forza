@@ -477,9 +477,8 @@ function renderChecklist(res) {
     vanilla_archive: ["Game archive", res.hasExe || res.gameValid ? "Restore the original 1.04 archive." : "Choose the game folder containing Driver.exe."],
     legacy_layout: ["Legacy installation", "Migrate the old layout first to keep your save IDs."],
     dsfcars_asi: ["Car plugin", "Copy dsfcars.asi into the plugins folder."],
-    dnghook: ["DriverNGHook", "Extract the archive into the game folder."],
     asi_loader: ["Ultimate ASI Loader", "Put Win32 dinput8.dll in the game folder."],
-    vc_redist: ["Visual C++ (x86)", "Install once if plugins fail to load."],
+    vc_redist: ["Visual C++ (x86)", "Required by third-party DriverNGHook.asi if plugins fail to load."],
     text_runtime: ["Lua & INI", writable ? "Use Install Lua & INI above." : "Extract the Lua & INI ZIP into the game folder."],
   };
   dom.checklistGrid.innerHTML = res.items.map(item => {
