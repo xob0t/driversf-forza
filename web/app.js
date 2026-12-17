@@ -125,8 +125,7 @@ const dom = {
   globalBanner: $("global-banner"),
 
   inputReadonlyGame: $("input-readonly-game"),
-  btnAddForzaDir: $("btn-add-forza-dir"),
-  inputForzaFiles: $("input-forza-files"),
+  inputForzaDir: $("input-forza-dir"),
   btnRescan: $("btn-rescan"),
   btnClearForza: $("btn-clear-forza"),
   modeBadge: $("mode-badge"),
@@ -137,8 +136,15 @@ const dom = {
 
   sectionChecklist: $("section-checklist"),
   checklistGrid: $("checklist-grid"),
-  btnInstallTextRuntime: $("btn-install-text-runtime"),
+  setupSummary: $("setup-summary"),
+  btnReinstallTextRuntime: $("btn-reinstall-text-runtime"),
   btnRecheck: $("btn-recheck"),
+  alertRuntime: $("alert-runtime"),
+  alertRuntimeTitle: $("alert-runtime-title"),
+  alertRuntimeText: $("alert-runtime-text"),
+  alertRuntimeDownload: $("alert-runtime-download"),
+  alertRuntimeOpen: $("alert-runtime-open"),
+  alertForza: $("alert-forza"),
 
   sectionRoster: $("section-roster"),
   rosterStats: $("roster-stats"),
@@ -362,7 +368,9 @@ function renderSources(result) {
   const discNames = discs.map(d => d.where);
   if (packs) discNames.push(`${packs} DLC`);
   $("disc-list").textContent = discNames.join(" · ");
-  $("source-chips").textContent = sources.join(" · ") || (files.length ? `${files.length} files` : "No Forza files");
+  $("source-chips").textContent = sources.join(" · ") || (files.length ? `${files.length} files` : "No Forza data");
+  $("sources").classList.toggle("warn", files.length === 0);
+  dom.alertForza.hidden = files.length > 0;
   dom.forzaCount.textContent = String(files.length);
   dom.btnClearForza.hidden = !state.externalForza.length;
   dom.forzaList.innerHTML = files.map(f =>
@@ -377,7 +385,7 @@ async function runOperation(task) {
   if (state.busy) return;
   state.busy = true;
   clearTimeout(focusTimer);
-  const controls = document.querySelectorAll(".connections, .runtime-actions, #section-roster, #welcome, #settings");
+  const controls = document.querySelectorAll(".connections, #workspace-alerts, #checklist-grid, .setup-foot, #section-roster, #welcome, #settings");
   for (const el of controls) el.inert = true;
   try {
     await task();
@@ -425,12 +433,15 @@ async function onGameSourceSelected(gameSource) {
   dom.filterSearch.value = "";
   dom.filterMake.value = "";
   dom.sectionChecklist.close();
-  $("runtime-details").open = false;
-  $("check-details").replaceChildren();
   showBanner($("setup-feedback"), "");
   $("runtime-status").textContent = "Checking…";
   $("runtime-status").className = "dot";
   dom.checklistGrid.replaceChildren();
+  dom.setupSummary.textContent = "";
+  dom.setupSummary.className = "";
+  dom.btnReinstallTextRuntime.hidden = true;
+  dom.alertRuntime.hidden = true;
+  dom.alertForza.hidden = true;
   resetBuild();
   $("btn-results").hidden = true;
   showStudio(false);
@@ -462,47 +473,189 @@ async function runRuntimeChecklist() {
   }
 }
 
+function checklistRowMeta(item, res, writable) {
+  const names = {
+    vanilla_archive: "Game archive",
+    legacy_layout: "Legacy installation",
+    dsfcars_asi: "Car plugin",
+    asi_loader: "Ultimate ASI Loader",
+    vc_redist: "Visual C++ (x86)",
+    text_runtime: "Lua & INI",
+  };
+  const name = names[item.id] || item.title;
+  if (item.status === "ok") {
+    return { name, note: "", actionLabel: null };
+  }
+
+  switch (item.id) {
+    case "vanilla_archive":
+      return {
+        name,
+        note: res.hasExe || res.gameValid
+          ? "Restore the original 1.04 Install\\dngvehicles.sp archive."
+          : "Choose the game folder containing Driver.exe.",
+        actionLabel: null,
+      };
+    case "legacy_layout":
+      return {
+        name,
+        note: "Run tools\\install.ps1 -Migrate first so cars keep their save IDs.",
+        actionLabel: null,
+      };
+    case "dsfcars_asi": {
+      if (item.badge === "Outdated") {
+        const missing = Array.isArray(item.missingCaps) && item.missingCaps.length
+          ? item.missingCaps.join(", ")
+          : (/Missing required capabilities:\s*(.+?)\.\s+Update\b/i.exec(item.detail || "")?.[1] || "").trim();
+        return {
+          name,
+          note: missing
+            ? `Missing ${missing} — download and replace plugins\\dsfcars.asi.`
+            : "Installed plugin is outdated — download and replace plugins\\dsfcars.asi.",
+          actionLabel: "Update",
+        };
+      }
+      if (item.badge === "Update available") {
+        return {
+          name,
+          note: "Newer release available — download and replace plugins\\dsfcars.asi.",
+          actionLabel: "Update",
+        };
+      }
+      if (item.status === "error") {
+        return {
+          name,
+          note: "Replace legacy plugin with the current plugins\\dsfcars.asi.",
+          actionLabel: "Download",
+        };
+      }
+      return {
+        name,
+        note: "Download dsfcars.asi and copy it into the plugins folder.",
+        actionLabel: "Download",
+      };
+    }
+    case "asi_loader":
+      return {
+        name,
+        note: item.status === "warn"
+          ? "DLL found, but not recognized as Ultimate ASI Loader — verify it loads plugins\\*.asi or replace it."
+          : "Download Win32 Ultimate ASI Loader and copy dinput8.dll into the game folder.",
+        actionLabel: "Download",
+      };
+    case "vc_redist":
+      return {
+        name,
+        note: "DriverNGHook.asi found in plugins\\. Only needed for it — remove DriverNGHook.asi if unused.",
+        actionLabel: "Download",
+      };
+    case "text_runtime": {
+      const reason = (item.detail || "").replace(/\.\s*Click "Install .+$/, "").trim();
+      return {
+        name,
+        note: reason || (writable ? "Install dsfcars.ini and registration scripts." : "Download and extract Lua & INI into the game folder."),
+        actionLabel: writable ? "Install" : "Download ZIP",
+      };
+    }
+    default:
+      return { name, note: item.detail || "", actionLabel: item.actionLink ? "Download" : null };
+  }
+}
+
+function renderRuntimeAlert(res, writable) {
+  const problems = res.items.filter(i => !["ok", "info"].includes(i.status));
+  if (!problems.length) {
+    dom.alertRuntime.hidden = true;
+    return;
+  }
+  const hasError = problems.some(i => i.status === "error");
+  dom.alertRuntime.className = hasError ? "callout is-error" : "callout warn";
+  dom.alertRuntimeTitle.className = hasError ? "dot err" : "dot warn";
+
+  if (problems.length === 1) {
+    const only = problems[0];
+    const meta = checklistRowMeta(only, res, writable);
+    dom.alertRuntimeTitle.textContent = `${meta.name}: ${only.badge}`;
+    dom.alertRuntimeText.textContent = meta.note || only.detail;
+    if (only.actionLink) {
+      dom.alertRuntimeDownload.hidden = false;
+      dom.alertRuntimeDownload.href = only.actionLink.href;
+      dom.alertRuntimeDownload.textContent = meta.actionLabel || "Download";
+      if (only.actionLink.download) {
+        dom.alertRuntimeDownload.setAttribute("download", only.actionLink.download);
+        dom.alertRuntimeDownload.removeAttribute("target");
+        dom.alertRuntimeDownload.removeAttribute("rel");
+      } else {
+        dom.alertRuntimeDownload.removeAttribute("download");
+        dom.alertRuntimeDownload.setAttribute("target", "_blank");
+        dom.alertRuntimeDownload.setAttribute("rel", "noopener noreferrer");
+      }
+      dom.alertRuntimeOpen.className = "";
+    } else {
+      dom.alertRuntimeDownload.hidden = true;
+      dom.alertRuntimeOpen.className = "primary";
+    }
+  } else {
+    const labels = problems.map(i => `${checklistRowMeta(i, res, writable).name} (${i.badge})`).join(" · ");
+    dom.alertRuntimeTitle.textContent = `Runtime setup needed (${problems.length} items)`;
+    dom.alertRuntimeText.textContent = labels;
+    dom.alertRuntimeDownload.hidden = true;
+    dom.alertRuntimeOpen.className = "primary";
+  }
+  dom.alertRuntime.hidden = false;
+}
+
 function renderChecklist(res) {
   const issues = res.items.filter(i => !["ok", "info"].includes(i.status)).length;
   $("runtime-status").className = res.ok ? "dot ready" : "dot warn";
   $("runtime-status").textContent = res.ok ? "Runtime ready" : `Setup · ${issues} ${issues === 1 ? "item" : "items"}`;
   const writable = state.gameSource.writable;
+  renderRuntimeAlert(res, writable);
   $("check-hint").textContent = writable
-    ? "Close the game before installing. Re-check after copying downloads."
-    : "Extract ZIPs into your game folder, then reopen it to see changes.";
-  dom.btnInstallTextRuntime.disabled = !res.gameValid || !state.manifest;
-  dom.btnInstallTextRuntime.textContent = writable ? "Install Lua & INI" : "Download Lua & INI ZIP";
+    ? "Close the game before copying files. This window re-checks when you return."
+    : "Extract downloads into your game folder, then reopen it to see changes.";
 
-  const guidance = {
-    vanilla_archive: ["Game archive", res.hasExe || res.gameValid ? "Restore the original 1.04 archive." : "Choose the game folder containing Driver.exe."],
-    legacy_layout: ["Legacy installation", "Migrate the old layout first to keep your save IDs."],
-    dsfcars_asi: ["Car plugin", "Copy dsfcars.asi into the plugins folder."],
-    asi_loader: ["Ultimate ASI Loader", "Put Win32 dinput8.dll in the game folder."],
-    vc_redist: ["Visual C++ (x86)", "Required by third-party DriverNGHook.asi if plugins fail to load."],
-    text_runtime: ["Lua & INI", writable ? "Use Install Lua & INI above." : "Extract the Lua & INI ZIP into the game folder."],
-  };
+  dom.setupSummary.className = res.ok ? "ready" : "warn";
+  dom.setupSummary.textContent = res.ok
+    ? "All checks passed"
+    : `${issues} ${issues === 1 ? "item needs" : "items need"} attention`;
+
+  const canInstallText = Boolean(res.gameValid && state.manifest);
+  dom.btnReinstallTextRuntime.hidden = !res.textRuntimeReady || !canInstallText;
+  dom.btnReinstallTextRuntime.disabled = !canInstallText;
+  dom.btnReinstallTextRuntime.textContent = writable ? "Reinstall Lua & INI" : "Download Lua & INI ZIP";
+
   dom.checklistGrid.innerHTML = res.items.map(item => {
-    const [name, hint] = guidance[item.id] || [item.title, item.detail];
-    const status = item.status === "ok" ? "ready" : item.status === "info" ? "" : "warn";
-    const link = item.actionLink;
-    const action = link ? `<a class="button" href="${escapeHtml(link.href)}"
+    const { name, note, actionLabel } = checklistRowMeta(item, res, writable);
+    const isOk = item.status === "ok";
+    const isInfo = item.status === "info";
+    const isError = item.status === "error";
+    const needsAction = !isOk && !isInfo;
+    const dotClass = isOk ? "ready" : isInfo ? "" : isError ? "err" : "warn";
+    const badgeClass = isOk ? "ok" : isInfo ? "" : isError ? "error" : "warn";
+    const rowClass = needsAction ? `check-item needs-action${isError ? " is-error" : ""}` : "check-item";
+
+    let action = "";
+    if (item.id === "text_runtime" && needsAction) {
+      action = `<button type="button" class="primary" data-install-text ${canInstallText ? "" : "disabled"}>${escapeHtml(actionLabel || "Install")}</button>`;
+    } else if (item.actionLink) {
+      const link = item.actionLink;
+      const btnClass = needsAction ? "button primary" : "button";
+      action = `<a class="${btnClass}" href="${escapeHtml(link.href)}"
         aria-label="${escapeHtml(link.label)}" title="${escapeHtml(link.label)}"
-        ${link.download ? `download="${escapeHtml(link.download)}"` : 'target="_blank" rel="noopener noreferrer"'}>Download</a>` : "";
-    return `<article class="check-item">
-      <div>
-        <strong class="dot ${status}">${escapeHtml(name)}</strong>
-        <p>${escapeHtml(item.status === "ok" ? item.badge : hint)}</p>
+        ${link.download ? `download="${escapeHtml(link.download)}"` : 'target="_blank" rel="noopener noreferrer"'}>${escapeHtml(actionLabel || "Download")}</a>`;
+    }
+
+    return `<article class="${rowClass}">
+      <div class="check-body">
+        <div class="check-title">
+          <strong class="dot ${dotClass}">${escapeHtml(name)}</strong>
+          <span class="check-badge ${badgeClass}">${escapeHtml(item.badge)}</span>
+        </div>
+        ${note ? `<p>${escapeHtml(note)}</p>` : ""}
       </div>
       ${action}
     </article>`;
-  }).join("");
-  $("check-details").innerHTML = res.items.map(item => {
-    const paths = item.id === "text_runtime"
-      ? "<code>plugins\\dsfcars.ini</code><code>Common\\UserLuaScripts\\bootstrap.lua</code><code>Common\\UserLuaScripts\\dsfcars\\register.lua</code>"
-      : "";
-    const detail = item.detail.replace(/ Click "Install .+$/, "");
-    return `<p><strong>${escapeHtml(item.title)} · ${escapeHtml(item.badge)}</strong>
-      ${escapeHtml(detail)}${paths}</p>`;
   }).join("");
 }
 
@@ -512,7 +665,8 @@ function showFeedback(message, kind) {
 
 async function handleInstallTextRuntime() {
   if (!state.gameSource || !state.manifest) return;
-  dom.btnInstallTextRuntime.disabled = true;
+  const buttons = [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")];
+  for (const b of buttons) b.disabled = true;
   try {
     if (state.gameSource.writable) {
       const written = await installTextRuntimeFiles(state.gameSource, state.manifest);
@@ -528,7 +682,10 @@ async function handleInstallTextRuntime() {
   } catch (err) {
     showFeedback(`Failed to install Lua & INI files: ${err.message}`, "err");
   } finally {
-    dom.btnInstallTextRuntime.disabled = !state.checklist?.gameValid || !state.manifest;
+    const enabled = Boolean(state.checklist?.gameValid && state.manifest);
+    for (const b of [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")]) {
+      b.disabled = !enabled;
+    }
   }
 }
 
@@ -796,6 +953,7 @@ async function handleRowAction(action, key) {
 function showStudio(visible) {
   dom.sectionBuild.classList.toggle("hidden", !visible);
   dom.sectionRoster.hidden = visible;
+  $("workspace-alerts").hidden = visible;
   if (visible) {
     $("build-title").focus({ preventScroll: true });
     dom.sectionBuild.scrollIntoView();
@@ -1187,7 +1345,6 @@ function wireEvents() {
   });
 
   if (!hasDirectoryPicker()) {
-    dom.btnAddForzaDir.hidden = true;
     document.querySelector("#location [data-open-game]").hidden = true;
     showBanner(dom.pickerFallback, "This browser will open your game folder read-only and export a ZIP. Use Chrome or Edge for direct installation.");
   }
@@ -1212,17 +1369,24 @@ function wireEvents() {
     runOperation(() => onGameSourceSelected(source));
   });
 
-  dom.btnAddForzaDir.addEventListener("click", () => runOperation(async () => {
-    const res = await pickExternalForzaDirectory();
-    if (!res.cancelled && !res.unsupported) await addSources(res.files);
-  }));
-  for (const button of document.querySelectorAll("[data-add-files]")) {
-    button.addEventListener("click", () => dom.inputForzaFiles.click());
+  for (const button of document.querySelectorAll("[data-add-forza]")) {
+    button.addEventListener("click", () => {
+      if (!hasDirectoryPicker()) {
+        dom.inputForzaDir.click();
+        return;
+      }
+      runOperation(async () => {
+        const res = await pickExternalForzaDirectory();
+        if (!res.cancelled && !res.unsupported) await addSources(res.files);
+      });
+    });
   }
-  dom.inputForzaFiles.addEventListener("change", e => {
+  dom.inputForzaDir.addEventListener("change", e => {
     const files = Array.from(e.target.files);
     e.target.value = "";
-    if (files.length) runOperation(async () => addSources(await probePickedForzaFiles(files, "picked files")));
+    if (!files.length) return;
+    const rootName = (files[0].webkitRelativePath || "").split("/")[0] || "picked folder";
+    runOperation(async () => addSources(await probePickedForzaFiles(files, rootName)));
   });
   dom.btnClearForza.addEventListener("click", () => runOperation(async () => {
     state.externalForza = [];
@@ -1231,7 +1395,11 @@ function wireEvents() {
   }));
   dom.btnRescan.addEventListener("click", () => runOperation(rescan));
   dom.btnRecheck.addEventListener("click", () => runOperation(recheck));
-  dom.btnInstallTextRuntime.addEventListener("click", () => runOperation(handleInstallTextRuntime));
+  dom.alertRuntimeOpen.addEventListener("click", () => dom.sectionChecklist.showModal());
+  dom.btnReinstallTextRuntime.addEventListener("click", () => runOperation(handleInstallTextRuntime));
+  dom.checklistGrid.addEventListener("click", e => {
+    if (e.target.closest("[data-install-text]")) runOperation(handleInstallTextRuntime);
+  });
 
   dom.btnClearCache.addEventListener("click", async () => {
     try {

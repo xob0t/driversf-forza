@@ -229,6 +229,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         title: "plugins/dsfcars.asi",
         status: "warn",
         badge: "Outdated",
+        missingCaps,
         detail: `Missing required capabilities: ${missingCaps.join(", ")}. Update plugins/dsfcars.asi.`,
         actionLink: asiCfg.download ? { label: "Download updated dsfcars.asi", href: asiCfg.download, download: "dsfcars.asi" } : null,
       });
