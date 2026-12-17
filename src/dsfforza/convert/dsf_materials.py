@@ -1719,7 +1719,7 @@ class Texturing:
                     cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
                     cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
                     areas = (0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)).tolist()
-                    is_lights = m.family == fm.LIGHTS
+                    is_lights = m.family == fm.LIGHTS or fm.is_lights_rear(m.family)
                     is_native_lens = sid in self.optics_mul_map
                     p_list = p_t.tolist() if (is_lights or is_native_lens) else None
                     fam_tris = tris[m.family]
@@ -1749,6 +1749,7 @@ class Texturing:
                                     ],
                                     uvs,
                                     (section.name, sub.material),
+                                    m.family,
                                 )
                             )
                         elif mul_idx is not None:
@@ -2354,7 +2355,10 @@ class Texturing:
         else:
             self._collect_baked_lenses(body, lods, settings, ids)
         # The head lamps' raw glow (clear front lenses and head lamp surfaces), for _glow.
-        w, h, _ = self.atlases.get(fm.LIGHTS)
+        w, h, src_lights = self.atlases.get(fm.LIGHTS)
+        # Preserve unmodified Forza Lights.xds pixels before lenses.bake() edits fm.LIGHTS in place
+        # (semi-transparent emitting lights_gls_* glass must read its original shader alpha mask).
+        self._raw_lights_rgba = bytes(src_lights)
         glow = lenses.new_glow(h, w)
         self.lens_filters = np.full((h, w, 3), np.nan)
         if ids:
@@ -2373,6 +2377,130 @@ class Texturing:
             )
         lenses.lamp_glow(body, set(lods), self.atlases, glow, self.glow_owners)
         self.lamp_raw = glow if np.isfinite(glow[..., 0]).any() else None
+        if self.native_optics:
+            self._split_conflicting_rear_lights(body, set(lods))
+
+    def _scan_lights_uv_ownership(self, body, lod: int, w: int, h: int):
+        """Return (front_uv, nonred_rear_uv, rear_red_subs) at `lod` over fm.LIGHTS."""
+        from dsfforza.convert import _geom
+        from dsfforza.convert import lamp_shaders as ls
+
+        front_uv = np.zeros((h, w), dtype=bool)
+        nonred_rear_uv = np.zeros((h, w), dtype=bool)
+        rear_red_subs: list[tuple[str, str, np.ndarray, np.ndarray]] = []
+        nonred_prefixes = (
+            "reverse_light",
+            "brkreverse",
+            "indicator_",
+            "slin",
+            "lights_gls_reverse_light",
+            "lights_gls_indicator_",
+        )
+        for section in body:
+            for sub in section.subsections:
+                if sub.lod != lod:
+                    continue
+                m = self.resolved.get((id(section), id(sub)))
+                if (
+                    m is None
+                    or m.family != fm.LIGHTS
+                    or m.kind != "textured"
+                    or not self._uses_atlas(m)
+                    or id(sub) in self.native_lens_subs
+                ):
+                    continue
+                pool = section.vertices_for(sub)
+                tris = list(sub.triangles())
+                if not tris:
+                    continue
+                uvs = np.array([triangle_uv(m, [pool[i].uv0 for i in tr]) for tr in tris], dtype=np.float64)
+                zs = np.array([sum(pool[i].position[2] for i in tr) / 3.0 for tr in tris], dtype=np.float64)
+                ex, ey, _, at = _geom.texels_many(uvs * (w, h))
+                owner = np.repeat(np.arange(len(tris)), np.diff(at))
+                ok = (ex >= 0) & (ex < w) & (ey >= 0) & (ey < h)
+                ex, ey, owner = ex[ok], ey[ok], owner[ok]
+                if not len(ex):
+                    continue
+                f_sel = zs[owner] < 0
+                if f_sel.any():
+                    front_uv[ey[f_sel], ex[f_sel]] = True
+                r_sel = zs[owner] > 0
+                if not r_sel.any():
+                    continue
+                t_low = sub.material.lower()
+                if t_low in ls.REAR_GLOW_DEFAULTS and not f_sel.any():
+                    rear_red_subs.append((section.name, sub.material, ex[r_sel], ey[r_sel]))
+                elif t_low.startswith(nonred_prefixes):
+                    nonred_rear_uv[ey[r_sel], ex[r_sel]] = True
+        return front_uv, nonred_rear_uv, rear_red_subs
+
+    @staticmethod
+    def _assign_rear_buckets(
+        rear_red_subs: list[tuple[str, str, np.ndarray, np.ndarray]],
+        conflict_uv: np.ndarray,
+        settings: dict,
+        h: int,
+        w: int,
+    ) -> dict[tuple[str, str], str]:
+        """Greedily pack rear red-emitting subsections into fm.LIGHTS or fm.LIGHTS_REAR[#N] so
+        no bucket mixes incompatible glow scales or overlaps front / non-red rear UVs."""
+        from dsfforza.convert import lamp_shaders as ls
+
+        buckets: list[tuple[str, dict[float | None, np.ndarray]]] = [(fm.LIGHTS, {None: conflict_uv})]
+        assigned: dict[tuple[str, str], str] = {}
+        for sec_name, mat_name, ex, ey in sorted(rear_red_subs, key=lambda x: (x[0], x[1])):
+            sc = round(ls.rear_glow_scale(mat_name, settings) or 0.0, 6)
+            chosen_fam = None
+            for fam, masks in buckets:
+                if any(mask[ey, ex].any() for k, mask in masks.items() if k != sc):
+                    continue
+                chosen_fam = fam
+                masks.setdefault(sc, np.zeros((h, w), dtype=bool))[ey, ex] = True
+                break
+            if chosen_fam is None:
+                n_extra = len(buckets) - 1
+                chosen_fam = fm.LIGHTS_REAR if n_extra == 0 else f"{fm.LIGHTS_REAR}#{n_extra}"
+                m_new = np.zeros((h, w), dtype=bool)
+                m_new[ey, ex] = True
+                buckets.append((chosen_fam, {sc: m_new}))
+            if chosen_fam != fm.LIGHTS:
+                assigned[(sec_name, mat_name)] = chosen_fam
+        return assigned
+
+    def _split_conflicting_rear_lights(self, body, lods: set[int]) -> None:
+        """Separate rear red-emitting LIGHTS subsections whose UVs overlap front lamps,
+        non-red rear lamps, or other rear red emitters with incompatible glow scales onto
+        fm.LIGHTS_REAR[#N] (same DSF Lights material, separate atlas rects), and record front
+        LIGHTS UV ownership so rear glow never leaks into front lamps."""
+        import dataclasses
+
+        from dsfforza.convert import lamp_shaders as ls
+
+        w, h, _ = self.atlases.get(fm.LIGHTS)
+        front_uv, nonred_rear_uv, rear_red_subs = self._scan_lights_uv_ownership(body, min(lods), w, h)
+        self._front_lights_uv = front_uv if front_uv.any() else None
+        if not rear_red_subs:
+            return
+        settings = ls.parse_lamp_settings(self.car_dir)
+        assigned = self._assign_rear_buckets(rear_red_subs, front_uv | nonred_rear_uv, settings, h, w)
+        if not assigned:
+            return
+        added_fams: list[str] = []
+        for section in body:
+            for sub in section.subsections:
+                target_fam = assigned.get((section.name, sub.material))
+                if target_fam is None:
+                    continue
+                key = (id(section), id(sub))
+                m = self.resolved.get(key)
+                if m is not None and m.family == fm.LIGHTS and m.kind == "textured":
+                    self.resolved[key] = dataclasses.replace(m, family=target_fam)
+                    if target_fam not in added_fams:
+                        added_fams.append(target_fam)
+        for fam in added_fams:
+            if fam not in self.families:
+                self.families = tuple(self.families) + (fam,)
+                self.weights.setdefault(fam, self.weights.get(fm.LIGHTS, 1.0))
 
     def _drop_lens_skins(self, sections, lods, ids: set) -> None:
         """Lamp covers (lamp_cover, in `ids`) whose texels are COVER_ON_LENS or more of the
@@ -2872,7 +3000,7 @@ class Texturing:
         if self._uses_atlas(m) and (
             (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
         ):
-            if m.family in (fm.LIGHTS, fm.LIGHTS_RAW):
+            if m.family in (fm.LIGHTS, fm.LIGHTS_RAW) or fm.is_lights_rear(m.family):
                 return LIGHTS_MAT
             if m.family == fm.WHEEL_BLUR:
                 return WHEEL_BLUR_MAT
@@ -3213,7 +3341,10 @@ class Texturing:
             if proj.any():
                 im_est[proj] = acc[proj] / cnt[proj, None]
                 projected = proj
-        boxes = _merge_region_boxes([reg.src for reg in (*regions, *self.regions.get(fm.LIGHTS_RAW, ()))])
+        extra_regs = [
+            reg for fam, regs in self.regions.items() if fam == fm.LIGHTS_RAW or fm.is_lights_rear(fam) for reg in regs
+        ]
+        boxes = _merge_region_boxes([reg.src for reg in (*regions, *extra_regs)])
         in_reg = np.zeros((sh, sw), dtype=bool)
         for x0, y0, x1, y1 in boxes:
             in_reg[max(0, y0) : min(sh, y1), max(0, x0) : min(sw, x1)] = True
@@ -3478,8 +3609,127 @@ class Texturing:
             cov_flat[s_ok] = True
         return (grid_flt, covered) if covered.any() else None
 
+    @staticmethod
+    def _cell_plane_z(
+        tris_p: np.ndarray, owner: np.ndarray, pos: np.ndarray, cx: np.ndarray, cy: np.ndarray, step: float
+    ) -> np.ndarray:
+        """Evaluate each triangle's plane z at cell centre (cx, cy), clamped to its own z span,
+        using the same non-degenerate projected-area criterion as _zbuffer (|area_grid| >= 1e-9)."""
+        tri_n = np.cross(tris_p[:, 1] - tris_p[:, 0], tris_p[:, 2] - tris_p[:, 0])
+        p0 = tris_p[owner, 0]
+        no = tri_n[owner]
+        flat = np.abs(no[:, 2]) >= 1e-9 * (step * step)
+        z_cell = pos[:, 2].copy()
+        if flat.any():
+            zf = (
+                p0[flat, 2]
+                - (no[flat, 0] * (cx[flat] - p0[flat, 0]) + no[flat, 1] * (cy[flat] - p0[flat, 1])) / no[flat, 2]
+            )
+            z_cell[flat] = np.clip(
+                zf, tris_p[:, :, 2].min(axis=1)[owner[flat]], tris_p[:, :, 2].max(axis=1)[owner[flat]]
+            )
+        return z_cell
+
+    @staticmethod
+    def _dilate_1px(mask: np.ndarray) -> np.ndarray:
+        """Strict 8-connected 1-texel dilation of a 2D boolean mask."""
+        pad = np.pad(mask, 1, mode="constant", constant_values=False)
+        return (
+            pad[:-2, :-2]
+            | pad[:-2, 1:-1]
+            | pad[:-2, 2:]
+            | pad[1:-1, :-2]
+            | pad[1:-1, 1:-1]
+            | pad[1:-1, 2:]
+            | pad[2:, :-2]
+            | pad[2:, 1:-1]
+            | pad[2:, 2:]
+        )
+
+    def _pull_filter_to_texels(
+        self,
+        view_with_depth,
+        grid_flt: np.ndarray,
+        covered: np.ndarray,
+        *,
+        front: bool,
+        family: str | None = None,
+    ) -> np.ndarray | None:
+        """Pull-sample orthographic (grid_flt, covered) onto 100% of every opaque backing lamp
+        triangle's UV texels (optionally restricted to `family`, while sharing the full-car
+        depth buffer `view_with_depth`)."""
+        from dsfforza.convert import _geom
+
+        _, hit, (x0, y0), step, depth_opaque = view_with_depth
+        H, W = hit.shape
+        sw, sh, _ = self.atlases.get(fm.LIGHTS)
+        lod = min(t[0] for t in self.lamp_tris)
+        if front:
+            tris = [
+                ([(x, y, -z) for x, y, z in t[1]], t[2])
+                for t in self.lamp_tris
+                if t[0] == lod
+                and sum(p[2] for p in t[1]) < 0
+                and t[3] not in self.dropped_lenses
+                and (family is None or (t[4] if len(t) >= 5 else fm.LIGHTS) == family)
+            ]
+        else:
+            tris = [
+                (t[1], t[2])
+                for t in self.lamp_tris
+                if t[0] == lod
+                and sum(p[2] for p in t[1]) > 0
+                and t[3] not in self.dropped_lenses
+                and (family is None or (t[4] if len(t) >= 5 else fm.LIGHTS) == family)
+            ]
+        if not tris:
+            return None
+        P = np.array([t[0] for t in tris], dtype=np.float64)
+        U = np.array([t[1] for t in tris], dtype=np.float64)
+        ix, iy, bary, at = _geom.texels_many(U * (sw, sh))
+        if not len(ix):
+            return None
+        owner = np.repeat(np.arange(len(P)), np.diff(at))
+        ok = (ix >= 0) & (ix < sw) & (iy >= 0) & (iy < sh)
+        ix, iy, bary, owner = ix[ok], iy[ok], bary[ok], owner[ok]
+        pos = np.einsum("ij,ijk->ik", bary, P[owner])
+        gx = np.floor((pos[:, 0] - x0) / step).astype(np.int64).clip(0, W - 1)
+        gy = np.floor((pos[:, 1] - y0) / step).astype(np.int64).clip(0, H - 1)
+        z_cell = self._cell_plane_z(P, owner, pos, x0 + (gx + 0.5) * step, y0 + (gy + 0.5) * step, step)
+        vis = hit[gy, gx] & (z_cell >= depth_opaque[gy, gx] - 1e-4)
+        acc = np.zeros((sh, sw, 3), dtype=np.float64)
+        cnt = np.zeros((sh, sw), dtype=np.float64)
+        has_cov = np.zeros((sh, sw), dtype=bool)
+        if vis.any():
+            np.add.at(acc, (iy[vis], ix[vis]), grid_flt[gy[vis], gx[vis]])
+            np.add.at(cnt, (iy[vis], ix[vis]), 1.0)
+            vc = vis & covered[gy, gx]
+            has_cov[iy[vc], ix[vc]] = True
+            if vc.any():
+                tri_cov_sum = np.zeros((len(P), 3), dtype=np.float64)
+                tri_cov_cnt = np.zeros(len(P), dtype=np.float64)
+                np.add.at(tri_cov_sum, owner[vc], grid_flt[gy[vc], gx[vc]])
+                np.add.at(tri_cov_cnt, owner[vc], 1.0)
+                rim = ~vis & (tri_cov_cnt[owner] > 0) & self._dilate_1px(has_cov)[iy, ix]
+                if rim.any():
+                    rim_flt = tri_cov_sum[owner[rim]] / tri_cov_cnt[owner[rim], None]
+                    np.add.at(acc, (iy[rim], ix[rim]), rim_flt)
+                    np.add.at(cnt, (iy[rim], ix[rim]), 1.0)
+                    has_cov[iy[rim], ix[rim]] = True
+        out = np.full((sh, sw, 3), np.nan, dtype=np.float64)
+        ok_f = has_cov & (cnt > 0)
+        if not ok_f.any():
+            return None
+        out[ok_f] = acc[ok_f] / cnt[ok_f, None]
+        return out
+
     def _rear_lens_filter_map(
-        self, view_with_depth, *, front: bool = False, include_covers: bool = True
+        self,
+        view_with_depth,
+        *,
+        front: bool = False,
+        include_covers: bool = True,
+        family: str | None = None,
     ) -> np.ndarray | None:
         """Per-texel (sh, sw, 3) mean linear RGB transmission of native FORZA_LensMultiply
         and FORZA_LampCover layers over all visible samples of any covered opaque LIGHTS
@@ -3488,6 +3738,8 @@ class Texturing:
         if got is None:
             return None
         grid_flt, covered = got
+        if self.lamp_tris:
+            return self._pull_filter_to_texels(view_with_depth, grid_flt, covered, front=front, family=family)
         (rows, cols), hit, *_ = view_with_depth
         sw, sh, _ = self.atlases.get(fm.LIGHTS)
         cov_samples = covered[hit]
@@ -3505,32 +3757,31 @@ class Texturing:
         out[ok] = acc[ok] / cnt[ok, None]
         return out
 
-    def _native_mul_mask(self) -> np.ndarray | None:
-        """(sh, sw) bool mask of opaque LIGHTS texels covered by a front or rear
-        FORZA_LensMultiply lens: the GPU lens already darkens these texels, so
-        red_lens_scale / white_lens_scale must not darken them a second time."""
+    def _native_mul_mask(self, family: str = fm.LIGHTS) -> np.ndarray | None:
+        """(sh, sw) bool mask of opaque LIGHTS texels of `family` covered by a front or rear
+        FORZA_LensMultiply lens: the GPU lens already darkens these texels, so red_lens_scale /
+        white_lens_scale must not darken them a second time (kept per family so RGB coverage
+        never crosses between fm.LIGHTS and split fm.LIGHTS_REAR[#N] rectangles)."""
         if not self.native_lens_tris or self.atlases is None:
             return None
-        cached = getattr(self, "_mul_mask_kept", None)
-        key = (len(self.lamp_tris), len(self.native_lens_tris), frozenset(self.dropped_lenses))
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        cache = getattr(self, "_mul_mask_kept", None)
+        base_key = (len(self.lamp_tris), len(self.native_lens_tris), frozenset(self.dropped_lenses))
+        if cache is None or cache[0] != base_key:
+            cache = (base_key, {})
+            self._mul_mask_kept = cache
+        if family in cache[1]:
+            return cache[1][family]
         sw, sh, _ = self.atlases.get(fm.LIGHTS)
         mask = np.zeros((sh, sw), dtype=bool)
         for front in (True, False):
             vd = self._lamp_view(front=front, grid=True, rear_half=not front, with_depth=True)
             if vd is None:
                 continue
-            got = self._native_lens_filter_grid(vd, front=front, include_covers=False)
-            if got is None:
-                continue
-            _, covered = got
-            (rows, cols), hit = vd[0], vd[1]
-            cov = covered[hit]
-            if cov.any():
-                mask[rows[cov], cols[cov]] = True
+            fm_map = self._rear_lens_filter_map(vd, front=front, include_covers=False, family=family)
+            if fm_map is not None:
+                mask |= np.isfinite(fm_map[..., 0])
         out = mask if mask.any() else None
-        self._mul_mask_kept = (key, out)
+        cache[1][family] = out
         return out
 
     def _red_lens_scale(self):
@@ -3551,27 +3802,109 @@ class Texturing:
         self._white_scale, self._white_scale_done = white_lens_scale(self.visible_white()), True
         return self._white_scale
 
-    def _glow(self):
+    def _glow(self, family: str = fm.LIGHTS):
         """Glow alpha of the head lamps by day (lenses.day_glow of lamp_raw, ranked per lamp
         over the surface a camera straight ahead sees) and of the planned rear tail lamps a camera
-        straight behind sees (lenses.rear_lamp_glow), a float array the size of the Lights atlas, NaN where the
-        converted alpha stays; None when there is none, until planned, and under LIGHTS_ALPHA
-        "raw" (Forza's alpha as is)."""
+        straight behind sees, a float array the size of the Lights atlas, NaN where the converted
+        alpha stays; None when there is none, until planned, and under LIGHTS_ALPHA "raw".
+        For fm.LIGHTS_REAR (conflicting rear red-emitting subsections split off fm.LIGHTS), returns
+        only the split rear pre-lens glow so front day_glow never overwrites it."""
         if LIGHTS_ALPHA != "matched":
             return None
-        if getattr(self, "_glow_done", False):
-            return self._lamp_glow
-        if self.atlases is None or not self.regions:
-            return None
-        front, rear = self._glow_parts()
-        if front is None:
-            self._lamp_glow = rear
-        elif rear is None:
-            self._lamp_glow = front
-        else:
-            self._lamp_glow = np.where(np.isfinite(front), front, rear)
-        self._glow_done = True
+        if not getattr(self, "_glow_done", False):
+            if self.atlases is None or not self.regions:
+                return None
+            front, rear = self._glow_parts()
+            if front is None:
+                self._lamp_glow = rear
+            elif rear is None:
+                self._lamp_glow = front
+            else:
+                self._lamp_glow = np.where(np.isfinite(front), front, rear)
+            self._glow_done = True
+        if fm.is_lights_rear(family):
+            return getattr(self, "_rear_split_glows", {}).get(family)
         return self._lamp_glow
+
+    def _native_rear_lamp_glow(self, colour: np.ndarray) -> tuple[np.ndarray | None, dict[str, np.ndarray]]:
+        """Derived pre-lens DSF backing glow alpha (0..255, NaN elsewhere) for planned rear
+        tail/brake lamps when native Forza GPU lamp optics are active.
+
+        Returns (rear_main, rear_splits) for fm.LIGHTS and each split fm.LIGHTS_REAR[#N] family.
+        Reads the unmodified Forza Lights.xds shader mask (snapshotted before lenses.bake()
+        modifies fm.LIGHTS in place) and converts Forza's confirmed-static shader glow
+        (forza-lenses-re.md §2 & §7) into DSF's 0x18/0x02 linear red scale:
+          - FH1 emitting techniques: (Colour_lin.r / DSF_scale) * (A_raw / 255)
+          - FM4 emitting techniques: (BrakeColor_lin.r / DSF_scale) * PWLGammaToLinear(R_raw)
+          - Non-emitting reflectors (FM4_NO_GLOW, lights_gls_noemit): 0 when the car has an
+            emitting rear lamp (emitting wins on shared texels)
+          - Fallback lenses (detail_glass_*): left NaN so matched_lamp_alpha applies.
+        rear_main masks out front LIGHTS UV ownership (_front_lights_uv) so rear glow never
+        leaks into front lamps; conflicting rear emitting subsections live on dedicated
+        fm.LIGHTS_REAR[#N] buckets so incompatible scales and front day_glow never collide."""
+        from dsfforza.convert import _geom
+        from dsfforza.convert import lamp_shaders as ls
+
+        if not self.rear_lamps:
+            return None, {}
+        techs = getattr(self, "_rear_lamp_techniques", None)
+        if not techs or len(techs) != len(self.rear_lamps[1]):
+            return None, {}
+        uvs, _ids, dark = self.rear_lamps
+        sh, sw = colour.shape[:2]
+        raw_bytes = getattr(self, "_raw_lights_rgba", None)
+        mask_src = (
+            np.frombuffer(raw_bytes, np.uint8).reshape(sh, sw, 4)
+            if raw_bytes is not None and len(raw_bytes) == sh * sw * 4
+            else colour
+        )
+        fams = getattr(self, "_rear_lamp_families", None)
+        if not fams or len(fams) != len(techs):
+            fams = [fm.LIGHTS] * len(techs)
+        settings = ls.parse_lamp_settings(self.car_dir)
+        is_fm4 = fm4_car(self.car_dir)
+        pwl_lut = _pwl_lin_lut()
+        ex, ey, _, at = _geom.texels_many(uvs * (sw, sh))
+        scales = [ls.rear_glow_scale(t, settings) for t in techs]
+        has_any_emit = any(sc is not None for sc in scales)
+        front_uv = getattr(self, "_front_lights_uv", None)
+
+        def build_for(target_fam: str, *, exclude_front: bool) -> np.ndarray | None:
+            acc = np.zeros((sh, sw), dtype=np.float64)
+            cnt = np.zeros((sh, sw), dtype=np.float64)
+            noemit = np.zeros((sh, sw), dtype=bool)
+            for n, sc in enumerate(scales):
+                if fams[n] != target_fam:
+                    continue
+                ix, iy = ex[at[n] : at[n + 1]], ey[at[n] : at[n + 1]]
+                ok = (ix >= 0) & (ix < sw) & (iy >= 0) & (iy < sh)
+                ix, iy = ix[ok], iy[ok]
+                if not len(ix):
+                    continue
+                if sc is not None:
+                    mask = pwl_lut[mask_src[iy, ix, 0]] if is_fm4 else mask_src[iy, ix, 3].astype(np.float64) / 255.0
+                    np.add.at(acc, (iy, ix), np.clip(sc * mask, 0.0, 1.0) * 255.0)
+                    np.add.at(cnt, (iy, ix), 1.0)
+                elif (dark[n] or techs[n].lower() == "lights_gls_noemit") and has_any_emit:
+                    noemit[iy, ix] = True
+            if exclude_front and front_uv is not None:
+                cnt[front_uv] = 0.0
+                noemit[front_uv] = False
+            if not cnt.any() and not noemit.any():
+                return None
+            out = np.full((sh, sw), np.nan, dtype=np.float64)
+            emit = cnt > 0
+            out[emit] = acc[emit] / cnt[emit]
+            out[noemit & ~emit] = 0.0
+            return out
+
+        rear_main = build_for(fm.LIGHTS, exclude_front=True)
+        rear_splits: dict[str, np.ndarray] = {}
+        for fam in sorted({f for f in fams if fm.is_lights_rear(f)}):
+            g = build_for(fam, exclude_front=False)
+            if g is not None:
+                rear_splits[fam] = g
+        return rear_main, rear_splits
 
     def _glow_parts(self):
         """_glow's head lamp glow by day and its red lamp glow from behind. Kept for the next
@@ -3591,6 +3924,7 @@ class Texturing:
         )
         kept = getattr(self, "_glow_kept", None)
         if kept is not None and kept[0] == key:
+            self._rear_split_glows = kept[3]
             return kept[1], kept[2]
         colour = np.frombuffer(bytes(src), np.uint8).reshape(sh, sw, 4)
         front = None
@@ -3598,28 +3932,36 @@ class Texturing:
             view = self._lamp_view(front=True, grid=True)
             front = None if view is None else lenses.day_glow(self.lamp_raw, view, colour)
         # The planned rear tail lamps seen from behind (#290, #391): where the front has no glow
-        # of its own. FM4's lamps glow by the texel colour, not its alpha (research/forza-lenses-re.md):
-        # their texels' red orders them within a lamp.
+        # of its own. With native GPU lamp optics, emitting backing bulbs carry Forza's own
+        # pre-lens glow mask (forza-lenses-re.md §2); legacy/fallback mode uses rear_lamp_glow.
         need_rear_view = bool(self.rear_lamps) or bool(self.native_lens_tris) or bool(self.native_cover_tris)
         view_d = self._lamp_view(front=False, grid=True, rear_half=True, with_depth=True) if need_rear_view else None
         rear = None
+        rear_splits: dict[str, np.ndarray] = {}
+        prelens_rear = False
         if view_d is not None and self.rear_lamps:
-            uvs, ids, dark = self.rear_lamps
-            order = fm4_order(colour, uvs, dark) if fm4_car(self.car_dir) else None
-            # No floor at the converted alpha (#290's "the ranking only raises"): that alpha is the
-            # per-hue "matched" curves' rank, a fit onto vanilla's lamps, and the white curve on a
-            # clear tail glass's white texels (the Ford Focus RS500's lights_gls_ tails: 79% of their
-            # visible samples raised, alpha p95 150 to 251, #404).
-            rear = lenses.rear_lamp_glow(colour, view_d[:4], uvs, ids, order=order)
+            if self.native_optics and getattr(self, "_rear_lamp_techniques", None):
+                rear, rear_splits = self._native_rear_lamp_glow(colour)
+                prelens_rear = rear is not None or bool(rear_splits)
+            else:
+                uvs, ids, dark = self.rear_lamps
+                order = fm4_order(colour, uvs, dark) if fm4_car(self.car_dir) else None
+                # No floor at the converted alpha (#290's "the ranking only raises"): that alpha is the
+                # per-hue "matched" curves' rank, a fit onto vanilla's lamps, and the white curve on a
+                # clear tail glass's white texels (the Ford Focus RS500's lights_gls_ tails: 79% of their
+                # visible samples raised, alpha p95 150 to 251, #404).
+                rear = lenses.rear_lamp_glow(colour, view_d[:4], uvs, ids, order=order)
         if view_d is not None and (self.native_lens_tris or self.native_cover_tris):
             # Native FORZA_LensMultiply * FORZA_LampCover multiply backing HDR emission by
-            # F_mul * (1 - a_cover)^2 on the GPU. TAIL_RED_ALPHA and matched_lamp_alpha target
-            # vanilla's post-lens emission, so divide backing rear texels' target alpha by the
-            # exact GPU transmission (red channel for planned red tail/brake lamps; hue-weighted
-            # by DSF lights.LAMP_COLOUR for unranked reverse/indicator lamps; forza-lenses-re.md §8).
-            flt_map = self._rear_lens_filter_map(view_d, include_covers=True)
+            # F_mul * (1 - a_cover)^2 on the GPU. Post-lens target alpha (matched_lamp_alpha on
+            # unranked reverse/indicator lamps, or legacy rear_lamp_glow) is divided by dense
+            # GPU transmission; derived pre-lens Forza rear glow already accounts for the lens.
+            flt_map = self._rear_lens_filter_map(view_d, include_covers=True, family=fm.LIGHTS)
             if flt_map is not None:
                 cov = np.isfinite(flt_map[..., 0])
+                front_uv = getattr(self, "_front_lights_uv", None)
+                if front_uv is not None:
+                    cov = cov & ~front_uv
                 rf = colour[..., 0].astype(np.float64)
                 gf = colour[..., 1].astype(np.float64)
                 bf = colour[..., 2].astype(np.float64)
@@ -3633,9 +3975,10 @@ class Texturing:
                     rear = np.full((sh, sw), np.nan, dtype=np.float64)
                 else:
                     rear = rear.copy()
-                ranked = cov & np.isfinite(rear) & (f_red > 0.0)
-                if ranked.any():
-                    rear[ranked] = np.clip(rear[ranked] / f_red[ranked], 0.0, 255.0)
+                if not prelens_rear:
+                    ranked = cov & np.isfinite(rear) & (f_red > 0.0)
+                    if ranked.any():
+                        rear[ranked] = np.clip(rear[ranked] / f_red[ranked], 0.0, 255.0)
                 unranked = cov & ~np.isfinite(rear) & (f_eff_unranked > 0.0)
                 if unranked.any():
                     base_a = self._convert_lights_batch(
@@ -3645,24 +3988,26 @@ class Texturing:
                         colour[unranked, 3].astype(np.int64),
                     )[..., 3].astype(np.float64)
                     rear[unranked] = np.clip(base_a / f_eff_unranked[unranked], 0.0, 255.0)
-        self._glow_kept = (key, front, rear)
+        self._rear_split_glows = rear_splits
+        self._glow_kept = (key, front, rear, rear_splits)
         return front, rear
 
-    def rear_lamp_tris(self, sections, lamp_of) -> tuple | None:
-        """(atlas UVs (n, 3, 2), lamp numbers (n,), whether Forza draws the triangle without a glow
-        (n,): FM4_NO_GLOW techniques) of the Lights atlas triangles at the finest lamp LOD whose
-        planned lamp is a rear red lamp: lamp_of(sub, k) gives triangle k of `sub`'s lamp number,
-        None for none (lights.LampPlan.rear_tail_lamp). None without any."""
+    def _collect_rear_lamp_tris(self, sections, lamp_of) -> tuple | None:
         if not self.lamp_tris or self.atlases is None:
             return None
         lod = min(t[0] for t in self.lamp_tris)
         # By subsection: the plates and damage passes replace the section objects after plan().
         by_sub = {sub_id: m for (_, sub_id), m in self.resolved.items()}
-        uvs, ids, dark = [], [], []
+        uvs, ids, dark, techs, fams = [], [], [], [], []
         for section in sections:
             for sub in section.subsections:
                 m = by_sub.get(id(sub))
-                if sub.lod != lod or m is None or m.family != fm.LIGHTS or m.kind != "textured":
+                if (
+                    sub.lod != lod
+                    or m is None
+                    or (m.family != fm.LIGHTS and not fm.is_lights_rear(m.family))
+                    or m.kind != "textured"
+                ):
                     continue
                 if (section.name, sub.material) in self.dropped_lenses:
                     continue
@@ -3673,9 +4018,32 @@ class Texturing:
                         uvs.append(triangle_uv(m, [pool[i].uv0 for i in tri]))
                         ids.append(lamp)
                         dark.append(sub.material.lower().startswith(FM4_NO_GLOW))
+                        techs.append(sub.material)
+                        fams.append(m.family)
         if not ids:
             return None
-        return np.array(uvs, float).reshape(-1, 3, 2), np.array(ids, int), np.array(dark, bool)
+        return np.array(uvs, float).reshape(-1, 3, 2), np.array(ids, int), np.array(dark, bool), techs, fams
+
+    def rear_lamp_tris(self, sections, lamp_of) -> tuple | None:
+        """(atlas UVs (n, 3, 2), lamp numbers (n,), whether Forza draws the triangle without a glow
+        (n,): FM4_NO_GLOW techniques) of the Lights atlas triangles at the finest lamp LOD whose
+        planned lamp is a rear red lamp: lamp_of(sub, k) gives triangle k of `sub`'s lamp number,
+        None for none (lights.LampPlan.rear_tail_lamp). None without any."""
+        got = self._collect_rear_lamp_tris(sections, lamp_of)
+        return None if got is None else got[:3]
+
+    def set_rear_lamp_tris(self, sections, lamp_of) -> bool:
+        """Populate rear_lamps and their Forza technique names for planned rear tail/brake lamps."""
+        got = self._collect_rear_lamp_tris(sections, lamp_of)
+        if got is None:
+            self.rear_lamps = None
+            self._rear_lamp_techniques = None
+            self._rear_lamp_families = None
+            return False
+        self.rear_lamps = got[:3]
+        self._rear_lamp_techniques = got[3]
+        self._rear_lamp_families = got[4]
+        return True
 
     def head_filters(self, sections, lamp_of) -> dict[int, tuple[float, float, float]]:
         """{lamp number: the mean colour (linear RGB) of the lens filters its glow passes} for the
@@ -3794,7 +4162,7 @@ class Texturing:
             ng = np.clip(((grey + (g - grey) * sat) * k).astype(np.int64), 0, 255)
             nb = np.clip(((grey + (b - grey) * sat) * k).astype(np.int64), 0, 255)
             r, g, b = np.where(pt, r, nr), np.where(pt, g, ng), np.where(pt, b, nb)
-        if family == fm.LIGHTS:
+        if family == fm.LIGHTS or fm.is_lights_rear(family):
             return self._convert_lights_batch(r, g, b, a)
         lum = (r + g + b) / 3.0
         out_a = np.clip(((lum - CHASSIS_ALPHA_LUM) * CHASSIS_ALPHA_GAIN).astype(np.int64), 0, 255)
@@ -3822,7 +4190,7 @@ class Texturing:
             k, sat = tone
             grey = (r + g + b) / 3
             r, g, b = (max(0, min(255, int((grey + (c - grey) * sat) * k))) for c in (r, g, b))
-        if family == fm.LIGHTS:
+        if family == fm.LIGHTS or fm.is_lights_rear(family):
             if LIGHTS_ALPHA == "raw":  # analysis only: Forza's alpha as is
                 return r, g, b, a
             return matched_lamp_texel(
@@ -3878,8 +4246,8 @@ class Texturing:
                         family, r, s, texels_in, converted
                     )
                     self._render_kept[key] = (block.copy(), top, left, shape, (y0, y1, x0, x1), n, cut_mask)
-                if family == fm.LIGHTS:
-                    self._apply_lights_overrides(block, top, left, shape, y0, y1, x0, x1, n, texels_in)
+                if family == fm.LIGHTS or fm.is_lights_rear(family):
+                    self._apply_lights_overrides(block, top, left, shape, y0, y1, x0, x1, n, texels_in, family=family)
                 if cut:
                     block[cut_mask] = self.cutout_colour
                 out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
@@ -3887,13 +4255,15 @@ class Texturing:
             out[y0 : y0 + SOLID_CELL, x0 : x0 + SOLID_CELL] = self.solid_colours[key]
         return bytearray(out.tobytes())
 
-    def _apply_lights_overrides(self, block, top, left, shape, y0, y1, x0, x1, n, texels_in) -> None:
+    def _apply_lights_overrides(
+        self, block, top, left, shape, y0, y1, x0, x1, n, texels_in, *, family: str = fm.LIGHTS
+    ) -> None:
         """Overlay Lights-atlas per-texel overrides onto one packed block:
         1) backing texels covered by native FORZA_LensMultiply keep un-darkened Forza RGB
            so red_lens_scale / white_lens_scale do not double-darken under the GPU filter;
-        2) _glow() front/rear glow alphas replace the default matched alpha."""
+        2) _glow(family) front/rear glow alphas replace the default matched alpha."""
         window = (slice(top, top + shape[0] - 1), slice(left, left + shape[1] - 1))
-        mul_mask = self._native_mul_mask()
+        mul_mask = self._native_mul_mask(family)
         if mul_mask is not None:
             m = mul_mask[window]
             if m.any():
@@ -3908,7 +4278,7 @@ class Texturing:
                     keep_n = np.maximum(n[:, :, 0] - cov_n, 0.0)
                     rgb = (mbox[:, :, :3] + block[:, :, :3].astype(np.float64) * keep_n[:, :, None]) / n[:, :, 0:1]
                     block[:, :, :3][has] = np.clip(np.rint(rgb[has]), 0, 255).astype(np.uint8)
-        glow = self._glow()
+        glow = self._glow(family)
         if glow is not None:
             g = glow[window]
             lit = np.isfinite(g)
@@ -3986,8 +4356,8 @@ class Texturing:
                                 acc[c] += sum(row[c::4])
                         n = (y1 - y0) * (x1 - x0)
                         texel = self._convert_texel(family, *(v // n for v in acc))
-                        if family == fm.LIGHTS and self._glow() is not None:
-                            g = self._glow()[y0:y1, x0:x1]
+                        if (family == fm.LIGHTS or fm.is_lights_rear(family)) and self._glow(family) is not None:
+                            g = self._glow(family)[y0:y1, x0:x1]
                             lit = np.isfinite(g)
                             keep = np.where(lit, 0.0, 1.0)
                             if lit.any():
@@ -4378,8 +4748,7 @@ class Binding:
         single DDS encode directly with the rear lamp rankings already in place.
         False when the plan has no rear tail lamp."""
         t = self.texturing
-        t.rear_lamps = t.rear_lamp_tris(sections, lamp_of)
-        if t.rear_lamps is None:
+        if not t.set_rear_lamp_tris(sections, lamp_of):
             return False
         t._glow_done = False
         self._write_dds(stream, vehc)

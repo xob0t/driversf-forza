@@ -1165,6 +1165,307 @@ class TestReviewFixes(unittest.TestCase):
         merged = dm._merge_region_boxes([(0, 0, 10, 10), (10, 0, 20, 10), (10, 10, 20, 20), (40, 0, 50, 10)])
         self.assertEqual(sorted(merged), [(0, 0, 20, 20), (40, 0, 50, 10)])
 
+    def test_rear_glow_scale_defaults_and_xml_overrides(self) -> None:
+        """rear_glow_scale separates Normal.xml sRGB defaults from .fxobj linear register defaults."""
+        # Shared Normal.xml defaults (CPU sRGB->linear uploaded)
+        self.assertAlmostEqual(
+            ls.rear_glow_scale("tail_light", {}),
+            ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN,
+            places=5,
+        )
+        self.assertAlmostEqual(
+            ls.rear_glow_scale("lights_gls_taillightst", {}),
+            1.0 / ls.DSF_RUN_RED_LIN,
+            places=5,
+        )
+        # Compiled .fxobj shader-register defaults (absent from Normal.xml; already linear!)
+        self.assertAlmostEqual(ls.rear_glow_scale("taillight2S", {}), 1.5 / ls.DSF_BRAKE_RED_LIN, places=5)
+        self.assertAlmostEqual(ls.rear_glow_scale("taillightst", {}), 0.4 / ls.DSF_RUN_RED_LIN, places=5)
+        # Per-car ShaderSettings.xml override IS linearised via sRGB->linear
+        sc_rx7 = ls.rear_glow_scale("taillight2S", {"taillight2s": {"brakecolor": (1.75, 0.0, 0.0, 1.0)}})
+        self.assertAlmostEqual(sc_rx7, ls._srgb_to_lin_scalar(1.75) / ls.DSF_BRAKE_RED_LIN, places=5)
+        # Non-emitting, lens, and absent race-effect techniques return None
+        for tech in (
+            "textured_reflector",
+            "reflector",
+            "head_light",
+            "lights_gls_noemit",
+            "lights_gls_brinl",
+            "detail_glass_red",
+        ):
+            self.assertIsNone(ls.rear_glow_scale(tech, {}))
+
+    def test_dense_filter_map_and_mul_mask_cover_full_uv_without_polka_dots(self) -> None:
+        """_rear_lens_filter_map and _native_mul_mask pull-sample 100% of covered UV texels and bound rims to 1px."""
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 64, 64
+        # 64x64 atlas on a small 0.08m x 0.08m quad: 5mm grid has only ~16x16 = 256 hits vs 4,096 texels (6.25%).
+        raw = bytes([186, 186, 186, 255] * (sw * sh))
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        # Rear (+z) backing quad at z=1.9, multiply lens at z=2.0
+        p_bg = [(0.0, 0.0, 1.9), (0.08, 0.0, 1.9), (0.08, 0.08, 1.9), (0.0, 0.08, 1.9)]
+        p_ln = [(0.0, 0.0, 2.0), (0.08, 0.0, 2.0), (0.08, 0.08, 2.0), (0.0, 0.08, 2.0)]
+        uv_q = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        t.lamp_tris = [
+            (1, [p_bg[0], p_bg[1], p_bg[2]], [uv_q[0], uv_q[1], uv_q[2]], ("taillightL", "indicator_left")),
+            (1, [p_bg[0], p_bg[2], p_bg[3]], [uv_q[0], uv_q[2], uv_q[3]], ("taillightL", "indicator_left")),
+        ]
+        t.native_lens_tris = [
+            (1, [p_ln[0], p_ln[1], p_ln[2]], [uv_q[0], uv_q[1], uv_q[2]], 0, 10),
+            (1, [p_ln[0], p_ln[2], p_ln[3]], [uv_q[0], uv_q[2], uv_q[3]], 0, 10),
+        ]
+        vd = t._lamp_view(front=False, grid=True, rear_half=True, with_depth=True)
+        self.assertIsNotNone(vd)
+        flt = t._rear_lens_filter_map(vd, front=False, include_covers=False)
+        self.assertIsNotNone(flt)
+        # Dense UV pull-sampling covers every single texel of the 64x64 quad (zero sparse polka-dot gaps)
+        self.assertEqual(int(np.isfinite(flt[..., 0]).sum()), sw * sh)
+        expected = float(dm._pwl_lin_lut()[186])
+        np.testing.assert_allclose(flt[..., 0], expected, atol=1e-6)
+        mul_mask = t._native_mul_mask()
+        self.assertIsNotNone(mul_mask)
+        self.assertEqual(int(mul_mask.sum()), sw * sh)
+
+        # Rim bound check: occlude right half of the backing quad with an opaque blocker at z=1.95.
+        # Occluded texels > 1 texel away from directly visible covered texels must remain NaN!
+        p_occ = [(0.04, 0.0, 1.95), (0.08, 0.0, 1.95), (0.08, 0.08, 1.95), (0.04, 0.08, 1.95)]
+        t.lamp_tris.extend(
+            [
+                (1, [p_occ[0], p_occ[1], p_occ[2]], [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01)], ("body", "other")),
+                (1, [p_occ[0], p_occ[2], p_occ[3]], [(0.0, 0.0), (0.01, 0.01), (0.0, 0.01)], ("body", "other")),
+            ]
+        )
+        t.__dict__.pop("_lamp_views", None)
+        vd2 = t._lamp_view(front=False, grid=True, rear_half=True, with_depth=True)
+        flt2 = t._rear_lens_filter_map(vd2, front=False, include_covers=False)
+        self.assertIsNotNone(flt2)
+        self.assertTrue(np.isfinite(flt2[32, 10, 0]))
+        self.assertTrue(np.isnan(flt2[32, 56, 0]))
+
+    def test_native_rear_lamp_glow_fh1_fm4_noemit_raw_mask_and_front_rear_isolation(self) -> None:
+        """_native_rear_lamp_glow reads unmodified raw alpha, splits conflicting UVs, and isolates front/rear."""
+        import tempfile
+
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 16, 16
+        # Raw Forza Lights.xds has A=200; simulate lenses.bake() modifying fm.LIGHTS alpha to 140!
+        arr_raw = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr_raw[:, :] = [200, 10, 10, 200]
+        arr_baked = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr_baked[:, :] = [200, 10, 10, 140]
+        baked_bytes = bytearray(arr_baked.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, baked_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            (cdir / "ShaderSettings.xml").write_text(
+                '<ShaderSettings><taillight2S><BrakeColor r="1.0" g="0.0" b="0.0" a="1.0"/></taillight2S></ShaderSettings>',
+                encoding="utf-8",
+            )
+            t = dm.Texturing(cdir, native_optics=True)
+            t.atlases = _Atlases()
+            t.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
+            t._raw_lights_rgba = bytes(arr_raw.tobytes())
+            uvs = np.array(
+                [
+                    [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0]],  # taillight2S on fm.LIGHTS (emitting)
+                    [[0.0, 0.0], [0.5, 1.0], [0.0, 1.0]],
+                    [[0.5, 0.0], [0.75, 0.0], [0.75, 1.0]],  # lights_gls_noemit (zeroed)
+                    [[0.5, 0.0], [0.75, 1.0], [0.5, 1.0]],
+                    [[0.75, 0.0], [1.0, 0.0], [1.0, 1.0]],  # detail_glass_red fallback (left NaN)
+                    [[0.75, 0.0], [1.0, 1.0], [0.75, 1.0]],
+                    [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0]],  # conflicting rear tail_light split to fm.LIGHTS_REAR
+                    [[0.0, 0.0], [0.25, 1.0], [0.0, 1.0]],
+                ],
+                dtype=np.float64,
+            )
+            t.rear_lamps = (uvs, np.zeros(8, dtype=int), np.zeros(8, dtype=bool))
+            t._rear_lamp_techniques = [
+                "taillight2S",
+                "taillight2S",
+                "lights_gls_noemit",
+                "lights_gls_noemit",
+                "detail_glass_red",
+                "detail_glass_red",
+                "tail_light",
+                "tail_light",
+            ]
+            t._rear_lamp_families = [
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS_REAR,
+                fm.LIGHTS_REAR,
+            ]
+            # Mark [0..4] as front-owned UV texels: fm.LIGHTS rear glow must NOT leak into front [0..4],
+            # while fm.LIGHTS_REAR keeps its own full derived glow [0..4] isolated from front day_glow!
+            front_uv = np.zeros((sh, sw), dtype=bool)
+            front_uv[:, :4] = True
+            t._front_lights_uv = front_uv
+
+            rear_main, rear_splits = t._native_rear_lamp_glow(arr_baked)
+            self.assertIsNotNone(rear_main)
+            self.assertIn(fm.LIGHTS_REAR, rear_splits)
+            rear_split = rear_splits[fm.LIGHTS_REAR]
+            # Uses unmodified raw A=200 (NOT baked A=140!)
+            expected_fh1 = (1.0 / ls.DSF_BRAKE_RED_LIN) * (200.0 / 255.0) * 255.0
+            np.testing.assert_allclose(rear_main[8, 6], expected_fh1, atol=1e-4)
+            self.assertEqual(float(rear_main[8, 10]), 0.0)
+            self.assertTrue(np.isnan(rear_main[8, 14]))
+            # Front-owned UV column x=2 is excluded from rear_main (no rear->front leak)...
+            self.assertTrue(np.isnan(rear_main[8, 2]))
+            # ...while the split conflicting rear tail_light gets full derived glow on fm.LIGHTS_REAR!
+            self.assertAlmostEqual(float(rear_split[8, 2]), 255.0, places=4)
+
+            # Verify _glow_parts does NOT divide pre-lens rear glow by f_red a second time behind a 50% cover!
+            p_bg = [(0.0, 0.0, 1.9), (0.2, 0.0, 1.9), (0.2, 0.2, 1.9), (0.0, 0.2, 1.9)]
+            p_cov = [(0.0, 0.0, 2.0), (0.2, 0.0, 2.0), (0.2, 0.2, 2.0), (0.0, 0.2, 2.0)]
+            uv_q = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
+            t.lamp_tris = [
+                (1, [p_bg[0], p_bg[1], p_bg[2]], [uv_q[0], uv_q[1], uv_q[2]], ("taillightL", "taillight2S")),
+                (1, [p_bg[0], p_bg[2], p_bg[3]], [uv_q[0], uv_q[2], uv_q[3]], ("taillightL", "taillight2S")),
+            ]
+            t.optics_cov_specs = [
+                ls.CoverSpec(
+                    is_textured=False,
+                    glass_rgb_lin=(0.0, 0.0, 0.0),
+                    glass_w=0.5,
+                    paint_scale=1.0,
+                    max_opacity=1.0,
+                    f0=0.0,
+                    fresnel_scalar=0.0,
+                    spec_power=50.0,
+                    spec_amount=0.0,
+                )
+            ]
+            t.native_cover_tris = [
+                (1, [p_cov[0], p_cov[1], p_cov[2]], [uv_q[0], uv_q[1], uv_q[2]], 0, 20),
+                (1, [p_cov[0], p_cov[2], p_cov[3]], [uv_q[0], uv_q[2], uv_q[3]], 0, 20),
+            ]
+            _, rear_parts = t._glow_parts()
+            self.assertIsNotNone(rear_parts)
+            np.testing.assert_allclose(rear_parts[8, 6], expected_fh1, atol=1e-4)
+            # Front-owned x=2 also stays NaN in _glow_parts even under cover (no unranked rear->front leak!)
+            self.assertTrue(np.isnan(rear_parts[8, 2]))
+
+            # FM4 path: uses PWLGammaToLinear(R), ignoring A (even when A=0!)
+            fm4_dir = cdir / "fm4" / "TEST_CAR_11"
+            fm4_dir.mkdir(parents=True)
+            t_fm4 = dm.Texturing(fm4_dir, native_optics=True)
+            t_fm4.atlases = _Atlases()
+            t_fm4.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+            arr_fm4 = np.zeros((sh, sw, 4), dtype=np.uint8)
+            arr_fm4[:, :8] = [186, 10, 10, 0]  # R=186, A=0 -> FM4 must still glow from PWL(186)
+            t_fm4.rear_lamps = (uvs[:2], np.zeros(2, dtype=int), np.zeros(2, dtype=bool))
+            t_fm4._rear_lamp_techniques = ["tail_light", "tail_light"]
+            glow_fm4, _ = t_fm4._native_rear_lamp_glow(arr_fm4)
+            self.assertIsNotNone(glow_fm4)
+            expected_fm4 = (
+                min(1.0, (ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN) * float(dm._pwl_lin_lut()[186])) * 255.0
+            )
+            np.testing.assert_allclose(glow_fm4[8, 4], expected_fm4, atol=1e-4)
+
+    def test_rear_bucket_scale_separation_per_family_mul_mask_and_plane_z(self) -> None:
+        """Incompatible rear emitter scales split cleanly, mul_mask stays per family, and small tris project."""
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 16, 16
+        raw = bytes([186, 186, 186, 255] * (sw * sh))
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw)
+
+        # Incompatible scales sharing UVs split into separate buckets; identical scales share one bucket.
+        ex_ov = np.array([1, 2, 3], dtype=np.int64)
+        ey_ov = np.array([1, 1, 1], dtype=np.int64)
+        assigned = dm.Texturing._assign_rear_buckets(
+            [
+                ("bumperRa", "taillight2S", ex_ov, ey_ov),
+                ("bumperRa", "taillightst", ex_ov, ey_ov),
+                ("taillightR", "taillight2S", ex_ov, ey_ov),
+            ],
+            np.zeros((sh, sw), dtype=bool),
+            {},
+            sh,
+            sw,
+        )
+        self.assertNotIn(("bumperRa", "taillight2S"), assigned)
+        self.assertNotIn(("taillightR", "taillight2S"), assigned)
+        self.assertEqual(assigned[("bumperRa", "taillightst")], fm.LIGHTS_REAR)
+
+        # Per-family _native_mul_mask isolates RGB coverage across fm.LIGHTS vs fm.LIGHTS_REAR.
+        t_cov = dm.Texturing(Path(), native_optics=True)
+        t_cov.atlases = _Atlases()
+        t_cov.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
+        t_cov.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        pa = [(0.0, 0.0, 1.9), (0.05, 0.0, 1.9), (0.05, 0.05, 1.9), (0.0, 0.05, 1.9)]
+        pb = [(0.10, 0.0, 1.9), (0.15, 0.0, 1.9), (0.15, 0.05, 1.9), (0.10, 0.05, 1.9)]
+        pl = [(0.0, 0.0, 2.0), (0.05, 0.0, 2.0), (0.05, 0.05, 2.0), (0.0, 0.05, 2.0)]
+        uv_sh = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
+        t_cov.lamp_tris = [
+            (1, [pa[0], pa[1], pa[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
+            (1, [pa[0], pa[2], pa[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
+            (1, [pb[0], pb[1], pb[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("bumperRa", "reverse_light"), fm.LIGHTS),
+            (1, [pb[0], pb[2], pb[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("bumperRa", "reverse_light"), fm.LIGHTS),
+        ]
+        t_cov.native_lens_tris = [
+            (1, [pl[0], pl[1], pl[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], 0, 99),
+            (1, [pl[0], pl[2], pl[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], 0, 99),
+        ]
+        m_rear = t_cov._native_mul_mask(fm.LIGHTS_REAR)
+        self.assertIsNotNone(m_rear)
+        self.assertTrue(bool(m_rear[8, 4]))
+        self.assertIsNone(t_cov._native_mul_mask(fm.LIGHTS))
+
+        # Small triangles (area ~ 5e-7 m^2 >> 1e-9 * step^2) use plane-z projection, not texel depth.
+        small_tri = np.array([[[0.0, 0.0, 1.0], [1e-3, 0.0, 1.002], [0.0, 5e-4, 1.0]]], dtype=np.float64)
+        z_proj = dm.Texturing._cell_plane_z(
+            small_tri,
+            np.array([0]),
+            np.array([[2e-4, 1e-4, 1.0004]]),
+            np.array([8e-4]),
+            np.array([1e-4]),
+            dm.VISIBLE_STEP,
+        )
+        np.testing.assert_allclose(z_proj[0], 1.0016, atol=1e-7)
+
 
 if __name__ == "__main__":
     unittest.main()
