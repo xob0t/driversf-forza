@@ -3083,13 +3083,34 @@ class Texturing:
         return mapped, (m.family, n)
 
     # -- rendering --
-    def _red_lamp_curve_native(self, sw: int, sh: int, src):
-        """Post-lens red lamp curve when native GPU optics are active: sample only emitting
-        fm.LIGHTS texels (excluding raw opacity-alpha LIGHTS_RAW/plain-glass native optics) and
-        attenuate FORZA_LensMultiply-covered backing texels by their linear filter F (rgb by
-        sqrt(F), glow alpha by F), matching the visible red lamp distribution in game."""
+    def _raw_only_lights_mask(self, sw: int, sh: int, body, lods) -> np.ndarray | None:
+        """(sh, sw) bool mask of LIGHTS_RAW region pixels not sampled by any emitting fm.LIGHTS sub."""
+        raw_regs = self.regions.get(fm.LIGHTS_RAW, ()) if self.regions else ()
+        if not raw_regs:
+            return None
         from dsfforza.convert import lenses
 
+        in_raw = np.zeros((sh, sw), dtype=bool)
+        for reg in raw_regs:
+            in_raw[max(0, reg.src[1]) : min(sh, reg.src[3]), max(0, reg.src[0]) : min(sw, reg.src[2])] = True
+        used_emit = np.zeros((sh, sw), dtype=bool)
+        native_subs = self.native_lens_subs
+        for section in body:
+            for sub in section.subsections:
+                if sub.lod not in lods or id(sub) in native_subs:
+                    continue
+                m = self.submaterial(section, sub)
+                if m.kind != "textured" or m.family != fm.LIGHTS:
+                    continue
+                ix, iy, _, _ = lenses._sub_texels(m, section.vertices_for(sub), sub.triangles(), sw, sh)
+                used_emit[iy.clip(0, sh - 1), ix.clip(0, sw - 1)] = True
+        return in_raw & ~used_emit
+
+    def _red_lamp_curve_native(self, sw: int, sh: int, src, regions):
+        """Post-lens red lamp curve when native GPU optics are active: keep the car's
+        fm.LIGHTS region scan, exclude LIGHTS_RAW-only opacity rects not sampled by any
+        emitting fm.LIGHTS subsection, and attenuate FORZA_LensMultiply-covered backing
+        texels by their linear filter F (rgb by sqrt(F), glow alpha by F)."""
         body = getattr(self, "_plan_body", None)
         lods = getattr(self, "_plan_lods", None)
         if not body or not lods:
@@ -3100,33 +3121,32 @@ class Texturing:
                 vd = self._lamp_view(front=front, grid=True, with_depth=True)
                 if vd is None:
                     continue
-                fm_map = self._rear_lens_filter_map(vd, include_covers=False)
+                fm_map = self._rear_lens_filter_map(vd, front=front, include_covers=False)
                 if fm_map is not None:
                     cov = np.isfinite(fm_map[..., 0])
                     f_lin = np.clip(fm_map[cov], 0.0, 1.0)
                     im[cov, :3] *= np.sqrt(f_lin)
                     im[cov, 3] *= f_lin.max(axis=-1)
-        used = np.zeros((sh, sw), dtype=bool)
-        native_subs = self.native_lens_subs
-        for section in body:
-            for sub in section.subsections:
-                if sub.lod not in lods or id(sub) in native_subs:
-                    continue
-                m = self.submaterial(section, sub)
-                if m.kind != "textured" or m.family != fm.LIGHTS:
-                    continue
-                ix, iy, _, _ = lenses._sub_texels(m, section.vertices_for(sub), sub.triangles(), sw, sh)
-                used[iy.clip(0, sh - 1), ix.clip(0, sw - 1)] = True
-        ys, xs = np.nonzero(used)
-        if not len(ys):
-            return []
-        px = im[ys, xs]
-        r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
-        is_red = (r > 1.6 * g) & (r > 1.6 * b)
-        if not is_red.any():
-            return []
-        sc = (a[is_red] / 255.0) * (0.6 + 0.4 * np.maximum(np.maximum(r[is_red], g[is_red]), b[is_red]) / 255.0)
-        return sc.tolist()
+        raw_only = self._raw_only_lights_mask(sw, sh, body, lods)
+        area = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) for r in regions)
+        step = max(1, int((area / RED_CURVE_SAMPLES) ** 0.5))
+        scores = []
+        for reg in regions:
+            ys = slice(reg.src[1], min(sh, reg.src[3]), step)
+            xs = slice(reg.src[0], min(sw, reg.src[2]), step)
+            px = im[ys, xs]
+            if raw_only is not None:
+                px = px[~raw_only[ys, xs]]
+            else:
+                px = px.reshape(-1, 4)
+            if not len(px):
+                continue
+            r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
+            is_red = (r > 1.6 * g) & (r > 1.6 * b)
+            if is_red.any():
+                sc = (a[is_red] / 255.0) * (0.6 + 0.4 * np.maximum(np.maximum(r[is_red], g[is_red]), b[is_red]) / 255.0)
+                scores.extend(sc.tolist())
+        return scores
 
     def _red_lamp_curve(self):
         """This car's red lamp curve (red_lamp_curve) from the red texels inside its
@@ -3137,7 +3157,7 @@ class Texturing:
         if not regions or self.atlases is None:
             return None
         sw, sh, src = self.atlases.get(fm.LIGHTS)
-        scores = self._red_lamp_curve_native(sw, sh, src) if self.native_optics else None
+        scores = self._red_lamp_curve_native(sw, sh, src, regions) if self.native_optics else None
         if scores is None:
             area = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) for r in regions)
             step = max(1, int((area / RED_CURVE_SAMPLES) ** 0.5))
@@ -3374,11 +3394,13 @@ class Texturing:
             cov_flat[s_ok] = True
         return (grid_flt, covered) if covered.any() else None
 
-    def _rear_lens_filter_map(self, view_with_depth, *, include_covers: bool = True) -> np.ndarray | None:
+    def _rear_lens_filter_map(
+        self, view_with_depth, *, front: bool = False, include_covers: bool = True
+    ) -> np.ndarray | None:
         """Per-texel (sh, sw, 3) mean linear RGB transmission of native FORZA_LensMultiply
-        and FORZA_LampCover layers over all rear-visible samples of any covered opaque LIGHTS
+        and FORZA_LampCover layers over all visible samples of any covered opaque LIGHTS
         texel (uncovered samples of a shared backing texel contribute 1.0); NaN if never covered."""
-        got = self._native_lens_filter_grid(view_with_depth, front=False, include_covers=include_covers)
+        got = self._native_lens_filter_grid(view_with_depth, front=front, include_covers=include_covers)
         if got is None:
             return None
         grid_flt, covered = got

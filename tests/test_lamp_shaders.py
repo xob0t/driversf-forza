@@ -1021,6 +1021,45 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(int(out[0, 0, 3]), 218)
         self.assertEqual(int(out[0, 3, 3]), 0)
 
+    def test_lens_filter_map_passes_front_direction(self) -> None:
+        """P2: _rear_lens_filter_map(front=True) filters front (-z) lenses, not rear (+z) lenses."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        raw = bytes([186, 186, 186, 255] * 4)
+
+        class _Atlases:
+            def get(self, _fam):
+                return (2, 2, raw)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        # Front (-z) front-facing lens: z-negated area < 0 -> cull_sign=-1
+        tri_front = [(0.0, 0.0, -2.0), (0.0, 0.1, -2.0), (0.1, 0.0, -2.0)]
+        uvs = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
+        t.native_lens_tris = [(1, tri_front, uvs, 0, 200)]
+        H, W = 32, 32
+        hit = np.zeros((H, W), dtype=bool)
+        hit[2, 2] = True
+        depth_opaque = np.full((H, W), 1.5, dtype=np.float64)
+        view = ((np.array([1]), np.array([1])), hit, (0.0, 0.0), dm.VISIBLE_STEP, depth_opaque)
+        self.assertIsNone(t._rear_lens_filter_map(view, front=False, include_covers=False))
+        got = t._rear_lens_filter_map(view, front=True, include_covers=False)
+        self.assertIsNotNone(got)
+        np.testing.assert_allclose(got[1, 1, 0], float(dm._pwl_lin_lut()[186]), atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
