@@ -1,25 +1,42 @@
 // One car's port_batch worker job in Pyodide under Node (research/web-builder.md).
 //
 //   node tools/web-builder/run-car.mjs --job <native work/<media>.job.json> --cache <dir>
-//        --out <dir> [--pyodide <dir holding pyodide.mjs>]
+//        --out <dir> [--pyodide <dir holding pyodide.mjs>] [--xma-module <path to xma_wasm.mjs>]
+//        [--no-xma-wasm]
 //   node tools/web-builder/run-car.mjs --gui <native build folder> --job <one of its work/*.job.json>
 //        --cache <dir> --out <dir>      (the garage-picture step of that build, in this process)
 //
 // The native job is rewritten onto the Emscripten file system: the repo's src and out/db,
 // the given cache folder, out/vanilla, assets/ and DSF_GAME_DIR are mounted with NODEFS
 // (files are read lazily, by the reads the converter makes, as WORKERFS reads a browser
-// File); the car's outputs go to --out. Writes <out>/web-stats.json: wall time, the wasm
-// heap at the end (it never shrinks, so that is its peak), Node's peak RSS and the bytes
-// read per file.
+// File); the car's outputs go to --out. Automatically loads out/accel/dsff_accel.so
+// (unless DSFFORZA_NO_ACCEL=1) and registers out/xma-wasm/xma_wasm.mjs as JS module
+// `dsff_xma` (unless --no-xma-wasm). Writes <out>/web-stats-js.json: wall time, the wasm
+// heap at the end (it never shrinks, so that is its peak), Node's peak RSS, WASM XMA
+// decode stats, and the bytes read per file.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
+import { createFsbDecoder } from "../xma-wasm/decode.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..", "..");
-const args = Object.fromEntries(
-  process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
-);
+
+function parseArgs(argv) {
+  const opts = { xmaWasm: true };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--no-xma-wasm") {
+      opts.xmaWasm = false;
+    } else if (a.startsWith("--")) {
+      opts[a.slice(2)] = argv[++i];
+    }
+  }
+  return opts;
+}
+
+const args = parseArgs(process.argv.slice(2));
 const pyodideDir = path.resolve(args.pyodide ?? path.join(repo, "out", "web-builder", "node_modules", "pyodide"));
 const out = path.resolve(args.out);
 fs.mkdirSync(out, { recursive: true });
@@ -78,6 +95,34 @@ fs.mkdirSync(path.join(out, "work"), { recursive: true });
 if (args.gui) fs.mkdirSync(path.join(out, "gui"), { recursive: true });
 fs.writeFileSync(path.join(out, "job.json"), JSON.stringify(guestJob, null, 1));
 
+const xmaModulePath = path.resolve(args["xma-module"] ?? path.join(repo, "out", "xma-wasm", "xma_wasm.mjs"));
+if (args["xma-module"] && !fs.existsSync(xmaModulePath)) {
+  throw new Error(`--xma-module not found: ${xmaModulePath}`);
+}
+const wasmXmaStats = { enabled: false, banksDecoded: 0, subsongsDecoded: 0, decodeMs: 0 };
+let xmaBridge = null;
+if (args.xmaWasm && fs.existsSync(xmaModulePath)) {
+  const decoder = await createFsbDecoder({ moduleUrl: pathToFileURL(xmaModulePath).href });
+  wasmXmaStats.enabled = true;
+  xmaBridge = {
+    decodeFsbBank(fsbBytes) {
+      const t0 = performance.now();
+      const entries = decoder.decodeFsbBank(fsbBytes);
+      wasmXmaStats.banksDecoded += 1;
+      wasmXmaStats.subsongsDecoded += entries.length;
+      wasmXmaStats.decodeMs += performance.now() - t0;
+      return entries;
+    },
+    decodeFsbSubsong(fsbBytes, subsongIndex) {
+      const t0 = performance.now();
+      const wav = decoder.decodeFsbSubsong(fsbBytes, subsongIndex);
+      wasmXmaStats.subsongsDecoded += 1;
+      wasmXmaStats.decodeMs += performance.now() - t0;
+      return wav;
+    },
+  };
+}
+
 const started = performance.now();
 const { loadPyodide } = await import(pathToFileURL(path.join(pyodideDir, "pyodide.mjs")).href);
 const log = fs.createWriteStream(path.join(out, "pyodide.log"));
@@ -107,6 +152,9 @@ if (!accelDisabled && hasAccelDir && fs.existsSync(path.join(accelDir, "dsff_acc
     nodelete: true,
     fs: FS,
   });
+}
+if (xmaBridge) {
+  py.registerJsModule("dsff_xma", xmaBridge);
 }
 const forwardedEnv = Object.fromEntries(
   ["DSFFORZA_NO_ACCEL", "DSFFORZA_REQUIRE_ACCEL", "DSFFORZA_ACCEL_PATH"]
@@ -149,6 +197,7 @@ const stats = {
   code,
   seconds: { boot: +bootSeconds.toFixed(1), packages: +packagesSeconds.toFixed(1), convert: +convertSeconds.toFixed(1) },
   wasmHeap: { afterBoot: heapAfterBoot, afterPackages: heapAfterPackages, end: py._module.HEAPU8.byteLength },
+  wasmXma: { ...wasmXmaStats, decodeMs: +wasmXmaStats.decodeMs.toFixed(1) },
   nodeMaxRssBytes: process.resourceUsage().maxRSS * 1024,
   bytesRead: files.reduce((s, f) => s + f.bytes, 0),
   files,
