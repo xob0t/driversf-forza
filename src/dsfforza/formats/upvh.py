@@ -979,29 +979,41 @@ def _check_optics_modl(
                 bad.append(f"kind {kind} part {p} mask {mask}: {len(trans)} transparent (>= 16)")
             elif trans and trans != list(range(len(trans))):
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent indices {trans} not 0..T-1")
-            if not uid_role or not sub_by_uid or not trans:
+            if not uid_role or not sub_by_uid:
                 continue
             ranks: list[int] = []
-            mul_slices: set[tuple] = set()
-            refl_slices: set[tuple] = set()
-            for i in trans:
+            mul_slices: list[tuple] = []
+            refl_slices: list[tuple] = []
+            for i in range(n_subs):
                 suid = modl[uid_off + i * 8 : uid_off + (i + 1) * 8]
                 info = sub_by_uid.get(suid)
                 if info is None:
                     continue
                 mat_uid, sl = info
-                role = uid_role.get(mat_uid, "glass")
+                optics_role = uid_role.get(mat_uid)
+                if optics_role is not None and flags[i] != 7:
+                    bad.append(
+                        f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)"
+                    )
+                if flags[i] != 7:
+                    continue
+                role = optics_role or "glass"
                 ranks.append(role_rank[role])
                 if role == "mul":
-                    mul_slices.add(sl)
+                    mul_slices.append(sl)
                 elif role == "refl":
-                    refl_slices.add(sl)
+                    refl_slices.append(sl)
             if ranks != sorted(ranks):
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent pass ranks {ranks} out of order")
-            if mul_slices != refl_slices:
+            if (
+                len(mul_slices) != len(set(mul_slices))
+                or len(refl_slices) != len(set(refl_slices))
+                or sorted(mul_slices) != sorted(refl_slices)
+            ):
                 bad.append(
-                    f"kind {kind} part {p} mask {mask}: mul/refl slices mismatch "
-                    f"({len(mul_slices)} mul vs {len(refl_slices)} refl)"
+                    f"kind {kind} part {p} mask {mask}: mul/refl slices must be 1-to-1 bijection "
+                    f"({len(mul_slices)} mul [{len(set(mul_slices))} unique] vs "
+                    f"{len(refl_slices)} refl [{len(set(refl_slices))} unique])"
                 )
     return bad
 

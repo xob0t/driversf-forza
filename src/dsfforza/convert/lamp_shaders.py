@@ -449,11 +449,15 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float Fr_raw = g_v4CoverParams.w * F;
     float Fr = saturate(Fr_raw);
 
-    // Forza half-Lambert squared diffuse + Phong specular (exact SpecularAmount/Power)
+    // Decoded Forza shader equations (shaders_v16.fxobj PS microcode,
+    // research/forza-lenses-re.md section 2 & tools/re/forza_lens.py):
+    // - plain glass (isTex == 0): diffuse is GlassColor * (0.4 + 0.6 * hl) (no sun colour S,
+    //   no SH ambient H); specular adds to RGB and alpha; env is untinted.
+    // - lights_glass (isTex == 1): zero SH ambient (VS leaves H = 0), diffuse is
+    //   tex.rgb * PaintScale * GlassColor * (hl * S * dirAmt); specular enters alpha only
+    //   (NOT RGB); env is multiplied by tex.rgb so opaque/black stencil regions output 0 RGB.
     float hl = saturate(0.5 * dot(N, -s_LightDirectionalDirection.xyz) + 0.5);
     hl = hl * hl;
-    float ambNdl = dot(N, -g_LightAmbVariationDirection.xyz);
-    float3 amb = (ambNdl * g_LightAmbVariationColBoundLower.rgb + g_LightAmbVariationColBoundUpper.rgb) * ambAmt;
     float3 dir = hl * s_LightDirectionalColour.rgb * dirAmt;
 
     float3 Rl = reflect(s_LightSpecularDirection.xyz, N);
@@ -463,13 +467,10 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
 {ps_env_sample}
     float3 envLit = max(env * shadowMod * g_fTexMul2.z, 0.0);
 
-    // Decoded Forza shader equations (shaders_v16.fxobj PS microcode):
-    // - plain glass (isTex == 0): specular adds to RGB and alpha; env is untinted.
-    // - lights_glass (isTex == 1): specular enters alpha only (NOT RGB); env is multiplied
-    //   by tex.rgb so opaque/black stencil regions produce 0 RGB.
-    float3 albedo = lerp(float3(1.0, 1.0, 1.0), tex.rgb * g_v4CoverParams.x, isTex);
-    float3 litBase = albedo * g_v4CoverGlassColor.rgb * (amb + dir)
-                   + (1.0 - isTex) * sp * g_v4CoverSpecColor.rgb * s_LightSpecularColour.rgb;
+    float3 plainBase = g_v4CoverGlassColor.rgb * (0.4 + 0.6 * hl)
+                     + sp * g_v4CoverSpecColor.rgb * s_LightSpecularColour.rgb;
+    float3 texBase = tex.rgb * g_v4CoverParams.x * g_v4CoverGlassColor.rgb * dir;
+    float3 litBase = lerp(plainBase, texBase, isTex);
     float3 envTerm = lerp(envLit, envLit * tex.rgb, isTex);
     float3 coverRgb = lerp(litBase, envTerm, Fr);
 

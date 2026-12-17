@@ -103,7 +103,9 @@ shader maths and native `Driver.exe` `GPCH` pipeline in `forza-lenses-re.md` sec
   shaders: twin-pass `FORZA_LensMultiply` (`DESTCOLOR, ZERO`, `zwrite=0`, `cullmode=2`) +
   `FORZA_LensReflect` (`ONE, ONE` Fresnel clearcoat sharing the same VB/IB slice). Exterior
   `glass` lamp covers and non-window `lights_glass` covers draw via `FORZA_LampCover`
-  (`SRCALPHA, INVSRCALPHA`, `a_lin = a*(2 - a)` preserving Forza's `(1 - a)^2` transmission).
+  (premultiplied `ONE, INVSRCALPHA`, outputting `RGB = a^2 * coverRgb` and
+  `a_lin = a*(2 - a) = 1 - (1 - a)^2`, matching Forza's `(a*sqrt(C) + (1 - a)*sqrt(B))^2`
+  at both endpoints).
   Transparent submodels are ordered `0..T-1` (`mul -> refl -> cover -> GLOBAL_Glass`, `T < 16`)
   before opaque submodels with `MODL extra = 0x7`.
 - `detail_glass_*` and `lights_glass` sample a dedicated raw atlas family (`lights#raw`,

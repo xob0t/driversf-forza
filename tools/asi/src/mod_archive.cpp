@@ -337,6 +337,11 @@ uint32_t g_pkg_first = 0;        // root index of the first package entry (0: no
 char g_veh_path[MAX_PATH] = {};  // resolved path of dngvehicles.sp (for runtime SSIC GPCH injection)
 uint32_t g_ssic_idx = UINT32_MAX;
 bool g_ssic_active = false;
+bool g_ssic_checked = false;
+bool g_ssic_failed = false;
+bool g_ssic_drsp0_ok = false;
+bool g_ssic_drsp4_ok = false;
+SsicOpticsStatus g_ssic_status = SsicOpticsStatus::kAlreadyPresent;
 SsicOpticsPlan g_ssic_plan = {};
 uint8_t* g_sslp = nullptr;       // the extended SSLP (header + records)
 uint8_t* g_vsct = nullptr;       // the extended VSCT
@@ -753,8 +758,17 @@ void pkg_inject(Reader* r)
 void ssic_prepare(Reader* r)
 {
     g_ssic_active = false;
+    g_ssic_checked = true;
+    g_ssic_failed = false;
+    g_ssic_drsp0_ok = false;
+    g_ssic_drsp4_ok = false;
+    g_ssic_status = SsicOpticsStatus::kFailed;
     g_ssic_idx = UINT32_MAX;
-    if (!g_veh_path[0]) return;
+    if (!g_veh_path[0]) {
+        g_ssic_failed = true;
+        dsf_log("optics: vehicle archive path unknown; SSIC custom shader injection unavailable");
+        return;
+    }
     uint32_t ssic_idx = UINT32_MAX;
     for (uint32_t i = 0; i < r->count; i++) {
         if (E(r, i)->tag == kSSIC) {
@@ -762,26 +776,45 @@ void ssic_prepare(Reader* r)
             break;
         }
     }
-    if (ssic_idx == UINT32_MAX) return;
+    if (ssic_idx == UINT32_MAX) {
+        g_ssic_failed = true;
+        dsf_log("optics: SSIC entry not found in '%s'; SSIC custom shader injection failed", g_veh_path);
+        return;
+    }
     Entry* e = E(r, ssic_idx);
     HANDLE h = CreateFileA(g_veh_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
+        g_ssic_failed = true;
         dsf_log("optics: cannot open '%s' to inspect SSIC (error %lu)", g_veh_path, GetLastError());
         return;
     }
     SsicOpticsPlan plan = {};
-    bool need = ssic_optics_plan_file(h, e->offset, e->size, &plan);
+    SsicOpticsStatus st = ssic_optics_plan_file(h, e->offset, e->size, &plan);
     CloseHandle(h);
-    if (need) {
+    g_ssic_status = st;
+    if (st == SsicOpticsStatus::kNeedsInject) {
         g_ssic_idx = ssic_idx;
         g_ssic_plan = plan;
         g_ssic_active = true;
         dsf_log("optics: SSIC entry %u needs %u custom GPCH shader(s) (DRSP[0] %u -> %u, DRSP[4] %u -> %u)", ssic_idx,
                 plan.added_gpch, plan.drsp0_orig_size, plan.drsp0_new_size, plan.drsp4_orig_size, plan.drsp4_new_size);
-    } else {
+    } else if (st == SsicOpticsStatus::kAlreadyPresent) {
         dsf_log("optics: SSIC entry %u already holds all custom GPCH shaders", ssic_idx);
+    } else {
+        g_ssic_failed = true;
+        dsf_log("optics: SSIC entry %u inspection/planning failed; packages requiring archive.lamp_shaders will be disabled",
+                ssic_idx);
     }
+}
+
+bool ssic_optics_ready()
+{
+    if (!g_ssic_checked) return true;
+    if (g_ssic_failed) return false;
+    if (g_ssic_status == SsicOpticsStatus::kAlreadyPresent) return true;
+    if (g_ssic_status != SsicOpticsStatus::kNeedsInject) return false;
+    return (!g_ssic_plan.added_gpch || g_ssic_drsp0_ok) && (!g_ssic_plan.added_mdid || g_ssic_drsp4_ok);
 }
 
 bool is_ssic_mdxn_reader(const Reader* r)
@@ -1617,6 +1650,15 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
                     *(uint32_t*)(p + 8), *(uint32_t*)(p + 12), *(uint32_t*)(p + 16));
             continue;
         }
+        if (!ssic_optics_ready()) {
+            uint32_t v_off[3] = {q->e[0].offset, q->e[1].offset, q->e[2].offset};
+            uint32_t v_sz[3] = {q->e[0].size, q->e[1].size, q->e[2].size};
+            if (ssic_optics_pkg_uses_lamp_shaders(q->file, v_off, v_sz)) {
+                dsf_log("packages: %u (%s): requires archive.lamp_shaders but SSIC injection failed; left out", q->id,
+                        q->path);
+                continue;
+            }
+        }
         q->listed = true;
         add++;
     }
@@ -1721,6 +1763,10 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
         g_veh_reader = r;
         g_pkg_first = 0;
         g_ssic_active = false;
+        g_ssic_checked = false;
+        g_ssic_failed = false;
+        g_ssic_drsp0_ok = false;
+        g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
         g_veh_path[0] = 0;
         const char* redir = redirect_of(name);
@@ -1937,6 +1983,10 @@ void __fastcall h_close(Reader* r, void*)
     if (r == g_veh_reader) {
         g_pkg_first = 0;
         g_ssic_active = false;
+        g_ssic_checked = false;
+        g_ssic_failed = false;
+        g_ssic_drsp0_ok = false;
+        g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
     }
     ext_drop(r);
@@ -2047,16 +2097,23 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
             CloseHandle(h);
         }
         if (ok) {
-            if (i == 0)
+            if (i == 0) {
+                g_ssic_drsp0_ok = true;
                 dsf_log("optics: injected %u custom GPCH shader(s) into SSIC/MDXN/DRSP[0] (%u -> %u bytes)",
                         g_ssic_plan.added_gpch, g_ssic_plan.drsp0_orig_size, g_ssic_plan.drsp0_new_size);
-            else
+            } else {
+                g_ssic_drsp4_ok = true;
                 dsf_log("optics: appended %u custom GPCH UID(s) to SSIC/MDXN/DRSP[4]/MDID (%u -> %u bytes)",
                         g_ssic_plan.added_mdid, g_ssic_plan.drsp4_orig_size, g_ssic_plan.drsp4_new_size);
+            }
             if (store == 1) *P(r, i) = buf;
             return buf;
         }
-        dsf_log("optics: DRSP[%u] build failed (error %lu); falling back to vanilla read", i, GetLastError());
+        g_ssic_failed = true;
+        g_ssic_active = false;
+        dsf_log("optics: DRSP[%u] build failed (error %lu); disabling packages requiring archive.lamp_shaders and "
+                "falling back to vanilla read",
+                i, GetLastError());
         e->size = (i == 0) ? g_ssic_plan.drsp0_orig_size : g_ssic_plan.drsp4_orig_size;
         size = align_up(entry_span(e), sector);
     }
@@ -2165,8 +2222,8 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         result = 0;
         r->ok = 1;
         if (r == g_veh_reader) {
-            pkg_inject(r);
             ssic_prepare(r);
+            pkg_inject(r);
         } else if (is_ssic_mdxn_reader(r) && r->count >= 5) {
             if (g_ssic_plan.added_gpch) E(r, 0)->size = g_ssic_plan.drsp0_new_size;
             if (g_ssic_plan.added_mdid) E(r, 4)->size = g_ssic_plan.drsp4_new_size;

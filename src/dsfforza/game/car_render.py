@@ -1730,15 +1730,24 @@ def _peel_simple(gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, laye
 def _peel_modl_ordered(
     gord: np.ndarray, gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, layers: int
 ) -> list:
-    """Emit archive MODL extra=0x7 submodels in ascending order 0..T-1 (reversed for shade())."""
+    """Emit archive MODL extra=0x7 submodels in ascending order 0..T-1 (reversed for shade()).
+    Within each submodel, keep every overlapping front-facing fragment in ascending triangle
+    draw order (matching GPU z-write disabled rendering)."""
     ordered = gord >= 0
     draw_seq: list[tuple[np.ndarray, np.ndarray]] = []
     for o in np.unique(gord[ordered]).tolist():
         sel = gord == o
-        _, gtri = _nearest(gk[sel], gw[sel], gt[sel], size)
-        on = np.flatnonzero(gtri >= 0)
-        if len(on):
-            draw_seq.append((on, gtri[on]))
+        sk, st = gk[sel], gt[sel]
+        if not len(sk):
+            continue
+        order = np.lexsort((st, sk))
+        sk_s, st_s = sk[order], st[order]
+        starts = np.flatnonzero(np.concatenate(([True], sk_s[1:] != sk_s[:-1])))
+        runs = np.diff(np.append(starts, len(sk_s)))
+        occ = np.arange(len(sk_s)) - np.repeat(starts, runs)
+        for rank in range(int(occ.max()) + 1):
+            m = occ == rank
+            draw_seq.append((sk_s[m], st_s[m]))
     if (~ordered).any():
         draw_seq.extend(reversed(_peel_simple(gk[~ordered], gw[~ordered], gt[~ordered], size, layers)))
     draw_seq.reverse()
@@ -2085,7 +2094,6 @@ def _shade_optics_cover(
     spec_rgb = np.asarray(opt.spec_color, np.float32)
     occ = occlusion[:, None]
     lit = np.clip(occ * 1.6, 0.0, 1.0)
-    ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + n[:, 1:2]) / 2) * occ * lighting.ambient
     hl = np.clip(0.5 * (n @ light) + 0.5, 0.0, 1.0) ** 2
     dir_light = hl[:, None] * KEY_POWER * lighting.key * lit
     refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
@@ -2094,11 +2102,13 @@ def _shade_optics_cover(
     sp = sp_pow * opt.spec_intensity * lighting.key * occ[:, 0]
     env_lit = np.maximum(_environment(refl) * lighting.env * lit, 0.0)
     if opt.is_textured:
-        lit_base = albedo * gc_rgb * (ambient + dir_light)
+        # Decoded Forza lights_glass: zero SH ambient (VS leaves H = 0), directional diffuse only.
+        lit_base = albedo * gc_rgb * dir_light
         env_term = env_lit * tex_lin
         a = np.minimum(np.maximum(np.maximum(tex_a, gc_w) + sp + fr_raw, 0.0), opt.max_opacity)
     else:
-        lit_base = gc_rgb * (ambient + dir_light) + (sp[:, None] * spec_rgb)
+        # Decoded Forza plain glass: GlassColor * (0.4 + 0.6 * hl) (no sun colour or SH ambient).
+        lit_base = gc_rgb * (0.4 + 0.6 * hl)[:, None] + (sp[:, None] * spec_rgb)
         env_term = env_lit
         a = np.minimum(np.maximum(gc_w + sp + fr_raw, 0.0), opt.max_opacity)
     cover_rgb = lit_base * (1.0 - fr[:, None]) + env_term * fr[:, None]
