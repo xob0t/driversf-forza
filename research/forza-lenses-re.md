@@ -753,7 +753,7 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      per-lamp full-entry decoded DDS checks on 8 cars (including all 6 PR #717 fallback-sensitive cars:
      `MAZ_RX7_97` `0x18` tail `44.2 -> 186.3`, `0x02` brake `40.5 -> 168.0`, `0x04/05` rear indicators
      `48.4 -> 96.2`, front lamps within 0.2; `NIS_GTR_12` `0x0C` rear fallback fog `33.8 -> 33.8`,
-     `0x02` brake `13.3 -> 225.7`, front `0x01` head bit-identical `84.0`; `LEX_LFA_10` front `0x01`
+     `0x02` brake `13.3 -> 225.7`, front `0x01` head unchanged to one decimal place (`84.0`); `LEX_LFA_10` front `0x01`
      headlamps bit-identical `68.9`, front `0x04/05` indicators `18.1 -> 21.6`, front `0x03` pos
      `22.4 -> 23.1`, rear `0x02` brake `35.4 -> 207.9`; front lamps bit-identical on `MER_CLKGTR_98`,
      `CHR_Cuda426_71`, `CHE_CORVETTEGSC_10`, and `NIS_SkylineMinesR32_93`, and within 0.0–2.7 on
