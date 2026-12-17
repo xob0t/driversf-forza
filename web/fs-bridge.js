@@ -268,10 +268,73 @@ export class DirectoryGameSource {
     this.rootHandle = rootHandle;
     this.mode = mode;
     this.name = rootHandle.name;
+    this._carsDirHandle = null;
+    this._carsDirPromise = null;
+    this._carDirHandles = new Map();
   }
 
   get writable() {
     return this.mode === "readwrite";
+  }
+
+  invalidateCarHandleCache(key = null) {
+    if (key != null) {
+      this._carDirHandles.delete(String(key).toLowerCase());
+      return;
+    }
+    this._carsDirHandle = null;
+    this._carsDirPromise = null;
+    this._carDirHandles.clear();
+  }
+
+  async _getCarsDir() {
+    if (this._carsDirHandle) return this._carsDirHandle;
+    if (!this._carsDirPromise) {
+      this._carsDirPromise = resolveHandle(this.rootHandle, "dsfcars/cars", "directory")
+        .then((dir) => {
+          this._carsDirHandle = dir;
+          return dir;
+        })
+        .finally(() => {
+          this._carsDirPromise = null;
+        });
+    }
+    return this._carsDirPromise;
+  }
+
+  async _getCarDir(key) {
+    const lowKey = String(key).toLowerCase();
+    const cached = this._carDirHandles.get(lowKey);
+    if (cached) return cached;
+    const carsDir = await this._getCarsDir();
+    if (!carsDir) return null;
+    const carDir = await findChildCaseInsensitive(carsDir, key, "directory");
+    if (carDir) {
+      this._carDirHandles.set(lowKey, carDir);
+    }
+    return carDir;
+  }
+
+  async getCarFile(key, filename) {
+    const lowKey = String(key).toLowerCase();
+    const readOnce = async () => {
+      const carDir = await this._getCarDir(key);
+      if (!carDir) return null;
+      const fh = await findChildCaseInsensitive(carDir, filename, "file");
+      return fh ? await fh.getFile() : null;
+    };
+    try {
+      return await readOnce();
+    } catch {
+      // Cached directory handles can go stale if folders were removed/replaced externally; retry once from root.
+      this._carDirHandles.delete(lowKey);
+      this._carsDirHandle = null;
+      try {
+        return await readOnce();
+      } catch {
+        return null;
+      }
+    }
   }
 
   async getFile(relPath) {
@@ -310,6 +373,13 @@ export class DirectoryGameSource {
     if (!parts.length) throw new Error(`Invalid path: ${relPath}`);
     const fileName = parts.pop();
     const dir = await ensureDir(this.rootHandle, parts);
+    if (parts.length >= 2 && parts[0].toLowerCase() === "dsfcars" && parts[1].toLowerCase() === "cars") {
+      if (parts.length === 2) {
+        this._carsDirHandle = dir;
+      } else if (parts.length === 3) {
+        this._carDirHandles.set(parts[2].toLowerCase(), dir);
+      }
+    }
     const handle = await dir.getFileHandle(fileName, { create: true });
     const writable = await handle.createWritable();
     try {
@@ -323,12 +393,24 @@ export class DirectoryGameSource {
     if (!this.writable) return;
     const parts = splitPath(relPath);
     if (!parts.length) return;
+    if (parts[0].toLowerCase() === "dsfcars") {
+      if (parts.length === 1 || (parts.length === 2 && parts[1].toLowerCase() === "cars")) {
+        this.invalidateCarHandleCache();
+      } else if (parts.length === 3 && parts[1].toLowerCase() === "cars") {
+        this.invalidateCarHandleCache(parts[2]);
+      }
+    }
     const targetName = parts.pop();
     const parent = parts.length ? await resolveHandle(this.rootHandle, parts.join("/"), "directory") : this.rootHandle;
     if (!parent) return;
     const child = await findChildCaseInsensitive(parent, targetName, null);
     if (!child) return;
     await parent.removeEntry(child.name, { recursive: child.kind === "directory" });
+  }
+
+  async removeCarDir(key) {
+    this.invalidateCarHandleCache(key);
+    await this.removePath(`dsfcars/cars/${key}`);
   }
 
   /**
@@ -431,31 +513,40 @@ export class DirectoryGameSource {
     }
 
     // Installed car lightweight metadata & images (skip huge car.sp blobs in worker mounts).
-    if (includeCars && carsDir) {
-      const policy = await resolveCarImagePolicy(includeCarImages, asiFile);
-      const carDirs = [];
-      for await (const [carKey, handle] of carsDir.entries()) {
-        if (handle.kind === "directory") carDirs.push([carKey, handle]);
-      }
-      const perCar = await mapWithConcurrency(carDirs, concurrency, async ([carKey, handle]) => {
-        if (!policy.includeImages) {
-          const manifestHandle = await findChildCaseInsensitive(handle, CAR_MANIFEST_FILE, "file");
-          return manifestHandle
-            ? [{ path: `dsfcars/cars/${carKey}/${CAR_MANIFEST_FILE}`, file: await manifestHandle.getFile() }]
-            : [];
+    if (includeCars) {
+      if (carsDir) {
+        this._carsDirHandle = carsDir;
+        this._carDirHandles.clear();
+        const policy = await resolveCarImagePolicy(includeCarImages, asiFile);
+        const carDirs = [];
+        for await (const [carKey, handle] of carsDir.entries()) {
+          if (handle.kind === "directory") {
+            carDirs.push([carKey, handle]);
+            this._carDirHandles.set(carKey.toLowerCase(), handle);
+          }
         }
-        const entries = [];
-        for await (const [fname, fhandle] of handle.entries()) {
-          if (fhandle.kind !== "file") continue;
-          const low = fname.toLowerCase();
-          if (!LIGHTWEIGHT_CAR_FILES.has(low)) continue;
-          const file = shouldStubCarFile(low, policy) ? new File([], low) : await fhandle.getFile();
-          entries.push({ path: `dsfcars/cars/${carKey}/${low}`, file });
+        const perCar = await mapWithConcurrency(carDirs, concurrency, async ([carKey, handle]) => {
+          if (!policy.includeImages) {
+            const manifestHandle = await findChildCaseInsensitive(handle, CAR_MANIFEST_FILE, "file");
+            return manifestHandle
+              ? [{ path: `dsfcars/cars/${carKey}/${CAR_MANIFEST_FILE}`, file: await manifestHandle.getFile() }]
+              : [];
+          }
+          const entries = [];
+          for await (const [fname, fhandle] of handle.entries()) {
+            if (fhandle.kind !== "file") continue;
+            const low = fname.toLowerCase();
+            if (!LIGHTWEIGHT_CAR_FILES.has(low)) continue;
+            const file = shouldStubCarFile(low, policy) ? new File([], low) : await fhandle.getFile();
+            entries.push({ path: `dsfcars/cars/${carKey}/${low}`, file });
+          }
+          return entries;
+        });
+        for (const entries of perCar) {
+          for (const item of entries) files.push(item);
         }
-        return entries;
-      });
-      for (const entries of perCar) {
-        for (const item of entries) files.push(item);
+      } else {
+        this.invalidateCarHandleCache();
       }
     }
 
@@ -520,6 +611,16 @@ export class FileListGameSource {
   async getFile(relPath) {
     const key = splitPath(relPath).join("/").toLowerCase();
     return this.byLower.get(key)?.file ?? null;
+  }
+
+  async getCarFile(key, filename) {
+    return this.getFile(`dsfcars/cars/${key}/${filename}`);
+  }
+
+  invalidateCarHandleCache() {}
+
+  async removeCarDir() {
+    throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
   }
 
   async exists(relPath) {
