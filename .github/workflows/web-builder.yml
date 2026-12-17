@@ -65,7 +65,7 @@ jobs:
         run: ./out/emsdk/emsdk activate 5.0.3
 
       - name: Build dsff_accel.so (wasm32 SIDE_MODULE)
-        run: sh tools/accel/build-wasm.sh --emsdk out/emsdk
+        run: bash tools/accel/build-wasm.sh --emsdk out/emsdk
 
       - name: Build xma_wasm (FFmpeg n5.1.6 XMA1/XMA2)
         run: JOBS="$(nproc)" bash tools/xma-wasm/build.sh
