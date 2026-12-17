@@ -217,29 +217,111 @@ class Palette(unittest.TestCase):
         smaller = paint.install(None, full, colours, nonr_limit=report["nonr"] - 1)
         self.assertEqual([c["sequence"] for c in smaller["colours"]], list(range(1, 16)))
 
+    @staticmethod
+    def _make_combo_db(path: Path, rows: list[tuple[int, int, int]]) -> None:
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE Data_Car(Id, MediaName);
+                INSERT INTO Data_Car VALUES(1, 'car');
+                CREATE TABLE List_ColorClass(ColorClassId, ColorClass);
+                CREATE TABLE Combo_Colors(Ordinal, Sequence, RGB, Metallic, ColorClassId);
+            """)
+            db.executemany("INSERT INTO Combo_Colors VALUES(1, ?, ?, ?, NULL)", rows)
+            db.commit()
+        finally:
+            db.close()
+
     def test_sequence_before_limit_with_repeated_liveries(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "gamedb.slt")
-            db = sqlite3.connect(path)
-            try:
-                db.executescript("""
-                    CREATE TABLE Data_Car(Id, MediaName);
-                    INSERT INTO Data_Car VALUES(1, 'car');
-                    CREATE TABLE List_ColorClass(ColorClassId, ColorClass);
-                    CREATE TABLE Combo_Colors(Ordinal, Sequence, RGB, Metallic, ColorClassId);
-                """)
-                db.executemany(
-                    "INSERT INTO Combo_Colors VALUES(1, ?, ?, ?, NULL)",
-                    [(i, i, 0) for i in range(19, 3, -1)] + [(3, 1, 1), (2, 1, 0), (1, 1, 0)],
-                )
-                db.commit()
-            finally:
-                db.close()
+            self._make_combo_db(path, [(i, i, 0) for i in range(19, 3, -1)] + [(3, 1, 1), (2, 1, 0), (1, 1, 0)])
             colours = paint.forza_colours(path, "car")
         self.assertEqual(len(colours), 18)
         self.assertEqual([c.sequence for c in paint.pick_colours(colours)], [1, *range(3, 18)])
         self.assertEqual(paint.pick_colours(colours, 2), colours[:2])
         self.assertEqual(paint.pick_colours(colours, 0), [])
+
+    def test_distinct_shader_settings_with_same_rgb_and_metallic_kept_in_order(self):
+        # MAS_GranTurismoS_10 sequences 11 (matte/satin) and 12 (glossy default):
+        # identical (RGB, metallic) with distinct per-sequence ShaderSettings (#685).
+        matte = (
+            "<ShaderSettings><body>"
+            '<PaintScale value="0.3"/>'
+            '<SpecularAmount2 value="8.0"/><SpecularPower2 value="12.0"/>'
+            '<SpecularAmount3 value="40.0"/><SpecularPower3 value="2.0"/>'
+            '<FresnelScalar value="0.0"/>'
+            "</body></ShaderSettings>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db_path = folder / "gamedb.slt"
+            self._make_combo_db(
+                db_path,
+                [
+                    (10, 0x313131, 1),
+                    (11, 0x4A4A4A, 1),
+                    (12, 0x4A4A4A, 1),
+                    (13, 0x4A4A4A, 1),  # third row repeating sequence 11's matte finish
+                    (14, 0x004C4F, 1),
+                    (15, 0x004C4F, 1),  # two-tone flip sharing base (RGB, metallic) with flat finish
+                ],
+            )
+            (folder / "ColorShaderSettings11.xml").write_text(matte, encoding="utf-8")
+            (folder / "ColorShaderSettings13.xml").write_text(matte, encoding="utf-8")
+            (folder / "ColorShaderSettings15.xml").write_text(SAGARIS, encoding="utf-8")
+            colours = paint.forza_colours(db_path, "car", folder)
+        self.assertEqual([c.sequence for c in colours], [10, 11, 12, 14, 15])
+        s11, s12 = paint.shade(colours[1]), paint.shade(colours[2])
+        self.assertEqual(s11["g_hCustomReflectionAmount"], 0.0)
+        self.assertEqual(s12["g_hCustomReflectionAmount"], 1.0)
+        self.assertNotEqual(s11["g_hSecondSpecularIntensity"], s12["g_hSecondSpecularIntensity"])
+        s14, s15 = paint.shade(colours[3]), paint.shade(colours[4])
+        self.assertEqual(s14["g_vec3TintColour2"], s14["g_vec3TintColour3"])
+        self.assertNotEqual(s15["g_vec3TintColour2"], s15["g_vec3TintColour3"])
+
+    def test_identical_resolved_finishes_still_deduplicate(self):
+        # Overrides that only touch unmapped Forza fields (PaintColor, Metal*), repeat defaults,
+        # or differ only in SpecularPower2 when s2i == 0 resolve to the same DSF finish and drop.
+        unmapped_only = (
+            "<ShaderSettings><body>"
+            '<PaintColor r="0.5" g="0.5" b="0.5" a="1.0"/>'
+            '<MetalScale value="0.03"/>'
+            "</body></ShaderSettings>"
+        )
+        metallic_defaults = (
+            "<ShaderSettings><body>"
+            '<PaintScale value="0.5"/>'
+            '<SpecularAmount2 value="7.0"/><SpecularPower2 value="6.0"/>'
+            '<SpecularAmount3 value="6.0"/><SpecularPower3 value="4.0"/>'
+            "</body></ShaderSettings>"
+        )
+        zero_lobe_alt_power = (
+            "<ShaderSettings><body>"
+            '<SpecularAmount2 value="0.0"/><SpecularPower2 value="12.0"/>'
+            '<SpecularAmount3 value="0.0"/>'
+            "</body></ShaderSettings>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db_path = folder / "gamedb.slt"
+            self._make_combo_db(
+                db_path,
+                [
+                    (1, 0x37373A, 1),
+                    (2, 0x37373A, 1),  # no XML: same DSF finish as seq 1 (unmapped_only)
+                    (3, 0x37373A, 1),  # explicit Metallic.xml defaults: same DSF finish
+                    (4, 0xFAFAFA, 0),
+                    (5, 0xFAFAFA, 0),  # zero-lobe with different SpecularPower2: same DSF finish
+                    (6, 0x002300, 0),  # distinct dark RGBs that share the DSF floor stay separate
+                    (7, 0x050505, 0),
+                ],
+            )
+            (folder / "ColorShaderSettings1.xml").write_text(unmapped_only, encoding="utf-8")
+            (folder / "ColorShaderSettings3.xml").write_text(metallic_defaults, encoding="utf-8")
+            (folder / "ColorShaderSettings5.xml").write_text(zero_lobe_alt_power, encoding="utf-8")
+            colours = paint.forza_colours(db_path, "car", folder)
+        self.assertEqual([c.sequence for c in colours], [1, 4, 6, 7])
 
 
 class Apparent(unittest.TestCase):
