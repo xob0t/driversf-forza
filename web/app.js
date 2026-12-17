@@ -796,7 +796,7 @@ async function runDiscover() {
 
   try {
     const worker = await getDiscoveryWorker();
-    const gameFiles = await state.gameSource.collectWorkerFiles();
+    const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: false });
     const forzaFiles = allForzaFiles();
     const result = await worker.call("discover", { gameFiles, forzaFiles });
 
@@ -1189,9 +1189,57 @@ function updateBuildButton() {
 }
 // --- Installed Car Manager Actions (Enable / Disable / Remove) ------------------------------
 
+function computeCarStatus(installed, currentBuilder) {
+  if (!installed) return { status: "not_installed", updateAvailable: false };
+  const instBuilder = installed.builder ?? null;
+  const updateAvailable = Boolean(currentBuilder) && instBuilder !== currentBuilder;
+  if (!installed.enabled) return { status: "disabled", updateAvailable };
+  if (updateAvailable) return { status: "update_available", updateAvailable: true };
+  return { status: "installed", updateAvailable: false };
+}
+
+function applyManagerStatusToRoster(status) {
+  const installedByKey = new Map((status?.cars || []).map((c) => [c.key, c]));
+  const nextRoster = [];
+  for (const row of state.roster) {
+    const inst = installedByKey.get(row.key) ?? null;
+    if (inst) {
+      const { status: nextStatus, updateAvailable } = computeCarStatus(inst, state.currentBuilder);
+      row.installed = true;
+      row.enabled = Boolean(inst.enabled);
+      row.model_id = inst.id ?? null;
+      row.installed_version = inst.version ?? null;
+      row.installed_builder = inst.builder ?? null;
+      row.status = nextStatus;
+      row.update_available = updateAvailable;
+      if (inst.display) row.display = inst.display;
+      nextRoster.push(row);
+    } else {
+      const cachedThumb = state.carThumbs.get(row.key);
+      if (cachedThumb?.url) URL.revokeObjectURL(cachedThumb.url);
+      state.carThumbs.delete(row.key);
+      if (!row.on_disc) {
+        state.selectedKeys.delete(row.key);
+        continue;
+      }
+      row.installed = false;
+      row.enabled = false;
+      row.model_id = null;
+      row.installed_version = null;
+      row.installed_builder = null;
+      row.status = "not_installed";
+      row.update_available = false;
+      nextRoster.push(row);
+    }
+  }
+  state.roster = nextRoster;
+  populateMakeFilter();
+  applyFilters();
+}
+
 async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }) {
   const worker = await getDiscoveryWorker();
-  const gameFiles = await state.gameSource.collectWorkerFiles();
+  const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
   const res = await worker.call("applyManager", {
@@ -1220,7 +1268,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
     for (const file of res.files || []) {
       await state.gameSource.writeFile(file.path, file.bytes);
     }
-    return { mode: "direct", written: res.files?.length || 0, warnings: res.warnings || [] };
+    return { mode: "direct", written: res.files?.length || 0, warnings: res.warnings || [], status: res.status || null };
   }
 
   // Read-only fallback: bundle generated manager files + Lua/INI runtime files into one overlay zip.
@@ -1235,7 +1283,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   }
   state.overlayBlob = buildStoredZipBlob(zipEntries);
   dom.btnDownloadOverlay.classList.remove("hidden");
-  return { mode: "zip", written: zipEntries.length, warnings: res.warnings || [] };
+  return { mode: "zip", written: zipEntries.length, warnings: res.warnings || [], status: res.status || null };
 }
 
 async function handleBatchAction(action, keys) {
@@ -1259,10 +1307,15 @@ async function handleBatchAction(action, keys) {
         `Prepared updated dsfcars-overlay.zip (${action}: ${label}). Extract it into your Driver: San Francisco folder.`,
         "ok",
       );
+      applyFilters();
     } else {
       showBanner(dom.globalBanner, `Applied ${action} to ${label}.`, "ok");
+      if (out.status) {
+        applyManagerStatusToRoster(out.status);
+      } else {
+        await runDiscover();
+      }
     }
-    await runDiscover();
   } catch (err) {
     showBanner(dom.globalBanner, `Manager action failed: ${err.message}`, "err");
   } finally {
@@ -1431,7 +1484,7 @@ async function startBuild() {
       }
     }
 
-    const gameFiles = await state.gameSource.collectWorkerFiles();
+    const gameFiles = await state.gameSource.collectWorkerFiles({ includeCars: false });
     const forzaFiles = allForzaFiles();
 
     // Step A: Prewarm shared caches ONCE on the discovery worker and persist to OPFS.
