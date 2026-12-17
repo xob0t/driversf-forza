@@ -337,11 +337,57 @@ converted glass than they reached past the donor's glass plus 1 grid cell (accou
 half-cell rim quantisation on each window). `_Pane.lift` extends the glass plane for corners
 > 3 cells outside.
 - **Identity move (215,734 tris):** drops fall from 12,685 -> 0 on full interior frame, and
-  16,441 -> 1,140 on glass-only pane (the 1,140 come from `_carry` measuring donor rims on
-  all interior glass including the set; left for #629).
+  16,441 -> 1,140 on glass-only pane with the old `frame[3]` rim, then **1,140 -> 0** (0 / 0 / 0
+  across front / rear / side; 15,583 -> 0 even at 0-cell slack) once `HostWindow.rim` measures
+  `HostWindow.glass` (#629, below).
 - **Roster (2,733 windows, 691 cars):** dropped triangles fall for windscreens (26,529 ->
   12,229, median 4.9% -> 1.4%), rear (15,737 -> 6,264, 4.3% -> 0.5%), and side (15,635 ->
   8,001, 3.1% -> 0.0%). Overhang matches vanilla (p99 10–12 mm, max 114 mm).
+
+### Donor rim measured on the window's glass
+
+Confirmed-static and confirmed-runtime (#629). Measuring `HostWindow.rim` (and `DonorSet.rim`)
+on `HostWindow.frame[3]` included the vanilla window's own overhanging crack/shard set and left
+98 of 141 vanilla windscreens with an open-centre smear frame (`area < 60%` of
+`HostWindow.glass`; e.g. donor `139`: `0.249 m²` vs `0.770 m²`), whereas a converted window's
+rim `_Rim(pane)` is measured on its glass alone. Because the donor rim was inflated outward
+around overhanging shards, `_carry` pulled rim-rooted shards inward into open glass (on own
+glass across all 141 front donors: 68/141 shifted >= 20 mm inward, 25/141 >= 40 mm, median
+19.5 mm, p90 50.3 mm, max 80.0 mm on car 179; e.g. `MAZ_RX7_90` matching donor `139`, pulling
+`piece[5]` 66.2 mm downward into open sky and `piece[0]` 32.6 mm above the wipers).
+
+**Rule (`HostWindow.rim`, `donor_library`, `DONOR_CACHE_VERSION = 2`):** Build `HostWindow.rim`
+from `HostWindow.glass` (smear + same-record exterior glass, falling back to `frame[3]` only
+when neither exists, as on 2/527 vanilla windows) and pass each car's exterior VEHC entry into
+`host_windows` during `donor_library`'s cold build as well as `load(car, s9)`.
+
+- **Identity test (all 150 vanilla interiors, 527 single-pane donor windows, 215,734 tris onto
+  own `HostWindow.glass`):** dropped triangles fall `1,140` (`542` front / `278` rear / `320`
+  side) -> **`0 / 0 / 0`** (0-cell slack: `15,583 -> 0`); front shard-piece max inward shift
+  falls `p50 19.5 / p90 50.3 / max 80.0 mm` -> **`0.0 mm`**.
+- **Held-out check (all 527 vanilla windows, port-like target `HostWindow.glass`):**
+  - Partner ranking (UV-multiset bands): 80–100% (`n = 386`, chance `6.1%`) top-1 rises
+    `40.9% -> 45.3%` (median rank `1.44% -> 0.79%`); 50–80% (`n = 97`, chance `23.9%`)
+    `33.0% -> 29.9%` (median rank `2.88% -> 2.88%`).
+  - Leave-one-out placement (other 149 cars onto held-out `HostWindow.glass`): mismatch RMS
+    falls `p50 14.9 -> 12.2 mm`, `p90 41.7 -> 40.5 mm`; per-window drop rate `p50 0.00% ->
+    0.00%`, `p90 9.43% -> 9.23%` (total dropped `2.61% -> 2.98%` as shards sit at the true rim
+    instead of pulled inward away from it).
+- **Roster survey (710 cached cars, 3,708 windows; `frame[3]` rim -> `HostWindow.glass` rim):**
+  1,015 windows (27.4%) change donor (`343/712` front, `229/595` rear, `443/2,401` side).
+  - Windscreen shard inward pull (`donor_max_past - placed_max_past`): `p50 8.9 -> 4.0 mm`,
+    `p90 40.4 -> 12.8 mm`, `max 76.0 -> 33.6 mm`, windows >= 20 mm **`244 -> 22`** (-91%);
+    mismatch RMS `p50 22.2 -> 20.6 mm`, `p90 55.6 -> 52.9 mm`.
+  - Rear shard inward pull: `p50 7.5 -> 2.6 mm`, `p90 23.2 -> 11.9 mm`, `max 61.7 -> 36.3 mm`,
+    windows >= 20 mm **`103 -> 20`** (-81%).
+  - Side shard inward pull: `p90 4.5 -> 3.4 mm`.
+- **In-game verification (`-Vm -GlassLadder`, `vm1-20261218-012600` before vs
+  `vm1-20261218-013038` after):** `MAZ_RX7_90` (donor `139 -> 147`, pull `46.1 -> 2.1 mm`)
+  and `FOR_Fiesta_09` (same donor `179 -> 179`, pull `74.7 -> 4.9 mm`) both root their top-right
+  and bottom-cowl shards cleanly at the roofline and cowl instead of floating inward.
+  `render_compare diff` on 7 cars (`MAZ_RX7_90`, `FOR_Fiesta_09`, `LAM_LP6704SV_10`,
+  `AUD_R8GT_11`, `BMW_M5_12`, `MAZ_RX7_97`, `CHE_CamaroZL1_12`) shows changes exclusively in
+  cockpit glass with `CHE_CamaroZL1_12` drawing identically.
 
 ### Side glass behind the driver's eye
 
