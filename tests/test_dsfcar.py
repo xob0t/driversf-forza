@@ -406,5 +406,84 @@ class PackBuilderVersionTest(unittest.TestCase):
         self.assertEqual(m["source"]["builder"], "release v0.3.2")
 
 
+def _synthetic_gui_sp(path: Path, pictures: dict[str, bytes]) -> None:
+    """Minimal CHNK gui.sp holding SPOI entries + SSIC/NONR/{UIDL, SPOL, SSLP}."""
+    from dsfforza.formats.lua_scripts import crc
+
+    entries = []
+    uidl_rows = []
+    spol_uids = []
+    sslp_rows = []
+    for idx, (name, pic_dds) in enumerate(pictures.items()):
+        uid = struct.pack("<Q", 0x2D2E5AF000001200 + idx)
+        texc = node("TEXC", [leaf("UIDC", uid), leaf("DXTC", pic_dds)], align=4)
+        spoi = node("SPOI", [node("MDXN", [node("DRSP", [texc, leaf("MDID", uid)], align=4)], align=4)])
+        entries.append(spoi)
+        uidl_rows.append(struct.pack("<I", crc(name.lower())) + uid)
+        spol_uids.append(uid)
+        sslp_rows.append(struct.pack("<HHH", idx, idx, 0))
+    uidl = struct.pack("<I", len(uidl_rows)) + b"".join(uidl_rows)
+    spol = struct.pack("<I", len(spol_uids)) + b"".join(spol_uids)
+    sslp_head = bytearray(0x1C)
+    struct.pack_into("<H", sslp_head, 2, len(sslp_rows))
+    sslp = bytes(sslp_head) + b"".join(sslp_rows)
+    entries.append(node("SSIC", [node("NONR", [leaf("UIDL", uidl), leaf("SPOL", spol), leaf("SSLP", sslp)], align=4)]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        write_chunk(handle, None, entries)
+
+
+class PackNoPackReusePicturesTest(PackBuilderVersionTest):
+    """dsfcar.pack gets picture.dds (512x256 DXT5), badge.png, plate.png, emblem.dds without pack/pack.json."""
+
+    def test_pack_reads_picture_from_pack_pictures_without_pack_json(self):
+        pic = dds(512, 256, b"DXT5")
+        pic_path = self.build / "pack" / "pictures" / "dsfforza_test_car_10.dds"
+        pic_path.parent.mkdir(parents=True, exist_ok=True)
+        pic_path.write_bytes(pic)
+        gui = self.fake_gui()
+        out_dir = self.tmp / "from-pack-pictures"
+        with mock.patch.object(dsfcar, "_gui", return_value=gui):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, log=lambda *_: None)
+            self.assertEqual(dsfcar.validate(pkg), [])
+            m, _, images = dsfcar.read(pkg)
+        self.assertEqual(set(images), {dsfcar.PICTURE, dsfcar.BADGE, dsfcar.PLATE, dsfcar.EMBLEM})
+        self.assertEqual(m["images"], dsfcar.IMAGE_MEMBERS)
+        self.assertEqual(images[dsfcar.PICTURE], pic)
+        self.assertEqual(dsfcar.dds_info(images[dsfcar.PICTURE])[:3], (512, 256, b"DXT5"))
+        gui.ForzaUI.of.return_value.close.assert_called_once()
+
+    def test_pack_falls_back_to_gui_sp_when_pack_pictures_absent(self):
+        pic = bytearray(dds(512, 256, b"DXT5"))
+        pic[128:136] = b"FROMGUIS"
+        pic_bytes = bytes(pic)
+        _synthetic_gui_sp(self.build / "gui" / "gui.sp", {"dsfforza_test_car_10": pic_bytes})
+        out_dir = self.tmp / "from-gui-sp"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, log=lambda *_: None)
+            self.assertEqual(dsfcar.validate(pkg), [])
+            m, _, images = dsfcar.read(pkg)
+        self.assertEqual(set(images), {dsfcar.PICTURE, dsfcar.BADGE, dsfcar.PLATE, dsfcar.EMBLEM})
+        self.assertEqual(m["images"], dsfcar.IMAGE_MEMBERS)
+        self.assertEqual(images[dsfcar.PICTURE], pic_bytes)
+        self.assertEqual(dsfcar.dds_info(images[dsfcar.PICTURE])[:3], (512, 256, b"DXT5"))
+
+    def test_pack_prefers_pack_pictures_over_gui_sp(self):
+        gui_pic = bytearray(dds(512, 256, b"DXT5"))
+        gui_pic[128:136] = b"FROMGUIS"
+        _synthetic_gui_sp(self.build / "gui" / "gui.sp", {"dsfforza_test_car_10": bytes(gui_pic)})
+        disk_pic = bytearray(dds(512, 256, b"DXT5"))
+        disk_pic[128:136] = b"FROMDISK"
+        pic_path = self.build / "pack" / "pictures" / "dsfforza_test_car_10.dds"
+        pic_path.parent.mkdir(parents=True, exist_ok=True)
+        pic_path.write_bytes(bytes(disk_pic))
+        out_dir = self.tmp / "prefers-disk"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, log=lambda *_: None)
+            self.assertEqual(dsfcar.validate(pkg), [])
+            _, _, images = dsfcar.read(pkg)
+        self.assertEqual(images[dsfcar.PICTURE], bytes(disk_pic))
+
+
 if __name__ == "__main__":
     unittest.main()

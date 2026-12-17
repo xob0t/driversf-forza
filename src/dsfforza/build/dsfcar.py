@@ -554,6 +554,62 @@ def _car_job_builder(build: Path, media: str) -> str | None:
     return _clean_builder(job.get("builder")) if isinstance(job, dict) else None
 
 
+def _gui_sp_tables(stream, root) -> tuple[dict[int, bytes], dict[bytes, int], dict[int, int]]:
+    """Parse `gui.sp`'s SSIC/NONR UIDL, SPOL, SSLP tables into lookup dicts."""
+    from dsfforza.formats.chnk import child, find, leaf_bytes
+
+    ssic_entry = find(root.entries, "SSIC")
+    nonr = find(read_chunk(stream, ssic_entry.offset, depth=2).entries, "NONR")
+    uidl, spol, sslp = (leaf_bytes(stream, child(nonr, tag)) for tag in ("UIDL", "SPOL", "SSLP"))
+    n = struct.unpack_from("<I", uidl)[0]
+    by_hash = {struct.unpack_from("<I", uidl, 4 + 12 * i)[0]: uidl[8 + 12 * i : 16 + 12 * i] for i in range(n)}
+    m = struct.unpack_from("<I", spol)[0]
+    order = {spol[4 + 8 * i : 12 + 8 * i]: i for i in range(m)}
+    count = struct.unpack_from("<H", sslp, 2)[0]
+    by_spool: dict[int, int] = {}
+    for i in range(count):
+        sid, root_index, _ = struct.unpack_from("<HHH", sslp, 0x1C + 6 * i)
+        by_spool.setdefault(sid, root_index)
+    return by_hash, order, by_spool
+
+
+def _spoi_texture(stream, offset: int, uid: bytes) -> bytes | None:
+    """Read the DXTC payload matching `uid` from a single SPOI root entry."""
+    from dsfforza.formats.chnk import child, find, leaf_bytes
+
+    spoi = read_chunk(stream, offset)
+    drsp = child(find(spoi.entries, "MDXN"), "DRSP")
+    for entry in drsp.children or ():
+        if entry.tag == "TEXC" and leaf_bytes(stream, child(entry, "UIDC"))[:8] == uid:
+            return leaf_bytes(stream, child(entry, "DXTC"))
+    return None
+
+
+def _gui_sp_pictures(gui_sp: Path, media_list: list[str]) -> dict[str, bytes]:
+    """Read `{media: dds_bytes}` from `<build>/gui/gui.sp` for cars absent from `pack/pictures/`."""
+    from dsfforza.formats.lua_scripts import crc
+
+    if not media_list or not gui_sp.is_file():
+        return {}
+    try:
+        with gui_sp.open("rb") as stream:
+            root = read_chunk(stream, 0, depth=0)
+            by_hash, order, by_spool = _gui_sp_tables(stream, root)
+            out: dict[str, bytes] = {}
+            for media in dict.fromkeys(media_list):
+                uid = by_hash.get(crc(f"dsfforza_{media.lower()}"))
+                index = order.get(uid) if uid is not None else None
+                root_index = by_spool.get(index) if index is not None else None
+                if root_index is None or root_index >= len(root.entries):
+                    continue
+                dds = _spoi_texture(stream, root.entries[root_index].offset, uid)
+                if dds is not None:
+                    out[media] = dds
+            return out
+    except (OSError, ValueError, struct.error, StopIteration):
+        return {}
+
+
 def _pack_one_car(
     car: dict,
     t: dict,
@@ -567,6 +623,7 @@ def _pack_one_car(
     vanilla: Path,
     builder: str | None = None,
     fallback_builder: str | None = None,
+    fallback_picture: bytes | None = None,
 ) -> tuple[Path, int, list[str]]:
     from dsfforza.build import car_package
 
@@ -574,6 +631,8 @@ def _pack_one_car(
     picture = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
     if picture.exists():
         images[PICTURE] = picture.read_bytes()
+    elif fallback_picture is not None:
+        images[PICTURE] = fallback_picture
     images[EMBLEM] = emblem
     model_id = car["spool_id"]
     _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
@@ -636,30 +695,34 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
     plate_pngs: dict[str, bytes] = {}
     loaded_plates: set[tuple] = set()
     tasks: list[tuple] = []
-    for car in chosen:
-        t = texts[car["media"]]
-        group = gui.dsf_make(t["make"], t["model"])
-        bkey = (group, t["make"])
-        badge_png = badge_pngs.get(bkey)
-        if badge_png is None:
-            art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
-            badge_png = _png_bytes(gui.badge_glyph(art))
-            badge_pngs[bkey] = badge_png
-        model = t["model"]
-        plate_png = plate_pngs.get(model)
-        if plate_png is None:
-            for pkey in gui.picture_plate_keys(model):
-                if pkey not in loaded_plates:
-                    loaded_plates.add(pkey)
-                    ckey = json.dumps(["plate", *pkey])
-                    if ckey in img_index:
-                        img = _load_cached_image(gui, img_index[ckey])
-                        if img is not None:
-                            gui._TEXT_PLATES[pkey] = img
-            plate_png = _png_bytes(gui.nameplate(model))
-            plate_pngs[model] = plate_png
-        tasks.append((car, t, group, badge_png, plate_png))
-    return tasks
+    try:
+        for car in chosen:
+            t = texts[car["media"]]
+            group = gui.dsf_make(t["make"], t["model"])
+            bkey = (group, t["make"])
+            badge_png = badge_pngs.get(bkey)
+            if badge_png is None:
+                art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
+                badge_png = _png_bytes(gui.badge_glyph(art))
+                badge_pngs[bkey] = badge_png
+            model = t["model"]
+            plate_png = plate_pngs.get(model)
+            if plate_png is None:
+                for pkey in gui.picture_plate_keys(model):
+                    if pkey not in loaded_plates:
+                        loaded_plates.add(pkey)
+                        ckey = json.dumps(["plate", *pkey])
+                        if ckey in img_index:
+                            img = _load_cached_image(gui, img_index[ckey])
+                            if img is not None:
+                                gui._TEXT_PLATES[pkey] = img
+                plate_png = _png_bytes(gui.nameplate(model))
+                plate_pngs[model] = plate_png
+            tasks.append((car, t, group, badge_png, plate_png))
+        return tasks
+    finally:
+        if ui is not None:
+            ui.close()
 
 
 def pack(
@@ -673,9 +736,9 @@ def pack(
     builder: str | None = None,
 ) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
-    pack/pictures and pack/images): car.sp with the build's model ID, the garage picture,
-    the badge (the Forza logo, else a text badge, as gui_assets draws them), the plate and the
-    garage card emblem (from the discs, the same for every car of this pipeline).
+    pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
+    picture, the badge (the Forza logo, else a text badge, as gui_assets draws them), the plate
+    and the garage card emblem (from the discs, the same for every car of this pipeline).
 
     `builder`, when given, is written to source.builder; otherwise it is read from the build
     folder (dngvehicles.json, batch-report.json, pack/pack.json, or work/<media>.job.json)
@@ -702,6 +765,12 @@ def pack(
     fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
     tasks = _prepare_pack_tasks(gui, chosen, texts, _build_images_index(build), isos)
+    missing_pictures = [
+        car["media"]
+        for car in chosen
+        if not (build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds").is_file()
+    ]
+    gui_pictures = _gui_sp_pictures(build / "gui" / "gui.sp", missing_pictures) if missing_pictures else {}
     out_dir.mkdir(parents=True, exist_ok=True)
     # Deduplicate by destination package key before threading so repeated `--media` entries
     # never race on the same `.tmp` / `.dsfcar` path, then emit results in requested order.
@@ -724,14 +793,32 @@ def pack(
             unique_results = list(
                 pool.map(
                     lambda item: _pack_one_car(
-                        *item, emblem, build, out_dir, version, vanilla, resolved_builder, fallback_builder
+                        *item,
+                        emblem,
+                        build,
+                        out_dir,
+                        version,
+                        vanilla,
+                        resolved_builder,
+                        fallback_builder,
+                        gui_pictures.get(item[0]["media"]),
                     ),
                     unique_tasks,
                 )
             )
     else:
         unique_results = [
-            _pack_one_car(*item, emblem, build, out_dir, version, vanilla, resolved_builder, fallback_builder)
+            _pack_one_car(
+                *item,
+                emblem,
+                build,
+                out_dir,
+                version,
+                vanilla,
+                resolved_builder,
+                fallback_builder,
+                gui_pictures.get(item[0]["media"]),
+            )
             for item in unique_tasks
         ]
 

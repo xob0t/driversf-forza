@@ -2630,6 +2630,12 @@ def finish(
         )
         timings["pack_record"] = round(time.time() - t, 1)
         timings["pack_reuse_stats"] = pack.stats
+    else:
+        from dsfforza.build import pack_reuse
+
+        # --no-pack-reuse / pack=None: drop any older pack record so later reuse or dsfcar.pack
+        # doesn't read stale cached images or metadata from a prior build in the same folder.
+        (out_dir / pack_reuse.FOLDER / pack_reuse.RECORD).unlink(missing_ok=True)
     if getattr(args, "packages", False):
         write_packages(
             args,
@@ -2766,6 +2772,31 @@ def write_manifest(
     return manifest_path
 
 
+class _PictureWriter:
+    """Minimal gui_assets.build cache sink when pack reuse is off (`pack is None`): never
+    reuses earlier builds and writes no pack record, only saves each rendered picture's DDS
+    to `<out>/pack/pictures/` so `--packages` (and later `car_package pack`) finds it."""
+
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+
+    def images(self) -> dict[str, object]:
+        return {}
+
+    def get(self, _car: dict, _extra: dict) -> None:
+        return None
+
+    def put(self, car: dict, _extra: dict, dds: bytes, _source: str) -> None:
+        name = f"dsfforza_{car['media'].lower()}"
+        path = self.folder / f"{name}.dds"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
+        path.write_bytes(dds)
+
+    def keep_images(self, _images: dict[str, object]) -> None:
+        pass
+
+
 def build_gui(
     args, dsf: Path, out_dir: Path, archive: Path, manifest: Path, cars: list[dict], merged: dict, pack, timings: dict
 ) -> None:
@@ -2773,6 +2804,7 @@ def build_gui(
     garage pictures drawn from the merged archive or, without it, from Shards. A failure
     leaves the build usable: it goes to timings["gui_error"] and an earlier gui/ is moved
     aside (move_stale_gui)."""
+    from dsfforza.build import pack_reuse
     from dsfforza.game import gui_assets
 
     progress = getattr(args, "progress", None)
@@ -2785,6 +2817,9 @@ def build_gui(
 
     # Without the merged archive the renders read each car's chunk directly alongside vanilla SSIC.
     shards = None if archive.is_file() else DirectChunks(dsf, merged["plan"])
+    cache = (
+        pack.picture_cache() if pack is not None else _PictureWriter(out_dir / pack_reuse.FOLDER / pack_reuse.PICTURES)
+    )
     try:
         gui_assets.build(
             manifest,
@@ -2798,7 +2833,7 @@ def build_gui(
             jobs=render_jobs(args.jobs),
             # The disc images by title (logos, names): any file names, FH1 not needed.
             isos=gui_isos(args),
-            cache=pack.picture_cache() if pack is not None else None,
+            cache=cache,
         )
     except Exception as error:  # noqa: BLE001 - reported; the archive is still usable without pictures
         print(f"gui assets failed: {type(error).__name__}: {error}")

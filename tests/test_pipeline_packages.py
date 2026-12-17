@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dsfforza.build import dsfcar, install, install_display, port_batch
+from dsfforza.build import dsfcar, install, install_display, pack_reuse, port_batch
+from dsfforza.game import gui_assets
 
 
 class WritePackagesTest(unittest.TestCase):
@@ -113,6 +114,155 @@ class InstallFlagsTest(unittest.TestCase):
         self.assertEqual(tracker.pack_detail(), "writing 3 car packages")
         notes = tracker.handle("packages_failed", error="boom")
         self.assertTrue(any("car packages failed" in text for _, text in notes))
+
+
+class FinishNoPackReusePicturesTest(unittest.TestCase):
+    """port_batch.finish(..., pack=None) with --gui --packages (and --no-archive) writes valid
+    picture.dds into every .dsfcar without writing pack/pack.json or duplicating renders."""
+
+    def _fake_gui(self, emblem_dds: bytes):
+        class Image:
+            def __init__(self, w, h, px):
+                self.w, self.h, self.px = w, h, px
+
+        fake_gui = mock.MagicMock()
+        fake_gui.Image = Image
+        fake_gui.car_texts.return_value = {
+            "TEST_Car_10": {"make": "TEST", "model": "CAR", "family": None, "year": 2010}
+        }
+        fake_gui.dsf_make.return_value = "TEST"
+        fake_gui.logo_image.return_value = None
+        fake_gui.maker_badge.return_value = Image(32, 32, bytearray(32 * 32 * 4))
+        fake_gui.badge_glyph.side_effect = lambda img: img
+        fake_gui.picture_plate_keys.return_value = []
+        fake_gui.nameplate.return_value = Image(64, 24, bytearray(64 * 24 * 4))
+        fake_gui.emblem_texture.return_value = emblem_dds
+        fake_gui.CARD_ATLAS_SIZE = (512, 256)
+        fake_gui.PICTURE_SIZE = (512, 256)
+        fake_gui.CELL = 99
+        fake_gui.BADGE_BOX = (98, 56)
+        fake_gui.TEXT_BADGE_H = 56
+        return fake_gui
+
+    def _setup_build(self, root: Path) -> tuple[Path, Path, Path, Path]:
+        import struct
+
+        from tests.test_dsfcar import leaf, node, vehc
+
+        from dsfforza.formats.chnk import write_chunk
+        from dsfforza.formats.vehicles import VSCT_RECORD
+
+        out_dir = root / "build"
+        work = out_dir / "work"
+        work.mkdir(parents=True)
+        records = b"".join(VSCT_RECORD.pack(205, 1, 2, 3, b"host", *range(6)) for _ in range(3))
+        table = b"VSCT" + struct.pack("<HH", 1, 3) + records
+        dsf = root / "dngvehicles.sp"
+        with dsf.open("wb") as handle:
+            write_chunk(handle, None, [node("SSIC", [node("NONR", [leaf("VSCT", table)], align=4)])])
+        with (work / "TEST_Car_10.chnk").open("wb") as handle:
+            write_chunk(handle, None, [vehc(1), vehc(None), vehc(None)])
+        # Pre-existing stale pack/pack.json from an earlier build must be cleared when pack=None.
+        stale_record = out_dir / pack_reuse.FOLDER / pack_reuse.RECORD
+        stale_record.parent.mkdir(parents=True, exist_ok=True)
+        stale_record.write_text('{"builder": "stale"}\n', encoding="utf-8")
+        return dsf, out_dir, work, stale_record
+
+    def _check_finish(self, *, no_archive: bool) -> None:
+        import time
+
+        from tests.test_dsfcar import dds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dsf, out_dir, work, stale_record = self._setup_build(Path(tmp))
+            pic = bytearray(dds(512, 256, b"DXT5"))
+            pic[128:136] = b"RENDERED"
+            pic_bytes = bytes(pic)
+            gui_calls = 0
+
+            def fake_merge(_dsf, archive, _ok, _work, *_a, write=True, info=None, **_k):
+                plan = [{"chunk": str(work / "TEST_Car_10.chnk"), "chunk_id": 1, "spool_id": 1, "host": 205}]
+                if info is not None:
+                    info.update(written=write, plan=plan)
+                if write:
+                    archive.write_bytes(b"ARCHIVE")
+                else:
+                    archive.unlink(missing_ok=True)
+                car = {
+                    "media": "TEST_Car_10",
+                    "game": "FH1",
+                    "name": "Test Car (2010)",
+                    "year": 2010,
+                    "spool_id": 1,
+                    "host": 205,
+                    "host_name": "host",
+                    "sound": {"sound_host": 205},
+                    "handling": {"bars": {"Speed": 0.5, "Strength": 0.25, "Drift": 0.75}},
+                }
+                return [car], []
+
+            def fake_lint(_src, _dsf, cars, _parallel, **_k):
+                for c in cars:
+                    c["lint"] = "ok"
+                return {}
+
+            def fake_gui_build(manifest, gui_out, *_a, cache=None, **_k):
+                nonlocal gui_calls
+                gui_calls += 1
+                self.assertIsNotNone(cache)
+                self.assertEqual(cache.images(), {})
+                cars = json.loads(Path(manifest).read_text())["cars"]
+                gui_out.mkdir(parents=True, exist_ok=True)
+                for car in cars:
+                    self.assertIsNone(cache.get(car, {}))
+                    cache.put(car, {}, pic_bytes, "render")
+                cache.keep_images({"k": None})
+                return {}
+
+            args = argparse.Namespace(
+                gui=True,
+                packages=True,
+                no_archive=no_archive,
+                no_pack_reuse=True,
+                wide_glyphs=False,
+                root_limit=3003,
+                jobs=1,
+                id_policy="asi",
+                iso=[],
+                progress=None,
+                clean_work=False,
+                verify_pack=False,
+            )
+            port_args = argparse.Namespace(
+                host=None, sound_host=None, textures="dsf", share_host_uids=False, no_cockpit=False
+            )
+            ok = [{"media": "TEST_Car_10", "game": "FH1", "spool_id": 1, "host": 205, "ok": True}]
+            fake_gui = self._fake_gui(dds(512, 256, b"DXT5"))
+            with (
+                mock.patch.object(port_batch, "merge", side_effect=fake_merge),
+                mock.patch.object(port_batch, "lint_all", side_effect=fake_lint),
+                mock.patch.object(gui_assets, "build", side_effect=fake_gui_build),
+                mock.patch.object(dsfcar, "_gui", return_value=fake_gui),
+            ):
+                port_batch.finish(args, dsf, out_dir, work, ok, [], port_args, [], {}, time.time(), {}, pack=None)
+                pkg = out_dir / port_batch.PACKAGES / "forza.fh1.TEST_Car_10.dsfcar"
+                self.assertTrue(pkg.is_file())
+                self.assertEqual(dsfcar.validate(pkg), [])
+                manifest_out, _, images = dsfcar.read(pkg)
+
+            self.assertEqual(gui_calls, 1)
+            self.assertFalse(stale_record.exists())
+            self.assertTrue((out_dir / "pack" / "pictures" / "dsfforza_test_car_10.dds").is_file())
+            self.assertEqual(set(images), {dsfcar.PICTURE, dsfcar.BADGE, dsfcar.PLATE, dsfcar.EMBLEM})
+            self.assertEqual(manifest_out["images"], dsfcar.IMAGE_MEMBERS)
+            self.assertEqual(images[dsfcar.PICTURE], pic_bytes)
+            self.assertEqual(dsfcar.dds_info(images[dsfcar.PICTURE])[:3], (512, 256, b"DXT5"))
+            self.assertEqual((out_dir / "dngvehicles.sp").exists(), not no_archive)
+
+    def test_finish_pack_none_writes_pictures_and_valid_packages(self):
+        for no_archive in (False, True):
+            with self.subTest(no_archive=no_archive):
+                self._check_finish(no_archive=no_archive)
 
 
 if __name__ == "__main__":
