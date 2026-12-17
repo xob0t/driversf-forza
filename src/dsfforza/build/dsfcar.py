@@ -86,9 +86,10 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
-# "archive.lamp_shaders_v2": runtime injection of v2 (0xF024A011..0xF024A015) stride-32 lamp-optics
-# GPCHs into SSIC (tools/asi/src/ssic_optics.cpp), with pass-gated s12 crush morph, broken-lamp UV1
-# shatter (g_texDecalNormalMap), and exact sqrt-RT pass-1 reflection energy.
+# "archive.lamp_shaders_v3": runtime injection of v3 lamp-optics GPCHs into SSIC
+# (tools/asi/src/ssic_optics.cpp): v2 LensMultiply/LensReflect (0xF024A011..0xF024A013) plus v3
+# LampCover (0xF024A024..0xF024A025) with DynamicEnvLightmapDampner and Forza sqrt-RT HDR cover
+# emission compositing (g_texCoverEmitMap).
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -99,7 +100,7 @@ CAPABILITIES = {
     "archive.gui_pictures",
     "locale.strings",
     "hud.fonts",
-    "archive.lamp_shaders_v2",
+    "archive.lamp_shaders_v3",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -639,7 +640,7 @@ def _pack_one_car(
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     if _car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v2")
+        requires.append("archive.lamp_shaders_v3")
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:

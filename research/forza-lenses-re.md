@@ -627,28 +627,31 @@ multi-layer lamp stack natively on the GPU:
    `(sqrt(B*F) + E²*k)^2 = B*F + 2*E²*k*sqrt(B*F) + (E²*k)^2`; DSF's linear HDR RT produces
    `B*F + (E_ldr*k)^2` (matching both endpoints; the cross term `2*E²*k*sqrt(B*F)` cannot be
    represented by a single fixed-function D3D9 blend on a linear RT).
-3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A014` / `0xF024A015`, v2)**: exterior `glass` lamp covers
+3. **`FORZA_LampCover_Full` / `_LOD1` (`0xF024A024` / `0xF024A025`, v3; superseded v2 `0xF024A014` / `0xF024A015`)**: exterior `glass` lamp covers
    (`glass[LR][HT]L`, `lexan[LR][HT]L`, lamp-host sections) and non-window `lights_glass` covers —
    premultiplied alpha **`ONE, INVSRCALPHA`** (`rs_srcblend=1`, `rs_destblend=5`), `rs_zwriteenable=0`,
    `rs_cullmode=2`, `SortMode=1`.
    Matches Forza's decoded `shaders_v16.fxobj` `glass` and `lights_glass` pixel shaders verbatim
-   (section 2 & `tools/re/forza_lens.py`, zero fitted constants):
+   (sections 2 & 9, `tools/re/forza_lens.py`, zero fitted constants):
    - Half-Lambert squared `hl = sat(0.5 * dot(N, L) + 0.5)^2` and exact Forza Phong specular
      `sp = SpecularAmount * dirAmt * rdl^SpecularPower`:
      - on plain `glass` (`isTex = 0`), diffuse is `GlassColor * (0.4 + 0.6 * hl)` (no sun colour
        `S`, no SH ambient `H`), `sp * SpecularColor_lin * s_LightSpecularColour` adds to `litBase`,
-       `sp` adds to alpha `a`, and `envLit = saturate(env) * shadowMod` (pre-weight `[0, 1]` clamp,
+       `sp` adds to alpha `a`, and `envLit = saturate(env) * lerp(1.0, shadowMod, envDampner)`
+       (`DynamicEnvLightmapDampner = 0.3` from shared `Normal.xml`, pre-weight `[0, 1]` clamp,
        no DSF 3× `g_fTexMul2.z`) is untinted;
      - on textured `lights_glass` (`isTex = 1`), SH ambient is zero (its VS leaves `H = 0`),
        diffuse is `tex.rgb * PaintScale * GlassColor * (hl * S * dirAmt)`, `sp` enters alpha `a`
-       ONLY (not RGB), and `envLit` is multiplied by `tex.rgb` (`lerp(litBase, envLit * tex.rgb, Fr)`)
-       so black stencil texels output 0 RGB;
+       ONLY (not RGB), and `envLit` uses `DynamicEnvLightmapDampner = 0.0` (un-dampened by shadow)
+       and is multiplied by `tex.rgb` (`lerp(litBase, envLit * tex.rgb, Fr)`) so black stencil
+       texels output 0 RGB;
    - Schlick Fresnel `Fr_raw = FresnelScalar * (F0 + (1 - F0)*(1 - ndv)^5)`, `Fr = sat(Fr_raw)`,
      `a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0), GlassMaxOpacity)`;
    - On damaged passes (`g_fDamageEnabled = 1.0`), when `broken > 0.005`, scales `a *= decalA`
      so missing glass (`decalA -> 0`) drops cover opacity to ~0 and exposes the backing `Lights`
      mesh's single `decal.a` darkening without double attenuation;
-   - Premultiplied linear HDR output: `RGB = a^2 * coverRgb`, `A = a_lin = sat(a*(2 - a)) = 1 - (1 - a)^2`.
+   - Premultiplied linear HDR output: `RGB = a^2 * coverRgb + (1 - a)^2 * bExcess + 2*a*(1 - a)*sqrt(coverRgb * bForza)`,
+     `A = a_lin = sat(a*(2 - a)) = 1 - (1 - a)^2` (section 9).
 
 ### Two physics resolutions from static analysis & prototype testing (zero fitting)
 
@@ -881,6 +884,95 @@ multi-layer lamp stack natively on the GPU:
          uncrushed rear/front lenses on both cars (`s12` crush morph moves both `FORZA_Lens*` and
          `FORZA_LampCover` flush with crumpled panels) and shatters broken lamps cleanly via
          `g_samDecalNormalMap` at `UV1` without double-attenuating the backing `Lights` mesh.
+
+## 9. `FORZA_LampCover` (`lights_glass`) RE, `DynamicEnvLightmapDampner`, and `sqrt`-RT HDR emission (#751)
+
+- **Status:** confirmed-static (FM4 & FH1 `shaders_v16.fxobj`, `Normal.xml`, FM4 `default.xex`) + confirmed-runtime (paired VM `-Lights` captures `vm1-20261217-215746` before vs `vm1-20261217-221008` after).
+- **Root cause (decoded from FM4 & FH1 shaders and FM4 `default.xex`, zero fitting):**
+  1. **FM4 & FH1 `lights_glass` VS & PS microcode (`shaders_v16.fxobj`):**
+     - Both FM4 (`vs 0x9c18`: `+sgts oT5.x___, -|r0|.x`) and FH1 (`vs 0x51d74`: `+sgts oT4.x___, -|r0|.x`)
+       emit `0.0` for the SH ambient interpolant `H` (zero SH ambient in both games).
+     - FM4 `lights_glass` (`ps 0x38244`) multiplies diffuse and specular-alpha by `trackLightmap^2`,
+       and modulates environment reflection by `lerp(env^2, env^2 * trackLightmap^2, EnvLightmapDampner)`.
+     - FH1 `lights_glass` (`ps 0xd0894`) adds `AmbientColor * GlassColor * tex.rgb * (sat(N.y)^LightmapPower * psLightMapColour)`
+       (zero on vertical rear lamps where `N.y ≈ 0`), modulates diffuse by `lerp(1, shadow, a)`, and
+       modulates environment reflection by `lerp(env^2, env^2 * shadow, EnvLightmapDampner)`.
+     - **Shared `Normal.xml` `DynamicEnvLightmapDampner`:** Both FM4 and FH1 set
+       `DynamicEnvLightmapDampner = 0.0` and `StaticEnvLightmapDampner = 0.0` on `lights_glass`
+       (**0 / 722 cached cars override it**), and `0.3` / `0.85` on plain `glass` (1 car `TRI_TR3_62`
+       repeats `0.3` / `0.85`). v2 `FORZA_LampCover` unconditionally multiplied `envLit` by
+       `shadowMod`, crushing cover reflections ~3× in shadow.
+  2. **FM4 draw buckets, ordering, and blend (`FM4 default.xex`):**
+     - Bucket dispatcher `0x8294d27c..0x8294d588` iterates buckets `0x00..0x3E` in order calling
+       `0x82902500`.
+     - Visibility filter `0x828fd0c0` calls `0x828ee8a0` -> `0x828ebc88` (`strstr` `"glass" || "window" || "lexan"`)
+       and `0x828ee828` (`"black_glass"`). Opaque buckets (`0x00..0x29`, `ALPHABLENDENABLE = 0`) skip
+       all `is_glass` materials except `black_glass`, so `tail_light` / `tail_light_on` / `reverse_light`
+       draw **first** (opaque, writing `sqrt(linear)` to Xenos unsigned `7e3` EDRAM `[0, 32)`, i.e. linear
+       `[0, 1024)`).
+     - `lights_glass` draws **after** them in blended glass buckets `0x2a..0x3e` (`ALPHABLENDENABLE = 1`,
+       `SRCALPHA, INVSRCALPHA`, `reflectionScaler = 1.0` unconditionally restored at `0x828fac84` from
+       `0x820017e0`, `alphaDirtAmount = 1.0` at `0x823129f0`).
+     - Note: `BUI_GSX_70` (`tex.A = 227/255 = 0.8902`, `FresnelIndex = 2.0 -> F0 = 0.1111`, `a = min(1.0013, 1.0) = 1.0`)
+       has `a = 1.0` at normal incidence even in Forza's race shader (UI `lights_glass.fxobj` omits Fresnel
+       from alpha).
+  3. **Exact `sqrt`-RT vs linear-RT compositing gap on rear `lights_glass`:**
+     - In Forza's `sqrt(linear)` RT, blending cover `(C, a)` over opaque backing `(B_base + B_emit)` yields:
+       `O_Forza = (a * sqrt(C) + (1 - a) * sqrt(B))^2 = a^2 * C + (1 - a)^2 * (B_base + B_emit) + 2*a*(1 - a)*sqrt(C * B)`.
+     - v2 DSF `Lights` + `FORZA_LampCover` produced `a^2 * C + (1 - a)^2 * (B_base + B_emit_dsf)`, missing
+       two large exact terms:
+       1. **Clipped HDR emission excess `(1 - a)^2 * max(B_emit_forza - B_emit_dsf, 0)`:** Turn 10 authored
+          `BrakeColor` up to `15.0` (`589.7` linear on `FER_512TR_91`, `25.3` on `CHE_CorvetteZ06_02`,
+          `19.7` on `MAZ_RX7_90` `tail_light_on`, `12.8` on `ACU_NSX_05`) and `ReverseLightColor` up to `7.0`
+          (`95.6` linear) specifically to punch through `a = 0.90..0.99` `lights_glass` covers, whereas DSF
+          `Lights` 8-bit `alpha <= 255` clips `B_emit_dsf` to `2.94` braking / `0.588` running (losing up
+          to 99% of emission).
+       2. **`sqrt`-space cross-term `2 * a * (1 - a) * sqrt(C * B_emit_forza)`:** at `a = 0.90..0.97`,
+          `2 * a * (1 - a)` is `18×` to `65×` larger than `(1 - a)^2`.
+- **Derived implementation (v3 `FORZA_LampCover`, `0xF024A024` / `0xF024A025`, capability `archive.lamp_shaders_v3`):**
+  - `g_v4CoverFlags.y` carries `DynamicEnvLightmapDampner` (`0.0` on `lights_glass`, `0.3` on `glass`,
+    with per-car `ShaderSettings.xml` override support): `envLit = saturate(env) * lerp(1.0, shadowMod, g_v4CoverFlags.y)`.
+  - `FORZA_LampCover` VS passes `o.lightCol = g_v4LightColours[(int)i.s9.z].rgb` (`TEXCOORD3`), so
+    live game lamp state (off / running / braking / reverse / indicator / broken) drives cover emission
+    with zero custom runtime hooks.
+  - For rear textured `lights_glass` (`CoverSpec.is_rear = True`, isolating the 4 FM4 cars whose front
+    and rear `lights_glass` share `lights.xds` UV0 texels: `ACU_IntegraR_01`, `DOD_ShelbyOmniGLHS_86`,
+    `LIN_Continental_62`, `VW_SciroccoS_81`), `Texturing.build_cover_emit_map()` rasterizes finest-LOD
+    rear opaque `Lights` / `LIGHTS_REAR[#N]` backing triangles with GPU backface culling (`cull_sign = 1`,
+    excluding transparent `detail_glass_*` swatch lenses such as `FER_360_99`) and pull-samples onto
+    a compact linear DXT5 `TEXC` (`g_texCoverEmitMap`, `caps & 0x8000 == 0`, 64–512 px power-of-2 sized
+    to the packed atlas UV bbox, `0` bytes on non-emitting cars):
+    - `R = G = B = round(255 * sqrt(M_emit / M_max))` (unclamped Forza ratio `cover_glow_scale * mask`,
+      covering tail/brake, reverse, and indicator techniques);
+    - `A = round(255 * M_dsf)` (actual DSF backing `Lights` alpha written to the vehicle atlas);
+    - Strict `grid_lb == cover_lb` guard rejects non-emitting bezels and prevents straddling cover
+      triangles (e.g. `FER_512TR_91`, `ACU_NSX_05`) from bleeding neighbouring lamp colours.
+  - `FORZA_LampCover` PS adds `(1 - a)^2 * max(mEmit - mDsf, 0) * lc * decalA + 2 * a * (1 - a) * sqrt(max(coverRgb, 0) * mEmit * lc)`
+    (mip-safe and branchless; zero when `M_max = 0` or `lc = 0`).
+- **Roster survey (all 722 cached cars, 0 errors):**
+  - `150` cars have rear textured `lights_glass` (`61` also have front `lights_glass`); **`139` cars**
+    receive `g_texCoverEmitMap` (the remaining `11` are bezel-only / side-reflector `lights_glass` with
+    no emitting backing directly behind them, e.g. `POR_911Turbo_82` centre reflector bar, `BMW_M3E30_91`,
+    `FER_F50_95`, `MER_SLSAMG_11`).
+  - Braking-in-shadow linear output / exact Forza Xenos output:
+    - Before (v2): `p10 = 10.1%`, `p50 = 42.0%`, `p90 = 75.5%` (`96 / 133` `< 50%` of Forza);
+      e.g. `FER_512TR_91` `1.0%`, `CHE_CorvetteZ06_02` `21.9%`, `MAZ_RX7_90` `22.0%`, `ACU_NSX_05` `26.2%`.
+    - After (v3): `p10 = 100.0%`, `p50 = 100.0%` (`0` cars `< 95%` of Forza);
+      `MAZ_RX7_90`, `FER_512TR_91`, `ACU_NSX_05`, `CHE_CorvetteZ06_02`, `DOD_126_ViperGTSR_03`, `HON_NSXR_05`
+      all match exact Forza Xenos output (`100.0%`).
+- **Verification:**
+  - `upvh lint` passes (`0 problem(s)`) on all 7 build-check cars (`MAZ_RX7_90`, `FER_512TR_91`,
+    `ACU_NSX_05`, `CHE_CorvetteZ06_02`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
+  - `render_compare diff` (`out/rc/lamp-cover-751`): `7 changed (4 drawn differently, 3 alike)`:
+    all 4 affected cars change **only** in `rear_lamps rear day_lit` / `rear3q day_lit`
+    (`CHE_CorvetteZ06_02` 53%/50%, `ACU_NSX_05` 18%/11%, `MAZ_RX7_90` 12%/11%, `FER_512TR_91` 10%/7%);
+    all 3 controls (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
+  - Paired headless VM `-Lights -Palette 0` captures (`vm1-20261217-215746` before vs
+    `vm1-20261217-221008` after, both `stage=finished`, `crashed=False`): confirms bright, crisp
+    taillight/brake/reverse glow through `lights_glass` on `MAZ_RX7_90` (matching the `detail_glass_red`
+    CHMSL), `ACU_NSX_05` (matching the spoiler brake light, zero reverse-lamp bleed), and `FER_512TR_91`
+    (glowing red horizontal bars behind the slats in both day and dusk vs dead-black before), while
+    control `MAZ_RX7_97` and front-facing copies remain unchanged.
 
 ## Open
 

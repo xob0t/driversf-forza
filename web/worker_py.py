@@ -972,7 +972,7 @@ def _pack_single_dsfcar(
 
     requires = list(dsfcar.PIPELINE_REQUIRES)
     if dsfcar._car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v2")
+        requires.append("archive.lamp_shaders_v3")
 
     source_info: dict[str, Any] = {"pipeline": "dsfforza", "game": entry["game"], "media": entry["media"]}
     if builder:

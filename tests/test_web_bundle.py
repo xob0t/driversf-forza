@@ -124,7 +124,7 @@ class TestWebBundle(unittest.TestCase):
                     "lua.bootstrap",
                     "locale.strings",
                     "hud.fonts",
-                    "archive.lamp_shaders_v2",
+                    "archive.lamp_shaders_v3",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -375,7 +375,7 @@ function makeSource(entries) {{
 const spBytes = new TextEncoder().encode("vanilla-104-sp");
 const spDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spBytes)))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
-const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\\0";
+const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v3\\0";
 const oldAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\\0";
 const goodAsiSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(goodAsi))))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -387,7 +387,7 @@ const manifest = {{
       path: "plugins/dsfcars.asi",
       download: "assets/dsfcars.asi",
       sha256: goodAsiSha,
-      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders_v2"],
+      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders_v3"],
     }},
     dnghook: {{ path: "plugins/DriverNGHook.asi", version: "0.7.2-fix2", url: "https://example.invalid/hook.7z" }},
     asi_loader: {{ names: ["dinput8.dll"], version: "v9.7.4", url: "https://example.invalid/loader.zip" }},
@@ -425,7 +425,7 @@ assert.equal(outdated.ok, false);
 assert.equal(outdated.items.some((i) => i.id === "dnghook" || i.id === "vc_redist"), false);
 assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
-assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v2/);
+assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v3/);
 assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
 
 // 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
@@ -597,8 +597,8 @@ assert.equal(await mod.loadGameHandle(), null);
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
-    def test_web_worker_pack_single_dsfcar_requires_lamp_shaders_v2(self) -> None:
-        """P1 #2: web/worker_py.py _pack_single_dsfcar() requires archive.lamp_shaders_v2 (not v1) for optics cars."""
+    def test_web_worker_pack_single_dsfcar_requires_lamp_shaders_v3(self) -> None:
+        """P1 #2: web/worker_py.py _pack_single_dsfcar() requires archive.lamp_shaders_v3 (not v1/v2) for optics cars."""
         import importlib.util
         import io
         import struct
@@ -659,7 +659,8 @@ assert.equal(await mod.loadGameHandle(), null);
             manifest, _ = mod._pack_single_dsfcar(
                 entry, t_info, "Test", car_sp, {}, out_path, version=1, builder="test"
             )
-            self.assertIn("archive.lamp_shaders_v2", manifest["requires"])
+            self.assertIn("archive.lamp_shaders_v3", manifest["requires"])
+            self.assertNotIn("archive.lamp_shaders_v2", manifest["requires"])
             self.assertNotIn("archive.lamp_shaders", manifest["requires"])
 
     def test_web_js_files_pass_node_syntax_check(self) -> None:

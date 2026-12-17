@@ -199,7 +199,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "lua.bootstrap",
         "locale.strings",
         "hud.fonts",
-        "archive.lamp_shaders_v2",
+        "archive.lamp_shaders_v3",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);
