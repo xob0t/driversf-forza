@@ -972,7 +972,7 @@ def _pack_single_dsfcar(
 
     requires = list(dsfcar.PIPELINE_REQUIRES)
     if dsfcar._car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v2")
+        requires.append("archive.lamp_shaders_v3")
 
     source_info: dict[str, Any] = {"pipeline": "dsfforza", "game": entry["game"], "media": entry["media"]}
     if builder:
@@ -1104,6 +1104,12 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 version=version,
                 builder=resolved_builder,
             )
+            if job_dict.get("check_plugin"):
+                from dsfforza.build import car_manager
+
+                plugin = game_dir / car_manager.PLUGIN
+                if plugin.is_file():
+                    car_manager.check_plugin(plugin, manifest["requires"], manifest["key"])
             return {
                 "ok": True,
                 "key": manifest["key"],

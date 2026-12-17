@@ -565,10 +565,15 @@ def convert(
         )
         lamp_hit = rcache.get(lamp_key) if lamp_key is not None else None
         if lamp_hit is not None:
-            lamps, cached_dds, tinted = lamp_hit
+            lamps, cached_dds, tinted, cached_cover_emit = lamp_hit
             report["lights"] = lamps.report()
             if tex_full is not None and cached_dds is not None:
                 tex_full.install_dds_bytes(stream, full, cached_dds)
+            if tex_full is not None and cached_cover_emit is not None:
+                tex_full.install_cover_emit_data(stream, full, exterior, tex_ext, cached_cover_emit)
+                layout.update(tex_full.layout)
+                if tex_ext is not None:
+                    layout.update(tex_ext.layout)
             if tinted:
                 log(
                     "lights: head lamp colour through their lenses: "
@@ -607,6 +612,7 @@ def convert(
                     lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
             report["lights"] = lamps.report()
             tinted = {}
+            cover_emit = None
             if tex_full is not None:
                 t0 = time.perf_counter()
                 if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp):
@@ -615,6 +621,16 @@ def convert(
                     )
                 else:
                     tex_full.finalize_dds(stream, full, log=log)
+                cover_emit = tex_full.install_cover_emit(stream, full, exterior, tex_ext, car.body, lamps, place=place)
+                if cover_emit is not None:
+                    layout.update(tex_full.layout)
+                    if tex_ext is not None:
+                        layout.update(tex_ext.layout)
+                    desc = ", ".join(
+                        f"{fn}(M_max={m_max:.2f}, {len(dds):#x}B)"
+                        for fn, (dds, m_max, _, _) in sorted(cover_emit.maps.items())
+                    )
+                    log(f"lights: rear lamp-cover emit maps installed: {desc}")
                 # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
                 tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
                 if tinted:
@@ -624,7 +640,7 @@ def convert(
                         + ", ".join(f"{'/'.join(map(str, k[:2]))}#{k[3]} {a} -> {b}" for k, (a, b) in tinted.items())
                     )
             if lamp_key is not None:
-                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), tinted)
+                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), tinted, cover_emit)
         log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} host light entries, {len(lamps.unlit)} unlit")
 
     dmg = None

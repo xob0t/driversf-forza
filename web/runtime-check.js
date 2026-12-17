@@ -199,11 +199,14 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "lua.bootstrap",
         "locale.strings",
         "hud.fonts",
-        "archive.lamp_shaders_v2",
+        "archive.lamp_shaders_v3",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);
   const hasLegacyAsi = await gameSource.exists("plugins/dsfforza.asi");
+  let asiPresent = false;
+  let asiLegacy = hasLegacyAsi;
+  let asiCapabilities = [];
 
   if (!asiFile) {
     items.push({
@@ -217,9 +220,12 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
       actionLink: asiCfg.download ? { label: "Download dsfcars.asi", href: asiCfg.download, download: "dsfcars.asi" } : null,
     });
   } else {
+    asiPresent = true;
     const buf = await asiFile.arrayBuffer();
     const bytes = new Uint8Array(buf);
     const parsed = parseCapabilities(bytes);
+    asiLegacy = Boolean(parsed.legacy);
+    asiCapabilities = [...parsed.caps];
     const actualSha = hexFromBuffer(await crypto.subtle.digest("SHA-256", buf));
     const missingCaps = reqCaps.filter((c) => !parsed.caps.includes(c));
 
@@ -349,7 +355,58 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
     items,
     textRuntimeReady: textAllGood,
     dsfcarsAsiReady: items.find((i) => i.id === "dsfcars_asi")?.status === "ok",
+    asiPresent,
+    asiLegacy,
+    asiCapabilities,
   };
+}
+
+/**
+ * Check whether an already-installed `plugins/dsfcars.asi` satisfies `requires`.
+ * When no `dsfcars.asi` is installed yet (`!asiPresent` and `!asiLegacy`), returns `ok: true`
+ * matching `allow_missing_plugin` so users can install cars before copying the plugin.
+ * When an outdated or legacy plugin is installed, refuses BEFORE any car file is written.
+ */
+export function checkPluginCapabilitiesForRequires(checklist, requires = []) {
+  if (!checklist) return { ok: true, missing: [], reason: "" };
+  if (checklist.asiLegacy) {
+    return {
+      ok: false,
+      missing: [],
+      reason: "Legacy plugins/dsfforza.asi or DSFFORZA-CAPABILITIES plugin detected. Update plugins/dsfcars.asi before installing.",
+    };
+  }
+  if (!checklist.asiPresent) {
+    return { ok: true, missing: [], reason: "" };
+  }
+  const have = new Set(checklist.asiCapabilities || []);
+  const missing = (requires || []).filter((cap) => !have.has(cap));
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      missing,
+      reason: `Installed plugins/dsfcars.asi is missing required capabilities: ${missing.join(", ")}. Update plugins/dsfcars.asi before installing.`,
+    };
+  }
+  return { ok: true, missing: [], reason: "" };
+}
+
+/**
+ * Guard incremental per-car writes in writable mode by checking `car.json`'s `requires`
+ * against the installed `plugins/dsfcars.asi` BEFORE touching `dsfcars/cars/<key>/`.
+ */
+export function canWriteUnpackedPackage(checklist, members) {
+  const manifestBytes = members?.get("car.json");
+  if (!manifestBytes) {
+    return { ok: false, missing: [], reason: "Package is missing car.json." };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+  } catch (err) {
+    return { ok: false, missing: [], reason: `Invalid car.json: ${err.message}` };
+  }
+  return checkPluginCapabilitiesForRequires(checklist, manifest?.requires || []);
 }
 
 /**

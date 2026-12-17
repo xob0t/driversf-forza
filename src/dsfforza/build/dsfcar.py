@@ -86,9 +86,10 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
-# "archive.lamp_shaders_v2": runtime injection of v2 (0xF024A011..0xF024A015) stride-32 lamp-optics
-# GPCHs into SSIC (tools/asi/src/ssic_optics.cpp), with pass-gated s12 crush morph, broken-lamp UV1
-# shatter (g_texDecalNormalMap), and exact sqrt-RT pass-1 reflection energy.
+# "archive.lamp_shaders_v3": runtime injection of v3 lamp-optics GPCHs into SSIC
+# (tools/asi/src/ssic_optics.cpp): v2 LensMultiply/LensReflect (0xF024A011..0xF024A013) plus v3
+# LampCover (0xF024A024..0xF024A025) with DynamicEnvLightmapDampner and Forza sqrt-RT HDR cover
+# emission compositing (g_texCoverEmitMap).
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -100,6 +101,7 @@ CAPABILITIES = {
     "locale.strings",
     "hud.fonts",
     "archive.lamp_shaders_v2",
+    "archive.lamp_shaders_v3",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -220,7 +222,9 @@ def car_sp_problems(data: bytes, model_id: int | None = None, host: int | None =
     out += _vsct_problems(data, root.entries[3], host)
     for k, e in enumerate(root.entries[:3]):
         out += _vehc_problems(k, e)
-    return out + _model_id_problems(stream, root.entries[0], model_id)
+    out += _model_id_problems(stream, root.entries[0], model_id)
+    out += _lamp_shader_problems(data)
+    return out
 
 
 # --- the manifest ------------------------------------------------------------------------
@@ -329,6 +333,7 @@ def write(out: Path, manifest: dict, car_sp: bytes, images: dict[str, bytes]) ->
     manifest["car"]["sha256"] = sha256(car_sp)
     manifest["images"] = {k: v for k, v in IMAGE_MEMBERS.items() if v in images}
     problems = manifest_problems(manifest)
+    problems += _lamp_shader_problems(car_sp, manifest.get("requires"), allow_v2_compat=False)
     if problems:
         raise ValueError("; ".join(problems))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -390,6 +395,7 @@ def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict) -> li
         mid = car.get("model_id") if _is_int(car.get("model_id")) else None
         host = car.get("host") if _is_int(car.get("host")) else None
         out += car_sp_problems(data, mid, host)
+    out += _lamp_shader_problems(data, manifest.get("requires"), include_retired=False)
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in names]
@@ -494,14 +500,19 @@ def _load_cached_image(gui, path: Path):
         return None
 
 
-def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
-    """True when any full/exterior VEHC inside `car_sp` references a custom FORZA_* GPCH UID."""
+def _car_sp_lamp_shader_uids(car_sp: bytes) -> set[bytes]:
+    """All custom FORZA_* GPCH UIDs (active or retired) referenced on colour passes in `car_sp`."""
     from dsfforza.convert import lamp_shaders
     from dsfforza.formats import chnk
 
-    custom = lamp_shaders.ALL_GPCH_UIDS
+    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
+    found: set[bytes] = set()
     stream = io.BytesIO(car_sp)
-    for root in chnk.read_chunk(stream).entries:
+    try:
+        entries = chnk.read_chunk(stream).entries
+    except (ValueError, struct.error):
+        return found
+    for root in entries:
         if root.tag != "VEHC":
             continue
         mdxn = chnk.child(root, "MDXN", None)
@@ -520,9 +531,80 @@ def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
                 if marh is None:
                     continue
                 mh = struct.unpack_from("<10I", chnk.leaf_bytes(stream, marh))
-                if mh[0] in lamp_shaders.COLOUR_PASSES and struct.pack("<II", mh[4], mh[5]) in custom:
-                    return True
-    return False
+                if mh[0] in lamp_shaders.COLOUR_PASSES:
+                    uid = struct.pack("<II", mh[4], mh[5])
+                    if uid in known:
+                        found.add(uid)
+    return found
+
+
+def _lamp_shader_problems(
+    car_sp: bytes, requires=None, *, include_retired: bool = True, allow_v2_compat: bool = True
+) -> list[str]:
+    """Validate custom FORZA_* lamp-optics GPCH UIDs in `car_sp`.
+
+    - Retired v1 UIDs (0xF024A001..05) are always rejected.
+    - When `allow_v2_compat=False` (creating/repacking a new package via `write()`), v2 cover
+      UIDs (0xF024A014..15) are also rejected so stale pre-v3 builds cannot be repacked.
+    - When `allow_v2_compat=True` (`validate()` / `read()` of existing packages), v2 packages
+      (0xF024A014..15) are valid if `manifest.requires` declares `archive.lamp_shaders_v2` (and
+      does not mix v3 cover UIDs), since dsfcars.asi v3 retains v2 LampCover GPCHs for runtime
+      backward compatibility alongside v3.
+    - Active v3 cover UIDs (0xF024A024..25) require `archive.lamp_shaders_v3`.
+    - Shared lens-only UIDs (0xF024A011..13) require `archive.lamp_shaders_v2` or `archive.lamp_shaders_v3`.
+    """
+    from dsfforza.convert import lamp_shaders
+
+    uids = _car_sp_lamp_shader_uids(car_sp)
+    out: list[str] = []
+    if include_retired:
+        retired_set = lamp_shaders.RETIRED_V1_UIDS if allow_v2_compat else lamp_shaders.RETIRED_GPCH_UIDS
+        retired = sorted(uids & retired_set)
+        if retired:
+            out.append(
+                f"{CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
+                "rebuild the car before packaging"
+            )
+    has_v2_cov = bool(uids & lamp_shaders.V2_COMPAT_COVER_UIDS)
+    has_v3_cov = bool(uids & lamp_shaders.V3_COVER_UIDS)
+    has_shared = bool(uids & lamp_shaders.SHARED_LENS_UIDS)
+    if has_v2_cov and has_v3_cov:
+        out.append(f"{CAR}: mixes v2 and v3 FORZA_LampCover GPCH UIDs; rebuild the car cleanly")
+    if requires is None:
+        return out
+    req = set(requires) if isinstance(requires, list) else set()
+    if has_v3_cov and "archive.lamp_shaders_v3" not in req:
+        out.append(f"{CAR}: uses v3 lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v3'")
+    elif has_v2_cov and allow_v2_compat and "archive.lamp_shaders_v2" not in req:
+        out.append(f"{CAR}: uses v2 lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v2'")
+    elif has_shared and not (
+        req
+        & ({"archive.lamp_shaders_v2", "archive.lamp_shaders_v3"} if allow_v2_compat else {"archive.lamp_shaders_v3"})
+    ):
+        out.append(
+            f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks "
+            + (
+                "'archive.lamp_shaders_v3' (or 'archive.lamp_shaders_v2')"
+                if allow_v2_compat
+                else "'archive.lamp_shaders_v3'"
+            )
+        )
+    return out
+
+
+def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
+    """True when `car_sp` references an active v3 FORZA_* GPCH UID; raises ValueError if any
+    retired v1/v2 GPCH UID is present (stale pre-v3 chunk must be rebuilt before packaging)."""
+    from dsfforza.convert import lamp_shaders
+
+    uids = _car_sp_lamp_shader_uids(car_sp)
+    retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
+    if retired:
+        raise ValueError(
+            f"{CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
+            "rebuild the car before packaging"
+        )
+    return bool(uids & lamp_shaders.ALL_GPCH_UIDS)
 
 
 def _clean_builder(value) -> str | None:
@@ -639,7 +721,7 @@ def _pack_one_car(
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     if _car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v2")
+        requires.append("archive.lamp_shaders_v3")
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:

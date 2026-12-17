@@ -58,15 +58,20 @@ SHARED_DECAL_NORMAL_UID = bytes.fromhex("00122b6db3fa1227")
 COLOUR_PASSES = frozenset({0x4E7019C2, 0x57937537, 0x529FB1C6, 0xAF357C52, 0x81A34B93, 0x7AB40164})
 DAMAGED_COLOUR_PASSES = frozenset({0x57937537, 0xAF357C52})
 
-# GPCI UIDs (v2 stride-32 + damage-gated): {u32 hash, u32 100}
-# Distinct from v1 (0xF024A001..0xF024A005) so inject_ssic_gpchs and ssic_optics always append v2
-# even into archives that already carry v1 GPCHs.
+# GPCI UIDs: {u32 hash, u32 100}
+# LensMultiply & LensReflect stay at v2 (0xF024A011..0xF024A013); LampCover bumps to v3
+# (0xF024A024..0xF024A025) for Forza EnvLightmapDampner + sqrt-space cover emission compositing
+# (g_v4CoverEmitParams, g_v4CoverEmitUv, g_texCoverEmitMap), distinct from v2 (0xF024A014..0xF024A015)
+# so inject_ssic_gpchs and ssic_optics always append v3 even into archives carrying v2.
 UID_LENS_MUL = struct.pack("<II", 0xF024A011, 100)
 UID_LENS_REFL_FULL = struct.pack("<II", 0xF024A012, 100)
 UID_LENS_REFL_LOD1 = struct.pack("<II", 0xF024A013, 100)
-UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A014, 100)
-UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A015, 100)
+UID_LAMP_COVER_FULL_V2 = struct.pack("<II", 0xF024A014, 100)
+UID_LAMP_COVER_LOD1_V2 = struct.pack("<II", 0xF024A015, 100)
+UID_LAMP_COVER_FULL = struct.pack("<II", 0xF024A024, 100)
+UID_LAMP_COVER_LOD1 = struct.pack("<II", 0xF024A025, 100)
 
+# Active GPCHs emitted by newly converted cars (v3).
 SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LensMultiply": UID_LENS_MUL,
     "FORZA_LensReflect_Full": UID_LENS_REFL_FULL,
@@ -74,7 +79,24 @@ SHADER_UIDS: dict[str, bytes] = {
     "FORZA_LampCover_Full": UID_LAMP_COVER_FULL,
     "FORZA_LampCover_LOD1": UID_LAMP_COVER_LOD1,
 }
+# Runtime-compatibility GPCHs retained in dsfcars.asi so already-installed v2 .dsfcar
+# packages continue resolving 0xF024A014..0xF024A015 alongside new v3 packages.
+COMPAT_SHADER_UIDS: dict[str, bytes] = {
+    "FORZA_LampCover_Full_v2": UID_LAMP_COVER_FULL_V2,
+    "FORZA_LampCover_LOD1_v2": UID_LAMP_COVER_LOD1_V2,
+}
+ALL_SHADER_UIDS: dict[str, bytes] = {**SHADER_UIDS, **COMPAT_SHADER_UIDS}
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
+SHARED_LENS_UIDS = frozenset({UID_LENS_MUL, UID_LENS_REFL_FULL, UID_LENS_REFL_LOD1})
+V2_COMPAT_COVER_UIDS = frozenset(COMPAT_SHADER_UIDS.values())
+V3_COVER_UIDS = frozenset({UID_LAMP_COVER_FULL, UID_LAMP_COVER_LOD1})
+
+# Truly retired v1 GPCH UIDs (not shipped by dsfcars.asi v2 or v3).
+RETIRED_V1_UIDS = frozenset(
+    struct.pack("<II", h, 100) for h in (0xF024A001, 0xF024A002, 0xF024A003, 0xF024A004, 0xF024A005)
+)
+# GPCH UIDs refused when creating/repacking new packages (stale v1 or pre-v3 v2 covers).
+RETIRED_GPCH_UIDS = RETIRED_V1_UIDS | V2_COMPAT_COVER_UIDS
 
 # MARP type-11 render-state enum indices (Driver.exe 0x00E985C4 & 0x00E98600).
 RS_BLEND_ZERO = 0  # D3DBLEND_ZERO (1)
@@ -441,8 +463,168 @@ def _make_lamp_cover_fx(*, lod1: bool) -> str:
 // Forza glass / lights_glass parameters (shaders_v16.fxobj PS microcode):
 // g_v4CoverGlassColor = (GlassColor_lin.rgb, GlassColor.w)
 // g_v4CoverParams     = (PaintScale, GlassMaxOpacity, F0, FresnelScalar)
-// g_v4CoverFlags      = (isTextured [0=plain glass, 1=lights_glass], 0, 0, 0)
+// g_v4CoverFlags      = (isTextured [0=plain glass, 1=lights_glass], envDampner, 0, 0)
 // g_v4CoverSpecColor  = (SpecularColor_lin.rgb, 0)
+// g_v4CoverEmitParams = (M_max [0=disabled], mid_z_dsf, 0, 0)
+// g_v4CoverEmitUv     = (scaleX, scaleY, biasX, biasY) mapping car-local rest p0.xy -> [0,1]^2 emit map
+float4 g_v4CoverGlassColor = float4(0.01, 0.01, 0.01, 0.3);
+float4 g_v4CoverParams     = float4(1.0, 1.0, 0.3141, 0.6);
+float4 g_v4CoverFlags      = float4(0.0, 0.3, 0.0, 0.0);
+float4 g_v4CoverSpecColor  = float4(1.0, 1.0, 1.0, 0.0);
+float4 g_v4CoverEmitParams = float4(0.0, 0.0, 0.0, 0.0);
+float4 g_v4CoverEmitUv     = float4(1.0, 1.0, 0.0, 0.0);
+
+float4 s_LightDirectionalColour;
+float4 s_LightDirectionalDirection;
+float4 s_LightSpecularColour;
+float4 s_LightSpecularDirection;
+float4 g_LightAmbVariationDirection;
+float4 g_LightAmbVariationColBoundLower;
+float4 g_LightAmbVariationColBoundUpper;
+float4 s_FogColour;
+float4 g_vec4FinalTintColour = float4(1, 1, 1, 0);
+float4 g_vecShadowModifier = float4(0.5, 0.5, 0.0, 0.0);
+float  g_hCubemapLuminanceBoost = 1.0;
+float  g_hSpecularPower = 50.0;
+float  g_hSpecularIntensity = 0.0;
+
+texture g_texDiffuseMap;
+sampler2D g_samDiffuseMap = sampler_state {{ Texture = <g_texDiffuseMap>; }};
+texture g_texCoverEmitMap;
+sampler2D g_samCoverEmitMap = sampler_state {{ Texture = <g_texCoverEmitMap>; }};
+texture g_texLightMap;
+sampler2D g_samLightMap = sampler_state {{ Texture = <g_texLightMap>; }};
+texture g_texDecalNormalMap;
+sampler2D g_samDecalNormalMap = sampler_state {{ Texture = <g_texDecalNormalMap>; }};
+
+struct VS_OUT {{
+    float4 pos      : POSITION;
+    float4 uv       : TEXCOORD0;
+    float4 nrmB     : TEXCOORD1;
+    float4 viewF    : TEXCOORD2;
+    float3 lightCol : TEXCOORD3;
+    float3 emUV     : TEXCOORD4;
+    float2 lmUV     : TEXCOORD6;
+{vs_out_extra}
+}};
+
+VS_OUT mainVS(VS_IN i) {{
+    VS_OUT o;
+    float3 wp, wn, vv;
+    float fg, brk;
+    unpackVehicleVert(i, o.pos, wp, wn, vv, fg, brk);
+    float3 p0 = i.pos.xyz * 0.000244140625;
+    o.uv = i.uv;
+    o.nrmB = float4(wn, brk);
+    o.viewF = float4(vv, fg);
+    o.lightCol = g_v4LightColours[(int)i.s9.z].rgb;
+    o.emUV = float3(p0.xy * g_v4CoverEmitUv.xy + g_v4CoverEmitUv.zw, step(p0.z, g_v4CoverEmitParams.y));
+    o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
+{vs_compute_extra}
+    return o;
+}}
+
+float4 mainPS(VS_OUT i) : COLOR0 {{
+    float3 N = normalize(i.nrmB.xyz);
+    float3 V = normalize(i.viewF.xyz);
+    float ndv = saturate(dot(N, V));
+
+    float2 lm = tex2D(g_samLightMap, i.lmUV).xy;
+    float ambAmt = lm.x * 0.4 + 0.6;
+    float dirAmt = saturate(lm.y * 2.0);
+    float shadowMod = dirAmt * g_vecShadowModifier.x + ambAmt * g_vecShadowModifier.y + g_vecShadowModifier.z;
+
+    float4 tex = tex2D(g_samDiffuseMap, i.uv.xy);
+    float rawDecalA = tex2D(g_samDecalNormalMap, i.uv.zw).a;
+    float decalA = (i.nrmB.w > 0.005) ? rawDecalA : 1.0;
+    float isTex = g_v4CoverFlags.x;
+
+    // Schlick Fresnel (Forza glass/lights_glass PS: F = F0 + (1 - F0)*(1 - ndv)^5;
+    // Fr_raw = FresnelScalar * F enters alpha; Fr = sat(Fr_raw) blends litBase -> env)
+    float F0 = g_v4CoverParams.z;
+    float F  = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
+    float Fr_raw = g_v4CoverParams.w * F;
+    float Fr = saturate(Fr_raw);
+
+    // Decoded Forza shader equations (shaders_v16.fxobj PS microcode,
+    // research/forza-lenses-re.md section 2 & tools/re/forza_lens.py):
+    // - plain glass (isTex == 0): diffuse is GlassColor * (0.4 + 0.6 * hl) (no sun colour S,
+    //   no SH ambient H); specular adds to RGB and alpha; env is untinted.
+    // - lights_glass (isTex == 1): zero SH ambient (VS leaves H = 0), diffuse is
+    //   tex.rgb * PaintScale * GlassColor * (hl * S * dirAmt); specular enters alpha only
+    //   (NOT RGB); env is multiplied by tex.rgb so opaque/black stencil regions output 0 RGB.
+    float hl = saturate(0.5 * dot(N, -s_LightDirectionalDirection.xyz) + 0.5);
+    hl = hl * hl;
+    float3 dir = hl * s_LightDirectionalColour.rgb * dirAmt;
+
+    float3 Rl = reflect(s_LightSpecularDirection.xyz, N);
+    float rdl = saturate(dot(Rl, V));
+    float spPow = (rdl > 0.0) ? pow(rdl, g_hSpecularPower) : ((g_hSpecularPower == 0.0) ? 1.0 : 0.0);
+    float sp = spPow * g_hSpecularIntensity * dirAmt;
+{ps_env_sample}
+    // Clamp DSF's HDR spherical envmap (T#6) to LDR [0, 1] matching Forza's LDR E^2 and
+    // vanilla DSF sat() reflection clamp; Forza uses reflectionScaler = 1.0, not g_fTexMul2.z (3.0).
+    // Forza EnvLightmapDampner (FM4 ps 0x38244 / FH1 ps 0xd0894 & Normal.xml):
+    //   env_damped = lerp(env, env * shadow, EnvLightmapDampner)
+    //   lights_glass = 0.0 (722/722 cars), plain glass = 0.3.
+    float3 envLit = saturate(env) * lerp(1.0, shadowMod, g_v4CoverFlags.y);
+
+    float3 plainBase = g_v4CoverGlassColor.rgb * (0.4 + 0.6 * hl)
+                     + sp * g_v4CoverSpecColor.rgb * s_LightSpecularColour.rgb;
+    float3 texBase = tex.rgb * g_v4CoverParams.x * g_v4CoverGlassColor.rgb * dir;
+    float3 litBase = lerp(plainBase, texBase, isTex);
+    float3 envTerm = lerp(envLit, envLit * tex.rgb, isTex);
+    float3 coverRgb = lerp(litBase, envTerm, Fr);
+
+    // Forza opacity in sqrt-blend space:
+    //   a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0.0), GlassMaxOpacity)
+    // When broken > 0.005, missing glass (decalA -> 0) scales cover opacity by decalA so the
+    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
+    // Premultiplied alpha (rs_srcblend = ONE, rs_destblend = INVSRCALPHA):
+    //   A_out = 1 - (1 - a)^2 = a*(2 - a)
+    //   In Forza's sqrt(linear) HDR RT, blending cover (C, a) over backing (B_base + B_emit) yields:
+    //     (a*sqrt(C) + (1 - a)*sqrt(B))^2 = a^2*C + (1 - a)^2*(B_base + B_emit) + 2*a*(1 - a)*sqrt(C*B)
+    //   The framebuffer holds (B_base + B_emit_dsf) which INVSRCALPHA scales by (1 - a)^2.
+    //   Add the unclamped Forza HDR emission excess (1 - a)^2 * max(B_emit_forza - B_emit_dsf, 0)
+    //   plus the sqrt-space cross term 2*a*(1 - a)*sqrt(C * B_emit_forza).
+    //   Branchless and mip-safe: when g_v4CoverEmitParams.x == 0 or i.lightCol == 0, both terms are 0.
+    float a = min(max(max(tex.a * isTex, g_v4CoverGlassColor.w) + sp + Fr_raw, 0.0), g_v4CoverParams.y);
+    a *= decalA;
+    float a_lin = saturate(a * (2.0 - a));
+    float3 premulRgb = (a * a) * coverRgb;
+    float4 em = tex2D(g_samCoverEmitMap, i.emUV.xy);
+    float emRear = step(0.5, i.emUV.z);
+    float mEmit = (em.r * em.r) * g_v4CoverEmitParams.x * emRear;
+    float mDsf = em.a * emRear;
+    float3 lc = max(i.lightCol, 0.0);
+    float3 bForza = mEmit * lc;
+    float3 bExcess = max(mEmit - mDsf, 0.0) * lc * decalA;
+    float oneMinusA = 1.0 - a;
+    premulRgb += (oneMinusA * oneMinusA) * bExcess
+               + (2.0 * a * oneMinusA) * sqrt(max(coverRgb, 0.0) * bForza);
+    float3 outRgb = lerp(premulRgb, a_lin * s_FogColour.rgb, i.viewF.w);
+    outRgb = lerp(outRgb, a_lin * g_vec4FinalTintColour.rgb, g_vec4FinalTintColour.a);
+    return float4(max(outRgb, 0.0), a_lin);
+}}
+
+technique Tech {{
+    pass P0 {{
+        VertexShader = compile vs_3_0 mainVS();
+        PixelShader  = compile ps_3_0 mainPS();
+    }}
+}}
+"""
+    )
+
+
+def _make_lamp_cover_v2_fx(*, lod1: bool) -> str:
+    """v2 FORZA_LampCover HLSL retained in dsfcars.asi for runtime backward compatibility
+    with already-installed v2 .dsfcar packages referencing 0xF024A014..0xF024A015."""
+    env_decl, vs_out_extra, vs_compute_extra, ps_env_sample = _env_snippets(lod1=lod1)
+    return (
+        _COMMON_VS_DECL
+        + env_decl
+        + f"""
 float4 g_v4CoverGlassColor = float4(0.01, 0.01, 0.01, 0.3);
 float4 g_v4CoverParams     = float4(1.0, 1.0, 0.3141, 0.6);
 float4 g_v4CoverFlags      = float4(0.0, 0.0, 0.0, 0.0);
@@ -506,20 +688,11 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float decalA = (i.nrmB.w > 0.005) ? rawDecalA : 1.0;
     float isTex = g_v4CoverFlags.x;
 
-    // Schlick Fresnel (Forza glass/lights_glass PS: F = F0 + (1 - F0)*(1 - ndv)^5;
-    // Fr_raw = FresnelScalar * F enters alpha; Fr = sat(Fr_raw) blends litBase -> env)
     float F0 = g_v4CoverParams.z;
     float F  = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
     float Fr_raw = g_v4CoverParams.w * F;
     float Fr = saturate(Fr_raw);
 
-    // Decoded Forza shader equations (shaders_v16.fxobj PS microcode,
-    // research/forza-lenses-re.md section 2 & tools/re/forza_lens.py):
-    // - plain glass (isTex == 0): diffuse is GlassColor * (0.4 + 0.6 * hl) (no sun colour S,
-    //   no SH ambient H); specular adds to RGB and alpha; env is untinted.
-    // - lights_glass (isTex == 1): zero SH ambient (VS leaves H = 0), diffuse is
-    //   tex.rgb * PaintScale * GlassColor * (hl * S * dirAmt); specular enters alpha only
-    //   (NOT RGB); env is multiplied by tex.rgb so opaque/black stencil regions output 0 RGB.
     float hl = saturate(0.5 * dot(N, -s_LightDirectionalDirection.xyz) + 0.5);
     hl = hl * hl;
     float3 dir = hl * s_LightDirectionalColour.rgb * dirAmt;
@@ -529,8 +702,6 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float spPow = (rdl > 0.0) ? pow(rdl, g_hSpecularPower) : ((g_hSpecularPower == 0.0) ? 1.0 : 0.0);
     float sp = spPow * g_hSpecularIntensity * dirAmt;
 {ps_env_sample}
-    // Clamp DSF's HDR spherical envmap (T#6) to LDR [0, 1] matching Forza's LDR E^2 and
-    // vanilla DSF sat() reflection clamp; Forza uses reflectionScaler = 1.0, not g_fTexMul2.z (3.0).
     float3 envLit = saturate(env) * shadowMod;
 
     float3 plainBase = g_v4CoverGlassColor.rgb * (0.4 + 0.6 * hl)
@@ -540,13 +711,6 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float3 envTerm = lerp(envLit, envLit * tex.rgb, isTex);
     float3 coverRgb = lerp(litBase, envTerm, Fr);
 
-    // Forza opacity in sqrt-blend space:
-    //   a = min(max(max(tex.a * isTex, GlassColor.w) + sp + Fr_raw, 0.0), GlassMaxOpacity)
-    // When broken > 0.005, missing glass (decalA -> 0) scales cover opacity by decalA so the
-    // backing Lights mesh's single decal.a darkening shows cleanly without double attenuation.
-    // Premultiplied alpha (rs_srcblend = ONE, rs_destblend = INVSRCALPHA):
-    //   RGB_out = a^2 * coverRgb, A_out = 1 - (1 - a)^2 = a*(2 - a)
-    //   => HDR_out = a^2 * coverRgb + (1 - a)^2 * B_lin
     float a = min(max(max(tex.a * isTex, g_v4CoverGlassColor.w) + sp + Fr_raw, 0.0), g_v4CoverParams.y);
     a *= decalA;
     float a_lin = saturate(a * (2.0 - a));
@@ -572,6 +736,8 @@ HLSL_SOURCES: dict[str, str] = {
     "FORZA_LensReflect_LOD1": _make_lens_reflect_fx(lod1=True),
     "FORZA_LampCover_Full": _make_lamp_cover_fx(lod1=False),
     "FORZA_LampCover_LOD1": _make_lamp_cover_fx(lod1=True),
+    "FORZA_LampCover_Full_v2": _make_lamp_cover_v2_fx(lod1=False),
+    "FORZA_LampCover_LOD1_v2": _make_lamp_cover_v2_fx(lod1=True),
 }
 
 
@@ -666,6 +832,8 @@ class CoverSpec:
     spec_power: float
     spec_amount: float
     spec_rgb_lin: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    env_dampner: float = 0.0
+    is_rear: bool = False
 
 
 def lens_mul_spec(technique: str, settings: dict[str, dict[str, object]]) -> LensMulSpec:
@@ -694,7 +862,7 @@ def lens_mul_spec(technique: str, settings: dict[str, dict[str, object]]) -> Len
     return LensMulSpec(scale, bias, direct, glancing, f_scale, f_pow, f_bias)
 
 
-def cover_spec(technique: str, settings: dict[str, dict[str, object]]) -> CoverSpec:
+def cover_spec(technique: str, settings: dict[str, dict[str, object]], *, is_rear: bool = False) -> CoverSpec:
     """Build a CoverSpec from Forza Normal.xml defaults + per-car ShaderSettings.xml."""
     t = technique.lower()
     s = settings.get(t, {})
@@ -706,6 +874,7 @@ def cover_spec(technique: str, settings: dict[str, dict[str, object]]) -> CoverS
         f_scalar = float(s.get("fresnelscalar", 1.0))
         spec_pow = float(s.get("specularpower", 128.0))
         spec_amt = float(s.get("specularamount", 4.0))
+        env_damp = float(s.get("dynamicenvlightmapdampner", 0.0))
         is_tex = True
     else:  # plain glass cover over lamps
         gc = s.get("glasscolor", (0.1, 0.1, 0.1, 0.3))
@@ -715,6 +884,7 @@ def cover_spec(technique: str, settings: dict[str, dict[str, object]]) -> CoverS
         f_scalar = float(s.get("fresnelscalar", 0.6))
         spec_pow = float(s.get("specularpower", 50.0))
         spec_amt = float(s.get("specularamount", 0.0))
+        env_damp = float(s.get("dynamicenvlightmapdampner", 0.3))
         is_tex = False
     sc = s.get("specularcolor", (1.0, 1.0, 1.0, 0.0))
     rgb_lin = tuple(round(x, 5) for x in _srgb_to_lin_rgb(gc))
@@ -730,6 +900,8 @@ def cover_spec(technique: str, settings: dict[str, dict[str, object]]) -> CoverS
         round(max(0.0, spec_pow), 5),
         round(max(0.0, spec_amt), 5),
         spec_rgb_lin,
+        round(min(1.0, max(0.0, env_damp)), 5),
+        is_rear if is_tex else False,
     )
 
 
@@ -759,10 +931,24 @@ REAR_GLOW_DEFAULTS: dict[str, tuple[str, float, bool]] = {
     "rindtailside": ("brakecolor", 1.5, False),
 }
 
-# Confirmed-static DSF linear red lamp emission constants (research/lights-re.md & lights.py):
-# VEH_COLOUR_BOOST (5.0) * LAMP_COLOUR[6].r (0.587755) * level (1.0 braking / 0.2 running 0x18).
+# Confirmed-static DSF linear lamp emission scales (research/lights-re.md & lights.py):
+# VEH_COLOUR_BOOST (5.0) * LAMP_COLOUR[b2].r * TYPE_SCALE[b3] * level.
 DSF_BRAKE_RED_LIN = 5.0 * 0.587755
 DSF_RUN_RED_LIN = 5.0 * 0.587755 * 0.2
+DSF_REV_WHITE_LIN = 5.0 * 1.0  # type 0x08 (scale 1.0), LAMP_COLOUR[8].r = 1.0
+DSF_IND_AMBER_LIN = 5.0 * 1.0 * 0.5  # type 0x04/0x05 (scale 0.5), LAMP_COLOUR[4].r = 1.0
+
+# Additional Forza rear emitting techniques behind lights_glass (reverse & indicator):
+# (param_name, default_lin_r, dsf_scale), verified against shared Normal.xml + shaders_v16.fxobj.
+COVER_EXTRA_GLOW_DEFAULTS: dict[str, tuple[str, float, float]] = {
+    "reverse_light": ("reverselightcolor", 1.0, DSF_REV_WHITE_LIN),
+    "reverse_light_lod0": ("reverselightcolor", 1.0, DSF_REV_WHITE_LIN),
+    "lights_gls_reverse_light": ("reverselightcolor", _srgb_to_lin_scalar(0.6), DSF_REV_WHITE_LIN),
+    "indicator_left": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
+    "indicator_right": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
+    "lights_gls_indicator_left": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
+    "lights_gls_indicator_right": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
+}
 
 
 def rear_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> float | None:
@@ -782,6 +968,23 @@ def rear_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> f
     raw = s.get(param)
     lin_r = max(0.0, _srgb_to_lin_scalar(float(raw[0]))) if isinstance(raw, tuple) and raw else default_lin_r
     dsf_scale = DSF_RUN_RED_LIN if running_only else DSF_BRAKE_RED_LIN
+    return lin_r / dsf_scale
+
+
+def cover_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> float | None:
+    """Unclamped ratio of Forza's linear emission (at mask=1) to DSF's live lamp colour scale
+    for any rear emitting technique behind a FORZA_LampCover (tail/brake, reverse, indicator)."""
+    sc = rear_glow_scale(technique, settings)
+    if sc is not None:
+        return sc
+    t = technique.lower()
+    extra = COVER_EXTRA_GLOW_DEFAULTS.get(t)
+    if extra is None:
+        return None
+    param, default_lin_r, dsf_scale = extra
+    s = settings.get(t, {})
+    raw = s.get(param)
+    lin_r = max(0.0, _srgb_to_lin_scalar(float(raw[0]))) if isinstance(raw, tuple) and raw else default_lin_r
     return lin_r / dsf_scale
 
 
@@ -915,7 +1118,7 @@ def compile_all(out_dir: Path = SHADERS_DIR, asi_header: Path | None = ASI_HEADE
         blob = compile_fx(src)
         (out_dir / f"{name}.fxb").write_bytes(blob)
         manifest[name] = {
-            "uid": SHADER_UIDS[name].hex(),
+            "uid": ALL_SHADER_UIDS[name].hex(),
             "bytes": len(blob),
             "hlsl_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
             "fxb_sha256": hashlib.sha256(blob).hexdigest(),
@@ -960,7 +1163,7 @@ def verify_manifest(shaders_dir: Path = SHADERS_DIR, asi_header: Path | None = A
             issues.append(f"{name}: {fxb.name} digest mismatch")
         if entry.get("bytes") != len(raw):
             issues.append(f"{name}: {fxb.name} length {len(raw)} != {entry.get('bytes')}")
-        if entry.get("uid") != SHADER_UIDS[name].hex():
+        if entry.get("uid") != ALL_SHADER_UIDS[name].hex():
             issues.append(f"{name}: UID mismatch")
     if asi_header is not None and not issues:
         expected_hdr = format_asi_header(shaders_dir)
@@ -1062,8 +1265,70 @@ def _common_vs_gppm(*, lod1: bool) -> list[bytes]:
     return recs
 
 
+def _cover_gpch_entry(name: str, uid: bytes, *, lod1: bool, is_v2: bool, shaders_dir: Path) -> Entry:
+    gpus = load_gpus(name, shaders_dir)
+    recs = [
+        _gppm_rec("g_v4CoverGlassColor", 2, (0.01, 0.01, 0.01, 0.3)),
+        _gppm_rec("g_v4CoverParams", 2, (1.0, 1.0, 0.3141, 0.6)),
+        _gppm_rec("g_v4CoverFlags", 2, (0.0, 0.0 if is_v2 else 0.3, 0.0, 0.0)),
+        _gppm_rec("g_v4CoverSpecColor", 2, (1.0, 1.0, 1.0, 0.0)),
+    ]
+    if not is_v2:
+        recs += [
+            _gppm_rec("g_v4CoverEmitParams", 2, (0.0, 0.0, 0.0, 0.0)),
+            _gppm_rec("g_v4CoverEmitUv", 2, (1.0, 1.0, 0.0, 0.0)),
+        ]
+    recs += [
+        _gppm_rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1.0)),
+        _gppm_rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1.0)),
+        _gppm_rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1.0)),
+        _gppm_rec("s_LightDirectionalColour", 2),
+        _gppm_rec("s_LightDirectionalDirection", 2),
+        _gppm_rec("s_LightSpecularColour", 2),
+        _gppm_rec("s_LightSpecularDirection", 2),
+        _gppm_rec("s_FogColour", 2),
+        _gppm_rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
+        _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
+        _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_hSpecularPower", 1, (50.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_hSpecularIntensity", 1, (0.0, 0.0, 0.0, 0.0)),
+        _gppm_rec("g_samDiffuseMap", 8),
+        *(() if is_v2 else (_gppm_rec("g_samCoverEmitMap", 8),)),
+        _gppm_rec("g_samLightMap", 8),
+        _gppm_rec("g_samDecalNormalMap", 8),
+        *(
+            (
+                _gppm_rec("g_vec4ViewportBoundaries", 2, (0.0, 0.0, 1.0, 1.0)),
+                _gppm_rec("g_samSphericalEnvMap", 8),
+            )
+            if lod1
+            else (_gppm_rec("g_samCubeMap", 8),)
+        ),
+        *_common_vs_gppm(lod1=lod1),
+        _gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)),
+        _gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)),
+        (
+            _gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0))
+            if lod1
+            else _gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0))
+        ),
+        _gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)),
+        *(() if is_v2 else (_gppm_rec("g_texCoverEmitMap", 12, vals_u=(dsf_crc32("g_samCoverEmitMap"), 0, 0, 0)),)),
+        *_ss_recs("g_texDiffuseMap", address_clamp=False),
+        *(() if is_v2 else _ss_recs("g_texCoverEmitMap", address_clamp=True)),
+        *_ss_recs("g_texDecalNormalMap", address_clamp=False),
+        *(
+            _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
+            if lod1
+            else _ss_recs("g_texCubeMap", address_clamp=True, is_cube=True)
+        ),
+        *_ss_recs("g_texLightMap", address_clamp=False)[:3],
+    ]
+    return _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0])
+
+
 def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes, Entry]]:
-    """Build all 5 custom GPCH CHNK entries from precompiled .fxb blobs."""
+    """Build all 7 custom GPCH CHNK entries (5 active v3 + 2 v2 compat LampCover) from .fxb blobs."""
     out: dict[str, tuple[bytes, Entry]] = {}
 
     # 1. FORZA_LensMultiply
@@ -1125,60 +1390,14 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
             _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0]),
         )
 
-    # 4 & 5. FORZA_LampCover (Full + LOD1)
-    for name, uid, lod1 in (
-        ("FORZA_LampCover_Full", UID_LAMP_COVER_FULL, False),
-        ("FORZA_LampCover_LOD1", UID_LAMP_COVER_LOD1, True),
+    # 4..7. FORZA_LampCover v3 (Full + LOD1) + v2 compat (Full + LOD1)
+    for name, uid, lod1, is_v2 in (
+        ("FORZA_LampCover_Full", UID_LAMP_COVER_FULL, False, False),
+        ("FORZA_LampCover_LOD1", UID_LAMP_COVER_LOD1, True, False),
+        ("FORZA_LampCover_Full_v2", UID_LAMP_COVER_FULL_V2, False, True),
+        ("FORZA_LampCover_LOD1_v2", UID_LAMP_COVER_LOD1_V2, True, True),
     ):
-        gpus = load_gpus(name, shaders_dir)
-        recs = [
-            _gppm_rec("g_v4CoverGlassColor", 2, (0.01, 0.01, 0.01, 0.3)),
-            _gppm_rec("g_v4CoverParams", 2, (1.0, 1.0, 0.3141, 0.6)),
-            _gppm_rec("g_v4CoverFlags", 2, (0.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_v4CoverSpecColor", 2, (1.0, 1.0, 1.0, 0.0)),
-            _gppm_rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1.0)),
-            _gppm_rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1.0)),
-            _gppm_rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1.0)),
-            _gppm_rec("s_LightDirectionalColour", 2),
-            _gppm_rec("s_LightDirectionalDirection", 2),
-            _gppm_rec("s_LightSpecularColour", 2),
-            _gppm_rec("s_LightSpecularDirection", 2),
-            _gppm_rec("s_FogColour", 2),
-            _gppm_rec("g_vec4FinalTintColour", 2, (1.0, 1.0, 1.0, 0.0)),
-            _gppm_rec("g_vecShadowModifier", 2, (0.5, 0.5, 0.0, 0.0)),
-            _gppm_rec("g_hCubemapLuminanceBoost", 1, (1.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_hSpecularPower", 1, (50.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_hSpecularIntensity", 1, (0.0, 0.0, 0.0, 0.0)),
-            _gppm_rec("g_samDiffuseMap", 8),
-            _gppm_rec("g_samLightMap", 8),
-            _gppm_rec("g_samDecalNormalMap", 8),
-        ]
-        if lod1:
-            recs += [
-                _gppm_rec("g_vec4ViewportBoundaries", 2, (0.0, 0.0, 1.0, 1.0)),
-                _gppm_rec("g_samSphericalEnvMap", 8),
-            ]
-        else:
-            recs.append(_gppm_rec("g_samCubeMap", 8))
-        recs += _common_vs_gppm(lod1=lod1)
-        recs.append(_gppm_rec("g_texLightMap", 12, vals_u=(dsf_crc32("g_samLightMap"), 0, 0, 0)))
-        recs.append(_gppm_rec("g_texDecalNormalMap", 12, vals_u=(dsf_crc32("g_samDecalNormalMap"), 0, 0, 0)))
-        if lod1:
-            recs.append(_gppm_rec("g_texSphericalEnvMap", 12, vals_u=(dsf_crc32("g_samSphericalEnvMap"), 0, 0, 0)))
-        else:
-            recs.append(_gppm_rec("g_texCubeMap", 12, vals_u=(dsf_crc32("g_samCubeMap"), 0, 0, 0)))
-        recs.append(_gppm_rec("g_texDiffuseMap", 12, vals_u=(dsf_crc32("g_samDiffuseMap"), 0, 0, 0)))
-        recs += _ss_recs("g_texDiffuseMap", address_clamp=False)
-        recs += _ss_recs("g_texDecalNormalMap", address_clamp=False)
-        if lod1:
-            recs += _ss_recs("g_texSphericalEnvMap", address_clamp=True, mip_linear=False)
-        else:
-            recs += _ss_recs("g_texCubeMap", address_clamp=True, is_cube=True)
-        recs += _ss_recs("g_texLightMap", address_clamp=False)[:3]
-        out[name] = (
-            uid,
-            _build_gpch_entry(uid, GPVD_STANDARD, _build_gppm(recs), gpus, struct.unpack("<I", uid[:4])[0]),
-        )
+        out[name] = (uid, _cover_gpch_entry(name, uid, lod1=lod1, is_v2=is_v2, shaders_dir=shaders_dir))
 
     return out
 
@@ -1297,17 +1516,29 @@ def make_refl_marps(spec: LensMulSpec, *, lod1: bool) -> list[bytes]:
     return marps
 
 
-def make_cover_marps(spec: CoverSpec, tex_uid: bytes, *, lod1: bool) -> list[bytes]:
+def make_cover_marps(
+    spec: CoverSpec,
+    tex_uid: bytes,
+    *,
+    lod1: bool,
+    emit_tex_uid: bytes | None = None,
+    emit_max: float = 0.0,
+    emit_mid_z: float = 0.0,
+    emit_uv: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+) -> list[bytes]:
     marps = [
         marp_vec4("g_v4CoverGlassColor", (*spec.glass_rgb_lin, spec.glass_w)),
         marp_vec4("g_v4CoverParams", (spec.paint_scale, spec.max_opacity, spec.f0, spec.fresnel_scalar)),
-        marp_vec4("g_v4CoverFlags", (1.0 if spec.is_textured else 0.0, 0.0, 0.0, 0.0)),
+        marp_vec4("g_v4CoverFlags", (1.0 if spec.is_textured else 0.0, spec.env_dampner, 0.0, 0.0)),
         marp_vec4("g_v4CoverSpecColor", (*spec.spec_rgb_lin, 0.0)),
+        marp_vec4("g_v4CoverEmitParams", (emit_max, emit_mid_z, 0.0, 0.0)),
+        marp_vec4("g_v4CoverEmitUv", emit_uv),
         marp_vec4("g_vec4FinalTintColour", (1.0, 1.0, 1.0, 0.0)),
         marp_float("g_hCubemapLuminanceBoost", 1.0),
         marp_float("g_hSpecularPower", spec.spec_power),
         marp_float("g_hSpecularIntensity", spec.spec_amount),
         marp_tex("g_texDiffuseMap", tex_uid),
+        marp_tex("g_texCoverEmitMap", emit_tex_uid if emit_tex_uid is not None else tex_uid),
         marp_tex("g_texDecalNormalMap", SHARED_DECAL_NORMAL_UID),
     ]
     if not lod1:
