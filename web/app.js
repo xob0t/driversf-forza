@@ -27,6 +27,7 @@ import {
   installTextRuntimeFiles,
 } from "./runtime-check.js";
 import { ddsFileToObjectUrl } from "./dds-decode.js";
+import { wireRosterSelection } from "./roster-selection.js";
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
 
@@ -110,6 +111,7 @@ const state = {
   roster: [],
   filteredRoster: [],
   selectedKeys: new Set(),
+  lastSelectedKey: null,
   currentBuilder: null,
   discoveryWorker: null,
   discovering: false,
@@ -510,6 +512,7 @@ async function onGameSourceSelected(gameSource) {
   state.roster = [];
   state.checklist = null;
   state.selectedKeys.clear();
+  state.lastSelectedKey = null;
   state.source = "";
   state.status = "";
   dom.filterSearch.value = "";
@@ -1042,6 +1045,9 @@ function renderRosterTable() {
   for (const key of state.selectedKeys) {
     if (!validKeys.has(key)) state.selectedKeys.delete(key);
   }
+  if (state.lastSelectedKey && !validKeys.has(state.lastSelectedKey)) {
+    state.lastSelectedKey = null;
+  }
   const isGrid = state.viewMode !== "list";
   dom.rosterGrid.hidden = !isGrid;
   dom.rosterTable.hidden = isGrid;
@@ -1083,7 +1089,7 @@ function renderRosterTable() {
           ${disabledRibbon}
         </div>
         <div class="card-overlay-top">
-          <label class="card-check" title="${selectable ? "Select car" : "Unavailable"}">
+          <label class="card-check" title="${selectable ? "Select car (Shift+click for range)" : "Unavailable"}">
             <input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
               ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} />
           </label>
@@ -1118,6 +1124,7 @@ function renderRosterTable() {
       return `<tr data-key="${escapeHtml(car.key)}" title="${escapeHtml(details)}"
           class="${selectable ? "selectable" : ""} ${checked ? "row-selected" : ""} ${disabled ? "is-disabled" : ""}">
         <td><input type="checkbox" class="row-chk" aria-label="Select ${escapeHtml(car.display || car.media)}"
+          title="${selectable ? "Select car (Shift+click for range)" : "Unavailable"}"
           ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} /></td>
         <td>
           <div class="list-car-cell">
@@ -1220,6 +1227,7 @@ function applyManagerStatusToRoster(status) {
       state.carThumbs.delete(row.key);
       if (!row.on_disc) {
         state.selectedKeys.delete(row.key);
+        if (state.lastSelectedKey === row.key) state.lastSelectedKey = null;
         continue;
       }
       row.installed = false;
@@ -1299,7 +1307,10 @@ async function handleBatchAction(action, keys) {
   dom.discoverProgressText.textContent = `Applying ${action} to ${label}...`;
   try {
     const out = await applyManagerAndSync({ actions: keys.map(key => ({ type: action, key })) });
-    for (const key of keys) state.selectedKeys.delete(key);
+    for (const key of keys) {
+      state.selectedKeys.delete(key);
+      if (state.lastSelectedKey === key) state.lastSelectedKey = null;
+    }
     if (out.mode === "zip") {
       triggerDownload(state.overlayBlob, "dsfcars-overlay.zip");
       showBanner(
@@ -1668,6 +1679,7 @@ async function startBuild() {
       dom.buildSummaryText.textContent = summary + failed + note;
       if (mgrOut.warnings.length) showBanner(dom.globalBanner, mgrOut.warnings.join(" "), "warn");
       state.selectedKeys.clear();
+      state.lastSelectedKey = null;
     } else {
       dom.buildSummaryText.textContent = state.cancelRequested
         ? "Build cancelled (no cars completed)."
@@ -1967,6 +1979,7 @@ function wireEvents() {
   }
 
   function selectCars(cars, check) {
+    state.lastSelectedKey = null;
     for (const car of cars) {
       if (!canSelect(car)) continue;
       if (check) state.selectedKeys.add(car.key);
@@ -1980,6 +1993,7 @@ function wireEvents() {
   dom.chkHead.addEventListener("change", () => selectCars(state.filteredRoster, dom.chkHead.checked));
   dom.btnSelUpdates.addEventListener("click", () => {
     state.selectedKeys.clear();
+    state.lastSelectedKey = null;
     for (const car of state.roster) {
       if (canBuild(car) && car.update_available) state.selectedKeys.add(car.key);
     }
@@ -1989,6 +2003,7 @@ function wireEvents() {
   for (const button of document.querySelectorAll("[data-clear]")) {
     button.addEventListener("click", () => {
       state.selectedKeys.clear();
+      state.lastSelectedKey = null;
       renderRosterTable();
       updateBuildButton();
     });
@@ -1997,15 +2012,12 @@ function wireEvents() {
     btn.setAttribute("aria-pressed", String(btn.dataset.view === state.viewMode));
     btn.addEventListener("click", () => setViewMode(btn.dataset.view));
   }
-  dom.rosterView.addEventListener("change", e => {
-    const chk = e.target.closest(".row-chk");
-    if (!chk) return;
-    const item = chk.closest("[data-key]");
-    if (!item) return;
-    if (chk.checked) state.selectedKeys.add(item.dataset.key);
-    else state.selectedKeys.delete(item.dataset.key);
-    item.classList.toggle("row-selected", chk.checked);
-    updateBuildButton();
+  wireRosterSelection({
+    rosterView: dom.rosterView,
+    state,
+    canSelect,
+    onSelectionChange: updateBuildButton,
+    onRowAction: (action, key) => runOperation(() => handleRowAction(action, key)),
   });
   // Open upwards near the end of the list/grid, including when the selection bar is visible.
   dom.rosterView.addEventListener("toggle", e => {
@@ -2017,13 +2029,6 @@ function wireEvents() {
     menu.classList.remove("above");
     menu.classList.toggle("above", popup.getBoundingClientRect().bottom > limit);
   }, true);
-  dom.rosterView.addEventListener("click", e => {
-    const item = e.target.closest("[data-key]");
-    if (!item || e.target.closest("input, label.card-check")) return;
-    const button = e.target.closest("button[data-act]");
-    if (button) runOperation(() => handleRowAction(button.dataset.act, item.dataset.key));
-    else if (!e.target.closest(".row-actions")) item.querySelector(".row-chk")?.click();
-  });
 
   $("btn-results").addEventListener("click", () => showStudio(true));
   $("btn-garage").addEventListener("click", () => {

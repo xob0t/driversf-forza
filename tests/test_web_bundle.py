@@ -874,8 +874,436 @@ function buildTree(asiCaps, carCount = 36) {{
             "zipPromise",
         ):
             self.assertIn(needle, worker_text)
-        for needle in ("workerInitPromises", "applyManagerStatusToRoster(finalMgrStatus)"):
+        for needle in (
+            "workerInitPromises",
+            "applyManagerStatusToRoster(finalMgrStatus)",
+            "wireRosterSelection",
+            "state.lastSelectedKey = null",
+        ):
             self.assertIn(needle, app_text)
+
+    def test_roster_selection_range_and_dom_interactions(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        selection_url = (REPO / "web" / "roster-selection.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ applyRosterSelection, wireRosterSelection }} from {json.dumps(selection_url)};
+
+const canSelect = (c) => Boolean((c.on_disc && c.source) || c.installed);
+
+// --- 1. Pure range-selection semantics ---
+{{
+  const roster = [
+    {{ key: "c0", on_disc: true, source: "fh1" }},
+    {{ key: "c1", on_disc: false, source: null, installed: false }}, // non-selectable
+    {{ key: "c2", on_disc: true, source: "fh1" }},
+    {{ key: "c3", on_disc: false, source: null, installed: true }},  // installed-only, selectable
+    {{ key: "c4", on_disc: true, source: "fm4" }},
+    {{ key: "c5", on_disc: true, source: "fm4" }},
+  ];
+  const selected = new Set();
+
+  // Plain click on c0 sets anchor
+  let res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: null,
+    targetKey: "c0",
+    checked: true,
+    shiftKey: false,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c0"]);
+  assert.equal(res.lastSelectedKey, "c0");
+  assert.deepEqual([...selected], ["c0"]);
+
+  // Forward Shift+click to c4 selects c0, c2, c3, c4 (skipping non-selectable c1)
+  res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: res.lastSelectedKey,
+    targetKey: "c4",
+    checked: true,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c0", "c2", "c3", "c4"]);
+  assert.equal(res.lastSelectedKey, "c4");
+  assert.deepEqual([...selected], ["c0", "c2", "c3", "c4"]);
+
+  // Reverse Shift+click unchecking from c4 back to c2 unchecks c2, c3, c4 (keeps c0)
+  res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: res.lastSelectedKey,
+    targetKey: "c2",
+    checked: false,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c2", "c3", "c4"]);
+  assert.equal(res.lastSelectedKey, "c2");
+  assert.deepEqual([...selected], ["c0"]);
+
+  // Reverse Shift+click checking from c5 back to c3
+  res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: "c5",
+    targetKey: "c3",
+    checked: true,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c3", "c4", "c5"]);
+  assert.equal(res.lastSelectedKey, "c3");
+  assert.deepEqual([...selected].sort(), ["c0", "c3", "c4", "c5"]);
+
+  // Missing anchor fallback: toggles only targetKey and sets anchor
+  res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: null,
+    targetKey: "c2",
+    checked: true,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c2"]);
+  assert.equal(res.lastSelectedKey, "c2");
+  assert.ok(selected.has("c2"));
+
+  // Filtered-out anchor fallback: toggles only targetKey and updates anchor
+  res = applyRosterSelection({{
+    filteredRoster: roster.slice(2),
+    selectedKeys: selected,
+    lastSelectedKey: "c0",
+    targetKey: "c4",
+    checked: false,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, ["c4"]);
+  assert.equal(res.lastSelectedKey, "c4");
+  assert.equal(selected.has("c4"), false);
+  assert.equal(selected.has("c2"), true);
+  assert.equal(selected.has("c3"), true);
+
+  // Non-selectable target is a no-op and preserves anchor
+  res = applyRosterSelection({{
+    filteredRoster: roster,
+    selectedKeys: selected,
+    lastSelectedKey: "c4",
+    targetKey: "c1",
+    checked: true,
+    shiftKey: true,
+    canSelect,
+  }});
+  assert.deepEqual(res.affectedKeys, []);
+  assert.equal(res.lastSelectedKey, "c4");
+  assert.equal(selected.has("c1"), false);
+}}
+
+// --- 2. Minimal DOM harness modeling real browser checkbox/label activation ---
+class FakeClassList {{
+  constructor(initial = []) {{ this._set = new Set(initial); }}
+  contains(c) {{ return this._set.has(c); }}
+  add(c) {{ this._set.add(c); }}
+  remove(c) {{ this._set.delete(c); }}
+  toggle(c, force) {{
+    if (force === undefined) {{
+      if (this._set.has(c)) {{ this._set.delete(c); return false; }}
+      this._set.add(c); return true;
+    }}
+    if (force) this._set.add(c);
+    else this._set.delete(c);
+    return Boolean(force);
+  }}
+}}
+
+function matchesSimple(el, sel) {{
+  for (const part of sel.split(",").map((s) => s.trim())) {{
+    if (part === "[data-key]" && el.dataset.key !== undefined) return true;
+    if (part === ".row-chk" && el.classList.contains("row-chk")) return true;
+    if (part === ".row-actions" && el.classList.contains("row-actions")) return true;
+    if (part === "label.card-check" && el.tagName === "LABEL" && el.classList.contains("card-check")) return true;
+    if (part === "button" && el.tagName === "BUTTON") return true;
+    if (part === "button[data-act]" && el.tagName === "BUTTON" && el.dataset.act !== undefined) return true;
+  }}
+  return false;
+}}
+
+class FakeEl {{
+  constructor(tag, {{ classes = [], dataset = {{}}, disabled = false, checked = false }} = {{}}) {{
+    this.tagName = tag.toUpperCase();
+    this.classList = new FakeClassList(classes);
+    this.dataset = {{ ...dataset }};
+    this.disabled = disabled;
+    this.checked = checked;
+    this.parentElement = null;
+    this.children = [];
+    this._listeners = new Map();
+  }}
+  append(...kids) {{
+    for (const k of kids) {{ k.parentElement = this; this.children.push(k); }}
+    return this;
+  }}
+  closest(sel) {{
+    let cur = this;
+    while (cur) {{
+      if (matchesSimple(cur, sel)) return cur;
+      cur = cur.parentElement;
+    }}
+    return null;
+  }}
+  querySelectorAll(sel) {{
+    const out = [];
+    const walk = (node) => {{
+      for (const ch of node.children) {{
+        if (matchesSimple(ch, sel)) out.push(ch);
+        walk(ch);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  querySelector(sel) {{
+    return this.querySelectorAll(sel)[0] ?? null;
+  }}
+  addEventListener(type, fn) {{
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }}
+  dispatchEvent(ev) {{
+    ev.target = this;
+    let cur = this;
+    while (cur) {{
+      for (const fn of cur._listeners.get(ev.type) || []) fn(ev);
+      cur = cur.parentElement;
+    }}
+    return !ev.defaultPrevented;
+  }}
+}}
+
+function makeEvent(type, {{ shiftKey = false }} = {{}}) {{
+  return {{
+    type,
+    shiftKey,
+    defaultPrevented: false,
+    preventDefault() {{ this.defaultPrevented = true; }},
+  }};
+}}
+
+// Simulate browser pointer mousedown + click (including native checkbox toggle/revert & label forwarding).
+function pointerClick(target, {{ shiftKey = false }} = {{}}) {{
+  const md = makeEvent("mousedown", {{ shiftKey }});
+  target.dispatchEvent(md);
+
+  if (target.tagName === "INPUT" && target.classList.contains("row-chk")) {{
+    if (target.disabled) {{
+      const ck = makeEvent("click", {{ shiftKey }});
+      target.dispatchEvent(ck);
+      return {{ mousedown: md, click: ck }};
+    }}
+    const prev = target.checked;
+    target.checked = !prev;
+    const ck = makeEvent("click", {{ shiftKey }});
+    const ok = target.dispatchEvent(ck);
+    if (!ok) {{
+      target.checked = prev; // HTML spec: prevented checkbox click reverts checkedness
+    }} else {{
+      target.dispatchEvent(makeEvent("change"));
+    }}
+    return {{ mousedown: md, click: ck }};
+  }}
+
+  const ck = makeEvent("click", {{ shiftKey }});
+  const ok = target.dispatchEvent(ck);
+  const label = target.closest("label.card-check");
+  if (ok && label) {{
+    // HTML spec: uncanceled click on <label> synthesizes a click on the checkbox without shiftKey.
+    const chk = label.querySelector(".row-chk");
+    if (chk && !chk.disabled) pointerClick(chk, {{ shiftKey: false }});
+  }}
+  return {{ mousedown: md, click: ck }};
+}}
+
+function buildView(mode, cars) {{
+  const rosterView = new FakeEl("div");
+  const container = new FakeEl(mode === "grid" ? "div" : "tbody");
+  rosterView.append(container);
+  const refs = new Map();
+  for (const car of cars) {{
+    const selectable = canSelect(car);
+    const item = new FakeEl(mode === "grid" ? "article" : "tr", {{
+      classes: selectable ? ["selectable"] : [],
+      dataset: {{ key: car.key }},
+    }});
+    const chk = new FakeEl("input", {{ classes: ["row-chk"], disabled: !selectable }});
+    const body = new FakeEl(mode === "grid" ? "div" : "td");
+    const thumbImg = new FakeEl("img");
+    body.append(thumbImg);
+    let label = null;
+    if (mode === "grid") {{
+      label = new FakeEl("label", {{ classes: ["card-check"] }});
+      label.append(chk);
+      item.append(label, body);
+    }} else {{
+      const tdChk = new FakeEl("td");
+      tdChk.append(chk);
+      item.append(tdChk, body);
+    }}
+    const actions = new FakeEl("details", {{ classes: ["menu", "row-actions"] }});
+    const summary = new FakeEl("summary");
+    const actBtn = new FakeEl("button", {{ dataset: {{ act: "disable" }} }});
+    actions.append(summary, actBtn);
+    item.append(actions);
+    container.append(item);
+    refs.set(car.key, {{ item, chk, label, body, thumbImg, summary, actBtn }});
+  }}
+  return {{ rosterView, refs }};
+}}
+
+// --- 3. Grid view DOM interactions (card, label.card-check, .row-chk, actions, keyboard) ---
+{{
+  const cars = [
+    {{ key: "g0", on_disc: true, source: "fh1" }},
+    {{ key: "g1", on_disc: false, source: null, installed: false }}, // disabled
+    {{ key: "g2", on_disc: true, source: "fh1" }},
+    {{ key: "g3", on_disc: true, source: "fh1" }},
+    {{ key: "g4", on_disc: true, source: "fh1" }},
+  ];
+  const {{ rosterView, refs }} = buildView("grid", cars);
+  const state = {{ filteredRoster: cars, selectedKeys: new Set(), lastSelectedKey: null }};
+  let changeCalls = 0;
+  const rowActions = [];
+  wireRosterSelection({{
+    rosterView,
+    state,
+    canSelect,
+    onSelectionChange: () => {{ changeCalls++; }},
+    onRowAction: (act, key) => {{ rowActions.push([act, key]); }},
+  }});
+
+  // Plain click on g0 card body
+  let ev = pointerClick(refs.get("g0").body);
+  assert.equal(ev.mousedown.defaultPrevented, false);
+  assert.deepEqual([...state.selectedKeys], ["g0"]);
+  assert.equal(state.lastSelectedKey, "g0");
+  assert.equal(refs.get("g0").chk.checked, true);
+  assert.equal(refs.get("g0").item.classList.contains("row-selected"), true);
+  assert.equal(changeCalls, 1);
+
+  // Shift+click on g3 card body selects g0, g2, g3 (skips disabled g1) and prevents text selection
+  ev = pointerClick(refs.get("g3").body, {{ shiftKey: true }});
+  assert.equal(ev.mousedown.defaultPrevented, true);
+  assert.deepEqual([...state.selectedKeys].sort(), ["g0", "g2", "g3"]);
+  assert.equal(state.lastSelectedKey, "g3");
+  assert.equal(refs.get("g1").chk.checked, false);
+  assert.equal(refs.get("g1").item.classList.contains("row-selected"), false);
+  assert.equal(refs.get("g2").chk.checked, true);
+  assert.equal(refs.get("g2").item.classList.contains("row-selected"), true);
+  assert.equal(refs.get("g3").chk.checked, true);
+  assert.equal(changeCalls, 2);
+
+  // Shift+click on g4 label.card-check extends range without double-toggle
+  ev = pointerClick(refs.get("g4").label, {{ shiftKey: true }});
+  assert.equal(ev.mousedown.defaultPrevented, true);
+  assert.equal(ev.click.defaultPrevented, true);
+  assert.deepEqual([...state.selectedKeys].sort(), ["g0", "g2", "g3", "g4"]);
+  assert.equal(state.lastSelectedKey, "g4");
+  assert.equal(refs.get("g4").chk.checked, true);
+  assert.equal(changeCalls, 3);
+
+  // Shift+click directly on g2 .row-chk (currently checked -> unchecks range g2..g4) once (no double-toggle)
+  ev = pointerClick(refs.get("g2").chk, {{ shiftKey: true }});
+  assert.equal(ev.mousedown.defaultPrevented, true);
+  assert.equal(ev.click.defaultPrevented, false);
+  assert.deepEqual([...state.selectedKeys], ["g0"]);
+  assert.equal(state.lastSelectedKey, "g2");
+  for (const k of ["g2", "g3", "g4"]) {{
+    assert.equal(refs.get(k).chk.checked, false);
+    assert.equal(refs.get(k).item.classList.contains("row-selected"), false);
+  }}
+  assert.equal(changeCalls, 4);
+
+  // Clicking non-selectable g1 card/label/chk does nothing and does not prevent mousedown
+  for (const target of [refs.get("g1").body, refs.get("g1").label, refs.get("g1").chk]) {{
+    ev = pointerClick(target, {{ shiftKey: true }});
+    assert.equal(ev.mousedown.defaultPrevented, false);
+  }}
+  assert.deepEqual([...state.selectedKeys], ["g0"]);
+  assert.equal(state.lastSelectedKey, "g2");
+  assert.equal(changeCalls, 4);
+
+  // Clicking .row-actions summary and action button do not touch selection
+  ev = pointerClick(refs.get("g3").summary, {{ shiftKey: true }});
+  assert.equal(ev.mousedown.defaultPrevented, false);
+  pointerClick(refs.get("g3").actBtn);
+  assert.deepEqual(rowActions, [["disable", "g3"]]);
+  assert.deepEqual([...state.selectedKeys], ["g0"]);
+  assert.equal(changeCalls, 4);
+
+  // Keyboard Space / direct change event on .row-chk (without pointer click)
+  const kbChk = refs.get("g3").chk;
+  kbChk.checked = true;
+  kbChk.dispatchEvent(makeEvent("change"));
+  assert.deepEqual([...state.selectedKeys].sort(), ["g0", "g3"]);
+  assert.equal(state.lastSelectedKey, "g3");
+  assert.equal(refs.get("g3").item.classList.contains("row-selected"), true);
+  assert.equal(changeCalls, 5);
+
+  // Existing thumbnail DOM nodes were never recreated/replaced
+  assert.equal(refs.get("g0").body.children[0], refs.get("g0").thumbImg);
+}}
+
+// --- 4. List view DOM interactions (tr/td body, direct .row-chk, actions) ---
+{{
+  const cars = [
+    {{ key: "l0", on_disc: true, source: "fm4" }},
+    {{ key: "l1", on_disc: true, source: "fm4" }},
+    {{ key: "l2", on_disc: false, source: null, installed: false }}, // disabled
+    {{ key: "l3", on_disc: true, source: "fm4" }},
+  ];
+  const {{ rosterView, refs }} = buildView("list", cars);
+  const state = {{ filteredRoster: cars, selectedKeys: new Set(), lastSelectedKey: null }};
+  let changeCalls = 0;
+  const rowActions = [];
+  wireRosterSelection({{
+    rosterView,
+    state,
+    canSelect,
+    onSelectionChange: () => {{ changeCalls++; }},
+    onRowAction: (act, key) => {{ rowActions.push([act, key]); }},
+  }});
+
+  // Plain click on l3 .row-chk directly
+  pointerClick(refs.get("l3").chk);
+  assert.deepEqual([...state.selectedKeys], ["l3"]);
+  assert.equal(state.lastSelectedKey, "l3");
+  assert.equal(changeCalls, 1);
+
+  // Reverse Shift+click on l0 row body selects l0, l1, l3 (skips disabled l2)
+  const ev = pointerClick(refs.get("l0").body, {{ shiftKey: true }});
+  assert.equal(ev.mousedown.defaultPrevented, true);
+  assert.deepEqual([...state.selectedKeys].sort(), ["l0", "l1", "l3"]);
+  assert.equal(state.lastSelectedKey, "l0");
+  assert.equal(refs.get("l2").chk.checked, false);
+  assert.equal(refs.get("l1").chk.checked, true);
+  assert.equal(refs.get("l1").item.classList.contains("row-selected"), true);
+  assert.equal(changeCalls, 2);
+
+  // Row action button works without toggling row selection
+  pointerClick(refs.get("l1").actBtn);
+  assert.deepEqual(rowActions, [["disable", "l1"]]);
+  assert.deepEqual([...state.selectedKeys].sort(), ["l0", "l1", "l3"]);
+  assert.equal(changeCalls, 2);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":
