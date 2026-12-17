@@ -13,11 +13,34 @@ project ships no game or Forza files.
   packages; [details](INSTALL.md#forza-motorsport-4-dlc-packages)). A car that
   is only on a disc you don't have is skipped. Forza Horizon 2 isn't used yet
   ([#162](https://github.com/xob0t/driversf-forza/issues/162)).
-- About 22 GB of free disk space (the installer checks it before it starts). The
-  first build takes one to a few hours, depending on the PC; it runs at low
-  priority, so the PC stays usable.
+- For a full-roster desktop build, about 22 GB of free disk space (the installer
+  checks it before it starts); the first full build takes one to a few hours at
+  low priority. Picking individual cars in the Web Builder only uses space for
+  the cars you install.
 
 ## Install
+
+### Option 1: Web Builder (recommended for picking cars)
+
+Open the **[Web Builder](https://xob0t.github.io/driversf-forza/)** — everything
+runs locally in your browser with WebAssembly, and your files never leave your PC.
+
+1. Close the game. Optionally place your Forza `.iso` and DLC files in
+   `<game>\dsfcars\sources\` (or add them from another folder or drive inside
+   the page).
+2. Click **Open Driver: San Francisco Folder** and select the folder containing
+   `Driver.exe` (Chrome, Edge, or Brave install directly; Firefox and Safari
+   download a ZIP to extract into the game folder).
+3. Complete the one-time **Runtime setup** prompt: download `dinput8.dll`
+   (Ultimate ASI Loader) and `dsfcars.asi` into your game folder, then click
+   **Install Lua & INI**.
+4. Pick the cars you want (or update already-installed cars) and click **Build &
+   Install**.
+
+### Option 2: Desktop installer (`install.cmd`)
+
+Builds the full roster from the command line (also handles migrating installs
+from version 0.1.8 or earlier):
 
 1. Download the latest `driversf-forza-<version>.zip` from
    [Releases](https://github.com/xob0t/driversf-forza/releases) and unzip it.
@@ -68,7 +91,11 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 - [ForzaTech-extraction-tools](https://github.com/Doliman100/ForzaTech-extraction-tools)
   (Doliman100): Forza string table and data layouts.
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (ThirteenAG).
-- [vgmstream](https://github.com/vgmstream/vgmstream): decoding Forza's XMA engine audio.
+- [vgmstream](https://github.com/vgmstream/vgmstream) and
+  [FFmpeg](https://ffmpeg.org/) (`libavcodec`, LGPL v2.1+): decoding Forza's XMA
+  engine audio.
+- [Pyodide](https://pyodide.org/) and [Emscripten](https://emscripten.org/):
+  running the converter in the browser Web Builder.
 - [unluac](https://sourceforge.net/projects/unluac/): decompiling the game's Lua.
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) and
   [Capstone](https://github.com/capstone-engine/capstone): reverse engineering `Driver.exe`.
