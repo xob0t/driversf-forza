@@ -219,6 +219,8 @@ def test_space_needed_counts_converted_cars_more():
     assert build_new > build_reuse and game == game2
     assert 3 * install.GIB < build_reuse < 6 * install.GIB
     assert 12 * install.GIB < build_new < 20 * install.GIB
+    # Packages-only install copies unpacked packages (~5.4-6.0 MiB/car), no merged archive or vanilla backup.
+    assert 3 * install.GIB < game < 4 * install.GIB
 
 
 # --- preflight ----------------------------------------------------------------------------------------
@@ -601,6 +603,91 @@ def test_summary_lines_name_failures_logs_and_uninstall():
     assert "3.00 GiB" in text and "dsff install --uninstall" in text and "save-backups" in text
 
 
+def test_display_and_summary_for_no_archive_package_build():
+    """#486: player builds pass --no-archive; display reports car packages rather than '? archive'."""
+    from rich.console import Console
+
+    with _tmp() as tmp:
+        build = Path(tmp) / "build"
+        build.mkdir()
+        s = install.Summary(
+            elapsed=125,
+            build_dir=build,
+            in_archive=3,
+            built=1,
+            reused=2,
+            archive_bytes=None,
+            packages_bytes=18 * install.MIB,
+        )
+        assert install_display.pack_done_detail(s) == "3 cars, 18 MiB packages, garage pictures, badges"
+        assert "?" not in install_display.pack_done_detail(s)
+        s_no_size = install.Summary(build_dir=build, in_archive=3, archive_bytes=None, packages_bytes=None)
+        assert install_display.pack_done_detail(s_no_size) == "3 cars, packages, garage pictures, badges"
+        s_arch = install.Summary(build_dir=build, in_archive=3, archive_bytes=3 * install.GIB)
+        assert install_display.pack_done_detail(s_arch) == "3 cars, 3.00 GiB archive, garage pictures, badges"
+
+        plain = "\n".join(install_display.summary_lines(s))
+        assert "3 ready (1 built, 2 reused), 0 failed" in plain
+        assert "Packages:" in plain and "18 MiB" in plain
+        assert "in the archive" not in plain and "Archive:" not in plain
+
+        buf = io.StringIO()
+        live = install_display.LiveReporter(Console(file=buf, width=120, height=30, force_terminal=False))
+        live.summary(s)
+        rendered = buf.getvalue()
+        assert "3 ready (1 built, 2 reused), 0 failed" in rendered
+        assert "Packages" in rendered and "18 MiB" in rendered
+        assert "in the archive" not in rendered
+
+        stream = io.StringIO()
+        rep = install_display.PlainReporter(stream)
+        rep.event("pack_reused", source=str(build), cars=3)
+        rep.event("packages", cars=3)
+        out = stream.getvalue()
+        assert "reusing its pack and garage pictures" in out
+        assert "writing 3 car packages" in out
+
+
+def test_staging_promote_and_read_report_with_plan_only_build():
+    """#486: staging/promote, read_report, gui_problem and package_problem work with dngvehicles.plan.json (no dngvehicles.sp)."""
+    with _tmp() as tmp:
+        root = Path(tmp)
+        dirs = install.BuildDirs.of(root / "build")
+        _build(dirs.out, 1)
+        _touch(dirs.staging / "dngvehicles.plan.json", b'{"vanilla": "v.sp", "cars": []}\n')
+        _gui_build(dirs.staging, {1: "CAR_A_10"}, {1: "CAR_A_10"})
+        (dirs.staging / "dngvehicles.json").write_text(
+            json.dumps({"cars": [{"spool_id": 1, "media": "CAR_A_10", "game": "FH1"}]}),
+            encoding="utf-8",
+        )
+        pkg_data = b"PK" + b"\0" * 4094
+        _touch(dirs.staging / "packages" / "forza.fh1.CAR_A_10.dsfcar", pkg_data)
+        _touch(
+            dirs.staging / "batch-report.json",
+            json.dumps(
+                {
+                    "archive_bytes": None,
+                    "ok": [{"media": "CAR_A_10"}],
+                    "failed": [],
+                    "timings_s": {"packages": 1},
+                }
+            ).encode(),
+        )
+
+        promoted = install.promote(dirs)
+        assert promoted == dirs.out
+        assert (dirs.out / "dngvehicles.plan.json").is_file()
+        assert not (dirs.out / "dngvehicles.sp").exists()
+        assert install.gui_problem(dirs.out) is None
+        assert install.package_problem(dirs.out) is None
+
+        run = _run(_args("--build-only", out=dirs.out))
+        run.read_report(dirs.out)
+        assert run.summary.in_archive == 1
+        assert run.summary.archive_bytes is None
+        assert run.summary.packages_bytes == len(pkg_data)
+
+
 # --- pinned downloads ------------------------------------------------------------------------------------
 
 
@@ -747,7 +834,16 @@ def test_port_batch_argv():
         run.isos, run.vanilla_archive = [root / "a.iso"], root / "v.sp"
         argv = run.port_batch_argv(root / "build.new", [root / "old"])
         assert argv == [
-            *("build", "--out", str(root / "build.new"), "--dsf", str(root / "v.sp"), "--gui", "--packages"),
+            *(
+                "build",
+                "--out",
+                str(root / "build.new"),
+                "--dsf",
+                str(root / "v.sp"),
+                "--gui",
+                "--packages",
+                "--no-archive",
+            ),
             *("--id-policy", "asi", "--root-limit", "3003", "--wide-glyphs", "--no-fm4-dlc"),
             *("--car", "AAA_X_01@fm4", "--iso", str(root / "a.iso"), "--reuse", str(root / "old")),
             *("--jobs", "1", "--verify-reuse", "2", "--verify-mismatch", "rebuild", "--verify-pack"),
@@ -758,9 +854,11 @@ def test_port_batch_argv():
         argv = listed.port_batch_argv(root / "build.new", [])
         assert argv[argv.index("--list") + 1] == str(install.DEFAULT_LIST)
         assert argv[argv.index("--verify-reuse") + 1] == "0"
+        assert "--no-archive" in argv
         assert "--verify-pack" not in argv
         # port_batch's own parser takes it
-        port_batch.build_parser().parse_args(argv)
+        parsed = port_batch.build_parser().parse_args(argv)
+        assert parsed.no_archive is True
 
 
 # --- native accelerator (dsff_accel.dll) ----------------------------------------------------------
