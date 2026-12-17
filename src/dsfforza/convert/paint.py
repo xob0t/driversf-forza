@@ -417,7 +417,8 @@ _DSF_SPEC_DIR = _DSF_SPEC_DIR / np.linalg.norm(_DSF_SPEC_DIR)
 _DSF_AMB_AXIS = np.array([0.25, 0.76, 0.60])
 _DSF_AMB_AXIS = _DSF_AMB_AXIS / np.linalg.norm(_DSF_AMB_AXIS)
 _DSF_SUN_LUM = float(np.array([3.0, 2.923, 2.554]) @ REC709)
-_DSF_SPEC_LUM = float(0.565 * np.array([40.0, 39.125, 30.194]) @ REC709)
+_DSF_SPEC_RGB = 0.565 * np.array([40.0, 39.125, 30.194])
+_DSF_SPEC_LUM = float(_DSF_SPEC_RGB @ REC709)
 _DSF_AMB_MID = float(np.array([0.454, 0.517, 0.600]) @ REC709)
 _DSF_AMB_HALF = float(np.array([0.147, 0.170, 0.200]) @ REC709)
 
@@ -531,11 +532,24 @@ def clear_coat(body: dict[str, float]) -> dict[str, float]:
     }
 
 
+def sheen_knee(a, la: float = LA_REF) -> float:
+    """Largest g_hSecondSpecularIntensity before the sun-facing broad-lobe peak
+    (LIGHT_SUN * A + s2i * specMask * s_LightSpecularColour * A) saturates ClearDay's
+    0CFF7616 bright pass at Y601 = 1 + La + BLOOM_THRESHOLD (paint-re.md section 7)."""
+    a = np.asarray(a, np.float64)
+    y_spec = float((_DSF_SPEC_RGB * a) @ REC601)
+    if y_spec <= 0.0:
+        return math.inf
+    y_sun = LIGHT_SUN * float(a @ REC601)
+    return max(0.0, (1.0 + la + BLOOM_THRESHOLD - y_sun) / y_spec)
+
+
 def shade(colour: ForzaColour) -> dict:
     """Palette parameters for one Forza colour: one albedo at every angle (colour 2 = colour 3
     = albedo_for(swatch); the fresnel power and bias then change nothing and are the vanilla
     flat entries' 10 / 0.01), or with a two-tone the facing mix as colour 2 (two_tone_power);
-    under Forza's clear coat (clear_coat)."""
+    under Forza's clear coat (clear_coat), with its broad second specular bounded by ClearDay's
+    0CFF7616 bright-pass saturation ceiling (sheen_knee)."""
     body = body_settings(colour)
     c2 = c3 = swatch_albedo(tuple(colour.rgb))
     power, bias = 10.0, 0.01
@@ -545,13 +559,17 @@ def shade(colour: ForzaColour) -> dict:
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)
         c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing)))
         power, bias = round(two_tone_power(body.get("TwoTonePower", 1.0), body.get("TwoToneBias", 0.0)), 3), 0.0
+    coat = clear_coat(body)
+    sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
+    if coat["g_hSecondSpecularIntensity"] > sheen_cap:
+        coat["g_hSecondSpecularIntensity"] = round(sheen_cap, 4)
     return {
         "g_vec4TintColour1_Alpha": (0.0, 1.0 if colour.metallic else 0.0, 0.0, 1.0),
         "g_vec3TintColour2": c2 + (1.0,),
         "g_vec3TintColour3": c3 + (1.0,),
         "g_fresnelpower": power,
         "g_fresnelbias": bias,
-        **clear_coat(body),
+        **coat,
     }
 
 
