@@ -847,7 +847,14 @@ multi-layer lamp stack natively on the GPU:
        out of the general `Uv1Field` pool (which preserves vehicle-specific chassis, shared trims,
        and unlit `Lights` UV1s bit-for-bit across all 150 hosts), `Uv1Field` indexes host
        non-shared `s9.byte2 > 0` triangles into dedicated `("lamp_p", pair)` / `("lamp",)` groups
-       queried ONLY for vertices with `s9.byte2 > 0` (`lamp=True`).
+       queried ONLY for vertices with `s9.byte2 > 0` (`lamp=True`), and filters those dedicated
+       lamp groups to shatter-bearing host charts whose decoded `00122b6db3fa1227` alpha reaches
+       `< 128` (excluding clean-corner opaque lit charts such as Host 147 `(20, 23)`, Host 195
+       `(11, 14)`, and Host 278 `(21, 24)` where `alpha == 255` throughout; fallback excludes the
+       `u >= 0.92, v <= 0.15` clean corner when `SSIC` is absent). Across the 6 build-check cars,
+       clean-corner exterior optics drop from `1,172 / 3,730` triangles (`436 / 436` on
+       `MAZ_RX7_97` `FORZA_LampCover_LOD1_0`) to **`0 / 3,730`** (`0 / 4,096` vertices) with
+       **`0 / 102,224`** unlit stride-32 UV1 regressions.
      - **v2 GPCH UIDs & capability (`archive.lamp_shaders_v2`):** All 5 custom GPCH UIDs are
        versioned to `0xF024A011..0xF024A015` (v100, distinct from v1 `0xF024A001..0xF024A005`) so
        `inject_ssic_gpchs` and `ssic_optics` always inject v2 even into archives containing v1.
@@ -856,8 +863,8 @@ multi-layer lamp stack natively on the GPU:
        `tools/web-builder/bundle.py`) require `archive.lamp_shaders_v2`.
    - **Verification (confirmed-runtime):**
      - `upvh lint` passes (`0 problem(s)`) on all 6 before/after build-check cars (`BMW_M5_12`, `LAN_037Stradale_82`,
-       `MAZ_RX7_97`, `HOL_1_CommodoreVE_11`, `FER_F50_95`, `AUD_R8GT_11`), with `0 / 117,755` unlit
-       stride-32 UV1 regressions across all 6 cars. `render_compare diff`
+       `MAZ_RX7_97`, `HOL_1_CommodoreVE_11`, `FER_F50_95`, `AUD_R8GT_11`), with `0 / 210,273` raw unlit
+       stride-32 UV1 regressions across all 3 variants (`0 / 102,224` unique unlit keys on full+ext). `render_compare diff`
        (`out/rc/lamp-optics-refl-damage`) reports `6 changed (0 drawn differently, 6 alike)`,
        confirming zero unintended intact-mesh geometry/texture/material regressions while both
        builds share the updated `car_render.py` formulas.

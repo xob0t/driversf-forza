@@ -1871,6 +1871,62 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         self.assertAlmostEqual(hit_scalar[0][0], 0.64, places=5)
         self.assertAlmostEqual(hit_scalar[0][1], 0.35, places=5)
 
+    def test_uv1_field_dedicated_lamp_pool_excludes_clean_lit_charts(self) -> None:
+        """P2: Lit host triangles on clean/opaque decal regions (e.g. (0.98, 0.01) or opaque bumper strip)
+        are excluded from the dedicated lamp shatter pool while preserving the general scratch pool."""
+        from dsfforza.convert.damage.core import Box
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        host_lights_mat = b"\xaa" * 8
+        # Synthetic 64x64 decal alpha: opaque (255) everywhere except shatter cavity around u=0.625..0.6875, v=0.3125..0.4375
+        decal_alpha = np.full((64, 64), 255, dtype=np.uint8)
+        decal_alpha[20:28, 40:44] = 16
+
+        pts = [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],  # 0: clean-corner lit tri on panel (21, 24)
+            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0]],  # 1: opaque non-corner lit tri on panel (21, 24)
+            [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-1.0, 1.0, 0.0]],  # 2: shatter-bearing lit tri on panel (15, 18)
+        ]
+        meta = [
+            (
+                [[[0.98, 0.01]] * 3, [[0.20, 0.02]] * 3, [[0.65, 0.36]] * 3],
+                [(21, 24), (21, 24), (15, 18)],
+                host_lights_mat,
+                True,
+                [True, True, True],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ),
+        ]
+        out_tris, lamp_tris = Uv1Field._build_uv1_tris(pts, meta)
+        self.assertEqual(lamp_tris, {0, 1, 2})
+        box = Box((-2.0, -2.0, -2.0), (2.0, 2.0, 2.0))
+
+        # 1. With decoded decal_alpha: both clean-corner (0) and opaque strip (1) are excluded from lamp pool
+        uvf = Uv1Field(out_tris, box, lamp_tris=lamp_tris, decal_alpha=decal_alpha)
+        self.assertNotIn(("lamp_p", (21, 24)), uvf.groups)
+        self.assertIn(("lamp_p", (15, 18)), uvf.groups)
+        self.assertEqual(uvf.groups[("lamp",)].values, [2])
+
+        # Querying near triangle 0 with lamp=True routes onto shatter-bearing triangle 2 (0.65, 0.36)
+        optics_uid = b"\xfe\x12\x00\x01\x02\x03\x04\x2d"
+        hit = uvf.lookup((0.2, 0.2, 0.0), (21, 24), optics_uid, False, False, (0.0, 0.0, 1.0), None, lamp=True)
+        self.assertAlmostEqual(hit[0][0], 0.65, places=5)
+        self.assertAlmostEqual(hit[0][1], 0.36, places=5)
+
+        # General non-lamp pool still contains all 3 triangles unchanged
+        uvf_base = Uv1Field(out_tris, box)
+        self.assertEqual(
+            uvf.lookup((0.2, 0.2, 0.0), (21, 24), host_lights_mat, True, False, (0.0, 0.0, 1.0), None, lamp=False),
+            uvf_base.lookup((0.2, 0.2, 0.0), (21, 24), host_lights_mat, True, False, (0.0, 0.0, 1.0), None, lamp=False),
+        )
+
+        # 2. Fallback when decal_alpha is None still excludes the clean opaque corner (0.98, 0.01)
+        uvf_fallback = Uv1Field(out_tris, box, lamp_tris=lamp_tris, decal_alpha=None)
+        self.assertNotIn(0, uvf_fallback.groups[("lamp",)].values)
+        self.assertIn(2, uvf_fallback.groups[("lamp",)].values)
+
 
 if __name__ == "__main__":
     unittest.main()
