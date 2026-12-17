@@ -75,6 +75,19 @@ def _canonical(data: bytes, renewed: set, order: dict) -> bytes:
     return bytes(out)
 
 
+def _entry_local(stream, entries, idx: int) -> set:
+    """Host-defined material UIDs for entries[idx] (full, exterior, interior).
+    Reflections stored *_Lights_LOD1 MACOs inside interior (kind 1) on 40 vanilla hosts
+    (e.g. host 195 Ford_RS200_1985, host 139 Audi_R8_V10_2010), so exterior includes it."""
+    e = entries[idx]
+    if e is None:
+        return set()
+    loc = local_materials(stream, e)
+    if idx == 1 and len(entries) > 2 and entries[2] is not None:
+        loc |= local_materials(stream, entries[2])
+    return loc
+
+
 def host_key(stream, entries) -> tuple[str, list]:
     """(cache key, the entries' own UIDs by number) of host_setup over `entries`
     (full, exterior, interior; None for an absent one): per entry, MODL part 0's LODs at
@@ -97,11 +110,11 @@ def host_key(stream, entries) -> tuple[str, list]:
         h.update(tag + len(data).to_bytes(8, "little"))
         h.update(data)
 
-    for e, mask in zip(entries, (4, 2, 64), strict=True):
+    for idx, (e, mask) in enumerate(zip(entries, (4, 2, 64), strict=True)):
         if e is None:
             put(b"-", b"")
             continue
-        local = local_materials(stream, e)
+        local = _entry_local(stream, entries, idx)
         sbbh, buffers = [], {}  # SBBH of each SBMC in DRSP order (load_mesh's); buffer chunks by UID
         for c in child(child(e, "MDXN"), "DRSP").children:
             if c.tag == "SBMC":
@@ -164,11 +177,12 @@ def _swap_uv1(u: Uv1Field | None, swap) -> Uv1Field | None:
 
 
 def _host_compute(stream, full, exterior, interior) -> tuple:
+    entries = (full, exterior, interior)
     full_field = host_field(stream, full, 4)
     ext_field = host_field(stream, exterior, 2) if exterior is not None else full_field
-    for f, vehc, mask in ((full_field, full, 4), (ext_field, exterior, 2)):
+    for idx, (f, vehc, mask) in enumerate(((full_field, full, 4), (ext_field, exterior, 2))):
         if vehc is not None:
-            f.local = local_materials(stream, vehc)
+            f.local = _entry_local(stream, entries, idx)
             f.uv1 = Uv1Field.read(stream, vehc, mask, f.local)
     int_uv1 = None
     if interior is not None:
@@ -200,11 +214,12 @@ def host_setup(stream, full, exterior, interior, cache: Path | bool | None = Tru
         def back(m):
             return uids[m[1]] if isinstance(m, tuple) else m
 
+        entries = (full, exterior, interior)
         fields = []
-        for f, vehc in ((stored[0], full), (stored[1], exterior)):
+        for idx, f in enumerate((stored[0], stored[1])):
             if f is not None:
                 f.uv1 = _swap_uv1(f.uv1, back)
-                f.local = local_materials(stream, vehc)
+                f.local = _entry_local(stream, entries, idx)
             fields.append(f)
         return fields[0], fields[1] if fields[1] is not None else fields[0], _swap_uv1(stored[2], back)
     full_field, ext_field, int_uv1 = _host_compute(stream, full, exterior, interior)

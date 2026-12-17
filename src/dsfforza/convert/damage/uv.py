@@ -9,6 +9,7 @@ import numpy as np
 
 from dsfforza.convert.damage.core import (
     FACING_WEIGHT,
+    PAINT_MATERIALS,
     Box,
     Grid,
     _angles_of,
@@ -17,8 +18,11 @@ from dsfforza.convert.damage.core import (
     _sub,
     load_mesh,
 )
+from dsfforza.convert.dsf_common import SHARED, SHARED_EXTERIOR
 from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child, payload
+
+_SHARED_DECAL_MATS = frozenset(SHARED.values()) | frozenset(SHARED_EXTERIOR.values()) | frozenset(PAINT_MATERIALS)
 
 # --- decal / scratch UVs ------------------------------------------------------------
 #
@@ -268,12 +272,17 @@ class Uv1Field:
                         pos = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
                         uv1 = vm.element_array(vb, e8)[:, 2:4].astype(np.float64)
                         e9 = vb.element(9)
-                        arr9 = vm.element_array(vb, e9)[:, :2] if e9 is not None else None
-                        cached = (pos, uv1, arr9)
+                        if e9 is not None:
+                            s9_all = vm.element_array(vb, e9)
+                            arr9 = s9_all[:, :2]
+                            arr9_light = s9_all[:, 2]
+                        else:
+                            arr9 = arr9_light = None
+                        cached = (pos, uv1, arr9, arr9_light)
                     vb_cache[vb.uid] = cached
                 if cached is False:
                     continue
-                pos, uv1, arr9 = cached
+                pos, uv1, arr9, arr9_light = cached
                 tris = vm.submodel_tris(mesh, sub)
                 if not len(tris):
                     continue
@@ -290,12 +299,18 @@ class Uv1Field:
                 tris_ok = tris[ok]
                 chunks_pts.append(tp[ok])
                 ln_ok = ln[ok]
+                lit_tri = (
+                    (arr9_light[tris_ok] > 0).any(axis=1).tolist()
+                    if (arr9_light is not None and mask in (4, 2) and sub.material not in _SHARED_DECAL_MATS)
+                    else None
+                )
                 meta.append(
                     (
                         uv1[tris_ok].tolist(),
                         arr9[tris_ok[:, 0]].tolist() if arr9 is not None else None,
                         sub.material,
                         sub.material in local_materials,
+                        lit_tri,
                         (cx[ok] / ln_ok).tolist(),
                         (cy[ok] / ln_ok).tolist(),
                         (cz[ok] / ln_ok).tolist(),
@@ -311,37 +326,37 @@ class Uv1Field:
         c_arr = np.array(box.centre, dtype=np.float64)
         hs_arr = np.array(box.size, dtype=np.float64) / 2.0
         norm_pts = ((all_pts - c_arr) / hs_arr).tolist()
+        return Uv1Field(Uv1Field._build_uv1_tris(norm_pts, meta, mask), box)
+
+    @staticmethod
+    def _build_uv1_tris(norm_pts: list, meta: list, mask: int) -> list:
+        # On exterior/full entries (mask 4/2), only host lamp triangles (s9.byte2 > 0 on non-shared
+        # Lights materials) belong in the broken-lamp UV1 pool; non-lamp triangles on Lights carry
+        # the clean texel (0.98, 0.01) and variant hosts may define Lights_LOD1 in another entry.
+        has_any_lit = mask in (4, 2) and any(lt is not None and any(lt) for _, _, _, _, lt, _, _, _ in meta)
         out_tris = []
         offset = 0
-        for uvs_list, s9_list, mat, is_loc, nx, ny, nz in meta:
+        for uvs_list, s9_list, mat, is_loc, lit_tri, nx, ny, nz in meta:
             m = len(uvs_list)
             pts_slice = norm_pts[offset : offset + m]
             offset += m
-            if s9_list is not None:
-                out_tris.extend(
+            keep = lit_tri if (has_any_lit and lit_tri is not None) else None
+            loc_val = True if keep is not None else is_loc
+            s9_iter = s9_list if s9_list is not None else [(0, 0)] * m
+            for i, (p, u, s, x, y, z) in enumerate(zip(pts_slice, uvs_list, s9_iter, nx, ny, nz, strict=True)):
+                if keep is not None and not keep[i]:
+                    continue
+                out_tris.append(
                     (
                         ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
                         [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
                         (s[0], s[1]),
                         mat,
-                        is_loc,
+                        loc_val,
                         (x, y, z),
                     )
-                    for p, u, s, x, y, z in zip(pts_slice, uvs_list, s9_list, nx, ny, nz, strict=True)
                 )
-            else:
-                out_tris.extend(
-                    (
-                        ((p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])),
-                        [(u[0][0], u[0][1]), (u[1][0], u[1][1]), (u[2][0], u[2][1])],
-                        (0, 0),
-                        mat,
-                        is_loc,
-                        (x, y, z),
-                    )
-                    for p, u, x, y, z in zip(pts_slice, uvs_list, nx, ny, nz, strict=True)
-                )
-        return Uv1Field(out_tris, box)
+        return out_tris
 
     def lookup(
         self, q, pair, material: bytes, local: bool, any_panel: bool = False, normal=None, chart: int | None = None
