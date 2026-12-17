@@ -24,14 +24,14 @@ Stages, each skipped when there is nothing to do:
    prebuilt one is used as it is. Every install needs it: its [archive] packages loads
    the cars.
 4. build: src/dsfforza/build/port_batch.py build with --gui --wide-glyphs --id-policy
-   asi --root-limit 3003 --packages (tools/batches/all.txt by default, then the cars of the FM4
+   asi --root-limit 3003 --packages --no-archive (tools/batches/all.txt by default, then the cars of the FM4
    DLC packs under assets/: --fm4-dlc-cars; --no-fm4-dlc leaves them out) into out/build.new, reusing
    every car the last build (out/build), an interrupted one (out/build.partial) or
    --reuse DIR made under the same builder version (the release, or the git commit), with
    the same options, ID and own source (its disc or DLC pack by identity;
    src/dsfforza/build/builder_version.py), so a re-run only converts new or changed cars.
    Without any of those, the earlier build under out/ with the most cars is used. When the build finishes, out/build.new becomes out/build.
-5. pack: the merge into one archive (the in-game tests run it; the install doesn't), lint,
+5. pack: the merge plan (no merged dngvehicles.sp: only the in-game tests use it), lint,
    garage pictures and HUD badges, and one car package per car (<build>/packages/*.dsfcar).
 6. install: the save folder (Documents/Ubisoft/Driver San Francisco/reloaded/savegames)
    is copied to out/save-backups/<time>/, then install_ops installs DriverNGHook, the
@@ -76,6 +76,7 @@ from dsfforza.build.install_display import (
     Reporter,
     Summary,
     make_reporter,
+    pack_done_detail,
     pack_text,
     rel,
     size_text,
@@ -407,12 +408,21 @@ def promote(dirs: BuildDirs) -> Path:
 
 
 def space_needed(cars: int, *, reusing: bool) -> tuple[int, int]:
-    """(bytes on the build drive, bytes on the game drive), roughly: the archive is about
-    0.5 GiB plus 4.2 MiB a car, the garage assets 0.4 MiB a car; a converted car takes about
-    25 MiB more (work/ chunk, sound previews, the extraction cache); the install copies
-    the archive and backs up 0.6 GiB of vanilla files."""
-    build = GIB // 2 + cars * 5 * MIB + (cars * 4 * MIB if reusing else cars * 25 * MIB)
-    game = GIB // 2 + cars * 5 * MIB + 6 * GIB // 10
+    """(bytes on the build drive, bytes on the game drive) for a package build (--no-archive).
+
+    Derived from measured 573-car disc and 721-car disc+DLC builds:
+    - Build drive (no merged dngvehicles.sp): ~80 MiB fixed GUI base (vanilla gui.sp 76 MiB +
+      Fonts.fchunk 4 MiB); every build writes packages/ (5.4-6.0 MiB/car), gui/ (0.25 MiB/car),
+      pack/ (0.16 MiB/car) and manifests (0.05 MiB/car) -> 7 MiB/car freshly written even when
+      reusing hard-linked work/ and sound/. A fresh build (not reusing) also writes work/
+      (5.5-5.8 MiB/car), sound/ (2.8-2.9 MiB/car), and out/cache/ (13.2-13.9 MiB/car extracted
+      cars, 2.2 MiB/car sound banks, ~0.7 MiB/car damage-host cache) -> +26 MiB/car (33 MiB/car).
+    - Game drive: unpacked packages in dsfcars/cars/ (5.4-6.0 MiB/car -> 6 MiB/car) plus ~0.2 GiB
+      headroom for plugin/Lua and legacy dsfcars/generated/ GUI copies on older plugins; vanilla
+      game files are not copied or backed up.
+    """
+    build = GIB // 10 + cars * (7 if reusing else 33) * MIB
+    game = GIB // 5 + cars * 6 * MIB
     return build, game
 
 
@@ -1039,10 +1049,21 @@ class Run:
         """port_batch build's command line for this run: into `staging`, the cars of the lists
         (and the FM4 DLC packs' unless --no-fm4-dlc) and --car, reusing `sources`."""
         args = self.args
-        # The ID policy, root limit and wide glyphs are for the merged archive the build also writes
-        # (the in-game tests run it: tools/wsb/run-series.ps1 -Archives); the car packages
-        # (--packages, <build>/packages/*.dsfcar) get their IDs from the car manager at install.
-        argv = ["build", "--out", str(staging), "--dsf", str(self.vanilla_archive), "--gui", "--packages"]
+        # The car packages (--packages, <build>/packages/*.dsfcar) get their IDs from the car manager
+        # at install and never read a merged dngvehicles.sp (--no-archive skips writing the ~3.4 GiB
+        # archive; port_batch build writes it for in-game tests). --id-policy asi, --root-limit and
+        # --wide-glyphs still govern build IDs (car-store reuse with --roster), root-limit checks and
+        # GUI assets.
+        argv = [
+            "build",
+            "--out",
+            str(staging),
+            "--dsf",
+            str(self.vanilla_archive),
+            "--gui",
+            "--packages",
+            "--no-archive",
+        ]
         argv += ["--id-policy", "asi", "--root-limit", str(ASI_ROOT_LIMIT), "--wide-glyphs"]
         for path in self.lists():
             argv += ["--list", str(path)]
@@ -1086,6 +1107,7 @@ class Run:
         s.reused = sum(1 for m in ok if m in reused)
         s.built = len(ok) - s.reused
         s.archive_bytes = report.get("archive_bytes")
+        s.packages_bytes = packages_bytes(build)
         s.failed = []
         for f in report.get("failed", []):
             log_path = build / "work" / f"{f['media']}.log"
@@ -1232,6 +1254,15 @@ class Run:
         return f"{len(record.get('cars') or [])} cars into {game}"
 
 
+def packages_bytes(build: Path) -> int | None:
+    """Total size of `<build>/packages/*.dsfcar`, or None when there are no packages."""
+    pkg_dir = Path(build) / "packages"
+    if not pkg_dir.is_dir():
+        return None
+    sizes = [p.stat().st_size for p in pkg_dir.glob("*.dsfcar") if p.is_file()]
+    return sum(sizes) if sizes else None
+
+
 def command_name() -> str:
     """This command as the user typed it: install.cmd (the release launcher sets DSFF_LAUNCHER) or uv."""
     return r".\install.cmd" if os.environ.get("DSFF_LAUNCHER") else "uv run dsff install"
@@ -1302,12 +1333,7 @@ def execute(run: Run) -> int:
             if reporter.states["build"][0] == "running":
                 reporter.stage("build", "done", f"{t.converted} converted, {t.reused} reused")
             current = "pack"
-            s = run.summary
-            reporter.stage(
-                "pack",
-                "done",
-                f"{s.in_archive} cars, {size_text(s.archive_bytes)} archive, {s.pack or 'garage pictures, badges'}",
-            )
+            reporter.stage("pack", "done", pack_done_detail(run.summary))
         else:
             reporter.stage("build", "skipped", "--install-only")
             reporter.stage("pack", "skipped", "--install-only")
