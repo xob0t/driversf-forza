@@ -936,14 +936,17 @@ def _check_optics_maco(
         if expected is not None and gp_uid != expected[0]:
             bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: GPCH {gp_uid.hex()} != {expected[0].hex()}")
         rs: dict[str, int] = {}
+        tex_uids: dict[str, bytes] = {}
         for marp in marc.children:
             if marp.tag != "MARP":
                 continue
             p = leaf_bytes(stream, marp)
             ptype = struct.unpack_from("<I", p, 48)[0]
+            pname = p[:32].split(b"\0")[0].decode("latin-1", "replace")
             if ptype in (10, 11):
-                pname = p[:32].split(b"\0")[0].decode("latin-1", "replace")
                 rs[pname] = struct.unpack_from("<I", p, 36)[0]
+            elif ptype == 9:
+                tex_uids[pname] = p[32:40]
         want_src, want_dst, want_cull = expected[1:] if expected is not None else (-1, -1, -1)
         if (
             rs.get("rs_alphablendenable") != 1
@@ -953,8 +956,9 @@ def _check_optics_maco(
             or rs.get("rs_srcblend") != want_src
             or rs.get("rs_destblend") != want_dst
             or rs.get("rs_cullmode") != want_cull
+            or tex_uids.get("g_texDecalNormalMap") != lamp_shaders.SHARED_DECAL_NORMAL_UID
         ):
-            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: {rs}")
+            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: rs={rs} decal={tex_uids.get('g_texDecalNormalMap')}")
     return missing, bad_marps
 
 
@@ -1018,6 +1022,24 @@ def _check_optics_modl(
     return bad
 
 
+def _optics_role(name: str, ls) -> str | None:
+    if name.startswith(ls.MAT_PREFIX_MUL):
+        return "mul"
+    if name.startswith(ls.MAT_PREFIX_REFL):
+        return "refl"
+    if name.startswith(ls.MAT_PREFIX_COVER):
+        return "cover"
+    return None
+
+
+def _check_optics_strides(kind: int, uid_role: dict[bytes, str], sub_by_uid: dict, vb_stride: dict[bytes, int]):
+    return [
+        f"kind {kind} sub {suid.hex()} optics {uid_role[mat_uid]}: stride {vb_stride[sl[0]]} != 32"
+        for suid, (mat_uid, sl) in sub_by_uid.items()
+        if mat_uid in uid_role and sl[0] in vb_stride and vb_stride[sl[0]] != 32
+    ]
+
+
 def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int, bytes], report) -> None:
     """Validate custom FORZA_* lamp-optics MACOs (GPCH bindings, shader-specific MARP states)
     and MODL transparent submodel ordering (0..T-1, T < 16, pass order, twin mul/refl slices)."""
@@ -1035,36 +1057,33 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
         if vehc is None:
             continue
         drsp = child(child(vehc, "MDXN"), "DRSP")
-        has_optics = False
         uid_role: dict[bytes, str] = {}
         sub_by_uid: dict[bytes, tuple[bytes, tuple]] = {}
+        vb_stride: dict[bytes, int] = {}
         for entry in drsp.children:
-            if entry.tag == "SBMC":
+            if entry.tag == "VXCK":
+                vxhd = leaf_bytes(stream, child(entry, "VXHD"))
+                vb_stride[vxhd[0:8]] = struct.unpack_from("<I", vxhd, 12)[0]
+            elif entry.tag == "SBMC":
                 d = leaf_bytes(stream, child(entry, "SBBH"))
                 (base_v,) = struct.unpack_from("<I", d, 0x20)
                 first, count = struct.unpack_from("<II", d, 0x38)
                 sub_by_uid[d[0:8]] = (d[8:16], (d[16:24], d[0x30:0x38], first, count, base_v))
-                continue
-            if entry.tag != "MACO":
-                continue
-            matx = leaf_bytes(stream, child(entry, "MATX")).split(b"\0")[0].decode("latin-1", "replace")
-            name = matx.rsplit("\\", 1)[-1]
-            if not name.startswith((ls.MAT_PREFIX_MUL, ls.MAT_PREFIX_REFL, ls.MAT_PREFIX_COVER)):
-                continue
-            has_optics = True
-            custom_count += 1
-            uid = leaf_bytes(stream, child(entry, "MAHE"))[:8]
-            if name.startswith(ls.MAT_PREFIX_MUL):
-                uid_role[uid] = "mul"
-            elif name.startswith(ls.MAT_PREFIX_REFL):
-                uid_role[uid] = "refl"
-            elif name.startswith(ls.MAT_PREFIX_COVER):
-                uid_role[uid] = "cover"
-            miss, bad = _check_optics_maco(stream, kind, name, entry, gpch_uids, mdid_uids)
-            missing_gpch.extend(miss)
-            bad_marps.extend(bad)
-        if has_optics and kind in modls:
-            bad_modl.extend(_check_optics_modl(kind, modls[kind], uid_role, sub_by_uid))
+            elif entry.tag == "MACO":
+                matx = leaf_bytes(stream, child(entry, "MATX")).split(b"\0")[0].decode("latin-1", "replace")
+                name = matx.rsplit("\\", 1)[-1]
+                role = _optics_role(name, ls)
+                if role is None:
+                    continue
+                custom_count += 1
+                uid_role[leaf_bytes(stream, child(entry, "MAHE"))[:8]] = role
+                miss, bad = _check_optics_maco(stream, kind, name, entry, gpch_uids, mdid_uids)
+                missing_gpch.extend(miss)
+                bad_marps.extend(bad)
+        if uid_role:
+            bad_modl.extend(_check_optics_strides(kind, uid_role, sub_by_uid, vb_stride))
+            if kind in modls:
+                bad_modl.extend(_check_optics_modl(kind, modls[kind], uid_role, sub_by_uid))
 
     if custom_count:
         report(

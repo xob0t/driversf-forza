@@ -133,6 +133,8 @@ void* alloc_exec(size_t n);
 //                     (mod_locale.cpp), removing copied Locale\<lang>\global.fchunk files
 //   hud.fonts         [archive] glyphs_list: virtual media\Fonts.fchunk extra glyph pages and card
 //                     emblem injection (font_virtual.cpp), removing dsfcars\generated\Fonts.fchunk
+//   archive.lamp_shaders_v2  stride-32 lamp-optics GPCHs with s12 crush morph, broken-lamp UV1
+//                     shatter (g_texDecalNormalMap), and exact sqrt-RT pass-1 reflection energy
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap archive.gui_pictures locale.strings hud.fonts"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v2"
 extern const char dsf_capabilities[];

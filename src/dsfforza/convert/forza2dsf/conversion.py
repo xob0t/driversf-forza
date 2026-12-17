@@ -601,6 +601,10 @@ def convert(
             ).assign(payload(stream, child(child(full, "NONR"), "UPVH")))
             if tex_full is not None and lamps.fallback_lenses:
                 tex_full.texturing.drop_native_optics(lamps.fallback_lenses)
+            if tex_full is not None:
+                active_optics = set(tex_full.texturing.optics_mul_map) | set(tex_full.texturing.optics_cov_map)
+                if active_optics:
+                    lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
             report["lights"] = lamps.report()
             tinted = {}
             if tex_full is not None:

@@ -2085,8 +2085,9 @@ def _shade_optics_mul(mat: Material, uv: np.ndarray) -> np.ndarray:
 def _shade_optics_refl(
     mat: Material, n: np.ndarray, ray: np.ndarray, occlusion: np.ndarray, lighting: Lighting
 ) -> np.ndarray:
-    """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat (unsaturated
-    fresnel lerp clamped >= 0 matching Xbox 360 EDRAM 7e3 unsigned-float RT)."""
+    """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat.
+    Forza writes E^2 * k into its sqrt(linear) RT without sqrt(), so linear energy (at B=0)
+    is (E^2 * k)^2 with LDR-clamped envmap and reflectionScaler = 1.0."""
     opt = mat.optics or Optics("refl")
     cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
     p = np.where(
@@ -2096,7 +2097,9 @@ def _shade_optics_refl(
     k = np.maximum(opt.glancing + (opt.direct - opt.glancing) * f, 0.0)
     refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
     lit = np.clip(occlusion * 1.6, 0.0, 1.0)[:, None]
-    return np.maximum(_environment(refl) * lighting.env * k[:, None] * lit, 0.0).astype(np.float32)
+    env_ldr = np.clip(_environment(refl) * lighting.env, 0.0, 1.0)
+    refl_term = env_ldr * k[:, None]
+    return np.maximum((refl_term * refl_term) * lit, 0.0).astype(np.float32)
 
 
 def _shade_optics_cover(
@@ -2136,7 +2139,7 @@ def _shade_optics_cover(
     rdl = np.clip(refl @ light, 0.0, 1.0)
     sp_pow = np.where(rdl > 0.0, np.power(rdl, opt.spec_power), 1.0 if opt.spec_power == 0.0 else 0.0)
     sp = sp_pow * opt.spec_intensity * lighting.key * occ[:, 0]
-    env_lit = np.maximum(_environment(refl) * lighting.env * lit, 0.0)
+    env_lit = np.clip(_environment(refl) * lighting.env, 0.0, 1.0) * lit
     if opt.is_textured:
         # Decoded Forza lights_glass: zero SH ambient (VS leaves H = 0), directional diffuse only.
         lit_base = albedo * gc_rgb * dir_light

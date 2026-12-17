@@ -124,7 +124,7 @@ class TestWebBundle(unittest.TestCase):
                     "lua.bootstrap",
                     "locale.strings",
                     "hud.fonts",
-                    "archive.lamp_shaders",
+                    "archive.lamp_shaders_v2",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
