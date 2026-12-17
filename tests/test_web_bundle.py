@@ -311,6 +311,7 @@ class TestWebBundle(unittest.TestCase):
 
         self.assertIn("workflow_dispatch:", sections["on"])
         self.assertIn('tags: ["v*"]', sections["on"])
+        self.assertNotIn("deploy_pages", text)
         jobs = sections["jobs"]
         for expected in (
             "build-asi:",
@@ -329,8 +330,10 @@ class TestWebBundle(unittest.TestCase):
             "actions/deploy-pages",
             "pages: write",
             "id-token: write",
+            "if: github.ref_type == 'tag'",
         ):
             self.assertIn(expected, jobs)
+        self.assertEqual(jobs.count("if: github.ref_type == 'tag'"), 2)
 
     def test_run_car_mjs_wires_xma_wasm(self) -> None:
         text = RUN_CAR_PATH.read_text(encoding="utf-8")

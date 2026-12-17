@@ -1,19 +1,14 @@
 # Web builder: compile dsfcars.asi (Windows), dsff_accel.so + xma_wasm (Ubuntu/Emscripten 5.0.3),
 # bundle the static site (tools/web-builder/bundle.py --require-all), and deploy to GitHub Pages.
 #   tag v*            -> builds bundle artifact and deploys to GitHub Pages
-#   workflow_dispatch -> builds bundle artifact (set deploy_pages=true to also deploy):
-#                        gh workflow run web-builder.yml --ref <branch> [-f deploy_pages=true]
+#   workflow_dispatch -> builds bundle artifact only (never deploys to GitHub Pages):
+#                        gh workflow run web-builder.yml --ref <branch>
 name: web-builder
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      deploy_pages:
-        description: "Deploy the static web-builder bundle to GitHub Pages"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -129,7 +124,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload GitHub Pages artifact
-        if: github.ref_type == 'tag' || inputs.deploy_pages == true
+        if: github.ref_type == 'tag'
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist/web-builder
@@ -137,7 +132,7 @@ jobs:
   deploy-pages:
     runs-on: ubuntu-latest
     needs: [bundle]
-    if: github.ref_type == 'tag' || inputs.deploy_pages == true
+    if: github.ref_type == 'tag'
     permissions:
       pages: write
       id-token: write
