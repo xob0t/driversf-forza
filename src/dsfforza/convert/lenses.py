@@ -509,7 +509,16 @@ class _Surfaces:
     opaque surfaces (their texel or flat colour). Glass, skipped techniques and tyres
     are not in it (rays pass through them)."""
 
-    def __init__(self, sections, lod: int, atlases: fm.AtlasCache, lens_ids: set, settings: dict):
+    def __init__(
+        self,
+        sections,
+        lod: int,
+        atlases: fm.AtlasCache,
+        lens_ids: set,
+        settings: dict,
+        *,
+        skip_ids: set[int] | frozenset[int] | None = None,
+    ):
         from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
         self.atlases = atlases
@@ -517,7 +526,7 @@ class _Surfaces:
         self.lens_subs = []  # (section, sub, SubMaterial)
         for section in sections:
             for sub in section.subsections:
-                if sub.lod != lod:
+                if sub.lod != lod or (skip_ids and id(sub) in skip_ids):
                     continue
                 m = _resolve(section, sub, atlases)
                 t_idx = sub_tri_array(sub)
@@ -1336,6 +1345,7 @@ def bake(
     filters: np.ndarray | None = None,
     *,
     retry_cache: dict | None = None,
+    skip_ids: set[int] | frozenset[int] | None = None,
 ) -> dict:
     """Bake every lamp glass subsection (id(sub) in lens_ids, Lights atlas: lenses, lamp glass,
     covers; is_glass_technique) of the finest of `lods` over what lies behind it, into atlases'
@@ -1352,7 +1362,7 @@ def bake(
 
     lod = min(lods)
     settings = glass_settings(car_dir)
-    surf = _Surfaces(sections, lod, atlases, lens_ids, settings)
+    surf = _Surfaces(sections, lod, atlases, lens_ids, settings, skip_ids=skip_ids)
     if not surf.lens_subs:
         return {}
     w, h, rgba = atlases.get(fm.LIGHTS)
@@ -1361,7 +1371,7 @@ def bake(
     used = np.zeros((h, w), bool)
     for section in sections:
         for sub in section.subsections:
-            if sub.lod not in lods or id(sub) in lens_ids:
+            if sub.lod not in lods or id(sub) in lens_ids or (skip_ids and id(sub) in skip_ids):
                 continue
             m = _resolve(section, sub, atlases)
             if m.family != fm.LIGHTS or m.kind != "textured" or m.role not in (fm.TEXTURED, fm.TRIM, fm.PAINT):
@@ -1377,6 +1387,7 @@ def bake(
             lod,
             tuple(id(s) for s in sections),
             tuple(id(sub) for _, sub, _ in surf.lens_subs),
+            tuple(sorted(skip_ids)) if skip_ids else (),
             used.tobytes(),
             glow is not None,
             dropped is not None,
@@ -1396,7 +1407,15 @@ def bake(
     lit = _GlowSum(h, w, glow, owners) if glow is not None else None
     report = {}
     samples = [(section, sub, m, _lens_samples(section, sub, m, w, h)) for section, sub, m in surf.lens_subs]
-    scrambled = _scrambled(samples, h, w)
+    scramble_samples = list(samples)
+    if skip_ids:
+        for section in sections:
+            for sub in section.subsections:
+                if sub.lod == lod and id(sub) in skip_ids and is_glass_technique(sub.material):
+                    m = _resolve(section, sub, atlases)
+                    if m.family == fm.LIGHTS and m.kind == "textured":
+                        scramble_samples.append((section, sub, m, _lens_samples(section, sub, m, w, h)))
+    scrambled = _scrambled(scramble_samples, h, w)
     tints = []  # (behind triangles, lens_filter) of the swatch lenses left out
     for section, sub, _m, got in samples:
         if got is None:

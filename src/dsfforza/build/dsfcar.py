@@ -78,7 +78,16 @@ SUFFIX = ".dsfcar"
 # "Telling Lua the plugin is there"); register.lua registers no package car without it.
 # "archive.slots": [archive] vehicle_slots, more vehicle models at once than the vanilla 35
 # (research/traffic.md, "The spool slot limit"); the car manager's traffic budget needs it.
-CAPABILITIES = {"archive.packages", "archive.ids", "archive.redirect_chain", "lua.packages", "archive.slots"}
+# "archive.lamp_shaders": runtime injection of custom lamp-optics GPCH shaders into SSIC
+# (tools/asi/src/ssic_optics.cpp) so .dsfcar packages work on unmodified vanilla dngvehicles.sp.
+CAPABILITIES = {
+    "archive.packages",
+    "archive.ids",
+    "archive.redirect_chain",
+    "lua.packages",
+    "archive.slots",
+    "archive.lamp_shaders",
+}
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
 KEY = re.compile(r"^[a-z0-9]+\.[a-z0-9]+\.[A-Za-z0-9_\-]+$")
@@ -457,6 +466,37 @@ def _load_cached_image(gui, path: Path):
         return None
 
 
+def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
+    """True when any full/exterior VEHC inside `car_sp` references a custom FORZA_* GPCH UID."""
+    from dsfforza.convert import lamp_shaders
+    from dsfforza.formats import chnk
+
+    custom = lamp_shaders.ALL_GPCH_UIDS
+    stream = io.BytesIO(car_sp)
+    for root in chnk.read_chunk(stream).entries:
+        if root.tag != "VEHC":
+            continue
+        mdxn = chnk.child(root, "MDXN", None)
+        if mdxn is None:
+            continue
+        drsp = chnk.child(mdxn, "DRSP", None)
+        if drsp is None:
+            continue
+        for entry in drsp.children:
+            if entry.tag != "MACO":
+                continue
+            for marc in entry.children:
+                if marc.tag != "MARC":
+                    continue
+                marh = chnk.child(marc, "MARH", None)
+                if marh is None:
+                    continue
+                mh = struct.unpack_from("<10I", chnk.leaf_bytes(stream, marh))
+                if mh[0] in lamp_shaders.COLOUR_PASSES and struct.pack("<II", mh[4], mh[5]) in custom:
+                    return True
+    return False
+
+
 def _pack_one_car(
     car: dict,
     t: dict,
@@ -479,6 +519,9 @@ def _pack_one_car(
     model_id = car["spool_id"]
     _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
     bars = (car.get("handling") or {}).get("bars") or {}
+    requires = list(PIPELINE_REQUIRES)
+    if _car_sp_uses_lamp_shaders(car_sp):
+        requires.append("archive.lamp_shaders")
     manifest = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
@@ -494,7 +537,7 @@ def _pack_one_car(
             "maker_group": group,
         },
         "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
-        "requires": list(PIPELINE_REQUIRES),
+        "requires": requires,
         "source": {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]},
     }
     sound_host = (car.get("sound") or {}).get("sound_host")

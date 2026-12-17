@@ -1,0 +1,1170 @@
+"""Offline unit tests for native Forza GPU lamp optics (GPCH shaders, MARP states,
+MODL transparent ordering, SSIC injection, car_render multi-layer shading, upvh lint,
+and release packaging). Runs with zero d3dx9_36.dll or game-asset dependency."""
+
+from __future__ import annotations
+
+import io
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from dsfforza.build import package
+from dsfforza.convert import dsf_materials as dm
+from dsfforza.convert import lamp_shaders as ls
+from dsfforza.convert import lights
+from dsfforza.convert.forza2dsf import entry as f2d_entry
+from dsfforza.formats import carbin, chnk, upvh
+from dsfforza.game import car_render as cr
+
+
+def _leaf(tag: str, data: bytes) -> chnk.Entry:
+    return chnk.Entry(tag, 0, len(data), 1, 2, None, None, payload=data)
+
+
+def _container(tag: str, children: list[chnk.Entry]) -> chnk.Entry:
+    return chnk.Entry(tag, 0, 0, 1, 2, None, children)
+
+
+def _synthetic_ssic() -> tuple[io.BytesIO, chnk.Entry]:
+    """Build a minimal valid SSIC chunk with DRSP[0] (empty GPCH container) and
+    DRSP[4]/MDID (1 dummy UID) for testing inject_ssic_gpchs()."""
+    drsp0 = _container("DRSP", [])
+    drsp1 = _container("DRSP", [])
+    drsp2 = _container("DRSP", [])
+    drsp3 = _container("DRSP", [])
+    mdid_data = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+    drsp4 = _container("DRSP", [_leaf("MDID", mdid_data)])
+    ssic = _container("SSIC", [_container("MDXN", [drsp0, drsp1, drsp2, drsp3, drsp4])])
+    return io.BytesIO(), ssic
+
+
+def _synthetic_modl(n_parts: int = 1, lod_masks: tuple[int, ...] = (4,)) -> bytes:
+    """Minimal host MODL payload with n_parts parts and empty submodel lists."""
+    lod_table_off = 0x10 + n_parts * 0x60
+    header = struct.pack("<4I", n_parts, n_parts * len(lod_masks), lod_table_off, 0)
+    parts = bytearray()
+    lod_table = bytearray()
+    for p in range(n_parts):
+        part_lod_off = lod_table_off + len(lod_table)
+        rec = bytearray(0x60)
+        struct.pack_into("<Q", rec, 0x00, 0x1000 + p)
+        struct.pack_into("<II", rec, 0x48, len(lod_masks), part_lod_off)
+        parts += rec
+        for mask in lod_masks:
+            lod_table += struct.pack("<4I", mask, 0, 0, 0)
+    return bytes(header + parts + lod_table)
+
+
+class TestManifestAndBytecode(unittest.TestCase):
+    def test_manifest_matches_hlsl_and_fxb_blobs(self) -> None:
+        errors = ls.verify_manifest()
+        self.assertEqual(errors, [], f"Shader manifest out of date: {errors}")
+
+    def test_hlsl_edit_without_recompile_fails_manifest_check(self) -> None:
+        altered = dict(ls.HLSL_SOURCES)
+        altered["FORZA_LensMultiply"] = altered["FORZA_LensMultiply"] + "\n// edited\n"
+        with mock.patch.object(ls, "HLSL_SOURCES", altered):
+            errors = ls.verify_manifest()
+        self.assertTrue(
+            any("FORZA_LensMultiply" in e and "HLSL changed" in e for e in errors),
+            f"Expected HLSL mismatch error, got: {errors}",
+        )
+
+    def test_all_five_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
+        for name in ls.SHADER_UIDS:
+            blob = ls.load_gpus(name)
+            self.assertGreater(len(blob), 256, name)
+            self.assertEqual(struct.unpack_from("<I", blob, 0)[0], 0xFEFF0901, f"{name}: bad fx_2_0 magic")
+
+    def test_asi_header_matches_compiled_shaders_byte_for_byte(self) -> None:
+        self.assertTrue(ls.ASI_HEADER_PATH.is_file(), f"missing {ls.ASI_HEADER_PATH}")
+        expected = ls.format_asi_header()
+        actual = ls.ASI_HEADER_PATH.read_text(encoding="utf-8")
+        self.assertEqual(actual, expected, "tools/asi/src/lamp_shaders_data.h is out of sync with shaders/")
+
+    def test_release_package_selects_shader_blobs_and_manifest(self) -> None:
+        shader_files = [f"src/dsfforza/convert/shaders/{name}.fxb" for name in ls.SHADER_UIDS]
+        shader_files.append("src/dsfforza/convert/shaders/manifest.json")
+        selected = package.select([*package.FILES, *shader_files])
+        for sf in shader_files:
+            self.assertIn(sf, selected)
+
+
+class TestForzaOpticsMath(unittest.TestCase):
+    def test_pwl_to_srgb_lut_matches_xenos_transfer(self) -> None:
+        lut = ls.PWL_TO_SRGB_LUT
+        self.assertEqual(len(lut), 256)
+        self.assertEqual(int(lut[0]), 0)
+        self.assertEqual(int(lut[255]), 255)
+        self.assertTrue(np.all(np.diff(lut.astype(np.int32)) >= 0))
+        # Xenos PWLGammaToLinear(16) = 16/1023 = 0.01564 -> sRGB byte round(0.1321*255) = 34
+        self.assertEqual(int(lut[16]), 34)
+
+    def test_dsf_crc32_known_labels(self) -> None:
+        h1 = ls.dsf_crc32("g_texDiffuseMap")
+        h2 = ls.dsf_crc32("g_v4LensFilterScale")
+        self.assertIsInstance(h1, int)
+        self.assertNotEqual(h1, h2)
+        self.assertTrue(0 < h1 <= 0xFFFFFFFF)
+        self.assertEqual(h1, ls.dsf_crc32("g_texDiffuseMap"))
+
+    def test_parse_lamp_settings_handles_malformed_xml_and_typos(self) -> None:
+        xml = """
+        <ShaderSettings>
+          <!-- <detail_glass_red><DarkValues value="0.99"/></detail_glass_red> -->
+          <detail_glass_red>
+            <DarkValues value="0.5"/>
+            <LightsValues value="1.2"/>
+          </detail_glass_red>
+          <detail_glass_clear>
+            <GlassCOlor r="0.5" g="0.5" b="0.5" a="0.6"/>
+          </wrong_closing_tag>
+          <glass>
+            <GlassMaxOpacity value="0.3"/>
+            <GlassColor r="0.1" g="0.1" b="0.1" a="0.07"/>
+          </glass>
+        </ShaderSettings>
+        """
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "ShaderSettings.xml").write_text(xml, encoding="utf-8")
+            parsed = ls.parse_lamp_settings(Path(td))
+        mul_red = ls.lens_mul_spec("detail_glass_red", parsed)
+        self.assertAlmostEqual(mul_red.scale[0], 0.7, places=4)
+        self.assertAlmostEqual(mul_red.bias[0], 0.5, places=4)
+        self.assertEqual(mul_red.scale[1:], (1.0, 1.0))
+        self.assertEqual(mul_red.bias[1:], (0.0, 0.0))
+
+        mul_clr = ls.lens_mul_spec("detail_glass_clear", parsed)
+        self.assertEqual(mul_clr.scale, (1.0, 1.0, 1.0))
+        self.assertAlmostEqual(mul_clr.bias[0], 0.21404, places=4)
+
+        cov = ls.cover_spec("glass", parsed)
+        self.assertFalse(cov.is_textured)
+        self.assertAlmostEqual(cov.glass_w, 0.07, places=4)
+        self.assertAlmostEqual(cov.max_opacity, 0.3, places=4)
+        self.assertEqual(cov.spec_amount, 0.0)
+
+        cov_tex = ls.cover_spec("lights_glass", {})
+        self.assertTrue(cov_tex.is_textured)
+        self.assertAlmostEqual(cov_tex.spec_power, 128.0, places=2)
+        self.assertAlmostEqual(cov_tex.spec_amount, 4.0, places=4)
+
+    def test_parse_lamp_settings_ignores_trailing_block_after_root_close(self) -> None:
+        # Matches DOD_126_ViperGTSR_03/ShaderSettings.xml (trailing <lights_glass> after </ShaderSettings>)
+        xml = """
+        <ShaderSettings>
+          <glass><GlassMaxOpacity value="0.5"/></glass>
+        </ShaderSettings>
+          <lights_glass><GlassMaxOpacity value="0.87"/></lights_glass>
+        """
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "ShaderSettings.xml").write_text(xml, encoding="utf-8")
+            parsed = ls.parse_lamp_settings(Path(td))
+        self.assertIn("glass", parsed)
+        self.assertNotIn("lights_glass", parsed)
+
+    def test_optics_shader_math_no_artificial_clamps_and_premul_cover(self) -> None:
+        # P1.3: FORZA_LensMultiply passes LightValues > 1.5 verbatim (e.g. BMW_M6_13 LightValues=4.0)
+        white = np.ones((4, 4, 4), np.float32)
+        m_mul = cr.Material("optics_mul", white, np.ones(3, np.float32), optics=cr.Optics("mul", scale=(4.0, 1.0, 1.0)))
+        flt = cr._shade_optics_mul(m_mul, np.array([[0.5, 0.5]], np.float32))
+        self.assertAlmostEqual(float(flt[0, 0]), 4.0, places=4)
+
+        # P1.3: FORZA_LensReflect unsaturated Fresnel clamps negative k to 0 (FOR_Explorer_10: -2.9 -> 0)
+        m_refl = cr.Material(
+            "optics_refl",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics("refl", direct=0.1, glancing=0.4, fresnel_scale=11.0, fresnel_power=1.0),
+        )
+        n = np.array([[0.0, 0.0, 1.0]], np.float32)
+        ray = np.array([[0.0, 0.0, -1.0]], np.float32)
+        occ = np.array([1.0], np.float32)
+        out_r = cr._shade_optics_refl(m_refl, n, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertTrue(np.allclose(out_r, 0.0))
+
+        # P1.4: lights_glass multiplies env by tex.rgb (black texel -> 0 RGB) & couples specular into alpha
+        black_tex = np.zeros((4, 4, 4), np.float32)
+        m_lg = cr.Material(
+            "optics_cover",
+            black_tex,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(0.214, 0.214, 0.214, 0.0),
+                paint_scale=1.0,
+                max_opacity=1.0,
+                f0=0.06016,
+                fresnel_scalar=1.0,
+                is_textured=True,
+                spec_power=128.0,
+                spec_intensity=4.0,
+            ),
+        )
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        uv = np.array([[0.5, 0.5]], np.float32)
+        add_lg, through_lg = cr._shade_optics_cover(m_lg, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertTrue(np.allclose(add_lg, 0.0), f"black lights_glass must emit 0 RGB, got {add_lg}")
+        # SpecularAlignment (rdl=1, spec_amount=4) pushes a -> 1.0 so through -> 0.0
+        self.assertAlmostEqual(float(through_lg[0, 0]), 0.0, places=4)
+
+        # P2.3: premultiplied cover output is a^2 * coverRgb (not a*(2-a)*coverRgb)
+        m_g0 = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(1.0, 1.0, 1.0, 0.5),
+                max_opacity=1.0,
+                f0=0.0,
+                fresnel_scalar=0.0,
+                is_textured=False,
+                spec_power=50.0,
+                spec_intensity=0.0,
+            ),
+        )
+        add_half, through_half = cr._shade_optics_cover(m_g0, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertAlmostEqual(float(through_half[0, 0]), 0.25, places=4)
+        # Compare a=0.5 vs a=1.0: premul ratio must equal (0.5)^2 / 1^2 = 0.25 (not 0.75)
+        m_g1 = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(1.0, 1.0, 1.0, 1.0),
+                max_opacity=1.0,
+                f0=0.0,
+                fresnel_scalar=0.0,
+                is_textured=False,
+                spec_power=50.0,
+                spec_intensity=0.0,
+            ),
+        )
+        add_full, _ = cr._shade_optics_cover(m_g1, light, n, uv, ray, occ, cr.LIGHTINGS["day_lit"])
+        self.assertAlmostEqual(float(add_half[0, 0] / add_full[0, 0]), 0.25, places=4)
+
+    def test_is_lamp_cover_glass_separates_cabin_windows(self) -> None:
+        win = set(dm.WINDOW_SECTIONS)
+        self.assertTrue(ls.is_lamp_cover_glass("glassLHL", "glass", win))
+        self.assertTrue(ls.is_lamp_cover_glass("glassRTL", "glass", win))
+        self.assertTrue(ls.is_lamp_cover_glass("lexanRHL", "glass", win))
+        self.assertTrue(ls.is_lamp_cover_glass("headlightL", "glass", win))
+        self.assertFalse(ls.is_lamp_cover_glass("windscreen", "glass", win))
+        self.assertFalse(ls.is_lamp_cover_glass("windowL", "glass", win))
+        self.assertFalse(ls.is_lamp_cover_glass("glassLHL", "window", win))
+
+
+class TestGpchAndSsicInjection(unittest.TestCase):
+    def test_build_gpch_entries_structure(self) -> None:
+        entries = ls.build_gpch_entries()
+        self.assertEqual(set(entries), set(ls.SHADER_UIDS))
+        for name, (uid, gpch) in entries.items():
+            self.assertEqual(len(uid), 8)
+            self.assertEqual(gpch.tag, "GPCH")
+            tags = [c.tag for c in gpch.children]
+            self.assertEqual(tags, ["GPCI", "GPVD", "GPPM", "GPTS", "GPUS"], name)
+            self.assertEqual(gpch.children[0].payload[:8], uid)
+            self.assertEqual(struct.unpack_from("<I", gpch.children[4].payload, 0)[0], 0xFEFF0901)
+
+    def test_inject_ssic_gpchs_is_idempotent(self) -> None:
+        stream, ssic = _synthetic_ssic()
+        added1 = ls.inject_ssic_gpchs(stream, ssic)
+        self.assertEqual(added1, 5)
+        drsp0 = ssic.children[0].children[0]
+        drsp4 = ssic.children[0].children[4]
+        mdid = drsp4.children[0].payload
+        self.assertEqual(len(drsp0.children), 5)
+        self.assertEqual(len(mdid), 6 * 8)  # 1 original + 5 custom
+        uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
+        self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
+
+        added2 = ls.inject_ssic_gpchs(stream, ssic)
+        self.assertEqual(added2, 0)
+        self.assertEqual(len(drsp0.children), 5)
+        self.assertEqual(len(drsp4.children[0].payload), 6 * 8)
+
+
+class TestModlOrderingAndTwins(unittest.TestCase):
+    def test_rebuild_modl_orders_transparent_0_to_t_minus_1(self) -> None:
+        mul_uid = b"\x01\x00\x00\x00\x00\x00\x00\x01"
+        refl_uid = b"\x02\x00\x00\x00\x00\x00\x00\x01"
+        cov_uid = b"\x03\x00\x00\x00\x00\x00\x00\x01"
+        win_uid = dm.GLASS_TEMPLATES[0]
+        op_uid = b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11"
+
+        s_op = f2d_entry.NewSub(b"\x10" * 8, op_uid, 32, 0, 0, 3, flag=0)
+        s_win = f2d_entry.NewSub(b"\x11" * 8, win_uid, 28, 0, 3, 3, flag=7)
+        s_cov = f2d_entry.NewSub(b"\x12" * 8, cov_uid, 32, 0, 6, 3, flag=7)
+        s_mul = f2d_entry.NewSub(b"\x13" * 8, mul_uid, 32, 0, 9, 3, flag=7)
+        s_refl = f2d_entry.NewSub(b"\x14" * 8, refl_uid, 32, 0, 9, 3, flag=7)
+
+        modl = f2d_entry.rebuild_modl(
+            _synthetic_modl(1, (4,)),
+            {0: {4: [s_op, s_win, s_cov, s_mul]}},
+            sub_twins={s_mul.uid: s_refl},
+            optics_order={mul_uid: 0, refl_uid: 1, cov_uid: 2},
+        )
+        cnt, off = struct.unpack_from("<II", modl, 0x10 + 0x48)
+        self.assertEqual(cnt, 1)
+        mask, n_subs, uid_off, extra_off = struct.unpack_from("<4I", modl, off)
+        self.assertEqual(mask, 4)
+        self.assertEqual(n_subs, 5)
+        uids = [modl[uid_off + i * 8 : uid_off + (i + 1) * 8] for i in range(n_subs)]
+        flags = [struct.unpack_from("<I", modl, extra_off + i * 4)[0] for i in range(n_subs)]
+        self.assertEqual(uids, [s_mul.uid, s_refl.uid, s_cov.uid, s_win.uid, s_op.uid])
+        self.assertEqual(flags, [7, 7, 7, 7, 0])
+
+    def test_rebuild_modl_raises_when_transparent_ge_16(self) -> None:
+        cov_uid = b"\x03\x00\x00\x00\x00\x00\x00\x01"
+        subs = [f2d_entry.NewSub(struct.pack("<Q", i + 1), cov_uid, 32, 0, i * 3, 3, flag=7) for i in range(16)]
+        with self.assertRaises(ValueError):
+            f2d_entry.rebuild_modl(
+                _synthetic_modl(1, (4,)),
+                {0: {4: subs}},
+                optics_order={cov_uid: 2},
+            )
+
+
+class TestCarRenderOptics(unittest.TestCase):
+    def test_multilayer_mul_refl_cover_compositing_and_energy_conservation(self) -> None:
+        def quad(z: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            p = np.array(
+                [
+                    [[-0.5, -0.5, z], [0.5, -0.5, z], [0.5, 0.5, z]],
+                    [[-0.5, -0.5, z], [0.5, 0.5, z], [-0.5, 0.5, z]],
+                ],
+                np.float32,
+            )
+            n = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), p.shape).copy()
+            uv = np.array(
+                [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]],
+                np.float32,
+            )
+            ao = np.ones((2, 3), np.float32)
+            return p, n, uv, ao
+
+        p0, n0, u0, a0 = quad(0.0)
+        p1, n1, u1, a1 = quad(0.2)
+        p2, n2, u2, a2 = quad(0.2)  # exact same depth as mul
+        p3, n3, u3, a3 = quad(0.4)
+
+        white_tex = np.ones((4, 4, 4), np.float32)
+        m_opaque = cr.Material(
+            "lights", white_tex, np.ones(3, np.float32), shading=cr.dsf_shading("lights"), emissive=True
+        )
+        m_mul = cr.Material(
+            "optics_mul",
+            white_tex,
+            np.ones(3, np.float32),
+            optics=cr.Optics("mul", scale=(0.5, 0.0, 0.0), bias=(0.0, 0.0, 0.0)),
+        )
+        m_refl = cr.Material(
+            "optics_refl",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics("refl", direct=0.1, glancing=0.4, fresnel_scale=1.0, fresnel_power=5.0),
+        )
+        m_cov = cr.Material(
+            "optics_cover",
+            None,
+            np.ones(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(0.01, 0.01, 0.01, 0.30),
+                max_opacity=1.0,
+                f0=0.31409,
+                fresnel_scalar=0.6,
+                is_textured=False,
+            ),
+        )
+        scene = cr.Scene(
+            np.concatenate([p0, p1, p2, p3]),
+            np.concatenate([n0, n1, n2, n3]),
+            np.concatenate([u0, u1, u2, u3]),
+            np.concatenate([a0, a1, a2, a3]),
+            np.array([0, 0, 1, 1, 2, 2, 3, 3], np.int32),
+            [m_opaque, m_mul, m_refl, m_cov],
+            lamp=np.array([0, 0, -1, -1, -1, -1, -1, -1], np.int32),
+            lamps=[cr.LampInfo(0x18, 6)],
+        )
+        cam = cr.Camera(0.0, 0.0, 0.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        view = cr._View(scene, cam, 32, 32)
+        frame = cr.rasterize(scene, view)
+        center = 16 * 32 + 16
+        center_mats = []
+        for on, gtri in frame.layers:
+            idx = np.flatnonzero(on == center)
+            if len(idx):
+                center_mats.append(int(scene.mat[gtri[idx[0]]]))
+        self.assertEqual(center_mats, [3, 2, 1])
+
+        lt = cr.LIGHTINGS["day_lit"]
+        lamp_rgb = cr.dsf_lamp_rgb(scene.lamps, lt)
+        c_lit, _ = cr.shade(scene, frame, lt, lamp_rgb, shadow=False)
+        c_off, _ = cr.shade(scene, frame, lt, None, shadow=False)
+        delta_r = float(c_lit[center, 0] - c_off[center, 0])
+        a_cov = min(0.30 + 0.6 * 0.31409, 1.0)
+        expected = float(lamp_rgb[0, 0]) * 0.5 * (1.0 - a_cov) ** 2
+        self.assertAlmostEqual(delta_r, expected, places=3)
+
+    def test_rasterize_respects_exact_modl_trans_order(self) -> None:
+        """MODL extra=0x7 submodels composite in exact archive order 0..T-1 regardless of Z."""
+
+        def quad(z: float):
+            p = np.array(
+                [
+                    [[-0.5, -0.5, z], [0.5, -0.5, z], [0.5, 0.5, z]],
+                    [[-0.5, -0.5, z], [0.5, 0.5, z], [-0.5, 0.5, z]],
+                ],
+                np.float32,
+            )
+            n = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), p.shape).copy()
+            uv = np.zeros((2, 3, 2), np.float32)
+            ao = np.ones((2, 3), np.float32)
+            return p, n, uv, ao
+
+        # Deliberately put trans_order=0 (mul) closer than trans_order=2 (cover) to prove
+        # exact archive submodel order overrides depth sorting.
+        p_op, n_op, u_op, a_op = quad(0.0)
+        p_m0, n_m0, u_m0, a_m0 = quad(0.5)
+        p_m1, n_m1, u_m1, a_m1 = quad(0.3)
+        p_m2, n_m2, u_m2, a_m2 = quad(0.2)
+        mats = [
+            cr.Material("lights", None, np.ones(3, np.float32), emissive=True),
+            cr.Material("optics_mul", None, np.ones(3, np.float32), optics=cr.Optics("mul")),
+            cr.Material("optics_refl", None, np.ones(3, np.float32), optics=cr.Optics("refl")),
+            cr.Material("optics_cover", None, np.ones(3, np.float32), optics=cr.Optics("cover")),
+        ]
+        scene = cr.Scene(
+            np.concatenate([p_op, p_m0, p_m1, p_m2]),
+            np.concatenate([n_op, n_m0, n_m1, n_m2]),
+            np.concatenate([u_op, u_m0, u_m1, u_m2]),
+            np.concatenate([a_op, a_m0, a_m1, a_m2]),
+            np.array([0, 0, 1, 1, 2, 2, 3, 3], np.int32),
+            mats,
+            trans_order=np.array([-1, -1, 0, 0, 1, 1, 2, 2], np.int32),
+        )
+        cam = cr.Camera(0.0, 0.0, 0.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        frame = cr.rasterize(scene, cr._View(scene, cam, 16, 16))
+        center = 8 * 16 + 8
+        # frame.layers is stored last-drawn-first (reversed by shade()), so [3, 2, 1] -> draws 0, 1, 2
+        got = [
+            int(scene.mat[gtri[np.flatnonzero(on == center)[0]]]) for on, gtri in frame.layers if (on == center).any()
+        ]
+        self.assertEqual(got, [3, 2, 1])
+
+
+class TestLampPlanNativeFallback(unittest.TestCase):
+    @staticmethod
+    def _make_section(name: str, subs_spec: list[tuple[str, int, tuple[float, float, float]]]) -> carbin.Section:
+        verts: list[carbin.Vertex] = []
+        subs: list[carbin.SubSection] = []
+        for mat, lod, (x, y, z) in subs_spec:
+            base = len(verts)
+            for dx, dy in ((-0.05, -0.05), (0.05, -0.05), (0.0, 0.05)):
+                verts.append(carbin.Vertex((x + dx, y + dy, z), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0, -1.0)))
+            subs.append(carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), [base, base + 1, base + 2]))
+        return carbin.Section(
+            name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), lod_vertices=verts, subsections=subs
+        )
+
+    def test_unused_lod2_lens_does_not_suppress_lod1_reflector_headlamp(self) -> None:
+        """P1.2: CHE_3_CorvetteC5R_04 / MER_CLKGTR_98 pattern — LOD2 clear lens is outside
+        drawn_lods {1,3,4,5}; LOD1 reflector behind native LOD1 cover must still light HEAD."""
+        sec = self._make_section(
+            "headlightL",
+            [
+                ("detail_glass_clear", 1, (0.6, 0.5, -2.0)),
+                ("detail_glass_clear", 2, (0.6, 0.5, -2.0)),  # unused LOD2!
+                ("textured_reflector", 1, (0.6, 0.5, -1.9)),
+            ],
+        )
+
+        class _Place:
+            def point(self, p):
+                return (p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (n[0], n[1], -n[2])
+
+        native = frozenset({id(sec.subsections[0])})  # only drawn LOD1 lens is native
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
+        lod1_head = [
+            k for (sid, _), k in plan.tri_lamp.items() if sid == id(sec.subsections[2]) and k[0] == lights.HEAD
+        ]
+        self.assertEqual(len(lod1_head), 1)
+        self.assertEqual(plan.fallback_lenses, set())
+
+    def test_cover_only_headlamp_falls_back_instead_of_losing_lamp(self) -> None:
+        """P1.2: MIT_HKS_06 pattern — cover-only headlamp with zero opaque backing preserves
+        the lamp and reports the cover in plan.fallback_lenses."""
+        sec = self._make_section("headlightL", [("glass", 1, (0.6, 0.5, -2.0))])
+
+        class _Place:
+            def point(self, p):
+                return (p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (n[0], n[1], -n[2])
+
+        native = frozenset({id(sec.subsections[0])})
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
+        self.assertIn((id(sec.subsections[0]), 0), plan.tri_lamp)
+        self.assertIn(id(sec.subsections[0]), plan.fallback_lenses)
+
+
+class TestUpvhOpticsLint(unittest.TestCase):
+    def _make_maco(
+        self,
+        name: str,
+        gp_uid: bytes,
+        mahe_uid: bytes,
+        *,
+        src_blend: int = ls.RS_BLEND_DESTCOLOR,
+        dst_blend: int = ls.RS_BLEND_ZERO,
+        zwrite: int = 0,
+    ) -> chnk.Entry:
+        def rs(pname: str, val: int, ptype: int = 11) -> chnk.Entry:
+            buf = bytearray(56)
+            nb = pname.encode("latin-1")[:31]
+            buf[: len(nb)] = nb
+            struct.pack_into("<I", buf, 36, val)
+            struct.pack_into("<I", buf, 48, ptype)
+            return _leaf("MARP", bytes(buf))
+
+        mahe = _leaf("MAHE", mahe_uid + bytes(8))
+        matx = _leaf("MATX", name.encode("latin-1") + b"\0")
+        marh_data = bytearray(40)
+        struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+        marh_data[16:24] = gp_uid
+        marh = _leaf("MARH", bytes(marh_data))
+        marps = [
+            rs("rs_alphablendenable", 1),
+            rs("rs_srcblend", src_blend),
+            rs("rs_destblend", dst_blend),
+            rs("rs_blendfunction", ls.RS_BLENDOP_ADD),
+            rs("rs_cullmode", ls.RS_CULL_CW),
+            rs("rs_zwriteenable", zwrite),
+            rs("SortMode", 1, ptype=10),
+        ]
+        marc = _container("MARC", [marh, *marps])
+        return _container("MACO", [mahe, matx, marc])
+
+    def test_lint_lamp_optics_pass_and_failures(self) -> None:
+        stream, ssic = _synthetic_ssic()
+        ls.inject_ssic_gpchs(stream, ssic)
+
+        mul_mat_uid = b"\x11\x00\x00\x00\x00\x00\x00\x01"
+        refl_mat_uid = b"\x22\x00\x00\x00\x00\x00\x00\x01"
+        cov_mat_uid = b"\x33\x00\x00\x00\x00\x00\x00\x01"
+        op_mat_uid = b"\x44\x00\x00\x00\x00\x00\x00\x01"
+
+        def build_modl_and_sbmcs(subs: list[tuple[bytes, int, int]]) -> tuple[bytes, list[chnk.Entry]]:
+            """subs: [(mat_uid, first_index, extra_flag)]"""
+            n = len(subs)
+            lod_off = 0x70
+            uid_off = 0x80
+            ext_off = uid_off + n * 8
+            buf = bytearray(ext_off + n * 4)
+            struct.pack_into("<I", buf, 0, 1)
+            struct.pack_into("<II", buf, 0x10 + 0x48, 1, lod_off)
+            struct.pack_into("<4I", buf, lod_off, 4, n, uid_off, ext_off)
+            sbmcs: list[chnk.Entry] = []
+            for i, (muid, first_idx, fl) in enumerate(subs):
+                suid = struct.pack("<Q", i + 1)
+                struct.pack_into("<8s", buf, uid_off + i * 8, suid)
+                struct.pack_into("<I", buf, ext_off + i * 4, fl)
+                sbbh = bytearray(0x40)
+                sbbh[0:8] = suid
+                sbbh[8:16] = muid
+                sbbh[16:24] = b"\xaa" * 8
+                struct.pack_into("<I", sbbh, 0x20, 0)
+                sbbh[0x30:0x38] = b"\xbb" * 8
+                struct.pack_into("<II", sbbh, 0x38, first_idx, 3)
+                sbmcs.append(_container("SBMC", [_leaf("SBBH", bytes(sbbh))]))
+            return bytes(buf), sbmcs
+
+        def run_lint(maco_list: list[chnk.Entry], subs: list[tuple[bytes, int, int]]) -> list[tuple[bool, str]]:
+            modl_b, sbmcs = build_modl_and_sbmcs(subs)
+            vehc = _container("VEHC", [_container("MDXN", [_container("DRSP", [*maco_list, *sbmcs])])])
+            ctx = upvh.LintContext(stream, [ssic])
+            rows: list[tuple[bool, str]] = []
+            upvh._lint_lamp_optics(ctx, {0: vehc}, {0: modl_b}, lambda ok, msg: rows.append((ok, msg)))
+            return rows
+
+        m_mul = self._make_maco("R:\\FORZA_LensMultiply_0.matxml", ls.UID_LENS_MUL, mul_mat_uid)
+        m_refl = self._make_maco(
+            "R:\\FORZA_LensReflect_0.matxml",
+            ls.UID_LENS_REFL_FULL,
+            refl_mat_uid,
+            src_blend=ls.RS_BLEND_ONE,
+            dst_blend=ls.RS_BLEND_ONE,
+        )
+        m_cov = self._make_maco(
+            "R:\\FORZA_LampCover_0.matxml",
+            ls.UID_LAMP_COVER_FULL,
+            cov_mat_uid,
+            src_blend=ls.RS_BLEND_ONE,
+            dst_blend=ls.RS_BLEND_INVSRCALPHA,
+        )
+        ok_rows = run_lint(
+            [m_mul, m_refl, m_cov],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 0, 7), (cov_mat_uid, 3, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertEqual(len(ok_rows), 3)
+        self.assertTrue(all(ok for ok, _ in ok_rows), ok_rows)
+
+        # Missing GPCH UID
+        bad_gpch = run_lint(
+            [self._make_maco("R:\\FORZA_LensMultiply_0.matxml", b"\xde\xad\xbe\xef\x00\x00\x00\x00", mul_mat_uid)],
+            [(mul_mat_uid, 0, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_gpch[0][0])
+
+        # Wrong blend enum for FORZA_LampCover (SRCALPHA instead of ONE premul)
+        bad_blend = run_lint(
+            [
+                self._make_maco(
+                    "R:\\FORZA_LampCover_0.matxml",
+                    ls.UID_LAMP_COVER_FULL,
+                    cov_mat_uid,
+                    src_blend=ls.RS_BLEND_SRCALPHA,
+                    dst_blend=ls.RS_BLEND_INVSRCALPHA,
+                )
+            ],
+            [(cov_mat_uid, 3, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_blend[1][0])
+
+        # Out-of-order transparent pass ranks (refl before mul)
+        bad_rank = run_lint(
+            [m_mul, m_refl],
+            [(refl_mat_uid, 0, 7), (mul_mat_uid, 0, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_rank[2][0])
+
+        # Mismatched twin mul/refl slices
+        bad_twin = run_lint(
+            [m_mul, m_refl],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 9, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_twin[2][0])
+
+        # Too many transparent submodels (>= 16)
+        bad_t = run_lint([m_cov], [(cov_mat_uid, i * 3, 7) for i in range(16)] + [(op_mat_uid, 99, 0)])
+        self.assertFalse(bad_t[2][0])
+
+        # P2.3: All-flag-5 optics submodels rejected
+        bad_all5 = run_lint(
+            [m_mul, m_refl],
+            [(mul_mat_uid, 0, 5), (refl_mat_uid, 0, 5), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_all5[2][0])
+
+        # P2.3: Flag-5 cover alongside flag-7 mul/refl rejected
+        bad_cov5 = run_lint(
+            [m_mul, m_refl, m_cov],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 0, 7), (cov_mat_uid, 3, 5), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_cov5[2][0])
+
+        # P2.3: Duplicated refl twins sharing one mul slice rejected (must be 1-to-1 bijection)
+        bad_dup_refl = run_lint(
+            [m_mul, m_refl],
+            [(mul_mat_uid, 0, 7), (refl_mat_uid, 0, 7), (refl_mat_uid, 0, 7), (op_mat_uid, 6, 0)],
+        )
+        self.assertFalse(bad_dup_refl[2][0])
+
+
+class TestReviewFixes(unittest.TestCase):
+    def test_dsfcar_requires_lamp_shaders_and_check_plugin(self) -> None:
+        """P1.1: car.sp referencing FORZA_* GPCH requires archive.lamp_shaders; check_plugin enforces it."""
+        import tempfile
+
+        from dsfforza.build import car_manager, dsfcar
+
+        def make_car_sp(gp_uid: bytes) -> bytes:
+            marh_data = bytearray(40)
+            struct.pack_into("<I", marh_data, 0, next(iter(ls.COLOUR_PASSES)))
+            marh_data[16:24] = gp_uid
+            marc = _container("MARC", [_leaf("MARH", bytes(marh_data))])
+            maco = _container("MACO", [marc])
+            vehc = _container("VEHC", [_container("MDXN", [_container("DRSP", [maco])])])
+            root = _container("ROOT", [vehc])
+            out = io.BytesIO()
+            chnk.write_chunk(out, None, root.children)
+            return out.getvalue()
+
+        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LENS_MUL)))
+        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_COVER_FULL)))
+        self.assertFalse(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(b"\x01\x02\x03\x04\x05\x06\x07\x08")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_asi = Path(tmp) / "old.asi"
+            old_asi.write_bytes(b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0")
+            with self.assertRaises(SystemExit) as ctx:
+                car_manager.check_plugin(old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders"], "test")
+            self.assertIn("archive.lamp_shaders", str(ctx.exception))
+
+            new_asi = Path(tmp) / "new.asi"
+            new_asi.write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\0"
+            )
+            car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders"], "test")
+
+    def test_cover_diffuse_matches_decoded_forza_equations(self) -> None:
+        """P1.3: Plain glass uses GlassColor*(0.4 + 0.6*hl) (no ambient/sun colour); lights_glass has zero ambient."""
+        n = np.array([[0.0, 0.0, 1.0]], np.float32)
+        ray = np.array([[0.0, 0.0, -1.0]], np.float32)
+        light = np.array([0.0, 0.0, 1.0], np.float32)  # hl = 1.0
+        uv = np.array([[0.5, 0.5]], np.float32)
+        occ = np.array([1.0], np.float32)
+        lit_lo = cr.Lighting(key=0.5, ambient=0.0, env=0.0)
+        lit_hi = cr.Lighting(key=2.0, ambient=5.0, env=0.0)
+
+        # Plain glass: diffuse = GlassColor * (0.4 + 0.6 * hl) = GlassColor * 1.0, invariant to ambient/key
+        opt_plain = cr.Optics(
+            "cover",
+            is_textured=False,
+            glass_color=(0.2, 0.1, 0.05, 0.5),
+            f0=0.0,
+            fresnel_scalar=0.0,
+            max_opacity=1.0,
+            spec_intensity=0.0,
+        )
+        m_plain = cr.Material("optics_cover", None, np.ones(3, np.float32), optics=opt_plain)
+        add_lo, _ = cr._shade_optics_cover(m_plain, light, n, uv, ray, occ, lit_lo)
+        add_hi, _ = cr._shade_optics_cover(m_plain, light, n, uv, ray, occ, lit_hi)
+        np.testing.assert_allclose(add_lo, add_hi, atol=1e-6)
+        # At a = 0.5, premul add = a^2 * GlassColor * (0.4 + 0.6 * 1.0) = 0.25 * (0.2, 0.1, 0.05)
+        np.testing.assert_allclose(add_lo[0], [0.05, 0.025, 0.0125], atol=1e-5)
+
+        # Textured lights_glass: zero SH ambient (invariant to ambient when key is fixed)
+        tex = np.full((2, 2, 4), [255, 128, 64, 255], np.uint8)
+        opt_tex = cr.Optics(
+            "cover",
+            is_textured=True,
+            paint_scale=1.0,
+            glass_color=(1.0, 1.0, 1.0, 0.5),
+            f0=0.0,
+            fresnel_scalar=0.0,
+            max_opacity=1.0,
+            spec_intensity=0.0,
+        )
+        m_tex = cr.Material("optics_cover", tex, np.ones(3, np.float32), optics=opt_tex)
+        t_amb0, _ = cr._shade_optics_cover(m_tex, light, n, uv, ray, occ, cr.Lighting(key=1.0, ambient=0.0, env=0.0))
+        t_amb9, _ = cr._shade_optics_cover(m_tex, light, n, uv, ray, occ, cr.Lighting(key=1.0, ambient=9.0, env=0.0))
+        np.testing.assert_allclose(t_amb0, t_amb9, atol=1e-6)
+
+    def test_peel_modl_ordered_keeps_all_overlapping_fragments_in_submodel(self) -> None:
+        """P2.2: Overlapping front-facing triangles within one trans_order submodel are all composited."""
+        gk = np.array([10, 10, 10, 20], np.int32)
+        gw = np.array([0.8, 0.7, 0.6, 0.9], np.float32)
+        gt = np.array([2, 5, 8, 3], np.int32)
+        gord = np.array([0, 0, 0, 0], np.int32)
+        layers = cr._peel_modl_ordered(gord, gk, gw, gt, size=64, layers=4)
+        # All 3 fragments on pixel 10 survive (reversed so shade() draws tri 2, then 5, then 8)
+        got_p10 = [int(gtri[np.flatnonzero(on == 10)[0]]) for on, gtri in reversed(layers) if (on == 10).any()]
+        self.assertEqual(got_p10, [2, 5, 8])
+
+    def test_native_lens_filter_grid_accumulates_overlapping_layers(self) -> None:
+        """P2.2: Two overlapping front-facing multiply lenses on the same pixel multiply together."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        # Solid grey texel whose PWL linear value is ~0.5 -> two layers should give ~0.25
+        # Byte 186 in PWL: (4*186 - 256)/1023 = 488/1023 = 0.47703
+        raw = bytes([186, 186, 186, 255] * 4)
+
+        class _Atlases:
+            def get(self, _fam):
+                return (2, 2, raw)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        # Rear (+z) front-facing CCW triangles: area > 0
+        tri1 = [(0.0, 0.0, 2.0), (0.1, 0.0, 2.0), (0.0, 0.1, 2.0)]
+        tri2 = [(0.0, 0.0, 2.1), (0.1, 0.0, 2.1), (0.0, 0.1, 2.1)]
+        uvs = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
+        t.native_lens_tris = [(1, tri1, uvs, 0, 100), (1, tri2, uvs, 0, 101)]
+        H, W = 32, 32
+        hit = np.ones((H, W), dtype=bool)
+        depth_opaque = np.full((H, W), 1.5, dtype=np.float64)
+        view = ((np.zeros(1, int), np.zeros(1, int)), hit, (0.0, 0.0), dm.VISIBLE_STEP, depth_opaque)
+        got = t._native_lens_filter_grid(view, front=False)
+        self.assertIsNotNone(got)
+        grid_flt, covered = got
+        self.assertTrue(covered[2, 2])
+        expected_one = float(dm._pwl_lin_lut()[186])
+        np.testing.assert_allclose(grid_flt[2, 2, 0], expected_one**2, atol=1e-6)
+
+    def test_drop_native_optics_routes_fallback_back_to_lights_with_glow(self) -> None:
+        """P1.2: Reverted detail_glass_red fallback moves from LIGHTS_RAW back to LIGHTS with non-zero glow alpha."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        # Left half of 8x8 LIGHTS atlas: detail_glass_red lens (red, raw alpha=0)
+        # Right half of 8x8 LIGHTS atlas: fogred backing lamp (red, glow alpha=180)
+        arr = np.zeros((8, 8, 4), dtype=np.uint8)
+        arr[:, :4] = [200, 10, 10, 0]
+        arr[:, 4:] = [240, 20, 20, 180]
+        lights_buf = bytearray(arr.tobytes())
+        raw_buf = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, fam):
+                return (8, 8, raw_buf if fam == fm.LIGHTS_RAW else lights_buf)
+
+        verts = [
+            # Fallback detail_glass_red at z = 2.0 (UV in left half [0..0.45])
+            carbin.Vertex((0.0, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
+            # Backing fogred at z = 1.98 behind it (UV in right half [0.55..0.95])
+            carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
+            # Sibling native detail_glass_red on its own bottom-left UV patch (like NIS_GTR_12 tails)
+            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.55), (0.05, 0.55), (0.0, 0.0, 1.0)),
+            carbin.Vertex((1.0, 0.0, 2.0), (0.45, 0.55), (0.45, 0.55), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.95), (0.05, 0.95), (0.0, 0.0, 1.0)),
+        ]
+        sub_fb = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+        sub_bg = carbin.SubSection("fogred", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
+        sub_nat = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [6, 7, 8])
+        sec = carbin.Section(
+            "bumperRa",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=verts,
+            subsections=[sub_fb, sub_bg, sub_nat],
+        )
+
+        t = dm.Texturing(Path(), size=(64, 64), native_optics=True, bake_lenses=True, gloss_enabled=False)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t.weights = {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
+        t._plan_body = [sec]
+        t._plan_lods = {1}
+        m_fb = fm.SubMaterial(
+            role=fm.TEXTURED,
+            technique="detail_glass_red",
+            family=fm.LIGHTS_RAW,
+            kind="textured",
+            uv_transform=(0.0, 1.0, 0.0, 1.0),
+            bounds=(0.0, 0.0, 1.0, 1.0),
+        )
+        m_nat = fm.SubMaterial(
+            role=fm.TEXTURED,
+            technique="detail_glass_red",
+            family=fm.LIGHTS_RAW,
+            kind="textured",
+            uv_transform=(0.0, 1.0, 0.0, 1.0),
+            bounds=(0.0, 0.0, 1.0, 1.0),
+        )
+        t.resolved[(id(sec), id(sub_fb))] = m_fb
+        t.resolved[(id(sec), id(sub_nat))] = m_nat
+        t.planned[id(sub_fb)] = (sub_fb, m_fb)
+        t.planned[id(sub_nat)] = (sub_nat, m_nat)
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        t.optics_mul_map = {id(sub_fb): 0, id(sub_nat): 0}
+        t.optics_sub_info = {id(sub_fb): (sec.name, sub_fb.material), id(sub_nat): (sec.name, sub_nat.material)}
+        t.atlas_subs = {id(sub_fb), id(sub_nat)}
+        tri_uv_fb = [(0.05, 0.05), (0.45, 0.05), (0.05, 0.45)]
+        tri_uv_nat = [(0.05, 0.55), (0.45, 0.55), (0.05, 0.95)]
+        t.native_lens_tris = [
+            (1, [verts[0].position, verts[1].position, verts[2].position], tri_uv_fb, 0, id(sub_fb)),
+            (1, [verts[6].position, verts[7].position, verts[8].position], tri_uv_nat, 0, id(sub_nat)),
+        ]
+        tris = {fm.LIGHTS: [], fm.LIGHTS_RAW: [tri_uv_fb, tri_uv_nat]}
+        keys = {fm.LIGHTS: [], fm.LIGHTS_RAW: [(id(sub_fb), 0), (id(sub_nat), 0)]}
+        tested = {fm.LIGHTS: [], fm.LIGHTS_RAW: [False, False]}
+        t._layout(tris, keys, tested, [], None)
+        t._plan_layout_state = (tris, keys, tested, [], None)
+
+        t.drop_native_optics({id(sub_fb)})
+        self.assertEqual(t.submaterial(sec, sub_fb).family, fm.LIGHTS)
+        self.assertEqual(t.material(sec, sub_fb), dm.LIGHTS_MAT)
+        self.assertEqual(t.submaterial(sec, sub_nat).family, fm.LIGHTS_RAW)
+        self.assertEqual(len(t.lamp_tris), 1)
+        self.assertTrue(len(t.regions[fm.LIGHTS]) > 0)
+        atlas = np.frombuffer(bytes(t.render()), np.uint8).reshape(64, 64, 4)
+        r = t.regions[fm.LIGHTS][0]
+        block = atlas[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]]
+        self.assertGreater(float(block[..., 3].mean()), 0.0)
+
+    def test_top_left_fill_rule_4x4_quad_both_rasterizers(self) -> None:
+        """P2: Shared diagonal edge of a 4x4 quad emits exactly 16 fragments (zero double-counting)."""
+        from dsfforza.convert import dsf_materials as dm
+
+        sx = np.array([[0.0, 0.0, 4.0], [0.0, 4.0, 4.0]])
+        sy = np.array([[0.0, 4.0, 4.0], [0.0, 4.0, 0.0]])
+        sw = np.ones((2, 3))
+        k, _, _ = cr._fragments(sx, sy, sw, 4, 4, top_left=True)
+        self.assertEqual(len(k), 16)
+        self.assertEqual(len(np.unique(k)), 16)
+
+        step = dm.VISIBLE_STEP
+        pos = np.array(
+            [
+                [[0.0, 0.0, 1.0], [4 * step, 0.0, 1.0], [4 * step, 4 * step, 1.0]],
+                [[0.0, 0.0, 1.0], [4 * step, 4 * step, 1.0], [0.0, 4 * step, 1.0]],
+            ]
+        )
+        s, _, _, _ = dm._zbuffer_fragments(pos, np.zeros((2, 3, 2)), 0.0, 0.0, 4, 4, cull_sign=1)
+        self.assertEqual(len(s), 16)
+        self.assertEqual(len(np.unique(s)), 16)
+
+    def test_car_render_optics_culling_uses_projected_winding(self) -> None:
+        """P2: Optics D3DCULL_CW culls by screen-space projected winding even if vertex normals face camera."""
+        # Two optics triangles at z=0 facing camera at +z; tri 0 is CCW (front), tri 1 is CW (back),
+        # while BOTH carry vertex normals pointing toward the camera (+z).
+        pos = np.array(
+            [
+                [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]],  # CCW in world -> area < 0 in Y-down
+                [[-0.5, -0.5, 0.0], [0.0, 0.5, 0.0], [0.5, -0.5, 0.0]],  # CW in world -> area > 0 (culled!)
+            ],
+            dtype=np.float32,
+        )
+        nrm = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (2, 3, 1))
+        uv = np.zeros((2, 3, 2), np.float32)
+        ao = np.ones((2, 3), np.float32)
+        opt = cr.Optics("mul", scale=(0.5, 0.5, 0.5), bias=(0.0, 0.0, 0.0))
+        tex = np.full((2, 2, 4), 255, np.uint8)
+        mat = cr.Material("optics_mul", tex, np.ones(3, np.float32), optics=opt)
+        scene = cr.Scene(
+            pos,
+            nrm,
+            uv,
+            ao,
+            np.array([0, 0], np.int32),
+            [mat],
+            trans_order=np.array([0, 0], np.int32),
+        )
+        cam = cr.Camera(0.0, 0.0, 0.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        frame = cr.rasterize(scene, cr._View(scene, cam, 32, 32))
+        emitted_tris = set()
+        for _, gtri in frame.layers:
+            emitted_tris.update(gtri.tolist())
+        self.assertEqual(emitted_tris, {0})
+
+    def test_fallback_bake_preserves_scrambled_shared_texels_with_skip_ids(self) -> None:
+        """P1: lenses.bake(..., skip_ids=...) preserves raw alpha on texels shared with a skipped native lens."""
+        from dsfforza.convert import lenses
+
+        # 8x8 LIGHTS atlas: fallback lens has raw alpha=218; opaque backing has alpha=0.
+        arr = np.zeros((8, 8, 4), dtype=np.uint8)
+        arr[:, :4] = [180, 180, 180, 218]
+        arr[:, 4:] = [20, 20, 20, 0]
+        lights_buf = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (8, 8, lights_buf)
+
+        # Fallback lens covers [0..0.45] at z=2.0; skipped native lens shares [0..0.2] far away at x=0.8.
+        verts = [
+            carbin.Vertex((0.0, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((1.0, 0.0, 2.0), (0.20, 0.05), (0.20, 0.05), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.20), (0.05, 0.20), (0.0, 0.0, 1.0)),
+        ]
+        sub_fb = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
+        sub_nat = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [6, 7, 8])
+        sec = carbin.Section(
+            "hooda",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=verts,
+            subsections=[sub_fb, sub_bg, sub_nat],
+        )
+        lenses.bake([sec], {1}, _Atlases(), {id(sub_fb)}, Path(), skip_ids={id(sub_nat)})
+        out = np.frombuffer(bytes(lights_buf), np.uint8).reshape(8, 8, 4)
+        # Shared texel (0, 0) keeps raw alpha=218 (not wiped to 0 by dark backing); unshared texel (3, 0) bakes to 0.
+        self.assertEqual(int(out[0, 0, 3]), 218)
+        self.assertEqual(int(out[0, 3, 3]), 0)
+
+    def test_lens_filter_map_passes_front_direction(self) -> None:
+        """P2: _rear_lens_filter_map(front=True) filters front (-z) lenses, not rear (+z) lenses."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        raw = bytes([186, 186, 186, 255] * 4)
+
+        class _Atlases:
+            def get(self, _fam):
+                return (2, 2, raw)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(1.0, 1.0, 1.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        # Front (-z) front-facing lens: z-negated area < 0 -> cull_sign=-1
+        tri_front = [(0.0, 0.0, -2.0), (0.0, 0.1, -2.0), (0.1, 0.0, -2.0)]
+        uvs = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
+        t.native_lens_tris = [(1, tri_front, uvs, 0, 200)]
+        H, W = 32, 32
+        hit = np.zeros((H, W), dtype=bool)
+        hit[2, 2] = True
+        depth_opaque = np.full((H, W), 1.5, dtype=np.float64)
+        view = ((np.array([1]), np.array([1])), hit, (0.0, 0.0), dm.VISIBLE_STEP, depth_opaque)
+        self.assertIsNone(t._rear_lens_filter_map(view, front=False, include_covers=False))
+        got = t._rear_lens_filter_map(view, front=True, include_covers=False)
+        self.assertIsNotNone(got)
+        np.testing.assert_allclose(got[1, 1, 0], float(dm._pwl_lin_lut()[186]), atol=1e-6)
+
+    def test_red_lamp_curve_native_projects_lens_texels_and_dedups_regions(self) -> None:
+        """_red_lamp_curve_native pull-samples backing bulbs onto raw_only lens texels without double-counting."""
+        from dsfforza.convert import forza_materials as fm
+
+        sw, sh = 16, 16
+        # Backing bulb region [0..8, 0..16]: bright red (255, 0, 0, 200).
+        # Raw lens region [8..16, 0..16]: raw red swatch (200, 0, 0, 255).
+        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr[:, :8] = [255, 0, 0, 200]
+        arr[:, 8:] = [200, 0, 0, 255]
+        raw_bytes = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw_bytes)
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        # Rear backing bulb quad at z=1.9, UV [0..0.5, 0..1]; front-facing lens quad at z=2.0, UV [0.5..1.0, 0..1]
+        verts = [
+            carbin.Vertex((0.0, 0.0, 1.9), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 1.9), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.2, 1.9), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 1.9), (0.0, 1.0), (0.0, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.0, 2.0), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, 2.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.2, 2.0), (1.0, 1.0), (1.0, 1.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, 2.0), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
+        ]
+        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
+        sub_lens = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
+        sec = carbin.Section(
+            "body",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=verts,
+            subsections=[sub_bg, sub_lens],
+        )
+        t._plan_body = [sec]
+        t._plan_lods = {1}
+        t.optics_mul_map = {id(sub_lens): 0}
+        t.resolved[(id(sec), id(sub_bg))] = fm.SubMaterial(
+            "textured_reflector", "lights", fm.LIGHTS, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
+        )
+        t.resolved[(id(sec), id(sub_lens))] = fm.SubMaterial(
+            "detail_glass_red", "lights", fm.LIGHTS_RAW, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
+        )
+        t.lamp_tris = [
+            (
+                1,
+                [verts[0].position, verts[1].position, verts[2].position],
+                [verts[0].uv0, verts[1].uv0, verts[2].uv0],
+                ("body", "textured_reflector"),
+            ),
+            (
+                1,
+                [verts[0].position, verts[2].position, verts[3].position],
+                [verts[0].uv0, verts[2].uv0, verts[3].uv0],
+                ("body", "textured_reflector"),
+            ),
+        ]
+        t.optics_mul_specs = [
+            ls.LensMulSpec(
+                scale=(0.5, 0.0, 0.0),
+                bias=(0.0, 0.0, 0.0),
+                direct=0.0,
+                glancing=0.0,
+                fresnel_scale=1.0,
+                fresnel_power=1.0,
+                fresnel_bias_a=0.0,
+            )
+        ]
+        t.native_lens_tris = [
+            (
+                1,
+                [verts[4].position, verts[5].position, verts[6].position],
+                [verts[4].uv0, verts[5].uv0, verts[6].uv0],
+                0,
+                id(sub_lens),
+            ),
+            (
+                1,
+                [verts[4].position, verts[6].position, verts[7].position],
+                [verts[4].uv0, verts[6].uv0, verts[7].uv0],
+                0,
+                id(sub_lens),
+            ),
+        ]
+        # Overlapping LIGHTS [0..16, 0..16] and LIGHTS_RAW [8..16, 0..16]: must deduplicate to <= 256 samples.
+        t.regions = {
+            fm.LIGHTS: [dm.Region(fm.LIGHTS, (0, 0, 16, 16))],
+            fm.LIGHTS_RAW: [dm.Region(fm.LIGHTS_RAW, (8, 0, 16, 16))],
+        }
+        scores = t._red_lamp_curve_native(sw, sh, raw_bytes, t.regions[fm.LIGHTS])
+        self.assertIsNotNone(scores)
+        self.assertLessEqual(len(scores), sw * sh)
+        # Backing bulb has score ~ (200/255)*1.0 = 0.784; projected lens texels are attenuated well below 0.5.
+        self.assertGreater(sum(1 for s in scores if s < 0.5), 64)
+        self.assertGreater(sum(1 for s in scores if s > 0.7), 64)
+        # Re-merging LIGHTS + LIGHTS_RAW rects along MIN_GAP seams bridges L-shaped regions without merging distant ones.
+        merged = dm._merge_region_boxes([(0, 0, 10, 10), (10, 0, 20, 10), (10, 10, 20, 20), (40, 0, 50, 10)])
+        self.assertEqual(sorted(merged), [(0, 0, 20, 20), (40, 0, 50, 10)])
+
+
+if __name__ == "__main__":
+    unittest.main()

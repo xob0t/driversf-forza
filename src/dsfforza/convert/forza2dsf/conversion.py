@@ -118,6 +118,9 @@ class ConvertOptions:
     # dsf_materials.shared_macos): with them and --textures the disc draws Forza's own
     # spinning-wheel picture; without, the shared disc and its texture.
     blur_materials: dict | None = None
+    # The archive's shared GLOBAL_Glass(_LOD1) MACOs ({uid: Entry}, dsf_materials.shared_macos):
+    # with them and --textures, lamp lenses/covers render natively via custom SSIC GPCH shaders.
+    glass_materials: dict | None = None
     # Per-car scratch cache shared across LOD/rotor retry attempts in port_car.build_car.
     retry_cache: dict | None = None
     # Optional size check of the full entry: when non-empty (and interior/exterior already
@@ -378,6 +381,7 @@ def convert(
             brake_rotors=opts.brake_rotors,
             defer_dds=bool(opts.lights),
             retry_cache=rcache,
+            glass_materials=opts.glass_materials,
         )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
@@ -582,9 +586,21 @@ def convert(
                 # What the car is drawn with (lenses baked): red rear texels light with red lamps.
                 seen = lights.seen_sampler(tex_full.texturing.atlases)
             fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
-            lamps = lights.LampPlan.build(car.body, place, axle_mid, lenses, texel, seen, fh1=fh1).assign(
-                payload(stream, child(child(full, "NONR"), "UPVH"))
-            )
+            native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
+            drawn_lods = frozenset(opts.lods.values()) | {opts.exterior_lod}
+            lamps = lights.LampPlan.build(
+                car.body,
+                place,
+                axle_mid,
+                lenses,
+                texel,
+                seen,
+                fh1=fh1,
+                native_lenses=native_lenses,
+                drawn_lods=drawn_lods,
+            ).assign(payload(stream, child(child(full, "NONR"), "UPVH")))
+            if tex_full is not None and lamps.fallback_lenses:
+                tex_full.texturing.drop_native_optics(lamps.fallback_lenses)
             report["lights"] = lamps.report()
             tinted = {}
             if tex_full is not None:
@@ -687,13 +703,19 @@ def convert(
         nonr = child(full, "NONR")
         modl = child(nonr, "MODL")
         host_modl = payload(stream, modl)
-        rebuild_drsp(
+        full_twins = rebuild_drsp(
             stream,
             child(child(full, "MDXN"), "DRSP"),
             builder,
             keep_host_materials=opts.keep_host_materials or bool(opts.textures),
+            mul_to_refl=tex_full.mul_to_refl if tex_full is not None else None,
         )
-        modl.payload = rebuild_modl(host_modl, part_lods)
+        modl.payload = rebuild_modl(
+            host_modl,
+            part_lods,
+            sub_twins=full_twins,
+            optics_order=tex_full.optics_order if tex_full is not None else None,
+        )
         upvh = child(nonr, "UPVH")
         upvh.payload, hubs = patch_hubs(
             payload(stream, upvh),
@@ -838,10 +860,19 @@ def convert(
                     textures=tex_ext,
                 )
             }
-        rebuild_drsp(
-            stream, child(child(exterior, "MDXN"), "DRSP"), ext_builder, keep_host_materials=bool(opts.textures)
+        ext_twins = rebuild_drsp(
+            stream,
+            child(child(exterior, "MDXN"), "DRSP"),
+            ext_builder,
+            keep_host_materials=bool(opts.textures),
+            mul_to_refl=tex_ext.mul_to_refl if tex_ext is not None else None,
         )
-        ext_modl_entry.payload = rebuild_modl(ext_template, ext_lods)
+        ext_modl_entry.payload = rebuild_modl(
+            ext_template,
+            ext_lods,
+            sub_twins=ext_twins,
+            optics_order=tex_ext.optics_order if tex_ext is not None else None,
+        )
         log(f"exterior entry: {len(ext_builder.subs)} submodels")
         report["exterior"] = {"submodels": len(ext_builder.subs)}
 

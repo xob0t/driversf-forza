@@ -156,9 +156,33 @@ class Material:
     alpha_test: bool = False  # texels with alpha under one half are holes
     emissive: bool = False  # glows by texel alpha x the triangle's lamp colour (lit modes)
     lens: Lens | None = None  # kind "lens": see-through lamp glass, opacity from the texel
+    optics: Optics | None = None  # kind "optics_*": native Forza GPU lamp optics shader
     program: str = ""  # what draws it, for the reports: a DSF material class or a Forza role
     name: str = ""  # the DSF material's name or the Forza technique
     uid: bytes = b""  # the DSF material's UID
+
+
+@dataclass(frozen=True)
+class Optics:
+    """Native Forza GPU lamp optics parameters decoded from FORZA_* MACO MARPs."""
+
+    mode: str  # "mul" | "refl" | "cover"
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    bias: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    direct: float = 0.1
+    glancing: float = 0.4
+    fresnel_scale: float = 1.0
+    fresnel_power: float = 5.0
+    fresnel_bias_a: float = 0.0
+    glass_color: tuple[float, float, float, float] = (0.01, 0.01, 0.01, 0.3)
+    paint_scale: float = 1.0
+    max_opacity: float = 1.0
+    f0: float = 0.3141
+    fresnel_scalar: float = 0.6
+    is_textured: bool = False
+    spec_power: float = 50.0
+    spec_intensity: float = 0.0
+    spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -178,7 +202,9 @@ class Lens:
 
 
 PAINT_KINDS = ("paint", "metallic")
-TRANSPARENT_KINDS = ("glass", "lens")
+OPTICS_KINDS = ("optics_mul", "optics_refl", "optics_cover")
+TRANSPARENT_KINDS = ("glass", "lens", *OPTICS_KINDS)
+_OPTICS_RANK = {"optics_mul": 0, "optics_refl": 1, "optics_cover": 2, "lens": 2, "glass": 3}
 
 
 @dataclass
@@ -209,6 +235,7 @@ class Scene:
     lamps: list[LampInfo] | None = None
     tag: np.ndarray | None = None
     info: dict | None = None  # what load_scene read: hubs, entry kinds, paint
+    trans_order: np.ndarray | None = None  # (T,) int32: MODL extra=0x7 draw order (0..T-1), -1 none
 
     @property
     def glass(self) -> np.ndarray:
@@ -238,6 +265,7 @@ class Scene:
             self.lamps,
             cut(self.tag),
             self.info,
+            cut(self.trans_order),
         )
 
     @staticmethod
@@ -260,9 +288,11 @@ class Scene:
                     s.inside if s.inside is not None else np.zeros(n, bool),
                     np.where(lamp >= 0, lamp + l0, -1).astype(np.int32),
                     s.tag if s.tag is not None else np.full(n, -1, np.int64),
+                    s.trans_order if s.trans_order is not None else np.full(n, -1, np.int32),
                 )
             )
         cols = list(zip(*parts))
+        has_order = any(s.trans_order is not None for s in scenes)
         return Scene(
             *(np.concatenate(c) for c in cols[:5]),
             materials,
@@ -271,6 +301,7 @@ class Scene:
             lamps,
             np.concatenate(cols[7]),
             scenes[0].info if scenes else None,
+            np.concatenate(cols[8]) if has_order else None,
         )
 
 
@@ -658,18 +689,66 @@ PAINT_SPEC_MASK = 0.565
 
 def _marp_floats(stream, maco) -> dict[str, float]:
     """A MACO's float parameters (type 1; the first pass that has each)."""
+    return _marp_params(stream, maco)[0]
+
+
+def _marp_params(stream, maco) -> tuple[dict[str, float], dict[str, tuple[float, float, float, float]]]:
+    """A MACO's float (type 1) and float4 (type 4) parameters (first pass that has each)."""
     from dsfforza.convert import dsf_materials as dm
 
-    out = {}
+    floats: dict[str, float] = {}
+    vec4s: dict[str, tuple[float, float, float, float]] = {}
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
         for p in marc.children:
-            if p.tag == "MARP":
-                param = dm.parse_marp(dm.current(stream, p))
-                if param.type == 1 and param.name not in out:
-                    out[param.name] = struct.unpack_from("<f", param.value)[0]
-    return out
+            if p.tag != "MARP":
+                continue
+            param = dm.parse_marp(dm.current(stream, p))
+            if param.type == 1 and param.name not in floats:
+                floats[param.name] = struct.unpack_from("<f", param.value)[0]
+            elif param.type == 3 and param.name not in vec4s and len(param.value) >= 16:
+                vec4s[param.name] = struct.unpack_from("<4f", param.value)
+    return floats, vec4s
+
+
+def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
+    """Decode (kind, Optics) for a native FORZA_* lamp optics MACO, else None."""
+    params = info.get("params", ())
+    vec4s = info.get("vec4s", {})
+    floats = info.get("floats", {})
+    if "g_v4LensFilterScale" in params:
+        s = vec4s.get("g_v4LensFilterScale", (1.0, 1.0, 1.0, 0.0))
+        b = vec4s.get("g_v4LensFilterBias", (0.0, 0.0, 0.0, 0.0))
+        return "optics_mul", Optics("mul", scale=(s[0], s[1], s[2]), bias=(b[0], b[1], b[2]))
+    if "g_v4LensFresnel" in params:
+        fr = vec4s.get("g_v4LensFresnel", (0.1, 0.4, 1.0, 5.0))
+        return "optics_refl", Optics(
+            "refl",
+            direct=fr[0],
+            glancing=fr[1],
+            fresnel_scale=fr[2],
+            fresnel_power=fr[3],
+            fresnel_bias_a=floats.get("g_fLensFresnelBiasA", 0.0),
+        )
+    if "g_v4CoverGlassColor" in params:
+        gc = vec4s.get("g_v4CoverGlassColor", (0.01, 0.01, 0.01, 0.3))
+        cp = vec4s.get("g_v4CoverParams", (1.0, 1.0, 0.3141, 0.6))
+        cf = vec4s.get("g_v4CoverFlags", (0.0, 0.0, 0.0, 0.0))
+        sc = vec4s.get("g_v4CoverSpecColor", (1.0, 1.0, 1.0, 0.0))
+        return "optics_cover", Optics(
+            "cover",
+            glass_color=gc,
+            paint_scale=cp[0],
+            max_opacity=cp[1],
+            f0=cp[2],
+            fresnel_scalar=cp[3],
+            is_textured=cf[0] >= 0.5,
+            spec_power=max(0.0, floats.get("g_hSpecularPower", 50.0)),
+            spec_intensity=max(0.0, floats.get("g_hSpecularIntensity", 0.0)),
+            spec_color=(sc[0], sc[1], sc[2]),
+        )
+    return None
 
 
 def dsf_shading(program: str, params: dict[str, float] | None = None) -> Shading:
@@ -840,8 +919,9 @@ def _build_scene(
                 texc_entries[payload(stream, child(e, "UIDC"))[:8]] = e
             elif e.tag == "MACO":
                 info = dm.material_info(stream, e)
-                if physical:
-                    info["floats"] = _marp_floats(stream, e)
+                has_optics = bool(info["params"] & {"g_v4LensFilterScale", "g_v4LensFresnel", "g_v4CoverGlassColor"})
+                if physical or has_optics:
+                    info["floats"], info["vec4s"] = _marp_params(stream, e)
                 infos[info["uid"]] = info
 
     def texture_of(uid: bytes):
@@ -890,25 +970,28 @@ def _build_scene(
         info = infos.get(uid) or shared_mats.get(uid) or {"path": ""}
         name = info["path"].lower().replace("\\", "/").rsplit("/", 1)[-1]
         tex, packed = texture_of(uid)
-        if uid in PAINT_UIDS:
-            kind = "metallic" if metallic else "paint"
+        optics = _optics_from_info(info)
+        if optics is not None:
+            kind, opt = optics
+        elif uid in PAINT_UIDS:
+            kind, opt = ("metallic" if metallic else "paint"), None
         elif uid in GLASS_UIDS or uid in INTERIOR_GLASS_UIDS:
             # The shared glass texture: its blue is the pane's opacity in game (_shade_glass).
-            kind, tex = "glass", tex if physical else None
+            kind, tex, opt = "glass", tex if physical else None, None
         elif uid in TRIM_UIDS:
-            kind = "trim"
+            kind, opt = "trim", None
         elif uid in TYRE_UIDS:
-            kind = "tyre"
+            kind, opt = "tyre", None
         elif uid in CHROME_UIDS:
-            kind, tex = "chrome", None
+            kind, tex, opt = "chrome", None, None
         elif inside:
-            kind = "interior"
+            kind, opt = "interior", None
         elif "_lights" in name:
-            kind = "lights"
+            kind, opt = "lights", None
         elif wheel:
-            kind = "wheel"
+            kind, opt = "wheel", None
         else:
-            kind = "textured"
+            kind, opt = "textured", None
         key = (uid, kind)
         if key not in mat_index:
             # TODO(fit, #550): GPCH 41/104/66 sample the diffuse map's red channel.
@@ -921,22 +1004,25 @@ def _build_scene(
                 "chrome": np.array([0.85, 0.86, 0.88]),
             }.get(kind, np.array([0.3, 0.3, 0.3]))
             mat_index[key] = len(materials)
-            m = Material(kind, tex, np.asarray(base, np.float32), packed, car_paint if kind in PAINT_KINDS else None)
+            m = Material(
+                kind, tex, np.asarray(base, np.float32), packed, car_paint if kind in PAINT_KINDS else None, optics=opt
+            )
             if physical:
                 _physical(m, uid, info, name, texture_of)
             materials.append(m)
         return mat_index[key]
 
     parts_pos, parts_nrm, parts_uv, parts_ao, parts_mat, parts_in, parts_lamp = [], [], [], [], [], [], []
-    parts_wheel = []
+    parts_wheel, parts_torder = [], []
     lamps: list[LampInfo] = []
     lamp_index: dict[int, int] = {}
 
-    def add(pos, nrm, uvs, ao, m, inside=False, s9=None, wheel=False):
+    def add(pos, nrm, uvs, ao, m, inside=False, s9=None, wheel=False, t_order=-1):
         if not len(pos):
             return
         parts_in.append(np.full(len(pos), inside))
         parts_wheel.append(np.full(len(pos), wheel))
+        parts_torder.append(np.full(len(pos), t_order, np.int32))
         parts_pos.append(pos)
         parts_nrm.append(nrm if nrm is not None else _face_normals(pos))
         parts_uv.append(uvs)
@@ -965,15 +1051,29 @@ def _build_scene(
         cache, seen = {}, set()
         for p, part in enumerate(mesh.parts):
             lods = [lod for lod in part.lods if lod.mask == (mask or FULL_MASK)] if kind == 0 else part.lods
-            subs = [mesh.submodels[n] for lod in lods for n in lod.submodels]
+            sub_entries = [
+                (mesh.submodels[n], sub_idx if ex == 7 else -1)
+                for lod in lods
+                for sub_idx, (n, ex) in enumerate(zip(lod.submodels, lod.extra))
+            ]
+            subs = [s for s, _ in sub_entries]
             wheel = kind in (0, 2) and any(
                 s.material in TYRE_UIDS or mesh.vertex_buffers[s.vertex_buffer].stride == 20 for s in subs
             )
             if kind == 0 and p != 0 and not wheel:
                 continue  # damage panel parts and chassis variants: part 0 again
             on = [hubs[i] for i in sorted(set(part_hubs[p]))] if wheel and p in part_hubs else hubs
-            for sub in subs:
-                key = (sub.vertex_buffer, sub.index_buffer, sub.first_index, sub.index_count, sub.base_vertex)
+            for sub, t_order in sub_entries:
+                # Include sub.material so twin FORZA_LensMultiply / FORZA_LensReflect submodels
+                # sharing one VB/IB slice both stay in the scene.
+                key = (
+                    sub.vertex_buffer,
+                    sub.index_buffer,
+                    sub.first_index,
+                    sub.index_count,
+                    sub.base_vertex,
+                    sub.material,
+                )
                 if key in seen:
                     continue  # parts that list the same geometry (exterior parts 0 and 1)
                 seen.add(key)
@@ -997,7 +1097,7 @@ def _build_scene(
                         r = _quat_matrix(q)
                         add(pos @ r.T + hub, None if nrm is None else nrm @ r.T, uvs, ao, m, wheel=True)
                 else:
-                    add(pos, nrm, uvs, ao, m, kind == 1, s9)
+                    add(pos, nrm, uvs, ao, m, kind == 1, s9, t_order=t_order if kind != 1 else -1)
     return Scene(
         np.concatenate(parts_pos).astype(np.float32),
         np.concatenate(parts_nrm).astype(np.float32),
@@ -1017,11 +1117,16 @@ def _build_scene(
             "mask": mask,
             "wheel": np.concatenate(parts_wheel),  # (T,): on a wheel part (set on the hubs)
         },
+        np.concatenate(parts_torder),
     )
 
 
 def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> None:
     """Material m as its DSF program draws it (dsf_shading), in place."""
+    if m.kind in OPTICS_KINDS:
+        m.program = "optics"
+        m.name, m.uid = info.get("path", ""), uid
+        return
     if m.kind in PAINT_KINDS:
         m.program = "paint"
     elif m.kind == "glass":
@@ -1067,7 +1172,19 @@ INTERIOR_LENS_BIAS = 0.5  # behind lamp glass (kind "lens"): the interior loses 
 _MAX_TRI = np.iinfo(np.int64).max
 
 
-def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int):
+def _top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2):
+    """D3D9 top-left fill rule on oriented screen edges so shared edges emit once."""
+    sgn = np.where(a < 0, 1.0, -1.0)
+    dx0, dy0 = sgn * (cx - bx), sgn * (cy - by)
+    dx1, dy1 = sgn * (ax - cx), sgn * (ay - cy)
+    dx2, dy2 = sgn * (bx - ax), sgn * (by - ay)
+    tl0 = (dy0 > 0) | ((dy0 == 0) & (dx0 < 0))
+    tl1 = (dy1 > 0) | ((dy1 == 0) & (dx1 < 0))
+    tl2 = (dy2 > 0) | ((dy2 == 0) & (dx2 < 0))
+    return ((l0 > 0) | ((l0 == 0) & tl0)) & ((l1 > 0) | ((l1 == 0) & tl1)) & ((l2 > 0) | ((l2 == 0) & tl2))
+
+
+def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int, *, top_left: bool = False):
     """Fast 1D fragment generator for triangles whose pixel bbox is 1x1."""
     for start in range(0, len(items), chunk):
         t = items[start : start + chunk]
@@ -1077,8 +1194,12 @@ def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int)
         a = area[t]
         l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
         l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
-        l2 = 1 - l0 - l1
-        f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
+        if top_left:
+            l2 = ((ax - xc) * (by - yc) - (ay - yc) * (bx - xc)) / a
+            f = np.flatnonzero(_top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2))
+        else:
+            l2 = 1 - l0 - l1
+            f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
         if not len(f):
             continue
         tri = t[f]
@@ -1086,7 +1207,17 @@ def _iter_fragments_1x1(sx, sy, sw, x0, y0, area, items, width: int, chunk: int)
         yield y0[tri] * width + x0[tri], w.astype(np.float32), tri
 
 
-def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, largest_first: bool = False):
+def _iter_fragments(
+    sx,
+    sy,
+    sw,
+    width: int,
+    height: int,
+    chunk: int = 1 << 18,
+    *,
+    largest_first: bool = False,
+    top_left: bool = False,
+):
     """Yield `(k, w, t)` fragment chunks for every pixel centre `(x + 0.5, y + 0.5)` inside
     a screen triangle `(T, 3)`. Triangles are cut into power-of-two tiles up to `TILE` pixels;
     1x1 tiles take a direct 1D path without 3D broadcasting."""
@@ -1112,7 +1243,7 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
             if not len(sel):
                 continue
             if side_w == 1 and side_h == 1:
-                yield from _iter_fragments_1x1(sx, sy, sw, x0, y0, area, drawn[sel], width, chunk)
+                yield from _iter_fragments_1x1(sx, sy, sw, x0, y0, area, drawn[sel], width, chunk, top_left=top_left)
                 continue
             count = nx[sel] * ny[sel]
             item = np.repeat(drawn[sel], count)
@@ -1133,8 +1264,12 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
                 a = area[t]
                 l0 = ((bx - xc) * (cy - yc) - (by - yc) * (cx - xc)) / a
                 l1 = ((cx - xc) * (ay - yc) - (cy - yc) * (ax - xc)) / a
-                l2 = 1 - l0 - l1
-                f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
+                if top_left:
+                    l2 = ((ax - xc) * (by - yc) - (ay - yc) * (bx - xc)) / a
+                    f = np.flatnonzero(_top_left_mask(ax, ay, bx, by, cx, cy, a, l0, l1, l2))
+                else:
+                    l2 = 1 - l0 - l1
+                    f = np.flatnonzero((l0 >= 0) & (l1 >= 0) & (l2 >= 0))
                 if not len(f):
                     continue
                 f32 = f.astype(np.int32)
@@ -1146,16 +1281,17 @@ def _iter_fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *
                 yield y[r, n] * width + x[c, n], w.astype(np.float32), tri
 
 
-def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18):
+def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, top_left: bool = False):
     """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
     (pixel index y * width + x, 1 / z there, triangle index)."""
-    from dsfforza import _accel
+    if not top_left:
+        from dsfforza import _accel
 
-    fast = _accel.car_render_fragments(sx, sy, sw, width, height)
-    if fast is not None:
-        return fast
+        fast = _accel.car_render_fragments(sx, sy, sw, width, height)
+        if fast is not None:
+            return fast
     ks, ws, ts = [], [], []
-    for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk):
+    for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk, top_left=top_left):
         ks.append(k)
         ws.append(w)
         ts.append(t)
@@ -1562,9 +1698,18 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         back = ((nmean[:, 0] * cd[:, 0] + nmean[:, 1] * cd[:, 1]) + nmean[:, 2] * cd[:, 2]) > 0
     size = width * height
     glass = scene.transparent
+    is_optics_mat = np.array([m.kind in OPTICS_KINDS for m in scene.materials])
+    has_optics = bool(is_optics_mat.any())
     opaque_t = np.flatnonzero(ok & ~glass)
-    glass_t = np.flatnonzero(ok & glass)
-    gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height)
+    # Native FORZA_* lamp optics shaders render with D3DCULL_CW (rs_cullmode = 2):
+    # DSF meshes are CCW front-facing, which has negative signed area in Y-down screen space.
+    if has_optics:
+        proj_area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
+        glass_keep = ok & glass & ~(is_optics_mat[scene.mat] & (proj_area >= 0))
+    else:
+        glass_keep = ok & glass
+    glass_t = np.flatnonzero(glass_keep)
+    gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics)
     gt = glass_t[gt]
     has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
     depth = np.full(size, -np.inf, np.float32)
@@ -1578,7 +1723,8 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         glass_w = np.full(size, -np.inf, np.float32)
         np.maximum.at(glass_w, gk[kinds == "glass"], gw[kinds == "glass"])
         lens_w = np.full(size, -np.inf, np.float32)
-        np.maximum.at(lens_w, gk[kinds == "lens"], gw[kinds == "lens"])
+        is_lens = (kinds == "lens") | np.isin(kinds, OPTICS_KINDS)
+        np.maximum.at(lens_w, gk[is_lens], gw[is_lens])
         ext = np.where(tri < _MAX_TRI, tri, -1)
         lamp_mat = np.array([m.emissive for m in scene.materials] + [False])
         behind_lamp = lamp_mat[np.where(ext >= 0, scene.mat[np.maximum(ext, 0)], -1)]
@@ -1598,21 +1744,104 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     else:
         _raster_opaque(scene, view, sx, sy, sw, opaque_t, back, depth, tri, has_alpha_test=has_alpha_test)
     tri[tri == _MAX_TRI] = -1
-    out = []
-    # See-through surfaces: the nearest layer in front of the opaque surface, then
-    # the ones behind it.
-    if len(gk):
-        front = gw > depth[gk]
-        gk, gw, gt = gk[front], gw[front], gt[front]
-        for _ in range(layers):
-            if not len(gk):
-                break
-            gdepth, gtri = _nearest(gk, gw, gt, size)
-            on = np.flatnonzero(gtri >= 0)
-            out.append((on, gtri[on]))
-            behind = gw < gdepth[gk] * (1 - 1e-4)
-            gk, gw, gt = gk[behind], gw[behind], gt[behind]
+    out = _peel_transparent(scene, gk, gw, gt, depth, size, layers, has_optics=has_optics)
     return Frame(view, sx, sy, sw, depth, tri, out)
+
+
+def _peel_simple(gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, layers: int) -> list:
+    out = []
+    for _ in range(layers):
+        if not len(gk):
+            break
+        gdepth, gtri = _nearest(gk, gw, gt, size)
+        on = np.flatnonzero(gtri >= 0)
+        if not len(on):
+            break
+        out.append((on, gtri[on]))
+        behind = gw < gdepth[gk] * (1 - 1e-4)
+        gk, gw, gt = gk[behind], gw[behind], gt[behind]
+    return out
+
+
+def _peel_modl_ordered(
+    gord: np.ndarray, gk: np.ndarray, gw: np.ndarray, gt: np.ndarray, size: int, layers: int
+) -> list:
+    """Emit archive MODL extra=0x7 submodels in ascending order 0..T-1 (reversed for shade()).
+    Within each submodel, keep every overlapping front-facing fragment in ascending triangle
+    draw order (matching GPU z-write disabled rendering)."""
+    ordered = gord >= 0
+    draw_seq: list[tuple[np.ndarray, np.ndarray]] = []
+    for o in np.unique(gord[ordered]).tolist():
+        sel = gord == o
+        sk, st = gk[sel], gt[sel]
+        if not len(sk):
+            continue
+        order = np.lexsort((st, sk))
+        sk_s, st_s = sk[order], st[order]
+        starts = np.flatnonzero(np.concatenate(([True], sk_s[1:] != sk_s[:-1])))
+        runs = np.diff(np.append(starts, len(sk_s)))
+        occ = np.arange(len(sk_s)) - np.repeat(starts, runs)
+        for rank in range(int(occ.max()) + 1):
+            m = occ == rank
+            draw_seq.append((sk_s[m], st_s[m]))
+    if (~ordered).any():
+        draw_seq.extend(reversed(_peel_simple(gk[~ordered], gw[~ordered], gt[~ordered], size, layers)))
+    draw_seq.reverse()
+    return draw_seq
+
+
+def _peel_transparent(
+    scene: Scene,
+    gk: np.ndarray,
+    gw: np.ndarray,
+    gt: np.ndarray,
+    depth: np.ndarray,
+    size: int,
+    layers: int,
+    *,
+    has_optics: bool,
+) -> list:
+    """Resolve see-through layers in front of opaque depth.
+
+    When ``scene.trans_order`` records archive MODL ``extra = 0x7`` submodel indices
+    (Driver.exe 0x006C2663 ``i & 0xF`` sort key), transparent submodels are emitted in
+    exact archive submodel order ``0..T-1`` (reversed into ``frame.layers`` because
+    ``shade()`` composites ``reversed(frame.layers)``), matching GPU draw order without
+    depth-reordering or a 5-layer cap. Synthetic/Forza scenes without ``trans_order``
+    fall back to depth peeling (with rank tie-breaking for coplanar optics twins)."""
+    if not len(gk):
+        return []
+    front = gw > depth[gk]
+    gk, gw, gt = gk[front], gw[front], gt[front]
+    if not len(gk):
+        return []
+    if scene.trans_order is not None and has_optics:
+        gord = scene.trans_order[gt]
+        if (gord >= 0).any():
+            return _peel_modl_ordered(gord, gk, gw, gt, size, layers)
+    if not has_optics:
+        return _peel_simple(gk, gw, gt, size, layers)
+    mat_rank = np.array([_OPTICS_RANK.get(m.kind, 3) for m in scene.materials], np.int32)
+    out = []
+    for _ in range(max(layers, 5)):
+        if not len(gk):
+            break
+        grank = mat_rank[scene.mat[gt]]
+        gw_key = gw * (1.0 + grank.astype(np.float32) * 1e-6)
+        _, gtri = _nearest(gk, gw_key, gt, size)
+        on = np.flatnonzero(gtri >= 0)
+        if not len(on):
+            break
+        out.append((on, gtri[on]))
+        win_rank = np.full(size, -1, np.int32)
+        win_rank[on] = mat_rank[scene.mat[gtri[on]]]
+        win_w = np.full(size, -np.inf, np.float32)
+        is_win = gtri[gk] == gt
+        np.maximum.at(win_w, gk[is_win], gw[is_win])
+        ww = win_w[gk]
+        behind = (gw < ww * (1 - 1e-4)) | ((gw <= ww * (1 + 1e-4)) & (grank < win_rank[gk]))
+        gk, gw, gt = gk[behind], gw[behind], gt[behind]
+    return out
 
 
 def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np.ndarray:
@@ -1840,6 +2069,91 @@ def _shade_lens(mat: Material, light, n, uv, ray, occlusion, lighting: Lighting,
     return add, np.clip(np.broadcast_to(through, (len(n), 3)), 0, 1).astype(np.float32)
 
 
+def _shade_optics_mul(mat: Material, uv: np.ndarray) -> np.ndarray:
+    """FORZA_LensMultiply (DESTCOLOR, ZERO): max(srgb_to_linear(tex.rgb) * scale + bias, 0)."""
+    opt = mat.optics or Optics("mul")
+    lin = (
+        _srgb_to_linear(_sample(mat.texture, uv)[:, :3])
+        if mat.texture is not None
+        else np.ones((len(uv), 3), np.float32)
+    )
+    scale = np.asarray(opt.scale, np.float32)
+    bias = np.asarray(opt.bias, np.float32)
+    return np.maximum(lin * scale + bias, 0.0).astype(np.float32)
+
+
+def _shade_optics_refl(
+    mat: Material, n: np.ndarray, ray: np.ndarray, occlusion: np.ndarray, lighting: Lighting
+) -> np.ndarray:
+    """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat (unsaturated
+    fresnel lerp clamped >= 0 matching Xbox 360 EDRAM 7e3 unsigned-float RT)."""
+    opt = mat.optics or Optics("refl")
+    cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
+    p = np.where(
+        cos_v > 0.0, np.power(np.maximum(cos_v, 0.0), opt.fresnel_power), 1.0 if opt.fresnel_power == 0.0 else 0.0
+    )
+    f = opt.fresnel_scale * p + opt.fresnel_bias_a
+    k = np.maximum(opt.glancing + (opt.direct - opt.glancing) * f, 0.0)
+    refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
+    lit = np.clip(occlusion * 1.6, 0.0, 1.0)[:, None]
+    return np.maximum(_environment(refl) * lighting.env * k[:, None] * lit, 0.0).astype(np.float32)
+
+
+def _shade_optics_cover(
+    mat: Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    occlusion: np.ndarray,
+    lighting: Lighting,
+) -> tuple[np.ndarray, np.ndarray]:
+    """FORZA_LampCover (ONE, INVSRCALPHA premul): decoded Forza glass / lights_glass shader.
+    Outputs premultiplied a^2 * cover_rgb and transmittance (1 - a)^2 matching Forza's
+    (a*sqrt(C) + (1 - a)*sqrt(B))^2 at both endpoints."""
+    opt = mat.optics or Optics("cover")
+    cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
+    fres = opt.f0 + (1.0 - opt.f0) * (1.0 - cos_v) ** 5
+    fr_raw = opt.fresnel_scalar * fres
+    fr = np.clip(fr_raw, 0.0, 1.0)
+    if opt.is_textured and mat.texture is not None:
+        t = _sample(mat.texture, uv)
+        tex_lin = _srgb_to_linear(t[:, :3])
+        albedo = tex_lin * opt.paint_scale
+        tex_a = t[:, 3]
+    else:
+        tex_lin = np.ones((len(n), 3), np.float32)
+        albedo = tex_lin
+        tex_a = np.zeros(len(n), np.float32)
+    gc_rgb = np.asarray(opt.glass_color[:3], np.float32)
+    gc_w = opt.glass_color[3]
+    spec_rgb = np.asarray(opt.spec_color, np.float32)
+    occ = occlusion[:, None]
+    lit = np.clip(occ * 1.6, 0.0, 1.0)
+    hl = np.clip(0.5 * (n @ light) + 0.5, 0.0, 1.0) ** 2
+    dir_light = hl[:, None] * KEY_POWER * lighting.key * lit
+    refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
+    rdl = np.clip(refl @ light, 0.0, 1.0)
+    sp_pow = np.where(rdl > 0.0, np.power(rdl, opt.spec_power), 1.0 if opt.spec_power == 0.0 else 0.0)
+    sp = sp_pow * opt.spec_intensity * lighting.key * occ[:, 0]
+    env_lit = np.maximum(_environment(refl) * lighting.env * lit, 0.0)
+    if opt.is_textured:
+        # Decoded Forza lights_glass: zero SH ambient (VS leaves H = 0), directional diffuse only.
+        lit_base = albedo * gc_rgb * dir_light
+        env_term = env_lit * tex_lin
+        a = np.minimum(np.maximum(np.maximum(tex_a, gc_w) + sp + fr_raw, 0.0), opt.max_opacity)
+    else:
+        # Decoded Forza plain glass: GlassColor * (0.4 + 0.6 * hl) (no sun colour or SH ambient).
+        lit_base = gc_rgb * (0.4 + 0.6 * hl)[:, None] + (sp[:, None] * spec_rgb)
+        env_term = env_lit
+        a = np.minimum(np.maximum(gc_w + sp + fr_raw, 0.0), opt.max_opacity)
+    cover_rgb = lit_base * (1.0 - fr[:, None]) + env_term * fr[:, None]
+    a_lin = np.clip(a * (2.0 - a), 0.0, 1.0).astype(np.float32)
+    add = np.maximum((a * a)[:, None] * cover_rgb, 0.0)
+    through = np.repeat((1.0 - a_lin)[:, None], 3, axis=1)
+    return add.astype(np.float32), through.astype(np.float32)
+
+
 def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
     """Soft contact shadow alpha where the view ray meets the floor under the car."""
     from dsfforza import _accel
@@ -1936,26 +2250,40 @@ def shade(
     # See-through layers, far first.
     for on, gtri in reversed(frame.layers):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, on, gtri)
-        add = np.zeros((len(on), 3), np.float32)
-        through = np.zeros((len(on), 3), np.float32)
         mats = scene.mat[gtri]
         for m in np.unique(mats):
             sel = np.flatnonzero(mats == m)
+            px = on[sel]
             mat = scene.materials[m]
-            if mat.kind == "lens":
+            if mat.kind == "optics_mul":
+                # DESTCOLOR, ZERO: multiplies existing surface colour, leaves alpha unchanged.
+                colour[px] = colour[px] * _shade_optics_mul(mat, uv[sel])
+                continue
+            if mat.kind == "optics_refl":
+                # ONE, ONE: additive Fresnel clearcoat over the multiplied lens.
+                occ = _sky_occlusion(ao[sel], n[sel, 1])
+                add_r = _shade_optics_refl(mat, n[sel], ray[sel], occ, lighting)
+                a = alpha[px]
+                new_a = np.clip(np.maximum(a, add_r.max(axis=1)), 0.0, 1.0)
+                premul = colour[px] * a[:, None] + add_r
+                colour[px] = premul / np.maximum(new_a[:, None], 1e-6)
+                alpha[px] = new_a
+                continue
+            if mat.kind == "optics_cover":
+                occ = _sky_occlusion(ao[sel], n[sel, 1])
+                add_c, through_c = _shade_optics_cover(mat, light, n[sel], uv[sel], ray[sel], occ, lighting)
+            elif mat.kind == "lens":
                 occ = _sky_occlusion(ao[sel], n[sel, 1])
                 lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
-                add[sel], through[sel] = _shade_lens(
-                    mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb
-                )
+                add_c, through_c = _shade_lens(mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb)
             else:
-                add[sel], through[sel] = _shade_glass(mat, light, n[sel], uv[sel], ray[sel], lighting)
-        # Premultiplied: what is behind (or nothing) dimmed by the glass, plus its reflection.
-        a = alpha[on]
-        new_a = 1 - (1 - a) * through.mean(axis=1)
-        premul = colour[on] * a[:, None] * through + add
-        colour[on] = premul / np.maximum(new_a[:, None], 1e-6)
-        alpha[on] = new_a
+                add_c, through_c = _shade_glass(mat, light, n[sel], uv[sel], ray[sel], lighting)
+            # Premultiplied: what is behind (or nothing) dimmed by the glass, plus its reflection.
+            a = alpha[px]
+            new_a = 1 - (1 - a) * through_c.mean(axis=1)
+            premul = colour[px] * a[:, None] * through_c + add_c
+            colour[px] = premul / np.maximum(new_a[:, None], 1e-6)
+            alpha[px] = new_a
     return colour, alpha
 
 

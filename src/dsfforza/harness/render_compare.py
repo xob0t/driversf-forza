@@ -73,7 +73,20 @@ SCORED = [
 ]
 LAMP_REGIONS = (fr.FRONT_LAMPS, fr.REAR_LAMPS)
 # DSF programs (car_render._physical) and Forza roles, for the "drawn as" maps.
-PROGRAMS = ["none", "paint", "trim", "chrome", "tyre", "chassis", "lights", "gloss", "glass", "forza", "cabin"]
+PROGRAMS = [
+    "none",
+    "paint",
+    "trim",
+    "chrome",
+    "tyre",
+    "chassis",
+    "lights",
+    "gloss",
+    "glass",
+    "forza",
+    "cabin",
+    "optics",
+]
 PID = {name: i for i, name in enumerate(PROGRAMS)}
 
 
@@ -693,7 +706,7 @@ WEIGHTS = {
     fr.BODY: 1.0,
     fr.WHEELS: 1.0,
 }
-LAMP_PROGRAMS = ("lights", "gloss", "chassis")
+LAMP_PROGRAMS = ("lights", "gloss", "chassis", "optics")
 LAMP_VIEWS_SKIP = ("side",)  # lamps seen edge-on: not scored there
 PLATE_NOT_ON = (fr.BADGES, fr.FRONT_LAMPS, fr.REAR_LAMPS, fr.CHROME)  # what can draw a lamp's texels (Lights: glow)
 

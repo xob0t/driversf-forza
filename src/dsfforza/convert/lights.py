@@ -1012,7 +1012,14 @@ HEAD_UNIT_PAD = 0.02  # m round its outline
 HEAD_SECTION = re.compile(r"headlight|glass[lr]hl")
 
 
-def _headlight_reflectors(sections, place, mid_z: float, reach: dict | None = None) -> list[Tri]:
+def _headlight_reflectors(
+    sections,
+    place,
+    mid_z: float,
+    reach: dict | None = None,
+    native_lenses: frozenset = frozenset(),
+    active_lods: frozenset[int] | None = None,
+) -> list[Tri]:
     """Head-lamp triangles for a car without head-lamp techniques or clear front
     lenses: the reflectors of its headlight sections (headlightL/R, glassLHL/RHL)
     ahead of the wheelbase midpoint, else their lamp-cover glass (MIT_HKS_06,
@@ -1020,8 +1027,8 @@ def _headlight_reflectors(sections, place, mid_z: float, reach: dict | None = No
     _front_tris."""
     lamp_sections = [s for s in sections if HEAD_SECTION.match(glass_name(s.name))]
     for materials in (REFLECTORS, LAMP_COVERS):
-        out = _front_tris(lamp_sections, materials, place, mid_z, reach)
-        if out:
+        out = _front_tris(lamp_sections, materials, place, mid_z, reach, skip_subs=native_lenses)
+        if out and (active_lods is None or any(r.lod in active_lods for r in out)):
             return out
     return []
 
@@ -1068,14 +1075,16 @@ def _bare_head_units(sections, place, mid_z: float, records) -> list[Tri]:
     return out
 
 
-def _front_tris(sections, materials, place, mid_z: float, reach: dict | None = None) -> list[Tri]:
+def _front_tris(
+    sections, materials, place, mid_z: float, reach: dict | None = None, skip_subs: frozenset = frozenset()
+) -> list[Tri]:
     """Head lamp triangles from the front triangles of these sections' subsections of these
     materials, side by their piece (_on_centre_line). reach: id(Tri) -> the |x| a centre piece
     reaches is added here (_joined_centre)."""
     out = []
     for section in sections:
         for sub in section.subsections:
-            if sub.material not in materials:
+            if sub.material not in materials or id(sub) in skip_subs:
                 continue
             pool = section.vertices_for(sub)
             tris = list(sub.triangles())
@@ -1106,10 +1115,21 @@ class LampPlan:
     tri_lamp: dict = field(default_factory=dict)  # (id(sub), triangle index) -> lamp key
     unlit: list = field(default_factory=list)  # lamp keys that got no entry
     slots: list = field(default_factory=list)  # per host light entry: (offset, id, Lamp | None)
+    fallback_lenses: set = field(default_factory=set)  # id(sub) of native lenses kept on Lights (no drawn backing)
 
     @classmethod
     def build(
-        cls, sections, place, mid_z: float, lenses=frozenset(), texel=None, seen=None, *, fh1: bool = False
+        cls,
+        sections,
+        place,
+        mid_z: float,
+        lenses=frozenset(),
+        texel=None,
+        seen=None,
+        *,
+        fh1: bool = False,
+        native_lenses: frozenset = frozenset(),
+        drawn_lods: frozenset[int] | None = None,
     ) -> LampPlan:
         """sections: Forza body sections (all LODs). place: forza2dsf.Placement.
         mid_z: DSF z of the wheelbase midpoint (front lamps are ahead of it).
@@ -1236,22 +1256,58 @@ class LampPlan:
                     records.append(Tri(sub, k, f, side, front, c, area, centre, normal, sub.lod, tuple(pts), shown))
                     if side == "C" and on_centre[k] is not None:
                         reach[id(records[-1])] = on_centre[k]
-        if not any(r.function == HEAD and r.front for r in records):
-            # No head-lamp technique (CHE_CorvetteGS_10, DOD_RamSRT10_06,
-            # FOR_MustangSVTCobraR_93 and several race cars draw the lamp as a
-            # reflector under a clear lens): the clear lenses at the front are the
-            # head lamps, else the headlight sections' reflectors.
-            front_clear = [r for r in clear if r.front]
+        active_lods = (
+            frozenset(drawn_lods)
+            if drawn_lods is not None
+            else frozenset(sub.lod for s in sections for sub in s.subsections)
+        )
+        sub_lod = {id(sub): sub.lod for s in sections for sub in s.subsections}
+        has_drawn_head = any(
+            r.function == HEAD and r.front and r.lod in active_lods and id(r.sub) not in native_lenses for r in records
+        )
+        if not has_drawn_head:
+            # No emitting head-lamp technique on the drawn LODs (CHE_CorvetteGS_10,
+            # DOD_RamSRT10_06, FOR_MustangSVTCobraR_93, CHE_3_CorvetteC5R_04, MER_CLKGTR_98):
+            # try non-native front clear lenses on drawn LODs, then headlight-section reflectors
+            # and front reflectors behind headlight covers (_bare_head_units: PEU_3_905EVO_93).
+            # Only when NO non-native backing exists on drawn LODs do we fall back to the native
+            # front clear lenses / covers themselves (MIT_HKS_06, JAG_XJ220_93 pop-ups down),
+            # which _strip_native_lenses keeps emitting and reports in plan.fallback_lenses.
+            front_clear = [r for r in clear if r.front and r.lod in active_lods and id(r.sub) not in native_lenses]
             if front_clear:
-                clear = [r for r in clear if not r.front]
+                skip_ids = {id(r) for r in front_clear}
+                clear = [r for r in clear if id(r) not in skip_ids]
                 for r in front_clear:
                     records.append(Tri(r.sub, r.k, HEAD, r.side, True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts))
                     if id(r) in reach:
                         reach[id(records[-1])] = reach[id(r)]
             else:
-                records += _headlight_reflectors(sections, place, mid_z, reach)
+                refl = _headlight_reflectors(sections, place, mid_z, reach, native_lenses, active_lods)
+                bare = _bare_head_units(
+                    sections,
+                    place,
+                    mid_z,
+                    [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses] + refl,
+                )
+                added = refl + bare
+                if any(r.lod in active_lods for r in added):
+                    records += added
+                else:
+                    fb_clear = [r for r in clear if r.front]
+                    if fb_clear:
+                        clear = [r for r in clear if not r.front]
+                        for r in fb_clear:
+                            records.append(
+                                Tri(r.sub, r.k, HEAD, r.side, True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts)
+                            )
+                            if id(r) in reach:
+                                reach[id(records[-1])] = reach[id(r)]
+                    else:
+                        records += _headlight_reflectors(sections, place, mid_z, reach)
         else:
-            records += _bare_head_units(sections, place, mid_z, records)
+            records += _bare_head_units(
+                sections, place, mid_z, [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses]
+            )
         _yellow_head_covers(records, yellow_front, from_lens)
         _red_lens_indicators(records, from_lens, red_indicators, red_by_texel)
         _joined_centre(records, reach)
@@ -1265,8 +1321,58 @@ class LampPlan:
         placed = None
         if fh1 and any(r.function != f for r, f in zip(records, before)):
             placed = plan._placed_before_split(records, before, clear, red_by_texel, names, front_reflectors)
-        plan._place_clear(clear, records, red_by_texel, names, front_reflectors, placed=placed)
+        plan._place_clear(
+            clear,
+            records,
+            red_by_texel,
+            names,
+            front_reflectors,
+            placed=placed,
+            native_lenses=native_lenses,
+            active_lods=active_lods,
+        )
+        plan._strip_native_lenses(native_lenses, sub_lod, active_lods)
         return plan
+
+    def _strip_native_lenses(
+        self, native_lenses: frozenset, sub_lod: dict[int, int], active_lods: frozenset[int]
+    ) -> None:
+        """Remove native GPU lens/cover triangles from tri_lamp only for lamps that have an
+        emitting non-native backing surface on their finest drawn LOD. Any lamp whose drawn
+        geometry consists solely of native lenses/covers (e.g. standalone amber bumper/side
+        indicators or cover-only headlamps) stays in tri_lamp and its subsections are recorded
+        in ``fallback_lenses`` so the converter renders them on DSF's Lights shader."""
+        if not native_lenses:
+            return
+        orig = dict(self.tri_lamp)
+        by_key: dict[tuple, list[tuple[int, int]]] = {}
+        for tk, key in orig.items():
+            by_key.setdefault(key, []).append(tk)
+        keep: dict[tuple[int, int], tuple] = {}
+        fallback: set[int] = set()
+        for key, tks in by_key.items():
+            drawn_tks = [tk for tk in tks if sub_lod.get(tk[0]) in active_lods]
+            finest_drawn = min((sub_lod[tk[0]] for tk in drawn_tks), default=None)
+            has_backing = finest_drawn is not None and any(
+                tk[0] not in native_lenses and sub_lod.get(tk[0]) == finest_drawn for tk in drawn_tks
+            )
+            if has_backing:
+                for tk in tks:
+                    if tk[0] not in native_lenses:
+                        keep[tk] = key
+            else:
+                for tk in tks:
+                    keep[tk] = key
+                    if tk[0] in native_lenses:
+                        fallback.add(tk[0])
+        # If a subsection falls back to opaque Lights, preserve all of its lamp assignments so
+        # it never turns opaque without emitting for every lamp it covers.
+        if fallback:
+            keep.update({tk: key for tk, key in orig.items() if tk[0] in fallback})
+        self.tri_lamp = keep
+        self.fallback_lenses = fallback
+        used = set(self.tri_lamp.values())
+        self.lamps = {k: lp for k, lp in self.lamps.items() if k in used}
 
     def _cluster(self, records) -> None:
         """Group triangles by (function, side, end) and split each group into
@@ -1329,7 +1435,18 @@ class LampPlan:
                 out[id(r)] = parts[old][0][1]
         return out
 
-    def _place_clear(self, clear, records, skip=frozenset(), sections=None, front_reflectors=(), placed=None) -> None:
+    def _place_clear(
+        self,
+        clear,
+        records,
+        skip=frozenset(),
+        sections=None,
+        front_reflectors=(),
+        placed=None,
+        *,
+        native_lenses: frozenset = frozenset(),
+        active_lods: frozenset[int] | None = None,
+    ) -> None:
         """What clear lenses, lamp covers baked as lenses and rear reflectors light with: a lamp
         that lies behind them, seen along the car's axis. They used to light with the nearest
         lamp within CLEAR_LENS_REACH, so a cover over a reflector with no lamp of its own lit
@@ -1498,6 +1615,13 @@ class LampPlan:
             by_front.setdefault((id(r.sub), "L" if r.centre[0] > 0 else "R"), []).append(r)
         for rs in by_front.values():
             pieces += [[rs[m] for m in members] for members in _pieces([r.pts for r in rs])]
+        non_native_keys = {
+            self.tri_lamp[(id(r.sub), r.k)]
+            for r in records
+            if (id(r.sub), r.k) in self.tri_lamp
+            and id(r.sub) not in native_lenses
+            and (active_lods is None or r.lod in active_lods)
+        }
         reflectors = [rs for rs in pieces if rs[0].sub.material in REFLECTORS]
         lit = []
         for rs in reflectors:
@@ -1518,7 +1642,7 @@ class LampPlan:
                         key = placed[id(r)]
                         if key is None:
                             continue
-                    if not r.front:
+                    if not r.front or (native_lenses and key not in non_native_keys):
                         self.tri_lamp[(id(r.sub), r.k)] = key
                         options[id(r)] = (inside, rs)
                     lit.append((r, key))

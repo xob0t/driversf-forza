@@ -96,21 +96,24 @@ levels follow `dngvehicles.md`.
   was removed in #389 once `lights-re.md` showed `0x1D` runs at level 1 by day
   and plain glass stays ([lamp glass](#lamp-glass)).
 
-**Glass over lamps** (`lenses.bake`, `Texturing._bake_lenses`; decoded Forza
-shader maths in `forza-lenses-re.md`).
+**Glass over lamps** (`lamp_shaders.py`, `lenses.py`, `dsf_materials.py`; decoded Forza
+shader maths and native `Driver.exe` `GPCH` pipeline in `forza-lenses-re.md` section 8).
 
-- `detail_glass_*` keeps its triangles; each texel is what 1 ray/texel meets
-  (mip-filtered at lens texel density, #403; axis fallback for end-facing
-  lenses, #190, #218) times the linear lens filter (`L + GlassColor` or red
-  remap), glowing with behind × filter (#300, #340, [lamp glass](#lamp-glass)).
-- Scrambled swatch lenses (`_scrambled`) are dropped when >=50% rays meet a
-  lamp (any ray for clear swatches, #250) and tint the lamp behind; flat lenses
-  are baked normally (#300, #340).
-- Plain `glass` over lamps stays DSF window glass (#379, #389). Textured
-  `lights_glass` covers over lamps bake at Forza opacity and pass `(1 - a)^2`
-  of glow; `lights_gls_*` with `GlassMaxOpacity < 1` bakes at cap
-  (`lights_gls_noemit` included); second-skin covers over lens texels drop
-  (#190). Tiling lamp parts unwrap per triangle up to 25% outside area or when
+- `detail_glass_clear`, `_amber`, `_red` draw natively on the GPU via custom `SSIC` `GPCH`
+  shaders: twin-pass `FORZA_LensMultiply` (`DESTCOLOR, ZERO`, `zwrite=0`, `cullmode=2`) +
+  `FORZA_LensReflect` (`ONE, ONE` Fresnel clearcoat sharing the same VB/IB slice). Exterior
+  `glass` lamp covers and non-window `lights_glass` covers draw via `FORZA_LampCover`
+  (premultiplied `ONE, INVSRCALPHA`, outputting `RGB = a^2 * coverRgb` and
+  `a_lin = a*(2 - a) = 1 - (1 - a)^2`, matching Forza's `(a*sqrt(C) + (1 - a)*sqrt(B))^2`
+  at both endpoints).
+  Transparent submodels are ordered `0..T-1` (`mul -> refl -> cover -> GLOBAL_Glass`, `T < 16`)
+  before opaque submodels with `MODL extra = 0x7`.
+- `detail_glass_*` and `lights_glass` sample a dedicated raw atlas family (`lights#raw`,
+  `Xenos PWL -> D3D9 sRGB`, raw alpha) so opaque `LIGHTS` keeps normal off-state darkening with
+  zero UV overlap corruption (185 + 48 cars). Backing rear lamps behind native `FORZA_LensMultiply`
+  lenses compensate their target glow alpha by `1 / filter` so GPU multiplication does not
+  double-attenuate them; `lenses.bake()` stays for `lights_gls_*` with `GlassMaxOpacity < 1`
+  and non-native paths. Tiling lamp parts unwrap per triangle up to 25% outside area or when
   finer LODs lie in one tile (#218, #229), streaks map to one column, rest to
   swatch; `Texturing.planned` keeps `plan()`'s materials across plates/damage
   rebuilds (#158, #173, #175).
