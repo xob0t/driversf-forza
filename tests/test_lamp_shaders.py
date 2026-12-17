@@ -2349,12 +2349,25 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             bundle = tex.build_cover_emit_maps(car.body, plan, place=place)
             self.assertIsNotNone(bundle, name)
             self.assertEqual(set(bundle.maps), {"reverse", "tail"}, name)
-            # Every mip level (0..N) of both maps decodes cleanly; indicator lbs never route to an emitting map.
+            # Every stored mip level (0..mip_count-1) of both maps decodes cleanly; indicator lbs never route to an emitting map.
             for fn, (dds_b, m_max, _, _) in bundle.maps.items():
                 self.assertGreater(m_max, 0.0, (name, fn))
-                w, h, _ = dds_fmt.decode_dds(dds_b)
-                self.assertGreaterEqual(w, 64)
-                self.assertGreaterEqual(h, 32)
+                h0, w0 = struct.unpack_from("<II", dds_b, 12)
+                mip_count = struct.unpack_from("<I", dds_b, 28)[0]
+                self.assertGreaterEqual(w0, 64)
+                self.assertGreaterEqual(h0, 32)
+                self.assertGreaterEqual(mip_count, 2)
+                off = dds_fmt.DDS_HEADER_SIZE
+                mw, mh = w0, h0
+                for mip in range(mip_count):
+                    nb = max(1, (mw + 3) // 4) * max(1, (mh + 3) // 4) * 16
+                    mip_dds = dm.dds_header(mw, mh, 1, template=None, fourcc=b"DXT5") + dds_b[off : off + nb]
+                    dw, dh, px = dds_fmt.decode_dds(mip_dds)
+                    self.assertEqual((dw, dh), (mw, mh), (name, fn, mip))
+                    self.assertEqual(len(px), mw * mh * 4, (name, fn, mip))
+                    off += nb
+                    mw, mh = max(1, mw // 2), max(1, mh // 2)
+                self.assertEqual(off, len(dds_b), (name, fn))
             if name == "LOT_EspritTurbo_80":
                 ind_lbs = {
                     l.light_id + 1
@@ -2363,6 +2376,15 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 }
                 self.assertTrue(ind_lbs)
                 self.assertTrue(ind_lbs.isdisjoint(bundle.lb_to_func))
+        # Equivalent front and rear lights_glass covers share one unlit base spec (avoiding
+        # a duplicate 14 KiB unlit MACO that previously pushed FH1:ULT_GTR_12 over 0x280000).
+        ult_dir = REPO / "out" / "cache" / "fh1" / "ULT_GTR_12"
+        if ult_dir.is_dir():
+            ult = forza2dsf.load_car(ult_dir, "ULT_GTR_12")
+            tex_u = dm.Texturing(ult_dir, size=(512, 512), native_optics=True)
+            tex_u.plan(ult.body, {1, 3, 5})
+            tex_cov_specs = [s for s in tex_u.optics_cov_specs if s.is_textured]
+            self.assertEqual(len(tex_cov_specs), 1)
 
     def test_add_geometry_splits_rear_cover_sub_by_lamp_function(self) -> None:
         """P1 #1: add_geometry routes triangles of a single multi-lamp rear lights_glass subsection

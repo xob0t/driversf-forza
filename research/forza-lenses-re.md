@@ -1018,14 +1018,13 @@ multi-layer lamp stack natively on the GPU:
     `ACU_NSX_05`, `CHE_CorvetteZ06_02`, `ULT_GTR_12`, `FER_360_99`, `LOT_EspritTurbo_80`,
     `FOR_CountrySquire_66`, `AMC_Gremlin_73`, plus controls `MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`).
   - `render_compare diff` (`out/rc/lamp-cover-751`, `origin/master` `6331da5a` vs clean code commit
-    `94816ad1`): `12 changed (8 drawn differently, 4 alike)`:
+    `47adc86f`): `12 changed (7 drawn differently, 5 alike)`:
     - 7 target/review rear-cover cars change strictly on rear lamps (`CHE_CorvetteZ06_02` 53%/50%,
       `AMC_Gremlin_73` 41%/29%, `FOR_CountrySquire_66` 40%/37% improving score `7.191 -> 5.94`,
       `LOT_EspritTurbo_80` 24%/23%, `ACU_NSX_05` 17%/11%, `MAZ_RX7_90` 11%/10%, `FER_512TR_91` 10%/7%).
-    - `ULT_GTR_12` (`0.369 -> 0.369`, `dE = 0.0`) had kind-2 exterior `MDXN` near the 2.5 MiB cap
-      (`2,566,144 B` before), so 2 cloned MACOs triggered the automatic exterior cabin-detail fallback
-      (`added side day 11%` / `cabin side day 2%`, 84 upper-window trim pixels; `0%` rear-lamp diff).
-    - `FER_360_99` and all 3 controls (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
+    - Deduplicating equivalent front/rear unlit `lights_glass` base MACOs keeps `ULT_GTR_12`
+      kind-2 exterior `VEHC` at `0x27d000` (< `0x280000`, zero cabin-detail fallback) and `0%` drawn differently.
+    - `ULT_GTR_12`, `FER_360_99`, and all 3 controls (`MAZ_RX7_97`, `BMW_M5_12`, `AUD_R8GT_11`) are `0%` drawn differently.
   - Paired headless VM `-Lights -Palette 0` captures on the final shader bytecode & newly built
     v3+v2-compat `dsfcars.asi` (`vm1-20261217-235917` before [`6331da5a` v2 covers] vs
     `vm1-20261218-001053` after [`94816ad1` v3 per-function XY covers], both `stage=finished`,

@@ -2283,12 +2283,10 @@ class Texturing:
                     and m.family == fm.LIGHTS
                     and m.kind == "textured"
                 ):
-                    pool = section.vertices_for(sub)
-                    is_rear = bool(pool) and any(
-                        (pool[a].position[2] + pool[b].position[2] + pool[c].position[2]) > 0.0
-                        for a, b, c in sub.triangles()
-                    )
-                    spec = lamp_shaders.cover_spec("lights_glass", full_settings, is_rear=is_rear)
+                    # Front and rear lights_glass with identical Forza settings share one unlit
+                    # base FORZA_LampCover MACO (M_max = 0); emitting rear triangles route per
+                    # lamp function to cloned emitting MACOs in install_cover_emit_data().
+                    spec = lamp_shaders.cover_spec("lights_glass", full_settings)
                     idx = cov_by_spec.setdefault(spec, len(self.optics_cov_specs))
                     if idx == len(self.optics_cov_specs):
                         self.optics_cov_specs.append(spec)
@@ -4067,22 +4065,22 @@ class Texturing:
         return True
 
     def _collect_rear_cover_emit_tris(self, sections, lamps):
-        """Collect finest-LOD rear textured FORZA_LampCover triangles: `(P, lb)` or None."""
+        """Collect finest-LOD rear textured FORZA_LampCover triangles: `(P, lb, cov_idx)` or None."""
         cov_lods: list[int] = []
-        per_lod: dict[int, tuple[list, list]] = {}
+        per_lod: dict[int, tuple[list, list, list]] = {}
         for section in sections:
             for sub in section.subsections:
                 cov_idx = self.optics_cov_map.get(id(sub))
                 if cov_idx is None:
                     continue
                 spec = self.optics_cov_specs[cov_idx]
-                if not (spec.is_textured and spec.is_rear):
+                if not spec.is_textured:
                     continue
                 pool = section.vertices_for(sub)
                 if not pool:
                     continue
                 sid = id(sub)
-                lod_bucket = per_lod.setdefault(sub.lod, ([], []))
+                lod_bucket = per_lod.setdefault(sub.lod, ([], [], []))
                 for k, tri in enumerate(sub.triangles()):
                     if (sid, k) in self.dropped:
                         continue
@@ -4092,12 +4090,17 @@ class Texturing:
                     cov_lods.append(sub.lod)
                     lod_bucket[0].append(pts)
                     lod_bucket[1].append(lamps.light_byte(sub, k))
+                    lod_bucket[2].append(cov_idx)
         if not cov_lods:
             return None
-        p_list, lb_list = per_lod[min(cov_lods)]
+        p_list, lb_list, idx_list = per_lod[min(cov_lods)]
         if not any(lb > 0 for lb in lb_list):
             return None
-        return np.asarray(p_list, dtype=np.float64), np.asarray(lb_list, dtype=np.int64)
+        return (
+            np.asarray(p_list, dtype=np.float64),
+            np.asarray(lb_list, dtype=np.int64),
+            np.asarray(idx_list, dtype=np.int64),
+        )
 
     def _backing_dsf_alpha(self, fam: str, cache: dict[str, np.ndarray]) -> np.ndarray:
         """Final DSF backing Lights alpha (sh, sw) in [0, 1] for `fam` (converted + _glow override)."""
@@ -4378,13 +4381,13 @@ class Texturing:
             or self.atlases is None
             or fm.LIGHTS not in self.families
             or fm.LIGHTS_RAW not in self.regions
-            or not any(s.is_textured and s.is_rear for s in self.optics_cov_specs)
+            or not any(s.is_textured for s in self.optics_cov_specs)
         ):
             return None
         cov = self._collect_rear_cover_emit_tris(sections, lamps)
         if cov is None:
             return None
-        p_cov, lb_cov = cov
+        p_cov, lb_cov, idx_cov = cov
         collected = self._collect_rear_backing_groups(sections, lamps)
         if collected is None:
             return None
@@ -4395,6 +4398,7 @@ class Texturing:
             by_func.setdefault(fn, []).append(lb)
         maps: dict[str, tuple[bytes, float, float, tuple[float, float, float, float]]] = {}
         active_lb_to_func: dict[int, str] = {}
+        func_cov_specs: dict[str, frozenset[int]] = {}
         for fn in sorted(by_func):
             fn_lbs = frozenset(by_func[fn])
             sel = np.isin(lb_cov, sorted(fn_lbs))
@@ -4411,11 +4415,12 @@ class Texturing:
             )
             if built is not None:
                 maps[fn] = built
+                func_cov_specs[fn] = frozenset(int(v) for v in np.unique(idx_cov[sel]))
                 for lb in fn_lbs:
                     active_lb_to_func[lb] = fn
         if not maps:
             return None
-        return CoverEmitBundle(maps=maps, lb_to_func=active_lb_to_func)
+        return CoverEmitBundle(maps=maps, lb_to_func=active_lb_to_func, cov_specs=func_cov_specs)
 
     def build_cover_emit_map(
         self, sections, lamps, place=None
@@ -5047,6 +5052,7 @@ class CoverEmitBundle:
 
     maps: dict[str, tuple[bytes, float, float, tuple[float, float, float, float]]]
     lb_to_func: dict[int, str]
+    cov_specs: dict[str, frozenset[int]] = field(default_factory=dict)
 
 
 def _rear_lb_functions(lamps) -> dict[int, str]:
@@ -5214,13 +5220,13 @@ class Binding:
         cover triangles stay on the base MACO (`M_max = 0`)."""
         if data is None or not data.maps:
             return False
-        rear_specs = [
+        tex_specs = [
             (k, f"{OPTICS_COV_TEX_PREFIX}{k}")
             for k, spec in enumerate(self.texturing.optics_cov_specs)
-            if spec.is_textured and spec.is_rear
+            if spec.is_textured
         ]
-        rear_specs = [(k, key) for k, key in rear_specs if key in self.installed.materials]
-        if not rear_specs:
+        tex_specs = [(k, key) for k, key in tex_specs if key in self.installed.materials]
+        if not tex_specs:
             return False
         seed = self._uid_seed
         full_drsp = child(child(full_vehc, "MDXN"), "DRSP")
@@ -5248,7 +5254,10 @@ class Binding:
                 full_drsp, stream, "TEXC", "UIDC", emit_uid, texture_entry(host_texc, emit_dds, emit_uid)
             )
             fn_lbs = [lb for lb, fn in data.lb_to_func.items() if fn == func]
-            for k, key in rear_specs:
+            fn_cov = data.cov_specs.get(func)
+            for k, key in tex_specs:
+                if fn_cov is not None and k not in fn_cov:
+                    continue
                 base_uid = self.installed.materials[key]
                 base_maco = full_base_maco.get(base_uid)
                 if base_maco is None:
