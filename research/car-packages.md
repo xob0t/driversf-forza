@@ -245,9 +245,61 @@ The game-side runtime took a generic name (`dsfcars`); the repo, Python package 
 uninstall over an old-named install) renames folders/manifests/paths idempotently with
 `"migration": "started"` crash recovery; `car_manager` refuses unmigrated installs.
 
+## Runtime GUI, locale and font injection (confirmed-static & confirmed-runtime)
+
+When `dsfcars.asi` advertises `archive.gui_pictures`, `locale.strings`, and `hud.fonts`,
+`car_gui.generate()` writes three tiny text lists under `dsfcars\cars\` instead of copying
+`Install\gui.sp` (80–160 MB), `media\Fonts.fchunk`, and `Locale\<lang>\global.fchunk` under
+`dsfcars\generated\`. When all three capabilities are present (and no traffic AI redirect is
+active), `dsfcars\generated\` is removed completely and enabling/disabling a car touches only
+hundreds of bytes. Missing capabilities fall back cleanly to legacy generated copies and
+`redirect.txt`.
+
+| Capability | List file (`dsfcars\cars\`) | ASI module | Hook sites (`Driver.exe` 1.04) |
+| --- | --- | --- | --- |
+| `archive.gui_pictures` | `pictures.txt` (`<name> <rel_dds>`) | `gui_virtual.cpp` + `mod_archive.cpp` | `0x005A13C4` (`h_spool_open`) + existing CHNK reader hooks (`h_poll`, `h_name`, `h_read_entry`, `h_load_mem`, `h_close`) |
+| `locale.strings` | `strings.txt` (`<id> <utf8_or_\uXXXX>`) | `mod_locale.cpp` | `0x008352B0` (`LookupById`), `0x00835320` (`LookupByWideStr`), `0x008353A0` (`LookupByStr`) |
+| `hud.fonts` | `glyphs.txt` (`glyph <code> <badge\|plate> <rel_png>`, `emblem <rel_dds>`) | `font_virtual.cpp` + `mod_archive.cpp` | `0x00496DC6` (async `.fchunk` open), `0x00497256` (sync `.fchunk` open) + existing CHNK reader hooks |
+
+- **Virtual `Install\gui.sp` (`archive.gui_pictures`):** `gui.sp` opens through the unified
+  spool loader (`0x0059DE1E` -> `0x005A1160` -> `0x005A11E0` -> `call 0x008FC530` at
+  `0x005A13C4`) in two distinct readers (main menu `install\gui.sp` and Story `Install\GUI.sp`),
+  tracked concurrently in `g_gui_readers[4]`. On `h_poll` state 3, `gui_inject` appends one
+  virtual `SPOI` root entry per picture (extending the side table past `kInline = 1100` if
+  needed). When `SceneModelType1` reads `SSIC/NONR` (`0x00857B27`) and parses it via
+  `h_load_mem` (`0x008FC400`), `gui_virtual_build_nonr` swaps `UIDL` (capped at the engine's
+  2400-node bump pool at `0x00494950`), `SPOL` (supported past 1100 by `h_spol_load`), and
+  `SSLP` with per-reader extended buffers (`flag = 1`, freed on `h_close`). Each picture's
+  `SPOI` (`143360` B CHNK wrapping `picture.dds` with the `FUN_00baa250` name hash UID) is
+  synthesized on demand in `h_read_entry`.
+- **Runtime `"ID:n"` string lookup (`locale.strings`):** All 6 calls to `FUN_00835890` (the
+  SLRR binary search on singleton `[0x0124A794]` subtables `+0x14` and `+0x20`) live inside
+  `0x008352B0`, `0x00835320` (`swscanf` `L"ID:%d"`), and `0x008353A0` (`FUN_00835250`).
+  `mod_locale.cpp` hooks all three so vanilla strings always win and misses binary-search
+  `strings.txt` (language-independent, covering both `700000+` display names and `900000+`
+  maker-list glyph strings read by `mod_hud.cpp`).
+- **Virtual `media\Fonts.fchunk` (`hud.fonts`):** Opened via `0x00729A05` through the `.fchunk`
+  loader (`0x00496DC6` async / `0x00497256` sync `call 0x008FC530`). On root `h_poll` state 3,
+  `font_virtual_prepare` locates `vehicles_font` (`FNTD` font ID `0x6FFB8415`, `PCKG[2]`),
+  decodes listed RGBA PNGs using a self-contained RFC-1951 DEFLATE + 5-filter PNG decoder
+  (static CRT only: `KERNEL32.dll` + `USER32.dll`), shelf-packs them onto extra `1024x500`
+  DXT5 pages (matching page 0's dimensions read by `0x007296BD`), appends optional
+  `FORZA_LOGO_UID` (`emblem.dds`), and builds the extended `FNTD` (with `HUD_SLOT_CODES`).
+  Handles both `SceneModelType1` paths around `0x008FC860` (`0x280000` = 2.5 MiB at
+  `0x00857AA6..0x00857AC3`): whole-`MDXN` read (`<= 0x280000`) and streamed `DRSP[0]` read
+  (`> 0x280000`). `h_load_mem` swaps `FNTD` (`flag = 1`), and temporary DXT5 page staging
+  buffers are freed when `Fonts.fchunk` closes.
+- **Confirmed-runtime (headless VM):** Verified with 3 packages (`ASC_KZ1R_12`, `BMW_M3E30_91`,
+  `BMW_1M_11`) and after disabling `ASC_KZ1R_12` with zero `dsfcars\generated\` files on disk:
+  runs `vm1-20261217-184403` (3 cars: `143/143 OWNED`, `ASCARI` and `BMW` maker list badges &
+  names, all 3 virtual `gui.sp` SPOIs served on demand, `KZ1R` / `1 SERIES M COUPE` / `M3`
+  garage pictures, HUD/panel badges & plates, Forza card emblems, 0 crashes) and
+  `vm1-20261217-184915` (`ASC_KZ1R_12` disabled: `142/142 OWNED`, `ASCARI` removed cleanly,
+  `BMW` intact, 0 crashes). Earlier runs `vm1-20261217-181018`, `vm1-20261217-182859`, and
+  `vm1-20261217-183335` confirmed driving HUD badge/plate rendering and concurrent `gui.sp`
+  readers (`install\gui.sp` + `Install\GUI.sp`).
+
 ## Open
 
-- Runtime string source for `"ID:n"` (`FUN_00835250`/`FUN_008352B0`) and runtime glyph pages,
-  which would eliminate the generated GUI/locale copies.
 - Multi-car pack manifest (currently a folder of `.dsfcar` files) and per-package engine
   sound templates.

@@ -372,3 +372,130 @@ class PictureSpoiTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui_assets.add_pictures(VANILLA_GUI, self.out, self.pictures(9), root_limit=self.vanilla + 8)
         self.assertFalse(self.out.exists())
+
+
+class RuntimeGuiInjectionTest(unittest.TestCase):
+    """Capability-gated runtime injection writes lightweight lists under dsfcars/cars/ instead of
+    copying gui.sp, Fonts.fchunk and Locale/*/global.fchunk under dsfcars/generated/."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.game = self.tmp / "game"
+        (self.game / "Install").mkdir(parents=True)
+        (self.game / "media").mkdir(parents=True)
+        (self.game / "Locale" / "English").mkdir(parents=True)
+        (self.game / car_gui.GUI).write_bytes(b"gui")
+        (self.game / car_gui.FONTS).write_bytes(b"fonts")
+        (self.game / "Locale" / "English" / "global.fchunk").write_bytes(b"loc")
+        folder = self.game / "dsfcars" / "cars" / "forza.fh1.LAM_Reventon_08"
+        folder.mkdir(parents=True)
+        (folder / "picture.dds").write_bytes(b"DDS " + bytes(124))
+        (folder / "badge.png").write_bytes(xds.png_bytes(4, 3, bytearray(48)))
+        (folder / "plate.png").write_bytes(xds.png_bytes(5, 2, bytearray(40)))
+        (folder / "emblem.dds").write_bytes(b"DDS emblem")
+        self.cars = [
+            {
+                "id": 304,
+                "key": "forza.fh1.LAM_Reventon_08",
+                "manifest": {
+                    "names": {"maker_group": "LAMBORGHINI", "model": "REVENT\u00d3N", "family": None},
+                    "source": {"media": "LAM_Reventon_08"},
+                },
+                "folder": folder,
+            }
+        ]
+        for name, value in (("vanilla_codes", ({}, {})), ("read_strings", {}), ("require_vanilla_stats", None)):
+            patcher = mock.patch.object(gui_assets, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run(self, caps):
+        def fake_copy(*args, **_kwargs):
+            args[1].write_bytes(b"copy")
+            return {}
+
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "add_pictures", side_effect=fake_copy) as add_pic,
+            mock.patch.object(gui_assets, "add_glyphs", side_effect=fake_copy) as add_fnt,
+            mock.patch.object(gui_assets, "add_strings", side_effect=fake_copy) as add_str,
+            mock.patch(
+                "dsfforza.build.dsfcar.emblem_problems", side_effect=lambda d: [] if d.startswith(b"DDS") else ["bad"]
+            ),
+        ):
+            report = car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities=caps)
+        return report, add_pic, add_fnt, add_str
+
+    def test_all_three_capabilities_skip_generated_and_clean_stale_files(self):
+        stale = self.game / car_gui.GENERATED
+        stale.mkdir(parents=True)
+        (stale / "gui.sp").write_bytes(b"stale")
+        (stale / "Fonts.fchunk").write_bytes(b"stale")
+        (stale / car_gui.REDIRECT).write_text("Install\\gui.sp|dsfcars\\generated\\gui.sp\n", encoding="utf-8")
+
+        caps = {car_gui.CAP_GUI_PICTURES, car_gui.CAP_LOCALE_STRINGS, car_gui.CAP_HUD_FONTS}
+        report, add_pic, add_fnt, add_str = self._run(caps)
+        add_pic.assert_not_called()
+        add_fnt.assert_not_called()
+        add_str.assert_not_called()
+        self.assertFalse(stale.exists())
+        self.assertEqual(report["redirects"], [])
+        self.assertEqual(report["runtime"], ["gui.sp", "strings", "Fonts.fchunk"])
+
+        pics = (self.game / car_gui.PICTURES_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"dsfforza_lam_reventon_08 dsfcars\cars\forza.fh1.LAM_Reventon_08\picture.dds", pics)
+
+        strs = (self.game / car_gui.STRINGS_LIST).read_text(encoding="utf-8")
+        self.assertIn("700000 LAMBORGHINI", strs)
+        self.assertIn("700001 REVENT\u00d3N", strs)
+        self.assertIn(f"{gui_assets.GLYPH_STRING_BASE + 256} \\u0100", strs)
+
+        glyphs = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"glyph 256 badge dsfcars\cars\forza.fh1.LAM_Reventon_08\badge.png", glyphs)
+        self.assertIn(r"glyph 257 plate dsfcars\cars\forza.fh1.LAM_Reventon_08\plate.png", glyphs)
+        self.assertIn(r"emblem dsfcars\cars\forza.fh1.LAM_Reventon_08\emblem.dds", glyphs)
+
+        # Disabling all cars clears the runtime lists too.
+        car_gui.generate(self.game, [], log=lambda _: None, capabilities=caps)
+        for rel in (car_gui.PICTURES_LIST, car_gui.STRINGS_LIST, car_gui.GLYPHS_LIST, car_gui.HUD_LUA):
+            self.assertFalse((self.game / rel).exists())
+
+    def test_partial_capability_only_skips_gui_sp(self):
+        report, add_pic, add_fnt, add_str = self._run({car_gui.CAP_GUI_PICTURES})
+        add_pic.assert_not_called()
+        add_fnt.assert_called_once()
+        add_str.assert_called_once()
+        self.assertTrue((self.game / car_gui.PICTURES_LIST).exists())
+        self.assertFalse((self.game / car_gui.STRINGS_LIST).exists())
+        self.assertFalse((self.game / car_gui.GLYPHS_LIST).exists())
+        self.assertFalse((self.game / car_gui.GENERATED / "gui.sp").exists())
+        self.assertTrue((self.game / car_gui.GENERATED / "Fonts.fchunk").exists())
+        redirect = (self.game / car_gui.GENERATED / car_gui.REDIRECT).read_text(encoding="utf-8")
+        self.assertNotIn("gui.sp", redirect)
+        self.assertIn("Fonts.fchunk", redirect)
+        self.assertEqual(report["runtime"], ["gui.sp"])
+
+    def test_legacy_fallback_removes_stale_runtime_lists(self):
+        for rel in (car_gui.PICTURES_LIST, car_gui.STRINGS_LIST, car_gui.GLYPHS_LIST):
+            (self.game / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.game / rel).write_text("stale\n", encoding="utf-8")
+        _, add_pic, add_fnt, add_str = self._run(set())
+        add_pic.assert_called_once()
+        add_fnt.assert_called_once()
+        add_str.assert_called_once()
+        for rel in (car_gui.PICTURES_LIST, car_gui.STRINGS_LIST, car_gui.GLYPHS_LIST):
+            self.assertFalse((self.game / rel).exists())
+        self.assertTrue((self.game / car_gui.GENERATED / "gui.sp").exists())
+
+    def test_runtime_mode_preserves_traffic_redirect(self):
+        from dsfforza.build import traffic
+
+        ai_copy = self.game / traffic.AI_COPY
+        ai_copy.parent.mkdir(parents=True, exist_ok=True)
+        ai_copy.write_bytes(b"ai")
+        caps = {car_gui.CAP_GUI_PICTURES, car_gui.CAP_LOCALE_STRINGS, car_gui.CAP_HUD_FONTS}
+        self._run(caps)
+        redirect = (self.game / car_gui.GENERATED / car_gui.REDIRECT).read_text(encoding="utf-8")
+        self.assertIn(r"media\san_franciscoAI.fchunk|dsfcars\traffic\san_franciscoAI.fchunk", redirect)
+        self.assertFalse((self.game / car_gui.GENERATED / "gui.sp").exists())
+        self.assertFalse((self.game / car_gui.GENERATED / "Fonts.fchunk").exists())

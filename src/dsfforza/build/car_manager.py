@@ -331,7 +331,8 @@ class Manager:
             self.log(f"no {car_gui.GUI} and {car_gui.FONTS} in {self.gui_base}: no garage pictures, badges or plates")
             return
         cars = [{"id": i, "key": k, "manifest": self.manifest(k), "folder": self.cars_dir / k} for i, k in enabled]
-        car_gui.generate(self.game, cars, base=self.gui_base, log=self.log)
+        caps = plugin_capabilities(self.game / PLUGIN) or set()
+        car_gui.generate(self.game, cars, base=self.gui_base, log=self.log, capabilities=caps)
 
     def lua(self, enabled: list[tuple[int, str]]) -> str:
         """packages.lua: what ported.lua gives register.lua per car, for the enabled packages."""

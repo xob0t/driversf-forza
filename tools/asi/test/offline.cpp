@@ -21,6 +21,7 @@ int mod_hands_selftest();
 int mod_garage_keys_selftest();
 int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
+int mod_locale_selftest(const char* dir);
 int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
 long mod_render_dropped();
@@ -204,6 +205,7 @@ static int spawn_child(const char* exe, const char* mode)
 static int mismatch_test()
 {
     *(BYTE*)0x008FC400 ^= 0xFF;   // archive: last replaced function ("open in memory")
+    *(BYTE*)0x008353A0 ^= 0xFF;   // locale: last string-lookup function (LookupByStr)
     *(BYTE*)0x00711411 ^= 0xFF;   // garage: maker index read, late in the maker-group edits
     *(BYTE*)0x007118A5 ^= 0xFF;   // hud: card emblem site (checked after the picture-slot calls)
     *(BYTE*)0x00BB5A96 ^= 0xFF;   // render: the trap branch (checked after both push calls)
@@ -215,6 +217,7 @@ static int mismatch_test()
     CHECK(memcmp((void*)0x005E7E04, kFakeHook, 5) == 0);               // lua bootstrap: stood down cleanly
     CHECK(*(BYTE*)0x005E7DB7 == 0x68 && *(unsigned*)0x005E7DB8 != 0x005E4AB0);  // lua heap still applied
     CHECK(*(BYTE*)0x008FB340 == 0x8B && *(BYTE*)0x008FBE90 == 0x53);    // archive: no site replaced
+    CHECK(*(BYTE*)0x008352B0 == 0x56 && *(BYTE*)0x00835320 == 0x51);    // locale: no site replaced
     CHECK(*(BYTE*)0x0085A9B2 == 0xEB);                                 // large_files is its own patch
     CHECK(*(unsigned*)(0x006C7D90 + 1) == 0x3728);                     // garage object size vanilla
     CHECK(*(unsigned*)(0x006C54C2 + 2) == 0x20FC && *(unsigned*)(0x006C57F3 + 2) == 0x31DC);  // groups vanilla
@@ -455,6 +458,8 @@ int main(int argc, char** argv)
     CHECK(mod_hands_selftest() == 0);
     // Car packages ([archive] packages): list, checks, injection, reads, SSLP/VSCT copies, the sites.
     CHECK(mod_archive_pkg_selftest(dsf_plugin_dir()) == 0);
+    // Runtime localized strings ([locale]): UTF-8/escape parsing and ID:n hooks.
+    CHECK(mod_locale_selftest(dsf_plugin_dir()) == 0);
     // Draw queue: the three pushes go through the plugin, the trap branch is gone, and a
     // full queue drops the entry (FUN_00BB5710's thiscall, through the patched site).
     {

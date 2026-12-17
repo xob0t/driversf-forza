@@ -804,6 +804,7 @@ and mesh mismatches. No per-model correction is applied.
 | low Fresnel powers raised to 2, bias lowered to 0.05 | `picture_paint` | fitted | `#550` |
 | depth biases: back faces, cockpit shell, behind lenses | `BACK_FACE_BIAS`, `INTERIOR_BIAS`, `INTERIOR_LENS_BIAS` | fitted | `#550` |
 | GUI copies require vanilla `vehicleStats` | `require_vanilla_stats` | derived | `#544` |
+| runtime `gui.sp` SPOI (`143360` B), `Fonts.fchunk` extra pages + `FNTD` (`0x280000` `MDXN`/`DRSP[0]` split), and `"ID:n"` lookup (`0x008352B0`/`00835320`/`008353A0`) | `gui_virtual.cpp`, `font_virtual.cpp`, `mod_locale.cpp`, `car_gui.py` | derived | confirmed-static & confirmed-runtime (`vm1-20261217-184403`, `-184915`; `car-packages.md`) |
 
 ## Open
 

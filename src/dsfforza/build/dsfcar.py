@@ -82,6 +82,12 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/ssic_optics.cpp) so .dsfcar packages work on unmodified vanilla dngvehicles.sp.
 # "lua.bootstrap": [lua] bootstrap, built-in Lua bootstrapper hooking OpenScriptLoader (0x005E7E04)
 # so dsfcars.asi loads Common\UserLuaScripts\bootstrap.lua and logs print() without DriverNGHook.
+# "archive.gui_pictures": [archive] pictures_list, virtual Install\gui.sp SPOI injection from per-car
+# picture.dds files (tools/asi/src/gui_virtual.cpp) without writing dsfcars\generated\gui.sp.
+# "locale.strings": [locale] strings_list, runtime ID:n lookup hook at 0x008352B0/00835320/008353A0
+# (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
+# "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
+# injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -90,6 +96,9 @@ CAPABILITIES = {
     "archive.slots",
     "archive.lamp_shaders",
     "lua.bootstrap",
+    "archive.gui_pictures",
+    "locale.strings",
+    "hud.fonts",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 

@@ -1041,3 +1041,42 @@ submitted after it filled, for that frame only.
 Offline (`build.ps1 -Test`): the four sites patch, the mismatch run leaves
 the calls vanilla, and three appends through the patched call site onto a
 two-entry queue keep two entries and count one drop.
+
+## Runtime strings (`[locale]`), virtual `gui.sp` and virtual `Fonts.fchunk`
+
+Capabilities `archive.gui_pictures`, `locale.strings`, and `hud.fonts`
+(`tools/asi/src/gui_virtual.cpp`, `tools/asi/src/mod_locale.cpp`,
+`tools/asi/src/font_virtual.cpp`; wired in `tools/asi/src/mod_archive.cpp`).
+See `car-packages.md`, "Runtime GUI, locale and font injection" for the
+car-manager integration and VM verification runs (`vm1-20261217-184403`,
+`vm1-20261217-184915`).
+
+- **`[locale]` (`mod_locale.cpp`):** hooks all three string-manager lookup entry
+  points in `Driver.exe` 1.04 (all 6 calls to SLRR search `0x00835890` live in
+  these three functions; confirmed-static):
+  - `0x008352B0` (`LookupById(this, int id)`, prologue `56 8B F1 33 C0 8D 4E 14`)
+  - `0x00835320` (`LookupByWideStr(this, const wchar_t*)`, `swscanf` `L"ID:%d"` at `0x00E35A0C`, prologue `51 8B 44 24 08 56 8B F1`)
+  - `0x008353A0` (`LookupByStr(this, const char*)`, calls `0x00835250`, prologue `51 56 8B F1 8B 4C 24 0C`)
+  Vanilla subtables (`+0x14`, `+0x20`) are searched first; misses binary-search
+  `[locale] strings_list` (default `dsfcars\cars\strings.txt`, UTF-8 with
+  `\uXXXX` escapes). Verified in `offline.exe` (including atomic mismatch check
+  flipping `0x008353A0`) and in-game (`vm1-20261217-184403`,
+  `vm1-20261217-184915`).
+- **Virtual `Install\gui.sp` (`gui_virtual.cpp`):** uses the existing spool-open
+  hook `0x005A13C4` and CHNK reader hooks (`h_poll`, `h_name`, `h_read_entry`,
+  `h_load_mem`, `h_close`), tracking up to 4 concurrent `gui.sp` readers
+  (the game opens both `install\gui.sp` and `Install\GUI.sp`). Reads `[archive]
+  pictures_list` (default `dsfcars\cars\pictures.txt`), extends `SSIC/NONR`
+  `UIDL` (bounded by `0x00494950`'s 2400-node pool), `SPOL`, and `SSLP` on
+  `h_load_mem`, and synthesizes each `143360`-byte `SPOI` CHNK on demand from
+  `picture.dds`.
+- **Virtual `media\Fonts.fchunk` (`font_virtual.cpp`):** hooks `.fchunk` open
+  calls `0x00496DC6` (async, `E8 65 57 46 00`) and `0x00497256` (sync,
+  `E8 D5 52 46 00`) to `0x008FC530`, reads `[archive] glyphs_list` (default
+  `dsfcars\cars\glyphs.txt`), decodes 8-bit RGBA PNGs with an embedded RFC-1951
+  DEFLATE + 5-filter decoder and DXT5 encoder (zero new DLL imports — static CRT
+  only, `KERNEL32.dll` + `USER32.dll`), injects extra `1024x500` DXT5 pages and
+  optional `FORZA_LOGO_UID` card emblem via either `MDXN` (`<= 0x280000`) or
+  streamed `DRSP[0]` (`> 0x280000`, `0x00857AA6..0x00857AC3`), and swaps `FNTD`
+  in `h_load_mem`. Temporary page buffers are released when `Fonts.fchunk`
+  closes while the extended `FNTD` stays resident.

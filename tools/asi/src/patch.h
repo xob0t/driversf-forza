@@ -127,6 +127,12 @@ void* alloc_exec(size_t n);
 //   lua.bootstrap     [lua] bootstrap: built-in Lua bootstrapper hooking OpenScriptLoader
 //                     (0x005E7E04) to run Common\UserLuaScripts\bootstrap.lua and log print()
 //                     to Driver.log without DriverNGHook.asi or VC++ x86 redistributable
+//   archive.gui_pictures  [archive] pictures_list: virtual Install\gui.sp SPOI injection from
+//                     per-car picture.dds files (gui_virtual.cpp), removing dsfcars\generated\gui.sp
+//   locale.strings    [locale] strings_list: runtime ID:n lookup hook at 0x008352B0/00835320/008353A0
+//                     (mod_locale.cpp), removing copied Locale\<lang>\global.fchunk files
+//   hud.fonts         [archive] glyphs_list: virtual media\Fonts.fchunk extra glyph pages and card
+//                     emblem injection (font_virtual.cpp), removing dsfcars\generated\Fonts.fchunk
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots archive.lamp_shaders lua.bootstrap archive.gui_pictures locale.strings hud.fonts"
 extern const char dsf_capabilities[];
