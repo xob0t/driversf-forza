@@ -772,9 +772,9 @@ on diffuse `LIGHT_SUN * A` alone. In Forza (`FH1 0x7a3e8`, emulated with `xenos.
 FH1 15:00 `TimeOfDayA.xml` lighting `S = (0.728, 0.590, 0.331)`, `CarHLColourTop = (0.510,
 0.511, 0.501)`), `Metallic.xml`'s `PaintScale = 0.5` halves the diffuse base so metallic's
 weighted mean stays energy-conserving (`0.97x` solid) and its lobe peak reaches `2.39x` solid
-(compressed by Forza's filmic shoulder and `bloomCutoff = 1.30..1.50`). In DSF's `GPCH 26`,
+(compressed by Forza's filmic shoulder). In DSF's `GPCH 26`,
 combining diffuse-solved `A` with uncapped `s2i = 0.4815` adds `s2i * 0.565 * (40, 39.125,
-30.194) * (R·E)^4.614 * A` (`10.44 * A` at lobe centre, ±31.7° half-maximum cone) on top of
+30.194) * (R·E)^4.614 * A` (`10.44 * A` at lobe centre, ±30.6° half-maximum cone) on top of
 `LIGHT_SUN * A`:
 
 - On `BMW_M5_12 [5]` (Silverstone II Metallic `#d6d6d4`, `A = (0.313, 0.361, 0.366)`,
@@ -786,11 +786,12 @@ combining diffuse-solved `A` with uncapped `s2i = 0.4815` adds `s2i * 0.565 * (4
   separately before `2F0359F4` multiplies `bloom.rgb * bloom.a * 0.1`, turning the blown-out
   panel into a flat white halo.
 - On `NIS_370Z_10 [3]` (Pearl White Metallic `#fcfcfc`, `Y601(A) = 0.567`), the lobe peak
-  reaches `7.60` linear (clamped to `6.0` by `GPCH 26`).
+  reaches `7.59` linear (clamped to `6.0` by `GPCH 26`).
 
 Applying the same `0CFF7616` bright-pass saturation bound from `knee` to the combined
 sun-facing + broad-lobe peak (`LIGHT_SUN * A + s2i * 0.565 * s_LightSpecularColour * A`) gives
-`paint.sheen_knee(A)`:
+`paint.sheen_knee(A)` (rounded to 4 decimals in `paint.shade`, introducing a <= `0.0006`
+quantization tolerance in modeled peak `Y601`):
 
 ```text
 s2i_max = max(0, (1 + La + 0.5 - LIGHT_SUN * (A · REC601)) / ((_DSF_SPEC_RGB * A) · REC601))
@@ -798,33 +799,36 @@ s2i_max = max(0, (1 + La + 0.5 - LIGHT_SUN * (A · REC601)) / ((_DSF_SPEC_RGB * 
 
 Across all 721 cars (4,196 picked finishes, merged FH1/FM4/DLC databases):
 
-- **852 of 4,196 finishes on 429 cars** (`118` at palette 0) lower `s2i`; all **1,799 solid
+- **852 of 4,196 finishes on 429 cars** (`118` at palette 0) lower `s2i`; all **1,799 zero-lobe
   finishes** and all dark/mid metallics (`302` blacks, `256` reds, dark/vivid blues such as
-  `BMW_M5_12 [0]` and `NIS_370Z_10 [0]`) stay unchanged (`s2i = 0.4815`).
-- `BMW_M5_12 [5]` (`#d6d6d4`) drops from `s2i = 0.4815` (`peak Y601 = 4.66`) to **`0.0876`**
+  `BMW_M5_12 [0]` and `NIS_370Z_10 [0]`) stay unchanged (`s2i = 0.4815`). Three nonmetallic-flagged
+  finishes carry explicit broad lobes in their colour XML and also cap (`LAM_GallardoLP570_11 [5]`,
+  `LAM_LP7004_12 [9]`, `BEN_PMContinental_11 [0]`).
+- `BMW_M5_12 [5]` (`#d6d6d4`) drops from `s2i = 0.4815` (`peak Y601 = 4.66`) to **`0.0875`**
   (`peak Y601 = 1.70`, matching vanilla bright metallic cars' `0.100` median); `AUD_R8GT_11 [0]`
-  (`#d0d0d0` satin) moves from `0.1612` (`1.95`) to `0.1225` (`1.70`).
-- **95 finishes on 92 cars** whose diffuse `LIGHT_SUN * A` already sits at `1.70` (e.g.
-  `NIS_370Z_10 [3]` `#fcfcfc`) cap to `s2i = 0.0` (peak `7.60 -> 1.70`), keeping albedo, glint
-  and clearcoat reflection intact.
+  (`#d0d0d0` satin) moves from `0.1612` (`1.95`) to **`0.1224`** (`1.70`).
+- **95 finishes on 92 cars** whose diffuse `LIGHT_SUN * A` already sits near `1.70` (unrounded
+  cap `< 0.00005`, e.g. `NIS_370Z_10 [3]` `#fcfcfc`) quantize to `s2i = 0.0` (peak `7.59 -> 1.70`),
+  keeping albedo, glint and clearcoat reflection intact.
 - Across all 2,397 nonzero-lobe finishes, sunlit broad-lobe peak `Y601` drops from `p90 = 3.87`,
-  `max = 7.74` to **`p90 = 1.70`, `max = 1.70`**; `survey_entry` median ΔE76 is unchanged at
-  `6.98`.
+  `max = 7.74` to **`p90 = 1.7001`, `max = 1.7006`** (4-decimal rounding tolerance across 367
+  finishes); all-finishes `survey_entry` median ΔE76 is unchanged at **`6.74`**.
 
 Confirmed-runtime in two paired headless VM runs (ClearDay):
 
 - `vm1-20261217-165420` (before) vs `vm1-20261217-165629` (after), `BMW_M5_12` palette `[5]`
   (`chase`, `rear`, `deck`, `fq`, `nose`): the blinding white halo obliterating the hood,
-  fender crest, A-pillar, mirror, and lower bumper intakes in `fq` (`observe-04`) and `nose`
-  (`observe-05`) is eliminated while preserving crisp metallic silver sheen and panel contours.
+  fender crest, A-pillar, mirror, and lower bumper intakes in matched `fq` (`observe-04`) and `nose`
+  (`observe-05`) captures is eliminated while preserving crisp metallic silver sheen and panel contours.
 - `vm1-20261217-170001` (before) vs `vm1-20261217-170222` (after), `NIS_370Z_10` palette `[3]`
   (`#fcfcfc`) and `MIT_LancerEvoVIGSR_99` palette `[3]` (`#0140a4` metallic blue): `EvoVI [3]`
-  is visually unchanged (`observe-08`, `observe-10`), `370Z [3]` removes the `s2i = 0.4815`
-  front/flank whiteout, and `370Z [3]` chase (`observe-02`, `s2i = 0.0`) exposed a separate
-  residual white-paint bloom from diffuse + additive grazing reflection (#733; Xenos emulation
-  of FH1 `0x7a3e8` confirms Forza's clearcoat is energy-conserving `(1 - fr) * lit + fr * env^2`
-  with `1 - fr = 0.6775` at `N·E = 0.20` and `0.4518` at `N·E = 0.10`, whereas DSF's `GPCH 26`
-  adds `refl` without attenuating `lit`).
+  is visually unchanged (`observe-08`, `observe-10`); on `370Z [3]`, `observe-03` captured
+  unmatched front angles (nose before vs front three-quarter after, so the matched BMW captures
+  are the primary visual check), while matched `370Z [3]` chase (`observe-02`, `s2i = 0.0`)
+  exposed a separate residual white-paint bloom from diffuse + additive grazing reflection (#733;
+  Xenos emulation of FH1 `0x7a3e8` confirms Forza's clearcoat is energy-conserving
+  `(1 - fr) * lit + fr * env^2` with `1 - fr = 0.6775` at `N·E = 0.20` and `0.4518` at `N·E = 0.10`,
+  whereas DSF's `GPCH 26` adds `refl` without attenuating `lit`).
 
 ### Roster check
 
