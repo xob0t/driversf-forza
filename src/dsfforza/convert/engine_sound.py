@@ -64,7 +64,6 @@ import hashlib
 import itertools
 import json
 import math
-import mmap
 import os
 import shutil
 import struct
@@ -77,7 +76,7 @@ import numpy as np
 
 from dsfforza import REPO
 from dsfforza.formats import wwise_bank as wb
-from dsfforza.formats.chnk import read_chunk, write_chunk
+from dsfforza.formats.chnk import read_chunk, read_root, write_chunk
 
 DEFAULT_DSF = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
 CACHE = REPO / "out" / "cache" / "sound"
@@ -192,7 +191,7 @@ def vanilla_sound(dsf: Path, spool: int) -> tuple[bytes, bytes]:
     from dsfforza.formats.vehicles import find
 
     with dsf.open("rb") as s:
-        entries = read_chunk(s, 0).entries
+        entries = read_root(s).entries
         for sid, index, kind in cv.sslp_records(s, entries):
             if sid == spool and kind == 0:
                 vsrt = find(find(entries[index].children, "NONR").children, "VSRT")
@@ -368,40 +367,58 @@ def find_pck(game: Path) -> Path | None:
     return None
 
 
+_PCK_BANK_TAGS = frozenset((b"BKHD", b"DIDX", b"DATA", b"HIRC", b"STID", b"STMG", b"ENVS", b"FXPR"))
+
+
+def _pck_bank_ids(f, q: int, out: set[int]) -> None:
+    """Collect DIDX media IDs and HIRC object IDs from a bank without reading DATA payloads."""
+    f.seek(q)
+    chdr = f.read(8)
+    if len(chdr) < 8 or chdr[:4] != b"BKHD":
+        return
+    while len(chdr) == 8 and chdr[:4] in _PCK_BANK_TAGS:
+        tag, n = chdr[:4], struct.unpack_from("<I", chdr, 4)[0]
+        body = q + 8
+        if tag == b"DIDX":
+            didx = f.read(n)
+            out.update(struct.unpack_from("<I", didx, i)[0] for i in range(0, n, 12))
+        elif tag == b"HIRC":
+            hirc = f.read(n)
+            p = 4
+            for _ in range(struct.unpack_from("<I", hirc, 0)[0]):
+                _t, osize, oid = struct.unpack_from("<III", hirc, p)
+                out.add(oid)
+                p += 8 + osize
+        else:
+            f.seek(body + n)
+        q = body + n
+        chdr = f.read(8)
+
+
 def pck_ids(path: Path) -> set[int]:
     """Bank, HIRC object, media and streamed file IDs of an AKPK package
     (header: magic, header size, version, then the language map, bank and stream
     lookup tables; LUT entries {u32 id, u32 block, u64 size, u32 start block, u32 language})."""
     out: set[int] = set()
-    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-        magic, _hsize, _ver, lang, banks, streams = struct.unpack_from("<4sIIIII", m, 0)
-        if magic != b"AKPK":
+    with path.open("rb") as f:
+        hdr = f.read(0x18)
+        if len(hdr) < 0x18 or hdr[:4] != b"AKPK":
             raise ValueError(f"{path}: not an AKPK package")
-        for at, size in ((0x18 + lang, banks), (0x18 + lang + banks, streams)):
-            count = struct.unpack_from("<I", m, at)[0]
+        _magic, _hsize, _ver, lang, banks, streams = struct.unpack("<4sIIIII", hdr)
+        for is_banks, at, size in ((True, 0x18 + lang, banks), (False, 0x18 + lang + banks, streams)):
+            if size < 4:
+                continue
+            f.seek(at)
+            lut = f.read(size)
+            count = struct.unpack_from("<I", lut, 0)[0]
             if not count:
                 continue
             step = (size - 4) // count
             for k in range(count):
-                fid, block, _size, start, _lang = struct.unpack_from("<IIQII", m, at + 4 + k * step)
+                fid, block, _size, start, _lang = struct.unpack_from("<IIQII", lut, 4 + k * step)
                 out.add(fid)
-                if at != 0x18 + lang:
-                    continue
-                q = start * block
-                if m[q : q + 4] != b"BKHD":
-                    continue
-                while m[q : q + 4] in (b"BKHD", b"DIDX", b"DATA", b"HIRC", b"STID", b"STMG", b"ENVS", b"FXPR"):
-                    tag, n = m[q : q + 4], struct.unpack_from("<I", m, q + 4)[0]
-                    body = q + 8
-                    if tag == b"DIDX":
-                        out.update(struct.unpack_from("<I", m, body + i)[0] for i in range(0, n, 12))
-                    elif tag == b"HIRC":
-                        p = body + 4
-                        for _ in range(struct.unpack_from("<I", m, body)[0]):
-                            _t, osize, oid = struct.unpack_from("<III", m, p)
-                            out.add(oid)
-                            p += 8 + osize
-                    q = body + n
+                if is_banks:
+                    _pck_bank_ids(f, start * block, out)
     return out
 
 
@@ -439,11 +456,12 @@ def vanilla_index(
     granular flag and whether it can be a template."""
     pck = find_pck(game or game_dir(dsf))
     stat = dsf.stat()
-    # Not the archive's path: it is read from the game folder or its dsfcars-backup copy
-    # (handling_dsf.load_fleet).
+    # Neither the archive's nor the pck's path: they may be read from the game folder,
+    # its dsfcars-backup copy, or a different mount point (handling_dsf.load_fleet).
     key = f"{VANILLA_INDEX_VERSION}:{stat.st_size}:{int(stat.st_mtime)}"
     if pck:
-        key += f":{pck}:{pck.stat().st_size}:{int(pck.stat().st_mtime)}"
+        pck_stat = pck.stat()
+        key += f":{pck_stat.st_size}:{int(pck_stat.st_mtime)}"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text())
@@ -459,7 +477,7 @@ def vanilla_index(
     reserved = set(wb.KNOWN_IDS)
     banks = {}
     with dsf.open("rb") as s:
-        entries = read_chunk(s, 0).entries
+        entries = read_root(s).entries
         for sid, index, kind in cv.sslp_records(s, entries):
             if kind != 0:
                 continue

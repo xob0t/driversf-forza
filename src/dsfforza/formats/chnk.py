@@ -207,12 +207,7 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
                 view.close()
     view = _mapped(stream)
     if view is None:
-
-        def read_at(pos: int, n: int) -> bytes:
-            stream.seek(pos)
-            return stream.read(n)
-
-        return _read_chunk(read_at, base, depth)
+        return _read_chunk(_read_at_fn(stream), base, depth)
     try:
         mv = memoryview(view)
         try:
@@ -305,7 +300,8 @@ def _mapped(stream):
     import io
     import mmap
 
-    if not isinstance(stream, io.BufferedReader):
+    # Under Emscripten/Pyodide, mmap reads the entire file into the wasm heap on every call.
+    if sys.platform == "emscripten" or not isinstance(stream, io.BufferedReader):
         return None
     try:
         saved = stream.tell()
@@ -334,12 +330,67 @@ def _decode_tag(raw: bytes) -> str:
     return tag
 
 
+def _read_at_fn(stream: BinaryIO):
+    """Return a ``(pos, n) -> bytes`` reader for ``stream``. Uses ``os.pread`` with a single
+    filesystem-block (``st_blksize``) window on a plain BufferedReader when available (e.g.
+    Emscripten, where mmap copies the whole file and Python 3.14's 128 KiB BufferedReader
+    read-ahead would otherwise amplify random CHNK header seeks)."""
+    import io
+    import os
+
+    if isinstance(stream, io.BufferedReader) and hasattr(os, "pread"):
+        try:
+            fd = stream.fileno()
+            blk = os.fstat(fd).st_blksize or 4096
+        except (AttributeError, OSError, ValueError):
+            fd = None
+            blk = 0
+        if fd is not None:
+            buf = b""
+            buf_pos = 0
+
+            def pread_exact(pos: int, n: int) -> bytes:
+                out = os.pread(fd, n, pos)
+                if len(out) == n or not out:
+                    return out
+                parts = [out]
+                got = len(out)
+                while got < n:
+                    part = os.pread(fd, n - got, pos + got)
+                    if not part:
+                        break
+                    parts.append(part)
+                    got += len(part)
+                return b"".join(parts)
+
+            def pread_at(pos: int, n: int) -> bytes:
+                nonlocal buf, buf_pos
+                if n <= 0:
+                    return b""
+                if buf_pos <= pos and pos + n <= buf_pos + len(buf):
+                    off = pos - buf_pos
+                    return buf[off : off + n]
+                if n >= blk:
+                    return pread_exact(pos, n)
+                buf_pos = pos
+                buf = pread_exact(pos, blk)
+                return buf[:n]
+
+            return pread_at
+
+    def read_at(pos: int, n: int) -> bytes:
+        stream.seek(pos)
+        return stream.read(n)
+
+    return read_at
+
+
 def _read_chunk_lazy_root(stream: BinaryIO, lazy_path: str, stream_ref) -> Chunk:
     """Parse root + depth-1 entries (VEHC/SSIC children like MDXN/NONR) and defer deeper
     subtrees to on-demand `_LazyEntry.children` loading."""
     view = _mapped(stream)
     if view is None:
-        return read_chunk(stream, 0)
+        return _read_chunk(_read_at_fn(stream), 0, 1, lazy_path, stream_ref)
     try:
         mv = memoryview(view)
         try:
@@ -448,13 +499,50 @@ def _read_chunk_mv(
     return Chunk(base + bias, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
 
 
-def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
+def _read_chunk_lazy(read_at, base: int, table: bytes, lazy_path: str, stream_ref) -> list[Entry]:
+    entries: list[Entry] = []
+    append = entries.append
+    for idx, (tag_b, offset, ver, name_len, align, reserved, size) in enumerate(_ENTRY_ITER_UNPACK(table)):
+        start = base + offset
+        if name_len:
+            name_raw = read_at(start + size, name_len)
+            name: str | None = name_raw.split(b"\0", 1)[0].decode("latin-1")
+        else:
+            name_raw = b""
+            name = None
+        tag = _decode_tag(tag_b)
+        hdr = read_at(start, _HEADER_SIZE) if size >= _HEADER_SIZE else b""
+        if len(hdr) == _HEADER_SIZE and hdr[:4] == MAGIC:
+            _, _, ncount, nver = _HEADER_UNPACK_FROM(hdr, 0)
+            raw_meta = (idx, tag, start, size, ver, align, name, name_raw, reserved, nver, ncount)
+            append(
+                _LazyEntry(
+                    tag, start, size, ver, align, name, name_raw, reserved, nver, raw_meta, lazy_path, stream_ref
+                )
+            )
+        else:
+            e = Entry(tag, start, size, ver, align, name, name_raw=name_raw, reserved=reserved)
+            e._raw_meta = e._meta_snapshot(idx)
+            append(e)
+    return entries
+
+
+def _read_chunk(
+    read_at,
+    base: int,
+    depth: int | None,
+    lazy_path: str | None = None,
+    stream_ref=None,
+) -> Chunk:
     magic, total_size, count, version = HEADER.unpack(read_at(base, HEADER.size))
     if magic != MAGIC:
         raise ValueError(f"no CHNK at {base:#x}: {magic!r}")
     table = read_at(base + HEADER.size, count * ENTRY.size)
     if len(table) != count * ENTRY.size:  # cut short, as the entry-by-entry reads failed
         raise struct.error(f"unpack requires a buffer of {ENTRY.size} bytes")
+    if depth == 0 and lazy_path is not None:
+        entries = _read_chunk_lazy(read_at, base, table, lazy_path, stream_ref)
+        return Chunk(base, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
     raw = list(ENTRY.iter_unpack(table))
     entries = []
     for tag, offset, ver, name_len, align, reserved, size in raw:
@@ -467,7 +555,7 @@ def _read_chunk(read_at, base: int, depth: int | None) -> Chunk:
     for idx, entry in enumerate(entries):
         if depth != 0 and entry.size >= HEADER.size and read_at(entry.offset, 4) == MAGIC:
             next_depth = None if depth is None else depth - 1
-            nested = _read_chunk(read_at, entry.offset, next_depth)
+            nested = _read_chunk(read_at, entry.offset, next_depth, lazy_path, stream_ref)
             entry.children = nested.entries
             entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
         entry._raw_meta = entry._meta_snapshot(idx)
