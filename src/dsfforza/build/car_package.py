@@ -185,12 +185,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", type=Path, required=True, help="folder for <key>.dsfcar")
     p.add_argument("--version", type=int, default=1, help="the packages' version (higher replaces lower)")
     p.add_argument("--iso", type=Path, action="append", help="Forza disc images (names, logos); default assets/")
+    p.add_argument("--builder", help="builder version recorded in source.builder (default: from the build or checkout)")
     v = sub.add_parser("validate", help="check .dsfcar packages")
     v.add_argument("packages", type=Path, nargs="+")
     args = parser.parse_args(argv)
     if args.cmd == "pack":
         media = args.media or [c["media"] for c in json.loads((args.build / "dngvehicles.json").read_text())["cars"]]
-        dsfcar.pack(args.build, media, args.out, args.version, args.iso)
+        dsfcar.pack(args.build, media, args.out, args.version, args.iso, builder=args.builder)
         return
     if args.cmd == "validate":
         bad = 0

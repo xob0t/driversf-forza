@@ -15,11 +15,24 @@ from copy import deepcopy
 from tkinter import messagebox, simpledialog, ttk
 
 from dsfforza import REPO
-from dsfforza.build import traffic
+from dsfforza.build import builder_version, traffic
 
 DEFAULT = "Default (every story set)"
 SOURCES = ("All sources", "FH1", "FM4", "DLC")
 VEHICLES_TSV = REPO / "research" / "vehicles.tsv"
+
+
+def _short_builder(builder: str | None) -> str:
+    """Compact display of a builder version string for the Cars table."""
+    if not builder:
+        return ""
+    if builder.startswith("git "):
+        rest = builder[4:]
+        dirty = rest.endswith(builder_version.DIRTY)
+        sha = rest[: -len(builder_version.DIRTY)] if dirty else rest
+        if len(sha) > 10:
+            return f"git {sha[:10]}{builder_version.DIRTY if dirty else ''}"
+    return builder
 
 
 def vanilla_names() -> dict[int, str]:
@@ -144,9 +157,9 @@ class App:
         ttk.Combobox(bar, textvariable=self.source, values=SOURCES, state="readonly", width=12).pack(side="left")
         for var in (self.filter, self.make, self.source):
             var.trace_add("write", lambda *_: self.refresh_cars())
-        cols = ("id", "name", "make", "source", "enabled", "traffic")
+        cols = ("id", "name", "make", "source", "enabled", "traffic", "builder")
         self.tree = ttk.Treeview(self.cars_tab, columns=cols, show="headings", selectmode="extended")
-        for c, w in zip(cols, (50, 330, 160, 70, 70, 70)):
+        for c, w in zip(cols, (50, 330, 160, 70, 70, 70, 160)):
             self.tree.heading(c, text=c.capitalize())
             self.tree.column(c, width=w, anchor="w")
         self.tree.pack(fill="both", expand=True)
@@ -186,6 +199,7 @@ class App:
                     src,
                     "yes" if c["enabled"] else "no",
                     "on" if c["traffic"] else "off",
+                    _short_builder(self.m.builder(key)),
                 )
                 self.tree.insert("", "end", iid=key, values=values)
         self.tree.selection_set([k for k in selected if self.tree.exists(k)])

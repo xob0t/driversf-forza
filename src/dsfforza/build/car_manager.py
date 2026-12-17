@@ -231,6 +231,10 @@ class Manager:
             self._manifests[key] = m if isinstance(m, dict) else None
         return self._manifests[key]
 
+    def builder(self, key: str) -> str | None:
+        """The installed car's converter builder version (car.json source.builder), or None."""
+        return dsfcar.builder_of(self.manifest(key))
+
     def key_clash(self, key: str) -> str | None:
         """A known key that differs from `key` only in case: on Windows both name the same
         package folder."""
@@ -379,6 +383,7 @@ class Manager:
         if clash:
             raise SystemExit(f"{key}: {clash} differs only in case and would share its files; not installed")
         old = self.state["cars"].get(key)
+        old_builder = self.builder(key) if old else None
         if old and old["version"] > manifest["version"] and not force:
             raise SystemExit(f"{key}: version {old['version']} is installed, the package is {manifest['version']}")
         new_key = key not in self.state["ids"]
@@ -399,7 +404,16 @@ class Manager:
             if new_key:
                 self.state["ids"].pop(key, None)
             raise
-        how = f"upgraded from version {old['version']}" if old else "installed"
+        if old:
+            new_builder = dsfcar.builder_of(manifest)
+            if old["version"] == manifest["version"] and old_builder != new_builder and (old_builder or new_builder):
+                how = (
+                    f"upgraded from version {old['version']} ({old_builder or 'unknown'} -> {new_builder or 'unknown'})"
+                )
+            else:
+                how = f"upgraded from version {old['version']}"
+        else:
+            how = "installed"
         self.log(f"{key}: {how} as ID {model_id} ({manifest['names']['display']})")
         return key
 
@@ -561,13 +575,40 @@ class Manager:
         self.log(f"{key}: ID {old} -> {new} (another archive has {old}; its save flags stay with {old})")
         return new
 
+    def status_data(self) -> dict:
+        """Structured view of installed and removed-reserved cars (for CLI --json and tools)."""
+        cars = []
+        for key, car in sorted(self.state["cars"].items(), key=lambda kv: kv[1]["id"]):
+            m = self.manifest(key)
+            src = (m or {}).get("source")
+            src = src if isinstance(src, dict) else {}
+            cars.append(
+                {
+                    "key": key,
+                    "id": car["id"],
+                    "version": car["version"],
+                    "enabled": car["enabled"],
+                    "sha256": car["sha256"],
+                    "display": m["names"]["display"] if m else None,
+                    "builder": dsfcar.builder_of(m),
+                    "game": src.get("game"),
+                    "media": src.get("media"),
+                }
+            )
+        removed = [
+            {"key": k, "id": self.state["ids"][k]} for k in sorted(set(self.state["ids"]) - set(self.state["cars"]))
+        ]
+        return {"cars": cars, "removed": removed}
+
     def status(self) -> list[str]:
         out = []
         for key, car in sorted(self.state["cars"].items(), key=lambda kv: kv[1]["id"]):
             flag = "on " if car["enabled"] else "off"
             m = self.manifest(key)
             name = m["names"]["display"] if m else f"(no {dsfcar.MANIFEST})"
-            out.append(f"{car['id']:4} {flag} {key} v{car['version']}  {name}")
+            builder = dsfcar.builder_of(m)
+            suffix = f"  [{builder}]" if builder else ""
+            out.append(f"{car['id']:4} {flag} {key} v{car['version']}  {name}{suffix}")
         removed = sorted(set(self.state["ids"]) - set(self.state["cars"]))
         out += [f"{self.state['ids'][k]:4} --  {k} (removed; ID reserved)" for k in removed]
         return out
@@ -635,7 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true", help="install over a newer version")
     for name, text in KEY_COMMANDS.items():
         sub.add_parser(name, parents=[common], help=text).add_argument("keys", nargs="+")
-    sub.add_parser("status", parents=[common], help="list the installed cars")
+    st = sub.add_parser("status", parents=[common], help="list the installed cars")
+    st.add_argument("--json", action="store_true", help="print status as JSON")
     sub.add_parser("verify", parents=[common], help="check the installed cars")
     u = sub.add_parser("uninstall", parents=[common], help="remove every car package and file the manager wrote")
     u.add_argument(
@@ -807,6 +849,13 @@ def run_key_command(m: Manager, cmd: str, keys: list[str]) -> None:
                 m.reassign(key)
 
 
+def _print_status(m: Manager, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(m.status_data(), indent=2, ensure_ascii=False))
+    else:
+        print("\n".join(m.status()) or "no car packages installed")
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.game is None:
@@ -849,7 +898,7 @@ def main(argv: list[str] | None = None) -> None:
 
         car_manager_gui.run(m)
     elif args.cmd == "status":
-        print("\n".join(m.status()) or "no car packages installed")
+        _print_status(m, as_json=args.json)
     else:
         problems = m.verify()
         print("\n".join(problems) or "ok")

@@ -6,8 +6,9 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
-from dsfforza.build import car_package, dsfcar
+from dsfforza.build import builder_version, car_package, dsfcar
 from dsfforza.formats import xds
 from dsfforza.formats.chnk import Entry, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD
@@ -264,6 +265,145 @@ class DsfcarTest(unittest.TestCase):
         with zipfile.ZipFile(self.write()) as z:
             m = json.loads(z.read("car.json").decode("utf-8"))
         self.assertEqual(m["key"], "forza.fh1.TEST_Car_10")
+
+    def test_source_builder_validation(self):
+        """source.builder is optional (legacy packages stay valid); when present it must be a
+        non-empty string."""
+        self.assertEqual(dsfcar.manifest_problems(manifest()), [])
+        self.assertIsNone(dsfcar.builder_of(manifest()))
+        no_source = manifest()
+        del no_source["source"]
+        self.assertEqual(dsfcar.manifest_problems(no_source), [])
+        self.assertIsNone(dsfcar.builder_of(no_source))
+        for good in ("release v0.3.2", "git 0123456789abcdef", "git 0123456789abcdef+dirty"):
+            m = manifest(source={"pipeline": "dsfforza", "game": "FH1", "media": "TEST_Car_10", "builder": good})
+            self.assertEqual(dsfcar.manifest_problems(m), [], good)
+            self.assertEqual(dsfcar.builder_of(m), good)
+            path = self.write(m)
+            self.assertEqual(dsfcar.validate(path), [])
+            self.assertEqual(dsfcar.builder_of(dsfcar.read(path)[0]), good)
+        for bad in ("", "   ", None, 123, True, [], {}):
+            m = manifest(source={"pipeline": "dsfforza", "builder": bad})
+            problems = dsfcar.manifest_problems(m)
+            self.assertTrue(any("source.builder" in p for p in problems), repr(bad))
+            self.assertIsNone(dsfcar.builder_of(m))
+            with self.assertRaises(ValueError):
+                self.write(m)
+
+
+class PackBuilderVersionTest(unittest.TestCase):
+    """dsfcar.pack / car_package pack populate source.builder without altering car.sp bytes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.build = self.tmp / "build"
+        (self.build / "work").mkdir(parents=True)
+        # Synthetic vanilla archive with host 205's 3 VSCT records.
+        records = b"".join(VSCT_RECORD.pack(205, 1, 2, 3, b"host", *range(6)) for _ in range(3))
+        table = b"VSCT" + struct.pack("<HH", 1, 3) + records
+        self.vanilla = self.tmp / "dngvehicles.sp"
+        with self.vanilla.open("wb") as f:
+            write_chunk(f, None, [node("SSIC", [node("NONR", [leaf("VSCT", table)], align=4)])])
+        # Synthetic work/<media>.chnk with 3 VEHC entries (model ID 1).
+        with (self.build / "work" / "TEST_Car_10.chnk").open("wb") as f:
+            write_chunk(f, None, [vehc(1), vehc(None), vehc(None)])
+        self.dng = {
+            "vanilla": str(self.vanilla),
+            "cars": [
+                {
+                    "media": "TEST_Car_10",
+                    "game": "FH1",
+                    "name": "Test Car (2010)",
+                    "year": 2010,
+                    "spool_id": 1,
+                    "host": 205,
+                    "sound": {"sound_host": 205},
+                    "handling": {"bars": {"Speed": 0.5, "Strength": 0.25, "Drift": 0.75}},
+                }
+            ],
+        }
+        (self.build / "dngvehicles.json").write_text(json.dumps(self.dng), encoding="utf-8")
+
+    def fake_gui(self):
+        class Image:
+            def __init__(self, w, h, px):
+                self.w, self.h, self.px = w, h, px
+
+        gui = mock.MagicMock()
+        gui.Image = Image
+        gui.car_texts.return_value = {"TEST_Car_10": {"make": "TEST", "model": "CAR", "family": None, "year": 2010}}
+        gui.dsf_make.return_value = "TEST"
+        gui.logo_image.return_value = None
+        gui.maker_badge.return_value = Image(32, 32, bytearray(32 * 32 * 4))
+        gui.badge_glyph.side_effect = lambda img: img
+        gui.picture_plate_keys.return_value = []
+        gui.nameplate.return_value = Image(64, 24, bytearray(64 * 24 * 4))
+        gui.emblem_texture.return_value = dds()
+        gui.CARD_ATLAS_SIZE = (512, 256)
+        gui.PICTURE_SIZE = (512, 256)
+        gui.CELL = 99
+        gui.BADGE_BOX = (98, 56)
+        gui.TEXT_BADGE_H = 56
+        return gui
+
+    def pack_once(self, subdir: str, **kwargs) -> tuple[dict, bytes]:
+        out_dir = self.tmp / subdir
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            paths = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, log=lambda *_: None, **kwargs)
+        self.assertEqual(len(paths), 1)
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            m, sp, _ = dsfcar.read(paths[0])
+        return m, sp
+
+    def test_explicit_builder_and_car_sp_unchanged(self):
+        m1, sp1 = self.pack_once("p1", builder="release v0.3.1")
+        m2, sp2 = self.pack_once("p2", builder="release v0.3.2")
+        self.assertEqual(m1["source"]["builder"], "release v0.3.1")
+        self.assertEqual(m2["source"]["builder"], "release v0.3.2")
+        self.assertEqual(sp1, sp2)
+
+    def test_reads_builder_from_build_folder_and_falls_back_to_current(self):
+        # Default fallback to builder_version.current() when the build folder records none.
+        with mock.patch.object(builder_version, "current", return_value="git aaaa1111"):
+            m, _ = self.pack_once("fallback")
+        self.assertEqual(m["source"]["builder"], "git aaaa1111")
+        # When current() is None too, source.builder is omitted cleanly.
+        with mock.patch.object(builder_version, "current", return_value=None):
+            m, _ = self.pack_once("none")
+        self.assertNotIn("builder", m["source"])
+        # work/<media>.job.json
+        job_path = self.build / "work" / "TEST_Car_10.job.json"
+        job_path.write_text(json.dumps({"builder": "git 11112222"}), encoding="utf-8")
+        with mock.patch.object(builder_version, "current", return_value="git other"):
+            m, _ = self.pack_once("from-job")
+        self.assertEqual(m["source"]["builder"], "git 11112222")
+        # pack/pack.json takes precedence over per-car job file
+        pack_json = self.build / "pack" / "pack.json"
+        pack_json.parent.mkdir(parents=True, exist_ok=True)
+        pack_json.write_text(json.dumps({"builder": "git 33334444"}), encoding="utf-8")
+        with mock.patch.object(builder_version, "current", return_value="git other"):
+            m, _ = self.pack_once("from-pack")
+        self.assertEqual(m["source"]["builder"], "git 33334444")
+        # batch-report.json (reuse.builder or top-level builder) takes precedence
+        report_path = self.build / "batch-report.json"
+        report_path.write_text(json.dumps({"reuse": {"builder": "release v0.3.1"}}), encoding="utf-8")
+        with mock.patch.object(builder_version, "current", return_value="git other"):
+            m, _ = self.pack_once("from-report-reuse")
+        self.assertEqual(m["source"]["builder"], "release v0.3.1")
+        report_path.write_text(json.dumps({"builder": "release v0.3.2"}), encoding="utf-8")
+        with mock.patch.object(builder_version, "current", return_value="git other"):
+            m, _ = self.pack_once("from-report")
+        self.assertEqual(m["source"]["builder"], "release v0.3.2")
+        # Explicit builder overrides build folder files
+        m, _ = self.pack_once("override", builder="release v0.4.0")
+        self.assertEqual(m["source"]["builder"], "release v0.4.0")
+
+    def test_cli_pack_passes_builder(self):
+        out_dir = self.tmp / "cli-out"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            car_package.main(["pack", "--build", str(self.build), "--out", str(out_dir), "--builder", "release v0.3.2"])
+            m, _, _ = dsfcar.read(out_dir / "forza.fh1.TEST_Car_10.dsfcar")
+        self.assertEqual(m["source"]["builder"], "release v0.3.2")
 
 
 if __name__ == "__main__":

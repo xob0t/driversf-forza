@@ -101,7 +101,7 @@ Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|
   "garage": {"speed": 0.48, "strength": 0.3, "drift": 0.65},
   "images": {"picture": "picture.dds", "badge": "badge.png", "plate": "plate.png", "emblem": "emblem.dds"},
   "requires": ["archive.packages", "archive.ids"],
-  "source": {"pipeline": "dsfforza", "game": "FH1", "media": "BMW_M3E30_91"}
+  "source": {"pipeline": "dsfforza", "game": "FH1", "media": "BMW_M3E30_91", "builder": "release v0.3.2"}
 }
 ```
 
@@ -109,6 +109,11 @@ Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|
   (`"ID:7000xx"`), `Picture1`, or garage group number; the manager allocates those for the
   installed set. `key` (`<source>.<game>.<name>`) is stable across versions (`version`
   replaces in place keeping the ID).
+- **`source.builder` (optional):** converter builder version string from `builder_version.py`
+  (`"release <tag>"` or `"git <sha>[+dirty]"`); validated as a non-empty string when present.
+  Older packages without `source.builder` remain valid. `car_manager` reads it from each
+  installed car's `car.json` (`status`, `status --json`, and the GUI Cars tab) without changing
+  `manager.json` (format 2).
 - **Card emblem (`#510`):** `car_gui.generate` embeds the emblem carried by the majority of
   enabled packages as `FORZA_LOGO_UID` (`f012ef7ef05a2e2d`) in `Fonts.fchunk` and sets
   `GarageEmblem = 1` for those cars (packages without `emblem.dds` keep the SF disc).
