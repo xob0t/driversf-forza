@@ -6,6 +6,7 @@
 // One line per module; add yours on its own line (keeps merges trivial).
 // Suggested order: archive (vehicle archive limits), garage, hud.
 DSF_MODULE(archive)
+DSF_MODULE(locale)
 DSF_MODULE(garage)
 DSF_MODULE(hud)
 DSF_MODULE(lua)

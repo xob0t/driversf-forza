@@ -32,7 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "font_virtual.h"
 #include "game_addrs.h"
+#include "gui_virtual.h"
 #include "patch.h"
 #include "shared.h"
 #include "ssic_optics.h"
@@ -354,6 +356,20 @@ bool g_sslp_done = false;
 volatile LONG g_pkg_reads = 0;
 uint32_t g_pkg_read_max_us = 0;  // slowest package read so far
 
+// Virtual Install\gui.sp garage pictures (gui_virtual.cpp) and virtual
+// media\Fonts.fchunk glyph pages/emblem (font_virtual.cpp).
+Reader* g_gui_reader = nullptr;
+uint32_t g_gui_first = 0;
+uint32_t g_gui_ssic_idx = UINT32_MAX;
+void* g_gui_nonr_buf = nullptr;
+bool g_gui_open_hooked = false;
+
+Reader* g_fonts_reader = nullptr;
+char g_fonts_path[MAX_PATH] = {};
+FontVirtualPlan g_fonts_plan = {};
+void* g_fonts_nonr_buf = nullptr;
+bool g_fchunk_sites = false;
+
 // ---- read timing ([archive] read_log, read_uncached; off by default) --------
 // read_log logs every package read with its thread, and the main loop's frame
 // times (h_pump, below), so a read's cost on the frame can be seen.
@@ -385,6 +401,11 @@ const uint32_t kNONR = 0x524E4F4E;
 const uint32_t kVSCT = 0x54435356;
 const uint32_t kSSIC = 0x43495353;
 const uint32_t kMDXN = 0x4E58444D;
+const uint32_t kSPOI = 0x494F5053;
+const uint32_t kUIDL = 0x4C444955;
+const uint32_t kSPOL = 0x4C4F5053;
+const uint32_t kSSLP = 0x504C5353;
+const uint32_t kFNTD = 0x44544E46;
 
 bool pread(HANDLE h, uint32_t pos, void* buf, uint32_t n, uint32_t* got)
 {
@@ -823,6 +844,106 @@ bool is_ssic_mdxn_reader(const Reader* r)
     Reader* p = r->parent;
     return p->mode == 3 && p->parent == g_veh_reader && p->parent_index == g_ssic_idx &&
            r->parent_index < p->count && E(p, r->parent_index)->tag == kMDXN;
+}
+
+bool is_gui_spoi(const Reader* r, uint32_t i, uint32_t* out_idx)
+{
+    if (!g_gui_first || r != g_gui_reader || i < g_gui_first) return false;
+    uint32_t idx = i - g_gui_first;
+    if (idx >= gui_virtual_count()) return false;
+    if (out_idx) *out_idx = idx;
+    return true;
+}
+
+bool is_gui_ssic_reader(const Reader* r)
+{
+    return g_gui_reader && g_gui_first && g_gui_ssic_idx != UINT32_MAX && r && r->mode == 3 &&
+           r->parent == g_gui_reader && r->parent_index == g_gui_ssic_idx;
+}
+
+bool is_fonts_pckg_reader(const Reader* r)
+{
+    return g_fonts_plan.active && g_fonts_reader && r && r->mode == 3 && r->parent == g_fonts_reader &&
+           r->parent_index == g_fonts_plan.pckg_idx;
+}
+
+bool is_fonts_mdxn_reader(const Reader* r)
+{
+    return g_fonts_plan.active && r && r->mode == 3 && r->parent && is_fonts_pckg_reader(r->parent) &&
+           r->parent_index == g_fonts_plan.mdxn_idx;
+}
+
+void gui_inject(Reader* r)
+{
+    uint32_t n = gui_virtual_count();
+    if (!n) return;
+    uint32_t ssic_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < r->count; i++) {
+        if (E(r, i)->tag == kSSIC) {
+            ssic_idx = i;
+            break;
+        }
+    }
+    if (ssic_idx == UINT32_MAX) {
+        dsf_log("gui: SSIC entry not found in gui.sp reader %p; virtual pictures disabled", r);
+        return;
+    }
+    uint32_t base = r->count;
+    uint32_t count = base + n;
+    if (count > g_max_entries || (count > kInline && !ext_ensure(r, count, r->ptr_count))) {
+        dsf_log("gui: %u root entries would pass max_entries %u; virtual pictures disabled", count, g_max_entries);
+        return;
+    }
+    for (uint32_t j = r->ptr_count; j < kInline && j < count; j++) r->ptrs[j] = nullptr;
+    r->count = count;
+    r->ptr_count = count;
+    uint8_t spoi_name_len = 0;
+    gui_virtual_spoi_name(&spoi_name_len);
+    for (uint32_t j = 0; j < n; j++) {
+        Entry* e = E(r, base + j);
+        memset(e, 0, sizeof *e);
+        e->tag = kSPOI;
+        e->offset = 0;
+        e->version = 3;
+        e->name_len = spoi_name_len;
+        e->align_log2 = 11;
+        e->flag = 0;
+        e->size = gui_virtual_spoi_size(j);
+        *P(r, base + j) = nullptr;
+    }
+    g_gui_ssic_idx = ssic_idx;
+    g_gui_first = base;
+    dsf_log("gui: reader %p: root entries %u..%u are %u virtual garage pictures (SSIC at %u)", r, base, count - 1, n,
+            ssic_idx);
+}
+
+void resolve_game_path(const char* name, char* out, size_t out_size)
+{
+    out[0] = 0;
+    const char* redir = redirect_of(name);
+    if (redir) {
+        strncpy_s(out, out_size, redir, _TRUNCATE);
+    } else if ((name[0] && name[1] == ':') || name[0] == '\\' || name[0] == '/') {
+        strncpy_s(out, out_size, name, _TRUNCATE);
+    } else {
+        char base[MAX_PATH];
+        DWORD bn = GetModuleFileNameA(nullptr, base, MAX_PATH);
+        char* slash = (bn && bn < MAX_PATH) ? strrchr(base, '\\') : nullptr;
+        if (slash) {
+            slash[1] = 0;
+            _snprintf_s(out, out_size, _TRUNCATE, "%s%s", base, name);
+        } else {
+            strncpy_s(out, out_size, name, _TRUNCATE);
+        }
+    }
+}
+
+bool name_ends_with_ci(const char* name, const char* suffix)
+{
+    if (!name || !suffix) return false;
+    size_t n = strlen(name);
+    size_t m = strlen(suffix);
+    return n >= m && _stricmp(name + n - m, suffix) == 0;
 }
 
 // ---- vehicle spool slots ([archive] vehicle_slots) ---------------------------
@@ -1753,13 +1874,12 @@ typedef uint32_t(__fastcall* ReaderOpen)(Reader* r, void*, const char* name, int
 const ReaderOpen reader_open = (ReaderOpen)0x008FC530;
 
 // Call 0x005A13C4 in FUN_005A11E0 (the unified spool loader, state 1): the
-// package's root reader opens its file. Remembers the vehicle archive's reader.
+// package's root reader opens its file. Remembers dngvehicles.sp and gui.sp readers.
 uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, int flag)
 {
-    uint32_t ok = reader_open(r, nullptr, name, async, flag);
-    size_t n = strlen(name);
-    const char kName[] = "dngvehicles.sp";
-    if (n >= sizeof kName - 1 && _stricmp(name + n - (sizeof kName - 1), kName) == 0) {
+    const bool is_veh = name_ends_with_ci(name, "dngvehicles.sp");
+    const bool is_gui = !is_veh && gui_virtual_count() && name_ends_with_ci(name, "gui.sp") && !redirect_of(name);
+    if (is_veh) {
         g_veh_reader = r;
         g_pkg_first = 0;
         g_ssic_active = false;
@@ -1768,24 +1888,39 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
         g_ssic_drsp0_ok = false;
         g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
-        g_veh_path[0] = 0;
-        const char* redir = redirect_of(name);
-        if (redir) {
-            strncpy_s(g_veh_path, sizeof g_veh_path, redir, _TRUNCATE);
-        } else if ((name[0] && name[1] == ':') || name[0] == '\\' || name[0] == '/') {
-            strncpy_s(g_veh_path, sizeof g_veh_path, name, _TRUNCATE);
-        } else {
-            char base[MAX_PATH];
-            DWORD bn = GetModuleFileNameA(nullptr, base, MAX_PATH);
-            char* slash = (bn && bn < MAX_PATH) ? strrchr(base, '\\') : nullptr;
-            if (slash) {
-                slash[1] = 0;
-                _snprintf_s(g_veh_path, sizeof g_veh_path, _TRUNCATE, "%s%s", base, name);
-            } else {
-                strncpy_s(g_veh_path, sizeof g_veh_path, name, _TRUNCATE);
-            }
-        }
+        resolve_game_path(name, g_veh_path, sizeof g_veh_path);
+    } else if (is_gui) {
+        g_gui_reader = r;
+        g_gui_first = 0;
+        g_gui_ssic_idx = UINT32_MAX;
+        g_gui_nonr_buf = nullptr;
+    }
+    uint32_t ok = reader_open(r, nullptr, name, async, flag);
+    if (is_veh) {
+        if (!(ok & 0xFF)) g_veh_reader = nullptr;
         dsf_log("packages: vehicle archive '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
+    } else if (is_gui) {
+        if (!(ok & 0xFF)) g_gui_reader = nullptr;
+        dsf_log("gui: '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
+    }
+    return ok;
+}
+
+// Calls 0x00496DC6 (async) and 0x00497256 (sync) in the .fchunk loader:
+// remembers media\Fonts.fchunk's root reader for virtual glyph/emblem injection.
+uint32_t __fastcall h_fchunk_open(Reader* r, void*, const char* name, int async, int flag)
+{
+    const bool is_fonts = font_virtual_has_work() && name_ends_with_ci(name, "fonts.fchunk") && !redirect_of(name);
+    if (is_fonts) {
+        g_fonts_reader = r;
+        g_fonts_plan = {};
+        g_fonts_nonr_buf = nullptr;
+        resolve_game_path(name, g_fonts_path, sizeof g_fonts_path);
+    }
+    uint32_t ok = reader_open(r, nullptr, name, async, flag);
+    if (is_fonts) {
+        if (!(ok & 0xFF)) g_fonts_reader = nullptr;
+        dsf_log("fonts: '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
     }
     return ok;
 }
@@ -1989,6 +2124,17 @@ void __fastcall h_close(Reader* r, void*)
         g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
     }
+    if (r == g_gui_reader) {
+        g_gui_reader = nullptr;
+        g_gui_first = 0;
+        g_gui_ssic_idx = UINT32_MAX;
+        g_gui_nonr_buf = nullptr;
+    }
+    if (r == g_fonts_reader) {
+        g_fonts_reader = nullptr;
+        g_fonts_plan.active = false;
+        g_fonts_nonr_buf = nullptr;
+    }
     ext_drop(r);
 }
 
@@ -2012,6 +2158,23 @@ void __fastcall h_name(Reader* r, void*, uint32_t i, char* buf)
     Entry* e = E(r, i);
     uint32_t size = e->size;
     uint8_t len = e->name_len;
+    if (is_gui_spoi(r, i, nullptr)) {
+        uint8_t nlen = 0;
+        const char* sname = gui_virtual_spoi_name(&nlen);
+        memcpy(buf, sname, nlen);
+        buf[nlen] = 0;
+        return;
+    }
+    if (is_fonts_pckg_reader(r) && i == g_fonts_plan.mdxn_idx) {
+        memcpy(buf, g_fonts_plan.mdxn_name, g_fonts_plan.mdxn_name_len);
+        buf[g_fonts_plan.mdxn_name_len] = 0;
+        return;
+    }
+    if (is_fonts_mdxn_reader(r) && i == 0) {
+        memcpy(buf, g_fonts_plan.drsp0_name, g_fonts_plan.drsp0_name_len);
+        buf[g_fonts_plan.drsp0_name_len] = 0;
+        return;
+    }
     if (is_ssic_mdxn_reader(r)) {
         if (i == 0 && g_ssic_plan.added_gpch) {
             memcpy(buf, g_ssic_plan.drsp0_name, g_ssic_plan.drsp0_name_len);
@@ -2087,6 +2250,38 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         if (store == 1) *P(r, i) = buf;
         return buf;
     }
+    uint32_t gui_idx = 0;
+    if (is_gui_spoi(r, i, &gui_idx)) {
+        gui_virtual_read_spoi(gui_idx, (uint8_t*)buf, size);
+        if (store == 1) *P(r, i) = buf;
+        return buf;
+    }
+    if (is_fonts_pckg_reader(r) && i == g_fonts_plan.mdxn_idx) {
+        if (font_virtual_build_mdxn(g_fonts_path, (uint8_t*)buf, size)) {
+            dsf_log("fonts: injected virtual vehicles_font MDXN (%u -> %u bytes, +%u pages, emblem %d)",
+                    g_fonts_plan.mdxn_orig_size, g_fonts_plan.mdxn_new_size, g_fonts_plan.added_pages,
+                    g_fonts_plan.added_emblem ? 1 : 0);
+            if (store == 1) *P(r, i) = buf;
+            return buf;
+        }
+        dsf_log("fonts: virtual MDXN build failed; falling back to vanilla vehicles_font");
+        g_fonts_plan.active = false;
+        e->size = g_fonts_plan.mdxn_orig_size;
+        size = align_up(entry_span(e), sector);
+    }
+    if (is_fonts_mdxn_reader(r) && i == 0) {
+        if (font_virtual_build_drsp0(g_fonts_path, (uint8_t*)buf, size)) {
+            dsf_log("fonts: injected virtual vehicles_font DRSP[0] (%u -> %u bytes, +%u pages, emblem %d)",
+                    g_fonts_plan.drsp0_orig_size, g_fonts_plan.drsp0_new_size, g_fonts_plan.added_pages,
+                    g_fonts_plan.added_emblem ? 1 : 0);
+            if (store == 1) *P(r, i) = buf;
+            return buf;
+        }
+        dsf_log("fonts: virtual DRSP[0] build failed; falling back to vanilla vehicles_font");
+        g_fonts_plan.active = false;
+        e->size = g_fonts_plan.drsp0_orig_size;
+        size = align_up(entry_span(e), sector);
+    }
     if (is_ssic_mdxn_reader(r) && ((i == 0 && g_ssic_plan.added_gpch) || (i == 4 && g_ssic_plan.added_mdid))) {
         HANDLE h = CreateFileA(g_veh_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2123,6 +2318,8 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         file_read(r->file, buf, size);
     else if (r->mode == 3)
         chain_read(r->parent, nullptr, buf, size);
+    if (is_gui_ssic_reader(r) && e->tag == kNONR) g_gui_nonr_buf = buf;
+    if (is_fonts_pckg_reader(r) && i == g_fonts_plan.nonr_idx) g_fonts_nonr_buf = buf;
     if (store == 1) *P(r, i) = buf;
     return buf;
 }
@@ -2225,6 +2422,17 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         if (r == g_veh_reader) {
             ssic_prepare(r);
             pkg_inject(r);
+        } else if (r == g_gui_reader) {
+            gui_inject(r);
+        } else if (r == g_fonts_reader) {
+            font_virtual_prepare(g_fonts_path, &g_fonts_plan);
+        } else if (is_fonts_pckg_reader(r) && g_fonts_plan.mdxn_idx < r->count) {
+            E(r, g_fonts_plan.mdxn_idx)->size = g_fonts_plan.mdxn_new_size;
+            dsf_log("fonts: PCKG[%u] reader %p patched: MDXN -> %u bytes", g_fonts_plan.pckg_idx, r,
+                    g_fonts_plan.mdxn_new_size);
+        } else if (is_fonts_mdxn_reader(r) && r->count > 0) {
+            E(r, 0)->size = g_fonts_plan.drsp0_new_size;
+            dsf_log("fonts: MDXN reader %p patched: DRSP[0] -> %u bytes", r, g_fonts_plan.drsp0_new_size);
         } else if (is_ssic_mdxn_reader(r) && r->count >= 5) {
             if (g_ssic_plan.added_gpch) E(r, 0)->size = g_ssic_plan.drsp0_new_size;
             if (g_ssic_plan.added_mdid) E(r, 4)->size = g_ssic_plan.drsp4_new_size;
@@ -2277,6 +2485,54 @@ uint32_t __fastcall h_load_mem(Reader* r, void*, uint32_t* p, int flag, int)
             uint32_t size = e->size;
             h_set_data(r, nullptr, i, (uint8_t*)p + e->offset, e->name_len + size, flag, 1 << (e->align_log2 & 31));
             E(r, i)->size = size;
+        }
+    }
+    if (g_gui_nonr_buf && (void*)p == g_gui_nonr_buf && g_gui_first) {
+        g_gui_nonr_buf = nullptr;
+        uint32_t uidl_i = UINT32_MAX, spol_i = UINT32_MAX, sslp_i = UINT32_MAX;
+        for (uint32_t i = 0; i < r->count; i++) {
+            uint32_t tag = E(r, i)->tag;
+            if (tag == kUIDL) uidl_i = i;
+            else if (tag == kSPOL) spol_i = i;
+            else if (tag == kSSLP) sslp_i = i;
+        }
+        if (uidl_i != UINT32_MAX && spol_i != UINT32_MAX && sslp_i != UINT32_MAX) {
+            GuiNonrExt ext = {};
+            if (gui_virtual_build_nonr((const uint8_t*)*P(r, uidl_i), E(r, uidl_i)->size,
+                                       (const uint8_t*)*P(r, spol_i), E(r, spol_i)->size,
+                                       (const uint8_t*)*P(r, sslp_i), E(r, sslp_i)->size, g_gui_first, &ext)) {
+                auto swap_child = [&](uint32_t idx, uint8_t* buf, uint32_t sz) {
+                    Entry* ce = E(r, idx);
+                    if (ce->flag != 1 && *P(r, idx)) game_free(*P(r, idx));
+                    *P(r, idx) = buf;
+                    ce->size = sz;
+                    ce->name_len = 0;
+                    ce->flag = 1;
+                };
+                swap_child(uidl_i, ext.uidl, ext.uidl_size);
+                swap_child(spol_i, ext.spol, ext.spol_size);
+                swap_child(sslp_i, ext.sslp, ext.sslp_size);
+                dsf_log("gui: extended SSIC/NONR (UIDL %u B, SPOL %u B, SSLP %u B) with %u virtual pictures",
+                        ext.uidl_size, ext.spol_size, ext.sslp_size, ext.added);
+            }
+        }
+    } else if (g_fonts_nonr_buf && (void*)p == g_fonts_nonr_buf && g_fonts_plan.active) {
+        g_fonts_nonr_buf = nullptr;
+        uint32_t fsz = 0;
+        uint8_t* ef = font_virtual_fntd(&fsz);
+        if (ef && fsz) {
+            for (uint32_t i = 0; i < r->count; i++) {
+                if (E(r, i)->tag == kFNTD) {
+                    Entry* ce = E(r, i);
+                    if (ce->flag != 1 && *P(r, i)) game_free(*P(r, i));
+                    *P(r, i) = ef;
+                    ce->size = fsz;
+                    ce->name_len = 0;
+                    ce->flag = 1;
+                    dsf_log("fonts: replaced vehicles_font FNTD (%u bytes)", fsz);
+                    break;
+                }
+            }
         }
     }
     return 1;
@@ -2489,6 +2745,29 @@ static bool patch_readers()
 static const uint8_t kOpenExpect[] = {0xE8, 0x67, 0xB1, 0x35, 0x00};
 static const uint8_t kSslpExpect[] = {0x8B, 0x44, 0x24, 0x08, 0x56};
 static const uint8_t kVsctExpect[] = {0x8B, 0x44, 0x24, 0x08, 0x56};
+// .fchunk loader calls to 0x008FC530 (verified via `uv run dsff xref dis`):
+//   0x00496DC6  E8 65 57 46 00   call 0x008FC530 (async open)
+//   0x00497256  E8 D5 52 46 00   call 0x008FC530 (sync open)
+static const uint8_t kFchunkAsyncExpect[] = {0xE8, 0x65, 0x57, 0x46, 0x00};
+static const uint8_t kFchunkSyncExpect[] = {0xE8, 0xD5, 0x52, 0x46, 0x00};
+
+static bool patch_fchunk_sites()
+{
+    Hook hooks[2] = {
+        {0x00496DC6, (void*)h_fchunk_open, 5, {}, true},
+        {0x00497256, (void*)h_fchunk_open, 5, {}, true},
+    };
+    memcpy(hooks[0].old, kFchunkAsyncExpect, 5);
+    memcpy(hooks[1].old, kFchunkSyncExpect, 5);
+    if (!hooks_match("fonts: fchunk open", hooks, 2)) {
+        dsf_log("fonts: 00496DC6/00497256 are not the vanilla code; virtual Fonts.fchunk off");
+        return false;
+    }
+    if (!apply_hooks("fonts: fchunk open", hooks, 2)) return false;
+    g_fchunk_sites = true;
+    dsf_log("fonts: 00496DC6/00497256 fchunk open hooked for virtual vehicles_font");
+    return true;
+}
 
 static bool patch_package_sites()
 {
@@ -2527,7 +2806,19 @@ static void pkg_drop_all()
 static void patch_packages()
 {
     pkg_load_config();
+    gui_virtual_load_config();
+    font_virtual_load_config();
     if (g_pkg_count && !patch_package_sites()) pkg_drop_all();
+    if (!g_pkg_sites && gui_virtual_count()) {
+        if (patch_call(0x005A13C4, (void*)h_spool_open, kOpenExpect)) {
+            g_gui_open_hooked = true;
+            dsf_log("gui: 005A13C4 spool open hooked; %u virtual garage pictures", gui_virtual_count());
+        } else {
+            dsf_log("gui: 005A13C4 is not the vanilla code; virtual garage pictures off");
+            gui_virtual_drop_all();
+        }
+    }
+    if (font_virtual_has_work() && !patch_fchunk_sites()) font_virtual_drop_all();
 }
 
 // ---- file open log ([archive] open_log, off by default) --------------------
@@ -3529,9 +3820,17 @@ int mod_archive_pkg_selftest(const char* dir)
         patch_bytes(0x005A0B50, kSslpExpect, 5);
         g_sslp_hooked = false;
     }
-    int slot_failures =
-        slots_selftest() + vehicle_maps_selftest() + resource_usage_selftest() + ssic_optics_selftest();
+    int slot_failures = slots_selftest() + vehicle_maps_selftest() + resource_usage_selftest() +
+                        ssic_optics_selftest() + gui_virtual_selftest(dir) + font_virtual_selftest(dir);
     g_st_fail = 0;
+    // Verify .fchunk open call sites match Driver.exe 1.04 and hook cleanly.
+    ST_CHECK(bytes_equal(0x00496DC6, kFchunkAsyncExpect, 5) && bytes_equal(0x00497256, kFchunkSyncExpect, 5));
+    ST_CHECK(patch_fchunk_sites());
+    ST_CHECK(*(uint8_t*)0x00496DC6 == 0xE8 && !bytes_equal(0x00496DC6, kFchunkAsyncExpect, 5));
+    ST_CHECK(*(uint8_t*)0x00497256 == 0xE8 && !bytes_equal(0x00497256, kFchunkSyncExpect, 5));
+    patch_bytes(0x00496DC6, kFchunkAsyncExpect, 5);
+    patch_bytes(0x00497256, kFchunkSyncExpect, 5);
+    g_fchunk_sites = false;
     char d[MAX_PATH], path[MAX_PATH], list[MAX_PATH];
     _snprintf_s(d, sizeof d, _TRUNCATE, "%s\\pkgtest\\", dir);
     CreateDirectoryA(d, nullptr);
