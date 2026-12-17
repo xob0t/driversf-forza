@@ -30,7 +30,7 @@ that part as the host's (picture) or the game's own for the maker or model.
       "images": {"picture": "picture.dds", "badge": "badge.png", "plate": "plate.png",
                  "emblem": "emblem.dds"},
       "requires": ["archive.packages", "archive.ids"],
-      "source": {"pipeline": "dsfforza", "game": "FH1", "media": "BMW_M3E30_91"}
+      "source": {"pipeline": "dsfforza", "game": "FH1", "media": "BMW_M3E30_91", "builder": "release v0.3.2"}
     }
 
     uv run dsff car_package pack --build out/build --media BMW_M3E30_91 --out out/packages
@@ -47,7 +47,7 @@ import struct
 import zipfile
 from pathlib import Path
 
-from dsfforza.build import _fs
+from dsfforza.build import _fs, builder_version
 from dsfforza.formats.chnk import read_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD
 
@@ -237,8 +237,12 @@ def _head_problems(m: dict) -> list[str]:
     req = m.get("requires")
     if not isinstance(req, list) or "archive.packages" not in req or set(req) - CAPABILITIES:
         out.append(f"requires must list archive.packages (known: {sorted(CAPABILITIES)})")
-    if "source" in m and not isinstance(m["source"], dict):
-        out.append("source must be an object")
+    if "source" in m:
+        src = m["source"]
+        if not isinstance(src, dict):
+            out.append("source must be an object")
+        elif "builder" in src and (not isinstance(src["builder"], str) or not src["builder"].strip()):
+            out.append("source.builder must be a non-empty string")
     return out
 
 
@@ -436,6 +440,17 @@ def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
 # --- from a port_batch build ------------------------------------------------------------------
 
 
+def builder_of(manifest: dict | None) -> str | None:
+    """The converter builder version recorded in a manifest's source.builder, or None."""
+    if not isinstance(manifest, dict):
+        return None
+    src = manifest.get("source")
+    if not isinstance(src, dict):
+        return None
+    value = src.get("builder")
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def key_of(game: str, media: str) -> str:
     return f"forza.{game.lower()}.{media}"
 
@@ -497,6 +512,35 @@ def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
     return False
 
 
+def _clean_builder(value) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _build_builder(build: Path, data: dict) -> str | None:
+    """The builder version recorded by a finished build folder (dngvehicles.json,
+    batch-report.json, or pack/pack.json), or None when none recorded it."""
+    found = _clean_builder(data.get("builder")) or _clean_builder((data.get("batch") or {}).get("builder"))
+    if found:
+        return found
+    report = _fs.read_json(build / "batch-report.json")
+    if isinstance(report, dict):
+        found = _clean_builder(report.get("builder")) or _clean_builder((report.get("reuse") or {}).get("builder"))
+        if found:
+            return found
+    from dsfforza.build import pack_reuse
+
+    record = _fs.read_json(build / pack_reuse.FOLDER / pack_reuse.RECORD)
+    if isinstance(record, dict):
+        return _clean_builder(record.get("builder"))
+    return None
+
+
+def _car_job_builder(build: Path, media: str) -> str | None:
+    """The builder version recorded in work/<media>.job.json, or None."""
+    job = _fs.read_json(build / "work" / f"{media}.job.json")
+    return _clean_builder(job.get("builder")) if isinstance(job, dict) else None
+
+
 def _pack_one_car(
     car: dict,
     t: dict,
@@ -508,6 +552,8 @@ def _pack_one_car(
     out_dir: Path,
     version: int,
     vanilla: Path,
+    builder: str | None = None,
+    fallback_builder: str | None = None,
 ) -> tuple[Path, int, list[str]]:
     from dsfforza.build import car_package
 
@@ -522,6 +568,10 @@ def _pack_one_car(
     requires = list(PIPELINE_REQUIRES)
     if _car_sp_uses_lamp_shaders(car_sp):
         requires.append("archive.lamp_shaders")
+    source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
+    car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
+    if car_builder is not None:
+        source["builder"] = car_builder
     manifest = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
@@ -538,7 +588,7 @@ def _pack_one_car(
         },
         "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
         "requires": requires,
-        "source": {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]},
+        "source": source,
     }
     sound_host = (car.get("sound") or {}).get("sound_host")
     if _is_int(sound_host):
@@ -599,11 +649,24 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
     return tasks
 
 
-def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=None, log=print) -> list[Path]:
+def pack(
+    build: Path,
+    media: list[str],
+    out_dir: Path,
+    version: int = 1,
+    isos=None,
+    log=print,
+    *,
+    builder: str | None = None,
+) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures and pack/images): car.sp with the build's model ID, the garage picture,
     the badge (the Forza logo, else a text badge, as gui_assets draws them), the plate and the
-    garage card emblem (from the discs, the same for every car of this pipeline)."""
+    garage card emblem (from the discs, the same for every car of this pipeline).
+
+    `builder`, when given, is written to source.builder; otherwise it is read from the build
+    folder (dngvehicles.json, batch-report.json, pack/pack.json, or work/<media>.job.json)
+    and falls back to builder_version.current()."""
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -622,6 +685,8 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
     problems = emblem_problems(emblem)
     if problems:
         raise ValueError("; ".join(problems))
+    resolved_builder = builder if builder is not None else _build_builder(build, data)
+    fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
     tasks = _prepare_pack_tasks(gui, chosen, texts, _build_images_index(build), isos)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -645,12 +710,17 @@ def pack(build: Path, media: list[str], out_dir: Path, version: int = 1, isos=No
         with ThreadPoolExecutor(max_workers=workers) as pool:
             unique_results = list(
                 pool.map(
-                    lambda item: _pack_one_car(*item, emblem, build, out_dir, version, vanilla),
+                    lambda item: _pack_one_car(
+                        *item, emblem, build, out_dir, version, vanilla, resolved_builder, fallback_builder
+                    ),
                     unique_tasks,
                 )
             )
     else:
-        unique_results = [_pack_one_car(*item, emblem, build, out_dir, version, vanilla) for item in unique_tasks]
+        unique_results = [
+            _pack_one_car(*item, emblem, build, out_dir, version, vanilla, resolved_builder, fallback_builder)
+            for item in unique_tasks
+        ]
 
     written = []
     for idx in order_idx:

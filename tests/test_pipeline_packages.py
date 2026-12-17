@@ -21,11 +21,13 @@ class WritePackagesTest(unittest.TestCase):
     def progress(self, event, **data):
         self.events.append((event, data))
 
-    def fake_pack(self, written: list[str]):
-        def pack(build, media, out_dir, isos=None):
+    def fake_pack(self, written: list[str], seen_builders: list | None = None):
+        def pack(build, media, out_dir, isos=None, *, builder=None):
             self.assertEqual((build, media), (self.out, ["CAR_A_10", "CAR_B_10"]))
             self.assertEqual(out_dir, self.out / (port_batch.PACKAGES + ".new"))  # staged, swapped in whole
             self.assertIsInstance(isos, list)  # the build's disc images (gui_isos): names and logos
+            if seen_builders is not None:
+                seen_builders.append(builder)
             out_dir.mkdir(parents=True, exist_ok=True)
             paths = []
             for name in written:
@@ -40,11 +42,13 @@ class WritePackagesTest(unittest.TestCase):
         (folder / "forza.fh1.GONE_10.dsfcar").write_bytes(b"old")
         names = ["forza.fh1.CAR_A_10.dsfcar", "forza.fh1.CAR_B_10.dsfcar"]
         timings = {}
-        with mock.patch.object(dsfcar, "pack", side_effect=self.fake_pack(names)):
-            port_batch.write_packages(self.args, self.out, self.cars, timings, self.progress)
+        seen: list = []
+        with mock.patch.object(dsfcar, "pack", side_effect=self.fake_pack(names, seen)):
+            port_batch.write_packages(self.args, self.out, self.cars, timings, self.progress, builder="release v0.3.2")
         self.assertEqual(sorted(p.name for p in folder.iterdir()), names)
         self.assertFalse((self.out / (port_batch.PACKAGES + ".new")).exists())
         self.assertEqual(timings["packages"], 2)
+        self.assertEqual(seen, ["release v0.3.2"])
         self.assertEqual(self.events[0], ("packages", {"cars": 2}))
 
     def test_a_failure_leaves_no_packages(self):

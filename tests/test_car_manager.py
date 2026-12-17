@@ -40,13 +40,26 @@ class ManagerTest(unittest.TestCase):
         plugin(self.game)
         self.lines = []
 
-    def package(self, media: str, version: int = 1, car: int = 1, host: int = 205) -> Path:
-        sp = car_sp(self.tmp / f"{media}.sp", car=car, host=host)
+    def package(
+        self,
+        media: str,
+        version: int = 1,
+        car: int = 1,
+        host: int = 205,
+        *,
+        builder: str | None = None,
+        nonr_pad: int = 0,
+        tag: str = "",
+    ) -> Path:
+        sp = car_sp(self.tmp / f"{media}{tag}.sp", car=car, host=host, nonr_pad=nonr_pad)
         m = manifest(key=f"forza.fh1.{media}", version=version)
         m["car"].update(model_id=car, host=host)
-        m["source"] = {"pipeline": "test", "game": "FH1", "media": media}
+        source = {"pipeline": "test", "game": "FH1", "media": media}
+        if builder is not None:
+            source["builder"] = builder
+        m["source"] = source
         images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
-        return dsfcar.write(self.tmp / f"{media}-v{version}.dsfcar", m, sp, images)
+        return dsfcar.write(self.tmp / f"{media}-v{version}{tag}.dsfcar", m, sp, images)
 
     def manager(self) -> car_manager.Manager:
         return car_manager.Manager(self.game, log=self.lines.append)
@@ -635,6 +648,111 @@ class ManagerTest(unittest.TestCase):
         path.write_text(json.dumps(state))
         with self.assertRaises(SystemExit):
             self.manager()
+
+    def test_builder_version_exposed_in_status_and_json(self):
+        """Installed cars expose source.builder from car.json (None for legacy packages),
+        without changing manager.json format 2."""
+        import contextlib
+        import io
+
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10", builder="release v0.3.2"))
+        b = m.install(self.package("CAR_B_10"))  # legacy package without source.builder
+        c = m.install(self.package("CAR_C_10", builder="git 0123456789abcdef0123456789abcdef01234567+dirty"))
+        m.remove(c)
+        # Reload from disk to confirm builder is read from car.json, while manager.json stays format 2.
+        state = self.state_on_disk()
+        self.assertEqual(state["format"], 2)
+        self.assertEqual(set(state["cars"][a]), {"id", "version", "enabled", "sha256"})
+        m = self.manager()
+        self.assertEqual(m.builder(a), "release v0.3.2")
+        self.assertIsNone(m.builder(b))
+        self.assertIsNone(m.builder(c))
+        lines = m.status()
+        self.assertIn("[release v0.3.2]", lines[0])
+        self.assertNotIn("[", lines[1])
+        self.assertIn("removed; ID reserved", lines[2])
+        data = m.status_data()
+        self.assertEqual([row["key"] for row in data["cars"]], [a, b])
+        self.assertEqual(data["cars"][0]["builder"], "release v0.3.2")
+        self.assertIsNone(data["cars"][1]["builder"])
+        self.assertEqual(data["removed"], [{"key": c, "id": 6}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            car_manager.main(["--game", str(self.game), "status", "--json"])
+        self.assertEqual(json.loads(buf.getvalue()), data)
+
+    def test_upgrade_same_version_when_sp_or_builder_changes(self):
+        """Reinstalling at the same integer version=1 upgrades cleanly when car.sp SHA-256 or
+        source.builder changes, keeping the ID and enabled state and rolling back on error."""
+        from unittest import mock
+
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10", version=1))  # legacy (no builder)
+        self.assertIsNone(m.builder(a))
+        m.set_enabled(a, enabled=False)
+        old_id = m.state["cars"][a]["id"]
+        old_sha = m.state["cars"][a]["sha256"]
+        # Legacy -> v0.3.1 with different car.sp bytes, still version=1, no --force needed.
+        pkg1 = self.package("CAR_A_10", version=1, builder="release v0.3.1", nonr_pad=16, tag="-r1")
+        m.install(pkg1)
+        self.assertEqual(m.state["cars"][a]["id"], old_id)
+        self.assertFalse(m.state["cars"][a]["enabled"])
+        self.assertNotEqual(m.state["cars"][a]["sha256"], old_sha)
+        self.assertEqual(m.builder(a), "release v0.3.1")
+        self.assertEqual(m.verify(), [])
+        # v0.3.1 -> v0.3.2 with same car.sp bytes, still version=1.
+        pkg2 = self.package("CAR_A_10", version=1, builder="release v0.3.2", nonr_pad=16, tag="-r2")
+        m.install(pkg2)
+        self.assertEqual(m.state["cars"][a]["id"], old_id)
+        self.assertFalse(m.state["cars"][a]["enabled"])
+        self.assertEqual(m.builder(a), "release v0.3.2")
+        self.assertTrue(any("release v0.3.1 -> release v0.3.2" in line for line in self.lines))
+        self.assertEqual(m.verify(), [])
+        # Failed same-version upgrade rolls back car.json and builder.
+        pkg3 = self.package("CAR_A_10", version=1, builder="release v0.3.3", nonr_pad=32, tag="-r3")
+        real_save, calls = m.save, []
+
+        def failing_save():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            real_save()
+
+        with mock.patch.object(m, "save", side_effect=failing_save), self.assertRaises(OSError):
+            m.install(pkg3)
+        self.assertEqual(m.builder(a), "release v0.3.2")
+        self.assertEqual(m.verify(), [])
+
+    def test_gui_short_builder_and_column(self):
+        from dsfforza.build import car_manager_gui
+
+        self.assertEqual(car_manager_gui._short_builder(None), "")
+        self.assertEqual(car_manager_gui._short_builder("release v0.3.2"), "release v0.3.2")
+        self.assertEqual(
+            car_manager_gui._short_builder("git 0123456789abcdef0123456789abcdef01234567"),
+            "git 0123456789",
+        )
+        self.assertEqual(
+            car_manager_gui._short_builder("git 0123456789abcdef0123456789abcdef01234567+dirty"),
+            "git 0123456789+dirty",
+        )
+        import tkinter as tk
+
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10", builder="release v0.3.2"))
+        b = m.install(self.package("CAR_B_10"))
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"no display for Tk: {e}")
+        try:
+            root.withdraw()
+            app = car_manager_gui.App(root, m)
+            self.assertEqual(app.tree.item(a, "values")[-1], "release v0.3.2")
+            self.assertEqual(app.tree.item(b, "values")[-1], "")
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

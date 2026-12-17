@@ -2629,7 +2629,14 @@ def finish(
         timings["pack_record"] = round(time.time() - t, 1)
         timings["pack_reuse_stats"] = pack.stats
     if getattr(args, "packages", False):
-        write_packages(args, out_dir, cars_out, timings, progress)
+        write_packages(
+            args,
+            out_dir,
+            cars_out,
+            timings,
+            progress,
+            builder=pack.version if pack is not None else builder_version.current(),
+        )
     if verify is not None:
         t = time.time()
         verify_pack(args, dsf, out_dir, work, verify[0], verify[1], port_args, port_options, results)
@@ -2821,7 +2828,9 @@ def move_stale_gui(out_dir: Path, timings: dict) -> None:
 PACKAGES = "packages"  # <build>/packages/<key>.dsfcar (--packages)
 
 
-def write_packages(args, out_dir: Path, cars: list[dict], timings: dict, progress) -> None:
+def write_packages(
+    args, out_dir: Path, cars: list[dict], timings: dict, progress, *, builder: str | None = None
+) -> None:
     """--packages: one .dsfcar per car (src/dsfforza/build/dsfcar.py) in <build>/packages, from
     work/<media>.chnk, the manifest, and the pack step's pictures and images (so after
     pack.save and before --clean-work). They are written to packages.new and swapped in
@@ -2837,7 +2846,7 @@ def write_packages(args, out_dir: Path, cars: list[dict], timings: dict, progres
     shutil.rmtree(staged, ignore_errors=True)
     emit(progress, "packages", cars=len(cars))
     try:
-        written = pack_all(out_dir, [c["media"] for c in cars], staged, gui_isos(args))
+        written = pack_all(out_dir, [c["media"] for c in cars], staged, gui_isos(args), builder=builder)
         shutil.rmtree(folder, ignore_errors=True)
         staged.replace(folder)
         timings["packages"] = len(written)
@@ -2850,11 +2859,13 @@ def write_packages(args, out_dir: Path, cars: list[dict], timings: dict, progres
     timings["packages_s"] = round(time.time() - t, 1)
 
 
-def pack_all(out_dir: Path, media: list[str], folder: Path, isos: list[Path]) -> list[Path]:
+def pack_all(
+    out_dir: Path, media: list[str], folder: Path, isos: list[Path], *, builder: str | None = None
+) -> list[Path]:
     """dsfcar.pack for every car, or ValueError when a car got no package."""
     from dsfforza.build import dsfcar
 
-    written = dsfcar.pack(out_dir, media, folder, isos=isos)
+    written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder)
     if len(written) != len(media):
         raise ValueError(f"{len(written)} packages for {len(media)} cars")
     return written
