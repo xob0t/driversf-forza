@@ -42,8 +42,11 @@ PYODIDE_PLATFORM = "emscripten_5_0_3"
 REQUIRED_CAPABILITIES = (
     "archive.packages",
     "archive.ids",
+    "archive.gui_pictures",
     "lua.packages",
     "lua.bootstrap",
+    "locale.strings",
+    "hud.fonts",
     "archive.lamp_shaders",
 )
 

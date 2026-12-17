@@ -1044,6 +1044,9 @@ def _collect_staged_writes(
         car_manager.CARS_DIR / car_manager.LIST,
         car_manager.LUA,
         car_gui.HUD_LUA,
+        car_gui.PICTURES_LIST,
+        car_gui.STRINGS_LIST,
+        car_gui.GLYPHS_LIST,
     ]
     for rel in always_files:
         if (stage_dir / rel).is_file():
@@ -1065,8 +1068,9 @@ def _collect_staged_writes(
 
     if not (stage_dir / car_gui.GENERATED).is_dir():
         deletes.append(car_gui.GENERATED.as_posix())
-    if not (stage_dir / car_gui.HUD_LUA).is_file():
-        deletes.append(car_gui.HUD_LUA.as_posix())
+    for optional_file in (car_gui.HUD_LUA, car_gui.PICTURES_LIST, car_gui.STRINGS_LIST, car_gui.GLYPHS_LIST):
+        if not (stage_dir / optional_file).is_file():
+            deletes.append(optional_file.as_posix())
 
     return sorted(dict.fromkeys(writes)), sorted(dict.fromkeys(deletes))
 

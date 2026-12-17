@@ -116,7 +116,16 @@ class TestWebBundle(unittest.TestCase):
             self.assertIsNone(asi_entry["sha256"])
             self.assertEqual(
                 asi_entry["required_capabilities"],
-                ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders"],
+                [
+                    "archive.packages",
+                    "archive.ids",
+                    "archive.gui_pictures",
+                    "lua.packages",
+                    "lua.bootstrap",
+                    "locale.strings",
+                    "hud.fonts",
+                    "archive.lamp_shaders",
+                ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
 

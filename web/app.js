@@ -1183,7 +1183,7 @@ function updateBuildButton() {
     dom.btnBuild.textContent = `${verb} ${nb} ${nb === 1 ? "Car" : "Cars"}`;
     dom.btnBuild.disabled = actionDisabled;
   } else {
-    $("estimate").textContent = "Batch manage · 1 GUI update";
+    $("estimate").textContent = "Batch manage";
     dom.btnBuild.disabled = true;
   }
 }
@@ -1260,7 +1260,7 @@ async function handleBatchAction(action, keys) {
         "ok",
       );
     } else {
-      showBanner(dom.globalBanner, `Applied ${action} to ${label} and regenerated GUI files.`, "ok");
+      showBanner(dom.globalBanner, `Applied ${action} to ${label}.`, "ok");
     }
     await runDiscover();
   } catch (err) {
