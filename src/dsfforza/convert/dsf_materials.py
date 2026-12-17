@@ -907,6 +907,33 @@ def _groups(ids: list[int], boxes, axis: int) -> list[list[int]]:
     return groups
 
 
+def _merge_region_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Re-merge source region rects along MIN_GAP seams (same XY-cut partition as find_regions),
+    restoring combined LIGHTS regions that split apart when native optics moved lenses to LIGHTS_RAW."""
+    if not boxes:
+        return []
+    out: list[tuple[int, int, int, int]] = []
+
+    def cut(ids: list[int]) -> None:
+        for axis in (0, 1):
+            parts = _groups(ids, boxes, axis)
+            if len(parts) > 1:
+                for p in parts:
+                    cut(p)
+                return
+        out.append(
+            (
+                min(boxes[i][0] for i in ids),
+                min(boxes[i][1] for i in ids),
+                max(boxes[i][2] for i in ids),
+                max(boxes[i][3] for i in ids),
+            )
+        )
+
+    cut(list(range(len(boxes))))
+    return out
+
+
 def _area(b) -> int:
     return (b[2] - b[0]) * (b[3] - b[1])
 
@@ -3186,9 +3213,10 @@ class Texturing:
             if proj.any():
                 im_est[proj] = acc[proj] / cnt[proj, None]
                 projected = proj
+        boxes = _merge_region_boxes([reg.src for reg in (*regions, *self.regions.get(fm.LIGHTS_RAW, ()))])
         in_reg = np.zeros((sh, sw), dtype=bool)
-        for reg in (*regions, *self.regions.get(fm.LIGHTS_RAW, ())):
-            in_reg[max(0, reg.src[1]) : min(sh, reg.src[3]), max(0, reg.src[0]) : min(sw, reg.src[2])] = True
+        for x0, y0, x1, y1 in boxes:
+            in_reg[max(0, y0) : min(sh, y1), max(0, x0) : min(sw, x1)] = True
         in_reg &= ~(raw_only & ~projected)
         area = int(in_reg.sum())
         if area <= 0:

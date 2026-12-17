@@ -1161,6 +1161,9 @@ class TestReviewFixes(unittest.TestCase):
         # Backing bulb has score ~ (200/255)*1.0 = 0.784; projected lens texels are attenuated well below 0.5.
         self.assertGreater(sum(1 for s in scores if s < 0.5), 64)
         self.assertGreater(sum(1 for s in scores if s > 0.7), 64)
+        # Re-merging LIGHTS + LIGHTS_RAW rects along MIN_GAP seams bridges L-shaped regions without merging distant ones.
+        merged = dm._merge_region_boxes([(0, 0, 10, 10), (10, 0, 20, 10), (10, 10, 20, 20), (40, 0, 50, 10)])
+        self.assertEqual(sorted(merged), [(0, 0, 20, 20), (40, 0, 50, 10)])
 
 
 if __name__ == "__main__":
