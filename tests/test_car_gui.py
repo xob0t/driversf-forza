@@ -165,6 +165,26 @@ class PlanTest(unittest.TestCase):
         hud, *_ = car_gui.plan([car], self.strings, set(), set(self.strings), emblem=set())
         self.assertEqual((hud[5]["Model"], hud[5]["ModelName"]), (11, "ID:240001"))
 
+    def test_normalized_stock_plate_and_cross_maker_isolation(self):
+        self.makes["LAMBORGHINI"] = (49, "ID:242764")
+        self.makes["RUF"] = (59, "ID:242774")
+        self.models[("LAMBORGHINI", "MURCIÉLAGO LP670-4 SV")] = (207, "ID:242880")
+        self.models[("RUF", "CTR YELLOW BIRD")] = (237, "ID:242891")
+        self.models[("NISSAN", "GT-R")] = (221, "ID:242887")
+        cars = [
+            self.car(10, "LAM_LP6704SV_10", "LAMBORGHINI", "MURCIÉLAGO LP 670-4 SV"),
+            self.car(11, "RUF_Yellowbird_87", "RUF", "CTR YELLOWBIRD"),
+            self.car(12, "ULT_GTR_12", "ULTIMA", "GTR"),
+        ]
+        hud, glyphs, *_ = car_gui.plan(cars, self.strings, set(), set(self.strings), emblem=set())
+        self.assertEqual((hud[10]["Model"], hud[10]["ModelName"]), (207, "ID:242880"))
+        self.assertNotIn("ModelGlyph", hud[10])
+        self.assertEqual((hud[11]["Model"], hud[11]["ModelName"]), (237, "ID:242891"))
+        self.assertNotIn("ModelGlyph", hud[11])
+        self.assertNotIn("Model", hud[12])
+        self.assertIn("ModelGlyph", hud[12])
+        self.assertIn(hud[12]["ModelGlyph"], glyphs)
+
     def test_hud_lua_and_clear(self):
         game = self.tmp / "game"
         (game / car_gui.GENERATED).mkdir(parents=True)

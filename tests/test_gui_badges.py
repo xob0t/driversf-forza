@@ -93,3 +93,80 @@ def test_forza_ui_without_the_fh1_disc():
     ui = g.ForzaUI(None, REPO / "no such.iso")
     assert ui.logo("Renault") is None
     ui.close()
+
+
+def test_stock_nameplate_normalized_fallback():
+    """Exact (dsf_make, model) matches first; otherwise an unambiguous same-maker fallback
+    ignoring spacing, punctuation and combining accents reuses the stock plate in both
+    plan_glyphs and plan_wide_glyphs without matching across makers (issue #106)."""
+    makes = {
+        "LAMBORGHINI": (49, "ID:242764"),
+        "RUF": (59, "ID:242774"),
+        "CHEVROLET": (39, "ID:242754"),
+        "AUDI": (36, "ID:242751"),
+        "NISSAN": (54, "ID:242768"),
+    }
+    models = {
+        ("LAMBORGHINI", "MURCIÉLAGO LP640"): (209, "ID:242879"),
+        ("LAMBORGHINI", "MURCIÉLAGO LP670-4 SV"): (207, "ID:242880"),
+        ("RUF", "CTR YELLOW BIRD"): (237, "ID:242891"),
+        ("CHEVROLET", "CORVETTE"): (112, "ID:242845"),
+        ("CHEVROLET", "CORVETTE ZR1"): (114, "ID:242847"),
+        ("AUDI", "TT RS COUPÉ"): (94, "ID:242801"),
+        ("NISSAN", "GT-R"): (221, "ID:242887"),
+    }
+    cars, texts = _cars(
+        ("LAM_MurcielagoLP640_07", "LAMBORGHINI", "MURCIÉLAGO LP640"),
+        ("LAM_LP6704SV_10", "LAMBORGHINI", "MURCIÉLAGO LP 670-4 SV"),
+        ("RUF_Yellowbird_87", "RUF", "CTR YELLOWBIRD"),
+        ("CHE_CorvetteZR1_70", "CHEVROLET", "CORVETTE ZR-1"),
+        ("AUD_TTRS_10", "AUDI", "TT RS COUPE"),
+        ("ULT_GTR_12", "ULTIMA", "GTR"),
+    )
+    texts["CHE_CorvetteZR1_70"]["family"] = "CORVETTE"
+    texts["AUD_TTRS_10"]["family"] = "TT"
+
+    one, _, notes1 = g.plan_glyphs(cars, texts, makes, models, [212, 213, 245, 252], lambda _make: None)
+    assert (one["LAM_MurcielagoLP640_07"]["Model"], one["LAM_MurcielagoLP640_07"]["ModelName"]) == (209, "ID:242879")
+    assert (one["LAM_LP6704SV_10"]["Model"], one["LAM_LP6704SV_10"]["ModelName"]) == (207, "ID:242880")
+    assert (one["RUF_Yellowbird_87"]["Model"], one["RUF_Yellowbird_87"]["ModelName"]) == (237, "ID:242891")
+    # Normalized model match wins over exact family ("CORVETTE" -> 112).
+    assert (one["CHE_CorvetteZR1_70"]["Model"], one["CHE_CorvetteZR1_70"]["ModelName"]) == (114, "ID:242847")
+    assert (one["AUD_TTRS_10"]["Model"], one["AUD_TTRS_10"]["ModelName"]) == (94, "ID:242801")
+    # Ultima "GTR" must not reuse Nissan's "GT-R" (221).
+    assert one["ULT_GTR_12"]["Model"] != 221
+    assert one["ULT_GTR_12"]["ModelName"] == "GTR"
+    assert list(notes1["plates"]) == ["GTR"]
+
+    wide, _, notes_w = g.plan_wide_glyphs(cars, texts, makes, models, lambda _make: None)
+    for media in (
+        "LAM_MurcielagoLP640_07",
+        "LAM_LP6704SV_10",
+        "RUF_Yellowbird_87",
+        "CHE_CorvetteZR1_70",
+        "AUD_TTRS_10",
+    ):
+        assert "ModelGlyph" not in wide[media], media
+    assert "ModelGlyph" in wide["ULT_GTR_12"]
+    assert list(notes_w["plates"]) == ["GTR"]
+
+
+def test_stock_model_collision_and_empty_norm():
+    """Two distinct stock entries collapsing to one normalized key stay available for exact
+    matches only; an ambiguous fallback returns None regardless of dict order, and
+    punctuation-only names never match on an empty normalized key."""
+    ambiguous = {
+        ("MAKE", "FOO-BAR"): (10, "ID:1"),
+        ("MAKE", "FOO BAR"): (11, "ID:2"),
+        ("MAKE", "---"): (12, "ID:3"),
+    }
+    rev = dict(reversed(list(ambiguous.items())))
+    for table in (ambiguous, rev):
+        norm = g.normalized_models(table)
+        assert g.stock_model(table, "MAKE", "FOO-BAR", norm) == (10, "ID:1")
+        assert g.stock_model(table, "MAKE", "FOO BAR", norm) == (11, "ID:2")
+        assert g.stock_model(table, "MAKE", "FOOBAR", norm) is None
+        assert g.stock_model(table, "MAKE", "   ", norm) is None
+    # Two keys pointing at the same stock entry are not a collision.
+    same = {("MAKE", "FOO-BAR"): (10, "ID:1"), ("MAKE", "FOO BAR"): (10, "ID:1")}
+    assert g.stock_model(same, "MAKE", "FOOBAR") == (10, "ID:1")

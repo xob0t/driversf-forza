@@ -127,6 +127,7 @@ def _plan_entries(
     """Plan HUD entries, glyph paths, new strings and picture paths without decoding images."""
     g = _gui()
     makes, models = g.vanilla_codes(strings)
+    norm_models = g.normalized_models(models)
     names = Strings(strings, used_strings)
     code = max([g.WIDE_FIRST - 1, *(c for c in used_codes if c >= g.WIDE_FIRST)]) + 1
     badge_codes: dict[str, int] = {}
@@ -149,7 +150,10 @@ def _plan_entries(
             if group in badge_codes:
                 entry["ManufacturerGlyph"] = badge_codes[group]
         family = (n.get("family") or "").upper()
-        vanilla = next((models[(group, t)] for t in (model, family) if t and (group, t) in models), None)
+        vanilla = next(
+            (hit for t in (model, family) if (hit := g.stock_model(models, group, t, norm_models)) is not None),
+            None,
+        )
         if vanilla:
             entry["Model"], entry["ModelName"] = vanilla
         else:

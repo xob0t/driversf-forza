@@ -2279,6 +2279,57 @@ def vanilla_codes(strings: dict[int, str]) -> tuple[dict, dict]:
     return makes, models
 
 
+def _normalize_model_name(text: str) -> str:
+    """Fold a model name for stock-plate matching: uppercase, NFD-strip combining
+    diacritics, and keep only alphanumeric characters (spacing, punctuation and
+    accent differences like 'MURCIÉLAGO LP 670-4 SV' vs 'MURCIÉLAGO LP670-4 SV',
+    'CTR YELLOWBIRD' vs 'CTR YELLOW BIRD', 'CORVETTE ZR-1' vs 'CORVETTE ZR1',
+    and 'TT RS COUPE' vs 'TT RS COUPÉ' collapse to one key; issue #106)."""
+    import unicodedata
+
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text.upper()) if unicodedata.category(ch) != "Mn" and ch.isalnum()
+    )
+
+
+def normalized_models(models: dict) -> dict[tuple[str, str], tuple[int, str]]:
+    """{(MAKE, _normalize_model_name(MODEL)): (Model code, ModelName)} for unambiguous
+    entries of `models`. Entries that collide on a normalized key with different
+    stock values are omitted so fallback lookup never picks arbitrarily."""
+    index: dict[tuple[str, str], tuple[int, str] | None] = {}
+    for (make, model), value in models.items():
+        norm = _normalize_model_name(model)
+        if not norm:
+            continue
+        key = (make, norm)
+        if key not in index:
+            index[key] = value
+        elif index[key] != value:
+            index[key] = None
+    return {k: v for k, v in index.items() if v is not None}
+
+
+def stock_model(
+    models: dict,
+    make: str,
+    text: str | None,
+    normalized: dict[tuple[str, str], tuple[int, str]] | None = None,
+) -> tuple[int, str] | None:
+    """Look up a vanilla `(Model code, ModelName)` under `make`: exact `(make, text)`
+    first, then an unambiguous same-maker match via `_normalize_model_name`."""
+    if not text:
+        return None
+    hit = models.get((make, text))
+    if hit is not None:
+        return hit
+    norm = _normalize_model_name(text)
+    if not norm:
+        return None
+    if normalized is None:
+        normalized = normalized_models(models)
+    return normalized.get((make, norm))
+
+
 def pretty_model(model: str) -> str:
     """ "SkylineGTR" -> "SKYLINE GTR" (media names run words together)."""
     import re
@@ -2428,13 +2479,15 @@ def plan_glyphs(
             notes["no_logo"].append(key)  # a text badge of the name
             logo = maker_badge(key)
         badge_logos[key] = logo
+    norm_models = normalized_models(models)
     want: dict[str, str] = {}
     for car in cars:
         media, t = car["media"], texts[car["media"]]
         entries[media]["ModelName"] = t["model"]
         for text in (t["model"], t["family"]):
-            if text and (t["dsf_make"], text) in models:
-                entries[media]["Model"], entries[media]["ModelName"] = models[(t["dsf_make"], text)]
+            hit = stock_model(models, t["dsf_make"], text, norm_models)
+            if hit is not None:
+                entries[media]["Model"], entries[media]["ModelName"] = hit
                 break
         else:
             want[media] = t["model"]
@@ -2515,12 +2568,13 @@ def plan_wide_glyphs(
     notes = {"badges": {}, "plates": {}, "no_logo": [], "first": first}
     badge_cars: dict[str, list[str]] = {}
     plate_cars: dict[str, list[str]] = {}
+    norm_models = normalized_models(models)
     for car in cars:
         media, t = car["media"], texts[car["media"]]
         key = t.get("dsf_make") or dsf_make(t["make"], t["model"])
         if key not in makes:
             badge_cars.setdefault(key, []).append(media)
-        if (key, t["model"]) not in models:
+        if stock_model(models, key, t["model"], norm_models) is None:
             plate_cars.setdefault(t["model"], []).append(media)
     code = first
     for key in sorted(badge_cars):
@@ -2787,6 +2841,7 @@ def _build(
                 cached[car["spool_id"]] = hit
 
     font_sheet, font_records = glyph_images(fonts)
+    norm_models = normalized_models(models)
 
     def parts(car: dict):
         """The picture's badge and plate: the glyphs the HUD shows with dsfcars.asi
@@ -2797,8 +2852,8 @@ def _build(
         badge = vanilla_glyph(font_sheet, font_records, makes[key][0], "badge") if key in makes else None
         if badge is None:
             badge = badge_glyph(logos(key) or logos(t["make"]) or maker_badge(key))
-        exact = models.get((key, t["model"]))
-        plate = vanilla_glyph(font_sheet, font_records, exact[0], "plate") if exact else None
+        stock = stock_model(models, key, t["model"], norm_models)
+        plate = vanilla_glyph(font_sheet, font_records, stock[0], "plate") if stock else None
         if plate is None:
             plate = nameplate(t["model"])
             plate.kind = "plate"
