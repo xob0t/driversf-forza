@@ -703,9 +703,11 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      Dividing backing alpha by `F` only on those scattered hits baked a 5 mm polka-dot grid into
      `taillight2S`, `indicator_*`, and `reverse_light`, and left ~95% of multiply-covered RGB
      texels unmasked in `_native_mul_mask()` (double-darkening front amber/clear lenses too).
-     Pull-sampling `(grid_flt, covered)` across 100% of every opaque backing triangle's UV texels
-     (with a 1-texel covered-triangle rim fill for grazing edges) eliminates the polka-dot pattern
-     completely on both rear and front lamps.
+     `_pull_filter_to_texels()` now pull-samples `(grid_flt, covered)` across 100% of every opaque
+     backing triangle's UV texels by evaluating each triangle's plane `z` at the grid cell centre
+     (clamped to the triangle's own `z` span, matching `_native_lens_filter_grid`'s `1e-4` float
+     tolerance), with a strict 8-connected 1-texel UV rim fill around directly visible covered
+     samples (`0` texels beyond a 1-texel neighbourhood on `FER_F50_95` and `MAZ_RX7_97` front).
    - **Bug 2 — Pre-optics `lenses.rear_lamp_glow()` cracks & cow-spots on native-optics cars:**
      `lenses.rear_lamp_glow()` (a pre-optics fitted heuristic for baked single-layer meshes)
      grouped texels per triangle on the sparse 4% hits and pushed dark texels to 0 with
@@ -715,20 +717,38 @@ unpack + linear fog) reproduce Forza's multi-layer lamp stack natively on the GP
      outer lenses (`detail_glass_*`) and covers (`glass`/`lights_glass`) already draw on separate
      non-emitting GPU layers, so `_native_rear_lamp_glow()` directly converts Forza's confirmed-static
      pre-lens glow equation (§2 & §7) into DSF's `0x18`/`0x02` linear red scale (`DSF_BRAKE_RED_LIN =
-     5.0 * 0.587755`, `DSF_RUN_RED_LIN = 0.2 * 5.0 * 0.587755` for running-only `taillightst`):
-     - FH1 emitting techniques: `clip((Colour_lin.r / DSF_scale) * (A / 255), 0, 1) * 255`
-     - FM4 emitting techniques: `clip((BrakeColor_lin.r / DSF_scale) * PWLGammaToLinear(R), 0, 1) * 255`
+     5.0 * 0.587755`, `DSF_RUN_RED_LIN = 0.2 * 5.0 * 0.587755` for running-only `taillightst`),
+     reading the unmodified `Lights.xds` shader mask snapshotted before `lenses.bake()` runs
+     (preserving `lights_gls_*` raw alpha on cars such as `CHR_Cuda426_71`):
+     - Shared `Normal.xml` defaults (CPU sRGB->linear uploaded) vs compiled `shaders_v16.fxobj`
+       register defaults (absent from `Normal.xml`, already linear: `taillight2s` 1.5, `taillightst`
+       0.4, `fogred` 1.0, `brinl`/`brinr`/`lindtailside`/`rindtailside` 1.5; `lights_gls_taillightst`
+       is 1.0 in shared `Normal.xml`), verified against `tools/re/forza_lens.py`; per-car
+       `ShaderSettings.xml` overrides are linearised via sRGB->linear.
+     - FH1 emitting techniques: `clip((Colour_lin.r / DSF_scale) * (A_raw / 255), 0, 1) * 255`
+     - FM4 emitting techniques: `clip((BrakeColor_lin.r / DSF_scale) * PWLGammaToLinear(R_raw), 0, 1) * 255`
      - Non-emitting reflectors (`FM4_NO_GLOW` and `lights_gls_noemit`): `0` when the car has an
        emitting rear lamp (emitting wins on shared texels)
      - Fallback lenses (`detail_glass_*`): left `NaN` so `matched_lamp_alpha` applies unchanged
+     - Front/rear UV ownership isolation: rear red-emitting subsections whose UVs collide with
+       front `fm.LIGHTS` lamps or non-red rear lamps (e.g. `LEX_LFA_10` `trunk/tail_light`,
+       `MAZ_RX7_97` `body/tail_light`) are packed onto virtual family `fm.LIGHTS_REAR` (same DSF
+       `Lights` material, separate atlas rectangle), and front-owned `fm.LIGHTS` UVs are masked
+       out of `fm.LIGHTS` rear overrides so front `day_glow` and rear pre-lens glow never overwrite
+       each other.
      - Because Forza's backing glow is already pre-lens and DSF's GPU optics apply `F_mul * (1 - a_cover)^2`,
        these derived pre-lens texels are not divided by `F_red` a second time, while unranked
        covered post-lens lamps (`indicator_*`, `reverse_light`) are divided densely by `f_eff_unranked`.
    - **Verification:** Confirmed offline via `render_compare diff` on 6 cars (`NIS_GTR_12` 2.444 -> 1.069,
-     `MAZ_RX7_97`, `AUD_R8GT_11`, `FER_F50_95`, `BMW_M3E30_91`, `HOL_1_CommodoreVE_11`), decoded DDS
-     regression checks on 5 fallback-sensitive cars (`CAD_CTSV_04`, `MER_CLKGTR_98`, `LEX_LFA_10`,
-     `CHR_Cuda426_71`, `CHE_CORVETTEGSC_10`), and paired headless VM `-Lights` captures
-     (`vm1-20261217-120159` before vs `vm1-20261217-121044` after, `crashed=False`).
+     fixing `rear_lamps: colour off (dE 27.5)`; `FER_F50_95` 5.535 -> 5.483; `BMW_M3E30_91` 1.241 -> 1.241;
+     `HOL_1_CommodoreVE_11` 15.389 -> 15.389; `AUD_R8GT_11` 2.575 -> 3.739 and `MAZ_RX7_97` 0.89 -> 1.926
+     each report `rear_lamps: flat glow by day` at 35% and 42% of Forza's spread because Forza's HDR
+     `BrakeColor` 1.75–2.0 / 3.63–4.95 linear saturates DSF's 8-bit `255` alpha ceiling at 2.94 linear),
+     per-lamp decoded DDS checks on 8 cars (including all 6 PR #717 fallback-sensitive cars: front lamps
+     bit-stable on `CAD_CTSV_04`, `MER_CLKGTR_98`, `CHR_Cuda426_71`, `CHE_CORVETTEGSC_10`,
+     `NIS_SkylineMinesR32_93`, `MAZ_RX7_97`, and `LEX_LFA_10`), and earlier-head (`812f9d99` pre-review)
+     paired headless VM `-Lights` captures (`vm1-20261217-120159` before vs `vm1-20261217-121044` after,
+     `crashed=False`).
 
 ## Open
 

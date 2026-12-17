@@ -1166,24 +1166,37 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(sorted(merged), [(0, 0, 20, 20), (40, 0, 50, 10)])
 
     def test_rear_glow_scale_defaults_and_xml_overrides(self) -> None:
-        """rear_glow_scale linearises Forza BrakeColor/TailLightColor against DSF 0x18/0x02 linear red."""
-        # Defaults: tail_light (BrakeColor=2.0 -> 4.9508 / 2.9388), taillightst (TailLightColor=0.4 -> running scale)
-        sc_tail = ls.rear_glow_scale("tail_light", {})
-        self.assertIsNotNone(sc_tail)
-        self.assertAlmostEqual(sc_tail, ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN, places=5)
-        sc_run = ls.rear_glow_scale("taillightst", {})
-        self.assertIsNotNone(sc_run)
-        self.assertAlmostEqual(sc_run, ls._srgb_to_lin_scalar(0.4) / ls.DSF_RUN_RED_LIN, places=5)
-        # Per-car override (case-insensitive technique lookup): MAZ_RX7_97 taillight2S BrakeColor=1.75
+        """rear_glow_scale separates Normal.xml sRGB defaults from .fxobj linear register defaults."""
+        # Shared Normal.xml defaults (CPU sRGB->linear uploaded)
+        self.assertAlmostEqual(
+            ls.rear_glow_scale("tail_light", {}),
+            ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN,
+            places=5,
+        )
+        self.assertAlmostEqual(
+            ls.rear_glow_scale("lights_gls_taillightst", {}),
+            1.0 / ls.DSF_RUN_RED_LIN,
+            places=5,
+        )
+        # Compiled .fxobj shader-register defaults (absent from Normal.xml; already linear!)
+        self.assertAlmostEqual(ls.rear_glow_scale("taillight2S", {}), 1.5 / ls.DSF_BRAKE_RED_LIN, places=5)
+        self.assertAlmostEqual(ls.rear_glow_scale("taillightst", {}), 0.4 / ls.DSF_RUN_RED_LIN, places=5)
+        # Per-car ShaderSettings.xml override IS linearised via sRGB->linear
         sc_rx7 = ls.rear_glow_scale("taillight2S", {"taillight2s": {"brakecolor": (1.75, 0.0, 0.0, 1.0)}})
-        self.assertIsNotNone(sc_rx7)
         self.assertAlmostEqual(sc_rx7, ls._srgb_to_lin_scalar(1.75) / ls.DSF_BRAKE_RED_LIN, places=5)
-        # Non-emitting and lens techniques return None
-        for tech in ("textured_reflector", "reflector", "head_light", "lights_gls_noemit", "detail_glass_red"):
+        # Non-emitting, lens, and absent race-effect techniques return None
+        for tech in (
+            "textured_reflector",
+            "reflector",
+            "head_light",
+            "lights_gls_noemit",
+            "lights_gls_brinl",
+            "detail_glass_red",
+        ):
             self.assertIsNone(ls.rear_glow_scale(tech, {}))
 
     def test_dense_filter_map_and_mul_mask_cover_full_uv_without_polka_dots(self) -> None:
-        """_rear_lens_filter_map and _native_mul_mask pull-sample 100% of covered UV texels (no 5mm polka dots)."""
+        """_rear_lens_filter_map and _native_mul_mask pull-sample 100% of covered UV texels and bound rims to 1px."""
         from dsfforza.convert import forza_materials as fm
 
         sw, sh = 64, 64
@@ -1232,22 +1245,39 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIsNotNone(mul_mask)
         self.assertEqual(int(mul_mask.sum()), sw * sh)
 
-    def test_native_rear_lamp_glow_fh1_fm4_noemit_and_no_double_divide(self) -> None:
-        """_native_rear_lamp_glow derives FH1/FM4 pre-lens glow, zeros noemit, and skips double f_red division."""
+        # Rim bound check: occlude right half of the backing quad with an opaque blocker at z=1.95.
+        # Occluded texels > 1 texel away from directly visible covered texels must remain NaN!
+        p_occ = [(0.04, 0.0, 1.95), (0.08, 0.0, 1.95), (0.08, 0.08, 1.95), (0.04, 0.08, 1.95)]
+        t.lamp_tris.extend(
+            [
+                (1, [p_occ[0], p_occ[1], p_occ[2]], [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01)], ("body", "other")),
+                (1, [p_occ[0], p_occ[2], p_occ[3]], [(0.0, 0.0), (0.01, 0.01), (0.0, 0.01)], ("body", "other")),
+            ]
+        )
+        t.__dict__.pop("_lamp_views", None)
+        vd2 = t._lamp_view(front=False, grid=True, rear_half=True, with_depth=True)
+        flt2 = t._rear_lens_filter_map(vd2, front=False, include_covers=False)
+        self.assertIsNotNone(flt2)
+        self.assertTrue(np.isfinite(flt2[32, 10, 0]))
+        self.assertTrue(np.isnan(flt2[32, 56, 0]))
+
+    def test_native_rear_lamp_glow_fh1_fm4_noemit_raw_mask_and_front_rear_isolation(self) -> None:
+        """_native_rear_lamp_glow reads unmodified raw alpha, splits conflicting UVs, and isolates front/rear."""
         import tempfile
 
         from dsfforza.convert import forza_materials as fm
 
         sw, sh = 16, 16
-        # Left half [0..8]: emitting bulb (R=200, A=200); middle-right [8..12]: noemit reflector (R=200, A=200);
-        # far-right [12..16]: fallback detail_glass_red (R=200, A=200).
-        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
-        arr[:, :] = [200, 10, 10, 200]
-        raw_bytes = bytearray(arr.tobytes())
+        # Raw Forza Lights.xds has A=200; simulate lenses.bake() modifying fm.LIGHTS alpha to 140!
+        arr_raw = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr_raw[:, :] = [200, 10, 10, 200]
+        arr_baked = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr_baked[:, :] = [200, 10, 10, 140]
+        baked_bytes = bytearray(arr_baked.tobytes())
 
         class _Atlases:
             def get(self, _fam):
-                return (sw, sh, raw_bytes)
+                return (sw, sh, baked_bytes)
 
         with tempfile.TemporaryDirectory() as td:
             cdir = Path(td)
@@ -1257,19 +1287,22 @@ class TestReviewFixes(unittest.TestCase):
             )
             t = dm.Texturing(cdir, native_optics=True)
             t.atlases = _Atlases()
-            t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+            t.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
+            t._raw_lights_rgba = bytes(arr_raw.tobytes())
             uvs = np.array(
                 [
-                    [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0]],  # taillight2S (emitting)
+                    [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0]],  # taillight2S on fm.LIGHTS (emitting)
                     [[0.0, 0.0], [0.5, 1.0], [0.0, 1.0]],
                     [[0.5, 0.0], [0.75, 0.0], [0.75, 1.0]],  # lights_gls_noemit (zeroed)
                     [[0.5, 0.0], [0.75, 1.0], [0.5, 1.0]],
                     [[0.75, 0.0], [1.0, 0.0], [1.0, 1.0]],  # detail_glass_red fallback (left NaN)
                     [[0.75, 0.0], [1.0, 1.0], [0.75, 1.0]],
+                    [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0]],  # conflicting rear tail_light split to fm.LIGHTS_REAR
+                    [[0.0, 0.0], [0.25, 1.0], [0.0, 1.0]],
                 ],
                 dtype=np.float64,
             )
-            t.rear_lamps = (uvs, np.zeros(6, dtype=int), np.array([False, False, False, False, False, False]))
+            t.rear_lamps = (uvs, np.zeros(8, dtype=int), np.zeros(8, dtype=bool))
             t._rear_lamp_techniques = [
                 "taillight2S",
                 "taillight2S",
@@ -1277,14 +1310,37 @@ class TestReviewFixes(unittest.TestCase):
                 "lights_gls_noemit",
                 "detail_glass_red",
                 "detail_glass_red",
+                "tail_light",
+                "tail_light",
             ]
-            # FH1 path (default when not under fm4): uses A/255 * (1.0 / DSF_BRAKE_RED_LIN) * 255
-            glow_fh1 = t._native_rear_lamp_glow(arr)
-            self.assertIsNotNone(glow_fh1)
+            t._rear_lamp_families = [
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS,
+                fm.LIGHTS_REAR,
+                fm.LIGHTS_REAR,
+            ]
+            # Mark [0..4] as front-owned UV texels: fm.LIGHTS rear glow must NOT leak into front [0..4],
+            # while fm.LIGHTS_REAR keeps its own full derived glow [0..4] isolated from front day_glow!
+            front_uv = np.zeros((sh, sw), dtype=bool)
+            front_uv[:, :4] = True
+            t._front_lights_uv = front_uv
+
+            rear_main, rear_split = t._native_rear_lamp_glow(arr_baked)
+            self.assertIsNotNone(rear_main)
+            self.assertIsNotNone(rear_split)
+            # Uses unmodified raw A=200 (NOT baked A=140!)
             expected_fh1 = (1.0 / ls.DSF_BRAKE_RED_LIN) * (200.0 / 255.0) * 255.0
-            np.testing.assert_allclose(glow_fh1[8, 4], expected_fh1, atol=1e-4)
-            self.assertEqual(float(glow_fh1[8, 10]), 0.0)
-            self.assertTrue(np.isnan(glow_fh1[8, 14]))
+            np.testing.assert_allclose(rear_main[8, 6], expected_fh1, atol=1e-4)
+            self.assertEqual(float(rear_main[8, 10]), 0.0)
+            self.assertTrue(np.isnan(rear_main[8, 14]))
+            # Front-owned UV column x=2 is excluded from rear_main (no rear->front leak)...
+            self.assertTrue(np.isnan(rear_main[8, 2]))
+            # ...while the split conflicting rear tail_light gets full derived glow on fm.LIGHTS_REAR!
+            self.assertAlmostEqual(float(rear_split[8, 2]), 255.0, places=4)
 
             # Verify _glow_parts does NOT divide pre-lens rear glow by f_red a second time behind a 50% cover!
             p_bg = [(0.0, 0.0, 1.9), (0.2, 0.0, 1.9), (0.2, 0.2, 1.9), (0.0, 0.2, 1.9)]
@@ -1313,8 +1369,9 @@ class TestReviewFixes(unittest.TestCase):
             ]
             _, rear_parts = t._glow_parts()
             self.assertIsNotNone(rear_parts)
-            # Pre-lens emitting texel stays at expected_fh1 (NOT boosted 4x by 1 / (1-0.5)^2!)
-            np.testing.assert_allclose(rear_parts[8, 4], expected_fh1, atol=1e-4)
+            np.testing.assert_allclose(rear_parts[8, 6], expected_fh1, atol=1e-4)
+            # Front-owned x=2 also stays NaN in _glow_parts even under cover (no unranked rear->front leak!)
+            self.assertTrue(np.isnan(rear_parts[8, 2]))
 
             # FM4 path: uses PWLGammaToLinear(R), ignoring A (even when A=0!)
             fm4_dir = cdir / "fm4" / "TEST_CAR_11"
@@ -1324,9 +1381,9 @@ class TestReviewFixes(unittest.TestCase):
             t_fm4.families = (fm.LIGHTS, fm.LIGHTS_RAW)
             arr_fm4 = np.zeros((sh, sw, 4), dtype=np.uint8)
             arr_fm4[:, :8] = [186, 10, 10, 0]  # R=186, A=0 -> FM4 must still glow from PWL(186)
-            t_fm4.rear_lamps = (uvs[:2], np.zeros(2, dtype=int), np.array([False, False]))
+            t_fm4.rear_lamps = (uvs[:2], np.zeros(2, dtype=int), np.zeros(2, dtype=bool))
             t_fm4._rear_lamp_techniques = ["tail_light", "tail_light"]
-            glow_fm4 = t_fm4._native_rear_lamp_glow(arr_fm4)
+            glow_fm4, _ = t_fm4._native_rear_lamp_glow(arr_fm4)
             self.assertIsNotNone(glow_fm4)
             expected_fm4 = (
                 min(1.0, (ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN) * float(dm._pwl_lin_lut()[186])) * 255.0
