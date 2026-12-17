@@ -1019,7 +1019,6 @@ function renderRosterTable() {
     dom.rosterGrid.innerHTML = state.filteredRoster.map(car => {
       const checked = state.selectedKeys.has(car.key);
       const selectable = canSelect(car);
-      const buildable = canBuild(car);
       const disabled = car.installed && !car.enabled;
       const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
         car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
@@ -1047,7 +1046,7 @@ function renderRosterTable() {
           <div class="garage-card-head">
             <span class="make">${escapeHtml(car.make)}</span>
             <span class="cell-model">${escapeHtml(car.model)}</span>
-            <span class="year">${escapeHtml(car.year)}</span>${buildable ? "" : " · Offline"}
+            <span class="year">${escapeHtml(car.year)}</span>
           </div>
           <div class="garage-card-foot">
             ${statusBadgeHtml(car)}
@@ -1060,7 +1059,6 @@ function renderRosterTable() {
     dom.rosterTbody.innerHTML = state.filteredRoster.map(car => {
       const checked = state.selectedKeys.has(car.key);
       const selectable = canSelect(car);
-      const buildable = canBuild(car);
       const disabled = car.installed && !car.enabled;
       const details = [car.media, car.model_id == null ? "" : `#${car.model_id}`, car.where,
         car.installed_builder, car.update_available ? `Update to ${state.currentBuilder}` : ""].filter(Boolean).join(" · ");
@@ -1078,7 +1076,7 @@ function renderRosterTable() {
               <span class="make">${escapeHtml(car.make)}</span>
               <span class="cell-model">${escapeHtml(car.model)}</span>
               <span class="year">${escapeHtml(car.year)}</span>
-              <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>${buildable ? "" : " · Offline"}
+              <span class="source">${escapeHtml(car.source_label || car.game || "?")}</span>
             </div>
           </div>
         </td>
