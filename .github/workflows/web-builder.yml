@@ -1,0 +1,150 @@
+# Web builder: compile dsfcars.asi (Windows), dsff_accel.so + xma_wasm (Ubuntu/Emscripten 5.0.3),
+# bundle the static site (tools/web-builder/bundle.py --require-all), and deploy to GitHub Pages.
+#   tag v*            -> builds bundle artifact and deploys to GitHub Pages
+#   workflow_dispatch -> builds bundle artifact (set deploy_pages=true to also deploy):
+#                        gh workflow run web-builder.yml --ref <branch> [-f deploy_pages=true]
+name: web-builder
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      deploy_pages:
+        description: "Deploy the static web-builder bundle to GitHub Pages"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-builder-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-asi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build dsfcars.asi
+        shell: powershell
+        # MSVC from the runner's Visual Studio (build.ps1 finds vcvars32.bat via vswhere).
+        # -Test -NoRun compiles the offline patch test too without needing Driver.exe 1.04.
+        run: .\tools\asi\build.ps1 -Test -NoRun
+
+      - name: Upload dsfcars.asi
+        uses: actions/upload-artifact@v7
+        with:
+          name: dsfcars-asi
+          path: out/asi/dsfcars.asi
+          if-no-files-found: error
+
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Emscripten 5.0.3
+        id: emsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: out/emsdk
+          key: emsdk-${{ runner.os }}-5.0.3
+
+      - name: Install Emscripten 5.0.3
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out/emsdk
+          curl -fsSL https://github.com/emscripten-core/emsdk/archive/refs/tags/5.0.3.tar.gz \
+            | tar -xz --strip-components=1 -C out/emsdk
+          ./out/emsdk/emsdk install 5.0.3
+
+      - name: Activate Emscripten 5.0.3
+        run: ./out/emsdk/emsdk activate 5.0.3
+
+      - name: Build dsff_accel.so (wasm32 SIDE_MODULE)
+        run: sh tools/accel/build-wasm.sh --emsdk out/emsdk
+
+      - name: Build xma_wasm (FFmpeg n5.1.6 XMA1/XMA2)
+        run: JOBS="$(nproc)" bash tools/xma-wasm/build.sh
+
+      - name: Upload WASM artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-assets
+          path: |
+            out/accel/dsff_accel.so
+            out/accel/dsff_accel.wasm.build.json
+            out/xma-wasm/xma_wasm.mjs
+            out/xma-wasm/xma_wasm.wasm
+          if-no-files-found: error
+
+  bundle:
+    runs-on: ubuntu-latest
+    needs: [build-asi, build-wasm]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download dsfcars.asi
+        uses: actions/download-artifact@v7
+        with:
+          name: dsfcars-asi
+          path: out/asi
+
+      - name: Download WASM artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: wasm-assets
+          path: out
+
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.13.5"
+
+      - name: Assemble static web-builder bundle
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+          if [ ! -d web ]; then
+            echo "Note: web/ directory not present yet; bundling manifest.json and assets/ only"
+          fi
+          uv run --frozen --no-dev python tools/web-builder/bundle.py \
+            --out dist/web-builder \
+            --version "${VERSION}" \
+            --asi out/asi/dsfcars.asi \
+            --accel-so out/accel/dsff_accel.so \
+            --xma-dir out/xma-wasm \
+            --require-all
+
+      - name: Upload web-builder bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-builder
+          path: dist/web-builder
+          if-no-files-found: error
+
+      - name: Upload GitHub Pages artifact
+        if: github.ref_type == 'tag' || inputs.deploy_pages == true
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/web-builder
+
+  deploy-pages:
+    runs-on: ubuntu-latest
+    needs: [bundle]
+    if: github.ref_type == 'tag' || inputs.deploy_pages == true
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

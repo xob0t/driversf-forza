@@ -5,75 +5,95 @@ Updated: 2026-12-17
 Can the converter run in a static web page, in Pyodide, on the player's own files (the
 Forza discs and the DSF game folder), so players don't have to install uv and Python
 and their files stay on their PC? This note covers the inputs, the dependencies, the
-execution model, the outputs, a one-car prototype with measurements, and an estimate.
-The prototype scripts are in `tools/web-builder/` ("Prototype" below).
+execution model, the outputs, the static bundle and runtime checklist design, the Node/Pyodide
+prototype with measurements, and an estimate. The scripts live in `tools/web-builder/`,
+`tools/xma-wasm/`, and `tools/accel/`.
 
 ## Answer
 
-**Mostly.** Full conversion (including `--damage`, digital dashes, and `--gui` garage
-pictures) now runs in Pyodide with **zero numpy shims** and no `out/tools-dl` mount; one
-major blocker remains:
+**Yes — every converter blocker is resolved.** Full per-car conversion (including `--damage`,
+digital dashes, live Forza XMA2 engine sound directly from the discs, and `--gui` garage
+pictures) runs end to end in Pyodide 314.0.8 (Python 3.14.2, numpy 2.4.6, Pillow 12.2.0)
+with **zero numpy shims**, **zero native subprocesses**, and **no `out/tools-dl` mount**,
+accelerated by the compiled C++17 WASM side module (`dsff_accel.so`) and single-threaded
+FFmpeg XMA2 WASM decoder (`xma_wasm.wasm`) — neither requiring COOP/COEP headers or
+`SharedArrayBuffer`, so the site runs on plain GitHub Pages.
 
-- **Runs:** the full per-car conversion with `--damage`, end to end: extraction from the
-  disc image, host choice, meshes, atlases, lights, cockpit, digital dash, damage,
-  handling, and Forza engine sound from complete cached WAVs without `vgmstream-cli.exe`
-  on disk. The `--gui` garage-picture step runs too. All of it is pure Python, numpy and
-  Pillow, and every module of the build path imports in Pyodide 314.0.8 (Python 3.14.2,
-  numpy 2.4.6, Pillow 12.2.0).
+### Milestone status (`#621`)
+
+| Piece | PR / Location | Status | Key result |
+| --- | --- | --- | --- |
+| Seek-mode CHNK / AKPK I/O (no whole-file `mmap`) | #718 (`formats/chnk.py`, `convert/engine_sound.py`) | Done | `WWiseDefault.pck` 1.19 GB -> 2.25 MB; wasm heap 1.84 GB -> 338 MB (`VW_Beetle_04`) / 584 MB (`VIP_Viper_13`) |
+| `.dsfcar` builder version tracking | #722 (`build/dsfcar.py`, `build/car_manager.py`) | Done | Records `source.builder` in `car.json`; `car_manager` reports builder version |
+| Zero-shim `wasm32` NumPy + cached-WAV-first sound | #723 (`convert/`, `game/car_render.py`, `tests/test_wasm32_intp.py`) | Done | `--damage`, digital dashes, and `--gui` run with zero numpy shims; native x64 byte-identical |
+| WASM XMA1/XMA2 (FSB4) decoder + Pyodide bridge | #724 (`tools/xma-wasm/`, `tools/web-builder/web_worker.py`) | Done | 306.2 KiB `xma_wasm.wasm` (FFmpeg `n5.1.6`); **12,170 / 12,170** exact SHA-256 parity across 881 banks (0 sample diffs) |
+| WASM C++17 accelerator (`dsff_accel.so`) | #725 (`tools/accel/build-wasm.{ps1,sh}`, `src/dsfforza/_accel.py`) | Done | 140.6 KiB `SIDE_MODULE=1` (`emscripten_5_0_3`); **12.4 s** `VW_Beetle_04` (1.87x) / **26.5 s** `VIP_Viper_13` (4.09x); bit-exact vs pure Python |
+| Static bundle + CI Pages workflow + `run-car.mjs` XMA wiring | `tools/web-builder/bundle.py`, `.github/workflows/web-builder.yml`, `run-car.mjs` | Done | Packages `web/`, `manifest.json`, `assets/dsfforza.zip`, `dsff_accel.so`, `xma_wasm.{mjs,wasm}`, `dsfcars.asi`, Lua/INI |
+| Static browser UI & Web Worker orchestration | `web/` (sibling PR) | In progress | Single-directory game-folder UX, runtime checklist, OPFS cache, worker pool |
+
+Summary of key points:
+
 - **Disc reads are no problem.** The ISO, STFS and Forza zip readers already read by
   seek and read. Emscripten mounts the user's files lazily (WORKERFS in a browser, NODEFS
   in Node), so the 8.3 GB discs work unchanged. A car reads 47 to 105 MiB of them.
-- **Blocker 1, wasm32 numpy (`--damage`, zero shims): resolved.** `np.intp` is int32 on
-  wasm32. Count and index arrays meeting `np.repeat` and `ufunc.reduceat` across
+- **Blocker 1, wasm32 numpy (`--damage`, zero shims): resolved (#723).** `np.intp` is int32
+  on wasm32. Count and index arrays meeting `np.repeat` and `ufunc.reduceat` across
   `convert/` and `game/car_render.py` now use `np.intp` (preserving `int64` for chunk
-  prefix sums and bit-packed keys to avoid 32-bit overflow). `VW_Beetle_04@fh1`,
-  `VIP_Viper_13@fh1` (digital dash), `BMW_M3GTR_05@fm4` (all with `--damage`) and `--gui`
-  all run cleanly with zero numpy shims, while native x64 outputs stay 100% byte-identical.
-- **Blocker 2, engine sound from the discs: vgmstream.** Forza's XMA loops are decoded by
-  `vgmstream-cli.exe` (a subprocess, which Emscripten doesn't support). `engine_sound`
-  now uses complete cached WAVs without checking for `vgmstream-cli.exe`, so cached audio
-  works without `out/tools-dl`. Decoding directly from the discs in a browser still needs
-  a WASM XMA2 decoder (e.g. vgmstream with FFmpeg under Emscripten, unverified); until
-  then a car without cached WAVs falls back to the host's sound (`--no-forza-sound`).
-- **Output is close but not byte-identical.** Same size and CHNK tree: 3,531/3,533 leaves
-  identical on `VW_Beetle_04`, 3,607/3,611 on `VIP_Viper_13`, and 4,061/4,066 on
-  `BMW_M3GTR_05` (only DXT textures and vertex buffers differ slightly from wasm libm /
-  non-SIMD float paths; garage pictures differ by 3 to 13 single-LSB pixels out of
-  131,072). Native builds with Pyodide's numpy and Pillow versions match native master
-  byte for byte.
-- **Speed and memory.** With whole-file `mmap` removed under Emscripten, wasm heap fits
-  easily in wasm32 even on large cars: 338 MB on `VW_Beetle_04` (34.3 s warm / 69.4 s
-  cold with `--damage`), 584 MB on both `VIP_Viper_13` (174.9 s) and `BMW_M3GTR_05`
-  (146.9 s), and 1.11 GB on `--gui` for 3 cars (743.8 s single-threaded without
-  `dsff_accel` WASM).
-- **Install steps that need native code.** Writing into the game folder works only in
-  Chromium (File System Access API). A few install checks need native code (is
-  Driver.exe running, the VC++ x86 runtime), and so do the third-party DLL downloads.
+  prefix sums and bit-packed keys). `VW_Beetle_04@fh1`, `VIP_Viper_13@fh1` (digital dash),
+  `BMW_M3GTR_05@fm4` (all with `--damage`) and `--gui` run cleanly with zero numpy shims,
+  while native x64 outputs stay 100% byte-identical.
+- **Blocker 2, engine sound from the discs (`vgmstream-cli.exe`): resolved (#724).**
+  `tools/xma-wasm/` compiles a stripped single-threaded FFmpeg `n5.1.6` (`libavcodec` +
+  `libavutil`, `xma1`/`xma2` decoders only) into `xma_wasm.wasm` (306.2 KiB / 313,585 B)
+  and `xma_wasm.mjs` (56.4 KiB / 57,804 B). `decode.mjs` parses FSB4 headers and exposes
+  `decodeFsbBank` / `decodeFsbSubsong`, registered in Pyodide via
+  `pyodide.registerJsModule("dsff_xma", ...)` -> `forza_audio.set_bank_decoder(...)`.
+  Across all 881 cached FSB4 banks (12,170 subsongs, 731,529,472 PCM samples), WASM
+  matches native `vgmstream-cli.exe` **12,170 / 12,170 exact SHA-256** with **0 differing
+  samples** (`max_abs_diff = 0`) in 16.49 s (1.36 ms/subsong). On `VW_Beetle_04`, a cold
+  zero-WAV-cache Pyodide run decodes `4T2_Esprit_Exh.fsb` in 40.7 ms and produces the exact
+  same `.chnk` SHA-256 as a cached-WAV run.
+- **Speed and memory (#718, #725).** Removing whole-file `mmap` kept the wasm32 heap to
+  338 MB on `VW_Beetle_04` and 584 MB on both `VIP_Viper_13` and `BMW_M3GTR_05` (well below
+  the 4 GB wasm32 limit). Compiling the C++17 accelerator to `dsff_accel.so` (140.6 KiB,
+  strict IEEE-754 `-fno-fast-math -ffp-contract=off`) cut warm `--damage` conversion to
+  **12.4 s** on `VW_Beetle_04` (1.87x) and **26.5 s** on `VIP_Viper_13` (4.09x), and cut
+  cold `--gui` from 743.8 s to **345.1 s** (~2.16x), with 100% byte-identical output to
+  pure-Python Pyodide.
+- **Output vs native x64.** Same size and CHNK tree: 3,531/3,533 leaves identical on
+  `VW_Beetle_04`, 3,607/3,611 on `VIP_Viper_13`, and 4,061/4,066 on `BMW_M3GTR_05` (only
+  DXT textures and vertex buffers differ slightly from wasm libm / non-SIMD float paths;
+  garage pictures differ by 3 to 13 single-LSB pixels out of 131,072). Native builds with
+  Pyodide's numpy and Pillow versions match native master byte for byte.
+- **Install steps that stay outside the browser.** Writing into the game folder works
+  directly in Chromium (File System Access API); Firefox and Safari download a zip to
+  unpack. Two OS-level checks cannot run in a browser: detecting a running `Driver.exe`
+  process and checking the Windows registry for the VC++ 2015-2022 x86 runtime.
 
 ## 1. Inputs
 
-What one `port_batch` worker read, from the prototype's byte counts (every read of a
-mounted file, counted in `run-car.mjs`):
+What one `port_batch` worker reads in Pyodide (after #718 seek-mode I/O and #724 WASM XMA2):
 
 | Input | Size on this PC | Read per car | Browser access |
 | --- | --- | --- | --- |
 | Forza discs `assets/*.iso` (FH1, FM4 x2, FH2) | 8.14 GiB each | 47 MiB (warm cache) to 64 MiB (cold: the car's zip extracted), over 4 images, 300 to 550 reads | File/Blob by slice (WORKERFS); fine |
 | FM4 DLC packages (16 STFS files) | 2.2 GB | headers only (identification) | same |
-| `out/vanilla/Install/dngvehicles.sp` (or the game's own) | 483 MB | 485 MB to 2.36 GB (whole-file `mmap` copies, below) | same; read whole each parse |
-| `<game>/Media/WWiseDefault.pck` | 1.19 GB | 1.19 GB once, only when the sound-bank index (`out/cache/sound/vanilla-banks.json`) is built | same; the whole file is copied into the heap (mmap) |
+| `out/vanilla/Install/dngvehicles.sp` (or `<game>/Install/dngvehicles.sp`) | 483 MB | 47.2 MB warm (4,815 seek/reads) to 938 MB cold (first-use surveys; no whole-file `mmap`) | same; lazy seek/read (`_read_chunk_lazy_root`) |
+| `<game>/Media/WWiseDefault.pck` | 1.19 GB | 2.25 MB (18 seek/reads) once when `vanilla-banks.json` is built | same; AKPK header/LUT seek/read (`pck_ids`) |
 | `<game>/media/SfxMisc.fchunk` | 5 MB | 5 MB | same |
 | `out/db/<game>_gamedb.slt` | 2 to 3 MB | sqlite pages | made by `dsff game_data prepare` from the disc (pure Python) |
 | `out/lua-src/.../vehiclestats.lua` | small | whole | made by `dsff game_data prepare` from the game's Lua chunk (pure Python, no Java) |
 | `out/cache/<game>/<media>/` | about 7 MB per car | whole | written by the worker itself (extraction from the disc) |
-| `out/cache` shared files: `host-survey.json`, `dsf-fleet.json`, `damage-host/`, `sound/vanilla-banks.json` | under 1 MB each, `damage-host` 4 MB per host | whole | made from the vanilla archive and game folder on first use (Pyodide made all of them in the cold run) |
-| `out/cache/sound/<game>/<bank>/*.wav` | 0.1 to 0.2 MB per loop | the car's banks | **vgmstream output**; the one cache a browser can't make |
-| `research/*.tsv`, `tools/batches/*.txt`, `src/dsfforza/data/paint_grade.json` | small | some | repo files: ship with the page |
-| `out/tools-dl/` (vgmstream, DriverNGHook, ASI loader) | 18 MB | vgmstream: the exe's existence is checked (`engine_sound.py:660`) before the WAV cache is looked at | not runnable in a browser |
-| `_ref/` | 37 MB | nothing on the build path (a fallback place for the DriverNGHook archive) | n/a |
+| `out/cache` shared files: `host-survey.json`, `dsf-fleet.json`, `damage-host/`, `sound/vanilla-banks.json` | under 1 MB each, `damage-host` 4 MB per host | whole | made from the vanilla archive and game folder on first use (Pyodide makes all of them) |
+| `out/cache/sound/<game>/<bank>/*.wav` | 0.1 to 0.2 MB per loop | the car's banks | decoded in-process by `xma_wasm.wasm` (`dsff_xma` bridge, #724); cached WAVs reused if present |
+| `research/*.tsv`, `tools/batches/*.txt`, `src/dsfforza/data/paint_grade.json` | small | some | repo files: bundled in `assets/dsfforza.zip` |
+| `out/tools-dl/` (vgmstream, DriverNGHook, ASI loader) | 18 MB | not mounted or needed on the build path | vgmstream replaced by `xma_wasm.wasm`; DriverNGHook/ASI loader tracked in `manifest.json` |
+| `_ref/` | 37 MB | nothing on the build path | n/a |
 
 The whole `out/cache` on this PC is 14 GB, but nearly all of it is per-car extraction
 (fh1 2.3 GB, fm4 7.6 GB), decoded sound (1.6 GB) and damage hosts (2.5 GB). A browser
-build would keep these in OPFS (the origin's private file system) or rebuild them.
+build keeps shared caches in OPFS (the origin's private file system) or rebuilds them on
+demand.
 
 **ISO reads by slice: already the case.** `formats/xiso.py` reads through `read_at`
 (seek and read) and `XIso.open` gives zipfile a seekable view of one file. `formats/stfs.py`
@@ -81,19 +101,16 @@ reads blocks, and `formats/forzazip.py` and `lzx.py` are pure Python. Under Emsc
 `Path(iso).open("rb")` on a WORKERFS mount reads `File.slice()` ranges, so no ISO
 refactor is needed. Note that WORKERFS only works in a Web Worker (it uses FileReaderSync).
 
-**What does need slicing: `mmap`.** Emscripten's `mmap` allocates heap and copies the
-whole file into it (it reads through `stream_ops.read`). The converter maps two big files:
+**Whole-file `mmap` copies: removed (#718).** Emscripten's `mmap` allocates heap and
+copies the entire file through `stream_ops.read`. Both hotspots now bypass `mmap` on
+`sys.platform == "emscripten"`:
 
-- `formats/chnk.py` `_mapped`: the 483 MB vanilla archive, every `read_chunk` of a file.
-  The steady run copies it once (485 MB). The cold run copied it about five times
-  (2.36 GB read), because the first-use surveys parse it again.
-- `convert/engine_sound.py` `pck_ids`: the 1.19 GB `WWiseDefault.pck`, each time
-  `vanilla-banks.json` is rebuilt. Its key holds the pck's path, so a new mount point
-  rebuilds it.
-
-These two copies are why the heap went to 1.84 GB on the runs that build the index and
-stays at 655 MB otherwise ("Measurements"). The proposed refactor is in "Proposed
-converter changes".
+- `formats/chnk.py` `_mapped` and `port_batch.MultiStream.mapped_part` return `None`;
+  `_read_chunk_lazy_root` parses root + depth-1 entries into `_LazyEntry` nodes via
+  `os.pread` with a 4 KiB window (avoiding Python 3.14's 128 KiB `BufferedReader`
+  read-ahead on random header seeks).
+- `convert/engine_sound.py` `pck_ids` reads AKPK headers, LUTs, and `BKHD`/`DIDX`/`HIRC`
+  headers by seek/read, skipping `DATA` payloads (`1.19 GB -> 2.25 MB`).
 
 ## 2. Dependencies
 
@@ -112,19 +129,20 @@ Standard library modules the build path imports that Pyodide treats specially: `
 `lzma`, `mmap` and `ctypes` all import (checked in Pyodide). `multiprocessing`,
 `concurrent.futures` and `subprocess` import, but processes can't be started.
 
-Native programs and process calls on the build path:
+Native programs, compiled libraries, and process calls on the build path:
 
 | What | Where | In a browser |
 | --- | --- | --- |
-| `vgmstream-cli.exe` (XMA to WAV) | `formats/forza_audio.decode_bank`, from `engine_sound._decoded` | **blocker 2.** vgmstream builds with Emscripten (its BUILD.md, "Web"), but XMA needs FFmpeg; a WASM build with it is unverified. |
+| XMA2 to WAV decoding (`vgmstream-cli.exe` natively) | `formats/forza_audio.decode_bank`, from `engine_sound._decoded` | **resolved (#724):** `assets/xma_wasm.{mjs,wasm}` (306.2 KiB, single-threaded Emscripten 5.0.3 + stripped FFmpeg `n5.1.6`) via `assets/decode.mjs` and `py.registerJsModule("dsff_xma", ...)` |
+| C++17 accelerator (`dsff_accel.dll` natively) | `src/dsfforza/_accel.py` | **resolved (#725):** `assets/dsff_accel.so` (140.6 KiB `SIDE_MODULE=1`, `emscripten_5_0_3`) + `dsff_accel.wasm.build.json`, preloaded via `py._module.loadDynamicLibrary` and opened with `ctypes.CDLL` |
 | worker processes (`python -m dsfforza.build.port_batch _worker`) | `port_batch.run_workers` | a Web Worker per car, each with its own Pyodide ("Execution model") |
-| `upvh lint-many` processes | `port_batch` after the merge | can run in-process (`dsfforza.formats.upvh` is pure Python) |
-| garage-picture render processes | `gui_assets` `Renders` with `jobs > 1` | `jobs=1` runs in-process; ran in the prototype |
-| job pool, job objects, priority (`ctypes`, `msvcrt`) | `build/jobpool.py`, `gentle.py`, `port_batch.lower_priority` | not needed; `lower_priority` is shimmed (no `os.nice` in Emscripten) |
-| `git` (`carstore`, `builder_version`, `package`) | the car store and the builder version | not needed by a player's build (the store is off outside a checkout; a release's version is its `VERSION` file) |
-| renderers | `game/car_render.py` is numpy only | runs |
-| the C++ plugin `dsfcars.asi` | built by MSVC (`tools/asi/build.ps1`) | not built in the browser; the page ships the release's binary |
-| DriverNGHook 0.7.2 (.7z), Ultimate ASI Loader | downloaded from GitHub releases (`build/thirdparty.py`), the .7z unpacked by `formats/sevenzip.py` (pure Python) | download and unpack can run in Pyodide; whether GitHub release downloads allow cross-origin fetches is unverified |
+| `upvh lint-many` processes | `port_batch` after the merge | runs in-process (`dsfforza.formats.upvh` is pure Python) |
+| garage-picture render processes | `gui_assets` `Renders` with `jobs > 1` | `jobs=1` runs in-process (accelerated by `dsff_accel.so`) |
+| job pool, job objects, priority (`ctypes`, `msvcrt`) | `build/jobpool.py`, `gentle.py`, `port_batch.lower_priority` | not needed; `lower_priority` is a no-op stub (no `os.nice` in Emscripten) |
+| `git` (`carstore`, `builder_version`, `package`) | the car store and the builder version | not needed: `assets/dsfforza.zip` carries `VERSION`, so `builder_version.read()` returns `release <version>` |
+| renderers | `game/car_render.py` (numpy + `dsff_accel.so`) | runs |
+| the C++ plugin `dsfcars.asi` | built by MSVC (`tools/asi/build.ps1`) | not built in the browser; bundled at `assets/dsfcars.asi` with SHA-256 and required capabilities in `manifest.json` |
+| DriverNGHook 0.7.2-fix2 (.7z), Ultimate ASI Loader | pinned in `build/thirdparty.py`, `.7z` unpacked by `formats/sevenzip.py` (pure Python) | pinned URLs and SHA-256 hashes shipped in `manifest.json`; user can drop downloaded archives if GitHub Releases blocks cross-origin `fetch` |
 
 ## 3. Execution model
 
@@ -132,97 +150,136 @@ Native programs and process calls on the build path:
 and the job pool itself uses file locks and Windows job objects. In a browser:
 
 - **A Web Worker per car slot, each with its own Pyodide.** One bare instance with numpy,
-  Pillow and threadpoolctl loaded: 1.5 s to start, 0.4 s for the packages (from the cache),
-  a 51 MiB wasm heap and 185 MiB Node RSS. A converting worker's heap is 655 MB for this
-  car (steady), or 1.84 GB while the sound-bank index is built. The pool size is the
-  browser's job: about `navigator.hardwareConcurrency`, capped by memory, since a worker
-  needs 0.7 to 2 GB, and more for large cars.
-- **Reuse a worker across cars.** `chnk.read_root` keeps the parsed vanilla archive per
-  process, so a worker that takes car after car saves the 485 MB copy and the parse. That
-  saving is most of a steady car's reads. Native workers run one car per process
-  (`max_tasks_per_child=1`) and lose it.
-- **The orchestration** (`port_batch` plan, merge, packages) would run in one more worker,
-  or in the page with the per-car work posted to the pool. The prototype runs the worker
-  function directly (`port_batch.worker(job.json)`), the same entry point the native
-  process uses.
+  Pillow and threadpoolctl loaded: ~1.5 s to start, ~0.4 s for packages (from browser cache),
+  ~51 MiB wasm heap. With #718's seek-mode I/O, a converting worker's wasm heap stays at
+  338 MB on `VW_Beetle_04` and 584 MB on `VIP_Viper_13` / `BMW_M3GTR_05` (about 0.8 to
+  1.25 GB total process commit per worker). The pool size should be capped by memory
+  (typically 2 to 4 workers on a 16 GB PC).
+- **Reuse a worker across cars.** `chnk.read_root` caches the parsed vanilla archive per
+  worker, so reusing a worker across cars avoids re-parsing `dngvehicles.sp` and re-loading
+  Pyodide, `dsff_accel.so`, and `xma_wasm.wasm`.
+- **Single-threaded WASM, no COOP/COEP required.** Both `dsff_accel.so` (`SIDE_MODULE=1`)
+  and `xma_wasm.wasm` are built single-threaded without pthreads or `SharedArrayBuffer`, so
+  the static bundle works on standard GitHub Pages without custom HTTP response headers.
 - **No shared file system between workers.** WORKERFS mounts are per worker and read-only.
-  Shared caches (`host-survey.json`, `vanilla-banks.json`, `damage-host/`) would go to OPFS,
-  which every worker can open. They should be built once, before the workers start, or
-  each worker builds its own.
+  Shared caches (`host-survey.json`, `vanilla-banks.json`, `damage-host/`, `gamedb`,
+  `vehiclestats.lua`) live in OPFS, built once before the worker pool starts.
 
-## 4. Outputs
+## 4. Outputs, static bundle & single-directory UX
 
-What a build makes and what installs it (`tools/install.ps1`, `build/car_manager.py`):
+What a build produces and installs (`build/car_manager.py`, `build/install_ops.py`):
 
 | Output | Size | Browser |
 | --- | --- | --- |
 | per-car work chunk `work/<media>.chnk` | 2.2 MB (Beetle) | worker output |
-| per-car package `packages/<key>.dsfcar` (zip: car.sp, picture.dds, emblem.dds, badge.png, plate.png) | 2.5 MB (Beetle, PT Cruiser); the 721 cars' work files are 4.4 GiB | `build/dsfcar.py` / `car_package.py` are pure Python |
-| merged `dngvehicles.sp` | 466 MB for 2 cars; 4.39 GB for 721 cars, past the 4 GiB format limit | not needed: packages replace it (`research/car-packages.md`) |
-| `gui/` (gui.sp, Fonts.fchunk, hud.lua, pictures) | 80 MB (gui.sp is the vanilla 79 MB plus pictures) | ran in Pyodide (`--gui` mode) |
-| `dsfcars\cars\`, `dsfcars\generated\` (copies of gui.sp, Fonts.fchunk, global.fchunk), `packages.lua` | about the packages plus 85 MB | `car_manager.py` is pure Python (json, re, shutil) |
-| hook, loader, plugin: `plugins\DriverNGHook.asi`, `dinput8.dll`, `plugins\dsfcars.asi` + `.ini` | 1 to 2 MB | plain file copies |
-| Lua: `Common\UserLuaScripts\bootstrap.lua`, `dsfcars\register.lua` | small | plain file copies |
-| `dsfcars-backup\` (originals, `install.json` with SHA-256 of each file) | | hashing and copying: doable in JS or Python |
+| per-car package `packages/<key>.dsfcar` (zip: car.sp, picture.dds, emblem.dds, badge.png, plate.png, `car.json` with `source.builder`) | 2.5 MB (Beetle, PT Cruiser) | `build/dsfcar.py` / `car_package.py` are pure Python (#722 records `source.builder`) |
+| merged `dngvehicles.sp` | 466 MB for 2 cars; 4.39 GB for 721 cars (past 4 GiB limit) | not needed: `.dsfcar` packages replace it (`research/car-packages.md`) |
+| `dsfcars\cars\`, `dsfcars\generated\` (gui.sp, Fonts.fchunk, global.fchunk), `packages.lua` | packages plus ~85 MB | `car_manager.py` is pure Python |
+| hook, loader, plugin: `plugins\DriverNGHook.asi`, `dinput8.dll`, `plugins\dsfcars.asi` + `.ini` | 1 to 2 MB | plain file copies (or zip download) |
+| Lua: `Common\UserLuaScripts\bootstrap.lua`, `dsfcars\register.lua` | small | plain file copies (bundled in `assets/`) |
+| `dsfcars-backup\` (originals, `install.json` with SHA-256 of each file) | small | hashing and copying in JS/Python |
 
-**Writing into the game folder:** only Chromium browsers (Chrome, Edge) have
-`showDirectoryPicker({mode: "readwrite"})`, and the user has to grant it. Firefox and
-Safari can read a folder (`<input webkitdirectory>`) but not write one. There the page
-would save a zip of the `dsfcars` tree for the user to unpack. Two points are unverified:
-whether Chromium's blocklist of system folders refuses a game under
-`C:\Program Files (x86)`, and whether Safe Browsing blocks writing `.asi` and `.dll` files.
+### Static bundle contract & CI (`tools/web-builder/bundle.py`, `.github/workflows/web-builder.yml`)
 
-**What `install.ps1` does that a page can't:**
+`tools/web-builder/bundle.py` assembles a self-contained static directory (`--out out/web-dist`,
+with optional `--serve [port]` for local testing):
 
-- refuse while Driver.exe runs from that folder (`Get-Process`, install.ps1:193);
-- check the VC++ 2015-2022 x86 runtime in the registry (install.ps1:278); a page can only
-  tell the user;
-- the DriverNGHook and ASI loader downloads (CORS, above), unless the user supplies them.
+- Copies the static app files from `web/` (when present) into `<out>/`.
+- Builds `assets/dsfforza.zip` containing `src/dsfforza/`, `research/forza-roster.tsv`,
+  `research/vehicles.tsv`, `tools/batches/`, `tools/game/lua/`, `tools/asi/dsfcars.ini`,
+  `tools/web-builder/web_worker.py`, and `VERSION` (`<version> <commit>`), refusing the
+  same game/Forza/binary asset extensions as `package.py` (`package.REFUSED`).
+- Copies `tools/xma-wasm/decode.mjs` to `assets/decode.mjs` with its default module URL
+  rewritten to `./xma_wasm.mjs`, plus `assets/dsfcars.ini`, `assets/bootstrap.lua`, and
+  `assets/register.lua`.
+- Copies prebuilt binaries when present (`assets/dsfcars.asi`, `assets/dsff_accel.so`,
+  `assets/dsff_accel.wasm.build.json`, `assets/xma_wasm.{mjs,wasm}`), recording `null` in
+  `manifest.json` when omitted during local dev, or failing loudly under `--require-all`
+  (used by CI).
+- Writes `manifest.json` carrying `version`, `builder` (matching `builder_version.read()` on
+  the zip's `VERSION`), `pyodide` (`314.0.8` / `emscripten_5_0_3`), `vanilla.dngvehicles_sha256`
+  (from `install_ops.VANILLA_ARCHIVE_SHA256`), `runtime` (`dsfcars_asi` SHA-256 and required
+  capabilities, `dnghook` and `asi_loader` pinned versions/URLs/SHA-256s from `thirdparty.py`
+  and `install_ops.ASI_LOADER_NAMES`, plus `vc_redist_x86_url`), and `assets`.
 
-Everything else is file copies, hashes and JSON, which the page can do with the
-directory handle.
+`.github/workflows/web-builder.yml` runs on `v*` tag pushes and `workflow_dispatch`:
+1. `build-asi` (`windows-latest`): compiles `out/asi/dsfcars.asi` via `.\tools\asi\build.ps1 -Test -NoRun`.
+2. `build-wasm` (`ubuntu-latest`): caches Emscripten `5.0.3`, runs `tools/accel/build-wasm.sh`
+   and `tools/xma-wasm/build.sh`, and uploads `dsff_accel.so`, `dsff_accel.wasm.build.json`,
+   and `xma_wasm.{mjs,wasm}`.
+3. `bundle` (`ubuntu-latest`): downloads both artifacts, runs `bundle.py --require-all`,
+   uploads the `web-builder` artifact, and (on `v*` tags or `deploy_pages=true`) publishes
+   to GitHub Pages via `actions/upload-pages-artifact` + `actions/deploy-pages`.
+
+### Single-directory UX & runtime checklist
+
+Instead of splitting "build" and "install" into separate desktop scripts, the browser flow
+anchors on **one game-folder pick** (`showDirectoryPicker({mode: "readwrite"})` in Chromium;
+read-only folder + zip download fallback in Firefox/Safari) plus the player's Forza ISO/DLC
+files (`<input type="file">`):
+
+1. **Game folder inspection & runtime checklist** (driven by `manifest.json`):
+   - Verifies `Driver.exe` and `Install/dngvehicles.sp` (1.04 SHA-256 check).
+   - Checks `plugins/dsfcars.asi` (existence, SHA-256, and required capabilities:
+     `archive.packages`, `archive.ids`, `lua.packages`, `archive.lamp_shaders`) and writes
+     `assets/dsfcars.asi` + `assets/dsfcars.ini` (with `packages=1`) when missing or outdated.
+   - Checks `plugins/DriverNGHook.asi` and any ASI loader (`install_ops.ASI_LOADER_NAMES`):
+     shows direct download links with SHA-256 verification and accepts user-dropped `.7z`/`.zip`
+     archives (unpacked in-browser via pure-Python `formats/sevenzip.py` / `zipfile`) whenever
+     CORS prevents direct GitHub Release fetches.
+   - Ensures `Common/UserLuaScripts/bootstrap.lua` and `Common/UserLuaScripts/dsfcars/register.lua`
+     match the bundled Lua files.
+   - Displays the two OS-level reminders a web page cannot probe: close `Driver.exe` before
+     writing, and ensure the Microsoft Visual C++ 2015-2022 x86 runtime (`vc_redist_x86_url`)
+     is installed for `DriverNGHook.asi`.
+2. **Car selection, build & direct install**:
+   - Lists available Forza cars from the picked ISOs/DLCs and already-installed `.dsfcar`
+     packages (with `source.builder` version comparison from #722 to flag outdated cars).
+   - Converts selected cars in the Pyodide Web Worker pool (using `dsff_accel.so` +
+     `xma_wasm.wasm`) and writes `.dsfcar` packages + `car_manager` outputs directly into
+     `dsfcars/` (or bundles them into a zip on non-Chromium browsers).
+
+Two browser-platform points still need real-browser testing once `web/` is wired up:
+whether Chromium's system-folder blocklist refuses a game installed under
+`C:\Program Files (x86)`, and whether Safe Browsing warns on writing `.asi` / `.dll` files.
 
 ## 5. Prototype
 
-Scripts (`tools/web-builder/`):
+Scripts (`tools/web-builder/`, `tools/xma-wasm/`):
 
-- `run-car.mjs`: loads Pyodide in Node and mounts the repo's `src`, `tools`, `research`,
-  `out/db`, `out/lua-src`, a cache folder, `out/vanilla`, `assets/` and `DSF_GAME_DIR`
-  with NODEFS (no `out/tools-dl` mount). These are lazy reads, as WORKERFS gives a browser. It
-  rewrites a native job (`work/<media>.job.json`) onto those paths and runs
-  `web_worker.main` (or with `--gui <build>`, `web_worker.gui`). It counts the bytes read
-  per file and writes `web-stats-js.json`: times, the wasm heap, Node's peak RSS and the
-  reads.
-- `web_worker.py`: runs inside Pyodide. It disables only `port_batch.lower_priority` (no
-  numpy shims), calls `port_batch.worker(job)` and puts the worker's log where the native
-  parent puts it.
+- `run-car.mjs`: loads Pyodide 314.0.8 in Node and mounts the repo's `src`, `tools`,
+  `research`, `out/db`, `out/lua-src`, `out/accel` (when present), a cache folder,
+  `out/vanilla`, `assets/` and `DSF_GAME_DIR` with NODEFS (no `out/tools-dl` mount). It
+  automatically preloads `out/accel/dsff_accel.so` (unless `DSFFORZA_NO_ACCEL=1`) and
+  registers `out/xma-wasm/xma_wasm.mjs` via `tools/xma-wasm/decode.mjs` as JS module
+  `dsff_xma` (unless `--no-xma-wasm`), so `run-car.mjs` exercises both WASM modules
+  together. Writes `web-stats-js.json`: times, wasm heap, WASM XMA decode stats, Node's
+  peak RSS, and bytes read per file.
+- `web_worker.py`: runs inside Pyodide. Disables only `port_batch.lower_priority` (zero
+  numpy shims), calls `install_xma_decoder()` to wire `dsff_xma` into
+  `forza_audio.set_bank_decoder`, calls `port_batch.worker(job)`, and writes `worker.log`
+  and `web-stats.json`.
+- `bundle.py`: builds the self-contained static web-builder directory (`manifest.json` +
+  `assets/` + `web/`) and optionally serves it locally (`--serve [port]`).
 - `pool_run.py`: runs any command in a job-pool slot and reports its peak commit
   (`PeakProcessMemoryUsed` of jobpool's job object, the measure `port_batch.WORKER_RAM` uses).
-- `seed_cache.py`: copies the `out/cache` files a native car read (its fingerprint, which
-  builds no longer write since #634: it needs a `work/<media>.fp.json` of an older build) into a
-  new folder (warm run), or only the decoded WAVs (`--only-wav`, cold run).
-- `chnk_diff.py`: the CHNK leaves of two files that differ.
+- `seed_cache.py`: copies the `out/cache` files a native car read (needs an older build's
+  `work/<media>.fp.json`) into a fresh cache folder for warm/cold comparisons.
+- `chnk_diff.py`: lists CHNK leaves that differ between two builds.
+- `tools/xma-wasm/test-pyodide.mjs` and `verify-parity.mjs`: standalone zero-WAV-cache
+  Pyodide test and 881-bank / 12,170-subsong vgmstream parity suite.
 
 Steps (from the worktree, in PowerShell or bash; Pyodide is installed under `out/`, not in
-the repo). `run-car.mjs` mounts the vanilla archive from `out/vanilla`, which
-`tools/worktree-setup.ps1` links; a native build that took the game's archive instead
-doesn't need it, but the runner does. A cold run needs an empty cache folder:
-`seed_cache.py` keeps the files already in its destination, and a run fills the cache, so
-reusing the folder makes the next run warm. Use a new `--to` folder for each cold run.
+the repo):
 
 ```
 npm install --prefix out/web-builder pyodide@314.0.8
-uv run dsff port_batch build --out out/native-nodmg --car VW_Beetle_04@fh1 --no-store --jobs 1 --port "--mdxn-limit 0x2C0000"
-uv run python tools/web-builder/seed_cache.py out/native-nodmg/work/VW_Beetle_04.fp.json --cache out/cache --to out/web-builder/cache-cold-1 --only-wav
-uv run python tools/web-builder/pool_run.py --label web-cold -- node tools/web-builder/run-car.mjs --job out/native-nodmg/work/VW_Beetle_04.job.json --cache out/web-builder/cache-cold-1 --out out/web-builder/run-cold
-uv run python tools/web-builder/chnk_diff.py out/native-nodmg/work/VW_Beetle_04.chnk out/web-builder/run-cold/work/VW_Beetle_04.chnk
+.\tools\accel\build-wasm.ps1
+.\tools\xma-wasm\build.ps1
+uv run dsff port_batch build --out out/native-bench --car VW_Beetle_04@fh1 --no-store --jobs 1
+uv run python tools/web-builder/pool_run.py --label web-full -- node tools/web-builder/run-car.mjs --job out/native-bench/work/VW_Beetle_04.job.json --cache out/web-builder/cache-cold-1 --out out/web-builder/run-cold
+uv run python tools/web-builder/chnk_diff.py out/native-bench/work/VW_Beetle_04.chnk out/web-builder/run-cold/work/VW_Beetle_04.chnk
 ```
-
-The car: **VW_Beetle_04 (FH1)**, among the fastest of the roster to convert
-(`out/cache/car-seconds.json`). Its host is 258 and its engine sound comes from the
-Forza disc (4T2_Esprit_Exh, 9 loops). It was built without `--damage` because of
-blocker 1. With `--damage` (the default port options), the native worker takes 16 s; in
-Pyodide it stopped in `damage.uv.lookup_many` after 15.9 s.
 
 ### Shims
 
@@ -239,18 +296,47 @@ the converter and renderer (`np.intp` counts/indices, `int64` chunk prefix sums,
 
 ### Harness setup found on the way
 
-- `out/lua-src` (vehiclestats.lua) has to be there, or `host_select.survey` knows no
+- `out/lua-src` (`vehiclestats.lua`) has to be there, or `host_select.survey` knows no
   vanilla car's model or engine and picks another host (275 instead of 258, score 36
   instead of 84). A player's install makes it (`dsff game_data prepare`); a web builder
   must too.
-- `_decoded` takes a bank's folder only with one WAV per subsong. A car may use fewer
-  (8 of 9 here), so `seed_cache.py` copies whole folders. Since `engine_sound` now checks
-  the WAV cache before `vgmstream_path`, `out/tools-dl` is no longer mounted.
+- `engine_sound._decoded` checks complete cached WAV folders and any registered
+  `forza_audio` bank decoder callback (`dsff_xma`) before `vgmstream_path`, so
+  `out/tools-dl` is never mounted or needed in Pyodide.
 
 ### Measurements
 
-**2026-12-17, Pyodide 314.0.8, default options (`--damage`), zero numpy shims, no
-`out/tools-dl` mount** (each run in a job-pool slot; cached WAVs seeded per car):
+#### 1. Accelerated Pyodide 314.0.8 with `dsff_accel.so` (#725, 2026-12-17)
+
+Default port options (`--damage`), zero numpy shims, `dsff_accel.so` (140.6 KiB / 140,640 B,
+Emscripten 5.0.3 `SIDE_MODULE=1`, `-O2 -fno-fast-math -ffp-contract=off`), Ryzen 5800X3D,
+each run in a job-pool slot:
+
+| Workload | Pure-Python Pyodide | With `dsff_accel.so` | Speedup | wasm heap | Peak commit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `VW_Beetle_04@fh1` (warm, `--damage`) | 23.2 s | **12.4 s** | **1.87x** | 338.1 MB | 794.7 MB |
+| `VIP_Viper_13@fh1` (warm, digital dash, `--damage`) | 108.5 s | **26.5 s** | **4.09x** | 584.3 MB | 1,241.7 MB |
+| `--gui` (2 cars, warm `backdrop-v3`, `jobs=1`) | 9.4 s | **8.6 s** | **1.09x** | 356.0 MB | 805.5 MB |
+| `--gui` (2 cars, cold `backdrop-v3` across 142 vanilla cars, `jobs=1`) | 743.8 s* | **345.1 s** | **~2.16x** | 1,115.2 MB | 2,292.3 MB |
+
+*Baseline cold `--gui` figure is from the 3-car unaccelerated run below.*
+Kernel parity (`tests/test_accel.py` inside Pyodide with `DSFFORZA_REQUIRE_ACCEL=1`):
+**22 / 22 tests OK** in 0.870 s (all 14 kernel parity suites bit-exact).
+
+#### 2. Live WASM XMA2 audio decoding (`xma_wasm.wasm`, #724, 2026-12-17)
+
+Emscripten 5.0.3 + stripped FFmpeg `n5.1.6` (`xma_wasm.wasm` 306.2 KiB / 313,585 B,
+`xma_wasm.mjs` 56.4 KiB / 57,804 B):
+
+| Check | Scope | Result | Time |
+| --- | --- | --- | ---: |
+| Focused suite (`verify-parity.mjs`) | 7 banks, 97 subsongs (FH1, FM4, FM4 DLC, 36/48 kHz, mono/stereo) | **97 / 97** exact SHA-256, 0 / 7,665,536 sample diffs | 179.9 ms (1.86 ms/subsong) |
+| Full cached roster (`verify-parity.mjs --all`) | 881 banks, 12,170 subsongs | **12,170 / 12,170** exact SHA-256, 0 / 731,529,472 sample diffs (`max_abs_diff = 0`) | 16.49 s (1.36 ms/subsong) |
+| End-to-end Pyodide (`VW_Beetle_04@fh1 --damage`, zero WAV cache, no `dsff_accel.so`) | Live decode of `4T2_Esprit_Exh.fsb` (16 subsongs) from FH1 ISO | `.chnk` SHA-256 `b16ff1b8...` **byte-identical** to cached-WAV baseline | 40.7 ms audio / 49.0 s total (338 MB heap, 835 MB commit) |
+
+#### 3. Pre-accelerator zero-shim baseline (#718 + #723, 2026-12-17, no `dsff_accel.so`)
+
+Default options (`--damage`), zero numpy shims, no `out/tools-dl` mount (cached WAVs):
 
 | Run | Convert time | Peak commit | wasm heap | Bytes read | CHNK leaves vs native |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -260,105 +346,83 @@ the converter and renderer (`np.intp` counts/indices, `int64` chunk prefix sums,
 | `BMW_M3GTR_05@fm4` (FM4) | 146.9 s | 1.24 GB | 584 MB | 216 MB | 4,061 / 4,066 identical (1 DXTC, 4 VXDT) |
 | `--gui` (3 cars above, `jobs=1`) | 743.8 s | 2.29 GB | 1.11 GB | 633 MB | `hud.lua`/`global.fchunk` identical; pictures 3-13 px at max diff 1/255 |
 
-Earlier 2026-11-14 baseline (no `--damage`, before lazy `mmap` and `intp` fixes), same
-job (`VW_Beetle_04`, spool ID 1, `--mdxn-limit 0x2C0000`, no `--damage`), Ryzen 5800X3D:
+#### 4. Initial prototype baseline (2026-11-14, no `--damage`, before #718 lazy `mmap` and #723 `intp` fixes)
+
+`VW_Beetle_04`, spool ID 1, `--mdxn-limit 0x2C0000`, no `--damage`, Ryzen 5800X3D:
 
 | Run | Worker time | Peak commit | wasm heap at the end | Bytes read |
 | --- | ---: | ---: | ---: | ---: |
 | native, master venv (numpy 2.5.4, Pillow 13.0.0), inside `port_batch build` | 9.0 s | not measured | | |
 | native, numpy 2.4.6 + Pillow 12.2.0, standalone `_worker` | 7.4 s | 830 MB | | |
-| Pyodide, cold (empty cache but the WAVs: extraction, fleet, host and sound-bank surveys) | 21.9 s | 3.08 GB | 1.84 GB | 3.75 GB |
+| Pyodide, cold (empty cache but WAVs: extraction, fleet, host, sound-bank surveys) | 21.9 s | 3.08 GB | 1.84 GB | 3.75 GB |
 | Pyodide, warm cache, sound-bank index rebuilt (new pck path) | 21.1 s | 3.08 GB | 1.84 GB | 3.22 GB |
 | Pyodide, warm cache, steady | 14.3 s (+1.7 s start) | 1.38 GB | 655 MB | 564 MB |
 
-The garage-picture step for the two cars of `out/native` (`gui_assets.build`, jobs=1,
-in-process):
-
-| Run | Time | Peak commit | wasm heap |
-| --- | ---: | ---: | ---: |
-| native, numpy 2.4.6 + Pillow 12.2.0 | 6.5 s | 861 MB | |
-| Pyodide | 18.7 s | 988 MB | 612 MB |
-
-So the conversion runs at about 1.9x native in steady state (14.3 / 7.4 s) and 3x on the
-runs that rebuild the caches, and the pictures at 2.9x. "Peak commit" for Pyodide is
-Node's whole process, wasm heap included.
-
 ### Byte identity
 
-| Output | Native vs Pyodide |
+| Comparison | Result |
 | --- | --- |
-| worker log | identical (but one timing) |
-| `work/VW_Beetle_04.chnk` | same size (2,252,800 bytes) and tree; 2,658 of 2,661 leaves identical. Different: the car's DXT5 atlas (8,471 of 21,760 blocks), a DXT1 texture (46 of 21,845 blocks), one vertex buffer (1,731 of 47,782 words, all in one packed attribute at stride 0x1c) |
-| garage pictures (`dsfforza_*.png`), `hud.lua`, `global.fchunk` | identical |
-| `vehicles_font.png` and so `Fonts.fchunk`, `gui.sp` | 822 alpha pixels in the badge glyph row (y 502 to 532) |
-| `gui-assets.json` | line endings only (CRLF natively) |
-| cold run vs warm run in Pyodide | identical |
+| Pyodide with `dsff_accel.so` vs Pyodide without `dsff_accel.so` | **100% byte-identical** (`VW_Beetle_04.chnk`, `VIP_Viper_13.chnk`) |
+| Pyodide with live `xma_wasm.wasm` vs Pyodide with native `vgmstream-cli.exe` WAVs | **100% byte-identical** (`VW_Beetle_04.chnk` SHA-256 `b16ff1b8...`) |
+| Pyodide cold cache vs Pyodide warm cache | **100% byte-identical** |
+| Pyodide vs native x64 (`VW_Beetle_04`, `--damage`) | same size and CHNK tree; 3,531 of 3,533 leaves identical (1 DXTC atlas, 1 VXDT vertex buffer); `VIP_Viper_13` 3,607/3,611; `BMW_M3GTR_05` 4,061/4,066 |
+| garage pictures (`dsfforza_*.png`), `hud.lua`, `global.fchunk` vs native | `hud.lua`/`global.fchunk` identical; pictures differ by 3-13 single-LSB pixels out of 131,072 (`max diff 1/255`) |
 
 A native run with Pyodide's numpy (2.4.6) and Pillow (12.2.0) gives the master build's
-chunk (sha256 `287950d3...`) and gui files byte for byte. The differences therefore come
-from wasm, not from the package versions: libm (musl versus the MSVC runtime), numpy's
-missing SIMD dispatch, or 32-bit integers. The source isn't isolated, and neither is how
-large the texture and vertex differences are. To start: the atlas before DXT compression,
-and the packed attribute's encoder. Until they match, a web build is a different platform
-for the car store (its builder version would have to say so; fingerprints recorded `platform`
-and the numpy version until #634).
+chunk and gui files byte for byte. The small leaf differences between wasm32 and native
+x64 therefore come from wasm (musl libm versus the MSVC runtime, or numpy's non-SIMD
+float paths), not from package versions, `dsff_accel.so`, or `xma_wasm.wasm`.
 
 ## 6. Estimate
 
-**Time per car and per roster.** The roster's recorded worker times (`out/cache/car-seconds.json`,
-721 cars, with damage, under full-roster parallel load) total 16.3 worker-hours (mean
-81 s, median 79 s). At 1.9x that is about 31 worker-hours in Pyodide, and up to 3x on the
-first cars while the shared caches are built. A browser can run as many workers as its
-memory allows: at 1.4 to 3 GB of commit per worker, that is 4 to 6 on a 16 GB PC, so 5 to 8
-hours for the whole roster. A 20-car subset takes 10 to 20 minutes. The pictures add about
-9 s per car (3.25 s native, jobs=1, times 2.9). These are extrapolations from one small
-car. The large cars (VIP_Viper_13: 3.26 GB natively) need measuring against the 4 GB
-wasm32 heap, after blocker 1 is fixed.
+**Time per car and per roster (with `dsff_accel.so` + `xma_wasm.wasm`).**
+With the WASM C++17 accelerator (#725), warm per-car `--damage` conversion takes **12.4 s**
+on `VW_Beetle_04` and **26.5 s** on `VIP_Viper_13` (a heavy digital-dash car; 4.09x speedup
+over pure-Python Pyodide). Live XMA2 audio decoding adds ~40 ms per car. A typical car
+takes ~15 to 30 s per worker; a 20-car pack converts in **2 to 4 minutes** across 2 to 4
+Web Workers (plus ~6 minutes one-time for the cold `backdrop-v3` vanilla survey, cached
+in OPFS thereafter, or ~4 s per car once warm). Full-roster conversion (721 cars) is
+roughly 4 to 6 worker-hours (~1.5 to 3 hours wall time on 2 to 4 workers).
 
-**Work to a usable web builder (a subset of cars):**
+**Remaining work for `#621`:**
 
-1. Make the numpy code 32-bit clean (blocker 1): cast count and index arrays to `intp`,
-   find the `nearest_many` divergence, and add a CI job that runs two or three cars in
-   Pyodide under Node (this prototype) so it stays clean. This is the largest piece,
-   and it is in the converter.
-2. Remove the whole-file `mmap` copies (see below), to keep the heap well under 4 GB.
-3. The page: file pickers for the discs and the game folder (or the two files it reads),
-   a Web Worker pool with one Pyodide each, the job list (port_batch's plan), packages
-   and pictures from the pool, a zip download, and OPFS for the caches. Engine sound:
-   the host's until blocker 2 is solved (`--no-forza-sound` is already a fallback).
-4. Install: write into the game folder in Chromium, a zip elsewhere. The one-time native
-   part (DriverNGHook, ASI loader, `dsfcars.asi`, the VC++ check) stays with
-   `install.cmd`, which can take a finished build (`-Build`).
+1. Finish and merge the static browser UI + Web Worker pool under `web/` (single-directory
+   game-folder UX, runtime checklist, OPFS caching, progress reporting, Chromium direct
+   write + Firefox/Safari zip export).
+2. Verify File System Access API writes under `C:\Program Files (x86)`, Safe Browsing
+   behavior on `.asi`/`.dll` writes, and GitHub Release CORS behavior in real browsers
+   (Chrome/Edge/Firefox).
+3. Decide whether web-built cars are accepted as their own platform (checked visually with
+   `render_compare`, distinguished via `source.builder`) or whether the small wasm float
+   differences vs native x64 warrant further isolation.
 
-**For the full roster:** add vgmstream with FFmpeg (XMA) as WASM, or another XMA decoder,
-for blocker 2; check the largest cars against the 4 GB heap; and decide whether
-web-built cars must match native byte for byte (find the wasm float differences) or are
-accepted as their own platform, checked with `render_compare`.
+**Must stay native:** building `dsfcars.asi` (MSVC; CI ships the binary in `assets/`),
+detecting a running `Driver.exe` process, checking the VC++ 2015-2022 x86 runtime in the
+Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the game folder.
 
-**Must stay native:** building `dsfcars.asi` (MSVC; the page ships the release's binary),
-the Driver.exe-running and VC++ runtime checks, and in Firefox and Safari, the writes
-into the game folder.
+## Completed converter & WASM changes
 
-## Proposed converter changes
-
-- **No whole-file mmap on the build path (done).** `chnk._mapped` and
+- **No whole-file mmap on the build path (done, #718).** `chnk._mapped` and
   `port_batch.MultiStream.mapped_part` return `None` when `sys.platform == "emscripten"`;
   `chnk._read_chunk_lazy_root` parses root + depth-1 entries into `_LazyEntry` nodes via
-  seek/read (`os.pread` with a single `st_blksize` = 4 KiB window to avoid Python 3.14's
-  128 KiB `BufferedReader` read-ahead on random header seeks); and `engine_sound.pck_ids`
-  reads the AKPK header, LUTs, and `BKHD`/`DIDX`/`HIRC` headers by seek/read (skipping
-  `DATA` payloads), while `engine_sound.vanilla_index` shares `chnk.read_root`. On
-  Pyodide 314.0.8 (`VW_Beetle_04` with `--damage`): `WWiseDefault.pck` dropped from
-  1.19 GB to 2.25 MB (18 reads), `dngvehicles.sp` dropped from 71.7+ GB (lazy-entry mmap
-  regression on `b0cea089`, timed out) to 938 MB cold / 47.2 MB warm (4,815 reads), and
-  wasm heap dropped from 1.84 GB cold / 655 MB warm to 338 MB (peak commit ~790 MB).
-- **Integer width (done).** Count and index arrays passed to `np.repeat` and
-  `ufunc.reduceat` across `convert/` (`_geom`, `dash_scene`, `dsf_materials`, `glass`,
-  `plates`, `damage/{core,exposed,plan,uv}`) and `game/car_render.py` use `np.intp`,
-  keeping `int64` for large prefix sums and bit-packed keys. Verified on Pyodide 314.0.8
-  with zero numpy shims and guarded in offline CI by `tests/test_wasm32_intp.py`.
-- **Engine sound cache first (done).** `engine_sound._decoded` checks the cached WAV
-  folder before resolving `fa.vgmstream_path(vgmstream)`, so complete cached WAVs work
-  without `vgmstream-cli.exe` on disk (and `run-car.mjs` no longer mounts `out/tools-dl`).
-- **`vanilla-banks.json` key (done).** Keyed by pck size and mtime only (not its path),
-  matching the archive key, so a new mount point reuses the index.
+  seek/read (`os.pread` with a 4 KiB window); `engine_sound.pck_ids` reads AKPK headers,
+  LUTs, and `BKHD`/`DIDX`/`HIRC` headers by seek/read; `vanilla-banks.json` is keyed by
+  pck size and mtime only (not path).
+- **Package builder version tracking (done, #722).** `.dsfcar` manifests record
+  `source.builder` and `car_manager` reports which builder version produced installed
+  packages.
+- **Integer width & cached-WAV-first audio (done, #723).** Count and index arrays passed
+  to `np.repeat` and `ufunc.reduceat` across `convert/` and `game/car_render.py` use
+  `np.intp`, guarded by `tests/test_wasm32_intp.py`. `engine_sound._decoded` checks
+  cached WAV folders before `vgmstream_path`.
+- **WASM XMA1/XMA2 decoder & Pyodide bridge (done, #724).** `tools/xma-wasm/` builds a
+  306.2 KiB single-threaded FFmpeg `n5.1.6` WASM decoder with 12,170/12,170 exact SHA-256
+  parity; `web_worker.install_xma_decoder()` and `run-car.mjs` wire it into
+  `forza_audio.set_bank_decoder`.
+- **WASM C++17 accelerator (done, #725).** `tools/accel/build-wasm.{ps1,sh}` builds a
+  140.6 KiB Emscripten 5.0.3 `SIDE_MODULE=1` (`dsff_accel.so` + `dsff_accel.wasm.build.json`)
+  loaded transparently by `src/dsfforza/_accel.py` on `sys.platform == "emscripten"`.
+- **Static bundler & GitHub Pages CI (done).** `tools/web-builder/bundle.py` builds the
+  static site (`manifest.json`, `assets/dsfforza.zip`, rewritten `assets/decode.mjs`,
+  runtime binaries/scripts, and `web/`), and `.github/workflows/web-builder.yml` builds
+  and deploys it.
