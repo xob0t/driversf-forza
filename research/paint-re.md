@@ -1,6 +1,6 @@
 # How DSF draws car paint, and what Forza's paint data means (reverse engineering, round 2)
 
-Updated: 2026-12-16
+Updated: 2026-12-17
 
 How Driver: San Francisco PC 1.04 turns a palette entry into paint on screen by day: the
 paint shaders' maths, the runtime constants they get, the post chain after them, and what
@@ -763,6 +763,73 @@ Across all 721 cars (4,196 picked finishes from merged FH1/FM4/DLC databases):
   - `g_hSecondSpecularPower`: old `1.083..109.455` (median `5.077`) -> new
     `0.773..7.619` (median `4.614`, removing outliers like `DOD_Dart_68`'s `109.5`).
 
+### Bright-pass bound on the broad specular (`sheen_knee`; confirmed-static and confirmed-runtime)
+
+`broad_lobe` matches Forza's `(B2 + B3) / (D + H)` highlight ratio (`s2i = 0.4815, s2p = 4.614`
+on `Metallic.xml`), while `albedo_for` solves `A` for the diffuse median (`LIGHT_REF = 2.13`)
+and `knee` enforces `0CFF7616`'s bright-pass saturation ceiling (`Y601 <= 1 + La + 0.5 = 1.70`)
+on diffuse `LIGHT_SUN * A` alone. In Forza (`FH1 0x7a3e8`, emulated with `xenos.py` under
+FH1 15:00 `TimeOfDayA.xml` lighting `S = (0.728, 0.590, 0.331)`, `CarHLColourTop = (0.510,
+0.511, 0.501)`), `Metallic.xml`'s `PaintScale = 0.5` halves the diffuse base so metallic's
+weighted mean stays energy-conserving (`0.97x` solid) and its lobe peak reaches `2.39x` solid
+(compressed by Forza's filmic shoulder). In DSF's `GPCH 26`,
+combining diffuse-solved `A` with uncapped `s2i = 0.4815` adds `s2i * 0.565 * (40, 39.125,
+30.194) * (R·E)^4.614 * A` (`10.44 * A` at lobe centre, ±30.6° half-maximum cone) on top of
+`LIGHT_SUN * A`:
+
+- On `BMW_M5_12 [5]` (Silverstone II Metallic `#d6d6d4`, `A = (0.313, 0.361, 0.366)`,
+  `Y601(A) = 0.347`), the broad-lobe peak reaches `Y601 = 1.04 + 3.62 = 4.66` linear — `2.74x`
+  above `0CFF7616`'s `1.70` saturation point and above `2F0359F4`'s `c = 1.0` neutral grade
+  ceiling (`3.08` linear). Disassembly of `0CFF7616`, `5F91AEC4` and `2F0359F4` in
+  `media/SfxMisc.fchunk` shows `0CFF7616` writes unclamped HDR `r1` to `oC0.xyz` and
+  `sat(Y601 - (La + 0.5)) / max(Y601, 1e-4)` to `oC0.w`; `5F91AEC4` blurs RGB and alpha
+  separately before `2F0359F4` multiplies `bloom.rgb * bloom.a * 0.1`, turning the blown-out
+  panel into a flat white halo.
+- On `NIS_370Z_10 [3]` (Pearl White Metallic `#fcfcfc`, `Y601(A) = 0.567`), the lobe peak
+  reaches `7.59` linear (clamped to `6.0` by `GPCH 26`).
+
+Applying the same `0CFF7616` bright-pass saturation bound from `knee` to the combined
+sun-facing + broad-lobe peak (`LIGHT_SUN * A + s2i * 0.565 * s_LightSpecularColour * A`) gives
+`paint.sheen_knee(A)` (rounded to 4 decimals in `paint.shade`, introducing a <= `0.0006`
+quantization tolerance in modeled peak `Y601`):
+
+```text
+s2i_max = max(0, (1 + La + 0.5 - LIGHT_SUN * (A · REC601)) / ((_DSF_SPEC_RGB * A) · REC601))
+```
+
+Across all 721 cars (4,196 picked finishes, merged FH1/FM4/DLC databases):
+
+- **852 of 4,196 finishes on 429 cars** (`118` at palette 0) lower `s2i`; all **1,799 zero-lobe
+  finishes** and all dark/mid metallics (`302` blacks, `256` reds, dark/vivid blues such as
+  `BMW_M5_12 [0]` and `NIS_370Z_10 [0]`) stay unchanged (`s2i = 0.4815`). Three nonmetallic-flagged
+  finishes carry explicit broad lobes in their colour XML and also cap (`LAM_GallardoLP570_11 [5]`,
+  `LAM_LP7004_12 [9]`, `BEN_PMContinental_11 [0]`).
+- `BMW_M5_12 [5]` (`#d6d6d4`) drops from `s2i = 0.4815` (`peak Y601 = 4.66`) to **`0.0875`**
+  (`peak Y601 = 1.70`, matching vanilla bright metallic cars' `0.100` median); `AUD_R8GT_11 [0]`
+  (`#d0d0d0` satin) moves from `0.1612` (`1.95`) to **`0.1224`** (`1.70`).
+- **95 finishes on 92 cars** whose diffuse `LIGHT_SUN * A` already sits near `1.70` (unrounded
+  cap `< 0.00005`, e.g. `NIS_370Z_10 [3]` `#fcfcfc`) quantize to `s2i = 0.0` (peak `7.59 -> 1.70`),
+  keeping albedo, glint and clearcoat reflection intact.
+- Across all 2,397 nonzero-lobe finishes, sunlit broad-lobe peak `Y601` drops from `p90 = 3.87`,
+  `max = 7.74` to **`p90 = 1.7001`, `max = 1.7006`** (4-decimal rounding tolerance across 367
+  finishes); all-finishes `survey_entry` median ΔE76 is unchanged at **`6.74`**.
+
+Confirmed-runtime in two paired headless VM runs (ClearDay):
+
+- `vm1-20261217-165420` (before) vs `vm1-20261217-165629` (after), `BMW_M5_12` palette `[5]`
+  (`chase`, `rear`, `deck`, `fq`, `nose`): the blinding white halo obliterating the hood,
+  fender crest, A-pillar, mirror, and lower bumper intakes in matched `fq` (`observe-04`) and `nose`
+  (`observe-05`) captures is eliminated while preserving crisp metallic silver sheen and panel contours.
+- `vm1-20261217-170001` (before) vs `vm1-20261217-170222` (after), `NIS_370Z_10` palette `[3]`
+  (`#fcfcfc`) and `MIT_LancerEvoVIGSR_99` palette `[3]` (`#0140a4` metallic blue): `EvoVI [3]`
+  is visually unchanged (`observe-08`, `observe-10`); on `370Z [3]`, `observe-03` captured
+  unmatched front angles (nose before vs front three-quarter after, so the matched BMW captures
+  are the primary visual check), while matched `370Z [3]` chase (`observe-02`, `s2i = 0.0`)
+  exposed a separate residual white-paint bloom from diffuse + additive grazing reflection (#733;
+  Xenos emulation of FH1 `0x7a3e8` confirms Forza's clearcoat is energy-conserving
+  `(1 - fr) * lit + fr * env^2` with `1 - fr = 0.6775` at `N·E = 0.20` and `0.4518` at `N·E = 0.10`,
+  whereas DSF's `GPCH 26` adds `refl` without attenuating `lit`).
+
 ### Roster check
 
 Apply `port_car.pick_source` to the 573 disc and 148 DLC requests from
@@ -810,9 +877,11 @@ numeric, budget, tooling).
 
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
   first clipped bright-pass or grade signal in sunlight, zero broad highlight when
-  both Forza amounts are zero, and `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
+  both Forza amounts are zero, `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
   DSF ClearDay's single sun lobe using `FORZA_SUN_LUM = 0.60` from FM4's 24 outdoor tracks
-  and FH1 Colorado `TimeOfDayA.xml`, with `PaintScale` and vertex SH cancelling identically).
+  and FH1 Colorado `TimeOfDayA.xml`, with `PaintScale` and vertex SH cancelling identically),
+  and `sheen_knee` (ClearDay `0CFF7616` bright-pass saturation ceiling `1 + La + 0.5` on the
+  combined sun + broad-lobe peak `LIGHT_SUN * A + s2i * 0.565 * s_LightSpecularColour * A`).
 
 - **DSF engine and runtime:** the SPSR layout and `g_vec4TintColour1_Alpha` (read by no
   shader); the fresnel mix (`apparent`, section 1); the post chain (`REC709`,
@@ -870,5 +939,9 @@ shader, which DSF Enhanced leaves alone.
 - Broad highlight `B3` sky-axis residual (section 7): DSF's `GLOBAL_Chassis` shader has
   only one sun-aligned lobe zeroed by PSSM, so the component of Forza's upward `B3` lobe
   orthogonal to `L_spec` (and active in shadow) has no DSF counterpart.
+- Pure-white finishes (`#fcfcfc`, `#ffffff`, solid and metallic alike even at `s2i = 0`):
+  residual ClearDay bloom halo on sunlit sloping panels from diffuse `A` (`Y601 ~ 1.90` at
+  `ao = 1`) plus additive grazing `reflAmount = 1.0` without Forza's `(1 - fr)` energy
+  conservation (#733).
 - The upload transfer and reflection scaler are known. The path from database
   colour to the input of the upload is still only partly traced.

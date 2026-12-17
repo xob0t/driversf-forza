@@ -5,6 +5,7 @@ at the knee, under Forza's clear coat."""
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import struct
 import tempfile
@@ -124,6 +125,48 @@ class ClearCoat(unittest.TestCase):
         body = {"SpecularAmount2": 0.0, "SpecularAmount3": 0.0}
         colour = paint.ForzaColour(1, BLUE.rgb, True, "Blue", body)
         self.assertEqual(paint.shade(colour)["g_hSecondSpecularIntensity"], 0.0)
+
+    def test_bright_metallic_sheen_bounded_by_bright_pass(self):
+        # BMW_M5_12 [5] Silverstone II Metallic (#d6d6d4): unconstrained broad_lobe (0.4815)
+        # pushes sunlit lobe peak to Y601 ~ 4.66; sheen_knee caps it at ClearDay's 0CFF7616
+        # bright-pass saturation (1 + LA_REF + BLOOM_THRESHOLD = 1.70) while keeping sheen > 0.
+        silver = paint.ForzaColour(6, (0xD6, 0xD6, 0xD4), True, "Silver")
+        q_silver = paint.shade(silver)
+        a_silver = np.array(q_silver["g_vec3TintColour2"][:3])
+        s2i_silver = q_silver["g_hSecondSpecularIntensity"]
+        self.assertGreater(s2i_silver, 0.05)
+        self.assertLess(s2i_silver, 0.12)
+        y_peak = float((paint.LIGHT_SUN * a_silver + s2i_silver * paint._DSF_SPEC_RGB * a_silver) @ paint.REC601)
+        self.assertAlmostEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
+
+        # Pearl white metallic (#fcfcfc): diffuse already sits at the 1.70 bright-pass knee,
+        # so broad metallic sheen caps to 0 while keeping albedo, glint and clearcoat reflection.
+        q_white = paint.shade(WHITE)
+        self.assertEqual(q_white["g_hSecondSpecularIntensity"], 0.0)
+        self.assertEqual(q_white["g_hCustomReflectionAmount"], 1.0)
+
+        # Dark and mid metallics stay below 1.70 and keep full unconstrained broad_lobe sheen.
+        dark_blue = paint.ForzaColour(1, (0x17, 0x4F, 0x82), True, "Blue")
+        self.assertAlmostEqual(paint.shade(dark_blue)["g_hSecondSpecularIntensity"], 0.4815, places=3)
+        self.assertAlmostEqual(paint.shade(BLUE)["g_hSecondSpecularIntensity"], 0.4815, places=3)
+
+        # Zero albedo returns inf; sheen_knee decreases monotonically with neutral luminance.
+        self.assertTrue(math.isinf(paint.sheen_knee([0.0, 0.0, 0.0])))
+        self.assertGreater(paint.sheen_knee([0.1, 0.1, 0.1]), paint.sheen_knee([0.3, 0.3, 0.3]))
+        self.assertEqual(paint.sheen_knee([0.6, 0.6, 0.6]), 0.0)
+
+    def test_two_tone_sheen_bounded_by_brighter_endpoint(self):
+        # A dark swatch with a bright facing two-tone colour must still stay under the bright pass.
+        body = {
+            "TwoToneColor": (0.95, 0.95, 0.95),
+            "TwoToneScale": 1.0,
+            "TwoTonePower": 4.0,
+            "TwoToneBias": 0.0,
+        }
+        colour = paint.ForzaColour(1, (0x10, 0x10, 0x10), True, "Black", body)
+        q = paint.shade(colour)
+        self.assertLessEqual(q["g_hSecondSpecularIntensity"], paint.sheen_knee(q["g_vec3TintColour2"][:3]) + 1e-4)
+        self.assertEqual(q["g_hSecondSpecularIntensity"], 0.0)
 
     def test_sky_lobe_alone_still_has_sheen(self):
         body = paint.FORZA_BODY | {"SpecularAmount3": 6.0}
