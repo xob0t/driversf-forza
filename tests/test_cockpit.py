@@ -2160,3 +2160,60 @@ def test_cockpit_callers_handle_lexan_cagerace_and_synthetic_pods():
         forza_render.COCKPIT,
         "",
     )
+
+
+def test_sample_subsection_rgb_handles_non_finite_uv_transforms_and_coords():
+    # Issue #719: FH1 traffic cars' LOD-4 empty-slot placeholder sections (bumperFa_LOD4,
+    # bumperRa_LOD4, bumperFrameF_LOD4 on NIS_Leaf_11, VOL_XC70_12, TOY_RAV4Sport_04,
+    # TOY_CorollaDX_95, GMC_YukonXL_01, KEN_T440_12) carry m_UVOffsetScale =
+    # (FLT_MAX, -inf, FLT_MAX, -inf) (raw BE 0x7F7FFFFF, 0xFF800000). With uv0 = 0.0,
+    # 0.0 * (-inf) + FLT_MAX yields NaN and (-inf) % 1.0 yields NaN, previously raising
+    # ValueError("cannot convert float NaN to integer") in _sample_subsection_rgb.
+    from dsfforza.convert.cockpit import geometry as cg
+
+    class FakeAtlases:
+        def __init__(self, rgba_bytes: bytes, size: int = 4):
+            self._data = (size, size, rgba_bytes)
+
+        def get(self, _family: str):
+            return self._data
+
+    atlases = FakeAtlases(bytes([220, 40, 30, 255]) * 16)
+    uvs = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+    verts = [carbin.Vertex((u, v, 0.0), (u, v), (0.0, 0.0), (0.0, 0.0, 1.0)) for u, v in uvs]
+
+    # 1. Exact FH1 placeholder empty-box transform: (FLT_MAX, -inf, FLT_MAX, -inf)
+    empty_tf = (carbin.FLT_MAX, float("-inf"), carbin.FLT_MAX, float("-inf")) * 2
+    sub_placeholder = carbin.SubSection("bumperFa_LOD4", 4, 4, empty_tf, [0, 1, 2, 0, 2, 3])
+    sec_placeholder = carbin.Section(
+        "bumperFa", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[sub_placeholder]
+    )
+    assert cg._sample_subsection_rgb(sec_placeholder, sub_placeholder, atlases, fm.classify) is None
+    assert (
+        cg.derived_flat_colour(sec_placeholder, sub_placeholder, atlases, outside=True, classifier=fm.classify)
+        == cg.FLAT_DEFAULT
+    )
+
+    # 2. All-NaN UV transform (FM4 unmapped meshes, raw BE 0xFFC00000)
+    nan_tf = (float("nan"),) * 8
+    sub_nan = carbin.SubSection("plastic", 0, 4, nan_tf, [0, 1, 2])
+    sec_nan = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=verts, subsections=[sub_nan])
+    assert cg._sample_subsection_rgb(sec_nan, sub_nan, atlases, fm.classify_cockpit) is None
+    assert cg.derived_flat_colour(sec_nan, sub_nan, atlases) == cg.FLAT_DEFAULT
+
+    # 3. Finite uv_transform that overflows to inf on vertex evaluation, and non-finite uv0
+    overflow_tf = (1e308, 1e308, 1e308, 1e308) * 2
+    sub_ovf = carbin.SubSection("bumperFa_LOD4", 4, 4, overflow_tf, [1, 2, 3])
+    sec_ovf = carbin.Section("bumperFa", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[sub_ovf])
+    assert cg._sample_subsection_rgb(sec_ovf, sub_ovf, atlases, fm.classify) is None
+
+    bad_verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (float("nan"), 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((1.0, 0.0, 0.0), (0.25, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 1.0, 0.0), (0.75, 0.75), (0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    sub_partial = carbin.SubSection("mottled", 0, 4, (0.0, 4.0, 0.0, 4.0) * 2, [0, 1, 2])
+    sec_partial = carbin.Section(
+        "interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=bad_verts, subsections=[sub_partial]
+    )
+    assert cg._sample_subsection_rgb(sec_partial, sub_partial, atlases, fm.classify_cockpit) == (220.0, 40.0, 30.0)

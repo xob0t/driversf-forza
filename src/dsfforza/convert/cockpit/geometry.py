@@ -270,13 +270,15 @@ def _sample_subsection_rgb(
     classifier,
 ) -> tuple[float, float, float] | None:
     """Mean sRGB (0..255) of `sub`'s own Forza atlas texels at triangle corners and
-    centroids (wrapping UVs mod 1 for tiling subsections, clamping [0, 1] otherwise)."""
+    centroids (wrapping UVs mod 1 for tiling subsections, clamping [0, 1] otherwise).
+    Returns None when the subsection has no finite UV mapping (e.g. Turn 10 empty-slot
+    `<section>_LOD<n>` placeholder meshes with m_UVOffsetScale = (FLT_MAX, -inf), or NaN)."""
     from dsfforza.convert import forza_materials as fm
 
     if atlases is None:
         return None
     m = fm.resolve(section, sub, classifier)
-    if m.family is None:
+    if m.family is None or not all(math.isfinite(c) for c in m.uv_transform):
         return None
     try:
         w, h, rgba = atlases.get(m.family)
@@ -293,6 +295,8 @@ def _sample_subsection_rgb(
         uvs = [m.uv(pool[i].uv0) for i in tri]
         centre = (sum(u for u, _ in uvs) / 3.0, sum(v for _, v in uvs) / 3.0)
         for u, v in (*uvs, centre):
+            if not (math.isfinite(u) and math.isfinite(v)):
+                continue
             cu = (u % 1.0) if wrap else min(1.0, max(0.0, u))
             cv = (v % 1.0) if wrap else min(1.0, max(0.0, v))
             x = min(w - 1, max(0, int(cu * w)))
