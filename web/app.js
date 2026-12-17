@@ -479,7 +479,6 @@ function checklistRowMeta(item, res, writable) {
     legacy_layout: "Legacy installation",
     dsfcars_asi: "Car plugin",
     asi_loader: "Ultimate ASI Loader",
-    vc_redist: "Visual C++ (x86)",
     text_runtime: "Lua & INI",
   };
   const name = names[item.id] || item.title;
@@ -541,12 +540,6 @@ function checklistRowMeta(item, res, writable) {
         note: item.status === "warn"
           ? "DLL found, but not recognized as Ultimate ASI Loader — verify it loads plugins\\*.asi or replace it."
           : "Download Win32 Ultimate ASI Loader and copy dinput8.dll into the game folder.",
-        actionLabel: "Download",
-      };
-    case "vc_redist":
-      return {
-        name,
-        note: "DriverNGHook.asi found in plugins\\. Only needed for it — remove DriverNGHook.asi if unused.",
         actionLabel: "Download",
       };
     case "text_runtime": {

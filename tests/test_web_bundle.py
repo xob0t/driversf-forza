@@ -398,11 +398,10 @@ const clean = await checkGameRuntime(makeSource(baseFiles), manifest);
 assert.equal(clean.ok, true);
 assert.deepEqual(clean.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
-// 2. Third-party DriverNGHook.asi present: non-blocking VC++ x86 info row appears.
+// 2. Third-party DriverNGHook.asi present: still no DriverNGHook or VC++ x86 row (dsfcars.asi coexists automatically).
 const withHook = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/DriverNGHook.asi": "MZ" }}), manifest);
 assert.equal(withHook.ok, true);
-assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "vc_redist", "text_runtime"]);
-assert.equal(withHook.items.find((i) => i.id === "vc_redist").status, "info");
+assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
 // 3. Outdated dsfcars.asi (missing lua.bootstrap) and missing loader: no DriverNGHook requirement.
 const outdated = await checkGameRuntime(makeSource({{
