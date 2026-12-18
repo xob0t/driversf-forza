@@ -502,3 +502,110 @@ def test_donor_library_passes_exterior_when_building_sets():
             w10 = donors.window(donors.sets[0])
             assert w10.car == 10
             assert seen_calls == [(10, "parsed:ext_10")]
+
+
+def test_wraparound_aeroscreen_uses_windscreen_slot_before_sideways():
+    """A wraparound glassF/lexanF aeroscreen (like JAG_DType_56) whose projected area is
+    larger along x than z still classifies as ("front", 0) and picks a windscreen donor
+    instead of a side-window donor (#614)."""
+    # Front strip facing +z (0.4 x 0.3 = 0.12 m2) plus a deeper side wrap facing -x
+    # (0.7 x 0.3 = 0.21 m2): _sideways is True, yet SlotMapper knows glassF is windscreen.
+    front_tris = _quad(-0.4, 0.0, 0.5, 0.8, 0.4)
+    side_wrap = [
+        ((-0.4, 0.5, -0.3), (-0.4, 0.5, 0.4), (-0.4, 0.8, 0.4)),
+        ((-0.4, 0.5, -0.3), (-0.4, 0.8, 0.4), (-0.4, 0.8, -0.3)),
+    ]
+    aeroscreen = front_tris + side_wrap
+    assert glass._sideways(aeroscreen)
+
+    front_shard = (((0.18, 0.28, 1.0), (0.16, 0.28, 1.0), (0.18, 0.26, 1.0)), SHARD_UV, (0.5,) * 3)
+    side_crack = (((-0.8, 0.5, 0.0), (-0.8, 0.5, 0.05), (-0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
+    front_donor = _host_window((0, 5), 0.6, 0.3, 1.0, [front_shard])
+    front_donor.car = 205
+    side_donor = _side_window((15, 19), -0.8, -0.3, 0.4, [side_crack], car=186)
+
+    for section in ("glassF", "lexanF"):
+        donors = glass.Donors(windows=[front_donor, side_donor], eye_z=-0.2)
+        g = glass.InteriorGlass(host=donors)
+        for pts in aeroscreen:
+            g.add(section, pts, [(0.0, 0.0, 1.0)] * 3, [0.5] * 3, b"\x00\x05\x00\x01")
+        group = f"{section.lower()}/windscreen"
+        assert g._kind(group) == ("front", 0)
+        assert not g._behind_eye(group)
+        layers = [r for _, r in g.triangles() if r != "surface"]
+        assert layers == ["shard_bright"]
+        assert g.report[group]["donor_car"] == 205
+        assert g.report[group]["surface"] == "surface"
+
+
+def test_wraparound_rear_window_uses_rear_slot_and_is_not_behind_eye():
+    """A wraparound glassR/lexanR rear window whose projected area is larger along x
+    than z stays ("rear", 0) and is never treated as side glass behind the eye (#614)."""
+    rear_tris = _quad(-0.2, 0.2, 0.5, 0.8, -1.0)
+    side_wings = [
+        ((0.2, 0.5, -1.0), (0.2, 0.5, -0.4), (0.2, 0.8, -0.4)),
+        ((0.2, 0.5, -1.0), (0.2, 0.8, -0.4), (0.2, 0.8, -1.0)),
+    ]
+    wrap_rear = rear_tris + side_wings
+    assert glass._sideways(wrap_rear)
+
+    front_dummy = _host_window((0, 5), 1.4, 0.7, 1.0, [])
+    front_dummy.car = 10
+    rear_shard = (((0.18, 0.28, -1.0), (0.16, 0.28, -1.0), (0.18, 0.26, -1.0)), SHARD_UV, (0.5,) * 3)
+    rear_donor = _host_window((0, 22), 0.5, 0.3, -1.0, [rear_shard])
+    rear_donor.car = 10
+    side_crack = (((0.8, 0.5, -0.8), (0.8, 0.5, -0.75), (0.8, 0.505, -0.75)), CRACK_UV, (0.5,) * 3)
+    side_donor = _side_window((10, 13), 0.8, -1.0, -0.4, [side_crack], car=20)
+
+    for section in ("glassR", "lexanR"):
+        donors = glass.Donors(windows=[front_dummy, rear_donor, side_donor], eye_z=0.0)
+        g = glass.InteriorGlass(host=donors)
+        for pts in wrap_rear:
+            g.add(section, pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x16\x00\x01")
+        group = f"{section.lower()}/rear"
+        assert g._kind(group) == ("rear", 0)
+        assert not g._behind_eye(group)
+        layers = [r for _, r in g.triangles() if r != "surface"]
+        assert layers == ["shard_bright"]
+        assert g.report[group]["donor_car"] == 10
+        assert g.report[group]["surface"] == "surface"
+
+
+def test_named_side_roof_and_generic_glass_kind_classification():
+    """Side sections, roof glass, lamp covers, and unnamed/generic sections keep their
+    expected _kind and _behind_eye classification."""
+    g = glass.InteriorGlass(host=glass.Donors(windows=[], eye_z=-0.1))
+    # Named side windows: ahead of eye -> ("side", +/-1), behind eye -> None
+    _add_side(g, "glassLF", 0.8, -0.2, 0.4)
+    _add_side(g, "glassRF", -0.8, -0.2, 0.4)
+    _add_side(g, "glassLR", 0.8, -0.8, -0.3)
+    # Named flat roof glass (glassT): slot side_front, not sideways -> None
+    roof_pts = [
+        ((0.0, 1.2, 0.0), (0.5, 1.2, 0.0), (0.5, 1.2, 0.5)),
+        ((0.0, 1.2, 0.0), (0.5, 1.2, 0.5), (0.0, 1.2, 0.5)),
+    ]
+    for pts in roof_pts:
+        g.add("glassT", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+    # Lamp cover: never takes window layers or behind-eye slot
+    for pts in (((0.7, 0.5, 1.5), (0.7, 0.5, 1.8), (0.7, 0.7, 1.8)),):
+        g.add("glassLHL", pts, [(1.0, 0.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+    # Unnamed / generic section: classified by geometry (facing + position)
+    for pts in _quad(-0.5, 0.5, 0.5, 0.9, 0.8):
+        g.add("window", pts, [(0.0, 0.0, 1.0)] * 3, [0.5] * 3, b"\x00\x05\x00\x01")
+    for pts in _quad(-0.5, 0.5, 0.5, 0.9, -0.9):
+        g.add("window", pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x16\x00\x01")
+    _add_side(g, "window", 0.8, -0.2, 0.4)
+    _add_side(g, "window", -0.8, -0.8, -0.3)
+    for pts in roof_pts:
+        g.add("window", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+
+    assert g._kind("glasslf/side_front") == ("side", 1)
+    assert g._kind("glassrf/side_front") == ("side", -1)
+    assert g._kind("glasslr/side_rear") is None and g._behind_eye("glasslr/side_rear")
+    assert g._kind("glasst/side_front") is None and not g._behind_eye("glasst/side_front")
+    assert g._kind("glasslhl/lamp/l") is None and not g._behind_eye("glasslhl/lamp/l")
+    assert g._kind("window/windscreen") == ("front", 0)
+    assert g._kind("window/rear") == ("rear", 0)
+    assert g._kind("window/side_front/l") == ("side", 1)
+    assert g._kind("window/side_rear/r") is None and g._behind_eye("window/side_rear/r")
+    assert g._kind("window/roof") is None and not g._behind_eye("window/roof")
