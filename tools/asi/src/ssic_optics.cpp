@@ -1,6 +1,6 @@
-// Runtime injection of the 7 custom lamp-optics GPCH shaders (v2 LensMultiply/LensReflect,
-// v3 LampCover, plus v2 compat LampCover for already-installed v2 packages) into
-// dngvehicles.sp's SSIC/MDXN DRSP[0] + DRSP[4]/MDID.
+// Runtime injection of the 5 active custom lamp-optics GPCH shaders
+// (LensMultiply/LensReflect + v3 LampCover) into dngvehicles.sp's SSIC/MDXN
+// DRSP[0] + DRSP[4]/MDID.
 //
 // How Driver.exe 1.04 loads SSIC (confirmed-static):
 //   - FUN_005A11E0 (0x005A12C7..0x005A1355) finds SSIC in dngvehicles.sp's root reader.
@@ -663,6 +663,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
+    SO_CHECK(kLampGpchCount == 5);
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);
@@ -807,22 +808,22 @@ int ssic_optics_selftest()
         memcpy(out_buf + mdxn_en.offset, mdxn_b, mdxn_s);
         return true;
     };
-    uint8_t v_custom[0x400] = {}, v_v2[0x400] = {}, v_v3[0x400] = {}, v_vanilla[0x400] = {};
+    uint8_t v_custom[0x400] = {}, v_retired_v2[0x400] = {}, v_v3[0x400] = {}, v_vanilla[0x400] = {};
     uint32_t vc_sz = 0, v2_sz = 0, v3_sz = 0, vv_sz = 0;
-    const uint64_t v2_cover_uid = 0x00000064F024A014ULL;
+    const uint64_t retired_v2_cover_uid = 0x00000064F024A014ULL;
     const uint64_t v3_cover_uid = 0x00000064F024A024ULL;
-    SO_CHECK(lamp_index_of_uid(v2_cover_uid) >= 0);
+    SO_CHECK(lamp_index_of_uid(retired_v2_cover_uid) < 0);
     SO_CHECK(lamp_index_of_uid(v3_cover_uid) >= 0);
     SO_CHECK(make_vehc(kLampGpchs[0].uid, v_custom, &vc_sz));
-    SO_CHECK(make_vehc(v2_cover_uid, v_v2, &v2_sz));
+    SO_CHECK(make_vehc(retired_v2_cover_uid, v_retired_v2, &v2_sz));
     SO_CHECK(make_vehc(v3_cover_uid, v_v3, &v3_sz));
     SO_CHECK(make_vehc(vanilla_uid, v_vanilla, &vv_sz));
     Source sc = {nullptr, v_custom, vc_sz};
-    Source s2 = {nullptr, v_v2, v2_sz};
+    Source s2 = {nullptr, v_retired_v2, v2_sz};
     Source s3 = {nullptr, v_v3, v3_sz};
     Source sv = {nullptr, v_vanilla, vv_sz};
     SO_CHECK(vehc_uses_lamp_shaders(sc, 0, vc_sz));
-    SO_CHECK(vehc_uses_lamp_shaders(s2, 0, v2_sz));
+    SO_CHECK(!vehc_uses_lamp_shaders(s2, 0, v2_sz));
     SO_CHECK(vehc_uses_lamp_shaders(s3, 0, v3_sz));
     SO_CHECK(!vehc_uses_lamp_shaders(sv, 0, vv_sz));
     SO_CHECK(vehc_uses_lamp_shaders(junk_src, 0, sizeof junk));  // fail-closed

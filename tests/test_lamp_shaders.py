@@ -264,7 +264,8 @@ class TestForzaOpticsMath(unittest.TestCase):
 class TestGpchAndSsicInjection(unittest.TestCase):
     def test_build_gpch_entries_structure(self) -> None:
         entries = ls.build_gpch_entries()
-        self.assertEqual(set(entries), set(ls.ALL_SHADER_UIDS))
+        self.assertEqual(set(entries), set(ls.SHADER_UIDS))
+        self.assertEqual(len(entries), 5)
         for name, (uid, gpch) in entries.items():
             self.assertEqual(len(uid), 8)
             self.assertEqual(gpch.tag, "GPCH")
@@ -276,19 +277,19 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_inject_ssic_gpchs_is_idempotent(self) -> None:
         stream, ssic = _synthetic_ssic()
         added1 = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added1, 7)
+        self.assertEqual(added1, 5)
         drsp0 = ssic.children[0].children[0]
         drsp4 = ssic.children[0].children[4]
         mdid = drsp4.children[0].payload
-        self.assertEqual(len(drsp0.children), 7)
-        self.assertEqual(len(mdid), 8 * 8)  # 1 original + 7 custom (5 v3 + 2 v2 compat)
+        self.assertEqual(len(drsp0.children), 5)
+        self.assertEqual(len(mdid), 6 * 8)  # 1 original + 5 active custom GPCHs
         uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
-        self.assertTrue(uids >= ls.ALL_GPCH_UIDS | ls.V2_COMPAT_COVER_UIDS)
+        self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
 
         added2 = ls.inject_ssic_gpchs(stream, ssic)
         self.assertEqual(added2, 0)
-        self.assertEqual(len(drsp0.children), 7)
-        self.assertEqual(len(drsp4.children[0].payload), 8 * 8)
+        self.assertEqual(len(drsp0.children), 5)
+        self.assertEqual(len(drsp4.children[0].payload), 6 * 8)
 
 
 class TestModlOrderingAndTwins(unittest.TestCase):
@@ -2465,27 +2466,34 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertAlmostEqual(float(m_emit_1.mean()), 4.0, delta=0.15)
         self.assertAlmostEqual(float(np.maximum(m_emit_1 - m_dsf_1, 0.0).mean()), 3.5, delta=0.15)
 
-    def test_dsfcar_retired_rejection_and_v2_v3_asi_coexistence(self) -> None:
-        """P1 #2: Creating/repacking new packages refuses retired v1 & v2 cover UIDs, while
-        existing valid v2 packages and new v3 packages coexist cleanly on the v3 ASI."""
+    def test_asi_and_capabilities_ship_v3_only(self) -> None:
+        """ASI ships only the 5 active GPCHs and advertises archive.lamp_shaders_v3 only."""
+        from dsfforza import REPO
+        from dsfforza.build import dsfcar
+
+        patch_h = (REPO / "tools/asi/src/patch.h").read_text(encoding="utf-8")
+        self.assertNotIn("archive.lamp_shaders_v2", patch_h)
+        self.assertIn("archive.lamp_shaders_v3", patch_h)
+        self.assertNotIn("archive.lamp_shaders_v2", dsfcar.CAPABILITIES)
+        self.assertIn("archive.lamp_shaders_v3", dsfcar.CAPABILITIES)
+        asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
+        self.assertIn("kLampGpchCount = 5", asi_hdr)
+        self.assertNotIn("0x00000064F024A014ULL", asi_hdr)
+        self.assertNotIn("0x00000064F024A015ULL", asi_hdr)
+        self.assertIn("0x00000064F024A024ULL", asi_hdr)
+        self.assertIn("0x00000064F024A025ULL", asi_hdr)
+
+    def test_dsfcar_rejects_retired_v1_and_v2_everywhere(self) -> None:
+        """Retired v1 & unreleased v2 cover UIDs are rejected on write, validate, and read;
+        active v3 packages require archive.lamp_shaders_v3."""
         import json
         import tempfile
         import zipfile
 
         from tests.test_dsfcar import vehc as make_vehc
 
-        from dsfforza import REPO
         from dsfforza.build import car_manager, dsfcar
         from dsfforza.formats.vehicles import VSCT_RECORD
-
-        # v3 ASI advertises BOTH archive.lamp_shaders_v2 and archive.lamp_shaders_v3
-        patch_h = (REPO / "tools/asi/src/patch.h").read_text(encoding="utf-8")
-        self.assertIn("archive.lamp_shaders_v2", patch_h)
-        self.assertIn("archive.lamp_shaders_v3", patch_h)
-        asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
-        self.assertIn("kLampGpchCount = 7", asi_hdr)
-        self.assertIn("0x00000064F024A014ULL", asi_hdr)
-        self.assertIn("0x00000064F024A024ULL", asi_hdr)
 
         def _pkg_car_sp(*gp_uids: bytes) -> bytes:
             marcs = []
@@ -2514,48 +2522,57 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 "images": {},
             }
 
-        # Creating/repacking new packages refuses ALL retired v1 & v2 cover UIDs
+        # ALL retired v1 & unreleased v2 cover UIDs are uniformly rejected everywhere
         for retired_hash in (0xF024A001, 0xF024A004, 0xF024A014, 0xF024A015):
-            uid = struct.pack("<II", retired_hash, 100)
-            car_sp = _pkg_car_sp(uid)
+            car_sp = _pkg_car_sp(struct.pack("<II", retired_hash, 100))
             with self.assertRaises(ValueError):
                 dsfcar._car_sp_uses_lamp_shaders(car_sp)
-            if retired_hash < 0xF024A010:
-                probs = dsfcar.car_sp_problems(car_sp, 1, 266)
-                self.assertTrue(any("retired lamp-optics GPCH" in p for p in probs), probs)
+            probs = dsfcar.car_sp_problems(car_sp, 1, 266)
+            self.assertTrue(any("retired lamp-optics GPCH" in p for p in probs), probs)
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            v1_sp = _pkg_car_sp(struct.pack("<II", 0xF024A004, 100))
             v2_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL_V2)
             v3_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL)
-            # Writing a NEW package from a stale v2 chunk fails loudly
-            with self.assertRaises(ValueError):
-                dsfcar.write(
-                    td_p / "new_from_v2.dsfcar",
-                    _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], v2_sp),
-                    v2_sp,
-                    {},
-                )
-            # Writing a v3 package without archive.lamp_shaders_v3 fails loudly
-            with self.assertRaises(ValueError) as ctx:
-                dsfcar.write(td_p / "bad_v3.dsfcar", _manifest(["archive.packages", "archive.ids"], v3_sp), v3_sp, {})
-            self.assertIn("archive.lamp_shaders_v3", str(ctx.exception))
+            lens_sp = _pkg_car_sp(ls.UID_LENS_MUL)
 
-            # An already-built v2 .dsfcar (declaring archive.lamp_shaders_v2) validates & reads cleanly
-            v2_pkg = td_p / "existing_v2.dsfcar"
-            v2_man = _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v2"], v2_sp)
-            with zipfile.ZipFile(v2_pkg, "w", zipfile.ZIP_STORED) as z:
-                z.writestr(dsfcar.MANIFEST, json.dumps(v2_man))
-                z.writestr(dsfcar.CAR, v2_sp)
-            self.assertEqual(dsfcar.validate(v2_pkg), [])
-            # A v2 .dsfcar missing archive.lamp_shaders_v2 still fails validation
-            v2_bad = td_p / "bad_v2.dsfcar"
-            with zipfile.ZipFile(v2_bad, "w", zipfile.ZIP_STORED) as z:
-                z.writestr(dsfcar.MANIFEST, json.dumps(_manifest(["archive.packages", "archive.ids"], v2_sp)))
-                z.writestr(dsfcar.CAR, v2_sp)
-            self.assertTrue(any("archive.lamp_shaders_v2" in p for p in dsfcar.validate(v2_bad)))
+            # Writing a package with retired v1 or v2 cover UIDs fails loudly
+            for label, bad_sp in (("v1", v1_sp), ("v2", v2_sp)):
+                with self.assertRaises(ValueError, msg=label):
+                    dsfcar.write(
+                        td_p / f"new_from_{label}.dsfcar",
+                        _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], bad_sp),
+                        bad_sp,
+                        {},
+                    )
+            # Writing a v3 or lens-only package without archive.lamp_shaders_v3 fails loudly
+            for label, good_sp in (("v3", v3_sp), ("lens", lens_sp)):
+                with self.assertRaises(ValueError, msg=label) as ctx:
+                    dsfcar.write(
+                        td_p / f"bad_{label}.dsfcar",
+                        _manifest(["archive.packages", "archive.ids"], good_sp),
+                        good_sp,
+                        {},
+                    )
+                self.assertIn("archive.lamp_shaders_v3", str(ctx.exception))
 
-            # A new v3 .dsfcar validates cleanly alongside the existing v2 .dsfcar on a v3 ASI
+            # Validating & reading hand-crafted .dsfcar archives with retired v1 or v2 cover UIDs fails loudly
+            for label, bad_sp, reqs in (
+                ("v1", v1_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"]),
+                ("v2_with_v3_req", v2_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"]),
+                ("v2_with_v2_req", v2_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"]),
+            ):
+                pkg = td_p / f"existing_{label}.dsfcar"
+                with zipfile.ZipFile(pkg, "w", zipfile.ZIP_STORED) as z:
+                    z.writestr(dsfcar.MANIFEST, json.dumps(_manifest(reqs, bad_sp)))
+                    z.writestr(dsfcar.CAR, bad_sp)
+                probs = dsfcar.validate(pkg)
+                self.assertTrue(any("retired lamp-optics GPCH" in p for p in probs), (label, probs))
+                with self.assertRaises(ValueError, msg=label):
+                    dsfcar.read(pkg)
+
+            # A v3 .dsfcar writes, validates, reads, and passes check_plugin on a v3-only ASI
             v3_pkg = dsfcar.write(
                 td_p / "new_v3.dsfcar",
                 _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], v3_sp),
@@ -2563,12 +2580,13 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 {},
             )
             self.assertEqual(dsfcar.validate(v3_pkg), [])
+            _, read_sp, _ = dsfcar.read(v3_pkg)
+            self.assertEqual(read_sp, v3_sp)
             fake_v3_asi = td_p / "dsfcars.asi"
             fake_v3_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages "
-                b"archive.lamp_shaders_v2 archive.lamp_shaders_v3\x00"
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v3\x00"
             )
-            car_manager.check_plugin(fake_v3_asi, dsfcar.requires_of(v2_pkg) | dsfcar.requires_of(v3_pkg), "coexist")
+            car_manager.check_plugin(fake_v3_asi, dsfcar.requires_of(v3_pkg), "v3_only")
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ SUFFIX = ".dsfcar"
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
 # "archive.lamp_shaders_v3": runtime injection of v3 lamp-optics GPCHs into SSIC
-# (tools/asi/src/ssic_optics.cpp): v2 LensMultiply/LensReflect (0xF024A011..0xF024A013) plus v3
+# (tools/asi/src/ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013) plus v3
 # LampCover (0xF024A024..0xF024A025) with DynamicEnvLightmapDampner and Forza sqrt-RT HDR cover
 # emission compositing (g_texCoverEmitMap).
 CAPABILITIES = {
@@ -100,7 +100,6 @@ CAPABILITIES = {
     "archive.gui_pictures",
     "locale.strings",
     "hud.fonts",
-    "archive.lamp_shaders_v2",
     "archive.lamp_shaders_v3",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
@@ -333,7 +332,7 @@ def write(out: Path, manifest: dict, car_sp: bytes, images: dict[str, bytes]) ->
     manifest["car"]["sha256"] = sha256(car_sp)
     manifest["images"] = {k: v for k, v in IMAGE_MEMBERS.items() if v in images}
     problems = manifest_problems(manifest)
-    problems += _lamp_shader_problems(car_sp, manifest.get("requires"), allow_v2_compat=False)
+    problems += _lamp_shader_problems(car_sp, manifest.get("requires"))
     if problems:
         raise ValueError("; ".join(problems))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -395,7 +394,7 @@ def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict) -> li
         mid = car.get("model_id") if _is_int(car.get("model_id")) else None
         host = car.get("host") if _is_int(car.get("host")) else None
         out += car_sp_problems(data, mid, host)
-    out += _lamp_shader_problems(data, manifest.get("requires"), include_retired=False)
+    out += _lamp_shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict))
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in names]
@@ -538,57 +537,28 @@ def _car_sp_lamp_shader_uids(car_sp: bytes) -> set[bytes]:
     return found
 
 
-def _lamp_shader_problems(
-    car_sp: bytes, requires=None, *, include_retired: bool = True, allow_v2_compat: bool = True
-) -> list[str]:
+def _lamp_shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = True) -> list[str]:
     """Validate custom FORZA_* lamp-optics GPCH UIDs in `car_sp`.
 
-    - Retired v1 UIDs (0xF024A001..05) are always rejected.
-    - When `allow_v2_compat=False` (creating/repacking a new package via `write()`), v2 cover
-      UIDs (0xF024A014..15) are also rejected so stale pre-v3 builds cannot be repacked.
-    - When `allow_v2_compat=True` (`validate()` / `read()` of existing packages), v2 packages
-      (0xF024A014..15) are valid if `manifest.requires` declares `archive.lamp_shaders_v2` (and
-      does not mix v3 cover UIDs), since dsfcars.asi v3 retains v2 LampCover GPCHs for runtime
-      backward compatibility alongside v3.
-    - Active v3 cover UIDs (0xF024A024..25) require `archive.lamp_shaders_v3`.
-    - Shared lens-only UIDs (0xF024A011..13) require `archive.lamp_shaders_v2` or `archive.lamp_shaders_v3`.
+    - Retired v1 (0xF024A001..05) and v2 cover (0xF024A014..15) UIDs are always rejected.
+    - Active lamp-optics GPCH UIDs (0xF024A011..13, 0xF024A024..25) require
+      `archive.lamp_shaders_v3` in `manifest.requires`.
     """
     from dsfforza.convert import lamp_shaders
 
     uids = _car_sp_lamp_shader_uids(car_sp)
     out: list[str] = []
     if include_retired:
-        retired_set = lamp_shaders.RETIRED_V1_UIDS if allow_v2_compat else lamp_shaders.RETIRED_GPCH_UIDS
-        retired = sorted(uids & retired_set)
+        retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
         if retired:
             out.append(
                 f"{CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
                 "rebuild the car before packaging"
             )
-    has_v2_cov = bool(uids & lamp_shaders.V2_COMPAT_COVER_UIDS)
-    has_v3_cov = bool(uids & lamp_shaders.V3_COVER_UIDS)
-    has_shared = bool(uids & lamp_shaders.SHARED_LENS_UIDS)
-    if has_v2_cov and has_v3_cov:
-        out.append(f"{CAR}: mixes v2 and v3 FORZA_LampCover GPCH UIDs; rebuild the car cleanly")
-    if requires is None:
-        return out
-    req = set(requires) if isinstance(requires, list) else set()
-    if has_v3_cov and "archive.lamp_shaders_v3" not in req:
-        out.append(f"{CAR}: uses v3 lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v3'")
-    elif has_v2_cov and allow_v2_compat and "archive.lamp_shaders_v2" not in req:
-        out.append(f"{CAR}: uses v2 lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v2'")
-    elif has_shared and not (
-        req
-        & ({"archive.lamp_shaders_v2", "archive.lamp_shaders_v3"} if allow_v2_compat else {"archive.lamp_shaders_v3"})
-    ):
-        out.append(
-            f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks "
-            + (
-                "'archive.lamp_shaders_v3' (or 'archive.lamp_shaders_v2')"
-                if allow_v2_compat
-                else "'archive.lamp_shaders_v3'"
-            )
-        )
+    if requires is not None and (uids & lamp_shaders.ALL_GPCH_UIDS):
+        req = set(requires) if isinstance(requires, list) else set()
+        if "archive.lamp_shaders_v3" not in req:
+            out.append(f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v3'")
     return out
 
 
