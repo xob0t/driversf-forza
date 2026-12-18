@@ -11,9 +11,10 @@ src/dsfforza/build/dsfcar.py) in the game folder, for dsfcars.asi [archive] pack
 
 What it owns, all under the game folder (no game file is written):
 
-    dsfcars\\cars\\manager.json       its state: the key -> model ID map and the installed cars
+    dsfcars\\cars\\manager.json       its state: the key -> model ID map, the installed cars
                                      (what the manager owns of each: ID, version, enabled, the
                                      installed car.sp's SHA-256; the rest is the car's car.json)
+                                     and a compact per-car resource/part UID cache ("uids")
     dsfcars\\cars\\cars.txt           the plugin's list, "id path" per enabled car
     dsfcars\\cars\\<key>\\            one car: the package's car.sp, manifest and images as they
                                      are (car.sp, car.json, *.png, *.dds). car.sp holds its
@@ -35,11 +36,17 @@ cars then come back as packages on the IDs their save flags are for.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
+import io
 import json
+import os
 import re
 import shutil
+import struct
 import sys
+import time
+import zlib
 from copy import deepcopy
 from pathlib import Path
 
@@ -53,6 +60,9 @@ LIST = "cars.txt"
 LUA = Path("Common") / "UserLuaScripts" / "dsfcars" / "packages.lua"
 PORTED = Path("Common") / "UserLuaScripts" / "dsfcars" / "ported.lua"
 ARCHIVE = Path("Install") / "dngvehicles.sp"
+ARCHIVE_UID_CACHE_ENV = "DSFFORZA_ARCHIVE_UID_CACHE"
+ARCHIVE_UID_CACHE_MAX = 8  # LRU entries kept in the on-disk archive UID cache
+_ARCHIVE_UIDS_CACHE: dict[tuple[str, int, int], frozenset[bytes]] = {}
 MAX_BASE_ID = dsfcar.MAX_BASE_ID
 PLUGIN = Path("plugins") / "dsfcars.asi"
 # The plugin's capability marker (tools/asi/src/patch.h DSF_CAPABILITIES_MARKER): then
@@ -151,6 +161,195 @@ def archive_ids(archive: Path) -> set[int]:
     return {spool_id for spool_id, _, kind in records if kind == 0}
 
 
+def _encode_uids(uids: set[bytes] | frozenset[bytes]) -> str:
+    """Compact deterministic encoding of 8-byte UIDs for JSON caches (empty -> '')."""
+    if not uids:
+        return ""
+    return base64.b64encode(zlib.compress(b"".join(sorted(uids)), level=1)).decode("ascii")
+
+
+def _decode_uids(text: object) -> frozenset[bytes] | None:
+    """Inverse of _encode_uids; None when the cached value is malformed."""
+    if not isinstance(text, str):
+        return None
+    if not text:
+        return frozenset()
+    try:
+        raw = zlib.decompress(base64.b64decode(text.encode("ascii"), validate=True))
+    except (ValueError, zlib.error):
+        return None
+    if len(raw) % 8 != 0:
+        return None
+    return frozenset(raw[i : i + 8] for i in range(0, len(raw), 8))
+
+
+def _modl_uids(data: bytes) -> set[bytes]:
+    """MODL part UIDs (clone_vehicle.part_uids / upvh.modl_part_uids), bounds-checked."""
+    if len(data) < 4:
+        return set()
+    count = struct.unpack_from("<I", data)[0]
+    if count == 0 or 0x10 + count * 0x60 > len(data):
+        return set()
+    return {data[0x10 + p * 0x60 + 0x40 : 0x10 + p * 0x60 + 0x48] for p in range(count)}
+
+
+def _drsp_defined_uids(stream, drsp_entries) -> set[bytes]:
+    """Resource UIDs (SBMC/VXCK/IXCK/TEXC/MACO) defined in one DRSP's depth-0 entries."""
+    from dsfforza.formats import chnk, upvh
+
+    targets = sorted(
+        (
+            (c.offset, min(c.size, 512), c.size, upvh._UID_HEADER_BYTES[c.tag], upvh._UID_HEADER[c.tag])
+            for c in drsp_entries
+            if c.tag in upvh._UID_HEADER
+        ),
+        key=lambda item: item[0],
+    )
+    out: set[bytes] = set()
+    i, n_t = 0, len(targets)
+    while i < n_t:
+        span_start = targets[i][0]
+        span_end = span_start + targets[i][1]
+        j = i + 1
+        while j < n_t:
+            nxt_off, nxt_len = targets[j][0], targets[j][1]
+            nxt_end = nxt_off + nxt_len
+            if nxt_off - span_end <= 4096 and nxt_end - span_start <= 131072:
+                span_end = max(span_end, nxt_end)
+                j += 1
+            else:
+                break
+        stream.seek(span_start)
+        buf = stream.read(span_end - span_start)
+        for k in range(i, j):
+            off, _rlen, res_size, want_b, want_s = targets[k]
+            uid = upvh._extract_child_uid_from_buf(buf, off - span_start, want_b, res_size)
+            if uid is None:
+                sub = next((e for e in chnk.read_chunk(stream, off, depth=0).entries if e.tag == want_s), None)
+                if sub is not None and sub.size >= 8:
+                    uid = chnk.leaf_bytes(stream, sub)[:8]
+            if uid is not None and len(uid) == 8:
+                out.add(uid)
+        i = j
+    return out
+
+
+def _vehc_defined_uids(stream, vehc) -> set[bytes]:
+    """All resource (DRSP) and MODL part UIDs defined by one depth-0 VEHC entry."""
+    from dsfforza.formats import chnk
+
+    out: set[bytes] = set()
+    top = chnk.read_chunk(stream, vehc.offset, depth=0).entries
+    for entry in top:
+        if entry.tag == "NONR":
+            for child in chnk.read_chunk(stream, entry.offset, depth=0).entries:
+                if child.tag == "MODL":
+                    out |= _modl_uids(chnk.leaf_bytes(stream, child))
+        elif entry.tag == "MDXN":
+            for child in chnk.read_chunk(stream, entry.offset, depth=0).entries:
+                if child.tag == "DRSP":
+                    out |= _drsp_defined_uids(stream, chnk.read_chunk(stream, child.offset, depth=0).entries)
+    return out
+
+
+def _stream_defined_uids(stream) -> frozenset[bytes]:
+    """All resource and MODL part UIDs defined across every VEHC root entry in `stream`."""
+    from dsfforza.formats import chnk
+
+    root = chnk.read_chunk(stream, 0, depth=0)
+    uids: set[bytes] = set()
+    for entry in root.entries:
+        if entry.tag == "VEHC":
+            uids |= _vehc_defined_uids(stream, entry)
+    return frozenset(uids)
+
+
+def sp_uids(source: bytes | Path) -> frozenset[bytes]:
+    """All resource and MODL part UIDs defined by a car.sp (bytes or file path),
+    matching port_car.uid_clashes (clone_vehicle.defined_uids + part_uids)."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return _stream_defined_uids(io.BytesIO(source))
+    with Path(source).open("rb") as stream:
+        return _stream_defined_uids(stream)
+
+
+def _archive_uid_cache_path() -> Path | None:
+    """On-disk archive UID cache path (outside the game folder), or None when disabled."""
+    env = os.environ.get(ARCHIVE_UID_CACHE_ENV)
+    if env is not None:
+        return None if env.strip().lower() in ("off", "0", "") else Path(env)
+    base = os.environ.get("LOCALAPPDATA") or (Path.home() / ".cache")
+    return Path(base) / "dsfforza" / "archive-uids.json"
+
+
+def _read_archive_uid_cache(resolved: str, size: int, mtime_ns: int) -> frozenset[bytes] | None:
+    path = _archive_uid_cache_path()
+    if path is None or not path.is_file():
+        return None
+    raw = _fs.read_json(path)
+    if not isinstance(raw, dict) or raw.get("format") != 1:
+        return None
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    item = entries.get(resolved)
+    if not isinstance(item, dict) or item.get("size") != size or item.get("mtime_ns") != mtime_ns:
+        return None
+    return _decode_uids(item.get("data"))
+
+
+def _write_archive_uid_cache(resolved: str, size: int, mtime_ns: int, uids: frozenset[bytes]) -> None:
+    path = _archive_uid_cache_path()
+    if path is None or not uids:
+        return
+    raw = _fs.read_json(path) if path.is_file() else None
+    entries = dict(raw["entries"]) if isinstance(raw, dict) and isinstance(raw.get("entries"), dict) else {}
+    entries[resolved] = {"size": size, "mtime_ns": mtime_ns, "data": _encode_uids(uids), "used": time.time()}
+    if len(entries) > ARCHIVE_UID_CACHE_MAX:
+        keep = sorted(
+            entries.items(),
+            key=lambda kv: kv[1].get("used", 0) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )[:ARCHIVE_UID_CACHE_MAX]
+        entries = dict(keep)
+    with contextlib.suppress(OSError):
+        _fs.write_atomic(path, json.dumps({"format": 1, "entries": entries}, sort_keys=True), keep_if_locked=True)
+
+
+def archive_uids(archive: Path) -> frozenset[bytes]:
+    """All resource and MODL part UIDs defined by a vehicle archive's VEHCs; empty when absent.
+
+    Cached in memory and on disk (keyed by resolved path, size and mtime_ns) so reading the
+    483 MB vanilla or 3.4 GB merged archive happens once per archive version, not per car.
+    """
+    if not archive.exists():
+        return frozenset()
+    st = archive.stat()
+    resolved = os.path.normcase(str(archive.resolve()))
+    mem_key = (resolved, st.st_size, st.st_mtime_ns)
+    cached = _ARCHIVE_UIDS_CACHE.get(mem_key)
+    if cached is not None:
+        return cached
+    disk_uids = _read_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns)
+    if disk_uids is not None:
+        if len(_ARCHIVE_UIDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
+            _ARCHIVE_UIDS_CACHE.clear()
+        _ARCHIVE_UIDS_CACHE[mem_key] = disk_uids
+        return disk_uids
+    with archive.open("rb") as stream:
+        uids = _stream_defined_uids(stream)
+    if len(_ARCHIVE_UIDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
+        _ARCHIVE_UIDS_CACHE.clear()
+    _ARCHIVE_UIDS_CACHE[mem_key] = uids
+    _write_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns, uids)
+    return uids
+
+
+def _format_uid_sample(uids: list[str], limit: int = 3) -> str:
+    sample = ", ".join(uids[:limit])
+    return f"{len(uids)} UID(s), e.g. {sample}"
+
+
 _PORTED_ROW = re.compile(r'\[(\d+)\]\s*=\s*\{[^}]*?media\s*=\s*"([^"]+)"[^}]*?game\s*=\s*"([^"]*)"')
 
 
@@ -193,6 +392,8 @@ class Manager:
         self.defer_gui = False  # batch(): the GUI copies are made once, at its end
         self.log = log
         self._manifests: dict[str, dict | None] = {}  # key -> its car.json, read once
+        self._car_uids: dict[str, tuple[str | None, frozenset[bytes]]] = {}
+        self._uid_owners: dict[bytes, set[str]] | None = None
         path = self.cars_dir / STATE
         if path.exists():
             self.state = json.loads(path.read_text(encoding="utf-8"))
@@ -258,6 +459,110 @@ class Manager:
     def sp_path(self, key: str) -> Path:
         """The installed form, in the car's folder under the package's name for it."""
         return self.cars_dir / key / dsfcar.CAR
+
+    def car_uids(
+        self,
+        key: str,
+        *,
+        expected_sha: str | None = None,
+        warn_missing: bool = False,
+    ) -> frozenset[bytes] | None:
+        """Defined resource and MODL part UIDs of an installed car, reading the manager.json
+        cache when its sha256 matches and falling back to car.sp on disk for older states.
+        Returns None when uncached and car.sp is absent (e.g. Web Builder staging)."""
+        car = self.state["cars"].get(key)
+        if not isinstance(car, dict):
+            return None
+        want_sha = expected_sha if expected_sha is not None else car.get("sha256")
+        mem = self.__dict__.setdefault("_car_uids", {})
+        hit = mem.get(key)
+        if hit is not None and hit[0] == want_sha:
+            return hit[1]
+        cached_map = self.state.get("uids")
+        if isinstance(cached_map, dict):
+            entry = cached_map.get(key)
+            if isinstance(entry, dict) and entry.get("sha256") == want_sha:
+                decoded = _decode_uids(entry.get("data"))
+                if decoded is not None:
+                    mem[key] = (want_sha, decoded)
+                    return decoded
+        sp = self.sp_path(key)
+        if not sp.is_file():
+            if warn_missing:
+                self.log(f"{key}: no cached UIDs and {sp} is missing; skipped in UID clash check")
+            return None
+        try:
+            uids = sp_uids(sp)
+        except (OSError, ValueError, struct.error):
+            return None
+        mem[key] = (want_sha, uids)
+        return uids
+
+    def _uid_owner_index(self) -> dict[bytes, set[str]]:
+        """Lazy reverse index {uid_bytes: {installed keys}} across installed cars."""
+        owners: dict[bytes, set[str]] | None = self.__dict__.get("_uid_owners")
+        if owners is not None:
+            return owners
+        owners = {}
+        for key in sorted(self.state["cars"]):
+            uids = self.car_uids(key, warn_missing=True)
+            if uids:
+                for u in uids:
+                    owners.setdefault(u, set()).add(key)
+        self._uid_owners = owners
+        return owners
+
+    def _drop_key_from_uid_index(self, key: str) -> None:
+        owners: dict[bytes, set[str]] | None = self.__dict__.get("_uid_owners")
+        if owners is None:
+            return
+        prev = self.__dict__.get("_car_uids", {}).get(key)
+        if prev is None:
+            self._uid_owners = None
+            return
+        for u in prev[1]:
+            bucket = owners.get(u)
+            if bucket is not None:
+                bucket.discard(key)
+                if not bucket:
+                    del owners[u]
+
+    def _set_cached_uids(self, key: str, sha: str, uids: frozenset[bytes]) -> None:
+        self._drop_key_from_uid_index(key)
+        self.__dict__.setdefault("_car_uids", {})[key] = (sha, uids)
+        owners: dict[bytes, set[str]] | None = self.__dict__.get("_uid_owners")
+        if owners is not None:
+            for u in uids:
+                owners.setdefault(u, set()).add(key)
+
+    def _invalidate_uid_cache(self, key: str, *, reset_index: bool = False) -> None:
+        if reset_index:
+            self._uid_owners = None
+        else:
+            self._drop_key_from_uid_index(key)
+        self.__dict__.get("_car_uids", {}).pop(key, None)
+
+    def _check_uid_clashes(self, key: str, uids: frozenset[bytes]) -> None:
+        """Refuse installing `key` when any resource or MODL part UID it defines clashes with
+        the base vehicle archive or another installed package (same-key upgrades are allowed).
+        Never bypassed by --force because colliding UIDs corrupt Driver.exe's global tables."""
+        if not uids:
+            return
+        parts: list[str] = []
+        arch_shared = sorted(u.hex() for u in (uids & archive_uids(self.archive)))
+        if arch_shared:
+            parts.append(f"{self.archive} ({_format_uid_sample(arch_shared)})")
+        by_car: dict[str, list[str]] = {}
+        owners = self._uid_owner_index()
+        for u in uids:
+            for other in owners.get(u, ()):
+                if other != key:
+                    by_car.setdefault(other, []).append(u.hex())
+        for other, shared in sorted(by_car.items()):
+            shared.sort()
+            parts.append(f"{other} ({_format_uid_sample(shared)})")
+        if parts:
+            raise SystemExit(f"{key}: resource/part UID clash with {'; '.join(parts)}; not installed")
 
     def listed(self) -> dict[int, str]:
         """{ID: path} the plugin's list should hold: the enabled packages, less those without a
@@ -376,7 +681,11 @@ class Manager:
     # --- commands ---
 
     def install(self, package: Path, *, force: bool = False) -> str:
-        """Install or upgrade one package; returns its key."""
+        """Install or upgrade one package; returns its key.
+
+        `force` allows downgrading over a newer installed version; it never bypasses plugin,
+        case-folded key, model-ID or resource/part UID clash refusals.
+        """
         manifest, car_sp, images = dsfcar.read(package)
         key = manifest["key"]
         self.require_plugin(manifest["requires"], key)
@@ -387,6 +696,8 @@ class Manager:
         old_builder = self.builder(key) if old else None
         if old and old["version"] > manifest["version"] and not force:
             raise SystemExit(f"{key}: version {old['version']} is installed, the package is {manifest['version']}")
+        uids = sp_uids(car_sp)
+        self._check_uid_clashes(key, uids)
         new_key = key not in self.state["ids"]
         model_id = self.allocate(key)
         if model_id in archive_ids(self.archive):
@@ -400,7 +711,7 @@ class Manager:
             "sha256": "",
         }
         try:
-            self._commit(key, manifest, car_sp, images, entry, old)
+            self._commit(key, manifest, car_sp, images, entry, old, uids=uids)
         except BaseException:
             if new_key:
                 self.state["ids"].pop(key, None)
@@ -418,7 +729,17 @@ class Manager:
         self.log(f"{key}: {how} as ID {model_id} ({manifest['names']['display']})")
         return key
 
-    def _commit(self, key: str, manifest: dict, car_sp: bytes, images: dict, entry: dict, old: dict | None) -> None:
+    def _commit(
+        self,
+        key: str,
+        manifest: dict,
+        car_sp: bytes,
+        images: dict,
+        entry: dict,
+        old: dict | None,
+        *,
+        uids: frozenset[bytes] | None = None,
+    ) -> None:
         """Stage the car's folder next to the installed one (<key>.new), then swap it in and
         save the state; on any failure the installed folder and state are put back."""
         folder = self.cars_dir / key
@@ -428,9 +749,13 @@ class Manager:
         shutil.rmtree(backup, ignore_errors=True)
         shutil.rmtree(staged, ignore_errors=True)
         staged.mkdir(parents=True)
+        had_uids = "uids" in self.state
+        old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
         try:
             self._stage(staged, manifest, car_sp, images)
             entry["sha256"] = dsfcar.sha256(car_sp)
+            car_uids = sp_uids(car_sp) if uids is None else uids
+            new_uids = {"sha256": entry["sha256"], "data": _encode_uids(car_uids)}
         except BaseException:
             shutil.rmtree(staged, ignore_errors=True)
             raise
@@ -441,7 +766,9 @@ class Manager:
                 moved = True
             staged.replace(folder)
             self.state["cars"][key] = entry
+            self.state.setdefault("uids", {})[key] = new_uids
             self._manifests[key] = manifest
+            self._set_cached_uids(key, entry["sha256"], car_uids)
             self.save()
         except BaseException:
             # The new folder goes if it got in place; the old one comes back.
@@ -455,6 +782,13 @@ class Manager:
                 self.state["cars"][key] = old
             else:
                 self.state["cars"].pop(key, None)
+            if old_uids is not None:
+                self.state.setdefault("uids", {})[key] = old_uids
+            elif isinstance(self.state.get("uids"), dict):
+                self.state["uids"].pop(key, None)
+                if not self.state["uids"] and not had_uids:
+                    del self.state["uids"]
+            self._invalidate_uid_cache(key, reset_index=True)
             self.save()
             raise
         shutil.rmtree(backup, ignore_errors=True)
@@ -497,10 +831,18 @@ class Manager:
         folder.replace(gone)
         return gone
 
+    def _drop_state_uids(self, key: str) -> None:
+        if isinstance(self.state.get("uids"), dict):
+            self.state["uids"].pop(key, None)
+            if not self.state["uids"]:
+                del self.state["uids"]
+        self._invalidate_uid_cache(key)
+
     def remove(self, key: str) -> None:
         car = self._car(key)
         gone = self._set_aside(key)
         del self.state["cars"][key]
+        self._drop_state_uids(key)
         self.save()
         if gone:
             shutil.rmtree(gone)
@@ -519,6 +861,7 @@ class Manager:
             for key in list(self.state["cars"]):
                 set_aside.append(self._set_aside(key))
                 del self.state["cars"][key]
+                self._drop_state_uids(key)
         except BaseException:
             self.save()  # the cars still in place stay installed and listed
             raise
@@ -621,6 +964,39 @@ class Manager:
         m = self.manifest(key) or {}
         return {m.get("car", {}).get("sha256"), self.state["cars"][key]["sha256"]} - {None}
 
+    def _verify_uid_clashes(self, sp_hashes: dict[str, str]) -> list[str]:
+        """UID clashes across installed packages and against the base vehicle archive."""
+        if not sp_hashes:
+            return []
+        per_car: dict[str, frozenset[bytes]] = {}
+        for key in sorted(sp_hashes):
+            uids = self.car_uids(key, expected_sha=sp_hashes[key])
+            if uids:
+                per_car[key] = uids
+        if not per_car:
+            return []
+        out: list[str] = []
+        arch_uids = archive_uids(self.archive)
+        owners: dict[bytes, list[str]] = {}
+        for key, uids in per_car.items():
+            if arch_uids:
+                shared = sorted(u.hex() for u in (uids & arch_uids))
+                if shared:
+                    out.append(f"{key}: resource/part UID clash with {self.archive} ({_format_uid_sample(shared)})")
+            for u in uids:
+                owners.setdefault(u, []).append(key)
+        pairs: dict[tuple[str, str], list[str]] = {}
+        for u, keys in owners.items():
+            if len(keys) > 1:
+                hx = u.hex()
+                for i, ka in enumerate(keys):
+                    for kb in keys[i + 1 :]:
+                        pairs.setdefault((ka, kb), []).append(hx)
+        for (ka, kb), shared in sorted(pairs.items()):
+            shared.sort()
+            out.append(f"{ka}: resource/part UID clash with {kb} ({_format_uid_sample(shared)})")
+        return out
+
     def verify(self) -> list[str]:
         """What is wrong with the installed packages (empty: all is well)."""
         out = []
@@ -632,16 +1008,21 @@ class Manager:
                 parts = line.split(maxsplit=1)
                 if parts and parts[0].isdigit() and len(parts) == 2:
                     listed[int(parts[0])] = parts[1].strip()
+        sp_hashes: dict[str, str] = {}
         for key, car in self.state["cars"].items():
             sp = self.sp_path(key)
             if not sp.exists():
                 out.append(f"{key}: {sp} is missing")
-            elif _fs.sha256_file(sp) not in self.good_sha256(key):
-                out.append(f"{key}: {sp} is not the package's car.sp (changed since it was installed)")
+            else:
+                digest = _fs.sha256_file(sp)
+                sp_hashes[key] = digest
+                if digest not in self.good_sha256(key):
+                    out.append(f"{key}: {sp} is not the package's car.sp (changed since it was installed)")
             if self.manifest(key) is None:
                 out.append(f"{key}: {self.cars_dir / key / dsfcar.MANIFEST} is missing or not JSON (left out)")
             if car["id"] in in_archive:
                 out.append(f"{key}: ID {car['id']} is in {self.archive} now (the plugin leaves the package out)")
+        out += self._verify_uid_clashes(sp_hashes)
         expected = self.listed()
         for i in sorted(set(expected) | set(listed)):
             if expected.get(i) != listed.get(i):
