@@ -158,10 +158,37 @@ def _needle_vertex(pos, uv, gauge_id: int, normal, stride: int = 20, comp: int =
 # TODO(fit, #507): MDXN budget cap (0/703 cars exceed 6 on cockpit outside sections alone;
 # 3 exceed 6 with shell sections included); no hard DSF material-count limit decoded.
 COCKPIT_GLOSS_MATERIALS = 6
-# Vertex-cluster cells (m) tried in turn until the interior MDXN fits.
+# Vertex-cluster cells (m) tried in turn until the interior MDXN and VEHC read size fit.
 DECIMATE_LADDER = (0.0, 0.004, 0.007, 0.01, 0.015, 0.02, 0.03)
-# Largest vanilla interior MDXN (Sports Coupe 10); port_car enforces the same.
+# Largest vanilla interior MDXN (Sports Coupe 10); port_car enforces the same unless --mdxn-limit raises it.
 INTERIOR_MDXN_LIMIT = 0x12D000
+# Driver.exe static spool read buffer (FUN_008FC910, 0x008FC92B, CMP ESI, 0x280000;
+# research/spool-limits.md, "Shared spool read buffer"): port_car.check_entry rejects a VEHC
+# whose FUN_008FB720 read size exceeds this.
+STATIC_READ_BUFFER = 0x280000
+
+
+def vehc_read_size(vehc) -> int:
+    """Spool read size Driver.exe FUN_008FB720 computes for a VEHC entry
+    (research/spool-limits.md, 'Shared spool read buffer'):
+    align(align(total + align4(name_len), 1 << align_log2), 0x800)."""
+    from dsfforza.formats.chnk import layout
+
+    total = layout(vehc.children)[0]
+    name = -(-len(vehc.name_raw) // 4) * 4
+    align = 1 << vehc.align_log2
+    return -(-(-(-(total + name) // align) * align) // 0x800) * 0x800
+
+
+def _interior_over(mdxn_size: int, read_size: int, opts: CockpitOptions) -> list[str]:
+    """Size checks for one convert_interior ladder attempt: MDXN against opts.mdxn_limit
+    and the kind-1 VEHC spool read size against opts.read_limit (port_car.check_entry)."""
+    over = []
+    if mdxn_size > opts.mdxn_limit:
+        over.append(f"MDXN {mdxn_size:#x} > {opts.mdxn_limit:#x}")
+    if opts.read_limit is not None and read_size > opts.read_limit:
+        over.append(f"VEHC read {read_size:#x} > {opts.read_limit:#x}")
+    return over
 
 
 @dataclass
@@ -196,6 +223,7 @@ class CockpitOptions:
     cull: bool = True  # drop triangles never seen from the head
     cull_resolution: int = 256  # cube-map face size for the visibility pass
     mdxn_limit: int = INTERIOR_MDXN_LIMIT
+    read_limit: int | None = STATIC_READ_BUFFER
 
 
 class CockpitBinding:
@@ -433,8 +461,9 @@ def convert_interior(
     headlights; triangles never seen from the head (cube-map visibility from
     the eye and 8 cm either side, glass transparent) are dropped. The outer
     body from the main carbin at `shell_lod` fills the window views. If the
-    MDXN is over `mdxn_limit`, the cockpit is vertex-clustered with growing
-    cells (DECIMATE_LADDER), then the shell drops to its coarsest LOD.
+    MDXN is over `mdxn_limit` or the kind-1 VEHC spool read size is over
+    `read_limit`, the cockpit is vertex-clustered with growing cells
+    (DECIMATE_LADDER), then the shell drops to its coarsest LOD.
     lights_template: (Lights MACO, its texture UID) of the car (forza2dsf.lights_template):
     the outside parts the cockpit holds then take Forza's specular and reflection from
     copies of it, as on the exterior; None: no gloss.
@@ -755,15 +784,17 @@ def convert_interior(
             part_lods[mats.cabin_part][INTERIOR_MASK] = cabin + needle_subs
         modl.payload = forza2dsf.rebuild_modl(host_modl, part_lods)
         size = entry_size(mdxn)
-        attempts.append({"decimate": cell, "shell_lod": lod if shell else None, "mdxn": size})
+        read_size = vehc_read_size(interior)
+        over = _interior_over(size, read_size, opts)
+        attempts.append({"decimate": cell, "shell_lod": lod if shell else None, "mdxn": size, "vehc_read": read_size})
         vertex_bytes = sum(len(b) for b in builder.buffers.values())
         log(
             f"interior entry: {len(builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
             f"sections at LOD {lod}, {len(needle_subs)} needles), {vertex_bytes // 1024} KiB vertices, "
-            f"{len(builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {size:#x}"
-            + ("" if size <= opts.mdxn_limit else f" > {opts.mdxn_limit:#x}, retrying")
+            f"{len(builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {size:#x}, "
+            f"VEHC read {read_size:#x}" + (f" ({'; '.join(over)}, retrying)" if over else "")
         )
-        if size <= opts.mdxn_limit:
+        if not over:
             break
     child(texc, "DXTC").payload = t.dds(template=host_dds)
     if chase is not None:
