@@ -712,6 +712,7 @@ class CoverSpec:
     spec_rgb_lin: tuple[float, float, float] = (1.0, 1.0, 1.0)
     env_dampner: float = 0.0
     is_rear: bool = False
+    behind_lens: bool = False
 
 
 def lens_mul_spec(technique: str, settings: dict[str, dict[str, object]]) -> LensMulSpec:
@@ -827,6 +828,9 @@ COVER_EXTRA_GLOW_DEFAULTS: dict[str, tuple[str, float, float]] = {
     "lights_gls_indicator_left": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
     "lights_gls_indicator_right": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
 }
+
+# Forza rear emitting techniques that contribute emission behind FORZA_LampCover.
+COVER_EMIT_TECHNIQUES: frozenset[str] = frozenset(REAR_GLOW_DEFAULTS) | frozenset(COVER_EXTRA_GLOW_DEFAULTS)
 
 
 def rear_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> float | None:
