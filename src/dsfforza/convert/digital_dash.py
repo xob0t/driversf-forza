@@ -68,6 +68,7 @@ class Quad:
     uvs: list  # a (u, v) texture coordinate per corner
     slot: tuple  # (id, comp)
     tris: list | None = None  # triangles over the corners; None: the quad's two
+    single_sided: bool = False  # True when tris are already oriented towards the eye
 
     def triangles(self) -> list:
         return self.tris if self.tris is not None else [(0, 1, 2), (0, 2, 3)]
@@ -189,19 +190,39 @@ def vanilla_material(stream):
 
 
 def vertices(plan: DigitalPlan, place, stride: int) -> tuple[list[bytes], list[tuple[int, int, int]]]:
-    """Needle-layout vertices and double-sided triangles for the plan's quads."""
+    """Needle-layout vertices (deduplicated) and triangles for the plan's quads.
+
+    Quads marked `single_sided` are already oriented towards the eye (matching
+    VANILLA_MATERIAL's `rs_cullmode = 1`, D3DCULL_CCW); others stay double-sided.
+    """
     from dsfforza.convert import cockpit
 
-    verts, tris = [], []
+    verts: list[bytes] = []
+    seen: dict[bytes, int] = {}
+    tris: list[tuple[int, int, int]] = []
     for q in plan.quads:
-        uvs = q.uvs
-        a, b, c = (q.corners[i] for i in q.triangles()[0])
+        q_tris = q.triangles()
+        if not q_tris:
+            continue
+        a, b, c = (q.corners[i] for i in q_tris[0])
         n = cockpit._norm(cockpit._cross(cockpit._sub(b, a), cockpit._sub(c, a)))
-        base = len(verts)
-        for p, uv in zip(q.corners, uvs, strict=True):
-            verts.append(cockpit._needle_vertex(place.point(p), uv, q.slot[0], place.normal(n), stride, q.slot[1]))
-        tris += [(base + i, base + j, base + k) for i, j, k in q.triangles()]
-        tris += [(base + i, base + k, base + j) for i, j, k in q.triangles()]
+        pn = place.normal(n)
+        idx = []
+        for p, uv in zip(q.corners, q.uvs, strict=True):
+            raw = cockpit._needle_vertex(place.point(p), uv, q.slot[0], pn, stride, q.slot[1])
+            vi = seen.get(raw)
+            if vi is None:
+                vi = len(verts)
+                seen[raw] = vi
+                verts.append(raw)
+            idx.append(vi)
+        for i, j, k in q_tris:
+            ai, bi, ci = idx[i], idx[j], idx[k]
+            if len({ai, bi, ci}) < 3:
+                continue
+            tris.append((ai, bi, ci))
+            if not q.single_sided:
+                tris.append((ai, ci, bi))
     return verts, tris
 
 
@@ -217,10 +238,22 @@ MAX_BAR_COLUMNS = 16  # bar columns at most (rarer colour sequences fold onto th
 PALETTE = 12  # flat colours of the bar pieces (one texture column each)
 COLUMN = 4  # texels per bar colour column (a DXT block)
 CELL_MARGIN = 2  # texels kept clear round each digit/gear cell
-# m towards the eye over the drawn display: bar pieces, then digits over them. Positions
-# are stored in 1/4096 m (0.24 mm) steps, so layers sit 0.8 mm apart or more.
-PIECE_LIFT = 0.0008
-DIGIT_LIFT = 0.0016
+# DSF's Digital_Dials vertex shader (Dashboard_Functions.hlsl lines 205 & 220, Volt vs_3_0)
+# transforms vertices through raw San Francisco world coordinates (g_ObjectToWorld -> s_WorldToScreen
+# in float32; Driver.exe 0x005aba02..0x005abbba, 0x008a5c90), adding up to ~1.5-2.9 mm of
+# per-vertex float32 depth jitter at |W| = 2000-4000 m. Volt ps_3_0 is opaque (no alpha test:
+# texkill(1 - 0.5) is a no-op). Stacking lifted bar/digit layers over static artwork z-fights
+# in game (#195), so all digital display layers are partitioned coplanar on the DisplayPatch
+# surface (zero overlap, shared i16 boundary vertices).
+# Affine-planar threshold for skipping internal-diagonal splits of flat components: strictly
+# below one DSF i16 vertex quantization step (1/4096 m = 0.244 mm).
+PLANAR_TOLERANCE = 0.0002
+# Front-sheet occlusion bounds (m along towards_eye) for overlapping digital_gauge layers
+# (e.g. HON_S2000_03 2.09 mm, LEX_LFA_10 4.72 mm): > 0.5 mm distinguishes stacked layers from
+# coplanar meshes; > 3.5 mm clears float32 world-space depth jitter across San Francisco (<= 2.9 mm
+# at |W| = 4000 m plus 0.42 mm i16 step) so occluded rear artwork needs no bar cutouts.
+SHEET_SEPARATION_MIN = 0.0005
+SHEET_SAFE_DEPTH = 0.0035
 # TODO(fit, #506): bar-piece cell/segment/static-detail thresholds below are tuned on
 # S2000, GranTurismo S, Viper 2013, and Zonda Cinque; keep until scene-graph extraction
 # replaces pixel-diff segmentation.
@@ -273,8 +306,8 @@ class DisplayPatch:
 
     def point(self, x: float, y: float, lift: float = 0.0):
         """The Forza-space point showing render-target pixel (x, y): barycentric in the
-        triangle holding it (else the nearest, extrapolated), `lift` towards the eye."""
-        best, best_d = None, None
+        frontmost triangle holding it (else the nearest, extrapolated), `lift` towards the eye."""
+        best, best_d, best_z = None, None, None
         for k, tri in enumerate(self.uv0):
             (ax, ay), (bx, by), (cx, cy) = (self.rt(uv) for uv in tri)
             d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
@@ -284,10 +317,14 @@ class DisplayPatch:
             l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
             l3 = 1 - l1 - l2
             miss = -min(l1, l2, l3, 0.0)
-            if best_d is None or miss < best_d:
+            if miss == 0.0:
+                pts = self.points[k]
+                out = tuple(l1 * pts[0][i] + l2 * pts[1][i] + l3 * pts[2][i] for i in range(3))
+                z_eye = sum(out[i] * self.towards_eye[i] for i in range(3))
+                if best_d != 0.0 or z_eye > best_z:
+                    best, best_d, best_z = (k, l1, l2, l3), 0.0, z_eye
+            elif best_d is None or miss < best_d:
                 best, best_d = (k, l1, l2, l3), miss
-                if miss == 0:
-                    break
         k, l1, l2, l3 = best
         p = self.points[k]
         out = tuple(l1 * p[0][i] + l2 * p[1][i] + l3 * p[2][i] for i in range(3))
@@ -1256,6 +1293,551 @@ def _accumulate_rpm_events(frames_iter, base_u8: np.ndarray):
     return ev_step, ev_col, flicker
 
 
+def _poly_area(poly: list[tuple[float, float]]) -> float:
+    s = 0.0
+    n = len(poly)
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        s += x0 * y1 - x1 * y0
+    return 0.5 * s
+
+
+def _is_convex(poly: list[tuple[float, float]]) -> bool:
+    if len(poly) < 3:
+        return False
+    pts = list(reversed(poly)) if _poly_area(poly) < 0 else poly
+    n = len(pts)
+    for i in range(n):
+        ax, ay = pts[i]
+        bx, by = pts[(i + 1) % n]
+        cx, cy = pts[(i + 2) % n]
+        if (bx - ax) * (cy - by) - (by - ay) * (cx - bx) < -1e-9:
+            return False
+    return True
+
+
+def _clean_poly(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for pt in pts:
+        if not out or abs(pt[0] - out[-1][0]) > 1e-9 or abs(pt[1] - out[-1][1]) > 1e-9:
+            out.append(pt)
+    if len(out) > 1 and abs(out[0][0] - out[-1][0]) <= 1e-9 and abs(out[0][1] - out[-1][1]) <= 1e-9:
+        out.pop()
+    return out if len(out) >= 3 else []
+
+
+def _clip_halfplane(
+    poly: list[tuple[float, float]], a: float, b: float, c: float
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Split convex 2D polygon by a*x + b*y + c >= 0 (pos) vs <= 0 (neg).
+    Canonicalizes segment endpoints so shared edges compute bit-identical split points."""
+    if not poly:
+        return [], []
+    eps = 1e-9
+    vals = [a * x + b * y + c for x, y in poly]
+    if all(v >= -eps for v in vals):
+        return poly, []
+    if all(v <= eps for v in vals):
+        return [], poly
+    pos: list[tuple[float, float]] = []
+    neg: list[tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        p0, v0 = poly[i], vals[i]
+        p1, v1 = poly[(i + 1) % n], vals[(i + 1) % n]
+        if v0 >= -eps:
+            pos.append(p0)
+        if v0 <= eps:
+            neg.append(p0)
+        if (v0 > eps and v1 < -eps) or (v0 < -eps and v1 > eps):
+            if p0 <= p1:
+                t = v0 / (v0 - v1)
+                mid = (p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]))
+            else:
+                t = v1 / (v1 - v0)
+                mid = (p1[0] + t * (p0[0] - p1[0]), p1[1] + t * (p0[1] - p1[1]))
+            pos.append(mid)
+            neg.append(mid)
+    return _clean_poly(pos), _clean_poly(neg)
+
+
+def _split_by_convex(
+    polys: list[list[tuple[float, float]]], cutter: list[tuple[float, float]]
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+    """Partition convex 2D polygons against convex polygon `cutter` -> (inside, outside)."""
+    if _poly_area(cutter) < 0:
+        cutter = list(reversed(cutter))
+    cx0 = min(p[0] for p in cutter)
+    cx1 = max(p[0] for p in cutter)
+    cy0 = min(p[1] for p in cutter)
+    cy1 = max(p[1] for p in cutter)
+    edges = []
+    m = len(cutter)
+    for i in range(m):
+        x0, y0 = cutter[i]
+        x1, y1 = cutter[(i + 1) % m]
+        a, b = -(y1 - y0), x1 - x0
+        ln = math.hypot(a, b)
+        if ln > 1e-12:
+            edges.append((a / ln, b / ln, -(a * x0 + b * y0) / ln))
+    inside_all, outside_all = [], []
+    for poly in polys:
+        px0 = min(p[0] for p in poly)
+        px1 = max(p[0] for p in poly)
+        py0 = min(p[1] for p in poly)
+        py1 = max(p[1] for p in poly)
+        if px1 <= cx0 + 1e-9 or px0 >= cx1 - 1e-9 or py1 <= cy0 + 1e-9 or py0 >= cy1 - 1e-9:
+            outside_all.append(poly)
+            continue
+        cur = poly
+        outs = []
+        for a, b, c in edges:
+            cur, out = _clip_halfplane(cur, a, b, c)
+            if out and abs(_poly_area(out)) > 1e-7:
+                outs.append(out)
+            if not cur:
+                break
+        if cur and abs(_poly_area(cur)) > 1e-7:
+            inside_all.append(cur)
+            outside_all.extend(outs)
+        else:
+            outside_all.append(poly)
+    return inside_all, outside_all
+
+
+def _point_in_tris_2d(x: float, y: float, tris_2d: list) -> bool:
+    for (ax, ay), (bx, by), (cx, cy), d in tris_2d:
+        l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
+        l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
+        if min(l1, l2, 1.0 - l1 - l2) >= -1e-6:
+            return True
+    return False
+
+
+def _rect_covered(rect: tuple[float, float, float, float], pad: float, fronts: list[list]) -> bool:
+    if not fronts:
+        return False
+    x0, x1, y0, y1 = rect[0] - pad, rect[1] + pad, rect[2] - pad, rect[3] + pad
+    corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+    return any(all(_point_in_tris_2d(cx, cy, f_t2d) for cx, cy in corners) for f_t2d in fronts)
+
+
+def _patch_components(patch: DisplayPatch) -> list[dict]:
+    """Group `patch`'s triangles into 3D connected components, sorted back-to-front along
+    `patch.towards_eye`, with affine-planarity fit and 3D bounding boxes."""
+    vmap: dict[tuple[float, float, float], int] = {}
+    tri_v = []
+    for tri in patch.points:
+        tv = []
+        for pt in tri:
+            key = (round(pt[0], 5), round(pt[1], 5), round(pt[2], 5))
+            vi = vmap.get(key)
+            if vi is None:
+                vi = len(vmap)
+                vmap[key] = vi
+            tv.append(vi)
+        tri_v.append(tv)
+    adj: list[set[int]] = [set() for _ in range(len(tri_v))]
+    v2t: dict[int, list[int]] = {}
+    for ti, tv in enumerate(tri_v):
+        for vi in tv:
+            for o in v2t.get(vi, ()):
+                adj[ti].add(o)
+                adj[o].add(ti)
+            v2t.setdefault(vi, []).append(ti)
+    seen: set[int] = set()
+    n_eye = np.array(patch.towards_eye, dtype=np.float64)
+    comps = []
+    for ti in range(len(tri_v)):
+        if ti in seen:
+            continue
+        comp = []
+        stk = [ti]
+        seen.add(ti)
+        while stk:
+            u = stk.pop()
+            comp.append(u)
+            for w in adj[u]:
+                if w not in seen:
+                    seen.add(w)
+                    stk.append(w)
+        rts = np.array([patch.rt(uv) for k in comp for uv in patch.uv0[k]], dtype=np.float64)
+        pts = np.array([pt for k in comp for pt in patch.points[k]], dtype=np.float64)
+        A = np.column_stack([rts, np.ones(len(rts))])
+        coef, _, _, _ = np.linalg.lstsq(A, pts, rcond=None)
+        err = float(np.linalg.norm(A @ coef - pts, axis=1).max())
+        tris_2d = []
+        for k in comp:
+            (ax, ay), (bx, by), (cx, cy) = (patch.rt(uv) for uv in patch.uv0[k])
+            d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+            if abs(d) > 1e-12:
+                tris_2d.append(((ax, ay), (bx, by), (cx, cy), d))
+        comps.append(
+            {
+                "tris": comp,
+                "is_planar": err < PLANAR_TOLERANCE,
+                "coef": coef,
+                "tris_2d": tris_2d,
+                "z_mean": float((pts @ n_eye).mean()),
+                "bmin": pts.min(axis=0),
+                "bmax": pts.max(axis=0),
+            }
+        )
+    comps.sort(key=lambda c: c["z_mean"])
+    return comps
+
+
+def _insert_tjunctions(piece_list: list) -> list:
+    """Insert vertices from adjacent polygons onto any edge they lie strictly inside so
+    shared boundaries between id=5, id=1, and digits have zero T-junctions."""
+    pts_all = []
+    seen = set()
+    for poly, _ in piece_list:
+        for x, y in poly:
+            key = (round(x, 6), round(y, 6))
+            if key not in seen:
+                seen.add(key)
+                pts_all.append((x, y))
+    if not pts_all:
+        return piece_list
+    arr = np.array(pts_all, dtype=np.float64)
+    px, py = arr[:, 0], arr[:, 1]
+    out_list = []
+    for poly, meta in piece_list:
+        new_poly = []
+        n = len(poly)
+        for i in range(n):
+            ax, ay = poly[i]
+            bx, by = poly[(i + 1) % n]
+            new_poly.append((ax, ay))
+            dx, dy = bx - ax, by - ay
+            seg2 = dx * dx + dy * dy
+            if seg2 < 1e-12:
+                continue
+            seg = math.sqrt(seg2)
+            xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
+            ylo, yhi = (ay, by) if ay <= by else (by, ay)
+            m = (px >= xlo - 1e-6) & (px <= xhi + 1e-6) & (py >= ylo - 1e-6) & (py <= yhi + 1e-6)
+            if not m.any():
+                continue
+            cx, cy = px[m], py[m]
+            cross = np.abs((cx - ax) * dy - (cy - ay) * dx) / seg
+            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+            hit = (cross < 1e-5) & (t > 1e-5) & (t < 1.0 - 1e-5)
+            if hit.any():
+                for oi in np.argsort(t[hit]):
+                    new_poly.append((float(cx[hit][oi]), float(cy[hit][oi])))
+        out_list.append((new_poly, meta))
+    return out_list
+
+
+def _slice_row_bands(
+    rem: list[list[tuple[float, float]]],
+    rows: dict,
+    front_safe: list[list],
+) -> tuple[dict, list[list[tuple[float, float]]]]:
+    """Slice convex polygons `rem` horizontally into active cell_run row bands."""
+    ty0 = min(pt[1] for poly in rem for pt in poly)
+    ty1 = max(pt[1] for poly in rem for pt in poly)
+    tx0 = min(pt[0] for poly in rem for pt in poly)
+    tx1 = max(pt[0] for poly in rem for pt in poly)
+    active = sorted(
+        rk
+        for rk in rows
+        if rk[1] > ty0 + 1e-9
+        and rk[0] < ty1 - 1e-9
+        and any(
+            r[1] > tx0 + 1e-9 and r[0] < tx1 - 1e-9 and not _rect_covered((r[0], r[1], rk[0], rk[1]), 0.0, front_safe)
+            for r in rows[rk]
+        )
+    )
+    if not active:
+        return {}, rem
+    ys = sorted({v for rk in active for v in rk})
+    bands: dict[tuple[float, float], list] = {}
+    cur = rem
+    rem_out: list = []
+    for yi, ycut in enumerate(ys):
+        below, above = [], []
+        for poly in cur:
+            p_ab, p_bl = _clip_halfplane(poly, 0.0, 1.0, -ycut)
+            if p_bl:
+                below.append(p_bl)
+            if p_ab:
+                above.append(p_ab)
+        if yi == 0:
+            rem_out.extend(below)
+        else:
+            bands[(ys[yi - 1], ycut)] = below
+        cur = above
+    rem_out.extend(cur)
+    return bands, rem_out
+
+
+def _cut_row_runs(
+    bands: dict,
+    rows: dict,
+    interior_runs: dict,
+    front_safe: list[list],
+    front_near: list[list],
+    cell_px: int,
+    k: int,
+    out_pieces: list,
+) -> list:
+    """Split horizontal bands vertically at each active cell_run; return remaining static polys."""
+    rem_out: list = []
+    for band_key, bpolys in bands.items():
+        if not bpolys:
+            continue
+        if band_key not in rows:
+            rem_out.extend(bpolys)
+            continue
+        int_set = interior_runs.get(band_key, set())
+        for rx0, rx1, u, v in sorted(rows[band_key]):
+            rect = (rx0, rx1, band_key[0], band_key[1])
+            if _rect_covered(rect, 0.0, front_safe):
+                continue
+            emit_here = (rx0, rx1) not in int_set and not _rect_covered(rect, float(cell_px), front_near)
+            next_b = []
+            for poly in bpolys:
+                px0 = min(pt[0] for pt in poly)
+                px1 = max(pt[0] for pt in poly)
+                if px1 <= rx0 + 1e-9 or px0 >= rx1 - 1e-9:
+                    next_b.append(poly)
+                    continue
+                r_part, l_part = _clip_halfplane(poly, 1.0, 0.0, -rx0)
+                if l_part:
+                    next_b.append(l_part)
+                if r_part:
+                    in_part, rr_part = _clip_halfplane(r_part, -1.0, 0.0, rx1)
+                    if rr_part:
+                        next_b.append(rr_part)
+                    if in_part and emit_here and abs(_poly_area(in_part)) > 1e-7:
+                        out_pieces.append((in_part, (k, RPM, (u, v))))
+            bpolys = next_b
+        rem_out.extend(bpolys)
+    return rem_out
+
+
+def _collect_planar_interior_runs(
+    comp: dict,
+    rows: dict,
+    digs: list,
+    segs: list,
+    front_safe: list[list],
+    front_near: list[list],
+    cell_px: int,
+) -> tuple[dict, list]:
+    """On a flat affine-planar component, collect cell_runs strictly inside `comp` that don't
+    overlap any digit or segment so they emit once without splitting across internal diagonals."""
+    interior: dict[tuple[float, float], set[tuple[float, float]]] = {}
+    pieces: list = []
+    if not comp["is_planar"] or not rows:
+        return interior, pieces
+    tris_2d = comp["tris_2d"]
+    seg_boxes = [
+        (min(p[0] for p in sc), max(p[0] for p in sc), min(p[1] for p in sc), max(p[1] for p in sc))
+        for scuts, _, _ in segs
+        for sc in scuts
+    ]
+    for (y0, y1), rlist in rows.items():
+        for x0, x1, u, v in rlist:
+            rect = (x0, x1, y0, y1)
+            if _rect_covered(rect, 0.0, front_safe):
+                continue
+            if not all(_point_in_tris_2d(cx, cy, tris_2d) for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))):
+                continue
+            if any(dx0 < x1 and x0 < dx1 and dy0 < y1 and y0 < dy1 for dx0, dx1, dy0, dy1, _, _ in digs):
+                continue
+            if any(sx0 < x1 and x0 < sx1 and sy0 < y1 and y0 < sy1 for sx0, sx1, sy0, sy1 in seg_boxes):
+                continue
+            interior.setdefault((y0, y1), set()).add((x0, x1))
+            if not _rect_covered(rect, float(cell_px), front_near):
+                pieces.append(([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], (None, RPM, (u, v))))
+    return interior, pieces
+
+
+def _bary_3d(patch: DisplayPatch, k: int, x: float, y: float) -> tuple[float, float, float]:
+    (ax, ay), (bx, by), (cx, cy) = (patch.rt(uv) for uv in patch.uv0[k])
+    d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
+    l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
+    l3 = 1.0 - l1 - l2
+    pts = patch.points[k]
+    return (
+        l1 * pts[0][0] + l2 * pts[1][0] + l3 * pts[2][0],
+        l1 * pts[0][1] + l2 * pts[1][1] + l3 * pts[2][1],
+        l1 * pts[0][2] + l2 * pts[1][2] + l3 * pts[2][2],
+    )
+
+
+def _oriented_fan(corners: list[tuple[float, float, float]], towards_eye: tuple[float, float, float]) -> list:
+    """Fan triangulation of a convex polygon oriented so cross(b-a, c-a) . towards_eye > 0."""
+    n = len(corners)
+    tris = [(0, i, i + 1) for i in range(1, n - 1)]
+    for i, j, k in tris:
+        a, b, c = corners[i], corners[j], corners[k]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if nx * nx + ny * ny + nz * nz > 1e-20:
+            if nx * towards_eye[0] + ny * towards_eye[1] + nz * towards_eye[2] < 0.0:
+                return [(0, m + 1, m) for m in range(1, n - 1)]
+            return tris
+    return tris
+
+
+def _cut_tri_overlays(
+    rem: list[list[tuple[float, float]]],
+    digs: list,
+    segs: list,
+    front_safe: list[list],
+    front_near: list[list],
+    cell_px: int,
+    k: int,
+    pieces: list,
+) -> list[list[tuple[float, float]]]:
+    """Cut digit/gear boxes and RPM segments out of one triangle's remaining static polys."""
+    for x0, x1, y0, y1, uvbox, slot in digs:
+        if _rect_covered((x0, x1, y0, y1), 0.0, front_safe):
+            continue
+        ins, rem = _split_by_convex(rem, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        for g in ins:
+            pieces.append((g, (k, slot, ((x0, x1, y0, y1), uvbox))))
+    for scuts, u, v in segs:
+        for sc in scuts:
+            if abs(_poly_area(sc)) < 1e-7:
+                continue
+            rect = (min(p[0] for p in sc), max(p[0] for p in sc), min(p[1] for p in sc), max(p[1] for p in sc))
+            if _rect_covered(rect, 0.0, front_safe):
+                continue
+            ins, rem = _split_by_convex(rem, sc)
+            if not _rect_covered(rect, float(cell_px), front_near):
+                for g in ins:
+                    pieces.append((g, (k, RPM, (u, v))))
+    return rem
+
+
+def _partition_component(
+    patch: DisplayPatch,
+    comp: dict,
+    front_safe: list[list],
+    front_near: list[list],
+    digs: list,
+    segs: list,
+    rows: dict,
+    cell_px: int,
+) -> list:
+    """Partition all triangles of one connected component into mutually disjoint convex
+    polygons for digits/gear, RPM bar pieces, and remaining static artwork."""
+    interior_runs, pieces = _collect_planar_interior_runs(comp, rows, digs, segs, front_safe, front_near, cell_px)
+    for k in comp["tris"]:
+        T = [patch.rt(uv) for uv in patch.uv0[k]]
+        if abs(_poly_area(T)) < 1e-7:
+            continue
+        if _poly_area(T) < 0:
+            T = list(reversed(T))
+        rem = _cut_tri_overlays([T], digs, segs, front_safe, front_near, cell_px, k, pieces)
+        if rows and rem:
+            bands, rem_out = _slice_row_bands(rem, rows, front_safe)
+            if bands:
+                rem_out.extend(_cut_row_runs(bands, rows, interior_runs, front_safe, front_near, cell_px, k, pieces))
+            rem = rem_out
+        for g in rem:
+            if abs(_poly_area(g)) > 1e-7:
+                pieces.append((g, (k, STATIC, None)))
+    return _insert_tjunctions(pieces) if (digs or segs or rows) else pieces
+
+
+def _comp_rt_area(patch: DisplayPatch, comp: dict) -> float:
+    return sum(abs(_poly_area([patch.rt(uv) for uv in patch.uv0[k]])) for k in comp["tris"])
+
+
+def _drop_redundant_sheets(patch: DisplayPatch, comps: list[dict]) -> list[dict]:
+    """Drop stacked duplicate sheets on the same physical display whose entire UV0 footprint
+    is already covered by another sheet (e.g. HON_S2000_03's +2.09 mm masked glass strips
+    100% inside its full backplate, or LEX_LFA_10's rear ring 100% behind its front oval).
+    DSF's Digital_Dials pixel shader is opaque, so opaque duplicate sub-sheets parallax-clip
+    the live screen behind them."""
+    if len(comps) < 2:
+        return comps
+    areas = [_comp_rt_area(patch, c) for c in comps]
+    pts_list = [[patch.rt(uv) for k in c["tris"] for uv in patch.uv0[k]] for c in comps]
+    keep = []
+    for i, ci in enumerate(comps):
+        redundant = False
+        for j, cj in enumerate(comps):
+            if j == i:
+                continue
+            if abs(cj["z_mean"] - ci["z_mean"]) <= SHEET_SEPARATION_MIN:
+                continue
+            if not (np.all(ci["bmax"] + 0.01 >= cj["bmin"]) and np.all(cj["bmax"] + 0.01 >= ci["bmin"])):
+                continue
+            # Prefer the sheet with larger UV0 coverage; break ties by frontmost (higher z_mean).
+            if areas[j] < areas[i] - 1e-3 or (abs(areas[j] - areas[i]) <= 1e-3 and cj["z_mean"] <= ci["z_mean"]):
+                continue
+            if pts_list[i] and all(_point_in_tris_2d(x, y, cj["tris_2d"]) for x, y in pts_list[i]):
+                redundant = True
+                break
+        if not redundant:
+            keep.append(ci)
+    return keep
+
+
+def _emit_partitioned_quads(
+    plan: DigitalPlan,
+    patches: list[DisplayPatch],
+    digs: list,
+    segs: list,
+    rows: dict,
+    cell_px: int,
+    art_uv,
+) -> None:
+    """Emit coplanar, non-overlapping, single-sided quads for every DisplayPatch."""
+    for patch in patches:
+        comps = _drop_redundant_sheets(patch, _patch_components(patch))
+        for ci, comp in enumerate(comps):
+            front_safe: list[list] = []
+            front_near: list[list] = []
+            for oj, other in enumerate(comps):
+                if oj <= ci:
+                    continue
+                dz = other["z_mean"] - comp["z_mean"]
+                if dz <= SHEET_SEPARATION_MIN:
+                    continue
+                if bool(np.all(comp["bmax"] + 0.01 >= other["bmin"]) and np.all(other["bmax"] + 0.01 >= comp["bmin"])):
+                    (front_safe if dz > SHEET_SAFE_DEPTH else front_near).append(other["tris_2d"])
+            pieces = _partition_component(patch, comp, front_safe, front_near, digs, segs, rows, cell_px)
+            is_planar, coef = comp["is_planar"], comp["coef"]
+            pt_cache: dict[tuple[float, float], tuple[float, float, float]] = {}
+            for poly, (k, slot, uv_info) in pieces:
+                corners = []
+                for x, y in poly:
+                    if is_planar:
+                        key = (round(x, 6), round(y, 6))
+                        p3 = pt_cache.get(key)
+                        if p3 is None:
+                            v3 = np.array([x, y, 1.0]) @ coef
+                            p3 = (float(v3[0]), float(v3[1]), float(v3[2]))
+                            pt_cache[key] = p3
+                    else:
+                        p3 = _bary_3d(patch, k, x, y)
+                    corners.append(p3)
+                if slot == STATIC:
+                    uvs = [art_uv(x, y) for x, y in poly]
+                elif slot == RPM:
+                    uvs = [uv_info] * len(poly)
+                else:
+                    (rx0, rx1, ry0, ry1), (u0, v0, u1, v1) = uv_info
+                    dx, dy = max(1e-9, rx1 - rx0), max(1e-9, ry1 - ry0)
+                    uvs = [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
+                tris = _oriented_fan(corners, patch.towards_eye)
+                q = Quad(corners, uvs, slot, tris, single_sided=True)
+                q.rt = poly
+                plan.quads.append(q)
+
+
 def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     """The DSF digital dials for a car's dash scene on its displays: the scene at rest
     as the displays' artwork (id 3), the speed digits (id 2) and gear (id 6) as cells of
@@ -1467,28 +2049,13 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     def art_uv(px, py):
         return ((px - ux0) * k_bg / W, (py - uy0) * k_bg / H)
 
-    for p in patches:
-        for tri in p.uv0:
-            pts = [p.rt(uv) for uv in tri]
-            corners = [p.point(*q) for q in pts]
-            uv = [art_uv(*q) for q in pts]
-            plan.quads.append(Quad([*corners, corners[2]], [*uv, uv[2]], STATIC))
-            plan.quads[-1].rt = [*pts, pts[2]]
-
     def patch_for(px, py):
         return next((p for p in patches if p.covers(px, py)), None)
-
-    def rect_quad(p, rect, uvbox, slot, lift):
-        x0, x1, y0, y1 = rect
-        corners = [p.point(cx, cy, lift) for cx, cy in ((x0, y1), (x1, y1), (x1, y0), (x0, y0))]
-        u0, v0, u1, v1 = uvbox  # texture box: (u0, v0) top left
-        plan.quads.append(Quad(corners, [(u0, v1), (u1, v1), (u1, v0), (u0, v0)], slot))
-        plan.quads[-1].rt = [(x0, y1), (x1, y1), (x1, y0), (x0, y0)]
-        return plan.quads[-1]
 
     # Digit and gear cells: cell 0 at the top (blank: the artwork), the engine adds the
     # offset. Each slot has its own column: the artwork under it differs.
     placed: dict = {}
+    digs: list = []  # (x0, x1, y0, y1, uvbox, slot)
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
     for kind, j, cx, cw in cols:
         _, cells, cell, slots = next(c for c in columns if c[0] == kind)
@@ -1533,15 +2100,16 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
         slot = digits[j] if kind == "speed" else GEAR
         rr = (ux0 + a / SCALE, ux0 + b / SCALE, uy0 + row0 / SCALE, uy0 + row1 / SCALE)
-        p = patch_for((rr[0] + rr[1]) / 2, (rr[2] + rr[3]) / 2)
-        if p is not None:
-            rect_quad(p, rr, uvbox, slot, DIGIT_LIFT)
+        if patch_for((rr[0] + rr[1]) / 2, (rr[2] + rr[3]) / 2) is not None:
+            digs.append((*rr, uvbox, slot))
             placed[kind] = placed.get(kind, 0) + 1
     report.update(placed)
 
     # Bar pieces: runs of cells along a row with one step and one column. A piece's v puts
     # its first change at its rpm (share of the redline), the column the later one the
     # same number of steps on.
+    run_rows: dict[tuple[float, float], list] = {}
+    seg_cuts: list = []
     if signatures:
         step_v = 0.5 * top / RPM_STEPS / max(1.0, redline)
         for col, sig in enumerate(signatures.values()):
@@ -1556,45 +2124,37 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 plan.fill(cx0, int(math.ceil(v0 * H)), cx0 + COLUMN, int(math.ceil(v1 * H)), _rgba(c))
         col_of = {s_idx: k for k, s_idx in enumerate(signatures)}
         runs = cell_runs(g_step[0], sig_img, lit)
-        pieces, shared = 0, {}  # shared: rt point -> its Forza point, the same for every piece
+        pieces = 0
         lit_v = BAR_LIT_FROM + 0.5 / H  # centre of first lit texel (row 256)
         for i, row in enumerate(runs):
-            y0, y1 = uy0 + i * cell_px, uy0 + (i + 1) * cell_px
+            y0, y1 = float(uy0 + i * cell_px), float(uy0 + (i + 1) * cell_px)
             for run in row:
                 j0, j1, k, s_idx = run
                 if s_idx not in col_of:
                     continue
-                x0, x1 = ux0 + j0 * cell_px, ux0 + j1 * cell_px
-                p = patch_for((x0 + x1) / 2, (y0 + y1) / 2)
-                if p is None:
+                x0, x1 = float(ux0 + j0 * cell_px), float(ux0 + j1 * cell_px)
+                if patch_for((x0 + x1) / 2, (y0 + y1) / 2) is None:
                     continue
                 v = lit_v - min(BAR_MAX, 0.5 * steps[k] / max(1.0, redline))
                 u = (bar_x + col_of[s_idx] * COLUMN + COLUMN / 2) / W
-                above, below = run_outline(runs, i, run)
-                rt = [(float(ux0 + e * cell_px), float(y0)) for e in above]
-                rt += [(float(ux0 + e * cell_px), float(y1)) for e in below]
-                corners = [shared.setdefault(q, p.point(*q, PIECE_LIFT)) for q in rt]
-                plan.quads.append(Quad(corners, [(u, v)] * len(rt), RPM, zipper(above, below)))
-                plan.quads[-1].rt = rt
+                run_rows.setdefault((y0, y1), []).append((x0, x1, u, v))
                 pieces += 1
         for (outline, _, _, e_steps), s_idx in zip(edges, edge_sig, strict=True):
             if int(s_idx) not in col_of:
                 continue
             rt = [(float(ux0 + x), float(uy0 + y)) for x, y in outline]
-            p = patch_for(sum(q[0] for q in rt) / len(rt), sum(q[1] for q in rt) / len(rt))
-            if p is None:
+            if patch_for(sum(q[0] for q in rt) / len(rt), sum(q[1] for q in rt) / len(rt)) is None:
                 continue
             v = lit_v - min(BAR_MAX, 0.5 * steps[e_steps[0]] / max(1.0, redline))
             u = (bar_x + col_of[int(s_idx)] * COLUMN + COLUMN / 2) / W
-            corners = [p.point(x, y, PIECE_LIFT) for x, y in rt]
-            fan = [(0, i, i + 1) for i in range(1, len(rt) - 1)]
-            plan.quads.append(Quad(corners, [(u, v)] * len(rt), RPM, fan))
-            plan.quads[-1].rt = rt
+            scuts = [rt] if _is_convex(rt) else [[rt[0], rt[m], rt[m + 1]] for m in range(1, len(rt) - 1)]
+            seg_cuts.append((scuts, u, v))
             pieces += 1
         report["bar_pieces"] = pieces
         report["bar_segments"] = len(segments)
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
+    _emit_partitioned_quads(plan, patches, digs, seg_cuts, run_rows, cell_px, art_uv)
     # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
     # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
     big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]

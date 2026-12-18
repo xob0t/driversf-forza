@@ -859,8 +859,10 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 5. **Scene needles (`dash_needles`):** Turning needles in scenes (10 on 9 cars +
    Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
-6. **Layer offsets:** Double-sided geometry at 0.8 mm (bar pieces), 1.6 mm
-   (digits), 2.5 mm (needles).
+6. **Layer geometry:** Coplanar, non-overlapping partition of `DisplayPatch`
+   into `STATIC`, `RPM`, and `SPEED`/`KMH`/`GEAR` single-sided triangles (`lift = 0`,
+   removing `PIECE_LIFT` / `DIGIT_LIFT` to eliminate world-space `float32`
+   z-fighting, #195); needles remain lifted at `NEEDLE_LIFT = 2.5 mm`.
 
 **Fleet survey (573 cars):** 300 cars get live scene displays (speed digits 153
 [36 km/h], gear 145, rpm pieces 91–93, scene needles 10); 225 have no
@@ -903,9 +905,36 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 
 Confirmed-runtime on S2000 (107 mph frame-to-frame delta 5.78 -> 3.50), Devon
 GTX and R8 LMS. Open: **#172** (transient stray `1` in hundreds place and
-doubled gear glyph immediately after probe speed hold) and **#195** (rare
-1-pixel dark specks inside S2000's lit band; watertight mesh and underlay ruled
-out cracks/gaps).
+doubled gear glyph immediately after probe speed hold).
+
+- **World-space `float32` z-fighting (#195, confirmed-static; confirmed-runtime):**
+  Disassembly of `Chevrolet_Volt_2011_Digital_Dials` (`gpus_volt_colour.bin`
+  `vs_3_0` `@0x1f34`, `Dashboard_Functions.hlsl` lines 205 & 220; `ps_3_0`
+  `@0x19e8`) and `Driver.exe` 1.04 (`0x005aba02..0x005abbba`, `0x008a5c90`)
+  shows the digital-dials vertex shader does not use `g_ObjectToScreen`; it
+  transforms vertices in two `float32` passes through raw San Francisco world
+  coordinates (`r0 = mul(v0/4096, g_ObjectToWorld)`, then
+  `o0 = mul(r0, s_WorldToScreen)`). At San Francisco world coordinates
+  (`|W| = 1835..4000 m`), catastrophic cancellation in `dp4(r0, s_WorldToScreen[2..3])`
+  adds `0.67..2.9 mm` of per-vertex `float32` depth jitter at any non-zero yaw
+  or pitch, exceeding the `0.8 mm` `PIECE_LIFT` (`0.503 mm` min eye-Z separation
+  after `i16` quantization on `HON_S2000_03`). Colour-coding `id=5` dark artwork
+  neon cyan in five VM runs (164 cockpit frames) proved 100% of interior specks
+  were `id=5` winning the depth test over `id=1` (persisting with single-sided
+  and welded-index meshes, disappearing at `2.4 mm`). Because `Volt ps_3_0` is
+  opaque (`texkill(1 - 0.5)` is a no-op), `build_plan()` now partitions each
+  `DisplayPatch` coplanar on Forza's exact surface (`lift = 0`) into mutually
+  disjoint `SPEED`/`KMH`/`GEAR`, `RPM`, and `STATIC` convex polygons with
+  T-junction insertion, deduplicated single-sided vertices (`VANILLA_MATERIAL`
+  `rs_cullmode = 1`, `RS_CULL_CCW`), and frontmost triangle selection in
+  `DisplayPatch.point()`. Stacked duplicate sub-sheets whose entire UV0 is
+  covered by a larger sheet on the same display (`HON_S2000_03` `+2.09 mm`
+  masked glass overlays; `LEX_LFA_10` rear ring `4.69 mm` behind its front oval)
+  are dropped so opaque DSF copies cannot parallax-occlude the base screen.
+  Confirmed-runtime on `HON_S2000_03` (`vm1-20261218-141425` before: 21 interior
+  dark specks across 32 cockpit frames -> `vm1-20261218-141639` after &
+  `vm1-20261218-141851` neon-cyan diagnostic: 0 interior Z-fighting specks and
+  0 cracks; interior VEHC shrank `2,592,768 -> 2,560,000` bytes).
 
 ### Derived display rules (#506, confirmed-static; confirmed-runtime)
 
@@ -1833,8 +1862,9 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 - **Numeric:** iteration counts/tolerances (`CIRCLE_REFITS`, `CIRCLE_SETTLED`,
   `RIM_REFITS`, Jacobi sweeps), raster/search resolutions (`POD_RESOLUTION`,
   `POD_STEP`, `cull_resolution`, `RASTER_TILE`, `RPM_STEPS`, `SCALE`),
-  `DECIMATE_LADDER`, layer z-offsets (`PIECE_LIFT`, `DIGIT_LIFT`, `NEEDLE_LIFT`,
-  `WHEEL_DISPLAY_LIFT`, `POD_LIFT`; #505/#506 ask for depth-precision bound),
+  `DECIMATE_LADDER`, layer z-offsets (`NEEDLE_LIFT`,
+  `WHEEL_DISPLAY_LIFT`, `POD_LIFT`; #505/#506 ask for depth-precision bound;
+  `PIECE_LIFT` and `DIGIT_LIFT` removed by #195's coplanar partition),
   `previews.py` / `cli.py`.
 
 ## Risks and open questions
@@ -1862,6 +1892,6 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 6. **Interior door cards:** Left on the chassis record rather than skinned to
    door records (full-entry door cards follow Forza door parts, `damage.md`).
 7. **Label cut-out colour:** Chosen by eye (#507).
-8. **Open issues:** #172 (transient hundreds digit), #195 (S2000 1-px specks),
+8. **Open issues:** #172 (transient hundreds digit),
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
