@@ -405,6 +405,40 @@ def test_red_drawn_reverse_and_indicator_brake():
     assert {l.function for l in plan.lamps.values()} == {lights.REVERSE, lights.INDICATOR, lights.TAIL}
 
 
+def test_lights_gls_indicator_and_reverse_keep_shadowed_rib_triangles():
+    # FH1 BMW_M3E30_91 / HON_CRXsi_91 / PEU_205T16_84: explicit outer lamp-glass techniques
+    # (lights_gls_indicator_*, lights_gls_reverse_light) emit only IndicatorLightColor /
+    # ReverseLightColor in Forza. Shadowed-orange rib or seam triangles classified "red" by
+    # seen_sampler must stay on their indicator/reverse lamp, while 100%-red US-spec indicators
+    # (VW_Beetle_04) still promote to BRAKE_IND.
+    car = [
+        _strip("glassLTL_ind", "lights_gls_indicator_left", 0.7, -2.0, 4),
+        _strip("glassLTL_rev", "lights_gls_reverse_light", 0.35, -2.0, 4),
+        _quad("glassRTL_us", "lights_gls_indicator_right", -0.7, -2.0),
+    ] + TAILS
+
+    def seen(sec, _sub, tri):
+        if sec.name == "glassLTL_ind":
+            return "red" if tri[0] == 0 else "amber"
+        if sec.name == "glassLTL_rev":
+            return "red" if tri[0] == 0 else "white"
+        if sec.name == "glassRTL_us":
+            return "red"
+        return "red"
+
+    plan = lights.LampPlan.build(car, _Place(), 0.0, seen=seen)
+    by_sec = {
+        sec.name: [
+            plan.tri_lamp.get((id(sec.subsections[0]), k), (None,))[0]
+            for k in range(len(sec.subsections[0].triangles()))
+        ]
+        for sec in car
+    }
+    assert set(by_sec["glassLTL_ind"]) == {lights.INDICATOR}, by_sec
+    assert set(by_sec["glassLTL_rev"]) == {lights.REVERSE}, by_sec
+    assert set(by_sec["glassRTL_us"]) == {lights.BRAKE_IND}, by_sec
+
+
 def test_white_lens_over_a_red_drawn_reverse_bulb_stays_reverse():
     # HON_IntegraMugen_02, VW_GolfR_10: the reverse bulbs are drawn red behind a clear lens drawn
     # white. The lens lights with the reverse lamp behind it; only the bulb moves to the tail lamp.

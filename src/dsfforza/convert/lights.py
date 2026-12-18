@@ -2078,7 +2078,17 @@ class LampPlan:
                     rename(k, cluster=n)
         for r in drawn:
             key = self.tri_lamp.get((id(r.sub), r.k))
-            if key is None or r.seen != "red" or red(key):
+            # Explicit FH1 outer lamp-glass techniques (`lights_gls_indicator_*`,
+            # `lights_gls_reverse_light`) emit only IndicatorLightColor / ReverseLightColor
+            # in Forza's shaders (US-spec all-red indicators like VW_Beetle_04 already became
+            # BRAKE_IND above). Do not strip shadowed-orange rib or hairline-seam triangles
+            # off these outer lenses onto tail/brake (BMW_M3E30_91, HON_CRXsi_91, PEU_205T16_84).
+            if (
+                key is None
+                or r.seen != "red"
+                or red(key)
+                or r.sub.material.startswith(("lights_gls_indicator_", "lights_gls_reverse_light"))
+            ):
                 continue
             key = fit(r, key, *options.get(id(r), (set(), [r])))
             if key is None:
