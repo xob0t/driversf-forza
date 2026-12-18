@@ -23,6 +23,7 @@ windscreen (`glassF`; `lexanF` on race cars) as vanilla cars have it relative to
 from __future__ import annotations
 
 import math
+import statistics
 import struct
 
 from dsfforza.convert._geom import ray_hit
@@ -33,7 +34,10 @@ BONNET = (535, 536, 537)
 BONNET_LIFT = 0.30  # in game: p536 + 0.30 above the ground
 BONNET_OFFSET = (0.0, 0.058, 0.085)  # camera - windscreen centre, vanilla fleet median (DSF model space)
 WINDSCREEN_HEIGHT = 0.57  # the role-63 marker's place up the windscreen (vanilla median)
-CENTRE_BAND = 0.15  # m either side of the centre line
+CENTRE_BAND = (
+    0.15  # m either side of the centre line (vanilla windscreens all span >= +/-0.208 m; split pillars <= +/-0.073 m)
+)
+SAMPLE_STEP = 0.01  # m between rays when measuring windscreen extent and centre gaps
 MIN_CLEARANCE = 0.09  # m over the car below it (vanilla: 10th percentile 0.087, median 0.12)
 WINDSCREEN_SECTION = "glassF"  # or lexanF on race cars (forza_materials.glass_name, #439)
 
@@ -114,15 +118,55 @@ def first_hit(tris, origin, direction, reach: float = math.inf) -> float | None:
     return best
 
 
+def _hits_at_x(prepped: _PreparedTris, x: float, ys: list[float], front: float) -> list[float]:
+    return [y for y in ys if _first_hit_arr(prepped, (x, y, front), (0.0, 0.0, -1.0)) is not None]
+
+
+def _split_windscreen_centre(
+    prepped: _PreparedTris, ys: list[float], front: float, y: float | None
+) -> tuple[float, float, float] | None:
+    """Centre point for a windscreen split on x = 0 (or hitting a triangle seam at x = 0):
+    measure symmetric +/-dx rays across CENTRE_BAND on both halves and average their depth."""
+    steps = int(round(CENTRE_BAND / SAMPLE_STEP))
+    offsets = [SAMPLE_STEP * k for k in range(1, steps + 1)]
+    if y is None:
+        y_samples = []
+        for dx in offsets:
+            hl = _hits_at_x(prepped, -dx, ys, front)
+            hr = _hits_at_x(prepped, dx, ys, front)
+            if hl and hr:
+                yl = min(hl) + WINDSCREEN_HEIGHT * (max(hl) - min(hl))
+                yr = min(hr) + WINDSCREEN_HEIGHT * (max(hr) - min(hr))
+                y_samples.append(0.5 * (yl + yr))
+        if not y_samples:
+            return None
+        y = statistics.median(y_samples)
+    for dx in offsets:
+        tl = _first_hit_arr(prepped, (-dx, y, front), (0.0, 0.0, -1.0))
+        tr = _first_hit_arr(prepped, (dx, y, front), (0.0, 0.0, -1.0))
+        if tl is not None and tr is not None:
+            return (0.0, y, front - 0.5 * (tl + tr))
+    return None
+
+
 def windscreen_centre(tris) -> tuple[float, float, float] | None:
     """The point on a windscreen (triangles in DSF model space, +z forward) on the
     centre line, WINDSCREEN_HEIGHT of the way up: where vanilla cars put their
-    role-63 marker."""
+    role-63 marker.
+
+    Requires the glass to span both sides of [-CENTRE_BAND, +CENTRE_BAND], matching all
+    144 vanilla DSF windscreens (narrowest +/-0.208 m) and rejecting single-driver
+    asymmetric aero screens that barely graze x = 0 (#714). When x = 0 falls in a
+    centre-pillar gap (11 vanilla split-windscreen vehicles, gaps up to +/-0.073 m;
+    split Forza windscreens such as the GT-R GT500s, #450), falls back to symmetric
+    +/-dx rays inside CENTRE_BAND on both halves."""
     import numpy as np
 
     if len(tris) == 0:
         return None
     arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    if float(arr[:, :, 0].min()) > -CENTRE_BAND or float(arr[:, :, 0].max()) < CENTRE_BAND:
+        return None
     # The glass's extent on the centre line: rays from ahead every centimetre.
     band = arr[(arr[:, :, 0].min(axis=1) <= CENTRE_BAND) & (arr[:, :, 0].max(axis=1) >= -CENTRE_BAND)]
     if not len(band):
@@ -130,16 +174,15 @@ def windscreen_centre(tris) -> tuple[float, float, float] | None:
     lo, hi = float(band[:, :, 1].min()), float(band[:, :, 1].max())
     front = float(band[:, :, 2].max()) + 1.0
     prepped = _prep_tris(band)
-    hits = [
-        y
-        for y in (lo + 0.01 * k for k in range(int((hi - lo) / 0.01) + 1))
-        if _first_hit_arr(prepped, (0.0, y, front), (0.0, 0.0, -1.0)) is not None
-    ]
-    if not hits:
-        return None
-    y = min(hits) + WINDSCREEN_HEIGHT * (max(hits) - min(hits))
-    t = _first_hit_arr(prepped, (0.0, y, front), (0.0, 0.0, -1.0))
-    return None if t is None else (0.0, y, front - t)
+    ys = [lo + SAMPLE_STEP * k for k in range(int((hi - lo) / SAMPLE_STEP) + 1)]
+    hits = _hits_at_x(prepped, 0.0, ys, front)
+    y = None
+    if hits:
+        y = min(hits) + WINDSCREEN_HEIGHT * (max(hits) - min(hits))
+        t = _first_hit_arr(prepped, (0.0, y, front), (0.0, 0.0, -1.0))
+        if t is not None:
+            return (0.0, y, front - t)
+    return _split_windscreen_centre(prepped, ys, front, y)
 
 
 def section_triangles(sections, place, lod: int | None = None):
