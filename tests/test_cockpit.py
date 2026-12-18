@@ -2557,3 +2557,271 @@ def test_convert_interior_steps_decimate_ladder_for_vehc_read_limit():
         assert rep1["decimate"] > 0.0 and len(rep1["attempts"]) > 1
         assert rep1["attempts"][0]["vehc_read"] == read0 > tight_read
         assert rep1["attempts"][-1]["vehc_read"] == read1 <= tight_read
+
+
+def _chase_swatch_fixture():
+    """Shared synthetic 8x8 interior_LOD0 atlas and quad helpers for chase-swatch tests."""
+    atlas = bytearray([10, 10, 10, 255] * (8 * 8))
+    for x, y, rgba in (
+        (0, 0, (41, 48, 49, 255)),  # seatR/leather
+        (2, 0, (210, 120, 40, 255)),  # seatL/metal (culled out of head view)
+        (4, 0, (36, 36, 36, 238)),  # interior/chrome swatch
+        (6, 0, (200, 200, 200, 0)),  # badge alpha-tested cutout swatch
+    ):
+        o = (y * 8 + x) * 4
+        atlas[o : o + 4] = bytes(rgba)
+
+    def swatch_tf(x: int, y: int) -> tuple[float, ...]:
+        return ((x + 0.5) / 8.0, 0.0, (y + 0.5) / 8.0, 0.0) * 2
+
+    def quad_verts(z: float) -> list[carbin.Vertex]:
+        pts = [(-0.2, -0.2, z), (0.2, -0.2, z), (0.2, 0.2, z), (-0.2, 0.2, z)]
+        uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        return [carbin.Vertex(p, uv, (0.0, 0.0), (0.0, 0.0, 1.0)) for p, uv in zip(pts, uvs, strict=True)]
+
+    tfs = {
+        "leather": swatch_tf(0, 0),
+        "culled": swatch_tf(2, 0),
+        "chrome_sw": swatch_tf(4, 0),
+        "badge_cut": swatch_tf(6, 0),
+        "tiling": (0.0, 4.0, 0.0, 4.0) * 2,
+    }
+    keys = {
+        "leather": ("swatch", 41, 48, 49, 0),
+        "chrome": ("swatch", 36, 36, 36, 0),
+        "culled": ("swatch", 210, 120, 40, int(((210 + 120 + 40) / 3 - 45) * 0.55)),
+    }
+    return (8, 8, atlas), quad_verts, tfs, keys
+
+
+def test_chase_swatches_resolve_planned_culled_chrome_and_cutout():
+    # Issue #758: chase_whole holds fresh unculled SubSection objects whose id(sub) misses
+    # Texturing.planned. chase_swatches + ChaseBinding must resolve every swatch to its real
+    # interior_LOD0 swatch cell (reusing planned cells, registering cells culled out of the
+    # head view, matching cockpit behaviour on cabin chrome swatches, keeping tiling/outside
+    # chrome on GLOBAL_LOD_Chrome, and skipping alpha-tested cutouts).
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit import interior as ci
+
+    atlas_tuple, quad_verts, tfs, keys = _chase_swatch_fixture()
+    verts_front, verts_back = quad_verts(-0.5), quad_verts(0.5)
+    idx = [0, 1, 2, 0, 2, 3]
+
+    def mk_sec(name, verts, subs):
+        return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=verts, subsections=subs)
+
+    sec_int_head = mk_sec(
+        "interior",
+        verts_front,
+        [
+            carbin.SubSection("chrome", 0, 4, tfs["chrome_sw"], idx),
+            carbin.SubSection("chrome", 0, 4, tfs["tiling"], idx),
+            carbin.SubSection("wood", 0, 4, tfs["leather"], idx),
+        ],
+    )
+    sec_seat_r_head = mk_sec("seatR", verts_front, [carbin.SubSection("leather", 0, 4, tfs["leather"], idx)])
+
+    sub_int_chrome_sw = carbin.SubSection("chrome", 0, 4, tfs["chrome_sw"], idx)
+    sub_int_chrome_tile = carbin.SubSection("chrome", 0, 4, tfs["tiling"], idx)
+    sub_int_wood = carbin.SubSection("wood", 0, 4, tfs["leather"], idx)
+    sub_int_badge_cut = carbin.SubSection("badge", 0, 4, tfs["badge_cut"], idx)
+    sub_seat_r_chase = carbin.SubSection("leather", 0, 4, tfs["leather"], idx)
+    sub_seat_l_culled = carbin.SubSection("metal", 0, 4, tfs["culled"], idx)
+    sub_cage_chrome = carbin.SubSection("chrome", 0, 4, tfs["chrome_sw"], idx)
+
+    sec_int_chase = mk_sec(
+        "interior", verts_front, [sub_int_chrome_sw, sub_int_chrome_tile, sub_int_wood, sub_int_badge_cut]
+    )
+    sec_seat_r_chase = mk_sec("seatR", verts_front, [sub_seat_r_chase])
+    sec_seat_l_chase = mk_sec("seatL", verts_back, [sub_seat_l_culled])
+    sec_cage_chase = mk_sec("cagerace", verts_back, [sub_cage_chrome])
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(fm.AtlasCache, "get", return_value=atlas_tuple):
+        car_dir = Path(tmp)
+        t_kw = {
+            "size": (128, 128),
+            "mips": 1,
+            "lod0": True,
+            "classifier": fm.classify_cockpit,
+            "families": (fm.NODAMAGE, fm.INTERIOR),
+            "fourcc": b"DXT1",
+            "gloss_enabled": False,
+        }
+        current = [sec_int_head, sec_seat_r_head]
+        chase_secs = [sec_int_chase, sec_seat_r_chase, sec_seat_l_chase, sec_cage_chase]
+        wood_rgba = (84, 48, 26, 255)
+        extra_base = {("flat",) + wood_rgba: wood_rgba, ("flat", 34, 34, 36, 255): (34, 34, 36, 255)}
+
+        t = dm.Texturing(car_dir, **t_kw).plan(current, {0}, extra_solids=extra_base)
+        assert keys["leather"] in t.solids and keys["chrome"] in t.solids and keys["culled"] not in t.solids
+
+        swatches = chase.chase_swatches(t, chase_secs)
+        assert (swatches[id(sub_seat_r_chase)], swatches[id(sub_seat_l_culled)], swatches[id(sub_int_chrome_sw)]) == (
+            keys["leather"],
+            keys["culled"],
+            keys["chrome"],
+        )
+        assert swatches[id(sub_int_badge_cut)] is None
+        assert id(sub_int_wood) not in swatches and id(sub_int_chrome_tile) not in swatches
+
+        extra = {k: k[1:] for k in swatches.values() if k is not None and k not in t.solids}
+        assert list(extra) == [keys["culled"]]
+        t = dm.Texturing(car_dir, **t_kw).plan(current, {0}, extra_solids={**extra_base, **extra})
+
+        mats = ci.InteriorMaterials(
+            b"T" * 8,
+            None,
+            b"X" * 8,
+            {"paint": b"P" * 8, "glass": b"G" * 8, "trim": b"R" * 8, "chrome": b"C" * 8, "skip": None},
+            {},
+            None,
+            0,
+        )
+        inner = ci.CockpitBinding(
+            t,
+            mats,
+            (0.0, 0.0),
+            outside=lambda s: fm.is_cockpit_exterior(s.name),
+            flat_map={("interior", 0, "wood", tfs["leather"]): wood_rgba},
+        )
+        cb = chase.ChaseBinding(inner, {}, swatches)
+        raw_batch, k_arr = np.zeros((2, 3, 2), dtype=np.float64), np.arange(2, dtype=np.int32)
+
+        for sec, sub, exp_key in (
+            (sec_seat_r_chase, sub_seat_r_chase, keys["leather"]),
+            (sec_seat_l_chase, sub_seat_l_culled, keys["culled"]),
+            (sec_int_chase, sub_int_chrome_sw, keys["chrome"]),
+        ):
+            assert cb.material(sec, sub, mats.shared) == mats.textured
+            exp_uv = t.solid_uv(exp_key)
+            assert cb.sub_uv_batch(sec, sub, k_arr, raw_batch)[1::2] == (exp_uv, (exp_key,))
+            assert cb.sub_uv_fn(sec, sub)(0, [(0.0, 0.0)] * 3) == ([exp_uv] * 3, exp_key)
+            assert cb.triangle_uvs(sec, sub, 0, [(0.0, 0.0)] * 3) == ([exp_uv] * 3, exp_key)
+
+        lazy_sub = carbin.SubSection("metal", 0, 4, tfs["culled"], [0, 1, 2])
+        lazy_sec = mk_sec("seatL", verts_back, [lazy_sub])
+        assert cb.material(lazy_sec, lazy_sub, mats.shared) == mats.textured
+        assert cb.sub_uv_batch(lazy_sec, lazy_sub, np.arange(1, dtype=np.int32), raw_batch[:1])[3] == (keys["culled"],)
+
+        assert cb.material(sec_int_chase, sub_int_chrome_tile, mats.shared) == forza2dsf.CHROME
+        assert cb.material(sec_cage_chase, sub_cage_chrome, mats.shared) == forza2dsf.CHROME
+        assert cb.material(sec_int_chase, sub_int_badge_cut, mats.shared) is None
+        assert cb.material(sec_int_chase, sub_int_wood, mats.shared) == mats.textured
+        assert cb.sub_uv_batch(sec_int_chase, sub_int_wood, k_arr, raw_batch)[3] == (("flat",) + wood_rgba,)
+        assert cb.atlas_triangles == 0 and cb.flat_triangles == 0
+
+
+def test_convert_interior_wires_chase_swatches_for_planned_and_culled():
+    # Issue #758 end-to-end: convert_interior with head culling + ChaseCabin must resolve both
+    # head-visible swatches (seatR/leather, interior/chrome) and head-culled swatches
+    # (seatL/metal occluded behind an opaque bulkhead) to their true interior_LOD0 swatch cells.
+    import copy
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    import numpy as np
+
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit import interior as ci
+
+    atlas_tuple, quad_verts, tfs, keys = _chase_swatch_fixture()
+    idx = [0, 1, 2, 0, 2, 3]
+    # Place an opaque occluder wall at z = +0.5 that hides seatL at z = +1.0 from every
+    # head-cull eye around (0, 0, 0), so head culling drops seatL completely while chase_whole keeps it.
+    wall_pts = [(-2.0, -2.0, 0.5), (2.0, -2.0, 0.5), (2.0, 2.0, 0.5), (-2.0, 2.0, 0.5)]
+    wall_uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    wall_verts = [carbin.Vertex(p, uv, (0.0, 0.0), (0.0, 0.0, -1.0)) for p, uv in zip(wall_pts, wall_uvs, strict=True)]
+
+    sec_int = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=quad_verts(-0.5) + wall_verts,
+        subsections=[
+            carbin.SubSection("chrome", 0, 4, tfs["chrome_sw"], idx),
+            carbin.SubSection("wood", 0, 4, tfs["leather"], [4, 5, 6, 4, 6, 7]),
+        ],
+    )
+    sec_seat_r = carbin.Section(
+        "seatR",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=quad_verts(-0.6),
+        subsections=[carbin.SubSection("leather", 0, 4, tfs["leather"], idx)],
+    )
+    sec_seat_l = carbin.Section(
+        "seatL",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=quad_verts(1.0),
+        subsections=[carbin.SubSection("metal", 0, 4, tfs["culled"], idx)],
+    )
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": sec_int, "seatR": sec_seat_r, "seatL": sec_seat_l},
+        eye=(0.0, 0.0, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+    )
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    chase_obj = chase.ChaseCabin(place=place, body=[], lod=1)
+    fake_donors = types.SimpleNamespace(fresh=lambda _z: None)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=atlas_tuple),
+    ):
+        car = types.SimpleNamespace(name="SYNTH_SWATCH_10", folder=Path(tmp), body=[])
+        rep = ci.convert_interior(
+            None,
+            copy.deepcopy(_minimal_kind1_interior()),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(shell=False, cull=True, cull_resolution=64),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+            chase=chase_obj,
+        )
+    # Confirm head culling actually dropped seatL (so key_culled had to be registered via chase_swatches).
+    assert rep["visibility"]["triangles_after"] < rep["visibility"]["triangles_before"]
+    assert chase_obj.report["swatch_subsections"] == 3
+    raw_batch = np.zeros((2, 3, 2), dtype=np.float64)
+    k_arr = np.arange(2, dtype=np.int32)
+    seen = {}
+    for s in chase_obj.sections:
+        for sub in s.subsections:
+            if s.name == "seatR" and sub.material == "leather":
+                seen["seatR"] = chase_obj.binding.sub_uv_batch(s, sub, k_arr, raw_batch)[3]
+            elif s.name == "seatL" and sub.material == "metal":
+                seen["seatL"] = chase_obj.binding.sub_uv_batch(s, sub, k_arr, raw_batch)[3]
+            elif s.name == "interior" and sub.material == "chrome" and sub.uv_transform == tfs["chrome_sw"]:
+                assert (
+                    chase_obj.binding.material(s, sub, chase_obj.shared) == chase_obj.binding.inner.materials.textured
+                )
+                seen["chrome_sw"] = chase_obj.binding.sub_uv_batch(s, sub, k_arr, raw_batch)[3]
+    assert seen == {
+        "seatR": (keys["leather"],),
+        "seatL": (keys["culled"],),
+        "chrome_sw": (keys["chrome"],),
+    }
