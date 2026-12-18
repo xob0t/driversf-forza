@@ -266,6 +266,64 @@ function Test-VmRunning {
     return [bool]($list | Where-Object { $_.Trim() -ieq $VmVmx })
 }
 
+# VMware Workstation's vmrun can report these transiently for a running VM right after a cold
+# boot while VMware Tools / vmware-authd settle (issue #620). Only retried while Test-VmRunning
+# still lists the VM; a genuinely powered-off VM fails on the first attempt with no sleep.
+$VmTransientErrorPattern = 'The virtual machine is not powered on|VMware Tools are not running'
+$VmTransientRetries = 3
+$VmTransientBackoffSeconds = @(2, 5, 10)
+
+function Test-VmTransientError([string]$Out) {
+    return $Out -match $VmTransientErrorPattern
+}
+
+function Get-VmRetryDelay([int]$Attempt, [int[]]$BackoffSeconds) {
+    if ($null -eq $BackoffSeconds -or $BackoffSeconds.Count -eq 0) { return 0 }
+    return $BackoffSeconds[[math]::Min($Attempt - 1, $BackoffSeconds.Count - 1)]
+}
+
+function Invoke-VmrunWithRetry {
+    # Bounded retry around Invoke-Vmrun for idempotent VM/guest ops (copyFileFromHostToGuest,
+    # setSharedFolderState) when vmrun transiently says the VM is not powered on or Tools are not
+    # running while Test-VmRunning still lists the VM. Non-transient errors and genuinely stopped
+    # VMs fail immediately without sleeping.
+    param(
+        [Parameter(Mandatory, Position = 0)] [string[]]$VmrunArgs,
+        [switch]$Guest,
+        [int]$Timeout = 600,
+        [int]$Retries = $VmTransientRetries,
+        [int[]]$BackoffSeconds = $VmTransientBackoffSeconds,
+        [scriptblock]$Say = { param($t) $t | Out-Host }
+    )
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        $r = Invoke-Vmrun $VmrunArgs -Guest:$Guest -Quiet -Timeout $Timeout
+        if ($r.Exit -eq 0) { return $r }
+        $transient = Test-VmTransientError $r.Out
+        if (-not $transient -or $attempt -gt $Retries -or -not (Test-VmRunning)) {
+            $after = if ($attempt -gt 1) { " after $attempt attempts" } else { '' }
+            throw "vmrun $($VmrunArgs[0]) failed$after (exit $($r.Exit)): $($r.Out)"
+        }
+        $delay = Get-VmRetryDelay $attempt $BackoffSeconds
+        & $Say "  ${VmName}: vmrun $($VmrunArgs[0]) transient failure (attempt $attempt/$($Retries + 1), VM still listed as running): $($r.Out); retrying in ${delay}s"
+        if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+    }
+}
+
+function Copy-VmFileToGuest {
+    param(
+        [Parameter(Mandatory, Position = 0)] [string]$HostPath,
+        [Parameter(Mandatory, Position = 1)] [string]$GuestPath,
+        [int]$Timeout = 600,
+        [int]$Retries = $VmTransientRetries,
+        [int[]]$BackoffSeconds = $VmTransientBackoffSeconds,
+        [scriptblock]$Say = { param($t) $t | Out-Host }
+    )
+    Invoke-VmrunWithRetry @('copyFileFromHostToGuest', $VmVmx, $HostPath, $GuestPath) -Guest `
+        -Timeout $Timeout -Retries $Retries -BackoffSeconds $BackoffSeconds -Say $Say
+}
+
 function Test-VmSession {
     # Tools answering and the autologon desktop up: explorer and a vmtoolsd owned by the user
     # (the session instance runProgramInGuest -interactive needs). Workstation 26's
@@ -422,7 +480,7 @@ function Set-VmRepoShare([string]$Path) {
     # ran from. A series from another checkout (a git worktree) must see that one: its out\ builds
     # and its harness scripts. A marker file proves the guest sees $Path.
     $Path = (Resolve-Path -LiteralPath $Path).Path
-    Invoke-Vmrun @('setSharedFolderState', $VmVmx, 'Repo', $Path, 'readonly') | Out-Null
+    Invoke-VmrunWithRetry @('setSharedFolderState', $VmVmx, 'Repo', $Path, 'readonly') | Out-Null
     $name = "vm-share-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     $marker = Join-Path $Path "out\$name"
     New-Item -ItemType Directory -Force -Path (Split-Path $marker) | Out-Null
@@ -438,10 +496,22 @@ function Set-VmRepoShare([string]$Path) {
     } finally { Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue }
 }
 
-function Invoke-VmScript([string]$GuestScript, [string[]]$GuestArguments = @(), [int]$Timeout = 3600) {
+function Invoke-VmScript {
     # The command line goes into a wrapper script copied into the guest, so no quoting passes
     # through vmrun; the wrapper starts the real script hidden in the user's desktop session
     # and hands back its exit code. Arguments are joined like sandbox.ps1 does for wsb exec.
+    # -RetryTransient also retries runProgramInGuest on transient vmrun errors while the VM is
+    # still listed as running (safe for idempotent setup scripts such as setup-vm.ps1; omitted
+    # for run-test.ps1 so a mid-run Tools drop cannot launch a second game run).
+    param(
+        [Parameter(Position = 0)] [string]$GuestScript,
+        [Parameter(Position = 1)] [string[]]$GuestArguments = @(),
+        [Parameter(Position = 2)] [int]$Timeout = 3600,
+        [switch]$RetryTransient,
+        [int]$Retries = $VmTransientRetries,
+        [int[]]$BackoffSeconds = $VmTransientBackoffSeconds,
+        [scriptblock]$Say = { param($t) $t | Out-Host }
+    )
     $commandLine = "-NoProfile -ExecutionPolicy Bypass -File $GuestScript $($GuestArguments -join ' ')"
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $wrapper = Join-Path $env:TEMP "dsfforza-vm-exec-$id.ps1"
@@ -451,16 +521,30 @@ function Invoke-VmScript([string]$GuestScript, [string[]]$GuestArguments = @(), 
         'exit $p.ExitCode'
     ) | Set-Content -LiteralPath $wrapper -Encoding UTF8
     try {
-        Invoke-Vmrun @('copyFileFromHostToGuest', $VmVmx, $wrapper, $guestWrapper) -Guest | Out-Null
+        Copy-VmFileToGuest $wrapper $guestWrapper -Retries $Retries -BackoffSeconds $BackoffSeconds -Say $Say | Out-Null
         # Right after logon the session's vmtoolsd runs before VMware counts the user as logged in
         # interactively; that error is retried for up to 3 minutes.
         $retryUntil = (Get-Date).AddMinutes(3)
+        $transientAttempt = 0
         do {
             $r = Invoke-Vmrun @('runProgramInGuest', $VmVmx, '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
                 '-WindowStyle', 'Hidden', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestWrapper) -Guest -Quiet -Timeout $Timeout
             $notYet = $r.Out -match 'must be logged in interactively'
-            if ($notYet) { Start-Sleep -Seconds 10 }
-        } while ($notYet -and (Get-Date) -lt $retryUntil)
+            if ($notYet) {
+                if ((Get-Date) -ge $retryUntil) { break }
+                Start-Sleep -Seconds 10
+                continue
+            }
+            if ($r.Exit -eq 0) { break }
+            if ($RetryTransient -and (Test-VmTransientError $r.Out) -and $transientAttempt -lt $Retries -and (Test-VmRunning)) {
+                $transientAttempt++
+                $delay = Get-VmRetryDelay $transientAttempt $BackoffSeconds
+                & $Say "  ${VmName}: vmrun runProgramInGuest transient failure (attempt $transientAttempt/$($Retries + 1), VM still listed as running): $($r.Out); retrying in ${delay}s"
+                if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+                continue
+            }
+            break
+        } while ($true)
         Invoke-Vmrun @('deleteFileInGuest', $VmVmx, $guestWrapper) -Guest -Quiet -Timeout 60 | Out-Null
         if ($r.Exit -ne 0 -or $r.Out -match 'non-zero exit code') { throw "guest command failed ($($r.Out)): $commandLine" }
         return $r.Out

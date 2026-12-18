@@ -298,7 +298,7 @@ function Confirm-Vm {
     & $vmScript Start -Vm $vmTarget.Id | Where-Object { $_ -notmatch ' ready; host output' }
     & $vmScript Share -Vm $vmTarget.Id -RepoPath $repo | Out-Null
     & $vmScript Exec -Vm $vmTarget.Id -Script C:\Repo\tools\wsb\guest\setup-vm.ps1 -TimeoutSeconds 300 `
-        -Arguments @('-Phase', 'Profile', '-Resolution', $Resolution, '-Tag', $vmTarget.Name) | Out-Null
+        -Arguments @('-Phase', 'Profile', '-Resolution', $Resolution, '-Tag', $vmTarget.Name) -RetryTransient | Out-Null
 }
 
 # -Vm: root files each run takes from the host game folder rather than the guest's C:\Game.

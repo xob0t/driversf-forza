@@ -53,7 +53,8 @@ param(
     [string]$RepoPath,                   # Share: the checkout C:\Repo shows
     [switch]$NoSession,  # Start: skip the session setup (vm-build.ps1 before provisioning)
     [int]$IdleMinutes = 0,               # StopIdle: wait this long first
-    [string]$Stamp                       # StopIdle: the series stamp it was armed with
+    [string]$Stamp,                      # StopIdle: the series stamp it was armed with
+    [switch]$RetryTransient              # Exec: retry runProgramInGuest on transient vmrun errors (idempotent scripts)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -136,9 +137,9 @@ foreach ($target in $targets) {
                 Copy-HostDlls   # C:\Output\HostDll for run-test.ps1 (made by the sandbox's Start before)
                 if (-not $NoSession) {
                     # This checkout's copy: C:\Repo still shows whichever checkout the last series left.
-                    Invoke-Vmrun @('copyFileFromHostToGuest', $VmVmx, (Join-Path $PSScriptRoot 'guest\setup-vm.ps1'), 'C:\dsf\setup-vm.ps1') -Guest | Out-Null
+                    Copy-VmFileToGuest (Join-Path $PSScriptRoot 'guest\setup-vm.ps1') 'C:\dsf\setup-vm.ps1' | Out-Null
                     Invoke-VmScript -GuestScript 'C:\dsf\setup-vm.ps1' `
-                        -GuestArguments @('-Phase', 'Session', '-DisplaySize', $DisplaySize, '-Tag', $VmName) -Timeout 300 | Out-Null
+                        -GuestArguments @('-Phase', 'Session', '-DisplaySize', $DisplaySize, '-Tag', $VmName) -Timeout 300 -RetryTransient | Out-Null
                 }
                 "$VmName ready; host output: $VmOutputHost"
             } finally { $lifecycle.ReleaseMutex() }
@@ -153,11 +154,11 @@ foreach ($target in $targets) {
             if (-not (Test-VmRunning)) { throw "$VmName is not running; run Start first" }
             if ($HostScript) {
                 $guestCopy = "C:\dsf\$([IO.Path]::GetFileName($HostScript))"
-                Invoke-Vmrun @('copyFileFromHostToGuest', $VmVmx, (Resolve-Path $HostScript).Path, $guestCopy) -Guest | Out-Null
+                Copy-VmFileToGuest (Resolve-Path $HostScript).Path $guestCopy | Out-Null
                 $Script = $guestCopy
             }
             if (-not $Script) { throw '-Script (a guest path such as C:\Repo\tools\wsb\guest\run-test.ps1) or -HostScript is required' }
-            Invoke-VmScript -GuestScript $Script -GuestArguments $Arguments -Timeout $TimeoutSeconds
+            Invoke-VmScript -GuestScript $Script -GuestArguments $Arguments -Timeout $TimeoutSeconds -RetryTransient:$RetryTransient
         }
     }
 }
