@@ -248,7 +248,7 @@ HIGH_BRAKE_RISE = 0.08
 # lower first. Groups that miss out share an entry of the same function and
 # side, else of their fallback() function (same side first, then any side at the
 # same end), else stay unlit. Red lenses over indicators
-# (_red_lens_indicators) add two lamps to 58 cars; on full hosts they come
+# (_red_lens_indicators) add extra BRAKE_IND lamps; on full hosts they come
 # after the reverse lamps (AUD_RS4_06, TOY_Camry_07 lost theirs), and the
 # position lamps they push out (BMW_M5_12, VIP_Viper_13 on 147, 182) light
 # with the head or tail lamps.
@@ -791,9 +791,9 @@ def _single_link(points, gap: float) -> list[list[int]]:
 
 
 def _high_brake(records) -> None:
-    """A centre tail lamp above the side tail lamps (or the only tail lamp in
-    the middle) is the high-mounted stop lamp: brakes only. FM4 cars only: HIGH_BRAKE_RISE is a fit
-    (TODO(fit, #512)); on FH1 cars _brake_only decides from the lamp states."""
+    """A centre tail lamp above the side tail lamps is the high-mounted stop lamp:
+    brakes only. FM4 cars only: HIGH_BRAKE_RISE is a fit (TODO(fit, #512)); on FH1 cars
+    _brake_only decides from the lamp states."""
 
     def mean_y(rs):
         finest = min(r.lod for r in rs)
