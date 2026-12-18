@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import struct
 
+from dsfforza import _accel
+
 MIN_MATCH = 2
 NUM_CHARS = 256
 VERBATIM, ALIGNED, UNCOMPRESSED = 1, 2, 3
@@ -505,8 +507,17 @@ class LzxDecoder:
             i += 5
 
 
-def xmem_decompress(data: bytes, size: int, window_bits: int = 17) -> bytes:
-    """Decompress an XMemCompress chunked LZX stream to `size` bytes."""
+_LZX_ERRORS = {
+    -3: "over-subscribed Huffman table",
+    -4: "invalid Huffman code",
+    -5: "bad block type",
+    -6: "uncompressed block truncated",
+    -7: "corrupt or truncated LZX stream",
+}
+
+
+def _xmem_decompress_py(data: bytes, size: int, window_bits: int = 17) -> bytes:
+    """Pure-Python reference XMemCompress LZX decompressor."""
     decoder = LzxDecoder(window_bits)
     out = bytearray()
     pos = 0
@@ -527,3 +538,21 @@ def xmem_decompress(data: bytes, size: int, window_bits: int = 17) -> bytes:
     if len(out) != size:
         raise LzxError(f"decompressed {len(out)} bytes, expected {size}")
     return bytes(out)
+
+
+def xmem_decompress(data: bytes, size: int, window_bits: int = 17) -> bytes:
+    """Decompress an XMemCompress chunked LZX stream to `size` bytes."""
+    if window_bits not in POSITION_SLOTS:
+        raise LzxError(f"unsupported window size 2^{window_bits}")
+    if size < 0:
+        raise LzxError(f"decompressed 0 bytes, expected {size}")
+    res = _accel.lzx_decompress(data, size, window_bits)
+    if res is not None:
+        rc, payload = res
+        if rc == 0:
+            return payload  # type: ignore[return-value]
+        if rc == -8:
+            raise LzxError(f"decompressed {payload} bytes, expected {size}")
+        if rc != -1:
+            raise LzxError(_LZX_ERRORS.get(rc, f"LZX decode error ({rc})"))
+    return _xmem_decompress_py(data, size, window_bits)

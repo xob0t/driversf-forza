@@ -185,36 +185,36 @@ inline bool hit_leaf_quad_sse2(
     double t_min,
     int32_t& last_hit
 ) {
-    const __m128 e2x = _mm_load_ps(lq.e2x);
-    const __m128 e2y = _mm_load_ps(lq.e2y);
-    const __m128 e2z = _mm_load_ps(lq.e2z);
+    const __m128 e2x = _mm_loadu_ps(lq.e2x);
+    const __m128 e2y = _mm_loadu_ps(lq.e2y);
+    const __m128 e2z = _mm_loadu_ps(lq.e2z);
     // pvec = cross(dir, e2)
     const __m128 px = _mm_sub_ps(_mm_mul_ps(vdy, e2z), _mm_mul_ps(vdz, e2y));
     const __m128 py = _mm_sub_ps(_mm_mul_ps(vdz, e2x), _mm_mul_ps(vdx, e2z));
     const __m128 pz = _mm_sub_ps(_mm_mul_ps(vdx, e2y), _mm_mul_ps(vdy, e2x));
 
-    const __m128 e1x = _mm_load_ps(lq.e1x);
-    const __m128 e1y = _mm_load_ps(lq.e1y);
-    const __m128 e1z = _mm_load_ps(lq.e1z);
+    const __m128 e1x = _mm_loadu_ps(lq.e1x);
+    const __m128 e1y = _mm_loadu_ps(lq.e1y);
+    const __m128 e1z = _mm_loadu_ps(lq.e1z);
     const __m128 det = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e1x, px), _mm_mul_ps(e1y, py)), _mm_mul_ps(e1z, pz));
-    const __m128 det_tol = _mm_load_ps(lq.det_tol);
+    const __m128 det_tol = _mm_loadu_ps(lq.det_tol);
     // Unused lanes have det=0, det_tol=-1 -> det > -det_tol is 0 > 1 (false).
     __m128 m = _mm_cmpgt_ps(det, _mm_sub_ps(_mm_setzero_ps(), det_tol));
     if (!_mm_movemask_ps(m)) return false;
 
-    const __m128 tvx = _mm_sub_ps(vox, _mm_load_ps(lq.ax));
-    const __m128 tvy = _mm_sub_ps(voy, _mm_load_ps(lq.ay));
-    const __m128 tvz = _mm_sub_ps(voz, _mm_load_ps(lq.az));
+    const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
+    const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
+    const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
     const __m128 u = _mm_add_ps(_mm_add_ps(_mm_mul_ps(tvx, px), _mm_mul_ps(tvy, py)), _mm_mul_ps(tvz, pz));
 
     const __m128 tv_l1 = _mm_add_ps(
         _mm_add_ps(_mm_andnot_ps(vsign, tvx), _mm_andnot_ps(vsign, tvy)),
         _mm_andnot_ps(vsign, tvz)
     );
-    const __m128 pos_scale = _mm_add_ps(_mm_add_ps(tv_l1, _mm_load_ps(lq.a_l1)), vo_l1);
+    const __m128 pos_scale = _mm_add_ps(_mm_add_ps(tv_l1, _mm_loadu_ps(lq.a_l1)), vo_l1);
     const __m128 v1e4 = _mm_set1_ps(1e-4f);
     const __m128 v1e6 = _mm_set1_ps(1e-6f);
-    const __m128 e2_l1 = _mm_load_ps(lq.e2_l1);
+    const __m128 e2_l1 = _mm_loadu_ps(lq.e2_l1);
     const __m128 u_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e4, pos_scale), e2_l1), det_tol), v1e6);
 
     m = _mm_and_ps(m, _mm_cmpge_ps(u, _mm_sub_ps(_mm_setzero_ps(), u_tol)));
@@ -227,7 +227,7 @@ inline bool hit_leaf_quad_sse2(
     const __m128 qz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
     const __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, qx), _mm_mul_ps(vdy, qy)), _mm_mul_ps(vdz, qz));
 
-    const __m128 e1_l1 = _mm_load_ps(lq.e1_l1);
+    const __m128 e1_l1 = _mm_loadu_ps(lq.e1_l1);
     const __m128 v_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e4, pos_scale), e1_l1), det_tol), v1e6);
     m = _mm_and_ps(m, _mm_cmpge_ps(v, _mm_sub_ps(_mm_setzero_ps(), v_tol)));
     m = _mm_and_ps(m, _mm_cmple_ps(_mm_add_ps(u, v), _mm_add_ps(det, _mm_add_ps(u_tol, v_tol))));
@@ -659,18 +659,18 @@ struct SkyBvh {
             int mask = 0;
 
 #if DSFF_HAS_SSE2
-            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lx), vox), vix);
-            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hx), vox), vix);
+            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lx), vox), vix);
+            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hx), vox), vix);
             __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
             __m128 tmax = _mm_max_ps(tx0, tx1);
 
-            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.ly), voy), viy);
-            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hy), voy), viy);
+            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.ly), voy), viy);
+            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hy), voy), viy);
             tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
             tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
 
-            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lz), voz), viz);
-            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hz), voz), viz);
+            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lz), voz), viz);
+            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hz), voz), viz);
             tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
             tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
 

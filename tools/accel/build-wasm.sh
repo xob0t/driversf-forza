@@ -49,9 +49,9 @@ mkdir -p "$OUT_DIR"
 
 VER_OUT=$(em++ --version)
 if [ "$DEBUG_BUILD" -eq 1 ]; then
-    OPT_FLAGS="-O0 -g"
+    OPT_FLAGS="-O0 -g -msimd128 -msse2"
 else
-    OPT_FLAGS="-O2 -fno-fast-math -ffp-contract=off -DNDEBUG"
+    OPT_FLAGS="-O2 -msimd128 -msse2 -fno-fast-math -ffp-contract=off -DNDEBUG"
 fi
 
 # Collect sorted .cpp sources.

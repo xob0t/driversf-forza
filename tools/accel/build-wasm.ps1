@@ -38,7 +38,7 @@ if (-not $emsdkEnv -and -not (Get-Command em++ -ErrorAction SilentlyContinue)) {
 }
 
 $sources = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + $_.FullName + '"' }
-$opt = if ($DebugBuild) { '-O0 -g' } else { '-O2 -fno-fast-math -ffp-contract=off -DNDEBUG' }
+$opt = if ($DebugBuild) { '-O0 -g -msimd128 -msse2' } else { '-O2 -msimd128 -msse2 -fno-fast-math -ffp-contract=off -DNDEBUG' }
 $soPath = Join-Path $out 'dsff_accel.so'
 $flags = "-std=c++17 -fno-exceptions -fno-rtti -fPIC -sSIDE_MODULE=1 -Wall $opt"
 $emCmd = "em++ $flags " + ($sources -join ' ') + " -o `"$soPath`""
