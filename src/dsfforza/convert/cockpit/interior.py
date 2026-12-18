@@ -674,17 +674,24 @@ def convert_interior(
             )
 
         # Planned for the head view alone: the chase cabin maps into those regions or draws
-        # flat (chase.chase_flats), so it never costs the cockpit view resolution.
+        # flat (chase.chase_flats) and resolves its swatches (chase.chase_swatches), so it
+        # never costs the cockpit view resolution.
         t = texturing()
         t.plan(current, {0}, extra_solids=needle_colours)
-        flats = {}
+        flats, swatches = {}, {}
         if chase_current:
-            from dsfforza.convert.cockpit.chase import chase_flats
+            from dsfforza.convert.cockpit.chase import chase_flats, chase_swatches
 
             flats = chase_flats(t, chase_current)
-            if flats:
+            swatches = chase_swatches(t, chase_current)
+            extra = {
+                k: k[1:]
+                for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
+                if k not in t.solids
+            }
+            if extra:
                 t = texturing()
-                t.plan(current, {0}, extra_solids={**needle_colours, **{k: k[1:] for k in flats.values()}})
+                t.plan(current, {0}, extra_solids={**needle_colours, **extra})
         child(texc, "DXTC").payload = dds_placeholder
         gloss = {}
         if t.gloss_materials:
@@ -803,8 +810,9 @@ def convert_interior(
         chase.sections = chase_current
         chase.sky_occluders = cockpit_occluders
         chase._lazy_cell = cell
-        chase.binding, chase.shared = ChaseBinding(binding, flats), mats.shared
+        chase.binding, chase.shared = ChaseBinding(binding, flats, swatches), mats.shared
         chase.report["flat_subsections"] = sum(1 for k in flats if isinstance(k, int))
+        chase.report["swatch_subsections"] = sum(1 for k in swatches if isinstance(k, int))
         chase.layout = dict(layout)
     log(f"interior atlas: {t.summary()}")
     if t.gloss_materials:

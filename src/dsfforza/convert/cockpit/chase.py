@@ -254,15 +254,35 @@ def region_of(t, family: str, uvs):
     return None
 
 
-def _atlas_textured(t, section, sub):
-    """Texturing's SubMaterial when the subsection samples a planned atlas family as a
-    picture (not a swatch, tiling, flat, digital display), else None."""
+def _atlas_submaterial(t, section, sub):
+    """Texturing's SubMaterial when the subsection samples a planned atlas family
+    (not a digital display, mirror, FORCE_FLAT or borrowed flat section), else None."""
     from dsfforza.convert.cockpit.geometry import DIGITAL_TECHNIQUES, FORCE_FLAT
 
-    if sub.material.lower() in DIGITAL_TECHNIQUES or FORCE_FLAT.match(sub.material) or getattr(section, "flat", False):
+    low = sub.material.lower()
+    if (
+        low in DIGITAL_TECHNIQUES
+        or low.startswith("mirror")
+        or FORCE_FLAT.match(sub.material)
+        or getattr(section, "flat", False)
+    ):
         return None
     m = t.submaterial(section, sub)
-    return m if m.kind == "textured" and t._uses_atlas(m) else None
+    return m if t._uses_atlas(m) else None
+
+
+def _atlas_textured(t, section, sub):
+    """Texturing's SubMaterial when the subsection samples a planned atlas family as a
+    picture (not a swatch, tiling, flat, mirror, digital display), else None."""
+    m = _atlas_submaterial(t, section, sub)
+    return m if m is not None and m.kind == "textured" else None
+
+
+def _atlas_swatch(t, section, sub):
+    """Texturing's SubMaterial when the subsection samples a planned atlas family as a
+    swatch (not a picture, tiling, flat, mirror, digital display), else None."""
+    m = _atlas_submaterial(t, section, sub)
+    return m if m is not None and m.kind == "swatch" else None
 
 
 def _flat_key(section, sub) -> tuple:
@@ -304,18 +324,70 @@ def chase_flats(t, sections) -> dict:
     return out
 
 
+def chase_swatches(t, sections) -> dict:
+    """id(subsection) (and (section.name, sub.material, sub.uv_transform) for lazy culled
+    copies) -> its solid swatch cell key ("swatch", r, g, b, a), or None for alpha-tested
+    swatches cut out below alpha 128, matching Texturing._layout's swatch resolution on
+    `t`'s atlases. Unplanned chase_whole / decimated / culled SubSection copies have fresh
+    Python object ids not in t.planned, so t.material() would otherwise see m.colour=None
+    and fall back to fm.TRIM (FLAT_DEFAULT or GLOBAL_LOD_Chrome; issue #758)."""
+    out = {}
+    for s in sections:
+        for sub in s.subsections:
+            m = _atlas_swatch(t, s, sub)
+            if m is None or not all(math.isfinite(b) for b in m.bounds):
+                continue
+            raw = m.colour if m.colour is not None else fm.footprint_colour(t.atlases.get(m.family), m.bounds)
+            if m.technique in fm.ALPHA_TESTED and raw[3] < 128:
+                val = None
+            else:
+                if m.family in t.filler and raw[3] < 128:
+                    raw = tuple(t.filler[m.family][:3]) + (raw[3],)
+                val = ("swatch", *t._convert_texel(m.family, *raw))
+            out[id(sub)] = val
+            out[_flat_key(s, sub)] = val
+    return out
+
+
 class ChaseBinding:
     """add_geometry's binding for the chase cabin: CockpitBinding (the interior's materials
     and atlas), with textured triangles mapped into the head view's regions or onto their
-    subsection's flat cell (chase_flats)."""
+    subsection's flat cell (chase_flats), and swatch subsections mapped onto their sampled
+    swatch cell (chase_swatches)."""
 
-    def __init__(self, inner, flats: dict):
+    def __init__(self, inner, flats: dict, swatches: dict | None = None):
         self.inner, self.texturing, self.flats = inner, inner.texturing, flats
+        self.swatches = swatches or {}
         self.atlas_triangles = self.flat_triangles = 0  # textured triangles drawn, from the atlas / flat
 
+    def _flat_uv(self, section, sub):
+        key = self.flats.get(id(sub))
+        if key is None:
+            key = self.flats.get(_flat_key(section, sub))
+        return key, (self.texturing.solid_uv(key) if key is not None else None)
+
+    def _swatch_key(self, section, sub):
+        sid = id(sub)
+        if sid in self.swatches:
+            return True, self.swatches[sid]
+        fk = _flat_key(section, sub)
+        if fk in self.swatches:
+            return True, self.swatches[fk]
+        return False, None
+
+    def _is_outside_chrome(self, section, sub, shared) -> bool:
+        return bool(shared.get("chrome") and self.inner.outside(section) and fm.classify(sub.material)[0] == fm.CHROME)
+
     def material(self, section, sub, shared):
+        from dsfforza.convert import forza2dsf
+
         if _atlas_textured(self.texturing, section, sub) is not None:
-            return self.inner.materials.textured
+            return forza2dsf.CHROME if self._is_outside_chrome(section, sub, shared) else self.inner.materials.textured
+        found, swatch_key = self._swatch_key(section, sub)
+        if found:
+            if swatch_key is None:
+                return shared.get(fm.SKIP)
+            return forza2dsf.CHROME if self._is_outside_chrome(section, sub, shared) else self.inner.materials.textured
         return self.inner.material(section, sub, shared)
 
     def sub_uv_fn(self, section, sub):
@@ -324,6 +396,10 @@ class ChaseBinding:
         t = self.texturing
         m = _atlas_textured(t, section, sub)
         if m is None:
+            found, swatch_key = self._swatch_key(section, sub)
+            if found and swatch_key is not None:
+                suv = t.solid_uv(swatch_key)
+                return lambda _k, raw, _suv=suv, _key=swatch_key: ([_suv] * len(raw), _key)
             return self.inner.sub_uv_fn(section, sub)
         family = m.family
         size = t.src_sizes[family]
@@ -333,10 +409,7 @@ class ChaseBinding:
         reg_info = [
             (r.src[0], r.src[1], r.src[2], r.src[3], r, t._scale_of(r), (family, idx)) for idx, r in enumerate(regions)
         ]
-        flat_key = self.flats.get(id(sub))
-        if flat_key is None:
-            flat_key = self.flats.get(_flat_key(section, sub))
-        flat_suv = t.solid_uv(flat_key) if flat_key is not None else None
+        flat_key, flat_suv = self._flat_uv(section, sub)
         is_tile = isinstance(m, dm.TileWrapped)
         m_uv = m.uv
 
@@ -379,6 +452,9 @@ class ChaseBinding:
         t = self.texturing
         m = _atlas_textured(t, section, sub)
         if m is None:
+            found, swatch_key = self._swatch_key(section, sub)
+            if found and swatch_key is not None:
+                return None, t.solid_uv(swatch_key), None, (swatch_key,)
             return self.inner.sub_uv_batch(section, sub, k_arr, raw_uv0)
         if isinstance(m, dm.TileWrapped):
             return None
@@ -386,10 +462,7 @@ class ChaseBinding:
         w, h = t.src_sizes[family]
         dst_w, dst_h = t.size
         regions = t.regions.get(family, ())
-        flat_key = self.flats.get(id(sub))
-        if flat_key is None:
-            flat_key = self.flats.get(_flat_key(section, sub))
-        flat_suv = t.solid_uv(flat_key) if flat_key is not None else None
+        flat_key, flat_suv = self._flat_uv(section, sub)
         n_tris = len(k_arr)
         if not regions:
             self.flat_triangles += n_tris
@@ -452,6 +525,9 @@ class ChaseBinding:
         t = self.texturing
         m = _atlas_textured(t, section, sub)
         if m is None:
+            found, swatch_key = self._swatch_key(section, sub)
+            if found and swatch_key is not None:
+                return [t.solid_uv(swatch_key)] * len(raw_uvs), swatch_key
             return self.inner.triangle_uvs(section, sub, triangle_index, raw_uvs)
         uvs = dm.triangle_uv(m, raw_uvs)
         r = region_of(t, m.family, uvs)
