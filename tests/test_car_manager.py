@@ -2,25 +2,103 @@
 fake game folder (synthetic archive and packages, no game data)."""
 
 import json
+import os
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.test_dsfcar import car_sp, dds, leaf, manifest, node, png
 
-from dsfforza.build import car_manager, car_package, dsfcar
+from dsfforza.build import car_manager, car_package, clone_vehicle, dsfcar
 from dsfforza.formats.chnk import write_chunk
-from dsfforza.formats.vehicles import SSLP_RECORD
+from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD
 
 
-def archive(path: Path, ids: list[int]) -> None:
-    """A vehicle archive whose SSLP has kind 0, 1 and 2 records for each base ID."""
+def _uid(seed: int) -> bytes:
+    """Deterministic 8-byte UID shaped like vanilla/Forza resource UIDs."""
+    return clone_vehicle.vanilla_like_uid(struct.pack("<I", seed >> 12), (seed & 0xFFF) or 1)
+
+
+def _modl_bytes(part_uids: list[bytes]) -> bytes:
+    """Minimal valid MODL leaf holding `part_uids` at each 0x60-byte part record's +0x40."""
+    if not part_uids:
+        return b"\0" * 16
+    buf = bytearray(0x10 + len(part_uids) * 0x60)
+    struct.pack_into("<I", buf, 0, len(part_uids))
+    for i, uid in enumerate(part_uids):
+        buf[0x10 + i * 0x60 + 0x40 : 0x10 + i * 0x60 + 0x48] = uid
+    return bytes(buf)
+
+
+def _vehc_with_uids(
+    car: int | None,
+    *,
+    resources: dict[str, list[bytes]] | None = None,
+    parts: list[bytes] | None = None,
+) -> object:
+    """Synthetic VEHC with optional DRSP resource UIDs and MODL part UIDs."""
+    nonr_kids = [leaf("MODL", _modl_bytes(parts or []))]
+    if car is not None:
+        nonr_kids.extend(
+            [
+                node("VSRT", [leaf("VSVH", struct.pack("<I12x", car))], align=4),
+                leaf("VO3D", struct.pack("<I4sII", car, b"VO3D", 1, 0)),
+                leaf("UPVH", struct.pack("<20sI8x", b"UPVH", car)),
+                node("SPSR", [leaf("SPID", struct.pack("<I12x", car))], align=4),
+            ]
+        )
+    vehc_kids = [node("NONR", nonr_kids, align=4)]
+    if resources:
+        drsp_kids = []
+        for tag, uids in resources.items():
+            head_tag = clone_vehicle.UID_HEADERS[tag]
+            for uid in uids:
+                drsp_kids.append(node(tag, [leaf(head_tag, uid + b"\0" * 8)], align=4))
+        vehc_kids.append(node("MDXN", [node("DRSP", drsp_kids, align=4)], align=4))
+    return node("VEHC", vehc_kids)
+
+
+def _car_sp_with_uids(
+    path: Path,
+    *,
+    car: int = 1,
+    host: int = 205,
+    v0_resources: dict[str, list[bytes]] | None = None,
+    v0_parts: list[bytes] | None = None,
+    v1_resources: dict[str, list[bytes]] | None = None,
+    v1_parts: list[bytes] | None = None,
+    v2_resources: dict[str, list[bytes]] | None = None,
+    v2_parts: list[bytes] | None = None,
+) -> bytes:
+    records = b"".join(VSCT_RECORD.pack(host, 1, 2, 3, b"host", *range(6)) for _ in range(3))
+    entries = [
+        _vehc_with_uids(car, resources=v0_resources, parts=v0_parts),
+        _vehc_with_uids(None, resources=v1_resources, parts=v1_parts),
+        _vehc_with_uids(None, resources=v2_resources, parts=v2_parts),
+        leaf("VSCT", records),
+    ]
+    with path.open("wb") as f:
+        write_chunk(f, None, entries)
+    return path.read_bytes()
+
+
+def archive(
+    path: Path,
+    ids: list[int],
+    *,
+    vehcs: list[tuple[dict[str, list[bytes]] | None, list[bytes] | None]] | None = None,
+) -> None:
+    """A vehicle archive whose SSLP has kind 0, 1 and 2 records for each base ID,
+    plus optional VEHC entries defining resource/part UIDs."""
     records = b"".join(SSLP_RECORD.pack(i + 1000 * k, 3 * n + k, k) for n, i in enumerate(ids) for k in range(3))
     head = struct.pack("<HH", 0, 3 * len(ids)) + struct.pack("<III", 0x6D000, 0x1000, 0x1000) + b"\0" * 12
+    entries = [_vehc_with_uids(None, resources=res, parts=pts) for res, pts in (vehcs or [])]
+    entries.append(node("SSIC", [node("NONR", [leaf("SSLP", head + records)], align=4)]))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
-        write_chunk(f, None, [node("SSIC", [node("NONR", [leaf("SSLP", head + records)], align=4)])])
+        write_chunk(f, None, entries)
 
 
 def plugin(game: Path, capabilities: str | None = "archive.packages archive.ids lua.packages") -> None:
@@ -36,6 +114,13 @@ class ManagerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.game = self.tmp / "game"
+        env_patch = mock.patch.dict(
+            os.environ, {car_manager.ARCHIVE_UID_CACHE_ENV: str(self.tmp / "archive-uids.json")}
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.addCleanup(car_manager._ARCHIVE_UIDS_CACHE.clear)
+        car_manager._ARCHIVE_UIDS_CACHE.clear()
         archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 4, 62])
         plugin(self.game)
         self.lines = []
@@ -753,6 +838,270 @@ class ManagerTest(unittest.TestCase):
             self.assertEqual(app.tree.item(b, "values")[-1], "")
         finally:
             root.destroy()
+
+    def uid_package(
+        self,
+        media: str,
+        *,
+        version: int = 1,
+        car: int = 1,
+        host: int = 205,
+        v0_resources: dict[str, list[bytes]] | None = None,
+        v0_parts: list[bytes] | None = None,
+        v1_resources: dict[str, list[bytes]] | None = None,
+        v1_parts: list[bytes] | None = None,
+        v2_resources: dict[str, list[bytes]] | None = None,
+        v2_parts: list[bytes] | None = None,
+        tag: str = "",
+    ) -> Path:
+        sp = _car_sp_with_uids(
+            self.tmp / f"{media}-v{version}{tag}.sp",
+            car=car,
+            host=host,
+            v0_resources=v0_resources,
+            v0_parts=v0_parts,
+            v1_resources=v1_resources,
+            v1_parts=v1_parts,
+            v2_resources=v2_resources,
+            v2_parts=v2_parts,
+        )
+        m = manifest(key=f"forza.fh1.{media}", version=version)
+        m["car"].update(model_id=car, host=host)
+        m["source"] = {"pipeline": "test", "game": "FH1", "media": media}
+        images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
+        return dsfcar.write(self.tmp / f"{media}-v{version}{tag}.dsfcar", m, sp, images)
+
+    def test_sp_uids_and_archive_uids_extract_all_resource_and_part_types(self):
+        u_sbmc, u_texc, u_maco, u_vxck, u_ixck = (_uid(i) for i in range(1, 6))
+        u_part0, u_part1, u_v2 = _uid(10), _uid(11), _uid(12)
+        sp_path = self.tmp / "all_types.sp"
+        sp_bytes = _car_sp_with_uids(
+            sp_path,
+            v0_resources={
+                "SBMC": [u_sbmc],
+                "TEXC": [u_texc],
+                "MACO": [u_maco],
+                "VXCK": [u_vxck],
+                "IXCK": [u_ixck],
+            },
+            v0_parts=[u_part0],
+            v1_parts=[u_part1],
+            v2_resources={"TEXC": [u_v2]},
+        )
+        expected = frozenset({u_sbmc, u_texc, u_maco, u_vxck, u_ixck, u_part0, u_part1, u_v2})
+        self.assertEqual(car_manager.sp_uids(sp_bytes), expected)
+        self.assertEqual(car_manager.sp_uids(sp_path), expected)
+        # Parity with clone_vehicle.defined_uids + clone_vehicle.part_uids.
+        from dsfforza.formats.chnk import read_chunk
+
+        with sp_path.open("rb") as stream:
+            root = read_chunk(stream, 0)
+            from_clone = {
+                u
+                for e in root.entries
+                if e.tag == "VEHC"
+                for u in clone_vehicle.defined_uids(stream, e) + clone_vehicle.part_uids(stream, e)
+            }
+        self.assertEqual(car_manager.sp_uids(sp_path), frozenset(from_clone))
+        arch_path = self.tmp / "arch_uids.sp"
+        archive(arch_path, [1], vehcs=[({"TEXC": [u_texc], "SBMC": [u_sbmc]}, [u_part0])])
+        self.assertEqual(car_manager.archive_uids(arch_path), frozenset({u_texc, u_sbmc, u_part0}))
+
+    def test_install_refuses_package_to_package_uid_clashes(self):
+        u_tex, u_sub, u_part, u_other = _uid(101), _uid(102), _uid(103), _uid(104)
+        m = self.manager()
+        a = m.install(
+            self.uid_package(
+                "CAR_A_10",
+                v0_resources={"TEXC": [u_tex], "SBMC": [u_sub]},
+                v1_parts=[u_part],
+            )
+        )
+        state_before = json.loads(json.dumps(m.state))
+        # Clashing texture UID is refused even with force=True, naming both keys and the UID.
+        pkg_tex = self.uid_package("CAR_B_10", v0_resources={"TEXC": [u_tex]})
+        for force in (False, True):
+            with self.subTest(force=force), self.assertRaises(SystemExit) as refused:
+                m.install(pkg_tex, force=force)
+            msg = str(refused.exception)
+            self.assertIn("forza.fh1.CAR_B_10", msg)
+            self.assertIn(a, msg)
+            self.assertIn(u_tex.hex(), msg)
+            self.assertNotIn("forza.fh1.CAR_B_10", m.state["ids"])
+            self.assertEqual(m.state, state_before)
+        # Clashing MODL part UID (in interior VEHC 1) is refused.
+        pkg_part = self.uid_package("CAR_C_10", v1_parts=[u_part])
+        with self.assertRaises(SystemExit) as refused:
+            m.install(pkg_part)
+        self.assertIn(a, str(refused.exception))
+        self.assertIn(u_part.hex(), str(refused.exception))
+        # Disabled packages still protect their UIDs so re-enabling cannot break the game.
+        m.set_enabled(a, enabled=False)
+        pkg_sub = self.uid_package("CAR_D_10", v0_resources={"SBMC": [u_sub]})
+        with self.assertRaises(SystemExit) as refused:
+            m.install(pkg_sub)
+        self.assertIn(a, str(refused.exception))
+        self.assertIn(u_sub.hex(), str(refused.exception))
+        # Disjoint UIDs install cleanly.
+        e = m.install(self.uid_package("CAR_E_10", v0_resources={"TEXC": [u_other]}))
+        self.assertIn(e, m.state["cars"])
+        self.assertEqual(m.verify(), [])
+
+    def test_install_refuses_base_archive_uid_clash(self):
+        u_arch_res, u_arch_part, u_free = _uid(201), _uid(202), _uid(203)
+        archive(
+            self.game / "Install" / "dngvehicles.sp",
+            [1, 2, 4, 62],
+            vehcs=[({"MACO": [u_arch_res]}, [u_arch_part])],
+        )
+        m = self.manager()
+        for media, kwargs, bad_uid in (
+            ("CAR_RES_10", {"v0_resources": {"MACO": [u_arch_res]}}, u_arch_res),
+            ("CAR_PRT_10", {"v0_parts": [u_arch_part]}, u_arch_part),
+        ):
+            pkg = self.uid_package(media, **kwargs)
+            with self.subTest(media=media), self.assertRaises(SystemExit) as refused:
+                m.install(pkg, force=True)
+            msg = str(refused.exception)
+            self.assertIn("dngvehicles.sp", msg)
+            self.assertIn(bad_uid.hex(), msg)
+            self.assertNotIn(f"forza.fh1.{media}", m.state["ids"])
+            self.assertEqual(m.state["cars"], {})
+        ok = m.install(self.uid_package("CAR_OK_10", v0_resources={"TEXC": [u_free]}))
+        self.assertIn(ok, m.state["cars"])
+        self.assertEqual(m.verify(), [])
+
+    def test_same_key_upgrade_allowed_and_retired_uids_released(self):
+        u1, u2, u3, u4 = (_uid(300 + i) for i in range(4))
+        m = self.manager()
+        a = m.install(self.uid_package("CAR_A_10", version=1, v0_resources={"TEXC": [u1]}, v0_parts=[u2]))
+        b = m.install(self.uid_package("CAR_B_10", version=1, v0_resources={"TEXC": [u3]}))
+        # Upgrading A with the same UIDs must NOT clash with its own previous install.
+        m.install(self.uid_package("CAR_A_10", version=2, v0_resources={"TEXC": [u1]}, v0_parts=[u2]))
+        self.assertEqual(m.state["cars"][a]["version"], 2)
+        self.assertEqual(m.verify(), [])
+        # Upgrading A to a version whose UIDs clash with B is refused and leaves A at v2 intact.
+        with self.assertRaises(SystemExit) as refused:
+            m.install(self.uid_package("CAR_A_10", version=3, v0_resources={"TEXC": [u1, u3]}))
+        self.assertIn(b, str(refused.exception))
+        self.assertIn(u3.hex(), str(refused.exception))
+        self.assertEqual(m.state["cars"][a]["version"], 2)
+        self.assertEqual(m.verify(), [])
+        # Upgrading A to fresh UIDs {u4} releases {u1, u2} so another car can use them.
+        m.install(self.uid_package("CAR_A_10", version=4, v0_resources={"TEXC": [u4]}))
+        c = m.install(self.uid_package("CAR_C_10", version=1, v0_resources={"TEXC": [u1]}, v0_parts=[u2]))
+        self.assertIn(c, m.state["cars"])
+        self.assertEqual(m.verify(), [])
+
+    def test_remove_and_uninstall_release_uids(self):
+        u1, u2 = _uid(401), _uid(402)
+        m = self.manager()
+        a = m.install(self.uid_package("CAR_A_10", v0_resources={"TEXC": [u1]}, v0_parts=[u2]))
+        pkg_b = self.uid_package("CAR_B_10", v0_resources={"TEXC": [u1]})
+        with self.assertRaises(SystemExit):
+            m.install(pkg_b)
+        m.remove(a)
+        self.assertNotIn("uids", self.state_on_disk())
+        b = m.install(pkg_b)
+        self.assertEqual(m.state["cars"][b]["id"], 5)  # 3 stays reserved for removed CAR_A_10
+        self.assertEqual(m.verify(), [])
+        m.uninstall()
+        self.assertNotIn("uids", self.state_on_disk())
+        # Reload and reinstall with the same UIDs.
+        m2 = self.manager()
+        m2.install(self.uid_package("CAR_C_10", v0_resources={"TEXC": [u1]}))
+        self.assertEqual(m2.verify(), [])
+
+    def test_verify_detects_archive_change_and_replaced_sp_clashes(self):
+        u1, u2 = _uid(501), _uid(502)
+        arch_path = self.game / "Install" / "dngvehicles.sp"
+        m = self.manager()
+        a = m.install(self.uid_package("CAR_A_10", v0_resources={"TEXC": [u1]}))
+        b = m.install(self.uid_package("CAR_B_10", v0_resources={"TEXC": [u2]}))
+        self.assertEqual(m.verify(), [])
+        # Base archive changes after install to define u1.
+        old_mtime = arch_path.stat().st_mtime_ns
+        archive(arch_path, [1, 2, 4, 62], vehcs=[({"TEXC": [u1]}, None)])
+        os.utime(arch_path, ns=(old_mtime + 2_000_000_000, old_mtime + 2_000_000_000))
+        problems = m.verify()
+        self.assertTrue(any(a in p and "dngvehicles.sp" in p and u1.hex() in p for p in problems), problems)
+        with self.assertRaises(SystemExit) as done:
+            car_manager.main(["--game", str(self.game), "verify"])
+        self.assertEqual(done.exception.code, 1)
+        # Restore clean archive.
+        archive(arch_path, [1, 2, 4, 62])
+        os.utime(arch_path, ns=(old_mtime + 4_000_000_000, old_mtime + 4_000_000_000))
+        self.assertEqual(m.verify(), [])
+        # Manually replace B's car.sp on disk with one that defines A's UID u1.
+        bad_sp = _car_sp_with_uids(self.tmp / "manual_clash.sp", v0_resources={"TEXC": [u1]})
+        (self.game / car_manager.CARS_DIR / b / "car.sp").write_bytes(bad_sp)
+        problems = m.verify()
+        self.assertTrue(any(b in p and "changed" in p for p in problems), problems)
+        self.assertTrue(any(a in p and b in p and u1.hex() in p for p in problems), problems)
+
+    def test_uid_caches_avoid_rereading_archive_and_other_packages(self):
+        u_arch, u1, u2 = _uid(601), _uid(602), _uid(603)
+        arch_path = self.game / "Install" / "dngvehicles.sp"
+        archive(arch_path, [1, 2, 4, 62], vehcs=[({"TEXC": [u_arch]}, None)])
+        m = self.manager()
+        a = m.install(self.uid_package("CAR_A_10", v0_resources={"TEXC": [u1]}))
+        # On-disk archive cache file was written.
+        cache_file = self.tmp / "archive-uids.json"
+        self.assertTrue(cache_file.is_file())
+        # In a fresh Manager with in-memory archive cache cleared, archive_uids hits the on-disk
+        # cache and install/verify never re-read dngvehicles.sp or CAR_A_10's car.sp.
+        car_manager._ARCHIVE_UIDS_CACHE.clear()
+        m2 = self.manager()
+        pkg_b = self.uid_package("CAR_B_10", v0_resources={"TEXC": [u2]})
+        real_stream_uids = car_manager._stream_defined_uids
+        parsed_files: list[str] = []
+
+        def spy_stream_uids(stream):
+            name = getattr(stream, "name", "<bytes>")
+            parsed_files.append(str(name))
+            return real_stream_uids(stream)
+
+        with mock.patch.object(car_manager, "_stream_defined_uids", side_effect=spy_stream_uids):
+            m2.install(pkg_b)
+            self.assertEqual(m2.verify(), [])
+        # Only the incoming package bytes were parsed; neither dngvehicles.sp nor CAR_A_10/car.sp.
+        self.assertEqual(parsed_files, ["<bytes>"])
+        # Staged Web Builder scenario: CAR_A_10/car.sp is absent on disk, only manager.json is present.
+        (self.game / car_manager.CARS_DIR / a / "car.sp").unlink()
+        m3 = self.manager()
+        with self.assertRaises(SystemExit) as refused:
+            m3.install(self.uid_package("CAR_CLASH_10", v0_resources={"TEXC": [u1]}))
+        self.assertIn(a, str(refused.exception))
+        self.assertIn(u1.hex(), str(refused.exception))
+
+    def test_backward_compat_old_manager_json_without_uids_cache(self):
+        u_arch, u1, u2 = _uid(701), _uid(702), _uid(703)
+        arch_path = self.game / "Install" / "dngvehicles.sp"
+        archive(arch_path, [1, 2, 4, 62], vehcs=[({"TEXC": [u_arch]}, None)])
+        m = self.manager()
+        a = m.install(self.uid_package("CAR_A_10", v0_resources={"TEXC": [u1]}))
+        # Strip "uids" from manager.json to simulate a pre-#476 state file.
+        state_path = self.game / car_manager.CARS_DIR / car_manager.STATE
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        raw.pop("uids", None)
+        state_path.write_text(json.dumps(raw, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        # With CAR_A_10/car.sp present on disk, lazy fallback detects clashes on install and verify.
+        m2 = self.manager()
+        with self.assertRaises(SystemExit) as refused:
+            m2.install(self.uid_package("CAR_B_10", v0_resources={"TEXC": [u1]}))
+        self.assertIn(a, str(refused.exception))
+        self.assertIn(u1.hex(), str(refused.exception))
+        self.assertEqual(m2.verify(), [])
+        # With CAR_A_10/car.sp absent (e.g. Web Builder staging of an uncached state), install
+        # skips the uncached car gracefully without crashing and still checks the base archive.
+        (self.game / car_manager.CARS_DIR / a / "car.sp").unlink()
+        m3 = self.manager()
+        with self.assertRaises(SystemExit) as refused:
+            m3.install(self.uid_package("CAR_ARCH_10", v0_resources={"TEXC": [u_arch]}))
+        self.assertIn("dngvehicles.sp", str(refused.exception))
+        c = m3.install(self.uid_package("CAR_C_10", v0_resources={"TEXC": [u2]}))
+        self.assertIn(c, m3.state["cars"])
+        self.assertTrue(any(a in line and "skipped in UID clash check" in line for line in self.lines))
 
 
 if __name__ == "__main__":
