@@ -778,8 +778,10 @@ def digital_displays(
     """The car's dash scene (folder/digitalgauge, formats/anark.py; shared textures and
     fonts in <cache>/<game>/dash_media) drawn live on its digital displays
     (digital_dash.build_plan): the displays' subsections leave the cabin (the plan draws
-    them). A car whose only display is on the steering wheel and whose needles
-    (`gauges`) lack a speedometer or tachometer gets it on a virtual display
+    them in kind 1) and are saved on `plan.replaced_subsections` (`{section: [SubSection]}`)
+    so the chase cabin (kind 2, which does not draw `plan`) can restore them without a
+    dashboard hole (#460). A car whose only display is on the steering wheel and whose
+    needles (`gauges`) lack a speedometer or tachometer gets it on a virtual display
     (wheel_display_pod, needs `wheel`; the wheel keeps its own). Returns (plan
     or None, report: "provides" lists the speed/tach readouts it drives, extra static
     sections: the virtual display's housing)."""
@@ -821,10 +823,13 @@ def digital_displays(
     for p in patches:  # the plan draws these now (a moved wheel display: the wheel keeps its own)
         if p.section in static:
             drawn.setdefault(p.section, set()).add(p.subsection)
+    replaced: dict[str, list] = {}
     for name, subs in drawn.items():
         sec = copy.copy(static[name])
+        replaced[name] = [sub for k, sub in enumerate(sec.subsections) if k in subs]
         sec.subsections = [sub for k, sub in enumerate(sec.subsections) if k not in subs]
         static[name] = sec
+    plan.replaced_subsections = replaced
     rep = dict(plan.report)
     rep["provides"] = sorted(
         {f for f, k in (("speed", "speed"), ("tach", "bar_pieces")) if rep.get(k)} | {n["family"] for n in plan.needles}

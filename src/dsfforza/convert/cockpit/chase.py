@@ -28,7 +28,7 @@ import math
 from dataclasses import dataclass, field
 
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.cockpit.geometry import LIGHT_SECTIONS, SKIP_SECTIONS, promote_lod
+from dsfforza.convert.cockpit.geometry import DISPLAY_FACE, LIGHT_SECTIONS, SKIP_SECTIONS, promote_lod
 from dsfforza.convert.cockpit.visibility import cull_sections, visible_triangles
 
 # The main carbin's cabin sections, which the cockpit's replace in the exterior entry.
@@ -107,6 +107,7 @@ class ChaseCabin:
     ring_sections: list = field(default_factory=list)
     rear_sections: list = field(default_factory=list)
     _lazy_static: dict | None = field(default=None, repr=False)
+    _lazy_replaced_displays: dict | None = field(default=None, repr=False)
     _lazy_resolution: int = field(default=512, repr=False)
     _lazy_cell: float = field(default=0.0, repr=False)
     _ring_done: bool = field(default=False, repr=False)
@@ -123,7 +124,10 @@ class ChaseCabin:
         if not rear:
             if not self._ring_done and self._lazy_static is not None:
                 raw = _cull_variant(
-                    self, cabin_sections(self._lazy_static), rear=False, resolution=self._lazy_resolution
+                    self,
+                    cabin_sections(self._lazy_static, self._lazy_replaced_displays),
+                    rear=False,
+                    resolution=self._lazy_resolution,
                 )
                 self.report["seen_from_the_ring"] = sum(
                     len(u.triangles()) for s in raw for u in s.subsections if u.lod == 0
@@ -132,7 +136,12 @@ class ChaseCabin:
                 self._ring_done = True
             return self.ring_sections
         if not self._rear_done and self._lazy_static is not None:
-            raw = _cull_variant(self, cabin_sections(self._lazy_static), rear=True, resolution=self._lazy_resolution)
+            raw = _cull_variant(
+                self,
+                cabin_sections(self._lazy_static, self._lazy_replaced_displays),
+                rear=True,
+                resolution=self._lazy_resolution,
+            )
             self.report["seen_from_its_rear_half"] = sum(
                 len(u.triangles()) for s in raw for u in s.subsections if u.lod == 0
             )
@@ -141,14 +150,34 @@ class ChaseCabin:
         return self.rear_sections
 
 
-def cabin_sections(static: dict) -> list:
+def _chase_display_sub(sub):
+    """A cabin display subsection stripped from `cf.static` for kind 1's live `digital_plan`,
+    restored for the chase cabin as `digital_gauge`. Forza's `cockpit_digital_gauge` shader
+    (FH1 0x9f250 / FM4) samples only `digitalGaugeSampler` (never `interior_LOD0`), and
+    44/82 stripped `DISPLAY_FACE` subsections point at transparent/filler `interior_LOD0`
+    texels (e.g. `(255, 255, 255, 0)` on `HON_CivicR_04`), so restoring them as `digital_gauge`
+    closes the hole via `DIGITAL_TECHNIQUES` (`DISPLAY_COLOUR`) without sampling unrelated
+    `interior_LOD0` artwork or repacking kind 1's atlas (#460)."""
+    if sub.material != DISPLAY_FACE:
+        return sub
+    sub2 = copy.copy(sub)
+    sub2.material = "digital_gauge"
+    return sub2
+
+
+def cabin_sections(static: dict, replaced_displays: dict | None = None) -> list:
     """The cockpit carbin's cabin: its static cabin sections (fm.is_cockpit_cabin) plus
     stock roll cages (`cagerace`, which LOD1_CABIN replaces from the main carbin, #575),
     minus SKIP_SECTIONS, any lamp section, and every glass subsection: the exterior entry
     has the main carbin's outside parts and glass. Sections the converter makes for the
     cockpit view (dsf_*: virtual displays and their panels, moved wheel displays) stay
     out too: they stand in for Forza's displays from the driver's seat, and a panel on
-    the ARX-02a's dash stood up through its bodywork from outside."""
+    the ARX-02a's dash stood up through its bodywork from outside.
+
+    `replaced_displays`: `{section_name: [SubSection, ...]}` stripped from `static` by
+    `displays.digital_displays` because kind 1 draws `cf.digital_plan` in their place.
+    Kind 2 does not draw `digital_plan`, so those original Forza display subsections are
+    restored here to keep dashboards solid in chase view (#460)."""
     out = []
     for name, s in static.items():
         if (
@@ -158,7 +187,12 @@ def cabin_sections(static: dict) -> list:
             or name.lower().startswith("dsf_")
         ):
             continue
-        subs = [u for u in s.subsections if u.lod == 0 and fm.classify_cockpit(u.material, name)[0] != fm.GLASS]
+        extra_subs = [_chase_display_sub(u) for u in (replaced_displays or {}).get(name, ())]
+        subs = [
+            u
+            for u in (*s.subsections, *extra_subs)
+            if u.lod == 0 and fm.classify_cockpit(u.material, name)[0] != fm.GLASS
+        ]
         if subs:
             s2 = copy.copy(s)
             s2.subsections = subs
@@ -186,10 +220,15 @@ def _cull_variant(chase: ChaseCabin, cabin: list, *, rear: bool, resolution: int
     return [s for s in culled if s.subsections]
 
 
-def prepare_chase_cabin(chase: ChaseCabin, static: dict, resolution: int = 512) -> list:
+def prepare_chase_cabin(
+    chase: ChaseCabin,
+    static: dict,
+    resolution: int = 512,
+    replaced_displays: dict | None = None,
+) -> list:
     """Whole cabin sections for the chase exterior, deferring the chase-ring and rear-half
     cullings until the whole cabin actually overflows exterior_check."""
-    cabin = cabin_sections(static)
+    cabin = cabin_sections(static, replaced_displays)
     lod1 = sum(
         len(u.triangles())
         for s in chase.body
@@ -198,6 +237,7 @@ def prepare_chase_cabin(chase: ChaseCabin, static: dict, resolution: int = 512) 
         if u.lod == chase.lod
     )
     chase._lazy_static = static
+    chase._lazy_replaced_displays = replaced_displays
     chase._lazy_resolution = resolution
     chase._ring_done = False
     chase._rear_done = False
@@ -208,13 +248,18 @@ def prepare_chase_cabin(chase: ChaseCabin, static: dict, resolution: int = 512) 
     return cabin
 
 
-def cull_for_chase(chase: ChaseCabin, static: dict, resolution: int = 512) -> tuple[list, list, list]:
+def cull_for_chase(
+    chase: ChaseCabin,
+    static: dict,
+    resolution: int = 512,
+    replaced_displays: dict | None = None,
+) -> tuple[list, list, list]:
     """(cabin_sections whole, culled to what chase_eyes see through the main body's windows
     from the whole ring, and from its rear half). The cullings are the fallbacks for an
     exterior the whole cabin puts over the size checks. The body at the exterior's LOD
     occludes, its glass doesn't. Small triangles count as seen within 0.5% of the depth a
     pixel shows (3 cm at the chase distance; the head view's 3% would be 17 cm)."""
-    cabin = prepare_chase_cabin(chase, static, resolution)
+    cabin = prepare_chase_cabin(chase, static, resolution, replaced_displays=replaced_displays)
     ring = chase.ensure_culled(rear=False)
     rear = chase.ensure_culled(rear=True)
     return cabin, ring, rear
