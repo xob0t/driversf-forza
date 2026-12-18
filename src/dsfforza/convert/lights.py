@@ -619,7 +619,7 @@ def _in_hull(hull, xy):
     return (ex * (xy[:, 1:2] - a[:, 1][None]) - ey * (xy[:, 0:1] - a[:, 0][None]) >= 0).all(1)
 
 
-def _inside_xy_batch(rs, corners, keys, z):
+def _inside_xy_batch(rs, corners, keys, z, *, skip_degen: bool = False, min_depth: float = -CLEAR_SAME_PLANE):
     """Batched equivalent of per-r _inside_xy + nearest depth lookup for a clear piece `rs`."""
     import numpy as np
 
@@ -634,28 +634,21 @@ def _inside_xy_batch(rs, corners, keys, z):
     z_lo, z_hi = float(rz.min()), float(rz.max())
     c_x = corners[:, :, 0]
     c_y = corners[:, :, 1]
+    z_pad = max(-min_depth, 0.0)
     z_ok = (
-        (z < z_hi + CLEAR_SAME_PLANE) & (z > z_lo - CLEAR_LENS_REACH)
+        (z < z_hi + z_pad) & (z > z_lo - CLEAR_LENS_REACH)
         if front
-        else (z > z_lo - CLEAR_SAME_PLANE) & (z < z_hi + CLEAR_LENS_REACH)
+        else (z > z_lo - z_pad) & (z < z_hi + CLEAR_LENS_REACH)
     )
     # Degenerate/collinear triangles evaluate d1==d2==d3==0 in _inside_xy even outside their XY AABB.
     degen = (
         np.abs((c_x[:, 1] - c_x[:, 0]) * (c_y[:, 2] - c_y[:, 0]) - (c_y[:, 1] - c_y[:, 0]) * (c_x[:, 2] - c_x[:, 0]))
         <= 1e-12
     )
-    cand = np.flatnonzero(
-        z_ok
-        & (
-            degen
-            | (
-                (c_x.max(axis=1) >= x_lo)
-                & (c_x.min(axis=1) <= x_hi)
-                & (c_y.max(axis=1) >= y_lo)
-                & (c_y.min(axis=1) <= y_hi)
-            )
-        )
+    in_aabb = (
+        (c_x.max(axis=1) >= x_lo) & (c_x.min(axis=1) <= x_hi) & (c_y.max(axis=1) >= y_lo) & (c_y.min(axis=1) <= y_hi)
     )
+    cand = np.flatnonzero(z_ok & (~degen & in_aabb if skip_degen else (degen | in_aabb)))
     if not len(cand):
         return {}
     cc = corners[cand]
@@ -678,7 +671,7 @@ def _inside_xy_batch(rs, corners, keys, z):
         d2 = bcx * (y - by) - bcy * (x - bx)
         d3 = cax * (y - cy) - cay * (x - cx)
         inside = ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
-        hit = (depth > -CLEAR_SAME_PLANE) & (depth < CLEAR_LENS_REACH) & inside
+        hit = (depth > min_depth) & (depth < CLEAR_LENS_REACH) & inside
         any_hit = hit.any(axis=1)
         if any_hit.any():
             rows = np.flatnonzero(any_hit)
@@ -1101,6 +1094,400 @@ def _front_tris(
                 if reach is not None and on_centre[k] is not None:
                     reach[id(out[-1])] = on_centre[k]
     return out
+
+
+def _interp_carbin_vertex(v0, v1, t: float):
+    """Linearly interpolate two carbin Vertex records at parameter `t` in [0, 1]."""
+    from dsfforza.formats.carbin import Vertex
+
+    u = 1.0 - t
+    pos = (
+        u * v0.position[0] + t * v1.position[0],
+        u * v0.position[1] + t * v1.position[1],
+        u * v0.position[2] + t * v1.position[2],
+    )
+    uv0 = (u * v0.uv0[0] + t * v1.uv0[0], u * v0.uv0[1] + t * v1.uv0[1])
+    uv1 = (u * v0.uv1[0] + t * v1.uv1[0], u * v0.uv1[1] + t * v1.uv1[1])
+    nx = u * v0.normal[0] + t * v1.normal[0]
+    ny = u * v0.normal[1] + t * v1.normal[1]
+    nz = u * v0.normal[2] + t * v1.normal[2]
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    nrm = (nx / nlen, ny / nlen, nz / nlen) if nlen > 1e-9 else v0.normal
+    e0, e1 = getattr(v0, "extra", b""), getattr(v1, "extra", b"")
+    if e0 and e1:
+        ao = max(0, min(255, round(u * e0[0] + t * e1[0])))
+        extra = bytes([ao]) + (e0[1:] if t < 0.5 else e1[1:])
+    else:
+        extra = e0 if t < 0.5 else e1
+    return Vertex(pos, uv0, uv1, nrm, extra)
+
+
+def _merge_axis_planes(raw_planes: list[tuple[int, float]], min_gap: float = 0.002) -> list[tuple[int, float]]:
+    """Deduplicate/merge nearly coincident axis-aligned split planes within `min_gap` metres."""
+    out: list[tuple[int, float]] = []
+    for axis in (0, 1):
+        vals = sorted(v for a, v in raw_planes if a == axis)
+        if not vals:
+            continue
+        cluster = [vals[0]]
+        for v in vals[1:]:
+            if v - cluster[-1] <= min_gap:
+                cluster.append(v)
+            else:
+                out.append((axis, sum(cluster) / len(cluster)))
+                cluster = [v]
+        out.append((axis, sum(cluster) / len(cluster)))
+    return out
+
+
+def _pair_split_planes(
+    b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]
+) -> list[tuple[int, float]]:
+    """Derive exact axis-aligned separating plane(s) between two 2D XY boxes (x0, x1, y0, y1)."""
+    xgap = max(b2[0] - b1[1], b1[0] - b2[1])
+    ygap = max(b2[2] - b1[3], b1[2] - b2[3])
+    if xgap >= -0.005 and xgap >= ygap:
+        mid = 0.5 * (b1[1] + b2[0]) if b1[0] < b2[0] else 0.5 * (b2[1] + b1[0])
+        return [(0, mid)]
+    if ygap >= -0.005:
+        mid = 0.5 * (b1[3] + b2[2]) if b1[2] < b2[2] else 0.5 * (b2[3] + b1[2])
+        return [(1, mid)]
+    planes: list[tuple[int, float]] = []
+    # Nested/interleaved chamber (e.g. reverse bar flanked by tail bars on Mustang Boss 302).
+    if b2[0] > b1[0] + 1e-3 and b2[1] < b1[1] - 1e-3:
+        planes.extend([(0, b2[0]), (0, b2[1])])
+    elif b1[0] > b2[0] + 1e-3 and b1[1] < b2[1] - 1e-3:
+        planes.extend([(0, b1[0]), (0, b1[1])])
+    if b2[2] > b1[2] + 1e-3 and b2[3] < b1[3] - 1e-3:
+        planes.extend([(1, b2[2]), (1, b2[3])])
+    elif b1[2] > b2[2] + 1e-3 and b1[3] < b2[3] - 1e-3:
+        planes.extend([(1, b1[2]), (1, b1[3])])
+    return planes
+
+
+def _slice_tris_by_plane(
+    pool,
+    tris: list[tuple[int, int, int]],
+    orig_ks: list[int],
+    axis: int,
+    val: float,
+    *,
+    side_sign: int,
+) -> tuple[list[tuple[int, int, int]], list[int], bool]:
+    """Watertightly slice rear triangles on `side_sign` (-1 left x<=0, +1 right x>=0) across
+    `p[axis] == val`, caching shared edge splits so adjacent triangles never create T-junctions.
+    Returns `(new_tris, new_orig_ks, changed)` tracking each output triangle's source index."""
+    eps = 1e-5
+    edge_cache: dict[tuple[int, int], int] = {}
+    out: list[tuple[int, int, int]] = []
+    out_ks: list[int] = []
+    changed = False
+
+    def split_edge(ia: int, ib: int, da: float, db: float) -> int:
+        key = (ia, ib) if ia < ib else (ib, ia)
+        hit = edge_cache.get(key)
+        if hit is not None:
+            return hit
+        t = da / (da - db)
+        t = min(1.0 - 1e-6, max(1e-6, t))
+        v_new = _interp_carbin_vertex(pool[ia], pool[ib], t)
+        idx = len(pool)
+        pool.append(v_new)
+        edge_cache[key] = idx
+        return idx
+
+    for tri, ok in zip(tris, orig_ks, strict=True):
+        p0, p1, p2 = pool[tri[0]].position, pool[tri[1]].position, pool[tri[2]].position
+        if (p0[2] + p1[2] + p2[2]) <= 0.0:
+            out.append(tri)
+            out_ks.append(ok)
+            continue
+        cx = (p0[0] + p1[0] + p2[0]) / 3.0
+        if (side_sign < 0 and cx > 0.0) or (side_sign > 0 and cx < 0.0):
+            out.append(tri)
+            out_ks.append(ok)
+            continue
+        d = [p0[axis] - val, p1[axis] - val, p2[axis] - val]
+        pos = [i for i in range(3) if d[i] > eps]
+        neg = [i for i in range(3) if d[i] < -eps]
+        if not pos or not neg:
+            out.append(tri)
+            out_ks.append(ok)
+            continue
+        changed = True
+        if len(pos) == 1 and len(neg) == 1:
+            # One vertex lies on the plane; split opposite edge into 2 triangles preserving winding.
+            on_i = 3 - pos[0] - neg[0]
+            a, b, c = tri[on_i], tri[(on_i + 1) % 3], tri[(on_i + 2) % 3]
+            db, dc = d[(on_i + 1) % 3], d[(on_i + 2) % 3]
+            m = split_edge(b, c, db, dc)
+            out.extend([(a, b, m), (a, m, c)])
+            out_ks.extend([ok, ok])
+        else:
+            # Solo vertex on one side, pair on the other; rotate so solo is at slot 0.
+            solo_slot = pos[0] if len(pos) == 1 else neg[0]
+            a, b, c = tri[solo_slot], tri[(solo_slot + 1) % 3], tri[(solo_slot + 2) % 3]
+            da, db, dc = d[solo_slot], d[(solo_slot + 1) % 3], d[(solo_slot + 2) % 3]
+            mab = split_edge(a, b, da, db)
+            mca = split_edge(c, a, dc, da)
+            out.extend([(a, mab, mca), (mab, b, c), (mab, c, mca)])
+            out_ks.extend([ok, ok, ok])
+    return out, out_ks, changed
+
+
+def _emit_inside_xy_batch(rs, corners, keys, z):
+    """Query `emit_surf` strictly behind cover triangles `rs` (`depth > -1e-4`, matching
+    `build_cover_emit_maps`'s `cov_z >= bak_z - 1e-4` guard): centroid first, then 3 vertex-inset
+    points for misses so a centroid on a backing seam never loses the emitting lamp behind `r`."""
+    import numpy as np
+
+    min_d = -1e-4
+    got = _inside_xy_batch(rs, corners, keys, z, skip_degen=True, min_depth=min_d)
+    missed = [r for r in rs if id(r) not in got]
+    if not missed or not keys:
+        return got
+    front = rs[0].front
+    c_x = corners[:, :, 0]
+    c_y = corners[:, :, 1]
+    degen = (
+        np.abs((c_x[:, 1] - c_x[:, 0]) * (c_y[:, 2] - c_y[:, 0]) - (c_y[:, 1] - c_y[:, 0]) * (c_x[:, 2] - c_x[:, 0]))
+        <= 1e-12
+    )
+    probes = []
+    owners = []
+    for r in missed:
+        cx, cy, cz = r.centre
+        for vx, vy, vz in r.pts:
+            probes.append((0.7 * vx + 0.3 * cx, 0.7 * vy + 0.3 * cy, 0.7 * vz + 0.3 * cz))
+            owners.append(id(r))
+    pr = np.asarray(probes, dtype=np.float64)
+    rx, ry, rz = pr[:, 0], pr[:, 1], pr[:, 2]
+    z_ok = (
+        (z < float(rz.max()) + 1e-4) & (z > float(rz.min()) - CLEAR_LENS_REACH)
+        if front
+        else (z > float(rz.min()) - 1e-4) & (z < float(rz.max()) + CLEAR_LENS_REACH)
+    )
+    in_aabb = (
+        (c_x.max(axis=1) >= float(rx.min()))
+        & (c_x.min(axis=1) <= float(rx.max()))
+        & (c_y.max(axis=1) >= float(ry.min()))
+        & (c_y.min(axis=1) <= float(ry.max()))
+    )
+    cand = np.flatnonzero(z_ok & ~degen & in_aabb)
+    if not len(cand):
+        return got
+    cc = corners[cand]
+    zc = z[cand][None, :]
+    ax, ay = cc[:, 0, 0][None, :], cc[:, 0, 1][None, :]
+    bx, by = cc[:, 1, 0][None, :], cc[:, 1, 1][None, :]
+    cx_a, cy_a = cc[:, 2, 0][None, :], cc[:, 2, 1][None, :]
+    abx, aby = bx - ax, by - ay
+    bcx, bcy = cx_a - bx, cy_a - by
+    cax, cay = ax - cx_a, ay - cy_a
+    votes: dict[int, list[tuple[float, object]]] = {}
+    step = max(1, 32768 // max(1, len(cand)))
+    for s0 in range(0, len(pr), step):
+        s1 = min(len(pr), s0 + step)
+        x = rx[s0:s1, None]
+        y = ry[s0:s1, None]
+        zv = rz[s0:s1, None]
+        depth = zv - zc if front else zc - zv
+        d1 = abx * (y - ay) - aby * (x - ax)
+        d2 = bcx * (y - by) - bcy * (x - bx)
+        d3 = cax * (y - cy_a) - cay * (x - cx_a)
+        inside = ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
+        hit = (depth > min_d) & (depth < CLEAR_LENS_REACH) & inside
+        any_hit = hit.any(axis=1)
+        if any_hit.any():
+            rows = np.flatnonzero(any_hit)
+            d_masked = np.where(hit[rows], depth[rows], np.inf)
+            best = d_masked.argmin(axis=1)
+            for ri, (row, bi) in enumerate(zip(rows.tolist(), best.tolist(), strict=True)):
+                votes.setdefault(owners[s0 + row], []).append((float(d_masked[ri, bi]), keys[int(cand[bi])]))
+    for rid, hits in votes.items():
+        counts: dict[object, tuple[int, float]] = {}
+        for dep, k in hits:
+            cnt, best_d = counts.get(k, (0, float("inf")))
+            counts[k] = (cnt + 1, min(best_d, dep))
+        got[rid] = min(counts, key=lambda k: (-counts[k][0], counts[k][1]))
+    return got
+
+
+def _tri_overlaps_box(p0, p1, p2, box: tuple[float, float, float, float]) -> bool:
+    return (
+        max(p0[0], p1[0], p2[0]) > box[0] + 1e-4
+        and min(p0[0], p1[0], p2[0]) < box[1] - 1e-4
+        and max(p0[1], p1[1], p2[1]) > box[2] + 1e-4
+        and min(p0[1], p1[1], p2[1]) < box[3] - 1e-4
+    )
+
+
+def _unlit_overhang_planes(
+    straddle_tris: list[tuple], emit_boxes: dict[int, tuple[float, float, float, float]]
+) -> list[tuple[int, float]]:
+    """Return emitting-box boundary planes crossed by already-straddling cover strips."""
+    out: list[tuple[int, float]] = []
+    for p0, p1, p2 in straddle_tris:
+        tx0, tx1 = min(p0[0], p1[0], p2[0]), max(p0[0], p1[0], p2[0])
+        ty0, ty1 = min(p0[1], p1[1], p2[1]), max(p0[1], p1[1], p2[1])
+        for box in emit_boxes.values():
+            if not _tri_overlaps_box(p0, p1, p2, box):
+                continue
+            if tx0 < box[0] - 0.005:
+                out.append((0, box[0]))
+            if tx1 > box[1] + 0.005:
+                out.append((0, box[1]))
+            if ty0 < box[2] - 0.005:
+                out.append((1, box[2]))
+            if ty1 > box[3] + 0.005:
+                out.append((1, box[3]))
+    return out
+
+
+def _filtered_pair_planes(
+    lb1: int,
+    lb2: int,
+    emit_boxes: dict[int, tuple[float, float, float, float]],
+    all_boxes: dict[int, tuple[float, float, float, float]],
+) -> list[tuple[int, float]]:
+    """Separating planes between `lb1` and `lb2`, omitting planes that cut an intervening emitter."""
+    out: list[tuple[int, float]] = []
+    for ax, val in _pair_split_planes(emit_boxes[lb1], all_boxes[lb2]):
+        if any(
+            lb3 not in (lb1, lb2) and b3[2 * ax] + 0.005 < val < b3[2 * ax + 1] - 0.005
+            for lb3, b3 in emit_boxes.items()
+        ):
+            continue
+        out.append((ax, val))
+    return out
+
+
+def _raster_rear_backing_lb_grid(bak_tris_by_lb: dict[int, list], x0: float, y0: float, w: int, h: int, step: float):
+    """Rasterize rear emitting backing triangles onto a 2D XY grid: returns `(bak_z, bak_lb)`."""
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+
+    bz = np.full(h * w, -np.inf, dtype=np.float64)
+    blb = np.zeros(h * w, dtype=np.int64)
+    for lb, pts_list in bak_tris_by_lb.items():
+        arr = np.asarray(pts_list, dtype=np.float64)
+        dummy_uv = np.zeros((len(arr), 3, 2), dtype=np.float64)
+        samp, zf, _, _ = dm._zbuffer_fragments(arr, dummy_uv, x0, y0, w, h, cull_sign=1, step_x=step, step_y=step)
+        if not len(samp):
+            continue
+        order = np.lexsort((zf, samp))
+        so = samp[order]
+        last = np.empty(len(so), dtype=bool)
+        last[-1] = True
+        last[:-1] = so[:-1] != so[1:]
+        idx = order[last]
+        better = zf[idx] > bz[samp[idx]]
+        if better.any():
+            win = idx[better]
+            bz[samp[win]] = zf[win]
+            blb[samp[win]] = lb
+    return bz, blb
+
+
+def _straddling_pairs_for_side(
+    tris: list[tuple[int, int, int]],
+    pool,
+    side_sign: int,
+    emit_tris: dict[int, list],
+    other_tris: dict[int, list],
+    emit_boxes: dict[int, tuple[float, float, float, float]],
+    other_boxes: dict[int, tuple[float, float, float, float]],
+) -> tuple[set[tuple[int, int]], list[tuple]]:
+    """Find actual `(lb_emit, lb_other)` pairs straddled behind the same cover triangle using
+    physical depth-tested XY rasterization (`z_cov >= z_bak - 1e-4`), so oblique/stacked covers
+    with zero real straddling triangles are never unnecessarily sliced."""
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+
+    if not emit_tris:
+        return set(), []
+    side_pts = [
+        (pool[t[0]].position, pool[t[1]].position, pool[t[2]].position)
+        for t in tris
+        if (pool[t[0]].position[2] + pool[t[1]].position[2] + pool[t[2]].position[2]) > 0.0
+        and (
+            ((pool[t[0]].position[0] + pool[t[1]].position[0] + pool[t[2]].position[0]) / 3.0 <= 0.0)
+            if side_sign < 0
+            else ((pool[t[0]].position[0] + pool[t[1]].position[0] + pool[t[2]].position[0]) / 3.0 >= 0.0)
+        )
+    ]
+    if not side_pts:
+        return set(), []
+    all_boxes = {**other_boxes, **emit_boxes}
+    # Fast AABB pre-filter: skip rasterization when no cover triangle's AABB overlaps 2+ backing boxes.
+    cand_tris = [
+        pts
+        for pts in side_pts
+        if any(_tri_overlaps_box(*pts, box) for box in emit_boxes.values())
+        and sum(1 for box in all_boxes.values() if _tri_overlaps_box(*pts, box)) >= 2
+    ]
+    if not cand_tris:
+        return set(), []
+    c_arr = np.asarray(cand_tris, dtype=np.float64)
+    step = 0.004
+    x0 = float(c_arr[..., 0].min()) - step
+    x1 = float(c_arr[..., 0].max()) + step
+    y0 = float(c_arr[..., 1].min()) - step
+    y1 = float(c_arr[..., 1].max()) + step
+    w = max(4, int(math.ceil((x1 - x0) / step)))
+    h = max(4, int(math.ceil((y1 - y0) / step)))
+    ez, elb = _raster_rear_backing_lb_grid(emit_tris, x0, y0, w, h, step)
+    oz, olb = _raster_rear_backing_lb_grid(other_tris, x0, y0, w, h, step) if other_tris else (None, None)
+    pairs: set[tuple[int, int]] = set()
+    straddle_tris: list[tuple] = []
+    dummy_uv = np.zeros((1, 3, 2), dtype=np.float64)
+    for ti, pts in enumerate(cand_tris):
+        samp, zf, _, _ = dm._zbuffer_fragments(
+            c_arr[ti : ti + 1], dummy_uv, x0, y0, w, h, cull_sign=1, step_x=step, step_y=step
+        )
+        if not len(samp):
+            continue
+        ok_e = np.isfinite(ez[samp]) & (zf >= ez[samp] - 1e-4) & (elb[samp] > 0)
+        if not ok_e.any():
+            continue
+        hit_e = {int(v) for v in np.unique(elb[samp[ok_e]])}
+        hit_all = set(hit_e)
+        if oz is not None and olb is not None:
+            ok_o = np.isfinite(oz[samp]) & (zf >= oz[samp] - 1e-4) & (olb[samp] > 0) & ~ok_e
+            if ok_o.any():
+                hit_all.update(int(v) for v in np.unique(olb[samp[ok_o]]))
+        if len(hit_all) >= 2:
+            straddle_tris.append(pts)
+            for lb1 in hit_e:
+                for lb2 in hit_all:
+                    if lb1 != lb2 and not (lb2 in emit_boxes and lb2 < lb1):
+                        pairs.add((lb1, lb2))
+    return pairs, straddle_tris
+
+
+def _split_planes_for_side(
+    tris: list[tuple[int, int, int]],
+    pool,
+    side_sign: int,
+    emit_tris: dict[int, list],
+    other_tris: dict[int, list],
+    emit_boxes: dict[int, tuple[float, float, float, float]],
+    other_boxes: dict[int, tuple[float, float, float, float]],
+) -> list[tuple[int, float]]:
+    """Compute data-derived axis planes for one side of a rear `lights_glass` subsection."""
+    pairs, straddle_tris = _straddling_pairs_for_side(
+        tris, pool, side_sign, emit_tris, other_tris, emit_boxes, other_boxes
+    )
+    if not pairs:
+        return []
+    all_boxes = {**other_boxes, **emit_boxes}
+    raw_planes: list[tuple[int, float]] = []
+    for lb1, lb2 in sorted(pairs):
+        raw_planes.extend(_filtered_pair_planes(lb1, lb2, emit_boxes, all_boxes))
+    raw_planes.extend(_unlit_overhang_planes(straddle_tris, emit_boxes))
+    return _merge_axis_planes(raw_planes)
 
 
 @dataclass
@@ -1862,11 +2249,96 @@ class LampPlan:
                 lamp.colour = new
         return changed
 
+    def _rear_backing_by_side(self, sections, optics_subs: set[int] | frozenset[int]):
+        """Collect finest-LOD rear backing triangles and XY boxes per side (-1 left, +1 right)
+        for emitting and non-emitting assigned lamps in Forza carbin coordinates."""
+        from dsfforza.convert import lamp_shaders as ls
+
+        per_lod: dict[int, tuple[dict, dict, dict, dict]] = {}
+        for section in sections:
+            for sub in section.subsections:
+                sid = id(sub)
+                if sid in optics_subs or sub.material.lower().startswith("detail_glass_"):
+                    continue
+                pool = section.vertices_for(sub)
+                if not pool:
+                    continue
+                is_emit = sub.material.lower() in ls.COVER_EMIT_TECHNIQUES
+                for k, t in enumerate(sub.triangles()):
+                    key = self.tri_lamp.get((sid, k))
+                    lamp = self.lamps.get(key) if key is not None else None
+                    if lamp is None or lamp.light_id is None:
+                        continue
+                    pts = (pool[t[0]].position, pool[t[1]].position, pool[t[2]].position)
+                    if (pts[0][2] + pts[1][2] + pts[2][2]) <= 0.0:
+                        continue
+                    side_sign = -1 if (pts[0][0] + pts[1][0] + pts[2][0]) <= 0.0 else 1
+                    lb = lamp.light_id + 1
+                    e_box, o_box, e_tri, o_tri = per_lod.setdefault(
+                        sub.lod, ({-1: {}, 1: {}}, {-1: {}, 1: {}}, {-1: {}, 1: {}}, {-1: {}, 1: {}})
+                    )
+                    (e_tri if is_emit else o_tri)[side_sign].setdefault(lb, []).append(pts)
+                    dst = (e_box if is_emit else o_box)[side_sign]
+                    x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+                    y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
+                    prev = dst.get(lb)
+                    dst[lb] = (
+                        (x0, x1, y0, y1)
+                        if prev is None
+                        else (min(prev[0], x0), max(prev[1], x1), min(prev[2], y0), max(prev[3], y1))
+                    )
+        if not per_lod:
+            return None
+        return per_lod[min(per_lod)]
+
+    def _split_straddling_rear_covers(self, sections, optics_subs: set[int] | frozenset[int]) -> dict[int, list[int]]:
+        """Watertightly slice rear `lights_glass` cover triangles that straddle multiple backing
+        lamp chambers along the backing lamps' exact XY boundaries across all drawn LODs.
+        Returns `{id(sub): [orig_tri_index, ...]}` for each sliced subsection."""
+        got = self._rear_backing_by_side(sections, optics_subs)
+        if got is None:
+            return {}
+        emit_by_side, other_by_side, emit_tris, other_tris = got
+        remap: dict[int, list[int]] = {}
+        for section in sections:
+            for sub in section.subsections:
+                if id(sub) not in optics_subs or sub.material.lower() != "lights_glass":
+                    continue
+                pool = section.vertices_for(sub)
+                if not pool:
+                    continue
+                tris = sub.triangles()
+                if not tris:
+                    continue
+                orig_ks = list(range(len(tris)))
+                changed_any = False
+                for side_sign in (-1, 1):
+                    planes = _split_planes_for_side(
+                        tris,
+                        pool,
+                        side_sign,
+                        emit_tris[side_sign],
+                        other_tris[side_sign],
+                        emit_by_side[side_sign],
+                        other_by_side[side_sign],
+                    )
+                    for axis, val in planes:
+                        tris, orig_ks, ch = _slice_tris_by_plane(pool, tris, orig_ks, axis, val, side_sign=side_sign)
+                        changed_any = changed_any or ch
+                if changed_any:
+                    sub.index_type = 4
+                    sub.indices = [idx for tri in tris for idx in tri]
+                    remap[id(sub)] = orig_ks
+        return remap
+
     def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
-        """Collect (surface_cache, own, by_end_side) of already-assigned emitting backing lamps."""
+        """Collect (surface_cache, emit_surface_cache, own, by_end_side) of already-assigned backing lamps."""
         import numpy as np
 
+        from dsfforza.convert import lamp_shaders as ls
+
         surfaces: dict[tuple[int, bool], tuple[list, list]] = {}
+        emit_surfaces: dict[tuple[int, bool], tuple[list, list]] = {}
         own: dict[tuple[str, int, bool], set] = {}
         by_end_side: dict[tuple[bool, str], set] = {}
         for section in sections:
@@ -1875,6 +2347,7 @@ class LampPlan:
                 if sid in optics_subs:
                     continue
                 pool = section.vertices_for(sub)
+                is_emit = sub.material.lower() in ls.COVER_EMIT_TECHNIQUES
                 for k, t in enumerate(sub.triangles()):
                     key = self.tri_lamp.get((sid, k))
                     lamp = self.lamps.get(key) if key is not None else None
@@ -1885,18 +2358,30 @@ class LampPlan:
                     s_pts, s_keys = surfaces.setdefault((sub.lod, front), ([], []))
                     s_pts.append(pts)
                     s_keys.append(key)
+                    if is_emit and not front:
+                        e_pts, e_keys = emit_surfaces.setdefault((sub.lod, front), ([], []))
+                        e_pts.append(pts)
+                        e_keys.append(key)
                     own.setdefault((section.name, sub.lod, front), set()).add(key)
                     by_end_side.setdefault((front, lamp.side), set()).add(key)
         surface_cache: dict[tuple[int, bool], tuple[np.ndarray, list, np.ndarray]] = {}
         for sk, (pts_list, key_list) in surfaces.items():
             arr = np.array(pts_list, dtype=np.float64).reshape(-1, 3, 3)
             surface_cache[sk] = (arr, key_list, arr[:, :, 2].mean(1))
-        return surface_cache, own, by_end_side
+        emit_cache: dict[tuple[int, bool], tuple[np.ndarray, list, np.ndarray]] = {}
+        for sk, (pts_list, key_list) in emit_surfaces.items():
+            arr = np.array(pts_list, dtype=np.float64).reshape(-1, 3, 3)
+            emit_cache[sk] = (arr, key_list, arr[:, :, 2].mean(1))
+        return surface_cache, emit_cache, own, by_end_side
 
-    def _bind_optics_piece(self, rs, corners, keys, z, sec_keys, same_side) -> None:
+    def _bind_optics_piece(self, rs, corners, keys, z, sec_keys, same_side, *, emit_surf=None) -> None:
         import numpy as np
 
         got = _inside_xy_batch(rs, corners, keys, z)
+        if emit_surf is not None:
+            got_emit = _emit_inside_xy_batch(rs, *emit_surf)
+            if got_emit:
+                got.update(got_emit)
         behind = set(got.values())
         if not behind and sec_keys:
             behind = {
@@ -1926,9 +2411,16 @@ class LampPlan:
             key = got.get(id(r)) or min(behind, key=lambda k: (math.dist(self.lamps[k].position, r.centre), k))
             self.optics_tri_lamp[(sid, r.k)] = key
 
-    def bind_native_optics(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]) -> LampPlan:
+    def bind_native_optics(
+        self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int], *, on_split=None
+    ) -> LampPlan:
         """Assign s9.byte2 (`lightId + 1`) to non-emitting native-optics triangles (detail_glass_*,
         lights_glass, lamp-cover glass) from the already-assigned backing lamp behind each piece.
+
+        Slices rear `lights_glass` cover triangles that straddle multiple rear lamp chambers along
+        the backing lamps' exact XY boundaries first so each cover triangle maps cleanly to one
+        live `g_v4LightColours[s9.z]` lamp and per-function `g_texCoverEmitMap`. When `on_split` is
+        provided, calls `on_split(remap)` with `{id(sub): [orig_k, ...]}` for any sliced subsections.
 
         Populates only `self.optics_tri_lamp`, leaving `self.lamps`, `self.tri_lamp`, `self.slots`,
         `rear_tail_lamp()`, `front_head_lamp()`, `report()`, and `patch_upvh()` untouched. Triangles
@@ -1938,7 +2430,10 @@ class LampPlan:
         self.__dict__.pop("_by_sub_light", None)
         if not optics_subs or not self.tri_lamp:
             return self
-        surface_cache, own, by_end_side = self._assigned_lamp_surfaces(sections, place, mid_z, optics_subs)
+        split_remap = self._split_straddling_rear_covers(sections, optics_subs)
+        if split_remap and on_split is not None:
+            on_split(split_remap)
+        surface_cache, emit_cache, own, by_end_side = self._assigned_lamp_surfaces(sections, place, mid_z, optics_subs)
         if not surface_cache:
             return self
 
@@ -1947,6 +2442,7 @@ class LampPlan:
                 if id(sub) not in optics_subs:
                     continue
                 pool = section.vertices_for(sub)
+                is_cover = sub.material.lower() == "lights_glass"
                 by_end: dict[tuple[bool, str], list[Tri]] = {}
                 for k, t in enumerate(sub.triangles()):
                     pts = tuple(place.point(pool[i].position) for i in t)
@@ -1963,11 +2459,25 @@ class LampPlan:
                         surf = surface_cache[(min(cands, key=lambda sl: abs(sl - sub.lod)), front)] if cands else None
                     if surf is None:
                         continue
+                    emit_surf = None
+                    if is_cover and not front and emit_cache:
+                        emit_surf = emit_cache.get((sub.lod, False))
+                        if emit_surf is None:
+                            ec = [sl for (sl, sf) in emit_cache if not sf]
+                            emit_surf = emit_cache[(min(ec, key=lambda sl: abs(sl - sub.lod)), False)] if ec else None
                     corners, keys, z = surf
                     sec_keys = own.get((section.name, sub.lod, front), set())
                     same_side = by_end_side.get((front, side), set()) | by_end_side.get((front, "C"), set())
                     for members in _pieces([r.pts for r in group]):
-                        self._bind_optics_piece([group[m] for m in members], corners, keys, z, sec_keys, same_side)
+                        self._bind_optics_piece(
+                            [group[m] for m in members],
+                            corners,
+                            keys,
+                            z,
+                            sec_keys,
+                            same_side,
+                            emit_surf=emit_surf,
+                        )
         return self
 
     def light_byte(self, sub, k) -> int:

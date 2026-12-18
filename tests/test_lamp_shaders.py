@@ -2344,7 +2344,7 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 tex.drop_native_optics(plan.fallback_lenses)
             active = set(tex.optics_mul_map) | set(tex.optics_cov_map)
             if active:
-                plan.bind_native_optics(car.body, place, 0.0, active)
+                plan.bind_native_optics(car.body, place, 0.0, active, on_split=tex.remap_split_triangles)
             if tex.set_rear_lamp_tris(car.body, plan.rear_tail_lamp):
                 tex._glow_done = False
             bundle = tex.build_cover_emit_maps(car.body, plan, place=place)
@@ -2377,6 +2377,9 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 }
                 self.assertTrue(ind_lbs)
                 self.assertTrue(ind_lbs.isdisjoint(bundle.lb_to_func))
+                # Esprit's inner lights_glass sits behind outer detail_glass_* (+4.0 mm) with 1 shared spec.
+                self.assertEqual(len(tex.optics_cov_specs), 1)
+                self.assertTrue(tex.optics_cov_specs[0].behind_lens)
         # Equivalent front and rear lights_glass covers share one unlit base spec (avoiding
         # a duplicate 14 KiB unlit MACO that previously pushed FH1:ULT_GTR_12 over 0x280000).
         ult_dir = REPO / "out" / "cache" / "fh1" / "ULT_GTR_12"
@@ -2587,6 +2590,150 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v3\x00"
             )
             car_manager.check_plugin(fake_v3_asi, dsfcar.requires_of(v3_pkg), "v3_only")
+
+    def test_valid_transparent_role_order_allows_inner_and_outer_covers(self) -> None:
+        from dsfforza.formats import upvh
+
+        self.assertTrue(upvh._valid_transparent_role_order(["cover", "cover", "mul", "refl", "glass"]))
+        self.assertTrue(upvh._valid_transparent_role_order(["mul", "refl", "cover", "glass"]))
+        self.assertTrue(upvh._valid_transparent_role_order(["cover", "mul", "mul", "refl", "refl", "cover", "glass"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["mul", "cover", "refl", "glass"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["refl", "mul"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["glass", "cover"]))
+
+    def test_inner_cover_orders_before_mul_and_refl_in_modl(self) -> None:
+        from dsfforza.convert.forza2dsf import entry as f2d_entry
+        from dsfforza.formats import upvh
+
+        mul_uid = b"\x01\x00\x00\x00\x00\x00\x00\x01"
+        refl_uid = b"\x02\x00\x00\x00\x00\x00\x00\x01"
+        in_cov_uid = b"\x03\x00\x00\x00\x00\x00\x00\x01"
+        out_cov_uid = b"\x04\x00\x00\x00\x00\x00\x00\x01"
+        win_uid = dm.GLASS_TEMPLATES[0]
+        op_uid = b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11"
+
+        s_op = f2d_entry.NewSub(b"\x10" * 8, op_uid, 32, 0, 0, 3, flag=0)
+        s_win = f2d_entry.NewSub(b"\x11" * 8, win_uid, 28, 0, 3, 3, flag=7)
+        s_out = f2d_entry.NewSub(b"\x12" * 8, out_cov_uid, 32, 0, 6, 3, flag=7)
+        s_mul = f2d_entry.NewSub(b"\x13" * 8, mul_uid, 32, 0, 9, 3, flag=7)
+        s_refl = f2d_entry.NewSub(b"\x14" * 8, refl_uid, 32, 0, 9, 3, flag=7)
+        s_in = f2d_entry.NewSub(b"\x15" * 8, in_cov_uid, 32, 0, 12, 3, flag=7)
+
+        modl = f2d_entry.rebuild_modl(
+            _synthetic_modl(1, (4,)),
+            {0: {4: [s_op, s_win, s_out, s_mul, s_in]}},
+            sub_twins={s_mul.uid: s_refl},
+            optics_order={in_cov_uid: -1, mul_uid: 0, refl_uid: 1, out_cov_uid: 2},
+        )
+        cnt, off = struct.unpack_from("<II", modl, 0x10 + 0x48)
+        self.assertEqual(cnt, 1)
+        _mask, n_subs, uid_off, _extra_off = struct.unpack_from("<4I", modl, off)
+        uids = [modl[uid_off + i * 8 : uid_off + (i + 1) * 8] for i in range(n_subs)]
+        self.assertEqual(uids, [s_in.uid, s_mul.uid, s_refl.uid, s_out.uid, s_win.uid, s_op.uid])
+        uid_role = {in_cov_uid: "cover", out_cov_uid: "cover", mul_uid: "mul", refl_uid: "refl"}
+        sub_by_uid = {
+            s.uid: (s.material, (s.stride, s.base_vertex, s.first_index, s.index_count))
+            for s in (s_op, s_win, s_out, s_mul, s_refl, s_in)
+        }
+        self.assertEqual(upvh._check_optics_modl(0, modl, uid_role, sub_by_uid), [])
+
+    def test_straddling_rear_cover_watertight_slice_and_emit_priority(self) -> None:
+        from dsfforza.convert import lights
+        from dsfforza.formats.carbin import Section, SubSection, Vertex
+
+        # Backing: tail_light at x=[-0.70, -0.50], reverse_light at x=[-0.50, -0.45],
+        # plus a non-emitting textured_reflector (lb=tail) sitting slightly in front of reverse_light
+        # and an emitting foreground lamp in front of a deeper cover to verify depth > -1e-4 guard.
+        def quad_verts(x0: float, x1: float, y0: float, y1: float, z: float) -> list[Vertex]:
+            return [
+                Vertex((x0, y0, z), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((x1, y0, z), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((x1, y1, z), (1.0, 1.0), (1.0, 1.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((x0, y1, z), (0.0, 1.0), (0.0, 1.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+            ]
+
+        verts = (
+            quad_verts(-0.70, -0.50, 0.40, 0.55, 1.80)  # 0..3: tail_light
+            + quad_verts(-0.50, -0.45, 0.40, 0.55, 1.80)  # 4..7: reverse_light
+            + quad_verts(-0.50, -0.45, 0.40, 0.55, 1.82)  # 8..11: textured_reflector bezel (non-emitting)
+            + quad_verts(-0.75, -0.35, 0.40, 0.55, 1.90)  # 12..15: single straddling lights_glass strip
+        )
+        sub_tail = SubSection("tail_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
+        sub_rev = SubSection("reverse_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
+        sub_refl = SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [8, 9, 10, 8, 10, 11])
+        sub_cov = SubSection("lights_glass", 1, 4, (0.0, 1.0, 0.0, 1.0), [12, 13, 14, 12, 14, 15])
+        sec = Section(
+            "taillightL",
+            (0.0, 0.0, 0.0),
+            (-1.0, 0.0, 0.0),
+            (1.0, 1.0, 2.0),
+            lod_vertices=verts,
+            subsections=[sub_tail, sub_rev, sub_refl, sub_cov],
+        )
+
+        k_tail = ("tail", "L", False, 0)
+        k_rev = ("reverse", "L", False, 0)
+        plan = lights.LampPlan()
+        plan.lamps[k_tail] = lights.Lamp(
+            "tail", "L", False, lights.RED, per_lod={1: [1.0, [0.60, 0.475, -1.80], [0.0, 0.0, -1.0], 2]}, light_id=3
+        )
+        plan.lamps[k_rev] = lights.Lamp(
+            "reverse",
+            "L",
+            False,
+            lights.WHITE,
+            per_lod={1: [1.0, [0.475, 0.475, -1.80], [0.0, 0.0, -1.0], 2]},
+            light_id=1,
+        )
+        for k in (0, 1):
+            plan.tri_lamp[(id(sub_tail), k)] = k_tail
+            plan.tri_lamp[(id(sub_rev), k)] = k_rev
+            plan.tri_lamp[(id(sub_refl), k)] = k_tail  # non-emitting bezel carries tail lb
+
+        orig_area = (0.75 - 0.35) * (0.55 - 0.40)
+
+        class _Place:
+            def point(self, p):
+                return (-p[0], p[1], -p[2])
+
+            def normal(self, n):
+                return (-n[0], n[1], -n[2])
+
+        remaps: dict[int, list[int]] = {}
+        plan.bind_native_optics([sec], _Place(), 0.0, {id(sub_cov)}, on_split=remaps.update)
+        self.assertIn(id(sub_cov), remaps)
+        new_tris = sub_cov.triangles()
+        self.assertEqual(len(remaps[id(sub_cov)]), len(new_tris))
+        self.assertGreater(len(new_tris), 2)
+
+        # Total XY area is conserved exactly (watertight slicing, zero gaps/overlaps).
+        total_area = 0.0
+        tail_area = 0.0
+        rev_area = 0.0
+        for k, (i0, i1, i2) in enumerate(new_tris):
+            p0, p1, p2 = sec.lod_vertices[i0].position, sec.lod_vertices[i1].position, sec.lod_vertices[i2].position
+            a = 0.5 * abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+            total_area += a
+            cx = (p0[0] + p1[0] + p2[0]) / 3.0
+            lb = plan.light_byte(sub_cov, k)
+            if -0.70 < cx < -0.50:
+                self.assertEqual(lb, 4)
+                tail_area += a
+            elif -0.50 < cx < -0.45:
+                # Reverse emitter wins over closer non-emitting textured_reflector bezel (lb=4).
+                self.assertEqual(lb, 2)
+                rev_area += a
+        self.assertAlmostEqual(total_area, orig_area, places=6)
+        self.assertAlmostEqual(tail_area, (0.70 - 0.50) * (0.55 - 0.40), places=6)
+        self.assertAlmostEqual(rev_area, (0.50 - 0.45) * (0.55 - 0.40), places=6)
+
+        # Texturing.remap_split_triangles preserves per-triangle owners for all child triangles.
+        tex = dm.Texturing(Path(), size=(64, 64), native_optics=True)
+        tex.owners[(id(sub_cov), 0)] = 7
+        tex.owners[(id(sub_cov), 1)] = 9
+        tex.remap_split_triangles(remaps)
+        for new_k, orig_k in enumerate(remaps[id(sub_cov)]):
+            self.assertEqual(tex.owners[(id(sub_cov), new_k)], 7 if orig_k == 0 else 9)
 
 
 if __name__ == "__main__":

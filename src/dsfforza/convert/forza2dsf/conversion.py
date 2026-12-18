@@ -610,7 +610,13 @@ def convert(
             if tex_full is not None:
                 active_optics = set(tex_full.texturing.optics_mul_map) | set(tex_full.texturing.optics_cov_map)
                 if active_optics:
-                    lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
+                    lamps.bind_native_optics(
+                        car.body,
+                        place,
+                        axle_mid,
+                        active_optics,
+                        on_split=tex_full.texturing.remap_split_triangles,
+                    )
             report["lights"] = lamps.report()
             tinted = {}
             cover_emit = None

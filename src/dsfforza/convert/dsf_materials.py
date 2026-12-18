@@ -2420,6 +2420,146 @@ class Texturing:
         if has_raw_tex and fm.LIGHTS_RAW not in self.families:
             self.families = tuple(self.families) + (fm.LIGHTS_RAW,)
             self.weights.setdefault(fm.LIGHTS_RAW, self.weights.get(fm.LIGHTS, 1.0))
+        self._resolve_cover_behind_lens(body)
+
+    def _collect_end_depth_tris(self, body, *, rear: bool):
+        """Collect finest-LOD lens (`optics_mul_map`), cover (`optics_cov_map`), and opaque
+        triangles at one end (`rear=True`: z > 0; `rear=False`: z < 0)."""
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+        mul_by_lod: dict[int, list] = {}
+        cov_by_lod: dict[int, dict[int, list]] = {}
+        op_by_lod: dict[int, list] = {}
+        win_secs = set(WINDOW_SECTIONS)
+        for section in body:
+            sec_is_win = fm.glass_name(section.name) in win_secs
+            for sub in section.subsections:
+                sid = id(sub)
+                pool = section.vertices_for(sub)
+                if not pool:
+                    continue
+                t_arr = sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                pos = pool_arrays(pool)[0][t_arr]
+                cz = pos[..., 2].mean(axis=1)
+                sel = cz > 0.0 if rear else cz < 0.0
+                if not sel.any():
+                    continue
+                p_end = pos[sel]
+                if sid in self.optics_mul_map:
+                    mul_by_lod.setdefault(sub.lod, []).append(p_end)
+                elif sid in self.optics_cov_map:
+                    cov_by_lod.setdefault(sub.lod, {}).setdefault(sid, []).append(p_end)
+                elif not sec_is_win and sub.material.lower() not in ("window", "glass"):
+                    op_by_lod.setdefault(sub.lod, []).append(p_end)
+        if not mul_by_lod or not cov_by_lod:
+            return None
+        p_mul = np.concatenate(mul_by_lod[min(mul_by_lod)], axis=0)
+        cov_l = {sid: np.concatenate(arrs, axis=0) for sid, arrs in cov_by_lod[min(cov_by_lod)].items()}
+        p_op = np.concatenate(op_by_lod[min(op_by_lod)], axis=0) if op_by_lod else None
+        return p_mul, cov_l, p_op
+
+    @staticmethod
+    def _raster_nearest_z(pts: np.ndarray, x0: float, y0: float, w: int, h: int, *, rear: bool) -> np.ndarray:
+        """Nearest-to-camera z-buffer on a VISIBLE_STEP XY grid (+z for rear, -z for front)."""
+        z = np.full(w * h, -np.inf if rear else np.inf, dtype=np.float64)
+        if not len(pts):
+            return z
+        dummy_uv = np.zeros((len(pts), 3, 2), dtype=np.float64)
+        samp, zf, _, _ = _zbuffer_fragments(
+            pts, dummy_uv, x0, y0, w, h, cull_sign=1 if rear else -1, step_x=VISIBLE_STEP, step_y=VISIBLE_STEP
+        )
+        if len(samp):
+            if rear:
+                np.maximum.at(z, samp, zf)
+            else:
+                np.minimum.at(z, samp, zf)
+        return z
+
+    def _cover_behind_lens_states(self, body) -> dict[tuple[str, str], str]:
+        """Classify each overlapping cover `(section_name, material)` as `'behind'` or `'front'`
+        relative to mutually visible `detail_glass_*` lenses at the same end."""
+        sub_state: dict[tuple[str, str], str] = {}
+        for rear in (True, False):
+            got = self._collect_end_depth_tris(body, rear=rear)
+            if got is None:
+                continue
+            p_mul, cov_l, p_op = got
+            all_cov = np.concatenate(list(cov_l.values()), axis=0)
+            x0 = float(min(p_mul[..., 0].min(), all_cov[..., 0].min())) - VISIBLE_STEP
+            x1 = float(max(p_mul[..., 0].max(), all_cov[..., 0].max())) + VISIBLE_STEP
+            y0 = float(min(p_mul[..., 1].min(), all_cov[..., 1].min())) - VISIBLE_STEP
+            y1 = float(max(p_mul[..., 1].max(), all_cov[..., 1].max())) + VISIBLE_STEP
+            w = max(1, int(math.ceil((x1 - x0) / VISIBLE_STEP)))
+            h = max(1, int(math.ceil((y1 - y0) / VISIBLE_STEP)))
+            z_mul = self._raster_nearest_z(p_mul, x0, y0, w, h, rear=rear)
+            if p_op is not None:
+                m_box = (
+                    (p_op[..., 0].max(axis=1) >= x0)
+                    & (p_op[..., 0].min(axis=1) <= x1)
+                    & (p_op[..., 1].max(axis=1) >= y0)
+                    & (p_op[..., 1].min(axis=1) <= y1)
+                )
+                z_op = self._raster_nearest_z(p_op[m_box], x0, y0, w, h, rear=rear)
+            else:
+                z_op = np.full(w * h, -np.inf if rear else np.inf, dtype=np.float64)
+            mul_vis = np.isfinite(z_mul) & ((z_mul >= z_op - 1e-4) if rear else (z_mul <= z_op + 1e-4))
+            for sid, p_cov in cov_l.items():
+                z_cov = self._raster_nearest_z(p_cov, x0, y0, w, h, rear=rear)
+                cov_vis = np.isfinite(z_cov) & ((z_cov >= z_op - 1e-4) if rear else (z_cov <= z_op + 1e-4))
+                ov = mul_vis & cov_vis
+                if not ov.any():
+                    continue
+                diff = (z_mul[ov] - z_cov[ov]) if rear else (z_cov[ov] - z_mul[ov])
+                behind_px = int((diff > 1e-4).sum())
+                front_px = int((diff < -1e-4).sum())
+                key = self.optics_sub_info.get(sid)
+                if key is None or (behind_px == 0 and front_px == 0):
+                    continue
+                st = "behind" if behind_px > front_px else "front"
+                if sub_state.get(key) != "behind":
+                    sub_state[key] = st
+        return sub_state
+
+    def _resolve_cover_behind_lens(self, body) -> None:
+        """Determine per-CoverSpec draw order against `FORZA_LensMultiply` (`detail_glass_*`) from
+        actual 3D depth on mutually visible (unoccluded) overlapping pixels.
+
+        In Forza, 51 of 58 overlapping `(car, end)` pairs place `lights_glass` behind outer
+        `detail_glass_*` lenses (e.g. `LOT_EspritTurbo_80` by +4.0 mm on 100% of overlapping
+        pixels); those covers must draw BEFORE `FORZA_LensMultiply`/`FORZA_LensReflect` so the
+        outer lens filters them and keeps its Fresnel clearcoat on top."""
+        import dataclasses
+
+        if not self.optics_mul_map or not self.optics_cov_map:
+            return
+        sub_state = self._cover_behind_lens_states(body)
+        if not sub_state:
+            return
+        by_idx: dict[int, list[int]] = {}
+        for sid, idx in self.optics_cov_map.items():
+            by_idx.setdefault(idx, []).append(sid)
+        remapped: dict[int, int] = {}
+        for idx, sids in list(by_idx.items()):
+            states = {
+                sub_state[self.optics_sub_info[sid]] for sid in sids if self.optics_sub_info.get(sid) in sub_state
+            }
+            if not states or states == {"front"}:
+                continue
+            if states == {"behind"}:
+                self.optics_cov_specs[idx] = dataclasses.replace(self.optics_cov_specs[idx], behind_lens=True)
+                continue
+            new_idx = len(self.optics_cov_specs)
+            self.optics_cov_specs.append(dataclasses.replace(self.optics_cov_specs[idx], behind_lens=True))
+            for sid in sids:
+                if sub_state.get(self.optics_sub_info.get(sid)) == "behind":
+                    self.optics_cov_map[sid] = new_idx
+                    remapped[sid] = new_idx
+        if remapped:
+            self.native_cover_tris = [
+                (lod, pts, uvs, remapped.get(sid, idx), sid) for lod, pts, uvs, idx, sid in self.native_cover_tris
+            ]
 
     def _collect_baked_lenses(self, body, lods, settings, ids: set) -> None:
         """Legacy software-baked lens selection (used when native_optics is False)."""
@@ -3243,6 +3383,26 @@ class Texturing:
             return mapped, tags[n]
 
         return _atlas_fn
+
+    def remap_split_triangles(self, remap: dict[int, list[int]]) -> None:
+        """Update per-triangle atlas ownership (`owners`, `dropped`, `tri_area`) after a subsection's
+        triangles are subdivided into child triangles (`id(sub) -> [orig_k, ...]`)."""
+        if not remap:
+            return
+        for sid, orig_ks in remap.items():
+            old_owners = {k: self.owners.pop((sid, k)) for k in set(orig_ks) if (sid, k) in self.owners}
+            old_dropped = {k for k in set(orig_ks) if (sid, k) in self.dropped}
+            for k in old_dropped:
+                self.dropped.discard((sid, k))
+            old_areas = {k: self.tri_area.pop((sid, k)) for k in set(orig_ks) if (sid, k) in self.tri_area}
+            for new_k, orig_k in enumerate(orig_ks):
+                if orig_k in old_owners:
+                    self.owners[(sid, new_k)] = old_owners[orig_k]
+                if orig_k in old_dropped:
+                    self.dropped.add((sid, new_k))
+                if orig_k in old_areas:
+                    self.tri_area[(sid, new_k)] = old_areas[orig_k]
+        self.__dict__.pop("_owners_by_sub", None)
 
     def _sub_owners(self, sub_id: int):
         """Cached per-sub owner lookup: single region index int, or {k: region_idx}."""
@@ -5063,7 +5223,9 @@ class Installed:
     texture: bytes  # TEXC UID the materials sample
     layout: dict[bytes, tuple[int, int]]  # material UID -> (vertex stride, MODL flag)
     mul_to_refl: dict[bytes, bytes] = field(default_factory=dict)  # FORZA_LensMultiply UID -> FORZA_LensReflect UID
-    optics_order: dict[bytes, int] = field(default_factory=dict)  # custom optics UID -> 0(mul)/1(refl)/2(cover)
+    optics_order: dict[bytes, int] = field(
+        default_factory=dict
+    )  # custom optics UID -> -1(inner cover)/0(mul)/1(refl)/2(outer cover)
 
 
 STRIDES = {CHASSIS: (28, 5), LIGHTS_MAT: (32, 5)}
@@ -5566,7 +5728,7 @@ def _install_optics_macos(
         key = f"{OPTICS_COV_TEX_PREFIX}{k}" if spec.is_textured else f"{OPTICS_COV_PLAIN_PREFIX}{k}"
         installed.materials[key] = cov_uid
         installed.layout[cov_uid] = (32, 7)
-        installed.optics_order[cov_uid] = 2
+        installed.optics_order[cov_uid] = -1 if spec.behind_lens else 2
 
     kids[at:at] = added
     drsp.children = kids

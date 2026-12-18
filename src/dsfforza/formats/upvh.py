@@ -970,16 +970,39 @@ def _check_optics_maco(
     return missing, bad_marps
 
 
+def _valid_transparent_role_order(roles: list[str]) -> bool:
+    """Valid transparent pass order: optional inner covers before `mul`, all `mul` before all
+    `refl`, optional outer covers after `refl`, and `glass` strictly last."""
+    # Phase state machine: 0=inner cover, 1=mul, 2=refl, 3=outer cover, 4=glass.
+    phase = 0
+    for role in roles:
+        if role == "cover":
+            if phase == 1 or phase > 3:
+                return False
+            if phase == 2:
+                phase = 3
+        elif role == "mul":
+            if phase > 1:
+                return False
+            phase = 1
+        elif role == "refl":
+            if phase > 2:
+                return False
+            phase = 2
+        else:  # glass
+            phase = 4
+    return True
+
+
 def _check_optics_modl(
     kind: int,
     modl: bytes,
     uid_role: dict[bytes, str] | None = None,
     sub_by_uid: dict[bytes, tuple[bytes, tuple]] | None = None,
 ) -> list[str]:
-    """Validate MODL transparent submodel ordering (0..T-1, T < 16), strict pass rank
-    (mul <= refl <= cover <= glass), and twin mul/refl shared VB/IB slices."""
+    """Validate MODL transparent submodel ordering (0..T-1, T < 16), strict pass ordering
+    (inner cover <= mul <= refl <= outer cover <= glass), and twin mul/refl shared VB/IB slices."""
     bad: list[str] = []
-    role_rank = {"mul": 0, "refl": 1, "cover": 2, "glass": 3}
     part_count = struct.unpack_from("<I", modl)[0]
     for p in range(part_count):
         lod_count, lod_offset = struct.unpack_from("<II", modl, 0x10 + p * 0x60 + 0x48)
@@ -993,7 +1016,7 @@ def _check_optics_modl(
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent indices {trans} not 0..T-1")
             if not uid_role or not sub_by_uid:
                 continue
-            ranks: list[int] = []
+            roles: list[str] = []
             mul_slices: list[tuple] = []
             refl_slices: list[tuple] = []
             for i in range(n_subs):
@@ -1010,13 +1033,13 @@ def _check_optics_modl(
                 if flags[i] != 7:
                     continue
                 role = optics_role or "glass"
-                ranks.append(role_rank[role])
+                roles.append(role)
                 if role == "mul":
                     mul_slices.append(sl)
                 elif role == "refl":
                     refl_slices.append(sl)
-            if ranks != sorted(ranks):
-                bad.append(f"kind {kind} part {p} mask {mask}: transparent pass ranks {ranks} out of order")
+            if not _valid_transparent_role_order(roles):
+                bad.append(f"kind {kind} part {p} mask {mask}: transparent pass roles {roles} out of order")
             if (
                 len(mul_slices) != len(set(mul_slices))
                 or len(refl_slices) != len(set(refl_slices))
