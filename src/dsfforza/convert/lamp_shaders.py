@@ -816,6 +816,12 @@ DSF_BRAKE_RED_LIN = 5.0 * 0.587755
 DSF_RUN_RED_LIN = 5.0 * 0.587755 * 0.2
 DSF_REV_WHITE_LIN = 5.0 * 1.0  # type 0x08 (scale 1.0), LAMP_COLOUR[8].r = 1.0
 DSF_IND_AMBER_LIN = 5.0 * 1.0 * 0.5  # type 0x04/0x05 (scale 0.5), LAMP_COLOUR[4].r = 1.0
+DSF_POS_AMBER_LIN = 5.0 * 1.0 * 2.0  # type 0x03 (scale 2.0), LAMP_COLOUR[4].r = 1.0
+DSF_POS_WHITE_LIN = 5.0 * 1.0 * 2.0  # type 0x03 (scale 2.0), LAMP_COLOUR[8].r = 1.0
+DSF_POS_RED_LIN = 5.0 * 0.587755 * 2.0  # type 0x03 (scale 2.0), LAMP_COLOUR[6].r = 0.587755
+DSF_DRL_IND_AMBER_LIN = 5.0 * 1.0 * 1.0  # type 0x14/0x15 (scale 1.0), LAMP_COLOUR[4].r = 1.0
+DSF_DRL_IND_WHITE_LIN = 5.0 * 1.0 * 1.0  # type 0x14/0x15 (scale 1.0), LAMP_COLOUR[8].r = 1.0
+DSF_FOG_WHITE_LIN = 5.0 * 1.0 * 10.0  # type 0x0C (scale 10.0), LAMP_COLOUR[8].r = 1.0
 
 # Additional Forza rear emitting techniques behind lights_glass (reverse & indicator):
 # (param_name, default_lin_r, dsf_scale), verified against shared Normal.xml + shaders_v16.fxobj.
@@ -829,8 +835,63 @@ COVER_EXTRA_GLOW_DEFAULTS: dict[str, tuple[str, float, float]] = {
     "lights_gls_indicator_right": ("indicatorlightcolor", 1.0, DSF_IND_AMBER_LIN),
 }
 
+# Remaining non-headlamp Forza emitting techniques (sidelight, DRL, combined, fog white):
+# (param_name, default_lin_r, default_dsf_scale), verified against FH1 shaders_v16.fxobj via
+# tools/re/forza_lens.py Xenos emulator (all absent from Normal.xml -> compiled linear defaults).
+OTHER_LAMP_GLOW_DEFAULTS: dict[str, tuple[str, float, float]] = {
+    "brkreverse": ("reverselightcolor", 1.0, DSF_REV_WHITE_LIN),
+    "slorange": ("sidelightsorangecolor", 1.0, DSF_POS_AMBER_LIN),
+    "slinlorange": ("sidelightsorangecolor", 1.0, DSF_IND_AMBER_LIN),
+    "slinrorange": ("sidelightsorangecolor", 1.0, DSF_IND_AMBER_LIN),
+    "drlorange": ("drlorangecolor", 1.0, DSF_POS_AMBER_LIN),
+    "drlinlorange": ("drlorangecolor", 1.0, DSF_DRL_IND_AMBER_LIN),
+    "drlinrorange": ("drlorangecolor", 1.0, DSF_DRL_IND_AMBER_LIN),
+    "drlred": ("drlredcolor", 1.0, DSF_POS_RED_LIN),
+    "drlinlred": ("drlredcolor", 1.0, DSF_BRAKE_RED_LIN),
+    "drlinrred": ("drlredcolor", 1.0, DSF_BRAKE_RED_LIN),
+    "drlwhite": ("drlwhitecolor", 1.0, DSF_POS_WHITE_LIN),
+    "drlwhiteswitch": ("drlwhitecolor", 1.0, DSF_POS_WHITE_LIN),
+    "drlinlwhite": ("drlwhitecolor", 1.0, DSF_DRL_IND_WHITE_LIN),
+    "drlinrwhite": ("drlwhitecolor", 1.0, DSF_DRL_IND_WHITE_LIN),
+    "drlbrakered": ("drlredcolor", 1.0, DSF_BRAKE_RED_LIN),
+    "drlbrakeorange": ("drlorangecolor", 1.0, DSF_IND_AMBER_LIN),
+    "linred": ("indicatorredlightcolor", 1.0, DSF_BRAKE_RED_LIN),
+    "rinred": ("indicatorredlightcolor", 1.0, DSF_BRAKE_RED_LIN),
+    "fogwhite": ("fogwhitecolor", 0.8, DSF_FOG_WHITE_LIN),
+}
+
+# Unified table of all non-headlamp Forza emitting techniques:
+# technique -> (param_name, default_lin_r, default_dsf_scale, is_running_only).
+LAMP_GLOW_DEFAULTS: dict[str, tuple[str, float, float, bool]] = {
+    **{
+        t: (param, lin_r, DSF_RUN_RED_LIN if run_only else DSF_BRAKE_RED_LIN, run_only)
+        for t, (param, lin_r, run_only) in REAR_GLOW_DEFAULTS.items()
+    },
+    **{t: (param, lin_r, dsf_sc, False) for t, (param, lin_r, dsf_sc) in COVER_EXTRA_GLOW_DEFAULTS.items()},
+    **{t: (param, lin_r, dsf_sc, False) for t, (param, lin_r, dsf_sc) in OTHER_LAMP_GLOW_DEFAULTS.items()},
+}
+
 # Forza rear emitting techniques that contribute emission behind FORZA_LampCover.
 COVER_EMIT_TECHNIQUES: frozenset[str] = frozenset(REAR_GLOW_DEFAULTS) | frozenset(COVER_EXTRA_GLOW_DEFAULTS)
+
+
+def _dsf_entry_lin_scale(dsf_type: int, dsf_colour: int, *, running_only: bool) -> float | None:
+    """Exact DSF linear red-channel scale uploaded by Driver.exe 0x008A78E0 for (b3, b2)."""
+    from dsfforza.convert import lights
+
+    if not 0 < dsf_type < len(lights.TYPE_SCALE):
+        return None
+    col = lights.LAMP_COLOUR.get(dsf_colour)
+    if col is None or col[0] <= 0.0:
+        return None
+    if running_only and dsf_type in lights.RUNNING_LEVEL:
+        level = float(lights.RUNNING_LEVEL[dsf_type])
+    elif dsf_type == 0x1D:
+        # Day-lit 0x1D runs at brightness 0.1 * scale 10 = 1.0 in free roam (lights-re.md §2).
+        level = float(lights.RUNNING_LEVEL[0x1D])
+    else:
+        level = float(lights.TYPE_SCALE[dsf_type])
+    return lights.VEH_COLOUR_BOOST * float(col[0]) * level if level > 0.0 else None
 
 
 def rear_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> float | None:
@@ -867,6 +928,40 @@ def cover_glow_scale(technique: str, settings: dict[str, dict[str, object]]) -> 
     s = settings.get(t, {})
     raw = s.get(param)
     lin_r = max(0.0, _srgb_to_lin_scalar(float(raw[0]))) if isinstance(raw, tuple) and raw else default_lin_r
+    return lin_r / dsf_scale
+
+
+def lamp_glow_scale(
+    technique: str,
+    settings: dict[str, dict[str, object]],
+    *,
+    dsf_type: int | None = None,
+    dsf_colour: int | None = None,
+) -> float | None:
+    """Derived ratio of Forza's linear emission (at mask=1) to DSF's live lamp colour scale
+    for any non-headlamp Forza emitting technique (tail, brake, indicator, reverse, DRL,
+    sidelight, fog).
+
+    When ``dsf_type`` and ``dsf_colour`` are supplied from the finalized ``LampPlan``, uses the
+    exact ``Driver.exe`` ``0x008A78E0`` scale for that entry (e.g. US-spec red indicators
+    promoted to ``0x19``/``0x1A`` brake+indicator); otherwise uses the technique's natural DSF
+    scale from ``LAMP_GLOW_DEFAULTS``. Returns ``None`` for non-emitting techniques and lenses.
+    """
+    t = technique.lower()
+    entry = LAMP_GLOW_DEFAULTS.get(t)
+    if entry is None:
+        return None
+    param, default_lin_r, default_dsf_scale, running_only = entry
+    if t == "brkreverse" and dsf_colour == 6:
+        param, default_lin_r = "brakecolor", 1.5
+    s = settings.get(t, {})
+    raw = s.get(param)
+    lin_r = max(0.0, _srgb_to_lin_scalar(float(raw[0]))) if isinstance(raw, tuple) and raw else default_lin_r
+    dsf_scale = default_dsf_scale
+    if dsf_type is not None and dsf_colour is not None:
+        live = _dsf_entry_lin_scale(dsf_type, dsf_colour, running_only=running_only)
+        if live is not None:
+            dsf_scale = live
     return lin_r / dsf_scale
 
 
