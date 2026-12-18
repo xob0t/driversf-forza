@@ -8,10 +8,12 @@ nearest ancestor that has one; the slot count is a byte at spec+0x4931. The
 next array (role 0x57) starts at spec+0x3A50, so there is room for 4 and no
 bounds check. FUN_00881DD0 emits one particle effect per slot through
 the marker's matrix, and the engine sound's emitter B sits at the first one
-(engine-sound.md). The flow direction is the marker's local -z: vanilla markers
-are identity on rear pipes, Classic 06's right-hand side exit turns -z onto +x.
-Vanilla cars have 0 to 4 (150 cars: 13, 33, 80, 0, 24), one per tailpipe, as
-children of the exhaust parts (roles 136 at -x, 15 at +x) or of the body.
+(engine-sound.md). The flow direction is the marker's local -z: 139 of 289 vanilla markers tilt
+from -z (downward on downturned tips like Classic 04 at -30.8 deg and id 154 at
+-65.3 deg, outward on angled tips like Saloon 15 at +-12.1 deg, and +-x on side
+exits like Classic 06). Vanilla cars have 0 to 4 (150 cars: 13, 33, 80, 0, 24),
+one per tailpipe, as children of the exhaust parts (roles 136 at -x, 15 at +x)
+or of the body.
 
 A converted car kept the host's markers, so the smoke came out where the
 host's pipes were (the Focus ST on host 127: two pipes 0.49 m either side of
@@ -30,11 +32,14 @@ variant the body uses) and moves the host's markers onto them:
    black disc at the bottom, a bracket behind two tips) the outermost stays.
    Openings much deeper inside the body than the outermost one (REACH), rear
    ones well ahead of the rearmost (REAR_REACH: pipe ends at the bumper's
-   corners), flat ones and ones too big for a pipe don't count. The flow is
-   straight back or straight out. When both survive, recheck the side pieces
-   from behind (sill pipes feeding the rear tips). Vanilla markers are
-   identity on rear pipes too, and the wall normals of these low-poly tips
-   gave no stable axis.
+   corners), flat ones and ones too big for a pipe don't count. When both rear
+   and side flows survive, recheck the side pieces from behind (sill pipes
+   feeding the rear tips). Each surviving opening is then refined onto its
+   piece's physical open rim loop (the closed boundary of a concave inner cavity
+   or of an uncapped tube, with ray-clear outward air along its Stokes normal),
+   setting the tip centre to the rim's area centroid, its direction to the
+   outward rim normal, and its size in the rim plane (#684). Openings without a
+   clean planar rim loop keep the box centre and nominal cardinal flow.
    A car whose exhaust sections give no opening (or that has none: the F40,
    the 360, the Corvette 60 model their pipes in the bumper or body) takes
    the openings of its pipes elsewhere (find_pipes: tubes round the flow at
@@ -68,6 +73,7 @@ import math
 import re
 import struct
 import sys
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,6 +118,19 @@ PIPE_SECTORS_MISSED = 2  # directions a tube may miss
 # Forza's names exclude wheels, the cabin, suspension tubes and door seals.
 PIPE_SKIP_SECTIONS = ("wheel", "interior")
 PIPE_SKIP_TECHNIQUES = frozenset({"undercarriage", "weatherstrip"})
+# Open-rim refinement (#684): refine each selected opening from the piece's actual rim loop
+# (concave inner cavity boundary or uncapped tube boundary; Stokes vector area gives the outward
+# normal and area centroid). Gaps measured on the 722 cached models (1,436 tips; research/upvh.md).
+RIM_DIHEDRAL = 0.02  # numeric flatness tolerance (~1.1 deg) for concave vs convex dihedral edges
+RIM_RAY_CLEAR = 0.005  # m: min ray distance along +normal to reject loops facing an opposite wall
+RIM_PLANARITY = 0.10  # SVD sv2/sv0 of loop vertices (planar rims <= 0.0768)
+RIM_OUTWARD = 0.2  # min of max(normal . nominal, -normal_y): wall cuts <= 0.065, real mouths >= 0.322
+RIM_DEPTH_RATIO = 0.05  # cavity depth / max(loop span): shallow wall strips <= 0.043, mouths >= 0.053
+RIM_FORWARD = 0.1  # max +z component of a side exit's outward normal (forbids forward-facing cuts)
+RIM_TWIN_SHARE = 0.25  # min area / max_area for sibling barrels of one multi-barrel opening (0.061 to 0.265)
+RIM_SIBLING_COS = 0.9  # min normal . primary_normal (~26 deg) to combine parallel sibling barrels
+RIM_BROKEN_SIBLING_COS = 0.5  # min normal . primary_normal (60 deg) for non-planar Siamese barrel guard
+RIM_DOT_FLOOR = -0.01  # numeric tolerance on normal . nominal >= 0 for 90-degree downturned rims
 
 
 @dataclass
@@ -119,8 +138,8 @@ class Tip:
     """One tailpipe opening, DSF model space."""
 
     centre: tuple[float, float, float]
-    direction: tuple[float, float, float]  # unit, the flow out of the pipe: -z, or +-x for a side exit
-    size: tuple[float, float]  # width (x, or z on a side exit) and height of the opening
+    direction: tuple[float, float, float]  # unit, outward flow normal of the opening
+    size: tuple[float, float]  # width and height of the opening in its rim plane (or across nominal flow)
     gap: float = 0.0  # m from the opening out to the body's surface along the flow
 
     @property
@@ -219,8 +238,8 @@ def _outward(pts: np.ndarray, body: np.ndarray) -> list[tuple[tuple[float, float
 
 
 def _openings(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray, direction) -> list[list]:
-    """[direction, lo, hi (3D box of the opening), outermost, gap] per opening
-    of a piece flowing `direction`: its triangles reaching into its outer
+    """[direction, lo, hi (3D box of the opening), outermost, piece, part] per
+    opening of a piece flowing `direction`: its triangles reaching into its outer
     DEPTH, split where they don't connect (two tips of one piece). The box
     spans those triangles' corners within BOX_DEPTH of the end, so a tip cut at
     an angle still gets its whole cross-section."""
@@ -232,7 +251,7 @@ def _openings(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray, direction) -
     for part in _pieces_of(vid, band):
         q = tris[part].reshape(-1, 3)
         q = q[q @ d >= end - BOX_DEPTH]
-        found.append([direction, q.min(axis=0), q.max(axis=0), float((q @ d).max())])
+        found.append([direction, q.min(axis=0), q.max(axis=0), float((q @ d).max()), piece, part])
     return found
 
 
@@ -362,6 +381,311 @@ def find_pipes(sections, place) -> np.ndarray:
     return np.concatenate(found) if found else np.zeros((0, 3, 3))
 
 
+@dataclass
+class _RimLoop:
+    """One closed boundary loop of a concave cavity or uncapped tube."""
+
+    kind: str  # "cavity" or "open"
+    vids: frozenset[int]
+    pts: np.ndarray
+    centre: np.ndarray
+    normal: np.ndarray
+    area: float
+    planarity: float
+    span: tuple[float, float]
+    depth: float
+    blocked: bool
+
+
+def _ray_hits_mesh(orig: np.ndarray, direction: np.ndarray, tris: np.ndarray) -> bool:
+    """Whether ray orig + t * direction (t > RIM_RAY_CLEAR) hits any triangle in `tris`."""
+    v0 = tris[:, 0]
+    e1 = tris[:, 1] - v0
+    e2 = tris[:, 2] - v0
+    h = np.cross(direction, e2)
+    det = np.einsum("ij,ij->i", e1, h)
+    valid = np.abs(det) > 1e-10
+    if not valid.any():
+        return False
+    inv = np.zeros_like(det)
+    inv[valid] = 1.0 / det[valid]
+    s = orig - v0
+    u = inv * np.einsum("ij,ij->i", s, h)
+    valid &= (u >= -1e-6) & (u <= 1.0 + 1e-6)
+    if not valid.any():
+        return False
+    q = np.cross(s[valid], e1[valid])
+    v = inv[valid] * (q @ direction)
+    ok = (v >= -1e-6) & (u[valid] + v <= 1.0 + 1e-6)
+    if not ok.any():
+        return False
+    hit_t = inv[valid][ok] * np.einsum("ij,ij->i", e2[valid][ok], q[ok])
+    return bool((hit_t > RIM_RAY_CLEAR).any())
+
+
+def _piece_vpos(t: np.ndarray, pvid: np.ndarray) -> dict[int, np.ndarray]:
+    vsum: dict[int, np.ndarray] = {}
+    vcnt: dict[int, int] = {}
+    for li in range(len(pvid)):
+        for k in range(3):
+            v = int(pvid[li, k])
+            if v not in vsum:
+                vsum[v] = t[li, k].copy()
+                vcnt[v] = 1
+            else:
+                vsum[v] += t[li, k]
+                vcnt[v] += 1
+    return {v: vsum[v] / vcnt[v] for v in vsum}
+
+
+def _classify_edges(
+    pvid: np.ndarray, normals: np.ndarray, area: np.ndarray, vpos: dict[int, np.ndarray]
+) -> tuple[dict[int, list[int]], np.ndarray, np.ndarray, list[tuple[int, int]]]:
+    """Classify welded edges of a piece into non-convex flood-fill links, concave/convex counts,
+    and open boundary half-edges."""
+    edges: dict[tuple[int, int], list[tuple[int, int, int, int]]] = defaultdict(list)
+    for li, (a, b, c) in enumerate(pvid):
+        if area[li] < 1e-10:
+            continue
+        ia, ib, ic = int(a), int(b), int(c)
+        for u, v, opp in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib)):
+            if u != v:
+                edges[(u, v) if u < v else (v, u)].append((li, u, v, opp))
+
+    non_convex: dict[int, list[int]] = defaultdict(list)
+    concave = np.zeros(len(pvid), dtype=int)
+    convex = np.zeros(len(pvid), dtype=int)
+    open_edges: list[tuple[int, int]] = []
+    for inc in edges.values():
+        if len(inc) == 1:
+            open_edges.append((inc[0][1], inc[0][2]))
+            continue
+        if len(inc) != 2 or inc[0][1] == inc[1][1]:
+            continue
+        (t0, u0, v0, opp0), (t1, _u1, _v1, opp1) = inc
+        pu = vpos[u0]
+        e_vec = vpos[v0] - pu
+        elen = float(np.linalg.norm(e_vec))
+        if elen < 1e-9:
+            continue
+        h1 = float(np.linalg.norm(np.cross(vpos[opp1] - pu, e_vec))) / elen
+        h0 = float(np.linalg.norm(np.cross(vpos[opp0] - pu, e_vec))) / elen
+        s01 = float(np.dot(vpos[opp1] - pu, normals[t0])) / max(h1, 1e-9)
+        s10 = float(np.dot(vpos[opp0] - pu, normals[t1])) / max(h0, 1e-9)
+        if s01 < -RIM_DIHEDRAL or s10 < -RIM_DIHEDRAL:
+            if s01 < -RIM_DIHEDRAL and s10 < -RIM_DIHEDRAL:
+                convex[t0] += 1
+                convex[t1] += 1
+        else:
+            non_convex[t0].append(t1)
+            non_convex[t1].append(t0)
+            if s01 > RIM_DIHEDRAL or s10 > RIM_DIHEDRAL:
+                concave[t0] += 1
+                concave[t1] += 1
+    return non_convex, concave, convex, open_edges
+
+
+def _build_loops(
+    dir_edges: list[tuple[int, int]],
+    sign: float,
+    kind: str,
+    vpos: dict[int, np.ndarray],
+    comp_pts: np.ndarray,
+    piece_tris: np.ndarray,
+) -> list[_RimLoop]:
+    """Closed oriented boundary loops from directed half-edges, with Stokes outward normal and
+    area-weighted polygon centroid."""
+    if not dir_edges:
+        return []
+    adj: dict[int, list[int]] = defaultdict(list)
+    out_deg: Counter[int] = Counter()
+    in_deg: Counter[int] = Counter()
+    for u, v in dir_edges:
+        adj[u].append(v)
+        adj[v].append(u)
+        out_deg[u] += 1
+        in_deg[v] += 1
+
+    seen: set[int] = set()
+    loops: list[_RimLoop] = []
+    for start in adj:
+        if start in seen:
+            continue
+        comp: set[int] = set()
+        stack = [start]
+        seen.add(start)
+        while stack:
+            x = stack.pop()
+            comp.add(x)
+            for y in adj[x]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+        if len(comp) < 3 or not all(out_deg[v] == 1 and in_deg[v] == 1 for v in comp):
+            continue
+        comp_edges = [(u, v) for u, v in dir_edges if u in comp and v in comp]
+        loop = _measure_loop(comp, comp_edges, sign, kind, vpos, comp_pts, piece_tris)
+        if loop is not None:
+            loops.append(loop)
+    return loops
+
+
+def _measure_loop(
+    comp: set[int],
+    comp_edges: list[tuple[int, int]],
+    sign: float,
+    kind: str,
+    vpos: dict[int, np.ndarray],
+    comp_pts: np.ndarray,
+    piece_tris: np.ndarray,
+) -> _RimLoop | None:
+    pts = np.array([vpos[v] for v in comp])
+    # Exact when a coordinate is constant across the loop, vertex-order-independent otherwise.
+    p0 = np.where((pts == pts[0]).all(axis=0), pts[0], pts.mean(axis=0))
+    vec_a = np.zeros(3)
+    for u, v in comp_edges:
+        vec_a += 0.5 * np.cross(vpos[u] - p0, vpos[v] - p0)
+    vec_a *= sign
+    amag = float(np.linalg.norm(vec_a))
+    if amag < 1e-6:
+        return None
+    normal = vec_a / amag
+    num = np.zeros(3)
+    den = 0.0
+    for u, v in comp_edges:
+        du, dv = vpos[u] - p0, vpos[v] - p0
+        tri_a = 0.5 * float(np.dot(np.cross(du, dv), normal)) * sign
+        num += tri_a * ((du + dv) / 3.0)
+        den += tri_a
+    centre = p0 + num / den if abs(den) > 1e-8 else pts.mean(axis=0)
+    _, sv, vh = np.linalg.svd(pts - centre)
+    planarity = float(sv[2] / max(sv[0], 1e-9))
+    pu = (pts - centre) @ vh[0]
+    pv = (pts - centre) @ vh[1]
+    span = (float(pu.max() - pu.min()), float(pv.max() - pv.min()))
+    depth = float(((centre - comp_pts) @ normal).max())
+    blocked = _ray_hits_mesh(centre, normal, piece_tris)
+    return _RimLoop(kind, frozenset(comp), pts, centre, normal, amag, planarity, span, depth, blocked)
+
+
+def _rim_loops(tris: np.ndarray, vid: np.ndarray, piece: np.ndarray) -> list[_RimLoop]:
+    """Candidate rim loops of one connected exhaust piece: boundary loops of its concave inner
+    cavities (sign +1) plus open boundary loops of the piece itself (sign -1)."""
+    t = tris[piece]
+    pvid = vid[piece]
+    cross = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    area = np.linalg.norm(cross, axis=1)
+    normals = cross / np.maximum(area, 1e-12)[:, None]
+    vpos = _piece_vpos(t, pvid)
+    non_convex, concave, convex, open_edges = _classify_edges(pvid, normals, area, vpos)
+
+    found: list[_RimLoop] = []
+    visited = np.zeros(len(piece), dtype=bool)
+    for i in range(len(piece)):
+        if visited[i] or concave[i] == 0:
+            continue
+        comp: list[int] = []
+        stack = [i]
+        visited[i] = True
+        while stack:
+            x = stack.pop()
+            comp.append(x)
+            for y in non_convex[x]:
+                if not visited[y]:
+                    visited[y] = True
+                    stack.append(y)
+        comp_arr = np.array(comp, dtype=int)
+        if concave[comp_arr].sum() <= convex[comp_arr].sum():
+            continue
+        ec: Counter[tuple[int, int]] = Counter()
+        dir_map: dict[tuple[int, int], tuple[int, int]] = {}
+        for li in comp_arr:
+            ia, ib, ic = int(pvid[li, 0]), int(pvid[li, 1]), int(pvid[li, 2])
+            for u, v in ((ia, ib), (ib, ic), (ic, ia)):
+                if u != v:
+                    key = (u, v) if u < v else (v, u)
+                    ec[key] += 1
+                    dir_map[key] = (u, v)
+        bnd = [dir_map[k] for k, cnt in ec.items() if cnt == 1]
+        found.extend(_build_loops(bnd, 1.0, "cavity", vpos, t[comp_arr].reshape(-1, 3), t))
+
+    found.extend(_build_loops(open_edges, -1.0, "open", vpos, t.reshape(-1, 3), t))
+    return found
+
+
+def _loop_fits_opening(lp: _RimLoop, part_vids: set[int], d: np.ndarray, end: float) -> bool:
+    """Whether rim loop `lp` belongs to the opening band (`part_vids`, nominal flow `d`,
+    outermost `end`), ignoring planarity so twin-barrel guards can see non-planar siblings."""
+    if lp.blocked or not (lp.vids & part_vids):
+        return False
+    dot_flow = float(lp.normal @ d)
+    if dot_flow < RIM_DOT_FLOOR or lp.normal[2] > RIM_FORWARD:
+        return False
+    if max(dot_flow, -float(lp.normal[1])) < RIM_OUTWARD:
+        return False
+    span_max, span_min = max(lp.span), min(lp.span)
+    if span_min < MIN_THICK or not (MIN_SIZE <= span_max <= MAX_SIZE):
+        return False
+    if lp.depth < max(MIN_THICK, RIM_DEPTH_RATIO * span_max):
+        return False
+    outer_behind = end - float((lp.pts @ d).max())
+    centre_behind = end - float(lp.centre @ d)
+    return outer_behind <= DEPTH and centre_behind <= BOX_DEPTH
+
+
+def _refine_tip(tip: Tip, loops: list[_RimLoop], part_vids: set[int], end: float) -> Tip:
+    """Refine a box-derived Tip onto the physical open rim plane when clean planar rim loop(s)
+    match its opening band."""
+    d = np.asarray(tip.direction, dtype=float)
+    fitting = [lp for lp in loops if _loop_fits_opening(lp, part_vids, d, end)]
+    if not fitting:
+        return tip
+    cavs = [lp for lp in fitting if lp.kind == "cavity"]
+    pool = cavs if cavs else fitting
+    planar = [lp for lp in pool if lp.planarity <= RIM_PLANARITY]
+    if not planar:
+        return tip
+    max_area = max(lp.area for lp in planar)
+    major = [lp for lp in planar if lp.area >= RIM_TWIN_SHARE * max_area]
+    primary = min(major, key=lambda lp: end - float(lp.centre @ d))
+    # If a multi-barrel housing (e.g. Siamese twin tips) has a comparable-area sibling barrel whose
+    # rim loop failed planarity, keep the full opening box instead of collapsing onto one barrel.
+    if any(
+        lp.planarity > RIM_PLANARITY
+        and lp.area >= RIM_TWIN_SHARE * max_area
+        and float(lp.normal @ primary.normal) >= RIM_BROKEN_SIBLING_COS
+        for lp in pool
+    ):
+        return tip
+    chosen = [lp for lp in major if float(lp.normal @ primary.normal) >= RIM_SIBLING_COS]
+    areas = np.array([lp.area for lp in chosen])
+    weights = areas / areas.sum()
+    centre = sum(wi * lp.centre for wi, lp in zip(weights, chosen))
+    direction = sum(wi * lp.normal for wi, lp in zip(weights, chosen))
+    norm = float(np.linalg.norm(direction))
+    direction = direction / norm if norm > 1e-9 else d
+    pts = np.concatenate([lp.pts for lp in chosen], axis=0)
+    across = np.asarray(tip.across, dtype=float)
+    u_vec = across - float(across @ direction) * direction
+    un = float(np.linalg.norm(u_vec))
+    if un < 1e-6:
+        fallback = np.array([1.0, 0.0, 0.0]) if abs(direction[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        u_vec = fallback - float(fallback @ direction) * direction
+        u_vec /= float(np.linalg.norm(u_vec))
+    else:
+        u_vec /= un
+    v_vec = np.cross(direction, u_vec)
+    pu = (pts - centre) @ u_vec
+    pv = (pts - centre) @ v_vec
+    size = (float(pu.max() - pu.min()), float(pv.max() - pv.min()))
+    return Tip(
+        tuple(float(c) for c in centre),
+        tuple(float(c) for c in direction),
+        size,
+        tip.gap,
+    )
+
+
 def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
     """The openings of exhaust mesh `tris` against the rest of the body (`others`,
     points), in x order."""
@@ -369,18 +693,26 @@ def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
         return []
     vid = _welded(tris)
     pieces = [(p, _outward(tris[p].reshape(-1, 3), others)) for p in _pieces(vid)]
-    tips = _select_tips(tris, vid, pieces)
+    selected = _select_tips(tris, vid, pieces)
     # All three mixed sets in the roster are rear exits. A sill pipe can
     # run flush with the side on its way back. Recut along -z to recover
     # its actual mouth, including a rear pair split across the two axes.
-    rear = sum(t.direction == BACK for t in tips)
-    if 0 < rear < len(tips):
-        return _select_tips(tris, vid, [(p, tries[-1:]) for p, tries in pieces]) or tips
-    return tips
+    rear = sum(t.direction == BACK for t, *_ in selected)
+    if 0 < rear < len(selected):
+        selected = _select_tips(tris, vid, [(p, tries[-1:]) for p, tries in pieces]) or selected
+    cache: dict[int, list[_RimLoop]] = {}
+    refined: list[Tip] = []
+    for tip, piece, part, end in selected:
+        pid = id(piece)
+        if pid not in cache:
+            cache[pid] = _rim_loops(tris, vid, piece)
+        part_vids = {int(v) for v in vid[part].ravel()}
+        refined.append(_refine_tip(tip, cache[pid], part_vids, end))
+    return sorted(refined, key=lambda t: t.centre[0])
 
 
-def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[Tip]:
-    cands = []  # [direction, lo, hi (3D box of the opening), outermost, gap]
+def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[tuple[Tip, np.ndarray, np.ndarray, float]]:
+    cands = []  # [direction, lo, hi (3D box of the opening), outermost, piece, part, gap]
     for piece, tries in pieces:
         for k, (direction, gap) in enumerate(tries):
             found = [[*c, gap] for c in _openings(tris, vid, piece, direction)]
@@ -397,21 +729,22 @@ def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[Tip]:
             kept.append(c)
     if not kept:
         return []
-    nearest = min(c[4] for c in kept)
-    tips = []
-    for direction, lo, hi, end, gap in kept:
+    nearest = min(c[6] for c in kept)
+    selected = []
+    for direction, lo, hi, end, piece, part, gap in kept:
         size = (hi - lo)[_across_axes(direction)]
         if gap > min(nearest + REACH, MAX_GAP) or not _fits(hi - lo, direction):
             continue
         centre = (lo + hi) / 2
         a = int(np.argmax(np.abs(direction)))
         centre[a] = end * direction[a]  # the outermost point along the flow
-        tips.append(Tip(tuple(float(c) for c in centre), direction, (float(size[0]), float(size[1])), gap))
+        tip = Tip(tuple(float(c) for c in centre), direction, (float(size[0]), float(size[1])), gap)
+        selected.append((tip, piece, part, end))
     # Pipe ends at the rounded corners of the bumper are near the body there but
     # well ahead of the tailpipes. Keep the stagger of the rear outlets.
-    rearmost = min((t.centre[2] for t in tips if t.direction == BACK), default=0.0)
-    tips = [t for t in tips if t.direction != BACK or t.centre[2] <= rearmost + REAR_REACH]
-    return sorted(tips, key=lambda t: t.centre[0])
+    rearmost = min((t.centre[2] for t, *_ in selected if t.direction == BACK), default=0.0)
+    selected = [s for s in selected if s[0].direction != BACK or s[0].centre[2] <= rearmost + REAR_REACH]
+    return sorted(selected, key=lambda s: s[0].centre[0])
 
 
 # --- markers ----------------------------------------------------------------------
