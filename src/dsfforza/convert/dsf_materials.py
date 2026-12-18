@@ -1786,7 +1786,8 @@ class Texturing:
         # an engine picture that is itself artwork would push the rest of the car's
         # artwork flat (JAG_XJ220_93: 21 subsections).
         self.use_floors = not art
-        self._layout(tris, keys, tested, swatches, extra_solids)
+        region_cache: dict[tuple[str, frozenset[int]], tuple[list, list]] = {}
+        self._layout(tris, keys, tested, swatches, extra_solids, region_cache=region_cache, excluded=frozenset())
         chosen: set[int] = set()
         if art:
             # Trim artwork and detail (trim_art) may not cost the rest of the car much
@@ -1796,15 +1797,18 @@ class Texturing:
             flat = {sid: self._art_swatch(*art_subs[sid]) for sid in {k[0] for k in art}}
 
             def layout(flat_ids):
-                kept = {f: [n for n, key in enumerate(keys[f]) if key[0] not in flat_ids] for f in self.families}
+                excl = frozenset(flat_ids)
+                kept = {f: [n for n, key in enumerate(keys[f]) if key[0] not in excl] for f in self.families}
                 self._layout(
                     {f: [tris[f][n] for n in kept[f]] for f in self.families},
                     {f: [keys[f][n] for n in kept[f]] for f in self.families},
                     {f: [tested[f][n] for n in kept[f]] for f in self.families},
                     # In art_subs' (the carbin's) order, not flat_ids': a set of id()s, whose order
                     # changes from run to run and would move the swatch cells with it.
-                    swatches + [(art_subs[sid][1], flat[sid]) for sid in art_subs if sid in flat_ids],
+                    swatches + [(art_subs[sid][1], flat[sid]) for sid in art_subs if sid in excl],
                     extra_solids,
+                    region_cache=region_cache,
+                    excluded=excl,
                 )
                 return self.pack_scale
 
@@ -2051,6 +2055,92 @@ class Texturing:
 
         return tris, colours, gloss_eval
 
+    @staticmethod
+    def _make_wheel_gloss_evaluators(gm, sources, swatch_g, g_lin_map, th: int, tw: int):
+        fres = np.maximum(LIGHTS_FRESNEL_MIN, (1.0 - _BLUR_MU) ** gm.fresnel_power + gm.bias)
+        fres_hem = float(fres @ _BLUR_W_MU)
+        s_e = gm.intensity / (gm.power + 1.0)
+
+        def eval_gloss(k, wts):
+            n = len(wts)
+            if sources is None:
+                g_lin = np.full(n, swatch_g)
+            else:
+                uv = wts @ sources[k]
+                x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
+                g_lin = g_lin_map[y, x]
+            rb = g_lin * gm.reflection
+            return (
+                np.full(n, gm.intensity),
+                np.full(n, s_e),
+                rb[:, None] * fres[None, :],
+                rb * (fres_hem * gm.reflection),
+            )
+
+        def eval_gloss_batch(ks, wts):
+            n = len(wts)
+            if sources is None:
+                g_lin = np.full(n, swatch_g)
+            else:
+                s = sources[ks]
+                u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
+                v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
+                x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
+                g_lin = g_lin_map[y, x]
+            rb = g_lin * gm.reflection
+            return (
+                np.full(n, gm.intensity),
+                np.full(n, s_e),
+                rb[:, None] * fres[None, :],
+                rb * (fres_hem * gm.reflection),
+            )
+
+        eval_gloss.batch = eval_gloss_batch
+        return eval_gloss
+
+    @staticmethod
+    def _make_wheel_chassis_evaluators(sources, swatch_a, chassis_a_map, th: int, tw: int):
+        zero_mu = np.zeros(len(_BLUR_MU))
+
+        def eval_chassis(k, wts):
+            n = len(wts)
+            if sources is None:
+                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
+            else:
+                uv = wts @ sources[k]
+                x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
+                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
+            return (
+                s_val,
+                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
+                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
+                np.zeros(n),
+            )
+
+        def eval_chassis_batch(ks, wts):
+            n = len(wts)
+            if sources is None:
+                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
+            else:
+                s = sources[ks]
+                u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
+                v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
+                x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
+                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
+            return (
+                s_val,
+                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
+                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
+                np.zeros(n),
+            )
+
+        eval_chassis.batch = eval_chassis_batch
+        return eval_chassis
+
     def wheel_gloss(self, section, sub):
         """gloss(triangle index k, barycentric weights (n, 3)) -> (spec_i, spec_e, refl_mu,
         refl_amt_w) for triangle k of `sub` as DSF draws it (GlossMaterial GPCH 155, host Chassis
@@ -2099,87 +2189,8 @@ class Texturing:
             swatch_g = swatch_a = 0.0
         if mat_kind.startswith(GLOSS_PREFIX):
             gm = self.gloss_materials[int(mat_kind[len(GLOSS_PREFIX) :])]
-            fres = np.maximum(LIGHTS_FRESNEL_MIN, (1.0 - _BLUR_MU) ** gm.fresnel_power + gm.bias)
-            fres_hem = float(fres @ _BLUR_W_MU)
-            s_e = gm.intensity / (gm.power + 1.0)
-
-            def eval_gloss(k, wts):
-                n = len(wts)
-                if sources is None:
-                    g_lin = np.full(n, swatch_g)
-                else:
-                    uv = wts @ sources[k]
-                    x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
-                    y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
-                    g_lin = g_lin_map[y, x]
-                rb = g_lin * gm.reflection
-                return (
-                    np.full(n, gm.intensity),
-                    np.full(n, s_e),
-                    rb[:, None] * fres[None, :],
-                    rb * (fres_hem * gm.reflection),
-                )
-
-            def eval_gloss_batch(ks, wts):
-                n = len(wts)
-                if sources is None:
-                    g_lin = np.full(n, swatch_g)
-                else:
-                    s = sources[ks]
-                    u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
-                    v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
-                    x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
-                    y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
-                    g_lin = g_lin_map[y, x]
-                rb = g_lin * gm.reflection
-                return (
-                    np.full(n, gm.intensity),
-                    np.full(n, s_e),
-                    rb[:, None] * fres[None, :],
-                    rb * (fres_hem * gm.reflection),
-                )
-
-            eval_gloss.batch = eval_gloss_batch
-            return eval_gloss
-
-        zero_mu = np.zeros(len(_BLUR_MU))
-
-        def eval_chassis(k, wts):
-            n = len(wts)
-            if sources is None:
-                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
-            else:
-                uv = wts @ sources[k]
-                x = np.clip(((uv[:, 0] % 1.0) * tw).astype(int), 0, tw - 1)
-                y = np.clip(((uv[:, 1] % 1.0) * th).astype(int), 0, th - 1)
-                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
-            return (
-                s_val,
-                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
-                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
-                np.zeros(n),
-            )
-
-        def eval_chassis_batch(ks, wts):
-            n = len(wts)
-            if sources is None:
-                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
-            else:
-                s = sources[ks]
-                u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
-                v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
-                x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
-                y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
-                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
-            return (
-                s_val,
-                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
-                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
-                np.zeros(n),
-            )
-
-        eval_chassis.batch = eval_chassis_batch
-        return eval_chassis
+            return self._make_wheel_gloss_evaluators(gm, sources, swatch_g, g_lin_map, th, tw)
+        return self._make_wheel_chassis_evaluators(sources, swatch_a, chassis_a_map, th, tw)
 
     def _wheel_gloss_maps(self) -> tuple[np.ndarray, np.ndarray]:
         """(linear green (h, w), linear Chassis alpha (h, w)) of the wheel atlas after
@@ -2729,21 +2740,54 @@ class Texturing:
         colour = tuple(int(round(c)) for c in texels.astype(float).mean(0))
         return dataclasses.replace(m, kind="swatch", colour=colour)
 
-    def _layout(self, tris, keys, tested, swatches, extra_solids) -> None:
+    def _layout(
+        self,
+        tris,
+        keys,
+        tested,
+        swatches,
+        extra_solids,
+        *,
+        region_cache: dict | None = None,
+        excluded: frozenset[int] | None = None,
+    ) -> None:
         """Regions, swatch cells and packing for these atlas triangles and swatches."""
         self.regions, self.owners, self.alpha_only = {}, {}, set()
         self.solids, self.solid_colours, self.scale = {}, {}, {}
-        self._red_curve_done = self._lens_scale_done = self._white_scale_done = self._glow_done = False
         self._glow_kept = self._render_kept = None  # _glow_parts', render's blocks
         for family in self.families:
             w, h, _ = self.atlases.get(family)
             self.src_sizes[family] = (w, h)
-            rects, owner = find_regions(tris[family], (w, h)) if tris[family] else ([], [])
+            if not tris[family]:
+                rects, owner = [], []
+            elif region_cache is not None and excluded is not None:
+                fam_sids = {k[0] for k in keys[family]}
+                ck = (family, frozenset(fam_sids))
+                cached = region_cache.get(ck)
+                if cached is None:
+                    cached = find_regions(tris[family], (w, h))
+                    region_cache[ck] = cached
+                rects, owner = cached
+            else:
+                rects, owner = find_regions(tris[family], (w, h))
             self.regions[family] = [Region(family, r) for r in rects]
             for key, n in zip(keys[family], owner):
                 self.owners[key] = n
             mixed = {n for n, t in zip(owner, tested[family]) if not t}
             self.alpha_only |= {(family, n) for n in set(owner) - mixed}
+        lights_sig = (
+            id(self.atlases),
+            tuple(
+                (f, tuple(r.src for r in self.regions.get(f, ())))
+                for f in self.families
+                if f in (fm.LIGHTS, fm.LIGHTS_RAW) or fm.is_lights_rear(f)
+            ),
+            len(self.native_lens_tris),
+            self.native_optics,
+        )
+        if lights_sig != getattr(self, "_lights_sig", None):
+            self._red_curve_done = self._lens_scale_done = self._white_scale_done = self._glow_done = False
+            self._lights_sig = lights_sig
         self._floors(tris, keys)
         # Swatch cells only once the regions are known: a red lamp swatch's
         # alpha comes from the car's own red curve (_red_lamp_curve, sampled
@@ -4778,36 +4822,39 @@ class Texturing:
         table's shape, the box bounds (y0, y1, x0, x1) in the window, the texels per box n,
         the boxes whose mean alpha is under 128)."""
         sh, sw = texels_in.shape[:2]
-        rows, cols = [], []
-        for dy in range(r.size[1]):
-            fy0 = r.src[1] + (dy - PAD) / s
-            y0 = max(0, min(sh - 1, int(math.floor(fy0))))
-            rows.append((y0, max(y0 + 1, min(sh, int(math.floor(fy0 + 1 / s))))))
-        for dx in range(r.size[0]):
-            fx0 = r.src[0] + (dx - PAD) / s
-            x0 = max(0, min(sw - 1, int(math.floor(fx0))))
-            cols.append((x0, max(x0 + 1, min(sw, int(math.floor(fx0 + 1 / s))))))
-        (y0, y1), (x0, x1) = np.array(rows).T, np.array(cols).T
-        # The summed-area table of the source texels under this region only:
-        # the same integer box sums as a table of the whole atlas. Computed in-place in
-        # int32 whenever the worst-case sum fits (<= 2^31 - 1, e.g. up to 2048x4096) so a
-        # 2048x2048 _LOD0 atlas uses 64 MiB instead of three simultaneous 128 MiB int64 arrays.
+        inv_s = 1.0 / s
+        fy0 = r.src[1] + (np.arange(r.size[1], dtype=np.float64) - PAD) / s
+        y0 = np.clip(np.floor(fy0).astype(np.int64), 0, sh - 1)
+        y1 = np.maximum(y0 + 1, np.minimum(sh, np.floor(fy0 + inv_s).astype(np.int64)))
+        fx0 = r.src[0] + (np.arange(r.size[0], dtype=np.float64) - PAD) / s
+        x0 = np.clip(np.floor(fx0).astype(np.int64), 0, sw - 1)
+        x1 = np.maximum(x0 + 1, np.minimum(sw, np.floor(fx0 + inv_s).astype(np.int64)))
         top, left = int(y0.min()), int(x0.min())
         bot, right = int(y1.max()), int(x1.max())
         rh, rw = bot - top, right - left
-        dtype = np.int32 if rh * rw * 255 <= 0x7FFF_FFFF else np.int64
-        table = np.zeros((rh + 1, rw + 1, 4), dtype=dtype)
-        inner = table[1:, 1:]
-        inner[:] = texels_in[top:bot, left:right]
-        np.cumsum(inner, axis=0, out=inner)
-        np.cumsum(inner, axis=1, out=inner)
-        y0, y1, x0, x1 = y0[:, None] - top, y1[:, None] - top, x0[None, :] - left, x1[None, :] - left
-        acc = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]  # (h, w, 4)
-        n = ((y1 - y0) * (x1 - x0))[:, :, None]
-        mean = (acc // n).astype(np.int64, copy=False)
+        y0_rel, y1_rel = y0[:, None] - top, y1[:, None] - top
+        x0_rel, x1_rel = x0[None, :] - left, x1[None, :] - left
+        n = ((y1_rel - y0_rel) * (x1_rel - x0_rel))[:, :, None]
+        if ((y1_rel - y0_rel) == 1).all() and ((x1_rel - x0_rel) == 1).all():
+            mean = texels_in[y0[:, None], x0[None, :]].astype(np.int64)
+            shape = (rh + 1, rw + 1, 4)
+        else:
+            # The summed-area table of the source texels under this region only:
+            # the same integer box sums as a table of the whole atlas. Computed in-place in
+            # int32 whenever the worst-case sum fits (<= 2^31 - 1, e.g. up to 2048x4096) so a
+            # 2048x2048 _LOD0 atlas uses 64 MiB instead of three simultaneous 128 MiB int64 arrays.
+            dtype = np.int32 if rh * rw * 255 <= 0x7FFF_FFFF else np.int64
+            table = np.zeros((rh + 1, rw + 1, 4), dtype=dtype)
+            inner = table[1:, 1:]
+            inner[:] = texels_in[top:bot, left:right]
+            np.cumsum(inner, axis=0, out=inner)
+            np.cumsum(inner, axis=1, out=inner)
+            acc = table[y1_rel, x1_rel] - table[y0_rel, x1_rel] - table[y1_rel, x0_rel] + table[y0_rel, x0_rel]
+            mean = (acc // n).astype(np.int64, copy=False)
+            shape = table.shape
         del converted
         block = self._convert_texels_batch(family, mean)
-        return block, top, left, table.shape, (y0, y1, x0, x1), n, mean[:, :, 3] < 128
+        return block, top, left, shape, (y0_rel, y1_rel, x0_rel, x1_rel), n, mean[:, :, 3] < 128
 
     def _render_texels(self) -> bytearray:
         """render() texel by texel (for layouts past the atlas edge)."""

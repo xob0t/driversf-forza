@@ -839,3 +839,189 @@ DSFF_API int32_t dsff_damage_votes(
     std::free(seen_gen);
     return 0;
 }
+
+// Exact bit-for-bit implementation of DamagePlan._border_motion's 27-neighbor spatial search.
+// pts: (n_pts, 3) float64; pair_ids: (n_pts,) int32; seam_border: float64.
+// out_best_m: (n_pts,) int32: >= 0 nearest rigid index with different pair, -1 none, -2 tie/boundary fallback.
+DSFF_API int32_t dsff_border_motion(
+    const double* pts,
+    const int32_t* pair_ids,
+    int64_t n_pts,
+    double seam_border,
+    int32_t* out_best_m
+) {
+    if (n_pts <= 0) return 0;
+    if (!(std::isfinite(seam_border) && seam_border > 0.0)) return -2;
+
+    PodBuf<int64_t> keys;
+    if (!keys.reserve(n_pts * 3)) return -1;
+    int64_t lo0 = INT64_MAX, lo1 = INT64_MAX, lo2 = INT64_MAX;
+    int64_t hi0 = INT64_MIN, hi1 = INT64_MIN, hi2 = INT64_MIN;
+    for (int64_t i = 0; i < n_pts; ++i) {
+        const double x = pts[i * 3 + 0];
+        const double y = pts[i * 3 + 1];
+        const double z = pts[i * 3 + 2];
+        if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) {
+            keys.destroy();
+            return -2;
+        }
+        const int64_t kx = static_cast<int64_t>(std::floor(x / seam_border));
+        const int64_t ky = static_cast<int64_t>(std::floor(y / seam_border));
+        const int64_t kz = static_cast<int64_t>(std::floor(z / seam_border));
+        keys.data[i * 3 + 0] = kx;
+        keys.data[i * 3 + 1] = ky;
+        keys.data[i * 3 + 2] = kz;
+        if (kx < lo0) lo0 = kx;
+        if (ky < lo1) lo1 = ky;
+        if (kz < lo2) lo2 = kz;
+        if (kx > hi0) hi0 = kx;
+        if (ky > hi1) hi1 = ky;
+        if (kz > hi2) hi2 = kz;
+    }
+
+    const int64_t s0 = hi0 - lo0 + 1;
+    const int64_t s1 = hi1 - lo1 + 1;
+    const int64_t s2 = hi2 - lo2 + 1;
+    if (s0 <= 0 || s1 <= 0 || s2 <= 0) {
+        keys.destroy();
+        return -2;
+    }
+    if (s0 > INT64_MAX / s1 || s0 * s1 > INT64_MAX / s2) {
+        keys.destroy();
+        return -2;
+    }
+
+    struct CellItem {
+        int64_t code;
+        int32_t idx;
+    };
+    PodBuf<CellItem> items;
+    if (!items.reserve(n_pts)) {
+        keys.destroy();
+        return -1;
+    }
+    for (int64_t i = 0; i < n_pts; ++i) {
+        const int64_t c0 = keys.data[i * 3 + 0] - lo0;
+        const int64_t c1 = keys.data[i * 3 + 1] - lo1;
+        const int64_t c2 = keys.data[i * 3 + 2] - lo2;
+        items.data[i] = {(c0 * s1 + c1) * s2 + c2, static_cast<int32_t>(i)};
+    }
+    std::sort(items.data, items.data + n_pts, [](const CellItem& a, const CellItem& b) {
+        return (a.code < b.code) || (a.code == b.code && a.idx < b.idx);
+    });
+
+    PodBuf<int64_t> c_code;
+    PodBuf<int32_t> c_start;
+    PodBuf<int32_t> c_count;
+    if (!c_code.reserve(n_pts) || !c_start.reserve(n_pts) || !c_count.reserve(n_pts)) {
+        keys.destroy();
+        items.destroy();
+        c_code.destroy();
+        c_start.destroy();
+        c_count.destroy();
+        return -1;
+    }
+    int64_t n_cells = 0;
+    for (int64_t i = 0; i < n_pts;) {
+        const int64_t code = items.data[i].code;
+        int64_t j = i + 1;
+        while (j < n_pts && items.data[j].code == code) ++j;
+        c_code.data[n_cells] = code;
+        c_start.data[n_cells] = static_cast<int32_t>(i);
+        c_count.data[n_cells] = static_cast<int32_t>(j - i);
+        ++n_cells;
+        i = j;
+    }
+
+    const int64_t total_grid = s0 * s1 * s2;
+    int32_t* dense = nullptr;
+    if (total_grid <= 2000000) {
+        dense = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total_grid) * sizeof(int32_t)));
+        if (dense) {
+            std::fill(dense, dense + total_grid, -1);
+            for (int64_t c = 0; c < n_cells; ++c) {
+                dense[c_code.data[c]] = static_cast<int32_t>(c);
+            }
+        }
+    }
+
+    constexpr double TOL = 1e-12;
+    const double lim_hi = seam_border + TOL;
+    const double lim_hi2 = lim_hi * lim_hi;
+
+    for (int64_t i = 0; i < n_pts; ++i) {
+        const double px = pts[i * 3 + 0];
+        const double py = pts[i * 3 + 1];
+        const double pz = pts[i * 3 + 2];
+        const int32_t pi = pair_ids[i];
+        const int64_t kx = keys.data[i * 3 + 0];
+        const int64_t ky = keys.data[i * 3 + 1];
+        const int64_t kz = keys.data[i * 3 + 2];
+
+        double best_d = HUGE_VAL;
+        int32_t best_m = -1;
+        bool ambig = false;
+
+        for (int dx = -1; dx <= 1 && !ambig; ++dx) {
+            const int64_t nx = kx + dx;
+            if (nx < lo0 || nx > hi0) continue;
+            const int64_t xoff = (nx - lo0) * s1;
+            for (int dy = -1; dy <= 1 && !ambig; ++dy) {
+                const int64_t ny = ky + dy;
+                if (ny < lo1 || ny > hi1) continue;
+                const int64_t xyoff = (xoff + (ny - lo1)) * s2;
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const int64_t nz = kz + dz;
+                    if (nz < lo2 || nz > hi2) continue;
+                    const int64_t code = xyoff + (nz - lo2);
+                    int32_t ci = -1;
+                    if (dense) {
+                        ci = dense[code];
+                    } else {
+                        const int64_t* it = std::lower_bound(c_code.data, c_code.data + n_cells, code);
+                        if (it != c_code.data + n_cells && *it == code) {
+                            ci = static_cast<int32_t>(it - c_code.data);
+                        }
+                    }
+                    if (ci < 0) continue;
+                    const int32_t st = c_start.data[ci];
+                    const int32_t en = st + c_count.data[ci];
+                    for (int32_t pos = st; pos < en; ++pos) {
+                        const int32_t m = items.data[pos].idx;
+                        if (pair_ids[m] == pi) continue;
+                        const double ex = pts[m * 3 + 0] - px;
+                        const double ey = pts[m * 3 + 1] - py;
+                        const double ez = pts[m * 3 + 2] - pz;
+                        const double d2 = ex * ex + ey * ey + ez * ez;
+                        if (d2 > lim_hi2) continue;
+                        const double d = std::sqrt(d2);
+                        if (std::fabs(d - seam_border) <= TOL) {
+                            ambig = true;
+                            break;
+                        }
+                        if (d <= seam_border) {
+                            if (best_m >= 0 && std::fabs(d - best_d) <= TOL && pair_ids[m] != pair_ids[best_m]) {
+                                ambig = true;
+                                break;
+                            }
+                            if (best_m < 0 || d < best_d) {
+                                best_d = d;
+                                best_m = m;
+                            }
+                        }
+                    }
+                    if (ambig) break;
+                }
+            }
+        }
+        out_best_m[i] = ambig ? -2 : best_m;
+    }
+
+    std::free(dense);
+    keys.destroy();
+    items.destroy();
+    c_code.destroy();
+    c_start.destroy();
+    c_count.destroy();
+    return 0;
+}

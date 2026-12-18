@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import math
 import re
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -633,20 +634,47 @@ def _eval_sub_luma(fn, ks: np.ndarray, pos: np.ndarray, w_flat: np.ndarray, lum_
 _rim_rings_cache: dict = {}
 
 
+def _rim_rings_collect(drawn_subs, skies, albedo):
+    tri_chunks, sky_chunks, sub_spans = [], [], []
+    total_tris = 0
+    known = albedo is not None
+    for section, sub in drawn_subs:
+        pool = section.vertices_for(sub)
+        fn = albedo(section, sub) if known else None
+        known = known and fn is not None
+        t_arr = carbin.sub_tri_array(sub)
+        if not len(t_arr):
+            continue
+        pos = carbin.pool_arrays(pool)[0]
+        tri_chunks.append(pos[t_arr])
+        pool_id = id(pool)
+        skies_get = skies.get
+        pool_sky = np.full(len(pos), np.nan, dtype=np.float64)
+        for i in np.unique(t_arr).tolist():
+            val = skies_get((pool_id, i))
+            if val is not None:
+                pool_sky[i] = val
+        sky_chunks.append(pool_sky[t_arr])
+        start_tri = total_tris
+        total_tris += len(t_arr)
+        sub_spans.append((start_tri, total_tris, fn))
+    if not total_tris:
+        return None, None, [], False
+    return np.concatenate(tri_chunks, axis=0), np.concatenate(sky_chunks, axis=0), sub_spans, known
+
+
 def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angles: int):
     """(M, S, (lowest, highest) sky) of the rim on each ring of `radii` (wheel_blur_skies): M the
     mean luminance it is drawn with, S the mean of sky x luminance (gaps 0); by coverage (1 where
     covered) when the albedo isn't known or is black wherever the rim is. None without a rim."""
     from dsfforza.convert.dsf_materials import _LUMA
 
-    drawn_subs = []
-    for section in sections:
-        for sub in section.subsections:
-            if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
-                continue
-            if not drawn(section, sub):
-                continue
-            drawn_subs.append((section, sub))
+    drawn_subs = [
+        (section, sub)
+        for section in sections
+        for sub in section.subsections
+        if sub.lod == lod and not is_blur_disc(sub) and wheel_role(sub.material) != "tyre" and drawn(section, sub)
+    ]
     if not drawn_subs:
         return None, None, None
     skies = skies_at(lod)
@@ -672,24 +700,10 @@ def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angle
     ):
         return hit[3]
 
-    tris, sky, sub_spans = [], [], []
-    known = albedo is not None
-    for section, sub in drawn_subs:
-        pool = section.vertices_for(sub)
-        fn = albedo(section, sub) if known else None
-        known = known and fn is not None
-        pool_id = id(pool)
-        skies_get = skies.get
-        start_tri = len(tris)
-        for t in sub.triangles():
-            tris.append([pool[i].position for i in t])
-            sky.append([skies_get((pool_id, i), np.nan) for i in t])
-        if len(tris) > start_tri:
-            sub_spans.append((start_tri, len(tris), fn))
-    if not tris:
+    tris, sky, sub_spans, known = _rim_rings_collect(drawn_subs, skies, albedo)
+    if tris is None:
         return None, None, None
     index, w = face_raster(tris, centre, r_arr, angles)
-    sky = np.asarray(sky, dtype=np.float64)
     covered = index >= 0
     ao = (w * sky[np.where(covered, index, 0)]).sum(-1)
     covered &= np.isfinite(ao)
@@ -883,14 +897,23 @@ def _rotor_radial_quantisation(rotor) -> float:
     return q_max
 
 
+_ROTOR_TRIS_CACHE: dict[tuple[int, ...], tuple[tuple, tuple[list, list[str], list]]] = {}
+
+
 def _rotor_triangles_and_uvs(rotor) -> tuple[list, list[str], list]:
     """Drawn triangles ((3 positions, 3 normals)), their Forza techniques, and decompressed UV0s."""
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
+    secs = tuple(rotor)
+    key = tuple(id(s) for s in secs)
+    hit = _ROTOR_TRIS_CACHE.get(key)
+    if hit is not None and all(r() is s for r, s in zip(hit[0], secs, strict=True)):
+        return hit[1]
+
     out = []
     materials = []
     uvs = []
-    for section in rotor:
+    for section in secs:
         for sub in section.subsections:
             if "shadow" in sub.material.lower() or "blur" in sub.material.lower():
                 continue
@@ -914,7 +937,11 @@ def _rotor_triangles_and_uvs(rotor) -> tuple[list, list[str], list]:
                     )
                 )
                 uvs.append(((uv[0][0], uv[0][1]), (uv[1][0], uv[1][1]), (uv[2][0], uv[2][1])))
-    return out, materials, uvs
+    res = (out, materials, uvs)
+    if len(_ROTOR_TRIS_CACHE) >= 32:
+        _ROTOR_TRIS_CACHE.clear()
+    _ROTOR_TRIS_CACHE[key] = (tuple(weakref.ref(s) for s in secs), res)
+    return res
 
 
 def _rotor_triangles(rotor) -> tuple[list, list[str]]:
@@ -1804,19 +1831,42 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     hit = _wheel_sky_cache.get(key)
     if hit is not None and all(a is b for a, b in zip(hit[0], non_blur)):
         return hit[1]
-    tris, verts = [], {}
+    tri_chunks = []
+    keys = []
+    pt_chunks = []
+    nrm_chunks = []
+    seen_pools: dict[int, set[int]] = {}
+    sx, sr = fit[0], fit[1]
+    cx, cy, cz = fit[2:5] if len(fit) >= 5 else (0.0, 0.0, 0.0)
     for section in non_blur:
         for sub in section.subsections:
             if sub.lod != lod or fm.classify_wheel(sub.material)[0] == fm.SKIP or is_blur_disc(sub):
                 continue
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
             pool = section.vertices_for(sub)
-            for t in sub.triangles():
-                tris.append([wheel_point(pool[i].position, fit) for i in t])
-                for i in t:
-                    verts.setdefault((id(pool), i), pool[i])
-    keys = list(verts)
-    points = [wheel_point(verts[k].position, fit) for k in keys]
-    normals = [wheel_normal(verts[k].normal, fit) for k in keys]
+            pos, nrm, *_ = carbin.pool_arrays(pool)
+            fitted_pos = np.empty_like(pos)
+            fitted_pos[:, 0] = -(pos[:, 0] - cx) * sx
+            fitted_pos[:, 1] = (pos[:, 1] - cy) * sr
+            fitted_pos[:, 2] = -(pos[:, 2] - cz) * sr
+            tri_chunks.append(fitted_pos[t_arr])
+            pid = id(pool)
+            seen = seen_pools.setdefault(pid, set())
+            new_idx = [i for i in t_arr.ravel().tolist() if i not in seen and not seen.add(i)]
+            if new_idx:
+                idx_arr = np.asarray(new_idx, dtype=np.intp)
+                keys.extend((pid, i) for i in new_idx)
+                pt_chunks.append(fitted_pos[idx_arr])
+                fn_out = np.empty((len(idx_arr), 3), dtype=np.float64)
+                fn_out[:, 0] = -nrm[idx_arr, 0] / sx
+                fn_out[:, 1] = nrm[idx_arr, 1] / sr
+                fn_out[:, 2] = -nrm[idx_arr, 2] / sr
+                nrm_chunks.append(fn_out)
+    tris = np.concatenate(tri_chunks, axis=0) if tri_chunks else np.empty((0, 3, 3), dtype=np.float64)
+    points = np.concatenate(pt_chunks, axis=0) if pt_chunks else np.empty((0, 3), dtype=np.float64)
+    normals = np.concatenate(nrm_chunks, axis=0) if nrm_chunks else np.empty((0, 3), dtype=np.float64)
     if arches is None:
         skies = wheel_sky(points, normals, tris)
     else:

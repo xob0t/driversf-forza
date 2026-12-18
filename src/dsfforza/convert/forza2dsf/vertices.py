@@ -527,13 +527,54 @@ def body_occluder_triangles(sections, lod: int | None = None):
     return np.concatenate(parts) if parts else np.empty((0, 3, 3), dtype=np.float64)
 
 
+def _collect_sky_pools(sec_tuple: tuple, lod_set: tuple[int, ...]):
+    """Collect `{id(pool): pool}` and `{id(pool): [flat_tri_idx, ...]}` for `sec_tuple` at `lod_set`."""
+    from dsfforza.convert import forza_materials as fm
+
+    pools: dict[int, object] = {}
+    used: dict[int, list] = {}
+    for sec in sec_tuple:
+        for sub in sec.subsections:
+            if sub.lod not in lod_set or fm.classify(sub.material)[0] == fm.SKIP:
+                continue
+            pool = sec.vertices_for(sub)
+            if not pool:
+                continue
+            tris = sub.tri_array()
+            if not len(tris):
+                continue
+            pid = id(pool)
+            pools[pid] = pool
+            used.setdefault(pid, []).append(tris.ravel())
+    return pools, used
+
+
+def _run_body_sky(u_pts, u_nrm, tri, hemi):
+    from dsfforza import _accel
+
+    vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
+    return _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS) if vis is None else vis
+
+
+def _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple) -> dict[int, object]:
+    import numpy as np
+
+    out = {}
+    for pid, total_n, idx, lo, hi in spans:
+        arr = np.zeros(total_n, dtype=np.float64)
+        arr[idx] = flat[lo:hi]
+        out[pid] = arr
+    if len(_body_sky_cache) >= _BODY_SKY_CACHE_KEEP:
+        _body_sky_cache.clear()
+    _body_sky_cache[key] = ((occ_refs, tuple(weakref.ref(s) for s in sec_tuple)), out)
+    return out
+
+
 def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> list[dict[int, object]]:
     """Compute `body_skies(sections, lods, occluders=occluders, occluder_lod=occluder_lod)`
     for multiple `(sections, lods)` groups in a single BVH build and `_accel.body_sky` call."""
     import numpy as np
 
-    from dsfforza import _accel
-    from dsfforza.convert import forza_materials as fm
     from dsfforza.formats import carbin
 
     occ_secs = tuple(occluders)
@@ -545,28 +586,14 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
         sec_tuple = tuple(sections)
         key = (occ_ids, occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
         hit = _body_sky_cache.get(key)
-        if hit is not None:
-            occ_refs, sec_refs = hit[0]
-            if all(r() is s for r, s in zip(occ_refs, occ_secs, strict=True)) and all(
-                r() is s for r, s in zip(sec_refs, sec_tuple, strict=True)
-            ):
-                results[gi] = hit[1]
-                continue
-        pools: dict[int, object] = {}
-        used: dict[int, list] = {}
-        for sec in sec_tuple:
-            for sub in sec.subsections:
-                if sub.lod not in lod_set or fm.classify(sub.material)[0] == fm.SKIP:
-                    continue
-                pool = sec.vertices_for(sub)
-                if not pool:
-                    continue
-                tris = sub.tri_array()
-                if not len(tris):
-                    continue
-                pid = id(pool)
-                pools[pid] = pool
-                used.setdefault(pid, []).append(tris.ravel())
+        if (
+            hit is not None
+            and all(r() is s for r, s in zip(hit[0][0], occ_secs, strict=True))
+            and all(r() is s for r, s in zip(hit[0][1], sec_tuple, strict=True))
+        ):
+            results[gi] = hit[1]
+            continue
+        pools, used = _collect_sky_pools(sec_tuple, lod_set)
         if not pools:
             results[gi] = {}
         else:
@@ -575,8 +602,7 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
     if not pending:
         return [r if r is not None else {} for r in results]
 
-    pos_chunks, nrm_chunks = [], []
-    group_spans = []
+    pos_chunks, nrm_chunks, group_spans = [], [], []
     offset = 0
     for gi, key, sec_tuple, pools, used in pending:
         spans = []
@@ -589,28 +615,73 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
             offset += len(idx)
         group_spans.append((gi, key, sec_tuple, spans))
 
-    all_pos = np.concatenate(pos_chunks)
-    all_nrm = np.concatenate(nrm_chunks)
-    tri = body_occluder_triangles(occ_secs, occluder_lod)
-    hemi = _body_hemisphere(BODY_SKY_RAYS)
-
-    u_pts, u_nrm, inv = _dedup_pos_nrm(all_pos, all_nrm)
-    vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
-    if vis is None:
-        vis = _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
-    flat = vis[inv]
+    u_pts, u_nrm, inv = _dedup_pos_nrm(np.concatenate(pos_chunks), np.concatenate(nrm_chunks))
+    flat = _run_body_sky(
+        u_pts, u_nrm, body_occluder_triangles(occ_secs, occluder_lod), _body_hemisphere(BODY_SKY_RAYS)
+    )[inv]
     occ_refs = tuple(weakref.ref(s) for s in occ_secs)
     for gi, key, sec_tuple, spans in group_spans:
-        out = {}
-        for pid, total_n, idx, lo, hi in spans:
-            arr = np.zeros(total_n, dtype=np.float64)
-            arr[idx] = flat[lo:hi]
-            out[pid] = arr
-        if len(_body_sky_cache) >= _BODY_SKY_CACHE_KEEP:
-            _body_sky_cache.clear()
-        _body_sky_cache[key] = ((occ_refs, tuple(weakref.ref(s) for s in sec_tuple)), out)
-        results[gi] = out
+        results[gi] = _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple)
     return [r if r is not None else {} for r in results]
+
+
+def body_skies_refine(
+    sections,
+    lods,
+    *,
+    base_sky: dict[int, object],
+    base_occluders,
+    extra_occluders,
+    occluder_lod: int | None = None,
+) -> dict[int, object]:
+    """Exact `body_skies(sections, lods, occluders=(*base_occluders, *extra_occluders))`
+    reusing `base_sky` (already traced against `base_occluders`) so only vertices whose rays
+    can actually hit `extra_occluders` are re-traced against the union."""
+    import numpy as np
+
+    from dsfforza.formats import carbin
+
+    extra_secs = tuple(extra_occluders)
+    if not extra_secs:
+        return base_sky
+    extra_tri = body_occluder_triangles(extra_secs, occluder_lod)
+    if not len(extra_tri):
+        return base_sky
+
+    lod_set = (int(lods),) if isinstance(lods, int) else tuple(sorted({int(x) for x in lods}))
+    sec_tuple = tuple(sections)
+    base_secs = tuple(base_occluders)
+    all_occ = (*base_secs, *extra_secs)
+    pools, used = _collect_sky_pools(sec_tuple, lod_set)
+    if not pools:
+        return {}
+
+    pos_chunks, nrm_chunks, base_chunks, spans = [], [], [], []
+    offset = 0
+    for pid, pool in pools.items():
+        pos, nrm, _, _, _ = carbin.pool_arrays(pool)
+        idx = np.unique(np.concatenate(used[pid]))
+        pos_chunks.append(pos[idx])
+        nrm_chunks.append(nrm[idx])
+        base_chunks.append(base_sky[pid][idx])
+        spans.append((pid, len(pos), idx, offset, offset + len(idx)))
+        offset += len(idx)
+
+    u_pts, u_nrm, inv = _dedup_pos_nrm(np.concatenate(pos_chunks), np.concatenate(nrm_chunks))
+    u_base = np.empty(len(u_pts), dtype=np.float64)
+    u_base[inv] = np.concatenate(base_chunks)
+
+    hemi = _body_hemisphere(BODY_SKY_RAYS)
+    vis_extra = _run_body_sky(u_pts, u_nrm, extra_tri, hemi)
+    vis_empty = _run_body_sky(u_pts, u_nrm, np.empty((0, 3, 3), dtype=np.float64), hemi)
+    affected = np.flatnonzero((vis_extra != vis_empty) & (u_base > 0.0))
+    if len(affected):
+        base_tri = body_occluder_triangles(base_secs, occluder_lod)
+        full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
+        u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
+
+    key = (tuple(id(s) for s in all_occ), occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
+    return _scatter_sky_result(spans, u_base[inv], key, tuple(weakref.ref(s) for s in all_occ), sec_tuple)
 
 
 def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = None) -> dict[int, object]:

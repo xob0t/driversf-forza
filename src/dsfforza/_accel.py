@@ -813,6 +813,10 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         ],
         _C_I32,
     ),
+    "dsff_border_motion": (
+        [_C_DBL_P, _C_I32_P, _C_I64, _C_DBL, _C_I32_P],
+        _C_I32,
+    ),
 }
 
 
@@ -3018,3 +3022,25 @@ def damage_votes(
     if rc != 0:
         return None
     return out_pair, out_slow
+
+
+def border_motion(pts: np.ndarray, pair_ids: np.ndarray, seam_border: float) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    pids_c = np.ascontiguousarray(pair_ids, dtype=np.int32).ravel()
+    n_pts = len(pts_c)
+    if n_pts == 0:
+        return np.empty(0, dtype=np.int32)
+    out = np.empty(n_pts, dtype=np.int32)
+    rc = lib.dsff_border_motion(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        pids_c.ctypes.data_as(_C_I32_P),
+        n_pts,
+        float(seam_border),
+        out.ctypes.data_as(_C_I32_P),
+    )
+    if rc != 0:
+        return None
+    return out

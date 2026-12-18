@@ -509,6 +509,26 @@ class Uv1Field:
             + [("c", local), ("all",), ("tiled",)]
         )
 
+    def _lookup_group_accel(self, idx: list[int], q_pts, has_pts, nrm_pts, tri, lens, out: list, slow: list) -> bool:
+        from dsfforza import _accel
+
+        fast = _accel.uv1_lookup(self._arrays[4], q_pts, has_pts, nrm_pts, tri, lens, FACING_WEIGHT)
+        if fast is None:
+            return False
+        wu_a, wv_a, wtri_a, bad_a = fast
+        charts = self.chart
+        wu_l, wv_l, wt_l = wu_a.tolist(), wv_a.tolist(), wtri_a.tolist()
+        if bad_a.any():
+            for m, i in enumerate(idx):
+                if bad_a[m]:
+                    slow.append(i)
+                else:
+                    out[i] = ((wu_l[m], wv_l[m]), charts[wt_l[m]])
+        else:
+            for i, u_val, v_val, n in zip(idx, wu_l, wv_l, wt_l, strict=True):
+                out[i] = ((u_val, v_val), charts[n])
+        return True
+
     def _lookup_group(self, grid: Grid, items, idx: list[int], corners, edges, tnormals, tuvs, out: list, slow: list):
         tu0, tu1, tu2, tv0, tv1, tv2 = tuvs
         pts_list = [items[i][0] for i in idx]
@@ -523,23 +543,7 @@ class Uv1Field:
         normals = [items[i][5] for i in idx]
         has_pts = np.array([bool(n) for n in normals])
         nrm_pts = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
-        from dsfforza import _accel
-
-        accel_tri = self._arrays[4]
-        fast = _accel.uv1_lookup(accel_tri, q_pts, has_pts, nrm_pts, tri, lens, FACING_WEIGHT)
-        if fast is not None:
-            wu_a, wv_a, wtri_a, bad_a = fast
-            charts = self.chart
-            wu_l, wv_l, wt_l = wu_a.tolist(), wv_a.tolist(), wtri_a.tolist()
-            if bad_a.any():
-                for m, i in enumerate(idx):
-                    if bad_a[m]:
-                        slow.append(i)
-                    else:
-                        out[i] = ((wu_l[m], wv_l[m]), charts[wt_l[m]])
-            else:
-                for i, u_val, v_val, n in zip(idx, wu_l, wv_l, wt_l, strict=True):
-                    out[i] = ((u_val, v_val), charts[n])
+        if self._lookup_group_accel(idx, q_pts, has_pts, nrm_pts, tri, lens, out, slow):
             return
         k0 = int(lens[0])
         if (lens == k0).all():

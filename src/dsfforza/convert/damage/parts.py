@@ -102,22 +102,36 @@ def part_relabel(labels, areas, comps, parts: set, fallback) -> list:
     return [whole[c] if c in whole else other[c] if lab in parts else lab for lab, c in zip(labels, comps)]
 
 
-def tear_length(labels, keys, swings) -> float:
+def surface_edges(keys) -> list[tuple[int, int, tuple, tuple]]:
+    """Manifold edges (shared by exactly 2 triangles) as (t, u, pk_a, pk_b) in `keys` order."""
+    owners: dict = {}
+    for t, (vk, pk) in enumerate(keys):
+        v0, v1, v2 = vk[0], vk[1], vk[2]
+        p0, p1, p2 = pk[0], pk[1], pk[2]
+        for va, vb, pa, pb in ((v0, v1, p0, p1), (v1, v2, p1, p2), (v2, v0, p2, p0)):
+            e = (va, vb) if va <= vb else (vb, va)
+            prev = owners.get(e)
+            if prev is None:
+                if e not in owners:
+                    owners[e] = (t, pa, pb)
+            elif len(prev) == 3:
+                owners[e] = (prev[0], t, prev[1], prev[2])
+            else:
+                owners[e] = None
+    return [v for v in owners.values() if v is not None and len(v) == 4]
+
+
+def tear_length(labels, keys, swings, *, edges: list | None = None) -> float:
     """Length (m) of edges inside one Forza surface (two triangles sharing both
     vertices of the edge) whose two sides are on different panels, one of them
     in `swings`: where a swinging door or wing would tear the surface open.
     keys: per triangle (vertex keys, position keys at 1/2000 m)."""
-    owners = defaultdict(list)
-    for t, (vk, pk) in enumerate(keys):
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            e = (min(vk[a], vk[b]), max(vk[a], vk[b]))
-            owners[e].append((t, pk[a], pk[b]))
+    if edges is None:
+        edges = surface_edges(keys)
     total = 0.0
-    for ts in owners.values():
-        if len(ts) != 2:
-            continue
-        (t, p, q), (u, _, _) = ts
-        if labels[t] != labels[u] and (labels[t] in swings or labels[u] in swings):
+    for t, u, p, q in edges:
+        lt, lu = labels[t], labels[u]
+        if lt != lu and (lt in swings or lu in swings):
             total += math.dist(p, q) / 2000
     return total
 

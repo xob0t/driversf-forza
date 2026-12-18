@@ -27,7 +27,6 @@ DSFF_API void dsff_trim_fill_views(
     double* const* view_bufs
 ) {
     const double inv_sp = 1.0 / spacing;
-    double ax_val[32];
     int8_t ax_kind[32];
     double ax_vx[32], ax_vy[32], ax_vz[32];
     for (int32_t ai = 0; ai < n_axes; ++ai) {
@@ -66,6 +65,16 @@ DSFF_API void dsff_trim_fill_views(
         views[vi].buf = view_bufs[vi];
     }
 
+    double px_row[401], py_row[401], pz_row[401];
+    double ax_rows[32][401];
+    const double* ax_ptr[32];
+    for (int32_t ai = 0; ai < n_axes; ++ai) {
+        if (ax_kind[ai] == 0) ax_ptr[ai] = px_row;
+        else if (ax_kind[ai] == 1) ax_ptr[ai] = py_row;
+        else if (ax_kind[ai] == 2) ax_ptr[ai] = pz_row;
+        else ax_ptr[ai] = ax_rows[ai];
+    }
+
     for (int64_t ti = 0; ti < n_tris; ++ti) {
         const double* tr = tris + ti * 9;
         const double* t0 = tr + 0;
@@ -102,35 +111,50 @@ DSFF_API void dsff_trim_fill_views(
             const double tv = static_cast<double>(q) / k2_d;
             const double omt = 1.0 - tv;
             const double ctx = c[0] * tv, cty = c[1] * tv, ctz = c[2] * tv;
-            for (int32_t rem = 0; rem <= k1; ++rem) {
+            const int32_t n_rem = (q == k2) ? 1 : (k1 + 1);
+            for (int32_t rem = 0; rem < n_rem; ++rem) {
                 const double sv = static_cast<double>(rem) / k1_d;
-                const double px = (abx * sv + a[0]) * omt + ctx;
-                const double py = (aby * sv + a[1]) * omt + cty;
-                const double pz = (abz * sv + a[2]) * omt + ctz;
-
-                for (int32_t ai = 0; ai < n_axes; ++ai) {
-                    const int8_t kind = ax_kind[ai];
-                    if (kind == 0) ax_val[ai] = px;
-                    else if (kind == 1) ax_val[ai] = py;
-                    else if (kind == 2) ax_val[ai] = pz;
-                    else ax_val[ai] = (px * ax_vx[ai] + py * ax_vy[ai]) + pz * ax_vz[ai];
+                px_row[rem] = (abx * sv + a[0]) * omt + ctx;
+                py_row[rem] = (aby * sv + a[1]) * omt + cty;
+                pz_row[rem] = (abz * sv + a[2]) * omt + ctz;
+            }
+            for (int32_t ai = 0; ai < n_axes; ++ai) {
+                if (ax_kind[ai] != 3) continue;
+                const double vx = ax_vx[ai], vy = ax_vy[ai], vz = ax_vz[ai];
+                double* dst = ax_rows[ai];
+                for (int32_t rem = 0; rem < n_rem; ++rem) {
+                    dst[rem] = (px_row[rem] * vx + py_row[rem] * vy) + pz_row[rem] * vz;
                 }
-                for (int32_t vi = 0; vi < n_views; ++vi) {
-                    const ViewInfo& vw = views[vi];
-                    const double x_rel = vw.sr * ax_val[vw.ri] - vw.x0;
-                    const double y_rel = vw.su * ax_val[vw.ui] - vw.y0;
-                    int32_t ix = static_cast<int32_t>(x_rel * inv_px);
-                    int32_t iy = static_cast<int32_t>(y_rel * inv_px);
-                    const int32_t w = vw.w;
-                    const int32_t h = vw.h;
+            }
+            for (int32_t vi = 0; vi < n_views; ++vi) {
+                const ViewInfo& vw = views[vi];
+                const double* r_arr = ax_ptr[vw.ri];
+                const double* u_arr = ax_ptr[vw.ui];
+                const double* d_arr = ax_ptr[vw.di];
+                const double sr = vw.sr, su = vw.su, neg_sd = vw.neg_sd;
+                const double x0 = vw.x0, y0 = vw.y0;
+                const int32_t w = vw.w, h = vw.h;
+                double* buf = vw.buf;
+                int64_t prev_flat = -1;
+                double cur_min = 0.0;
+                for (int32_t rem = 0; rem < n_rem; ++rem) {
+                    int32_t ix = static_cast<int32_t>((sr * r_arr[rem] - x0) * inv_px);
+                    int32_t iy = static_cast<int32_t>((su * u_arr[rem] - y0) * inv_px);
                     if (ix < 0) ix = 0;
                     else if (ix >= w) ix = w - 1;
                     if (iy < 0) iy = 0;
                     else if (iy >= h) iy = h - 1;
-                    const double z_val = vw.neg_sd * ax_val[vw.di];
-                    double& cell = vw.buf[static_cast<int64_t>(iy) * w + ix];
-                    if (z_val < cell) cell = z_val;
+                    const int64_t flat = static_cast<int64_t>(iy) * w + ix;
+                    const double z_val = neg_sd * d_arr[rem];
+                    if (flat == prev_flat) {
+                        if (z_val < cur_min) cur_min = z_val;
+                    } else {
+                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                        prev_flat = flat;
+                        cur_min = z_val;
+                    }
                 }
+                if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
             }
         }
     }

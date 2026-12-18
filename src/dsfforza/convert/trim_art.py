@@ -323,18 +323,19 @@ def _surface_points(tris, spacing: float):
 
 def _unique_signed_axes(ordered_views):
     """Deduplicate (d, right, up) view vectors up to sign (v and -v share one projection)."""
-    import numpy as np
-
-    axis_vecs: list[np.ndarray] = []
+    axis_vecs: list = []
+    axis_tuples: list[tuple[float, float, float]] = []
 
     def _axis_id(v):
-        for idx, u in enumerate(axis_vecs):
-            if np.allclose(v, u, atol=1e-12, rtol=0.0):
+        vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+        for idx, (ux, uy, uz) in enumerate(axis_tuples):
+            if abs(vx - ux) <= 1e-12 and abs(vy - uy) <= 1e-12 and abs(vz - uz) <= 1e-12:
                 return idx, 1.0
-            if np.allclose(v, -u, atol=1e-12, rtol=0.0):
+            if abs(vx + ux) <= 1e-12 and abs(vy + uy) <= 1e-12 and abs(vz + uz) <= 1e-12:
                 return idx, -1.0
         idx = len(axis_vecs)
         axis_vecs.append(v)
+        axis_tuples.append((vx, vy, vz))
         return idx, 1.0
 
     view_axes = [(_axis_id(d), _axis_id(right), _axis_id(up)) for d, right, up in ordered_views]

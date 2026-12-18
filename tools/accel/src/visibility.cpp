@@ -164,6 +164,17 @@ DSFF_API int32_t dsff_visible_triangles_eye(
         const int32_t y0 = static_cast<int32_t>(y0_d);
         const int32_t y1 = static_cast<int32_t>(y1_d);
         const bool pos_area = area > 0.0;
+        const double area_lim = area * (1.0 + 1e-12);
+        const bool use_scan = (x1 - x0 >= 8);
+        const double a0 = qy - r_y;
+        const double a1 = r_y - py;
+        const double a2 = py - qy;
+        const double sgn = pos_area ? 1.0 : -1.0;
+        const double sa0 = sgn * a0, sa1 = sgn * a1, sa2 = sgn * a2;
+        const double inv_a0 = std::fabs(sa0) > 1e-12 ? 1.0 / a0 : 0.0;
+        const double inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
+        const double inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
+        const double edge_eps = 1e-9 * std::fabs(area);
         uint8_t cov = 0;
 
         for (int32_t y = y0; y < y1; ++y) {
@@ -171,8 +182,59 @@ DSFF_API int32_t dsff_visible_triangles_eye(
             const double ry_yc = r_y - yc;
             const double qy_yc = qy - yc;
             const double py_yc = py - yc;
+            int32_t xl = x0;
+            int32_t xh = x1;
+            if (use_scan) {
+                const double b0 = qx * ry_yc - qy_yc * r_x;
+                const double b1 = r_x * py_yc - ry_yc * px;
+                const double b2 = area - b0 - b1;
+                double f_lo = static_cast<double>(xl);
+                double f_hi = static_cast<double>(xh);
+                if (inv_a0 != 0.0) {
+                    const double cut = -b0 * inv_a0;
+                    if (sa0 > 0.0) {
+                        const double lo_c = std::floor(cut) - 1.0;
+                        if (lo_c > f_lo) f_lo = lo_c;
+                    } else {
+                        const double hi_c = std::ceil(cut) + 1.0;
+                        if (hi_c < f_hi) f_hi = hi_c;
+                    }
+                } else if (sgn * b0 < -edge_eps) {
+                    continue;
+                }
+                if (inv_a1 != 0.0) {
+                    const double cut = -b1 * inv_a1;
+                    if (sa1 > 0.0) {
+                        const double lo_c = std::floor(cut) - 1.0;
+                        if (lo_c > f_lo) f_lo = lo_c;
+                    } else {
+                        const double hi_c = std::ceil(cut) + 1.0;
+                        if (hi_c < f_hi) f_hi = hi_c;
+                    }
+                } else if (sgn * b1 < -edge_eps) {
+                    continue;
+                }
+                if (inv_a2 != 0.0) {
+                    const double cut = -b2 * inv_a2;
+                    if (sa2 > 0.0) {
+                        const double lo_c = std::floor(cut) - 1.0;
+                        if (lo_c > f_lo) f_lo = lo_c;
+                    } else {
+                        const double hi_c = std::ceil(cut) + 1.0;
+                        if (hi_c < f_hi) f_hi = hi_c;
+                    }
+                } else if (sgn * b2 < -edge_eps) {
+                    continue;
+                }
+                if (!(f_lo < f_hi)) continue;
+                xl = static_cast<int32_t>(f_lo);
+                xh = static_cast<int32_t>(f_hi);
+                if (xl < x0) xl = x0;
+                if (xh > x1) xh = x1;
+                if (xl >= xh) continue;
+            }
             const int64_t row_base = static_cast<int64_t>(y) * resolution;
-            for (int32_t x = x0; x < x1; ++x) {
+            for (int32_t x = xl; x < xh; ++x) {
                 const double xc = static_cast<double>(x) + 0.5;
                 const double qx_xc = qx - xc;
                 const double rx_xc = r_x - xc;
@@ -181,6 +243,7 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                 const double px_xc = px - xc;
                 const double e1 = rx_xc * py_yc - ry_yc * px_xc;
                 if (pos_area ? !(e1 >= 0.0) : !(e1 <= 0.0)) continue;
+                if (pos_area ? (e0 + e1 > area_lim) : (e0 + e1 < area_lim)) continue;
                 const double w0 = e0 / area;
                 const double w1 = e1 / area;
                 const double w2 = (1.0 - w0) - w1;

@@ -252,22 +252,56 @@ struct Quadratic {
 
 struct Interval { double lo, hi; };
 
-bool triangle_turn(const double* ray, const double* tri, PodBuf<Interval>& hits) {
-    const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
-    const double moment = x*dy - y*dx;
+bool triangle_turn(
+    double x, double y, double z, double dx, double dy, double moment,
+    const double* tri, PodBuf<Interval>& hits
+) {
     Quadratic tests[4];
     double cuts[10] = {-1.0, 1.0}; // two horizon endpoints and at most two roots per test
     int count = 2;
+    bool can_pos = true;
+    bool can_neg = true;
     for (int k = 0; k < 4; ++k) {
         const double* e = tri + 6*k;
         const double* c = e + 3;
         const double base = k < 3 ? dx*c[0] - z*dy*e[0] : (c[0]-x)*e[0] + c[1]*e[1] + c[2]*e[2];
         const double cosine = k < 3 ? dy*c[1] + z*dx*e[1] + moment*e[2] : -y*e[1] - z*e[2];
         const double sine = k < 3 ? dy*c[2] - moment*e[1] + z*dx*e[2] : z*e[1] - y*e[2];
-        tests[k] = {base - cosine, 2*sine, base + cosine};
+        const double qa = base - cosine;
+        const double qb = 2.0 * sine;
+        const double qc = base + cosine;
+        tests[k] = {qa, qb, qc};
+        const int prev = count;
         tests[k].split(cuts, count);
+        if (count == prev) {
+            // No roots strictly inside (-1, 1); if strictly same-signed at -1, 0, +1, sign is constant on (-1, 1).
+            const double abs_b = std::fabs(qb);
+            if (qc > 0.0 && qa + qc > abs_b) {
+                can_neg = false;
+                if (!can_pos) return true;
+            } else if (qc < 0.0 && qa + qc < -abs_b) {
+                can_pos = false;
+                if (!can_neg) return true;
+            }
+        }
     }
-    std::sort(cuts, cuts + count);
+    if (count == 2) {
+        // Single interval [-1, 1] with midpoint t = 0 -> eval(0) == c.
+        const double a = tests[0].c, b = tests[1].c, c = tests[2].c, d = tests[3].c;
+        if (((a >= 0 && b >= 0 && c >= 0 && d >= 0) || (a <= 0 && b <= 0 && c <= 0 && d <= 0))
+            && a+b+c != 0 && !hits.push({-1.0, 1.0})) return false;
+        return true;
+    }
+    // Insertion sort on <= 10 elements (cuts[0] == -1, cuts[1] == 1, cuts[2..count-1] in (-1, 1)).
+    for (int i = 2; i < count; ++i) {
+        const double key = cuts[i];
+        int j = i - 1;
+        while (j >= 0 && cuts[j] > key) {
+            cuts[j + 1] = cuts[j];
+            --j;
+        }
+        cuts[j + 1] = key;
+    }
     for (int k = 1; k < count; ++k) {
         if (cuts[k] == cuts[k-1]) continue;
         const double t = (cuts[k-1] + cuts[k])*0.5;
@@ -282,20 +316,217 @@ bool triangle_turn(const double* ray, const double* tri, PodBuf<Interval>& hits)
 // Binary tree of axial and radial bounds as in wheels._overlap. Leaves
 // [n, 2*n) store the triangles in order of distance from the axle.
 bool visit_turn(const double* ray, const double* bounds, const double* tri,
-                int64_t n, int64_t node, PodBuf<Interval>& hits) {
-    const double* box = bounds + node*4;
+                int64_t n, PodBuf<Interval>& hits) {
     const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
-    if (x > box[1]) return true;
-    const double a = y*dx + dy*std::max(0.0, box[0]-x);
-    const double b = y*dx + dy*(box[1]-x);
-    const double near_r = std::max(0.0, std::max(a,-b));
-    const double far_r = std::max(-a,b);
-    if (near_r*near_r > (box[3]-z*z)*(dx*dx) ||
-        (dx != 0 && far_r*far_r < (box[2]-z*z)*(dx*dx))) return true;
-    if (node >= n) return triangle_turn(ray, tri + (node-n)*24, hits);
-    return visit_turn(ray, bounds, tri, n, 2*node, hits)
-        && visit_turn(ray, bounds, tri, n, 2*node+1, hits);
+    const double ydx = y * dx;
+    const double z2 = z * z;
+    const double dx2 = dx * dx;
+    const bool dx_nz = (dx != 0.0);
+    const double moment = x * dy - ydx;
+
+    int64_t stack[64];
+    int sp = 0;
+    stack[sp++] = 1;
+    while (sp > 0) {
+        const int64_t node = stack[--sp];
+        const double* box = bounds + node * 4;
+        if (x > box[1]) continue;
+        const double d0 = box[0] - x;
+        const double a = ydx + dy * (d0 > 0.0 ? d0 : 0.0);
+        const double b = ydx + dy * (box[1] - x);
+        const double ab_max = a > -b ? a : -b;
+        const double near_r = ab_max > 0.0 ? ab_max : 0.0;
+        if (near_r * near_r > (box[3] - z2) * dx2) continue;
+        if (dx_nz) {
+            const double far_r = -a > b ? -a : b;
+            if (far_r * far_r < (box[2] - z2) * dx2) continue;
+        }
+        if (node >= n) {
+            if (!triangle_turn(x, y, z, dx, dy, moment, tri + (node - n) * 24, hits)) return false;
+        } else {
+            stack[sp++] = 2 * node + 1;
+            stack[sp++] = 2 * node;
+        }
+    }
+    return true;
 }
+struct TurnBvhNode {
+    double box[4];   // lo_x, hi_x, rmin2, rmax2
+    int32_t left;    // >= 0: left child (right = left + 1); < 0: leaf
+    int32_t start;   // leaf range start in order[]
+    int32_t count;   // leaf count
+};
+
+struct TurnBvh {
+    PodBuf<TurnBvhNode> nodes;
+    PodBuf<int32_t> order;
+
+    void destroy() {
+        nodes.destroy();
+        order.destroy();
+    }
+
+    bool build(const double* leaf_bounds, int64_t n) {
+        if (!order.reserve(n) || !nodes.reserve(n * 2 + 4)) return false;
+        PodBuf<double> cx;
+        PodBuf<double> cr;
+        if (!cx.reserve(n) || !cr.reserve(n)) {
+            cx.destroy();
+            cr.destroy();
+            return false;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            const double* b = leaf_bounds + i * 4;
+            order.data[i] = static_cast<int32_t>(i);
+            cx.data[i] = 0.5 * (b[0] + b[1]);
+            const double r0 = b[2] > 0.0 ? std::sqrt(b[2]) : 0.0;
+            const double r1 = b[3] > 0.0 ? std::sqrt(b[3]) : 0.0;
+            cr.data[i] = 0.5 * (r0 + r1);
+        }
+        order.len = n;
+        if (!nodes.push({})) {
+            cx.destroy();
+            cr.destroy();
+            return false;
+        }
+        const bool ok = build_node(leaf_bounds, cx.data, cr.data, 0, 0, static_cast<int32_t>(n), 0);
+        cx.destroy();
+        cr.destroy();
+        return ok;
+    }
+
+    bool build_node(
+        const double* leaf_bounds,
+        const double* cx,
+        const double* cr,
+        int32_t ni,
+        int32_t start,
+        int32_t count,
+        int depth
+    ) {
+        double lo_x = 1e300, hi_x = -1e300, rmin2 = 1e300, rmax2 = -1e300;
+        double cx_lo = 1e300, cx_hi = -1e300, cr_lo = 1e300, cr_hi = -1e300;
+        for (int32_t i = start; i < start + count; ++i) {
+            const int32_t idx = order.data[i];
+            const double* b = leaf_bounds + static_cast<int64_t>(idx) * 4;
+            if (b[0] < lo_x) lo_x = b[0];
+            if (b[1] > hi_x) hi_x = b[1];
+            if (b[2] < rmin2) rmin2 = b[2];
+            if (b[3] > rmax2) rmax2 = b[3];
+            const double vx = cx[idx];
+            const double vr = cr[idx];
+            if (vx < cx_lo) cx_lo = vx;
+            if (vx > cx_hi) cx_hi = vx;
+            if (vr < cr_lo) cr_lo = vr;
+            if (vr > cr_hi) cr_hi = vr;
+        }
+        TurnBvhNode& nd = nodes.data[ni];
+        nd.box[0] = lo_x;
+        nd.box[1] = hi_x;
+        nd.box[2] = rmin2;
+        nd.box[3] = rmax2;
+        if (count <= 4 || depth >= 48) {
+            nd.left = -1;
+            nd.start = start;
+            nd.count = count;
+            return true;
+        }
+
+        const double span_x = cx_hi - cx_lo;
+        const double span_r = cr_hi - cr_lo;
+        if (!(span_x > 1e-12 || span_r > 1e-12)) {
+            nd.left = -1;
+            nd.start = start;
+            nd.count = count;
+            return true;
+        }
+        const double* key = span_x >= span_r ? cx : cr;
+        const double split = span_x >= span_r ? 0.5 * (cx_lo + cx_hi) : 0.5 * (cr_lo + cr_hi);
+        int32_t* p = std::partition(
+            order.data + start,
+            order.data + start + count,
+            [key, split](int32_t idx) { return key[idx] < split; }
+        );
+        int32_t mid = static_cast<int32_t>(p - order.data);
+        if (mid == start || mid == start + count) {
+            mid = start + count / 2;
+            std::nth_element(
+                order.data + start,
+                order.data + mid,
+                order.data + start + count,
+                [key](int32_t a, int32_t b) { return key[a] < key[b]; }
+            );
+        }
+
+        const int32_t left = static_cast<int32_t>(nodes.len);
+        nodes.data[ni].left = left;
+        nodes.data[ni].start = 0;
+        nodes.data[ni].count = 0;
+        if (!nodes.push({}) || !nodes.push({})) return false;
+        return build_node(leaf_bounds, cx, cr, left, start, mid - start, depth + 1) &&
+               build_node(leaf_bounds, cx, cr, left + 1, mid, start + count - mid, depth + 1);
+    }
+
+    bool visit(
+        const double* ray,
+        const double* leaf_bounds,
+        const double* tri,
+        PodBuf<Interval>& hits
+    ) const {
+        const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
+        const double ydx = y * dx;
+        const double z2 = z * z;
+        const double dx2 = dx * dx;
+        const bool dx_nz = (dx != 0.0);
+        const double moment = x * dy - ydx;
+
+        const TurnBvhNode* ndata = nodes.data;
+        const int32_t* ord = order.data;
+        int32_t stack[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            const TurnBvhNode& nd = ndata[stack[--sp]];
+            const double* box = nd.box;
+            if (x > box[1]) continue;
+            const double d0 = box[0] - x;
+            const double a = ydx + dy * (d0 > 0.0 ? d0 : 0.0);
+            const double b = ydx + dy * (box[1] - x);
+            const double ab_max = a > -b ? a : -b;
+            const double near_r = ab_max > 0.0 ? ab_max : 0.0;
+            if (near_r * near_r > (box[3] - z2) * dx2) continue;
+            if (dx_nz) {
+                const double far_r = -a > b ? -a : b;
+                if (far_r * far_r < (box[2] - z2) * dx2) continue;
+            }
+            if (nd.left < 0) {
+                const int32_t end = nd.start + nd.count;
+                for (int32_t k = nd.start; k < end; ++k) {
+                    const int32_t ti = ord[k];
+                    const double* tb = leaf_bounds + static_cast<int64_t>(ti) * 4;
+                    if (x > tb[1]) continue;
+                    const double td0 = tb[0] - x;
+                    const double ta = ydx + dy * (td0 > 0.0 ? td0 : 0.0);
+                    const double tb_v = ydx + dy * (tb[1] - x);
+                    const double tab = ta > -tb_v ? ta : -tb_v;
+                    const double tnear = tab > 0.0 ? tab : 0.0;
+                    if (tnear * tnear > (tb[3] - z2) * dx2) continue;
+                    if (dx_nz) {
+                        const double tfar = -ta > tb_v ? -ta : tb_v;
+                        if (tfar * tfar < (tb[2] - z2) * dx2) continue;
+                    }
+                    if (!triangle_turn(x, y, z, dx, dy, moment, tri + static_cast<int64_t>(ti) * 24, hits)) {
+                        return false;
+                    }
+                }
+            } else {
+                stack[sp++] = nd.left + 1;
+                stack[sp++] = nd.left;
+            }
+        }
+        return true;
+    }
+};
 } // namespace
 
 // rays: (R,5) in the upward frame, bounds: (2*N,4), tri: (N,4,6)
@@ -303,11 +534,19 @@ bool visit_turn(const double* ray, const double* bounds, const double* tri,
 DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* bounds,
                                 const double* tri, int64_t n, double* blocked) {
     if (n <= 0) return -2;
+    if (nr <= 0) return 0;
+    const double* leaf_bounds = bounds + n * 4;
+    TurnBvh bvh;
+    const bool use_bvh = (n >= 32) && bvh.build(leaf_bounds, n);
     PodBuf<Interval> hits;
     for (int64_t i = 0; i < nr; ++i) {
         hits.len = 0;
-        if (!visit_turn(rays + i*5, bounds, tri, n, 1, hits)) {
+        const bool ok = use_bvh
+            ? bvh.visit(rays + i * 5, leaf_bounds, tri, hits)
+            : visit_turn(rays + i * 5, bounds, tri, n, hits);
+        if (!ok) {
             hits.destroy();
+            bvh.destroy();
             return -1;
         }
         blocked[i] = 0;
@@ -326,6 +565,7 @@ DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* b
         blocked[i] += 2*(std::atan(span.hi) - std::atan(span.lo));
     }
     hits.destroy();
+    bvh.destroy();
     return 0;
 }
 

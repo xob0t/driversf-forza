@@ -189,12 +189,52 @@ def vanilla_material(stream):
     return hit[1]
 
 
+def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tuple[int, int, int]]]:
+    """Fast path for `vertices()` at VANILLA_STRIDE (16 bytes, no normal)."""
+    from dsfforza.convert import forza2dsf
+
+    verts: list[bytes] = []
+    seen: dict[bytes, int] = {}
+    tris: list[tuple[int, int, int]] = []
+    pack16 = struct.Struct("<4h4e").pack
+    pscale = forza2dsf.POSITION_SCALE
+    p_point = place.point
+    for q in plan.quads:
+        q_tris = q.triangles()
+        if not q_tris:
+            continue
+        g0, g1 = float(q.slot[0]), float(q.slot[1])
+        idx = []
+        for p, uv in zip(q.corners, q.uvs, strict=True):
+            pp = p_point(p)
+            q0 = max(-32768, min(32767, round(pp[0] * pscale)))
+            q1 = max(-32768, min(32767, round(pp[1] * pscale)))
+            q2 = max(-32768, min(32767, round(pp[2] * pscale)))
+            raw = pack16(q0, q1, q2, 4096, uv[0], uv[1], g0, g1)
+            vi = seen.get(raw)
+            if vi is None:
+                vi = len(verts)
+                seen[raw] = vi
+                verts.append(raw)
+            idx.append(vi)
+        for i, j, k in q_tris:
+            ai, bi, ci = idx[i], idx[j], idx[k]
+            if len({ai, bi, ci}) < 3:
+                continue
+            tris.append((ai, bi, ci))
+            if not q.single_sided:
+                tris.append((ai, ci, bi))
+    return verts, tris
+
+
 def vertices(plan: DigitalPlan, place, stride: int) -> tuple[list[bytes], list[tuple[int, int, int]]]:
     """Needle-layout vertices (deduplicated) and triangles for the plan's quads.
 
     Quads marked `single_sided` are already oriented towards the eye (matching
     VANILLA_MATERIAL's `rs_cullmode = 1`, D3DCULL_CCW); others stay double-sided.
     """
+    if stride == VANILLA_STRIDE:
+        return _vertices_stride16(plan, place)
     from dsfforza.convert import cockpit
 
     verts: list[bytes] = []
@@ -1332,20 +1372,30 @@ def _clip_halfplane(
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
     """Split convex 2D polygon by a*x + b*y + c >= 0 (pos) vs <= 0 (neg).
     Canonicalizes segment endpoints so shared edges compute bit-identical split points."""
-    if not poly:
+    n = len(poly)
+    if not n:
         return [], []
     eps = 1e-9
-    vals = [a * x + b * y + c for x, y in poly]
-    if all(v >= -eps for v in vals):
+    vals = []
+    all_pos = True
+    all_neg = True
+    for x, y in poly:
+        v = a * x + b * y + c
+        vals.append(v)
+        if v < -eps:
+            all_pos = False
+        if v > eps:
+            all_neg = False
+    if all_pos:
         return poly, []
-    if all(v <= eps for v in vals):
+    if all_neg:
         return [], poly
     pos: list[tuple[float, float]] = []
     neg: list[tuple[float, float]] = []
-    n = len(poly)
     for i in range(n):
         p0, v0 = poly[i], vals[i]
-        p1, v1 = poly[(i + 1) % n], vals[(i + 1) % n]
+        nxt = i + 1 if i + 1 < n else 0
+        p1, v1 = poly[nxt], vals[nxt]
         if v0 >= -eps:
             pos.append(p0)
         if v0 <= eps:
@@ -1362,16 +1412,29 @@ def _clip_halfplane(
     return _clean_poly(pos), _clean_poly(neg)
 
 
+def _poly_bbox(poly: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    p0 = poly[0]
+    x0 = x1 = p0[0]
+    y0 = y1 = p0[1]
+    for x, y in poly[1:]:
+        if x < x0:
+            x0 = x
+        elif x > x1:
+            x1 = x
+        if y < y0:
+            y0 = y
+        elif y > y1:
+            y1 = y
+    return x0, x1, y0, y1
+
+
 def _split_by_convex(
     polys: list[list[tuple[float, float]]], cutter: list[tuple[float, float]]
 ) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
     """Partition convex 2D polygons against convex polygon `cutter` -> (inside, outside)."""
     if _poly_area(cutter) < 0:
         cutter = list(reversed(cutter))
-    cx0 = min(p[0] for p in cutter)
-    cx1 = max(p[0] for p in cutter)
-    cy0 = min(p[1] for p in cutter)
-    cy1 = max(p[1] for p in cutter)
+    cx0, cx1, cy0, cy1 = _poly_bbox(cutter)
     edges = []
     m = len(cutter)
     for i in range(m):
@@ -1382,12 +1445,10 @@ def _split_by_convex(
         if ln > 1e-12:
             edges.append((a / ln, b / ln, -(a * x0 + b * y0) / ln))
     inside_all, outside_all = [], []
+    cx0_p, cx1_m, cy0_p, cy1_m = cx0 + 1e-9, cx1 - 1e-9, cy0 + 1e-9, cy1 - 1e-9
     for poly in polys:
-        px0 = min(p[0] for p in poly)
-        px1 = max(p[0] for p in poly)
-        py0 = min(p[1] for p in poly)
-        py1 = max(p[1] for p in poly)
-        if px1 <= cx0 + 1e-9 or px0 >= cx1 - 1e-9 or py1 <= cy0 + 1e-9 or py0 >= cy1 - 1e-9:
+        px0, px1, py0, py1 = _poly_bbox(poly)
+        if px1 <= cx0_p or px0 >= cx1_m or py1 <= cy0_p or py0 >= cy1_m:
             outside_all.append(poly)
             continue
         cur = poly
@@ -1488,11 +1549,48 @@ def _patch_components(patch: DisplayPatch) -> list[dict]:
     return comps
 
 
+def _edge_tjunction_hits(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    xs: list[float],
+    ys: list[float],
+    orig_ids: list[int],
+) -> list[tuple[float, float]]:
+    from bisect import bisect_left, bisect_right
+
+    dx, dy = bx - ax, by - ay
+    seg2 = dx * dx + dy * dy
+    if seg2 < 1e-12:
+        return []
+    seg = math.sqrt(seg2)
+    xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
+    ylo, yhi = (ay, by) if ay <= by else (by, ay)
+    lo_i = bisect_left(xs, xlo - 1e-6)
+    hi_i = bisect_right(xs, xhi + 1e-6)
+    if lo_i >= hi_i:
+        return []
+    ylo_t, yhi_t = ylo - 1e-6, yhi + 1e-6
+    hits = []
+    for k in range(lo_i, hi_i):
+        cy = ys[k]
+        if cy < ylo_t or cy > yhi_t:
+            continue
+        cx = xs[k]
+        if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
+            continue
+        t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+        if 1e-5 < t < 1.0 - 1e-5:
+            hits.append((t, orig_ids[k], cx, cy))
+    if len(hits) > 1:
+        hits.sort()
+    return [(cx, cy) for _, _, cx, cy in hits]
+
+
 def _insert_tjunctions(piece_list: list) -> list:
     """Insert vertices from adjacent polygons onto any edge they lie strictly inside so
     shared boundaries between id=5, id=1, and digits have zero T-junctions."""
-    from bisect import bisect_left, bisect_right
-
     pts_all = []
     seen = set()
     for poly, _ in piece_list:
@@ -1517,36 +1615,9 @@ def _insert_tjunctions(piece_list: list) -> list:
             ax, ay = poly[i]
             bx, by = poly[(i + 1) % n]
             new_poly.append((ax, ay))
-            dx, dy = bx - ax, by - ay
-            seg2 = dx * dx + dy * dy
-            if seg2 < 1e-12:
-                continue
-            seg = math.sqrt(seg2)
-            xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
-            ylo, yhi = (ay, by) if ay <= by else (by, ay)
-            lo_i = bisect_left(xs, xlo - 1e-6)
-            hi_i = bisect_right(xs, xhi + 1e-6)
-            if lo_i >= hi_i:
-                continue
-            ylo_t = ylo - 1e-6
-            yhi_t = yhi + 1e-6
-            hits = []
-            for k in range(lo_i, hi_i):
-                cy = ys[k]
-                if cy < ylo_t or cy > yhi_t:
-                    continue
-                cx = xs[k]
-                cross = abs((cx - ax) * dy - (cy - ay) * dx) / seg
-                if cross >= 1e-5:
-                    continue
-                t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
-                if 1e-5 < t < 1.0 - 1e-5:
-                    hits.append((t, orig_ids[k], cx, cy))
+            hits = _edge_tjunction_hits(ax, ay, bx, by, xs, ys, orig_ids)
             if hits:
-                if len(hits) > 1:
-                    hits.sort()
-                for _, _, cx, cy in hits:
-                    new_poly.append((cx, cy))
+                new_poly.extend(hits)
         out_list.append((new_poly, meta))
     return out_list
 
@@ -1738,6 +1809,159 @@ def _cut_tri_overlays(
     return rem
 
 
+def _slice_row_bands_prepared(
+    rem: list[list[tuple[float, float]]],
+    prepared_rows: list[tuple[tuple[float, float], list[tuple[float, float, float, float, bool]]]],
+) -> tuple[dict[tuple[float, float], list], list]:
+    """Slice remaining polygons horizontally at all active prepared row-band y-boundaries."""
+    tx0 = min(pt[0] for p in rem for pt in p)
+    tx1 = max(pt[0] for p in rem for pt in p)
+    ty0 = min(pt[1] for p in rem for pt in p)
+    ty1 = max(pt[1] for p in rem for pt in p)
+    active = [
+        rk
+        for rk, rlist in prepared_rows
+        if rk[1] > ty0 + 1e-9 and rk[0] < ty1 - 1e-9 and any(r[1] > tx0 + 1e-9 and r[0] < tx1 - 1e-9 for r in rlist)
+    ]
+    if not active:
+        return {}, rem
+    ys = sorted({v for rk in active for v in rk})
+    bands: dict[tuple[float, float], list] = {}
+    cur = rem
+    rem_out: list = []
+    for yi, ycut in enumerate(ys):
+        below, above = [], []
+        for poly in cur:
+            p_ab, p_bl = _clip_halfplane(poly, 0.0, 1.0, -ycut)
+            if p_bl:
+                below.append(p_bl)
+            if p_ab:
+                above.append(p_ab)
+        if yi == 0:
+            rem_out.extend(below)
+        else:
+            bands[(ys[yi - 1], ycut)] = below
+        cur = above
+    rem_out.extend(cur)
+    return bands, rem_out
+
+
+def _cut_row_runs_prepared(
+    bands: dict,
+    prepared_rows_map: dict[tuple[float, float], list[tuple[float, float, float, float, bool]]],
+    k: int,
+    out_pieces: list,
+) -> list:
+    """Split horizontal bands vertically at each active prepared cell_run; return remaining static polys."""
+    rem_out: list = []
+    for band_key, bpolys in bands.items():
+        if not bpolys:
+            continue
+        rlist = prepared_rows_map.get(band_key)
+        if not rlist:
+            rem_out.extend(bpolys)
+            continue
+        bx0 = min(pt[0] for p in bpolys for pt in p)
+        bx1 = max(pt[0] for p in bpolys for pt in p)
+        for rx0, rx1, u, v, emit_here in rlist:
+            if rx1 <= bx0 + 1e-9 or rx0 >= bx1 - 1e-9:
+                continue
+            next_b = []
+            for poly in bpolys:
+                px0 = min(pt[0] for pt in poly)
+                px1 = max(pt[0] for pt in poly)
+                if px1 <= rx0 + 1e-9 or px0 >= rx1 - 1e-9:
+                    next_b.append(poly)
+                    continue
+                r_part, l_part = _clip_halfplane(poly, 1.0, 0.0, -rx0)
+                if l_part:
+                    next_b.append(l_part)
+                if r_part:
+                    in_part, rr_part = _clip_halfplane(r_part, -1.0, 0.0, rx1)
+                    if rr_part:
+                        next_b.append(rr_part)
+                    if in_part and emit_here and abs(_poly_area(in_part)) > 1e-7:
+                        out_pieces.append((in_part, (k, RPM, (u, v))))
+            bpolys = next_b
+            if not bpolys:
+                break
+        rem_out.extend(bpolys)
+    return rem_out
+
+
+def _cut_tri_overlays_prepared(
+    rem: list[list[tuple[float, float]]],
+    tx0: float,
+    tx1: float,
+    ty0: float,
+    ty1: float,
+    prepared_digs: list,
+    prepared_segs: list,
+    k: int,
+    pieces: list,
+) -> list[list[tuple[float, float]]]:
+    """Cut overlapping digit/gear boxes and RPM segments out of one triangle's remaining static polys."""
+    for x0, x1, y0, y1, uvbox, slot, box_poly in prepared_digs:
+        if x1 <= tx0 + 1e-9 or x0 >= tx1 - 1e-9 or y1 <= ty0 + 1e-9 or y0 >= ty1 - 1e-9:
+            continue
+        ins, rem = _split_by_convex(rem, box_poly)
+        for g in ins:
+            pieces.append((g, (k, slot, ((x0, x1, y0, y1), uvbox))))
+        if not rem:
+            return rem
+    for sx0, sx1, sy0, sy1, sc, u, v, emit_near in prepared_segs:
+        if sx1 <= tx0 + 1e-9 or sx0 >= tx1 - 1e-9 or sy1 <= ty0 + 1e-9 or sy0 >= ty1 - 1e-9:
+            continue
+        ins, rem = _split_by_convex(rem, sc)
+        if emit_near:
+            for g in ins:
+                pieces.append((g, (k, RPM, (u, v))))
+        if not rem:
+            return rem
+    return rem
+
+
+def _prepare_partition_inputs(
+    digs: list,
+    segs: list,
+    rows: dict,
+    interior_runs: dict,
+    front_safe: list[list],
+    front_near: list[list],
+    cell_px: int,
+):
+    prepared_digs = [
+        (x0, x1, y0, y1, uvbox, slot, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        for x0, x1, y0, y1, uvbox, slot in digs
+        if not _rect_covered((x0, x1, y0, y1), 0.0, front_safe)
+    ]
+    prepared_segs = []
+    for scuts, u, v in segs:
+        for sc in scuts:
+            if abs(_poly_area(sc)) < 1e-7:
+                continue
+            sx0, sx1, sy0, sy1 = _poly_bbox(sc)
+            rect = (sx0, sx1, sy0, sy1)
+            if _rect_covered(rect, 0.0, front_safe):
+                continue
+            prepared_segs.append((sx0, sx1, sy0, sy1, sc, u, v, not _rect_covered(rect, float(cell_px), front_near)))
+    prepared_rows: list[tuple[tuple[float, float], list[tuple[float, float, float, float, bool]]]] = []
+    prepared_rows_map: dict[tuple[float, float], list[tuple[float, float, float, float, bool]]] = {}
+    for rk in sorted(rows):
+        int_set = interior_runs.get(rk, set())
+        rlist = []
+        for rx0, rx1, u, v in sorted(rows[rk]):
+            rect = (rx0, rx1, rk[0], rk[1])
+            if _rect_covered(rect, 0.0, front_safe):
+                continue
+            emit_here = (rx0, rx1) not in int_set and not _rect_covered(rect, float(cell_px), front_near)
+            rlist.append((rx0, rx1, u, v, emit_here))
+        if rlist:
+            prepared_rows.append((rk, rlist))
+            prepared_rows_map[rk] = rlist
+    return prepared_digs, prepared_segs, prepared_rows, prepared_rows_map
+
+
 def _partition_component(
     patch: DisplayPatch,
     comp: dict,
@@ -1751,17 +1975,22 @@ def _partition_component(
     """Partition all triangles of one connected component into mutually disjoint convex
     polygons for digits/gear, RPM bar pieces, and remaining static artwork."""
     interior_runs, pieces = _collect_planar_interior_runs(comp, rows, digs, segs, front_safe, front_near, cell_px)
+    prepared_digs, prepared_segs, prepared_rows, prepared_rows_map = _prepare_partition_inputs(
+        digs, segs, rows, interior_runs, front_safe, front_near, cell_px
+    )
     for k in comp["tris"]:
         T = [patch.rt(uv) for uv in patch.uv0[k]]
-        if abs(_poly_area(T)) < 1e-7:
+        area = _poly_area(T)
+        if abs(area) < 1e-7:
             continue
-        if _poly_area(T) < 0:
-            T = list(reversed(T))
-        rem = _cut_tri_overlays([T], digs, segs, front_safe, front_near, cell_px, k, pieces)
-        if rows and rem:
-            bands, rem_out = _slice_row_bands(rem, rows, front_safe)
+        if area < 0:
+            T = [T[2], T[1], T[0]]
+        tx0, tx1, ty0, ty1 = _poly_bbox(T)
+        rem = _cut_tri_overlays_prepared([T], tx0, tx1, ty0, ty1, prepared_digs, prepared_segs, k, pieces)
+        if prepared_rows and rem:
+            bands, rem_out = _slice_row_bands_prepared(rem, prepared_rows)
             if bands:
-                rem_out.extend(_cut_row_runs(bands, rows, interior_runs, front_safe, front_near, cell_px, k, pieces))
+                rem_out.extend(_cut_row_runs_prepared(bands, prepared_rows_map, k, pieces))
             rem = rem_out
         for g in rem:
             if abs(_poly_area(g)) > 1e-7:
@@ -1829,6 +2058,10 @@ def _emit_partitioned_quads(
                     (front_safe if dz > SHEET_SAFE_DEPTH else front_near).append(other["tris_2d"])
             pieces = _partition_component(patch, comp, front_safe, front_near, digs, segs, rows, cell_px)
             is_planar, coef = comp["is_planar"], comp["coef"]
+            if is_planar:
+                c00, c01, c02 = float(coef[0, 0]), float(coef[0, 1]), float(coef[0, 2])
+                c10, c11, c12 = float(coef[1, 0]), float(coef[1, 1]), float(coef[1, 2])
+                c20, c21, c22 = float(coef[2, 0]), float(coef[2, 1]), float(coef[2, 2])
             pt_cache: dict[tuple[float, float], tuple[float, float, float]] = {}
             for poly, (k, slot, uv_info) in pieces:
                 corners = []
@@ -1837,8 +2070,11 @@ def _emit_partitioned_quads(
                         key = (round(x, 6), round(y, 6))
                         p3 = pt_cache.get(key)
                         if p3 is None:
-                            v3 = np.array([x, y, 1.0]) @ coef
-                            p3 = (float(v3[0]), float(v3[1]), float(v3[2]))
+                            p3 = (
+                                x * c00 + y * c10 + c20,
+                                x * c01 + y * c11 + c21,
+                                x * c02 + y * c12 + c22,
+                            )
                             pt_cache[key] = p3
                     else:
                         p3 = _bary_3d(patch, k, x, y)

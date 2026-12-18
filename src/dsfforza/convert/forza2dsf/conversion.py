@@ -848,8 +848,10 @@ def convert(
                 )
         if cabin_sections:
             ext_builder.layout.update(chase.layout)
-            cabin_occ = getattr(chase, "sky_occluders", None) or (*body_sections, *cabin_sections)
-            sky_cabin = body_skies(cabin_sections, 0, occluders=cabin_occ)
+            sky_cabin = getattr(chase, "sky_map", None) if cabin_sections is chase.sections else None
+            if sky_cabin is None:
+                cabin_occ = getattr(chase, "sky_occluders", None) or (*body_sections, *cabin_sections)
+                sky_cabin = body_skies(cabin_sections, 0, occluders=cabin_occ)
             cabin = add_geometry(
                 ext_builder,
                 cabin_sections,
