@@ -310,3 +310,116 @@ def test_copied_markers_pop_the_hinge_once():
     out = exhaust.insert_marker(data, 2)
     assert fields(out) == tree(out) and fields(out)[2:4] == [(0, 0, 0), (0, 1, 1)]
     assert exhaust.remove_marker(out, 3) == data
+
+
+def _bent_downturned_pipe(x_forza: float, radius: float = 0.03, pitch_deg: float = 65.0, n: int = 16) -> list[tuple]:
+    """A bent rear pipe (Forza space, rear at +z) that runs horizontally at y=0.10, bends down,
+    and ends at a planar downturned open rim with a concave inner cone cap (like Omni GLHS #684)."""
+    # Rings along the bend: (centre_y, centre_z, tilt_deg from horizontal +z toward -y)
+    # Outward-facing outer wall (CCW viewed from outside) + inward-facing inner cone (CCW viewed from mouth).
+    rings_spec = [
+        (0.10, 1.75, 0.0),
+        (0.10, 1.82, 15.0),
+        (0.085, 1.87, 35.0),
+        (0.05, 1.90, pitch_deg),  # open rim plane
+    ]
+    rings = []
+    for cy, cz, deg in rings_spec:
+        rad = math.radians(deg)
+        # Rim plane tangent axes: u = (1, 0, 0), v = (0, cos(rad), sin(rad)) so normal = u x v = (0, -sin, cos)
+        # Wait: in Forza space rear is +z, downward is -y -> outward normal is (0, -sin(rad), cos(rad)).
+        ring = []
+        for k in range(n):
+            a = 2 * math.pi * k / n
+            px = x_forza + radius * math.cos(a)
+            py = cy + radius * math.sin(a) * math.cos(rad)
+            pz = cz + radius * math.sin(a) * math.sin(rad)
+            ring.append((px, py, pz))
+        rings.append(ring)
+
+    tris = []
+    # Outer tube wall: connect ring r to r+1 with outward radial normals
+    for r in range(len(rings) - 1):
+        r0, r1 = rings[r], rings[r + 1]
+        for k in range(n):
+            kn = (k + 1) % n
+            # Check outward normal: (r1[k]-r0[k]) ~ +z, (r0[kn]-r0[k]) ~ +theta around +z -> cross is inward, so swap
+            tris.append((r0[k], r0[kn], r1[k]))
+            tris.append((r1[k], r0[kn], r1[kn]))
+    # Inner dark cone from the last ring back up inside the pipe bore, normals facing out of the mouth
+    apex = (x_forza, 0.09, 1.85)
+    lip = rings[-1]
+    for k in range(n):
+        kn = (k + 1) % n
+        # Viewed from outside the mouth (+normal = (0, -sin, cos)), lip[k] -> lip[kn] is CCW
+        tris.append((lip[k], lip[kn], apex))
+    return tris
+
+
+def test_downturned_pipe_uses_open_rim_plane_and_tilt():
+    # A downturned rear pipe (Forza x = -0.39 -> DSF x = +0.39, rim centre at DSF (0.39, 0.05, -1.90),
+    # rim normal pitched 65 deg down from DSF -z). The bend reaches y = 0.13 and z = -1.927,
+    # which the old bounding-box rule placed above the rim with straight-back flow.
+    pitch = 65.0
+    pipe = _bent_downturned_pipe(-0.39, radius=0.03, pitch_deg=pitch)
+    (tip,) = exhaust.find_tips([_body(), _section("exhaustLa", pipe)], Placement(0.0, 0.0))
+    assert abs(tip.centre[0] - 0.39) < 1e-3, tip
+    assert abs(tip.centre[1] - 0.05) < 1e-3, tip
+    assert abs(tip.centre[2] + 1.90) < 1e-3, tip
+    expected_dir = (0.0, -math.sin(math.radians(pitch)), -math.cos(math.radians(pitch)))
+    assert sum(a * b for a, b in zip(tip.direction, expected_dir)) > 0.999, tip
+    # In-plane diameter ~0.06 x 0.06, not misclassified as a twin tip.
+    assert tip.size[0] < exhaust.TWIN_ASPECT * tip.size[1], tip
+    # Patching UPVH writes a downward-tilted quaternion about x (negative qx, like vanilla Classic 04).
+    out, _ = exhaust.patch_upvh(_host([(15, [(0.4, 0.1, -2.0)])]), [tip])
+    (m,) = exhaust.host_markers(out)
+    qx, qy, qz, qw = m.quaternion
+    assert qx < -0.4 and abs(qy) < 1e-5 and abs(qz) < 1e-5 and qw > 0.7, m.quaternion
+
+
+def test_vertical_90deg_downturned_pipe_keeps_outward_sign_and_single_size():
+    # Even at a full 90-degree downturn (normal = (0, -1, 0), perpendicular to BACK),
+    # Stokes orientation stays downward and the horizontal rim is not mistaken for a twin tip.
+    pipe = _bent_downturned_pipe(-0.80, radius=0.04, pitch_deg=90.0)
+    (tip,) = exhaust.find_tips([_body(), _section("exhaustLa", pipe)], Placement(0.0, 0.0))
+    assert abs(tip.centre[1] - 0.05) < 1e-3 and abs(tip.centre[2] + 1.90) < 1e-3, tip
+    assert tip.direction[1] < -0.999 and abs(tip.direction[2]) < 1e-3, tip
+    assert abs(tip.size[0] - 0.08) < 0.01 and abs(tip.size[1] - 0.08) < 0.01, tip
+
+
+def test_straight_capped_pipe_keeps_straight_back_flow():
+    # A straight horizontal rear pipe (0 deg pitch) stays straight back with identity quaternion.
+    pipe = _bent_downturned_pipe(0.45, radius=0.04, pitch_deg=0.0)
+    (tip,) = exhaust.find_tips([_body(), _section("exhaustRa", pipe)], Placement(0.0, 0.0))
+    assert abs(tip.centre[0] + 0.45) < 1e-3 and abs(tip.centre[2] + 1.90) < 1e-3, tip
+    assert abs(tip.direction[2] + 1.0) < 1e-6 and abs(tip.direction[1]) < 1e-6, tip
+    out, _ = exhaust.patch_upvh(_host([(136, [(-0.4, 0.1, -2.0)])]), [tip])
+    (m,) = exhaust.host_markers(out)
+    assert max(abs(a - b) for a, b in zip(m.quaternion, (0.0, 0.0, 0.0, 1.0))) < 1e-6, m.quaternion
+
+
+def test_slash_cut_straight_pipe_places_marker_on_rim_plane():
+    # A straight tube whose rim is bevelled at 30 deg downward: marker sits at the rim centroid
+    # (not floating at the upper overhang) and follows the bevel normal.
+    n = 16
+    r = 0.04
+    rad = math.radians(30.0)
+    front = [(0.3 + r * math.cos(2 * math.pi * k / n), 0.2 + r * math.sin(2 * math.pi * k / n), 1.8) for k in range(n)]
+    rim = [
+        (
+            0.3 + r * math.cos(2 * math.pi * k / n),
+            0.2 + r * math.sin(2 * math.pi * k / n),
+            2.10 + r * math.sin(2 * math.pi * k / n) * math.tan(rad),
+        )
+        for k in range(n)
+    ]
+    tris = []
+    for k in range(n):
+        kn = (k + 1) % n
+        tris += [(front[k], front[kn], rim[k]), (rim[k], front[kn], rim[kn])]
+        tris.append((rim[k], rim[kn], (0.3, 0.2, 1.95)))
+    (tip,) = exhaust.find_tips([_body(), _section("exhaustRa", tris)], Placement(0.0, 0.0))
+    assert abs(tip.centre[0] + 0.3) < 1e-3 and abs(tip.centre[1] - 0.2) < 1e-3, tip
+    assert abs(tip.centre[2] + 2.10) < 1e-3, tip  # rim plane centre, not overhang at -2.123
+    expected = (0.0, -math.sin(rad), -math.cos(rad))
+    assert sum(a * b for a, b in zip(tip.direction, expected)) > 0.999, tip

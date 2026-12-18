@@ -279,11 +279,16 @@ with the car's speed: the smoke shows most at a standstill. The engine
 sound's emitter B sits at the first slot (`engine-sound.md`).
 
 **Vanilla fleet** (`out/exh/vanilla_markers.py`): 0, 1, 2 or 4 exhaust markers
-(13, 33, 80 and 24 cars), one per tailpipe, as children of the exhaust parts
-(role 136 at -x, 15 at +x) or of the body (38). Rear pipes carry the
-identity quaternion; the flow is the marker's local -z: Classic 06's
-right-hand side exit has (0, -0.71, 0, 0.71), which turns -z onto +x, and
-turned-down pipes tilt about x (Classic 04: (-0.27, 0, 0, 0.96)).
+(13, 33, 80 and 24 cars; 289 total), one per tailpipe, as children of the
+exhaust parts (role 136 at -x, 15 at +x) or of the body (38). The flow is the
+marker's local -z; 139 of 289 vanilla markers carry non-identity quaternions:
+Classic 06's right-hand side exit has (0, -0.71, 0, 0.71) turning -z onto +x,
+angled rear tips turn about y (Saloon 15 / Desanne id 266: ±12.1°; id 241: ±35°),
+and downturned pipes tilt about x (id 130: -30.0°; Classic 04 id 153: -30.8°;
+id 154: -65.3°; id 146: -72.4° pitch with ±35° yaw; id 238: -81.7°). Inspecting
+the vanilla exterior meshes of ids 153, 154, 146, 238 and 266 shows every marker
+sitting at the centre of the open rim plane and pointing along its outward
+normal.
 
 **Why ports were wrong.** The converter left the host's markers alone, so
 smoke and backfire came out where the host's pipes were. The Focus ST
@@ -516,16 +521,55 @@ project the old and new targets over identical Forza renders.
 | POR_911Turbo_82 | 2 → 2 | Outer marker moves from a side wall to the second rear mouth |
 | SUB_S204_06 | 2 → 1 | Small fitting alongside the single mouth removed |
 
+**Open-rim plane refinement (#684, 2026-12-18, confirmed-static).** The box rule
+above put each tip's centre at the midpoint of the opening box's cross-section
+at the furthest coordinate along the cardinal flow (`BACK` or `±x`), which
+included the pipe bend behind a downturned or angled outlet. On FM4
+`DOD_ShelbyOmniGLHS_86` the marker sat at `(0.3915, 0.0643, -1.9270)` with flow
+straight back, above the rearmost lip (`y = 0.0579`), while the actual open rim
+centred at `(0.3909, 0.0444, -1.8942)` facing `(0.0, -0.925, -0.380)` (67.7°
+downward).
+
+Each surviving opening is now refined from its connected piece's physical rim
+loop without relying on material names: flood-fill triangles across non-convex
+manifold edges (`RIM_DIHEDRAL = 0.02`, ~1.1°) to find concave inner cavities
+(cones, recessed caps, inner sleeves; boundary loops oriented by Stokes vector
+area `+A`) plus uncapped open boundaries (sign `-A`). Valid rim loops for an
+opening's band must be closed, share vertices with its outer `DEPTH` band,
+reach within `DEPTH` of the outermost end with centre within `BOX_DEPTH`, have
+open air along `+normal` (ray-clear past `RIM_RAY_CLEAR = 5 mm`, rejecting inner
+barrel walls facing the opposite wall), fit pipe dimensions (`MIN_THICK`,
+`MIN_SIZE`..`MAX_SIZE`), have cavity depth `>= max(MIN_THICK, 0.05 * max_span)`
+(shallow side-wall strips end at `0.043`, real mouths start at `0.053` on
+`MER_1_CClass_11`), satisfy `max(normal . nominal, -normal_y) >= 0.2` (roster
+gap `0.065` to `0.322` on `GMC_YukonXL_01`, rejecting perpendicular wall/sill
+cuts), and be planar (`sv2 / sv0 <= 0.10`, real rims end at `0.0768`). Sibling
+barrels of one multi-barrel opening with area `>= 0.25 * max_area` (stray
+slivers `<= 0.061`, real siblings `>= 0.265`) and parallel normals (`dot >= 0.9`)
+combine by area weight; a Siamese housing with a comparable non-planar sibling
+(`dot >= 0.5`, e.g. `MER_S65AMG_12`) keeps the full opening box. Opening size is
+measured in the rim plane so downturned single pipes are not split as twins.
+
+Across all 722 cached models (702 with tips, 1,436 tips, zero tip-count
+changes), 509 cars move by more than 1 mm or 1° (329 by >10 mm, 72 by >10 mm in
+y, 112 tilt >30°, 47 tilt >45°). Largest vertical/3D fixes include
+`HUM_H1Alpha_06` (`-108.5 mm` y, 90.0° down), `GMC_Typhoon_93` (`-52.3 mm` y,
+81.9° down-and-out, also drops false twin split), `PON_FirebirdTransAm_77`
+(`-53.1 mm` y, 78.7° down), `KIA_Ceed_11` (`-42.1 mm`, 74.9°), `FOR_Fairlane_64`
+(`-38.0 mm`, 86.3°), `FOR_MustangBOSS429_70` (`-35.5 mm`, 73.8°, single-material
+pipe), `CIT_DS4_11` (`-34.1 mm`, 88.0°), `FOR_MustangKingCobra_78` (`-32.6 mm`,
+90.0°), and `DOD_ShelbyOmniGLHS_86` (`-19.9 mm` y, 67.7° down).
 
 
-**Fitted-rule audit (2026-11-05, updated 2026-12-16).** Classes as in
-`wheels.md`, with the roster evidence above for #529.
+
+**Fitted-rule audit (2026-11-05, updated 2026-12-18).** Classes as in
+`wheels.md`, with the roster evidence above for #529 and #684.
 
 | Rule | Class | Note | Issue |
 | --- | --- | --- | --- |
-| `ROLE` 0x4D, `MAX_MARKERS` 4, `MARKER_TYPE` 3, the flow along the marker's -z, `quaternion` | derived | FUN_0088E310, FUN_00881DD0; vanilla markers | |
+| `ROLE` 0x4D, `MAX_MARKERS` 4, `MARKER_TYPE` 3, the flow along the marker's -z, `quaternion` | derived | FUN_0088E310, FUN_00881DD0; vanilla markers (139/289 tilted to rim normal) | |
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
-| The flow straight back, or out of the side (`BACK`, `_outward`) | choice | vanilla markers are identity on rear pipes; the low-poly tips' wall normals gave no stable axis | |
+| Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_refine_tip`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; roster gaps for `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #684 |
 | Opening size, thickness, relative / absolute body inset and rear stagger | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
 | `DEPTH`, `BOX_DEPTH`, `BODY_WINDOW`, `HORIZONTAL_WINDOW`, `SIDE_GAP`, `TWIN_ASPECT` | fitted | No clear separation in the measured distributions | #529 |
 | Trim tube dimensions, wall majority, height and rear position, lamp containment, `PIPE_SKIP_*` | choice | Roster gaps, containment in the piece itself and Forza part names | #529 |
