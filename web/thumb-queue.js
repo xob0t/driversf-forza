@@ -238,3 +238,41 @@ export class PersistentThumbCache {
     }
   }
 }
+
+/**
+ * Decode an in-memory `picture.dds` buffer into a WebP/PNG Blob (off-thread via
+ * `decodeDdsToBlob`) and optionally seed `carThumbs` + `thumbCache` with the exact
+ * on-disk `stamp` so returning to the garage is an instant cache hit with zero re-decode.
+ */
+export async function seedThumbFromDds({
+  ddsBuffer,
+  key = null,
+  stamp = null,
+  scope = "default",
+  decodeDdsToBlob,
+  thumbCache = null,
+  carThumbs = null,
+  thumbQueue = null,
+  isStale = () => false,
+  createObjectUrl = (blob) => URL.createObjectURL(blob),
+  revokeObjectUrl = (url) => URL.revokeObjectURL(url),
+}) {
+  const blob = await decodeDdsToBlob(ddsBuffer);
+  if (isStale()) return { blob, garageUrl: null };
+  let garageUrl = null;
+  if (key && stamp) {
+    if (thumbCache) {
+      thumbCache.put(scope, key, stamp, blob).catch(() => {});
+    }
+    if (thumbQueue) {
+      thumbQueue.cancel(key);
+    }
+    if (carThumbs) {
+      garageUrl = createObjectUrl(blob);
+      const prev = carThumbs.get(key);
+      if (prev?.url) revokeObjectUrl(prev.url);
+      carThumbs.set(key, { stamp, url: garageUrl });
+    }
+  }
+  return { blob, garageUrl };
+}

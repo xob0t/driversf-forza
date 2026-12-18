@@ -1074,11 +1074,26 @@ function buildTree(asiCaps, carCount = 36) {{
             "mountSignature(",
             "parseOpfsMetaEntry(",
             "lastOpfsMtimesText",
+            "lastOpfsEntryCount",
+            "pushTransferableBuffer(",
+            "member_names",
             "zipPromise",
         ):
             self.assertIn(needle, worker_text)
         for needle in (
             "workerInitPromises",
+            "WarmWorkerPool",
+            "AsyncWritePipeline",
+            "writeCarFiles",
+            "buildCarDsfcarBlob",
+            "buildMountSignature",
+            "readStoredZipMember",
+            "seedThumbFromDds",
+            "ddsBufferToBlob",
+            "lastPrewarmSig",
+            "unpack_only",
+            "render_preview_png: false",
+            "beforeunload",
             "applyManagerStatusToRoster(finalMgrStatus)",
             "wireRosterSelection",
             "state.lastSelectedKey = null",
@@ -1828,6 +1843,454 @@ function buildView(mode, cars) {{
   assert.deepEqual([...state.selectedKeys].sort(), ["l0", "l1", "l3"]);
   assert.equal(changeCalls, 2);
 }}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_lazy_dsfcar_builder_and_single_member_zip_reader(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        from tests.test_dsfcar import car_sp, dds, manifest, png
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = "forza.fh1.LAZY_Test_12"
+            sp_bytes = car_sp(root / "src.sp", car=1, host=205)
+            pic_bytes = dds()
+            badge_bytes = png(58, 58)
+            plate_bytes = png(98, 34)
+            emblem_bytes = dds()
+            m = manifest(key=key, version=1)
+            m["car"].update(model_id=1, host=205, sha256=dsfcar.sha256(sp_bytes))
+            m["images"] = {
+                "picture": dsfcar.PICTURE,
+                "badge": dsfcar.BADGE,
+                "plate": dsfcar.PLATE,
+                "emblem": dsfcar.EMBLEM,
+            }
+            car_dir = root / "dsfcars" / "cars" / key
+            car_dir.mkdir(parents=True)
+            (car_dir / dsfcar.MANIFEST).write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+            (car_dir / dsfcar.CAR).write_bytes(sp_bytes)
+            (car_dir / dsfcar.PICTURE).write_bytes(pic_bytes)
+            (car_dir / dsfcar.BADGE).write_bytes(badge_bytes)
+            (car_dir / dsfcar.PLATE).write_bytes(plate_bytes)
+            (car_dir / dsfcar.EMBLEM).write_bytes(emblem_bytes)
+
+            out_dsfcar = root / f"{key}.dsfcar"
+            fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+            script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import {{ buildCarDsfcarBlob, readStoredZipMember }} from {json.dumps(fs_bridge_url)};
+
+const carDir = {json.dumps(str(car_dir))};
+const fakeSource = {{
+  async getCarFile(_key, name) {{
+    const p = path.join(carDir, name);
+    if (!fs.existsSync(p)) return null;
+    const buf = fs.readFileSync(p);
+    return new File([buf], name, {{ lastModified: 1700000000000 }});
+  }},
+}};
+
+const blob = await buildCarDsfcarBlob(fakeSource, {json.dumps(key)});
+const zipBytes = new Uint8Array(await blob.arrayBuffer());
+fs.writeFileSync({json.dumps(str(out_dsfcar))}, zipBytes);
+
+// readStoredZipMember reads only picture.dds (and works case-insensitively) without unpacking car.sp
+const picExact = readStoredZipMember(zipBytes, "picture.dds");
+const picUpper = readStoredZipMember(zipBytes, "PICTURE.DDS");
+assert.deepEqual(Buffer.from(picExact), fs.readFileSync(path.join(carDir, "picture.dds")));
+assert.deepEqual(Buffer.from(picUpper), Buffer.from(picExact));
+assert.equal(readStoredZipMember(zipBytes, "missing.dds"), null);
+"""
+            res = subprocess.run(
+                [node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+            # The JS-packed lazy .dsfcar must pass full Python dsfcar.validate()!
+            self.assertEqual(dsfcar.validate(out_dsfcar), [])
+            read_m, read_sp, read_imgs = dsfcar.read(out_dsfcar)
+            self.assertEqual(read_m["key"], key)
+            self.assertEqual(read_sp, sp_bytes)
+            self.assertEqual(read_imgs[dsfcar.PICTURE], pic_bytes)
+            self.assertEqual(read_imgs[dsfcar.BADGE], badge_bytes)
+            self.assertEqual(read_imgs[dsfcar.PLATE], plate_bytes)
+            self.assertEqual(read_imgs[dsfcar.EMBLEM], emblem_bytes)
+
+    def test_warm_worker_pool_lifecycle_and_mount_signature(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ WarmWorkerPool, buildMountSignature }} from {json.dumps(fs_bridge_url)};
+
+// Fake timer harness for deterministic idle-reaper testing
+let nextTimerId = 1;
+const timers = new Map();
+const fakeSetTimeout = (fn, ms) => {{
+  const id = nextTimerId++;
+  timers.set(id, {{ fn, ms }});
+  return id;
+}};
+const fakeClearTimeout = (id) => {{
+  timers.delete(id);
+}};
+
+let spawned = 0;
+const makeWorker = (slotIndex) => ({{
+  id: ++spawned,
+  slotIndex,
+  terminated: false,
+  crashed: false,
+  onProgress: () => {{}},
+  terminate() {{ this.terminated = true; }},
+}});
+
+const pool = new WarmWorkerPool({{
+  createWorker: makeWorker,
+  idleTimeoutMs: 180_000,
+  setTimeoutFn: fakeSetTimeout,
+  clearTimeoutFn: fakeClearTimeout,
+}});
+
+// 1. First acquire spawns 2 extra workers
+const b1 = pool.acquire(2);
+assert.equal(b1.reusedCount, 0);
+assert.equal(b1.spawnedCount, 2);
+assert.equal(b1.workers.length, 2);
+assert.equal(timers.size, 0);
+
+// 2. Release keeps workers warm, clears onProgress, and schedules idle reaper (180s)
+pool.release();
+assert.equal(pool.size, 2);
+assert.equal(b1.workers[0].onProgress, null);
+assert.equal(timers.size, 1);
+assert.equal([...timers.values()][0].ms, 180_000);
+
+// 3. Repeat build cancels idle timer and reuses both warm workers (0 spawns!)
+const b2 = pool.acquire(2);
+assert.equal(timers.size, 0);
+assert.equal(b2.reusedCount, 2);
+assert.equal(b2.spawnedCount, 0);
+assert.equal(b2.workers[0], b1.workers[0]);
+assert.equal(b2.workers[1], b1.workers[1]);
+
+// 4. Lowering worker count while in-use defers trim until release()
+pool.trimTo(1);
+assert.equal(pool.size, 2);
+assert.equal(b2.workers[1].terminated, false);
+pool.release();
+assert.equal(pool.size, 1);
+assert.equal(b2.workers[0].terminated, false);
+assert.equal(b2.workers[1].terminated, true);
+
+// 5. Acquiring 3 workers reuses the 1 warm worker and spawns 2 new ones
+const b3 = pool.acquire(3);
+assert.equal(b3.reusedCount, 1);
+assert.equal(b3.spawnedCount, 2);
+assert.equal(b3.workers[0], b1.workers[0]);
+
+// 6. Crash/eviction removes dead worker so it is never reused
+b3.workers[1].crashed = true;
+pool.evict(b3.workers[1]);
+assert.equal(b3.workers[1].terminated, true);
+assert.equal(pool.size, 2);
+pool.release();
+assert.equal(pool.size, 2);
+
+// 7. Lowering worker count while idle terminates excess immediately
+pool.trimTo(1);
+assert.equal(pool.size, 1);
+assert.equal(b3.workers[2].terminated, true);
+
+// 8. Idle timeout reaper fires and terminates remaining warm worker
+assert.equal(timers.size, 1);
+const reaper = [...timers.values()][0];
+timers.clear();
+reaper.fn();
+assert.equal(pool.size, 0);
+assert.equal(b3.workers[0].terminated, true);
+
+// 9. terminateAll() deterministically tears down workers and cancels idle timer
+const b4 = pool.acquire(2);
+pool.release();
+assert.equal(pool.size, 2);
+assert.equal(timers.size, 1);
+pool.terminateAll();
+assert.equal(pool.size, 0);
+assert.equal(timers.size, 0);
+assert.ok(b4.workers.every((w) => w.terminated));
+
+// 10. buildMountSignature is order-independent for gameFiles, order-sensitive for forzaFiles
+const fA = {{ name: "a.sp", size: 10, lastModified: 100 }};
+const fB = {{ name: "b.sp", size: 20, lastModified: 200 }};
+const iso1 = {{ file: {{ name: "FH1.iso", size: 500, lastModified: 300 }} }};
+const iso2 = {{ file: {{ name: "FM4.iso", size: 600, lastModified: 400 }} }};
+assert.equal(
+  buildMountSignature([{{ path: "Install/a.sp", file: fA }}, {{ path: "Install/b.sp", file: fB }}], [iso1, iso2]),
+  buildMountSignature([{{ path: "Install/b.sp", file: fB }}, {{ path: "Install/a.sp", file: fA }}], [iso1, iso2]),
+);
+assert.notEqual(
+  buildMountSignature([{{ path: "Install/a.sp", file: fA }}], [iso1, iso2]),
+  buildMountSignature([{{ path: "Install/a.sp", file: fA }}], [iso2, iso1]),
+);
+assert.notEqual(
+  buildMountSignature([{{ path: "Install/a.sp", file: fA }}], [iso1]),
+  buildMountSignature([{{ path: "Install/a.sp", file: {{ ...fA, lastModified: 101 }} }}], [iso1]),
+);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_parallel_write_car_files_and_async_write_pipeline(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ AsyncWritePipeline, DirectoryGameSource, FileListGameSource }} from {json.dumps(fs_bridge_url)};
+
+// --- 1. DirectoryGameSource.writeCarFiles parallel writes, handle reuse, pictureStamp, stale recovery ---
+{{
+  const writeTracker = {{ inFlight: 0, maxInFlight: 0 }};
+  const rootCounters = {{ dirLookups: 0 }};
+  const carsCounters = {{ dirLookups: 0 }};
+
+  function makeFileHandle(name, mtime = 1700000001234) {{
+    let data = new Uint8Array();
+    return {{
+      kind: "file",
+      name,
+      async getFile() {{ return new File([data], name, {{ lastModified: mtime }}); }},
+      async createWritable() {{
+        return {{
+          async write(next) {{
+            writeTracker.inFlight++;
+            if (writeTracker.inFlight > writeTracker.maxInFlight) writeTracker.maxInFlight = writeTracker.inFlight;
+            await new Promise((r) => setTimeout(r, 5));
+            data = typeof next === "string" ? new TextEncoder().encode(next) : new Uint8Array(next);
+            writeTracker.inFlight--;
+          }},
+          async close() {{}},
+        }};
+      }},
+    }};
+  }}
+
+  function makeDirHandle(name, initial = {{}}, counters = {{ dirLookups: 0 }}) {{
+    const map = new Map(Object.entries(initial));
+    let stale = false;
+    return {{
+      kind: "directory",
+      name,
+      _map: map,
+      _markStale() {{ stale = true; }},
+      async getFileHandle(childName, opts = {{}}) {{
+        if (stale) throw new DOMException("stale", "NotFoundError");
+        let h = map.get(childName);
+        if (!h && opts.create) {{
+          h = makeFileHandle(childName);
+          map.set(childName, h);
+        }}
+        if (!h || h.kind !== "file") throw new DOMException("not found", "NotFoundError");
+        return h;
+      }},
+      async getDirectoryHandle(childName, opts = {{}}) {{
+        counters.dirLookups++;
+        if (stale) throw new DOMException("stale", "NotFoundError");
+        let h = map.get(childName);
+        if (!h && opts.create) {{
+          h = makeDirHandle(childName, {{}}, counters);
+          map.set(childName, h);
+        }}
+        if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+        return h;
+      }},
+      async *entries() {{
+        if (stale) throw new DOMException("stale", "NotFoundError");
+        for (const [k, v] of map.entries()) yield [k, v];
+      }},
+    }};
+  }}
+
+  const carsDir = makeDirHandle("cars", {{}}, carsCounters);
+  const root = makeDirHandle(
+    "DSF",
+    {{ dsfcars: makeDirHandle("dsfcars", {{ cars: carsDir }}, rootCounters) }},
+    rootCounters,
+  );
+  const src = new DirectoryGameSource(root, "readwrite");
+
+  const members = new Map([
+    ["car.json", new TextEncoder().encode('{{"key":"forza.fh1.CAR_1"}}')],
+    ["car.sp", new Uint8Array([1, 2, 3, 4, 5])],
+    ["picture.dds", new Uint8Array(128)],
+    ["badge.png", new Uint8Array([9, 8])],
+    ["plate.png", new Uint8Array([7, 6])],
+    ["emblem.dds", new Uint8Array(64)],
+  ]);
+
+  const res1 = await src.writeCarFiles("forza.fh1.CAR_1", members);
+  assert.ok(writeTracker.maxInFlight > 1, `expected parallel writes, got maxInFlight=${{writeTracker.maxInFlight}}`);
+  assert.equal(res1.pictureStamp, "128:1700000001234");
+  const rootAfterFirst = rootCounters.dirLookups;
+  const carsAfterFirst = carsCounters.dirLookups;
+
+  // Second write to same car hits cached directory handle (0 root/cars lookups)
+  const res2 = await src.writeCarFiles("forza.fh1.CAR_1", members);
+  assert.equal(res2.pictureStamp, "128:1700000001234");
+  assert.equal(rootCounters.dirLookups, rootAfterFirst);
+  assert.equal(carsCounters.dirLookups, carsAfterFirst);
+
+  // Stale cached car handle recovers once cleanly
+  const oldCarDir = carsDir._map.get("forza.fh1.CAR_1");
+  oldCarDir._markStale();
+  carsDir._map.set("forza.fh1.CAR_1", makeDirHandle("forza.fh1.CAR_1"));
+  const res3 = await src.writeCarFiles("forza.fh1.CAR_1", members);
+  assert.equal(res3.pictureStamp, "128:1700000001234");
+
+  // Read-only FileListGameSource refuses writeCarFiles
+  const ro = new FileListGameSource([]);
+  await assert.rejects(() => ro.writeCarFiles("forza.fh1.CAR_1", members), /read-only/i);
+}}
+
+// --- 2. AsyncWritePipeline concurrency, backpressure, error isolation, and clean drain ---
+{{
+  const pipe = new AsyncWritePipeline({{ concurrency: 2, maxPending: 3 }});
+  let active = 0;
+  let maxActive = 0;
+  const completed = [];
+  const gates = [];
+
+  const mkTask = (id, shouldThrow = false) => async () => {{
+    active++;
+    if (active > maxActive) maxActive = active;
+    await new Promise((resolve) => gates.push(resolve));
+    active--;
+    if (shouldThrow) throw new Error(`fail-${{id}}`);
+    completed.push(id);
+  }};
+
+  // First 3 enqueues return immediately (2 active + 1 queued == maxPending 3)
+  await pipe.enqueue(mkTask(1));
+  await pipe.enqueue(mkTask(2, true)); // error inside task must not stall pipeline or drain
+  await pipe.enqueue(mkTask(3));
+  assert.equal(pipe.pendingCount, 3);
+  assert.equal(maxActive, 2);
+
+  // 4th enqueue blocks on backpressure until one task finishes
+  let fourthAccepted = false;
+  const fourthPromise = pipe.enqueue(mkTask(4)).then(() => {{ fourthAccepted = true; }});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fourthAccepted, false);
+
+  // Release task 1 -> task 3 starts, task 4 is accepted into queue
+  gates.shift()();
+  await fourthPromise;
+  assert.equal(fourthAccepted, true);
+  assert.equal(maxActive, 2);
+
+  // Start drain() and release remaining gates
+  let drained = false;
+  const drainPromise = pipe.drain().then(() => {{ drained = true; }});
+  assert.equal(drained, false);
+  while (gates.length > 0 || !drained) {{
+    while (gates.length > 0) gates.shift()();
+    await new Promise((r) => setTimeout(r, 5));
+  }}
+  await drainPromise;
+  assert.equal(pipe.pendingCount, 0);
+  assert.deepEqual(completed.sort(), [1, 3, 4]);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_seed_thumb_from_dds_populates_car_thumbs_and_cache(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        queue_url = (REPO / "web" / "thumb-queue.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ PersistentThumbCache, ViewportThumbQueue, seedThumbFromDds }} from {json.dumps(queue_url)};
+
+const buckets = new Map();
+const fakeCaches = {{
+  async open(name) {{
+    if (!buckets.has(name)) buckets.set(name, new Map());
+    const map = buckets.get(name);
+    return {{
+      async match(url) {{ return map.get(url) ?? undefined; }},
+      async put(url, res) {{ map.set(url, res); }},
+      async delete(url) {{ return map.delete(url); }},
+    }};
+  }},
+  async delete(name) {{ return buckets.delete(name); }},
+}};
+
+const thumbCache = new PersistentThumbCache({{ cachesApi: fakeCaches, origin: "https://example.test" }});
+const thumbQueue = new ViewportThumbQueue({{ concurrency: 1, load: () => new Promise(() => {{}}) }});
+const carThumbs = new Map([["forza.fh1.CAR_1", {{ stamp: "old", url: "blob:old" }}]]);
+const revoked = [];
+let urlSeq = 0;
+
+thumbQueue.visibleQueue.add("forza.fh1.CAR_1");
+const fakeWebp = new Blob([new Uint8Array([82, 73, 70, 70])], {{ type: "image/webp" }});
+
+const out = await seedThumbFromDds({{
+  ddsBuffer: new ArrayBuffer(16),
+  key: "forza.fh1.CAR_1",
+  stamp: "131200:1700000001234",
+  scope: "readwrite:DSF",
+  decodeDdsToBlob: async () => fakeWebp,
+  thumbCache,
+  carThumbs,
+  thumbQueue,
+  createObjectUrl: () => `blob:new-${{++urlSeq}}`,
+  revokeObjectUrl: (u) => revoked.push(u),
+}});
+
+assert.equal(out.blob, fakeWebp);
+assert.equal(out.garageUrl, "blob:new-1");
+assert.deepEqual(revoked, ["blob:old"]);
+assert.equal(thumbQueue.visibleQueue.has("forza.fh1.CAR_1"), false);
+assert.deepEqual(carThumbs.get("forza.fh1.CAR_1"), {{
+  stamp: "131200:1700000001234",
+  url: "blob:new-1",
+}});
+
+// PersistentThumbCache was seeded under the exact stamp -> instant cache hit with zero re-decode!
+await new Promise((r) => setTimeout(r, 5));
+const hit = await thumbCache.get("readwrite:DSF", "forza.fh1.CAR_1", "131200:1700000001234");
+assert.ok(hit);
+assert.equal(hit.type, "image/webp");
+assert.deepEqual(Array.from(new Uint8Array(await hit.arrayBuffer())), [82, 73, 70, 70]);
+
+// Stale guard skips mutating carThumbs/thumbCache if workspace switched mid-decode
+const staleOut = await seedThumbFromDds({{
+  ddsBuffer: new ArrayBuffer(16),
+  key: "forza.fh1.CAR_2",
+  stamp: "131200:999",
+  scope: "readwrite:DSF",
+  decodeDdsToBlob: async () => fakeWebp,
+  thumbCache,
+  carThumbs,
+  thumbQueue,
+  isStale: () => true,
+  createObjectUrl: () => `blob:new-${{++urlSeq}}`,
+  revokeObjectUrl: (u) => revoked.push(u),
+}});
+assert.equal(staleOut.garageUrl, null);
+assert.equal(carThumbs.has("forza.fh1.CAR_2"), false);
+assert.equal(await thumbCache.get("readwrite:DSF", "forza.fh1.CAR_2", "131200:999"), null);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import traceback
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -900,8 +901,9 @@ def _render_car_images(
     isos: list[Path],
     *,
     render_picture: bool,
+    render_preview_png: bool = True,
 ) -> tuple[dict[str, str | int | None], str, dict[str, bytes], bytes | None]:
-    """Render badge, plate, emblem, and garage picture DDS + preview PNG for one car."""
+    """Render badge, plate, emblem, and garage picture DDS (+ optional preview PNG) for one car."""
     from dsfforza.build import dsfcar
     from dsfforza.formats import xds
     from dsfforza.game import gui_assets
@@ -951,23 +953,55 @@ def _render_car_images(
         rendered = gui_assets.render_car((dsf, chunk_path), entry["spool_id"])
         picture = gui_assets.compose_picture(rendered, pic_badge, pic_plate, backdrop)
         images[dsfcar.PICTURE] = gui_assets.picture_dds(picture, template)
-        preview_png = xds.png_bytes(picture.w, picture.h, gui_assets.preview_rgba(picture))
+        if render_preview_png:
+            preview_png = xds.png_bytes(picture.w, picture.h, gui_assets.preview_rgba(picture))
 
     return t, group, images, preview_png
 
 
-def _pack_single_dsfcar(
+def _validate_car_members(manifest: dict[str, Any], car_sp: bytes, members: dict[str, bytes]) -> list[str]:
+    """Validate finalized manifest and in-memory package members with full `dsfcar.validate` parity."""
+    from dsfforza.build import dsfcar
+
+    out = [f"unexpected member {n!r}" for n in members if n not in dsfcar.MEMBERS]
+    if dsfcar.MANIFEST not in members or dsfcar.CAR not in members:
+        return [*out, f"{dsfcar.MANIFEST} and {dsfcar.CAR} are required"]
+    out += dsfcar.manifest_problems(manifest)
+    car = manifest.get("car")
+    if isinstance(car, dict):
+        mid = car.get("model_id") if dsfcar._is_int(car.get("model_id")) else None
+        host = car.get("host") if dsfcar._is_int(car.get("host")) else None
+        out += dsfcar.car_sp_problems(car_sp, mid, host)
+    out += dsfcar._lamp_shader_problems(car_sp, manifest.get("requires"), include_retired=not isinstance(car, dict))
+    images = manifest.get("images", {})
+    listed = set(images.values()) if isinstance(images, dict) else set()
+    out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in members]
+    out += [
+        f"{m} is in the zip but not in images"
+        for m in dsfcar.IMAGE_MEMBERS.values()
+        if m in members and m not in listed
+    ]
+    for member in (dsfcar.BADGE, dsfcar.PLATE):
+        if member in members:
+            out += dsfcar._glyph_problems(member, members[member])
+    if dsfcar.PICTURE in members:
+        out += dsfcar._picture_problems(members[dsfcar.PICTURE])
+    if dsfcar.EMBLEM in members:
+        out += dsfcar.emblem_problems(members[dsfcar.EMBLEM])
+    return out
+
+
+def _assemble_car_package(
     entry: dict[str, Any],
     t: dict[str, Any],
     group: str,
     car_sp: bytes,
     images: dict[str, bytes],
-    out_path: Path,
     *,
     version: int,
     builder: str | None,
-) -> tuple[dict[str, Any], bytes]:
-    """Assemble, write, validate, and return `(manifest, dsfcar_bytes)`."""
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Build, finalize, validate, and return `(manifest, members)` without ZIP packing."""
     from dsfforza.build import dsfcar
 
     requires = list(dsfcar.PIPELINE_REQUIRES)
@@ -988,7 +1022,7 @@ def _pack_single_dsfcar(
         "version": version,
         "car": {
             "file": dsfcar.CAR,
-            "sha256": "",
+            "sha256": dsfcar.sha256(car_sp),
             "model_id": entry["spool_id"],
             "host": entry["host"],
         },
@@ -1001,6 +1035,7 @@ def _pack_single_dsfcar(
             "maker_group": group,
         },
         "garage": {k.lower(): v for k, v in bars.items() if k.lower() in dsfcar.GARAGE_KEYS},
+        "images": {k: v for k, v in dsfcar.IMAGE_MEMBERS.items() if v in images},
         "requires": requires,
         "source": source_info,
     }
@@ -1008,17 +1043,64 @@ def _pack_single_dsfcar(
     if isinstance(sound_host, int) and not isinstance(sound_host, bool):
         manifest["car"]["sound_host"] = sound_host
 
-    dsfcar.write(out_path, manifest, car_sp, images)
-    problems = dsfcar.validate(out_path)
+    # Deep-copy through JSON round-trip identically to dsfcar.write() so serialized car.json matches byte-for-byte.
+    final_manifest = json.loads(json.dumps(manifest))
+    manifest_bytes = (json.dumps(final_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    members: dict[str, bytes] = {
+        dsfcar.MANIFEST: manifest_bytes,
+        dsfcar.CAR: car_sp,
+    }
+    for name in sorted(images):
+        members[name] = images[name]
+
+    problems = _validate_car_members(final_manifest, car_sp, members)
     if problems:
         raise ValueError(f"packed .dsfcar failed validation: {'; '.join(problems)}")
-    # Re-read finalized manifest (with car.sha256 and images populated by dsfcar.write).
-    final_manifest, _, _ = dsfcar.read(out_path)
-    return final_manifest, out_path.read_bytes()
+    return final_manifest, members
+
+
+def _pack_single_dsfcar(
+    entry: dict[str, Any],
+    t: dict[str, Any],
+    group: str,
+    car_sp: bytes,
+    images: dict[str, bytes],
+    out_path: Path | None,
+    *,
+    version: int,
+    builder: str | None,
+) -> tuple[dict[str, Any], bytes]:
+    """Assemble, validate, pack into a stored `.dsfcar` ZIP, and return `(manifest, dsfcar_bytes)`."""
+    final_manifest, members = _assemble_car_package(
+        entry,
+        t,
+        group,
+        car_sp,
+        images,
+        version=version,
+        builder=builder,
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    dsfcar_bytes = buf.getvalue()
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(dsfcar_bytes)
+    return final_manifest, dsfcar_bytes
 
 
 def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
-    """Convert one car, render its garage picture & glyphs, and pack a valid `.dsfcar`."""
+    """Convert one car, render its garage picture & glyphs, and assemble a valid `.dsfcar`.
+
+    When `job_dict["unpack_only"]` is true, skips ZIP packing and returns the validated member
+    bytes dict in `"members"` (with `"dsfcar_bytes": None` and `"dsfcar_size"` set to the sum of
+    member sizes) for direct writable-folder installation without pack -> unpack overhead.
+    When `job_dict["render_preview_png"]` is false, skips redundant Pillow PNG encoding of the
+    garage picture when `picture.dds` is already produced.
+    """
     from dsfforza.build import builder_version, car_package, dsfcar, port_batch
 
     started = time.time()
@@ -1034,6 +1116,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     spool_id = int(job_dict.get("spool_id", 1))
     version = int(job_dict.get("version", 1))
     render_picture = bool(job_dict.get("render_picture", True))
+    render_preview_png = bool(job_dict.get("render_preview_png", True))
+    unpack_only = bool(job_dict.get("unpack_only", False))
 
     configure_runtime(game_dir, cache_dir)
     classified_isos, packages, _, _, _ = classify_forza_files([*isos, *dlc_paths])
@@ -1078,6 +1162,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                     "media": media,
                     "game": game,
                     "dsfcar_bytes": None,
+                    "dsfcar_size": 0,
+                    "members": None,
                     "picture_png_bytes": None,
                     "manifest": None,
                     "report": report,
@@ -1091,19 +1177,40 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 entry["batch_fallback"] = fallback
             _, car_sp = car_package.make_bytes(chunk_path, None, entry["host"], dsf)
             t, group, images, preview_png = _render_car_images(
-                entry, dsf, chunk_path, game_dir, isos, render_picture=render_picture
-            )
-            pkg_path = work_dir / f"{key}{dsfcar.SUFFIX}"
-            manifest, dsfcar_bytes = _pack_single_dsfcar(
                 entry,
-                t,
-                group,
-                car_sp,
-                images,
-                pkg_path,
-                version=version,
-                builder=resolved_builder,
+                dsf,
+                chunk_path,
+                game_dir,
+                isos,
+                render_picture=render_picture,
+                render_preview_png=render_preview_png,
             )
+            dsfcar_bytes: bytes | None = None
+            members: dict[str, bytes] | None = None
+            if unpack_only:
+                manifest, members = _assemble_car_package(
+                    entry,
+                    t,
+                    group,
+                    car_sp,
+                    images,
+                    version=version,
+                    builder=resolved_builder,
+                )
+                dsfcar_size = sum(len(v) for v in members.values())
+            else:
+                manifest, dsfcar_bytes = _pack_single_dsfcar(
+                    entry,
+                    t,
+                    group,
+                    car_sp,
+                    images,
+                    None,
+                    version=version,
+                    builder=resolved_builder,
+                )
+                dsfcar_size = len(dsfcar_bytes)
+
             if job_dict.get("check_plugin"):
                 from dsfforza.build import car_manager
 
@@ -1118,6 +1225,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 "display": manifest["names"]["display"],
                 "builder": resolved_builder,
                 "dsfcar_bytes": dsfcar_bytes,
+                "dsfcar_size": dsfcar_size,
+                "members": members,
                 "picture_png_bytes": preview_png,
                 "manifest": manifest,
                 "report": report,
@@ -1132,6 +1241,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 "media": media,
                 "game": game,
                 "dsfcar_bytes": None,
+                "dsfcar_size": 0,
+                "members": None,
                 "picture_png_bytes": None,
                 "manifest": None,
                 "report": None,

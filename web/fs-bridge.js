@@ -270,6 +270,7 @@ export class DirectoryGameSource {
     this.name = rootHandle.name;
     this._carsDirHandle = null;
     this._carsDirPromise = null;
+    this._carsDirEnsurePromise = null;
     this._carDirHandles = new Map();
   }
 
@@ -284,6 +285,7 @@ export class DirectoryGameSource {
     }
     this._carsDirHandle = null;
     this._carsDirPromise = null;
+    this._carsDirEnsurePromise = null;
     this._carDirHandles.clear();
   }
 
@@ -386,6 +388,87 @@ export class DirectoryGameSource {
       await writable.write(data);
     } finally {
       await writable.close();
+    }
+  }
+
+  async _ensureCarsDir() {
+    if (this._carsDirHandle) return this._carsDirHandle;
+    if (!this._carsDirEnsurePromise) {
+      this._carsDirEnsurePromise = ensureDir(this.rootHandle, ["dsfcars", "cars"])
+        .then((dir) => {
+          this._carsDirHandle = dir;
+          return dir;
+        })
+        .finally(() => {
+          this._carsDirEnsurePromise = null;
+        });
+    }
+    return this._carsDirEnsurePromise;
+  }
+
+  async _ensureCarDir(key) {
+    const lowKey = String(key).toLowerCase();
+    const cached = this._carDirHandles.get(lowKey);
+    if (cached) return cached;
+    const carsDir = await this._ensureCarsDir();
+    const existing = await findChildCaseInsensitive(carsDir, key, "directory");
+    const carDir = existing ?? (await carsDir.getDirectoryHandle(key, { create: true }));
+    this._carDirHandles.set(lowKey, carDir);
+    return carDir;
+  }
+
+  /**
+   * Write all files for one car (`dsfcars/cars/<key>/<name>`) concurrently into the cached
+   * car directory handle. Returns `{ pictureStamp }` (`"<size>:<lastModified>"`) for the
+   * written `picture.dds` when present so thumbnail caches can be seeded immediately.
+   */
+  async writeCarFiles(key, entries) {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const list = entries instanceof Map ? Array.from(entries.entries()) : Array.from(entries || []);
+    const lowKey = String(key).toLowerCase();
+    const usedCache = this._carDirHandles.has(lowKey) || Boolean(this._carsDirHandle);
+
+    const writeAll = async (carDir) => {
+      let pictureHandle = null;
+      await Promise.all(
+        list.map(async ([fileName, data]) => {
+          const handle = await carDir.getFileHandle(fileName, { create: true });
+          const writable = await handle.createWritable();
+          try {
+            await writable.write(data);
+          } finally {
+            await writable.close();
+          }
+          if (String(fileName).toLowerCase() === CAR_PICTURE_FILE) {
+            pictureHandle = handle;
+          }
+        }),
+      );
+      let pictureStamp = null;
+      if (pictureHandle) {
+        try {
+          const f = await pictureHandle.getFile();
+          pictureStamp = `${f.size}:${f.lastModified}`;
+        } catch {
+          pictureStamp = null;
+        }
+      }
+      return { pictureStamp };
+    };
+
+    try {
+      const carDir = await this._ensureCarDir(key);
+      return await writeAll(carDir);
+    } catch (err) {
+      if (usedCache && (err?.name === "NotFoundError" || err?.name === "InvalidStateError")) {
+        this.invalidateCarHandleCache(key);
+        this._carsDirHandle = null;
+        const carDir = await this._ensureCarDir(key);
+        return await writeAll(carDir);
+      }
+      throw err;
     }
   }
 
@@ -655,6 +738,10 @@ export class FileListGameSource {
   }
 
   async writeFile() {
+    throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
+  }
+
+  async writeCarFiles() {
     throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
   }
 
@@ -1023,6 +1110,317 @@ export function readStoredZip(input) {
     members.set(name, bytes.slice(dataStart, dataStart + compSize));
   }
   return members;
+}
+
+/**
+ * Extract a single member from an uncompressed (ZIP_STORED) archive without copying other
+ * members (e.g. reading `picture.dds` from a `.dsfcar` without touching the 6 MiB `car.sp`).
+ */
+export function readStoredZipMember(input, memberName) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+  const targetLow = String(memberName).toLowerCase();
+
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.byteLength - 65557);
+  for (let pos = bytes.byteLength - 22; pos >= minPos; pos--) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      eocd = pos;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Not a valid ZIP file (missing EOCD)");
+
+  const totalEntries = view.getUint16(eocd + 10, true);
+  let cdPos = view.getUint32(eocd + 16, true);
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (view.getUint32(cdPos, true) !== 0x02014b50) {
+      throw new Error("Corrupt ZIP central directory header");
+    }
+    const method = view.getUint16(cdPos + 10, true);
+    const compSize = view.getUint32(cdPos + 20, true);
+    const nameLen = view.getUint16(cdPos + 28, true);
+    const extraLen = view.getUint16(cdPos + 30, true);
+    const commentLen = view.getUint16(cdPos + 32, true);
+    const localOffset = view.getUint32(cdPos + 42, true);
+    const name = decoder.decode(bytes.subarray(cdPos + 46, cdPos + 46 + nameLen));
+    cdPos += 46 + nameLen + extraLen + commentLen;
+
+    if (name !== memberName && name.toLowerCase() !== targetLow) continue;
+    if (method !== 0) {
+      throw new Error(`ZIP member ${name} uses compression method ${method} (expected stored=0)`);
+    }
+    if (view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error(`Corrupt local header for ${name}`);
+    }
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    return bytes.slice(dataStart, dataStart + compSize);
+  }
+  return null;
+}
+
+/**
+ * Lazily pack an installed car directory (`dsfcars/cars/<key>/`) into a stored `.dsfcar`
+ * ZIP Blob on demand so writable builds do not pin ~6 MiB per car in JS RAM.
+ */
+export async function buildCarDsfcarBlob(gameSource, key, memberNames = null) {
+  if (!gameSource) throw new Error("No game folder is open");
+  const readFile = (name) =>
+    typeof gameSource.getCarFile === "function"
+      ? gameSource.getCarFile(key, name)
+      : gameSource.getFile(`dsfcars/cars/${key}/${name}`);
+
+  let names = Array.isArray(memberNames) && memberNames.length ? [...memberNames] : null;
+  let manifestBytes = null;
+  if (!names) {
+    const manifestFile = await readFile(CAR_MANIFEST_FILE);
+    if (!manifestFile) throw new Error(`Missing ${CAR_MANIFEST_FILE} for ${key}`);
+    manifestBytes = new Uint8Array(await manifestFile.arrayBuffer());
+    const manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    const imgNames = Object.values(manifest?.images || {}).sort();
+    names = [CAR_MANIFEST_FILE, "car.sp", ...imgNames];
+  }
+
+  const loaded = await Promise.all(
+    names.map(async (name) => {
+      if (name === CAR_MANIFEST_FILE && manifestBytes) {
+        return { path: name, data: manifestBytes };
+      }
+      const f = await readFile(name);
+      if (!f) throw new Error(`Missing ${name} for ${key}`);
+      return { path: name, data: new Uint8Array(await f.arrayBuffer()) };
+    }),
+  );
+  return buildStoredZipBlob(loaded);
+}
+
+/**
+ * Compute a deterministic mount signature for `(gameFiles, forzaFiles)` matching `worker.js`.
+ */
+export function buildMountSignature(gameFiles, forzaFiles) {
+  const gParts = (gameFiles || [])
+    .map((item) => {
+      const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
+      const f = item.file;
+      return `${clean}|${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+    })
+    .sort();
+  const fParts = (forzaFiles || []).map((item) => {
+    const f = item.file || item;
+    return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+  });
+  return `${gParts.join("\n")}\0${fParts.join("\n")}`;
+}
+
+/**
+ * Bounded async write pipeline so Pyodide conversion workers hand off disk writes and
+ * immediately pull the next car while keeping in-flight write RAM tightly capped.
+ */
+export class AsyncWritePipeline {
+  constructor({ concurrency = 2, maxPending = 4 } = {}) {
+    this.concurrency = Math.max(1, concurrency);
+    this.maxPending = Math.max(this.concurrency, maxPending);
+    this.active = 0;
+    this.queue = [];
+    this.spaceWaiters = [];
+    this.drainWaiters = [];
+  }
+
+  get pendingCount() {
+    return this.active + this.queue.length;
+  }
+
+  async enqueue(taskFn) {
+    while (this.pendingCount >= this.maxPending) {
+      await new Promise((resolve) => this.spaceWaiters.push(resolve));
+    }
+    this.queue.push(taskFn);
+    this._pump();
+  }
+
+  _pump() {
+    while (this.active < this.concurrency && this.queue.length > 0) {
+      const taskFn = this.queue.shift();
+      this.active++;
+      Promise.resolve()
+        .then(() => taskFn())
+        .catch(() => {})
+        .finally(() => {
+          this.active--;
+          if (this.pendingCount < this.maxPending && this.spaceWaiters.length > 0) {
+            const wake = this.spaceWaiters.shift();
+            wake();
+          }
+          this._pump();
+          if (this.active === 0 && this.queue.length === 0 && this.drainWaiters.length > 0) {
+            const waiters = this.drainWaiters.splice(0);
+            for (const resolve of waiters) resolve();
+          }
+        });
+    }
+  }
+
+  async drain() {
+    if (this.active === 0 && this.queue.length === 0) return;
+    await new Promise((resolve) => this.drainWaiters.push(resolve));
+  }
+}
+
+/**
+ * Reusable warm pool for extra Pyodide build workers (slots 1..N-1) with idle timeout
+ * reaping and deterministic teardown on reset, page unload, crash, or count reduction.
+ */
+export class WarmWorkerPool {
+  constructor({
+    createWorker,
+    idleTimeoutMs = 180_000,
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
+  }) {
+    if (typeof createWorker !== "function") {
+      throw new TypeError("WarmWorkerPool requires a createWorker callback");
+    }
+    this.createWorker = createWorker;
+    this.idleTimeoutMs = Math.max(0, idleTimeoutMs);
+    this._setTimeout = setTimeoutFn;
+    this._clearTimeout = clearTimeoutFn;
+    this.workers = [];
+    this.inUse = false;
+    this.idleTimer = null;
+    this.maxIdleWorkers = null;
+  }
+
+  get size() {
+    return this.workers.length;
+  }
+
+  _clearIdleTimer() {
+    if (this.idleTimer !== null) {
+      this._clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  _pruneDead() {
+    this.workers = this.workers.filter((w) => w && !w.crashed && !w.terminated);
+  }
+
+  _scheduleIdleReap() {
+    this._clearIdleTimer();
+    if (this.inUse || this.workers.length === 0 || this.idleTimeoutMs <= 0) return;
+    this.idleTimer = this._setTimeout(() => {
+      this.idleTimer = null;
+      if (!this.inUse) {
+        this.terminateAll();
+      }
+    }, this.idleTimeoutMs);
+  }
+
+  /**
+   * Acquire `neededCount` extra workers (reusing live warm ones and spawning the rest).
+   * Returns `{ workers, reusedCount, spawnedCount }`.
+   */
+  acquire(neededCount) {
+    this._clearIdleTimer();
+    this._pruneDead();
+    this.inUse = true;
+    this.maxIdleWorkers = null;
+
+    const target = Math.max(0, neededCount | 0);
+    const reusedCount = Math.min(this.workers.length, target);
+    let spawnedCount = 0;
+    while (this.workers.length < target) {
+      const slotIndex = this.workers.length + 1;
+      const w = this.createWorker(slotIndex);
+      this.workers.push(w);
+      spawnedCount++;
+    }
+    return {
+      workers: this.workers.slice(0, target),
+      reusedCount,
+      spawnedCount,
+    };
+  }
+
+  /**
+   * Release workers after a build finishes, pruning crashed/terminated workers, honoring
+   * any pending lower count trim, and starting the idle reaper timer.
+   */
+  release() {
+    this.inUse = false;
+    this._pruneDead();
+    for (const w of this.workers) {
+      if (typeof w.onProgress === "function") w.onProgress = null;
+    }
+    if (this.maxIdleWorkers !== null) {
+      const limit = this.maxIdleWorkers;
+      this.maxIdleWorkers = null;
+      this.trimTo(limit);
+    }
+    this._scheduleIdleReap();
+  }
+
+  /**
+   * Immediately evict and terminate a single worker (e.g. after crash or init failure).
+   */
+  evict(worker) {
+    const idx = this.workers.indexOf(worker);
+    if (idx !== -1) this.workers.splice(idx, 1);
+    try {
+      worker?.terminate?.();
+    } catch {
+      // Ignore.
+    }
+    if (!this.inUse && this.workers.length === 0) {
+      this._clearIdleTimer();
+    }
+  }
+
+  /**
+   * Lower the warm pool cap (e.g. when the user lowers the worker count selector).
+   * Excess idle workers are terminated immediately; if a build is active, trimming is
+   * applied as soon as `release()` runs.
+   */
+  trimTo(maxCount) {
+    const cap = Math.max(0, maxCount | 0);
+    if (this.inUse) {
+      this.maxIdleWorkers = cap;
+      return;
+    }
+    this._pruneDead();
+    while (this.workers.length > cap) {
+      const w = this.workers.pop();
+      try {
+        w?.terminate?.();
+      } catch {
+        // Ignore.
+      }
+    }
+    if (this.workers.length === 0) {
+      this._clearIdleTimer();
+    }
+  }
+
+  /**
+   * Deterministically terminate every worker in the pool and cancel the idle timer.
+   */
+  terminateAll() {
+    this._clearIdleTimer();
+    this.inUse = false;
+    this.maxIdleWorkers = null;
+    const doomed = this.workers.splice(0);
+    for (const w of doomed) {
+      try {
+        w?.terminate?.();
+      } catch {
+        // Ignore.
+      }
+    }
+  }
 }
 
 /**
