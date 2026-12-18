@@ -12,8 +12,8 @@ from dsfforza import _accel
 from dsfforza.convert import _geom, cutout, dash_scene, digital_dash, glass, lenses, lights, plates, trim_art
 from dsfforza.convert.cockpit import visibility
 from dsfforza.convert.forza2dsf import wheels
-from dsfforza.formats import carbin, dds, wwise_bank
-from dsfforza.game import car_render
+from dsfforza.formats import carbin, dds, lzx, wwise_bank
+from dsfforza.game import car_render, gui_assets
 
 
 @contextmanager
@@ -27,6 +27,97 @@ def _no_accel():
             os.environ.pop("DSFFORZA_NO_ACCEL", None)
         else:
             os.environ["DSFFORZA_NO_ACCEL"] = prev
+
+
+class _LzxBitWriter:
+    def __init__(self):
+        self.out, self.word, self.n = bytearray(), 0, 0
+
+    def write(self, value: int, bits: int) -> None:
+        import struct
+
+        for i in range(bits - 1, -1, -1):
+            self.word = (self.word << 1) | ((value >> i) & 1)
+            self.n += 1
+            if self.n == 16:
+                self.out += struct.pack("<H", self.word)
+                self.word, self.n = 0, 0
+
+    def align_uncompressed(self) -> None:
+        if self.n == 0:
+            self.out += b"\x00\x00"
+        else:
+            self.write(0, 16 - self.n)
+
+    def finish(self) -> bytes:
+        if self.n:
+            self.write(0, 16 - self.n)
+        return bytes(self.out)
+
+
+def _lzx_write_uniform_lengths(w: _LzxBitWriter, count: int, z: int) -> None:
+    for sym in range(lzx.PRETREE_SYMBOLS):
+        w.write(1 if sym == z else 0, 4)
+    for _ in range(count):
+        w.write(0, 1)
+
+
+def _lzx_write_offset_bits(w: _LzxBitWriter, block_type: int, slot: int, rem: int) -> None:
+    extra = lzx.EXTRA_BITS[slot]
+    if block_type == lzx.VERBATIM:
+        if slot != 3 and extra:
+            w.write(rem, extra)
+    elif extra > 3:
+        w.write(rem >> 3, extra - 3)
+        w.write(rem & 7, 3)
+    elif extra == 3:
+        w.write(rem, 3)
+    elif extra > 0:
+        w.write(rem, extra)
+
+
+def _lzx_build_block(
+    w: _LzxBitWriter,
+    block_type: int,
+    tokens: list,
+    total: int,
+    window_bits: int = 17,
+    *,
+    with_lengths: bool = False,
+) -> None:
+    w.write(block_type, 3)
+    w.write(total >> 8, 16)
+    w.write(total & 0xFF, 8)
+    if block_type == lzx.ALIGNED:
+        for _ in range(lzx.ALIGNED_SYMBOLS):
+            w.write(3, 3)
+    main_elements = lzx.NUM_CHARS + (lzx.POSITION_SLOTS[window_bits] << 3)
+    _lzx_write_uniform_lengths(w, 256, 7)
+    _lzx_write_uniform_lengths(w, main_elements - 256, 7)
+    _lzx_write_uniform_lengths(w, 249, 9 if with_lengths else 0)
+    for tok in tokens:
+        if isinstance(tok, int):
+            w.write(tok, 10)
+            continue
+        kind, arg, length = tok
+        len_hdr = 7 if length >= 9 else (length - 2)
+        if kind == "r":
+            w.write(lzx.NUM_CHARS + (arg << 3) + len_hdr, 10)
+            if len_hdr == 7:
+                w.write(length - 9, 8)
+            continue
+        formatted = arg + 2
+        slot = max(s for s in range(3, lzx.POSITION_SLOTS[window_bits]) if lzx.POSITION_BASE[s] <= formatted)
+        w.write(lzx.NUM_CHARS + (slot << 3) + len_hdr, 10)
+        if len_hdr == 7:
+            w.write(length - 9, 8)
+        _lzx_write_offset_bits(w, block_type, slot, formatted - lzx.POSITION_BASE[slot])
+
+
+def _lzx_xmem(chunks: list[tuple[int, bytes]]) -> bytes:
+    import struct
+
+    return b"".join(b"\xff" + struct.pack(">HH", frame, len(data)) + data for frame, data in chunks)
 
 
 class AccelParityTest(unittest.TestCase):
@@ -919,6 +1010,166 @@ class AccelParityTest(unittest.TestCase):
             py_sky = f2d_vert.body_skies([s_base], 0, occluders=[s_base, s_extra])
         pid = id(s_base.lod0_vertices)
         self.assertTrue(np.array_equal(ref_sky[pid], py_sky[pid]))
+
+    def test_lzx_verbatim_aligned_uncompressed_and_e8_parity(self):
+        import struct
+
+        # 1. Empty stream (size == 0) across all supported window sizes.
+        for wb in lzx.POSITION_SLOTS:
+            self.assertEqual(lzx.xmem_decompress(b"", 0, wb), b"")
+
+        # 2. Verbatim block with literals, long match (length tree), R0/R1/R2 repeats, and E8 translation.
+        w = _LzxBitWriter()
+        w.write(1, 1)  # E8 enabled
+        w.write(0, 16)
+        w.write(4096, 16)  # intel_filesize = 4096
+        lits = [0xE8, 200, 0, 0, 0, 0xE8, 0xFE, 0xFF, 0xFF, 0xFF, 0xE8, 0x0F, 0x27, 0, 0] + [
+            ord("A"),
+            ord("B"),
+            ord("C"),
+            ord("D"),
+            ord("E"),
+        ]
+        tokens = lits + [("off", 5, 12), ("r", 0, 3), ("off", 3, 4), ("r", 1, 2), ("r", 2, 3)] + [ord("x")] * 12
+        total = len(lits) + 12 + 3 + 4 + 2 + 3 + 12
+        _lzx_build_block(w, lzx.VERBATIM, tokens, total, with_lengths=True)
+        blob_verb = _lzx_xmem([(total, w.finish())])
+
+        # 3. Aligned-offset block hitting extra > 3, extra == 3, 0 < extra < 3, extra == 0.
+        w2 = _LzxBitWriter()
+        w2.write(0, 1)
+        seed = [i & 0xFF for i in range(40)]
+        aligned_tokens = seed + [("off", 1, 3), ("off", 3, 4), ("off", 10, 5), ("off", 30, 6)]
+        total2 = len(seed) + 3 + 4 + 5 + 6
+        _lzx_build_block(w2, lzx.ALIGNED, aligned_tokens, total2)
+        blob_aligned = _lzx_xmem([(total2, w2.finish())])
+
+        # 4. Odd-length uncompressed block (alignment + odd pad byte + R0/R1/R2 carry) followed by verbatim block.
+        w3 = _LzxBitWriter()
+        w3.write(0, 1)
+        w3.write(lzx.UNCOMPRESSED, 3)
+        w3.write(0, 16)
+        w3.write(5, 8)
+        w3.align_uncompressed()
+        raw_uncomp = w3.out + struct.pack("<3I", 3, 2, 1) + b"Hello" + b"\x00"
+        w3b = _LzxBitWriter()
+        _lzx_build_block(w3b, lzx.VERBATIM, [("r", 0, 6)], 6)
+        blob_uncomp = _lzx_xmem([(11, bytes(raw_uncomp) + w3b.finish())])
+
+        # 5. Match crossing chunk boundary across two frames (window_bits 15).
+        w4 = _LzxBitWriter()
+        w4.write(0, 1)
+        _lzx_build_block(w4, lzx.VERBATIM, [ord("a"), ord("b"), ord("c"), ("off", 3, 5)], 8, window_bits=15)
+        blob_cross = _lzx_xmem([(4, w4.finish()), (4, b"\x00\x00")])
+
+        for name, blob, sz, wb in (
+            ("verbatim+e8", blob_verb, total, 17),
+            ("aligned", blob_aligned, total2, 17),
+            ("uncomp+odd+verb", blob_uncomp, 11, 17),
+            ("cross-frame-w15", blob_cross, 8, 15),
+        ):
+            acc = lzx.xmem_decompress(blob, sz, wb)
+            with _no_accel():
+                py = lzx.xmem_decompress(blob, sz, wb)
+            self.assertEqual(acc, py, f"LZX parity mismatch on {name}")
+
+    def test_lzx_error_handling_parity(self):
+        import struct
+
+        # Unsupported window_bits
+        for bad_wb in (14, 22):
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(b"", 0, bad_wb)
+        # Negative size
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(b"", -1)
+        # Output size mismatch (empty stream wanting 4 bytes)
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(b"", 4)
+        # Truncated framing header (0xFF short header < 5 bytes, default header < 2 bytes)
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(b"\xff\x00\x10", 16)
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(b"\x01", 16)
+        # Bad block type (0)
+        bad_blk = b"\xff" + struct.pack(">HH", 8, 4) + b"\x00\x00\x00\x00"
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(bad_blk, 8)
+        # Over-subscribed pretree (all 20 symbols length 1)
+        # 1 bit header (0), 3 bits VERBATIM (001), 24 bits len (8), then 20*4 bits all 1 -> 0x1111...
+        bits_val = (0 << 27) | (1 << 24) | 8
+        # Pack MSB-first into 16-bit LE words
+        stream = bytearray()
+        word, n = 0, 0
+        for val, nb in [(bits_val, 28)] + [(1, 4)] * 20:
+            for i in range(nb - 1, -1, -1):
+                word = (word << 1) | ((val >> i) & 1)
+                n += 1
+                if n == 16:
+                    stream += struct.pack("<H", word)
+                    word, n = 0, 0
+        if n:
+            stream += struct.pack("<H", word << (16 - n))
+        over = b"\xff" + struct.pack(">HH", 8, len(stream)) + bytes(stream)
+        with self.assertRaises(lzx.LzxError):
+            lzx.xmem_decompress(over, 8)
+
+    def test_gui_harmonic_fill_median_and_match_glyph_parity(self):
+        rng = np.random.default_rng(1001)
+
+        # 1. _harmonic_fill: interior hole + holes touching all 4 panel edges + all-unknown row.
+        h, w = 28, 36
+        rgb = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        known = np.ones((h, w), dtype=bool)
+        known[6:18, 8:24] = False  # interior hole
+        known[0:2, 2:6] = False  # top edge
+        known[h - 2 : h, 10:15] = False  # bottom edge
+        known[10:15, 0:2] = False  # left edge
+        known[12:17, w - 2 : w] = False  # right edge
+        known[22, :] = False  # entire unknown row (triggers fallback init)
+
+        for max_iters in (10, 5000):
+            acc_hf = gui_assets._harmonic_fill(rgb, known, max_iters=max_iters, tol=1e-3)
+            with _no_accel():
+                py_hf = gui_assets._harmonic_fill(rgb, known, max_iters=max_iters, tol=1e-3)
+            self.assertTrue(np.array_equal(acc_hf, py_hf), f"harmonic_fill mismatch at max_iters={max_iters}")
+
+        # 2. recover_backdrop_from_masks (dsff_backdrop_median): cov 0, 1, 2 (half-to-even ties), 3+, alpha < 250.
+        n_pics = 12
+        pics = rng.integers(0, 256, (n_pics, 20, 24, 4), dtype=np.uint8)
+        pics[..., 3] = 255
+        pics[0, 3:6, 3:6, 3] = 249  # ignored (< 250)
+        masks = rng.random((n_pics, 20, 24)) < 0.35
+        masks[:, 8:12, 10:14] = True  # cov == 0
+        # Force exact even-count half-integer medians: (2, 3) -> 2.5 -> 2; (3, 4) -> 3.5 -> 4
+        masks[:, 2, 2] = True
+        masks[0:2, 2, 2] = False
+        pics[0, 2, 2] = [2, 3, 254, 255]
+        pics[1, 2, 2] = [3, 4, 255, 255]
+        panel = (1, 1, 23, 19)
+        for fill_unknown in (False, True):
+            acc_img, acc_cov = gui_assets.recover_backdrop_from_masks(pics, masks, panel, fill_unknown=fill_unknown)
+            with _no_accel():
+                py_img, py_cov = gui_assets.recover_backdrop_from_masks(pics, masks, panel, fill_unknown=fill_unknown)
+            self.assertEqual(acc_img.px, py_img.px)
+            self.assertTrue(np.array_equal(acc_cov, py_cov))
+
+        # 3. match_glyph: shifted match + transparent pixels + tie-breaking.
+        pic = rng.integers(0, 256, (60, 80, 4), dtype=np.uint8)
+        glyph = rng.integers(0, 256, (14, 18, 4), dtype=np.uint8)
+        glyph[..., 3] = 255
+        glyph[0:3, 0:5, 3] = 100  # below 200 -> ignored
+        on = glyph[..., 3] > 200
+        # Place two non-overlapping identical perfect matches to verify row-major tie-breaking.
+        for ty, tx in ((15, 22), (35, 42)):
+            pic[ty : ty + 14, tx : tx + 18, :3][on] = glyph[..., :3][on]
+        region = (10, 8, 65, 55)
+        acc_m = gui_assets.match_glyph(pic, glyph, region)
+        with _no_accel():
+            py_m = gui_assets.match_glyph(pic, glyph, region)
+        self.assertEqual(acc_m[1:], py_m[1:])
+        self.assertAlmostEqual(acc_m[0], py_m[0], places=5)
+        self.assertEqual(acc_m[1:], (22, 15))
 
 
 class AccelLoaderTest(unittest.TestCase):

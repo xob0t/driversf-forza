@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 9
+ABI_VERSION = 10
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -815,6 +815,36 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     ),
     "dsff_border_motion": (
         [_C_DBL_P, _C_I32_P, _C_I64, _C_DBL, _C_I32_P],
+        _C_I32,
+    ),
+    "dsff_lzx_decompress": (
+        [_C_U8_P, _C_I64, _C_U8_P, _C_I64, _C_I32, _C_I64_P],
+        _C_I32,
+    ),
+    "dsff_harmonic_fill": (
+        [_C_DBL_P, _C_U8_P, _C_I32, _C_I32, _C_I32, _C_DBL, _C_DBL],
+        _C_I32,
+    ),
+    "dsff_backdrop_median": (
+        [_C_U8_P, _C_U8_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_U8_P, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_match_glyph": (
+        [
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32_P,
+        ],
         _C_I32,
     ),
 }
@@ -3044,3 +3074,133 @@ def border_motion(pts: np.ndarray, pair_ids: np.ndarray, seam_border: float) -> 
     if rc != 0:
         return None
     return out
+
+
+def lzx_decompress(
+    data: bytes | bytearray | memoryview,
+    size: int,
+    window_bits: int = 17,
+) -> tuple[int, bytes | int] | None:
+    lib = load()
+    if lib is None or size < 0:
+        return None
+    src_arr = np.frombuffer(data, dtype=np.uint8)
+    src_len = int(src_arr.size)
+    if src_len > 0 and not src_arr.flags.c_contiguous:
+        src_arr = np.ascontiguousarray(src_arr)
+    src_ptr = src_arr.ctypes.data_as(_C_U8_P) if src_len > 0 else _C_U8_P()
+    out = bytearray(size)
+    dst_arr = np.frombuffer(out, dtype=np.uint8)
+    dst_ptr = dst_arr.ctypes.data_as(_C_U8_P) if size > 0 else _C_U8_P()
+    written = _C_I64(0)
+    rc = int(
+        lib.dsff_lzx_decompress(
+            src_ptr,
+            src_len,
+            dst_ptr,
+            int(size),
+            int(window_bits),
+            ctypes.byref(written),
+        )
+    )
+    if rc == 0:
+        return 0, bytes(out)
+    return rc, int(written.value)
+
+
+def harmonic_fill(padded: np.ndarray, known: np.ndarray, max_iters: int, omega: float, tol: float) -> bool:
+    lib = load()
+    if lib is None:
+        return False
+    if padded.dtype != np.float64 or not padded.flags.c_contiguous:
+        return False
+    h, w = known.shape
+    if padded.shape != (h + 2, w + 2, 3):
+        return False
+    known_c = np.ascontiguousarray(known, dtype=np.uint8)
+    rc = lib.dsff_harmonic_fill(
+        padded.ctypes.data_as(_C_DBL_P),
+        known_c.ctypes.data_as(_C_U8_P),
+        int(h),
+        int(w),
+        int(max_iters),
+        float(omega),
+        float(tol),
+    )
+    return rc == 0
+
+
+def backdrop_median(
+    pictures: np.ndarray,
+    masks: np.ndarray,
+    panel: tuple[int, int, int, int],
+    min_obs: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    lib = load()
+    if lib is None:
+        return None
+    n, h, w, ch = pictures.shape
+    if ch != 4 or masks.shape != (n, h, w):
+        return None
+    x0, y0, x1, y1 = panel
+    if x0 < 0 or y0 < 0 or x1 < x0 or y1 < y0 or x1 > w or y1 > h or min_obs < 1:
+        return None
+    pics_c = np.ascontiguousarray(pictures, dtype=np.uint8)
+    masks_c = np.ascontiguousarray(masks, dtype=np.uint8)
+    med = np.empty((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+    cov = np.empty((y1 - y0, x1 - x0), dtype=np.uint8)
+    rc = lib.dsff_backdrop_median(
+        pics_c.ctypes.data_as(_C_U8_P),
+        masks_c.ctypes.data_as(_C_U8_P),
+        int(n),
+        int(h),
+        int(w),
+        int(x0),
+        int(y0),
+        int(x1),
+        int(y1),
+        int(min_obs),
+        med.ctypes.data_as(_C_U8_P),
+        cov.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return med, cov
+
+
+def match_glyph(
+    picture: np.ndarray,
+    glyph: np.ndarray,
+    region: tuple[int, int, int, int],
+) -> tuple[float, int, int] | None:
+    lib = load()
+    if lib is None:
+        return None
+    if picture.ndim != 3 or picture.shape[2] != 4 or glyph.ndim != 3 or glyph.shape[2] != 4:
+        return None
+    pic_h, pic_w = picture.shape[:2]
+    gh, gw = glyph.shape[:2]
+    x0, y0, x1, y1 = region
+    pic_c = np.ascontiguousarray(picture, dtype=np.uint8)
+    gl_c = np.ascontiguousarray(glyph, dtype=np.uint8)
+    err = _C_DBL(0.0)
+    mx = _C_I32(0)
+    my = _C_I32(0)
+    rc = lib.dsff_match_glyph(
+        pic_c.ctypes.data_as(_C_U8_P),
+        int(pic_h),
+        int(pic_w),
+        gl_c.ctypes.data_as(_C_U8_P),
+        int(gh),
+        int(gw),
+        int(x0),
+        int(y0),
+        int(x1),
+        int(y1),
+        ctypes.byref(err),
+        ctypes.byref(mx),
+        ctypes.byref(my),
+    )
+    if rc != 0:
+        return None
+    return float(err.value), int(mx.value), int(my.value)

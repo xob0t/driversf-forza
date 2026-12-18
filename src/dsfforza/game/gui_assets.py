@@ -50,7 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dsfforza import REPO
+from dsfforza import REPO, _accel
 from dsfforza.formats import chnk, xds
 from dsfforza.formats import dds as dds_fmt
 from dsfforza.formats.vehicle_mesh import child, payload
@@ -100,9 +100,7 @@ def read_tables(stream, root) -> dict:
     return {"ssic": ssic, "names": names, "order": order, "records": records, "sslp_header": sslp[:0x1C]}
 
 
-def find_picture(stream, root, name: str) -> bytes | None:
-    """The DDS of a named gui.sp image, or None."""
-    t = read_tables(stream, root)
+def _find_picture_in_tables(stream, root, t: dict, name: str) -> bytes | None:
     uid = t["names"].get(name_hash(name))
     if uid is None:
         return None
@@ -113,6 +111,11 @@ def find_picture(stream, root, name: str) -> bytes | None:
         if payload(stream, child(texc, "UIDC"))[:8] == uid:
             return payload(stream, child(texc, "DXTC"))
     return payload(stream, child(_texc(root.entries[root_index]), "DXTC"))
+
+
+def find_picture(stream, root, name: str) -> bytes | None:
+    """The DDS of a named gui.sp image, or None."""
+    return _find_picture_in_tables(stream, root, read_tables(stream, root), name)
 
 
 def append_patch(source: Path, data: bytearray, root, replace: dict, add: list) -> bytearray:
@@ -891,8 +894,9 @@ def _vanilla_picture_records(gui: Path) -> list[tuple[str, bytes, np.ndarray]]:
     out = []
     with gui.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
+        tables = read_tables(stream, root)
         for name in vanilla_picture_names():
-            dds = find_picture(stream, root, name)
+            dds = _find_picture_in_tables(stream, root, tables, name)
             if dds is None:
                 continue
             w, h, px = dds_fmt.decode_dds(dds)
@@ -945,10 +949,12 @@ def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, to
     h, w = known.shape
     u = _harmonic_init(rgb, known)
     omega = 1.9
+    p = np.ascontiguousarray(np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge"), dtype=np.float64)
+    if _accel.harmonic_fill(p, known, max_iters, omega, tol):
+        return np.clip(np.round(p[1:-1, 1:-1]), 0, 255).astype(np.uint8)
     yy, xx = np.indices((h, w))
     parities = (hole & (((yy + xx) & 1) == 0), hole & (((yy + xx) & 1) == 1))
     stride = w + 2
-    p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
     pf = p.reshape(-1, 3)
     parity_info = []
     for mask in parities:
@@ -998,26 +1004,29 @@ def _multi_maker_dxt5_ref(
     w, h = PICTURE_SIZE
     bw, bh = w // 4, h // 4
     blocks = np.stack([np.frombuffer(d[dds_fmt.DDS_HEADER_SIZE :], np.uint8).reshape(bh, bw, 16) for d in dds_list])
+    col = np.ascontiguousarray(blocks[:, :, :, 8:16])
+    blk64 = col.view(np.uint64).reshape(len(dds_list), bh, bw)
+    c01 = col[:, :, :, :4].view("<u2").reshape(len(dds_list), bh, bw, 2)
+    c0, c1 = c01[..., 0], c01[..., 1]
+    valid = ~((c0 == c1) & ((c0 == 0x0000) | (c0 == 0xFFFF)))
+    valid_counts = valid.sum(axis=0)
     ref_blocks = np.zeros((bh, bw, 16), np.uint8)
     ref_known = np.zeros((h, w), bool)
     px0, py0, px1, py1 = PANEL
     for by in range(py0 // 4, (py1 + 3) // 4):
         for bx in range(px0 // 4, (px1 + 3) // 4):
-            by_blk: dict[bytes, set[int]] = {}
-            counts: dict[bytes, int] = {}
-            for i, maker in enumerate(makers):
-                b = blocks[i, by, bx, 8:16].tobytes()
-                c0, c1 = int.from_bytes(b[0:2], "little"), int.from_bytes(b[2:4], "little")
-                if c0 == c1 and c0 in (0x0000, 0xFFFF):
-                    continue
+            if int(valid_counts[by, bx]) < min_pics:
+                continue
+            v = valid[:, by, bx]
+            by_blk: dict[int, set[int]] = {}
+            counts: dict[int, int] = {}
+            for b, maker in zip(blk64[v, by, bx].tolist(), itertools.compress(makers, v.tolist())):
                 counts[b] = counts.get(b, 0) + 1
                 by_blk.setdefault(b, set()).add(maker)
-            if not by_blk:
-                continue
             best = max(by_blk, key=lambda b: (len(by_blk[b]), counts[b]))
             if len(by_blk[best]) >= min_makers and counts[best] >= min_pics:
                 ref_blocks[by, bx, 0:8] = (255, 255, 0, 0, 0, 0, 0, 0)
-                ref_blocks[by, bx, 8:16] = np.frombuffer(best, np.uint8)
+                ref_blocks[by, bx, 8:16] = np.frombuffer(best.to_bytes(8, sys.byteorder), np.uint8)
                 ref_known[max(py0, by * 4) : min(py1, (by + 1) * 4), max(px0, bx * 4) : min(px1, (bx + 1) * 4)] = True
     tpl = bytearray(dds_list[0])
     tpl[dds_fmt.DDS_HEADER_SIZE :] = ref_blocks.tobytes()
@@ -1103,6 +1112,38 @@ def _iou_on(placed: np.ndarray, obs_car: np.ndarray, obs_valid: np.ndarray) -> f
     return int((a & b).sum()) / max(1, int((a | b).sum()))
 
 
+def _cov_iou_scorer(cov: np.ndarray, obs_valid: np.ndarray, obs_car_valid: np.ndarray, b_sum: int):
+    """Exact IoU scorer for placing `cov` at `(tx1, ty1, height)` without allocating full-frame buffers."""
+    box = _mask_box(cov)
+    if box is None:
+        return lambda _tx1, _ty1, _height: 0.0
+    x0, y0, x1, y1 = box
+    crop = cov[y0:y1, x0:x1]
+    cw, ch_src = x1 - x0, y1 - y0
+    h_out, w_out = obs_valid.shape
+    scaled_cache: dict[int, tuple[int, np.ndarray]] = {}
+
+    def score(tx1: int, ty1: int, height: int) -> float:
+        cached = scaled_cache.get(height)
+        if cached is None:
+            w = max(1, round(cw * height / ch_src))
+            cached = (w, _rescale(crop, w, height))
+            scaled_cache[height] = cached
+        w, scaled = cached
+        top, left = ty1 - height, tx1 - w
+        sy0, sy1 = max(0, -top), min(height, h_out - top)
+        sx0, sx1 = max(0, -left), min(w, w_out - left)
+        if sy0 >= sy1 or sx0 >= sx1:
+            return 0.0
+        sub = scaled[sy0:sy1, sx0:sx1]
+        py0, py1, px0, px1 = top + sy0, top + sy1, left + sx0, left + sx1
+        a_sum = int((sub & obs_valid[py0:py1, px0:px1]).sum())
+        ab_sum = int((sub & obs_car_valid[py0:py1, px0:px1]).sum())
+        return ab_sum / max(1, a_sum + b_sum - ab_sum)
+
+    return score
+
+
 def _refine_box(
     cov: np.ndarray,
     box: tuple[int, int, int],
@@ -1111,10 +1152,17 @@ def _refine_box(
     step_xy: int,
     step_h: int,
     max_iters: int,
+    *,
+    obs_car_valid: np.ndarray | None = None,
+    b_sum: int | None = None,
 ) -> tuple[int, int, int, float]:
     tx1, ty1, ch = box
-    shape = obs_car.shape
-    best_s = _iou_on(_place_coverage(cov, tx1, ty1, ch, shape), obs_car, obs_valid)
+    if obs_car_valid is None:
+        obs_car_valid = obs_car & obs_valid
+    if b_sum is None:
+        b_sum = int(obs_car_valid.sum())
+    score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
+    best_s = score(tx1, ty1, ch)
     for _ in range(max_iters):
         improved = False
         for nx, ny, nh in (
@@ -1125,7 +1173,7 @@ def _refine_box(
             (tx1, ty1, max(80, ch - step_h)),
             (tx1, ty1, min(255, ch + step_h)),
         ):
-            s = _iou_on(_place_coverage(cov, nx, ny, nh, shape), obs_car, obs_valid)
+            s = score(nx, ny, nh)
             if s > best_s + 1e-5:
                 best_s, tx1, ty1, ch, improved = s, nx, ny, nh, True
         if not improved:
@@ -1139,6 +1187,8 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
     from dsfforza.game import car_render as cr
 
     shape = obs_car.shape
+    obs_car_valid = obs_car & obs_valid
+    b_sum = int(obs_car_valid.sum())
     ys = np.flatnonzero(obs_car.sum(axis=1) >= 5)
     xs = np.flatnonzero(obs_car.sum(axis=0) >= 5)
     ty0_i, ty1_i = (int(ys[0]), int(ys[-1]) + 1) if len(ys) else (_BACKDROP_SEED[1], _BACKDROP_SEED[3])
@@ -1151,17 +1201,20 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
             for dist in (1.0, 1.3, 1.7):
                 cam = cr.Camera(yaw, pitch, dist)
                 cov = cr.coverage(scene, cam, 140, 94)
+                score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
                 for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4):
                     for h_try in (h_i - 16, h_i, h_i + 16):
                         if not (80 <= h_try <= 255):
                             continue
-                        s = _iou_on(_place_coverage(cov, tx_try, ty1_i, h_try, shape), obs_car, obs_valid)
+                        s = score(tx_try, ty1_i, h_try)
                         if s > best_s:
                             best_s, best_cam, best_box = s, cam, (tx_try, ty1_i, h_try)
 
     cy, cp, cd = best_cam.yaw, best_cam.pitch, best_cam.distance
     cur_cov = cr.coverage(scene, best_cam, 260, 174)
-    tx1, ty1, ch, best_s = _refine_box(cur_cov, best_box, obs_car, obs_valid, 4, 4, 8)
+    tx1, ty1, ch, best_s = _refine_box(
+        cur_cov, best_box, obs_car, obs_valid, 4, 4, 8, obs_car_valid=obs_car_valid, b_sum=b_sum
+    )
     for dyaw, dpitch, ddist, sxy, sh in ((2.0, 2.0, 0.14, 2, 2), (1.0, 1.0, 0.07, 1, 1)):
         for _ in range(4):
             improved = False
@@ -1172,7 +1225,9 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
             )
             for nyaw, npitch, ndist in candidates:
                 cov = cr.coverage(scene, cr.Camera(nyaw, npitch, ndist), 260, 174)
-                nx, ny, nh, s = _refine_box(cov, (tx1, ty1, ch), obs_car, obs_valid, sxy, sh, 6)
+                nx, ny, nh, s = _refine_box(
+                    cov, (tx1, ty1, ch), obs_car, obs_valid, sxy, sh, 6, obs_car_valid=obs_car_valid, b_sum=b_sum
+                )
                 if s > best_s + 1e-5:
                     best_s, cy, cp, cd, tx1, ty1, ch, improved = s, nyaw, npitch, ndist, nx, ny, nh, True
             if not improved:
@@ -1277,14 +1332,19 @@ def recover_backdrop_from_masks(
     `fill_unknown=True`, in which case `_harmonic_fill` continues those unknown pixels."""
     _, h, w, _ = pictures.shape
     x0, y0, x1, y1 = panel
-    unmasked = (~masks[:, y0:y1, x0:x1]) & (pictures[:, y0:y1, x0:x1, 3] >= 250)
-    cov_panel = np.minimum(255, unmasked.sum(axis=0)).astype(np.uint8)
-    ok = cov_panel >= min_obs
-    med = np.zeros((y1 - y0, x1 - x0, 3), np.uint8)
-    if ok.any():
-        rgb = pictures[:, y0:y1, x0:x1, :3].astype(np.float32)
-        rgb[~unmasked] = np.nan
-        med[ok] = np.round(np.nanmedian(rgb[:, ok], axis=0)).astype(np.uint8)
+    med_cov = _accel.backdrop_median(pictures, masks, panel, min_obs)
+    if med_cov is not None:
+        med, cov_panel = med_cov
+        ok = cov_panel >= min_obs
+    else:
+        unmasked = (~masks[:, y0:y1, x0:x1]) & (pictures[:, y0:y1, x0:x1, 3] >= 250)
+        cov_panel = np.minimum(255, unmasked.sum(axis=0)).astype(np.uint8)
+        ok = cov_panel >= min_obs
+        med = np.zeros((y1 - y0, x1 - x0, 3), np.uint8)
+        if ok.any():
+            rgb = pictures[:, y0:y1, x0:x1, :3].astype(np.float32)
+            rgb[~unmasked] = np.nan
+            med[ok] = np.round(np.nanmedian(rgb[:, ok], axis=0)).astype(np.uint8)
     out = np.zeros((h, w, 4), np.uint8)
     if fill_unknown:
         out[y0:y1, x0:x1, :3] = _harmonic_fill(med, ok)
@@ -1828,6 +1888,9 @@ LAYOUT_MATCH = 30.0  # RMS (0..255) under which a glyph counts as found in a pic
 def match_glyph(picture, glyph, region: tuple[int, int, int, int]) -> tuple[float, int, int]:
     """(RMS of the RGB difference, x, y): where `glyph` ((h, w, 4) array) fits best at 1:1 in
     `region` of `picture` ((H, W, 4) array), over its pixels of alpha above 200."""
+    hit = _accel.match_glyph(picture, glyph, region)
+    if hit is not None:
+        return hit
     from numpy.lib.stride_tricks import sliding_window_view
 
     x0, y0, x1, y1 = region
