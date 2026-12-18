@@ -97,7 +97,8 @@ class ConvertOptions:
     paint: bool = True
     # Vanilla-like damage (src/dsfforza/convert/damage/): body triangles on the host's panels
     # (semantic 9), crush targets (semantic 12), per-panel MODL parts, panel
-    # hinges/bodies/collision moved onto the Forza panels. Off until tested in game.
+    # hinges/bodies/collision moved onto the Forza panels. Default False for single-car
+    # port_car unless --damage is passed; port_batch enables --damage by default.
     damage: bool = False
     damage_opts: object = None  # damage.DamageOptions; defaults when None
     # Licence plates (src/dsfforza/convert/plates.py): the vanilla DSF plate (shared paint atlas)

@@ -214,8 +214,8 @@ def read_tree_fields(raw: bytes | bytearray) -> tuple[int, int, int]:
 
 
 def tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
-    """Per raw record, what vanilla hierarchies write from the tree's shape (10,944 of
-    10,959 vanilla records; the rest are the list's last record and three headlights):
+    """Per raw record, what vanilla hierarchies write from the tree's shape (10,956 of
+    10,959 vanilla records; the rest are three headlights on hosts 210 and 217):
     +0x0C bit 0, set if the record has a part (type 1) child; +0x18, how many hinged
     records among it and its ancestors end their subtree where its own ends (the hinge
     transforms the engine pops there); +0x16, the same on a leaf but the list's last,

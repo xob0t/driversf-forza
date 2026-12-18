@@ -1041,7 +1041,8 @@ __declspec(naked) void loop_stub()
 // The menu (MmDk CMenu [[screen+4]+8]): page stack at +0x1C0 (8-byte entries,
 // count +0x1CC; FUN_00AB9440), each entry's first word the page, whose first
 // word is its name; key table at +0x2A8 (FUN_00ABAA30: key * 0x140 + player * 0x28;
-// +0 state: 0xFF pressed, 1 held, 0xFE released; +0x14 cdecl handler(key, ctx)).
+// +0 state: 0xFF first frame down, 0xFE still down, 1 the release frame;
+// +0x14 cdecl handler(key, ctx)).
 uint8_t* screen_menu(uint8_t* screen)
 {
     return *(uint8_t**)(screen + 4) ? *(uint8_t**)(*(uint8_t**)(screen + 4) + 8) : nullptr;
