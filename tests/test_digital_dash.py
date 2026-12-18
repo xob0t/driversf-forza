@@ -565,3 +565,117 @@ def test_canvas_image_matches_the_whole_canvas():
         for alpha in (False, True):
             got, want = canvas.image(alpha), _image_reference(canvas, alpha=alpha)
             assert got.mode == want.mode and got.size == want.size and got.tobytes() == want.tobytes()
+
+
+def test_display_patch_point_picks_frontmost_sheet():
+    # Two sheets overlapping in UV0 (like HON_S2000_03's +2.09 mm lens overlay over its
+    # backplate): back sheet listed first, front sheet second. point() must pick the front
+    # sheet along towards_eye rather than stopping at the first containing triangle.
+    t = (100 / 1280, 800 / 1280, 200 / 720, 400 / 720)
+    uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    back = [(0.0, 0.0, -0.700), (0.2, 0.0, -0.700), (0.2, 0.1, -0.700), (0.0, 0.1, -0.700)]
+    front = [(0.0, 0.0, -0.698), (0.2, 0.0, -0.698), (0.2, 0.1, -0.698), (0.0, 0.1, -0.698)]
+    tris = [(0, 1, 2), (0, 2, 3)]
+    pts = [[back[i] for i in tr] for tr in tris] + [[front[i] for i in tr] for tr in tris]
+    uvs = [[uv[i] for i in tr] for tr in tris] * 2
+    p = dd.DisplayPatch("interior", 0, t, pts, uvs, (0.0, 0.0, 1.0))
+    got = p.point(500.0, 400.0)
+    assert abs(got[2] - (-0.698)) < 1e-9
+    # Reversing towards_eye flips which sheet is frontmost.
+    p_rev = dd.DisplayPatch("interior", 0, t, pts, uvs, (0.0, 0.0, -1.0))
+    got_rev = p_rev.point(500.0, 400.0)
+    assert abs(got_rev[2] - (-0.700)) < 1e-9
+
+
+def test_coplanar_partition_has_no_overlap_and_exact_area():
+    # Partition a planar display with a digit box, a convex RPM segment, and two rows of
+    # RPM cell_runs: total area is conserved, layers never overlap, every triangle faces
+    # towards_eye, and vertices() deduplicates and honours single_sided.
+    from dsfforza.convert.dsf_common import Placement
+
+    p = _patch()
+    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    digs = [(400.0, 460.0, 350.0, 450.0, (0.8, 0.0, 0.9, 0.1), dd.SPEED_DIGITS[0])]
+    segs = [([[(700.0, 260.0), (760.0, 260.0), (740.0, 310.0), (700.0, 310.0)]], 0.6, 0.45)]
+    rows = {
+        (240.0, 260.0): [(200.0, 320.0, 0.5, 0.4), (320.0, 500.0, 0.5, 0.35)],
+        (260.0, 280.0): [(240.0, 440.0, 0.5, 0.3)],
+    }
+    dd._emit_partitioned_quads(plan, [p], digs, segs, rows, 20, lambda x, y: (x / 1280.0, y / 720.0))
+
+    # Every quad sits coplanar on z = -0.7 and faces +z (towards_eye).
+    total_area = 0.0
+    tri_records = []
+    for q in plan.quads:
+        assert q.single_sided
+        for pt in q.corners:
+            assert abs(pt[2] - (-0.7)) < 1e-6
+        for i, j, k in q.triangles():
+            a, b, c = q.corners[i], q.corners[j], q.corners[k]
+            nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            assert nz >= -1e-12
+            r0, r1, r2 = q.rt[i], q.rt[j], q.rt[k]
+            area = abs((r1[0] - r0[0]) * (r2[1] - r0[1]) - (r2[0] - r0[0]) * (r1[1] - r0[1])) * 0.5
+            total_area += area
+            tri_records.append((q.slot, (r0, r1, r2)))
+    assert abs(total_area - 800.0 * 400.0) < 1e-4
+
+    # No two triangles of different layers overlap at any triangle centroid.
+    for idx_a, (slot_a, (a0, a1, a2)) in enumerate(tri_records):
+        cx, cy = (a0[0] + a1[0] + a2[0]) / 3.0, (a0[1] + a1[1] + a2[1]) / 3.0
+        hits = 0
+        for idx_b, (_, (b0, b1, b2)) in enumerate(tri_records):
+            if idx_b == idx_a:
+                continue
+            d = (b1[1] - b2[1]) * (b0[0] - b2[0]) + (b2[0] - b1[0]) * (b0[1] - b2[1])
+            if abs(d) < 1e-12:
+                continue
+            l1 = ((b1[1] - b2[1]) * (cx - b2[0]) + (b2[0] - b1[0]) * (cy - b2[1])) / d
+            l2 = ((b2[1] - b0[1]) * (cx - b2[0]) + (b0[0] - b2[0]) * (cy - b2[1])) / d
+            if min(l1, l2, 1.0 - l1 - l2) > 1e-5:
+                hits += 1
+        assert hits == 0, f"overlap at centroid ({cx:.2f}, {cy:.2f}) of slot {slot_a}"
+
+    # vertices() emits single-sided triangles and deduplicates identical vertices.
+    verts, tris = dd.vertices(plan, Placement(0.0, 0.0), dd.VANILLA_STRIDE)
+    raw_v = sum(len(q.corners) for q in plan.quads)
+    assert len(verts) < raw_v
+    assert len(tris) <= sum(len(q.triangles()) for q in plan.quads)
+
+
+def test_coplanar_partition_keeps_separate_displays_sharing_uv():
+    # Two physically separate screens (0.3 m apart in X, like BEN_CONTINENTALGT_11) reusing
+    # the same UV0 region must each stay at their own 3D position and neither may occlude the other.
+    t = (100 / 1280, 400 / 1280, 200 / 720, 200 / 720)
+    uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    left = [(-0.4, 0.0, -0.7), (-0.2, 0.0, -0.7), (-0.2, 0.1, -0.7), (-0.4, 0.1, -0.7)]
+    right = [(0.1, 0.0, -0.6), (0.3, 0.0, -0.6), (0.3, 0.1, -0.6), (0.1, 0.1, -0.6)]
+    tris = [(0, 1, 2), (0, 2, 3)]
+    pts = [[left[i] for i in tr] for tr in tris] + [[right[i] for i in tr] for tr in tris]
+    uvs = [[uv[i] for i in tr] for tr in tris] * 2
+    p = dd.DisplayPatch("interior", 0, t, pts, uvs, (0.0, 0.0, 1.0))
+    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    rows = {(250.0, 270.0): [(150.0, 350.0, 0.5, 0.4)]}
+    dd._emit_partitioned_quads(plan, [p], [], [], rows, 20, lambda x, y: (x / 1280.0, y / 720.0))
+    rpm_xs = [pt[0] for q in plan.quads if q.slot == dd.RPM for pt in q.corners]
+    assert min(rpm_xs) < -0.2 and max(rpm_xs) > 0.1
+
+
+def test_coplanar_partition_drops_redundant_subsheet_overlay():
+    # A partial front strip (+2 mm, like HON_S2000_03's masked glass strips) whose entire UV0
+    # sits inside the full base screen behind it must be dropped so its opaque rim cannot
+    # parallax-occlude the base screen's live RPM bar.
+    t = (100 / 1280, 800 / 1280, 200 / 720, 400 / 720)
+    uv_full = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    pts_full = [(0.0, 0.0, -0.700), (0.2, 0.0, -0.700), (0.2, 0.1, -0.700), (0.0, 0.1, -0.700)]
+    uv_sub = [(0.2, 0.8), (0.8, 0.8), (0.8, 0.2), (0.2, 0.2)]
+    pts_sub = [(0.04, 0.02, -0.698), (0.16, 0.02, -0.698), (0.16, 0.08, -0.698), (0.04, 0.08, -0.698)]
+    tris = [(0, 1, 2), (0, 2, 3)]
+    pts = [[pts_full[i] for i in tr] for tr in tris] + [[pts_sub[i] for i in tr] for tr in tris]
+    uvs = [[uv_full[i] for i in tr] for tr in tris] + [[uv_sub[i] for i in tr] for tr in tris]
+    p = dd.DisplayPatch("interior", 0, t, pts, uvs, (0.0, 0.0, 1.0))
+    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    rows = {(260.0, 280.0): [(180.0, 820.0, 0.5, 0.4)]}
+    dd._emit_partitioned_quads(plan, [p], [], [], rows, 20, lambda x, y: (x / 1280.0, y / 720.0))
+    zs = {round(pt[2], 4) for q in plan.quads for pt in q.corners}
+    assert zs == {-0.7}
