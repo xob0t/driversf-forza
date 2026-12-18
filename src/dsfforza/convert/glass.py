@@ -82,6 +82,8 @@ SLOTS = {
 # --- which slot a converted glass triangle goes to ---------------------------------
 
 LAMP_MATERIALS = ("glass", "lights_glass", "lights_gls_noemit")  # Forza lamp-cover techniques
+# Forza's named side-window sections (after glass_name maps lexan* -> glass*).
+_SIDE_SECTIONS = frozenset({"glasslf", "glassrf", "glasslm", "glassrm", "glasslr", "glassrr"})
 
 
 def slot_for(section: str, centroid, normal, material: str | None = None) -> tuple[str, str]:
@@ -1089,15 +1091,22 @@ class HostWindow:
         return [(dists[i], dists[i + 1], dists[i + 2], dists[i + 3]) for i in range(0, len(dists), 4)]
 
 
+def _projected_areas(tris) -> tuple[float, float, float]:
+    """Twice the projected area of `tris` onto the y-z, x-z and x-y planes."""
+    ax = ay = az = 0.0
+    for p in tris:
+        c = _cross(_sub(p[1], p[0]), _sub(p[2], p[0]))
+        ax += abs(c[0])
+        ay += abs(c[1])
+        az += abs(c[2])
+    return ax, ay, az
+
+
 def _sideways(tris) -> bool:
     """A side window (facing along x) rather than a windscreen, rear window or
     roof glass: the larger part of its area projects onto the car's y-z plane."""
-    area = [0.0, 0.0, 0.0]
-    for p in tris:
-        c = _cross(_sub(p[1], p[0]), _sub(p[2], p[0]))
-        for a in range(3):
-            area[a] += abs(c[a])
-    return area[0] >= max(area[1], area[2])
+    ax, ay, az = _projected_areas(tris)
+    return ax >= max(ay, az)
 
 
 def host_kinds(windows: list[HostWindow]) -> list[HostWindow]:
@@ -1552,13 +1561,49 @@ class InteriorGlass:
         )
         return out + overlay
 
+    def _is_side(self, group: str) -> bool:
+        """Whether `group` is a side window (not roof glass, a lamp cover, a
+        windscreen or a rear window).
+
+        Unnamed sections and conventional side glass satisfy `_sideways`
+        (`ax >= max(ay, az)`). Forza's named side-window sections
+        (`glassLF/RF/LM/RM/LR/RR`, `lexan*`) also include steeply sloped
+        gullwing/canopy side windows whose inward tumblehome exceeds 45 deg
+        (`ay > ax`; vanilla Countach 210 door windows sit at 52.7 deg and Diablo
+        211 quarter lights at 48.4 deg, #766). Rotating a side window inward
+        around z trades `ax` for `ay` while keeping `ax > az`, and each pane lies
+        on one side of the car's `x = 0` centreline — excluding Forza's misnamed
+        non-side sections (front headlight covers on FER_2_312PB_72, forward aero
+        deflectors on MER_SLRStirlingMoss_10, and centreline-spanning rear
+        bulkheads on FOR_GT_05 and ALF_33Stradale_68, all with `az > ax`) as well
+        as `glassT`/`lexanT` roof glass."""
+        if "/roof" in group or "/lamp/" in group:
+            return False
+        if self.frames.slot(group) in ("windscreen", "rear"):
+            return False
+        key = glass_name(group.split("/", 1)[0])
+        if key == "glasst":
+            return False
+        tris = [it[0] for it in self.items[group]]
+        if not tris:
+            return False
+        if _sideways(tris):
+            return True
+        if key not in _SIDE_SECTIONS:
+            return False
+        ax, _, az = _projected_areas(tris)
+        if ax <= az:
+            return False
+        xs = [sum(p[0] for p in t) / 3 for t in tris]
+        return not (min(xs) < 0.0 < max(xs))
+
     def _kind(self, group: str) -> tuple[str, int] | None:
         """(kind, side) of the vanilla windows a converted window takes its set from:
         ("front", 0) for the windscreen, ("rear", 0) for the rear window, ("side", +1
         left or -1 right) for side glass; None for roof glass, lamp covers, and side
         glass whose front edge is behind the driver's eye (Donors.eye_z), which takes
         none. SlotMapper's windscreen/rear slot (Forza's glassF/lexanF and glassR/lexanR
-        section names, or facing on unnamed sections) runs before _sideways so a
+        section names, or facing on unnamed sections) runs before `_is_side` so a
         wraparound windscreen like JAG_DType_56's glassF aeroscreen stays "front" (#614).
         Vanilla gives a set to 267 of the 286 side windows that reach the eye or lie
         ahead of it (the 19 others are mostly passenger doors of vans and buses whose
@@ -1572,10 +1617,10 @@ class InteriorGlass:
         kind = {"windscreen": "front", "rear": "rear"}.get(self.frames.slot(group))
         if kind is not None:
             return kind, 0
-        tris = [it[0] for it in self.items[group]]
-        if _sideways(tris):
+        if self._is_side(group):
             if self._behind_eye(group):
                 return None
+            tris = [it[0] for it in self.items[group]]
             x = sum(p[0] for t in tris for p in t)
             return "side", 1 if x > 0 else -1
         return None
@@ -1584,12 +1629,9 @@ class InteriorGlass:
         """Side glass (no lamp cover, no roof glass, no windscreen/rear) whose front edge
         is behind the driver's eye (Donors.eye_z; never without an eye)."""
         eye = self.donors.eye_z
-        if eye is None or "/roof" in group or "/lamp/" in group:
+        if eye is None or not self._is_side(group):
             return False
-        if self.frames.slot(group) in ("windscreen", "rear"):
-            return False
-        tris = [it[0] for it in self.items[group]]
-        return _sideways(tris) and max(p[2] for t in tris for p in t) < eye
+        return max(p[2] for it in self.items[group] for p in it[0]) < eye
 
     def _match(self, panes: dict[str, _Pane]) -> dict[str, tuple[DonorSet, float]]:
         """Window group -> (the vanilla window whose cracks and shards it takes, the
