@@ -1554,9 +1554,12 @@ class InteriorGlass:
 
     def _kind(self, group: str) -> tuple[str, int] | None:
         """(kind, side) of the vanilla windows a converted window takes its set from:
-        ("side", +1 left or -1 right) for side glass, ("front", 0) for the windscreen,
-        ("rear", 0) for the rear window; None for roof glass and for side glass whose
-        front edge is behind the driver's eye (Donors.eye_z), which takes none.
+        ("front", 0) for the windscreen, ("rear", 0) for the rear window, ("side", +1
+        left or -1 right) for side glass; None for roof glass, lamp covers, and side
+        glass whose front edge is behind the driver's eye (Donors.eye_z), which takes
+        none. SlotMapper's windscreen/rear slot (Forza's glassF/lexanF and glassR/lexanR
+        section names, or facing on unnamed sections) runs before _sideways so a
+        wraparound windscreen like JAG_DType_56's glassF aeroscreen stays "front" (#614).
         Vanilla gives a set to 267 of the 286 side windows that reach the eye or lie
         ahead of it (the 19 others are mostly passenger doors of vans and buses whose
         driver's door has one) and to 2 of the 74 wholly behind it, 66 of which
@@ -1564,22 +1567,26 @@ class InteriorGlass:
         117 of 138 rear windows have one (research/vehicle-model.md, "Which vanilla
         window a converted window takes its set from"). Forza's section names don't
         say it: a vent window is glassLF and the door beside the driver glassLM."""
-        tris = [it[0] for it in self.items[group]]
-        if "/roof" in group:
+        if "/roof" in group or "/lamp/" in group:
             return None
+        kind = {"windscreen": "front", "rear": "rear"}.get(self.frames.slot(group))
+        if kind is not None:
+            return kind, 0
+        tris = [it[0] for it in self.items[group]]
         if _sideways(tris):
             if self._behind_eye(group):
                 return None
             x = sum(p[0] for t in tris for p in t)
             return "side", 1 if x > 0 else -1
-        kind = {"windscreen": "front", "rear": "rear"}.get(self.frames.slot(group))
-        return (kind, 0) if kind else None
+        return None
 
     def _behind_eye(self, group: str) -> bool:
-        """Side glass (no lamp cover, no roof glass) whose front edge is behind the
-        driver's eye (Donors.eye_z; never without an eye)."""
+        """Side glass (no lamp cover, no roof glass, no windscreen/rear) whose front edge
+        is behind the driver's eye (Donors.eye_z; never without an eye)."""
         eye = self.donors.eye_z
         if eye is None or "/roof" in group or "/lamp/" in group:
+            return False
+        if self.frames.slot(group) in ("windscreen", "rear"):
             return False
         tris = [it[0] for it in self.items[group]]
         return _sideways(tris) and max(p[2] for t in tris for p in t) < eye
