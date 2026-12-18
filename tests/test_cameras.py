@@ -31,6 +31,69 @@ def test_windscreen_centre_is_on_the_glass():
     assert vc.windscreen_centre(quad((0.3, 0, 0), (0.6, 0, 0), (0.6, 1, 0), (0.3, 1, 0))) is None  # off centre
 
 
+def test_windscreen_centre_split_on_centre_line():
+    # Two symmetric halves with a 2 cm half-gap on x = 0 (like GT-R GT500, #450)
+    # and a wider 5 cm half-gap (like Hummer H1 Alpha / vanilla split trucks).
+    for gap in (0.02, 0.05):
+        left = quad((-0.7, 0.3, 0.8), (-gap, 0.3, 0.8), (-gap, 0.7, 0.2), (-0.7, 0.7, 0.2))
+        right = quad((gap, 0.3, 0.8), (0.7, 0.3, 0.8), (0.7, 0.7, 0.2), (gap, 0.7, 0.2))
+        w = vc.windscreen_centre(left + right)
+        assert w is not None and w[0] == 0.0
+        assert abs(w[1] - (0.3 + vc.WINDSCREEN_HEIGHT * 0.4)) < 0.01
+        assert abs(w[2] - (0.8 - (w[1] - 0.3) * 1.5)) < 1e-9
+
+    # Tapered V-pillar (wider at bottom than top, like JAG_XK120_54): the narrowest
+    # grazing slice at +/-0.02 only hits the upper half, but median y stays on 57%.
+    left = quad((-0.6, 0.3, 0.8), (-0.035, 0.3, 0.8), (-0.018, 0.7, 0.2), (-0.6, 0.7, 0.2))
+    right = quad((0.035, 0.3, 0.8), (0.6, 0.3, 0.8), (0.6, 0.7, 0.2), (0.018, 0.7, 0.2))
+    w = vc.windscreen_centre(left + right)
+    assert w is not None and w[0] == 0.0
+    assert abs(w[1] - (0.3 + vc.WINDSCREEN_HEIGHT * 0.4)) < 0.015
+    assert abs(w[2] - (0.8 - (w[1] - 0.3) * 1.5)) < 1e-6
+
+    # Gap wider than CENTRE_BAND on both sides: no glass in the centre band.
+    wide_left = quad((-0.7, 0.3, 0.8), (-0.2, 0.3, 0.8), (-0.2, 0.7, 0.2), (-0.7, 0.7, 0.2))
+    wide_right = quad((0.2, 0.3, 0.8), (0.7, 0.3, 0.8), (0.7, 0.7, 0.2), (0.2, 0.7, 0.2))
+    assert vc.windscreen_centre(wide_left + wide_right) is None
+
+
+def test_windscreen_centre_rejects_asymmetric_single_side_aero_screen():
+    # Single-driver RHD wraparound screen barely grazing x = 0 (like LOT_Eleven_56, #714).
+    rhd_aero = quad((-0.51, 0.59, -0.05), (0.02, 0.59, -0.91), (0.02, 0.73, -0.95), (-0.51, 0.73, -0.10))
+    assert vc.windscreen_centre(rhd_aero) is None
+    # LHD mirror image barely crossing x = 0 onto -x.
+    lhd_aero = quad((-0.02, 0.59, -0.91), (0.51, 0.59, -0.05), (0.51, 0.73, -0.10), (-0.02, 0.73, -0.95))
+    assert vc.windscreen_centre(lhd_aero) is None
+
+
+def test_windscreen_centre_open_cockpit_and_seam_fallback():
+    import numpy as np
+
+    # Open-cockpit cars with no windscreen triangles.
+    assert vc.windscreen_centre([]) is None
+    assert vc.windscreen_centre(np.zeros((0, 3, 3))) is None
+
+    # A windscreen with a 2 mm horizontal seam right at 57% height on x = 0 (like SAA_99Turbo_78)
+    # recovers via the +/-0.01 symmetric fallback rather than returning None.
+    y_mid = 0.3 + vc.WINDSCREEN_HEIGHT * 0.4
+    seam_lo = quad((-0.6, 0.3, 0.8), (0.6, 0.3, 0.8), (0.6, y_mid - 0.002, 0.8), (-0.6, y_mid - 0.002, 0.8))
+    seam_hi = quad((-0.6, y_mid + 0.002, 0.8), (0.6, y_mid + 0.002, 0.8), (0.6, 0.7, 0.8), (-0.6, 0.7, 0.8))
+    # Bridge the seam away from x = 0 (at |x| >= 0.005) so only x = 0 has the pinhole.
+    bridge_l = quad(
+        (-0.6, y_mid - 0.003, 0.8),
+        (-0.005, y_mid - 0.003, 0.8),
+        (-0.005, y_mid + 0.003, 0.8),
+        (-0.6, y_mid + 0.003, 0.8),
+    )
+    bridge_r = quad(
+        (0.005, y_mid - 0.003, 0.8), (0.6, y_mid - 0.003, 0.8), (0.6, y_mid + 0.003, 0.8), (0.005, y_mid + 0.003, 0.8)
+    )
+    w = vc.windscreen_centre(seam_lo + seam_hi + bridge_l + bridge_r)
+    assert w is not None and w[0] == 0.0
+    assert abs(w[1] - y_mid) < 0.01
+    assert abs(w[2] - 0.8) < 1e-6
+
+
 def test_lexan_windscreen_is_the_windscreen():
     # Race cars name the windscreen lexanF, Forza's glassF (#439); other sections don't count.
     from dsfforza.formats import carbin
