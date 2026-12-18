@@ -622,7 +622,7 @@ def convert(
             cover_emit = None
             if tex_full is not None:
                 t0 = time.perf_counter()
-                if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp):
+                if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp, lamps=lamps):
                     log(
                         f"lights: rear tail lamps ranked per planned lamp, atlas encoded ({time.perf_counter() - t0:.2f} s)"
                     )

@@ -2736,5 +2736,217 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             self.assertEqual(tex.owners[(id(sub_cov), new_k)], 7 if orig_k == 0 else 9)
 
 
+class TestDerivedLampRgbAndGlow(unittest.TestCase):
+    """Tests for #783: data-derived opaque Lights RGB (PWL * ClearDay knee) and derived
+    Forza-to-DSF emission alpha across all non-headlamp Forza emitting techniques."""
+
+    def test_lamp_glow_scale_all_techniques_and_dsf_slot_overrides(self) -> None:
+        # FH1/FM4 default scales match confirmed-static Normal.xml & shaders_v16.fxobj values.
+        self.assertAlmostEqual(ls.lamp_glow_scale("indicator_left", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6)
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("lights_gls_indicator_right", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6
+        )
+        self.assertAlmostEqual(ls.lamp_glow_scale("reverse_light", {}), 1.0 / ls.DSF_REV_WHITE_LIN, places=6)
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("lights_gls_reverse_light", {}),
+            ls._srgb_to_lin_scalar(0.6) / ls.DSF_REV_WHITE_LIN,
+            places=6,
+        )
+        self.assertAlmostEqual(ls.lamp_glow_scale("slorange", {}), 1.0 / ls.DSF_POS_AMBER_LIN, places=6)
+        self.assertAlmostEqual(ls.lamp_glow_scale("slinlorange", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6)
+        self.assertAlmostEqual(ls.lamp_glow_scale("drlwhite", {}), 1.0 / ls.DSF_POS_WHITE_LIN, places=6)
+        self.assertAlmostEqual(ls.lamp_glow_scale("drlinlorange", {}), 1.0 / ls.DSF_DRL_IND_AMBER_LIN, places=6)
+        self.assertAlmostEqual(ls.lamp_glow_scale("fogwhite", {}), 0.8 / ls.DSF_FOG_WHITE_LIN, places=6)
+        self.assertAlmostEqual(ls.lamp_glow_scale("brkreverse", {}), 1.0 / ls.DSF_REV_WHITE_LIN, places=6)
+
+        # Finalized LampPlan slot overrides: US-spec red indicator promoted to 0x19/RED,
+        # brkreverse on red brake entry, and sidelight sharing a 0x1D day-lit headlamp slot.
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("indicator_left", {}, dsf_type=0x19, dsf_colour=6),
+            1.0 / ls.DSF_BRAKE_RED_LIN,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("brkreverse", {}, dsf_type=0x18, dsf_colour=6),
+            1.5 / ls.DSF_BRAKE_RED_LIN,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("slorange", {}, dsf_type=0x1D, dsf_colour=8),
+            1.0 / (5.0 * 1.0 * 1.0),
+            places=6,
+        )
+
+        # Per-car ShaderSettings.xml overrides are linearised via sRGB->linear.
+        xml = {"lights_gls_indicator_left": {"indicatorlightcolor": (2.0, 0.5, 0.0, 1.0)}}
+        self.assertAlmostEqual(
+            ls.lamp_glow_scale("lights_gls_indicator_left", xml),
+            ls._srgb_to_lin_scalar(2.0) / ls.DSF_IND_AMBER_LIN,
+            places=6,
+        )
+
+        # Non-emitting techniques and lenses return None.
+        for non_emit in ("lights_gls_noemit", "textured_reflector", "reflector", "head_light", "detail_glass_red"):
+            self.assertIsNone(ls.lamp_glow_scale(non_emit, {}))
+
+    def test_derived_lamp_rgb_smooth_across_hue_boundary_and_parity(self) -> None:
+        from dsfforza.convert import paint
+
+        # Sweep G across the old r = 1.6 * g (G = 159.375) hue threshold at R=255, B=0.
+        gs = np.arange(0, 256, dtype=np.int64)
+        rs = np.full_like(gs, 255)
+        bs = np.zeros_like(gs)
+        batch = dm._derived_lamp_rgb_batch(rs, gs, bs)
+        self.assertEqual(batch.shape, (256, 3))
+
+        # Exact parity between vectorized batch and scalar helper across the full sweep + neutrals.
+        for g_val in (0, 40, 85, 155, 159, 160, 165, 220, 255):
+            self.assertEqual(tuple(int(c) for c in batch[g_val]), dm.derived_lamp_rgb(255, g_val, 0))
+        for rgb in ((0, 0, 0), (64, 64, 64), (128, 128, 128), (192, 192, 192), (255, 255, 255), (219, 1, 10)):
+            b1 = dm._derived_lamp_rgb_batch(
+                np.array([rgb[0]], dtype=np.int64),
+                np.array([rgb[1]], dtype=np.int64),
+                np.array([rgb[2]], dtype=np.int64),
+            )[0]
+            self.assertEqual(tuple(int(c) for c in b1), dm.derived_lamp_rgb(*rgb))
+
+        # Strictly smooth across the old 1.6 * g cliff (zero step or discontinuity).
+        diffs_r = np.abs(np.diff(batch[140:180, 0].astype(np.int64)))
+        diffs_g = np.abs(np.diff(batch[140:180, 1].astype(np.int64)))
+        self.assertLessEqual(int(diffs_r.max()), 2)
+        self.assertLessEqual(int(diffs_g.max()), 2)
+        # Monotonic G across the amber ramp; zero hue-split inversion on R.
+        self.assertTrue((np.diff(batch[80:200, 1].astype(np.int64)) >= 0).all())
+        self.assertTrue((np.diff(batch[80:200, 0].astype(np.int64)) >= 0).all())
+
+        # Linear chromaticity R:G preserved at BMW M3 E30 indicator colours (255, 85, 0) and (255, 165, 0).
+        lut = dm._pwl_lin_lut()
+        for r_in, g_in in ((255, 85), (255, 165)):
+            ro, go, bo = dm.derived_lamp_rgb(r_in, g_in, 0)
+            self.assertEqual(bo, 0)
+            r_lin_out = paint.srgb_to_linear(ro / 255.0)
+            g_lin_out = paint.srgb_to_linear(go / 255.0)
+            self.assertAlmostEqual(g_lin_out / r_lin_out, float(lut[g_in] / lut[r_in]), delta=0.015)
+
+    def test_native_lamp_glow_amber_indicator_reverse_no_hole_and_bucket_isolation(self) -> None:
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert import lights
+        from dsfforza.formats.carbin import Section, SubSection, Vertex
+
+        sw, sh = 32, 16
+        # Left half x=[0..8): deep orange (255, 85, 0, 201) [old is_red]
+        # Next x=[8..16): bright yellow-orange (255, 165, 0, 201) [old is_amber]
+        # Next x=[16..24): white reverse (235, 230, 238, 220)
+        # Right x=[24..32): red noemit (164, 0, 0, 194)
+        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
+        arr[:, 0:8] = [255, 85, 0, 201]
+        arr[:, 8:16] = [255, 165, 0, 201]
+        arr[:, 16:24] = [235, 230, 238, 220]
+        arr[:, 24:32] = [164, 0, 0, 194]
+        raw_bytes = bytearray(arr.tobytes())
+
+        class _Atlases:
+            def get(self, _fam):
+                return (sw, sh, raw_bytes)
+
+        def quad(u0: float, u1: float, z: float) -> list[Vertex]:
+            return [
+                Vertex((0.0, 0.0, z), (u0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((0.2, 0.0, z), (u1, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((0.2, 0.2, z), (u1, 1.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+                Vertex((0.0, 0.2, z), (u0, 1.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
+            ]
+
+        # Indicator spans both [0..8) and [8..16) across the old r=1.6*g boundary.
+        # Front head_light overlaps [0..4) to verify bucket isolation splits a conflicting emitter.
+        verts = (
+            quad(0.0, 0.5, 2.0)  # 0..3: lights_gls_indicator_left (rear)
+            + quad(0.5, 0.75, 2.0)  # 4..7: lights_gls_reverse_light (rear)
+            + quad(0.75, 1.0, 2.0)  # 8..11: lights_gls_noemit (rear)
+            + quad(0.0, 0.125, -2.0)  # 12..15: head_light (front, overlaps [0..4))
+        )
+        sub_ind = SubSection("lights_gls_indicator_left", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
+        sub_rev = SubSection("lights_gls_reverse_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
+        sub_no = SubSection("lights_gls_noemit", 1, 4, (0.0, 1.0, 0.0, 1.0), [8, 9, 10, 8, 10, 11])
+        sub_hd = SubSection("head_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [12, 13, 14, 12, 14, 15])
+        sec = Section(
+            "glassLTL",
+            (0.0, 0.0, 0.0),
+            (-1.0, 0.0, -2.0),
+            (1.0, 1.0, 2.0),
+            lod_vertices=verts,
+            subsections=[sub_ind, sub_rev, sub_no, sub_hd],
+        )
+
+        t = dm.Texturing(Path(), native_optics=True)
+        t.atlases = _Atlases()
+        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
+        t._raw_lights_rgba = bytes(raw_bytes)
+        for sub in (sub_ind, sub_rev, sub_no, sub_hd):
+            t.resolved[(id(sec), id(sub))] = fm.SubMaterial(
+                sub.material, fm.TEXTURED, fm.LIGHTS, "textured", (0.0, 1.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0)
+            )
+
+        # Bucket split separates conflicting lights_gls_indicator_left onto fm.LIGHTS_REAR while
+        # keeping head_light protected in _front_lights_uv.
+        t._split_conflicting_rear_lights([sec], {1})
+        self.assertIsNotNone(t._front_lights_uv)
+        self.assertTrue(bool(t._front_lights_uv[8, 2]))
+        self.assertEqual(t.resolved[(id(sec), id(sub_ind))].family, fm.LIGHTS_REAR)
+        self.assertEqual(t.resolved[(id(sec), id(sub_rev))].family, fm.LIGHTS)
+
+        # Build finalized LampPlan with indicator (0x04/AMBER) and reverse (0x08/WHITE).
+        plan = lights.LampPlan()
+        k_ind = ("indicator", "L", False, 0)
+        k_rev = ("reverse", "L", False, 0)
+        l_ind = lights.Lamp("indicator", "L", False, lights.AMBER, light_id=2)
+        l_rev = lights.Lamp("reverse", "L", False, lights.WHITE, light_id=4)
+        plan.lamps[k_ind] = l_ind
+        plan.lamps[k_rev] = l_rev
+        plan.slots = [(0, 2, l_ind), (0, 4, l_rev)]
+        for k in (0, 1):
+            plan.tri_lamp[(id(sub_ind), k)] = k_ind
+            plan.tri_lamp[(id(sub_rev), k)] = k_rev
+
+        self.assertTrue(t.set_native_lamp_tris([sec], plan))
+        rear_main, rear_splits = t._native_rear_lamp_glow(arr)
+        self.assertIsNotNone(rear_main)
+        self.assertIn(fm.LIGHTS_REAR, rear_splits)
+        ind_glow = rear_splits[fm.LIGHTS_REAR]
+
+        # Uniform derived alpha (~80.4) across BOTH sides of r=1.6*g — zero inverted alpha hole!
+        expected_ind = (1.0 / ls.DSF_IND_AMBER_LIN) * (201.0 / 255.0) * 255.0
+        np.testing.assert_allclose(ind_glow[8, 4], expected_ind, atol=1e-4)
+        np.testing.assert_allclose(ind_glow[8, 12], expected_ind, atol=1e-4)
+        # lights_gls_reverse_light uses Normal.xml ReverseLightColor=0.6 (~14.0).
+        expected_rev = (ls._srgb_to_lin_scalar(0.6) / ls.DSF_REV_WHITE_LIN) * (220.0 / 255.0) * 255.0
+        np.testing.assert_allclose(rear_main[8, 20], expected_rev, atol=1e-4)
+        # lights_gls_noemit is explicitly zeroed.
+        self.assertEqual(float(rear_main[8, 28]), 0.0)
+
+        # Native RGB conversion eliminates the yellow/brown cliff while legacy native_optics=False keeps it.
+        conv_native = t._convert_lights_batch(
+            np.array([255, 255, 255, 255], dtype=np.int64),
+            np.array([85, 159, 160, 165], dtype=np.int64),
+            np.array([0, 0, 0, 0], dtype=np.int64),
+            np.array([201, 201, 201, 201], dtype=np.int64),
+        )
+        self.assertEqual(tuple(int(c) for c in conv_native[0, :3]), dm.derived_lamp_rgb(255, 85, 0))
+        self.assertEqual(tuple(int(c) for c in conv_native[3, :3]), dm.derived_lamp_rgb(255, 165, 0))
+        # Zero cliff right across r = 1.6 * g (G=159 -> G=160).
+        self.assertLessEqual(abs(int(conv_native[2, 0]) - int(conv_native[1, 0])), 1)
+        self.assertLess(abs(int(conv_native[3, 0]) - int(conv_native[0, 0])), 25)
+
+        t_leg = dm.Texturing(Path(), native_optics=False)
+        conv_leg = t_leg._convert_lights_batch(
+            np.array([255, 255], dtype=np.int64),
+            np.array([159, 160], dtype=np.int64),
+            np.array([0, 0], dtype=np.int64),
+            np.array([201, 201], dtype=np.int64),
+        )
+        # Legacy matched_lamp_texel has a >30-byte cliff across the single G=159 -> 160 step.
+        self.assertGreater(int(conv_leg[1, 0]) - int(conv_leg[0, 0]), 30)
+
+
 if __name__ == "__main__":
     unittest.main()
