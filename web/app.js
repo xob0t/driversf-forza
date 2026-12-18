@@ -1,8 +1,12 @@
 // Main UI & Pyodide Web Worker Pool controller for the static browser Web Builder.
 
 import {
+  AsyncWritePipeline,
   FileListGameSource,
+  WarmWorkerPool,
   addSavedForzaHandle,
+  buildCarDsfcarBlob,
+  buildMountSignature,
   buildStoredZipBlob,
   clearGameHandle,
   clearSavedForzaHandles,
@@ -15,7 +19,7 @@ import {
   pickGameDirectory,
   probePickedForzaFiles,
   queryHandlePermission,
-  readStoredZip,
+  readStoredZipMember,
   requestHandlePermission,
   saveGameHandle,
   scanForzaDirectoryHandle,
@@ -28,8 +32,8 @@ import {
   checkPluginCapabilitiesForRequires,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
-import { ddsFileToBlob, terminateThumbWorkers } from "./dds-decode.js";
-import { PersistentThumbCache, ViewportThumbQueue } from "./thumb-queue.js";
+import { ddsBufferToBlob, ddsFileToBlob, terminateThumbWorkers } from "./dds-decode.js";
+import { PersistentThumbCache, ViewportThumbQueue, seedThumbFromDds } from "./thumb-queue.js";
 import { wireRosterSelection } from "./roster-selection.js";
 
 const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "plate.png", "emblem.dds"]);
@@ -37,14 +41,20 @@ const LIGHTWEIGHT_CAR_FILES = new Set(["car.json", "picture.dds", "badge.png", "
 // --- Worker RPC wrapper ---------------------------------------------------------------------
 
 class PyodideWorkerClient {
-  constructor(slotIndex, onLog, onProgress) {
+  constructor(slotIndex, onLog, onProgress, onCrash = null) {
     this.slotIndex = slotIndex;
     this.worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     this.nextId = 1;
     this.pending = new Map();
     this.initialized = false;
+    this.terminated = false;
+    this.crashed = false;
+    this.lastPrepareSig = null;
+    this.lastPrepareOpfsVersion = -1;
+    this.lastMountedForza = null;
     this.onLog = onLog;
     this.onProgress = onProgress;
+    this.onCrash = onCrash;
 
     this.worker.onmessage = (event) => {
       const msg = event.data || {};
@@ -69,14 +79,25 @@ class PyodideWorkerClient {
     };
 
     this.worker.onerror = (err) => {
+      this.crashed = true;
+      this.terminated = true;
       for (const { reject } of this.pending.values()) {
         reject(new Error(err?.message || "Web Worker crashed"));
       }
       this.pending.clear();
+      this.onCrash?.(this, err);
     };
   }
 
+  invalidateMount() {
+    this.lastPrepareSig = null;
+    this.lastMountedForza = null;
+  }
+
   call(type, payload, transfer = []) {
+    if (this.terminated || this.crashed) {
+      return Promise.reject(new Error("Worker is no longer running"));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -93,6 +114,7 @@ class PyodideWorkerClient {
   }
 
   terminate() {
+    this.terminated = true;
     for (const { reject } of this.pending.values()) {
       reject(new Error("Worker terminated"));
     }
@@ -117,6 +139,9 @@ const state = {
   lastSelectedKey: null,
   currentBuilder: null,
   discoveryWorker: null,
+  lastPrewarmSig: null,
+  opfsVersion: 0,
+  buildGeneration: 0,
   discovering: false,
   building: false,
   cancelRequested: false,
@@ -359,16 +384,48 @@ async function loadManifest() {
   }
 }
 
-// --- Discovery worker lifecycle -------------------------------------------------------------
+// --- Discovery & build worker pool lifecycle ------------------------------------------------
+
+const BUILD_WORKER_IDLE_MS = 3 * 60 * 1000;
+const buildWorkerPool = new WarmWorkerPool({
+  idleTimeoutMs: BUILD_WORKER_IDLE_MS,
+  createWorker: (slotIndex) =>
+    new PyodideWorkerClient(
+      slotIndex,
+      (slot, line) => appendLog(`[worker ${slot}] ${line}`),
+      null,
+      (client) => buildWorkerPool.evict(client),
+    ),
+});
+
+function cleanupWorkers() {
+  buildWorkerPool.terminateAll();
+  if (state.discoveryWorker) {
+    state.discoveryWorker.terminate();
+    state.discoveryWorker = null;
+  }
+  state.lastPrewarmSig = null;
+  terminateThumbWorkers();
+}
 
 async function getDiscoveryWorker() {
   if (!state.manifest) throw new Error("manifest.json is not loaded");
+  if (state.discoveryWorker && (state.discoveryWorker.crashed || state.discoveryWorker.terminated)) {
+    state.discoveryWorker = null;
+    state.lastPrewarmSig = null;
+  }
   if (!state.discoveryWorker) {
     state.discoveryWorker = new PyodideWorkerClient(
       0,
       (_slot, line) => appendLog(`[worker 0] ${line}`),
       (_slot, _stage, detail) => {
         if (detail) dom.discoverProgressText.textContent = detail;
+      },
+      (client) => {
+        if (state.discoveryWorker === client) {
+          state.discoveryWorker = null;
+          state.lastPrewarmSig = null;
+        }
       },
     );
   }
@@ -475,6 +532,7 @@ async function runOperation(task) {
 }
 
 async function rescan() {
+  state.lastPrewarmSig = null;
   state.gameSource?.invalidateCarHandleCache?.();
   clearCarThumbs();
   const [checklist, autoForza] = await Promise.all([
@@ -511,6 +569,9 @@ function clearCarThumbs() {
 }
 
 async function onGameSourceSelected(gameSource) {
+  buildWorkerPool.terminateAll();
+  state.lastPrewarmSig = null;
+  state.discoveryWorker?.invalidateMount();
   clearCarThumbs();
   state.gameSource = gameSource;
   state.autoForza = [];
@@ -806,7 +867,9 @@ async function runDiscover() {
     const worker = await getDiscoveryWorker();
     const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: false });
     const forzaFiles = allForzaFiles();
+    worker.invalidateMount();
     const result = await worker.call("discover", { gameFiles, forzaFiles });
+    state.opfsVersion++;
 
     if (result.builder) {
       state.currentBuilder = result.builder;
@@ -1276,6 +1339,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
+  worker.invalidateMount();
   const res = await worker.call("applyManager", {
     gameFiles,
     actions,
@@ -1377,6 +1441,7 @@ function showStudio(visible) {
 }
 
 function resetBuild() {
+  state.buildGeneration++;
   for (const url of state.thumbUrls) URL.revokeObjectURL(url);
   state.thumbUrls = [];
   state.overlayBlob = null;
@@ -1403,6 +1468,7 @@ function appendBuildCard(res) {
   card.className = `car-card ${res.ok ? "ok" : "fail"}`;
 
   let thumbHtml = '<div class="car-thumb muted">No preview</div>';
+  const hasDdsPreview = Boolean(res.picture_dds_buffer);
   if (res.picture_png_bytes) {
     const blob = new Blob([res.picture_png_bytes], { type: "image/png" });
     const url = URL.createObjectURL(blob);
@@ -1411,10 +1477,16 @@ function appendBuildCard(res) {
     if (res.ok && res.key) {
       const prev = state.carThumbs.get(res.key);
       if (prev?.url) URL.revokeObjectURL(prev.url);
-      state.carThumbs.set(res.key, { stamp: `built:${Date.now()}`, url: URL.createObjectURL(blob) });
+      state.carThumbs.set(res.key, { stamp: res.picture_stamp || `built:${Date.now()}`, url: URL.createObjectURL(blob) });
       thumbQueue.cancel(res.key);
-      thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
+      if (res.picture_stamp) {
+        thumbCache.put(thumbFolderScope(), res.key, res.picture_stamp, blob).catch(() => {});
+      } else {
+        thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
+      }
     }
+  } else if (hasDdsPreview) {
+    thumbHtml = '<div class="car-thumb muted">Rendering preview…</div>';
   } else if (res.ok && res.key) {
     const prev = state.carThumbs.get(res.key);
     if (prev?.url) URL.revokeObjectURL(prev.url);
@@ -1423,11 +1495,13 @@ function appendBuildCard(res) {
     thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
   }
 
-  const sizeText = res.dsfcar_bytes ? formatBytes(res.dsfcar_bytes.byteLength) : "";
+  const byteSize = res.dsfcar_bytes ? res.dsfcar_bytes.byteLength : (res.dsfcar_size || 0);
+  const sizeText = byteSize ? formatBytes(byteSize) : "";
   if (res.report?.host) card.title = `Host #${res.report.host}`;
   const metaLine = res.ok
     ? [`${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
     : res.error || "Conversion failed";
+  const canDownload = Boolean(res.ok && (res.dsfcar_bytes || res.canLazyDownload));
 
   card.innerHTML = `
     ${thumbHtml}
@@ -1437,7 +1511,7 @@ function appendBuildCard(res) {
       <div class="car-card-foot">
         <span class="badge ${res.ok ? "badge-ok" : "badge-err"}">${res.ok ? "Built" : "Failed"}</span>
         ${
-          res.dsfcar_bytes
+          canDownload
             ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}">.dsfcar</button>`
             : ""
         }
@@ -1445,12 +1519,84 @@ function appendBuildCard(res) {
     </div>
   `;
 
-  if (res.dsfcar_bytes) {
+  if (hasDdsPreview) {
+    const ddsBuffer = res.picture_dds_buffer;
+    const gs = state.gameSource;
+    const scope = thumbFolderScope(gs);
+    const buildGen = state.buildGeneration;
+    const thumbBox = card.querySelector(".car-thumb");
+    const altText = res.display || res.media || "";
+    const seedKey = res.ok && res.key && res.picture_stamp ? res.key : null;
+    if (res.ok && res.key && !res.picture_stamp && gs?.writable) {
+      const prev = state.carThumbs.get(res.key);
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      state.carThumbs.delete(res.key);
+      thumbQueue.cancel(res.key);
+      thumbCache.delete(scope, res.key).catch(() => {});
+    }
+    seedThumbFromDds({
+      ddsBuffer,
+      key: seedKey,
+      stamp: res.picture_stamp || null,
+      scope,
+      decodeDdsToBlob: ddsBufferToBlob,
+      thumbCache,
+      carThumbs: state.carThumbs,
+      thumbQueue,
+      isStale: () => state.gameSource !== gs,
+    })
+      .then(({ blob, garageUrl }) => {
+        if (buildGen === state.buildGeneration && thumbBox) {
+          const cardUrl = URL.createObjectURL(blob);
+          state.thumbUrls.push(cardUrl);
+          const img = document.createElement("img");
+          img.src = cardUrl;
+          img.alt = altText;
+          img.loading = "lazy";
+          thumbBox.classList.remove("muted");
+          thumbBox.replaceChildren(img);
+        }
+        if (garageUrl && seedKey && state.gameSource === gs) {
+          applyThumbToDom(seedKey, garageUrl);
+        }
+      })
+      .catch(() => {
+        if (buildGen === state.buildGeneration && thumbBox) {
+          thumbBox.textContent = "No preview";
+        }
+        if (res.ok && res.key && state.gameSource === gs) {
+          thumbCache.delete(scope, res.key).catch(() => {});
+        }
+      });
+  }
+
+  if (canDownload) {
     const dlBtn = card.querySelector("[data-dl-pkg]");
-    const bytes = res.dsfcar_bytes;
-    dlBtn?.addEventListener("click", () => {
-      triggerDownload(new Blob([bytes], { type: "application/zip" }), `${res.key}.dsfcar`);
-    });
+    if (res.dsfcar_bytes) {
+      const bytes = res.dsfcar_bytes;
+      dlBtn?.addEventListener("click", () => {
+        triggerDownload(new Blob([bytes], { type: "application/zip" }), `${res.key}.dsfcar`);
+      });
+    } else if (res.canLazyDownload) {
+      const gs = state.gameSource;
+      const carKey = res.key;
+      dlBtn?.addEventListener("click", async () => {
+        if (!gs || dlBtn.disabled) return;
+        const origText = dlBtn.textContent;
+        dlBtn.disabled = true;
+        dlBtn.textContent = "Packing…";
+        try {
+          const blob = await buildCarDsfcarBlob(gs, carKey);
+          triggerDownload(blob, `${carKey}.dsfcar`);
+        } catch (err) {
+          showBanner(dom.globalBanner, `Could not pack ${carKey}.dsfcar: ${err.message}`, "err");
+          appendLog(`[download] Failed to pack ${carKey}.dsfcar: ${err.message}`);
+        } finally {
+          dlBtn.disabled = false;
+          dlBtn.textContent = origText;
+        }
+      });
+    }
   }
 
   dom.buildFeed.prepend(card);
@@ -1502,8 +1648,7 @@ async function startBuild() {
   const slotStates = Array.from({ length: poolSize }, () => ({ busy: false, text: "starting..." }));
   renderWorkerSlots(slotStates);
 
-  const extraWorkers = [];
-  const completedUnpacked = []; // for direct incremental install
+  const completedUnpacked = []; // for direct incremental install (lightweight metadata/images only)
   const completedPackages = []; // for read-only zip install
   let finalMgrStatus = null;
   let okCount = 0;
@@ -1522,14 +1667,19 @@ async function startBuild() {
   };
   const timer = setInterval(updateClock, 1000);
   const onProgress = (slot, stage, detail) => {
+    if (!slotStates[slot]) return;
     slotStates[slot] = { ...slotStates[slot], busy: true, text: stage === "convert" ? "Converting" : detail || stage };
     renderWorkerSlots(slotStates);
   };
-  const discovery = state.discoveryWorker;
-  const originalProgress = discovery.onProgress;
-  discovery.onProgress = onProgress;
+  let discovery = null;
+  let originalProgress = null;
+  let poolAcquired = false;
 
   try {
+    discovery = await getDiscoveryWorker();
+    originalProgress = discovery.onProgress;
+    discovery.onProgress = onProgress;
+
     // Auto-install text runtime files (`dsfcars.ini`, `bootstrap.lua`, `register.lua`) in writable mode.
     if (state.gameSource.writable && !state.checklist?.textRuntimeReady) {
       dom.buildSummaryText.textContent = "Installing Lua scripts & dsfcars.ini...";
@@ -1544,58 +1694,101 @@ async function startBuild() {
 
     const gameFiles = await state.gameSource.collectWorkerFiles({ includeCars: false });
     const forzaFiles = allForzaFiles();
+    const buildSig = buildMountSignature(gameFiles, forzaFiles);
 
-    // Step A & B (overlapped): Spawn and boot extra conversion workers in parallel with
-    // `prewarm()` on the discovery worker so Pyodide/package startup is hidden behind prewarm.
-    const workers = [discovery];
+    // Step A & B (overlapped): Reuse warm extra workers from `buildWorkerPool` and boot any
+    // newly spawned workers in parallel with `prewarm()` on the discovery worker.
+    const { workers: extraWorkers, reusedCount, spawnedCount } = buildWorkerPool.acquire(poolSize - 1);
+    poolAcquired = true;
+    const workers = [discovery, ...extraWorkers];
     const workerInitPromises = [Promise.resolve({ ok: true })];
-    for (let i = 1; i < poolSize; i++) {
-      const w = new PyodideWorkerClient(
-        i,
-        (slot, line) => appendLog(`[worker ${slot}] ${line}`),
-        onProgress,
-      );
-      extraWorkers.push(w);
-      workers.push(w);
-      slotStates[i] = { busy: true, text: "loading Pyodide..." };
+    for (let i = 1; i < workers.length; i++) {
+      const w = workers[i];
       const idx = i;
-      workerInitPromises.push(
-        w.ensureInit(state.manifest).then(
-          () => {
-            slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
-            renderWorkerSlots(slotStates);
-            return { ok: true };
-          },
-          (err) => ({ ok: false, err }),
-        ),
+      w.slotIndex = idx;
+      w.onProgress = onProgress;
+      if (w.initialized) {
+        slotStates[idx] = { busy: false, text: "ready (warm)" };
+        workerInitPromises.push(Promise.resolve({ ok: true }));
+      } else {
+        slotStates[idx] = { busy: true, text: "loading Pyodide..." };
+        workerInitPromises.push(
+          w.ensureInit(state.manifest).then(
+            () => {
+              slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
+              renderWorkerSlots(slotStates);
+              return { ok: true };
+            },
+            (err) => {
+              buildWorkerPool.evict(w);
+              return { ok: false, err };
+            },
+          ),
+        );
+      }
+    }
+    if (reusedCount > 0) {
+      appendLog(
+        `[pool] Reusing ${reusedCount} warm build worker${reusedCount === 1 ? "" : "s"}${
+          spawnedCount ? `, starting ${spawnedCount} new` : ""
+        }`,
       );
     }
 
-    slotStates[0] = { busy: true, text: "prewarming shared caches..." };
-    renderWorkerSlots(slotStates);
-    const prewarmRes = await discovery.call("prewarm", {
-      gameFiles,
-      forzaFiles,
-      includeBackdrop: true,
-    });
-    appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
+    if (state.lastPrewarmSig === buildSig) {
+      slotStates[0] = { busy: false, text: "ready (warm caches)" };
+      renderWorkerSlots(slotStates);
+      appendLog("[prewarm] Skipping prewarm (shared caches already warm for current sources)");
+    } else {
+      slotStates[0] = { busy: true, text: "prewarming shared caches..." };
+      renderWorkerSlots(slotStates);
+      const prewarmRes = await discovery.call("prewarm", {
+        gameFiles,
+        forzaFiles,
+        includeBackdrop: true,
+      });
+      state.lastPrewarmSig = buildSig;
+      state.opfsVersion++;
+      discovery.lastPrepareSig = buildSig;
+      discovery.lastPrepareOpfsVersion = state.opfsVersion;
+      discovery.lastMountedForza = prewarmRes.mountedForza || [];
+      appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
+    }
     if (state.cancelRequested) {
       dom.buildSummaryText.textContent = "Build cancelled before conversion started.";
       return;
     }
 
-    // Wait for any still-booting extra workers, then sync OPFS caches and mount sources.
+    // Wait for any still-booting extra workers, then sync OPFS caches and mount sources
+    // (skipped completely on warm workers whose mount signature & OPFS version match).
     dom.buildSummaryText.textContent = `Preparing ${poolSize} Pyodide worker${poolSize > 1 ? "s" : ""}...`;
     const mountedForzaPerSlot = await Promise.all(
       workers.map(async (w, idx) => {
         const initRes = await workerInitPromises[idx];
         if (!initRes.ok) throw initRes.err;
+        if (
+          w.lastPrepareSig === buildSig &&
+          w.lastPrepareOpfsVersion === state.opfsVersion &&
+          Array.isArray(w.lastMountedForza)
+        ) {
+          slotStates[idx] = { busy: false, text: "idle (warm)" };
+          renderWorkerSlots(slotStates);
+          return w.lastMountedForza;
+        }
         slotStates[idx] = { busy: true, text: "mounting sources..." };
         renderWorkerSlots(slotStates);
-        const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
-        slotStates[idx] = { busy: false, text: "idle" };
-        renderWorkerSlots(slotStates);
-        return prep.mountedForza || [];
+        try {
+          const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
+          w.lastPrepareSig = buildSig;
+          w.lastPrepareOpfsVersion = state.opfsVersion;
+          w.lastMountedForza = prep.mountedForza || [];
+          slotStates[idx] = { busy: false, text: "idle" };
+          renderWorkerSlots(slotStates);
+          return w.lastMountedForza;
+        } catch (err) {
+          if (idx > 0 && w.crashed) buildWorkerPool.evict(w);
+          throw err;
+        }
       }),
     );
 
@@ -1603,7 +1796,11 @@ async function startBuild() {
     const mountedIsos = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "xiso");
     const mountedDlc = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "stfs");
 
-    // Step C: Fan out queue across workers with incremental per-car writes.
+    // Step C: Fan out queue across workers with overlapped parallel disk writes in writable mode.
+    const writable = Boolean(state.gameSource.writable);
+    const writePipeline = writable
+      ? new AsyncWritePipeline({ concurrency: 2, maxPending: Math.max(2, poolSize) })
+      : null;
     const queue = [...selectedCars];
     conversionStart = Date.now();
     const updateProgress = () => {
@@ -1616,7 +1813,7 @@ async function startBuild() {
     updateProgress();
 
     const runSlot = async (worker, slotIdx) => {
-      while (!state.cancelRequested && queue.length > 0) {
+      while (!state.cancelRequested && queue.length > 0 && !worker.crashed && !worker.terminated) {
         const car = queue.shift();
         slotStates[slotIdx] = { busy: true, car: car.display || car.media, text: "Converting" };
         renderWorkerSlots(slotStates);
@@ -1635,13 +1832,16 @@ async function startBuild() {
           dlc_files: mountedDlc,
           builder: state.currentBuilder,
           render_picture: true,
-          check_plugin: Boolean(state.gameSource.writable),
+          render_preview_png: false,
+          unpack_only: writable,
+          check_plugin: writable,
         };
 
         let res;
         try {
           res = await worker.call("buildCar", { job });
         } catch (err) {
+          if (slotIdx > 0 && worker.crashed) buildWorkerPool.evict(worker);
           res = {
             ok: false,
             key: car.key,
@@ -1652,54 +1852,124 @@ async function startBuild() {
           };
         }
 
-        if (res.ok && res.dsfcar_bytes) {
-          appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_bytes.byteLength)})`);
-
-          // Incremental per-car install!
-          if (state.gameSource.writable) {
-            try {
-              slotStates[slotIdx].text = "Installing";
-              renderWorkerSlots(slotStates);
-              const members = readStoredZip(res.dsfcar_bytes);
-              const compat = canWriteUnpackedPackage(state.checklist, members);
-              if (!compat.ok) {
-                throw new Error(compat.reason);
-              }
+        if (writable) {
+          if (res.ok && res.members) {
+            const members = new Map(Object.entries(res.members));
+            res.members = null;
+            const compat = canWriteUnpackedPackage(state.checklist, members);
+            if (!compat.ok) {
+              appendLog(`[install] Blocked ${res.key}: ${compat.reason}`);
+              failCount++;
+              doneCount++;
+              appendBuildCard({ ...res, ok: false, error: `Install failed: ${compat.reason}` });
+              updateProgress();
+            } else {
+              appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_size || 0)})`);
+              const picBytes = members.get("picture.dds");
+              const pictureDdsBuffer = picBytes ? picBytes.slice().buffer : null;
               const lightFiles = [];
               for (const [memberName, memberBytes] of members.entries()) {
-                await state.gameSource.writeFile(`dsfcars/cars/${res.key}/${memberName}`, memberBytes);
                 if (LIGHTWEIGHT_CAR_FILES.has(memberName.toLowerCase())) {
                   lightFiles.push({ name: memberName, bytes: memberBytes });
                 }
               }
-              completedUnpacked.push({ key: res.key, files: lightFiles });
-            } catch (writeErr) {
-              res = { ...res, ok: false, error: `Install failed: ${writeErr.message}` };
-              appendLog(`[install] Write error for ${res.key}: ${writeErr.message}`);
+              const cardRes = {
+                ok: true,
+                key: res.key,
+                media: res.media,
+                display: res.display,
+                seconds: res.seconds,
+                dsfcar_size: res.dsfcar_size,
+                report: res.report,
+                canLazyDownload: true,
+                picture_dds_buffer: pictureDdsBuffer,
+                picture_png_bytes: res.picture_png_bytes || null,
+                picture_stamp: null,
+              };
+              let writeMembers = members;
+              await writePipeline.enqueue(async () => {
+                try {
+                  let pictureStamp = null;
+                  if (typeof state.gameSource.writeCarFiles === "function") {
+                    ({ pictureStamp } = await state.gameSource.writeCarFiles(cardRes.key, writeMembers));
+                  } else {
+                    for (const [memberName, memberBytes] of writeMembers.entries()) {
+                      await state.gameSource.writeFile(`dsfcars/cars/${cardRes.key}/${memberName}`, memberBytes);
+                    }
+                  }
+                  writeMembers = null; // Drop car.sp (~6 MiB) from JS RAM immediately after disk write.
+                  cardRes.picture_stamp = pictureStamp;
+                  completedUnpacked.push({ key: cardRes.key, files: lightFiles });
+                  okCount++;
+                  doneCount++;
+                  appendBuildCard(cardRes);
+                  updateProgress();
+                } catch (writeErr) {
+                  writeMembers = null;
+                  appendLog(`[install] Write error for ${cardRes.key}: ${writeErr.message}`);
+                  failCount++;
+                  doneCount++;
+                  appendBuildCard({
+                    ...cardRes,
+                    ok: false,
+                    canLazyDownload: false,
+                    error: `Install failed: ${writeErr.message}`,
+                  });
+                  updateProgress();
+                }
+              });
             }
           } else {
-            completedPackages.push({ key: res.key, name: `${res.key}.dsfcar`, bytes: res.dsfcar_bytes });
+            appendLog(`[build] FAILED ${car.key}: ${res.error || "unknown error"}`);
+            failCount++;
+            doneCount++;
+            appendBuildCard(res);
+            updateProgress();
           }
         } else {
-          appendLog(`[build] FAILED ${car.key}: ${res.error || "unknown error"}`);
+          if (res.ok && res.dsfcar_bytes) {
+            appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_bytes.byteLength)})`);
+            completedPackages.push({ key: res.key, name: `${res.key}.dsfcar`, bytes: res.dsfcar_bytes });
+            if (!res.picture_png_bytes) {
+              try {
+                const picMember = readStoredZipMember(res.dsfcar_bytes, "picture.dds");
+                res.picture_dds_buffer = picMember ? picMember.buffer : null;
+              } catch {
+                res.picture_dds_buffer = null;
+              }
+            }
+            okCount++;
+          } else {
+            appendLog(`[build] FAILED ${car.key}: ${res.error || "unknown error"}`);
+            failCount++;
+          }
+          doneCount++;
+          appendBuildCard(res);
+          updateProgress();
         }
-
-        doneCount++;
-        if (res.ok && res.dsfcar_bytes) okCount++;
-        else failCount++;
-        appendBuildCard(res);
-        updateProgress();
       }
-      slotStates[slotIdx] = { busy: false, text: state.cancelRequested ? "stopped" : "done" };
+      slotStates[slotIdx] = {
+        busy: false,
+        text: worker.crashed ? "crashed" : state.cancelRequested ? "stopped" : "done",
+      };
       renderWorkerSlots(slotStates);
     };
 
-    await Promise.all(workers.map((w, idx) => runSlot(w, idx)));
+    try {
+      await Promise.all(workers.map((w, idx) => runSlot(w, idx)));
+    } finally {
+      if (writePipeline) {
+        if (writePipeline.pendingCount > 0) {
+          dom.buildSummaryText.textContent = "Finishing disk writes…";
+        }
+        await writePipeline.drain();
+      }
+    }
 
     dom.btnCancelBuild.disabled = true;
     $("cancel-note").hidden = true;
     dom.workerSlots.replaceChildren();
-    discovery.onProgress = originalProgress;
+    if (discovery && originalProgress !== null) discovery.onProgress = originalProgress;
     // Step D: Run car_manager ONCE at the end (even after cancel!) to finalize manager.json + dsfcars/generated/.
     if (okCount > 0) {
       const built = `${okCount} ${okCount === 1 ? "car" : "cars"}`;
@@ -1741,11 +2011,11 @@ async function startBuild() {
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
     dom.buildSummaryText.textContent = `Build error: ${err.message}`;
   } finally {
-    for (const w of extraWorkers) w.terminate();
+    if (poolAcquired) buildWorkerPool.release();
     clearInterval(timer);
     conversionStart = null;
     updateClock();
-    discovery.onProgress = originalProgress;
+    if (discovery && originalProgress !== null) discovery.onProgress = originalProgress;
     dom.workerSlots.replaceChildren();
     $("cancel-note").hidden = true;
     $("build-title").textContent = state.cancelRequested ? "Build cancelled" : "Build report";
@@ -1856,7 +2126,10 @@ async function reopenSavedSession() {
 
 function wireEvents() {
   dom.workerCount.value = String(Math.min(Math.max(1, (navigator.hardwareConcurrency || 4) - 1), 4));
-  dom.workerCount.addEventListener("change", updateBuildButton);
+  dom.workerCount.addEventListener("change", () => {
+    buildWorkerPool.trimTo(Math.max(0, (Number(dom.workerCount.value) || 1) - 1));
+    updateBuildButton();
+  });
   $("log-panel").addEventListener("toggle", renderLog);
 
   $("runtime-status").addEventListener("click", () => dom.sectionChecklist.showModal());
@@ -1984,6 +2257,10 @@ function wireEvents() {
 
   dom.btnClearCache.addEventListener("click", async () => {
     try {
+      buildWorkerPool.terminateAll();
+      state.lastPrewarmSig = null;
+      state.opfsVersion++;
+      state.discoveryWorker?.invalidateMount();
       if (state.discoveryWorker?.initialized) {
         await state.discoveryWorker.call("clearCache", {});
       } else if (navigator.storage?.getDirectory) {
@@ -2115,9 +2392,8 @@ function wireEvents() {
     }
   });
 
-  window.addEventListener("pagehide", () => {
-    terminateThumbWorkers();
-  });
+  window.addEventListener("pagehide", cleanupWorkers);
+  window.addEventListener("beforeunload", cleanupWorkers);
 }
 
 // --- Boot -----------------------------------------------------------------------------------

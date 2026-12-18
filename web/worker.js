@@ -10,6 +10,7 @@ let activeMounts = [];
 let lastMountKey = null;
 let lastMountedForzaPaths = [];
 let lastOpfsMtimesText = null;
+let lastOpfsEntryCount = 0;
 let hasSyncedOpfs = false;
 
 const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
@@ -314,7 +315,7 @@ async function syncFromOpfs(FS) {
     const mf = await root.getFileHandle(MTIMES_FILE);
     mtimesText = await (await mf.getFile()).text();
     if (hasSyncedOpfs && mtimesText === lastOpfsMtimesText) {
-      return Object.keys(JSON.parse(mtimesText)).length;
+      return lastOpfsEntryCount;
     }
     mtimes = JSON.parse(mtimesText);
   } catch {
@@ -323,6 +324,7 @@ async function syncFromOpfs(FS) {
   await opfsWalkRestore(root, "", FS, mtimes);
   if (mtimesText !== null) {
     lastOpfsMtimesText = mtimesText;
+    lastOpfsEntryCount = Object.keys(mtimes).length;
     hasSyncedOpfs = true;
   }
   return Object.keys(mtimes).length;
@@ -411,6 +413,7 @@ async function syncToOpfs(FS) {
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
     lastOpfsMtimesText = mtimesText;
+    lastOpfsEntryCount = Object.keys(mtimes).length;
     hasSyncedOpfs = true;
   }
   return written;
@@ -418,7 +421,14 @@ async function syncToOpfs(FS) {
 
 async function clearOpfsCache() {
   lastOpfsMtimesText = null;
+  lastOpfsEntryCount = 0;
   hasSyncedOpfs = false;
+  if (py?.FS) {
+    safeUnlinkTree(py.FS, "/repo/out/cache");
+    safeUnlinkTree(py.FS, "/repo/out/db");
+    safeUnlinkTree(py.FS, "/repo/out/lua-src");
+    py.FS.mkdirTree("/repo/out/cache");
+  }
   if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") return false;
   try {
     const storageRoot = await navigator.storage.getDirectory();
@@ -619,7 +629,7 @@ json.dumps(res)
 
   sendProgress(id, "cache", "Persisting shared caches to OPFS...");
   await syncToOpfs(py.FS);
-  return JSON.parse(jsonResult);
+  return { ...JSON.parse(jsonResult), mountedForza };
 }
 
 async function handlePrepareBuild(id, payload) {
@@ -627,6 +637,18 @@ async function handlePrepareBuild(id, payload) {
   await syncFromOpfs(py.FS);
   const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
   return { ok: true, mountedForza };
+}
+
+function pushTransferableBuffer(transfer, seen, arr) {
+  if (
+    arr instanceof Uint8Array &&
+    arr.byteOffset === 0 &&
+    arr.byteLength === arr.buffer.byteLength &&
+    !seen.has(arr.buffer)
+  ) {
+    seen.add(arr.buffer);
+    transfer.push(arr.buffer);
+  }
 }
 
 async function handleBuildCar(id, payload) {
@@ -640,13 +662,17 @@ job = json.loads(_dsff_job_json)
 res = worker_py.build_car(job)
 dsfcar_bytes = res.pop("dsfcar_bytes", None)
 pic_bytes = res.pop("picture_png_bytes", None)
-(json.dumps(res, default=str), dsfcar_bytes, pic_bytes)
+members = res.pop("members", None)
+member_names = list(members.keys()) if isinstance(members, dict) else []
+member_values = [members[k] for k in member_names] if isinstance(members, dict) else []
+(json.dumps(res, default=str), dsfcar_bytes, pic_bytes, member_names, member_values)
 `);
   py.globals.delete("_dsff_job_json");
 
   let metaJson;
   let dsfcarBytes = null;
   let picturePngBytes = null;
+  let members = null;
   try {
     metaJson = proxy.get(0);
     const rawPkg = proxy.get(1);
@@ -659,6 +685,27 @@ pic_bytes = res.pop("picture_png_bytes", None)
       picturePngBytes = rawPic.toJs({ create_proxies: false });
       rawPic.destroy?.();
     }
+    const rawNames = proxy.get(3);
+    const rawValues = proxy.get(4);
+    try {
+      if (rawNames && rawValues) {
+        const names = rawNames.toJs({ create_proxies: false });
+        if (Array.isArray(names) && names.length > 0) {
+          members = {};
+          for (let i = 0; i < names.length; i++) {
+            const rawVal = rawValues.get(i);
+            try {
+              members[names[i]] = rawVal.toJs({ create_proxies: false });
+            } finally {
+              rawVal?.destroy?.();
+            }
+          }
+        }
+      }
+    } finally {
+      rawNames?.destroy?.();
+      rawValues?.destroy?.();
+    }
   } finally {
     proxy.destroy?.();
   }
@@ -670,13 +717,20 @@ pic_bytes = res.pop("picture_png_bytes", None)
 
   const meta = JSON.parse(metaJson);
   const transfer = [];
-  if (dsfcarBytes instanceof Uint8Array) transfer.push(dsfcarBytes.buffer);
-  if (picturePngBytes instanceof Uint8Array) transfer.push(picturePngBytes.buffer);
+  const seenBuffers = new Set();
+  pushTransferableBuffer(transfer, seenBuffers, dsfcarBytes);
+  pushTransferableBuffer(transfer, seenBuffers, picturePngBytes);
+  if (members) {
+    for (const arr of Object.values(members)) {
+      pushTransferableBuffer(transfer, seenBuffers, arr);
+    }
+  }
 
   return {
     result: {
       ...meta,
       dsfcar_bytes: dsfcarBytes,
+      members,
       picture_png_bytes: picturePngBytes,
     },
     transfer,

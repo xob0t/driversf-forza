@@ -7,10 +7,12 @@ Forza discs required).
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -688,6 +690,135 @@ class BuildCarTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["error"], "boom")
         self.assertIsNone(res["dsfcar_bytes"])
+        self.assertEqual(res["dsfcar_size"], 0)
+        self.assertIsNone(res["members"])
+
+    def test_build_car_unpack_only_matches_packed_zip_and_validates(self) -> None:
+        def fake_worker(job_path: Path) -> int:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            Path(job["chunk"]).write_bytes(b"FAKECHNK")
+            report = {
+                "ok": True,
+                "media": job["media"],
+                "game": job["game"],
+                "spool_id": job["spool_id"],
+                "host": 205,
+                "entry": {
+                    "media": job["media"],
+                    "game": job["game"],
+                    "name": "Volkswagen Beetle (2004)",
+                    "year": 2004,
+                    "host": 205,
+                    "spool_id": job["spool_id"],
+                    "handling": {"bars": {"Speed": 0.4, "Strength": 0.5, "Drift": 0.6}},
+                    "sound": {"sound_host": 205},
+                },
+            }
+            Path(job["report"]).write_text(json.dumps(report), encoding="utf-8")
+            return 0
+
+        sp_bytes = car_sp(self.tmp / "built-parity.sp", car=1, host=205)
+        fake_images = {
+            dsfcar.BADGE: png(58, 58),
+            dsfcar.PLATE: png(98, 34),
+            dsfcar.PICTURE: dds(),
+            dsfcar.EMBLEM: dds(),
+        }
+        fake_preview = png(512, 256)
+        render_calls: list[bool] = []
+
+        def fake_render(*_args, render_preview_png: bool = True, **_kwargs):
+            render_calls.append(render_preview_png)
+            return (
+                {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004},
+                "VOLKSWAGEN",
+                dict(fake_images),
+                fake_preview if render_preview_png else None,
+            )
+
+        base_job = {
+            "media": "VW_Beetle_04",
+            "game": "FH1",
+            "year": 2004,
+            "games": "FH1",
+            "source": {
+                "game": "FH1",
+                "where": "FH1",
+                "path": "media/cars/VW_Beetle_04.zip",
+                "size": 1,
+                "files": 1,
+                "kind": "car",
+                "iso": "/repo/assets/FH1.iso",
+                "package": "",
+            },
+            "spool_id": 1,
+            "game_dir": str(self.game),
+            "cache": str(self.cache),
+            "isos": [],
+            "builder": "release v0.4.0",
+        }
+
+        with (
+            mock.patch("dsfforza.build.port_batch.worker", side_effect=fake_worker),
+            mock.patch("dsfforza.build.car_package.make_bytes", return_value=(1, sp_bytes)),
+            mock.patch.object(worker_py, "_render_car_images", side_effect=fake_render),
+        ):
+            packed = worker_py.build_car(base_job)
+            unpacked = worker_py.build_car({**base_job, "unpack_only": True, "render_preview_png": False})
+
+        self.assertTrue(packed["ok"], packed.get("error"))
+        self.assertTrue(unpacked["ok"], unpacked.get("error"))
+        self.assertEqual(render_calls, [True, False])
+
+        self.assertIsNotNone(packed["dsfcar_bytes"])
+        self.assertEqual(packed["picture_png_bytes"], fake_preview)
+        self.assertIsNone(packed["members"])
+        self.assertEqual(packed["dsfcar_size"], len(packed["dsfcar_bytes"]))
+
+        self.assertIsNone(unpacked["dsfcar_bytes"])
+        self.assertIsNone(unpacked["picture_png_bytes"])
+        self.assertIsInstance(unpacked["members"], dict)
+        self.assertEqual(unpacked["manifest"], packed["manifest"])
+        self.assertEqual(unpacked["dsfcar_size"], sum(len(v) for v in unpacked["members"].values()))
+
+        # Byte-for-byte parity between every member in unpack_only and the packed .dsfcar ZIP.
+        with zipfile.ZipFile(io.BytesIO(packed["dsfcar_bytes"])) as zf:
+            self.assertEqual(set(unpacked["members"].keys()), set(zf.namelist()))
+            for name in zf.namelist():
+                self.assertEqual(unpacked["members"][name], zf.read(name), f"member {name} differed")
+
+        # Validation still rejects invalid images in unpack_only mode.
+        bad_images = {**fake_images, dsfcar.PICTURE: b"not-a-dds"}
+        with (
+            mock.patch("dsfforza.build.port_batch.worker", side_effect=fake_worker),
+            mock.patch("dsfforza.build.car_package.make_bytes", return_value=(1, sp_bytes)),
+            mock.patch.object(
+                worker_py,
+                "_render_car_images",
+                return_value=(
+                    {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004},
+                    "VOLKSWAGEN",
+                    bad_images,
+                    None,
+                ),
+            ),
+        ):
+            invalid = worker_py.build_car({**base_job, "unpack_only": True, "render_preview_png": False})
+        self.assertFalse(invalid["ok"])
+        self.assertIn("validation", invalid["error"])
+
+        # Plugin capability check still runs in unpack_only mode.
+        plugin(self.game, capabilities="archive.packages")  # missing archive.ids
+        with (
+            mock.patch("dsfforza.build.port_batch.worker", side_effect=fake_worker),
+            mock.patch("dsfforza.build.car_package.make_bytes", return_value=(1, sp_bytes)),
+            mock.patch.object(worker_py, "_render_car_images", side_effect=fake_render),
+        ):
+            blocked = worker_py.build_car(
+                {**base_job, "unpack_only": True, "render_preview_png": False, "check_plugin": True}
+            )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("archive.ids", blocked["error"])
 
 
 class XmaBridgeTest(unittest.TestCase):
@@ -808,6 +939,75 @@ class RenderCacheTest(unittest.TestCase):
         self.assertFalse(fake_ui.closed)
         worker_py._RENDER_CACHE.clear()
         self.assertTrue(fake_ui.closed)
+
+    def test_render_car_images_skips_preview_png_when_disabled(self) -> None:
+        from dsfforza.formats import xds
+
+        class FakeUI:
+            def close(self) -> None:
+                pass
+
+        fake_backdrop = gui_assets.Image(512, 256, fill=(10, 20, 30, 255))
+        fake_badge = gui_assets.Image(40, 40, fill=(200, 10, 10, 255))
+        fake_plate = gui_assets.Image(80, 20, fill=(220, 220, 220, 255))
+        fake_car = gui_assets.Image(100, 50, fill=(0, 255, 0, 255))
+        fake_font = gui_assets.Image(64, 64, fill=(0, 0, 0, 0))
+        fake_pic = gui_assets.Image(512, 256, fill=(50, 60, 70, 255))
+        fake_dds = dds()
+        entry = {"media": "BMW_M3E30_91", "game": "FH1", "spool_id": 1}
+        chunk_path = self.tmp / "car-nopng.chnk"
+        chunk_path.write_bytes(b"CHNK")
+
+        with (
+            mock.patch.object(worker_py._RENDER_CACHE, "get_template", return_value=fake_dds),
+            mock.patch.object(gui_assets.ForzaUI, "of", return_value=FakeUI()),
+            mock.patch.object(gui_assets, "logo_image", return_value=fake_badge),
+            mock.patch.object(gui_assets, "badge_glyph", return_value=fake_badge),
+            mock.patch.object(gui_assets, "nameplate", return_value=fake_plate),
+            mock.patch.object(gui_assets, "emblem_dds", return_value=(fake_dds, fake_badge)),
+            mock.patch.object(gui_assets, "vanilla_backdrop", return_value=fake_backdrop),
+            mock.patch.object(gui_assets, "read_strings", return_value={1: "BMW"}),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "glyph_images", return_value=(fake_font, {})),
+            mock.patch.object(
+                gui_assets,
+                "car_texts",
+                return_value={"BMW_M3E30_91": {"make": "BMW", "model": "M3", "family": None, "year": 1991}},
+            ),
+            mock.patch.object(gui_assets, "render_car", return_value=fake_car),
+            mock.patch.object(gui_assets, "compose_picture", return_value=fake_pic),
+            mock.patch.object(gui_assets, "picture_dds", return_value=fake_dds),
+            mock.patch.object(gui_assets, "preview_rgba", wraps=gui_assets.preview_rgba) as m_prev_rgba,
+            mock.patch.object(xds, "png_bytes", wraps=xds.png_bytes) as m_png,
+        ):
+            _, _, images_no_png, prev_none = worker_py._render_car_images(
+                entry,
+                self.dsf,
+                chunk_path,
+                self.game,
+                [self.iso],
+                render_picture=True,
+                render_preview_png=False,
+            )
+            self.assertEqual(images_no_png[dsfcar.PICTURE], fake_dds)
+            self.assertIsNone(prev_none)
+            m_prev_rgba.assert_not_called()
+            self.assertEqual(m_png.call_count, 2)  # badge + plate only
+
+            _, _, images_with_png, prev_png = worker_py._render_car_images(
+                entry,
+                self.dsf,
+                chunk_path,
+                self.game,
+                [self.iso],
+                render_picture=True,
+                render_preview_png=True,
+            )
+            self.assertEqual(images_with_png[dsfcar.PICTURE], fake_dds)
+            self.assertIsNotNone(prev_png)
+            self.assertTrue(prev_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            m_prev_rgba.assert_called_once()
+            self.assertEqual(m_png.call_count, 5)  # + badge + plate + preview PNG
 
 
 if __name__ == "__main__":
