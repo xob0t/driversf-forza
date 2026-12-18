@@ -443,7 +443,7 @@ const withHook = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/Dri
 assert.equal(withHook.ok, true);
 assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
-// 3. Outdated dsfcars.asi (v1 lamp_shaders, missing lua.bootstrap & v2) and fallback default capabilities.
+// 3. Outdated dsfcars.asi (v1 lamp_shaders, missing lua.bootstrap & v3) and fallback default capabilities.
 const outdated = await checkGameRuntime(makeSource({{
   "Driver.exe": "MZ",
   "Install/dngvehicles.sp": spBytes,

@@ -976,17 +976,16 @@ multi-layer lamp stack natively on the GPU:
   - `FORZA_LampCover` PS gates `emRear = step(0.5, i.emUV.z)` and adds
     `(1 - a)^2 * max(mEmit - mDsf, 0) * lc * decalA + 2 * a * (1 - a) * sqrt(max(coverRgb, 0) * mEmit * lc)`
     (mip-safe and branchless; zero when `M_max = 0`, `lc = 0`, or front half `p0.z > mid_z_dsf`).
-  - **Runtime v2+v3 ASI coexistence & packaging/web guards:** `dsfcars.asi` ships all `7` GPCHs in
-    `lamp_shaders_data.h` (`0xF024A011..0xF024A013` shared lenses, `0xF024A014..0xF024A015` v2 compat
-    `FORZA_LampCover`, `0xF024A024..0xF024A025` v3 `FORZA_LampCover`) and advertises BOTH
-    `archive.lamp_shaders_v2` and `archive.lamp_shaders_v3` in `DSF_CAPABILITIES` (`patch.h`), so
-    already-installed v2 `.dsfcar` packages keep resolving cleanly alongside new v3 packages when a
-    user upgrades `dsfcars.asi`. `dsfcar.write()` still rejects retired v1 (`0xF024A001..05`) and
-    stale v2 cover (`0xF024A014..15`) GPCH UIDs for new package creation/repacking while
-    `dsfcar.validate()` allows existing valid v2 packages (requiring `archive.lamp_shaders_v2`). In
-    writable web-builder mode (`web/runtime-check.js`, `web/app.js`, `web/worker_py.py`),
-    `plugins/dsfcars.asi` capabilities (`archive.lamp_shaders_v3`) are checked before starting the
-    build and before any incremental per-car file write.
+  - **Runtime GPCH set & packaging/web guards:** Because no release ever shipped with the
+    superseded v2 `FORZA_LampCover` UIDs (`0xF024A014..0xF024A015`), `dsfcars.asi` ships only the
+    `5` active GPCHs in `lamp_shaders_data.h` (`0xF024A011..0xF024A013` lenses and
+    `0xF024A024..0xF024A025` v3 `FORZA_LampCover`) and advertises `archive.lamp_shaders_v3` only in
+    `DSF_CAPABILITIES` (`patch.h`, `dsfcar.CAPABILITIES`). Both `dsfcar.write()` and
+    `dsfcar.validate()`/`read()` uniformly reject all retired v1 (`0xF024A001..05`) and unreleased
+    v2 cover (`0xF024A014..15`) GPCH UIDs, while active custom lamp GPCHs require
+    `archive.lamp_shaders_v3`. In writable web-builder mode (`web/runtime-check.js`, `web/app.js`,
+    `web/worker_py.py`), `plugins/dsfcars.asi` capabilities (`archive.lamp_shaders_v3`) are checked
+    before starting the build and before any incremental per-car file write.
 - **Production-settings roster survey (all 722 cached cars, 0 errors):**
   - **Procedure & assumptions:** `forza2dsf.load_car(cdir, name)` (vanilla `car.body`), `lods = {1, 3, 5}`,
     `Texturing(cdir, size=(512, 512), native_optics=True)`, `lights.texel_sampler(AtlasCache(cdir))` +
