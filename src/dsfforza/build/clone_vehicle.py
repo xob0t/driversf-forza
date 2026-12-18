@@ -183,19 +183,29 @@ def _check_no_old_parts(stream, vehcs: list[Entry], old: set[bytes]) -> None:
     targets = tuple(old | {u[4:] + u[:4] for u in old})
     if not targets:
         return
+    import numpy as np
+
+    targets_u64 = np.frombuffer(b"".join(targets), dtype="<u8")
     for vehc in vehcs:
         for _, entry in walk(vehc.children):
             if entry.children is not None:
                 continue
             data = read_leaf(stream, entry)
-            if len(data) < 8:
+            n = len(data)
+            if n < 8:
                 continue
-            for word in targets:
-                pos = data.find(word)
-                while pos != -1:
-                    if (pos & 3) == 0:
-                        raise ValueError(f"{entry.tag}+{pos:#x} still holds the host's part UID {word.hex()}")
-                    pos = data.find(word, pos + 1)
+            u0 = np.frombuffer(data, dtype="<u8", count=n // 8)
+            found = bool(np.isin(u0, targets_u64).any())
+            if not found and n >= 12:
+                u4 = np.frombuffer(data, dtype="<u8", count=(n - 4) // 8, offset=4)
+                found = bool(np.isin(u4, targets_u64).any())
+            if found:
+                for word in targets:
+                    pos = data.find(word)
+                    while pos != -1:
+                        if (pos & 3) == 0:
+                            raise ValueError(f"{entry.tag}+{pos:#x} still holds the host's part UID {word.hex()}")
+                        pos = data.find(word, pos + 1)
 
 
 def sslp_records(stream, entries: list[Entry]) -> list[tuple[int, int, int]]:

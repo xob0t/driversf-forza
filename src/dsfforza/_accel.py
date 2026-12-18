@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -293,9 +293,27 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     "dsff_dds_alpha_blocks": ([_C_U8_P, _C_I64, _C_U8_P], None),
     "dsff_dds_encode_dxt1": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
     "dsff_dds_encode_dxt5": ([_C_U8_P, _C_I32, _C_I32, _C_U8_P], None),
+    "dsff_dds_decode_rgba": ([_C_U8_P, _C_I32, _C_I32, _C_I32, _C_U8_P], None),
     "dsff_wheel_turn": ([_C_DBL_P, _C_I64, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P], _C_I32),
     "dsff_wheel_rays": (
         [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_I32, _C_DBL, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_wheel_face_raster": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL,
+            _C_I64_P,
+            _C_DBL_P,
+        ],
         _C_I32,
     ),
     "dsff_body_sky": (
@@ -303,6 +321,7 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         _C_I32,
     ),
     "dsff_dash_curves_raster": ([_C_FLT_P, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P, _C_I64], None),
+    "dsff_dash_curves_raster_signed": ([_C_FLT_P, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P, _C_I64, _C_I32], None),
     "dsff_dash_mesh_dedup": (
         [
             _C_I64_P,
@@ -721,6 +740,82 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
             _C_DBL_P,
         ],
         None,
+    ),
+    "dsff_grid_nearest": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_I64,
+            _C_I64,
+            _C_I64,
+            _C_I64,
+            _C_I64,
+            _C_I64,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I64,
+            _C_I64_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_uv1_lookup": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_damage_votes": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_DBL,
+            _C_I32_P,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_border_motion": (
+        [_C_DBL_P, _C_I32_P, _C_I64, _C_DBL, _C_I32_P],
+        _C_I32,
     ),
 }
 
@@ -1302,20 +1397,31 @@ def wheel_rays(
     return vis
 
 
-def dash_curves_raster(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray) -> bool:
+def dash_curves_raster(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray, *, sign: int = 1) -> bool:
     lib = load()
     if lib is None or not cov.flags.c_contiguous or cov.dtype != np.float32:
         return False
     p_c = np.ascontiguousarray(pts_c, dtype=np.float64).reshape(-1, 3, 2)
     u_c = np.ascontiguousarray(uv_c, dtype=np.float64).reshape(-1, 3, 2)
-    lib.dsff_dash_curves_raster(
-        cov.ctypes.data_as(_C_FLT_P),
-        cov.shape[0],
-        cov.shape[1],
-        p_c.ctypes.data_as(_C_DBL_P),
-        u_c.ctypes.data_as(_C_DBL_P),
-        len(p_c),
-    )
+    if sign > 0:
+        lib.dsff_dash_curves_raster(
+            cov.ctypes.data_as(_C_FLT_P),
+            cov.shape[0],
+            cov.shape[1],
+            p_c.ctypes.data_as(_C_DBL_P),
+            u_c.ctypes.data_as(_C_DBL_P),
+            len(p_c),
+        )
+    else:
+        lib.dsff_dash_curves_raster_signed(
+            cov.ctypes.data_as(_C_FLT_P),
+            cov.shape[0],
+            cov.shape[1],
+            p_c.ctypes.data_as(_C_DBL_P),
+            u_c.ctypes.data_as(_C_DBL_P),
+            len(p_c),
+            int(sign),
+        )
     return True
 
 
@@ -2697,4 +2803,244 @@ def car_render_shadow(
         float(shadow_alpha),
         out.ctypes.data_as(_C_DBL_P),
     )
+    return out
+
+
+def dds_decode_rgba(blocks: bytes, width: int, height: int, *, is_dxt5: bool) -> bytearray | None:
+    lib = load()
+    if lib is None or width <= 0 or height <= 0:
+        return None
+    bw, bh = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
+    need = bw * bh * (16 if is_dxt5 else 8)
+    if len(blocks) < need:
+        return None
+    blk_c = np.frombuffer(blocks, dtype=np.uint8, count=need)
+    if not blk_c.flags.c_contiguous:
+        blk_c = np.ascontiguousarray(blk_c)
+    out = bytearray(width * height * 4)
+    dst = np.frombuffer(out, dtype=np.uint8)
+    lib.dsff_dds_decode_rgba(
+        blk_c.ctypes.data_as(_C_U8_P),
+        int(width),
+        int(height),
+        1 if is_dxt5 else 0,
+        dst.ctypes.data_as(_C_U8_P),
+    )
+    return out
+
+
+def wheel_face_raster(
+    tris: np.ndarray,
+    centre: tuple[float, float],
+    radii: np.ndarray,
+    cos_a: np.ndarray,
+    sin_a: np.ndarray,
+    edge_eps: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    lib = load()
+    if lib is None:
+        return None
+    tris_c = np.ascontiguousarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    radii_c = np.ascontiguousarray(radii, dtype=np.float64).reshape(-1)
+    cos_c = np.ascontiguousarray(cos_a, dtype=np.float64).reshape(-1)
+    sin_c = np.ascontiguousarray(sin_a, dtype=np.float64).reshape(-1)
+    angles = len(cos_c)
+    if angles <= 0 or len(sin_c) != angles:
+        return None
+    n_radii = len(radii_c)
+    index = np.empty((n_radii, angles), dtype=np.int64)
+    weights = np.empty((n_radii, angles, 3), dtype=np.float64)
+    rc = lib.dsff_wheel_face_raster(
+        tris_c.ctypes.data_as(_C_DBL_P),
+        len(tris_c),
+        float(centre[0]),
+        float(centre[1]),
+        radii_c.ctypes.data_as(_C_DBL_P),
+        n_radii,
+        cos_c.ctypes.data_as(_C_DBL_P),
+        sin_c.ctypes.data_as(_C_DBL_P),
+        angles,
+        float(edge_eps),
+        index.ctypes.data_as(_C_I64_P),
+        weights.ctypes.data_as(_C_DBL_P),
+    )
+    if rc != 0:
+        return None
+    return index, weights
+
+
+def grid_nearest(
+    pts: np.ndarray,
+    grid_meta: tuple,
+    queries: np.ndarray,
+    k: int,
+    cell: float,
+    slack: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    lib = load()
+    if lib is None:
+        return None
+    lo, size, ckeys_s, codes_s, cstart_s, ccount_s, corder = grid_meta
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    q_c = np.ascontiguousarray(queries, dtype=np.float64).reshape(-1, 3)
+    n_pts, n_q = len(pts_c), len(q_c)
+    if n_pts <= 0 or n_q <= 0 or k <= 0:
+        return None
+    want = min(int(k), n_pts)
+    if want + 8 > 128 and n_pts > 128:
+        return None
+    ck_c = np.ascontiguousarray(ckeys_s, dtype=np.int64).reshape(-1, 3)
+    co_c = np.ascontiguousarray(codes_s, dtype=np.int64).ravel()
+    cs_c = np.ascontiguousarray(cstart_s, dtype=np.int64).ravel()
+    cc_c = np.ascontiguousarray(ccount_s, dtype=np.int64).ravel()
+    ord_c = np.ascontiguousarray(corder, dtype=np.int64).ravel()
+    out_d = np.empty((n_q, want), dtype=np.float64)
+    out_i = np.empty((n_q, want), dtype=np.int64)
+    out_c = np.empty(n_q, dtype=np.int64)
+    out_slow = np.empty(n_q, dtype=np.uint8)
+    rc = lib.dsff_grid_nearest(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        n_pts,
+        float(cell),
+        float(slack),
+        int(lo[0]),
+        int(lo[1]),
+        int(lo[2]),
+        int(size[0]),
+        int(size[1]),
+        int(size[2]),
+        ck_c.ctypes.data_as(_C_I64_P),
+        co_c.ctypes.data_as(_C_I64_P),
+        cs_c.ctypes.data_as(_C_I64_P),
+        cc_c.ctypes.data_as(_C_I64_P),
+        len(co_c),
+        ord_c.ctypes.data_as(_C_I64_P),
+        q_c.ctypes.data_as(_C_DBL_P),
+        n_q,
+        int(k),
+        out_d.ctypes.data_as(_C_DBL_P),
+        out_i.ctypes.data_as(_C_I64_P),
+        out_c.ctypes.data_as(_C_I64_P),
+        out_slow.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out_d, out_i, out_c, out_slow
+
+
+def uv1_lookup(
+    tri_data: tuple,
+    q_pts: np.ndarray,
+    has_nrm: np.ndarray,
+    nrm_pts: np.ndarray,
+    tri_idx: np.ndarray,
+    lens: np.ndarray,
+    facing_weight: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    lib = load()
+    if lib is None:
+        return None
+    corners_p, edges_p, tnormals_p, tuvs_p = tri_data
+    n_tris = len(corners_p)
+    q_c = np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
+    has_c = np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
+    nrm_c = np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    ti_c = np.ascontiguousarray(tri_idx, dtype=np.int64).ravel()
+    len_c = np.ascontiguousarray(lens, dtype=np.int64).ravel()
+    n_q = len(q_c)
+    if n_q <= 0 or n_tris <= 0 or len(has_c) != n_q or len(nrm_c) != n_q or len(len_c) != n_q:
+        return None
+    out_u = np.empty(n_q, dtype=np.float64)
+    out_v = np.empty(n_q, dtype=np.float64)
+    out_tri = np.empty(n_q, dtype=np.int64)
+    out_bad = np.empty(n_q, dtype=np.uint8)
+    rc = lib.dsff_uv1_lookup(
+        corners_p.ctypes.data_as(_C_DBL_P),
+        edges_p.ctypes.data_as(_C_DBL_P),
+        tnormals_p.ctypes.data_as(_C_DBL_P),
+        tuvs_p.ctypes.data_as(_C_DBL_P),
+        n_tris,
+        q_c.ctypes.data_as(_C_DBL_P),
+        has_c.ctypes.data_as(_C_U8_P),
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        ti_c.ctypes.data_as(_C_I64_P),
+        len_c.ctypes.data_as(_C_I64_P),
+        n_q,
+        float(facing_weight),
+        out_u.ctypes.data_as(_C_DBL_P),
+        out_v.ctypes.data_as(_C_DBL_P),
+        out_tri.ctypes.data_as(_C_I64_P),
+        out_bad.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out_u, out_v, out_tri, out_bad
+
+
+def damage_votes(
+    tri_data: tuple,
+    q_pts: np.ndarray,
+    has_nrm: np.ndarray,
+    nrm_pts: np.ndarray,
+    cell: float,
+    facing_weight: float,
+    reach: float | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    lib = load()
+    if lib is None:
+        return None
+    corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_p = tri_data
+    n_tris = len(corners_p)
+    q_c = np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
+    has_c = np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
+    nrm_c = np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    n_q = len(q_c)
+    if n_q <= 0 or n_tris <= 0:
+        return None
+    out_pair = np.empty(n_q, dtype=np.int32)
+    out_slow = np.empty(n_q, dtype=np.uint8)
+    rc = lib.dsff_damage_votes(
+        corners_p.ctypes.data_as(_C_DBL_P),
+        edges_p.ctypes.data_as(_C_DBL_P),
+        tnormals_p.ctypes.data_as(_C_DBL_P),
+        lo_p.ctypes.data_as(_C_I64_P),
+        hi_p.ctypes.data_as(_C_I64_P),
+        rank_p.ctypes.data_as(_C_I32_P),
+        pair_p.ctypes.data_as(_C_I32_P),
+        n_tris,
+        q_c.ctypes.data_as(_C_DBL_P),
+        has_c.ctypes.data_as(_C_U8_P),
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        n_q,
+        float(cell),
+        float(facing_weight),
+        1 if reach is not None else 0,
+        float(reach) if reach is not None else 0.0,
+        out_pair.ctypes.data_as(_C_I32_P),
+        out_slow.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out_pair, out_slow
+
+
+def border_motion(pts: np.ndarray, pair_ids: np.ndarray, seam_border: float) -> np.ndarray | None:
+    lib = load()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    pids_c = np.ascontiguousarray(pair_ids, dtype=np.int32).ravel()
+    n_pts = len(pts_c)
+    if n_pts == 0:
+        return np.empty(0, dtype=np.int32)
+    out = np.empty(n_pts, dtype=np.int32)
+    rc = lib.dsff_border_motion(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        pids_c.ctypes.data_as(_C_I32_P),
+        n_pts,
+        float(seam_border),
+        out.ctypes.data_as(_C_I32_P),
+    )
+    if rc != 0:
+        return None
     return out

@@ -940,6 +940,9 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
     touches the front one is still a rear door (2004 WRX STi, S204, Carlton, Rapide)."""
     if body not in DOOR_RULE_BODIES:
         return None  # vans, buses, trucks: their glass and doors don't follow a car's
+    path_key = (str(Path(folder)), media, body)
+    if path_key in _CARBIN_DOORS_BY_PATH:
+        return _CARBIN_DOORS_BY_PATH[path_key]
     try:
         from dsfforza.convert import forza2dsf
 
@@ -949,10 +952,43 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
     return _carbin_doors_from_car(car, body)
 
 
+_CARBIN_DOORS_CACHE: dict[tuple[int, str | None], tuple[object, int | None]] = {}
+_CARBIN_DOORS_BY_PATH: dict[tuple[str, str, str | None], int | None] = {}
+_DOOR_CACHE_MISS = object()
+
+
+def _doors_cache_get(car, body: str | None):
+    hit = _CARBIN_DOORS_CACHE.get((id(car), body))
+    if hit is not None and hit[0]() is car:
+        return hit[1]
+    folder, name = getattr(car, "folder", None), getattr(car, "name", None)
+    if folder is not None and name is not None:
+        return _CARBIN_DOORS_BY_PATH.get((str(Path(folder)), name, body), _DOOR_CACHE_MISS)
+    return _DOOR_CACHE_MISS
+
+
+def _doors_cache_put(car, body: str | None, result: int | None) -> None:
+    import weakref
+    from contextlib import suppress
+
+    if len(_CARBIN_DOORS_CACHE) >= 16:
+        _CARBIN_DOORS_CACHE.clear()
+    with suppress(TypeError):
+        _CARBIN_DOORS_CACHE[(id(car), body)] = (weakref.ref(car), result)
+    folder, name = getattr(car, "folder", None), getattr(car, "name", None)
+    if folder is not None and name is not None:
+        if len(_CARBIN_DOORS_BY_PATH) >= 32:
+            _CARBIN_DOORS_BY_PATH.clear()
+        _CARBIN_DOORS_BY_PATH[(str(Path(folder)), name, body)] = result
+
+
 def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
     """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
     if body not in DOOR_RULE_BODIES:
         return None
+    cached = _doors_cache_get(car, body)
+    if cached is not _DOOR_CACHE_MISS:
+        return cached
     try:
         from dsfforza.convert import forza2dsf
         from dsfforza.convert.forza_materials import glass_name
@@ -990,9 +1026,12 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
             # Forza's front is -z; measure backwards from the wheelbase midpoint.
             panes.append((z_lo - dims.mid_z, z_hi - dims.mid_z))
     if not panes:
-        return None
-    panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
-    return door_count(panes, panels, handles, dims.wheelbase, body)
+        result = None
+    else:
+        panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
+        result = door_count(panes, panels, handles, dims.wheelbase, body)
+    _doors_cache_put(car, body, result)
+    return result
 
 
 def door_count(panes: list, panels: list, handles: list, wheelbase: float, body: str | None) -> int | None:

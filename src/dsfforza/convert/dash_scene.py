@@ -1292,11 +1292,10 @@ def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray
     0x82215f00 / 0x822166c8: inside where (u*u - v) * sign <= 0)."""
     if not len(pts_c):
         return
-    if sign > 0:
-        from dsfforza import _accel
+    from dsfforza import _accel
 
-        if _accel.dash_curves_raster(cov, pts_c, uv_c):
-            return
+    if _accel.dash_curves_raster(cov, pts_c, uv_c, sign=sign):
+        return
     ch, cw = cov.shape
     ax, ay = pts_c[:, 0, 0], pts_c[:, 0, 1]
     bx, by = pts_c[:, 1, 0], pts_c[:, 1, 1]

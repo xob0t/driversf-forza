@@ -4,13 +4,14 @@
 #include <cmath>
 
 // 1. Exact Loop-Blinn curve triangle rasterization into cov (ch, cw) float32.
-DSFF_API void dsff_dash_curves_raster(
+static void dash_curves_raster_impl(
     float* cov,
     int32_t ch,
     int32_t cw,
     const double* pts_c,
     const double* uv_c,
-    int64_t n_tris
+    int64_t n_tris,
+    int32_t sign
 ) {
     for (int64_t t = 0; t < n_tris; ++t) {
         const double* p = pts_c + t * 6;
@@ -57,12 +58,36 @@ DSFF_API void dsff_dash_curves_raster(
                 if (!(l3 >= 0.0)) continue;
                 const double u = (l1 * u0 + l2 * u1) + l3 * u2;
                 const double v = (l1 * v0 + l2 * v1) + l3 * v2;
-                if (u * u - v <= 0.0) {
+                const double f = u * u - v;
+                if (sign > 0 ? (f <= 0.0) : (f >= 0.0)) {
                     row[x] = 1.0f;
                 }
             }
         }
     }
+}
+
+DSFF_API void dsff_dash_curves_raster(
+    float* cov,
+    int32_t ch,
+    int32_t cw,
+    const double* pts_c,
+    const double* uv_c,
+    int64_t n_tris
+) {
+    dash_curves_raster_impl(cov, ch, cw, pts_c, uv_c, n_tris, 1);
+}
+
+DSFF_API void dsff_dash_curves_raster_signed(
+    float* cov,
+    int32_t ch,
+    int32_t cw,
+    const double* pts_c,
+    const double* uv_c,
+    int64_t n_tris,
+    int32_t sign
+) {
+    dash_curves_raster_impl(cov, ch, cw, pts_c, uv_c, n_tris, sign);
 }
 
 // 2. Exact deduplicated mesh fragment rasterizer (last triangle wins per pixel, row-major pixel order).

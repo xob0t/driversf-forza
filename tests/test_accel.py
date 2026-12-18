@@ -688,6 +688,238 @@ class AccelParityTest(unittest.TestCase):
         self.assertIsNone(_accel.visibility_raster(np.zeros((1, 3, 3)), np.zeros(1, np.int64), 16, ro))
         self.assertIsNone(_accel.visibility_raster(np.zeros((1, 3, 3)), np.zeros(1, np.int64), 16, np.zeros(10)))
 
+    def test_dds_decode_rgba_parity(self):
+        from dsfforza.formats import xds
+
+        rng = np.random.default_rng(901)
+        for fourcc, bpb in (
+            (b"DXT1", 8),
+            (b"DXT5", 16),
+        ):
+            for w, h in ((4, 4), (16, 12), (10, 6)):
+                bw, bh = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
+                raw = rng.integers(0, 256, bw * bh * bpb, dtype=np.uint8).tobytes()
+                a = xds.decode_rgba(raw, w, h, fourcc)
+                with _no_accel():
+                    p = xds.decode_rgba(raw, w, h, fourcc)
+                self.assertEqual(a, p, f"mismatch for {fourcc} {w}x{h}")
+
+    def test_dash_curves_raster_signed_parity(self):
+        rng = np.random.default_rng(902)
+        pts_c = rng.uniform(2.0, 28.0, (40, 3, 2)).astype(np.float32)
+        uv_c = np.tile(np.array([[[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]]], dtype=np.float32), (40, 1, 1))
+        for sign in (1, -1):
+            w_a = np.zeros((32, 32), dtype=np.float32)
+            w_p = np.zeros((32, 32), dtype=np.float32)
+            dash_scene._rasterize_curves_batch(w_a, pts_c, uv_c, sign=sign)
+            with _no_accel():
+                dash_scene._rasterize_curves_batch(w_p, pts_c, uv_c, sign=sign)
+            self.assertTrue(np.array_equal(w_a, w_p), f"sign={sign} mismatch")
+
+    def test_wheel_face_raster_parity(self):
+        rng = np.random.default_rng(903)
+        tris = rng.uniform(-0.35, 0.35, (120, 3, 3)).astype(np.float64)
+        # Include origin-straddling, degenerate, and NaN triangles.
+        tris[0] = [[0.1, -0.1, -0.1], [0.1, 0.2, -0.05], [0.1, -0.05, 0.2]]
+        tris[1] = [[0.05, 0.1, 0.1], [0.05, 0.1, 0.1], [0.05, 0.2, 0.1]]
+        tris[2] = [[np.nan, 0.1, 0.1], [0.1, 0.2, 0.1], [0.1, 0.1, 0.2]]
+        centre = (0.01, -0.02)
+        radii = np.linspace(0.02, 0.32, 24)
+        idx_a, w_a = wheels.face_raster(tris, centre, radii, 96)
+        with _no_accel():
+            idx_p, w_p = wheels.face_raster(tris, centre, radii, 96)
+        self.assertTrue(np.array_equal(idx_a, idx_p))
+        self.assertTrue(np.array_equal(w_a, w_p))
+
+    def test_wheel_turn_2d_bvh_parity(self):
+        rng = np.random.default_rng(904)
+        # n >= 64 exercises the 2D (x, r) BVH inside dsff_wheel_turn.
+        tri = rng.uniform(-0.8, 0.8, (180, 3, 3)).astype(np.float64)
+        rays = np.column_stack(
+            (
+                rng.uniform(-0.2, 0.2, 120),
+                rng.uniform(-0.3, 0.3, 120),
+                rng.uniform(-0.3, 0.3, 120),
+                rng.uniform(0.0, 1.0, 120),
+                rng.uniform(0.05, 1.0, 120),
+            )
+        )
+        ba = wheels._blocked_turn(rays, tri)
+        with _no_accel():
+            bp = wheels._blocked_turn(rays, tri)
+        self.assertTrue(np.array_equal(ba, bp))
+
+    def test_damage_grid_nearest_parity(self):
+        from dsfforza.convert.damage.core import Grid
+
+        rng = np.random.default_rng(905)
+        for n_pts in (40, 420):
+            pts = rng.uniform(-1.0, 1.0, (n_pts, 3))
+            # Add exact duplicate vertices to test identical-position tie handling.
+            pts[1] = pts[0]
+            pts[2] = pts[0]
+            g = Grid([tuple(p) for p in pts.tolist()], list(range(n_pts)), cell=0.25)
+            q = rng.uniform(-1.4, 1.4, (90, 3))
+            q[0] = pts[0]
+            q[1] = [5.0, -5.0, 5.0]  # far query requiring ring expansion
+            da, ia, la = g.nearest_arrays(q, 6)
+            with _no_accel():
+                dp, ip, lp = g.nearest_arrays(q, 6)
+            self.assertTrue(np.array_equal(la, lp))
+            self.assertTrue(np.array_equal(ia, ip))
+            self.assertTrue(np.array_equal(da, dp))
+            # Non-finite query routes to slow fallback and raises ValueError identically.
+            with self.assertRaises(ValueError):
+                g.nearest_arrays(np.array([[np.nan, 0.0, 0.0]]), 6)
+
+    def test_damage_uv1_lookup_parity(self):
+        from dsfforza.convert.damage.core import Box
+        from dsfforza.convert.damage.uv import Uv1Field
+
+        rng = np.random.default_rng(906)
+        n_tris = 140
+        centers = rng.uniform(-1.0, 1.0, (n_tris, 3))
+        tris = []
+        for i in range(n_tris):
+            c = centers[i]
+            pts = tuple(tuple((c + rng.uniform(-0.12, 0.12, 3)).tolist()) for _ in range(3))
+            uvs = tuple(tuple(rng.uniform(0.0, 1.0, 2).tolist()) for _ in range(3))
+            nrm = rng.uniform(-1.0, 1.0, 3)
+            nrm /= np.linalg.norm(nrm)
+            tris.append((pts, uvs, (0, i % 3), b"MAT0" if i % 2 == 0 else b"MAT1", i % 2 == 0, tuple(nrm.tolist())))
+        field = Uv1Field(tris, Box((-1.2, -1.2, -1.2), (1.2, 1.2, 1.2)))
+        qs = [
+            (
+                tuple(rng.uniform(-1.1, 1.1, 3).tolist()),
+                (0, i % 3),
+                b"MAT0" if i % 2 == 0 else b"MAT1",
+                i % 2 == 0,
+                i % 5 == 0,
+                tuple(rng.uniform(-1.0, 1.0, 3).tolist()) if i % 3 != 0 else None,
+                i % 4 if i % 7 == 0 else None,
+                False,
+            )
+            for i in range(85)
+        ]
+        res_a = field.lookup_many(qs)
+        with _no_accel():
+            res_p = field.lookup_many(qs)
+        self.assertEqual(res_a, res_p)
+
+    def test_damage_votes_and_border_motion_parity(self):
+        import math
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage.core import SEAM_BORDER, Box
+        from dsfforza.convert.damage.plan import DamagePlan
+
+        rng = np.random.default_rng(907)
+        # 1. dsff_border_motion vs exact Python 27-neighbor search.
+        n_pts = 240
+        pts = rng.uniform(-0.8, 0.8, (n_pts, 3))
+        pids = rng.integers(0, 6, n_pts, dtype=np.int32)
+        fast = _accel.border_motion(pts, pids, SEAM_BORDER)
+        self.assertIsNotNone(fast)
+        cells: dict[tuple[int, int, int], list[int]] = {}
+        for i, p in enumerate(pts.tolist()):
+            ck = tuple(int(math.floor(c / SEAM_BORDER)) for c in p)
+            cells.setdefault(ck, []).append(i)
+        for i, p in enumerate(pts.tolist()):
+            if int(fast[i]) == -2:
+                continue
+            ck = tuple(int(math.floor(c / SEAM_BORDER)) for c in p)
+            best = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for m in cells.get((ck[0] + dx, ck[1] + dy, ck[2] + dz), ()):
+                            if pids[m] == pids[i]:
+                                continue
+                            d = math.dist(pts[m], p)
+                            if d <= SEAM_BORDER and (best is None or d < best[0]):
+                                best = (d, m)
+            expected = -1 if best is None else best[1]
+            self.assertEqual(int(fast[i]), expected, f"border_motion mismatch at i={i}")
+
+        # 2. DamagePlan._votes: compare accel path against pure-NumPy/Python fallback directly.
+        n_tris = 90
+        centers = rng.uniform(-0.9, 0.9, (n_tris, 3))
+        corners = centers[:, None, :] + rng.uniform(-0.15, 0.15, (n_tris, 3, 3))
+        cr = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        clen = np.linalg.norm(cr, axis=1, keepdims=True)
+        tnormals = np.where(clen > 1e-12, cr / np.where(clen > 1e-12, clen, 1.0), 0.0)
+        pair_list = [(0, int(v)) for v in rng.integers(0, 5, n_tris).tolist()]
+        host_tris = [
+            (tuple(tuple(corners[t, c].tolist()) for c in range(3)), pair_list[t], tuple(tnormals[t].tolist()), False)
+            for t in range(n_tris)
+        ]
+        f_mock = SimpleNamespace(tris=host_tris, _tri_index={})
+        plan = DamagePlan.__new__(DamagePlan)
+        plan._grids = {}
+        plan.forza_box = Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+        allowed = {(0, p) for p in range(5)}
+        index = plan._tri_index(f_mock, allowed)
+        q_pts = [tuple(p) for p in rng.uniform(-1.0, 1.0, (70, 3)).tolist()]
+        nrm_raw = rng.uniform(-1.0, 1.0, (70, 3))
+        nrm_raw /= np.linalg.norm(nrm_raw, axis=1, keepdims=True)
+        q_nrms = [tuple(nrm_raw[i].tolist()) if i % 2 == 0 else None for i in range(70)]
+        for reach in (None, 0.25):
+            va = plan._votes(index, f_mock, q_pts, q_nrms, reach)
+            with _no_accel():
+                vp = plan._votes(index, f_mock, q_pts, q_nrms, reach)
+            self.assertEqual(va, vp, f"damage_votes mismatch for reach={reach}")
+
+    def test_body_sky_bvh4_and_refine_parity(self):
+        from dsfforza.convert.forza2dsf import vertices as f2d_vert
+
+        rng = np.random.default_rng(908)
+        n_tris = 80
+        base_centers = rng.uniform(-1.0, 1.0, (n_tris, 3))
+        base_tris = base_centers[:, None, :] + rng.uniform(-0.2, 0.2, (n_tris, 3, 3))
+        extra_tris = np.array(
+            [
+                [[-0.3, 0.5, -0.3], [0.3, 0.5, -0.3], [0.0, 0.5, 0.3]],
+                [[-0.2, 0.6, -0.2], [0.2, 0.6, -0.2], [0.0, 0.6, 0.2]],
+            ],
+            dtype=np.float64,
+        )
+
+        def make_sec(name, arr):
+            verts = [
+                carbin.Vertex(tuple(p.tolist()), (0.0, 0.0), (0.0, 0.0), tuple(n.tolist()))
+                for p, n in zip(arr.reshape(-1, 3), rng.uniform(-1.0, 1.0, (len(arr) * 3, 3)), strict=True)
+            ]
+            idx = list(range(len(verts)))
+            sub = carbin.SubSection(
+                material="body_paint",
+                lod=0,
+                index_type=4,
+                uv_transform=(0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+                indices=idx,
+            )
+            return carbin.Section(
+                name=name,
+                offset=(0.0, 0.0, 0.0),
+                target_min=(-2.0, -2.0, -2.0),
+                target_max=(2.0, 2.0, 2.0),
+                lod_vertices=verts,
+                lod0_vertices=verts,
+                subsections=[sub],
+            )
+
+        s_base = make_sec("base", base_tris)
+        s_extra = make_sec("extra", extra_tris)
+        f2d_vert._body_sky_cache.clear()
+        base_sky = f2d_vert.body_skies([s_base], 0, occluders=[s_base])
+        ref_sky = f2d_vert.body_skies_refine(
+            [s_base], 0, base_sky=base_sky, base_occluders=[s_base], extra_occluders=[s_extra]
+        )
+        f2d_vert._body_sky_cache.clear()
+        with _no_accel():
+            py_sky = f2d_vert.body_skies([s_base], 0, occluders=[s_base, s_extra])
+        pid = id(s_base.lod0_vertices)
+        self.assertTrue(np.array_equal(ref_sky[pid], py_sky[pid]))
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):

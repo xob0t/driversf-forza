@@ -245,19 +245,30 @@ class Grid:
             size = hi - lo + 1
             code = ((ckeys[:, 0] - lo[0]) * size[1] + (ckeys[:, 1] - lo[1])) * size[2] + (ckeys[:, 2] - lo[2])
             sort = np.argsort(code)
+            cstart = np.cumsum(ccount) - ccount
+            accel_meta = (
+                lo,
+                size,
+                np.ascontiguousarray(ckeys[sort], dtype=np.int64),
+                np.ascontiguousarray(code[sort], dtype=np.int64),
+                np.ascontiguousarray(cstart[sort], dtype=np.int64),
+                np.ascontiguousarray(ccount[sort], dtype=np.int64),
+                np.ascontiguousarray(corder, dtype=np.int64),
+            )
             self._arrays = (
                 tuple(np.ascontiguousarray(pts[:, a]) for a in range(3)),
                 tuple(np.ascontiguousarray(pkeys[:, a]) for a in range(3)),
                 (ckeys, lo, hi, size, code[sort], sort),
-                (np.cumsum(ccount) - ccount, ccount, corder),
+                (cstart, ccount, corder),
                 pts,
                 (pts * pts).sum(axis=1),
+                accel_meta,
             )
         return self._arrays
 
     def _nearest_direct(self, ps, q: np.ndarray, k: int):
         """Exact k-nearest via direct Euclidean distances for small point sets (total <= 2048)."""
-        (px, py, pz), _, _, _, pts, p2 = self._ensure_arrays()
+        (px, py, pz), _, _, _, pts, p2, _ = self._ensure_arrays()
         n_ps, total = len(q), len(pts)
         want = min(k, total)
         out_d = np.empty((n_ps, want), dtype=np.float64)
@@ -324,20 +335,26 @@ class Grid:
         return out_d.reshape(-1), out_i.reshape(-1), np.full(n_ps, want, dtype=np.intp)
 
     def _resort_inner_ties(self, ps, out_d: np.ndarray, out_i: np.ndarray, out_c: np.ndarray | None) -> None:
-        """Re-sort rows whose selected k candidates contain near-equal distances using exact
-        math.dist(p, pts[n]) so nearest_arrays matches nearest_many's tie order within k."""
+        """Re-sort rows whose selected k candidates contain near-equal distances at
+        distinct 3D positions using exact math.dist(p, pts[n]) so nearest_arrays matches
+        nearest_many's tie order within k (identical positions already sort by index)."""
         if out_d.shape[1] < 2:
             return
         diffs = out_d[:, 1:] - out_d[:, :-1]
+        close = diffs <= 2.0 * NEAREST_SLACK
         if out_c is not None:
-            valid = np.arange(1, out_d.shape[1])[None, :] < out_c[:, None]
-            ambig = ((diffs <= 2.0 * NEAREST_SLACK) & valid).any(axis=1)
-        else:
-            ambig = (diffs <= 2.0 * NEAREST_SLACK).any(axis=1)
-        if not ambig.any():
+            close &= np.arange(1, out_d.shape[1])[None, :] < out_c[:, None]
+        if not close.any():
+            return
+        rows, cols = np.nonzero(close)
+        (px, py, pz), *_ = self._ensure_arrays()
+        a_idx = out_i[rows, cols]
+        b_idx = out_i[rows, cols + 1]
+        diff_pos = (px[a_idx] != px[b_idx]) | (py[a_idx] != py[b_idx]) | (pz[a_idx] != pz[b_idx])
+        if not diff_pos.any():
             return
         pts = self.points
-        for i in np.flatnonzero(ambig).tolist():
+        for i in np.unique(rows[diff_pos]).tolist():
             c = int(out_c[i]) if out_c is not None else out_d.shape[1]
             p = ps[i]
             ranked = sorted((math.dist(p, pts[int(n)]), int(n)) for n in out_i[i, :c].tolist())
@@ -460,23 +477,58 @@ class Grid:
                 out_i[row_idx, col_idx] = jk[rng]
         return slow_out, undec_out
 
+    def _nearest_arrays_few(self, ps, k: int):
+        hits = [self.nearest(p, k) for p in ps]
+        lens = np.array([len(h) for h in hits], dtype=np.intp)
+        total_h = int(lens.sum())
+        if not total_h:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), lens
+        dists = np.fromiter((d for h in hits for d, _ in h), dtype=np.float64, count=total_h)
+        idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.intp, count=total_h)
+        return dists, idxs, lens
+
+    def _nearest_arrays_accel(self, ps, q: np.ndarray, k: int, pts: np.ndarray, accel_meta: tuple):
+        from dsfforza import _accel
+
+        fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
+        if fast is None:
+            return None
+        out_d, out_i, out_c, out_slow = fast
+        want = out_d.shape[1]
+        if out_slow.any():
+            for i in np.flatnonzero(out_slow).tolist():
+                h = self.nearest(ps[i], k)
+                out_c[i] = len(h)
+                for col_j, (dv, nv) in enumerate(h):
+                    out_d[i, col_j] = dv
+                    out_i[i, col_j] = nv
+        self._resort_inner_ties(ps, out_d, out_i, out_c)
+        if (out_c == want).all():
+            return out_d.reshape(-1), out_i.reshape(-1), out_c
+        mask = np.arange(want)[None, :] < out_c[:, None]
+        return out_d[mask], out_i[mask], out_c
+
     def nearest_arrays(self, ps, k: int = K_NEAREST):
         """Fast array-returning sibling of nearest_many: returns (dists_flat, idx_flat, lens)
         as numpy float64/int64 arrays (same candidates & order as nearest_many, without Python
         tuple/math.dist overhead for non-tie points)."""
-        if not self.points or len(ps) < NEAREST_FEW:
-            hits = [self.nearest(p, k) for p in ps]
-            lens = np.array([len(h) for h in hits], dtype=np.intp)
-            if not int(lens.sum()):
-                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), lens
-            dists = np.fromiter((d for h in hits for d, _ in h), dtype=np.float64, count=int(lens.sum()))
-            idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.intp, count=int(lens.sum()))
-            return dists, idxs, lens
-        n_ps, total = len(ps), len(self.points)
+        n_ps = len(ps)
+        if not self.points or not n_ps:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), np.zeros(n_ps, dtype=np.intp)
+        from dsfforza import _accel
+
+        use_accel = _accel.load() is not None
+        if n_ps < NEAREST_FEW and not (use_accel and (self._arrays is not None or n_ps >= 4)):
+            return self._nearest_arrays_few(ps, k)
+        total = len(self.points)
         q = np.asarray(ps, dtype=np.float64).reshape(-1, 3)
+        p_xyz, _, cell_info, pt_info, pts, _, accel_meta = self._ensure_arrays()
+        if use_accel:
+            res = self._nearest_arrays_accel(ps, q, k, pts, accel_meta)
+            if res is not None:
+                return res
         if total <= 2048:
             return self._nearest_direct(ps, q, k)
-        p_xyz, _, cell_info, pt_info, _, _ = self._ensure_arrays()
         _, lo, hi, _, _, _ = cell_info
         want = min(k, total)
         qkey = np.floor(q / self.cell).astype(np.int64)
@@ -540,7 +592,9 @@ class Grid:
 
     def nearest_many(self, ps, k: int = K_NEAREST) -> list[list[tuple[float, int]]]:
         """nearest for many points at once, with the same result for each."""
-        if not self.points or len(ps) < NEAREST_FEW:
+        from dsfforza import _accel
+
+        if not self.points or (len(ps) < NEAREST_FEW and not (_accel.load() is not None and len(ps) >= 4)):
             return [self.nearest(p, k) for p in ps]
         _, idxs, lens = self.nearest_arrays(ps, k)
         picked = idxs.tolist()

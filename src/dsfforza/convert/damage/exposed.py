@@ -217,12 +217,24 @@ def _samples_of(tris, step: float) -> tuple[np.ndarray, np.ndarray]:
     """_tri_samples of many triangles (three placed corners each) at once: the
     points as an (m, 3) array, triangle by triangle in _tri_samples' order, with
     its float operations; and each triangle's number of points."""
-    ns = [
-        max(1, min(40, int(math.ceil(max(math.dist(pts[a], pts[b]) for a, b in ((0, 1), (1, 2), (2, 0))) / step))))
-        for pts in tris
-    ]
-    corners = np.array(tris, dtype=np.float64).reshape(-1, 3, 3)
-    ns = np.array(ns, dtype=np.intp)
+    corners = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    if not len(corners):
+        return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.intp)
+    e01 = corners[:, 1] - corners[:, 0]
+    e12 = corners[:, 2] - corners[:, 1]
+    e20 = corners[:, 0] - corners[:, 2]
+    d01 = np.sqrt((e01 * e01).sum(axis=1))
+    d12 = np.sqrt((e12 * e12).sum(axis=1))
+    d20 = np.sqrt((e20 * e20).sum(axis=1))
+    longest = np.maximum(np.maximum(d01, d12), d20)
+    ratio = longest / step
+    ns = np.clip(np.ceil(ratio).astype(np.intp), 1, 40)
+    near_int = np.abs(ratio - np.rint(ratio)) <= 1e-12
+    if near_int.any():
+        for i in np.flatnonzero(near_int).tolist():
+            pts = corners[i]
+            lon = max(math.dist(pts[a], pts[b]) for a, b in ((0, 1), (1, 2), (2, 0)))
+            ns[i] = max(1, min(40, int(math.ceil(lon / step))))
     counts = (ns + 1) * (ns + 2) // 2
     start = np.cumsum(counts) - counts
     out = np.empty((int(counts.sum()), 3), dtype=np.float64)
@@ -248,21 +260,46 @@ def zone_maps(body, place, lods, zones=EXPOSED_ZONES) -> dict:
     outermost point per cell). The points are _tri_samples (BAY_CELL / 2) of
     the sections' triangles; per cell the first innermost or outermost of them
     in that order, as a running max() or min() keeps it."""
+    from dsfforza.formats.carbin import pool_arrays
+
     maps = {}
+    has_fast_place = hasattr(place, "dy") and hasattr(place, "dz")
+    dy = place.dy if has_fast_place else 0.0
+    dz = place.dz if has_fast_place else 0.0
+    placed_cache: dict[int, np.ndarray] = {}
     for kind, is_panel, axis, sign, which, _ in zones:
         across = [a for a in range(3) if a != axis]
         secs = [s for s in body if is_panel(s.name.lower())]
         for lod in lods:
-            tris = []
+            tri_chunks = []
+            tri_rows = []
             for s in secs:
                 for sub in s.subsections:
                     if sub.lod != lod:
                         continue
-                    pool = s.vertices_for(sub)
-                    tris += ([place.point(pool[i].position) for i in t] for t in sub.triangles())
-            if not tris:
-                continue
-            pts, _ = _samples_of(tris, BAY_CELL / 2)
+                    if has_fast_place:
+                        t_arr = sub.tri_array()
+                        if not len(t_arr):
+                            continue
+                        pool = s.vertices_for(sub)
+                        pid = id(pool)
+                        placed = placed_cache.get(pid)
+                        if placed is None:
+                            p_pos = pool_arrays(pool)[0]
+                            placed = np.column_stack((-p_pos[:, 0], p_pos[:, 1] + dy, -p_pos[:, 2] + dz))
+                            placed_cache[pid] = placed
+                        tri_chunks.append(placed[t_arr])
+                    else:
+                        pool = s.vertices_for(sub)
+                        tri_rows += ([place.point(pool[i].position) for i in t] for t in sub.triangles())
+            if has_fast_place:
+                if not tri_chunks:
+                    continue
+                pts, _ = _samples_of(np.concatenate(tri_chunks, axis=0), BAY_CELL / 2)
+            else:
+                if not tri_rows:
+                    continue
+                pts, _ = _samples_of(tri_rows, BAY_CELL / 2)
             if not np.isfinite(pts).all():
                 raise ValueError(f"zone_maps: a {kind} panel point is not finite")
             kx = np.floor(pts[:, across[0]] / BAY_CELL).astype(np.int64)

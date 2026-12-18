@@ -166,7 +166,7 @@ class _VertexPool:
     """Lazy Sequence[Vertex] backed by decoded numpy arrays so vectorized passes avoid
     allocating hundreds of thousands of Python Vertex objects unless actually indexed."""
 
-    __slots__ = ("_arrays", "_extra_arr", "_items", "_n", "_position_step")
+    __slots__ = ("_arrays", "_extra_arr", "_items", "_n", "_position_step", "_reads")
     __hash__ = None
 
     def __init__(self, items=None, arrays=None, *, extra_arr=None, position_step=None):
@@ -179,6 +179,7 @@ class _VertexPool:
         self._arrays = arrays
         self._extra_arr = extra_arr
         self._position_step: tuple[float, float, float] | None = position_step
+        self._reads = 0
 
     @property
     def position_step(self) -> tuple[float, float, float] | None:
@@ -204,7 +205,9 @@ class _VertexPool:
             elen = extra_arr.shape[1]
             extras = (raw_b[off : off + elen] for off in range(0, len(raw_b), elen))
         else:
-            extras = (b"" for _ in range(self._n))
+            import itertools
+
+            extras = itertools.repeat(b"", self._n)
         items = list(map(Vertex, positions, uv0s, uv1s, normals, extras))
         self._items = items
         return items
@@ -217,9 +220,31 @@ class _VertexPool:
 
     def __getitem__(self, idx):
         items = self._items
-        if items is None:
-            items = self._materialize()
-        return items[idx]
+        if items is not None:
+            return items[idx]
+        if isinstance(idx, int):
+            n = self._n
+            if idx < 0:
+                idx += n
+            if idx < 0 or idx >= n:
+                raise IndexError("list index out of range")
+            self._reads += 1
+            if self._reads <= max(64, n >> 2):
+                pos_arr, nrm_arr, uv0_arr, uv1_arr, _ = self._arrays
+                p = pos_arr[idx]
+                u0 = uv0_arr[idx]
+                u1 = uv1_arr[idx]
+                nm = nrm_arr[idx]
+                ea = self._extra_arr
+                ex = ea[idx].tobytes() if (ea is not None and ea.shape[1] > 0) else b""
+                return Vertex(
+                    (float(p[0]), float(p[1]), float(p[2])),
+                    (float(u0[0]), float(u0[1])),
+                    (float(u1[0]), float(u1[1])),
+                    (float(nm[0]), float(nm[1]), float(nm[2])),
+                    ex,
+                )
+        return self._materialize()[idx]
 
     def __setitem__(self, idx, value) -> None:
         items = self._materialize()

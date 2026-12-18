@@ -160,6 +160,11 @@ def decode_rgba(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytear
     """Minimal DXT1/DXT5 decoder for previews (DXT3 and ATI2 blocks are read as DXT5).
     Decodes in bounded block-row strips using compact integer dtypes and writes directly into
     the output bytearray (keeping temporary memory under a few MiB even on 4K atlases)."""
+    from dsfforza import _accel
+
+    fast = _accel.dds_decode_rgba(blocks, width, height, is_dxt5=fourcc != b"DXT1")
+    if fast is not None:
+        return fast
     block_size = 8 if fourcc == b"DXT1" else 16
     blocks_w, blocks_h = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
     raw = np.frombuffer(blocks, dtype=np.uint8, count=blocks_w * blocks_h * block_size).reshape(

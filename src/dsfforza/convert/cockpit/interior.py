@@ -688,7 +688,9 @@ def convert_interior(
             if dw < 4 or dh < 4:
                 break
     dds_placeholder = bytes(dds_placeholder_len)
+    replaced_occ = _replaced_display_occluders(cf.static, replaced_displays)
     attempts = []
+    chase_sky = None
     for cell, shell_lod in ladder:
         drsp.children = list(original_children)
         current = [decimate_section(s, cell) for s in sections] if cell > 0 else sections
@@ -728,7 +730,7 @@ def convert_interior(
                 for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
                 if k not in t.solids
             }
-            if extra:
+            if extra and not t.add_extra_solids(extra):
                 t = texturing()
                 t.plan(current, {0}, extra_solids={**needle_colours, **extra})
         child(texc, "DXTC").payload = dds_placeholder
@@ -743,6 +745,16 @@ def convert_interior(
         # Each vanilla window to one converted window, cockpit sections first; side glass
         # behind the driver's eye takes none (glass.InteriorGlass._kind).
         host_left = host_glass.fresh(place.point(cf.eye)[2])
+        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
+        sky_groups = [(current, 0)]
+        if shell:
+            sky_groups.append((shell, lod))
+        if chase is not None and chase_current:
+            sky_groups.append((chase_current, 0))
+        skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
+        cur_sky = skies_all[0]
+        shell_sky = skies_all[1] if shell else {}
+        chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
         cabin = forza2dsf.add_geometry(
             builder,
             current,
@@ -756,9 +768,8 @@ def convert_interior(
             glass_links=glass_links,
             glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
             host_glass=host_left,
-            sky_map=forza2dsf.body_skies(current, 0, occluders=cockpit_occluders),
+            sky_map=cur_sky,
         )
-        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
         if shell:
             cabin += forza2dsf.add_geometry(
                 builder,
@@ -773,7 +784,7 @@ def convert_interior(
                 glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
                 skin=glass_skin,
                 host_glass=host_left,
-                sky_map=forza2dsf.body_skies(shell, lod, occluders=cockpit_occluders),
+                sky_map=shell_sky,
             )
         needle_subs = []
         for family, g in animated.items():
@@ -847,7 +858,15 @@ def convert_interior(
         from dsfforza.convert.cockpit.chase import ChaseBinding
 
         chase.sections = chase_current
-        chase.sky_occluders = (*cockpit_occluders, *_replaced_display_occluders(cf.static, replaced_displays))
+        chase.sky_occluders = (*cockpit_occluders, *replaced_occ)
+        if chase_sky is not None:
+            chase.sky_map = forza2dsf.body_skies_refine(
+                chase_current,
+                0,
+                base_sky=chase_sky,
+                base_occluders=cockpit_occluders,
+                extra_occluders=replaced_occ,
+            )
         chase._lazy_cell = cell
         chase.binding, chase.shared = ChaseBinding(binding, flats, swatches), mats.shared
         chase.report["flat_subsections"] = sum(1 for k in flats if isinstance(k, int))

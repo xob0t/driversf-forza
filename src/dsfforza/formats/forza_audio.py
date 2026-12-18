@@ -578,11 +578,38 @@ def decode_bank(fsb_path: Path, fsb: Fsb, out_dir: Path, vgmstream: Path | None 
         return written
     if vgmstream is None:
         vgmstream = vgmstream_path(None)
+    resolved_fsb = fsb_path.resolve()
+    if len(fsb.subsongs) > 1:
+        # Decode all subsongs in a single vgmstream-cli invocation (-s 1 -S 0 -o "<tmp>/?s.wav")
+        # to avoid spawning one process per subsong.
+        import shutil
+        import tempfile
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".vgm_batch_", dir=out_dir))
+        try:
+            pattern = str((tmp_dir / "?s.wav").resolve())
+            batch = subprocess.run(
+                [str(vgmstream), "-s", "1", "-S", "0", "-o", pattern, str(resolved_fsb)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if batch.returncode == 0:
+                sources = [tmp_dir / f"{s.index + 1}.wav" for s in fsb.subsongs]
+                if all(src.is_file() for src in sources):
+                    written = []
+                    for s, src in zip(fsb.subsongs, sources, strict=True):
+                        target = (out_dir / f"{s.index:02d}_{safe(s.name)}.wav").resolve()
+                        src.replace(target)
+                        written.append(target)
+                    return written
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     written = []
     for s in fsb.subsongs:
         target = (out_dir / f"{s.index:02d}_{safe(s.name)}.wav").resolve()
         result = subprocess.run(
-            [str(vgmstream), "-s", str(s.index + 1), "-o", str(target), str(fsb_path.resolve())],
+            [str(vgmstream), "-s", str(s.index + 1), "-o", str(target), str(resolved_fsb)],
             capture_output=True,
             text=True,
             check=False,
