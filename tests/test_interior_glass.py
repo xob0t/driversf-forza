@@ -609,3 +609,140 @@ def test_named_side_roof_and_generic_glass_kind_classification():
     assert g._kind("window/side_front/l") == ("side", 1)
     assert g._kind("window/side_rear/r") is None and g._behind_eye("window/side_rear/r")
     assert g._kind("window/roof") is None and not g._behind_eye("window/roof")
+
+
+def _sloped_side_quad(x_bot, x_top, y_bot, y_top, z0, z1):
+    """A side window tilted inward by tumblehome (bottom outer edge x_bot -> top inner edge x_top)."""
+    a, b, c, d = (x_bot, y_bot, z0), (x_bot, y_bot, z1), (x_top, y_top, z1), (x_top, y_top, z0)
+    return [(a, b, c), (a, c, d)]
+
+
+def test_steeply_sloped_named_side_windows_ahead_of_eye_take_side_donors():
+    """Steeply sloped (>45 deg tumblehome) named side windows ahead of eye_z (like
+    Countach, EB110, Mantide, 330 P4) fail _sideways yet classify as ("side", +/-1)
+    and take side-window crack and shard donors (#766)."""
+    # ~58 deg inward tumblehome: dx = 0.34 m, dy = 0.21 m -> ay > ax >> az
+    left_tris = _sloped_side_quad(0.85, 0.51, 0.30, 0.51, -0.18, 0.55)
+    right_tris = _sloped_side_quad(-0.85, -0.51, 0.30, 0.51, -0.18, 0.55)
+    assert not glass._sideways(left_tris) and not glass._sideways(right_tris)
+
+    left_crack = (((0.8, 0.5, 0.0), (0.8, 0.5, 0.05), (0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
+    right_crack = (((-0.8, 0.5, 0.0), (-0.8, 0.5, 0.05), (-0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
+    left_donor = _side_window((10, 13), 0.8, -0.2, 0.55, [left_crack], car=200)
+    right_donor = _side_window((8, 9), -0.8, -0.2, 0.55, [right_crack], car=200)
+
+    for sec_l, sec_r, slot in (
+        ("glassLF", "glassRF", "side_front"),
+        ("lexanLF", "lexanRF", "side_front"),
+        ("glassLM", "glassRM", "side_rear"),
+    ):
+        donors = glass.Donors(windows=[left_donor, right_donor], eye_z=0.04)
+        g = glass.InteriorGlass(host=donors)
+        n_l = glass._unit((0.21, 0.34, 0.0))
+        n_r = glass._unit((-0.21, 0.34, 0.0))
+        for pts in left_tris:
+            g.add(sec_l, pts, [n_l] * 3, [0.5] * 3, bytes((7, 8, 0, 1)))
+        for pts in right_tris:
+            g.add(sec_r, pts, [n_r] * 3, [0.5] * 3, bytes((5, 6, 0, 1)))
+        gl, gr = f"{sec_l.lower()}/{slot}", f"{sec_r.lower()}/{slot}"
+        assert g._kind(gl) == ("side", 1) and not g._behind_eye(gl)
+        assert g._kind(gr) == ("side", -1) and not g._behind_eye(gr)
+        layers = [r for _, r in g.triangles() if r != "surface"]
+        assert layers == ["crack", "crack"]
+        assert g.report[gl]["donor_car"] == 200 and g.report[gl]["crack_triangles"] == 1
+        assert g.report[gr]["donor_car"] == 200 and g.report[gr]["crack_triangles"] == 1
+
+
+def test_steeply_sloped_named_quarter_lights_behind_eye_use_exterior_slot():
+    """Steeply sloped (>45 deg tumblehome) named quarter-light side windows wholly behind
+    eye_z (including panes smaller than MIN_WINDOW_AREA, like JOS_JT1_10 lexanLR) use the
+    exterior side_rear slot instead of smear (#766, #627)."""
+    # ~65 deg tumblehome behind eye_z = 0.04
+    ql_tris = _sloped_side_quad(0.85, 0.50, 0.35, 0.51, -0.46, -0.28)
+    # Small (< MIN_WINDOW_AREA = 0.02 m2) sloped lexanLR behind eye_z = 0.04
+    small_tris = _sloped_side_quad(0.56, 0.46, 0.40, 0.48, -0.55, -0.45)
+    assert not glass._sideways(ql_tris) and not glass._sideways(small_tris)
+
+    g = glass.InteriorGlass(host=glass.Donors(windows=[], eye_z=0.04))
+    n_l = glass._unit((0.16, 0.35, 0.0))
+    for pts in ql_tris:
+        g.add("glassLR", pts, [n_l] * 3, [0.5] * 3, bytes((0, 0, 0, 1)))
+    for pts in small_tris:
+        g.add("lexanLR", pts, [n_l] * 3, [0.5] * 3, bytes((0, 0, 0, 1)))
+
+    assert g._kind("glasslr/side_rear") is None and g._behind_eye("glasslr/side_rear")
+    assert g._kind("lexanlr/side_rear") is None and g._behind_eye("lexanlr/side_rear")
+    tris = g.triangles()
+    assert [r for _, r in tris] == ["slot:side_rear"] * 4
+    assert g.report["glasslr/side_rear"]["surface"] == "slot:side_rear"
+    assert g.report["lexanlr/side_rear"]["surface"] == "slot:side_rear"
+    assert g.report["lexanlr/side_rear"]["area"] < glass.MIN_WINDOW_AREA
+
+
+def test_misnamed_non_side_sections_stay_excluded():
+    """Forza's misnamed non-side sections under glassLF/RF/LM/RM / lexanLF/RF (front
+    headlight covers, forward aero deflectors, centreline-spanning rear cabin bulkheads),
+    horizontal glass, and glassT/lexanT roofs are never classified as side windows (#766)."""
+    left_crack = (((0.8, 0.5, 0.0), (0.8, 0.5, 0.05), (0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
+    right_crack = (((-0.8, 0.5, 0.0), (-0.8, 0.5, 0.05), (-0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
+    donors = glass.Donors(
+        windows=[
+            _side_window((10, 13), 0.8, -0.5, 1.8, [left_crack], car=10),
+            _side_window((8, 9), -0.8, -0.5, 1.8, [right_crack], car=10),
+        ],
+        eye_z=0.05,
+    )
+    g = glass.InteriorGlass(host=donors)
+
+    # 1. Front headlight cover named lexanLF (FER_2_312PB_72: faces +z/+y, az > ax, material=glass)
+    headlight = [
+        ((0.52, 0.10, 1.82), (0.78, 0.10, 1.80), (0.78, 0.35, 1.56)),
+        ((0.52, 0.10, 1.82), (0.78, 0.35, 1.56), (0.52, 0.35, 1.56)),
+    ]
+    for pts in headlight:
+        g.add("lexanLF", pts, [(0.1, 0.7, 0.7)] * 3, [0.5] * 3, b"\x00\x00\x00\x01", material="glass")
+
+    # 2. Forward aero deflector named lexanRF (MER_SLRStirlingMoss_10: faces +z, az >> ax)
+    for pts in _quad(-0.54, -0.20, 0.70, 0.75, 0.10):
+        g.add("lexanRF", pts, [(0.0, 0.0, 1.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01", material="glass")
+
+    # 3. Rear cabin-to-engine bulkhead named glassRM (FOR_GT_05 / ALF_33Stradale_68: spans x=0, faces -z, behind eye)
+    for pts in _quad(-0.80, 0.80, 0.30, 0.65, -0.62):
+        g.add("glassRM", pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01", material="window")
+
+    # 4. Purely horizontal pane accidentally named glassLM (ax == az == 0)
+    flat_left = [
+        ((0.2, 1.1, 0.0), (0.7, 1.1, 0.0), (0.7, 1.1, 0.5)),
+        ((0.2, 1.1, 0.0), (0.7, 1.1, 0.5), (0.2, 1.1, 0.5)),
+    ]
+    for pts in flat_left:
+        g.add("glassLM", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+
+    # 5. Centreline-spanning sloped canopy named glassLR (ax > az, ay > ax, but crosses x=0)
+    for pts in _sloped_side_quad(0.6, 0.2, 0.3, 0.5, -0.5, -0.2) + _sloped_side_quad(-0.6, -0.2, 0.3, 0.5, -0.5, -0.2):
+        g.add("glassLR", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+
+    # 6. Roof glass named glassT and lexanT behind eye
+    roof_rear = [
+        ((-0.4, 1.2, -0.6), (0.4, 1.2, -0.6), (0.4, 1.2, -0.2)),
+        ((-0.4, 1.2, -0.6), (0.4, 1.2, -0.2), (-0.4, 1.2, -0.2)),
+    ]
+    for pts in roof_rear:
+        g.add("glassT", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+        g.add("lexanT", pts, [(0.0, 1.0, 0.0)] * 3, [0.5] * 3, b"\x00\x00\x00\x01")
+
+    for group in (
+        "lexanlf/side_front",
+        "lexanrf/side_front",
+        "glassrm/side_rear",
+        "glasslm/side_rear",
+        "glasslr/side_rear",
+        "glasst/side_front",
+        "lexant/side_front",
+    ):
+        assert g._kind(group) is None, group
+        assert not g._behind_eye(group), group
+
+    tris = g.triangles()
+    assert {r for _, r in tris} == {"surface"}
+    assert not donors.taken
