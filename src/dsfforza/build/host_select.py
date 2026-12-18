@@ -949,10 +949,19 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
     return _carbin_doors_from_car(car, body)
 
 
+_CARBIN_DOORS_CACHE: dict[tuple[int, str | None], tuple[object, int | None]] = {}
+
+
 def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
     """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
+    import weakref
+
     if body not in DOOR_RULE_BODIES:
         return None
+    cache_key = (id(car), body)
+    hit = _CARBIN_DOORS_CACHE.get(cache_key)
+    if hit is not None and hit[0]() is car:
+        return hit[1]
     try:
         from dsfforza.convert import forza2dsf
         from dsfforza.convert.forza_materials import glass_name
@@ -990,9 +999,17 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
             # Forza's front is -z; measure backwards from the wheelbase midpoint.
             panes.append((z_lo - dims.mid_z, z_hi - dims.mid_z))
     if not panes:
-        return None
-    panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
-    return door_count(panes, panels, handles, dims.wheelbase, body)
+        result = None
+    else:
+        panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
+        result = door_count(panes, panels, handles, dims.wheelbase, body)
+    if len(_CARBIN_DOORS_CACHE) >= 16:
+        _CARBIN_DOORS_CACHE.clear()
+    from contextlib import suppress
+
+    with suppress(TypeError):
+        _CARBIN_DOORS_CACHE[cache_key] = (weakref.ref(car), result)
+    return result
 
 
 def door_count(panes: list, panels: list, handles: list, wheelbase: float, body: str | None) -> int | None:

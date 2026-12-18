@@ -10,7 +10,7 @@
 #define DSFF_API extern "C"
 #endif
 
-constexpr int32_t DSFF_ACCEL_ABI_VERSION = 8;
+constexpr int32_t DSFF_ACCEL_ABI_VERSION = 9;
 
 DSFF_API int32_t dsff_accel_abi_version(void);
 DSFF_API void dsff_accel_free(void* ptr);

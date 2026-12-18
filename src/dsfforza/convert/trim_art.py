@@ -700,20 +700,26 @@ def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axi
         np.minimum.at(buf, eflat[ekeep], ez[ekeep])
     if occ_c is not None and len(occ_c):
         occ_need = _tris_overlapping_need(occ_c, need, x0, y0, inv_px, (axis_vecs[ri], sr), (axis_vecs[ui], su))
-        for start in range(0, len(occ_need), _OCC_TRI_CHUNK):
-            pts = _surface_points(occ_need[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
-            if not len(pts):
-                continue
-            pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
-            rx = _project_axis(pts, pcols, axis_vecs[ri])
-            uy = _project_axis(pts, pcols, axis_vecs[ui])
-            ix = np.clip(((rx - x0) * inv_px if sr > 0.0 else (-x0 - rx) * inv_px).astype(np.int32), 0, w - 1)
-            iy = np.clip(((uy - y0) * inv_px if su > 0.0 else (-y0 - uy) * inv_px).astype(np.int32), 0, h - 1)
-            flat = iy * np.int32(w) + ix
-            keep = need_flat[flat]
-            if keep.any():
-                dz = _project_axis(pts, pcols, axis_vecs[di])[keep]
-                np.minimum.at(buf, flat[keep], -dz if sd > 0.0 else dz)
+        if len(occ_need):
+            from dsfforza import _accel
+
+            view_axes_local = [axis_vecs[di], axis_vecs[ri], axis_vecs[ui]]
+            view_spec = [(buf, x0, x1, y0, y1, w, h, 0, sd, 1, sr, 2, su)]
+            if not _accel.trim_fill_views(occ_need, VIEW_PIXEL * 0.7, inv_px, view_axes_local, view_spec):
+                for start in range(0, len(occ_need), _OCC_TRI_CHUNK):
+                    pts = _surface_points(occ_need[start : start + _OCC_TRI_CHUNK], VIEW_PIXEL * 0.7)
+                    if not len(pts):
+                        continue
+                    pcols = (pts[:, 0], pts[:, 1], pts[:, 2])
+                    rx = _project_axis(pts, pcols, axis_vecs[ri])
+                    uy = _project_axis(pts, pcols, axis_vecs[ui])
+                    ix = np.clip(((rx - x0) * inv_px if sr > 0.0 else (-x0 - rx) * inv_px).astype(np.int32), 0, w - 1)
+                    iy = np.clip(((uy - y0) * inv_px if su > 0.0 else (-y0 - uy) * inv_px).astype(np.int32), 0, h - 1)
+                    flat = iy * np.int32(w) + ix
+                    keep = need_flat[flat]
+                    if keep.any():
+                        dz = _project_axis(pts, pcols, axis_vecs[di])[keep]
+                        np.minimum.at(buf, flat[keep], -dz if sd > 0.0 else dz)
     return -pp[:, 2], _sample_with_hole_fill(buf.reshape(h, w), py, px)
 
 

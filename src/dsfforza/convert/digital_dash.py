@@ -1491,6 +1491,8 @@ def _patch_components(patch: DisplayPatch) -> list[dict]:
 def _insert_tjunctions(piece_list: list) -> list:
     """Insert vertices from adjacent polygons onto any edge they lie strictly inside so
     shared boundaries between id=5, id=1, and digits have zero T-junctions."""
+    from bisect import bisect_left, bisect_right
+
     pts_all = []
     seen = set()
     for poly, _ in piece_list:
@@ -1501,8 +1503,12 @@ def _insert_tjunctions(piece_list: list) -> list:
                 pts_all.append((x, y))
     if not pts_all:
         return piece_list
-    arr = np.array(pts_all, dtype=np.float64)
-    px, py = arr[:, 0], arr[:, 1]
+    # Sort unique points by x once so each edge queries only its [xlo - 1e-6, xhi + 1e-6] slice.
+    # Keep original index for identical tie-breaking on equal projection parameter t.
+    indexed = sorted(((x, y, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
+    xs = [item[0] for item in indexed]
+    ys = [item[1] for item in indexed]
+    orig_ids = [item[2] for item in indexed]
     out_list = []
     for poly, meta in piece_list:
         new_poly = []
@@ -1518,16 +1524,29 @@ def _insert_tjunctions(piece_list: list) -> list:
             seg = math.sqrt(seg2)
             xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
             ylo, yhi = (ay, by) if ay <= by else (by, ay)
-            m = (px >= xlo - 1e-6) & (px <= xhi + 1e-6) & (py >= ylo - 1e-6) & (py <= yhi + 1e-6)
-            if not m.any():
+            lo_i = bisect_left(xs, xlo - 1e-6)
+            hi_i = bisect_right(xs, xhi + 1e-6)
+            if lo_i >= hi_i:
                 continue
-            cx, cy = px[m], py[m]
-            cross = np.abs((cx - ax) * dy - (cy - ay) * dx) / seg
-            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
-            hit = (cross < 1e-5) & (t > 1e-5) & (t < 1.0 - 1e-5)
-            if hit.any():
-                for oi in np.argsort(t[hit]):
-                    new_poly.append((float(cx[hit][oi]), float(cy[hit][oi])))
+            ylo_t = ylo - 1e-6
+            yhi_t = yhi + 1e-6
+            hits = []
+            for k in range(lo_i, hi_i):
+                cy = ys[k]
+                if cy < ylo_t or cy > yhi_t:
+                    continue
+                cx = xs[k]
+                cross = abs((cx - ax) * dy - (cy - ay) * dx) / seg
+                if cross >= 1e-5:
+                    continue
+                t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+                if 1e-5 < t < 1.0 - 1e-5:
+                    hits.append((t, orig_ids[k], cx, cy))
+            if hits:
+                if len(hits) > 1:
+                    hits.sort()
+                for _, _, cx, cy in hits:
+                    new_poly.append((cx, cy))
         out_list.append((new_poly, meta))
     return out_list
 

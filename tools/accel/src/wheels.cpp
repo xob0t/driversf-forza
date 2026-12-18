@@ -418,3 +418,161 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
     }
     return cnt;
 }
+
+// Exact bit-for-bit implementation of forza2dsf.wheels.face_raster.
+// tris: (n_tris, 3, 3) float64; radii: (n_radii,) float64; cos_a/sin_a: (angles,) float64.
+// index_out: (n_radii, angles) int64 initialized to -1; weights_out: (n_radii, angles, 3) float64.
+DSFF_API int32_t dsff_wheel_face_raster(
+    const double* tris,
+    int64_t n_tris,
+    double cy,
+    double cz,
+    const double* radii,
+    int32_t n_radii,
+    const double* cos_a,
+    const double* sin_a,
+    int32_t angles,
+    double edge_eps,
+    int64_t* index_out,
+    double* weights_out
+) {
+    if (n_tris < 0 || n_radii < 0 || angles <= 0) return -2;
+    const int64_t total_cells = static_cast<int64_t>(n_radii) * angles;
+    for (int64_t i = 0; i < total_cells; ++i) {
+        index_out[i] = -1;
+        weights_out[i * 3 + 0] = 0.0;
+        weights_out[i * 3 + 1] = 0.0;
+        weights_out[i * 3 + 2] = 0.0;
+    }
+    if (n_tris == 0 || n_radii == 0) return 0;
+
+    PodBuf<double> depth;
+    if (!depth.reserve(total_cells)) return -1;
+    const double inf = HUGE_VAL;
+    for (int64_t i = 0; i < total_cells; ++i) depth.data[i] = inf;
+
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+    const double inv_2pi = static_cast<double>(angles) / TWO_PI;
+
+    for (int64_t t = 0; t < n_tris; ++t) {
+        const double* tr = tris + t * 9;
+        bool finite = true;
+        for (int k = 0; k < 9; ++k) {
+            if (!std::isfinite(tr[k])) {
+                finite = false;
+                break;
+            }
+        }
+        if (!finite) continue;
+        const double x0 = tr[0], x1 = tr[3], x2 = tr[6];
+        const double y0 = tr[1] - cy, y1 = tr[4] - cy, y2 = tr[7] - cy;
+        const double z0 = tr[2] - cz, z1 = tr[5] - cz, z2 = tr[8] - cz;
+        const double dz12 = z1 - z2;
+        const double dy21 = y2 - y1;
+        const double dz20 = z2 - z0;
+        const double dy02 = y0 - y2;
+        const double d = dz12 * (y0 - y2) + dy21 * (z0 - z2);
+        if (!(std::fabs(d) > 1e-12)) continue;
+
+        const double lo_y = std::min(y0, std::min(y1, y2));
+        const double hi_y = std::max(y0, std::max(y1, y2));
+        const double lo_z = std::min(z0, std::min(z1, z2));
+        const double hi_z = std::max(z0, std::max(z1, z2));
+        const double ny = std::max(0.0, std::max(lo_y, -hi_y));
+        const double nz = std::max(0.0, std::max(lo_z, -hi_z));
+        const double fy = std::max(std::fabs(lo_y), std::fabs(hi_y));
+        const double fz = std::max(std::fabs(lo_z), std::fabs(hi_z));
+        const double near_r = std::hypot(ny, nz);
+        const double far_r = std::hypot(fy, fz);
+
+        // Conservative angular range of the (y, z) bbox; falls back to full 0..angles when bbox contains origin.
+        bool full_circle = (lo_y <= 0.0 && hi_y >= 0.0 && lo_z <= 0.0 && hi_z >= 0.0);
+        int32_t a_start = 0, a_count = angles;
+        if (!full_circle) {
+            const double c_y[4] = {lo_y, hi_y, lo_y, hi_y};
+            const double c_z[4] = {lo_z, lo_z, hi_z, hi_z};
+            double ang[4];
+            for (int i = 0; i < 4; ++i) {
+                double a = std::atan2(c_z[i], c_y[i]);
+                if (a < 0.0) a += TWO_PI;
+                ang[i] = a;
+            }
+            std::sort(ang, ang + 4);
+            // Largest gap between consecutive sorted angles gives the complement of the bbox's arc.
+            double max_gap = (ang[0] + TWO_PI) - ang[3];
+            int gap_idx = 3;
+            for (int i = 0; i < 3; ++i) {
+                const double g = ang[i + 1] - ang[i];
+                if (g > max_gap) {
+                    max_gap = g;
+                    gap_idx = i;
+                }
+            }
+            if (max_gap < 1e-4) {
+                full_circle = true;
+            } else {
+                const double arc_lo = ang[(gap_idx + 1) & 3];
+                const double arc_span = TWO_PI - max_gap;
+                int32_t i0 = static_cast<int32_t>(std::floor(arc_lo * inv_2pi)) - 1;
+                int32_t i1 = static_cast<int32_t>(std::ceil((arc_lo + arc_span) * inv_2pi)) + 1;
+                if (i1 - i0 >= angles) {
+                    full_circle = true;
+                } else {
+                    a_start = i0;
+                    a_count = i1 - i0 + 1;
+                }
+            }
+        }
+
+        for (int32_t k = 0; k < n_radii; ++k) {
+            const double r = radii[k];
+            if (r < near_r || r > far_r) continue;
+            const int64_t row_off = static_cast<int64_t>(k) * angles;
+            if (full_circle) {
+                for (int32_t a = 0; a < angles; ++a) {
+                    const double qy = r * cos_a[a] - y2;
+                    const double qz = r * sin_a[a] - z2;
+                    const double l1 = (dz12 * qy + dy21 * qz) / d;
+                    if (!(l1 >= -edge_eps)) continue;
+                    const double l2 = (dz20 * qy + dy02 * qz) / d;
+                    if (!(l2 >= -edge_eps)) continue;
+                    const double l3 = (1.0 - l1) - l2;
+                    if (!(l3 >= -edge_eps)) continue;
+                    const double at = (l1 * x0 + l2 * x1) + l3 * x2;
+                    const int64_t cell = row_off + a;
+                    if (at < depth.data[cell]) {
+                        depth.data[cell] = at;
+                        index_out[cell] = t;
+                        weights_out[cell * 3 + 0] = l1;
+                        weights_out[cell * 3 + 1] = l2;
+                        weights_out[cell * 3 + 2] = l3;
+                    }
+                }
+            } else {
+                for (int32_t s = 0; s < a_count; ++s) {
+                    int32_t a = (a_start + s) % angles;
+                    if (a < 0) a += angles;
+                    const double qy = r * cos_a[a] - y2;
+                    const double qz = r * sin_a[a] - z2;
+                    const double l1 = (dz12 * qy + dy21 * qz) / d;
+                    if (!(l1 >= -edge_eps)) continue;
+                    const double l2 = (dz20 * qy + dy02 * qz) / d;
+                    if (!(l2 >= -edge_eps)) continue;
+                    const double l3 = (1.0 - l1) - l2;
+                    if (!(l3 >= -edge_eps)) continue;
+                    const double at = (l1 * x0 + l2 * x1) + l3 * x2;
+                    const int64_t cell = row_off + a;
+                    if (at < depth.data[cell]) {
+                        depth.data[cell] = at;
+                        index_out[cell] = t;
+                        weights_out[cell * 3 + 0] = l1;
+                        weights_out[cell * 3 + 1] = l2;
+                        weights_out[cell * 3 + 2] = l3;
+                    }
+                }
+            }
+        }
+    }
+    depth.destroy();
+    return 0;
+}

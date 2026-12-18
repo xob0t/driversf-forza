@@ -546,6 +546,45 @@ class DamagePlan:
             q = np.array([self._forza_norm(p) for p in points], dtype=np.float64).reshape(-1, 3)
         has = np.array([bool(n) for n in normals])
         nrm = np.array([n if n else (0.0, 0.0, 0.0) for n in normals], dtype=np.float64).reshape(-1, 3)
+        from dsfforza import _accel
+
+        if _accel.load() is not None:
+            vote_cache = f.__dict__.setdefault("_vote_accel_cache", {})
+            vkey = id(index)
+            vdata = vote_cache.get(vkey)
+            if vdata is None or vdata[0] is not index:
+                corners, tnormals, edges = _tri_arrays(f)
+                corners_p = np.ascontiguousarray(np.column_stack([c[tri_ids] for c in corners]), dtype=np.float64)
+                edges_p = np.ascontiguousarray(np.column_stack([e[tri_ids] for e in edges]), dtype=np.float64)
+                tnormals_p = np.ascontiguousarray(np.column_stack([c[tri_ids] for c in tnormals]), dtype=np.float64)
+                lo_p = np.ascontiguousarray(lo, dtype=np.int64)
+                hi_p = np.ascontiguousarray(hi, dtype=np.int64)
+                rank_p = np.ascontiguousarray(rank, dtype=np.int32)
+                uniq_pairs: list = []
+                pair_map: dict = {}
+                pair_ids = np.empty(len(pairs), dtype=np.int32)
+                for idx_p, pr in enumerate(pairs):
+                    pid = pair_map.get(pr)
+                    if pid is None:
+                        pid = len(uniq_pairs)
+                        pair_map[pr] = pid
+                        uniq_pairs.append(pr)
+                    pair_ids[idx_p] = pid
+                vdata = (index, (corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_ids), uniq_pairs)
+                if len(vote_cache) >= 32:
+                    vote_cache.clear()
+                vote_cache[vkey] = vdata
+            fast = _accel.damage_votes(vdata[1], q, has, nrm, cell, PANEL_FACING, reach)
+            if fast is not None:
+                out_pair, out_slow = fast
+                uniq_pairs = vdata[2]
+                for i, pid in enumerate(out_pair.tolist()):
+                    if pid >= 0:
+                        out[i] = uniq_pairs[pid]
+                if out_slow.any():
+                    for i in np.flatnonzero(out_slow).tolist():
+                        out[i] = self._vote(index, f, points[i], normals[i], reach)
+                return out
         qkey = np.floor(q / cell).astype(np.int64)
         corners, tnormals, edges = _tri_arrays(f)
         corners = tuple(c[tri_ids] for c in corners)

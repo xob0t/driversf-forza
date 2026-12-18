@@ -527,59 +527,67 @@ def body_occluder_triangles(sections, lod: int | None = None):
     return np.concatenate(parts) if parts else np.empty((0, 3, 3), dtype=np.float64)
 
 
-def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = None) -> dict[int, object]:
-    """`{id(pool): float64 ndarray (len(pool),)}` of single-sided sky visibility for `sections`
-    at `lods` (an int or iterable of ints), traced against `occluders` (default: `sections`).
-
-    Works in Forza coordinates directly: Placement is a proper 180-degree rotation about +y,
-    which preserves +y, triangle winding, and ray intersections identically.
-    """
+def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> list[dict[int, object]]:
+    """Compute `body_skies(sections, lods, occluders=occluders, occluder_lod=occluder_lod)`
+    for multiple `(sections, lods)` groups in a single BVH build and `_accel.body_sky` call."""
     import numpy as np
 
     from dsfforza import _accel
     from dsfforza.convert import forza_materials as fm
     from dsfforza.formats import carbin
 
-    lod_set = (int(lods),) if isinstance(lods, int) else tuple(sorted({int(x) for x in lods}))
-    occ_secs = tuple(sections if occluders is None else occluders)
-    sec_tuple = tuple(sections)
-    key = (tuple(id(s) for s in occ_secs), occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
-    hit = _body_sky_cache.get(key)
-    if hit is not None:
-        occ_refs, sec_refs = hit[0]
-        if all(r() is s for r, s in zip(occ_refs, occ_secs, strict=True)) and all(
-            r() is s for r, s in zip(sec_refs, sec_tuple, strict=True)
-        ):
-            return hit[1]
-
-    pools: dict[int, object] = {}
-    used: dict[int, list] = {}
-    for sec in sec_tuple:
-        for sub in sec.subsections:
-            if sub.lod not in lod_set or fm.classify(sub.material)[0] == fm.SKIP:
+    occ_secs = tuple(occluders)
+    occ_ids = tuple(id(s) for s in occ_secs)
+    results: list[dict[int, object] | None] = [None] * len(groups)
+    pending = []
+    for gi, (sections, lods) in enumerate(groups):
+        lod_set = (int(lods),) if isinstance(lods, int) else tuple(sorted({int(x) for x in lods}))
+        sec_tuple = tuple(sections)
+        key = (occ_ids, occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
+        hit = _body_sky_cache.get(key)
+        if hit is not None:
+            occ_refs, sec_refs = hit[0]
+            if all(r() is s for r, s in zip(occ_refs, occ_secs, strict=True)) and all(
+                r() is s for r, s in zip(sec_refs, sec_tuple, strict=True)
+            ):
+                results[gi] = hit[1]
                 continue
-            pool = sec.vertices_for(sub)
-            if not pool:
-                continue
-            tris = sub.tri_array()
-            if not len(tris):
-                continue
-            pid = id(pool)
-            pools[pid] = pool
-            used.setdefault(pid, []).append(tris.ravel())
+        pools: dict[int, object] = {}
+        used: dict[int, list] = {}
+        for sec in sec_tuple:
+            for sub in sec.subsections:
+                if sub.lod not in lod_set or fm.classify(sub.material)[0] == fm.SKIP:
+                    continue
+                pool = sec.vertices_for(sub)
+                if not pool:
+                    continue
+                tris = sub.tri_array()
+                if not len(tris):
+                    continue
+                pid = id(pool)
+                pools[pid] = pool
+                used.setdefault(pid, []).append(tris.ravel())
+        if not pools:
+            results[gi] = {}
+        else:
+            pending.append((gi, key, sec_tuple, pools, used))
 
-    if not pools:
-        return {}
+    if not pending:
+        return [r if r is not None else {} for r in results]
 
-    pos_chunks, nrm_chunks, spans = [], [], []
+    pos_chunks, nrm_chunks = [], []
+    group_spans = []
     offset = 0
-    for pid, pool in pools.items():
-        pos, nrm, _, _, _ = carbin.pool_arrays(pool)
-        idx = np.unique(np.concatenate(used[pid]))
-        pos_chunks.append(pos[idx])
-        nrm_chunks.append(nrm[idx])
-        spans.append((pid, len(pos), idx, offset, offset + len(idx)))
-        offset += len(idx)
+    for gi, key, sec_tuple, pools, used in pending:
+        spans = []
+        for pid, pool in pools.items():
+            pos, nrm, _, _, _ = carbin.pool_arrays(pool)
+            idx = np.unique(np.concatenate(used[pid]))
+            pos_chunks.append(pos[idx])
+            nrm_chunks.append(nrm[idx])
+            spans.append((pid, len(pos), idx, offset, offset + len(idx)))
+            offset += len(idx)
+        group_spans.append((gi, key, sec_tuple, spans))
 
     all_pos = np.concatenate(pos_chunks)
     all_nrm = np.concatenate(nrm_chunks)
@@ -591,19 +599,32 @@ def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = Non
     if vis is None:
         vis = _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
     flat = vis[inv]
-    out = {}
-    for pid, total_n, idx, lo, hi in spans:
-        arr = np.zeros(total_n, dtype=np.float64)
-        arr[idx] = flat[lo:hi]
-        out[pid] = arr
+    occ_refs = tuple(weakref.ref(s) for s in occ_secs)
+    for gi, key, sec_tuple, spans in group_spans:
+        out = {}
+        for pid, total_n, idx, lo, hi in spans:
+            arr = np.zeros(total_n, dtype=np.float64)
+            arr[idx] = flat[lo:hi]
+            out[pid] = arr
+        if len(_body_sky_cache) >= _BODY_SKY_CACHE_KEEP:
+            _body_sky_cache.clear()
+        _body_sky_cache[key] = ((occ_refs, tuple(weakref.ref(s) for s in sec_tuple)), out)
+        results[gi] = out
+    return [r if r is not None else {} for r in results]
 
-    if len(_body_sky_cache) >= _BODY_SKY_CACHE_KEEP:
-        _body_sky_cache.clear()
-    _body_sky_cache[key] = (
-        (tuple(weakref.ref(s) for s in occ_secs), tuple(weakref.ref(s) for s in sec_tuple)),
-        out,
-    )
-    return out
+
+def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = None) -> dict[int, object]:
+    """`{id(pool): float64 ndarray (len(pool),)}` of single-sided sky visibility for `sections`
+    at `lods` (an int or iterable of ints), traced against `occluders` (default: `sections`).
+
+    Works in Forza coordinates directly: Placement is a proper 180-degree rotation about +y,
+    which preserves +y, triangle winding, and ray intersections identically.
+    """
+    return body_skies_multi(
+        [(sections, lods)],
+        occluders=sections if occluders is None else occluders,
+        occluder_lod=occluder_lod,
+    )[0]
 
 
 # Glass UVs. Every vanilla glass submodel uses one of the shared glass materials

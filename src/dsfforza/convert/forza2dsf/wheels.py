@@ -499,10 +499,17 @@ def face_raster(tris, centre, radii, angles: int):
     none covers the sample; barycentric weights of the sample in it (rings, angles, 3))."""
     tris = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
     radii = np.asarray(radii, dtype=np.float64).reshape(-1)
+    if not len(tris) or not len(radii):
+        return np.full((len(radii), angles), -1, dtype=np.int64), np.zeros((len(radii), angles, 3))
+    theta = (np.arange(angles) + 0.5) / angles * 2 * np.pi
+    cos, sin = np.cos(theta), np.sin(theta)
+    from dsfforza import _accel
+
+    fast = _accel.wheel_face_raster(tris, (float(centre[0]), float(centre[1])), radii, cos, sin, _EDGE)
+    if fast is not None:
+        return fast
     index = np.full((len(radii), angles), -1, dtype=np.int64)
     weights = np.zeros((len(radii), angles, 3))
-    if not len(tris) or not len(radii):
-        return index, weights
     y = tris[..., 1] - centre[0]
     z = tris[..., 2] - centre[1]
     x = tris[..., 0]
@@ -516,8 +523,6 @@ def face_raster(tris, centre, radii, angles: int):
     # The ring crosses the triangle's box only between the box's nearest and farthest points.
     near = np.hypot(np.maximum(0.0, np.maximum(lo_y, -hi_y)), np.maximum(0.0, np.maximum(lo_z, -hi_z)))
     far = np.hypot(np.maximum(np.abs(lo_y), np.abs(hi_y)), np.maximum(np.abs(lo_z), np.abs(hi_z)))
-    theta = (np.arange(angles) + 0.5) / angles * 2 * np.pi
-    cos, sin = np.cos(theta), np.sin(theta)
     every = np.arange(angles)
     for k, r in enumerate(radii):
         cand = np.flatnonzero(ok & (near <= r) & (far >= r))
@@ -625,59 +630,92 @@ def _eval_sub_luma(fn, ks: np.ndarray, pos: np.ndarray, w_flat: np.ndarray, lum_
         lum_flat[p_slice] = np.asarray(fn(int(s_ks[a]), w_flat[p_slice]), dtype=np.float64) @ luma
 
 
+_rim_rings_cache: dict = {}
+
+
 def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angles: int):
     """(M, S, (lowest, highest) sky) of the rim on each ring of `radii` (wheel_blur_skies): M the
     mean luminance it is drawn with, S the mean of sky x luminance (gaps 0); by coverage (1 where
     covered) when the albedo isn't known or is black wherever the rim is. None without a rim."""
     from dsfforza.convert.dsf_materials import _LUMA
 
-    tris, sky, sub_spans = [], [], []
-    known = albedo is not None
-    skies = None
+    drawn_subs = []
     for section in sections:
         for sub in section.subsections:
             if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
                 continue
             if not drawn(section, sub):
                 continue
-            if skies is None:
-                skies = skies_at(lod)
-            pool = section.vertices_for(sub)
-            fn = albedo(section, sub) if known else None
-            known = known and fn is not None
-            pool_id = id(pool)
-            skies_get = skies.get
-            start_tri = len(tris)
-            for t in sub.triangles():
-                tris.append([pool[i].position for i in t])
-                sky.append([skies_get((pool_id, i), np.nan) for i in t])
-            if len(tris) > start_tri:
-                sub_spans.append((start_tri, len(tris), fn))
+            drawn_subs.append((section, sub))
+    if not drawn_subs:
+        return None, None, None
+    skies = skies_at(lod)
+    albedo_owner = getattr(albedo, "__self__", albedo)
+    albedo_func = getattr(albedo, "__func__", None)
+    r_arr = np.asarray(radii, dtype=np.float64)
+    cache_key = (
+        tuple((id(sec), id(sub)) for sec, sub in drawn_subs),
+        id(skies),
+        id(albedo_owner),
+        id(albedo_func),
+        float(centre[0]),
+        float(centre[1]),
+        r_arr.tobytes(),
+        int(angles),
+    )
+    hit = _rim_rings_cache.get(cache_key)
+    if (
+        hit is not None
+        and hit[1] is skies
+        and hit[2] is albedo_owner
+        and all(a is b and c is d for (a, c), (b, d) in zip(hit[0], drawn_subs, strict=True))
+    ):
+        return hit[3]
+
+    tris, sky, sub_spans = [], [], []
+    known = albedo is not None
+    for section, sub in drawn_subs:
+        pool = section.vertices_for(sub)
+        fn = albedo(section, sub) if known else None
+        known = known and fn is not None
+        pool_id = id(pool)
+        skies_get = skies.get
+        start_tri = len(tris)
+        for t in sub.triangles():
+            tris.append([pool[i].position for i in t])
+            sky.append([skies_get((pool_id, i), np.nan) for i in t])
+        if len(tris) > start_tri:
+            sub_spans.append((start_tri, len(tris), fn))
     if not tris:
         return None, None, None
-    index, w = face_raster(tris, centre, radii, angles)
+    index, w = face_raster(tris, centre, r_arr, angles)
     sky = np.asarray(sky, dtype=np.float64)
     covered = index >= 0
     ao = (w * sky[np.where(covered, index, 0)]).sum(-1)
     covered &= np.isfinite(ao)
     if not covered.any():
-        return None, None, None
-    ao = np.where(covered, ao, 0.0)
-    weight = covered.astype(np.float64)
-    if known:
-        lum = np.zeros(index.shape)
-        flat_cov = np.flatnonzero(covered)
-        cov_tris = index.ravel()[flat_cov]
-        w_flat = w.reshape(-1, 3)
-        lum_flat = lum.ravel()
-        for start_tri, stop_tri, fn in sub_spans:
-            mask_sub = (cov_tris >= start_tri) & (cov_tris < stop_tri)
-            if mask_sub.any():
-                _eval_sub_luma(fn, cov_tris[mask_sub] - start_tri, flat_cov[mask_sub], w_flat, lum_flat, _LUMA)
-        lum = np.where(covered, np.nan_to_num(np.maximum(lum, 0.0)), 0.0)
-        if lum.any():
-            weight = lum
-    return weight.mean(1), (weight * ao).mean(1), (float(ao[covered].min()), float(ao[covered].max()))
+        result = (None, None, None)
+    else:
+        ao = np.where(covered, ao, 0.0)
+        weight = covered.astype(np.float64)
+        if known:
+            lum = np.zeros(index.shape)
+            flat_cov = np.flatnonzero(covered)
+            cov_tris = index.ravel()[flat_cov]
+            w_flat = w.reshape(-1, 3)
+            lum_flat = lum.ravel()
+            for start_tri, stop_tri, fn in sub_spans:
+                mask_sub = (cov_tris >= start_tri) & (cov_tris < stop_tri)
+                if mask_sub.any():
+                    _eval_sub_luma(fn, cov_tris[mask_sub] - start_tri, flat_cov[mask_sub], w_flat, lum_flat, _LUMA)
+            lum = np.where(covered, np.nan_to_num(np.maximum(lum, 0.0)), 0.0)
+            if lum.any():
+                weight = lum
+        result = (weight.mean(1), (weight * ao).mean(1), (float(ao[covered].min()), float(ao[covered].max())))
+    if len(_rim_rings_cache) > 32:
+        _rim_rings_cache.clear()
+    _rim_rings_cache[cache_key] = (list(drawn_subs), skies, albedo_owner, result)
+    return result
 
 
 def _knot_skies(knots, rr, mean, lit, sky_range) -> np.ndarray:

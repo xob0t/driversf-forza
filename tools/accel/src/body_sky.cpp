@@ -2,12 +2,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
 
 // Single-sided cosine-weighted sky visibility for vehicle bodies (#597).
 // For each vertex (p, n), traces cosine-weighted hemisphere rays `hemi` (n_rays, 3)
 // from origin `p + normal_eps * unit(n)`. Rays with d.y <= 0 hit the ground plane (0);
 // rays with d.y > 0 score 1 iff they clear every front-facing opaque triangle (det > 1e-12).
-// Exact bit-for-bit parity with forza2dsf.vertices._body_sky_py.
+// Exact bit-for-bit parity with forza2dsf.vertices._body_sky_py: the BVH4 float32 boxes and
+// normal dot pre-test are strictly conservative pruning filters; every surviving triangle is
+// tested with exact double-precision Moller-Trumbore.
 
 namespace {
 
@@ -65,6 +75,8 @@ struct BuildTri {
 
 struct CompactTri {
     Vec3 a, e1, e2;
+    Vec3 n;        // cross3(e1, e2): det = -dot(dir, n) up to rounding
+    double n_tol;  // conservative backface rejection threshold
 };
 
 struct BvhNode {
@@ -74,13 +86,65 @@ struct BvhNode {
     int32_t count;  // leaf triangle count
 };
 
+struct LeafSpan {
+    int32_t start;
+    int32_t count;
+};
+
+// 4-wide BVH node with conservative float32 child AABBs (SoA for SSE2 4-box test).
+// child[k] >= 0: internal QNode index; < 0 (and != INT32_MIN): leaf ~child[k] in leaves[];
+// INT32_MIN: unused slot (degenerate empty box).
+struct alignas(16) QNode {
+    float lx[4], hx[4];
+    float ly[4], hy[4];
+    float lz[4], hz[4];
+    int32_t child[4];
+};
+
+constexpr int32_t QCHILD_EMPTY = INT32_MIN;
+
+inline float f32_lo(double v) {
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) > v) f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+    return std::nextafter(f, -std::numeric_limits<float>::infinity());
+}
+
+inline float f32_hi(double v) {
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) < v) f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    return std::nextafter(f, std::numeric_limits<float>::infinity());
+}
+
+inline bool hit_tri_exact(const CompactTri& t, Vec3 orig, Vec3 dir, double t_min) {
+    // Fast conservative backface rejection: exact det = dot(e1, cross(dir, e2)) = -dot(dir, cross(e1, e2)).
+    if (dot3(dir, t.n) > t.n_tol) return false;
+    const Vec3 pvec = cross3(dir, t.e2);
+    const double det = dot3(t.e1, pvec);
+    if (!(det > 1e-12)) return false;
+    const double inv_det = 1.0 / det;
+    const Vec3 tvec = sub3(orig, t.a);
+    const double u = dot3(tvec, pvec) * inv_det;
+    if (u < 0.0 || u > 1.0) return false;
+    const Vec3 qvec = cross3(tvec, t.e1);
+    const double v = dot3(dir, qvec) * inv_det;
+    if (v < 0.0 || u + v > 1.0) return false;
+    const double dist = dot3(t.e2, qvec) * inv_det;
+    return dist >= t_min;
+}
+
 struct SkyBvh {
     PodBuf<CompactTri> tris;
     PodBuf<BvhNode> nodes;
+    PodBuf<QNode> qnodes;
+    PodBuf<LeafSpan> leaves;
+    int32_t root = QCHILD_EMPTY;
+    Aabb root_box = Aabb::empty();
 
     void destroy() {
         tris.destroy();
         nodes.destroy();
+        qnodes.destroy();
+        leaves.destroy();
     }
 
     bool build(const double* raw_tris, int64_t n_tris) {
@@ -134,21 +198,30 @@ struct SkyBvh {
             order.destroy();
             return false;
         }
-        const bool ok = build_node(btris.data, order.data, 0, 0, count, 0);
+        bool ok = build_node(btris.data, order.data, 0, 0, count, 0);
         if (ok) {
             if (!tris.reserve(count)) {
-                btris.destroy();
-                order.destroy();
-                return false;
-            }
-            for (int32_t i = 0; i < count; ++i) {
-                const BuildTri& bt = btris.data[order.data[i]];
-                tris.push({bt.a, bt.e1, bt.e2});
+                ok = false;
+            } else {
+                for (int32_t i = 0; i < count; ++i) {
+                    const BuildTri& bt = btris.data[order.data[i]];
+                    const Vec3 n = cross3(bt.e1, bt.e2);
+                    const double n_mag = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
+                    tris.push({bt.a, bt.e1, bt.e2, n, 1e-6 * n_mag + 1e-11});
+                }
             }
         }
         btris.destroy();
         order.destroy();
-        return ok;
+        if (!ok) return false;
+
+        root_box = nodes.data[0].box;
+        if (!qnodes.reserve(nodes.len / 2 + 16) || !leaves.reserve(nodes.len / 2 + 16)) {
+            return false;
+        }
+        root = collapse_node(0);
+        nodes.destroy();
+        return root != QCHILD_EMPTY;
     }
 
     bool build_node(const BuildTri* btris, int32_t* order, int32_t ni, int32_t start, int32_t count, int depth) {
@@ -167,7 +240,6 @@ struct SkyBvh {
             return true;
         }
 
-        // Binned SAH across all 3 axes (8 bins).
         constexpr int BINS = 8;
         int best_axis = -1;
         double best_split = 0.0;
@@ -227,7 +299,6 @@ struct SkyBvh {
             mid = static_cast<int32_t>(p - order);
         }
         if (mid == start || mid == start + count) {
-            // Fallback to midpoint split on widest centroid axis.
             int axis = 0;
             double best_span = cbox.hi[0] - cbox.lo[0];
             for (int a = 1; a < 3; ++a) {
@@ -261,7 +332,61 @@ struct SkyBvh {
                build_node(btris, order, left + 1, mid, start + count - mid, depth + 1);
     }
 
-    static inline double hit_aabb(const Aabb& b, const double orig[3], const double invd[3], double t_min) {
+    int32_t collapse_node(int32_t bi) {
+        const BvhNode& bn = nodes.data[bi];
+        if (bn.left < 0) {
+            const int32_t li = static_cast<int32_t>(leaves.len);
+            if (!leaves.push({bn.start, bn.count})) return QCHILD_EMPTY;
+            return ~li;
+        }
+        // Gather up to 4 children by expanding internal children with largest surface area.
+        int32_t ch[4] = {bn.left, bn.left + 1, -1, -1};
+        int nc = 2;
+        while (nc < 4) {
+            int pick = -1;
+            double best_area = -1.0;
+            for (int i = 0; i < nc; ++i) {
+                if (nodes.data[ch[i]].left >= 0) {
+                    const double area = nodes.data[ch[i]].box.half_area();
+                    if (area > best_area) {
+                        best_area = area;
+                        pick = i;
+                    }
+                }
+            }
+            if (pick < 0) break;
+            const int32_t exp = ch[pick];
+            ch[pick] = nodes.data[exp].left;
+            ch[nc++] = nodes.data[exp].left + 1;
+        }
+        const int32_t qi = static_cast<int32_t>(qnodes.len);
+        if (!qnodes.push({})) return QCHILD_EMPTY;
+        for (int i = 0; i < 4; ++i) {
+            if (i < nc) {
+                const Aabb& b = nodes.data[ch[i]].box;
+                qnodes.data[qi].lx[i] = f32_lo(b.lo[0]);
+                qnodes.data[qi].hx[i] = f32_hi(b.hi[0]);
+                qnodes.data[qi].ly[i] = f32_lo(b.lo[1]);
+                qnodes.data[qi].hy[i] = f32_hi(b.hi[1]);
+                qnodes.data[qi].lz[i] = f32_lo(b.lo[2]);
+                qnodes.data[qi].hz[i] = f32_hi(b.hi[2]);
+                const int32_t sub = collapse_node(ch[i]);
+                if (sub == QCHILD_EMPTY) return QCHILD_EMPTY;
+                qnodes.data[qi].child[i] = sub;
+            } else {
+                qnodes.data[qi].lx[i] = 1e30f;
+                qnodes.data[qi].hx[i] = -1e30f;
+                qnodes.data[qi].ly[i] = 1e30f;
+                qnodes.data[qi].hy[i] = -1e30f;
+                qnodes.data[qi].lz[i] = 1e30f;
+                qnodes.data[qi].hz[i] = -1e30f;
+                qnodes.data[qi].child[i] = QCHILD_EMPTY;
+            }
+        }
+        return qi;
+    }
+
+    static inline double hit_aabb_f64(const Aabb& b, const double orig[3], const double invd[3], double t_min) {
         double t0 = (b.lo[0] - orig[0]) * invd[0];
         double t1 = (b.hi[0] - orig[0]) * invd[0];
         double tmin = t0 < t1 ? t0 : t1;
@@ -285,58 +410,157 @@ struct SkyBvh {
         return tmax * (1.0 + 1e-12) >= tmin ? tmin : -1.0;
     }
 
-    bool any_hit(Vec3 orig, Vec3 dir, double t_min) const {
-        if (nodes.len == 0) return false;
+    bool any_hit(Vec3 orig, Vec3 dir, double t_min, int32_t& last_hit) const {
+        if (root == QCHILD_EMPTY) return false;
+        const CompactTri* tdata = tris.data;
+        if (last_hit >= 0 && hit_tri_exact(tdata[last_hit], orig, dir, t_min)) {
+            return true;
+        }
         const double o[3] = {orig.x, orig.y, orig.z};
         const double invd[3] = {
             std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18),
             std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : (dir.y < 0.0 ? -1e18 : 1e18),
             std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18),
         };
-        if (hit_aabb(nodes.data[0].box, o, invd, t_min) < 0.0) return false;
-        int32_t stack[64];
+        if (hit_aabb_f64(root_box, o, invd, t_min) < 0.0) return false;
+
+        const QNode* qdata = qnodes.data;
+        const LeafSpan* ldata = leaves.data;
+        if (root < 0) {
+            const LeafSpan& lf = ldata[~root];
+            for (int32_t i = lf.start; i < lf.start + lf.count; ++i) {
+                if (hit_tri_exact(tdata[i], orig, dir, t_min)) {
+                    last_hit = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        const float ox = static_cast<float>(orig.x);
+        const float oy = static_cast<float>(orig.y);
+        const float oz = static_cast<float>(orig.z);
+        const float ix = static_cast<float>(invd[0]);
+        const float iy = static_cast<float>(invd[1]);
+        const float iz = static_cast<float>(invd[2]);
+        const float pad_rel = 1.0002f;
+        const float pad_abs = 1e-4f;
+
+#if DSFF_HAS_SSE2
+        const __m128 vox = _mm_set1_ps(ox);
+        const __m128 voy = _mm_set1_ps(oy);
+        const __m128 voz = _mm_set1_ps(oz);
+        const __m128 vix = _mm_set1_ps(ix);
+        const __m128 viy = _mm_set1_ps(iy);
+        const __m128 viz = _mm_set1_ps(iz);
+        const __m128 vzero = _mm_setzero_ps();
+        const __m128 vrel = _mm_set1_ps(pad_rel);
+        const __m128 vabs = _mm_set1_ps(pad_abs);
+        const __m128 vsign = _mm_set1_ps(-0.0f);
+#endif
+
+        int32_t stack[192];
         int sp = 0;
-        stack[sp++] = 0;
-        const BvhNode* ndata = nodes.data;
-        const CompactTri* tdata = tris.data;
+        stack[sp++] = root;
+
         while (sp > 0) {
-            const BvhNode& nd = ndata[stack[--sp]];
-            if (nd.left < 0) {
-                const int32_t end = nd.start + nd.count;
-                for (int32_t i = nd.start; i < end; ++i) {
-                    const CompactTri& t = tdata[i];
-                    const Vec3 pvec = cross3(dir, t.e2);
-                    const double det = dot3(t.e1, pvec);
-                    if (!(det > 1e-12)) continue;
-                    const double inv_det = 1.0 / det;
-                    const Vec3 tvec = sub3(orig, t.a);
-                    const double u = dot3(tvec, pvec) * inv_det;
-                    if (u < 0.0 || u > 1.0) continue;
-                    const Vec3 qvec = cross3(tvec, t.e1);
-                    const double v = dot3(dir, qvec) * inv_det;
-                    if (v < 0.0 || u + v > 1.0) continue;
-                    const double dist = dot3(t.e2, qvec) * inv_det;
-                    if (dist >= t_min) return true;
-                }
-            } else {
-                const int32_t l = nd.left;
-                const int32_t r = l + 1;
-                const double dl = hit_aabb(ndata[l].box, o, invd, t_min);
-                const double dr = hit_aabb(ndata[r].box, o, invd, t_min);
-                if (dl >= 0.0 && dr >= 0.0) {
-                    // Visit nearer child first to find early occlusion hits sooner.
-                    if (dl <= dr) {
-                        stack[sp++] = r;
-                        stack[sp++] = l;
-                    } else {
-                        stack[sp++] = l;
-                        stack[sp++] = r;
+            const int32_t cur = stack[--sp];
+            if (cur < 0) {
+                const LeafSpan& lf = ldata[~cur];
+                const int32_t end = lf.start + lf.count;
+                for (int32_t i = lf.start; i < end; ++i) {
+                    if (hit_tri_exact(tdata[i], orig, dir, t_min)) {
+                        last_hit = i;
+                        return true;
                     }
-                } else if (dl >= 0.0) {
-                    stack[sp++] = l;
-                } else if (dr >= 0.0) {
-                    stack[sp++] = r;
                 }
+                continue;
+            }
+            const QNode& qn = qdata[cur];
+            alignas(16) float dists[4];
+            int mask = 0;
+
+#if DSFF_HAS_SSE2
+            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lx), vox), vix);
+            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hx), vox), vix);
+            __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
+            __m128 tmax = _mm_max_ps(tx0, tx1);
+
+            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.ly), voy), viy);
+            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hy), voy), viy);
+            tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
+            tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
+
+            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lz), voz), viz);
+            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hz), voz), viz);
+            tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
+            tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
+
+            // Conservative float32 tolerance: tmax + |tmax| * 2e-4 + 1e-4 >= tmin
+            const __m128 tmax_abs = _mm_andnot_ps(vsign, tmax);
+            const __m128 tmax_pad = _mm_add_ps(_mm_add_ps(tmax, _mm_mul_ps(tmax_abs, _mm_set1_ps(2e-4f))), vabs);
+            // Also check valid slots (lx <= hx already fails tmax_pad >= tmin when empty, since lx=1e30, hx=-1e30 -> tmin=+inf/-inf)
+            (void)vrel;
+            const __m128 hit = _mm_cmpge_ps(tmax_pad, tmin);
+            mask = _mm_movemask_ps(hit);
+            _mm_store_ps(dists, tmin);
+#else
+            for (int c = 0; c < 4; ++c) {
+                if (qn.child[c] == QCHILD_EMPTY) continue;
+                const float tx0 = (qn.lx[c] - ox) * ix;
+                const float tx1 = (qn.hx[c] - ox) * ix;
+                float tn = tx0 < tx1 ? tx0 : tx1;
+                float tf = tx0 > tx1 ? tx0 : tx1;
+                if (tn < 0.0f) tn = 0.0f;
+
+                const float ty0 = (qn.ly[c] - oy) * iy;
+                const float ty1 = (qn.hy[c] - oy) * iy;
+                const float tyn = ty0 < ty1 ? ty0 : ty1;
+                const float tyf = ty0 > ty1 ? ty0 : ty1;
+                if (tyn > tn) tn = tyn;
+                if (tyf < tf) tf = tyf;
+
+                const float tz0 = (qn.lz[c] - oz) * iz;
+                const float tz1 = (qn.hz[c] - oz) * iz;
+                const float tzn = tz0 < tz1 ? tz0 : tz1;
+                const float tzf = tz0 > tz1 ? tz0 : tz1;
+                if (tzn > tn) tn = tzn;
+                if (tzf < tf) tf = tzf;
+
+                if (tf + std::fabs(tf) * 2e-4f + pad_abs >= tn) {
+                    mask |= (1 << c);
+                    dists[c] = tn;
+                }
+            }
+#endif
+            if (!mask) continue;
+
+            // Collect hit children and push farthest-first so nearest is visited first.
+            int32_t hch[4];
+            float hd[4];
+            int nh = 0;
+            for (int c = 0; c < 4; ++c) {
+                if ((mask & (1 << c)) && qn.child[c] != QCHILD_EMPTY) {
+                    hch[nh] = qn.child[c];
+                    hd[nh] = dists[c];
+                    ++nh;
+                }
+            }
+            // Insertion sort descending by distance (farthest at index 0 -> pushed first, nearest popped first).
+            for (int i = 1; i < nh; ++i) {
+                const int32_t kc = hch[i];
+                const float kd = hd[i];
+                int j = i - 1;
+                while (j >= 0 && hd[j] < kd) {
+                    hch[j + 1] = hch[j];
+                    hd[j + 1] = hd[j];
+                    --j;
+                }
+                hch[j + 1] = kc;
+                hd[j + 1] = kd;
+            }
+            for (int i = 0; i < nh; ++i) {
+                stack[sp++] = hch[i];
             }
         }
         return false;
@@ -374,6 +598,7 @@ DSFF_API int32_t dsff_body_sky(
 
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
     constexpr double T_MIN = 1e-6;
+    int32_t last_hit = -1;
 
     for (int64_t v = 0; v < n_pts; ++v) {
         const double px = pts[v * 3 + 0];
@@ -422,7 +647,7 @@ DSFF_API int32_t dsff_body_sky(
                 dy,
                 (hu * tz + hv * btz) + hw * nz,
             };
-            if (!bvh.any_hit(orig, dir, T_MIN)) {
+            if (!bvh.any_hit(orig, dir, T_MIN, last_hit)) {
                 ++open_sky;
             }
         }

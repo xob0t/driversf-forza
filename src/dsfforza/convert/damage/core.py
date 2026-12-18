@@ -245,19 +245,30 @@ class Grid:
             size = hi - lo + 1
             code = ((ckeys[:, 0] - lo[0]) * size[1] + (ckeys[:, 1] - lo[1])) * size[2] + (ckeys[:, 2] - lo[2])
             sort = np.argsort(code)
+            cstart = np.cumsum(ccount) - ccount
+            accel_meta = (
+                lo,
+                size,
+                np.ascontiguousarray(ckeys[sort], dtype=np.int64),
+                np.ascontiguousarray(code[sort], dtype=np.int64),
+                np.ascontiguousarray(cstart[sort], dtype=np.int64),
+                np.ascontiguousarray(ccount[sort], dtype=np.int64),
+                np.ascontiguousarray(corder, dtype=np.int64),
+            )
             self._arrays = (
                 tuple(np.ascontiguousarray(pts[:, a]) for a in range(3)),
                 tuple(np.ascontiguousarray(pkeys[:, a]) for a in range(3)),
                 (ckeys, lo, hi, size, code[sort], sort),
-                (np.cumsum(ccount) - ccount, ccount, corder),
+                (cstart, ccount, corder),
                 pts,
                 (pts * pts).sum(axis=1),
+                accel_meta,
             )
         return self._arrays
 
     def _nearest_direct(self, ps, q: np.ndarray, k: int):
         """Exact k-nearest via direct Euclidean distances for small point sets (total <= 2048)."""
-        (px, py, pz), _, _, _, pts, p2 = self._ensure_arrays()
+        (px, py, pz), _, _, _, pts, p2, _ = self._ensure_arrays()
         n_ps, total = len(q), len(pts)
         want = min(k, total)
         out_d = np.empty((n_ps, want), dtype=np.float64)
@@ -474,9 +485,27 @@ class Grid:
             return dists, idxs, lens
         n_ps, total = len(ps), len(self.points)
         q = np.asarray(ps, dtype=np.float64).reshape(-1, 3)
+        p_xyz, _, cell_info, pt_info, pts, _, accel_meta = self._ensure_arrays()
+        from dsfforza import _accel
+
+        fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
+        if fast is not None:
+            out_d, out_i, out_c, out_slow = fast
+            want = out_d.shape[1]
+            if out_slow.any():
+                for i in np.flatnonzero(out_slow).tolist():
+                    h = self.nearest(ps[i], k)
+                    out_c[i] = len(h)
+                    for col_j, (dv, nv) in enumerate(h):
+                        out_d[i, col_j] = dv
+                        out_i[i, col_j] = nv
+            self._resort_inner_ties(ps, out_d, out_i, out_c)
+            if (out_c == want).all():
+                return out_d.reshape(-1), out_i.reshape(-1), out_c
+            mask = np.arange(want)[None, :] < out_c[:, None]
+            return out_d[mask], out_i[mask], out_c
         if total <= 2048:
             return self._nearest_direct(ps, q, k)
-        p_xyz, _, cell_info, pt_info, _, _ = self._ensure_arrays()
         _, lo, hi, _, _, _ = cell_info
         want = min(k, total)
         qkey = np.floor(q / self.cell).astype(np.int64)

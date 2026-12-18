@@ -728,7 +728,7 @@ def convert_interior(
                 for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
                 if k not in t.solids
             }
-            if extra:
+            if extra and not t.add_extra_solids(extra):
                 t = texturing()
                 t.plan(current, {0}, extra_solids={**needle_colours, **extra})
         child(texc, "DXTC").payload = dds_placeholder
@@ -743,6 +743,12 @@ def convert_interior(
         # Each vanilla window to one converted window, cockpit sections first; side glass
         # behind the driver's eye takes none (glass.InteriorGlass._kind).
         host_left = host_glass.fresh(place.point(cf.eye)[2])
+        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
+        if shell:
+            cur_sky, shell_sky = forza2dsf.body_skies_multi([(current, 0), (shell, lod)], occluders=cockpit_occluders)
+        else:
+            cur_sky = forza2dsf.body_skies(current, 0, occluders=cockpit_occluders)
+            shell_sky = {}
         cabin = forza2dsf.add_geometry(
             builder,
             current,
@@ -756,9 +762,8 @@ def convert_interior(
             glass_links=glass_links,
             glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
             host_glass=host_left,
-            sky_map=forza2dsf.body_skies(current, 0, occluders=cockpit_occluders),
+            sky_map=cur_sky,
         )
-        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
         if shell:
             cabin += forza2dsf.add_geometry(
                 builder,
@@ -773,7 +778,7 @@ def convert_interior(
                 glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
                 skin=glass_skin,
                 host_glass=host_left,
-                sky_map=forza2dsf.body_skies(shell, lod, occluders=cockpit_occluders),
+                sky_map=shell_sky,
             )
         needle_subs = []
         for family, g in animated.items():

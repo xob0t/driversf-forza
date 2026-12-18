@@ -1781,6 +1781,7 @@ class Texturing:
                         pool = section.vertices_for(sub)
                         self.lamp_swatch_tris += [(sub.lod, [pool[i].position for i in t]) for t in sub.triangles()]
         art = {key for f in self.families for key in keys[f] if key[0] in art_subs}
+        self._has_art = bool(art)
         # The artwork budget below is judged without the density floors (_floors): raised,
         # an engine picture that is itself artwork would push the rest of the car's
         # artwork flat (JAG_XJ220_93: 21 subsections).
@@ -1845,6 +1846,19 @@ class Texturing:
                 self.atlases.get(fm.WHEEL_BLUR)[2][:] = ramp[0]
                 self.wheel_blur_tint, self.wheel_blur_params = ramp[1], ramp[2]
         return self
+
+    def add_extra_solids(self, extra: dict) -> bool:
+        """Add extra solid swatch cells and re-pack in place (exact same result as re-running
+        plan() with merged extra_solids when no trim-art budget decision was involved)."""
+        if not extra:
+            return True
+        if getattr(self, "_has_art", False):
+            return False
+        for key, colour in extra.items():
+            self.solid_colours[key] = tuple(colour)
+        self.solids = {}
+        self._pack()
+        return True
 
     def _plan_gloss(self, work) -> None:
         """Pick a gloss material (GlossMaterial) for every subsection drawn with the
@@ -1940,22 +1954,41 @@ class Texturing:
         except ValueError:
             cy, cz = 0.0, 0.0
         finest = min(lods)
-        tris, colours, gloss_eval = self._drawn_wheel(rims, finest)
+        tris, sub_spans = self._drawn_wheel_spans(rims, finest)
         if tris is None:
             return None
         radius = float(max(np.hypot(disc_yz[:, 0] - cy, disc_yz[:, 1] - cz).max(), 1e-3))
         rr = (np.arange(WHEEL_BLUR_RINGS) + 0.5) / WHEEL_BLUR_RINGS * radius
         index, weights = face_raster(tris, (cy, cz), rr, WHEEL_BLUR_ANGLES)
-        rgb = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, 3))
-        spec_i = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
-        spec_e = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
-        refl_mu = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, len(_BLUR_MU)))
-        refl_amt_w = np.zeros((WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES))
-        for t in np.unique(index[index >= 0]):
-            sel = index == t
-            wts = weights[sel]
-            rgb[sel] = colours(int(t), wts)
-            spec_i[sel], spec_e[sel], refl_mu[sel], refl_amt_w[sel] = gloss_eval(int(t), wts)
+        n_cells = WHEEL_BLUR_RINGS * WHEEL_BLUR_ANGLES
+        rgb = np.zeros((n_cells, 3))
+        spec_i = np.zeros(n_cells)
+        spec_e = np.zeros(n_cells)
+        refl_mu = np.zeros((n_cells, len(_BLUR_MU)))
+        refl_amt_w = np.zeros(n_cells)
+        flat_idx = index.ravel()
+        flat_cov = np.flatnonzero(flat_idx >= 0)
+        if len(flat_cov):
+            cov_tris = flat_idx[flat_cov]
+            w_flat = weights.reshape(-1, 3)
+            for start_tri, stop_tri, fn, gfn in sub_spans:
+                mask_sub = (cov_tris >= start_tri) & (cov_tris < stop_tri)
+                if not mask_sub.any():
+                    continue
+                pos = flat_cov[mask_sub]
+                ks = cov_tris[mask_sub] - start_tri
+                wts = w_flat[pos]
+                rgb[pos] = fn.batch(ks, wts)
+                si, se, rmu, ramt = gfn.batch(ks, wts)
+                spec_i[pos] = si
+                spec_e[pos] = se
+                refl_mu[pos] = rmu
+                refl_amt_w[pos] = ramt
+        rgb = rgb.reshape(WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, 3)
+        spec_i = spec_i.reshape(WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES)
+        spec_e = spec_e.reshape(WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES)
+        refl_mu = refl_mu.reshape(WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES, len(_BLUR_MU))
+        refl_amt_w = refl_amt_w.reshape(WHEEL_BLUR_RINGS, WHEEL_BLUR_ANGLES)
         green, params = wheel_blur_gloss(rr, spec_i.mean(1), spec_e.mean(1), refl_mu.mean(1), refl_amt_w.mean(1))
         gu, gv = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
         yz = np.stack([gu, gv, np.ones_like(gu)], -1) @ to_yz
@@ -1963,13 +1996,12 @@ class Texturing:
         rgba, tint = wheel_blur_ramp(texel_r, rr, rgb.mean(1), green)
         return rgba, tint, params
 
-    def _drawn_wheel(self, rims, lod: int):
-        """(triangles (n, 3, 3), colours, gloss) of the wheel as the build draws it at `lod`: the
-        rim subsections (on the wheel atlas or GLOBAL_Tyre's swatches, wheel_albedo / wheel_gloss)
-        and the front brake rotor (its swatches). (None, None, None) without a rim."""
+    def _drawn_wheel_spans(self, rims, lod: int):
+        """(triangles (n, 3, 3), [(start_tri, stop_tri, colours_fn, gloss_fn), ...]) for the
+        wheel as the build draws it at `lod`."""
         from dsfforza.convert.forza2dsf.wheels import is_blur_disc, wheel_role
 
-        tris, owner = [], []
+        tris, sub_spans = [], []
         for s in rims:
             for sub in s.subsections:
                 if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
@@ -1979,17 +2011,34 @@ class Texturing:
                     continue
                 gfn = self.wheel_gloss(s, sub)
                 pool = s.vertices_for(sub)
-                for k, t in enumerate(sub.triangles()):
+                start_tri = len(tris)
+                for t in sub.triangles():
                     tris.append([pool[i].position for i in t])
-                    owner.append((fn, gfn, k))
+                if len(tris) > start_tri:
+                    sub_spans.append((start_tri, len(tris), fn, gfn))
         if not tris:
-            return None, None, None
+            return None, None
         rotor = self._front_rotor(lod)  # the brake rotor behind the spokes, as it is drawn
         for sub in rotor.subsections if rotor is not None else ():
             fn = self.wheel_albedo(rotor, sub)
             gfn = self.wheel_gloss(rotor, sub)
-            for k, t in enumerate(sub.triangles()):
+            start_tri = len(tris)
+            for t in sub.triangles():
                 tris.append([rotor.lod_vertices[i].position for i in t])
+            if len(tris) > start_tri:
+                sub_spans.append((start_tri, len(tris), fn, gfn))
+        return np.array(tris, dtype=np.float64), sub_spans
+
+    def _drawn_wheel(self, rims, lod: int):
+        """(triangles (n, 3, 3), colours, gloss) of the wheel as the build draws it at `lod`: the
+        rim subsections (on the wheel atlas or GLOBAL_Tyre's swatches, wheel_albedo / wheel_gloss)
+        and the front brake rotor (its swatches). (None, None, None) without a rim."""
+        tris, sub_spans = self._drawn_wheel_spans(rims, lod)
+        if tris is None:
+            return None, None, None
+        owner = []
+        for start_tri, stop_tri, fn, gfn in sub_spans:
+            for k in range(stop_tri - start_tri):
                 owner.append((fn, gfn, k))
 
         def colours(t, wts):
@@ -2000,7 +2049,7 @@ class Texturing:
             _, gfn, k = owner[t]
             return gfn(k, wts)
 
-        return np.array(tris, dtype=np.float64), colours, gloss_eval
+        return tris, colours, gloss_eval
 
     def wheel_gloss(self, section, sub):
         """gloss(triangle index k, barycentric weights (n, 3)) -> (spec_i, spec_e, refl_mu,
@@ -2025,12 +2074,17 @@ class Texturing:
             r_m = g_lin * TYRE_REFLECTION_AMOUNT * fres
             r_amt = float(r_m @ _BLUR_W_MU) * TYRE_REFLECTION_AMOUNT
             s_e = g_lin / (TYRE_SPECULAR_POWER + 1.0)
-            return lambda _k, wts: (
-                np.full(len(wts), g_lin),
-                np.full(len(wts), s_e),
-                np.broadcast_to(r_m, (len(wts), len(_BLUR_MU))),
-                np.full(len(wts), r_amt),
-            )
+
+            def eval_tyre(_k, wts):
+                return (
+                    np.full(len(wts), g_lin),
+                    np.full(len(wts), s_e),
+                    np.broadcast_to(r_m, (len(wts), len(_BLUR_MU))),
+                    np.full(len(wts), r_amt),
+                )
+
+            eval_tyre.batch = eval_tyre
+            return eval_tyre
         mat_kind = self.material(section, sub)
         g_lin_map, chassis_a_map = self._wheel_gloss_maps()
         th, tw = g_lin_map.shape
@@ -2066,6 +2120,26 @@ class Texturing:
                     rb * (fres_hem * gm.reflection),
                 )
 
+            def eval_gloss_batch(ks, wts):
+                n = len(wts)
+                if sources is None:
+                    g_lin = np.full(n, swatch_g)
+                else:
+                    s = sources[ks]
+                    u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
+                    v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
+                    x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
+                    y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
+                    g_lin = g_lin_map[y, x]
+                rb = g_lin * gm.reflection
+                return (
+                    np.full(n, gm.intensity),
+                    np.full(n, s_e),
+                    rb[:, None] * fres[None, :],
+                    rb * (fres_hem * gm.reflection),
+                )
+
+            eval_gloss.batch = eval_gloss_batch
             return eval_gloss
 
         zero_mu = np.zeros(len(_BLUR_MU))
@@ -2086,6 +2160,25 @@ class Texturing:
                 np.zeros(n),
             )
 
+        def eval_chassis_batch(ks, wts):
+            n = len(wts)
+            if sources is None:
+                s_val = np.full(n, CHASSIS_SPECULAR_INTENSITY * swatch_a)
+            else:
+                s = sources[ks]
+                u = wts[:, 0] * s[:, 0, 0] + wts[:, 1] * s[:, 1, 0] + wts[:, 2] * s[:, 2, 0]
+                v = wts[:, 0] * s[:, 0, 1] + wts[:, 1] * s[:, 1, 1] + wts[:, 2] * s[:, 2, 1]
+                x = np.clip(((u % 1.0) * tw).astype(int), 0, tw - 1)
+                y = np.clip(((v % 1.0) * th).astype(int), 0, th - 1)
+                s_val = CHASSIS_SPECULAR_INTENSITY * chassis_a_map[y, x]
+            return (
+                s_val,
+                s_val / (CHASSIS_SPECULAR_POWER + 1.0),
+                np.broadcast_to(zero_mu, (n, len(_BLUR_MU))),
+                np.zeros(n),
+            )
+
+        eval_chassis.batch = eval_chassis_batch
         return eval_chassis
 
     def _wheel_gloss_maps(self) -> tuple[np.ndarray, np.ndarray]:
