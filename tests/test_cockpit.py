@@ -2310,3 +2310,250 @@ def test_wood_swatch_and_fallback_flat_colours_never_keyerror():
         assert uv_out == [(0.25, 0.75)] * 3 and tag == ("flat",) + wood_rgba
         uv_out2, tag2 = cb.triangle_uvs(sec_chase, sub, 0, [(0.0, 0.0)] * 3)
         assert uv_out2 == [(0.25, 0.75)] * 3 and tag2 == ("flat",) + wood_rgba
+
+
+def _sized_kind1_vehc(
+    mdxn_size: int,
+    nonr_size: int = 0x2A0,
+    *,
+    name_raw: bytes = b"FER_599XX_10",
+    align_log2: int = 12,
+) -> chnk.Entry:
+    """Minimal kind-1 VEHC with exact vanilla alignment (4 KiB VEHC/MDXN/NONR, 9-byte
+    'MDXN Root' name) and fixed MDXN/NONR sizes for spool read-size checks."""
+    # MDXN is a container (align_log2=11 DRSP child) so port_car.check_entry can iterate mdxn.children.
+    pad = max(0, mdxn_size - 0x800 - 0x20)
+    drsp = chnk.Entry("DRSP", 0, 0, 0, 11, None, children=[_leaf("PADD", bytes(pad))])
+    mdxn = chnk.Entry("MDXN", 0, 0, 0, 12, "MDXN Root", children=[drsp], name_raw=b"MDXN Root")
+    assert chnk.entry_size(mdxn) == mdxn_size, (hex(chnk.entry_size(mdxn)), hex(mdxn_size))
+    nonr = chnk.Entry("NONR", 0, nonr_size, 0, 12, None, name_raw=b"", payload=bytes(nonr_size))
+    return chnk.Entry(
+        "VEHC",
+        0,
+        0,
+        0,
+        align_log2,
+        name_raw.decode("latin-1") or None,
+        children=[mdxn, nonr],
+        name_raw=name_raw,
+    )
+
+
+def test_vehc_read_size_matches_check_entry_and_fun_008fb720():
+    # Issue #753: Driver.exe FUN_008FB720 computes align(align(total + align4(name), 1<<align_log2), 0x800),
+    # which port_car.check_entry compares against STATIC_READ_BUFFER (0x280000, FUN_008FC910 / 0x008FC92B).
+    # For kind-1 VEHCs (4 KiB aligned, 9-byte 'MDXN Root' name, non-empty car name), overhead is
+    # +0x4000 when MDXN is 4 KiB-aligned and +0x3800 when MDXN % 0x1000 == 0x800.
+    from dsfforza.build import port_car
+    from dsfforza.convert.cockpit import interior as ci
+
+    assert ci.STATIC_READ_BUFFER == port_car.STATIC_READ_BUFFER == 0x280000
+    assert ci.CockpitOptions(mdxn_limit=0x2C0000).read_limit == 0x280000
+
+    cases = (
+        # Tuple fields: mdxn_size, expected VEHC total, expected read size, exceeds static buffer.
+        (0x27C000, 0x27F000, 0x280000, False),  # exact 0x280000 fit (+0x4000)
+        (0x27C800, 0x27F000, 0x280000, False),  # exact 0x280000 fit (+0x3800)
+        (0x27D000, 0x280000, 0x281000, True),  # 1 page over static buffer (+0x4000)
+        (0x282000, 0x285000, 0x286000, True),  # FER_599XX_10
+        (0x2A4800, 0x2A7000, 0x2A8000, True),  # MAS_MC12Corsa_08 (+0x3800)
+        (0x292000, 0x295000, 0x296000, True),  # AUD_3_R18TDI_11 (+0x4000)
+    )
+    for mdxn_size, exp_total, exp_read, exp_over in cases:
+        vehc = _sized_kind1_vehc(mdxn_size)
+        read_size = ci.vehc_read_size(vehc)
+        assert read_size == exp_read, (hex(mdxn_size), hex(read_size), hex(exp_read))
+        sizes, problems = port_car.check_entry(vehc, 1, {1: 0x1000}, {1: 0x2C0000})
+        assert sizes["VEHC"] == exp_total
+        assert bool(problems) is exp_over, (hex(mdxn_size), problems)
+        over = ci._interior_over(mdxn_size, read_size, ci.CockpitOptions(mdxn_limit=0x2C0000))
+        assert bool(over) is exp_over, (hex(mdxn_size), over)
+        # Disabling read_limit leaves mdxn_limit alone.
+        assert ci._interior_over(mdxn_size, read_size, ci.CockpitOptions(mdxn_limit=0x2C0000, read_limit=None)) == []
+
+    # Empty VEHC name_raw avoids the trailing 4 KiB name page.
+    unnamed = _sized_kind1_vehc(0x27D000, name_raw=b"")
+    assert ci.vehc_read_size(unnamed) == 0x280000
+    assert port_car.check_entry(unnamed, 1, {1: 0x1000}, {1: 0x2C0000})[1] == []
+
+    # Tighter mdxn_limit (vanilla 0x12D000) still triggers even when VEHC read fits in 0x280000.
+    over_mdxn = ci._interior_over(0x12E000, 0x132000, ci.CockpitOptions(mdxn_limit=ci.INTERIOR_MDXN_LIMIT))
+    assert len(over_mdxn) == 1 and "MDXN" in over_mdxn[0]
+
+
+def _minimal_kind1_interior(name_raw: bytes = b"SYNTH_RACE_10") -> chnk.Entry:
+    """Minimal valid kind-1 VEHC entry for convert_interior (no game files needed)."""
+    from dsfforza.convert.cockpit.geometry import INTERIOR_MASK
+    from dsfforza.formats import dds
+
+    tex_uid = b"T" * 8
+    mat_uid = b"M" * 8
+    vb_uid = b"V" * 8
+    ib_uid = b"I" * 8
+    sub_uid = b"S" * 8
+    tiny_dds = dds.dds_file(bytes([128, 128, 128, 255] * (64 * 64)), 64, 64, mips=1, fourcc=b"DXT1")
+    texc = _node("TEXC", _leaf("UIDC", tex_uid + bytes(8)), _leaf("DXTC", tiny_dds))
+    marp_tex = b"g_texDiffuseMap".ljust(32, b"\0") + tex_uid.ljust(16, b"\0") + struct.pack("<I", 9)
+    maco = _node(
+        "MACO",
+        _leaf("MAHE", mat_uid + bytes(8)),
+        _leaf("MATX", b"R:\\Vehicles\\Host\\Textures\\Host_Interior.matxml\0"),
+        _node("MARC", _leaf("MARP", marp_tex)),
+    )
+    vdcl = struct.pack(
+        "<I4I4I4I4I",
+        4,
+        0,
+        4,
+        1,
+        0,
+        8,
+        4,
+        8,
+        0,
+        16,
+        4,
+        5,
+        0,
+        24,
+        4,
+        9,
+        0,
+    )
+    vxck = _node(
+        "VXCK",
+        _leaf("VXHD", vb_uid + struct.pack("<II", 3, 28)),
+        _leaf("VXDP", sub_uid + b"\0"),
+        _leaf("VDCL", vdcl),
+        _leaf("VXDT", bytes(3 * 28)),
+    )
+    ixck = _node(
+        "IXCK",
+        _leaf("IXHD", ib_uid + struct.pack("<II", 3, 2) + bytes(8)),
+        _leaf("IXDP", sub_uid),
+        _leaf("IXDT", struct.pack("<3H", 0, 1, 2)),
+    )
+    sbbh = sub_uid + mat_uid + vb_uid + bytes(8) + struct.pack("<I12x", 0) + ib_uid + struct.pack("<II8x", 0, 3)
+    sbmc = _node("SBMC", _leaf("SBBH", sbbh))
+    mdid = _leaf("MDID", tex_uid + mat_uid + sub_uid + vb_uid + ib_uid)
+    drsp = chnk.Entry("DRSP", 0, 0, 0, 11, "Resource Chunks", children=[texc, maco, sbmc, vxck, ixck, mdid])
+    mdxn = chnk.Entry("MDXN", 0, 0, 0, 12, "MDXN Root", children=[drsp], name_raw=b"MDXN Root")
+    # 1-part MODL with 1 LOD entry (mask 64, 1 submodel sub_uid, flag 5).
+    lod_off = 0x10 + 0x60
+    uid_off = lod_off + 16
+    extra_off = uid_off + 8
+    part_rec = bytearray(0x60)
+    struct.pack_into("<II", part_rec, 0x48, 1, lod_off)
+    modl_bytes = (
+        struct.pack("<4I", 1, 1, lod_off, 0)
+        + bytes(part_rec)
+        + struct.pack("<4I", INTERIOR_MASK, 1, uid_off, extra_off)
+        + sub_uid
+        + struct.pack("<I", 5)
+    )
+    nonr = chnk.Entry("NONR", 0, 0, 0, 12, None, children=[_leaf("MODL", modl_bytes)])
+    return chnk.Entry(
+        "VEHC",
+        0,
+        0,
+        0,
+        12,
+        name_raw.decode("latin-1"),
+        children=[mdxn, nonr],
+        name_raw=name_raw,
+    )
+
+
+def test_convert_interior_steps_decimate_ladder_for_vehc_read_limit():
+    # Issue #753: when mdxn_limit is high (0x2C0000) but the kind-1 VEHC read size exceeds
+    # read_limit (STATIC_READ_BUFFER), convert_interior must keep advancing DECIMATE_LADDER
+    # instead of accepting the oversized entry and letting port_car.check_entry discard it.
+    import copy
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import interior as ci
+
+    # Dense 2 mm planar grid of flat "wood" triangles (no .xds files required): 0 mm keeps all
+    # vertices while 4 mm clustering collapses neighbouring cells and shrinks the vertex/index buffers.
+    nx, ny = 80, 40
+    step = 0.002
+    verts = [
+        carbin.Vertex((ix * step, iy * step, -0.5), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0))
+        for iy in range(ny)
+        for ix in range(nx)
+    ]
+    idx = []
+    for iy in range(ny - 1):
+        for ix in range(nx - 1):
+            a = iy * nx + ix
+            idx += [a, a + 1, a + nx, a + 1, a + nx + 1, a + nx]
+    sec = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=verts,
+        subsections=[carbin.SubSection("wood", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, idx)],
+    )
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": sec},
+        eye=(0.0, 0.0, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+    )
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    base_interior = _minimal_kind1_interior()
+    fake_donors = types.SimpleNamespace(fresh=lambda _z: None)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=(4, 4, bytes([128, 128, 128, 255] * 16))),
+    ):
+        car = types.SimpleNamespace(name="SYNTH_RACE_10", folder=Path(tmp), body=[])
+        # Baseline with read_limit disabled: stops at 0 mm because MDXN << 0x2C0000.
+        int_unbounded = copy.deepcopy(base_interior)
+        rep0 = ci.convert_interior(
+            None,
+            int_unbounded,
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(shell=False, cull=False, mdxn_limit=0x2C0000, read_limit=None),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        read0 = ci.vehc_read_size(int_unbounded)
+        assert rep0["decimate"] == 0.0 and len(rep0["attempts"]) == 1
+        assert rep0["attempts"][0]["vehc_read"] == read0
+
+        # Now enforce a read_limit just below the 0 mm VEHC read size while keeping mdxn_limit=0x2C0000:
+        # convert_interior must step down DECIMATE_LADDER until vehc_read_size(interior) <= read_limit.
+        tight_read = read0 - 0x1000
+        int_limited = copy.deepcopy(base_interior)
+        rep1 = ci.convert_interior(
+            None,
+            int_limited,
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(shell=False, cull=False, mdxn_limit=0x2C0000, read_limit=tight_read),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        read1 = ci.vehc_read_size(int_limited)
+        assert rep1["decimate"] > 0.0 and len(rep1["attempts"]) > 1
+        assert rep1["attempts"][0]["vehc_read"] == read0 > tight_read
+        assert rep1["attempts"][-1]["vehc_read"] == read1 <= tight_read
