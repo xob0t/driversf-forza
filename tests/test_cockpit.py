@@ -2825,3 +2825,214 @@ def test_convert_interior_wires_chase_swatches_for_planned_and_culled():
         "seatL": (keys["culled"],),
         "chrome_sw": (keys["chrome"],),
     }
+
+
+def test_digital_displays_saves_replaced_subsections_and_chase_restores_them():
+    # Issue #460: digital_displays strips cabin display subsections from static because
+    # kind 1 draws cf.digital_plan in their place; kind 2 (chase cabin) does not draw
+    # digital_plan, so chase.cabin_sections / ensure_culled must restore them as
+    # digital_gauge (never sampling interior_LOD0 for DISPLAY_FACE, and still keeping
+    # synthetic dsf_* wheel-display pods out of the exterior).
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import chase
+
+    class FakeDash:
+        def __init__(self, *_args):
+            self.assets = type("A", (), {"missing": set()})()
+
+        def number(self, _key):
+            return 0.0
+
+        def bound(self, key):
+            return 1 if key == "TEXT_SPEED" else None
+
+    quad = [(-0.15, 0.75, -0.7), (0.15, 0.75, -0.7), (0.15, 0.88, -0.7), (-0.15, 0.88, -0.7)]
+    interior = _quad_section("interior", quad, ("plastic", "digital_gauge", cockpit.DISPLAY_FACE))
+    dsf_pod = _quad_section("dsf_dash_panel", quad, ("dsf_dial_display", "dsf_dial_bezel"))
+    static = {"interior": interior, "dsf_dash_panel": dsf_pod}
+
+    fake_plan = type("Plan", (), {"report": {"speed": 3}, "needles": []})()
+    fake_patches = [
+        type("Patch", (), {"section": "interior", "subsection": 1})(),
+        type("Patch", (), {"section": "interior", "subsection": 2})(),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "dash_media").mkdir()
+        car_dir = root / "CIT_DS3Racing_11"
+        (car_dir / "digitalgauge").mkdir(parents=True)
+        (car_dir / "digitalgauge" / "dash_CIT_DS3Racing_11.bsg").write_bytes(b"")
+        with (
+            patch("dsfforza.convert.dash_scene.Dash", FakeDash),
+            patch("dsfforza.convert.cockpit.displays.display_patches", return_value=fake_patches),
+            patch("dsfforza.convert.digital_dash._turning", return_value={}),
+            patch("dsfforza.convert.digital_dash.build_plan", return_value=fake_plan),
+        ):
+            plan, _, _ = displays.digital_displays(static, (0.0, 0.8, 0.0), car_dir, forza=None)
+
+    # Kind 1's static stripped both display subsections, while plan.replaced_subsections kept them.
+    assert [u.material for u in static["interior"].subsections] == ["plastic"]
+    assert [u.material for u in plan.replaced_subsections["interior"]] == ["digital_gauge", cockpit.DISPLAY_FACE]
+
+    # Chase cabin restores both as digital_gauge (closing the dashboard hole) and skips dsf_dash_panel.
+    cabin = chase.cabin_sections(static, plan.replaced_subsections)
+    assert [s.name for s in cabin] == ["interior"]
+    assert [u.material for u in cabin[0].subsections] == ["plastic", "digital_gauge", "digital_gauge"]
+    # Original replaced subsection object is not mutated in place.
+    assert plan.replaced_subsections["interior"][1].material == cockpit.DISPLAY_FACE
+
+    # Lazy chase-ring / rear-half cullings also preserve the restored display subsections.
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    cc = chase.ChaseCabin(place=place, body=[], lod=1)
+    whole, ring, rear = chase.cull_for_chase(cc, static, resolution=64, replaced_displays=plan.replaced_subsections)
+    for variant in (whole, ring, rear):
+        assert [s.name for s in variant] == ["interior"]
+        assert [u.material for u in variant[0].subsections].count("digital_gauge") == 2
+
+
+def test_convert_interior_restores_replaced_displays_in_chase_cabin_only():
+    # Issue #460 end-to-end: when cf.digital_plan carries replaced_subsections (both
+    # digital_gauge and DISPLAY_FACE), convert_interior restores them in chase_cabin as
+    # digital_gauge shaded with DISPLAY_COLOUR (and adds them to chase.sky_occluders),
+    # without duplicating them in kind 1's cabin or sampling interior_LOD0 for DISPLAY_FACE.
+    import copy
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    import numpy as np
+
+    from dsfforza.convert import digital_dash as dd
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit import geometry as cg
+    from dsfforza.convert.cockpit import interior as ci
+
+    # White alpha-0 interior_LOD0 atlas (like HON_CivicR_04): proves DISPLAY_FACE is restored
+    # as digital_gauge (DISPLAY_COLOUR) rather than sampling white filler from interior_LOD0.
+    white_atlas = (8, 8, bytearray([255, 255, 255, 0] * (8 * 8)))
+    quad = [(-0.15, 0.75, -0.7), (0.15, 0.75, -0.7), (0.15, 0.88, -0.7), (-0.15, 0.88, -0.7)]
+    sec_int = _quad_section("interior", quad, ("wood",))
+    sub_dg = carbin.SubSection("digital_gauge", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+    sub_face = carbin.SubSection(cg.DISPLAY_FACE, 0, 4, (0.1, 0.5, 0.1, 0.5) * 2, [0, 1, 2, 0, 2, 3])
+    fake_plan = types.SimpleNamespace(
+        width=64,
+        height=64,
+        rgba=bytearray(64 * 64 * 4),
+        quads=[],
+        report={},
+        needles=[],
+        patches=[],
+        replaced_subsections={"interior": [sub_dg, sub_face]},
+    )
+
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": sec_int},
+        eye=(0.0, 0.8, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        digital_plan=fake_plan,
+    )
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    fake_donors = types.SimpleNamespace(fresh=lambda _z: None)
+    real_host_interior = ci.host_interior
+
+    def host_with_needles(stream, interior, known=None):
+        mats = real_host_interior(stream, interior, known)
+        mats.needles = b"N" * 8
+        mats.layout[mats.needles] = (20, 1)
+        return mats
+
+    # 1. Normal host (mats.needles present): kind 1 draws digital_plan, so kind 1's _Interior
+    # mesh keeps only the 2 wood triangles (6 indices) and plans no atlas region for DISPLAY_FACE,
+    # while chase_cabin restores both display subsections as digital_gauge (6 tris total).
+    chase_obj = chase.ChaseCabin(place=place, body=[], lod=1)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=white_atlas),
+        mock.patch.object(ci, "host_interior", side_effect=host_with_needles),
+        mock.patch.object(
+            dd, "vanilla_material", return_value=_minimal_kind1_interior().children[0].children[0].children[1]
+        ),
+        mock.patch.object(
+            dd, "vanilla_buffer", return_value=_minimal_kind1_interior().children[0].children[0].children[3]
+        ),
+        mock.patch.object(dd, "dxt5_dds", return_value=bytes(128)),
+        mock.patch.object(dd, "vertices", return_value=([], [])),
+    ):
+        car = types.SimpleNamespace(name="CIT_DS3Racing_11", folder=Path(tmp), body=[])
+        rep = ci.convert_interior(
+            None,
+            copy.deepcopy(_minimal_kind1_interior()),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(shell=False, cull=False),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+            chase=chase_obj,
+        )
+
+    assert rep["indices"] == 6  # kind 1 drew only the 2 wood triangles (no duplicate displays)
+    assert not any(chase_obj.binding.texturing.regions.values())  # DISPLAY_FACE never sampled white_atlas
+    assert len(chase_obj.sections) == 1
+    mats_chase = [u.material for u in chase_obj.sections[0].subsections]
+    assert mats_chase == ["wood", "digital_gauge", "digital_gauge"], mats_chase
+    assert chase_obj.report["cockpit_cabin_triangles"] == 6
+    assert chase_obj.report["flat_subsections"] == 0
+    assert any(
+        s.name == "interior" and any(u.material in ("digital_gauge", cg.DISPLAY_FACE) for u in s.subsections)
+        for s in chase_obj.sky_occluders
+    )
+
+    exp_key = ("display",) + cg.DISPLAY_COLOUR
+    exp_uv = chase_obj.binding.texturing.solid_uv(exp_key)
+    raw_batch = np.zeros((2, 3, 2), dtype=np.float64)
+    k_arr = np.arange(2, dtype=np.int32)
+    for sub in chase_obj.sections[0].subsections[1:]:
+        assert chase_obj.binding.material(chase_obj.sections[0], sub, chase_obj.shared) == (
+            chase_obj.binding.inner.materials.textured
+        )
+        assert chase_obj.binding.sub_uv_batch(chase_obj.sections[0], sub, k_arr, raw_batch)[1::2] == (
+            exp_uv,
+            (exp_key,),
+        )
+        assert chase_obj.binding.sub_uv_fn(chase_obj.sections[0], sub)(0, [(0.0, 0.0)] * 3) == ([exp_uv] * 3, exp_key)
+        assert chase_obj.binding.triangle_uvs(chase_obj.sections[0], sub, 0, [(0.0, 0.0)] * 3) == (
+            [exp_uv] * 3,
+            exp_key,
+        )
+
+    # 2. Host without a needle material (mats.needles is None): kind 1 does not draw digital_plan,
+    # so kind 1 also restores replaced_subsections (6 tris = 18 indices) instead of leaving a hole.
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=white_atlas),
+    ):
+        car = types.SimpleNamespace(name="CIT_DS3Racing_11", folder=Path(tmp), body=[])
+        rep_no_needles = ci.convert_interior(
+            None,
+            copy.deepcopy(_minimal_kind1_interior()),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(shell=False, cull=False),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+    assert rep_no_needles["indices"] == 18

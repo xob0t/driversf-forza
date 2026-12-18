@@ -437,6 +437,40 @@ def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     return (r, g, b, 255)
 
 
+def _restore_unrendered_displays(static: dict, replaced_displays: dict | None, needles) -> dict:
+    """When the host interior has no needle material (`needles is None`), kind 1 does not
+    draw `cf.digital_plan`, so restore any stripped display subsections into `static`."""
+    import copy
+
+    if needles is not None or not replaced_displays:
+        return static
+    out = dict(static)
+    for name, subs in replaced_displays.items():
+        if name not in out or not subs:
+            continue
+        sec = copy.copy(out[name])
+        sec.subsections = [*sec.subsections, *subs]
+        out[name] = sec
+    return out
+
+
+def _replaced_display_occluders(static: dict, replaced_displays: dict | None) -> list:
+    """Shallow Section copies holding only the display subsections stripped for kind 1's
+    `digital_plan`, so kind 2's chase sky-AO occludes rays through the display opening."""
+    import copy
+
+    if not replaced_displays:
+        return []
+    out = []
+    for name, subs in replaced_displays.items():
+        if name not in static or not subs:
+            continue
+        sec = copy.copy(static[name])
+        sec.subsections = list(subs)
+        out.append(sec)
+    return out
+
+
 def convert_interior(
     stream,
     interior,
@@ -491,11 +525,16 @@ def convert_interior(
     modl = child(child(interior, "NONR"), "MODL")
     host_modl = dm.current(stream, modl)
 
-    static = {
-        n: s
-        for n, s in cf.static.items()
-        if n not in SKIP_SECTIONS and (opts.headlights or not LIGHT_SECTIONS.search(n))
-    }
+    replaced_displays = getattr(cf.digital_plan, "replaced_subsections", None)
+    static = _restore_unrendered_displays(
+        {
+            n: s
+            for n, s in cf.static.items()
+            if n not in SKIP_SECTIONS and (opts.headlights or not LIGHT_SECTIONS.search(n))
+        },
+        replaced_displays,
+        mats.needles,
+    )
     animated = {f: g for f, g in cf.gauges.items() if f in GAUGE_IDS and mats.needles is not None}
     # Needles without a DSF gauge stay as static geometry at Forza's derived idle/operating
     # pose (CCar::UpdatePresentation FM4 0x82344c60 / FH1 0x824d5df8 -> eval_ticks).
@@ -523,7 +562,7 @@ def convert_interior(
     if chase is not None:
         from dsfforza.convert.cockpit.chase import prepare_chase_cabin
 
-        chase_whole = prepare_chase_cabin(chase, cf.static)
+        chase_whole = prepare_chase_cabin(chase, cf.static, replaced_displays=replaced_displays)
         r = chase.report
         log(
             f"chase cabin: {r['cockpit_cabin_triangles']} cockpit cabin triangles "
@@ -808,7 +847,7 @@ def convert_interior(
         from dsfforza.convert.cockpit.chase import ChaseBinding
 
         chase.sections = chase_current
-        chase.sky_occluders = cockpit_occluders
+        chase.sky_occluders = (*cockpit_occluders, *_replaced_display_occluders(cf.static, replaced_displays))
         chase._lazy_cell = cell
         chase.binding, chase.shared = ChaseBinding(binding, flats, swatches), mats.shared
         chase.report["flat_subsections"] = sum(1 for k in flats if isinstance(k, int))
