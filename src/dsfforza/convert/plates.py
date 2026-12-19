@@ -1391,10 +1391,10 @@ def without_forza_plates(sections) -> list:
     return out
 
 
-def apply(car, place, ground: float, host: HostPlates, log=print):
+def apply(car, place, ground: float, host: HostPlates, log=print, *, planning_body=None):
     """(new body section list, PlatePlan): Forza plate quads replaced by DSF plates."""
     lods = sorted({sub.lod for s in car.body for sub in s.subsections if sub.lod > 0})
-    pp = plan(car.body, place, ground, host, lods, log=log)
+    pp = plan(car.body if planning_body is None else planning_body, place, ground, host, lods, log=log)
     version = car.body[0].version if car.body else 3
     new = [to_forza(s, place) for s in pp.sections(version, lods)]
     body = (without_forza_plates(car.body) if pp.plates else list(car.body)) + new
@@ -1501,7 +1501,7 @@ def main(argv: list[str] | None = None) -> None:
 
         opts = forza2dsf.ConvertOptions()
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
-        body, _, _ = decals.prepare_body(car, lods)
+        body, _, _ = decals.prepare_body(car, lods, for_plates=True)
         car = dataclasses.replace(car, body=body)
     path = game_paths.vanilla(args.dsf, quiet=True)
     with path.open("rb") as stream:

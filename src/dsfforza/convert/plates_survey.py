@@ -100,7 +100,7 @@ def host(spool: int):
 
 def load(folder: Path, spool: int, cache: Path):
     """(body sections, Placement, ground) as `plates plan` sees them, cached."""
-    path = cache / f"{folder.name}-decal-v1.pkl"
+    path = cache / f"{folder.name}-decal-v2.pkl"
     if path.exists():
         return pickle.loads(path.read_bytes())
     import dataclasses
@@ -111,7 +111,7 @@ def load(folder: Path, spool: int, cache: Path):
     dims = forza2dsf.car_dims(car)
     opts = forza2dsf.ConvertOptions()
     lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
-    body, _, _ = decals.prepare_body(car, lods)
+    body, _, _ = decals.prepare_body(car, lods, for_plates=True)
     car = dataclasses.replace(car, body=body)
     hw, _ = host(spool)
     place = forza2dsf.Placement(dy=hw.hub_y - dims.radius + dims.ride_height, dz=hw.axle_mid + dims.mid_z)

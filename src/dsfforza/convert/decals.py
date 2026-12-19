@@ -196,7 +196,7 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
     return bytes(data)
 
 
-def prepare_body(car, lods):
+def prepare_body(car, lods, *, for_plates=False):
     """Geometry seen by the converter and both plate tools, before plate placement.
 
     Preserve original triangles for direct UV sampling. Only techniques
@@ -210,7 +210,27 @@ def prepare_body(car, lods):
     body, art = trim_art.split_trim_art(
         body, atlases, lods=lods, native=TRIMS | CUTOUT | trims.settings(car.folder).keys()
     )
-    return body, cut, art
+    return plate_body(body, car.folder, lods) if for_plates else body, cut, art
+
+
+def plate_body(body, folder, lods):
+    """Preserve #797 mounting-face classes in the plate planner alone.
+
+    The planner uses material features only at LOD 1. At other levels
+    lod_depths reads positions, unchanged by splitting a trim subsection.
+    Only classify techniques skipped by prepare_body for native shading.
+    """
+    return classified_body(body, folder, {1} & lods)
+
+
+def classified_body(body, folder, lods):
+    """Restore the pre-native material classes for consumers outside the race shaders."""
+    from dsfforza.convert import trim_art
+
+    if not lods or not (native := trims.settings(folder).keys()):
+        return body
+    skip = {sub.material.lower() for s in body for sub in s.subsections if sub.lod in lods} - native
+    return trim_art.split_trim_art(body, fm.AtlasCache(folder), lods=lods, native=skip)[0]
 
 
 def _eligible(section, sub, tech, native):
@@ -219,6 +239,35 @@ def _eligible(section, sub, tech, native):
     if tech in trims.CARBON and getattr(section.vertices_for(sub), "quaternions", None) is None:
         return False
     return len(carbin.sub_tri_array(sub)) > 0
+
+
+def _share_detail(near, far, detail, w, h):
+    """Reuse the nearest chart at later LODs whenever its area suffices.
+
+    A wrapping or oversized triangle cannot be translated into the cropped
+    map. Keep the entire subsection containing it on the coarse material,
+    without penalizing other panels in the same LOD.
+    """
+    area = detail[0] * detail[1]
+    remaining = []
+    for lod in sorted({r.lod for r in far}):
+        candidates = []
+        for r in far:
+            if r.lod != lod:
+                continue
+            extent = np.ptp(r.uv, axis=1) * (w, h)
+            if r.uv.min() < 0 or r.uv.max() > 1 or (extent.prod(axis=1) > area).any():
+                remaining.append(r)
+            else:
+                candidates.append(r)
+        if candidates:
+            layout = _layout(np.concatenate([r.uv for r in near + candidates]), w, h)
+            if layout and layout[0] * layout[1] <= area:
+                near.extend(candidates)
+                detail = layout
+            else:
+                remaining.extend(candidates)
+    return detail, remaining
 
 
 def _trim_maps(group, w, h):
@@ -230,8 +279,10 @@ def _trim_maps(group, w, h):
         detail = _layout(np.concatenate([r.uv for r in near]), w, h)
         if detail and (not layout or detail[0] * detail[1] < layout[0] * layout[1]):
             far = [r for r in group if r.lod != first]
+            detail, far = _share_detail(near, far, detail, w, h)
             yield "", near, detail
-            yield ".coarse", far, _layout(np.concatenate([r.uv for r in far]), w, h)
+            if far:
+                yield ".coarse", far, _layout(np.concatenate([r.uv for r in far]), w, h)
             return
     yield "", group, layout
 

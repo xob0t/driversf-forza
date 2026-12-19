@@ -136,6 +136,31 @@ class TrimTests(unittest.TestCase):
         np.testing.assert_allclose(shade((1, 1, 0, 0)), [0, 0.1])
         np.testing.assert_allclose(shade((0, 0, 1, 0)), [0, 0])
 
+    def test_plate_features_stay_on_planning_copy_only(self):
+        body = [
+            SimpleNamespace(
+                subsections=[
+                    SimpleNamespace(material="misc", lod=1),
+                    SimpleNamespace(material="badge", lod=1),
+                    SimpleNamespace(material="frame", lod=3),
+                ]
+            )
+        ]
+        car = SimpleNamespace(body=body, folder=Path("car"))
+        tagged = [object()]
+        with (
+            mock.patch.object(trims, "settings", return_value={"misc": {}, "frame": {}}),
+            mock.patch("dsfforza.convert.cutout.cut_alpha_tested", return_value=(body, {})),
+            mock.patch(
+                "dsfforza.convert.trim_art.split_trim_art", side_effect=[(body, {}), (body, {}), (tagged, {})]
+            ) as split,
+        ):
+            self.assertIs(decals.prepare_body(car, {1, 3})[0], body)
+            self.assertIs(decals.prepare_body(car, {1, 3}, for_plates=True)[0], tagged)
+            self.assertEqual(split.call_args.kwargs, {"native": {"badge"}, "lods": {1}})
+            self.assertIs(decals.plate_body(body, car.folder, {3}), body)
+            self.assertEqual(split.call_count, 3)
+
     def test_per_entry_trim_uids_keep_aliases_and_shadow(self):
         surface = trims.Surface(-1.0, *[(0.0,) * 4] * 4, 0.0, 1.0)
         plan = decals.Plan()
@@ -161,6 +186,7 @@ class TrimTests(unittest.TestCase):
         mask = np.ones(1, bool)
         frame = decals.Route("frame", near.copy(), mask, lod=1)
         vent = decals.Route("frame", far.copy(), mask, lod=3)
+        engine = decals.Route("frame", near.copy(), mask, lod=3)
         misc = decals.Route("misc", near.copy(), mask, lod=1)
         image = np.full((128, 128, 4), 127, np.uint8)
         data = dds.dds_file(image.tobytes(), 128, 128)
@@ -169,7 +195,9 @@ class TrimTests(unittest.TestCase):
             mock.patch.object(fm, "texture_path", return_value=mock.Mock()),
             mock.patch.object(xds, "untile", return_value=(data[128 : 128 + 128**2], 128, 128, b"DXT5")),
         ):
-            decals._pack_body(result, Path(), image, [frame, vent, misc])
+            decals._pack_body(result, Path(), image, [frame, vent, engine, misc])
+        self.assertEqual(engine.name, "frame")
+        np.testing.assert_array_equal(engine.uv, frame.uv)
         self.assertEqual(vent.name, "frame.coarse")
         self.assertEqual(result.materials[vent.name][0], "nodamage")
         np.testing.assert_equal(vent.uv, far)

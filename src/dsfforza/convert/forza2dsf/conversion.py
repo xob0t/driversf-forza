@@ -519,7 +519,10 @@ def convert(
             from dsfforza.convert import plates
 
             host = plates.host_plates(stream, full)
-            body, plate_plan = plates.apply(car, place, hw.hub_y - front_radius, host, log=log)
+            planning_body = decals.plate_body(car.body, car.folder, lods) if opts.textures else None
+            body, plate_plan = plates.apply(
+                car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
+            )
             car = dataclasses.replace(car, body=body)
             plate_rep = plate_plan.report
             report["plates"] = plate_rep
@@ -1097,6 +1100,7 @@ def convert(
                     lights_template=lights_template(stream, full) if opts.textures else None,
                     chase=chase,
                     vo3d_data=vo3d_data,
+                    native_trim_lods=exp_lods if opts.textures else frozenset(),
                 )
                 if dmg is not None:  # the shell's paint samples the decal atlas at UV1 too
                     dmg.interior_uv1(stream, interior)
