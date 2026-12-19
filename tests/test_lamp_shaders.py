@@ -2349,7 +2349,8 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 tex._glow_done = False
             bundle = tex.build_cover_emit_maps(car.body, plan, place=place)
             self.assertIsNotNone(bundle, name)
-            self.assertEqual(set(bundle.maps), {"reverse", "tail"}, name)
+            expected_maps = {"front_head", "reverse", "tail"} if name == "LOT_EspritTurbo_80" else {"reverse", "tail"}
+            self.assertEqual(set(bundle.maps), expected_maps, name)
             # Every stored mip level (0..mip_count-1) of both maps decodes cleanly; indicator lbs never route to an emitting map.
             for fn, (dds_b, m_max, _, _) in bundle.maps.items():
                 self.assertGreater(m_max, 0.0, (name, fn))
@@ -2946,6 +2947,152 @@ class TestDerivedLampRgbAndGlow(unittest.TestCase):
         )
         # Legacy matched_lamp_texel has a >30-byte cliff across the single G=159 -> 160 step.
         self.assertGreater(int(conv_leg[1, 0]) - int(conv_leg[0, 0]), 30)
+
+    @staticmethod
+    def _build_synthetic_front_cover(max_opacity: float, glass_w: float, f_idx: float = 1.65):
+        """Build a synthetic front headlight (`head_light` + adjacent unlit `textured_reflector`
+        under one `lights_glass` cover) and run `build_cover_emit_maps()`."""
+        import tempfile
+        from types import SimpleNamespace
+
+        from dsfforza.convert import forza2dsf
+        from dsfforza.convert import forza_materials as fm
+
+        def _front_quad(x0: float, x1: float, y0: float, y1: float, z: float, u0: float = 0.0, u1: float = 0.5):
+            return [
+                SimpleNamespace(position=(x0, y0, z), normal=(0.0, 0.0, -1.0), uv0=(u0, 0.0)),
+                SimpleNamespace(position=(x1, y0, z), normal=(0.0, 0.0, -1.0), uv0=(u1, 0.0)),
+                SimpleNamespace(position=(x1, y1, z), normal=(0.0, 0.0, -1.0), uv0=(u1, 1.0)),
+                SimpleNamespace(position=(x0, y1, z), normal=(0.0, 0.0, -1.0), uv0=(u0, 1.0)),
+            ]
+
+        qt = [(0, 2, 1), (0, 3, 2)]
+        sub_head = SimpleNamespace(lod=1, material="head_light", triangles=lambda: qt)
+        sub_unlit = SimpleNamespace(lod=1, material="textured_reflector", triangles=lambda: qt)
+        sub_cov = SimpleNamespace(lod=1, material="lights_glass", triangles=lambda: qt)
+        pools = {
+            id(sub_head): _front_quad(-0.50, -0.30, 0.35, 0.50, -2.00, 0.0, 0.5),
+            id(sub_unlit): _front_quad(-0.70, -0.50, 0.35, 0.50, -2.00, 0.0, 0.5),
+            id(sub_cov): _front_quad(-0.70, -0.30, 0.35, 0.50, -2.05, 0.0, 1.0),
+        }
+        sec = SimpleNamespace(
+            name="headlightL", subsections=[sub_head, sub_unlit, sub_cov], vertices_for=lambda s: pools[id(s)]
+        )
+        w = h = 64
+        img = np.full((h, w, 4), 160, dtype=np.uint8)
+        img[:, : w // 2, 3], img[:, w // 2 :, 3] = 179, 255
+        raw_bytes, place = img.tobytes(), forza2dsf.Placement(0.10, 0.05)
+        xml = (
+            f"<ShaderSettings><lights_glass>"
+            f'<GlassMaxOpacity value="{max_opacity}"/>'
+            f'<GlassColor r="0.5" g="0.5" b="0.5" a="{glass_w}"/>'
+            f'<FresnelIndex value="{f_idx}"/>'
+            f"</lights_glass></ShaderSettings>"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "fm4" / "TEST_FrontCov_84"
+            cdir.mkdir(parents=True)
+            (cdir / "ShaderSettings.xml").write_text(xml, encoding="utf-8")
+            tex = dm.Texturing(cdir, size=(256, 256), native_optics=True)
+            tex.families, tex.src_sizes = (fm.LIGHTS, fm.LIGHTS_RAW), {fm.LIGHTS: (w, h), fm.LIGHTS_RAW: (w, h)}
+            tex.atlases = SimpleNamespace(get=lambda _f: (w, h, bytearray(raw_bytes)))
+            tex._raw_lights_rgba = raw_bytes
+            r_raw = dm.Region(fm.LIGHTS_RAW, (0, 0, w, h))
+            r_raw.dst, r_raw.size = (0, 0), (w, h)
+            tex.regions, tex.scale = {fm.LIGHTS: [r_raw], fm.LIGHTS_RAW: [r_raw]}, {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
+            spec = ls.cover_spec("lights_glass", ls.parse_lamp_settings(cdir))
+            tex.optics_cov_specs, tex.optics_cov_map = [spec], {id(sub_cov): 0}
+            uv_id = (0.0, 1.0, 0.0, 1.0)
+            tex.resolved = {
+                (id(sec), id(sub_head)): fm.SubMaterial("head_light", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id),
+                (id(sec), id(sub_unlit)): fm.SubMaterial(
+                    "textured_reflector", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id
+                ),
+                (id(sec), id(sub_cov)): fm.SubMaterial(
+                    "lights_glass", fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id
+                ),
+            }
+            tex._glow_done, tex._lamp_glow = True, np.full((h, w), 153.0, dtype=np.float64)
+            lb_map = {id(sub_head): 9, id(sub_cov): 9, id(sub_unlit): 0}
+            lamps_stub = SimpleNamespace(
+                light_byte=lambda s, _k: lb_map[id(s)],
+                lamps={
+                    ("head", "L", True, 0): SimpleNamespace(
+                        light_id=8, function="head", front=True, type=0x1D, colour=8
+                    )
+                },
+            )
+            return tex.build_cover_emit_maps([sec], lamps_stub, place=place), spec, place
+
+    def test_front_lamp_cover_emit_map_recovers_day_glow_and_isolates_unlit_reflectors(self) -> None:
+        """Front textured FORZA_LampCover (`lights_glass`) builds a `front_head` g_texCoverEmitMap
+        with `z_cutoff_dsf > max(p0.z)` so `step(p0.z, g_v4CoverEmitParams.y) == 1.0`, inverting
+        per-lamp transmitting cover transmission `mean((1 - a0)^2)` for post-cover `day_glow`
+        headlamps, excluding opaque `a0 == 1` bezels, leaving adjacent unlit reflectors dark, and
+        returning None cleanly when a cover is 100% opaque (`a0 == 1` everywhere)."""
+        from dsfforza.formats import dds as dds_fmt
+
+        # Case 1: M635CSi-like cap=0.70 -> (1-0.70)^2 = 0.09 -> m_emit = 0.60 / 0.09 = 6.667
+        bundle, spec, place = self._build_synthetic_front_cover(max_opacity=0.70, glass_w=0.0)
+        self.assertIsNotNone(bundle)
+        self.assertEqual(set(bundle.maps), {"front_head"})
+        self.assertEqual(bundle.lb_to_func, {9: "front_head"})
+        emit_dds, m_max, z_cut, emit_uv = bundle.maps["front_head"]
+        self.assertAlmostEqual(m_max, 0.60 / 0.09, delta=0.15)
+        p_front_lit = np.array([place.point((-0.40, 0.425, -2.05))], np.float32)
+        self.assertGreater(z_cut, float(p_front_lit[0, 2]))
+
+        ew, eh, px = dds_fmt.decode_dds(emit_dds)
+        arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4).astype(np.float32) / 255.0
+
+        def _sample(xf: float, yf: float) -> float:
+            dx, dy, _ = place.point((xf, yf, -2.05))
+            u = int(np.clip((dx * emit_uv[0] + emit_uv[2]) * ew, 0, ew - 1))
+            v = int(np.clip((dy * emit_uv[1] + emit_uv[3]) * eh, 0, eh - 1))
+            return float((arr[v, u, 0] ** 2) * m_max)
+
+        # Lit inner bowl gets full m_emit (~6.67); unlit outer bowl stays 0.0!
+        self.assertAlmostEqual(_sample(-0.40, 0.425), 0.60 / 0.09, delta=0.20)
+        self.assertLess(_sample(-0.60, 0.425), 0.05)
+
+        n = np.array([[0.0, 0.0, 1.0]], np.float32)
+        mat = cr.Material(
+            "optics_cover",
+            np.full((2, 2, 4), 0.70, np.float32),
+            np.zeros(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                is_textured=True,
+                max_opacity=spec.max_opacity,
+                f0=spec.f0,
+                fresnel_scalar=spec.fresnel_scalar,
+                env_dampner=0.0,
+                emit_max=m_max,
+                emit_mid_z=z_cut,
+                emit_uv=emit_uv,
+            ),
+            emit_texture=arr,
+        )
+        lc = np.array([[5.0, 5.0, 5.0]], np.float32)
+        args = (
+            mat,
+            n[0],
+            n,
+            np.array([[0.5, 0.5]], np.float32),
+            -n,
+            np.array([0.5], np.float32),
+            cr.Lighting(),
+            np.array([0], np.int32),
+        )
+        add_on, through = cr._shade_optics_cover(*args, lc, p_front_lit)
+        add_off, _ = cr._shade_optics_cover(*args, np.zeros((1, 3), np.float32), p_front_lit)
+        total_emit = float(through[0, 0] * 0.60 * 5.0 + (add_on[0, 0] - add_off[0, 0]))
+        self.assertGreaterEqual(total_emit, 2.9)
+        self.assertLess(total_emit, 5.0)
+
+        # Case 2: 100% opaque cover (POR_CarreraRS_73-like cap=1.0, gw=1.0 -> a0=1.0 everywhere) returns None cleanly
+        bundle_opaque, _, _ = self._build_synthetic_front_cover(max_opacity=1.0, glass_w=1.0)
+        self.assertIsNone(bundle_opaque)
 
 
 if __name__ == "__main__":

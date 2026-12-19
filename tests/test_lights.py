@@ -862,3 +862,83 @@ def test_split_straddling_rear_covers_is_idempotent_on_retry():
     assert remap2 == {}
     assert len(cover.lod_vertices) == n_verts_1
     assert cover_sub.indices == idx_1
+
+
+def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
+    # BMW M635CSi 84 / BMW E36 M3 97 / AMC Pacer 77: amber corner reflectors (even with alpha=0)
+    # and reflectors behind amber textured covers (lights_glass / lights_gls_noemit) must NOT be
+    # promoted to white headlights by _bare_head_units, while white bowls behind untextured plain
+    # glass (Mustang GT 05 — even when plain glass UVs land on red Lights texels) stay headlights.
+    def _sec(name: str, subs: list[tuple[str, float, float]]) -> carbin.Section:
+        verts: list[carbin.Vertex] = []
+        sub_objs: list[carbin.SubSection] = []
+        for mat, x, z in subs:
+            base = len(verts)
+            for p in ((x - 0.08, 0.4, z), (x + 0.08, 0.4, z), (x - 0.08, 0.55, z), (x + 0.08, 0.55, z)):
+                verts.append(carbin.Vertex(p, (0, 0), (0, 0), (0.0, 0.0, 1.0)))
+            sub_objs.append(
+                carbin.SubSection(
+                    mat, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, [base, base + 1, base + 2, base + 2, base + 1, base + 3]
+                )
+            )
+        return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=sub_objs)
+
+    # Case 1: M635CSi-like — main head_light at x=±0.4, amber corner reflector (a=0) + orange lights_glass at x=±0.72
+    m635 = [
+        _sec("headlightL", [("head_light", 0.40, 2.00), ("reflector", 0.72, 1.98), ("lights_glass", 0.72, 2.02)]),
+        _sec("headlightR", [("head_light", -0.40, 2.00), ("reflector", -0.72, 1.98), ("lights_glass", -0.72, 2.02)]),
+    ] + TAILS
+    tex_m635 = {}
+    for s in m635[:2]:
+        tex_m635[id(s.subsections[0])] = (140, 140, 140, 0)
+        tex_m635[id(s.subsections[1])] = (202, 107, 31, 0)  # amber reflector with alpha=0
+        tex_m635[id(s.subsections[2])] = (156, 63, 5, 216)  # orange lights_glass cover
+    plan = lights.LampPlan.build(m635, _Place(), 0.0, texel=lambda _s, u, _t: tex_m635.get(id(u)))
+    head_subs = {id(s.subsections[0]) for s in m635[:2]}
+    assigned_subs = {sid for (sid, _k), key in plan.tri_lamp.items() if key[0] == lights.HEAD}
+    assert assigned_subs == head_subs, assigned_subs
+
+    # Case 2: E36-like — clear lights_glass cover over an amber body/reflector with a silver rim triangle
+    e36 = [
+        _sec("glassLHL", [("lights_glass", 0.72, 2.02)]),
+        _sec("glassRHL", [("lights_glass", -0.72, 2.02)]),
+        _sec(
+            "body",
+            [
+                ("head_light", 0.45, 2.00),
+                ("head_light", -0.45, 2.00),
+                ("reflector", 0.72, 1.98),
+                ("reflector", -0.72, 1.98),
+            ],
+        ),
+    ] + TAILS
+    e36_refl_l, e36_refl_r = e36[2].subsections[2], e36[2].subsections[3]
+
+    def _tex_e36(_s, u, tri):
+        if u in (e36[0].subsections[0], e36[1].subsections[0]):
+            return (123, 123, 123, 60)
+        if u in (e36_refl_l, e36_refl_r):
+            # One triangle is bright amber, the second is a pale chrome rim highlight: mean stays amber.
+            return (240, 90, 20, 255) if tri[0] == u.indices[0] else (190, 185, 180, 255)
+        return None
+
+    plan_e36 = lights.LampPlan.build(e36, _Place(), 0.0, texel=_tex_e36)
+    e36_head_subs = {sid for (sid, _k), key in plan_e36.tri_lamp.items() if key[0] == lights.HEAD}
+    assert e36_head_subs == {id(e36[2].subsections[0]), id(e36[2].subsections[1])}, e36_head_subs
+
+    # Case 3: Mustang GT 05-like — white textured_reflector behind untextured plain glass whose UVs hit red texels
+    stang = [
+        _sec("headlightL", [("glass", 0.65, 2.05)]),
+        _sec("headlightR", [("glass", -0.65, 2.05)]),
+        _sec("body", [("textured_reflector", 0.65, 2.00), ("textured_reflector", -0.65, 2.00)]),
+        _sec("bumperFa", [("head_light", 0.65, 1.60), ("head_light", -0.65, 1.60)]),
+    ] + TAILS
+    tex_stang = {
+        id(stang[0].subsections[0]): (165, 22, 20, 190),  # plain glass UVs on red texels must NOT skip
+        id(stang[1].subsections[0]): (165, 22, 20, 190),
+        id(stang[2].subsections[0]): (138, 135, 151, 255),  # white reflector bowl
+        id(stang[2].subsections[1]): (138, 135, 151, 255),
+    }
+    plan_stang = lights.LampPlan.build(stang, _Place(), 0.0, texel=lambda _s, u, _t: tex_stang.get(id(u)))
+    stang_head_subs = {sid for (sid, _k), key in plan_stang.tri_lamp.items() if key[0] == lights.HEAD}
+    assert id(stang[2].subsections[0]) in stang_head_subs and id(stang[2].subsections[1]) in stang_head_subs
