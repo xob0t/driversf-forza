@@ -2204,10 +2204,12 @@ def _decal_base(mat: Material, t, paint, cos_v):
     ink = _decal_rgb(mat, t) * mat.scale * (tint + alpha * (1 - tint))
     p = mat.paint
     if mat.program == "paint" and not mat.alpha_test and p is not None and p.power == 5:
-        # Same live body transmission as FORZA_Decal. Paint.at already
-        # includes the coat on the pigment beneath the artwork.
+        from dsfforza.convert.paint import diffuse_scales
+
+        # Same diffuse budget and transmission as FORZA_Decal.
+        # Paint.at already includes both on the pigment beneath the ink.
         f = p.bias + (1 - p.bias) * (1 - np.clip(cos_v, 0, 1)) ** 5
-        ink = ink * (1 - np.clip(0.9 * p.reflection * f, 0, 1))[:, None]
+        ink = ink * (diffuse_scales(ink) * (1 - np.clip(0.9 * p.reflection * f, 0, 1)))[:, None]
     return ink * alpha + paint * mat.paint_scale * (1 - alpha) if mat.paint_blend else ink
 
 

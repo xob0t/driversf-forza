@@ -219,7 +219,29 @@ float wear(Pixel i, inout float3 A) {
 
 """
 
-_DECAL_PS = """float4 mainPS(Pixel i) : COLOR0 {
+_DECAL_PS = """
+// paint.diffuse_peak, ClearDay GPCH 26. The maximum of a dot product
+// over unit normals is the length of the combined sunlight and sky axis.
+float inkPeak(float3 w) {
+    float sky = dot(w,float3(0.4541,0.5171,0.6));
+    float hemi = dot(w,float3(0.1474,0.1702,0.2));
+    float direct = dot(w,float3(3,2.922901,2.553755));
+    float3 sunAxis = normalize(float3(0.25,0.76,-0.60));
+    return sky + length(direct*sunAxis + hemi*float3(sunAxis.xy,-sunAxis.z));
+}
+
+// paint-re.md section 9. Apply the same uniform diffuse limit to
+// filtered ink and pigment before the coat. The shader samples straight
+// RGB and coverage separately, so no edge texel needs unpremultiplying.
+float inkScale(float3 ink) {
+    float p = inkPeak(ink*float3(0.299,0.587,0.114));
+    float q = inkPeak(ink*float3(0.2125,0.7154,0.0721));
+    const float onset = 0.2 + 0.5, gain = 0.1*6*6, white = 5/1.625;
+    if (p <= onset) return 1;
+    return min(1,min((1+onset)/p,(white/q + gain*onset/p)/(1+gain)));
+}
+
+float4 mainPS(Pixel i) : COLOR0 {
     float4 t = tex2D(g_samDiffuseMap,i.uv.xy);
     clip(t.a - g_fAlphaClip);
     float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
@@ -233,7 +255,7 @@ _DECAL_PS = """float4 mainPS(Pixel i) : COLOR0 {
     // Only solid body programs use that palette contract. Clipped
     // stripe_badge has its own coat, and layered tints use a different f.
     if (g_v4DecalMode.w && g_fAlphaClip < 0 && g_fresnelpower == 5)
-        ink *= 1-saturate(0.9*g_hCustomReflectionAmount*f);
+        ink *= inkScale(ink)*(1-saturate(0.9*g_hCustomReflectionAmount*f));
     float3 A = lerp(ink,lerp(paint*g_v4DecalMode.y,ink,t.a),g_v4DecalMode.z);
     float surface = wear(i,A);
     float2 lm = tex2D(g_samLightMap,i.lmUV).xy;

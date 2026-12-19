@@ -6,15 +6,15 @@
     "uid": "44a024f064000000"
   },
   "FORZA_Decal_Full": {
-    "bytes": 15200,
-    "fxb_sha256": "1a77452d12eedf70470842d0381f1ac8e6b591a18834befb2ae02730e39b4a7a",
-    "hlsl_sha256": "b574f7a56bb519c91474ffb232614022a727443c7195377f61d0faa3f797a038",
+    "bytes": 15812,
+    "fxb_sha256": "4633e1d66b2bf5697d7cda5465139831a82a46a3459dea76cbfdc883df83c17c",
+    "hlsl_sha256": "434405b0650888f367048647e1d7c7385d750ead2bbc59be47a4b3852ad93a6b",
     "uid": "40a024f064000000"
   },
   "FORZA_Decal_LOD1": {
-    "bytes": 20040,
-    "fxb_sha256": "162f5c558a326ec5352e87b3349a89e3c68ebaafde7ce34f28fa9b2cbf74d996",
-    "hlsl_sha256": "4c6a95516ae2b737f408a28f94adf2cb402166e42c9621f11a62cd3b86f0fdec",
+    "bytes": 20652,
+    "fxb_sha256": "76f7e58f4c07c40abdc83d0571ee1d3c5eff575d9ea1a445e3b58c87d8d6ff8e",
+    "hlsl_sha256": "e3e028ae49969afcb117293403b286c5fdf45d086d2de299b0a6e0c54de61f44",
     "uid": "41a024f064000000"
   },
   "FORZA_LampBacking_Full": {

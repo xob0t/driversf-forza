@@ -567,7 +567,8 @@ POR_550ASpyder_56 and WIE_GTMF5_11 exercise that distinction.
 * The race pixel programs in §3.3 and the two games' Normal.xml give
   independent ink and paint multipliers. Write T for linear texture RGB,
   a for the texture alpha and P for the live DSF colour. Body artwork uses
-  `lerp(P * PaintScale, T, a)` under the DSF paint finish. A badge is
+  `lerp(P * PaintScale, I, a)` under the DSF paint finish. I is the
+  bounded, transmitted ink from §7 for solid body paint and T otherwise. A badge is
   `T * PaintScale` (default 0.5). An emblem is
   `lerp(P * PaintScale, T, a) * PaintScale`, so its two multipliers are
   0.0169 and 0.13 by default. Its extra reflected term uses CubeScale
@@ -697,3 +698,140 @@ The three wheel sheets were 5,568, 5,568 and 87,168 bytes including mips.
   The last comparison in `out/rc/scales` isolates the non-unit PaintScale
   optimization. Only HON_33_Lola_11 and POR_550ASpyder_56 crossed the
   change threshold (body). All 17 cars built and passed archive lint.
+
+## 7. Body artwork under a single-pigment finish (#804)
+
+### Source and transmission (confirmed-static)
+
+FH1 `PON_FirebirdTransAm_77` has the large gold hood bird. The LOD 1
+`hooda/body` draw has 590 triangles, UVs (0.083, 0.498) to (0.409, 0.783).
+The most frequent opaque gold in the source artwork is (222, 194, 139).
+Xenos piecewise linear decoding gives (0.73998, 0.52004, 0.29423).
+The DSF texture already uses the sRGB conversion in §6.2. Shader inputs
+are filtered linear samples, which can differ from this source texel.
+
+Replay of the body pixel programs at FH1 0x7A3E8 and FM4 0x16600 used
+unit sky, black sun and environment, neutral 0.01 paint, PaintScale 1
+and FresnelIndex 1.55. Squaring the outputs to compare linear RGB with
+FresnelScalar 0.9 and 0 gave the following ratios (`out/hood-trace.log`).
+Both games gave the same result in every channel.
+
+| N·E | Alpha 0 | Alpha 0.5 | Alpha 1 |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.95813 | 0.95813 | 0.95813 |
+| 0.3 | 0.81391 | 0.81391 | 0.81391 |
+| 0.1 | 0.45141 | 0.45141 | 0.45141 |
+
+These are the predicted values of `1 - saturate(FresnelScalar * f)`
+for the Schlick term f in §6.2. The previous opaque ink ratio was 1
+at all angles. The palette's `paint.shade` already includes transmission
+on the pigment. Apply it once to the ink before the alpha blend. The
+inverse of `clear_coat` gives `FresnelScalar = 0.9 * g_hCustomReflectionAmount`.
+Use this only for the live, unclipped body program with palette power 5.
+Fixed finishes and layered paint keep their existing equations. Clipped
+`stripe_badge` also transmits ink in Forza, but its CTAB defaults (index
+1.65, scalar 1) differ from the live body contract. Applying the live
+palette scalar would conflate those finishes. Its existing ink mismatch
+remains tracked in #806. Coverage, wear, reflections and highlights
+are unchanged.
+
+### Why the bird glows (confirmed-runtime, PC 1.04)
+
+VM1 `vm1-20261220-020553`, `observe-20.png`, hood camera, frame 3171,
+FH1 first finish (#0f140d). LOD1 PS 02637AEB drew 3,887 primitives with
+c41 = (1,1,1,1), c36 = 0 and the bird in s0, a 512² sRGB BC3 atlas.
+The coat alone transmits 95.8% at normal incidence. In the uniform
+gold patch x=[440,446), y=[470,476), scene Y601 was 1.46070 and bloom
+added 1.25158. The display showed (246,240,213). In a black gap in the
+left wing x=[452,460), y=[408,416), the bright-pass alpha was zero but
+its accumulated alpha was 1.2615. Scene Y601 was 0.01001 and bloom
+added 0.46296. The predicted display went from (35,43,46) without
+bloom to (218,191,137) with it. The capture measured (217,191,136).
+Light spreads from adjacent artwork even onto pixels below onset.
+
+Adopt the same conversion choice as `paint-re.md` §9 on the straight linear
+ink after material tint and scale, before transmission. P and Q are the
+ClearDay maxima in Y601 and Y709 for this RGB. Six additive passes in
+both RGB and alpha and the 0.1 tint give gain 3.6 for a uniform field.
+At P ≤ 0.7 the multiplier is 1. Above onset it is
+`min(1, 1.7/P, (5/(1.625*Q) + 3.6*0.7/P)/4.6)`. For the source gold,
+P = 1.947989 and Q = 1.917579 give 0.63005. The factor preserves RGB
+ratios. Protecting luminance at reference adaptation La = 0.2 and treating
+each material as a broad uniform panel are conversion choices. The bound
+is derived under those assumptions. It acts before coverage, so a thin
+line or a half-covered edge over black can darken more than its blended
+brightness alone requires. It does not limit light arriving from nearby
+pixels or glints. Dimming neighbouring ink can reduce that contribution
+in a gap. No post-processing setting changes.
+
+### Scope and replay
+
+Of 721 source models (175 FH1, 546 FM4, including DLC), 712 had selected
+body triangles at LODs 1, 3, 4 or 5. Across the 4,204 factory slots after
+palette selection, 4,073 on 704 models can enter this branch, including
+eight zero-reflection slots. 701 models have an eligible nonzero coat.
+No power-5 entry had a nonzero TwoToneScale or MetalScale. These are
+eligibility counts. Transparent ink and dark artwork can leave pixels
+unchanged (`out/full-roster.json`).
+
+Full and LOD1 pixel programs 69B729D2 and C0A61576 use 169 and 280
+instruction slots respectively, up from 124 and 236. Texture reads
+stay at 5 and 14. Both vertex programs and the other 12 effects in
+00a5f014 were unchanged. Replaying the 34 instructions of the new
+branch over a 17³ RGB grid plus the source gold with varying Fresnel
+terms agreed with `paint.diffuse_scales` and transmission to within
+1.33e-7 in both programs (`out/pscheck.py`).
+
+The five paired vehicle chunks in `out/before` and `out/bounded` were
+identical. The two SSIC effects increased the archive by 4,096 bytes.
+`render_compare` skipped all five by digest, so the two versions of
+the physical renderer also ran independently on the same views
+(`out/direct`). Changed pixels and maximum 8-bit channel differences
+were 36,616 / 72 on the 1977 hood, 32,294 / 51 on the 1969 stripes,
+50,465 / 129 on the Squire wood, 944 / 4 on the 370Z side and zero
+on the Beetle. These offline renders isolate surface shading. The VM
+captures include the game's spatial bloom.
+
+The separate garage path (`gui_assets.render_car`, default camera and
+1,000² frame, cropped before composition) used the live reflection in
+`picture_paint`. The same five cars in the same order changed 20,464,
+7,657, 27,322, 403 and zero RGB pixels with maximum channel differences
+87, 108, 114, 2 and zero. All alpha images and crop dimensions matched
+(`out/garage.jpg`). Authored thumbnails bypass this render.
+
+For a prediction at the actual view, project the hood UVs with frame
+3171's panel transforms, bilinearly sample s0 and apply the two factors
+per pixel. Gold at UV (0.22261, 0.55569) has mean byte RGBA
+(222.04, 194.06, 156.10, 254.78) and N·E 0.9354. Scale 0.61450 and
+transmission 0.95813 predict scene Y601 of 0.8600. The pale detail
+x=[446,452), y=[310,316) has mean RGBA (224.53, 211.29, 180.37, 234.08)
+and N·E 0.8547. Scale 0.52994 and transmission 0.95808 predict 0.8237
+from 1.62698. These estimates assume the scene radiance is all ink.
+Unscaled reflection and underlying paint can leave a residual. The
+gap has no ink and should keep its local scene luminance. Its incoming
+bloom should fall as the surrounding bright-pass alpha falls.
+
+### Matched capture (confirmed-runtime)
+
+The first launch stopped before the probe in Story load. The automatic
+retry `vm1-20261220-023949` ran the same FH1 finish with PS C0A61576
+(c41.w = 1). Compare `observe-07.png` and `observe-09.png` against
+`vm1-20261220-020553`. The adaptation values were 0.11653 and 0.11069
+before and after. The table uses `tools/re/paint_model.py bloom` with
+the captured scene, bloom and particle textures. Values are linear Y601.
+
+| Sample | Scene before | Scene after | Bloom before | Bloom after |
+| --- | ---: | ---: | ---: | ---: |
+| Hood gold, f3171 → f3084 | 1.46070 | 0.85198 | 1.25158 | 0.22022 |
+| Pale feather detail | 1.62698 | 0.83336 | 0.85079 | 0.14550 |
+| Black wing gap | 0.01001 | 0.01048 | 0.46296 | 0.08460 |
+| Black above artwork | 0.00874 | 0.00882 | 0.00047 | 0.00011 |
+| Front gold, f3306 → f3220 | 1.52369 | 0.85666 | 0.88704 | 0.11679 |
+| Front gap | 0.07535 | 0.07622 | 0.70636 | 0.08619 |
+
+The front rectangles were [435,445) × [486,493) and [440,452) × [510,516).
+The measured hood scene values were within 0.010 of both predictions.
+The gap kept a zero bright-pass weight. The light received there from
+the surrounding feathers fell by 82% and its displayed RGB went from
+(217,191,136) to (89,81,69). Both views show the dark gaps again.
+See [matched images and measurements](https://github.com/xob0t/driversf-forza/issues/804#issuecomment-7876893068).

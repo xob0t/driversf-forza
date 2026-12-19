@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import struct
 import unittest
 from dataclasses import replace
@@ -101,17 +102,69 @@ class DecalTests(unittest.TestCase):
         t = np.array([[222 / 255, 194 / 255, 139 / 255, a] for a in (0, 0.5, 1)], np.float32)
         bare = cr._decal_rgb(m, t)
         np.testing.assert_allclose(bare[2], (0.73998, 0.52004, 0.29423), atol=1e-5)
+        # paint-re.md section 9, maximum Y601=1.947989 and Y709=1.917579
+        # for this linear gold. Preserve the Xenos ratios on that DSF base.
+        bounded = bare * 0.63004984
         for x, ratio in ((1, 0.95813149), (0.3, 0.81390533), (0.1, 0.45141343)):
             ndv = np.full(3, x)
-            expected = (bare * t[:, 3:] + 0.01 * (1 - t[:, 3:])) * ratio
+            expected = (bounded * t[:, 3:] + 0.01 * (1 - t[:, 3:])) * ratio
             np.testing.assert_allclose(cr._decal_base(m, t, p.at(ndv), ndv), expected, atol=1e-6)
         for reflection in (0, 0.5):
             m.paint = replace(p, reflection=reflection)
-            expected = bare[2] * (1 - reflection * (1 - 0.45141343))
+            expected = bounded[2] * (1 - reflection * (1 - 0.45141343))
             np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], expected, atol=1e-6)
         for m.alpha_test, m.program, power in [(True, "paint", 5), (False, "decal", 5), (False, "paint", 10)]:
             m.paint = replace(p, power=power)
             np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], bare[2])
+
+    def test_body_shader_and_palette_share_diffuse_budget(self):
+        from dsfforza.convert import paint
+
+        # Replay the ClearDay constants from the emitted HLSL on a grid,
+        # including ink above 1 after material scaling. See paint-re §9.
+        code = fx._DECAL_PS.split("float4 mainPS", 1)[0]
+        sky, hemi, direct, axis, y601, y709 = (
+            np.fromstring(v, sep=",") for v in re.findall(r"float3\(([-0-9., ]+)\)", code)
+        )
+        axis /= np.linalg.norm(axis)
+        self.assertIn("onset = 0.2 + 0.5, gain = 0.1*6*6, white = 5/1.625", code)
+        onset, gain, white = 0.2 + 0.5, 0.1 * 6 * 6, 5 / 1.625
+        grid = np.linspace(0, 1.5, 11)
+        ink = np.stack(np.meshgrid(grid, grid, grid), axis=-1)
+
+        def peak(w):
+            lit = (w @ direct)[..., None] * axis + (w @ hemi)[..., None] * axis * (1, 1, -1)
+            return w @ sky + np.linalg.norm(lit, axis=-1)
+
+        p, q = peak(ink * y601), peak(ink * y709)
+        scale = np.ones_like(p)
+        active = p > onset
+        bound = (white / q[active] + gain * onset / p[active]) / (1 + gain)
+        scale[active] = np.minimum(1, np.minimum((1 + onset) / p[active], bound))
+        np.testing.assert_allclose(scale, paint.diffuse_scales(ink), atol=1e-12, rtol=0)
+
+    def test_body_shader_recovers_palette_scalar(self):
+        from dsfforza.convert import paint
+
+        self.assertIn("0.9*g_hCustomReflectionAmount*f", fx._DECAL_PS)
+        for scalar in (0, 0.45, 0.9, 1):
+            colour = paint.ForzaColour(1, (222, 194, 139), False, "Gold", {"FresnelScalar": scalar})
+            params = paint.shade(colour)
+            self.assertEqual(params["g_fresnelpower"], 5)
+            self.assertAlmostEqual(0.9 * params["g_hCustomReflectionAmount"], scalar)
+            c2 = np.asarray(params["g_vec3TintColour2"][:3])
+            np.testing.assert_allclose(params["g_vec3TintColour3"][:3], c2 * (1 - scalar))
+
+    def test_body_ink_uses_filtered_linear_colour(self):
+        p = cr.Paint((0.0,) * 3, (0.0,) * 3, power=5, reflection=0.0)
+        m = cr.Material("textured", None, (0, 0, 0), paint=p, program="paint", paint_blend=True, decal=True)
+        t = np.array([[0, 0, 0, 1], [0.1, 0.1, 0.1, 1], [1, 1, 1, 1], [1, 1, 1, 0.5]])
+        ndv = np.ones(4)
+        rgb = cr._decal_base(m, t, p.at(ndv), ndv)
+        np.testing.assert_allclose(rgb[:2], cr._decal_rgb(m, t)[:2])
+        # White-point limit on neutral ink, then coverage over black.
+        np.testing.assert_allclose(rgb[2], 0.35077441, atol=1e-7)
+        np.testing.assert_allclose(rgb[3], rgb[2] / 2)
 
     def test_scales_and_overrides(self):
         self.assertEqual(decals.spec("badge", {}).mode, (0.5, 1, 0, 0))
