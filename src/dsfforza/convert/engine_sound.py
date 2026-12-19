@@ -1824,6 +1824,36 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded):
         slot0_min=slot0_min or None,
         idle_overlaps=idle_overlaps,
     )
+    return anchor_db
+
+
+def _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions):
+    from dsfforza.convert import electric_sound
+
+    # Adding motor children changes the hierarchy. Check the original
+    # template against the retuned bank before permitting that change.
+    host = wb.Bank.parse(sbak)
+    identity = {i: i for i in bank_ids(host, references=False)}
+    problems = same_structure(host, bank, identity, host.bank_id)
+    if problems:
+        raise RuntimeError("invalid pre-motor structure: " + "; ".join(problems[:5]))
+    rows = electric_sound.install(bank, sets, motor, decoded, anchor_db)
+    report["motor"] = {
+        "bank": "ElectricEngine.fsb",
+        "volume": motor.volume,
+        "anchor_db": round(anchor_db, 2),
+        "layers": rows,
+    }
+    if motor.alone:
+        for name, loops in rows.items():
+            report["sets"][name] = {
+                "emission": emissions[name],
+                "bank": "ElectricEngine.fsb",
+                "available": len(loops),
+                "loops": loops,
+                "gain": motor.volume,
+            }
+    return bank.build()
 
 
 def build_sound(
@@ -1872,29 +1902,19 @@ def build_sound(
     report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
     decoded = []
     if motor and motor.alone:
+        # The original motor signal is already relative to PCM full scale.
+        # There is no simultaneous petrol track to rebase it against.
+        anchor_db = 0.0
         # Warp the template's non-engine RTPCs and neutralize its layer volumes.
         report["curves"] = retune(bank, vsvh, {}, {}, (lo_old, hi_old), (lo_new, hi_new), span)
         # The vanilla Volt (250) has no throttle or backfire event IDs.
         for off in (0x14, 0x1C, 0x24, 0x28, 0x2C, 0x68, 0x6C, 0x70, 0x74, 0x78):
             struct.pack_into("<I", vsvh, off, 0)
     else:
-        _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded)
+        anchor_db = _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded)
     structure = sbak
     if motor:
-        from dsfforza.convert import electric_sound
-
-        rows = electric_sound.install(bank, sets, motor, decoded)
-        report["motor"] = {"bank": "ElectricEngine.fsb", "volume": motor.volume, "layers": rows}
-        if motor.alone:
-            for name, loops in rows.items():
-                report["sets"][name] = {
-                    "emission": emissions[name],
-                    "bank": "ElectricEngine.fsb",
-                    "available": len(loops),
-                    "loops": loops,
-                    "gain": motor.volume,
-                }
-        structure = bank.build()
+        structure = _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions)
     struct.pack_into("<II", vsvh, 0x94, lo_new, hi_new)
     old_type = struct.unpack_from("<I", vsvh, ENGINE_TYPE_FIELD)[0]
     if engine is not None:
@@ -2288,9 +2308,14 @@ def lint(
             else:
                 shared.add(sid)
     if forza:
+        from dsfforza.convert import electric_sound
+
         lo, hi = struct.unpack_from("<II", vsvh, 0x94)
-        rows.append((lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules"))
         sets = loop_sets(bank, vsvh)
+        valid_idle = lo > 0 or electric_sound.has_motor_layers(bank, sets)
+        rows.append(
+            (valid_idle and lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules")
+        )
         rows.append(
             (all(sets.values()), f"sound: both loop sets hold embedded loops ({len(sets['A'])}+{len(sets['B'])})")
         )

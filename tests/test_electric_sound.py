@@ -1,5 +1,6 @@
 """Synthetic FEV1, XDVDFS and v48 banks. No game files are needed."""
 
+import math
 import sqlite3
 import struct
 import tempfile
@@ -12,6 +13,7 @@ from tests.test_dlc import _live
 from tests.test_engine_sound_muted import ENGINES, LOD1, _fake_decode, _fsb, _ht
 from tests.test_engine_sound_volume import _synthetic_bank
 
+from dsfforza.convert import electric_sound
 from dsfforza.convert import engine_sound as es
 from dsfforza.formats import forza_audio as fa
 from dsfforza.formats import wwise_bank as wb
@@ -24,6 +26,12 @@ def _event():
     data[:8] = b"FEV1\0\0@\0"
     data[0x5DD:0x5E9] = b"ElectricRPM\0"
     struct.pack_into("<f", data, 0x5F1, 16000.0)
+    for at in (0x161, 0x1DD, 0x3CF, 0x581):
+        struct.pack_into("<f", data, at, 1)
+    struct.pack_into("<I", data, 0x66B, 6)
+    for i, level in enumerate((0.5, 0.25, 1.0, 0.75, 0.625, 0.125)):
+        struct.pack_into("<f", data, 0x67F + i * 70, level)
+    struct.pack_into("<I", data, 0x813, 8)
     names = [""] * 8
     pos = 0x817
     for lane, (base, gain) in enumerate(((0x26F, 0x37B), (0x42D, 0x52D))):
@@ -35,18 +43,22 @@ def _event():
             definition = lane * 4 + i
             index = lane * 4 + (i + 1) % 4
             struct.pack_into("<Hff12xIf", data, base + 58 * i, definition, start, end - start, 1, rpm / 16000)
+            struct.pack_into("<f", data, base + 58 * i + 38, 1)
             names[index] = f"Lane{lane}_{rpm}_sample"
             name = f"wav/{names[index]}.wav".encode() + b"\0"
-            entry = struct.pack("<I", len(name)) + name + struct.pack("<I15sII", 15, b"ElectricEngine", index, 1)
+            prop = (0, 1, 2, 3, 4, 5, 2, 3)[definition]
+            entry = struct.pack("<I2s4I", 2, b"x", prop, 1, 0, 100)
+            entry += struct.pack("<I", len(name)) + name + struct.pack("<I15sII", 15, b"ElectricEngine", index, 1)
             data[pos : pos + len(entry)] = entry
             pos += len(entry)
     return bytes(data), _fsb(names)
 
 
-def _disc_files():
+def _disc_files(*, harmonic_gain=0):
     fev, fsb = _event()
     et = b'<EngineSettings audio_rpm_idle="0" audio_rpm_redline="13999" num_cylinders="0"/>'
     et += b'<VolumeAdjustments ElectricMotorVolume="0.35"/>'
+    et += f'<GlobalCarVolume><PhysicsCoeff/><ThreePointCurve x1="0" x2="0" y0="{harmonic_gain}" y1="0" y2="0"/></GlobalCarVolume>'.encode()
     ht = {}
     for tag in fa.EMISSIONS:
         et += f'<{tag}><Upgrade L0="{tag}_HT.xml"/></{tag}>'.encode()
@@ -75,12 +87,17 @@ def test_real_event_references_and_disabled_harmonics():
         assert motor.alone and motor.volume == 0.35
         assert [v.index for v in motor.layers["B"]] == [1, 2, 3, 0]
         assert [v.index for v in motor.layers["A"]] == [5, 6, 7, 4]
+        assert [v.gain for v in motor.layers["B"]] == [0.5, 0.25, 1.0, 0.75]
+        assert [v.gain for v in motor.layers["A"]] == [0.625, 0.125, 1.0, 0.75]
         sbak, vsvh = _synthetic_bank()
         result = es.build_sound(sbak, vsvh, source, namespace=1, reserved=set(), tag="electric")
         bank = wb.Bank.parse(result.sbak)
         assert not bank.validate() and not es.lint_bank(bank, result.vsvh)
         assert struct.unpack_from("<II", result.vsvh, 0x94) == (0, 13999)
         assert len(bank.media) == 8
+        assert electric_sound.has_motor_layers(bank, es.loop_sets(bank, result.vsvh))
+        original = wb.Bank.parse(sbak)
+        assert not electric_sound.has_motor_layers(original, es.loop_sets(original, vsvh))
         assert result.report["pitch_error"]["detune"] == 0
         for rows in es.slot_curves(bank, result.vsvh).values():
             assert [round(slot.recording) for slot, _, _ in rows] == [3500, 5500, 9500, 12500]
@@ -123,6 +140,17 @@ def test_fm4_requires_electric_powertrain():
             raise AssertionError("NA alone routed a petrol car to the motor")
 
 
+def test_fh1_requires_matching_fm4_tuning():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        files = _disc_files()
+        source = _read(root, FH1, files)
+        assert source["motor"].alone
+        # An all-NA ET with zero idle/cylinders and positive motor gain
+        # alone does not match the FM4 source when harmonic gain differs.
+        assert "motor" not in _read(root, FH1, _disc_files(harmonic_gain=1))
+
+
 def test_fm4_hybrid_uses_pack_config_and_disc_event():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -155,18 +183,24 @@ def test_fm4_hybrid_uses_pack_config_and_disc_event():
                 raise AssertionError("pack alone reused disc audio")
 
 
+def _hybrid(root):
+    source = _read(root, FH1, _disc_files())
+    source["motor"].alone = False
+    source["redline"] = 5800
+    source["global_volume"] = fa.VolumeCurve(y0=0.5, y1=0.6, y2=0.7, c_rpm=1)
+    pcm = np.sin(np.linspace(0, 2 * np.pi, 512, endpoint=False))
+    for name, cut in (("EngineAmbient", 1127), ("Exhaust", 810)):
+        loops = [
+            es.ForzaLoop(str(r), r, cut if i == 0 else r - 500, r + 500, 0.8, 32000, pcm)
+            for i, r in enumerate((1370, 2300, 4000, 5800))
+        ]
+        source["emissions"][name] = {"ht": name, "bank": name, "loops": loops}
+    return source
+
+
 def test_hybrid_preserves_motor_under_both_petrol_bands():
     with tempfile.TemporaryDirectory() as d:
-        source = _read(Path(d), FH1, _disc_files())
-        source["motor"].alone = False
-        source["redline"] = 5800
-        pcm = np.sin(np.linspace(0, 2 * np.pi, 512, endpoint=False))
-        for name, cut in (("EngineAmbient", 1127), ("Exhaust", 810)):
-            loops = [
-                es.ForzaLoop(str(r), r, cut if i == 0 else r - 500, r + 500, 0.8, 32000, pcm)
-                for i, r in enumerate((1370, 2300, 4000, 5800))
-            ]
-            source["emissions"][name] = {"ht": name, "bank": name, "loops": loops}
+        source = _hybrid(Path(d))
         result = es.build_sound(*_synthetic_bank(), source, namespace=2, reserved=set(), tag="hybrid")
         bank = wb.Bank.parse(result.sbak)
         assert len(bank.media) == 16 and not bank.validate()
@@ -178,3 +212,41 @@ def test_hybrid_preserves_motor_under_both_petrol_bands():
             assert es.curve_at(curves[1370], cut + 1) > 0
             assert es.curve_at(curves[3500], cut) > 0
             assert es.curve_at(curves[3500], 3500) > 0 and es.curve_at(curves[4000], 3500) > 0
+
+
+def test_motor_level_references_and_parent_compensation():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for source in (_read(root, FH1, _disc_files()), _hybrid(root)):
+            for a, b in ((0, -5), (-3, 0)):
+                template = _synthetic_bank(anc_vol_a=a, anc_vol_b=b)
+                result = es.build_sound(*template, source, namespace=3, reserved=set(), tag="mix")
+                bank = wb.Bank.parse(result.sbak)
+                anchor = result.report.get("anchor_db", 0)
+                assert source["motor"].alone == (anchor == 0)
+                for name, slots in es.loop_sets(bank, result.vsvh).items():
+                    for voice in source["motor"].layers[name]:
+                        slot = next(s for s in slots if round(s.recording) == voice.rpm)
+                        wav = wb.Wem.parse(dict(bank.media)[slot.media]).pcm_arrays()[0]
+                        parent, actual = es.slot_mix_info(bank, slot, es.rms(wav / 32768))
+                        assert parent == (a if name == "A" else b)
+                        # _fake_decode emits constant int16 1000. Compare the
+                        # rebuilt WEM + routing against the original signal.
+                        expected = 20 * math.log10(1000 / 32768 * 0.35 * voice.gain) + anchor
+                        assert abs(actual - expected) <= 0.055  # 0.1 dB voices and 0.01 dB report
+
+
+def test_hybrid_checks_petrol_structure_before_adding_motor():
+    with tempfile.TemporaryDirectory() as d:
+        source = _hybrid(Path(d))
+        with (
+            mock.patch.object(es, "same_structure", return_value=["changed petrol parent"]),
+            mock.patch.object(electric_sound, "install") as install,
+        ):
+            try:
+                es.build_sound(*_synthetic_bank(), source, namespace=1, reserved=set(), tag="hybrid")
+            except RuntimeError as error:
+                assert "changed petrol parent" in str(error)
+            else:
+                raise AssertionError("accepted a broken petrol hierarchy")
+            install.assert_not_called()
