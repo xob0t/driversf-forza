@@ -294,6 +294,79 @@ no extra chassis parts. All 45 draws, 72,963 expanded triangles and 2,888
 parameters matched the same-detail original, as did the 800 x 450 render.
 The paired fallback supplied the unchanged kind 0 and 1 data.
 
+### Integrated build on 984350fd (#798)
+
+Eight targeted `port_batch build --gui --packages` pairs used the merged
+trim and paint code. The following are the four changed cars. All columns
+give rounded **reads** after chassis variants. The rejected column measures
+the recovered detail before either packing step.
+
+| Car | Cabin before → after | Before | Rejected | Material packing | Final |
+| --- | --- | ---: | ---: | ---: | ---: |
+| HEN_VenomGT_12 | ring → whole | 0x24C000 | 0x29B000 | 0x284000 | 0x27B000 |
+| BMW_M3E30_91 | ring → whole | 0x24D000 | 0x28C000 | 0x272000 | 0x272000 |
+| CHR_JeepGCSRT8_09 | LOD 1 → ring | 0x19C000 | 0x29F000 | 0x289000 | 0x26D000 |
+| NIS_GTR_12 | LOD 1 → ring | 0x18E000 | 0x29B000 | 0x283000 | 0x279000 |
+
+The rejected Venom matched the single-entry capture above byte for byte.
+The BMW added 35 submodels in part 1, growing the rejected read from
+0x28A000 to 0x28C000. The GT-R retried plain rotors in both builds. With
+an explicit 0x26F000 MDXN limit it recovered only the rear half, MDXN
+0x26C000 and read 0x270000. All comparisons kept kinds 0 and 1 identical.
+The four controls kept every VEHC byte, including AH_3000_65 (29 extra
+exterior submodels), ALF_GTV6_86 and AST_VantageV600_98 on the ring, and
+NIS_370Z_10 on the whole cabin (read 0x275000).
+
+The worker, merged archive and package VEHCs agreed across all 16 packages.
+Replaying the four changes at equal detail gave identical indexed corners,
+draw order, materials, part tables and dependencies across 204 draws,
+324,802 triangles and 11,890 MARPs. The workers recording these comparisons
+produced the same final chunks as the ordinary build. `render_compare`
+found only cabin and added regions on the four improved cars.
+
+The same worker path rechecked the remaining 11 improvements predicted
+on 742db851. For these, the comparison used the fallback already built
+in each conversion. All 11 reached the ring before packing. Five recovered
+the whole cabin, AMC_JavelinAMX_71, BMW_M5E28_88, BMW_M5_95, BMW_Z4_11 and
+BUI_GSX_70. The E28 read exactly 0x280000. AUD_RS3_11, BMW_M5E39_03,
+BMW_M5_09, BMW_M6Design_10, BMW_M6_10 and BMW_M6_13 stayed on the ring.
+Three more workers covered the other large exteriors from #578.
+AUD_2_SportQuattro_86 and FOR_CountrySquire_66 kept the ring. MER_S65AMG_12
+recovered the ring from its rear half (0x291000 rejected, 0x279000 packed).
+
+Across the 22 targeted cars this gives 1 whole, 18 ring, 1 rear half and
+2 LOD 1 before and 8 whole, 14 ring after. The sample favours known size
+problems and does not estimate the full roster. The ten improvements
+together matched at equal detail across 479 draws, 865,681 indexed
+triangles and 27,376 MARPs. All ten 600 x 320 same-detail renders were
+pixel-identical. Each differed from the original fallback.
+
+In VM1 runs vm1-20261219-231233 and vm1-20261219-231543, both merged
+archives loaded Venom, M3 E30, Jeep, GT-R and 370Z, including overhead,
+chase and cockpit views. Peak private memory was 1,140 and 1,145 MiB
+respectively, peak virtual memory 1,368 and 1,358 MiB. The busiest sampled
+pool 11 slot peaked at 110,864 bytes and 380 nodes in both runs. None of
+the 52 samples showed a heap buffer.
+
+In package run vm1-20261219-231859 the first four cars cycled twice with
+traffic, with eight successful player swaps and eight visual damage calls.
+All 25 asynchronous reads matched the expected offsets and lengths. Ten
+were exterior reads, including a 0x27B000 Venom read during Film Director
+playback. Peak private and virtual memory were 1,162 and 1,486 MiB.
+Pool 11 peaked at 110,864 bytes and 380 nodes. None of 53 samples showed
+a heap read buffer.
+
+Film Director entered playback and advanced to 00:31 of a 01:27 clip.
+The footage showed a spinner over a nearly stationary scene from 00:15.
+The same scripted swaps, damage and pauses on the original fallback
+packages (vm1-20261219-232511, 32 reads matched) also showed a spinner,
+at 00:37. The vanilla host cars on the vanilla archive without dsfcars.asi
+(vm1-20261219-233058) reproduced it at 00:16 and 00:28. This limits what
+these runs establish about continuous replay. With no pauses or damage
+(vm1-20261219-233658), Film Director reloaded Venom and reached 00:46
+of 00:58 with the spinner still visible. All 17 reads matched. The
+probe did not verify playback through every swap or to the end.
+
 ## Entries per CHNK: 1100 (confirmed-static)
 
 The chunk reader (constructor FUN_008FBE30, about 0x5618 bytes) holds the
