@@ -38,6 +38,8 @@ const SHARED_CACHE_DIRS = [
   "cache/fm4/strings",
   "cache/fh1/dash_media",
   "cache/fm4/dash_media",
+  "cache/fh1/trim_media",
+  "cache/fm4/trim_media",
 ];
 
 function assetUrl(relPath) {
