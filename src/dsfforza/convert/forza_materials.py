@@ -59,11 +59,6 @@ NODAMAGE, LIGHTS = "nodamage", "lights"
 # backed by the untouched raw Forza Lights.xds so they pack into separate atlas
 # rectangles with zero UV overlap against opaque LIGHTS off-state darkening.
 LIGHTS_RAW = "lights#raw"
-# Virtual family for rear red-emitting LIGHTS subsections whose UVs collide with
-# front lamps or non-red rear lamps (e.g. LEX_LFA_10 trunk/tail_light, MAZ_RX7_97
-# body/tail_light): packed into separate rectangles on the same DSF Lights material
-# so front day_glow and rear pre-lens glow never overwrite each other.
-LIGHTS_REAR = "lights#rear"
 # Cockpit carbins only: dial faces, needles, switch labels (interior_LOD0.xds;
 # its alpha is the label cut-out mask).
 INTERIOR = "interior"
@@ -965,15 +960,10 @@ def scaled_family(family: str, scale: float) -> str:
     return family if scale == 1.0 else f"{family}{SCALED_SEP}{scale_key(scale)}"
 
 
-def is_lights_rear(family: str | None) -> bool:
-    """Whether `family` is a split rear-red LIGHTS virtual family (lights#rear or lights#rear#N)."""
-    return bool(family) and (family == LIGHTS_REAR or family.startswith(LIGHTS_REAR + "#"))
-
-
 def base_family(family: str | None) -> str | None:
     if not family:
         return family
-    if family == LIGHTS_RAW or is_lights_rear(family):
+    if family == LIGHTS_RAW:
         return LIGHTS
     return family.split(SCALED_SEP, 1)[0]
 
@@ -998,8 +988,6 @@ class AtlasCache:
             if family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
                 self._cache[family] = (width, height, bytearray(rgba))
-            elif is_lights_rear(family):
-                return self.get(LIGHTS)
             else:
                 base = base_family(family)
                 if base != family:

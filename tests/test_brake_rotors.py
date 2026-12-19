@@ -259,7 +259,6 @@ class BlurRamp(unittest.TestCase):
         class _DummyTex:
             def __init__(self, mode):
                 self.mode = mode
-                self.lens_report = {}
                 self.families = {}
                 self.gloss_materials = []
                 self.gloss_report = {}

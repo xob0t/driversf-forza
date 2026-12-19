@@ -1,5 +1,4 @@
-"""lights.LampPlan head lamps for cars without a head-lamp technique, and lens
-colours from their texels (synthetic sections).
+"""lights.LampPlan native v4 lamp planning, UPVH assignment, and texel sampling (synthetic sections).
 
 uv run python tests/test_lights.py     # or every test: uv run python -m tests
 """
@@ -41,23 +40,20 @@ def test_head_technique():
     assert _heads(cars + TAILS) == [("L", True), ("R", True)]
 
 
-def test_clear_lens_is_head_lamp():
-    # CHE_CorvetteGS_10: reflector under a clear lens, no head-lamp technique
-    cars = [
+def test_bare_headlight_reflectors_promote_without_head_technique():
+    # CHE_CorvetteGS_10 / DOD_RamSRT10_06: reflector bowls without a head_light technique promote;
+    # MIT_HKS_06: passive glass cover alone stays passive (no head lamp).
+    corvette = [
         _quad("glassLHL", "detail_glass_clear", 0.6, 2.0),
         _quad("glassRHL", "detail_glass_clear", -0.6, 2.0),
         _quad("headlightL", "textured_reflector", 0.6, 1.95),
         _quad("headlightR", "textured_reflector", -0.6, 1.95),
     ]
-    assert _heads(cars + TAILS) == [("L", True), ("R", True)]
-
-
-def test_reflectors_then_covers():
-    # DOD_RamSRT10_06-like: reflectors, amber lens only; MIT_HKS_06: cover glass only
+    assert _heads(corvette + TAILS) == [("L", True), ("R", True)]
     ram = [_quad("headlightL", "textured_reflector", 0.6, 2.0), _quad("headlightR", "textured_reflector", -0.6, 2.0)]
     assert _heads(ram + TAILS) == [("L", True), ("R", True)]
     hks = [_quad("headlightL", "glass", 0.6, 2.0), _quad("headlightR", "glass", -0.6, 2.0)]
-    assert _heads(hks + TAILS) == [("L", True), ("R", True)]
+    assert _heads(hks + TAILS) == []
 
 
 def test_decal_headlights_stay_dark():
@@ -79,132 +75,12 @@ def test_texel_class():
     assert lights.texel_class(None) is None
 
 
-def _functions(sections, texels: dict) -> dict:
-    """{(section name): function of its lamp} with texel colours per section name."""
-    by_sub = {id(sub): texels.get(sec.name) for sec in sections for sub in sec.subsections}
-    plan = lights.LampPlan.build(sections, _Place(), 0.0, texel=lambda _sec, sub, _tri: by_sub[id(sub)])
-    out = {}
-    for sec in sections:
-        for sub in sec.subsections:
-            key = plan.tri_lamp.get((id(sub), 0))
-            out[sec.name] = key[0] if key else None
-    return out
-
-
-def _strip(name: str, material: str, x: float, z: float, n: int) -> carbin.Section:
-    """n triangles side by side, 0.1 m wide each, at height 0.4 to 0.6."""
-    pts = [(x - 0.05 * n + 0.1 * (i // 2), 0.4 + 0.2 * (i % 2), z) for i in range(2 * n + 2)]
-    verts = [carbin.Vertex(p, (0, 0), (0, 0), (0.0, 0.0, 1.0)) for p in pts]
-    indices = [i + j for i in range(0, 2 * n, 2) for j in (0, 1, 2)]
-    sub = carbin.SubSection(material, 1, 4, (0.0, 1.0, 0.0, 1.0) * 2, indices)
-    return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[sub])
-
-
-def test_red_amber_lens_lights_with_the_brakes():
-    # FM4 LOT_Carlton_89: the tail lamps are one detail_glass_amber lens on red texels, the
-    # tail_light bulb behind it. By technique alone the lens was an indicator (no brake light).
-    car = [
-        _quad("glassLTL", "detail_glass_amber", 0.6, -2.05),
-        _quad("glassRTL", "detail_glass_amber", -0.6, -2.05),
-        _quad("tailL", "tail_light", 0.6, -2.0),
-        _quad("tailR", "tail_light", -0.6, -2.0),
-    ]
-    red = {"glassLTL": RED_TEXEL, "glassRTL": RED_TEXEL}
-    # no other rear indicator (MIT_GTO_97): a red lamp that brakes and indicates
-    got = _functions(car, red)
-    assert got["glassLTL"] == got["glassRTL"] == lights.BRAKE_IND, got
-    # with amber indicators of their own at the rear: a tail lamp
-    ind = [_quad("indL", "indicator_left", 0.8, -2.0), _quad("indR", "indicator_right", -0.8, -2.0)]
-    got = _functions(car + ind, red)
-    assert got["glassLTL"] == got["glassRTL"] == lights.TAIL, got
-    assert _functions(car, {})["glassLTL"] == lights.INDICATOR  # no texels: the technique decides
-    assert _functions(car, {"glassLTL": AMBER_TEXEL})["glassLTL"] == lights.INDICATOR
-    # all white: an amber lens tinted by its technique
-    assert _functions(car, {"glassLTL": CLEAR_TEXEL})["glassLTL"] == lights.INDICATOR
-
-
-def test_mostly_red_lens_is_red():
-    # red with a white rim triangle: the whole lens is red (no indicator speckles in it);
-    # an amber cell keeps indicating
-    lens = _strip("glassLTL", "detail_glass_amber", 0.6, -2.05, 5)
-    sub = lens.subsections[0]
-    colours = [RED_TEXEL, CLEAR_TEXEL, RED_TEXEL, RED_TEXEL, AMBER_TEXEL]
-    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda _sec, _sub, tri: colours[tri[0] // 2])
-    got = [plan.tri_lamp[(id(sub), k)][0] for k in range(5)]
-    assert got == [lights.TAIL] * 4 + [lights.INDICATOR], got
-    # not mostly red: the clear part stays the technique's amber
-    colours = [RED_TEXEL, CLEAR_TEXEL, CLEAR_TEXEL, RED_TEXEL, AMBER_TEXEL]
-    plan = lights.LampPlan.build([lens], _Place(), 0.0, texel=lambda _sec, _sub, tri: colours[tri[0] // 2])
-    got = [plan.tri_lamp[(id(sub), k)][0] for k in range(5)]
-    assert got == [lights.TAIL, lights.INDICATOR, lights.INDICATOR, lights.TAIL, lights.INDICATOR], got
-
-
-def test_red_texels_rear_only():
-    # front amber lenses keep their technique whatever their texels (indicators)
-    car = [_quad("glassLHL", "detail_glass_amber", 0.6, 2.0), _quad("glassRHL", "detail_glass_amber", -0.6, 2.0)]
-    got = _functions(car + TAILS, {"glassLHL": RED_TEXEL, "glassRHL": RED_TEXEL})
-    assert got["glassLHL"] == got["glassRHL"] == lights.INDICATOR, got
-
-
-def test_yellow_front_lens_is_head_lamp_cover():
-    # PAN_51_Esperante_05: yellow lexan (detail_glass_amber, hue about 50) over the head lamps
-    # lights with them; an orange-amber front lens (the Mustang GT's bumper lamps) stays an
-    # indicator even with a head_light bulb behind it
-    yellow = (134, 114, 1, 162)
-    assert lights.yellow_lens(yellow) and not lights.yellow_lens(AMBER_TEXEL)
-    assert not lights.yellow_lens((145, 73, 26, 164)) and not lights.yellow_lens(CLEAR_TEXEL)
-    car = [
-        _quad("lexanLHL", "detail_glass_amber", 0.6, 2.05),
-        _quad("headL", "head_light", 0.6, 2.0),
-        _quad("lexanRHL", "detail_glass_amber", -0.6, 2.05),
-        _quad("headR", "head_light", -0.6, 2.0),
-    ] + TAILS
-    got = _functions(car, {"lexanLHL": yellow, "lexanRHL": yellow})
-    assert got["lexanLHL"] == got["lexanRHL"] == lights.HEAD, got
-    got = _functions(car, {"lexanLHL": (145, 73, 26, 164), "lexanRHL": (145, 73, 26, 164)})
-    assert got["lexanLHL"] == got["lexanRHL"] == lights.INDICATOR, got
-
-
-def test_clear_lens_on_red_texels_is_tail():
-    # a rear clear lens drawn on red texels lights with the brakes, not with the reverse lamp
-    car = [
-        _quad("glassLTL", "detail_glass_clear", 0.6, -2.05),
-        _quad("revL", "reverse_light", 0.68, -2.0),  # behind part of the lens
-        _quad("revR", "reverse_light", -0.68, -2.0),
-    ]
-    assert _functions(car, {})["glassLTL"] == lights.REVERSE
-    assert _functions(car, {"glassLTL": RED_TEXEL})["glassLTL"] == lights.TAIL
-    # ...but right in front of the reverse bulb it stays the reverse lamp (PEU_207RC_07)
-    car[1] = _quad("revL", "reverse_light", 0.6, -2.0)
-    assert _functions(car, {"glassLTL": RED_TEXEL})["glassLTL"] == lights.REVERSE
-
-
-def test_red_lens_over_indicator_blinks():
-    # FOR_GT_05: red lenses over drlinl/drlinr lamps. Vanilla lamps are opaque, so the bulb
-    # behind never shows: the lens itself brakes and indicates.
-    car = [
-        _quad("glassLTL", "detail_glass_red", 0.6, -2.05),
-        _quad("glassRTL", "detail_glass_red", -0.6, -2.05),
-        _quad("indL", "drlinlred", 0.6, -2.0),
-        _quad("indR", "drlinrred", -0.6, -2.0),
-        _quad("tailL", "tail_light", 0.6, -1.8),
-    ]
-    got = _functions(car, {"glassLTL": RED_TEXEL, "glassRTL": RED_TEXEL})
-    assert got["glassLTL"] == got["glassRTL"] == lights.BRAKE_IND, got
-    plan = lights.LampPlan.build(car, _Place(), 0.0)
-    flags = {l.side: l.flags >> 24 for l in plan.lamps.values() if l.function == lights.BRAKE_IND}
-    assert flags == {"L": 0x19, "R": 0x1A}, flags
-
-
-def test_red_lens_keeps_clear_lenses_on_their_lamp():
-    # JAG_XFR_10: the tail lamp's red-texel lens joins the tail lamp; a clear lens over the
-    # tail lamp's end still lights with it, not with the reverse lamp now nearer its centre
-    tail = _quad("tailL", "tail_light", 0.75, -2.0)
-    rev = _quad("revL", "reverse_light", 0.35, -2.0)
-    red = _strip("glassRed", "detail_glass_clear", 1.2, -2.05, 6)  # x 0.9 to 1.5: pulls the tail centre out
-    clear = _quad("glassL", "detail_glass_clear", 0.62, -2.05)
-    got = _functions([tail, rev, red, clear], {"glassRed": RED_TEXEL})
-    assert got["glassRed"] == lights.TAIL and got["glassL"] == lights.TAIL, got
+def test_yellow_lens_classification():
+    # Selective-yellow lexan (PAN_51_Esperante_05) is distinct from orange-amber turn signals.
+    assert lights.yellow_lens((134, 114, 1, 162))
+    assert not lights.yellow_lens(AMBER_TEXEL)
+    assert not lights.yellow_lens((145, 73, 26, 164))
+    assert not lights.yellow_lens(CLEAR_TEXEL)
 
 
 def test_transparent_red_is_clear():
@@ -303,15 +179,13 @@ def test_pop_up_lamps_keep_the_lowered_state():
 
 
 def test_head_lamp_unit_without_a_lamp_technique():
-    # FOR_MustangGT_05 (issue #158): the round bowls are a textured_reflector in `body` under
-    # the headlightL/R plain glass, and the car's only head lamp technique is elsewhere (the
-    # head_light under its bumper lenses). The bowls light as the head lamp; a reflector
-    # outside the cover, and one under a cover with its own head lamp, stay unlit.
+    # On an FM4 LOD with no head_light emitter, body textured_reflector bowls behind headlightL/R
+    # glass promote to HEAD while an unrelated reflector outside the covers stays unlit; when
+    # head_light exists on the LOD, bowls stay passive.
     bowls = [_quad("body", "textured_reflector", 0.6, 1.9), _quad("body", "textured_reflector", -0.6, 1.9)]
     covers = [_quad("headlightL", "glass", 0.6, 2.0), _quad("headlightR", "glass", -0.6, 2.0)]
-    bumper = [_quad("bumperFa", "head_light", 0.25, 2.1), _quad("bumperFa", "head_light", -0.25, 2.1)]
     other = _quad("bumperFa", "reflector", 0.0, 2.1)
-    plan = lights.LampPlan.build(bowls + covers + bumper + [other] + TAILS, _Place(), 0.0)
+    plan = lights.LampPlan.build(bowls + covers + [other] + TAILS, _Place(), 0.0)
 
     def lit(section):
         key = plan.tri_lamp.get((id(section.subsections[0]), 0))
@@ -319,17 +193,10 @@ def test_head_lamp_unit_without_a_lamp_technique():
 
     assert [lit(s) for s in bowls] == [(lights.HEAD, "L"), (lights.HEAD, "R")]
     assert lit(other) is None
-    # With a head lamp technique under the cover, its reflectors are left as they were.
+    # With a head lamp technique on the LOD, passive reflectors stay unlit.
     own = [_quad("headlightL", "head_light", 0.6, 1.95), _quad("headlightR", "head_light", -0.6, 1.95)]
     plan = lights.LampPlan.build(bowls + covers + own + TAILS, _Place(), 0.0)
     assert [lit(s) for s in bowls] == [None, None]
-
-
-def test_lexan_head_covers_are_glass_covers():
-    # Race cars name their head lamp covers lexanLHL/RHL, Forza's glassLHL/RHL (#439): a car
-    # with only cover glass there lights it as the head lamps, as MIT_HKS_06 does its covers.
-    covers = [_quad("lexanLHL", "glass", 0.6, 2.0), _quad("lexanRHL", "glass", -0.6, 2.0)]
-    assert _heads(covers + TAILS) == [("L", True), ("R", True)]
 
 
 def test_rear_lamps_short_of_rear_entries_stay_at_the_rear():
@@ -354,141 +221,6 @@ def test_tailside_lamps_brake():
     car = [_quad("taillightL", "lindtailside", 0.6, -2.0), _quad("taillightR", "rindtailside", -0.6, -2.0)]
     got = _assigned(car, 8)
     assert got[(lights.BRAKE_IND, "L", False)] == 0x19 and got[(lights.BRAKE_IND, "R", False)] == 0x1A, got
-
-
-def test_clear_cover_lights_only_with_a_lamp_behind_it():
-    # VW_GTIVR6_98 (issue #174): bumperFa's clear covers lie over reflectors with no lamp of
-    # their own, 0.3 m from the head lamp. They used to light with the nearest lamp (the head
-    # lamp); now only a lamp behind a cover lights it. The head lamp's own lens still does,
-    # and so does a rear reflector cup of the tail lamp's section beside its bulb.
-    head = [_quad("headlightL", "head_light", 0.6, 1.95), _quad("headlightR", "head_light", -0.6, 1.95)]
-    lens = [_quad("glassLHL", "detail_glass_clear", 0.6, 2.0), _quad("glassRHL", "detail_glass_clear", -0.6, 2.0)]
-    fog = [_quad("bumperFa", "detail_glass_clear", 0.35, 2.1), _quad("fogL", "textured_reflector", 0.35, 2.05)]
-    cup = _quad("taillightL", "reflector", 0.85, -1.95)
-    got = _functions(head + lens + fog + TAILS + [cup], {})
-    assert got["glassLHL"] == got["glassRHL"] == lights.HEAD, got
-    assert got["bumperFa"] is None, got
-    assert got["taillightL"] == lights.TAIL, got
-
-
-def _seen_functions(sections, seen: dict) -> dict:
-    """{section name: [function of each triangle's lamp]} with the drawn texel class per section
-    name (LampPlan.build `seen`)."""
-    by_sub = {id(sub): seen.get(sec.name, "white") for sec in sections for sub in sec.subsections}
-    plan = lights.LampPlan.build(sections, _Place(), 0.0, seen=lambda _sec, sub, _tri: by_sub[id(sub)])
-    out = {}
-    for sec in sections:
-        for sub in sec.subsections:
-            keys = [plan.tri_lamp.get((id(sub), k)) for k in range(len(list(sub.triangles())))]
-            out[sec.name] = [key[0] if key else None for key in keys]
-    return out
-
-
-def test_red_drawn_reverse_and_indicator_brake():
-    # Issue #103: Forza draws some reverse and indicator bulbs on red texels. Lit as reverse and
-    # amber indicator lamps they lit white or amber when reversing or indicating and never braked.
-    car = [
-        _quad("revL", "reverse_light", 0.4, -2.0),
-        _quad("revR", "reverse_light", -0.4, -2.0),
-        _quad("indL", "indicator_left", 0.8, -2.0),
-        _quad("indR", "indicator_right", -0.8, -2.0),
-    ] + TAILS
-    got = _seen_functions(car, {"revL": "red", "indL": "red", "indR": "red"})
-    assert got["revL"] == [lights.TAIL] * 2 and got["revR"] == [lights.REVERSE] * 2, got
-    # a rear indicator side drawn red brakes and indicates (vanilla's US-style 0x19/0x1A)
-    assert got["indL"] == got["indR"] == [lights.BRAKE_IND] * 2, got
-    # white and amber ones keep their technique
-    got = _seen_functions(car, {"indL": "amber"})
-    assert got["revL"] == [lights.REVERSE] * 2 and got["indL"] == [lights.INDICATOR] * 2, got
-    # without the drawn texels nothing changes
-    plan = lights.LampPlan.build(car, _Place(), 0.0)
-    assert {l.function for l in plan.lamps.values()} == {lights.REVERSE, lights.INDICATOR, lights.TAIL}
-
-
-def test_lights_gls_indicator_and_reverse_keep_shadowed_rib_triangles():
-    # FH1 BMW_M3E30_91 / HON_CRXsi_91 / PEU_205T16_84: explicit outer lamp-glass techniques
-    # (lights_gls_indicator_*, lights_gls_reverse_light) emit only IndicatorLightColor /
-    # ReverseLightColor in Forza. Shadowed-orange rib or seam triangles classified "red" by
-    # seen_sampler must stay on their indicator/reverse lamp, while 100%-red US-spec indicators
-    # (VW_Beetle_04) still promote to BRAKE_IND.
-    car = [
-        _strip("glassLTL_ind", "lights_gls_indicator_left", 0.7, -2.0, 4),
-        _strip("glassLTL_rev", "lights_gls_reverse_light", 0.35, -2.0, 4),
-        _quad("glassRTL_us", "lights_gls_indicator_right", -0.7, -2.0),
-    ] + TAILS
-
-    def seen(sec, _sub, tri):
-        if sec.name == "glassLTL_ind":
-            return "red" if tri[0] == 0 else "amber"
-        if sec.name == "glassLTL_rev":
-            return "red" if tri[0] == 0 else "white"
-        if sec.name == "glassRTL_us":
-            return "red"
-        return "red"
-
-    plan = lights.LampPlan.build(car, _Place(), 0.0, seen=seen)
-    by_sec = {
-        sec.name: [
-            plan.tri_lamp.get((id(sec.subsections[0]), k), (None,))[0]
-            for k in range(len(sec.subsections[0].triangles()))
-        ]
-        for sec in car
-    }
-    assert set(by_sec["glassLTL_ind"]) == {lights.INDICATOR}, by_sec
-    assert set(by_sec["glassLTL_rev"]) == {lights.REVERSE}, by_sec
-    assert set(by_sec["glassRTL_us"]) == {lights.BRAKE_IND}, by_sec
-
-
-def test_white_lens_over_a_red_drawn_reverse_bulb_stays_reverse():
-    # HON_IntegraMugen_02, VW_GolfR_10: the reverse bulbs are drawn red behind a clear lens drawn
-    # white. The lens lights with the reverse lamp behind it; only the bulb moves to the tail lamp.
-    car = [
-        _quad("glassLTL", "detail_glass_clear", 0.4, -2.05),
-        _quad("revL", "reverse_light", 0.4, -2.0),
-        _quad("tailL", "tail_light", 0.65, -2.0),
-    ]
-    got = _seen_functions(car, {"revL": "red"})
-    assert got["glassLTL"] == [lights.REVERSE] * 2 and got["revL"] == [lights.TAIL] * 2, got
-    got = _seen_functions(car, {"revL": "red", "glassLTL": "red"})
-    assert got["glassLTL"] == [lights.TAIL] * 2, got
-
-
-def test_red_reflector_round_a_reverse_bulb_lights_with_the_tail_lamp():
-    # MER_S65AMG_12, KOE_Agera_11 (issue #103): a red reflector bowl round the reverse bulb lit as
-    # the reverse lamp (it is inside the bowl's outline). On red texels it lights with the red
-    # lamp nearest it; a white one stays the reverse lamp's, and with no red lamp near it
-    # stays unlit rather than light white on reverse.
-    bowl = _strip("taillightL", "textured_reflector", 0.6, -2.02, 4)  # x 0.4 to 0.8
-    rev = _quad("revL", "reverse_light", 0.5, -2.0)
-    tail = _quad("tailL", "tail_light", 0.75, -2.0)
-    assert _seen_functions([bowl, rev, tail], {})["taillightL"][0] == lights.REVERSE
-    got = _seen_functions([bowl, rev, tail], {"taillightL": "red"})["taillightL"]
-    assert set(got) == {lights.TAIL}, got
-    got = _seen_functions([bowl, rev, _quad("tailL", "tail_light", 1.5, -2.0)], {"taillightL": "red"})
-    assert set(got["taillightL"]) == {None}, got
-
-
-def test_lenses_keep_the_lamp_they_lie_over():
-    # LAM_Countach_88: amber lenses over indicator bulbs drawn red stay amber indicators (the side
-    # isn't mostly red once its lenses count); a red lens over a red-drawn indicator bulb is a red
-    # indicator that brakes too, lens and bulb (vanilla's US-style 0x19/0x1A).
-    car = [
-        _quad("glassLTL", "detail_glass_clear", 0.8, -2.05),
-        _quad("indL", "indicator_left", 0.8, -2.0),
-        _quad("indR", "indicator_right", -0.8, -2.0),
-    ] + TAILS
-    got = _seen_functions(car, {"glassLTL": "amber", "indL": "red"})
-    assert got["glassLTL"] == [lights.INDICATOR] * 2, got
-    got = _seen_functions(car, {"glassLTL": "red", "indL": "red"})
-    assert got["glassLTL"] == got["indL"] == [lights.BRAKE_IND] * 2, got
-    # PON_TransAm_02: a white lens over a red reflector round the reverse bulb: the reflector
-    # moves to the tail lamp, the lens stays the reverse lamp's
-    bowl = _strip("taillightL", "textured_reflector", 0.6, -2.02, 4)
-    lens = _strip("glassLTL", "detail_glass_clear", 0.6, -2.06, 4)
-    rev = _quad("revL", "reverse_light", 0.5, -2.0)
-    tail = _quad("tailL", "tail_light", 0.75, -2.0)
-    got = _seen_functions([lens, bowl, rev, tail], {"taillightL": "red"})
-    assert set(got["taillightL"]) == {lights.TAIL} and lights.REVERSE in got["glassLTL"], got
 
 
 def test_reverse_lamps_take_an_entry_a_tail_pair_frees():
@@ -516,10 +248,8 @@ def test_reverse_lamps_take_an_entry_a_tail_pair_frees():
 
 
 def test_head_lamp_technique_at_the_rear_is_no_head_lamp():
-    # Issue #264: a head lamp technique behind the wheelbase midpoint (the 510's coarse LOD 2 tail
-    # lamps, the A4 Avant's `fullbeam` tail bulbs) was a rear head lamp that took a rear entry
-    # and lit white with the head lamps. It lights with the tail lamp it lies over; one with no
-    # lamp behind it or in its section (the Mini 65's plate lamp on its boot) stays unlit.
+    # Issue #264: a head lamp technique behind the wheelbase midpoint (the Mini 65's boot plate
+    # lamp, rear `fullbeam`) is never planned as a rear head lamp.
     heads = [_quad("headlightL", "head_light", 0.6, 2.0), _quad("headlightR", "head_light", -0.6, 2.0)]
     tails = [_quad("taillightL", "tail_light", 0.6, -1.95), _quad("taillightR", "tail_light", -0.6, -1.95)]
     bulbs = [_quad("taillightL", "fullbeam", 0.6, -2.0), _quad("taillightR", "fullbeam", -0.6, -2.0)]
@@ -529,29 +259,9 @@ def test_head_lamp_technique_at_the_rear_is_no_head_lamp():
         (lights.HEAD, True),
         (lights.HEAD, True),
     ]
-    got = _functions(heads + tails + bulbs + [plate], {})
-    assert got["trunk"] is None, got
+    assert (id(plate.subsections[0]), 0) not in plan.tri_lamp
     for sec in bulbs:
-        keys = {plan.tri_lamp.get((id(sec.subsections[0]), k)) for k in range(2)}
-        assert {k[0] for k in keys} == {lights.TAIL}, keys
-
-
-def test_a_lamp_the_red_move_empties_takes_no_entry():
-    # Issue #264: reverse lamps whose triangles are all drawn red move to the tail lamp (#103) and
-    # held their entries empty (the BMW M3 E30's, Audi RS6's and Peugeot 207s'); left free, the
-    # entries go to lamps that light.
-    from dsfforza.formats import upvh as uv
-
-    car = [_quad("revL", "reverse_light", 0.4, -2.0), _quad("revR", "reverse_light", -0.4, -2.0)] + TAILS
-    by_sub = {id(sub): "red" for sec in car for sub in sec.subsections}
-    parse, uv.parse = uv.parse, lambda _data: _Upvh(4, [(0.6, -2.0), (-0.6, -2.0), (0.4, -2.0), (-0.4, -2.0)])
-    try:
-        plan = lights.LampPlan.build(car, _Place(), 0.0, seen=lambda _sec, sub, _tri: by_sub[id(sub)]).assign(b"")
-    finally:
-        uv.parse = parse
-    reverse = [l for l in plan.lamps.values() if l.function == lights.REVERSE]
-    assert reverse and all(l.light_id is None for l in reverse), [(l.side, l.light_id) for l in reverse]
-    assert sum(1 for _, _, lamp in plan.slots if lamp is not None) == 2
+        assert (id(sec.subsections[0]), 0) not in plan.tri_lamp
 
 
 def test_a_lamp_on_a_day_lit_head_lamps_entry_glows_by_day():
@@ -619,41 +329,11 @@ def test_a_bar_joining_the_side_tails_is_a_left_and_a_right_tail():
     assert sides == {(lights.TAIL, "L"), (lights.TAIL, "R")}, sides
 
 
-def test_a_clear_lens_bar_joining_the_head_lamps_is_split_without_a_head_technique():
-    # A car with no head lamp technique takes its front clear lenses as head lamps (#430, #539).
-    # A lens bar across the car that reaches the side lenses is those lamps joined, as
-    # for the planned lamps, so its triangles take their side.
-    lenses = [_quad("glassLHL", "detail_glass_clear", 0.6, 2.0), _quad("glassRHL", "detail_glass_clear", -0.6, 2.0)]
-    bar = _box("bumperFa", "detail_glass_clear", -0.65, 0.65, 0.42, 0.62, 2.0)
-    plan = lights.LampPlan.build(lenses + [bar] + TAILS, _Place(), 0.0)
-    sides = {plan.tri_lamp[(id(bar.subsections[0]), k)][:2] for k in range(2)}
-    assert sides == {(lights.HEAD, "L"), (lights.HEAD, "R")}, sides
-
-
-def test_fh1_reflector_keeps_the_lamp_of_its_unit_after_the_stop_split():
-    # #558: a rear reflector lights with the nearest lamp inside its outline, by lamp unit. The
-    # MC12 Corsa's reflector surrounds an indicator bulb; the tail lamp beside it is a large
-    # `tail_light` (now a stop lamp) and a small `taillight2S` near the reflector. Before #559 the
-    # tail lamp's centre lay far off and the reflector lit with the indicator; with the stop split,
-    # the small running part's own centre came nearer and the reflector glowed while rolling. By
-    # unit it keeps the indicator.
-    reflector = _box("taillightR", "textured_reflector", -0.80, -0.50, 0.50, 0.70, -2.05)
-    bulb = _box("taillightR2", "indicator_right", -0.70, -0.66, 0.55, 0.59, -2.02)
-    running = _box("taillightR3", "taillight2S", -0.56, -0.52, 0.66, 0.68, -2.02)
-    stop = _box("taillightR4", "tail_light", -0.95, -0.55, 0.30, 0.68, -2.02)
-    left = _box("taillightL", "tail_light", 0.55, 0.95, 0.30, 0.68, -2.02)
-    plan = lights.LampPlan.build([reflector, bulb, running, stop, left], _Place(), 0.0, fh1=True)
-    got = {plan.tri_lamp[(id(reflector.subsections[0]), k)][0] for k in range(2)}
-    assert got == {lights.INDICATOR}, got
-
-
 def test_fh1_brake_only_tail_lamps_are_stop_lamps():
     # #422 item 3, #430: on FH1 cars, Forza's lamp states decide. `tail_light` glows only when
     # braking (BrakeColor x brake), so its pieces are stop lamps (0x02) at the centre and the sides
-    # alike; `taillightst` and `taillight2S` glow while running and stay tail lamps (0x18). A red
-    # lens takes the state of the lamp behind it (the Charger SRT8 12: a ring of `taillightst`
-    # under a red lens, the high stop `tail_light`; the RUF Yellowbird: a red lens bar over
-    # `taillight2S`).
+    # alike; `taillightst` and `taillight2S` glow while running and stay tail lamps (0x18).
+    # Passive `detail_glass_red` covers stay out of `tri_lamp`.
     stop = _box("trunk", "tail_light", -0.12, 0.12, 0.88, 0.91, -2.2)
     side = _box("taillightL", "tail_light", 0.57, 0.76, 0.69, 0.78, -2.2)
     running = _box("taillightR", "taillight2S", -0.78, -0.57, 0.67, 0.80, -2.2)
@@ -661,41 +341,21 @@ def test_fh1_brake_only_tail_lamps_are_stop_lamps():
     over_running = _box("glassRTL", "detail_glass_red", -0.79, -0.56, 0.66, 0.81, -2.21)
     car = [stop, side, running, over_stop, over_running]
     plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True)
-    got = {s.name: _lamp_of(plan, s)[:2] for s in car}
+    got = {s.name: (_lamp_of(plan, s)[:2] if _lamp_of(plan, s) else None) for s in car}
     assert got == {
         "trunk": (lights.BRAKE, "C"),
         "taillightL": (lights.BRAKE, "L"),
         "taillightR": (lights.TAIL, "R"),
-        "glassLTL": (lights.BRAKE, "L"),
-        "glassRTL": (lights.TAIL, "R"),
+        "glassLTL": None,
+        "glassRTL": None,
     }, got
     types = {plan.lamps[_lamp_of(plan, s)].type for s in (stop, side)}
     assert types == {0x02}, types
-    # FM4 cars (and FH1 cars planned as before) keep the height rule: the side tail_light pieces stay
-    # tail lamps, the centre one 0.1 m above them is the high stop lamp (#512).
+    # FM4 cars keep the height rule: the side tail_light pieces stay tail lamps, the centre one
+    # 0.1 m above them is the high stop lamp (#512).
     plan = lights.LampPlan.build(car, _Place(), 0.0)
-    got = {s.name: _lamp_of(plan, s)[0] for s in car}
-    assert got["taillightL"] == got["glassLTL"] == lights.TAIL and got["trunk"] == lights.BRAKE, got
-
-
-def test_fh1_wide_lens_over_a_small_stop_strip_is_a_stop_lamp():
-    # The CTS-V coupe 11's stop bar: a wide red lens over a narrow `tail_light` strip. A Forza lens
-    # has no glow of its own, so the whole lens piece takes the state of the lamp behind it, the
-    # triangles over no lamp included.
-    strip = _box("trunk", "tail_light", -0.15, 0.05, 0.94, 0.96, -2.2)  # under one lens triangle
-    lens = _box("trunk2", "detail_glass_red", -0.30, 0.30, 0.93, 0.99, -2.21)
-    plan = lights.LampPlan.build([strip, lens] + TAILS, _Place(), 0.0, fh1=True)
-    got = {plan.tri_lamp[(id(lens.subsections[0]), k)][0] for k in range(2)}
-    assert got == {lights.BRAKE}, got
-
-
-def test_fh1_red_lens_over_a_white_brake_bulb_is_a_stop_lamp():
-    # `white_brake` is already a stop lamp (BRAKE). A red lens over it inherits its
-    # brake-only state, like a lens over `tail_light` (#559).
-    bulb = _box("trunk", "white_brake", -0.10, 0.10, 0.90, 0.96, -2.2)
-    lens = _box("trunk2", "detail_glass_red", -0.10, 0.10, 0.90, 0.96, -2.21)
-    plan = lights.LampPlan.build([bulb, lens] + TAILS, _Place(), 0.0, fh1=True)
-    assert {plan.tri_lamp[(id(lens.subsections[0]), k)][0] for k in range(2)} == {lights.BRAKE}
+    assert _lamp_of(plan, side)[0] == lights.TAIL and _lamp_of(plan, stop)[0] == lights.BRAKE
+    assert _lamp_of(plan, over_stop) is None
 
 
 def test_centre_entries_are_those_on_the_centre_line():
@@ -717,28 +377,6 @@ def test_centre_entries_are_those_on_the_centre_line():
     ], got
 
 
-def test_head_lamp_glows_in_the_colour_its_lens_passes():
-    # #416: a Forza lens multiplies the light behind it by its filter, so a white head lamp behind
-    # the Viper GTS-R #126's selective-yellow lexan (filter 0.85, 0.78, 0.03) glows yellow: the
-    # colour table's entry 11 (1, 0.92, 0), where DSF drew it white (8). The Panoz Esperante #51's
-    # amber lexan (0.36, 0.24, 0): entry 10 (1, 0.64, 0). Behind a clear lens or none: unchanged.
-    assert lights.glow_colour(lights.WHITE, (0.847, 0.777, 0.033)) == 11
-    assert lights.glow_colour(lights.WHITE, (0.355, 0.24, 0.0)) == 10
-    assert lights.glow_colour(lights.WHITE, (0.73, 0.74, 0.73)) == lights.WHITE
-    assert lights.glow_colour(lights.WHITE, (1.0, 1.0, 1.0)) == lights.WHITE
-    assert lights.glow_colour(lights.XENON, (1.0, 1.0, 1.0)) == lights.XENON
-    cars = [_quad("headlightL", "head_light", 0.6, 2.0), _quad("headlightR", "head_light", -0.6, 2.0)] + TAILS
-    plan = lights.LampPlan.build(cars, _Place(), 0.0)
-    for lamp in plan.lamps.values():
-        lamp.light_id = 1  # as if assigned
-    n = {k[1]: list(plan.lamps).index(k) for k in plan.lamps if k[0] == lights.HEAD}
-    sub = cars[0].subsections[0]
-    assert plan.front_head_lamp(sub, 0) == n["L"]
-    changed = plan.tint_heads({n["L"]: (0.847, 0.777, 0.033), n["R"]: (1.0, 1.0, 1.0)})
-    assert list(changed.values()) == [(lights.WHITE, 11)], changed
-    assert plan.lamps[list(plan.lamps)[n["L"]]].flags >> 16 & 0xFF == 11
-
-
 # --- texel_sampler batched lookup equivalence --------------------------------------------
 
 _SAMPLER_SIZE = 64
@@ -757,7 +395,7 @@ class _SamplerAtlases:
         return self.lights
 
 
-def _sampler_reference(atlases, reduce=None):
+def _sampler_reference(atlases):
     """The original texel_sampler: every triangle's texels looked up on its own."""
     images, materials = {}, {}
 
@@ -778,8 +416,6 @@ def _sampler_reference(atlases, reduce=None):
         texels = trim_art.triangle_texels(image, [(u * w, v * h) for u, v in uvs])
         if not len(texels):
             return None
-        if reduce is not None:
-            return reduce(texels)
         return tuple(float(c) for c in texels.mean(0))
 
     return sample
@@ -809,22 +445,16 @@ def test_sampler_matches_one_triangle_at_a_time():
             )
             for k in range(6)
         ]
-        for got, want in (
-            (lights.texel_sampler(atlases), _sampler_reference(atlases)),
-            (lights.seen_sampler(atlases), _sampler_reference(atlases, lights._seen)),
-            (
-                lights.texel_sampler(atlases, lambda t: int(t[:, 3].max())),
-                _sampler_reference(atlases, lambda t: int(t[:, 3].max())),
-            ),
-        ):
-            for section in sections:
-                sub = section.subsections[0]
-                tris = sub.triangles()
-                for k in rng.permutation(len(tris)):
-                    assert got(section, sub, tris[k]) == want(section, sub, tris[k]), case
-                    asked += 1
-                other = [int(i) for i in rng.integers(0, 12, 3)]
-                assert got(section, sub, other) == want(section, sub, other)
+        got = lights.texel_sampler(atlases)
+        want = _sampler_reference(atlases)
+        for section in sections:
+            sub = section.subsections[0]
+            tris = sub.triangles()
+            for k in rng.permutation(len(tris)):
+                assert got(section, sub, tris[k]) == want(section, sub, tris[k]), case
+                asked += 1
+            other = [int(i) for i in rng.integers(0, 12, 3)]
+            assert got(section, sub, other) == want(section, sub, other)
     assert asked > 1000
 
 
@@ -857,10 +487,10 @@ def test_bind_native_optics_does_not_slice_straddling_covers():
 
 
 def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
-    # BMW M635CSi 84 / BMW E36 M3 97 / AMC Pacer 77: amber corner reflectors (even with alpha=0)
-    # and reflectors behind amber textured covers (lights_glass / lights_gls_noemit) must NOT be
-    # promoted to white headlights by _bare_head_units, while white bowls behind untextured plain
-    # glass (Mustang GT 05 — even when plain glass UVs land on red Lights texels) stay headlights.
+    # Amber corner reflectors (even with alpha=0) and reflectors behind amber textured covers
+    # (lights_glass / lights_gls_noemit) must NOT be promoted to white headlights by
+    # _bare_head_units, while white bowls behind untextured plain glass (even when plain glass UVs
+    # land on red Lights texels) stay headlights on bare-headlight FM4 LODs.
     def _sec(name: str, subs: list[tuple[str, float, float]]) -> carbin.Section:
         verts: list[carbin.Vertex] = []
         sub_objs: list[carbin.SubSection] = []
@@ -875,36 +505,25 @@ def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
             )
         return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=sub_objs)
 
-    # Case 1: M635CSi-like — main head_light at x=±0.4, amber corner reflector (a=0) + orange lights_glass at x=±0.72
+    # Case 1: amber corner reflector (a=0) + orange lights_glass at x=±0.72 skipped by _bare_head_units
     m635 = [
-        _sec("headlightL", [("head_light", 0.40, 2.00), ("reflector", 0.72, 1.98), ("lights_glass", 0.72, 2.02)]),
-        _sec("headlightR", [("head_light", -0.40, 2.00), ("reflector", -0.72, 1.98), ("lights_glass", -0.72, 2.02)]),
+        _sec("headlightL", [("reflector", 0.72, 1.98), ("lights_glass", 0.72, 2.02)]),
+        _sec("headlightR", [("reflector", -0.72, 1.98), ("lights_glass", -0.72, 2.02)]),
     ] + TAILS
     tex_m635 = {}
     for s in m635[:2]:
-        tex_m635[id(s.subsections[0])] = (140, 140, 140, 0)
-        tex_m635[id(s.subsections[1])] = (202, 107, 31, 0)  # amber reflector with alpha=0
-        tex_m635[id(s.subsections[2])] = (156, 63, 5, 216)  # orange lights_glass cover
-    plan = lights.LampPlan.build(m635, _Place(), 0.0, texel=lambda _s, u, _t: tex_m635.get(id(u)))
-    head_subs = {id(s.subsections[0]) for s in m635[:2]}
-    assigned_subs = {sid for (sid, _k), key in plan.tri_lamp.items() if key[0] == lights.HEAD}
-    assert assigned_subs == head_subs, assigned_subs
+        tex_m635[id(s.subsections[0])] = (202, 107, 31, 0)  # amber reflector with alpha=0
+        tex_m635[id(s.subsections[1])] = (156, 63, 5, 216)  # orange lights_glass cover
+    got_m635 = lights._bare_head_units(m635, _Place(), 0.0, [], texel=lambda _s, u, _t: tex_m635.get(id(u)))
+    assert got_m635 == [], got_m635
 
-    # Case 2: E36-like — clear lights_glass cover over an amber body/reflector with a silver rim triangle
+    # Case 2: clear lights_glass cover over an amber body/reflector with a silver rim triangle
     e36 = [
         _sec("glassLHL", [("lights_glass", 0.72, 2.02)]),
         _sec("glassRHL", [("lights_glass", -0.72, 2.02)]),
-        _sec(
-            "body",
-            [
-                ("head_light", 0.45, 2.00),
-                ("head_light", -0.45, 2.00),
-                ("reflector", 0.72, 1.98),
-                ("reflector", -0.72, 1.98),
-            ],
-        ),
+        _sec("body", [("reflector", 0.72, 1.98), ("reflector", -0.72, 1.98)]),
     ] + TAILS
-    e36_refl_l, e36_refl_r = e36[2].subsections[2], e36[2].subsections[3]
+    e36_refl_l, e36_refl_r = e36[2].subsections[0], e36[2].subsections[1]
 
     def _tex_e36(_s, u, tri):
         if u in (e36[0].subsections[0], e36[1].subsections[0]):
@@ -916,14 +535,13 @@ def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
 
     plan_e36 = lights.LampPlan.build(e36, _Place(), 0.0, texel=_tex_e36)
     e36_head_subs = {sid for (sid, _k), key in plan_e36.tri_lamp.items() if key[0] == lights.HEAD}
-    assert e36_head_subs == {id(e36[2].subsections[0]), id(e36[2].subsections[1])}, e36_head_subs
+    assert e36_head_subs == set(), e36_head_subs
 
-    # Case 3: Mustang GT 05-like — white textured_reflector behind untextured plain glass whose UVs hit red texels
+    # Case 3: white textured_reflector behind untextured plain glass whose UVs hit red texels
     stang = [
         _sec("headlightL", [("glass", 0.65, 2.05)]),
         _sec("headlightR", [("glass", -0.65, 2.05)]),
         _sec("body", [("textured_reflector", 0.65, 2.00), ("textured_reflector", -0.65, 2.00)]),
-        _sec("bumperFa", [("head_light", 0.65, 1.60), ("head_light", -0.65, 1.60)]),
     ] + TAILS
     tex_stang = {
         id(stang[0].subsections[0]): (165, 22, 20, 190),  # plain glass UVs on red texels must NOT skip
@@ -933,12 +551,12 @@ def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
     }
     plan_stang = lights.LampPlan.build(stang, _Place(), 0.0, texel=lambda _s, u, _t: tex_stang.get(id(u)))
     stang_head_subs = {sid for (sid, _k), key in plan_stang.tri_lamp.items() if key[0] == lights.HEAD}
-    assert id(stang[2].subsections[0]) in stang_head_subs and id(stang[2].subsections[1]) in stang_head_subs
+    assert stang_head_subs == {id(stang[2].subsections[0]), id(stang[2].subsections[1])}, stang_head_subs
 
 
-def test_native_optics_passive_layers_never_steal_slots_or_fallback():
-    """Stage 3: under native_optics=True, passive detail_glass_*, lights_glass, glass,
-    textured_reflector, and reflector never create emitting lamps or fallback_lenses (#563, #275)."""
+def test_native_optics_passive_layers_never_steal_slots():
+    """Passive detail_glass_*, lights_glass, glass, textured_reflector, and reflector never
+    create emitting lamps or steal UPVH slots (#563, #275)."""
     from dsfforza.formats import upvh as uv
 
     # NIS_GTR_12 (#563): red lens over rear fogred must stay passive, fogred stays FOG (0x0C).
@@ -960,19 +578,10 @@ def test_native_optics_passive_layers_never_steal_slots_or_fallback():
     places = [(0.6, 2.0), (-0.6, 2.0), (0.6, -2.0), (-0.6, -2.0), (0.4, -2.0), (0.0, -2.0)]
     parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places), places)
     try:
-        plan = lights.LampPlan.build(
-            car,
-            _Place(),
-            0.0,
-            native,
-            fh1=True,
-            native_lenses=native,
-            native_optics=True,
-        ).assign(b"")
+        plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True, native_lenses=native).assign(b"")
     finally:
         uv.parse = parse
 
-    assert plan.fallback_lenses == set()
     # No fake INDICATOR from front detail_glass_amber, no fake TAIL from rear fog detail_glass_red.
     fns = {l.function for l in plan.lamps.values()}
     assert lights.INDICATOR not in fns, fns
@@ -990,7 +599,7 @@ def test_native_optics_passive_layers_never_steal_slots_or_fallback():
 
 
 def test_fh1_emitting_techniques_ground_truth():
-    """Stage 3: FH1 linred/rinred -> red INDICATOR (0x04/0x05), slin*orange -> DRL_IND (0x14/0x15),
+    """FH1 linred/rinred -> red INDICATOR (0x04/0x05), slin*orange -> DRL_IND (0x14/0x15),
     fullbeam skipped, and FH1 head_light skipped when an FH1 head emitter exists."""
     car = [
         _quad("headL", "oldhead", 0.6, 2.0),
@@ -1004,7 +613,7 @@ def test_fh1_emitting_techniques_ground_truth():
         _quad("indL", "linred", 0.7, -2.0),
         _quad("indR", "rinred", -0.7, -2.0),
     ]
-    plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True, native_optics=True)
+    plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True)
     # fullbeam and FH1 head_light alongside oldhead create no lamps.
     assert (id(car[2].subsections[0]), 0) not in plan.tri_lamp
     assert (id(car[3].subsections[0]), 0) not in plan.tri_lamp
@@ -1020,29 +629,23 @@ def test_fh1_emitting_techniques_ground_truth():
     assert (slin_r.function, slin_r.type, slin_r.colour) == (lights.DRL_IND, 0x15, lights.AMBER)
     # An FH1 car with head_light and NO FH1 head emitter still keeps head_light.
     hl_only = [_quad("headL", "head_light", 0.6, 2.0)] + TAILS
-    plan_hl = lights.LampPlan.build(hl_only, _Place(), 0.0, fh1=True, native_optics=True)
+    plan_hl = lights.LampPlan.build(hl_only, _Place(), 0.0, fh1=True)
     assert plan_hl.tri_lamp[(id(hl_only[0].subsections[0]), 0)][0] == lights.HEAD
 
 
-def test_native_optics_seen_red_never_strips_real_emitters():
-    """Stage 3: under native_optics=True, legacy seen='red' must never strip real Forza
-    reverse_light or indicator_left/right onto TAIL (PEU_207RC_07, BMW_Z8_00, NIS_Versa_09)."""
+def test_real_emitters_never_reclassified_by_red_texels():
+    """Real Forza reverse_light and indicator_left/right keep their emitting technique even on red
+    texels (PEU_207RC_07, BMW_Z8_00, NIS_Versa_09)."""
     rev = _quad("revL", "reverse_light", 0.4, -2.0)
     ind = _quad("indL", "indicator_left", 0.7, -2.0)
     car = [rev, ind] + TAILS
-    plan = lights.LampPlan.build(
-        car,
-        _Place(),
-        0.0,
-        seen=lambda _s, _u, _t: "red",
-        native_optics=True,
-    )
+    plan = lights.LampPlan.build(car, _Place(), 0.0, texel=lambda _s, _u, _t: RED_TEXEL)
     assert plan.tri_lamp[(id(rev.subsections[0]), 0)][0] == lights.REVERSE
     assert plan.tri_lamp[(id(ind.subsections[0]), 0)][0] == lights.INDICATOR
 
 
 def test_brake_ind_priority_and_cross_end_pair_entry_rescue():
-    """Stage 3: BRAKE_IND pairs TAIL L+R and uses spare opposite-end slots instead of degrading
+    """BRAKE_IND pairs TAIL L+R and uses spare opposite-end slots instead of degrading
     to 0x18 (CHE_CorvetteStingray_67 on host 161), and 8-slot hosts with 9 real functions
     merge SIDELESS pairs (including BRAKE C+L and last-resort HEAD L+R: MAZ_Miata_94, BMW_2002Turbo_73)."""
     from dsfforza.formats import upvh as uv
@@ -1060,7 +663,7 @@ def test_brake_ind_priority_and_cross_end_pair_entry_rescue():
     places_161 = [(0.6, -2.0), (-0.6, -2.0)] + [(0.6, 2.0), (-0.6, 2.0)] * 3
     parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places_161), places_161)
     try:
-        plan_c = lights.LampPlan.build(corv, _Place(), 0.0, fh1=True, native_optics=True).assign(b"")
+        plan_c = lights.LampPlan.build(corv, _Place(), 0.0, fh1=True).assign(b"")
     finally:
         uv.parse = parse
     slot_types = {lid: lp.type for _, lid, lp in plan_c.slots if lp is not None}
@@ -1096,7 +699,7 @@ def test_brake_ind_priority_and_cross_end_pair_entry_rescue():
     ]
     parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places_126), places_126)
     try:
-        plan_m = lights.LampPlan.build(miata, _Place(), 0.0, fh1=True, native_optics=True).assign(b"")
+        plan_m = lights.LampPlan.build(miata, _Place(), 0.0, fh1=True).assign(b"")
     finally:
         uv.parse = parse
     assert plan_m.unlit == [], plan_m.unlit
@@ -1104,7 +707,7 @@ def test_brake_ind_priority_and_cross_end_pair_entry_rescue():
 
 
 def test_fm4_bare_headlight_promotion_per_lod_and_detail_glass_clear():
-    """Stage 3: FM4 bare-headlight promotion runs per LOD (POR_16_RSSpyder_08), sees
+    """FM4 bare-headlight promotion runs per LOD (POR_16_RSSpyder_08), sees
     detail_glass_clear covers (MER_CLKGTR_98), and never promotes passive glass (MIT_HKS_06)."""
 
     def _lod_quad(name: str, mat: str, x: float, z: float, lod: int) -> carbin.Section:
@@ -1124,7 +727,7 @@ def test_fm4_bare_headlight_promotion_per_lod_and_detail_glass_clear():
         _lod_quad("headlightL", "head_light", 0.6, 2.0, 3),
         _lod_quad("headlightR", "head_light", -0.6, 2.0, 3),
     ] + TAILS
-    plan_s = lights.LampPlan.build(spyder, _Place(), 0.0, fh1=False, native_optics=True)
+    plan_s = lights.LampPlan.build(spyder, _Place(), 0.0, fh1=False)
     assert (id(spyder[0].subsections[0]), 0) in plan_s.tri_lamp
     assert plan_s.tri_lamp[(id(spyder[0].subsections[0]), 0)][0] == lights.HEAD
     assert (id(spyder[2].subsections[0]), 0) in plan_s.tri_lamp
@@ -1136,20 +739,17 @@ def test_fm4_bare_headlight_promotion_per_lod_and_detail_glass_clear():
         _lod_quad("hooda", "textured_reflector", 0.6, 2.00, 1),
         _lod_quad("hooda", "textured_reflector", -0.6, 2.00, 1),
     ] + TAILS
-    plan_clk = lights.LampPlan.build(clk, _Place(), 0.0, fh1=False, native_optics=True)
+    plan_clk = lights.LampPlan.build(clk, _Place(), 0.0, fh1=False)
     assert plan_clk.tri_lamp[(id(clk[2].subsections[0]), 0)][0] == lights.HEAD
     assert plan_clk.tri_lamp[(id(clk[3].subsections[0]), 0)][0] == lights.HEAD
 
-    # MIT_HKS_06: headlightL/R glass over chrome (no reflector) stays passive with zero fallback.
+    # MIT_HKS_06: headlightL/R glass over chrome (no reflector) stays passive.
     hks = [_lod_quad("headlightL", "glass", 0.6, 2.0, 1), _lod_quad("headlightR", "glass", -0.6, 2.0, 1)] + TAILS
     plan_hks = lights.LampPlan.build(
         hks,
         _Place(),
         0.0,
-        frozenset({id(hks[0].subsections[0]), id(hks[1].subsections[0])}),
         fh1=False,
         native_lenses=frozenset({id(hks[0].subsections[0]), id(hks[1].subsections[0])}),
-        native_optics=True,
     )
     assert not any(l.function == lights.HEAD for l in plan_hks.lamps.values())
-    assert plan_hks.fallback_lenses == set()

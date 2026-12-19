@@ -36,21 +36,24 @@ class _Section:
         return self.vertices
 
 
-class RedLampSwatch(unittest.TestCase):
-    """A red lamp swatch keeps the cell plan() reserved for it once the car's
-    own red lamp curve exists (it used to be converted with the shared curve
-    in plan() and with the car's curve in triangle_uvs: KeyError on the FH1
-    BMW M5 and Lamborghini Gallardo)."""
+class LampSwatch(unittest.TestCase):
+    """A lamp swatch routed onto fm.LIGHTS_RAW keeps its reserved solid cell in triangle_uvs."""
 
     def setUp(self):
         size = 64
         lights = bytearray()
         for _ in range(size):
             for x in range(size):
-                lights += bytes((200, 20, 20, 4 * x))  # red lamp texels, glow mask rising along u
-        self.atlases = {fm.LIGHTS: (size, size, lights), fm.NODAMAGE: (16, 16, bytearray(16 * 16 * 4))}
+                lights += bytes((200, 20, 20, 4 * x))
+        self.atlases = {
+            fm.LIGHTS: (size, size, lights),
+            fm.LIGHTS_RAW: (size, size, bytearray(lights)),
+            fm.NODAMAGE: (16, 16, bytearray(16 * 16 * 4)),
+        }
 
     def test_swatch_cell_found(self):
+        from dsfforza.convert import lamp_shaders as ls
+
         atlases = self.atlases
 
         class FakeAtlases:
@@ -72,22 +75,14 @@ class RedLampSwatch(unittest.TestCase):
         with mock.patch.object(fm, "AtlasCache", FakeAtlases):
             t = dm.Texturing(Path())
             t.plan([section], {1})
-            self.assertIsNotNone(t._red_lamp_curve(), "the test needs the car's own red curve")
             self.assertEqual(t.material(section, swatch), dm.LIGHTS_MAT)
             uvs, key = t.triangle_uvs(section, swatch, 0, [corners[i].uv0 for i in (0, 1, 2)])
             self.assertIn(key, t.solids)
             self.assertEqual(uvs, [t.solid_uv(key)] * 3)
-            # The cell holds the colour the car's curve gives that texel.
-            texel = dm.matched_lamp_texel(200, 20, 20, 128, t._red_lamp_curve(), t._red_lens_scale())
+            lut = ls.PWL_TO_SRGB_LUT
+            texel = (int(lut[200]), int(lut[20]), int(lut[20]), 128)
             self.assertEqual(key, ("swatch",) + texel)
             self.assertEqual(t.solid_colours[key], texel)
-
-
-class MatchedLampAlpha(unittest.TestCase):
-    def test_curve_ends(self):
-        self.assertEqual(dm.matched_lamp_alpha(200, 20, 20, 0), 0)
-        self.assertEqual(dm.matched_lamp_alpha(255, 20, 20, 255), 255)
-        self.assertEqual(dm.matched_lamp_alpha(255, 255, 255, 255), 255)
 
 
 class TinyPane(unittest.TestCase):
