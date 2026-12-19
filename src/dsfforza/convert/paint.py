@@ -24,9 +24,9 @@ car's factory colours in the Forza game database (gamedb.slt Combo_Colors:
 Ordinal = Data_Car.Id, Sequence, Metallic, RGB), by the mapping of
 research/paint-re.md ("From a Forza colour to the palette"):
 
-- colours 2 and 3: the albedo whose median sunlit panel shows Forza's swatch on screen
-  (albedo_for, through the game's exposure, Reinhard curve and colour grade), one colour at
-  every angle as Forza's factory paint is;
+- colours 2 and 3: solve for the swatch on a median sunlit panel. At the limits of
+  this mapping, recover dark pigment from Forza or bound unoccluded diffuse light,
+  and use the live Fresnel mix for clearcoat transmission (paint-re.md section 8);
 - the clear coat: the reflection from Forza's FresnelScalar, the second specular from its
   metallic lobes (Shared.zip's Normal.xml and Metallic.xml layers).
 
@@ -440,7 +440,7 @@ def swatch_albedo(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
 # ShaderSettings (FH1 and FM4 alike; paint-re.md, "What a Forza colour draws with"):
 # Normal.xml for every colour, Metallic.xml over it when Combo_Colors.Metallic is 1.
 FORZA_BODY = {"PaintScale": 1.0, "SpecularAmount2": 0.0, "SpecularPower2": 4.0}
-FORZA_BODY |= {"SpecularAmount3": 0.0, "SpecularPower3": 2.0, "FresnelScalar": 0.9}
+FORZA_BODY |= {"SpecularAmount3": 0.0, "SpecularPower3": 2.0, "FresnelScalar": 0.9, "FresnelIndex": 1.55}
 FORZA_METALLIC_BODY = {"PaintScale": 0.5, "SpecularAmount2": 7.0, "SpecularPower2": 6.0}
 FORZA_METALLIC_BODY |= {"SpecularAmount3": 6.0, "SpecularPower3": 4.0}
 
@@ -586,23 +586,69 @@ def sheen_knee(a, la: float = LA_REF) -> float:
     return max(0.0, (1.0 + la + BLOOM_THRESHOLD - y_sun) / y_spec)
 
 
+def diffuse_peak(albedo) -> float:
+    """Maximum ClearDay Y601 of clean paint before the coat, at AO = PSSM = 1.
+
+    GPCH 26 c5, c11 and c12 (paint-re.md sections 2, 8 and tools/re/paint_model.py).
+    On the lit hemisphere Y = mid + N dot (sun * L + half * axis). The two axes
+    have positive dot product, so the maximising normal is on that hemisphere.
+    """
+    weights = REC601 * albedo
+    mid = weights @ (0.4541, 0.5171, 0.6)
+    half = weights @ (0.1474, 0.1702, 0.2)
+    sun = weights @ (3.0, 2.922901, 2.553755)
+    return float(mid + np.linalg.norm(sun * _DSF_SUN_DIR + half * _DSF_AMB_AXIS))
+
+
+def _limit_finish(colour: ForzaColour, body: dict, albedo: tuple) -> tuple | None:
+    """Recover the base and its live transmission only at the two limits of the
+    swatch inverse. A second angle-dependent colour needs a separate mix."""
+    scalar = body["FresnelScalar"]
+    index = body["FresnelIndex"]
+    if body.get("MetalScale") or body.get("TwoToneScale") or not 0 <= scalar <= 1 or index <= 0:
+        return None
+    f0 = ((index - 1) / (index + 1)) ** 2
+    peak = diffuse_peak(albedo)
+    ceiling = 1 + LA_REF + BLOOM_THRESHOLD
+    if peak > ceiling:
+        # The diffuse peak alone uses the entire pre-coat bright-pass budget.
+        base = np.asarray(albedo) * (ceiling / peak)
+        sheen_cap = 0.0
+    else:
+        # Below the grade's black point, keep the source pigment if inverting
+        # the grade would lose its linear RGB chroma even at normal incidence.
+        # Neutral black has zero chroma. See paint-re.md section 8.
+        swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
+        if swatch @ REC709 >= grade_lut()[0, 0, 0] @ REC709:
+            return None
+        base = np.asarray(body.get("PaintColor", swatch)[:3]) * body["PaintScale"]
+        if np.ptp(base) * (1 - scalar * f0) <= np.ptp(albedo):
+            return None
+        sheen_cap = sheen_knee(base)
+    # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
+    # and the decal shaders mix the two tints before lighting and broad sheen.
+    return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, sheen_cap
+
+
 def shade(colour: ForzaColour) -> dict:
-    """Palette parameters for one Forza colour: one albedo at every angle (colour 2 = colour 3
-    = albedo_for(swatch); the fresnel power and bias then change nothing and are the vanilla
-    flat entries' 10 / 0.01), or with a two-tone the facing mix as colour 2 (two_tone_power);
-    under Forza's clear coat (clear_coat), with its broad second specular bounded by ClearDay's
-    0CFF7616 bright-pass saturation ceiling (sheen_knee)."""
+    """Live DSF palette for one finish. Flat entries retain vanilla's inert 10 / 0.01
+    mix. Two-tone paint uses that mix for the flip, so it cannot also carry the coat."""
     body = body_settings(colour)
     c2 = c3 = swatch_albedo(tuple(colour.rgb))
     power, bias = 10.0, 0.01
     scale = min(float(body.get("TwoToneScale", 0.0)), 1.0)
-    if scale > 0 and "TwoToneColor" in body:
+    coat = clear_coat(body)
+    limited = _limit_finish(colour, body, c2)
+    if limited is not None:
+        c2, c3, power, bias, sheen_cap = limited
+    elif scale > 0 and "TwoToneColor" in body:
         swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)
         c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing)))
         power, bias = round(two_tone_power(body.get("TwoTonePower", 1.0), body.get("TwoToneBias", 0.0)), 3), 0.0
-    coat = clear_coat(body)
-    sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
+        sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
+    else:
+        sheen_cap = sheen_knee(c2)
     if coat["g_hSecondSpecularIntensity"] > sheen_cap:
         coat["g_hSecondSpecularIntensity"] = round(sheen_cap, 4)
     return {

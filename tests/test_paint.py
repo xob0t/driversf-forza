@@ -1,6 +1,4 @@
-"""Paint palettes for Forza colours (research/paint-re.md, "From a Forza colour to the
-palette"): one albedo at every angle that shows the swatch on the median sunlit panel, capped
-at the knee, under Forza's clear coat."""
+"""Live paint palettes, grade limits and Forza clearcoat (research/paint-re.md)."""
 
 from __future__ import annotations
 
@@ -79,6 +77,28 @@ class Albedo(unittest.TestCase):
 
 
 class ClearCoat(unittest.TestCase):
+    def test_flat_controls_keep_their_swatch_and_finish(self):
+        for colour in (BLACK, GREY, BLUE, paint.ForzaColour(7, (222,) * 3, False, "White")):
+            q = paint.shade(colour)
+            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(colour.rgb))
+            self.assertEqual(q["g_vec3TintColour3"], q["g_vec3TintColour2"])
+            self.assertEqual((q["g_fresnelpower"], q["g_fresnelbias"]), (10.0, 0.01))
+
+    def test_transmission_uses_finish_parameters(self):
+        body = {"FresnelIndex": 1.2, "FresnelScalar": 0.1}
+        entry = paint.shade(paint.ForzaColour(1, (255,) * 3, True, "White", body))
+        self.assertAlmostEqual(entry["g_fresnelbias"], (0.2 / 2.2) ** 2)
+        self.assertEqual(entry["g_fresnelpower"], 5)
+        np.testing.assert_allclose(entry["g_vec3TintColour3"][:3], np.array(entry["g_vec3TintColour2"][:3]) * 0.9)
+
+    def test_extra_colour_layer_keeps_the_existing_mapping(self):
+        # The live tint has only one power. MetalScale and a saturated
+        # Fresnel cannot be expressed by the same transmission rule.
+        for body in ({"MetalScale": 0.03}, {"FresnelScalar": 1.1}):
+            q = paint.shade(paint.ForzaColour(1, WHITE.rgb, True, "White", body))
+            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(WHITE.rgb))
+            self.assertEqual(q["g_vec3TintColour3"], q["g_vec3TintColour2"])
+
     def test_reflection_is_forzas_clear_coat(self):
         # FresnelScalar 0.9 (Normal.xml) -> 1.0; a satin colour (FresnelScalar 0) none.
         self.assertEqual(paint.shade(F50_RED)["g_hCustomReflectionAmount"], 1.0)
@@ -140,7 +160,7 @@ class ClearCoat(unittest.TestCase):
         self.assertAlmostEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
 
         # Pearl white metallic (#fcfcfc): diffuse already sits at the 1.70 bright-pass knee,
-        # so broad metallic sheen caps to 0 while keeping albedo, glint and clearcoat reflection.
+        # so broad metallic sheen stays at 0 while keeping glint and clearcoat reflection.
         q_white = paint.shade(WHITE)
         self.assertEqual(q_white["g_hSecondSpecularIntensity"], 0.0)
         self.assertEqual(q_white["g_hCustomReflectionAmount"], 1.0)
@@ -313,7 +333,7 @@ class Palette(unittest.TestCase):
                     (3, 0x37373A, 1),  # explicit Metallic.xml defaults: same DSF finish
                     (4, 0xFAFAFA, 0),
                     (5, 0xFAFAFA, 0),  # zero-lobe with different SpecularPower2: same DSF finish
-                    (6, 0x002300, 0),  # distinct dark RGBs that share the DSF floor stay separate
+                    (6, 0x002300, 0),  # Verde and black stay separate
                     (7, 0x050505, 0),
                 ],
             )

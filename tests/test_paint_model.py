@@ -37,6 +37,40 @@ class Albedo(unittest.TestCase):
         self.assertLess(pm.fresnel(RED, 0.5), 0.011)
         self.assertGreater(pm.fresnel(RED, 0.02), 0.7)
 
+    def test_dark_pigment_and_live_transmission(self):
+        # Unit ambient, no sun or environment. The two body programs export
+        # sqrt(linear pigment * transmission), paint-re.md section 8.
+        ndv = np.array([1.0, 0.7, 0.3, 0.2, 0.1, 0.01])
+        transmission = np.array([0.95813149, 0.95604623, 0.81390533, 0.67693896, 0.45141343, 0.14205698])
+        for rgb, metallic, pigment in (
+            ((0, 35, 0), False, (0, 0.01680738, 0)),
+            ((0, 11, 31), True, (0, 0.00167327, 0.00685104)),
+            ((35, 2, 2), True, (0.00840369, 0.00030353, 0.00030353)),
+        ):
+            with self.subTest(rgb=rgb):
+                entry = pm.paint.shade(pm.paint.ForzaColour(1, rgb, metallic, ""))
+                np.testing.assert_allclose(pm.albedo(entry, ndv), transmission[:, None] * pigment, atol=1e-8)
+
+    def test_white_diffuse_bound_and_live_reflection(self):
+        # The unoccluded maximum is not directly along the sun. Compare the
+        # analytic bound with GPCH 26 at the maximizing normal, including c11.
+        light = pm.CLEAR_DAY
+        for byte, metallic in ((252, True), (255, False)):
+            entry = pm.paint.shade(pm.paint.ForzaColour(1, (byte,) * 3, metallic, ""))
+            base = np.array(entry["g_vec3TintColour2"][:3])
+            weights = base * pm.paint.REC601
+            normal = pm.unit(
+                -(weights @ light["sun"]) * pm.unit(light["sun_dir"])
+                - (weights @ light["amb_lower"]) * pm.unit(light["amb_dir"])
+            )
+            tangent = pm.unit(np.cross(normal, [0, 1, 0]))
+            ndv = np.array([1.0, 0.2, 0.1])
+            eye = ndv[:, None] * normal + np.sqrt(1 - ndv**2)[:, None] * tangent
+            _, parts = pm.shade(entry, normal, eye, env=np.ones(3), parts=True)
+            diffuse = (parts["ambient"] + parts["sun"]) @ pm.paint.REC601
+            np.testing.assert_allclose(diffuse, 1.70 * np.array([0.95813149, 0.67693896, 0.45141343]))
+            np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * np.array([0.025, 0.3, 0.4]))
+
 
 class Shade(unittest.TestCase):
     def test_no_broad_lobes_retains_the_glint(self):
