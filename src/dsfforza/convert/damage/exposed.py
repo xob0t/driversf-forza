@@ -4,6 +4,7 @@ split_exposed, which makes the inner faces drawn there."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import re
 from collections import Counter, defaultdict
@@ -65,6 +66,14 @@ BAY_SKIP = (
     "trunk",
 )
 ZONE_SKIP = BAY_SKIP + ("bumper", "exhaust", "numplate", "numberplate")
+# Exact ray-triangle occlusion for zone-tagged triangles that pass trim_art.seen_from_outside's
+# 2 cm depth buffer (which aliases fine slatted grilles into solid walls).
+RAY_EPS = 1e-3  # m; self-occlusion tolerance (above vertex rounding, well below BAY_CLEARANCE)
+RAY_CELL = 0.08  # m; 2D spatial-grid cell size for ray-triangle acceleration
+# Upper-hemisphere camera elevation rings at trim_art.VIEW_AZIMUTH_STEP (45 deg) azimuths plus
+# top-down (90 deg): 0 deg sees straight through front/rear grilles, 18 deg catches upward-tilted
+# recessed grilles, 35 deg matches trim_art.VIEW_ELEVATION, 65 deg sees into deep bays past fenders.
+RAY_ELEVATIONS = (0, 18, 35, 65)
 
 
 def _rear_bumper(n: str) -> bool:
@@ -431,11 +440,13 @@ def split_exposed(
 
     A zone's map only says that a trim lies under the cover or inward of the
     bumper skin. With `visible` (default) a zone triangle that can be seen from
-    outside the intact car (trim_art.seen_from_outside, every non-glass
-    triangle of its LOD as occluders) keeps its trim: no panel hides it, and
-    Forza draws it as the trim it is. FER_355Challenge_95's black tail panel
-    lies under the rear edge of its engine cover and drew the bay pictures,
-    blurred over the panel between the tail lamps (research/damage.md, "Visible trims keep their trim")."""
+    outside the intact car (trim_art.seen_from_outside plus exact front-facing
+    ray-triangle visibility and panel occlusion, so slatted grilles whose gaps
+    alias in seen_from_outside's 2 cm depth buffer do not hide backing trims)
+    keeps its trim: no removable panel hides it, and Forza draws it as the trim
+    it is. FER_355Challenge_95's black tail panel and FER_512TR_91's rear grille
+    backing both lie under the rear edge of their engine cover and drew the bay
+    pictures (research/damage.md, "Visible trims keep their trim")."""
     from dsfforza.convert import forza_materials as fm
     from dsfforza.formats import carbin
 
@@ -450,12 +461,11 @@ def split_exposed(
     for si, section in enumerate(body):
         name = section.name.lower()
         panel = name.startswith(("hood", "trunk"))
-        bay_ok = not name.startswith(BAY_SKIP)
         zone_ok = not name.startswith(ZONE_SKIP)
         paint_grid = {}
         for ui, sub in enumerate(section.subsections):
             role = fm.classify(sub.material)[0]
-            if sub.lod not in lod_set or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or bay_ok):
+            if sub.lod not in lod_set or role != fm.TRIM or "plate" in sub.material.lower() or not (panel or zone_ok):
                 continue
             pool = section.vertices_for(sub)
             if panel and sub.lod not in paint_grid:
@@ -513,16 +523,12 @@ def split_exposed(
                     v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1).tolist()
                     votes = zone_votes(maps, sub.lod, v_tris, zones)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
-                        if kind is not None and (kind == "bay" or zone_ok):
+                        if kind is not None:
                             tags[ti] = _axis_tag(kind, nrm_list[ti])
             if any(tags):
                 tagged[(si, ui)] = (tris, tags)
     if visible and tagged:
-        for key, picked in _seen_zone_triangles(body, tagged).items():
-            tags = tagged[key][1]
-            for k in picked:
-                report[f"seen {_kind_of(tags[k])} lod {body[key[0]].subsections[key[1]].lod}"] += 1
-                tags[k] = None
+        _apply_seen_filter(body, tagged, zones, maps, place, report)
     out = []
     for si, section in enumerate(body):
         if not any(key[0] == si and any(tagged[key][1]) for key in tagged):
@@ -549,29 +555,278 @@ def split_exposed(
     return out, dict(report)
 
 
-def _seen_zone_triangles(body, tagged: dict) -> dict:
-    """{(section index, subsection index): {triangle index}} of the zone-tagged
-    (not "inner") triangles in `tagged` that trim_art.seen_from_outside sees from
-    outside the intact car, LOD by LOD (Forza space: the views only need +y up)."""
+@functools.cache
+def _ray_directions() -> tuple[np.ndarray, ...]:
+    """Upper-hemisphere unit view directions (Forza space, +y up) for exact ray occlusion."""
     from dsfforza.convert import trim_art
 
-    found = defaultdict(list)  # lod -> [(key, triangle index, corners)]
+    dirs = [np.array([0.0, 1.0, 0.0], dtype=np.float64)]
+    for elevation in RAY_ELEVATIONS:
+        e = math.radians(elevation)
+        ce, se = math.cos(e), math.sin(e)
+        for az in range(0, 360, trim_art.VIEW_AZIMUTH_STEP):
+            a = math.radians(az)
+            dirs.append(np.array([ce * math.sin(a), se, ce * math.cos(a)], dtype=np.float64))
+    return tuple(dirs)
+
+
+def _ray_probes(tris: np.ndarray) -> np.ndarray:
+    """7 interior barycentric probes per triangle (centroid, 3 corners and 3 edge midpoints pulled 25% in)."""
+    cent = tris.mean(1, keepdims=True)
+    v_in = tris + (cent - tris) * 0.25
+    mids = 0.5 * (tris + np.roll(tris, -1, axis=1))
+    m_in = mids + (cent - mids) * 0.25
+    return np.concatenate((cent, v_in, m_in), axis=1)
+
+
+def _lod_occluders_with_zones(body, lod: int, zones) -> tuple[np.ndarray, np.ndarray]:
+    """Opaque triangles (non-glass, non-skip) at `lod` in Forza space and each triangle's
+    removable-panel zone index (-1 for fixed/non-panel geometry)."""
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+    chunks, zids = [], []
+    for section in body:
+        sn = section.name.lower()
+        zid = next((zi for zi, (_, is_panel, *_) in enumerate(zones) if is_panel(sn)), -1)
+        for sub in section.subsections:
+            if sub.lod != lod or fm.classify(sub.material)[0] in (fm.GLASS, fm.SKIP):
+                continue
+            ta = sub_tri_array(sub)
+            if len(ta):
+                chunks.append(pool_arrays(section.vertices_for(sub))[0][ta])
+                zids.append(np.full(len(ta), zid, dtype=np.int8))
+    if not chunks:
+        return np.zeros((0, 3, 3), dtype=np.float64), np.zeros(0, dtype=np.int8)
+    return np.concatenate(chunks, axis=0), np.concatenate(zids, axis=0)
+
+
+def _ray_cell_grid(
+    pu: np.ndarray,
+    pv: np.ndarray,
+    tu_min: np.ndarray,
+    tu_max: np.ndarray,
+    tv_min: np.ndarray,
+    tv_max: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[dict[tuple[int, int], list[int]], dict[tuple[int, int], list[int]]]:
+    """Bin 2D view-plane probes and valid occluder triangles overlapping probe cells into RAY_CELL cells."""
+    u0, v0 = float(pu.min()), float(pv.min())
+    inv_cell = 1.0 / RAY_CELL
+    p_cu = np.floor((pu - u0) * inv_cell).astype(np.int64)
+    p_cv = np.floor((pv - v0) * inv_cell).astype(np.int64)
+    nu = int(p_cu.max()) + 1
+    nv = int(p_cv.max()) + 1
+    p_cell: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for loc_i, (cu, cv) in enumerate(zip(p_cu.tolist(), p_cv.tolist(), strict=True)):
+        p_cell[(cu, cv)].append(loc_i)
+    # 2D prefix sum over probe-occupied cells eliminates triangles whose 2D bbox misses all probes.
+    has_p = np.zeros((nu + 1, nv + 1), dtype=np.int32)
+    has_p[p_cu + 1, p_cv + 1] = 1
+    np.cumsum(has_p, axis=0, out=has_p)
+    np.cumsum(has_p, axis=1, out=has_p)
+    t_cu0 = np.clip(np.floor((tu_min - u0) * inv_cell).astype(np.int64), 0, nu - 1)
+    t_cu1 = np.clip(np.floor((tu_max - u0) * inv_cell).astype(np.int64), 0, nu - 1)
+    t_cv0 = np.clip(np.floor((tv_min - v0) * inv_cell).astype(np.int64), 0, nv - 1)
+    t_cv1 = np.clip(np.floor((tv_max - v0) * inv_cell).astype(np.int64), 0, nv - 1)
+    hit_any = valid & (
+        has_p[t_cu1 + 1, t_cv1 + 1] - has_p[t_cu0, t_cv1 + 1] - has_p[t_cu1 + 1, t_cv0] + has_p[t_cu0, t_cv0] > 0
+    )
+    cell_tris: dict[tuple[int, int], list[int]] = defaultdict(list)
+    cu0_l, cu1_l = t_cu0.tolist(), t_cu1.tolist()
+    cv0_l, cv1_l = t_cv0.tolist(), t_cv1.tolist()
+    for ti in np.flatnonzero(hit_any).tolist():
+        for cu in range(cu0_l[ti], cu1_l[ti] + 1):
+            for cv in range(cv0_l[ti], cv1_l[ti] + 1):
+                if (cu, cv) in p_cell:
+                    cell_tris[(cu, cv)].append(ti)
+    return p_cell, cell_tris
+
+
+def _ray_view_step(
+    origins: np.ndarray,
+    tri_idx: np.ndarray,
+    nrms: np.ndarray,
+    d: np.ndarray,
+    occ_verts: np.ndarray,
+    occ_zid: np.ndarray,
+    best_miss: np.ndarray,
+    best_panel: np.ndarray,
+) -> None:
+    """Exact 2D-grid-accelerated ray-triangle occlusion along one upper-hemisphere direction `d`."""
+    dots = nrms @ d
+    p_ids = np.flatnonzero((dots > 1e-3)[tri_idx])
+    if not len(p_ids):
+        return
+    ref = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
+    u = np.cross(ref, d)
+    u /= np.linalg.norm(u)
+    basis = np.column_stack((u, np.cross(d, u), d))
+    pp = origins[p_ids] @ basis
+    pu, pv, pd = pp[:, 0], pp[:, 1], pp[:, 2]
+    tp = (occ_verts @ basis).reshape(-1, 3, 3)
+    tu, tv, td = tp[:, :, 0], tp[:, :, 1], tp[:, :, 2]
+    tu_min, tu_max = tu.min(1), tu.max(1)
+    tv_min, tv_max = tv.min(1), tv.max(1)
+    om = (
+        (tu_max >= pu.min())
+        & (tu_min <= pu.max())
+        & (tv_max >= pv.min())
+        & (tv_min <= pv.max())
+        & (td.max(1) > pd.min() + RAY_EPS)
+    )
+    oidx = np.flatnonzero(om)
+    if not len(oidx):
+        t_ids = tri_idx[p_ids]
+        np.maximum.at(best_miss, t_ids, dots[t_ids])
+        return
+    tu, tv, td = tu[oidx], tv[oidx], td[oidx]
+    oz = occ_zid[oidx]
+    e1u, e1v = tu[:, 1] - tu[:, 0], tv[:, 1] - tv[:, 0]
+    e2u, e2v = tu[:, 2] - tu[:, 0], tv[:, 2] - tv[:, 0]
+    det = e1u * e2v - e1v * e2u
+    valid = np.abs(det) > 1e-12
+    inv_det = np.where(valid, 1.0 / np.where(valid, det, 1.0), 0.0)
+    p_cell, cell_tris = _ray_cell_grid(pu, pv, tu_min[oidx], tu_max[oidx], tv_min[oidx], tv_max[oidx], valid)
+    for ck, loc_list in p_cell.items():
+        lp = np.array(loc_list, dtype=np.int64)
+        t_ids = tri_idx[p_ids[lp]]
+        tlist = cell_tris.get(ck)
+        if not tlist:
+            np.maximum.at(best_miss, t_ids, dots[t_ids])
+            continue
+        tarr = np.array(tlist, dtype=np.int64)
+        ru = pu[lp][:, None] - tu[tarr, 0][None, :]
+        rv = pv[lp][:, None] - tv[tarr, 0][None, :]
+        b1 = (ru * e2v[tarr][None, :] - rv * e2u[tarr][None, :]) * inv_det[tarr][None, :]
+        b2 = (e1u[tarr][None, :] * rv - e1v[tarr][None, :] * ru) * inv_det[tarr][None, :]
+        inside = (b1 >= -1e-6) & (b2 >= -1e-6) & (b1 + b2 <= 1.0 + 1e-6)
+        hit_d = (
+            td[tarr, 0][None, :] + b1 * (td[tarr, 1] - td[tarr, 0])[None, :] + b2 * (td[tarr, 2] - td[tarr, 0])[None, :]
+        )
+        dist = np.where(inside & (hit_d > pd[lp][:, None] + RAY_EPS), hit_d - pd[lp][:, None], np.inf)
+        best_j = np.argmin(dist, axis=1)
+        is_miss = np.isinf(dist[np.arange(len(lp)), best_j])
+        if is_miss.any():
+            mt = t_ids[is_miss]
+            np.maximum.at(best_miss, mt, dots[mt])
+        hit_z = np.where(is_miss, -1, oz[tarr[best_j]])
+        hit_panel = hit_z >= 0
+        if hit_panel.any():
+            pt, pz = t_ids[hit_panel], hit_z[hit_panel]
+            np.maximum.at(best_panel, (pt, pz), dots[pt])
+
+
+def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones) -> tuple[np.ndarray, np.ndarray]:
+    """Per triangle in `tris` (Forza space): (best_miss_dot, best_panel_dot[zone]) over
+    front-facing upper-hemisphere rays from 7 interior probes."""
+    n = len(tris)
+    best_miss = np.zeros(n, dtype=np.float64)
+    best_panel = np.zeros((n, len(zones)), dtype=np.float64)
+    if not n:
+        return best_miss, best_panel
+    occ_tris, occ_zid = _lod_occluders_with_zones(body, lod, zones)
+    if not len(occ_tris):
+        best_miss[:] = 1.0
+        return best_miss, best_panel
+    occ_verts = np.ascontiguousarray(occ_tris.reshape(-1, 3), dtype=np.float64)
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
+    origins = _ray_probes(tris).reshape(-1, 3)
+    tri_idx = np.repeat(np.arange(n, dtype=np.int64), 7)
+    for d in _ray_directions():
+        _ray_view_step(origins, tri_idx, nrms, d, occ_verts, occ_zid, best_miss, best_panel)
+    return best_miss, best_panel
+
+
+def _retag_or_drop_by_rays(
+    items: list,
+    rem_idx: list[int],
+    best_miss: np.ndarray,
+    best_panel: np.ndarray,
+    lod: int,
+    zones,
+    maps: dict | None,
+    place,
+    out: dict,
+    retagged: dict,
+) -> None:
+    """Keep triangles occluded by their voted panel (not more face-on unobstructed intact),
+    reassign behind-bumper triangles occluded by another covering zone, and drop the rest."""
+    zone_index = {kind: zi for zi, (kind, *_) in enumerate(zones)}
+    for r_i, item_i in enumerate(rem_idx):
+        key, k, corners, tag = items[item_i]
+        zi = zone_index[_kind_of(tag)]
+        miss_d = float(best_miss[r_i])
+        if best_panel[r_i, zi] > 0.0 and miss_d <= float(best_panel[r_i, zi]):
+            continue
+        # If another removable panel occludes this triangle (e.g. a behind-bumper panel
+        # that fell under an overhanging hood/trunk map) and also covers it in zone_maps,
+        # move it to that panel's zone instead of leaving it under the wrong panel.
+        best_z2 = int(np.argmax(best_panel[r_i]))
+        if (
+            maps is not None
+            and place is not None
+            and best_z2 != zi
+            and best_panel[r_i, best_z2] > 0.0
+            and miss_d <= float(best_panel[r_i, best_z2])
+        ):
+            placed = [place.point(p) for p in corners]
+            if zone_vote(maps, lod, placed, (zones[best_z2],)) is not None:
+                e1 = (placed[1][0] - placed[0][0], placed[1][1] - placed[0][1], placed[1][2] - placed[0][2])
+                e2 = (placed[2][0] - placed[0][0], placed[2][1] - placed[0][1], placed[2][2] - placed[0][2])
+                nrm = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                retagged[key][k] = _axis_tag(zones[best_z2][0], nrm)
+                continue
+        out[key].add(k)
+
+
+def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Counter) -> None:
+    """Apply _seen_zone_triangles in place on `tagged` and record dropped counts in `report`."""
+    seen_map, retagged = _seen_zone_triangles(body, tagged, zones=zones, maps=maps, place=place)
+    for key, updates in retagged.items():
+        tags = tagged[key][1]
+        for k, new_tag in updates.items():
+            tags[k] = new_tag
+    for key, picked in seen_map.items():
+        tags = tagged[key][1]
+        lod = body[key[0]].subsections[key[1]].lod
+        for k in picked:
+            report[f"seen {_kind_of(tags[k])} lod {lod}"] += 1
+            tags[k] = None
+
+
+def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None) -> tuple[dict, dict]:
+    """(seen, retagged) for the zone-tagged (not "inner") triangles in `tagged`, LOD by LOD.
+    First runs trim_art.seen_from_outside (reusing its cached depth buffers), then exact
+    front-facing ray-triangle visibility and panel occlusion on remaining non-downward
+    triangles so open slatted grilles and unoccluded trims keep their Forza trim."""
+    from dsfforza.convert import trim_art
+
+    found = defaultdict(list)  # lod -> [(key, triangle index, corners, tag)]
     for key, (tris, tags) in tagged.items():
         section = body[key[0]]
         sub = section.subsections[key[1]]
         pool = section.vertices_for(sub)
         for k, (t, tag) in enumerate(zip(tris, tags, strict=True)):
             if tag and not tag.startswith("inner"):
-                found[sub.lod].append((key, k, [pool[i].position for i in t]))
-    out = defaultdict(set)
+                found[sub.lod].append((key, k, [pool[i].position for i in t], tag))
+    out: dict = defaultdict(set)
+    retagged: dict = defaultdict(dict)
     for lod, items in sorted(found.items()):
-        candidates = np.array([c for _, _, c in items], dtype=np.float64).reshape(-1, 3, 3)
+        candidates = np.array([c for _, _, c, _ in items], dtype=np.float64).reshape(-1, 3, 3)
         static_occ, dyn_occ = trim_art.lod_triangles_split(body, lod)
         seen = trim_art.seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
-        for (key, k, _), s in zip(items, seen.tolist(), strict=True):
-            if s:
+        rem_idx = []
+        for idx, ((key, k, _, tag), is_seen) in enumerate(zip(items, seen.tolist(), strict=True)):
+            if is_seen:
                 out[key].add(k)
-    return dict(out)
+            elif not tag.endswith("-y"):
+                rem_idx.append(idx)
+        if rem_idx:
+            best_miss, best_panel = _ray_panel_visibility(body, lod, candidates[rem_idx], zones)
+            _retag_or_drop_by_rays(items, rem_idx, best_miss, best_panel, lod, zones, maps, place, out, retagged)
+    return dict(out), {k: v for k, v in retagged.items() if v}
 
 
 def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> tuple[list, int]:

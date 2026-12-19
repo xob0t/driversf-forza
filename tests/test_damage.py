@@ -176,6 +176,96 @@ class ExposedVisible(unittest.TestCase):
         self.assertEqual(after["frame"], before["frame"])  # inside the box: still the bay's
         self.assertEqual(report["seen bay lod 1"], 2)
 
+    def test_slatted_grille_backing_keeps_its_trim(self):
+        # Like FM4:FER_512TR_91: a rear grille backing (z = 2.087, normal +z) behind 9 mm
+        # horizontal slats spaced 29 mm apart (z = 2.09..2.18) under an overhanging trunk
+        # (y = 0.57, z = 0.8..2.18). seen_from_outside's 2 cm depth buffer aliases the slats
+        # into a wall; exact ray visibility sees through the 20 mm gaps while keeping the
+        # genuine engine bay floor under the closed trunk.
+        slats = []
+        for k in range(7):
+            y0 = 0.38 + k * 0.029
+            y1 = y0 + 0.009
+            slats.append(("matte_colors", [(-0.6, y0, 2.18), (0.6, y0, 2.18), (0.6, y1, 2.18), (-0.6, y1, 2.18)]))
+            slats.append(("matte_colors", [(-0.6, y0, 2.09), (0.6, y0, 2.09), (0.6, y0, 2.18), (-0.6, y0, 2.18)]))
+        body = [
+            _quad_section(
+                "trunk", [("body", [(-0.7, 0.57, 0.8), (0.7, 0.57, 0.8), (0.7, 0.57, 2.18), (-0.7, 0.57, 2.18)])]
+            ),
+            _quad_section(
+                "body",
+                [
+                    # Side walls + front bulkhead enclosing the engine bay
+                    ("body", [(-0.7, 0.2, 0.8), (-0.7, 0.57, 0.8), (-0.7, 0.57, 2.18), (-0.7, 0.2, 2.18)]),
+                    ("body", [(0.7, 0.2, 0.8), (0.7, 0.2, 2.18), (0.7, 0.57, 2.18), (0.7, 0.57, 0.8)]),
+                    ("body", [(-0.7, 0.2, 0.8), (0.7, 0.2, 0.8), (0.7, 0.57, 0.8), (-0.7, 0.57, 0.8)]),
+                    # Grille backing: faces straight rear (+z in Forza) behind the slats
+                    ("frame", [(-0.5, 0.38, 2.087), (0.5, 0.38, 2.087), (0.5, 0.567, 2.087), (-0.5, 0.567, 2.087)]),
+                    # Genuine engine bay floor: faces straight up (+y) inside the closed bay
+                    ("black", [(-0.5, 0.35, 1.0), (-0.5, 0.35, 1.8), (0.5, 0.35, 1.8), (0.5, 0.35, 1.0)]),
+                    *slats,
+                ],
+            ),
+        ]
+        before = self.tags(damage.split_exposed(body, self.place, engine="mid", visible=False)[0])
+        self.assertEqual(before["frame"], "bay-z")
+        self.assertEqual(before["black"], "bay+y")
+        after_body, _ = damage.split_exposed(body, self.place, engine="mid")
+        after = self.tags(after_body)
+        self.assertIsNone(after["frame"])  # visible through the open grille slats
+        self.assertEqual(after["black"], "bay+y")  # hidden by trunk: keeps its bay tag
+
+    def test_bumper_and_exhaust_excluded_from_bay(self):
+        body = [
+            _quad_section("hooda", [("body", [(-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1)])]),
+            _quad_section(
+                "bumperFa", [("frame", [(-0.5, 0.3, -0.5), (-0.5, 0.3, 0.5), (0.5, 0.3, 0.5), (0.5, 0.3, -0.5)])]
+            ),
+            _quad_section(
+                "exhaustLa", [("bottom", [(-0.5, 0.3, -0.5), (-0.5, 0.3, 0.5), (0.5, 0.3, 0.5), (0.5, 0.3, -0.5)])]
+            ),
+        ]
+        out, _ = damage.split_exposed(body, self.place, visible=False)
+        for sec in out:
+            if sec.name in ("bumperFa", "exhaustLa"):
+                for sub in sec.subsections:
+                    self.assertIsNone(getattr(sub, "exposed", None))
+
+    def test_unoccluded_panel_and_behind_bumper_reassignment(self):
+        # Under trunk: (a) a trim behind a fixed body grille sheet (not occluded by trunk or
+        # bumperR) keeps its trim; (b) a lower rear wall occluded only by bumperRa (not trunk)
+        # reassigns from bay to rear instead of drawing engine-bay textures.
+        body = [
+            _quad_section("trunk", [("body", [(-0.8, 0.8, 0.8), (0.8, 0.8, 0.8), (0.8, 0.8, 2.2), (-0.8, 0.8, 2.2)])]),
+            _quad_section(
+                "bumperRa",
+                [
+                    ("body", [(-0.8, 0.1, 2.2), (0.8, 0.1, 2.2), (0.8, 0.4, 2.2), (-0.8, 0.4, 2.2)]),
+                    ("body", [(-0.8, 0.4, 2.04), (-0.8, 0.4, 2.2), (0.8, 0.4, 2.2), (0.8, 0.4, 2.04)]),
+                ],
+            ),
+            _quad_section(
+                "body",
+                [
+                    # Side walls + front wall
+                    ("body", [(-0.8, 0.1, 0.8), (-0.8, 0.8, 0.8), (-0.8, 0.8, 2.2), (-0.8, 0.1, 2.2)]),
+                    ("body", [(0.8, 0.1, 0.8), (0.8, 0.1, 2.2), (0.8, 0.8, 2.2), (0.8, 0.8, 0.8)]),
+                    ("body", [(-0.8, 0.1, 0.8), (0.8, 0.1, 0.8), (0.8, 0.8, 0.8), (-0.8, 0.8, 0.8)]),
+                    # Fixed grille sheet covering y = 0.4..0.78 at z = 2.15, sealed at the top
+                    ("grille1", [(-0.8, 0.4, 2.15), (0.8, 0.4, 2.15), (0.8, 0.78, 2.15), (-0.8, 0.78, 2.15)]),
+                    ("body", [(-0.8, 0.78, 2.04), (-0.8, 0.78, 2.16), (0.8, 0.78, 2.16), (0.8, 0.78, 2.04)]),
+                    # Backing behind the fixed grille sheet (z = 2.05, y = 0.45..0.75, facing +z)
+                    ("black", [(-0.6, 0.45, 2.05), (0.6, 0.45, 2.05), (0.6, 0.75, 2.05), (-0.6, 0.75, 2.05)]),
+                    # Lower rear panel behind bumperRa (z = 2.05, y = 0.15..0.35, facing +z)
+                    ("frame", [(-0.6, 0.15, 2.05), (0.6, 0.15, 2.05), (0.6, 0.35, 2.05), (-0.6, 0.35, 2.05)]),
+                ],
+            ),
+        ]
+        out, _ = damage.split_exposed(body, self.place, engine="mid")
+        tags = self.tags(out)
+        self.assertIsNone(tags["black"])  # blocked only by fixed grille1, not trunk or bumperRa
+        self.assertEqual(tags["frame"], "rear-z")  # hidden by bumperRa, reassigned from bay to rear
+
 
 def _record(
     type_: int, role: int, subtree: int, slot: int = -1, model: int = -1, flags: int = 0, hinge: int = -1, pops=(0, 0)
