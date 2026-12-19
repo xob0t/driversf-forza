@@ -186,20 +186,26 @@ _add(
 )
 _add(BRAKE, "white_brake")
 _add(REVERSE, "reverse_light reverse_light_lod0 brkreverse lights_gls_reverse_light")
-_add(INDICATOR, "indicator_left slinlorange lights_gls_indicator_left", "L")
-_add(INDICATOR, "indicator_right slinrorange lights_gls_indicator_right", "R")
+_add(INDICATOR, "indicator_left lights_gls_indicator_left linred", "L")
+_add(INDICATOR, "indicator_right lights_gls_indicator_right rinred", "R")
 # lindtailside/rindtailside (tail, brake and indicator in one: the Corvette ZR1 09's four round
 # lamps) brake: the cars that set them in ShaderSettings.xml give them a BrakeColor (Camaro ZL1
 # 12, Cuda 426 71, Charger R/T 69, Explorer 10...; issue #103). As DRL + indicator (0x14/0x15)
 # the ZR1 braked with 50 of its 630 cm2 of red lamps.
 _add(BRAKE_IND, "brinl lindtailside", "L")
 _add(BRAKE_IND, "brinr rindtailside", "R")
-_add(DRL_IND, "drlinlorange drlinlred drlinlwhite", "L")
-_add(DRL_IND, "drlinrorange drlinrred drlinrwhite", "R")
+# Dual-intensity FH1 DRL / sidelight + indicator shaders: colour * primary * (0.5 + 0.5 * ind)
+# (research/forza-lenses-re.md section 2; forza_render._FH1_DUAL_GLOW).
+_add(DRL_IND, "drlinlorange drlinlred drlinlwhite slinlorange", "L")
+_add(DRL_IND, "drlinrorange drlinrred drlinrwhite slinrorange", "R")
 _add(FOG, "fogwhite fogred")
-# Lenses take their function from their colour and position: red at the rear
-# is a tail lamp, amber an indicator, clear the nearest lamp of its cluster.
-_add(LENS, "detail_glass_red detail_glass_amber detail_glass_clear linred rinred")
+# Lenses take their function from their colour and position (legacy non-native path only): red at
+# the rear is a tail lamp, amber an indicator, clear the nearest lamp of its cluster.
+_add(LENS, "detail_glass_red detail_glass_amber detail_glass_clear")
+
+# FH1 emitting low-beam headlamp techniques (`dynamicLights2.x`, research/forza-lenses-re.md §2).
+# When an FH1 car has any of these, `head_light`/`head_light2` has no shader glow and is passive.
+FH1_HEAD_EMITTERS = frozenset({"oldhead", "hidhead", "xenonhead", "lights_gls_oldhead", "lights_gls_hidhead"})
 
 # Default colour per function (lenses and fog lamps use the technique's own).
 FUNCTION_COLOUR = {
@@ -220,6 +226,8 @@ TECHNIQUE_COLOUR = {
     "drlorange": AMBER,
     "slorange": AMBER,
     "fogred": RED,
+    "linred": RED,
+    "rinred": RED,
     "drlinlred": RED,
     "drlinrred": RED,
     "lindtailside": RED,
@@ -247,12 +255,9 @@ HIGH_BRAKE_RISE = 0.08
 # Group priority when the host has fewer light entries than the car has lamps;
 # lower first. Groups that miss out share an entry of the same function and
 # side, else of their fallback() function (same side first, then any side at the
-# same end), else stay unlit. Red lenses over indicators
-# (_red_lens_indicators) add extra BRAKE_IND lamps; on full hosts they come
-# after the reverse lamps (AUD_RS4_06, TOY_Camry_07 lost theirs), and the
-# position lamps they push out (BMW_M5_12, VIP_Viper_13 on 147, 182) light
-# with the head or tail lamps.
-PRIORITY = {HEAD: 0, TAIL: 1, BRAKE: 2, INDICATOR: 3, DRL_IND: 3, REVERSE: 4, BRAKE_IND: 4.5, POSITION: 5, FOG: 6}
+# same end), else stay unlit. BRAKE_IND (FH1 lindtailside/rindtailside/brinl/brinr)
+# is the car's rear indicator and shares priority 3 with INDICATOR / DRL_IND.
+PRIORITY = {HEAD: 0, TAIL: 1, BRAKE: 2, INDICATOR: 3, DRL_IND: 3, BRAKE_IND: 3, REVERSE: 4, POSITION: 5, FOG: 6}
 
 
 # Functions whose table type doesn't depend on the side: a left and a right lamp of one of these
@@ -291,6 +296,53 @@ def entry_places(upvh: bytes, offsets) -> dict:
         centre = all(math.dist(mirror, q) >= own for p, q in pos.items() if p != o)
         out[o] = (z > 0, "C" if centre else ("L" if x > 0 else "R"))
     return out
+
+
+def _pair_entry(lamp, order, entries, taken, free, *, any_end: bool = False):
+    """An entry freed by merging two distinct-slot SIDELESS lamps of one function and end.
+
+    Tier 1 (`any_end=False`): merges a same-end non-HEAD SIDELESS pair (e.g. rear TAIL L+R
+    or BRAKE C+L) so damage stays on `lamp`'s own end (#146).
+    Tier 2 (`any_end=True`): last-resort merge across either end (including HEAD L+R last)
+    when the host has zero free slots left anywhere and a real emitter would otherwise stay
+    completely dead (e.g. MAZ_Miata_94 and BMW_2002Turbo_73 on 8-slot host 126)."""
+    if not any_end and lamp.front:
+        return None
+    entry_by_id = {e[1]: e for e in entries}
+    pairs = []
+    for a in order:
+        if a.light_id is None or a.function not in SIDELESS:
+            continue
+        if not any_end and (a.front != lamp.front or a.function == HEAD):
+            continue
+        for b in order:
+            if (
+                b is not a
+                and b.light_id is not None
+                and b.light_id != a.light_id
+                and b.front == a.front
+                and b.function == a.function
+                and a.side < b.side
+                and taken.get(entry_by_id.get(b.light_id)) is b
+            ):
+                pairs.append((a, b))
+    if not pairs:
+        return None
+
+    def _pair_rank(p):
+        fn = p[0].function
+        prio = -1 if fn == HEAD else PRIORITY.get(fn, 9)
+        return (p[0].front == lamp.front, prio, -p[0].area - p[1].area)
+
+    a, b = max(pairs, key=_pair_rank)
+    old_id = b.light_id
+    entry = entry_by_id[old_id]
+    del taken[entry]
+    free.append(entry)
+    for other in order:
+        if other.light_id == old_id:
+            other.light_id = a.light_id
+    return entry
 
 
 def _best_entry(lamp, candidates, place):
@@ -409,7 +461,7 @@ def _tri_geometry(pts, normals):
     return area, centre, normal
 
 
-LENS_COLOUR = {"detail_glass_red": RED, "detail_glass_amber": AMBER, "linred": RED, "rinred": RED}
+LENS_COLOUR = {"detail_glass_red": RED, "detail_glass_amber": AMBER}
 # TODO(fit, #515): metres between triangle centres that still belong to one lamp. No source: neither
 # vanilla's lamps nor Forza's merge distances show a lamp distance (research/lights.md, #430).
 CLUSTER_GAP = 0.2
@@ -1036,7 +1088,7 @@ def _is_coloured_lamp_cover(section, sub, tris, texel) -> bool:
     return texel_class(mean) in ("red", "amber") and not yellow_lens(mean)
 
 
-def _bare_head_boxes(sections, place, mid_z: float, heads, texel) -> list[tuple]:
+def _bare_head_boxes(sections, place, mid_z: float, heads, texel, cover_materials=LAMP_COVERS) -> list[tuple]:
     """Axis-aligned search boxes behind clear headlight-section covers that hold no head lamp."""
     import numpy as np
 
@@ -1045,7 +1097,7 @@ def _bare_head_boxes(sections, place, mid_z: float, heads, texel) -> list[tuple]
         if not HEAD_SECTION.match(glass_name(section.name)):
             continue
         for sub in section.subsections:
-            if sub.material not in LAMP_COVERS:
+            if sub.material not in cover_materials:
                 continue
             tris = list(sub.triangles())
             if not tris or _is_coloured_lamp_cover(section, sub, tris, texel):
@@ -1100,7 +1152,7 @@ def _filter_bare_head_reflectors(candidates: list[Tri], sections, texel) -> list
     ]
 
 
-def _bare_head_units(sections, place, mid_z: float, records, texel=None) -> list[Tri]:
+def _bare_head_units(sections, place, mid_z: float, records, texel=None, cover_materials=LAMP_COVERS) -> list[Tri]:
     """Head-lamp triangles for the head lamp units of a car that draws its head lamps elsewhere
     with a head lamp technique: the front reflectors (any section) behind a headlight
     section's clear cover (headlightL/R, glassLHL/RHL; up to HEAD_UNIT_DEPTH behind it, inside
@@ -1115,7 +1167,7 @@ def _bare_head_units(sections, place, mid_z: float, records, texel=None) -> list
     import numpy as np
 
     heads = np.array([r.centre for r in records if r.function == HEAD and r.front]).reshape(-1, 3)
-    boxes = _bare_head_boxes(sections, place, mid_z, heads, texel)
+    boxes = _bare_head_boxes(sections, place, mid_z, heads, texel, cover_materials=cover_materials)
     if not boxes:
         return []
     candidates = [
@@ -1157,6 +1209,90 @@ def _front_tris(
     return out
 
 
+def _promote_fm4_bare_heads(sections, place, mid_z: float, records: list[Tri], reach: dict, native_lenses, texel):
+    """Promote front headlamp reflector bowls ONLY on FM4 LODs that have NO `head_light*`
+    emitting technique at all (e.g. POR_7_RSSpyder_08, POR_16_RSSpyder_08 LOD 1,
+    CHE_CorvetteGS_10, PEU_3_905EVO_93). Passive glass covers (MIT_HKS_06) are never promoted."""
+    all_lods = sorted({sub.lod for s in sections for sub in s.subsections})
+    bare_lods = {lod for lod in all_lods if not any(r.function == HEAD and r.front and r.lod == lod for r in records)}
+    if not bare_lods:
+        return []
+    head_secs = [s for s in sections if HEAD_SECTION.match(glass_name(s.name))]
+    refl_all = _front_tris(head_secs, REFLECTORS, place, mid_z, reach, skip_subs=native_lenses)
+    added: list[Tri] = []
+    cover_mats = (*LAMP_COVERS, "detail_glass_clear")
+    for lod in sorted(bare_lods):
+        refl = [r for r in refl_all if r.lod == lod]
+        bare = [
+            r
+            for r in _bare_head_units(
+                sections,
+                place,
+                mid_z,
+                [r for r in records if r.lod == lod] + refl,
+                texel=texel,
+                cover_materials=cover_mats,
+            )
+            if r.lod == lod
+        ]
+        added.extend(refl)
+        added.extend(bare)
+    return added
+
+
+def _build_native_plan(sections, place, mid_z: float, texel, *, fh1: bool, native_lenses: frozenset) -> LampPlan:
+    """Native v4 GPU lamp planning: use Forza's emitting techniques as ground truth.
+
+    Passive optical layers (`detail_glass_*`, `lights_glass`, `glass`, `lights_gls_noemit`,
+    `textured_reflector`, `reflector`) never create lamps or steal UPVH slots here; they only
+    receive broken-lamp shatter `s9.byte2` later via `bind_native_optics()`. Only genuine
+    bare-headlight FM4 LODs (with zero `head_light*` emitter) promote front reflector bowls.
+    """
+    plan = LampPlan()
+    has_fh1_head_emitter = fh1 and any(
+        sub.material.lower() in FH1_HEAD_EMITTERS for s in sections for sub in s.subsections
+    )
+    records: list[Tri] = []
+    reach: dict = {}
+    for section in sections:
+        for sub in section.subsections:
+            mat = sub.material
+            if fh1 and (mat == "fullbeam" or (has_fh1_head_emitter and mat in ("head_light", "head_light2"))):
+                continue
+            entry = TECHNIQUE_FUNCTION.get(mat)
+            if entry is None or entry[0] == LENS:
+                continue
+            function, named_side = entry
+            pool = section.vertices_for(sub)
+            tris = list(sub.triangles())
+            if not tris:
+                continue
+            pts_all = [[place.point(pool[i].position) for i in t] for t in tris]
+            on_centre = _on_centre_line(pts_all)
+            colour = TECHNIQUE_COLOUR.get(mat, FUNCTION_COLOUR.get(function, WHITE))
+            for k, (t, pts) in enumerate(zip(tris, pts_all)):
+                normals = [place.normal(pool[i].normal) for i in t]
+                area, centre, normal = _tri_geometry(pts, normals)
+                front = centre[2] > mid_z
+                if function == HEAD and not front:
+                    # Rear `oldhead`/`head_light` (e.g. AUS_MiniCooperS_65 boot plate lamp, #264).
+                    continue
+                side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
+                c = (WHITE if front else RED) if function == POSITION else colour
+                records.append(Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts), None))
+                if side == "C" and on_centre[k] is not None:
+                    reach[id(records[-1])] = on_centre[k]
+    if not fh1:
+        records += _promote_fm4_bare_heads(sections, place, mid_z, records, reach, native_lenses, texel)
+    _joined_centre(records, reach)
+    if fh1:
+        _brake_only(records, set())
+    else:
+        _high_brake(records)
+    plan._cluster(records)
+    return plan
+
+
 @dataclass
 class LampPlan:
     """Lamp per Forza triangle, and the host light entries the lamps use.
@@ -1185,6 +1321,7 @@ class LampPlan:
         fh1: bool = False,
         native_lenses: frozenset = frozenset(),
         drawn_lods: frozenset[int] | None = None,
+        native_optics: bool = False,
     ) -> LampPlan:
         """sections: Forza body sections (all LODs). place: forza2dsf.Placement.
         mid_z: DSF z of the wheelbase midpoint (front lamps are ahead of it).
@@ -1199,8 +1336,15 @@ class LampPlan:
         (seen_sampler over the lens bake's atlas, dsf_materials.Texturing.atlases): rear lamp
         triangles on red ones light only with a red lamp (_place_clear).
         fh1: the car is FH1's, whose tail techniques' lamp states say which rear lamps brake only
-        (_brake_only); FM4 cars keep the height rule (_high_brake, #512)."""
+        (_brake_only); FM4 cars keep the height rule (_high_brake, #512).
+        native_optics: native v4 GPU shaders render all lenses, covers, and backing reflectors, so
+        only real Forza emitting techniques (plus bare-headlight FM4 reflector bowls) create lamps."""
+        if native_optics:
+            return _build_native_plan(sections, place, mid_z, texel, fh1=fh1, native_lenses=native_lenses)
         plan = cls()
+        has_fh1_head_emitter = fh1 and any(
+            sub.material.lower() in FH1_HEAD_EMITTERS for s in sections for sub in s.subsections
+        )
         records, clear = [], []  # clear lenses are placed after the lamps
         front_reflectors = []  # unlit, but a lamp a lens in front of them shows (_place_clear)
         red_indicators = []  # records of amber-technique lens triangles on red texels
@@ -1210,6 +1354,11 @@ class LampPlan:
         reach = {}  # id(record) -> |x| its centre piece reaches (_joined_centre)
         for section in sections:
             for sub in section.subsections:
+                if fh1 and (
+                    sub.material == "fullbeam"
+                    or (has_fh1_head_emitter and sub.material in ("head_light", "head_light2"))
+                ):
+                    continue
                 entry = TECHNIQUE_FUNCTION.get(sub.material)
                 if entry is None and id(sub) in lenses:
                     entry = (LENS, None)
@@ -1804,67 +1953,40 @@ class LampPlan:
             lamp.light_id = entry[1]
             taken[entry] = lamp
 
-        def partner(lamp):
-            """A lit lamp whose entry this one can share: same function, end and side, else the
-            same function at its end on the other side when the type has no side (SIDELESS: the
-            right reverse lamp on the left one's entry), else its fallback function's at its end
-            (same side first)."""
+        def same_partner(lamp):
+            """A lit lamp whose entry this one can share with identical lighting behaviour: same
+            function, end and side, else same function and end when SIDELESS."""
             lit = [l for l in order if l.light_id is not None and l.front == lamp.front]
             twin = next((l for l in lit if l.function == lamp.function and l.side == lamp.side), None)
             if twin is None and lamp.function in SIDELESS:
                 twin = next((l for l in lit if l.function == lamp.function), None)
-            other = fallback(lamp.function, lamp.front)
-            if twin is None and other is not None:
-                near = [l for l in lit if l.function == other]
-                twin = next((l for l in near if l.side == lamp.side), near[0] if near else None)
             return twin
 
-        def pair_entry(lamp):
-            """An entry at a rear lamp's end freed for it: a left and a right lamp there of one
-            SIDELESS function (not head lamps) with an entry each share the left one's, and the
-            right one's goes to `lamp`; the least important such pair (PRIORITY), else None.
-            The two keep their type and light as before (issue #146)."""
-            if lamp.front:
+        def fallback_partner(lamp):
+            """A lit lamp of `lamp`'s fallback function at the same end (same side first)."""
+            other = fallback(lamp.function, lamp.front)
+            if other is None:
                 return None
-            pairs = []
-            for a in order:
-                if a.light_id is None or a.front != lamp.front or a.function not in SIDELESS or a.function == HEAD:
-                    continue
-                for b in order:
-                    if (
-                        b is not a
-                        and b.light_id is not None
-                        and b.light_id != a.light_id
-                        and b.front == a.front
-                        and b.function == a.function
-                        and (a.side, b.side) == ("L", "R")
-                        and taken.get(next((e for e in entries if e[1] == b.light_id), None)) is b
-                    ):
-                        pairs.append((a, b))
-            if not pairs:
-                return None
-            a, b = max(pairs, key=lambda p: (PRIORITY.get(p[0].function, 9), -p[0].area - p[1].area))
-            entry = next(e for e in entries if e[1] == b.light_id)
-            del taken[entry]
-            free.append(entry)
-            b.light_id = a.light_id
-            return entry
+            near = [l for l in order if l.light_id is not None and l.front == lamp.front and l.function == other]
+            return next((l for l in near if l.side == lamp.side), near[0] if near else None)
 
-        # Most important first, each an entry at its end. A rear lamp with none left there takes one
-        # a left and right pair frees by sharing (pair_entry), else one at the other end (lit, though
-        # it breaks with that end's panel) unless it can share a lamp's at its own end: a rear
-        # reverse lamp outranks a front fog lamp, as before. A fog lamp never does: the game's Lua
-        # never sets FogLights (only Siren), so on an entry at the other end it would only break with
-        # that end's panel (issue #146); it stays unlit.
+        # Most important first, each an entry at its end. A real emitter with none left there frees
+        # an own-end slot via _pair_entry, else takes a free opposite-end slot, else last-resort
+        # cross-end pairing (only when a car has more real functions than host slots). FOG never
+        # pairs or crosses ends (#146); POSITION falls back to HEAD/TAIL at its own end (#250).
         for lamp in order:
             pick = _best_entry(lamp, [e for e in free if place[e][0] == lamp.front], place)
-            if pick is None and partner(lamp) is None and lamp.function != FOG:
-                pick = pair_entry(lamp) or _best_entry(lamp, free, place)
+            if pick is None and same_partner(lamp) is None and lamp.function not in (FOG, POSITION):
+                pick = (
+                    _pair_entry(lamp, order, entries, taken, free)
+                    or _best_entry(lamp, free, place)
+                    or _pair_entry(lamp, order, entries, taken, free, any_end=True)
+                )
             if pick is not None:
                 take(lamp, pick)
         for lamp in order:
             if lamp.light_id is None:
-                twin = partner(lamp)
+                twin = same_partner(lamp) or fallback_partner(lamp)
                 if twin is not None:
                     lamp.light_id = twin.light_id
                 else:
@@ -1997,13 +2119,15 @@ class LampPlan:
 
     def bind_native_optics(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]) -> LampPlan:
         """Assign s9.byte2 (`lightId + 1`) to non-emitting native-optics triangles (detail_glass_*,
-        lights_glass, lamp-cover glass) strictly for broken-lamp shatter (`decalA`), NEVER for
-        cover emission (v4 FORZA_LampCover reads uniform MARP slot constants in the VS).
+        lights_glass, lamp-cover glass, passive reflectors, lights_gls_noemit) strictly for
+        broken-lamp shatter (`decalA`), NEVER for emission (v4 FORZA_LampCover reads uniform MARP
+        slot constants in the VS; FORZA_LampBacking resolves glow only from `emit_light_map`).
 
         Populates only `self.optics_tri_lamp`, leaving `self.lamps`, `self.tri_lamp`, `self.slots`,
         `rear_tail_lamp()`, `front_head_lamp()`, `report()`, and `patch_upvh()` untouched."""
         self.optics_tri_lamp.clear()
         self.__dict__.pop("_by_sub_light", None)
+        self.__dict__.pop("_by_sub_emit_light", None)
         if not optics_subs or not self.tri_lamp:
             return self
         surface_cache, own, by_end_side = self._assigned_lamp_surfaces(sections, place, mid_z, optics_subs)
@@ -2053,6 +2177,23 @@ class LampPlan:
             return 0
         lamp = self.lamps.get(key)
         return 0 if lamp is None or lamp.light_id is None else lamp.light_id + 1
+
+    def emit_light_map(self, sub) -> dict[int, int] | None:
+        """{tri_index: light_byte} for emitting triangles of `sub` (`tri_lamp` only, excluding
+        shatter-only `optics_tri_lamp` bindings), or None if no triangles emit."""
+        return self.emit_light_map_by_id(id(sub))
+
+    def emit_light_map_by_id(self, sid: int) -> dict[int, int] | None:
+        by_sub = self.__dict__.get("_by_sub_emit_light")
+        if by_sub is None:
+            by_sub = {}
+            lamps = self.lamps
+            for (sub_id, k), key in self.tri_lamp.items():
+                lamp = lamps.get(key)
+                if lamp is not None and lamp.light_id is not None:
+                    by_sub.setdefault(sub_id, {})[k] = lamp.light_id + 1
+            self._by_sub_emit_light = by_sub
+        return by_sub.get(sid)
 
     def sub_light_map(self, sub) -> dict[int, int] | None:
         """{tri_index: light_byte} for `sub` (non-zero bytes only), or None if no triangles are lit."""

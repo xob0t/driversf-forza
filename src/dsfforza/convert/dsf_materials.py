@@ -4636,9 +4636,15 @@ class Texturing:
         settings = ls.parse_lamp_settings(self.car_dir)
         all_techs = set(self.optics_backing_subs.values()) | set(self.optics_glass_subs.values())
         has_fh1_head = (not is_fm4) and bool(all_techs & ls.FH1_HEAD_EMITTER_TECHS)
-        has_head = bool(all_techs & ls.HEAD_TECHS)
+        has_head_any = bool(all_techs & ls.HEAD_TECHS)
         lb_slot = self._lamp_slot_by_lb(lamps) if lamps is not None else {}
         by_sid = {id(sub): sub for section in sections for sub in section.subsections}
+        head_lods = {
+            by_sid[sid].lod
+            for sub_dict in (self.optics_backing_subs, self.optics_glass_subs)
+            for sid, tech in sub_dict.items()
+            if sid in by_sid and tech in ls.HEAD_TECHS
+        }
 
         bak_idx_by_spec: dict = {}
         gls_idx_by_spec: dict = {}
@@ -4659,11 +4665,17 @@ class Texturing:
             dest_map = self.optics_glass_map if is_glass else self.optics_backing_map
             for sid, tech in sub_dict.items():
                 sub = by_sid.get(sid)
-                sub_lmap = lamps.sub_light_map(sub) if (lamps is not None and sub is not None) else {}
+                if lamps is not None and sub is not None:
+                    sub_lmap = (
+                        lamps.emit_light_map(sub) if hasattr(lamps, "emit_light_map") else lamps.sub_light_map(sub)
+                    )
+                else:
+                    sub_lmap = {}
                 lbs = sorted(set(sub_lmap.values())) if sub_lmap else [0]
                 if sub is not None and sub_lmap and len(sub_lmap) < len(sub.triangles()):
                     lbs = [0, *lbs]
                 behind = bool(self.optics_glass_behind.get(sid, False)) if is_glass else False
+                has_head = (sub.lod in head_lods) if sub is not None else has_head_any
                 lb_to_idx: dict[int, int] = {}
                 for lb in lbs:
                     slot = lb_slot.get(lb) if lb > 0 else None
