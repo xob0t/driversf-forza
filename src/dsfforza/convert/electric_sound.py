@@ -302,10 +302,44 @@ def _clone_voices(bank, prototype, voices, media, rows, ids):
     return result
 
 
-def _levels(source, pcm, gain, anchor_db, parent_db):
+@dataclass
+class Recording:
+    raw: bytes
+    samples: np.ndarray
+    seconds: float
+    source_db: float
+    wav_db: float
+
+
+def encode(bank, motor):
+    """Measure headroom before the common petrol + motor level is chosen."""
+    template = wb.Wem.parse(bank.media[0][1])
+    recordings = {}
+    for v in itertools.chain.from_iterable(motor.layers.values()):
+        x, rate = es.read_wav(motor.waves[v.index])
+        # Whole XMA loops. Use the signed PCM range for headroom under
+        # Wwise's 0 dB ceiling, then restore the source RMS below.
+        source = es.to_bank_rate(x, rate)
+        peak = np.abs(source).max()
+        if not peak:
+            raise ValueError("silent ElectricEngine recording")
+        pcm = np.round(source / peak * 32767).astype(int)
+        wem = template.with_data(wb.encode_ima_many([pcm], lookahead=True)[0], es.RATE)
+        samples = wem.pcm_arrays()[0].astype(float) / 32768
+        recordings[v.index] = Recording(
+            wem.build(),
+            samples,
+            len(pcm) / es.RATE,
+            20 * math.log10(es.rms(source) * motor.volume * v.gain),
+            20 * math.log10(es.rms(samples)),
+        )
+    return recordings
+
+
+def _levels(recording, anchor_db, parent_db):
     """Keep the original signal's level through IMA and the DSF exterior parent chain."""
-    target = 20 * math.log10(es.rms(source) * gain) + anchor_db
-    wav_db = 20 * math.log10(es.rms(pcm))
+    target = recording.source_db + anchor_db
+    wav_db = recording.wav_db
     # DSF's voice ceiling and tenths of a dB, as in engine_sound._apply_volume_mix.
     # Use the same initial volume for the interior and traffic copies. Their
     # offsets relative to Player Exterior are authored by DSF.
@@ -318,43 +352,32 @@ def _levels(source, pcm, gain, anchor_db, parent_db):
     }
 
 
-def _media(bank, motor, ids, decoded, anchor_db, parents):
-    template = wb.Wem.parse(bank.media[0][1])
+def _media(bank, motor, ids, decoded, anchor_db, parents, recordings):
     media, rows = {}, {}
     for name, voices in motor.layers.items():
         rows[name] = []
         for k, v in enumerate(voices):
-            x, rate = es.read_wav(motor.waves[v.index])
-            # Whole XMA loops. Use the signed PCM range for headroom under
-            # Wwise's 0 dB ceiling, then restore the source RMS below.
-            source = es.to_bank_rate(x, rate)
-            peak = np.abs(source).max()
-            if not peak:
-                raise ValueError("silent ElectricEngine recording")
-            pcm = np.round(source / peak * 32767).astype(int)
-            wem = template.with_data(wb.encode_ima_many([pcm], lookahead=True)[0], es.RATE)
+            recording = recordings[v.index]
             media[v.index] = next(ids)
-            raw = wem.build()
-            bank.media.append([media[v.index], raw])
+            bank.media.append([media[v.index], recording.raw])
             label = motor.waves[v.index].stem
-            samples = wem.pcm_arrays()[0].astype(float) / 32768
-            decoded.append((f"{name}_motor_{v.rpm}_{label}.wav", samples))
+            decoded.append((f"{name}_motor_{v.rpm}_{label}.wav", recording.samples))
             rows[name].append(
                 {
                     "slot": k,
                     "template_rpm": None,
                     "forza": label,
                     "rpm": v.rpm,
-                    "seconds": len(pcm) / es.RATE,
-                    "bytes": len(raw),
+                    "seconds": recording.seconds,
+                    "bytes": len(recording.raw),
                     "definition_gain": v.gain,
-                    **_levels(source, samples, motor.volume * v.gain, anchor_db, parents[name]),
+                    **_levels(recording, anchor_db, parents[name]),
                 }
             )
     return media, rows
 
 
-def install(bank, sets, motor, decoded, anchor_db):
+def install(bank, sets, motor, decoded, anchor_db, recordings):
     """Add motor voices alongside hybrids' petrol loops, replacing them entirely for EVs."""
     used = es.bank_ids(bank)
     # Temporary unique IDs, remapped along with every other ID by fresh_ids.
@@ -362,7 +385,7 @@ def install(bank, sets, motor, decoded, anchor_db):
     # All clones use the first Sound's routing in each layer. Its RPM
     # volume RTPC has already been zeroed by retune.
     parents = {name: es.slot_mix_info(bank, slots[0], 1.0)[0] for name, slots in sets.items()}
-    media, rows = _media(bank, motor, ids, decoded, anchor_db, parents)
+    media, rows = _media(bank, motor, ids, decoded, anchor_db, parents, recordings)
     owners = {sid: name for name, slots in sets.items() for slot in slots for sid in slot.sounds}
     objs = bank.by_id()
     covered = set()

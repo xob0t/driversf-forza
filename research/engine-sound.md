@@ -371,9 +371,13 @@ relative to PCM full scale. There is no petrol track to match, and
 DSF 250 supplies no recorded reference. This preserves the authored
 signal without using the unrelated donor petrol level.
 
-Use the signed 16-bit range for each recording, measure RMS again
-after IMA, and subtract that dB value from the target. Apply DSF's
-0 dB voice ceiling and subtract the Player Exterior parent gain before
+Use the signed 16-bit range for each motor recording and measure RMS
+again after IMA. DSF clamps each voice at 0 dB (`Driver.exe`
+`0x00c7594c`). For a hybrid, each recording therefore bounds the shared
+offset by `20 log10(decoded RMS / source RMS with authored gains)`.
+Take the minimum of the petrol anchor and all these bounds from both
+engines. Clamping each voice separately would change their ratios.
+Subtract decoded RMS in dB and the Player Exterior parent gain before
 quantizing the Sound value to tenths of a dB. The volume RTPCs on
 the RPM layers are already neutralized by `retune`. Assign the same
 Sound value to all copies so the DSF interior and traffic offsets stay
@@ -387,6 +391,20 @@ In the earlier build, template 179 attenuated direct motor recordings
 by another 1 dB and the CT200h and CR-Z motor paths missed their
 respective +12.65 and +5.34 dB petrol offsets.
 
+To check the mix, rebuild the Volt, CR-Z and CT200h on every eligible
+template, then decode the resulting WEMs and add the parent and Sound
+gains. Compare each motor voice to its pre-fade target and subtract
+each petrol voice's error in the same set to check their relative level.
+With separate clamps, 52 of 122 CT200h conversions missed the ratio by
+as much as 2.384 dB. The shared limit reduced the offset on those 52 by
+0.43..2.39 dB and left the other 70, all CR-Z conversions and the actual
+template 179 offsets unchanged. Across all 366 banks, each motor level
+was within 0.054 dB and every motor-to-petrol ratio within 0.106 dB
+of the targets, including voices above redline. These comparisons use
+the report's 0.01 dB precision. The Volt's largest error was 0.029 dB.
+The interior A path retained its -6 dB offset and all B paths matched
+the exterior reference. Every layer volume RTPC was zero.
+
 ### Conversion to DSF
 
 The converter requires the original ET, a positive motor level, and either
@@ -397,8 +415,8 @@ result becomes `config > 5` at +0x113 (`0x824d690c..693c`).
 `0x82bd2f2c..30` passes this byte to `0x82bcb4e8` where zero skips
 the event lookup at `0x82bcb50c`. The traffic Leaf's config 3 and
 absence of a stock motor row give no evidence for the event firing
-there. For FH1 we
-require the FM4 motor-only tuning shared by the Volt, Leaf and Roadster.
+there. For FH1 we require the FM4 motor-only tuning shared by the
+Volt, Leaf and Roadster.
 All three groups must be explicitly disabled, with zero cylinders,
 0..13999 audio RPM, motor level 0.35 and all ten `GlobalCarVolume`
 coefficients and knots zero. The FH1 and FM4 Leaf ETs differ only in
@@ -460,13 +478,17 @@ the Volt conversion left exactly eight motor media under the play events.
 
 All five banks parsed with wwiser. vgmstream agreed sample-for-sample
 with the WEM decoder on 40/40 motor recordings. SNR against the decoded
-XMA resampled to 32 kHz was 41.05..51.68 dB. Largest absolute last-to-first
-sample step was 0.1243 full scale. In the offline sweep the first and last
-second RMS were 0 and 0.13235 for the motor-only cars, 0 and 0.26703 for
-the CR-Z, 0.01846 and 0.22047 for the CT200h. Every B layer covered each
+XMA resampled to 32 kHz and normalized to the encoder's input peak was
+40.95..51.85 dB. Largest absolute last-to-first sample step was 0.126
+full scale. In the offline sweep the first and last second RMS were
+0 and 0.10940 for the motor-only cars, 0 and 0.27020 for the CR-Z,
+0.03365 and 0.21934 for the CT200h. Every B layer covered each
 integer RPM from max(1, idle) to redline. The six hybrid layer onsets
 matched the table. Overlap detune was 0.0 cents and pitch error at most
-27.9 cents within the event. Against unbounded pitch the three motor-only
+27.9 cents within the event on these five production banks. Across the
+122 templates using the default RPM span, the largest overlap detune
+was 1.0 cent on the CR-Z and 0.2 on the CT200h.
+Against unbounded pitch the three motor-only
 reports show 272.7..312.9 cents at theoretical overrun (18721..19162 RPM)
 because the event ends at 16000.
 

@@ -1659,6 +1659,18 @@ def _peak_normalize(x: np.ndarray, target: float = PEAK_TARGET) -> np.ndarray:
     return x * (target / peak) if peak > 0 else x
 
 
+def _hybrid_anchor(anchor_db, recordings, petrol, decoded_rms):
+    # Driver.exe 0x00c7594c clamps each voice at 0 dB. Reduce the shared
+    # offset once so no recording needs more than its decoded RMS, keeping
+    # the ratios between both engines even on the loudest templates.
+    limit = min(r.wav_db - r.source_db for r in recordings.values())
+    for name, rows in petrol.items():
+        for (eff, _, _), wav in zip(rows, decoded_rms[name], strict=True):
+            if eff > 0 and wav > 0:
+                limit = min(limit, 20 * math.log10(wav / eff))
+    return min(anchor_db, limit)
+
+
 def _apply_volume_mix(
     bank: wb.Bank,
     sets: dict[str, list[Slot]],
@@ -1666,6 +1678,7 @@ def _apply_volume_mix(
     decoded_rms: dict[str, list[float]],
     tpl_mix: dict[str, list[tuple[float, float]]],
     forza: dict,
+    recordings,
 ) -> tuple[float, dict[str, list[dict]]]:
     """Compute Forza's per-slot target effective dB (A2_thr0 joint A+B upper-half anchor),
     write Sound.volume onto every Sound of each slot, and return (anchor_db, per-set metrics)."""
@@ -1696,6 +1709,8 @@ def _apply_volume_mix(
             forza_upper += sum(eff * eff for eff, _, _ in rows[half:]) / (len(slots) - half)
 
     anchor_db = 10.0 * math.log10(tpl_upper / forza_upper) if tpl_upper > 0 and forza_upper > 0 else 0.0
+    if recordings:
+        anchor_db = _hybrid_anchor(anchor_db, recordings, forza_slot, decoded_rms)
     objs = bank.by_id()
     metrics: dict[str, list[dict]] = {}
     for name, slots in sets.items():
@@ -1731,7 +1746,7 @@ def _apply_volume_mix(
     return anchor_db, metrics
 
 
-def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded):
+def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recordings):
     host_wavs = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
     objs = bank.by_id()
     tpl_mix = {
@@ -1782,7 +1797,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded):
         decoded_rms[name] = dec_rms
         loop_rows[name] = rows
 
-    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza)
+    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza, recordings)
     report["anchor_db"] = round(anchor_db, 2)
     anchor_gain = round(10.0 ** (anchor_db / 20.0), 3)
     for name in sets:
@@ -1827,7 +1842,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded):
     return anchor_db
 
 
-def _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions):
+def _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions, recordings):
     from dsfforza.convert import electric_sound
 
     # Adding motor children changes the hierarchy. Check the original
@@ -1837,7 +1852,7 @@ def _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emission
     problems = same_structure(host, bank, identity, host.bank_id)
     if problems:
         raise RuntimeError("invalid pre-motor structure: " + "; ".join(problems[:5]))
-    rows = electric_sound.install(bank, sets, motor, decoded, anchor_db)
+    rows = electric_sound.install(bank, sets, motor, decoded, anchor_db, recordings)
     report["motor"] = {
         "bank": "ElectricEngine.fsb",
         "volume": motor.volume,
@@ -1900,7 +1915,10 @@ def build_sound(
     lo_new, hi_new = int(round(idle)), int(round(redline))
     span = vehicle_rpm_span(lo_new, hi_new, engine_rpm)
     report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
+    from dsfforza.convert import electric_sound
+
     decoded = []
+    recordings = electric_sound.encode(bank, motor) if motor else {}
     if motor and motor.alone:
         # The original motor signal is already relative to PCM full scale.
         # There is no simultaneous petrol track to rebase it against.
@@ -1911,10 +1929,10 @@ def build_sound(
         for off in (0x14, 0x1C, 0x24, 0x28, 0x2C, 0x68, 0x6C, 0x70, 0x74, 0x78):
             struct.pack_into("<I", vsvh, off, 0)
     else:
-        anchor_db = _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded)
+        anchor_db = _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recordings)
     structure = sbak
     if motor:
-        structure = _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions)
+        structure = _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions, recordings)
     struct.pack_into("<II", vsvh, 0x94, lo_new, hi_new)
     old_type = struct.unpack_from("<I", vsvh, ENGINE_TYPE_FIELD)[0]
     if engine is not None:

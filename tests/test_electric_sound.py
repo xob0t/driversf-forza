@@ -250,3 +250,12 @@ def test_hybrid_checks_petrol_structure_before_adding_motor():
             else:
                 raise AssertionError("accepted a broken petrol hierarchy")
             install.assert_not_called()
+
+
+def test_hybrid_anchor_respects_both_engines_headroom():
+    recording = electric_sound.Recording(b"", np.zeros(0), 0, -18, -9)
+    petrol = {"A": [(0.25, 1, 1)]}
+    # The motor has 9 dB of headroom, petrol has 20 log10(2) dB.
+    assert es._hybrid_anchor(3, {0: recording}, petrol, {"A": [0.5]}) == 3
+    assert es._hybrid_anchor(12, {0: recording}, petrol, {"A": [0.5]}) == 20 * math.log10(2)
+    assert es._hybrid_anchor(12, {0: recording}, petrol, {"A": [1.0]}) == 9
