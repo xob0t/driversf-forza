@@ -124,6 +124,12 @@ class Layers:
 
     images: list = field(default_factory=list)
 
+    def add(self, box, track, image):
+        if track not in self.tracks:
+            self.tracks.append(track)
+        self.images.append(image)
+        self.boxes.append((box, self.tracks.index(track)))
+
     def layout(self, width, height, view):
         """Fit the artwork and the source layers at a common scale, aligned to BC3 blocks."""
         w, h = view[1] - view[0], view[3] - view[2]
@@ -178,6 +184,113 @@ class Layers:
         plan.layers = [(box, tiles[i], index) for i, (box, index) in enumerate(self.boxes)]
 
 
+def _ramp_slide(slide, channels):
+    """A single curve drives RGB exactly when the channels' normalized keys
+    (including both handles) agree. Constant channels carry no motion."""
+    if len(channels) != 3 or not 0 < slide["dur"] < 65536:
+        return None
+    common = None
+    for keys in channels.values():
+        if not 1 <= len(keys) <= KEYS:
+            return None
+        base = keys[0][1]
+        span = keys[-1][1] - base
+        if not span:
+            if any(k[1] != base for k in keys) or any(k[3] != base or k[5] != base for k in keys[:-1]):
+                return None
+            continue
+        points = []
+        for j, (t, v, _, a, _, b) in enumerate(keys):
+            if j == len(keys) - 1:
+                a = b = v
+            u, c1, c2 = ((x - base) * 100 / span for x in (v, a, b))
+            if not (0 <= t <= slide["dur"] and min(u, c1, c2) >= 0 and max(u, c1, c2) <= 100):
+                return None
+            points.append((t, u, 0, c1, 0, c2))
+        curve = Slide(slide["dur"], tuple(points))
+        if common and common.pack() != curve.pack():
+            return None
+        common = curve
+    return common
+
+
+def _colour_tracks(dash, comp, tach_max):
+    """Material RGB tracks, bound to the model whose material they animate."""
+    slide = next((s for s in dash.slides[comp] if s["name"].upper() == "PROGRESS"), None)
+    if not slide or not (0 < tach_max < 65536 and int(tach_max) == tach_max):
+        return {}
+    channels = {}
+    for entry in slide["entries"]:
+        for on, index in entry["tracks"]:
+            if not on:
+                continue
+            tr = dash.bgf["tracks"][index]
+            channel = ds.HP.get(tr["prop"] & 0xFFFFFF)
+            if channel not in ("diffuse.r", "diffuse.g", "diffuse.b"):
+                return {}
+            model = dash.E[tr["elem"]].parent
+            channels.setdefault(model, {})[channel] = tr["keys"]
+    result = {}
+    for model, rgb in channels.items():
+        curve = _ramp_slide(slide, rgb)
+        if not curve:
+            return {}
+        result[model] = Track(curve, None, int(tach_max))
+    return result
+
+
+def _colour_layers(dash, view, tach_max, shown, layers):
+    """Preserve the scene at rest, including black ticks. For a colour ramp the
+    full-composite endpoint includes the static overlays above each tick.
+    Source-over with fixed alpha is affine in the model's RGB, so interpolation
+    between these endpoints is exact on disjoint supports."""
+    key = "METER_TACH"
+    comp = dash.bound(key)
+    if comp is None or key in layers.meters:
+        return
+    curves = _colour_tracks(dash, comp, tach_max)
+    if not curves or len(layers.boxes) + len(curves) > ROW:
+        return
+    saved = dash.comp_state[comp]
+
+    def composite():
+        return np.asarray(ds.render(dash, ds.PRES_W, keep=lambda i: i not in layers.elements, ss=1, view=view))
+
+    try:
+        dash.set_slide(comp, "PROGRESS", frac=0)
+        base = composite()
+        dash.set_slide(comp, "PROGRESS", frac=1)
+        full = composite()
+        support = shown & np.any(base[:, :, :3] != full[:, :, :3], axis=2)
+        used = np.zeros_like(shown)
+        pieces = []
+        for item in dash.drawables():
+            model = item[-2]
+            if model not in curves:
+                continue
+            layer = _layer(dash, item, view)
+            if not layer:
+                continue
+            (x0, x1, y0, y1), image = layer
+            rect = np.s_[y0 - view[2] : y1 - view[2], x0 - view[0] : x1 - view[0]]
+            hit = (image[:, :, 3] != 0) & support[rect]
+            if not hit.any():
+                continue
+            if (used[rect] & hit).any():
+                return
+            used[rect] |= hit
+            image[:, :, :3] = full[rect][:, :, :3]
+            image[:, :, 3] = hit * 255
+            pieces.append(((x0, x1, y0, y1), curves[model], image))
+        if not pieces or not np.array_equal(used, support):
+            return
+        layers.meters.add(key)
+        for box, track, image in pieces:
+            layers.add(box, track, image)
+    finally:
+        dash.comp_state[comp] = saved
+
+
 def collect(dash, view, tach_max, shown):
     layers = Layers()
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
@@ -197,9 +310,6 @@ def collect(dash, view, tach_max, shown):
                 continue
             layers.meters.add(key)
             layers.elements.update(curves)
-            track = curves[i]
-            if track not in layers.tracks:
-                layers.tracks.append(track)
-            layers.images.append(image)
-            layers.boxes.append((box, layers.tracks.index(track)))
+            layers.add(box, curves[i], image)
+    _colour_layers(dash, view, tach_max, shown, layers)
     return layers

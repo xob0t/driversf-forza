@@ -33,6 +33,9 @@ static const float kMphInput = 0.0125f;  // id 2's input: mph x 0.0125 (DAT_00DD
 static const float kKmhPerMph = 1.609344f;
 static const float kDigitPitch = 23.0f / 256.0f;  // the game's digit cells: (digit + 1) x 23/256
 
+// Two RPM strips per atlas column. Each 256-texel half holds 11 cells.
+static const float kTachPitch = 23.0f / 512.0f;
+
 typedef void(__fastcall* UpdateFn)(void* inputs, void* edx);
 
 struct FlashClock {
@@ -43,10 +46,10 @@ struct FlashClock {
 static FlashClock clocks[kPlayers] = {};
 static bool kmh_enabled;
 
-static void write_digits(float* cells, int value, int count)
+static void write_digits(float* cells, int value, float pitch)
 {
-    for (int comp = 0; comp < count; ++comp) {
-        cells[comp] = (comp == 0 || value > 0) ? (float)(value % 10 + 1) * kDigitPitch : 0.0f;
+    for (int comp = 0; comp < 4; ++comp) {
+        cells[comp] = (comp == 0 || value > 0) ? (float)(value % 10 + 1) * pitch : 0.0f;
         value /= 10;
     }
 }
@@ -61,14 +64,14 @@ static void write_dash(uint8_t* object, FlashClock& clock, LONGLONG now, LONGLON
     float* data = (float*)(object + kDigiData);
     float mph = *(float*)(object + 4) / kMphInput;
     if (kmh_enabled && mph >= 0.0f && mph <= 2000.0f)
-        write_digits(data + 4 * (kKmhId - 1), (int)(mph * kKmhPerMph + 0.5f), 4);
+        write_digits(data + 4 * (kKmhId - 1), (int)(mph * kKmhPerMph + 0.5f), kDigitPitch);
 
     // FUN_00891670: needle id 1 is rpm / 5000. Leave id 5.x (static) untouched.
     float rpm = *(float*)object * 5000.0f;
     if (!(rpm >= 0.0f && rpm < 100000.0f)) rpm = 0;
     int value = (int)(rpm + 0.5f);
-    write_digits(data + 12, value, 4);
-    data[17] = value >= 10000 ? (value / 10000 + 1) * kDigitPitch : 0.0f;
+    write_digits(data + 12, value, kTachPitch);
+    data[17] = value >= 10000 ? (value / 10000 + 1) * kTachPitch : 0.0f;
     data[19] = rpm;
 
     // FM4 0x82369a38 / FH1 0x826ae994: strictly above 90% of redline.
@@ -121,8 +124,8 @@ int mod_dash_selftest()
     if (timers[0].vehicle || data[18] || data[19] != 12500 || data[16] != 7.0f) return __LINE__;
     if (data[8] != 2*kDigitPitch || data[9] != 7*kDigitPitch || data[10] != 2*kDigitPitch || data[11])
         return __LINE__;  // 161 km/h
-    if (data[12] != kDigitPitch || data[13] != kDigitPitch || data[14] != 6*kDigitPitch ||
-        data[15] != 3*kDigitPitch || data[17] != 2*kDigitPitch) return __LINE__;
+    if (data[12] != kTachPitch || data[13] != kTachPitch || data[14] != 6*kTachPitch ||
+        data[15] != 3*kTachPitch || data[17] != 2*kTachPitch) return __LINE__;
     data[0] = other[0] = 0.5f;
     write_dash(objects[0], timers[0], 600, 2000);
     write_dash(objects[1], timers[1], 800, 2000);
@@ -132,7 +135,7 @@ int mod_dash_selftest()
     *(void**)(objects[0] + kVehicle) = objects[1];
     *(float*)objects[0] = 0.0f;
     write_dash(objects[0], timers[0], 1200, 2000);
-    if (data[18] || data[12] != kDigitPitch || data[13] || data[14] || data[15] || data[17]) return __LINE__;
+    if (data[18] || data[12] != kTachPitch || data[13] || data[14] || data[15] || data[17]) return __LINE__;
     data[0] = 0.45f;
     write_dash(objects[0], timers[0], 1400, 2000);
     *(void**)(objects[1] + kVehicle) = nullptr;

@@ -44,6 +44,9 @@ KMH_DIGITS = [(3, k) for k in range(4)]  # km/h digits: dsfcars.asi [dash] write
 TACH_DIGITS = [(4, k) for k in range(4)] + [(5, 1)]  # id 5.0 stays static
 STATIC = (5, 0)  # never written: no offset
 DIGIT_PITCH = 23 / 256  # v between digit cells (blank, 0..9)
+# Two 11-cell RPM strips per 512-high column. Each half has 256 texels,
+# so floor(256/11)=23 per cell. The ASI writes these offsets directly.
+TACH_PITCH = DIGIT_PITCH / 2
 GEAR_PITCH = 1 / 7  # v between gear cells (R, 1..6)
 # Bar columns (height H = 512): rest occupies rows 0..255 and lit rows 256..511, placing the
 # boundary at y = 256 (an exact DXT5 4x4 block boundary, zero cross-block colour bleed).
@@ -2259,14 +2262,17 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # Texture: columns on the right, the artwork on the left. The digital dials draw
     # opaque (no alpha test), so every cell carries the artwork under it.
     x = W
-    cols = []  # (kind, slot index, x, width)
+    cols = []  # (kind, slot index, x, width, strip y)
+    pitches = {"speed": DIGIT_PITCH, "tach": TACH_PITCH, "gear": GEAR_PITCH}
     for kind, _, cell, slots in columns:
-        pitch = int(DIGIT_PITCH * H) if kind != "gear" else int(GEAR_PITCH * H)
+        pitch = int(pitches[kind] * H)
         aspect = (cell[1] - cell[0]) / max(1, cell[3] - cell[2])
         w = max(4, int(math.ceil((pitch - 2 * CELL_MARGIN) * aspect / 4.0)) * 4) + 2 * CELL_MARGIN
         for j in range(len(slots)):
-            x -= w
-            cols.append((kind, j, x, w))
+            start = H // 2 if kind == "tach" and j % 2 else 0
+            if start == 0:
+                x -= w
+            cols.append((kind, j, x, w, start))
     # Bar columns: one per (rest, first, second colour, steps between the changes).
     signatures, sig_img = {}, None
     if lit.any() or edges:
@@ -2286,7 +2292,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         uniq, inverse, freq = np.unique(keys, axis=0, return_counts=True, return_inverse=True)
         # Preserve the legacy bar budget when adding a tachometer. The extra
         # digits share the artwork reserve, never the last 64 pixels of artwork.
-        tach_width = sum(w for kind, _, _, w in cols if kind == "tach")
+        tach_width = sum(w for kind, _, _, w, start in cols if kind == "tach" and not start)
         room = max(0, min(MAX_BAR_COLUMNS, (x + tach_width - 256) // COLUMN, (x - 64) // COLUMN))
         order = np.argsort(-freq)
         keep = set(order[:room].tolist())
@@ -2329,10 +2335,10 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # offset. Each slot has its own column: the artwork under it differs.
     digs: list = []  # (x0, x1, y0, y1, uvbox, slot)
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
-    for kind, j, cx, cw in cols:
+    for kind, j, cx, cw, start in cols:
         _, cells, cell, slots = next(c for c in columns if c[0] == kind)
         r = slots[j]
-        pitch = DIGIT_PITCH * H if kind != "gear" else GEAR_PITCH * H
+        pitch = pitches[kind] * H
         ch = int(pitch) - 2 * CELL_MARGIN
         x0, x1 = max(0, r[0]), min(base_img.shape[1], r[1])
         y0, y1 = max(0, r[2]), min(base_img.shape[0], r[3])
@@ -2347,7 +2353,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 out[: g.shape[0], : g.shape[1]] = out[: g.shape[0], : g.shape[1]] * (1 - a) + g[..., :3] * a
             tile = Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8)).convert("RGBA")
             tile = tile.resize((cw - 2 * CELL_MARGIN, ch), Image.LANCZOS)
-            y = int(round(n * pitch)) + CELL_MARGIN
+            y = start + int(round(n * pitch)) + CELL_MARGIN
             plan.blit(cx + CELL_MARGIN, y, tile)
             # the margins repeat the cell's edge texels: filtering at its border stays inside it
             t = np.asarray(tile)
@@ -2364,7 +2370,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         if b - a < 1 or row1 - row0 < 1:
             continue
         u0, u1 = (cx + CELL_MARGIN) / W, (cx + cw - CELL_MARGIN) / W
-        v0, v1 = CELL_MARGIN / H, (CELL_MARGIN + ch) / H
+        v0, v1 = (start + CELL_MARGIN) / H, (start + CELL_MARGIN + ch) / H
         uvbox = (
             u0 + (u1 - u0) * (a - x0) / (x1 - x0),
             v0,
@@ -2452,9 +2458,10 @@ def digi_data(mph: float, rpm: float, gear: int, redline: float) -> dict:
     """g_fDigiData as FUN_00891670 fills it: (id, comp) -> v offset."""
     out = {RPM: 0.5 * min(rpm, redline) / max(1.0, redline), GEAR: gear / 7.0, (7, 0): 0.5 if gear else 0.0}
     for slots, value in ((SPEED_DIGITS, mph), (KMH_DIGITS, mph * KMH_PER_MPH), (TACH_DIGITS, rpm)):  # km/h: dsfcars.asi
-        digits = str(int(round(abs(value))))
+        pitch = TACH_PITCH if slots == TACH_DIGITS else DIGIT_PITCH
+        digits = str(int(abs(value) + 0.5))
         for k, slot in enumerate(slots):
-            out[slot] = (int(digits[-1 - k]) + 1) * DIGIT_PITCH if k < len(digits) else 0.0
+            out[slot] = (int(digits[-1 - k]) + 1) * pitch if k < len(digits) else 0.0
     return out
 
 

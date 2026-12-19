@@ -810,8 +810,7 @@ scene). Uses per-car `.xds`, `Media/cars/Shared.zip` `dashboards/`, and vector
 fonts `dg1..dg5_vector_aa.dt` (`Media/UI/Fonts.zip`, `fontmap.xml`). UIContract
 bindings: `TEXT_SPEED`, `TEXT_GEAR`, `TEXT_TACH`; `METER_TACH`/`METER_SPEED`/
 `METER_FUEL` (PROGRESS slide Bezier tracks); `COCKPIT_LIGHT` (ON/OFF slides);
-`SHIFT_LIGHTS` (progress + FLASH). Scene carries `TACH_MAX` and baked units
-(45/376 scenes are km/h). All 376 scenes across FH1/FM4 decode and render.
+`SHIFT_LIGHTS` (progress + FLASH). Scene carries `TACH_MAX` and a speed-unit enum (see #601 below). All 376 scenes across FH1/FM4 decode and render.
 
 ### What DSF can draw live (confirmed-static; confirmed-runtime)
 
@@ -827,7 +826,7 @@ snapshot and uploaded by `FUN_008A4660` as `g_fDigiData` (28 floats):
 | --- | --- |
 | `1, 0` | `rpm / p42 × 0.5` (clamped `[p40, p42]`) |
 | `2, 0..3` | mph digits (units..thousands): `(digit + 1) × 23/256`, `0` = leading blank (clamped `[p606, p605]`) |
-| `3..5` | Unused (`0`); `dsfcars.asi [dash]` writes km/h digits on `3` |
+| `3..5` | Vanilla leaves these zero. The dash module supplies km/h, RPM digits, elapsed FLASH time and RPM (below). |
 | `6, 0` | `gear / 7` (`0` = reverse; no neutral) |
 | `7, 0` | `0.5` when gear != reverse |
 
@@ -850,7 +849,7 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    `0..9`) composited over that slot's artwork. Sets `p605 = 255` when no speed
    needle exists.
 3. **Gear (`id 6`):** 7-cell column (`1/7` pitch: `R, 1..6`).
-4. **RPM bars (`id 1`):** Sampled at `RPM_STEPS` (40) over `min(redline, TACH_MAX)`
+4. **RPM bars** use the live Anark tracks below where supported. The fallback for mixed transforms and masks samples at `RPM_STEPS` (40) over `min(redline, TACH_MAX)`
    (up to 2 colour changes per pixel; sweeping needles ignored), filtered onto
    >= 1 mm cells (`PIECE_SIZE`, Gaussian blur sigma 0.4 cell), grouped into
    watertight zipper-triangulated row runs (`cell_runs`, `run_outline`, `zipper`)
@@ -968,12 +967,8 @@ rules in `digital_dash.py` and `dash_scene.py`:
    (`0x826ae994..0x826ae9e0`, `0.9` at `0x82043938`, `0x827d82b0`):
    `frac = rpm / (0.9 * redline)`; `> 1.0` plays the looping `FLASH` slide over
    wall-clock time, `<= 1.0` scrubs `PROGRESS` at `frac`. Affects 119/415
-   scenes (all 119 carry both slides). Choosing a single static snapshot frame
-   of `FLASH` (currently `t = 150 ms` in `dash_scene.apply_state()`) and
-   clamping `digital_dash.build_plan()` to `PROGRESS` at `1.0` (which leaves
-   `FLASH`-only lamps such as `LOT_EvoraType124_10` unlit because DSF's
-   `g_fDigiData` cannot blink over time) remain explicitly open under
-   `TODO(fit, #506)`.
+   scenes (all 119 carry both slides). The live path evaluates both slides in the native shader. The
+   offline scene takes elapsed milliseconds and loops at the same slide duration.
 4. **Vector font concave curves (`_glyph_triangles`, `_rasterize_curves_batch`):**
    FM4 Xenos VS `0x82216220` computes `pos.x = abs(x)` and
    `sign = (x > 0) - (x < 0)`. Both PS variants evaluate signed `u^2 - v`:
@@ -1025,16 +1020,96 @@ their full concave inner contours. Offline `render_compare diff` (`out/rc/digita
 confirms zero non-display changes across all 5 digital-dash cars and zero byte
 changes on analog control `FOR_MustangBOSS429_70`.
 
-**Remaining fitted/open items in #506:** Undriven readouts in
-`dash_scene.apply_state()` (fuel/water/oil/odometer/clock — `g_fDigiData` carries
-rpm/speed/gear only, #513), static `FLASH` shift-light frame selection and
-`FLASH`-only lamps (`LOT_EvoraType124_10`), Forza's `digital_gauge`
-render-target colour transfer, `_shown_box`'s `0.9` display-coverage threshold,
-and RPM-piece pixel-diff/cell/segment discretization thresholds
-(`LIT_DIFFERENCE`, `PIECE_SIZE`, `CELL_SHOWN`, `EDGE_SHOWN`, `SEGMENT_*`,
-`STATIC_*`, `CELL_BLUR`, `MAX_BAR_COLUMNS`, `PALETTE`), because 113 `METER_TACH`
-scenes combine 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks
-and 283 diffuse ramps occluded by textured static overlays.
+### Speed-unit contract (#601, confirmed-static)
+
+`LIST_SPEED_UNIT` hashes to `0x447e03` in both games (FH1 string
+`0x82042c28`, FM4 `0x82031888`). FH1 `0x826a5f10..54` reads the integer
+enum, maps 0 to unit 0x15 and 1 to 0x16, and stores it at gauge +0x1a4.
+The speed needle uses it at `0x826addac` and the text formatter at
+`0x826a6574..7c`. Conversion at `0x8255eb90` uses the double at
+`0x834870e8 + 24 * unit + 8`. Initializer `0x82ca81a0..8248` copies
+2.23690009 from `0x82230428` and 3.59999990 from `0x82230420`. Those
+convert m/s to mph and km/h. Keep DSF's existing international-mile
+conversion for the resulting speedometer and digits.
+
+All 415 cached scenes supply the integer field (306 mph, 109 km/h).
+The previous label search disagrees in 65 scenes, including 23 with
+a bound speed text or meter. It remains a fallback only for a missing or
+invalid field. The FH1 Mercedes S65 AMG has enum 1 and a 360 km/h scale.
+The same port changes from 51 to 82 degrees per 80 mph and from a p605
+limit of 360 to 223.7 mph. The CL65 and Range Rover have enum 0.
+
+### Live Anark display tracks (#506, confirmed-static)
+
+The private Volt material retains GPCH 157 for depth. Both 157 and the
+original colour program 163 reconstruct position from short4.xyz / 4096
+and a constant 1. The replacement colour program `FORZA_Dashboard`
+(`0xF024A060,100`) keeps that transform, `1 - z/w` output alpha and the
+ordinary digital UV offsets. A negative short4.w stores
+`-(1 + first + 128 * last)` for the span of intersecting layers. In those
+vertices TEXCOORD.xy samples the static scene and .zw holds presentation
+coordinates. The partition clips pieces against actual UV triangles,
+including slivers whose centres are outside. Overlapping light halos share
+one surface. Their boxes select the layers composited in source order.
+
+The hook after `FUN_008919A0` supplies inputs in the unused portion of the
+28-float array copied at `0x0087AA7F`. Four RPM digits use id 4, the fifth
+uses 5.y, and 5.x stays zero for static artwork. Two strips of eleven
+cells share a column, so the pitch is `floor(256/11) / 512 = 23/512`.
+Id 5.w is the first needle input times 5000. Id 5.z is elapsed milliseconds
+since that player's bar value first exceeded 0.45, reset on leaving FLASH,
+vehicle change or loss of vehicle. The threshold follows from id 1.x =
+0.5 × RPM / p42 and the Forza 0.9 rule above. The shader uses RPM / TACH_MAX
+for a tach and id 1.x / 0.45 for shift progress. It loops FLASH modulo the
+authored duration. FM4 Lotus Evora Type 124 has 58 tach elements over
+2810 ms at TACH_MAX 8000, with the first two transitions at 0–10 and
+100–110 ms. Its lamp has no PROGRESS keys. FLASH is a 1000 ms loop with
+opacity keys 30%, 100%, 100%, 30% at 100, 150, 800 and 850 ms.
+
+Material colour ramps are separable when the changing R/G/B curves agree
+after normalization to their endpoints, including both cubic handles.
+Constant channels stay constant. With fixed alpha the source composite
+is affine in each changing colour, so the two fully composited endpoints
+retain the static foreground over the ticks. Reject overlapping or incomplete
+supports. FH1 Ferrari 599XX has 46 such ticks (37 white, nine red) over
+6500 ms. FXX and MC12 Corsa have 54 each. The shader interpolates sampled
+linear colours. Exact equivalence to Anark's blending space is unproven.
+
+The texture remains one 512×512 single-mip sRGB BC3. The opaque colour
+pass ignores base alpha. Each model gets two 64-byte records there,
+PROGRESS and FLASH. Duration and millisecond key times use unsigned 16-bit
+integers. Values and both cubic handles are UNORM16, so the worst rounding
+error is 0.5/65535 of full scale. The shader evaluates the BGF cubic between
+actual keys and holds the first and last values outside. Each BC3 alpha
+block has two constant 2×4 halves. The endpoints are the two original bytes,
+including coincident values. Reads at `((2*k+1)/512, (4*row+2)/512)` put all
+four bilinear taps inside the same half-block, even at the first and last
+bytes with wrap addressing. Explicit zero derivatives select level zero.
+sRGB decoding affects RGB only. Model tiles start below the control rows,
+with BC3-aligned allocations and a repeated border. The test decodes the
+actual DDS and checks all four taps of every byte for all 128 positions.
+
+### Gauge pixel shaders (#506, confirmed-static)
+
+The race `cockpit_digital_gauge` pass in `shaders_v16.fxobj` samples
+`digitalGaugeSampler` (tf1), squares RGB and multiplies by DigitalGaugeScale
+(FH1 PS 0x9f250 c157, FM4 PS 0x25cdc c81). Shadow is bounded below by
+MinShadowValue (c156 and c82 respectively). Both shared Normal.xml blocks
+set scale 0.09 and minimum shadow 0.95. With fog disabled the output after
+the square root is `fetchedRGB * sqrt(0.09 * shadow)`. Running each pass
+through the Xenos emulator in `tools/re/forza_lens.py` gives 0.300000 for a
+white fetch in light and 0.292404 at the minimum, as predicted. A fetch
+of 0.248289 gives 0.074487 and 0.072601. These shader input/output values
+do not establish the transfer into the Forza render target or a gain to
+apply before DSF's exposure and grading. DSF retains its own unlit sRGB
+sampler rule above.
+
+**Open under #506.** Mixed transform, sliding texture and rotating cover
+tracks still take the sampled fallback. Its 40 steps, morphology, detail
+and palette thresholds are still fitted. The native path handles at most
+128 layers with six keys per slide. Unsupported components fall back as a
+whole. The Forza render-target transfer and exact cross-game brightness
+remain unproven. Undriven fields are tracked separately in #513.
 
 ### Dash textures with a side of 16 px or less (confirmed-static, 2026-11-19)
 
@@ -1764,7 +1839,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `POD_LIFT` (4 mm), `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_BACK_EXTEND` (5 mm), `POD_MAX_RANGE` (1.1 m), `POD_BELOW_EYE` (-0.05), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | pure design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m), `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), planar size-to-distance scaling, open-cockpit detection, and axial `far` bound derived (#505) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
-| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `_shown_box` `0.9`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii, static `FLASH` snapshot (`t=150 ms`) & `PROGRESS` clamping (`LOT_EvoraType124_10`) | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
+| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards; `CULL_OFFSETS` / `HEAD_OFFSETS` derived from `Driver.exe` 1.04 cockpit head sway + speed pullback (`0x005b84c2..0x005b8b06`), and per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |

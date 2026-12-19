@@ -30,6 +30,14 @@ def test_digi_data_is_what_the_engine_writes():
     assert dd.digi_data(5, 0, 0, 7000)[(2, 1)] == 0.0  # 5 mph: the tens cell is blank
 
 
+def test_rpm_strips_leave_static_channel_untouched():
+    data = dd.digi_data(62, 12500, 3, 12000)
+    assert [data[s] for s in dd.TACH_DIGITS] == [n * 23 / 512 for n in (1, 1, 6, 3, 2)]
+    assert dd.STATIC not in data
+    assert 11 * dd.TACH_PITCH <= 0.5
+    assert dd.digi_data(0, 123.5, 1, 8000)[dd.TACH_DIGITS[0]] == 5 * 23 / 512
+
+
 def _patch():
     # A 0.2 x 0.1 m display in z = -0.7, UV0 0..1 across it, showing render-target
     # pixels 100..900 x 200..600 (transform scale 800/1280, 400/720).
@@ -277,6 +285,21 @@ def test_contract_speed_units_override_labels():
     assert dd.speed_units(dash) == "mph"
     dash.contract = {}
     assert dd.speed_units(dash) == "kmh"
+
+
+def test_material_rgb_track_requires_a_common_curve():
+    from dsfforza.convert import dash_tracks as dt
+
+    # FER_599XX_10 first white tick. The red end ticks have zero G/B.
+    red = ((0, 0, 0, 85, 0, 170), (4, 255, 0, -1, 0, -1))
+    black = ((0, 0, 0, 0, 0, 0), (4, 0, 0, -1, 0, -1))
+    spec = {"dur": 6500}
+    ramp = dt._ramp_slide(spec, {"r": red, "g": black, "b": black})
+    assert ramp == dt._ramp_slide(spec, dict.fromkeys("rgb", red))
+    assert math.isclose(ds.track_value(ramp.keys, 2), 50.0)
+    assert ds.track_value(ramp.keys, 4) == 100
+    other = ((0, 0, 0, 0, 0, 170), red[1])
+    assert dt._ramp_slide(spec, {"r": red, "g": other, "b": red}) is None
 
 
 def test_live_tracks_survive_dxt5_and_bilinear_fetch():
