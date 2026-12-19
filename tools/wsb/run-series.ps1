@@ -49,6 +49,7 @@ param(
     [int]$WaitSeconds = 60,
     [int]$ZoomPresses = 5,
     [int]$ShotSeconds = 10,
+    [switch]$SpoolTrace,          # sample vehicle pool use and the shared read buffer with memory.csv
     [int]$BurstShots = 1,         # with -HoldMph or -DriveSeconds: shots per sample in quick succession (observe-NN-bK.png)
     [string]$AheadIds,
     [string]$TrafficIds,          # IDs for TrafficSpooler.RequestTrafficVehicles after the probe IDs (clonetest.lua); none of the probe IDs (the game traps: research/in-game-tests.md, "Traffic"); keeps traffic on
