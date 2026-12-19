@@ -1,12 +1,8 @@
-# Forza Decals, Badges, Emblems & Paint-Through Shaders — Stage 1 RE & Design Blueprint
+# Forza decals, badges, emblems and paint-through shaders
 
-Reverse-engineering record, 723-car offline audit, and Stage 2 native GPCH
-design blueprint for the `FORZA_Decal` shader family (badges, emblems, stripes,
-alpha-tested trim decals, and paint-through decals). Every formula, uniform
-binding, and render-state claim below is `confirmed-static` from `Driver.exe`
-1.04 x86 disassembly and Xbox 360 Forza (`FH1` and `FM4`) `shaders_v16.fxobj`,
-`ShaderSettings/Normal.xml`, `ShaderSettings/Tire/Normal.xml`, `.xds` fetch
-headers, and `default.xex` PowerPC disassembly.
+Sections 1 through 5 are the Stage 1 investigation and proposed design (#794).
+**Section 6 records the implementation, corrected bindings and tests.**
+The pseudocode and proposed retirements in section 5 are historical.
 
 ---
 
@@ -522,3 +518,182 @@ Once Stage 2 (`FORZA_Decal`) ships and is verified across the 721-car roster:
    paint-blending techniques!
 5. **Fix `wheel_emblem` / `wheel_emblem_V2`** (114 cars): route wheel centre
    emblems to `FORZA_Decal` with `clip(a - 0.5)` instead of unclipped quads.
+
+## 6. Stage 2 implementation and verification
+
+### 6.1 Where the wood and stripes come from (confirmed-static)
+
+On the FM4 Country Squire there is no separate wood mesh or wood material
+to turn on. The stock carbin's `body` and `body_2` in **both** the body
+and trunk sections read the race `nodamage.xds`. The old paint path replaced
+their coordinates with a constant pointing at the shared DSF paint block.
+The new path takes UV0 from the subsection's vertex pool, applies
+`(u * xs + xo, v * ys + yo)` once using its first four UV-transform
+fields, and keeps UV1 for DSF. Wheel emblems use the same transform on
+their own wheel mesh and `wheel.xds`.
+
+At LOD 1 I sampled the transformed triangle centroids, modulo one, in the
+decoded top mip before conversion. These are source measurements. The
+mask in the converter uses the whole triangle's bounding box and includes
+the neighbouring texels needed by bilinear filtering.
+
+| FM4 car | Section / technique | Triangles | Mean alpha byte | Centroids ≥ 128 |
+|---|---|---:|---:|---:|
+| FOR_CountrySquire_66 | body / body | 3,055 | 36.3 | 432 |
+| | body / body_2 | 1,330 | 248.1 | 1,294 |
+| | trunk / body | 181 | 62.1 | 44 |
+| | trunk / body_2 | 251 | 246.9 | 243 |
+| AMC_Gremlin_73 | body / body | 5,788 | 40.7 | 909 |
+| | hooda / body | 368 | 33.6 | 56 |
+
+The Squire's trunk/body_2 centroids passing that check span u 0.712–0.959
+and v 0.120–0.176, the short wood rectangle. The long side strips lie in
+the body/body_2 range u 0.129–0.981, v 0.293–0.939. That predicts wood with
+a light surround on the tailgate as well as on the flanks. The Gremlin
+should carry its stripes across the side, rear and hood. Changing the
+palette should change the exposed paint without replacing these pictures.
+Section 6.4 checks this in DSF.
+
+The test for staying on shared paint is deliberately one-sided. With unit
+PaintScale, a summed-area table can prove a UV box contains no nonzero
+alpha. An out-of-bounds footprint may wrap and stays on the texture.
+A box can include unused texels, so the number routed is an upper bound
+on pictures visible in game. Non-unit scales need the shader even at
+alpha zero. The XML overrides on CHR_300_12, FOR_Mustang_95, HON_33_Lola_11,
+POR_550ASpyder_56 and WIE_GTMF5_11 exercise that distinction.
+
+### 6.2 Material and pass contract (confirmed-static)
+
+* The race pixel programs in §3.3 and the two games' Normal.xml give
+  independent ink and paint multipliers. Write T for linear texture RGB,
+  a for the texture alpha and P for the live DSF colour. Body artwork uses
+  `lerp(P * PaintScale, T, a)` under the DSF paint finish. A badge is
+  `T * PaintScale` (default 0.5). An emblem is
+  `lerp(P * PaintScale, T, a) * PaintScale`, so its two multipliers are
+  0.0169 and 0.13 by default. Its extra reflected term uses CubeScale
+  (0.8) times T and DSF's linear environment sample, before the Fresnel
+  blend. Forza's squared environment term in §3 is in its own transfer
+  convention. Wheel emblems use `T * lerp(TintColor, 1, a)`. Per-car
+  settings override the defaults. The existing trim specular unit
+  conversion remains fitted (#796). No calibration was done on these cars.
+* The old badge2 route sampled unrelated nodamage alpha. Both games'
+  Shared.zip/textures.xml bind Badge2Sampler to **%CARFOLDER%/badge2.xds**,
+  loadFlags !SuperLOD. All five source archives contain it. CAD_CTSV_09
+  has 64² BC3 with 1,600 of 4,096 texels at or above 128. AUD_RS6_09,
+  MER_SLSAMG_11 and KOE_CCX_06 have 64² BC1 and SUB_WRXSTi_04 has 512×249
+  BC1. No BC1 block on those four uses transparent index 3 in three-colour
+  mode. Tiling UVs are real here (the Cadillac repeats across about 15
+  U periods). The non-power-of-two sheet is resampled at normalized texel
+  centres to 512×256 to keep the wrap period and complete BC3 blocks in
+  every mip. The extraction has its own stamp so existing caches can pick
+  up this file on the next build.
+* The vanilla archive's full kind 0 paint uses GPCH 14 (cube), the clean
+  kind 2 exterior GPCH 26 (spherical environment and PSSM). See
+  `tools/re/gpch.py dump`, GPCH 14 PS 1B046073, GPCH 26 PS 761B0520,
+  PixelShader.hlsl line 337. GPCH 14 uses c19, c20, c21 for
+  `bias + (1-bias) * pow(1-sat(N·E), power)`. The result multiplies the
+  **delta** c12 before adding c11. The metallic equation shown in §5
+  omits the bias and reverses the angle. Palette binding is by the names
+  in §1. The paint block green is sRGB 198, linear 0.5647115. DDS dwCaps
+  bit 0x8000 enables sRGB, so convert Xenos PWL RGB to sRGB bytes once
+  and leave alpha linear.
+* GPCH 29 PS 290EAF9F, Vehicles_Functions.hlsl lines 191–227, supplies
+  the damage map's BA scratch mask, R colour shift and G exposed material.
+  The colour passes use the shared scratch and dirt textures, the panel
+  data and crushed positions, vehicle sky factor, light map, environment,
+  directional and ambient lighting, fog and final tint. GPCH 26/29 shadow
+  reception uses the packed-depth comparisons with the four overlapping
+  bilinear footprints and distance fade. Full uses distant lighting.
+  The finish constants and render paths here cover the tested driving
+  passes. Special camera effects and every ambient/weather state have
+  not been compared pixel by pixel.
+* Three original effects use the standard 32-byte vertex declaration.
+  F024A040 and F024A041 are the two colour programs. F024A044 serves both
+  depth passes, with damage enabled for C41D2DA4 and disabled for 55B3FEFD.
+  See GPCH 48 PS 37133069 and GPCH 53 for normalized view depth, derivative
+  bias and successive base-256 bytes divided by 255. Colour and depth
+  read the same texture and clip below 0.5 on cutouts. Opaque paint keeps
+  the host depth passes. All new submodels use extra 5, no transparent
+  slots and no depth bias state. Archive and ASI share one SSIC payload.
+  Packages require archive.decal_shaders_v1 independently of lamp optics.
+  The lint checks pass identity, texture consistency, alpha/damage flags,
+  GPCH and MDID membership, stride and submodel flags.
+
+### 6.3 Size and roster
+
+Pack independent texture families at source density with a BC block of
+real border texels. Fall back to the full sheet for wrap or when packing
+does not save space. Copy BC3 alpha blocks exactly at the original level.
+RGB is recompressed and lower levels use the DDS box filter. The full
+entry owns the textures for both entries. If the serialized entry exceeds
+the existing VEHC read buffer (0x280000) or MDXN limit, remove the largest
+decal texture's finest level and recheck, including after audio. The base
+level in that case is filtered, so original alpha bits and fine writing
+can be lost. Without this step four of the initial seven conversions failed
+the budget even with coarse geometry.
+
+`decal_audit survey` read 723 cached cars, 721 distinct after preferring
+FH1, zero errors. For the old path the audit restores the old
+badge_chrome and badge2 classifier and runs the old cutter. For the new
+path it also counts routes before atlas encoding. 632 distinct cars went
+from 49,846 source triangles replaced by 1,227,083 generated triangles
+(17 fallbacks) to zero synthetic replacements at the surveyed body LOD.
+This counts just the triangles sent to the cutter. It is separate from
+the §4 totals over other LODs or builds.
+
+| Direct technique | Distinct cars at surveyed LOD |
+|---|---:|
+| badge / emblem / badge2 | 704 / 637 / 5 |
+| stripe_badge / wheel_emblem | 13 / 119 |
+| body / body_2 / body_3 | 570 / 215 / 9 |
+| weatherstrip / race_kit_red / dullplastic / defrost_lines | 429 / 8 / 1 / 4 |
+
+All 721 have at least one route. The survey does not build the roster or
+measure the final mip choice per car. The plate planner and survey now
+share the converter's pre-plate geometry. The residual cutout and trim
+paths remain for other techniques. In particular, the shared grille
+textures need their vertex-side GrilleScale and two-sided state checked
+(#795). This pass does not replace the cockpit, light atlas or the other
+trim classifiers (#508).
+
+### 6.4 Checks (confirmed-runtime where noted)
+
+Run IDs below are headless VMware guest series on DSF PC 1.04. Source
+measurements are in `out/proof.log`, roster records in `out/rosterFinal`
+(including the five fresh badge2 extractions in `out/extraCache`).
+The seven final work chunks match the seven in the VM archive byte for
+byte. The combined archive grew from 527,585,280 to 529,944,576 bytes
+(+2.25 MiB). The compiled effects total 43,972 bytes before SSIC framing.
+Five cars took a 512² nodamage mip, two kept a smaller full-density pack.
+The three wheel sheets were 5,568, 5,568 and 87,168 bytes including mips.
+
+* `vm1-20261219-200538` / `vm1-20261219-200955`, palette 0, before/after,
+  IDs 1–3. The Squire gains the wood on both sides of the doors and the
+  tailgate, the Gremlin its stripes. BMW M1 rear badges and wheels also
+  draw. Driver private peaks were 1,106 / 1,107 MiB. These are single
+  runs, not a throughput measurement.
+* `vm1-20261219-201608`, same archive, palette 2. Cream changes to red
+  around the wood and red changes to green under the stripes. The wood
+  surround and the yellow artwork stay in place. These palettes verify
+  live binding, not a measurement of a two-tone angular curve.
+* `vm1-20261219-201857` / `vm1-20261219-202123`, palette 2, full visual
+  damage on IDs 1 and 2. Scratches cross the wood and stripes and move
+  with the crushed panels. The same cars draw the artwork in offline
+  kind 0 renders at masks 4, 8 and 16 (source LODs 3, 4 and 5). The M1 has
+  40 wheel-emblem triangles in the clean view and 48 at mask 4. At the
+  two coarser masks it uses the existing wheel blur representation.
+* `vm1-20261219-202902`, badge2 archive. Cadillac, Subaru and Mercedes
+  were driven, Audi and Koenigsegg spawned ahead. All six guest runs
+  finished without a crash. Verification of clipped shadows is at the
+  pass, binding and shader level. The guest photos do not isolate
+  individual badge silhouettes in the shadow map.
+* `out/rc/final` compares `out/before` and `out/final` on seven cars.
+  All draw differently. The exterior cabin budget goes from LOD 1 to
+  the chase ring on the Squire and F151, LOD 1 to the whole cabin on
+  DBR1, and chase ring to the whole cabin on Gremlin. DBR1 gains white
+  roundels that are also in the source render. Its overall comparison
+  score rises from 3.762 to 3.862. `out/rc/badgeFinal` isolates badge2
+  on its five cars, four visibly different and KOE_CCX_06 alike.
+  The last comparison in `out/rc/scales` isolates the non-unit PaintScale
+  optimization. Only HON_33_Lola_11 and POR_550ASpyder_56 crossed the
+  change threshold (body). All 17 cars built and passed archive lint.

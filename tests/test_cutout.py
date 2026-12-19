@@ -239,6 +239,18 @@ def test_partial_triangle_with_low_hidden_share_or_few_texels_is_cut():
             assert out_one is sec_one and rep_one == {}
 
 
+def test_native_badge_skips_body_edge_survey():
+    from unittest.mock import patch
+
+    from dsfforza.convert import decals
+
+    sec = _make_badge_section([(10.0, 10.0), (13.0, 10.0), (10.0, 13.0)])
+    with patch.object(cutout, "_lod_scales") as scales:
+        (out,), report = cutout.cut_alpha_tested([sec], _make_atlas(64, lambda x, y: x > y), native=decals.CUTOUT)
+    scales.assert_not_called()
+    assert out is sec and report == {}
+
+
 def test_zero_sized_atlas_is_skipped_without_error():
     """Defensive guard: a synthetic zero-sized atlas must not raise ZeroDivisionError."""
     sec = _make_badge_section([(10.0, 10.0), (13.0, 10.0), (10.0, 13.0)])

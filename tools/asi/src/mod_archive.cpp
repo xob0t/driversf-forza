@@ -780,7 +780,7 @@ void pkg_inject(Reader* r)
 }
 
 // Inspects dngvehicles.sp's SSIC root entry once the root table is loaded. If any of our
-// 5 custom lamp-optics GPCH shaders are missing (e.g. unmodified vanilla dngvehicles.sp in
+// custom lamp or decal GPCH shaders are missing (e.g. unmodified vanilla dngvehicles.sp in
 // .dsfcar package mode), remembers the plan; when the graphics streamer opens the nested
 // MDXN reader (0x019B645C, parent = SSIC nested reader, parent->parent = g_veh_reader),
 // h_poll raises DRSP[0]/DRSP[4]'s sizes and h_read_entry streams the patched DRSP chunks
@@ -833,7 +833,7 @@ void ssic_prepare(Reader* r)
         dsf_log("optics: SSIC entry %u already holds all custom GPCH shaders", ssic_idx);
     } else {
         g_ssic_failed = true;
-        dsf_log("optics: SSIC entry %u inspection/planning failed; packages requiring archive.lamp_shaders_v4 will be disabled",
+        dsf_log("optics: SSIC entry %u inspection/planning failed; packages requiring custom shaders will be disabled",
                 ssic_idx);
     }
 }
@@ -1831,7 +1831,7 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
             uint32_t v_off[3] = {q->e[0].offset, q->e[1].offset, q->e[2].offset};
             uint32_t v_sz[3] = {q->e[0].size, q->e[1].size, q->e[2].size};
             if (ssic_optics_pkg_uses_lamp_shaders(q->file, v_off, v_sz)) {
-                dsf_log("packages: %u (%s): requires archive.lamp_shaders_v4 but SSIC injection failed; left out", q->id,
+                dsf_log("packages: %u (%s): requires custom shaders but SSIC injection failed; left out", q->id,
                         q->path);
                 continue;
             }
@@ -2358,7 +2358,7 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         }
         g_ssic_failed = true;
         g_ssic_active = false;
-        dsf_log("optics: DRSP[%u] build failed (error %lu); disabling packages requiring archive.lamp_shaders_v4 and "
+        dsf_log("optics: DRSP[%u] build failed (error %lu); disabling packages requiring custom shaders and "
                 "falling back to vanilla read",
                 i, GetLastError());
         if (g_ssic_plan.drsp0_orig_size && r->count > 0) E(r, 0)->size = g_ssic_plan.drsp0_orig_size;

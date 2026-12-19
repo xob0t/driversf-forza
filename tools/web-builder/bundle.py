@@ -48,6 +48,7 @@ REQUIRED_CAPABILITIES = (
     "locale.strings",
     "hud.fonts",
     "archive.lamp_shaders_v4",
+    "archive.decal_shaders_v1",
 )
 
 ZIP_FILES = (

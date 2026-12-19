@@ -154,6 +154,11 @@ class Material:
     shading: Shading | None = None  # instead of SHADING[kind]
     scale: float = 1.0  # the texel colour times this (linear light)
     paint_blend: bool = False  # texel x alpha + paint x (1 - alpha): Forza's paint shaders
+    pwl: bool = False  # Forza source atlas, before PWL-to-sRGB conversion
+    decal: bool = False
+    paint_scale: float = 1.0
+    ink_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    cube_tint: float = 0.0
     alpha_test: bool = False  # texels with alpha under one half are holes
     emissive: bool = False  # glows by texel alpha x the triangle's lamp colour (lit modes)
     lens: Lens | None = None  # kind "lens": see-through lamp glass, opacity from the texel
@@ -1010,7 +1015,13 @@ def _build_scene(
                 info = dm.material_info(stream, e)
                 has_optics = bool(
                     info["params"]
-                    & {"g_v4LensFilterScale", "g_v4LensFresnel", "g_v4CoverGlassColor", "g_v4BackingGlass"}
+                    & {
+                        "g_v4DecalMode",
+                        "g_v4LensFilterScale",
+                        "g_v4LensFresnel",
+                        "g_v4CoverGlassColor",
+                        "g_v4BackingGlass",
+                    }
                 )
                 if physical or has_optics:
                     info["floats"], info["vec4s"], info["tex_uids"] = _marp_params(stream, e)
@@ -1112,8 +1123,7 @@ def _build_scene(
                 optics=opt,
                 emit_texture=emit_tex,
             )
-            if physical:
-                _physical(m, uid, info, name, texture_of)
+            _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, physical=physical)
             materials.append(m)
         return mat_index[key]
 
@@ -1235,6 +1245,27 @@ def _build_scene(
         },
         np.concatenate(parts_torder),
     )
+
+
+def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, physical):
+    if "g_v4DecalMode" in info.get("vec4s", {}):
+        mode = info["vec4s"]["g_v4DecalMode"]
+        tint = info["vec4s"]["g_v4DecalTint"]
+        spec, power, f0, scalar = info["vec4s"]["g_v4DecalGloss"]
+        m.name, m.uid = info["path"], uid
+        m.program = "paint" if mode[3] else "decal"
+        m.kind = "textured"
+        m.paint = car_paint
+        m.scale, m.paint_scale = mode[:2]
+        m.paint_blend, m.decal = bool(mode[2]), True
+        m.ink_tint, m.cube_tint = tint[:3], tint[3]
+        m.alpha_test = info["floats"]["g_fAlphaClip"] >= 0
+        if not mode[3]:
+            m.shading = Shading(1.0, f0, scalar, 1.0, DSF_SPECULAR * spec, power, True)
+        elif physical:
+            m.shading = dsf_shading("paint")
+    elif physical:
+        _physical(m, uid, info, name, texture_of)
 
 
 def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> None:
@@ -2043,7 +2074,7 @@ def _shade(
                     a = _sample(mat.texture, uv[sel[on]])[:, 3:4]
                     out[sel[on]] += a * lamp_rgb[lamp[sel[on]]]
             continue
-        sh = SHADING[mat.kind]
+        sh = SHADING[("metallic" if mat.paint.metallic else "paint") if mat.decal else mat.kind]
         nn, rr = n[sel], ray[sel]
         cos_v = np.clip(-np.einsum("ni,ni->n", nn, rr), 0, 1)
         if mat.kind in PAINT_KINDS:
@@ -2053,7 +2084,11 @@ def _shade(
             colour = mat.paint.at(cos_v) if mat.paint is not None else np.broadcast_to(mat.colour, (len(sel), 3))
         else:
             colour = mat.colour
-        base = _base(mat, _sample(mat.texture, uv[sel]) if mat.texture is not None else None, colour, len(sel))
+        sample = _sample(mat.texture, uv[sel]) if mat.texture is not None else None
+        if mat.decal and sample is not None:
+            base = _decal_base(mat, sample, mat.paint.at(cos_v))
+        else:
+            base = _base(mat, sample, colour, len(sel))
         f = sh.f0 + (1 - sh.f0) * (1 - cos_v) ** 5
         refl = rr - 2 * np.einsum("ni,ni->n", rr, nn)[:, None] * nn
         blur = refl * sh.gloss + nn * (1 - sh.gloss)
@@ -2094,6 +2129,21 @@ def _sun(view: _View) -> np.ndarray:
     return away * math.cos(e) + np.array([0.0, math.sin(e), 0.0])
 
 
+def _decal_rgb(mat, t):
+    if mat.pwl:
+        from dsfforza.convert.dsf_materials import _pwl_lin_lut
+
+        return _pwl_lin_lut()[np.rint(t[:, :3] * 255).astype(np.uint8)]
+    return _srgb_to_linear(t[:, :3])
+
+
+def _decal_base(mat: Material, t, paint):
+    alpha = t[:, 3:4]
+    tint = np.array(mat.ink_tint, np.float32)
+    ink = _decal_rgb(mat, t) * mat.scale * (tint + alpha * (1 - tint))
+    return ink * alpha + paint * mat.paint_scale * (1 - alpha) if mat.paint_blend else ink
+
+
 def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, lighting: Lighting):
     """A material with its own Shading (dsf_shading, forza_render): light x base plus
     Phong specular and a Fresnel reflection, each masked by a texel channel."""
@@ -2102,7 +2152,9 @@ def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, li
     t = _sample(mat.texture, uv) if mat.texture is not None else None
     colour = mat.paint.at(cos_v) if mat.kind in PAINT_KINDS and mat.paint is not None else mat.colour
     base = _base(mat, t, colour, len(nn)) * mat.scale
-    if mat.paint_blend and t is not None:
+    if mat.decal and t is not None:
+        base = _decal_base(mat, t, mat.paint.at(cos_v) if mat.paint is not None else mat.colour)
+    elif mat.paint_blend and t is not None:
         paint = mat.paint.at(cos_v) if mat.paint is not None else mat.colour
         a = t[:, 3:4]
         base = base * a + paint * (1 - a)
@@ -2134,6 +2186,11 @@ def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, li
         + env * r[:, None] * np.clip(occ * 1.6, 0, 1)
         + spec[:, None] * occ
     )
+    if mat.decal and t is not None:
+        reflected = np.clip(env, 0, 1) * np.clip(occ * 1.6, 0, 1)
+        lit = base * (ambient + lambert * np.clip(occ * 1.6, 0, 1)) + spec[:, None] * occ
+        lit += reflected * _decal_rgb(mat, t) * mat.cube_tint
+        out = lit + np.clip(r[:, None], 0, 1) * (reflected - lit)
     return out, f
 
 

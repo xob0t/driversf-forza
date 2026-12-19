@@ -1,0 +1,338 @@
+"""Exterior paint-through pictures and alpha-tested markings. See forza-decal-re.md §6."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from dsfforza.convert import decal_shaders as fx
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert import lamp_shaders as ls
+from dsfforza.formats import carbin, dds, xds
+from dsfforza.formats.chnk import child, leaf_bytes
+
+BODY = frozenset({"body", "body_2", "body_3"})
+TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
+CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
+WHEEL = frozenset({"wheel_emblem", "wheel_emblem_v2"})
+EXTERIOR = BODY | TRIMS | CUTOUT
+PREFIX = "FORZA_Decal_"
+
+
+@dataclass(frozen=True)
+class Spec:
+    clip: float
+    mode: tuple[float, float, float, float]  # ink, paint, paint blend, live finish
+    gloss: tuple[float, float, float, float]  # specular, exponent, F0, FresnelScalar
+    tint: tuple[float, float, float, float]  # wheel TintColor, emblem CubeScale
+
+
+def spec(tech: str, settings: dict) -> Spec:
+    """Factor the albedo into independent ink and live-paint coefficients (§3.3).
+
+    Emblem multiplies *both* terms by PaintScale after the blend. Unlike
+    emblem, the plain badge never reads the palette.
+    """
+    from dsfforza.convert.dsf_materials import GLOSS_SPECULAR_SCALE
+
+    p = settings.get(tech, {})
+    paint = p.get("PaintScale", 1.0)
+    ink = p.get("PristinePaintScale", 1.0) if tech in TRIMS or tech == "defrost_lines" else 1.0
+    if tech in {"badge", "brake_badge"}:
+        ink = p.get("PaintScale", 0.5 if tech == "badge" else 1.0)
+    elif tech == "emblem":
+        ink = p.get("PaintScale", 0.13)
+        paint = ink * ink
+    elif tech == "dullplastic":
+        ink = 1.0
+    finish = tech in BODY or tech == "stripe_badge"
+    blend = finish or tech in TRIMS or tech in {"badge2", "emblem"}
+    # Keep the existing DSF trim specular units (TODO(fit, #796)).
+    g = fm.gloss_params(settings, tech)
+    gloss = (0.0, 1.0, 0.0, 0.0) if g is None else (g.specular * GLOSS_SPECULAR_SCALE, g.power, g.f0, g.fresnel_scalar)
+    cube = g.cube if tech == "emblem" else 0.0
+    tint = tuple(p.get("TintColor." + c, 1.0) for c in "rgb") if tech in WHEEL else (1.0, 1.0, 1.0)
+    return Spec(
+        0.5 if tech in CUTOUT | WHEEL else -1.0, (ink, paint, float(blend), float(finish)), gloss, (*tint, cube)
+    )
+
+
+def source_uv(section, sub):
+    """Race atlas coordinates use UV0, with the submesh transform applied exactly once."""
+    uv = carbin.pool_arrays(section.vertices_for(sub))[2][carbin.sub_tri_array(sub)]
+    xo, xs, yo, ys = sub.uv_transform[:4]
+    return uv * (xs, ys) + (xo, yo)
+
+
+def paint_mask(uv, summed):
+    """Conservative bilinear support. Only boxes proven entirely alpha zero
+    can use the shared DSF paint block. Never threshold fractional paint."""
+    h, w = np.subtract(summed.shape, 1)
+    lo = np.floor(uv.min(1) * (w, h) - 0.5).astype(np.int64)
+    hi = np.floor(uv.max(1) * (w, h) - 0.5).astype(np.int64) + 2
+    x, y = np.clip(lo, 0, (w, h)).T
+    X, Y = np.clip(hi, 0, (w, h)).T
+    return ((summed[Y, X] - summed[y, X] - summed[Y, x] + summed[y, x]) > 0) | (lo < 0).any(1) | (hi > (w, h)).any(1)
+
+
+@dataclass
+class Route:
+    name: str
+    uv: np.ndarray
+    selected: np.ndarray
+
+
+@dataclass
+class Plan:
+    routes: dict[int, Route] = field(default_factory=dict)
+    textures: dict[str, bytes] = field(default_factory=dict)
+    materials: dict[str, tuple[str, Spec]] = field(default_factory=dict)
+
+    def report(self):
+        counts = dict.fromkeys(self.materials, 0)
+        for r in self.routes.values():
+            counts[r.name] += int(r.selected.sum())
+        return {"triangles": counts, "bytes": {k: len(v) for k, v in self.textures.items()}}
+
+
+def _layout(uv, w, h):
+    """Pack at 1:1 with block-aligned real borders. Use the original atlas
+    for wrapping UVs or when packing cannot reduce storage."""
+    from dsfforza.convert import dsf_materials as dm
+
+    if (uv < 0).any() or (uv > 1).any():
+        return None
+    rects, owners = dm.find_regions(uv, (w, h))
+    boxes = np.asarray(rects)
+    origin = boxes[:, :2] // 4 * 4 - 4
+    sizes = (boxes[:, 2:] + 3) // 4 * 4 + 4 - origin
+    dims = [
+        (x, y)
+        for x in (1 << n for n in range(2, w.bit_length()))
+        for y in (1 << n for n in range(2, h.bit_length()))
+        if x * y < w * h
+    ]
+    area = int((sizes[:, 0] * sizes[:, 1]).sum())
+    for width, height in sorted(dims, key=lambda t: (t[0] * t[1], max(t))):
+        if width * height < area or (sizes > (width, height)).any():
+            continue
+        pos = dm.skyline_pack(sizes.tolist(), width, height)
+        if pos is not None:
+            offsets = (np.asarray(pos) - origin)[owners]
+            mapped = (uv * (w, h) + offsets[:, None, :]) / (width, height)
+            return width, height, mapped, list(zip(origin, sizes, pos))
+    return None
+
+
+def pack(path, image, routes):
+    """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
+    h, w = image.shape[:2]
+    uv = np.concatenate([r.uv[r.selected] for r in routes])
+    # A wrapping, non-block-sized source (512 x 249 in the cache) needs a
+    # whole number of BC3 blocks in D3D9. Sample normalized texel centres
+    # on the next complete block grid for the mip chain, keeping a period of one.
+    if w & (w - 1) or h & (h - 1):
+        width, height = 1 << (w - 1).bit_length(), 1 << (h - 1).bit_length()
+        x = ((np.arange(width) + 0.5) * w / width).astype(int)
+        y = ((np.arange(height) + 0.5) * h / height).astype(int)
+        image = image[y[:, None], x]
+        w, h = width, height
+        layout = None
+    else:
+        layout = _layout(uv, w, h)
+    if layout is None:
+        width, height, rects = w, h, [((0, 0), (w, h), (0, 0))]
+    else:
+        width, height, mapped, rects = layout
+        start = 0
+        for r in routes:
+            end = start + int(r.selected.sum())
+            r.uv[r.selected] = mapped[start:end]
+            start = end
+    rgba = np.zeros((height, width, 4), np.uint8)
+    blocks, sw, sh, fmt = xds.untile(path.read_bytes())
+    src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
+    for (x, y), (dx, dy), (u, v) in rects:
+        rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
+    rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
+    data = bytearray(dds.dds_file(rgba.tobytes(), width, height))
+    # DDS dwCaps 0x8000 selects the sRGB read, as on DSF's shared paint.
+    struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
+    if src is not None:
+        dst = np.frombuffer(data, np.uint8, width * height, 128).reshape(height // 4, width // 4, 16)
+        for (x, y), (dx, dy), (u, v) in rects:
+            dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
+                np.arange(y // 4, (y + dy) // 4)[:, None] % (h // 4), np.arange(x // 4, (x + dx) // 4) % (w // 4), :8
+            ]
+    return bytes(data)
+
+
+def prepare_body(car, lods):
+    """Geometry seen by the converter and both plate tools, before plate placement.
+
+    Preserve original triangles for direct UV sampling. Only techniques
+    outside the verified families can still need synthetic cutouts or
+    analysis of flat, dark and chrome trim (research/forza-materials.md).
+    """
+    from dsfforza.convert import cutout, trim_art
+
+    atlases = fm.AtlasCache(car.folder)
+    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT)
+    body, art = trim_art.split_trim_art(body, atlases, lods=lods, native=TRIMS | CUTOUT)
+    return body, cut, art
+
+
+def plan(folder, sections, lods, wheels, *, encode=True):
+    result = Plan()
+    atlases = fm.AtlasCache(folder)
+    body_settings = fm.shader_settings(folder)
+    for family, parts, levels, techniques, settings in (
+        (fm.NODAMAGE, sections, lods, EXTERIOR - {"badge2"}, body_settings),
+        (fm.BADGE2, sections, lods, {"badge2"}, body_settings),
+        (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
+    ):
+        routes = []
+        summed = image = None
+        for section in parts:
+            for sub in section.subsections:
+                tech = sub.material.lower()
+                if sub.lod not in levels or tech not in techniques or not len(carbin.sub_tri_array(sub)):
+                    continue
+                if image is None:
+                    try:
+                        w, h, raw = atlases.get(family)
+                    except FileNotFoundError:
+                        continue
+                    image = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+                uv = source_uv(section, sub)
+                if not np.isfinite(uv).all():
+                    continue
+                # A transparent texel still multiplies live paint by PaintScale.
+                # Shared DSF paint can replace it only for the identity scale.
+                if tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
+                    if summed is None:
+                        summed = (
+                            np.pad(image[:, :, 3] > 0, ((1, 0), (1, 0)))
+                            .cumsum(0, dtype=np.int32)
+                            .cumsum(1, dtype=np.int32)
+                        )
+                    chosen = paint_mask(uv, summed)
+                    if not chosen.any():
+                        continue
+                else:
+                    chosen = np.ones(len(uv), bool)
+                r = Route(tech, uv, chosen)
+                routes.append(r)
+                result.routes[id(sub)] = r
+                result.materials[tech] = (family, spec(tech, settings))
+        if routes and encode:
+            result.textures[family] = pack(fm.texture_path(folder, family), image, routes)
+    return result
+
+
+def _maco(stream, template, uid, name, tex, s, lod1):
+    program = fx.EXTERIOR if lod1 else fx.FULL
+    texture = ls.marp_tex("g_texDiffuseMap", tex)
+    clip = ls.marp_float("g_fAlphaClip", s.clip)
+    params = [
+        texture,
+        clip,
+        ls.marp_vec4("g_v4DecalMode", s.mode),
+        ls.marp_vec4("g_v4DecalGloss", s.gloss),
+        ls.marp_vec4("g_v4DecalTint", s.tint),
+        ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID),
+        # GLOBAL_Chassis(_LOD1) shared dirt/rust sampler.
+        ls.marp_tex("g_texDirtinessDecalMap", bytes.fromhex("001251560b05e528")),
+        ls.marp_sortmode(0),
+    ]
+    if not lod1:
+        params.append(ls.marp_tex("g_texCubeMap", ls.SHARED_CUBEMAP_UID))
+    maco = ls.build_optics_maco(stream, template, uid, PREFIX + name, fx.UIDS[program], params, opaque=True)
+    if s.clip < 0:
+        return maco  # solid panel, keep vanilla depth programs
+    sample = next(p for m in maco.children if m.tag == "MARC" for p in m.children if p.tag == "MARP")
+    for marc in maco.children:
+        if marc.tag != "MARC":
+            continue
+        header = child(marc, "MARH")
+        mh = list(struct.unpack_from("<10I", leaf_bytes(stream, header)))
+        if mh[0] in (fx.DAMAGED_DEPTH, fx.CLEAN_DEPTH):
+            values = [
+                texture,
+                clip,
+                ls.marp_float("g_fDamageEnabled", float(mh[0] == fx.DAMAGED_DEPTH)),
+                ls.marp_sortmode(0),
+            ]
+            mh[4:6] = struct.unpack("<II", fx.UIDS[fx.DEPTH])
+            mh[6], mh[8] = mh[0], len(values)
+            header.payload = struct.pack("<10I", *mh)
+            marc.children = [header] + [ls._make_marp_entry(sample, v) for v in values]
+    return maco
+
+
+def install(stream, full, exterior, bindings, data, seed):
+    """One shared TEXC per source in kind 0. Both entries define their own MACOs."""
+    from dsfforza.convert import dsf_materials as dm
+
+    def uid(namespace, index):
+        return dm.gloss_uid(seed[:3] + bytes([seed[3] ^ namespace]), index)
+
+    drsp = child(child(full, "MDXN"), "DRSP")
+    tex_uids = {}
+    for i, (family, blob) in enumerate(data.textures.items()):
+        tex_uid = tex_uids[family] = uid(0x71, i)
+        tex = dm.texture_entry(child(drsp, "TEXC"), blob, tex_uid)
+        dm._upsert_drsp_entry(drsp, stream, "TEXC", "UIDC", tex_uid, tex)
+    for lod1, (vehc, binding) in enumerate(zip((full, exterior), bindings)):
+        if binding is None:
+            continue
+        drsp = child(child(vehc, "MDXN"), "DRSP")
+        binding.decals = data.routes
+        for i, (name, (family, s)) in enumerate(data.materials.items()):
+            key = uid(0x72 + lod1, i)
+            maco = _maco(
+                stream,
+                binding._lights_template or bindings[0]._lights_template,
+                key,
+                name,
+                tex_uids[family],
+                s,
+                bool(lod1),
+            )
+            dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", key, maco)
+            binding.installed.materials[PREFIX + name] = key
+            binding.installed.layout[key] = (32, 5)
+    return {name: uid.hex() for name, uid in tex_uids.items()}
+
+
+def fit(full, report, check, log):
+    """When a serialized VEHC exceeds the existing spool budget, spend decal
+    mips before sacrificing geometry. Keep at least one level and never
+    touch shared chassis, lighting or host textures."""
+    if not report or not report.get("uids"):
+        return
+    drsp = child(child(full, "MDXN"), "DRSP")
+    names = {bytes.fromhex(v): k for k, v in report["uids"].items()}
+    textures = {
+        names[e.payload]: child(t, "DXTC")
+        for t in drsp.children
+        if t.tag == "TEXC" and (e := child(t, "UIDC")).payload in names
+    }
+    while any(p.startswith(("VEHC read size", "MDXN ")) for p in check(full)):
+        choices = [
+            (len(t.payload), name) for name, t in textures.items() if struct.unpack_from("<I", t.payload, 28)[0] > 1
+        ]
+        if not choices:
+            return
+        _, name = max(choices)
+        tex = textures[name]
+        blob = tex.payload
+        h, w = struct.unpack_from("<II", blob, 12)
+        levels = struct.unpack_from("<I", blob, 28)[0]
+        tex.payload = dds.dds_header(w // 2, h // 2, levels - 1, blob) + blob[128 + w * h :]
+        report["bytes"][name] = len(tex.payload)
+        report.setdefault("mips_skipped", {}).setdefault(name, 0)
+        report["mips_skipped"][name] += 1
+        log(f"decals: {name} {w}x{h} -> {w // 2}x{h // 2} to fit full vehicle spool")

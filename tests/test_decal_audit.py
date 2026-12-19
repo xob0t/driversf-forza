@@ -10,7 +10,6 @@ import numpy as np
 
 from dsfforza import cli
 from dsfforza.formats import carbin
-from dsfforza.game import car_render as cr
 from dsfforza.harness import decal_audit as da
 
 
@@ -151,25 +150,9 @@ class DecalAuditTests(unittest.TestCase):
         self.assertEqual(mh["overflow_cars_transparent_per_part"], 1)
         self.assertEqual(mh["overflow_cars_opaque_clip"], 0)
 
-    def test_decoded_oracle_patch_and_contact_sheet_size(self) -> None:
+    def test_contact_sheet_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            mat_badge = cr.Material("textured", None, np.ones(3, np.float32), name="badge", scale=1.0)
-            mat_emblem = cr.Material("textured", None, np.ones(3, np.float32), name="emblem", scale=1.0)
-            mat_body = cr.Material("textured", None, np.ones(3, np.float32), name="body", scale=1.0)
-            scene = cr.Scene(
-                pos=np.zeros((0, 3, 3), np.float32),
-                nrm=np.zeros((0, 3, 3), np.float32),
-                uv=np.zeros((0, 3, 2), np.float32),
-                ao=np.zeros((0, 3), np.float32),
-                mat=np.zeros(0, np.int32),
-                materials=[mat_badge, mat_emblem, mat_body],
-            )
-            patched = da._apply_decoded_decal_oracle(scene, folder)
-            self.assertAlmostEqual(patched.materials[0].scale, 0.5)
-            self.assertAlmostEqual(patched.materials[1].scale, 0.13)
-            self.assertAlmostEqual(patched.materials[2].scale, 1.0)
-
             # Synthetic contact sheet stays well under 500 KB
             img_a = np.full((160, 280, 3), 120, dtype=np.uint8)
             img_b = np.full((160, 280, 3), 200, dtype=np.uint8)

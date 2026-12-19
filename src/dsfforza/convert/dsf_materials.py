@@ -515,6 +515,7 @@ ART_MIN_SCALE_SHARE = 0.9
 # SpecularPower), the reflection with Schlick's Fresnel (power 5, bias F0), divided by
 # the texel's green that masks it.
 GLOSS_PREFIX = "gloss"  # Texturing.material kinds "gloss0", "gloss1"...: GlossMaterial n
+# TODO(fit, #796): derive the existing five-car daylight intensity conversion.
 GLOSS_SPECULAR_SCALE = float(os.environ.get("DSFFORZA_GLOSS_SPEC", "0.01"))  # DSF intensity per Forza SpecularAmount
 GLOSS_REFLECTION_SCALE = float(os.environ.get("DSFFORZA_GLOSS_REFL", "0.5"))  # DSF reflection per Forza's
 # Forza's power over DSF's for the same highlight: 1, both are (R.V)^p. A ratio of 4
@@ -1223,6 +1224,7 @@ class Texturing:
     brake_rotors: bool | str = True
     # Exterior only: route Forza lenses, covers, and backing lamps onto v4 GPU GPCH shaders (lamp_shaders.py).
     native_optics: bool = True
+    native_decals: bool = False
     optics_mul_specs: list = field(default_factory=list)  # [lamp_shaders.LensMulSpec]
     optics_mul_map: dict = field(default_factory=dict)  # id(sub) -> index into optics_mul_specs
     optics_cov_specs: list = field(default_factory=list)  # [lamp_shaders.CoverSpec]
@@ -1317,6 +1319,11 @@ class Texturing:
                 sid = id(sub)
                 m = self.resolved.get((id(section), sid)) or self._resolve(section, sub)
                 self.resolved[(id(section), sid)] = m
+                if self.native_decals:
+                    from dsfforza.convert import decals
+
+                    if sub.material.lower() in decals.CUTOUT | decals.WHEEL:
+                        continue
                 alpha_tested = m.technique in fm.ALPHA_TESTED
                 if self._uses_atlas(m) and m.kind == "textured":
                     technique = fm.technique_scale(m.technique)[0]
@@ -3686,12 +3693,22 @@ class Binding:
     _lights_template: Entry | None = None
     _glass_template: Entry | None = None
     _lod1: bool = False
+    decals: dict = field(default_factory=dict)
 
     def sub_tri_materials(self, section, sub, material: bytes, lamps, ks=None) -> dict[bytes, list[int]] | None:
         """Per-triangle material routing for the rare subsections whose triangles map to >1
         material UID without slicing geometry: (a) dual-end `lights_glass` covers (3 cars) and
         (b) backing/glass subsections whose triangles span >1 DSF `(b3, b2)` `BackingSpec`."""
         sid = id(sub)
+        route = self.decals.get(sid)
+        if route is not None and not route.selected.all():
+            from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1
+
+            paint = PAINT_LOD1 if self._lod1 else PAINT
+            groups = {}
+            for k in range(len(route.selected)) if ks is None else ks:
+                groups.setdefault(material if route.selected[k] else paint, []).append(k)
+            return groups
         dual = self.texturing.optics_cov_dual_end.get(sid)
         if dual is not None:
             f_uid = self.installed.materials.get(f"{OPTICS_COV_TEX_PREFIX}{dual[0]}")
@@ -3721,6 +3738,10 @@ class Binding:
     def material(self, section, sub, shared: dict[str, bytes | None]) -> bytes | None:
         """DSF material UID for a subsection; `shared` maps the roles paint,
         glass, trim, tyre (and skip -> None) to DSF's shared materials."""
+        if route := self.decals.get(id(sub)):
+            from dsfforza.convert.decals import PREFIX
+
+            return self.installed.materials[PREFIX + route.name]
         kind = self.texturing.material(section, sub)
         if kind in self.installed.materials:
             return self.installed.materials[kind]
@@ -3735,9 +3756,13 @@ class Binding:
         return self.installed.optics_order
 
     def sub_uv_fn(self, section, sub):
+        if route := self.decals.get(id(sub)):
+            return lambda k, _raw: (route.uv[k].tolist(), "decal")
         return self.texturing.sub_uv_fn(section, sub)
 
     def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
+        if route := self.decals.get(id(sub)):
+            return None, route.uv[k_arr], None, (None,)
         return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
 
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):
@@ -4147,6 +4172,7 @@ def prepare(
             plain=plain,
             rotor_fits=dict(rotor_fits or {}),
             brake_rotors=brake_rotors,
+            native_decals=True,
             native_optics=use_native_optics,
         )
         t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur)

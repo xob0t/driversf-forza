@@ -784,7 +784,7 @@ def add_geometry(
                                 uv0 = TRIM_UV
                             elif is_chrome:
                                 uv0 = grey_uv
-                            elif tag is not None:
+                            elif tag is not None and tag != "decal":
                                 uv1 = uv0  # atlas-textured; the Lights material's UV1 feeds its decal map
                             if shown:
                                 uv0 = shown

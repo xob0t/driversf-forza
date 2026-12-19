@@ -922,6 +922,50 @@ def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int, b
     return None
 
 
+def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
+    from dsfforza.convert import decal_shaders as fx
+    from dsfforza.convert import decals, dsf_materials
+    from dsfforza.convert import lamp_shaders as ls
+
+    tech = name.removeprefix(decals.PREFIX).split(".")[0]
+    clipped = tech in decals.CUTOUT | decals.WHEEL
+    colour = fx.UIDS[fx.EXTERIOR if kind == 2 else fx.FULL]
+    expected = dict.fromkeys(ls.COLOUR_PASSES, colour)
+    if clipped:
+        expected.update(dict.fromkeys((fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH), fx.UIDS[fx.DEPTH]))
+    missing, bad = [], []
+    textures = set()
+    for marc in maco.children:
+        if marc.tag != "MARC":
+            continue
+        header = leaf_bytes(stream, child(marc, "MARH"))
+        pass_id = struct.unpack_from("<I", header)[0]
+        if pass_id not in expected:
+            continue
+        uid = header[16:24]
+        if uid not in gpch_uids or uid not in mdid_uids:
+            missing.append(f"{name} -> {uid.hex()}")
+        params = {
+            p.name: p.value
+            for e in marc.children
+            if e.tag == "MARP"
+            for p in (dsf_materials.parse_marp(leaf_bytes(stream, e)),)
+        }
+        textures.add(params.get("g_texDiffuseMap"))
+        damage = pass_id in ls.DAMAGED_COLOUR_PASSES or pass_id == fx.DAMAGED_DEPTH
+        if (
+            uid != expected.pop(pass_id)
+            or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", 0.5 if clipped else -1)
+            or params.get("g_fDamageEnabled", b"")[:4] != struct.pack("<f", float(damage))
+            or (uid == colour and not {"g_v4DecalMode", "g_v4DecalTint", "g_v4DecalGloss"} <= params.keys())
+            or any(k.startswith("rs_") for k in params)
+        ):
+            bad.append(f"kind {kind} {name} pass {pass_id:#x}: decal program, parameters or states")
+    if expected or None in textures or len(textures) != 1:
+        bad.append(f"kind {kind} {name}: missing passes or inconsistent textures")
+    return missing, bad
+
+
 def _check_optics_maco(
     stream, kind: int, name: str, maco: Entry, gpch_uids: set[bytes], mdid_uids: set[bytes]
 ) -> tuple[list[str], list[str]]:
@@ -1032,9 +1076,11 @@ def _check_optics_lod(
             continue
         mat_uid, sl = info
         optics_role = uid_role.get(mat_uid)
-        if optics_role == "backing":
+        if optics_role in ("backing", "decal"):
             if flags[i] != 5:
-                bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics backing has extra={flags[i]} (want 5)")
+                bad.append(
+                    f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 5)"
+                )
             continue
         if optics_role is not None and flags[i] != 7:
             bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)")
@@ -1087,6 +1133,8 @@ def _check_optics_modl(
 
 
 def _optics_role(name: str, ls) -> str | None:
+    if name.startswith("FORZA_Decal_"):
+        return "decal"
     if name.startswith(ls.MAT_PREFIX_MUL):
         return "mul"
     if name.startswith(ls.MAT_PREFIX_REFL):
@@ -1145,7 +1193,8 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
                     continue
                 custom_count += 1
                 uid_role[leaf_bytes(stream, child(entry, "MAHE"))[:8]] = role
-                miss, bad = _check_optics_maco(stream, kind, name, entry, gpch_uids, mdid_uids)
+                check = _check_decal_maco if role == "decal" else _check_optics_maco
+                miss, bad = check(stream, kind, name, entry, gpch_uids, mdid_uids)
                 missing_gpch.extend(miss)
                 bad_marps.extend(bad)
         if uid_role:

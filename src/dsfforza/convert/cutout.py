@@ -1,10 +1,12 @@
-"""Alpha-tested decals (badges, emblems) cut to their alpha mask as geometry.
+"""Geometry cutouts for the baseline audit and materials without native alpha testing.
+
+Exterior badges and emblems now use the GPU path in decals.py.
 
 Forza draws its badge techniques with an alpha test: texels with alpha below one
 half are discarded, so a badge is often one quad over the lettering, the
 letters in the alpha channel and one flat colour in RGB (the 205 T16's
 "205 turbo 16": a quad of solid red). DSF's Chassis material, which converted
-badges draw with, has no alpha test, so the whole quad showed: a red bar on the
+badges used to draw with, has no alpha test, so the whole quad showed: a red bar on the
 205's tailgate, cream plates on the Firebird, a dark band across the Mustang
 Boss 429's bonnet stripe (research/forza-materials.md, "Badge plates").
 `dsf_materials.Texturing` drops triangles the test removes entirely
@@ -542,7 +544,9 @@ def _lod_scales(sections) -> dict[int, float]:
     return {lod: max(1.0, mean / ref_mean) for lod, mean in means.items()}
 
 
-def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify):
+def cut_alpha_tested(
+    sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify, *, native=(), tested=fm.ALPHA_TESTED
+):
     """Sections with every kept alpha-tested triangle whose texels the alpha test
     hides in part (0 < passed < inside) replaced by triangles over the texels that pass.
     Unchanged sections are returned as they are. lods: only subsections at these
@@ -550,11 +554,15 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
     made, fallbacks, and the source area removed (m2)."""
     sections = list(sections)
     out, report, alpha_pass_cache = [], {}, {}
-    lod_scales = _lod_scales(sections)
+    lod_scales = None
     for section in sections:
         subs, pools, changed = [], {}, False
         for sub in section.subsections:
-            if sub.material not in fm.ALPHA_TESTED or (lods is not None and sub.lod not in lods):
+            if (
+                sub.material.lower() in native
+                or sub.material not in tested
+                or (lods is not None and sub.lod not in lods)
+            ):
                 subs.append(sub)
                 continue
             m = fm.resolve(section, sub, classifier)
@@ -595,6 +603,9 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
             from dsfforza import _accel
 
             has_accel = _accel.load() is not None
+            # Avoid measuring every body edge when all cutouts run on the GPU.
+            if lod_scales is None:
+                lod_scales = _lod_scales(sections)
             tol = CUT_TOLERANCE * lod_scales.get(sub.lod, 1.0)
             # Keep 0.5 / (width * height) fallback when CUT_MIN_HIDDEN == 0 so older
             # prebuilt _accel DLLs without the passed_n == inside_n check still skip
