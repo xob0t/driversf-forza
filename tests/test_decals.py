@@ -47,6 +47,30 @@ class DecalTests(unittest.TestCase):
         masks = decals.paint_mask(np.concatenate((uv, uv + [0.125, 0], uv - 1)), summed)
         np.testing.assert_equal(masks, [True, False, True])
 
+    def test_transparent_body_only_returns_to_vanilla_at_identity_scale(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        sub = SimpleNamespace(material="body_3", lod=1)
+        section = SimpleNamespace(subsections=[sub])
+        uv = np.full((1, 3, 2), 0.5)
+        with (
+            TemporaryDirectory() as temp,
+            mock.patch.object(decals, "source_uv", return_value=uv),
+            mock.patch.object(decals.carbin, "sub_tri_array", return_value=np.array([[0, 1, 2]])),
+            mock.patch.object(fm.AtlasCache, "get", return_value=(8, 8, bytes(8 * 8 * 4))),
+        ):
+            folder = Path(temp)
+            args = folder, [section], {1}, ([], {1})
+            self.assertFalse(decals.plan(*args, encode=False).routes)
+            (folder / "ShaderSettings.xml").write_text(
+                '<ShaderSettings><body_3><PaintScale value="0.4"/></body_3></ShaderSettings>'
+            )
+            plan = decals.plan(*args, encode=False)
+            self.assertTrue(plan.routes[id(sub)].selected.all())
+            self.assertEqual(plan.materials["body_3"][1].mode[1], 0.4)
+
     def test_live_paint_is_only_under_ink(self):
         t = np.array([[1, 1, 1, 0], [1, 1, 1, 0.25], [1, 1, 1, 1]], np.float32)
         for paint in (np.array([0.0, 0.0, 0.2]), np.array([0.7, 0.0, 0.0])):

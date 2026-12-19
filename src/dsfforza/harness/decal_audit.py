@@ -1136,7 +1136,7 @@ def _compose_contact_sheet(items: list[dict], out_path: Path) -> int:
     font = ImageFont.load_default()
     draw.text(
         (gap, 7),
-        f"FORZA_Decal Stage 1 Audit - Top {len(items)} Worst Badge/Emblem/Decal Cars  (Left: Forza Oracle | Right: Current DSF)",
+        f"FORZA_Decal audit    {len(items)} cars    |    Forza reference on the left, DSF on the right",
         fill=(235, 235, 240),
         font=font,
     )

@@ -515,6 +515,7 @@ ART_MIN_SCALE_SHARE = 0.9
 # SpecularPower), the reflection with Schlick's Fresnel (power 5, bias F0), divided by
 # the texel's green that masks it.
 GLOSS_PREFIX = "gloss"  # Texturing.material kinds "gloss0", "gloss1"...: GlossMaterial n
+# TODO(fit, #796): derive the existing five-car daylight intensity conversion.
 GLOSS_SPECULAR_SCALE = float(os.environ.get("DSFFORZA_GLOSS_SPEC", "0.01"))  # DSF intensity per Forza SpecularAmount
 GLOSS_REFLECTION_SCALE = float(os.environ.get("DSFFORZA_GLOSS_REFL", "0.5"))  # DSF reflection per Forza's
 # Forza's power over DSF's for the same highlight: 1, both are (R.V)^p. A ratio of 4

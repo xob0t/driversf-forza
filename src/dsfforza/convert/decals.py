@@ -49,6 +49,7 @@ def spec(tech: str, settings: dict) -> Spec:
         ink = 1.0
     finish = tech in BODY or tech == "stripe_badge"
     blend = finish or tech in TRIMS or tech in {"badge2", "emblem"}
+    # Keep the existing DSF trim specular units (TODO(fit, #796)).
     g = fm.gloss_params(settings, tech)
     gloss = (0.0, 1.0, 0.0, 0.0) if g is None else (g.specular * GLOSS_SPECULAR_SCALE, g.power, g.f0, g.fresnel_scalar)
     cube = g.cube if tech == "emblem" else 0.0
@@ -208,7 +209,9 @@ def plan(folder, sections, lods, wheels, *, encode=True):
                 uv = source_uv(section, sub)
                 if not np.isfinite(uv).all():
                     continue
-                if tech in BODY:
+                # A transparent texel still multiplies live paint by PaintScale.
+                # Shared DSF paint can replace it only for the identity scale.
+                if tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
                     if summed is None:
                         summed = (
                             np.pad(image[:, :, 3] > 0, ((1, 0), (1, 0)))
