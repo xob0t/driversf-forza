@@ -1,0 +1,143 @@
+"""Synthetic coverage, paint, depth and package checks for exterior Forza artwork."""
+
+from __future__ import annotations
+
+import io
+import struct
+import unittest
+from unittest import mock
+
+import numpy as np
+from tests.test_dsfcar import vehc
+from tests.test_lamp_shaders import _container, _leaf
+
+from dsfforza.build import dsfcar
+from dsfforza.convert import decal_shaders as fx
+from dsfforza.convert import decals
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert import lamp_shaders as ls
+from dsfforza.formats import chnk, dds, upvh
+from dsfforza.game import car_render as cr
+
+
+def _template():
+    passes = ls.COLOUR_PASSES | {fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH}
+    marcs = [
+        _container("MARC", [_leaf("MARH", struct.pack("<I36x", p)), _leaf("MARP", ls.marp_float("dummy", 0))])
+        for p in sorted(passes)
+    ]
+    return _container("MACO", [_leaf("MAHE", bytes(16)), _leaf("MATX", b"Lights.matxml\0"), *marcs])
+
+
+class DecalTests(unittest.TestCase):
+    def test_uv0_scale_offset_and_bilinear_support(self):
+        section, sub = mock.Mock(), mock.Mock()
+        sub.uv_transform = (0.5, 0.25, 0.25, 0.5, 2, 3, 4, 5)
+        raw = np.array([[0, 0], [1, 0], [0, 1]])
+        with (
+            mock.patch.object(decals.carbin, "pool_arrays", return_value=(None, None, raw)),
+            mock.patch.object(decals.carbin, "sub_tri_array", return_value=np.array([[0, 1, 2]])),
+        ):
+            uv = decals.source_uv(section, sub)
+        np.testing.assert_equal(uv, [[[0.5, 0.25], [0.75, 0.25], [0.5, 0.75]]])
+        alpha = np.zeros((8, 8), int)
+        alpha[3, 3] = 1
+        summed = np.pad(alpha, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        # A single nonzero texel adjacent to the triangle is in bilinear support.
+        masks = decals.paint_mask(np.concatenate((uv, uv + [0.125, 0], uv - 1)), summed)
+        np.testing.assert_equal(masks, [True, False, True])
+
+    def test_live_paint_is_only_under_ink(self):
+        t = np.array([[1, 1, 1, 0], [1, 1, 1, 0.25], [1, 1, 1, 1]], np.float32)
+        for paint in (np.array([0.0, 0.0, 0.2]), np.array([0.7, 0.0, 0.0])):
+            s = decals.spec("body", {})
+            m = cr.Material("textured", None, paint)
+            info = {
+                "vec4s": {"g_v4DecalMode": s.mode, "g_v4DecalTint": s.tint, "g_v4DecalGloss": s.gloss},
+                "floats": {"g_fAlphaClip": s.clip},
+                "path": "FORZA_Decal_body",
+            }
+            cr._configure_vehicle_material(m, bytes(8), info, "body", None, None, physical=True)
+            self.assertFalse(m.alpha_test)
+            self.assertTrue(m.shading.paint)
+            np.testing.assert_allclose(cr._decal_base(m, t, paint), [paint, paint * 0.75 + 0.25, np.ones(3)])
+        m.pwl = True
+        t[2, :3] = 16 / 255
+        np.testing.assert_allclose(cr._decal_base(m, t, paint)[2], 16 / 1023)
+
+    def test_scales_and_overrides(self):
+        self.assertEqual(decals.spec("badge", {}).mode, (0.5, 1, 0, 0))
+        s = decals.spec("emblem", {})
+        self.assertEqual(s.mode, (0.13, 0.13**2, 1, 0))
+        self.assertEqual(s.tint[3], 0.8)
+        self.assertEqual(s.gloss[0], 0)
+        own = {"emblem": {"CubeScale": 0.2, "PaintScale": 0.4}, "wheel_emblem": {"TintColor.g": 0.3}}
+        self.assertEqual(decals.spec("emblem", own).mode[:2], (0.4, 0.4**2))
+        self.assertEqual(decals.spec("emblem", own).tint[3], 0.2)
+        self.assertEqual(decals.spec("wheel_emblem", own).tint, (1, 0.3, 1, 0))
+        self.assertNotIn("badge_chrome", fm.ALPHA_TESTED)
+        self.assertEqual(fm.classify("badge_chrome")[0], fm.CHROME)
+
+    def test_both_lods_match_depth_and_colour_coverage(self):
+        uids = set(fx.UIDS.values())
+        for kind in (0, 2):
+            for name in ("badge", "body", "emblem", "stripe_badge", "wheel_emblem"):
+                with self.subTest(kind=kind, name=name):
+                    maco = decals._maco(
+                        io.BytesIO(), _template(), bytes(8), name, b"T" * 8, decals.spec(name, {}), kind == 2
+                    )
+                    check = upvh._check_decal_maco
+                    self.assertEqual(check(None, kind, decals.PREFIX + name, maco, uids, uids), ([], []))
+                    depth = [
+                        chnk.child(m, "MARH").payload[16:24]
+                        for m in maco.children
+                        if m.tag == "MARC"
+                        and struct.unpack_from("<I", chnk.child(m, "MARH").payload)[0]
+                        in (fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH)
+                    ]
+                    self.assertEqual(depth, [bytes(8) if name == "body" else fx.UIDS[fx.DEPTH]] * 2)
+                    maco.children.remove(
+                        next(
+                            m
+                            for m in maco.children
+                            if m.tag == "MARC"
+                            and struct.unpack_from("<I", chnk.child(m, "MARH").payload)[0] in ls.COLOUR_PASSES
+                        )
+                    )
+                    self.assertTrue(check(None, kind, decals.PREFIX + name, maco, uids, uids)[1])
+
+    def test_depth_reference_requires_runtime_independently_of_lamps(self):
+        full = vehc(1)
+        header = struct.pack("<I12x8s16x", fx.CLEAN_DEPTH, fx.UIDS[fx.DEPTH])
+        maco = _container("MACO", [_container("MARC", [_leaf("MARH", header)])])
+        full.children.append(_container("MDXN", [_container("DRSP", [maco])]))
+        stream = io.BytesIO()
+        chnk.write_chunk(stream, None, [full, vehc(None), vehc(None)])
+        data = stream.getvalue()
+        self.assertEqual(dsfcar.shader_requirements(data), [fx.CAPABILITY])
+        self.assertTrue(dsfcar._shader_problems(data, ["archive.lamp_shaders_v4"]))
+        self.assertFalse(dsfcar._shader_problems(data, [fx.CAPABILITY]))
+
+    def test_packing_keeps_uv_scale_bc3_alpha_and_srgb_across_spool_retry(self):
+        image = np.zeros((128, 128, 4), np.uint8)
+        image[32:64, 32:64] = [16, 20, 60, 125]
+        native = dds.dds_file(image.tobytes(), 128, 128)
+        uv = np.array([[[0.25, 0.25], [0.5, 0.25], [0.5, 0.5]]])
+        route = decals.Route("badge", uv.copy(), np.ones(1, bool))
+        with mock.patch.object(decals.xds, "untile", return_value=(native[128 : 128 + 128**2], 128, 128, b"DXT5")):
+            data = decals.pack(mock.Mock(), image, [route])
+        h, w = struct.unpack_from("<II", data, 12)
+        self.assertLess(w * h, 128**2)
+        np.testing.assert_allclose(np.diff(route.uv, axis=1) * (w, h), np.diff(uv, axis=1) * 128)
+        x, y = (route.uv[0, 0] * (w, h)).astype(int)
+        offset = 128 + y // 4 * w * 4 + x // 4 * 16
+        self.assertEqual(data[offset : offset + 8], native[128 + 8 * 128 * 4 + 8 * 16 : 136 + 8 * 128 * 4 + 8 * 16])
+        self.assertEqual(data[offset], 125)
+        tex = _leaf("DXTC", data)
+        drsp = _container("DRSP", [_container("TEXC", [_leaf("UIDC", bytes(8)), tex])])
+        full = _container("VEHC", [_container("MDXN", [drsp])])
+        report = {"uids": {"nodamage": bytes(8).hex()}, "bytes": {}}
+        decals.fit(full, report, lambda _: ["VEHC read size exceeded"] if tex.payload == data else [], lambda _: None)
+        self.assertEqual(tex.payload[128:], data[128 + w * h :])
+        self.assertTrue(struct.unpack_from("<I", tex.payload, 108)[0] & 0x8000)
+        self.assertEqual(report["mips_skipped"], {"nodamage": 1})

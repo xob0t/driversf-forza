@@ -1,4 +1,22 @@
 {
+  "FORZA_DecalDepth": {
+    "bytes": 9112,
+    "fxb_sha256": "ac2cc4d106cfe0d753b8c19ac8badcc2c81cb33f1bcef2d24e7b5bba3ec4bc32",
+    "hlsl_sha256": "4365189784ab60465ddd146f75f95c5579c415050b97289d9ad943e4732f9e1f",
+    "uid": "44a024f064000000"
+  },
+  "FORZA_Decal_Full": {
+    "bytes": 15004,
+    "fxb_sha256": "834bab0906f9ddcd2a7dcbdefcc309dba383a7d8c88767aeec7c53062f3a432a",
+    "hlsl_sha256": "ecaf0c0d2024a7acf7f2464a0a00b2e776e17cd851acdcfa6aa71a4803a6eeda",
+    "uid": "40a024f064000000"
+  },
+  "FORZA_Decal_LOD1": {
+    "bytes": 19856,
+    "fxb_sha256": "1d058ddaee5eabe4ee3a58ef78b4499e6e46527e18836a282ee04b8c7ada1157",
+    "hlsl_sha256": "f395209e0d5017a30febce8746b9b102d157600847cadcec4c55033a931a2c28",
+    "uid": "41a024f064000000"
+  },
   "FORZA_LampBacking_Full": {
     "bytes": 14056,
     "fxb_sha256": "eaf8cc5a6fff804c4be1b94935d9bd86451cbeb91aed518435aac2f0a336963a",

@@ -80,8 +80,8 @@ class TestManifestAndBytecode(unittest.TestCase):
             f"Expected HLSL mismatch error, got: {errors}",
         )
 
-    def test_all_nine_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
-        self.assertEqual(len(ls.SHADER_UIDS), 9)
+    def test_all_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
+        self.assertEqual(len(ls.SHADER_UIDS), 12)
         for name in ls.SHADER_UIDS:
             blob = ls.load_gpus(name)
             self.assertGreater(len(blob), 256, name)
@@ -271,7 +271,7 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_build_gpch_entries_structure(self) -> None:
         entries = ls.build_gpch_entries()
         self.assertEqual(set(entries), set(ls.SHADER_UIDS))
-        self.assertEqual(len(entries), 9)
+        self.assertEqual(len(entries), 12)
         for name, (uid, gpch) in entries.items():
             self.assertEqual(len(uid), 8)
             self.assertEqual(gpch.tag, "GPCH")
@@ -283,19 +283,19 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_inject_ssic_gpchs_is_idempotent(self) -> None:
         stream, ssic = _synthetic_ssic()
         added1 = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added1, 9)
+        self.assertEqual(added1, 12)
         drsp0 = ssic.children[0].children[0]
         drsp4 = ssic.children[0].children[4]
         mdid = drsp4.children[0].payload
-        self.assertEqual(len(drsp0.children), 9)
-        self.assertEqual(len(mdid), 10 * 8)  # 1 original + 9 active custom GPCHs
+        self.assertEqual(len(drsp0.children), 12)
+        self.assertEqual(len(mdid), 13 * 8)  # 1 original + 12 active custom GPCHs
         uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
         self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
 
         added2 = ls.inject_ssic_gpchs(stream, ssic)
         self.assertEqual(added2, 0)
-        self.assertEqual(len(drsp0.children), 9)
-        self.assertEqual(len(drsp4.children[0].payload), 10 * 8)
+        self.assertEqual(len(drsp0.children), 12)
+        self.assertEqual(len(drsp4.children[0].payload), 13 * 8)
 
 
 class TestModlOrderingAndTwins(unittest.TestCase):
@@ -835,6 +835,8 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
                 gppm[16 + i * 64 + 36 : 16 + i * 64 + 64].split(b"\0", 1)[0].decode("latin-1") for i in range(count)
             }
             self.assertIn("g_v4PerPanelData", names, name)
+            if name.startswith("FORZA_Decal"):
+                continue
             self.assertIn("g_v4LightColours", names, name)
             self.assertIn("g_fDamageEnabled", names, name)
             self.assertIn("g_samDecalNormalMap", names, name)
@@ -1090,7 +1092,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
                 0xF024A039,
             )
         }
-        self.assertEqual(ls.ALL_GPCH_UIDS, v4_uids)
+        self.assertEqual(ls.LAMP_GPCH_UIDS, v4_uids)
         self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v1_uids))
         self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v2_cover_uids))
         self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v3_cover_uids))
@@ -1106,7 +1108,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         mdid.payload = mdid.payload + b"".join(sorted(retired))
 
         added = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added, 9)
+        self.assertEqual(added, 12)
         gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
         self.assertTrue(v4_uids.issubset(gpci_all))
         self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
@@ -1718,7 +1720,7 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertLess(float((arr1[..., 2] ** 2).mean()), 0.01)
 
     def test_asi_and_capabilities_ship_v4_only(self) -> None:
-        """ASI ships all 9 active v4 GPCHs and advertises archive.lamp_shaders_v4 only."""
+        """ASI ships all 9 active v4 lamp GPCHs alongside the decal programs."""
         from dsfforza import REPO
         from dsfforza.build import dsfcar
 
@@ -1728,7 +1730,7 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertNotIn("archive.lamp_shaders_v3", dsfcar.CAPABILITIES)
         self.assertIn("archive.lamp_shaders_v4", dsfcar.CAPABILITIES)
         asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
-        self.assertIn("kLampGpchCount = 9", asi_hdr)
+        self.assertIn("kLampGpchCount = 12", asi_hdr)
         self.assertNotIn("0x00000064F024A024ULL", asi_hdr)
         self.assertNotIn("0x00000064F024A025ULL", asi_hdr)
         for h in (0xF024A034, 0xF024A035, 0xF024A036, 0xF024A037, 0xF024A038, 0xF024A039):

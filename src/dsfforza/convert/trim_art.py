@@ -835,7 +835,7 @@ def lod_triangles(sections, lod):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
-def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None):
+def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None, *, native=()):
     """Sections with every trim triangle that classify_charts sends off the shared
     trim and that is seen from outside (seen_from_outside) moved into a subsection
     of its own at the same LOD with the same UV transform: ART_TECHNIQUE (a picture),
@@ -868,7 +868,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             m = fm.resolve(section, sub)
             if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family != fm.NODAMAGE:
                 continue
-            if keeps_trim(sub.material):
+            if sub.material.lower() in native or keeps_trim(sub.material):
                 continue
             if m.family not in images:
                 try:

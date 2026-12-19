@@ -1,0 +1,384 @@
+"""Live paint and alpha coverage on the DSF vehicle vertex format.
+
+See research/forza-decal-re.md, Stage 2. The lamp compiler bundles these
+programs into the same SSIC payload for archive and package installations.
+"""
+
+from __future__ import annotations
+
+import struct
+
+CAPABILITY = "archive.decal_shaders_v1"
+FULL = "FORZA_Decal_Full"
+EXTERIOR = "FORZA_Decal_LOD1"
+DEPTH = "FORZA_DecalDepth"
+UIDS = {
+    name: struct.pack("<II", value, 100)
+    for name, value in ((FULL, 0xF024A040), (EXTERIOR, 0xF024A041), (DEPTH, 0xF024A044))
+}
+DAMAGED_DEPTH = 0xC41D2DA4
+CLEAN_DEPTH = 0x55B3FEFD
+
+# GPCH 48/53, 14/26 and 17/29. The same transform must reach the
+# shadow map as reaches the eye. Undamaged passes never morph s12.
+_COMMON = """
+float4 g_PanelTransforms[96], g_v4PerPanelData[64];
+float4x4 g_ObjectToWorld;
+float g_fDamageEnabled, g_fAlphaClip;
+texture g_texDiffuseMap;
+sampler2D g_samDiffuseMap = sampler_state { Texture = <g_texDiffuseMap>; };
+struct Vertex {
+    float4 pos : POSITION;
+    float4 uv : TEXCOORD0;
+    float4 panel : TEXCOORD1;
+    float4 normal : NORMAL;
+    float4 crushed : TEXCOORD4;
+};
+
+float3 transform(Vertex v, out float3 normal, out float2 damage) {
+    float3 p = v.pos.xyz / 4096;
+    float4 data = g_v4PerPanelData[(int)v.panel.y];
+    float scratch = trunc(data.w * 0.1);
+    damage.x = g_fDamageEnabled * (data.x - (data.w - 10*scratch - 0.5)*p.x);
+    damage.y = 2*(1 - g_fDamageEnabled*(2*frac(data.y) - (0.01*scratch-0.5)*p.x));
+    float4 local = float4(lerp(p, v.crushed.xyz, damage.x), 1);
+    float4 angles = v.normal * 6.28318548 - 3.14159274;
+    float2 a = angles.xy + damage.x * angles.zw;
+    float3 n = float3(sin(a.y)*sin(a.x), cos(a.x), cos(a.y)*sin(a.x));
+    int j = (int)v.panel.x * 3;
+    float4 x = g_PanelTransforms[j], y = g_PanelTransforms[j+1], z = g_PanelTransforms[j+2];
+    normal = float3(dot(x.xyz,n), dot(y.xyz,n), dot(z.xyz,n));
+    return float3(dot(x,local), dot(y,local), dot(z,local));
+}
+"""
+_TECH = """
+technique Tech {
+    pass P0 {
+        VertexShader = compile vs_3_0 mainVS();
+        PixelShader = compile ps_3_0 mainPS();
+    }
+}
+"""
+
+
+def _projection(name: str) -> str:
+    columns = [f"{name}_Column{i}" for i in range(4)]
+    terms = " + ".join(f"p.{axis}*{col}" for axis, col in zip("xyzw", columns))
+    return f"float4 {', '.join(columns)};\nfloat4 project_{name}(float4 p) {{return {terms};}}\n"
+
+
+_VIEW = _projection("g_WorldToView")
+_DEPTH = (
+    _COMMON
+    + _VIEW
+    + _projection("g_ViewToProj")
+    + """
+float4 g_vDepthBounds, g_vBiasSetting;
+struct Shadow {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+    float2 zw : TEXCOORD9;
+};
+Shadow mainVS(Vertex v) {
+    Shadow o;
+    float3 n;
+    float2 d;
+    float3 world = transform(v,n,d) + g_ObjectToWorld[3].xyz;
+    float4 view = project_g_WorldToView(float4(world,1));
+    o.pos = project_g_ViewToProj(view);
+    o.zw = view.zw;
+    o.uv = v.uv.xy;
+    return o;
+}
+float4 mainPS(Shadow i) : COLOR0 {
+    float z = saturate((-i.zw.x/i.zw.y - g_vDepthBounds.x)/(g_vDepthBounds.y - g_vDepthBounds.x));
+    z += (abs(ddx(z))+abs(ddy(z))) * g_vBiasSetting.x + g_vBiasSetting.y;
+    clip(tex2D(g_samDiffuseMap,i.uv).a - g_fAlphaClip);
+    float4 bytes;
+    [unroll] for (int k=0;k<4;k++) {
+        bytes[k] = floor(z*256);
+        z = frac(z*256);
+    }
+    return bytes / 255;
+}
+"""
+    + _TECH
+)
+
+# GPCH 26/29: four overlapping bilinear depth comparisons, followed by
+# the fade to the city light map. The packed depth sampler is point-filtered.
+_PSSM = (
+    _VIEW
+    + _projection("g_mtxWorldToLightView_0")
+    + _projection("g_mtxWorldToTexture_0")
+    + """
+float4 g_vBlendParams, g_vPSSMSize, g_vDepthBounds_01;
+float g_shadowReceiveOffset, g_shadowDepthOffset;
+texture g_texPSSM;
+sampler2D g_sPSSM = sampler_state { Texture = <g_texPSSM>; };
+
+float visibility(float2 uv, float z) {
+    float4 packed = tex2D(g_sPSSM, uv);
+    return step(z, dot(packed, float4(255.0/256,255.0/65536,255.0/16777216,255.0/4294967296.0)));
+}
+
+float sunlight(float3 world, float distant) {
+    float4 p = float4(world,1);
+    float4 view = project_g_WorldToView(p);
+    float4 light = project_g_mtxWorldToLightView_0(p);
+    float4 coords = project_g_mtxWorldToTexture_0(p);
+    float z = saturate((-light.z/light.w - g_vDepthBounds_01.x)/(g_vDepthBounds_01.y-g_vDepthBounds_01.x));
+    z = lerp(saturate(z + g_shadowDepthOffset - 0.0005), 1, g_shadowReceiveOffset);
+    float2 uv = coords.xy/coords.w;
+    float2 f = frac(uv*g_vPSSMSize.xy);
+    float3 wx = float3(1-f.x, 1, f.x), wy = float3(1-f.y, 1, f.y);
+    float sum = 0;
+    [unroll] for(int y=0;y<3;y++)
+        [unroll] for(int x=0;x<3;x++)
+            sum += wx[x]*wy[y]*visibility(uv+float2(x-1,y-1)/g_vPSSMSize.xy,z);
+    float fade = saturate((-view.z/max(view.w,0.0001) - g_vBlendParams.x)/g_vBlendParams.y);
+    return lerp(sum*0.25,distant,fade);
+}
+"""
+)
+
+_COLOUR = """
+float4x4 g_mtxWorldRotationToScreen;
+float3 s_CamPos;
+float4 g_vLightMapOffsetScale, s_FogParams, s_FogColour, g_vec4FinalTintColour;
+float4 g_LightAmbVariationDirection, g_LightAmbVariationColBoundUpper, g_LightAmbVariationColBoundLower;
+float4 s_LightDirectionalColour, s_LightSpecularColour, s_LightDirectionalDirection, s_LightSpecularDirection;
+float4 g_vecShadowModifier, g_fTexMul2, g_vecDirtinessDecalControl;
+float3 g_vec3TintColour2, g_vec3TintColour3MinusTintColour2;
+float g_hCustomFresnelPower, g_hCustomReflectionAmount, g_hCubemapLuminanceBoost;
+float g_hSecondSpecularIntensity, g_hSecondSpecularPower;
+float g_fresnelpower, g_fresnelbias, g_OneMinusFresnelbias, g_hDecalDamageScale;
+float4 g_v4DecalMode, g_v4DecalGloss, g_v4DecalTint;
+texture g_texLightMap, g_texDecalNormalMap, g_texDirtinessDecalMap;
+sampler2D g_samLightMap = sampler_state { Texture = <g_texLightMap>; };
+sampler2D g_samDecalNormalMap = sampler_state { Texture = <g_texDecalNormalMap>; };
+sampler2D g_samDirtinessDecalMap = sampler_state { Texture = <g_texDirtinessDecalMap>; };
+
+struct Pixel {
+    float4 pos : POSITION;
+    float4 uv : TEXCOORD0;
+    float4 normal : TEXCOORD1;
+    float4 eye : TEXCOORD2;
+    float3 world : TEXCOORD3;
+    float2 damage : TEXCOORD4;
+    float2 zw : TEXCOORD5;
+    float2 lmUV : TEXCOORD6;
+    ENV_FIELDS
+};
+Pixel mainVS(Vertex v) {
+    Pixel o;
+    float3 wn;
+    float3 p = transform(v,wn,o.damage);
+    o.damage.x *= g_hDecalDamageScale;
+    o.world = p + g_ObjectToWorld[3].xyz;
+    o.pos = mul(float4(p,1),g_mtxWorldRotationToScreen);
+    o.zw = o.pos.zw;
+    float3 vv = s_CamPos-o.world;
+    o.eye = float4(vv,saturate(saturate(o.pos.w*s_FogParams.x-s_FogParams.y)*s_FogParams.z));
+    o.normal = float4(wn,v.pos.w/4096);
+    o.uv = v.uv;
+    o.lmUV = o.world.xz*g_vLightMapOffsetScale.xy+g_vLightMapOffsetScale.zw;
+    ENV_VERTEX
+    return o;
+}
+
+// GPCH 29 ExtractData_PS and DirtinessDecalMapping. DSF's UV1 stays
+// independent of the Forza texture and participates even on a clean pass.
+float wear(Pixel i, inout float3 A) {
+    float4 mark = tex2D(g_samDecalNormalMap,i.uv.zw);
+    float s = i.damage.y;
+    float mask = min(saturate(mark.b + max(s,1) - 1),s >= 1 ? 1 : saturate(mark.a+s));
+    float shift = 1 + 2*saturate(i.damage.x)*(mark.r-0.5);
+    A = lerp(mark.g*lerp(1,shift,mask),A*shift,mask);
+    float4 grit = tex2D(g_samDirtinessDecalMap,i.uv.zw);
+    float rust = grit.b*g_vecDirtinessDecalControl.y;
+    A = lerp(grit.r*float3(0.24763,0.20449,0.15682), A, saturate(g_vecDirtinessDecalControl.z-grit.a));
+    A = lerp(A,grit.g*float3(0.08,0.02,0),rust);
+    return mask*shift*(1-max(grit.w*g_vecDirtinessDecalControl.w,rust));
+}
+
+float4 mainPS(Pixel i) : COLOR0 {
+    float4 t = tex2D(g_samDiffuseMap,i.uv.xy);
+    clip(t.a - g_fAlphaClip);
+    float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
+    float edge = 1-saturate(dot(N,E));
+    float f = g_fresnelbias + g_OneMinusFresnelbias*pow(max(edge,0.0001),g_fresnelpower);
+    float3 paint = g_vec3TintColour2 + f*g_vec3TintColour3MinusTintColour2;
+    float3 ink = t.rgb*lerp(g_v4DecalTint.rgb,1,t.a)*g_v4DecalMode.x;
+    float3 A = lerp(ink,lerp(paint*g_v4DecalMode.y,ink,t.a),g_v4DecalMode.z);
+    float surface = wear(i,A);
+    float2 lm = tex2D(g_samLightMap,i.lmUV).xy;
+    float amb = (lm.x*0.4+0.6)*i.normal.w;
+    float dir = sunlight(i.world,saturate(2*lm.y))*(1+0.66*(i.normal.w-1));
+    float3 diffuse = amb*(g_LightAmbVariationColBoundUpper.rgb -
+                       dot(N,g_LightAmbVariationDirection.xyz)*g_LightAmbVariationColBoundLower.rgb)
+                     + dir*max(0,dot(N,-s_LightDirectionalDirection.xyz))*s_LightDirectionalColour.rgb;
+    float s = max(0.0001,dot(E,reflect(s_LightSpecularDirection.xyz,N)));
+    float3 sun = dir*s_LightSpecularColour.rgb*surface;
+    float shadow = dot(g_vecShadowModifier.xyz,float3(dir,amb,1));
+    ENV_SAMPLE
+    // GPCH 14/26 paint block (255,198,255), sRGB read, clean green mask.
+    float3 coat = 0.5647115*sun*(pow(s,1500)+g_hSecondSpecularIntensity*pow(s,g_hSecondSpecularPower)*A);
+    float fr = max(0.025,PAINT_FRESNEL-0.5);
+    coat += saturate(env*shadow*g_fTexMul2.z*fr*g_hCustomReflectionAmount*surface*0.5647115);
+    float3 base = A*diffuse;
+    float3 trim = base + sun*g_v4DecalGloss.x*pow(s,g_v4DecalGloss.y);
+    float3 reflected = saturate(env)*shadow*surface;
+    trim += reflected*t.rgb*g_v4DecalTint.w;
+    float F = saturate(g_v4DecalGloss.w*lerp(g_v4DecalGloss.z,1,pow(edge,5)));
+    float3 rgb = lerp(lerp(trim,reflected,F),base+coat,g_v4DecalMode.w);
+    rgb = lerp(rgb,s_FogColour.rgb,i.eye.w);
+    rgb = lerp(rgb,g_vec4FinalTintColour.rgb,g_vec4FinalTintColour.a);
+    return float4(clamp(rgb,0,6),1-i.zw.x/i.zw.y);
+}
+"""
+
+
+def sources(env_snippets):
+    result = {DEPTH: _DEPTH}
+    for name in (FULL, EXTERIOR):
+        lod1 = name == EXTERIOR
+        decl, fields, vertex, sample = env_snippets(lod1=lod1)
+        shadows = _PSSM if lod1 else "float sunlight(float3 world, float distant) { return distant; }\n"
+        result[name] = (
+            _COMMON
+            + decl
+            + shadows
+            + (
+                _COLOUR.replace("ENV_FIELDS", fields)
+                .replace("ENV_VERTEX", vertex)
+                .replace("ENV_SAMPLE", sample)
+                .replace("PAINT_FRESNEL", "pow(edge,g_hCustomFresnelPower)" if lod1 else "edge")
+            )
+            + _TECH
+        )
+    return result
+
+
+def _parameters(name):
+    from dsfforza.convert import lamp_shaders as ls
+
+    rec = ls._gppm_rec
+    params = [
+        rec("g_PanelTransforms", 6, vals_u=(0, 96, 0, 0)),
+        rec("g_v4PerPanelData", 6, vals_u=(0, 64, 0, 0)),
+        rec("g_ObjectToWorld", 3),
+        rec("g_fDamageEnabled", 1),
+        rec("g_fAlphaClip", 1),
+    ]
+    textures = {"DiffuseMap": "samDiffuseMap"}
+    columns = []
+    if name == DEPTH:
+        columns = ["g_WorldToView", "g_ViewToProj"]
+        params.extend([rec("g_vDepthBounds", 2, (0, 1, 0, 1)), rec("g_vBiasSetting", 2, (1, 1e-5, 0, 0))])
+    else:
+        params.append(rec("g_mtxWorldRotationToScreen", 3))
+        params.extend(
+            rec(n, 2)
+            for n in (
+                "s_CamPos",
+                "s_FogColour",
+                "s_FogParams",
+                "g_vLightMapOffsetScale",
+                "s_LightDirectionalColour",
+                "s_LightDirectionalDirection",
+                "s_LightSpecularColour",
+                "s_LightSpecularDirection",
+                "g_vec3TintColour2",
+                "g_vec3TintColour3MinusTintColour2",
+                "g_vecDirtinessDecalControl",
+                "g_vecShadowModifier",
+                "g_v4DecalMode",
+                "g_v4DecalGloss",
+                "g_v4DecalTint",
+            )
+        )
+        # GPCH 29 GPPM defaults. Vehicle palette and world parameters override them at draw.
+        params.extend(
+            [
+                rec("g_LightAmbVariationColBoundLower", 2, (0.31, 0.32, 0.38, 1)),
+                rec("g_LightAmbVariationColBoundUpper", 2, (0.48, 0.56, 0.62, 1)),
+                rec("g_LightAmbVariationDirection", 2, (-0.25, -0.76, -0.6, 1)),
+                rec("g_vec4FinalTintColour", 2, (1, 1, 1, 0)),
+                rec("g_fTexMul2", 2, (1, 1, 1, 0)),
+            ]
+        )
+        params.extend(
+            rec(n, 1, (v, 0, 0, 0))
+            for n, v in (
+                ("g_hCustomReflectionAmount", 1),
+                ("g_hSecondSpecularIntensity", 1),
+                ("g_hSecondSpecularPower", 3),
+                ("g_hCubemapLuminanceBoost", 1 if name == EXTERIOR else 1.2),
+                ("g_fresnelbias", 0.07),
+                ("g_OneMinusFresnelbias", 0.93),
+                ("g_fresnelpower", 1.7),
+                ("g_hDecalDamageScale", 0),
+            )
+        )
+        textures.update({t: "sam" + t for t in ("LightMap", "DecalNormalMap", "DirtinessDecalMap")})
+        if name == EXTERIOR:
+            columns = ["g_WorldToView", "g_mtxWorldToTexture_0", "g_mtxWorldToLightView_0"]
+            textures.update(SphericalEnvMap="samSphericalEnvMap", PSSM="sPSSM")
+            params.extend(
+                [
+                    rec("g_WorldToCam", 3),
+                    rec("g_vec4ViewportBoundaries", 2, (0, 0, 1, 1)),
+                    rec("g_hCustomFresnelPower", 1, (1, 0, 0, 0)),
+                    rec("g_shadowReceiveOffset", 1, (-0.002, 0, 0, 0)),
+                    rec("g_shadowDepthOffset", 1),
+                    rec("g_vBlendParams", 2, (25, 15, 40, 0)),
+                    rec("g_vDepthBounds_01", 2, (0, 1, 0, 1)),
+                    rec("g_vPSSMSize", 2, (512, 512, 0, 0)),
+                ]
+            )
+        else:
+            textures["CubeMap"] = "samCubeMap"
+    params.extend(rec(f"{m}_Column{i}", 2) for m in columns for i in range(4))
+    for tex, sampler in textures.items():
+        t, s = "g_tex" + tex, "g_" + sampler
+        params.extend([rec(s, 8), rec(t, 12, vals_u=(ls.dsf_crc32(s), 0, 0, 0))])
+        if tex == "PSSM":
+            params.extend(
+                rec(key, 10, vals_u=(index, ls.dsf_crc32(t), value, 0))
+                for key, index, value in (
+                    ("ss_minfilter", 6, 0),
+                    ("ss_magfilter", 5, 0),
+                    ("ss_mipfilter", 7, 0),
+                    ("ss_addressu", 0, 1),
+                    ("ss_addressv", 1, 1),
+                )
+            )
+        else:
+            params.extend(
+                ls._ss_recs(
+                    t,
+                    address_clamp=tex in ("CubeMap", "SphericalEnvMap"),
+                    is_cube=tex == "CubeMap",
+                    mip_linear=tex != "SphericalEnvMap",
+                )
+            )
+    return ls._build_gppm(params)
+
+
+def gpchs(shaders_dir):
+    from dsfforza.convert import lamp_shaders as ls
+
+    return {
+        name: (
+            uid,
+            ls._build_gpch_entry(
+                uid,
+                ls.GPVD_STANDARD,
+                _parameters(name),
+                ls.load_gpus(name, shaders_dir),
+                struct.unpack_from("<I", uid)[0],
+            ),
+        )
+        for name, uid in UIDS.items()
+    }

@@ -1,6 +1,6 @@
 """723-car offline decal, badge, emblem, and paint-through audit & contact-sheet oracle.
 
-Stage 1 research harness for the native GPCH `FORZA_Decal` overhaul
+Source and conversion checks for the native GPCH `FORZA_Decal` overhaul
 (`research/forza-decal-re.md`):
 
 1. `survey`: scans every cached Forza carbin (FH1 + FM4, LOD 1 body, wheels, and cockpit)
@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import dataclasses
 import json
 import math
 import re
@@ -45,7 +44,7 @@ import numpy as np
 
 from dsfforza import REPO
 from dsfforza.build import jobpool, port_batch
-from dsfforza.convert import cutout, forza2dsf, trim_art
+from dsfforza.convert import cutout, decals, forza2dsf, trim_art
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin, chnk, vehicle_mesh
 from dsfforza.game import car_render as cr
@@ -213,6 +212,8 @@ def _atlas_for_sub(
 
 def _is_alpha_tech(name: str) -> bool:
     low = name.lower()
+    if low == "badge_chrome":
+        return False
     if name in AUDIT_ALPHA_TECHS or low in AUDIT_ALPHA_TECHS:
         return True
     return any(tok in low for tok in ("badge", "emblem", "stitching")) or (
@@ -279,12 +280,12 @@ def _scan_section_group(
                 row["px_total"] += sample["px_total"]
                 row["px_opaque"] += sample["px_opaque"]
                 row["px_soft"] += sample["px_soft"]
-                if low == "badge":
+                if scope == "cockpit" and low in {"badge", "cockpit_badge"}:
                     # Forza Normal.xml sets badge PaintScale=0.5; fm.TEXEL_PAINT_SCALE omits badge.
-                    ps = float(settings.get("badge", {}).get("PaintScale", 0.5))
+                    ps = float(settings.get(low, {}).get("PaintScale", 0.5))
                     if abs(ps - 1.0) > 1e-3:
                         row["badge_scale_bug_tris"] += sample["tris"]
-                elif low == "emblem":
+                elif scope == "cockpit" and low == "emblem":
                     row["emblem_metallic_bug_tris"] += sample["tris"]
 
             if is_paint and scope != "cockpit":
@@ -314,14 +315,14 @@ def _scan_section_group(
                 prow["px_opaque"] += sample["px_opaque"]
                 prow["px_paint"] += sample["px_paint"]
                 prow["px_soft"] += sample["px_soft"]
-                if low in LIVE_PAINT_LOST_TECHS and sample["px_paint"] > 0:
+                if low in LIVE_PAINT_LOST_TECHS - decals.EXTERIOR and sample["px_paint"] > 0:
                     prow["lost_live_paint_tris"] += sample["mixed_tris"] + sample["dropped_tris"]
 
 
-def _measure_cutout_lod1(sections: list[carbin.Section], atlases: fm.AtlasCache, target_lod: int) -> dict:
+def _measure_cutout_lod1(sections: list[carbin.Section], atlases: fm.AtlasCache, target_lod: int, *, native=()) -> dict:
     """Time `cutout.cut_alpha_tested` on LOD 1 sections and return per-technique cut metrics."""
     t0 = time.perf_counter()
-    _, report = cutout.cut_alpha_tested(sections, atlases, lods={target_lod})
+    _, report = cutout.cut_alpha_tested(sections, atlases, lods={target_lod}, native=native)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     by_tech: dict[str, dict] = {}
     for key, stats in report.items():
@@ -397,6 +398,7 @@ def _read_build_metadata(build_dir: Path | None, media: str) -> dict:
             meta["build_seconds"] = raw.get("seconds")
             meta["build_game"] = raw.get("game")
             meta["built_cutout"] = entry.get("cutout", {})
+            meta["built_decals"] = entry.get("decals", {})
             meta["built_trim_art"] = entry.get("trim_art", {})
             meta["built_lods"] = entry.get("lods", {})
         except (OSError, ValueError):
@@ -470,7 +472,10 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
                 paint_stats=paint_stats,
             )
 
-        cutout_lod1 = _measure_cutout_lod1(car.body, atlases, target_lod)
+        legacy = _measure_cutout_lod1(car.body, atlases, target_lod)
+        cutout_lod1 = _measure_cutout_lod1(car.body, atlases, target_lod, native=decals.CUTOUT)
+        native = decals.plan(folder, car.body, {target_lod}, (wheel_secs, {wheel_lod}), encode=False).report()
+        native["legacy_cutout"] = legacy["by_tech"]
         # Native atlas sizes & LOD 1 nodamage UV footprint crowding against a 512x512 DSF Chassis atlas.
         native_atlases: dict[str, list[int]] = {}
         for cache_obj, fam, key in (
@@ -550,6 +555,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             "alpha": alpha_stats,
             "paint": paint_stats,
             "cutout_lod1": cutout_lod1,
+            "native_lod1": native,
             "native_atlases": native_atlases,
             "nodamage_uv_px": nodamage_uv_px,
             "badge_uv_px": badge_uv_px,
@@ -866,6 +872,10 @@ def aggregate_survey(records: list[dict]) -> dict:
         "total_cached_cars": len(records),
         "ok_cached_cars": len(ok),
         "unique_media": len(unique_ok),
+        "native_cars": sum(bool(r.get("native_lod1", {}).get("triangles")) for r in unique_ok),
+        "native_by_tech": dict(
+            Counter(tech for r in unique_ok for tech in r.get("native_lod1", {}).get("triangles", {}))
+        ),
         "errors": [{"game": r["game"], "media": r["media"], "error": r["error"]} for r in errors],
         "cutout_lod1_total_s": cutout_lod1_total_s,
         "alpha_techniques": alpha_table,
@@ -925,28 +935,6 @@ def run_survey(
 
 
 # --- Visual oracle & contact-sheet generator ----------------------------------------------------
-
-
-def _apply_decoded_decal_oracle(ref_scene: cr.Scene, folder: Path) -> cr.Scene:
-    """Patch `forza_render`'s reference materials with our decoded `badge` 0.5x `PaintScale`
-    and `emblem` 0.13x + `CubeScale=0.8` metallic reflection so the Stage 1 visual oracle
-    matches Forza's exact `shaders_v16.fxobj` equations."""
-    settings = fm.shader_settings(folder)
-    patched: list[cr.Material] = []
-    for mat in ref_scene.materials:
-        low = (mat.name or "").lower()
-        if low == "badge":
-            ps = float(settings.get("badge", {}).get("PaintScale", 0.5))
-            patched.append(dataclasses.replace(mat, scale=ps))
-        elif low == "emblem":
-            own = settings.get("emblem", {})
-            ps = float(own.get("PaintScale", 0.13))
-            cube = float(own.get("CubeScale", 0.8))
-            sh = cr.Shading(1.0, 0.06, max(cube * fr.FORZA_REFLECTION, 0.4), 1.0, 0.0, 128.0, True)
-            patched.append(dataclasses.replace(mat, scale=ps, shading=sh))
-        else:
-            patched.append(mat)
-    return dataclasses.replace(ref_scene, materials=patched)
 
 
 def _decal_roi_mask(
@@ -1056,7 +1044,7 @@ def _render_candidate_views(build_dir: Path, media: str, spool_id: int) -> dict 
     fs = fr.body_scene(
         folder, media, rep["placement"], lod, ours.info["paint"], hubs=ours.info["hubs"], plan_lamps=False
     )
-    ref_scene = _apply_decoded_decal_oracle(fs.scene, folder)
+    ref_scene = fs.scene
     wheel = ours.info["wheel"]
     body_pts = ours.pos[~wheel].reshape(-1, 3) if (~wheel).any() else ours.pos.reshape(-1, 3)
     box = (body_pts.min(axis=0), body_pts.max(axis=0))
@@ -1194,7 +1182,9 @@ def generate_sheet(
     for row in picks:
         m = row["media"]
         try:
-            res = _render_candidate_views(build_dir, m, spool_by_media[m])
+            res = jobpool.on_slot(
+                "decal sheet", port_batch.COMPARE_RAM, _render_candidate_views, build_dir, m, spool_by_media[m]
+            )
         except (OSError, ValueError, KeyError, IndexError, RuntimeError):
             res = None
         if res is None:
@@ -1227,6 +1217,7 @@ def _print_summary(summary: dict) -> None:
         f"({summary['unique_media']} unique media, {len(summary['errors'])} errors), "
         f"LOD1 cutout={summary['cutout_lod1_total_s']}s"
     )
+    print(f"Native LOD 1, unique cars: {summary['native_cars']} {summary['native_by_tech']}")
     print("\nTop ALPHA_TESTED techniques:")
     for tech, row in list(summary["alpha_techniques"].items())[:15]:
         print(

@@ -124,12 +124,12 @@ _add(
 # ShaderSettings.xml: mostly cube-map reflection). As trim they drew in DSF's
 # flat dark trim colour: the Mustang Boss 429's bumpers and window frames came
 # out black.
-_add(CHROME, NODAMAGE, "chrome chrome_2 chrome_3 chrome_bump")
+_add(CHROME, NODAMAGE, "chrome chrome_2 chrome_3 chrome_bump badge_chrome")
 _add(CHROME, LIGHTS, "lights_chrome")
 _add(
     TEXTURED,
     NODAMAGE,
-    "interior interior_banner badge badge2 badge_chrome stripe_badge "
+    "interior interior_banner badge badge2 stripe_badge "
     "cockpit_badge emblem brake_badge gauge_red gauge_needle gauge_emissive "
     "gauge_emissive_unshadowed",
 )
@@ -251,7 +251,6 @@ ALPHA_TESTED = {
     "emblem",
     "badge",
     "badge2",
-    "badge_chrome",
     "stripe_badge",
     "liveryBadge",
     "cockpit_badge",
@@ -556,6 +555,16 @@ _SETTINGS_TOKEN = re.compile(r"<!--.*?-->|<\s*(/?)\s*([A-Za-z_][\w.]*)([^<>]*?)(
 _SETTINGS_ATTR = re.compile(r'([A-Za-z_]\w*)\s*=\s*"([^"]*)"')
 
 
+def _wheel_tint(out, technique, values):
+    for channel in "rgb":
+        try:
+            value = float(values[channel])
+        except (KeyError, ValueError):
+            continue
+        if math.isfinite(value):
+            out.setdefault(technique, {})["TintColor." + channel] = value
+
+
 def parse_shader_settings(text: str) -> dict[str, dict[str, float]]:
     """A ShaderSettings XML (a car's, or the shared Normal.xml) as {technique (lower
     case): {parameter: value}}: scalar `value` parameters, and SpecularColor as the mean
@@ -573,7 +582,9 @@ def parse_shader_settings(text: str) -> dict[str, dict[str, float]]:
             continue
         values = dict(_SETTINGS_ATTR.findall(attrs))
         if selfclose or values:
-            if len(stack) >= 2 and name in SCALAR_COLOURS and all(c in values for c in "rgb"):
+            if len(stack) >= 2 and name == "TintColor" and stack[-1].startswith("wheel_emblem"):
+                _wheel_tint(out, stack[-1], values)
+            elif len(stack) >= 2 and name in SCALAR_COLOURS and all(c in values for c in "rgb"):
                 try:
                     value = sum(float(values[c]) for c in "rgb") / 3
                 except ValueError:

@@ -318,7 +318,7 @@ def convert(
     if opts.textures:
         import dataclasses
 
-        from dsfforza.convert import cutout, dsf_materials, trim_art
+        from dsfforza.convert import cutout, decals, dsf_materials, trim_art
         from dsfforza.convert import forza_materials as fm
 
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
@@ -332,16 +332,17 @@ def convert(
             body, cut, art = cut_trim_hit
             car = dataclasses.replace(car, body=body)
         else:
-            # Alpha-tested badges as geometry: DSF's Chassis material has no alpha test,
-            # so a badge quad drew its whole rectangle (src/dsfforza/convert/cutout.py).
-            body, cut = cutout.cut_alpha_tested(car.body, fm.AtlasCache(car.folder), lods=lods)
+            # Only the techniques without a verified native sampler still need geometry cutouts.
+            body, cut = cutout.cut_alpha_tested(car.body, fm.AtlasCache(car.folder), lods=lods, native=decals.CUTOUT)
             if cut:
                 car = dataclasses.replace(car, body=body)
             # Trim triangles on light artwork (the Alfa GTA's quadrifoglio badges) and dark
             # detail (the Cougar Eliminator's grille bars) to the atlas, flat mid-grey ones to
             # a colour cell, bare metal (the Veyron's scoops) to the shared chrome: the shared
             # trim draws them all as one dark texel (src/dsfforza/convert/trim_art.py).
-            body, art = trim_art.split_trim_art(car.body, fm.AtlasCache(car.folder), lods=lods)
+            body, art = trim_art.split_trim_art(
+                car.body, fm.AtlasCache(car.folder), lods=lods, native=decals.TRIMS | decals.CUTOUT
+            )
             if art:
                 car = dataclasses.replace(car, body=body)
             if rcache is not None:
@@ -551,6 +552,14 @@ def convert(
             _trim_art._OCCLUDER_CACHE.clear()
         if rcache is not None:
             rcache.setdefault(("_pe_sets", pe_base_key), []).append((exp_lods, (car.body, plate_rep, exposed_rep)))
+
+    if opts.textures:
+        # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
+        artwork = decals.plan(car.folder, car.body, lods, wheels)
+        report["decals"] = artwork.report()
+        report["decals"]["uids"] = decals.install(stream, full, exterior, (tex_full, tex_ext), artwork, seed)
+        layout.update(tex_full.layout)
+        layout.update(tex_ext.layout)
 
     lamps = None
     if opts.lights:
@@ -1026,6 +1035,8 @@ def convert(
         report["paint"] = paint.install(stream, full, colours, nonr_limit=NONR_LIMIT[0] - 0x400)
         log(f"paint: {report['paint'].get('installed')} factory colours (host had {report['paint'].get('host_count')})")
 
+    if opts.full_check is not None and opts.textures and not opts.skip_full:
+        decals.fit(full, report["decals"], opts.full_check, log)
     full_already_over = (
         not opts.full_only and not opts.skip_full and opts.full_check is not None and bool(opts.full_check(full))
     )

@@ -1,5 +1,5 @@
-// Runtime injection of the 5 active custom lamp-optics GPCH shaders
-// (LensMultiply/LensReflect + v3 LampCover) into dngvehicles.sp's SSIC/MDXN
+// Runtime injection of the active lamp and decal GPCH shaders
+// into dngvehicles.sp's SSIC/MDXN
 // DRSP[0] + DRSP[4]/MDID.
 //
 // How Driver.exe 1.04 loads SSIC (confirmed-static):
@@ -663,7 +663,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
-    SO_CHECK(kLampGpchCount == 9);
+    SO_CHECK(kLampGpchCount == 12);
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);

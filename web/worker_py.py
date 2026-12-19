@@ -972,7 +972,7 @@ def _validate_car_members(manifest: dict[str, Any], car_sp: bytes, members: dict
         mid = car.get("model_id") if dsfcar._is_int(car.get("model_id")) else None
         host = car.get("host") if dsfcar._is_int(car.get("host")) else None
         out += dsfcar.car_sp_problems(car_sp, mid, host)
-    out += dsfcar._lamp_shader_problems(car_sp, manifest.get("requires"), include_retired=not isinstance(car, dict))
+    out += dsfcar._shader_problems(car_sp, manifest.get("requires"), include_retired=not isinstance(car, dict))
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in members]
@@ -1005,8 +1005,7 @@ def _assemble_car_package(
     from dsfforza.build import dsfcar
 
     requires = list(dsfcar.PIPELINE_REQUIRES)
-    if dsfcar._car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v4")
+    requires.extend(dsfcar.shader_requirements(car_sp))
 
     source_info: dict[str, Any] = {"pipeline": "dsfforza", "game": entry["game"], "media": entry["media"]}
     if builder:

@@ -170,6 +170,8 @@ def wheel_material(textures, section, sub, shared: dict) -> bytes | None:
     if textures is not None:
         from dsfforza.convert import dsf_materials
 
+        if id(sub) in getattr(textures, "decals", {}):
+            return textures.material(section, sub, shared)
         kind = textures.texturing.material(section, sub)
         if dsf_materials.is_atlas_kind(kind):  # Chassis, a gloss copy of Lights, the blur disc's copy
             return textures.material(section, sub, shared)

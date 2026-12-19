@@ -89,10 +89,10 @@ class ChromeTrim(unittest.TestCase):
         self.section = carbin.Section("bumperFa", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], list(self.subs.values()))
 
     def test_roles(self):
-        for name in ("chrome", "chrome_2", "chrome_3", "chrome_bump", "chrome_4"):
+        for name in ("chrome", "chrome_2", "chrome_3", "chrome_bump", "chrome_4", "badge_chrome"):
             self.assertEqual(fm.classify(name)[0], fm.CHROME, name)
         self.assertEqual(fm.classify("lights_chrome"), (fm.CHROME, fm.LIGHTS))
-        for name in ("chrome_rim", "chrome_blur_lip", "badge_chrome", "black", "matte_colors"):
+        for name in ("chrome_rim", "chrome_blur_lip", "black", "matte_colors"):
             self.assertNotEqual(fm.classify(name)[0], fm.CHROME, name)
         # The interior entry draws chrome from the atlas like its other trims.
         self.assertEqual(fm.classify_cockpit("chrome", "a_pillar"), (fm.TEXTURED, fm.NODAMAGE))

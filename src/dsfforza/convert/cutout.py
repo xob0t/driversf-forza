@@ -542,7 +542,7 @@ def _lod_scales(sections) -> dict[int, float]:
     return {lod: max(1.0, mean / ref_mean) for lod, mean in means.items()}
 
 
-def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify):
+def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.classify, *, native=()):
     """Sections with every kept alpha-tested triangle whose texels the alpha test
     hides in part (0 < passed < inside) replaced by triangles over the texels that pass.
     Unchanged sections are returned as they are. lods: only subsections at these
@@ -554,7 +554,11 @@ def cut_alpha_tested(sections, atlases: fm.AtlasCache, lods=None, classifier=fm.
     for section in sections:
         subs, pools, changed = [], {}, False
         for sub in section.subsections:
-            if sub.material not in fm.ALPHA_TESTED or (lods is not None and sub.lod not in lods):
+            if (
+                sub.material.lower() in native
+                or sub.material not in fm.ALPHA_TESTED
+                or (lods is not None and sub.lod not in lods)
+            ):
                 subs.append(sub)
                 continue
             m = fm.resolve(section, sub, classifier)

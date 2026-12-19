@@ -1028,6 +1028,10 @@ def build_car(
                 report,
                 retry_cache,
             )
+        if "decals" in report:
+            from dsfforza.convert import decals
+
+            decals.fit(clones[0], report["decals"], lambda vehc: check_entry(vehc, 0, nonr_limit, mdxn_max)[1], log)
         checks = {
             kind: check_entry(clones[kind], kind, nonr_limit, mdxn_max)
             for kind in ((0,) if (probe or early_over) else (0, 1, 2))
