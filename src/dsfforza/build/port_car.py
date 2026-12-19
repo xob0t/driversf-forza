@@ -96,6 +96,7 @@ from dsfforza.convert import (
     forza2dsf,
 )
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.forza2dsf import calipers
 from dsfforza.formats.chnk import ENTRY_LIMIT, entry_size, layout, read_chunk, write_chunk
 from dsfforza.formats.forzazip import ForzaZip
 from dsfforza.formats.vehicle_mesh import child, payload
@@ -552,17 +553,18 @@ def extract_wheel(source: Source, media: str, cache: Path, log=print) -> list[st
 # only. Cached under the names in BRAKE_FILES (some zips name the carbins differently from
 # the zip), with their own stamp so caches made before stay valid.
 BRAKE_FILES = {"rotorlf": forza2dsf.ROTOR_CARBINS["front"], "rotorlr": forza2dsf.ROTOR_CARBINS["rear"]}
+BRAKE_FILES.update({"caliper" + key.lower(): file for key, file in calipers.FILES.items()})
 BRAKE_STAMP = "brake_source.json"
 
 
 def extract_brakes(source: Source, media: str, cache: Path, log=print) -> list[str]:
-    """Put the car's front and rear brake rotor carbins (BRAKE_FILES) into its cache folder.
-    Returns the files written (cached: the stamp's list; none if the car has no rotors)."""
+    """Put the car's front and rear brake rotor and caliper carbins (BRAKE_FILES) into its cache folder.
+    Returns the files written (cached: the stamp's list; none if the car has no brake parts)."""
     folder = cache / source.game.lower() / media
 
     def match(rel: str, written: list[str]):
         low = rel.lower()
-        m = re.fullmatch(r".*_(rotor[lr][fr])_lod0\.carbin", low)
+        m = re.fullmatch(r".*_((?:rotor|caliper)[lr][fr])_lod0\.carbin", low)
         if m is None or "/" in rel or low.startswith("stripped_"):
             return None
         target = BRAKE_FILES.get(m.group(1))
@@ -576,7 +578,7 @@ def extract_brakes(source: Source, media: str, cache: Path, log=print) -> list[s
         match,
     )
     if not cached:
-        log(f"{media}: brake rotors {', '.join(sorted(written)) if written else 'not found'}")
+        log(f"{media}: brake parts {', '.join(sorted(written)) if written else 'not found'}")
     return written
 
 
@@ -992,6 +994,8 @@ def build_car(
     fi = ei = 0
     attempts = []
     use_cockpit = not args.no_cockpit
+    use_calipers = not getattr(args, "no_brake_calipers", False)
+    candidate = None
     rotor_mode: bool | str = not getattr(args, "no_brake_rotors", False)
     retry_cache: dict = {}
     interior_ok = exterior_ok = False
@@ -1034,6 +1038,7 @@ def build_car(
             cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1]) if use_cockpit else None,
             wheel_blur=not getattr(args, "no_wheel_blur", False),
             brake_rotors=rotor_mode,
+            brake_calipers=use_calipers,
             blur_materials=blur_materials,
             glass_materials=glass_materials,
             full_only=probe,
@@ -1064,6 +1069,10 @@ def build_car(
                 report,
                 retry_cache,
             )
+        if not early_over and "brake_calipers" in report:
+            calipers.settle(stream, clones[0], None if probe else clones[2], report["brake_calipers"])
+            if check_entry(clones[0], 0, nonr_limit, mdxn_max)[1]:
+                spool_limits.compact_materials(child(child(clones[0], "MDXN"), "DRSP"))
         if "decals" in report:
             from dsfforza.convert import decals
 
@@ -1086,6 +1095,7 @@ def build_car(
                 "lods": {str(m): v for m, v in lods.items()},
                 "exterior_lod": exterior_lod,
                 "brake_rotors": bool(report.get("brake_rotors")),
+                "brake_calipers": sorted(report.get("brake_calipers", {})),
                 "problems": {k: p for k, (_, p) in checks.items() if p},
             }
         )
@@ -1097,6 +1107,31 @@ def build_car(
                 + (f"  OVER: {'; '.join(problems)}" if problems else "")
             )
         over = {kind for kind, (_, problems) in checks.items() if problems}
+        if report.get("brake_calipers") and (over or calipers.needs_comparison(report)):
+            if not over:
+                candidate = (clones, report, checks, forza_report)
+            log(f"{car.name}: checking artwork and cabin budgets without calipers")
+            use_calipers = False
+            interior_ok = exterior_ok = False
+            retry_cache.clear()  # cached interior and body carry the previous UPVH panel numbering
+            continue
+        if candidate is not None:
+            trial, trial_report, trial_checks, _ = candidate
+            if not over:
+                calipers.restore_artwork(
+                    trial[0], trial_report, clones[0], report, lambda v: check_entry(v, 0, nonr_limit, mdxn_max)[1], log
+                )
+                trial_checks[0] = check_entry(trial[0], 0, nonr_limit, mdxn_max)
+            # Only the trial may have compacted full-entry materials. A
+            # larger reference must not force a lower LOD if the trial
+            # already fits and preserves all the reference detail.
+            if not trial_checks[0][1] and calipers.keeps_detail(trial_report, report, rotor_mode=rotor_mode):
+                attempts.pop()  # the reference build was only a comparison
+                clones, report, checks, forza_report = candidate
+                log(f"{car.name}: kept calipers with the same cabin, rotors and artwork")
+                break
+            log(f"{car.name}: omitted calipers to preserve the original detail")
+            candidate = None
         if not over:
             if rotor_mode is True and report.get("brake_rotors_crowded_cabin"):
                 # keep the LOD-0 chase cabin over heavy rotor detail behind the spokes
@@ -1651,6 +1686,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="no speed-blur disc on the wheels (default: one that fades in as they spin, "
         "forza2dsf.wheel_blur_section, research/wheels.md 'Speed blur')",
     )
+    parser.add_argument("--no-brake-calipers", action="store_true", help="omit non-spinning stock brake calipers")
     parser.add_argument(
         "--no-brake-rotors",
         action="store_true",

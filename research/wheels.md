@@ -383,10 +383,178 @@ Confirmed-static and confirmed-runtime (#212).
   gloss) before dropping rotors.
 - **Cost & verification:** +23 KiB median (+75 p90, +112 max). Confirmed in game at rest, 8 mph,
   night, locked steering, and damage (370Z, Veyron SS, Ibiza, 250 GTO, Beetle, 205).
-- **Calipers (unconverted):** Front wheel records hang under front hub records (roles 155/156
+- **Calipers on the original host.** Front wheel records hang under front hub records (roles 155/156
   under 188, hinge x limit `0.5655`, full MODL part, no exterior LOD link); rear wheels hang
   directly under rear suspension (190). Carrying calipers in the exterior entry requires new LOD
-  links and rear hub records.
+  links and rear hub records. See "Non-spinning calipers" below.
+
+### Non-spinning calipers (#267)
+
+**Confirmed-static, source and placement.** The stock car archives contain four independent
+`_caliper{LF,RF,LR,RR}_LOD0.carbin` files. The section name agrees with the corner. They are
+clocked in the same frame as the rotor. On each side use the actual indexed LOD0 vertices
+with the wheel's two axis reversals, no tyre rescaling or extra rotation. With DSF +x left,
+the position relative to the wheel is `(side * tyre_centre.x - x, y, -z)`, side +1 left and
+-1 right. Keep the UV seams and vertex normals. The hub centre comes from the axle fitted
+by `patch_hubs`. Apply the same vertical displacement as the final VO3D s0/s12 wheel table
+to both the packed position and damaged position in the full and exterior entries.
+
+The source survey of 721 distinct cars found 715 with all four files. CHR_PTCruiser_04,
+FOR_Explorer_10, FOR_F350SuperDuty_08, FOR_FocusZX4_05, TOY_Prius_11 and VW_Beetle_04 lack
+them. Join `Data_Car.Id = List_UpgradeBrakes.Ordinal` with `IsStock = 1`, then front and rear
+brake type IDs to `List_BrakeType.BrakeTypeID`. Exclude 236 `PartName = Drum` corners even
+when an upgrade mesh exists. A further 44 are traffic placeholders (eight triangles over
+the UV unit square), and the two rear files on AUS_ShowCaseMiniCooperS_65 have just one
+triangle each. The actual section reader accepted 2,578 corners, up from zero converted.
+
+| Stock geometry | Both axles | Front only | Total cars |
+| --- | ---: | ---: | ---: |
+| FH1 | 140 | 12 | 152 |
+| FM4 including DLC | 470 | 57 | 527 |
+| Total | 610 | 69 | 679 |
+
+These are source counts before rotor, material, host and size checks. Require a drawn rotor
+on the same axle. MAZ_Roadster_07 has a parsed rotor but only shadow materials. Missing
+files, the stamp from a different extraction, a drum or a missing side never authorize a
+mirrored part. The brake extraction stamp includes the six wanted files, so a rotor-only
+cache refreshes on the next extraction. Omitting rotors or textures also omits calipers.
+
+**Confirmed-static, material.** FH1 `0x82da05e8..0698` and FM4 `0x828f9c30` remap the
+section to caliper even for source names such as `badge` and `misc`. Shadow passes are
+separate. VIP_Viper_13 also has `brake_badge` on all four corners, retained as a clipped
+colour and depth pass with its own texture binding. The race LOD0 diffuse sampler uses
+`nodamage_LOD0.xds` (FH1 `0x82da3394`, FM4 `0x828fc82c`). The caliper pixel programs
+at offsets `0xe0ab8` and `0x40a94` give `T.rgb * lerp(tint.rgb, 1, T.a) * PaintScale`
+plus scalar Phong lighting. No cube or Fresnel term. Both Normal.xml files default to
+scale 1, specular 0 and power 128. Use the native decal program's unbaked tint vector
+and existing Phong units. Keep RGBA including filtered edges and mips. A centroid alpha
+survey cannot establish opacity over the sampler footprint.
+
+Both games read `CaliperRGBFront` into paint slot 3 for both axles, default `0xffb2b2b2`
+(FH1 `0x82543904..3a20`, FM4 `0x82407c40..7d60`). The slot passes through FH1
+`0x824d2da0..2db8` / FM4 `0x823d58a0..58b8`. The routines at `0x82548f0c..0fa8` /
+`0x82412150` extract ARGB bits 16, 8 and 0 times 1/255 into the +0x30 vector.
+FH1 `0x82db1e58..1e68` and `0x82db1980..19dc` replicate this tint across the car.
+The shader upload reads +0x530 (FH1 `0x82d97104`) / +0x550 (FM4 `0x828f0cfc`).
+
+The existing 1:1 region packer takes all four corners together. Of 2,578 files, 45 on
+18 cars cross a UV tile boundary or lie outside the base tile. Preserve the source atlas
+for these unless the exact sampler addressing is established. The 370Z's five packed
+regions are already inside one tile. Integer translations cannot reduce that footprint.
+
+**Confirmed-static, Driver 1.04.** Of 150 vanilla hierarchies, 130 have roles 155 and
+156 and none have roles 157 through 162. All 138 four-wheel hosts accepted all 15
+non-empty corner subsets (2,070 trials). The wheel table, existing LOD links and panel
+aliases survived, including host 268's two model-1 records. Leave the 12 six-wheel hosts alone.
+Reuse existing front records, including hosts 187 and 236 where they are not wheel parents.
+Move the selected records' hinge pivots to their own wheel centres.
+Hosts 118, 277 and 301 have front records with no hinge or slot. Supply the missing pivots
+using the same type-1 layout as 227's front pair. Insert absent uprights immediately before
+the corresponding wheel in preorder, retaining the physics wheel as child. Update subtree
+sizes, leaf/pop fields and the independent panel slot and model numbers. VDCL semantic 9
+holds the pair. Leave semantic 8 alone. Each upright has its own MODL part and exterior
+LOD link. The body and individual part reference the same draw at the nearest full and
+exterior masks, as for detachable panels.
+
+The normal transform loop at `0x8a3c2e..3d5b` dispatches 155 through 162 via
+`0xf3ee88 = [2,0,3,1,5,4,6,7]`. It passes spin 0 at `0x8a3d34` to `0x8a28d0`.
+The wheel path passes 1 at `0x8a4376`. Thus use LF 155, RF 156, LR 157, RR 158.
+The clean loop at `0x8a43c0` tests the flag from `0x87a8e0` (vehicle +0xc04/+0xc08
+both zero or masked LOD 1). Its role test at `0x8a459c..45b8` only admits 1, 155 and 156.
+Neither parentage nor a pivot selects the rear branch there.
+
+The runtime module checks the complete role test before extending its last jump.
+Only type-1 records with role 157 or 158 and the reserved hub UID bytes match (swapped
+UID +3 = 0x2d, +5/+6 = 0x12/0xf0, Builder counters 0xf01 through 0xf08). The test
+uses the live record in both archive modes. It allocates no per-car state and calls
+the game's existing no-spin path once per tagged rear part. The package builder
+requires `archive.rear_hubs_v1` from actual type-1 rear records after all size retries.
+Front-only and budget fallbacks carry no such requirement. The manager checks the file
+marker. It cannot verify a live patch. The plugin checks the PC 1.04 PE timestamp
+`0x4ec0d92b`, image size `0x19c0000` and .text size `0x9c7171`. A different executable,
+changed branch bytes or `[rear_hubs] enabled=0` leaves the loop untouched and logs
+the reason. With this module inactive, the stock clean path leaves the rear upright
+static. Use `--no-brake-calipers` for a build without that dependency.
+
+**Confirmed-runtime, VM1.** Vertex shader matrices sampled at the rotor and upright
+draws in the same frame distinguish spin, steering and suspension. Apply the upright
+matrix to its rest pivot and compare to the wheel translation in chassis space. Compare
+the signed axle vectors and track the two up vectors separately.
+
+- `vm1-20261219-212306` gave 520 front marker samples each with axle error below
+  0.000003. Reusing front roles at the rear in `vm1-20261219-213534` inherited steering
+  (0.772 axle z). In `vm1-20261219-214943`, clean stock 157/158 stayed at identity.
+- With actual 370Z geometry in `vm1-20261219-220548`, the front pivot error stayed
+  below 0.010 mm. The rear missed by 27.14 mm clean and less than 0.006 mm after
+  damage. The diagnostic extension in `vm1-20261219-220906` gave 464 exterior and
+  12 full samples per corner. Rear error stayed below 0.0061 mm per axis over
+  26.38/29.67 mm travel. Front axle z reached 0.9654, rear stayed below 0.000002.
+  Rear upright up stayed above 0.99959 while the rotor crossed both signs.
+- `vm1-20261219-225104` used the guarded production plugin with a merged archive,
+  packages off, 370Z trial ID 304 and vanilla 227. The logger sampled every fifth
+  frame. Each corner had 549 exterior and 50 full samples, one draw each. The rear
+  centre error stayed below 0.0062 mm per axis through 38.66 mm vertical travel,
+  front below 0.010 mm through 66.94 mm. The rear axle z stayed below 0.000002
+  while the front reached 0.9568. Rear up exceeded 0.99949 and rotor up reached
+  both -0.999 and +0.999. Both IDs completed the 8 mph views, steering lock,
+  fullVisualDamage, forceOpenPanels and removeAllPanels. The 370Z was a diagnostic
+  build with a chase ring. The final budget policy omits its calipers.
+- `vm1-20261219-230201` used the Countach (8) with its whole cabin and vanilla
+  210. The first launch failed before world load. On retry each corner had 587
+  exterior and 48 full observations. The four 293-triangle draws at exterior index
+  offsets 199446/200325/201204/202083 and full 97923/98802/99681/100560 each occurred
+  once per sampled car frame. Another 293-triangle draw at 64887 is unrelated.
+  Peak error per axis was below 0.0065 mm front and 0.0063 mm rear over 46.78 and
+  33.73 mm travel respectively. Front axle z reached 0.9454, rear stayed below
+  0.000002, rear up above 0.99963. Both IDs completed all three damage stages.
+  A wall obstructed the control's late fixed views.
+- `vm1-20261219-230529` loaded the diagnostic 370Z as a remapped package (1 to
+  304) over the stock archive using the plugin rebuilt after #798. The log reported
+  one package kept and hooked, none failed. The non-player car was observed before
+  Shift entry at rest and in motion, then under player control. All four draws
+  occurred once per sample, 82 full and 269 exterior observations each. Full rear
+  rotor up ranged from -0.9996 to +1 while upright up stayed above 0.99969.
+  Maximum rear error was 0.0054 mm full, 0.0059 mm exterior. Exterior front
+  travel reached 67.41 mm and rear 36.02 mm. The run completed all damage stages.
+
+**Spool limits and controls.** Measure each entry at its actual aligned size. Preserve
+the no-caliper build's cabin, rotors and artwork mips. Allow the caliper family to spend
+its own mips. If that fails, omit the optional parts and clear the conversion caches
+before rebuilding with the original panel numbering. A provisional LOD 1 cabin with
+crowded rotors still takes the normal plain-rotor retry. Do not introduce new cross-entry
+material dependencies. In all 150 stock cars, excluding local and SSIC definitions,
+239 exterior SBBH material references resolve only in the interior and 45 only in the
+full entry (108 cars overall). Another 120 interior references on 86 cars resolve only
+in the full entry. None were unresolved. The two load predicates are independent, so
+those counts do not guarantee arbitrary MACO availability in another entry.
+
+The paired ten-car run with the same trim and spool recovery changes produced 14 new
+parts. Countach, F430 Scuderia and 575 kept both axles and the Mini Cooper S kept the
+front pair. The 370Z stepped down to a chase ring and the 250 GTO to LOD 1 on their
+trials. Ibiza exceeded the 0x280000 full read limit at 0x2ad000. All three retained
+the original whole cabin by omitting calipers. The Beetle, Durango (placeholder)
+and Roadster controls were unchanged. No other family lost a mip. Repeating Countach,
+Ibiza and 250 GTO with and without a remembered full-only probe gave byte-identical
+vehicle triplets. The Countach's skip-full triplet was identical with the option on or
+off, and its full-only entry matched the full entry of the normal build. A rotor-only
+stamp refreshed once and the next extraction reused the cache. All ten packages passed
+lint and both desktop and web worker manifest validation. Only the three four-corner
+packages requested rear support. Removing that requirement failed validation.
+The Mini has 1,289 triangles per front caliper, 2,578 in total.
+The retained cars have 2/16/4/8 caliper submodels per body at both LODs (Mini,
+F430, Countach, 575). Each draw belongs to exactly one upright. The Countach's
+second chassis has its own four IDs with identical SBBH bytes after the UID.
+
+The repeat against the integrated cabin recovery code (`out/calipers/recheck-before`
+and `recheck-after`) kept the same 14 parts. All six omitted cars had byte-identical
+worker chunks and package vehicle data. The Countach differed from the VM1 car only
+in 22 SPSR paint parameters. In a separate VIP_Viper_13 build the calipers would
+have reduced the whole cabin to a chase ring, so the converter omitted them.
+The source material check counted 8,024 caliper triangles and 72 badge triangles
+in total, with 18 badge triangles per corner. On a test MACO template,
+both colour and depth checks passed for the full and exterior materials, with
+the source PaintScale of 0.25 and badge alpha clip of 0.5. The badge has no
+in-game confirmation.
 
 ### The hub and disc boundary (#524)
 
@@ -1029,8 +1197,8 @@ limit), **tooling** (surveys/checks only).
 
 ## Open
 
-1. **Brake calipers (#212):** Unconverted; exterior entry lacks hub parts/LOD links to carry
-   non-spinning steering calipers.
+1. **Brake calipers (#267).** The stock geometry may still exceed the spool budget.
+   Check the selected cabin and existing texture mips before counting a car as covered.
 2. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
 3. **Brake rotor untextured fallback (#524):** Only `ROTOR_RING = 0.6` remains as an untextured /
    unmapped fallback (`--textures none`, synthetic rotors, and the 12 FH1 8-tri traffic boxes; 0

@@ -90,6 +90,8 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013),
 # unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
 # (0xF024A036..0xF024A037), and translucent LampGlass (0xF024A038..0xF024A039).
+# "archive.rear_hubs_v1" lets tagged type-1 rear uprights follow their wheels in the
+# clean transform loop (tools/asi/src/mod_rear_hubs.cpp).
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -102,6 +104,7 @@ CAPABILITIES = {
     "hud.fonts",
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
+    "archive.rear_hubs_v1",
     "archive.trim_shaders_v1",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
@@ -539,7 +542,7 @@ def _car_sp_shader_uids(car_sp: bytes) -> set[bytes]:
 
 
 def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = True) -> list[str]:
-    """Validate custom FORZA_* lamp and decal GPCH UIDs in `car_sp`.
+    """Validate custom FORZA_* programs and rear hub requirements in `car_sp`.
 
     - Retired v1 (0xF024A001..05), v2 cover (0xF024A014..15), and v3 cover (0xF024A024..25) UIDs
       are always rejected.
@@ -547,11 +550,17 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
       `archive.lamp_shaders_v4` in `manifest.requires`.
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     - Native exterior trim colour passes require `archive.trim_shaders_v1`.
+    - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
     """
     from dsfforza.convert import decal_shaders, lamp_shaders
 
     uids = _car_sp_shader_uids(car_sp)
     out: list[str] = []
+    if requires is not None:
+        from dsfforza.convert.forza2dsf import hubs
+
+        if hubs.needs_runtime(car_sp) and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
+            out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
     if include_retired:
         retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
         if retired:
@@ -579,8 +588,9 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
 
 
 def shader_requirements(car_sp: bytes) -> list[str]:
-    """Only require the SSIC families that the car references."""
+    """Only require shader families and rear uprights present in this car."""
     from dsfforza.convert import decal_shaders, lamp_shaders
+    from dsfforza.convert.forza2dsf import hubs
 
     uids = _car_sp_shader_uids(car_sp)
     retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
@@ -596,6 +606,8 @@ def shader_requirements(car_sp: bytes) -> list[str]:
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):
         requires.append(decal_shaders.TRIM_CAPABILITY)
+    if hubs.needs_runtime(car_sp):
+        requires.append(hubs.CAPABILITY)
     return requires
 
 

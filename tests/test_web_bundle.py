@@ -127,6 +127,7 @@ class TestWebBundle(unittest.TestCase):
                     "archive.lamp_shaders_v4",
                     "archive.decal_shaders_v1",
                     "archive.trim_shaders_v1",
+                    "archive.rear_hubs_v1",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -438,6 +439,7 @@ const baseFiles = {{
 // 1. Clean install: no DriverNGHook.asi, no VC++ x86 row.
 const clean = await checkGameRuntime(makeSource(baseFiles), manifest);
 assert.equal(clean.ok, true);
+assert.deepEqual(clean.asiRequiredCapabilities, manifest.runtime.dsfcars_asi.required_capabilities);
 assert.deepEqual(clean.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
 // 2. Third-party DriverNGHook.asi present: still no DriverNGHook or VC++ x86 row (dsfcars.asi coexists automatically).
@@ -476,6 +478,24 @@ assert.equal(cleanWrite.ok, true);
 const noAsiCheck = await checkGameRuntime(makeSource({{ "Driver.exe": "MZ", "Install/dngvehicles.sp": spBytes }}), manifest);
 assert.equal(noAsiCheck.asiPresent, false);
 assert.equal(canWriteUnpackedPackage(noAsiCheck, v4Members).ok, true);
+
+// A plugin from before rear hubs passes the other checks. Reject it before a writable build.
+const beforeHubs = goodAsi.replace("archive.lamp_shaders_v4",
+  "archive.lamp_shaders_v4 archive.gui_pictures locale.strings hud.fonts archive.decal_shaders_v1 archive.trim_shaders_v1");
+const beforeCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": beforeHubs }}),
+  {{ vanilla: manifest.vanilla, runtime: {{}} }});
+const hub = "archive.rear_hubs_v1";
+assert.deepEqual(beforeCheck.items.find((i) => i.id === "dsfcars_asi").missingCaps, [hub]);
+assert.deepEqual(checkPluginCapabilitiesForRequires(beforeCheck, beforeCheck.asiRequiredCapabilities).missing, [hub]);
+const hubMembers = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: [hub] }}))]]);
+assert.equal(canWriteUnpackedPackage(beforeCheck, hubMembers).ok, false);
+assert.equal(canWriteUnpackedPackage(beforeCheck, v4Members).ok, true);
+const withHubs = beforeHubs.replace("archive.trim_shaders_v1", "archive.trim_shaders_v1 " + hub);
+const afterCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": withHubs }}),
+  {{ vanilla: manifest.vanilla, runtime: {{}} }});
+assert.equal(afterCheck.dsfcarsAsiReady, true);
+assert.equal(checkPluginCapabilitiesForRequires(afterCheck, afterCheck.asiRequiredCapabilities).ok, true);
+assert.equal(canWriteUnpackedPackage(afterCheck, hubMembers).ok, true);
 
 // 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
 const missingAndLegacy = await checkGameRuntime(makeSource({{
