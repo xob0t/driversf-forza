@@ -522,10 +522,10 @@ and carbon. The others have no environment term. The per-channel linear
 SpecularColor, amount and exponent stay separate from albedo. Breakable
 glass, plates, mirrors, lamp optics, cockpit and chrome retain their routes.
 
-FH1 grille VS 0x5720c / 0x578a0 and FM4 0xe888 multiply the decompressed
+FH1 grille VS 0x5720c, 0x578a0, 0x57f34, 0x585c8 and FM4 0xe888 multiply the decompressed
 UV by the **signed** GrilleScale (c157 / c128). Recentring by a whole
 number of periods preserves the phase and derivatives in half UVs. The
-replay checks -0.68 on both alpha techniques in both games. Shared.zip
+replay checks -0.68 on all four grille techniques in both games. Shared.zip
 binds grille1_alpha.xds and grille2_alpha.xds even for plain grille1/2.
 PS 0xd7ae0, 0xd803c, 0xd8598, 0xd8af4 / 0x391a0, 0x39888, 0x39f58, 0x3a640
 multiply RGB by linear GrilleColor. Only the alpha variants need coverage.

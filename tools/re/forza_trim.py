@@ -76,7 +76,7 @@ if __name__ == "__main__":
         data = (REPO / "out/re3" / game / "media/shaders/cars/shaders_v16.fxobj").read_bytes()
         for tech in fxl.Effect(data).techniques():
             carbon = tech.name in ("carbon_fiber", "carbon_fiber2", "carbon_fiber3")
-            if not carbon and tech.name not in ("grille1_alpha", "grille2_alpha"):
+            if not carbon and tech.name not in ("grille1", "grille1_alpha", "grille2", "grille2_alpha"):
                 continue
             race = tech.passes[0]
             vertex(data, race.vs, game, carbon=carbon)
