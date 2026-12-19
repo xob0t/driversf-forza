@@ -145,19 +145,20 @@ _BODY_SKY_DET_MIN = 1e-12
 _BODY_SKY_LEAF = 32
 _BODY_SKY_CHUNK = 16384
 _BODY_SKY_CACHE_KEEP = 8
-_ao_valid: dict[int, tuple[list, bool]] = {}  # id(pool) -> (the pool, so its id stays its own; valid)
+_ao_valid: dict[int, tuple[object, int, bool]] = {}  # id(pool) -> (pool, len(pool), valid)
 AO_VALID_KEEP = 1024  # pools remembered (a car has a few hundred)
 _body_hemi_cache: dict[int, object] = {}
 _body_sky_cache: dict[tuple, tuple[tuple, dict]] = {}
 
 
 def _pool_has_ao(pool) -> bool:
+    n = len(pool)
     hit = _ao_valid.get(id(pool))
-    if hit is None or hit[0] is not pool:
+    if hit is None or hit[0] is not pool or hit[1] != n:
         if len(_ao_valid) >= AO_VALID_KEEP:
             _ao_valid.clear()
         arrays = getattr(pool, "_arrays", None)
-        if arrays is not None and len(arrays[0]) == len(pool):
+        if arrays is not None and len(arrays[0]) == n:
             ao = arrays[4]
             if ao is None or not len(ao):
                 valid = False
@@ -166,8 +167,8 @@ def _pool_has_ao(pool) -> bool:
         else:
             values = {v.extra[0] for v in pool if v.extra}
             valid = bool(values) and max(values) <= FORZA_AO_FULL + 10 and len(values) >= 3
-        hit = _ao_valid[id(pool)] = (pool, valid)
-    return hit[1]
+        hit = _ao_valid[id(pool)] = (pool, n, valid)
+    return hit[2]
 
 
 def vertex_sky(vertex, pool, normal_dsf) -> float:
@@ -556,7 +557,30 @@ def _run_body_sky(u_pts, u_nrm, tri, hemi):
     return _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS) if vis is None else vis
 
 
-def _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple) -> dict[int, object]:
+def _sky_section_sig(sec_tuple: tuple, lod_set: tuple[int, ...] | None) -> tuple:
+    """Lightweight geometry signature for `sec_tuple` at `lod_set` (or each section's finest
+    positive LOD when `lod_set is None`, matching `body_occluder_triangles`) so in-place pool
+    appends or subsection index rewrites invalidate `_body_sky_cache`."""
+    sig = []
+    for sec in sec_tuple:
+        sec_lod = min((s.lod for s in sec.subsections if s.lod > 0), default=0) if lod_set is None else None
+        for sub in sec.subsections:
+            if lod_set is not None:
+                if sub.lod not in lod_set:
+                    continue
+            elif sub.lod != sec_lod:
+                continue
+            pool = sec.vertices_for(sub)
+            idx = getattr(sub, "indices", None)
+            if idx is not None:
+                idx_sig: object = (id(idx), len(idx), getattr(sub, "index_type", None))
+            else:
+                idx_sig = len(sub.tri_array()) if hasattr(sub, "tri_array") else len(sub.triangles())
+            sig.append((id(sub), id(pool), len(pool) if pool is not None else 0, idx_sig))
+    return tuple(sig)
+
+
+def _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple, occ_sig, sec_sig) -> dict[int, object]:
     import numpy as np
 
     out = {}
@@ -566,7 +590,7 @@ def _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple) -> dict[int, obje
         out[pid] = arr
     if len(_body_sky_cache) >= _BODY_SKY_CACHE_KEEP:
         _body_sky_cache.clear()
-    _body_sky_cache[key] = ((occ_refs, tuple(weakref.ref(s) for s in sec_tuple)), out)
+    _body_sky_cache[key] = ((occ_refs, tuple(weakref.ref(s) for s in sec_tuple), occ_sig, sec_sig), out)
     return out
 
 
@@ -579,15 +603,19 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
 
     occ_secs = tuple(occluders)
     occ_ids = tuple(id(s) for s in occ_secs)
+    occ_sig = _sky_section_sig(occ_secs, (int(occluder_lod),) if occluder_lod is not None else None)
     results: list[dict[int, object] | None] = [None] * len(groups)
     pending = []
     for gi, (sections, lods) in enumerate(groups):
         lod_set = (int(lods),) if isinstance(lods, int) else tuple(sorted({int(x) for x in lods}))
         sec_tuple = tuple(sections)
+        sec_sig = _sky_section_sig(sec_tuple, lod_set)
         key = (occ_ids, occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
         hit = _body_sky_cache.get(key)
         if (
             hit is not None
+            and hit[0][2] == occ_sig
+            and hit[0][3] == sec_sig
             and all(r() is s for r, s in zip(hit[0][0], occ_secs, strict=True))
             and all(r() is s for r, s in zip(hit[0][1], sec_tuple, strict=True))
         ):
@@ -597,14 +625,14 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
         if not pools:
             results[gi] = {}
         else:
-            pending.append((gi, key, sec_tuple, pools, used))
+            pending.append((gi, key, sec_tuple, sec_sig, pools, used))
 
     if not pending:
         return [r if r is not None else {} for r in results]
 
     pos_chunks, nrm_chunks, group_spans = [], [], []
     offset = 0
-    for gi, key, sec_tuple, pools, used in pending:
+    for gi, key, sec_tuple, sec_sig, pools, used in pending:
         spans = []
         for pid, pool in pools.items():
             pos, nrm, _, _, _ = carbin.pool_arrays(pool)
@@ -613,15 +641,15 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
             nrm_chunks.append(nrm[idx])
             spans.append((pid, len(pos), idx, offset, offset + len(idx)))
             offset += len(idx)
-        group_spans.append((gi, key, sec_tuple, spans))
+        group_spans.append((gi, key, sec_tuple, sec_sig, spans))
 
     u_pts, u_nrm, inv = _dedup_pos_nrm(np.concatenate(pos_chunks), np.concatenate(nrm_chunks))
     flat = _run_body_sky(
         u_pts, u_nrm, body_occluder_triangles(occ_secs, occluder_lod), _body_hemisphere(BODY_SKY_RAYS)
     )[inv]
     occ_refs = tuple(weakref.ref(s) for s in occ_secs)
-    for gi, key, sec_tuple, spans in group_spans:
-        results[gi] = _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple)
+    for gi, key, sec_tuple, sec_sig, spans in group_spans:
+        results[gi] = _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple, occ_sig, sec_sig)
     return [r if r is not None else {} for r in results]
 
 
@@ -655,6 +683,8 @@ def body_skies_refine(
     pools, used = _collect_sky_pools(sec_tuple, lod_set)
     if not pools:
         return {}
+    if any(pid not in base_sky or len(base_sky[pid]) != len(pool) for pid, pool in pools.items()):
+        return body_skies(sec_tuple, lod_set, occluders=all_occ, occluder_lod=occluder_lod)
 
     pos_chunks, nrm_chunks, base_chunks, spans = [], [], [], []
     offset = 0
@@ -680,8 +710,12 @@ def body_skies_refine(
         full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
         u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
 
+    occ_sig = _sky_section_sig(all_occ, (int(occluder_lod),) if occluder_lod is not None else None)
+    sec_sig = _sky_section_sig(sec_tuple, lod_set)
     key = (tuple(id(s) for s in all_occ), occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
-    return _scatter_sky_result(spans, u_base[inv], key, tuple(weakref.ref(s) for s in all_occ), sec_tuple)
+    return _scatter_sky_result(
+        spans, u_base[inv], key, tuple(weakref.ref(s) for s in all_occ), sec_tuple, occ_sig, sec_sig
+    )
 
 
 def body_skies(sections, lods, *, occluders=None, occluder_lod: int | None = None) -> dict[int, object]:

@@ -3435,6 +3435,7 @@ class Texturing:
                 if orig_k in old_areas:
                     self.tri_area[(sid, new_k)] = old_areas[orig_k]
         self.__dict__.pop("_owners_by_sub", None)
+        self.__dict__.pop("_dropped_by_sub", None)
 
     def _sub_owners(self, sub_id: int):
         """Cached per-sub owner lookup: single region index int, or {k: region_idx}."""
