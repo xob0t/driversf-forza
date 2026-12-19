@@ -1063,6 +1063,50 @@ control. The cars advance along the road between probes, so backgrounds,
 reflections and shadows vary. Exclude the first 370Z dark pair because
 the second frame was still transitioning.
 
+### Residual hatch halo (confirmed-runtime and reconstruction)
+
+Run `vm1-20261219-221935`, corrected 370Z [3]. Use the section 2 probe
+with `-ProbeIds 1 -Palette 3 -Views deck`, vtable hooks, dump_start_s 39,
+dump_ms 1200, dump_count 37. Log `paint733-22917b00/paintprobe-20261219-221954.log`
+in the VM output. GPCH 26 read Tint2 (0.433395,0.510374,0.546608),
+Tint3 (0.043339,0.051037,0.054660), bias 0.0465206, power 5, reflection
+1 and zero broad intensity. [Frames and crops](https://github.com/xob0t/driversf-forza/issues/733#issuecomment-7873282054).
+
+Reconstruct as in section 4. Match the textures to the draw's sampler
+pointers, using the same-frame s1 and the previously dumped static
+`f002975-s2-122FB480.tex`. For this analysis force the Python projection
+path in `car_render.rasterize` by stubbing `_accel.car_render_project` to
+return None and setting ClipView's unused fwd/right/up/focal attributes
+to None. The native camera expects a focal length instead of the logged
+clip matrix. Keep the paint pixels classified lit in the rectangle between
+the rear glass and centre lamp. Coordinates are half-open in 1280×720.
+These are mean linear Y601. Only the last column is the measured HDR.
+The master column replays the old flat Tint2 with the same captured
+light and reflection, retaining the glint and the 6.0 output limit.
+
+| View and rectangle | Pixels | Ambient + sun | Reflection | Glint | Master replay | Corrected model | HDR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Chase f3693 [520,760) × [450,475) | 6,000/6,000 | 1.269 | 0.105 | 0.00026 | 1.794 | 1.374 | 1.386 |
+| Deck f3913 [520,760) × [460,535) | 17,990/18,000 | 1.422 | 0.011 | 0.00014 | 1.722 | 1.433 | 1.439 |
+
+At the nearby chase frame f3702, `2F0359F4` reads the scene from s0
+(mean 1.385 in the same rectangle), particles from s2 (zero RGB, alpha
+one there) and `g_samBloomSource` from s1. The logged c0 is 0.1 RGB.
+The shader multiplies s1.rgb by s1.a then adds that times c0. Read the
+FP16 RGBA dump `tone1-s1-122BBA40.tex` directly. In [130,190) × [110,116)
+of 320×176, mean Y601 of that **product** is 1.012, with alpha
+1.36–2.09. This is at native texel centres before upsampling. The
+accumulated blur cannot be estimated as just a tenth of the local
+bright-pass excess.
+
+The combined scene s6 in [260,380) × [220,232) of 640×352 has Y601
+1.182–1.516. At the section 4 log-average La estimate of 0.303 this whole
+strip feeds the bright pass but none of it saturates. The remaining glow
+is consistent with the large diffuse area and spatial accumulation.
+Isolating the precise spread would require the adapted-luminance texture,
+pre-blur output and intermediate levels. No changes to the game's post
+chain or to lamp parameters follow from this observation.
+
 ## Fitted-rule audit (updated for #414 and #733)
 
 Every rule and constant of `convert/paint.py`, against AGENTS.md "Rules come from data,
