@@ -35,6 +35,7 @@ from dsfforza.convert.cockpit.visibility import (
     shell_closes,
     visible_triangles,
 )
+from dsfforza.formats.vehicle_spool import STATIC_READ_BUFFER, read_size
 
 # --- the interior entry ---------------------------------------------------------------
 
@@ -162,10 +163,6 @@ COCKPIT_GLOSS_MATERIALS = 6
 DECIMATE_LADDER = (0.0, 0.004, 0.007, 0.01, 0.015, 0.02, 0.03)
 # Largest vanilla interior MDXN (Sports Coupe 10); port_car enforces the same unless --mdxn-limit raises it.
 INTERIOR_MDXN_LIMIT = 0x12D000
-# Driver.exe static spool read buffer (FUN_008FC910, 0x008FC92B, CMP ESI, 0x280000;
-# research/spool-limits.md, "Shared spool read buffer"): port_car.check_entry rejects a VEHC
-# whose FUN_008FB720 read size exceeds this.
-STATIC_READ_BUFFER = 0x280000
 
 
 def vehc_read_size(vehc) -> int:
@@ -174,10 +171,7 @@ def vehc_read_size(vehc) -> int:
     align(align(total + align4(name_len), 1 << align_log2), 0x800)."""
     from dsfforza.formats.chnk import layout
 
-    total = layout(vehc.children)[0]
-    name = -(-len(vehc.name_raw) // 4) * 4
-    align = 1 << vehc.align_log2
-    return -(-(-(-(total + name) // align) * align) // 0x800) * 0x800
+    return read_size(vehc, layout(vehc.children)[0])
 
 
 def _interior_over(mdxn_size: int, read_size: int, opts: CockpitOptions) -> list[str]:

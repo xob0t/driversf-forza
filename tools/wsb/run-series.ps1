@@ -135,6 +135,9 @@ if (-not $Asi -and -not $NoAsi) {
                 [BitConverter]::ToUInt32($header, 8) } else { 0 }
             $bytes = $stream.Length
         } finally { $stream.Dispose() }
+        if ($entries -and [BitConverter]::ToUInt32($header, 12) -eq 4) {
+            throw "$archive needs -Asi with archive.vehicle_buffer_v1 for CHNK v4"
+        }
         if ($entries -gt 1100 -or $bytes -ge 2GB) {
             throw ("$archive has $entries root entries and $([math]::Round($bytes / 1MB)) MB; the vanilla game reads at most 1100 " +
                    'entries and 2 GiB. Add -Asi out\asi\dsfcars.asi (tools\asi\build.ps1), or -NoAsi to run it without the plugin anyway.')

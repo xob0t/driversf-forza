@@ -2,7 +2,7 @@
 
     uv run dsff port_batch plan  [selection]            # what would be built, with hosts
     uv run dsff port_batch build --out out/batch/b1 [selection] [--jobs 6] [--gui] \\
-        [--port "--mdxn-limit 0x2C0000 --damage"]
+        [--port "--vehicle-buffer --damage"]
 
 Selection (combinable; a list keeps its order, filters keep roster order):
 
@@ -90,6 +90,7 @@ from pathlib import Path
 
 from dsfforza import REPO, _accel, safe_stdio
 from dsfforza.build import _fs, builder_version, forza_roster, gentle
+from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import ENTRY_LIMIT
 from dsfforza.game import game_paths
 
@@ -108,7 +109,7 @@ RESCORE_RAM = 800 << 20  # a render_compare rescore process: 736 MiB
 MEMO_RAM = 1200 << 20  # a door-count memo process (builder_version.Memo.fill): 1153 MiB, the roster's 716 cars
 COCKPIT_SURVEY_RAM = 800 << 20  # a cockpit_survey process: 711 MiB (the six largest cars and 8 others)
 PLATES_SURVEY_RAM = 1200 << 20  # a plates_survey process: 1172 MiB (12 cars, the largest among them)
-DEFAULT_PORT_OPTIONS = "--mdxn-limit 0x2C0000 --damage"
+DEFAULT_PORT_OPTIONS = "--vehicle-buffer --damage"
 
 
 # --- environment ------------------------------------------------------------------------
@@ -758,7 +759,7 @@ def worker(job_path: Path) -> int:
             # lookups share it (chnk.read_root); the conversion copies what it changes.
             root = read_root(stream)
             entries = root.entries
-            nonr_limit, mdxn_max = port_car.vanilla_limits(stream, entries, args.mdxn_limit)
+            nonr_limit, mdxn_max = port_car.build_limits(stream, entries, args)
             names = {s: entries[i].name for s, i, k in clone_vehicle.sslp_records(stream, entries) if k == 0}
             if job.get("sound_dir"):
                 args.forza_sound_dir = Path(job["sound_dir"])
@@ -1557,15 +1558,13 @@ def register_cars(
                     if any(i in clashes for i in c["vehc"])
                 },
             )
-        write_merged(out, stream, entries, root.version, len(cars), log, write=write, info=info, plan=plan)
+        write_merged(out, stream, entries, len(cars), log, write=write, info=info, plan=plan)
     finally:
         stream.close()
     return cars, failed, {}
 
 
-def write_merged(
-    out: Path, stream, entries: list, version: int, count: int, log=print, *, write: bool, info, plan: list
-) -> None:
+def write_merged(out: Path, stream, entries: list, count: int, log=print, *, write: bool, info, plan: list) -> None:
     """register_cars' last step: write the merged archive when `write` is set and it fits in one
     CHNK, else remove `out` and say why (see register_cars)."""
     from dsfforza.formats.chnk import SIZE_LIMIT, layout, write_chunk
@@ -1586,6 +1585,9 @@ def write_merged(
             f"merged in memory ({MERGE_PLAN}), the garage pictures render from smaller archives ({SHARDS}/)"
         )
         return
+    version = vehicle_spool.output_version(entries, memo, merged=True)
+    if version == vehicle_spool.EXTENDED_VERSION:
+        log(vehicle_spool.STAGING_NOTICE)
     out.parent.mkdir(parents=True, exist_ok=True)
     temp = out.with_name(out.name + ".tmp")
     try:
@@ -1780,7 +1782,7 @@ class Shards:
         return {sid: self.paths[sid] for sid in wanted if sid in self.paths}
 
     def _write(self, group: list[dict]) -> None:
-        from dsfforza.formats.chnk import layout, read_chunk, write_chunk
+        from dsfforza.formats.chnk import layout, write_chunk
 
         stream, entries = merged_view(self.dsf, group)
         try:
@@ -1790,7 +1792,7 @@ class Shards:
                 self.folder.mkdir(parents=True, exist_ok=True)
                 path = self.folder / f"dngvehicles-{self.written + 1}.sp"
                 with path.open("wb") as handle:
-                    write_chunk(handle, stream, entries, read_chunk(stream, 0, depth=0).version, memo)
+                    write_chunk(handle, stream, entries, vehicle_spool.output_version(entries, memo, merged=True), memo)
                 self.written += 1
         finally:
             stream.close()

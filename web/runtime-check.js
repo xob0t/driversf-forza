@@ -203,6 +203,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "archive.decal_shaders_v1",
         "archive.trim_shaders_v1",
         "archive.rear_hubs_v1",
+        "archive.vehicle_buffer_v1",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);

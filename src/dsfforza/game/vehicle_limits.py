@@ -7,8 +7,7 @@ Limits (see research/spool-limits.md):
 
 - NONR must fit the per-kind NONR buffer from the SSLP header (+0x08 + 4*kind);
   the game memcpy's the entry without a size check.
-- A VEHC larger than 0x280000 bytes is read into a heap buffer instead of the
-  static 2.5 MiB spool buffer (handled by the game, reported for information).
+- Sector-rounded reads above the stock buffer require the plugin's extended archive.
 - Per-slot graphics pool budgets (SYS bytes and range nodes) bound the number
   of render objects (submodels, materials, textures, buffers) per vehicle.
 - full_lod_subs: submodels in the full-detail LOD (MODL mask 4), the car's draws
@@ -21,9 +20,9 @@ import argparse
 import struct
 from pathlib import Path
 
+from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import read_chunk
 
-STATIC_SPOOL_BUFFER = 0x280000
 # MODL LOD mask of the full-detail mesh: one draw per submodel per pass. A frame queues at most
 # 16384 draws in all (research/spool-limits.md, "Draw queue"); vanilla full entries have 38 to 129.
 FULL_DETAIL_MASK = 4
@@ -42,6 +41,7 @@ def measure(stream, vehc) -> dict:
     mdxn, nonr = child(vehc, "MDXN"), child(vehc, "NONR")
     m = {
         "vehc": vehc.size,
+        "read": vehicle_spool.read_size(vehc, vehc.size),
         "mdxn": mdxn.size if mdxn else 0,
         "nonr": nonr.size if nonr else 0,
         "vb": 0,
@@ -132,12 +132,16 @@ def main(argv=None) -> None:
                 flags = []
                 if kind >= 0 and m["nonr"] > nonr_limit[kind]:
                     flags.append(f"NONR {m['nonr']:#x} > buffer {nonr_limit[kind]:#x} (heap overflow)")
-                if m["vehc"] > STATIC_SPOOL_BUFFER:
-                    flags.append("VEHC > 0x280000: read into a heap buffer")
+                if m["read"] > vehicle_spool.PLUGIN_READ_BUFFER:
+                    flags.append("VEHC read exceeds the plugin buffer")
+                elif m["read"] > vehicle_spool.STATIC_READ_BUFFER:
+                    flags.append(f"VEHC read needs CHNK v4 and {vehicle_spool.CAPABILITY}")
                 print(
                     f"VEHC {index} kind {kind}: "
                     + ", ".join(
-                        f"{k} {v:#x}" if k in ("vehc", "mdxn", "nonr", "modl", "upvh", "tex_bytes") else f"{k} {v}"
+                        f"{k} {v:#x}"
+                        if k in ("vehc", "read", "mdxn", "nonr", "modl", "upvh", "tex_bytes")
+                        else f"{k} {v}"
                         for k, v in m.items()
                     )
                 )
@@ -155,7 +159,11 @@ def main(argv=None) -> None:
         for kind in sorted(maxima):
             print(f"kind {kind} maxima (value @ VEHC index):")
             for key, (value, index) in maxima[kind].items():
-                shown = f"{value:#x}" if key in ("vehc", "mdxn", "nonr", "modl", "upvh", "tex_bytes") else str(value)
+                shown = (
+                    f"{value:#x}"
+                    if key in ("vehc", "read", "mdxn", "nonr", "modl", "upvh", "tex_bytes")
+                    else str(value)
+                )
                 print(f"  {key:13} {shown:>10} @ {index}")
 
 

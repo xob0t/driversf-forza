@@ -30,6 +30,7 @@ from pathlib import Path
 
 from dsfforza.build import _fs, dsfcar
 from dsfforza.build.clone_vehicle import ID_FIELDS, patch_ids, read_leaf
+from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import Entry, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD, find
 
@@ -128,7 +129,10 @@ def make_bytes(chnk: Path, new_id: int | None, host: int, archive: Path) -> tupl
                 patch_ids(stream, entries[0], old_id, new_id)
         table = Entry(tag="VSCT", offset=0, size=len(vsct), version=0, align_log2=4, name=None, payload=vsct)
         buf = io.BytesIO()
-        write_chunk(buf, stream, [*entries, table], root.version)
+        parts = [*entries, table]
+        memo = {}
+        version = vehicle_spool.output_version(parts, memo, merged=False)
+        write_chunk(buf, stream, parts, version, memo)
         return old_id, buf.getvalue()
 
 
