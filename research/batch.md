@@ -419,7 +419,7 @@ was byte-identical across archive, `--no-archive`, and 721-car builds.
 
 ## Full-roster capacity and resource arena
 
-Full-roster build (`uv run dsff port_batch build --list tools/batches/all.txt --gui
+Historical full-roster build with the stock read buffer (`uv run dsff port_batch build --list tools/batches/all.txt --gui
 --wide-glyphs --id-policy asi --root-limit 3003 --packages --out out/final --jobs 8`): 573
 of 573 disc cars built and linted clean (plus 148 FM4 DLC cars -> 721 total with
 `--fm4-dlc-cars`).

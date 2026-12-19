@@ -2401,6 +2401,10 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         if (size > sizeof g_vehicle_buffer || buf != g_vehicle_buffer || !vehicle_buffer_ready() ||
             r != g_veh_reader || (r != g_staged_reader && !p) ||
             _ReturnAddress() != (void*)(uintptr_t)kSlotReadReturn) {
+            // 008588BC advances even on a null return. Never let the slot
+            // reopen a previous car's CHNK after a late hook conflict.
+            // Only touch the two known spool destinations.
+            if (buf == g_vehicle_buffer || buf == (void*)0x0145A7D0) memset(buf, 0, 16);
             dsf_log("archive: refused VEHC %u read %#x into %p", i, size, buf);
             return nullptr;
         }
@@ -3893,7 +3897,12 @@ void st_slot_reads(Reader* r)
     *imports[0] = (uintptr_t)EnterCriticalSection;
     *imports[1] = (uintptr_t)LeaveCriticalSection;
     *imports[2] = *imports[3] = 1;
-    ST_CHECK(!h_read_entry(r, nullptr, 2, (void*)0x0145A7D0, 0));
+    void* destinations[] = {(void*)0x0145A7D0, g_vehicle_buffer};
+    for (void* dest : destinations) {
+        *(uint32_t*)dest = kCHNK;
+        ST_CHECK(!h_read_entry(r, nullptr, 2, dest, 0));
+        ST_CHECK(*(uint32_t*)dest == 0);
+    }
     r->mode = 1;
     r->file = (int)g_staged_file;
     uint8_t slot[0x570] = {};
@@ -3926,6 +3935,45 @@ void st_slot_reads(Reader* r)
     DeleteCriticalSection(cs);
     patch_bytes((uint32_t)file_seek, seek, 5);
     patch_bytes((uint32_t)file_read, read, 5);
+}
+
+// Only the last entry, beyond the inline table, needs the extended buffer.
+// As in the small fixture, supply the file bytes between the two poll phases.
+void st_large_vehicle_root(const char* path)
+{
+    const uint32_t count = kInline + 1;
+    const uint32_t bytes = align_up(16 + count * sizeof(Entry), kSector);
+    const uint32_t extent = kStockRead + kSector;
+    uint32_t hdr[4] = {kCHNK, bytes + extent, count, kVehicleRoot};
+    Entry last = {kVEHC, bytes, 1, 4, 11, 0, extent - 4};
+    FILE* f = nullptr;
+    ST_CHECK(!fopen_s(&f, path, "wb"));
+    if (!f) return;
+    fwrite(hdr, 1, sizeof hdr, f);
+    fseek(f, 16 + kInline * sizeof(Entry), SEEK_SET);
+    fwrite(&last, 1, sizeof last, f);
+    fseek(f, hdr[1] - 1, SEEK_SET);
+    fputc(0, f);
+    fclose(f);
+    ST_CHECK(stage_vehicle_archive(path));
+    if (g_staged_file == INVALID_HANDLE_VALUE) return;
+    Reader root = {};
+    root.file = -1;
+    g_staged_reader = g_veh_reader = &root;
+    ST_CHECK(file_read_at(g_staged_file, 0, g_hdr, kSector));
+    for (int bad = 1; bad >= 0; --bad) {
+        root.state = 2;
+        ST_CHECK(h_poll(&root, nullptr) == 1 && root.state == 3);
+        if (g_big_hdr_owner != &root || g_big_hdr_size < bytes) break;
+        ST_CHECK(file_read_at(g_staged_file, 0, g_big_hdr, bytes));
+        if (bad) ((Entry*)(g_big_hdr + 16))[kInline].size++;  // final sector past EOF
+        ST_CHECK(h_poll(&root, nullptr) == 0 && !g_big_hdr_owner);
+        if (bad) ST_CHECK(!root.ok && !root.count);
+        else ST_CHECK(root.ok && root.count == count && entry_span(E(&root, kInline)) == extent);
+    }
+    ext_drop(&root);
+    g_staged_reader = g_veh_reader = nullptr;
+    drop_vehicle_archive();
 }
 
 void st_vehicle_buffer(const char* dir)
@@ -4046,6 +4094,7 @@ void st_vehicle_buffer(const char* dir)
     CloseHandle(pkg.file);
     if (pkg.raw) CloseHandle(pkg.raw);
     drop_vehicle_archive();
+    st_large_vehicle_root(path);
     g_veh_path[0] = 0;
     DeleteFileA(path);
     printf("archive vehicle buffer selftest: %d failures\n", g_st_fail - before);

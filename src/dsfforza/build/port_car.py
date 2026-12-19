@@ -782,7 +782,7 @@ def check_entry(
     if sizes.get("NONR", 0) > nonr_limit[kind]:
         problems.append(f"NONR {sizes['NONR']:#x} > SSLP buffer {nonr_limit[kind]:#x}")
     if sizes.get("MDXN", 0) > mdxn_max[kind]:
-        problems.append(f"MDXN {sizes['MDXN']:#x} > vanilla max {mdxn_max[kind]:#x}")
+        problems.append(f"MDXN {sizes['MDXN']:#x} > limit {mdxn_max[kind]:#x}")
     if read > read_limit:
         problems.append(f"VEHC read size {read:#x} > buffer {read_limit:#x}")
     for mdxn in (c for c in vehc.children if c.tag == "MDXN"):
@@ -1595,8 +1595,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mdxn-limit",
         type=lambda text: int(text, 0),
-        help="allow MDXN up to this size in every entry instead of the vanilla maximum "
-        "of its kind, e.g. 0x2C0000 (bigger VEHCs load in game: spool-limits.md)",
+        help="set the per-kind MDXN budget, at least the vanilla maximum. "
+        "The final rounded VEHC read must also fit the selected buffer",
     )
     parser.add_argument(
         "--lods",

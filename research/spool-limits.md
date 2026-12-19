@@ -192,6 +192,10 @@ can read straight into the selected buffer.
   publishing extended entries and before dispatching larger reads.
   `h_read_entry` checks the destination and slot caller on both routes.
   A mismatched package is left out before its indices reach SSLP/VSCT.
+  At 0x008588BC the slot advances even if the read returned null. If the
+  hooks change after validation, a refused large read clears the CHNK
+  header in either known spool buffer to prevent reuse of an old car.
+  This cannot guarantee recovery from a conflicting hook mid-load.
   No plugin can protect a manually substituted oversized v3 archive when
   the runtime is absent.
 
@@ -201,7 +205,11 @@ stand-in file layer. All three kinds transferred through both routes at
 0x280800, 0x281000 and 0x400000, with the expected final byte, no heap
 pointer, correct kind-0 ID edits and ordinary buffer reuse on the same
 slot. It checks changed sites, disabled support, wrong versions, arithmetic
-wrap and the first byte past capacity. A separate 12-car build had ten v4
+wrap and the first byte past capacity. A 1,101-entry v4 fixture puts
+the only extended read in the first side-table entry. Poll accepted that
+entry and refused a second table with one extra payload byte requiring a
+sector past EOF. Both buffer destinations rejected a stale CHNK after
+a late refusal. A separate 12-car build had ten v4
 packages and two ordinary v3 controls (Durango and Beetle). All 20 larger
 entries, 0x2AA000..0x3F1000, matched byte for byte on each route including
 package ID edits (`out/vehc-match/real.log`, `out/vehc-match/dsfcars.log`).
@@ -235,6 +243,40 @@ indices). Some atlas mip reductions remain on the 370Z, Venom, S65 and R18.
 The two render comparisons (`out/rc/vehicle-buffer`, `out/rc/intvehicle-buffer`)
 showed 13 changed cars and no new flags.
 
+An offline scan with `vehicle_limits.measure` covered all entries of the
+721-car 4a60ab2a build and both sets of 15 (`out/roster-objects.json`).
+The older roster predates the current materials and calipers. Of its 703
+cars with cabin reports, 555 had whole cabins, 131 rings, seven rear halves
+and ten LOD 1 interiors in the exterior. 720 cars used LOD 3 for the full
+entry and one used LOD 4. All fit the stock buffer. This measures where
+the old limits applied. Only the paired columns measure the effect of
+changing the buffer on the same sources and code.
+
+| Metric | Historical 721 | Stock 15 | Extended 15 |
+| --- | ---: | ---: | ---: |
+| Whole exterior cabins | 555 | 8 | 13 |
+| Packages needing v4 by final read size | 0 | 0 | 13 |
+| Peak kind-0 SBMC count | 414 | 458 | 462 |
+| Peak mask-4 draws per pass | 153 | 184 | 192 |
+| Peak kind-0 materials / methods | 23 / 184 | 36 / 288 | 38 / 304 |
+| Peak kind-0 textures | 4 | 13 | 14 |
+
+Replaying the first rejected whole-cabin attempt from each historical
+worker log (`out/roster-read-replay.json`) gives 148/148 newly within
+both size checks. Of those, 127 hit just the read limit and 21 also hit
+the old MDXN cap. Rounded reads ranged from 0x281000 to 0x34E000 (F151).
+Five other cars among 718 logged unclustered cockpit attempts crossed
+the old read limit, all within 0x400000 (0x28A000 to 0x308000, R18).
+That is 153 distinct potential upgrades at these two decision points.
+These sizes precede final variants and the newer art and rotor decisions.
+They do not establish that 153 current packages would require v4.
+
+The S65 sets both paired submodel maxima. The paired body LODs did not
+change. Draws share the 16,384-entry queue with other cars, passes and the
+rest of the scene. The counters below measure actual pool use separately.
+The number of current roster cars needing v4 and the change in total
+archive size across that roster remain unmeasured.
+
 All 72 vehicle payloads in the first group's 24 packages agreed with their
 worker chunks and merged entries. Desktop and web assembly agreed on which
 packages require the buffer. Removing just its capability from the plugin
@@ -257,6 +299,18 @@ had a null heap field. Peak pool 9 use was 149,408 bytes and 820 nodes,
 pool 10 was 20,272 and 88, pool 11 was 111,584 and 382. This run used
 different cars from the merged control, so the peak difference cannot
 be attributed to the buffer.
+
+In `vm1-20261220-022907` the plugin logged the real open of
+`install\dngvehicles.sp` as `C:\Run\plugins\vehicles.sp (vehicle root v4)`
+at 02:29:49.610. The harness recorded `vehicleArchiveOpened=true`.
+All five control IDs (1, 2, 9, 4, 11) again switched, took damage and
+entered the cockpit. All nine merged large reads matched the serialized
+table, from 0x2AA000 through 0x3F1000, at one address 0x066A1000.
+All 64 samples had a null heap field. Peak private and sampled virtual
+memory were 1,181 and 1,397 MiB. Pool 9 went from 138,976 bytes and
+748 nodes in the control to 142,464 and 771, pool 10 stayed at 20,272
+and 88, pool 11 went from 108,848 and 369 to 111,584 and 382.
+These short runs do not measure long-session growth or full replay.
 
 ## Exterior cabin packing
 

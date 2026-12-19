@@ -908,6 +908,17 @@ try {
     $pulses = Enter-StoryWorld
     $result.enterPresses = $pulses
     Note "story world ready after $pulses presses"
+    if ($extended) {
+        # An unavailable redirect deliberately falls back to the stock file.
+        # Reaching Story mode alone cannot verify a staged test archive.
+        $archiveLog = Join-Path $RunPath 'plugins\dsfcars.log'
+        $result.vehicleArchiveOpened = (Test-Path -LiteralPath $archiveLog) -and
+            (Select-String -LiteralPath $archiveLog -SimpleMatch '(vehicle root v4)' -Quiet)
+        if (-not $result.vehicleArchiveOpened) {
+            throw 'The plugin did not confirm opening the staged vehicle root v4. Check plugins\dsfcars.log.'
+        }
+        Note 'plugin confirmed vehicle root v4'
+    }
     Start-Sleep -Seconds 8
     Save-Shot 'story.png'
 

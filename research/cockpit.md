@@ -21,7 +21,8 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
     (`CockpitOptions.shell_lod`), stepping finer while `shell_blocks_view` or
     `shell_lids_cockpit` (3+ of 9 rays from eye to wheel stopped, #157) triggers
     (20 of 573 cars step finer: 17 windscreen, 3 lid). Over the MDXN limit
-    (`0x12D000` vanilla max or `--mdxn-limit`, `port_batch` `0x2C0000`), vertex
+    (`0x12D000` vanilla max, `--mdxn-limit` override or the batch plugin
+    budget of `0x400000`) or the rounded VEHC read limit, vertex
     clustering (`DECIMATE_LADDER`) runs, then the shell coarsens unless it blocks
     the view.
   - Placeholder Forza cockpit (`is_stub`): main carbin's cabin at finest LOD, or
@@ -278,8 +279,8 @@ side mirror centres, eye, digital displays, and shell LOD.
    neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
    (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
    30,907 -> 44,778, MDXN `0x18B800`, covered by `0x2C0000`).
-5. **Decimation fallback:** If MDXN > limit (`0x12D000` or `--mdxn-limit`,
-   `port_batch` `0x2C0000`), vertex-clusters cockpit (`DECIMATE_LADDER` 4–30 mm),
+5. **Decimation fallback:** If MDXN or the final read exceeds its limit
+   (see `spool-limits.md`), vertex-clusters cockpit (`DECIMATE_LADDER` 4–30 mm),
    then coarsens shell unless it closes the view.
 6. **Patches UPVH & VO3D:** Steering hinge and all role-0x2F markers (hub +
    along-column hand shift), `p538`/`p559` = 0, `p95`/`p87` rim for
@@ -1713,7 +1714,7 @@ stand-in.
   `whole -> ring -> rear half -> LOD 1` before stepping down the exterior body
   whenever `ConvertOptions.exterior_check` (`port_car.check_entry`) trips:
 
-| Engine / build limit | Kind | With whole cabin (703 cars) |
+| Engine / build limit in the #572 survey | Kind | With whole cabin (703 cars) |
 | --- | --- | --- |
 | NONR buffer (SSLP kind 2) | Hard (heap overflow, `spool-limits.md`) | `<= 0x6f0` of `0x1000` |
 | 16-bit indices | Hard (per submodel) | `add_geometry` splits at 65,533 verts |
