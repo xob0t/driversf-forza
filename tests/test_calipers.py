@@ -17,6 +17,7 @@ from tests.test_decals import _template
 from tests.test_lamp_shaders import _container
 from tests.test_rear_wheel_part import _host, _leaf, _payload
 
+from dsfforza.build import dsfcar
 from dsfforza.convert import decal_shaders, decals
 from dsfforza.convert.forza2dsf import calipers, hubs
 from dsfforza.convert.forza2dsf.builder import Builder
@@ -127,7 +128,12 @@ def test_capability():
     def required():
         stream = io.BytesIO()
         chnk.write_chunk(stream, None, [full, ext])
-        return hubs.needs_runtime(stream.getvalue())
+        data = stream.getvalue()
+        needs = hubs.needs_runtime(data)
+        assert (hubs.CAPABILITY in dsfcar.shader_requirements(data)) == needs
+        assert bool(dsfcar._shader_problems(data, [])) == needs
+        assert not dsfcar._shader_problems(data, [hubs.CAPABILITY])
+        return needs
 
     assert not required()
     assert hubs.install(None, full, ext, None, ["LF"], b"test")
