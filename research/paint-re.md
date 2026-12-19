@@ -1247,6 +1247,43 @@ ratio. A smaller pigment does not buy back a stronger highlight.
 The assumed panel, the choice to protect luminance and the reference
 La are conversion choices. No lighting or bloom is baked into the car.
 
+### Matched ClearDay measurements (confirmed-runtime)
+
+VM1 `vm1-20261220-024403` (dump 20261220-024425) and
+`vm1-20261220-024654` (20261220-024721), in that order. These are
+the 00a5f014 build defaults, before #805. Run the same archive twice,
+restoring the original Tint2 and Tint3 MARPs in the first copy and
+checking both palettes against the independent six-car builds. The
+three cars in order are port 1 [3], vanilla 227 [5] and port 2 [0].
+Use `bloom=1`, 3,200 ms between completed dumps, 40 s start and 45
+dumps maximum. The harness uses 15 chase ticks, 12 deck ticks, then
+the next car. The deck camera on the first car is at
+(-819.28,80.78,1832.46) looking at (-819.29,78.67,1834.96) both times.
+The vanilla control changes lanes and the Evo moves 0.57 m, with the
+same car-relative deck cameras. Adaptation varies between runs.
+
+Use section 8's two hatch rectangles and [560,720) × [180,226)
+for the roofs in deck view. Entries are frame means, before → after.
+Both Y columns are linear Rec. 601. The last is added light alone.
+
+| Surface | Frames | La | Bright alpha | Scene Y | Bloom Y |
+| --- | --- | --- | --- | --- | --- |
+| 370Z [3] chase hatch | 2334 → 2139 | .315 → .296 | .412 → .217 | 1.386 → 1.013 | 1.010 → .359 |
+| 370Z [3] deck hatch | 2537 → 2285 | .277 → .259 | .460 → .260 | 1.439 → 1.026 | 1.711 → .674 |
+| 370Z [3] roof | 2537 → 2285 | .277 → .259 | .443 → .238 | 1.398 → .997 | 1.666 → .625 |
+| Vanilla 227 [5] deck hatch | 3024 → 2552 | .284 → .260 | .117 → .142 | .889 → .888 | .259 → .315 |
+| Vanilla 227 [5] roof | 3024 → 2552 | .284 → .260 | .190 → .214 | .966 → .965 | .510 → .574 |
+| Evo VI [0] roof | 3330 → 2800 | .371 → .329 | .367 → .157 | 1.373 → .980 | 1.450 → .430 |
+
+The 370Z peak goes from 1.70 to 1.2074. Multiply section 8's
+diffuse alone by 1.2074/1.70 and retain its measured scene residual.
+That predicts 1.018 chase and 1.027 deck, within 0.006 of the captures.
+In deck view predicted final RGB with the captured blur is (236,235,232),
+measured (237,235,232). The badge and hatch seam regain contrast.
+The hatch still contributes more bloom than the vanilla car, even at
+nearly equal La. Its roof is closer. The stock spoiler, geometry and
+paint differ. The vanilla results serve only as a check.
+
 ### Roster and controls
 
 At 00a5f014 use the 721 sources of section 8. Of 4,530 factory rows,
