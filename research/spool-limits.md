@@ -1,6 +1,6 @@
 # Vehicle spool size limits
 
-Updated: 2026-11-05
+Updated: 2026-12-19
 
 Where `Driver.exe` 1.04 sizes the memory a spooled vehicle uses, which of
 those sizes a bigger VEHC can hit, and how to raise each one. Addresses are
@@ -18,7 +18,7 @@ modes) against the `-b` project copy. Outputs are in `out/ghidra/spool-*`,
 | Limit | Vanilla value | Hit by a bigger VEHC? | Raise by |
 | --- | --- | --- | --- |
 | NONR buffer per slot | SSLP +0x08/+0x0C/+0x10: 0x6D000, 0x1000, 0x1000 | yes, heap overflow if NONR is larger | data: SSLP header |
-| Shared spool read buffer | 0x280000 static, heap above that | VEHC > 0x27F000 takes a path no shipped file uses | not needed: the pad test passed ("Test results") |
+| Shared spool read buffer | 0x280000 static, heap above that | a failed larger allocation falls back to the smaller pointer | keep the static limit until the runtime guarantees capacity before reading |
 | Entries per CHNK | 1100 | DRSP children (submodels + buffers + materials), root entries | code: `dsfcars.asi` `[archive]` (below); without it the root caps the archive at 365 vehicles |
 | File positions | below 2 GiB (signed clamp in the seek) | archives past about 480 ported cars | code: `dsfcars.asi` `[archive] large_files`, up to 4 GiB |
 | Graphics pool slot, kind 0 | 239,664 bytes, 1872 range nodes | only with far more render objects (about 1800) | code: `.data` table |
@@ -113,7 +113,18 @@ The read size is `align(align(size + align4(name_len), 1 << align_log2),
 0x800)` (FUN_008FB720), so a VEHC payload up to 0x27F000 with a short name
 stays on the static path.
 
-The heap path looks correct. But every root entry in every shipped `.sp`
+**Allocation failure (#578, confirmed-static).** FUN_00858870 acquires the
+shared owner through FUN_008FC870. If the allocation in FUN_008FC910 returns
+null, FUN_008FC980 returns 0x0145A7D0 anyway. The read at 0x008588B7 still
+uses the full rounded size. This can overwrite the owner and adjacent data.
+The package hooks (`h_read_size`, `h_read_entry`) serve the same span.
+Neither the earlier successful padded read nor a large-address-aware process
+guarantees an allocation at the next load. No allocation failures were
+induced. A larger default needs a runtime guarantee for both sources, for
+example a buffer reserved successfully before accepting any oversized entry,
+with refusal of those entries if reservation fails.
+
+Every root entry in every shipped `.sp`
 package is at most 0x280000 (largest: menusmaster 0x26C000, MegaMesh
 0x21F800, vehicles 0x193000), and SSIC's 9.8 MB MDXN is streamed one DRSP
 at a time (each DRSP under 0x258980) through the type-1 path, where
@@ -122,11 +133,10 @@ kept every read under 2.5 MiB, so the heap path is probably never exercised
 by vanilla data. Any code that keeps a pointer into the VEHC buffer after the
 load would read a reused static buffer in vanilla but a freed block here. I
 did not find such a pointer; this was the main hypothesis for the e5-big
-crash, and the pad test checked it directly: it passed ("Test results"), so
-the patch below was never needed.
+crash. The pad test passed ("Test results") on the successful allocation path.
 
-**Raise by code, only if the pad test crashes.** Give the static path a
-bigger buffer:
+**Possible runtime change, unimplemented.** Give the static path a
+bigger buffer after checking the allocation:
 
 | VA (RVA) | Bytes | Instruction | Patch |
 | --- | --- | --- | --- |
@@ -140,6 +150,134 @@ it is the type-1 streaming threshold, and raising it would make SSIC load
 its MDXN whole. These are the only references to 0x0145A7D0 (Ghidra refs)
 and the only uses of 0x280000 in the spool code (scalar scan; the other two
 hits, FUN_007393E0 and FUN_0073AE00, are unrelated buffers).
+
+## Exterior cabin packing
+
+Kind 2 is the clean exterior. The size to compare with 0x280000 includes
+the **VEHC** name and both rounds of alignment. The kind-2 MDXN cap, SSLP
+NONR size and DRSP count remain separate checks. Graphics pool 11 has two
+slots, each with 4 MiB and 32,768 nodes for resource records. It cannot
+supply space for a larger read. See "Graphics pool slots" and "Vertex and
+index buffers" below.
+
+The retry in `build/spool_limits.py` uses these properties of Driver 1.04
+(confirmed-static).
+
+* FUN_008FC400 opens an in-memory CHNK using its offset table. The MACO
+  reader (0x00BBAC20) selects MAHE and MARC by tag, and 0x00BBA220 selects
+  MARH and MARP by tag (0x008FB340 and 0x008FB3A0). Neither uses the
+  description after the payload. The six stock descriptions, from
+  `Material Container` through `Render Method Parameter`, are identical
+  across the sampled templates. Omit only exact tag/description pairs under
+  MACO. Keep all other names, MATX data, resource IDs and bindings.
+  `formats/upvh.py`, `game/car_render.py` and the package shader scanner
+  in `build/dsfcar.py` also follow tags and payloads.
+* The 52-byte MARP holds the parameter name in its first 32 bytes
+  (hashed via 0x00BAA250), four values at +0x20..+0x2C and the type at
+  +0x30. Accesses in 0x00BBA220 and 0x00BB9DB0 need only byte and dword
+  alignment. Use 4-byte alignment for that layout. The CHNK writer also
+  rounds the end of a described payload, so changes in label and alignment
+  costs interact.
+* `rebuild_drsp` emits one uint16 index buffer and single-stream triangle
+  lists. In SBBH v4 (0x00BB9A60), material is at +8, vertex streams at
+  +0x10/+0x18, base at +0x20, index buffer at +0x30 and first/count at
+  +0x38/+0x3C. For each draw, replace only identical complete vertex rows
+  by the same local index, in first-use order. Each corner still fetches
+  the same bytes at `base + index[first + i]`, including skin, UVs, panel
+  channels (s9) and crush targets (s12). DSF's vertex shader gets those
+  attributes from the declaration. MODL resolves submodels by UID
+  (0x006A58F0). No part, LOD, draw order, index count or dependency changes.
+  Shared lens passes use the same rewritten range and base. Skip buffer
+  rewriting on second streams, conflicting aliases, gaps, invalid ranges
+  or unexpected buffer layouts.
+
+Keep rejected entries private until the original fallback succeeds. A
+fallback that triggers a rotor retry must still trigger it. Check the
+fallback and every proposed replacement with `chassis_variants.fill` on
+a disposable exterior. This accounts for the additional SBMCs, MODL, MDID,
+VXDP, IXDP and padding. The normal final fill allocates the real UIDs once
+in the original order. Try material packing first, then vertex packing
+only if needed. Kind 0 and 1 keep their existing limits and data.
+
+### Isolated measurements on 742db851 (#797)
+
+The offline sample was deliberately biased toward previous failures. The
+older 4a60ab2a reports supplied the order only. From the 721 jobs in the
+two batch lists, 34 ordinary post-#797 conversions ran through the pool in
+about 22 minutes including waits, with a capture at each rejected exterior
+check. Eight paired builds added four distinct models. Eight more distinct
+whole-cabin fits came from matching 742db851 car-store reports with the
+default batch options. This establishes results for 46 models only.
+
+Replay the rejected VEHCs with the variant parts from the corresponding
+report via `chassis_variants.fill_entry`. Serialize and read the CHNK
+again for each encoding. The savings below are sums of **rounded reads**
+against the original 31 rejected whole cabins, including the 18 that
+still fail. The two rejected rings are separate.
+
+| Encoding | Whole cabins fitting | Total bytes saved | Rings fitting (of 2) |
+| --- | ---: | ---: | ---: |
+| Original | 0 | 0 | 0 |
+| Stock descriptions removed | 6 | 1,462,272 | 2 |
+| MARP alignment alone | 1 | 262,144 | 0 |
+| Both | 10 | 2,297,856 | 2 |
+| Both plus vertex packing on every entry | 13 | 4,005,888 | 2 |
+
+The retry stops at the first fit. This projects 15 whole, 29 ring, 2 rear
+to 28 whole, 18 ring, 0 rear in this sample. Across both round trips
+(materials alone, then materials plus vertices), each of the 33 entries
+retained its ordered indexed triangles, material bindings, part/LOD records,
+declarations, dependencies and parameter names and payloads. Each comparison
+covered 1,210 draws, 2,540,757 triangles including repeated passes and
+76,706 MARPs. Each of the 15 recovered models also rendered identically
+before and after packing at the same detail in a 600 x 320 front three-quarter
+`car_render` view. All 15 changed when compared with the old fallback.
+No engine limit was lifted.
+
+In paired `port_batch build --gui --packages` archives, AH_3000_65,
+ALF_GTV6_86 and AMC_JavelinAMX_71 recovered whole cabins. CHR_JeepGCSRT8_09
+and NIS_GTR_12 went from rear half to ring. AST_VantageV600_98, MER_S65AMG_12
+and BMW_M3E30_91 were byte-identical controls. All 16 packages passed the
+package reader. All VEHC payloads matched their worker chunk and merged
+archive. The only rendered changes were cabin and added regions on the five
+improved cars.
+
+* Austin-Healey host 129 adds 28 extra exterior submodels in part 1.
+  The whole cabin read 0x289000, 0x27D000 without descriptions, 0x287000
+  with alignment alone, 0x276000 with both. The unfilled 0x287000 original
+  would have understated the final cost.
+* Alfa Romeo GTV6 needed all three steps. The original whole cabin read
+  0x298000, both material changes took it to 0x287000, and the final read
+  was 0x27E000.
+* In a separate GT-R run with `--mdxn-limit 0x26F000`, both versions retried
+  with plain brake rotors. Packed ring MDXN 0x26E800, read 0x272000, up
+  from an LOD-1 cabin. Kind 0 and 1 matched byte for byte in this run and
+  in all eight normal pairs.
+
+**Runtime check.** `tools/wsb/run-series.ps1 -Vm -VmId 1 -SpoolTrace` runs
+the existing read-only `dump-spool-limits.ps1` alongside the guest memory
+sampler and writes `spool.log`. In vm1-20261219-215213 (before) and
+vm1-20261219-215508 (after), the 2 GiB Driver 1.04 executable loaded the
+Austin-Healey, GTV6, Jeep, GT-R and BMW M3 E30 in succession, including
+chase, overhead and cockpit views. Both logged replay recording and
+finished. Peak private memory was 1,139 MiB in each run, peak virtual
+1,341 and 1,340 MiB respectively. In both runs the busiest sampled pool
+11 slot peaked at 91,536 bytes and 305 nodes. The 5-second samples saw
+no heap read buffer. Sampling cannot rule out a shorter allocation.
+
+### Separate trim compatibility check
+
+HEN_VenomGT_12, ID 3 on host 225, had a whole cabin on 742db851 (VEHC
+0x27E000, read 0x27F000). An independent trim prototype produced a larger
+whole cabin and selected the ring (read 0x24C000). This case is outside
+the sample above. For the rejected kind-2 capture, SHA-256
+`10461fc38d07529b6fd0477b397347d5d0e746164424c7d72c5be51d28e7bead`,
+the read was 0x29B000 originally, 0x28C000 without descriptions, 0x298000
+with alignment alone, 0x284000 with both and 0x27B000 with vertex packing.
+The final MDXN was 0x277800 and the read had 20 KiB to spare. Host 225 has
+no extra chassis parts. All 45 draws, 72,963 expanded triangles and 2,888
+parameters matched the same-detail original, as did the 800 x 450 render.
+The paired fallback supplied the unchanged kind 0 and 1 data.
 
 ## Entries per CHNK: 1100 (confirmed-static)
 
@@ -657,8 +795,8 @@ All three load, spawn, drive and switch to the cockpit with no crash:
 | `lim-pad-over.sp` (VEHC 0x30A000, heap read path) | works |
 | `lim-nonr-raise.sp` (NONR 0x80000, SSLP +0x08 raised) | works |
 
-So the read path above 0x280000 is fine and a bigger NONR only needs the
-SSLP header. The old 0x29B000 MDXN crash was most likely the UID scheme of
+The oversized read succeeded with an available heap buffer. A bigger NONR
+needs a corresponding SSLP header. The old 0x29B000 MDXN crash was most likely the UID scheme of
 that build (counter in UID byte 7, `upvh.md`), not its size. `port_car.py
 --mdxn-limit 0x2C0000` lifts the vanilla-maximum MDXN cap.
 
@@ -680,8 +818,8 @@ The padding is an unknown `PADD` child at the end of the VEHC (or NONR).
 FUN_00858A70 skips unknown VEHC children, and LoadTaggedResources only loads
 tags it has providers for, so the geometry the game sees is identical.
 
-`lim-nonr-overflow.sp` is not among the three runs. Both pad archives worked, so the read path
-is not the limit and the static-buffer patch above was never applied; e5-big's
+`lim-nonr-overflow.sp` is not among the three runs. Both pad archives worked.
+The static-buffer patch above was never applied. The e5-big build's
 content (vertex buffers of 29,919 and 18,052 vertices, 404 submodels, part
 LODs with 41 submodels) is within every limit found here, and its crash is put
 down to the UID scheme of that build ("Test results").

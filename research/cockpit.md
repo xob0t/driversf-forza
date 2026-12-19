@@ -1721,7 +1721,7 @@ stand-in.
 | Draw queue (16384/frame) | Per frame | Same submodel count |
 | Graphics pool 11 (4 MiB / 32768 nodes) | Render objects only | Unchanged |
 | MDXN `0x2C0000` (`--mdxn-limit`) | Build cap | 5 cars over (max `0x2fa800`) |
-| VEHC read `0x280000` (`STATIC_READ_BUFFER`) | Build check (heap fallback tested to `0x30A000`) | 63 cars over |
+| VEHC read `0x280000` (`STATIC_READ_BUFFER`) | Build check (a failed heap allocation returns the smaller static buffer, #578) | 63 cars over |
 
 **703-car roster (#572):** 640 whole, 60 ring, 1 rear half (Jeep GC SRT8 09), 2
 LOD 1 (Sport quattro 86, Country Squire 66 — both recovered LOD-1 bodies and
@@ -1729,6 +1729,11 @@ brake rotors). Median cabin triangles `30,157 -> 39,908`; exterior VEHC median
 `0x1f4000 -> 0x23c000` (+276 KiB, +194 MB total); flat chase triangles on 86
 cars (10,186 tris). VM frame times idle-host A/B: mean `17.2 -> 17.1 ms`, p95
 `31.2 -> 32.4 ms`, peak private `1,144 -> 1,142 MB` (within noise).
+
+**Kind-2 packing (#578).** The historical #572 counts above predate the
+material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
+for the retry on rejected cabin levels, including variant costs and the
+allocation failure path that rules out relying on larger heap reads.
 
 ## Fitted-rule audit
 
