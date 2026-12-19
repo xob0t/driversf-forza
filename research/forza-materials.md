@@ -547,8 +547,11 @@ own source UVs even in the bay under a removable cover. Other hidden
 surfaces retain the existing DSF projection. Pack each technique's
 rectangles as block-aligned translations with real border texels, storing
 RGB-only maps as BC1 and frame as BC3. Include the translation in the
-vertex key. If the nearest LOD alone fits a smaller rectangle, keep it
-separate from the coarser levels. A single LOD3 left vent triangle on the
+vertex key. When the nearest LOD fits a smaller map, reuse that map for
+lower LODs that fit in its footprint. Exclude subsections that wrap or
+contain a triangle larger than the packed area. Repack the remaining
+candidates per level and accept only if the resulting area fits. Use a
+second map for the rest. A single LOD3 left vent triangle on the
 Murcielago spans 397 x 513 texels, and a Zonda R LOD4 front bumper spans
 more than three V tiles. Neither should shrink the nearer artwork.
 Only a failed serialized size check removes mips. Spend global tiles and
@@ -563,6 +566,53 @@ Resolve aliases by material key after packing and keep the original
 ordinal in the UID. All colour and depth passes belong to the same MACO.
 Textures remain shared from kind 0. `rebuild_drsp` writes the MDID from
 the resulting resource list after emitting every panel's submodels.
+
+#### Measured engine detail (#315)
+
+Run `uv run python tools/re/engine_charts.py out/engbefore out/engship`
+on the same four-car builds. The largest rear body/frame UV chart is
+selected by total UV triangle area, welded by exact position and UV.
+The Zonda R body/frame spans less than one texel of area and has no
+picture. Its rear winga and exhausta misc subsections are separate
+measurements. All listed source triangles matched. Area is the fraction
+of the chart surface with nonzero destination UV area and a car texture.
+Shared trim swatches contribute zero. Effective texels/m are the square
+root of the summed UV triangle areas in actual serialized texels divided
+by the **whole** matched area in square metres. Mapped-only density
+divides by the mapped area. Source uses the same triangles before porting.
+The #299 atlas rectangles in the original issue covered different areas.
+
+| Chart | LOD | Mapped triangles before/after | Area % before/after | Effective before/after | Mapped only before/after | Source |
+|---|---|---|---|---|---|---|
+| Ford GT frame | 1, 3 | 6/18 to 18/18 | 66.75 / 100 | 65.5 / 121.7 | 80.1 / 121.7 | 121.7 |
+| Murcielago frame | 1 | 112/604 to 576/604 | 17.73 / 97.87 | 19.7 / 95.3 | 46.9 / 96.4 | 95.3 |
+| Murcielago frame | 3 | 34/58 to 58/58 | 19.36 / 100 | 18.5 / 102.5 | 42.1 / 102.5 | 102.5 |
+| Gallardo frame | 1 | 0/56 to 56/56 | 0 / 100 | 0 / 150.4 | none / 150.4 | 150.4 |
+| Gallardo frame | 3 | 0/40 to 40/40 | 0 / 100 | 0 / 151.1 | none / 151.1 | 151.1 |
+| Zonda R wing | 1 | 72/252 both | 62.56 both | 97.1 / 155.0 | 122.7 / 195.9 | 155.0 |
+| Zonda R wing | 3 | 40/168 both | 62.36 both | 96.7 / 154.7 | 122.5 / 196.0 | 154.8 |
+| Zonda R exhaust | 1 | 165/276 to 184/276 | 82.29 / 90.95 | 70.9 / 134.6 | 78.1 / 141.1 | 134.5 |
+| Zonda R exhaust | 3 | 42/96 to 52/96 | 83.43 / 96.17 | 67.8 / 135.7 | 74.3 / 138.4 | 135.7 |
+
+Exterior is kind 2, LOD1. Full is kind 0, mask 4, LOD3 on these cars.
+The native frame centroid samples are opaque in the source and output
+on both levels. Half-float UVs account for the small density differences.
+The 15 Murcielago frame vent triangles and 247 Zonda R LOD4 bumper misc
+triangles still use reduced maps. No density threshold is involved.
+
+#### Other consumers of the old classes
+
+The plate search calls detailed trim a grille and treats flat grey and
+gloss trims as mounting faces. Removing those tags moved the Gallardo
+rear plate 76 mm in an intermediate build (#527). Classify the native
+trims only on a planner copy at LOD1. At other levels the plate depth
+uses positions alone. The planner and survey match the old LOD1 classes
+on 22,375 Mazda 2, 23,457 Challenger SRT8 and 23,240 Gallardo triangles.
+The cockpit also imports the outer shell from the main carbin. Restore
+the old classes only for its selected shell levels before building its
+atlas. The local cockpit, lamp, plate and LOD reports match 742db851
+on all 13 test cars. The Venom GT's chase view separately falls back to
+the chase ring because the complete exterior reads 0x29b000 (#578).
 
 ### Specular units
 
@@ -592,6 +642,28 @@ per disc family independently of the car extraction stamp. Packages with
 the two new colour programs (0xF024A050 and 0xF024A051) require
 `archive.trim_shaders_v1`. Clipped grilles also require the existing depth
 program. The twelve earlier effects keep their UIDs and bytes.
+
+Confirmed-runtime in the deck probe on the Ford GT (two headless runs
+with the same camera and palette, `vm1-20261219-215857` and
+`vm1-20261219-220217`). The vertical runners resolve through the rear
+glass. In the 1600 x 922 captures, x=[735,865), y=[390,484), average
+each column's 8-bit luma to reduce the effect of the horizontal wires.
+The mean absolute difference between adjacent columns rises from 0.80
+to 1.01. This is an observation in a single scene. The Murcielago and
+Gallardo covers obscure their engines in that view. These runs precede
+the final coarse-LOD sharing, shell and plate changes. The Zonda R's
+earlier softened stripe used a reduced nodamage map. The final build
+retains its original mip.
+
+`port_batch build --gui --packages` on the four engine cars plus Veyron
+SS, Sesto Elemento, Venom GT, Carrera GT, Cougar Eliminator, Z4 GT3,
+Crossfire, Country Squire and Gremlin increases per-car chunks by
+196-584 KiB (median 416 KiB). In the 26 exterior/full entries all 247
+new trim MACOs have submodel references. Both entries' MDID lists match
+the local resources. Ford GT and Carrera GT each lose one nodamage
+mip relative to #797. This can soften stripes and badges. No additional
+nodamage mip is lost on the other eleven. Further work on atlas storage
+and independent chart packing is tracked under #315.
 
 ## Flat black grilles
 
