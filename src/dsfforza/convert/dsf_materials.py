@@ -3371,30 +3371,24 @@ class Texturing:
         sid = id(sub)
         if sid in self.cutout or self.dropped_lens(section, sub):
             return fm.SKIP
-        if sid in self.optics_mul_map and sid in self.atlas_subs:
+        m = self.submaterial(section, sub)
+        has_tex = (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
+        if sid in self.optics_mul_map and has_tex:
             return f"{OPTICS_MUL_PREFIX}{self.optics_mul_map[sid]}"
         if sid in self.optics_cov_map:
             idx = self.optics_cov_map[sid]
             spec = self.optics_cov_specs[idx]
-            if spec.is_textured:
-                if sid in self.atlas_subs:
-                    return f"{OPTICS_COV_TEX_PREFIX}{idx}"
-            else:
+            if not spec.is_textured:
                 return f"{OPTICS_COV_PLAIN_PREFIX}{idx}"
-        m = self.submaterial(section, sub)
-        if sid in self.optics_backing_map and (
-            (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
-        ):
+            if has_tex:
+                return f"{OPTICS_COV_TEX_PREFIX}{idx}"
+        if sid in self.optics_backing_map and has_tex:
             return f"{OPTICS_BACKING_PREFIX}{self.optics_backing_map[sid]}"
-        if sid in self.optics_glass_map and (
-            (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
-        ):
+        if sid in self.optics_glass_map and has_tex:
             return f"{OPTICS_GLASS_PREFIX}{self.optics_glass_map[sid]}"
-        if sid in self.fallback_lights_subs and m.family == fm.LIGHTS_RAW and sid in self.atlas_subs:
+        if sid in self.fallback_lights_subs and m.family == fm.LIGHTS_RAW and has_tex:
             return LIGHTS_MAT
-        if self._uses_atlas(m) and (
-            (m.kind == "textured" and sid in self.atlas_subs) or (m.kind == "swatch" and self._has_cell(m))
-        ):
+        if self._uses_atlas(m) and has_tex:
             if m.family in (fm.LIGHTS, fm.LIGHTS_RAW) or fm.is_lights_rear(m.family):
                 return LIGHTS_MAT
             if m.family == fm.WHEEL_BLUR:
