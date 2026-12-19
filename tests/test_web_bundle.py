@@ -124,7 +124,7 @@ class TestWebBundle(unittest.TestCase):
                     "lua.bootstrap",
                     "locale.strings",
                     "hud.fonts",
-                    "archive.lamp_shaders_v3",
+                    "archive.lamp_shaders_v4",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -403,7 +403,7 @@ function makeSource(entries) {{
 const spBytes = new TextEncoder().encode("vanilla-104-sp");
 const spDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spBytes)))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
-const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v3\\0";
+const goodAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v4\\0";
 const oldAsi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders\\0";
 const goodAsiSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(goodAsi))))
   .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -415,7 +415,7 @@ const manifest = {{
       path: "plugins/dsfcars.asi",
       download: "assets/dsfcars.asi",
       sha256: goodAsiSha,
-      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders_v3"],
+      required_capabilities: ["archive.packages", "archive.ids", "lua.packages", "lua.bootstrap", "archive.lamp_shaders_v4"],
     }},
     dnghook: {{ path: "plugins/DriverNGHook.asi", version: "0.7.2-fix2", url: "https://example.invalid/hook.7z" }},
     asi_loader: {{ names: ["dinput8.dll"], version: "v9.7.4", url: "https://example.invalid/loader.zip" }},
@@ -443,7 +443,7 @@ const withHook = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/Dri
 assert.equal(withHook.ok, true);
 assert.deepEqual(withHook.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
-// 3. Outdated dsfcars.asi (v1 lamp_shaders, missing lua.bootstrap & v3) and fallback default capabilities.
+// 3. Outdated dsfcars.asi (v1 lamp_shaders, missing lua.bootstrap & v4) and fallback default capabilities.
 const outdated = await checkGameRuntime(makeSource({{
   "Driver.exe": "MZ",
   "Install/dngvehicles.sp": spBytes,
@@ -453,27 +453,27 @@ assert.equal(outdated.ok, false);
 assert.equal(outdated.items.some((i) => i.id === "dnghook" || i.id === "vc_redist"), false);
 assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
-assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v3/);
+assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /archive\\.lamp_shaders_v4/);
 assert.doesNotMatch(outdated.items.find((i) => i.id === "asi_loader").detail, /DriverNGHook/);
 
-// 3b. P2 #1: Writable install compatibility gate blocks v2 ASI BEFORE any file is written,
-// while allowing missing ASI (pre-install before copying plugin) and v3 ASI.
-const v2Asi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v2\\0";
-const v2Check = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": v2Asi }}), manifest);
-assert.equal(v2Check.asiPresent, true);
-assert.equal(v2Check.dsfcarsAsiReady, false);
-const v3Members = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"] }}))]]);
-const v2Pre = checkPluginCapabilitiesForRequires(v2Check, manifest.runtime.dsfcars_asi.required_capabilities);
-assert.equal(v2Pre.ok, false);
-assert.deepEqual(v2Pre.missing, ["archive.lamp_shaders_v3"]);
-const v2Write = canWriteUnpackedPackage(v2Check, v3Members);
-assert.equal(v2Write.ok, false);
-assert.match(v2Write.reason, /archive\\.lamp_shaders_v3/);
-const cleanWrite = canWriteUnpackedPackage(clean, v3Members);
+// 3b. P2 #1: Writable install compatibility gate blocks v3 ASI BEFORE any file is written,
+// while allowing missing ASI (pre-install before copying plugin) and v4 ASI.
+const v3Asi = "MZ\\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v3\\0";
+const v3Check = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": v3Asi }}), manifest);
+assert.equal(v3Check.asiPresent, true);
+assert.equal(v3Check.dsfcarsAsiReady, false);
+const v4Members = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"] }}))]]);
+const v3Pre = checkPluginCapabilitiesForRequires(v3Check, manifest.runtime.dsfcars_asi.required_capabilities);
+assert.equal(v3Pre.ok, false);
+assert.deepEqual(v3Pre.missing, ["archive.lamp_shaders_v4"]);
+const v3Write = canWriteUnpackedPackage(v3Check, v4Members);
+assert.equal(v3Write.ok, false);
+assert.match(v3Write.reason, /archive\\.lamp_shaders_v4/);
+const cleanWrite = canWriteUnpackedPackage(clean, v4Members);
 assert.equal(cleanWrite.ok, true);
 const noAsiCheck = await checkGameRuntime(makeSource({{ "Driver.exe": "MZ", "Install/dngvehicles.sp": spBytes }}), manifest);
 assert.equal(noAsiCheck.asiPresent, false);
-assert.equal(canWriteUnpackedPackage(noAsiCheck, v3Members).ok, true);
+assert.equal(canWriteUnpackedPackage(noAsiCheck, v4Members).ok, true);
 
 // 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
 const missingAndLegacy = await checkGameRuntime(makeSource({{
@@ -799,8 +799,8 @@ assert.equal(await mod.loadGameHandle(), null);
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
-    def test_web_worker_pack_single_dsfcar_requires_lamp_shaders_v3(self) -> None:
-        """P1 #2: web/worker_py.py _pack_single_dsfcar() requires archive.lamp_shaders_v3 (not v1/v2) for optics cars."""
+    def test_web_worker_pack_single_dsfcar_requires_lamp_shaders_v4(self) -> None:
+        """P1 #2: web/worker_py.py _pack_single_dsfcar() requires archive.lamp_shaders_v4 (not v1/v2/v3) for optics cars."""
         import importlib.util
         import io
         import struct
@@ -861,7 +861,8 @@ assert.equal(await mod.loadGameHandle(), null);
             manifest, _ = mod._pack_single_dsfcar(
                 entry, t_info, "Test", car_sp, {}, out_path, version=1, builder="test"
             )
-            self.assertIn("archive.lamp_shaders_v3", manifest["requires"])
+            self.assertIn("archive.lamp_shaders_v4", manifest["requires"])
+            self.assertNotIn("archive.lamp_shaders_v3", manifest["requires"])
             self.assertNotIn("archive.lamp_shaders_v2", manifest["requires"])
             self.assertNotIn("archive.lamp_shaders", manifest["requires"])
 

@@ -566,12 +566,12 @@ def convert(
         )
         lamp_hit = rcache.get(lamp_key) if lamp_key is not None else None
         if lamp_hit is not None:
-            lamps, cached_dds, tinted, cached_cover_emit = lamp_hit
+            lamps, cached_dds, tinted, cached_native_lamps = lamp_hit
             report["lights"] = lamps.report()
             if tex_full is not None and cached_dds is not None:
                 tex_full.install_dds_bytes(stream, full, cached_dds)
-            if tex_full is not None and cached_cover_emit is not None:
-                tex_full.install_cover_emit_data(stream, full, exterior, tex_ext, cached_cover_emit)
+            if tex_full is not None and cached_native_lamps is not None:
+                tex_full.install_native_lamps_data(stream, full, exterior, tex_ext, cached_native_lamps)
                 layout.update(tex_full.layout)
                 if tex_ext is not None:
                     layout.update(tex_ext.layout)
@@ -610,16 +610,10 @@ def convert(
             if tex_full is not None:
                 active_optics = set(tex_full.texturing.optics_mul_map) | set(tex_full.texturing.optics_cov_map)
                 if active_optics:
-                    lamps.bind_native_optics(
-                        car.body,
-                        place,
-                        axle_mid,
-                        active_optics,
-                        on_split=tex_full.texturing.remap_split_triangles,
-                    )
+                    lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
             report["lights"] = lamps.report()
             tinted = {}
-            cover_emit = None
+            native_lamps = None
             if tex_full is not None:
                 t0 = time.perf_counter()
                 if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp, lamps=lamps):
@@ -628,17 +622,9 @@ def convert(
                     )
                 else:
                     tex_full.finalize_dds(stream, full, log=log)
-                cover_emit = tex_full.install_cover_emit(stream, full, exterior, tex_ext, car.body, lamps, place=place)
-                if cover_emit is not None:
-                    layout.update(tex_full.layout)
-                    if tex_ext is not None:
-                        layout.update(tex_ext.layout)
-                    desc = ", ".join(
-                        f"{fn}(M_max={m_max:.2f}, {len(dds):#x}B)"
-                        for fn, (dds, m_max, _, _) in sorted(cover_emit.maps.items())
-                    )
-                    log(f"lights: lamp-cover emit maps installed: {desc}")
-                # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
+                # Head lamps glow in the colour their lenses pass (legacy baked-lens path; native
+                # FORZA_LensMultiply filters on the GPU). Run before install_native_lamps so any
+                # tinted slot colour reaches BackingSpec.
                 tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
                 if tinted:
                     report["lights"] = lamps.report()
@@ -646,8 +632,27 @@ def convert(
                         "lights: head lamp colour through their lenses: "
                         + ", ".join(f"{'/'.join(map(str, k[:2]))}#{k[3]} {a} -> {b}" for k, (a, b) in tinted.items())
                     )
+                native_lamps = tex_full.install_native_lamps(
+                    stream, full, exterior, tex_ext, car.body, lamps, place=place
+                )
+                if native_lamps is not None:
+                    layout.update(tex_full.layout)
+                    if tex_ext is not None:
+                        layout.update(tex_ext.layout)
+                    parts_log = []
+                    if native_lamps.backing_specs:
+                        parts_log.append(f"{len(native_lamps.backing_specs)} backing")
+                    if native_lamps.glass_specs:
+                        parts_log.append(f"{len(native_lamps.glass_specs)} glass")
+                    if native_lamps.cover_emits:
+                        cov_desc = ", ".join(
+                            f"{end}({len(ce.dds):#x}B)" for end, ce in sorted(native_lamps.cover_emits.items())
+                        )
+                        parts_log.append(f"covers: {cov_desc}")
+                    if parts_log:
+                        log("lights: native v4 lamp shaders installed: " + "; ".join(parts_log))
             if lamp_key is not None:
-                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), tinted, cover_emit)
+                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), tinted, native_lamps)
         log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} host light entries, {len(lamps.unlit)} unlit")
 
     dmg = None

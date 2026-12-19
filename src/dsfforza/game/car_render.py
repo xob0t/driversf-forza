@@ -169,7 +169,7 @@ class Material:
 class Optics:
     """Native Forza GPU lamp optics parameters decoded from FORZA_* MACO MARPs."""
 
-    mode: str  # "mul" | "refl" | "cover"
+    mode: str  # "mul" | "refl" | "cover" | "backing" | "lamp_glass"
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     bias: tuple[float, float, float] = (0.0, 0.0, 0.0)
     direct: float = 0.1
@@ -186,10 +186,31 @@ class Optics:
     spec_power: float = 50.0
     spec_intensity: float = 0.0
     spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
-    env_dampner: float = 1.0  # DynamicEnvLightmapDampner (v3 g_v4CoverFlags.y; 1.0 for legacy v2)
-    emit_max: float = 0.0  # g_v4CoverEmitParams.x (peak Forza backing glow ratio)
-    emit_mid_z: float = 0.0  # g_v4CoverEmitParams.y (rear-half Z cutoff in DSF car-local space)
-    emit_uv: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # g_v4CoverEmitUv (scaleX, scaleY, biasX, biasY)
+    env_dampner: float = 1.0  # DynamicEnvLightmapDampner
+    emit_max: float = 0.0  # v3: M_max; v4: enabled flag (1.0 when g_texCoverEmitMap active)
+    emit_mid_z: float = 0.0  # legacy v3 rear-half Z cutoff
+    emit_uv: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    # v4 FORZA_LampCover uniform 4-channel cross-term parameters:
+    cover_v4: bool = False
+    cover_slot_l: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    cover_slot_r: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    cover_inv_scale: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    cover_col0: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    cover_col0_run: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    cover_run_lvl0: float = 0.0
+    cover_col1: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    cover_col2: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    cover_col3: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # v4 FORZA_LampBacking & FORZA_LampGlass parameters:
+    ambient_color: tuple[float, float, float] = (0.1, 0.1, 0.1)
+    cube_scale: float = 0.9
+    is_lamp_glass: bool = False
+    is_fm4: bool = False
+    mask_mode: int = 0  # 0=FH1 tex.a, 1=FM4 tex.rgb, 2=uniform 1.0
+    inv_slot_scale: float = 0.0
+    glow_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    glow_run_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    run_lvl: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -209,9 +230,10 @@ class Lens:
 
 
 PAINT_KINDS = ("paint", "metallic")
-OPTICS_KINDS = ("optics_mul", "optics_refl", "optics_cover")
+OPTICS_KINDS = ("optics_mul", "optics_refl", "optics_cover", "optics_glass")
+OPAQUE_OPTICS_KINDS = ("optics_backing",)
 TRANSPARENT_KINDS = ("glass", "lens", *OPTICS_KINDS)
-_OPTICS_RANK = {"optics_mul": 0, "optics_refl": 1, "optics_cover": 2, "lens": 2, "glass": 3}
+_OPTICS_RANK = {"optics_mul": 0, "optics_refl": 1, "optics_glass": 2, "optics_cover": 2, "lens": 2, "glass": 3}
 
 
 @dataclass
@@ -743,14 +765,52 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
             fresnel_power=fr[3],
             fresnel_bias_a=floats.get("g_fLensFresnelBiasA", 0.0),
         )
+    if "g_v4BackingGlass" in params:
+        bg = vec4s.get("g_v4BackingGlass", (1.0, 1.0, 1.0, 0.3))
+        ba = vec4s.get("g_v4BackingAmbient", (0.1, 0.1, 0.1, 0.9))
+        bf = vec4s.get("g_v4BackingFresnel", (0.06, 1.0, 0.3, 0.0))
+        fl = vec4s.get("g_v4BackingFlags", (0.0, 0.0, 0.0, 0.0))
+        gc = vec4s.get("g_v4GlowColor", (0.0, 0.0, 0.0, 0.0))
+        gr = vec4s.get("g_v4GlowRunColor", (0.0, 0.0, 0.0, 0.0))
+        is_trans = "g_v4GlassAlpha" in params
+        ga = vec4s.get("g_v4GlassAlpha", (1.0, 1.0, 0.0, 0.0)) if is_trans else (1.0, 1.0, 0.0, 0.0)
+        kind = "optics_glass" if is_trans else "optics_backing"
+        mode = "lamp_glass" if is_trans else "backing"
+        return kind, Optics(
+            mode,
+            glass_color=(float(bg[0]), float(bg[1]), float(bg[2]), float(ga[0])),
+            paint_scale=float(bg[3]),
+            max_opacity=float(ga[1]),
+            f0=float(bf[0]),
+            fresnel_scalar=float(bf[1]),
+            env_dampner=float(bf[2]),
+            is_lamp_glass=bf[3] >= 0.5,
+            ambient_color=(float(ba[0]), float(ba[1]), float(ba[2])),
+            cube_scale=float(ba[3]),
+            is_fm4=fl[0] >= 0.5,
+            mask_mode=int(round(float(fl[1]))),
+            inv_slot_scale=float(fl[2]),
+            glow_color=(float(gc[0]), float(gc[1]), float(gc[2])),
+            glow_run_color=(float(gr[0]), float(gr[1]), float(gr[2])),
+            run_lvl=float(gr[3]),
+        )
     if "g_v4CoverGlassColor" in params:
         gc = vec4s.get("g_v4CoverGlassColor", (0.01, 0.01, 0.01, 0.3))
         cp = vec4s.get("g_v4CoverParams", (1.0, 1.0, 0.3141, 0.6))
         cf = vec4s.get("g_v4CoverFlags", (0.0, 0.0, 0.0, 0.0))
         sc = vec4s.get("g_v4CoverSpecColor", (1.0, 1.0, 1.0, 0.0))
         has_v3 = "g_v4CoverEmitParams" in params
+        has_v4 = "g_v4CoverSlotL" in params
         ep = vec4s.get("g_v4CoverEmitParams", (0.0, 0.0, 0.0, 0.0)) if has_v3 else (0.0, 0.0, 0.0, 0.0)
         eu = vec4s.get("g_v4CoverEmitUv", (1.0, 1.0, 0.0, 0.0)) if has_v3 else (1.0, 1.0, 0.0, 0.0)
+        sl = vec4s.get("g_v4CoverSlotL", (0.0, 0.0, 0.0, 0.0))
+        sr = vec4s.get("g_v4CoverSlotR", (0.0, 0.0, 0.0, 0.0))
+        iv = vec4s.get("g_v4CoverInvScale", (0.0, 0.0, 0.0, 0.0))
+        c0 = vec4s.get("g_v4CoverCol0", (0.0, 0.0, 0.0, 0.0))
+        c0r = vec4s.get("g_v4CoverCol0Run", (0.0, 0.0, 0.0, 0.0))
+        c1 = vec4s.get("g_v4CoverCol1", (0.0, 0.0, 0.0, 0.0))
+        c2 = vec4s.get("g_v4CoverCol2", (0.0, 0.0, 0.0, 0.0))
+        c3 = vec4s.get("g_v4CoverCol3", (0.0, 0.0, 0.0, 0.0))
         return "optics_cover", Optics(
             "cover",
             glass_color=gc,
@@ -766,6 +826,16 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
             emit_max=max(0.0, float(ep[0])),
             emit_mid_z=float(ep[1]),
             emit_uv=(float(eu[0]), float(eu[1]), float(eu[2]), float(eu[3])),
+            cover_v4=has_v4,
+            cover_slot_l=tuple(float(x) for x in sl),
+            cover_slot_r=tuple(float(x) for x in sr),
+            cover_inv_scale=tuple(float(x) for x in iv),
+            cover_col0=(float(c0[0]), float(c0[1]), float(c0[2])),
+            cover_col0_run=(float(c0r[0]), float(c0r[1]), float(c0r[2])),
+            cover_run_lvl0=float(c0r[3]),
+            cover_col1=(float(c1[0]), float(c1[1]), float(c1[2])),
+            cover_col2=(float(c2[0]), float(c2[1]), float(c2[2])),
+            cover_col3=(float(c3[0]), float(c3[1]), float(c3[2])),
         )
     return None
 
@@ -938,7 +1008,10 @@ def _build_scene(
                 texc_entries[payload(stream, child(e, "UIDC"))[:8]] = e
             elif e.tag == "MACO":
                 info = dm.material_info(stream, e)
-                has_optics = bool(info["params"] & {"g_v4LensFilterScale", "g_v4LensFresnel", "g_v4CoverGlassColor"})
+                has_optics = bool(
+                    info["params"]
+                    & {"g_v4LensFilterScale", "g_v4LensFresnel", "g_v4CoverGlassColor", "g_v4BackingGlass"}
+                )
                 if physical or has_optics:
                     info["floats"], info["vec4s"], info["tex_uids"] = _marp_params(stream, e)
                 infos[info["uid"]] = info
@@ -1130,6 +1203,16 @@ def _build_scene(
                         add(pos @ r.T + hub, None if nrm is None else nrm @ r.T, uvs, ao, m, wheel=True)
                 else:
                     add(pos, nrm, uvs, ao, m, kind == 1, s9, t_order=t_order if kind != 1 else -1)
+    # Ensure any light_byte referenced by v4 FORZA_LampCover uniform slots is registered in lamps.
+    if physical and lamp_of:
+        for mat in materials:
+            opt = mat.optics
+            if opt is not None and opt.cover_v4:
+                for sl in (*opt.cover_slot_l, *opt.cover_slot_r):
+                    b = int(round(sl))
+                    if b > 0 and b in lamp_of and b not in lamp_index:
+                        lamp_index[b] = len(lamps)
+                        lamps.append(lamp_of[b])
     return Scene(
         np.concatenate(parts_pos).astype(np.float32),
         np.concatenate(parts_nrm).astype(np.float32),
@@ -1148,6 +1231,7 @@ def _build_scene(
             "entry": entry,
             "mask": mask,
             "wheel": np.concatenate(parts_wheel),  # (T,): on a wheel part (set on the hubs)
+            "lamp_by_byte": dict(lamp_index),
         },
         np.concatenate(parts_torder),
     )
@@ -1155,9 +1239,11 @@ def _build_scene(
 
 def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> None:
     """Material m as its DSF program draws it (dsf_shading), in place."""
-    if m.kind in OPTICS_KINDS:
+    if m.kind in OPTICS_KINDS or m.kind in OPAQUE_OPTICS_KINDS:
         m.program = "optics"
         m.name, m.uid = info.get("path", ""), uid
+        if m.kind in ("optics_backing", "optics_glass"):
+            m.emissive = True
         return
     if m.kind in PAINT_KINDS:
         m.program = "paint"
@@ -1770,7 +1856,9 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         is_lens = (kinds == "lens") | np.isin(kinds, OPTICS_KINDS)
         np.maximum.at(lens_w, gk[is_lens], gw[is_lens])
         ext = np.where(tri < _MAX_TRI, tri, -1)
-        lamp_mat = np.array([m.emissive or m.forza_lamp is not None for m in scene.materials] + [False])
+        lamp_mat = np.array(
+            [m.emissive or m.forza_lamp is not None or m.kind in OPAQUE_OPTICS_KINDS for m in scene.materials] + [False]
+        )
         behind_lamp = lamp_mat[np.where(ext >= 0, scene.mat[np.maximum(ext, 0)], -1)]
         _raster_opaque(
             scene,
@@ -1940,6 +2028,12 @@ def _shade(
 
             lp = lamp[sel] if lamp is not None else None
             out[sel] = fr.shade_forza_opaque(mat, light, n[sel], uv[sel], ray[sel], lighting, forza_state, lp, lamp_rgb)
+            continue
+        if mat.kind == "optics_backing":
+            lp = lamp[sel] if lamp is not None else None
+            out[sel] = _shade_optics_backing(
+                mat, light, n[sel], uv[sel], ray[sel], occlusion[sel], lighting, lp, lamp_rgb
+            )
             continue
         if mat.shading is not None:
             out[sel], fres[sel] = _shade_physical(mat, view, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting)
@@ -2165,6 +2259,128 @@ def _shade_optics_refl(
     return np.maximum((refl_term * refl_term) * lit, 0.0).astype(np.float32)
 
 
+def _eval_backing_rgb(
+    mat: Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    occlusion: np.ndarray,
+    lighting: Lighting,
+    lamp: np.ndarray | None,
+    lamp_rgb: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate decoded Forza unlit + live DSF-driven glow for `FORZA_LampBacking` / `FORZA_LampGlass`.
+    Returns `(col_hdr (N, 3), tex_a (N,), fr_raw (N,))`."""
+    opt = mat.optics or Optics("backing")
+    cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
+    fres = opt.f0 + (1.0 - opt.f0) * (1.0 - cos_v) ** 5
+    fr_raw = opt.fresnel_scalar * fres
+    fr = np.clip(fr_raw, 0.0, 1.0)
+    if mat.texture is not None:
+        t = _sample(mat.texture, uv)
+        tex_lin = _srgb_to_linear(t[:, :3])
+        tex_a = t[:, 3]
+    else:
+        tex_lin = np.ones((len(n), 3), np.float32)
+        tex_a = np.ones(len(n), np.float32)
+    occ = occlusion[:, None]
+    lit = np.clip(occ * 1.6, 0.0, 1.0)
+    amb = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1.0 + n[:, 1:2]) / 2.0) * occ * lighting.ambient
+    hl = np.clip(0.5 * (n @ light) + 0.5, 0.0, 1.0) ** 2
+    dir_light = hl[:, None] * KEY_POWER * lighting.key * lit
+    refl = ray - 2.0 * np.einsum("ni,ni->n", ray, n)[:, None] * n
+    env_lit = np.clip(_environment(refl) * lighting.env, 0.0, 1.0) * (1.0 + (lit - 1.0) * opt.env_dampner)
+
+    gc = np.asarray(opt.glass_color[:3], np.float32)[None, :]
+    amb_c = np.asarray(opt.ambient_color, np.float32)[None, :]
+    dir_term = gc * opt.paint_scale * dir_light
+    if opt.is_lamp_glass:
+        unlit = tex_lin * (gc * amb_c * amb + dir_term + (env_lit - dir_term) * fr[:, None])
+    elif opt.is_fm4:
+        unlit = amb_c * amb + tex_lin * (dir_term + opt.cube_scale * env_lit)
+    else:
+        unlit = tex_lin * (gc * (opt.paint_scale * dir_light + amb_c * amb) + opt.cube_scale * env_lit)
+
+    emission = np.zeros_like(unlit)
+    if opt.inv_slot_scale > 0.0 and lamp is not None and lamp_rgb is not None:
+        on = lamp >= 0
+        if on.any():
+            lc = np.maximum(lamp_rgb[lamp[on]], 0.0)
+            lvl = np.clip(lc.max(axis=1) * opt.inv_slot_scale, 0.0, 1.0)
+            glow_c = np.asarray(opt.glow_color, np.float32)[None, :]
+            if opt.run_lvl > 0.0:
+                run_c = np.asarray(opt.glow_run_color, np.float32)[None, :]
+                run_t = np.clip(lvl / opt.run_lvl, 0.0, 1.0)[:, None]
+                brk_t = np.clip((lvl - opt.run_lvl) / max(1.0 - opt.run_lvl, 1e-4), 0.0, 1.0)[:, None]
+                g_col = (run_c + (glow_c - run_c) * brk_t) * run_t
+            else:
+                g_col = glow_c * lvl[:, None]
+            if opt.mask_mode >= 2:
+                emission[on] = g_col
+            elif opt.mask_mode == 1:
+                emission[on] = tex_lin[on] * g_col
+            else:
+                emission[on] = tex_a[on, None] * g_col
+    return np.clip(unlit + emission, 0.0, 1024.0).astype(np.float32), tex_a, fr_raw
+
+
+def _shade_optics_backing(
+    mat: Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    occlusion: np.ndarray,
+    lighting: Lighting,
+    lamp: np.ndarray | None,
+    lamp_rgb: np.ndarray | None,
+) -> np.ndarray:
+    """FORZA_LampBacking (opaque): decoded Forza lamp/reflector/opaque-lights_gls_* in linear HDR."""
+    col, _, _ = _eval_backing_rgb(mat, light, n, uv, ray, occlusion, lighting, lamp, lamp_rgb)
+    return col
+
+
+def _shade_optics_glass(
+    mat: Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    occlusion: np.ndarray,
+    lighting: Lighting,
+    lamp: np.ndarray | None,
+    lamp_rgb: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """FORZA_LampGlass (ONE, INVSRCALPHA premul): translucent lights_gls_* / reflector."""
+    opt = mat.optics or Optics("lamp_glass")
+    col, tex_a, fr_raw = _eval_backing_rgb(mat, light, n, uv, ray, occlusion, lighting, lamp, lamp_rgb)
+    if opt.is_lamp_glass:
+        a = np.full(len(n), opt.max_opacity, np.float32)
+    else:
+        a = np.minimum(np.maximum(np.maximum(tex_a, opt.glass_color[3]) + fr_raw, 0.0), opt.max_opacity).astype(
+            np.float32
+        )
+    a_lin = np.clip(a * (2.0 - a), 0.0, 1.0).astype(np.float32)
+    add = np.clip((a * a)[:, None] * col, 0.0, 1024.0).astype(np.float32)
+    through = np.repeat((1.0 - a_lin)[:, None], 3, axis=1)
+    return add, through
+
+
+def _fetch_cover_slot_lvl(slot_f: float, inv_scale: float, lamp_rgb: np.ndarray, lamp_by_byte: dict | None) -> float:
+    b = int(round(slot_f))
+    if b <= 0 or inv_scale <= 0.0:
+        return 0.0
+    if lamp_by_byte is not None:
+        idx = lamp_by_byte.get(b)
+    else:
+        idx = b - 1 if 0 < b <= len(lamp_rgb) else None
+    if idx is None or not (0 <= idx < len(lamp_rgb)):
+        return 0.0
+    lc = np.maximum(lamp_rgb[idx], 0.0)
+    return float(min(1.0, max(0.0, float(lc.max()) * inv_scale)))
+
+
 def _cover_emit_add(
     opt: Optics,
     emit_tex: np.ndarray,
@@ -2172,25 +2388,59 @@ def _cover_emit_add(
     pos_local: np.ndarray | None,
     a: np.ndarray,
     cover_rgb: np.ndarray,
-    lamp: np.ndarray,
+    lamp: np.ndarray | None,
     lamp_rgb: np.ndarray,
+    lamp_by_byte: dict | None = None,
 ) -> np.ndarray:
-    """Extra premultiplied linear RGB from FORZA_LampCover g_texCoverEmitMap (excess + sqrt cross-term)."""
+    """Extra premultiplied linear RGB from FORZA_LampCover g_texCoverEmitMap."""
     src_xy = pos_local[:, :2] if pos_local is not None else uv
     em_uv = np.column_stack(
         (src_xy[:, 0] * opt.emit_uv[0] + opt.emit_uv[2], src_xy[:, 1] * opt.emit_uv[1] + opt.emit_uv[3])
     )
-    em_rear = (pos_local[:, 2] <= opt.emit_mid_z).astype(np.float32) if pos_local is not None else 1.0
     em = _sample_clamp(emit_tex, em_uv)
+    one_minus_a = 1.0 - a
+    if opt.cover_v4:
+        lvl_l = np.array(
+            [
+                _fetch_cover_slot_lvl(opt.cover_slot_l[c], opt.cover_inv_scale[c], lamp_rgb, lamp_by_byte)
+                for c in range(4)
+            ],
+            dtype=np.float32,
+        )
+        lvl_r = np.array(
+            [
+                _fetch_cover_slot_lvl(opt.cover_slot_r[c], opt.cover_inv_scale[c], lamp_rgb, lamp_by_byte)
+                for c in range(4)
+            ],
+            dtype=np.float32,
+        )
+        is_left = (pos_local[:, 0] >= 0.0)[:, None] if pos_local is not None else np.ones((len(a), 1), bool)
+        lvl = np.where(is_left, lvl_l[None, :], lvl_r[None, :])
+        c0 = np.asarray(opt.cover_col0, np.float32)[None, :]
+        if opt.cover_run_lvl0 > 0.0:
+            c0r = np.asarray(opt.cover_col0_run, np.float32)[None, :]
+            run_t = np.clip(lvl[:, 0] / opt.cover_run_lvl0, 0.0, 1.0)[:, None]
+            brk_t = np.clip((lvl[:, 0] - opt.cover_run_lvl0) / max(1.0 - opt.cover_run_lvl0, 1e-4), 0.0, 1.0)[:, None]
+            col0 = (c0r + (c0 - c0r) * brk_t) * run_t
+        else:
+            col0 = c0 * lvl[:, 0:1]
+        col1 = np.asarray(opt.cover_col1, np.float32)[None, :] * lvl[:, 1:2]
+        col2 = np.asarray(opt.cover_col2, np.float32)[None, :] * lvl[:, 2:3]
+        col3 = np.asarray(opt.cover_col3, np.float32)[None, :] * lvl[:, 3:4]
+        em_sq = em * em
+        b_emit = em_sq[:, 3:4] * col0 + em_sq[:, 0:1] * col1 + em_sq[:, 1:2] * col2 + em_sq[:, 2:3] * col3
+        return (2.0 * a * one_minus_a)[:, None] * np.sqrt(np.maximum(cover_rgb, 0.0) * np.maximum(b_emit, 0.0))
+    # Legacy v3 path
+    em_rear = (pos_local[:, 2] <= opt.emit_mid_z).astype(np.float32) if pos_local is not None else 1.0
     m_emit = (em[:, 0] * em[:, 0]) * opt.emit_max * em_rear
     m_dsf = em[:, 3] * em_rear
     lc = np.zeros((len(a), 3), np.float32)
-    lit_l = lamp >= 0
-    if lit_l.any():
-        lc[lit_l] = np.maximum(lamp_rgb[lamp[lit_l]], 0.0)
+    if lamp is not None:
+        lit_l = lamp >= 0
+        if lit_l.any():
+            lc[lit_l] = np.maximum(lamp_rgb[lamp[lit_l]], 0.0)
     b_forza = m_emit[:, None] * lc
     b_excess = np.maximum(m_emit - m_dsf, 0.0)[:, None] * lc
-    one_minus_a = 1.0 - a
     return ((one_minus_a * one_minus_a)[:, None] * b_excess) + (
         (2.0 * a * one_minus_a)[:, None] * np.sqrt(np.maximum(cover_rgb, 0.0) * b_forza)
     )
@@ -2207,10 +2457,10 @@ def _shade_optics_cover(
     lamp: np.ndarray | None = None,
     lamp_rgb: np.ndarray | None = None,
     pos_local: np.ndarray | None = None,
+    lamp_by_byte: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """FORZA_LampCover (ONE, INVSRCALPHA premul): decoded Forza glass / lights_glass shader.
-    Outputs premultiplied a^2 * cover_rgb + Forza sqrt-RT backing HDR emission excess & cross-term,
-    and transmittance (1 - a)^2 (research/forza-lenses-re.md §9, #751)."""
+    Outputs premultiplied a^2 * cover_rgb + Forza sqrt-RT cross-term and transmittance (1 - a)^2."""
     opt = mat.optics or Optics("cover")
     cos_v = np.clip(-np.einsum("ni,ni->n", n, ray), 0.0, 1.0)
     fres = opt.f0 + (1.0 - opt.f0) * (1.0 - cos_v) ** 5
@@ -2238,22 +2488,27 @@ def _shade_optics_cover(
     sp = sp_pow * opt.spec_intensity * lighting.key * occ[:, 0]
     env_lit = np.clip(_environment(refl) * lighting.env, 0.0, 1.0) * (1.0 + (lit - 1.0) * opt.env_dampner)
     if opt.is_textured:
-        # Decoded Forza lights_glass: zero SH ambient (VS leaves H = 0), directional diffuse only.
         lit_base = albedo * gc_rgb * dir_light
         env_term = env_lit * tex_lin
         a = np.minimum(np.maximum(np.maximum(tex_a, gc_w) + sp + fr_raw, 0.0), opt.max_opacity)
     else:
-        # Decoded Forza plain glass: GlassColor * (0.4 + 0.6 * hl) (no sun colour or SH ambient).
         lit_base = gc_rgb * (0.4 + 0.6 * hl)[:, None] + (sp[:, None] * spec_rgb)
         env_term = env_lit
         a = np.minimum(np.maximum(gc_w + sp + fr_raw, 0.0), opt.max_opacity)
     cover_rgb = lit_base * (1.0 - fr[:, None]) + env_term * fr[:, None]
     a_lin = np.clip(a * (2.0 - a), 0.0, 1.0).astype(np.float32)
     add = np.maximum((a * a)[:, None] * cover_rgb, 0.0)
-    if opt.emit_max > 0.0 and mat.emit_texture is not None and lamp is not None and lamp_rgb is not None:
-        add = add + _cover_emit_add(opt, mat.emit_texture, uv, pos_local, a, cover_rgb, lamp, lamp_rgb)
+    if (
+        opt.emit_max > 0.0
+        and mat.emit_texture is not None
+        and lamp_rgb is not None
+        and (opt.cover_v4 or lamp is not None)
+    ):
+        add = add + _cover_emit_add(
+            opt, mat.emit_texture, uv, pos_local, a, cover_rgb, lamp, lamp_rgb, lamp_by_byte=lamp_by_byte
+        )
     through = np.repeat((1.0 - a_lin)[:, None], 3, axis=1)
-    return add.astype(np.float32), through.astype(np.float32)
+    return np.clip(add, 0.0, 1024.0).astype(np.float32), through.astype(np.float32)
 
 
 def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
@@ -2427,6 +2682,10 @@ def _shade_transparent_mat(
     lighting: Lighting,
     lamp_rgb,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if mat.kind == "optics_glass":
+        occ = _sky_occlusion(ao, n[:, 1])
+        lamp = scene.lamp[tri_sel] if scene.lamp is not None else None
+        return _shade_optics_glass(mat, light, n, uv, ray, occ, lighting, lamp, lamp_rgb)
     if mat.kind == "optics_cover":
         occ = _sky_occlusion(ao, n[:, 1])
         lamp = scene.lamp[tri_sel] if scene.lamp is not None else None
@@ -2435,7 +2694,10 @@ def _shade_transparent_mat(
             lam_c = _barycentrics(view, sx, sy, sw, px, tri_sel)
             pt_c = scene.pos[tri_sel]
             pos_loc = (lam_c[:, 0:1] * pt_c[:, 0] + lam_c[:, 1:2] * pt_c[:, 1]) + lam_c[:, 2:3] * pt_c[:, 2]
-        return _shade_optics_cover(mat, light, n, uv, ray, occ, lighting, lamp, lamp_rgb, pos_loc)
+        lamp_by_byte = scene.info.get("lamp_by_byte") if isinstance(scene.info, dict) else None
+        return _shade_optics_cover(
+            mat, light, n, uv, ray, occ, lighting, lamp, lamp_rgb, pos_loc, lamp_by_byte=lamp_by_byte
+        )
     if mat.kind == "lens":
         occ = _sky_occlusion(ao, n[:, 1])
         lamp = scene.lamp[tri_sel] if scene.lamp is not None else None

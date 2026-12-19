@@ -900,19 +900,25 @@ def _lint_vehicle_body(
     _lint_lamp_optics(ctx, kinds, modls, report)
 
 
-def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int] | None:
-    """Return expected (gpch_uid, rs_srcblend, rs_destblend, rs_cullmode) for a FORZA_* MACO."""
+def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int, bool] | None:
+    """Return expected (gpch_uid, rs_srcblend, rs_destblend, rs_cullmode, is_opaque) for a FORZA_* MACO."""
     from dsfforza.convert import lamp_shaders as ls
 
     lod1 = kind == 2
     if name.startswith(ls.MAT_PREFIX_MUL):
-        return (ls.UID_LENS_MUL, ls.RS_BLEND_DESTCOLOR, ls.RS_BLEND_ZERO, ls.RS_CULL_CW)
+        return (ls.UID_LENS_MUL, ls.RS_BLEND_DESTCOLOR, ls.RS_BLEND_ZERO, ls.RS_CULL_CW, False)
     if name.startswith(ls.MAT_PREFIX_REFL):
         uid = ls.UID_LENS_REFL_LOD1 if lod1 else ls.UID_LENS_REFL_FULL
-        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_ONE, ls.RS_CULL_CW)
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_ONE, ls.RS_CULL_CW, False)
     if name.startswith(ls.MAT_PREFIX_COVER):
         uid = ls.UID_LAMP_COVER_LOD1 if lod1 else ls.UID_LAMP_COVER_FULL
-        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_INVSRCALPHA, ls.RS_CULL_CW)
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_INVSRCALPHA, ls.RS_CULL_CW, False)
+    if name.startswith(ls.MAT_PREFIX_BACKING):
+        uid = ls.UID_LAMP_BACKING_LOD1 if lod1 else ls.UID_LAMP_BACKING_FULL
+        return (uid, -1, -1, ls.RS_CULL_CW, True)
+    if name.startswith(ls.MAT_PREFIX_LAMP_GLASS):
+        uid = ls.UID_LAMP_GLASS_LOD1 if lod1 else ls.UID_LAMP_GLASS_FULL
+        return (uid, ls.RS_BLEND_ONE, ls.RS_BLEND_INVSRCALPHA, ls.RS_CULL_CW, False)
     return None
 
 
@@ -950,19 +956,30 @@ def _check_optics_maco(
                 rs[pname] = struct.unpack_from("<I", p, 36)[0]
             elif ptype == 9:
                 tex_uids[pname] = p[32:40]
-        want_src, want_dst, want_cull = expected[1:] if expected is not None else (-1, -1, -1)
+        want_src, want_dst, want_cull, is_opaque = expected[1:] if expected is not None else (-1, -1, -1, False)
         want_dmg = 1.0 if mh[0] in lamp_shaders.DAMAGED_COLOUR_PASSES else 0.0
-        if (
-            rs.get("rs_alphablendenable") != 1
-            or rs.get("rs_zwriteenable") != 0
-            or rs.get("rs_blendfunction") != lamp_shaders.RS_BLENDOP_ADD
-            or rs.get("SortMode") != 1
-            or rs.get("rs_srcblend") != want_src
-            or rs.get("rs_destblend") != want_dst
-            or rs.get("rs_cullmode") != want_cull
-            or tex_uids.get("g_texDecalNormalMap") != lamp_shaders.SHARED_DECAL_NORMAL_UID
-            or floats.get("g_fDamageEnabled") != want_dmg
-        ):
+        if is_opaque:
+            bad = (
+                rs.get("rs_alphablendenable") != 0
+                or rs.get("rs_zwriteenable") != 1
+                or rs.get("SortMode") != 0
+                or rs.get("rs_cullmode") != want_cull
+                or tex_uids.get("g_texDecalNormalMap") != lamp_shaders.SHARED_DECAL_NORMAL_UID
+                or floats.get("g_fDamageEnabled") != want_dmg
+            )
+        else:
+            bad = (
+                rs.get("rs_alphablendenable") != 1
+                or rs.get("rs_zwriteenable") != 0
+                or rs.get("rs_blendfunction") != lamp_shaders.RS_BLENDOP_ADD
+                or rs.get("SortMode") != 1
+                or rs.get("rs_srcblend") != want_src
+                or rs.get("rs_destblend") != want_dst
+                or rs.get("rs_cullmode") != want_cull
+                or tex_uids.get("g_texDecalNormalMap") != lamp_shaders.SHARED_DECAL_NORMAL_UID
+                or floats.get("g_fDamageEnabled") != want_dmg
+            )
+        if bad:
             bad_marps.append(
                 f"kind {kind} {name} pass {mh[0]:#x}: rs={rs} decal={tex_uids.get('g_texDecalNormalMap')} "
                 f"dmg={floats.get('g_fDamageEnabled')}!={want_dmg}"
@@ -971,12 +988,12 @@ def _check_optics_maco(
 
 
 def _valid_transparent_role_order(roles: list[str]) -> bool:
-    """Valid transparent pass order: optional inner covers before `mul`, all `mul` before all
-    `refl`, optional outer covers after `refl`, and `glass` strictly last."""
-    # Phase state machine: 0=inner cover, 1=mul, 2=refl, 3=outer cover, 4=glass.
+    """Valid transparent pass order: optional inner lamp_glass/covers before `mul`, all `mul`
+    before all `refl`, optional outer lamp_glass/covers after `refl`, and `glass` strictly last."""
+    # Phase state machine: 0=inner lamp_glass/cover, 1=mul, 2=refl, 3=outer lamp_glass/cover, 4=glass.
     phase = 0
     for role in roles:
-        if role == "cover":
+        if role in ("cover", "lamp_glass"):
             if phase == 1 or phase > 3:
                 return False
             if phase == 2:
@@ -994,6 +1011,56 @@ def _valid_transparent_role_order(roles: list[str]) -> bool:
     return True
 
 
+def _check_optics_lod(
+    kind: int,
+    p: int,
+    mask: int,
+    n_subs: int,
+    uid_off: int,
+    flags: list[int],
+    modl: bytes,
+    uid_role: dict[bytes, str],
+    sub_by_uid: dict[bytes, tuple[bytes, tuple]],
+) -> list[str]:
+    bad: list[str] = []
+    roles: list[str] = []
+    mul_slices: list[tuple] = []
+    refl_slices: list[tuple] = []
+    for i in range(n_subs):
+        info = sub_by_uid.get(modl[uid_off + i * 8 : uid_off + (i + 1) * 8])
+        if info is None:
+            continue
+        mat_uid, sl = info
+        optics_role = uid_role.get(mat_uid)
+        if optics_role == "backing":
+            if flags[i] != 5:
+                bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics backing has extra={flags[i]} (want 5)")
+            continue
+        if optics_role is not None and flags[i] != 7:
+            bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)")
+        if flags[i] != 7:
+            continue
+        role = optics_role or "glass"
+        roles.append(role)
+        if role == "mul":
+            mul_slices.append(sl)
+        elif role == "refl":
+            refl_slices.append(sl)
+    if not _valid_transparent_role_order(roles):
+        bad.append(f"kind {kind} part {p} mask {mask}: transparent pass roles {roles} out of order")
+    if (
+        len(mul_slices) != len(set(mul_slices))
+        or len(refl_slices) != len(set(refl_slices))
+        or sorted(mul_slices) != sorted(refl_slices)
+    ):
+        bad.append(
+            f"kind {kind} part {p} mask {mask}: mul/refl slices must be 1-to-1 bijection "
+            f"({len(mul_slices)} mul [{len(set(mul_slices))} unique] vs "
+            f"{len(refl_slices)} refl [{len(set(refl_slices))} unique])"
+        )
+    return bad
+
+
 def _check_optics_modl(
     kind: int,
     modl: bytes,
@@ -1001,7 +1068,7 @@ def _check_optics_modl(
     sub_by_uid: dict[bytes, tuple[bytes, tuple]] | None = None,
 ) -> list[str]:
     """Validate MODL transparent submodel ordering (0..T-1, T < 16), strict pass ordering
-    (inner cover <= mul <= refl <= outer cover <= glass), and twin mul/refl shared VB/IB slices."""
+    (inner cover/lamp_glass <= mul <= refl <= outer lamp_glass/cover <= glass), and twin mul/refl slices."""
     bad: list[str] = []
     part_count = struct.unpack_from("<I", modl)[0]
     for p in range(part_count):
@@ -1014,42 +1081,8 @@ def _check_optics_modl(
                 bad.append(f"kind {kind} part {p} mask {mask}: {len(trans)} transparent (>= 16)")
             elif trans and trans != list(range(len(trans))):
                 bad.append(f"kind {kind} part {p} mask {mask}: transparent indices {trans} not 0..T-1")
-            if not uid_role or not sub_by_uid:
-                continue
-            roles: list[str] = []
-            mul_slices: list[tuple] = []
-            refl_slices: list[tuple] = []
-            for i in range(n_subs):
-                suid = modl[uid_off + i * 8 : uid_off + (i + 1) * 8]
-                info = sub_by_uid.get(suid)
-                if info is None:
-                    continue
-                mat_uid, sl = info
-                optics_role = uid_role.get(mat_uid)
-                if optics_role is not None and flags[i] != 7:
-                    bad.append(
-                        f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)"
-                    )
-                if flags[i] != 7:
-                    continue
-                role = optics_role or "glass"
-                roles.append(role)
-                if role == "mul":
-                    mul_slices.append(sl)
-                elif role == "refl":
-                    refl_slices.append(sl)
-            if not _valid_transparent_role_order(roles):
-                bad.append(f"kind {kind} part {p} mask {mask}: transparent pass roles {roles} out of order")
-            if (
-                len(mul_slices) != len(set(mul_slices))
-                or len(refl_slices) != len(set(refl_slices))
-                or sorted(mul_slices) != sorted(refl_slices)
-            ):
-                bad.append(
-                    f"kind {kind} part {p} mask {mask}: mul/refl slices must be 1-to-1 bijection "
-                    f"({len(mul_slices)} mul [{len(set(mul_slices))} unique] vs "
-                    f"{len(refl_slices)} refl [{len(set(refl_slices))} unique])"
-                )
+            if uid_role and sub_by_uid:
+                bad.extend(_check_optics_lod(kind, p, mask, n_subs, uid_off, flags, modl, uid_role, sub_by_uid))
     return bad
 
 
@@ -1060,6 +1093,10 @@ def _optics_role(name: str, ls) -> str | None:
         return "refl"
     if name.startswith(ls.MAT_PREFIX_COVER):
         return "cover"
+    if name.startswith(ls.MAT_PREFIX_BACKING):
+        return "backing"
+    if name.startswith(ls.MAT_PREFIX_LAMP_GLASS):
+        return "lamp_glass"
     return None
 
 
