@@ -544,13 +544,13 @@ def wheel_shader_settings(car_dir: Path) -> dict[str, dict[str, float]]:
     return out
 
 
-def shader_settings(car_dir: Path) -> dict[str, dict[str, float]]:
+def shader_settings(car_dir: Path, *, colours=False) -> dict[str, dict[str, float]]:
     """The car's ShaderSettings.xml as {technique (lower case): {parameter: value}}
     (parse_shader_settings). {} without the file."""
     path = next((p for p in Path(car_dir).iterdir() if p.name.lower() == "shadersettings.xml"), None)
     if path is None:
         return {}
-    return parse_shader_settings(path.read_text(encoding="utf-8", errors="replace"))
+    return parse_shader_settings(path.read_text(encoding="utf-8", errors="replace"), colours=colours)
 
 
 SCALAR_COLOURS = {"SpecularColor"}  # colour parameters parse_shader_settings keeps (RGB mean)
@@ -558,20 +558,20 @@ _SETTINGS_TOKEN = re.compile(r"<!--.*?-->|<\s*(/?)\s*([A-Za-z_][\w.]*)([^<>]*?)(
 _SETTINGS_ATTR = re.compile(r'([A-Za-z_]\w*)\s*=\s*"([^"]*)"')
 
 
-def _wheel_tint(out, technique, values):
+def _rgb_settings(out, technique, name, values):
     for channel in "rgb":
         try:
             value = float(values[channel])
         except (KeyError, ValueError):
             continue
         if math.isfinite(value):
-            out.setdefault(technique, {})["TintColor." + channel] = value
+            out.setdefault(technique, {})[name + "." + channel] = value
 
 
-def parse_shader_settings(text: str) -> dict[str, dict[str, float]]:
+def parse_shader_settings(text: str, *, colours=False) -> dict[str, dict[str, float]]:
     """A ShaderSettings XML (a car's, or the shared Normal.xml) as {technique (lower
     case): {parameter: value}}: scalar `value` parameters, and SpecularColor as the mean
-    of its RGB (other colours and non-numbers are left out). Read leniently: a few cars' files don't nest their tags
+    of its RGB (colours=True also keeps individual RGB components). Read leniently: a few cars' files don't nest their tags
     properly (`<badge>...</BADGE>`, a stray close tag), which Forza's reader takes."""
     out: dict[str, dict[str, float]] = {}
     stack: list[str] = []
@@ -585,9 +585,9 @@ def parse_shader_settings(text: str) -> dict[str, dict[str, float]]:
             continue
         values = dict(_SETTINGS_ATTR.findall(attrs))
         if selfclose or values:
-            if len(stack) >= 2 and name == "TintColor" and stack[-1].startswith("wheel_emblem"):
-                _wheel_tint(out, stack[-1], values)
-            elif len(stack) >= 2 and name in SCALAR_COLOURS and all(c in values for c in "rgb"):
+            if len(stack) >= 2 and (colours or (name == "TintColor" and stack[-1].startswith("wheel_emblem"))):
+                _rgb_settings(out, stack[-1], name, values)
+            if len(stack) >= 2 and name in SCALAR_COLOURS and all(c in values for c in "rgb"):
                 try:
                     value = sum(float(values[c]) for c in "rgb") / 3
                 except ValueError:

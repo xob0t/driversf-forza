@@ -633,6 +633,39 @@ def extract_dash(source: Source, media: str, cache: Path, log=print) -> list[str
     return written
 
 
+def extract_trim_media(isos: list[Path], game: str, cache: Path) -> Path | None:
+    """Race textures and settings have their own cache, independent of car and dash stamps."""
+    from dsfforza.build.forza_roster import discs_of
+    from dsfforza.convert import trims
+
+    target = cache / game.lower() / trims.FOLDER
+    missing = {name for name in trims.INPUTS if not (target / name).is_file()}
+    if not missing:
+        return target
+    if not isos:
+        return None
+    for iso in discs_of(isos, game):
+        image = XIso(iso)
+        try:
+            try:
+                entry = image.find("Media/cars/Shared.zip")
+            except KeyError:
+                continue
+            archive = ForzaZip(image.open(entry))
+            for member in archive.entries():
+                name = member.filename.lower().replace("\\", "/")
+                if name in missing:
+                    path = target / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    write_atomic(path, archive.read(member))
+                    missing.remove(name)
+            if not missing:
+                return target
+        finally:
+            image.close()
+    return None
+
+
 def extract_dash_media(isos: list[Path], game: str, cache: Path) -> Path | None:
     """The game's shared dashboard textures (Media/cars/Shared.zip dashboards/) and
     vector fonts (Media/UI/Fonts.zip) under <cache>/<game>/dash_media/, from the first
@@ -1378,6 +1411,7 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
 
     gamedb = fm4_dlc.for_source(source, isos, args.cache)
     car = forza2dsf.load_car(folder, media, gamedb=gamedb)
+    extract_trim_media(isos, source.game, args.cache)
     # Shared.zip textures.xml gives Badge2Sampler its own race texture.
     # Extract on demand so older caches need no roster-wide invalidation.
     if any(sub.material.lower() == "badge2" for section in car.body for sub in section.subsections):

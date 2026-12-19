@@ -44,7 +44,7 @@ import numpy as np
 
 from dsfforza import REPO
 from dsfforza.build import jobpool, port_batch
-from dsfforza.convert import cutout, decals, forza2dsf, trim_art
+from dsfforza.convert import cutout, decals, forza2dsf, trim_art, trims
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats import carbin, chnk, vehicle_mesh
 from dsfforza.game import car_render as cr
@@ -437,6 +437,35 @@ def _load_cockpit_sections(folder: Path, media: str) -> list[carbin.Section]:
     return []
 
 
+def _trim_audit(car, target_lod, atlases, direct):
+    """Stock body only. Keep legacy chart and new route counts separate from cockpit badges."""
+    stock = Counter()
+    all_lods = Counter()
+    for section in car.body:
+        for sub in section.subsections:
+            t = sub.material.lower()
+            if t in trims.TECHNIQUES | {"carbon_fiber_aniso"}:
+                count = len(carbin.sub_tri_array(sub))
+                all_lods[t] += count
+                if sub.lod == target_lod:
+                    stock[t] += count
+    _, old = trim_art.split_trim_art(car.body, atlases, lods={target_lod}, native=decals.TRIMS | decals.CUTOUT)
+    charts = Counter()
+    for key, row in old.items():
+        charts[key.rsplit("/", 1)[-1].lower()] += row["triangles"]
+    params = trims.settings(car.folder)
+    return {
+        "stock": +stock,
+        "all_lods": +all_lods,
+        "legacy_atlas": charts,
+        "legacy_shared": stock - charts,
+        "native": {t: direct[t] for t in stock if t in direct},
+        "scale": {
+            t: trims.surface(t, params[t]).scale for t in (trims.CARBON | trims.GRILLES) & params.keys() & stock.keys()
+        },
+    }
+
+
 def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None = None) -> dict:
     """Audit one cached Forza car's badges, emblems, paint-through decals, atlas, and MODL headroom."""
     t0 = time.perf_counter()
@@ -483,7 +512,9 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             )
 
         legacy = _measure_cutout_lod1(car.body, atlases, target_lod)
-        cutout_lod1 = _measure_cutout_lod1(car.body, atlases, target_lod, native=decals.CUTOUT)
+        cutout_lod1 = _measure_cutout_lod1(
+            car.body, atlases, target_lod, native=decals.CUTOUT | (trims.CLIPPED & trims.settings(folder).keys())
+        )
         native = decals.plan(folder, car.body, {target_lod}, (wheel_secs, {wheel_lod}), encode=False).report()
         native["legacy_cutout"] = legacy["by_tech"]
         # Native atlas sizes & LOD 1 nodamage UV footprint crowding against a 512x512 DSF Chassis atlas.
@@ -567,6 +598,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             "paint": paint_stats,
             "cutout_lod1": cutout_lod1,
             "native_lod1": native,
+            "exterior_trim": _trim_audit(car, target_lod, atlases, native["triangles"]),
             "native_atlases": native_atlases,
             "nodamage_uv_px": nodamage_uv_px,
             "badge_uv_px": badge_uv_px,
@@ -883,6 +915,10 @@ def aggregate_survey(records: list[dict]) -> dict:
         "total_cached_cars": len(records),
         "ok_cached_cars": len(ok),
         "unique_media": len(unique_ok),
+        "exterior_trim_cars": {
+            key: dict(Counter(t for r in unique_ok for t in r.get("exterior_trim", {}).get(key, {})))
+            for key in ("stock", "all_lods", "legacy_atlas", "legacy_shared", "native")
+        },
         "native_cars": sum(bool(r.get("native_lod1", {}).get("triangles")) for r in unique_ok),
         "native_by_tech": dict(
             Counter(tech for r in unique_ok for tech in r.get("native_lod1", {}).get("triangles", {}))

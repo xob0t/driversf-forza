@@ -808,6 +808,11 @@ def prewarm(
         disc_games = sorted({str(d["game"]).upper() for d in discs_info if d.get("game")})
         if disc_games and isos:
             t0 = time.time()
+            for game_name in disc_games:
+                if port_car.extract_trim_media(isos, game_name, cache) is not None:
+                    caches.append(f"{game_name.lower()}/trim_media")
+            timings["trim_media"] = round(time.time() - t0, 2)
+            t0 = time.time()
             extracted_dash: list[str] = []
             for game_name in disc_games:
                 if port_car.extract_dash_media(isos, game_name, cache) is not None:

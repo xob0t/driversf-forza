@@ -663,7 +663,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
-    SO_CHECK(kLampGpchCount == 12);
+    SO_CHECK(kLampGpchCount == 14);
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);

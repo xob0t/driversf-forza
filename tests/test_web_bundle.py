@@ -126,6 +126,7 @@ class TestWebBundle(unittest.TestCase):
                     "hud.fonts",
                     "archive.lamp_shaders_v4",
                     "archive.decal_shaders_v1",
+                    "archive.trim_shaders_v1",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -1073,6 +1074,8 @@ function buildTree(asiCaps, carCount = 36) {{
         for needle in (
             '"cache/fh1/dash_media"',
             '"cache/fm4/dash_media"',
+            '"cache/fh1/trim_media"',
+            '"cache/fm4/trim_media"',
             "mountSignature(",
             "parseOpfsMetaEntry(",
             "lastOpfsMtimesText",

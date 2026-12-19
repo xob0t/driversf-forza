@@ -488,6 +488,7 @@ def convert_interior(
     lights_template=None,
     chase=None,
     vo3d_data: bytes | None = None,
+    native_trim_lods=frozenset(),
 ) -> dict:
     """Rebuild the interior entry (kind 1) from the Forza cockpit, in place.
 
@@ -638,6 +639,15 @@ def convert_interior(
     used_shell_lods = {
         max((l for l in shell_lods if l <= sl), default=shell_lods[0] if shell_lods else 0) for _, sl in ladder
     }
+
+    if shell and (levels := used_shell_lods & native_trim_lods):
+        # Kind 1 still draws the exterior shell with its original atlas.
+        # Keep its colour classes separate from the native kind 0/2 mesh.
+        from dsfforza.convert import decals
+
+        tagged = decals.classified_body(car.body, car.folder, levels)
+        shell = [new for old, new in zip(car.body, tagged, strict=True) if id(old) in shell_ids]
+        shell_ids = {id(s) for s in shell}
 
     car_settings = fm.shader_settings(car.folder)
     car_colours = parse_shader_colours(car.folder)

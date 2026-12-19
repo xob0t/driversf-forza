@@ -357,6 +357,23 @@ def _lookup_sky(pool_skies, skies, pool_id: int, idx: int, pool, normal, *, disc
     return vertex_sky(pool[idx], pool, normal)
 
 
+def _append_angles(angles, sub, pool, indices, routes):
+    from dsfforza.convert import trims
+
+    if sub.material.lower() in trims.CARBON and id(sub) in routes:
+        angles.append(trims.angles(pool, indices))
+
+
+def _store_angles(raw, angles):
+    import numpy as np
+
+    if not angles:
+        return raw
+    data = bytearray(raw)
+    np.ndarray(len(data) // 32, "<f2", data, 30, strides=(32,))[:] = np.concatenate(angles)
+    return data
+
+
 def _try_add_material_fast(
     builder: Builder,
     material: bytes,
@@ -367,6 +384,7 @@ def _try_add_material_fast(
     merge: bool,
     textured: bool,
     sub_uv_batch_fn,
+    routes,
     skin: dict[str, bytes],
     lamps,
     exposed: bool,
@@ -386,6 +404,7 @@ def _try_add_material_fast(
     chunks: list[list[np.ndarray]] = [[] for _ in range(7)]  # pos, uv0, uv1, nrm, s9, sky, tris
     batch_remap: dict[tuple, np.ndarray] = {}
     cur_verts = 0
+    tangent_angles = []
 
     for section, sub in items:
         tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris)
@@ -397,7 +416,9 @@ def _try_add_material_fast(
         grey_uv = chrome_uv(sub.material) if is_chrome else None
         base_s9 = skin.get(section.name, RIGID)
         shown = getattr(sub, "exposed_uv", None) if exposed else None
-        sub_key = (id(pool), x_off, x_scale, y_off, y_scale, None, shown, grey_uv)
+        # Repeated maps may have different whole-tile origins per subsection.
+        route = routes.get(id(sub))
+        sub_key = (id(pool), x_off, x_scale, y_off, y_scale, None, shown, grey_uv, route.origin if route else None)
 
         if textured:
             if sub_uv_batch_fn is None:
@@ -434,6 +455,7 @@ def _try_add_material_fast(
         chunks[6].append(out_idx)
         if len(new_i):
             cur_verts += len(new_i)
+            _append_angles(tangent_angles, sub, pool, new_i, routes)
             _append_sub_attrs(
                 chunks,
                 pool,
@@ -442,7 +464,7 @@ def _try_add_material_fast(
                 first_pos,
                 uv0_out,
                 new_s9,
-                tag_not_none,
+                False if route else tag_not_none,
                 sub,
                 place.dy,
                 place.dz,
@@ -461,6 +483,7 @@ def _try_add_material_fast(
         return []
     merged = [c[0] if len(c) == 1 else np.concatenate(c, axis=0) for c in chunks]
     raw = encode_vertices_batch(stride, merged[0], merged[1], merged[2], merged[3], merged[4], merged[5])
+    raw = _store_angles(raw, tangent_angles)
     return [builder.add_flat(material, raw, merged[6].tolist())]
 
 
@@ -643,6 +666,7 @@ def add_geometry(
                     merge=merge,
                     textured=textured,
                     sub_uv_batch_fn=sub_uv_batch_fn,
+                    routes=getattr(textures, "decals", {}),
                     skin=skin,
                     lamps=lamps,
                     exposed=exposed,
@@ -662,6 +686,7 @@ def add_geometry(
             v_nrm: list = []
             v_s9: list[bytes] = []
             v_sky: list[float] = []
+            v_angles = []
             remap: dict = {}
             tris_flat: list[int] = []
             window = None
@@ -673,6 +698,9 @@ def add_geometry(
             def flush():  # called within this iteration only
                 if tris_flat:  # noqa: B023
                     raw = encode_vertices_batch(stride, v_pos, v_uv0, v_uv1, v_nrm, v_s9, v_sky)  # noqa: B023
+                    if v_angles:  # noqa: B023
+                        raw = _store_angles(raw, [v_angles])  # noqa: B023
+                        v_angles.clear()  # noqa: B023
                     added.append(builder.add_flat(material, raw, tris_flat))  # noqa: B023
                 v_pos.clear()  # noqa: B023
                 v_uv0.clear()  # noqa: B023
@@ -694,6 +722,11 @@ def add_geometry(
                     tri_pairs = None
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)
+                angles = None
+                if sub.material.lower().startswith("carbon_fiber") and id(sub) in getattr(textures, "decals", {}):
+                    from dsfforza.convert import trims
+
+                    angles = trims.angles(pool, slice(None))
                 x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
                 role = wheel_role(sub.material) if wheel else None
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
@@ -716,7 +749,18 @@ def add_geometry(
                     uv_fn = None
                 do_tyre = tyre_map is not None and role == "tyre"
                 do_lamps = lamps is not None and not wheel
-                sub_key = (pool_id, x_off, x_scale, y_off, y_scale, role, shown, grey_uv)
+                route = getattr(textures, "decals", {}).get(id(sub))
+                sub_key = (
+                    pool_id,
+                    x_off,
+                    x_scale,
+                    y_off,
+                    y_scale,
+                    role,
+                    shown,
+                    grey_uv,
+                    route.origin if route else None,
+                )
                 for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
                     if only_ks is not None and k not in only_ks:
                         continue
@@ -762,7 +806,8 @@ def add_geometry(
                             for u, w in tyre_map.uvs([wheel_point(pool[i].position, wheel_fit) for i in tri])
                         ]
                     for n, i in enumerate(tri):
-                        key = (sub_key, i, tag, s9, pane, tyre_uv[n] if tyre_uv else None)
+                        region = tuple(route.regions[k]) if route and route.regions is not None else tag
+                        key = (sub_key, i, region, s9, pane, tyre_uv[n] if tyre_uv else None)
                         idx = remap.get(key)
                         if idx is None:
                             v = pool[i]
@@ -794,6 +839,8 @@ def add_geometry(
                             sky = _lookup_sky(
                                 pool_skies, skies, pool_id, i, pool, normal, disc=disc_skies if disc else None
                             )
+                            if angles is not None:
+                                v_angles.append(angles[i])
                             v_pos.append(pos)
                             v_uv0.append(uv0)
                             v_uv1.append(uv1)

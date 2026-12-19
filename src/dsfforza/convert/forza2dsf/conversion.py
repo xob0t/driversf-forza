@@ -519,7 +519,10 @@ def convert(
             from dsfforza.convert import plates
 
             host = plates.host_plates(stream, full)
-            body, plate_plan = plates.apply(car, place, hw.hub_y - front_radius, host, log=log)
+            planning_body = decals.plate_body(car.body, car.folder, lods) if opts.textures else None
+            body, plate_plan = plates.apply(
+                car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
+            )
             car = dataclasses.replace(car, body=body)
             plate_rep = plate_plan.report
             report["plates"] = plate_rep
@@ -530,10 +533,13 @@ def convert(
             # DamagePlan can texture what a missing bonnet exposes like vanilla.
             import dataclasses
 
-            from dsfforza.convert import damage
+            from dsfforza.convert import damage, trims
 
             engine = damage.engine_placement(car.name, opts.gamedbs, car.folder)
-            body, exposed = damage.split_exposed(car.body, place, log=log, engine=engine, lods=set(exp_lods))
+            native_bay = trims.RGB & trims.settings(car.folder).keys() if opts.textures else ()
+            body, exposed = damage.split_exposed(
+                car.body, place, log=log, engine=engine, lods=set(exp_lods), native_bay=native_bay
+            )
             car = dataclasses.replace(car, body=body)
             exposed_rep = exposed
             report["exposed"] = exposed_rep
@@ -547,7 +553,15 @@ def convert(
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
         artwork = decals.plan(car.folder, car.body, lods, wheels)
         report["decals"] = artwork.report()
-        report["decals"]["uids"] = decals.install(stream, full, exterior, (tex_full, tex_ext), artwork, seed)
+        report["decals"]["uids"] = decals.install(
+            stream,
+            full,
+            exterior,
+            (tex_full, tex_ext),
+            artwork,
+            seed,
+            trim_lods=(set(opts.lods.values()) | {opts.shadow_lod}, {opts.exterior_lod}),
+        )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
 
@@ -1086,6 +1100,7 @@ def convert(
                     lights_template=lights_template(stream, full) if opts.textures else None,
                     chase=chase,
                     vo3d_data=vo3d_data,
+                    native_trim_lods=exp_lods if opts.textures else frozenset(),
                 )
                 if dmg is not None:  # the shell's paint samples the decal atlas at UV1 too
                     dmg.interior_uv1(stream, interior)

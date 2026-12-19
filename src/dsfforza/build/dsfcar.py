@@ -102,6 +102,7 @@ CAPABILITIES = {
     "hud.fonts",
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
+    "archive.trim_shaders_v1",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -545,6 +546,7 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
     - Active lamp-optics GPCH UIDs (0xF024A011..13, 0xF024A034..39) require
       `archive.lamp_shaders_v4` in `manifest.requires`.
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
+    - Native exterior trim colour passes require `archive.trim_shaders_v1`.
     """
     from dsfforza.convert import decal_shaders, lamp_shaders
 
@@ -563,6 +565,12 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
         and (not isinstance(requires, list) or decal_shaders.CAPABILITY not in requires)
     ):
         out.append(f"{CAR}: uses decal GPCH shaders but manifest.requires lacks 'archive.decal_shaders_v1'")
+    if (
+        requires is not None
+        and uids.intersection(decal_shaders.TRIM_UIDS.values())
+        and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
+    ):
+        out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
     if requires is not None and (uids & lamp_shaders.LAMP_GPCH_UIDS):
         req = set(requires) if isinstance(requires, list) else set()
         if "archive.lamp_shaders_v4" not in req:
@@ -586,6 +594,8 @@ def shader_requirements(car_sp: bytes) -> list[str]:
         requires.append("archive.lamp_shaders_v4")
     if uids.intersection(decal_shaders.UIDS.values()):
         requires.append(decal_shaders.CAPABILITY)
+    if uids.intersection(decal_shaders.TRIM_UIDS.values()):
+        requires.append(decal_shaders.TRIM_CAPABILITY)
     return requires
 
 

@@ -1120,6 +1120,8 @@ class _Materials:
         from dsfforza.convert import dsf_materials
         from dsfforza.convert import forza_materials as fm
 
+        self.trim_settings = {}
+        self.trim_root = None
         self.paint_trims = paint_trims
         self.atlases = _Atlases(folder, lod0)
         self.settings = _settings(folder)
@@ -1162,6 +1164,12 @@ class _Materials:
         if sm.role == fm.SKIP or sm.kind == "none":
             return None, sm.role, sm.family
         tech = sm.technique
+        if not wheel and tech.lower() in self.trim_settings:
+            key = ("trim", tech.lower())
+            if key not in self.index:
+                self.index[key] = len(self.materials)
+                self.materials.append(self._trim(tech.lower()))
+            return self.index[key], sm.role, sm.family
         if is_window(section.name, tech):
             key = ("window",)
             if key not in self.index:
@@ -1190,6 +1198,31 @@ class _Materials:
             self.index[key] = len(self.materials)
             self.materials.append(self._make(tech, sm, swatch, flat, wheel))
         return self.index[key], sm.role, sm.family
+
+    def _trim(self, t):
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert import trims
+
+        surface = trims.surface(t, self.trim_settings[t])
+        tex = None
+        if t in trims.SHARED:
+            w, h, data = fm._decoded(self.trim_root / trims.SHARED[t])
+            tex = np.frombuffer(data, np.uint8).reshape(h, w, 4).astype(np.float32) / 255
+        elif t in trims.RGB:
+            tex = self.atlases.get(fm.NODAMAGE)
+        m = cr.Material(
+            "textured",
+            tex,
+            np.zeros(3),
+            program="forza_trim",
+            name=t,
+            trim=surface,
+            pwl=True,
+            alpha_test=t in trims.CLIPPED,
+        )
+        if t in trims.CARBON:
+            m.weave = trims.normal_image(self.trim_root / trims.NORMAL).astype(np.float32) / 255
+        return m
 
     def _make(self, tech: str, sm, swatch, flat: bool, wheel: bool) -> cr.Material:
         from dsfforza.convert import forza_materials as fm
@@ -1319,6 +1352,24 @@ def _build_body_lamp_table(out: list, materials: list[cr.Material]) -> tuple[lis
     return lamp, lamp_infos
 
 
+def _trim_attributes(mat, uv, section, sub, fibres, index):
+    if mat.trim is not None:
+        uv *= mat.trim.scale
+    if mat.weave is not None:
+        pool = section.vertices_for(sub)
+        q = pool.quaternions.astype(float)
+        length = np.linalg.norm(q, axis=1, keepdims=True)
+        q /= np.where(length == 0, 1, length)
+        x, y, z, w = q.T
+        axis = np.column_stack((-2 * (x * z + y * w), 2 * (y * z - x * w), 2 * (x * x + y * y) - 1))
+        fibres[index] = axis[sub.triangles()].astype(np.float32)
+
+
+def _add_fibres(scene, fibres, parts):
+    if fibres:
+        scene.fibre = np.concatenate([fibres[i] if i in fibres else np.zeros_like(p[0]) for i, p in enumerate(parts)])
+
+
 def body_scene(
     folder: Path,
     media: str,
@@ -1341,7 +1392,12 @@ def body_scene(
 
     car = load_car(Path(folder), media)
     place = _placement(placement)
+    from dsfforza.convert import trims
+
     mats = _Materials(Path(folder), paint, fm4=car.game == "FM4")
+    mats.trim_settings = trims.settings(Path(folder))
+    mats.trim_root = Path(folder).parent / trims.FOLDER
+    fibres = {}
     plan = (
         lights.LampPlan.build(
             car.body,
@@ -1367,6 +1423,7 @@ def body_scene(
             pos, nrm, uv, ao = _triangles(section, sub, place.point, place.normal)
             if not len(pos):
                 continue
+            _trim_attributes(mats.materials[m], uv, section, sub, fibres, len(parts))
             lamp_type = None
             if plan is not None:
                 lamp_type = np.zeros((len(pos), 2), np.int32)  # (type byte, colour byte) per triangle
@@ -1408,6 +1465,7 @@ def body_scene(
         lamp_infos,
         np.concatenate([o[5] for o in out]),
     )
+    _add_fibres(scene, fibres, parts)
     fs = ForzaScene(scene, origins, lod, {"mid_z": mid_z, "game": car.game, "lamp_settings": mats.lamp_settings})
     if hubs:
         fs = join(fs, wheel_scene(car, folder, placement, lod, paint, hubs))

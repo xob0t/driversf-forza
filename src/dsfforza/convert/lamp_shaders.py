@@ -96,6 +96,7 @@ SHADER_UIDS: dict[str, bytes] = {
 }
 LAMP_GPCH_UIDS = frozenset(SHADER_UIDS.values())
 SHADER_UIDS.update(decal_shaders.UIDS)
+SHADER_UIDS.update(decal_shaders.TRIM_UIDS)
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
 
 # Retired GPCH UIDs (v1 0xF024A001..05, v2 LampCover 0xF024A014..15, v3 LampCover 0xF024A024..25);
