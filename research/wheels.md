@@ -543,6 +543,17 @@ The retained cars have 2/16/4/8 caliper submodels per body at both LODs (Mini,
 F430, Countach, 575). Each draw belongs to exactly one upright. The Countach's
 second chassis has its own four IDs with identical SBBH bytes after the UID.
 
+The repeat against the integrated cabin recovery code (`out/calipers/recheck-before`
+and `recheck-after`) kept the same 14 parts. All six omitted cars had byte-identical
+worker chunks and package vehicle data. The Countach differed from the VM1 car only
+in 22 SPSR paint parameters. In a separate VIP_Viper_13 build the calipers would
+have reduced the whole cabin to a chase ring, so the converter omitted them.
+The source material check counted 8,024 caliper triangles and 72 badge triangles
+in total, with 18 badge triangles per corner. On a test MACO template,
+both colour and depth checks passed for the full and exterior materials, with
+the source PaintScale of 0.25 and badge alpha clip of 0.5. The badge has no
+in-game confirmation.
+
 ### The hub and disc boundary (#524)
 
 Confirmed-static on both left axles of 721 cars including DLC. Of 1,442 slots, 12 lack a
