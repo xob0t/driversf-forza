@@ -136,6 +136,23 @@ class TrimTests(unittest.TestCase):
         np.testing.assert_allclose(shade((1, 1, 0, 0)), [0, 0.1])
         np.testing.assert_allclose(shade((0, 0, 1, 0)), [0, 0])
 
+    def test_per_entry_trim_uids_keep_aliases_and_shadow(self):
+        surface = trims.Surface(-1.0, *[(0.0,) * 4] * 4, 0.0, 1.0)
+        plan = decals.Plan()
+        for i, (name, lod) in enumerate(
+            [("frame", 1), ("frame.coarse", 3), ("bottom", 4), ("misc", 1), ("misc", 3), ("wheel_emblem", 2)]
+        ):
+            plan.routes[i] = decals.Route(name, np.empty(0), np.empty(0), lod=lod)
+            plan.materials[name] = ("same_map", None if name == "wheel_emblem" else surface)
+        for lods, expected, routes in [
+            ({1}, [0, 3, 4], {0, 3, 4, 5}),
+            ({3, 4}, [1, 2, 3, 4], {1, 2, 3, 4, 5}),
+            ({1, 3, 4}, list(range(5)), set(range(6))),
+        ]:
+            selected, materials = plan.for_lods(lods)
+            self.assertEqual(set(selected), routes)
+            self.assertEqual([i for i, *_ in materials], expected)
+
     def test_coarse_wrapping_cannot_shrink_engine_chart(self):
         # One distant vent crosses the whole atlas. Keep the close UV derivatives
         # exactly, preserving the original frame alpha separately from RGB trim.

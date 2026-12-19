@@ -550,7 +550,15 @@ def convert(
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
         artwork = decals.plan(car.folder, car.body, lods, wheels)
         report["decals"] = artwork.report()
-        report["decals"]["uids"] = decals.install(stream, full, exterior, (tex_full, tex_ext), artwork, seed)
+        report["decals"]["uids"] = decals.install(
+            stream,
+            full,
+            exterior,
+            (tex_full, tex_ext),
+            artwork,
+            seed,
+            trim_lods=(set(opts.lods.values()) | {opts.shadow_lod}, {opts.exterior_lod}),
+        )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
 

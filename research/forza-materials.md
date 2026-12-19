@@ -435,7 +435,7 @@ microcode:
     Cougar Eliminator's `misc` 0.2, the Veyron's `misc` 0.15). Applied in linear light
     (`fm.scale_texels`, `fm.scaled_family` `<technique>@<scale>`); the base fetch's gamma (the
     shaders square the cube map but not `tf0`, and write `sqrt`) is set by the runtime fetch
-    constant. The later PWL decode is in `forza-decal-re.md` ?3.
+    constant. The later PWL decode is in `forza-decal-re.md` section 3.
   - `black` VS 0x15734 supplies hemispherical lighting. PS 0x8adf4 multiplies it by
     c157 `BlackColor`, lerps to fog and takes the square root. `black_glass` PS 0x956e8
     squares the cube sample (tf1 or tf2), computes Phong with c156/c157/c159 and
@@ -465,7 +465,7 @@ The offsets below are in each game's `media/shaders/cars/shaders_v16.fxobj`.
   multiply the result by CarbonFiberScale (FH1 c159, FM4 c130).
 * The carbin's signed shorts at vertex +16 are a quaternion. With identity
   part rotation, (1,2,3,4) normalized gives oT1, oT5, oT6 equal to
-  (2,?5,14), (11,10,2), (?10,10,5) divided by 15. Restoring carbin Y/Z
+  (2,-5,14), (11,10,2), (-10,10,5) divided by 15. Restoring carbin Y/Z
   order gives the normal N, tangent T and B = cross(T,N). Apply the body
   placement rotation to both N and T. Store T's angle in the polar/azimuthal
   basis of N in the fourth half of semantic 12 (+30). The vertex shader
@@ -473,23 +473,23 @@ The offsets below are in each game's `media/shaders/cars/shaders_v16.fxobj`.
   Damage still writes the three crush coordinates, normal deltas and UV1.
   Reconstructing B from the interpolated T and N saves an interpolator
   and can differ on curved triangles from interpolating all three axes.
-* Shared.zip textures.xml binds tf1 CarbonFiberDiffuseSampler to the 64?
-  BC3 carbonFiber.xds and tf2 CarbonFiberSampler to the 128? DXN
+* Shared.zip textures.xml binds tf1 CarbonFiberDiffuseSampler to the 64 x 64
+  BC3 carbonFiber.xds and tf2 CarbonFiberSampler to the 128 x 128 DXN
   carbonFiberNormal.xds with bias enabled. The first map has 2,048 texels
   on each side of half alpha. Its RGB is unused. Copy the two BC4 normal
   planes into linear BC3 alpha and green, preserving the X blocks exactly
   at mip zero. Y takes the green channel's quantization. Both fetches use
   CarbonFiberMipBias. No cockpit light or baked weave enters the maps.
-* FH1 PS clauses 14?19 and FM4 20?25 select B when tf1.a < 0.5, otherwise
+* FH1 PS clauses 14-19 and FM4 20-25 select B when tf1.a < 0.5, otherwise
   T. Let E point to the eye, (x,y) be the signed tf2 sample and A,C the
   two linear CarbonFiberDiffuseColor values. The directional diffuse
   colour is `lerp(A,C,saturate(0.5+0.5*dot(E,strand)))`. Ambient uses A.
   The directional diffuse and Phong normal is
   `normalize(N*sqrt(saturate(1-x*x-y*y))-T*x+B*y)`. Specular uses
   CarbonFiberSpecularColor2 and CarbonFiberSpecularPower2. Reflection uses
-  the original normal, Schlick F0 = ((index?1)/(index+1))?, fifth power
+  the original normal, Schlick F0 = ((index-1)/(index+1))^2, fifth power
   and FresnelScalar. The environment, shadow and damage terms come from DSF.
-* Normal.xml supplies scale 1.5, bias ?0.2, greys 0.05 and 0.10,
+* Normal.xml supplies scale 1.5, bias -0.2, greys 0.05 and 0.10,
   specular grey 0.25 at power 12 and index/scalar 1.950001/0.15.
   The Sesto Elemento supplies scale 1.25, grey 0.19 on both strands of
   the first material and zero on both of the second, specular grey 0.45
@@ -499,7 +499,7 @@ The offsets below are in each game's `media/shaders/cars/shaders_v16.fxobj`.
 * Numeric check with N=X, T=Y, B=Z, E=(0.8,0.6,0), A=0.1 and C=0.5
   linear, unit light along X and no ambient, specular, fog or reflection.
   Squaring oC0 gives 0.30/0.42 for the two threads at (0,0), and
-  0.25980762/0.36373067 at (0.3,?0.4). The replay also tests the alpha
+  0.25980762/0.36373067 at (0.3,-0.4). The replay also tests the alpha
   boundary, off-axis lights and a nonzero highlight. All 216 cases pass.
 * `carbon_fiber_aniso` has another program (PS 0x9b478 / 0x236d4),
   an additional CarbonFiberAnisoUVScale and reads tf2.zw. The two-plane
@@ -508,15 +508,15 @@ The offsets below are in each game's `media/shaders/cars/shaders_v16.fxobj`.
 
 ### Ordinary surfaces and grilles
 
-The sampler and alpha table under ?Forza's trim shaders? above gives the
+The sampler and alpha table under **Forza's trim shaders** above gives the
 program offsets. For `misc`, `plastic{,2}` and `matte{,_colors,_colors2}`
 use nodamage RGB times PaintScale, ignoring alpha. For `frame` keep RGBA
-and use the default pristine path RGB ? alpha ? PristinePaintScale. The
+and use the default pristine path RGB * alpha * PristinePaintScale. The
 premultiplied/stock race boolean overrides are still unresolved. Apply
-the PWL conversion in `forza-decal-re.md` ?3 before storing sRGB colour.
+the PWL conversion in `forza-decal-re.md` section 3 before storing sRGB colour.
 The `black` path uses only ambient and BlackColor, `black_glass` only
 specular and reflection, `bottom` BottomColor and `rubber_trim` DiffuseColor.
-The bumper frame and undercarriage have their own shared 512? BC1 maps.
+The bumper frame and undercarriage have their own shared 512 x 512 BC1 maps.
 The reflective programs are misc, frame, bottom, black_glass, undercarriage
 and carbon. The others have no environment term. The per-channel linear
 SpecularColor, amount and exponent stay separate from albedo. Breakable
@@ -525,7 +525,7 @@ glass, plates, mirrors, lamp optics, cockpit and chrome retain their routes.
 FH1 grille VS 0x5720c / 0x578a0 and FM4 0xe888 multiply the decompressed
 UV by the **signed** GrilleScale (c157 / c128). Recentring by a whole
 number of periods preserves the phase and derivatives in half UVs. The
-replay checks ?0.68 on both alpha techniques in both games. Shared.zip
+replay checks -0.68 on both alpha techniques in both games. Shared.zip
 binds grille1_alpha.xds and grille2_alpha.xds even for plain grille1/2.
 PS 0xd7ae0, 0xd803c, 0xd8598, 0xd8af4 / 0x391a0, 0x39888, 0x39f58, 0x3a640
 multiply RGB by linear GrilleColor. Only the alpha variants need coverage.
@@ -534,32 +534,41 @@ exact reversed-position counterpart. This cannot establish the source
 cull state. The engine bucket 0x29 blends fractional alpha with depth
 writes off. DSF uses the #797 binary clip at 0.5 in colour and depth,
 retaining vehicle culling. Fractional coverage and two-sided state remain
-open under #795. The Carrera GT uses 0.69, Venom GT ?0.68. The larger
+open under #795. The Carrera GT uses 0.69, Venom GT -0.68. The larger
 counts in the combined audit include other meshes such as cockpit glass.
 
 ### Engine pictures and storage
 
 For the body the texture is determined by the race technique. The
 `engine` technique itself already uses #797. The engine pictures in #315
-use `frame` on the body mesh. Give these native nodamage techniques their
+use `frame` on the body mesh of the Ford and both Lamborghinis.
+The Zonda R has separate `misc` charts on winga and exhausta. Give these native nodamage techniques their
 own source UVs even in the bay under a removable cover. Other hidden
 surfaces retain the existing DSF projection. Pack each technique's
 rectangles as block-aligned translations with real border texels, storing
 RGB-only maps as BC1 and frame as BC3. Include the translation in the
 vertex key. If the nearest LOD alone fits a smaller rectangle, keep it
 separate from the coarser levels. A single LOD3 left vent triangle on the
-Murci?lago spans 397 ? 513 texels, and a Zonda R LOD4 front bumper spans
+Murcielago spans 397 x 513 texels, and a Zonda R LOD4 front bumper spans
 more than three V tiles. Neither should shrink the nearer artwork.
 Only a failed serialized size check removes mips. Spend global tiles and
 duplicate coarse charts first, then use the existing largest-first rule.
 Restore levels that fit in the remaining space. Carbon and grille maps
 keep their original top level. The vehicle spool limits are unchanged.
 
+Each entry installs trim MACOs only for the body LODs it can draw.
+Kind 0 includes all damage masks and the shadow LOD. Kind 2 uses the
+selected exterior LOD, including retries with a different chase cabin.
+Resolve aliases by material key after packing and keep the original
+ordinal in the UID. All colour and depth passes belong to the same MACO.
+Textures remain shared from kind 0. `rebuild_drsp` writes the MDID from
+the resulting resource list after emitting every panel's submodels.
+
 ### Specular units
 
-#796 remains open. FH1 frame PS clauses 16?18 and plastic2 7?9 use
+#796 remains open. FH1 frame PS clauses 16-18 and plastic2 7-9 use
 `c42.w * SpecularAmount * linear(SpecularColor)` for the highlight,
-while carbon PS 17?18 uses c42.rgb. DSF ClearDay c5=(3,2.923,2.554)
+while carbon PS 17-18 uses c42.rgb. DSF ClearDay c5=(3,2.923,2.554)
 and c6=(40,39.125,30.194) (`paint-re.md`, measured constants). The
 channel ratios c5/c6 are 0.0750, 0.0747 and 0.0846. These are two
 different DSF lights with different directions. They give no absolute
@@ -578,7 +587,7 @@ Carbon fibre covers 260,121 triangles on 178 cars plus 972 second-material
 triangles on three of those cars. There are 180 distinct carbon cars at
 any race LOD, none with material 3. Alpha grilles cover 28 distinct cars
 at LOD1 and 30 at any race LOD. This is a planning survey, not a full
-roster build. The game caches its own Normal.xml and six texture inputs
+roster build. The converter caches the user-supplied Normal.xml and six texture inputs
 per disc family independently of the car extraction stamp. Packages with
 the two new colour programs (0xF024A050 and 0xF024A051) require
 `archive.trim_shaders_v1`. Clipped grilles also require the existing depth
@@ -760,7 +769,7 @@ Across all **722** cached main carbins and **718** cockpit carbins (`703` non-st
 3. **Custom effects:** Check per-car custom shaders against the shared effect tables above.
 4. **Trim artwork open items (#508).** The legacy classifier still serves missing
    media and unverified techniques. Visibility tests are shared with exposed geometry.
-   See ?Native exterior trims? for the race techniques that bypass these tests.
+   See **Native exterior trims** for the race techniques that bypass these tests.
 5. **Gloss limits:** On atlas regions DSF masks reflection by texel green (grille bars reflect more
    than gaps, unlike Forza); `GLOSS_SPECULAR_SCALE` / `GLOSS_REFLECTION_SCALE` were calibrated on
    5 cars by day.

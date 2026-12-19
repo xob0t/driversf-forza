@@ -94,6 +94,22 @@ class Plan:
     textures: dict[str, bytes] = field(default_factory=dict)
     materials: dict[str, tuple[str, Spec | trims.Surface]] = field(default_factory=dict)
 
+    def for_lods(self, lods):
+        """Select trim MACOs per entry. All passes share the same MACO, and
+        full includes the shadow LOD and every detachable panel. Retain the
+        global ordinal for UID assignment, including across .coarse aliases.
+        Wheel LOD selection is independent of body LODs, so leave the old
+        decal and wheel routes alone.
+        """
+        active = {r.name for r in self.routes.values() if r.lod in lods}
+        materials = [
+            (i, name, family, spec)
+            for i, (name, (family, spec)) in enumerate(self.materials.items())
+            if name in active or not isinstance(spec, trims.Surface)
+        ]
+        names = {name for _, name, _, _ in materials}
+        return {k: r for k, r in self.routes.items() if r.name in names}, materials
+
     def report(self):
         counts = dict.fromkeys(self.materials, 0)
         for r in self.routes.values():
@@ -380,7 +396,7 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
     return maco
 
 
-def install(stream, full, exterior, bindings, data, seed):
+def install(stream, full, exterior, bindings, data, seed, *, trim_lods):
     """One shared TEXC per source in kind 0. Both entries define their own MACOs."""
     from dsfforza.convert import dsf_materials as dm
 
@@ -397,8 +413,8 @@ def install(stream, full, exterior, bindings, data, seed):
         if binding is None:
             continue
         drsp = child(child(vehc, "MDXN"), "DRSP")
-        binding.decals = data.routes
-        for i, (name, (family, s)) in enumerate(data.materials.items()):
+        binding.decals, materials = data.for_lods(trim_lods[lod1])
+        for i, name, family, s in materials:
             key = uid(0x72 + lod1, i)
             maco = _maco(
                 stream,
