@@ -70,5 +70,17 @@
     "fxb_sha256": "da2de76af41ad11966d3c06ae86aacbc11ab8d61c81658dcd276672b444dddb5",
     "hlsl_sha256": "60de6ee83cd9894991d84254bc9d38bd9b12a8100a29c4aaa3f6a45e04db9783",
     "uid": "13a024f064000000"
+  },
+  "FORZA_Trim_Full": {
+    "bytes": 15596,
+    "fxb_sha256": "d89ebef5e827574b520a4248b3d4b5263ed61ab98e9ee82f517fb6895c48f2ab",
+    "hlsl_sha256": "497ccc0958e52989d2c930214133ef5486f2c584d3ff14789f28641abca8b245",
+    "uid": "50a024f064000000"
+  },
+  "FORZA_Trim_LOD1": {
+    "bytes": 20352,
+    "fxb_sha256": "786313372a447d25cb1e7dc6c7d2c23a66586b88daa1ff87f4d385d66f9a0504",
+    "hlsl_sha256": "4045de1bb5f38c7561367b783d67f7a43266a68a82aa2bb5b69f42219df0d10a",
+    "uid": "51a024f064000000"
   }
 }

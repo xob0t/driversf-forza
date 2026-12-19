@@ -126,6 +126,7 @@ class TestWebBundle(unittest.TestCase):
                     "hud.fonts",
                     "archive.lamp_shaders_v4",
                     "archive.decal_shaders_v1",
+                    "archive.trim_shaders_v1",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))

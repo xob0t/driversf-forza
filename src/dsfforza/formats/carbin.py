@@ -166,10 +166,11 @@ class _VertexPool:
     """Lazy Sequence[Vertex] backed by decoded numpy arrays so vectorized passes avoid
     allocating hundreds of thousands of Python Vertex objects unless actually indexed."""
 
-    __slots__ = ("_arrays", "_extra_arr", "_items", "_n", "_position_step", "_reads")
+    __slots__ = ("_arrays", "_extra_arr", "_items", "_n", "_position_step", "_reads", "quaternions")
     __hash__ = None
 
-    def __init__(self, items=None, arrays=None, *, extra_arr=None, position_step=None):
+    def __init__(self, items=None, arrays=None, *, extra_arr=None, position_step=None, quaternions=None):
+        self.quaternions = quaternions
         if items is not None:
             self._items: list[Vertex] | None = list(items)
             self._n = len(self._items)
@@ -189,6 +190,7 @@ class _VertexPool:
     def _invalidate(self) -> None:
         self._arrays = None
         self._extra_arr = None
+        self.quaternions = None
 
     def _materialize(self) -> list[Vertex]:
         items = self._items
@@ -294,10 +296,13 @@ class _VertexPool:
         return list(self._materialize())
 
     def __getstate__(self):
-        return (self._items, self._arrays, self._extra_arr, self._n)
+        return (self._items, self._arrays, self._extra_arr, self._n, self.quaternions)
 
     def __setstate__(self, state):
-        if isinstance(state, tuple) and len(state) == 4:
+        self.quaternions = None
+        if isinstance(state, tuple) and len(state) == 5:
+            self._items, self._arrays, self._extra_arr, self._n, self.quaternions = state
+        elif isinstance(state, tuple) and len(state) == 4:
             self._items, self._arrays, self._extra_arr, self._n = state
         elif isinstance(state, dict):
             # Legacy list-subclass pickles carry __dict__ with `_arrays` and populate items via append/extend.
@@ -560,7 +565,11 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
     )
     ao_arr = np.ascontiguousarray(extra_arr[:, 0]) if extra_arr is not None else None
     return _VertexPool(
-        None, (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr), extra_arr=extra_arr, position_step=tuple(pos_steps)
+        None,
+        (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr),
+        extra_arr=extra_arr,
+        position_step=tuple(pos_steps),
+        quaternions=rec["q"].copy(),
     )
 
 

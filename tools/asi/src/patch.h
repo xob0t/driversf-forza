@@ -135,5 +135,5 @@ void* alloc_exec(size_t n);
 //                     unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
 //                     (0xF024A036..0xF024A037), and translucent LampGlass (0xF024A038..0xF024A039)
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4 archive.decal_shaders_v1"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.trim_shaders_v1"
 extern const char dsf_capabilities[];

@@ -530,10 +530,13 @@ def convert(
             # DamagePlan can texture what a missing bonnet exposes like vanilla.
             import dataclasses
 
-            from dsfforza.convert import damage
+            from dsfforza.convert import damage, trims
 
             engine = damage.engine_placement(car.name, opts.gamedbs, car.folder)
-            body, exposed = damage.split_exposed(car.body, place, log=log, engine=engine, lods=set(exp_lods))
+            native_bay = trims.RGB & trims.settings(car.folder).keys() if opts.textures else ()
+            body, exposed = damage.split_exposed(
+                car.body, place, log=log, engine=engine, lods=set(exp_lods), native_bay=native_bay
+            )
             car = dataclasses.replace(car, body=body)
             exposed_rep = exposed
             report["exposed"] = exposed_rep

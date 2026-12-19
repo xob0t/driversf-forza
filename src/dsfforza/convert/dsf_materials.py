@@ -3762,6 +3762,9 @@ class Binding:
 
     def sub_uv_batch(self, section, sub, k_arr, raw_uv0):
         if route := self.decals.get(id(sub)):
+            if route.regions is not None:
+                offsets, tag_ids = np.unique(route.regions[k_arr], axis=0, return_inverse=True)
+                return None, route.uv[k_arr], tag_ids.reshape(-1), list(map(tuple, offsets))
             return None, route.uv[k_arr], None, (None,)
         return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
 

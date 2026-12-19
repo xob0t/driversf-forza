@@ -1713,7 +1713,7 @@ class DamagePlan:
             cache[key] = hit
 
     _UNPACK_3H = struct.Struct("<3h").unpack_from
-    _PACK_4E = struct.Struct("<4e").pack_into
+    _PACK_3E = struct.Struct("<3e").pack_into
     _PACK_2E = struct.Struct("<2e").pack_into
 
     def _prefetch(self, builder, subs, pair, f: HostField) -> list:
@@ -1778,7 +1778,7 @@ class DamagePlan:
         disp_cache = self.__dict__.setdefault("_disp_cache", {})
         uv1_cache = self.__dict__.setdefault("_uv1_cache", {})
         fid = id(f)
-        pack_4e = self._PACK_4E
+        pack_3e = self._PACK_3E
         pack_2e = self._PACK_2E
         for sub, item in zip(subs, parsed, strict=True):
             if item is None:
@@ -1822,7 +1822,7 @@ class DamagePlan:
                 dmg_list.append(q)
                 buf[at + o9] = b0_bnd
                 buf[at + o9 + 1] = b1_bnd
-                pack_4e(buf, at + o12, q[0], q[1], q[2], 1.0)
+                pack_3e(buf, at + o12, *q)  # Preserve s12.w (carbon tangent angle, otherwise 1).
                 if do_uv1:
                     uv_key = (
                         (fid, pair, material, p, False, nrm, None, True)

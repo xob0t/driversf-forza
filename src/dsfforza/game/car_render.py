@@ -168,6 +168,8 @@ class Material:
     program: str = ""  # what draws it, for the reports: a DSF material class or a Forza role
     name: str = ""  # the DSF material's name or the Forza technique
     uid: bytes = b""  # the DSF material's UID
+    trim: object | None = None  # trims.Surface, from the MACO or source settings
+    weave: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +273,8 @@ class Scene:
     info: dict | None = None  # what load_scene read: hubs, entry kinds, paint
     trans_order: np.ndarray | None = None  # (T,) int32: MODL extra=0x7 draw order (0..T-1), -1 none
 
+    fibre: np.ndarray | None = None  # (T,3,3), oT5 at each carbon corner
+
     @property
     def glass(self) -> np.ndarray:
         kinds = np.array([m.kind == "glass" for m in self.materials])
@@ -300,6 +304,7 @@ class Scene:
             cut(self.tag),
             self.info,
             cut(self.trans_order),
+            cut(self.fibre),
         )
 
     @staticmethod
@@ -336,6 +341,9 @@ class Scene:
             np.concatenate(cols[7]),
             scenes[0].info if scenes else None,
             np.concatenate(cols[8]) if has_order else None,
+            np.concatenate([s.fibre if s.fibre is not None else np.zeros_like(s.pos) for s in scenes])
+            if any(s.fibre is not None for s in scenes)
+            else None,
         )
 
 
@@ -434,7 +442,7 @@ def _quat_matrix(q) -> np.ndarray:
     )
 
 
-def _submodel_triangles(mesh, sub, cache: dict):
+def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None):
     """(pos, nrm, uv, ao) per triangle corner of one submodel: (n, 3, ...)."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
     if vb.uid not in cache:
@@ -450,6 +458,13 @@ def _submodel_triangles(mesh, sub, cache: dict):
     ao = (p[:, 3] / 4096 if p.shape[1] > 3 else np.full(len(idx), 0.5, np.float32)).reshape(-1, 3)
     nrm = _decode_normals(el[5][idx]).reshape(-1, 3, 3) if 5 in el else None
     uv = el[8][idx, :2].reshape(-1, 3, 2) if 8 in el else np.zeros((len(idx) // 3, 3, 2), np.float32)
+    if fibre is not None:
+        # s12.w carries the angle about the panel normal in its spherical basis.
+        phi = (el[5][idx, 1] - 128) / 128 * math.pi
+        a = el[12][idx, 3:4]
+        axis = np.column_stack((np.cos(phi), np.zeros_like(phi), -np.sin(phi)))
+        polar = np.cross(axis, nrm.reshape(-1, 3))
+        fibre.append((polar * np.cos(a) + axis * np.sin(a)).reshape(-1, 3, 3))
     return pos, nrm, uv, ao
 
 
@@ -1017,6 +1032,7 @@ def _build_scene(
                     info["params"]
                     & {
                         "g_v4DecalMode",
+                        "g_v4TrimMode",
                         "g_v4LensFilterScale",
                         "g_v4LensFresnel",
                         "g_v4CoverGlassColor",
@@ -1068,6 +1084,12 @@ def _build_scene(
 
     materials: list[Material] = []
     mat_index: dict = {}
+
+    def weave_texture(info):
+        normal_uid = info["tex_uids"]["g_texWeaveMap"]
+        if normal_uid not in textures:
+            textures[normal_uid] = _decode_texture(stream, texc_entries[normal_uid])
+        return textures[normal_uid]
 
     def material(uid: bytes, inside: bool, wheel: bool) -> int:
         info = infos.get(uid) or shared_mats.get(uid) or {"path": ""}
@@ -1124,11 +1146,14 @@ def _build_scene(
                 emit_texture=emit_tex,
             )
             _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, physical=physical)
+            if m.trim and m.trim.mode[3]:
+                m.weave = weave_texture(info)
             materials.append(m)
         return mat_index[key]
 
     parts_pos, parts_nrm, parts_uv, parts_ao, parts_mat, parts_in, parts_lamp = [], [], [], [], [], [], []
     parts_wheel, parts_torder = [], []
+    fibres = {}
     lamps: list[LampInfo] = []
     lamp_index: dict[int, int] = {}
 
@@ -1204,9 +1229,12 @@ def _build_scene(
                     continue  # the exterior glass covers the cabin; needles are tiny
                 if wheel and _fades_in(mesh, sub, cache):
                     continue  # the speed-blur disc: drawn only as the wheel spins (#221)
-                pos, nrm, uvs, ao = _submodel_triangles(mesh, sub, cache)
-                s9 = _submodel_s9(mesh, sub, cache) if physical else None
                 m = material(sub.material, kind == 1, wheel)
+                fibre = [] if materials[m].weave is not None else None
+                pos, nrm, uvs, ao = _submodel_triangles(mesh, sub, cache, fibre=fibre)
+                if fibre:
+                    fibres[len(parts_pos)] = fibre[0]
+                s9 = _submodel_s9(mesh, sub, cache) if physical else None
                 if wheel:
                     for hub, q in on:
                         r = _quat_matrix(q)
@@ -1244,11 +1272,29 @@ def _build_scene(
             "lamp_by_byte": dict(lamp_index),
         },
         np.concatenate(parts_torder),
+        np.concatenate([fibres[i] if i in fibres else np.zeros_like(p) for i, p in enumerate(parts_pos)])
+        if fibres
+        else None,
     )
 
 
 def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, physical):
-    if "g_v4DecalMode" in info.get("vec4s", {}):
+    if "g_v4TrimMode" in info.get("vec4s", {}):
+        from dsfforza.convert import trims
+
+        v = info["vec4s"]
+        m.name, m.uid, m.program, m.kind = info["path"], uid, "trim", "textured"
+        m.trim = trims.Surface(
+            info["floats"]["g_fAlphaClip"],
+            v["g_v4TrimMode"],
+            v["g_v4TrimTint"],
+            v["g_v4TrimGloss"],
+            v["g_v4TrimThread"],
+            info["floats"]["g_fTrimReflection"],
+            1.0,
+        )
+        m.alpha_test = m.trim.clip >= 0
+    elif "g_v4DecalMode" in info.get("vec4s", {}):
         mode = info["vec4s"]["g_v4DecalMode"]
         tint = info["vec4s"]["g_v4DecalTint"]
         spec, power, f0, scalar = info["vec4s"]["g_v4DecalGloss"]
@@ -2045,6 +2091,7 @@ def _shade(
     lamp_rgb=None,
     *,
     forza_state=None,
+    fibres=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Linear colour of opaque surface points, and their Fresnel term. lamp (N,): each
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
@@ -2054,6 +2101,19 @@ def _shade(
     for m in np.unique(mats):
         sel = np.flatnonzero(mats == m)
         mat = scene.materials[m]
+        if mat.trim is not None:
+            out[sel], fres[sel] = _shade_trim(
+                mat,
+                view,
+                light,
+                n[sel],
+                uv[sel],
+                occlusion[sel],
+                ray[sel],
+                lighting,
+                fibres[sel] if mat.weave is not None else None,
+            )
+            continue
         if mat.forza_lamp is not None:
             from dsfforza.harness import forza_render as fr
 
@@ -2142,6 +2202,43 @@ def _decal_base(mat: Material, t, paint):
     tint = np.array(mat.ink_tint, np.float32)
     ink = _decal_rgb(mat, t) * mat.scale * (tint + alpha * (1 - tint))
     return ink * alpha + paint * mat.paint_scale * (1 - alpha) if mat.paint_blend else ink
+
+
+def _shade_trim(mat, view, light, nn, uv, occlusion, rr, lighting, fibre):
+    """Native exterior trim under the same offline light rig as the decals."""
+    s = mat.trim
+    sample = _sample(mat.texture, uv) if mat.texture is not None else None
+    base = np.broadcast_to(np.asarray(s.tint[:3], np.float32), nn.shape)
+    direct, bump = base, nn
+    if s.mode[0]:
+        base = base * _decal_rgb(mat, sample)
+        if s.mode[1]:
+            base *= sample[:, 3:4]
+        direct = base
+    if fibre is not None:
+        bitangent = np.cross(fibre, nn)
+        strand = np.where(sample[:, 3:4] < 0.5, bitangent, fibre)
+        weight = np.clip(0.5 - 0.5 * (rr * strand).sum(1, keepdims=True), 0, 1)
+        direct = base + (np.asarray(s.thread[:3]) - base) * weight
+        xy = _sample(mat.weave, uv)[:, [3, 1]] * 2 - 1
+        bump = (
+            nn * np.sqrt(np.maximum(0, 1 - (xy * xy).sum(1, keepdims=True))) - fibre * xy[:, :1] + bitangent * xy[:, 1:]
+        )
+        bump /= np.maximum(np.linalg.norm(bump, axis=1, keepdims=True), 1e-9)
+    occ = occlusion[:, None]
+    sky = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + nn[:, 1:2]) / 2) * occ * lighting.ambient
+    exposure = np.clip(occ * 1.6, 0, 1)
+    diffuse = np.maximum(bump @ light, 0)[:, None] * KEY_POWER * lighting.key * (1 - s.mode[2])
+    reflected = rr - 2 * (rr * bump).sum(1, keepdims=True) * bump
+    lobe = (
+        np.maximum(reflected @ light, 0) ** s.gloss[3] + SUN_POWER * np.maximum(reflected @ _sun(view), 0) ** s.gloss[3]
+    )
+    spec = lobe[:, None] * lighting.key * DSF_SPECULAR * np.asarray(s.gloss[:3])
+    lit = base * sky + direct * diffuse * exposure + spec * occ
+    ve = (rr * nn).sum(1, keepdims=True)
+    env = np.clip(_environment(rr - 2 * ve * nn) * lighting.env, 0, 1) * exposure
+    f = s.thread[3] + (1 - s.thread[3]) * np.clip(1 + ve, 0, 1) ** 5
+    return lit + np.clip(f * s.reflection, 0, 1) * (env - lit), f[:, 0]
 
 
 def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, lighting: Lighting):
@@ -2660,8 +2757,27 @@ def shade(
     if len(hit):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, hit, tri[hit])
         lamp = scene.lamp[tri[hit]] if scene.lamp is not None else None
+        fibres = None
+        if scene.fibre is not None:
+            fibres = np.zeros_like(n)
+            on = np.flatnonzero(np.array([m.weave is not None for m in scene.materials])[scene.mat[tri[hit]]])
+            ids = tri[hit[on]]
+            lam = _barycentrics(view, sx, sy, sw, hit[on], ids)
+            fibres[on] = np.einsum("ni,nij->nj", lam, scene.fibre[ids])
         c, _ = _shade(
-            scene, view, light, n, uv, ao, ray, scene.mat[tri[hit]], lighting, lamp, lamp_rgb, forza_state=forza_state
+            scene,
+            view,
+            light,
+            n,
+            uv,
+            ao,
+            ray,
+            scene.mat[tri[hit]],
+            lighting,
+            lamp,
+            lamp_rgb,
+            forza_state=forza_state,
+            fibres=fibres,
         )
         colour[hit] = c
         alpha[hit] = 1

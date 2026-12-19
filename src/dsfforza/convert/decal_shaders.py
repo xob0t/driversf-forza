@@ -9,6 +9,12 @@ from __future__ import annotations
 import struct
 
 CAPABILITY = "archive.decal_shaders_v1"
+TRIM_CAPABILITY = "archive.trim_shaders_v1"
+TRIM_FULL, TRIM_EXTERIOR = "FORZA_Trim_Full", "FORZA_Trim_LOD1"
+TRIM_UIDS = {
+    TRIM_FULL: struct.pack("<II", 0xF024A050, 100),
+    TRIM_EXTERIOR: struct.pack("<II", 0xF024A051, 100),
+}
 FULL = "FORZA_Decal_Full"
 EXTERIOR = "FORZA_Decal_LOD1"
 DEPTH = "FORZA_DecalDepth"
@@ -202,7 +208,9 @@ float wear(Pixel i, inout float3 A) {
     return mask*shift*(1-max(grit.w*g_vecDirtinessDecalControl.w,rust));
 }
 
-float4 mainPS(Pixel i) : COLOR0 {
+"""
+
+_DECAL_PS = """float4 mainPS(Pixel i) : COLOR0 {
     float4 t = tex2D(g_samDiffuseMap,i.uv.xy);
     clip(t.a - g_fAlphaClip);
     float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
@@ -239,18 +247,79 @@ float4 mainPS(Pixel i) : COLOR0 {
 """
 
 
+# Reconstruct the original fibre frame *before* interpolation, including panel
+# rotation. oT5 is the stored axis and oT6 = cross(oT5, N) in car coordinates.
+_TRIM_VERTEX = """
+    float4 angles = v.normal*6.28318548 - 3.14159274;
+    float2 a = angles.xy + o.damage.x*angles.zw;
+    float3 polar = float3(sin(a.y)*cos(a.x), -sin(a.x), cos(a.y)*cos(a.x));
+    float3 azimuth = float3(cos(a.y), 0, -sin(a.y));
+    float3 fibre = polar*cos(v.crushed.w) + azimuth*sin(v.crushed.w);
+    int j = (int)v.panel.x * 3;
+    o.fibre = float3(dot(g_PanelTransforms[j].xyz,fibre), dot(g_PanelTransforms[j+1].xyz,fibre),
+                     dot(g_PanelTransforms[j+2].xyz,fibre));
+"""
+
+_TRIM_PS = """
+float4 g_v4TrimMode, g_v4TrimTint, g_v4TrimGloss, g_v4TrimThread;
+float g_fTrimReflection;
+texture g_texWeaveMap;
+sampler2D g_samWeaveMap = sampler_state { Texture = <g_texWeaveMap>; };
+
+float4 mainPS(Pixel i) : COLOR0 {
+    float4 uv = float4(i.uv.xy,0,g_v4TrimTint.w);
+    float4 t = tex2Dbias(g_samDiffuseMap,uv);
+    clip(t.a - g_fAlphaClip);
+    float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
+    float3 A = g_v4TrimTint.rgb * lerp(1,t.rgb,g_v4TrimMode.x)*lerp(1,t.a,g_v4TrimMode.y);
+    float3 D = A, bump = N;
+    if (g_v4TrimMode.w > 0) {
+        float3 T = i.fibre, B = cross(T,i.normal.xyz);
+        float3 strand = t.a < 0.5 ? B : T;
+        D = lerp(A,g_v4TrimThread.rgb,saturate(0.5+0.5*dot(E,strand)));
+        float2 xy = tex2Dbias(g_samWeaveMap,uv).ag*2-1;
+        bump = normalize(i.normal.xyz*sqrt(saturate(1-dot(xy,xy))) - T*xy.x + B*xy.y);
+    }
+    float3 delta = D-A;
+    float surface = wear(i,A);
+    D = A + delta*surface;
+    float2 lm = tex2D(g_samLightMap,i.lmUV).xy;
+    float amb = (lm.x*0.4+0.6)*i.normal.w;
+    float dir = sunlight(i.world,saturate(2*lm.y))*(1+0.66*(i.normal.w-1));
+    float3 ambient = amb*(g_LightAmbVariationColBoundUpper.rgb -
+                          dot(N,g_LightAmbVariationDirection.xyz)*g_LightAmbVariationColBoundLower.rgb);
+    float3 direct = dir*max(0,dot(bump,-s_LightDirectionalDirection.xyz))*s_LightDirectionalColour.rgb;
+    float s = saturate(dot(E,reflect(s_LightSpecularDirection.xyz,bump)));
+    float3 specular = dir*s_LightSpecularColour.rgb*surface*g_v4TrimGloss.rgb*pow(s,g_v4TrimGloss.w);
+    float3 lit = A*ambient + D*direct*(1-g_v4TrimMode.z) + specular;
+    ENV_SAMPLE
+    float shadow = dot(g_vecShadowModifier.xyz,float3(dir,amb,1));
+    float F = saturate(g_fTrimReflection*lerp(g_v4TrimThread.w,1,pow(1-saturate(dot(N,E)),5)));
+    float3 rgb = lerp(lit,saturate(env)*shadow*surface,F);
+    rgb = lerp(rgb,s_FogColour.rgb,i.eye.w);
+    rgb = lerp(rgb,g_vec4FinalTintColour.rgb,g_vec4FinalTintColour.a);
+    return float4(clamp(rgb,0,6),1-i.zw.x/i.zw.y);
+}
+"""
+
+
 def sources(env_snippets):
     result = {DEPTH: _DEPTH}
-    for name in (FULL, EXTERIOR):
-        lod1 = name == EXTERIOR
+    for name in (FULL, EXTERIOR, TRIM_FULL, TRIM_EXTERIOR):
+        lod1 = name in (EXTERIOR, TRIM_EXTERIOR)
         decl, fields, vertex, sample = env_snippets(lod1=lod1)
         shadows = _PSSM if lod1 else "float sunlight(float3 world, float distant) { return distant; }\n"
+        if name in TRIM_UIDS:
+            fields += "float3 fibre : TEXCOORD9;\n"
+            vertex += _TRIM_VERTEX
+        pixel = _TRIM_PS if name in TRIM_UIDS else _DECAL_PS
         result[name] = (
             _COMMON
             + decl
             + shadows
             + (
-                _COLOUR.replace("ENV_FIELDS", fields)
+                (_COLOUR + pixel)
+                .replace("ENV_FIELDS", fields)
                 .replace("ENV_VERTEX", vertex)
                 .replace("ENV_SAMPLE", sample)
                 .replace("PAINT_FRESNEL", "pow(edge,g_hCustomFresnelPower)" if lod1 else "edge")
@@ -263,6 +332,8 @@ def sources(env_snippets):
 def _parameters(name):
     from dsfforza.convert import lamp_shaders as ls
 
+    trim = name in TRIM_UIDS
+    lod1 = name in (EXTERIOR, TRIM_EXTERIOR)
     rec = ls._gppm_rec
     params = [
         rec("g_PanelTransforms", 6, vals_u=(0, 96, 0, 0)),
@@ -293,9 +364,11 @@ def _parameters(name):
                 "g_vec3TintColour3MinusTintColour2",
                 "g_vecDirtinessDecalControl",
                 "g_vecShadowModifier",
-                "g_v4DecalMode",
-                "g_v4DecalGloss",
-                "g_v4DecalTint",
+                *(
+                    ("g_v4TrimMode", "g_v4TrimGloss", "g_v4TrimTint", "g_v4TrimThread")
+                    if trim
+                    else ("g_v4DecalMode", "g_v4DecalGloss", "g_v4DecalTint")
+                ),
             )
         )
         # GPCH 29 GPPM defaults. Vehicle palette and world parameters override them at draw.
@@ -314,7 +387,7 @@ def _parameters(name):
                 ("g_hCustomReflectionAmount", 1),
                 ("g_hSecondSpecularIntensity", 1),
                 ("g_hSecondSpecularPower", 3),
-                ("g_hCubemapLuminanceBoost", 1 if name == EXTERIOR else 1.2),
+                ("g_hCubemapLuminanceBoost", 1 if lod1 else 1.2),
                 ("g_fresnelbias", 0.07),
                 ("g_OneMinusFresnelbias", 0.93),
                 ("g_fresnelpower", 1.7),
@@ -322,7 +395,10 @@ def _parameters(name):
             )
         )
         textures.update({t: "sam" + t for t in ("LightMap", "DecalNormalMap", "DirtinessDecalMap")})
-        if name == EXTERIOR:
+        if trim:
+            params.append(rec("g_fTrimReflection", 1))
+            textures["WeaveMap"] = "samWeaveMap"
+        if lod1:
             columns = ["g_WorldToView", "g_mtxWorldToTexture_0", "g_mtxWorldToLightView_0"]
             textures.update(SphericalEnvMap="samSphericalEnvMap", PSSM="sPSSM")
             params.extend(
@@ -380,5 +456,5 @@ def gpchs(shaders_dir):
                 struct.unpack_from("<I", uid)[0],
             ),
         )
-        for name, uid in UIDS.items()
+        for name, uid in (UIDS | TRIM_UIDS).items()
     }

@@ -201,6 +201,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "hud.fonts",
         "archive.lamp_shaders_v4",
         "archive.decal_shaders_v1",
+        "archive.trim_shaders_v1",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   const asiFile = await gameSource.getFile(asiPath);

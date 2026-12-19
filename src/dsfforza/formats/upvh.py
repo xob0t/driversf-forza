@@ -924,17 +924,29 @@ def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int, b
 
 def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
     from dsfforza.convert import decal_shaders as fx
-    from dsfforza.convert import decals, dsf_materials
+    from dsfforza.convert import decals, dsf_materials, trims
     from dsfforza.convert import lamp_shaders as ls
 
     tech = name.removeprefix(decals.PREFIX).split(".")[0]
-    clipped = tech in decals.CUTOUT | decals.WHEEL
-    colour = fx.UIDS[fx.EXTERIOR if kind == 2 else fx.FULL]
+    clipped = tech in decals.CUTOUT | decals.WHEEL | trims.CLIPPED
+    if tech in trims.TECHNIQUES:
+        colour = fx.TRIM_UIDS[fx.TRIM_EXTERIOR if kind == 2 else fx.TRIM_FULL]
+        required = {
+            "g_v4TrimMode",
+            "g_v4TrimTint",
+            "g_v4TrimGloss",
+            "g_v4TrimThread",
+            "g_fTrimReflection",
+            "g_texWeaveMap",
+        }
+    else:
+        colour = fx.UIDS[fx.EXTERIOR if kind == 2 else fx.FULL]
+        required = {"g_v4DecalMode", "g_v4DecalTint", "g_v4DecalGloss"}
     expected = dict.fromkeys(ls.COLOUR_PASSES, colour)
     if clipped:
         expected.update(dict.fromkeys((fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH), fx.UIDS[fx.DEPTH]))
     missing, bad = [], []
-    textures = set()
+    textures, normals = set(), set()
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
@@ -952,15 +964,19 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
             for p in (dsf_materials.parse_marp(leaf_bytes(stream, e)),)
         }
         textures.add(params.get("g_texDiffuseMap"))
+        if uid == colour and tech in trims.CARBON:
+            normals.add(params.get("g_texWeaveMap"))
         damage = pass_id in ls.DAMAGED_COLOUR_PASSES or pass_id == fx.DAMAGED_DEPTH
         if (
             uid != expected.pop(pass_id)
             or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", 0.5 if clipped else -1)
             or params.get("g_fDamageEnabled", b"")[:4] != struct.pack("<f", float(damage))
-            or (uid == colour and not {"g_v4DecalMode", "g_v4DecalTint", "g_v4DecalGloss"} <= params.keys())
+            or (uid == colour and not required <= params.keys())
             or any(k.startswith("rs_") for k in params)
         ):
             bad.append(f"kind {kind} {name} pass {pass_id:#x}: decal program, parameters or states")
+    if tech in trims.CARBON and (len(normals) != 1 or None in normals or normals & textures):
+        bad.append(f"kind {kind} {name}: missing or inconsistent carbon normal map")
     if expected or None in textures or len(textures) != 1:
         bad.append(f"kind {kind} {name}: missing passes or inconsistent textures")
     return missing, bad

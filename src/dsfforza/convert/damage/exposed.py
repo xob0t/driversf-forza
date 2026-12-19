@@ -431,7 +431,7 @@ def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES) -> list:
 
 
 def split_exposed(
-    body, place, log=None, engine: str | None = None, visible: bool = True, lods=None
+    body, place, log=None, engine: str | None = None, visible: bool = True, lods=None, *, native_bay=()
 ) -> tuple[list, dict]:
     """Split the trim subsections of `body` that a missing bonnet, boot lid or
     bumper exposes into their own subsections, one per EXPOSED_MAP tag (inner
@@ -526,6 +526,10 @@ def split_exposed(
                     v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1).tolist()
                     votes = zone_votes(maps, sub.lod, v_tris, zones)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
+                        if kind == "bay" and sub.material.lower() in native_bay:
+                            # The original engine artwork owns UV0, including behind glass.
+                            # Damage still writes the host decal UV1 and crush positions.
+                            continue
                         if kind is not None:
                             tags[ti] = _axis_tag(kind, nrm_list[ti])
             if any(tags):

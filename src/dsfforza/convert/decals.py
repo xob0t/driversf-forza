@@ -10,6 +10,7 @@ import numpy as np
 from dsfforza.convert import decal_shaders as fx
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import lamp_shaders as ls
+from dsfforza.convert import trims
 from dsfforza.formats import carbin, dds, xds
 from dsfforza.formats.chnk import child, leaf_bytes
 
@@ -82,13 +83,16 @@ class Route:
     name: str
     uv: np.ndarray
     selected: np.ndarray
+    origin: tuple | None = None
+    lod: int = 0
+    regions: np.ndarray | None = None
 
 
 @dataclass
 class Plan:
     routes: dict[int, Route] = field(default_factory=dict)
     textures: dict[str, bytes] = field(default_factory=dict)
-    materials: dict[str, tuple[str, Spec]] = field(default_factory=dict)
+    materials: dict[str, tuple[str, Spec | trims.Surface]] = field(default_factory=dict)
 
     def report(self):
         counts = dict.fromkeys(self.materials, 0)
@@ -126,7 +130,7 @@ def _layout(uv, w, h):
     return None
 
 
-def pack(path, image, routes):
+def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
     """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
     h, w = image.shape[:2]
     uv = np.concatenate([r.uv[r.selected] for r in routes])
@@ -140,7 +144,7 @@ def pack(path, image, routes):
         image = image[y[:, None], x]
         w, h = width, height
         layout = None
-    else:
+    elif not repeat and layout is None:
         layout = _layout(uv, w, h)
     if layout is None:
         width, height, rects = w, h, [((0, 0), (w, h), (0, 0))]
@@ -149,6 +153,11 @@ def pack(path, image, routes):
         start = 0
         for r in routes:
             end = start + int(r.selected.sum())
+            if r.name.split(".")[0] in trims.RGB:
+                # XY-cut may give two triangles sharing one vertex different
+                # translations. Include the translation in the vertex key.
+                offsets = mapped[start:end, 0] * (width, height) - uv[start:end, 0] * (w, h)
+                r.regions = np.rint(offsets).astype(np.int32)
             r.uv[r.selected] = mapped[start:end]
             start = end
     rgba = np.zeros((height, width, 4), np.uint8)
@@ -157,10 +166,12 @@ def pack(path, image, routes):
     for (x, y), (dx, dy), (u, v) in rects:
         rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
     rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
-    data = bytearray(dds.dds_file(rgba.tobytes(), width, height))
+    # BC1 shared sheets (bumper frame and undercarriage) have no alpha input.
+    fourcc = b"DXT1" if opaque or (repeat and fmt == b"DXT1") else b"DXT5"
+    data = bytearray(dds.dds_file(rgba.tobytes(), width, height, fourcc=fourcc))
     # DDS dwCaps 0x8000 selects the sRGB read, as on DSF's shared paint.
     struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
-    if src is not None:
+    if src is not None and not opaque:
         dst = np.frombuffer(data, np.uint8, width * height, 128).reshape(height // 4, width // 4, 16)
         for (x, y), (dx, dy), (u, v) in rects:
             dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
@@ -179,17 +190,93 @@ def prepare_body(car, lods):
     from dsfforza.convert import cutout, trim_art
 
     atlases = fm.AtlasCache(car.folder)
-    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT)
-    body, art = trim_art.split_trim_art(body, atlases, lods=lods, native=TRIMS | CUTOUT)
+    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT | trims.CLIPPED)
+    body, art = trim_art.split_trim_art(
+        body, atlases, lods=lods, native=TRIMS | CUTOUT | trims.settings(car.folder).keys()
+    )
     return body, cut, art
+
+
+def _eligible(section, sub, tech, native):
+    if tech in native and getattr(sub, "exposed_uv", None) is not None:
+        return False  # The existing DSF engine-bay projection owns UV0 here.
+    if tech in trims.CARBON and getattr(section.vertices_for(sub), "quaternions", None) is None:
+        return False
+    return len(carbin.sub_tri_array(sub)) > 0
+
+
+def _trim_maps(group, w, h):
+    """Keep lower LOD outliers from expanding the nearest LOD's source footprint."""
+    layout = _layout(np.concatenate([r.uv for r in group]), w, h)
+    first = min(r.lod for r in group)
+    near = [r for r in group if r.lod == first]
+    if len(near) != len(group):
+        detail = _layout(np.concatenate([r.uv for r in near]), w, h)
+        if detail and (not layout or detail[0] * detail[1] < layout[0] * layout[1]):
+            far = [r for r in group if r.lod != first]
+            yield "", near, detail
+            yield ".coarse", far, _layout(np.concatenate([r.uv for r in far]), w, h)
+            return
+    yield "", group, layout
+
+
+def _pack_body(result, folder, image, routes):
+    """Pack the race RGB charts separately from the livery and cabin (#315).
+
+    Frame can share the original sheet if it wraps or cannot be
+    reduced. Each cropped map is a texel translation with real neighbours
+    around every rectangle. Only frame needs the source alpha.
+    """
+    path = fm.texture_path(folder, fm.NODAMAGE)
+    h, w = image.shape[:2]
+    shared = []
+    groups = {}
+    for r in routes:
+        if r.name in trims.RGB:
+            groups.setdefault(r.name, []).append(r)
+        else:
+            shared.append(r)
+    for name, group in groups.items():
+        for suffix, parts, layout in _trim_maps(group, w, h):
+            key = name + suffix
+            for r in parts:
+                r.name = key
+            family = "trim_" + key
+            if layout is None and name == "frame":
+                shared.extend(parts)
+                family = fm.NODAMAGE
+            else:
+                result.textures[family] = pack(path, image, parts, layout=layout, opaque=name != "frame")
+            result.materials[key] = (family, result.materials[name][1])
+    if shared:
+        result.textures[fm.NODAMAGE] = pack(path, image, shared)
+
+
+def _pack_family(result, folder, family, groups, image, routes):
+    if not routes:
+        return
+    if family == fm.NODAMAGE:
+        _pack_body(result, folder, image, routes)
+    elif family == "solid":
+        result.textures[family] = dds.dds_file(bytes([255]) * 64, 4, 4)
+    else:
+        path = folder.parent / trims.FOLDER / family if family in groups else fm.texture_path(folder, family)
+        result.textures[family] = pack(path, image, routes, repeat=family in groups)
 
 
 def plan(folder, sections, lods, wheels, *, encode=True):
     result = Plan()
     atlases = fm.AtlasCache(folder)
     body_settings = fm.shader_settings(folder)
+    native = trims.settings(folder)
+    root = folder.parent / trims.FOLDER
+    groups = {}
+    for tech in native.keys() - trims.RGB:
+        groups.setdefault(trims.SHARED.get(tech, "solid"), set()).add(tech)
+    body_techs = (EXTERIOR - {"badge2"}) | (trims.RGB & native.keys())
     for family, parts, levels, techniques, settings in (
-        (fm.NODAMAGE, sections, lods, EXTERIOR - {"badge2"}, body_settings),
+        (fm.NODAMAGE, sections, lods, body_techs, body_settings),
+        *((family, sections, lods, groups[family], body_settings) for family in sorted(groups)),
         (fm.BADGE2, sections, lods, {"badge2"}, body_settings),
         (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
     ):
@@ -198,11 +285,11 @@ def plan(folder, sections, lods, wheels, *, encode=True):
         for section in parts:
             for sub in section.subsections:
                 tech = sub.material.lower()
-                if sub.lod not in levels or tech not in techniques or not len(carbin.sub_tri_array(sub)):
+                if sub.lod not in levels or tech not in techniques or not _eligible(section, sub, tech, native):
                     continue
-                if image is None:
+                if image is None and family != "solid":
                     try:
-                        w, h, raw = atlases.get(family)
+                        w, h, raw = fm._decoded(root / family) if family in groups else atlases.get(family)
                     except FileNotFoundError:
                         continue
                     image = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
@@ -223,25 +310,44 @@ def plan(folder, sections, lods, wheels, *, encode=True):
                         continue
                 else:
                     chosen = np.ones(len(uv), bool)
-                r = Route(tech, uv, chosen)
+                s = trims.surface(tech, native[tech]) if tech in native else spec(tech, settings)
+                r = Route(tech, uv, chosen, lod=sub.lod)
+                if family in groups:
+                    r.origin = trims.transform(uv, family, s.scale)
                 routes.append(r)
                 result.routes[id(sub)] = r
-                result.materials[tech] = (family, spec(tech, settings))
-        if routes and encode:
-            result.textures[family] = pack(fm.texture_path(folder, family), image, routes)
+                result.materials[tech] = (family, s)
+        if encode:
+            _pack_family(result, folder, family, groups, image, routes)
+    if encode and trims.CARBON & result.materials.keys():
+        result.textures[trims.NORMAL] = trims.normal_map(root / trims.NORMAL)
     return result
 
 
-def _maco(stream, template, uid, name, tex, s, lod1):
+def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
     program = fx.EXTERIOR if lod1 else fx.FULL
     texture = ls.marp_tex("g_texDiffuseMap", tex)
     clip = ls.marp_float("g_fAlphaClip", s.clip)
+    if isinstance(s, trims.Surface):
+        program = fx.TRIM_EXTERIOR if lod1 else fx.TRIM_FULL
+        material = [
+            ls.marp_vec4("g_v4TrimMode", s.mode),
+            ls.marp_vec4("g_v4TrimGloss", s.gloss),
+            ls.marp_vec4("g_v4TrimTint", s.tint),
+            ls.marp_vec4("g_v4TrimThread", s.thread),
+            ls.marp_float("g_fTrimReflection", s.reflection),
+            ls.marp_tex("g_texWeaveMap", normal if name in trims.CARBON else tex),
+        ]
+    else:
+        material = [
+            ls.marp_vec4("g_v4DecalMode", s.mode),
+            ls.marp_vec4("g_v4DecalGloss", s.gloss),
+            ls.marp_vec4("g_v4DecalTint", s.tint),
+        ]
     params = [
         texture,
         clip,
-        ls.marp_vec4("g_v4DecalMode", s.mode),
-        ls.marp_vec4("g_v4DecalGloss", s.gloss),
-        ls.marp_vec4("g_v4DecalTint", s.tint),
+        *material,
         ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID),
         # GLOBAL_Chassis(_LOD1) shared dirt/rust sampler.
         ls.marp_tex("g_texDirtinessDecalMap", bytes.fromhex("001251560b05e528")),
@@ -249,7 +355,9 @@ def _maco(stream, template, uid, name, tex, s, lod1):
     ]
     if not lod1:
         params.append(ls.marp_tex("g_texCubeMap", ls.SHARED_CUBEMAP_UID))
-    maco = ls.build_optics_maco(stream, template, uid, PREFIX + name, fx.UIDS[program], params, opaque=True)
+    maco = ls.build_optics_maco(
+        stream, template, uid, PREFIX + name, (fx.UIDS | fx.TRIM_UIDS)[program], params, opaque=True
+    )
     if s.clip < 0:
         return maco  # solid panel, keep vanilla depth programs
     sample = next(p for m in maco.children if m.tag == "MARC" for p in m.children if p.tag == "MARP")
@@ -300,6 +408,7 @@ def install(stream, full, exterior, bindings, data, seed):
                 tex_uids[family],
                 s,
                 bool(lod1),
+                tex_uids.get(trims.NORMAL),
             )
             dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", key, maco)
             binding.installed.materials[PREFIX + name] = key
@@ -320,19 +429,57 @@ def fit(full, report, check, log):
         for t in drsp.children
         if t.tag == "TEXC" and (e := child(t, "UIDC")).payload in names
     }
-    while any(p.startswith(("VEHC read size", "MDXN ")) for p in check(full)):
+
+    def overflow():
+        return any(p.startswith(("VEHC read size", "MDXN ")) for p in check(full))
+
+    if not overflow():
+        return
+    stacks = {name: [] for name in textures}
+    while overflow():
         choices = [
-            (len(t.payload), name) for name, t in textures.items() if struct.unpack_from("<I", t.payload, 28)[0] > 1
+            (name.endswith(".coarse") or name in trims.SHARED.values(), len(t.payload), name)
+            for name, t in textures.items()
+            if name not in trims.KEEP_MIPS and struct.unpack_from("<I", t.payload, 28)[0] > 1
         ]
         if not choices:
-            return
-        _, name = max(choices)
+            break
+        _, _, name = max(choices)
         tex = textures[name]
-        blob = tex.payload
-        h, w = struct.unpack_from("<II", blob, 12)
-        levels = struct.unpack_from("<I", blob, 28)[0]
-        tex.payload = dds.dds_header(w // 2, h // 2, levels - 1, blob) + blob[128 + w * h :]
-        report["bytes"][name] = len(tex.payload)
-        report.setdefault("mips_skipped", {}).setdefault(name, 0)
-        report["mips_skipped"][name] += 1
-        log(f"decals: {name} {w}x{h} -> {w // 2}x{h // 2} to fit full vehicle spool")
+        stacks[name].append(tex.payload)
+        tex.payload = _next_mip(tex.payload)
+    # Prioritize the car's own artwork at the nearest LOD over duplicate
+    # distant charts and global tiles. Reclaim all spare space after the
+    # serialized size check, smallest mip first. The spool limits are unchanged.
+    _restore_mips(textures, stacks, overflow)
+    for name, history in stacks.items():
+        if not history:
+            continue
+        h, w = struct.unpack_from("<II", history[0], 12)
+        height, width = struct.unpack_from("<II", textures[name].payload, 12)
+        report["bytes"][name] = len(textures[name].payload)
+        report.setdefault("mips_skipped", {})[name] = len(history)
+        log(f"decals: {name} {w}x{h} -> {width}x{height} to fit full vehicle spool")
+
+
+def _next_mip(blob):
+    h, w = struct.unpack_from("<II", blob, 12)
+    levels = struct.unpack_from("<I", blob, 28)[0]
+    fourcc = blob[84:88]
+    size = w * h // (2 if fourcc == b"DXT1" else 1)
+    return dds.dds_header(w // 2, h // 2, levels - 1, blob, fourcc=fourcc) + blob[128 + size :]
+
+
+def _restore_mips(textures, stacks, overflow):
+    candidates = {name for name, stack in stacks.items() if stack}
+    while candidates:
+        name = min(candidates, key=lambda n: (len(stacks[n][-1]), n))
+        tex = textures[name]
+        previous, tex.payload = tex.payload, stacks[name][-1]
+        if overflow():
+            tex.payload = previous
+            candidates.remove(name)
+        else:
+            stacks[name].pop()
+            if not stacks[name]:
+                candidates.remove(name)

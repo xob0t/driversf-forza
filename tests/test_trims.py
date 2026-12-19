@@ -1,0 +1,185 @@
+"""Exterior race trims, using synthetic settings and texture blocks."""
+
+from __future__ import annotations
+
+import io
+import struct
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+from tests.test_decals import _template
+from tests.test_dsfcar import vehc
+from tests.test_lamp_shaders import _container, _leaf
+
+from dsfforza.build import dsfcar, port_car
+from dsfforza.convert import decal_shaders as fx
+from dsfforza.convert import decals, trims
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.forza2dsf import geometry
+from dsfforza.formats import carbin, chnk, dds, upvh, xds
+from dsfforza.game import car_render as cr
+
+
+class TrimTests(unittest.TestCase):
+    def test_partial_cache_and_car_overrides(self):
+        with TemporaryDirectory() as temp:
+            cache = Path(temp)
+            car = cache / "fh1" / "car"
+            car.mkdir(parents=True)
+            self.assertIsNone(port_car.extract_trim_media([], "FH1", cache))
+            self.assertFalse(trims.settings(car))
+            base = car.parent / trims.FOLDER
+            path = base / trims.DEFAULTS
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                '<ShaderSettings><grille2_alpha><GrilleScale value="1"/><GrilleColor r="1" g="0" b="0"/></grille2_alpha></ShaderSettings>'
+            )
+            (car / "ShaderSettings.xml").write_text(
+                '<ShaderSettings><grille2_alpha><GrilleScale value="-0.68"/><GrilleColor g="0.5"/></grille2_alpha></ShaderSettings>'
+            )
+            self.assertNotIn("grille2_alpha", trims.settings(car))
+            for name in trims.INPUTS - {trims.DEFAULTS}:
+                (base / name).touch()
+            self.assertEqual(port_car.extract_trim_media([], "FH1", cache), base)
+            s = trims.surface("grille2_alpha", trims.settings(car)["grille2_alpha"])
+            np.testing.assert_allclose(s.tint[:3], fm.srgb_to_linear([1, 0.5, 0]))
+            self.assertEqual(s.scale, -0.68)
+            self.assertEqual(s.clip, 0.5)
+            uv = np.array([[[3.0, -2.0], [9.0, 7.0], [1.0, 1.0]]])
+            expected = uv * s.scale
+            offset = trims.transform(uv, "grille2_alpha.xds", s.scale)
+            np.testing.assert_allclose(uv + offset, expected)
+            np.testing.assert_equal(np.rint(offset), offset)
+
+    def test_dxn_axes_and_linear_caps(self):
+        blocks = bytes([80, 0]) + bytes(6) + bytes([171, 0]) + bytes(6)
+        with mock.patch.object(xds, "untile", return_value=(blocks, 4, 4, b"ATI2")):
+            path = mock.Mock()
+            pixels = trims.normal_image(path)
+            np.testing.assert_equal(pixels[:, :, 3], 80)
+            np.testing.assert_equal(pixels[:, :, 1], 171)
+            data = trims.normal_map(path)
+        self.assertEqual(data[128:136], blocks[:8])
+        self.assertFalse(struct.unpack_from("<I", data, 108)[0] & 0x8000)
+        self.assertEqual(data[84:88], b"DXT5")
+
+    def test_tangent_angle_in_last_half(self):
+        q = np.array([[0, 0, 0, 1], [1, 2, 3, 4]], np.int16)
+        rotation = np.stack([cr._quat_matrix(row) for row in q])
+        normals = rotation[:, :, 0]
+        pool = SimpleNamespace(quaternions=q)
+        with mock.patch.object(carbin, "pool_arrays", return_value=(None, normals)):
+            angles = trims.angles(pool, slice(None))
+        buf = geometry._store_angles(bytes(64), [angles])
+        self.assertEqual(buf[:30] + buf[32:62], bytes(60))
+        a = np.ndarray((2, 1), "<f2", buf, 30, strides=(32, 2)).astype(float)
+        n = normals * [-1, 1, -1]
+        phi = np.arctan2(n[:, 0], n[:, 2])
+        axis = np.column_stack((np.cos(phi), np.zeros(2), -np.sin(phi)))
+        t = np.cross(axis, n) * np.cos(a) + axis * np.sin(a)
+        np.testing.assert_allclose(t, rotation[:, :, 2] * [-1, 1, -1], atol=0.001)
+        np.testing.assert_allclose(np.cross(t, n), rotation[:, :, 1] * [-1, 1, -1], atol=0.001)
+
+    def test_both_lods_share_grille_coverage_and_distinct_weave(self):
+        uids = set(fx.UIDS.values()) | set(fx.TRIM_UIDS.values())
+        for kind in (0, 2):
+            for name in ("grille2_alpha", "grille1", "carbon_fiber2", "black"):
+                with self.subTest(kind=kind, name=name):
+                    clip = 0.5 if name == "grille2_alpha" else -1.0
+                    surface = trims.Surface(clip, *[(0.0,) * 4] * 4, 0.0, 1.0)
+
+                    def check(normal, name=name, surface=surface, kind=kind):
+                        maco = decals._maco(
+                            io.BytesIO(), _template(), bytes(8), name, b"T" * 8, surface, kind == 2, normal
+                        )
+                        return upvh._check_decal_maco(None, kind, decals.PREFIX + name, maco, uids, uids)
+
+                    self.assertEqual(check(b"N" * 8), ([], []))
+                    if name in trims.CARBON:
+                        self.assertTrue(check(b"T" * 8)[1])
+
+    def test_trim_requirement_independent_of_earlier_effects(self):
+        full = vehc(1)
+        header = struct.pack("<I12x8s16x", 0, fx.TRIM_UIDS[fx.TRIM_FULL])
+        maco = _container("MACO", [_container("MARC", [_leaf("MARH", header)])])
+        full.children.append(_container("MDXN", [_container("DRSP", [maco])]))
+        stream = io.BytesIO()
+        chnk.write_chunk(stream, None, [full, vehc(None), vehc(None)])
+        data = stream.getvalue()
+        self.assertEqual(dsfcar.shader_requirements(data), [fx.TRIM_CAPABILITY])
+        self.assertTrue(dsfcar._shader_problems(data, [fx.CAPABILITY]))
+        self.assertFalse(dsfcar._shader_problems(data, [fx.TRIM_CAPABILITY]))
+
+    def test_thread_selection_and_opaque_vs_frame(self):
+        # Same unit-light inputs as the independent Xenos experiment in the notes.
+        texture = np.array([[[1, 1, 1, 0], [1, 1, 1, 1]]], float)
+        m = cr.Material("textured", texture, np.zeros(3))
+        m.weave = np.full_like(texture, 0.5)
+        uv = np.array([[0.0, 0.0], [0.5, 0.0]])
+        n = np.array([[1.0, 0.0, 0.0]] * 2)
+        t = np.array([[0.0, 1.0, 0.0]] * 2)
+        eye = np.array([[0.8, 0.6, 0.0]] * 2)
+        view = SimpleNamespace(eye_dir=-eye[0])
+
+        def shade(mode, axis=None):
+            m.trim = trims.Surface(-1.0, mode, (0.1, 0.1, 0.1, 0), (0, 0, 0, 12), (0.5, 0.5, 0.5, 0), 0.0, 1.0)
+            c, _ = cr._shade_trim(m, view, n[0], n, uv, np.ones(2), -eye, cr.Lighting(ambient=0, env=0), axis)
+            return c[:, 0] / cr.KEY_POWER
+
+        np.testing.assert_allclose(shade((0, 0, 0, 1), t), [0.30, 0.42])
+        np.testing.assert_allclose(shade((0, 0, 0, 1), -t), [0.30, 0.18])
+        np.testing.assert_allclose(shade((1, 0, 0, 0)), [0.1, 0.1])
+        np.testing.assert_allclose(shade((1, 1, 0, 0)), [0, 0.1])
+        np.testing.assert_allclose(shade((0, 0, 1, 0)), [0, 0])
+
+    def test_coarse_wrapping_cannot_shrink_engine_chart(self):
+        # One distant vent crosses the whole atlas. Keep the close UV derivatives
+        # exactly, preserving the original frame alpha separately from RGB trim.
+        near = np.array([[[0.25, 0.25], [0.25, 0.375], [0.375, 0.375]]])
+        far = near * 16 - 3
+        mask = np.ones(1, bool)
+        frame = decals.Route("frame", near.copy(), mask, lod=1)
+        vent = decals.Route("frame", far.copy(), mask, lod=3)
+        misc = decals.Route("misc", near.copy(), mask, lod=1)
+        image = np.full((128, 128, 4), 127, np.uint8)
+        data = dds.dds_file(image.tobytes(), 128, 128)
+        result = decals.Plan(materials={"frame": ("nodamage", None), "misc": ("nodamage", None)})
+        with (
+            mock.patch.object(fm, "texture_path", return_value=mock.Mock()),
+            mock.patch.object(xds, "untile", return_value=(data[128 : 128 + 128**2], 128, 128, b"DXT5")),
+        ):
+            decals._pack_body(result, Path(), image, [frame, vent, misc])
+        self.assertEqual(vent.name, "frame.coarse")
+        self.assertEqual(result.materials[vent.name][0], "nodamage")
+        np.testing.assert_equal(vent.uv, far)
+        for r, fmt in ((frame, b"DXT5"), (misc, b"DXT1")):
+            blob = result.textures[result.materials[r.name][0]]
+            self.assertEqual(blob[84:88], fmt)
+            h, w = struct.unpack_from("<II", blob, 12)
+            self.assertLess(w * h, 128**2)
+            np.testing.assert_allclose((r.uv * (w, h) - r.regions[:, None, :]), near * 128)
+            child = decals._next_mip(blob)
+            self.assertEqual(child[84:88], fmt)
+            self.assertEqual(child[128:], blob[128 + struct.unpack_from("<I", blob, 20)[0] :])
+
+    def test_global_tiles_give_room_to_near_art_then_reclaim_spare(self):
+        blobs = [dds.dds_file(bytes(w * w * 4), w, w, fourcc=b"DXT1") for w in (64, 32)]
+        textures = [_leaf("DXTC", b) for b in blobs]
+        names = ["trim_frame", "undercarriage.xds"]
+        uids = [bytes([i]) * 8 for i in range(2)]
+        drsp = _container("DRSP", [_container("TEXC", [_leaf("UIDC", uid), tex]) for uid, tex in zip(uids, textures)])
+        full = _container("VEHC", [_container("MDXN", [drsp])])
+        report = {"uids": {name: uid.hex() for name, uid in zip(names, uids)}, "bytes": {}}
+        limit = len(blobs[0]) + len(decals._next_mip(blobs[1]))
+
+        def check(_):
+            return ["MDXN overflow"] if sum(len(t.payload) for t in textures) > limit else []
+
+        decals.fit(full, report, check, lambda _: None)
+        self.assertFalse(check(full))
+        self.assertEqual(textures[0].payload, blobs[0])
+        self.assertEqual(report["mips_skipped"], {"undercarriage.xds": 1})

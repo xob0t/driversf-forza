@@ -865,10 +865,12 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
         for ui, sub in enumerate(section.subsections):
             if lods is not None and sub.lod not in lods:
                 continue
+            if sub.material.lower() in native:
+                continue
             m = fm.resolve(section, sub)
             if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family != fm.NODAMAGE:
                 continue
-            if sub.material.lower() in native or keeps_trim(sub.material):
+            if keeps_trim(sub.material):
                 continue
             if m.family not in images:
                 try:
