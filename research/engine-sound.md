@@ -480,9 +480,10 @@ All five banks parsed with wwiser. vgmstream agreed sample-for-sample
 with the WEM decoder on 40/40 motor recordings. SNR against the decoded
 XMA resampled to 32 kHz and normalized to the encoder's input peak was
 40.95..51.85 dB. Largest absolute last-to-first sample step was 0.126
-full scale. In the offline sweep the first and last second RMS were
-0 and 0.10940 for the motor-only cars, 0 and 0.27020 for the CR-Z,
-0.03365 and 0.21934 for the CT200h. Every B layer covered each
+full scale. In the offline sweep WAVs, RMS during the idle (0..1 s)
+and redline (7..8 s) holds was 0 and 0.10940 for the motor-only cars,
+0 and 0.27020 for the CR-Z, 0.03365 and 0.21934 for the CT200h. These
+figures include the sweep renderer's 0.9 peak limit. Every B layer covered each
 integer RPM from max(1, idle) to redline. The six hybrid layer onsets
 matched the table. Overlap detune was 0.0 cents and pitch error at most
 27.9 cents within the event on these five production banks. Across the
