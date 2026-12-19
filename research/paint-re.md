@@ -1186,6 +1186,27 @@ The palette correction below leaves it unchanged. A decal conversion
 can use `paint.diffuse_scales` on linear ink before transmission.
 The database swatch inversion has no basis for texture samples.
 
+For an independent check, project the 3,887 paint triangles from the
+archive with the same-frame GPCH 26 c96–109 and panel transform, then
+interpolate UV0 and the normals with perspective correction. Bilinear
+samples of the captured level 0 give mean RGBA (222,194,156,255) on
+the gold box and (225,211,180,234) on the pale box. The gap reads
+alpha zero. Decode RGB with the live sRGB sampler. Mean diffuse scales
+on the two boxes are 0.6145 and 0.5299. N.E is 0.935 and 0.855,
+both giving about 0.958 transmission. Multiplying each pre-bloom pixel
+by its scale and transmission predicts Y601 0.860 and 0.824. This
+approximation treats the entire lit pixel as ink, ignoring reflection,
+subpixel coverage changes and the different blend at the pale edge.
+
+VM1 `vm1-20261220-023949`, dump `20261220-024023` f3084, tests that
+prediction with a **separate** decal shader (C0A61576) and the same
+hood camera. Measured Y601 is 0.852 and 0.833 with another 0.220 and
+0.146 from bloom. The gap is 0.0105 plus 0.0846. The black patch above
+the bird displays (35,43,47) again. La is 0.11069. A second view,
+the standard fixed front f3306 → f3220, gives 1.524 + 0.887 →
+0.857 + 0.117 at [435,445) × [486,493). This comparison includes
+both ink scaling and transmission. The palette alone changes neither.
+
 ### Uniform diffuse limit (conversion choice)
 
 Use the same unoccluded ClearDay panel as section 8, large enough for
