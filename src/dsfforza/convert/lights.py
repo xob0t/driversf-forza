@@ -102,27 +102,6 @@ LAMP_COLOUR = {
 }
 
 
-def glow_colour(colour: int, filt) -> int:
-    """The colour table entry (LAMP_COLOUR) nearest in hue to entry `colour`'s light passed through a
-    lens filter `filt` (linear RGB): both scaled to their brightest channel, nearest by RGB distance.
-    A white head lamp (8) behind the Viper GTS-R #126's selective-yellow lexan, filter (0.85, 0.78,
-    0.03), is (1, 0.88, 0.03) of white: entry 11, (1, 0.92, 0). Under a clear lens or none it keeps
-    its own entry (the table holds no lighter tint of it)."""
-    import numpy as np
-
-    light = np.asarray(LAMP_COLOUR[colour], float) * np.asarray(filt, float)[:3]
-    if light.max() <= 0:
-        return colour
-    light = light / light.max()
-
-    def distance(k: int) -> float:
-        c = np.asarray(LAMP_COLOUR[k], float)
-        return float(((c / c.max() - light) ** 2).sum())
-
-    best = min(LAMP_COLOUR, key=distance)
-    return colour if distance(colour) <= distance(best) else best
-
-
 # A combined type (0x00E3AA98) with only DaytimeRunning of its functions on is drawn at this
 # level (scale x brightness; 0x008E6C80); with another of its functions on, at its scale.
 RUNNING_LEVEL = {**dict.fromkeys(range(0x18, 0x1D), 0.2), 0x13: 1.0, 0x1D: 1.0}
@@ -461,11 +440,10 @@ def _tri_geometry(pts, normals):
     return area, centre, normal
 
 
-LENS_COLOUR = {"detail_glass_red": RED, "detail_glass_amber": AMBER}
 # TODO(fit, #515): metres between triangle centres that still belong to one lamp. No source: neither
 # vanilla's lamps nor Forza's merge distances show a lamp distance (research/lights.md, #430).
 CLUSTER_GAP = 0.2
-CLEAR_LENS_REACH = 0.35  # m: how deep a lamp may lie behind a clear lens (_place_clear)
+CLEAR_LENS_REACH = 0.35  # m: how deep a lamp may lie behind a passive lens/cover (bind_native_optics)
 CLEAR_PIECE_SNAP = 0.001  # m: clear lens, cover or reflector triangles with corners this close are one piece
 CLEAR_SAME_PLANE = 0.01  # m: a lamp surface this far in front of a lens triangle still lies behind it
 # Lens texel colour (texel_class): saturated texels whose hue (degrees from
@@ -482,9 +460,8 @@ LENS_RED_HUE = 10.0
 # A front `detail_glass_amber` lens this yellow (mean texel hue, degrees) is a selective-
 # yellow head lamp cover, not an indicator: the Panoz Esperante GTLM's lexan (hue 49 to 51)
 # over its head lamps. Front amber lenses over indicators sit at 0 to 35 in the roster (CHR_
-# Cuda426_71's 43 next); as indicators the Panoz's covered head lamps never lit by day.
+# Cuda426_71's 43 next).
 YELLOW_LENS_HUE = 45.0
-YELLOW_COVER_REACH = 0.15  # m: a head lamp triangle this close to a yellow lens triangle
 
 
 def texel_class(texel) -> str | None:
@@ -526,12 +503,10 @@ def _sub_texel_pts(m, pool, sub, tris, w: int, h: int, dsf_materials):
     return pts
 
 
-def texel_sampler(atlases, reduce=None, of_mean=None):
+def texel_sampler(atlases):
     """(section, sub, triangle) -> the mean Forza texel (r, g, b, a) under one
     triangle of a Lights-texture subsection, else None. atlases: a
-    forza_materials.AtlasCache of the car (dsf_materials.Texturing.atlases).
-    reduce: texels (n, 4) -> the result instead of their mean; of_mean: the mean (r, g, b, a)
-    -> the result instead of it."""
+    forza_materials.AtlasCache of the car."""
     import numpy as np
 
     from dsfforza.convert import _geom, dsf_materials
@@ -539,14 +514,14 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
 
     images: dict = {}
     materials: dict = {}
-    # (id(section), id(sub)) -> (section, sub, {triangle: (its texels, their mean)}): the texels
+    # (id(section), id(sub)) -> (section, sub, {triangle: mean}): the texels
     # of all a subsection's triangles from one lookup (trim_art.triangles_texels: the same texels
     # as triangle_texels one by one), the first time one of them is asked for, and their means
     # (integer sums, exact in any order, over the count: what texels.mean(0) gives).
     found: dict = {}
 
-    def _texels(section, sub, m, image, tri):
-        """(texels, their mean as floats or None) of one triangle."""
+    def _mean(section, sub, m, image, tri):
+        """Mean texel as floats or None for one triangle."""
         h, w = image.shape[:2]
         pool = section.vertices_for(sub)
         key = (id(section), id(sub))
@@ -560,20 +535,12 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
             if len(full):
                 sums = np.add.reduceat(every, at[:-1][full], axis=0).astype(np.float64)
                 means = dict(zip(full.tolist(), (sums / counts[full, None]).tolist(), strict=True))
-            if reduce is None:
-                found[key] = (section, sub, {t: (None, means.get(k)) for k, t in enumerate(tris)})
-            else:
-                found[key] = (
-                    section,
-                    sub,
-                    {t: (every[at[k] : at[k + 1]], means.get(k)) for k, t in enumerate(tris)},
-                )
-        got = found[key][2].get(tri)
-        if got is None:  # not one of the subsection's own triangles
+            found[key] = (section, sub, {t: means.get(k) for k, t in enumerate(tris)})
+        if tri not in found[key][2]:  # not one of the subsection's own triangles
             uvs = dsf_materials.triangle_uv(m, [pool[i].uv0 for i in tri])
             texels = _geom.triangle_texels(image, [(u * w, v * h) for u, v in uvs])
-            got = (texels, texels.mean(0).tolist() if len(texels) else None)
-        return got
+            return texels.mean(0).tolist() if len(texels) else None
+        return found[key][2][tri]
 
     def sample(section, sub, tri):
         key = id(sub)
@@ -594,35 +561,10 @@ def texel_sampler(atlases, reduce=None, of_mean=None):
         image = images[fm.LIGHTS]
         if image is None:
             return None
-        texels, mean = _texels(section, sub, m, image, tuple(tri))
-        if reduce is not None:
-            return reduce(texels) if len(texels) else None
-        if mean is None:
-            return None
-        return tuple(mean) if of_mean is None else of_mean(mean)
+        mean = _mean(section, sub, m, image, tuple(tri))
+        return tuple(mean) if mean is not None else None
 
     return sample
-
-
-def _seen(texels) -> str | None:
-    """texel_class of a triangle's mean texel, whatever its alpha (the Lights alpha is the glow
-    mask; a baked lens texel already holds what shows through the glass). The mean, as the eye
-    averages a lamp's pattern: most texels of the Ford Raptor's red tail bowls are pale
-    highlights, while a triangle across its white reverse window and the red is red on the
-    whole, as before."""
-    return texel_class((*texels[:, :3].mean(0), 255))
-
-
-def _seen_mean(mean) -> str | None:
-    """_seen from the triangle's mean texel (texel_sampler's: the same mean)."""
-    return texel_class((*mean[:3], 255))
-
-
-def seen_sampler(atlases):
-    """(section, sub, triangle) -> the class (red, amber, white) of most of the texels under one
-    triangle of a Lights-texture subsection, else None (LampPlan.build `seen`). atlases: the
-    ones the car is drawn from, lenses baked (dsf_materials.Texturing.atlases)."""
-    return texel_sampler(atlases, of_mean=_seen_mean)
 
 
 @dataclass
@@ -637,38 +579,7 @@ class Tri:
     centre: tuple
     normal: tuple
     lod: int
-    pts: tuple = ()  # corners (lamp-technique triangles; _red_lens_indicators)
-    seen: str | None = None  # texel class of the drawn texels at the rear (LampPlan.build `seen`)
-
-
-def _hull_xy(points):
-    """Convex hull (counter-clockwise, (k, 2)) of points (n, 2): Andrew's monotone chain."""
-    import numpy as np
-
-    pts = sorted(set(map(tuple, np.round(np.asarray(points, float), 5).tolist())))
-    if len(pts) < 3:
-        return np.array(pts, float).reshape(-1, 2)
-
-    def cross(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    lower, upper = [], []
-    for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
-            lower.pop()
-        lower.append(p)
-    for p in reversed(pts):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
-            upper.pop()
-        upper.append(p)
-    return np.array(lower[:-1] + upper[:-1], float)
-
-
-def _in_hull(hull, xy):
-    """Which points xy (n, 2) lie inside a counter-clockwise convex hull (k, 2)."""
-    a, b = hull, hull[[*range(1, len(hull)), 0]]
-    ex, ey = (b - a)[:, 0][None], (b - a)[:, 1][None]
-    return (ex * (xy[:, 1:2] - a[:, 1][None]) - ey * (xy[:, 0:1] - a[:, 0][None]) >= 0).all(1)
+    pts: tuple = ()
 
 
 def _inside_xy_batch(rs, corners, keys, z, *, skip_degen: bool = False, min_depth: float = -CLEAR_SAME_PLANE):
@@ -731,17 +642,6 @@ def _inside_xy_batch(rs, corners, keys, z, *, skip_degen: bool = False, min_dept
             for row, bi in zip(rows.tolist(), best.tolist(), strict=True):
                 got[id(rs[s0 + row])] = keys[int(cand[bi])]
     return got
-
-
-def _inside_xy(corners, x: float, y: float):
-    """Which triangles (corners (n, 3, 3)) hold the point (x, y) seen along z."""
-    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
-
-    def side(p, q):
-        return (q[:, 0] - p[:, 0]) * (y - p[:, 1]) - (q[:, 1] - p[:, 1]) * (x - p[:, 0])
-
-    d1, d2, d3 = side(a, b), side(b, c), side(c, a)
-    return ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
 
 
 def _pieces(triangles) -> list[list[int]]:
@@ -860,68 +760,12 @@ def _high_brake(records) -> None:
 FH1_BRAKE_ONLY = ("tail_light", "tail_light_lod0", "tail_light_on", "tail_light2", "lights_gls_tail_light")
 
 
-def _brake_only(records, from_lens: set) -> None:
+def _brake_only(records) -> None:
     """FH1 cars (#422 item 3, #430): a rear tail lamp triangle Forza lights only when braking is a
     stop lamp, DSF type 0x02 (Brakes), whatever its side; one Forza lights while running stays a
-    tail lamp (0x18). A triangle's own technique says which (FH1_BRAKE_ONLY). A lens has no glow of
-    its own: Forza multiplies what lies behind it by the lens (forza-lenses-re.md section 2), so a
-    red lens triangle takes the state of the lamp triangle behind it, the nearest at the same LOD,
-    not a lens, within CLEAR_LENS_REACH along z, whose outline seen from behind holds the lens
-    triangle's centre (as _red_lens_indicators finds the bulb). A lens piece (_pieces) whose lamps
-    behind are all brake only is a stop lamp, its triangles over no lamp included; in a piece over
-    a running lamp too, only the triangles over a brake-only one; a lens over no lamp keeps its
-    tail lamp. Replaces the height rule (HIGH_BRAKE_RISE) on FH1 cars."""
-    import numpy as np
-
-    bulbs: dict = {}  # lod -> [(corners, centre, brake only)] of rear tail and stop lamp triangles, not lenses
-    for n, r in enumerate(records):
-        if n not in from_lens and not r.front and r.pts and r.function in (TAIL, BRAKE):
-            # a stop lamp already (white_brake) brakes only
-            only = r.function == BRAKE or r.sub.material in FH1_BRAKE_ONLY
-            bulbs.setdefault(r.lod, []).append((r.pts, r.centre, only))
-    arrays = {
-        lod: (np.array([b[0] for b in bs], dtype=float), np.array([b[1] for b in bs], dtype=float), [b[2] for b in bs])
-        for lod, bs in bulbs.items()
-    }
-
-    def behind(r) -> bool | None:
-        """Whether the tail lamp behind lens triangle r brakes only; None without one."""
-        if r.lod not in arrays:
-            return None
-        corners, centres, states = arrays[r.lod]
-        x, y, z = r.centre
-        dz = np.abs(centres[:, 2] - z)
-        a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
-
-        def side(p, q):
-            return (q[:, 0] - p[:, 0]) * (y - p[:, 1]) - (q[:, 1] - p[:, 1]) * (x - p[:, 0])
-
-        d1, d2, d3 = side(a, b), side(b, c), side(c, a)
-        inside = (dz < CLEAR_LENS_REACH) & (((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0)))
-        if not inside.any():
-            return None
-        return states[int(np.where(inside, dz, np.inf).argmin())]
-
-    lenses = [n for n in from_lens if records[n].function == TAIL and not records[n].front]
-    states = {n: behind(records[n]) for n in lenses}
-    # A lens piece (its triangles joined by their corners) is one lens over one lamp unit: the
-    # triangles that lie over no lamp triangle (a wide lens over a small bulb strip, the CTS-V coupe
-    # 11's stop bar) take the state of the lamps behind the rest of the piece.
-    by_sub: dict = {}
-    for n in lenses:
-        by_sub.setdefault(id(records[n].sub), []).append(n)
-    brake = set()
-    for ns in by_sub.values():
-        for piece in _pieces([records[n].pts for n in ns]):
-            known = [states[ns[k]] for k in piece if states[ns[k]] is not None]
-            if known and all(known):
-                brake |= {ns[k] for k in piece}
-            else:
-                brake |= {ns[k] for k in piece if states[ns[k]]}
-    for n, r in enumerate(records):
-        if r.front or r.function != TAIL:
-            continue
-        if n in brake or (n not in from_lens and r.sub.material in FH1_BRAKE_ONLY):
+    tail lamp (0x18). Replaces the height rule (HIGH_BRAKE_RISE) on FH1 cars."""
+    for r in records:
+        if not r.front and r.function == TAIL and r.sub.material in FH1_BRAKE_ONLY:
             r.function = BRAKE
 
 
@@ -931,151 +775,13 @@ def _mean_texel(section, sub, tris, texel):
     return tuple(sum(t[c] for t in got) / len(got) for c in range(4)) if got else None
 
 
-def _yellow_head_covers(records, yellow_front: list, from_lens: set) -> None:
-    """A front selective-yellow lens (yellow_lens) lights as a head lamp when a head lamp
-    triangle that isn't a lens lies within YELLOW_COVER_REACH of it (the Panoz Esperante
-    GTLM's lexan); one with no head lamp near (FER_83_F430GT_10's bumper lens) stays an
-    indicator."""
-    heads = [r.centre for n, r in enumerate(records) if r.function == HEAD and r.front and n not in from_lens]
-    for n in yellow_front:
-        r = records[n]
-        if any(math.dist(r.centre, h) < YELLOW_COVER_REACH for h in heads):
-            r.function, r.colour = HEAD, WHITE
-
-
-def _lens_classes(section, sub, tris, pts_all, texel, colour: int, mid_z: float):
-    """Texel class per triangle of a lens subsection (texel_class), and whether
-    a rear amber-technique lens is a red one: more than half its rear area on
-    red texels. The FM4 Lotus Carlton's tail lamps are one
-    `detail_glass_amber` lens on red texels (mean (140, 40, 40)) with the
-    `tail_light` bulb hidden behind it; taken by name it lit as an indicator
-    only and the car showed no brake light (user report on out/final4)."""
-    classes = [texel_class(texel(section, sub, t)) for t in tris]
-    if colour != AMBER:
-        return classes, False
-    red = total = 0.0
-    for cls, pts in zip(classes, pts_all):
-        if sum(p[2] for p in pts) / 3 <= mid_z:
-            area = _tri_geometry(pts, [(0, 0, 0)] * 3)[0]
-            total += area
-            red += area if cls == "red" else 0.0
-    return classes, red > total / 2
-
-
-INDICATING = (INDICATOR, BRAKE_IND, DRL_IND)
-# Rear red lamps ranked per planned lamp onto vanilla's visible tail alpha (LampPlan.rear_tail_lamp).
-REAR_TAIL_FUNCTIONS = (TAIL, BRAKE, BRAKE_IND)
-
-
-def _red_lens_indicators(records, from_lens: set, red_indicators: list, red_by_texel: set) -> None:
-    """What a red rear lens triangle lights with, when the lamp behind it
-    isn't a tail lamp. Vanilla lamps are opaque, so a bulb behind a lens never
-    shows: the lens has to light for it.
-
-    The bulb behind a lens triangle is the nearest lamp triangle (same LOD,
-    not a lens, within CLEAR_LENS_REACH along the view) whose outline, seen
-    from behind, holds the lens triangle's centre; failing that, the nearest
-    across the view (x, y).
-
-    - A reverse bulb (outline only), under a lens that is red by its texels
-      rather than its technique: a reverse lamp, as these lenses lit before
-      the texels decided. Forza draws some reverse sections on red lens
-      texels of clear or lamp-cover lenses (PEU_207RC_07, TOY_CelicaSSI_03,
-      CHR_300C_08); as tail lamps they hid the bulb and the car showed no
-      reverse light. `detail_glass_red` lenses stay tail lamps, as before.
-    - An indicator: a red lamp that brakes and indicates (BRAKE_IND, types
-      0x19/0x1A, as on vanilla US-style cars): FOR_GT_05's red lenses over its
-      drlinl/drlinr lamps, MIN_Coopers_11's red glass over its
-      indicator_left/right bulbs.
-    - A red "amber" lens on a side without any other rear indicator
-      (MIT_GTO_97: (76, 0, 0) texels, no amber at the rear) also brakes and
-      indicates."""
-    import numpy as np
-
-    bulbs: dict = {}  # lod -> [(corners, centre, function)] of rear lamp triangles that are not lenses
-    for n, r in enumerate(records):
-        if n not in from_lens and not r.front and r.pts:
-            bulbs.setdefault(r.lod, []).append((r.pts, r.centre, r.function))
-    arrays = {
-        lod: (np.array([b[0] for b in bs], dtype=float), np.array([b[1] for b in bs], dtype=float), [b[2] for b in bs])
-        for lod, bs in bulbs.items()
-    }
-
-    def behind(r) -> tuple[str | None, bool]:
-        """(function of the bulb behind r, whether its outline holds r's centre)."""
-        if r.lod not in arrays:
-            return None, False
-        corners, centres, functions = arrays[r.lod]
-        x, y, z = r.centre
-        dz = np.abs(centres[:, 2] - z)
-        reach = dz < CLEAR_LENS_REACH
-        a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
-
-        def side(p, q):  # which side of edge p -> q the centre lies on, seen from behind
-            return (q[:, 0] - p[:, 0]) * (y - p[:, 1]) - (q[:, 1] - p[:, 1]) * (x - p[:, 0])
-
-        d1, d2, d3 = side(a, b), side(b, c), side(c, a)
-        inside = reach & (((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0)))
-        if inside.any():
-            return functions[int(np.where(inside, dz, np.inf).argmin())], True
-        across = np.where(reach, np.linalg.norm(centres[:, :2] - (x, y), axis=1), np.inf)
-        i = int(across.argmin())
-        return (functions[i], False) if across[i] < CLEAR_LENS_REACH else (None, False)
-
-    def indicate(r) -> None:
-        r.function = BRAKE_IND
-        if r.side == "C":
-            r.side = "L" if r.centre[0] > 0 else "R"
-
-    for n in from_lens:
-        r = records[n]
-        if r.function != TAIL:
-            continue
-        function, outline = behind(r)
-        if function == REVERSE and outline and n in red_by_texel:
-            r.function, r.colour = REVERSE, WHITE
-        elif function in INDICATING:
-            indicate(r)
-    indicating = {r.side for r in records if not r.front and r.function in INDICATING}
-    for n in red_indicators:
-        if records[n].function == TAIL and records[n].side not in indicating:
-            indicate(records[n])
-
-
-# A rear indicator lamp with this share of its area drawn red is a red indicator that brakes too
-# (LampPlan._place_clear); with less, its clear or amber part stays an amber indicator (the
-# Mercedes S65 AMG's clear strip).
-RED_INDICATOR_SHARE = 0.9
-
-
 REFLECTORS = ("textured_reflector", "reflector")
 LAMP_COVERS = ("glass", "lights_glass", "lights_gls_noemit")  # = glass.LAMP_MATERIALS
-HEAD_UNIT_DEPTH = 0.3  # m behind a headlight section's cover (dsf_materials.COVER_DEPTH)
+HEAD_UNIT_DEPTH = 0.3  # m behind a headlight section's cover
 HEAD_UNIT_PAD = 0.02  # m round its outline
 # Head lamp sections: headlightL/R and their covers glassLHL/RHL (lexanLHL/RHL on race cars,
 # forza_materials.glass_name), matched on the lower-case name.
 HEAD_SECTION = re.compile(r"headlight|glass[lr]hl")
-
-
-def _headlight_reflectors(
-    sections,
-    place,
-    mid_z: float,
-    reach: dict | None = None,
-    native_lenses: frozenset = frozenset(),
-    active_lods: frozenset[int] | None = None,
-) -> list[Tri]:
-    """Head-lamp triangles for a car without head-lamp techniques or clear front
-    lenses: the reflectors of its headlight sections (headlightL/R, glassLHL/RHL)
-    ahead of the wheelbase midpoint, else their lamp-cover glass (MIT_HKS_06,
-    PEU_3_905EVO_93). Race cars whose headlights are decals (badge) get none. reach: as
-    _front_tris."""
-    lamp_sections = [s for s in sections if HEAD_SECTION.match(glass_name(s.name))]
-    for materials in (REFLECTORS, LAMP_COVERS):
-        out = _front_tris(lamp_sections, materials, place, mid_z, reach, skip_subs=native_lenses)
-        if out and (active_lods is None or any(r.lod in active_lods for r in out)):
-            return out
-    return []
 
 
 def _is_coloured_lamp_cover(section, sub, tris, texel) -> bool:
@@ -1240,59 +946,6 @@ def _promote_fm4_bare_heads(sections, place, mid_z: float, records: list[Tri], r
     return added
 
 
-def _build_native_plan(sections, place, mid_z: float, texel, *, fh1: bool, native_lenses: frozenset) -> LampPlan:
-    """Native v4 GPU lamp planning: use Forza's emitting techniques as ground truth.
-
-    Passive optical layers (`detail_glass_*`, `lights_glass`, `glass`, `lights_gls_noemit`,
-    `textured_reflector`, `reflector`) never create lamps or steal UPVH slots here; they only
-    receive broken-lamp shatter `s9.byte2` later via `bind_native_optics()`. Only genuine
-    bare-headlight FM4 LODs (with zero `head_light*` emitter) promote front reflector bowls.
-    """
-    plan = LampPlan()
-    has_fh1_head_emitter = fh1 and any(
-        sub.material.lower() in FH1_HEAD_EMITTERS for s in sections for sub in s.subsections
-    )
-    records: list[Tri] = []
-    reach: dict = {}
-    for section in sections:
-        for sub in section.subsections:
-            mat = sub.material
-            if fh1 and (mat == "fullbeam" or (has_fh1_head_emitter and mat in ("head_light", "head_light2"))):
-                continue
-            entry = TECHNIQUE_FUNCTION.get(mat)
-            if entry is None or entry[0] == LENS:
-                continue
-            function, named_side = entry
-            pool = section.vertices_for(sub)
-            tris = list(sub.triangles())
-            if not tris:
-                continue
-            pts_all = [[place.point(pool[i].position) for i in t] for t in tris]
-            on_centre = _on_centre_line(pts_all)
-            colour = TECHNIQUE_COLOUR.get(mat, FUNCTION_COLOUR.get(function, WHITE))
-            for k, (t, pts) in enumerate(zip(tris, pts_all)):
-                normals = [place.normal(pool[i].normal) for i in t]
-                area, centre, normal = _tri_geometry(pts, normals)
-                front = centre[2] > mid_z
-                if function == HEAD and not front:
-                    # Rear `oldhead`/`head_light` (e.g. AUS_MiniCooperS_65 boot plate lamp, #264).
-                    continue
-                side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
-                c = (WHITE if front else RED) if function == POSITION else colour
-                records.append(Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts), None))
-                if side == "C" and on_centre[k] is not None:
-                    reach[id(records[-1])] = on_centre[k]
-    if not fh1:
-        records += _promote_fm4_bare_heads(sections, place, mid_z, records, reach, native_lenses, texel)
-    _joined_centre(records, reach)
-    if fh1:
-        _brake_only(records, set())
-    else:
-        _high_brake(records)
-    plan._cluster(records)
-    return plan
-
-
 @dataclass
 class LampPlan:
     """Lamp per Forza triangle, and the host light entries the lamps use.
@@ -1305,7 +958,6 @@ class LampPlan:
     tri_lamp: dict = field(default_factory=dict)  # (id(sub), triangle index) -> lamp key
     unlit: list = field(default_factory=list)  # lamp keys that got no entry
     slots: list = field(default_factory=list)  # per host light entry: (offset, id, Lamp | None)
-    fallback_lenses: set = field(default_factory=set)  # id(sub) of native lenses kept on Lights (no drawn backing)
     optics_tri_lamp: dict = field(default_factory=dict)  # (id(sub), tri_idx) -> lamp key (non-emitting shatter/s9 only)
 
     @classmethod
@@ -1314,58 +966,38 @@ class LampPlan:
         sections,
         place,
         mid_z: float,
-        lenses=frozenset(),
         texel=None,
-        seen=None,
         *,
         fh1: bool = False,
         native_lenses: frozenset = frozenset(),
-        drawn_lods: frozenset[int] | None = None,
-        native_optics: bool = False,
     ) -> LampPlan:
-        """sections: Forza body sections (all LODs). place: forza2dsf.Placement.
+        """Native v4 GPU lamp planning: use Forza's emitting techniques as ground truth.
+
+        Passive optical layers (`detail_glass_*`, `lights_glass`, `glass`, `lights_gls_noemit`,
+        `textured_reflector`, `reflector`) never create lamps or steal UPVH slots here; they only
+        receive broken-lamp shatter `s9.byte2` later via `bind_native_optics()`. Only genuine
+        bare-headlight FM4 LODs (with zero `head_light*` emitter) promote front reflector bowls.
+
+        sections: Forza body sections (all LODs). place: forza2dsf.Placement.
         mid_z: DSF z of the wheelbase midpoint (front lamps are ahead of it).
-        lenses: id(sub) of lamp-cover glass subsections drawn as lamp texels
-        (dsf_materials.Texturing.lens_subs); they light like clear lenses,
-        with the lamp behind each triangle (the DMC-12's grid lens: tail,
-        indicator and reverse cells over one reflector).
-        texel: (section, sub, triangle) -> mean Forza texel or None
-        (texel_sampler); rear lens triangles on red texels are tail lamps
-        whatever their technique says (_lens_classes).
-        seen: (section, sub, triangle) -> the class of the texels the car draws it with
-        (seen_sampler over the lens bake's atlas, dsf_materials.Texturing.atlases): rear lamp
-        triangles on red ones light only with a red lamp (_place_clear).
+        texel: (section, sub, triangle) -> mean Forza texel or None (`texel_sampler`); used on
+        bare-headlight FM4 cars to reject red/amber corner covers and reflectors.
         fh1: the car is FH1's, whose tail techniques' lamp states say which rear lamps brake only
-        (_brake_only); FM4 cars keep the height rule (_high_brake, #512).
-        native_optics: native v4 GPU shaders render all lenses, covers, and backing reflectors, so
-        only real Forza emitting techniques (plus bare-headlight FM4 reflector bowls) create lamps."""
-        if native_optics:
-            return _build_native_plan(sections, place, mid_z, texel, fh1=fh1, native_lenses=native_lenses)
+        (`_brake_only`); FM4 cars keep the height rule (`_high_brake`, #512).
+        """
         plan = cls()
         has_fh1_head_emitter = fh1 and any(
             sub.material.lower() in FH1_HEAD_EMITTERS for s in sections for sub in s.subsections
         )
-        records, clear = [], []  # clear lenses are placed after the lamps
-        front_reflectors = []  # unlit, but a lamp a lens in front of them shows (_place_clear)
-        red_indicators = []  # records of amber-technique lens triangles on red texels
-        red_by_texel = set()  # records of lens triangles red by their texels, not their technique
-        from_lens = set()  # records of lens triangles
-        yellow_front = []  # records of front selective-yellow lens triangles (yellow_lens)
-        reach = {}  # id(record) -> |x| its centre piece reaches (_joined_centre)
+        records: list[Tri] = []
+        reach: dict = {}
         for section in sections:
             for sub in section.subsections:
-                if fh1 and (
-                    sub.material == "fullbeam"
-                    or (has_fh1_head_emitter and sub.material in ("head_light", "head_light2"))
-                ):
+                mat = sub.material
+                if fh1 and (mat == "fullbeam" or (has_fh1_head_emitter and mat in ("head_light", "head_light2"))):
                     continue
-                entry = TECHNIQUE_FUNCTION.get(sub.material)
-                if entry is None and id(sub) in lenses:
-                    entry = (LENS, None)
-                rear_reflector = entry is None and sub.material in REFLECTORS
-                if rear_reflector:
-                    entry = (LENS, None)
-                if entry is None:
+                entry = TECHNIQUE_FUNCTION.get(mat)
+                if entry is None or entry[0] == LENS:
                     continue
                 function, named_side = entry
                 pool = section.vertices_for(sub)
@@ -1373,215 +1005,29 @@ class LampPlan:
                 if not tris:
                     continue
                 pts_all = [[place.point(pool[i].position) for i in t] for t in tris]
-                # A centre lamp is a piece on the centre line (_on_centre_line), not a whole
-                # subsection: Forza draws the Viper GTS-R's rear emblem with the `body` section's
-                # tail_light, beside the side tails, and per subsection its halves were left and
-                # right tail lamps rather than the high stop lamp (_high_brake, #405).
                 on_centre = _on_centre_line(pts_all)
-                colour = TECHNIQUE_COLOUR.get(sub.material, FUNCTION_COLOUR.get(function, WHITE))
-                classes, red_lens = None, False
-                yellow = False
-                if function == LENS:
-                    colour = LENS_COLOUR.get(sub.material, WHITE)
-                    if texel is not None:
-                        classes, red_lens = _lens_classes(section, sub, tris, pts_all, texel, colour, mid_z)
-                        if colour == AMBER:
-                            yellow = yellow_lens(_mean_texel(section, sub, tris, texel))
+                colour = TECHNIQUE_COLOUR.get(mat, FUNCTION_COLOUR.get(function, WHITE))
                 for k, (t, pts) in enumerate(zip(tris, pts_all)):
                     normals = [place.normal(pool[i].normal) for i in t]
                     area, centre, normal = _tri_geometry(pts, normals)
                     front = centre[2] > mid_z
-                    shown = None if front or seen is None else seen(section, sub, t)
-                    if rear_reflector:
-                        # A rear lamp's reflector lights with the lamp it belongs to, like a
-                        # clear lens: under a clear cover it is what the player sees (the Devon
-                        # GTX's red reflectors round a 15-triangle tail_light), and unlit the
-                        # tail lamps were dark at night (issue #160). Front reflectors stay
-                        # unlit: head lamps glow by day from their lens or bulb (#124).
-                        reflector = Tri(
-                            sub, k, LENS, "C", front, WHITE, area, centre, normal, sub.lod, tuple(pts), shown
-                        )
-                        (front_reflectors if front else clear).append(reflector)
+                    if function == HEAD and not front:
+                        # Rear `oldhead`/`head_light` (e.g. AUS_MiniCooperS_65 boot plate lamp, #264).
                         continue
-                    if named_side:
-                        side = named_side
-                    elif on_centre[k] is not None:
-                        side = "C"
-                    else:
-                        side = "L" if centre[0] > 0 else "R"
-                    f, c = function, colour
-                    if f == HEAD and not front:
-                        # A head lamp technique behind the wheelbase midpoint is no head lamp:
-                        # vanilla has no rear 0x01 entry and lights no plate. The 510's coarse
-                        # LOD 2 tail lamps, the Mini 65's plate lamp on its boot, the A4 Avant's
-                        # `fullbeam` tail lamp bulbs (#264): as rear head lamps they took rear
-                        # light entries from the real rear lamps and lit white with the head
-                        # lamps. Placed like a clear lens, with the lamp it lies in or over.
-                        clear.append(
-                            Tri(sub, k, LENS, side, front, WHITE, area, centre, normal, sub.lod, tuple(pts), shown)
-                        )
-                        continue
-                    if f == POSITION:
-                        c = WHITE if front else RED  # front parking / DRL, rear tail marker
-                    # What the player sees at the rear is the lens texture: red
-                    # texels are a tail lamp whatever the technique, and a rear
-                    # "amber" lens that is mostly red texels is a red lens.
-                    if (
-                        f == LENS
-                        and classes is not None
-                        and not front
-                        and (classes[k] == "red" or (red_lens and classes[k] != "amber"))
-                    ):
-                        if c == AMBER:
-                            side = side if side != "C" else ("L" if centre[0] > 0 else "R")
-                            red_indicators.append(len(records))
-                        if c != RED:
-                            red_by_texel.add(len(records))
-                        c = RED
-                    if f == LENS:
-                        # Amber lenses are indicators (a yellow one at the front may cover a
-                        # head lamp, _yellow_head_covers), red ones at the rear tail lamps;
-                        # clear ones light with the lamp behind them.
-                        if c == AMBER:
-                            f = INDICATOR
-                            if yellow and front:
-                                yellow_front.append(len(records))
-                            side = side if side != "C" else ("L" if centre[0] > 0 else "R")
-                        elif c == RED and not front:
-                            f = TAIL
-                        else:
-                            clear.append(
-                                Tri(sub, k, LENS, side, front, c, area, centre, normal, sub.lod, tuple(pts), shown)
-                            )
-                            if side == "C" and on_centre[k] is not None:
-                                reach[id(clear[-1])] = on_centre[k]  # front clear lenses may become head lamps
-                            continue
-                        from_lens.add(len(records))
-                    records.append(Tri(sub, k, f, side, front, c, area, centre, normal, sub.lod, tuple(pts), shown))
+                    side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
+                    c = (WHITE if front else RED) if function == POSITION else colour
+                    records.append(Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts)))
                     if side == "C" and on_centre[k] is not None:
                         reach[id(records[-1])] = on_centre[k]
-        active_lods = (
-            frozenset(drawn_lods)
-            if drawn_lods is not None
-            else frozenset(sub.lod for s in sections for sub in s.subsections)
-        )
-        sub_lod = {id(sub): sub.lod for s in sections for sub in s.subsections}
-        has_drawn_head = any(
-            r.function == HEAD and r.front and r.lod in active_lods and id(r.sub) not in native_lenses for r in records
-        )
-        if not has_drawn_head:
-            # No emitting head-lamp technique on the drawn LODs (CHE_CorvetteGS_10,
-            # DOD_RamSRT10_06, FOR_MustangSVTCobraR_93, CHE_3_CorvetteC5R_04, MER_CLKGTR_98):
-            # try non-native front clear lenses on drawn LODs, then headlight-section reflectors
-            # and front reflectors behind headlight covers (_bare_head_units: PEU_3_905EVO_93).
-            # Only when NO non-native backing exists on drawn LODs do we fall back to the native
-            # front clear lenses / covers themselves (MIT_HKS_06, JAG_XJ220_93 pop-ups down),
-            # which _strip_native_lenses keeps emitting and reports in plan.fallback_lenses.
-            front_clear = [r for r in clear if r.front and r.lod in active_lods and id(r.sub) not in native_lenses]
-            if front_clear:
-                skip_ids = {id(r) for r in front_clear}
-                clear = [r for r in clear if id(r) not in skip_ids]
-                for r in front_clear:
-                    records.append(Tri(r.sub, r.k, HEAD, r.side, True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts))
-                    if id(r) in reach:
-                        reach[id(records[-1])] = reach[id(r)]
-            else:
-                refl = _headlight_reflectors(sections, place, mid_z, reach, native_lenses, active_lods)
-                bare = _bare_head_units(
-                    sections,
-                    place,
-                    mid_z,
-                    [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses] + refl,
-                    texel=texel,
-                )
-                added = refl + bare
-                if any(r.lod in active_lods for r in added):
-                    records += added
-                else:
-                    fb_clear = [r for r in clear if r.front]
-                    if fb_clear:
-                        clear = [r for r in clear if not r.front]
-                        for r in fb_clear:
-                            records.append(
-                                Tri(r.sub, r.k, HEAD, r.side, True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts)
-                            )
-                            if id(r) in reach:
-                                reach[id(records[-1])] = reach[id(r)]
-                    else:
-                        records += _headlight_reflectors(sections, place, mid_z, reach)
-        else:
-            records += _bare_head_units(
-                sections,
-                place,
-                mid_z,
-                [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses],
-                texel=texel,
-            )
-        _yellow_head_covers(records, yellow_front, from_lens)
-        _red_lens_indicators(records, from_lens, red_indicators, red_by_texel)
+        if not fh1:
+            records += _promote_fm4_bare_heads(sections, place, mid_z, records, reach, native_lenses, texel)
         _joined_centre(records, reach)
-        names = {id(sub): s.name for s in sections for sub in s.subsections}
-        before = [r.function for r in records]
         if fh1:
-            _brake_only(records, from_lens)
+            _brake_only(records)
         else:
             _high_brake(records)
         plan._cluster(records)
-        placed = None
-        if fh1 and any(r.function != f for r, f in zip(records, before)):
-            placed = plan._placed_before_split(records, before, clear, red_by_texel, names, front_reflectors)
-        plan._place_clear(
-            clear,
-            records,
-            red_by_texel,
-            names,
-            front_reflectors,
-            placed=placed,
-            native_lenses=native_lenses,
-            active_lods=active_lods,
-        )
-        plan._strip_native_lenses(native_lenses, sub_lod, active_lods)
         return plan
-
-    def _strip_native_lenses(
-        self, native_lenses: frozenset, sub_lod: dict[int, int], active_lods: frozenset[int]
-    ) -> None:
-        """Remove native GPU lens/cover triangles from tri_lamp only for lamps that have an
-        emitting non-native backing surface on their finest drawn LOD. Any lamp whose drawn
-        geometry consists solely of native lenses/covers (e.g. standalone amber bumper/side
-        indicators or cover-only headlamps) stays in tri_lamp and its subsections are recorded
-        in ``fallback_lenses`` so the converter renders them on DSF's Lights shader."""
-        if not native_lenses:
-            return
-        orig = dict(self.tri_lamp)
-        by_key: dict[tuple, list[tuple[int, int]]] = {}
-        for tk, key in orig.items():
-            by_key.setdefault(key, []).append(tk)
-        keep: dict[tuple[int, int], tuple] = {}
-        fallback: set[int] = set()
-        for key, tks in by_key.items():
-            drawn_tks = [tk for tk in tks if sub_lod.get(tk[0]) in active_lods]
-            finest_drawn = min((sub_lod[tk[0]] for tk in drawn_tks), default=None)
-            has_backing = finest_drawn is not None and any(
-                tk[0] not in native_lenses and sub_lod.get(tk[0]) == finest_drawn for tk in drawn_tks
-            )
-            if has_backing:
-                for tk in tks:
-                    if tk[0] not in native_lenses:
-                        keep[tk] = key
-            else:
-                for tk in tks:
-                    keep[tk] = key
-                    if tk[0] in native_lenses:
-                        fallback.add(tk[0])
-        # If a subsection falls back to opaque Lights, preserve all of its lamp assignments so
-        # it never turns opaque without emitting for every lamp it covers.
-        if fallback:
-            keep.update({tk: key for tk, key in orig.items() if tk[0] in fallback})
-        self.tri_lamp = keep
-        self.fallback_lenses = fallback
-        used = set(self.tri_lamp.values())
-        self.lamps = {k: lp for k, lp in self.lamps.items() if k in used}
 
     def _cluster(self, records) -> None:
         """Group triangles by (function, side, end) and split each group into
@@ -1612,310 +1058,6 @@ class LampPlan:
                 if r.lod != finest:
                     lamp.measure(r.lod, r.area, r.centre, r.normal)
                 self.tri_lamp[(id(r.sub), r.k)] = lamp.key
-
-    def _placed_before_split(self, records, before, clear, skip, sections, front_reflectors) -> dict:
-        """Where the clear lenses, covers and reflectors go when _brake_only has split FH1 tail lamps
-        into stop and tail lamps (#558). Which lamp a clear part belongs to is where it is, and the
-        split is a lamp state: the parts are placed (_place_clear) on the plan as it was before the
-        split (`before`: the records' functions); a part whose lamp didn't split takes the lamp its
-        lamp's triangles are in now. A part of a lamp that split into a stop and a tail lamp is left
-        to _place_clear (its nearest part, by their centres). {id(Tri): lamp key, or None for a part
-        the plan before the split left unlit}. Without it the nearest lamp
-        centre moved with the split: the Maserati MC12 Corsa's and Mercedes C63 AMG 12's rear
-        reflectors went from the indicator and reverse lamps they surround to the tail lamp left
-        beside them and glowed while rolling."""
-        import dataclasses
-
-        copies = [dataclasses.replace(r, function=f) for r, f in zip(records, before)]
-        pre = LampPlan()
-        pre._cluster(copies)
-        pre._place_clear(clear, copies, skip, sections, front_reflectors)
-        parts: dict = {}  # lamp key before the split -> [(triangle centre, lamp key now)]
-        for r in records:
-            old, new = pre.tri_lamp.get((id(r.sub), r.k)), self.tri_lamp.get((id(r.sub), r.k))
-            if old is not None and new is not None:
-                parts.setdefault(old, []).append((r.centre, new))
-        out = {}
-        for r in (*clear, *front_reflectors):
-            old = pre.tri_lamp.get((id(r.sub), r.k))
-            if old is None:
-                out[id(r)] = None
-            elif old in parts and len({k for _, k in parts[old]}) == 1:
-                out[id(r)] = parts[old][0][1]
-        return out
-
-    def _place_clear(
-        self,
-        clear,
-        records,
-        skip=frozenset(),
-        sections=None,
-        front_reflectors=(),
-        placed=None,
-        *,
-        native_lenses: frozenset = frozenset(),
-        active_lods: frozenset[int] | None = None,
-    ) -> None:
-        """What clear lenses, lamp covers baked as lenses and rear reflectors light with: a lamp
-        that lies behind them, seen along the car's axis. They used to light with the nearest
-        lamp within CLEAR_LENS_REACH, so a cover over a reflector with no lamp of its own lit
-        with a lamp beside it: the VW GTI VR6's bumper fog covers glowed with its head lamps,
-        which Forza never lights (issue #174).
-
-        - A rear reflector piece (triangles joined by their corners, CLEAR_PIECE_SNAP) lights
-          with the lamps whose triangles lie inside its outline along z (its convex hull: a bowl
-          often has a hole where the bulb sits), within CLEAR_LENS_REACH either way along z,
-          each triangle with the nearest of them.
-        - A lens or cover triangle lights with the lamp surface right behind it (inside its
-          outline along z, up to CLEAR_LENS_REACH deep; lamp triangles and the reflectors lit
-          above), the rest of its piece with the nearest of the lamps the piece has behind it.
-          Front reflectors (`front_reflectors`) take a lamp by the reflector rule too, but only
-          as what lies behind a lens: they stay unlit themselves (head lamps glow by day from
-          their lens or bulb, #124), while a lens over a projector bowl beside the bulb's
-          lights with it (the Alfa Brera's three bowls, one bulb).
-        - A piece with no lamp behind it or in it lights with the nearest lamp of its own Forza
-          section within CLEAR_LENS_REACH (the VW GTI VR6's small reflector cups beside its tail
-          bulbs); a lens or cover piece, else with one whose outline along z overlaps its own
-          within CLEAR_LENS_REACH (the Dodge SRT-4's head lamp lens, wrapped round its bulb);
-          else it stays unlit.
-
-        placed: {id(Tri): lamp key or None} decided on the plan before the FH1 stop split
-        (_placed_before_split), used in place of the choices here.
-
-        Lamp centres for "nearest" leave out the lens triangles that are red by their texels
-        (`skip`, record indices): with them a tail lamp's centre moved onto its red lens and
-        clear lenses that lit with it went to the reverse lamp (JAG_XFR_10). sections: id(sub)
-        -> its section's name."""
-        import numpy as np
-
-        centres = {}  # lamp key -> [area, weighted centre sum] on the lamp's finest LOD
-        surfaces: dict = {}  # (lod, front) -> ([corners], [lamp key]) of lamp triangles
-        own: dict = {}  # (section, lod, front) -> lamp keys of its lamp triangles
-        sections = sections or {}
-        for n, r in enumerate(records):
-            key = self.tri_lamp.get((id(r.sub), r.k))
-            if key is None:
-                continue
-            own.setdefault((sections.get(id(r.sub)), r.lod, r.front), set()).add(key)
-            if r.pts:
-                pts, keys = surfaces.setdefault((r.lod, r.front), ([], []))
-                pts.append(r.pts)
-                keys.append(key)
-            if n in skip or r.lod != min(self.lamps[key].per_lod):
-                continue
-            acc = centres.setdefault(key, [0.0, [0.0, 0.0, 0.0]])
-            acc[0] += r.area
-            for i in range(3):
-                acc[1][i] += r.centre[i] * r.area
-
-        def centre(key):
-            acc = centres.get(key)
-            return tuple(c / acc[0] for c in acc[1]) if acc and acc[0] else self.lamps[key].position
-
-        def nearest(keys, r):
-            return min(keys, key=lambda k: (math.dist(centre(k), r.centre), k))
-
-        def same_section(rs):
-            """The piece's own section's lamps whose centre is within CLEAR_LENS_REACH of it."""
-            keys = own.get((sections.get(id(rs[0].sub)), rs[0].lod, rs[0].front), set())
-            return {k for k in keys if any(math.dist(centre(k), r.centre) < CLEAR_LENS_REACH for r in rs)}
-
-        def overlapping(rs, corners, keys):
-            """Lamps whose triangles' outline along z overlaps the piece's, within CLEAR_LENS_REACH."""
-            if not keys:
-                return set()
-            pts = np.array([r.pts for r in rs], float).reshape(-1, 3)
-            lo, hi = pts.min(0), pts.max(0)
-            c_lo, c_hi = corners.min(1), corners.max(1)
-            hit = (
-                (c_lo[:, 0] < hi[0])
-                & (c_hi[:, 0] > lo[0])
-                & (c_lo[:, 1] < hi[1])
-                & (c_hi[:, 1] > lo[1])
-                & (c_hi[:, 2] > lo[2] - CLEAR_LENS_REACH)
-                & (c_lo[:, 2] < hi[2] + CLEAR_LENS_REACH)
-            )
-            return {keys[i] for i in np.nonzero(hit)[0]}
-
-        surface_cache: dict = {}
-
-        def surface(lod, front):
-            hit = surface_cache.get((lod, front))
-            if hit is None:
-                pts, keys = surfaces.get((lod, front), ([], []))
-                arr = np.array(pts, float).reshape(-1, 3, 3)
-                hit = (arr, keys, arr[:, :, 2].mean(1) if len(arr) else np.empty(0, float))
-                surface_cache[(lod, front)] = hit
-            return hit[0], hit[1]
-
-        def surface_with_z(lod, front):
-            surface(lod, front)
-            return surface_cache[(lod, front)]
-
-        def red(key) -> bool:
-            return self.lamps[key].colour == RED
-
-        def rename(key, function=None, cluster=None) -> None:
-            """Lamp `key` becomes a red `function` lamp (joining one of that key if there is), or
-            cluster `cluster` of its group."""
-            lamp = self.lamps.pop(key)
-            if function is not None:
-                lamp.function, lamp.colour = function, RED
-            if cluster is not None:
-                lamp.cluster = cluster
-            new = lamp.key
-            into = self.lamps.setdefault(new, lamp)
-            if into is not lamp:
-                for lod, acc in lamp.per_lod.items():
-                    dst = into.per_lod.setdefault(lod, [0.0, [0.0] * 3, [0.0] * 3, 0])
-                    dst[0] += acc[0]
-                    for i in range(3):
-                        dst[1][i] += acc[1][i]
-                        dst[2][i] += acc[2][i]
-                    dst[3] += acc[3]
-            for t, k in self.tri_lamp.items():
-                if k == key:
-                    self.tri_lamp[t] = new
-            for _, keys in surfaces.values():
-                keys[:] = [new if k == key else k for k in keys]
-            for keys in own.values():
-                if key in keys:
-                    keys.discard(key)
-                    keys.add(new)
-            for k in list(options):
-                inside, rs = options[k]
-                options[k] = ({new if x == key else x for x in inside}, rs)
-            centres.pop(key, None)
-
-        def fit(r, key, keys, rs):
-            """key, unless r is a rear triangle on red texels (Tri.seen) and key's lamp isn't
-            red: then the nearest red one of `keys` (the lamps behind or inside its piece), else
-            of its section's (same_section), else the red lamp with a triangle nearest r within
-            CLEAR_LENS_REACH, else None (unlit). Forza draws some reverse and indicator bulbs,
-            the reflectors round them and lenses and covers over them on red texels (the
-            Mercedes S65 AMG's lower tail lamp halves, the Lexus IS F's boot lid lamps, the
-            Dodge Durango's covers). Lit with the reverse or an amber indicator lamp, the red lit
-            white or amber when reversing or indicating (a lamp glows in its entry's colour)
-            and never braked; vanilla draws its reverse lamps white and its indicators amber
-            and lights its red rear lamp texels with the tail and brake lamps (issue #103)."""
-            if key is None or r.front or r.seen != "red" or red(key):
-                return key
-            reds = {k for k in keys if red(k)} or {k for k in same_section(rs) if red(k)}
-            if reds:
-                return nearest(reds, r)
-            corners, all_keys = surface(r.lod, r.front)
-            if not all_keys:
-                return None
-            d = np.linalg.norm(corners.mean(1) - r.centre, axis=1)
-            d = np.where([red(k) for k in all_keys], d, np.inf)
-            i = int(d.argmin())
-            return all_keys[i] if d[i] < CLEAR_LENS_REACH else None
-
-        options: dict = {}  # id(Tri) -> (the lamps behind or inside its piece, the piece): for fit
-        by_sub: dict = {}
-        for r in clear:
-            side = "L" if r.centre[0] > 0 else "R"
-            by_sub.setdefault((id(r.sub), r.front, side), []).append(r)
-        pieces = []
-        for rs in by_sub.values():
-            pieces += [[rs[m] for m in members] for members in _pieces([r.pts for r in rs])]
-        by_front: dict = {}
-        for r in front_reflectors:
-            by_front.setdefault((id(r.sub), "L" if r.centre[0] > 0 else "R"), []).append(r)
-        for rs in by_front.values():
-            pieces += [[rs[m] for m in members] for members in _pieces([r.pts for r in rs])]
-        non_native_keys = {
-            self.tri_lamp[(id(r.sub), r.k)]
-            for r in records
-            if (id(r.sub), r.k) in self.tri_lamp
-            and id(r.sub) not in native_lenses
-            and (active_lods is None or r.lod in active_lods)
-        }
-        reflectors = [rs for rs in pieces if rs[0].sub.material in REFLECTORS]
-        lit = []
-        for rs in reflectors:
-            corners, keys = surface(rs[0].lod, rs[0].front)
-            pts = np.array([r.pts for r in rs], float).reshape(-1, 3)
-            hull = _hull_xy(pts[:, :2])
-            inside = set()
-            if keys and len(hull) >= 3:
-                c = corners.mean(1)
-                z0, z1 = pts[:, 2].min() - CLEAR_LENS_REACH, pts[:, 2].max() + CLEAR_LENS_REACH
-                near = (c[:, 2] > z0) & (c[:, 2] < z1) & _in_hull(hull, c[:, :2])
-                inside = {keys[i] for i in np.nonzero(near)[0]}
-            inside = inside or same_section(rs)
-            if inside:
-                for r in rs:
-                    key = nearest(inside, r)
-                    if placed is not None and id(r) in placed:  # placed before the stop split
-                        key = placed[id(r)]
-                        if key is None:
-                            continue
-                    if not r.front or (native_lenses and key not in non_native_keys):
-                        self.tri_lamp[(id(r.sub), r.k)] = key
-                        options[id(r)] = (inside, rs)
-                    lit.append((r, key))
-        for r, key in lit:
-            pts, keys = surfaces.setdefault((r.lod, r.front), ([], []))
-            pts.append(r.pts)
-            keys.append(key)
-        if lit:
-            surface_cache.clear()
-        for rs in pieces:
-            if rs[0].sub.material in REFLECTORS:
-                continue
-            corners, keys, z = surface_with_z(rs[0].lod, rs[0].front)
-            got = _inside_xy_batch(rs, corners, keys, z)
-            behind = set(got.values()) or same_section(rs) or overlapping(rs, corners, keys)
-            for r in rs:
-                key = got.get(id(r)) or (nearest(behind, r) if behind else None)
-                if placed is not None and id(r) in placed:  # placed before the stop split
-                    key = placed[id(r)]
-                if key is not None:
-                    self.tri_lamp[(id(r.sub), r.k)] = key
-                    options[id(r)] = (behind | set(got.values()), rs)
-        # What each lamp triangle, lens, cover and reflector is drawn with, last: lenses found the
-        # lamp behind them by what they lie over (the Honda Integra Type R Mugen's white lenses
-        # over its red-drawn reverse bulbs light with the reverse lamp; the Lamborghini
-        # Countach's amber lenses with the indicator whose bulbs are drawn red).
-        drawn = [r for r in (*records, *clear) if not r.front and r.seen is not None]
-        indicators: dict = {}
-        for r in drawn:
-            key = self.tri_lamp.get((id(r.sub), r.k))
-            if key is not None and key[0] == INDICATOR:
-                indicators.setdefault(key, []).append(r)
-        for key, rs in indicators.items():
-            finest = min(r.lod for r in rs)
-            red_area = sum(r.area for r in rs if r.lod == finest and r.seen == "red")
-            if red_area >= RED_INDICATOR_SHARE * sum(r.area for r in rs if r.lod == finest):
-                rename(key, BRAKE_IND)
-        # The indicators left keep their order, the first cluster 0 (assign ranks the others last:
-        # the Ford Sierra RS500's main amber indicator lost its entry when its red side lamp,
-        # cluster 0, went).
-        for side in ("L", "R"):
-            left = sorted(k for k in self.lamps if k[0] == INDICATOR and k[1] == side and not k[2])
-            for n, k in enumerate(left):
-                if k[3] != n:
-                    rename(k, cluster=n)
-        for r in drawn:
-            key = self.tri_lamp.get((id(r.sub), r.k))
-            # Explicit FH1 outer lamp-glass techniques (`lights_gls_indicator_*`,
-            # `lights_gls_reverse_light`) emit only IndicatorLightColor / ReverseLightColor
-            # in Forza's shaders (US-spec all-red indicators like VW_Beetle_04 already became
-            # BRAKE_IND above). Do not strip shadowed-orange rib or hairline-seam triangles
-            # off these outer lenses onto tail/brake (BMW_M3E30_91, HON_CRXsi_91, PEU_205T16_84).
-            if (
-                key is None
-                or r.seen != "red"
-                or red(key)
-                or r.sub.material.startswith(("lights_gls_indicator_", "lights_gls_reverse_light"))
-            ):
-                continue
-            key = fit(r, key, *options.get(id(r), (set(), [r])))
-            if key is None:
-                del self.tri_lamp[(id(r.sub), r.k)]
-            else:
-                self.tri_lamp[(id(r.sub), r.k)] = key
 
     # -- host light entries --
     def assign(self, upvh: bytes) -> LampPlan:
@@ -2019,40 +1161,6 @@ class LampPlan:
                 lamp.daytime = daytime
         return self
 
-    def rear_tail_lamp(self, sub, k) -> int | None:
-        """The number of triangle k of `sub`'s lamp when it is a rear red lamp with an entry (tail,
-        brake, brake and indicator: 0x18, 0x02, 0x19 / 0x1A), for dsf_materials.Binding.set_rear_lamps; None
-        for any other triangle."""
-        key = self.tri_lamp.get((id(sub), k))
-        lamp = self.lamps.get(key)
-        if lamp is None or lamp.front or lamp.light_id is None or lamp.function not in REAR_TAIL_FUNCTIONS:
-            return None
-        return list(self.lamps).index(key)
-
-    def front_head_lamp(self, sub, k) -> int | None:
-        """The number of triangle k of `sub`'s lamp when it is a front head lamp with an entry, for
-        dsf_materials.Texturing.head_filters; None for any other triangle."""
-        key = self.tri_lamp.get((id(sub), k))
-        lamp = self.lamps.get(key)
-        if lamp is None or not lamp.front or lamp.light_id is None or lamp.function != HEAD:
-            return None
-        return list(self.lamps).index(key)
-
-    def tint_heads(self, filters: dict) -> dict:
-        """Each front head lamp's colour b2 from the lens filters its glow passes (filters: lamp
-        number -> mean linear RGB, Texturing.head_filters): the colour table entry nearest to its
-        colour times the filter (glow_colour). Returns {lamp key: (old b2, new b2)} of the lamps
-        that change."""
-        keys = list(self.lamps)
-        changed = {}
-        for n, rgb in filters.items():
-            lamp = self.lamps[keys[n]]
-            new = glow_colour(lamp.colour, rgb)
-            if new != lamp.colour:
-                changed[keys[n]] = (lamp.colour, new)
-                lamp.colour = new
-        return changed
-
     def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
         """Collect (surface_cache, own, by_end_side) of already-assigned backing lamps."""
         import numpy as np
@@ -2124,7 +1232,7 @@ class LampPlan:
         slot constants in the VS; FORZA_LampBacking resolves glow only from `emit_light_map`).
 
         Populates only `self.optics_tri_lamp`, leaving `self.lamps`, `self.tri_lamp`, `self.slots`,
-        `rear_tail_lamp()`, `front_head_lamp()`, `report()`, and `patch_upvh()` untouched."""
+        `report()`, and `patch_upvh()` untouched."""
         self.optics_tri_lamp.clear()
         self.__dict__.pop("_by_sub_light", None)
         self.__dict__.pop("_by_sub_emit_light", None)

@@ -52,7 +52,7 @@ BOOT_DEPTH = 0.55  # m below the boot lid's lowest point that the boot box spans
 BUMPER_CLEARANCE = 0.02  # m inward of a bumper skin's outer surface
 BUMPER_DEPTH = 0.6  # m inward of it that counts as behind the bumper
 INNER_REACH = 0.2  # m; trim triangle to the nearest paint triangle of its panel
-BAY_SKIP = (
+ZONE_SKIP = (
     "hood",
     "headlight",
     "taillight",
@@ -64,8 +64,11 @@ BAY_SKIP = (
     "seat",
     "wheel",
     "trunk",
+    "bumper",
+    "exhaust",
+    "numplate",
+    "numberplate",
 )
-ZONE_SKIP = BAY_SKIP + ("bumper", "exhaust", "numplate", "numberplate")
 # Exact ray-triangle occlusion for zone-tagged triangles that pass trim_art.seen_from_outside's
 # 2 cm depth buffer (which aliases fine slatted grilles into solid walls).
 RAY_EPS = 1e-3  # m; self-occlusion tolerance (above vertex rounding, well below BAY_CLEARANCE)

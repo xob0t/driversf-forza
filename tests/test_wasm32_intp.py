@@ -188,13 +188,11 @@ def test_rasterizers_32bit_clean():
         dash_scene._rasterize_curves_batch(cov, pts_c, uv_c, sign=1)
         assert cov.sum() > 0
 
-        # dsf_materials._zbuffer_fragments & _zbuffer
+        # dsf_materials._zbuffer_fragments
         pos = np.array([[[0.0, 0.0, 1.0], [0.05, 0.0, 1.0], [0.0, 0.05, 1.0]]], dtype=np.float64)
         uvs = np.array([[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], dtype=np.float64)
         s_idx, z_val, _, _ = dsf_materials._zbuffer_fragments(pos, uvs, 0.0, 0.0, 32, 32)
         assert len(s_idx) > 0 and len(z_val) == len(s_idx)
-        depth, _ = dsf_materials._zbuffer(pos, uvs, 0.0, 0.0, 32, 32)
-        assert np.isfinite(depth).any()
 
         # glass._bin_pane_csr
         g_tris = [(((0.0, 0.0), (0.2, 0.0), (0.0, 0.2)), None)]

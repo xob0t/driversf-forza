@@ -234,7 +234,7 @@ def _planned_trim(image, names, uvs, settings=None):
     section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
     (out,), _ = trim_art.split_trim_art([section], cache, settings=settings or {})
     with patch.object(fm, "AtlasCache", return_value=cache):
-        plan = dm.Texturing(Path(), bake_lenses=False).plan([out], {1})
+        plan = dm.Texturing(Path()).plan([out], {1})
     return out, plan
 
 
@@ -327,7 +327,7 @@ def test_two_solid_charts_and_a_non_glossy_swatch():
     assert report["body/frame"]["grey"] == 3
     assert [s.indices for s in out.subsections] == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
     with patch.object(fm, "AtlasCache", return_value=cache):
-        plan = dm.Texturing(Path(), bake_lenses=False).plan([out], {1})
+        plan = dm.Texturing(Path()).plan([out], {1})
     assert [plan.submaterial(out, sub).colour[0] for sub in out.subsections] == [73, 177, 177]
 
 

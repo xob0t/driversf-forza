@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import struct
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -386,8 +385,6 @@ def convert(
         )
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
-        if tex_full.texturing.lens_report:
-            report["lenses"] = tex_full.texturing.lens_report
 
     # Cockpit: fit the Forza cockpit and find the host's steering-wheel node first,
     # so the body's steering wheel can be skinned to it as well.
@@ -566,7 +563,7 @@ def convert(
         )
         lamp_hit = rcache.get(lamp_key) if lamp_key is not None else None
         if lamp_hit is not None:
-            lamps, cached_dds, tinted, cached_native_lamps = lamp_hit
+            lamps, cached_dds, cached_native_lamps = lamp_hit
             report["lights"] = lamps.report()
             if tex_full is not None and cached_dds is not None:
                 tex_full.install_dds_bytes(stream, full, cached_dds)
@@ -575,40 +572,22 @@ def convert(
                 layout.update(tex_full.layout)
                 if tex_ext is not None:
                     layout.update(tex_ext.layout)
-            if tinted:
-                log(
-                    "lights: head lamp colour through their lenses: "
-                    + ", ".join(f"{'/'.join(map(str, k[:2]))}#{k[3]} {a} -> {b}" for k, (a, b) in tinted.items())
-                )
         else:
-            lenses = tex_full.texturing.lens_subs if tex_full is not None else frozenset()
-            # Lens colours from Forza's own texels: the atlas copy the texturing drew from has
-            # the lamps behind the lenses baked into them (src/dsfforza/convert/lenses.py).
-            texel = seen = None
+            texel = None
             if tex_full is not None:
                 from dsfforza.convert import forza_materials as fm
 
                 texel = lights.texel_sampler(fm.AtlasCache(car.folder))
-                # What the car is drawn with (lenses baked): red rear texels light with red lamps.
-                seen = lights.seen_sampler(tex_full.texturing.atlases)
             fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
             native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
-            native_optics = bool(tex_full is not None and tex_full.texturing.native_optics)
-            drawn_lods = frozenset(opts.lods.values()) | {opts.exterior_lod}
             lamps = lights.LampPlan.build(
                 car.body,
                 place,
                 axle_mid,
-                lenses,
                 texel,
-                seen,
                 fh1=fh1,
                 native_lenses=native_lenses,
-                drawn_lods=drawn_lods,
-                native_optics=native_optics,
             ).assign(payload(stream, child(child(full, "NONR"), "UPVH")))
-            if tex_full is not None and lamps.fallback_lenses:
-                tex_full.texturing.drop_native_optics(lamps.fallback_lenses)
             if tex_full is not None:
                 t_opt = tex_full.texturing
                 passive_subs = {
@@ -620,26 +599,9 @@ def convert(
                 if active_optics:
                     lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
             report["lights"] = lamps.report()
-            tinted = {}
             native_lamps = None
             if tex_full is not None:
-                t0 = time.perf_counter()
-                if tex_full.set_rear_lamps(stream, full, car.body, lamps.rear_tail_lamp, lamps=lamps):
-                    log(
-                        f"lights: rear tail lamps ranked per planned lamp, atlas encoded ({time.perf_counter() - t0:.2f} s)"
-                    )
-                else:
-                    tex_full.finalize_dds(stream, full, log=log)
-                # Head lamps glow in the colour their lenses pass (legacy baked-lens path; native
-                # FORZA_LensMultiply filters on the GPU). Run before install_native_lamps so any
-                # tinted slot colour reaches BackingSpec.
-                tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
-                if tinted:
-                    report["lights"] = lamps.report()
-                    log(
-                        "lights: head lamp colour through their lenses: "
-                        + ", ".join(f"{'/'.join(map(str, k[:2]))}#{k[3]} {a} -> {b}" for k, (a, b) in tinted.items())
-                    )
+                tex_full.finalize_dds(stream, full, log=log)
                 native_lamps = tex_full.install_native_lamps(
                     stream, full, exterior, tex_ext, car.body, lamps, place=place
                 )
@@ -660,7 +622,7 @@ def convert(
                     if parts_log:
                         log("lights: native v4 lamp shaders installed: " + "; ".join(parts_log))
             if lamp_key is not None:
-                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), tinted, native_lamps)
+                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), native_lamps)
         log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} host light entries, {len(lamps.unlit)} unlit")
 
     dmg = None

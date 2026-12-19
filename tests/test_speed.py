@@ -887,14 +887,15 @@ def test_lights_inside_xy_batch_matches_scalar():
             for k in range(60)
         ]
         want = {}
+        a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
         for r in rs:
             x, y, rz = r.centre
             depth = rz - z if r.front else z - rz
-            hit = (
-                (depth > -lights.CLEAR_SAME_PLANE)
-                & (depth < lights.CLEAR_LENS_REACH)
-                & lights._inside_xy(corners, x, y)
-            )
+            d1 = (b[:, 0] - a[:, 0]) * (y - a[:, 1]) - (b[:, 1] - a[:, 1]) * (x - a[:, 0])
+            d2 = (c[:, 0] - b[:, 0]) * (y - b[:, 1]) - (c[:, 1] - b[:, 1]) * (x - b[:, 0])
+            d3 = (a[:, 0] - c[:, 0]) * (y - c[:, 1]) - (a[:, 1] - c[:, 1]) * (x - c[:, 0])
+            inside = ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
+            hit = (depth > -lights.CLEAR_SAME_PLANE) & (depth < lights.CLEAR_LENS_REACH) & inside
             if hit.any():
                 want[id(r)] = keys[int(np.where(hit, depth, np.inf).argmin())]
         assert lights._inside_xy_batch(rs, corners, keys, z) == want
@@ -928,22 +929,6 @@ def test_sub_uv_batch_clamps_nan_to_zero():
     assert np.isfinite(uv_out).all()
     scalar_uvs, _ = t.triangle_uvs(None, sub, 0, [tuple(p) for p in raw_uv0[0].tolist()])
     assert np.array_equal(uv_out[0], np.array(scalar_uvs, dtype=np.float64))
-
-
-def test_lenses_neighbours_preserves_sorted_cols_and_radius():
-    """lenses._neighbours returns ascending index cols matching np.linalg.norm < radius."""
-    import numpy as np
-
-    from dsfforza.convert import lenses
-
-    rng = np.random.default_rng(23)
-    pos = rng.uniform(-0.2, 0.2, (120, 3))
-    radius = 0.05
-    got = lenses._neighbours(pos, radius)
-    for rows, cols, near in got:
-        assert np.array_equal(cols, np.sort(cols))
-        want = np.linalg.norm(pos[rows][:, None] - pos[cols][None], axis=2) < radius
-        assert np.array_equal(near, want)
 
 
 def test_digital_dash_overflow_settle_on_identical_next_frame():
@@ -1308,25 +1293,11 @@ def test_tile_wrapped_sub_uv_batch_matches_scalar():
     assert tags[tag_ids[1]] == ("lights", 1, (0, 1))
 
 
-def test_lenses_neighbours_float32_boundary_and_large_grid_nearest():
-    """lenses._neighbours matches np.linalg.norm on float32 radius boundary;
-    Grid.nearest_arrays matches Grid.nearest across large grids including ring boundaries."""
+def test_large_grid_nearest_arrays_matches_nearest():
+    """Grid.nearest_arrays matches Grid.nearest across large grids including ring boundaries."""
     import numpy as np
 
-    from dsfforza.convert import lenses
     from dsfforza.convert.damage import core as dc
-
-    # Float32 boundary case: nextafter(1.0, 0.0)^2 + 0.75^2 < 1.25^2 while norm rounds to 1.25.
-    p32 = np.array(
-        [[0.0, 0.0, 0.0], [np.nextafter(np.float32(1.0), np.float32(0.0)), np.float32(0.75), np.float32(0.0)]],
-        dtype=np.float32,
-    )
-    radius = 1.25
-    want_mask = np.linalg.norm(p32[:, None, :] - p32[None, :, :], axis=2) < radius
-    got_mask = np.zeros((2, 2), dtype=bool)
-    for rows, cols, m in lenses._neighbours(p32, radius):
-        got_mask[np.ix_(rows, cols)] = m
-    assert np.array_equal(got_mask, want_mask)
 
     # Large Grid (> _DIRECT_LIMIT) including exact ring-boundary distance (2, 2, 1) -> d = 3.
     rng = np.random.default_rng(99)

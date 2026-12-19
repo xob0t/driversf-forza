@@ -21,6 +21,11 @@ from dsfforza.convert.forza2dsf import entry as f2d_entry
 from dsfforza.formats import carbin, chnk, upvh
 from dsfforza.game import car_render as cr
 
+# DSF linear slot peaks (vehColourBoost=5 * LAMP_COLOUR * TYPE_SCALE * level) for v4 shader tests.
+_DSF_BRAKE_RED_LIN = 5.0 * 0.587755
+_DSF_RUN_RED_LIN = 5.0 * 0.587755 * 0.2
+_DSF_IND_AMBER_LIN = 5.0 * 1.0 * 0.5
+
 
 def _leaf(tag: str, data: bytes) -> chnk.Entry:
     return chnk.Entry(tag, 0, len(data), 1, 2, None, None, payload=data)
@@ -463,65 +468,6 @@ class TestCarRenderOptics(unittest.TestCase):
         self.assertEqual(got, [3, 2, 1])
 
 
-class TestLampPlanNativeFallback(unittest.TestCase):
-    @staticmethod
-    def _make_section(name: str, subs_spec: list[tuple[str, int, tuple[float, float, float]]]) -> carbin.Section:
-        verts: list[carbin.Vertex] = []
-        subs: list[carbin.SubSection] = []
-        for mat, lod, (x, y, z) in subs_spec:
-            base = len(verts)
-            for dx, dy in ((-0.05, -0.05), (0.05, -0.05), (0.0, 0.05)):
-                verts.append(carbin.Vertex((x + dx, y + dy, z), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0, -1.0)))
-            subs.append(carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), [base, base + 1, base + 2]))
-        return carbin.Section(
-            name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), lod_vertices=verts, subsections=subs
-        )
-
-    def test_unused_lod2_lens_does_not_suppress_lod1_reflector_headlamp(self) -> None:
-        """P1.2: CHE_3_CorvetteC5R_04 / MER_CLKGTR_98 pattern — LOD2 clear lens is outside
-        drawn_lods {1,3,4,5}; LOD1 reflector behind native LOD1 cover must still light HEAD."""
-        sec = self._make_section(
-            "headlightL",
-            [
-                ("detail_glass_clear", 1, (0.6, 0.5, -2.0)),
-                ("detail_glass_clear", 2, (0.6, 0.5, -2.0)),  # unused LOD2!
-                ("textured_reflector", 1, (0.6, 0.5, -1.9)),
-            ],
-        )
-
-        class _Place:
-            def point(self, p):
-                return (p[0], p[1], -p[2])
-
-            def normal(self, n):
-                return (n[0], n[1], -n[2])
-
-        native = frozenset({id(sec.subsections[0])})  # only drawn LOD1 lens is native
-        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
-        lod1_head = [
-            k for (sid, _), k in plan.tri_lamp.items() if sid == id(sec.subsections[2]) and k[0] == lights.HEAD
-        ]
-        self.assertEqual(len(lod1_head), 1)
-        self.assertEqual(plan.fallback_lenses, set())
-
-    def test_cover_only_headlamp_falls_back_instead_of_losing_lamp(self) -> None:
-        """P1.2: MIT_HKS_06 pattern — cover-only headlamp with zero opaque backing preserves
-        the lamp and reports the cover in plan.fallback_lenses."""
-        sec = self._make_section("headlightL", [("glass", 1, (0.6, 0.5, -2.0))])
-
-        class _Place:
-            def point(self, p):
-                return (p[0], p[1], -p[2])
-
-            def normal(self, n):
-                return (n[0], n[1], -n[2])
-
-        native = frozenset({id(sec.subsections[0])})
-        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1, 3, 4, 5}))
-        self.assertIn((id(sec.subsections[0]), 0), plan.tri_lamp)
-        self.assertIn(id(sec.subsections[0]), plan.fallback_lenses)
-
-
 class TestUpvhOpticsLint(unittest.TestCase):
     def _make_maco(
         self,
@@ -791,155 +737,6 @@ class TestReviewFixes(unittest.TestCase):
         got_p10 = [int(gtri[np.flatnonzero(on == 10)[0]]) for on, gtri in reversed(layers) if (on == 10).any()]
         self.assertEqual(got_p10, [2, 5, 8])
 
-    def test_native_lens_filter_grid_accumulates_overlapping_layers(self) -> None:
-        """P2.2: Two overlapping front-facing multiply lenses on the same pixel multiply together."""
-        from dsfforza.convert import dsf_materials as dm
-        from dsfforza.convert import forza_materials as fm
-
-        # Solid grey texel whose PWL linear value is ~0.5 -> two layers should give ~0.25
-        # Byte 186 in PWL: (4*186 - 256)/1023 = 488/1023 = 0.47703
-        raw = bytes([186, 186, 186, 255] * 4)
-
-        class _Atlases:
-            def get(self, _fam):
-                return (2, 2, raw)
-
-        t = dm.Texturing(Path(), native_optics=True)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        t.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(1.0, 1.0, 1.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        # Rear (+z) front-facing CCW triangles: area > 0
-        tri1 = [(0.0, 0.0, 2.0), (0.1, 0.0, 2.0), (0.0, 0.1, 2.0)]
-        tri2 = [(0.0, 0.0, 2.1), (0.1, 0.0, 2.1), (0.0, 0.1, 2.1)]
-        uvs = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
-        t.native_lens_tris = [(1, tri1, uvs, 0, 100), (1, tri2, uvs, 0, 101)]
-        H, W = 32, 32
-        hit = np.ones((H, W), dtype=bool)
-        depth_opaque = np.full((H, W), 1.5, dtype=np.float64)
-        view = ((np.zeros(1, int), np.zeros(1, int)), hit, (0.0, 0.0), dm.VISIBLE_STEP, depth_opaque)
-        got = t._native_lens_filter_grid(view, front=False)
-        self.assertIsNotNone(got)
-        grid_flt, covered = got
-        self.assertTrue(covered[2, 2])
-        expected_one = float(dm._pwl_lin_lut()[186])
-        np.testing.assert_allclose(grid_flt[2, 2, 0], expected_one**2, atol=1e-6)
-
-    def test_drop_native_optics_routes_fallback_back_to_lights_with_glow(self) -> None:
-        """P1.2: Reverted detail_glass_red fallback moves from LIGHTS_RAW back to LIGHTS with non-zero glow alpha."""
-        from dsfforza.convert import dsf_materials as dm
-        from dsfforza.convert import forza_materials as fm
-
-        # Left half of 8x8 LIGHTS atlas: detail_glass_red lens (red, raw alpha=0)
-        # Right half of 8x8 LIGHTS atlas: fogred backing lamp (red, glow alpha=180)
-        arr = np.zeros((8, 8, 4), dtype=np.uint8)
-        arr[:, :4] = [200, 10, 10, 0]
-        arr[:, 4:] = [240, 20, 20, 180]
-        lights_buf = bytearray(arr.tobytes())
-        raw_buf = bytearray(arr.tobytes())
-
-        class _Atlases:
-            def get(self, fam):
-                return (8, 8, raw_buf if fam == fm.LIGHTS_RAW else lights_buf)
-
-        verts = [
-            # Fallback detail_glass_red at z = 2.0 (UV in left half [0..0.45])
-            carbin.Vertex((0.0, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.0, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
-            # Backing fogred at z = 1.98 behind it (UV in right half [0.55..0.95])
-            carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
-            # Sibling native detail_glass_red on its own bottom-left UV patch (like NIS_GTR_12 tails)
-            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.55), (0.05, 0.55), (0.0, 0.0, 1.0)),
-            carbin.Vertex((1.0, 0.0, 2.0), (0.45, 0.55), (0.45, 0.55), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.95), (0.05, 0.95), (0.0, 0.0, 1.0)),
-        ]
-        sub_fb = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
-        sub_bg = carbin.SubSection("fogred", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
-        sub_nat = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [6, 7, 8])
-        sec = carbin.Section(
-            "bumperRa",
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            lod_vertices=verts,
-            subsections=[sub_fb, sub_bg, sub_nat],
-        )
-
-        t = dm.Texturing(Path(), size=(64, 64), native_optics=True, bake_lenses=True, gloss_enabled=False)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        t.weights = {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
-        t._plan_body = [sec]
-        t._plan_lods = {1}
-        m_fb = fm.SubMaterial(
-            role=fm.TEXTURED,
-            technique="detail_glass_red",
-            family=fm.LIGHTS_RAW,
-            kind="textured",
-            uv_transform=(0.0, 1.0, 0.0, 1.0),
-            bounds=(0.0, 0.0, 1.0, 1.0),
-        )
-        m_nat = fm.SubMaterial(
-            role=fm.TEXTURED,
-            technique="detail_glass_red",
-            family=fm.LIGHTS_RAW,
-            kind="textured",
-            uv_transform=(0.0, 1.0, 0.0, 1.0),
-            bounds=(0.0, 0.0, 1.0, 1.0),
-        )
-        t.resolved[(id(sec), id(sub_fb))] = m_fb
-        t.resolved[(id(sec), id(sub_nat))] = m_nat
-        t.planned[id(sub_fb)] = (sub_fb, m_fb)
-        t.planned[id(sub_nat)] = (sub_nat, m_nat)
-        t.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(1.0, 1.0, 1.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        t.optics_mul_map = {id(sub_fb): 0, id(sub_nat): 0}
-        t.optics_sub_info = {id(sub_fb): (sec.name, sub_fb.material), id(sub_nat): (sec.name, sub_nat.material)}
-        t.atlas_subs = {id(sub_fb), id(sub_nat)}
-        tri_uv_fb = [(0.05, 0.05), (0.45, 0.05), (0.05, 0.45)]
-        tri_uv_nat = [(0.05, 0.55), (0.45, 0.55), (0.05, 0.95)]
-        t.native_lens_tris = [
-            (1, [verts[0].position, verts[1].position, verts[2].position], tri_uv_fb, 0, id(sub_fb)),
-            (1, [verts[6].position, verts[7].position, verts[8].position], tri_uv_nat, 0, id(sub_nat)),
-        ]
-        tris = {fm.LIGHTS: [], fm.LIGHTS_RAW: [tri_uv_fb, tri_uv_nat]}
-        keys = {fm.LIGHTS: [], fm.LIGHTS_RAW: [(id(sub_fb), 0), (id(sub_nat), 0)]}
-        tested = {fm.LIGHTS: [], fm.LIGHTS_RAW: [False, False]}
-        t._layout(tris, keys, tested, [], None)
-        t._plan_layout_state = (tris, keys, tested, [], None)
-
-        t.drop_native_optics({id(sub_fb)})
-        self.assertEqual(t.submaterial(sec, sub_fb).family, fm.LIGHTS)
-        self.assertEqual(t.material(sec, sub_fb), dm.LIGHTS_MAT)
-        self.assertEqual(t.submaterial(sec, sub_nat).family, fm.LIGHTS_RAW)
-        self.assertEqual(len(t.lamp_tris), 1)
-        self.assertTrue(len(t.regions[fm.LIGHTS]) > 0)
-        atlas = np.frombuffer(bytes(t.render()), np.uint8).reshape(64, 64, 4)
-        r = t.regions[fm.LIGHTS][0]
-        block = atlas[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]]
-        self.assertGreater(float(block[..., 3].mean()), 0.0)
-
     def test_top_left_fill_rule_4x4_quad_both_rasterizers(self) -> None:
         """P2: Shared diagonal edge of a 4x4 quad emits exactly 16 fragments (zero double-counting)."""
         from dsfforza.convert import dsf_materials as dm
@@ -995,498 +792,23 @@ class TestReviewFixes(unittest.TestCase):
             emitted_tris.update(gtri.tolist())
         self.assertEqual(emitted_tris, {0})
 
-    def test_fallback_bake_preserves_scrambled_shared_texels_with_skip_ids(self) -> None:
-        """P1: lenses.bake(..., skip_ids=...) preserves raw alpha on texels shared with a skipped native lens."""
-        from dsfforza.convert import lenses
-
-        # 8x8 LIGHTS atlas: fallback lens has raw alpha=218; opaque backing has alpha=0.
-        arr = np.zeros((8, 8, 4), dtype=np.uint8)
-        arr[:, :4] = [180, 180, 180, 218]
-        arr[:, 4:] = [20, 20, 20, 0]
-        lights_buf = bytearray(arr.tobytes())
-
-        class _Atlases:
-            def get(self, _fam):
-                return (8, 8, lights_buf)
-
-        # Fallback lens covers [0..0.45] at z=2.0; skipped native lens shares [0..0.2] far away at x=0.8.
-        verts = [
-            carbin.Vertex((0.0, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.0, 2.0), (0.45, 0.05), (0.45, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.0, 0.2, 2.0), (0.05, 0.45), (0.05, 0.45), (0.0, 0.0, 1.0)),
-            carbin.Vertex((-0.05, -0.05, 1.98), (0.55, 0.05), (0.55, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.3, -0.05, 1.98), (0.95, 0.05), (0.95, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((-0.05, 0.3, 1.98), (0.55, 0.95), (0.55, 0.95), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.8, 0.0, 2.0), (0.05, 0.05), (0.05, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((1.0, 0.0, 2.0), (0.20, 0.05), (0.20, 0.05), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.8, 0.2, 2.0), (0.05, 0.20), (0.05, 0.20), (0.0, 0.0, 1.0)),
-        ]
-        sub_fb = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2])
-        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [3, 4, 5])
-        sub_nat = carbin.SubSection("detail_glass_clear", 1, 4, (0.0, 1.0, 0.0, 1.0), [6, 7, 8])
-        sec = carbin.Section(
-            "hooda",
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            lod_vertices=verts,
-            subsections=[sub_fb, sub_bg, sub_nat],
-        )
-        lenses.bake([sec], {1}, _Atlases(), {id(sub_fb)}, Path(), skip_ids={id(sub_nat)})
-        out = np.frombuffer(bytes(lights_buf), np.uint8).reshape(8, 8, 4)
-        # Shared texel (0, 0) keeps raw alpha=218 (not wiped to 0 by dark backing); unshared texel (3, 0) bakes to 0.
-        self.assertEqual(int(out[0, 0, 3]), 218)
-        self.assertEqual(int(out[0, 3, 3]), 0)
-
-    def test_lens_filter_map_passes_front_direction(self) -> None:
-        """P2: _rear_lens_filter_map(front=True) filters front (-z) lenses, not rear (+z) lenses."""
-        from dsfforza.convert import dsf_materials as dm
-        from dsfforza.convert import forza_materials as fm
-
-        raw = bytes([186, 186, 186, 255] * 4)
-
-        class _Atlases:
-            def get(self, _fam):
-                return (2, 2, raw)
-
-        t = dm.Texturing(Path(), native_optics=True)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        t.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(1.0, 1.0, 1.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        # Front (-z) front-facing lens: z-negated area < 0 -> cull_sign=-1
-        tri_front = [(0.0, 0.0, -2.0), (0.0, 0.1, -2.0), (0.1, 0.0, -2.0)]
-        uvs = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
-        t.native_lens_tris = [(1, tri_front, uvs, 0, 200)]
-        H, W = 32, 32
-        hit = np.zeros((H, W), dtype=bool)
-        hit[2, 2] = True
-        depth_opaque = np.full((H, W), 1.5, dtype=np.float64)
-        view = ((np.array([1]), np.array([1])), hit, (0.0, 0.0), dm.VISIBLE_STEP, depth_opaque)
-        self.assertIsNone(t._rear_lens_filter_map(view, front=False, include_covers=False))
-        got = t._rear_lens_filter_map(view, front=True, include_covers=False)
-        self.assertIsNotNone(got)
-        np.testing.assert_allclose(got[1, 1, 0], float(dm._pwl_lin_lut()[186]), atol=1e-6)
-
-    def test_red_lamp_curve_native_projects_lens_texels_and_dedups_regions(self) -> None:
-        """_red_lamp_curve_native pull-samples backing bulbs onto raw_only lens texels without double-counting."""
-        from dsfforza.convert import forza_materials as fm
-
-        sw, sh = 16, 16
-        # Backing bulb region [0..8, 0..16]: bright red (255, 0, 0, 200).
-        # Raw lens region [8..16, 0..16]: raw red swatch (200, 0, 0, 255).
-        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
-        arr[:, :8] = [255, 0, 0, 200]
-        arr[:, 8:] = [200, 0, 0, 255]
-        raw_bytes = bytearray(arr.tobytes())
-
-        class _Atlases:
-            def get(self, _fam):
-                return (sw, sh, raw_bytes)
-
-        t = dm.Texturing(Path(), native_optics=True)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        # Rear backing bulb quad at z=1.9, UV [0..0.5, 0..1]; front-facing lens quad at z=2.0, UV [0.5..1.0, 0..1]
-        verts = [
-            carbin.Vertex((0.0, 0.0, 1.9), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.0, 1.9), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.2, 1.9), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.0, 0.2, 1.9), (0.0, 1.0), (0.0, 1.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.0, 0.0, 2.0), (0.5, 0.0), (0.5, 0.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.0, 2.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.2, 0.2, 2.0), (1.0, 1.0), (1.0, 1.0), (0.0, 0.0, 1.0)),
-            carbin.Vertex((0.0, 0.2, 2.0), (0.5, 1.0), (0.5, 1.0), (0.0, 0.0, 1.0)),
-        ]
-        sub_bg = carbin.SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
-        sub_lens = carbin.SubSection("detail_glass_red", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
-        sec = carbin.Section(
-            "body",
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            lod_vertices=verts,
-            subsections=[sub_bg, sub_lens],
-        )
-        t._plan_body = [sec]
-        t._plan_lods = {1}
-        t.optics_mul_map = {id(sub_lens): 0}
-        t.resolved[(id(sec), id(sub_bg))] = fm.SubMaterial(
-            "textured_reflector", "lights", fm.LIGHTS, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
-        )
-        t.resolved[(id(sec), id(sub_lens))] = fm.SubMaterial(
-            "detail_glass_red", "lights", fm.LIGHTS_RAW, "textured", (1.0, 1.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0)
-        )
-        t.lamp_tris = [
-            (
-                1,
-                [verts[0].position, verts[1].position, verts[2].position],
-                [verts[0].uv0, verts[1].uv0, verts[2].uv0],
-                ("body", "textured_reflector"),
-            ),
-            (
-                1,
-                [verts[0].position, verts[2].position, verts[3].position],
-                [verts[0].uv0, verts[2].uv0, verts[3].uv0],
-                ("body", "textured_reflector"),
-            ),
-        ]
-        t.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(0.5, 0.0, 0.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        t.native_lens_tris = [
-            (
-                1,
-                [verts[4].position, verts[5].position, verts[6].position],
-                [verts[4].uv0, verts[5].uv0, verts[6].uv0],
-                0,
-                id(sub_lens),
-            ),
-            (
-                1,
-                [verts[4].position, verts[6].position, verts[7].position],
-                [verts[4].uv0, verts[6].uv0, verts[7].uv0],
-                0,
-                id(sub_lens),
-            ),
-        ]
-        # Overlapping LIGHTS [0..16, 0..16] and LIGHTS_RAW [8..16, 0..16]: must deduplicate to <= 256 samples.
-        t.regions = {
-            fm.LIGHTS: [dm.Region(fm.LIGHTS, (0, 0, 16, 16))],
-            fm.LIGHTS_RAW: [dm.Region(fm.LIGHTS_RAW, (8, 0, 16, 16))],
-        }
-        scores = t._red_lamp_curve_native(sw, sh, raw_bytes, t.regions[fm.LIGHTS])
-        self.assertIsNotNone(scores)
-        self.assertLessEqual(len(scores), sw * sh)
-        # Backing bulb has score ~ (200/255)*1.0 = 0.784; projected lens texels are attenuated well below 0.5.
-        self.assertGreater(sum(1 for s in scores if s < 0.5), 64)
-        self.assertGreater(sum(1 for s in scores if s > 0.7), 64)
-        # Re-merging LIGHTS + LIGHTS_RAW rects along MIN_GAP seams bridges L-shaped regions without merging distant ones.
-        merged = dm._merge_region_boxes([(0, 0, 10, 10), (10, 0, 20, 10), (10, 10, 20, 20), (40, 0, 50, 10)])
-        self.assertEqual(sorted(merged), [(0, 0, 20, 20), (40, 0, 50, 10)])
-
-    def test_rear_glow_scale_defaults_and_xml_overrides(self) -> None:
-        """rear_glow_scale separates Normal.xml sRGB defaults from .fxobj linear register defaults."""
-        # Shared Normal.xml defaults (CPU sRGB->linear uploaded)
-        self.assertAlmostEqual(
-            ls.rear_glow_scale("tail_light", {}),
-            ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN,
-            places=5,
-        )
-        self.assertAlmostEqual(
-            ls.rear_glow_scale("lights_gls_taillightst", {}),
-            1.0 / ls.DSF_RUN_RED_LIN,
-            places=5,
-        )
-        # Compiled .fxobj shader-register defaults (absent from Normal.xml; already linear!)
-        self.assertAlmostEqual(ls.rear_glow_scale("taillight2S", {}), 1.5 / ls.DSF_BRAKE_RED_LIN, places=5)
-        self.assertAlmostEqual(ls.rear_glow_scale("taillightst", {}), 0.4 / ls.DSF_RUN_RED_LIN, places=5)
-        # Per-car ShaderSettings.xml override IS linearised via sRGB->linear
-        sc_rx7 = ls.rear_glow_scale("taillight2S", {"taillight2s": {"brakecolor": (1.75, 0.0, 0.0, 1.0)}})
-        self.assertAlmostEqual(sc_rx7, ls._srgb_to_lin_scalar(1.75) / ls.DSF_BRAKE_RED_LIN, places=5)
-        # Non-emitting, lens, and absent race-effect techniques return None
-        for tech in (
-            "textured_reflector",
-            "reflector",
-            "head_light",
-            "lights_gls_noemit",
-            "lights_gls_brinl",
-            "detail_glass_red",
-        ):
-            self.assertIsNone(ls.rear_glow_scale(tech, {}))
-
-    def test_dense_filter_map_and_mul_mask_cover_full_uv_without_polka_dots(self) -> None:
-        """_rear_lens_filter_map and _native_mul_mask pull-sample 100% of covered UV texels and bound rims to 1px."""
-        from dsfforza.convert import forza_materials as fm
-
-        sw, sh = 64, 64
-        # 64x64 atlas on a small 0.08m x 0.08m quad: 5mm grid has only ~16x16 = 256 hits vs 4,096 texels (6.25%).
-        raw = bytes([186, 186, 186, 255] * (sw * sh))
-
-        class _Atlases:
-            def get(self, _fam):
-                return (sw, sh, raw)
-
-        t = dm.Texturing(Path(), native_optics=True)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        t.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(1.0, 1.0, 1.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        # Rear (+z) backing quad at z=1.9, multiply lens at z=2.0
-        p_bg = [(0.0, 0.0, 1.9), (0.08, 0.0, 1.9), (0.08, 0.08, 1.9), (0.0, 0.08, 1.9)]
-        p_ln = [(0.0, 0.0, 2.0), (0.08, 0.0, 2.0), (0.08, 0.08, 2.0), (0.0, 0.08, 2.0)]
-        uv_q = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-        t.lamp_tris = [
-            (1, [p_bg[0], p_bg[1], p_bg[2]], [uv_q[0], uv_q[1], uv_q[2]], ("taillightL", "indicator_left")),
-            (1, [p_bg[0], p_bg[2], p_bg[3]], [uv_q[0], uv_q[2], uv_q[3]], ("taillightL", "indicator_left")),
-        ]
-        t.native_lens_tris = [
-            (1, [p_ln[0], p_ln[1], p_ln[2]], [uv_q[0], uv_q[1], uv_q[2]], 0, 10),
-            (1, [p_ln[0], p_ln[2], p_ln[3]], [uv_q[0], uv_q[2], uv_q[3]], 0, 10),
-        ]
-        vd = t._lamp_view(front=False, grid=True, rear_half=True, with_depth=True)
-        self.assertIsNotNone(vd)
-        flt = t._rear_lens_filter_map(vd, front=False, include_covers=False)
-        self.assertIsNotNone(flt)
-        # Dense UV pull-sampling covers every single texel of the 64x64 quad (zero sparse polka-dot gaps)
-        self.assertEqual(int(np.isfinite(flt[..., 0]).sum()), sw * sh)
-        expected = float(dm._pwl_lin_lut()[186])
-        np.testing.assert_allclose(flt[..., 0], expected, atol=1e-6)
-        mul_mask = t._native_mul_mask()
-        self.assertIsNotNone(mul_mask)
-        self.assertEqual(int(mul_mask.sum()), sw * sh)
-
-        # Rim bound check: occlude right half of the backing quad with an opaque blocker at z=1.95.
-        # Occluded texels > 1 texel away from directly visible covered texels must remain NaN!
-        p_occ = [(0.04, 0.0, 1.95), (0.08, 0.0, 1.95), (0.08, 0.08, 1.95), (0.04, 0.08, 1.95)]
-        t.lamp_tris.extend(
-            [
-                (1, [p_occ[0], p_occ[1], p_occ[2]], [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01)], ("body", "other")),
-                (1, [p_occ[0], p_occ[2], p_occ[3]], [(0.0, 0.0), (0.01, 0.01), (0.0, 0.01)], ("body", "other")),
-            ]
-        )
-        t.__dict__.pop("_lamp_views", None)
-        vd2 = t._lamp_view(front=False, grid=True, rear_half=True, with_depth=True)
-        flt2 = t._rear_lens_filter_map(vd2, front=False, include_covers=False)
-        self.assertIsNotNone(flt2)
-        self.assertTrue(np.isfinite(flt2[32, 10, 0]))
-        self.assertTrue(np.isnan(flt2[32, 56, 0]))
-
-    def test_native_rear_lamp_glow_fh1_fm4_noemit_raw_mask_and_front_rear_isolation(self) -> None:
-        """_native_rear_lamp_glow reads unmodified raw alpha, splits conflicting UVs, and isolates front/rear."""
-        import tempfile
-
-        from dsfforza.convert import forza_materials as fm
-
-        sw, sh = 16, 16
-        # Raw Forza Lights.xds has A=200; simulate lenses.bake() modifying fm.LIGHTS alpha to 140!
-        arr_raw = np.zeros((sh, sw, 4), dtype=np.uint8)
-        arr_raw[:, :] = [200, 10, 10, 200]
-        arr_baked = np.zeros((sh, sw, 4), dtype=np.uint8)
-        arr_baked[:, :] = [200, 10, 10, 140]
-        baked_bytes = bytearray(arr_baked.tobytes())
-
-        class _Atlases:
-            def get(self, _fam):
-                return (sw, sh, baked_bytes)
-
-        with tempfile.TemporaryDirectory() as td:
-            cdir = Path(td)
-            (cdir / "ShaderSettings.xml").write_text(
-                '<ShaderSettings><taillight2S><BrakeColor r="1.0" g="0.0" b="0.0" a="1.0"/></taillight2S></ShaderSettings>',
-                encoding="utf-8",
-            )
-            t = dm.Texturing(cdir, native_optics=True)
-            t.atlases = _Atlases()
-            t.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
-            t._raw_lights_rgba = bytes(arr_raw.tobytes())
-            uvs = np.array(
-                [
-                    [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0]],  # taillight2S on fm.LIGHTS (emitting)
-                    [[0.0, 0.0], [0.5, 1.0], [0.0, 1.0]],
-                    [[0.5, 0.0], [0.75, 0.0], [0.75, 1.0]],  # lights_gls_noemit (zeroed)
-                    [[0.5, 0.0], [0.75, 1.0], [0.5, 1.0]],
-                    [[0.75, 0.0], [1.0, 0.0], [1.0, 1.0]],  # detail_glass_red fallback (left NaN)
-                    [[0.75, 0.0], [1.0, 1.0], [0.75, 1.0]],
-                    [[0.0, 0.0], [0.25, 0.0], [0.25, 1.0]],  # conflicting rear tail_light split to fm.LIGHTS_REAR
-                    [[0.0, 0.0], [0.25, 1.0], [0.0, 1.0]],
-                ],
-                dtype=np.float64,
-            )
-            t.rear_lamps = (uvs, np.zeros(8, dtype=int), np.zeros(8, dtype=bool))
-            t._rear_lamp_techniques = [
-                "taillight2S",
-                "taillight2S",
-                "lights_gls_noemit",
-                "lights_gls_noemit",
-                "detail_glass_red",
-                "detail_glass_red",
-                "tail_light",
-                "tail_light",
-            ]
-            t._rear_lamp_families = [
-                fm.LIGHTS,
-                fm.LIGHTS,
-                fm.LIGHTS,
-                fm.LIGHTS,
-                fm.LIGHTS,
-                fm.LIGHTS,
-                fm.LIGHTS_REAR,
-                fm.LIGHTS_REAR,
-            ]
-            # Mark [0..4] as front-owned UV texels: fm.LIGHTS rear glow must NOT leak into front [0..4],
-            # while fm.LIGHTS_REAR keeps its own full derived glow [0..4] isolated from front day_glow!
-            front_uv = np.zeros((sh, sw), dtype=bool)
-            front_uv[:, :4] = True
-            t._front_lights_uv = front_uv
-
-            rear_main, rear_splits = t._native_rear_lamp_glow(arr_baked)
-            self.assertIsNotNone(rear_main)
-            self.assertIn(fm.LIGHTS_REAR, rear_splits)
-            rear_split = rear_splits[fm.LIGHTS_REAR]
-            # Uses unmodified raw A=200 (NOT baked A=140!)
-            expected_fh1 = (1.0 / ls.DSF_BRAKE_RED_LIN) * (200.0 / 255.0) * 255.0
-            np.testing.assert_allclose(rear_main[8, 6], expected_fh1, atol=1e-4)
-            self.assertEqual(float(rear_main[8, 10]), 0.0)
-            self.assertTrue(np.isnan(rear_main[8, 14]))
-            # Front-owned UV column x=2 is excluded from rear_main (no rear->front leak)...
-            self.assertTrue(np.isnan(rear_main[8, 2]))
-            # ...while the split conflicting rear tail_light gets full derived glow on fm.LIGHTS_REAR!
-            self.assertAlmostEqual(float(rear_split[8, 2]), 255.0, places=4)
-
-            # Verify _glow_parts does NOT divide pre-lens rear glow by f_red a second time behind a 50% cover!
-            p_bg = [(0.0, 0.0, 1.9), (0.2, 0.0, 1.9), (0.2, 0.2, 1.9), (0.0, 0.2, 1.9)]
-            p_cov = [(0.0, 0.0, 2.0), (0.2, 0.0, 2.0), (0.2, 0.2, 2.0), (0.0, 0.2, 2.0)]
-            uv_q = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
-            t.lamp_tris = [
-                (1, [p_bg[0], p_bg[1], p_bg[2]], [uv_q[0], uv_q[1], uv_q[2]], ("taillightL", "taillight2S")),
-                (1, [p_bg[0], p_bg[2], p_bg[3]], [uv_q[0], uv_q[2], uv_q[3]], ("taillightL", "taillight2S")),
-            ]
-            t.optics_cov_specs = [
-                ls.CoverSpec(
-                    is_textured=False,
-                    glass_rgb_lin=(0.0, 0.0, 0.0),
-                    glass_w=0.5,
-                    paint_scale=1.0,
-                    max_opacity=1.0,
-                    f0=0.0,
-                    fresnel_scalar=0.0,
-                    spec_power=50.0,
-                    spec_amount=0.0,
-                )
-            ]
-            t.native_cover_tris = [
-                (1, [p_cov[0], p_cov[1], p_cov[2]], [uv_q[0], uv_q[1], uv_q[2]], 0, 20),
-                (1, [p_cov[0], p_cov[2], p_cov[3]], [uv_q[0], uv_q[2], uv_q[3]], 0, 20),
-            ]
-            _, rear_parts = t._glow_parts()
-            self.assertIsNotNone(rear_parts)
-            np.testing.assert_allclose(rear_parts[8, 6], expected_fh1, atol=1e-4)
-            # Front-owned x=2 also stays NaN in _glow_parts even under cover (no unranked rear->front leak!)
-            self.assertTrue(np.isnan(rear_parts[8, 2]))
-
-            # FM4 path: uses PWLGammaToLinear(R), ignoring A (even when A=0!)
-            fm4_dir = cdir / "fm4" / "TEST_CAR_11"
-            fm4_dir.mkdir(parents=True)
-            t_fm4 = dm.Texturing(fm4_dir, native_optics=True)
-            t_fm4.atlases = _Atlases()
-            t_fm4.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-            arr_fm4 = np.zeros((sh, sw, 4), dtype=np.uint8)
-            arr_fm4[:, :8] = [186, 10, 10, 0]  # R=186, A=0 -> FM4 must still glow from PWL(186)
-            t_fm4.rear_lamps = (uvs[:2], np.zeros(2, dtype=int), np.zeros(2, dtype=bool))
-            t_fm4._rear_lamp_techniques = ["tail_light", "tail_light"]
-            glow_fm4, _ = t_fm4._native_rear_lamp_glow(arr_fm4)
-            self.assertIsNotNone(glow_fm4)
-            expected_fm4 = (
-                min(1.0, (ls._srgb_to_lin_scalar(2.0) / ls.DSF_BRAKE_RED_LIN) * float(dm._pwl_lin_lut()[186])) * 255.0
-            )
-            np.testing.assert_allclose(glow_fm4[8, 4], expected_fm4, atol=1e-4)
-
-    def test_rear_bucket_scale_separation_per_family_mul_mask_and_plane_z(self) -> None:
-        """Incompatible rear emitter scales split cleanly, mul_mask stays per family, and small tris project."""
-        from dsfforza.convert import forza_materials as fm
-
-        sw, sh = 16, 16
-        raw = bytes([186, 186, 186, 255] * (sw * sh))
-
-        class _Atlases:
-            def get(self, _fam):
-                return (sw, sh, raw)
-
-        # Incompatible scales sharing UVs split into separate buckets; identical scales share one bucket.
-        ex_ov = np.array([1, 2, 3], dtype=np.int64)
-        ey_ov = np.array([1, 1, 1], dtype=np.int64)
-        assigned = dm.Texturing._assign_rear_buckets(
-            [
-                ("bumperRa", "taillight2S", ex_ov, ey_ov),
-                ("bumperRa", "taillightst", ex_ov, ey_ov),
-                ("taillightR", "taillight2S", ex_ov, ey_ov),
-            ],
-            np.zeros((sh, sw), dtype=bool),
-            {},
-            sh,
-            sw,
-        )
-        self.assertNotIn(("bumperRa", "taillight2S"), assigned)
-        self.assertNotIn(("taillightR", "taillight2S"), assigned)
-        self.assertEqual(assigned[("bumperRa", "taillightst")], fm.LIGHTS_REAR)
-
-        # Per-family _native_mul_mask isolates RGB coverage across fm.LIGHTS vs fm.LIGHTS_REAR.
-        t_cov = dm.Texturing(Path(), native_optics=True)
-        t_cov.atlases = _Atlases()
-        t_cov.families = (fm.LIGHTS, fm.LIGHTS_RAW, fm.LIGHTS_REAR)
-        t_cov.optics_mul_specs = [
-            ls.LensMulSpec(
-                scale=(1.0, 1.0, 1.0),
-                bias=(0.0, 0.0, 0.0),
-                direct=0.0,
-                glancing=0.0,
-                fresnel_scale=1.0,
-                fresnel_power=1.0,
-                fresnel_bias_a=0.0,
-            )
-        ]
-        pa = [(0.0, 0.0, 1.9), (0.05, 0.0, 1.9), (0.05, 0.05, 1.9), (0.0, 0.05, 1.9)]
-        pb = [(0.10, 0.0, 1.9), (0.15, 0.0, 1.9), (0.15, 0.05, 1.9), (0.10, 0.05, 1.9)]
-        pl = [(0.0, 0.0, 2.0), (0.05, 0.0, 2.0), (0.05, 0.05, 2.0), (0.0, 0.05, 2.0)]
-        uv_sh = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
-        t_cov.lamp_tris = [
-            (1, [pa[0], pa[1], pa[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
-            (1, [pa[0], pa[2], pa[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("trunk", "tail_light"), fm.LIGHTS_REAR),
-            (1, [pb[0], pb[1], pb[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], ("bumperRa", "reverse_light"), fm.LIGHTS),
-            (1, [pb[0], pb[2], pb[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], ("bumperRa", "reverse_light"), fm.LIGHTS),
-        ]
-        t_cov.native_lens_tris = [
-            (1, [pl[0], pl[1], pl[2]], [uv_sh[0], uv_sh[1], uv_sh[2]], 0, 99),
-            (1, [pl[0], pl[2], pl[3]], [uv_sh[0], uv_sh[2], uv_sh[3]], 0, 99),
-        ]
-        m_rear = t_cov._native_mul_mask(fm.LIGHTS_REAR)
-        self.assertIsNotNone(m_rear)
-        self.assertTrue(bool(m_rear[8, 4]))
-        self.assertIsNone(t_cov._native_mul_mask(fm.LIGHTS))
-
-        # Small triangles (area ~ 5e-7 m^2 >> 1e-9 * step^2) use plane-z projection, not texel depth.
-        small_tri = np.array([[[0.0, 0.0, 1.0], [1e-3, 0.0, 1.002], [0.0, 5e-4, 1.0]]], dtype=np.float64)
-        z_proj = dm.Texturing._cell_plane_z(
-            small_tri,
-            np.array([0]),
-            np.array([[2e-4, 1e-4, 1.0004]]),
-            np.array([8e-4]),
-            np.array([1e-4]),
-            dm.VISIBLE_STEP,
-        )
-        np.testing.assert_allclose(z_proj[0], 1.0016, atol=1e-7)
-
 
 class TestLampOpticsReflAndDamage(unittest.TestCase):
     """Tests for Fix 1 (sqrt-RT pass-1 squaring, LDR clamp, no g_fTexMul2.z) and Fix 2
     (stride-32 GPVD, s12 crush + normal delta, s9.byte2 optics binding, broken-lamp UV1)."""
+
+    @staticmethod
+    def _make_section(name: str, subs_spec: list[tuple[str, int, tuple[float, float, float]]]) -> carbin.Section:
+        verts: list[carbin.Vertex] = []
+        subs: list[carbin.SubSection] = []
+        for mat, lod, (x, y, z) in subs_spec:
+            base = len(verts)
+            for dx, dy in ((-0.05, -0.05), (0.05, -0.05), (0.0, 0.05)):
+                verts.append(carbin.Vertex((x + dx, y + dy, z), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0, -1.0)))
+            subs.append(carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0), [base, base + 1, base + 2]))
+        return carbin.Section(
+            name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), lod_vertices=verts, subsections=subs
+        )
 
     def test_gpvd_gppm_and_marps_match_vanilla_stride32_lights_lod1(self) -> None:
         # Exact 5-element stride-32 GPVD matching vanilla Lights_LOD1 GPCH 173 (0xa7ca67ec)
@@ -1577,7 +899,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         np.testing.assert_allclose(add_c, 1.0, atol=1e-5)
 
     def test_bind_native_optics_propagates_s9_without_altering_lamps(self) -> None:
-        sec = TestLampPlanNativeFallback._make_section(
+        sec = self._make_section(
             "taillightL",
             [
                 ("tail_light", 1, (0.6, 0.5, 2.0)),  # backing bulb (Forza +z -> DSF -z rear)
@@ -1596,7 +918,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
 
         sub_bulb, sub_lens, sub_cov, sub_orphan = sec.subsections
         native = frozenset({id(sub_lens), id(sub_cov), id(sub_orphan)})
-        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native, drawn_lods=frozenset({1}))
+        plan = lights.LampPlan.build([sec], _Place(), 0.0, native_lenses=native)
         # Assign a synthetic light_id = 4 to the single rear tail lamp
         self.assertEqual(len(plan.lamps), 1)
         lamp = next(iter(plan.lamps.values()))
@@ -1611,8 +933,6 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         self.assertEqual(plan.lamps, before_lamps)
         self.assertEqual(plan.tri_lamp, before_tri_lamp)
         self.assertEqual(plan.report(), before_report)
-        self.assertIsNone(plan.rear_tail_lamp(sub_lens, 0))
-        self.assertIsNone(plan.rear_tail_lamp(sub_cov, 0))
 
         # Lens and cover behind the bulb get lightId + 1 = 5; orphan stays 0
         self.assertEqual(plan.light_byte(sub_bulb, 0), 5)
@@ -1968,28 +1288,6 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         lg_ov = ls.cover_spec("lights_glass", {"lights_glass": {"dynamicenvlightmapdampner": 0.45}})
         self.assertAlmostEqual(lg_ov.env_dampner, 0.45, places=6)
 
-    def test_cover_glow_scale_matches_forza_tail_reverse_indicator(self) -> None:
-        """cover_glow_scale returns exact unclamped Forza/DSF linear emission ratios."""
-        # MAZ_RX7_90 tail_light_on BrakeColor=3.6 -> srgb_to_lin(3.6) / 2.938775 = 6.71363
-        sc_rx7 = ls.cover_glow_scale("tail_light_on", {})
-        self.assertIsNotNone(sc_rx7)
-        self.assertAlmostEqual(sc_rx7, 19.72985 / ls.DSF_BRAKE_RED_LIN, places=3)
-        # FER_512TR_91 tail_light BrakeColor=15.0 -> srgb_to_lin(15.0) / 2.938775 = 200.64
-        sc_512 = ls.cover_glow_scale("tail_light", {"tail_light": {"brakecolor": (15.0, 0.0, 0.0, 1.0)}})
-        self.assertIsNotNone(sc_512)
-        self.assertGreater(sc_512, 200.0)
-        # Reverse light (default 1.0 / 5.0 = 0.2; ReverseLightColor=7.0 -> ~19.12)
-        sc_rev_def = ls.cover_glow_scale("reverse_light", {})
-        self.assertAlmostEqual(sc_rev_def, 1.0 / ls.DSF_REV_WHITE_LIN, places=5)
-        sc_rev_7 = ls.cover_glow_scale("reverse_light", {"reverse_light": {"reverselightcolor": (7.0, 7.0, 7.0, 1.0)}})
-        self.assertGreater(sc_rev_7, 19.0)
-        # Indicator (default 1.0 / 2.5 = 0.4)
-        self.assertAlmostEqual(ls.cover_glow_scale("indicator_left", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=5)
-        # Non-emitting techniques return None
-        self.assertIsNone(ls.cover_glow_scale("lights_glass", {}))
-        self.assertIsNone(ls.cover_glow_scale("tail_light_off", {}))
-        self.assertIsNone(ls.cover_glow_scale("reflector", {}))
-
     def test_shade_optics_cover_reconstructs_exact_forza_sqrt_rt_blend(self) -> None:
         """Exact Forza sqrt-RT blend (a*sqrt(C) + (1-a)*sqrt(B_forza))^2 across RX7, 512TR, NSX, Z06."""
         import math
@@ -2003,13 +1301,13 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
 
         cases = [
             # Columns: label, max_opacity, tex_a, brake_lin, lamp_lin
-            ("MAZ_RX7_90_run", 0.90, 224 / 255, 19.72985, ls.DSF_RUN_RED_LIN),
-            ("FER_512TR_91_brk", 1.00, 252 / 255, 589.66, ls.DSF_BRAKE_RED_LIN),
-            ("ACU_NSX_05_brk", 0.95, 238 / 255, 12.78, ls.DSF_BRAKE_RED_LIN),
-            ("CHE_Z06_02_brk", 0.95, 240 / 255, 25.33, ls.DSF_BRAKE_RED_LIN),
+            ("MAZ_RX7_90_run", 0.90, 224 / 255, 19.72985, _DSF_RUN_RED_LIN),
+            ("FER_512TR_91_brk", 1.00, 252 / 255, 589.66, _DSF_BRAKE_RED_LIN),
+            ("ACU_NSX_05_brk", 0.95, 238 / 255, 12.78, _DSF_BRAKE_RED_LIN),
+            ("CHE_Z06_02_brk", 0.95, 240 / 255, 25.33, _DSF_BRAKE_RED_LIN),
         ]
         for label, max_op, tex_a, brake_lin, lc_r in cases:
-            m_emit = brake_lin / ls.DSF_BRAKE_RED_LIN
+            m_emit = brake_lin / _DSF_BRAKE_RED_LIN
             m_dsf = min(m_emit, 1.0)
             tex = np.array([[[0.45, 0.01, 0.01, tex_a]]], np.float32)
             # Linear emit texture: R=sqrt(M_emit/M_max)=1.0, A=M_dsf
@@ -2205,8 +1503,8 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         emit_tex = np.array([[[0.0, 1.0, 0.0, 1.0]]], np.float32)
 
         # Left indicator (slot 3) is ON, right indicator (slot 4) is OFF; tail (slot 1) is braking.
-        tail_inv = 1.0 / ls.DSF_BRAKE_RED_LIN
-        ind_inv = 1.0 / ls.DSF_IND_AMBER_LIN
+        tail_inv = 1.0 / _DSF_BRAKE_RED_LIN
+        ind_inv = 1.0 / _DSF_IND_AMBER_LIN
         opt_v4 = cr.Optics(
             "cover",
             glass_color=(0.7, 0.7, 0.7, 0.3),
@@ -2246,8 +1544,8 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         lamp_by_byte = {1: 0, 3: 1, 4: 2}
         lamp_rgb = np.array(
             [
-                [ls.DSF_BRAKE_RED_LIN, 0.0, 0.0],  # slot 1: full brake
-                [ls.DSF_IND_AMBER_LIN, 0.5 * ls.DSF_IND_AMBER_LIN, 0.0],  # slot 3 (left ind): ON
+                [_DSF_BRAKE_RED_LIN, 0.0, 0.0],  # slot 1: full brake
+                [_DSF_IND_AMBER_LIN, 0.5 * _DSF_IND_AMBER_LIN, 0.0],  # slot 3 (left ind): ON
                 [0.0, 0.0, 0.0],  # slot 4 (right ind): OFF
             ],
             np.float32,
@@ -2300,15 +1598,10 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 car.body,
                 place,
                 0.0,
-                tex.lens_subs,
                 lights.texel_sampler(fm.AtlasCache(cdir)),
-                lights.seen_sampler(tex.atlases),
                 fh1=False,
                 native_lenses=tex.native_lens_subs,
-                drawn_lods=frozenset({1, 3, 5}),
             ).assign(u135)
-            if plan.fallback_lenses:
-                tex.drop_native_optics(plan.fallback_lenses)
             active = set(tex.optics_mul_map) | set(tex.optics_cov_map)
             if active:
                 plan.bind_native_optics(car.body, place, 0.0, active)
@@ -2673,216 +1966,8 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertIn(plan.light_byte(sub_cov, 0), {2, 4})
 
 
-class TestDerivedLampRgbAndGlow(unittest.TestCase):
-    """Tests for #783: data-derived opaque Lights RGB (PWL * ClearDay knee) and derived
-    Forza-to-DSF emission alpha across all non-headlamp Forza emitting techniques."""
-
-    def test_lamp_glow_scale_all_techniques_and_dsf_slot_overrides(self) -> None:
-        # FH1/FM4 default scales match confirmed-static Normal.xml & shaders_v16.fxobj values.
-        self.assertAlmostEqual(ls.lamp_glow_scale("indicator_left", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6)
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("lights_gls_indicator_right", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6
-        )
-        self.assertAlmostEqual(ls.lamp_glow_scale("reverse_light", {}), 1.0 / ls.DSF_REV_WHITE_LIN, places=6)
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("lights_gls_reverse_light", {}),
-            ls._srgb_to_lin_scalar(0.6) / ls.DSF_REV_WHITE_LIN,
-            places=6,
-        )
-        self.assertAlmostEqual(ls.lamp_glow_scale("slorange", {}), 1.0 / ls.DSF_POS_AMBER_LIN, places=6)
-        self.assertAlmostEqual(ls.lamp_glow_scale("slinlorange", {}), 1.0 / ls.DSF_IND_AMBER_LIN, places=6)
-        self.assertAlmostEqual(ls.lamp_glow_scale("drlwhite", {}), 1.0 / ls.DSF_POS_WHITE_LIN, places=6)
-        self.assertAlmostEqual(ls.lamp_glow_scale("drlinlorange", {}), 1.0 / ls.DSF_DRL_IND_AMBER_LIN, places=6)
-        self.assertAlmostEqual(ls.lamp_glow_scale("fogwhite", {}), 0.8 / ls.DSF_FOG_WHITE_LIN, places=6)
-        self.assertAlmostEqual(ls.lamp_glow_scale("brkreverse", {}), 1.0 / ls.DSF_REV_WHITE_LIN, places=6)
-
-        # Finalized LampPlan slot overrides: US-spec red indicator promoted to 0x19/RED,
-        # brkreverse on red brake entry, and sidelight sharing a 0x1D day-lit headlamp slot.
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("indicator_left", {}, dsf_type=0x19, dsf_colour=6),
-            1.0 / ls.DSF_BRAKE_RED_LIN,
-            places=6,
-        )
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("brkreverse", {}, dsf_type=0x18, dsf_colour=6),
-            1.5 / ls.DSF_BRAKE_RED_LIN,
-            places=6,
-        )
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("slorange", {}, dsf_type=0x1D, dsf_colour=8),
-            1.0 / (5.0 * 1.0 * 1.0),
-            places=6,
-        )
-
-        # Per-car ShaderSettings.xml overrides are linearised via sRGB->linear.
-        xml = {"lights_gls_indicator_left": {"indicatorlightcolor": (2.0, 0.5, 0.0, 1.0)}}
-        self.assertAlmostEqual(
-            ls.lamp_glow_scale("lights_gls_indicator_left", xml),
-            ls._srgb_to_lin_scalar(2.0) / ls.DSF_IND_AMBER_LIN,
-            places=6,
-        )
-
-        # Non-emitting techniques and lenses return None.
-        for non_emit in ("lights_gls_noemit", "textured_reflector", "reflector", "head_light", "detail_glass_red"):
-            self.assertIsNone(ls.lamp_glow_scale(non_emit, {}))
-
-    def test_derived_lamp_rgb_smooth_across_hue_boundary_and_parity(self) -> None:
-        from dsfforza.convert import paint
-
-        # Sweep G across the old r = 1.6 * g (G = 159.375) hue threshold at R=255, B=0.
-        gs = np.arange(0, 256, dtype=np.int64)
-        rs = np.full_like(gs, 255)
-        bs = np.zeros_like(gs)
-        batch = dm._derived_lamp_rgb_batch(rs, gs, bs)
-        self.assertEqual(batch.shape, (256, 3))
-
-        # Exact parity between vectorized batch and scalar helper across the full sweep + neutrals.
-        for g_val in (0, 40, 85, 155, 159, 160, 165, 220, 255):
-            self.assertEqual(tuple(int(c) for c in batch[g_val]), dm.derived_lamp_rgb(255, g_val, 0))
-        for rgb in ((0, 0, 0), (64, 64, 64), (128, 128, 128), (192, 192, 192), (255, 255, 255), (219, 1, 10)):
-            b1 = dm._derived_lamp_rgb_batch(
-                np.array([rgb[0]], dtype=np.int64),
-                np.array([rgb[1]], dtype=np.int64),
-                np.array([rgb[2]], dtype=np.int64),
-            )[0]
-            self.assertEqual(tuple(int(c) for c in b1), dm.derived_lamp_rgb(*rgb))
-
-        # Strictly smooth across the old 1.6 * g cliff (zero step or discontinuity).
-        diffs_r = np.abs(np.diff(batch[140:180, 0].astype(np.int64)))
-        diffs_g = np.abs(np.diff(batch[140:180, 1].astype(np.int64)))
-        self.assertLessEqual(int(diffs_r.max()), 2)
-        self.assertLessEqual(int(diffs_g.max()), 2)
-        # Monotonic G across the amber ramp; zero hue-split inversion on R.
-        self.assertTrue((np.diff(batch[80:200, 1].astype(np.int64)) >= 0).all())
-        self.assertTrue((np.diff(batch[80:200, 0].astype(np.int64)) >= 0).all())
-
-        # Linear chromaticity R:G preserved at BMW M3 E30 indicator colours (255, 85, 0) and (255, 165, 0).
-        lut = dm._pwl_lin_lut()
-        for r_in, g_in in ((255, 85), (255, 165)):
-            ro, go, bo = dm.derived_lamp_rgb(r_in, g_in, 0)
-            self.assertEqual(bo, 0)
-            r_lin_out = paint.srgb_to_linear(ro / 255.0)
-            g_lin_out = paint.srgb_to_linear(go / 255.0)
-            self.assertAlmostEqual(g_lin_out / r_lin_out, float(lut[g_in] / lut[r_in]), delta=0.015)
-
-    def test_native_lamp_glow_amber_indicator_reverse_no_hole_and_bucket_isolation(self) -> None:
-        from dsfforza.convert import forza_materials as fm
-        from dsfforza.convert import lights
-        from dsfforza.formats.carbin import Section, SubSection, Vertex
-
-        sw, sh = 32, 16
-        # Left half x=[0..8): deep orange (255, 85, 0, 201) [old is_red]
-        # Next x=[8..16): bright yellow-orange (255, 165, 0, 201) [old is_amber]
-        # Next x=[16..24): white reverse (235, 230, 238, 220)
-        # Right x=[24..32): red noemit (164, 0, 0, 194)
-        arr = np.zeros((sh, sw, 4), dtype=np.uint8)
-        arr[:, 0:8] = [255, 85, 0, 201]
-        arr[:, 8:16] = [255, 165, 0, 201]
-        arr[:, 16:24] = [235, 230, 238, 220]
-        arr[:, 24:32] = [164, 0, 0, 194]
-        raw_bytes = bytearray(arr.tobytes())
-
-        class _Atlases:
-            def get(self, _fam):
-                return (sw, sh, raw_bytes)
-
-        def quad(u0: float, u1: float, z: float) -> list[Vertex]:
-            return [
-                Vertex((0.0, 0.0, z), (u0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
-                Vertex((0.2, 0.0, z), (u1, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
-                Vertex((0.2, 0.2, z), (u1, 1.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
-                Vertex((0.0, 0.2, z), (u0, 1.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
-            ]
-
-        # Indicator spans both [0..8) and [8..16) across the old r=1.6*g boundary.
-        # Front head_light overlaps [0..4) to verify bucket isolation splits a conflicting emitter.
-        verts = (
-            quad(0.0, 0.5, 2.0)  # 0..3: lights_gls_indicator_left (rear)
-            + quad(0.5, 0.75, 2.0)  # 4..7: lights_gls_reverse_light (rear)
-            + quad(0.75, 1.0, 2.0)  # 8..11: lights_gls_noemit (rear)
-            + quad(0.0, 0.125, -2.0)  # 12..15: head_light (front, overlaps [0..4))
-        )
-        sub_ind = SubSection("lights_gls_indicator_left", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
-        sub_rev = SubSection("lights_gls_reverse_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
-        sub_no = SubSection("lights_gls_noemit", 1, 4, (0.0, 1.0, 0.0, 1.0), [8, 9, 10, 8, 10, 11])
-        sub_hd = SubSection("head_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [12, 13, 14, 12, 14, 15])
-        sec = Section(
-            "glassLTL",
-            (0.0, 0.0, 0.0),
-            (-1.0, 0.0, -2.0),
-            (1.0, 1.0, 2.0),
-            lod_vertices=verts,
-            subsections=[sub_ind, sub_rev, sub_no, sub_hd],
-        )
-
-        t = dm.Texturing(Path(), native_optics=True)
-        t.atlases = _Atlases()
-        t.families = (fm.LIGHTS, fm.LIGHTS_RAW)
-        t._raw_lights_rgba = bytes(raw_bytes)
-        for sub in (sub_ind, sub_rev, sub_no, sub_hd):
-            t.resolved[(id(sec), id(sub))] = fm.SubMaterial(
-                sub.material, fm.TEXTURED, fm.LIGHTS, "textured", (0.0, 1.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0)
-            )
-
-        # Bucket split separates conflicting lights_gls_indicator_left onto fm.LIGHTS_REAR while
-        # keeping head_light protected in _front_lights_uv.
-        t._split_conflicting_rear_lights([sec], {1})
-        self.assertIsNotNone(t._front_lights_uv)
-        self.assertTrue(bool(t._front_lights_uv[8, 2]))
-        self.assertEqual(t.resolved[(id(sec), id(sub_ind))].family, fm.LIGHTS_REAR)
-        self.assertEqual(t.resolved[(id(sec), id(sub_rev))].family, fm.LIGHTS)
-
-        # Build finalized LampPlan with indicator (0x04/AMBER) and reverse (0x08/WHITE).
-        plan = lights.LampPlan()
-        k_ind = ("indicator", "L", False, 0)
-        k_rev = ("reverse", "L", False, 0)
-        l_ind = lights.Lamp("indicator", "L", False, lights.AMBER, light_id=2)
-        l_rev = lights.Lamp("reverse", "L", False, lights.WHITE, light_id=4)
-        plan.lamps[k_ind] = l_ind
-        plan.lamps[k_rev] = l_rev
-        plan.slots = [(0, 2, l_ind), (0, 4, l_rev)]
-        for k in (0, 1):
-            plan.tri_lamp[(id(sub_ind), k)] = k_ind
-            plan.tri_lamp[(id(sub_rev), k)] = k_rev
-
-        self.assertTrue(t.set_native_lamp_tris([sec], plan))
-        rear_main, rear_splits = t._native_rear_lamp_glow(arr)
-        self.assertIsNotNone(rear_main)
-        self.assertIn(fm.LIGHTS_REAR, rear_splits)
-        ind_glow = rear_splits[fm.LIGHTS_REAR]
-
-        # Uniform derived alpha (~80.4) across BOTH sides of r=1.6*g — zero inverted alpha hole!
-        expected_ind = (1.0 / ls.DSF_IND_AMBER_LIN) * (201.0 / 255.0) * 255.0
-        np.testing.assert_allclose(ind_glow[8, 4], expected_ind, atol=1e-4)
-        np.testing.assert_allclose(ind_glow[8, 12], expected_ind, atol=1e-4)
-        # lights_gls_reverse_light uses Normal.xml ReverseLightColor=0.6 (~14.0).
-        expected_rev = (ls._srgb_to_lin_scalar(0.6) / ls.DSF_REV_WHITE_LIN) * (220.0 / 255.0) * 255.0
-        np.testing.assert_allclose(rear_main[8, 20], expected_rev, atol=1e-4)
-        # lights_gls_noemit is explicitly zeroed.
-        self.assertEqual(float(rear_main[8, 28]), 0.0)
-
-        # Native RGB conversion eliminates the yellow/brown cliff while legacy native_optics=False keeps it.
-        conv_native = t._convert_lights_batch(
-            np.array([255, 255, 255, 255], dtype=np.int64),
-            np.array([85, 159, 160, 165], dtype=np.int64),
-            np.array([0, 0, 0, 0], dtype=np.int64),
-            np.array([201, 201, 201, 201], dtype=np.int64),
-        )
-        self.assertEqual(tuple(int(c) for c in conv_native[0, :3]), dm.derived_lamp_rgb(255, 85, 0))
-        self.assertEqual(tuple(int(c) for c in conv_native[3, :3]), dm.derived_lamp_rgb(255, 165, 0))
-        # Zero cliff right across r = 1.6 * g (G=159 -> G=160).
-        self.assertLessEqual(abs(int(conv_native[2, 0]) - int(conv_native[1, 0])), 1)
-        self.assertLess(abs(int(conv_native[3, 0]) - int(conv_native[0, 0])), 25)
-
-        t_leg = dm.Texturing(Path(), native_optics=False)
-        conv_leg = t_leg._convert_lights_batch(
-            np.array([255, 255], dtype=np.int64),
-            np.array([159, 160], dtype=np.int64),
-            np.array([0, 0], dtype=np.int64),
-            np.array([201, 201], dtype=np.int64),
-        )
-        # Legacy matched_lamp_texel has a >30-byte cliff across the single G=159 -> 160 step.
-        self.assertGreater(int(conv_leg[1, 0]) - int(conv_leg[0, 0]), 30)
+class TestFrontCoverEmitMap(unittest.TestCase):
+    """Tests for v4 front FORZA_LampCover cross-term emit map isolation and sqrt-RT reconstruction."""
 
     @staticmethod
     def _build_synthetic_front_cover(max_opacity: float, glass_w: float, f_idx: float = 1.65):
@@ -3062,7 +2147,7 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         self.assertEqual(s_512.mask_mode, 1)
         self.assertAlmostEqual(s_512.glow_rgb_lin[0], ls._srgb_to_lin_scalar(15.0), places=2)
         self.assertEqual(s_512.run_lvl, 0.0)
-        self.assertAlmostEqual(s_512.inv_slot_scale, 1.0 / ls.DSF_BRAKE_RED_LIN, places=5)
+        self.assertAlmostEqual(s_512.inv_slot_scale, 1.0 / _DSF_BRAKE_RED_LIN, places=5)
 
         # 2. FH1 taillight2s: alpha mask (mask_mode=0), two-state TailLightColor -> BrakeColor at run_lvl=0.2
         s_2s = ls.backing_spec("taillight2s", {}, fm4=False, dsf_type=0x18, dsf_colour=6)
@@ -3151,7 +2236,7 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
             glow_color=(20.0, 0.0, 0.0),
             glow_run_color=(2.0, 0.0, 0.0),
             run_lvl=0.2,
-            inv_slot_scale=1.0 / ls.DSF_BRAKE_RED_LIN,
+            inv_slot_scale=1.0 / _DSF_BRAKE_RED_LIN,
         )
         mat = cr.Material("optics_backing", tex, np.zeros(3, np.float32), optics=opt_2s, emissive=True)
         lamp = np.array([0], np.int32)
@@ -3160,12 +2245,12 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         self.assertAlmostEqual(float(c_off[0, 0]), 0.0, places=5)
         # Running (lvl = 0.2) -> glow_run_color = 2.0
         c_run = cr._shade_optics_backing(
-            mat, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_RUN_RED_LIN, 0.0, 0.0]], np.float32)
+            mat, light, n, uv, ray, occ, lt, lamp, np.array([[_DSF_RUN_RED_LIN, 0.0, 0.0]], np.float32)
         )
         self.assertAlmostEqual(float(c_run[0, 0]), 2.0, places=3)
         # Braking (lvl = 1.0) -> glow_color = 20.0 (unclamped > 6.0!)
         c_brk = cr._shade_optics_backing(
-            mat, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
+            mat, light, n, uv, ray, occ, lt, lamp, np.array([[_DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
         )
         self.assertAlmostEqual(float(c_brk[0, 0]), 20.0, places=3)
 
@@ -3176,7 +2261,7 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
             is_lamp_glass=True,
             mask_mode=0,
             glow_color=(10.0, 0.0, 0.0),
-            inv_slot_scale=1.0 / ls.DSF_BRAKE_RED_LIN,
+            inv_slot_scale=1.0 / _DSF_BRAKE_RED_LIN,
             max_opacity=0.8,
             f0=0.0,
             fresnel_scalar=0.0,
@@ -3184,7 +2269,7 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         )
         mat_lg = cr.Material("optics_glass", tex, np.zeros(3, np.float32), optics=opt_lg, emissive=True)
         add_lg, thru_lg = cr._shade_optics_glass(
-            mat_lg, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
+            mat_lg, light, n, uv, ray, occ, lt, lamp, np.array([[_DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
         )
         # a = min(max(tex.a=1.0, 0.5), 0.8) = 0.8 -> a^2 = 0.64, (1-a)^2 = 0.04
         self.assertAlmostEqual(float(thru_lg[0, 0]), 0.04, places=4)

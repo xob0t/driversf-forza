@@ -1191,6 +1191,7 @@ def texels_many(uv_px: np.ndarray):
 
 
 def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_margin: float):
+    """Legacy lens-bake ray-triangle intersection kernel (retained for dsff_accel ABI 10 compatibility)."""
     lib = load()
     if lib is None:
         return None
@@ -1235,6 +1236,7 @@ def lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, ray_depth: float, group_
 
 
 def lenses_closing(pos: np.ndarray, values: np.ndarray, radius: float) -> np.ndarray | None:
+    """Legacy lens-bake morphological closing kernel (retained for dsff_accel ABI 10 compatibility)."""
     lib = load()
     if lib is None or pos.dtype != np.float64:
         return None

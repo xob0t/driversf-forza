@@ -622,7 +622,7 @@ class TrimArt(unittest.TestCase):
         bowl = carbin.SubSection("textured_reflector", 1, 4, self.transform, tiling)
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), self.verts, [], [bowl])
         with mock.patch.object(fm, "AtlasCache", lambda *_a, **_k: self.atlases):
-            t = dm.Texturing(Path(), size=(48, 48), bake_lenses=False).plan([section], {1})
+            t = dm.Texturing(Path(), size=(48, 48)).plan([section], {1})
         self.assertEqual(t.submaterial(section, bowl).kind, "swatch")
         self.assertEqual(t.material(section, bowl), dm.LIGHTS_MAT)
         _w, _h, data = self.atlases.get(fm.LIGHTS)
@@ -877,7 +877,7 @@ class DensityFloor(unittest.TestCase):
         # 41 x 41 texels over 1 m2 (41 texels/m) and 384 x 384 texels over 4 cm2
         picture = self._section(picture_section, 1.0, (0.0, 0.0), (0.08, 0.08))
         badge = self._section("bumperFa", 0.02, (0.25, 0.25), (1.0, 1.0), "badge")
-        t = dm.Texturing(Path(), size=(128, 128), gloss_enabled=False, bake_lenses=False, **kwargs)
+        t = dm.Texturing(Path(), size=(128, 128), gloss_enabled=False, **kwargs)
         t.plan([picture, badge], {1})
         regions = sorted(t.regions[fm.NODAMAGE], key=lambda r: r.src)
         return t, regions[0], regions[1]
@@ -1045,22 +1045,20 @@ def test_render_again_matches_a_fresh_render():
 
     def texturing():
         t = dm.Texturing(Path(), size=(64, 32))
-        t.families = (fm.LIGHTS, fm.NODAMAGE)
+        t.families = (fm.LIGHTS_RAW, fm.NODAMAGE)
         t.atlases = Atl()
         t.regions = {
-            fm.LIGHTS: [dm.Region(fm.LIGHTS, (8, 4, 16, 12), (0, 0), (8 + 2 * dm.PAD, 8 + 2 * dm.PAD))],
+            fm.LIGHTS_RAW: [dm.Region(fm.LIGHTS_RAW, (8, 4, 16, 12), (0, 0), (8 + 2 * dm.PAD, 8 + 2 * dm.PAD))],
             fm.NODAMAGE: [dm.Region(fm.NODAMAGE, (0, 0, 20, 20), (24, 0), (10 + 2 * dm.PAD, 10 + 2 * dm.PAD))],
         }
-        t.scale = {fm.LIGHTS: 1.0, fm.NODAMAGE: 0.5}
+        t.scale = {fm.LIGHTS_RAW: 1.0, fm.NODAMAGE: 0.5}
         return t
 
-    glow = np.full((size, size), np.nan)
-    glow[:, 8:12] = 77.0
     again = texturing()
     first = bytes(again.render())
-    again._lamp_glow, again._glow_done = glow, True
+    assert bytes(again.render()) == first
+    src[0:4] = bytes((255, 0, 0, 255))
     fresh = texturing()
-    fresh._lamp_glow, fresh._glow_done = glow, True
     assert bytes(again.render()) == bytes(fresh.render()) != first
 
 

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import numpy as np
 
 from dsfforza import _accel
-from dsfforza.convert import _geom, cutout, dash_scene, digital_dash, glass, lenses, lights, plates, trim_art
+from dsfforza.convert import _geom, cutout, dash_scene, digital_dash, glass, lights, plates, trim_art
 from dsfforza.convert.cockpit import visibility
 from dsfforza.convert.forza2dsf import wheels
 from dsfforza.formats import carbin, dds, lzx, wwise_bank
@@ -227,6 +227,7 @@ class AccelParityTest(unittest.TestCase):
         self.assertEqual([sorted(g) for g in g_acc], [sorted(g) for g in g_py])
 
     def test_lenses_intersect_and_closing_parity(self):
+        """ABI 10 dsff_lenses_intersect / dsff_lenses_closing kernels match exact NumPy references."""
         rng = np.random.default_rng(103)
         origins = rng.uniform(-0.5, 0.5, (90, 3))
         dirs = rng.normal(size=(90, 3))
@@ -234,21 +235,39 @@ class AccelParityTest(unittest.TestCase):
         v0 = rng.uniform(-0.6, 0.6, (200, 3))
         e1 = rng.uniform(-0.2, 0.2, (200, 3))
         e2 = rng.uniform(-0.2, 0.2, (200, 3))
-        tris = (v0, e1, e2)
+        corners = np.stack([v0, v0 + e1, v0 + e2])
+        lo, hi = corners.min(0), corners.max(0)
 
-        acc = lenses._intersect_sparse(origins, dirs, tris)
-        with _no_accel():
-            py = lenses._intersect_sparse(origins, dirs, tris)
-        for a, b in zip(acc, py, strict=True):
-            self.assertTrue(np.array_equal(a, b))
+        acc = _accel.lenses_intersect(origins, dirs, v0, e1, e2, lo, hi, 0.4, 0.001)
+        self.assertIsNotNone(acc)
+        # Pure-NumPy Möller-Trumbore reference.
+        h_vec = np.cross(dirs[:, None, :], e2[None, :, :])
+        det = (e1[None, :, :] * h_vec).sum(2)
+        ok = np.abs(det) > 1e-12
+        safe = np.where(ok, det, 1.0)
+        s = origins[:, None, :] - v0[None, :, :]
+        u = (s * h_vec).sum(2) / safe
+        q = np.cross(s, e1[None, :, :])
+        v = (dirs[:, None, :] * q).sum(2) / safe
+        t = (e2[None, :, :] * q).sum(2) / safe
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0) & (t <= 0.4)
+        ri, ti = np.nonzero(hit)
+        self.assertTrue(np.array_equal(acc[0], ri))
+        self.assertTrue(np.array_equal(acc[1], ti))
+        self.assertTrue(np.allclose(acc[2], t[ri, ti], rtol=0, atol=1e-12))
+        self.assertTrue(np.allclose(acc[3], u[ri, ti], rtol=0, atol=1e-12))
+        self.assertTrue(np.allclose(acc[4], v[ri, ti], rtol=0, atol=1e-12))
 
         pos = rng.uniform(-0.4, 0.4, (220, 3))
         pos[7] = [np.nan, 0.0, 0.0]
         vals = rng.uniform(0.0, 1.0, 220)
-        c_acc = lenses._closing(pos, vals, 0.12)
-        with _no_accel():
-            c_py = lenses._closing(pos, vals, 0.12)
-        self.assertTrue(np.array_equal(c_acc, c_py))
+        c_acc = _accel.lenses_closing(pos, vals, 0.12)
+        self.assertIsNotNone(c_acc)
+        with np.errstate(invalid="ignore"):
+            near = np.linalg.norm(pos[:, None] - pos[None], axis=2) < 0.12
+        dil = np.where(near, vals[None], -np.inf).max(1)
+        c_ref = np.where(near, dil[None], np.inf).min(1)
+        self.assertTrue(np.array_equal(c_acc, c_ref))
 
     def test_dds_encode_parity(self):
         rng = np.random.default_rng(104)
@@ -661,13 +680,10 @@ class AccelParityTest(unittest.TestCase):
             lp = pane.lift_many(q_half)
         self.assertEqual(la, lp)
 
-        # 4. lenses_closing: NaN in values propagates identically to NumPy.
+        # 4. lenses_closing: NaN in values triggers clean fallback (returns None).
         pos_l = np.array([[i * 0.05, 0.0, 0.0] for i in range(6)], dtype=np.float64)
         vals = np.array([0.1, np.nan, 0.3, 0.2, 0.4, 0.5], dtype=np.float64)
-        ca = lenses._closing(pos_l, vals, 0.08)
-        with _no_accel():
-            cp = lenses._closing(pos_l, vals, 0.08)
-        self.assertTrue(np.array_equal(ca, cp, equal_nan=True))
+        self.assertIsNone(_accel.lenses_closing(pos_l, vals, 0.08))
 
         # 5. plates_rest: synthetic 100-cell near-tie falls back cleanly to exact NumPy winner.
         d = np.array([0.0] + [0.07] * 99, dtype=np.float64)
