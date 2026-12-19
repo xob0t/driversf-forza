@@ -265,13 +265,28 @@ finished. Peak private memory was 1,139 MiB in each run, peak virtual
 11 slot peaked at 91,536 bytes and 305 nodes. The 5-second samples saw
 no heap read buffer. Sampling cannot rule out a shorter allocation.
 
+In vm1-20261219-221258, the package reader registered all eight `car.sp`
+files alongside the vanilla archive. Cycling through the five improved
+cars three times with traffic and visual damage gave 15 successful player
+swaps and 15 successful damage calls. All 40 logged asynchronous reads
+matched the package offsets and the predicted rounded sizes. The 17
+exterior reads were 0x276000 (Austin-Healey, three times), 0x27E000
+(Alfa, four), 0x276000 (AMC, three), 0x275000 (Jeep, three) and 0x274000
+(GT-R, four). Pool 11 peaked at 88,560 bytes and 289 nodes per slot in
+the samples. None showed a heap read buffer. Over 356 seconds, Driver
+private memory reached 1,169 MiB and finished at 1,161 MiB. Peak virtual
+memory was 1,389 MiB. This checks repeated loads over a few minutes only.
+
 ### Separate trim compatibility check
 
 HEN_VenomGT_12, ID 3 on host 225, had a whole cabin on 742db851 (VEHC
 0x27E000, read 0x27F000). An independent trim prototype produced a larger
 whole cabin and selected the ring (read 0x24C000). This case is outside
-the sample above. For the rejected kind-2 capture, SHA-256
-`10461fc38d07529b6fd0477b397347d5d0e746164424c7d72c5be51d28e7bead`,
+the sample above. The final trim capture after restoring cockpit UVs had
+the same fallback bytes as the corresponding ship build (SHA-256
+`dbba5e60e0ab66db7a939ac3c1d75cd368cc54135bbd6903caa5b25571a31863`).
+For the rejected kind-2 capture, SHA-256
+`9ee489d82457010760121cb39d779d426c36ab7c3ff9d46bee35e24cf508846d`,
 the read was 0x29B000 originally, 0x28C000 without descriptions, 0x298000
 with alignment alone, 0x284000 with both and 0x27B000 with vertex packing.
 The final MDXN was 0x277800 and the read had 20 KiB to spare. Host 225 has
