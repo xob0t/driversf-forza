@@ -1497,13 +1497,11 @@ def main(argv: list[str] | None = None) -> None:
         # the plates are placed, and the plates see their subsections.
         import dataclasses
 
-        from dsfforza.convert import cutout, trim_art
-        from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert import decals
 
         opts = forza2dsf.ConvertOptions()
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
-        body, _ = cutout.cut_alpha_tested(car.body, fm.AtlasCache(car.folder), lods=lods)
-        body, _ = trim_art.split_trim_art(body, fm.AtlasCache(car.folder), lods=lods)
+        body, _, _ = decals.prepare_body(car, lods)
         car = dataclasses.replace(car, body=body)
     path = game_paths.vanilla(args.dsf, quiet=True)
     with path.open("rb") as stream:

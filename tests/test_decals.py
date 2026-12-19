@@ -78,10 +78,21 @@ class DecalTests(unittest.TestCase):
         self.assertNotIn("badge_chrome", fm.ALPHA_TESTED)
         self.assertEqual(fm.classify("badge_chrome")[0], fm.CHROME)
 
+    def test_badge2_wrap_survives_non_aligned_source(self):
+        self.assertEqual(fm.classify("badge2"), (fm.TEXTURED, fm.BADGE2))
+        self.assertEqual(decals.spec("badge2", {}).mode, (1, 1, 1, 0))
+        image = np.full((249, 512, 4), 255, np.uint8)
+        uv = np.array([[[-0.04, 0.1], [0.6, 1.05], [1.04, 0.4]]])
+        route = decals.Route("badge2", uv.copy(), np.ones(1, bool))
+        with mock.patch.object(decals.xds, "untile", return_value=(b"", 512, 249, b"DXT1")):
+            data = decals.pack(mock.Mock(), image, [route])
+        np.testing.assert_array_equal(route.uv, uv)
+        self.assertEqual(struct.unpack_from("<II", data, 12), (256, 512))
+
     def test_both_lods_match_depth_and_colour_coverage(self):
         uids = set(fx.UIDS.values())
         for kind in (0, 2):
-            for name in ("badge", "body", "emblem", "stripe_badge", "wheel_emblem"):
+            for name in ("badge", "body", "emblem", "badge2", "stripe_badge", "wheel_emblem"):
                 with self.subTest(kind=kind, name=name):
                     maco = decals._maco(
                         io.BytesIO(), _template(), bytes(8), name, b"T" * 8, decals.spec(name, {}), kind == 2

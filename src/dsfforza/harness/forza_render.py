@@ -1078,7 +1078,7 @@ def _reference_decal(m, t, own, gloss, paint, *, wheel):
     m.decal = True
     m.alpha_test = t in decals.CUTOUT | decals.WHEEL
     m.paint = paint
-    m.paint_blend = t in decals.BODY | decals.TRIMS | {"emblem", "stripe_badge"}
+    m.paint_blend = t in decals.BODY | decals.TRIMS | {"badge2", "emblem", "stripe_badge"}
     m.paint_scale = own.get("PaintScale", 1.0)
     if t in decals.BODY or t == "stripe_badge":
         m.shading = cr.dsf_shading("paint")
@@ -1088,8 +1088,8 @@ def _reference_decal(m, t, own, gloss, paint, *, wheel):
             m.shading = cr.Shading(
                 1, gloss.f0, gloss.fresnel_scalar, 1, gloss.specular * FORZA_SPECULAR, gloss.power, True
             )
-        if t == "badge":
-            m.scale = own.get("PaintScale", 0.5)
+        if t in {"badge", "brake_badge"}:
+            m.scale = own.get("PaintScale", 0.5 if t == "badge" else 1.0)
         elif t == "emblem":
             m.scale = own.get("PaintScale", 0.13)
             m.paint_scale = m.scale**2
@@ -1168,15 +1168,22 @@ class _Materials:
                 self.index[key] = len(self.materials)
                 self.materials.append(cr.Material("glass", None, np.zeros(3, np.float32), program="glass", name=tech))
             return self.index[key], fm.GLASS, None
+        from dsfforza.convert import decals
+
+        # These programs always read UV0, including repeated tiles and
+        # small footprints. The chassis atlas swatch heuristics don't apply.
+        direct = self.paint_trims and tech.lower() in decals.EXTERIOR | decals.WHEEL
         swatch = None
-        if sm.kind == "swatch" and sm.family:
+        if not direct and sm.kind == "swatch" and sm.family:
             atlas = self.atlases.raw.get(sm.family) if self.atlases.get(sm.family) is not None else None
             swatch = fm.footprint_colour(atlas, sm.bounds) if atlas is not None else None
         # Tiling UVs: the Lights atlas wraps (the Mustang GT 05's bowls sit in tiles -3, 0 and 3,
         # research/lights.md); elsewhere they read a global texture of the shader (tread,
         # carbon, grille mesh) we don't have: one flat dark colour.
-        flat = sm.kind == "tiling" and (
-            sm.family != fm.LIGHTS or max(abs(sub.uv_transform[1]), abs(sub.uv_transform[3])) > TILING_FLAT
+        flat = (
+            not direct
+            and sm.kind == "tiling"
+            and (sm.family != fm.LIGHTS or max(abs(sub.uv_transform[1]), abs(sub.uv_transform[3])) > TILING_FLAT)
         )
         key = (tech, sm.role, sm.family, sm.kind if sm.kind != "tiling" else ("flat" if flat else "wrap"), swatch)
         if key not in self.index:

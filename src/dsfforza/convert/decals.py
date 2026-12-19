@@ -15,7 +15,7 @@ from dsfforza.formats.chnk import child, leaf_bytes
 
 BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
-CUTOUT = frozenset({"badge", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
+CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
 WHEEL = frozenset({"wheel_emblem", "wheel_emblem_v2"})
 EXTERIOR = BODY | TRIMS | CUTOUT
 PREFIX = "FORZA_Decal_"
@@ -48,7 +48,7 @@ def spec(tech: str, settings: dict) -> Spec:
     elif tech == "dullplastic":
         ink = 1.0
     finish = tech in BODY or tech == "stripe_badge"
-    blend = finish or tech in TRIMS or tech == "emblem"
+    blend = finish or tech in TRIMS or tech in {"badge2", "emblem"}
     g = fm.gloss_params(settings, tech)
     gloss = (0.0, 1.0, 0.0, 0.0) if g is None else (g.specular * GLOSS_SPECULAR_SCALE, g.power, g.f0, g.fresnel_scalar)
     cube = g.cube if tech == "emblem" else 0.0
@@ -129,7 +129,18 @@ def pack(path, image, routes):
     """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
     h, w = image.shape[:2]
     uv = np.concatenate([r.uv[r.selected] for r in routes])
-    layout = _layout(uv, w, h)
+    # A wrapping, non-block-sized source (512 x 249 in the cache) needs a
+    # whole number of BC3 blocks in D3D9. Sample normalized texel centres
+    # on the next complete block grid for the mip chain, keeping a period of one.
+    if w & (w - 1) or h & (h - 1):
+        width, height = 1 << (w - 1).bit_length(), 1 << (h - 1).bit_length()
+        x = ((np.arange(width) + 0.5) * w / width).astype(int)
+        y = ((np.arange(height) + 0.5) * h / height).astype(int)
+        image = image[y[:, None], x]
+        w, h = width, height
+        layout = None
+    else:
+        layout = _layout(uv, w, h)
     if layout is None:
         width, height, rects = w, h, [((0, 0), (w, h), (0, 0))]
     else:
@@ -140,8 +151,8 @@ def pack(path, image, routes):
             r.uv[r.selected] = mapped[start:end]
             start = end
     rgba = np.zeros((height, width, 4), np.uint8)
-    blocks, _, _, fmt = xds.untile(path.read_bytes())
-    src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" else None
+    blocks, sw, sh, fmt = xds.untile(path.read_bytes())
+    src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
     for (x, y), (dx, dy), (u, v) in rects:
         rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
     rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
@@ -157,11 +168,28 @@ def pack(path, image, routes):
     return bytes(data)
 
 
+def prepare_body(car, lods):
+    """Geometry seen by the converter and both plate tools, before plate placement.
+
+    Preserve original triangles for direct UV sampling. Only techniques
+    outside the verified families can still need synthetic cutouts or
+    analysis of flat, dark and chrome trim (research/forza-materials.md).
+    """
+    from dsfforza.convert import cutout, trim_art
+
+    atlases = fm.AtlasCache(car.folder)
+    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT)
+    body, art = trim_art.split_trim_art(body, atlases, lods=lods, native=TRIMS | CUTOUT)
+    return body, cut, art
+
+
 def plan(folder, sections, lods, wheels, *, encode=True):
     result = Plan()
     atlases = fm.AtlasCache(folder)
+    body_settings = fm.shader_settings(folder)
     for family, parts, levels, techniques, settings in (
-        (fm.NODAMAGE, sections, lods, EXTERIOR, fm.shader_settings(folder)),
+        (fm.NODAMAGE, sections, lods, EXTERIOR - {"badge2"}, body_settings),
+        (fm.BADGE2, sections, lods, {"badge2"}, body_settings),
         (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
     ):
         routes = []

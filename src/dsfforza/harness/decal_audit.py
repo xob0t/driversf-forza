@@ -319,10 +319,20 @@ def _scan_section_group(
                     prow["lost_live_paint_tris"] += sample["mixed_tris"] + sample["dropped_tris"]
 
 
+def _legacy_classify(tech):
+    # Before Stage 2 both shaders read nodamage in the converter.
+    return (fm.TEXTURED, fm.NODAMAGE) if tech in {"badge_chrome", "badge2"} else fm.classify(tech)
+
+
 def _measure_cutout_lod1(sections: list[carbin.Section], atlases: fm.AtlasCache, target_lod: int, *, native=()) -> dict:
     """Time `cutout.cut_alpha_tested` on LOD 1 sections and return per-technique cut metrics."""
     t0 = time.perf_counter()
-    _, report = cutout.cut_alpha_tested(sections, atlases, lods={target_lod}, native=native)
+    if native:
+        _, report = cutout.cut_alpha_tested(sections, atlases, lods={target_lod}, native=native)
+    else:
+        _, report = cutout.cut_alpha_tested(
+            sections, atlases, lods={target_lod}, classifier=_legacy_classify, tested=fm.ALPHA_TESTED | {"badge_chrome"}
+        )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     by_tech: dict[str, dict] = {}
     for key, stats in report.items():
@@ -482,6 +492,7 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             (atlases, fm.NODAMAGE, "nodamage"),
             (atlases_lod0, fm.NODAMAGE, "nodamage_lod0"),
             (atlases, fm.WHEEL, "wheel"),
+            (atlases, fm.BADGE2, "badge2"),
             (atlases_lod0, fm.INTERIOR, "interior_lod0"),
         ):
             at = _atlas_for_sub(cache_obj, fam)
@@ -921,7 +932,7 @@ def run_survey(
     if workers <= 1 or len(chunks) == 1:
         rc.idle_priority()
         for ch in chunks:
-            records.extend(_survey_chunk((ch, build_str)))
+            records.extend(jobpool.on_slot("decal_audit", port_batch.COMPARE_RAM, _survey_chunk, (ch, build_str)))
     else:
         with jobpool.executor(workers, "decal_audit", port_batch.COMPARE_RAM) as pool:
             for batch in pool.map(_survey_chunk, [(ch, build_str) for ch in chunks]):

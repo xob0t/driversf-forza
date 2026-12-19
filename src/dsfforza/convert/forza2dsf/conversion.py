@@ -318,7 +318,7 @@ def convert(
     if opts.textures:
         import dataclasses
 
-        from dsfforza.convert import cutout, decals, dsf_materials, trim_art
+        from dsfforza.convert import decals, dsf_materials
         from dsfforza.convert import forza_materials as fm
 
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
@@ -332,18 +332,8 @@ def convert(
             body, cut, art = cut_trim_hit
             car = dataclasses.replace(car, body=body)
         else:
-            # Only the techniques without a verified native sampler still need geometry cutouts.
-            body, cut = cutout.cut_alpha_tested(car.body, fm.AtlasCache(car.folder), lods=lods, native=decals.CUTOUT)
-            if cut:
-                car = dataclasses.replace(car, body=body)
-            # Trim triangles on light artwork (the Alfa GTA's quadrifoglio badges) and dark
-            # detail (the Cougar Eliminator's grille bars) to the atlas, flat mid-grey ones to
-            # a colour cell, bare metal (the Veyron's scoops) to the shared chrome: the shared
-            # trim draws them all as one dark texel (src/dsfforza/convert/trim_art.py).
-            body, art = trim_art.split_trim_art(
-                car.body, fm.AtlasCache(car.folder), lods=lods, native=decals.TRIMS | decals.CUTOUT
-            )
-            if art:
+            body, cut, art = decals.prepare_body(car, lods)
+            if cut or art:
                 car = dataclasses.replace(car, body=body)
             if rcache is not None:
                 rcache.setdefault("_cut_trim_sets", []).append((frozenset(lods), (car.body, cut, art)))

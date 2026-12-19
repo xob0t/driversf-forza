@@ -55,6 +55,7 @@ PAINT, GLASS, TRIM, TYRE, TEXTURED, SKIP = "paint", "glass", "trim", "tyre", "te
 CHROME = "chrome"
 # Texture families (the atlas the technique's baseSampler is bound to).
 NODAMAGE, LIGHTS = "nodamage", "lights"
+BADGE2 = "badge2"  # Shared.zip textures.xml, Badge2Sampler in %CARFOLDER%
 # Virtual family for native GPU lamp lenses/covers (detail_glass_*, lights_glass):
 # backed by the untouched raw Forza Lights.xds so they pack into separate atlas
 # rectangles with zero UV overlap against opaque LIGHTS off-state darkening.
@@ -83,6 +84,7 @@ FAMILY_FILES = {
     NODAMAGE: ("nodamage.xds", "nodamage_LOD0.xds", "damage.xds"),
     LIGHTS: ("Lights.xds", "lights_LOD0.xds", "damagelights.xds"),
     INTERIOR: ("interior_LOD0.xds", "interior_LOD0.xds", "interior_LOD0.xds"),
+    BADGE2: ("badge2.xds",) * 3,
     WHEEL: ("wheel.xds", "wheel_LOD0.xds", "wheel.xds"),
     # wheel0..3.xds: the sharp face (alpha cut out between the spokes), then three
     # blur levels; wheel2 is the middle one (the spokes smeared, not yet gone).
@@ -126,10 +128,11 @@ _add(
 # out black.
 _add(CHROME, NODAMAGE, "chrome chrome_2 chrome_3 chrome_bump badge_chrome")
 _add(CHROME, LIGHTS, "lights_chrome")
+_add(TEXTURED, BADGE2, "badge2")
 _add(
     TEXTURED,
     NODAMAGE,
-    "interior interior_banner badge badge2 stripe_badge "
+    "interior interior_banner badge stripe_badge "
     "cockpit_badge emblem brake_badge gauge_red gauge_needle gauge_emissive "
     "gauge_emissive_unshadowed",
 )

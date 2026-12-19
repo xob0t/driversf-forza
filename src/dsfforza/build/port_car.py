@@ -1378,6 +1378,16 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
 
     gamedb = fm4_dlc.for_source(source, isos, args.cache)
     car = forza2dsf.load_car(folder, media, gamedb=gamedb)
+    # Shared.zip textures.xml gives Badge2Sampler its own race texture.
+    # Extract on demand so older caches need no roster-wide invalidation.
+    if any(sub.material.lower() == "badge2" for section in car.body for sub in section.subsections):
+        _extract_stamped(
+            folder,
+            "badge2_source.json",
+            {"path": source.path},
+            lambda: open_car_zip(source),
+            lambda rel, _written: (folder / "badge2.xds", "badge2.xds") if rel.lower() == "badge2.xds" else None,
+        )
     dims = forza2dsf.car_dims(car, gamedb)
     host, sound, choice = pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car)
     return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice)
