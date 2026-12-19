@@ -1191,7 +1191,7 @@ def _eligible_slot0_sounds(
     Only applies to a slot-0 Sound when EVERY Switch branch reaching it (e.g. player
     exterior/interior audio_mode + cameratype) also plays another set that covers idle.
     Wwise AI mode (audio_mode=0xa34e9eb1) has Set B only (0 Set A sounds on all 122
-    vanilla templates), so Set B's AI Sounds are excluded and stay audible at idle.
+    vanilla templates), so keep its petrol idle unless a separate motor covers it.
     """
     # Both petrol sets start above idle only when the separate motor
     # supplies the low range, including set B alone for traffic.
@@ -1302,7 +1302,7 @@ def retune(
     rest from VSVH+94/+98), so each crossfade peaks at its loop's Forza recording rpm as
     vanilla's peak at theirs. `slot0_min`: optional per-set Forza rpm_min cutoff above idle
     (FH1 default.xex 0x82bc4f14 mutes a loop below its rpm_min), applied to slot 0's
-    crossfade when the other set covers idle. Then the pitch curves, 1200 * log2(x / R) for
+    crossfade when the other set or the motor covers idle. Then the pitch curves, 1200 * log2(x / R) for
     the new R on x points shared by the loops of each crossfade layer (shared_grid) over
     `span`, the vehicle_rpm range the game sends (vehicle_rpm_span; default VSVH+94..+98)."""
     maps = {

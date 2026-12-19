@@ -8,7 +8,8 @@ from unittest import mock
 
 import numpy as np
 from tests.test_discs import FH1, FM4, _disc, _zip
-from tests.test_engine_sound_muted import ENGINES, _fake_decode, _fsb, _ht
+from tests.test_dlc import _live
+from tests.test_engine_sound_muted import ENGINES, LOD1, _fake_decode, _fsb, _ht
 from tests.test_engine_sound_volume import _synthetic_bank
 
 from dsfforza.convert import engine_sound as es
@@ -97,16 +98,21 @@ def test_real_event_references_and_disabled_harmonics():
                 raise AssertionError("used motor without supplied source")
 
 
+def _config(config):
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE Data_Car(MediaName TEXT,EngineConfigID INTEGER)")
+    db.execute("INSERT INTO Data_Car VALUES ('TST_EV_11',?)", (config,))
+    db.commit()
+    data = db.serialize()
+    db.close()
+    return data
+
+
 def test_fm4_requires_electric_powertrain():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         files = _disc_files()
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE Data_Car(MediaName TEXT,EngineConfigID INTEGER)")
-        db.execute("INSERT INTO Data_Car VALUES ('TST_EV_11',3)")
-        db.commit()
-        files["Media/db/gamedb.slt"] = db.serialize()
-        db.close()
+        files["Media/db/gamedb.slt"] = _config(3)
         source = _read(root, FM4, files)
         assert "motor" not in source
         try:
@@ -115,6 +121,38 @@ def test_fm4_requires_electric_powertrain():
             assert "disabled" in str(exc)
         else:
             raise AssertionError("NA alone routed a petrol car to the motor")
+
+
+def test_fm4_hybrid_uses_pack_config_and_disc_event():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        files = {k: v for k, v in _disc_files().items() if k.startswith(MOTOR)}
+        files[f"{LOD1}/Hybrid.fsb"] = _fsb(["petrol"])
+        files["Media/db/gamedb.slt"] = _config(3)
+        patch = {"media/db/patch/1_merge.slt": _config(8)}
+        et = '<EngineSettings audio_rpm_idle="0" audio_rpm_redline="5800" num_cylinders="4"/>'
+        et += '<VolumeAdjustments ElectricMotorVolume="0.30"/>'
+        for tag in fa.EMISSIONS:
+            et += f'<{tag}><Upgrade L0="{tag}_HT.xml"/></{tag}>'
+            patch[f"{ENGINES}/harmonictuning/{tag}_HT.xml"] = _ht("Hybrid.fsb", es.EMISSION_GROUP[tag], [(0, 930, 1)])
+        patch[f"{ENGINES}/enginetuning/TST_EV_11_ET.xml"] = f"<Engine>{et}</Engine>".encode()
+        pack = root / "test.pack"
+        pack.write_bytes(_live({"Media/DLCZips/1.zip": _zip(patch)}, "Hybrid"))
+        disc = _disc(root / "source.iso", FM4, 1, 2, files=files)
+        cache = root / "cache" / "sound"
+        with (
+            mock.patch.object(fa, "decode_bank", _fake_decode),
+            mock.patch.object(fa, "vgmstream_path", return_value=None),
+        ):
+            source = es.forza_engine("TST_EV_11", "fm4", [disc], cache, package=pack)
+            assert not source["motor"].alone and source["motor"].volume == 0.3
+            assert set(source["emissions"]) == set(fa.EMISSIONS)
+            try:
+                es.forza_engine("TST_EV_11", "fm4", [], cache, package=pack)
+            except LookupError as error:
+                assert "no FM4 disc" in str(error)
+            else:
+                raise AssertionError("pack alone reused disc audio")
 
 
 def test_hybrid_preserves_motor_under_both_petrol_bands():
