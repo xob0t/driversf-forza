@@ -1611,8 +1611,7 @@ async function startBuild() {
   // Refuse direct writable installation before touching any file when an outdated/legacy
   // plugins/dsfcars.asi is present (prevents overwriting an enabled car before finalize fails).
   if (state.gameSource.writable) {
-    const reqCaps = state.manifest?.runtime?.dsfcars_asi?.required_capabilities || [];
-    const preCheck = checkPluginCapabilitiesForRequires(state.checklist, reqCaps);
+    const preCheck = checkPluginCapabilitiesForRequires(state.checklist, state.checklist?.asiRequiredCapabilities);
     if (!preCheck.ok) {
       showBanner(dom.globalBanner, preCheck.reason, "error");
       appendLog(`[install] Blocked: ${preCheck.reason}`);

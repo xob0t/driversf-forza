@@ -361,6 +361,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
     asiPresent,
     asiLegacy,
     asiCapabilities,
+    asiRequiredCapabilities: reqCaps,
   };
 }
 
