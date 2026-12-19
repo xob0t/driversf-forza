@@ -87,6 +87,7 @@ from dsfforza.build import (
     clone_vehicle,
     gentle,
     handling,
+    spool_limits,
 )
 from dsfforza.build.forza_roster import Source, choose_source, default_images, open_package, roster
 from dsfforza.convert import (
@@ -761,7 +762,8 @@ def check_entry(vehc, kind: int, nonr_limit: dict, mdxn_max: dict) -> tuple[dict
     sizes = {c.tag: entry_size(c) for c in vehc.children}
     total = layout(vehc.children)[0]
     # The spool reads align(align(size + align4(name), 1 << align_log2), 0x800) bytes
-    # into a static 0x280000 buffer, or a heap buffer above that (untested in game).
+    # into a static 0x280000 buffer, or a temporary allocation above it.
+    # Keep the static bound: 008FC980 returns the static pointer even on allocation failure.
     name = -(-len(vehc.name_raw) // 4) * 4
     read = -(-(-(-(total + name) // (1 << vehc.align_log2)) * (1 << vehc.align_log2)) // 0x800) * 0x800
     problems = []
@@ -1019,6 +1021,7 @@ def build_car(
             cockpit=use_cockpit,
             chase_cabin=not args.no_chase_cabin and use_cockpit,
             exterior_check=lambda vehc: check_entry(vehc, 2, nonr_limit, mdxn_max)[1],
+            recover_cabin=spool_limits.recover_cabin,
             full_check=(
                 (lambda vehc: check_entry(vehc, 0, nonr_limit, mdxn_max)[1]) if interior_ok and exterior_ok else None
             ),
