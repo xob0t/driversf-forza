@@ -2465,6 +2465,31 @@ def digi_data(mph: float, rpm: float, gear: int, redline: float) -> dict:
     return out
 
 
+def _sample(tex, u, v):
+    """One bilinear wrap fetch, with u and v in texels (centre = n + 0.5)."""
+    h, w = tex.shape[:2]
+    x, y = np.floor(u - 0.5).astype(int), np.floor(v - 0.5).astype(int)
+    fx, fy = (u - 0.5 - x)[..., None], (v - 0.5 - y)[..., None]
+    top = (1 - fx) * tex[y % h, x % w] + fx * tex[y % h, (x + 1) % w]
+    bottom = (1 - fx) * tex[(y + 1) % h, x % w] + fx * tex[(y + 1) % h, (x + 1) % w]
+    return top * (1 - fy) + bottom * fy
+
+
+def _live_rgb(plan, slot, tex, texel, rx, ry, weights):
+    from dsfforza.convert import dash_tracks
+
+    last, first = divmod(-slot[0] - 1, dash_tracks.ROW)
+    for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers[first : last + 1]:
+        hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
+        if not hit.any():
+            continue
+        u = u0 + (rx[hit] - left) * (u1 - u0) / (right - left)
+        v = v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)
+        colour = _sample(tex, u, v)
+        a = weights[index] * colour[:, 3:4]
+        texel[hit, :3] += a * (colour[:, :3] - texel[hit, :3])
+
+
 def preview(
     plan: DigitalPlan,
     mph: float,
@@ -2476,11 +2501,15 @@ def preview(
     label: bool = True,
     flash_ms: float = 0.0,
 ):
-    """The displays as the engine would draw the plan (render-target space, alpha test
-    0.5), for offline checks."""
+    """Offline RT-space preview using the native pass's opaque, filtered RGB.
+    Supply decoded BC3 bytes in plan.rgba to include compression in comparisons."""
     from PIL import Image, ImageDraw
 
-    tex = np.frombuffer(bytes(plan.rgba), np.uint8).reshape(plan.height, plan.width, 4)
+    from dsfforza.convert import forza_materials as fm
+
+    tex = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4).astype(np.float32) / 255
+    tex[:, :, :3] = fm.srgb_to_linear(tex[:, :, :3])
+    weights = [track.opacity(rpm, redline, flash_ms) for track in plan.tracks]
     digi = digi_data(mph, rpm, gear, redline)
     pts = [p for q in plan.quads for p in q.rt]
     x0, x1, y0, y1 = window or (
@@ -2493,7 +2522,7 @@ def preview(
     out = np.zeros((h, w, 3), np.uint8)
     gx, gy = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
     for q in plan.quads:
-        uvs = q.uvs
+        uvs = np.asarray(q.uvs, np.float16).astype(float)
         off = digi.get(q.slot, 0.0)
         for tri in q.triangles():
             P = [((q.rt[i][0] - x0) * scale, (q.rt[i][1] - y0) * scale) for i in tri]
@@ -2512,24 +2541,12 @@ def preview(
             m = (l1 >= 0) & (l2 >= 0) & (l3 >= 0)
             U = l1 * uvs[tri[0]][0] + l2 * uvs[tri[1]][0] + l3 * uvs[tri[2]][0]
             V = l1 * uvs[tri[0]][1] + l2 * uvs[tri[1]][1] + l3 * uvs[tri[2]][1] + off
-            tx = np.clip((U % 1.0) * plan.width, 0, plan.width - 1).astype(int)
-            ty = np.clip((V % 1.0) * plan.height, 0, plan.height - 1).astype(int)
-            texel = tex[ty, tx]
+            texel = _sample(tex, U * plan.width, V * plan.height)
             if q.slot[0] < 0:
-                texel = texel.astype(np.float32)
-                rx = X / scale + x0
-                ry = Y / scale + y0
-                for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers:
-                    hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
-                    if not hit.any():
-                        continue
-                    u = (u0 + (rx[hit] - left) * (u1 - u0) / (right - left)).astype(int)
-                    v = (v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)).astype(int)
-                    colour = tex[v, u]
-                    a = plan.tracks[index].opacity(rpm, redline, flash_ms) * colour[:, 3:4] / 255
-                    texel[hit, :3] += a * (colour[:, :3] - texel[hit, :3])
+                scene = [l1 * uvs[tri[0], k] + l2 * uvs[tri[1], k] + l3 * uvs[tri[2], k] for k in (2, 3)]
+                _live_rgb(plan, q.slot, tex, texel, *scene, weights)
             region = out[by0:by1, bx0:bx1]
-            region[m] = texel[..., :3][m]
+            region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3][m])).astype(np.uint8)
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)
         value = min(rpm, redline) if n["family"] == "tach" else mph
         deg = n["per_unit"] * value * (1 if n["reverse"] else -1)  # y down: negative is clockwise

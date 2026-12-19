@@ -330,6 +330,24 @@ def test_flash_holding_rgb_endpoint_requires_matching_values():
     assert dt._colour_tracks(dash, 1, 0) == {}
 
 
+def test_live_preview_filters_in_linear_light_and_honours_layer_range():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Alpha in the artwork is control data. Only layer alpha affects RGB.
+    plan = dd.DigitalPlan(8, 8, bytearray(8 * 8 * 4))
+    plan.fill(4, 0, 8, 8, (255, 255, 255, 255))
+    slot = (-1, 0)  # only layer zero
+    rt = [(0, 0), (4, 0), (4, 4), (0, 4)]
+    q = dd.Quad([(0, 0, 0)] * 4, [(0.25, 0.5, x, y) for x, y in rt], slot)
+    q.rt = rt
+    plan.quads.append(q)
+    plan.layers = [((0, 4, 0, 4), (5, 7, 1, 7), 0), ((0, 4, 0, 4), (1, 3, 1, 7), 1)]
+    ramp = dt.Slide(100, ((0, 0, 0, 0, 0, 100), (100, 100, 0, -1, 0, -1)))
+    plan.tracks = [dt.Track(ramp, None, 8000), dt.Track(ramp, None, 4000)]
+    img = np.asarray(dd.preview(plan, 0, 4000, 1, 8000, window=(0, 4, 0, 4), label=False))
+    assert tuple(img[2, 2]) == (188, 188, 188)  # sRGB encoding of 0.5 linear
+
+
 def test_material_rgb_track_requires_a_common_curve():
     from dsfforza.convert import dash_tracks as dt
 
