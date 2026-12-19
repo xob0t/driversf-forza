@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--exterior-lod", type=int, default=1, help="Forza LOD for the clean exterior entry")
     parser.add_argument("--gamedb", type=Path, help="gamedb.slt, for wheel placement when the car has no MAXData.xml")
     parser.add_argument("--skip-full", action="store_true", help="leave the full entry (N) as it is")
+    parser.add_argument("--no-brake-calipers", action="store_true", help="omit non-spinning stock brake calipers")
     parser.add_argument("--no-exhaust", action="store_true", help="keep the host's exhaust markers")
     parser.add_argument(
         "--keep-host-materials",
@@ -77,6 +78,7 @@ def main(argv: list[str] | None = None) -> None:
         exterior_lod=args.exterior_lod,
         host_axle_mid=args.host_axle_mid,
         skip_full=args.skip_full,
+        brake_calipers=not args.no_brake_calipers,
         exhaust=not args.no_exhaust,
         keep_host_materials=args.keep_host_materials,
         textures=args.textures,

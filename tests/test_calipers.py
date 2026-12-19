@@ -7,6 +7,7 @@ import json
 import sqlite3
 import struct
 import tempfile
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,11 +18,12 @@ from tests.test_decals import _template
 from tests.test_lamp_shaders import _container
 from tests.test_rear_wheel_part import _host, _leaf, _payload
 
-from dsfforza.build import dsfcar
+from dsfforza.build import dsfcar, port_car
 from dsfforza.convert import decal_shaders, decals
 from dsfforza.convert.forza2dsf import calipers, hubs
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.formats import carbin, chnk, dds, upvh
+from dsfforza.formats.forzazip import ForzaZip
 
 
 def _section():
@@ -53,6 +55,31 @@ def test_disabled_paths_leave_host_untouched():
     ):
         opts = SimpleNamespace(**{**defaults, key: value})
         assert calipers.prepare(None, None, None, None, None, opts, None, None, None, None) is None
+
+
+def test_rotor_only_cache_refreshes_once():
+    with tempfile.TemporaryDirectory() as temp:
+        cache = Path(temp)
+        source = SimpleNamespace(game="FM4", path="pack.zip")
+        folder = cache / "fm4" / "MEDIA"
+        folder.mkdir(parents=True)
+        rotors = sorted(port_car.forza2dsf.ROTOR_CARBINS.values())
+        stamp = {"path": source.path, "wanted": rotors, "files": rotors}
+        (folder / port_car.BRAKE_STAMP).write_text(json.dumps(stamp))
+        with zipfile.ZipFile(cache / source.path, "w") as pack:
+            pack.writestr("cars/media/stripped_other_caliperLF_LOD0.carbin", b"stripped")
+            pack.writestr("cars/media/extra/other_caliperLF_LOD0.carbin", b"nested")
+            pack.writestr("cars/media/other_caliperRF_LOD1.carbin", b"coarse")
+            for filename in rotors + list(calipers.FILES.values()):
+                pack.writestr("cars/media/other_" + filename.upper(), filename.encode())
+        archive = ForzaZip(cache / source.path)
+        with mock.patch.object(port_car, "open_car_zip", return_value=(archive.zip, archive, "cars/media/")) as opened:
+            expected = sorted(rotors + list(calipers.FILES.values()))
+            for _ in range(2):
+                assert sorted(port_car.extract_brakes(source, "MEDIA", cache, log=lambda _: None)) == expected
+            opened.assert_called_once_with(source)
+        for filename in expected:
+            assert (folder / filename).read_bytes() == filename.encode()
 
 
 def test_sources():

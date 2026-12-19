@@ -116,6 +116,7 @@ class ConvertOptions:
     # the spokes, at the finest wheel LODs. True/"full" keeps source geometry, "plain" simplifies
     # rotors larger than plain_rotor when an entry hits DSF limits, False/"none" omits rotors.
     brake_rotors: bool | str = True
+    brake_calipers: bool = True
     # The archive's shared GLOBAL_Wheel_Blur_SpokeDisc MACOs ({uid: Entry},
     # dsf_materials.shared_macos): with them and --textures the disc draws Forza's own
     # spinning-wheel picture; without, the shared disc and its texture.
@@ -315,6 +316,22 @@ def convert(
         }
     }
 
+    from dsfforza.convert.forza2dsf import calipers
+
+    brakes = calipers.prepare(
+        stream,
+        full,
+        exterior,
+        interior,
+        car,
+        opts,
+        seed,
+        (half_track, hw.hub_y, axle_mid + dims.wheelbase / 2),
+        (rear_half_track, rear_hub_y, axle_mid - dims.wheelbase / 2),
+        dims.tyre_centre[0],
+    )
+    if brakes:
+        report["brake_calipers"] = brakes.report()
     tex_full = tex_ext = None
     layout = dict(MATERIAL_LAYOUT)  # this conversion's materials (no state shared between cars)
     if opts.textures:
@@ -554,6 +571,8 @@ def convert(
     if opts.textures:
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
         artwork = decals.plan(car.folder, car.body, lods, wheels)
+        if brakes:
+            calipers.plan(artwork, car.folder, brakes)
         report["decals"] = artwork.report()
         report["decals"]["uids"] = decals.install(
             stream,
@@ -720,6 +739,8 @@ def convert(
         nonr = child(full, "NONR")
         modl = child(nonr, "MODL")
         host_modl = payload(stream, modl)
+        if brakes:
+            calipers.add_parts(builder, part_lods, min(opts.lods), tex_full, brakes, exterior=False)
         full_twins = rebuild_drsp(
             stream,
             child(child(full, "MDXN"), "DRSP"),
@@ -879,6 +900,8 @@ def convert(
                     textures=tex_ext,
                 )
             }
+        if brakes:
+            calipers.add_parts(ext_builder, ext_lods, EXTERIOR_MASK, tex_ext, brakes, exterior=True)
         ext_twins = rebuild_drsp(
             stream,
             child(child(exterior, "MDXN"), "DRSP"),
