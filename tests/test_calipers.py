@@ -13,12 +13,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+from tests.test_decals import _template
+from tests.test_lamp_shaders import _container
 from tests.test_rear_wheel_part import _host, _leaf, _payload
 
-from dsfforza.convert import decals
+from dsfforza.convert import decal_shaders, decals
 from dsfforza.convert.forza2dsf import calipers, hubs
 from dsfforza.convert.forza2dsf.builder import Builder
-from dsfforza.formats import carbin, chnk, upvh
+from dsfforza.formats import carbin, chnk, dds, upvh
 
 
 def _section():
@@ -37,6 +39,19 @@ def test_geometry():
     assert not calipers._has_geometry(s)
     s.subsections[0].indices = [0, 1, 2]
     assert not calipers._has_geometry(s)
+
+
+def test_disabled_paths_leave_host_untouched():
+    defaults = {"textures": "replace", "brake_calipers": True, "brake_rotors": True, "skip_full": False}
+    for key, value in (
+        ("textures", None),
+        ("brake_calipers", False),
+        ("brake_rotors", False),
+        ("brake_rotors", "none"),
+        ("skip_full", True),
+    ):
+        opts = SimpleNamespace(**{**defaults, key: value})
+        assert calipers.prepare(None, None, None, None, None, opts, None, None, None, None) is None
 
 
 def test_sources():
@@ -171,11 +186,75 @@ def test_budget():
     original = {"decals": {"mips_skipped": {"nodamage": 1}}, "chase_cabin": {"cabin": "whole cockpit cabin"}}
     candidate = {**original, "decals": {"mips_skipped": {"nodamage": 1, calipers.FAMILY: 2}}}
     assert calipers.needs_comparison(candidate)
-    assert calipers.keeps_detail(candidate, original)
-    assert not calipers.keeps_detail({**candidate, "chase_cabin": {"cabin": "chase ring"}}, original)
-    assert not calipers.keeps_detail({**candidate, "brake_rotors": {"front": 12}}, original)
+    assert calipers.keeps_detail(candidate, original, rotor_mode=True)
+    assert not calipers.keeps_detail({**candidate, "chase_cabin": {"cabin": "chase ring"}}, original, rotor_mode=True)
+    assert not calipers.keeps_detail({**candidate, "brake_rotors": {"front": 12}}, original, rotor_mode=True)
     candidate["decals"]["mips_skipped"]["nodamage"] = 2
-    assert not calipers.keeps_detail(candidate, original)
+    assert not calipers.keeps_detail(candidate, original, rotor_mode=True)
+
+
+def test_crowded_cabin_retries_plain_rotors():
+    baseline = {"chase_cabin": {"cabin": "LOD 1"}, "brake_rotors_crowded_cabin": True}
+    trial = {**baseline, "brake_calipers": {"LF": {}}}
+    assert calipers.needs_comparison(trial)
+    assert not calipers.keeps_detail(trial, baseline, rotor_mode=True)
+    assert calipers.keeps_detail(trial, baseline, rotor_mode="plain")
+
+
+def test_badge_alias():
+    s = _section()
+    s.subsections[0].material = "brake_badge"
+    brakes = calipers.Brakes({"LF": s}, {}, {}, 0, None)
+    art = decals.Plan()
+    art.materials["brake_badge"] = ("nodamage", decals.spec("brake_badge", {}))
+    with (
+        mock.patch.object(calipers.fm, "texture_path", return_value=Path("nodamage_LOD0.xds")),
+        mock.patch.object(calipers.fm, "AtlasCache") as atlas,
+        mock.patch.object(calipers.fm, "shader_settings", return_value={}),
+        mock.patch.object(decals, "pack", return_value=b"packed"),
+    ):
+        atlas.return_value.get.return_value = (4, 4, bytes(64))
+        calipers.plan(art, Path(), brakes)
+    alias = art.routes[id(s.subsections[0])].name
+    assert art.materials["brake_badge"][0] == "nodamage"
+    family, spec = art.materials[alias]
+    assert family == calipers.FAMILY and spec.clip == 0.5
+    uids = set(decal_shaders.UIDS.values())
+    for kind in (0, 2):
+        maco = decals._maco(io.BytesIO(), _template(), bytes(8), alias, b"T" * 8, spec, kind == 2)
+        assert upvh._check_decal_maco(None, kind, decals.PREFIX + alias, maco, uids, uids) == ([], [])
+
+
+def test_restore_artwork():
+    def texture(uid, data):
+        return _container("TEXC", [_leaf("UIDC", uid), _leaf("DXTC", data)])
+
+    def full(*textures):
+        return _container("VEHC", [_container("MDXN", [_container("DRSP", list(textures))])])
+
+    art, part = b"A" * 8, b"C" * 8
+    large = dds.dds_file(bytes((20, 50, 90, 170)) * 256, 16, 16)
+    tiny = dds.dds_file(bytes(256), 8, 8)
+    old = full(texture(art, large))
+    artwork, caliper = texture(art, tiny), texture(part, large)
+    new = full(artwork, caliper)
+    before = {"decals": {"uids": {"nodamage": art.hex()}, "bytes": {"nodamage": len(large)}}}
+    after = {
+        "decals": {
+            "uids": {"nodamage": art.hex(), calipers.FAMILY: part.hex()},
+            "bytes": {"nodamage": len(tiny), calipers.FAMILY: len(large)},
+            "mips_skipped": {"nodamage": 1, calipers.FAMILY: 1},
+        }
+    }
+
+    def check(_):
+        return ["VEHC read size exceeded"] if chnk.child(caliper, "DXTC").payload == large else []
+
+    calipers.restore_artwork(new, after, old, before, check, lambda _: None)
+    assert chnk.child(artwork, "DXTC").payload == large
+    assert after["decals"]["mips_skipped"] == {calipers.FAMILY: 2}
+    assert after["decals"]["bytes"]["nodamage"] == len(large)
+    assert not check(new)
 
 
 def test_vertex_bindings():
@@ -190,3 +269,32 @@ def test_vertex_bindings():
     table[0, 7], table[1, 8] = 9, 10
     hubs._rebind(None, [full], table)
     assert vertex.payload == bytes((7, 8, 9, 10, 9, 10, 1, 1))
+
+
+def test_settle_each_axle_and_only_its_own_vertices():
+    full, exterior = _host()
+    report = {
+        "RF": {"wheel": 0, "slot": 2, "model": 3, "centre": (-0.76, -0.125, 1.37)},
+        "LR": {"wheel": 3, "slot": 8, "model": 9, "centre": (0.76, 0.0625, -1.37)},
+    }
+    vertices = []
+    for vehc in (full, exterior):
+        buf = bytearray(96)
+        for i, panel in enumerate([(2, 3), (8, 9), (2, 9)]):
+            struct.pack_into("<BB", buf, 32 * i + 16, *panel)
+        vertices.append(_leaf("VXDT", bytes(buf)))
+        _with_drsp(
+            vehc,
+            _container(
+                "VXCK",
+                [
+                    _leaf("VXHD", struct.pack("<QII", 0, 3, 32)),
+                    _leaf("VDCL", struct.pack("<13I", 3, 0, 4, 1, 0, 1, 4, 8, 0, 9, 4, 2, 0)),
+                    vertices[-1],
+                ],
+            ),
+        )
+    calipers.settle(None, full, exterior, report)
+    for v in vertices:
+        assert np.ndarray(3, "<i2", v.payload, 2, (32,)).tolist() == [512, -256, 0]
+        assert np.ndarray(3, "<f2", v.payload, 26, (32,)).tolist() == [0.125, -0.0625, 0]

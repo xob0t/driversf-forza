@@ -160,9 +160,13 @@ def needs_comparison(report):
     )
 
 
-def keeps_detail(candidate, original):
+def keeps_detail(candidate, original, *, rotor_mode):
     """Only spend caliper mips. Other artwork, the cabin and the rotors
     retain at least the detail that fits without the optional parts."""
+    # A fitting LOD 1 cabin is provisional when the baseline will still
+    # try plain rotors to recover its cockpit. Never end that retry early.
+    if rotor_mode is True and original.get("brake_rotors_crowded_cabin"):
+        return False
     if candidate.get("brake_rotors") != original.get("brake_rotors"):
         return False
     if candidate.get("chase_cabin", {}).get("cabin") != original.get("chase_cabin", {}).get("cabin"):
@@ -233,7 +237,8 @@ def plan(artwork, folder: Path, brakes: Brakes) -> None:
                 continue
             tech = "brake_badge" if sub.material == "brake_badge" else "caliper"
             uv = decals.source_uv(section, sub)
-            name = "caliper_badge" if tech == "brake_badge" else tech
+            # Keep the base technique before the dot for colour/depth lint.
+            name = "brake_badge.caliper" if tech == "brake_badge" else tech
             routes[id(sub)] = decals.Route(name, uv, np.ones(len(uv), dtype=bool))
             spec = decals.spec(tech, settings)
             if tech == "caliper":
