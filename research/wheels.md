@@ -446,7 +446,8 @@ regions are already inside one tile. Integer translations cannot reduce that foo
 156 and none have roles 157 through 162. All 138 four-wheel hosts accepted all 15
 non-empty corner subsets (2,070 trials). The wheel table, existing LOD links and panel
 aliases survived, including host 268's two model-1 records. Leave the 12 six-wheel hosts alone.
-Keep existing front records including hosts 187 and 236 where they are not wheel parents.
+Reuse existing front records, including hosts 187 and 236 where they are not wheel parents.
+Move the selected records' hinge pivots to their own wheel centres.
 Hosts 118, 277 and 301 have front records with no hinge or slot. Supply the missing pivots
 using the same type-1 layout as 227's front pair. Insert absent uprights immediately before
 the corresponding wheel in preorder, retaining the physics wheel as child. Update subtree
@@ -539,6 +540,7 @@ off, and its full-only entry matched the full entry of the normal build. A rotor
 stamp refreshed once and the next extraction reused the cache. All ten packages passed
 lint and both desktop and web worker manifest validation. Only the three four-corner
 packages requested rear support. Removing that requirement failed validation.
+The Mini has 1,289 triangles per front caliper, 2,578 in total.
 The retained cars have 2/16/4/8 caliper submodels per body at both LODs (Mini,
 F430, Countach, 575). Each draw belongs to exactly one upright. The Countach's
 second chassis has its own four IDs with identical SBBH bytes after the UID.

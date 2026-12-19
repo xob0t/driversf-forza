@@ -993,6 +993,12 @@ blank. `[dash] kmh=0` turns it off.
 Offline (`build.ps1 -Test`): the call site checks and patches.
 
 
+## Rear wheel uprights
+
+The `[rear_hubs]` module extends the clean transform loop for tagged rear
+uprights. See [Non-spinning calipers](wheels.md#non-spinning-calipers-267)
+for the 1.04 branch, part identifiers, compatibility checks and motion tests.
+
 ## Draw queue
 
 Module `render` (`tools/asi/src/mod_render.cpp`). The queue and the crash it

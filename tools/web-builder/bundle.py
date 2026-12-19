@@ -50,6 +50,7 @@ REQUIRED_CAPABILITIES = (
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
     "archive.trim_shaders_v1",
+    "archive.rear_hubs_v1",
 )
 
 ZIP_FILES = (

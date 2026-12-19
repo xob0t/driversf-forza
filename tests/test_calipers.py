@@ -44,6 +44,17 @@ def test_geometry():
     assert not calipers._has_geometry(s)
 
 
+def test_shadow_only_corner_has_no_upright():
+    s = _section()
+    for material in ("ghost", "geoShadowBrake", "shadowMap", "SMask", "dropShadowBrake"):
+        s.subsections[0].material = material
+        assert not calipers._has_geometry(s)
+    visible = _section().subsections[0]
+    s.subsections.append(visible)
+    assert calipers._has_geometry(s)
+    assert list(calipers._drawn_subsections(s)) == [visible]
+
+
 def test_disabled_paths_leave_host_untouched():
     defaults = {"textures": "replace", "brake_calipers": True, "brake_rotors": True, "skip_full": False}
     for key, value in (
@@ -232,6 +243,77 @@ def test_crowded_cabin_retries_plain_rotors():
     assert calipers.needs_comparison(trial)
     assert not calipers.keeps_detail(trial, baseline, rotor_mode=True)
     assert calipers.keeps_detail(trial, baseline, rotor_mode="plain")
+
+
+def _paired_build(*, reference_over=False, crowded=False, probes=1):
+    car = SimpleNamespace(name="TEST", body=[SimpleNamespace(subsections=[SimpleNamespace(lod=1)])])
+    args = SimpleNamespace(
+        lods=None,
+        exterior_lod=None,
+        no_cockpit=False,
+        no_chase_cabin=False,
+        vehc_name=None,
+        share_host_uids=True,
+        textures="replace",
+        glass_links=None,
+        damage=None,
+        probe_attempts=probes,
+    )
+    calls = []
+
+    def convert(_stream, full, _exterior, _car, _dims, opts, **_kwargs):
+        calls.append((opts.full_only, opts.brake_calipers, opts.brake_rotors))
+        if opts.brake_calipers:
+            opts.retry_cache["modified_panels"] = True
+        else:
+            assert "modified_panels" not in opts.retry_cache
+        full["over"] = reference_over and not opts.brake_calipers
+        report = {"chase_cabin": {"cabin": "chase ring"}, "brake_rotors": {"mode": opts.brake_rotors}}
+        if opts.brake_calipers:
+            report["brake_calipers"] = {"LF": {}}
+        if crowded and opts.brake_rotors is True:
+            report.update(brake_rotors_crowded_cabin=True, chase_cabin={"cabin": "LOD 1"})
+        return report
+
+    def check(entry, _kind, *_args):
+        return {}, ["over"] if entry.get("over") else []
+
+    with (
+        mock.patch.object(port_car.clone_vehicle, "make_clones", side_effect=lambda *_: [{}, {}, {}]),
+        mock.patch.object(port_car.dsf_materials, "shared_macos"),
+        mock.patch.object(port_car.cockpit, "vsct_rig"),
+        mock.patch.object(port_car.forza2dsf, "convert", convert),
+        mock.patch.object(port_car, "_apply_post_convert", return_value={}),
+        mock.patch.object(port_car, "check_entry", check),
+        mock.patch.object(calipers, "settle"),
+        mock.patch.object(calipers, "restore_artwork") as restore,
+    ):
+        clones, report = port_car.build_car(None, [], 1, 2, car, None, args, {}, {1: 1}, lambda _: None)
+    assert not clones[0]["over"]
+    return calls, report, restore.call_count
+
+
+def test_paired_build_rechecks_full_probe_and_discards_comparison():
+    calls, report, restored = _paired_build(probes=2)
+    assert calls == [(True, True, True), (False, True, True), (False, False, True)]
+    assert restored == 1 and len(report["attempts"]) == 1
+    assert report["attempts"][0]["brake_calipers"] == ["LF"]
+    assert report["brake_calipers"] == {"LF": {}}
+
+
+def test_paired_build_keeps_fitting_trial_when_reference_is_larger():
+    calls, report, restored = _paired_build(reference_over=True)
+    assert calls == [(False, True, True), (False, False, True)]
+    assert not restored and len(report["attempts"]) == 1
+    assert report["brake_calipers"] == {"LF": {}}
+
+
+def test_paired_build_preserves_crowded_cabin_retry():
+    calls, report, restored = _paired_build(crowded=True)
+    assert calls == [(False, True, True), (False, False, True), (False, False, "plain")]
+    assert restored == 1 and "brake_calipers" not in report
+    assert report["brake_rotors"]["mode"] == "plain"
+    assert report["chase_cabin"]["cabin"] == "chase ring"
 
 
 def test_badge_alias():

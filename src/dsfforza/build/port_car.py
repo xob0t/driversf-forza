@@ -1116,17 +1116,16 @@ def build_car(
             retry_cache.clear()  # cached interior and body carry the previous UPVH panel numbering
             continue
         if candidate is not None:
+            trial, trial_report, trial_checks, _ = candidate
             if not over:
-                trial, trial_report, trial_checks, _ = candidate
                 calipers.restore_artwork(
                     trial[0], trial_report, clones[0], report, lambda v: check_entry(v, 0, nonr_limit, mdxn_max)[1], log
                 )
                 trial_checks[0] = check_entry(trial[0], 0, nonr_limit, mdxn_max)
-            if (
-                not over
-                and not trial_checks[0][1]
-                and calipers.keeps_detail(trial_report, report, rotor_mode=rotor_mode)
-            ):
+            # Only the trial may have compacted full-entry materials. A
+            # larger reference must not force a lower LOD if the trial
+            # already fits and preserves all the reference detail.
+            if not trial_checks[0][1] and calipers.keeps_detail(trial_report, report, rotor_mode=rotor_mode):
                 attempts.pop()  # the reference build was only a comparison
                 clones, report, checks, forza_report = candidate
                 log(f"{car.name}: kept calipers with the same cabin, rotors and artwork")

@@ -49,10 +49,20 @@ def _stock(name: str, gamedb: Path) -> tuple | None:
         ).fetchone()
 
 
+def _drawn_subsections(section: carbin.Section):
+    # The source shadow passes do not produce a colour draw. Check the
+    # same set before allocating an upright and before binding materials.
+    for sub in section.subsections:
+        if sub.material in {"ghost", "geoShadowBrake", "shadowMap", "SMask", "dropShadowBrake"}:
+            continue
+        if sub.lod == 0 and len(sub.tri_array()):
+            yield sub
+
+
 def _has_geometry(section: carbin.Section) -> bool:
     # Traffic placeholders are eight-triangle pyramids spanning the entire
     # UV unit square. The show Mini has a single dummy triangle at the rear.
-    subs = [s for s in section.subsections if s.lod == 0 and len(s.tri_array())]
+    subs = list(_drawn_subsections(section))
     if not subs:
         return False
     indices = np.concatenate([s.tri_array() for s in subs])
@@ -227,14 +237,10 @@ def plan(artwork, folder: Path, brakes: Brakes) -> None:
     settings = fm.shader_settings(folder)
     routes = {}
     for section in brakes.sections.values():
-        for sub in section.subsections:
-            if sub.lod != 0 or not len(sub.tri_array()):
-                continue
+        for sub in _drawn_subsections(section):
             # FH1 0x82da05e8..0698 and FM4's matching remapper: the section
             # selects caliper even on "misc"/"badge". Only brake_badge keeps
             # its own colour pass, with alpha clip.
-            if sub.material in {"ghost", "geoShadowBrake", "shadowMap", "SMask", "dropShadowBrake"}:
-                continue
             tech = "brake_badge" if sub.material == "brake_badge" else "caliper"
             uv = decals.source_uv(section, sub)
             # Keep the base technique before the dot for colour/depth lint.
