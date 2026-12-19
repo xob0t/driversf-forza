@@ -705,12 +705,7 @@ try {
                     $asiIni = [IO.Path]::ChangeExtension($Asi, '.ini')
                     if (Test-Path $asiIni) { Copy-Item $asiIni $target }
                     if ($extended) {
-                        $ini = Join-Path $target 'dsfcars.ini'
                         New-FileLink (Join-Path $target 'vehicles.sp') $Archive
-                        if (-not [DsfGuest]::WritePrivateProfileString('archive', 'vehicle_archive', 'plugins\vehicles.sp', $ini)) {
-                            throw 'Could not stage vehicle_archive in the run copy of dsfcars.ini'
-                        }
-                        Note 'CHNK v4 staged as plugins\vehicles.sp beside vanilla Install\dngvehicles.sp'
                     }
                 }
             }
@@ -787,6 +782,14 @@ try {
         $result.driverNGHook = [ordered]@{ sha256 = (Get-FileHash -LiteralPath $hookFile).Hash; bytes = (Get-Item -LiteralPath $hookFile).Length }
     }
     Clear-ReadOnly $run
+    if ($extended) {
+        # Copies from the VM's read-only repo share are writable only after Clear-ReadOnly.
+        $ini = Join-Path $run 'plugins\dsfcars.ini'
+        if (-not [DsfGuest]::WritePrivateProfileString('archive', 'vehicle_archive', 'plugins\vehicles.sp', $ini)) {
+            throw 'Could not stage vehicle_archive in the run copy of dsfcars.ini'
+        }
+        Note 'CHNK v4 staged as plugins\vehicles.sp beside vanilla Install\dngvehicles.sp'
+    }
     $result.archiveSize = (Get-Item $Archive).Length
     Note 'run folder built'
 
