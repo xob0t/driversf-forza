@@ -127,6 +127,7 @@ class TestWebBundle(unittest.TestCase):
                     "archive.lamp_shaders_v4",
                     "archive.decal_shaders_v1",
                     "archive.trim_shaders_v1",
+                    "archive.dash_shaders_v1",
                     "archive.rear_hubs_v1",
                     "archive.vehicle_buffer_v1",
                 ],
@@ -482,7 +483,7 @@ assert.equal(canWriteUnpackedPackage(noAsiCheck, v4Members).ok, true);
 
 // A plugin from before rear hubs passes the other checks. Reject it before a writable build.
 const beforeHubs = goodAsi.replace("archive.lamp_shaders_v4",
-  "archive.lamp_shaders_v4 archive.gui_pictures locale.strings hud.fonts archive.decal_shaders_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1");
+  "archive.lamp_shaders_v4 archive.gui_pictures locale.strings hud.fonts archive.decal_shaders_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1");
 const beforeCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": beforeHubs }}),
   {{ vanilla: manifest.vanilla, runtime: {{}} }});
 const hub = "archive.rear_hubs_v1";
@@ -501,6 +502,16 @@ const afterCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/d
 assert.equal(afterCheck.dsfcarsAsiReady, true);
 assert.equal(checkPluginCapabilitiesForRequires(afterCheck, afterCheck.asiRequiredCapabilities).ok, true);
 assert.equal(canWriteUnpackedPackage(afterCheck, hubMembers).ok, true);
+
+const dash = "archive.dash_shaders_v1";
+const noDash = withHubs.replace(dash, "");
+const dashCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": noDash }}),
+  {{ vanilla: manifest.vanilla, runtime: {{}} }});
+assert.deepEqual(dashCheck.items.find((i) => i.id === "dsfcars_asi").missingCaps, [dash]);
+const dashMembers = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: [dash] }}))]]);
+assert.equal(canWriteUnpackedPackage(dashCheck, dashMembers).ok, false);
+assert.equal(canWriteUnpackedPackage(dashCheck, hubMembers).ok, true);
+assert.equal(canWriteUnpackedPackage(afterCheck, dashMembers).ok, true);
 
 // 4. Relative game/mod/repo paths in runtime-check messages use POSIX forward slashes.
 const missingAndLegacy = await checkGameRuntime(makeSource({{

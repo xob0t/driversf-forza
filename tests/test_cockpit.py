@@ -826,6 +826,22 @@ def test_digital_dials_are_not_needles():
     assert cockpit.needle_check(None, _needle_interior([2], [1], blind=True), h) == ([], 2)
 
 
+def test_dash_track_vertices_have_no_gauge_id():
+    # A dashboard and a real needle can share the 16-byte buffer. A negative
+    # position.w indicates that TEXCOORD.z is a scene coordinate.
+    interior = _needle_interior([2], [430])
+    data = next(e for _, e in chnk.walk([interior]) if e.tag == "VXDT")
+    vertices = bytearray(data.payload)
+    for v in range(4, 8):
+        struct.pack_into("<h", vertices, v * 16 + 6, -1)
+    data.payload = bytes(vertices)
+    assert cockpit.needle_gauge_ids(None, interior) == {2: 4}
+    # Do not hide a bad id on an actual Dials draw, even with the same marker.
+    struct.pack_into("<h4e", vertices, 6, -1, 0, 0, 430, 0)
+    data.payload = bytes(vertices)
+    assert cockpit.needle_gauge_ids(None, interior, dials_only=True) == {2: 3, 430: 1}
+
+
 def _open_cockpit(cowl_name: str = "hooda"):
     """Eye at the origin, a wheel 0.45 m ahead, and in front only the bodywork round the
     wheel (`cowl_name`): an open cockpit like the ARX-02a's, no dash."""
@@ -2927,6 +2943,7 @@ def test_convert_interior_restores_replaced_displays_in_chase_cabin_only():
         report={},
         needles=[],
         patches=[],
+        tracks=[],
         replaced_subsections={"interior": [sub_dg, sub_face]},
     )
 

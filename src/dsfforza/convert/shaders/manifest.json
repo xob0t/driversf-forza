@@ -1,4 +1,10 @@
 {
+  "FORZA_Dashboard": {
+    "bytes": 6968,
+    "fxb_sha256": "007afdabc5369acfe872d7c31c6bd7fe7fbd5c824ca035300640ad46c796a9b9",
+    "hlsl_sha256": "83c2469709a6015cd5182ec0b2f6917ee717c003dc3d982c9269f8ffbab81728",
+    "uid": "60a024f064000000"
+  },
   "FORZA_DecalDepth": {
     "bytes": 9112,
     "fxb_sha256": "ac2cc4d106cfe0d753b8c19ac8badcc2c81cb33f1bcef2d24e7b5bba3ec4bc32",

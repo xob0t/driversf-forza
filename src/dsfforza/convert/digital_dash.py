@@ -12,14 +12,13 @@ game fills, every frame (FUN_00891670):
                      0 for a leading blank
     id 6, comp 0: gear / 7 (0 = reverse)
     id 7, comp 0: 0.5 when the gear isn't reverse
-    ids 3..5: never written (0); dsfcars.asi's dash module writes km/h digits
-              on id 3 like the mph digits on id 2 (tools/asi/src/mod_dash.cpp)
+    ids 3..5: dsfcars.asi supplies km/h digits, rpm digits, the FLASH clock
+              and raw rpm. Component 5.x remains zero for static artwork.
 
-So a digit is a quad over the blank cell of a strip of 11 cells (blank, 0..9,
-23/256 apart), a gear a quad over the first of 7 cells, and an rpm bar segment
-a quad whose single v samples a column that is transparent below a threshold
-and lit above it (alpha-tested away when transparent). Static artwork uses id
-5 (no offset). Everything samples one texture per car, built here.
+The Volt digital shader draws opaque digit and gear strips over their own
+backgrounds. FORZA_Dashboard also evaluates Anark opacity curves for each visible
+element, with control data in the same texture. Mixed transform tracks still
+use the legacy sampled bar columns (research/cockpit.md, #506).
 """
 
 from __future__ import annotations
@@ -32,7 +31,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 # The vanilla Volt's digital material (entry 148, Chevrolet_Volt_2011_Digital_Dials.matxml):
-# alpha test 0.5, g_texDiffuseMap b012ecfc52fb762a. Its submodel sits in the
+# g_texDiffuseMap b012ecfc52fb762a. Its submodel sits in the
 # interior's needle part with MODL flag 1, in a needle-layout buffer.
 VANILLA_MATERIAL = bytes.fromhex("e012cc80f0aa8829")
 VANILLA_TEXTURE = bytes.fromhex("b012ecfc52fb762a")
@@ -42,6 +41,7 @@ RPM = (1, 0)  # (id, comp): rpm / redline x 0.5
 SPEED_DIGITS = [(2, k) for k in range(4)]  # units, tens, hundreds, thousands
 GEAR = (6, 0)  # gear / 7, 0 = reverse
 KMH_DIGITS = [(3, k) for k in range(4)]  # km/h digits: dsfcars.asi [dash] writes them (mod_dash.cpp)
+TACH_DIGITS = [(4, k) for k in range(4)] + [(5, 1)]  # id 5.0 stays static
 STATIC = (5, 0)  # never written: no offset
 DIGIT_PITCH = 23 / 256  # v between digit cells (blank, 0..9)
 GEAR_PITCH = 1 / 7  # v between gear cells (R, 1..6)
@@ -85,6 +85,8 @@ class DigitalPlan:
     report: dict = field(default_factory=dict)
     needles: list = field(default_factory=list)  # _needles: needles for DSF's gauge needles
     patches: list = field(default_factory=list)  # the DisplayPatches it is drawn on
+    tracks: list = field(default_factory=list)
+    layers: list = field(default_factory=list)
 
     def blit(self, x: int, y: int, image) -> None:
         """Paste an RGBA PIL image at texel (x, y) (top left)."""
@@ -210,7 +212,10 @@ def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tupl
             q0 = max(-32768, min(32767, round(pp[0] * pscale)))
             q1 = max(-32768, min(32767, round(pp[1] * pscale)))
             q2 = max(-32768, min(32767, round(pp[2] * pscale)))
-            raw = pack16(q0, q1, q2, 4096, uv[0], uv[1], g0, g1)
+            if q.slot[0] < 0:  # GPCH 163 and 157 both ignore position.w
+                raw = pack16(q0, q1, q2, q.slot[0], *uv)
+            else:
+                raw = pack16(q0, q1, q2, 4096, uv[0], uv[1], g0, g1)
             vi = seen.get(raw)
             if vi is None:
                 vi = len(verts)
@@ -311,7 +316,6 @@ CHANGES = 2  # colour changes per pixel the rpm makes (rest -> lit -> warning)
 SPEED_SLOTS = 3  # digits laid out for the speed readout (units, tens, hundreds)
 GEAR_CHARS = "R123456"  # g_fDigiData gear: 0 = reverse, then 1..6 (no neutral in DSF)
 BLANK_TEXT = (  # readouts DSF has no value for: drawn empty
-    "TEXT_TACH",
     "TEXT_CURRENT_LAP",
     "TEXT_MAX_LAPS",
     "PLACE",
@@ -949,8 +953,12 @@ def _subtree(dash, root: int) -> set:
 
 
 def speed_units(dash) -> str:
-    """ "kmh" when the scene labels its speed in km/h (texture names, element names,
-    texts: KMH, KM/H, KPH) and nowhere in mph, else "mph"."""
+    """FH1 0x826a5f10..54 maps the contract enum to units 0x15 and 0x16
+    (mph and km/h, table at 0x834870e8). Only fall back to labels without that enum."""
+    field = dash.field("LIST_SPEED_UNIT")
+    if field and (field[0] >> 3) & 7 == 1 and (unit := dash.number("LIST_SPEED_UNIT")) in (0, 1):
+        return "kmh" if unit else "mph"
+
     import re
 
     words = []
@@ -967,7 +975,7 @@ def speed_units(dash) -> str:
 def _rest_state(dash, tach_max: float) -> None:
     dash.text_override.clear()
     dash.apply_state(0.0, 0.0, "", tach_max_default=tach_max)
-    for key in ("TEXT_SPEED", "TEXT_GEAR", *BLANK_TEXT):
+    for key in ("TEXT_SPEED", "TEXT_GEAR", "TEXT_TACH", *BLANK_TEXT):
         dash.text(key, "")
 
 
@@ -2033,6 +2041,18 @@ def _drop_redundant_sheets(patch: DisplayPatch, comps: list[dict]) -> list[dict]
     return keep
 
 
+def _face_uvs(poly, slot, uv_info, art_uv):
+    if slot == STATIC:
+        return [art_uv(x, y) for x, y in poly]
+    if slot == RPM:
+        return [uv_info] * len(poly)
+    if slot[0] < 0:
+        return [(*art_uv(x, y), x, y) for x, y in poly]
+    (rx0, rx1, ry0, ry1), (u0, v0, u1, v1) = uv_info
+    dx, dy = max(1e-9, rx1 - rx0), max(1e-9, ry1 - ry0)
+    return [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
+
+
 def _emit_partitioned_quads(
     plan: DigitalPlan,
     patches: list[DisplayPatch],
@@ -2079,14 +2099,7 @@ def _emit_partitioned_quads(
                     else:
                         p3 = _bary_3d(patch, k, x, y)
                     corners.append(p3)
-                if slot == STATIC:
-                    uvs = [art_uv(x, y) for x, y in poly]
-                elif slot == RPM:
-                    uvs = [uv_info] * len(poly)
-                else:
-                    (rx0, rx1, ry0, ry1), (u0, v0, u1, v1) = uv_info
-                    dx, dy = max(1e-9, rx1 - rx0), max(1e-9, ry1 - ry0)
-                    uvs = [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
+                uvs = _face_uvs(poly, slot, uv_info, art_uv)
                 tris = _oriented_fan(corners, patch.towards_eye)
                 q = Quad(corners, uvs, slot, tris, single_sided=True)
                 q.rt = poly
@@ -2094,11 +2107,8 @@ def _emit_partitioned_quads(
 
 
 def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
-    """The DSF digital dials for a car's dash scene on its displays: the scene at rest
-    as the displays' artwork (id 3), the speed digits (id 2) and gear (id 6) as cells of
-    Forza's own glyphs, and everything the rpm lights up (bars, shift lights) as flat
-    pieces lit from their rpm (id 1). Needles that turn with the rpm and readouts DSF
-    has no value for stay out (research/cockpit.md, "Digital displays")."""
+    """Build native needles, glyph strips and live opacity layers for a scene.
+    Partition all of them against the display geometry in render-target space."""
     from PIL import Image
 
     from dsfforza.convert import dash_scene as ds
@@ -2121,8 +2131,14 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         n["per_unit"], n["top"] = gauge_scale(n["family"], n["per_unit"], n["top"], units)
     report["needles"] = [n["family"] for n in found]
 
+    from dsfforza.convert import dash_tracks
+
+    _rest_state(dash, tach_max)
+    shown = coverage(patches, view, ux1 - ux0, uy1 - uy0)
+    layers = dash_tracks.collect(dash, view, tach_max, shown)
+
     def keep_static(i):
-        return i not in needles
+        return i not in needles and i not in layers.elements
 
     # 1. The scene at rest.
     _rest_state(dash, tach_max)
@@ -2132,15 +2148,17 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
 
     # 2. Speed digits and gear: cells of the text element's glyphs (cropped tightly on render).
     columns = []  # (kind, cell images cropped to cell (None = blank), cell box, slot rects in render-scale px)
-    speed = dash.bound("TEXT_SPEED")
-    if speed is not None:
-        tmpl = "8" * SPEED_SLOTS
+    for kind, key, count in (("speed", "TEXT_SPEED", SPEED_SLOTS), ("tach", "TEXT_TACH", len(TACH_DIGITS))):
+        speed = dash.bound(key)
+        if speed is None:
+            continue
+        tmpl = "8" * count
         raw_cells: list = [None]
         for d in range(10):
             dash.text_override[speed] = tmpl[:-1] + str(d)
-            raw_cells.append(_layer_cropped(dash, speed, view, {speed: {SPEED_SLOTS - 1}}))
+            raw_cells.append(_layer_cropped(dash, speed, view, {speed: {count - 1}}))
         dash.text_override[speed] = tmpl
-        rects = [_layer_cropped(dash, speed, view, {speed: {SPEED_SLOTS - 1 - j}})[0] for j in range(SPEED_SLOTS)]
+        rects = [_layer_cropped(dash, speed, view, {speed: {count - 1 - j}})[0] for j in range(count)]
         boxes = [b for b, _ in raw_cells[1:] if b]
         _rest_state(dash, tach_max)
         if all(rects) and boxes:
@@ -2152,7 +2170,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             )
             # each slot: the '8' rect's offset applied to the cell box of slot 0
             slots = [(cell[0] + r[0] - rects[0][0], cell[1] + r[0] - rects[0][0], cell[2], cell[3]) for r in rects]
-            columns.append(("speed", _pack_cell_crops(raw_cells, cell), cell, slots))
+            columns.append((kind, _pack_cell_crops(raw_cells, cell), cell, slots))
     gear = dash.bound("TEXT_GEAR")
     if gear is not None:
         raw_cells = []
@@ -2173,7 +2191,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # 3. What the rpm changes: per pixel up to two changes (white -> green -> orange on
     # the LFA's ring), the step each happens at and the colour it brings. A pixel that
     # goes back to its rest colour (a needle sweeping past) stays at rest.
-    # Texts don't change with the rpm (the rpm readout stays blank): left out, for speed.
+    # Text is handled by the separate digit strips above.
     def keep_rpm(i):
         return keep_static(i) and dash.E[i].type != 4
 
@@ -2181,7 +2199,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # rpm / p42 x 0.5: the bar shows the rpm as a share of the redline).
     top = min(tach_max, redline)
     steps = [top * (k + 1) / RPM_STEPS for k in range(RPM_STEPS)]
-    meters = [k for k in RPM_METERS if dash.bound(k) is not None]
+    meters = [k for k in RPM_METERS if dash.bound(k) is not None and k not in layers.meters]
     frame_drawables = [[d for d in dash.drawables() if keep_rpm(d[-2])]]
     if meters:
         shift_ref = ds.SHIFT_LIGHTS_REDLINE_FRAC * max(1.0, redline)
@@ -2190,9 +2208,8 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             for key in meters:
                 # Confirmed-static (FM4 0x82369a38, FH1 0x826ae994): SHIFT_LIGHTS uses rpm / (0.9 * redline),
                 # scrubbing PROGRESS for <= 1.0 and playing looping FLASH for > 1.0.
-                # TODO(fit, #506): DSF's g_fDigiData cannot blink over time; clamping to PROGRESS at 1.0
-                # leaves FLASH-only lamps (e.g. LOT_EvoraType124_10) unlit until a static illuminated
-                # state is derived from the authored FLASH tracks.
+                # TODO(fit, #506): only mixed/unsupported tracks reach this sampled
+                # fallback. Opacity-only components use the live slides instead.
                 dash.progress(key, rpm / shift_ref if key == "METER_SHIFT_LIGHTS" else rpm / tach_max)
             frame_drawables.append([d for d in dash.drawables() if keep_rpm(d[-2])])
         _rest_state(dash, tach_max)
@@ -2216,7 +2233,6 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         dash.quad_cache.size = 0
     ev_step[:, flicker] = -1
     # Only what the displays' triangles show: Forza draws nothing of the scene off them.
-    shown = coverage(patches, view, wid, hgt)
     report["rpm_pixels_off_display"] = int(((ev_step[0] >= 0) & ~shown).sum())
     ev_step[:, ~shown] = -1
     report["rpm_pixels"] = int((ev_step[0] >= 0).sum())
@@ -2245,7 +2261,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     x = W
     cols = []  # (kind, slot index, x, width)
     for kind, _, cell, slots in columns:
-        pitch = int(DIGIT_PITCH * H) if kind == "speed" else int(GEAR_PITCH * H)
+        pitch = int(DIGIT_PITCH * H) if kind != "gear" else int(GEAR_PITCH * H)
         aspect = (cell[1] - cell[0]) / max(1, cell[3] - cell[2])
         w = max(4, int(math.ceil((pitch - 2 * CELL_MARGIN) * aspect / 4.0)) * 4) + 2 * CELL_MARGIN
         for j in range(len(slots)):
@@ -2268,7 +2284,10 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         gaps = [np.where(st[level] >= 0, st[level] - st[0], -1) for level in range(1, CHANGES)]
         keys = np.stack([lab[0], lab[1], *later, *gaps], 1)
         uniq, inverse, freq = np.unique(keys, axis=0, return_counts=True, return_inverse=True)
-        room = max(0, min(MAX_BAR_COLUMNS, (x - 256) // COLUMN))
+        # Preserve the legacy bar budget when adding a tachometer. The extra
+        # digits share the artwork reserve, never the last 64 pixels of artwork.
+        tach_width = sum(w for kind, _, _, w in cols if kind == "tach")
+        room = max(0, min(MAX_BAR_COLUMNS, (x + tach_width - 256) // COLUMN, (x - 64) // COLUMN))
         order = np.argsort(-freq)
         keep = set(order[:room].tolist())
         # signatures that don't fit fold onto their first change only
@@ -2296,6 +2315,8 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         return None
     # The artwork: the union of the displays' windows.
     k_bg = min(bg_w / max(1e-6, ux1 - ux0), H / max(1e-6, uy1 - uy0))
+    if layers.boxes:
+        k_bg, tiles = layers.layout(bg_w, H, view)
     bw, bh = max(1, int((ux1 - ux0) * k_bg)), max(1, int((uy1 - uy0) * k_bg))
     full = Image.fromarray(base_img)
     plan.blit(0, 0, full.convert("RGBA").resize((bw, bh), Image.LANCZOS))
@@ -2304,25 +2325,24 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     def art_uv(px, py):
         return ((px - ux0) * k_bg / W, (py - uy0) * k_bg / H)
 
-    def patch_for(px, py):
-        return next((p for p in patches if p.covers(px, py)), None)
-
     # Digit and gear cells: cell 0 at the top (blank: the artwork), the engine adds the
     # offset. Each slot has its own column: the artwork under it differs.
-    placed: dict = {}
     digs: list = []  # (x0, x1, y0, y1, uvbox, slot)
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
     for kind, j, cx, cw in cols:
         _, cells, cell, slots = next(c for c in columns if c[0] == kind)
         r = slots[j]
-        pitch = DIGIT_PITCH * H if kind == "speed" else GEAR_PITCH * H
+        pitch = DIGIT_PITCH * H if kind != "gear" else GEAR_PITCH * H
         ch = int(pitch) - 2 * CELL_MARGIN
-        under = base_img[max(0, r[2]) : r[3], max(0, r[0]) : r[1], :3].astype(np.float32)
+        x0, x1 = max(0, r[0]), min(base_img.shape[1], r[1])
+        y0, y1 = max(0, r[2]), min(base_img.shape[0], r[3])
+        if x1 <= x0 or y1 <= y0:
+            continue
+        under = base_img[y0:y1, x0:x1, :3].astype(np.float32)
         for n, img in enumerate(cells):
             out = under.copy()
             if img is not None:
-                g = img.astype(np.float32)
-                g = g[: out.shape[0], : out.shape[1]]
+                g = img[y0 - r[2] : y1 - r[2], x0 - r[0] : x1 - r[0]].astype(np.float32)
                 a = g[..., 3:4] / 255.0
                 out[: g.shape[0], : g.shape[1]] = out[: g.shape[0], : g.shape[1]] * (1 - a) + g[..., :3] * a
             tile = Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8)).convert("RGBA")
@@ -2337,28 +2357,24 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         # Neighbouring slots whose cells overlap (wide glyphs, tight tracking) meet half way:
         # two quads in one plane z-fight where they overlap.
         a, b = shown_x[kind][j]
-        # ... and keep to the rows and columns the display shows: a cell reaching past its
-        # edge (a slanted top, a rounded corner) draws its black outside over the bezel.
-        c, d = _shown_box(shown, (a / SCALE, b / SCALE, r[2] / SCALE, r[3] / SCALE))
-        a, b = max(a, c[0] * SCALE), min(b, c[1] * SCALE)
-        row0, row1 = max(r[2], d[0] * SCALE), min(r[3], d[1] * SCALE)
+        # The partition clips against the actual UV triangles, including slanted
+        # edges. Only restrict the tile to the rendered part of the viewport here.
+        a, b = max(a, x0), min(b, x1)
+        row0, row1 = y0, y1
         if b - a < 1 or row1 - row0 < 1:
             continue
         u0, u1 = (cx + CELL_MARGIN) / W, (cx + cw - CELL_MARGIN) / W
         v0, v1 = CELL_MARGIN / H, (CELL_MARGIN + ch) / H
         uvbox = (
-            u0 + (u1 - u0) * (a - r[0]) / (r[1] - r[0]),
-            v0 + (v1 - v0) * (row0 - r[2]) / (r[3] - r[2]),
-            u0 + (u1 - u0) * (b - r[0]) / (r[1] - r[0]),
-            v0 + (v1 - v0) * (row1 - r[2]) / (r[3] - r[2]),
+            u0 + (u1 - u0) * (a - x0) / (x1 - x0),
+            v0,
+            u0 + (u1 - u0) * (b - x0) / (x1 - x0),
+            v1,
         )
         digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
-        slot = digits[j] if kind == "speed" else GEAR
+        slot = {"speed": digits, "tach": TACH_DIGITS, "gear": [GEAR]}[kind][j]
         rr = (ux0 + a / SCALE, ux0 + b / SCALE, uy0 + row0 / SCALE, uy0 + row1 / SCALE)
-        if patch_for((rr[0] + rr[1]) / 2, (rr[2] + rr[3]) / 2) is not None:
-            digs.append((*rr, uvbox, slot))
-            placed[kind] = placed.get(kind, 0) + 1
-    report.update(placed)
+        digs.append((*rr, uvbox, slot))
 
     # Bar pieces: runs of cells along a row with one step and one column. A piece's v puts
     # its first change at its rpm (share of the redline), the column the later one the
@@ -2388,8 +2404,6 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 if s_idx not in col_of:
                     continue
                 x0, x1 = float(ux0 + j0 * cell_px), float(ux0 + j1 * cell_px)
-                if patch_for((x0 + x1) / 2, (y0 + y1) / 2) is None:
-                    continue
                 v = lit_v - min(BAR_MAX, 0.5 * steps[k] / max(1.0, redline))
                 u = (bar_x + col_of[s_idx] * COLUMN + COLUMN / 2) / W
                 run_rows.setdefault((y0, y1), []).append((x0, x1, u, v))
@@ -2398,8 +2412,6 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             if int(s_idx) not in col_of:
                 continue
             rt = [(float(ux0 + x), float(uy0 + y)) for x, y in outline]
-            if patch_for(sum(q[0] for q in rt) / len(rt), sum(q[1] for q in rt) / len(rt)) is None:
-                continue
             v = lit_v - min(BAR_MAX, 0.5 * steps[e_steps[0]] / max(1.0, redline))
             u = (bar_x + col_of[int(s_idx)] * COLUMN + COLUMN / 2) / W
             scuts = [rt] if _is_convex(rt) else [[rt[0], rt[m], rt[m + 1]] for m in range(1, len(rt) - 1)]
@@ -2409,7 +2421,16 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         report["bar_segments"] = len(segments)
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
+    if layers.boxes:
+        layers.encode(plan, tiles, digs)
+        report["live_layers"] = len(plan.layers)
+        report["live_tracks"] = len(plan.tracks)
+        report["live_meters"] = sorted(layers.meters)
     _emit_partitioned_quads(plan, patches, digs, seg_cuts, run_rows, cell_px, art_uv)
+    drawn = {q.slot for q in plan.quads}
+    for kind, slots in (("speed", SPEED_DIGITS + KMH_DIGITS), ("tach", TACH_DIGITS), ("gear", [GEAR])):
+        if count := len(drawn.intersection(slots)):
+            report[kind] = count
     # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
     # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
     big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
@@ -2430,7 +2451,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
 def digi_data(mph: float, rpm: float, gear: int, redline: float) -> dict:
     """g_fDigiData as FUN_00891670 fills it: (id, comp) -> v offset."""
     out = {RPM: 0.5 * min(rpm, redline) / max(1.0, redline), GEAR: gear / 7.0, (7, 0): 0.5 if gear else 0.0}
-    for slots, value in ((SPEED_DIGITS, mph), (KMH_DIGITS, mph * KMH_PER_MPH)):  # km/h: dsfcars.asi
+    for slots, value in ((SPEED_DIGITS, mph), (KMH_DIGITS, mph * KMH_PER_MPH), (TACH_DIGITS, rpm)):  # km/h: dsfcars.asi
         digits = str(int(round(abs(value))))
         for k, slot in enumerate(slots):
             out[slot] = (int(digits[-1 - k]) + 1) * DIGIT_PITCH if k < len(digits) else 0.0
@@ -2446,6 +2467,7 @@ def preview(
     window=None,
     scale: float = 1.0,
     label: bool = True,
+    flash_ms: float = 0.0,
 ):
     """The displays as the engine would draw the plan (render-target space, alpha test
     0.5), for offline checks."""
@@ -2486,7 +2508,19 @@ def preview(
             tx = np.clip((U % 1.0) * plan.width, 0, plan.width - 1).astype(int)
             ty = np.clip((V % 1.0) * plan.height, 0, plan.height - 1).astype(int)
             texel = tex[ty, tx]
-            m &= texel[..., 3] >= 128
+            if q.slot[0] < 0:
+                texel = texel.astype(np.float32)
+                rx = X / scale + x0
+                ry = Y / scale + y0
+                for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers:
+                    hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
+                    if not hit.any():
+                        continue
+                    u = (u0 + (rx[hit] - left) * (u1 - u0) / (right - left)).astype(int)
+                    v = (v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)).astype(int)
+                    colour = tex[v, u]
+                    a = plan.tracks[index].opacity(rpm, redline, flash_ms) * colour[:, 3:4] / 255
+                    texel[hit, :3] += a * (colour[:, :3] - texel[hit, :3])
             region = out[by0:by1, bx0:bx1]
             region[m] = texel[..., :3][m]
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)

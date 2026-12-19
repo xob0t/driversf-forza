@@ -137,6 +137,7 @@ void* alloc_exec(size_t n);
 // archive.rear_hubs_v1: [rear_hubs] tagged UPVH 157/158 on the clean transform path
 // archive.vehicle_buffer_v1: [archive] v4 vehicle roots, VEHC reads through 0x400000
 //                     in shared module storage (car.sp or a staged vehicle_archive)
+// archive.dash_shaders_v1: FORZA_Dashboard GPCH and live digital gauge inputs
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1"
 extern const char dsf_capabilities[];

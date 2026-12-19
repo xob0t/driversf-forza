@@ -108,6 +108,7 @@ CAPABILITIES = {
     "archive.rear_hubs_v1",
     vehicle_spool.CAPABILITY,
     "archive.trim_shaders_v1",
+    "archive.dash_shaders_v1",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -570,10 +571,11 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
       `archive.lamp_shaders_v4` in `manifest.requires`.
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     - Native exterior trim colour passes require `archive.trim_shaders_v1`.
+    - Live dashboard colour passes require archive.dash_shaders_v1.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
     - Extended reads require the v4 root and archive.vehicle_buffer_v1 together.
     """
-    from dsfforza.convert import decal_shaders, lamp_shaders
+    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
 
     uids = _car_sp_shader_uids(car_sp)
     out: list[str] = []
@@ -610,6 +612,12 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
         and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
     ):
         out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
+    if (
+        requires is not None
+        and dash_shader.UID in uids
+        and (not isinstance(requires, list) or dash_shader.CAPABILITY not in requires)
+    ):
+        out.append(f"{CAR}: uses dashboard GPCH but manifest.requires lacks '{dash_shader.CAPABILITY}'")
     if requires is not None and (uids & lamp_shaders.LAMP_GPCH_UIDS):
         req = set(requires) if isinstance(requires, list) else set()
         if "archive.lamp_shaders_v4" not in req:
@@ -619,7 +627,7 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
 
 def shader_requirements(car_sp: bytes) -> list[str]:
     """Only require runtime features present in the final car."""
-    from dsfforza.convert import decal_shaders, lamp_shaders
+    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
     from dsfforza.convert.forza2dsf import hubs
 
     uids = _car_sp_shader_uids(car_sp)
@@ -636,6 +644,8 @@ def shader_requirements(car_sp: bytes) -> list[str]:
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):
         requires.append(decal_shaders.TRIM_CAPABILITY)
+    if dash_shader.UID in uids:
+        requires.append(dash_shader.CAPABILITY)
     if hubs.needs_runtime(car_sp):
         requires.append(hubs.CAPABILITY)
     if _vehicle_version(car_sp, read_chunk(io.BytesIO(car_sp), depth=0)) == vehicle_spool.EXTENDED_VERSION:

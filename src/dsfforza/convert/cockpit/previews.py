@@ -156,6 +156,11 @@ def needle_gauge_ids(stream, interior, dials_only: bool = False) -> dict[float, 
         data = payload(stream, child(e, "VXDT"))
         verts = range(count) if drawn is None else sorted(v for v in drawn.get(header[:8], ()) if v < count)
         for v in verts:
+            # FORZA_Dashboard encodes a track range in short4 POSITION.w
+            # and scene coordinates in TEXCOORD.zw. They have no gauge id.
+            # Never exempt a vertex in a check of actual needle draws.
+            if not dials_only and stride == 16 and struct.unpack_from("<h", data, v * stride + 6)[0] < 0:
+                continue
             gid = struct.unpack_from("<e", data, v * stride + e8.offset + 4)[0]
             counts[gid] = counts.get(gid, 0) + 1
     return counts

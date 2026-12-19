@@ -250,6 +250,77 @@ def test_digit_cells_keep_to_the_display():
     assert shown[int(y0) :, 4:12].all()
 
 
+def test_sloped_edge_keeps_partial_digits_even_with_centre_outside():
+    patch = _patch()
+    patch.uv0 = patch.uv0[:1]
+    patch.points = patch.points[:1]
+    # Triangle bottom-right of y=650-x/2. Only a corner of this cell is on screen.
+    box = (400, 500, 350, 425)
+    slot = dd.SPEED_DIGITS[0]
+    digs = [(*box, (0, 0, 1, 1), slot)]
+    plan = dd.DigitalPlan(512, 512, bytearray())
+    dd._emit_partitioned_quads(plan, [patch], digs, [], {}, 1, lambda x, y: (x, y))
+    cells = [q for q in plan.quads if q.slot == slot]
+    assert abs(sum(abs(dd._poly_area(q.rt)) for q in cells) - 625) < 1e-6
+    for q in cells:
+        assert all(y >= 650 - x / 2 - 1e-7 for x, y in q.rt)
+
+
+def test_contract_speed_units_override_labels():
+    dash = object.__new__(ds.Dash)
+    assert ds.F["LIST_SPEED_UNIT"] == 0x447E03
+    dash.fbf = {"objects": [anark.Obj(1, 1, "mph", 0, {})]}
+    dash.contract = {0x447E03: (0x88, (1).to_bytes(4, "big"))}
+    assert dd.speed_units(dash) == "kmh"
+    dash.fbf = {"objects": [anark.Obj(1, 1, "km/h", 0, {})]}
+    dash.contract = {0x447E03: (0x88, bytes(4))}
+    assert dd.speed_units(dash) == "mph"
+    dash.contract = {}
+    assert dd.speed_units(dash) == "kmh"
+
+
+def test_live_tracks_survive_dxt5_and_bilinear_fetch():
+    import io
+    import struct
+
+    from PIL import Image
+
+    from dsfforza.convert import dash_tracks as dt
+
+    keys = ((0, 0, 0, 33.25, 0, 81.25), (999, 100, 0, -1, 0, -1))
+    progress = dt.Slide(1000, keys)
+    flash = dt.Slide(600, ((0, 100, 0, 100, 0, 0), (200, 0, 0, -1, 0, -1)))
+    shift = dt.Track(progress, flash, 0)
+    tach = dt.Track(progress, None, 12000)
+    assert shift.opacity(7200, 8000, 200) == 1
+    assert shift.opacity(7201, 8000, 200) == 0
+    assert shift.opacity(7201, 8000, 600) == 1
+    assert tach.opacity(11988, 8000, 0) == 1
+    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    layers = dt.Layers(tracks=[shift, tach])
+    for j in range(128):
+        layers.boxes.append(((j, j + 2, 513, 515), j % 2))
+        layers.images.append(np.full((2, 2, 4), 255, np.uint8))
+    _, tiles = layers.layout(512, 512, (0, 129, 513, 515))
+    digs = []
+    layers.encode(plan, tiles, digs)
+    blob = dd.dxt5_dds(512, 512, plan.rgba)
+    assert struct.unpack_from("<I", blob, 28)[0] == 1
+    alpha = np.asarray(Image.open(io.BytesIO(blob)))[:, :, 3]
+    for i, (box, index) in enumerate(layers.boxes):
+        # HLSL field() samples (2*k+1,4*row+2) in texel space. All
+        # four taps are in bounds even for byte 127 of the final record.
+        x, y = (i % 2) * 256, (i // 2) * 4
+        taps = alpha[y + 1 : y + 3, x : x + 256].reshape(2, 128, 2)
+        expected = bytearray(layers.tracks[index].pack())
+        struct.pack_into("<4H", expected, 52, *box)
+        struct.pack_into("<4H", expected, 116, *tiles[i])
+        assert np.all(taps == np.frombuffer(expected, np.uint8)[None, :, None])
+        assert abs(struct.unpack_from("<H", expected, 7)[0] / 65535 - 0.3325) <= 0.5 / 65535
+    assert digs[0][-1] == (-129, 0)  # First overlaps the next layer only.
+    assert digs[-1][-1] == (-(1 + 126 + 128 * 127), 0)
+
+
 def test_texture_files():
     import struct
 
@@ -323,7 +394,9 @@ def test_shift_lights_uses_redline_fraction_and_flash():
     assert dash.comp_state[1] == (1, 1000.0)  # frac == 1.0 -> end of PROGRESS
 
     dash.apply_state(rpm=7201.0, redline=8000.0)
-    assert dash.comp_state[1][0] == 2  # frac > 1.0 switches to FLASH slide
+    assert dash.comp_state[1] == (2, 0)  # Enter FLASH at t=0
+    dash.apply_state(rpm=7201, redline=8000, flash_ms=773)
+    assert dash.comp_state[1] == (2, 173)
 
 
 def test_vfont_concave_curves_and_header_metrics():

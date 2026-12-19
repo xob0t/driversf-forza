@@ -832,7 +832,9 @@ def digital_displays(
     plan.replaced_subsections = replaced
     rep = dict(plan.report)
     rep["provides"] = sorted(
-        {f for f, k in (("speed", "speed"), ("tach", "bar_pieces")) if rep.get(k)} | {n["family"] for n in plan.needles}
+        {f for f, k in (("speed", "speed"), ("tach", "bar_pieces"), ("tach", "tach")) if rep.get(k)}
+        | {n["family"] for n in plan.needles}
+        | ({"tach"} if "METER_TACH" in rep.get("live_meters", []) else set())
     )
     rep["missing"] = sorted(dash.assets.missing)
     if moved:

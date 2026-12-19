@@ -588,7 +588,8 @@ bool ssic_optics_pkg_uses_lamp_shaders(HANDLE file, const uint32_t vehc_off[3], 
     if (!file || file == INVALID_HANDLE_VALUE) return true;
     Source src = {file, nullptr, 0};
     return vehc_uses_lamp_shaders(src, vehc_off[0], vehc_size[0]) ||
-           vehc_uses_lamp_shaders(src, vehc_off[2], vehc_size[2]);
+           vehc_uses_lamp_shaders(src, vehc_off[2], vehc_size[2]) ||
+           vehc_uses_lamp_shaders(src, vehc_off[1], vehc_size[1]);  // dashboard colour passes
 }
 
 #ifdef DSF_OFFLINE_TEST
@@ -663,7 +664,7 @@ int ssic_optics_selftest()
     memcpy(orig + ssic_e[0].offset, mdxn_buf, mdxn_sz);
 
     // 1. Happy path: missing custom GPCHs -> kNeedsInject
-    SO_CHECK(kLampGpchCount == 14);
+    SO_CHECK(kLampGpchCount == 15);
     Source src = {nullptr, orig, ssic_sz};
     SsicOpticsPlan plan = {};
     SO_CHECK(plan_from_source(src, 0, ssic_sz, &plan) == SsicOpticsStatus::kNeedsInject);

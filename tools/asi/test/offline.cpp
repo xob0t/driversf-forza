@@ -18,6 +18,7 @@ void dsf_core_init();
 #include "../src/modules.h"
 #undef DSF_MODULE
 int mod_hands_selftest();
+int mod_dash_selftest();
 int mod_garage_keys_selftest();
 int mod_hud_cards_selftest();
 int mod_archive_pkg_selftest(const char* dir);
@@ -459,6 +460,7 @@ int main(int argc, char** argv)
     CHECK(*(BYTE*)0x005652FB == 0xE8 && *(int*)0x005652FC != (int)(0x00BCA840 - 0x00565300));
     CHECK(*(BYTE*)0x00565910 == 0xE8 && *(int*)0x00565911 != (int)(0x00BCA840 - 0x00565915));
     CHECK(mod_hands_selftest() == 0);
+    CHECK(mod_dash_selftest() == 0);
     // Car packages ([archive] packages): list, checks, injection, reads, SSLP/VSCT copies, the sites.
     CHECK(mod_archive_pkg_selftest(dsf_plugin_dir()) == 0);
     // Runtime localized strings ([locale]): UTF-8/escape parsing and ID:n hooks.
