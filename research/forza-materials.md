@@ -469,7 +469,9 @@ The offsets below are in each game's `media/shaders/cars/shaders_v16.fxobj`.
   order gives the normal N, tangent T and B = cross(T,N). Apply the body
   placement rotation to both N and T. Store T's angle in the polar/azimuthal
   basis of N in the fourth half of semantic 12 (+30). The vertex shader
-  reconstructs T before interpolation and applies the panel rotation.
+  reconstructs T before interpolation from the same crushed angles as N
+  (base plus raw damage times angle deltas) and applies the panel rotation.
+  Only the wear input receives g_hDecalDamageScale after that transform.
   Damage still writes the three crush coordinates, normal deltas and UV1.
   Reconstructing B from the interpolated T and N saves an interpolator
   and can differ on curved triangles from interpolating all three axes.
@@ -536,6 +538,10 @@ writes off. DSF uses the #797 binary clip at 0.5 in colour and depth,
 retaining vehicle culling. Fractional coverage and two-sided state remain
 open under #795. The Carrera GT uses 0.69, Venom GT -0.68. The larger
 counts in the combined audit include other meshes such as cockpit glass.
+If a grille map or its defaults are missing, the converter and audit keep
+the #797 cutout path. Its legacy classifier maps grilles to nodamage,
+so even a grille can get a geometry cut when its UVs resolve as textured
+within that atlas. A tiling or swatch classification leaves it intact.
 
 ### Engine pictures and storage
 

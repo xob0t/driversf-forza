@@ -512,7 +512,9 @@ def audit_car_static(game: str, media: str, folder: Path, build_dir: Path | None
             )
 
         legacy = _measure_cutout_lod1(car.body, atlases, target_lod)
-        cutout_lod1 = _measure_cutout_lod1(car.body, atlases, target_lod, native=decals.CUTOUT | trims.CLIPPED)
+        cutout_lod1 = _measure_cutout_lod1(
+            car.body, atlases, target_lod, native=decals.CUTOUT | (trims.CLIPPED & trims.settings(folder).keys())
+        )
         native = decals.plan(folder, car.body, {target_lod}, (wheel_secs, {wheel_lod}), encode=False).report()
         native["legacy_cutout"] = legacy["by_tech"]
         # Native atlas sizes & LOD 1 nodamage UV footprint crowding against a 512x512 DSF Chassis atlas.

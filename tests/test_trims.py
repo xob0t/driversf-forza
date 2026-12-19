@@ -11,13 +11,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+from tests.test_cutout import _make_atlas, _make_badge_section
 from tests.test_decals import _template
 from tests.test_dsfcar import vehc
 from tests.test_lamp_shaders import _container, _leaf
 
 from dsfforza.build import dsfcar, port_car
+from dsfforza.convert import cutout, decals, lamp_shaders, trims
 from dsfforza.convert import decal_shaders as fx
-from dsfforza.convert import decals, trims
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.forza2dsf import geometry
 from dsfforza.formats import carbin, chnk, dds, upvh, xds
@@ -54,6 +55,59 @@ class TrimTests(unittest.TestCase):
             offset = trims.transform(uv, "grille2_alpha.xds", s.scale)
             np.testing.assert_allclose(uv + offset, expected)
             np.testing.assert_equal(np.rint(offset), offset)
+
+    def test_partial_media_keeps_legacy_grille_cut(self):
+        # In-range UVs can resolve to nodamage. Keep the exact legacy
+        # geometry cut for the missing grille even if its sibling is native.
+        atlas = _make_atlas(64, lambda x, _y: x < 16)
+        for tech in trims.CLIPPED:
+            section = _make_badge_section([(8, 8), (24, 8), (8, 24)])
+            section.subsections[0].material = tech
+            car = SimpleNamespace(folder=Path("car"), body=[section])
+            _, legacy = cutout.cut_alpha_tested(car.body, atlas, lods={1}, native=decals.CUTOUT)
+            self.assertTrue(legacy)
+            with (
+                mock.patch.object(fm, "AtlasCache", return_value=atlas),
+                mock.patch.object(trims, "settings", return_value=dict.fromkeys(trims.CLIPPED - {tech})),
+            ):
+                self.assertEqual(decals.prepare_body(car, {1})[1], legacy)
+            with (
+                mock.patch.object(fm, "AtlasCache", return_value=atlas),
+                mock.patch.object(trims, "settings", return_value={tech: {}}),
+            ):
+                body, cut, _ = decals.prepare_body(car, {1})
+                self.assertFalse(cut)
+                self.assertIs(body[0], section)
+
+    def test_crushed_fibre_uses_normal_angles_before_decal_scale(self):
+        for name in fx.TRIM_UIDS:
+            src = lamp_shaders.HLSL_SOURCES[name]
+            transform = src.split("float3 transform(", 1)[1].split("}", 1)[0]
+            self.assertEqual(transform.count("float2 a = angles.xy + damage.x * angles.zw;"), 1)
+            self.assertIn("float3 n = float3(sin(a.y)*sin(a.x)", transform)
+            self.assertIn("float3 polar = float3(sin(a.y)*cos(a.x)", transform)
+            self.assertIn("float3 azimuth = float3(cos(a.y), 0, -sin(a.y))", transform)
+            self.assertIn("axis = float3(dot(x.xyz,fibre)", transform)
+            self.assertLess(
+                src.index("transform(v,wn,o.damage, o.fibre)"), src.index("o.damage.x *= g_hDecalDamageScale")
+            )
+            self.assertNotIn("o.damage.x*", src)
+
+        base = np.array([1.1, -0.2])
+        delta = np.array([0.74, 0.47])
+        damage = 0.8
+        u, v = base + damage * delta
+        normal = [np.sin(v) * np.sin(u), np.cos(u), np.cos(v) * np.sin(u)]
+
+        def tangent(amount):
+            a, b = base + amount * delta
+            polar = np.array([np.sin(b) * np.cos(a), -np.sin(a), np.cos(b) * np.cos(a)])
+            azimuth = np.array([np.cos(b), 0, -np.sin(b)])
+            return polar * np.cos(0.6) + azimuth * np.sin(0.6)
+
+        self.assertAlmostEqual(np.dot(normal, tangent(damage)), 0)
+        for scale in (0.0, 0.25):
+            self.assertNotAlmostEqual(np.dot(normal, tangent(damage * scale)), 0)
 
     def test_dxn_axes_and_linear_caps(self):
         blocks = bytes([80, 0]) + bytes(6) + bytes([171, 0]) + bytes(6)

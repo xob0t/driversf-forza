@@ -206,10 +206,10 @@ def prepare_body(car, lods, *, for_plates=False):
     from dsfforza.convert import cutout, trim_art
 
     atlases = fm.AtlasCache(car.folder)
-    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT | trims.CLIPPED)
-    body, art = trim_art.split_trim_art(
-        body, atlases, lods=lods, native=TRIMS | CUTOUT | trims.settings(car.folder).keys()
-    )
+    available = trims.settings(car.folder).keys()
+    # Without the shared map, keep #797's nodamage cutout for atlas-range UVs.
+    body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT | (trims.CLIPPED & available))
+    body, art = trim_art.split_trim_art(body, atlases, lods=lods, native=TRIMS | CUTOUT | available)
     return plate_body(body, car.folder, lods) if for_plates else body, cut, art
 
 

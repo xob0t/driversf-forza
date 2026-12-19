@@ -72,15 +72,15 @@
     "uid": "13a024f064000000"
   },
   "FORZA_Trim_Full": {
-    "bytes": 15596,
-    "fxb_sha256": "d89ebef5e827574b520a4248b3d4b5263ed61ab98e9ee82f517fb6895c48f2ab",
-    "hlsl_sha256": "497ccc0958e52989d2c930214133ef5486f2c584d3ff14789f28641abca8b245",
+    "bytes": 15496,
+    "fxb_sha256": "be720d1843352cd75d46fac1676abb7b0a36a89159a3a7bca3ce1a1a01073b0e",
+    "hlsl_sha256": "81a5e8fd67dfff1885fb86f829d882e7fa23cf7d435261af9257329221e257bf",
     "uid": "50a024f064000000"
   },
   "FORZA_Trim_LOD1": {
-    "bytes": 20352,
-    "fxb_sha256": "786313372a447d25cb1e7dc6c7d2c23a66586b88daa1ff87f4d385d66f9a0504",
-    "hlsl_sha256": "4045de1bb5f38c7561367b783d67f7a43266a68a82aa2bb5b69f42219df0d10a",
+    "bytes": 20252,
+    "fxb_sha256": "0f153477451fd00859d269c4796a7c2ab4606d1b6594fcab7a393ba791e64e93",
+    "hlsl_sha256": "4f740f102351dedd081e286f837c1f8c504d27f9ca3dc13f44ecbf2780378bba",
     "uid": "51a024f064000000"
   }
 }

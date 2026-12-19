@@ -27,7 +27,7 @@ CLEAN_DEPTH = 0x55B3FEFD
 
 # GPCH 48/53, 14/26 and 17/29. The same transform must reach the
 # shadow map as reaches the eye. Undamaged passes never morph s12.
-_COMMON = """
+_TRANSFORM = """
 float4 g_PanelTransforms[96], g_v4PerPanelData[64];
 float4x4 g_ObjectToWorld;
 float g_fDamageEnabled, g_fAlphaClip;
@@ -41,7 +41,7 @@ struct Vertex {
     float4 crushed : TEXCOORD4;
 };
 
-float3 transform(Vertex v, out float3 normal, out float2 damage) {
+float3 transform(Vertex v, out float3 normal, out float2 damage/*FIBRE_OUT*/) {
     float3 p = v.pos.xyz / 4096;
     float4 data = g_v4PerPanelData[(int)v.panel.y];
     float scratch = trunc(data.w * 0.1);
@@ -53,10 +53,19 @@ float3 transform(Vertex v, out float3 normal, out float2 damage) {
     float3 n = float3(sin(a.y)*sin(a.x), cos(a.x), cos(a.y)*sin(a.x));
     int j = (int)v.panel.x * 3;
     float4 x = g_PanelTransforms[j], y = g_PanelTransforms[j+1], z = g_PanelTransforms[j+2];
-    normal = float3(dot(x.xyz,n), dot(y.xyz,n), dot(z.xyz,n));
+/*FIBRE_FRAME*/    normal = float3(dot(x.xyz,n), dot(y.xyz,n), dot(z.xyz,n));
     return float3(dot(x,local), dot(y,local), dot(z,local));
 }
 """
+_COMMON = _TRANSFORM.replace("/*FIBRE_OUT*/", "").replace("/*FIBRE_FRAME*/", "")
+# Build the tangent from the very same crushed angles and panel rotation as
+# the normal. The later g_hDecalDamageScale applies only to the wear input.
+_TRIM_VERTEX = """    float3 polar = float3(sin(a.y)*cos(a.x), -sin(a.x), cos(a.y)*cos(a.x));
+    float3 azimuth = float3(cos(a.y), 0, -sin(a.y));
+    float3 fibre = polar*cos(v.crushed.w) + azimuth*sin(v.crushed.w);
+    axis = float3(dot(x.xyz,fibre), dot(y.xyz,fibre), dot(z.xyz,fibre));
+"""
+_TRIM_COMMON = _TRANSFORM.replace("/*FIBRE_OUT*/", ", out float3 axis").replace("/*FIBRE_FRAME*/", _TRIM_VERTEX)
 _TECH = """
 technique Tech {
     pass P0 {
@@ -179,7 +188,7 @@ struct Pixel {
 Pixel mainVS(Vertex v) {
     Pixel o;
     float3 wn;
-    float3 p = transform(v,wn,o.damage);
+    float3 p = transform(v,wn,o.damage/*FIBRE_ARG*/);
     o.damage.x *= g_hDecalDamageScale;
     o.world = p + g_ObjectToWorld[3].xyz;
     o.pos = mul(float4(p,1),g_mtxWorldRotationToScreen);
@@ -247,19 +256,6 @@ _DECAL_PS = """float4 mainPS(Pixel i) : COLOR0 {
 """
 
 
-# Reconstruct the original fibre frame *before* interpolation, including panel
-# rotation. oT5 is the stored axis and oT6 = cross(oT5, N) in car coordinates.
-_TRIM_VERTEX = """
-    float4 angles = v.normal*6.28318548 - 3.14159274;
-    float2 a = angles.xy + o.damage.x*angles.zw;
-    float3 polar = float3(sin(a.y)*cos(a.x), -sin(a.x), cos(a.y)*cos(a.x));
-    float3 azimuth = float3(cos(a.y), 0, -sin(a.y));
-    float3 fibre = polar*cos(v.crushed.w) + azimuth*sin(v.crushed.w);
-    int j = (int)v.panel.x * 3;
-    o.fibre = float3(dot(g_PanelTransforms[j].xyz,fibre), dot(g_PanelTransforms[j+1].xyz,fibre),
-                     dot(g_PanelTransforms[j+2].xyz,fibre));
-"""
-
 _TRIM_PS = """
 float4 g_v4TrimMode, g_v4TrimTint, g_v4TrimGloss, g_v4TrimThread;
 float g_fTrimReflection;
@@ -309,16 +305,17 @@ def sources(env_snippets):
         lod1 = name in (EXTERIOR, TRIM_EXTERIOR)
         decl, fields, vertex, sample = env_snippets(lod1=lod1)
         shadows = _PSSM if lod1 else "float sunlight(float3 world, float distant) { return distant; }\n"
-        if name in TRIM_UIDS:
+        trim = name in TRIM_UIDS
+        if trim:
             fields += "float3 fibre : TEXCOORD9;\n"
-            vertex += _TRIM_VERTEX
-        pixel = _TRIM_PS if name in TRIM_UIDS else _DECAL_PS
+        pixel = _TRIM_PS if trim else _DECAL_PS
         result[name] = (
-            _COMMON
+            (_TRIM_COMMON if trim else _COMMON)
             + decl
             + shadows
             + (
                 (_COLOUR + pixel)
+                .replace("/*FIBRE_ARG*/", ", o.fibre" if trim else "")
                 .replace("ENV_FIELDS", fields)
                 .replace("ENV_VERTEX", vertex)
                 .replace("ENV_SAMPLE", sample)
