@@ -1,6 +1,6 @@
 # How DSF draws car paint, and what Forza's paint data means (reverse engineering, round 2)
 
-Updated: 2026-12-17
+Updated: 2026-12-19
 
 How Driver: San Francisco PC 1.04 turns a palette entry into paint on screen by day: the
 paint shaders' maths, the runtime constants they get, the post chain after them, and what
@@ -9,7 +9,8 @@ evidence and a confidence level, as in `lights-re.md`: `confirmed-static` (read 
 disassembly or the data files), `confirmed-runtime` (read back from the running game, with the
 run folder), `inferred` (follows from the above, not checked directly). Sections 5 and 6
 record the original mapping. Section 7 updates the palette, albedo and second specular
-with evidence from both games (#528).
+with evidence from both games (#528). Section 8 covers the dark and bright limits of
+that mapping and the live transmission of the paint under the clearcoat (#414, #733).
 
 Round 1 (`lights-re.md`, #365) supplied the shader extraction (`tools/re/gpch.py`, the dumps
 of the 198 vehicle programs), the post chain (exposure, Reinhard, grade, sRGB) and the mood
@@ -860,7 +861,209 @@ precede any reduction for NONR space.
   yellow (#cdc593) finishes, respectively (nose shots 03 and 08).
   Both are sequence 16. Neither trips the bright-pass constraint.
 
-## Fitted-rule audit (updated for #528)
+## 8. Pigment below black and transmission at the bright pass (#414, #733)
+
+### Packed colour and transmission (confirmed-static)
+
+The RGB getter in section 7 returns a packed word. In FH1 the row names
+`RGB` at 0x828341e8, reads it into r28 at 0x82834264 and calls 0x82c85678 at
+0x828342d0 with that word in r4 and r5 = r6 = 0. The store at 0x82c856bc writes
+it unchanged at +0xc. FM4 names the column at 0x82667e40, takes the result
+at 0x82667ebc and calls 0x82834788 at 0x82667f28 (store 0x828347cc).
+The packed colour getters FH1 0x82c855e8 and FM4 0x828346f8 take bytes
+1, 2, 3, 0 of the big-endian word and multiply by 1/255 for RGBA. Thus the
+low 24 bits are RRGGBB. The body upload passes `PaintColor` to the sRGB
+transfer at FH1 0x82daef40..5c and FM4 0x829061c4..d4 (section 7).
+These traces identify the representations at both ends. They do not establish
+the precedence of every paint override between those functions.
+
+Run `tools/re/forza_lens.py extract` and execute `Forza.load(game).run("body", ...)`
+on both race programs (FH1 0x7a3e8 and FM4 0x16600). Set the base texel to
+transparent black, sky to unit white, sun colour and environment to zero,
+and eye to `(sqrt(1-x*x), 0, x)` for the default +Z normal. Use Normal.xml,
+set PaintColor to the linearised swatch and PaintScale to 1 for solid or
+0.5 for metallic, leaving both broad lobes off to isolate diffuse.
+With FresnelScalar zero the squared result is `P = PaintColor * PaintScale`.
+At Normal.xml's index 1.55 and scalar 0.9 the ratios of squared RGB to P are
+0.95813149, 0.95604623, 0.81390533, 0.67693896, 0.45141343 and 0.14205698 at
+x = 1, 0.7, 0.3, 0.2, 0.1 and 0.01. Both games give the same values on
+`#002300`, `#000b1f`, `#230202` and `#fcfcfc` (nonzero channels).
+
+For index n, scalar s in [0,1] and reflectionScaler 1, encode the Schlick
+transmission exactly in DSF's live palette.
+
+```text
+bias = F0 = ((n - 1) / (n + 1))²       power = 5
+Tint2 = A                               Tint3 = (1 - s) A
+f = F0 + (1 - F0) (1 - sat(N.E))^5
+Tint2 + f (Tint3 - Tint2) = (1 - s f) A
+```
+
+GPCH 14/26 and both #797 decal colour shaders evaluate this mix per pixel.
+The 1e-4 floor on the power's base changes its fifth power by at most 1e-20.
+The decal path then blends `lerp(paint * PaintScale, ink, alpha)` for body
+artwork. Opaque ink is independent of the tints. The diffuse and broad lobe
+read the resulting albedo. DSF still computes its own glint, shadowing and
+additive environment reflection. Its reflection curve differs from Schlick,
+so the **transmitted term** is exact and the combined reflection can still
+bloom. One tint mix cannot also represent a second angle-dependent pigment.
+Leave active TwoToneScale or MetalScale and saturating scalars outside this rule.
+
+### Black point and diffuse budget (conversion choices)
+
+At zero scene light the ClearDay grade returns B = (4,5,7)/255 in
+display-linear RGB, or sRGB `#22262e`. This is the lookup at (0,0,0).
+It is not a componentwise lower bound over the cube. Even the blue
+neighbour (3,4,9)/255 has lower Y. The old inverse aimed for an absolute
+display value below B, driving all three channels to the numeric floor.
+
+For the linear swatch S, n = min(S) is the largest equal amount we can
+remove from R,G,B with a nonnegative remainder. Keep that remainder intact
+and give it the zero-light baseline when the neutral component is below
+black. In each channel the nonnegative neutral signal above black closest
+to n − B is max(0,n − B). Thus the target passed to the existing inverse is
+
+```text
+B + (S − n) + max(0,n − B) = (S − n) + max(n,B).
+```
+
+This is a choice of what to preserve in mapping between the games. It
+follows from keeping the source RGB differences above the target black
+point, without a fitted transition or extra light. It is continuous,
+equals S once n clears all three black values, and maps a zero swatch to
+B. Initialise the solver from the target minus B. Apply the same rule to
+each dimmer candidate in the section 7 knee search. The grade can couple
+channels and some targets remain outside its gamut. The finite inverse
+and 1e-4 numerical floor still apply. Only the **target** preserves those
+differences exactly. The existing median-panel reference describes the
+base before transmission. PaintScale still cancels in the lobe ratio.
+No Forza lighting or reflected scene goes into the palette.
+
+Section 7's scalar light 3 misses the ambient contribution at AO = 1.
+For the solved albedo A take `w = REC601 * A` componentwise, `m = w·c12`,
+`h = w·c11`, `d = w·c5` (GPCH 26 constants in `tools/re/paint_model.py`
+CLEAR_DAY), sun axis L = −unit(c7), hemisphere axis U = −unit(c10).
+The unoccluded diffuse luminance on the sunlit side is
+`m + N·(d L + h U)`. It peaks at `m + length(d L + h U)` because
+L·U is positive and the maximising N is sunlit. The shade side is bounded
+by m + h. Scale the whole base by min(1, ceiling / peak) using the same
+0CFF7616 saturation ceiling 1 + 0.2 + 0.5 = 1.70. Spend only the remainder
+on the section 7 broad lobe, dividing by its per-unit Y601 at full strength.
+This bounds the sum of two separate maxima conservatively. The existing
+four-decimal intensity rounding remains. The lobe goes to zero at the
+ceiling. **The transmission above applies on both sides**, also to black,
+midtones and metallics. Active MetalScale or TwoToneScale, a nonpositive
+index or a scalar outside [0,1] retain the entire section 7 mapping.
+
+### Prediction checks
+
+For 370Z [3] the pre-coat peak is 1.95973. Tint2 goes from
+(0.49961,0.58835,0.63012) to (0.43340,0.51037,0.54661), Tint3 to one
+tenth of that. Use `paint_model.shade` at AO = shadow = 1, N toward the
+sun, a unit environment and the eye displaced along the tangent
+perpendicular to world up. GPCH 26 gives the following Y601 including the
+native glint and reflection, before spatial bloom.
+
+| N.E | Old total | New diffuse | Reflection both | New total |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 2.000 | 1.627 | 0.042 | 1.669 |
+| 0.5 | 2.000 | 1.581 | 0.042 | 1.624 |
+| 0.3 | 2.296 | 1.382 | 0.339 | 1.721 |
+| 0.2 | 2.465 | 1.149 | 0.508 | 1.658 |
+| 0.1 | 2.635 | 0.766 | 0.678 | 1.444 |
+| 0 | 2.804 | 0.170 | 0.847 | 1.017 |
+
+The total at 0.3 still saturates the bright pass. A brighter environment
+or a glint can also do so. A fixed palette cannot know that sample.
+
+Sweep i = 0..255 for solid and metallic (i,i,i), (0,i,0), (i,2,2),
+(0,11,i), (i,i,min(i+3,255)), using the same six views then
+`paint.screen` at La = 0.2. At grey 225 → 226 the facing red byte goes
+236 → 237, both 237 at 0.1. Solid green 45 → 46 gives facing green
+88 → 89. Solid greys 0 and 6 both give (46,55,58) facing, 128 gives
+(183,177,167). The maximum step in any channel over all ten ramps at
+those six views is respectively 12,4,2,2,2,1 codes. The largest is the
+facing metallic tinted grey at 46 → 47 as it clears grade black under
+the broad highlight. This is not a claim of uniform perceptual steps.
+Enabling transmission only beyond the ceiling would introduce a large
+downward step at grazing.
+
+### Roster, hue and order
+
+At 742db851 select the 721 sources as in section 7 including the FM4
+packs. Read all 4,530 factory rows with their colour XML before livery
+de-duplication. 4,450 change, 555 receive the diffuse cap, all 45
+`#fcfcfc` or `#ffffff` rows among them. Across changed rows at N.E =
+0..1 in steps of 0.01, the largest absolute channel error between
+`paint_model.albedo` and the transmission above was 1.67e-16 before
+float32 storage. Every capped base has peak 1.70 to within 1e-12.
+
+After de-duplication 4,268 → 4,275 finishes, 4,199 → 4,204 selected before
+NONR limits. Of the common selected rows 4,126 change on 713 cars (707 at
+index 0). 769 have lower broad intensity. Four previously over-budget
+selected entries with extra layers on TOY_RAV4Sport_04 and VW_Beetle_04
+retain the old mapping. Of 392 neutral blacks 375 keep Tint2 and 380 keep
+their predicted sRGB bytes. The 27 chromatic finishes on 25 cars meeting
+#414's diagnostic (`colour_group` and peak Tint2 ≤ 0.002) drop to zero.
+Neither diagnostic threshold participates in conversion.
+
+| Car and zero-based index | Factory | Old `shows` | New `shows` |
+| --- | --- | --- | --- |
+| FER_360_99 [3] | #002300 | #22262e | #20332d |
+| BUG_Veyron_09 [4] | #000b1f | #22262e | #202937 |
+| TOY_CelicaSupra_84 [5] | #230202 | #23272e | #312a31 |
+| DOD_Durango_99 [0] | #0f0c26 | #22262e | #222538 |
+| NIS_370Z_10 [3] | #fcfcfc | #e5e5e5 | #dfdfdf |
+| MIT_LancerEvoVIGSR_99 [0] | #ffffff | #e5e5e5 | #dfdfdf |
+
+These are projected-area averages at the reference light without
+reflection, specular or bloom. Median swatch ΔE76 rises 6.74 → 7.78,
+p90 30.34 → 31.26. Transmission costs brightness and the grade still
+casts blue on the Supra. Compare signed hue with
+`atan2(sqrt(3)*(G-B), 2R-G-B)` on the linear swatch and on the unrounded
+display-linear result above grade black. Across the 27 the median absolute
+angular error is 1.73°, maximum 9.68°. Ferrari 120° → 118°, Veyron
+226.5° → 224.3°, Supra 0° → 0.1°. Repeat with full GPCH lighting as
+above, subtracting the same lit and graded zero-pigment pixel to isolate the
+paint signal. At N.E = 1,0.5,0.3,0.2,0.1 the median errors are
+4.3°,3.2°,6.5°,9.9°,5.9°. The worst is CHE_CamaroZ28_70 sequence 15
+at facing (76.6° → 37.3°). Absolute screen hue also includes the coloured
+black point and reflected scene. As a check, vanilla 224 [5] likewise
+retains a green tint (Tint2 0.01188,0.02422,0.01347) under that grade.
+
+Only FH1 TOY_RAV4Sport_04 changes selection. Ordinal 1530 has 18 factory
+rows. Sequences 1–9 use `nodamage.tga` and XML with MetalScale 0.03
+(0.05 on 5). Sequences 10–18 repeat those RGB and metallic flags with
+`nodamage_silvertrim.tga` and no colour XML. The existing resolved-finish
+key used to retain 1–9,15,18. It now distinguishes all 18 and the existing
+16-slot limit keeps 1–16 in order. Slots 9 and 10 (zero-based) change
+from 15 and 18 (#731933 and #0c080c) to 10 and 11 (#fffff5 and #fafafa).
+15 moves to slot 14. 17 and 18 have no slots, though their RGBs remain
+at 7 and 8 with layered finishes. No distinct factory RGB disappears.
+Garage picture slot 0 is unchanged. A stored numeric selection of 9 or
+10 would display a different colour. No save migration or persistence
+test was performed.
+
+### In game (confirmed-runtime)
+
+VM1 runs `vm1-20261219-213830` and `vm1-20261219-214404`, IDs
+1,2,3,4,5,6,7,8,224,2,6,1,8 with the probe setting slots
+3,3,4,5,0,8,5,0,0,12,2,6,3 respectively. The second guest's
+`Install/dngvehicles.sp` SHA256 while Driver was running was
+`B623E2F61CFAA7B38A3DF15B348473EF09FD85DDBD3AB31BB96DE98D98DDC014`.
+Use paired observe shots 07/07 (Verde), 11/11 (blue deck), 17/16
+(red Supra), 21/21 (navy Durango). All four separate from black by day.
+The dark mood still suppresses much of the tint (08/08, 13/13, 22/22).
+Ferrari black 45/47 and metallic 370Z black 55/57 remain black. Gremlin
+green keeps its stripes (50/52 and 51/53). The M5 silver 32/31 and
+Gremlin off-white 27/26 retain shading. The 370Z hatch seam, badge
+and roof outline are clearer (01/01 and 02/02), with residual halo.
+Evo VI solid white 36/36 has less glare. Vanilla 224 [0] 41/41 is a
+control. The cars advance along the road between probes, so backgrounds,
+reflections and shadows vary. Exclude the first 370Z dark pair because
+the second frame was still transitioning.
+
+## Fitted-rule audit (updated for #414 and #733)
 
 Every rule and constant of `convert/paint.py`, against AGENTS.md "Rules come from data,
 never from fitting". Classes as in `wheels.md`'s audit (derived, choice, fitted, unknown,
@@ -880,7 +1083,8 @@ numeric, budget, tooling).
   both Forza amounts are zero, `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
   DSF ClearDay's single sun lobe using `FORZA_SUN_LUM = 0.60` from FM4's 24 outdoor tracks
   and FH1 Colorado `TimeOfDayA.xml`, with `PaintScale` and vertex SH cancelling identically),
-  and `sheen_knee` (ClearDay `0CFF7616` bright-pass saturation ceiling `1 + La + 0.5` on the
+  section 8’s unoccluded diffuse and remaining broad-lobe budget, and for layered finishes
+  `sheen_knee` (ClearDay `0CFF7616` bright-pass saturation ceiling `1 + La + 0.5` on the
   combined sun + broad-lobe peak `LIGHT_SUN * A + s2i * 0.565 * s_LightSpecularColour * A`).
 
 - **DSF engine and runtime:** the SPSR layout and `g_vec4TintColour1_Alpha` (read by no
@@ -895,8 +1099,8 @@ numeric, budget, tooling).
   median panel as the reference is a choice (section 6, "the reference panel a choice").
 - **Forza data:** `Combo_Colors` (swatch, metallic flag, order; repeats per livery dropped),
   the colour's `ColorShaderSettings<n>.xml`, `FORZA_BODY` and `FORZA_METALLIC_BODY` (Shared.zip's
-  Normal.xml and Metallic.xml), the sRGB decode of their colours (#379), Forza's factory
-  paint being one colour at every angle (colour 3 = colour 2), the two-tone curve
+  Normal.xml and Metallic.xml), the sRGB decode of their colours (#379), the single pigment and
+  Schlick transmission (section 8), the two-tone curve
   (`two_tone_power`: the DSF power whose curve best follows Forza's decoded
   `1 - sat(N.E + bias)^power` over the projected area, a fit to Forza's own function).
 - **Numeric:** `_AREA_STEPS`, `_solve`'s exponent and iterations, `albedo_for`'s 14
@@ -939,9 +1143,7 @@ shader, which DSF Enhanced leaves alone.
 - Broad highlight `B3` sky-axis residual (section 7): DSF's `GLOBAL_Chassis` shader has
   only one sun-aligned lobe zeroed by PSSM, so the component of Forza's upward `B3` lobe
   orthogonal to `L_spec` (and active in shadow) has no DSF counterpart.
-- Pure-white finishes (`#fcfcfc`, `#ffffff`, solid and metallic alike even at `s2i = 0`):
-  residual ClearDay bloom halo on sunlit sloping panels from diffuse `A` (`Y601 ~ 1.90` at
-  `ao = 1`) plus additive grazing `reflAmount = 1.0` without Forza's `(1 - fr)` energy
-  conservation (#733).
+- Section 8 bounds diffuse and restores transmission. DSF still adds its
+  own reflected scene, which can saturate the bright pass.
 - The upload transfer and reflection scaler are known. The path from database
   colour to the input of the upload is still only partly traced.

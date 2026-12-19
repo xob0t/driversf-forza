@@ -397,7 +397,7 @@ def knee(a, la: float = LA_REF) -> float:
 def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) -> np.ndarray:
     # Split the linear swatch into its neutral component and RGB differences.
     # Only the neutral component must clear the grade's black point. Start the
-    # inverse with the signal above black, so black itself stays at zero pigment.
+    # inverse with the signal above black, so black stays at the numerical floor.
     neutral = t_lin.min()
     t_lin = (t_lin - neutral) + np.maximum(neutral, black)
     a = np.clip((t_lin - black) / max(light, 1e-3), 1e-4, 1)
@@ -411,10 +411,12 @@ def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) ->
 def albedo_for(
     srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True
 ) -> np.ndarray:
-    """The linear albedo A (0..1 per channel) whose screen colour at `light` x A is nearest
-    the sRGB colour `srgb` (0..1): a fixed-point search through the exposure, Reinhard, the
-    grade and sRGB. A colour the screen can't show (the solution passes the knee) is dimmed
-    in linear light, its hue kept, until the solution fits under the knee."""
+    """Solve for pre-coat albedo through exposure, Reinhard, grade and sRGB.
+
+    Preserve the swatch's linear RGB differences above grade black (section 8).
+    Layered finishes keep the absolute target from section 7 (relative=False).
+    For targets beyond the knee, search for a dimmer swatch in linear light.
+    """
     target = np.asarray(srgb, np.float64)
     t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
     black = grade_lut()[0, 0, 0] if relative else 0.0
