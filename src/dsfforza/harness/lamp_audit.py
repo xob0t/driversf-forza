@@ -194,13 +194,15 @@ def _shade_forza(scene: cr.Scene, frame: cr.Frame, state: fr.ForzaLampState) -> 
     return col.reshape(h, w, 3)
 
 
-def _shade_forza_head_proxy(scene: cr.Scene, frame: cr.Frame, origins: list[fr.Origin], *, fm4: bool) -> np.ndarray:
+def _shade_forza_head_proxy(scene: cr.Scene, frame: cr.Frame, origins: list[fr.Origin]) -> np.ndarray:
     """Render Forza front headlamp spatial/colour target through Forza's exact lens/cover stack.
 
     Used only for FM4 (and FH1 `head_light`-only) cars where Forza's race shader has no
     headlamp emission constant: illuminates `head_light`/`head_light2` (or bare front
-    reflectors when no `head_light*` exists) with unit white behind Forza's exact
-    `detail_glass_*` / `lights_glass` / `glass` `sqrt(linear)` compositing stack.
+    reflectors when no `head_light*` exists) by texture alpha `A` behind Forza's exact
+    `detail_glass_*` / `lights_glass` / `glass` `sqrt(linear)` compositing stack. FM4
+    `head_light` has no glow term in Forza so its RGB is unlit chrome diffuse (often dark),
+    not an emission mask.
     """
     h, w = frame.view.height, frame.view.width
     has_head = any(o.region == fr.FRONT_LAMPS and o.technique.lower().startswith("head_light") for o in origins)
@@ -219,33 +221,33 @@ def _shade_forza_head_proxy(scene: cr.Scene, frame: cr.Frame, origins: list[fr.O
     tag_in = np.array([i in head_origs for i in range(len(origins))], bool)
     tri_on = tag_in[scene.tag]
     lamp = np.where(tri_on, 0, -1).astype(np.int32)
+
     # Use a temporary Scene view carrying the proxy lamp on head_light* triangles; pass
-    # forza_state=None with lamp_rgb=[[1, 1, 1]] so _resolve_glow lights ONLY those triangles
-    # (and still keeps all passive covers/lenses at zero emission!) through exact sqrt(linear).
-    mats = list(scene.materials)
-    if not has_head:
-        # Temporarily allow reflector proxy emission via a cloned spec only for bare-reflector cars.
-        mats = [
-            dataclasses.replace(m, forza_lamp=dataclasses.replace(m.forza_lamp, technique="head_light", family="lamp"))
-            if m.forza_lamp is not None and m.forza_lamp.technique in ("textured_reflector", "reflector")
-            else m
-            for m in mats
-        ]
+    # forza_state=None so _resolve_glow lights ONLY those triangles (keeping all passive
+    # covers/lenses at zero emission!) through exact sqrt(linear). FM4 head_light is opaque
+    # with no glow term, so its texture alpha can be unused 0.0 (e.g. LOT_Eleven_56,
+    # AST_007_AMRLola_09, MER_300SEL_72) and its RGB is unlit diffuse; set proxy alpha=1.
+    def _proxy_mat(m: cr.Material) -> cr.Material:
+        fl = m.forza_lamp
+        if fl is None:
+            return m
+        is_target = (
+            fl.technique.startswith("head_light") if has_head else fl.technique in ("textured_reflector", "reflector")
+        )
+        if not is_target:
+            return m
+        new_fl = dataclasses.replace(fl, technique="head_light", family="lamp")
+        if m.texture is not None and m.texture.shape[-1] == 4:
+            tex = m.texture.copy()
+            tex[..., 3] = 1.0
+            return dataclasses.replace(m, forza_lamp=new_fl, texture=tex)
+        return dataclasses.replace(m, forza_lamp=new_fl)
+
+    mats = [_proxy_mat(m) for m in scene.materials]
     proxy_scene = dataclasses.replace(scene, materials=mats, lamp=lamp, lamps=[cr.LampInfo(0x1D, 8)])
     # Use VEH_COLOUR_BOOST (5.0) white so headlamps behind high-opacity front lights_glass covers
     # (e.g. BMW_M5_95, VOL_850_97 at a=0.90) stay cleanly above GLOW_ON_FLOOR in Forza's sqrt-RT.
     lrgb = np.array([[5.0, 5.0, 5.0]], dtype=np.float32)
-    if fm4:
-        # On FM4, head_light uses PWL(L) luminance (same RGB-masked brightness pattern as FM4 lamps).
-        proxy_scene = dataclasses.replace(
-            proxy_scene,
-            materials=[
-                dataclasses.replace(m, forza_lamp=dataclasses.replace(m.forza_lamp, technique="reverse_light"))
-                if m.forza_lamp is not None and m.forza_lamp.technique.startswith("head_light")
-                else m
-                for m in proxy_scene.materials
-            ],
-        )
     col, _ = cr.shade(proxy_scene, frame, cr.DAY, lrgb, shadow=False, forza_state=None)
     return col.reshape(h, w, 3)
 
@@ -1072,7 +1074,7 @@ def _score_front_states(
     if has_native_head:
         m_run = score_lit_state(ours_head, ours_off, ref_head, ref_off, roi, mode="direct")
     else:
-        ref_proxy = _shade_forza_head_proxy(inp.ref, ref_frame, inp.origins, fm4=inp.game == "FM4")
+        ref_proxy = _shade_forza_head_proxy(inp.ref, ref_frame, inp.origins)
         m_run = score_lit_state(ours_head, ours_off, ref_proxy, ref_off, roi, mode="fm4_head_proxy")
 
     # Record DaytimeRunning=4 free-roam glare alongside Headlights=5.
@@ -1297,9 +1299,7 @@ def _render_pair_crop(
         ref_h = _shade_forza(inp.ref, ref_frame, fr.FORZA_STATES["head"])
         ref_off = _shade_forza(inp.ref, ref_frame, fr.FORZA_STATES["off"])
         has_native = int((roi & (np.maximum(ref_h - ref_off, 0.0).max(axis=-1) > GLOW_ON_FLOOR)).sum()) >= MIN_LIT_PX
-        ref_lin = (
-            ref_h if has_native else _shade_forza_head_proxy(inp.ref, ref_frame, inp.origins, fm4=inp.game == "FM4")
-        )
+        ref_lin = ref_h if has_native else _shade_forza_head_proxy(inp.ref, ref_frame, inp.origins)
         lt = cr.DAY_LIT
     elif end == "rear" and state == "running":
         ref_r = _shade_forza(inp.ref, ref_frame, fr.FORZA_STATES["running"])
