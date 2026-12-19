@@ -651,10 +651,10 @@ the §4 totals over other LODs or builds.
 All 721 have at least one route. The survey does not build the roster or
 measure the final mip choice per car. The plate planner and survey now
 share the converter's pre-plate geometry. The residual cutout and trim
-paths remain for other techniques. In particular, the shared grille
-textures need their vertex-side GrilleScale and two-sided state checked
-(#795). This pass does not replace the cockpit, light atlas or the other
-trim classifiers (#508).
+paths remain for other techniques. The subsequent race trim pass decodes
+the signed grille scale, shared maps, carbon frame and exterior artwork.
+See [Native exterior trims](forza-materials.md#native-exterior-trims) for
+the coverage and culling limits (#795) and remaining fallbacks (#508).
 
 ### 6.4 Checks (confirmed-runtime where noted)
 
