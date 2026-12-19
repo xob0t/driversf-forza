@@ -4712,13 +4712,14 @@ class Texturing:
 
     @staticmethod
     def _assign_cover_channels(funcs: list[str], *, front: bool) -> dict[str, int]:
-        """Assign up to 4 emitting lamp functions behind one cover end to channels 0..3.
+        """Assign emitting lamp functions behind one cover end to channels 0..3.
 
         Channel 0 (DXT5 A) supports two-state `col0_run/run_lvl0` and gets `tail` (rear) or
         `head` (front); channel 1 (R) gets `reverse`/`position`; channel 2 (G) gets `indicator`;
-        channel 3 (B) gets any remaining function (`brake`, `brake_ind`, `fog`, etc.)."""
-        if len(funcs) > 4:
-            raise ValueError(f"cover end ({'front' if front else 'rear'}) has {len(funcs)} > 4 functions: {funcs}")
+        channel 3 (B) gets any remaining function (`brake`, `brake_ind`, `fog`, etc.). When a
+        rear end has 5 functions because one side uses `tail` (`0x18`) and the other `brake_ind`
+        (`0x19`/`0x1A`, identical `inv_slot_scale` & `run_frac=0.2`), `brake_ind` shares channel
+        0 via its per-side `slot_l`/`slot_r` uniform."""
         preferred = (
             {0: ("head",), 1: ("position",), 2: ("indicator",), 3: ("tail", "fog")}
             if front
@@ -4732,9 +4733,15 @@ class Texturing:
                     out[fn] = ch
                     used_ch.add(ch)
                     break
+        if not front and "brake_ind" in funcs and "brake_ind" not in out and "tail" in out and len(funcs) > 4:
+            out["brake_ind"] = out["tail"]
         free_ch = [c for c in range(4) if c not in used_ch]
         for fn in funcs:
             if fn not in out:
+                if not free_ch:
+                    raise ValueError(
+                        f"cover end ({'front' if front else 'rear'}) has > 4 incompatible functions: {funcs}"
+                    )
                 out[fn] = free_ch.pop(0)
         return out
 
@@ -4834,6 +4841,9 @@ class Texturing:
         """Resolve per-channel L/R uniform VS slots, inverse scales, and Forza HDR colors."""
         from dsfforza.convert import lamp_shaders as ls
 
+        by_ch: dict[int, list] = {}
+        for fn, entries in active_funcs.items():
+            by_ch.setdefault(func_to_ch[fn], []).extend(entries)
         slot_l = [0.0, 0.0, 0.0, 0.0]
         slot_r = [0.0, 0.0, 0.0, 0.0]
         inv_sc = [0.0, 0.0, 0.0, 0.0]
@@ -4841,8 +4851,7 @@ class Texturing:
         ch_peak = [0.0, 0.0, 0.0, 0.0]
         col0_run = (0.0, 0.0, 0.0)
         run_lvl0 = 0.0
-        for fn, entries in active_funcs.items():
-            ch = func_to_ch[fn]
+        for ch, entries in by_ch.items():
             area_l: dict[int, float] = {}
             area_r: dict[int, float] = {}
             best_spec = None

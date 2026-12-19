@@ -3114,6 +3114,26 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         self.assertAlmostEqual(s_lg.max_opacity, 0.8, places=4)
         self.assertGreater(s_lg.glow_run_rgb_lin[0], 0.0)
 
+        # 9. Rear cover channel assignment folds L=tail / R=brake_ind into ch0 via per-side slot_l/slot_r
+        ch_map = dm.Texturing._assign_cover_channels(
+            ["brake", "brake_ind", "indicator", "reverse", "tail"], front=False
+        )
+        self.assertEqual(ch_map["tail"], 0)
+        self.assertEqual(ch_map["brake_ind"], 0)
+        self.assertEqual(ch_map["reverse"], 1)
+        self.assertEqual(ch_map["indicator"], 2)
+        self.assertEqual(ch_map["brake"], 3)
+        ch, _ = dm.Texturing._resolve_v4_cover_channels(
+            {
+                "tail": [(4, "L", s_2s, 1.0)],
+                "brake_ind": [(8, "R", s_2s, 1.0)],
+                "reverse": [(1, "L", s_2s, 1.0), (5, "R", s_2s, 1.0)],
+            },
+            ch_map,
+        )
+        self.assertEqual((ch.slot_l[0], ch.slot_r[0]), (4.0, 8.0))
+        self.assertEqual((ch.slot_l[1], ch.slot_r[1]), (1.0, 5.0))
+
     def test_car_render_backing_and_glass_preserve_hdr_and_two_state(self) -> None:
         """car_render FORZA_LampBacking writes unclamped HDR (> 6) and transitions two-state running->brake."""
         tex = np.full((2, 2, 4), 1.0, np.float32)
