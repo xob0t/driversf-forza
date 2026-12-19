@@ -287,6 +287,49 @@ def test_contract_speed_units_override_labels():
     assert dd.speed_units(dash) == "kmh"
 
 
+def test_group_flash_and_child_progress_must_have_a_constant_factor():
+    from types import SimpleNamespace
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # HON_CivicSi_12 has a group-level FLASH and per-LED PROGRESS.
+    full = dt.Slide(250, ((0, 100, 0, 0, 0, 0),))
+    pulse = dt.Slide(250, ((0, 100, 0, 80, 0, 70), (125, 50, 0, 70, 0, 80), (250, 100, 0, -1, 0, -1)))
+    dash = SimpleNamespace(
+        E=[SimpleNamespace(id=i) for i in (0, 1)],
+        objs={0: SimpleNamespace(type=0), 1: SimpleNamespace(type=4)},
+        children={0: [1]},
+    )
+    curves = {0: {"PROGRESS": full, "FLASH": pulse}, 1: {"PROGRESS": pulse, "FLASH": full}}
+    assert dt._flatten_groups(dash, curves) == {1: {"PROGRESS": pulse, "FLASH": pulse}}
+    curves = {0: {"PROGRESS": full, "FLASH": pulse}, 1: {"PROGRESS": pulse, "FLASH": pulse}}
+    assert dt._flatten_groups(dash, curves) == {}
+
+
+def test_flash_holding_rgb_endpoint_requires_matching_values():
+    from types import SimpleNamespace
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # A constant FLASH is an authored hold, including the colour of every channel.
+    tracks = []
+    for target in (255, 218, 87):
+        diff = target - 255
+        tracks.append(((0, 255, 0, 255 + diff / 3, 0, 255 + 2 * diff / 3), (100, target, 0, -1, 0, -1)))
+    tracks.extend([((0, colour, 0, -1, 0, -1),) for colour in (255, 218, 87)])
+    channels = [ds.P[k] for k in ("diffuse.r", "diffuse.g", "diffuse.b")] * 2
+    bgf = {"tracks": [{"elem": 0, "prop": k, "keys": t} for k, t in zip(channels, tracks, strict=True)]}
+    slides = [
+        {"name": name, "dur": 100, "entries": [{"tracks": [(1, j) for j in range(i, i + 3)]}]}
+        for i, name in ((0, "PROGRESS"), (3, "FLASH"))
+    ]
+    dash = SimpleNamespace(E=[SimpleNamespace(parent=42)], bgf=bgf, slides={1: slides})
+    curve = dt._colour_tracks(dash, 1, 0)[42]
+    assert curve.opacity(7201, 8000, 50) == 1
+    bgf["tracks"][4]["keys"] = ((0, 219, 0, -1, 0, -1),)
+    assert dt._colour_tracks(dash, 1, 0) == {}
+
+
 def test_material_rgb_track_requires_a_common_curve():
     from dsfforza.convert import dash_tracks as dt
 

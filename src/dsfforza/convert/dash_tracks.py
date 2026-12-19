@@ -51,6 +51,30 @@ class Track:
         return ds.track_value(self.progress.keys, min(1.0, frac) * self.progress.duration) / 100
 
 
+def _full(slide):
+    return len(slide.keys) == 1 and slide.keys[0][1] == 100
+
+
+def _flatten_groups(dash, curves):
+    """Anark multiplies parent and child opacity. Keep one cubic per slide
+    only when one of the factors is identically one on that slide."""
+    groups = [i for i in curves if dash.objs[dash.E[i].id].type == 0]
+    for group in groups:
+        parent = curves.pop(group)
+        if not _full(parent["PROGRESS"]):
+            return {}
+        for i in dash.children.get(group, []):
+            if i not in curves or i in groups:
+                return {}
+            for name, factor in parent.items():
+                if _full(factor):
+                    continue
+                if not _full(curves[i][name]):
+                    return {}
+                curves[i][name] = factor
+    return curves
+
+
 def _tracks(dash, key, tach_max):
     """Only opacity-only components with the same visible model on both slides."""
     comp = dash.bound(key)
@@ -73,7 +97,12 @@ def _tracks(dash, key, tach_max):
                 tr = dash.bgf["tracks"][index]
                 i = tr["elem"]
                 obj = dash.objs.get(dash.E[i].id)
-                if (tr["prop"] & 0xFFFFFF) != ds.P["opacity"] or obj is None or obj.type != 4:
+                if (
+                    (tr["prop"] & 0xFFFFFF) != ds.P["opacity"]
+                    or obj is None
+                    or obj.type not in (0, 4)
+                    or dash.E[i].type != 1
+                ):
                     return {}
                 keys = tr["keys"]
                 if not 1 <= len(keys) <= KEYS or any(k[0] >= 65536 or not 0 <= k[1] <= 100 for k in keys):
@@ -94,6 +123,7 @@ def _tracks(dash, key, tach_max):
                     pair[name] = Slide(slides[name]["dur"], ((0, value, 0, 0, 0, 0),))
     finally:
         dash.comp_state[comp] = saved
+    curves = _flatten_groups(dash, curves)
     return {i: Track(pair["PROGRESS"], pair.get("FLASH"), 0 if shift else int(tach_max)) for i, pair in curves.items()}
 
 
@@ -214,11 +244,7 @@ def _ramp_slide(slide, channels):
     return common
 
 
-def _colour_tracks(dash, comp, tach_max):
-    """Material RGB tracks, bound to the model whose material they animate."""
-    slide = next((s for s in dash.slides[comp] if s["name"].upper() == "PROGRESS"), None)
-    if not slide or not (0 < tach_max < 65536 and int(tach_max) == tach_max):
-        return {}
+def _channels(dash, slide):
     channels = {}
     for entry in slide["entries"]:
         for on, index in entry["tracks"]:
@@ -230,23 +256,54 @@ def _colour_tracks(dash, comp, tach_max):
                 return {}
             model = dash.E[tr["elem"]].parent
             channels.setdefault(model, {})[channel] = tr["keys"]
+    return channels
+
+
+def _colour_tracks(dash, comp, tach_max):
+    """An RGB ramp can also end in a FLASH slide holding its endpoint."""
+    slides = {s["name"].upper(): s for s in dash.slides[comp]}
+    slide = slides.get("PROGRESS")
+    if not slide or not 0 <= tach_max < 65536 or int(tach_max) != tach_max:
+        return {}
+    channels = _channels(dash, slide)
+    flash = None
+    if not tach_max:
+        hold = slides.get("FLASH")
+        if not hold or not 0 < hold["dur"] < 65536:
+            return {}
+        constants = _channels(dash, hold)
+        if constants.keys() != channels.keys():
+            return {}
+        for model, rgb in channels.items():
+            if constants[model].keys() != rgb.keys():
+                return {}
+            for channel, keys in rgb.items():
+                end = constants[model][channel]
+                if len(end) != 1 or not keys or end[0][1] != keys[-1][1]:
+                    return {}
+        flash = Slide(hold["dur"], ((0, 100, 0, 0, 0, 0),))
     result = {}
     for model, rgb in channels.items():
         curve = _ramp_slide(slide, rgb)
         if not curve:
             return {}
-        result[model] = Track(curve, None, int(tach_max))
+        result[model] = Track(curve, flash, int(tach_max))
     return result
 
 
-def _colour_layers(dash, view, tach_max, shown, layers):
+def _colour_layers(dash, view, tach_max, shown, layers, key):
     """Preserve the scene at rest, including black ticks. For a colour ramp the
     full-composite endpoint includes the static overlays above each tick.
     Source-over with fixed alpha is affine in the model's RGB, so interpolation
     between these endpoints is exact on disjoint supports."""
-    key = "METER_TACH"
     comp = dash.bound(key)
     if comp is None or key in layers.meters:
+        return
+    if key == "METER_SHIFT_LIGHTS":
+        if dash.behaviours.get(comp) != "SHIFT_LIGHTS":
+            return
+        tach_max = 0
+    elif tach_max <= 0:
         return
     curves = _colour_tracks(dash, comp, tach_max)
     if not curves or len(layers.boxes) + len(curves) > ROW:
@@ -311,5 +368,6 @@ def collect(dash, view, tach_max, shown):
             layers.meters.add(key)
             layers.elements.update(curves)
             layers.add(box, curves[i], image)
-    _colour_layers(dash, view, tach_max, shown, layers)
+    for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
+        _colour_layers(dash, view, tach_max, shown, layers, key)
     return layers

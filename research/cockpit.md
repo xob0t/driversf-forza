@@ -872,7 +872,7 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 ### Flicker, glare (#161, #171) and shimmer (#188)
 
 - **Overlap & off-display clipping (#161/#171):** `coverage` masks pieces and
-  digit/gear cells (`_shown_box` >=90% shown, `DisplayPatch.covers`) to actual
+  the legacy bar cells. The partition clips digit/gear cells to the actual
   display triangles, eliminating off-face shift lights (Devon GTX: 53 cars -> 0)
   and splitting overlapping digit slots (`_shown_spans`: 65 cars -> 0).
 - **Glare (#161) -> superseded by derived sRGB flag (#506):** Digital dials use
@@ -1033,7 +1033,7 @@ convert m/s to mph and km/h. Keep DSF's existing international-mile
 conversion for the resulting speedometer and digits.
 
 All 415 cached scenes supply the integer field (306 mph, 109 km/h).
-The previous label search disagrees in 65 scenes, including 23 with
+The previous label search disagrees in 65 scenes, including 22 with
 a bound speed text or meter. It remains a fallback only for a missing or
 invalid field. The FH1 Mercedes S65 AMG has enum 1 and a 360 km/h scale.
 The same port changes from 51 to 82 degrees per 80 mph and from a p605
@@ -1066,6 +1066,13 @@ authored duration. FM4 Lotus Evora Type 124 has 58 tach elements over
 100–110 ms. Its lamp has no PROGRESS keys. FLASH is a 1000 ms loop with
 opacity keys 30%, 100%, 100%, 30% at 100, 150, 800 and 850 ms.
 
+Parent and child opacities multiply. When one factor is a single key at 100%
+on a slide, the other factor supplies the exact curve. FM4 Civic Si 2012
+uses per-LED PROGRESS, then a group FLASH over 250 ms. The child keys hold at
+100% throughout FLASH. FH1 Jaguar XKR-S has two RGB ramps with FLASH holding
+the PROGRESS endpoint. The converter requires the same endpoint in every
+channel before using that constant slide.
+
 Material colour ramps are separable when the changing R/G/B curves agree
 after normalization to their endpoints, including both cubic handles.
 Constant channels stay constant. With fixed alpha the source composite
@@ -1074,6 +1081,12 @@ retain the static foreground over the ticks. Reject overlapping or incomplete
 supports. FH1 Ferrari 599XX has 46 such ticks (37 white, nine red) over
 6500 ms. FXX and MC12 Corsa have 54 each. The shader interpolates sampled
 linear colours. Exact equivalence to Anark's blending space is unproven.
+
+The compiled shader uses 26 VS instruction slots and 339 PS slots
+(36 texture, 303 arithmetic, Shader Model 3). The VS uses c0..27 for
+the 28 digital values. Both matrices follow those constants. The dynamic
+loop runs only on marked polygons and covers the overlapping model range.
+The packaged interior declares `archive.dash_shaders_v1` for this GPCH.
 
 The texture remains one 512×512 single-mip sRGB BC3. The opaque colour
 pass ignores base alpha. Each model gets two 64-byte records there,
