@@ -102,10 +102,34 @@ class ClearCoat(unittest.TestCase):
         self.assertEqual((base, edge), (black, black))
         self.assertEqual(cap, math.inf)
 
+    def test_diffuse_scales_match_palette_and_preserve_shape(self):
+        colours = [BLACK, GREY, BLUE, WHITE]
+        base = np.array([paint.swatch_albedo(c.rgb) for c in colours])
+        expected = [paint.shade(c)["g_vec3TintColour2"][:3] for c in colours]
+        scales = paint.diffuse_scales(base)
+        self.assertEqual(scales.shape, (len(colours),))
+        np.testing.assert_allclose(base * scales[:, None], expected, rtol=1e-14)
+        image = base.astype(np.float32).reshape(2, 2, 3)
+        np.testing.assert_allclose(paint.diffuse_scales(image), scales.reshape(2, 2))
+        with np.errstate(all="raise"):
+            np.testing.assert_array_equal(paint.diffuse_scales(np.zeros((2, 3))), [1.0, 1.0])
+            self.assertEqual(paint.diffuse_scales(np.empty((0, 3))).shape, (0,))
+        with self.assertRaises(ValueError):
+            paint.diffuse_scales(np.zeros((3, 4)))
+
     def test_controls_share_the_clearcoat_at_every_brightness(self):
         for colour in (BLACK, GREY, BLUE, paint.ForzaColour(7, (222,) * 3, False, "White")):
             q = paint.shade(colour)
-            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(colour.rgb))
+            original = paint.swatch_albedo(colour.rgb)
+            if colour.rgb == (222,) * 3:
+                # The uncoated peak clears bright-pass saturation but crosses
+                # Reinhard white with bloom. Only the common scale changes.
+                self.assertLess(paint.diffuse_peak(original), 1 + paint.LA_REF + paint.BLOOM_THRESHOLD)
+                ratio = np.array(q["g_vec3TintColour2"][:3]) / original
+                self.assertLess(ratio[0], 1)
+                np.testing.assert_allclose(ratio, ratio[0])
+            else:
+                self.assertEqual(q["g_vec3TintColour2"][:3], original)
             np.testing.assert_allclose(q["g_vec3TintColour3"][:3], np.array(q["g_vec3TintColour2"][:3]) * 0.1)
             self.assertEqual(q["g_fresnelpower"], 5)
             self.assertAlmostEqual(q["g_fresnelbias"], (0.55 / 2.55) ** 2)
@@ -190,8 +214,8 @@ class ClearCoat(unittest.TestCase):
         y_peak = paint.diffuse_peak(a_silver) + float((s2i_silver * paint._DSF_SPEC_RGB * a_silver) @ paint.REC601)
         self.assertAlmostEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
 
-        # Pearl white metallic (#fcfcfc): diffuse already sits at the 1.70 bright-pass knee,
-        # so broad metallic sheen stays at 0 while keeping glint and clearcoat reflection.
+        # Pearl white already spent its broad-lobe budget before the bloom
+        # correction. Reducing the pigment must not buy back extra sheen.
         q_white = paint.shade(WHITE)
         self.assertEqual(q_white["g_hSecondSpecularIntensity"], 0.0)
         self.assertEqual(q_white["g_hCustomReflectionAmount"], 1.0)

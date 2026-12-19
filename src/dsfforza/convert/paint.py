@@ -26,7 +26,8 @@ research/paint-re.md ("From a Forza colour to the palette"):
 
 - colours 2 and 3: solve for the swatch on a median sunlit panel. Keep chroma above
   the black point of the grade, bound unoccluded diffuse light,
-  and use the live Fresnel mix for clearcoat transmission (paint-re.md section 8);
+  including its spatial bloom, and use the live Fresnel mix for clearcoat
+  transmission (paint-re.md sections 8 and 9);
 - the clear coat: the reflection from Forza's FresnelScalar, the second specular from its
   metallic lobes (Shared.zip's Normal.xml and Metallic.xml layers).
 
@@ -285,6 +286,9 @@ REC709 = np.array([0.2125, 0.7154, 0.0721])
 # (research/lights-re.md, "Bloom threshold").
 REC601 = np.array([0.299, 0.587, 0.114])
 BLOOM_THRESHOLD = 0.5
+# ClearDay 5F91AEC4 accumulates six unit-weight blurs in both RGB and alpha.
+# 2F0359F4 multiplies them before applying c0.rgb (paint-re.md section 9).
+BLOOM_GAIN = 0.1 * 6**2
 TONEMAP_OFFSET, LUMINANCE_W, MIDDLE_GREY, WHITE = 2.0, 0.3, 1.5, 5.0
 # The light on sunlit paint over its albedo in the frames dumped in game (33 sunlit dumps):
 # median 2.13, facing the sun 3.0, turned from it 0.8; their adapted luminance about 0.2.
@@ -596,18 +600,47 @@ def sheen_knee(a, la: float = LA_REF) -> float:
     return max(0.0, (1.0 + la + BLOOM_THRESHOLD - y_sun) / y_spec)
 
 
-def diffuse_peak(albedo) -> float:
-    """Maximum ClearDay Y601 of clean paint before the coat, at AO = PSSM = 1.
+def diffuse_peak(albedo, *, luma=REC601) -> float | np.ndarray:
+    """Maximum ClearDay diffuse luminance before the coat, at AO = PSSM = 1.
 
     GPCH 26 c5, c11 and c12 (paint-re.md sections 2, 8 and tools/re/paint_model.py).
     On the lit hemisphere Y = mid + N dot (sun * L + half * axis). The two axes
     have positive dot product, so the maximising normal is on that hemisphere.
     """
-    weights = REC601 * albedo
+    weights = luma * albedo
     mid = weights @ (0.4541, 0.5171, 0.6)
     half = weights @ (0.1474, 0.1702, 0.2)
     sun = weights @ (3.0, 2.922901, 2.553755)
-    return float(mid + np.linalg.norm(sun * _DSF_SUN_DIR + half * _DSF_AMB_AXIS))
+    if np.ndim(mid) == 0:
+        return float(mid + np.linalg.norm(sun * _DSF_SUN_DIR + half * _DSF_AMB_AXIS))
+    return mid + np.linalg.norm(sun[..., None] * _DSF_SUN_DIR + half[..., None] * _DSF_AMB_AXIS, axis=-1)
+
+
+def _diffuse_scale(base: np.ndarray, peak: float | np.ndarray) -> float | np.ndarray:
+    """Keep a broad patch of pigment below Reinhard white after its own bloom.
+
+    At scale s, below bright-pass saturation, alpha = 1 - onset / (s * Y601)
+    above onset, zero below. So after bloom, Y709 <= peak709 * (s * (1 + gain)
+    - gain * onset / peak601) on the active branch. Both maxima bound the
+    same normal independently. See paint-re.md section 9.
+    """
+    onset = LA_REF + BLOOM_THRESHOLD
+    white = WHITE / exposure(LA_REF)
+    peak709 = diffuse_peak(base, luma=REC709)
+    scale = (white / peak709 + BLOOM_GAIN * onset / peak) / (1 + BLOOM_GAIN)
+    return np.minimum(1.0, np.minimum((1 + onset) / peak, scale))
+
+
+def diffuse_scales(base: np.ndarray) -> np.ndarray:
+    """Pigment multipliers for an (..., 3) array of linear RGB, before transmission."""
+    base = np.asarray(base, dtype=np.float64)
+    if base.ndim == 0 or base.shape[-1] != 3:
+        raise ValueError("expected (..., 3) linear RGB")
+    peak = np.asarray(diffuse_peak(base))
+    active = peak > LA_REF + BLOOM_THRESHOLD
+    result = np.ones_like(peak)
+    result[active] = _diffuse_scale(base[active], peak[active])
+    return result
 
 
 def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
@@ -618,13 +651,16 @@ def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
     peak = diffuse_peak(albedo)
     ceiling = 1 + LA_REF + BLOOM_THRESHOLD
     base = np.asarray(albedo)
-    if peak > ceiling:
-        base = base * (ceiling / peak)
-    # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
-    # and the decal shaders mix the two tints before lighting and broad sheen.
+    # Keep the section 8 broad-lobe budget on the original pigment. Both
+    # diffuse and broad sheen multiply the live tint, so scaling it preserves
+    # their ratio without spending the reduction on a stronger highlight.
     # Like sheen_knee, zero pigment contributes no broad light at any intensity.
     y_spec = float((_DSF_SPEC_RGB * base) @ REC601)
     cap = max(0.0, ceiling - peak) / y_spec if y_spec > 0 else math.inf
+    if peak > LA_REF + BLOOM_THRESHOLD:
+        base = base * _diffuse_scale(base, peak)
+    # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
+    # and the decal shaders mix the two tints before lighting and broad sheen.
     return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
 
 

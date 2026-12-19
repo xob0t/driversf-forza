@@ -22,6 +22,7 @@ followed by the colour grade fitted across channels here (src/dsfforza/data/pain
 
     uv run python tools/re/paint_model.py curve --sid 126 [--index 0]   one entry by angle
     uv run python tools/re/paint_model.py log PROBE.log                   the probe's constants
+    uv run python tools/re/paint_model.py bloom DIR FRAME X0 Y0 X1 Y1    ClearDay post readbacks in scene coordinates
     uv run python tools/re/paint_model.py frames --log PROBE.log --dumps DIR --archive SP \\
         --sids 126,224,... [--out DIR]                                    model against frames
     uv run python tools/re/paint_model.py grade --dumps DIR               fit src/dsfforza/data/paint_grade.json
@@ -447,9 +448,8 @@ def cmd_log(args) -> None:
 # --- frames: the model against dumped frames ------------------------------------------------
 
 
-def read_tex(path: Path) -> np.ndarray | None:
-    """A paintprobe `.tex` dump's first face as float RGB (A8R8G8B8 / X8R8G8B8, A16B16G16R16F,
-    DXT1/5 through dsf_materials), or None."""
+def read_tex(path: Path, *, all_channels: bool = False) -> np.ndarray | None:
+    """First face as float RGB, or keep the post textures' alpha and scalar luminance."""
     raw = Path(path).read_bytes()
     head, data = raw.split(b"\n", 1)
     f = dict(kv.split("=") for kv in head.decode().split()[1:])
@@ -458,8 +458,12 @@ def read_tex(path: Path) -> np.ndarray | None:
     if fmt in (21, 22):
         px = face[:, : w * 4].reshape(h, w, 4).astype(np.float64) / 255
         return px[..., [2, 1, 0]]
-    if fmt == 113:
-        return face[:, : w * 8].copy().view("<f2").reshape(h, w, 4)[..., :3].astype(np.float64)
+    # D3DFMT_R16F through A32B32G32R32F. Ignore row padding even for 1x1 La.
+    if 111 <= fmt <= 116:
+        size = 2 if fmt < 114 else 4
+        channels = (1, 2, 4)[(fmt - 111) % 3]
+        px = face[:, : w * size * channels].copy().view(f"<f{size}").reshape(h, w, channels)
+        return (px if all_channels else px[..., :3]).astype(np.float64)
     if fmt in (0x31545844, 0x35545844):
         from dsfforza.convert import dsf_materials as dm
 
@@ -468,6 +472,93 @@ def read_tex(path: Path) -> np.ndarray | None:
         ww, hh, px = dm.decode_dds(dds)
         return np.frombuffer(bytes(px), np.uint8).reshape(hh, ww, 4)[..., :3].astype(np.float64) / 255
     return None
+
+
+def bright_alpha(rgb: np.ndarray, la: float) -> np.ndarray:
+    """0CFF7616 copies RGB and writes this weight to alpha before blurring either."""
+    y = np.maximum(rgb @ paint.REC601, 1e-4)
+    return np.clip(y - (la + paint.BLOOM_THRESHOLD), 0, 1) / y
+
+
+def uniform_panel(rgb: np.ndarray, la: float = LA_REF) -> np.ndarray:
+    """ClearDay tone-map input on an extended constant surface, without particles.
+
+    Replay the final overwrite and five additive draws on RGBA. On an actual
+    edge the blur inputs differ and the product needs the captured texture.
+    """
+    level = np.concatenate((rgb, bright_alpha(rgb, la)[..., None]), axis=-1)
+    blurred = level.copy()
+    for _ in range(5):
+        blurred += level
+    return rgb + 0.1 * blurred[..., :3] * blurred[..., 3:]
+
+
+def _sample_post(tex, u, v):
+    """Linear clamp, normalized coordinates. Sample RGB and alpha before multiplying."""
+    h, w = tex.shape[:2]
+    x, y = np.clip(u * w - 0.5, 0, w - 1), np.clip(v * h - 0.5, 0, h - 1)
+    x0, y0 = x.astype(int), y.astype(int)
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    a, b = (x - x0)[..., None], (y - y0)[..., None]
+    return (1 - b) * ((1 - a) * tex[y0, x0] + a * tex[y0, x1]) + b * ((1 - a) * tex[y1, x0] + a * tex[y1, x1])
+
+
+def bloom_region(folder: Path, frame: int, box: tuple[int, int, int, int]) -> dict:
+    """Paintprobe bloom=1, ClearDay (section 9). Coordinates are half-open.
+
+    Use the actual La and first blur input. Approximate the tone-map lookup
+    at scene pixel centres, ignoring vertex jitter, grain and vignette.
+    """
+
+    def load(suffix):
+        path = folder / f"f{frame:06d}-post{suffix}.tex"
+        data = read_tex(path, all_channels=True)
+        if data is None:
+            raise ValueError(f"Unsupported texture {path}")
+        return data
+
+    la = load("01-0CFF7616-s1").item()
+    bright = load("02-5F91AEC4-s0")
+    scene = load("15-2F0359F4-s0")
+    bloom = load("15-2F0359F4-s1")
+    particles = load("15-2F0359F4-s2")
+    h, w = scene.shape[:2]
+    x0, y0, x1, y1 = box
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        raise ValueError(f"Box {box} outside {w}x{h} or empty")
+    u, v = (np.arange(x0, x1) + 0.5) / w, (np.arange(y0, y1)[:, None] + 0.5) / h
+    p = _sample_post(particles, u, v)
+    src = scene[y0:y1, x0:x1, :3] * p[..., 3:] + p[..., :3]
+    b = _sample_post(bloom, u, v)
+    glow = 0.1 * b[..., :3] * b[..., 3:]
+    error = bright_alpha(bright[..., :3], la) - bright[..., 3]
+    result = {
+        "la": la,
+        "frame_alpha_mae": float(np.abs(error).mean()),
+        "bright_alpha": float(_sample_post(bright, u, v)[..., 3].mean()),
+        "bloom_alpha": float(b[..., 3].mean()),
+        "scene_y601": float((src @ paint.REC601).mean()),
+        "bloom_y601": float((glow @ paint.REC601).mean()),
+        "scene_srgb": (255 * paint.screen(src, la)).mean((0, 1)).tolist(),
+        "with_bloom_srgb": (255 * paint.screen(src + glow, la)).mean((0, 1)).tolist(),
+    }
+    bmp = folder / f"f{frame:06d}-final.bmp"
+    if bmp.exists():
+        from PIL import Image
+
+        # The VM centres the scene unscaled in the larger back buffer.
+        with Image.open(bmp) as image:
+            ox, oy = (image.width - w) // 2, (image.height - h) // 2
+            crop = image.crop((ox + x0, oy + y0, ox + x1, oy + y1))
+            result["final_srgb"] = np.asarray(crop.convert("RGB")).mean((0, 1)).tolist()
+    return result
+
+
+def cmd_bloom(args) -> None:
+    from dsfforza.build import jobpool
+
+    with jobpool.acquire("paint bloom", ram=1024**3):
+        print(json.dumps(bloom_region(Path(args.dumps), args.frame, tuple(args.box)), indent=2))
 
 
 def _dds(kind: bytes, w: int, h: int, data: bytes) -> bytes:
@@ -890,6 +981,10 @@ def main(argv=None) -> None:
     g = sub.add_parser("log")
     g.add_argument("log")
     g.add_argument("--all", action="store_true")
+    b = sub.add_parser("bloom")
+    b.add_argument("dumps")
+    b.add_argument("frame", type=int)
+    b.add_argument("box", type=int, nargs=4)
     f = sub.add_parser("frames")
     f.add_argument("--log", required=True)
     f.add_argument("--dumps", required=True)
@@ -908,7 +1003,14 @@ def main(argv=None) -> None:
     gr.add_argument("--per-frame", type=int, default=20000)
     gr.add_argument("--smooth", type=float, default=0.05)
     args = ap.parse_args(argv)
-    {"curve": cmd_curve, "log": cmd_log, "frames": cmd_frames, "grade": cmd_grade, "target": cmd_target}[args.cmd](args)
+    {
+        "bloom": cmd_bloom,
+        "curve": cmd_curve,
+        "log": cmd_log,
+        "frames": cmd_frames,
+        "grade": cmd_grade,
+        "target": cmd_target,
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":
