@@ -25,7 +25,7 @@ TOOLS = {
         "forza2dsf forza_materials glass lamp_shaders lights paint plates plates_survey steering_axle wheel_clearance wheel_fit",
         "build": "car_manager car_package carstore clone_vehicle fm4_dlc forza_roster handling handling_dsf handling_sim host_select install jobpool package port_batch port_car report thirdparty",
         "game": "game_data gui_assets savecheck traffic_sets vehicle_limits xref",
-        "harness": "dyno emblem_check lights_diff render_compare vncshot",
+        "harness": "dyno emblem_check lamp_audit lights_diff render_compare vncshot",
     }.items()
     for name in names.split()
 }

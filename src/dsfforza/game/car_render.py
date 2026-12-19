@@ -158,6 +158,7 @@ class Material:
     emissive: bool = False  # glows by texel alpha x the triangle's lamp colour (lit modes)
     lens: Lens | None = None  # kind "lens": see-through lamp glass, opacity from the texel
     optics: Optics | None = None  # kind "optics_*": native Forza GPU lamp optics shader
+    forza_lamp: object | None = None  # ForzaLampSpec: decoded Forza race lamp/lens/cover/reflector shader
     emit_texture: np.ndarray | None = None  # kind "optics_cover": linear g_texCoverEmitMap (R=sqrt(M/Mmax), A=M_dsf)
     program: str = ""  # what draws it, for the reports: a DSF material class or a Forza role
     name: str = ""  # the DSF material's name or the Forza technique
@@ -1738,16 +1739,21 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     glass = scene.transparent
     is_optics_mat = np.array([m.kind in OPTICS_KINDS for m in scene.materials])
     has_optics = bool(is_optics_mat.any())
+    is_forza_trans = np.array([m.forza_lamp is not None and m.kind in TRANSPARENT_KINDS for m in scene.materials])
+    has_forza_trans = bool(is_forza_trans.any())
     opaque_t = np.flatnonzero(ok & ~glass)
-    # Native FORZA_* lamp optics shaders render with D3DCULL_CW (rs_cullmode = 2):
-    # DSF meshes are CCW front-facing, which has negative signed area in Y-down screen space.
-    if has_optics:
+    # Native FORZA_* lamp optics shaders and Forza race lens/cover layers render with D3DCULL_CW
+    # (rs_cullmode = 2): CCW front-facing meshes have negative signed area in Y-down screen space.
+    if has_optics or has_forza_trans:
         proj_area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
-        glass_keep = ok & glass & ~(is_optics_mat[scene.mat] & (proj_area >= 0))
+        cull_mat = is_optics_mat | is_forza_trans
+        glass_keep = ok & glass & ~(cull_mat[scene.mat] & (proj_area >= 0))
     else:
         glass_keep = ok & glass
     glass_t = np.flatnonzero(glass_keep)
-    gk, gw, gt = _fragments(sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics)
+    gk, gw, gt = _fragments(
+        sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics or has_forza_trans
+    )
     gt = glass_t[gt]
     has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
     depth = np.full(size, -np.inf, np.float32)
@@ -1764,7 +1770,7 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         is_lens = (kinds == "lens") | np.isin(kinds, OPTICS_KINDS)
         np.maximum.at(lens_w, gk[is_lens], gw[is_lens])
         ext = np.where(tri < _MAX_TRI, tri, -1)
-        lamp_mat = np.array([m.emissive for m in scene.materials] + [False])
+        lamp_mat = np.array([m.emissive or m.forza_lamp is not None for m in scene.materials] + [False])
         behind_lamp = lamp_mat[np.where(ext >= 0, scene.mat[np.maximum(ext, 0)], -1)]
         _raster_opaque(
             scene,
@@ -1782,7 +1788,8 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     else:
         _raster_opaque(scene, view, sx, sy, sw, opaque_t, back, depth, tri, has_alpha_test=has_alpha_test)
     tri[tri == _MAX_TRI] = -1
-    out = _peel_transparent(scene, gk, gw, gt, depth, size, layers, has_optics=has_optics)
+    peel_layers = max(layers, 4) if has_forza_trans else layers
+    out = _peel_transparent(scene, gk, gw, gt, depth, size, peel_layers, has_optics=has_optics)
     return Frame(view, sx, sy, sw, depth, tri, out)
 
 
@@ -1906,7 +1913,19 @@ def _sky_occlusion(ao: np.ndarray, ny: np.ndarray) -> np.ndarray:
 
 
 def _shade(
-    scene: Scene, view: _View, light, n, uv, ao, ray, mats, lighting: Lighting = DAY, lamp=None, lamp_rgb=None
+    scene: Scene,
+    view: _View,
+    light,
+    n,
+    uv,
+    ao,
+    ray,
+    mats,
+    lighting: Lighting = DAY,
+    lamp=None,
+    lamp_rgb=None,
+    *,
+    forza_state=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Linear colour of opaque surface points, and their Fresnel term. lamp (N,): each
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
@@ -1916,6 +1935,12 @@ def _shade(
     for m in np.unique(mats):
         sel = np.flatnonzero(mats == m)
         mat = scene.materials[m]
+        if mat.forza_lamp is not None:
+            from dsfforza.harness import forza_render as fr
+
+            lp = lamp[sel] if lamp is not None else None
+            out[sel] = fr.shade_forza_opaque(mat, light, n[sel], uv[sel], ray[sel], lighting, forza_state, lp, lamp_rgb)
+            continue
         if mat.shading is not None:
             out[sel], fres[sel] = _shade_physical(mat, view, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting)
             if mat.emissive and lamp_rgb is not None and lamp is not None and mat.texture is not None:
@@ -2301,10 +2326,17 @@ def fit_camera(scene: Scene, score, size: tuple[int, int] = (360, 240)) -> tuple
 
 
 def shade(
-    scene: Scene, frame: Frame, lighting: Lighting = DAY, lamp_rgb: np.ndarray | None = None, shadow: bool = True
+    scene: Scene,
+    frame: Frame,
+    lighting: Lighting = DAY,
+    lamp_rgb: np.ndarray | None = None,
+    shadow: bool = True,
+    *,
+    forza_state: object | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Linear colour (size, 3) and straight alpha (size,) of a rasterised frame.
-    lamp_rgb (L, 3): each of scene.lamps' emission in this light (dsf_lamp_rgb)."""
+    lamp_rgb (L, 3): each of scene.lamps' emission in this light (dsf_lamp_rgb).
+    forza_state: optional ForzaLampState driving exact Forza decoded lamp shaders."""
     view = frame.view
     light = _light(view)
     sx, sy, sw = frame.sx, frame.sy, frame.sw
@@ -2316,7 +2348,9 @@ def shade(
     if len(hit):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, hit, tri[hit])
         lamp = scene.lamp[tri[hit]] if scene.lamp is not None else None
-        c, _ = _shade(scene, view, light, n, uv, ao, ray, scene.mat[tri[hit]], lighting, lamp, lamp_rgb)
+        c, _ = _shade(
+            scene, view, light, n, uv, ao, ray, scene.mat[tri[hit]], lighting, lamp, lamp_rgb, forza_state=forza_state
+        )
         colour[hit] = c
         alpha[hit] = 1
     # Floor shadow under everything else.
@@ -2332,44 +2366,81 @@ def shade(
             sel = np.flatnonzero(mats == m)
             px = on[sel]
             mat = scene.materials[m]
+            if mat.forza_lamp is not None:
+                from dsfforza.harness import forza_render as fr
+
+                lp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
+                colour[px], alpha[px] = fr.composite_forza_layer(
+                    colour[px], alpha[px], mat, light, n[sel], uv[sel], ray[sel], lighting, forza_state, lp, lamp_rgb
+                )
+                continue
             if mat.kind == "optics_mul":
                 # DESTCOLOR, ZERO: multiplies existing surface colour, leaves alpha unchanged.
                 colour[px] = colour[px] * _shade_optics_mul(mat, uv[sel])
                 continue
             if mat.kind == "optics_refl":
                 # ONE, ONE: additive Fresnel clearcoat over the multiplied lens.
-                occ = _sky_occlusion(ao[sel], n[sel, 1])
-                add_r = _shade_optics_refl(mat, n[sel], ray[sel], occ, lighting)
+                add_r = _shade_optics_refl(mat, n[sel], ray[sel], _sky_occlusion(ao[sel], n[sel, 1]), lighting)
                 a = alpha[px]
                 new_a = np.clip(np.maximum(a, add_r.max(axis=1)), 0.0, 1.0)
-                premul = colour[px] * a[:, None] + add_r
-                colour[px] = premul / np.maximum(new_a[:, None], 1e-6)
+                colour[px] = (colour[px] * a[:, None] + add_r) / np.maximum(new_a[:, None], 1e-6)
                 alpha[px] = new_a
                 continue
-            if mat.kind == "optics_cover":
-                occ = _sky_occlusion(ao[sel], n[sel, 1])
-                lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
-                pos_loc = None
-                if mat.optics is not None and mat.optics.emit_max > 0.0 and mat.emit_texture is not None:
-                    lam_c = _barycentrics(view, sx, sy, sw, px, gtri[sel])
-                    pt_c = scene.pos[gtri[sel]]
-                    pos_loc = (lam_c[:, 0:1] * pt_c[:, 0] + lam_c[:, 1:2] * pt_c[:, 1]) + lam_c[:, 2:3] * pt_c[:, 2]
-                add_c, through_c = _shade_optics_cover(
-                    mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb, pos_loc
-                )
-            elif mat.kind == "lens":
-                occ = _sky_occlusion(ao[sel], n[sel, 1])
-                lamp = scene.lamp[gtri[sel]] if scene.lamp is not None else None
-                add_c, through_c = _shade_lens(mat, light, n[sel], uv[sel], ray[sel], occ, lighting, lamp, lamp_rgb)
-            else:
-                add_c, through_c = _shade_glass(mat, light, n[sel], uv[sel], ray[sel], lighting)
-            # Premultiplied: what is behind (or nothing) dimmed by the glass, plus its reflection.
+            add_c, through_c = _shade_transparent_mat(
+                scene,
+                view,
+                sx,
+                sy,
+                sw,
+                mat,
+                light,
+                n[sel],
+                uv[sel],
+                ao[sel],
+                ray[sel],
+                px,
+                gtri[sel],
+                lighting,
+                lamp_rgb,
+            )
             a = alpha[px]
             new_a = 1 - (1 - a) * through_c.mean(axis=1)
-            premul = colour[px] * a[:, None] * through_c + add_c
-            colour[px] = premul / np.maximum(new_a[:, None], 1e-6)
+            colour[px] = (colour[px] * a[:, None] * through_c + add_c) / np.maximum(new_a[:, None], 1e-6)
             alpha[px] = new_a
     return colour, alpha
+
+
+def _shade_transparent_mat(
+    scene: Scene,
+    view: _View,
+    sx,
+    sy,
+    sw,
+    mat: Material,
+    light,
+    n,
+    uv,
+    ao,
+    ray,
+    px,
+    tri_sel,
+    lighting: Lighting,
+    lamp_rgb,
+) -> tuple[np.ndarray, np.ndarray]:
+    if mat.kind == "optics_cover":
+        occ = _sky_occlusion(ao, n[:, 1])
+        lamp = scene.lamp[tri_sel] if scene.lamp is not None else None
+        pos_loc = None
+        if mat.optics is not None and mat.optics.emit_max > 0.0 and mat.emit_texture is not None:
+            lam_c = _barycentrics(view, sx, sy, sw, px, tri_sel)
+            pt_c = scene.pos[tri_sel]
+            pos_loc = (lam_c[:, 0:1] * pt_c[:, 0] + lam_c[:, 1:2] * pt_c[:, 1]) + lam_c[:, 2:3] * pt_c[:, 2]
+        return _shade_optics_cover(mat, light, n, uv, ray, occ, lighting, lamp, lamp_rgb, pos_loc)
+    if mat.kind == "lens":
+        occ = _sky_occlusion(ao, n[:, 1])
+        lamp = scene.lamp[tri_sel] if scene.lamp is not None else None
+        return _shade_lens(mat, light, n, uv, ray, occ, lighting, lamp, lamp_rgb)
+    return _shade_glass(mat, light, n, uv, ray, lighting)
 
 
 def to_rgba(colour: np.ndarray, alpha: np.ndarray, width: int, height: int, lighting: Lighting = DAY) -> np.ndarray:

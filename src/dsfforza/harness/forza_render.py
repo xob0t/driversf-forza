@@ -1,12 +1,13 @@
 """The Forza reference render: a Forza car with Forza's own materials, placed as the
-converter placed it, for `dsff render_compare` (research/render-compare.md).
+converter placed it, for `dsff render_compare` (research/render-compare.md) and
+`dsff lamp_audit`.
 
 The main carbin's vanilla body sections at one LOD (the LOD the converter drew the
 entry from: `lods` in the build's per-car report), turned and moved into DSF car
 space by the conversion's `Placement` (forza2dsf), and the Forza wheel model on the
-hubs where the built car's wheels stand. Each subsection is drawn as Forza's shaders
-draw its technique, from what is decoded of them (research/forza-materials.md,
-research/lights.md "Lamp glass"):
+hubs where the built car's wheels stand. Each subsection is drawn as Forza's race
+shaders draw its technique (research/forza-materials.md, research/forza-lenses-re.md
+§1, §2, §7):
 
 - the texel from the technique's atlas (nodamage, Lights, wheel.xds) through
   m_UVOffsetScale, wrapped like Forza's sampler; one flat colour for swatches;
@@ -17,10 +18,14 @@ research/lights.md "Lamp glass"):
   car's ShaderSettings.xml over the shared Normal.xml defaults);
 - chrome: the texel times ChromeDiffuseScale under a reflection of CubeScale;
 - alpha-tested badges and emblems cut at alpha 128;
-- lamps: their Lights texel, glowing in the lit modes by the texel alpha (Forza's glow
-  mask) times the lamp function's colour at DSF's level for that function;
-- lamp glass: see-through, opacity max(texel alpha, GlassColor.w) capped by
-  GlassMaxOpacity, tinting what is behind (lights_gls_* glass glows by its alpha);
+- lamps, lenses, covers, and reflectors: decoded Forza `shaders_v16.fxobj` race
+  pixel shaders (`ForzaLampSpec`, verified to 0.0 error against `tools/re/forza_lens.py`):
+  Xenos `PWLGammaToLinear` RGB texture decode (alpha linear), per-car
+  `ShaderSettings.xml` over shared `Normal.xml`/`.fxobj` defaults with CPU
+  sRGB->linear float4 upload, exact FM4 vs FH1 unlit & glow maths, and `sqrt(linear)`
+  multi-layer compositing with Xbox 360 unsigned `7e3` EDRAM `[0, 32)` clamping;
+  passive optics (`detail_glass_*`, `lights_glass`, `glass`, `lights_gls_noemit`,
+  `textured_reflector`, `reflector`) never emit light;
 - windows: DSF's window glass (the same glass in both renders).
 
 Every triangle carries its origin (section, technique, region, lamp function):
@@ -29,6 +34,7 @@ Every triangle carries its origin (section, technique, region, lamp function):
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,22 +55,886 @@ TILING_COLOUR = (0.006, 0.006, 0.007)  # linear
 TYRE_COLOUR = (0.018, 0.018, 0.018)
 LAMP_SHADING = cr.Shading(1.0, 0.04, 0.5, 1.0, 4.0 * FORZA_SPECULAR, 128.0, True)
 
-# Lamp glass (research/lights.md, "Lamp glass"): shared GlassColor (rgb, w), GlassMaxOpacity
-# and PaintScale per technique; cars override GlassMaxOpacity.
-LENS_DEFAULTS = {
-    "detail_glass_red": ((0.25, 0.0, 0.0), 0.0, 0.7, 0.2),
-    "detail_glass_clear": ((0.2, 0.2, 0.2), 0.6, 0.7, 0.2),
-    "detail_glass_amber": ((0.0, 0.0, 0.0), 0.8, 0.7, 0.2),
-    "lights_glass": ((0.5, 0.5, 0.5), 0.0, 1.0, 1.0),
-    "glass": ((0.0, 0.0, 0.0), 0.3, 1.0, 1.0),  # no texture: GlassColor (w 0.3) and the reflection (#160, #379)
-    "lights_gls_noemit": ((0.5, 0.5, 0.5), 0.0, 1.0, 1.0),
-}
+# Xbox 360 Xenos unsigned 7e3 EDRAM color format (D3DFMT_A2B10G10R10F_EDRAM 0x1A2201BF,
+# research/forza-lenses-re.md §1): render target holds sqrt(linear) in [0, 32) -> linear [0, 1024).
+EDRAM_MAX_ENC = 32.0
+EDRAM_MAX_LIN = EDRAM_MAX_ENC * EDRAM_MAX_ENC
+
 # The black frit round the windows: on the atlas's white body area (alpha 0) in its UVs,
 # drawn as gloss black (no texel; the converter's shared trim).
 UNTEXTURED_BLACK = ("black_glass", "black_glass_breakable")
-UNTEXTURED_GLASS = ("glass",)  # plain glass shaders: the environment only, opacity GlassColor.w and Fresnel
-LAMP_GLASS_PREFIX = "lights_gls_"  # lamp glass that glows: opacity GlassMaxOpacity, PaintScale 0.7
+UNTEXTURED_GLASS = ("glass", "glass_2", "red_glass")
+LAMP_GLASS_PREFIX = "lights_gls_"
 LAMP_SECTION = re.compile(r"^(head|tail|fog|brake|indicator|signal|marker|reverse)\w*|^glass[lr]?(hl|tl)", re.I)
+
+# --- Decoded Forza race lamp/lens/cover/reflector shaders (research/forza-lenses-re.md §1, §2, §7) ---
+
+
+def srgb_to_linear_upload(c: float) -> float:
+    """CPU sRGB->linear upload on float4 ShaderSettings RGB (FH1 0x8244d220, FM4 0x82346b90).
+    Unclamped so HDR values > 1 (e.g. BrakeColor=2 -> 4.95385, 15 -> 589.70) pass verbatim."""
+    a = abs(float(c))
+    lin = a / 12.92 if a <= 0.04045 else ((a + 0.055) / 1.055) ** 2.4
+    return math.copysign(lin, float(c))
+
+
+def pwl_to_linear(g: np.ndarray) -> np.ndarray:
+    """Xbox 360 Xenos hardware PWLGammaToLinear (sign_xyz=3 on Lights/nodamage atlases;
+    research/forza-lenses-re.md §1). Exact match to tools/re/forza_lens.pwl."""
+    g64 = np.clip(np.asarray(g, dtype=np.float64), 0.0, 1.0)
+    scale = np.where(
+        g64 >= 192.0 / 255.0,
+        8.0 / 1024.0,
+        np.where(g64 >= 96.0 / 255.0, 4.0 / 1024.0, np.where(g64 >= 64.0 / 255.0, 2.0 / 1024.0, 1.0 / 1024.0)),
+    )
+    offset = np.where(
+        g64 >= 192.0 / 255.0,
+        -1024.0,
+        np.where(g64 >= 96.0 / 255.0, -256.0, np.where(g64 >= 64.0 / 255.0, -64.0, 0.0)),
+    )
+    v = g64 * (255.0 * 1024.0 * scale) + offset
+    v = v + np.trunc(v * scale)
+    return v / 1023.0
+
+
+def _lin3(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (srgb_to_linear_upload(r), srgb_to_linear_upload(g), srgb_to_linear_upload(b))
+
+
+# Linear AmbientColor shared by all lights_gls_* techniques in Normal.xml (0.7, 0.7, 0.6 sRGB).
+_GLS_AMB = _lin3(0.7, 0.7, 0.6)
+
+# Techniques whose vertex shader zeroes the SH ambient interpolant (and cube_dampner).
+_SH_ZERO_TECHS = frozenset(
+    {
+        "head_light",
+        "head_light2",
+        "lights_glass",
+        "detail_glass_clear",
+        "detail_glass_red",
+        "detail_glass_amber",
+        "glass",
+        "glass_2",
+        "red_glass",
+    }
+)
+# Opaque lamp techniques whose PS outputs alpha = min(1 + Fr, GlassMaxOpacity) (rest output 1.0).
+_GMAX_ALPHA_PREFIXES = ("head_light", "tail_light", "reverse_light")
+
+# Exact shared defaults per technique from FH1 & FM4 shaders_v16.fxobj CTAB overridden by
+# shared Normal.xml (CPU sRGB->linear uploaded for float4 XML params; compiled .fxobj defaults
+# already linear). FH1 and FM4 agree on every shared technique.
+# Keys: lowercase param name -> float (scalar) or (r, g, b, a) tuple (linear RGB, raw alpha).
+_LAMP_BASE_DEFAULTS: dict[str, object] = {
+    "paintscale": 1.0,
+    "ambientcolor": (0.1, 0.1, 0.1, 0.0),
+    "cubescale": 1.0,
+    "glasscolor": (1.0, 1.0, 1.0, 1.0),
+    "glassmaxopacity": 1.0,
+    "fresnelindex": 1.65,
+    "fresnelscalar": 1.0,
+    "dynamicenvlightmapdampner": 0.0,
+    "darkvalues": 0.0,
+    "lightvalues": 1.0,
+    "direct": 0.1,
+    "glancing": 0.4,
+    "fresnelscale": 1.0,
+    "fresnelpower": 5.0,
+    "fresnelbiasa": 0.0,
+}
+
+_GLS_BASE: dict[str, object] = {
+    "paintscale": 0.7,
+    "ambientcolor": (*_GLS_AMB, 0.0),
+    "glasscolor": (1.0, 1.0, 1.0, 1.0),
+    "glassmaxopacity": 1.0,
+    "fresnelindex": 1.65,
+    "fresnelscalar": 1.0,
+    "dynamicenvlightmapdampner": 0.0,
+}
+
+FORZA_LAMP_DEFAULTS: dict[str, dict[str, object]] = {
+    # Lenses (detail_glass_*)
+    "detail_glass_clear": {
+        "paintscale": 0.2,
+        "glasscolor": (*_lin3(0.2, 0.2, 0.2), 0.6),
+        "glassmaxopacity": 0.7,
+        "fresnelindex": 3.55,
+        "fresnelscalar": 1.0,
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    "detail_glass_amber": {
+        "paintscale": 0.2,
+        "glasscolor": (0.0, 0.0, 0.0, 0.8),
+        "glassmaxopacity": 0.7,
+        "fresnelindex": 1.45,
+        "fresnelscalar": 0.7,
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    "detail_glass_red": {
+        "paintscale": 0.2,
+        "glasscolor": (*_lin3(0.25, 0.0, 0.0), 0.0),
+        "glassmaxopacity": 0.7,
+        "fresnelindex": 1.65,
+        "fresnelscalar": 0.7,
+        "dynamicenvlightmapdampner": 0.3,
+        "darkvalues": 0.0,
+        "lightvalues": 1.0,
+    },
+    # Plain glass covers & red_glass
+    "glass": {
+        "glasscolor": (*_lin3(0.1, 0.1, 0.1), 0.3),
+        "glassmaxopacity": 1.0,
+        "fresnelindex": 3.55,
+        "fresnelscalar": 0.6,
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    "glass_2": {
+        "glasscolor": (*_lin3(0.1, 0.1, 0.1), 0.3),
+        "glassmaxopacity": 1.0,
+        "fresnelindex": 3.55,
+        "fresnelscalar": 0.6,
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    "red_glass": {
+        "glasscolor": (*_lin3(0.85, 0.0, 0.0), 0.6),
+        "glassmaxopacity": 0.8,
+        "fresnelindex": 3.0,
+        "fresnelscalar": 1.0,
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    # Textured cover (lights_glass)
+    "lights_glass": {
+        "paintscale": 1.0,
+        "glasscolor": (*_lin3(0.5, 0.5, 0.5), 0.0),
+        "glassmaxopacity": 1.0,
+        "fresnelindex": 1.65,
+        "fresnelscalar": 1.0,
+        "dynamicenvlightmapdampner": 0.0,
+    },
+    # Lamp glass (lights_gls_*)
+    "lights_gls_noemit": {**_GLS_BASE},
+    "lights_gls_tail_light": {**_GLS_BASE, "brakecolor": (*_lin3(0.7, 0.0, 0.0), 0.0)},
+    "lights_gls_taillight2s": {
+        **_GLS_BASE,
+        "brakecolor": (*_lin3(0.7, 0.0, 0.0), 0.0),
+        "taillightcolor": (*_lin3(0.5, 0.0, 0.0), 0.0),
+    },
+    "lights_gls_taillightst": {**_GLS_BASE, "taillightcolor": (1.0, 0.0, 0.0, 0.0)},
+    "lights_gls_reverse_light": {**_GLS_BASE, "reverselightcolor": (*_lin3(0.6, 0.6, 0.6), 0.0)},
+    "lights_gls_indicator_left": {**_GLS_BASE, "indicatorlightcolor": (*_lin3(1.0, 0.28, 0.0), 0.0)},
+    "lights_gls_indicator_right": {**_GLS_BASE, "indicatorlightcolor": (*_lin3(1.0, 0.28, 0.0), 0.0)},
+    "lights_gls_hidhead": {**_GLS_BASE, "hidheadlightcolor": (1.0, 1.0, 1.0, 0.0)},
+    "lights_gls_oldhead": {**_GLS_BASE, "oldheadlightcolor": (*_lin3(1.0, 0.75, 0.5), 0.0)},
+    # Reflectors
+    "reflector": {
+        "paintscale": 0.75,
+        "cubescale": 0.5,
+        "glasscolor": (1.0, 1.0, 1.0, 1.0),
+        "dynamicenvlightmapdampner": 0.3,
+    },
+    "textured_reflector": {"paintscale": 0.3, "cubescale": 0.9, "dynamicenvlightmapdampner": 0.3},
+    # Shared FM4/FH1 opaque lamps
+    "head_light": {"paintscale": 0.3, "cubescale": 0.9, "dynamicenvlightmapdampner": 0.3},
+    "head_light2": {"paintscale": 1.0, "cubescale": 1.0, "dynamicenvlightmapdampner": 0.3},
+    "tail_light": {
+        "paintscale": 0.3,
+        "cubescale": 0.9,
+        "dynamicenvlightmapdampner": 0.3,
+        "brakecolor": (*_lin3(2.0, 0.0, 0.0), 0.0),
+    },
+    "tail_light_lod0": {
+        "paintscale": 0.3,
+        "cubescale": 0.9,
+        "dynamicenvlightmapdampner": 0.3,
+        "brakecolor": (*_lin3(2.0, 0.0, 0.0), 0.0),
+    },
+    "tail_light2": {
+        "paintscale": 0.01,
+        "cubescale": 0.6,
+        "dynamicenvlightmapdampner": 0.3,
+        "brakecolor": (*_lin3(0.6, 0.0, 0.0), 0.0),
+    },
+    "tail_light_on": {
+        "paintscale": 1.0,
+        "cubescale": 1.0,
+        "dynamicenvlightmapdampner": 0.3,
+        "brakecolor": (*_lin3(3.6, 0.0, 0.0), 1.0),
+    },
+    "reverse_light": {
+        "paintscale": 0.3,
+        "cubescale": 0.9,
+        "glassmaxopacity": 0.8,
+        "dynamicenvlightmapdampner": 0.3,
+        "reverselightcolor": (1.0, 1.0, 1.0, 1.0),
+    },
+    "reverse_light_lod0": {
+        "paintscale": 0.3,
+        "cubescale": 0.9,
+        "glassmaxopacity": 1.0,
+        "dynamicenvlightmapdampner": 0.0,
+        "reverselightcolor": (1.0, 1.0, 1.0, 1.0),
+    },
+    "white_brake": {
+        "paintscale": 1.0,
+        "cubescale": 1.0,
+        "dynamicenvlightmapdampner": 0.3,
+        "whitebrakecolor": (*_lin3(0.8, 0.0, 0.0), 1.0),
+    },
+    # FH1-specific opaque lamps (Normal.xml overrides linearised; .fxobj CTAB defaults already linear)
+    "taillightst": {"taillightcolor": (0.4, 0.0, 0.0, 1.0)},
+    "taillight2s": {"brakecolor": (1.5, 0.0, 0.0, 1.0), "taillightcolor": (0.4, 0.0, 0.0, 1.0)},
+    "brkreverse": {"brakecolor": (1.5, 0.0, 0.0, 1.0), "reverselightcolor": (1.0, 1.0, 1.0, 1.0)},
+    "brinl": {"brakecolor": (1.5, 0.0, 0.0, 1.0)},
+    "brinr": {"brakecolor": (1.5, 0.0, 0.0, 1.0)},
+    "lindtailside": {
+        "brakecolor": (1.5, 0.0, 0.0, 1.0),
+        "taillightcolor": (0.4, 0.0, 0.0, 1.0),
+        "indicatorredlightcolor": (1.0, 0.0, 0.0, 1.0),
+    },
+    "rindtailside": {
+        "brakecolor": (1.5, 0.0, 0.0, 1.0),
+        "taillightcolor": (0.4, 0.0, 0.0, 1.0),
+        "indicatorredlightcolor": (1.0, 0.0, 0.0, 1.0),
+    },
+    "indicator_left": {"indicatorlightcolor": (1.0, 0.28, 0.0, 1.0)},
+    "indicator_right": {"indicatorlightcolor": (1.0, 0.28, 0.0, 1.0)},
+    "linred": {"indicatorredlightcolor": (1.0, 0.0, 0.0, 1.0)},
+    "rinred": {"indicatorredlightcolor": (1.0, 0.0, 0.0, 1.0)},
+    "hidhead": {"hidheadlightcolor": (*_lin3(1.0, 0.8, 0.8), 1.0)},
+    "oldhead": {"oldheadlightcolor": (*_lin3(1.4, 0.9, 0.6), 1.0)},
+    "xenonhead": {"xenonheadlightcolor": (*_lin3(1.0, 1.0, 1.1), 1.0)},
+    "fullbeam": {"fullbeamcolor": (*_lin3(1.0, 0.8, 0.8), 1.0)},
+    "fogred": {"fogredcolor": (1.0, 0.0, 0.0, 1.0)},
+    "fogwhite": {"fogwhitecolor": (0.8, 0.8, 0.8, 1.0)},
+    "drlwhite": {"drlwhitecolor": (1.0, 1.0, 1.0, 1.0)},
+    "drlwhiteswitch": {"drlwhitecolor": (1.0, 1.0, 1.0, 1.0)},
+    "drlred": {"drlredcolor": (1.0, 0.0, 0.0, 1.0)},
+    "drlorange": {"drlorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "drlbrakered": {"drlredcolor": (1.0, 0.0, 0.0, 1.0)},
+    "drlbrakeorange": {"drlorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "drlinlwhite": {"drlwhitecolor": (1.0, 1.0, 1.0, 1.0)},
+    "drlinrwhite": {"drlwhitecolor": (1.0, 1.0, 1.0, 1.0)},
+    "drlinlred": {"drlredcolor": (1.0, 0.0, 0.0, 1.0)},
+    "drlinrred": {"drlredcolor": (1.0, 0.0, 0.0, 1.0)},
+    "drlinlorange": {"drlorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "drlinrorange": {"drlorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "slorange": {"sidelightsorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "slinlorange": {"sidelightsorangecolor": (1.0, 0.66, 0.0, 1.0)},
+    "slinrorange": {"sidelightsorangecolor": (1.0, 0.66, 0.0, 1.0)},
+}
+
+_GLOW_PARAM_NAMES = (
+    "brakecolor",
+    "reverselightcolor",
+    "indicatorlightcolor",
+    "indicatorredlightcolor",
+    "taillightcolor",
+    "hidheadlightcolor",
+    "oldheadlightcolor",
+    "xenonheadlightcolor",
+    "fullbeamcolor",
+    "fogredcolor",
+    "fogwhitecolor",
+    "drlwhitecolor",
+    "drlredcolor",
+    "drlorangecolor",
+    "sidelightsorangecolor",
+    "whitebrakecolor",
+)
+
+# Simple single-colour FH1 glow table: technique -> (colour_param, state_attr).
+_FH1_SIMPLE_GLOW: dict[str, tuple[str, str]] = {
+    "tail_light": ("brakecolor", "brake"),
+    "tail_light2": ("brakecolor", "brake"),
+    "tail_light_lod0": ("brakecolor", "brake"),
+    "tail_light_on": ("brakecolor", "brake"),
+    "lights_gls_tail_light": ("brakecolor", "brake"),
+    "reverse_light": ("reverselightcolor", "reverse"),
+    "reverse_light_lod0": ("reverselightcolor", "reverse"),
+    "lights_gls_reverse_light": ("reverselightcolor", "reverse"),
+    "indicator_left": ("indicatorlightcolor", "indicator_l"),
+    "indicator_right": ("indicatorlightcolor", "indicator_r"),
+    "lights_gls_indicator_left": ("indicatorlightcolor", "indicator_l"),
+    "lights_gls_indicator_right": ("indicatorlightcolor", "indicator_r"),
+    "linred": ("indicatorredlightcolor", "indicator_l"),
+    "rinred": ("indicatorredlightcolor", "indicator_r"),
+    "taillightst": ("taillightcolor", "lamps_on"),
+    "lights_gls_taillightst": ("taillightcolor", "lamps_on"),
+    "hidhead": ("hidheadlightcolor", "lamps_on"),
+    "lights_gls_hidhead": ("hidheadlightcolor", "lamps_on"),
+    "oldhead": ("oldheadlightcolor", "lamps_on"),
+    "lights_gls_oldhead": ("oldheadlightcolor", "lamps_on"),
+    "xenonhead": ("xenonheadlightcolor", "lamps_on"),
+    "fullbeam": ("fullbeamcolor", "fullbeam"),
+    "fogred": ("fogredcolor", "fog"),
+    "fogwhite": ("fogwhitecolor", "fog"),
+    "drlwhite": ("drlwhitecolor", "drl"),
+    "drlred": ("drlredcolor", "drl"),
+    "drlorange": ("drlorangecolor", "drl"),
+    "slorange": ("sidelightsorangecolor", "sidelight"),
+}
+
+# Dual-intensity FH1 DRL/SL techniques: colour * primary * (0.5 + 0.5 * secondary).
+_FH1_DUAL_GLOW: dict[str, tuple[str, str, str]] = {
+    "drlbrakered": ("drlredcolor", "drl", "brake"),
+    "drlbrakeorange": ("drlorangecolor", "drl", "brake"),
+    "drlinlwhite": ("drlwhitecolor", "drl", "indicator_l"),
+    "drlinrwhite": ("drlwhitecolor", "drl", "indicator_r"),
+    "drlinlred": ("drlredcolor", "drl", "indicator_l"),
+    "drlinrred": ("drlredcolor", "drl", "indicator_r"),
+    "drlinlorange": ("drlorangecolor", "drl", "indicator_l"),
+    "drlinrorange": ("drlorangecolor", "drl", "indicator_r"),
+    "slinlorange": ("sidelightsorangecolor", "sidelight", "indicator_l"),
+    "slinrorange": ("sidelightsorangecolor", "sidelight", "indicator_r"),
+}
+
+_FM4_GLOW: dict[str, tuple[str, str]] = {
+    "tail_light": ("brakecolor", "brake"),
+    "tail_light2": ("brakecolor", "brake"),
+    "tail_light_lod0": ("brakecolor", "brake"),
+    "tail_light_on": ("brakecolor", "brake"),
+    "reverse_light": ("reverselightcolor", "reverse"),
+    "reverse_light_lod0": ("reverselightcolor", "reverse"),
+}
+
+_FH1_COMBINED_TECHS = frozenset(
+    {
+        "taillight2s",
+        "lights_gls_taillight2s",
+        "brkreverse",
+        "brinl",
+        "brinr",
+        "lindtailside",
+        "rindtailside",
+        "drlwhiteswitch",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ForzaLampState:
+    """Explicit Forza shader lamp state registers (decoupled from DSF's LampPlan).
+
+    FM4 reads only `brake` (`brakeReverseAmount.x`) and `reverse` (`brakeReverseAmount.y`);
+    FH1 reads `dynamicLightsAmount` (brake, reverse, indicator_l, indicator_r),
+    `dynamicLights2` (lamps_on, fullbeam, drl, fog), and
+    `dynamicLights3` (ind_mode_l, ind_mode_r, sidelight).
+    """
+
+    brake: float = 0.0
+    reverse: float = 0.0
+    indicator_l: float = 0.0
+    indicator_r: float = 0.0
+    lamps_on: float = 0.0
+    fullbeam: float = 0.0
+    drl: float = 0.0
+    fog: float = 0.0
+    ind_mode_l: float = 0.0
+    ind_mode_r: float = 0.0
+    sidelight: float = 0.0
+
+
+FORZA_STATES: dict[str, ForzaLampState] = {
+    "off": ForzaLampState(),
+    "running": ForzaLampState(lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "drl": ForzaLampState(drl=1.0, sidelight=1.0),
+    "head": ForzaLampState(lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "brake": ForzaLampState(brake=1.0, lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "reverse": ForzaLampState(reverse=1.0, lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "indicator_l": ForzaLampState(indicator_l=1.0, ind_mode_l=1.0, lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "indicator_r": ForzaLampState(indicator_r=1.0, ind_mode_r=1.0, lamps_on=1.0, drl=1.0, sidelight=1.0),
+    "indicator": ForzaLampState(indicator_l=1.0, indicator_r=1.0, ind_mode_l=1.0, ind_mode_r=1.0),
+    "fog": ForzaLampState(fog=1.0, lamps_on=1.0, drl=1.0, sidelight=1.0),
+}
+
+
+@dataclass(frozen=True)
+class ForzaLampSpec:
+    """Decoded Forza race pixel shader parameters for one lamp, lens, cover, or reflector."""
+
+    technique: str
+    family: str  # "lamp" | "reflector" | "lamp_glass" | "cover" | "lens" | "glass"
+    fm4: bool
+    sh_zero: bool
+    damp_zero: bool
+    paint_scale: float = 1.0
+    ambient_color: tuple[float, float, float] = (0.1, 0.1, 0.1)
+    cube_scale: float = 1.0
+    glass_color: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    glass_max_opacity: float = 1.0
+    fresnel_index: float = 1.65
+    fresnel_scalar: float = 1.0
+    env_dampner: float = 0.0
+    dark_values: float = 0.0
+    light_values: float = 1.0
+    direct: float = 0.1
+    glancing: float = 0.4
+    fresnel_scale: float = 1.0
+    fresnel_power: float = 5.0
+    fresnel_bias_a: float = 0.0
+    glow_colors: tuple[tuple[str, tuple[float, float, float]], ...] = ()
+
+    def glow_color(self, name: str) -> tuple[float, float, float]:
+        for k, v in self.glow_colors:
+            if k == name:
+                return v
+        return (0.0, 0.0, 0.0)
+
+
+def forza_lamp_family(technique: str) -> str:
+    """Forza shader family matching tools/re/forza_lens.family."""
+    t = technique.lower()
+    if t.startswith("detail_glass"):
+        return "lens"
+    if t.startswith(LAMP_GLASS_PREFIX):
+        return "lamp_glass"
+    if t == "lights_glass":
+        return "cover"
+    if t in UNTEXTURED_GLASS:
+        return "glass"
+    if t == "reflector":
+        return "reflector"
+    return "lamp"
+
+
+def is_forza_emitter(technique: str, *, fm4: bool = False) -> bool:
+    """Whether `technique` emits light in Forza's race pixel shader."""
+    t = technique.lower()
+    if fm4:
+        return t in _FM4_GLOW
+    return t in _FH1_SIMPLE_GLOW or t in _FH1_DUAL_GLOW or t in _FH1_COMBINED_TECHS
+
+
+def parse_forza_lamp_settings(car_dir: Path) -> dict[str, dict[str, object]]:
+    """Leniently parse all float and float4 params per technique from ShaderSettings.xml.
+
+    Accepts RGB tags with or without an `a` attribute (e.g. DOD_ViperSRT10ACRX_12
+    TailLightColor) and lower-cases technique and parameter keys. Float4 values are
+    returned as raw authored XML tuples; `forza_lamp_spec` linearises RGB on upload.
+    """
+    from dsfforza.convert import forza_materials as fm
+
+    car_dir = Path(car_dir)
+    if not car_dir.is_dir():
+        return {}
+    path = next((p for p in car_dir.iterdir() if p.name.lower() == "shadersettings.xml"), None)
+    if path is None:
+        return {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    out: dict[str, dict[str, object]] = {}
+    stack: list[str] = []
+    for m in fm._SETTINGS_TOKEN.finditer(text):
+        if m.group(0).startswith("<!--"):
+            continue
+        close, name, attrs, selfclose = m.groups()
+        if close:
+            if stack and stack[-1].lower() == name.lower():
+                stack.pop()
+            continue
+        values = dict(fm._SETTINGS_ATTR.findall(attrs))
+        if not (selfclose or values):
+            stack.append(name)
+            continue
+        if len(stack) < 2:
+            continue
+        try:
+            if "value" in values:
+                val: object = float(values["value"])
+            elif "r" in values:
+                val = tuple(float(values.get(c, 0.0)) for c in "rgba")
+            else:
+                continue
+        except (KeyError, ValueError):
+            continue
+        out.setdefault(stack[-1].lower(), {})[name.lower()] = val
+    return out
+
+
+def forza_lamp_spec(
+    technique: str,
+    settings: dict[str, dict[str, object]] | None = None,
+    *,
+    fm4: bool = False,
+    linearise_overrides: bool = True,
+) -> ForzaLampSpec:
+    """Resolve a ForzaLampSpec from car ShaderSettings over shared Normal.xml/.fxobj defaults."""
+    t = technique.lower()
+    merged: dict[str, object] = {**_LAMP_BASE_DEFAULTS, **FORZA_LAMP_DEFAULTS.get(t, {})}
+    raw_own = (settings or {}).get(t, {})
+    for k, v in raw_own.items():
+        kl = k.lower()
+        if kl == "lightsvalues":
+            kl = "lightvalues"
+        if isinstance(v, (tuple, list)):
+            rgb = _lin3(v[0], v[1], v[2]) if linearise_overrides else (float(v[0]), float(v[1]), float(v[2]))
+            a = float(v[3]) if len(v) > 3 else 0.0
+            merged[kl] = (*rgb, a)
+        else:
+            merged[kl] = float(v)
+
+    def _f(key: str) -> float:
+        v = merged[key]
+        return float(v[0]) if isinstance(v, (tuple, list)) else float(v)
+
+    def _v4(key: str) -> tuple[float, float, float, float]:
+        v = merged[key]
+        if isinstance(v, (tuple, list)):
+            return (float(v[0]), float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 0.0)
+        f = float(v)
+        return (f, f, f, 0.0)
+
+    amb = _v4("ambientcolor")
+    glow_items = tuple((gk, _v4(gk)[:3]) for gk in _GLOW_PARAM_NAMES if gk in merged)
+    sh0 = t in _SH_ZERO_TECHS
+    return ForzaLampSpec(
+        technique=t,
+        family=forza_lamp_family(t),
+        fm4=fm4,
+        sh_zero=sh0,
+        damp_zero=sh0,
+        paint_scale=_f("paintscale"),
+        ambient_color=amb[:3],
+        cube_scale=_f("cubescale"),
+        glass_color=_v4("glasscolor"),
+        glass_max_opacity=_f("glassmaxopacity"),
+        fresnel_index=_f("fresnelindex"),
+        fresnel_scalar=_f("fresnelscalar"),
+        env_dampner=_f("dynamicenvlightmapdampner"),
+        dark_values=_f("darkvalues"),
+        light_values=_f("lightvalues"),
+        direct=_f("direct"),
+        glancing=_f("glancing"),
+        fresnel_scale=_f("fresnelscale"),
+        fresnel_power=_f("fresnelpower"),
+        fresnel_bias_a=_f("fresnelbiasa"),
+        glow_colors=glow_items,
+    )
+
+
+def eval_forza_glow(spec: ForzaLampSpec, lin_t: np.ndarray, alpha_t: np.ndarray, state: ForzaLampState) -> np.ndarray:
+    """Exact decoded Forza glow term (N, 3) linear RGB. Passive techniques always return 0."""
+    n = len(alpha_t)
+    t = spec.technique
+    if spec.fm4:
+        entry = _FM4_GLOW.get(t)
+        if entry is None:
+            return np.zeros((n, 3), np.float64)
+        cname, sattr = entry
+        amt = float(getattr(state, sattr))
+        if amt == 0.0:
+            return np.zeros((n, 3), np.float64)
+        col = np.asarray(spec.glow_color(cname), dtype=np.float64)
+        return lin_t * (col * amt)[None, :]
+    if t in _FH1_SIMPLE_GLOW:
+        cname, sattr = _FH1_SIMPLE_GLOW[t]
+        amt = float(getattr(state, sattr))
+        if amt == 0.0:
+            return np.zeros((n, 3), np.float64)
+        col = np.asarray(spec.glow_color(cname), dtype=np.float64)
+        return alpha_t[:, None] * (col * amt)[None, :]
+    if t in _FH1_DUAL_GLOW:
+        cname, p_attr, s_attr = _FH1_DUAL_GLOW[t]
+        amt = float(getattr(state, p_attr)) * (0.5 + 0.5 * float(getattr(state, s_attr)))
+        if amt == 0.0:
+            return np.zeros((n, 3), np.float64)
+        col = np.asarray(spec.glow_color(cname), dtype=np.float64)
+        return alpha_t[:, None] * (col * amt)[None, :]
+    if t in _FH1_COMBINED_TECHS:
+        col3 = _eval_fh1_combined_color(spec, state)
+        return alpha_t[:, None] * col3[None, :]
+    return np.zeros((n, 3), np.float64)
+
+
+def _eval_fh1_combined_color(spec: ForzaLampSpec, st: ForzaLampState) -> np.ndarray:
+    t = spec.technique
+    if t in ("taillight2s", "lights_gls_taillight2s"):
+        tc = np.asarray(spec.glow_color("taillightcolor"), np.float64)
+        bc = np.asarray(spec.glow_color("brakecolor"), np.float64)
+        return (tc + st.brake * (bc - tc)) * min(max(st.lamps_on + st.brake, 0.0), 1.0)
+    if t == "brkreverse":
+        bc = np.asarray(spec.glow_color("brakecolor"), np.float64)
+        rc = np.asarray(spec.glow_color("reverselightcolor"), np.float64)
+        return (bc + st.reverse * (rc - bc)) * min(max(st.brake + st.reverse, 0.0), 1.0)
+    if t in ("brinl", "brinr"):
+        bc = np.asarray(spec.glow_color("brakecolor"), np.float64)
+        ind, mode = (st.indicator_l, st.ind_mode_l) if t == "brinl" else (st.indicator_r, st.ind_mode_r)
+        return bc * (st.brake + mode * (ind - st.brake))
+    if t in ("lindtailside", "rindtailside"):
+        tc = np.asarray(spec.glow_color("taillightcolor"), np.float64) * st.lamps_on
+        bc = np.asarray(spec.glow_color("brakecolor"), np.float64) * st.brake
+        ic = np.asarray(spec.glow_color("indicatorredlightcolor"), np.float64)
+        ind, mode = (st.indicator_l, st.ind_mode_l) if t == "lindtailside" else (st.indicator_r, st.ind_mode_r)
+        base = np.maximum(tc, bc)
+        return base + mode * (ic * ind - base)
+    # drlwhiteswitch
+    dc = np.asarray(spec.glow_color("drlwhitecolor"), np.float64)
+    return dc * (st.drl * (1.0 - st.lamps_on))
+
+
+def eval_forza_passes(
+    spec: ForzaLampSpec,
+    texel: np.ndarray,
+    n: np.ndarray,
+    view_dir: np.ndarray,
+    sun_dir: np.ndarray,
+    sun_colour: np.ndarray,
+    sky: np.ndarray,
+    env_lin: np.ndarray,
+    state: ForzaLampState | None = None,
+    *,
+    lamp_rgb: np.ndarray | None = None,
+    reflection_scaler: float = 1.0,
+    cube_dampner: float = 1.0,
+    shadow: float | np.ndarray = 1.0,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Vectorized closed-form Forza race pixel shader passes (verified 0.0 error vs forza_lens.spec).
+
+    Returns a list of `(blend_mode, rgb_enc, alpha)` tuples where `rgb_enc` is in Forza's
+    `sqrt(linear)` RT encoding (unclamped; call `composite_forza_passes` for EDRAM clamping)
+    and `blend_mode` is one of `"opaque"`, `"alpha"`, `"mul"`, `"add"`.
+    """
+    n64 = np.asarray(n, dtype=np.float64)
+    v64 = np.asarray(view_dir, dtype=np.float64)
+    s64 = np.asarray(sun_dir, dtype=np.float64)
+    if s64.ndim == 1:
+        ndl = n64 @ s64
+    else:
+        ndl = np.einsum("ni,ni->n", n64, s64)
+    ndv = np.clip(np.einsum("ni,ni->n", n64, v64), 0.0, 1.0)
+    hl = np.clip(0.5 * ndl + 0.5, 0.0, 1.0) ** 2
+
+    eta = spec.fresnel_index
+    f0 = ((eta - 1.0) / (eta + 1.0)) ** 2
+    fres = f0 + (1.0 - f0) * (1.0 - ndv) ** 5
+    e2 = np.maximum(np.asarray(env_lin, dtype=np.float64), 0.0)
+    sh_d = np.asarray(shadow, dtype=np.float64)
+    if spec.env_dampner != 0.0 and not np.all(sh_d == 1.0):
+        e2 = e2 * (1.0 + (sh_d - 1.0) * spec.env_dampner)
+
+    tex64 = np.asarray(texel, dtype=np.float64)
+    lin_t = pwl_to_linear(tex64[:, :3])
+    alpha_t = np.clip(tex64[:, 3], 0.0, 1.0)
+    fam = spec.family
+
+    if fam == "lens":
+        return _eval_lens_passes(spec, lin_t, ndv, e2)
+    if fam == "glass":
+        return _eval_plain_glass_passes(spec, hl, fres, e2, reflection_scaler)
+
+    sun_c = np.ones(3, np.float64) if spec.fm4 else np.asarray(sun_colour, dtype=np.float64)
+    sh = np.zeros_like(n64) if spec.sh_zero else np.asarray(sky, dtype=np.float64)
+    damp = 0.0 if spec.damp_zero else float(cube_dampner)
+    glow = _resolve_glow(spec, lin_t, alpha_t, state, lamp_rgb)
+
+    if fam in ("lamp_glass", "cover"):
+        return _eval_cover_or_gls_passes(spec, lin_t, alpha_t, hl, fres, sun_c, sh, e2, glow, reflection_scaler, damp)
+    return _eval_opaque_lamp_passes(spec, lin_t, alpha_t, hl, fres, sun_c, sh, e2, glow, state, reflection_scaler)
+
+
+def _eval_lens_passes(
+    spec: ForzaLampSpec, lin_t: np.ndarray, ndv: np.ndarray, e2: np.ndarray
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    if spec.technique == "detail_glass_red":
+        filt = lin_t.copy()
+        filt[:, 0] = spec.dark_values + (spec.light_values - spec.dark_values) * lin_t[:, 0]
+    else:
+        gc = np.asarray(spec.glass_color[:3], dtype=np.float64)
+        filt = lin_t + gc[None, :]
+    p0 = np.sqrt(np.maximum(filt, 0.0))
+    p_ndv = np.where(
+        ndv > 0.0, np.power(np.maximum(ndv, 0.0), spec.fresnel_power), 1.0 if spec.fresnel_power == 0.0 else 0.0
+    )
+    k = spec.glancing + (spec.direct - spec.glancing) * (spec.fresnel_scale * p_ndv + spec.fresnel_bias_a)
+    p1 = e2 * k[:, None]
+    ones = np.ones(len(ndv), dtype=np.float64)
+    return [("mul", p0, ones), ("add", p1, ones)]
+
+
+def _eval_plain_glass_passes(
+    spec: ForzaLampSpec, hl: np.ndarray, fres: np.ndarray, e2: np.ndarray, reflection_scaler: float
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    fr_raw = spec.fresnel_scalar * reflection_scaler * fres
+    fr = np.clip(fr_raw, 0.0, 1.0)
+    gc_rgb = np.asarray(spec.glass_color[:3], dtype=np.float64)
+    gc = gc_rgb[None, :] * (0.4 + 0.6 * hl)[:, None]
+    c = gc + (e2 - gc) * fr[:, None]
+    a = np.minimum(np.maximum(spec.glass_color[3] + fr_raw, 0.0), spec.glass_max_opacity)
+    return [("alpha", np.sqrt(np.maximum(c, 0.0)), a)]
+
+
+def _eval_cover_or_gls_passes(
+    spec: ForzaLampSpec,
+    lin_t: np.ndarray,
+    alpha_t: np.ndarray,
+    hl: np.ndarray,
+    fres: np.ndarray,
+    sun_c: np.ndarray,
+    sh: np.ndarray,
+    e2: np.ndarray,
+    glow: np.ndarray,
+    reflection_scaler: float,
+    damp: float,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    fr_raw = spec.fresnel_scalar * reflection_scaler * fres
+    fr = np.clip(fr_raw * (damp if spec.family == "lamp_glass" else 1.0), 0.0, 1.0)
+    gc = np.asarray(spec.glass_color[:3], dtype=np.float64)[None, :]
+    amb_c = np.asarray(spec.ambient_color, dtype=np.float64)[None, :]
+    dir_term = gc * spec.paint_scale * sun_c[None, :] * hl[:, None]
+    c = lin_t * (gc * amb_c * sh + dir_term + (e2 - dir_term) * fr[:, None]) + glow
+    if spec.family == "cover":
+        a = np.minimum(np.maximum(np.maximum(alpha_t, spec.glass_color[3]) + fr_raw, 0.0), spec.glass_max_opacity)
+    else:
+        a = np.full(len(alpha_t), spec.glass_max_opacity, dtype=np.float64)
+    return [("alpha", np.sqrt(np.maximum(c, 0.0)), a)]
+
+
+def _eval_opaque_lamp_passes(
+    spec: ForzaLampSpec,
+    lin_t: np.ndarray,
+    alpha_t: np.ndarray,
+    hl: np.ndarray,
+    fres: np.ndarray,
+    sun_c: np.ndarray,
+    sh: np.ndarray,
+    e2: np.ndarray,
+    glow: np.ndarray,
+    state: ForzaLampState | None,
+    reflection_scaler: float,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    gc = np.asarray(spec.glass_color[:3], dtype=np.float64)[None, :] if spec.family == "reflector" else 1.0
+    amb_c = np.asarray(spec.ambient_color, dtype=np.float64)[None, :]
+    if spec.fm4:
+        tex_eff = lin_t
+        if spec.technique == "white_brake" and state is not None and state.brake > 0.0:
+            tex_eff = lin_t * np.asarray(spec.glow_color("whitebrakecolor"), dtype=np.float64)[None, :]
+        c = amb_c * sh + tex_eff * (gc * spec.paint_scale * hl[:, None] + spec.cube_scale * e2) + glow
+    else:
+        c = lin_t * (gc * (spec.paint_scale * sun_c[None, :] * hl[:, None] + amb_c * sh) + spec.cube_scale * e2) + glow
+    fr_raw = spec.fresnel_scalar * reflection_scaler * fres
+    if spec.family == "reflector":
+        a = np.minimum(np.maximum(np.maximum(alpha_t, spec.glass_color[3]) + fr_raw, 0.0), spec.glass_max_opacity)
+    elif spec.technique.startswith(_GMAX_ALPHA_PREFIXES):
+        a = np.minimum(1.0 + fr_raw, spec.glass_max_opacity)
+    else:
+        a = np.ones(len(alpha_t), dtype=np.float64)
+    return [("opaque", np.sqrt(np.maximum(c, 0.0)), a)]
+
+
+def _resolve_glow(
+    spec: ForzaLampSpec,
+    lin_t: np.ndarray,
+    alpha_t: np.ndarray,
+    state: ForzaLampState | None,
+    lamp_rgb: np.ndarray | None,
+) -> np.ndarray:
+    if state is not None:
+        return eval_forza_glow(spec, lin_t, alpha_t, state)
+    if lamp_rgb is None or spec.family in ("lens", "cover", "glass", "reflector"):
+        return np.zeros((len(alpha_t), 3), dtype=np.float64)
+    if spec.technique in ("lights_gls_noemit", "textured_reflector"):
+        return np.zeros((len(alpha_t), 3), dtype=np.float64)
+    lrgb = np.asarray(lamp_rgb, dtype=np.float64)
+    if spec.fm4 and spec.technique in _FM4_GLOW:
+        return lin_t * lrgb
+    return alpha_t[:, None] * lrgb
+
+
+def composite_forza_passes(
+    dst_enc: np.ndarray,
+    passes: list[tuple[str, np.ndarray, np.ndarray]],
+    clamp: float = EDRAM_MAX_ENC,
+) -> np.ndarray:
+    """Blend Forza passes over `dst_enc` (sqrt-encoded RGB) in order with unsigned clamp [0, clamp]."""
+    dst = np.asarray(dst_enc, dtype=np.float64).copy()
+    for mode, rgb_enc, alpha in passes:
+        src = np.clip(rgb_enc, 0.0, clamp)
+        a = np.clip(alpha, 0.0, 1.0)[:, None]
+        if mode == "opaque":
+            dst = src
+        elif mode == "mul":
+            dst = np.clip(dst * src, 0.0, clamp)
+        elif mode == "add":
+            dst = np.clip(dst + src, 0.0, clamp)
+        else:  # "alpha" (SRCALPHA, INVSRCALPHA in sqrt(linear) space)
+            dst = np.clip(src * a + dst * (1.0 - a), 0.0, clamp)
+    return dst
+
+
+def _forza_env_and_sky(
+    n: np.ndarray, ray: np.ndarray, lighting: cr.Lighting
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(sun_colour, sky, env_lin) from car_render's studio light for Forza race shaders."""
+    refl = ray - 2.0 * np.einsum("ni,ni->n", ray, n)[:, None] * n
+    env_lin = np.clip(cr._environment(refl) * lighting.env, 0.0, None)
+    sky = (cr.GROUND_AMBIENT + (cr.SKY_AMBIENT - cr.GROUND_AMBIENT) * (1.0 + n[:, 1:2]) / 2.0) * lighting.ambient
+    sky = np.repeat(sky, 3, axis=1)
+    sun_c = np.full(3, cr.KEY_POWER * lighting.key, dtype=np.float64)
+    return sun_c, sky, env_lin
+
+
+def _sample_lamp_rgb(lamp: np.ndarray | None, lamp_rgb: np.ndarray | None, count: int) -> np.ndarray | None:
+    if lamp is None or lamp_rgb is None:
+        return None
+    out = np.zeros((count, 3), dtype=np.float64)
+    on = lamp >= 0
+    if on.any():
+        out[on] = lamp_rgb[lamp[on]]
+    return out
+
+
+def shade_forza_opaque(
+    mat: cr.Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    lighting: cr.Lighting,
+    forza_state: ForzaLampState | None,
+    lamp: np.ndarray | None,
+    lamp_rgb: np.ndarray | None,
+) -> np.ndarray:
+    """Shade an opaque Forza lamp/reflector/opaque-lights_gls material into linear HDR RGB."""
+    spec: ForzaLampSpec = mat.forza_lamp
+    texel = cr._sample(mat.texture, uv) if mat.texture is not None else np.zeros((len(n), 4), np.float32)
+    sun_c, sky, env_lin = _forza_env_and_sky(n, ray, lighting)
+    lrgb = None if forza_state is not None else _sample_lamp_rgb(lamp, lamp_rgb, len(n))
+    passes = eval_forza_passes(spec, texel, n, -ray, light, sun_c, sky, env_lin, forza_state, lamp_rgb=lrgb)
+    enc = np.clip(passes[-1][1], 0.0, EDRAM_MAX_ENC)
+    return (enc * enc).astype(np.float32)
+
+
+def composite_forza_layer(
+    behind_lin: np.ndarray,
+    behind_alpha: np.ndarray,
+    mat: cr.Material,
+    light: np.ndarray,
+    n: np.ndarray,
+    uv: np.ndarray,
+    ray: np.ndarray,
+    lighting: cr.Lighting,
+    forza_state: ForzaLampState | None,
+    lamp: np.ndarray | None,
+    lamp_rgb: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Composite one transparent Forza lens/cover/glass/lamp_glass layer in sqrt(linear) space."""
+    spec: ForzaLampSpec = mat.forza_lamp
+    texel = cr._sample(mat.texture, uv) if mat.texture is not None else np.zeros((len(n), 4), np.float32)
+    sun_c, sky, env_lin = _forza_env_and_sky(n, ray, lighting)
+    lrgb = None if forza_state is not None else _sample_lamp_rgb(lamp, lamp_rgb, len(n))
+    passes = eval_forza_passes(spec, texel, n, -ray, light, sun_c, sky, env_lin, forza_state, lamp_rgb=lrgb)
+    dst_enc = np.sqrt(np.clip(behind_lin, 0.0, EDRAM_MAX_LIN))
+    out_enc = composite_forza_passes(dst_enc, passes, clamp=EDRAM_MAX_ENC)
+    out_lin = (out_enc * out_enc).astype(np.float32)
+    if spec.family == "lens":
+        p1_lin = np.clip(passes[1][1], 0.0, EDRAM_MAX_ENC) ** 2
+        new_a = np.clip(np.maximum(behind_alpha, p1_lin.max(axis=1)), 0.0, 1.0).astype(np.float32)
+    else:
+        a = np.clip(passes[0][2], 0.0, 1.0)
+        a_lin = 1.0 - (1.0 - a) ** 2
+        new_a = np.where(behind_alpha >= 0.999, 1.0, 1.0 - (1.0 - behind_alpha) * (1.0 - a_lin)).astype(np.float32)
+    return out_lin, new_a
+
 
 # Regions of the comparison (render_compare.REGIONS).
 BODY, TRIMS, CHROME, GLASS, PLATES, BADGES, WHEELS, FRONT_LAMPS, REAR_LAMPS = (
@@ -186,15 +1056,6 @@ def _settings(folder: Path) -> dict:
         return {}
 
 
-def _glass_settings(folder: Path) -> dict:
-    from dsfforza.convert import lenses
-
-    try:
-        return {k.lower(): v for k, v in lenses.glass_settings(folder).items()}
-    except OSError:
-        return {}
-
-
 def _gloss_shading(gloss, base: cr.Shading | None = None) -> cr.Shading:
     if gloss is None:
         return base or cr.Shading(1.0, 0.04, 0.0, 1.0, 0.0, 1.0, True)
@@ -212,24 +1073,54 @@ def _gloss_shading(gloss, base: cr.Shading | None = None) -> cr.Shading:
 class _Materials:
     """One car_render.Material per (technique, family, UV kind, swatch colour)."""
 
-    def __init__(self, folder: Path, paint: cr.Paint, lod0: bool = False, classifier=None, paint_trims: bool = True):
+    def __init__(
+        self,
+        folder: Path,
+        paint: cr.Paint,
+        lod0: bool = False,
+        classifier=None,
+        paint_trims: bool = True,
+        *,
+        fm4: bool | None = None,
+    ):
         """paint_trims: the paint shows through the low-alpha texels of paint-blending
         techniques (PAINT_TECHNIQUES, e.g. liveries, trim_decal); not in the cockpit, whose
         PaintColor isn't the body's."""
+        from dsfforza.convert import dsf_materials
         from dsfforza.convert import forza_materials as fm
 
         self.paint_trims = paint_trims
         self.atlases = _Atlases(folder, lod0)
         self.settings = _settings(folder)
+        self.lamp_settings = parse_forza_lamp_settings(folder)
+        self.fm4 = dsf_materials.fm4_car(folder) if fm4 is None else fm4
         try:  # a wheel's own chain: Tire/Normal.xml's race sections and its archive's file (#424)
             self.wheel_settings = fm.wheel_shader_settings(folder)
         except OSError:
             self.wheel_settings = {}
-        self.glass_settings = _glass_settings(folder)
         self.paint = paint
         self.classifier = classifier or fm.classify
         self.materials: list[cr.Material] = []
         self.index: dict = {}
+
+    def _make_forza_lamp(self, tech: str, t: str, tex: np.ndarray | None) -> cr.Material:
+        spec = forza_lamp_spec(t, self.lamp_settings, fm4=self.fm4)
+        transparent = spec.family in ("lens", "cover", "glass") or (
+            spec.family == "lamp_glass" and spec.glass_max_opacity < 0.999
+        )
+        m = cr.Material(
+            "lens" if transparent else "textured",
+            None if spec.family == "glass" else tex,
+            np.array(TILING_COLOUR, np.float32),
+            forza_lamp=spec,
+            program="forza_lens" if transparent else "forza_lamp",
+            name=tech,
+        )
+        # Passive optical techniques (detail_glass_*, lights_glass, glass, lights_gls_noemit,
+        # textured_reflector, reflector) never emit; head_light stays emissive=True only for
+        # render_compare's LampPlan-driven day_lit mode (eval_forza_glow always returns 0 for it).
+        m.emissive = is_forza_emitter(t, fm4=self.fm4) or (not transparent and t.startswith("head_light"))
+        return m
 
     def get(self, section, sub, wheel: bool = False) -> tuple[int | None, str, str | None]:
         """(material index or None to leave out, role, family) of a subsection."""
@@ -263,7 +1154,6 @@ class _Materials:
         return self.index[key], sm.role, sm.family
 
     def _make(self, tech: str, sm, swatch, flat: bool, wheel: bool) -> cr.Material:
-        from dsfforza.convert import dsf_materials
         from dsfforza.convert import forza_materials as fm
 
         t = tech.lower()
@@ -284,29 +1174,11 @@ class _Materials:
             m.texture, m.colour = None, np.array(TILING_COLOUR, np.float32)
             m.shading = cr.Shading(1.0, 0.04, 0.3, 1.0, 2.0 * FORZA_SPECULAR, 128.0, True)
             return m
-        if sm.role == fm.GLASS and sm.family != fm.LIGHTS and t not in LENS_DEFAULTS:
+        if sm.role == fm.GLASS and sm.family != fm.LIGHTS and t not in UNTEXTURED_GLASS:
             m.kind, m.texture, m.program = "glass", None, "glass"
             return m
-        lens = LENS_DEFAULTS.get(t)
-        if lens is not None or t.startswith(LAMP_GLASS_PREFIX):
-            colour, floor, cap, scale = lens or ((1.0, 1.0, 1.0), 1.0, 1.0, 0.7)
-            cap = float(own.get("GlassMaxOpacity", cap))
-            colour_w = self.glass_settings.get(t, {}).get("GlassColor")
-            if colour_w is not None:  # the car's GlassColor.w: the opacity floor (alpha isn't converted)
-                floor = min(1.0, max(0.0, float(colour_w[3])))
-            if lens is None:  # lights_gls_*: the lamp shaders start the opacity at 1 (GlassMaxOpacity)
-                floor = cap
-            m.kind = "lens"
-            m.lens = cr.Lens(floor=float(floor), cap=cap, tint=1.0)
-            if t.startswith("detail_glass"):  # a filter (research/forza-lenses-re.md)
-                m.lens = cr.Lens(technique=t, settings=self.glass_settings)
-            if t in UNTEXTURED_GLASS:
-                m.texture = None
-            m.scale = float(own.get("PaintScale", scale)) * (max(colour) if lens is not None and max(colour) else 1.0)
-            m.shading = cr.Shading(1.0, 0.06, 0.3, 1.0, 2.0 * FORZA_SPECULAR * 4, 200.0, True)
-            m.emissive = lens is None
-            m.program = "forza_lens"
-            return m
+        if t in FORZA_LAMP_DEFAULTS:
+            return self._make_forza_lamp(tech, t, tex)
         gloss = fm.gloss_params(settings, tech)
         if sm.role == fm.PAINT:
             # The built car's palette entry through DSF's paint program, as ours: the shared
@@ -338,12 +1210,9 @@ class _Materials:
         if wheel:
             m.scale = fm.wheel_paint_scale(tech, settings)
         elif sm.role in (fm.TRIM, fm.TEXTURED) and sm.family != fm.LIGHTS:
-            m.scale = fm.texel_scale(settings, tech, fm4=dsf_materials.fm4_car(self.atlases.raw.car_dir))
+            m.scale = fm.texel_scale(settings, tech, fm4=self.fm4)
         if sm.family == fm.LIGHTS:
-            m.shading = LAMP_SHADING
-            m.emissive = True
-            m.program = "forza_lamp"
-            return m
+            return self._make_forza_lamp(tech, t, tex)
         m.shading = _gloss_shading(gloss)
         m.alpha_test = t in fm.ALPHA_TESTED
         if self.paint_trims and t in fm.PAINT_TECHNIQUES and tex is not None and swatch is None:
@@ -393,26 +1262,55 @@ def _placement(placement: dict):
     return forza2dsf.Placement(float(placement["dy"]), float(placement["dz"]))
 
 
+def _build_body_lamp_table(out: list, materials: list[cr.Material]) -> tuple[list[np.ndarray], list[cr.LampInfo]]:
+    lamp_infos: list[cr.LampInfo] = []
+    lamp_of: dict[tuple[int, int], int] = {}
+    lamp: list[np.ndarray] = []
+    for pos, *_rest, m, _tag, lamp_type in out:
+        idx = np.full(len(pos), -1, np.int32)
+        if lamp_type is not None and materials[m].emissive:
+            for key in {tuple(int(v) for v in row) for row in lamp_type if row[0]}:
+                if key not in lamp_of:
+                    lamp_of[key] = len(lamp_infos)
+                    lamp_infos.append(cr.LampInfo(key[0], key[1]))
+                idx[(lamp_type[:, 0] == key[0]) & (lamp_type[:, 1] == key[1])] = lamp_of[key]
+        lamp.append(idx)
+    return lamp, lamp_infos
+
+
 def body_scene(
-    folder: Path, media: str, placement: dict, lod: int, paint: cr.Paint, hubs=None, daytime_heads: bool = True
+    folder: Path,
+    media: str,
+    placement: dict,
+    lod: int,
+    paint: cr.Paint,
+    hubs=None,
+    daytime_heads: bool = True,
+    *,
+    plan_lamps: bool = True,
 ) -> ForzaScene:
     """The reference scene of the main carbin's vanilla body at `lod`, with the wheel
     model on `hubs` ([(position, quaternion)] where the built car's wheels stand; None:
-    no wheels). Lamps light as the converter's lamp plan types them (lights.LampPlan:
-    function, side, colour), head lamps as 0x1D with `daytime_heads` (the built car has
-    such lamps), else 0x01; how much each texel glows is Forza's alpha."""
+    no wheels). Every lamp, lens, cover, and reflector uses Forza's exact decoded race
+    pixel shaders (`ForzaLampSpec`). When `plan_lamps=True` (default, for `render_compare`),
+    also attaches DSF LampPlan entries for `day_lit`; set `plan_lamps=False` when driving
+    the scene purely via `ForzaLampState` (`dsff lamp_audit`)."""
     from dsfforza.convert import forza2dsf, lights
     from dsfforza.convert import forza_materials as fm
 
     car = load_car(Path(folder), media)
     place = _placement(placement)
-    mats = _Materials(Path(folder), paint)
-    plan = lights.LampPlan.build(
-        car.body,
-        place,
-        float(placement.get("host_axle_mid", 0.0)),
-        texel=lights.texel_sampler(fm.AtlasCache(Path(folder))),
-        fh1=car.game == "FH1",  # as the converter plans it (forza2dsf.conversion)
+    mats = _Materials(Path(folder), paint, fm4=car.game == "FM4")
+    plan = (
+        lights.LampPlan.build(
+            car.body,
+            place,
+            float(placement.get("host_axle_mid", 0.0)),
+            texel=lights.texel_sampler(fm.AtlasCache(Path(folder))),
+            fh1=car.game == "FH1",  # as the converter plans it (forza2dsf.conversion)
+        )
+        if plan_lamps
+        else None
     )
     names = [s.name for s in car.body]
     parts, origins, origin_index = [], [], {}
@@ -428,12 +1326,14 @@ def body_scene(
             pos, nrm, uv, ao = _triangles(section, sub, place.point, place.normal)
             if not len(pos):
                 continue
-            lamp_type = np.zeros((len(pos), 2), np.int32)  # (type byte, colour byte) per triangle
-            for k in range(len(pos)):
-                lamp = plan.lamps.get(plan.tri_lamp.get((id(sub), k)))
-                if lamp is not None:
-                    t = lights.HEAD_DAYTIME if lamp.function == lights.HEAD and daytime_heads else lamp.type
-                    lamp_type[k] = (t, lamp.colour)
+            lamp_type = None
+            if plan is not None:
+                lamp_type = np.zeros((len(pos), 2), np.int32)  # (type byte, colour byte) per triangle
+                for k in range(len(pos)):
+                    lp = plan.lamps.get(plan.tri_lamp.get((id(sub), k)))
+                    if lp is not None:
+                        t = lights.HEAD_DAYTIME if lp.function == lights.HEAD and daytime_heads else lp.type
+                        lamp_type[k] = (t, lp.colour)
             parts.append((pos, nrm, uv, ao, m, section.name, sub.material, role, family, lamp_type))
     if not parts:
         raise ValueError(f"{media}: no body triangles at LOD {lod}")
@@ -454,17 +1354,7 @@ def body_scene(
                 origins.append(Origin(sname, tech, region, function, role))
             tag[sel] = origin_index[key]
         out.append((pos, nrm, uv, ao, m, tag, lamp_type))
-    lamp_infos, lamp_of = [], {}
-    lamp = []
-    for pos, *_rest, m, _tag, lamp_type in out:
-        idx = np.full(len(pos), -1, np.int32)
-        if mats.materials[m].emissive:
-            for key in {tuple(int(v) for v in row) for row in lamp_type if row[0]}:
-                if key not in lamp_of:
-                    lamp_of[key] = len(lamp_infos)
-                    lamp_infos.append(cr.LampInfo(key[0], key[1]))
-                idx[(lamp_type[:, 0] == key[0]) & (lamp_type[:, 1] == key[1])] = lamp_of[key]
-        lamp.append(idx)
+    lamp, lamp_infos = _build_body_lamp_table(out, mats.materials)
     scene = cr.Scene(
         np.concatenate([o[0] for o in out]),
         np.concatenate([o[1] for o in out]),
@@ -477,7 +1367,7 @@ def body_scene(
         lamp_infos,
         np.concatenate([o[5] for o in out]),
     )
-    fs = ForzaScene(scene, origins, lod, {"mid_z": mid_z})
+    fs = ForzaScene(scene, origins, lod, {"mid_z": mid_z, "game": car.game, "lamp_settings": mats.lamp_settings})
     if hubs:
         fs = join(fs, wheel_scene(car, folder, placement, lod, paint, hubs))
     return fs
