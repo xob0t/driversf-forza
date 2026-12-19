@@ -308,15 +308,102 @@ first direct overlap spans 2702.784 to 5690.656. Both Throttle curves
 reach unity at full load. These observations explain the zero gain at
 rest and supply the fade points without a guessed idle sound.
 
+### Motor level (confirmed-static and offline checks)
+
+FM4 updates the harmonic engine at `0x822f6458` and the motor separately
+at `0x822f6480`. ET `GlobalCarVolume` lives at +0x1f60
+(`0x82a7e4a8..cc`). The harmonic update evaluates it at
+`0x82337080..84`, multiplies the result by +0x3130 and uses that
+product in its volume call at `0x82337a40..5c`. Applying this curve to
+the motor would zero every recording on the three motor-only sources.
+
+Trace the electric call's f1 backwards instead. At `0x82374ee4..f0`
+the event's virtual +0x50 receives f1 unchanged. This is before the
+position, Throttle, ElectricRPM, GasolineEngineState and 3dpandist
+updates. The caller `0x82353a10` builds the gain as follows.
+
+- `0x82353a50..b14` selects virtual +0x150 or +0x158 by record +0x209
+  and multiplies by the listener entry at word index
+  `0xee8 + 0x108 * mode + view`. The CMT parser at `0x82a77ce4`,
+  `0x82a77e04` and `0x82a7833c..88` fills that entry from
+  `Listener/.../OtherVolumes.ElectricMotorVolume`. This field varies
+  with the view. The CT200h's Basic Front, Follow and Cockpit entries
+  are 0.6, 0.4 and 0.9. The CR-Z omits this attribute in both the
+  pack and disc CMT. The listener constructor at `0x82a838b0..c8`
+  starts at +0x39b0 with stride 0x420. It initializes the four
+  motor entries at +0x1d0 + 0x20 within each listener to 0.8
+  (`0x82a76344..68`, `0x82a763d0`, `0x82a763fc`).
+- `0x82353b18..54` multiplies by virtual +0x174 and, when record +0x204
+  differs from -1, a further +0x24 mix scalar. `0x82353b7c..98` finally
+  multiplies by ET `ElectricMotorVolume`. No harmonic curve enters this
+  chain. The converter uses the car and recording gains before the
+  listener mix. DSF owns the camera and bus offsets for both engines.
+  The separate ET `EngineVolume` field at +0x4330 is written at
+  `0x82a7e324`. Neither this motor path nor the traced harmonic volume
+  call reads it. We do not divide by that value.
+
+The FEV also sets **per-recording gain**. At 0x66b the property count
+is six. Six 70-byte records end just before the definition count at
+0x813. The float at +16 in each record is a linear gain. Converting
+to dB yields exactly -8, -9, 0, -2, -5 and -12 to float precision.
+The u32 after each length-prefixed SoundDef name indexes these records.
+The subsequent single wave has weight 100 and its own FSB index.
+Reading the property by FSB order would assign the wrong gain.
+
+| Recording RPM | 3500 | 5500 | 9500 | 12500 |
+|---|---:|---:|---:|---:|
+| Direct property | 0 | 1 | 2 | 3 |
+| Direct dB | -8 | -9 | 0 | -2 |
+| Wet property | 4 | 5 | 2 | 3 |
+| Wet dB | -5 | -12 | 0 | -2 |
+
+The master and event fields at 0x161 and 0x1dd, instance +38 and
+Throttle endpoints at 0x3cf and 0x581 are unity in both projects.
+The converter checks these along with the counts and references.
+The RPM gains remain in the layer curves so each is applied once.
+
+The output reference before the layer fade is decoded source RMS
+at 32 kHz times ET motor level times definition gain. For a hybrid
+this signal shares the exact dB offset already used to transfer its
+petrol mix into the DSF bank. That common offset cancels in their
+ratio. For a motor-only source the reference is the FEV signal
+relative to PCM full scale. There is no petrol track to match, and
+DSF 250 supplies no recorded reference. This preserves the authored
+signal without using the unrelated donor petrol level.
+
+Use the signed 16-bit range for each recording, measure RMS again
+after IMA, and subtract that dB value from the target. Apply DSF's
+0 dB voice ceiling and subtract the Player Exterior parent gain before
+quantizing the Sound value to tenths of a dB. The volume RTPCs on
+the RPM layers are already neutralized by `retune`. Assign the same
+Sound value to all copies so the DSF interior and traffic offsets stay
+intact. This specifies the pre-bus conversion. Absolute loudness at the
+listener across the two games remains unmeasured.
+
+Across the 122 templates each set's exterior parents span -5..0 dB.
+Walking every RPM Sound and its parents found no node-level volume
+RTPCs. All volume RTPCs in the associated layers use `vehicle_rpm`.
+In the earlier build, template 179 attenuated direct motor recordings
+by another 1 dB and the CT200h and CR-Z motor paths missed their
+respective +12.65 and +5.34 dB petrol offsets.
+
 ### Conversion to DSF
 
 The converter requires the original ET, a positive motor level, and either
 three explicitly disabled HT groups or three usable groups whose first
 audible loops all start above idle. FM4 also requires the config check.
-FH1's traffic Leaf has config 3 and lacks a stock motor row. For FH1 we
-accept only all three disabled groups plus explicit zero idle and zero
-cylinders. Its ET and the shared recordings agree with the FM4 electric
-source. This is a source selection rule for the port. FH1 traffic
+FH1 also checks the dynamics config against 5. The virtual +0x44c
+result becomes `config > 5` at +0x113 (`0x824d690c..693c`).
+`0x82bd2f2c..30` passes this byte to `0x82bcb4e8` where zero skips
+the event lookup at `0x82bcb50c`. The traffic Leaf's config 3 and
+absence of a stock motor row give no evidence for the event firing
+there. For FH1 we
+require the FM4 motor-only tuning shared by the Volt, Leaf and Roadster.
+All three groups must be explicitly disabled, with zero cylinders,
+0..13999 audio RPM, motor level 0.35 and all ten `GlobalCarVolume`
+coefficients and knots zero. The FH1 and FM4 Leaf ETs differ only in
+`ShiftVolumeScalar` and a comment, and the motor FSBs are identical.
+This transfers the confirmed FM4 source selection to the port. FH1 traffic
 playback has not been confirmed. The FH1 Prius has a usable traffic
 exhaust and two disabled groups, so it keeps its existing conversion.
 
@@ -345,12 +432,15 @@ recordings. Like 250, motor-only ports clear throttle and backfire
 event references. They replace every template RPM voice and remove its
 media. The template's gear events and shared HUD tone switch remain.
 `FUN_00552920` accepts zero at +94 (see “VSVH”). The converter allows
-zero idle only with the separate motor.
+zero idle only with the separate motor. The archive lint checks for
+all four motor references in both sets with pitch curves ending at
+16000. A structure comparison checks the original template against
+the retuned bank before adding motor children. A second comparison
+checks the expanded bank across the final ID remap.
 
 Each RPM layer gets four motor voices sharing the same four recordings
 per set. B carries the direct recordings so AI can hear them. A adds
-the wet layer. Preserve the relative PCM levels and apply the ET scalar
-as Sound volume. Use linear gain points and DSF's sine in / reciprocal
+the wet layer. Use linear gain points and DSF's sine in / reciprocal
 out over the event's overlaps. Pitch uses the existing logarithmic rule
 and ±4800 cent bound with shared knots across overlapping motor and
 petrol voices, including the serialized float32 fade boundaries. Motor
