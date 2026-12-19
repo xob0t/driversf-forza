@@ -416,6 +416,105 @@ const uint32_t kSPOL = 0x4C4F5053;
 const uint32_t kSSLP = 0x504C5353;
 const uint32_t kFNTD = 0x44544E46;
 
+// Vehicle roots v4 opt into archive.vehicle_buffer_v1. Only this outer header
+// changes: older readers reject it before publishing the table. See
+// research/spool-limits.md, "Shared spool read buffer".
+constexpr uint32_t kStockRead = 0x280000;  // 008FC92B
+constexpr uint32_t kSector = 0x800;        // 00857665
+constexpr uint32_t kVehicleRoot = 4;
+alignas(4096) uint8_t g_vehicle_buffer[0x400000];  // v1 capacity, one shared BSS block
+bool g_buffer_installed = false;
+char g_vehicle_archive[MAX_PATH] = {};  // optional staged merged root, never installed over stock
+HANDLE g_staged_file = INVALID_HANDLE_VALUE;
+Reader* g_staged_reader = nullptr;
+uint32_t g_staged_size = 0;
+volatile LONG g_vehicle_open_thread = 0;
+bool vehicle_buffer_ready();
+
+// Validate before using the game's 32-bit arithmetic. name_len + 3 is
+// truncated to a byte in 008FB720. Reject wraps and masked shift counts.
+bool stored_span(const Entry& e, uint64_t file_size)
+{
+    if (e.name_len > 252 || e.align_log2 > 31) return false;
+    uint64_t mask = (1ull << e.align_log2) - 1;
+    uint64_t span = ((uint64_t)e.size + align_up(e.name_len, 4) + mask) & ~mask;
+    return e.offset + span <= file_size;
+}
+
+// A package read pads the final sector itself. Merged reads go through
+// Driver's file layer and must be sector aligned and fully backed.
+bool vehicle_table_ok(const Entry* entries, uint32_t count, uint32_t version, uint64_t file_size, bool merged)
+{
+    uint32_t largest = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const Entry& e = entries[i];
+        if (e.tag != kVEHC) continue;
+        if (!stored_span(e, file_size) || entry_span(&e) > sizeof g_vehicle_buffer) return false;
+        uint32_t read = align_up(entry_span(&e), kSector);
+        if (merged && (e.offset % kSector || (uint64_t)e.offset + read > file_size)) return false;
+        if (read > largest) largest = read;
+    }
+    return largest > kStockRead ? version == kVehicleRoot && vehicle_buffer_ready() : version == 3;
+}
+
+// SceneModelType2 alone. 00858870 already acquired the exclusive spool
+// owner and no other type-2 load can start until 008FC8B0 releases it.
+// Select once per ownership interval. Never put our address in the game's
+// heap-pointer field (it would be passed to _aligned_free).
+uint8_t* g_large_slot = nullptr;
+void __cdecl h_slot_prepare(uint8_t* slot, uint32_t size)
+{
+    g_large_slot = nullptr;
+    if (size > kStockRead && g_veh_reader && *(Reader**)(slot + 0x548) == g_veh_reader) {
+        uint32_t i = *(uint32_t*)(slot + 0x54C);
+        if (i < g_veh_reader->count && E(g_veh_reader, i)->tag == kVEHC) {
+            if (size <= sizeof g_vehicle_buffer) g_large_slot = slot;
+            return;
+        }
+    }
+    ((void(__cdecl*)(void*, uint32_t))0x008FC910)(slot, size);
+}
+
+void* __cdecl h_slot_buffer(uint8_t* slot)
+{
+    if (slot && slot == g_large_slot && slot == *(uint8_t**)0x016DA7D0) return g_vehicle_buffer;
+    return ((void*(__cdecl*)(void*))0x008FC980)(slot);
+}
+
+const Hook kBufferHooks[] = {
+    {0x00858896, (void*)h_slot_prepare, 5, {0xE8, 0x75, 0x40, 0x0A, 0x00}, true},
+    {0x008588A1, (void*)h_slot_buffer, 5, {0xE8, 0xDA, 0x40, 0x0A, 0x00}, true},
+    {0x00859109, (void*)h_slot_buffer, 5, {0xE8, 0x72, 0x38, 0x0A, 0x00}, true},
+};
+
+bool vehicle_calls_match()
+{
+    // The unmodified calls along the slot path, including release. The
+    // three replaced calls are checked separately before and after patching.
+    static const struct { uint32_t va, target; } calls[] = {
+        {0x00858874, 0x008FC870}, {0x0085888F, 0x008FB720}, {0x008588B7, 0x008FBE90},
+        {0x008590CC, 0x008FC0A0}, {0x00859117, 0x008FC650}, {0x008591D8, 0x008FC8B0},
+    };
+    for (const auto& c : calls) {
+        uint8_t code[5];
+        call_bytes(code, c.va, c.target);
+        if (!check_bytes(c.va, code, sizeof code)) return false;
+    }
+    static const uint8_t sector[] = {0xB8, 0x00, 0x08, 0x00, 0x00, 0xC3};
+    return check_bytes(0x00857665, sector, sizeof sector);
+}
+
+bool patch_vehicle_buffer()
+{
+    constexpr int n = _countof(kBufferHooks);
+    if (!vehicle_calls_match() || !hooks_match("vehicle buffer", kBufferHooks, n) ||
+        !apply_hooks("vehicle buffer", kBufferHooks, n))
+        return false;
+    dsf_log("archive: vehicle buffer %p, %#x bytes, shared by all VEHC kinds", g_vehicle_buffer,
+            (unsigned)sizeof g_vehicle_buffer);
+    return true;
+}
+
 bool pread(HANDLE h, uint32_t pos, void* buf, uint32_t n, uint32_t* got)
 {
     OVERLAPPED o = {};
@@ -436,7 +535,7 @@ Pkg* pkg_of(Reader* r, uint32_t i, uint32_t* kind)
     return &g_pkgs[k / 3];
 }
 
-// Reads one package and checks it: a CHNK (version 3, not compressed) of four
+// Reads one package and checks it: a CHNK (version 3 or 4, not compressed) of four
 // root entries, three VEHC (kinds 0, 1, 2) and a VSCT of three 28-byte records,
 // each inside the file; each VEHC a CHNK whose NONR size is noted (the slot
 // copies it into a fixed buffer). The VSCT is required: FUN_0086C5B0 looks a
@@ -460,8 +559,8 @@ bool pkg_open(Pkg* p)
     uint32_t hdr[4];
     uint32_t got = 0;
     if (!pread(p->file, 0, hdr, sizeof hdr, &got) || got != sizeof hdr || hdr[0] != kCHNK || hdr[2] != 4 ||
-        (hdr[3] & 0x7FFFFFFF) != 3 || (hdr[3] >> 31)) {
-        dsf_log("packages: %s: not a CHNK of four entries (version 3, not compressed); left out", p->path);
+        (hdr[3] != 3 && hdr[3] != kVehicleRoot)) {
+        dsf_log("packages: %s: not an uncompressed CHNK of four entries (version 3 or 4); left out", p->path);
         return false;
     }
     Entry all[4];
@@ -469,12 +568,10 @@ bool pkg_open(Pkg* p)
         dsf_log("packages: %s: entry table cut short; left out", p->path);
         return false;
     }
-    for (int k = 0; k < 4; k++) {
-        if ((uint64_t)all[k].offset + entry_span(&all[k]) > file_size) {
-            dsf_log("packages: %s: entry %d (%#x + %#x) ends past the file (%#llx bytes); left out", p->path, k,
-                    all[k].offset, entry_span(&all[k]), (unsigned long long)file_size);
-            return false;
-        }
+    if (!vehicle_table_ok(all, 3, hdr[3], file_size, false) || !stored_span(all[3], file_size)) {
+        dsf_log("packages: %s: invalid span or unsupported VEHC read for root v%u (buffer %#x); left out",
+                p->path, hdr[3], g_buffer_installed ? (unsigned)sizeof g_vehicle_buffer : kStockRead);
+        return false;
     }
     memcpy(p->e, all, sizeof p->e);
     if (all[3].tag != kVSCT || all[3].size != sizeof p->vsct ||
@@ -629,7 +726,10 @@ uint32_t pkg_read(Pkg* p, const Entry* e, void* buf, uint32_t size)
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     uint32_t got = 0;
-    bool ok = p->raw ? pread_raw(p->raw, e->offset, buf, size, &got) : pread(p->file, e->offset, buf, size, &got);
+    // The optional uncached path uses a separate, dynamically sized bounce
+    // buffer. Its allocation must never be required for a vehicle to load.
+    bool ok = p->raw && pread_raw(p->raw, e->offset, buf, size, &got);
+    if (!ok) ok = pread(p->file, e->offset, buf, size, &got);
     DWORD err = ok ? 0 : GetLastError();
     if (!ok || got < entry_span(e))
         dsf_log("packages: %u: read at %#x came short: %u of %u bytes, entry %u (error %lu)", p->id, e->offset, got,
@@ -760,6 +860,15 @@ uint32_t pkg_set_ids(Pkg* p, uint32_t kind, uint8_t* buf, uint32_t size)
 void pkg_inject(Reader* r)
 {
     if (!g_pkg_count) return;
+    if (!vehicle_buffer_ready()) {
+        for (uint32_t j = 0; j < g_pkg_count; j++)
+            for (const Entry& e : g_pkgs[j].e)
+                if (entry_span(&e) > kStockRead) {
+                    dsf_log("packages: vehicle buffer hooks changed after preflight; no car packages");
+                    g_pkg_failed = true;
+                    return;
+                }
+    }
     uint32_t base = r->count;
     uint32_t count = base + 3 * g_pkg_count;
     if (count > g_max_entries || (count > kInline && !ext_ensure(r, count, r->ptr_count))) {
@@ -1937,6 +2046,7 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
     const bool is_gui = !is_veh && gui_virtual_count() && name_ends_with_ci(name, "gui.sp") && !redirect_of(name);
     if (is_veh) {
         g_veh_reader = r;
+        g_staged_reader = nullptr;
         g_pkg_first = 0;
         g_ssic_active = false;
         g_ssic_checked = false;
@@ -1945,12 +2055,14 @@ uint32_t __fastcall h_spool_open(Reader* r, void*, const char* name, int async, 
         g_ssic_drsp4_ok = false;
         g_ssic_idx = UINT32_MAX;
         resolve_game_path(name, g_veh_path, sizeof g_veh_path);
+        if (g_vehicle_archive[0]) InterlockedExchange(&g_vehicle_open_thread, (LONG)GetCurrentThreadId());
     } else if (is_gui) {
         gui_slot_acquire(r);
     }
     uint32_t ok = reader_open(r, nullptr, name, async, flag);
     if (is_veh) {
-        if (!(ok & 0xFF)) g_veh_reader = nullptr;
+        InterlockedExchange(&g_vehicle_open_thread, 0);
+        if (!(ok & 0xFF)) g_staged_reader = g_veh_reader = nullptr;
         dsf_log("packages: vehicle archive '%s' opens in reader %p (%s)", name, r, (ok & 0xFF) ? "ok" : "failed");
     } else if (is_gui) {
         if (!(ok & 0xFF)) gui_slot_release(r);
@@ -2169,6 +2281,7 @@ void __fastcall h_close(Reader* r, void*)
     r->count = 0;
     r->ptr_count = 0;
     if (r == g_veh_reader) {
+        g_staged_reader = g_veh_reader = nullptr;
         g_pkg_first = 0;
         g_ssic_active = false;
         g_ssic_checked = false;
@@ -2282,7 +2395,19 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
     Entry* e = E(r, i);
     uint32_t size = align_up(entry_span(e), sector);
     uint32_t kind = 0;
-    if (Pkg* p = pkg_of(r, i, &kind)) {
+    Pkg* p = pkg_of(r, i, &kind);
+    if (e->tag == kVEHC && size > kStockRead) {
+        // Last gate before either file_read or a package read can write.
+        if (size > sizeof g_vehicle_buffer || buf != g_vehicle_buffer || !vehicle_buffer_ready() ||
+            r != g_veh_reader || (r != g_staged_reader && !p) ||
+            _ReturnAddress() != (void*)(uintptr_t)kSlotReadReturn) {
+            dsf_log("archive: refused VEHC %u read %#x into %p", i, size, buf);
+            return nullptr;
+        }
+        if (g_read_log)
+            dsf_log("archive: %s VEHC %u read %#x into vehicle buffer %p", p ? "package" : "merged", i, size, buf);
+    }
+    if (p) {
         // Whole: this is the only path to an entry's bytes (seek and chain
         // read are called only from the reader's own functions, which this
         // module replaces), so the ID written here is the one the slot parses.
@@ -2407,7 +2532,9 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         if (chain_busy(r, nullptr)) return 1;
         int version = header_version(g_hdr);
         uint32_t count = *(uint32_t*)(g_hdr + 8);
-        bool valid = *(uint32_t*)g_hdr == kCHNK && version == 3;
+        bool staged = r == g_staged_reader && r == g_veh_reader;
+        bool valid = *(uint32_t*)g_hdr == kCHNK &&
+                     (staged ? *(uint32_t*)(g_hdr + 12) == kVehicleRoot && vehicle_buffer_ready() : version == 3);
         if (valid && count > kInline && (count > g_max_entries || !ext_ensure(r, count, r->ptr_count))) {
             dsf_log("archive: reader %p: CHNK with %u entries refused (max_entries %u)", r, count, g_max_entries);
             valid = false;
@@ -2419,7 +2546,7 @@ uint32_t __fastcall h_poll(Reader* r, void*)
             r->ok = 0;
             break;
         }
-        r->flag5614 = (uint8_t)(((uint32_t)version >> 31) & 1);
+        r->flag5614 = 0;  // only exact, uncompressed root versions pass
         uint32_t need = (count * 16 + 0x80F) & 0xFFFFF800;
         if (count <= kInline) {
             ext_drop(r);
@@ -2463,6 +2590,23 @@ uint32_t __fastcall h_poll(Reader* r, void*)
     }
     case 3: {
         if (chain_busy(r, nullptr)) return 1;
+        const uint8_t* header = g_big_hdr_owner == r && r->count > kInline ? g_big_hdr : g_hdr;
+        const Entry* entries = (const Entry*)(header + 16);
+        // Validate the bytes the game actually received, before publishing any
+        // root index. Ordinary archives don't need an extra file open.
+        if (r == g_veh_reader || (r->mode == 1 && r->count && entries[0].tag == kVEHC)) {
+            uint32_t version = r == g_staged_reader ? kVehicleRoot : 3;
+            if (*(const uint32_t*)header != kCHNK || *(const uint32_t*)(header + 12) != version ||
+                *(const uint32_t*)(header + 8) != r->count ||
+                !vehicle_table_ok(entries, r->count, version, r == g_staged_reader ? g_staged_size : UINT32_MAX, true)) {
+                dsf_log("archive: invalid or unsupported VEHC table; refusing vehicle root");
+                g_big_hdr_owner = nullptr;
+                *g_busy = nullptr;
+                result = 0;
+                r->count = r->ptr_count = r->state = r->ok = 0;
+                break;
+            }
+        }
         if (g_big_hdr_owner == r && r->count > kInline) {
             put_entries(r, (const Entry*)(g_big_hdr + 16), r->count);
         } else {
@@ -2474,7 +2618,7 @@ uint32_t __fastcall h_poll(Reader* r, void*)
         result = 0;
         r->ok = 1;
         if (r == g_veh_reader) {
-            ssic_prepare(r);
+            if (g_pkg_count || g_gui_open_hooked) ssic_prepare(r);
             pkg_inject(r);
         } else if (gui_slot_of(r)) {
             gui_inject(r);
@@ -2626,6 +2770,24 @@ const Site kSites[] = {
     {0x008FC0A0, (void*)h_poll, {0x83, 0xEC, 0x1C, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x10, 0x56, 0x00, 0x00}, 13, "async open"},
     {0x008FC400, (void*)h_load_mem, {0x83, 0xEC, 0x18, 0x53, 0x8B, 0x5C, 0x24, 0x20, 0x81, 0x3B, 0x43, 0x48, 0x4E, 0x4B}, 14, "open in memory"},
 };
+
+// A later plugin can replace a call after our DllMain. Do not publish a
+// v4 table or dispatch a large read if our type-2 or reader hooks are gone.
+bool vehicle_buffer_ready()
+{
+    if (!g_buffer_installed || !vehicle_calls_match()) return false;
+    uint8_t code[5];
+    for (const Hook& hook : kBufferHooks) {
+        call_bytes(code, hook.va, (uint32_t)hook.target);
+        if (!bytes_equal(hook.va, code, sizeof code)) return false;
+    }
+    for (const Site& site : kSites) {
+        call_bytes(code, site.va, (uint32_t)site.target);
+        code[0] = 0xE9;
+        if (!bytes_equal(site.va, code, sizeof code)) return false;
+    }
+    return true;
+}
 
 // ---- spoolable item UID lists ([archive] spool_lists) -----------------------
 // A spool package's SSIC/SPOL (u32 count, count x u64 item UID) is copied into
@@ -3137,7 +3299,7 @@ uint32_t slots_expected()
         g_archive_kind0 = 0;
         if (slash) {
             strcpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - path), "Install\\dngvehicles.sp");
-            g_archive_kind0 = archive_kind0_slots(path);
+            g_archive_kind0 = archive_kind0_slots(g_vehicle_archive[0] ? g_vehicle_archive : path);
         }
         if (g_archive_kind0 != (int)kVanillaVehicleSlots)
             dsf_log("slots: the vehicle archive's SSLP has %d kind-0 slots (0: unreadable), not 35; the raise "
@@ -3279,10 +3441,66 @@ static const char* redirect_of(const char* name)
     return nullptr;
 }
 
+// Pin the file we checked with FILE_SHARE_READ, as for car.sp. ReOpenFile
+// below obtains an independent overlapped handle to this exact file.
+static bool stage_vehicle_archive(const char* path)
+{
+    if (!vehicle_buffer_ready()) return false;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size = {};
+    uint32_t hdr[4] = {};
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart <= 0xFFFFF800LL &&
+              (size.QuadPart < 0x80000000LL || *(uint8_t*)0x0085A9B2 == 0xEB) &&
+              file_read_at(f, 0, hdr, sizeof hdr) && hdr[0] == kCHNK && hdr[3] == kVehicleRoot &&
+              hdr[2] && hdr[2] <= g_max_entries && hdr[1] == size.QuadPart;
+    if (ok) {
+        uint32_t bytes = hdr[2] * sizeof(Entry);
+        Entry* table = (Entry*)HeapAlloc(GetProcessHeap(), 0, bytes);
+        ok = table && file_read_at(f, sizeof hdr, table, bytes) &&
+             vehicle_table_ok(table, hdr[2], hdr[3], hdr[1], true);
+        if (table) HeapFree(GetProcessHeap(), 0, table);
+    }
+    if (!ok) {
+        CloseHandle(f);
+        return false;
+    }
+    strcpy_s(g_vehicle_archive, path);
+    g_staged_file = f;
+    g_staged_size = hdr[1];
+    return true;
+}
+
+static void drop_vehicle_archive()
+{
+    CloseHandle(g_staged_file);
+    g_staged_file = INVALID_HANDLE_VALUE;
+    g_vehicle_archive[0] = 0;
+    g_staged_size = 0;
+}
+
 static HANDLE WINAPI h_create_file(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition,
                                    DWORD flags, HANDLE templ)
 {
     const char* to = redirect_of(name);
+    if (!to && name && g_staged_file != INVALID_HANDLE_VALUE && (DWORD)g_vehicle_open_thread == GetCurrentThreadId() &&
+        g_veh_reader && access == GENERIC_READ && disposition == OPEN_EXISTING) {
+        char key[MAX_PATH];
+        redirect_key(name, key, sizeof key);
+        if (strcmp(key, "install\\dngvehicles.sp") == 0) {
+            // 0085AC0F supplies FILE_ATTRIBUTE_NORMAL in addition to both
+            // I/O flags. ReOpenFile accepts flags only.
+            HANDLE h = vehicle_buffer_ready() ? ReOpenFile(g_staged_file, access, share, flags & ~FILE_ATTRIBUTE_NORMAL)
+                                              : INVALID_HANDLE_VALUE;
+            if (h != INVALID_HANDLE_VALUE) {
+                g_staged_reader = g_veh_reader;
+                strcpy_s(g_veh_path, g_vehicle_archive);
+                dsf_log("archive: %s opened as %s (vehicle root v4)", name, g_veh_path);
+                return h;
+            }
+            dsf_log("archive: staged vehicle archive unavailable; using %s", name);
+        }
+    }
     if (to) {
         HANDLE h = CreateFileA(to, access, share, sa, disposition, flags, templ);
         if (h != INVALID_HANDLE_VALUE) {
@@ -3309,8 +3527,9 @@ static bool patch_redirect_site()
     return true;
 }
 
-// [archive] redirect_list, relative to the game folder; patched only when it lists a file.
-static void patch_redirects()
+// Never expose v4 through the legacy redirect list. A plugin that lacks
+// this feature (or fails to install it) must still open the stock archive.
+static void patch_redirects(bool packages)
 {
     char base[MAX_PATH];
     DWORD n = GetModuleFileNameA(nullptr, base, MAX_PATH);
@@ -3318,9 +3537,32 @@ static void patch_redirects()
     char* slash = strrchr(base, '\\');
     if (slash) slash[1] = 0;
     char rel[MAX_PATH], list[MAX_PATH];
-    cfg_str("archive", "redirect_list", "dsfcars\\generated\\redirect.txt", rel, sizeof rel);
-    _snprintf_s(list, sizeof list, _TRUNCATE, "%s%s", base, rel);
-    if (pkg_load_redirects(base, list)) patch_redirect_site();
+    if (packages) {
+        cfg_str("archive", "redirect_list", "dsfcars\\generated\\redirect.txt", rel, sizeof rel);
+        _snprintf_s(list, sizeof list, _TRUNCATE, "%s%s", base, rel);
+        pkg_load_redirects(base, list);
+    } else {
+        redirect_key(base, g_redirect_base, sizeof g_redirect_base);
+    }
+    cfg_str("archive", "vehicle_archive", "", rel, sizeof rel);
+    bool added_open = false;
+    if (rel[0]) {
+        char path[MAX_PATH];
+        if (_snprintf_s(path, sizeof path, _TRUNCATE, "%s%s", base, rel) < 0 ||
+            redirect_of("Install\\dngvehicles.sp") || !stage_vehicle_archive(path)) {
+            dsf_log("archive: vehicle_archive '%s' failed preflight or conflicts with a redirect; left out", rel);
+        } else if (!g_pkg_sites && !g_gui_open_hooked) {
+            added_open = patch_call(0x005A13C4, (void*)h_spool_open, kOpenExpect);
+            if (!added_open) {
+                dsf_log("archive: spool open unavailable; vehicle_archive left out");
+                drop_vehicle_archive();
+            }
+        }
+    }
+    if (!g_redirect_count && !g_vehicle_archive[0]) return;
+    if (patch_redirect_site()) return;
+    if (added_open) patch_bytes(0x005A13C4, kOpenExpect, sizeof kOpenExpect);
+    if (g_vehicle_archive[0]) drop_vehicle_archive();
 }
 
 void mod_archive_init()
@@ -3335,13 +3577,15 @@ void mod_archive_init()
     g_read_uncached = cfg_bool("archive", "read_uncached", false);
     g_async_reads = cfg_bool("archive", "async_reads", true);
     bool readers = patch_readers();
+    g_buffer_installed = readers && patch_vehicle_buffer();
+    if (!g_buffer_installed) dsf_log("archive: vehicle buffer unavailable; v4 vehicle roots disabled");
     if (cfg_bool("archive", "spool_lists", true)) patch_spool_lists();
-    if (cfg_bool("archive", "packages", false)) {
+    bool packages = cfg_bool("archive", "packages", false);
+    if (packages) {
         if (readers)
             patch_packages();
         else
             dsf_log("packages: need the reader patches; no car packages");
-        patch_redirects();
     }
     if (cfg_bool("archive", "open_log", false)) patch_open_log();
     if (g_read_log) patch_frame_log();
@@ -3406,6 +3650,7 @@ void mod_archive_init()
         else
             dsf_log("archive: 0085A9AE file seek is not the vanilla code; archives must stay below 2 GiB");
     }
+    patch_redirects(packages);  // vehicle_archive also needs the large-file decision
 }
 
 // ---- what Lua is told (shared.h; mod_garage's magic query) ------------------
@@ -3616,6 +3861,194 @@ void st_set_ids()
     ST_CHECK(*(uint32_t*)(buf2 + 0x50 + 0x90) == 1);
     *(uint32_t*)(buf2 + 0x50 + 0x90) = 3;
     ST_CHECK(pkg_set_ids(&q, 0, buf2, size) == 4 && *(uint32_t*)(buf2 + 0x50 + 0x90) == 702);
+}
+
+// Run the mapped 1.04 type-2 initiation code with real ownership and the
+// hooked CHNK reader. Stand in only for the game file layer.
+int __cdecl st_seek(int file, int pos)
+{
+    return (int)SetFilePointer((HANDLE)file, pos, nullptr, FILE_BEGIN);
+}
+
+void __cdecl st_read(int file, void* buf, uint32_t size)
+{
+    DWORD got = 0;
+    ST_CHECK(ReadFile((HANDLE)file, buf, size, &got, nullptr) && got == size);
+}
+
+void st_slot_reads(Reader* r)
+{
+    uint8_t seek[5], read[5];
+    memcpy(seek, (void*)file_seek, 5);
+    memcpy(read, (void*)file_read, 5);
+    ST_CHECK(patch_jmp((uint32_t)file_seek, (void*)st_seek));
+    ST_CHECK(patch_jmp((uint32_t)file_read, (void*)st_read));
+    // The offline image lacks imports and singletons. Provide the real
+    // critical section calls and bypass the lazy init in sector_size().
+    auto cs = (CRITICAL_SECTION*)0x016DA7DC;
+    InitializeCriticalSection(cs);
+    uintptr_t* imports[] = {(uintptr_t*)0xDC9200, (uintptr_t*)0xDC91FC, (uintptr_t*)0x143D1C4, (uintptr_t*)0xFE7228};
+    uintptr_t saved[4];
+    for (int i = 0; i < 4; i++) saved[i] = *imports[i];
+    *imports[0] = (uintptr_t)EnterCriticalSection;
+    *imports[1] = (uintptr_t)LeaveCriticalSection;
+    *imports[2] = *imports[3] = 1;
+    ST_CHECK(!h_read_entry(r, nullptr, 2, (void*)0x0145A7D0, 0));
+    r->mode = 1;
+    r->file = (int)g_staged_file;
+    uint8_t slot[0x570] = {};
+    *(Reader**)(slot + 0x548) = r;
+    bool async = g_async_reads;
+    for (uint32_t j = 0; j < 6; j++) {
+        uint32_t k = j % 3;
+        uint32_t i = j < 3 ? k : g_pkg_first + k;
+        *(uint32_t*)(slot + 0x54C) = i;
+        g_async_reads = k != 1;
+        uint32_t n = h_read_size(r, nullptr, i, 0);
+        ST_CHECK(n > kStockRead && n <= sizeof g_vehicle_buffer);
+        g_vehicle_buffer[n - 1] = 0;
+        ((void(__fastcall*)(void*, void*))0x00858870)(slot, nullptr);
+        ST_CHECK(*(uint32_t*)(slot + 0x544) == 2 && *(void**)0x016DA7D0 == slot && !*(void**)0x016DA7D4);
+        ST_CHECK(pkg_settle(r, true, "vehicle buffer test"));
+        ST_CHECK(h_slot_buffer(slot) == g_vehicle_buffer && g_vehicle_buffer[n - 1] == 0x51 + k);
+        ST_CHECK(*(uint32_t*)g_vehicle_buffer == kCHNK);
+        ST_CHECK(*(uint32_t*)(g_vehicle_buffer + 0x50 + 0x90) == (j == 3 ? 731 : 1));
+        ((void(__cdecl*)(void*))0x008FC8B0)(slot);
+        ST_CHECK(!*(void**)0x016DA7D0 && !*(void**)0x016DA7D4);
+    }
+    // Reacquiring the same slot for an ordinary read must switch it back.
+    ST_CHECK(((bool(__cdecl*)(void*))0x008FC870)(slot));
+    h_slot_prepare(slot, kStockRead);
+    ST_CHECK(h_slot_buffer(slot) == (void*)0x0145A7D0);
+    ((void(__cdecl*)(void*))0x008FC8B0)(slot);
+    g_async_reads = async;
+    for (int i = 0; i < 4; i++) *imports[i] = saved[i];
+    DeleteCriticalSection(cs);
+    patch_bytes((uint32_t)file_seek, seek, 5);
+    patch_bytes((uint32_t)file_read, read, 5);
+}
+
+void st_vehicle_buffer(const char* dir)
+{
+    int before = g_st_fail;
+    ST_CHECK(vehicle_buffer_ready() && (uintptr_t)g_vehicle_buffer % 4096 == 0);
+    ST_CHECK(((uint32_t(__cdecl*)())0x008FC860)() == kStockRead);  // type 1
+    ST_CHECK(*(uint32_t*)0x008FC92D == kStockRead && *(uint32_t*)0x008FC9A4 == 0x0145A7D0);
+    undo_hooks(kBufferHooks, _countof(kBufferHooks));
+    *(uint8_t*)0x0085910A ^= 1;
+    ST_CHECK(!patch_vehicle_buffer() && !vehicle_buffer_ready());
+    ST_CHECK(bytes_equal(0x00858896, kBufferHooks[0].old, 5) && bytes_equal(0x008588A1, kBufferHooks[1].old, 5));
+    *(uint8_t*)0x0085910A ^= 1;
+    ST_CHECK(patch_vehicle_buffer());
+    *(uint8_t*)0x008591D9 ^= 1;  // another module changed the release after init
+    ST_CHECK(!vehicle_buffer_ready());
+    *(uint8_t*)0x008591D9 ^= 1;
+    ST_CHECK(vehicle_buffer_ready());
+    Entry e = {kVEHC, 0, 1, 4, 12, 0, kStockRead - 4};
+    ST_CHECK(vehicle_table_ok(&e, 1, 3, kStockRead, true));
+    ST_CHECK(!vehicle_table_ok(&e, 1, 4, kStockRead, true));
+    e.size++;
+    ST_CHECK(!vehicle_table_ok(&e, 1, 3, UINT32_MAX, true));
+    ST_CHECK(vehicle_table_ok(&e, 1, 4, kStockRead + 4096, true));
+    ST_CHECK(!vehicle_table_ok(&e, 1, 4, kStockRead + 4095, true));
+    e.align_log2 = 4;
+    ST_CHECK(vehicle_table_ok(&e, 1, 4, kStockRead + 16, false));
+    ST_CHECK(!vehicle_table_ok(&e, 1, 4, kStockRead + 16, true));
+    e.size = sizeof g_vehicle_buffer - 3;  // name crosses 4 MiB
+    ST_CHECK(!vehicle_table_ok(&e, 1, 4, UINT32_MAX, true));
+    e.size = UINT32_MAX;
+    ST_CHECK(!stored_span(e, UINT32_MAX));
+    e.size = kStockRead;
+    e.name_len = 253;
+    ST_CHECK(!stored_span(e, UINT32_MAX));
+    e.name_len = 4;
+    e.align_log2 = 32;
+    ST_CHECK(!stored_span(e, UINT32_MAX));
+
+    // One file usable as either root. Mark the last byte of each rounded
+    // transfer, including 4 MiB exactly, and check the kind-0 ID rewrite.
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof path, _TRUNCATE, "%sbuffer.sp", dir);
+    FILE* f = nullptr;
+    ST_CHECK(!fopen_s(&f, path, "wb"));
+    if (!f) return;
+    uint32_t hdr[4] = {kCHNK, kSector, 4, 4};
+    Entry table[4] = {};
+    table[3] = {kVSCT, 0x100, 0, 0, 4, 0, 84};
+    uint8_t vehc[0x400];
+    st_vehc(vehc, 1);
+    for (int k = 0; k < 3; k++) {
+        uint32_t n = k == 2 ? sizeof g_vehicle_buffer : kStockRead + (k + 1) * kSector;
+        table[k] = {kVEHC, hdr[1], 1, 4, 11, 0, n - 4};
+        fseek(f, hdr[1], SEEK_SET);
+        fwrite(vehc, 1, sizeof vehc, f);
+        hdr[1] += n;
+        fseek(f, hdr[1] - 1, SEEK_SET);
+        fputc(0x51 + k, f);
+    }
+    rewind(f);
+    fwrite(hdr, 1, sizeof hdr, f);
+    fwrite(table, 1, sizeof table, f);
+    fclose(f);
+    Pkg pkg = {};
+    pkg.id = 731;
+    strcpy_s(pkg.path, path);
+    g_buffer_installed = false;
+    ST_CHECK(!stage_vehicle_archive(path) && !pkg_open(&pkg));
+    CloseHandle(pkg.file);
+    g_buffer_installed = true;
+    ST_CHECK(stage_vehicle_archive(path));
+    ST_CHECK(pkg_open(&pkg));
+    Reader root = {};
+    g_veh_reader = &root;
+    g_vehicle_open_thread = GetCurrentThreadId();
+    HANDLE h = h_create_file("Install\\dngvehicles.sp", GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, 0x60000080, nullptr);
+    g_vehicle_open_thread = 0;
+    ST_CHECK(h != INVALID_HANDLE_VALUE && g_staged_reader == &root);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    // Test both poll phases on the staged root and rejection on another
+    // reader. Mode 0 reports idle without needing a live game file slot.
+    *g_hdr_size = kSector;
+    ST_CHECK(file_read_at(g_staged_file, 0, g_hdr, kSector));
+    ST_CHECK(header_version(g_hdr) == -1);
+    Reader other = {};
+    other.file = root.file = -1;
+    other.state = 2;
+    ST_CHECK(h_poll(&other, nullptr) == 0 && !other.ok && !other.count);
+    // A stale v3 header on an oversized vehicle table fails before the
+    // reader publishes the indices, even with all of our hooks present.
+    g_staged_reader = nullptr;
+    *(uint32_t*)(g_hdr + 12) = 3;
+    root.state = 2;
+    ST_CHECK(h_poll(&root, nullptr) == 1 && root.state == 3);
+    ST_CHECK(h_poll(&root, nullptr) == 0 && !root.ok && !root.count);
+    g_staged_reader = &root;
+    *(uint32_t*)(g_hdr + 12) = 4;
+    root.state = 2;
+    ST_CHECK(h_poll(&root, nullptr) == 1 && root.state == 3);
+    ST_CHECK(h_poll(&root, nullptr) == 0 && root.ok && root.count == 4);
+    if (root.ok) {
+        g_pkgs = &pkg;
+        g_pkg_count = 1;
+        *(uint8_t*)0x0085910A ^= 1;
+        pkg_inject(&root);
+        ST_CHECK(g_pkg_failed && !g_pkg_first && root.count == 4);
+        *(uint8_t*)0x0085910A ^= 1;
+        g_pkg_failed = false;
+        pkg_inject(&root);
+        ST_CHECK(g_pkg_first == 4 && root.count == 7);
+        st_slot_reads(&root);
+        g_pkgs = nullptr;
+        g_pkg_count = g_pkg_first = 0;
+    }
+    g_staged_reader = g_veh_reader = nullptr;
+    CloseHandle(pkg.file);
+    if (pkg.raw) CloseHandle(pkg.raw);
+    drop_vehicle_archive();
+    g_veh_path[0] = 0;
+    DeleteFileA(path);
+    printf("archive vehicle buffer selftest: %d failures\n", g_st_fail - before);
 }
 
 // A fake vehicle spool object: self = spool object + 4 (the SSLP hook's this),
@@ -3897,6 +4330,7 @@ int mod_archive_pkg_selftest(const char* dir)
     char d[MAX_PATH], path[MAX_PATH], list[MAX_PATH];
     _snprintf_s(d, sizeof d, _TRUNCATE, "%s\\pkgtest\\", dir);
     CreateDirectoryA(d, nullptr);
+    st_vehicle_buffer(d);
     struct {
         const char* name;
         int id;
