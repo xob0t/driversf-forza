@@ -622,7 +622,9 @@ def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
         base = base * (ceiling / peak)
     # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
     # and the decal shaders mix the two tints before lighting and broad sheen.
-    cap = max(0.0, ceiling - peak) / float((_DSF_SPEC_RGB * base) @ REC601)
+    # Like sheen_knee, zero pigment contributes no broad light at any intensity.
+    y_spec = float((_DSF_SPEC_RGB * base) @ REC601)
+    cap = max(0.0, ceiling - peak) / y_spec if y_spec > 0 else math.inf
     return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
 
 

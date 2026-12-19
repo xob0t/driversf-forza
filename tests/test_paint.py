@@ -96,6 +96,12 @@ class Albedo(unittest.TestCase):
 
 
 class ClearCoat(unittest.TestCase):
+    def test_zero_pigment_has_no_broad_lobe_limit(self):
+        black = (0.0, 0.0, 0.0)
+        base, edge, _, _, cap = paint._transmitted_finish(black, paint.FORZA_BODY)
+        self.assertEqual((base, edge), (black, black))
+        self.assertEqual(cap, math.inf)
+
     def test_controls_share_the_clearcoat_at_every_brightness(self):
         for colour in (BLACK, GREY, BLUE, paint.ForzaColour(7, (222,) * 3, False, "White")):
             q = paint.shade(colour)
