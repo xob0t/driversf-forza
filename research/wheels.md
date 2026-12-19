@@ -443,8 +443,9 @@ for these unless the exact sampler addressing is established. The 370Z's five pa
 regions are already inside one tile. Integer translations cannot reduce that footprint.
 
 **Confirmed-static, Driver 1.04.** Of 150 vanilla hierarchies, 130 have roles 155 and
-156 and none have roles 157 through 162. All 138 four-wheel hosts accepted four pivots,
-ordered panel indices and exterior links in a dry run. Leave the 12 six-wheel hosts alone.
+156 and none have roles 157 through 162. All 138 four-wheel hosts accepted all 15
+non-empty corner subsets (2,070 trials). The wheel table, existing LOD links and panel
+aliases survived, including host 268's two model-1 records. Leave the 12 six-wheel hosts alone.
 Keep existing front records including hosts 187 and 236 where they are not wheel parents.
 Hosts 118, 277 and 301 have front records with no hinge or slot. Supply the missing pivots
 using the same type-1 layout as 227's front pair. Insert absent uprights immediately before
@@ -467,8 +468,12 @@ UID +3 = 0x2d, +5/+6 = 0x12/0xf0, Builder counters 0xf01 through 0xf08). The tes
 uses the live record in both archive modes. It allocates no per-car state and calls
 the game's existing no-spin path once per tagged rear part. The package builder
 requires `archive.rear_hubs_v1` from actual type-1 rear records after all size retries.
-Front-only and budget fallbacks carry no such requirement. The old unextended game
-leaves the rear upright static on the clean path.
+Front-only and budget fallbacks carry no such requirement. The manager checks the file
+marker. It cannot verify a live patch. The plugin checks the PC 1.04 PE timestamp
+`0x4ec0d92b`, image size `0x19c0000` and .text size `0x9c7171`. A different executable,
+changed branch bytes or `[rear_hubs] enabled=0` leaves the loop untouched and logs
+the reason. With this module inactive, the stock clean path leaves the rear upright
+static. Use `--no-brake-calipers` for a build without that dependency.
 
 **Confirmed-runtime, VM1.** Vertex shader matrices sampled at the rotor and upright
 draws in the same frame distinguish spin, steering and suspension. Apply the upright
@@ -484,6 +489,15 @@ the signed axle vectors and track the two up vectors separately.
   12 full samples per corner. Rear error stayed below 0.0061 mm per axis over
   26.38/29.67 mm travel. Front axle z reached 0.9654, rear stayed below 0.000002.
   Rear upright up stayed above 0.99959 while the rotor crossed both signs.
+- `vm1-20261219-225104` used the guarded production plugin with a merged archive,
+  packages off, 370Z trial ID 304 and vanilla 227. The logger sampled every fifth
+  frame. Each corner had 549 exterior and 50 full samples, one draw each. The rear
+  centre error stayed below 0.0062 mm per axis through 38.66 mm vertical travel,
+  front below 0.010 mm through 66.94 mm. The rear axle z stayed below 0.000002
+  while the front reached 0.9568. Rear up exceeded 0.99949 and rotor up reached
+  both -0.999 and +0.999. Both IDs completed the 8 mph views, steering lock,
+  fullVisualDamage, forceOpenPanels and removeAllPanels. The 370Z was a diagnostic
+  build with a chase ring. The final budget policy omits its calipers.
 
 **Spool limits and controls.** Measure each entry at its actual aligned size. Preserve
 the no-caliper build's cabin, rotors and artwork mips. Allow the caliper family to spend
@@ -503,7 +517,14 @@ trials. Ibiza exceeded the 0x280000 full read limit at 0x2ad000. All three retai
 the original whole cabin by omitting calipers. The Beetle, Durango (placeholder)
 and Roadster controls were unchanged. No other family lost a mip. Repeating Countach,
 Ibiza and 250 GTO with and without a remembered full-only probe gave byte-identical
-vehicle triplets. All ten packages passed lint and manifest validation.
+vehicle triplets. The Countach's skip-full triplet was identical with the option on or
+off, and its full-only entry matched the full entry of the normal build. A rotor-only
+stamp refreshed once and the next extraction reused the cache. All ten packages passed
+lint and both desktop and web worker manifest validation. Only the three four-corner
+packages requested rear support. Removing that requirement failed validation.
+The retained cars have 2/16/4/8 caliper submodels per body at both LODs (Mini,
+F430, Countach, 575). Each draw belongs to exactly one upright. The Countach's
+second chassis has its own four IDs with identical SBBH bytes after the UID.
 
 ### The hub and disc boundary (#524)
 
