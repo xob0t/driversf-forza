@@ -227,6 +227,13 @@ _DECAL_PS = """float4 mainPS(Pixel i) : COLOR0 {
     float f = g_fresnelbias + g_OneMinusFresnelbias*pow(max(edge,0.0001),g_fresnelpower);
     float3 paint = g_vec3TintColour2 + f*g_vec3TintColour3MinusTintColour2;
     float3 ink = t.rgb*lerp(g_v4DecalTint.rgb,1,t.a)*g_v4DecalMode.x;
+    // FH1 0x7a3e8 / FM4 0x16600 put the artwork under the coat.
+    // paint.shade already transmits the pigment. Recover the live scalar
+    // from clear_coat's reflection units (Normal.xml 0.9 = DSF 1).
+    // Only solid body programs use that palette contract. Clipped
+    // stripe_badge has its own coat, and layered tints use a different f.
+    if (g_v4DecalMode.w && g_fAlphaClip < 0 && g_fresnelpower == 5)
+        ink *= 1-saturate(0.9*g_hCustomReflectionAmount*f);
     float3 A = lerp(ink,lerp(paint*g_v4DecalMode.y,ink,t.a),g_v4DecalMode.z);
     float surface = wear(i,A);
     float2 lm = tex2D(g_samLightMap,i.lmUV).xy;

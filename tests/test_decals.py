@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import struct
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import numpy as np
@@ -84,10 +85,33 @@ class DecalTests(unittest.TestCase):
             cr._configure_vehicle_material(m, bytes(8), info, "body", None, None, physical=True)
             self.assertFalse(m.alpha_test)
             self.assertTrue(m.shading.paint)
-            np.testing.assert_allclose(cr._decal_base(m, t, paint), [paint, paint * 0.75 + 0.25, np.ones(3)])
+            np.testing.assert_allclose(
+                cr._decal_base(m, t, paint, np.ones(3)), [paint, paint * 0.75 + 0.25, np.ones(3)]
+            )
         m.pwl = True
         t[2, :3] = 16 / 255
-        np.testing.assert_allclose(cr._decal_base(m, t, paint)[2], 16 / 1023)
+        np.testing.assert_allclose(cr._decal_base(m, t, paint, np.ones(3))[2], 16 / 1023)
+
+    def test_body_ink_transmission_at_each_coverage(self):
+        # Xenos replay, FH1 and FM4, 1977 Trans Am gold. Unit ambient,
+        # no direct or reflected light, dark linear pigment (0.01).
+        p = cr.Paint((0.01,) * 3, (0.001,) * 3, 5.0, (0.55 / 2.55) ** 2, reflection=1.0)
+        m = cr.Material("textured", None, (0, 0, 0), paint=p, program="paint", paint_blend=True, decal=True)
+        m.pwl = True
+        t = np.array([[222 / 255, 194 / 255, 139 / 255, a] for a in (0, 0.5, 1)], np.float32)
+        bare = cr._decal_rgb(m, t)
+        np.testing.assert_allclose(bare[2], (0.73998, 0.52004, 0.29423), atol=1e-5)
+        for x, ratio in ((1, 0.95813149), (0.3, 0.81390533), (0.1, 0.45141343)):
+            ndv = np.full(3, x)
+            expected = (bare * t[:, 3:] + 0.01 * (1 - t[:, 3:])) * ratio
+            np.testing.assert_allclose(cr._decal_base(m, t, p.at(ndv), ndv), expected, atol=1e-6)
+        for reflection in (0, 0.5):
+            m.paint = replace(p, reflection=reflection)
+            expected = bare[2] * (1 - reflection * (1 - 0.45141343))
+            np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], expected, atol=1e-6)
+        for m.alpha_test, m.program, power in [(True, "paint", 5), (False, "decal", 5), (False, "paint", 10)]:
+            m.paint = replace(p, power=power)
+            np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], bare[2])
 
     def test_scales_and_overrides(self):
         self.assertEqual(decals.spec("badge", {}).mode, (0.5, 1, 0, 0))

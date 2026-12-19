@@ -548,7 +548,7 @@ class Paint:
 DEFAULT_PAINT_SRGB = (150, 20, 20)
 
 
-def picture_paint(c2, c3, power: float, bias: float, metallic: bool) -> Paint:
+def picture_paint(c2, c3, power: float, bias: float, metallic: bool, *, reflection: float = 0.5) -> Paint:
     """The palette entry as the vanilla garage pictures show it. An entry with a
     Fresnel power of at least LOW_POWER_FLOOR and bias at most LOW_POWER_BIAS
     (e.g. the Volt's red) is mixed by the view angle as the shader does; the
@@ -560,7 +560,7 @@ def picture_paint(c2, c3, power: float, bias: float, metallic: bool) -> Paint:
     the bias lowered to LOW_POWER_BIAS."""
     if power < LOW_POWER_FLOOR or bias > LOW_POWER_BIAS:
         power, bias = max(power, LOW_POWER_FLOOR), min(bias, LOW_POWER_BIAS)
-    return Paint(tuple(c2), tuple(c3), power, bias, metallic)
+    return Paint(tuple(c2), tuple(c3), power, bias, metallic, reflection=reflection)
 
 
 # TODO(fit, #550): GPCH 26 uses c44 and c42 unchanged (PixelShader.hlsl:337).
@@ -591,6 +591,7 @@ def paint_colour(stream, full, index: int | None = None) -> Paint:
             float(params.get("g_fresnelpower", 1.0)),
             float(params.get("g_fresnelbias", 0.0)),
             metallic,
+            reflection=float(params.get("g_hCustomReflectionAmount", 0.5)),
         )
     except (KeyError, TypeError):
         return Paint.flat(tuple(int(255 * paint.linear_to_srgb(x)) for x in paint.apparent(params)), metallic)
@@ -2146,7 +2147,7 @@ def _shade(
             colour = mat.colour
         sample = _sample(mat.texture, uv[sel]) if mat.texture is not None else None
         if mat.decal and sample is not None:
-            base = _decal_base(mat, sample, mat.paint.at(cos_v))
+            base = _decal_base(mat, sample, mat.paint.at(cos_v), cos_v)
         else:
             base = _base(mat, sample, colour, len(sel))
         f = sh.f0 + (1 - sh.f0) * (1 - cos_v) ** 5
@@ -2197,10 +2198,16 @@ def _decal_rgb(mat, t):
     return _srgb_to_linear(t[:, :3])
 
 
-def _decal_base(mat: Material, t, paint):
+def _decal_base(mat: Material, t, paint, cos_v):
     alpha = t[:, 3:4]
     tint = np.array(mat.ink_tint, np.float32)
     ink = _decal_rgb(mat, t) * mat.scale * (tint + alpha * (1 - tint))
+    p = mat.paint
+    if mat.program == "paint" and not mat.alpha_test and p is not None and p.power == 5:
+        # Same live body transmission as FORZA_Decal. Paint.at already
+        # includes the coat on the pigment beneath the artwork.
+        f = p.bias + (1 - p.bias) * (1 - np.clip(cos_v, 0, 1)) ** 5
+        ink = ink * (1 - np.clip(0.9 * p.reflection * f, 0, 1))[:, None]
     return ink * alpha + paint * mat.paint_scale * (1 - alpha) if mat.paint_blend else ink
 
 
@@ -2250,7 +2257,7 @@ def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, li
     colour = mat.paint.at(cos_v) if mat.kind in PAINT_KINDS and mat.paint is not None else mat.colour
     base = _base(mat, t, colour, len(nn)) * mat.scale
     if mat.decal and t is not None:
-        base = _decal_base(mat, t, mat.paint.at(cos_v) if mat.paint is not None else mat.colour)
+        base = _decal_base(mat, t, mat.paint.at(cos_v) if mat.paint is not None else mat.colour, cos_v)
     elif mat.paint_blend and t is not None:
         paint = mat.paint.at(cos_v) if mat.paint is not None else mat.colour
         a = t[:, 3:4]
