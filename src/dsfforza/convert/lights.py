@@ -2314,6 +2314,9 @@ class LampPlan:
             for sub in section.subsections:
                 if id(sub) not in optics_subs or sub.material.lower() != "lights_glass":
                     continue
+                idx_list = getattr(sub, "indices", None)
+                if idx_list is not None and getattr(sub, "_rear_cover_split", None) == (id(idx_list), len(idx_list)):
+                    continue
                 pool = section.vertices_for(sub)
                 if not pool:
                     continue
@@ -2338,6 +2341,7 @@ class LampPlan:
                 if changed_any:
                     sub.index_type = 4
                     sub.indices = [idx for tri in tris for idx in tri]
+                    sub._rear_cover_split = (id(sub.indices), len(sub.indices))
                     remap[id(sub)] = orig_ks
         return remap
 

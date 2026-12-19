@@ -230,3 +230,70 @@ def test_vertex_sky_fallback_uses_derived_scale():
     assert v.vertex_sky(pool[0], pool, (0.0, 1.0, 0.0)) == 1.0
     assert v.vertex_sky(pool[0], pool, (1.0, 0.0, 0.0)) == 0.5
     assert v.vertex_sky(pool[0], pool, (0.0, -1.0, 0.0)) == 0.0
+
+
+def test_body_sky_cache_invalidates_on_pool_append_and_index_rewrite():
+    """#786: mutating a vertex pool (append) or subsection indices invalidates `_body_sky_cache`."""
+    from dsfforza.convert.forza2dsf.geometry import _lookup_sky
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x00\x00\x00\x00"),
+        carbin.Vertex((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x00\x00\x00\x00"),
+        carbin.Vertex((0.0, 0.0, 1.0), (0.0, 1.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x00\x00\x00\x00"),
+    ]
+    pool = carbin._VertexPool(items=verts)
+    sub = carbin.SubSection("lights_glass", 5, 4, (0.0,) * 8, [0, 1, 2])
+    z = (0.0, 0.0, 0.0)
+    sec = carbin.Section("glassLTL", z, z, z, pool, [], [sub])
+
+    v._body_sky_cache.clear()
+    sk1 = v.body_skies([sec], 5)
+    assert len(sk1[id(pool)]) == 3
+
+    # Simulate _split_straddling_rear_covers appending an interpolated vertex and rewriting indices.
+    pool.append(carbin.Vertex((0.5, 0.0, 0.5), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0, 0.0), b"\x00\x00\x00\x00"))
+    sub.indices = [0, 1, 3, 0, 3, 2]
+
+    sk2 = v.body_skies([sec], 5)
+    assert len(sk2[id(pool)]) == 4
+    sky_new = _lookup_sky(sk2, None, id(pool), 3, pool, (1.0, 0.0, 0.0))
+    assert abs(sky_new - 0.5) <= 1.0 / v.BODY_SKY_RAYS
+
+    # body_skies_refine must also recover cleanly when passed a stale shorter base_sky.
+    roof_verts = [
+        carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)]
+    ]
+    roof = carbin.Section(
+        "body", z, z, z, roof_verts, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])]
+    )
+    refined = v.body_skies_refine([sec], 5, base_sky=sk1, base_occluders=[sec], extra_occluders=[roof])
+    assert len(refined[id(pool)]) == 4
+    assert refined[id(pool)][0] < 0.7
+
+    # Mutating an occluder section's geometry must also invalidate `_body_sky_cache`.
+    v._body_sky_cache.clear()
+    occ_verts = [
+        carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, -0.5, -1.0), (1.0, -0.5, -1.0), (1.0, -0.5, 1.0)]
+    ]
+    occ_sub = carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 1, 2])
+    occ_sec = carbin.Section("roof", z, z, z, occ_verts, [], [occ_sub])
+    sk_open = v.body_skies([sec], 5, occluders=[occ_sec])
+    assert float(sk_open[id(pool)][0]) == 1.0
+    occ_verts.extend(roof_verts)
+    occ_sub.indices = [3, 4, 5, 3, 5, 6]
+    sk_blocked = v.body_skies([sec], 5, occluders=[occ_sec])
+    assert float(sk_blocked[id(pool)][0]) < 0.7
+
+
+def test_pool_has_ao_invalidates_on_pool_append():
+    """`_ao_valid` invalidates when vertices are appended to a pool."""
+    v._ao_valid.clear()
+    pool = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), bytes([10, 0, 0, 0])),
+        carbin.Vertex((1.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), bytes([50, 0, 0, 0])),
+    ]
+    assert not v._pool_has_ao(pool)
+    pool.append(carbin.Vertex((0.0, 0.0, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), bytes([90, 0, 0, 0])))
+    assert v._pool_has_ao(pool)

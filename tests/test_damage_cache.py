@@ -152,3 +152,26 @@ def test_uids_are_numbered_by_first_appearance():
     assert list(order) == [b"BBBBBBBB", b"AAAAAAAA"]
     assert out == b"xx\xffUID\0\0\0\0yy\xffUID\1\0\0\0zz\xffUID\0\0\0\0"
     assert damage._canonical(b"short", renewed, {}) == b"short"
+
+
+def test_assign_cache_key_changes_on_subsection_mutation():
+    """#786: DamagePlan._assign_cache_key must invalidate when pool length or sub.indices mutates."""
+    from dsfforza.formats import carbin
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((1.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.0, 1.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+    ]
+    sub = carbin.SubSection("lights_glass", 5, 4, (0.0,) * 8, [0, 1, 2])
+    sec = carbin.Section("glassLTL", (0, 0, 0), (0, 0, 0), (0, 0, 0), verts, [], [sub])
+
+    plan = damage.DamagePlan.__new__(damage.DamagePlan)
+    plan._host_cache = {}
+    plan.full_field = object()
+    k1 = plan._assign_cache_key([sec], 5)
+    verts.append(carbin.Vertex((0.5, 0.5, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)))
+    k2 = plan._assign_cache_key([sec], 5)
+    sub.indices = [0, 1, 3, 0, 3, 2]
+    k3 = plan._assign_cache_key([sec], 5)
+    assert len({k1, k2, k3}) == 3

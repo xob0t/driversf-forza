@@ -853,7 +853,19 @@ class DamagePlan:
     def _assign_cache_key(self, sections, lod: int):
         if self._host_cache is None:
             return None
-        return ("dmg_assign", id(self.full_field), tuple(id(s) for s in sections), lod)
+        geo_sig = tuple(
+            (
+                id(sub),
+                id(idx),
+                len(idx) if idx is not None else len(sub.triangles()),
+                len(s.vertices_for(sub)),
+            )
+            for s in sections
+            for sub in getattr(s, "subsections", ())
+            if sub.lod == lod
+            for idx in (getattr(sub, "indices", None),)
+        )
+        return ("dmg_assign", id(self.full_field), tuple(id(s) for s in sections), lod, geo_sig)
 
     def _assign_cache_get(self, sections, lod: int):
         hc = self._host_cache

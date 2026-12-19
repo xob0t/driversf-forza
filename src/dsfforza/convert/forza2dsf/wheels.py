@@ -1827,10 +1827,25 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     from dsfforza.convert import forza_materials as fm
 
     non_blur = [s for s in sections if not (s.subsections and all(is_blur_disc(sub) for sub in s.subsections))]
+    wheel_sig = tuple(
+        (
+            id(sub),
+            id(pool),
+            len(pool) if pool is not None else 0,
+            id(idx),
+            len(idx) if idx is not None else 0,
+            getattr(sub, "index_type", None),
+        )
+        for s in non_blur
+        for sub in s.subsections
+        if sub.lod == lod
+        for pool in (s.vertices_for(sub),)
+        for idx in (getattr(sub, "indices", None),)
+    )
     key = (tuple(id(s) for s in non_blur), lod, tuple(fit), arches)
     hit = _wheel_sky_cache.get(key)
-    if hit is not None and all(a is b for a, b in zip(hit[0], non_blur)):
-        return hit[1]
+    if hit is not None and hit[1] == wheel_sig and all(a is b for a, b in zip(hit[0], non_blur)):
+        return hit[2]
     tri_chunks = []
     keys = []
     pt_chunks = []
@@ -1874,7 +1889,7 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     out = dict(zip(keys, skies))
     if len(_wheel_sky_cache) > 32:
         _wheel_sky_cache.clear()
-    _wheel_sky_cache[key] = (list(non_blur), out)
+    _wheel_sky_cache[key] = (list(non_blur), wheel_sig, out)
     return out
 
 
