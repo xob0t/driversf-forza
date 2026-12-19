@@ -1143,8 +1143,10 @@ of the RGB channels at x=801..809, y=588..592 was 227.7, 148.4, 225.3.
 Nearby sound-log samples give 8,973.5 RPM with p42=7,250. This confirms
 FLASH varies while above threshold. Three frames cannot measure its period.
 Audi `observe-08-b2` shows the green, amber and red lamps. BMW
-`observe-12` shows the strip alongside gear 6. The Mercedes baseline
-camera cut away, so there is no matched 62 mph needle measurement.
+`observe-12` shows the strip alongside gear 6. Mercedes `observe-15-b2`
+and `observe-15-b3` in the live run show the needle at the 100 km/h tick
+on the first speed hold (62 mph = 99.78 km/h, `Driver.log` id 5 ticks
+2..10). The baseline camera cut away, so there is no paired measurement.
 The separate 599XX colour ramps and compact RPM text strips were checked
 offline only.
 
