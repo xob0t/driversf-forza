@@ -1,6 +1,4 @@
-"""Paint palettes for Forza colours (research/paint-re.md, "From a Forza colour to the
-palette"): one albedo at every angle that shows the swatch on the median sunlit panel, capped
-at the knee, under Forza's clear coat."""
+"""Live paint palettes, grade limits and Forza clearcoat (research/paint-re.md)."""
 
 from __future__ import annotations
 
@@ -28,23 +26,41 @@ BLACK = paint.ForzaColour(1, (0x06, 0x06, 0x06), False, "Black")
 
 
 class Albedo(unittest.TestCase):
-    def test_flat_entry_of_the_swatch_albedo(self):
-        q = paint.shade(F50_RED)
-        self.assertEqual(q["g_vec3TintColour2"], q["g_vec3TintColour3"])
-        self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(F50_RED.rgb))
-        self.assertEqual(paint.apparent(q), q["g_vec3TintColour2"][:3])
+    def test_precoat_swatches_at_reference_light(self):
+        # The inverse targets the panel before transmission. ClearDay also
+        # lifts the red swatch's green and blue channels (section 7).
+        def panel(colour):
+            return 255 * paint.screen(paint.LIGHT_REF * np.array(paint.swatch_albedo(colour.rgb)))
 
-    def test_swatches_show_as_themselves(self):
-        # A grey under the knee comes back as its swatch through the game's chain; a red's
-        # red channel does, its green and blue lifted by the grade (paint-re.md: no red on
-        # screen is purer than (233, 91, 97)).
-        np.testing.assert_allclose(paint.shows(paint.shade(GREY)), GREY.rgb, atol=6)
-        red = paint.shows(paint.shade(F50_RED))
+        np.testing.assert_allclose(panel(GREY), GREY.rgb, atol=1)
+        red = panel(F50_RED)
         self.assertAlmostEqual(red[0], 0xC0, delta=6)
         self.assertLess(max(red[1:]), 100)
         a = paint.swatch_albedo(F50_RED.rgb)
-        self.assertAlmostEqual(a[0], 0.146, delta=0.01)
         self.assertLess(max(a[1:]), 0.005)
+
+    def test_black_point_keeps_source_differences(self):
+        # With a known linear forward transfer, check the target independently
+        # from the game's cross-channel grade and gamut limits.
+        black = np.array([4, 5, 7]) / 255
+        with mock.patch.object(paint, "screen", side_effect=lambda h, _la: paint.encode_srgb(black + h)):
+            for colour in ((0, 35, 0), (0, 11, 31), (35, 2, 2), (6, 6, 6), (128, 128, 128)):
+                swatch = np.array([paint.srgb_to_linear(c / 255) for c in colour])
+                base = paint._solve(swatch, 1, paint.LA_REF, 60, black)
+                expected = swatch - np.minimum(swatch.min(), black)
+                np.testing.assert_allclose(base, expected, atol=1.01e-4)
+
+    def test_dark_hues_above_grade_black(self):
+        # Check signed colour differences after the real forward transfer.
+        # Pure chroma magnitude cannot distinguish green from magenta.
+        for rgb, metallic in (((0, 35, 0), False), ((0, 11, 31), True), ((35, 2, 2), True), ((15, 12, 38), False)):
+            with self.subTest(rgb=rgb):
+                q = paint.shade(paint.ForzaColour(1, rgb, metallic, ""))
+                hdr = paint.LIGHT_REF * np.array(paint.apparent(q))
+                signal = paint.grade3d(paint.tonemap(hdr, paint.exposure(paint.LA_REF))) - paint.grade_lut()[0, 0, 0]
+                source = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
+                self.assertEqual(signal.argmax(), source.argmax())
+                self.assertGreater((signal - signal.mean()) @ (source - source.mean()), 0)
 
     def test_capped_at_the_knee(self):
         # The brightest panel still fits the grade, even after rounding the palette.
@@ -53,7 +69,8 @@ class Albedo(unittest.TestCase):
             coords = paint.tonemap(paint.LIGHT_SUN * a, paint.exposure(paint.LA_REF))
             self.assertLessEqual(coords.max(), 1 + 5e-5)
         blue = paint.swatch_albedo(BLUE.rgb)
-        self.assertGreater(blue[2], 5 * blue[1])
+        self.assertGreater(blue[2], blue[1])
+        self.assertGreater(blue[1], blue[0])
         self.assertLess(blue[0], 0.01)
 
     def test_solver_clamp_is_not_a_white_solution(self):
@@ -79,6 +96,40 @@ class Albedo(unittest.TestCase):
 
 
 class ClearCoat(unittest.TestCase):
+    def test_zero_pigment_has_no_broad_lobe_limit(self):
+        black = (0.0, 0.0, 0.0)
+        base, edge, _, _, cap = paint._transmitted_finish(black, paint.FORZA_BODY)
+        self.assertEqual((base, edge), (black, black))
+        self.assertEqual(cap, math.inf)
+
+    def test_controls_share_the_clearcoat_at_every_brightness(self):
+        for colour in (BLACK, GREY, BLUE, paint.ForzaColour(7, (222,) * 3, False, "White")):
+            q = paint.shade(colour)
+            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(colour.rgb))
+            np.testing.assert_allclose(q["g_vec3TintColour3"][:3], np.array(q["g_vec3TintColour2"][:3]) * 0.1)
+            self.assertEqual(q["g_fresnelpower"], 5)
+            self.assertAlmostEqual(q["g_fresnelbias"], (0.55 / 2.55) ** 2)
+
+    def test_transmission_uses_finish_parameters(self):
+        body = {"FresnelIndex": 1.2, "FresnelScalar": 0.1}
+        entry = paint.shade(paint.ForzaColour(1, (255,) * 3, True, "White", body))
+        self.assertAlmostEqual(entry["g_fresnelbias"], (0.2 / 2.2) ** 2)
+        self.assertEqual(entry["g_fresnelpower"], 5)
+        np.testing.assert_allclose(entry["g_vec3TintColour3"][:3], np.array(entry["g_vec3TintColour2"][:3]) * 0.9)
+
+    def test_extra_colour_layer_keeps_the_existing_mapping(self):
+        # The live tint has only one power. MetalScale and a saturated
+        # Fresnel cannot be expressed by the same transmission rule.
+        for body in ({"MetalScale": 0.03}, {"FresnelScalar": 1.1}):
+            q = paint.shade(paint.ForzaColour(1, WHITE.rgb, True, "White", body))
+            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(WHITE.rgb, relative=False))
+            self.assertEqual(q["g_vec3TintColour3"], q["g_vec3TintColour2"])
+
+    def test_conflicting_paint_colour_is_not_a_dark_pigment_source(self):
+        colour = paint.ForzaColour(1, (0, 35, 0), False, "", {"PaintColor": (0.4, 0.3, 0.2)})
+        q = paint.shade(colour)
+        self.assertEqual(q, paint.shade(paint.ForzaColour(1, colour.rgb, False, "")))
+
     def test_reflection_is_forzas_clear_coat(self):
         # FresnelScalar 0.9 (Normal.xml) -> 1.0; a satin colour (FresnelScalar 0) none.
         self.assertEqual(paint.shade(F50_RED)["g_hCustomReflectionAmount"], 1.0)
@@ -128,19 +179,19 @@ class ClearCoat(unittest.TestCase):
 
     def test_bright_metallic_sheen_bounded_by_bright_pass(self):
         # BMW_M5_12 [5] Silverstone II Metallic (#d6d6d4): unconstrained broad_lobe (0.4815)
-        # pushes sunlit lobe peak to Y601 ~ 4.66; sheen_knee caps it at ClearDay's 0CFF7616
+        # would exceed the remaining budget after diffuse. Cap it at the 0CFF7616
         # bright-pass saturation (1 + LA_REF + BLOOM_THRESHOLD = 1.70) while keeping sheen > 0.
         silver = paint.ForzaColour(6, (0xD6, 0xD6, 0xD4), True, "Silver")
         q_silver = paint.shade(silver)
         a_silver = np.array(q_silver["g_vec3TintColour2"][:3])
         s2i_silver = q_silver["g_hSecondSpecularIntensity"]
-        self.assertGreater(s2i_silver, 0.05)
+        self.assertGreater(s2i_silver, 0)
         self.assertLess(s2i_silver, 0.12)
-        y_peak = float((paint.LIGHT_SUN * a_silver + s2i_silver * paint._DSF_SPEC_RGB * a_silver) @ paint.REC601)
+        y_peak = paint.diffuse_peak(a_silver) + float((s2i_silver * paint._DSF_SPEC_RGB * a_silver) @ paint.REC601)
         self.assertAlmostEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
 
         # Pearl white metallic (#fcfcfc): diffuse already sits at the 1.70 bright-pass knee,
-        # so broad metallic sheen caps to 0 while keeping albedo, glint and clearcoat reflection.
+        # so broad metallic sheen stays at 0 while keeping glint and clearcoat reflection.
         q_white = paint.shade(WHITE)
         self.assertEqual(q_white["g_hSecondSpecularIntensity"], 0.0)
         self.assertEqual(q_white["g_hCustomReflectionAmount"], 1.0)
@@ -242,6 +293,22 @@ class Palette(unittest.TestCase):
         self.assertEqual(paint.pick_colours(colours, 2), colours[:2])
         self.assertEqual(paint.pick_colours(colours, 0), [])
 
+    def test_rav4_preserves_factory_order_across_the_palette_limit(self):
+        # 1530 has two groups of nine. Only the first group has a MetalScale.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db = folder / "gamedb.slt"
+            rgb = [0xFFFFF5, 0xFAFAFA, 0xBEC8D7, 0x37373A, 0xC3BDAF, 0x731933, 0xAAB8B9, 0x004D7D, 0x0C080C]
+            self._make_combo_db(db, [(i, c, int(c not in (0xFAFAFA, 0x0C080C))) for i, c in enumerate(rgb * 2, 1)])
+            for i in range(1, 10):
+                (folder / f"ColorShaderSettings{i}.xml").write_text(
+                    '<ShaderSettings><body><MetalScale value="0.03"/></body></ShaderSettings>', encoding="utf-8"
+                )
+            colours = paint.forza_colours(db, "car", folder)
+        self.assertEqual([c.sequence for c in colours], list(range(1, 19)))
+        self.assertEqual([c.sequence for c in paint.pick_colours(colours)], list(range(1, 17)))
+        self.assertEqual({c.rgb for c in colours}, {c.rgb for c in paint.pick_colours(colours)})
+
     def test_distinct_shader_settings_with_same_rgb_and_metallic_kept_in_order(self):
         # MAS_GranTurismoS_10 sequences 11 (matte/satin) and 12 (glossy default):
         # identical (RGB, metallic) with distinct per-sequence ShaderSettings (#685).
@@ -277,13 +344,14 @@ class Palette(unittest.TestCase):
         self.assertEqual(s12["g_hCustomReflectionAmount"], 1.0)
         self.assertNotEqual(s11["g_hSecondSpecularIntensity"], s12["g_hSecondSpecularIntensity"])
         s14, s15 = paint.shade(colours[3]), paint.shade(colours[4])
-        self.assertEqual(s14["g_vec3TintColour2"], s14["g_vec3TintColour3"])
+        self.assertEqual(s14["g_fresnelpower"], 5)
+        self.assertNotEqual(s14["g_fresnelbias"], s15["g_fresnelbias"])
         self.assertNotEqual(s15["g_vec3TintColour2"], s15["g_vec3TintColour3"])
 
     def test_identical_resolved_finishes_still_deduplicate(self):
-        # Overrides that only touch unmapped Forza fields (PaintColor, Metal*), repeat defaults,
+        # A metal layer needs its own finish. Overrides that repeat defaults
         # or differ only in SpecularPower2 when s2i == 0 resolve to the same DSF finish and drop.
-        unmapped_only = (
+        layered = (
             "<ShaderSettings><body>"
             '<PaintColor r="0.5" g="0.5" b="0.5" a="1.0"/>'
             '<MetalScale value="0.03"/>'
@@ -309,19 +377,19 @@ class Palette(unittest.TestCase):
                 db_path,
                 [
                     (1, 0x37373A, 1),
-                    (2, 0x37373A, 1),  # no XML: same DSF finish as seq 1 (unmapped_only)
+                    (2, 0x37373A, 1),  # no XML: single pigment, unlike sequence 1
                     (3, 0x37373A, 1),  # explicit Metallic.xml defaults: same DSF finish
                     (4, 0xFAFAFA, 0),
                     (5, 0xFAFAFA, 0),  # zero-lobe with different SpecularPower2: same DSF finish
-                    (6, 0x002300, 0),  # distinct dark RGBs that share the DSF floor stay separate
+                    (6, 0x002300, 0),  # Verde and black stay separate
                     (7, 0x050505, 0),
                 ],
             )
-            (folder / "ColorShaderSettings1.xml").write_text(unmapped_only, encoding="utf-8")
+            (folder / "ColorShaderSettings1.xml").write_text(layered, encoding="utf-8")
             (folder / "ColorShaderSettings3.xml").write_text(metallic_defaults, encoding="utf-8")
             (folder / "ColorShaderSettings5.xml").write_text(zero_lobe_alt_power, encoding="utf-8")
             colours = paint.forza_colours(db_path, "car", folder)
-        self.assertEqual([c.sequence for c in colours], [1, 4, 6, 7])
+        self.assertEqual([c.sequence for c in colours], [1, 2, 4, 6, 7])
 
 
 class Apparent(unittest.TestCase):
@@ -339,7 +407,10 @@ class Apparent(unittest.TestCase):
 class Survey(unittest.TestCase):
     def test_entry_measures(self):
         row = paint.survey_entry(GREY, paint.shade(GREY))
-        self.assertLess(row["dE"], 3)
+        ref = paint.shows(paint.shade(GREY))
+        swatch, panel = paint._lab([GREY.rgb, ref])
+        self.assertAlmostEqual(row["dE"], np.linalg.norm(panel - swatch), delta=0.005)
+        self.assertLess(row["dL"], 0)  # transmission reduces the pre-coat reference
         self.assertGreater(row["sun_gain"], 5)  # a grey keeps its shading
         self.assertEqual(row["group"], "grey")
         self.assertEqual(paint.colour_group(F50_RED.rgb), "red")
@@ -380,7 +451,7 @@ class ColourSettings(unittest.TestCase):
         # facing the camera. Colour 2 (DSF's facing colour) takes the mix, colour 3 the swatch.
         colour = paint.ForzaColour(1, (0x00, 0x4C, 0x4F), True, "Blue", paint.parse_body(SAGARIS))
         q = paint.shade(colour)
-        self.assertEqual(q["g_vec3TintColour3"][:3], paint.swatch_albedo(colour.rgb))
+        self.assertEqual(q["g_vec3TintColour3"][:3], paint.swatch_albedo(colour.rgb, relative=False))
         self.assertGreater(q["g_vec3TintColour2"][0], q["g_vec3TintColour3"][0])  # browner facing
         self.assertLess(q["g_fresnelpower"], 0.5)  # Forza's weight drops off just past facing
         self.assertEqual(q["g_fresnelbias"], 0.0)

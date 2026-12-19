@@ -24,9 +24,9 @@ car's factory colours in the Forza game database (gamedb.slt Combo_Colors:
 Ordinal = Data_Car.Id, Sequence, Metallic, RGB), by the mapping of
 research/paint-re.md ("From a Forza colour to the palette"):
 
-- colours 2 and 3: the albedo whose median sunlit panel shows Forza's swatch on screen
-  (albedo_for, through the game's exposure, Reinhard curve and colour grade), one colour at
-  every angle as Forza's factory paint is;
+- colours 2 and 3: solve for the swatch on a median sunlit panel. Keep chroma above
+  the black point of the grade, bound unoccluded diffuse light,
+  and use the live Fresnel mix for clearcoat transmission (paint-re.md section 8);
 - the clear coat: the reflection from Forza's FresnelScalar, the second specular from its
   metallic lobes (Shared.zip's Normal.xml and Metallic.xml layers).
 
@@ -394,8 +394,13 @@ def knee(a, la: float = LA_REF) -> float:
     return min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
 
 
-def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray:
-    a = np.clip(t_lin / max(light, 1e-3), 1e-4, 1)
+def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) -> np.ndarray:
+    # Split the linear swatch into its neutral component and RGB differences.
+    # Only the neutral component must clear the grade's black point. Start the
+    # inverse with the signal above black, so black stays at the numerical floor.
+    neutral = t_lin.min()
+    t_lin = (t_lin - neutral) + np.maximum(neutral, black)
+    a = np.clip((t_lin - black) / max(light, 1e-3), 1e-4, 1)
     for _ in range(iters):
         s = screen(light * a, la)
         s_lin = np.where(s <= 0.04045, s / 12.92, ((s + 0.055) / 1.055) ** 2.4)
@@ -403,14 +408,19 @@ def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray
     return a
 
 
-def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60) -> np.ndarray:
-    """The linear albedo A (0..1 per channel) whose screen colour at `light` x A is nearest
-    the sRGB colour `srgb` (0..1): a fixed-point search through the exposure, Reinhard, the
-    grade and sRGB. A colour the screen can't show (the solution passes the knee) is dimmed
-    in linear light, its hue kept, until the solution fits under the knee."""
+def albedo_for(
+    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True
+) -> np.ndarray:
+    """Solve for pre-coat albedo through exposure, Reinhard, grade and sRGB.
+
+    Preserve the swatch's linear RGB differences above grade black (section 8).
+    Layered finishes keep the absolute target from section 7 (relative=False).
+    For targets beyond the knee, search for a dimmer swatch in linear light.
+    """
     target = np.asarray(srgb, np.float64)
     t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
-    a = _solve(t_lin, light, la, iters)
+    black = grade_lut()[0, 0, 0] if relative else 0.0
+    a = _solve(t_lin, light, la, iters, black)
     cap = knee(a, la)
     # _solve clamps channels to 1. At that bound we must still search for a dimmer
     # target, or clipped whites would bypass the hue-dependent cap.
@@ -420,7 +430,7 @@ def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 
     best = a * cap / a.max()
     for _ in range(14):
         k = (lo + hi) / 2
-        b = _solve(t_lin * k, light, la, iters)
+        b = _solve(t_lin * k, light, la, iters, black)
         if b.max() < knee(b, la):
             lo, best = k, b
         else:
@@ -429,9 +439,9 @@ def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 
 
 
 @functools.cache
-def swatch_albedo(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+def swatch_albedo(rgb: tuple[int, int, int], *, relative: bool = True) -> tuple[float, float, float]:
     """albedo_for of an sRGB byte swatch, rounded to the palette's precision."""
-    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255))
+    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255, relative=relative))
 
 
 # --- Forza's clear coat ----------------------------------------------------------------
@@ -440,7 +450,7 @@ def swatch_albedo(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
 # ShaderSettings (FH1 and FM4 alike; paint-re.md, "What a Forza colour draws with"):
 # Normal.xml for every colour, Metallic.xml over it when Combo_Colors.Metallic is 1.
 FORZA_BODY = {"PaintScale": 1.0, "SpecularAmount2": 0.0, "SpecularPower2": 4.0}
-FORZA_BODY |= {"SpecularAmount3": 0.0, "SpecularPower3": 2.0, "FresnelScalar": 0.9}
+FORZA_BODY |= {"SpecularAmount3": 0.0, "SpecularPower3": 2.0, "FresnelScalar": 0.9, "FresnelIndex": 1.55}
 FORZA_METALLIC_BODY = {"PaintScale": 0.5, "SpecularAmount2": 7.0, "SpecularPower2": 6.0}
 FORZA_METALLIC_BODY |= {"SpecularAmount3": 6.0, "SpecularPower3": 4.0}
 
@@ -586,23 +596,62 @@ def sheen_knee(a, la: float = LA_REF) -> float:
     return max(0.0, (1.0 + la + BLOOM_THRESHOLD - y_sun) / y_spec)
 
 
+def diffuse_peak(albedo) -> float:
+    """Maximum ClearDay Y601 of clean paint before the coat, at AO = PSSM = 1.
+
+    GPCH 26 c5, c11 and c12 (paint-re.md sections 2, 8 and tools/re/paint_model.py).
+    On the lit hemisphere Y = mid + N dot (sun * L + half * axis). The two axes
+    have positive dot product, so the maximising normal is on that hemisphere.
+    """
+    weights = REC601 * albedo
+    mid = weights @ (0.4541, 0.5171, 0.6)
+    half = weights @ (0.1474, 0.1702, 0.2)
+    sun = weights @ (3.0, 2.922901, 2.553755)
+    return float(mid + np.linalg.norm(sun * _DSF_SUN_DIR + half * _DSF_AMB_AXIS))
+
+
+def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
+    """Encode Forza's Schlick transmission in the live tint and budget the
+    broad lobe against the same unoccluded diffuse as the base (section 8)."""
+    scalar, index = body["FresnelScalar"], body["FresnelIndex"]
+    f0 = ((index - 1) / (index + 1)) ** 2
+    peak = diffuse_peak(albedo)
+    ceiling = 1 + LA_REF + BLOOM_THRESHOLD
+    base = np.asarray(albedo)
+    if peak > ceiling:
+        base = base * (ceiling / peak)
+    # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
+    # and the decal shaders mix the two tints before lighting and broad sheen.
+    # Like sheen_knee, zero pigment contributes no broad light at any intensity.
+    y_spec = float((_DSF_SPEC_RGB * base) @ REC601)
+    cap = max(0.0, ceiling - peak) / y_spec if y_spec > 0 else math.inf
+    return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
+
+
 def shade(colour: ForzaColour) -> dict:
-    """Palette parameters for one Forza colour: one albedo at every angle (colour 2 = colour 3
-    = albedo_for(swatch); the fresnel power and bias then change nothing and are the vanilla
-    flat entries' 10 / 0.01), or with a two-tone the facing mix as colour 2 (two_tone_power);
-    under Forza's clear coat (clear_coat), with its broad second specular bounded by ClearDay's
-    0CFF7616 bright-pass saturation ceiling (sheen_knee)."""
+    """Live palette for a factory finish. Keep the previous mapping where
+    a second angle-dependent colour or saturating Fresnel needs another mix."""
     body = body_settings(colour)
-    c2 = c3 = swatch_albedo(tuple(colour.rgb))
+    single = (
+        not body.get("MetalScale")
+        and not body.get("TwoToneScale")
+        and 0 <= body["FresnelScalar"] <= 1
+        and body["FresnelIndex"] > 0
+    )
+    c2 = c3 = swatch_albedo(tuple(colour.rgb), relative=single)
     power, bias = 10.0, 0.01
     scale = min(float(body.get("TwoToneScale", 0.0)), 1.0)
-    if scale > 0 and "TwoToneColor" in body:
+    coat = clear_coat(body)
+    if single:
+        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body)
+    elif scale > 0 and "TwoToneColor" in body:
         swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)
-        c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing)))
+        c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing), relative=False))
         power, bias = round(two_tone_power(body.get("TwoTonePower", 1.0), body.get("TwoToneBias", 0.0)), 3), 0.0
-    coat = clear_coat(body)
-    sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
+        sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
+    else:
+        sheen_cap = sheen_knee(c2)
     if coat["g_hSecondSpecularIntensity"] > sheen_cap:
         coat["g_hSecondSpecularIntensity"] = round(sheen_cap, 4)
     return {

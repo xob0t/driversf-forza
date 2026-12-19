@@ -37,6 +37,63 @@ class Albedo(unittest.TestCase):
         self.assertLess(pm.fresnel(RED, 0.5), 0.011)
         self.assertGreater(pm.fresnel(RED, 0.02), 0.7)
 
+    def test_dark_pigment_and_live_transmission(self):
+        # Unit ambient, no sun or environment. The two body programs export
+        # sqrt(linear pigment * transmission), paint-re.md section 8.
+        ndv = np.array([1.0, 0.7, 0.3, 0.2, 0.1, 0.01])
+        transmission = np.array([0.95813149, 0.95604623, 0.81390533, 0.67693896, 0.45141343, 0.14205698])
+        for rgb, metallic in (((0, 35, 0), False), ((0, 11, 31), True), ((35, 2, 2), True), ((128,) * 3, False)):
+            with self.subTest(rgb=rgb):
+                entry = pm.paint.shade(pm.paint.ForzaColour(1, rgb, metallic, ""))
+                base = np.array(entry["g_vec3TintColour2"][:3])
+                np.testing.assert_allclose(pm.albedo(entry, ndv), transmission[:, None] * base, atol=1e-8)
+
+    def test_adjacent_swatches_at_facing_and_grazing(self):
+        # Exercise the low-end inverse and diffuse ceiling, including the old
+        # switches at green 45/46 and grey 225/226. Include a unit environment,
+        # the native broad and narrow lobes, and ClearDay post.
+        normal = -pm.unit(pm.CLEAR_DAY["sun_dir"])
+        tangent = pm.unit(np.cross(normal, [0, 1, 0]))
+        ndv = np.array([1.0, 0.5, 0.2, 0.1])
+        eye = ndv[:, None] * normal + np.sqrt(1 - ndv**2)[:, None] * tangent
+
+        def panel(rgb, metallic):
+            entry = pm.paint.shade(pm.paint.ForzaColour(1, rgb, metallic, ""))
+            return 255 * pm.paint.screen(pm.shade(entry, normal, eye, env=np.ones(3)))
+
+        for metallic in (False, True):
+            for pair in (((0, 45, 0), (0, 46, 0)), ((225,) * 3, (226,) * 3), ((225, 225, 228), (226, 226, 229))):
+                with self.subTest(pair=pair, metallic=metallic):
+                    a, b = (panel(rgb, metallic) for rgb in pair)
+                    # The offline grade differs in secondary channels. Check
+                    # the changing channel plus all channels at grazing.
+                    channel = 1 if pair[0][0] == 0 else 0
+                    np.testing.assert_allclose(a[:, channel], b[:, channel], atol=3)
+                    np.testing.assert_allclose(a[-2:], b[-2:], atol=2)
+
+    def test_white_diffuse_bound_and_live_reflection(self):
+        # The unoccluded maximum is not directly along the sun. Compare the
+        # analytic bound with GPCH 26 at the maximizing normal, including c11.
+        light = pm.CLEAR_DAY
+        for byte, metallic in ((252, True), (255, False)):
+            entry = pm.paint.shade(pm.paint.ForzaColour(1, (byte,) * 3, metallic, ""))
+            base = np.array(entry["g_vec3TintColour2"][:3])
+            weights = base * pm.paint.REC601
+            normal = pm.unit(
+                -(weights @ light["sun"]) * pm.unit(light["sun_dir"])
+                - (weights @ light["amb_lower"]) * pm.unit(light["amb_dir"])
+            )
+            tangent = pm.unit(np.cross(normal, [0, 1, 0]))
+            ndv = np.array([1.0, 0.2, 0.1])
+            eye = ndv[:, None] * normal + np.sqrt(1 - ndv**2)[:, None] * tangent
+            hdr, parts = pm.shade(entry, normal, eye, env=np.ones(3), parts=True)
+            diffuse = (parts["ambient"] + parts["sun"]) @ pm.paint.REC601
+            np.testing.assert_allclose(diffuse, 1.70 * np.array([0.95813149, 0.67693896, 0.45141343]))
+            np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * np.array([0.025, 0.3, 0.4]))
+
+            # Combined result at the same view, including reflection and glint.
+            np.testing.assert_allclose(hdr @ pm.paint.REC601, [1.67121, 1.65904, 1.44506], atol=1e-5)
+
 
 class Shade(unittest.TestCase):
     def test_no_broad_lobes_retains_the_glint(self):
