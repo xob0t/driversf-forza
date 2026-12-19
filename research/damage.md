@@ -278,16 +278,49 @@ bumper, misclassifying externally visible recessed panels (e.g. mid-engined `FER
 tail panel sitting below its `trunk` lip) into `bay`/`boot`/`front`/`rear` and stretching
 engine-bay textures over them.
 
-**Fix (`damage.split_exposed`, `_seen_zone_triangles`):** After zone voting, zone triangles (not
-`inner` undersides) are tested with `trim_art.seen_from_outside` (orthographic depth buffers of
-non-glass geometry from 8 level, 8 at 35°, and 1 top-down view). Visible triangles keep their
-Forza trim; hidden triangles keep their exposed-zone projections.
+**Fix (`damage.split_exposed`, `_seen_zone_triangles`):**
+1. After zone voting, zone triangles (not `inner` undersides) first run through
+   `trim_art.seen_from_outside` (orthographic depth buffers of non-glass geometry at 2 cm pixels
+   from 8 level, 8 at 35°, and 1 top-down view).
+2. `seen_from_outside`'s 2 cm depth buffer and 3×3 hole fill alias fine slatted grilles (e.g.
+   `FM4:FER_512TR_91`'s 9.3 mm horizontal rear slats with 19.3 mm gaps) into solid walls, leaving
+   externally visible grille backings (`body/frame` at `z = 2.087`, normal `(0, 0, +1)` facing
+   straight rear under `trunk`'s overhang) tagged as `bay-z` (`_RADIATOR`), and zone maps also
+   assigned unoccluded trims behind fixed grilles or bumpers to `bay`/`boot`. Remaining
+   non-downward (`not -y`) zone triangles therefore run through exact front-facing ray-triangle
+   occlusion (`_ray_panel_visibility`: 7 interior barycentric probes per triangle across 33
+   upper-hemisphere directions — 8 azimuths at 0°/18°/35°/65° plus top-down — against all
+   non-glass/non-skip LOD triangles tagged with their covering panel). A triangle stays in its
+   zone only when the zone's removable panel actually occludes it (`best_panel_dot > 0`) and no
+   unobstructed intact view sees it more face-on (`best_miss_dot <= best_panel_dot`); if another
+   removable panel occludes it and covers it in `zone_maps` (e.g. behind-bumper structure under an
+   overhanging hood/trunk), it reassigns to that bumper zone, otherwise it returns to Forza trim.
+3. `ZONE_SKIP` (`bumper*`, `exhaust*`, `numplate*`, `numberplate*`) now applies to `bay` as well
+   as `boot`/`rear`/`front`: removable bumpers, bumper frames, exhausts and plates are not
+   chassis engine-bay structure (previously `bumperFa/frame` on `BMW_M5_12`, `bumperRa/frame` on
+   `FER_F40_87`, `bumperRa/matte_colors` on `FER_F50_95`, and `exhaust*` on `FER_355Challenge_95`
+   and `FER_512TR_91` took `bay` tags).
 
-**Roster survey (573 cars, LOD 1):** Returns 577,066 triangles across all 573 cars to trim
-(median 3.7 m²/car, 34% of zone area; up to 9.2 m² on open/skeletal cars): grille backings,
-radiator faces, arch liners, scuttles, visible underbodies, and recessed tail panels (F355 LOD 1:
-bay 894 -> 537, boot 1,055 -> 361, rear 264 -> 39, front 88 -> 43). Confirmed in game on F355
-Challenge and Carlton, intact and damaged.
+**Roster survey (723 cached cars, disc + FM4 DLC, LOD 1; 0 errors):**
+- Initial depth-buffer pass (573 disc cars): returned 577,066 triangles to trim (median
+  3.7 m²/car, 34% of zone area).
+- Exact ray-visibility + panel-occlusion + `ZONE_SKIP` pass (723 cars, before vs after `5584252d`):
+  - 718 / 723 cars changed in at least one exposed zone (`644,343 -> 309,983` total exposed-zone
+    triangles).
+  - 675 / 723 cars return non-`-y` body/trim triangles to Forza trim (`97,736` tris / `2,100.2 m²`
+    -> `76,019` tris / `1,940.8 m²`: `21,717` triangles / `159.4 m²` restored to trim while
+    preserving `92.4%` of genuine cavity area; controls `BMW_M5_12` `4.19 -> 4.05 m²`,
+    `NIS_SkylineGTRVspec_95` `4.25 -> 4.25 m²`, `NIS_SkylineGTRVSpecII_02` `4.57 -> 4.51 m²`).
+  - 557 / 723 cars drop `bumper*`/`exhaust*`/`numplate*` from `bay` (`105,697 -> 0` triangles).
+  - Per-zone totals: `bay 453,769 -> 171,695`, `boot 131,072 -> 67,692`, `rear 42,619 -> 44,209`,
+    `front 16,883 -> 26,387` (behind-bumper structure reassigned out of `bay`/`boot`).
+- **Confirmed-runtime (VM):** paired runs `vm1-20261219-170313` (before, `5584252d`) and
+  `vm1-20261219-170602` (after) with `-Damage -DamagePanels -Views front` on `FER_512TR_91`,
+  `CAD_Eldorado_59`, `FER_F50_95`, and `BMW_M5_12`. The diagonal grey triangles behind
+  `FER_512TR_91`'s rear slats, the bright backing behind `CAD_Eldorado_59`'s rear grille, and
+  `FER_F50_95`'s grey taillight surround backing disappear intact, while `CAD_Eldorado_59`'s
+  detached hood bay / open boot tub, `BMW_M5_12`'s open boot, and `FER_512TR_91`'s detached
+  rear-bumper beam remain intact and properly textured.
 
 ## Mirrors that hang beside the car (#187, #193)
 
