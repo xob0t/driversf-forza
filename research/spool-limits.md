@@ -207,6 +207,57 @@ entries, 0x2AA000..0x3F1000, matched byte for byte on each route including
 package ID edits (`out/vehc-match/real.log`, `out/vehc-match/dsfcars.log`).
 These checks do not exercise a live game's asynchronous disk or renderer.
 
+#### Matched builds and in-game reads (2026-12-20)
+
+The standard batch options now select the plugin buffer and damage.
+The standalone converter opts in with `--vehicle-buffer`. A batch with
+`--port "--mdxn-limit 0x2C0000 --damage"` still uses the stock read limit.
+The explicit MDXN option sets the same per-kind budget as before, separate
+from the rounded read check. The outer version is decided again at write
+time from the final entry layout, after variants, retries and ID changes.
+
+Paired batches against 00a5f014 used the same hosts, sources and IDs.
+These are targeted cases, not a projection for all 721 models.
+
+| Inputs | Stock read limit | Extended read limit |
+| --- | --- | --- |
+| 12 cars with GUI and packages (`out/before`, `out/after`) | 562,221,056 B | 578,920,448 B |
+| 599XX, MC12 Corsa, R18 TDI (`out/intbefore`, `out/intafter`) | 506,404,864 B | 510,877,696 B |
+
+All 30 builds passed lint. The first group retained whole exterior cabins
+on the 370Z, Ibiza Cupra, 250 GTO, Venom GT and Viper and recovered them
+from the chase ring on the Country Squire, Sport quattro, S65 AMG, Jeep
+Grand Cherokee SRT8 and GT-R. These ten retained 38 calipers. The Beetle
+and Durango control chunks stayed byte-identical. The second group gained
+12 calipers. The R18 kind-1 read grew from 0x266000 to 0x2D8000, replacing
+the 4 mm cockpit reduction with the original mesh (181,035 to 213,177
+indices). Some atlas mip reductions remain on the 370Z, Venom, S65 and R18.
+The two render comparisons (`out/rc/vehicle-buffer`, `out/rc/intvehicle-buffer`)
+showed 13 changed cars and no new flags.
+
+All 72 vehicle payloads in the first group's 24 packages agreed with their
+worker chunks and merged entries. Desktop and web assembly agreed on which
+packages require the buffer. Removing just its capability from the plugin
+set refused the ten v4 packages and accepted both v3 controls.
+
+**Confirmed-runtime, PC 1.04, VM1.** With traffic, visual damage and
+spool tracing, the stock-size merged control `vm1-20261220-014756` completed
+five switches and cockpit visits. Driver peaked at 1,158 MiB private and
+1,390 MiB sampled virtual. No larger buffer was requested.
+
+The package run `vm1-20261220-015514` used vanilla Install data and
+13 car packages, including an R18 remapped from 3 to 304. The plugin kept
+all 13. All nine switches, damage calls and cockpit visits succeeded
+(304, 5, 4, 3, 11, 1, 304, 4, 3). All 17 logged large reads matched
+their serialized, sector-rounded sizes and used one address, 0x065A1000.
+The R18 read 0x311000, 0x2D8000 and 0x31A000, covering all three kinds.
+The largest was the Venom full entry at 0x3F1000. Driver peaked at
+1,198 MiB private and 1,430 MiB sampled virtual. All 87 spool samples
+had a null heap field. Peak pool 9 use was 149,408 bytes and 820 nodes,
+pool 10 was 20,272 and 88, pool 11 was 111,584 and 382. This run used
+different cars from the merged control, so the peak difference cannot
+be attributed to the buffer.
+
 ## Exterior cabin packing
 
 Kind 2 is the clean exterior. The read size for either buffer includes
