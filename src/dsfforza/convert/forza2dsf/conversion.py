@@ -78,6 +78,8 @@ class ConvertOptions:
     # port_car's check_entry for kind 2, the checks that would otherwise step the whole
     # exterior to a coarser LOD. None: no check, the whole cabin.
     exterior_check: Callable | None = None
+    # Retry the rejected cabins in a smaller encoding after finding a fallback.
+    recover_cabin: Callable | None = None
     # Why the host is the same vehicle as the Forza car (host_select.same_vehicle),
     # or None. When Forza's cockpit carbin is a placeholder (cockpit.is_stub), such a
     # host keeps its own vanilla interior (cockpit, gauges, wheel, hands, head camera)
@@ -909,6 +911,7 @@ def convert(
             ("rear half of the chase ring", lambda: chase.ensure_culled(rear=True)),
             ("LOD 1", lambda: None),
         ]
+        rejected = []
         for name, get_sections in tries:
             sections = get_sections()
             drsp.children = list(original)
@@ -916,23 +919,33 @@ def convert(
             build_exterior(chase, sections, body_cache=body_cache if sections is not None else None)
             size = entry_size(child(exterior, "MDXN"))
             problems = [] if sections is None or opts.exterior_check is None else opts.exterior_check(exterior)
+            flat = {
+                "atlas_triangles": chase.binding.atlas_triangles,
+                "flat_triangles": chase.binding.flat_triangles,
+            }
+            if not sections:
+                flat = {}
             if not problems:
-                flat = {
-                    "atlas_triangles": chase.binding.atlas_triangles,
-                    "flat_triangles": chase.binding.flat_triangles,
-                }
-                report["chase_cabin"] = {**chase.report, "cabin": name, "mdxn": size, **(flat if sections else {})}
                 if sections is None and report.get("brake_rotors_simplifiable"):
                     report["brake_rotors_crowded_cabin"] = True
+                elif rejected:
+                    recovered = opts.recover_cabin(stream, full, seed, exterior, rejected, opts.exterior_check)
+                    if recovered is not None:
+                        name, flat, report["exterior"] = recovered
+                        size = entry_size(child(exterior, "MDXN"))
+                        log(f"exterior entry: packed {name} to fit")
+                report["chase_cabin"] = {**chase.report, "cabin": name, "mdxn": size, **flat}
                 log(
                     f"exterior entry: the cabin from {name}, MDXN {size:#x}"
                     + (
                         f"; textured triangles {flat['atlas_triangles']} from the atlas, {flat['flat_triangles']} flat"
-                        if sections
+                        if flat
                         else ""
                     )
                 )
                 return
+            if opts.recover_cabin is not None:
+                rejected.append((_copy.deepcopy(exterior), (name, flat, report["exterior"])))
             log(f"exterior entry: the cabin from {name}: MDXN {size:#x}, over: {'; '.join(problems)}")
 
     chase = None

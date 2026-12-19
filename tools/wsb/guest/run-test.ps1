@@ -84,6 +84,7 @@ param(
     [switch]$CopyRepoFiles, # copy files from -RepoDir into the run folder instead of linking them (the VM's C:\Repo is a
                          # VMware shared folder; tools\wsb\run-series.ps1 -Vm)
     [int]$MemorySeconds = 5, # memory.csv sample interval (0: none); peaks go into result.json "memory"
+    [switch]$SpoolTrace, # also log vehicle pools and shared spool read buffer to spool.log
     [int]$StallSeconds = 120, # Story stage: give up once Driver.exe's private bytes have made no new high (+4 MB) for this
                          # long (a hung load); a slow load that still grows is waited for
     [int]$StorySeconds = 900, # Story stage: give up after this long in any case
@@ -121,7 +122,7 @@ $memoryJob = $null
 if ($MemorySeconds -gt 0) {
     $memoryJob = [powershell]::Create()
     [void]$memoryJob.AddScript({
-        param($csv, $seconds, $state, $started)
+        param($csv, $seconds, $state, $started, $spoolScript)
         $mb = { param($bytes) [math]::Round([double]$bytes / 1MB) }
         $state.totalMB = & $mb (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
         $state.minAvailableMB = [double]::MaxValue
@@ -151,6 +152,11 @@ if ($MemorySeconds -gt 0) {
                         Where-Object Name -like "pid_$($driver.Id)_*")
                     $row.driverGpuDedicatedMB = & $mb ($own | Measure-Object DedicatedUsage -Sum).Sum
                     $row.driverGpuSharedMB = & $mb ($own | Measure-Object SharedUsage -Sum).Sum
+                    if ($spoolScript) {
+                        $trace = Join-Path (Split-Path $csv) 'spool.log'
+                        try { & $spoolScript | Add-Content $trace }
+                        catch { Add-Content $trace $_.Exception.Message }
+                    }
                 }
                 $state.samples++
                 $state.minAvailableMB = [math]::Min($state.minAvailableMB, $row.availableMB)
@@ -165,6 +171,8 @@ if ($MemorySeconds -gt 0) {
             for ($i = 0; $i -lt $seconds * 4 -and -not $state.stop; $i++) { Start-Sleep -Milliseconds 250 }
         }
     }).AddArgument((Join-Path $RunDir 'memory.csv')).AddArgument($MemorySeconds).AddArgument($memory).AddArgument($started)
+    $spoolScript = if ($SpoolTrace) { Join-Path $RepoDir 'tools\game\dump-spool-limits.ps1' }
+    [void]$memoryJob.AddArgument($spoolScript)
     $memoryHandle = $memoryJob.BeginInvoke()
 }
 function Stop-MemorySampler {
