@@ -798,29 +798,78 @@ candidate against the two Mazda strips, the Ferrari repeaters and the 370Z
 lens/bulb pair before using it. Shader state alone identifies what switches
 together without locating individual emitters.
 
+### Native v4 ground-truth lamp planning (Stage 3)
+
+**Confirmed-static (723-car offline survey across 99 real assigned hosts: 175 FH1, 548 FM4;
+0 errors, `max T = 9 < 16`) & confirmed-runtime (paired headless VM `-Lights -Palette 0`
+runs `vm1-20261219-164356`/`vm1-20261219-165333` for `NIS_GTR_12`, `FOR_FocusZX4_05`,
+`DOD_StealthTurbo_96`, `FOR_MustangGT_05` and `vm1-20261219-170907`/`vm1-20261219-171859`
+for `FER_F50_95`, `CHE_CorvetteStingray_67`, `FOR_RS200Evolution_87`, `PEU_207RC_07`).** With native v4 GPU shaders (`FORZA_LensMultiply`,
+`FORZA_LampCover`, `FORZA_LampGlass`, `FORZA_LampBacking`) rendering all optical layers,
+`LampPlan.build(..., native_optics=True)` uses Forza's decoded emitting techniques
+(`research/forza-lenses-re.md` §2, `forza_render._FH1_*` / `_FM4_GLOW`) as ground truth:
+
+- **Passive optical layers never create emitting lamps or `fallback_lenses` (#563, #275):**
+  `detail_glass_*`, `lights_glass`, `glass`, `lights_gls_noemit`, `textured_reflector`,
+  and `reflector` do not emit in Forza's shaders. Skipping them in `_build_native_plan`
+  drops `plan.fallback_lenses` from `44` cars (`133` subsections) to `0`, stops red lenses
+  over FH1 `fogred` from taking `0x18` running tail slots (`5` cars -> `0`: `NIS_GTR_12`,
+  `cad_ctsvcoupe_11`, `fer_f142_10`, `FER_F151_11`, `NIS_SkylineGTRVSpecII_02`, #563),
+  stops front `detail_glass_amber` over `head_light` from reverting to opaque `Lights` and
+  occluding headlamps (`DOD_StealthTurbo_96`, `FOR_MustangGT_05`, #275), keeps cover-only
+  blanked headlamps native (`MIT_HKS_06`), and drops passive stolen host slots from `612`
+  across `240` cars to `0` (`26` slots remain strictly on the `13` genuine bare-headlight
+  FM4 cars). Passive layers receive broken-lamp shatter `s9.byte2` exclusively via
+  `bind_native_optics()` (`optics_tri_lamp`), separated from emitting `tri_lamp`
+  (`emit_light_map`) so `plan_backing_specs` never mistakes shatter bindings for glow.
+- **FH1 emitting techniques as ground truth:**
+  - `linred` / `rinred` emit `IndicatorRedLightColor * indicator_l/r` -> `INDICATOR`
+    (`0x04`/`0x05`, colour `RED`), fixing all `6` FH1 cars (`AST_V12Zagato_12`,
+    `BMW_Z4sDrive28i_12`, `FER_250GT_60`, `FOR_GT40_66`, `SHE_CobraDaytona_65`,
+    `TOY_RAV4Sport_04`) where they previously became `TAIL (0x18)`.
+  - `slinlorange` / `slinrorange` emit `SideLightsOrangeColor * sidelight * (0.5 + 0.5 * ind)`
+    -> `DRL_IND` (`0x14`/`0x15`, `AMBER`), restoring running sidelight glow on all `32` FH1 cars.
+  - `fullbeam` has no DSF high-beam state (passive `0` glow in `lamp_shaders.py`) and is
+    skipped on all `66` FH1 cars; FH1 `head_light`/`head_light2` has no shader glow when an
+    FH1 head emitter (`oldhead`/`hidhead`/`xenonhead`/`lights_gls_*head`) exists (`17/17`
+    cars) and is skipped. `fogred` (`41` cars) and `fogwhite` (`40` cars) remain `FOG (0x0C)`.
+- **No legacy `r.seen == "red"` stripping of real emitters:** Under `native_optics=True`,
+  real Forza emitters keep their decoded function (`78` cars / `159` wrong-function emitter
+  subsections -> `0`), restoring `reverse_light` on `PEU_207RC_07`, `PEU_207Super2000_07`,
+  `BMW_Z8_00`, `NIS_Versa_09`, etc., and amber indicators on `AUD_TTRS_10`, `BMW_M6_13`, etc.
+- **Per-LOD FM4 bare-headlight promotion:** `_promote_fm4_bare_heads` promotes front
+  reflectors (`headlightL/R` and `_bare_head_units`, including `detail_glass_clear` covers)
+  only on FM4 LODs with zero `head_light*` emitter (`13` cars, including `POR_16_RSSpyder_08`
+  LOD 1 and `MER_CLKGTR_98`), and `plan_backing_specs` evaluates `has_head_tech` per LOD.
+- **`BRAKE_IND` priority and two-tier `_pair_entry`:** Raising `PRIORITY[BRAKE_IND]` to `3`,
+  splitting `same_partner` from degraded `fallback_partner`, generalizing Tier 1 same-end
+  `SIDELESS` pairing to any side pair (`C+L` as well as `L+R`), and adding Tier 2 last-resort
+  cross-end `SIDELESS` pairing drops unlit non-fog emitters across the 723-car roster from
+  `8` (`7` reverse, `1` indicator) to `0` (`MAZ_Miata_94`, `BMW_2002Turbo_73`,
+  `LOT_Elise_99`, `SHE_Series1_99`) and dead real emitting techniques from `6` cars (`10`
+  entries) to `2` (`AUS_MiniCooperS_65` / `AUS_ShowCaseMiniCooperS_65` rear boot plate
+  `oldhead`, intentionally unlit per #264).
+
 ### Open
 
-1. **Lens reflection & blend states (#89):** Bake does not add `detail_glass_*`
-   specular reflection; pass tables aren't decoded.
-2. **LOD-3 missing lamps & throttle check (#103):** `FOR_EscortRSCosworth_92`
+1. **LOD-3 missing lamps & throttle check (#103):** `FOR_EscortRSCosworth_92`
    and `TOY_6_SC430_08` draw only `lights_glass` at Forza LOD 3 (almost no
    lamps in full entry); ZR1 `lindtailside` braking-vs-running not yet driven
    on throttle in game.
-3. **Pop-up head lamps (#122):** Cannot rise with lights.
-4. **Wrong-end & unlit rear entries (#146):** 6 lamps on 4 cars still sit on
-   other-end entries; 3 cars' reverse lamps stay unlit (host 161 / short hosts);
-   fog lamps on full hosts stay unlit.
-5. **Darkened red on bright red bodies (#166):** e.g. Devon GTX tails read dark
-   maroon by day (roster survey kept `red_lens_scale`).
-6. **Partly scrambled swatch lenses (#229):** Viper CC left head (343/1000
+2. **Pop-up head lamps (#122):** Cannot rise with lights.
+3. **Wrong-end rear entries on 8-slot hosts (#146):** `7` cars (`11` slots) on
+   8–12 slot hosts (`126`, `161`, `193`, `198`) still place overflow rear lamps
+   on front entries; `59` fog lamps on full hosts stay unlit (`0` unlit non-fog
+   emitters across 723 cars).
+4. **Partly scrambled swatch lenses (#229):** Viper CC left head (343/1000
    texels), Scirocco R tails (39/1400).
-7. **Derived lamp glow & white `lights_gls_*` tails (#404, #416, #422):**
-   Replace fitted alpha rankings (`DAY_HEAD_ALPHA`, `TAIL_RED_ALPHA`,
-   `TAIL_DARK`), decode FH1 clear `lights_gls_*` red tails (RS500), multi-cluster
-   head area, Viper amber bumper squares, and coarse lens texels (#418).
-8. **FM4 high stop & cluster gap (#512, #515):** `HIGH_BRAKE_RISE` 8 cm (FM4)
+5. **Derived lamp glow & multi-cluster head area (#404, #416, #422):**
+   Multi-cluster day-lit head area on `DOD_126_ViperGTSR_03` (`#416` item 1)
+   and FM4 `DAY_HEAD_ALPHA` day-glow level still wait on FM4/FH1 runtime glow
+   calibration.
+6. **FM4 high stop & cluster gap (#512, #515):** `HIGH_BRAKE_RISE` 8 cm (FM4)
    and `CLUSTER_GAP` 0.2 m remain undecoded.
-9. **Other notes:** Detachable lamp panels falling off unchecked (`damage.md`);
+7. **Other notes:** Detachable lamp panels falling off unchecked (`damage.md`);
    `b0` / `(pi, pi)` fields (direction gates flare sprite, `draw-distance.md`);
    ported traffic cars not seen via `RequestTrafficVehicles` (`swapWithModel`
    crashes); keep `-Lights` runs to <=5 IDs; front copy in `-Lights` never faces

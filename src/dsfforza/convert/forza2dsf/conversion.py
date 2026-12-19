@@ -593,6 +593,7 @@ def convert(
                 seen = lights.seen_sampler(tex_full.texturing.atlases)
             fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
             native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
+            native_optics = bool(tex_full is not None and tex_full.texturing.native_optics)
             drawn_lods = frozenset(opts.lods.values()) | {opts.exterior_lod}
             lamps = lights.LampPlan.build(
                 car.body,
@@ -604,11 +605,18 @@ def convert(
                 fh1=fh1,
                 native_lenses=native_lenses,
                 drawn_lods=drawn_lods,
+                native_optics=native_optics,
             ).assign(payload(stream, child(child(full, "NONR"), "UPVH")))
             if tex_full is not None and lamps.fallback_lenses:
                 tex_full.texturing.drop_native_optics(lamps.fallback_lenses)
             if tex_full is not None:
-                active_optics = set(tex_full.texturing.optics_mul_map) | set(tex_full.texturing.optics_cov_map)
+                t_opt = tex_full.texturing
+                passive_subs = {
+                    sid
+                    for sid in (set(t_opt.optics_backing_subs) | set(t_opt.optics_glass_subs))
+                    if not lamps.emit_light_map_by_id(sid)
+                }
+                active_optics = set(t_opt.optics_mul_map) | set(t_opt.optics_cov_map) | passive_subs
                 if active_optics:
                     lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
             report["lights"] = lamps.report()

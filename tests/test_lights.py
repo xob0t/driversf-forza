@@ -934,3 +934,222 @@ def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():
     plan_stang = lights.LampPlan.build(stang, _Place(), 0.0, texel=lambda _s, u, _t: tex_stang.get(id(u)))
     stang_head_subs = {sid for (sid, _k), key in plan_stang.tri_lamp.items() if key[0] == lights.HEAD}
     assert id(stang[2].subsections[0]) in stang_head_subs and id(stang[2].subsections[1]) in stang_head_subs
+
+
+def test_native_optics_passive_layers_never_steal_slots_or_fallback():
+    """Stage 3: under native_optics=True, passive detail_glass_*, lights_glass, glass,
+    textured_reflector, and reflector never create emitting lamps or fallback_lenses (#563, #275)."""
+    from dsfforza.formats import upvh as uv
+
+    # NIS_GTR_12 (#563): red lens over rear fogred must stay passive, fogred stays FOG (0x0C).
+    # DOD_StealthTurbo_96 / FOR_MustangGT_05 (#275): amber lens over front head_light must stay passive.
+    # LOT_Elise_99: passive textured_reflector must not steal slots from reverse_light.
+    fog_lens = _quad("bumperRa", "detail_glass_red", 0.0, -2.05)
+    fog_bulb = _quad("bumperRa2", "fogred", 0.0, -2.00)
+    amber_l = _quad("glassLHL", "detail_glass_amber", 0.6, 2.05)
+    amber_r = _quad("glassRHL", "detail_glass_amber", -0.6, 2.05)
+    head_l = _quad("headlightL", "head_light", 0.6, 2.00)
+    head_r = _quad("headlightR", "head_light", -0.6, 2.00)
+    tail_l = _quad("taillightL", "taillight2S", 0.6, -2.00)
+    tail_r = _quad("taillightR", "taillight2S", -0.6, -2.00)
+    rev_l = _quad("revL", "reverse_light", 0.4, -2.00)
+    refl_l = _quad("reflL", "textured_reflector", 0.6, -1.98)
+    car = [fog_lens, fog_bulb, amber_l, amber_r, head_l, head_r, tail_l, tail_r, rev_l, refl_l]
+    native = frozenset({id(fog_lens.subsections[0]), id(amber_l.subsections[0]), id(amber_r.subsections[0])})
+
+    places = [(0.6, 2.0), (-0.6, 2.0), (0.6, -2.0), (-0.6, -2.0), (0.4, -2.0), (0.0, -2.0)]
+    parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places), places)
+    try:
+        plan = lights.LampPlan.build(
+            car,
+            _Place(),
+            0.0,
+            native,
+            fh1=True,
+            native_lenses=native,
+            native_optics=True,
+        ).assign(b"")
+    finally:
+        uv.parse = parse
+
+    assert plan.fallback_lenses == set()
+    # No fake INDICATOR from front detail_glass_amber, no fake TAIL from rear fog detail_glass_red.
+    fns = {l.function for l in plan.lamps.values()}
+    assert lights.INDICATOR not in fns, fns
+    assert (id(fog_lens.subsections[0]), 0) not in plan.tri_lamp
+    assert (id(amber_l.subsections[0]), 0) not in plan.tri_lamp
+    assert (id(refl_l.subsections[0]), 0) not in plan.tri_lamp
+    fog_lamp = plan.lamps[plan.tri_lamp[(id(fog_bulb.subsections[0]), 0)]]
+    assert fog_lamp.function == lights.FOG and fog_lamp.type == 0x0C
+    # bind_native_optics binds passive layers for shatter (s9.byte2) without polluting emit_light_map.
+    passive = native | {id(refl_l.subsections[0])}
+    plan.bind_native_optics(car, _Place(), 0.0, passive)
+    assert plan.light_byte(refl_l.subsections[0], 0) > 0
+    assert plan.emit_light_map(refl_l.subsections[0]) is None
+    assert plan.emit_light_map(tail_l.subsections[0]) is not None
+
+
+def test_fh1_emitting_techniques_ground_truth():
+    """Stage 3: FH1 linred/rinred -> red INDICATOR (0x04/0x05), slin*orange -> DRL_IND (0x14/0x15),
+    fullbeam skipped, and FH1 head_light skipped when an FH1 head emitter exists."""
+    car = [
+        _quad("headL", "oldhead", 0.6, 2.0),
+        _quad("headR", "oldhead", -0.6, 2.0),
+        _quad("fbL", "fullbeam", 0.4, 2.0),
+        _quad("hlL", "head_light", 0.5, 2.0),
+        _quad("slinL", "slinlorange", 0.7, 2.0),
+        _quad("slinR", "slinrorange", -0.7, 2.0),
+        _quad("tailL", "taillight2S", 0.6, -2.0),
+        _quad("tailR", "taillight2S", -0.6, -2.0),
+        _quad("indL", "linred", 0.7, -2.0),
+        _quad("indR", "rinred", -0.7, -2.0),
+    ]
+    plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True, native_optics=True)
+    # fullbeam and FH1 head_light alongside oldhead create no lamps.
+    assert (id(car[2].subsections[0]), 0) not in plan.tri_lamp
+    assert (id(car[3].subsections[0]), 0) not in plan.tri_lamp
+    # linred/rinred are red indicators (0x04/0x05, colour RED), NOT tail lamps.
+    lin = plan.lamps[plan.tri_lamp[(id(car[8].subsections[0]), 0)]]
+    rin = plan.lamps[plan.tri_lamp[(id(car[9].subsections[0]), 0)]]
+    assert (lin.function, lin.type, lin.colour) == (lights.INDICATOR, 0x04, lights.RED)
+    assert (rin.function, rin.type, rin.colour) == (lights.INDICATOR, 0x05, lights.RED)
+    # slinlorange/slinrorange are DRL_IND (0x14/0x15, colour AMBER).
+    slin_l = plan.lamps[plan.tri_lamp[(id(car[4].subsections[0]), 0)]]
+    slin_r = plan.lamps[plan.tri_lamp[(id(car[5].subsections[0]), 0)]]
+    assert (slin_l.function, slin_l.type, slin_l.colour) == (lights.DRL_IND, 0x14, lights.AMBER)
+    assert (slin_r.function, slin_r.type, slin_r.colour) == (lights.DRL_IND, 0x15, lights.AMBER)
+    # An FH1 car with head_light and NO FH1 head emitter still keeps head_light.
+    hl_only = [_quad("headL", "head_light", 0.6, 2.0)] + TAILS
+    plan_hl = lights.LampPlan.build(hl_only, _Place(), 0.0, fh1=True, native_optics=True)
+    assert plan_hl.tri_lamp[(id(hl_only[0].subsections[0]), 0)][0] == lights.HEAD
+
+
+def test_native_optics_seen_red_never_strips_real_emitters():
+    """Stage 3: under native_optics=True, legacy seen='red' must never strip real Forza
+    reverse_light or indicator_left/right onto TAIL (PEU_207RC_07, BMW_Z8_00, NIS_Versa_09)."""
+    rev = _quad("revL", "reverse_light", 0.4, -2.0)
+    ind = _quad("indL", "indicator_left", 0.7, -2.0)
+    car = [rev, ind] + TAILS
+    plan = lights.LampPlan.build(
+        car,
+        _Place(),
+        0.0,
+        seen=lambda _s, _u, _t: "red",
+        native_optics=True,
+    )
+    assert plan.tri_lamp[(id(rev.subsections[0]), 0)][0] == lights.REVERSE
+    assert plan.tri_lamp[(id(ind.subsections[0]), 0)][0] == lights.INDICATOR
+
+
+def test_brake_ind_priority_and_cross_end_pair_entry_rescue():
+    """Stage 3: BRAKE_IND pairs TAIL L+R and uses spare opposite-end slots instead of degrading
+    to 0x18 (CHE_CorvetteStingray_67 on host 161), and 8-slot hosts with 9 real functions
+    merge SIDELESS pairs (including BRAKE C+L and last-resort HEAD L+R: MAZ_Miata_94, BMW_2002Turbo_73)."""
+    from dsfforza.formats import upvh as uv
+
+    # Case 1: CHE_CorvetteStingray_67 pattern (2 rear slots + 6 front slots).
+    corv = [
+        _quad("headL", "oldhead", 0.6, 2.0),
+        _quad("headR", "oldhead", -0.6, 2.0),
+        _quad("tailL", "taillight2S", 0.4, -2.0),
+        _quad("tailR", "taillight2S", -0.4, -2.0),
+        _quad("indL", "lindtailside", 0.6, -2.0),
+        _quad("indR", "rindtailside", -0.6, -2.0),
+        _quad("revL", "reverse_light", 0.2, -2.0),
+    ]
+    places_161 = [(0.6, -2.0), (-0.6, -2.0)] + [(0.6, 2.0), (-0.6, 2.0)] * 3
+    parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places_161), places_161)
+    try:
+        plan_c = lights.LampPlan.build(corv, _Place(), 0.0, fh1=True, native_optics=True).assign(b"")
+    finally:
+        uv.parse = parse
+    slot_types = {lid: lp.type for _, lid, lp in plan_c.slots if lp is not None}
+    ind_l = plan_c.lamps[plan_c.tri_lamp[(id(corv[4].subsections[0]), 0)]]
+    ind_r = plan_c.lamps[plan_c.tri_lamp[(id(corv[5].subsections[0]), 0)]]
+    assert slot_types[ind_l.light_id] == 0x19 and slot_types[ind_r.light_id] == 0x1A
+    assert plan_c.unlit == []
+
+    # Case 2: MAZ_Miata_94 pattern on 8-slot host 126 (4 front + 4 rear, 9 real functions + BRAKE C+L).
+    miata = [
+        _quad("headL", "oldhead", 0.6, 2.0),
+        _quad("headR", "oldhead", -0.6, 2.0),
+        _quad("slinL", "slinlorange", 0.7, 2.0),
+        _quad("slinR", "slinrorange", -0.7, 2.0),
+        _quad("tailL", "taillight2S", 0.5, -2.0),
+        _quad("tailR", "taillight2S", -0.5, -2.0),
+        _quad("brkC", "tail_light", 0.0, -2.0),
+        _quad("brkL", "tail_light", 0.5, -2.0),
+        _quad("indL", "indicator_left", 0.7, -2.0),
+        _quad("indR", "indicator_right", -0.7, -2.0),
+        _quad("revL", "reverse_light", 0.3, -2.0),
+        _quad("revR", "reverse_light", -0.3, -2.0),
+    ]
+    places_126 = [
+        (0.6, -2.0),
+        (0.6, -2.0),
+        (-0.6, -2.0),
+        (-0.6, -2.0),
+        (0.6, 2.0),
+        (-0.6, 2.0),
+        (0.6, 2.0),
+        (-0.6, 2.0),
+    ]
+    parse, uv.parse = uv.parse, lambda _data: _Upvh(len(places_126), places_126)
+    try:
+        plan_m = lights.LampPlan.build(miata, _Place(), 0.0, fh1=True, native_optics=True).assign(b"")
+    finally:
+        uv.parse = parse
+    assert plan_m.unlit == [], plan_m.unlit
+    assert all(l.light_id is not None for l in plan_m.lamps.values())
+
+
+def test_fm4_bare_headlight_promotion_per_lod_and_detail_glass_clear():
+    """Stage 3: FM4 bare-headlight promotion runs per LOD (POR_16_RSSpyder_08), sees
+    detail_glass_clear covers (MER_CLKGTR_98), and never promotes passive glass (MIT_HKS_06)."""
+
+    def _lod_quad(name: str, mat: str, x: float, z: float, lod: int) -> carbin.Section:
+        verts = [
+            carbin.Vertex((x - 0.1, 0.4, z), (0, 0), (0, 0), (0, 0, 1)),
+            carbin.Vertex((x + 0.1, 0.4, z), (1, 0), (0, 0), (0, 0, 1)),
+            carbin.Vertex((x - 0.1, 0.6, z), (0, 1), (0, 0), (0, 0, 1)),
+            carbin.Vertex((x + 0.1, 0.6, z), (1, 1), (0, 0), (0, 0, 1)),
+        ]
+        sub = carbin.SubSection(mat, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 2, 1, 3])
+        return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=verts, subsections=[sub])
+
+    # POR_16_RSSpyder_08: LOD 1 has only textured_reflector, LOD 3 has head_light.
+    spyder = [
+        _lod_quad("headlightL", "textured_reflector", 0.6, 2.0, 1),
+        _lod_quad("headlightR", "textured_reflector", -0.6, 2.0, 1),
+        _lod_quad("headlightL", "head_light", 0.6, 2.0, 3),
+        _lod_quad("headlightR", "head_light", -0.6, 2.0, 3),
+    ] + TAILS
+    plan_s = lights.LampPlan.build(spyder, _Place(), 0.0, fh1=False, native_optics=True)
+    assert (id(spyder[0].subsections[0]), 0) in plan_s.tri_lamp
+    assert plan_s.tri_lamp[(id(spyder[0].subsections[0]), 0)][0] == lights.HEAD
+    assert (id(spyder[2].subsections[0]), 0) in plan_s.tri_lamp
+
+    # MER_CLKGTR_98: hooda textured_reflector behind glassLHL/RHL detail_glass_clear.
+    clk = [
+        _lod_quad("glassLHL", "detail_glass_clear", 0.6, 2.05, 1),
+        _lod_quad("glassRHL", "detail_glass_clear", -0.6, 2.05, 1),
+        _lod_quad("hooda", "textured_reflector", 0.6, 2.00, 1),
+        _lod_quad("hooda", "textured_reflector", -0.6, 2.00, 1),
+    ] + TAILS
+    plan_clk = lights.LampPlan.build(clk, _Place(), 0.0, fh1=False, native_optics=True)
+    assert plan_clk.tri_lamp[(id(clk[2].subsections[0]), 0)][0] == lights.HEAD
+    assert plan_clk.tri_lamp[(id(clk[3].subsections[0]), 0)][0] == lights.HEAD
+
+    # MIT_HKS_06: headlightL/R glass over chrome (no reflector) stays passive with zero fallback.
+    hks = [_lod_quad("headlightL", "glass", 0.6, 2.0, 1), _lod_quad("headlightR", "glass", -0.6, 2.0, 1)] + TAILS
+    plan_hks = lights.LampPlan.build(
+        hks,
+        _Place(),
+        0.0,
+        frozenset({id(hks[0].subsections[0]), id(hks[1].subsections[0])}),
+        fh1=False,
+        native_lenses=frozenset({id(hks[0].subsections[0]), id(hks[1].subsections[0])}),
+        native_optics=True,
+    )
+    assert not any(l.function == lights.HEAD for l in plan_hks.lamps.values())
+    assert plan_hks.fallback_lenses == set()
