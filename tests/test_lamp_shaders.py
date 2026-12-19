@@ -653,11 +653,9 @@ class TestReviewFixes(unittest.TestCase):
             chnk.write_chunk(out, None, root.children)
             return out.getvalue()
 
-        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LENS_MUL)))
-        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_COVER_FULL)))
-        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_BACKING_FULL)))
-        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_GLASS_FULL)))
-        self.assertFalse(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(b"\x01\x02\x03\x04\x05\x06\x07\x08")))
+        for uid in ls.LAMP_GPCH_UIDS:
+            self.assertEqual(dsfcar.shader_requirements(make_car_sp(uid)), ["archive.lamp_shaders_v4"])
+        self.assertEqual(dsfcar.shader_requirements(make_car_sp(b"\x01\x02\x03\x04\x05\x06\x07\x08")), [])
 
         with tempfile.TemporaryDirectory() as tmp:
             old_asi = Path(tmp) / "old.asi"
@@ -1779,7 +1777,7 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         for retired_hash in (0xF024A001, 0xF024A004, 0xF024A014, 0xF024A015, 0xF024A024, 0xF024A025):
             car_sp = _pkg_car_sp(struct.pack("<II", retired_hash, 100))
             with self.assertRaises(ValueError):
-                dsfcar._car_sp_uses_lamp_shaders(car_sp)
+                dsfcar.shader_requirements(car_sp)
             probs = dsfcar.car_sp_problems(car_sp, 1, 266)
             self.assertTrue(any("retired lamp-optics GPCH" in p for p in probs), probs)
 

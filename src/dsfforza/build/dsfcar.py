@@ -544,6 +544,7 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
       are always rejected.
     - Active lamp-optics GPCH UIDs (0xF024A011..13, 0xF024A034..39) require
       `archive.lamp_shaders_v4` in `manifest.requires`.
+    - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     """
     from dsfforza.convert import decal_shaders, lamp_shaders
 
@@ -586,10 +587,6 @@ def shader_requirements(car_sp: bytes) -> list[str]:
     if uids.intersection(decal_shaders.UIDS.values()):
         requires.append(decal_shaders.CAPABILITY)
     return requires
-
-
-def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
-    return "archive.lamp_shaders_v4" in shader_requirements(car_sp)
 
 
 def _clean_builder(value) -> str | None:
