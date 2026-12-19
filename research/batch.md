@@ -144,7 +144,11 @@ How a build runs:
   capped by `free_ram // RENDER_RAM` (`RENDER_RAM` = 400 MiB, `render_jobs`).
 - Failed cars are retried once without `--damage`, with `--no-cockpit`, or with
   `--no-forza-sound` where applicable; persistent failures are omitted and listed in
-  `batch-report.json`. Default `--port` options: `--mdxn-limit 0x2C0000 --damage`.
+  `batch-report.json`. The default is `--port "--vehicle-buffer --damage"`.
+  It enables the plugin's 4 MiB shared vehicle buffer for all three entries.
+  A build with `--port "--mdxn-limit 0x2C0000 --damage"` keeps the previous
+  2.5 MiB read ceiling. An explicit MDXN bound still applies when the plugin
+  buffer is selected. NONR and draw resource limits are independent of both.
 - `uv run dsff game_data prepare` builds `vehiclestats.lua` (via a Lua 5.1 constant-chunk
   evaluator from `ScriptsLuaScripts.fchunk`) and each game's `gamedb.slt`. Every tool reads
   the game folder from `DSF_GAME_DIR`.
@@ -415,7 +419,7 @@ was byte-identical across archive, `--no-archive`, and 721-car builds.
 
 ## Full-roster capacity and resource arena
 
-Full-roster build (`uv run dsff port_batch build --list tools/batches/all.txt --gui
+Historical full-roster build with the stock read buffer (`uv run dsff port_batch build --list tools/batches/all.txt --gui
 --wide-glyphs --id-policy asi --root-limit 3003 --packages --out out/final --jobs 8`): 573
 of 573 disc cars built and linted clean (plus 148 FM4 DLC cars -> 721 total with
 `--fm4-dlc-cars`).

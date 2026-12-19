@@ -52,8 +52,9 @@ probe; --install-lua also copies it to tools/game/lua/dsfcars/ported.lua).
 
 Size limits (research/spool-limits.md): each entry's NONR must fit the
 per-kind NONR buffer in the SSLP header (+0x08 + 4 * kind; the game memcpy's
-without a check), and MDXN stays at or under the largest vanilla MDXN of its
-kind (a bigger one crashed; the cause is still open).
+without a check). The rounded read must fit the selected vehicle buffer.
+Standalone builds also cap MDXN at the vanilla maximum of its kind unless
+--mdxn-limit or --vehicle-buffer raises it.
 
 Wheel placement (research/forza-sources.md): Forza's front is at -z and
 DSF's at +z, so the car is turned 180 degrees about y and translated. The wheelbase and
@@ -97,6 +98,7 @@ from dsfforza.convert import (
 )
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.forza2dsf import calipers
+from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import ENTRY_LIMIT, entry_size, layout, read_chunk, write_chunk
 from dsfforza.formats.forzazip import ForzaZip
 from dsfforza.formats.vehicle_mesh import child, payload
@@ -113,7 +115,7 @@ GAME_PREFERENCE = ("FH1", "FM4")
 FULL_LADDER = ("4:3,8:4,16:5", "4:4,8:4,16:5", "4:4,8:5,16:5", "4:5,8:5,16:5")
 EXTERIOR_LADDER = (1, 2, 3, 4)
 SHADOW_LOD = 5
-STATIC_READ_BUFFER = 0x280000
+STATIC_READ_BUFFER = vehicle_spool.STATIC_READ_BUFFER
 # Car files the conversion reads; matched case-insensitively against the car's
 # folder in the zip. The carbin is required, the rest are used when present.
 WANTED = (
@@ -754,27 +756,35 @@ def vanilla_limits(stream, entries, mdxn_limit: int | None = None) -> tuple[dict
         if mdxn is not None:
             mdxn_max[kind] = max(mdxn_max.get(kind, 0), mdxn.size)
     if mdxn_limit:
-        # lim-pad-over (VEHC 0x30A000, past the 0x280000 static read buffer)
-        # loads in game, so the vanilla maxima aren't hard limits.
+        # MDXN and the final sector-rounded vehicle read are separate checks.
         mdxn_max = {kind: max(size, mdxn_limit) for kind, size in mdxn_max.items()}
     return nonr_limit, mdxn_max
 
 
-def check_entry(vehc, kind: int, nonr_limit: dict, mdxn_max: dict) -> tuple[dict, list[str]]:
+def read_capacity(args) -> int:
+    return vehicle_spool.PLUGIN_READ_BUFFER if getattr(args, "vehicle_buffer", False) else STATIC_READ_BUFFER
+
+
+def build_limits(stream, entries, args):
+    limit = args.mdxn_limit
+    if limit is None and getattr(args, "vehicle_buffer", False):
+        limit = read_capacity(args)
+    return vanilla_limits(stream, entries, limit)
+
+
+def check_entry(
+    vehc, kind: int, nonr_limit: dict, mdxn_max: dict, read_limit: int = STATIC_READ_BUFFER
+) -> tuple[dict, list[str]]:
     sizes = {c.tag: entry_size(c) for c in vehc.children}
     total = layout(vehc.children)[0]
-    # The spool reads align(align(size + align4(name), 1 << align_log2), 0x800) bytes
-    # into a static 0x280000 buffer, or a temporary allocation above it.
-    # Keep the static bound: 008FC980 returns the static pointer even on allocation failure.
-    name = -(-len(vehc.name_raw) // 4) * 4
-    read = -(-(-(-(total + name) // (1 << vehc.align_log2)) * (1 << vehc.align_log2)) // 0x800) * 0x800
+    read = vehicle_spool.read_size(vehc, total)
     problems = []
     if sizes.get("NONR", 0) > nonr_limit[kind]:
         problems.append(f"NONR {sizes['NONR']:#x} > SSLP buffer {nonr_limit[kind]:#x}")
     if sizes.get("MDXN", 0) > mdxn_max[kind]:
-        problems.append(f"MDXN {sizes['MDXN']:#x} > vanilla max {mdxn_max[kind]:#x}")
-    if read > STATIC_READ_BUFFER:
-        problems.append(f"VEHC read size {read:#x} > static buffer {STATIC_READ_BUFFER:#x}")
+        problems.append(f"MDXN {sizes['MDXN']:#x} > limit {mdxn_max[kind]:#x}")
+    if read > read_limit:
+        problems.append(f"VEHC read size {read:#x} > buffer {read_limit:#x}")
     for mdxn in (c for c in vehc.children if c.tag == "MDXN"):
         for drsp in (c for c in mdxn.children if c.tag == "DRSP"):
             if len(drsp.children) > ENTRY_LIMIT:
@@ -987,6 +997,11 @@ def build_car(
     interior and exterior being under their limits at those attempts as they were then. The
     attempt where the full entry fits (the remembered one or earlier) is converted whole, and
     the loop goes on as before if that one doesn't fit."""
+    read_limit = read_capacity(args)
+
+    def check(vehc, kind):
+        return check_entry(vehc, kind, nonr_limit, mdxn_max, read_limit)
+
     available = {sub.lod for s in car.body for sub in s.subsections if sub.lod > 0}
     probes = max(0, (getattr(args, "probe_attempts", None) or 1) - 1)
     full_ladder = [args.lods] if args.lods else list(FULL_LADDER)
@@ -1024,18 +1039,16 @@ def build_car(
             uid_seed=uid_prefix("geometry", car.name, spool_id),
             cockpit=use_cockpit,
             chase_cabin=not args.no_chase_cabin and use_cockpit,
-            exterior_check=lambda vehc: check_entry(vehc, 2, nonr_limit, mdxn_max)[1],
+            exterior_check=lambda vehc: check(vehc, 2)[1],
             recover_cabin=spool_limits.recover_cabin,
-            full_check=(
-                (lambda vehc: check_entry(vehc, 0, nonr_limit, mdxn_max)[1]) if interior_ok and exterior_ok else None
-            ),
+            full_check=((lambda vehc: check(vehc, 0)[1]) if interior_ok and exterior_ok else None),
             gamedbs=[gamedb] if gamedb else [],
             glass_links=args.glass_links,
             same_vehicle_host=same_vehicle,
             plates=not getattr(args, "no_plates", False),
             exhaust=not getattr(args, "no_exhaust", False),
             split_rear_wheel=not getattr(args, "no_rear_wheel_part", False),
-            cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1]) if use_cockpit else None,
+            cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1], read_limit=read_limit) if use_cockpit else None,
             wheel_blur=not getattr(args, "no_wheel_blur", False),
             brake_rotors=rotor_mode,
             brake_calipers=use_calipers,
@@ -1071,16 +1084,13 @@ def build_car(
             )
         if not early_over and "brake_calipers" in report:
             calipers.settle(stream, clones[0], None if probe else clones[2], report["brake_calipers"])
-            if check_entry(clones[0], 0, nonr_limit, mdxn_max)[1]:
+            if check(clones[0], 0)[1]:
                 spool_limits.compact_materials(child(child(clones[0], "MDXN"), "DRSP"))
         if "decals" in report:
             from dsfforza.convert import decals
 
-            decals.fit(clones[0], report["decals"], lambda vehc: check_entry(vehc, 0, nonr_limit, mdxn_max)[1], log)
-        checks = {
-            kind: check_entry(clones[kind], kind, nonr_limit, mdxn_max)
-            for kind in ((0,) if (probe or early_over) else (0, 1, 2))
-        }
+            decals.fit(clones[0], report["decals"], lambda vehc: check(vehc, 0)[1], log)
+        checks = {kind: check(clones[kind], kind) for kind in ((0,) if (probe or early_over) else (0, 1, 2))}
         if not probe and not early_over:
             if not checks[1][1]:
                 interior_ok = True
@@ -1118,10 +1128,8 @@ def build_car(
         if candidate is not None:
             trial, trial_report, trial_checks, _ = candidate
             if not over:
-                calipers.restore_artwork(
-                    trial[0], trial_report, clones[0], report, lambda v: check_entry(v, 0, nonr_limit, mdxn_max)[1], log
-                )
-                trial_checks[0] = check_entry(trial[0], 0, nonr_limit, mdxn_max)
+                calipers.restore_artwork(trial[0], trial_report, clones[0], report, lambda v: check(v, 0)[1], log)
+                trial_checks[0] = check(trial[0], 0)
             # Only the trial may have compacted full-entry materials. A
             # larger reference must not force a lower LOD if the trial
             # already fits and preserves all the reference detail.
@@ -1579,10 +1587,16 @@ def build_parser() -> argparse.ArgumentParser:
         "reader); more needs dsfcars.asi with [archive] enabled",
     )
     parser.add_argument(
+        "--vehicle-buffer",
+        action="store_true",
+        help="allow up to 4 MiB per rounded vehicle read with dsfcars.asi archive.vehicle_buffer_v1. "
+        "Oversized merged archives require [archive] vehicle_archive and must be staged separately",
+    )
+    parser.add_argument(
         "--mdxn-limit",
         type=lambda text: int(text, 0),
-        help="allow MDXN up to this size in every entry instead of the vanilla maximum "
-        "of its kind, e.g. 0x2C0000 (bigger VEHCs load in game: spool-limits.md)",
+        help="set the per-kind MDXN budget, at least the vanilla maximum. "
+        "The final rounded VEHC read must also fit the selected buffer",
     )
     parser.add_argument(
         "--lods",
@@ -1737,8 +1751,9 @@ def main(argv: list[str] | None = None) -> None:
     with args.dsf.open("rb") as stream:
         root = read_chunk(stream, 0)
         entries = root.entries
-        nonr_limit, mdxn_max = vanilla_limits(stream, entries, args.mdxn_limit)
+        nonr_limit, mdxn_max = build_limits(stream, entries, args)
         manifest["limits"] = {
+            "read": read_capacity(args),
             "nonr": {str(k): v for k, v in nonr_limit.items()},
             "mdxn": {str(k): v for k, v in mdxn_max.items()},
         }
@@ -1786,7 +1801,11 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"resource UID clashes: {clashes}")
         try:
             with temp.open("wb") as out:
-                write_chunk(out, stream, entries, root.version)
+                memo = {}
+                version = vehicle_spool.output_version(entries, memo, merged=True)
+                if version == vehicle_spool.EXTENDED_VERSION:
+                    log(vehicle_spool.STAGING_NOTICE)
+                write_chunk(out, stream, entries, version, memo)
         except BaseException:
             temp.unlink(missing_ok=True)  # no partial archive copy left behind
             raise

@@ -1,6 +1,6 @@
 # Vehicle spool size limits
 
-Updated: 2026-12-19
+Updated: 2026-12-20
 
 Where `Driver.exe` 1.04 sizes the memory a spooled vehicle uses, which of
 those sizes a bigger VEHC can hit, and how to raise each one. Addresses are
@@ -18,7 +18,7 @@ modes) against the `-b` project copy. Outputs are in `out/ghidra/spool-*`,
 | Limit | Vanilla value | Hit by a bigger VEHC? | Raise by |
 | --- | --- | --- | --- |
 | NONR buffer per slot | SSLP +0x08/+0x0C/+0x10: 0x6D000, 0x1000, 0x1000 | yes, heap overflow if NONR is larger | data: SSLP header |
-| Shared spool read buffer | 0x280000 static, heap above that | a failed larger allocation falls back to the smaller pointer | keep the static limit until the runtime guarantees capacity before reading |
+| Shared spool read buffer | 0x280000 static, heap above that | a failed larger allocation falls back to the smaller pointer | `dsfcars.asi` `[archive]` provides one 4 MiB static buffer for larger v4 VEHC reads (#578) |
 | Entries per CHNK | 1100 | DRSP children (submodels + buffers + materials), root entries | code: `dsfcars.asi` `[archive]` (below); without it the root caps the archive at 365 vehicles |
 | File positions | below 2 GiB (signed clamp in the seek) | archives past about 480 ported cars | code: `dsfcars.asi` `[archive] large_files`, up to 4 GiB |
 | Graphics pool slot, kind 0 | 239,664 bytes, 1872 range nodes | only with far more render objects (about 1800) | code: `.data` table |
@@ -120,12 +120,10 @@ uses the full rounded size. This can overwrite the owner and adjacent data.
 The package hooks (`h_read_size`, `h_read_entry`) serve the same span.
 Neither the earlier successful padded read nor a large-address-aware process
 guarantees an allocation at the next load. No allocation failures were
-induced. A larger default needs a runtime guarantee for both sources, for
-example a buffer reserved successfully before accepting any oversized entry,
-with refusal of those entries if reservation fails.
+induced.
 
-Every root entry in every shipped `.sp`
-package is at most 0x280000 (largest: menusmaster 0x26C000, MegaMesh
+Every root entry read whole in the shipped `.sp` files
+is at most 0x280000 (largest: menusmaster 0x26C000, MegaMesh
 0x21F800, vehicles 0x193000), and SSIC's 9.8 MB MDXN is streamed one DRSP
 at a time (each DRSP under 0x258980) through the type-1 path, where
 FUN_008FC860 returns the same 0x280000 threshold. The packager evidently
@@ -135,25 +133,188 @@ load would read a reused static buffer in vanilla but a freed block here. I
 did not find such a pointer; this was the main hypothesis for the e5-big
 crash. The pad test passed ("Test results") on the successful allocation path.
 
-**Possible runtime change, unimplemented.** Give the static path a
-bigger buffer after checking the allocation:
+### Vehicle roots v4 (#578, confirmed-static and tested offline)
 
-| VA (RVA) | Bytes | Instruction | Patch |
-| --- | --- | --- | --- |
-| 0x008FC9A3 (0x004FC9A3) | `BE D0 A7 45 01` | `MOV ESI,0x0145A7D0` | imm32 at 0x008FC9A4 = new buffer |
-| 0x008FC92B (0x004FC92B) | `81 FE 00 00 28 00` | `CMP ESI,0x280000` | imm32 at 0x008FC92D = new size |
+`archive.vehicle_buffer_v1` guarantees **0x400000 bytes inclusive per
+rounded VEHC read**, kinds 0, 1 and 2. This is the capacity of
+`g_vehicle_buffer` in `tools/asi/src/mod_archive.cpp`. The plugin reserves
+one 4 MiB, page-aligned, zero-initialised array in its own image. Its cost
+is 4 MiB of address space per process, independent of slots or car count.
+The DLL's writable section has only 0x1000 bytes on disk in the test build.
+A process that cannot map the plugin never opts into the new format. No
+large-address-aware flag or load-time allocation is required.
 
-Allocate the new buffer with `VirtualAlloc` (page aligned, for example
-8 MiB) in DllMain before the first spool; at that point the owner word
-0x016DA7D0 is 0. Leave FUN_008FC860 (`B8 00 00 28 00` at 0x008FC860) alone:
-it is the type-1 streaming threshold, and raising it would make SSIC load
-its MDXN whole. These are the only references to 0x0145A7D0 (Ghidra refs)
-and the only uses of 0x280000 in the spool code (scalar scan; the other two
-hits, FUN_007393E0 and FUN_0073AE00, are unrelated buffers).
+The calls below are the only changed buffer sites. `dsff xref call` on
+0x008FC910 and 0x008FC980 also finds the independent 0x0065A4xx,
+0x008578xx/0x008584xx and 0x00BB92xx/0x00BB95xx paths. All retain their
+original allocator and getters. The type-1 threshold at 0x008FC860, the
+shared routines' 0x280000 compare at 0x008FC92B and 0x0145A7D0 pointer
+at 0x008FC9A3, SSIC streaming, NONR, pools and draw counts stay unchanged.
+
+| Type-2 VA | Original call | Replacement |
+| --- | --- | --- |
+| 0x00858896 | 0x008FC910 | Select the module buffer for a larger VEHC in the vehicle root and skip heap preparation. Forward other requests. |
+| 0x008588A1 | 0x008FC980 | Return that buffer for the current owner, before the read at 0x008588B7. |
+| 0x00859109 | 0x008FC980 | Return the same buffer for the in-memory CHNK open at 0x00859117. |
+
+The slot's +0x548/+0x54C hold its reader and index (0x00858880..8C).
+Acquisition at 0x00858874 serialises the selection until release at
+0x008591D8. On every new acquisition the slot makes the selection again.
+The plugin pointer never enters the game's heap field at 0x016DA7D4.
+Package reads still wait at the poll at 0x008590CC, including asynchronous
+reads. If the optional uncached bounce buffer fails, the normal file handle
+can read straight into the selected buffer.
+
+**Content and installation contract**
+
+* Use uncompressed outer CHNK version 4 exactly when any VEHC read exceeds
+  0x280000. Keep ordinary roots and inner CHNKs at version 3. Compute the
+  span above in wide arithmetic before accepting it. Reject name lengths
+  over 252 (`ADD CL,3` at 0x008FB74D), shifts above 31 (`SHL EAX,CL` at
+  0x008FB747), spans past EOF and reads above 0x400000. The sector is
+  0x800 (0x00857665). Package reads can pad the final sector. Merged reads
+  require a sector-aligned offset and the full rounded span in the file.
+* Require the marker, enabled `[dsfcars]` and `[archive]`, and the 1.04
+  executable. `car.sp` also needs `packages=1`. An older plugin's
+  `pkg_open` requires v3. Vanilla 0x008FB0E0 returns -1 for v4 and
+  0x008FC166 branches to failure before loading the table. Earlier
+  `h_poll` also requires v3.
+* Keep the live `Install\dngvehicles.sp` intact. Stage a merged v4 file
+  separately and set `[archive] vehicle_archive` to its game-relative
+  path. Do not put it in the ordinary redirect list. The plugin checks
+  the declared length, root table, read limits and large-file support
+  before redirecting. It holds a read-only handle and reopens that same
+  file with Driver's I/O flags at 0x0085AC1E, only during the vehicle
+  spool open at 0x005A13C4. Failure leaves the original file route in use.
+  Only the reader of that successful redirect accepts v4 in `h_poll`.
+* The marker describes the DLL on disk. At runtime, the reader and slot
+  patch sets must succeed. The plugin rechecks the live hooks before
+  publishing extended entries and before dispatching larger reads.
+  `h_read_entry` checks the destination and slot caller on both routes.
+  A mismatched package is left out before its indices reach SSLP/VSCT.
+  At 0x008588BC the slot advances even if the read returned null. If the
+  hooks change after validation, a refused large read clears the CHNK
+  header in either known spool buffer to prevent reuse of an old car.
+  This cannot guarantee recovery from a conflicting hook mid-load.
+  No plugin can protect a manually substituted oversized v3 archive when
+  the runtime is absent.
+
+**Offline checks** (`tools/asi/build.ps1 -Test`, 1.04 image). The vehicle
+buffer fixture runs 0x00858870 with real ownership and release and a
+stand-in file layer. All three kinds transferred through both routes at
+0x280800, 0x281000 and 0x400000, with the expected final byte, no heap
+pointer, correct kind-0 ID edits and ordinary buffer reuse on the same
+slot. It checks changed sites, disabled support, wrong versions, arithmetic
+wrap and the first byte past capacity. A 1,101-entry v4 fixture puts
+the only extended read in the first side-table entry. Poll accepted that
+entry and refused a second table with one extra payload byte requiring a
+sector past EOF. Both buffer destinations rejected a stale CHNK after
+a late refusal. A separate 12-car build had ten v4
+packages and two ordinary v3 controls (Durango and Beetle). All 20 larger
+entries, 0x2AA000..0x3F1000, matched byte for byte on each route including
+package ID edits (`out/vehc-match/real.log`, `out/vehc-match/dsfcars.log`).
+These checks do not exercise a live game's asynchronous disk or renderer.
+
+#### Matched builds and in-game reads (2026-12-20)
+
+The standard batch options now select the plugin buffer and damage.
+The standalone converter opts in with `--vehicle-buffer`. A batch with
+`--port "--mdxn-limit 0x2C0000 --damage"` still uses the stock read limit.
+The explicit MDXN option sets the same per-kind budget as before, separate
+from the rounded read check. The outer version is decided again at write
+time from the final entry layout, after variants, retries and ID changes.
+
+Paired batches against 00a5f014 used the same hosts, sources and IDs.
+These are targeted cases, not a projection for all 721 models.
+
+| Inputs | Stock read limit | Extended read limit |
+| --- | --- | --- |
+| 12 cars with GUI and packages (`out/before`, `out/after`) | 562,221,056 B | 578,920,448 B |
+| 599XX, MC12 Corsa, R18 TDI (`out/intbefore`, `out/intafter`) | 506,404,864 B | 510,877,696 B |
+
+All 30 builds passed lint. The first group retained whole exterior cabins
+on the 370Z, Ibiza Cupra, 250 GTO, Venom GT and Viper and recovered them
+from the chase ring on the Country Squire, Sport quattro, S65 AMG, Jeep
+Grand Cherokee SRT8 and GT-R. These ten retained 38 calipers. The Beetle
+and Durango control chunks stayed byte-identical. The second group gained
+12 calipers. The R18 kind-1 read grew from 0x266000 to 0x2D8000, replacing
+the 4 mm cockpit reduction with the original mesh (181,035 to 213,177
+indices). Some atlas mip reductions remain on the 370Z, Venom, S65 and R18.
+The two render comparisons (`out/rc/vehicle-buffer`, `out/rc/intvehicle-buffer`)
+showed 13 changed cars and no new flags.
+
+An offline scan with `vehicle_limits.measure` covered all entries of the
+721-car 4a60ab2a build and both sets of 15 (`out/roster-objects.json`).
+The older roster predates the current materials and calipers. Of its 703
+cars with cabin reports, 555 had whole cabins, 131 rings, seven rear halves
+and ten LOD 1 interiors in the exterior. 720 cars used LOD 3 for the full
+entry and one used LOD 4. All fit the stock buffer. This measures where
+the old limits applied. Only the paired columns measure the effect of
+changing the buffer on the same sources and code.
+
+| Metric | Historical 721 | Stock 15 | Extended 15 |
+| --- | ---: | ---: | ---: |
+| Whole exterior cabins | 555 | 8 | 13 |
+| Packages needing v4 by final read size | 0 | 0 | 13 |
+| Peak kind-0 SBMC count | 414 | 458 | 462 |
+| Peak mask-4 draws per pass | 153 | 184 | 192 |
+| Peak kind-0 materials / methods | 23 / 184 | 36 / 288 | 38 / 304 |
+| Peak kind-0 textures | 4 | 13 | 14 |
+
+Replaying the first rejected whole-cabin attempt from each historical
+worker log (`out/roster-read-replay.json`) gives 148/148 newly within
+both size checks. Of those, 127 hit just the read limit and 21 also hit
+the old MDXN cap. Rounded reads ranged from 0x281000 to 0x34E000 (F151).
+Five other cars among 718 logged unclustered cockpit attempts crossed
+the old read limit, all within 0x400000 (0x28A000 to 0x308000, R18).
+That is 153 distinct potential upgrades at these two decision points.
+These sizes precede final variants and the newer art and rotor decisions.
+They do not establish that 153 current packages would require v4.
+
+The S65 sets both paired submodel maxima. The paired body LODs did not
+change. Draws share the 16,384-entry queue with other cars, passes and the
+rest of the scene. The counters below measure actual pool use separately.
+The number of current roster cars needing v4 and the change in total
+archive size across that roster remain unmeasured.
+
+All 72 vehicle payloads in the first group's 24 packages agreed with their
+worker chunks and merged entries. Desktop and web assembly agreed on which
+packages require the buffer. Removing just its capability from the plugin
+set refused the ten v4 packages and accepted both v3 controls.
+
+**Confirmed-runtime, PC 1.04, VM1.** With traffic, visual damage and
+spool tracing, the stock-size merged control `vm1-20261220-014756` completed
+five switches and cockpit visits. Driver peaked at 1,158 MiB private and
+1,390 MiB sampled virtual. No larger buffer was requested.
+
+The package run `vm1-20261220-015514` used vanilla Install data and
+13 car packages, including an R18 remapped from 3 to 304. The plugin kept
+all 13. All nine switches, damage calls and cockpit visits succeeded
+(304, 5, 4, 3, 11, 1, 304, 4, 3). All 17 logged large reads matched
+their serialized, sector-rounded sizes and used one address, 0x065A1000.
+The R18 read 0x311000, 0x2D8000 and 0x31A000, covering all three kinds.
+The largest was the Venom full entry at 0x3F1000. Driver peaked at
+1,198 MiB private and 1,430 MiB sampled virtual. All 87 spool samples
+had a null heap field. Peak pool 9 use was 149,408 bytes and 820 nodes,
+pool 10 was 20,272 and 88, pool 11 was 111,584 and 382. This run used
+different cars from the merged control, so the peak difference cannot
+be attributed to the buffer.
+
+In `vm1-20261220-022907` the plugin logged the real open of
+`install\dngvehicles.sp` as `C:\Run\plugins\vehicles.sp (vehicle root v4)`
+at 02:29:49.610. The harness recorded `vehicleArchiveOpened=true`.
+All five control IDs (1, 2, 9, 4, 11) again switched, took damage and
+entered the cockpit. All nine merged large reads matched the serialized
+table, from 0x2AA000 through 0x3F1000, at one address 0x066A1000.
+All 64 samples had a null heap field. Peak private and sampled virtual
+memory were 1,181 and 1,397 MiB. Pool 9 went from 138,976 bytes and
+748 nodes in the control to 142,464 and 771, pool 10 stayed at 20,272
+and 88, pool 11 went from 108,848 and 369 to 111,584 and 382.
+These short runs do not measure long-session growth or full replay.
 
 ## Exterior cabin packing
 
-Kind 2 is the clean exterior. The size to compare with 0x280000 includes
+Kind 2 is the clean exterior. The read size for either buffer includes
 the **VEHC** name and both rounds of alignment. The kind-2 MDXN cap, SSLP
 NONR size and DRSP count remain separate checks. Graphics pool 11 has two
 slots, each with 4 MiB and 32,768 nodes for resource records. It cannot
@@ -907,7 +1068,7 @@ FUN_00858A70 skips unknown VEHC children, and LoadTaggedResources only loads
 tags it has providers for, so the geometry the game sees is identical.
 
 `lim-nonr-overflow.sp` is not among the three runs. Both pad archives worked.
-The static-buffer patch above was never applied. The e5-big build's
+Those runs used the unmodified game buffer. The e5-big build's
 content (vertex buffers of 29,919 and 18,052 vertices, 404 submodels, part
 LODs with 41 submodels) is within every limit found here, and its crash is put
 down to the UID scheme of that build ("Test results").

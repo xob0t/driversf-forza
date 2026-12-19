@@ -3,8 +3,8 @@
 
     <key>.dsfcar (zip, members at its root, nothing else)
       car.json      the manifest (below)
-      car.sp        the installed form dsfcars.asi [archive] packages reads: a CHNK v3, not
-                    compressed, of four root entries, the car's three VEHC (kinds 0, 1, 2: full
+      car.sp        the installed form dsfcars.asi [archive] packages reads: an uncompressed
+                    CHNK v3 or v4 of four root entries, the car's three VEHC (kinds 0, 1, 2: full
                     car, interior, clean exterior) and a VSCT of its three 28-byte records
       picture.dds   the garage picture: 512 x 256 DXT5, no mips (as gui.sp's car pictures)
       badge.png     the maker badge as the HUD and the maker list draw it (RGBA)
@@ -48,7 +48,8 @@ import zipfile
 from pathlib import Path
 
 from dsfforza.build import _fs, builder_version
-from dsfforza.formats.chnk import read_chunk
+from dsfforza.formats import vehicle_spool
+from dsfforza.formats.chnk import ENTRY, HEADER, read_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD
 
 FORMAT = "dsfforza-car"
@@ -105,6 +106,7 @@ CAPABILITIES = {
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
     "archive.rear_hubs_v1",
+    vehicle_spool.CAPABILITY,
     "archive.trim_shaders_v1",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
@@ -206,6 +208,25 @@ def _model_id_problems(stream, vehc, model_id: int | None) -> list[str]:
     return out
 
 
+def _vehicle_version(data: bytes, root) -> int:
+    """Check pkg_open's storage contract against the actual outer table."""
+    if root.compressed:
+        raise ValueError("compressed (the loader reads it as stored)")
+    peak = 0
+    for i, entry in enumerate(root.entries):
+        # read_chunk can return a short name slice at EOF.
+        name_len = ENTRY.unpack_from(data, HEADER.size + i * ENTRY.size)[3]
+        span = vehicle_spool.entry_span(entry, entry.size)
+        if name_len != len(entry.name_raw) or entry.offset + span > len(data):
+            raise ValueError(f"entry {i} ends past the file")
+        if entry.tag == "VEHC":
+            peak = max(peak, vehicle_spool.read_size(entry, entry.size))
+    expected = vehicle_spool.root_version(peak)
+    if root.version != expected:
+        raise ValueError(f"CHNK version {root.version}, expected {expected} for VEHC read size {peak:#x}")
+    return expected
+
+
 def car_sp_problems(data: bytes, model_id: int | None = None, host: int | None = None) -> list[str]:
     """What is wrong with car.sp for dsfcars.asi's loader (pkg_open's checks, plus the
     model ID and the VSCT records' host)."""
@@ -215,14 +236,13 @@ def car_sp_problems(data: bytes, model_id: int | None = None, host: int | None =
     except (ValueError, struct.error) as error:
         return [f"{CAR}: not a CHNK ({error})"]
     out = []
-    if root.compressed:
-        out.append(f"{CAR}: compressed (the loader reads it as stored)")
-    if root.version & 0x7FFFFFFF != 3:
-        out.append(f"{CAR}: CHNK version {root.version & 0x7FFFFFFF}, not 3")
+    try:
+        _vehicle_version(data, root)
+    except ValueError as error:
+        return [f"{CAR}: {error}"]
     tags = [e.tag for e in root.entries]
     if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
         return [*out, f"{CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
-    out += [f"{CAR}: entry {i} ends past the file" for i, e in enumerate(root.entries) if e.offset + e.size > len(data)]
     out += _vsct_problems(data, root.entries[3], host)
     for k, e in enumerate(root.entries[:3]):
         out += _vehc_problems(k, e)
@@ -542,7 +562,7 @@ def _car_sp_shader_uids(car_sp: bytes) -> set[bytes]:
 
 
 def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = True) -> list[str]:
-    """Validate custom FORZA_* programs and rear hub requirements in `car_sp`.
+    """Validate the runtime features used by the car.
 
     - Retired v1 (0xF024A001..05), v2 cover (0xF024A014..15), and v3 cover (0xF024A024..25) UIDs
       are always rejected.
@@ -551,6 +571,7 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     - Native exterior trim colour passes require `archive.trim_shaders_v1`.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
+    - Extended reads require the v4 root and archive.vehicle_buffer_v1 together.
     """
     from dsfforza.convert import decal_shaders, lamp_shaders
 
@@ -559,6 +580,15 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
     if requires is not None:
         from dsfforza.convert.forza2dsf import hubs
 
+        try:
+            version = _vehicle_version(car_sp, read_chunk(io.BytesIO(car_sp), depth=0))
+        except (ValueError, struct.error) as error:
+            out.append(f"{CAR}: {error}")
+        else:
+            if version == vehicle_spool.EXTENDED_VERSION and (
+                not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
+            ):
+                out.append(f"{CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires")
         if hubs.needs_runtime(car_sp) and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
             out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
     if include_retired:
@@ -588,7 +618,7 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
 
 
 def shader_requirements(car_sp: bytes) -> list[str]:
-    """Only require shader families and rear uprights present in this car."""
+    """Only require runtime features present in the final car."""
     from dsfforza.convert import decal_shaders, lamp_shaders
     from dsfforza.convert.forza2dsf import hubs
 
@@ -608,6 +638,8 @@ def shader_requirements(car_sp: bytes) -> list[str]:
         requires.append(decal_shaders.TRIM_CAPABILITY)
     if hubs.needs_runtime(car_sp):
         requires.append(hubs.CAPABILITY)
+    if _vehicle_version(car_sp, read_chunk(io.BytesIO(car_sp), depth=0)) == vehicle_spool.EXTENDED_VERSION:
+        requires.append(vehicle_spool.CAPABILITY)
     return requires
 
 

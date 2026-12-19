@@ -39,14 +39,14 @@ from dsfforza.formats import carbin
 # CUT_TOLERANCE is half a source texel: marching squares runs on the midpoints between
 # adjacent texel centres, so 0.5 texels is the discrete mask's sampling half-width (tol 0
 # retains every 1-texel staircase corner and pushes 110/721 exteriors and 6/721 full
-# entries past port_car.STATIC_READ_BUFFER 0x280000).
+# entries past the stock 0x280000 buffer in that survey).
 # At coarser Forza LODs (LOD > 1), Forza decimates body meshes (and where it also decimates
 # badge triangles, the remaining quads still sample full-resolution atlas texels). Because
 # Forza carbin stores no per-car LOD switch distances, _lod_scales approximates the per-LOD
 # coarsening with zero fitted constants by scaling CUT_TOLERANCE linearly with each car's
 # own non-alpha-tested body mean finite edge-length ratio relative to its finest positive
 # LOD (median 1.33x / 1.78x / 2.27x / 4.54x at LOD 2 / 3 / 4 / 5 over 721 cars), keeping
-# 0/721 full entries over port_car.STATIC_READ_BUFFER (0x280000).
+# 0/721 full entries over the stock read limit (0x280000) in that survey.
 CUT_MIN_HIDDEN = 0.0
 CUT_MIN_TEXELS = 1
 CUT_TOLERANCE = 0.5  # texels (source atlas): sampling half-width at LOD 0/1,

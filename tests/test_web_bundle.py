@@ -128,6 +128,7 @@ class TestWebBundle(unittest.TestCase):
                     "archive.decal_shaders_v1",
                     "archive.trim_shaders_v1",
                     "archive.rear_hubs_v1",
+                    "archive.vehicle_buffer_v1",
                 ],
             )
             self.assertTrue(set(asi_entry["required_capabilities"]).issubset(dsfcar.CAPABILITIES))
@@ -481,7 +482,7 @@ assert.equal(canWriteUnpackedPackage(noAsiCheck, v4Members).ok, true);
 
 // A plugin from before rear hubs passes the other checks. Reject it before a writable build.
 const beforeHubs = goodAsi.replace("archive.lamp_shaders_v4",
-  "archive.lamp_shaders_v4 archive.gui_pictures locale.strings hud.fonts archive.decal_shaders_v1 archive.trim_shaders_v1");
+  "archive.lamp_shaders_v4 archive.gui_pictures locale.strings hud.fonts archive.decal_shaders_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1");
 const beforeCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": beforeHubs }}),
   {{ vanilla: manifest.vanilla, runtime: {{}} }});
 const hub = "archive.rear_hubs_v1";
@@ -491,6 +492,10 @@ const hubMembers = new Map([["car.json", new TextEncoder().encode(JSON.stringify
 assert.equal(canWriteUnpackedPackage(beforeCheck, hubMembers).ok, false);
 assert.equal(canWriteUnpackedPackage(beforeCheck, v4Members).ok, true);
 const withHubs = beforeHubs.replace("archive.trim_shaders_v1", "archive.trim_shaders_v1 " + hub);
+const buffer = "archive.vehicle_buffer_v1";
+const noBuffer = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": withHubs.replace(buffer, "") }}),
+  {{ vanilla: manifest.vanilla, runtime: {{}} }});
+assert.deepEqual(noBuffer.items.find((i) => i.id === "dsfcars_asi").missingCaps, [buffer]);
 const afterCheck = await checkGameRuntime(makeSource({{ ...baseFiles, "plugins/dsfcars.asi": withHubs }}),
   {{ vanilla: manifest.vanilla, runtime: {{}} }});
 assert.equal(afterCheck.dsfcarsAsiReady, true);

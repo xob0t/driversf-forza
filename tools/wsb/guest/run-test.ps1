@@ -3,7 +3,7 @@ Runs inside the test VM as the logged-in user (or on the host with -OnHost).
 
 Builds C:\Run from the read-only game at C:\Game: root files are copied,
 directories are junctions, except Install (per-file symlinks, with
-dngvehicles.sp pointing at -Archive), Common (UserLuaScripts holds the
+dngvehicles.sp pointing at -Archive for v3, vanilla plus a plugin redirect for v4), Common (UserLuaScripts holds the
 probe when -Probe) and plugins (DriverNGHook when -Hook). Launches Driver,
 presses Enter until the Story world has loaded, then waits for the probe
 to finish, taking screenshots. Results go to C:\Output\runs\<stamp>\.
@@ -195,6 +195,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class DsfGuest {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool WritePrivateProfileString(string section, string key, string value, string path);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, UIntPtr s, out UIntPtr r);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
@@ -525,7 +526,23 @@ try {
     $result.dsfEnhanced = [ordered]@{
         asi = & $hashOf (Join-Path $run 'dsf_enhanced.asi'); asiFrom = & $sourceOf 'dsf_enhanced.asi'
         ini = & $hashOf $iniSource; iniFrom = $iniSource; iniRewritten = -not $overrides['dsf_enhanced.ini'] }
-    $overrides['install\dngvehicles.sp'] = $Archive
+    # Never expose a large vehicle directly to the stock reader. Stage v4 in
+    # the private plugins folder only, leaving the vanilla archive available.
+    $stream = [IO.File]::OpenRead($Archive)
+    try {
+        $header = New-Object byte[] 16
+        $extended = $stream.Read($header, 0, 16) -eq 16 -and
+            [Text.Encoding]::ASCII.GetString($header, 0, 4) -eq 'CHNK' -and [BitConverter]::ToUInt32($header, 12) -eq 4
+    } finally { $stream.Dispose() }
+    if ($extended) {
+        if (-not $Asi -or (Split-Path $Asi -Leaf) -ne 'dsfcars.asi' -or
+            -not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Asi)).Contains('archive.vehicle_buffer_v1')) {
+            throw 'CHNK v4 needs -Asi with archive.vehicle_buffer_v1'
+        }
+        $overrides['install\dngvehicles.sp'] = Join-Path $RepoDir 'out\vanilla\Install\dngvehicles.sp'
+    } else {
+        $overrides['install\dngvehicles.sp'] = $Archive
+    }
     # The build's files: an archive named dngvehicles.sp in a port_batch build folder goes with
     # the files tools\install.ps1 installs beside it: dngvehicles.lua as dsfcars\ported.lua
     # (register.lua makes each car's vehicleStats entry from it) and gui\ (gui.sp, Fonts.fchunk,
@@ -687,6 +704,9 @@ try {
                     Copy-Item $Asi $target
                     $asiIni = [IO.Path]::ChangeExtension($Asi, '.ini')
                     if (Test-Path $asiIni) { Copy-Item $asiIni $target }
+                    if ($extended) {
+                        New-FileLink (Join-Path $target 'vehicles.sp') $Archive
+                    }
                 }
             }
             'dsfcars-backup' { }
@@ -762,6 +782,14 @@ try {
         $result.driverNGHook = [ordered]@{ sha256 = (Get-FileHash -LiteralPath $hookFile).Hash; bytes = (Get-Item -LiteralPath $hookFile).Length }
     }
     Clear-ReadOnly $run
+    if ($extended) {
+        # Copies from the VM's read-only repo share are writable only after Clear-ReadOnly.
+        $ini = Join-Path $run 'plugins\dsfcars.ini'
+        if (-not [DsfGuest]::WritePrivateProfileString('archive', 'vehicle_archive', 'plugins\vehicles.sp', $ini)) {
+            throw 'Could not stage vehicle_archive in the run copy of dsfcars.ini'
+        }
+        Note 'CHNK v4 staged as plugins\vehicles.sp beside vanilla Install\dngvehicles.sp'
+    }
     $result.archiveSize = (Get-Item $Archive).Length
     Note 'run folder built'
 
@@ -880,6 +908,17 @@ try {
     $pulses = Enter-StoryWorld
     $result.enterPresses = $pulses
     Note "story world ready after $pulses presses"
+    if ($extended) {
+        # An unavailable redirect deliberately falls back to the stock file.
+        # Reaching Story mode alone cannot verify a staged test archive.
+        $archiveLog = Join-Path $RunPath 'plugins\dsfcars.log'
+        $result.vehicleArchiveOpened = (Test-Path -LiteralPath $archiveLog) -and
+            (Select-String -LiteralPath $archiveLog -SimpleMatch '(vehicle root v4)' -Quiet)
+        if (-not $result.vehicleArchiveOpened) {
+            throw 'The plugin did not confirm opening the staged vehicle root v4. Check plugins\dsfcars.log.'
+        }
+        Note 'plugin confirmed vehicle root v4'
+    }
     Start-Sleep -Seconds 8
     Save-Shot 'story.png'
 

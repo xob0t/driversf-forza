@@ -172,8 +172,15 @@ without installing packages.
 
 ```powershell
 .\tools\wsb\run-series.ps1 -Vm -Archives out\batch\b1\dngvehicles.sp -ProbeIds '147,1,2' `
-    -ShotSeconds 3 -WaitSeconds 300
+    -Asi out\asi\dsfcars.asi -ShotSeconds 3 -WaitSeconds 300
 ```
+
+Batch builds allow a 4 MiB rounded vehicle read by default. If one exceeds
+the stock 2.5 MiB buffer, the merged archive uses a version 4 root. Build the
+current plugin first with `.\tools\asi\build.ps1`. The harness stages this
+archive in the private run folder and configures the plugin to load it.
+Keep the vanilla `Install\dngvehicles.sp` in place. For a stock-size test,
+build with `--port "--mdxn-limit 0x2C0000 --damage"`.
 
 An archive named `dngvehicles.sp` goes with its build's `dngvehicles.lua`
 and `gui\` (as `dsfcars\ported.lua`, `hud.lua` and the GUI files). These

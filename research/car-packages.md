@@ -1,6 +1,6 @@
 # Car packages: cars from per-car files beside the vanilla dngvehicles.sp
 
-Updated: 2026-12-13
+Updated: 2026-12-20
 
 How `dsfcars.asi` makes `Driver.exe` 1.04 load cars from a file per car while leaving
 `Install\dngvehicles.sp` (and all vanilla GUI/locale files) untouched (#170, #149, #162,
@@ -46,12 +46,12 @@ archive behind the existing root reader (chosen)**, and (d) merged single archiv
 4 GiB, overwrites vanilla) — option (c) touches only the already-replaced reader plus four
 hook sites:
 
-- **Installed package (`<game>\dsfcars\cars\<key>\car.sp`):** uncompressed CHNK v3 of 4
+- **Installed package (`<game>\dsfcars\cars\<key>\car.sp`):** uncompressed CHNK v3 or v4 of 4
   root entries — 3 VEHC entries (full, interior, exterior) and 1 `VSCT` (3 x 28 B).
   `car.sp` is stored unchanged with its builder ID; the plugin stamps the assigned ID in
   memory on read.
 - **List (`<game>\dsfcars\cars\cars.txt`):** one `id path` per enabled car, validated at
-  start (`pkg_open`: CHNK v3 uncompressed, 3 VEHC + 84 B VSCT, entry bounds, NONR within
+  start (`pkg_open`: CHNK v3 or v4 uncompressed, 3 VEHC + 84 B VSCT, entry bounds, NONR within
   slot buffers `0x6D000`/`0x1000`/`0x1000`; clashes with archive SSLP or duplicate IDs are
   skipped and logged). Base IDs stay in 1..999 (at most 849 added cars; no total size cap).
   UID uniqueness across installed packages is checked by the manager (`port_car.uid_clashes`).
@@ -78,13 +78,33 @@ when packages aren't active, `#511`); garage groups come from `[garage]`; save f
 
 ## Package format 1
 
+The zip and manifest stay at format 1. Only the outer CHNK version changes for
+larger reads (#578). The writer computes the largest sector-rounded VEHC read
+from the final table, including the padded name and entry alignment. See
+`vehicle_spool.py` and `research/spool-limits.md` for the 1.04 read path.
+
+| Maximum read | Root | Extra manifest requirement |
+| --- | --- | --- |
+| Up to and including 0x280000 | 3 | None |
+| Above 0x280000 through 0x400000 | 4 | `archive.vehicle_buffer_v1` |
+| Above 0x400000 | Rejected | No supported reader |
+
+Nested chunks keep their own versions. The manifest check prevents installing
+a large car with an old plugin. The root version lets older readers reject it
+even if a stale list points straight to the file. The package reader supplies
+any final partial sector. Merged archives need aligned offsets and complete
+sectors on disk. Keep `Install\dngvehicles.sp` vanilla and point the plugin's
+`[archive] vehicle_archive` at a separately staged v4 file, relative to the game
+directory. Leave that setting empty for normal package installs. The guest
+harness stages merged v4 files under `plugins` in the disposable run folder.
+
 Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|validate`).
 `<key>.dsfcar` is an uncompressed (stored) zip with root members only:
 
 | Member | What | Rule source |
 | --- | --- | --- |
 | `car.json` | manifest (below); unknown fields rejected at every level | format schema |
-| `car.sp` | CHNK v3 uncompressed: 3 VEHC + 84 B VSCT (3 host records); NONR `<= 0x6D000 / 0x1000 / 0x1000`; full VEHC holds `car.model_id` once in each of VSVH, VO3D, SPID, UPVH | `pkg_open`, `h_sslp_load`, `clone_vehicle.ID_FIELDS` |
+| `car.sp` | Uncompressed CHNK v3 or v4 with 3 VEHC + 84 B VSCT (3 host records). NONR `<= 0x6D000 / 0x1000 / 0x1000`. Full VEHC holds `car.model_id` once in each of VSVH, VO3D, SPID, UPVH | `pkg_open`, `h_sslp_load`, `clone_vehicle.ID_FIELDS` |
 | `picture.dds` (optional) | garage picture: 512 x 256 DXT5, no mips | `gui-assets.md` |
 | `badge.png` (optional) | maker badge: 8-bit RGBA, at most 98 x 56 (legacy 58 accepted) | `gui_assets.BADGE_BOX` |
 | `plate.png` (optional) | model nameplate: 8-bit RGBA, at most 98 x 34 | `gui_assets.nameplate` |
