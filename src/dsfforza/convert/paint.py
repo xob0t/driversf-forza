@@ -24,8 +24,8 @@ car's factory colours in the Forza game database (gamedb.slt Combo_Colors:
 Ordinal = Data_Car.Id, Sequence, Metallic, RGB), by the mapping of
 research/paint-re.md ("From a Forza colour to the palette"):
 
-- colours 2 and 3: solve for the swatch on a median sunlit panel. At the limits of
-  this mapping, recover dark pigment from Forza or bound unoccluded diffuse light,
+- colours 2 and 3: solve for the swatch on a median sunlit panel. Keep chroma above
+  the black point of the grade, bound unoccluded diffuse light,
   and use the live Fresnel mix for clearcoat transmission (paint-re.md section 8);
 - the clear coat: the reflection from Forza's FresnelScalar, the second specular from its
   metallic lobes (Shared.zip's Normal.xml and Metallic.xml layers).
@@ -394,8 +394,13 @@ def knee(a, la: float = LA_REF) -> float:
     return min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
 
 
-def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray:
-    a = np.clip(t_lin / max(light, 1e-3), 1e-4, 1)
+def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) -> np.ndarray:
+    # Split the linear swatch into its neutral component and RGB differences.
+    # Only the neutral component must clear the grade's black point. Start the
+    # inverse with the signal above black, so black itself stays at zero pigment.
+    neutral = t_lin.min()
+    t_lin = (t_lin - neutral) + np.maximum(neutral, black)
+    a = np.clip((t_lin - black) / max(light, 1e-3), 1e-4, 1)
     for _ in range(iters):
         s = screen(light * a, la)
         s_lin = np.where(s <= 0.04045, s / 12.92, ((s + 0.055) / 1.055) ** 2.4)
@@ -403,14 +408,17 @@ def _solve(t_lin: np.ndarray, light: float, la: float, iters: int) -> np.ndarray
     return a
 
 
-def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60) -> np.ndarray:
+def albedo_for(
+    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True
+) -> np.ndarray:
     """The linear albedo A (0..1 per channel) whose screen colour at `light` x A is nearest
     the sRGB colour `srgb` (0..1): a fixed-point search through the exposure, Reinhard, the
     grade and sRGB. A colour the screen can't show (the solution passes the knee) is dimmed
     in linear light, its hue kept, until the solution fits under the knee."""
     target = np.asarray(srgb, np.float64)
     t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
-    a = _solve(t_lin, light, la, iters)
+    black = grade_lut()[0, 0, 0] if relative else 0.0
+    a = _solve(t_lin, light, la, iters, black)
     cap = knee(a, la)
     # _solve clamps channels to 1. At that bound we must still search for a dimmer
     # target, or clipped whites would bypass the hue-dependent cap.
@@ -420,7 +428,7 @@ def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 
     best = a * cap / a.max()
     for _ in range(14):
         k = (lo + hi) / 2
-        b = _solve(t_lin * k, light, la, iters)
+        b = _solve(t_lin * k, light, la, iters, black)
         if b.max() < knee(b, la):
             lo, best = k, b
         else:
@@ -429,9 +437,9 @@ def albedo_for(srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 
 
 
 @functools.cache
-def swatch_albedo(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+def swatch_albedo(rgb: tuple[int, int, int], *, relative: bool = True) -> tuple[float, float, float]:
     """albedo_for of an sRGB byte swatch, rounded to the palette's precision."""
-    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255))
+    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255, relative=relative))
 
 
 # --- Forza's clear coat ----------------------------------------------------------------
@@ -600,51 +608,42 @@ def diffuse_peak(albedo) -> float:
     return float(mid + np.linalg.norm(sun * _DSF_SUN_DIR + half * _DSF_AMB_AXIS))
 
 
-def _limit_finish(colour: ForzaColour, body: dict, albedo: tuple) -> tuple | None:
-    """Recover the base and its live transmission only at the two limits of the
-    swatch inverse. A second angle-dependent colour needs a separate mix."""
-    scalar = body["FresnelScalar"]
-    index = body["FresnelIndex"]
-    if body.get("MetalScale") or body.get("TwoToneScale") or not 0 <= scalar <= 1 or index <= 0:
-        return None
+def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
+    """Encode Forza's Schlick transmission in the live tint and budget the
+    broad lobe against the same unoccluded diffuse as the base (section 8)."""
+    scalar, index = body["FresnelScalar"], body["FresnelIndex"]
     f0 = ((index - 1) / (index + 1)) ** 2
     peak = diffuse_peak(albedo)
     ceiling = 1 + LA_REF + BLOOM_THRESHOLD
+    base = np.asarray(albedo)
     if peak > ceiling:
-        # The diffuse peak alone uses the entire pre-coat bright-pass budget.
-        base = np.asarray(albedo) * (ceiling / peak)
-        sheen_cap = 0.0
-    else:
-        # Below the grade's black point, keep the source pigment if inverting
-        # the grade would lose its linear RGB chroma even at normal incidence.
-        # Neutral black has zero chroma. See paint-re.md section 8.
-        swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
-        if swatch @ REC709 >= grade_lut()[0, 0, 0] @ REC709:
-            return None
-        base = np.asarray(body.get("PaintColor", swatch)[:3]) * body["PaintScale"]
-        if np.ptp(base) * (1 - scalar * f0) <= np.ptp(albedo):
-            return None
-        sheen_cap = sheen_knee(base)
+        base = base * (ceiling / peak)
     # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
     # and the decal shaders mix the two tints before lighting and broad sheen.
-    return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, sheen_cap
+    cap = max(0.0, ceiling - peak) / float((_DSF_SPEC_RGB * base) @ REC601)
+    return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
 
 
 def shade(colour: ForzaColour) -> dict:
-    """Live DSF palette for one finish. Flat entries retain vanilla's inert 10 / 0.01
-    mix. Two-tone paint uses that mix for the flip, so it cannot also carry the coat."""
+    """Live palette for a factory finish. Keep the previous mapping where
+    a second angle-dependent colour or saturating Fresnel needs another mix."""
     body = body_settings(colour)
-    c2 = c3 = swatch_albedo(tuple(colour.rgb))
+    single = (
+        not body.get("MetalScale")
+        and not body.get("TwoToneScale")
+        and 0 <= body["FresnelScalar"] <= 1
+        and body["FresnelIndex"] > 0
+    )
+    c2 = c3 = swatch_albedo(tuple(colour.rgb), relative=single)
     power, bias = 10.0, 0.01
     scale = min(float(body.get("TwoToneScale", 0.0)), 1.0)
     coat = clear_coat(body)
-    limited = _limit_finish(colour, body, c2)
-    if limited is not None:
-        c2, c3, power, bias, sheen_cap = limited
+    if single:
+        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body)
     elif scale > 0 and "TwoToneColor" in body:
         swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)
-        c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing)))
+        c2 = tuple(round(float(x), 5) for x in albedo_for(encode_srgb(facing), relative=False))
         power, bias = round(two_tone_power(body.get("TwoTonePower", 1.0), body.get("TwoToneBias", 0.0)), 3), 0.0
         sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
     else:
