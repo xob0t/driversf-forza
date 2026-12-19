@@ -1124,6 +1124,20 @@ sampler rule above.
 
 ### Checking the live dashboard (#506)
 
+**Scene survey.** On 415 cached FH1/FM4 scenes, the plan builder emitted
+1,436 live layers. It selected 103 of 119 shift bindings and 13 of 115
+tachometer bindings. Their union is 110 scenes. Of 47 RPM text bindings,
+44 produced strips, bringing the shader total to 116. Of the 22 speed
+binding disagreements above, 21 produced a speed readout, making 136
+distinct scenes with a live shader or changed speed output. These are
+candidate counts using the static display geometry or, if absent, the
+wheel UVs. They include 29 wheel-only cases and precede pod placement,
+the final cockpit budget and host fallback. A separate comparison of
+the old digit coverage test with viewport clipping found 28 potential
+partial-cell changes, seven outside the 136. The survey used
+`out/study`, `out/recheck` and `out/clipstudy`. The Ferrari 599XX
+gear picture remains at R even for a third-gear input (#807).
+
 **Packaged controls.** The eight-car comparison used the same spool limits
 on both sides (`out/before`, `out/checked`). The four cars using the new GPCH
 each had two colour passes and a single sRGB BC3 mip. Reading the alpha
