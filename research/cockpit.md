@@ -810,7 +810,9 @@ scene). Uses per-car `.xds`, `Media/cars/Shared.zip` `dashboards/`, and vector
 fonts `dg1..dg5_vector_aa.dt` (`Media/UI/Fonts.zip`, `fontmap.xml`). UIContract
 bindings: `TEXT_SPEED`, `TEXT_GEAR`, `TEXT_TACH`; `METER_TACH`/`METER_SPEED`/
 `METER_FUEL` (PROGRESS slide Bezier tracks); `COCKPIT_LIGHT` (ON/OFF slides);
-`SHIFT_LIGHTS` (progress + FLASH). Scene carries `TACH_MAX` and a speed-unit enum (see #601 below). All 376 scenes across FH1/FM4 decode and render.
+`SHIFT_LIGHTS` (progress + FLASH). Scene carries `TACH_MAX` and a speed-unit
+enum (see #601 below). All 376 scenes in the original FH1/FM4 survey decode
+and render.
 
 ### What DSF can draw live (confirmed-static; confirmed-runtime)
 
@@ -842,14 +844,16 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 512×512 DXT5 1-mip texture per car on a copy of the Volt's material
 (`e012cc80f0aa8829`, stride-16 buffer in needle part, MODL flag 1):
 
-1. **Artwork (`id 5`):** Rest scene at 2 px/RT-px with speed/gear and undriven
-   readouts blank (fuel 75%, temps mid).
+1. **Artwork (`id 5.x`):** Rest scene at 2 px/RT-px with the speed, gear and
+   RPM cells cleared. Some undriven fields still use placeholders (#513).
 2. **Speed digits (`id 2` mph / `id 3` km/h):** Three slots (units/tens/hundreds
    laid out at `"888"`), each an opaque 11-cell column (`23/256` pitch, blank +
    `0..9`) composited over that slot's artwork. Sets `p605 = 255` when no speed
    needle exists.
 3. **Gear (`id 6`):** 7-cell column (`1/7` pitch: `R, 1..6`).
-4. **RPM bars** use the live Anark tracks below where supported. The fallback for mixed transforms and masks samples at `RPM_STEPS` (40) over `min(redline, TACH_MAX)`
+4. **RPM bars** use the live Anark tracks below where supported. The fallback
+   for mixed transforms and masks samples at `RPM_STEPS` (40) over
+   `min(redline, TACH_MAX)`
    (up to 2 colour changes per pixel; sweeping needles ignored), filtered onto
    >= 1 mm cells (`PIECE_SIZE`, Gaussian blur sigma 0.4 cell), grouped into
    watertight zipper-triangulated row runs (`cell_runs`, `run_outline`, `zipper`)
@@ -860,11 +864,11 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
    Omni GLHS after XDS fix) become real `_Dials` needles (ids 1/2), rate fitted
    over the full `0..top` scale (matching `calibrate_gauge`).
 6. **Layer geometry:** Coplanar, non-overlapping partition of `DisplayPatch`
-   into `STATIC`, `RPM`, and `SPEED`/`KMH`/`GEAR` single-sided triangles (`lift = 0`,
+   into artwork, live tracks, sampled bars and digit/gear strips (`lift = 0`,
    removing `PIECE_LIFT` / `DIGIT_LIFT` to eliminate world-space `float32`
    z-fighting, #195); needles remain lifted at `NEEDLE_LIFT = 2.5 mm`.
 
-**Fleet survey (573 cars):** 300 cars get live scene displays (speed digits 153
+**Original fleet survey (573 cars):** 300 cars get live scene displays (speed digits 153
 [36 km/h], gear 145, rpm pieces 91–93, scene needles 10); 225 have no
 `digital_gauge`; 30 are wheel-only (moved by #147 below). Confirmed-runtime
 (Panoz, S2000, LFA, Viper, Virage, RCZ, C63 AMG).
@@ -967,8 +971,9 @@ rules in `digital_dash.py` and `dash_scene.py`:
    (`0x826ae994..0x826ae9e0`, `0.9` at `0x82043938`, `0x827d82b0`):
    `frac = rpm / (0.9 * redline)`; `> 1.0` plays the looping `FLASH` slide over
    wall-clock time, `<= 1.0` scrubs `PROGRESS` at `frac`. Affects 119/415
-   scenes (all 119 carry both slides). The live path evaluates both slides in the native shader. The
-   offline scene takes elapsed milliseconds and loops at the same slide duration.
+   scenes (all 119 carry both slides). The live path evaluates both slides in
+   the native shader. The offline scene takes elapsed milliseconds and loops
+   at the same slide duration.
 4. **Vector font concave curves (`_glyph_triangles`, `_rasterize_curves_batch`):**
    FM4 Xenos VS `0x82216220` computes `pos.x = abs(x)` and
    `sign = (x > 0) - (x < 0)`. Both PS variants evaluate signed `u^2 - v`:
@@ -1116,6 +1121,32 @@ of 0.248289 gives 0.074487 and 0.072601. These shader input/output values
 do not establish the transfer into the Forza render target or a gain to
 apply before DSF's exposure and grading. DSF retains its own unlit sRGB
 sampler rule above.
+
+### Checking the live dashboard (#506)
+
+**Packaged controls.** The eight-car comparison used the same spool limits
+on both sides (`out/before`, `out/checked`). The four cars using the new GPCH
+each had two colour passes and a single sRGB BC3 mip. Reading the alpha
+blocks back from the packaged DDS yielded 5 controls on the M3 E92, 46 on
+the 599XX, 9 on the R8 LMS and 59 on the Evora. Across 1,322 evaluations
+at keys, ±0.01 ms either side, midpoints and slide ends, all millisecond
+times survived and the worst normalized value error was 0.00000763
+(`out/unpack.log`). This checks storage and CPU evaluation of the decoded
+keys. It does not measure GPU arithmetic roundoff.
+
+**Confirmed-runtime.** VM1 runs `vm1-20261220-022045` and
+`vm1-20261220-022405` tested the old and live archives with the same ASI.
+The four probed vehicle chunks in `out/live` match `out/checked` byte for
+byte. Lotus `observe-03` changes from a dark tach and lamp to both banks
+lit and a white lamp. In the live burst (`03`, `03-b2`, `03-b3`), the mean
+of the RGB channels at x=801..809, y=588..592 was 227.7, 148.4, 225.3.
+Nearby sound-log samples give 8,973.5 RPM with p42=7,250. This confirms
+FLASH varies while above threshold. Three frames cannot measure its period.
+Audi `observe-08-b2` shows the green, amber and red lamps. BMW
+`observe-12` shows the strip alongside gear 6. The Mercedes baseline
+camera cut away, so there is no matched 62 mph needle measurement.
+The separate 599XX colour ramps and compact RPM text strips were checked
+offline only.
 
 **Open under #506.** Mixed transform, sliding texture and rotating cover
 tracks still take the sampled fallback. Its 40 steps, morphology, detail
