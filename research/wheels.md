@@ -498,6 +498,23 @@ the signed axle vectors and track the two up vectors separately.
   both -0.999 and +0.999. Both IDs completed the 8 mph views, steering lock,
   fullVisualDamage, forceOpenPanels and removeAllPanels. The 370Z was a diagnostic
   build with a chase ring. The final budget policy omits its calipers.
+- `vm1-20261219-230201` used the Countach (8) with its whole cabin and vanilla
+  210. The first launch failed before world load. On retry each corner had 587
+  exterior and 48 full observations. The four 293-triangle draws at exterior index
+  offsets 199446/200325/201204/202083 and full 97923/98802/99681/100560 each occurred
+  once per sampled car frame. Another 293-triangle draw at 64887 is unrelated.
+  Peak error per axis was below 0.0065 mm front and 0.0063 mm rear over 46.78 and
+  33.73 mm travel respectively. Front axle z reached 0.9454, rear stayed below
+  0.000002, rear up above 0.99963. Both IDs completed all three damage stages.
+  A wall obstructed the control's late fixed views.
+- `vm1-20261219-230529` loaded the diagnostic 370Z as a remapped package (1 to
+  304) over the stock archive using the plugin rebuilt after #798. The log reported
+  one package kept and hooked, none failed. The non-player car was observed before
+  Shift entry at rest and in motion, then under player control. All four draws
+  occurred once per sample, 82 full and 269 exterior observations each. Full rear
+  rotor up ranged from -0.9996 to +1 while upright up stayed above 0.99969.
+  Maximum rear error was 0.0054 mm full, 0.0059 mm exterior. Exterior front
+  travel reached 67.41 mm and rear 36.02 mm. The run completed all damage stages.
 
 **Spool limits and controls.** Measure each entry at its actual aligned size. Preserve
 the no-caliper build's cabin, rotors and artwork mips. Allow the caliper family to spend
