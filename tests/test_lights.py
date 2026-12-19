@@ -828,12 +828,9 @@ def test_sampler_matches_one_triangle_at_a_time():
     assert asked > 1000
 
 
-def test_split_straddling_rear_covers_is_idempotent_on_retry():
-    """#786: re-running `_split_straddling_rear_covers` on retry must not re-slice an already-split cover."""
+def test_bind_native_optics_does_not_slice_straddling_covers():
+    """v4: bind_native_optics binds s9.byte2 strictly for shatter and never slices cover geometry."""
 
-    # Rear backing lamps in Forza space (z > 0 is rear, x < 0 is left side_sign=-1):
-    # reverse box [-0.45, -0.3435] and tail box [-0.3473, -0.20] overlap slightly at -0.3454,
-    # while the cover overhangs -0.3435 so pass 1 merges pair (-0.3454) + overhang (-0.3435) within 2 mm.
     def forza_quad(name: str, mat: str, x0: float, x1: float, y0: float, y1: float, z: float) -> carbin.Section:
         pts = [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)]
         verts = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)) for p in pts]
@@ -851,17 +848,12 @@ def test_split_straddling_rear_covers_is_idempotent_on_retry():
     for lid, lamp in enumerate(plan.lamps.values()):
         lamp.light_id = lid
 
-    remap1 = plan._split_straddling_rear_covers(sections, optics)
-    assert id(cover_sub) in remap1
-    n_verts_1 = len(cover.lod_vertices)
-    idx_1 = list(cover_sub.indices)
-    assert n_verts_1 > 4
-
-    # Pass 2 on the same mutated sections (size-limit retry): must not double-split or grow the pool.
-    remap2 = plan._split_straddling_rear_covers(sections, optics)
-    assert remap2 == {}
-    assert len(cover.lod_vertices) == n_verts_1
-    assert cover_sub.indices == idx_1
+    orig_verts = len(cover.lod_vertices)
+    orig_idx = list(cover_sub.indices)
+    plan.bind_native_optics(sections, _Place(), 0.0, optics)
+    assert len(cover.lod_vertices) == orig_verts
+    assert cover_sub.indices == orig_idx
+    assert plan.light_byte(cover_sub, 0) > 0
 
 
 def test_bare_head_units_skips_coloured_turn_signals_and_keeps_clear_bowls():

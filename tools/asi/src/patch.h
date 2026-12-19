@@ -130,10 +130,10 @@ void* alloc_exec(size_t n);
 //                     (mod_locale.cpp), removing copied Locale\<lang>\global.fchunk files
 //   hud.fonts         [archive] glyphs_list: virtual media\Fonts.fchunk extra glyph pages and card
 //                     emblem injection (font_virtual.cpp), removing dsfcars\generated\Fonts.fchunk
-//   archive.lamp_shaders_v3  runtime injection of v3 lamp-optics GPCHs into dngvehicles.sp's SSIC
-//                     (ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013) plus
-//                     v3 LampCover (0xF024A024..0xF024A025) with DynamicEnvLightmapDampner and
-//                     Forza sqrt-RT HDR cover emission compositing (g_texCoverEmitMap)
+//   archive.lamp_shaders_v4  runtime injection of v4 lamp-optics GPCHs into dngvehicles.sp's SSIC
+//                     (ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013),
+//                     unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
+//                     (0xF024A036..0xF024A037), and translucent LampGlass (0xF024A038..0xF024A039)
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v3"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4"
 extern const char dsf_capabilities[];

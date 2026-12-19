@@ -75,7 +75,8 @@ class TestManifestAndBytecode(unittest.TestCase):
             f"Expected HLSL mismatch error, got: {errors}",
         )
 
-    def test_all_five_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
+    def test_all_nine_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
+        self.assertEqual(len(ls.SHADER_UIDS), 9)
         for name in ls.SHADER_UIDS:
             blob = ls.load_gpus(name)
             self.assertGreater(len(blob), 256, name)
@@ -265,7 +266,7 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_build_gpch_entries_structure(self) -> None:
         entries = ls.build_gpch_entries()
         self.assertEqual(set(entries), set(ls.SHADER_UIDS))
-        self.assertEqual(len(entries), 5)
+        self.assertEqual(len(entries), 9)
         for name, (uid, gpch) in entries.items():
             self.assertEqual(len(uid), 8)
             self.assertEqual(gpch.tag, "GPCH")
@@ -277,19 +278,19 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_inject_ssic_gpchs_is_idempotent(self) -> None:
         stream, ssic = _synthetic_ssic()
         added1 = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added1, 5)
+        self.assertEqual(added1, 9)
         drsp0 = ssic.children[0].children[0]
         drsp4 = ssic.children[0].children[4]
         mdid = drsp4.children[0].payload
-        self.assertEqual(len(drsp0.children), 5)
-        self.assertEqual(len(mdid), 6 * 8)  # 1 original + 5 active custom GPCHs
+        self.assertEqual(len(drsp0.children), 9)
+        self.assertEqual(len(mdid), 10 * 8)  # 1 original + 9 active custom GPCHs
         uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
         self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
 
         added2 = ls.inject_ssic_gpchs(stream, ssic)
         self.assertEqual(added2, 0)
-        self.assertEqual(len(drsp0.children), 5)
-        self.assertEqual(len(drsp4.children[0].payload), 6 * 8)
+        self.assertEqual(len(drsp0.children), 9)
+        self.assertEqual(len(drsp4.children[0].payload), 10 * 8)
 
 
 class TestModlOrderingAndTwins(unittest.TestCase):
@@ -689,7 +690,7 @@ class TestUpvhOpticsLint(unittest.TestCase):
 
 class TestReviewFixes(unittest.TestCase):
     def test_dsfcar_requires_lamp_shaders_and_check_plugin(self) -> None:
-        """P1.1: car.sp referencing FORZA_* v3 GPCH requires archive.lamp_shaders_v3; check_plugin enforces it."""
+        """P1.1: car.sp referencing FORZA_* v4 GPCH requires archive.lamp_shaders_v4; check_plugin enforces it."""
         import tempfile
 
         from dsfforza.build import car_manager, dsfcar
@@ -708,6 +709,8 @@ class TestReviewFixes(unittest.TestCase):
 
         self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LENS_MUL)))
         self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_COVER_FULL)))
+        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_BACKING_FULL)))
+        self.assertTrue(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(ls.UID_LAMP_GLASS_FULL)))
         self.assertFalse(dsfcar._car_sp_uses_lamp_shaders(make_car_sp(b"\x01\x02\x03\x04\x05\x06\x07\x08")))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -715,23 +718,23 @@ class TestReviewFixes(unittest.TestCase):
             old_asi.write_bytes(b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0")
             with self.assertRaises(SystemExit) as ctx:
                 car_manager.check_plugin(
-                    old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], "test"
+                    old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], "test"
                 )
-            self.assertIn("archive.lamp_shaders_v3", str(ctx.exception))
+            self.assertIn("archive.lamp_shaders_v4", str(ctx.exception))
 
-            v2_asi = Path(tmp) / "v2.asi"
-            v2_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v2\0"
+            v3_asi = Path(tmp) / "v3.asi"
+            v3_asi.write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v3\0"
             )
-            with self.assertRaises(SystemExit) as ctx_v2:
-                car_manager.check_plugin(v2_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], "test")
-            self.assertIn("archive.lamp_shaders_v3", str(ctx_v2.exception))
+            with self.assertRaises(SystemExit) as ctx_v3:
+                car_manager.check_plugin(v3_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], "test")
+            self.assertIn("archive.lamp_shaders_v4", str(ctx_v3.exception))
 
             new_asi = Path(tmp) / "new.asi"
             new_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v3\0"
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages lua.bootstrap archive.lamp_shaders_v4\0"
             )
-            car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], "test")
+            car_manager.check_plugin(new_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], "test")
 
     def test_cover_diffuse_matches_decoded_forza_equations(self) -> None:
         """P1.3: Plain glass uses GlassColor*(0.4 + 0.6*hl) (no ambient/sun colour); lights_glass has zero ambient."""
@@ -1748,28 +1751,44 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
             self.assertEqual(seen_passes[ph], 1.0, f"damaged pass {ph:#x} must have g_fDamageEnabled=1.0")
         self.assertEqual(ls.DAMAGED_COLOUR_PASSES, frozenset({0x57937537, 0xAF357C52}))
 
-    def test_v3_gpch_uids_upgrade_archive_with_v1_and_v2_gpchs(self) -> None:
-        """v3 LampCover UIDs (0xF024A024..0xF024A025) are distinct from v1/v2 and append cleanly."""
+    def test_v4_gpch_uids_upgrade_archive_with_v1_v2_and_v3_gpchs(self) -> None:
+        """v4 GPCH UIDs (0xF024A034..0xF024A039 + shared lens UIDs) are distinct from retired v1/v2/v3 and append cleanly."""
         v1_uids = {struct.pack("<II", h, 100) for h in range(0xF024A001, 0xF024A006)}
         v2_cover_uids = {struct.pack("<II", h, 100) for h in (0xF024A014, 0xF024A015)}
-        v3_uids = {struct.pack("<II", h, 100) for h in (0xF024A011, 0xF024A012, 0xF024A013, 0xF024A024, 0xF024A025)}
-        self.assertEqual(ls.ALL_GPCH_UIDS, v3_uids)
+        v3_cover_uids = {struct.pack("<II", h, 100) for h in (0xF024A024, 0xF024A025)}
+        v4_uids = {
+            struct.pack("<II", h, 100)
+            for h in (
+                0xF024A011,
+                0xF024A012,
+                0xF024A013,
+                0xF024A034,
+                0xF024A035,
+                0xF024A036,
+                0xF024A037,
+                0xF024A038,
+                0xF024A039,
+            )
+        }
+        self.assertEqual(ls.ALL_GPCH_UIDS, v4_uids)
         self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v1_uids))
         self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v2_cover_uids))
+        self.assertTrue(ls.ALL_GPCH_UIDS.isdisjoint(v3_cover_uids))
 
-        # Seed a synthetic SSIC with all 5 v1 GPCH UIDs + old v2 LampCover UIDs already present
+        # Seed a synthetic SSIC with retired v1/v2/v3 cover GPCH UIDs already present
         stream, ssic = _synthetic_ssic()
         mdxn = ssic.children[0]
         drsp0, drsp4 = mdxn.children[0], mdxn.children[4]
-        for u in sorted(v1_uids | v2_cover_uids):
+        retired = v1_uids | v2_cover_uids | v3_cover_uids
+        for u in sorted(retired):
             drsp0.children.append(_container("GPCH", [_leaf("GPCI", u)]))
         mdid = drsp4.children[0]
-        mdid.payload = mdid.payload + b"".join(sorted(v1_uids | v2_cover_uids))
+        mdid.payload = mdid.payload + b"".join(sorted(retired))
 
         added = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added, 5)
+        self.assertEqual(added, 9)
         gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
-        self.assertTrue(v3_uids.issubset(gpci_all))
+        self.assertTrue(v4_uids.issubset(gpci_all))
         self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
 
     def test_uv1_field_dedicated_lamp_pool_preserves_chassis_shared_and_unlit_lights(self) -> None:
@@ -2065,12 +2084,13 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         # At occ=0.2, lit=0.32 -> env_dampner=0 gives 1/0.32 = 3.125x stronger env reflection than dampner=1
         self.assertAlmostEqual(float(add_d0[0, 0] / add_d1[0, 0]), 1.0 / 0.32, places=3)
 
-    def test_build_cover_emit_map_straddle_guard_and_linear_dds(self) -> None:
-        """Straddling rear lights_glass triangle only encodes matching grid_lb; DDS header is linear."""
+    def test_v4_cover_emit_map_packs_four_channels_without_slicing(self) -> None:
+        """v4 unsplit rear lights_glass packs tail (A), reverse (R), and indicator (G) into ONE linear DXT5 DDS."""
         import tempfile
         from types import SimpleNamespace
 
         from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza2dsf
         from dsfforza.convert import forza_materials as fm
         from dsfforza.formats import dds as dds_fmt
 
@@ -2084,28 +2104,26 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
 
         quad_tris = [(0, 1, 2), (0, 2, 3)]
         back_tris = [(0, 2, 1), (0, 3, 2)]  # back-facing reflector shell (culled by GPU D3DCULL_CW)
-        sub_tail = SimpleNamespace(lod=0, material="tail_light_on", triangles=lambda: quad_tris)
-        sub_rev = SimpleNamespace(lod=0, material="reverse_light", triangles=lambda: quad_tris)
-        sub_back = SimpleNamespace(lod=0, material="textured_reflector", triangles=lambda: back_tris)
-        sub_lens_sw = SimpleNamespace(lod=0, material="detail_glass_clear", triangles=lambda: quad_tris)
-        sub_cov = SimpleNamespace(lod=0, material="lights_glass", triangles=lambda: quad_tris)
+        sub_tail = SimpleNamespace(lod=1, material="tail_light_on", triangles=lambda: quad_tris)
+        sub_rev = SimpleNamespace(lod=1, material="reverse_light", triangles=lambda: quad_tris)
+        sub_back = SimpleNamespace(lod=1, material="textured_reflector", triangles=lambda: back_tris)
+        sub_cov = SimpleNamespace(lod=1, material="lights_glass", triangles=lambda: quad_tris)
         pools = {
             id(sub_tail): _quad(-0.4, 0.0, 2.0, 0.1, 0.4),
             id(sub_rev): _quad(0.0, 0.4, 2.0, 0.6, 0.9),
             id(sub_back): _quad(-0.4, 0.0, 2.03, 0.1, 0.4),
-            id(sub_lens_sw): _quad(-0.4, 0.4, 2.06, 0.1, 0.9),
             id(sub_cov): _quad(-0.4, 0.4, 2.05, 0.1, 0.9),
         }
         sec = SimpleNamespace(
             name="taillightL",
-            subsections=[sub_tail, sub_rev, sub_back, sub_lens_sw, sub_cov],
+            subsections=[sub_tail, sub_rev, sub_back, sub_cov],
             vertices_for=lambda s: pools[id(s)],
         )
 
-        # Synthetic 64x64 bright red lights texture (FM4 PWL R=255 -> mask=1.0, A=230)
+        # Synthetic 64x64 bright red/white lights texture (FM4 PWL R=G=B=255 -> mask=1.0, A=230)
         w = h = 64
-        img = np.zeros((h, w, 4), dtype=np.uint8)
-        img[:, :, 0], img[:, :, 3] = 255, 230
+        img = np.full((h, w, 4), 255, dtype=np.uint8)
+        img[:, :, 3] = 230
         raw_bytes = img.tobytes()
 
         with tempfile.TemporaryDirectory() as td:
@@ -2125,188 +2143,137 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             tex.atlas_subs = {id(sub_tail), id(sub_rev), id(sub_back), id(sub_cov)}
             tex.optics_cov_specs = [ls.cover_spec("lights_glass", {}, is_rear=True)]
             tex.optics_cov_map = {id(sub_cov): 0}
+            tex.optics_backing_subs = {
+                id(sub_tail): "tail_light_on",
+                id(sub_rev): "reverse_light",
+                id(sub_back): "textured_reflector",
+            }
             uv_id = (0.0, 1.0, 0.0, 1.0)
             tex.resolved = {
-                (id(sec), id(sub_tail)): fm.SubMaterial(
-                    "tail_light_on", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id
-                ),
-                (id(sec), id(sub_rev)): fm.SubMaterial(
-                    "reverse_light", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id
-                ),
-                (id(sec), id(sub_back)): fm.SubMaterial(
-                    "textured_reflector", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id
-                ),
-                (id(sec), id(sub_lens_sw)): fm.SubMaterial(
-                    "detail_glass_clear", fm.TEXTURED, fm.LIGHTS, "swatch", uv_id, uv_id, (90, 97, 98, 255)
-                ),
-                (id(sec), id(sub_cov)): fm.SubMaterial(
-                    "lights_glass", fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id
-                ),
+                (id(sec), id(s)): fm.SubMaterial(s.material, fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id)
+                for s in (sub_tail, sub_rev, sub_back, sub_cov)
             }
-            tex._glow_done, tex._lamp_glow = True, np.full((h, w), 255.0, dtype=np.float64)
-
-            def _lb(s, _k):
-                return 4 if s is sub_rev else (1 if s in (sub_tail, sub_cov) else 0)
-
-            got = tex.build_cover_emit_map([sec], SimpleNamespace(light_byte=_lb))
-            self.assertIsNotNone(got)
-            emit_dds, m_max, mid_z_dsf, emit_uv = got
-            self.assertEqual(struct.unpack_from("<I", emit_dds, 0x6C)[0] & 0x8000, 0)
-            self.assertAlmostEqual(m_max, 19.72985 / ls.DSF_BRAKE_RED_LIN, places=2)
-            self.assertAlmostEqual(mid_z_dsf, 0.0, places=5)
-            ew, eh, px = dds_fmt.decode_dds(emit_dds)
-            arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4)
-            self.assertGreater(float(arr[eh // 4 : 3 * eh // 4, ew // 8 : 3 * ew // 8, 0].mean()), 200.0)
-            self.assertLess(float(arr[eh // 4 : 3 * eh // 4, 5 * ew // 8 : 7 * ew // 8, 0].mean()), 5.0)
-            self.assertLess(emit_uv[0], 0.0)  # DSF x = -x_forza flips horizontal scale
-            self.assertGreater(emit_uv[1], 1.0)
-
-    def test_shared_uv_and_stacked_oblique_pods_isolated_per_function(self) -> None:
-        """P1 #1: Distinct rear lamp functions sharing UV0s OR overlapping in XY (FOR_CountrySquire_66,
-        AMC_Gremlin_73, LOT_EspritTurbo_80) get isolated per-function emit maps; unlit/rejected pods
-        stay off lb_to_func (M_max=0 at all mips 0..4), and front-half p0.z > mid_z gets 0."""
-        import tempfile
-        from types import SimpleNamespace
-
-        from dsfforza.convert import dsf_materials as dm
-        from dsfforza.convert import forza2dsf
-        from dsfforza.convert import forza_materials as fm
-        from dsfforza.formats import dds as dds_fmt
-
-        def _quad(x0: float, x1: float, z: float):
-            # All pods reuse the EXACT same Forza UV0 [0.1, 0.9] x [0.1, 0.9]!
-            return [
-                SimpleNamespace(position=(x0, 0.4, z), normal=(0.0, 0.0, 1.0), uv0=(0.1, 0.1)),
-                SimpleNamespace(position=(x1, 0.4, z), normal=(0.0, 0.0, 1.0), uv0=(0.9, 0.1)),
-                SimpleNamespace(position=(x1, 0.7, z), normal=(0.0, 0.0, 1.0), uv0=(0.9, 0.9)),
-                SimpleNamespace(position=(x0, 0.7, z), normal=(0.0, 0.0, 1.0), uv0=(0.1, 0.9)),
-            ]
-
-        qt = [(0, 1, 2), (0, 2, 3)]
-        subs = [
-            SimpleNamespace(lod=0, material=m, triangles=lambda: qt)
-            for m in ("tail_light_on", "reverse_light", "lights_glass", "lights_glass", "lights_glass")
-        ]
-        sub_tail, sub_rev, sub_cov_t, sub_cov_r, sub_cov_rej = subs
-        # Reverse pod intentionally overlaps tail pod in XY (x in [-0.5, -0.3]) at closer z=2.08!
-        pools = {
-            id(sub_tail): _quad(-0.8, -0.3, 2.00),
-            id(sub_rev): _quad(-0.5, 0.1, 2.04),
-            id(sub_cov_t): _quad(-0.8, -0.3, 2.02),
-            id(sub_cov_r): _quad(-0.5, 0.1, 2.08),
-            id(sub_cov_rej): _quad(0.1, 0.5, 2.05),
-        }
-        sec = SimpleNamespace(name="taillightL", subsections=subs, vertices_for=lambda s: pools[id(s)])
-        w = h = 64
-        img = np.zeros((h, w, 4), dtype=np.uint8)
-        img[:, :, 0], img[:, :, 3] = 255, 230
-        raw_bytes, place = img.tobytes(), forza2dsf.Placement(0.15, -0.25)
-
-        with tempfile.TemporaryDirectory() as td:
-            car_dir = Path(td) / "fm4" / "TEST_SharedUV_99"
-            car_dir.mkdir(parents=True)
-            (car_dir / "ShaderSettings.xml").write_text("<ShaderSettings/>", encoding="utf-8")
-            tex = dm.Texturing(car_dir, size=(256, 256), native_optics=True)
-            tex.families, tex.src_sizes = (fm.LIGHTS, fm.LIGHTS_RAW), {fm.LIGHTS: (w, h), fm.LIGHTS_RAW: (w, h)}
-            tex.atlases = SimpleNamespace(get=lambda _f: (w, h, bytearray(raw_bytes)))
-            tex._raw_lights_rgba = raw_bytes
-            r_raw = dm.Region(fm.LIGHTS_RAW, (0, 0, w, h))
-            r_raw.dst, r_raw.size = (0, 0), (w, h)
-            tex.regions, tex.scale = {fm.LIGHTS: [r_raw], fm.LIGHTS_RAW: [r_raw]}, {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
-            tex.optics_cov_specs = [ls.cover_spec("lights_glass", {}, is_rear=True)]
-            tex.optics_cov_map = {id(sub_cov_t): 0, id(sub_cov_r): 0, id(sub_cov_rej): 0}
-            uv_id = (0.0, 1.0, 0.0, 1.0)
-            tex.resolved = {
-                (id(sec), id(s)): fm.SubMaterial(
-                    s.material,
-                    fm.TEXTURED,
-                    fm.LIGHTS_RAW if s.material == "lights_glass" else fm.LIGHTS,
-                    "textured",
-                    uv_id,
-                    uv_id,
-                )
-                for s in subs
-            }
-            tex._glow_done, tex._lamp_glow = True, np.full((h, w), 255.0, dtype=np.float64)
-            lb_map = {id(sub_tail): 1, id(sub_cov_t): 1, id(sub_rev): 4, id(sub_cov_r): 4, id(sub_cov_rej): 3}
+            lb_map = {id(sub_tail): 1, id(sub_rev): 4, id(sub_back): 1, id(sub_cov): 1}
             lamps_stub = SimpleNamespace(
                 light_byte=lambda s, _k: lb_map[id(s)],
+                sub_light_map=lambda s: {0: lb_map[id(s)], 1: lb_map[id(s)]},
                 lamps={
-                    ("tail", "L", False, 0): SimpleNamespace(light_id=0, function="tail", front=False),
-                    ("reverse", "L", False, 0): SimpleNamespace(light_id=3, function="reverse", front=False),
-                    ("indicator", "L", False, 0): SimpleNamespace(light_id=2, function="indicator", front=False),
+                    ("tail", "L", False, 0): SimpleNamespace(
+                        light_id=0, function="tail", side="L", front=False, type=0x18, colour=6
+                    ),
+                    ("reverse", "L", False, 0): SimpleNamespace(
+                        light_id=3, function="reverse", side="L", front=False, type=0x08, colour=8
+                    ),
                 },
             )
-            bundle = tex.build_cover_emit_maps([sec], lamps_stub, place=place)
+            place = forza2dsf.Placement(0.0, 0.0)
+            bundle = tex.build_native_lamp_bundle([sec], lamps_stub, place=place)
             self.assertIsNotNone(bundle)
-            self.assertEqual(set(bundle.maps), {"tail", "reverse"})
-            self.assertEqual(bundle.lb_to_func, {1: "tail", 4: "reverse"})
+            self.assertEqual(set(bundle.cover_emits), {"rear"})
+            ce = bundle.cover_emits["rear"]
+            # Linear DXT5 header (sRGB flag 0x8000 is clear)
+            self.assertEqual(struct.unpack_from("<I", ce.dds, 0x6C)[0] & 0x8000, 0)
+            # ch0 = tail (A channel, slot 1, col0 = 19.72985), ch1 = reverse (R channel, slot 4, col1 = 1.0)
+            self.assertEqual(ce.channels.slot_l[0], 1.0)
+            self.assertEqual(ce.channels.slot_l[1], 4.0)
+            self.assertAlmostEqual(ce.channels.col0[0], 19.72985, places=2)
+            self.assertAlmostEqual(ce.channels.col1[0], 1.0, places=3)
+            ew, eh, px = dds_fmt.decode_dds(ce.dds)
+            arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4)
+            # Left half (x in [-0.4, 0.0]) carries ch0=tail in A (high) and ch1=reverse in R (low);
+            # right half (x in [0.0, 0.4]) carries ch1=reverse in R (high) and ch0=tail in A (low).
+            self.assertGreater(float(arr[eh // 4 : 3 * eh // 4, ew // 8 : 3 * ew // 8, 3].mean()), 200.0)
+            self.assertLess(float(arr[eh // 4 : 3 * eh // 4, ew // 8 : 3 * ew // 8, 0].mean()), 5.0)
+            self.assertGreater(float(arr[eh // 4 : 3 * eh // 4, 5 * ew // 8 : 7 * ew // 8, 0].mean()), 200.0)
+            self.assertLess(float(arr[eh // 4 : 3 * eh // 4, 5 * ew // 8 : 7 * ew // 8, 3].mean()), 5.0)
+            self.assertLess(ce.emit_uv[0], 0.0)  # DSF x = -x_forza flips horizontal scale
+            self.assertGreater(ce.emit_uv[1], 1.0)
 
-            def _sample_fn(fn: str, xf: float, yf: float) -> float:
-                dds_b, mm, _, euv = bundle.maps[fn]
-                w_, h_, px_ = dds_fmt.decode_dds(dds_b)
-                a_ = np.frombuffer(bytes(px_), np.uint8).reshape(h_, w_, 4).astype(np.float32) / 255.0
-                dx, dy, _ = place.point((xf, yf, 2.05))
-                return float(
-                    (
-                        a_[
-                            int(np.clip((dy * euv[1] + euv[3]) * h_, 0, h_ - 1)),
-                            int(np.clip((dx * euv[0] + euv[2]) * w_, 0, w_ - 1)),
-                            0,
-                        ]
-                        ** 2
-                    )
-                    * mm
-                )
+    def test_v4_cover_uniform_vs_slots_split_left_right_without_s9_emission(self) -> None:
+        """v4 FORZA_LampCover evaluates L/R channels via p0.x >= 0 and uniform VS slot indices,
+        completely independent of cover vertex s9.z, and matches Forza sqrt-RT over HDR backing."""
+        import math
 
-            # In the overlapping XY region x=-0.4, tail map holds ONLY tail emission & reverse map holds ONLY reverse!
-            self.assertAlmostEqual(_sample_fn("tail", -0.4, 0.55), 19.72985 / ls.DSF_BRAKE_RED_LIN, delta=0.25)
-            self.assertAlmostEqual(_sample_fn("reverse", -0.4, 0.55), 1.0 / ls.DSF_REV_WHITE_LIN, delta=0.05)
+        n = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], np.float32)
+        ray = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], np.float32)
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        uv = np.array([[0.5, 0.5], [0.5, 0.5]], np.float32)
+        occ = np.array([0.2, 0.2], np.float32)
+        lighting = cr.Lighting(key=0.0, ambient=0.0, env=0.6)
+        tex = np.array([[[0.45, 0.01, 0.01, 224 / 255]]], np.float32)
+        # 4-channel emit texture: A=ch0 (tail=1.0), R=ch1 (rev=0.0), G=ch2 (ind=1.0), B=ch3 (0.0)
+        emit_tex = np.array([[[0.0, 1.0, 0.0, 1.0]]], np.float32)
 
-            emit_dds, m_max, mid_z_dsf, emit_uv = bundle.maps["tail"]
-            ew, eh, px = dds_fmt.decode_dds(emit_dds)
-            arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4).astype(np.float32) / 255.0
-            n = np.array([[0.0, 0.0, 1.0]], np.float32)
-            mat = cr.Material(
-                "optics_cover",
-                np.ones((2, 2, 4), np.float32),
-                np.zeros(3, np.float32),
-                optics=cr.Optics(
-                    "cover",
-                    is_textured=True,
-                    max_opacity=0.90,
-                    env_dampner=0.0,
-                    emit_max=m_max,
-                    emit_mid_z=mid_z_dsf,
-                    emit_uv=emit_uv,
-                ),
-                emit_texture=arr,
-            )
-            p_rear, p_front = (
-                np.array([place.point((-0.6, 0.55, 2.05))], np.float32),
-                np.array([place.point((-0.6, 0.55, -2.05))], np.float32),
-            )
-            lrgb = np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
-            args = (
-                mat,
-                n[0],
-                n,
-                np.array([[0.5, 0.5]], np.float32),
-                -n,
-                np.array([0.5], np.float32),
-                cr.Lighting(),
-                np.array([0], np.int32),
-            )
-            add_rear, _ = cr._shade_optics_cover(*args, lrgb, p_rear)
-            add_front, _ = cr._shade_optics_cover(*args, lrgb, p_front)
-            self.assertGreater(float(add_rear[0, 0]), float(add_front[0, 0]) * 10.0)
-            np.testing.assert_allclose(
-                add_front, cr._shade_optics_cover(*args, np.zeros((1, 3), np.float32), p_rear)[0], atol=1e-6
-            )
+        # Left indicator (slot 3) is ON, right indicator (slot 4) is OFF; tail (slot 1) is braking.
+        tail_inv = 1.0 / ls.DSF_BRAKE_RED_LIN
+        ind_inv = 1.0 / ls.DSF_IND_AMBER_LIN
+        opt_v4 = cr.Optics(
+            "cover",
+            glass_color=(0.7, 0.7, 0.7, 0.3),
+            max_opacity=0.90,
+            f0=0.04,
+            fresnel_scalar=0.6,
+            is_textured=True,
+            env_dampner=0.0,
+            emit_uv=(0.0, 0.0, 0.5, 0.5),
+            emit_max=1.0,
+            cover_v4=True,
+            cover_slot_l=(1.0, 0.0, 3.0, 0.0),
+            cover_slot_r=(1.0, 0.0, 4.0, 0.0),
+            cover_inv_scale=(tail_inv, 0.0, ind_inv, 0.0),
+            cover_col0=(43.3, 0.0, 0.0),
+            cover_col0_run=(2.0, 0.0, 0.0),
+            cover_run_lvl0=0.2,
+            cover_col2=(2.0, 0.8, 0.0),
+        )
+        mat_v4 = cr.Material("optics_cover", tex, np.zeros(3, np.float32), optics=opt_v4, emit_texture=emit_tex)
+        mat_off = cr.Material(
+            "optics_cover",
+            tex,
+            np.zeros(3, np.float32),
+            optics=cr.Optics(
+                "cover",
+                glass_color=(0.7, 0.7, 0.7, 0.3),
+                max_opacity=0.90,
+                f0=0.04,
+                fresnel_scalar=0.6,
+                is_textured=True,
+                env_dampner=0.0,
+            ),
+        )
+        # Pixel 0 at DSF x=+0.5 (left), Pixel 1 at DSF x=-0.5 (right). Cover vertex lamp=-1 (no s9.z!).
+        pos_dsf = np.array([[0.5, 0.5, -2.0], [-0.5, 0.5, -2.0]], np.float32)
+        lamp_by_byte = {1: 0, 3: 1, 4: 2}
+        lamp_rgb = np.array(
+            [
+                [ls.DSF_BRAKE_RED_LIN, 0.0, 0.0],  # slot 1: full brake
+                [ls.DSF_IND_AMBER_LIN, 0.5 * ls.DSF_IND_AMBER_LIN, 0.0],  # slot 3 (left ind): ON
+                [0.0, 0.0, 0.0],  # slot 4 (right ind): OFF
+            ],
+            np.float32,
+        )
+        add_off, thru = cr._shade_optics_cover(mat_off, light, n, uv, ray, occ, lighting)
+        add_on, thru_on = cr._shade_optics_cover(
+            mat_v4, light, n, uv, ray, occ, lighting, np.array([-1, -1], np.int32), lamp_rgb, pos_dsf, lamp_by_byte
+        )
+        np.testing.assert_allclose(thru_on, thru, atol=1e-6)
+        a = min(max(max(224 / 255, 0.3) + 0.6 * 0.04, 0.0), 0.90)
+        # Left pixel receives tail (43.3,0,0) + left indicator (2.0,0.8,0) = (45.3, 0.8, 0)
+        # Right pixel receives tail (43.3,0,0) ONLY (right indicator is OFF!)
+        for px_i, b_forza in ((0, (45.3, 0.8, 0.0)), (1, (43.3, 0.0, 0.0))):
+            for c in range(3):
+                c_cov = float(add_off[px_i, c]) / (a * a)
+                # Unclamped HDR backing in A16B16G16R16F + v4 cross-term in cover add:
+                out_c = float(add_on[px_i, c] + thru_on[px_i, 0] * b_forza[c])
+                want_c = (a * math.sqrt(max(c_cov, 0.0)) + (1.0 - a) * math.sqrt(b_forza[c])) ** 2
+                self.assertAlmostEqual(out_c, want_c, places=3, msg=(px_i, c))
+        # Left pixel green channel has indicator cross-term (>> unlit cover green); right pixel stays unlit.
+        self.assertGreater(float(add_on[0, 1]), float(add_off[0, 1]) * 100.0)
+        self.assertAlmostEqual(float(add_on[1, 1]), float(add_off[1, 1]), places=5)
 
-    def test_real_cache_oblique_and_mip_isolation(self) -> None:
-        """P1 #1 real-car regression on FOR_CountrySquire_66, AMC_Gremlin_73, and LOT_EspritTurbo_80
-        (skipped when out/cache is unavailable in CI): isolated per-function maps + zero mip 0..4 bleed."""
+    def test_real_cache_v4_native_lamps_and_unsplit_cover_emits(self) -> None:
+        """Real-car v4 regression on FOR_CountrySquire_66, AMC_Gremlin_73, LOT_EspritTurbo_80, and ULT_GTR_12
+        (skipped when out/cache is unavailable in CI): unsplit 4-channel cover emit maps + native backing specs."""
         from dsfforza import REPO
         from dsfforza.convert import dsf_materials as dm
         from dsfforza.convert import forza2dsf, lights
@@ -2344,16 +2311,15 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 tex.drop_native_optics(plan.fallback_lenses)
             active = set(tex.optics_mul_map) | set(tex.optics_cov_map)
             if active:
-                plan.bind_native_optics(car.body, place, 0.0, active, on_split=tex.remap_split_triangles)
-            if tex.set_rear_lamp_tris(car.body, plan.rear_tail_lamp):
-                tex._glow_done = False
-            bundle = tex.build_cover_emit_maps(car.body, plan, place=place)
+                plan.bind_native_optics(car.body, place, 0.0, active)
+            bundle = tex.build_native_lamp_bundle(car.body, plan, place=place)
             self.assertIsNotNone(bundle, name)
-            expected_maps = {"front_head", "reverse", "tail"} if name == "LOT_EspritTurbo_80" else {"reverse", "tail"}
-            self.assertEqual(set(bundle.maps), expected_maps, name)
-            # Every stored mip level (0..mip_count-1) of both maps decodes cleanly; indicator lbs never route to an emitting map.
-            for fn, (dds_b, m_max, _, _) in bundle.maps.items():
-                self.assertGreater(m_max, 0.0, (name, fn))
+            self.assertTrue(bundle.backing_specs, name)
+            expected_ends = {"front", "rear"} if name == "LOT_EspritTurbo_80" else {"rear"}
+            self.assertEqual(set(bundle.cover_emits), expected_ends, name)
+            # Every stored mip level (0..mip_count-1) of each per-end 4-channel DXT5 map decodes cleanly.
+            for end, ce in bundle.cover_emits.items():
+                dds_b = ce.dds
                 h0, w0 = struct.unpack_from("<II", dds_b, 12)
                 mip_count = struct.unpack_from("<I", dds_b, 28)[0]
                 self.assertGreaterEqual(w0, 64)
@@ -2365,35 +2331,27 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                     nb = max(1, (mw + 3) // 4) * max(1, (mh + 3) // 4) * 16
                     mip_dds = dm.dds_header(mw, mh, 1, template=None, fourcc=b"DXT5") + dds_b[off : off + nb]
                     dw, dh, px = dds_fmt.decode_dds(mip_dds)
-                    self.assertEqual((dw, dh), (mw, mh), (name, fn, mip))
-                    self.assertEqual(len(px), mw * mh * 4, (name, fn, mip))
+                    self.assertEqual((dw, dh), (mw, mh), (name, end, mip))
+                    self.assertEqual(len(px), mw * mh * 4, (name, end, mip))
                     off += nb
                     mw, mh = max(1, mw // 2), max(1, mh // 2)
-                self.assertEqual(off, len(dds_b), (name, fn))
+                self.assertEqual(off, len(dds_b), (name, end))
             if name == "LOT_EspritTurbo_80":
-                ind_lbs = {
-                    l.light_id + 1
-                    for l in plan.lamps.values()
-                    if l.light_id is not None and not l.front and l.function == "indicator"
-                }
-                self.assertTrue(ind_lbs)
-                self.assertTrue(ind_lbs.isdisjoint(bundle.lb_to_func))
-                # Esprit's inner lights_glass sits behind outer detail_glass_* (+4.0 mm) with 1 shared spec.
-                self.assertEqual(len(tex.optics_cov_specs), 1)
-                self.assertTrue(tex.optics_cov_specs[0].behind_lens)
-        # Equivalent front and rear lights_glass covers share one unlit base spec (avoiding
-        # a duplicate 14 KiB unlit MACO that previously pushed FH1:ULT_GTR_12 over 0x280000).
+                # Esprit's inner lights_glass sits behind outer detail_glass_* (+4.0 mm) with 1 rear + 1 front spec.
+                rear_cov = [s for s in tex.optics_cov_specs if s.is_rear]
+                self.assertEqual(len(rear_cov), 1)
+                self.assertTrue(rear_cov[0].behind_lens)
+        # Equivalent front and rear lights_glass covers split only by end (at most 2 specs, zero per-function clones).
         ult_dir = REPO / "out" / "cache" / "fh1" / "ULT_GTR_12"
         if ult_dir.is_dir():
             ult = forza2dsf.load_car(ult_dir, "ULT_GTR_12")
             tex_u = dm.Texturing(ult_dir, size=(512, 512), native_optics=True)
             tex_u.plan(ult.body, {1, 3, 5})
             tex_cov_specs = [s for s in tex_u.optics_cov_specs if s.is_textured]
-            self.assertEqual(len(tex_cov_specs), 1)
+            self.assertLessEqual(len(tex_cov_specs), 2)
 
-    def test_add_geometry_splits_rear_cover_sub_by_lamp_function(self) -> None:
-        """P1 #1: add_geometry routes triangles of a single multi-lamp rear lights_glass subsection
-        to per-function emitting cover MACOs and leaves unlit/non-emitting triangles on base MACO."""
+    def test_add_geometry_routes_multi_spec_sub_via_sub_tri_materials(self) -> None:
+        """v4: add_geometry routes triangles of a multi-spec backing/dual-end cover subsection via sub_tri_materials()."""
         from types import SimpleNamespace
 
         from dsfforza.convert.forza2dsf import Placement
@@ -2408,10 +2366,10 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             )
             for i in range(6)
         ]
-        tris = [(0, 1, 2), (1, 2, 3), (3, 4, 5)]  # k=0 tail, k=1 reverse, k=2 unlit indicator
-        sub = SimpleNamespace(lod=1, material="lights_glass", uv_transform=(0.0, 1.0, 0.0, 1.0), triangles=lambda: tris)
+        tris = [(0, 1, 2), (1, 2, 3), (3, 4, 5)]  # k=0 tail, k=1 reverse, k=2 unlit
+        sub = SimpleNamespace(lod=1, material="tail_light", uv_transform=(0.0, 1.0, 0.0, 1.0), triangles=lambda: tris)
         sec = SimpleNamespace(name="taillightL", subsections=[sub], vertices_for=lambda _s: verts)
-        lb_for_k = {0: 4, 1: 2, 2: 3}
+        lb_for_k = {0: 4, 1: 2, 2: 0}
         lamps_stub = SimpleNamespace(
             light_byte=lambda _s, k: lb_for_k[k],
             sub_light_map=lambda _s: lb_for_k,
@@ -2420,8 +2378,7 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         tex_stub = SimpleNamespace(
             material=lambda _sec, _sub, _shared: base_uid,
             paint_uv=(0.0, 0.0),
-            has_cover_emit_split=lambda m: m == base_uid,
-            cover_emit_material=lambda m, lb: {4: tail_uid, 2: rev_uid}.get(lb, m),
+            sub_tri_materials=lambda _sec, _sub, _m, _lamps, _ks: {tail_uid: [0], rev_uid: [1], base_uid: [2]},
             sub_uv_fn=lambda _sec, _sub: lambda _k, raw: (raw, None),
         )
         recorded: dict[bytes, int] = {}
@@ -2439,24 +2396,20 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         )
         self.assertEqual(recorded, {tail_uid: 1, rev_uid: 1, base_uid: 1})
 
-    def test_encode_cover_emit_dds_preserves_linear_energy_across_mips(self) -> None:
-        """P2 #2: Linear-space downsampling before sqrt encoding preserves mip-1 emission energy."""
+    def test_encode_cover_emit_v4_dds_preserves_linear_energy_across_mips(self) -> None:
+        """v4: Linear-space downsampling before sqrt encoding preserves mip-1 emission energy on all 4 channels."""
         from dsfforza.convert import dsf_materials as dm
         from dsfforza.formats import dds as dds_fmt
 
-        # Alternating 2x2 / 1x1 pattern of M_emit=0 and M_emit=8 (M_dsf=0 and 1): true mean = 4.0, excess = 3.5
         ew, eh = 64, 32
-        m_f = np.zeros((eh, ew), dtype=np.float64)
-        m_d = np.zeros((eh, ew), dtype=np.float64)
-        m_f[:, ::2] = 8.0
-        m_d[:, ::2] = 1.0
-        got = dm.Texturing._encode_cover_emit_dds(m_f, m_d, ew, eh)
-        self.assertIsNotNone(got)
-        emit_dds, m_max = got
-        self.assertAlmostEqual(m_max, 8.0, places=5)
+        ch = np.zeros((4, eh, ew), dtype=np.float64)
+        # Alternating columns of 0 and 1.0 -> linear mean = 0.5 on ch0 (A) and ch1 (R)
+        ch[0, :, ::2] = 1.0
+        ch[1, :, 1::2] = 0.8
+        emit_dds = dm.Texturing._encode_cover_emit_v4_dds(ch, ew, eh)
+        self.assertIsNotNone(emit_dds)
         mips = struct.unpack_from("<I", emit_dds, 28)[0]
         self.assertGreaterEqual(mips, 2)
-        # Decode mip 1 directly (skip 128-byte header + mip-0 DXT5 payload of ew * eh bytes)
         mip1_off = 128 + ew * eh
         mip1_w, mip1_h = ew // 2, eh // 2
         mip1_dds = (
@@ -2465,31 +2418,32 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         )
         _, _, px1 = dds_fmt.decode_dds(mip1_dds)
         arr1 = np.frombuffer(bytes(px1), np.uint8).reshape(mip1_h, mip1_w, 4).astype(np.float64) / 255.0
-        m_emit_1 = (arr1[..., 0] ** 2) * m_max
-        m_dsf_1 = arr1[..., 3]
-        self.assertAlmostEqual(float(m_emit_1.mean()), 4.0, delta=0.15)
-        self.assertAlmostEqual(float(np.maximum(m_emit_1 - m_dsf_1, 0.0).mean()), 3.5, delta=0.15)
+        # ch0 -> A, ch1 -> R, ch2 -> G, ch3 -> B (each stored as sqrt(mask))
+        self.assertAlmostEqual(float((arr1[..., 3] ** 2).mean()), 0.5, delta=0.05)
+        self.assertAlmostEqual(float((arr1[..., 0] ** 2).mean()), 0.4, delta=0.05)
+        self.assertLess(float((arr1[..., 1] ** 2).mean()), 0.01)
+        self.assertLess(float((arr1[..., 2] ** 2).mean()), 0.01)
 
-    def test_asi_and_capabilities_ship_v3_only(self) -> None:
-        """ASI ships only the 5 active GPCHs and advertises archive.lamp_shaders_v3 only."""
+    def test_asi_and_capabilities_ship_v4_only(self) -> None:
+        """ASI ships all 9 active v4 GPCHs and advertises archive.lamp_shaders_v4 only."""
         from dsfforza import REPO
         from dsfforza.build import dsfcar
 
         patch_h = (REPO / "tools/asi/src/patch.h").read_text(encoding="utf-8")
-        self.assertNotIn("archive.lamp_shaders_v2", patch_h)
-        self.assertIn("archive.lamp_shaders_v3", patch_h)
-        self.assertNotIn("archive.lamp_shaders_v2", dsfcar.CAPABILITIES)
-        self.assertIn("archive.lamp_shaders_v3", dsfcar.CAPABILITIES)
+        self.assertNotIn("archive.lamp_shaders_v3", patch_h)
+        self.assertIn("archive.lamp_shaders_v4", patch_h)
+        self.assertNotIn("archive.lamp_shaders_v3", dsfcar.CAPABILITIES)
+        self.assertIn("archive.lamp_shaders_v4", dsfcar.CAPABILITIES)
         asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
-        self.assertIn("kLampGpchCount = 5", asi_hdr)
-        self.assertNotIn("0x00000064F024A014ULL", asi_hdr)
-        self.assertNotIn("0x00000064F024A015ULL", asi_hdr)
-        self.assertIn("0x00000064F024A024ULL", asi_hdr)
-        self.assertIn("0x00000064F024A025ULL", asi_hdr)
+        self.assertIn("kLampGpchCount = 9", asi_hdr)
+        self.assertNotIn("0x00000064F024A024ULL", asi_hdr)
+        self.assertNotIn("0x00000064F024A025ULL", asi_hdr)
+        for h in (0xF024A034, 0xF024A035, 0xF024A036, 0xF024A037, 0xF024A038, 0xF024A039):
+            self.assertIn(f"0x00000064{h:08X}ULL", asi_hdr)
 
-    def test_dsfcar_rejects_retired_v1_and_v2_everywhere(self) -> None:
-        """Retired v1 & unreleased v2 cover UIDs are rejected on write, validate, and read;
-        active v3 packages require archive.lamp_shaders_v3."""
+    def test_dsfcar_rejects_retired_v1_v2_and_v3_everywhere(self) -> None:
+        """Retired v1/v2/v3 cover UIDs are rejected on write, validate, and read;
+        active v4 packages require archive.lamp_shaders_v4."""
         import json
         import tempfile
         import zipfile
@@ -2526,8 +2480,8 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 "images": {},
             }
 
-        # ALL retired v1 & unreleased v2 cover UIDs are uniformly rejected everywhere
-        for retired_hash in (0xF024A001, 0xF024A004, 0xF024A014, 0xF024A015):
+        # ALL retired v1, v2, and v3 cover UIDs are uniformly rejected everywhere
+        for retired_hash in (0xF024A001, 0xF024A004, 0xF024A014, 0xF024A015, 0xF024A024, 0xF024A025):
             car_sp = _pkg_car_sp(struct.pack("<II", retired_hash, 100))
             with self.assertRaises(ValueError):
                 dsfcar._car_sp_uses_lamp_shaders(car_sp)
@@ -2538,20 +2492,23 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             td_p = Path(td)
             v1_sp = _pkg_car_sp(struct.pack("<II", 0xF024A004, 100))
             v2_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL_V2)
-            v3_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL)
+            v3_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL_V3)
+            v4_sp = _pkg_car_sp(ls.UID_LAMP_COVER_FULL)
+            bak_sp = _pkg_car_sp(ls.UID_LAMP_BACKING_FULL)
+            gls_sp = _pkg_car_sp(ls.UID_LAMP_GLASS_FULL)
             lens_sp = _pkg_car_sp(ls.UID_LENS_MUL)
 
-            # Writing a package with retired v1 or v2 cover UIDs fails loudly
-            for label, bad_sp in (("v1", v1_sp), ("v2", v2_sp)):
+            # Writing a package with retired v1/v2/v3 cover UIDs fails loudly
+            for label, bad_sp in (("v1", v1_sp), ("v2", v2_sp), ("v3", v3_sp)):
                 with self.assertRaises(ValueError, msg=label):
                     dsfcar.write(
                         td_p / f"new_from_{label}.dsfcar",
-                        _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], bad_sp),
+                        _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], bad_sp),
                         bad_sp,
                         {},
                     )
-            # Writing a v3 or lens-only package without archive.lamp_shaders_v3 fails loudly
-            for label, good_sp in (("v3", v3_sp), ("lens", lens_sp)):
+            # Writing a v4/backing/glass/lens package without archive.lamp_shaders_v4 fails loudly
+            for label, good_sp in (("v4", v4_sp), ("bak", bak_sp), ("gls", gls_sp), ("lens", lens_sp)):
                 with self.assertRaises(ValueError, msg=label) as ctx:
                     dsfcar.write(
                         td_p / f"bad_{label}.dsfcar",
@@ -2559,13 +2516,14 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                         good_sp,
                         {},
                     )
-                self.assertIn("archive.lamp_shaders_v3", str(ctx.exception))
+                self.assertIn("archive.lamp_shaders_v4", str(ctx.exception))
 
-            # Validating & reading hand-crafted .dsfcar archives with retired v1 or v2 cover UIDs fails loudly
+            # Validating & reading hand-crafted .dsfcar archives with retired v1/v2/v3 UIDs fails loudly
             for label, bad_sp, reqs in (
-                ("v1", v1_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"]),
-                ("v2_with_v3_req", v2_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"]),
-                ("v2_with_v2_req", v2_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v2"]),
+                ("v1", v1_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"]),
+                ("v2", v2_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"]),
+                ("v3_with_v4_req", v3_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"]),
+                ("v3_with_v3_req", v3_sp, ["archive.packages", "archive.ids", "archive.lamp_shaders_v3"]),
             ):
                 pkg = td_p / f"existing_{label}.dsfcar"
                 with zipfile.ZipFile(pkg, "w", zipfile.ZIP_STORED) as z:
@@ -2576,29 +2534,33 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=label):
                     dsfcar.read(pkg)
 
-            # A v3 .dsfcar writes, validates, reads, and passes check_plugin on a v3-only ASI
-            v3_pkg = dsfcar.write(
-                td_p / "new_v3.dsfcar",
-                _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v3"], v3_sp),
-                v3_sp,
+            # A v4 .dsfcar writes, validates, reads, and passes check_plugin on a v4-only ASI
+            v4_pkg = dsfcar.write(
+                td_p / "new_v4.dsfcar",
+                _manifest(["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], v4_sp),
+                v4_sp,
                 {},
             )
-            self.assertEqual(dsfcar.validate(v3_pkg), [])
-            _, read_sp, _ = dsfcar.read(v3_pkg)
-            self.assertEqual(read_sp, v3_sp)
-            fake_v3_asi = td_p / "dsfcars.asi"
-            fake_v3_asi.write_bytes(
-                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v3\x00"
+            self.assertEqual(dsfcar.validate(v4_pkg), [])
+            _, read_sp, _ = dsfcar.read(v4_pkg)
+            self.assertEqual(read_sp, v4_sp)
+            fake_v4_asi = td_p / "dsfcars.asi"
+            fake_v4_asi.write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.lamp_shaders_v4\x00"
             )
-            car_manager.check_plugin(fake_v3_asi, dsfcar.requires_of(v3_pkg), "v3_only")
+            car_manager.check_plugin(fake_v4_asi, dsfcar.requires_of(v4_pkg), "v4_only")
 
-    def test_valid_transparent_role_order_allows_inner_and_outer_covers(self) -> None:
+    def test_valid_transparent_role_order_allows_inner_and_outer_covers_and_lamp_glass(self) -> None:
         from dsfforza.formats import upvh
 
         self.assertTrue(upvh._valid_transparent_role_order(["cover", "cover", "mul", "refl", "glass"]))
         self.assertTrue(upvh._valid_transparent_role_order(["mul", "refl", "cover", "glass"]))
+        self.assertTrue(
+            upvh._valid_transparent_role_order(["lamp_glass", "cover", "mul", "refl", "lamp_glass", "cover", "glass"])
+        )
         self.assertTrue(upvh._valid_transparent_role_order(["cover", "mul", "mul", "refl", "refl", "cover", "glass"]))
         self.assertFalse(upvh._valid_transparent_role_order(["mul", "cover", "refl", "glass"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["mul", "lamp_glass", "refl"]))
         self.assertFalse(upvh._valid_transparent_role_order(["refl", "mul"]))
         self.assertFalse(upvh._valid_transparent_role_order(["glass", "cover"]))
 
@@ -2610,41 +2572,50 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         refl_uid = b"\x02\x00\x00\x00\x00\x00\x00\x01"
         in_cov_uid = b"\x03\x00\x00\x00\x00\x00\x00\x01"
         out_cov_uid = b"\x04\x00\x00\x00\x00\x00\x00\x01"
+        lg_uid = b"\x05\x00\x00\x00\x00\x00\x00\x01"
+        bak_uid = b"\x06\x00\x00\x00\x00\x00\x00\x01"
         win_uid = dm.GLASS_TEMPLATES[0]
         op_uid = b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11"
 
         s_op = f2d_entry.NewSub(b"\x10" * 8, op_uid, 32, 0, 0, 3, flag=0)
+        s_bak = f2d_entry.NewSub(b"\x16" * 8, bak_uid, 32, 0, 15, 3, flag=5)
         s_win = f2d_entry.NewSub(b"\x11" * 8, win_uid, 28, 0, 3, 3, flag=7)
         s_out = f2d_entry.NewSub(b"\x12" * 8, out_cov_uid, 32, 0, 6, 3, flag=7)
+        s_lg = f2d_entry.NewSub(b"\x17" * 8, lg_uid, 32, 0, 18, 3, flag=7)
         s_mul = f2d_entry.NewSub(b"\x13" * 8, mul_uid, 32, 0, 9, 3, flag=7)
         s_refl = f2d_entry.NewSub(b"\x14" * 8, refl_uid, 32, 0, 9, 3, flag=7)
         s_in = f2d_entry.NewSub(b"\x15" * 8, in_cov_uid, 32, 0, 12, 3, flag=7)
 
         modl = f2d_entry.rebuild_modl(
             _synthetic_modl(1, (4,)),
-            {0: {4: [s_op, s_win, s_out, s_mul, s_in]}},
+            {0: {4: [s_op, s_bak, s_win, s_out, s_lg, s_mul, s_in]}},
             sub_twins={s_mul.uid: s_refl},
-            optics_order={in_cov_uid: -1, mul_uid: 0, refl_uid: 1, out_cov_uid: 2},
+            optics_order={in_cov_uid: -1, mul_uid: 0, refl_uid: 1, lg_uid: 2, out_cov_uid: 3},
         )
         cnt, off = struct.unpack_from("<II", modl, 0x10 + 0x48)
         self.assertEqual(cnt, 1)
         _mask, n_subs, uid_off, _extra_off = struct.unpack_from("<4I", modl, off)
         uids = [modl[uid_off + i * 8 : uid_off + (i + 1) * 8] for i in range(n_subs)]
-        self.assertEqual(uids, [s_in.uid, s_mul.uid, s_refl.uid, s_out.uid, s_win.uid, s_op.uid])
-        uid_role = {in_cov_uid: "cover", out_cov_uid: "cover", mul_uid: "mul", refl_uid: "refl"}
+        self.assertEqual(uids, [s_in.uid, s_mul.uid, s_refl.uid, s_lg.uid, s_out.uid, s_win.uid, s_op.uid, s_bak.uid])
+        uid_role = {
+            in_cov_uid: "cover",
+            out_cov_uid: "cover",
+            mul_uid: "mul",
+            refl_uid: "refl",
+            lg_uid: "lamp_glass",
+            bak_uid: "backing",
+        }
         sub_by_uid = {
             s.uid: (s.material, (s.stride, s.base_vertex, s.first_index, s.index_count))
-            for s in (s_op, s_win, s_out, s_mul, s_refl, s_in)
+            for s in (s_op, s_bak, s_win, s_out, s_lg, s_mul, s_refl, s_in)
         }
         self.assertEqual(upvh._check_optics_modl(0, modl, uid_role, sub_by_uid), [])
 
-    def test_straddling_rear_cover_watertight_slice_and_emit_priority(self) -> None:
+    def test_bind_native_optics_preserves_unsplit_straddling_cover_geometry(self) -> None:
+        """v4: bind_native_optics never slices straddling rear covers and binds s9.byte2 only for shatter."""
         from dsfforza.convert import lights
         from dsfforza.formats.carbin import Section, SubSection, Vertex
 
-        # Backing: tail_light at x=[-0.70, -0.50], reverse_light at x=[-0.50, -0.45],
-        # plus a non-emitting textured_reflector (lb=tail) sitting slightly in front of reverse_light
-        # and an emitting foreground lamp in front of a deeper cover to verify depth > -1e-4 guard.
         def quad_verts(x0: float, x1: float, y0: float, y1: float, z: float) -> list[Vertex]:
             return [
                 Vertex((x0, y0, z), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\xff\x00\x00\x00"),
@@ -2656,20 +2627,18 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         verts = (
             quad_verts(-0.70, -0.50, 0.40, 0.55, 1.80)  # 0..3: tail_light
             + quad_verts(-0.50, -0.45, 0.40, 0.55, 1.80)  # 4..7: reverse_light
-            + quad_verts(-0.50, -0.45, 0.40, 0.55, 1.82)  # 8..11: textured_reflector bezel (non-emitting)
-            + quad_verts(-0.75, -0.35, 0.40, 0.55, 1.90)  # 12..15: single straddling lights_glass strip
+            + quad_verts(-0.75, -0.35, 0.40, 0.55, 1.90)  # 8..11: single straddling lights_glass strip
         )
         sub_tail = SubSection("tail_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
         sub_rev = SubSection("reverse_light", 1, 4, (0.0, 1.0, 0.0, 1.0), [4, 5, 6, 4, 6, 7])
-        sub_refl = SubSection("textured_reflector", 1, 4, (0.0, 1.0, 0.0, 1.0), [8, 9, 10, 8, 10, 11])
-        sub_cov = SubSection("lights_glass", 1, 4, (0.0, 1.0, 0.0, 1.0), [12, 13, 14, 12, 14, 15])
+        sub_cov = SubSection("lights_glass", 1, 4, (0.0, 1.0, 0.0, 1.0), [8, 9, 10, 8, 10, 11])
         sec = Section(
             "taillightL",
             (0.0, 0.0, 0.0),
             (-1.0, 0.0, 0.0),
             (1.0, 1.0, 2.0),
             lod_vertices=verts,
-            subsections=[sub_tail, sub_rev, sub_refl, sub_cov],
+            subsections=[sub_tail, sub_rev, sub_cov],
         )
 
         k_tail = ("tail", "L", False, 0)
@@ -2689,9 +2658,6 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         for k in (0, 1):
             plan.tri_lamp[(id(sub_tail), k)] = k_tail
             plan.tri_lamp[(id(sub_rev), k)] = k_rev
-            plan.tri_lamp[(id(sub_refl), k)] = k_tail  # non-emitting bezel carries tail lb
-
-        orig_area = (0.75 - 0.35) * (0.55 - 0.40)
 
         class _Place:
             def point(self, p):
@@ -2700,41 +2666,11 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
             def normal(self, n):
                 return (-n[0], n[1], -n[2])
 
-        remaps: dict[int, list[int]] = {}
-        plan.bind_native_optics([sec], _Place(), 0.0, {id(sub_cov)}, on_split=remaps.update)
-        self.assertIn(id(sub_cov), remaps)
-        new_tris = sub_cov.triangles()
-        self.assertEqual(len(remaps[id(sub_cov)]), len(new_tris))
-        self.assertGreater(len(new_tris), 2)
-
-        # Total XY area is conserved exactly (watertight slicing, zero gaps/overlaps).
-        total_area = 0.0
-        tail_area = 0.0
-        rev_area = 0.0
-        for k, (i0, i1, i2) in enumerate(new_tris):
-            p0, p1, p2 = sec.lod_vertices[i0].position, sec.lod_vertices[i1].position, sec.lod_vertices[i2].position
-            a = 0.5 * abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
-            total_area += a
-            cx = (p0[0] + p1[0] + p2[0]) / 3.0
-            lb = plan.light_byte(sub_cov, k)
-            if -0.70 < cx < -0.50:
-                self.assertEqual(lb, 4)
-                tail_area += a
-            elif -0.50 < cx < -0.45:
-                # Reverse emitter wins over closer non-emitting textured_reflector bezel (lb=4).
-                self.assertEqual(lb, 2)
-                rev_area += a
-        self.assertAlmostEqual(total_area, orig_area, places=6)
-        self.assertAlmostEqual(tail_area, (0.70 - 0.50) * (0.55 - 0.40), places=6)
-        self.assertAlmostEqual(rev_area, (0.50 - 0.45) * (0.55 - 0.40), places=6)
-
-        # Texturing.remap_split_triangles preserves per-triangle owners for all child triangles.
-        tex = dm.Texturing(Path(), size=(64, 64), native_optics=True)
-        tex.owners[(id(sub_cov), 0)] = 7
-        tex.owners[(id(sub_cov), 1)] = 9
-        tex.remap_split_triangles(remaps)
-        for new_k, orig_k in enumerate(remaps[id(sub_cov)]):
-            self.assertEqual(tex.owners[(id(sub_cov), new_k)], 7 if orig_k == 0 else 9)
+        plan.bind_native_optics([sec], _Place(), 0.0, {id(sub_cov)})
+        # Geometry is untouched (still 2 triangles, 12 vertices) and shatter light_byte is bound.
+        self.assertEqual(len(sub_cov.triangles()), 2)
+        self.assertEqual(len(sec.lod_vertices), 12)
+        self.assertIn(plan.light_byte(sub_cov, 0), {2, 4})
 
 
 class TestDerivedLampRgbAndGlow(unittest.TestCase):
@@ -3002,58 +2938,58 @@ class TestDerivedLampRgbAndGlow(unittest.TestCase):
             tex.regions, tex.scale = {fm.LIGHTS: [r_raw], fm.LIGHTS_RAW: [r_raw]}, {fm.LIGHTS: 1.0, fm.LIGHTS_RAW: 1.0}
             spec = ls.cover_spec("lights_glass", ls.parse_lamp_settings(cdir))
             tex.optics_cov_specs, tex.optics_cov_map = [spec], {id(sub_cov): 0}
+            tex.optics_backing_subs = {id(sub_head): "head_light", id(sub_unlit): "textured_reflector"}
             uv_id = (0.0, 1.0, 0.0, 1.0)
             tex.resolved = {
-                (id(sec), id(sub_head)): fm.SubMaterial("head_light", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id),
+                (id(sec), id(sub_head)): fm.SubMaterial(
+                    "head_light", fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id
+                ),
                 (id(sec), id(sub_unlit)): fm.SubMaterial(
-                    "textured_reflector", fm.TEXTURED, fm.LIGHTS, "textured", uv_id, uv_id
+                    "textured_reflector", fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id
                 ),
                 (id(sec), id(sub_cov)): fm.SubMaterial(
                     "lights_glass", fm.TEXTURED, fm.LIGHTS_RAW, "textured", uv_id, uv_id
                 ),
             }
-            tex._glow_done, tex._lamp_glow = True, np.full((h, w), 153.0, dtype=np.float64)
             lb_map = {id(sub_head): 9, id(sub_cov): 9, id(sub_unlit): 0}
             lamps_stub = SimpleNamespace(
                 light_byte=lambda s, _k: lb_map[id(s)],
+                sub_light_map=lambda s: {0: lb_map[id(s)], 1: lb_map[id(s)]} if lb_map[id(s)] else None,
                 lamps={
                     ("head", "L", True, 0): SimpleNamespace(
-                        light_id=8, function="head", front=True, type=0x1D, colour=8
+                        light_id=8, function="head", side="L", front=True, type=0x1D, colour=8
                     )
                 },
             )
-            return tex.build_cover_emit_maps([sec], lamps_stub, place=place), spec, place
+            return tex.build_native_lamp_bundle([sec], lamps_stub, place=place), spec, place
 
-    def test_front_lamp_cover_emit_map_recovers_day_glow_and_isolates_unlit_reflectors(self) -> None:
-        """Front textured FORZA_LampCover (`lights_glass`) builds a `front_head` g_texCoverEmitMap
-        with `z_cutoff_dsf > max(p0.z)` so `step(p0.z, g_v4CoverEmitParams.y) == 1.0`, inverting
-        per-lamp transmitting cover transmission `mean((1 - a0)^2)` for post-cover `day_glow`
-        headlamps, excluding opaque `a0 == 1` bezels, leaving adjacent unlit reflectors dark, and
-        returning None cleanly when a cover is 100% opaque (`a0 == 1` everywhere)."""
+    def test_front_lamp_cover_emit_map_isolates_unlit_reflectors_and_restores_sqrt_rt(self) -> None:
+        """v4 front textured FORZA_LampCover builds ONE 4-channel `front` cross-term emit map
+        covering only the lit head_light bowl (leaving adjacent unlit reflectors at 0) and
+        reconstructs Forza's exact sqrt-RT blend over unclamped HDR FORZA_LampBacking."""
+        import math
+
         from dsfforza.formats import dds as dds_fmt
 
-        # Case 1: M635CSi-like cap=0.70 -> (1-0.70)^2 = 0.09 -> m_emit = 0.60 / 0.09 = 6.667
         bundle, spec, place = self._build_synthetic_front_cover(max_opacity=0.70, glass_w=0.0)
         self.assertIsNotNone(bundle)
-        self.assertEqual(set(bundle.maps), {"front_head"})
-        self.assertEqual(bundle.lb_to_func, {9: "front_head"})
-        emit_dds, m_max, z_cut, emit_uv = bundle.maps["front_head"]
-        self.assertAlmostEqual(m_max, 0.60 / 0.09, delta=0.15)
-        p_front_lit = np.array([place.point((-0.40, 0.425, -2.05))], np.float32)
-        self.assertGreater(z_cut, float(p_front_lit[0, 2]))
+        self.assertEqual(set(bundle.cover_emits), {"front"})
+        ce = bundle.cover_emits["front"]
+        self.assertEqual(ce.channels.slot_l[0], 9.0)
+        self.assertGreater(ce.channels.col0[0], 0.0)
 
-        ew, eh, px = dds_fmt.decode_dds(emit_dds)
+        ew, eh, px = dds_fmt.decode_dds(ce.dds)
         arr = np.frombuffer(bytes(px), np.uint8).reshape(eh, ew, 4).astype(np.float32) / 255.0
 
-        def _sample(xf: float, yf: float) -> float:
+        def _sample_ch0(xf: float, yf: float) -> float:
             dx, dy, _ = place.point((xf, yf, -2.05))
-            u = int(np.clip((dx * emit_uv[0] + emit_uv[2]) * ew, 0, ew - 1))
-            v = int(np.clip((dy * emit_uv[1] + emit_uv[3]) * eh, 0, eh - 1))
-            return float((arr[v, u, 0] ** 2) * m_max)
+            u = int(np.clip((dx * ce.emit_uv[0] + ce.emit_uv[2]) * ew, 0, ew - 1))
+            v = int(np.clip((dy * ce.emit_uv[1] + ce.emit_uv[3]) * eh, 0, eh - 1))
+            return float(arr[v, u, 3] ** 2)
 
-        # Lit inner bowl gets full m_emit (~6.67); unlit outer bowl stays 0.0!
-        self.assertAlmostEqual(_sample(-0.40, 0.425), 0.60 / 0.09, delta=0.20)
-        self.assertLess(_sample(-0.60, 0.425), 0.05)
+        # Lit inner bowl gets mask ~ 1.0 in ch0 (A); unlit outer bowl stays 0.0!
+        self.assertGreater(_sample_ch0(-0.40, 0.425), 0.90)
+        self.assertLess(_sample_ch0(-0.60, 0.425), 0.05)
 
         n = np.array([[0.0, 0.0, 1.0]], np.float32)
         mat = cr.Material(
@@ -3067,13 +3003,25 @@ class TestDerivedLampRgbAndGlow(unittest.TestCase):
                 f0=spec.f0,
                 fresnel_scalar=spec.fresnel_scalar,
                 env_dampner=0.0,
-                emit_max=m_max,
-                emit_mid_z=z_cut,
-                emit_uv=emit_uv,
+                emit_uv=ce.emit_uv,
+                emit_max=1.0,
+                cover_v4=True,
+                cover_slot_l=tuple(float(x) for x in ce.channels.slot_l),
+                cover_slot_r=tuple(float(x) for x in ce.channels.slot_r),
+                cover_inv_scale=ce.channels.inv_scale,
+                cover_col0=ce.channels.col0,
+                cover_col0_run=ce.channels.col0_run,
+                cover_run_lvl0=ce.channels.run_lvl0,
             ),
             emit_texture=arr,
         )
-        lc = np.array([[5.0, 5.0, 5.0]], np.float32)
+        p_front_lit = np.array([place.point((-0.40, 0.425, -2.05))], np.float32)
+        p_front_unlit = np.array([place.point((-0.60, 0.425, -2.05))], np.float32)
+        # 0x1D HEAD_DAYTIME full Headlights = VEH_COLOUR_BOOST * TYPE_SCALE[0x1D] = 50.0 (lvl=1.0);
+        # DaytimeRunning = 5.0 (lvl=0.1 -> glow_run = col0_run).
+        lc_head = np.array([[50.0, 50.0, 50.0]], np.float32)
+        lc_day = np.array([[5.0, 5.0, 5.0]], np.float32)
+        lamp_by_byte = {9: 0}
         args = (
             mat,
             n[0],
@@ -3082,17 +3030,212 @@ class TestDerivedLampRgbAndGlow(unittest.TestCase):
             -n,
             np.array([0.5], np.float32),
             cr.Lighting(),
-            np.array([0], np.int32),
+            np.array([-1], np.int32),
         )
-        add_on, through = cr._shade_optics_cover(*args, lc, p_front_lit)
-        add_off, _ = cr._shade_optics_cover(*args, np.zeros((1, 3), np.float32), p_front_lit)
-        total_emit = float(through[0, 0] * 0.60 * 5.0 + (add_on[0, 0] - add_off[0, 0]))
-        self.assertGreaterEqual(total_emit, 2.9)
-        self.assertLess(total_emit, 5.0)
+        add_on, through = cr._shade_optics_cover(*args, lc_head, p_front_lit, lamp_by_byte)
+        add_day, _ = cr._shade_optics_cover(*args, lc_day, p_front_lit, lamp_by_byte)
+        add_off, _ = cr._shade_optics_cover(*args, np.zeros((1, 3), np.float32), p_front_lit, lamp_by_byte)
+        add_unlit, _ = cr._shade_optics_cover(*args, lc_head, p_front_unlit, lamp_by_byte)
+        # Unlit reflector area gets zero cross-term addition.
+        np.testing.assert_allclose(add_unlit, add_off, atol=1e-5)
+        # Lit bowl reconstructs Forza's exact sqrt-RT blend for both Headlights (col0) and DaytimeRunning (col0_run).
+        a = spec.max_opacity
+        c_cov = float(add_off[0, 0]) / (a * a)
+        for add_v, b_forza in ((add_on, ce.channels.col0[0]), (add_day, ce.channels.col0_run[0])):
+            got_total = float(through[0, 0] * b_forza + add_v[0, 0])
+            want_total = (a * math.sqrt(max(c_cov, 0.0)) + (1.0 - a) * math.sqrt(b_forza)) ** 2
+            self.assertAlmostEqual(got_total, want_total, places=3)
 
-        # Case 2: 100% opaque cover (POR_CarreraRS_73-like cap=1.0, gw=1.0 -> a0=1.0 everywhere) returns None cleanly
-        bundle_opaque, _, _ = self._build_synthetic_front_cover(max_opacity=1.0, glass_w=1.0)
-        self.assertIsNone(bundle_opaque)
+
+class TestV4LampBackingAndLampGlass(unittest.TestCase):
+    """Unit tests for v4 FORZA_LampBacking (opaque) and FORZA_LampGlass (translucent)."""
+
+    def test_backing_spec_covers_fm4_fh1_two_state_slorange_passive_and_translucent(self) -> None:
+        # 1. FM4 tail_light: RGB mask (mask_mode=1), HDR BrakeColor=15.0 (FER_512TR_91 -> 589.66 lin)
+        s_512 = ls.backing_spec(
+            "tail_light",
+            {"tail_light": {"brakecolor": (15.0, 0.0, 0.0, 1.0)}},
+            fm4=True,
+            dsf_type=0x18,
+            dsf_colour=6,
+        )
+        self.assertEqual(s_512.mask_mode, 1)
+        self.assertAlmostEqual(s_512.glow_rgb_lin[0], ls._srgb_to_lin_scalar(15.0), places=2)
+        self.assertEqual(s_512.run_lvl, 0.0)
+        self.assertAlmostEqual(s_512.inv_slot_scale, 1.0 / ls.DSF_BRAKE_RED_LIN, places=5)
+
+        # 2. FH1 taillight2s: alpha mask (mask_mode=0), two-state TailLightColor -> BrakeColor at run_lvl=0.2
+        s_2s = ls.backing_spec("taillight2s", {}, fm4=False, dsf_type=0x18, dsf_colour=6)
+        self.assertEqual(s_2s.mask_mode, 0)
+        self.assertAlmostEqual(s_2s.run_lvl, 0.2, places=5)
+        self.assertAlmostEqual(s_2s.glow_rgb_lin[0], 1.5, places=4)
+        self.assertAlmostEqual(s_2s.glow_run_rgb_lin[0], 0.4, places=4)
+
+        # 3. FH1 slorange on a shared red 0x18 slot still emits true Forza amber (not DSF red!)
+        s_slo = ls.backing_spec("slorange", {}, fm4=False, dsf_type=0x18, dsf_colour=6)
+        self.assertEqual(s_slo.mask_mode, 0)
+        self.assertAlmostEqual(s_slo.run_lvl, 0.2, places=5)
+        self.assertGreater(s_slo.glow_run_rgb_lin[1], 0.1)  # amber has significant green
+        self.assertEqual(s_slo.glow_rgb_lin, s_slo.glow_run_rgb_lin)
+
+        # 4. FH1 drlwhiteswitch turns OFF when indicator blinks (run=white, full=0)
+        s_sw = ls.backing_spec("drlwhiteswitch", {}, fm4=False, dsf_type=0x1B, dsf_colour=10)
+        self.assertGreater(s_sw.glow_run_rgb_lin[0], 0.5)
+        self.assertEqual(s_sw.glow_rgb_lin, (0.0, 0.0, 0.0))
+
+        # 5. FH1 oldhead restores warm halogen tint from .fxobj default
+        s_old = ls.backing_spec("oldhead", {}, fm4=False, dsf_type=0x01, dsf_colour=8)
+        self.assertGreater(s_old.glow_rgb_lin[0], s_old.glow_rgb_lin[2])
+
+        # 6. Passive reflectors & lights_gls_noemit have physically ZERO glow even with a DSF slot
+        for passive in ("textured_reflector", "reflector", "lights_gls_noemit"):
+            sp = ls.backing_spec(passive, {}, fm4=False, dsf_type=0x18, dsf_colour=6)
+            self.assertEqual(sp.glow_rgb_lin, (0.0, 0.0, 0.0), passive)
+            self.assertEqual(sp.inv_slot_scale, 0.0, passive)
+
+        # 7. FM4 indicator on textured_reflector (dsf_type=0x04) emits uniform amber
+        s_fm4_ind = ls.backing_spec("textured_reflector", {}, fm4=True, dsf_type=0x04, dsf_colour=10)
+        self.assertEqual(s_fm4_ind.mask_mode, 2)
+        self.assertGreater(s_fm4_ind.glow_rgb_lin[0], 0.0)
+        self.assertGreater(s_fm4_ind.inv_slot_scale, 0.0)
+
+        # 8. Translucent FH1 lights_gls_taillightst (per-car GlassMaxOpacity=0.8 < 1.0 vs default 1.0 opaque)
+        s_lg_op = ls.backing_spec("lights_gls_taillightst", {}, fm4=False, dsf_type=0x18, dsf_colour=6)
+        self.assertTrue(s_lg_op.is_lamp_glass)
+        self.assertAlmostEqual(s_lg_op.max_opacity, 1.0, places=4)
+        s_lg = ls.backing_spec(
+            "lights_gls_taillightst",
+            {"lights_gls_taillightst": {"glassmaxopacity": 0.8}},
+            fm4=False,
+            dsf_type=0x18,
+            dsf_colour=6,
+        )
+        self.assertTrue(s_lg.is_lamp_glass)
+        self.assertAlmostEqual(s_lg.max_opacity, 0.8, places=4)
+        self.assertGreater(s_lg.glow_run_rgb_lin[0], 0.0)
+
+    def test_car_render_backing_and_glass_preserve_hdr_and_two_state(self) -> None:
+        """car_render FORZA_LampBacking writes unclamped HDR (> 6) and transitions two-state running->brake."""
+        tex = np.full((2, 2, 4), 1.0, np.float32)
+        n = np.array([[0.0, 0.0, 1.0]], np.float32)
+        ray = np.array([[0.0, 0.0, -1.0]], np.float32)
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        uv = np.array([[0.5, 0.5]], np.float32)
+        occ = np.array([1.0], np.float32)
+        lt = cr.Lighting(key=0.0, ambient=0.0, env=0.0)  # isolate pure emission
+
+        opt_2s = cr.Optics(
+            "backing",
+            is_fm4=False,
+            mask_mode=0,
+            glow_color=(20.0, 0.0, 0.0),
+            glow_run_color=(2.0, 0.0, 0.0),
+            run_lvl=0.2,
+            inv_slot_scale=1.0 / ls.DSF_BRAKE_RED_LIN,
+        )
+        mat = cr.Material("optics_backing", tex, np.zeros(3, np.float32), optics=opt_2s, emissive=True)
+        lamp = np.array([0], np.int32)
+        # Off -> 0
+        c_off = cr._shade_optics_backing(mat, light, n, uv, ray, occ, lt, lamp, np.zeros((1, 3), np.float32))
+        self.assertAlmostEqual(float(c_off[0, 0]), 0.0, places=5)
+        # Running (lvl = 0.2) -> glow_run_color = 2.0
+        c_run = cr._shade_optics_backing(
+            mat, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_RUN_RED_LIN, 0.0, 0.0]], np.float32)
+        )
+        self.assertAlmostEqual(float(c_run[0, 0]), 2.0, places=3)
+        # Braking (lvl = 1.0) -> glow_color = 20.0 (unclamped > 6.0!)
+        c_brk = cr._shade_optics_backing(
+            mat, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
+        )
+        self.assertAlmostEqual(float(c_brk[0, 0]), 20.0, places=3)
+
+        # Translucent FORZA_LampGlass outputs premultiplied a^2 * rgb and through = (1-a)^2
+        opt_lg = cr.Optics(
+            "lamp_glass",
+            is_fm4=False,
+            is_lamp_glass=True,
+            mask_mode=0,
+            glow_color=(10.0, 0.0, 0.0),
+            inv_slot_scale=1.0 / ls.DSF_BRAKE_RED_LIN,
+            max_opacity=0.8,
+            f0=0.0,
+            fresnel_scalar=0.0,
+            glass_color=(0.0, 0.0, 0.0, 0.5),
+        )
+        mat_lg = cr.Material("optics_glass", tex, np.zeros(3, np.float32), optics=opt_lg, emissive=True)
+        add_lg, thru_lg = cr._shade_optics_glass(
+            mat_lg, light, n, uv, ray, occ, lt, lamp, np.array([[ls.DSF_BRAKE_RED_LIN, 0.0, 0.0]], np.float32)
+        )
+        # a = min(max(tex.a=1.0, 0.5), 0.8) = 0.8 -> a^2 = 0.64, (1-a)^2 = 0.04
+        self.assertAlmostEqual(float(thru_lg[0, 0]), 0.04, places=4)
+        self.assertAlmostEqual(float(add_lg[0, 0]), 6.4, places=3)
+
+    def test_upvh_lint_accepts_opaque_backing_and_translucent_lamp_glass(self) -> None:
+        stream, ssic = _synthetic_ssic()
+        ls.inject_ssic_gpchs(stream, ssic)
+        bak_uid = b"\x55\x00\x00\x00\x00\x00\x00\x01"
+        gls_uid = b"\x66\x00\x00\x00\x00\x00\x00\x01"
+        op_uid = b"\x77\x00\x00\x00\x00\x00\x00\x01"
+
+        def _rs(pname: str, val: int, ptype: int = 11) -> chnk.Entry:
+            buf = bytearray(56)
+            nb = pname.encode("latin-1")[:31]
+            buf[: len(nb)] = nb
+            struct.pack_into("<I", buf, 36, val)
+            struct.pack_into("<I", buf, 48, ptype)
+            return _leaf("MARP", bytes(buf))
+
+        def _maco(name: str, gp_uid: bytes, muid: bytes, *, opaque: bool) -> chnk.Entry:
+            marh = bytearray(40)
+            struct.pack_into("<I", marh, 0, next(iter(ls.COLOUR_PASSES - ls.DAMAGED_COLOUR_PASSES)))
+            marh[16:24] = gp_uid
+            marps = [
+                _rs("rs_alphablendenable", 0 if opaque else 1),
+                _rs("rs_srcblend", ls.RS_BLEND_ONE),
+                _rs("rs_destblend", ls.RS_BLEND_ZERO if opaque else ls.RS_BLEND_INVSRCALPHA),
+                _rs("rs_blendfunction", ls.RS_BLENDOP_ADD),
+                _rs("rs_cullmode", ls.RS_CULL_CW),
+                _rs("rs_zwriteenable", 1 if opaque else 0),
+                _rs("SortMode", 0 if opaque else 1, ptype=10),
+                _leaf("MARP", ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID)),
+                _leaf("MARP", ls.marp_float("g_fDamageEnabled", 0.0)),
+            ]
+            return _container(
+                "MACO",
+                [
+                    _leaf("MAHE", muid + bytes(8)),
+                    _leaf("MATX", name.encode() + b"\0"),
+                    _container("MARC", [_leaf("MARH", bytes(marh)), *marps]),
+                ],
+            )
+
+        m_bak = _maco("R:\\FORZA_LampBacking_Full_0.matxml", ls.UID_LAMP_BACKING_FULL, bak_uid, opaque=True)
+        m_gls = _maco("R:\\FORZA_LampGlass_Full_0.matxml", ls.UID_LAMP_GLASS_FULL, gls_uid, opaque=False)
+
+        subs = [(gls_uid, 0, 7), (bak_uid, 3, 5), (op_uid, 6, 0)]
+        n = len(subs)
+        lod_off, uid_off = 0x70, 0x80
+        ext_off = uid_off + n * 8
+        buf = bytearray(ext_off + n * 4)
+        struct.pack_into("<I", buf, 0, 1)
+        struct.pack_into("<II", buf, 0x10 + 0x48, 1, lod_off)
+        struct.pack_into("<4I", buf, lod_off, 4, n, uid_off, ext_off)
+        sbmcs = []
+        for i, (muid, fi, fl) in enumerate(subs):
+            suid = struct.pack("<Q", i + 1)
+            struct.pack_into("<8s", buf, uid_off + i * 8, suid)
+            struct.pack_into("<I", buf, ext_off + i * 4, fl)
+            sbbh = bytearray(0x40)
+            sbbh[0:8], sbbh[8:16], sbbh[16:24], sbbh[0x30:0x38] = suid, muid, b"\xaa" * 8, b"\xbb" * 8
+            struct.pack_into("<II", sbbh, 0x38, fi, 3)
+            sbmcs.append(_container("SBMC", [_leaf("SBBH", bytes(sbbh))]))
+        vehc = _container("VEHC", [_container("MDXN", [_container("DRSP", [m_bak, m_gls, *sbmcs])])])
+        rows: list[tuple[bool, str]] = []
+        upvh._lint_lamp_optics(
+            upvh.LintContext(stream, [ssic]), {0: vehc}, {0: bytes(buf)}, lambda ok, msg: rows.append((ok, msg))
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(ok for ok, _ in rows), rows)
 
 
 if __name__ == "__main__":

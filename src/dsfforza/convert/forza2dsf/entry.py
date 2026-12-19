@@ -175,7 +175,7 @@ def rebuild_modl(
         o = order_map.get(s.material)
         if o is not None:
             return o
-        return 3 if s.flag == 7 else 4
+        return 4 if s.flag == 7 else 5
 
     for p in range(part_count):
         r = 0x10 + p * 0x60

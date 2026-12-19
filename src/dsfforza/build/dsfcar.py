@@ -86,10 +86,10 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
-# "archive.lamp_shaders_v3": runtime injection of v3 lamp-optics GPCHs into SSIC
-# (tools/asi/src/ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013) plus v3
-# LampCover (0xF024A024..0xF024A025) with DynamicEnvLightmapDampner and Forza sqrt-RT HDR cover
-# emission compositing (g_texCoverEmitMap).
+# "archive.lamp_shaders_v4": runtime injection of v4 lamp-optics GPCHs into SSIC
+# (tools/asi/src/ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013),
+# unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
+# (0xF024A036..0xF024A037), and translucent LampGlass (0xF024A038..0xF024A039).
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
@@ -100,7 +100,7 @@ CAPABILITIES = {
     "archive.gui_pictures",
     "locale.strings",
     "hud.fonts",
-    "archive.lamp_shaders_v3",
+    "archive.lamp_shaders_v4",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -540,9 +540,10 @@ def _car_sp_lamp_shader_uids(car_sp: bytes) -> set[bytes]:
 def _lamp_shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = True) -> list[str]:
     """Validate custom FORZA_* lamp-optics GPCH UIDs in `car_sp`.
 
-    - Retired v1 (0xF024A001..05) and v2 cover (0xF024A014..15) UIDs are always rejected.
-    - Active lamp-optics GPCH UIDs (0xF024A011..13, 0xF024A024..25) require
-      `archive.lamp_shaders_v3` in `manifest.requires`.
+    - Retired v1 (0xF024A001..05), v2 cover (0xF024A014..15), and v3 cover (0xF024A024..25) UIDs
+      are always rejected.
+    - Active lamp-optics GPCH UIDs (0xF024A011..13, 0xF024A034..39) require
+      `archive.lamp_shaders_v4` in `manifest.requires`.
     """
     from dsfforza.convert import lamp_shaders
 
@@ -557,14 +558,14 @@ def _lamp_shader_problems(car_sp: bytes, requires=None, *, include_retired: bool
             )
     if requires is not None and (uids & lamp_shaders.ALL_GPCH_UIDS):
         req = set(requires) if isinstance(requires, list) else set()
-        if "archive.lamp_shaders_v3" not in req:
-            out.append(f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v3'")
+        if "archive.lamp_shaders_v4" not in req:
+            out.append(f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v4'")
     return out
 
 
 def _car_sp_uses_lamp_shaders(car_sp: bytes) -> bool:
-    """True when `car_sp` references an active v3 FORZA_* GPCH UID; raises ValueError if any
-    retired v1/v2 GPCH UID is present (stale pre-v3 chunk must be rebuilt before packaging)."""
+    """True when `car_sp` references an active v4 FORZA_* GPCH UID; raises ValueError if any
+    retired v1/v2/v3 GPCH UID is present (stale pre-v4 chunk must be rebuilt before packaging)."""
     from dsfforza.convert import lamp_shaders
 
     uids = _car_sp_lamp_shader_uids(car_sp)
@@ -691,7 +692,7 @@ def _pack_one_car(
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     if _car_sp_uses_lamp_shaders(car_sp):
-        requires.append("archive.lamp_shaders_v3")
+        requires.append("archive.lamp_shaders_v4")
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:

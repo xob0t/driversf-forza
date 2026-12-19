@@ -561,9 +561,7 @@ def add_geometry(
     glass_materials = {GLASS} | ({shared["glass"]} if shared.get("glass") else set())
     skin = skin or {}
     batches: list[dict[bytes, list]] = []  # per batch: material -> [(section, sub, only_ks_or_None)]
-    cover_split_fn = (
-        getattr(textures, "has_cover_emit_split", None) if (textured and not wheel and lamps is not None) else None
-    )
+    tri_mat_fn = getattr(textures, "sub_tri_materials", None) if (textured and not wheel) else None
     for section in sections:
         if not merge or not batches:
             batches.append({})
@@ -579,14 +577,18 @@ def add_geometry(
                 material = shared.get(ROLE_OF[material], material) if material in ROLE_OF else material
             if material is None:
                 continue
-            if cover_split_fn is not None and cover_split_fn(material):
-                ks_src = (
-                    [k for k, _ in sub_tris.get(id(sub), ())] if sub_tris is not None else range(len(sub.triangles()))
+            by_target = (
+                tri_mat_fn(
+                    section,
+                    sub,
+                    material,
+                    lamps,
+                    [k for k, _ in sub_tris.get(id(sub), ())] if sub_tris is not None else None,
                 )
-                by_target: dict[bytes, list[int]] = {}
-                for k in ks_src:
-                    target = textures.cover_emit_material(material, lamps.light_byte(sub, k))
-                    by_target.setdefault(target, []).append(k)
+                if tri_mat_fn is not None
+                else None
+            )
+            if by_target:
                 if len(by_target) == 1:
                     only_target = next(iter(by_target))
                     batches[-1].setdefault(only_target, []).append((section, sub, None))

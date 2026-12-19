@@ -47,7 +47,7 @@ REQUIRED_CAPABILITIES = (
     "lua.bootstrap",
     "locale.strings",
     "hud.fonts",
-    "archive.lamp_shaders_v3",
+    "archive.lamp_shaders_v4",
 )
 
 ZIP_FILES = (
