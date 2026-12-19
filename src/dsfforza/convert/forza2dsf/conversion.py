@@ -637,7 +637,7 @@ def convert(
                         f"{fn}(M_max={m_max:.2f}, {len(dds):#x}B)"
                         for fn, (dds, m_max, _, _) in sorted(cover_emit.maps.items())
                     )
-                    log(f"lights: rear lamp-cover emit maps installed: {desc}")
+                    log(f"lights: lamp-cover emit maps installed: {desc}")
                 # Head lamps glow in the colour their lenses pass (a selective-yellow lens: yellow).
                 tinted = lamps.tint_heads(tex_full.texturing.head_filters(car.body, lamps.front_head_lamp))
                 if tinted:

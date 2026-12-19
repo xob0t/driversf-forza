@@ -1026,17 +1026,20 @@ def _headlight_reflectors(
     return []
 
 
-def _bare_head_units(sections, place, mid_z: float, records) -> list[Tri]:
-    """Head-lamp triangles for the head lamp units of a car that draws its head lamps elsewhere
-    with a head lamp technique: the front reflectors (any section) behind a headlight
-    section's cover (headlightL/R, glassLHL/RHL; up to HEAD_UNIT_DEPTH behind it, inside its
-    outline) with no head lamp triangle in it. The Ford Mustang GT 05's round bowls are a
-    tiling textured_reflector in `body` under the plain glass of headlightL/R, and its only
-    head lamp technique is the head_light under the amber bumper lenses, so the bowls got no
-    light byte and never glowed (issue #158)."""
+def _is_coloured_lamp_cover(section, sub, tris, texel) -> bool:
+    """Whether a textured headlight-section lamp cover (`lights_glass`, `lights_gls_noemit`) is
+    coloured red or amber (e.g. a corner turn signal or side marker), not a clear or selective-
+    yellow headlight cover. Plain untextured `glass` ignores `Lights.xds` UVs and is never skipped."""
+    if texel is None or sub.material == "glass":
+        return False
+    mean = _mean_texel(section, sub, tris, texel)
+    return texel_class(mean) in ("red", "amber") and not yellow_lens(mean)
+
+
+def _bare_head_boxes(sections, place, mid_z: float, heads, texel) -> list[tuple]:
+    """Axis-aligned search boxes behind clear headlight-section covers that hold no head lamp."""
     import numpy as np
 
-    heads = np.array([r.centre for r in records if r.function == HEAD and r.front]).reshape(-1, 3)
     boxes = []
     for section in sections:
         if not HEAD_SECTION.match(glass_name(section.name)):
@@ -1044,8 +1047,11 @@ def _bare_head_units(sections, place, mid_z: float, records) -> list[Tri]:
         for sub in section.subsections:
             if sub.material not in LAMP_COVERS:
                 continue
+            tris = list(sub.triangles())
+            if not tris or _is_coloured_lamp_cover(section, sub, tris, texel):
+                continue
             pool = section.vertices_for(sub)
-            pts = np.array([place.point(pool[i].position) for t in sub.triangles() for i in t]).reshape(-1, 3)
+            pts = np.array([place.point(pool[i].position) for t in tris for i in t]).reshape(-1, 3)
             if not len(pts) or pts[:, 2].mean() <= mid_z:
                 continue
             # One box per side: a section may hold both covers.
@@ -1057,15 +1063,70 @@ def _bare_head_units(sections, place, mid_z: float, records) -> list[Tri]:
                 hi = q.max(0) + HEAD_UNIT_PAD
                 if not (((heads >= lo) & (heads <= hi)).all(1)).any():
                     boxes.append((lo, hi))
+    return boxes
+
+
+def _filter_bare_head_reflectors(candidates: list[Tri], sections, texel) -> list[Tri]:
+    """Drop amber/red corner turn-signal and side-marker reflectors from `_bare_head_units`
+    candidates: any subsection whose candidate triangles inside the cover boxes are red/amber
+    on average (e.g. `BMW_E36M3_97` clear-lens corner signals with silver rim highlights,
+    `BMW_M635CSi_84`, `LEX_GS350_13`, `MAS_GranTurismoMC_10`), plus individual red/amber
+    triangles inside a shared white reflector."""
+    if texel is None or not candidates:
+        return candidates
+    sub_sec = {id(sub): section for section in sections for sub in section.subsections}
+    sub_tris: dict[int, list] = {}
+    tri_texels: list[tuple[float, float, float, float] | None] = []
+    by_sub: dict[int, list[tuple[float, float, float, float]]] = {}
+    for r in candidates:
+        sid = id(r.sub)
+        tris = sub_tris.get(sid)
+        if tris is None:
+            tris = list(r.sub.triangles())
+            sub_tris[sid] = tris
+        t = texel(sub_sec[sid], r.sub, tris[r.k])
+        tri_texels.append(t)
+        if t is not None:
+            by_sub.setdefault(sid, []).append(t)
+    coloured_subs = {
+        sid
+        for sid, ts in by_sub.items()
+        if texel_class((*(sum(t[c] for t in ts) / len(ts) for c in range(3)), 255)) in ("red", "amber")
+    }
+    return [
+        r
+        for r, t in zip(candidates, tri_texels, strict=True)
+        if id(r.sub) not in coloured_subs and (t is None or texel_class((*t[:3], 255)) not in ("red", "amber"))
+    ]
+
+
+def _bare_head_units(sections, place, mid_z: float, records, texel=None) -> list[Tri]:
+    """Head-lamp triangles for the head lamp units of a car that draws its head lamps elsewhere
+    with a head lamp technique: the front reflectors (any section) behind a headlight
+    section's clear cover (headlightL/R, glassLHL/RHL; up to HEAD_UNIT_DEPTH behind it, inside
+    its outline) with no head lamp triangle in it. The Ford Mustang GT 05's round bowls are a
+    tiling textured_reflector in `body` under the plain glass of headlightL/R, and its only
+    head lamp technique is the head_light under the amber bumper lenses, so the bowls got no
+    light byte and never glowed (issue #158).
+
+    Coloured (red/amber) textured covers and red/amber opaque reflectors are corner turn signals
+    or side markers (e.g. BMW M635CSi 84, BMW E36 M3 97, AMC Pacer 77, Lexus GS350 13,
+    Maserati GranTurismo MC 10, Focus RS500 10) and are never promoted to white headlights."""
+    import numpy as np
+
+    heads = np.array([r.centre for r in records if r.function == HEAD and r.front]).reshape(-1, 3)
+    boxes = _bare_head_boxes(sections, place, mid_z, heads, texel)
     if not boxes:
         return []
-    out = []
-    for r in _front_tris(sections, REFLECTORS, place, mid_z):
-        c = np.array(r.centre)
-        if any(((c >= lo) & (c <= hi)).all() for lo, hi in boxes):
-            side = "L" if c[0] > 0 else "R"
-            out.append(Tri(r.sub, r.k, HEAD, side, True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts))
-    return out
+    candidates = [
+        r
+        for r in _front_tris(sections, REFLECTORS, place, mid_z)
+        if any(((np.array(r.centre) >= lo) & (np.array(r.centre) <= hi)).all() for lo, hi in boxes)
+    ]
+    return [
+        Tri(r.sub, r.k, HEAD, "L" if r.centre[0] > 0 else "R", True, WHITE, r.area, r.centre, r.normal, r.lod, r.pts)
+        for r in _filter_bare_head_reflectors(candidates, sections, texel)
+    ]
 
 
 def _front_tris(
@@ -1676,6 +1737,7 @@ class LampPlan:
                     place,
                     mid_z,
                     [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses] + refl,
+                    texel=texel,
                 )
                 added = refl + bare
                 if any(r.lod in active_lods for r in added):
@@ -1694,7 +1756,11 @@ class LampPlan:
                         records += _headlight_reflectors(sections, place, mid_z, reach)
         else:
             records += _bare_head_units(
-                sections, place, mid_z, [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses]
+                sections,
+                place,
+                mid_z,
+                [r for r in records if r.lod in active_lods and id(r.sub) not in native_lenses],
+                texel=texel,
             )
         _yellow_head_covers(records, yellow_front, from_lens)
         _red_lens_indicators(records, from_lens, red_indicators, red_by_texel)

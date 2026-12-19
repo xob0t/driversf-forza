@@ -4494,10 +4494,12 @@ class Texturing:
         self._native_lamp_tris = got
         return got is not None
 
-    def _collect_rear_cover_emit_tris(self, sections, lamps):
-        """Collect finest-LOD rear textured FORZA_LampCover triangles: `(P, lb, cov_idx)` or None."""
+    def _collect_cover_emit_tris(self, sections, lamps, *, front: bool = False):
+        """Collect finest-LOD rear (`front=False`) or front (`front=True`) textured
+        `FORZA_LampCover` triangles: `(P, U, lb, cov_idx)` or None."""
+        by_sub = {sub_id: m for (_, sub_id), m in self.resolved.items()} if front else None
         cov_lods: list[int] = []
-        per_lod: dict[int, tuple[list, list, list]] = {}
+        per_lod: dict[int, tuple[list, list, list, list]] = {}
         for section in sections:
             for sub in section.subsections:
                 cov_idx = self.optics_cov_map.get(id(sub))
@@ -4510,24 +4512,32 @@ class Texturing:
                 if not pool:
                     continue
                 sid = id(sub)
-                lod_bucket = per_lod.setdefault(sub.lod, ([], [], []))
+                m = by_sub.get(sid) if by_sub is not None else None
+                lod_bucket = per_lod.setdefault(sub.lod, ([], [], [], []))
                 for k, tri in enumerate(sub.triangles()):
                     if (sid, k) in self.dropped:
                         continue
                     pts = [pool[i].position for i in tri]
-                    if (pts[0][2] + pts[1][2] + pts[2][2]) <= 0.0:
+                    z_sum = pts[0][2] + pts[1][2] + pts[2][2]
+                    if (z_sum >= 0.0) if front else (z_sum <= 0.0):
                         continue
                     cov_lods.append(sub.lod)
                     lod_bucket[0].append(pts)
-                    lod_bucket[1].append(lamps.light_byte(sub, k))
-                    lod_bucket[2].append(cov_idx)
+                    lod_bucket[1].append(
+                        triangle_uv(m, [pool[i].uv0 for i in tri])
+                        if m is not None
+                        else [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+                    )
+                    lod_bucket[2].append(lamps.light_byte(sub, k))
+                    lod_bucket[3].append(cov_idx)
         if not cov_lods:
             return None
-        p_list, lb_list, idx_list = per_lod[min(cov_lods)]
+        p_list, u_list, lb_list, idx_list = per_lod[min(cov_lods)]
         if not any(lb > 0 for lb in lb_list):
             return None
         return (
             np.asarray(p_list, dtype=np.float64),
+            np.asarray(u_list, dtype=np.float64),
             np.asarray(lb_list, dtype=np.int64),
             np.asarray(idx_list, dtype=np.int64),
         )
@@ -4556,8 +4566,25 @@ class Texturing:
         cache[fam] = alpha
         return alpha
 
-    def _collect_rear_backing_groups(self, sections, lamps):
-        """Group finest-LOD rear opaque Lights/LIGHTS_REAR triangles by (family, lb, sc, swatch)."""
+    @staticmethod
+    def _lamp_slot_by_lb(lamps) -> dict[int, object]:
+        slot_by_id = {lid: sl for _, lid, sl in getattr(lamps, "slots", ()) if sl is not None}
+        lamps_dict = getattr(lamps, "lamps", None)
+        if not isinstance(lamps_dict, dict):
+            return {}
+        return {
+            int(lamp.light_id) + 1: slot_by_id.get(lamp.light_id, lamp)
+            for lamp in lamps_dict.values()
+            if getattr(lamp, "light_id", None) is not None
+        }
+
+    def _collect_backing_groups(self, sections, lamps, *, front: bool = False):
+        """Group finest-LOD rear (`front=False`) or front (`front=True`) opaque
+        Lights/LIGHTS_REAR triangles by `(family, lb, sc, swatch)`.
+
+        For `front=True`, `z` is negated (`-z > 0`) so frontmost = largest z', and non-derived
+        lit backing triangles (e.g. front `day_glow` headlamps) carry `sc = -1.0` to signal
+        post-cover DSF target alpha needing per-lamp cover transmission inversion."""
         from dsfforza.convert import lamp_shaders as ls
         from dsfforza.convert import lenses
 
@@ -4579,6 +4606,7 @@ class Texturing:
             return None
         lamp_lod = min(sub.lod for _, sub, _ in backing_subs)
         settings = ls.parse_lamp_settings(self.car_dir)
+        lb_slot = self._lamp_slot_by_lb(lamps) if front else {}
         groups: dict[tuple, tuple[list, list]] = {}
         xs: list[float] = []
         ys: list[float] = []
@@ -4588,27 +4616,47 @@ class Texturing:
             pool = section.vertices_for(sub)
             if not pool:
                 continue
-            sc = ls.cover_glow_scale(sub.material, settings)
+            rear_sc = None if front else ls.cover_glow_scale(sub.material, settings)
+            is_front_derived = front and sub.material.lower() in ls.LAMP_GLOW_DEFAULTS
             sw_col = m.colour if m.kind == "swatch" else None
             for k, tri in enumerate(sub.triangles()):
                 pts = [pool[i].position for i in tri]
-                if (pts[0][2] + pts[1][2] + pts[2][2]) <= 0.0:
+                z_sum = pts[0][2] + pts[1][2] + pts[2][2]
+                if (z_sum >= 0.0) if front else (z_sum <= 0.0):
                     continue
+                if front:
+                    pts = [(p[0], p[1], -p[2]) for p in pts]
                 xs.extend(p[0] for p in pts)
                 ys.extend(p[1] for p in pts)
                 lb = lamps.light_byte(sub, k)
-                eff_lb = lb if (sc is not None and lb > 0) else 0
+                if front:
+                    if lb <= 0:
+                        eff_lb, sc = 0, None
+                    elif is_front_derived:
+                        slot = lb_slot.get(lb)
+                        eff_lb = lb
+                        sc = ls.lamp_glow_scale(
+                            sub.material,
+                            settings,
+                            dsf_type=getattr(slot, "type", None),
+                            dsf_colour=getattr(slot, "colour", None),
+                        )
+                    else:
+                        eff_lb, sc = lb, -1.0
+                else:
+                    eff_lb = lb if (rear_sc is not None and lb > 0) else 0
+                    sc = rear_sc if eff_lb > 0 else None
                 uvs = (
                     [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
                     if sw_col is not None
                     else triangle_uv(m, [pool[i].uv0 for i in tri])
                 )
-                p_list, u_list = groups.setdefault((m.family, eff_lb, sc if eff_lb > 0 else None, sw_col), ([], []))
+                p_list, u_list = groups.setdefault((m.family, eff_lb, sc, sw_col), ([], []))
                 p_list.append(pts)
                 u_list.append(uvs)
         return (groups, xs, ys) if xs else None
 
-    def _rasterize_rear_backing_emit(
+    def _rasterize_backing_emit(
         self,
         sections,
         lamps,
@@ -4619,15 +4667,16 @@ class Texturing:
         step_x: float,
         step_y: float,
         *,
+        front: bool = False,
         only_lbs: frozenset[int] | None = None,
         collected=None,
     ):
-        """Rasterize rear opaque Lights / LIGHTS_REAR[#N] backing triangles onto the exact
-        `(height, width)` orthographic cover grid: returns `(grid_z, grid_lb, grid_m_forza, grid_m_dsf)`.
+        """Rasterize opaque Lights / LIGHTS_REAR[#N] backing triangles onto the exact
+        `(height, width)` orthographic cover grid: returns `(grid_z, grid_lb, grid_mf, grid_md, grid_is_target)`.
         When `only_lbs` is given, emitting backing groups from other lamps (`lb > 0 and lb not in only_lbs`)
         are excluded so stacked/oblique lamp functions never interfere with or occlude each other."""
         if collected is None:
-            collected = self._collect_rear_backing_groups(sections, lamps)
+            collected = self._collect_backing_groups(sections, lamps, front=front)
         if collected is None:
             return None
         groups, _, _ = collected
@@ -4641,15 +4690,17 @@ class Texturing:
         is_fm4 = fm4_car(self.car_dir)
         pwl_lut = _pwl_lin_lut()
         dsf_alpha_cache: dict[str, np.ndarray] = {}
+        cull_sign = -1 if front else 1
         grid_z = np.full(height * width, -np.inf, dtype=np.float64)
         grid_lb = np.zeros(height * width, dtype=np.int64)
         grid_mf = np.zeros(height * width, dtype=np.float64)
         grid_md = np.zeros(height * width, dtype=np.float64)
+        grid_tgt = np.zeros(height * width, dtype=bool)
         for (fam, lb, sc, sw_col), (p_list, u_list) in groups.items():
             if only_lbs is not None and lb > 0 and lb not in only_lbs:
                 continue
             # Match GPU backface culling (rs_cullmode = 2, D3DCULL_CW): rear (+z) front-facing
-            # triangles have positive 2D area; back-facing reflector housing shells are culled.
+            # triangles have positive 2D area; front (-z, z-negated) have negative 2D area.
             samp, z_f, u_f, v_f = _zbuffer_fragments(
                 np.asarray(p_list, dtype=np.float64),
                 np.asarray(u_list, dtype=np.float64),
@@ -4657,7 +4708,7 @@ class Texturing:
                 y0,
                 width,
                 height,
-                cull_sign=1,
+                cull_sign=cull_sign,
                 step_x=step_x,
                 step_y=step_y,
             )
@@ -4677,15 +4728,28 @@ class Texturing:
             grid_z[s_w], grid_lb[s_w] = z_f[win], lb
             if sc is None or lb <= 0:
                 grid_mf[s_w] = grid_md[s_w] = 0.0
+                grid_tgt[s_w] = False
+            elif sc < 0.0:
+                # Front post-cover DSF target alpha (day_glow or converted alpha).
+                if sw_col is not None:
+                    md = self._convert_texel(fam, *sw_col)[3] / 255.0
+                else:
+                    lu = (u_f[win].clip(0.0, 1.0) * sw).astype(np.int64).clip(0, sw - 1)
+                    lv = (v_f[win].clip(0.0, 1.0) * sh).astype(np.int64).clip(0, sh - 1)
+                    md = self._backing_dsf_alpha(fam, dsf_alpha_cache)[lv, lu]
+                grid_mf[s_w] = grid_md[s_w] = md
+                grid_tgt[s_w] = True
             elif sw_col is not None:
                 grid_mf[s_w] = sc * (float(pwl_lut[sw_col[0]]) if is_fm4 else sw_col[3] / 255.0)
                 grid_md[s_w] = self._convert_texel(fam, *sw_col)[3] / 255.0
+                grid_tgt[s_w] = False
             else:
                 lu = (u_f[win].clip(0.0, 1.0) * sw).astype(np.int64).clip(0, sw - 1)
                 lv = (v_f[win].clip(0.0, 1.0) * sh).astype(np.int64).clip(0, sh - 1)
                 mask = pwl_lut[raw_img[lv, lu, 0]] if is_fm4 else raw_img[lv, lu, 3].astype(np.float64) / 255.0
                 grid_mf[s_w] = sc * mask
                 grid_md[s_w] = self._backing_dsf_alpha(fam, dsf_alpha_cache)[lv, lu]
+                grid_tgt[s_w] = False
         if float(grid_mf.max()) <= 1e-4:
             return None
         return (
@@ -4693,7 +4757,74 @@ class Texturing:
             grid_lb.reshape(height, width),
             grid_mf.reshape(height, width),
             grid_md.reshape(height, width),
+            grid_tgt.reshape(height, width),
         )
+
+    def _rasterize_cover_grid(
+        self,
+        p_cov: np.ndarray,
+        u_cov: np.ndarray,
+        lb_cov: np.ndarray,
+        idx_cov: np.ndarray,
+        x0: float,
+        y0: float,
+        ew: int,
+        eh: int,
+        step_x: float,
+        step_y: float,
+        *,
+        front: bool,
+    ):
+        """Rasterize frontmost cover `(cov_z, cov_lb, cov_trans)` onto `(eh, ew)`."""
+        cov_z = np.full(eh * ew, -np.inf, dtype=np.float64)
+        cov_lb = np.zeros(eh * ew, dtype=np.int64)
+        cov_tr = np.ones(eh * ew, dtype=np.float64)
+        p_use = p_cov.copy() if front else p_cov
+        if front:
+            p_use[..., 2] = -p_use[..., 2]
+        cull_sign = -1 if front else 1
+        raw_img = None
+        sw = sh = 0
+        if front and fm.LIGHTS_RAW in self.families:
+            sw, sh, raw_src = self.atlases.get(fm.LIGHTS_RAW)
+            raw_img = np.frombuffer(bytes(raw_src), np.uint8).reshape(sh, sw, 4)
+        pairs = np.unique(np.column_stack((lb_cov, idx_cov)), axis=0) if front else np.unique(lb_cov)[:, None]
+        for row in pairs.tolist():
+            lb = int(row[0])
+            if front:
+                cidx = int(row[1])
+                sel = (lb_cov == lb) & (idx_cov == cidx)
+                u_sel = u_cov[sel]
+            else:
+                cidx = -1
+                sel = lb_cov == lb
+                u_sel = np.zeros((int(sel.sum()), 3, 2), dtype=np.float64)
+            samp, z_f, u_f, v_f = _zbuffer_fragments(
+                p_use[sel], u_sel, x0, y0, ew, eh, cull_sign=cull_sign, step_x=step_x, step_y=step_y
+            )
+            if not len(samp):
+                continue
+            order = np.lexsort((z_f, samp))
+            s_o = samp[order]
+            last = np.empty(len(s_o), dtype=bool)
+            last[-1] = True
+            last[:-1] = s_o[:-1] != s_o[1:]
+            idx = order[last]
+            better = z_f[idx] > cov_z[samp[idx]]
+            if not better.any():
+                continue
+            win = idx[better]
+            s_w = samp[win]
+            cov_z[s_w], cov_lb[s_w] = z_f[win], lb
+            if front and raw_img is not None and cidx >= 0:
+                spec = self.optics_cov_specs[cidx]
+                fr_raw = spec.fresnel_scalar * spec.f0
+                lu = (u_f[win].clip(0.0, 1.0) * sw).astype(np.int64).clip(0, sw - 1)
+                lv = (v_f[win].clip(0.0, 1.0) * sh).astype(np.int64).clip(0, sh - 1)
+                tex_a = raw_img[lv, lu, 3].astype(np.float64) / 255.0
+                a0 = np.minimum(np.maximum(np.maximum(tex_a, spec.glass_w) + fr_raw, 0.0), spec.max_opacity)
+                cov_tr[s_w] = (1.0 - a0) ** 2
+        return cov_z.reshape(eh, ew), cov_lb.reshape(eh, ew), cov_tr.reshape(eh, ew)
 
     @staticmethod
     def _encode_cover_emit_dds(m_f: np.ndarray, m_d: np.ndarray, ew: int, eh: int) -> tuple[bytes, float] | None:
@@ -4722,19 +4853,64 @@ class Texturing:
         emit_dds = dds_header(ew, eh, len(levels), template=None, fourcc=b"DXT5") + b"".join(levels)
         return emit_dds, m_max
 
+    @staticmethod
+    def _resolve_cover_emit_fields(
+        ok: np.ndarray,
+        cov_lb_2d: np.ndarray,
+        cov_tr_2d: np.ndarray,
+        bak_mf: np.ndarray,
+        bak_md: np.ndarray,
+        bak_tgt: np.ndarray,
+        *,
+        front: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute `(m_f, m_d)` arrays for `_encode_cover_emit_dds`.
+
+        Derived Forza pre-cover emitters (`~bak_tgt`) keep `bak_mf` verbatim; front post-cover
+        DSF targets (`bak_tgt`: `day_glow` headlamps and non-derived front lamps) divide `bak_md`
+        by each lamp's weighted mean straight-on transmitting cover transmission `mean((1 - a0)^2)`
+        so intact covers recover exact average post-cover energy while preserving opaque stencil
+        borders (`a0 = 1`) and exact bare `day_glow` brightness if the cover shatters (`decalA -> 0`)."""
+        if not front or not (ok & bak_tgt).any():
+            return np.where(ok, bak_mf, 0.0), np.where(ok, bak_md, 0.0)
+        m_f = np.zeros_like(bak_mf)
+        m_d = np.zeros_like(bak_md)
+        ok_forza = ok & ~bak_tgt
+        if ok_forza.any():
+            m_f[ok_forza] = bak_mf[ok_forza]
+            m_d[ok_forza] = bak_md[ok_forza]
+        ok_tgt = ok & bak_tgt
+        for lb in np.unique(cov_lb_2d[ok_tgt]).tolist():
+            sel = ok_tgt & (cov_lb_2d == lb)
+            tx = sel & (cov_tr_2d > 1e-6)
+            if not tx.any():
+                continue
+            w = bak_md[tx]
+            w_sum = float(w.sum())
+            if w_sum <= 0.0:
+                continue
+            t_lamp = float((w * cov_tr_2d[tx]).sum()) / w_sum
+            if 1e-4 < t_lamp < 0.999:
+                m_f[sel] = bak_md[sel] / t_lamp
+                m_d[sel] = bak_md[sel]
+        return m_f, m_d
+
     def _build_one_cover_emit_map(
         self,
         sections,
         lamps,
         p_cov: np.ndarray,
+        u_cov: np.ndarray,
         lb_cov: np.ndarray,
+        idx_cov: np.ndarray,
         *,
+        front: bool = False,
         only_lbs: frozenset[int] | None = None,
         collected=None,
         place=None,
     ) -> tuple[bytes, float, float, tuple[float, float, float, float]] | None:
-        """Rasterize one isolated set of rear cover triangles `(p_cov, lb_cov)` against rear
-        backing emitters onto a tight power-of-2 `(eh, ew)` car-local XY grid."""
+        """Rasterize one isolated set of rear or front cover triangles against backing emitters
+        onto a tight power-of-2 `(eh, ew)` car-local XY grid."""
         x_min, x_max = float(p_cov[..., 0].min()), float(p_cov[..., 0].max())
         y_min, y_max = float(p_cov[..., 1].min()), float(p_cov[..., 1].max())
         dx, dy = max(x_max - x_min, VISIBLE_STEP), max(y_max - y_min, VISIBLE_STEP)
@@ -4745,34 +4921,15 @@ class Texturing:
         x0 = 0.5 * (x_min + x_max) - 0.5 * ew * step_x
         y0 = 0.5 * (y_min + y_max) - 0.5 * eh * step_y
         x1, y1 = x0 + ew * step_x, y0 + eh * step_y
-        backing = self._rasterize_rear_backing_emit(
-            sections, lamps, x0, y0, ew, eh, step_x, step_y, only_lbs=only_lbs, collected=collected
+        backing = self._rasterize_backing_emit(
+            sections, lamps, x0, y0, ew, eh, step_x, step_y, front=front, only_lbs=only_lbs, collected=collected
         )
         if backing is None:
             return None
-        bak_z, bak_lb, bak_mf, bak_md = backing
-        # Frontmost rear cover z-buffer & lamp byte directly on the exact (eh, ew) grid.
-        cov_z = np.full(eh * ew, -np.inf, dtype=np.float64)
-        cov_lb = np.zeros(eh * ew, dtype=np.int64)
-        dummy_uv = np.zeros((len(p_cov), 3, 2), dtype=np.float64)
-        for lb in np.unique(lb_cov).tolist():
-            sel = lb_cov == lb
-            samp, z_f, _, _ = _zbuffer_fragments(
-                p_cov[sel], dummy_uv[sel], x0, y0, ew, eh, cull_sign=1, step_x=step_x, step_y=step_y
-            )
-            if not len(samp):
-                continue
-            order = np.lexsort((z_f, samp))
-            s_o = samp[order]
-            last = np.empty(len(s_o), dtype=bool)
-            last[-1] = True
-            last[:-1] = s_o[:-1] != s_o[1:]
-            idx = order[last]
-            better = z_f[idx] > cov_z[samp[idx]]
-            if better.any():
-                win = idx[better]
-                cov_z[samp[win]], cov_lb[samp[win]] = z_f[win], int(lb)
-        cov_z_2d, cov_lb_2d = cov_z.reshape(eh, ew), cov_lb.reshape(eh, ew)
+        bak_z, bak_lb, bak_mf, bak_md, bak_tgt = backing
+        cov_z_2d, cov_lb_2d, cov_tr_2d = self._rasterize_cover_grid(
+            p_cov, u_cov, lb_cov, idx_cov, x0, y0, ew, eh, step_x, step_y, front=front
+        )
         ok = (
             np.isfinite(cov_z_2d)
             & np.isfinite(bak_z)
@@ -4783,52 +4940,50 @@ class Texturing:
         )
         if not ok.any():
             return None
-        encoded = self._encode_cover_emit_dds(np.where(ok, bak_mf, 0.0), np.where(ok, bak_md, 0.0), ew, eh)
+        m_f, m_d = self._resolve_cover_emit_fields(ok, cov_lb_2d, cov_tr_2d, bak_mf, bak_md, bak_tgt, front=front)
+        encoded = self._encode_cover_emit_dds(m_f, m_d, ew, eh)
         if encoded is None:
             return None
         emit_dds, m_max = encoded
         if place is not None:
             dx0, dy0, _ = place.point((x0, y0, 0.0))
             dx1, dy1, _ = place.point((x1, y1, 0.0))
-            mid_z_dsf = float(place.point((0.0, 0.0, 0.0))[2])
+            z_cutoff_dsf = (
+                float(place.point((0.0, 0.0, float(p_cov[..., 2].min())))[2]) + 1.0
+                if front
+                else float(place.point((0.0, 0.0, 0.0))[2])
+            )
         else:
-            dx0, dy0, dx1, dy1, mid_z_dsf = -x0, y0, -x1, y1, 0.0
+            dx0, dy0, dx1, dy1 = -x0, y0, -x1, y1
+            z_cutoff_dsf = float(-p_cov[..., 2].min()) + 1.0 if front else 0.0
         sx, sy = 1.0 / (dx1 - dx0), 1.0 / (dy1 - dy0)
         emit_uv = (sx, sy, -dx0 * sx, -dy0 * sy)
-        return emit_dds, m_max, mid_z_dsf, emit_uv
+        return emit_dds, m_max, z_cutoff_dsf, emit_uv
 
-    def build_cover_emit_maps(self, sections, lamps, place=None) -> CoverEmitBundle | None:
-        """Build per-lamp-function linear DXT5 cover emission maps (`g_texCoverEmitMap`) for rear
-        textured FORZA_LampCover (`lights_glass`) subsections (research/forza-lenses-re.md §9, #751).
-
-        Each emitting rear lamp function (e.g. `tail`, `brake`, `reverse`, `indicator`) gets its
-        own car-local rear `(X, Y)` emission map and dedicated cover MACO, while non-emitting or
-        unbound cover triangles stay on the unlit base cover MACO (`M_max = 0`). This guarantees
-        zero cross-function bleed across shared UVs (`ULT_GTR_12`, `FER_360_99`, `LOT_EspritTurbo_80`),
-        oblique/stacked covers (`FOR_CountrySquire_66`, `AMC_Gremlin_73`), and mip levels 0..N."""
-        if (
-            not self.optics_cov_map
-            or self.atlases is None
-            or fm.LIGHTS not in self.families
-            or fm.LIGHTS_RAW not in self.regions
-            or not any(s.is_textured for s in self.optics_cov_specs)
-        ):
-            return None
-        cov = self._collect_rear_cover_emit_tris(sections, lamps)
+    def _build_end_cover_emit_maps(
+        self,
+        sections,
+        lamps,
+        *,
+        front: bool,
+        place,
+        maps: dict,
+        active_lb_to_func: dict[int, str],
+        func_cov_specs: dict[str, frozenset[int]],
+    ) -> None:
+        cov = self._collect_cover_emit_tris(sections, lamps, front=front)
         if cov is None:
-            return None
-        p_cov, lb_cov, idx_cov = cov
-        collected = self._collect_rear_backing_groups(sections, lamps)
+            return
+        p_cov, u_cov, lb_cov, idx_cov = cov
+        collected = self._collect_backing_groups(sections, lamps, front=front)
         if collected is None:
-            return None
-        lb_func_all = _rear_lb_functions(lamps)
+            return
+        lb_func_all = _end_lb_functions(lamps, front=front)
+        prefix = "front_" if front else ""
         by_func: dict[str, list[int]] = {}
         for lb in sorted(int(v) for v in np.unique(lb_cov) if v > 0):
-            fn = lb_func_all.get(lb, f"lb{lb}")
+            fn = lb_func_all.get(lb, f"{prefix}lb{lb}")
             by_func.setdefault(fn, []).append(lb)
-        maps: dict[str, tuple[bytes, float, float, tuple[float, float, float, float]]] = {}
-        active_lb_to_func: dict[int, str] = {}
-        func_cov_specs: dict[str, frozenset[int]] = {}
         for fn in sorted(by_func):
             fn_lbs = frozenset(by_func[fn])
             sel = np.isin(lb_cov, sorted(fn_lbs))
@@ -4838,7 +4993,10 @@ class Texturing:
                 sections,
                 lamps,
                 p_cov[sel],
+                u_cov[sel],
                 lb_cov[sel],
+                idx_cov[sel],
+                front=front,
                 only_lbs=fn_lbs,
                 collected=collected,
                 place=place,
@@ -4848,6 +5006,36 @@ class Texturing:
                 func_cov_specs[fn] = frozenset(int(v) for v in np.unique(idx_cov[sel]))
                 for lb in fn_lbs:
                     active_lb_to_func[lb] = fn
+
+    def build_cover_emit_maps(self, sections, lamps, place=None) -> CoverEmitBundle | None:
+        """Build per-lamp-function linear DXT5 cover emission maps (`g_texCoverEmitMap`) for rear
+        and front textured FORZA_LampCover (`lights_glass`) subsections (research/forza-lenses-re.md §9, #751).
+
+        Each emitting lamp function (`tail`, `brake`, `reverse`, `indicator` at the rear;
+        `front_head`, `front_indicator`, `front_position`, `front_fog` at the front) gets its own
+        car-local `(X, Y)` emission map and dedicated cover MACO, while non-emitting or unbound
+        cover triangles stay on the unlit base cover MACO (`M_max = 0`)."""
+        if (
+            not self.optics_cov_map
+            or self.atlases is None
+            or fm.LIGHTS not in self.families
+            or fm.LIGHTS_RAW not in self.regions
+            or not any(s.is_textured for s in self.optics_cov_specs)
+        ):
+            return None
+        maps: dict[str, tuple[bytes, float, float, tuple[float, float, float, float]]] = {}
+        active_lb_to_func: dict[int, str] = {}
+        func_cov_specs: dict[str, frozenset[int]] = {}
+        for front in (False, True):
+            self._build_end_cover_emit_maps(
+                sections,
+                lamps,
+                front=front,
+                place=place,
+                maps=maps,
+                active_lb_to_func=active_lb_to_func,
+                func_cov_specs=func_cov_specs,
+            )
         if not maps:
             return None
         return CoverEmitBundle(maps=maps, lb_to_func=active_lb_to_func, cov_specs=func_cov_specs)
@@ -5499,14 +5687,16 @@ class CoverEmitBundle:
     cov_specs: dict[str, frozenset[int]] = field(default_factory=dict)
 
 
-def _rear_lb_functions(lamps) -> dict[int, str]:
-    """Map rear `light_byte` (`light_id + 1`) to its lamp function name (`tail`, `brake`, `reverse`, ...)."""
+def _end_lb_functions(lamps, *, front: bool) -> dict[int, str]:
+    """Map rear (`front=False`) or front (`front=True`) `light_byte` (`light_id + 1`) to its
+    disjoint cover-emit map function name (`tail`, `reverse`, ..., `front_head`, `front_indicator`, ...)."""
     if lamps is None or not hasattr(lamps, "lamps") or not isinstance(lamps.lamps, dict):
         return {}
+    prefix = "front_" if front else ""
     return {
-        int(lamp.light_id) + 1: str(lamp.function)
+        int(lamp.light_id) + 1: f"{prefix}{lamp.function}"
         for lamp in lamps.lamps.values()
-        if getattr(lamp, "light_id", None) is not None and not getattr(lamp, "front", False)
+        if getattr(lamp, "light_id", None) is not None and bool(getattr(lamp, "front", False)) == front
     }
 
 
