@@ -2396,7 +2396,7 @@ class Texturing:
         pool = section.vertices_for(sub)
         if not pool:
             return
-        is_tex = self.optics_cov_specs[cov_idx].is_textured
+        is_tex = self.optics_cov_specs[cov_idx].is_textured and m.kind == "textured"
         for tri in sub.triangles():
             pts = [pool[i].position for i in tri]
             uvs = [m.uv(pool[i].uv0) for i in tri] if is_tex else [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
@@ -2462,7 +2462,12 @@ class Texturing:
                 if m is None:
                     continue
                 t = m.technique.lower()
-                if t.startswith("detail_glass_") and m.family == fm.LIGHTS and m.kind == "textured":
+                if (
+                    t.startswith("detail_glass_")
+                    and m.family == fm.LIGHTS
+                    and m.kind in ("textured", "swatch")
+                    and (section.name, sub.material) not in self.dropped_lenses
+                ):
                     spec = lamp_shaders.lens_mul_spec(t, full_settings)
                     idx = mul_by_spec.setdefault(spec, len(self.optics_mul_specs))
                     if idx == len(self.optics_mul_specs):
@@ -2475,7 +2480,7 @@ class Texturing:
                     t in TEXTURED_COVERS
                     and fm.glass_name(section.name) not in win_secs
                     and m.family == fm.LIGHTS
-                    and m.kind == "textured"
+                    and m.kind in ("textured", "swatch")
                 ):
                     has_front, has_rear = self._sub_has_ends(section, sub)
                     if has_front and has_rear:

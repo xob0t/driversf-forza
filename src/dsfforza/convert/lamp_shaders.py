@@ -973,7 +973,6 @@ _RUNNING_ONLY_TECHS = frozenset(
         "xenonhead",
         "lights_gls_oldhead",
         "lights_gls_hidhead",
-        "fullbeam",
     }
 )
 _TWO_STATE_TAIL_TECHS = frozenset({"taillight2s", "lights_gls_taillight2s", "lindtailside", "rindtailside"})
@@ -1012,6 +1011,10 @@ def _resolve_fh1_emitter_glow(
     from dsfforza.convert import lights
     from dsfforza.harness import forza_render as fr
 
+    if t == "fullbeam":
+        # DSF has no high-beam state, and all 66 Forza `fullbeam` cars have separate low-beam
+        # emitters (`oldhead`/`hidhead`/`xenonhead`/`head_light`). Keep `fullbeam` passive.
+        return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
     if t in _TWO_STATE_TAIL_TECHS:
         if t in ("lindtailside", "rindtailside") and dsf_type in (0x04, 0x05):
             return 0, inv_scale, fl.glow_color("indicatorredlightcolor"), (0.0, 0.0, 0.0), 0.0

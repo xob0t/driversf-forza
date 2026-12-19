@@ -3087,8 +3087,8 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         s_old = ls.backing_spec("oldhead", {}, fm4=False, dsf_type=0x01, dsf_colour=8)
         self.assertGreater(s_old.glow_rgb_lin[0], s_old.glow_rgb_lin[2])
 
-        # 6. Passive reflectors & lights_gls_noemit have physically ZERO glow even with a DSF slot
-        for passive in ("textured_reflector", "reflector", "lights_gls_noemit"):
+        # 6. Passive reflectors, lights_gls_noemit, and high-beam fullbeam have physically ZERO glow
+        for passive in ("textured_reflector", "reflector", "lights_gls_noemit", "fullbeam"):
             sp = ls.backing_spec(passive, {}, fm4=False, dsf_type=0x18, dsf_colour=6)
             self.assertEqual(sp.glow_rgb_lin, (0.0, 0.0, 0.0), passive)
             self.assertEqual(sp.inv_slot_scale, 0.0, passive)
