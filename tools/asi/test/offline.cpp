@@ -24,6 +24,7 @@ int mod_archive_pkg_selftest(const char* dir);
 int mod_locale_selftest(const char* dir);
 int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
+int mod_rear_hubs_selftest();
 long mod_render_dropped();
 
 static int failures = 0;
@@ -204,6 +205,7 @@ static int spawn_child(const char* exe, const char* mode)
 // leave its earlier sites as they were (as when another plugin got there first).
 static int mismatch_test()
 {
+    *(BYTE*)0x008A459F ^= 0xFF;   // rear hubs: changed role field displacement
     *(BYTE*)0x008FC400 ^= 0xFF;   // archive: last replaced function ("open in memory")
     *(BYTE*)0x008353A0 ^= 0xFF;   // locale: last string-lookup function (LookupByStr)
     *(BYTE*)0x00711411 ^= 0xFF;   // garage: maker index read, late in the maker-group edits
@@ -214,6 +216,7 @@ static int mismatch_test()
 #define DSF_MODULE(name) printf("init %s (changed sites)\n", #name); mod_##name##_init();
 #include "../src/modules.h"
 #undef DSF_MODULE
+    CHECK(*(BYTE*)0x008A45B8 == 0x0F);                              // rear hubs: original jne
     CHECK(memcmp((void*)0x005E7E04, kFakeHook, 5) == 0);               // lua bootstrap: stood down cleanly
     CHECK(*(BYTE*)0x005E7DB7 == 0x68 && *(unsigned*)0x005E7DB8 != 0x005E4AB0);  // lua heap still applied
     CHECK(*(BYTE*)0x008FB340 == 0x8B && *(BYTE*)0x008FBE90 == 0x53);    // archive: no site replaced
@@ -478,6 +481,7 @@ int main(int argc, char** argv)
         CHECK(mod_render_dropped() == before + 1);
     }
     CHECK(mod_traffic_selftest() == 0);
+    CHECK(mod_rear_hubs_selftest() == 0);
     printf("%s (%d failures); log: %s\\dsfcars.log\n", failures ? "FAILED" : "ok", failures, dsf_plugin_dir());
     return failures ? 1 : 0;
 }
