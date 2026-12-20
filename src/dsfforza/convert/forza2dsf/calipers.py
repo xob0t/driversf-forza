@@ -274,7 +274,11 @@ def _hits(triangles, origins, directions):
             hit = bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
             if hit is not None:
                 return hit
-    return vertices._trace_packet_bvh(vertices._build_sky_bvh(triangles), *origins.T, *directions.T)
+    # The native tree skips non-finite faces. Keep them out of NumPy's bounds too.
+    valid = triangles[np.isfinite(triangles).all(axis=(1, 2))]
+    if not len(valid):
+        return np.zeros(len(origins), dtype=bool)
+    return vertices._trace_packet_bvh(vertices._build_sky_bvh(valid), *origins.T, *directions.T)
 
 
 def _turn(v, angle):

@@ -200,6 +200,19 @@ def test_caliper_sky():
     assert 0 < spin[0] == spin[2] < 1 and spin[1] == 0
     with mock.patch("dsfforza._accel.body_sky_bvh_create", return_value=None):
         np.testing.assert_array_equal(calipers._sky(p, n, empty, roof), spin)
+        invalid = np.full_like(roof, np.nan)
+        np.testing.assert_array_equal(calipers._sky(p, n, invalid, np.vstack((invalid, roof))), spin)
+
+
+def test_caliper_off_axis_ray():
+    # For two samples the second phase is half a turn. Its origin and
+    # direction must both rotate into the wheel frame.
+    with mock.patch.object(calipers, "_hits", side_effect=lambda _, o, d: np.zeros(len(o), bool)) as hits:
+        calipers._sky(np.array([[0.1, 0.15, -0.05]]), np.array([[0.0, 1.0, 0.0]]), [], [], rays=2)
+    _, origins, directions = hits.call_args_list[0].args
+    _, turned, rays = hits.call_args_list[1].args
+    np.testing.assert_allclose(turned[1], origins[1] * [1, -1, -1])
+    np.testing.assert_allclose(rays[1], directions[1] * [1, -1, -1], atol=1e-15)
 
 
 def test_caliper_wheel_frame():
