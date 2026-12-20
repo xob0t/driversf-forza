@@ -11,7 +11,7 @@ your game and your save, and what the added cars can't do.
    before anything is built or changed. (The Visual C++ x86 redistributable is
    not required; if a third-party `DriverNGHook.asi` is already installed, the
    installer notes if the runtime is missing.)
-2. Builds every car from your discs into `out\build` (at Below Normal priority),
+2. Builds every car from your discs into `out\build` (at Idle priority),
    each car as a package of its own (`out\build\packages\`). A later run reuses
    every car whose inputs and code didn't change.
 3. Copies your save folder
@@ -34,7 +34,7 @@ built. Everything the tools print goes to `out\logs\install-<date-time>.log`.
 | --- | --- |
 | `--list FILE`, `--car NAME` | other cars (one Forza name per line; [research/forza-roster.tsv](research/forza-roster.tsv) lists them all) |
 | `--no-fm4-dlc` | leave out the FM4 DLC packs under `assets` ([below](#forza-motorsport-4-dlc-packages)) |
-| `--jobs N` | cars built at a time (default: up to one per logical CPU as RAM allows, at 900 MiB per worker) |
+| `--jobs N` | cars built at a time (default: up to one per logical CPU as RAM allows, budgeting 800 MiB per conversion worker) |
 | `--build-only`, `--install-only` | only build, or only install the last build |
 | `--no-write-profile` | don't mark the new garage cars owned in the save (below) |
 | `--status` | what is installed |
@@ -166,12 +166,13 @@ How the game picks traffic: [research/traffic.md](research/traffic.md) and
 | --- | --- |
 | `dsfcars\cars\<car>\` | one folder per car: its model file (`car.sp`), garage picture, badge and nameplate |
 | `dsfcars\cars\cars.txt`, `manager.json` | the list of installed cars and the ID each car keeps for good |
-| `dsfcars\generated\` | copies of the game's `Install\gui.sp`, `media\Fonts.fchunk` and `Locale\<language>\global.fchunk` with the cars' pictures, badges, nameplates, names and the garage card emblem added; the plugin opens them in place of the game's files |
+| `dsfcars\cars\pictures.txt`, `glyphs.txt`, `strings.txt` | lists the plugin reads to add pictures, badges, plates, the garage emblem and names while the game runs |
+| `dsfcars\generated\` | optional copies of GUI, font or language files for older plugins that lack the corresponding feature, or a redirect list for legacy traffic settings |
 | `dinput8.dll` | Ultimate ASI Loader, only if no ASI loader is installed |
 | `plugins\dsfcars.asi`, `plugins\dsfcars.ini` | the dsfcars plugin (below; includes the built-in Lua bootstrapper, so `DriverNGHook.asi` and the VC++ x86 redistributable are not needed; upgrades remove a `DriverNGHook.asi` installed by an earlier release while leaving any third-party copy alone) |
 | `Common\UserLuaScripts\bootstrap.lua` | loads `dsfcars\register.lua` (no test or debug scripts), after another mod's bootstrap it replaced (`dsfcars\chained-bootstrap.lua`) |
 | `Common\UserLuaScripts\dsfcars\` | `register.lua`, `packages.lua` (the car list), `packages_hud.lua` (names, badges, pictures), `config.lua`, `traffic.lua` (who comes as an interesting vehicle; the car manager writes it) |
-| `dsfcars\traffic\san_franciscoAI.fchunk`, `dsfcars\traffic\pools.bin` | only with traffic settings: the patched traffic sets copy (redirected over `media\san_franciscoAI.fchunk`) and the live-pool table read by `dsfcars.asi` |
+| `dsfcars\traffic\pools.bin` | live traffic pools when you enable ambient traffic. The older static mode uses a redirected copy of `san_franciscoAI.fchunk` instead. |
 
 The game's own files (`Install\dngvehicles.sp`, `gui.sp`, `Fonts.fchunk`,
 `global.fchunk`, `san_franciscoAI.fchunk`) are not changed. `dsfcars-backup\` holds the record of the
@@ -180,8 +181,8 @@ install (`install.json`) and, if one was replaced, another mod's
 
 **The dsfcars plugin** (`dsfcars.asi`, in the zip) patches `Driver.exe` 1.04
 in memory while the game runs; the exe file itself is never changed. It loads
-each car from its own file beside the game's vehicle archive, opens the
-generated copies of the GUI files in place of the game's, runs the registration
+each car from its own file beside the game's vehicle archive, adds the garage
+and HUD assets in memory, runs the registration
 Lua (`Common\UserLuaScripts\bootstrap.lua`, standing down automatically if a
 third-party `DriverNGHook.asi` is installed), and lifts the limits
 a full roster needs: a garage that lists every added car (IDs up to 999, up to
@@ -285,8 +286,9 @@ The installer copies your save folder first (step 3). Then:
   - The cockpit view uses the Forza cockpit.
   - A few cars have no usable steering wheel model. They keep the host's
     cockpit, and the build report says so.
-- **Size:** every car is a file of about 5 to 6 MB in `dsfcars\cars\`, and
-  `dsfcars\generated\` holds about 170 MB of GUI copies with the full roster.
+- **Size.** The 721-car installation measured about 6 GB in `dsfcars\cars\`,
+  including pictures and badges. Individual `car.sp` files ranged from 2.9 to
+  9.9 MB. Allow additional space for the build and cache outside the game.
 - **Online:** don't take the new cars online. Other players don't have them.
 - **Other mods:**
   - A mod that replaces `Install\dngvehicles.sp`, `Install\gui.sp`,

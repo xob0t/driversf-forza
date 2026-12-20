@@ -190,24 +190,6 @@ def _tyre_bounds(wheel_sections) -> tuple[tuple[float, float, float], tuple[floa
     return (float(lo[0]), float(lo[1]), float(lo[2])), (float(hi[0]), float(hi[1]), float(hi[2]))
 
 
-def _tyre_points(wheel_sections) -> list:
-    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
-
-    subs = [(s, sub) for s in wheel_sections for sub in s.subsections if sub.lod > 0]
-    tyres = [(s, sub) for s, sub in subs if sub.material in ("tire", "tyre")] or subs
-    lod = min(sub.lod for _, sub in tyres)
-    out = []
-    for s, sub in tyres:
-        if sub.lod != lod:
-            continue
-        t_arr = sub_tri_array(sub)
-        if not len(t_arr):
-            continue
-        pos = pool_arrays(s.vertices_for(sub))[0][t_arr.ravel()]
-        out.extend((r[0], r[1], r[2]) for r in pos.tolist())
-    return out
-
-
 def tyre_size(wheel_sections) -> tuple[float, float]:
     """(radius, width) of the tyre in the wheel model's lowest non-zero LOD."""
     lo, hi = _tyre_bounds(wheel_sections)

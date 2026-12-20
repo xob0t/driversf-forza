@@ -53,10 +53,6 @@ LVX128, STVX128, VX128_MASK = 0x100000C3, 0x100001C3, 0xFC0007F3
 C52 = 0x1AC0  # device + 0x1780 + 52 x 16: the shadow of pixel shader constant c52
 
 
-def _vmx_reg(w: int) -> int:
-    return ((w >> 21) & 31) | (((w >> 2) & 3) << 5)
-
-
 def state_table(img: ppc.Image) -> int:
     """The render state table's address, found from the SRCBLEND setter's instruction."""
     for i, w in enumerate(img.words):

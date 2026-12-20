@@ -727,7 +727,7 @@ def find_regions(triangles: list, src_size: tuple[int, int]) -> tuple[list[tuple
     """Recursive XY cut of the UV triangles' boxes (in source texels): split
     along empty seams until none is left, so every triangle lies inside one
     rectangle. Returns the rectangles (x0, y0, x1, y1) and each triangle's
-    rectangle index. With numpy (_find_regions_np) unless a UV is NaN or a box
+    rectangle index. With numpy (_find_regions_np_arr) unless a UV is NaN or a box
     is inside out; then box by box (_find_regions_loop)."""
     rects, owner = _find_regions_arr(triangles, src_size)
     return rects, owner.tolist()
@@ -794,13 +794,6 @@ def _find_regions_np_arr(boxes) -> tuple[list[tuple[int, int, int, int]], np.nda
             owner[ids] = len(rects)
             rects.append((int(b[:, 0].min()), int(b[:, 1].min()), int(b[:, 2].max()), int(b[:, 3].max())))
     return rects, owner
-
-
-def _find_regions_np(boxes) -> tuple[list[tuple[int, int, int, int]], list[int]]:
-    """find_regions' cut on a box array (_groups_np, _best_split_np): the same
-    rectangles in the same order."""
-    rects, owner = _find_regions_np_arr(boxes)
-    return rects, owner.tolist()
 
 
 def _find_regions_loop(triangles: list, src_size: tuple[int, int]) -> tuple[list[tuple[int, int, int, int]], list[int]]:

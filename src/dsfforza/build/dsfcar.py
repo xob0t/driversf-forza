@@ -498,17 +498,6 @@ def _model_id_problems_from_fields(
     return out
 
 
-def _model_id_problems(stream, vehc, model_id: int | None) -> list[str]:
-    """The full VEHC holds model_id once in each of clone_vehicle.ID_FIELDS (VSVH, VO3D, SPID,
-    UPVH), as a vanilla car's kind 0 entry does: dsfcars.asi writes the listed ID into
-    exactly these fields."""
-    from dsfforza.build.car_package import id_fields
-
-    if model_id is None or not vehc.children:
-        return []
-    return _model_id_problems_from_fields(id_fields(stream, vehc), model_id, has_children=True)
-
-
 def _vehicle_version(data: bytes, root) -> int:
     """Check pkg_open's storage contract against the actual outer table."""
     if root.compressed:
@@ -860,13 +849,6 @@ def _load_cached_image(gui, path: Path):
         return None
 
 
-def _car_sp_shader_uids(car_sp: bytes, *, summary: CarSpSummary | None = None) -> set[bytes]:
-    """All custom FORZA_* GPCH UIDs (active or retired) referenced on any pass in `car_sp`."""
-    if summary is not None:
-        return set(summary.shader_uids)
-    return set(inspect_car_sp(car_sp).shader_uids)
-
-
 def _shader_problems(
     car_sp: bytes,
     requires=None,
@@ -1176,11 +1158,9 @@ def _pack_one_car(
     pic_bytes = picture_path.read_bytes() if picture_path.exists() else fallback_picture
     chnk_path = build / "work" / f"{car['media']}.chnk"
 
-    fp: str | None = None
-    if reuse_candidate is not None:
-        c_digest = chunk_digest if chunk_digest is not None else _fs.sha256_file(chnk_path)
+    def package_fingerprint(c_digest: str) -> str:
         vsct_bytes = car_package.host_vsct(vanilla, car["host"])
-        fp = _package_input_fp(
+        return _package_input_fp(
             chunk_sha256=c_digest,
             vsct_sha256=sha256(vsct_bytes),
             car=car,
@@ -1193,6 +1173,11 @@ def _pack_one_car(
             plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
             emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
         )
+
+    fp: str | None = None
+    if reuse_candidate is not None:
+        c_digest = chunk_digest if chunk_digest is not None else _fs.sha256_file(chnk_path)
+        fp = package_fingerprint(c_digest)
         src_pkg, exp_fp, exp_stat, sp_len, img_names, exp_pkg_sha = reuse_candidate
         if exp_fp == fp and not src_pkg.is_symlink():
             try:
@@ -1228,20 +1213,7 @@ def _pack_one_car(
             if chunk_digest is not None
             else (raw_sha_box[0] if raw_sha_box else _fs.sha256_file(chnk_path))
         )
-        vsct_bytes = car_package.host_vsct(vanilla, car["host"])
-        fp = _package_input_fp(
-            chunk_sha256=c_digest,
-            vsct_sha256=sha256(vsct_bytes),
-            car=car,
-            t=t,
-            group=group,
-            version=version,
-            car_builder=car_builder,
-            picture_sha256=sha256(pic_bytes) if pic_bytes is not None else None,
-            badge_sha256=badge_sha256 if badge_sha256 is not None else sha256(badge_png),
-            plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
-            emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
-        )
+        fp = package_fingerprint(c_digest)
     summary = inspect_car_sp(car_sp)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)

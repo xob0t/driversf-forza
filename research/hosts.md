@@ -1,27 +1,21 @@
 # Hosts: which vanilla car a port is built on
 
-Updated: 2026-10-29
-
-A ported car is a clone of one vanilla vehicle, the host, with the Forza body,
-cockpit, wheels and handling numbers put in. Everything the converter does
-not rebuild stays the host's, so the host decides much of how the port
-sounds and behaves. The first ports all used 266 (ASYM Desanne, a V6 saloon).
-`src/dsfforza/build/host_select.py` picks a host per car and `port_car.py --host auto`
-(the default) uses it. Evidence levels follow `dngvehicles.md`.
+[Host selection](../src/dsfforza/build/host_select.py) ranks vanilla vehicles
+for `port_car --host auto`. The converter clones the winner and rebuilds parts
+of it. A matching model helps with the structure and tuning that remain.
+The [hierarchy inventory](host-free.md) separates current dependencies from
+the October 2026 surveys below.
 
 ## What comes from the host
 
-| Data | Where | Converter |
-| --- | --- | --- |
-| Engine sound | NONR/VSRT | replaced by the car's own Forza loops in a vanilla template bank (`engine-sound.md`); kept (or `--sound-host`) with `--no-forza-sound` or when that fails |
-| Hierarchy: parts, doors, hinges, collision (PDL), lights, damage | NONR/UPVH | hubs, steering, gauges, seats moved; the rest kept |
-| Handling base: steering, assists, tyre curves, cameras | NONR/VO3D | `handling_dsf.py` (default) keeps the host's VO3D and moves it by the fleet's rules (`handling.md`); `--handling forza` is the older `handling.py` mapping (about 33 parameters, grip, springs and dampers scaled by mass). Builds between #169 and #192 kept the host's VO3D unchanged (`handling.md`) |
-| Paint sets | NONR/SPSR | replaced by the car's Forza factory colours (`paint.py`, `Combo_Colors`), each with the shading of the closest vanilla paint; all 573 cars in the main checkout's `out/build` (log line `paint: N factory colours`) |
-| Category, flags | SSIC/VSCT record | copied |
-| HUD badge, name, stat bars | Lua `vehicleStats` | copied by `register.lua`; stat bars generated (`handling_dsf.stat_bars`) |
-
-Field by field (UPVH, VO3D, the other chunks), with a plan to generate the hierarchy
-instead: `host-free.md`.
+| Data | What the converter keeps or replaces |
+| --- | --- |
+| Sound (NONR/VSRT) | [Forza recordings](engine-sound.md) in a vanilla bank structure. The host or `--sound-host` supplies fallback audio if disabled or unavailable. |
+| Hierarchy (NONR/UPVH) | The host provides panel records, animation tracks, light slots and collision shapes. Conversion remaps geometry, adjusts hinges and collision, positions markers and assigns lamp groups. |
+| Handling (NONR/VO3D) | [DSF tuning](handling.md) starts from the host. The default mapping adjusts parameters using the car's specs and fleet data. |
+| Paint (NONR/SPSR) | [Factory palettes and finishes](paint-re.md) come from Forza data. |
+| Category and flags (SSIC/VSCT) | The package uses the host's record as its base. |
+| Name, badge, picture and stat bars | [Package GUI data](car-packages.md) overrides the registration defaults. `handling_dsf.stat_bars` supplies ratings. |
 
 ## The engine sound (confirmed-static)
 
@@ -245,7 +239,7 @@ other three are right too: the Forza Challenger SRT8 2009 goes to 173 (the
 pair list had 172, the 1970 R/T), the Scirocco R to the civilian 274 instead of the rally 275, and the
 RUF RT12 S can't use 243 (no steering hinge) and gets 240 (CTR3).
 
-## The whole roster (`out/host-picks.tsv`)
+## Original 573-car survey (`out/host-picks.tsv`)
 
 `uv run dsff host_select roster --tsv out/host-picks.tsv` picks a
 host for all 573 cars of `forza-roster.tsv` (FH1 first, as `port_car` does;

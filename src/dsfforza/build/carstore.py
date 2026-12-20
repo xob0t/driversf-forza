@@ -374,13 +374,6 @@ def image_name(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
-def _mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
 def _dirs(folder: Path) -> list[Path]:
     try:
         with os.scandir(folder) as it:
