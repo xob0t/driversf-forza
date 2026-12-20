@@ -3,8 +3,9 @@
 December 2026, confirmed-static. [UPVH](upvh.md) describes the format,
 [damage](damage.md) the transform stack and panel bindings, and
 [host-free](host-free.md) the broader plan. The writer lives in
-`formats/upvh_writer.py`. Only the offline survey and tests call it.
-The converter still selects and edits its donor.
+`formats/upvh_writer.py`. The converter still selects a donor.
+The optional independent-panel path uses the writer before lighting and
+geometry assignment.
 
 ## Reproduce
 
@@ -179,7 +180,7 @@ On `NIS_GTR_12`, `bumperFa` uses (16,18) and `headlightL` (13,15).
 These are independent checks on ambiguity in the lamp worker's examples.
 A successful binary round trip cannot establish a lamp's physical parent.
 
-## Before integration
+## Before integrating the marker experiments
 
 Run paired builds and damage tests in the VMs before changing conversion.
 Check exhaust smoke and backfire, emitter B, detachment on both sides,
@@ -189,3 +190,80 @@ serialization only. They do not establish runtime use of exporter words,
 the unidentified marker and attachment roles (#394), or panel playback.
 GR2 mesh ownership, animation playback and the type-17 planner remain
 separate work. No new game or converter behaviour is enabled here.
+
+## Independent panels (#823)
+
+The caller supplies one `damage.independent.PanelGroup` per rigid motion.
+Its section names come from the source mesh bindings, its pivot is in
+placed DSF vehicle metres, and the tracks are local to that pivot. The
+allocator does not infer movement from a name. Without a caller the
+normal converter stays on its original path. A fixed wing still gets
+the disabled range described in [UPVH](upvh.md#panel-animations).
+
+Call `dmg.bind_panels(groups, seed=seed)` just after creating the damage
+plan, before assigning even the first lamp triangle. On success use
+`skin = dmg.panel_skin(skin)` for the regular geometry calls, including
+the shadow pass. The full-only size probe needs the same allocation.
+On rejection the vehicle entries, the hierarchy, the assignment maps and
+shared retry caches retain their original values. A diagnostic goes to
+`damage.independent_panels.fallback`. A successful report gives the
+damage owner, moving pairs, hinges and full MODL part numbers.
+
+### Ownership and ordering (confirmed-static)
+
+* Require a unique slotted role 124 leaf under the chassis or boot,
+  with its own full MODL part, body, model index, donor surface and PDL
+  model. One rigid group reuses this part. Exclude it from proximity
+  votes so a fixed deck or rear glass cannot acquire the new motion.
+  Other groups need distinct parts. No two groups may claim a section.
+* For a multi-part assembly leave the spoiler body under its existing
+  parent. Each motion gets a child with a new full MODL UID, transform,
+  panel-data index and hinge. The record template is vanilla 160 record
+  55 under the bonnet (type 1, role 0, +10/+12 = 3/8, +2C = 0401,
+  no body or collision). Keep the opaque tail from the donor. That
+  record has 288 chase vertices at (18,20), none in full masks 4/8/16.
+  Maximum absolute differences between rest and s12 are 0.122, 0.244
+  and 0.977 mm in x/y/z. All 864 component differences fit
+  within a position step (1/4096 m) plus one s12 step at that value.
+  The rigid child writes the rest position in s12. The parent supplies
+  the body transform through the normal hierarchy stack. The aggregate
+  finest full surface
+  feeds the existing body and box adjustment. No duplicate PDL models.
+* Existing hinges keep their physics fields. New ones use the transverse
+  +X, zero limit and zero parameter of the speed hinges on 240 and 242.
+  Driver.exe 00876F20 dispatches by hinge. The source pivot must survive
+  the ordinary hub and damage box edits, so resolve by pair again after
+  mirror moves. Remove the superseded owner's kind 0/1 binding but keep
+  the old descriptors and keys. Other bindings retain their indices.
+* Insert children in preorder and shift later slots and models separately.
+  Rebind s9 bytes 0 and 1 in the full, exterior and interior buffers, then
+  read the donor fields again outside the retry cache. A slotless panel
+  keeps slot zero. Refuse changes to previously captured cockpit or hub
+  bindings. Reindex hinges and recompute pops, direct-child flags and PDL
+  offsets. Check every ancestor's +0C dword for traversal by 0088E310.
+  Never set bit 2 as a general traversal flag.
+* Limits come from the [shader](damage.md#the-vertex-shader-confirmed-static)
+  and [dispatcher](panel-playback.md). There are 32 transforms, 64 damage
+  entries and 32 hinge states. The last dispatchable descriptor is 254.
+  A capacity failure rejects the whole assembly before emitting geometry.
+
+### Roster replay
+
+With source planner `c9e30794` and allocation `a2c7f9f5`, read the original
+ZIPs for the 31 in-race wing declarations in the 721-car build at
+`9e7c2aa0`. Of 19 reversible speed circuits, four passed the source
+planner. All four allocations resolved their part UIDs and retained
+byte-identical body tables and PDL before geometric adjustment
+(`out/hierarchy/roster.json`). The other 717 cars get no new binding.
+
+| Source | LOD 1 before | New assignment |
+| --- | --- | --- |
+| POR_997Turbo_07 | 790 on chassis | (23,25), also used by its 124 and 92 triangles at LODs 3 and 4 |
+| MER_SL65AMG_09 | 566 on chassis | (21,24), including the former boot triangles at LODs 3 and 4 |
+| POR_BoxsterS_10 | 476 on spoiler | Same (22,24), new source track |
+| LEX_LFA_10 | 1,202 on boot | Piston (21,23), suspension (22,24), lower (23,25), blade (24,26) |
+
+The LFA's boot stays (19,21). Its spoiler (20,22) owns the assembly.
+Bumper (21,23) moves to (25,27) and retains its body and collision model.
+The new hierarchy has 24 hinges. The four-child case extends the stock
+example to multiple siblings with speed tracks and full LOD geometry.
