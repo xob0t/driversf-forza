@@ -1766,9 +1766,19 @@ async function runParallelPrewarm({
     };
     await Promise.allSettled(workers.map((w, idx) => runPrewarmSlot(w, idx)));
     if (Object.keys(mergedMeta).length > 0) {
-      await discovery.call("mergeOpfsMeta", { meta: mergedMeta }).catch(() => {});
-      state.opfsVersion++;
-      discovery.lastPrepareOpfsVersion = state.opfsVersion;
+      if (taskFirstErr) {
+        try {
+          await discovery.call("mergeOpfsMeta", { meta: mergedMeta });
+          state.opfsVersion++;
+          discovery.lastPrepareOpfsVersion = state.opfsVersion;
+        } catch {
+          // Best-effort commit of completed tasks before rethrowing taskFirstErr.
+        }
+      } else {
+        await discovery.call("mergeOpfsMeta", { meta: mergedMeta });
+        state.opfsVersion++;
+        discovery.lastPrepareOpfsVersion = state.opfsVersion;
+      }
     }
     if (taskFirstErr) throw taskFirstErr;
   }
@@ -2294,8 +2304,12 @@ async function startBuild() {
 
     // Pack any newly created damage-host/*.z entries into a single OPFS bundle for fast reloads.
     if (anyDamageHostSynced && discovery && !discovery.crashed && !discovery.terminated) {
-      await discovery.call("syncDamageHostBundle", {}).catch(() => {});
-      state.opfsVersion++;
+      try {
+        await discovery.call("syncDamageHostBundle", {});
+        state.opfsVersion++;
+      } catch (err) {
+        appendLog(`[cache] Warning: could not pack damage-host OPFS bundle (${err.message})`);
+      }
     }
 
     dom.btnCancelBuild.disabled = true;
