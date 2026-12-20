@@ -264,7 +264,7 @@ class Tree:
                 node.collision = models[used]
                 used += 1
         anim = data[h.offsets["anim"] : h.offsets["lights"]]
-        tracks = struct.unpack_from("<I", data, 0x2E)[0]
+        tracks = struct.unpack_from("<H", data, 0x2E)[0]
         if tracks * 80 != len(anim):
             raise ValueError("animation descriptor count disagrees with blob size")
         _check_order(nodes, tracks)
@@ -286,7 +286,8 @@ class Tree:
         if len(self.header) != upvh.HEADER_SIZE or self.header[:4] != b"AWHF":
             raise ValueError("invalid AWHF header")
         nodes = list(self.root.walk())
-        # One 16-byte descriptor and four 16-byte keys per track (#825).
+        # Stock tracks only. DSF counts 16-byte descriptors and keys
+        # independently (00890377, 00890386). See upvh.md, Panel animations.
         tracks, remainder = divmod(len(self.animation), 80)
         if remainder:
             raise ValueError("incomplete animation blob")
@@ -295,7 +296,7 @@ class Tree:
         header = bytearray(self.header)
         struct.pack_into("<I", header, 0x10, len(nodes))
         struct.pack_into("<H", header, 0x26, tracks * 4)
-        struct.pack_into("<I", header, 0x2E, tracks)
+        struct.pack_into("<H", header, 0x2E, tracks)
         tables = []
         for name, _ in upvh.TABLES:
             if name == "anim":

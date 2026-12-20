@@ -215,14 +215,13 @@ def _missing(tree, template, body, place, tips, sections):
     parents = _new_parents(tree, named, tips, sections)
     if isinstance(parents, str):
         return parents
-    expected = []
     for parent, tip in zip(parents, tips, strict=True):
-        value = _marker(tip)
-        parent.children.append(Node(template, {"markers": value}))
-        expected.append((parent.record.uid, value))
+        parent.children.append(Node(template, {"markers": _marker(tip)}))
+    positions = {n: i for i, n in enumerate(tree.root.walk())}
+    expected = [(positions[p], p.record.uid, _marker(t)) for p, t in zip(parents, tips, strict=True)]
     decoded = Tree.decode(tree.encode(reindex={"markers"}))
     actual = [
-        (p.record.uid, n.entries["markers"])
+        (p.record.index, p.record.uid, n.entries["markers"])
         for p in decoded.root.walk()
         for n in p.children
         if (n.record.type, n.record.role) == (3, 77)

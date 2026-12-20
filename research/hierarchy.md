@@ -69,9 +69,11 @@ which record actually uses that entry.
 - The three outer headlights of nested same-role pairs on 210 and 217
   have +0x18 = 1 where the hinge stack predicts zero. Preserve these
   imported exceptions. Never infer an extra pop for a new headlight.
-- Record +0x28/+0x29 selects a range of descriptors. Each descriptor
-  accounts for four 20-byte size units (16 bytes and four 16-byte keys,
-  PR #825 at `46a60a5e`). A detached range may leave unreferenced tracks.
+- Record +0x28/+0x29 selects a range of descriptors. DSF reads separate
+  u16 counts at +0x2E for descriptors and +0x26 for keys (00890377,
+  00890386). Both entries occupy 16 bytes. This writer supports the
+  stock layout of four keys per descriptor. A detached range may leave
+  unreferenced tracks.
   Preserve the entire blob and reject overlapping or out-of-range bindings.
   The measured build predates #825.
 - s9 bytes 0 and 1 index 32 transforms and 64 panel data entries. The
@@ -84,15 +86,19 @@ which record actually uses that entry.
   `forceOpenPanels` in `vm2-20261029-030631`. A door retaining bit 0
   without a part child crashed on the Devon in `vm1-20261029-024550`.
   Synthetic tests reject out-of-order indices and stale input, and move
-  a mirror off a hinged door to check the resulting bits and both pops.
+  a mirror off a hinged door to check the +0x0C bits and both pops.
+  The writer preserves +0x0E bit 0, including 120 stale flags on 65 ports.
+  Light integration must recompute this ancestor flag after moving lamps
+  (#829, #832).
   Moving past another slot still requires rebinding every affected vertex
   buffer (#269). The writer deliberately rejects that edit.
 
 ## Source replay
 
 The experiment rebuilds selected fields on a vanilla tree in memory and
-compares the resulting records with the independently built port. It does
-not make that intermediate tree driveable.
+compares them offline with ports built by the same conversion rules.
+This checks reproducibility. Physical placement and in-game behaviour
+still require independent verification.
 
 **Wheels.** Use the cached wheel mesh, `car_dims`, Data_Car tyre sizes and
 the donor's axle midpoint and mean hub height. Repeat the float32 hub write
@@ -145,7 +151,8 @@ including its opaque tail. No mode or inferred value fills those words.
    Resolve the pair in the finished UPVH, requiring one type-1 record
    with a body. Abort that car if any tip has no unique parent.
 3. Append one leaf per tip, reindex markers only, read back the result
-   and compare the multiset of parent MODL UIDs and marker payloads.
+   and compare the multiset of final parent preorder indices, MODL UIDs
+   and marker payloads.
    Temporary records never leave memory.
 
 This assembled **30 leaves on 17 cars**, 11 under role 38, ten under

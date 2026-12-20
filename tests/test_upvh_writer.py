@@ -97,6 +97,7 @@ class Writer(unittest.TestCase):
     def test_shared_parts_and_unbound_animation(self):
         tree = _tree()
         tree.animation = bytes(range(240))
+        tree.header = tree.header[:0x30] + b"XY" + tree.header[0x32:]
         body = tree.root.children[0]
         body.children.append(_node(1, 124, -1, 2, tracks=(1, 2)))
         for role in (27, 28):
@@ -108,6 +109,7 @@ class Writer(unittest.TestCase):
         self.assertEqual(h.records[-1].uid, b"1234abcd")
         self.assertEqual([r.raw[12] & 2 for r in h.records], [2, 2, 0, 0, 0, 0, 0, 0, 0])
         self.assertEqual(h.counts["anim"], 12)
+        self.assertEqual(data[0x2E:0x32], b"\x03\x00XY")
         self.assertEqual(h.records[6].raw[40:42], b"\x01\x02")
         self.assertEqual(b"".join(h.table("anim")), tree.animation)
         tree.animation = tree.animation[:160]
