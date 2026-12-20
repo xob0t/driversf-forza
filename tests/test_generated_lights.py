@@ -173,6 +173,38 @@ class GeneratedHierarchy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hide a marker"):
             gen.refresh_flags(bytes(data))
 
+    def test_inserted_exhaust_survives_light_reindex_and_flag_clear(self):
+        from dataclasses import replace
+
+        from dsfforza.formats.upvh_writer import Node, Tree
+
+        tree = Tree.decode(hierarchy())
+        chassis = tree.root.children[0]
+        boot = chassis.children[-1]
+        raw = bytearray(boot.record.raw)
+        struct.pack_into("<I", raw, 12, 0x10004)
+        boot.record = replace(boot.record, raw=bytes(raw))
+        marker = replace(boot.children[0].record, role=77)
+        row = struct.pack("<8f", 0, 0, -2, 1, 0, 0, 0, 1)
+        boot.children.append(Node(marker, {"markers": row}))
+        data = tree.encode(reindex={"markers"})
+        reverse, stop = lamp(lights.REVERSE), lamp(lights.BRAKE)
+        entries = gen.allocate(
+            make_plan([reverse, stop]), dict.fromkeys([reverse.key, stop.key], gen.identity(chassis.record))
+        )
+        for out in (gen.refresh_flags(data), gen.rebuild(data, entries)):
+            h = upvh.parse(out)
+            (leaf,) = [r for r in h.records if r.type == 3 and r.role == 77]
+            self.assertEqual(h.table("markers")[leaf.marker], row)
+            par = upvh.parents(h)
+            parent = h.records[par[leaf.index]]
+            self.assertEqual(gen.identity(parent), gen.identity(boot.record))
+            self.assertEqual(int.from_bytes(parent.raw[12:16], "little"), 4)
+            i = par[leaf.index]
+            while i is not None:
+                self.assertTrue(any(h.records[i].raw[12:16]))
+                i = par[i]
+
     def test_refresh_light_ancestors_in_both_directions(self):
         data = bytearray(hierarchy())
         # An unrelated high bit on every record, a stale flag on a marker
@@ -201,7 +233,7 @@ class GeneratedHierarchy(unittest.TestCase):
         self.assertEqual([r.type for r in h.records], [4, 1, 17, 17, 3, 1, 17, 3])
         self.assertEqual([r.marker for r in h.records if r.type == 3], [1, 0])
         self.assertEqual(h.records[5].raw[0x28:0x2A], b"\x00\x01")
-        self.assertEqual(b"".join(h.table("anim")), bytes(range(80)))
+        self.assertEqual(after[h.offsets["mirrors"] : h.offsets["lights"]], bytes(range(80)))
         self.assertEqual([struct.unpack_from("<I", e, 0x28)[0] for e in h.table("lights")], [2, 0, 1])
         self.assertEqual([e[0x30:] for e in h.table("lights")], [b"T" * 16] * 3)
         entries[0] = gen.Entry((b"wronguid", 38, 0, 0), entries[0].lamp)
