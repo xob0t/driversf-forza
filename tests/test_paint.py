@@ -98,17 +98,17 @@ class Albedo(unittest.TestCase):
 class ClearCoat(unittest.TestCase):
     def test_zero_pigment_has_no_broad_lobe_limit(self):
         black = (0.0, 0.0, 0.0)
-        base, edge, _, _, cap = paint._transmitted_finish(black, paint.FORZA_BODY)
+        base, edge, _, _, cap = paint._transmitted_finish(black, paint.FORZA_BODY, (0, 0, 0))
         self.assertEqual((base, edge), (black, black))
         self.assertEqual(cap, math.inf)
 
-    def test_diffuse_scales_match_palette_and_preserve_shape(self):
+    def test_diffuse_scales_match_scalar_budget_and_preserve_shape(self):
         colours = [BLACK, GREY, BLUE, WHITE]
         base = np.array([paint.swatch_albedo(c.rgb) for c in colours])
-        expected = [paint.shade(c)["g_vec3TintColour2"][:3] for c in colours]
+        expected = [paint._diffuse_scale(a, paint.diffuse_peak(a)) for a in base]
         scales = paint.diffuse_scales(base)
         self.assertEqual(scales.shape, (len(colours),))
-        np.testing.assert_allclose(base * scales[:, None], expected, rtol=1e-14)
+        np.testing.assert_allclose(scales, expected, rtol=1e-14)
         image = base.astype(np.float32).reshape(2, 2, 3)
         np.testing.assert_allclose(paint.diffuse_scales(image), scales.reshape(2, 2))
         with np.errstate(all="raise"):
@@ -123,16 +123,31 @@ class ClearCoat(unittest.TestCase):
             original = paint.swatch_albedo(colour.rgb)
             if colour.rgb == (222,) * 3:
                 # The uncoated peak clears bright-pass saturation but crosses
-                # Reinhard white with bloom. Only the common scale changes.
+                # Reinhard white with bloom. Preserve the neutral grade target.
                 self.assertLess(paint.diffuse_peak(original), 1 + paint.LA_REF + paint.BLOOM_THRESHOLD)
-                ratio = np.array(q["g_vec3TintColour2"][:3]) / original
-                self.assertLess(ratio[0], 1)
-                np.testing.assert_allclose(ratio, ratio[0])
+                bounded = np.array(q["g_vec3TintColour2"][:3])
+                self.assertLess(bounded.max(), max(original))
+                self.assertLess(np.ptp(paint.screen(paint.LIGHT_REF * bounded)), 1 / 255)
+                self.assertAlmostEqual(bounded.max(), paint.knee(bounded, bloom=True))
             else:
                 self.assertEqual(q["g_vec3TintColour2"][:3], original)
             np.testing.assert_allclose(q["g_vec3TintColour3"][:3], np.array(q["g_vec3TintColour2"][:3]) * 0.1)
             self.assertEqual(q["g_fresnelpower"], 5)
             self.assertAlmostEqual(q["g_fresnelbias"], (0.55 / 2.55) ** 2)
+
+    def test_clipped_pastels_solve_hue_through_the_grade(self):
+        # FER_360_99 pale blue and cream, MG_MGA_58 pastel green.
+        # A post-solve scale would move these off the swatch ray through
+        # the grade's shoulder. Compare in linear light before the coat.
+        for rgb in ((220, 231, 237), (226, 220, 207), (163, 237, 189)):
+            with self.subTest(rgb=rgb):
+                entry = paint.shade(paint.ForzaColour(1, rgb, False, ""))
+                a = np.array(entry["g_vec3TintColour2"][:3])
+                target = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
+                shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)))
+                self.assertLess(shown.max(), target.max())
+                np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
+                self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
 
     def test_transmission_uses_finish_parameters(self):
         body = {"FresnelIndex": 1.2, "FresnelScalar": 0.1}

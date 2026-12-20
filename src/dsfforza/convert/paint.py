@@ -379,7 +379,7 @@ def screen(hdr, la: float = LA_REF) -> np.ndarray:
     return encode_srgb(grade3d(tonemap(hdr, exposure(la))))
 
 
-def knee(a, la: float = LA_REF) -> float:
+def knee(a, la: float = LA_REF, *, bloom: bool = False) -> float:
     """Largest albedo peak before the sun-facing panel clips in the bright pass or grade."""
     a = np.asarray(a, np.float64)
     peak = float(a.max())
@@ -395,7 +395,14 @@ def knee(a, la: float = LA_REF) -> float:
     # The other branch clips sat(Y601 - (La + threshold)) before the bloom blur.
     # On light neutrals this reaches 1 before any grade coordinate does.
     bright = (1 + la + BLOOM_THRESHOLD) / float(hue @ REC601)
-    return min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
+    cap = min(1.0, min(x / exposure(la), bright) / LIGHT_SUN)
+    if bloom:
+        # Section 9. Evaluate the bound at unit peak for this hue. Both
+        # diffuse maxima are homogeneous, so the scale is a peak albedo.
+        peak601 = diffuse_peak(hue)
+        if peak601 > la + BLOOM_THRESHOLD:
+            cap = min(cap, float(_diffuse_scale(hue, peak601, la)))
+    return cap
 
 
 def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) -> np.ndarray:
@@ -413,7 +420,7 @@ def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) ->
 
 
 def albedo_for(
-    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True
+    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True, bloom: bool = False
 ) -> np.ndarray:
     """Solve for pre-coat albedo through exposure, Reinhard, grade and sRGB.
 
@@ -425,7 +432,7 @@ def albedo_for(
     t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
     black = grade_lut()[0, 0, 0] if relative else 0.0
     a = _solve(t_lin, light, la, iters, black)
-    cap = knee(a, la)
+    cap = knee(a, la, bloom=bloom)
     # _solve clamps channels to 1. At that bound we must still search for a dimmer
     # target, or clipped whites would bypass the hue-dependent cap.
     if a.max() < cap:
@@ -435,11 +442,14 @@ def albedo_for(
     for _ in range(14):
         k = (lo + hi) / 2
         b = _solve(t_lin * k, light, la, iters, black)
-        if b.max() < knee(b, la):
+        if b.max() < knee(b, la, bloom=bloom):
             lo, best = k, b
         else:
             hi = k
-    return best
+    # The last accepted hue lies just inside the knee. Use the analytic
+    # limit on that ray so adjacent clipped neutrals share the same peak
+    # irrespective of the bisection's final step.
+    return best * (knee(best, la, bloom=True) / best.max()) if bloom else best
 
 
 @functools.cache
@@ -616,7 +626,7 @@ def diffuse_peak(albedo, *, luma=REC601) -> float | np.ndarray:
     return mid + np.linalg.norm(sun[..., None] * _DSF_SUN_DIR + half[..., None] * _DSF_AMB_AXIS, axis=-1)
 
 
-def _diffuse_scale(base: np.ndarray, peak: float | np.ndarray) -> float | np.ndarray:
+def _diffuse_scale(base: np.ndarray, peak: float | np.ndarray, la: float = LA_REF) -> float | np.ndarray:
     """Keep a broad patch of pigment below Reinhard white after its own bloom.
 
     At scale s, below bright-pass saturation, alpha = 1 - onset / (s * Y601)
@@ -624,8 +634,8 @@ def _diffuse_scale(base: np.ndarray, peak: float | np.ndarray) -> float | np.nda
     - gain * onset / peak601) on the active branch. Both maxima bound the
     same normal independently. See paint-re.md section 9.
     """
-    onset = LA_REF + BLOOM_THRESHOLD
-    white = WHITE / exposure(LA_REF)
+    onset = la + BLOOM_THRESHOLD
+    white = WHITE / exposure(la)
     peak709 = diffuse_peak(base, luma=REC709)
     scale = (white / peak709 + BLOOM_GAIN * onset / peak) / (1 + BLOOM_GAIN)
     return np.minimum(1.0, np.minimum((1 + onset) / peak, scale))
@@ -643,7 +653,12 @@ def diffuse_scales(base: np.ndarray) -> np.ndarray:
     return result
 
 
-def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
+@functools.cache
+def _bounded_swatch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    return tuple(map(float, albedo_for(np.array(rgb) / 255, bloom=True)))
+
+
+def _transmitted_finish(albedo: tuple, body: dict, rgb: tuple[int, int, int]) -> tuple:
     """Encode Forza's Schlick transmission in the live tint and budget the
     broad lobe against the same unoccluded diffuse as the base (section 8)."""
     scalar, index = body["FresnelScalar"], body["FresnelIndex"]
@@ -652,13 +667,15 @@ def _transmitted_finish(albedo: tuple, body: dict) -> tuple:
     ceiling = 1 + LA_REF + BLOOM_THRESHOLD
     base = np.asarray(albedo)
     # Keep the section 8 broad-lobe budget on the original pigment. Both
-    # diffuse and broad sheen multiply the live tint, so scaling it preserves
-    # their ratio without spending the reduction on a stronger highlight.
+    # diffuse and broad sheen multiply the live tint. Changing the hue
+    # under the knee must not spend the reduction on a stronger highlight.
     # Like sheen_knee, zero pigment contributes no broad light at any intensity.
     y_spec = float((_DSF_SPEC_RGB * base) @ REC601)
     cap = max(0.0, ceiling - peak) / y_spec if y_spec > 0 else math.inf
-    if peak > LA_REF + BLOOM_THRESHOLD:
-        base = base * _diffuse_scale(base, peak)
+    if peak > LA_REF + BLOOM_THRESHOLD and _diffuse_scale(base, peak) < 1:
+        # Solve for a dimmer linear swatch through the grade. Applying a
+        # common scale after inversion exaggerates off-white colour casts.
+        base = np.asarray(_bounded_swatch(rgb))
     # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
     # and the decal shaders mix the two tints before lighting and broad sheen.
     return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
@@ -679,7 +696,7 @@ def shade(colour: ForzaColour) -> dict:
     scale = min(float(body.get("TwoToneScale", 0.0)), 1.0)
     coat = clear_coat(body)
     if single:
-        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body)
+        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body, tuple(colour.rgb))
     elif scale > 0 and "TwoToneColor" in body:
         swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)

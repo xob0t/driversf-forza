@@ -1240,27 +1240,34 @@ P > T        s = min(1, (T+1)/P, (W/(eQ) + G × T/P)/(1+G))
 
 Below onset the bloom term vanishes and Y709 ≤ Y601 × max(REC709 /
 REC601), so eY709 is already below W. The two scales meet continuously.
-Use the pre-coat pigment for this bound. Both the pigment and the broad
-lobe multiply the same live Schlick mix, so retain the original section 8
-intensity budget before scaling. This preserves the lobe-to-diffuse
-ratio. A smaller pigment does not buy back a stronger highlight.
+Apply the bound to the pre-coat pigment. For an over-limit swatch,
+evaluate it at unit peak for the current hue inside `paint.knee`.
+The two diffuse maxima are homogeneous. Their scale at unit peak
+therefore gives the largest allowed peak on this ray. Repeat section
+7's search for a dimmer linear swatch through the grade, checking
+each new hue against this limit. Use the exact peak on the last
+accepted ray. Multiplying the already inverted pigment instead would
+accentuate pastel casts as channels move off the grade's shoulder.
+Texture ink has no swatch target and uses the direct scale.
+
+Retain the section 8 intensity budget from the original pigment.
+Changing the pigment must not buy back a stronger highlight.
 The assumed panel, the choice to protect luminance and the reference
 La are conversion choices. No lighting or bloom is baked into the car.
 
 ### Matched ClearDay measurements (confirmed-runtime)
 
 VM1 `vm1-20261220-024403` (dump 20261220-024425) and
-`vm1-20261220-024654` (20261220-024721), in that order. These are
-the 00a5f014 build defaults, before #805. Run the same archive twice,
-restoring the original Tint2 and Tint3 MARPs in the first copy and
-checking both palettes against the independent six-car builds. The
-three cars in order are port 1 [3], vanilla 227 [5] and port 2 [0].
+`vm1-20261220-031257` (20261220-031312), in that order. Both use
+the 00a5f014 build defaults, before #805. Only the two paints' Tint2
+and Tint3 MARPs differ. Check the palettes against the independent
+six-car builds. The three cars in order are port 1 [3], vanilla 227 [5] and port 2 [0].
 Use `bloom=1`, 3,200 ms between completed dumps, 40 s start and 45
 dumps maximum. The harness uses 15 chase ticks, 12 deck ticks, then
 the next car. The deck camera on the first car is at
 (-819.28,80.78,1832.46) looking at (-819.29,78.67,1834.96) both times.
-The vanilla control changes lanes and the Evo moves 0.57 m, with the
-same car-relative deck cameras. Adaptation varies between runs.
+Adaptation varies between runs. The final dump series missed the
+vanilla deck view, so use the chase rectangle in both runs for 227.
 
 Use section 8's two hatch rectangles and [560,720) × [180,226)
 for the roofs in deck view. Entries are frame means, before → after.
@@ -1268,21 +1275,20 @@ Both Y columns are linear Rec. 601. The last is added light alone.
 
 | Surface | Frames | La | Bright alpha | Scene Y | Bloom Y |
 | --- | --- | --- | --- | --- | --- |
-| 370Z [3] chase hatch | 2334 → 2139 | .315 → .296 | .412 → .217 | 1.386 → 1.013 | 1.010 → .359 |
-| 370Z [3] deck hatch | 2537 → 2285 | .277 → .259 | .460 → .260 | 1.439 → 1.026 | 1.711 → .674 |
-| 370Z [3] roof | 2537 → 2285 | .277 → .259 | .443 → .238 | 1.398 → .997 | 1.666 → .625 |
-| Vanilla 227 [5] deck hatch | 3024 → 2552 | .284 → .260 | .117 → .142 | .889 → .888 | .259 → .315 |
-| Vanilla 227 [5] roof | 3024 → 2552 | .284 → .260 | .190 → .214 | .966 → .965 | .510 → .574 |
-| Evo VI [0] roof | 3330 → 2800 | .371 → .329 | .367 → .157 | 1.373 → .980 | 1.450 → .430 |
+| 370Z [3] chase hatch | 2334 → 3154 | .315 → .298 | .412 → .216 | 1.386 → 1.014 | 1.010 → .356 |
+| 370Z [3] deck hatch | 2537 → 3495 | .277 → .255 | .460 → .263 | 1.439 → 1.026 | 1.711 → .684 |
+| 370Z [3] roof | 2537 → 3495 | .277 → .255 | .443 → .242 | 1.398 → .997 | 1.666 → .636 |
+| Vanilla 227 [5] chase | 2857 → 3937 | .296 → .298 | .122 → .122 | .676 → .676 | .168 → .168 |
+| Evo VI [0] roof | 3330 → 4830 | .371 → .349 | .367 → .137 | 1.373 → .980 | 1.450 → .372 |
 
-The 370Z peak goes from 1.70 to 1.2074. Multiply section 8's
-diffuse alone by 1.2074/1.70 and retain its measured scene residual.
-That predicts 1.018 chase and 1.027 deck, within 0.006 of the captures.
-In deck view predicted final RGB with the captured blur is (236,235,232),
-measured (237,235,232). The badge and hatch seam regain contrast.
-The hatch still contributes more bloom than the vanilla car, even at
-nearly equal La. Its roof is closer. The stock spoiler, geometry and
-paint differ. The vanilla results serve only as a check.
+The 370Z peak goes from 1.70 to 1.2080. Multiply section 8's
+diffuse alone by 1.2080/1.70 and retain its measured scene residual.
+Ignoring the small hue change predicts 1.019 chase and 1.027 deck,
+within 0.006 of the captures. In deck view predicted final RGB with
+the captured blur is (237,235,231), measured (238,236,232).
+The seam and badge regain contrast. The hatch still contributes
+more chase bloom than vanilla at similar La. The stock spoiler,
+geometry and paint differ. Vanilla serves only as a check.
 
 ### Roster and controls
 
@@ -1300,21 +1306,32 @@ with no change of order. 646 selected entries on 475 cars change only
 Tint2 and Tint3, 135 at slot zero. By the survey's colour groups
 546 are white, 79 yellow and 21 green. This includes bright pastels.
 The reference panel without bloom gets dimmer. Median ΔE76 to the
-source swatch rises from 7.78 to 9.23, p90 from 31.26 to 31.46.
-Among changed entries the median goes from 7.43 to 12.13, and the
+source swatch rises from 7.78 to 9.03, p90 from 31.26 to 31.46.
+Among changed entries the median goes from 7.43 to 11.81, and the
 median L* difference between the reference and sun panels from 3.17
-to 4.39. MG_MGA_58 sequence 2 goes from #96e4ad to #82d996 against
-#a3edbd, the largest increase in swatch error. The diagnostics include
-neither reflected light nor glints.
+to 4.39. With uniform bloom on the projected-area reference pigment
+(`uniform_panel(LIGHT_REF * apparent(params))` followed by `screen`
+and rounding to bytes), median ΔE76 on changed entries rises from
+3.84 to 11.77, p90 from 6.62 to 15.52. Both diagnostics omit
+reflections and glints.
 
-370Z [3] gives P = 1.700 → 1.2074 and Q = 1.7240 → 1.2245 after
-scaling. The exposed uniform pre-coat bound is 8.734 → 5.000.
-Tint2 goes from (0.43340,0.51037,0.54661) to (0.30781,0.36249,0.38822).
-In the 190–255 neutral ramp with the section 8 unit environment at
-N.E = 1, 0.2 and 0.1, the largest absolute step in any channel after
-uniform bloom is 1.10 codes or less for solids and 0.72 for metallics.
-The facing metallic highlight can still get darker as the available
-broad-lobe budget falls.
+Of 9,880 same-car pairs with matching metallic flags, five newly
+reverse CIE L* order against the source. They are BMW_507_59 7/9,
+CHE_BelAir_57 5/6, PON_Firebird_68 6/10, SEA_IbizaCupra_09 9/10
+and VW_Beetle_04 7/11 (factory sequences). A separate diagnostic
+using Rec. 709 weighted sRGB bytes with source separation above three
+codes finds two new reversals, BMW_507_59 7/9 and LAM_Murcielago_05
+3/14. The earlier post-inversion scale gave eleven and nine respectively,
+including six Ferrari pairs now corrected. BUG_Veyron_09 4/6 fall
+from 34 to four codes of maximum channel separation. On a solid
+neutral ramp, inputs around 215 through 255 all display near (210,211,211).
+See #810 for reproduction and the remaining loss of separation.
+
+370Z [3] gives P = 1.700 → 1.2080 and Q = 1.7240 → 1.2240.
+Tint2 goes from (0.43340,0.51037,0.54661) to (0.31342,0.36138,0.38000).
+The exposed uniform pre-coat bound is 8.734 → 5.000 at La = 0.2.
+At La = 0.116, 0.15, 0.26 and 0.37 the revised values are 6.42,
+5.70, 4.40 and 3.69. A darker adaptation can still wash out the panel.
 
 ## Fitted-rule audit (updated for #414 and #733)
 
