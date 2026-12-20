@@ -1343,14 +1343,6 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
     return found, elements
 
 
-def _layer_tree(dash, element: int, view):
-    """An element and its subtree alone, RGBA at the render scale, over the view."""
-    from dsfforza.convert import dash_scene as ds
-
-    keep = _subtree(dash, element)
-    return np.asarray(ds.render(dash, RT_W * SCALE, keep=lambda i: i in keep, alpha=True, view=view))
-
-
 def _layer_cropped(dash, element: int, view, only=None):
     """Render one element layer tightly cropped to its non-empty alpha bounding box so
     we never allocate or scan full-screen 2560x1440x4 transparent buffers for small glyphs."""
@@ -1910,94 +1902,6 @@ def _insert_tjunctions(piece_list: list) -> list:
     return out_list
 
 
-def _slice_row_bands(
-    rem: list[list[tuple[float, float]]],
-    rows: dict,
-    front_safe: list[list],
-) -> tuple[dict, list[list[tuple[float, float]]]]:
-    """Slice convex polygons `rem` horizontally into active cell_run row bands."""
-    ty0 = min(pt[1] for poly in rem for pt in poly)
-    ty1 = max(pt[1] for poly in rem for pt in poly)
-    tx0 = min(pt[0] for poly in rem for pt in poly)
-    tx1 = max(pt[0] for poly in rem for pt in poly)
-    active = sorted(
-        rk
-        for rk in rows
-        if rk[1] > ty0 + 1e-9
-        and rk[0] < ty1 - 1e-9
-        and any(
-            r[1] > tx0 + 1e-9 and r[0] < tx1 - 1e-9 and not _rect_covered((r[0], r[1], rk[0], rk[1]), 0.0, front_safe)
-            for r in rows[rk]
-        )
-    )
-    if not active:
-        return {}, rem
-    ys = sorted({v for rk in active for v in rk})
-    bands: dict[tuple[float, float], list] = {}
-    cur = rem
-    rem_out: list = []
-    for yi, ycut in enumerate(ys):
-        below, above = [], []
-        for poly in cur:
-            p_ab, p_bl = _clip_halfplane(poly, 0.0, 1.0, -ycut)
-            if p_bl:
-                below.append(p_bl)
-            if p_ab:
-                above.append(p_ab)
-        if yi == 0:
-            rem_out.extend(below)
-        else:
-            bands[(ys[yi - 1], ycut)] = below
-        cur = above
-    rem_out.extend(cur)
-    return bands, rem_out
-
-
-def _cut_row_runs(
-    bands: dict,
-    rows: dict,
-    interior_runs: dict,
-    front_safe: list[list],
-    front_near: list[list],
-    cell_px: int,
-    k: int,
-    out_pieces: list,
-) -> list:
-    """Split horizontal bands vertically at each active cell_run; return remaining static polys."""
-    rem_out: list = []
-    for band_key, bpolys in bands.items():
-        if not bpolys:
-            continue
-        if band_key not in rows:
-            rem_out.extend(bpolys)
-            continue
-        int_set = interior_runs.get(band_key, set())
-        for rx0, rx1, u, v in sorted(rows[band_key]):
-            rect = (rx0, rx1, band_key[0], band_key[1])
-            if _rect_covered(rect, 0.0, front_safe):
-                continue
-            emit_here = (rx0, rx1) not in int_set and not _rect_covered(rect, float(cell_px), front_near)
-            next_b = []
-            for poly in bpolys:
-                px0 = min(pt[0] for pt in poly)
-                px1 = max(pt[0] for pt in poly)
-                if px1 <= rx0 + 1e-9 or px0 >= rx1 - 1e-9:
-                    next_b.append(poly)
-                    continue
-                r_part, l_part = _clip_halfplane(poly, 1.0, 0.0, -rx0)
-                if l_part:
-                    next_b.append(l_part)
-                if r_part:
-                    in_part, rr_part = _clip_halfplane(r_part, -1.0, 0.0, rx1)
-                    if rr_part:
-                        next_b.append(rr_part)
-                    if in_part and emit_here and abs(_poly_area(in_part)) > 1e-7:
-                        out_pieces.append((in_part, (k, RPM, (u, v))))
-            bpolys = next_b
-        rem_out.extend(bpolys)
-    return rem_out
-
-
 def _collect_planar_interior_runs(
     comp: dict,
     rows: dict,
@@ -2066,99 +1970,31 @@ def _oriented_fan(corners: list[tuple[float, float, float]], towards_eye: tuple[
     return tris
 
 
-def _cut_tri_overlays(
-    rem: list[list[tuple[float, float]]],
-    digs: list,
-    segs: list,
-    front_safe: list[list],
-    front_near: list[list],
-    cell_px: int,
-    k: int,
-    pieces: list,
-) -> list[list[tuple[float, float]]]:
-    """Cut digit/gear boxes and RPM segments out of one triangle's remaining static polys."""
-    for x0, x1, y0, y1, uvbox, slot in digs:
-        if _rect_covered((x0, x1, y0, y1), 0.0, front_safe):
-            continue
-        ins, rem = _split_by_convex(rem, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
-        for g in ins:
-            pieces.append((g, (k, slot, ((x0, x1, y0, y1), uvbox))))
-    for scuts, u, v in segs:
-        for sc in scuts:
-            if abs(_poly_area(sc)) < 1e-7:
-                continue
-            rect = (min(p[0] for p in sc), max(p[0] for p in sc), min(p[1] for p in sc), max(p[1] for p in sc))
-            if _rect_covered(rect, 0.0, front_safe):
-                continue
-            ins, rem = _split_by_convex(rem, sc)
-            if not _rect_covered(rect, float(cell_px), front_near):
-                for g in ins:
-                    pieces.append((g, (k, RPM, (u, v))))
-    return rem
-
-
-def _clip_y(
-    poly: list[tuple[float, float]], ycut: float
+def _clip_axis(
+    poly: list[tuple[float, float]], axis: int, cut: float
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """Fast specialized `_clip_halfplane(poly, 0.0, 1.0, -ycut)`: returns (above, below)."""
+    """Split on x (axis 0) or y (axis 1), keeping the positive side first.
+    As in _clip_halfplane, order endpoints so adjacent edges split identically."""
     eps = 1e-9
-    y_lo = y_hi = poly[0][1]
-    for _, y in poly[1:]:
-        if y < y_lo:
-            y_lo = y
-        elif y > y_hi:
-            y_hi = y
-    if y_lo >= ycut - eps:
+    lo = hi = poly[0][axis]
+    for point in poly[1:]:
+        value = point[axis]
+        if value < lo:
+            lo = value
+        elif value > hi:
+            hi = value
+    if lo >= cut - eps:
         return poly, []
-    if y_hi <= ycut + eps:
+    if hi <= cut + eps:
         return [], poly
     n = len(poly)
     pos: list[tuple[float, float]] = []
     neg: list[tuple[float, float]] = []
     for i in range(n):
         p0 = poly[i]
-        v0 = p0[1] - ycut
+        v0 = p0[axis] - cut
         p1 = poly[i + 1 if i + 1 < n else 0]
-        v1 = p1[1] - ycut
-        if v0 >= -eps:
-            pos.append(p0)
-        if v0 <= eps:
-            neg.append(p0)
-        if (v0 > eps and v1 < -eps) or (v0 < -eps and v1 > eps):
-            if p0 <= p1:
-                t = v0 / (v0 - v1)
-                mid = (p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]))
-            else:
-                t = v1 / (v1 - v0)
-                mid = (p1[0] + t * (p0[0] - p1[0]), p1[1] + t * (p0[1] - p1[1]))
-            pos.append(mid)
-            neg.append(mid)
-    return _clean_poly(pos), _clean_poly(neg)
-
-
-def _clip_x(
-    poly: list[tuple[float, float]], xcut: float
-) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """Fast specialized `_clip_halfplane(poly, 1.0, 0.0, -xcut)`: returns (right, left)."""
-    eps = 1e-9
-    x_lo = x_hi = poly[0][0]
-    for x, _ in poly[1:]:
-        if x < x_lo:
-            x_lo = x
-        elif x > x_hi:
-            x_hi = x
-    if x_lo >= xcut - eps:
-        return poly, []
-    if x_hi <= xcut + eps:
-        return [], poly
-    n = len(poly)
-    pos: list[tuple[float, float]] = []
-    neg: list[tuple[float, float]] = []
-    for i in range(n):
-        p0 = poly[i]
-        v0 = p0[0] - xcut
-        p1 = poly[i + 1 if i + 1 < n else 0]
-        v1 = p1[0] - xcut
+        v1 = p1[axis] - cut
         if v0 >= -eps:
             pos.append(p0)
         if v0 <= eps:
@@ -2203,7 +2039,7 @@ def _slice_row_bands_prepared(
             elif py1 <= ycut + 1e-9:
                 below.append(poly)
             else:
-                p_ab, p_bl = _clip_y(poly, ycut)
+                p_ab, p_bl = _clip_axis(poly, 1, ycut)
                 if p_bl:
                     below.append(p_bl)
                 if p_ab:
@@ -2245,11 +2081,11 @@ def _cut_row_runs_prepared(
                 if px1 <= rx0 + 1e-9 or px0 >= rx1 - 1e-9:
                     next_b.append((poly, px0, px1))
                     continue
-                r_part, l_part = _clip_x(poly, rx0)
+                r_part, l_part = _clip_axis(poly, 0, rx0)
                 if l_part:
                     next_b.append((l_part, px0, rx0))
                 if r_part:
-                    rr_part, in_part = _clip_x(r_part, rx1)
+                    rr_part, in_part = _clip_axis(r_part, 0, rx1)
                     if rr_part:
                         next_b.append((rr_part, rx1, px1))
                     if in_part and emit_here and abs(_poly_area(in_part)) > 1e-7:

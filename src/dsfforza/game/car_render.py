@@ -477,19 +477,6 @@ def _shared(archive: Path, stream, entries) -> tuple[dict, dict, dict, dict]:
         return _SHARED[key]
 
 
-def _elements(vb) -> dict:
-    from dsfforza.formats import vehicle_mesh as vm
-
-    raw = np.frombuffer(vb.data, np.uint8)[: vb.count * vb.stride].reshape(vb.count, vb.stride)
-    out = {}
-    for e in vb.elements:
-        fmt, size = vm.COMPONENT_TYPES[e.type]
-        dtype = {"h": "<i2", "B": "u1", "e": "<f2"}[fmt]
-        block = np.ascontiguousarray(raw[:, e.offset : e.offset + e.components * size])
-        out.setdefault(e.semantic, block.view(dtype).reshape(vb.count, e.components).astype(np.float32))
-    return out
-
-
 def _decode_normals(packed: np.ndarray) -> np.ndarray:
     polar = (packed[:, 0] - 128) / 127 * math.pi
     azimuth = (packed[:, 1] - 128) / 128 * math.pi
@@ -867,11 +854,6 @@ PAINT_SPECULAR_POWER = 1500.0
 PAINT_FRESNEL_MIN, PAINT_FRESNEL_BIAS = 0.025, -0.5
 PAINT_ENV_MULTIPLIER = 3.0
 PAINT_SPEC_MASK = 0.565
-
-
-def _marp_floats(stream, maco) -> dict[str, float]:
-    """A MACO's float parameters (type 1; the first pass that has each)."""
-    return _marp_params(stream, maco)[0]
 
 
 def _marp_params(

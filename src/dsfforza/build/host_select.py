@@ -1,12 +1,9 @@
 """Pick the vanilla DSF vehicle a ported Forza car is built on (port_car --host auto).
 
-A ported car is a clone of one vanilla vehicle (the host) with the Forza body
-put in. Everything the converter doesn't rebuild stays the host's: the engine
-sound (NONR/VSRT, a Wwise bank per vehicle), the hierarchy (UPVH: parts,
-doors, collision, damage, lights), the VO3D base that src/dsfforza/build/handling.py
-rescales (steering, assists, tyre curves, cameras), the paint sets (SPSR) and
-the VSCT record. So the closer the host, the more the port behaves like a
-first-party car. See research/hosts.md.
+The host supplies the hierarchy, handling base and VSCT record. Conversion
+adapts its parts, hinges, collision and lights, and normally replaces the
+paint and engine recordings. The host also provides fallback sound and
+cockpit data. See research/hosts.md and research/host-free.md.
 
 Ranking, per vanilla host (scores add up; reasons are printed):
 
@@ -1234,6 +1231,11 @@ def _side_parts_paint_areas(all_pos, all_tri_v, all_paint, tri_comp, n_comps: in
 
 
 def _side_parts_sections(sections, mid_z: float, sign: float) -> tuple[list, list]:
+    """The `body` section's pieces on the carbin's left side (finest LOD past 0), as
+    triangles joined through shared vertices (damage.part_components): panels, side-facing
+    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); and door handles, small pieces
+    (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more) at the side, as their
+    centre (z, y). z from the wheelbase midpoint backwards."""
     import numpy as np
 
     body = next((s for s in sections if s.name == "body"), None)
@@ -1282,15 +1284,6 @@ def _side_parts_sections(sections, mid_z: float, sign: float) -> tuple[list, lis
         if comp_side[c] >= 0.12 and comp_side[c] >= 0.5 * comp_total[c]:
             panels.append((z0, z1, y0, y1))
     return sorted(panels), handles
-
-
-def _side_parts(car, dims, sign: float) -> tuple[list, list]:
-    """The `body` section's pieces on the carbin's left side (finest LOD past 0), as
-    triangles joined through shared vertices (damage.part_components): panels, side-facing
-    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); and door handles, small pieces
-    (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more) at the side, as their
-    centre (z, y). z from the wheelbase midpoint backwards."""
-    return _side_parts_sections(car.sections, dims.mid_z, sign)
 
 
 # --- scoring ------------------------------------------------------------------------

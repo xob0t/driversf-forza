@@ -1512,15 +1512,6 @@ def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a):
     return ("sparse", (ly + my0).astype(np.int32), (lx + mx0).astype(np.int32), rgb_val, cov_val)
 
 
-def _raster_mesh_batch(tri_arr, px, py, uv, bounds, tex, col3, op_a):
-    """Batch-rasterize all front triangles of a mesh, sampling `tex` once on surviving fragments."""
-    dedup = _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, need_uv=tex is not None)
-    if not dedup:
-        return ()
-    ly, lx, u, v, mx0, my0 = dedup
-    return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a)
-
-
 def _rasterize_curves_batch(cov: np.ndarray, pts_c: np.ndarray, uv_c: np.ndarray, *, sign: int = 1) -> None:
     """Vectorized Loop-Blinn curve triangle rasterization into `cov` (FM4 Xenos vfont PS
     0x82215f00 / 0x822166c8: inside where (u*u - v) * sign <= 0)."""

@@ -507,48 +507,10 @@ def is_forza_emitter(technique: str, *, fm4: bool = False) -> bool:
 
 
 def parse_forza_lamp_settings(car_dir: Path) -> dict[str, dict[str, object]]:
-    """Leniently parse all float and float4 params per technique from ShaderSettings.xml.
-
-    Accepts RGB tags with or without an `a` attribute (e.g. DOD_ViperSRT10ACRX_12
-    TailLightColor) and lower-cases technique and parameter keys. Float4 values are
-    returned as raw authored XML tuples; `forza_lamp_spec` linearises RGB on upload.
-    """
+    """Read raw float4s. The reference shader linearises RGB on upload."""
     from dsfforza.convert import forza_materials as fm
 
-    car_dir = Path(car_dir)
-    if not car_dir.is_dir():
-        return {}
-    path = next((p for p in car_dir.iterdir() if p.name.lower() == "shadersettings.xml"), None)
-    if path is None:
-        return {}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    out: dict[str, dict[str, object]] = {}
-    stack: list[str] = []
-    for m in fm._SETTINGS_TOKEN.finditer(text):
-        if m.group(0).startswith("<!--"):
-            continue
-        close, name, attrs, selfclose = m.groups()
-        if close:
-            if stack and stack[-1].lower() == name.lower():
-                stack.pop()
-            continue
-        values = dict(fm._SETTINGS_ATTR.findall(attrs))
-        if not (selfclose or values):
-            stack.append(name)
-            continue
-        if len(stack) < 2:
-            continue
-        try:
-            if "value" in values:
-                val: object = float(values["value"])
-            elif "r" in values:
-                val = tuple(float(values.get(c, 0.0)) for c in "rgba")
-            else:
-                continue
-        except (KeyError, ValueError):
-            continue
-        out.setdefault(stack[-1].lower(), {})[name.lower()] = val
-    return out
+    return fm.parse_lamp_settings(car_dir)
 
 
 def forza_lamp_spec(

@@ -562,10 +562,6 @@ def _read_chunk(
     return Chunk(base, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
 
 
-def _align(value: int, alignment: int) -> int:
-    return -(-value // alignment) * alignment
-
-
 def _layout_size(entries: list[Entry]) -> int:
     """Fast total_size computation for a CHNK without building offset/size lists."""
     position = _HEADER_SIZE + _ENTRY_SIZE * len(entries)

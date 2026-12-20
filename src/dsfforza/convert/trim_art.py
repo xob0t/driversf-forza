@@ -369,38 +369,6 @@ def _need_mask(h: int, w: int, px, py):
     return need
 
 
-def _probe_depth_at(ix, iy, depth_src, depth_sign: float, h: int, w: int, px, py, need=None):
-    """Depth buffer evaluated at (py, px) with 3x3 hole fill, scattering only points in
-    the 3x3 neighbourhood of probe pixels."""
-    import numpy as np
-
-    if need is None:
-        need = _need_mask(h, w, px, py)
-    flat = iy * np.int32(w)
-    flat += ix
-    keep = need.reshape(-1)[flat]
-    buffer = np.full(w * h, np.inf)
-    if keep.any():
-        d_keep = depth_src[keep]
-        if depth_sign < 0.0:
-            d_keep = -d_keep
-        np.minimum.at(buffer, flat[keep], d_keep)
-    buffer = buffer.reshape(h, w)
-    b = buffer[py, px]
-    holes = np.isinf(b)
-    if holes.any():
-        hy, hx = py[holes], px[holes]
-        near = np.full(len(hy), np.inf)
-        for dy in (-1, 0, 1):
-            ny = np.clip(hy + dy, 0, h - 1)
-            for dx in (-1, 0, 1):
-                nx = np.clip(hx + dx, 0, w - 1)
-                np.minimum(near, buffer[ny, nx], out=near)
-        b = b.copy()
-        b[holes] = near
-    return b
-
-
 def _ordered_views():
     import numpy as np
 
@@ -828,29 +796,6 @@ def _pad_occ_view_for_extra(
         padded[:h, :w] = occ_buf
         return padded, x0, x1, y0, y1, nw, nh
     return occ_buf, x0, x1, y0, y1, w, h
-
-
-def _try_cached_occ_view_with_extra(
-    occ_entry, vi: int, view_axes, axis_vecs, inv_px: float, ep_x0: float, ep_x1: float, ep_y0: float, ep_y1: float
-):
-    if occ_entry is None:
-        return None
-    cached_view = occ_entry["views"].get(vi)
-    if cached_view is not None:
-        occ_buf, x0, x1, y0, y1, w, h = cached_view
-        if ep_x0 >= x0 and ep_y0 >= y0:
-            return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
-        return None
-    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
-    (_di, _sd), (ri, sr), (ui, su) = view_axes[vi]
-    rx_min, rx_max = ax_minmax[ri]
-    uy_min, uy_max = ax_minmax[ui]
-    ox0 = rx_min if sr > 0.0 else -rx_max
-    oy0 = uy_min if su > 0.0 else -uy_max
-    if ep_x0 >= ox0 and ep_y0 >= oy0:
-        occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
-        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
-    return None
 
 
 def _is_dynamic_section(name: str) -> bool:

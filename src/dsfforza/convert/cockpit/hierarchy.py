@@ -514,12 +514,6 @@ def _outer_roof_ys(pts_xz, min_y: float, tris):
     return out
 
 
-def _outer_roof_y(px: float, pz: float, min_y: float, tris) -> float | None:
-    """Single-point wrapper over _outer_roof_ys."""
-    val = float(_outer_roof_ys([(px, pz)], min_y, tris)[0])
-    return val if math.isfinite(val) else None
-
-
 def roof_drop(seat, seat_quat, roof_tris, rig: int | str | OccupantRig | None = None) -> tuple[float, float | None]:
     """How far (m) `seat` must drop vertically so every vertex of John Tanner's posed
     head upper convex hull (`occupant_rig(rig).crown_hull`, index 0 = peak `r.crown`)

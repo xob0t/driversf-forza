@@ -186,13 +186,6 @@ def _box(a: np.ndarray, r: int) -> np.ndarray:
     return (c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / (k * k)
 
 
-def _dilate(m: np.ndarray, it: int = 1) -> np.ndarray:
-    for _ in range(it):
-        p = np.pad(m, 1)
-        m = p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-    return m
-
-
 def _luma(img: np.ndarray) -> np.ndarray:
     f = img.astype(np.float64) / 255
     return 0.2126 * f[..., 0] + 0.7152 * f[..., 1] + 0.0722 * f[..., 2]

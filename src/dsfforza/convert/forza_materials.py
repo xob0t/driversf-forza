@@ -544,13 +544,15 @@ def wheel_shader_settings(car_dir: Path) -> dict[str, dict[str, float]]:
     return out
 
 
+def _settings_text(car_dir: Path) -> str:
+    path = next((p for p in Path(car_dir).iterdir() if p.name.lower() == "shadersettings.xml"), None)
+    return path.read_text(encoding="utf-8", errors="replace") if path else ""
+
+
 def shader_settings(car_dir: Path, *, colours=False) -> dict[str, dict[str, float]]:
     """The car's ShaderSettings.xml as {technique (lower case): {parameter: value}}
     (parse_shader_settings). {} without the file."""
-    path = next((p for p in Path(car_dir).iterdir() if p.name.lower() == "shadersettings.xml"), None)
-    if path is None:
-        return {}
-    return parse_shader_settings(path.read_text(encoding="utf-8", errors="replace"), colours=colours)
+    return parse_shader_settings(_settings_text(car_dir), colours=colours)
 
 
 SCALAR_COLOURS = {"SpecularColor"}  # colour parameters parse_shader_settings keeps (RGB mean)
@@ -568,12 +570,9 @@ def _rgb_settings(out, technique, name, values):
             out.setdefault(technique, {})[name + "." + channel] = value
 
 
-def parse_shader_settings(text: str, *, colours=False) -> dict[str, dict[str, float]]:
-    """A ShaderSettings XML (a car's, or the shared Normal.xml) as {technique (lower
-    case): {parameter: value}}: scalar `value` parameters, and SpecularColor as the mean
-    of its RGB (colours=True also keeps individual RGB components). Read leniently: a few cars' files don't nest their tags
-    properly (`<badge>...</BADGE>`, a stray close tag), which Forza's reader takes."""
-    out: dict[str, dict[str, float]] = {}
+def _shader_parameters(text: str):
+    """Yield technique, parameter and attributes, tolerating mismatched case and stray
+    close tags in ShaderSettings.xml as Forza does. Preserve parameter spelling."""
     stack: list[str] = []
     for m in _SETTINGS_TOKEN.finditer(text):
         if m.group(0).startswith("<!--"):
@@ -585,24 +584,55 @@ def parse_shader_settings(text: str, *, colours=False) -> dict[str, dict[str, fl
             continue
         values = dict(_SETTINGS_ATTR.findall(attrs))
         if selfclose or values:
-            if len(stack) >= 2 and (colours or (name == "TintColor" and stack[-1].startswith("wheel_emblem"))):
-                _rgb_settings(out, stack[-1], name, values)
-            if len(stack) >= 2 and name in SCALAR_COLOURS and all(c in values for c in "rgb"):
-                try:
-                    value = sum(float(values[c]) for c in "rgb") / 3
-                except ValueError:
-                    continue
-                if math.isfinite(value):
-                    out.setdefault(stack[-1], {})[name] = value
-            elif len(stack) >= 2 and "value" in values:  # <ShaderSettings><technique><Param value=.../>
-                try:
-                    value = float(values["value"])
-                except ValueError:
-                    continue
-                if math.isfinite(value):
-                    out.setdefault(stack[-1], {})[name] = value
+            if len(stack) >= 2:
+                yield stack[-1], name, values
+        else:
+            stack.append(name.lower())
+
+
+def parse_shader_settings(text: str, *, colours=False) -> dict[str, dict[str, float]]:
+    """A ShaderSettings XML (a car's, or the shared Normal.xml) as {technique (lower
+    case): {parameter: value}}: scalar `value` parameters, and SpecularColor as the mean
+    of its RGB (colours=True also keeps individual RGB components)."""
+    out: dict[str, dict[str, float]] = {}
+    for technique, name, values in _shader_parameters(text):
+        if colours or (name == "TintColor" and technique.startswith("wheel_emblem")):
+            _rgb_settings(out, technique, name, values)
+        try:
+            if name in SCALAR_COLOURS and all(c in values for c in "rgb"):
+                value = sum(float(values[c]) for c in "rgb") / 3
+            elif "value" in values:
+                value = float(values["value"])
+            else:
+                continue
+        except ValueError:
             continue
-        stack.append(name.lower())
+        if math.isfinite(value):
+            out.setdefault(technique, {})[name] = value
+    return out
+
+
+def parse_lamp_settings(car_dir: Path) -> dict[str, dict[str, object]]:
+    """Leniently parse all float and float4 params per technique from ShaderSettings.xml.
+
+    Keys (both technique and parameter names) are stored lower-cased so typos like
+    ``GlassCOlor`` (2 roster cars) resolve cleanly alongside standard spellings.
+    """
+    car_dir = Path(car_dir)
+    if not car_dir.is_dir():
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for technique, name, values in _shader_parameters(_settings_text(car_dir)):
+        try:
+            if "value" in values:
+                val: object = float(values["value"])
+            elif "r" in values:
+                val = tuple(float(values.get(c, 0.0)) for c in "rgba")
+            else:
+                continue
+        except ValueError:
+            continue
+        out.setdefault(technique, {})[name.lower()] = val
     return out
 
 
