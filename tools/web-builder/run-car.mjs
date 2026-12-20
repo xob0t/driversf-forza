@@ -133,7 +133,7 @@ const py = await loadPyodide({
 });
 const bootSeconds = (performance.now() - started) / 1000;
 const heapAfterBoot = py._module.HEAPU8.byteLength;
-await py.loadPackage(["numpy", "pillow", "threadpoolctl"], { messageCallback: (m) => log.write(m + "\n") });
+await py.loadPackage(["numpy", "pillow"], { messageCallback: (m) => log.write(m + "\n") });
 const packagesSeconds = (performance.now() - started) / 1000 - bootSeconds;
 const heapAfterPackages = py._module.HEAPU8.byteLength;
 

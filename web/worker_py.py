@@ -28,10 +28,12 @@ import json
 import os
 import shlex
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import traceback
+import types
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,59 @@ from typing import Any
 _REPO_SRC = Path("/repo/src")
 if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
     sys.path.insert(0, str(_REPO_SRC))
+
+
+class _NoOpThreadpoolLimits:
+    """Pure-Python no-op stand-in for `threadpoolctl.threadpool_limits` in single-threaded WASM."""
+
+    def __init__(self, limits: Any = None, user_api: Any = None) -> None:
+        self.limits = limits
+        self.user_api = user_api
+
+    def __enter__(self) -> _NoOpThreadpoolLimits:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+    def restore_original_limits(self) -> None:
+        return None
+
+    def unregister(self) -> None:
+        return None
+
+
+class _NoOpThreadpoolController:
+    """Pure-Python no-op stand-in for `threadpoolctl.ThreadpoolController`."""
+
+    def info(self) -> list[dict[str, Any]]:
+        return []
+
+    def limit(self, *, limits: Any = None, user_api: Any = None) -> _NoOpThreadpoolLimits:
+        return _NoOpThreadpoolLimits(limits=limits, user_api=user_api)
+
+
+def install_threadpoolctl_stub(*, force: bool = False) -> bool:
+    """Register a no-op `threadpoolctl` module in `sys.modules` (single-threaded WASM needs no BLAS limiter)."""
+    if not force and "threadpoolctl" in sys.modules:
+        return False
+    if not force:
+        try:
+            import threadpoolctl  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            return False
+    mod = types.ModuleType("threadpoolctl")
+    mod.threadpool_limits = _NoOpThreadpoolLimits  # type: ignore[attr-defined]
+    mod.threadpool_info = list  # type: ignore[attr-defined]
+    mod.ThreadpoolController = _NoOpThreadpoolController  # type: ignore[attr-defined]
+    sys.modules["threadpoolctl"] = mod
+    return True
+
+
+if sys.platform == "emscripten":
+    install_threadpoolctl_stub()
 
 
 # --- WASM / Pyodide bridges -----------------------------------------------------------------
@@ -142,8 +197,12 @@ def configure_runtime(game_dir: str | Path, cache_dir: str | Path | None = None)
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     if cache_dir is not None:
-        os.environ["DSFFORZA_GLASS_DONOR_CACHE"] = str(Path(cache_dir) / "glass-donors")
+        glass_dir = str(Path(cache_dir) / "glass-donors")
+        os.environ["DSFF_GLASS_DONOR_CACHE"] = glass_dir
+        os.environ["DSFFORZA_GLASS_DONOR_CACHE"] = glass_dir
+        os.environ["DSFF_DAMAGE_CACHE"] = str(Path(cache_dir) / "damage-host")
     if sys.platform == "emscripten":
+        install_threadpoolctl_stub()
         _disable_host_priority()
 
     xma_ok = install_xma_decoder()
@@ -222,6 +281,9 @@ def _with_dlc_packages(packages: list[Any]):
         fm4_dlc.packages = orig
 
 
+CAR_TEXTS_CACHE_FILE = "car-texts.json"
+
+
 def _path_stamp(path: Path) -> tuple[str, int, int] | None:
     """Cache stamp `(path, size, mtime_ns)` for a file, or None when absent."""
     try:
@@ -229,6 +291,65 @@ def _path_stamp(path: Path) -> tuple[str, int, int] | None:
     except OSError:
         return None
     return (str(path), st.st_size, st.st_mtime_ns)
+
+
+def _ui_cache_key(isos: list[Path]) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Deterministic stamp key for `(isos, fm4_dlc.packages())`."""
+    from dsfforza.build import fm4_dlc
+
+    pkgs = fm4_dlc.packages()
+    return (
+        tuple(_path_stamp(p) for p in isos),
+        tuple(_path_stamp(Path(getattr(p, "path", p))) for p in pkgs),
+    )
+
+
+def _ui_key_to_json(ui_key: tuple[tuple[Any, ...], tuple[Any, ...]]) -> list[list[list[Any] | None]]:
+    return [[list(item) if item is not None else None for item in group] for group in ui_key]
+
+
+def _save_car_texts_cache(
+    cache_dir: Path,
+    ui_key: tuple[tuple[Any, ...], tuple[Any, ...]],
+    texts_map: dict[tuple[str, str], dict[str, Any]],
+) -> None:
+    """Persist resolved `car_texts` in `cache_dir/car-texts.json` so build workers skip reopening SQLite/.str."""
+    from dsfforza.build import _fs
+
+    payload = {
+        "version": 1,
+        "ui_key": _ui_key_to_json(ui_key),
+        "texts": {f"{game}\0{media}": val for (game, media), val in texts_map.items()},
+    }
+    target = Path(cache_dir) / CAR_TEXTS_CACHE_FILE
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _fs.write_atomic(target, json.dumps(payload, ensure_ascii=False).encode("utf-8"), keep_if_locked=True)
+
+
+def _load_car_texts_cache(
+    cache_dir: Path | None,
+    ui_key: tuple[tuple[Any, ...], tuple[Any, ...]],
+) -> dict[tuple[str, str], dict[str, Any]] | None:
+    """Load `cache_dir/car-texts.json` when its `ui_key` matches the currently mounted Forza sources."""
+    if cache_dir is None:
+        return None
+    target = Path(cache_dir) / CAR_TEXTS_CACHE_FILE
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != 1 or raw.get("ui_key") != _ui_key_to_json(ui_key):
+        return None
+    entries = raw.get("texts")
+    if not isinstance(entries, dict):
+        return None
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for k, val in entries.items():
+        if isinstance(k, str) and "\0" in k and isinstance(val, dict):
+            game, media = k.split("\0", 1)
+            out[(game, media)] = val
+    return out
 
 
 class _RenderAssetsCache:
@@ -306,14 +427,9 @@ class _RenderAssetsCache:
         return self.template
 
     def get_ui(self, isos: list[Path]) -> tuple[Any, Any]:
-        from dsfforza.build import fm4_dlc
         from dsfforza.game import gui_assets
 
-        pkgs = fm4_dlc.packages()
-        key = (
-            tuple(_path_stamp(p) for p in isos),
-            tuple(_path_stamp(Path(getattr(p, "path", p))) for p in pkgs),
-        )
+        key = _ui_cache_key(isos)
         if self.ui is None or self.ui_key != key:
             if self.ui is not None:
                 with contextlib.suppress(Exception):  # noqa: BLE001
@@ -375,13 +491,41 @@ class _RenderAssetsCache:
             self.fonts_key = key
         return self.fonts
 
-    def get_car_text(self, entry: dict[str, Any], isos: list[Path], ui_key: Any) -> dict[str, Any]:
+    def seed_car_texts(
+        self,
+        entries: list[dict[str, Any]],
+        texts: dict[str, dict[str, Any]],
+        ui_key: Any,
+        cache_dir: Path | None = None,
+    ) -> None:
+        if self.texts_key != ui_key:
+            self.texts.clear()
+            self.texts_key = ui_key
+        for entry in entries:
+            media = str(entry["media"])
+            info = texts.get(media)
+            if isinstance(info, dict):
+                self.texts[(str(entry.get("game", "")).upper(), media)] = dict(info)
+        if cache_dir is not None and self.texts:
+            _save_car_texts_cache(cache_dir, ui_key, self.texts)
+
+    def get_car_text(
+        self,
+        entry: dict[str, Any],
+        isos: list[Path],
+        ui_key: Any,
+        *,
+        cache_dir: Path | None = None,
+    ) -> dict[str, Any]:
         from dsfforza.game import gui_assets
 
         if self.texts_key != ui_key:
             self.texts.clear()
             self.texts_key = ui_key
-        tkey = (str(entry.get("game", "")), str(entry["media"]))
+            loaded = _load_car_texts_cache(cache_dir, ui_key)
+            if loaded:
+                self.texts.update(loaded)
+        tkey = (str(entry.get("game", "")).upper(), str(entry["media"]))
         if tkey not in self.texts:
             self.texts[tkey] = gui_assets.car_texts([entry], isos)[entry["media"]]
         return self.texts[tkey]
@@ -389,6 +533,19 @@ class _RenderAssetsCache:
 
 _RENDER_CACHE = _RenderAssetsCache()
 _CLASSIFY_CACHE: dict[Any, tuple[list[Path], list[Any], list[dict[str, Any]], list[dict[str, Any]], list[str]]] = {}
+_DISCOVER_CACHE_STATE: dict[str, Any] = {"input_key": None}
+_BACKDROP_STATE: dict[str, Any] = {}
+_BACKDROP_CHUNK_REF: dict[str, Any] = {}
+
+
+def clear_caches() -> None:
+    """Release all worker-local in-memory caches and open ISO handles."""
+    _EMBLEM_CACHE.clear()
+    _RENDER_CACHE.clear()
+    _CLASSIFY_CACHE.clear()
+    _BACKDROP_STATE.clear()
+    _BACKDROP_CHUNK_REF.clear()
+    _DISCOVER_CACHE_STATE["input_key"] = None
 
 
 # --- Forza source classification & game data ------------------------------------------------
@@ -643,6 +800,8 @@ def _build_roster_rows(
 
     text_inputs = [{"media": c.name, "game": s.game} for c, s in chosen_list]
     texts = gui_assets.car_texts(text_inputs, isos) if text_inputs else {}
+    if text_inputs and texts:
+        _RENDER_CACHE.seed_car_texts(text_inputs, texts, _ui_cache_key(isos), cache_dir=cache_dir)
 
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -723,6 +882,19 @@ def _build_roster_rows(
     return rows
 
 
+def _discover_input_key(game: Path, forza_files: list[str | Path], cache_dir: str | Path) -> Any:
+    """Stamp of mounted game & Forza inputs so `discover()` preserves warm caches when unchanged."""
+    return (
+        os.path.normcase(str(game)),
+        _path_stamp(game / "Install" / "dngvehicles.sp"),
+        _path_stamp(game / "Install" / "gui.sp"),
+        _path_stamp(game / "media" / "Fonts.fchunk"),
+        _path_stamp(game / "Locale" / "English" / "global.fchunk"),
+        tuple((os.path.normcase(str(Path(raw))), _path_stamp(Path(raw))) for raw in forza_files),
+        os.path.normcase(str(Path(cache_dir))),
+    )
+
+
 def discover(
     game_dir: str | Path,
     forza_files: list[str | Path],
@@ -731,11 +903,15 @@ def discover(
     """Extract derived game data, scan Forza discs/DLC, and merge with installed manager state."""
     from dsfforza.build import builder_version, fm4_dlc, forza_roster
 
-    _EMBLEM_CACHE.clear()
-    _RENDER_CACHE.clear()
-    _CLASSIFY_CACHE.clear()
     started = time.time()
     game = Path(game_dir)
+    input_key = _discover_input_key(game, forza_files, cache_dir)
+    prev_key = _DISCOVER_CACHE_STATE["input_key"]
+    if prev_key is not None and input_key != prev_key:
+        _EMBLEM_CACHE.clear()
+        _RENDER_CACHE.clear()
+        _CLASSIFY_CACHE.clear()
+    _DISCOVER_CACHE_STATE["input_key"] = input_key
     runtime = configure_runtime(game, cache_dir)
     isos, packages, discs_info, packs_info, notes = classify_forza_files(forza_files)
 
@@ -862,6 +1038,358 @@ def prewarm(
     }
 
 
+def prewarm_plan(
+    game_dir: str | Path,
+    forza_files: list[str | Path],
+    cache_dir: str | Path,
+    *,
+    include_backdrop: bool = True,
+) -> dict[str, Any]:
+    """Prepare shared game data once and list independent cache tasks + whether backdrop-v3 is cold."""
+    from dsfforza.build import fm4_dlc, forza_roster
+    from dsfforza.game import gui_assets
+
+    started = time.time()
+    game = Path(game_dir)
+    dsf = game / "Install" / "dngvehicles.sp"
+    gui_sp = game / "Install" / "gui.sp"
+    fonts = game / "media" / "Fonts.fchunk"
+    runtime = configure_runtime(game, cache_dir)
+    isos, packages, discs_info, _, notes = classify_forza_files(forza_files)
+    tasks: list[str] = []
+    backdrop_needed = False
+    backdrop_cached = False
+
+    with _with_out_paths(cache_dir) as (out_root, cache), _with_dlc_packages(packages):
+        _prepare_game_data(game, isos, out_root, cache, notes)
+        valid_packs = forza_roster.unique_packages(packages)
+        if valid_packs and isos:
+            with contextlib.suppress(Exception):  # noqa: BLE001 - FM4 disc optional
+                fm4_dlc.merged_gamedb(isos, cache, valid_packs, log=notes.append)
+
+        disc_games = sorted({str(d["game"]).upper() for d in discs_info if d.get("game")})
+        if disc_games and isos:
+            for game_name in disc_games:
+                tasks.append(f"trim_media:{game_name}")
+                tasks.append(f"dash_media:{game_name}")
+
+        if dsf.is_file():
+            tasks.extend(["host_survey", "dsf_fleet", "vanilla_banks", "glass_donors"])
+
+        if include_backdrop and gui_sp.is_file() and fonts.is_file() and dsf.is_file():
+            cdir = gui_assets.CACHE
+            expected_meta = gui_assets._backdrop_cache_meta(gui_sp, dsf, fonts)
+            cached = gui_assets._load_backdrop_cache(cdir, expected_meta)
+            if cached is not None:
+                img, cov = cached
+                gui_assets._filled_backdrop(cdir, img, cov)
+                backdrop_cached = True
+            else:
+                backdrop_needed = True
+
+    return {
+        "ok": True,
+        "runtime": runtime,
+        "tasks": tasks,
+        "backdrop_needed": backdrop_needed,
+        "backdrop_cached": backdrop_cached,
+        "notes": notes,
+        "seconds": round(time.time() - started, 2),
+    }
+
+
+def prewarm_task(
+    game_dir: str | Path,
+    forza_files: list[str | Path],
+    cache_dir: str | Path,
+    task: str,
+) -> dict[str, Any]:
+    """Execute one independent prewarm cache task on any worker in the pool."""
+    from dsfforza.build import handling_dsf, host_select, port_car
+    from dsfforza.convert import engine_sound, glass
+
+    started = time.time()
+    game = Path(game_dir)
+    dsf = game / "Install" / "dngvehicles.sp"
+    configure_runtime(game, cache_dir)
+    isos, packages, _, _, _ = classify_forza_files(forza_files)
+    cache_files: list[str] = []
+    cache_dirs: list[str] = []
+    built = False
+
+    with _with_out_paths(cache_dir) as (_out_root, cache), _with_dlc_packages(packages):
+        if task == "host_survey":
+            if dsf.is_file():
+                host_select.survey(dsf)
+                cache_files.append("cache/host-survey.json")
+                built = True
+        elif task == "dsf_fleet":
+            if dsf.is_file():
+                handling_dsf.load_fleet(dsf)
+                cache_files.append("cache/dsf-fleet.json")
+                built = True
+        elif task == "vanilla_banks":
+            if dsf.is_file():
+                engine_sound.vanilla_index(dsf)
+                cache_files.append("cache/sound/vanilla-banks.json")
+                built = True
+        elif task == "glass_donors":
+            if dsf.is_file():
+                with dsf.open("rb") as stream:
+                    for donor in glass.donor_library(stream).sets:
+                        _ = donor.rim
+                cache_dirs.append("cache/glass-donors")
+                built = True
+        elif task.startswith("trim_media:"):
+            game_name = task.split(":", 1)[1].upper()
+            if isos and port_car.extract_trim_media(isos, game_name, cache) is not None:
+                cache_dirs.append(f"cache/{game_name.lower()}/trim_media")
+                built = True
+        elif task.startswith("dash_media:"):
+            game_name = task.split(":", 1)[1].upper()
+            if isos and port_car.extract_dash_media(isos, game_name, cache) is not None:
+                cache_dirs.append(f"cache/{game_name.lower()}/dash_media")
+                built = True
+        else:
+            raise ValueError(f"unknown prewarm task: {task!r}")
+
+    return {
+        "ok": True,
+        "task": task,
+        "built": built,
+        "cache_files": cache_files,
+        "cache_dirs": cache_dirs,
+        "seconds": round(time.time() - started, 2),
+    }
+
+
+def _pack_bool_masks(masks: list[Any] | Any) -> bytes:
+    """Bit-pack a sequence of `(H, W)` boolean masks into contiguous bytes (`ceil(H*W/8)` per mask)."""
+    import numpy as np
+
+    return b"".join(np.packbits(np.asarray(m, dtype=np.uint8).ravel()).tobytes() for m in masks)
+
+
+def _unpack_bool_masks(buf: bytes, count: int, height: int, width: int) -> list[Any]:
+    """Inverse of `_pack_bool_masks` returning `count` `(H, W)` bool ndarrays."""
+    import numpy as np
+
+    bits = height * width
+    stride = (bits + 7) // 8
+    raw = np.frombuffer(buf, dtype=np.uint8)
+    out = []
+    for i in range(count):
+        chunk = raw[i * stride : (i + 1) * stride]
+        out.append(np.unpackbits(chunk)[:bits].reshape(height, width).astype(bool))
+    return out
+
+
+def backdrop_prepare(game_dir: str | Path, cache_dir: str | Path) -> dict[str, Any]:
+    """Prepare shared inputs for parallel `backdrop-v3` silhouette fitting across the worker pool."""
+    import numpy as np
+
+    from dsfforza.game import gui_assets
+
+    started = time.time()
+    game = Path(game_dir)
+    dsf = game / "Install" / "dngvehicles.sp"
+    gui_sp = game / "Install" / "gui.sp"
+    fonts = game / "media" / "Fonts.fchunk"
+    configure_runtime(game, cache_dir)
+    _BACKDROP_STATE.clear()
+
+    with _with_out_paths(cache_dir):
+        if not gui_sp.exists():
+            raise FileNotFoundError(gui_sp)
+        if not gui_assets.VEHICLE_STATS_LUA.exists():
+            raise FileNotFoundError(f"{gui_assets.VEHICLE_STATS_LUA} missing")
+        if not dsf.exists():
+            raise FileNotFoundError(dsf)
+
+        cdir = gui_assets.CACHE
+        expected_meta = gui_assets._backdrop_cache_meta(gui_sp, dsf, fonts)
+        cached = gui_assets._load_backdrop_cache(cdir, expected_meta)
+        if cached is not None:
+            img, cov = cached
+            gui_assets._filled_backdrop(cdir, img, cov)
+            return {"ok": True, "cached": True, "count": 0, "seconds": round(time.time() - started, 2)}
+
+        pics = gui_assets._vanilla_picture_records(gui_sp)
+        if not pics:
+            w, h = gui_assets.PICTURE_SIZE
+            raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui_sp}")
+
+        by_pic_sids: dict[str, list[int]] = {}
+        by_pic_glyph: dict[str, tuple[int, int]] = {}
+        for sid, fields in sorted(gui_assets.vanilla_stats().items()):
+            name = str(fields.get("Picture1", "")).strip('"')
+            if not name:
+                continue
+            by_pic_sids.setdefault(name, []).append(sid)
+            if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
+                by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
+
+        makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
+        ref_rgb, ref_known = gui_assets._multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
+        glyph_masks, _, _ = gui_assets._vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
+
+        sids_list = [by_pic_sids.get(name, []) for name, _, _ in pics]
+        dds_list = [dds for _, dds, _ in pics]
+        dds_lengths = [len(d) for d in dds_list]
+        dds_blob = b"".join(dds_list)
+        h, w = pics[0][2].shape[:2]
+        ref_id = f"{time.time_ns()}-{len(pics)}"
+
+        _BACKDROP_STATE.update(
+            pics=pics,
+            glyph_masks=glyph_masks,
+            expected_meta=expected_meta,
+            cache_dir=str(cache_dir),
+            cdir=cdir,
+            height=h,
+            width=w,
+            ref_id=ref_id,
+        )
+        return {
+            "ok": True,
+            "cached": False,
+            "ref_id": ref_id,
+            "count": len(pics),
+            "width": w,
+            "height": h,
+            "sids_list": sids_list,
+            "dds_lengths": dds_lengths,
+            "dds_blob": dds_blob,
+            "glyph_bits": _pack_bool_masks(glyph_masks),
+            "ref_rgb_bytes": np.ascontiguousarray(ref_rgb, dtype=np.int16).tobytes(),
+            "ref_known_bytes": np.packbits(np.asarray(ref_known, dtype=np.uint8).ravel()).tobytes(),
+            "seconds": round(time.time() - started, 2),
+        }
+
+
+def backdrop_chunk(
+    game_dir: str | Path,
+    cache_dir: str | Path,
+    indices: list[int],
+    sids_list: list[list[int]],
+    dds_blob: bytes,
+    dds_lengths: list[int],
+    glyph_bits: bytes,
+    width: int,
+    height: int,
+    *,
+    ref_rgb_bytes: bytes | None = None,
+    ref_known_bytes: bytes | None = None,
+    ref_id: str | None = None,
+) -> dict[str, Any]:
+    """Fit 3D silhouettes for a slice of the 142 vanilla pictures on any worker in the pool."""
+    import numpy as np
+
+    from dsfforza.formats import dds as dds_fmt
+    from dsfforza.game import gui_assets
+
+    started = time.time()
+    game = Path(game_dir)
+    dsf = game / "Install" / "dngvehicles.sp"
+    configure_runtime(game, cache_dir)
+
+    if ref_rgb_bytes is not None and ref_known_bytes is not None:
+        ref_rgb = np.frombuffer(ref_rgb_bytes, dtype=np.int16).reshape(height, width, 3).copy()
+        ref_known = (
+            np.unpackbits(np.frombuffer(ref_known_bytes, dtype=np.uint8))[: height * width]
+            .reshape(height, width)
+            .astype(bool)
+        )
+        _BACKDROP_CHUNK_REF.update(ref_id=ref_id, sp=dsf, ref_rgb=ref_rgb, ref_known=ref_known)
+        gui_assets._init_backdrop_worker(dsf, ref_rgb, ref_known)
+    elif _BACKDROP_CHUNK_REF.get("ref_id") == ref_id and _BACKDROP_CHUNK_REF.get("sp") == dsf:
+        if gui_assets._BACKDROP_WORKER.get("sp") != dsf:
+            gui_assets._init_backdrop_worker(dsf, _BACKDROP_CHUNK_REF["ref_rgb"], _BACKDROP_CHUNK_REF["ref_known"])
+    else:
+        raise ValueError("backdrop_chunk requires ref_rgb_bytes and ref_known_bytes on first call for ref_id")
+
+    glyph_masks = _unpack_bool_masks(glyph_bits, len(indices), height, width)
+    dilated_masks = []
+    recalls: list[float] = []
+    pos = 0
+    for k, (sids, dds_len) in enumerate(zip(sids_list, dds_lengths, strict=True)):
+        dds_bytes = dds_blob[pos : pos + dds_len]
+        pos += dds_len
+        w_dec, h_dec, px = dds_fmt.decode_dds(dds_bytes)
+        im = np.frombuffer(bytes(px), dtype=np.uint8).reshape(h_dec, w_dec, 4)
+        dilated, recall = gui_assets._fit_backdrop_car((sids, im, glyph_masks[k]))
+        dilated_masks.append(dilated)
+        recalls.append(float(recall))
+
+    return {
+        "ok": True,
+        "indices": list(indices),
+        "recalls": recalls,
+        "packed_masks": _pack_bool_masks(dilated_masks),
+        "seconds": round(time.time() - started, 2),
+    }
+
+
+def backdrop_finalize(
+    indices: list[int],
+    recalls: list[float],
+    packed_masks: bytes,
+) -> dict[str, Any]:
+    """Merge all chunk masks in index order and write the bit-exact `backdrop-v3` cache files."""
+    import numpy as np
+
+    from dsfforza.game import gui_assets
+
+    started = time.time()
+    if not _BACKDROP_STATE:
+        raise RuntimeError("backdrop_finalize called without active backdrop_prepare state")
+    try:
+        pics = _BACKDROP_STATE["pics"]
+        glyph_masks = _BACKDROP_STATE["glyph_masks"]
+        expected_meta = _BACKDROP_STATE["expected_meta"]
+        cache_dir = _BACKDROP_STATE["cache_dir"]
+        h = _BACKDROP_STATE["height"]
+        w = _BACKDROP_STATE["width"]
+        n = len(pics)
+        if len(indices) != n or len(recalls) != n:
+            raise ValueError(f"expected {n} backdrop results, got {len(indices)}")
+
+        chunk_masks = _unpack_bool_masks(packed_masks, n, h, w)
+        ordered_masks: list[Any] = [None] * n
+        ordered_recalls: list[float] = [0.0] * n
+        for idx, rec, mask in zip(indices, recalls, chunk_masks, strict=True):
+            ordered_masks[idx] = mask
+            ordered_recalls[idx] = float(rec)
+        if any(m is None for m in ordered_masks):
+            raise ValueError("incomplete backdrop chunk indices")
+
+        with _with_out_paths(cache_dir):
+            cdir = gui_assets.CACHE
+            arr = np.stack([im for _, _, im in pics])
+            keep = np.array([rec >= gui_assets.BACKDROP_FIT_RECALL for rec in ordered_recalls], bool)
+            if not keep.any():
+                raise RuntimeError(
+                    f"no vanilla picture reached backdrop fit recall >= {gui_assets.BACKDROP_FIT_RECALL}"
+                )
+            masks = np.stack([ordered_masks[i] | glyph_masks[i] for i in range(n)])
+            img, coverage = gui_assets.recover_backdrop_from_masks(
+                arr[keep], masks[keep], gui_assets.PANEL, fill_unknown=False
+            )
+            gui_assets._save_backdrop_cache(cdir, img, coverage, expected_meta)
+            gui_assets._filled_backdrop(cdir, img, coverage, rebuild=True)
+
+        return {"ok": True, "count": n, "kept": int(keep.sum()), "seconds": round(time.time() - started, 2)}
+    finally:
+        _BACKDROP_STATE.clear()
+
+
+def backdrop_abort() -> dict[str, Any]:
+    """Release any in-progress parallel backdrop state after cancellation or error."""
+    _BACKDROP_STATE.clear()
+    _BACKDROP_CHUNK_REF.clear()
+    return {"ok": True}
+
+
 # --- 3. build_car ---------------------------------------------------------------------------
 
 
@@ -907,6 +1435,7 @@ def _render_car_images(
     *,
     render_picture: bool,
     render_preview_png: bool = True,
+    cache_dir: Path | None = None,
 ) -> tuple[dict[str, str | int | None], str, dict[str, bytes], bytes | None]:
     """Render badge, plate, emblem, and garage picture DDS (+ optional preview PNG) for one car."""
     from dsfforza.build import dsfcar
@@ -917,7 +1446,7 @@ def _render_car_images(
     fonts_path = game_dir / "media" / "Fonts.fchunk"
     template = _RENDER_CACHE.get_template(gui_sp)
     ui, ui_key = _RENDER_CACHE.get_ui(isos)
-    t = _RENDER_CACHE.get_car_text(entry, isos, ui_key)
+    t = _RENDER_CACHE.get_car_text(entry, isos, ui_key, cache_dir=cache_dir)
     group = gui_assets.dsf_make(t["make"], t["model"])
 
     logo_img = (
@@ -964,7 +1493,233 @@ def _render_car_images(
     return t, group, images, preview_png
 
 
-def _validate_car_members(manifest: dict[str, Any], car_sp: bytes, members: dict[str, bytes]) -> list[str]:
+class _ParsedCarSp:
+    """Single-pass parse result for `car.sp`, avoiding 8x CHNK re-parses during packaging & validation."""
+
+    __slots__ = ("needs_hubs", "parse_error", "root", "sha256", "shader_uids", "stream", "version", "version_error")
+
+    def __init__(
+        self,
+        stream: io.BytesIO,
+        root: Any | None,
+        parse_error: str | None,
+        version: int | None,
+        version_error: str | None,
+        shader_uids: set[bytes],
+        sha256: str,
+        *,
+        needs_hubs: bool = False,
+    ) -> None:
+        self.stream = stream
+        self.root = root
+        self.parse_error = parse_error
+        self.version = version
+        self.version_error = version_error
+        self.shader_uids = shader_uids
+        self.needs_hubs = needs_hubs
+        self.sha256 = sha256
+
+
+def _extract_shader_uids(stream: io.BytesIO, root: Any) -> set[bytes]:
+    """Collect known active/retired custom FORZA_* GPCH UIDs from an already-parsed CHNK root."""
+    from dsfforza.convert import lamp_shaders
+    from dsfforza.formats import chnk
+
+    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
+    shader_uids: set[bytes] = set()
+    for entry in root.entries:
+        if entry.tag != "VEHC":
+            continue
+        mdxn = chnk.child(entry, "MDXN", None)
+        drsp = chnk.child(mdxn, "DRSP", None) if mdxn is not None else None
+        if drsp is None:
+            continue
+        for child_e in drsp.children:
+            if child_e.tag != "MACO":
+                continue
+            for marc in child_e.children:
+                marh = chnk.child(marc, "MARH", None) if marc.tag == "MARC" else None
+                if marh is None:
+                    continue
+                mh = struct.unpack_from("<10I", chnk.leaf_bytes(stream, marh))
+                uid = struct.pack("<II", mh[4], mh[5])
+                if uid in known:
+                    shader_uids.add(uid)
+    return shader_uids
+
+
+def _needs_rear_hubs(stream: io.BytesIO, root: Any) -> bool:
+    """Check whether the full VEHC UPVH carries type-1 rear hub records using an already-parsed CHNK root."""
+    from dsfforza.formats import chnk, upvh
+    from dsfforza.formats.vehicle_mesh import payload as vm_payload
+
+    if not root.entries or root.entries[0].tag != "VEHC":
+        return False
+    try:
+        nonr = chnk.child(root.entries[0], "NONR", None)
+        node = chnk.child(nonr, "UPVH", None) if nonr else None
+        if node is None:
+            return False
+        data = vm_payload(stream, node)
+        if data[:4] != b"AWHF":
+            return False
+        hierarchy = upvh.parse(data)
+    except (ValueError, struct.error, IndexError):
+        return False
+    return any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records)
+
+
+def _parse_car_sp_once(car_sp: bytes) -> _ParsedCarSp:
+    """Parse `car.sp` once and collect CHNK tree, version, shader UIDs, rear-hub flag, and SHA-256."""
+    from dsfforza.build import dsfcar
+    from dsfforza.formats import chnk
+
+    digest = dsfcar.sha256(car_sp)
+    stream = io.BytesIO(car_sp)
+    try:
+        root = chnk.read_chunk(stream, 0)
+    except (ValueError, struct.error) as error:
+        return _ParsedCarSp(stream, None, str(error), None, None, set(), digest, needs_hubs=False)
+
+    version: int | None = None
+    version_error: str | None = None
+    try:
+        version = dsfcar._vehicle_version(car_sp, root)
+    except ValueError as error:
+        version_error = str(error)
+
+    return _ParsedCarSp(
+        stream,
+        root,
+        None,
+        version,
+        version_error,
+        _extract_shader_uids(stream, root),
+        digest,
+        needs_hubs=_needs_rear_hubs(stream, root),
+    )
+
+
+def _shader_problems_from_parsed(
+    parsed: _ParsedCarSp,
+    requires: Any = None,
+    *,
+    include_retired: bool = True,
+) -> list[str]:
+    """Parity mirror of `dsfcar._shader_problems()` using an already-parsed `_ParsedCarSp`."""
+    from dsfforza.build import dsfcar
+    from dsfforza.convert import decal_shaders, lamp_shaders
+    from dsfforza.convert.forza2dsf import hubs
+    from dsfforza.formats import vehicle_spool
+
+    out: list[str] = []
+    uids = parsed.shader_uids
+    if requires is not None:
+        if parsed.parse_error is not None:
+            out.append(f"{dsfcar.CAR}: {parsed.parse_error}")
+        elif parsed.version_error is not None:
+            out.append(f"{dsfcar.CAR}: {parsed.version_error}")
+        elif parsed.version == vehicle_spool.EXTENDED_VERSION and (
+            not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
+        ):
+            out.append(
+                f"{dsfcar.CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires"
+            )
+        if parsed.needs_hubs and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
+            out.append(f"{dsfcar.CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
+    if include_retired:
+        retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
+        if retired:
+            out.append(
+                f"{dsfcar.CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
+                "rebuild the car before packaging"
+            )
+    if (
+        requires is not None
+        and uids.intersection(decal_shaders.UIDS.values())
+        and (not isinstance(requires, list) or decal_shaders.CAPABILITY not in requires)
+    ):
+        out.append(f"{dsfcar.CAR}: uses decal GPCH shaders but manifest.requires lacks 'archive.decal_shaders_v1'")
+    if (
+        requires is not None
+        and uids.intersection(decal_shaders.TRIM_UIDS.values())
+        and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
+    ):
+        out.append(f"{dsfcar.CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
+    if requires is not None and (uids & lamp_shaders.LAMP_GPCH_UIDS):
+        req = set(requires) if isinstance(requires, list) else set()
+        if "archive.lamp_shaders_v4" not in req:
+            out.append(
+                f"{dsfcar.CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v4'"
+            )
+    return out
+
+
+def _car_sp_problems_from_parsed(
+    car_sp: bytes,
+    parsed: _ParsedCarSp,
+    model_id: int | None,
+    host: int | None,
+) -> list[str]:
+    """Parity mirror of `dsfcar.car_sp_problems()` using an already-parsed `_ParsedCarSp`."""
+    from dsfforza.build import dsfcar
+
+    if parsed.parse_error is not None or parsed.root is None:
+        return [f"{dsfcar.CAR}: not a CHNK ({parsed.parse_error})"]
+    if parsed.version_error is not None:
+        return [f"{dsfcar.CAR}: {parsed.version_error}"]
+    root = parsed.root
+    tags = [e.tag for e in root.entries]
+    if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
+        return [f"{dsfcar.CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
+    out: list[str] = []
+    out += dsfcar._vsct_problems(car_sp, root.entries[3], host)
+    for k, e in enumerate(root.entries[:3]):
+        out += dsfcar._vehc_problems(k, e)
+    out += dsfcar._model_id_problems(parsed.stream, root.entries[0], model_id)
+    out += _shader_problems_from_parsed(parsed)
+    return out
+
+
+def _shader_requirements_from_parsed(parsed: _ParsedCarSp) -> list[str]:
+    """Parity mirror of `dsfcar.shader_requirements()` using an already-parsed `_ParsedCarSp`."""
+    from dsfforza.build import dsfcar
+    from dsfforza.convert import decal_shaders, lamp_shaders
+    from dsfforza.convert.forza2dsf import hubs
+    from dsfforza.formats import vehicle_spool
+
+    uids = parsed.shader_uids
+    retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
+    if retired:
+        raise ValueError(
+            f"{dsfcar.CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
+            "rebuild the car before packaging"
+        )
+    if parsed.parse_error is not None:
+        raise ValueError(parsed.parse_error)
+    if parsed.version_error is not None:
+        raise ValueError(parsed.version_error)
+    requires: list[str] = []
+    if uids & lamp_shaders.LAMP_GPCH_UIDS:
+        requires.append("archive.lamp_shaders_v4")
+    if uids.intersection(decal_shaders.UIDS.values()):
+        requires.append(decal_shaders.CAPABILITY)
+    if uids.intersection(decal_shaders.TRIM_UIDS.values()):
+        requires.append(decal_shaders.TRIM_CAPABILITY)
+    if parsed.needs_hubs:
+        requires.append(hubs.CAPABILITY)
+    if parsed.version == vehicle_spool.EXTENDED_VERSION:
+        requires.append(vehicle_spool.CAPABILITY)
+    return requires
+
+
+def _validate_car_members(
+    manifest: dict[str, Any],
+    car_sp: bytes,
+    members: dict[str, bytes],
+    *,
+    parsed: _ParsedCarSp | None = None,
+) -> list[str]:
     """Validate finalized manifest and in-memory package members with full `dsfcar.validate` parity."""
     from dsfforza.build import dsfcar
 
@@ -972,12 +1727,15 @@ def _validate_car_members(manifest: dict[str, Any], car_sp: bytes, members: dict
     if dsfcar.MANIFEST not in members or dsfcar.CAR not in members:
         return [*out, f"{dsfcar.MANIFEST} and {dsfcar.CAR} are required"]
     out += dsfcar.manifest_problems(manifest)
+    sp_parsed = parsed if parsed is not None else _parse_car_sp_once(car_sp)
     car = manifest.get("car")
     if isinstance(car, dict):
+        if car.get("sha256") != sp_parsed.sha256:
+            out.append(f"{dsfcar.CAR}: SHA-256 differs from the manifest's")
         mid = car.get("model_id") if dsfcar._is_int(car.get("model_id")) else None
         host = car.get("host") if dsfcar._is_int(car.get("host")) else None
-        out += dsfcar.car_sp_problems(car_sp, mid, host)
-    out += dsfcar._shader_problems(car_sp, manifest.get("requires"), include_retired=not isinstance(car, dict))
+        out += _car_sp_problems_from_parsed(car_sp, sp_parsed, mid, host)
+    out += _shader_problems_from_parsed(sp_parsed, manifest.get("requires"), include_retired=not isinstance(car, dict))
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in members]
@@ -1009,8 +1767,9 @@ def _assemble_car_package(
     """Build, finalize, validate, and return `(manifest, members)` without ZIP packing."""
     from dsfforza.build import dsfcar
 
+    parsed = _parse_car_sp_once(car_sp)
     requires = list(dsfcar.PIPELINE_REQUIRES)
-    requires.extend(dsfcar.shader_requirements(car_sp))
+    requires.extend(_shader_requirements_from_parsed(parsed))
 
     source_info: dict[str, Any] = {"pipeline": "dsfforza", "game": entry["game"], "media": entry["media"]}
     if builder:
@@ -1026,7 +1785,7 @@ def _assemble_car_package(
         "version": version,
         "car": {
             "file": dsfcar.CAR,
-            "sha256": dsfcar.sha256(car_sp),
+            "sha256": parsed.sha256,
             "model_id": entry["spool_id"],
             "host": entry["host"],
         },
@@ -1058,7 +1817,7 @@ def _assemble_car_package(
     for name in sorted(images):
         members[name] = images[name]
 
-    problems = _validate_car_members(final_manifest, car_sp, members)
+    problems = _validate_car_members(final_manifest, car_sp, members, parsed=parsed)
     if problems:
         raise ValueError(f"packed .dsfcar failed validation: {'; '.join(problems)}")
     return final_manifest, members
@@ -1188,6 +1947,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 isos,
                 render_picture=render_picture,
                 render_preview_png=render_preview_png,
+                cache_dir=cache_dir,
             )
             dsfcar_bytes: bytes | None = None
             members: dict[str, bytes] | None = None

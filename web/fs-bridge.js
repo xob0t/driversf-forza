@@ -36,6 +36,7 @@ const CAR_MANIFEST_FILE = "car.json";
 const CAR_PICTURE_FILE = "picture.dds";
 const CAR_GLYPH_FILES = new Set(["badge.png", "plate.png"]);
 const CAR_SCAN_CONCURRENCY = 32;
+const FORZA_PROBE_CONCURRENCY = 8;
 const DSFCARS_CAPABILITIES_MARKER = "DSFCARS-CAPABILITIES: ";
 const CAP_GUI_PICTURES = "archive.gui_pictures";
 const CAP_HUD_FONTS = "hud.fonts";
@@ -102,8 +103,9 @@ function shouldStubCarFile(lowerName, policy) {
   return (policy.stubPictures && lowerName === CAR_PICTURE_FILE) || (policy.stubGlyphs && CAR_GLYPH_FILES.has(lowerName));
 }
 
-async function mapWithConcurrency(items, limit, fn) {
+export async function mapWithConcurrency(items, limit, fn) {
   const results = new Array(items.length);
+  if (!items.length) return results;
   const workerCount = Math.min(Math.max(1, limit), items.length);
   let next = 0;
   const workers = Array.from({ length: workerCount }, async () => {
@@ -222,30 +224,22 @@ async function ensureDir(rootHandle, parts) {
   return cur;
 }
 
-async function scanDirectoryHandleForForza(dirHandle, originLabel, results, seenKeys, maxDepth = 4, depth = 0) {
-  if (depth > maxDepth) return;
-  for await (const [name, handle] of dirHandle.entries()) {
-    const low = name.toLowerCase();
-    if (handle.kind === "directory") {
-      // Skip huge irrelevant game folders when scanning the game root.
-      if (
-        depth === 0 &&
-        originLabel.endsWith("(root)") &&
-        !["dsfcars", "assets", "sources", "forza", "dlc"].includes(low)
-      ) {
-        continue;
-      }
-      await scanDirectoryHandleForForza(handle, `${originLabel}/${name}`, results, seenKeys, maxDepth, depth + 1);
-      continue;
-    }
+async function probeFileHandles(fileHandles, originLabel, results, seenKeys, concurrency = FORZA_PROBE_CONCURRENCY) {
+  if (!fileHandles.length) return;
+  const probed = await mapWithConcurrency(fileHandles, concurrency, async ({ name, handle }) => {
+    if (IGNORED_FORZA_EXTENSIONS.has(extOf(name))) return null;
     let file;
     try {
       file = await handle.getFile();
     } catch {
-      continue;
+      return null;
     }
     const kind = await probeForzaFile(file);
-    if (!kind) continue;
+    return kind ? { file, kind } : null;
+  });
+  for (const hit of probed) {
+    if (!hit) continue;
+    const { file, kind } = hit;
     const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
     if (seenKeys.has(dedupKey)) continue;
     seenKeys.add(dedupKey);
@@ -257,6 +251,40 @@ async function scanDirectoryHandleForForza(dirHandle, originLabel, results, seen
       kind,
       origin: originLabel,
     });
+  }
+}
+
+async function scanDirectoryHandleForForza(
+  dirHandle,
+  originLabel,
+  results,
+  seenKeys,
+  maxDepth = 4,
+  depth = 0,
+  concurrency = FORZA_PROBE_CONCURRENCY,
+) {
+  if (depth > maxDepth) return;
+  const subdirs = [];
+  const fileHandles = [];
+  for await (const [name, handle] of dirHandle.entries()) {
+    const low = name.toLowerCase();
+    if (handle.kind === "directory") {
+      // Skip huge irrelevant game folders when scanning the game root.
+      if (
+        depth === 0 &&
+        originLabel.endsWith("(root)") &&
+        !["dsfcars", "assets", "sources", "forza", "dlc"].includes(low)
+      ) {
+        continue;
+      }
+      subdirs.push({ name, handle });
+    } else if (handle.kind === "file") {
+      fileHandles.push({ name, handle });
+    }
+  }
+  await probeFileHandles(fileHandles, originLabel, results, seenKeys, concurrency);
+  for (const { name, handle } of subdirs) {
+    await scanDirectoryHandleForForza(handle, `${originLabel}/${name}`, results, seenKeys, maxDepth, depth + 1, concurrency);
   }
 }
 
@@ -500,7 +528,8 @@ export class DirectoryGameSource {
    * Auto-discover Forza ISOs and FM4 DLC STFS packs under:
    * `<game>/dsfcars/sources/`, `<game>/assets/`, and `<game>/` root.
    */
-  async scanForzaSources() {
+  async scanForzaSources(options = {}) {
+    const concurrency = options?.concurrency ?? FORZA_PROBE_CONCURRENCY;
     const results = [];
     const seen = new Set();
 
@@ -508,36 +537,26 @@ export class DirectoryGameSource {
       ["dsfcars/sources", "game/dsfcars/sources"],
       ["assets", "game/assets"],
     ];
-    for (const [rel, label] of subdirs) {
-      const dir = await resolveHandle(this.rootHandle, rel, "directory");
+    const resolvedDirs = await Promise.all(
+      subdirs.map(async ([rel, label]) => ({
+        label,
+        dir: await resolveHandle(this.rootHandle, rel, "directory"),
+      })),
+    );
+    for (const { dir, label } of resolvedDirs) {
       if (dir) {
-        await scanDirectoryHandleForForza(dir, label, results, seen, 5, 0);
+        await scanDirectoryHandleForForza(dir, label, results, seen, 5, 0, concurrency);
       }
     }
 
-    // Check top-level files in the game root (non-recursive).
+    // Check top-level files in the game root (non-recursive) with bounded concurrency.
+    const rootFiles = [];
     for await (const [name, handle] of this.rootHandle.entries()) {
-      if (handle.kind !== "file") continue;
-      let file;
-      try {
-        file = await handle.getFile();
-      } catch {
-        continue;
+      if (handle.kind === "file") {
+        rootFiles.push({ name, handle });
       }
-      const kind = await probeForzaFile(file);
-      if (!kind) continue;
-      const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      results.push({
-        id: `${results.length}-${file.name}`,
-        file,
-        name: file.name,
-        size: file.size,
-        kind,
-        origin: "game root",
-      });
     }
+    await probeFileHandles(rootFiles, "game root", results, seen, concurrency);
     return results;
   }
 
@@ -749,15 +768,23 @@ export class FileListGameSource {
     throw new Error("Game folder is read-only; download the dsfcars overlay zip instead.");
   }
 
-  async scanForzaSources() {
+  async scanForzaSources(options = {}) {
+    const concurrency = options?.concurrency ?? FORZA_PROBE_CONCURRENCY;
+    const candidates = [];
+    for (const item of this.byLower.values()) {
+      const low = item.rel.toLowerCase();
+      const inSources = low.startsWith("dsfcars/sources/") || low.startsWith("assets/") || !low.includes("/");
+      if (inSources) candidates.push(item);
+    }
+    const probed = await mapWithConcurrency(candidates, concurrency, async ({ rel, file }) => {
+      const kind = await probeForzaFile(file);
+      return kind ? { rel, file, kind } : null;
+    });
     const results = [];
     const seen = new Set();
-    for (const { rel, file } of this.byLower.values()) {
-      const low = rel.toLowerCase();
-      const inSources = low.startsWith("dsfcars/sources/") || low.startsWith("assets/") || !low.includes("/");
-      if (!inSources) continue;
-      const kind = await probeForzaFile(file);
-      if (!kind) continue;
+    for (const hit of probed) {
+      if (!hit) continue;
+      const { rel, file, kind } = hit;
       const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
@@ -1018,12 +1045,17 @@ export async function clearSavedForzaHandles() {
 /**
  * Probe an array/FileList of user-picked files (e.g. from `<input type="file" multiple>`).
  */
-export async function probePickedForzaFiles(fileList, originLabel = "picked files") {
+export async function probePickedForzaFiles(fileList, originLabel = "picked files", concurrency = FORZA_PROBE_CONCURRENCY) {
+  const input = Array.from(fileList || []);
+  const probed = await mapWithConcurrency(input, concurrency, async (file) => {
+    const kind = await probeForzaFile(file);
+    return kind ? { file, kind } : null;
+  });
   const results = [];
   const seen = new Set();
-  for (const file of Array.from(fileList || [])) {
-    const kind = await probeForzaFile(file);
-    if (!kind) continue;
+  for (const hit of probed) {
+    if (!hit) continue;
+    const { file, kind } = hit;
     const dedupKey = `${file.name.toLowerCase()}|${file.size}|${file.lastModified}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -1041,22 +1073,88 @@ export async function probePickedForzaFiles(fileList, originLabel = "picked file
 
 // --- Zero-dependency stored ZIP reader & writer (for .dsfcar and overlay zip downloads) -----
 
-const CRC32_TABLE = (() => {
-  const t = new Uint32Array(256);
+// Slice-by-8 IEEE 802.3 CRC-32 tables (polynomial 0xedb88320, bit-exact with byte-by-byte CRC-32).
+const CRC32_TABLES = (() => {
+  const tables = Array.from({ length: 8 }, () => new Uint32Array(256));
+  const t0 = tables[0];
   for (let i = 0; i < 256; i++) {
     let c = i;
     for (let k = 0; k < 8; k++) {
       c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    t[i] = c >>> 0;
+    t0[i] = c >>> 0;
   }
-  return t;
+  for (let t = 1; t < 8; t++) {
+    const prev = tables[t - 1];
+    const cur = tables[t];
+    for (let i = 0; i < 256; i++) {
+      cur[i] = (t0[prev[i] & 0xff] ^ (prev[i] >>> 8)) >>> 0;
+    }
+  }
+  return tables;
 })();
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff;
+
 export function crc32(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const len = data.length;
+  const t0 = CRC32_TABLES[0];
+  const t1 = CRC32_TABLES[1];
+  const t2 = CRC32_TABLES[2];
+  const t3 = CRC32_TABLES[3];
+  const t4 = CRC32_TABLES[4];
+  const t5 = CRC32_TABLES[5];
+  const t6 = CRC32_TABLES[6];
+  const t7 = CRC32_TABLES[7];
   let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) {
-    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  let i = 0;
+
+  if (IS_LITTLE_ENDIAN && len >= 16) {
+    const misalign = (data.byteOffset + i) & 3;
+    if (misalign) {
+      const lead = 4 - misalign;
+      while (i < lead) {
+        c = t0[(c ^ data[i++]) & 0xff] ^ (c >>> 8);
+      }
+    }
+    const wordPairs = (len - i) >>> 3;
+    if (wordPairs > 0) {
+      const u32 = new Uint32Array(data.buffer, data.byteOffset + i, wordPairs << 1);
+      const endW = wordPairs << 1;
+      for (let w = 0; w < endW; w += 2) {
+        const lo = c ^ u32[w];
+        const hi = u32[w + 1];
+        c =
+          t7[lo & 0xff] ^
+          t6[(lo >>> 8) & 0xff] ^
+          t5[(lo >>> 16) & 0xff] ^
+          t4[lo >>> 24] ^
+          t3[hi & 0xff] ^
+          t2[(hi >>> 8) & 0xff] ^
+          t1[(hi >>> 16) & 0xff] ^
+          t0[hi >>> 24];
+      }
+      i += wordPairs << 3;
+    }
+  } else {
+    const end8 = len - 7;
+    while (i < end8) {
+      const lo = c ^ (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24));
+      c =
+        t7[lo & 0xff] ^
+        t6[(lo >>> 8) & 0xff] ^
+        t5[(lo >>> 16) & 0xff] ^
+        t4[lo >>> 24] ^
+        t3[data[i + 4]] ^
+        t2[data[i + 5]] ^
+        t1[data[i + 6]] ^
+        t0[data[i + 7]];
+      i += 8;
+    }
+  }
+  while (i < len) {
+    c = t0[(c ^ data[i++]) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
@@ -1199,21 +1297,168 @@ export async function buildCarDsfcarBlob(gameSource, key, memberNames = null) {
 }
 
 /**
- * Compute a deterministic mount signature for `(gameFiles, forzaFiles)` matching `worker.js`.
+ * Compute deterministic mount signatures for `/game` and `/forza` independently, plus combined.
  */
-export function buildMountSignature(gameFiles, forzaFiles) {
-  const gParts = (gameFiles || [])
+export function buildGameMountSignature(gameFiles) {
+  return (gameFiles || [])
     .map((item) => {
       const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
       const f = item.file;
       return `${clean}|${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
     })
-    .sort();
-  const fParts = (forzaFiles || []).map((item) => {
-    const f = item.file || item;
-    return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+    .sort()
+    .join("\n");
+}
+
+export function buildForzaMountSignature(forzaFiles) {
+  return (forzaFiles || [])
+    .map((item) => {
+      const f = item.file || item;
+      return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
+    })
+    .join("\n");
+}
+
+export function buildMountSignature(gameFiles, forzaFiles) {
+  return `${buildGameMountSignature(gameFiles)}\0${buildForzaMountSignature(forzaFiles)}`;
+}
+
+// --- Uncompressed binary OPFS directory bundle (`dsff-bundle-v1`) ---------------------------
+
+const OPFS_BUNDLE_MAGIC = new TextEncoder().encode("dsff-bundle-v1\0\0"); // 16 bytes
+const OPFS_BUNDLE_HEADER_SIZE = 20; // 16-byte magic + uint32 entryCount
+const OPFS_BUNDLE_ENTRY_HEADER_SIZE = 16; // uint32 nameLen + float64 mtimeMs + uint32 dataLen
+
+/**
+ * Pack an array of `{ rel: string, mtimeMs: number, bytes: Uint8Array }` into a single
+ * uncompressed binary bundle (`dsff-bundle-v1`) so multi-file OPFS cache dirs write/read in 1 I/O.
+ */
+export function encodeOpfsBundle(entries) {
+  const encoder = new TextEncoder();
+  const prepared = (entries || []).map((entry) => {
+    const nameBytes = encoder.encode(String(entry.rel));
+    const dataBytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
+    const mtimeMs = typeof entry.mtimeMs === "number" && Number.isFinite(entry.mtimeMs) ? entry.mtimeMs : Date.now();
+    return { nameBytes, dataBytes, mtimeMs };
   });
-  return `${gParts.join("\n")}\0${fParts.join("\n")}`;
+
+  let totalBytes = OPFS_BUNDLE_HEADER_SIZE;
+  for (const item of prepared) {
+    totalBytes += OPFS_BUNDLE_ENTRY_HEADER_SIZE + item.nameBytes.byteLength + item.dataBytes.byteLength;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out.set(OPFS_BUNDLE_MAGIC, 0);
+  view.setUint32(16, prepared.length, true);
+
+  let pos = OPFS_BUNDLE_HEADER_SIZE;
+  for (const item of prepared) {
+    view.setUint32(pos, item.nameBytes.byteLength, true);
+    view.setFloat64(pos + 4, item.mtimeMs, true);
+    view.setUint32(pos + 12, item.dataBytes.byteLength, true);
+    pos += OPFS_BUNDLE_ENTRY_HEADER_SIZE;
+    out.set(item.nameBytes, pos);
+    pos += item.nameBytes.byteLength;
+    out.set(item.dataBytes, pos);
+    pos += item.dataBytes.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Decode a `dsff-bundle-v1` binary bundle into `Array<{ rel: string, mtimeMs: number, bytes: Uint8Array }>`.
+ * Returns `null` when the header is missing, corrupt, or truncated.
+ */
+export function decodeOpfsBundle(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength < OPFS_BUNDLE_HEADER_SIZE) return null;
+  for (let i = 0; i < OPFS_BUNDLE_MAGIC.length; i++) {
+    if (bytes[i] !== OPFS_BUNDLE_MAGIC[i]) return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+  const count = view.getUint32(16, true);
+  const out = new Array(count);
+  let pos = OPFS_BUNDLE_HEADER_SIZE;
+  for (let i = 0; i < count; i++) {
+    if (pos + OPFS_BUNDLE_ENTRY_HEADER_SIZE > bytes.byteLength) return null;
+    const nameLen = view.getUint32(pos, true);
+    const mtimeMs = view.getFloat64(pos + 4, true);
+    const dataLen = view.getUint32(pos + 12, true);
+    pos += OPFS_BUNDLE_ENTRY_HEADER_SIZE;
+    if (pos + nameLen + dataLen > bytes.byteLength) return null;
+    const rel = decoder.decode(bytes.subarray(pos, pos + nameLen));
+    pos += nameLen;
+    const data = bytes.subarray(pos, pos + dataLen);
+    pos += dataLen;
+    out[i] = { rel, mtimeMs, bytes: data };
+  }
+  if (pos !== bytes.byteLength) return null;
+  return out;
+}
+
+/**
+ * Recommended default Pyodide worker pool size based on logical CPU cores and device RAM.
+ * Allows up to 6 workers on high-core/high-RAM machines (>= 8 cores & >= 8 GiB RAM),
+ * while staying conservative on low-RAM or low-core devices.
+ */
+export function recommendedWorkerCount({
+  hardwareConcurrency = typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 4,
+  deviceMemory = typeof navigator !== "undefined" ? navigator.deviceMemory : undefined,
+} = {}) {
+  const cores = Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0 ? Math.floor(hardwareConcurrency) : 4;
+  // navigator.deviceMemory is absent in Firefox/Safari; default to 8 GiB when unreported.
+  const ramGb = Number.isFinite(deviceMemory) && deviceMemory > 0 ? deviceMemory : 8;
+  let maxCap;
+  if (ramGb < 4) {
+    maxCap = 1;
+  } else if (ramGb < 8) {
+    maxCap = 2;
+  } else if (cores >= 8) {
+    maxCap = 6;
+  } else {
+    maxCap = 4;
+  }
+  return Math.min(Math.max(1, cores - 1), maxCap);
+}
+
+/**
+ * Apply `applyManager` deletes and file writes concurrently with bounded parallelism,
+ * guaranteeing all deletes (including clean `dsfcars/generated` replacement) complete
+ * before writes begin, and propagating the first error cleanly.
+ */
+export async function syncManagerFilesToGameSource(
+  gameSource,
+  { deletes = [], files = [], concurrency = 6 } = {},
+) {
+  const deleteList = [...(deletes || [])];
+  if ((files || []).some((f) => f.path.startsWith("dsfcars/generated/"))) {
+    deleteList.push("dsfcars/generated");
+  }
+  const uniqueDeletes = Array.from(new Set(deleteList));
+
+  const runBatch = async (items, fn) => {
+    if (!items.length) return;
+    const pipe = new AsyncWritePipeline({ concurrency, maxPending: Math.max(concurrency * 2, 8) });
+    let firstErr = null;
+    for (const item of items) {
+      if (firstErr) break;
+      await pipe.enqueue(async () => {
+        if (firstErr) return;
+        try {
+          await fn(item);
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+        }
+      });
+    }
+    await pipe.drain();
+    if (firstErr) throw firstErr;
+  };
+
+  await runBatch(uniqueDeletes, (rel) => gameSource.removePath(rel));
+  await runBatch(files || [], (file) => gameSource.writeFile(file.path, file.bytes));
 }
 
 /**

@@ -26,6 +26,27 @@ export class ViewportThumbQueue {
     this.activeCount = 0;
     this.generation = 0;
     this._drainScheduled = false;
+    this._paused = false;
+  }
+
+  get paused() {
+    return this._paused;
+  }
+
+  /**
+   * Pause starting new thumbnail loads (e.g. while Pyodide car-build workers use the CPU).
+   */
+  pause() {
+    this._paused = true;
+  }
+
+  /**
+   * Resume draining queued thumbnail loads immediately.
+   */
+  resume() {
+    if (!this._paused) return;
+    this._paused = false;
+    this._scheduleDrain();
   }
 
   /**
@@ -105,6 +126,7 @@ export class ViewportThumbQueue {
   }
 
   drain() {
+    if (this._paused) return;
     while (this.activeCount < this.concurrency) {
       const key = this._takeNext();
       if (key == null) break;

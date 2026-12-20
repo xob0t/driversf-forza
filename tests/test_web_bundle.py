@@ -2336,6 +2336,680 @@ assert.equal(await thumbCache.get("readwrite:DSF", "forza.fh1.CAR_2", "131200:99
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
+    def test_runtime_check_memoizes_sha256_and_parallelizes_checks(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        runtime_check_url = (REPO / "web" / "runtime-check.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+
+const lsStore = new Map();
+globalThis.localStorage = {{
+  getItem(k) {{ return lsStore.has(k) ? lsStore.get(k) : null; }},
+  setItem(k, v) {{ lsStore.set(k, String(v)); }},
+  removeItem(k) {{ lsStore.delete(k); }},
+}};
+
+const mod = await import({json.dumps(runtime_check_url)});
+const {{ checkGameRuntime, clearSha256Cache }} = mod;
+clearSha256Cache();
+
+let spReads = 0;
+let pathInFlight = 0;
+let maxPathInFlight = 0;
+let loaderInFlight = 0;
+let maxLoaderInFlight = 0;
+
+function makeTrackedFile(name, data, lastModified, onRead = null) {{
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  return {{
+    name,
+    size: bytes.byteLength,
+    lastModified,
+    async arrayBuffer() {{
+      onRead?.();
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    }},
+    async text() {{ return new TextDecoder().decode(bytes); }},
+    slice(start, end) {{ return makeTrackedFile(name, bytes.subarray(start, end), lastModified); }},
+  }};
+}}
+
+const spBytes = new TextEncoder().encode("vanilla-104-sp-content-for-memoization");
+const spDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spBytes)))
+  .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+const manifest = {{
+  vanilla: {{ dngvehicles_sha256: spDigest }},
+  runtime: {{
+    asi_loader: {{ names: ["dinput8.dll", "winmm.dll", "version.dll", "d3d9.dll"] }},
+  }},
+}};
+
+function makeSource(spMtime) {{
+  const spFile = makeTrackedFile("dngvehicles.sp", spBytes, spMtime, () => {{ spReads++; }});
+  const loaderFiles = new Map([
+    ["winmm.dll", makeTrackedFile("winmm.dll", "MZ random-dll", 100)],
+    ["version.dll", makeTrackedFile("version.dll", "MZ InitializeASI", 100)],
+  ]);
+  return {{
+    async exists(p) {{ return p.toLowerCase() === "driver.exe"; }},
+    async pathExists() {{
+      pathInFlight++;
+      if (pathInFlight > maxPathInFlight) maxPathInFlight = pathInFlight;
+      await new Promise((r) => setTimeout(r, 4));
+      pathInFlight--;
+      return false;
+    }},
+    async getFile(p) {{
+      const low = p.toLowerCase();
+      if (low === "install/dngvehicles.sp") return spFile;
+      if (low.endsWith(".dll")) {{
+        loaderInFlight++;
+        if (loaderInFlight > maxLoaderInFlight) maxLoaderInFlight = loaderInFlight;
+        await new Promise((r) => setTimeout(r, 4));
+        loaderInFlight--;
+        return loaderFiles.get(low) ?? null;
+      }}
+      return null;
+    }},
+  }};
+}}
+
+// 1. Cold check hashes dngvehicles.sp once and runs LEGACY_PATHS + ASI_LOADER_NAMES in parallel.
+const r1 = await checkGameRuntime(makeSource(1700000000000), manifest);
+assert.equal(r1.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(r1.items.find((i) => i.id === "asi_loader").badge, "Installed (version.dll)");
+assert.equal(spReads, 1);
+assert.ok(maxPathInFlight > 1, `expected parallel LEGACY_PATHS checks, got maxPathInFlight=${{maxPathInFlight}}`);
+assert.ok(maxLoaderInFlight > 1, `expected parallel ASI_LOADER_NAMES checks, got maxLoaderInFlight=${{maxLoaderInFlight}}`);
+
+// 2. Second check with same (size, lastModified) hits in-memory cache (0 arrayBuffer reads!).
+const r2 = await checkGameRuntime(makeSource(1700000000000), manifest);
+assert.equal(r2.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(spReads, 1);
+
+// 3. Reload simulation (re-import module with empty in-memory Map, persisted localStorage intact) -> still 0 reads!
+const modReload = await import({json.dumps(runtime_check_url)} + "?reload=1");
+const r3 = await modReload.checkGameRuntime(makeSource(1700000000000), manifest);
+assert.equal(r3.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(spReads, 1);
+
+// 4. Changed lastModified invalidates cache and re-hashes once.
+const r4 = await modReload.checkGameRuntime(makeSource(1700000009999), manifest);
+assert.equal(r4.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(spReads, 2);
+
+// 5. Private mode / throwing localStorage never breaks checkGameRuntime.
+globalThis.localStorage = {{
+  getItem() {{ throw new Error("SecurityError"); }},
+  setItem() {{ throw new Error("QuotaExceededError"); }},
+  removeItem() {{ throw new Error("SecurityError"); }},
+}};
+const r5 = await modReload.checkGameRuntime(makeSource(1700000055555), manifest);
+assert.equal(r5.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(spReads, 3);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_crc32_slice_by_8_matches_zlib_bit_for_bit_and_zip_valid(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        import zlib
+
+        # Deterministic test payloads covering lengths 0..33 (every mod-8 remainder) + 256 KiB payload.
+        cases = []
+        for length in [*range(34), 1023, 1024, 1025, 65537]:
+            buf = bytes(((i * 131 + 17) ^ (i >> 3)) & 0xFF for i in range(length))
+            cases.append((length, buf.hex(), zlib.crc32(buf) & 0xFFFFFFFF))
+
+        big = bytes(((i * 73 + 41) ^ ((i >> 5) * 19)) & 0xFF for i in range(256 * 1024))
+        big_crc = zlib.crc32(big) & 0xFFFFFFFF
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        with tempfile.TemporaryDirectory() as tmp:
+            cases_path = Path(tmp) / "cases.json"
+            big_path = Path(tmp) / "big.bin"
+            zip_path = Path(tmp) / "out.zip"
+            cases_path.write_text(json.dumps(cases), encoding="utf-8")
+            big_path.write_bytes(big)
+            script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {{ buildStoredZipBlob, crc32 }} from {json.dumps(fs_bridge_url)};
+
+const cases = JSON.parse(fs.readFileSync({json.dumps(str(cases_path))}, "utf-8"));
+for (const [len, hex, expected] of cases) {{
+  const buf = new Uint8Array(Buffer.from(hex, "hex"));
+  assert.equal(crc32(buf), expected, `crc32 mismatch for len=${{len}}`);
+  // Non-zero byteOffset subarray check
+  const padded = new Uint8Array(buf.length + 5);
+  padded.set(buf, 5);
+  assert.equal(crc32(padded.subarray(5)), expected, `subarray crc32 mismatch for len=${{len}}`);
+}}
+
+const bigBytes = new Uint8Array(fs.readFileSync({json.dumps(str(big_path))}));
+assert.equal(crc32(bigBytes), {big_crc});
+
+const blob = buildStoredZipBlob([
+  {{ path: "a/hello.txt", data: "Hello Forza!" }},
+  {{ path: "b/big.bin", data: bigBytes }},
+]);
+fs.writeFileSync({json.dumps(str(zip_path))}, new Uint8Array(await blob.arrayBuffer()));
+"""
+            res = subprocess.run(
+                [node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+            with zipfile.ZipFile(zip_path) as zf:
+                self.assertIsNone(zf.testzip())
+                self.assertEqual(zf.read("a/hello.txt"), b"Hello Forza!")
+                self.assertEqual(zf.read("b/big.bin"), big)
+
+    def test_scan_forza_sources_bounded_parallelism_and_ignored_skip(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource }} from {json.dumps(fs_bridge_url)};
+
+const tracker = {{ inFlight: 0, maxInFlight: 0, opened: [] }};
+
+function makeFileHandle(name, payload) {{
+  return {{
+    kind: "file",
+    name,
+    async getFile() {{
+      tracker.inFlight++;
+      if (tracker.inFlight > tracker.maxInFlight) tracker.maxInFlight = tracker.inFlight;
+      tracker.opened.push(name);
+      await new Promise((r) => setTimeout(r, 4));
+      tracker.inFlight--;
+      return new File([payload], name, {{ lastModified: 1700000000000 }});
+    }},
+  }};
+}}
+
+function makeDirHandle(name, children) {{
+  const map = new Map(Object.entries(children));
+  return {{
+    kind: "directory",
+    name,
+    async getDirectoryHandle(child) {{
+      const h = map.get(child);
+      if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async *entries() {{
+      for (const [k, v] of map.entries()) yield [k, v];
+    }},
+  }};
+}}
+
+const stfsPayload = new Uint8Array(0x2000);
+stfsPayload.set(new TextEncoder().encode("LIVE"), 0);
+const junkPayload = new Uint8Array(0x2000);
+
+const sourcesChildren = {{}};
+for (let i = 0; i < 16; i++) {{
+  sourcesChildren[`DLC_PACK_${{String(i).padStart(2, "0")}}`] = makeFileHandle(`DLC_PACK_${{String(i).padStart(2, "0")}}`, stfsPayload);
+}}
+sourcesChildren["readme.txt"] = makeFileHandle("readme.txt", junkPayload);
+sourcesChildren["dinput8.dll"] = makeFileHandle("dinput8.dll", junkPayload);
+
+const root = makeDirHandle("Driver San Francisco", {{
+  dsfcars: makeDirHandle("dsfcars", {{ sources: makeDirHandle("sources", sourcesChildren) }}),
+  "Driver.exe": makeFileHandle("Driver.exe", junkPayload),
+}});
+
+const src = new DirectoryGameSource(root, "readwrite");
+const found = await src.scanForzaSources({{ concurrency: 6 }});
+assert.equal(found.length, 16);
+assert.ok(found.every((f) => f.kind === "stfs"));
+assert.ok(tracker.maxInFlight > 1, `expected parallel Forza probing, got maxInFlight=${{tracker.maxInFlight}}`);
+assert.ok(tracker.maxInFlight <= 6, `expected bounded concurrency <= 6, got ${{tracker.maxInFlight}}`);
+assert.equal(tracker.opened.includes("readme.txt"), false, "ignored .txt should skip getFile()");
+assert.equal(tracker.opened.includes("dinput8.dll"), false, "ignored .dll should skip getFile()");
+assert.equal(tracker.opened.includes("Driver.exe"), false, "ignored .exe should skip getFile()");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_opfs_bundle_roundtrip_backward_compat_and_split_mounts(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ decodeOpfsBundle, encodeOpfsBundle }} from {json.dumps(fs_bridge_url)};
+import {{
+  mountUserFiles,
+  opfsBundleRelPath,
+  resetWorkerMountState,
+  resetWorkerOpfsState,
+  syncFromOpfs,
+  syncToOpfs,
+}} from {json.dumps(worker_url)};
+
+// --- 1. dsff-bundle-v1 encode/decode round-trip + corruption rejection ---
+{{
+  const sample = [
+    {{ rel: "sub/a.bin", mtimeMs: 1700000001234, bytes: new Uint8Array([1, 2, 3, 4]) }},
+    {{ rel: "empty.z", mtimeMs: 1700000005678, bytes: new Uint8Array(0) }},
+    {{ rel: "unicode-λ.dat", mtimeMs: 1700000009999, bytes: new Uint8Array([255, 0, 128]) }},
+  ];
+  const packed = encodeOpfsBundle(sample);
+  const unpacked = decodeOpfsBundle(packed);
+  assert.equal(unpacked.length, 3);
+  for (let i = 0; i < sample.length; i++) {{
+    assert.equal(unpacked[i].rel, sample[i].rel);
+    assert.equal(unpacked[i].mtimeMs, sample[i].mtimeMs);
+    assert.deepEqual(Array.from(unpacked[i].bytes), Array.from(sample[i].bytes));
+  }}
+  assert.equal(decodeOpfsBundle(packed.subarray(0, packed.length - 1)), null);
+  const badMagic = packed.slice();
+  badMagic[0] ^= 0xff;
+  assert.equal(decodeOpfsBundle(badMagic), null);
+}}
+
+// --- 2. Mock MEMFS & Mock OPFS for packed sync + damage-host LRU + legacy unpacked backward compat ---
+function makeMemfs() {{
+  const dirs = new Set(["/"]);
+  const files = new Map(); // path -> {{ bytes: Uint8Array, mtimeMs: number }}
+  const mounts = [];
+  const mountLog = [];
+  const unmountLog = [];
+  const norm = (p) => "/" + String(p).split("/").filter(Boolean).join("/");
+  return {{
+    _files: files,
+    _mountLog: mountLog,
+    _unmountLog: unmountLog,
+    filesystems: {{ WORKERFS: "WORKERFS" }},
+    mkdirTree(p) {{
+      const parts = norm(p).split("/").filter(Boolean);
+      let cur = "";
+      for (const part of parts) {{
+        cur += "/" + part;
+        dirs.add(cur);
+      }}
+    }},
+    writeFile(p, bytes) {{
+      const np = norm(p);
+      const parent = np.slice(0, np.lastIndexOf("/")) || "/";
+      this.mkdirTree(parent);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      files.set(np, {{ bytes: copy, mtimeMs: Date.now() }});
+    }},
+    readFile(p) {{
+      const rec = files.get(norm(p));
+      if (!rec) throw new Error("ENOENT " + p);
+      return rec.bytes;
+    }},
+    utime(p, _atime, mtime) {{
+      const rec = files.get(norm(p));
+      if (rec) rec.mtimeMs = mtime;
+    }},
+    unlink(p) {{
+      files.delete(norm(p));
+    }},
+    rmdir(p) {{
+      dirs.delete(norm(p));
+    }},
+    readdir(p) {{
+      const np = norm(p);
+      if (!dirs.has(np)) throw new Error("ENOENT dir " + p);
+      const prefix = np === "/" ? "/" : np + "/";
+      const names = new Set();
+      for (const k of [...dirs, ...files.keys()]) {{
+        if (!k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        if (!rest) continue;
+        names.add(rest.split("/")[0]);
+      }}
+      return [".", "..", ...names];
+    }},
+    stat(p) {{
+      const np = norm(p);
+      if (files.has(np)) {{
+        const rec = files.get(np);
+        return {{ mode: 0o100644, size: rec.bytes.byteLength, mtime: new Date(rec.mtimeMs) }};
+      }}
+      if (dirs.has(np)) {{
+        return {{ mode: 0o040755, size: 0, mtime: new Date(0) }};
+      }}
+      throw new Error("ENOENT " + p);
+    }},
+    lstat(p) {{ return this.stat(p); }},
+    isFile(mode) {{ return (mode & 0o170000) === 0o100000; }},
+    isDir(mode) {{ return (mode & 0o170000) === 0o040000; }},
+    mount(_type, opts, mp) {{
+      mounts.push(mp);
+      mountLog.push({{ mp, names: opts.files.map((f) => f.name) }});
+    }},
+    unmount(mp) {{
+      unmountLog.push(mp);
+    }},
+  }};
+}}
+
+function makeOpfsDir(name, stats) {{
+  const children = new Map();
+  return {{
+    kind: "directory",
+    name,
+    _children: children,
+    async getDirectoryHandle(child, opts = {{}}) {{
+      let h = children.get(child);
+      if (!h && opts.create) {{
+        h = makeOpfsDir(child, stats);
+        children.set(child, h);
+      }}
+      if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async getFileHandle(child, opts = {{}}) {{
+      let h = children.get(child);
+      if (!h && opts.create) {{
+        let data = new Uint8Array(0);
+        h = {{
+          kind: "file",
+          name: child,
+          async getFile() {{
+            stats.reads++;
+            stats.readInFlight++;
+            if (stats.readInFlight > stats.maxReadInFlight) stats.maxReadInFlight = stats.readInFlight;
+            await new Promise((r) => setTimeout(r, 2));
+            stats.readInFlight--;
+            return new File([data], child, {{ lastModified: 1700000000000 }});
+          }},
+          async createSyncAccessHandle() {{
+            stats.writes++;
+            return {{
+              truncate(n) {{ data = data.slice(0, n); }},
+              write(bytes) {{ data = new Uint8Array(bytes); }},
+              flush() {{ stats.flushes++; }},
+              close() {{}},
+            }};
+          }},
+        }};
+        children.set(child, h);
+      }}
+      if (!h || h.kind !== "file") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async removeEntry(child) {{
+      children.delete(child);
+    }},
+    async *entries() {{
+      for (const [k, v] of children.entries()) yield [k, v];
+    }},
+  }};
+}}
+
+// Packed sync: 10 glass-donors + 40 damage-host files -> packed into 2 bundles, damage-host pruned to 32, 0 flush() calls!
+{{
+  const stats = {{ writes: 0, flushes: 0, reads: 0, readInFlight: 0, maxReadInFlight: 0 }};
+  const opfsRoot = makeOpfsDir("root", stats);
+  const fs1 = makeMemfs();
+  for (let i = 0; i < 10; i++) {{
+    const p = `/repo/out/cache/glass-donors/d_${{i}}.bin`;
+    fs1.writeFile(p, new Uint8Array([i, i + 1, i + 2]));
+    fs1.utime(p, 1700000000000 + i * 1000, 1700000000000 + i * 1000);
+  }}
+  for (let i = 0; i < 40; i++) {{
+    const p = `/repo/out/cache/damage-host/v1/host_${{String(i).padStart(2, "0")}}.z`;
+    fs1.writeFile(p, new Uint8Array([i, 99]));
+    fs1.utime(p, 1700000000000 + i * 1000, 1700000000000 + i * 1000);
+  }}
+  fs1.writeFile("/repo/out/cache/car-texts.json", new TextEncoder().encode('{{"ok":true}}'));
+
+  resetWorkerOpfsState();
+  const written = await syncToOpfs(fs1, opfsRoot);
+  assert.equal(written, 3); // car-texts.json + glass-donors bundle + damage-host bundle
+  assert.equal(stats.flushes, 0, "sync.flush() must not be called before sync.close()");
+  assert.ok(opfsRoot._children.get(".bundles")._children.has("cache__glass-donors.bin"));
+  assert.ok(opfsRoot._children.get(".bundles")._children.has("cache__damage-host.bin"));
+
+  // Restore into a fresh MEMFS and verify exact contents, mtimes, and LRU cap (32 newest damage hosts: 08..39).
+  const fs2 = makeMemfs();
+  resetWorkerOpfsState();
+  await syncFromOpfs(fs2, opfsRoot);
+  for (let i = 0; i < 10; i++) {{
+    const p = `/repo/out/cache/glass-donors/d_${{i}}.bin`;
+    assert.deepEqual(Array.from(fs2.readFile(p)), [i, i + 1, i + 2]);
+    assert.equal(fs2.stat(p).mtime.getTime(), 1700000000000 + i * 1000);
+  }}
+  assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_00.z"), false, "oldest damage-host should be pruned");
+  assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_07.z"), false);
+  assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_08.z"), true);
+  assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_39.z"), true);
+  assert.equal(new TextDecoder().decode(fs2.readFile("/repo/out/cache/car-texts.json")), '{{"ok":true}}');
+}}
+
+// Backward compatibility: legacy unpacked OPFS files (no .bundles dir) restore concurrently!
+{{
+  const stats = {{ writes: 0, flushes: 0, reads: 0, readInFlight: 0, maxReadInFlight: 0 }};
+  const opfsRoot = makeOpfsDir("legacy-root", stats);
+  const cacheDir = await opfsRoot.getDirectoryHandle("cache", {{ create: true }});
+  const gdDir = await cacheDir.getDirectoryHandle("glass-donors", {{ create: true }});
+  for (let i = 0; i < 12; i++) {{
+    const fh = await gdDir.getFileHandle(`old_${{i}}.bin`, {{ create: true }});
+    const sync = await fh.createSyncAccessHandle();
+    sync.write(new Uint8Array([42, i]));
+    sync.close();
+  }}
+  const fsLegacy = makeMemfs();
+  resetWorkerOpfsState();
+  await syncFromOpfs(fsLegacy, opfsRoot);
+  assert.ok(stats.maxReadInFlight > 1, `expected parallel legacy restore, got maxReadInFlight=${{stats.maxReadInFlight}}`);
+  for (let i = 0; i < 12; i++) {{
+    assert.deepEqual(Array.from(fsLegacy.readFile(`/repo/out/cache/glass-donors/old_${{i}}.bin`)), [42, i]);
+  }}
+}}
+
+// --- 3. Split /game vs /forza mount signatures ---
+{{
+  const fsM = makeMemfs();
+  resetWorkerMountState();
+  const game1 = [{{ path: "Install/dngvehicles.sp", file: new File(["sp1"], "dngvehicles.sp", {{ lastModified: 10 }}) }}];
+  const game2 = [{{ path: "Install/dngvehicles.sp", file: new File(["sp2"], "dngvehicles.sp", {{ lastModified: 20 }}) }}];
+  const forza1 = [{{ file: new File(["iso1"], "FH1.iso", {{ lastModified: 100 }}) }}];
+  const forza2 = [{{ file: new File(["iso2"], "FM4.iso", {{ lastModified: 200 }}) }}];
+
+  const p1 = await mountUserFiles(fsM, game1, forza1);
+  assert.deepEqual(p1, ["/repo/assets/main/FH1.iso"]);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/repo/assets/main").length, 1);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 1);
+
+  // applyManager style call (changed /game + preserveForza: true) MUST NOT unmount/remount /repo/assets/main!
+  const p2 = await mountUserFiles(fsM, game2, null, {{ preserveForza: true }});
+  assert.deepEqual(p2, ["/repo/assets/main/FH1.iso"]);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 2);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/repo/assets/main").length, 1);
+  assert.equal(fsM._unmountLog.includes("/repo/assets/main"), false);
+
+  // Subsequent mount with changed /game and SAME forza1 STILL skips remounting /repo/assets/main!
+  await mountUserFiles(fsM, game1, forza1);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 3);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/repo/assets/main").length, 1);
+
+  // Changing forzaFiles remounts ONLY /repo/assets/main, leaving /game untouched!
+  const p4 = await mountUserFiles(fsM, game1, forza2);
+  assert.deepEqual(p4, ["/repo/assets/main/FM4.iso"]);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 3);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/repo/assets/main").length, 2);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_concurrent_manager_sync_thumb_throttle_and_worker_sizing(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        thumb_queue_url = (REPO / "web" / "thumb-queue.js").resolve().as_uri()
+        dds_decode_url = (REPO / "web" / "dds-decode.js").resolve().as_uri()
+        from dsfforza.formats import dds as dds_fmt
+
+        dxt5_hex = dds_fmt.dds_file(bytes([10, 20, 30, 255] * 16), 4, 4, mips=1, fourcc=b"DXT5").hex()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ recommendedWorkerCount, syncManagerFilesToGameSource }} from {json.dumps(fs_bridge_url)};
+import {{ ViewportThumbQueue }} from {json.dumps(thumb_queue_url)};
+
+// --- 1. syncManagerFilesToGameSource: parallel deletes BEFORE parallel writes + error propagation ---
+{{
+  let delActive = 0, maxDelActive = 0, writesStartedDuringDeletes = 0;
+  let wrActive = 0, maxWrActive = 0;
+  const deleted = [];
+  const written = [];
+  const fakeSource = {{
+    async removePath(rel) {{
+      delActive++;
+      if (delActive > maxDelActive) maxDelActive = delActive;
+      await new Promise((r) => setTimeout(r, 4));
+      deleted.push(rel);
+      delActive--;
+    }},
+    async writeFile(rel, bytes) {{
+      if (delActive > 0) writesStartedDuringDeletes++;
+      wrActive++;
+      if (wrActive > maxWrActive) maxWrActive = wrActive;
+      await new Promise((r) => setTimeout(r, 4));
+      written.push([rel, bytes.byteLength]);
+      wrActive--;
+    }},
+  }};
+
+  const files = Array.from({{ length: 10 }}, (_, i) => ({{
+    path: i < 5 ? `dsfcars/generated/f${{i}}.bin` : `dsfcars/cars/f${{i}}.txt`,
+    bytes: new Uint8Array([i]),
+  }}));
+  await syncManagerFilesToGameSource(fakeSource, {{
+    deletes: ["dsfcars/cars/old_a", "dsfcars/cars/old_b", "dsfcars/cars/old_c"],
+    files,
+    concurrency: 4,
+  }});
+  assert.equal(writesStartedDuringDeletes, 0, "all deletes must complete before writes start");
+  assert.ok(maxDelActive > 1, `expected parallel deletes, got ${{maxDelActive}}`);
+  assert.ok(maxWrActive > 1 && maxWrActive <= 4, `expected bounded parallel writes (1..4), got ${{maxWrActive}}`);
+  assert.ok(deleted.includes("dsfcars/generated"), "dsfcars/generated must be cleaned before writing generated files");
+  assert.equal(written.length, 10);
+
+  // Error during write propagates cleanly
+  const failingSource = {{
+    async removePath() {{}},
+    async writeFile(rel) {{
+      if (rel === "bad.txt") throw new Error("disk full");
+    }},
+  }};
+  await assert.rejects(
+    () => syncManagerFilesToGameSource(failingSource, {{ files: [{{ path: "ok.txt", bytes: new Uint8Array(1) }}, {{ path: "bad.txt", bytes: new Uint8Array(1) }}] }}),
+    /disk full/,
+  );
+}}
+
+// --- 2. ViewportThumbQueue pause/resume ---
+{{
+  const started = [];
+  const q = new ViewportThumbQueue({{
+    concurrency: 2,
+    load: (key) => {{ started.push(key); }},
+  }});
+  q.pause();
+  assert.equal(q.paused, true);
+  q.markVisible("car-a");
+  q.markVisible("car-b");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(started, [], "paused queue must not start thumbnail loads");
+  q.resume();
+  assert.equal(q.paused, false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(started, ["car-a", "car-b"]);
+}}
+
+// --- 3. ThumbWorkerPool pause/resume ---
+{{
+  let decoded = 0;
+  globalThis.ImageData = class ImageData {{
+    constructor(data, width, height) {{ this.data = data; this.width = width; this.height = height; }}
+  }};
+  globalThis.OffscreenCanvas = class OffscreenCanvas {{
+    constructor(w, h) {{ this.width = w; this.height = h; }}
+    getContext() {{ return {{ putImageData() {{}} }}; }}
+    async convertToBlob() {{
+      decoded++;
+      return new Blob([new Uint8Array([82, 73, 70, 70])], {{ type: "image/webp" }});
+    }}
+  }};
+  delete globalThis.Worker;
+  const ddsMod = await import({json.dumps(dds_decode_url)} + "?pause=1");
+  const ddsBuf = Buffer.from({json.dumps(dxt5_hex)}, "hex");
+  const mk = () => ddsBuf.buffer.slice(ddsBuf.byteOffset, ddsBuf.byteOffset + ddsBuf.byteLength);
+
+  ddsMod.pauseThumbWorkers();
+  assert.equal(ddsMod.isThumbPoolPaused(), true);
+  const p1 = ddsMod.ddsBufferToBlob(mk());
+  const p2 = ddsMod.ddsBufferToBlob(mk());
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(decoded, 0, "paused ThumbWorkerPool must defer decodes");
+  ddsMod.resumeThumbWorkers();
+  assert.equal(ddsMod.isThumbPoolPaused(), false);
+  const [b1, b2] = await Promise.all([p1, p2]);
+  assert.equal(decoded, 2);
+  assert.equal(b1.type, "image/webp");
+  assert.equal(b2.type, "image/webp");
+}}
+
+// --- 4. Smart default worker pool sizing ---
+{{
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 16, deviceMemory: 16 }}), 6);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 8, deviceMemory: 8 }}), 6);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 8, deviceMemory: undefined }}), 6);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 6, deviceMemory: 8 }}), 4);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 4, deviceMemory: 8 }}), 3);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 8, deviceMemory: 4 }}), 2);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 4, deviceMemory: 2 }}), 1);
+  assert.equal(recommendedWorkerCount({{ hardwareConcurrency: 2, deviceMemory: 8 }}), 1);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_worker_and_run_car_drop_threadpoolctl_package(self) -> None:
+        worker_text = (REPO / "web" / "worker.js").read_text(encoding="utf-8")
+        run_car_text = RUN_CAR_PATH.read_text(encoding="utf-8")
+        app_text = (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('"threadpoolctl"', worker_text.split("loadPackage(")[1].split(")")[0])
+        self.assertNotIn('"threadpoolctl"', run_car_text.split("loadPackage(")[1].split(")")[0])
+        for needle in (
+            '"cache/damage-host"',
+            '"cache/car-texts.json"',
+            "backdropPrepare",
+            "backdropChunk",
+            "backdropFinalize",
+            "prewarmPlan",
+            "prewarmTask",
+            "preserveForza",
+        ):
+            self.assertIn(needle, worker_text)
+        for needle in (
+            "prebootDiscoveryWorker",
+            "runParallelPrewarm",
+            "syncManagerFilesToGameSource",
+            "pauseThumbWorkers",
+            "resumeThumbWorkers",
+            "recommendedWorkerCount",
+        ):
+            self.assertIn(needle, app_text)
+
 
 if __name__ == "__main__":
     unittest.main()
