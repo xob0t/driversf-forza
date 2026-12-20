@@ -735,11 +735,20 @@ class DamagePlan:
                     pair_map[pr] = pid
                     uniq_pairs.append(pr)
                 pair_ids[idx_p] = pid
-            vdata = (index, (corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_ids), uniq_pairs)
+            tri_data = (corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_ids)
+            handle = _accel.damage_votes_create(tri_data)
+            vdata = (index, tri_data, uniq_pairs, handle)
             if len(vote_cache) >= 32:
+                for old in vote_cache.values():
+                    if len(old) > 3 and old[3] is not None:
+                        old[3].close()
                 vote_cache.clear()
             vote_cache[vkey] = vdata
-        fast = _accel.damage_votes(vdata[1], q, has, nrm, cell, PANEL_FACING, reach)
+        handle = vdata[3]
+        if handle is not None and not handle.closed:
+            fast = _accel.damage_votes_query(handle, q, has, nrm, cell, PANEL_FACING, reach)
+        else:
+            fast = _accel.damage_votes(vdata[1], q, has, nrm, cell, PANEL_FACING, reach)
         if fast is None:
             return None
         out: list = [None] * len(points)

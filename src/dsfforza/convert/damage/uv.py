@@ -678,16 +678,24 @@ class Uv1Field:
                 np.zeros(m_pts, dtype=bool),
             )
         from dsfforza import _accel
+        from dsfforza.convert.damage.core import NEAREST_SLACK
 
         grid = self.groups[key]
         _corners, _edges, _tnormals, _tuvs, accel_data = self._ensure_arrays()
-        _, n_idx, lens = grid.nearest_arrays(q_pts, 16)
         values_arr = grid.__dict__.get("_values_arr")
         if values_arr is None:
-            values_arr = np.array(grid.values, dtype=np.intp)
+            values_arr = np.array(grid.values, dtype=np.int64)
             grid._values_arr = values_arr
-        tri = values_arr[n_idx]
-        fast = _accel.uv1_lookup(accel_data, q_pts, has_pts, nrm_pts, tri, lens, FACING_WEIGHT)
+        handle = grid.accel_handle()
+        fast = None
+        if handle is not None:
+            fast = _accel.uv1_lookup_handle(
+                handle, values_arr, accel_data, q_pts, has_pts, nrm_pts, 16, NEAREST_SLACK, FACING_WEIGHT
+            )
+        if fast is None:
+            _, n_idx, lens = grid.nearest_arrays(q_pts, 16)
+            tri = values_arr[n_idx]
+            fast = _accel.uv1_lookup(accel_data, q_pts, has_pts, nrm_pts, tri, lens, FACING_WEIGHT)
         if fast is not None:
             wu_a, wv_a, wtri_a, bad_a = fast
             uv_out = np.empty((m_pts, 2), dtype=np.float64)

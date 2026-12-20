@@ -985,6 +985,33 @@ def smooth_labels_arrays(labels: list, areas: list, tri_qcodes: np.ndarray, pass
     n = len(labels)
     if not n:
         return [], 0
+    from dsfforza import _accel
+
+    if _accel.load() is not None:
+        uniq: list = []
+        lmap: dict = {}
+        lab_ids = np.empty(n, dtype=np.int32)
+        for i, lab in enumerate(labels):
+            lid = lmap.get(lab)
+            if lid is None:
+                lid = len(uniq)
+                lmap[lab] = lid
+                uniq.append(lab)
+            lab_ids[i] = lid
+        corners_i64 = np.zeros((n, 3, 3), dtype=np.int64)
+        corners_i64[:, :, 0] = tri_qcodes
+        fast = _accel.exposed_smooth_labels(
+            lab_ids,
+            np.asarray(areas, dtype=np.float64),
+            corners_i64,
+            passes=passes,
+            island_area=ISLAND_AREA,
+            island_triangles=ISLAND_TRIANGLES,
+            island_area_max=ISLAND_AREA_MAX,
+        )
+        if fast is not None:
+            new_ids, merged = fast
+            return [uniq[i] for i in new_ids.tolist()], merged
     # Build interleaved (t*3 + slot) edges so stable sort preserves exact dict insertion order.
     ea = np.empty(n * 3, dtype=np.int64)
     eb = np.empty(n * 3, dtype=np.int64)

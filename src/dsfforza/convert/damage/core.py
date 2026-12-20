@@ -495,6 +495,18 @@ class Grid:
         idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.intp, count=total_h)
         return dists, idxs, lens
 
+    def accel_handle(self):
+        from dsfforza import _accel
+
+        if not self.points or _accel.load() is None:
+            return None
+        handle = getattr(self, "_accel_handle", None)
+        if handle is None or handle.closed:
+            _, _, _, _, pts, _, accel_meta = self._ensure_arrays()
+            handle = _accel.grid_create(pts, accel_meta, self.cell)
+            self._accel_handle = handle
+        return handle
+
     def _nearest_arrays_accel(self, ps, q: np.ndarray, k: int, pts: np.ndarray, accel_meta: tuple):
         from dsfforza import _accel
 

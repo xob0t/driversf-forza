@@ -41,6 +41,11 @@ def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[byte
     n = len(pos)
     if n == 0:
         return b""
+    from dsfforza import _accel
+
+    fast = _accel.encode_vertices(stride, pos, uv0, uv1, normal, s9_list, sky, position_scale=POSITION_SCALE)
+    if fast is not None:
+        return fast
     import numpy as np
 
     dt = _BATCH_DTYPE.get(stride)
@@ -581,14 +586,24 @@ def _cached_sky_bvh(occ_secs: tuple, occluder_lod: int | None, occ_sig: tuple):
     return bvh
 
 
+def _accel_threads() -> int:
+    import os
+
+    raw = os.environ.get("DSFFORZA_ACCEL_THREADS", "")
+    if raw.isdigit():
+        return max(1, min(16, int(raw)))
+    return 1
+
+
 def _run_body_sky(u_pts, u_nrm, tri, hemi, *, bvh=None):
     from dsfforza import _accel
 
+    threads = _accel_threads()
     if bvh is not None:
-        vis = _accel.body_sky_bvh_query(bvh, u_pts, u_nrm, hemi, BODY_SKY_EPS)
+        vis = _accel.body_sky_bvh_query(bvh, u_pts, u_nrm, hemi, BODY_SKY_EPS, threads=threads)
         if vis is not None:
             return vis
-    vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
+    vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS, threads=threads)
     return _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS) if vis is None else vis
 
 

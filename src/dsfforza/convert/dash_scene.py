@@ -1152,6 +1152,13 @@ class Canvas:
 
     def _quad_layer_box(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex):
         """(y0, x0, rgb, a) for blend over [x0:x1, y0:y1], or ("empty",)."""
+        from dsfforza import _accel
+
+        fast = _accel.dash_quad_layer_box(
+            x0, x1, y0, y1, mat, t, self.ox, self.oy, self.scale, colour, op, tex, pres_w=PRES_W, pres_h=PRES_H
+        )
+        if fast is not None:
+            return fast
         col = np.array(colour, np.float32)
         op_a = np.float32(col[3] * op)
         if op_a == 0.0:
