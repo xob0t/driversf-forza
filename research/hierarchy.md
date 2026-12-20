@@ -254,7 +254,13 @@ ZIPs for the 31 in-race wing declarations in the 721-car build at
 `9e7c2aa0`. Of 19 reversible speed circuits, four passed the source
 planner. All four allocations resolved their part UIDs and retained
 byte-identical body tables and PDL before geometric adjustment
-(`out/hierarchy/roster.json`). The other 717 cars get no new binding.
+(`out/hierarchy/roster.json`). The other 717 cars received no new binding.
+
+These four allocations test the writer. Only the 997, SL65 and Boxster
+have a native speed track on their own donor. The LFA results below
+are experimental. Host 182 has no speed track, and the number of moving
+parts cannot establish a deployment duration or descriptor tail. The
+production planner leaves the LFA unchanged pending that evidence (#823).
 
 | Source | LOD 1 before | New assignment |
 | --- | --- | --- |
