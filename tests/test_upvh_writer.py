@@ -3,6 +3,7 @@
 import struct
 import unittest
 
+from dsfforza.formats import panel_animation as pa
 from dsfforza.formats import upvh
 from dsfforza.formats.upvh_writer import Node, Tree
 
@@ -36,7 +37,7 @@ def _tree():
     door.children.append(mirror)
     body.children = [door, _node(3, 92, markers=b"b" * 32)]
     root.children = [body]
-    return Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root, b"")
+    return Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root)
 
 
 class Writer(unittest.TestCase):
@@ -96,7 +97,8 @@ class Writer(unittest.TestCase):
 
     def test_shared_parts_and_unbound_animation(self):
         tree = _tree()
-        tree.animation = bytes(range(240))
+        tree.anim_descriptors = bytes(range(48))
+        tree.anim_keys = bytes(range(48, 240))
         tree.header = tree.header[:0x30] + b"XY" + tree.header[0x32:]
         body = tree.root.children[0]
         body.children.append(_node(1, 124, -1, 2, tracks=(1, 2)))
@@ -108,13 +110,46 @@ class Writer(unittest.TestCase):
         self.assertEqual(h.records[-1].uid, h.records[-2].uid)
         self.assertEqual(h.records[-1].uid, b"1234abcd")
         self.assertEqual([r.raw[12] & 2 for r in h.records], [2, 2, 0, 0, 0, 0, 0, 0, 0])
-        self.assertEqual(h.counts["anim"], 12)
+        self.assertEqual(h.counts["anim_keys"], 12)
         self.assertEqual(data[0x2E:0x32], b"\x03\x00XY")
         self.assertEqual(h.records[6].raw[40:42], b"\x01\x02")
-        self.assertEqual(b"".join(h.table("anim")), tree.animation)
-        tree.animation = tree.animation[:160]
+        self.assertEqual(b"".join(h.table("anim_keys")), tree.anim_keys)
+        self.assertEqual(b"".join(h.table("anim_descriptors")), tree.anim_descriptors)
+        tree.anim_descriptors = tree.anim_descriptors[:32]
         with self.assertRaisesRegex(ValueError, "animation range"):
             tree.encode()
+
+    def test_four_plus_two_keys_bound_and_disabled(self):
+        tree = _tree()
+        tree.root.children[0].children.insert(0, _node(17, 0, lights=bytes(64)))
+        data = tree.encode()
+        keys = tuple(pa.Key(0, i, 0, i) for i in range(4))
+        track = pa.Track(1, keys, keys[:2], b"opaque")
+        start = upvh.parse(data).offsets["lights"]
+        for bindings in ({3: range(1)}, {}):
+            animation = pa.Animation((track,), bindings)
+            result = pa.write(data, animation)
+            h = upvh.parse(result)
+            self.assertEqual((h.counts["anim_descriptors"], h.counts["anim_keys"]), (1, 6))
+            self.assertEqual(h.offsets["anim_keys"], start + 16)
+            self.assertEqual(h.offsets["lights"], start + 7 * 16)
+            self.assertEqual(result[start + 7 * 16 :], data[start:])
+            self.assertEqual(Tree.decode(result).encode(), result)
+            self.assertEqual(pa.read(result), animation)
+            self.assertEqual(pa.write(result, pa.Animation((), {})), data)
+
+    def test_independent_u16_counts_and_limits(self):
+        tree = _tree()
+        tree.anim_descriptors = bytes(256 * 16)
+        tree.anim_keys = bytes(1025 * 16)
+        data = tree.encode()
+        self.assertEqual(Tree.decode(data).encode(), data)
+        for name in ("anim_keys", "anim_descriptors"):
+            for invalid in (bytes(15), bytes(65536 * 16)):
+                tree = _tree()
+                setattr(tree, name, invalid)
+                with self.assertRaisesRegex(ValueError, name):
+                    tree.encode()
 
     def test_limits_and_order(self):
         tree = _tree()

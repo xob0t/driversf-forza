@@ -79,25 +79,10 @@ class Animation:
 
 
 def _layout(data: bytes) -> tuple[int, int, int, int]:
-    """Locate animation without upvh.parse's stock four-keys-per-descriptor assumption."""
-    if len(data) < upvh.HEADER_SIZE or data[:4] != b"AWHF":
-        raise ValueError("expected a complete AWHF header")
-    type_, records, _, pdl = struct.unpack_from("<4I", data, 0x0C)
-    if type_ != 26 or any(data[0x1C:0x26]) or data[0x30:0x32] != b"\0\0":
+    h = upvh.parse(data)
+    if h.type != 26 or any(data[0x1C:0x26]) or data[0x30:0x32] != b"\0\0":
         raise ValueError("unsupported UPVH layout")
-    keys, markers, extra, hinges, bodies, seats, mirrors, tracks = struct.unpack_from("<H6BH", data, 0x26)
-    lights, _, links = struct.unpack_from("<3H", data, 0x32)
-    attachments, wheels = struct.unpack_from("<HH", data, 0x50)
-    sizes = dict(upvh.TABLES)
-    start = upvh.HEADER_SIZE + records * upvh.RECORD_SIZE
-    start += hinges * sizes["hinges"] + bodies * sizes["bodies"] + markers * sizes["markers"]
-    start += seats * sizes["seats"] + mirrors * sizes["mirrors"]
-    end = start + tracks * _DESCRIPTOR.size + keys * _KEY.size
-    suffix = lights * sizes["lights"] + links * sizes["lod_links"]
-    suffix += attachments * sizes["attachments"] + wheels * sizes["wheels"] + pdl
-    if extra or end + suffix != len(data):
-        raise ValueError("UPVH table counts do not match payload")
-    return records, start, tracks, end
+    return len(h.records), h.offsets["anim_descriptors"], h.counts["anim_descriptors"], h.offsets["lights"]
 
 
 def _binding_offset(record: int) -> int:

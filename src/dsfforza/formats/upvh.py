@@ -21,7 +21,7 @@ little-endian, checked against all 150 vanilla vehicles (see research/upvh.md):
     markers   x 0x20 {vec4 position, vec4 quaternion}
     seats     x 0x30 {vec4 position, vec4 quaternion, u32, u32, 8 bytes 0}
     mirrors   x 0x10 {vec4 position}
-    anim      16-byte descriptors then 16-byte keys (stock only, four keys per descriptor)
+    animation 16-byte descriptors then 16-byte keys (independent u16 counts)
     lights    x 0x40 {vec4 position, vec4 direction, f32, f32, u32 id, u32 flags, vec4 junk}
     lod_links x 0x10 {u64 interior part UID, u64 exterior part UID} (halves swapped, -1 = none)
     attach    x 0x20 {vec4 position, 16 bytes partly junk}
@@ -62,7 +62,9 @@ TABLES = [
     ("markers", 0x20),
     ("seats", 0x30),
     ("mirrors", 0x10),
-    ("anim", 0x14),  # Stock shortcut only. See panel_animation for independent counts.
+    # Driver.exe 00890377, 00890386, including disabled tracks.
+    ("anim_descriptors", 0x10),
+    ("anim_keys", 0x10),
     ("lights", 0x40),
     ("lod_links", 0x10),
     ("attachments", 0x20),
@@ -136,7 +138,7 @@ class Hierarchy:
 
 
 def parse(data: bytes) -> Hierarchy:
-    if data[:4] != b"AWHF":
+    if len(data) < HEADER_SIZE or data[:4] != b"AWHF":
         raise ValueError(f"not AWHF: {data[:4]!r}")
     word1, word2, type_, count, hierarchy_id, pdl_size = struct.unpack_from("<6I", data, 4)
     model_uid = struct.pack("<II", word2, word1)
@@ -146,7 +148,8 @@ def parse(data: bytes) -> Hierarchy:
         "markers": struct.unpack_from("<H", data, 0x28)[0],
         "seats": data[0x2C],
         "mirrors": data[0x2D],
-        "anim": struct.unpack_from("<H", data, 0x26)[0],
+        "anim_descriptors": struct.unpack_from("<H", data, 0x2E)[0],
+        "anim_keys": struct.unpack_from("<H", data, 0x26)[0],
         "lights": struct.unpack_from("<H", data, 0x32)[0],
         "lod_links": struct.unpack_from("<H", data, 0x36)[0],
         "attachments": struct.unpack_from("<H", data, 0x50)[0],

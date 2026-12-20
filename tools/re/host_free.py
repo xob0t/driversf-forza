@@ -169,8 +169,8 @@ def vanilla_rules(path: Path) -> dict:
         rule("header +0x54 = ecf31c3d 4dcafb46 82e5e6a5").check(data[0x54:0x60].hex() == "ecf31c3d4dcafb4682e5e6a5", v)
         rule("header +0x38..0x4F all 0xFF").check(data[0x38:0x50] == b"\xff" * 24, v)
         rule("header +0x1C..0x25 all 0").check(data[0x1C:0x26] == bytes(10), v)
-        rule("header +0x2E u32 = animation blob size / 4 (0 without one)").check(
-            struct.unpack_from("<I", data, 0x2E)[0] * 4 == h.counts["anim"], (v, data[0x2E:0x32].hex())
+        rule("stock animation has four keys per descriptor").check(
+            h.counts["anim_descriptors"] * 4 == h.counts["anim_keys"], (v, data[0x2E:0x32].hex())
         )
         # Tree shape
         rule("record 0 is the only root (type 4), subtree = record count").check(
@@ -516,7 +516,7 @@ HEADER_FIELDS = [
     ("record count", 0x10, "<I"),
     ("hierarchy id", 0x14, "<I"),
     ("PDL size", 0x18, "<I"),
-    ("anim size", 0x26, "<H"),
+    ("key count", 0x26, "<H"),
     ("marker count", 0x28, "<H"),
     ("hinge count", 0x2A, "<B"),
     ("body count", 0x2B, "<B"),
@@ -739,12 +739,12 @@ FIELDS = [
     ("header", "+0x1C..0x25 zero", BLIND, "", "", ["header +0x1C..0x25 all 0"], []),
     (
         "header",
-        "+0x26 animation size, +0x2E animation count, animation blob",
+        "+0x26 key count, +0x2E descriptor count, animation tables",
         BLIND,
         "",
-        "13 vehicles (active aero?); undecoded",
-        ["header +0x2E u32 = animation blob size / 4 (0 without one)"],
-        ["count anim"],
+        "13 vehicles with panel tracks (panel-playback.md)",
+        ["stock animation has four keys per descriptor"],
+        ["count anim_descriptors", "count anim_keys"],
     ),
     (
         "header",

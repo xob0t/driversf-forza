@@ -170,7 +170,8 @@ the UID.
 | markers | 0x20 | 0x2CB0 | vec4 position, vec4 quaternion |
 | seats | 0x30 | 0x3030 | really gauges (`cockpit.md`, "Gauges"): vec4 needle pivot, vec4 dial quaternion, u32 gauge id (1 tachometer, 2 speedometer), u32 sweep (degrees per 5000 rpm / per 80 mph), u8 hide flag, 7 zero bytes |
 | mirrors | 0x10 | 0x3090 | vec4 position |
-| anim | 0x14 | 0x30B0 | stock bytes per key including descriptor overhead. See "Panel animations" below |
+| anim_descriptors | 0x10 | 0x30B0 | +0x2E rows, including unbound tracks |
+| anim_keys | 0x10 | 0x30B0 | +0x26 rows. See "Panel animations" below |
 | lights | 0x40 | 0x30B0 | vec4 position, vec4 direction, f32 π, f32 π, u32 id, u32 flags, vec4 junk |
 | LOD links | 0x10 | 0x3470 | u64 interior part UID, u64 exterior part UID, halves swapped, -1 = none |
 | attachments | 0x20 | 0x34F0 | vec4 position, 16 bytes (an exterior part UID, then junk) |

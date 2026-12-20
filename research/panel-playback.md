@@ -175,9 +175,8 @@ the following byte comparisons. A bound record can own multiple tracks.
 The last row includes ten cars with a table but no bound records.
 The sampler predicts the local curve at a given clip time. It doesn't
 simulate the state machine, float32 clock drift, rendering or damage.
-Only the dedicated codec handles non-stock key counts on this branch.
-Before integrating it into the converter, update the shared UPVH layout
-and any consumers still assuming 20 bytes times header +26.
+The shared UPVH parser and tree writer now use both counts. The codec
+reads their table boundaries and validates channel packing and key times.
 
 ### Native switch and damage (confirmed-runtime)
 
