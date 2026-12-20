@@ -112,6 +112,32 @@ class IndependentPanels(unittest.TestCase):
         result = upvh.parse(a.finish(later.encode()))
         self.assertEqual(result.vec4s("hinges")[result.records[9].hinge][:3], _ARM.pivot)
 
+    def test_detect_even_decodable_stale_writes_after_table_edits(self):
+        tree, modl = _fixture()
+        a = allocate(tree.encode(), modl, (_GROUP, _ARM), b"seed")
+        edited = Tree.decode(a.hierarchy)
+        body = edited.root.children[0]
+        body.children.insert(0, _node(3, 77, markers=b"x" * 32))
+        body.children.insert(0, _node(17, 0, lights=bytes(64)))
+        data = edited.encode()
+        self.assertEqual(a.finish(data), data)
+        h = upvh.parse(data)
+        self.assertEqual(pa.read(data).bindings, {9: range(1), 10: range(1, 2)})
+        # +10 is the opaque descriptor tail. A changed key component and
+        # exchanged bindings also pass the codec's structural checks.
+        for at in (h.offsets["anim_descriptors"] + 10, h.offsets["anim_keys"] + 16):
+            bad = bytearray(data)
+            bad[at] ^= 1
+            pa.read(bytes(bad))
+            with self.assertRaisesRegex(ValueError, "changed after allocation"):
+                a.finish(bytes(bad))
+        bad = bytearray(data)
+        for i in (9, 10):
+            bad[upvh.HEADER_SIZE + i * upvh.RECORD_SIZE + 0x28] ^= 1
+        pa.read(bytes(bad))
+        with self.assertRaisesRegex(ValueError, "changed after allocation"):
+            a.finish(bytes(bad))
+
     def test_capacity_and_unsupported_ownership(self):
         for slots, models, hinges in ((31, 31, 1), (4, 63, 1), (4, 4, 31)):
             tree, modl = _fixture()

@@ -58,6 +58,7 @@ class Allocation:
         Mirror moves may have changed the record indices, so resolve by pair.
         """
         h = upvh.parse(data)
+        _check_animation(upvh.parse(self.hierarchy), h)
         records = {(r.slot, r.model): r for r in h.records if r.type == 1}
         out = bytearray(data)
         for pair, group in self.groups.items():
@@ -67,6 +68,26 @@ class Allocation:
             at = h.offsets["hinges"] + r.hinge * 0x30
             struct.pack_into("<3f", out, at, *group.pivot)
         return bytes(out)
+
+
+def _check_animation(expected: upvh.Hierarchy, actual: upvh.Hierarchy) -> None:
+    """Catch stale absolute table writes, even if the result still decodes.
+    A light or marker insertion can change every subsequent record index.
+    """
+
+    def bindings(h):
+        return Counter(
+            (r.uid, r.type, r.role, r.slot, r.model, r.raw[0x28:0x2A])
+            for r in h.records
+            if r.raw[0x28:0x2A] != b"\xff\x00"
+        )
+
+    if (
+        expected.table("anim_descriptors") != actual.table("anim_descriptors")
+        or expected.table("anim_keys") != actual.table("anim_keys")
+        or bindings(expected) != bindings(actual)
+    ):
+        raise ValueError("panel animation changed after allocation; plan lamps after bind_panels")
 
 
 def _spoiler(tree: Tree) -> Node:
