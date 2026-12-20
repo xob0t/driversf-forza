@@ -483,6 +483,210 @@ class TestGuiAssetsAndCarRender(unittest.TestCase):
             self.assertEqual(bytes(img_sub.px), bytes(img_full.px))
             self.assertTrue(np.array_equal(cov_sub, cov_full))
 
+    def test_scene_bounds_and_pos_f32_cache_invalidate_on_rebind(self) -> None:
+        pos1 = np.array([[[0.0, 1.0, 2.0], [3.0, -1.0, 4.0], [1.0, 2.0, 0.0]]], dtype=np.float32)
+        nrm = np.zeros_like(pos1)
+        uv = np.zeros((1, 3, 2), dtype=np.float32)
+        ao = np.ones((1, 3), dtype=np.float32)
+        mat = np.zeros((1,), dtype=np.int32)
+        scene = car_render.Scene(pos1, nrm, uv, ao, mat, [])
+        lo1, hi1 = scene.bounds()
+        self.assertTrue(np.array_equal(lo1, np.array([0.0, -1.0, 0.0], dtype=np.float32)))
+        self.assertTrue(np.array_equal(hi1, np.array([3.0, 2.0, 4.0], dtype=np.float32)))
+        self.assertIs(scene.bounds()[0], lo1)
+        f1 = scene._pos_f32()
+        self.assertIs(scene._pos_f32(), f1)
+        self.assertTrue(f1.flags.c_contiguous)
+        pos2 = np.array([[[-5.0, 0.0, 1.0], [2.0, 6.0, 3.0], [0.0, 0.0, 0.0]]], dtype=np.float32)
+        scene.pos = pos2
+        lo2, hi2 = scene.bounds()
+        self.assertTrue(np.array_equal(lo2, np.array([-5.0, 0.0, 0.0], dtype=np.float32)))
+        self.assertTrue(np.array_equal(hi2, np.array([2.0, 6.0, 3.0], dtype=np.float32)))
+        self.assertIsNot(scene._pos_f32(), f1)
+
+    def test_car_render_base_u8_and_to_rgba_active_bit_exact(self) -> None:
+        rng = np.random.default_rng(123)
+        raw = rng.integers(0, 256, (64, 4), dtype=np.uint8)
+        f32 = raw.astype(np.float32) / 255
+        colour = np.array([0.35, 0.12, 0.78], dtype=np.float32)
+        colour_arr = rng.uniform(0.0, 1.0, (64, 3)).astype(np.float32)
+        for kind, packed, col in (
+            ("paint", True, colour_arr),
+            ("paint", False, colour_arr),
+            ("textured", False, colour),
+            ("lights", False, colour),
+            ("trim", False, colour),
+        ):
+            mat = car_render.Material(kind, colour, None, packed)
+            got = car_render._base_u8(mat, raw, col, 64)
+            ref = car_render._base(mat, f32, col, 64)
+            self.assertTrue(np.array_equal(got, ref), f"mismatch for {(kind, packed)}")
+
+        rgb = np.zeros((16 * 20, 3), dtype=np.float32)
+        alpha = np.zeros((16 * 20,), dtype=np.float32)
+        active = np.flatnonzero((np.arange(16 * 20) % 3) == 0)
+        rgb[active] = rng.uniform(0.0, 1.5, (len(active), 3)).astype(np.float32)
+        alpha[active] = rng.uniform(0.0, 1.0, len(active)).astype(np.float32)
+        self.assertTrue(
+            np.array_equal(
+                car_render.to_rgba(rgb, alpha, 20, 16, active=active),
+                car_render.to_rgba(rgb, alpha, 20, 16),
+            )
+        )
+
+    def test_dilate_rect_and_paste_and_multi_maker_edge_case(self) -> None:
+        # _dilate_rect cropped vs direct pixel-by-pixel asymmetric dilation reference
+        for mask in (
+            np.zeros((24, 32), dtype=bool),
+            np.pad(np.ones((4, 5), dtype=bool), ((10, 10), (13, 14))),
+            np.pad(np.ones((3, 3), dtype=bool), ((0, 21), (29, 0))),
+        ):
+            got = gui_assets._dilate_rect(mask, (3, 2, 4, 1))
+            ref = np.zeros_like(mask)
+            for py, px in zip(*np.nonzero(mask)):
+                ref[max(0, py - 2) : min(mask.shape[0], py + 2), max(0, px - 3) : min(mask.shape[1], px + 5)] = True
+            self.assertTrue(np.array_equal(got, ref))
+
+        # Image.paste exact parity (0, 255, and partial alpha)
+        rng = np.random.default_rng(9)
+        dst1 = gui_assets.Image(16, 12)
+        dst1.px[:] = rng.integers(0, 256, 16 * 12 * 4, dtype=np.uint8).tobytes()
+        dst2 = gui_assets.Image(16, 12, bytearray(dst1.px))
+        src = gui_assets.Image(10, 8)
+        s_arr = rng.integers(0, 256, (8, 10, 4), dtype=np.uint8)
+        s_arr[0:2, :, 3] = 0
+        s_arr[2:4, :, 3] = 255
+        src.px[:] = s_arr.tobytes()
+        dst1.paste(src, 4, 3)
+        # Reference full-frame Porter-Duff over (matching pre-optimization Image.paste)
+        da = dst2.array().astype(np.float64)
+        sa = src.array().astype(np.float64)
+        sub = da[3:11, 4:14]
+        a = sa[..., 3] / 255
+        b = sub[..., 3] / 255
+        out_a = a + b * (1 - a)
+        nz = a > 0
+        rgb_out = (sa[..., :3] * a[..., None] + sub[..., :3] * (b * (1 - a))[..., None]) / np.where(
+            out_a > 0, out_a, 1.0
+        )[..., None]
+        sub[nz, :3] = np.floor(rgb_out[nz] + 0.5)
+        sub[nz, 3] = np.floor(out_a[nz] * 255 + 0.5)
+        dst2.px[:] = da.astype(np.uint8).tobytes()
+        self.assertEqual(bytes(dst1.px), bytes(dst2.px))
+
+        # _multi_maker_dxt5_ref: block value with more distinct makers (>= min_makers) but < min_pics
+        # must win max() and be rejected instead of falling through to a secondary block value.
+        w, h = gui_assets.PICTURE_SIZE
+        bw, bh = w // 4, h // 4
+        hdr = dds.dds_header(w, h, 1, b"DXT5")
+        blk_a = b"\x20\x00\x40\x00\x11\x22\x33\x44"  # 4 distinct makers, 4 pics (< min_pics=5)
+        blk_b = b"\x60\x00\x80\x00\x55\x66\x77\x88"  # 3 distinct makers, 6 pics (>= min_pics=5)
+        by, bx = gui_assets.PANEL[1] // 4, gui_assets.PANEL[0] // 4
+        dds_list, makers = [], []
+        for i in range(10):
+            arr = np.zeros((bh, bw, 16), dtype=np.uint8)
+            arr[:, :, 8:16] = 0
+            arr[by, bx, 8:16] = np.frombuffer(blk_a if i < 4 else blk_b, np.uint8)
+            dds_list.append(hdr + arr.tobytes())
+            makers.append(i if i < 4 else 10 + (i % 3))
+        _, ref_known = gui_assets._multi_maker_dxt5_ref(dds_list, makers, min_makers=3, min_pics=5)
+        self.assertFalse(bool(ref_known[by * 4 : (by + 1) * 4, bx * 4 : (bx + 1) * 4].any()))
+
+
+class TestHostSelectAndLintInProcess(unittest.TestCase):
+    def test_gamedb_tables_minimal_schema_and_vertex_roots(self) -> None:
+        import sqlite3
+
+        from dsfforza.build import host_select as hs
+        from dsfforza.convert.damage import part_components
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "min.slt"
+            con = sqlite3.connect(db)
+            con.executescript(
+                "CREATE TABLE Data_Car (Id, MediaName, Year, CylinderID);"
+                "CREATE TABLE List_Cylinders (CylinderID, Number);"
+                "CREATE TABLE Data_CarBody (Id);"
+                "INSERT INTO List_Cylinders VALUES (1, 6);"
+                "INSERT INTO Data_Car VALUES (4, 'TEST_Car_99', 1999, 1);"
+                "INSERT INTO Data_CarBody VALUES (4000);"
+            )
+            con.commit()
+            con.close()
+            cars, bodies = hs._gamedb_tables(db)
+            self.assertEqual(cars["test_car_99"]["CylNumber"], 6)
+            self.assertEqual(bodies[4000], {"Id": 4000})
+
+        tris = [(0, 1, 2), (2, 3, 4), (5, 6, 7), (7, 8, 5), (9, 10, 11)]
+        roots = hs._vertex_roots([t[0] for t in tris], [t[1] for t in tris], [t[2] for t in tris], 12)
+        got_groups = {}
+        for ti, t in enumerate(tris):
+            got_groups.setdefault(roots[t[0]], []).append(ti)
+        ref_groups = {}
+        for ti, cid in enumerate(part_components([[t[0], t[1], t[2]] for t in tris])):
+            ref_groups.setdefault(cid, []).append(ti)
+        self.assertEqual(sorted(got_groups.values()), sorted(ref_groups.values()))
+
+    def test_lint_all_in_process_matches_subprocess_and_vanilla_cache_roundtrip(self) -> None:
+        import subprocess
+        import sys
+
+        from dsfforza.formats.vehicles import SSLP_RECORD
+
+        # Pack/unpack round-trip of vanilla lint base
+        key = ("c:\\fake\\dngvehicles.sp", 123456, 7890123)
+        sample_base = {
+            "vehcs": [(0, 512, "Car_A", b"\x01" * 16), (1, 256, "Car_B", b"\x02" * 8)],
+            "sound_contents": [{100: b"a" * 20, 200: b"b" * 20}],
+            "sound_cars": [(62, 0, True, 0), (63, 1, False, -1)],
+        }
+        packed = port_batch._pack_vanilla_lint_base(key, sample_base)
+        self.assertEqual(port_batch._unpack_vanilla_lint_base(packed, key), sample_base)
+        self.assertIsNone(port_batch._unpack_vanilla_lint_base(packed, ("other", 123456, 7890123)))
+
+        # In-process lint_all vs subprocess upvh lint-many on a synthetic 2-car archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp = root / "archive.sp"
+            sslp_hdr = bytearray(0x1C)
+            struct.pack_into("<H", sslp_hdr, 2, 2)
+            sslp_body = SSLP_RECORD.pack(1, 0, 0) + SSLP_RECORD.pack(2, 1, 0)
+            vehc0 = _node("VEHC", [_node("NONR", [_leaf("MODL", b"\0" * 16), _leaf("UPVH", b"BAD!")], align=4)])
+            vehc1 = _node("VEHC", [_node("NONR", [_leaf("MODL", b"\0" * 16), _leaf("UPVH", b"BAD!")], align=4)])
+            ssic = _node("SSIC", [_node("NONR", [_leaf("SSLP", bytes(sslp_hdr) + sslp_body)], align=4)])
+            with sp.open("wb") as f:
+                write_chunk(f, None, [vehc0, vehc1, ssic])
+            cars = [
+                {"media": "CAR_A", "spool_id": 1, "host": 266},
+                {"media": "CAR_B", "spool_id": 2, "host": 266},
+            ]
+            with mock.patch.dict(os.environ, {"DSFFORZA_CACHE_DIR": tmp}):
+                facts_in = port_batch.lint_all(sp, sp, cars, 1, log=lambda *_: None, facts=True)
+            cmd = [
+                sys.executable,
+                "-m",
+                "dsfforza.formats.upvh",
+                "lint-many",
+                str(sp),
+                "--vanilla",
+                str(sp),
+                "--jobs",
+                "1",
+                "--facts",
+                "--car",
+                "1:266",
+                "--car",
+                "2:266",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            rows = {
+                json.loads(line)["id"]: json.loads(line) for line in res.stdout.splitlines() if line.startswith("{")
+            }
+            for c in cars:
+                r = rows[c["spool_id"]]
+                self.assertEqual(c["lint"], "ok" if r["ok"] else r["text"].strip())
+                self.assertEqual(facts_in[c["media"]], r["facts"])
+
 
 if __name__ == "__main__":
     unittest.main()

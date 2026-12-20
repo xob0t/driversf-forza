@@ -37,6 +37,7 @@ from __future__ import annotations
 import functools
 import math
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -275,6 +276,25 @@ class Scene:
 
     fibre: np.ndarray | None = None  # (T,3,3), oT5 at each carbon corner
 
+    def bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """Cached (lo, hi) corners of self.pos, invalidated if self.pos is rebound."""
+        cached = self.__dict__.get("_bounds_cache")
+        if cached is not None and cached[0] is self.pos:
+            return cached[1]
+        pts = self.pos.reshape(-1, 3)
+        res = (pts.min(axis=0), pts.max(axis=0))
+        self.__dict__["_bounds_cache"] = (self.pos, res)
+        return res
+
+    def _pos_f32(self) -> np.ndarray:
+        """Cached C-contiguous float32 array of self.pos, invalidated if self.pos is rebound."""
+        cached = self.__dict__.get("_pos_f32_cache")
+        if cached is not None and cached[0] is self.pos:
+            return cached[1]
+        arr = np.ascontiguousarray(self.pos, dtype=np.float32)
+        self.__dict__["_pos_f32_cache"] = (self.pos, arr)
+        return arr
+
     @property
     def glass(self) -> np.ndarray:
         kinds = np.array([m.kind == "glass" for m in self.materials])
@@ -349,6 +369,7 @@ class Scene:
 
 _SHARED: dict = {}
 SHARED_KEEP = 2  # archives whose shared materials stay read (render_compare diff reads two)
+_CACHE_LOCK = threading.Lock()
 
 
 def _decode_texture(stream, texc) -> np.ndarray:
@@ -363,50 +384,97 @@ def _decode_texture(stream, texc) -> np.ndarray:
 _SHALLOW_INDEX: dict[tuple[str, int, int], tuple[list, dict[int, int]]] = {}
 
 
+def _parse_drsp_shallow(stream, mdxn, *, need_mesh: bool = True):
+    """Parse MDXN -> DRSP(s) -> direct children, leaving MACO's MARC/MARP trees unparsed
+    until a material UID is actually used by a rendered submodel."""
+    from dsfforza.formats.chnk import parse_entry
+
+    if mdxn.children is None:
+        mdxn = parse_entry(stream, mdxn, depth=1)
+    mesh_tags = ("VXCK", "IXCK", "SBMC") if need_mesh else ()
+    for drsp in mdxn.children:
+        if drsp.tag != "DRSP":
+            continue
+        if drsp.children is None:
+            drsp.children = parse_entry(stream, drsp, depth=0).children
+        new_kids = []
+        for c in drsp.children:
+            if c.children is None and c.tag in ("TEXC", "MACO", *mesh_tags):
+                c = parse_entry(stream, c, depth=0)
+            new_kids.append(c)
+        drsp.children = new_kids
+    return mdxn
+
+
+def _parse_vehc_shallow(stream, orig, *, need_mesh: bool = True):
+    """Parse a VEHC's NONR fully and its MDXN/DRSP shallowly (no MACO MARC/MARP recursion)."""
+    from dsfforza.formats.chnk import parse_entry
+
+    vehc = parse_entry(stream, orig, depth=0)
+    new_kids = []
+    for c in vehc.children:
+        if c.tag == "NONR":
+            new_kids.append(parse_entry(stream, c))
+        elif c.tag == "MDXN":
+            new_kids.append(_parse_drsp_shallow(stream, c, need_mesh=need_mesh))
+        else:
+            new_kids.append(c)
+    vehc.children = new_kids
+    return vehc
+
+
 def _shallow_archive(archive: Path, stream) -> tuple[list, dict[int, int]]:
-    """Parse only the root entry table (depth=0) and SSIC once per archive file version,
-    returning (root_entries_with_parsed_SSIC, {spool_id: root_index})."""
-    from dsfforza.formats.vehicles import open_shallow
+    """Parse only the root entry table (depth=0) and SSIC (with MACO MARC/MARP trees left
+    unparsed) once per archive file version, returning (root_entries, {spool_id: root_index})."""
+    from dsfforza.formats.chnk import parse_entry, read_chunk
+    from dsfforza.formats.vehicles import parse_sslp
 
     st = archive.stat()
     key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
-    hit = _SHALLOW_INDEX.get(key)
-    if hit is not None:
+    with _CACHE_LOCK:
+        hit = _SHALLOW_INDEX.get(key)
+        if hit is not None:
+            return hit
+        while len(_SHALLOW_INDEX) >= SHARED_KEEP:
+            del _SHALLOW_INDEX[next(iter(_SHALLOW_INDEX))]
+        root_entries = read_chunk(stream, 0, depth=0).entries
+        ssic_idx = next(i for i, e in enumerate(root_entries) if e.tag == "SSIC")
+        ssic = parse_entry(stream, root_entries[ssic_idx], depth=0)
+        ssic.children = [
+            parse_entry(stream, c)
+            if c.tag == "NONR"
+            else (_parse_drsp_shallow(stream, c, need_mesh=False) if c.tag == "MDXN" else c)
+            for c in ssic.children
+        ]
+        root_entries[ssic_idx] = ssic
+        sslp = parse_sslp(payload(stream, child(child(ssic, "NONR"), "SSLP")))
+        by_id = {sid: idx for sid, idx, _ in sslp}
+        hit = (root_entries, by_id)
+        _SHALLOW_INDEX[key] = hit
         return hit
-    while len(_SHALLOW_INDEX) >= SHARED_KEEP:
-        del _SHALLOW_INDEX[next(iter(_SHALLOW_INDEX))]
-    root_entries, ssic, sslp = open_shallow(stream)
-    for i, e in enumerate(root_entries):
-        if e.tag == "SSIC":
-            root_entries[i] = ssic
-            break
-    by_id = {sid: idx for sid, idx, _ in sslp}
-    hit = (root_entries, by_id)
-    _SHALLOW_INDEX[key] = hit
-    return hit
 
 
-def _shared(archive: Path, stream, entries) -> tuple[dict, dict]:
-    """The archive's shared SSIC materials and textures (uid -> info / lazily decoded
-    texture entry), read once per archive file version."""
-    from dsfforza.convert import dsf_materials as dm
+def _shared(archive: Path, stream, entries) -> tuple[dict, dict, dict, dict]:
+    """The archive's shared SSIC materials and textures (uid -> MACO entry / parsed info /
+    TEXC entry / decoded texture), indexed once per archive file version without parsing
+    unused MACO MARC/MARP trees."""
     from dsfforza.formats.chnk import walk
 
     st = archive.stat()
     key = (str(archive.resolve()), st.st_size, st.st_mtime_ns)
-    if key not in _SHARED:
-        while len(_SHARED) >= SHARED_KEEP:
-            del _SHARED[next(iter(_SHARED))]
-        materials, textures = {}, {}
-        ssic = next(e for e in entries if e.tag == "SSIC")
-        for _, e in walk(ssic.children):
-            if e.tag == "TEXC":
-                textures[payload(stream, child(e, "UIDC"))[:8]] = e
-            elif e.tag == "MACO":
-                info = dm.material_info(stream, e)
-                materials[info["uid"]] = info
-        _SHARED[key] = (materials, textures, {})
-    return _SHARED[key]
+    with _CACHE_LOCK:
+        if key not in _SHARED:
+            while len(_SHARED) >= SHARED_KEEP:
+                del _SHARED[next(iter(_SHARED))]
+            maco_entries, textures = {}, {}
+            ssic = next(e for e in entries if e.tag == "SSIC")
+            for _, e in walk(ssic.children):
+                if e.tag == "TEXC":
+                    textures[payload(stream, child(e, "UIDC"))[:8]] = e
+                elif e.tag == "MACO":
+                    maco_entries[payload(stream, child(e, "MAHE"))[:8]] = e
+            _SHARED[key] = (maco_entries, {}, textures, {})
+        return _SHARED[key]
 
 
 def _elements(vb) -> dict:
@@ -444,26 +512,82 @@ def _quat_matrix(q) -> np.ndarray:
     )
 
 
-def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None):
+def _vb_semantic(vb, cache: dict, semantic: int) -> np.ndarray | None:
+    """Decode one vertex buffer semantic on demand into float32, cached per VB."""
+    from dsfforza.formats import vehicle_mesh as vm
+
+    entry = cache.get(vb.uid)
+    if entry is None:
+        raw = np.frombuffer(vb.data, np.uint8)[: vb.count * vb.stride].reshape(vb.count, vb.stride)
+        by_sem = {}
+        for e in vb.elements:
+            by_sem.setdefault(e.semantic, e)
+        entry = {"raw": raw, "elems": by_sem, "dec": {}}
+        cache[vb.uid] = entry
+    dec = entry["dec"]
+    if semantic in dec:
+        return dec[semantic]
+    e = entry["elems"].get(semantic)
+    if e is None:
+        dec[semantic] = None
+        return None
+    fmt, size = vm.COMPONENT_TYPES[e.type]
+    dtype = {"h": "<i2", "B": "u1", "e": "<f2"}[fmt]
+    block = np.ascontiguousarray(entry["raw"][:, e.offset : e.offset + e.components * size])
+    arr = block.view(dtype).reshape(vb.count, e.components).astype(np.float32)
+    dec[semantic] = arr
+    return arr
+
+
+def _vb_pos_ao(vb, cache: dict) -> tuple[np.ndarray, np.ndarray | None]:
+    """Per-vertex scaled positions (V, 3) and optional AO (V,), computed once per VB."""
+    p = _vb_semantic(vb, cache, 0)
+    dec = cache[vb.uid]["dec"]
+    res = dec.get("_pos_ao")
+    if res is None:
+        pos_v = p[:, :3] / 4096
+        ao_v = p[:, 3] / 4096 if p.shape[1] > 3 else None
+        res = (pos_v, ao_v)
+        dec["_pos_ao"] = res
+    return res
+
+
+def _vb_normals(vb, cache: dict) -> np.ndarray | None:
+    """Per-vertex decoded normals (V, 3) float32, computed once per VB."""
+    s5 = _vb_semantic(vb, cache, 5)
+    if s5 is None:
+        return None
+    dec = cache[vb.uid]["dec"]
+    nrm_v = dec.get("_nrm")
+    if nrm_v is None:
+        nrm_v = _decode_normals(s5)
+        dec["_nrm"] = nrm_v
+    return nrm_v
+
+
+def _submodel_triangles(mesh, sub, cache: dict, *, fibre=None, positions_only: bool = False):
     """(pos, nrm, uv, ao) per triangle corner of one submodel: (n, 3, ...)."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
-    if vb.uid not in cache:
-        cache[vb.uid] = _elements(vb)
-    el = cache[vb.uid]
     idx = np.frombuffer(mesh.index_buffers[sub.index_buffer], "<u2")[
         sub.first_index : sub.first_index + sub.index_count
     ].astype(np.int64)
     idx = idx[: len(idx) // 3 * 3] + sub.base_vertex
     idx = idx[(idx < vb.count).reshape(-1, 3).all(axis=1).repeat(3)]
-    p = el[0][idx]
-    pos = (p[:, :3] / 4096).reshape(-1, 3, 3)
-    ao = (p[:, 3] / 4096 if p.shape[1] > 3 else np.full(len(idx), 0.5, np.float32)).reshape(-1, 3)
-    nrm = _decode_normals(el[5][idx]).reshape(-1, 3, 3) if 5 in el else None
-    uv = el[8][idx, :2].reshape(-1, 3, 2) if 8 in el else np.zeros((len(idx) // 3, 3, 2), np.float32)
+    pos_v, ao_v = _vb_pos_ao(vb, cache)
+    pos = pos_v[idx].reshape(-1, 3, 3)
+    if positions_only:
+        return pos, None, None, None
+    ao = (ao_v[idx] if ao_v is not None else np.full(len(idx), 0.5, np.float32)).reshape(-1, 3)
+    nrm_v = _vb_normals(vb, cache)
+    nrm = nrm_v[idx].reshape(-1, 3, 3) if nrm_v is not None else None
+    s8 = _vb_semantic(vb, cache, 8)
+    uv = s8[idx, :2].reshape(-1, 3, 2) if s8 is not None else np.zeros((len(idx) // 3, 3, 2), np.float32)
     if fibre is not None:
         # s12.w carries the angle about the panel normal in its spherical basis.
-        phi = (el[5][idx, 1] - 128) / 128 * math.pi
-        a = el[12][idx, 3:4]
+        s5 = _vb_semantic(vb, cache, 5)
+        s12 = _vb_semantic(vb, cache, 12)
+        phi = (s5[idx, 1] - 128) / 128 * math.pi
+        a = s12[idx, 3:4]
         axis = np.column_stack((np.cos(phi), np.zeros_like(phi), -np.sin(phi)))
         polar = np.cross(axis, nrm.reshape(-1, 3))
         fibre.append((polar * np.cos(a) + axis * np.sin(a)).reshape(-1, 3, 3))
@@ -476,9 +600,7 @@ def _fades_in(mesh, sub, cache: dict) -> bool:
     programs fade it in with the wheel's speed (opacity 2.5 b - 0.15; SSIC GPCH 21 to 40),
     so it is invisible at rest (issue #221). Byte 3 = 1 is always drawn, 0 fades out."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
-    if vb.uid not in cache:
-        cache[vb.uid] = _elements(vb)
-    s9 = cache[vb.uid].get(9)
+    s9 = _vb_semantic(vb, cache, 9)
     if s9 is None or s9.shape[1] < 4:
         return False
     idx = np.frombuffer(mesh.index_buffers[sub.index_buffer], "<u2")[
@@ -674,22 +796,30 @@ def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
     return hubs, part_hubs
 
 
+def _parse_vehc_nonr(stream, orig):
+    """Parse a VEHC's top-level children and its NONR subtree, leaving MDXN unparsed."""
+    from dsfforza.formats.chnk import parse_entry
+
+    vehc = parse_entry(stream, orig, depth=0)
+    vehc.children = [parse_entry(stream, c) if c.tag == "NONR" else c for c in vehc.children]
+    return vehc
+
+
 def load_silhouette(archive: Path, spool_id: int) -> Scene:
     """Clean exterior (kind 2) and rest-hub wheels, positions only (no texture or material
     decoding): the minimal Scene needed by coverage()."""
     from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.formats.chnk import parse_entry
 
     archive = Path(archive)
     with archive.open("rb") as stream:
         root_entries, by_id = _shallow_archive(archive, stream)
         entries = list(root_entries)
-        kinds = {}
-        for kind in (0, 2):
-            idx = by_id[spool_id + kind * 1000]
-            entries[idx] = kinds[kind] = parse_entry(stream, root_entries[idx])
-        hubs, part_hubs = _silhouette_hubs(stream, kinds[0], kinds[2])
-    _, mesh = vm.load(archive, by_id[spool_id + 2000], entries)
+        idx0 = by_id[spool_id]
+        idx2 = by_id[spool_id + 2000]
+        entries[idx0] = full = _parse_vehc_nonr(stream, root_entries[idx0])
+        entries[idx2] = ext = _parse_vehc_shallow(stream, root_entries[idx2], need_mesh=True)
+        hubs, part_hubs = _silhouette_hubs(stream, full, ext)
+    _, mesh = vm.load(archive, idx2, entries)
     cache: dict = {}
     seen: set = set()
     parts_pos: list[np.ndarray] = []
@@ -702,7 +832,7 @@ def load_silhouette(archive: Path, spool_id: int) -> Scene:
             if key in seen or (wheel and _fades_in(mesh, sub, cache)):
                 continue
             seen.add(key)
-            pos, _, _, _ = _submodel_triangles(mesh, sub, cache)
+            pos, _, _, _ = _submodel_triangles(mesh, sub, cache, positions_only=True)
             if not len(pos):
                 continue
             if wheel:
@@ -903,17 +1033,15 @@ def _submodel_s9(mesh, sub, cache: dict) -> np.ndarray | None:
     """Vertex semantic 9 per triangle corner of one submodel (n, 3, 4), in
     _submodel_triangles' order; None without it."""
     vb = mesh.vertex_buffers[sub.vertex_buffer]
-    if vb.uid not in cache:
-        cache[vb.uid] = _elements(vb)
-    el = cache[vb.uid]
-    if 9 not in el:
+    s9 = _vb_semantic(vb, cache, 9)
+    if s9 is None:
         return None
     idx = np.frombuffer(mesh.index_buffers[sub.index_buffer], "<u2")[
         sub.first_index : sub.first_index + sub.index_count
     ].astype(np.int64)
     idx = idx[: len(idx) // 3 * 3] + sub.base_vertex
     idx = idx[(idx < vb.count).reshape(-1, 3).all(axis=1).repeat(3)]
-    return el[9][idx].reshape(-1, 3, el[9].shape[1])
+    return s9[idx].reshape(-1, 3, s9.shape[1])
 
 
 def light_table(stream, full) -> dict[int, LampInfo]:
@@ -941,10 +1069,22 @@ def _load_scene_direct(
     from dsfforza.formats.chnk import read_chunk
 
     root_entries, _ = _shallow_archive(vanilla_sp, v_stream)
-    shared_mats, shared_tex, decoded = _shared(vanilla_sp, v_stream, root_entries)
-    chunk_entries = read_chunk(c_stream, 0).entries
-    kinds = {k: chunk_entries[k] for k in range(min(3, len(chunk_entries)))}
-    index = {k: k for k in kinds}
+    shared_macos, shared_mats, shared_tex, decoded = _shared(vanilla_sp, v_stream, root_entries)
+    chunk_entries = read_chunk(c_stream, 0, depth=0).entries
+    lazy_ext = entry == "exterior" and not interior and len(chunk_entries) >= 3
+    kinds: dict[int, object] = {}
+    deferred: dict[int, object] = {}
+    for k in range(min(3, len(chunk_entries))):
+        if lazy_ext and k == 0:
+            vehc = _parse_vehc_nonr(c_stream, chunk_entries[k])
+            chunk_entries[k] = kinds[k] = vehc
+            deferred[k] = vehc
+        elif lazy_ext and k == 1:
+            deferred[k] = chunk_entries[k]
+        else:
+            vehc = _parse_vehc_shallow(c_stream, chunk_entries[k], need_mesh=True)
+            chunk_entries[k] = kinds[k] = vehc
+    index = {k: k for k in range(min(3, len(chunk_entries)))}
     return _build_scene(
         chunk_path,
         c_stream,
@@ -952,6 +1092,7 @@ def _load_scene_direct(
         kinds,
         index,
         v_stream,
+        shared_macos,
         shared_mats,
         shared_tex,
         decoded,
@@ -959,6 +1100,7 @@ def _load_scene_direct(
         entry=entry,
         mask=mask,
         physical=physical,
+        deferred_kinds=deferred,
     )
 
 
@@ -966,25 +1108,33 @@ def _load_scene(
     archive: Path, stream, spool_id: int, entries, interior: bool, entry="exterior", mask=None, physical=False
 ) -> Scene:
     from dsfforza.formats import upvh as uv
-    from dsfforza.formats.chnk import Entry, parse_entry
+    from dsfforza.formats.chnk import Entry
 
+    deferred: dict[int, Entry] = {}
     if entries is None:
         root_entries, by_id = _shallow_archive(archive, stream)
         entries = list(root_entries)
         kinds: dict[int, Entry] = {}
         index: dict[int, int] = {}
+        lazy_ext = entry == "exterior" and not interior
         for kind in (0, 1, 2):
             sid = spool_id + kind * 1000
             if sid in by_id:
                 idx = by_id[sid]
-                vehc = parse_entry(stream, root_entries[idx])
-                entries[idx] = vehc
-                kinds[kind] = vehc
                 index[kind] = idx
+                if lazy_ext and kind == 0:
+                    vehc = _parse_vehc_nonr(stream, root_entries[idx])
+                    entries[idx] = kinds[kind] = vehc
+                    deferred[kind] = vehc
+                elif lazy_ext and kind == 1:
+                    deferred[kind] = root_entries[idx]
+                else:
+                    vehc = _parse_vehc_shallow(stream, root_entries[idx], need_mesh=True)
+                    entries[idx] = kinds[kind] = vehc
     else:
         kinds = uv.entries_for(stream, entries, spool_id, None)
         index = {k: entries.index(v) for k, v in kinds.items()}
-    shared_mats, shared_tex, decoded = _shared(archive, stream, entries)
+    shared_macos, shared_mats, shared_tex, decoded = _shared(archive, stream, entries)
     return _build_scene(
         archive,
         stream,
@@ -992,6 +1142,7 @@ def _load_scene(
         kinds,
         index,
         stream,
+        shared_macos,
         shared_mats,
         shared_tex,
         decoded,
@@ -999,7 +1150,29 @@ def _load_scene(
         entry=entry,
         mask=mask,
         physical=physical,
+        deferred_kinds=deferred,
     )
+
+
+_OPTICS_MARP_PARAMS = frozenset(
+    {
+        "g_v4DecalMode",
+        "g_v4TrimMode",
+        "g_v4LensFilterScale",
+        "g_v4LensFresnel",
+        "g_v4CoverGlassColor",
+        "g_v4BackingGlass",
+    }
+)
+_GLOBAL_MAT_UIDS = PAINT_UIDS | GLASS_UIDS | INTERIOR_GLASS_UIDS | TRIM_UIDS | TYRE_UIDS | CHROME_UIDS
+
+
+def _ensure_maco_parsed(stream, maco):
+    from dsfforza.formats.chnk import parse_entry
+
+    if maco.children is None or any(c.tag == "MARC" and c.children is None for c in maco.children):
+        return parse_entry(stream, maco)
+    return maco
 
 
 def _build_scene(
@@ -1009,6 +1182,7 @@ def _build_scene(
     kinds: dict,
     index: dict[int, int],
     shared_stream,
+    shared_macos: dict,
     shared_mats: dict,
     shared_tex: dict,
     decoded: dict,
@@ -1017,48 +1191,111 @@ def _build_scene(
     entry="exterior",
     mask=None,
     physical: bool = False,
+    deferred_kinds: dict | None = None,
 ) -> Scene:
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh as uv
     from dsfforza.formats import vehicle_mesh as vm
 
     texc_entries: dict[bytes, object] = {}
+    maco_entries: dict[bytes, object] = {}
     textures: dict[bytes, np.ndarray] = {}
     infos: dict[bytes, dict] = {}
-    for vehc in kinds.values():
-        for e in child(child(vehc, "MDXN"), "DRSP").children:
+    deferred = dict(deferred_kinds or {})
+
+    def _index_drsp(vehc, *, overwrite: bool) -> None:
+        mdxn = child(vehc, "MDXN")
+        if mdxn.children is None:
+            mdxn = _parse_drsp_shallow(stream, mdxn, need_mesh=False)
+            vehc.children = [mdxn if c.tag == "MDXN" else c for c in vehc.children]
+        for e in child(mdxn, "DRSP").children:
             if e.tag == "TEXC":
-                texc_entries[payload(stream, child(e, "UIDC"))[:8]] = e
+                u = payload(stream, child(e, "UIDC"))[:8]
+                if overwrite or u not in texc_entries:
+                    texc_entries[u] = e
             elif e.tag == "MACO":
-                info = dm.material_info(stream, e)
-                has_optics = bool(
-                    info["params"]
-                    & {
-                        "g_v4DecalMode",
-                        "g_v4TrimMode",
-                        "g_v4LensFilterScale",
-                        "g_v4LensFresnel",
-                        "g_v4CoverGlassColor",
-                        "g_v4BackingGlass",
-                    }
-                )
-                if physical or has_optics:
-                    info["floats"], info["vec4s"], info["tex_uids"] = _marp_params(stream, e)
-                infos[info["uid"]] = info
+                u = payload(stream, child(e, "MAHE"))[:8]
+                if overwrite or u not in maco_entries:
+                    maco_entries[u] = e
+
+    # Index already-parsed VEHC DRSPs in ascending kind order (later kind wins, matching 0 < 1 < 2).
+    for k, vehc in kinds.items():
+        if k not in deferred:
+            _index_drsp(vehc, overwrite=True)
+
+    def _load_deferred() -> None:
+        if not deferred:
+            return
+        # Load missing kinds in descending precedence (1 then 0) without overwriting kind 2 entries.
+        for k in sorted(deferred, reverse=True):
+            raw = deferred.pop(k)
+            if raw.children is None:
+                vehc = _parse_vehc_shallow(stream, raw, need_mesh=False)
+                entries[index[k]] = kinds[k] = vehc
+            else:
+                vehc = raw
+            _index_drsp(vehc, overwrite=False)
+
+    def _shared_mat_info(uid: bytes) -> dict | None:
+        info = shared_mats.get(uid)
+        if info is not None:
+            return info
+        with _CACHE_LOCK:
+            info = shared_mats.get(uid)
+            if info is not None:
+                return info
+            e = shared_macos.get(uid)
+            if e is None:
+                return None
+            e = _ensure_maco_parsed(shared_stream, e)
+            shared_macos[uid] = e
+            info = dm.material_info(shared_stream, e)
+            shared_mats[uid] = info
+            return info
+
+    def _material_info(uid: bytes) -> dict | None:
+        info = infos.get(uid)
+        if info is not None:
+            return info
+        e = maco_entries.get(uid)
+        if e is None and deferred and uid not in _GLOBAL_MAT_UIDS:
+            _load_deferred()
+            e = maco_entries.get(uid)
+        if e is None:
+            return _shared_mat_info(uid)
+        e = _ensure_maco_parsed(stream, e)
+        maco_entries[uid] = e
+        info = dm.material_info(stream, e)
+        if physical or bool(info["params"] & _OPTICS_MARP_PARAMS):
+            info["floats"], info["vec4s"], info["tex_uids"] = _marp_params(stream, e)
+        infos[uid] = info
+        return info
+
+    def _texc_entry(uid: bytes):
+        e = texc_entries.get(uid)
+        if e is None and deferred and uid not in shared_tex:
+            _load_deferred()
+            e = texc_entries.get(uid)
+        return e
 
     def texture_of(uid: bytes):
-        info = infos.get(uid) or shared_mats.get(uid)
+        info = _material_info(uid)
         if not info or not info["textures"]:
             return None, False
         t = next(iter(info["textures"]))
-        if t in texc_entries:
+        te = _texc_entry(t)
+        if te is not None:
             if t not in textures:
-                textures[t] = _decode_texture(stream, texc_entries[t])
+                textures[t] = _decode_texture(stream, te)
             return textures[t], False
         if t in shared_tex:
-            if t not in decoded:
-                decoded[t] = _decode_texture(shared_stream, shared_tex[t])
-            return decoded[t], True
+            tex = decoded.get(t)
+            if tex is None:
+                with _CACHE_LOCK:
+                    tex = decoded.get(t)
+                    if tex is None:
+                        tex = decoded[t] = _decode_texture(shared_stream, shared_tex[t])
+            return tex, True
         return None, False
 
     car_paint = paint_colour(stream, kinds[0], 0 if physical else None)
@@ -1091,10 +1328,12 @@ def _build_scene(
     def weave_texture(info):
         normal_uid = info["tex_uids"]["g_texWeaveMap"]
         if normal_uid not in textures:
-            textures[normal_uid] = _decode_texture(stream, texc_entries[normal_uid])
+            textures[normal_uid] = _decode_texture(stream, _texc_entry(normal_uid))
         return textures[normal_uid]
 
-    def _classify_material(uid: bytes, info: dict, name: str, inside: bool, wheel: bool) -> tuple[str, Optics | None]:
+    def _classify_material(
+        uid: bytes, info: dict, name: str, *, inside: bool, wheel: bool
+    ) -> tuple[str, Optics | None]:
         optics = _optics_from_info(info)
         if optics is not None:
             return optics
@@ -1115,9 +1354,9 @@ def _build_scene(
         return ("wheel" if wheel else "textured"), None
 
     def material(uid: bytes, inside: bool, wheel: bool) -> int:
-        info = infos.get(uid) or shared_mats.get(uid) or {"path": ""}
+        info = _material_info(uid) or {"path": ""}
         name = info["path"].lower().replace("\\", "/").rsplit("/", 1)[-1]
-        kind, opt = _classify_material(uid, info, name, inside, wheel)
+        kind, opt = _classify_material(uid, info, name, inside=inside, wheel=wheel)
         key = (uid, kind)
         if key not in mat_index:
             if kind == "chrome" or (kind == "glass" and not physical):
@@ -1137,9 +1376,10 @@ def _build_scene(
             emit_tex = None
             if opt is not None and opt.mode == "cover" and opt.emit_max > 0.0:
                 et_uid = info.get("tex_uids", {}).get("g_texCoverEmitMap")
-                if et_uid is not None and et_uid in texc_entries:
+                et_e = _texc_entry(et_uid) if et_uid is not None else None
+                if et_e is not None:
                     if et_uid not in textures:
-                        textures[et_uid] = _decode_texture(stream, texc_entries[et_uid])
+                        textures[et_uid] = _decode_texture(stream, et_e)
                     emit_tex = textures[et_uid]
             m = Material(
                 kind,
@@ -1356,6 +1596,10 @@ def _srgb_to_linear(c):
 def _linear_to_srgb(c):
     c = np.clip(c, 0.0, 1.0)
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+
+
+_U8_F32 = (np.arange(256, dtype=np.float32) / 255).astype(np.float32)
+_U8_SRGB_LIN = _srgb_to_linear(_U8_F32).astype(np.float32)
 
 
 # --- rasteriser ----------------------------------------------------------------------
@@ -1631,18 +1875,36 @@ def _nearest(k, w, t, size: int):
 # --- shading -------------------------------------------------------------------------
 
 
+_ENV_SKY_DELTA = ENV_ZENITH - ENV_HORIZON
+_ENV_FLOOR_DELTA = ENV_FLOOR_FAR - ENV_GROUND
+_SOFTBOX_SPAN = SOFTBOX_EDGE[1] - SOFTBOX_EDGE[0]
+
+
 def _environment(d: np.ndarray) -> np.ndarray:
     """Radiance arriving from direction d (N, 3), world frame (+y up): a soft
     studio sky over a dark floor."""
     y = d[:, 1:2]
-    sky = ENV_HORIZON + (ENV_ZENITH - ENV_HORIZON) * np.sqrt(np.clip(y, 0, 1))
-    floor = ENV_GROUND + (ENV_FLOOR_FAR - ENV_GROUND) * np.clip(1 + y * 4, 0, 1)
+    s = np.sqrt(np.clip(y, 0, 1))
+    fl = np.clip(1 + y * 4, 0, 1)
     t = np.clip((y + 0.02) / 0.08, 0, 1)
     t = t * t * (3 - 2 * t)
     # A soft box above and beyond the car (as the camera sees it): the bright streak
     # bonnets and roofs show.
-    box = np.clip((d @ SOFTBOX_DIR - SOFTBOX_EDGE[0]) / (SOFTBOX_EDGE[1] - SOFTBOX_EDGE[0]), 0, 1)[:, None]
-    return floor * (1 - t) + sky * t + SOFTBOX * box * box * (3 - 2 * box)
+    box = np.clip((d @ SOFTBOX_DIR - SOFTBOX_EDGE[0]) / _SOFTBOX_SPAN, 0, 1)[:, None]
+    out = ENV_GROUND + _ENV_FLOOR_DELTA * fl
+    out *= 1 - t
+    sky = ENV_HORIZON + _ENV_SKY_DELTA * s
+    sky *= t
+    out += sky
+    out += SOFTBOX * box * box * (3 - 2 * box)
+    return out
+
+
+def _sample_raw(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    h, w = tex.shape[:2]
+    x = np.clip(((uv[:, 0] % 1) * w).astype(np.int64), 0, w - 1)
+    y = np.clip(((uv[:, 1] % 1) * h).astype(np.int64), 0, h - 1)
+    return tex[y, x]
 
 
 def _sample_clamp(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
@@ -1650,15 +1912,23 @@ def _sample_clamp(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
     x = np.clip((np.clip(uv[:, 0], 0.0, 1.0) * w).astype(np.int64), 0, w - 1)
     y = np.clip((np.clip(uv[:, 1], 0.0, 1.0) * h).astype(np.int64), 0, h - 1)
     vals = tex[y, x]
-    return vals.astype(np.float32) / 255 if vals.dtype == np.uint8 else vals
+    return _U8_F32[vals] if vals.dtype == np.uint8 else vals
 
 
 def _sample(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
-    h, w = tex.shape[:2]
-    x = np.clip(((uv[:, 0] % 1) * w).astype(np.int64), 0, w - 1)
-    y = np.clip(((uv[:, 1] % 1) * h).astype(np.int64), 0, h - 1)
-    vals = tex[y, x]
-    return vals.astype(np.float32) / 255 if vals.dtype == np.uint8 else vals
+    vals = _sample_raw(tex, uv)
+    return _U8_F32[vals] if vals.dtype == np.uint8 else vals
+
+
+def _basis_from_fwd(fwd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(right, up) basis matching np.cross(fwd, [0, 1, 0]) / norm and np.cross(right, fwd)."""
+    fx, fy, fz = float(fwd[0]), float(fwd[1]), float(fwd[2])
+    rx0, rz0 = -fz, fx
+    rn = math.sqrt(rx0 * rx0 + rz0 * rz0)
+    rx, ry, rz = rx0 / rn, 0.0 / rn, rz0 / rn
+    right = np.array([rx, ry, rz], dtype=np.float64)
+    up = np.array([ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx], dtype=np.float64)
+    return right, up
 
 
 class _View:
@@ -1666,12 +1936,12 @@ class _View:
         """box: the (lo, hi) corners to frame instead of the scene's own (render_compare
         frames our car and Forza's alike)."""
         if box is None:
-            pts = scene.pos.reshape(-1, 3)
-            lo, hi = pts.min(axis=0), pts.max(axis=0)
+            lo, hi = scene.bounds()
         else:
             lo, hi = (np.asarray(c, np.float64) for c in box)
         self.centre = (lo + hi) / 2
-        length = float(max(hi - lo))
+        diff = hi - lo
+        length = float(max(diff))
         self.width, self.height = width, height
         self.ground = float(lo[1])
         self.lo, self.hi = lo, hi
@@ -1679,22 +1949,19 @@ class _View:
             self.eye = np.asarray(camera.eye, np.float64)
             self.fwd = np.asarray(camera.look, np.float64) / np.linalg.norm(camera.look)
             self.eye_dir = -self.fwd
-            self.right = np.cross(self.fwd, [0.0, 1.0, 0.0])
-            self.right /= np.linalg.norm(self.right)
-            self.up = np.cross(self.right, self.fwd)
+            self.right, self.up = _basis_from_fwd(self.fwd)
             self.focal = width / 2 / math.tan(math.radians(camera.fov) / 2)
             return
         ya, pa = math.radians(camera.yaw), math.radians(camera.pitch)
         # DSF: +z forward, +y up, +x the car's left: the camera on the front right.
-        self.eye_dir = np.array([-math.sin(ya) * math.cos(pa), math.sin(pa), math.cos(ya) * math.cos(pa)])
+        cpa = math.cos(pa)
+        self.eye_dir = np.array([-math.sin(ya) * cpa, math.sin(pa), math.cos(ya) * cpa], dtype=np.float64)
         dist = camera.distance * length
         self.eye = self.centre + self.eye_dir * dist
         self.fwd = -self.eye_dir
-        self.right = np.cross(self.fwd, [0.0, 1.0, 0.0])
-        self.right /= np.linalg.norm(self.right)
-        self.up = np.cross(self.right, self.fwd)
+        self.right, self.up = _basis_from_fwd(self.fwd)
         # Field of view: the car's bounding sphere fills the frame's width.
-        radius = float(np.linalg.norm(hi - lo)) / 2
+        radius = float(np.linalg.norm(diff)) / 2
         self.focal = width / 2 / math.tan(math.asin(min(0.99, radius / dist)))
 
     def project(self, p: np.ndarray):
@@ -2080,6 +2347,17 @@ def _peel_transparent(
     return out
 
 
+def _base_u8(mat: Material, raw: np.ndarray, colour: np.ndarray, n: int) -> np.ndarray:
+    """Bit-exact fast path of `_base` for raw uint8 texels via `_U8_SRGB_LIN` / `_U8_F32`."""
+    if mat.kind in PAINT_KINDS:
+        return _U8_SRGB_LIN[raw[:, 0:1]] * (1 + (colour - 1) * _U8_F32[raw[:, 2:3]])
+    if mat.packed and (mat.kind != "chrome" or mat.shading is not None):
+        return np.repeat(_U8_SRGB_LIN[raw[:, 0:1]], 3, axis=1)
+    if mat.kind not in ("chrome",):
+        return _U8_SRGB_LIN[raw[:, :3]]
+    return np.broadcast_to(mat.colour, (n, 3))
+
+
 def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np.ndarray:
     """Linear base colour of n points of a material (t: their texels, or None)."""
     if mat.kind in PAINT_KINDS:
@@ -2101,6 +2379,76 @@ def _sky_occlusion(ao: np.ndarray, ny: np.ndarray) -> np.ndarray:
     occ = np.full(np.broadcast(ao64, hem).shape, 0.15, dtype=np.float64)
     np.divide(ao64, hem, out=occ, where=hem > 0.0)
     return np.clip(occ, 0.15, 1.0).astype(np.float32, copy=False)
+
+
+def _shade_studio(
+    mat: Material,
+    light: np.ndarray,
+    nn: np.ndarray,
+    uv_sel: np.ndarray,
+    occ_1d: np.ndarray,
+    rr: np.ndarray,
+    lighting: Lighting,
+) -> tuple[np.ndarray, np.ndarray]:
+    sh = SHADING[("metallic" if mat.paint.metallic else "paint") if mat.decal else mat.kind]
+    dot_rn = (rr[:, 0] * nn[:, 0] + rr[:, 1] * nn[:, 1]) + rr[:, 2] * nn[:, 2]
+    cos_v = np.clip(-dot_rn, 0, 1)
+    if mat.kind in PAINT_KINDS:
+        # The palette entry's colour 2 mixed toward colour 3 by the view angle, as the
+        # paint shader does; tinted = tex.r * lerp(1, paint, tex.b) (lights.md): the
+        # shared atlas is channel-packed, red the grey level, blue the paint mask.
+        colour = mat.paint.at(cos_v) if mat.paint is not None else np.broadcast_to(mat.colour, (len(nn), 3))
+    else:
+        colour = mat.colour
+    if mat.texture is not None:
+        raw = _sample_raw(mat.texture, uv_sel)
+        if mat.decal:
+            sample = _U8_F32[raw] if raw.dtype == np.uint8 else raw
+            base = _decal_base(mat, sample, mat.paint.at(cos_v), cos_v)
+        elif raw.dtype == np.uint8:
+            base = _base_u8(mat, raw, colour, len(nn))
+        else:
+            base = _base(mat, raw, colour, len(nn))
+    else:
+        base = _base(mat, None, colour, len(nn))
+    f = sh.f0 + (1 - sh.f0) * (1 - cos_v) ** 5
+    refl = rr - (2 * dot_rn)[:, None] * nn
+    blur = refl if sh.gloss == 1.0 else refl * sh.gloss + nn * (1 - sh.gloss)
+    blur = blur / np.maximum(np.sqrt((blur[:, 0:1] ** 2 + blur[:, 1:2] ** 2) + blur[:, 2:3] ** 2), 1e-9)
+    env = _environment(blur)
+    if lighting.env != 1.0:
+        env *= lighting.env
+    occ = occ_1d[:, None]
+    occ16 = np.clip(occ * 1.6, 0, 1)
+    ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + nn[:, 1:2]) / 2) * occ
+    if lighting.ambient != 1.0:
+        ambient *= lighting.ambient
+    lambert = np.clip(nn @ light, 0, None)[:, None] * (KEY_POWER * lighting.key)
+    half = light[None] - rr
+    half /= np.sqrt((half[:, 0:1] ** 2 + half[:, 1:2] ** 2) + half[:, 2:3] ** 2)
+    ndh = (nn[:, 0] * half[:, 0] + nn[:, 1] * half[:, 1]) + nn[:, 2] * half[:, 2]
+    spec = sh.highlight * np.clip(ndh, 0, None) ** sh.power
+    if lighting.key != 1.0:
+        spec *= lighting.key
+    illum = ambient + lambert * occ16
+    diffuse = base * illum
+    if sh.diffuse != 1.0:
+        diffuse *= sh.diffuse
+    r = (f * sh.reflect)[:, None]
+    spec_occ = spec[:, None] * occ
+    if mat.kind == "chrome":
+        env *= base
+        env *= r
+        env *= occ
+        diffuse += env
+        diffuse += spec_occ
+    else:
+        diffuse *= 1 - r
+        env *= r
+        env *= occ16
+        diffuse += env
+        diffuse += spec_occ
+    return diffuse, f
 
 
 def _shade(
@@ -2160,40 +2508,7 @@ def _shade(
                     a = _sample(mat.texture, uv[sel[on]])[:, 3:4]
                     out[sel[on]] += a * lamp_rgb[lamp[sel[on]]]
             continue
-        sh = SHADING[("metallic" if mat.paint.metallic else "paint") if mat.decal else mat.kind]
-        nn, rr = n[sel], ray[sel]
-        cos_v = np.clip(-np.einsum("ni,ni->n", nn, rr), 0, 1)
-        if mat.kind in PAINT_KINDS:
-            # The palette entry's colour 2 mixed toward colour 3 by the view angle, as the
-            # paint shader does; tinted = tex.r * lerp(1, paint, tex.b) (lights.md): the
-            # shared atlas is channel-packed, red the grey level, blue the paint mask.
-            colour = mat.paint.at(cos_v) if mat.paint is not None else np.broadcast_to(mat.colour, (len(sel), 3))
-        else:
-            colour = mat.colour
-        sample = _sample(mat.texture, uv[sel]) if mat.texture is not None else None
-        if mat.decal and sample is not None:
-            base = _decal_base(mat, sample, mat.paint.at(cos_v), cos_v)
-        else:
-            base = _base(mat, sample, colour, len(sel))
-        f = sh.f0 + (1 - sh.f0) * (1 - cos_v) ** 5
-        refl = rr - 2 * np.einsum("ni,ni->n", rr, nn)[:, None] * nn
-        blur = refl * sh.gloss + nn * (1 - sh.gloss)
-        blur /= np.maximum(np.linalg.norm(blur, axis=1, keepdims=True), 1e-9)
-        env = _environment(blur) * lighting.env
-        occ = occlusion[sel, None]
-        ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + nn[:, 1:2]) / 2) * occ * lighting.ambient
-        lambert = np.clip(nn @ light, 0, None)[:, None] * KEY_POWER * lighting.key
-        half = light[None] - rr
-        half /= np.linalg.norm(half, axis=1, keepdims=True)
-        spec = sh.highlight * np.clip(np.einsum("ni,ni->n", nn, half), 0, None) ** sh.power * lighting.key
-        diffuse = base * (ambient + lambert * np.clip(occ * 1.6, 0, 1)) * sh.diffuse
-        r = (f * sh.reflect)[:, None]
-        if mat.kind == "chrome":
-            colour = diffuse + env * base * r * occ + spec[:, None] * occ
-        else:
-            colour = diffuse * (1 - r) + env * r * np.clip(occ * 1.6, 0, 1) + spec[:, None] * occ
-        out[sel] = colour
-        fres[sel] = f
+        out[sel], fres[sel] = _shade_studio(mat, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting)
     return out, fres
 
 
@@ -2741,7 +3056,9 @@ def coverage(scene: Scene, camera: Camera, width: int, height: int) -> np.ndarra
     from dsfforza import _accel
 
     view = _View(scene, camera, width, height)
-    fast = _accel.car_render_coverage(scene.pos, view.eye, view.fwd, view.right, view.up, width, height, view.focal)
+    fast = _accel.car_render_coverage(
+        scene._pos_f32(), view.eye, view.fwd, view.right, view.up, width, height, view.focal
+    )
     if fast is not None:
         return fast
     sx, sy, sz = view.project(scene.pos)
@@ -2917,18 +3234,42 @@ def _shade_transparent_mat(
     return _shade_glass(mat, light, n, uv, ray, lighting)
 
 
-def to_rgba(colour: np.ndarray, alpha: np.ndarray, width: int, height: int, lighting: Lighting = DAY) -> np.ndarray:
+def to_rgba(
+    colour: np.ndarray,
+    alpha: np.ndarray,
+    width: int,
+    height: int,
+    lighting: Lighting = DAY,
+    *,
+    active: np.ndarray | None = None,
+) -> np.ndarray:
     """(height, width, 4) uint8 straight-alpha RGBA of shade()'s linear colour."""
     out = np.zeros((width * height, 4), np.uint8)
     if lighting.exposure is None:
-        nz = np.flatnonzero((colour != 0).any(axis=1))
-        if len(nz):
-            rgb = _linear_to_srgb(display(colour[nz], lighting))
-            out[nz, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+        if active is not None:
+            if len(active):
+                ac = colour[active]
+                nz_sub = (ac[:, 0] != 0) | (ac[:, 1] != 0) | (ac[:, 2] != 0)
+                if nz_sub.any():
+                    nz = active[nz_sub]
+                    rgb = _linear_to_srgb(display(ac[nz_sub], lighting))
+                    out[nz, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+                aa = alpha[active]
+                an_sub = aa > 0
+                if an_sub.any():
+                    out[active[an_sub], 3] = np.clip(aa[an_sub] * 255 + 0.5, 0, 255).astype(np.uint8)
+        else:
+            nz = np.flatnonzero((colour[:, 0] != 0) | (colour[:, 1] != 0) | (colour[:, 2] != 0))
+            if len(nz):
+                rgb = _linear_to_srgb(display(colour[nz], lighting))
+                out[nz, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+            an = np.flatnonzero(alpha > 0)
+            if len(an):
+                out[an, 3] = np.clip(alpha[an] * 255 + 0.5, 0, 255).astype(np.uint8)
     else:
         rgb = _linear_to_srgb(display(colour, lighting))
         out[:, :3] = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
-    out[:, 3] = np.clip(alpha * 255 + 0.5, 0, 255).astype(np.uint8)
+        out[:, 3] = np.clip(alpha * 255 + 0.5, 0, 255).astype(np.uint8)
     return out.reshape(height, width, 4)
 
 
@@ -2944,16 +3285,32 @@ def _garage_shadow(rgba: np.ndarray, params: tuple[float, float, float, float, f
     # The card compositor scales the solid box (alpha > 250), excluding the
     # shadow. Work in those same units before the crop and area filter.
     scale = int(rows[-1] + 1 - rows[0]) / height
-    mask = Image.fromarray(alpha)
-    shadow = Image.new("L", mask.size)
-    shadow.paste(mask.filter(ImageFilter.GaussianBlur(sigma * scale)), (round(dx * scale), round(dy * scale)))
-    coverage = np.asarray(shadow)
-    y, x = np.nonzero((coverage > 0) & (alpha < 255))
-    a = alpha[y, x].astype(float)
+    h_img, w_img = alpha.shape
+    radius = sigma * scale
+    ox, oy = round(dx * scale), round(dy * scale)
+    # Crop GaussianBlur to the non-zero alpha bbox padded by >5*sigma so boundary pixels are exact.
+    any_y = np.flatnonzero(alpha.any(axis=1))
+    any_x = np.flatnonzero(alpha.any(axis=0))
+    pad = max(16, math.ceil(radius * 5.0) + 4)
+    sy0, sy1 = max(0, int(any_y[0]) - pad), min(h_img, int(any_y[-1]) + 1 + pad)
+    sx0, sx1 = max(0, int(any_x[0]) - pad), min(w_img, int(any_x[-1]) + 1 + pad)
+    blurred = np.asarray(Image.fromarray(alpha[sy0:sy1, sx0:sx1]).filter(ImageFilter.GaussianBlur(radius)))
+    # Overlap between blurred pasted at (sx0 + ox, sy0 + oy) and [0..h_img, 0..w_img].
+    dy0, dx0 = max(0, sy0 + oy), max(0, sx0 + ox)
+    dy1, dx1 = min(h_img, sy1 + oy), min(w_img, sx1 + ox)
+    if dy0 >= dy1 or dx0 >= dx1:
+        return
+    cov = blurred[dy0 - (sy0 + oy) : dy1 - (sy0 + oy), dx0 - (sx0 + ox) : dx1 - (sx0 + ox)]
+    sub_alpha = alpha[dy0:dy1, dx0:dx1]
+    ry, rx = np.nonzero((cov > 0) & (sub_alpha < 255))
+    if not len(ry):
+        return
+    a = sub_alpha[ry, rx].astype(float)
     # Black behind the car changes alpha but preserves premultiplied RGB.
-    combined = a + (1 - a / 255) * coverage[y, x] * (peak / 255)
-    rgba[y, x, :3] = np.rint(rgba[y, x, :3] * (a / combined)[:, None])
-    alpha[y, x] = np.rint(combined)
+    combined = a + (1 - a / 255) * cov[ry, rx] * (peak / 255)
+    sub_rgba = rgba[dy0:dy1, dx0:dx1]
+    sub_rgba[ry, rx, :3] = np.rint(sub_rgba[ry, rx, :3] * (a / combined)[:, None])
+    sub_alpha[ry, rx] = np.rint(combined)
 
 
 def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, height: int = 480) -> np.ndarray:
@@ -2961,6 +3318,11 @@ def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, heig
     floor shadow on a transparent background."""
     frame = rasterize(scene, _View(scene, camera, width, height))
     colour, alpha = shade(scene, frame, shadow=False)
-    rgba = to_rgba(colour, alpha, width, height)
+    hit = np.flatnonzero(frame.tri >= 0)
+    if frame.layers:
+        active = np.unique(np.concatenate([hit, *(on for on, _ in frame.layers)]))
+    else:
+        active = hit
+    rgba = to_rgba(colour, alpha, width, height, active=active)
     _garage_shadow(rgba, GARAGE_SHADOW)
     return rgba
