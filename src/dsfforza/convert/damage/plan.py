@@ -1157,9 +1157,21 @@ class DamagePlan:
             sec_rep,
         )
 
+    def _rear_lens_votes(self, tris, shape, rear):
+        """Rear faces packed in a headlamp section vote with the stock tail covers (#842)."""
+        _, roles = section_rule("glassLTL")
+        f = self.full_field
+        allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
+        points = [tris[i][2] for i in rear]
+        normals = [shape[i][0] for i in rear]
+        labels = self._nearest_pairs(points, allowed, f, normals, [shape[i][3] for i in rear])
+        picks = [(tris[i][0], tris[i][1], p, tris[i][2], shape[i][0]) for i, p in zip(rear, labels, strict=True)]
+        return picks, Counter(labels)
+
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert import lights
 
         key = (id(sections), lod)
         if key in self._assign:
@@ -1220,7 +1232,14 @@ class DamagePlan:
                 if total_t:
                     per_section[section.name] = Counter({pair: total_t})
                 continue
-            need_full_shape = kind not in ("fixed", "side") or is_interior_sec
+            # FH1 can pack rear emitters and front glass into glassLHL.
+            # A tail technique on any LOD identifies the assembly even
+            # where only its indicators and red lens survive simplification.
+            mixed = roles == (50, 51) and any(
+                lights.TECHNIQUE_FUNCTION.get(u.material, (None,))[0] == lights.TAIL for u in section.subsections
+            )
+            rear = []
+            need_full_shape = mixed or kind not in ("fixed", "side") or is_interior_sec
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
             sec_pool_offs: dict[int, int] = {}
             sec_n_verts = 0
@@ -1250,6 +1269,11 @@ class DamagePlan:
                 sid = id(sub)
                 i0, i1, i2 = t_arr[:, 0], t_arr[:, 1], t_arr[:, 2]
                 p0, p1, p2 = placed_arr[i0], placed_arr[i1], placed_arr[i2]
+                if mixed:
+                    # DSF +z is front. Split by triangle, not subsection:
+                    # the Express LOD 5 reverse draw spans both ends.
+                    aft = (p0[:, 2] < 0) & (p1[:, 2] < 0) & (p2[:, 2] < 0)
+                    rear.extend((len(tris) + np.flatnonzero(aft)).tolist())
                 cents = (p0 + p1 + p2) / 3.0
                 cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
                 if not need_full_shape:
@@ -1324,6 +1348,11 @@ class DamagePlan:
                     for k in range(len(t_arr)):
                         tris.append((sid, k, cents_list[k]))
                         shape.append((nrms_list[k], areas[k], None, is_paint, None))
+            if rear:
+                picks, votes = self._rear_lens_votes(tris, shape, rear)
+                majority.setdefault(mirror_key("glassLTL"), []).append((section.name, picks, votes))
+                aft_indices = set(rear)
+                tris = [t for i, t in enumerate(tris) if i not in aft_indices]
             if not tris:
                 continue
             centroid = tuple(sum(t[2][a] for t in tris) / len(tris) for a in range(3))
@@ -1489,7 +1518,7 @@ class DamagePlan:
                         out[(sid, k)] = self.chassis
                     else:
                         out[(sid, k)] = pair
-                per_section[name] = Counter(out[(sid, k)] for sid, k, *_ in picks)
+                per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         self._assign[key] = out
         members: dict[tuple, set] = defaultdict(set)
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}

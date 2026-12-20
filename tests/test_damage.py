@@ -47,6 +47,33 @@ MIRROR_LEFT = [(-0.85, 0.25, 0.0), (-0.8, 0.3, 0.05), (-0.9, 0.28, -0.05)]
 
 
 class PanelBinding(unittest.TestCase):
+    def test_tail_faces_in_headlight_glass_vote_with_rear_lenses(self):
+        from tests.test_lights import _quad
+
+        head, bumper = (13, 16), (5, 9)
+        plan = _plan({bumper: [(0, 0, -2)]}, {head: 50, bumper: 36, (0, 0): 38})
+        plan._assign, plan._members, plan.report = {}, {}, {}
+        plan._host_cache = plan.independent = None
+        plan.place = SimpleNamespace(dy=0, dz=0)
+        plan._side_panel = lambda _roles, _centroid: head
+        plan._nearest_pairs = lambda points, allowed, *_: [bumper if bumper in allowed else head] * len(points)
+        # A single reverse draw spans both ends on the Express. Forza -z is front.
+        glass = _quad("glassLHL", "lights_gls_reverse_light", -0.6, -2)
+        tail = _quad("glassLTL", "lights_gls_taillight2S", -0.6, 2)
+        glass.lod_vertices.extend(tail.lod_vertices)
+        reverse = glass.subsections[0]
+        reverse.indices.extend([4, 5, 6, 6, 5, 7])
+        marker = tail.subsections[0]
+        marker.indices = [4, 5, 6]
+        glass.subsections.append(marker)
+        sections = [glass]
+        plan.car = SimpleNamespace(body=sections)
+        assigned = plan.assignment(sections, 1)
+        self.assertEqual([assigned[id(reverse), k] for k in range(4)], [head, head, bumper, bumper])
+        self.assertEqual(assigned[id(marker), 0], bumper)
+        self.assertEqual(set(plan._members[id(sections), 1]), {head, bumper})
+        self.assertEqual(sorted(plan.report["sections"]["1"]["glassLHL"].values()), [2, 3])
+
     def test_rigid_panels_use_the_chassis_transform(self):
         # Doors and wings swing on vanilla cars (forceOpenPanels, crashes); a
         # converted door is a patch of the one-piece Forza skin, so it keeps
