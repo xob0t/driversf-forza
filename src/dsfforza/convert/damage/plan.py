@@ -1157,8 +1157,25 @@ class DamagePlan:
             sec_rep,
         )
 
+    def _mixed_lamps(self):
+        """Identify both-end sections from the source techniques across all LODs (#842)."""
+        from dsfforza.convert import lights
+        from dsfforza.convert.forza_materials import glass_name
+
+        mixed = set()
+        for section in self.car.body:
+            name = glass_name(section.name)
+            if name not in ("glasslhl", "glassrhl", "taillightl", "taillightr"):
+                continue
+            functions = {lights.TECHNIQUE_FUNCTION.get(u.material, (None,))[0] for u in section.subsections}
+            if name.startswith("glass") and lights.TAIL in functions:
+                mixed.add(name)
+            if name.startswith("taillight") and lights.HEAD in functions:
+                mixed.update((name, "glass" + name[-1] + "tl"))
+        return mixed
+
     def _rear_lens_votes(self, tris, shape, rear):
-        """Rear faces packed in a headlamp section vote with the stock tail covers (#842)."""
+        """Run the tail majority rule on just the rear of a mixed section (#842)."""
         _, roles = section_rule("glassLTL")
         f = self.full_field
         allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
@@ -1171,7 +1188,6 @@ class DamagePlan:
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
-        from dsfforza.convert import lights
 
         key = (id(sections), lod)
         if key in self._assign:
@@ -1210,6 +1226,7 @@ class DamagePlan:
         from dsfforza.formats.carbin import pool_arrays
 
         dy, dz = self.place.dy, self.place.dz
+        mixed_lamps = self._mixed_lamps()
         pool_cache: dict[int, tuple[object, np.ndarray, list]] = {}
         for section in sections:
             kind, roles = section_rule(section.name)
@@ -1232,12 +1249,7 @@ class DamagePlan:
                 if total_t:
                     per_section[section.name] = Counter({pair: total_t})
                 continue
-            # FH1 can pack rear emitters and front glass into glassLHL.
-            # A tail technique on any LOD identifies the assembly even
-            # where only its indicators and red lens survive simplification.
-            mixed = roles == (50, 51) and any(
-                lights.TECHNIQUE_FUNCTION.get(u.material, (None,))[0] == lights.TAIL for u in section.subsections
-            )
+            mixed = fm.glass_name(section.name) in mixed_lamps
             rear = []
             need_full_shape = mixed or kind not in ("fixed", "side") or is_interior_sec
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
@@ -1272,7 +1284,11 @@ class DamagePlan:
                 if mixed:
                     # DSF +z is front. Split by triangle, not subsection:
                     # the Express LOD 5 reverse draw spans both ends.
-                    aft = (p0[:, 2] < 0) & (p1[:, 2] < 0) & (p2[:, 2] < 0)
+                    # Keep faces crossing the origin on their original end.
+                    if kind == "side":
+                        aft = (p0[:, 2] < 0) & (p1[:, 2] < 0) & (p2[:, 2] < 0)
+                    else:
+                        aft = (p0[:, 2] <= 0) | (p1[:, 2] <= 0) | (p2[:, 2] <= 0)
                     rear.extend((len(tris) + np.flatnonzero(aft)).tolist())
                 cents = (p0 + p1 + p2) / 3.0
                 cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
@@ -1348,9 +1364,12 @@ class DamagePlan:
                     for k in range(len(t_arr)):
                         tris.append((sid, k, cents_list[k]))
                         shape.append((nrms_list[k], areas[k], None, is_paint, None))
+            if mixed:
+                kind, roles = section_rule("glassLHL")
             if rear:
                 picks, votes = self._rear_lens_votes(tris, shape, rear)
-                majority.setdefault(mirror_key("glassLTL"), []).append((section.name, picks, votes))
+                group = "glassLTL" if fm.glass_name(section.name).startswith("glass") else "taillightL"
+                majority.setdefault(mirror_key(group), []).append((section.name, picks, votes))
                 aft_indices = set(rear)
                 tris = [t for i, t in enumerate(tris) if i not in aft_indices]
             if not tris:

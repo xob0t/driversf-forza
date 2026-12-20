@@ -47,9 +47,7 @@ MIRROR_LEFT = [(-0.85, 0.25, 0.0), (-0.8, 0.3, 0.05), (-0.9, 0.28, -0.05)]
 
 
 class PanelBinding(unittest.TestCase):
-    def test_tail_faces_in_headlight_glass_vote_with_rear_lenses(self):
-        from tests.test_lights import _quad
-
+    def _lamp_plan(self):
         head, bumper = (13, 16), (5, 9)
         plan = _plan({bumper: [(0, 0, -2)]}, {head: 50, bumper: 36, (0, 0): 38})
         plan._assign, plan._members, plan.report = {}, {}, {}
@@ -57,6 +55,12 @@ class PanelBinding(unittest.TestCase):
         plan.place = SimpleNamespace(dy=0, dz=0)
         plan._side_panel = lambda _roles, _centroid: head
         plan._nearest_pairs = lambda points, allowed, *_: [bumper if bumper in allowed else head] * len(points)
+        return plan, head, bumper
+
+    def test_tail_faces_in_headlight_glass_vote_with_rear_lenses(self):
+        from tests.test_lights import _quad
+
+        plan, head, bumper = self._lamp_plan()
         # A single reverse draw spans both ends on the Express. Forza -z is front.
         glass = _quad("glassLHL", "lights_gls_reverse_light", -0.6, -2)
         tail = _quad("glassLTL", "lights_gls_taillight2S", -0.6, 2)
@@ -73,6 +77,25 @@ class PanelBinding(unittest.TestCase):
         self.assertEqual(assigned[id(marker), 0], bumper)
         self.assertEqual(set(plan._members[id(sections), 1]), {head, bumper})
         self.assertEqual(sorted(plan.report["sections"]["1"]["glassLHL"].values()), [2, 3])
+
+    def test_head_in_tail_section_also_identifies_its_front_cover(self):
+        from tests.test_lights import _quad
+
+        plan, head, bumper = self._lamp_plan()
+        lamp = _quad("taillightR", "xenonhead", 0.6, -2)
+        cover = _quad("glassRTL", "glass", 0.6, -2)
+        # Without a head technique, a reflector ahead of the origin does
+        # not identify a headlamp assembly (911 Turbo '82).
+        other = _quad("taillightL", "textured_reflector", -0.6, -1)
+        cover.lod_vertices.extend(_quad("glassRTL", "glass", 0.6, 2).lod_vertices)
+        cover.subsections[0].indices.extend([4, 5, 6, 0, 4, 5])
+        sections = [lamp, cover, other]
+        plan.car = SimpleNamespace(body=sections)
+        assigned = plan.assignment(sections, 1)
+        self.assertEqual(assigned[id(lamp.subsections[0]), 0], head)
+        self.assertEqual(assigned[id(other.subsections[0]), 0], bumper)
+        # The last triangle straddles the origin and stays with the rear.
+        self.assertEqual([assigned[id(cover.subsections[0]), k] for k in range(4)], [head, head, bumper, bumper])
 
     def test_rigid_panels_use_the_chassis_transform(self):
         # Doors and wings swing on vanilla cars (forceOpenPanels, crashes); a
