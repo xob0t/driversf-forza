@@ -8,35 +8,38 @@ light entries.
 
 ## Current evidence and next checks
 
-December 2026, build `9e7c2aa0`, before the fixed-wing work in PR #825.
-The 721 ports used 98 distinct hosts. All 721 reported Forza sound with
-these inputs. The bank structure and fallback path still use vanilla data.
+The December 2026 baseline (`9e7c2aa0`, before #825) used 98 hosts for
+721 ports. All 721 reported Forza sound with those inputs. The bank
+structure and fallback path still use vanilla data. The replays below
+use that roster. Each experiment has its own build and controls.
 
-1. **Source animation.** Of 714 readable `CarAttribs.xml` files, 65 had
-   animation elements and 54 explicitly marked at least one for use in a
-   race. Seven cars remain unclassified. Those 54 include 31 with wings,
-   16 with headlights and eight with vents, with one wing/vent overlap.
-   Every one of the 54 source ZIPs contains `car_skeleton_lod05.gr2`,
-   `car_animations_lod05.gr2` and `CarAnimationEvents.xml`. Check which
-   vertices each bone moves and in which coordinate space before assigning
-   a panel. A `winga` section alone can also be a fixed upgrade part.
-2. **DSF playback.** Of those 54, 38 inherited no tracks. Only 13 of the 31
-   wing cars used a donor with animated role 124, and only seven of those
-   mapped a section to that role at LOD 1. A matching role alone cannot
-   establish the right motion. Compare `LEX_LFA_10` (speed, host 182),
-   `FER_F40_87` (headlights) and `PAG_Huayra_12` (four flaps). Check
-   DSF's triggers separately from the source poses. See [UPVH](upvh.md),
-   #823 and the descriptor evidence in PR #825.
-3. **Lights.** 79 cars share at least one assigned light ID between groups.
-   68 have no spare entry. The planner reports 59 unassigned fog groups on
-   32 cars. `KEN_T440_12` has 46 groups, beyond the 31 usable IDs even
-   with a generated table. Test sharing, attachment to damage panels and
-   every lamp phase together. See [lamp planning](lights.md).
-4. **Panel tree.** The highest used transform index plus one ranged from
-   14 to 28 on the 54 cars. Check the 32 transform slots, 64 panel indices,
-   parent order and collision offsets together. Keep unresolved marker
-   roles (#394) separate from known steering, seat and exhaust markers.
-   Test both normal motion and forced damage. See [damage](damage.md).
+* **Moving panels.** [Source animation](forza-animation.md) identifies
+  54 cars with in-race clips among 714 readable declarations. Seven
+  remain unclassified. Of the 54, 31 have wings, 16 have headlights and
+  eight have vents, with one wing/vent overlap. Only 13 of the 31 wing
+  cars inherited an animated spoiler and only seven assigned geometry
+  to it at LOD 1. Check the source mesh and ancestry before assigning a
+  panel. The Rt 12 R has a fixed wing (#825). [DSF playback](panel-playback.md)
+  supplies the controller. The four-car trial in PR #837 covers simple
+  speed spoilers. Staged wings, vents and pop-up lights remain separate.
+* **Hierarchy.** 38 of the 54 inherited no tracks. The highest transform
+  index plus one ranged from 14 to 28. Check the 32 transform slots,
+  64 panel indices, hinge stack and collision offsets together. See the
+  [hierarchy writer](hierarchy.md) and PR #835 for independent panels.
+* **Lights.** The [production replay](lights.md#generated-light-entries)
+  generated 4,079 entries on 530 cars. Mixed damage parents (187 cars),
+  empty plans (three) and the Kenworth (46 groups for 31 IDs) kept donor
+  allocation. Cars sharing IDs fell from 79 to 41, unassigned fog groups
+  from 59 to 32 and wrong-end assignments from 15 to five. These are
+  replay counts. Twelve cars were rebuilt for PR #836.
+* **Exhaust and other markers.** PR #834 found unique mounts for 35
+  outlets on 18 of 21 ports without donor exhaust markers. Keep marker
+  occurrences and paired attachment rows together. PR #838 traces the
+  readers and lists the remaining unknowns under #394.
+* **Collision.** DSF rebuilds the compound root bounds on load. PR #839
+  checked this on four cars. The child shapes still come from the donor.
+  The 175 FH1 physics meshes need a verified coordinate transform.
+  The 546 FM4 archives lack the same file.
 
 To repeat the counts, read `dngvehicles.json` → `cars` from a batch build.
 Count repeated non-null IDs within each car's `lights.lamps`. Use
@@ -262,18 +265,13 @@ to car with no meaning attached. p571..p593 are read by `FUN_00874B00` and
 
 ### What the counts mean
 
-Field counts hide the volume, so here it is in entries. Few UPVH fields are
-copied blind, but some of them are large: 8,454 marker entries and
-3,380 attachment entries sit at the host's positions on every port (0 moved on
-573 cars), and nobody knows what reads most of them. The record flags
-(+0x0E, +0x10, +0x12, +0x2C, bit 2) never change and are a (type, role)
-lookup 96% of the time. The fill words and exporter leftovers are constant.
-
-What is copied and understood is mostly structure: the record set, its order and
-every table index. Those follow mechanical rules on 150 of 150 vehicles, so a
-generator can write them. The hard part is the record set itself: which panels,
-markers and lights exist and under which parent. That is the host's today, and
-every UPVH bug in the list below comes from it.
+On the October build, 8,454 marker entries and 3,380 attachment
+entries retained donor positions across 573 cars. Record flags also
+stayed unchanged. A (type, role) lookup predicted 96% of them. The
+exceptions matter because a zero flags word can hide a whole subtree.
+The tree writer can recompute indices and sizes from record order.
+Choosing which parts to generate and where to attach them still
+requires source geometry and evidence from DSF's readers.
 
 VO3D is the bigger unknown: 67 parameters copied blind, 68 adjusted from the host
 or a donor. Handling has no crash risk (VO3D is a sparse override list, and
@@ -304,7 +302,7 @@ carry the transform slot, panel-data index and light id (s9 bytes 0, 1, 2).
 
 ### Record order and indices
 
-Build the tree as nodes (the spike's `Node`), then flatten depth-first. All
+Build the tree with `upvh_writer.Node`, then flatten depth-first. All
 indices follow from the flattened order, so nothing renumbers after a later
 edit:
 
@@ -347,43 +345,35 @@ where vanilla tilts it.
 
 ### Light entries
 
-One type-17 record and entry per Forza lamp. The engine holds 31; the spike stops at
-27 (`MAX_LAMPS`, the vanilla maximum) and leaves any lamp past that unlit, so 28 to
-31 lamps are untested. The parent is
-the panel record the lamp's geometry rides (`damage.section_rule`), so a lamp
-breaks with the panel it's drawn on. Without damage panels: the head lamp part of
-its side at the front, the chassis part at the rear, the boot for a centre stop
-lamp (the vanilla majorities). Ids are a permutation (vanilla's run backwards
-per parent; the prototype uses lamp priority, unverified in game).
+Use the [production planner](lights.md#generated-light-entries) from
+PR #836. Assign one ID per drawn group only when every group has a
+unique parent and the complete set fits. Bind panels before assigning
+IDs. Resolve parents again after gauge, mirror and exhaust edits, then
+write type-17 leaves and refresh ancestor flags. Donor plans locate
+rows by current ID because inserting animation keys moves the table.
 
 ### Markers
 
-- Steering 47, seats 10/11, exhaust 77: generated today; in a generated tree
-  they are written once, one steering marker only (no #318/#334 cases), and
-  as many exhaust markers as Forza tips, up to 4 (no copy-and-renumber).
-- Head camera: VO3D p430..p432 from the eye, measured from the steering marker
-  (`cockpit.md`). Bonnet camera p535..p537 from the windscreen.
-- The rest (92, 63/64, 65/67, 69/70, 71..76, 81, 46, 0, 85/86 with the
-  attachments): 11,834 entries copied blind today. A research step comes first.
-  Decompile `FUN_0088E310`'s role switch and list which marker roles it stores and
-  where, then find the readers of those spec offsets. Roles nothing reads can be
-  left out or placed by the fleet's relative position. Roles that are read get a
-  rule from Forza geometry (head lamp markers 69/70 at the lamp, door markers
-  65/67 at the handle, mirror markers 73/74 at the mirror ...).
+The steering marker (47) and seats (10/11) follow the cockpit. The
+head camera uses the eye relative to the steering marker. Exhaust
+markers (77) follow the tailpipes, with four runtime slots. An inserted
+leaf must be reachable through every ancestor (PR #834).
+
+PR #838 identifies glass effects on 63–68, coupling on 45/46 and engine
+sound on 81. All 875 stock attachment rows repeat the xyz of markers
+85/86. The attachment reader uses that second copy. Preserve both.
+No dedicated position reader has been established for 69–76 or 92.
 
 ### Collision (PDL)
 
-- Wheels: one cylinder per wheel, sized to the tyre (today's
-  `fit_wheel_collision`).
-- Panels: one box per panel record in the body frame, from the Forza panel's
-  oriented box (vanilla panels have one primitive; 3,462 of the 3,613 models).
-- Root hull: vanilla's five boxes (a bounding box with flags 0, the lower body,
-  the cabin and two deck slopes, tilted). Fit them to slices of the Forza body
-  instead of box-mapping the host's (no `_floor_collision` clamp needed: the
-  hull bottom goes at the Forza sills plus vanilla's 8 cm floor).
-- Primitive flags (0x900 on 3,439 primitives, 0x901 on 633, 0 on the root's
-  bounding box) from the template per primitive kind until someone decodes
-  them.
+Wheel cylinders follow the tyres. The root hull and panel boxes still
+use mapped donor geometry. On type 26, DSF recomputes the compound
+bounds from the oriented children at `00BD5200`. The four loaded roots
+in PR #839 matched the predicted union within 0.1 µm. Rewriting the
+stored aggregate would leave the contact shapes unchanged. Before
+replacing children, verify source coordinates and test detached panels.
+No exact rule for the stock panel boxes emerged from comparing the
+intact mesh bounds of 2,751 panels.
 
 ### Damage panels
 
@@ -436,46 +426,20 @@ convertible roofs, pop-up lamps and extra axles.
 
 ## Original offline light table experiment
 
-`tools/re/light_table_spike.py` wraps `port_car` at run time. It patches
-`LampPlan.assign`, `LampPlan.patch_upvh` and `forza2dsf.convert` in its own
-process and changes no converter code. Every lamp the plan lights gets its own
-light id in priority order. After the conversion, the host's type-17 records and
-light table are dropped and new ones written: one leaf per lamp as the first
-child of its parent (front: head lamp part of its side, else the front structure
-37; rear: chassis part 38; the centre stop lamp: boot 5), the table in record
-order with id at +0x28, pi, pi and the host's +0x30 tail. Then the record and
-light counts, subtree sizes and tree fields.
-
-Cars: the Shelby Series 1 99 (FM4, host 248 Classic 08) and the Mazda Miata 94
-(FH1, host 126 Classic 06). Both had their reverse lamps unlit for want of an
-entry in the October baseline. `port_car` with `port_batch`'s default options, spool ids 1 and
-2, the same build with `--normal` as the before.
-
-| | Series 1 before | after | Miata before | after |
-| --- | ---: | ---: | ---: | ---: |
-| lamps | 17 | 17 | 15 | 15 |
-| light entries | 8 (the host's) | 17 | 8 | 15 |
-| unlit lamps | 2 (reverse) | 0 | 2 (reverse) | 0 |
-| records | 63 | 72 | | |
-| farthest light-id centroid from its entry, full entry | 0.45 m | 0.02 m | 0.50 m | 0.06 m |
-| lint | ok | ok | ok | ok |
-
-(`check`: every light id the full and exterior entries' vertices carry has an
-entry; before, a shared entry sits between the lamps it serves.)
-
-In game: not run yet. The VM series (`run-series.ps1 -Vm -Archives
-out\spike\before\dngvehicles.sp,out\spike\after\dngvehicles.sp -Labels before,after
--ProbeIds '1,2' -Lights -ShotSeconds 3 -WaitSeconds 600`) was stopped during its first
-run when VM series were put on hold, so whether the game accepts the generated table
-and lights the reverse lamps is open. The lint's tree, index and layout checks pass.
+The October prototype assigned parents by role. It supplied the two
+missing reverse lamps on both the Shelby Series 1 and the Miata in
+offline checks. Its VM run stopped before verification. The current
+`tools/re/light_table_spike.py` replays the production planner. See
+[generated light entries](lights.md#generated-light-entries) for the
+paired builds, VM tests and remaining ownership conflicts.
 
 ## Open
 
-1. The marker role switch in `FUN_0088E310`: which of the 11,834 blind marker
-   and attachment entries the engine reads.
+1. The position consumers of roles 69–76 and 92, and activation of
+   attachments 85/86 (#394).
 2. The 3-4% of records whose +0x0E/+0x10/+0x12/+0x2C differ from their (type,
    role) mode: what reads those words.
-3. PDL primitive flags and the root hull's five boxes: what the physics reads.
+3. PDL primitive flags, source hull coordinates and detached panel contacts.
 4. Whether MODL part boxes are used at runtime (culling?); ports keep the host's.
 5. VO3D p571..p593 (`FUN_00874B00`, `FUN_0088F630`) and the other blind
    parameters.
