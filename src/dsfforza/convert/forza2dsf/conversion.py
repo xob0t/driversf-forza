@@ -764,6 +764,12 @@ def convert(
         modl = child(nonr, "MODL")
         host_modl = payload(stream, modl)
         if brakes:
+            # One upright bake for both entries, using the sharpest fitted wheel.
+            lod = min(opts.lods[min(opts.lods)], opts.exterior_lod)
+            for part in hw.full_parts:
+                axle = hw.axles.get((0, part), "both")
+                sections = wheel_sections(0, part, lod, record=False)
+                calipers.bake(brakes, axle, arches[axle], sections, lod, part_fit(0, part))
             calipers.add_parts(builder, part_lods, min(opts.lods), tex_full, brakes, exterior=False)
         full_twins = rebuild_drsp(
             stream,

@@ -20,7 +20,7 @@ from tests.test_rear_wheel_part import _host, _leaf, _payload
 
 from dsfforza.build import dsfcar, port_car
 from dsfforza.convert import decal_shaders, decals
-from dsfforza.convert.forza2dsf import calipers, hubs
+from dsfforza.convert.forza2dsf import calipers, hubs, vertices, wheels
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.formats import carbin, chnk, dds, upvh
 from dsfforza.formats.forzazip import ForzaZip
@@ -186,6 +186,54 @@ def test_capability():
     assert not required()
 
 
+def test_caliper_sky():
+    # Front-facing plane above the upright. The stationary arch blocks
+    # the same rays on every turn, even when the wheel blocks them too.
+    empty = np.empty((0, 3, 3))
+    roof = np.array([[[-10, 1, -10], [10, 1, -10], [0, 1, 10]]], float)
+    p = np.zeros((3, 3))
+    n = np.array([[0, 1, 0], [0, -1, 0], [0, 1, 0]])
+    np.testing.assert_array_equal(calipers._sky(p, n, empty, empty), [1, 0, 1])
+    np.testing.assert_array_equal(calipers._sky(p, n, roof, roof), [0, 0, 0])
+    np.testing.assert_array_equal(calipers._sky(p, n, roof[:, ::-1], empty), [1, 0, 1])
+    spin = calipers._sky(p, n, empty, roof)
+    assert 0 < spin[0] == spin[2] < 1 and spin[1] == 0
+    with mock.patch("dsfforza._accel.body_sky_bvh_create", return_value=None):
+        np.testing.assert_array_equal(calipers._sky(p, n, empty, roof), spin)
+
+
+def test_caliper_wheel_frame():
+    # Offset centre and unequal axial/radial scales. A blur disc and
+    # other LODs must never seal the gaps between the spokes.
+    s = _section()
+    sub = s.subsections[0]
+    sub.material = "rim"
+    for material, lod in ((calipers.fm.WHEEL_BLUR_TECHNIQUE, 0), ("shadow", 0), ("rim", 1)):
+        s.subsections.append(carbin.SubSection(material, lod, 4, sub.uv_transform, [0, 1, 2]))
+    tri = calipers._wheel_triangles([s], 0, (2, 3, 1, 2, 3))
+    assert tri.shape == (2, 3, 3)
+    np.testing.assert_array_equal(tri[0], [[2, -6, 9], [0, -6, 9], [2, -3, 9]])
+
+
+def test_each_upright_uses_its_own_arch():
+    # One shared wheel model, four independent body frames. Even on the
+    # right, the tyre offset in the outboard frame must have the same sign.
+    corners = ("LF", "RF", "LR", "RR")
+    sections = {k: _section() for k in corners}
+    brakes = calipers.Brakes(sections, dict.fromkeys(corners), {}, 0.125, None)
+    arches = mock.Mock()
+    arches.frames.return_value = [np.full((1, 3, 3), i) for i in range(4)]
+    with mock.patch.object(calipers, "_sky") as sky:
+        calipers.bake(brakes, "both", arches, [], 1, (1, 1, 0, 0, 0))
+    for i, call in enumerate(sky.call_args_list):
+        points, normals, fixed, _ = call.args
+        sign = -1 if corners[i][0] == "L" else 1
+        np.testing.assert_array_equal(points[1], [0.125 + sign, 0, 0])
+        np.testing.assert_array_equal(normals[1], [sign, 0, 0])
+        np.testing.assert_array_equal(fixed[0], i)
+    assert set(brakes.skies) == {id(sec.lod0_vertices) for sec in sections.values()}
+
+
 def test_native_material_and_draws():
     s = _section()
     s.subsections[0].material = "badge"
@@ -211,6 +259,11 @@ def test_native_material_and_draws():
     uid = b"material"
     installed = SimpleNamespace(materials={decals.PREFIX + "caliper": uid})
     binding = SimpleNamespace(decals=art.routes, installed=installed)
+    arches = wheels.WheelArches((), (((0, 0, 0), -1), ((0, 0, 0), 1)))
+    calipers.bake(brakes, "front", arches, [], 1, (1, 1, 0, 0, 0))
+    pos, nrm, *_ = carbin.pool_arrays(s.lod0_vertices)
+    turn = (-1, 1, -1)
+    expected = vertices.body_sky(pos * turn, nrm * turn, pos[s.subsections[0].tri_array()] * turn)
     for exterior, part, mask in [(False, mount.full, 4), (True, mount.exterior, 2)]:
         builder = Builder(b"test", layout={uid: (32, 5)})
         lods = {0: {mask: [], 8: []}}
@@ -218,6 +271,7 @@ def test_native_material_and_draws():
         assert lods[0][mask] == lods[part][mask] == builder.subs
         assert len(builder.subs) == 1 and not lods[0][8]
         data = builder.buffers[32]
+        np.testing.assert_array_equal(np.ndarray(4, "<i2", data, 6, (32,)) / 4096, expected)
         panel = np.ndarray((4, 4), np.uint8, data, 16, (32, 1))
         assert np.all(panel == [7, 8, 0, 1])
         xyz = np.ndarray((4, 3), "<i2", data, 0, (32, 2)) / 4096

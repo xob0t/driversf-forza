@@ -11,13 +11,13 @@ import json
 import sqlite3
 import struct
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.forza2dsf import hubs
+from dsfforza.convert.forza2dsf import hubs, vertices, wheels
 from dsfforza.convert.forza2dsf.car import cached_gamedb, find_file
 from dsfforza.formats import carbin
 
@@ -124,6 +124,7 @@ class Brakes:
     centres: dict[str, tuple[float, float, float]]
     tyre_x: float
     rgb: int | None
+    skies: dict[int, np.ndarray] = field(default_factory=dict)
 
     def report(self):
         return {key: {**asdict(mount), "centre": self.centres[key]} for key, mount in self.mounts.items()}
@@ -259,18 +260,100 @@ def plan(artwork, folder: Path, brakes: Brakes) -> None:
         artwork.routes.update(routes)
 
 
+def _hits(triangles, origins, directions):
+    """Same single-sided intersection and near cut as vertices.body_sky."""
+    from dsfforza import _accel
+
+    if not len(triangles) or not len(origins):
+        return np.zeros(len(origins), dtype=bool)
+    bvh = _accel.body_sky_bvh_create(triangles)
+    if bvh is not None:
+        with bvh:
+            # ray_hits uses > where the body bake uses >=.
+            near = np.nextafter(vertices._BODY_SKY_T_MIN, 0.0)
+            hit = bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
+            if hit is not None:
+                return hit
+    return vertices._trace_packet_bvh(vertices._build_sky_bvh(triangles), *origins.T, *directions.T)
+
+
+def _turn(v, angle):
+    c, s = np.cos(angle), np.sin(angle)
+    x, y, z = v.T
+    return np.column_stack((x, c * y - s * z, s * y + c * z))
+
+
+def _sky(points, normals, fixed, spinning, *, rays=vertices.BODY_SKY_RAYS):
+    """Cosine sky integral at a stationary upright, averaged over wheel angle.
+
+    Keep the horizon, arch and brake fixed. Only surviving rays enter the
+    spinning wheel's frame. See research/wheels.md, "Caliper sky".
+    """
+    p, n, inverse = vertices._dedup_pos_nrm(points, normals)
+    length = np.linalg.norm(n, axis=1)
+    valid = np.flatnonzero(length > 0)
+    basis = np.array(vertices._tangent_basis(n[valid], length[valid])).T.reshape(-1, 3, 3)
+    normal, tangent, bitangent = basis.transpose(1, 0, 2)
+    u, v, w = vertices._body_hemisphere(rays).T
+    d = tangent[:, None] * u[:, None] + bitangent[:, None] * v[:, None] + normal[:, None] * w[:, None]
+    i, j = np.nonzero(d[:, :, 1] > 0)
+    origins = (p[valid] + vertices.BODY_SKY_EPS * normal)[i]
+    directions = d[i, j]
+    clear = ~_hits(fixed, origins, directions)
+    # Van der Corput's base-2 radical inverse supplies a third coordinate
+    # independent of the Fibonacci hemisphere's radius and azimuth.
+    bits = (rays - 1).bit_length()
+    phase = np.array([int(f"{k:0{bits}b}"[::-1], 2) for k in range(rays)]) * (2 * np.pi / (1 << bits))
+    angle = phase[j[clear]]
+    blocked = _hits(spinning, _turn(origins[clear], angle), _turn(directions[clear], angle))
+    visible = valid[i[clear][~blocked]]
+    return np.bincount(visible, minlength=len(p))[inverse] / rays
+
+
+def _wheel_triangles(sections, lod, fit):
+    """Same sharp geometry as wheel_skies, including the fitted rotor."""
+    lod = wheels.wheel_lod(sections, lod)
+    parts = []
+    for section in sections:
+        for sub in section.subsections:
+            if sub.lod != lod or fm.classify_wheel(sub.material)[0] == fm.SKIP or wheels.is_blur_disc(sub):
+                continue
+            pos = carbin.pool_arrays(section.vertices_for(sub))[0]
+            parts.append(pos[carbin.sub_tri_array(sub)])
+    if not parts:
+        return np.empty((0, 3, 3))
+    sx, sr, cx, cy, cz = fit
+    return (np.concatenate(parts) - (cx, cy, cz)) * (-sx, sr, -sr)
+
+
+def bake(brakes, axle, arches, sections, lod, fit):
+    spinning = _wheel_triangles(sections, lod, fit)
+    corners = {"front": ("LF", "RF"), "rear": ("LR", "RR"), "both": ("LF", "RF", "LR", "RR")}
+    for corner, arch in zip(corners[axle], arches.frames(), strict=True):
+        if corner not in brakes.mounts:
+            continue
+        section = brakes.sections[corner]
+        # WheelArches.frames turns the right hub back about Y. In both
+        # frames +X is outboard and the tyre centre is the origin.
+        sign = -1 if corner[0] == "L" else 1
+        turn = (sign, 1, sign)
+        pools, fixed = {}, [arch]
+        for sub in _drawn_subsections(section):
+            pool = section.vertices_for(sub)
+            if id(pool) not in pools:
+                pos, nrm, *_ = carbin.pool_arrays(pool)
+                pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
+            fixed.append(pools[id(pool)][0][sub.tri_array()])
+        triangles = np.concatenate(fixed)
+        for key, (points, normals) in pools.items():
+            brakes.skies[key] = _sky(points, normals, triangles, spinning)
+
+
 def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):
     """Skinned body draw plus corresponding individual parts. Preserve seams at
     region boundaries even when the source triangles shared a pool index."""
     from dsfforza.convert import decals
-    from dsfforza.convert.forza2dsf.vertices import (
-        DEFAULT_AO,
-        FORZA_AO_FULL,
-        SKY_FLOOR,
-        SKY_RANGE,
-        _pool_has_ao,
-        encode_vertices_batch,
-    )
+    from dsfforza.convert.forza2dsf.vertices import encode_vertices_batch
 
     for corner, hub in brakes.mounts.items():
         section = brakes.sections[corner]
@@ -293,17 +376,11 @@ def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):
             keys_rec["v"] = uv_f2[:, 1]
             _, first, inverse = np.unique(keys_rec, return_index=True, return_inverse=True)
             pick = indices[first]
-            pos, nrm, _, _, p_ao = carbin.pool_arrays(pool)
+            pos, nrm, *_ = carbin.pool_arrays(pool)
             # wheel_point without radial or axial tyre scaling, as on the rotor.
             xyz = pos[pick] * (-1, 1, -1) + centre
             normals = nrm[pick] * (-1, 1, -1)
-            ao = (
-                np.minimum(1.0, p_ao[pick].astype(np.float64) / FORZA_AO_FULL)
-                if (_pool_has_ao(pool) and p_ao is not None)
-                else DEFAULT_AO
-            )
-            length = np.sqrt(normals[:, 0] ** 2 + normals[:, 1] ** 2 + normals[:, 2] ** 2)
-            sky = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + normals[:, 1] / np.where(length == 0.0, 1.0, length)) / 2.0))
+            sky = brakes.skies[id(pool)][pick]
             raw = encode_vertices_batch(32, xyz, uv[first], uv[first], normals, panel * len(first), sky)
             draw = builder.add_flat(material, raw, inverse.ravel().tolist())
             lods[0][mask].append(draw)
