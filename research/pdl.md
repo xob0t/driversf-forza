@@ -121,6 +121,28 @@ contact tests in [damage](damage.md#collision-hull-210) establish that
 the physical hull affects gameplay. A stale serialized aggregate alone
 does not establish a gameplay difference.
 
+### Loaded roots (confirmed-runtime)
+
+The six-car build at be07871d in `out/pdl-before` passed archive lint.
+In headless run `vm2-20261220-201659` an isolated diagnostic logger
+read spec+0x48A0 during sound updates on four cars. Subtracting the
+logged spec+0x35F0 shift from the first primitive centre recovers the
+untranslated child union. Each centre and half extent component and
+the radius agreed within 0.1 µm including printed precision.
+
+| Port | Serialized radius (m) | Predicted from children (m) | Loaded (m) |
+| --- | ---: | ---: | ---: |
+| CHE_Express2500Cargo_05 | 3.04497433 | 2.94851016 | 2.94851017 |
+| HON_CRXDelSol_95 | 2.18302131 | 2.09691850 | 2.09691858 |
+| AST_009_DBR9_08 | 3.57599187 | 2.63022972 | 2.63022971 |
+| ACU_TSX_10 | 2.66080451 | 2.54254038 | 2.54254031 |
+
+The TSX controls for the case where the serialized box already agrees
+with the union within 0.1 µm. The other two build entries, BMW_X5M_11
+and MER_A200Turbo_09, were not probed. The four intact, visual damage,
+open and remove panel sequences completed without a crash. This
+observes the existing loading path. No child shape or impact was changed.
+
 ### Panel comparison
 
 For a unique type-1 (s9 transform, panel) pair with a body, a single
