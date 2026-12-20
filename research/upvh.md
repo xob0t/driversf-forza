@@ -169,7 +169,7 @@ the UID.
 | markers | 0x20 | 0x2CB0 | vec4 position, vec4 quaternion |
 | seats | 0x30 | 0x3030 | really gauges (`cockpit.md`, "Gauges"): vec4 needle pivot, vec4 dial quaternion, u32 gauge id (1 tachometer, 2 speedometer), u32 sweep (degrees per 5000 rpm / per 80 mph), u8 hide flag, 7 zero bytes |
 | mirrors | 0x10 | 0x3090 | vec4 position |
-| anim | 0x14 | 0x30B0 | undecoded; floats like 1/3, 2π, 0.61 |
+| anim | 0x14 | 0x30B0 | size unit only. See "Panel animations" below for descriptors and keys |
 | lights | 0x40 | 0x30B0 | vec4 position, vec4 direction, f32 π, f32 π, u32 id, u32 flags, vec4 junk |
 | LOD links | 0x10 | 0x3470 | u64 interior part UID, u64 exterior part UID, halves swapped, -1 = none |
 | attachments | 0x20 | 0x34F0 | vec4 position, 16 bytes (an exterior part UID, then junk) |
@@ -214,6 +214,7 @@ probably right.
 | 0x20 | i32 | collision model offset from PDL+0x10, or -1 | confirmed-static |
 | 0x26 | i8 | seat index | confirmed-static |
 | 0x27 | i8 | mirror index | confirmed-static |
+| 0x28, 0x29 | i8, u8 | first animation descriptor and count, -1 and 0 if none | confirmed-static |
 | 0x2A | i16 | running number over part and wheel records (wheels share 0): the panel-data index (vertex semantic 9 byte 1, `damage.md`) | confirmed-static |
 | 0x2C | u8, u8 | 1 or 3; 0 or 4 | unknown |
 | 0x30 | i16 | light index | confirmed-static |
@@ -241,6 +242,70 @@ Saloon 15 has 77 records: root, chassis (MODL part 0), 26 parts, 4 wheels
 (all pointing at MODL part 31), 28 markers, 15 lights, 2 seats. MODL parts 7,
 8, 23 and 25 have no record. They are the parts with a shadow (mask 1) LOD,
 apart from 0 and 1.
+
+### Panel animations
+
+**Confirmed-static (#818).** Of 10,959 records in the 150 PC hierarchies,
+10,940 have `ff 00` at +0x28. The other 19 are parts in the 13 hierarchies
+with animation data. Their ranges in record order cover the descriptors
+exactly once. Each vehicle has N descriptors (the sum of +0x29), followed
+by 4N keys. Both are 16 bytes, so the header's count at +0x26 is 4N in
+20-byte units. In particular, the MP4-12C (225) has three pairs of tracks,
+starting at 0, 2 and 4. Its spoiler owns only the last pair.
+
+For descriptor i, the first five little-endian u16s are the kind, 4i, 2,
+4i+2, 2. The two runs of keys are translation and rotation. Each key holds
+three floats and time in seconds. For the CTR3 (240), the two translation
+keys go from zero to (0, 0.18136, -0.08334) m at 0.6 s with no rotation.
+That predicts the whole panel rising 18 cm and going aft 8 cm. Its
+role-124 record 70 links descriptor 0 to transform slot 21, model 23.
+The RT12 (243) also has a role-124 part but no track. Transform and
+damage indices are independent of this range (vertex semantic 9,
+`damage.md`).
+
+Only six donors animate role 124. The others have different tracks.
+
+| Vanilla IDs | Animated roles | Descriptor kinds | Ports in the 721-car build |
+| --- | --- | --- | ---: |
+| 139, 279, 240, 242 | 124 | 1 | 8, 7, 15, 1 |
+| 225 | 0, 0, 124 | 0 and 1 each | 6 |
+| 226 | 124 | 0 and 1 | 9 |
+| 224 | 0 | 0 | 7 |
+| 160, 202 | 0 | 3 | 5, 1 |
+| 287, 302, 188 | 0 | 4 | 0 |
+| 289 | 5 | 2 | 0 |
+
+**Source and binding (#818).** A Forza `winga` is an upgrade section.
+On the FH1 Rt 12 R it includes the lid, both uprights and the high stop
+lamp (22 of 3,651 triangles at LOD 1). The majority vote assigns all of
+it to role 124. Keep that damage part, its hinge and its crush field.
+Use the vanilla empty range for its animation if CarAttribs.xml contains
+no in-race wing track. The source may omit the Animations element (FM4
+962C), leave it empty (Rt 12 R) or animate another part (F40 headlights).
+Missing or unparseable XML leaves the donor alone.
+
+Of 46 ports on those six donors, 13 declare an Animation or animation
+with `inrace="true"` or `"1"` and a wing rootbone (`wing`, `wing_root_LOD0`,
+`root_winga_LOD0`). All 13 source ZIPs include CarAnimationEvents.xml,
+car_skeleton_lod05.gr2 and car_animations_lod05.gr2. The F40 is the only
+other one with these files. The rule uses the source for articulation
+only. DSF still supplies the trigger and motion. Of the 33 fixed bindings,
+21 have no drawn triangles on that record, eight use it at LOD 1 (two
+plates only), and four use it only in lower detail. Nine of the 13
+articulated cars use the record at some LOD, seven at LOD 1. See #823 for
+the existing gaps in their assignments.
+
+**Confirmed-runtime.** In paired VM runs `vm1-20261220-161918` and
+`vm1-20261220-162255`, the same copies of the installed build's car
+chunks differed only in those record ranges. With the rear camera
+following at 0, 120 and 0 mph (shots 02–04, measured 53.64 m/s in 03),
+the Rt 12 R's lid rose and returned before the change and stayed seated
+afterwards. Full visual damage, forced opening and removal still ran
+(05–07). Vanilla 240 deployed its blade and 243 stayed fixed. The Rt 12 S
+stayed fixed in chase view in both runs (its 2,303 triangles use slot 0
+there, but LODs 3 and 4 use the spoiler). The Audi R8 and Boxster S
+still deployed. These are observations at the two speeds, not a
+measurement of the switch point.
 
 ### Chassis variants (confirmed-static; the symptom confirmed-runtime)
 
@@ -643,4 +708,5 @@ crashed.
 2. Light flags (decoded in `lights.md` but b0), attachment kinds (the gauge entry's second u32 is the
    needle sweep: `cockpit.md`, "Gauges"). Steering hinge, role-47 marker and head camera:
    `cockpit.md`.
-3. The animation blob (13 vehicles).
+3. The engine's trigger conditions for the animation kinds and the
+   remaining descriptor bytes (see "Panel animations").

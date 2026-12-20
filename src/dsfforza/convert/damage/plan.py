@@ -45,7 +45,7 @@ from dsfforza.convert.damage.exposed import (
     smooth_labels,
     smooth_labels_arrays,
 )
-from dsfforza.convert.damage.host import HostField, Panel, host_panels, mirror_key, section_rule
+from dsfforza.convert.damage.host import HostField, Panel, host_panels, mirror_key, section_rule, wing_articulated
 from dsfforza.convert.damage.host_cache import DamageOptions, host_setup
 from dsfforza.convert.damage.parts import (
     PART_MIN_AREA,
@@ -2997,6 +2997,17 @@ class DamagePlan:
         return written
 
     # -- hierarchy --
+    def _unbind_fixed_spoiler(self, h: upvh_mod.Hierarchy, out: bytearray, report: dict) -> None:
+        # A single wing section can include the entire engine lid and stop lamp.
+        # Keep the panel's damage binding, but give it the vanilla no-animation
+        # range when Forza has no articulated wing. The exterior can use the
+        # slot even if no full LOD does. See research/upvh.md, "Panel animations".
+        for r in h.records:
+            if r.type == 1 and r.role == 124 and r.raw[0x29] and wing_articulated(self.car.folder) is False:
+                at = upvh_mod.HEADER_SIZE + r.index * upvh_mod.RECORD_SIZE + 0x28
+                out[at : at + 2] = b"\xff\x00"
+                report["fixed_spoiler"] = {"slot": r.slot, "model": r.model, "tracks": r.raw[0x29]}
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Move each panel's hinge pivot, rigid body (centre, inertia) and
         collision boxes from the host panel's box to the Forza panel's, by
@@ -3056,6 +3067,7 @@ class DamagePlan:
                     _scale_collision(out, pdl + 0x10 + r.collision, scale)
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry
+        self._unbind_fixed_spoiler(h, out, report)
         out, report["mirrors"] = self._remount_mirrors(bytes(out))
         out = bytearray(out)
         if self.opts.hull:

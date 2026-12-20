@@ -4,8 +4,10 @@ that give a Forza section a panel."""
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -209,6 +211,25 @@ def host_panels(upvh_data: bytes, modl_data: bytes) -> dict[tuple, Panel]:
 
 
 # --- section rules ----------------------------------------------------------------
+
+
+def wing_articulated(folder: Path) -> bool | None:
+    """Forza's in-race wing tracks, independent of showroom and headlight animations."""
+    from dsfforza.convert.forza2dsf import find_file
+
+    path = find_file(folder, "CarAttribs.xml")
+    if path is None:
+        return None
+    try:
+        animations = ET.parse(path).findall("Animations/*")
+    except ET.ParseError:
+        return None
+    return any(
+        track.tag.lower() == "animation"
+        and track.get("inrace", "").lower() in ("1", "true")
+        and "wing" in track.get("rootbone", "").lower()
+        for track in animations
+    )
 
 
 def section_rule(name: str) -> tuple[str, tuple]:

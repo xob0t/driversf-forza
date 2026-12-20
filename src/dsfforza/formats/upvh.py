@@ -20,7 +20,7 @@ little-endian, checked against all 150 vanilla vehicles (see research/upvh.md):
     markers   x 0x20 {vec4 position, vec4 quaternion}
     seats     x 0x30 {vec4 position, vec4 quaternion, u32, u32, 8 bytes 0}
     mirrors   x 0x10 {vec4 position}
-    anim      anim_size x 0x14 bytes, undecoded
+    anim      anim_size x 0x14 bytes, 16-byte descriptors then four 16-byte keys each
     lights    x 0x40 {vec4 position, vec4 direction, f32, f32, u32 id, u32 flags, vec4 junk}
     lod_links x 0x10 {u64 interior part UID, u64 exterior part UID} (halves swapped, -1 = none)
     attach    x 0x20 {vec4 position, 16 bytes partly junk}
