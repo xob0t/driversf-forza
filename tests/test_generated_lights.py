@@ -42,7 +42,7 @@ class Allocation(unittest.TestCase):
         for l in lamps:
             self.assertEqual(entries[l.light_id], gen.Entry(parents[l.key], l))
 
-    def test_overflow_keeps_entire_donor_plan_even_for_identical_switches(self):
+    def test_overflow_without_a_parent_change_keeps_entire_donor_plan(self):
         lamps = [lamp(lights.POSITION, i) for i in range(32)]
         plan = make_plan(lamps)
         with self.assertRaisesRegex(gen.UnsupportedError, "32 emitting"):
@@ -106,17 +106,209 @@ class Allocation(unittest.TestCase):
             panels={(3, 5): panel},
             assignment=lambda *_: assigned,
         )
-        with self.assertRaisesRegex(gen.UnsupportedError, "spans damage panels"):
-            gen.parents(plan, dmg)
+        self.assertEqual(gen.parents(plan, dmg), {stop.key: None})
         assigned[(id(b), 0)] = (3, 5)
         self.assertEqual(gen.parents(plan, dmg), {stop.key: (b"trunkuid", 5, 3, 5)})
+        record.role = 50  # Express glassLHL also spans the rear.
+        self.assertEqual(gen.parents(plan, dmg), {stop.key: None})
+        record.role = 5
         filtered = [SimpleNamespace(subsections=[a])]
         dmg.assignment = lambda sections, _lod: {(id(a), 0): (0, 0)} if sections is filtered else assigned
-        with self.assertRaisesRegex(gen.UnsupportedError, "spans damage panels"):
-            gen.parents(plan, dmg, (filtered, 1))
+        self.assertEqual(gen.parents(plan, dmg, (filtered, 1)), {stop.key: None})
+        dmg.assignment = lambda *_: {}
+        with self.assertRaisesRegex(gen.UnsupportedError, "missing damage assignment"):
+            gen.parents(plan, dmg)
+        dmg.assignment = lambda *_: assigned
         panel.records.append(record)
         with self.assertRaisesRegex(gen.UnsupportedError, "unique MODL"):
             gen.parents(plan, dmg)
+
+
+class PartialAllocation(unittest.TestCase):
+    def setUp(self):
+        data = bytearray(hierarchy())
+        # The boot also has a marker, reachable when its last light moves.
+        data[upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE + 12] |= 4
+        h = upvh.parse(bytes(data))
+        self.body, self.boot = gen.identity(h.records[1]), gen.identity(h.records[4])
+        # Two rear rows with IDs in reverse order. A stale offset or a
+        # lookup by index would exchange the chassis and boot.
+        group = [lamp(lights.TAIL), lamp(lights.REVERSE)]
+        self.data = gen.rebuild(
+            h.data, gen.allocate(make_plan(group), {group[0].key: self.boot, group[1].key: self.body})
+        )
+
+    def front_donor(self, role):
+        raw = bytearray(hierarchy())
+        struct.pack_into("<H", raw, upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE + 10, role)
+        front = gen.identity(upvh.parse(bytes(raw)).records[4])
+        head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+        entries = gen.allocate(make_plan([head, tail]), {head.key: front, tail.key: self.body})
+        return gen.rebuild(bytes(raw), entries), front
+
+    def test_chassis_guard_keeps_front_parent_and_splits_running_borrower(self):
+        data, front = self.front_donor(50)
+        head, position, tail = group = [
+            lamp(lights.HEAD, front=True),
+            lamp(lights.POSITION, 1, front=True),
+            lamp(lights.TAIL),
+        ]
+        plan = make_plan(group).assign(data)
+        self.assertEqual(position.light_id, head.light_id)
+        parents = {head.key: self.body, position.key: self.body, tail.key: None}
+        guarded = gen.guard_front(plan, parents, data)
+        self.assertEqual(guarded, {head.key: front, position.key: front})
+        entries, _ = gen.allocate_with_donor(plan, parents | guarded, data)
+        self.assertNotEqual(position.light_id, head.light_id)
+        self.assertEqual(entries[position.light_id], gen.Entry(front, position))
+        self.assertEqual(entries[head.light_id], gen.Entry(front, head))
+        self.assertNotEqual(head.flags, position.flags)
+        self.assertEqual(entries[tail.light_id].parent, self.body)
+        gen.rebuild(data, entries)
+
+    def test_complete_chassis_guard_changes_only_parent(self):
+        data, front = self.front_donor(37)
+        head, position, tail = group = [
+            lamp(lights.HEAD, front=True),
+            lamp(lights.POSITION, 1, front=True),
+            lamp(lights.TAIL),
+        ]
+        plan = make_plan(group)
+        parents = dict.fromkeys(plan.lamps, self.body)
+        before = plan.report()
+        guarded = gen.guard_front(plan, parents, data)
+        self.assertEqual(plan.report(), before)
+        self.assertFalse(plan.slots)
+        self.assertEqual(guarded, {head.key: front, position.key: front})
+        entries = gen.allocate(plan, parents | guarded)
+        self.assertFalse(head.daytime)
+        self.assertEqual([e.parent for e in entries if e.lamp.front], [front, front])
+        self.assertEqual(entries[tail.light_id].parent, self.body)
+
+    def test_unsupported_mirror_donor_keeps_existing_assignment_on_each_path(self):
+        data, _ = self.front_donor(40)
+        head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+        plan = make_plan([head, tail])
+        parents = {head.key: self.body, tail.key: self.body}
+        self.assertEqual(gen.guard_front(plan, parents, data), {})
+        parents[tail.key] = None
+        self.assertEqual(gen.guard_front(plan.assign(data), parents, data), {head.key: None})
+
+    def test_unlabelled_front_structure_child_keeps_its_own_identity(self):
+        raw = bytearray(hierarchy())
+        struct.pack_into("<H", raw, upvh.HEADER_SIZE + upvh.RECORD_SIZE + 10, 37)
+        offset = upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE + 10
+        for role in (0, 40):
+            struct.pack_into("<H", raw, offset, role)
+            h = upvh.parse(bytes(raw))
+            path = gen._front_path(h)
+            self.assertIn(gen.identity(h.records[1]), path)
+            self.assertEqual(gen.identity(h.records[4]) in path, role == 0)
+
+    def test_production_assignment_uses_guard_on_complete_and_partial_plans(self):
+        data, front = self.front_donor(37)
+        for mixed in (True, False):
+            head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+            plan = make_plan([head, tail])
+            sub = SimpleNamespace(lod=1)
+            plan.tri_lamp = {(id(sub), 0): head.key, (id(sub), 1): tail.key, (id(sub), 2): tail.key}
+            assigned = {(id(sub), 0): 1, (id(sub), 1): 1, (id(sub), 2): 2 if mixed else 1}
+            body = upvh.parse(data).records[1]
+            dmg = SimpleNamespace(
+                car=SimpleNamespace(body=[SimpleNamespace(subsections=[sub])]),
+                panels={1: SimpleNamespace(records=[body], record=body, part=0)},
+                assignment=lambda *_, mapping=assigned: mapping,
+            )
+            entries, reason = gen.assign(plan, data, dmg)
+            self.assertIn("front", reason)
+            self.assertEqual(entries[head.light_id].parent, front)
+            self.assertEqual(entries[tail.light_id].parent, self.body)
+            gen.rebuild(data, entries)
+
+    def test_mixed_owner_keeps_flare_and_switch_borrowers_split_and_fog_lights(self):
+        tail, reverse, right, fog = group = [
+            lamp(lights.TAIL),
+            lamp(lights.REVERSE),
+            lamp(lights.REVERSE, side="R"),
+            lamp(lights.FOG),
+        ]
+        plan = make_plan(group).assign(self.data)
+        self.assertEqual(plan.unlit, [fog.key])
+        self.assertEqual(reverse.light_id, right.light_id)
+        self.assertEqual(plan.emit_light_map_by_id(1)[2], 1)
+        parents = {tail.key: self.body, reverse.key: None, right.key: self.boot, fog.key: self.boot}
+        entries, _ = gen.allocate_with_donor(plan, parents, self.data)
+        self.assertFalse(plan.unlit)
+        self.assertEqual(entries[reverse.light_id], gen.Entry(self.boot, reverse, 0))
+        self.assertEqual(entries[right.light_id], gen.Entry(self.boot, right))
+        self.assertEqual(entries[tail.light_id], gen.Entry(self.body, tail))
+        self.assertEqual(set(plan.emit_light_map_by_id(1).values()), {1, 2, 3, 4})
+        gen.rebuild(self.data, entries)
+
+    def test_mixed_borrower_retains_actual_owner_once(self):
+        tail, position, fog = group = [lamp(lights.TAIL), lamp(lights.POSITION), lamp(lights.FOG)]
+        plan = make_plan(group).assign(hierarchy())
+        self.assertEqual(position.light_id, tail.light_id)
+        parents = {tail.key: self.boot, position.key: None, fog.key: self.boot}
+        entries, _ = gen.allocate_with_donor(plan, parents, hierarchy())
+        self.assertEqual(entries, [gen.Entry(self.body, tail, 0), gen.Entry(self.boot, fog)])
+        self.assertEqual(plan.emit_light_map_by_id(1), {0: 1, 1: 1, 2: 2})
+        self.assertIs(plan.slots[0][2], tail)
+        self.assertNotEqual(tail.flags, position.flags)
+
+    def test_unassigned_mixed_fog_stays_dark(self):
+        tail, fog = group = [lamp(lights.TAIL), lamp(lights.FOG)]
+        plan = make_plan(group).assign(hierarchy())
+        entries, _ = gen.allocate_with_donor(plan, {tail.key: self.boot, fog.key: None}, hierarchy())
+        self.assertEqual(entries, [gen.Entry(self.boot, tail)])
+        self.assertIsNone(fog.light_id)
+        self.assertEqual(plan.unlit, [fog.key])
+
+    def test_preserve_car_wide_daytime_when_unsharing_positions(self):
+        head, position, tail = group = [
+            lamp(lights.HEAD, front=True),
+            lamp(lights.POSITION, 1, front=True),
+            lamp(lights.TAIL),
+        ]
+        plan = make_plan(group).assign(hierarchy())
+        self.assertEqual(head.type, lights.HEAD_DAYTIME)
+        parents = {head.key: self.body, position.key: self.body, tail.key: None}
+        entries, _ = gen.allocate_with_donor(plan, parents, hierarchy())
+        self.assertEqual(entries[head.light_id].lamp.type, lights.HEAD_DAYTIME)
+        self.assertNotEqual(head.light_id, position.light_id)
+
+    def test_overflow_moves_only_unanimous_ids_without_changing_rows(self):
+        for conflict in ("parent", "side", "colour", "mixed"):
+            tails = [lamp(lights.TAIL, i) for i in range(31)]
+            reverse = lamp(lights.REVERSE)
+            if conflict == "side":
+                tails[-1].side = "R"
+            if conflict == "colour":
+                tails[-1].colour = lights.RED
+            plan = make_plan([*tails, reverse]).assign(self.data)
+            before = plan.patch_upvh(self.data)
+            parents = dict.fromkeys(plan.lamps, self.boot)
+            parents[reverse.key] = self.body
+            if conflict in ("parent", "mixed"):
+                parents[tails[-1].key] = self.body if conflict == "parent" else None
+            entries, _ = gen.allocate_with_donor(plan, parents, self.data)
+            self.assertEqual(entries, [gen.Entry(self.body, reverse), gen.Entry(self.body, tails[0], 1)])
+            after = gen.rebuild(self.data, entries)
+            self.assertEqual(sorted(upvh.parse(before).table("lights")), sorted(upvh.parse(after).table("lights")))
+            self.assertEqual({l.light_id for l in tails}, {1})
+            self.assertEqual(reverse.light_id, 0)
+
+    def test_coincident_flares_keep_donor_partition_and_move_unanimous_ids(self):
+        # A tail and a position emitter in different places in double
+        # precision, but at one float32 position in the light table.
+        tail, reverse, position = group = [lamp(lights.TAIL), lamp(lights.REVERSE), lamp(lights.POSITION)]
+        position.per_lod[1][1][2] -= 1e-9
+        plan = make_plan(group).assign(self.data)
+        parents = {tail.key: self.boot, reverse.key: self.body, position.key: self.boot}
+        entries, reason = gen.allocate_with_donor(plan, parents, self.data)
+        self.assertEqual(reason, "coincident flare positions")
+        self.assertEqual(entries, [gen.Entry(self.body, reverse), gen.Entry(self.body, tail, 1)])
+        self.assertEqual(position.light_id, tail.light_id)
 
 
 def hierarchy():

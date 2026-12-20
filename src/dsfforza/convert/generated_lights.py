@@ -1,7 +1,7 @@
-"""Generate one DSF entry per emitter group when every damage parent is known.
+"""Generate DSF entries for emitters with proven damage parents.
 
 The unit of allocation is a drawn LampPlan group, including all its LODs.
-Only the actual DamagePlan can name the parent. See research/lights.md.
+Only the actual DamagePlan can name a new parent. See research/mixed-lights.md.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import struct
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from dsfforza.convert import lights
 from dsfforza.formats import upvh
@@ -19,6 +19,14 @@ from dsfforza.formats import upvh
 MAX_LIGHTS = 31
 LIGHT = 17  # UPVH record type, research/upvh.md
 LIGHT_BELOW = 0x0E  # bit 0 on all and only ancestors of type 17, research/lights.md
+# UPVH physical roles in damage/core.py. Every vanilla light directly on
+# these parts agrees with the indicated end (research/mixed-lights.md).
+FRONT_PARTS = {4, 33, 34, 35, 37, 50, 51}  # bonnet, wings, bumper, structure, headlights
+REAR_PARTS = {5, 36, 124}  # boot, bumper, hatch
+CHASSIS = 38  # Direct parent of 802 rear lamps and four special front lamps in vanilla.
+# Driver 1.04 0x8E65D0 sets the normal and emergency flare bits from these
+# masks indexed by type - 1 (research/draw-distance.md, "Which lamps flare").
+FLARES = 0x139C047C | 0x45500
 
 
 class UnsupportedError(ValueError):
@@ -34,7 +42,8 @@ def parents(plan: lights.LampPlan, damage, chase=None) -> dict:
     """Resolve every emitting triangle through the same assignment as full_lod/exterior.
 
     Do this before native optics. Shatter-only surfaces follow their backing
-    lamp and never vote for an emitter's parent.
+    lamp and never vote for an emitter's parent. None marks a conflict
+    requiring the old switch, flare and damage owner as a unit.
     """
     sections = damage.car.body
     lods = {id(sub): sub.lod for section in sections for sub in section.subsections}
@@ -54,12 +63,18 @@ def parents(plan: lights.LampPlan, damage, chase=None) -> dict:
     result = {}
     for lamp in plan.drawn_lamps():
         choices = pairs[lamp.key]
-        if len(choices) != 1 or None in choices:
-            raise UnsupportedError(f"{lamp.key} spans damage panels {sorted(map(str, choices))}")
+        if None in choices or not choices:
+            raise UnsupportedError(f"{lamp.key} missing damage assignment")
+        if len(choices) > 1:
+            result[lamp.key] = None
+            continue
         panel = damage.panels.get(next(iter(choices)))
         if panel is None or len(panel.records) != 1 or panel.record.uid is None or panel.part is None:
             raise UnsupportedError(f"{lamp.key} has no unique MODL parent")
-        result[lamp.key] = identity(panel.record)
+        # A section can contain geometry at both ends, e.g. glassLHL
+        # on the Express. Don't put its tail lamps on the headlights.
+        opposite = REAR_PARTS if lamp.front else FRONT_PARTS
+        result[lamp.key] = None if panel.record.role in opposite else identity(panel.record)
     return result
 
 
@@ -67,6 +82,7 @@ def parents(plan: lights.LampPlan, damage, chase=None) -> dict:
 class Entry:
     parent: tuple
     lamp: lights.Lamp
+    donor_id: int | None = None
 
 
 def allocate(plan: lights.LampPlan, by_key: dict) -> list[Entry]:
@@ -78,16 +94,153 @@ def allocate(plan: lights.LampPlan, by_key: dict) -> list[Entry]:
         raise UnsupportedError(f"{len(order)} emitting groups exceed {MAX_LIGHTS}")
     if plan.slots or plan.optics_tri_lamp or any(l.light_id is not None for l in plan.lamps.values()):
         raise ValueError("expected a fresh LampPlan")
-    if any(l.key not in by_key for l in order):
+    if any(by_key.get(l.key) is None for l in order):
         raise UnsupportedError("missing damage parent")
     entries = [Entry(by_key[l.key], l) for l in order]
     plan.set_daytime(order, order)
-    for i, lamp in enumerate(order):
-        lamp.light_id = i
+    return _install(plan, entries, {})
+
+
+def _install(plan: lights.LampPlan, entries: list[Entry], borrowed: dict) -> list[Entry]:
+    for i, entry in enumerate(entries):
+        entry.lamp.light_id = i
+    for key, owner in borrowed.items():
+        plan.lamps[key].light_id = owner.light_id
     plan.slots = [(None, i, entry.lamp) for i, entry in enumerate(entries)]
     plan.__dict__.pop("_by_sub_light", None)
     plan.__dict__.pop("_by_sub_emit_light", None)
     return entries
+
+
+def _donor_parents(h: upvh.Hierarchy) -> dict[int, tuple]:
+    """Index the actual type-17 parents by light ID, independent of table order."""
+    par = upvh.parents(h)
+    rows = h.table("lights")
+    result = {}
+    for leaf in h.records:
+        if leaf.type != LIGHT:
+            continue
+        parent = h.records[par[leaf.index]]
+        lid = struct.unpack_from("<I", rows[leaf.light], 0x28)[0]
+        if parent.type != 1 or lid in result:
+            raise UnsupportedError("no unique donor light parent")
+        result[lid] = identity(parent)
+    if result.keys() != set(range(len(rows))):
+        raise UnsupportedError("invalid donor light IDs")
+    return result
+
+
+def _front_path(h: upvh.Hierarchy) -> set[tuple]:
+    """Include unlabelled children of front parts, e.g. the Explorer's indicators."""
+    par = upvh.parents(h)
+    front = set()
+    for r in h.records:
+        if r.type == 1 and (r.role in FRONT_PARTS or (r.role == 0 and par[r.index] in front)):
+            front.add(r.index)
+    return {identity(h.records[i]) for i in front}
+
+
+def guard_front(plan: lights.LampPlan, by_key: dict, data: bytes) -> dict:
+    """Override only damage parents. An independent borrower keeps its own switch.
+
+    The chassis damage state can break front lights in a rear hit (Express,
+    Kenworth). A front lamp needs its donor's actual front path in this
+    case. Do not import a mirror assignment into a complete generated car.
+    See research/mixed-lights.md, "Front lamps on the chassis".
+    """
+    candidates = [l for l in plan.drawn_lamps() if l.front and (p := by_key[l.key]) and p[1] == CHASSIS]
+    if not candidates:
+        return {}
+    if not plan.slots:
+        # Probe the donor without touching a complete generated plan's IDs,
+        # daytime decision, cache or unassigned list.
+        plan = lights.LampPlan(lamps={k: replace(l) for k, l in plan.lamps.items()}, tri_lamp=plan.tri_lamp)
+        plan.assign(data)
+        candidates = [plan.lamps[l.key] for l in candidates]
+    h = upvh.parse(data)
+    donor = _donor_parents(h)
+    front = _front_path(h)
+    partial = None in by_key.values() or len(by_key) > MAX_LIGHTS
+    result = {}
+    for lamp in candidates:
+        parent = donor.get(lamp.light_id)
+        if parent in front:
+            result[lamp.key] = parent
+        elif partial:
+            # No proven front path. Keep the existing donor allocation
+            # on a fallback car, including any original wrong-end rows.
+            result[lamp.key] = None
+    return result
+
+
+def _mixed(plan, order, by_key, donor):
+    # Run the original allocation on the *whole* car first. A mixed
+    # borrower needs the actual owner's switch, flare and break state.
+    # Retain that owner once even if it has a proven panel of its own.
+    owners = {lid: lamp for _, lid, lamp in plan.slots}
+    mixed = [l for l in order if by_key[l.key] is None]
+    keep = {l.light_id for l in mixed if l.light_id is not None}
+    borrowed = {l.key: owners[l.light_id] for l in mixed if l.light_id is not None and owners[l.light_id] is not l}
+    entries = []
+    for lamp in order:
+        lid = lamp.light_id
+        if lid in keep and owners[lid] is lamp:
+            entries.append(Entry(donor[lid], lamp, lid))
+        elif by_key[lamp.key] is not None:
+            entries.append(Entry(by_key[lamp.key], lamp))
+    if len(entries) == len(keep):
+        raise UnsupportedError("no independent groups")
+    return entries, borrowed, [l.key for l in mixed if l.light_id is None]
+
+
+def _keep_partition(plan, order, by_key, donor, reason) -> list[Entry]:
+    """Keep the donor partition, including IDs and flare positions. Only move whole leaves."""
+    if len(donor) > MAX_LIGHTS or any(l is None for _, _, l in plan.slots) or plan.unlit:
+        raise UnsupportedError(reason)
+    groups = defaultdict(set)
+    for lamp in order:
+        groups[lamp.light_id].add((by_key[lamp.key], lamp.flags, lamp.front, lamp.side))
+    entries = []
+    for _, lid, owner in sorted(plan.slots, key=lambda slot: slot[1]):
+        parent = by_key[owner.key]
+        if parent is None or len(groups[lid]) != 1 or parent == donor[lid]:
+            entries.append(Entry(donor[lid], owner, lid))
+        else:
+            entries.append(Entry(parent, owner))
+    if all(e.donor_id is not None for e in entries):
+        raise UnsupportedError(reason)
+    return entries
+
+
+def _coincident_flares(entries: list[Entry]) -> bool:
+    """Only owners have a sprite. Ignore borrowers and non-flaring switches."""
+    points = set()
+    for entry in entries:
+        lamp = entry.lamp
+        if FLARES & (1 << (lamp.type - 1)):
+            # Compare exactly as read from the float32 table, including +/- zero.
+            point = struct.unpack("<3f", struct.pack("<3f", *lamp.position))
+            if point in points:
+                return True
+            points.add(point)
+    return False
+
+
+def allocate_with_donor(plan: lights.LampPlan, by_key: dict, data: bytes) -> tuple[list[Entry], str | None]:
+    """Use an already assigned plan. On failure leave that allocation intact."""
+    order = plan.drawn_lamps()
+    donor = _donor_parents(upvh.parse(data))
+    if len(order) > MAX_LIGHTS:
+        reason = f"{len(order)} emitting groups exceed {MAX_LIGHTS}"
+    else:
+        entries, borrowed, unlit = _mixed(plan, order, by_key, donor)
+        if not _coincident_flares(entries):
+            # Keep assign's car-wide daytime switch. Counting newly separate
+            # position rows again can turn off existing running headlights.
+            plan.unlit = unlit
+            return _install(plan, entries, borrowed), None
+        reason = "coincident flare positions"
+    return _keep_partition(plan, order, by_key, donor, reason), reason
 
 
 def _entry(lamp: lights.Lamp, tail: bytes) -> bytes:
@@ -106,10 +259,24 @@ def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list
         reason = "no donor light record template"
     else:
         try:
-            return allocate(plan, parents(plan, damage, chase)), None
+            by_key = parents(plan, damage, chase)
+            if len(by_key) <= MAX_LIGHTS and None not in by_key.values():
+                guarded = guard_front(plan, by_key, data)
+                reason = f"preserved front parents {list(guarded)}" if guarded else None
+                return allocate(plan, by_key | guarded), reason
+            plan.assign(data)
+            guarded = guard_front(plan, by_key, data)
+            entries, partition = allocate_with_donor(plan, by_key | guarded, data)
         except UnsupportedError as error:
             reason = str(error)
-    plan.assign(data)
+        else:
+            retained = [e.donor_id for e in entries if e.donor_id is not None]
+            reason = f"{partition or 'mixed'}: retained donor parents {retained}"
+            if guarded:
+                reason += f", guarded front groups {list(guarded)}"
+            return entries, reason
+    if not plan.slots:
+        plan.assign(data)
     return None, reason
 
 

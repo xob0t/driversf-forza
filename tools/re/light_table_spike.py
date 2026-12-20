@@ -133,6 +133,9 @@ def _replay_parents(plan, dmg, finished, chase):
     source = {generated_lights.identity(p.record): p for p in dmg.panels.values()}
     result = {}
     for key, parent in by_key.items():
+        if parent is None:
+            result[key] = None
+            continue
         old = source[parent]
         matches = [p for p in finished.values() if p.role == old.role and p.part == old.part]
         if len(matches) != 1 or len(matches[0].records) != 1:
@@ -177,6 +180,84 @@ def _reachable_markers(h):
     return count
 
 
+def _rows(data):
+    h = U.parse(data)
+    par = U.parents(h)
+    rows = h.table("lights")
+    result = {}
+    for leaf in h.records:
+        if leaf.type == generated_lights.LIGHT:
+            row = rows[leaf.light]
+            parent = generated_lights.identity(h.records[par[leaf.index]])
+            result[struct.unpack_from("<I", row, 40)[0]] = (parent, row[:40] + row[44:])
+    return result
+
+
+def _audit_front(plan, donor, data, rewritten, complete):
+    """Compare against #836, including its generated cars, independently of original row z."""
+    old, new = _rows(data), _rows(rewritten)
+    chassis, moved = [], []
+    for lamp in plan.drawn_lamps():
+        if not lamp.front or lamp.light_id is None or new[lamp.light_id][0][1] != generated_lights.CHASSIS:
+            continue
+        chassis.append(lamp.key)
+        lid = donor.lamps[lamp.key].light_id
+        before = complete.get(lamp.key) or (old[lid][0] if lid is not None else None)
+        if before and before[1] != generated_lights.CHASSIS:
+            moved.append((lamp.key, before[1]))
+    return {"front_on_chassis": chassis, "front_to_chassis": moved}
+
+
+def _audit_partial(plan, donor, parents, entries, vanilla, data, rewritten, partition):
+    """Compare against the donor's effective rows, including shared switches and flare origins."""
+    old = _rows(donor.patch_upvh(data))
+    new = _rows(rewritten)
+    ends = {i: struct.unpack_from("<f", row, 8)[0] > 0 for i, (_, row) in _rows(vanilla).items()}
+    mixed = [k for k, p in parents.items() if p is None]
+    result = {
+        "mixed": mixed,
+        "retained": [],
+        "wrong_before": [],
+        "wrong_after": [],
+        "moved": [],
+        "partition": partition,
+    }
+    owners = {i: lamp for _, i, lamp in donor.slots}
+    for i, entry in enumerate(entries):
+        if entry.donor_id is None:
+            continue
+        if old[entry.donor_id] != new[i] or owners[entry.donor_id].key != entry.lamp.key:
+            raise ValueError("changed donor owner, flare, switch or damage")
+        result["retained"].append(entry.lamp.key)
+    for lamp in plan.drawn_lamps():
+        key = lamp.key
+        a, b = donor.lamps[key].light_id, lamp.light_id
+        if a is not None and ends[a] != lamp.front:
+            result["wrong_before"].append(key)
+        if b is None:
+            if a is not None or parents[key] is not None:
+                raise ValueError("lost a group")
+            continue
+        entry = entries[b]
+        if entry.donor_id is not None:
+            if a != entry.donor_id:
+                raise ValueError("new donor sharing")
+            if ends[a] != lamp.front:
+                result["wrong_after"].append(key)
+        elif parents[key] != new[b][0] or parents[key] is None:
+            raise ValueError("unproven generated parent")
+        if partition:
+            if a != b or old[a][1] != new[b][1]:
+                raise ValueError("changed preserved switch, ID or flare")
+        elif entry.donor_id is None and entry.lamp is not lamp:
+            raise ValueError("shared generated entry")
+        if a is not None and old[a][0] != new[b][0]:
+            result["moved"].append(key)
+    if len({e.lamp.key for e in entries}) != len(entries):
+        raise ValueError("duplicate flare owner")
+    return result
+
+
 def _survey_car(batch, c, stream, root):
     from dsfforza.convert import forza_materials
     from dsfforza.convert.cockpit.chase import exterior_sections
@@ -209,15 +290,31 @@ def _survey_car(batch, c, stream, root):
     if c.get("chase_cabin"):
         lod = c["lods"]["exterior"]
         chase = (exterior_sections(car.body, lod), lod)
+    complete = {}
     try:
         parents = _replay_parents(plan, dmg, finished, chase)
-        entries = generated_lights.allocate(plan, parents)
+        partial = None in parents.values() or len(parents) > generated_lights.MAX_LIGHTS
+        if not partial:
+            complete = parents.copy()
+        guarded = generated_lights.guard_front(donor, parents, data)
+        if guarded:
+            result["guarded"] = [(k, p[1] if p else None) for k, p in guarded.items()]
+            parents.update(guarded)
+        if partial:
+            plan.assign(dmg.upvh)
+            entries, partition = generated_lights.allocate_with_donor(plan, parents, data)
+        else:
+            entries = generated_lights.allocate(plan, parents)
     except generated_lights.UnsupportedError as error:
         result["donor"] = str(error)
         rewritten = generated_lights.refresh_flags(data)
         plan = donor
     else:
         rewritten = generated_lights.rebuild(data, entries)
+        result["coincident_flares"] = generated_lights._coincident_flares(entries)
+        if partial:
+            result["partial"] = _audit_partial(plan, donor, parents, entries, dmg.upvh, data, rewritten, partition)
+    result.update(_audit_front(plan, donor, data, rewritten, complete))
     groups = plan.report()
     old_tree, new_tree = U.parse(data), U.parse(rewritten)
     # Shared groups in the manifest report their own desired flags.
