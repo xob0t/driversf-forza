@@ -4,13 +4,40 @@ from collections import defaultdict
 from dataclasses import replace
 
 from dsfforza.convert import lights
+from dsfforza.convert.forza_materials import glass_name
+from dsfforza.formats.carbin import SubSection
 
 
-def _pair_lod(parts, lamp, material, targets):
-    # FM4 head_light and tail_light emit, whereas lights_glass and
-    # textured_reflector are passive. See research/lights.md, missing lamps.
+class _TrafficDraw(SubSection):
+    """Extra draw for the visual full entry. Survives dataclasses.replace during planning."""
+
+
+def draw_body(body, *, traffic):
+    """Plan both variants together so texture and lamp bindings cover every draw.
+    Keep the original coarse meshes for shadows, cockpit and exterior.
+    """
+
+    def select(s):
+        levels = {u.lod for u in s.subsections if isinstance(u, _TrafficDraw)}
+        if not levels:
+            return s
+        keep = [u for u in s.subsections if u.lod not in levels or isinstance(u, _TrafficDraw) == traffic]
+        return replace(s, subsections=keep)
+
+    result = [select(s) for s in body]
+    return body if all(x is y for x, y in zip(result, body, strict=True)) else result
+
+
+def _xs(section, sub):
+    vertices = section.vertices_for(sub)
+    return (vertices[i].position[0] for tri in sub.triangles() for i in tri)
+
+
+def _pair_lod(parts, material, targets, existing):
     left, right, *covers = parts
-    if lamp == "headlight" and any(sub.lod in targets for s in (left, right) for sub in s.subsections):
+    if material == "head_light" and any(
+        u.lod in targets and u.indices and u.material in lights.REFLECTORS for s in (left, right) for u in s.subsections
+    ):
         # Retained bowls have their own bare-headlight path in LampPlan.
         return None
     levels = [{u.lod for u in s.subsections if u.material == material and u.indices} for s in (left, right)]
@@ -18,41 +45,50 @@ def _pair_lod(parts, lamp, material, targets):
     for s in covers:
         common &= {u.lod for u in s.subsections if u.indices}
     # Positive LODs share a vertex pool. LOD 0 belongs to a different pool.
-    return max((lod for lod in common if 0 < lod < min(targets)), default=None)
+    lod = max((level for level in common if 0 < level < min(targets)), default=None)
+    if lod is None or not existing:
+        return lod
+    # A centre stop lamp can survive on its own (308). Only leave it
+    # out of the presence check if it lies wholly between the two emitters.
+    a, b = sorted(
+        sorted(x for u in s.subsections if u.lod == lod and u.material == material for x in _xs(s, u))
+        for s in (left, right)
+    )
+    if a and b and all(a[-1] < x < b[0] for s, u in existing for x in _xs(s, u)):
+        return lod
+    return None
 
 
 def traffic_lamps(car, targets, log):
-    """Use the nearest complete, finer housing and cover pair as a unit.
-
-    Preserve section order and all existing chase geometry. Only replace
-    whole detail levels, never layer new emitters over a coarser reflector.
-    """
+    """Prepare both variants, drawing just the matching pair for each pass."""
+    if not targets:
+        return car
     sections = defaultdict(list)
+    present = defaultdict(list)
     for section in car.body:
-        sections[section.name.lower()].append(section)
-    # The emitter can migrate to a different section (even to glassLTL
-    # or body) when Forza simplifies a housing. Check the whole car.
-    present = {
-        lights.TECHNIQUE_FUNCTION[u.material][0]
-        for s in car.body
-        for u in s.subsections
-        if u.lod in targets and u.indices and u.material in lights.TECHNIQUE_FUNCTION
-    }
+        sections[glass_name(section.name)].append(section)
+        for sub in section.subsections:
+            if sub.lod in targets and sub.indices and sub.material in lights.TECHNIQUE_FUNCTION:
+                present[lights.TECHNIQUE_FUNCTION[sub.material][0]].append((section, sub))
     replacements = {}
     for lamp, glass, material in (("taillight", "tl", "tail_light"), ("headlight", "hl", "head_light")):
         names = [lamp + side for side in "lr"] + ["glass" + side + glass for side in "lr"]
-        if lights.TECHNIQUE_FUNCTION[material][0] in present or any(len(sections[name]) != 1 for name in names):
+        existing = present[lights.TECHNIQUE_FUNCTION[material][0]]
+        if any(len(sections[name]) != 1 for name in names) or any(glass_name(s.name) in names for s, _ in existing):
             continue
         parts = [sections[name][0] for name in names]
-        lod = _pair_lod(parts, lamp, material, targets)
+        lod = _pair_lod(parts, material, targets, existing)
         if lod is None:
             continue
         log(f"{lamp}: keeping source LOD {lod} assemblies for traffic LODs {sorted(targets)}")
         for s in parts:
-            keep = [u for u in s.subsections if u.lod not in targets]
-            source = [u for u in keep if u.lod == lod]
-            keep.extend(replace(u, lod=at) for at in sorted(targets) for u in source)
-            replacements[id(s)] = replace(s, subsections=keep)
+            source = [u for u in s.subsections if u.lod == lod]
+            extra = [
+                _TrafficDraw(u.material, at, u.index_type, u.uv_transform, u.indices)
+                for at in sorted(targets)
+                for u in source
+            ]
+            replacements[id(s)] = replace(s, subsections=[*s.subsections, *extra])
     if not replacements:
         return car
     return replace(car, body=[replacements.get(id(s), s) for s in car.body])

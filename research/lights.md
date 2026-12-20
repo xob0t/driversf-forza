@@ -383,17 +383,28 @@ the heads still have `head_light`, only the rear pair is missing.
 
 `lamp_lods.traffic_lamps` checks every stock section at those levels
 for the function in `lights.TECHNIQUE_FUNCTION`. A lamp can move to the
-glass (the 442 tails) or the body. Retained headlight bowls already use
-`_promote_fm4_bare_heads`. Where the function is absent throughout,
+glass (the 442 tails) or the body. If all the remaining emitters sit
+strictly between the inner edges of the finer left and right emitters,
+they cannot be the side pair. The 308 keeps just such a centre stop on
+the trunk at LODs 3 and 4. Retained headlight bowls already use
+`_promote_fm4_bare_heads`. Where the side function is absent throughout,
 take the closest finer positive LOD with both dedicated housings using
 `head_light` or `tail_light` and both matching glass sections. Replace
 those four sections' coarse draws together, including their own reverse
 lamps and reflectors. Positive LODs share the section's vertex pool.
-LOD 0 has separate vertices. Ambiguous pairs, explicit `--lods` and
-FH1 skip this rule. A whole-body LOD 2 trial cost the Super Bee its
-calipers under the vehicle read limit.
+LOD 0 has separate vertices. Plan the materials for both versions, then
+draw the replacement only on the full visual masks. Shadow, exterior and
+cockpit keep the original geometry. The same lamp pair survives body detail
+retries. A whole-body LOD 2 trial cost the Super Bee its calipers under
+the vehicle read limit.
 
-The 721-car survey (546 FM4, 175 FH1) found four changes, all from LOD 2.
+This is part of the default FM4 `port_car` ladder. Ambiguous pairs and
+FH1 skip it. Explicit `--lods` requests exact source levels and disables
+both the ladder and these substitutions, even for the same numbers.
+The standalone source lamp survey and low-level converter still show
+the supplied geometry. Use the packed archive for this check.
+
+The 721-car survey (546 FM4, 175 FH1) found five changes, all from LOD 2.
 To check the result, load the packed full entry with `car_render.load_scene`
 at each mask, then shade the same front and rear views with the lamp audit
 shader. At 720 × 405 on mask 4, count pixels gaining over 0.03 in any
@@ -407,11 +418,13 @@ rendered pixels.
 | TOY_6_SC430_08 | Rear | 0 → 61 | 0 → 29 | 375 → 375 |
 | DOD_SuperBee_70 | Both ends | 0 → 495 | 0 → 168 | 624 → 639 |
 | OLD_442_69 | Front | 792 → 792 | 215 → 215 | 0 → 830 |
+| PEU_308GTI_11 | Rear | 994 → 1209 | 10 → 10 | 643 → 643 |
 
-The Escort's peak brake increase rises from 0.060 to 0.204. All four
-changes persist on masks 8 and 16. The Porsche 996 GT3 and Honda Civic Si
-control chunks are byte-identical. The rule leaves partial losses at
-individual detail levels alone.
+The Escort's peak brake increase rises from 0.060 to 0.204. All five
+changes persist on masks 8 and 16. All seven shadow meshes have the
+same triangle positions before and after. The Porsche 996 GT3 and Honda
+Civic Si control chunks are byte-identical. Partial losses stay as authored,
+including the 996's reverse emitter disappearing at LOD 5.
 
 ### Day-lit head lamps and head lamp glow
 

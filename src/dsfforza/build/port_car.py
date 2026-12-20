@@ -1750,7 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lods",
-        help="full entry DSF mask:Forza LOD pairs; disables the LOD fallback "
+        help="exact full entry DSF mask:Forza LOD pairs, disabling fallback and lamp substitutions "
         f"(default: try {' then '.join(FULL_LADDER)})",
     )
     parser.add_argument(
