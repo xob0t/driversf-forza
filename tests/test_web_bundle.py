@@ -3322,8 +3322,17 @@ await assert.rejects(
 // mergeOpfsMeta with non-empty updates must reject when OPFS is unavailable (not silently return 0).
 await assert.rejects(
   () => mergeOpfsMeta(fs1, {{ "cache/host-survey.json": {{ mtimeMs: 1, size: 8 }} }}, null),
-  /OPFS storage became unavailable/,
+  /OPFS cache root disappeared/,
 );
+
+// mergeOpfsMeta must also reject if the cache dir was cleared/deleted between task persistence and merge
+// (i.e. target task output is missing or truncated in the existing root) without writing .mtimes.json.
+const clearedRoot = makeOpfsDir("cleared-root");
+await assert.rejects(
+  () => mergeOpfsMeta(fs1, {{ "cache/host-survey.json": {{ mtimeMs: 1, size: 8 }} }}, clearedRoot),
+  /missing or truncated/,
+);
+assert.equal(clearedRoot._files.has(".mtimes.json"), false, "must not commit dangling metadata for missing files");
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

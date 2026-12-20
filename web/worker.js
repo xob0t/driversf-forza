@@ -804,12 +804,21 @@ export async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = 
 
 export async function mergeOpfsMeta(FS, metaUpdates = {}, rootOverride = null) {
   const keys = Object.keys(metaUpdates || {});
-  const root = rootOverride || (await getOpfsRoot(true));
+  // Require an existing OPFS root when committing metadata so a cleared cache directory is
+  // never silently recreated as an empty folder with dangling metadata entries.
+  const root = rootOverride || (await getOpfsRoot(false));
   if (!root) {
     if (keys.length > 0) {
-      throw new Error("OPFS storage became unavailable while committing shared cache metadata");
+      throw new Error("OPFS cache root disappeared before committing shared cache metadata");
     }
     return 0;
+  }
+  for (const rel of keys) {
+    const meta = parseOpfsMetaEntry(metaUpdates[rel]);
+    const actualSize = await opfsGetFileSize(root, rel);
+    if (actualSize === null || (meta && meta.size !== null && actualSize !== meta.size)) {
+      throw new Error(`OPFS task output missing or truncated before metadata commit: ${rel}`);
+    }
   }
   let mtimes = {};
   try {
