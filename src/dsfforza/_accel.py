@@ -4311,8 +4311,11 @@ def dash_quad_layer_box(
             rgb = np.broadcast_to(col[:3] * op_a, (h, w, 3))
             alpha = np.broadcast_to(op_a, (h, w))
         else:
-            rgb = _take_array(rgb_p.value or 0, h * w * 3, np.float32).reshape(h, w, 3)
-            alpha = _take_array(a_p.value or 0, h * w, np.float32).reshape(h, w)
+            rgb = np.empty((h, w, 3), dtype=np.float32)
+            alpha = np.empty((h, w), dtype=np.float32)
+            if h * w > 0:
+                ctypes.memmove(rgb.ctypes.data, rgb_p.value or 0, rgb.nbytes)
+                ctypes.memmove(alpha.ctypes.data, a_p.value or 0, alpha.nbytes)
     finally:
         if rgb_p.value:
             lib.dsff_accel_free(rgb_p.value)

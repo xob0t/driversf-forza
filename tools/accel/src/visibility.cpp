@@ -145,22 +145,23 @@ DSFF_API int32_t dsff_visible_triangles_eye(
 
         const double min_x = std::min(std::min(px, qx), r_x);
         const double max_x = std::max(std::max(px, qx), r_x);
-        if (!(max_x >= 0.0 && min_x < res_d)) return;
+        if (!(max_x > -1.0 && min_x < res_d)) return;
         const double min_y = std::min(std::min(py, qy), r_y);
         const double max_y = std::max(std::max(py, qy), r_y);
-        if (!(max_y >= 0.0 && min_y < res_d)) return;
+        if (!(max_y > -1.0 && min_y < res_d)) return;
 
         const int32_t x0 = (min_x <= 0.0) ? 0 : static_cast<int32_t>(min_x);
-        const int32_t x1 = (max_x >= res_d - 1.0) ? resolution : (static_cast<int32_t>(max_x) + 1);
+        const int32_t x1 = (max_x >= res_d - 1.0) ? resolution : (max_x < 0.0 ? 1 : (static_cast<int32_t>(max_x) + 1));
         const int32_t y0 = (min_y <= 0.0) ? 0 : static_cast<int32_t>(min_y);
-        const int32_t y1 = (max_y >= res_d - 1.0) ? resolution : (static_cast<int32_t>(max_y) + 1);
+        const int32_t y1 = (max_y >= res_d - 1.0) ? resolution : (max_y < 0.0 ? 1 : (static_cast<int32_t>(max_y) + 1));
         if (!(x0 < x1 && y0 < y1)) return;
 
         const double w_max = std::max(std::max(pw, qw), r_w);
         // Track last bbox-valid part's centroid pixel + max w for tiny-triangle test.
+        // Match std::trunc(c) in [0, res_d) exactly: trunc(x) == 0 for x in (-1, 1).
         const double cx_raw = (px + qx + r_x) / 3.0;
         const double cy_raw = (py + qy + r_y) / 3.0;
-        if (cx_raw >= 0.0 && cx_raw < res_d && cy_raw >= 0.0 && cy_raw < res_d) {
+        if (cx_raw > -1.0 && cx_raw < res_d && cy_raw > -1.0 && cy_raw < res_d) {
             last_k[tri_idx] = static_cast<int64_t>(static_cast<int32_t>(cy_raw)) * resolution +
                               static_cast<int64_t>(static_cast<int32_t>(cx_raw));
             last_w[tri_idx] = w_max;
