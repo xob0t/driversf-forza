@@ -132,6 +132,8 @@ class ConvertOptions:
     # Host vehicle's VSCT byte +3 occupant rig selector (Driver.exe 0x00567FB9 switch:
     # 0 DriverSport, 1/2 DriverSaloon, 3 DriverTruck, 4 DriverSport_t); None = DriverSport.
     occupant_rig: int | str | None = None
+    # Source mesh groups relative to the placed car, with the donor's native controller.
+    active_aero: Callable | None = None
 
 
 def parse_lods(text: str) -> dict[int, int]:
@@ -602,6 +604,10 @@ def convert(
             engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
             host_cache=rcache,
         )
+        if opts.active_aero is not None and not opts.skip_full:
+            groups = opts.active_aero(car.body, place, dmg.upvh)
+            if groups and dmg.bind_panels(groups, seed=seed):
+                skin = dmg.panel_skin(skin)
         report["damage"] = dmg.report
 
     from dsfforza.convert import generated_lights

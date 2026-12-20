@@ -1,0 +1,181 @@
+"""Compare bound speed panels in batch work chunks with original indexed GR2 poses."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from tools.re.forza_animation import ANIMATION, ATTRIBS, EVENTS, SKELETON, source_for
+
+from dsfforza import REPO
+from dsfforza.build import gentle, jobpool, port_car
+from dsfforza.convert import active_aero, damage
+from dsfforza.convert.dsf_common import Placement
+from dsfforza.formats import carbin, chnk, forza_animation, panel_animation, upvh, vehicle_mesh
+from dsfforza.game import game_paths
+
+
+def _original(row):
+    handle, archive, prefix = port_car.open_car_zip(source_for(row, REPO / "assets"))
+    try:
+        entries = {e.filename.replace("\\", "/").lower(): e for e in archive.entries()}
+
+        def member(name):
+            return archive.read(entries[prefix + name])
+
+        source = forza_animation.read(*(member(name) for name in (ATTRIBS, EVENTS, SKELETON, ANIMATION)))
+        sections = carbin.parse(member(row["media"].lower() + ".carbin"))
+        return source, sections
+    finally:
+        handle.close()
+
+
+def _points(draws, sections, name):
+    selected = [d for d in draws if sections[d.section_index].name == name]
+    (mesh,) = {d.mesh for d in selected}
+    points = []
+    for draw in selected:
+        section = sections[draw.section_index]
+        pool = section.lod_vertices if draw.lod else section.lod0_vertices
+        points.append(carbin.pool_arrays(pool)[0][draw.vertices])
+    return mesh, np.vstack(points), {d.lod: d.triangles for d in selected}
+
+
+def _compare(track, pivot, place, points, matrices):
+    """Sample tick and midpoint separately. Include native rotation suppression."""
+    relative = place.points_array(points) - pivot
+    errors = []
+    for phase, matrix in matrices:
+        expected = place.points_array(points @ matrix[:3, :3].T + matrix[:3, 3])
+        displacement, (pitch, y, z) = track.pose(phase * track.translation[-1].time)
+        if y or z:
+            raise ValueError("expected transverse hinge")
+        c, s = np.cos(pitch), np.sin(pitch)
+        rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+        actual = relative @ rotation.T + pivot + displacement
+        errors.append(float(np.linalg.norm(expected - actual, axis=1).max() * 1000))
+    return {"tick_mm": max(errors[::2]), "half_tick_mm": max(errors[1::2]), "deployed_mm": errors[-1]}
+
+
+def _bound(mesh, part, pair):
+    """Count indexed triangles with the final s9 pair at all three corners."""
+    counts = {}
+    for lod in mesh.parts[part].lods:
+        count = 0
+        for index in lod.submodels:
+            sub = mesh.submodels[index]
+            buffer = mesh.vertex_buffers[sub.vertex_buffer]
+            if (element := buffer.element(9)) is None:
+                continue
+            s9 = vehicle_mesh.element_array(buffer, element)
+            corners = s9[vehicle_mesh.submodel_tris(mesh, sub), :2]
+            belongs = (corners == pair).all(axis=2)
+            if np.any(belongs.any(axis=1) != belongs.all(axis=1)):
+                raise ValueError(f"mixed animation binding on part {part}, mask {lod.mask}")
+            count += int(belongs[:, 0].sum())
+        counts[lod.mask] = count
+    return counts
+
+
+def _verify_plan(stream, row, source, sections, place, animation):
+    """Check all serialized tracks, including retained unbound descriptors."""
+    entries = chnk.read_root(stream).entries
+    donor = upvh.entries_for(stream, entries, row["host"], None)[0]
+    data = chnk.leaf_bytes(stream, chnk.child(chnk.child(donor, "NONR"), "UPVH"))
+    groups = active_aero.groups(source, sections, place, data)
+    original = panel_animation.read(data)
+    tracks = original.tracks + tuple(group.tracks[0] for group in groups)
+    encoded = panel_animation.write(data, panel_animation.Animation(tracks, {}))
+    if animation.tracks != panel_animation.read(encoded).tracks or len(animation.bindings) != len(groups):
+        raise ValueError("serialized tracks or binding count differ from plan")
+    return {group.sections[0]: (i, group.pivot) for i, group in enumerate(groups, len(original.tracks))}
+
+
+def _ownership(merged, chase, group, lods, triangles):
+    pair = group["pair"]
+    full = {int(mask): triangles.get(lod, 0) for mask, lod in lods["full"].items()}
+    expected = {
+        "chase": {2: triangles.get(lods["exterior"], 0)},
+        "merged": {**full, 1: triangles.get(lods["shadow"], 0)},
+        "damage_part": {**full, 1: 0},
+    }
+    actual = {
+        "chase": _bound(chase, 0, pair),
+        "merged": _bound(merged, 0, pair),
+        "damage_part": _bound(merged, group["part"], pair),
+    }
+    if actual != expected:
+        raise ValueError(f"wrong triangle ownership for {pair}: {actual} vs {expected}")
+    return actual
+
+
+def panels(path, row, vanilla):
+    source, sections = _original(row)
+    clip = active_aero.opening(source)
+    model = source.models[clip.root]
+    draws = forza_animation.draws(model, sections)
+    place = Placement(row["placement"]["dy"], row["placement"]["dz"])
+    with path.open("rb") as stream:
+        full, _, exterior = chnk.read_chunk(stream).entries
+        data = chnk.leaf_bytes(stream, chnk.child(chnk.child(full, "NONR"), "UPVH"))
+        merged = damage.load_mesh(stream, full)
+        chase = damage.load_mesh(stream, exterior)
+    animation = panel_animation.read(data)
+    hierarchy = upvh.parse(data)
+    plan = _verify_plan(vanilla, row, source, sections, place, animation)
+    groups = row["damage"]["independent_panels"]["groups"]
+    if len(groups) != len(plan):
+        raise ValueError("incomplete panel report")
+    for group in groups:
+        (name,) = group["sections"]
+        (record,) = [r for r in hierarchy.records if r.type == 1 and [r.slot, r.model] == group["pair"]]
+        (index,) = animation.bindings[record.index]
+        track = animation.tracks[index]
+        expected_index, origin = plan.pop(name)
+        if record.hinge < 0 or index != expected_index:
+            raise ValueError(f"{name}: speed track without hinge or wrong binding")
+        pivot = np.array(hierarchy.vec4s("hinges")[record.hinge][:3])
+        # The manifest rounds dy and dz to four decimals. Allow half a
+        # decimal step plus float32 packing error at the stored coordinate.
+        tolerance = np.array([0, 0.00005, 0.00005]) + np.abs(np.spacing(pivot.astype(np.float32))) / 2
+        if np.any(np.abs(pivot - origin) > tolerance):
+            raise ValueError(f"{name}: pivot differs from placed source")
+        mesh, points, triangles = _points(draws, sections, name)
+        duration = track.translation[-1].time
+        phases = np.linspace(0, 1, 2 * (len(track.translation) - 1) + 1)
+        matrices = ((p, source.sample(clip, p)[mesh]) for p in phases)
+        yield {
+            "section": name,
+            "triangles": triangles,
+            "vertices": len(points),
+            "pair": group["pair"],
+            **_ownership(merged, chase, group, row["lods"], triangles),
+            "record": record.index,
+            "hinge": record.hinge,
+            "pivot": pivot.tolist(),
+            "seconds": duration,
+            "keys": len(track.translation),
+            "poses": [track.pose(t * duration) for t in (0, 0.25, 0.5, 0.75, 1)],
+            **_compare(track, pivot, place, points, matrices),
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("builds", type=Path, nargs="+")
+    args = parser.parse_args()
+    gentle.set_idle()
+    with jobpool.acquire("verify active aero"), game_paths.vanilla(None).open("rb") as vanilla:
+        report = {}
+        for build in args.builds:
+            for path in sorted((build / "work").glob("*.chnk")):
+                row = json.loads(path.with_suffix(".json").read_bytes())["entry"]
+                if "independent_panels" in row.get("damage", {}):
+                    report[path.stem] = list(panels(path, row, vanilla))
+        if not report:
+            parser.error("no independent panels found")
+        print(json.dumps(report, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()
