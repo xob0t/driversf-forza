@@ -2087,6 +2087,40 @@ class AccelParityTest(unittest.TestCase):
             _accel.damage_votes_create((bad_corners, edges_f32, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
         )
 
+    def test_plate_coverage_parity(self):
+        from dsfforza.game import gui_assets
+
+        # Bit-exact parity against Python _plate_coverage on real nameplate strings + edge cases.
+        for text in ("M3", "SUPRA RZ", "911 GT3 RS 4.0", "RX-7", "CITROËN DS3"):
+            with _no_accel():
+                ref = gui_assets._text_plate(text, 76, 0.22)
+            got = gui_assets._text_plate(text, 76, 0.22)
+            self.assertEqual((got.w, got.h), (ref.w, ref.h), f"{text}: shape mismatch")
+            self.assertEqual(bytes(got.px), bytes(ref.px), f"{text}: pixel mismatch")
+
+        # Synthetic zero-length segment, exact threshold hit, and empty segments.
+        segs = np.array(
+            [[10.0, 10.0, 10.0, 10.0], [5.0, 5.0, 20.0, 12.0], [2.5, 14.0, 18.0, 3.0]],
+            dtype=np.float64,
+        )
+        c_acc, e_acc = _accel.plate_coverage(segs, 26, 20, 3, 2.5, 1.5, 5.0)
+        with _no_accel():
+            c_py, e_py = gui_assets._plate_coverage(
+                [((float(a), float(b)), (float(c), float(d))) for a, b, c, d in segs],
+                26,
+                20,
+                3,
+                2.5,
+                1.5,
+                5.0,
+            )
+        self.assertTrue(np.array_equal(c_acc, c_py))
+        self.assertTrue(np.array_equal(e_acc, e_py))
+        # Empty segment list & invalid negative parameters.
+        c0, e0 = _accel.plate_coverage(np.zeros((0, 4), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0)
+        self.assertTrue(np.all(c0 == 0) and np.all(e0 == 0))
+        self.assertIsNone(_accel.plate_coverage(segs, 4, 4, 3, -1.0, 1.0, 2.0))
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):

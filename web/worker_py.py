@@ -28,7 +28,6 @@ import json
 import os
 import shlex
 import shutil
-import struct
 import sys
 import tempfile
 import time
@@ -1494,165 +1493,41 @@ def _render_car_images(
 
 
 class _ParsedCarSp:
-    """Single-pass parse result for `car.sp`, avoiding 8x CHNK re-parses during packaging & validation."""
+    """Single-pass shallow parse result for `car.sp` backed by `dsfcar.inspect_car_sp`."""
 
-    __slots__ = ("needs_hubs", "parse_error", "root", "sha256", "shader_uids", "stream", "version", "version_error")
+    __slots__ = ("needs_hubs", "parse_error", "root", "sha256", "shader_uids", "summary", "version", "version_error")
 
-    def __init__(
-        self,
-        stream: io.BytesIO,
-        root: Any | None,
-        parse_error: str | None,
-        version: int | None,
-        version_error: str | None,
-        shader_uids: set[bytes],
-        sha256: str,
-        *,
-        needs_hubs: bool = False,
-    ) -> None:
-        self.stream = stream
-        self.root = root
-        self.parse_error = parse_error
-        self.version = version
-        self.version_error = version_error
-        self.shader_uids = shader_uids
-        self.needs_hubs = needs_hubs
-        self.sha256 = sha256
-
-
-def _extract_shader_uids(stream: io.BytesIO, root: Any) -> set[bytes]:
-    """Collect known active/retired custom FORZA_* GPCH UIDs from an already-parsed CHNK root."""
-    from dsfforza.convert import lamp_shaders
-    from dsfforza.formats import chnk
-
-    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
-    shader_uids: set[bytes] = set()
-    for entry in root.entries:
-        if entry.tag != "VEHC":
-            continue
-        mdxn = chnk.child(entry, "MDXN", None)
-        drsp = chnk.child(mdxn, "DRSP", None) if mdxn is not None else None
-        if drsp is None:
-            continue
-        for child_e in drsp.children:
-            if child_e.tag != "MACO":
-                continue
-            for marc in child_e.children:
-                marh = chnk.child(marc, "MARH", None) if marc.tag == "MARC" else None
-                if marh is None:
-                    continue
-                mh = struct.unpack_from("<10I", chnk.leaf_bytes(stream, marh))
-                uid = struct.pack("<II", mh[4], mh[5])
-                if uid in known:
-                    shader_uids.add(uid)
-    return shader_uids
-
-
-def _needs_rear_hubs(stream: io.BytesIO, root: Any) -> bool:
-    """Check whether the full VEHC UPVH carries type-1 rear hub records using an already-parsed CHNK root."""
-    from dsfforza.formats import chnk, upvh
-    from dsfforza.formats.vehicle_mesh import payload as vm_payload
-
-    if not root.entries or root.entries[0].tag != "VEHC":
-        return False
-    try:
-        nonr = chnk.child(root.entries[0], "NONR", None)
-        node = chnk.child(nonr, "UPVH", None) if nonr else None
-        if node is None:
-            return False
-        data = vm_payload(stream, node)
-        if data[:4] != b"AWHF":
-            return False
-        hierarchy = upvh.parse(data)
-    except (ValueError, struct.error, IndexError):
-        return False
-    return any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records)
+    def __init__(self, summary: Any, digest: str) -> None:
+        self.summary = summary
+        self.root = summary.root
+        self.parse_error = summary.parse_error
+        self.version = summary.version
+        self.version_error = summary.version_error
+        self.shader_uids = set(summary.shader_uids)
+        self.needs_hubs = summary.needs_rear_hubs
+        self.sha256 = digest
 
 
 def _parse_car_sp_once(car_sp: bytes) -> _ParsedCarSp:
-    """Parse `car.sp` once and collect CHNK tree, version, shader UIDs, rear-hub flag, and SHA-256."""
+    """Shallow direct-byte parse of `car.sp` via `dsfcar.inspect_car_sp` plus single SHA-256."""
     from dsfforza.build import dsfcar
-    from dsfforza.formats import chnk
 
     digest = dsfcar.sha256(car_sp)
-    stream = io.BytesIO(car_sp)
-    try:
-        root = chnk.read_chunk(stream, 0)
-    except (ValueError, struct.error) as error:
-        return _ParsedCarSp(stream, None, str(error), None, None, set(), digest, needs_hubs=False)
-
-    version: int | None = None
-    version_error: str | None = None
-    try:
-        version = dsfcar._vehicle_version(car_sp, root)
-    except ValueError as error:
-        version_error = str(error)
-
-    return _ParsedCarSp(
-        stream,
-        root,
-        None,
-        version,
-        version_error,
-        _extract_shader_uids(stream, root),
-        digest,
-        needs_hubs=_needs_rear_hubs(stream, root),
-    )
+    summary = dsfcar.inspect_car_sp(car_sp)
+    return _ParsedCarSp(summary, digest)
 
 
 def _shader_problems_from_parsed(
+    car_sp: bytes,
     parsed: _ParsedCarSp,
     requires: Any = None,
     *,
     include_retired: bool = True,
 ) -> list[str]:
-    """Parity mirror of `dsfcar._shader_problems()` using an already-parsed `_ParsedCarSp`."""
+    """Delegate directly to `dsfcar._shader_problems()` using the cached shallow `CarSpSummary`."""
     from dsfforza.build import dsfcar
-    from dsfforza.convert import decal_shaders, lamp_shaders
-    from dsfforza.convert.forza2dsf import hubs
-    from dsfforza.formats import vehicle_spool
 
-    out: list[str] = []
-    uids = parsed.shader_uids
-    if requires is not None:
-        if parsed.parse_error is not None:
-            out.append(f"{dsfcar.CAR}: {parsed.parse_error}")
-        elif parsed.version_error is not None:
-            out.append(f"{dsfcar.CAR}: {parsed.version_error}")
-        elif parsed.version == vehicle_spool.EXTENDED_VERSION and (
-            not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
-        ):
-            out.append(
-                f"{dsfcar.CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires"
-            )
-        if parsed.needs_hubs and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
-            out.append(f"{dsfcar.CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
-    if include_retired:
-        retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
-        if retired:
-            out.append(
-                f"{dsfcar.CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
-                "rebuild the car before packaging"
-            )
-    if (
-        requires is not None
-        and uids.intersection(decal_shaders.UIDS.values())
-        and (not isinstance(requires, list) or decal_shaders.CAPABILITY not in requires)
-    ):
-        out.append(f"{dsfcar.CAR}: uses decal GPCH shaders but manifest.requires lacks 'archive.decal_shaders_v1'")
-    if (
-        requires is not None
-        and uids.intersection(decal_shaders.TRIM_UIDS.values())
-        and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
-    ):
-        out.append(f"{dsfcar.CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
-    if requires is not None and (uids & lamp_shaders.LAMP_GPCH_UIDS):
-        req = set(requires) if isinstance(requires, list) else set()
-        if "archive.lamp_shaders_v4" not in req:
-            out.append(
-                f"{dsfcar.CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v4'"
-            )
-    return out
+    return dsfcar._shader_problems(car_sp, requires, include_retired=include_retired, summary=parsed.summary)
 
 
 def _car_sp_problems_from_parsed(
@@ -1661,56 +1536,17 @@ def _car_sp_problems_from_parsed(
     model_id: int | None,
     host: int | None,
 ) -> list[str]:
-    """Parity mirror of `dsfcar.car_sp_problems()` using an already-parsed `_ParsedCarSp`."""
+    """Delegate directly to `dsfcar.car_sp_problems()` using the cached shallow `CarSpSummary`."""
     from dsfforza.build import dsfcar
 
-    if parsed.parse_error is not None or parsed.root is None:
-        return [f"{dsfcar.CAR}: not a CHNK ({parsed.parse_error})"]
-    if parsed.version_error is not None:
-        return [f"{dsfcar.CAR}: {parsed.version_error}"]
-    root = parsed.root
-    tags = [e.tag for e in root.entries]
-    if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
-        return [f"{dsfcar.CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
-    out: list[str] = []
-    out += dsfcar._vsct_problems(car_sp, root.entries[3], host)
-    for k, e in enumerate(root.entries[:3]):
-        out += dsfcar._vehc_problems(k, e)
-    out += dsfcar._model_id_problems(parsed.stream, root.entries[0], model_id)
-    out += _shader_problems_from_parsed(parsed)
-    return out
+    return dsfcar.car_sp_problems(car_sp, model_id, host, summary=parsed.summary)
 
 
-def _shader_requirements_from_parsed(parsed: _ParsedCarSp) -> list[str]:
-    """Parity mirror of `dsfcar.shader_requirements()` using an already-parsed `_ParsedCarSp`."""
+def _shader_requirements_from_parsed(car_sp: bytes, parsed: _ParsedCarSp) -> list[str]:
+    """Delegate directly to `dsfcar.shader_requirements()` using the cached shallow `CarSpSummary`."""
     from dsfforza.build import dsfcar
-    from dsfforza.convert import decal_shaders, lamp_shaders
-    from dsfforza.convert.forza2dsf import hubs
-    from dsfforza.formats import vehicle_spool
 
-    uids = parsed.shader_uids
-    retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
-    if retired:
-        raise ValueError(
-            f"{dsfcar.CAR}: references retired lamp-optics GPCH UID(s) {', '.join(u.hex() for u in retired)}; "
-            "rebuild the car before packaging"
-        )
-    if parsed.parse_error is not None:
-        raise ValueError(parsed.parse_error)
-    if parsed.version_error is not None:
-        raise ValueError(parsed.version_error)
-    requires: list[str] = []
-    if uids & lamp_shaders.LAMP_GPCH_UIDS:
-        requires.append("archive.lamp_shaders_v4")
-    if uids.intersection(decal_shaders.UIDS.values()):
-        requires.append(decal_shaders.CAPABILITY)
-    if uids.intersection(decal_shaders.TRIM_UIDS.values()):
-        requires.append(decal_shaders.TRIM_CAPABILITY)
-    if parsed.needs_hubs:
-        requires.append(hubs.CAPABILITY)
-    if parsed.version == vehicle_spool.EXTENDED_VERSION:
-        requires.append(vehicle_spool.CAPABILITY)
-    return requires
+    return dsfcar.shader_requirements(car_sp, summary=parsed.summary)
 
 
 def _validate_car_members(
@@ -1735,7 +1571,9 @@ def _validate_car_members(
         mid = car.get("model_id") if dsfcar._is_int(car.get("model_id")) else None
         host = car.get("host") if dsfcar._is_int(car.get("host")) else None
         out += _car_sp_problems_from_parsed(car_sp, sp_parsed, mid, host)
-    out += _shader_problems_from_parsed(sp_parsed, manifest.get("requires"), include_retired=not isinstance(car, dict))
+    out += _shader_problems_from_parsed(
+        car_sp, sp_parsed, manifest.get("requires"), include_retired=not isinstance(car, dict)
+    )
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in members]
@@ -1769,7 +1607,7 @@ def _assemble_car_package(
 
     parsed = _parse_car_sp_once(car_sp)
     requires = list(dsfcar.PIPELINE_REQUIRES)
-    requires.extend(_shader_requirements_from_parsed(parsed))
+    requires.extend(_shader_requirements_from_parsed(car_sp, parsed))
 
     source_info: dict[str, Any] = {"pipeline": "dsfforza", "game": entry["game"], "media": entry["media"]}
     if builder:
@@ -1806,9 +1644,8 @@ def _assemble_car_package(
     if isinstance(sound_host, int) and not isinstance(sound_host, bool):
         manifest["car"]["sound_host"] = sound_host
 
-    # Deep-copy through JSON round-trip identically to dsfcar.write() so serialized car.json matches byte-for-byte.
-    final_manifest = json.loads(json.dumps(manifest))
-    manifest_bytes = (json.dumps(final_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    final_manifest = manifest
 
     members: dict[str, bytes] = {
         dsfcar.MANIFEST: manifest_bytes,

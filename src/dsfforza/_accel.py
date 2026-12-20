@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 12
+ABI_VERSION = 13
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -1028,6 +1028,10 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
     ),
     "dsff_encode_vertices": (
         [_C_I32, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_U8_P, _C_DBL_P, _C_I64, _C_DBL, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_plate_coverage": (
+        [_C_DBL_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_DBL, _C_DBL, _C_DBL, _C_I64_P, _C_I64_P],
         _C_I32,
     ),
     "dsff_exposed_ray_visibility": (
@@ -4123,6 +4127,42 @@ def xds_untile(payload: bytes | bytearray | memoryview, blocks_w: int, blocks_h:
     src_p = src.ctypes.data_as(_C_U8_P) if len(src) else ctypes.cast(0, _C_U8_P)
     rc = lib.dsff_xds_untile(src_p, len(src), bw, bh, bs, out.ctypes.data_as(_C_U8_P))
     return out.tobytes() if rc == 0 else None
+
+
+def plate_coverage(
+    segs: np.ndarray,
+    width: int,
+    height: int,
+    ss: int,
+    stroke: float,
+    outline: float,
+    reach: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact nameplate stroke coverage rasterizer matching `gui_assets._plate_coverage`."""
+    lib = load()
+    if lib is None or width < 0 or height < 0 or ss <= 0:
+        return None
+    seg_c = np.ascontiguousarray(segs, dtype=np.float64).reshape(-1, 4)
+    n_segs = len(seg_c)
+    if n_segs > 0x7FFFFFFF:
+        return None
+    core_out = np.empty((height, width), dtype=np.int64)
+    edge_out = np.empty((height, width), dtype=np.int64)
+    if width == 0 or height == 0:
+        return core_out, edge_out
+    rc = lib.dsff_plate_coverage(
+        seg_c.ctypes.data_as(_C_DBL_P) if n_segs else ctypes.cast(0, _C_DBL_P),
+        n_segs,
+        int(width),
+        int(height),
+        int(ss),
+        float(stroke),
+        float(outline),
+        float(reach),
+        core_out.ctypes.data_as(_C_I64_P),
+        edge_out.ctypes.data_as(_C_I64_P),
+    )
+    return (core_out, edge_out) if rc == 0 else None
 
 
 def exposed_ray_visibility(

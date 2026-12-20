@@ -31,7 +31,7 @@ from pathlib import Path
 from dsfforza.build import _fs, dsfcar
 from dsfforza.build.clone_vehicle import ID_FIELDS, patch_ids, read_leaf
 from dsfforza.formats import vehicle_spool
-from dsfforza.formats.chnk import Entry, read_chunk, walk, write_chunk
+from dsfforza.formats.chnk import ENTRY, FILL, HEADER, MAGIC, Entry, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD, find
 
 KINDS = 3
@@ -102,15 +102,153 @@ def host_vsct(archive: Path, host: int) -> bytes:
     raise ValueError(f"expected {KINDS} VSCT records for host {host}, found {len(mine)}")
 
 
-def make_bytes(chnk: Path, new_id: int | None, host: int, archive: Path) -> tuple[int, bytes]:
+def _read_vo3d_id_fast(mv: memoryview, vehc_off: int, vehc_size: int) -> int | None:
+    """Locate VEHC 0 -> NONR -> VO3D in `mv` using direct struct unpack (returns None on fallback)."""
+    end = vehc_off + vehc_size
+    if vehc_off < 0 or end > len(mv) or vehc_size < HEADER.size:
+        return None
+    magic, _, count, raw_ver = HEADER.unpack_from(mv, vehc_off)
+    if magic != MAGIC or (raw_ver & 0x80000000) or vehc_off + HEADER.size + count * ENTRY.size > end:
+        return None
+    for i in range(count):
+        tag_b, off, _ver, _nlen, _al, _res, size = ENTRY.unpack_from(mv, vehc_off + HEADER.size + i * ENTRY.size)
+        if tag_b != b"NONR":
+            continue
+        n_off = vehc_off + off
+        n_end = n_off + size
+        if n_off < vehc_off or n_end > end or size < HEADER.size:
+            return None
+        n_magic, _, n_count, n_ver = HEADER.unpack_from(mv, n_off)
+        if n_magic != MAGIC or (n_ver & 0x80000000) or n_off + HEADER.size + n_count * ENTRY.size > n_end:
+            return None
+        for j in range(n_count):
+            ctag, coff, _cv, _cnl, _cal, _cres, csize = ENTRY.unpack_from(mv, n_off + HEADER.size + j * ENTRY.size)
+            if ctag == b"VO3D":
+                v_off = n_off + coff + ID_FIELDS["VO3D"]
+                if csize >= ID_FIELDS["VO3D"] + 4 and v_off + 4 <= n_end:
+                    return struct.unpack_from("<I", mv, v_off)[0]
+                return None
+    return None
+
+
+def _parse_raw_vehc_specs(
+    raw: bytes, mv: memoryview, chnk: Path
+) -> tuple[list[tuple[bytes, int, int, int, int, bytes, int]], int] | None:
+    """Validate and unpack the 3 top-level VEHC entries of `chnk`, returning `(specs, peak_read_size)`."""
+    n_raw = len(raw)
+    if n_raw < HEADER.size + KINDS * ENTRY.size:
+        return None
+    magic, _, count, raw_ver = HEADER.unpack_from(mv, 0)
+    if magic != MAGIC or (raw_ver & 0x80000000) or count != KINDS:
+        return None
+    specs: list[tuple[bytes, int, int, int, int, bytes, int]] = []
+    peak = 0
+    for i in range(KINDS):
+        tag_b, off, ver, nlen, align_log2, reserved, size = ENTRY.unpack_from(mv, HEADER.size + i * ENTRY.size)
+        if tag_b != b"VEHC":
+            raise ValueError(f"{chnk} is not three VEHC entries")
+        name_end = off + size + nlen
+        if nlen > 252 or not 0 <= align_log2 <= 31 or name_end > n_raw:
+            return None
+        name_raw = raw[off + size : name_end] if nlen else b""
+        # Exact match for vehicle_spool.read_size(entry, size):
+        name_pad = (nlen + 3) & ~3
+        align = 1 << align_log2
+        span = (size + name_pad + align - 1) & -align
+        peak = max(peak, (span + vehicle_spool.SECTOR - 1) & -vehicle_spool.SECTOR)
+        specs.append((tag_b, off, ver, align_log2, reserved, name_raw, size))
+    return specs, peak
+
+
+def _layout_raw_parts(parts: list[tuple[bytes, int, int, int, int, bytes, int]]) -> tuple[int, list[int]]:
+    """Exact offset layout matching `chnk.layout` for top-level raw entries."""
+    position = HEADER.size + ENTRY.size * len(parts)
+    offsets: list[int] = []
+    largest = 0
+    for _tag, _off, _ver, align_log2, _res, name_raw, size in parts:
+        largest = max(largest, align_log2)
+        mask = (1 << align_log2) - 1
+        if mask:
+            position = (position + mask) & ~mask
+        offsets.append(position)
+        position = (position + ((size + 3) & ~3) + len(name_raw) + mask) & ~mask
+    if largest:
+        lmask = (1 << largest) - 1
+        position = (position + lmask) & ~lmask
+    return position, offsets
+
+
+def _make_bytes_fast(
+    chnk: Path, vsct: bytes, *, as_bytearray: bool = False, raw_sha256_out: list[str] | None = None
+) -> tuple[int, bytes | bytearray] | None:
+    """Zero-copy single-allocation fast path for `make_bytes(chnk, None, host, archive)`.
+
+    Reads `chnk` once, slices the three VEHC payloads directly into a pre-allocated output
+    CHNK buffer alongside the VSCT entry, producing output byte-for-byte identical to `write_chunk`."""
+    raw = chnk.read_bytes()
+    mv = memoryview(raw)
+    try:
+        parsed = _parse_raw_vehc_specs(raw, mv, chnk)
+        if parsed is None:
+            return None
+        specs, peak = parsed
+        old_id = _read_vo3d_id_fast(mv, specs[0][1], specs[0][6])
+        if old_id is None:
+            return None
+        all_parts = [*specs, (b"VSCT", 0, 0, 4, 0, b"", len(vsct))]
+        total, dst_offsets = _layout_raw_parts(all_parts)
+        buf = bytearray(total)
+        HEADER.pack_into(buf, 0, MAGIC, total, len(all_parts), vehicle_spool.root_version(peak))
+        out_mv = memoryview(buf)
+        try:
+            cur_pos = HEADER.size + ENTRY.size * len(all_parts)
+            for idx, ((tag_b, src_off, ver, align_log2, reserved, name_raw, size), dst_off) in enumerate(
+                zip(all_parts, dst_offsets, strict=True)
+            ):
+                ENTRY.pack_into(
+                    buf, HEADER.size + idx * ENTRY.size, tag_b, dst_off, ver, len(name_raw), align_log2, reserved, size
+                )
+                if dst_off > cur_pos:
+                    out_mv[cur_pos:dst_off] = FILL * (dst_off - cur_pos)
+                if idx < KINDS:
+                    out_mv[dst_off : dst_off + size] = mv[src_off : src_off + size]
+                    if name_raw:
+                        out_mv[dst_off + size : dst_off + size + len(name_raw)] = name_raw
+                    cur_pos = dst_off + size + len(name_raw)
+                else:
+                    out_mv[dst_off : dst_off + len(vsct)] = vsct
+                    cur_pos = dst_off + len(vsct)
+            if total > cur_pos:
+                out_mv[cur_pos:total] = FILL * (total - cur_pos)
+        finally:
+            out_mv.release()
+    finally:
+        mv.release()
+    if raw_sha256_out is not None:
+        raw_sha256_out.append(dsfcar.sha256(raw))
+    return old_id, (buf if as_bytearray else bytes(buf))
+
+
+def make_bytes(
+    chnk: Path,
+    new_id: int | None,
+    host: int,
+    archive: Path,
+    *,
+    as_bytearray: bool = False,
+    raw_sha256_out: list[str] | None = None,
+) -> tuple[int, bytes | bytearray]:
     """Build the package .sp bytes in memory; returns (old_id, sp_bytes)."""
     if new_id is not None and not 1 <= new_id <= 999:
         raise ValueError("a base model ID is 1..999 (the LOD request adds 1000 and 2000)")
     vsct = host_vsct(archive, host)
+    if new_id is None:
+        fast = _make_bytes_fast(chnk, vsct, as_bytearray=as_bytearray, raw_sha256_out=raw_sha256_out)
+        if fast is not None:
+            return fast
     with chnk.open("rb") as stream:
         if new_id is None:
-            # No ID patching needed: read root at depth=0 so VEHC blobs copy raw, and read
-            # only NONR/VO3D of entries[0] to obtain old_id.
+            # Fallback when chunk is compressed or non-standard: read root at depth=0 so VEHC blobs copy raw.
             root = read_chunk(stream, 0, depth=0)
             entries = root.entries
             if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
@@ -133,7 +271,8 @@ def make_bytes(chnk: Path, new_id: int | None, host: int, archive: Path) -> tupl
         memo = {}
         version = vehicle_spool.output_version(parts, memo, merged=False)
         write_chunk(buf, stream, parts, version, memo)
-        return old_id, buf.getvalue()
+        data = buf.getvalue()
+        return old_id, (bytearray(data) if as_bytearray else data)
 
 
 def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path) -> int:

@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import struct
 import zipfile
@@ -146,7 +147,7 @@ def image_limits() -> dict[str, tuple[int, int]]:
 LEGACY_BADGE_H = 58  # the badge glyphs' square before gui_assets.BADGE_BOX (v0.2.0 packages)
 
 
-def sha256(data: bytes) -> str:
+def sha256(data: bytes | bytearray | memoryview) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
@@ -193,90 +194,124 @@ class CarSpSummary:
     needs_rear_hubs: bool
 
 
-def _shallow_children(stream: io.BytesIO, offset: int) -> list:
-    try:
-        return read_chunk(stream, offset, depth=0).entries
-    except (ValueError, struct.error):
-        return []
+def _iter_raw_chnk_entries(mv: memoryview, base: int, limit: int):
+    """Yield `(tag_bytes, abs_off, size)` for direct children of an uncompressed CHNK at `base`."""
+    if base < 0 or base + HEADER.size > limit:
+        return
+    magic, _, count, raw_ver = HEADER.unpack_from(mv, base)
+    if magic != b"CHNK" or (raw_ver & 0x80000000):
+        return
+    table_end = base + HEADER.size + count * ENTRY.size
+    if table_end > limit:
+        return
+    pos = base + HEADER.size
+    for _ in range(count):
+        tag_b, rel_off, _ver, _nlen, _al, _res, size = ENTRY.unpack_from(mv, pos)
+        pos += ENTRY.size
+        abs_off = base + rel_off
+        if abs_off >= base and size >= 0 and abs_off + size <= limit:
+            yield tag_b, abs_off, size
 
 
-def _scan_maco_shader_uids(
-    car_sp: bytes, stream: io.BytesIO, maco_offset: int, known: set[bytes], out: set[bytes]
-) -> None:
-    for marc in _shallow_children(stream, maco_offset):
-        if marc.tag != "MARC":
+def _scan_maco_shader_uids_mv(mv: memoryview, maco_off: int, maco_end: int, known: set[bytes], out: set[bytes]) -> None:
+    for mtag, moff, msize in _iter_raw_chnk_entries(mv, maco_off, maco_end):
+        if mtag != b"MARC":
             continue
-        for leaf in _shallow_children(stream, marc.offset):
-            if leaf.tag == "MARH":
-                if leaf.size >= 40 and leaf.offset + 40 <= len(car_sp):
-                    uid = car_sp[leaf.offset + 16 : leaf.offset + 24]
+        for ltag, loff, lsize in _iter_raw_chnk_entries(mv, moff, moff + msize):
+            if ltag == b"MARH":
+                if lsize >= 40 and loff + 40 <= len(mv):
+                    uid = bytes(mv[loff + 16 : loff + 24])
                     if uid in known:
                         out.add(uid)
                 break
 
 
-def _scan_vehc_shader_uids(
-    car_sp: bytes, stream: io.BytesIO, vehc_children: list, known: set[bytes], out: set[bytes]
-) -> None:
-    """Shallow-walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH to collect known GPCH UIDs."""
-    for top in vehc_children:
-        if top.tag != "MDXN":
+def _scan_vehc_shader_uids_mv(mv: memoryview, vehc_off: int, vehc_end: int, known: set[bytes], out: set[bytes]) -> None:
+    """Direct-byte walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH (zero Entry allocations)."""
+    for ttag, toff, tsize in _iter_raw_chnk_entries(mv, vehc_off, vehc_end):
+        if ttag != b"MDXN":
             continue
-        for sub in _shallow_children(stream, top.offset):
-            if sub.tag != "DRSP":
+        for stag, soff, ssize in _iter_raw_chnk_entries(mv, toff, toff + tsize):
+            if stag != b"DRSP":
                 continue
-            for entry in _shallow_children(stream, sub.offset):
-                if entry.tag == "MACO":
-                    _scan_maco_shader_uids(car_sp, stream, entry.offset, known, out)
+            for etag, eoff, esize in _iter_raw_chnk_entries(mv, soff, soff + ssize):
+                if etag == b"MACO":
+                    _scan_maco_shader_uids_mv(mv, eoff, eoff + esize, known, out)
 
 
-def _scan_full_nonr(car_sp: bytes, stream: io.BytesIO, vehc_children: list) -> tuple[tuple[tuple[str, int], ...], bool]:
-    """Read VEHC 0's NONR subtree (small: MODL/UPVH/VO3D/VSRT/SPSR) for model-ID fields and rear hubs."""
-    from dsfforza.build.clone_vehicle import ID_FIELDS
+_ID_FIELDS_BYTES: dict[bytes, tuple[str, int]] = {}
+
+
+def _id_fields_bytes() -> dict[bytes, tuple[str, int]]:
+    if not _ID_FIELDS_BYTES:
+        from dsfforza.build.clone_vehicle import ID_FIELDS
+
+        _ID_FIELDS_BYTES.update({tag.encode("ascii"): (tag, at) for tag, at in ID_FIELDS.items()})
+    return _ID_FIELDS_BYTES
+
+
+def _walk_nonr_mv(
+    mv: memoryview,
+    base: int,
+    limit: int,
+    id_fields_b: dict[bytes, tuple[str, int]],
+    found_ids: list[tuple[str, int]],
+    upvh_mod,
+) -> bool:
+    """Recursively scan an uncompressed NONR subtree for model-ID fields and type-1 rear hubs."""
+    needs_rear_hubs = False
+    for tag_b, off, size in _iter_raw_chnk_entries(mv, base, limit):
+        end = off + size
+        if size >= HEADER.size and mv[off : off + 4] == b"CHNK":
+            # Container sub-chunk (not a leaf): recurse.
+            if _walk_nonr_mv(mv, off, end, id_fields_b, found_ids, upvh_mod):
+                needs_rear_hubs = True
+            continue
+        spec = id_fields_b.get(tag_b)
+        if spec is not None:
+            tag_s, at = spec
+            if at + 4 <= size and off + at + 4 <= len(mv):
+                found_ids.append((tag_s, struct.unpack_from("<I", mv, off + at)[0]))
+        if tag_b == b"UPVH" and size >= 4 and mv[off : off + 4] == b"AWHF":
+            try:
+                hierarchy = upvh_mod.parse(bytes(mv[off:end]))
+                if any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records):
+                    needs_rear_hubs = True
+            except (ValueError, struct.error, IndexError):
+                pass
+    return needs_rear_hubs
+
+
+def _scan_full_nonr_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> tuple[tuple[tuple[str, int], ...], bool]:
+    """Direct-byte scan of VEHC 0's NONR subtree for model-ID fields and rear hubs."""
     from dsfforza.formats import upvh
-    from dsfforza.formats.chnk import walk
 
+    id_fields_b = _id_fields_bytes()
     found_ids: list[tuple[str, int]] = []
     needs_rear_hubs = False
-    for child_entry in vehc_children:
-        if child_entry.tag == "MDXN":
+    for tag_b, off, size in _iter_raw_chnk_entries(mv, vehc_off, vehc_end):
+        if tag_b == b"MDXN":
             continue
-        if child_entry.tag == "NONR":
-            try:
-                nonr_entries = read_chunk(stream, child_entry.offset).entries
-            except (ValueError, struct.error):
-                continue
-            for _, node in walk(nonr_entries):
-                at = ID_FIELDS.get(node.tag)
-                if (
-                    at is not None
-                    and node.children is None
-                    and at + 4 <= node.size
-                    and node.offset + at + 4 <= len(car_sp)
-                ):
-                    found_ids.append((node.tag, struct.unpack_from("<I", car_sp, node.offset + at)[0]))
-                if node.tag == "UPVH" and node.children is None and node.offset + node.size <= len(car_sp):
-                    raw = car_sp[node.offset : node.offset + node.size]
-                    if raw[:4] == b"AWHF":
-                        try:
-                            hierarchy = upvh.parse(raw)
-                            if any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records):
-                                needs_rear_hubs = True
-                        except (ValueError, struct.error, IndexError):
-                            pass
+        if tag_b == b"NONR":
+            if _walk_nonr_mv(mv, off, off + size, id_fields_b, found_ids, upvh):
+                needs_rear_hubs = True
         else:
-            at = ID_FIELDS.get(child_entry.tag)
-            if at is not None and at + 4 <= child_entry.size and child_entry.offset + at + 4 <= len(car_sp):
-                found_ids.append((child_entry.tag, struct.unpack_from("<I", car_sp, child_entry.offset + at)[0]))
+            spec = id_fields_b.get(tag_b)
+            if spec is not None:
+                tag_s, at = spec
+                if at + 4 <= size and off + at + 4 <= len(mv):
+                    found_ids.append((tag_s, struct.unpack_from("<I", mv, off + at)[0]))
     return tuple(found_ids), needs_rear_hubs
 
 
-def inspect_car_sp(car_sp: bytes) -> CarSpSummary:
+def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
     """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
     `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
     from dsfforza.convert import lamp_shaders
 
-    stream = io.BytesIO(car_sp)
+    mv = memoryview(car_sp)
+    n_sp = len(mv)
+    stream = io.BytesIO(mv)
     try:
         root = read_chunk(stream, 0, depth=0)
     except (ValueError, struct.error) as error:
@@ -284,7 +319,7 @@ def inspect_car_sp(car_sp: bytes) -> CarSpSummary:
     version: int | None = None
     version_error: str | None = None
     try:
-        version = _vehicle_version(car_sp, root)
+        version = _vehicle_version(mv, root)
     except ValueError as error:
         version_error = str(error)
     known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
@@ -298,7 +333,7 @@ def inspect_car_sp(car_sp: bytes) -> CarSpSummary:
                 vehc_children.append(None)
             continue
         kids: list | None = None
-        if entry.size >= HEADER.size and entry.offset + HEADER.size <= len(car_sp):
+        if entry.size >= HEADER.size and entry.offset + HEADER.size <= n_sp:
             try:
                 kids = read_chunk(stream, entry.offset, depth=0).entries
             except (ValueError, struct.error):
@@ -306,9 +341,10 @@ def inspect_car_sp(car_sp: bytes) -> CarSpSummary:
         if idx < 3:
             vehc_children.append(kids)
         if kids:
+            v_end = min(entry.offset + entry.size, n_sp)
             if idx == 0:
-                found_ids, needs_rear_hubs = _scan_full_nonr(car_sp, stream, kids)
-            _scan_vehc_shader_uids(car_sp, stream, kids, known, shader_uids)
+                found_ids, needs_rear_hubs = _scan_full_nonr_mv(mv, entry.offset, v_end)
+            _scan_vehc_shader_uids_mv(mv, entry.offset, v_end, known, shader_uids)
     return CarSpSummary(
         root=root,
         parse_error=None,
@@ -509,17 +545,20 @@ def manifest_problems(m) -> list[str]:
 def write(
     out: Path,
     manifest: dict,
-    car_sp: bytes,
+    car_sp: bytes | bytearray | memoryview,
     images: dict[str, bytes],
     *,
     summary: CarSpSummary | None = None,
+    car_sha256: str | None = None,
 ) -> Path:
     """Write a package: the manifest (car.sha256 set from car_sp, images from what is given),
     car.sp and the images ({member name: bytes}). Stored, not deflated: car.sp is mostly
     compressed textures and the picture is DXT5. Returns the path."""
-    manifest = json.loads(json.dumps(manifest))
-    manifest["car"]["file"] = CAR
-    manifest["car"]["sha256"] = sha256(car_sp)
+    manifest = dict(manifest)
+    car_section = dict(manifest["car"]) if isinstance(manifest.get("car"), dict) else {}
+    car_section["file"] = CAR
+    car_section["sha256"] = sha256(car_sp) if car_sha256 is None else car_sha256
+    manifest["car"] = car_section
     manifest["images"] = {k: v for k, v in IMAGE_MEMBERS.items() if v in images}
     problems = manifest_problems(manifest)
     problems += _shader_problems(car_sp, manifest.get("requires"), summary=summary)
@@ -903,6 +942,91 @@ def _gui_sp_pictures(gui_sp: Path, media_list: list[str]) -> dict[str, bytes]:
         return {}
 
 
+PACKAGE_INDEX = "packages.index.json"
+PACKAGE_INDEX_FORMAT = 1
+
+
+def _load_package_reuse_candidates(
+    reuse_dirs: list[Path] | None,
+) -> dict[str, tuple[Path, str, list[int], int, list[str]]]:
+    """Build `{key: (pkg_path, fp, stat, sp_len, img_names)}` from earlier builds' `packages.index.json`."""
+    candidates: dict[str, tuple[Path, str, list[int], int, list[str]]] = {}
+    if not reuse_dirs:
+        return candidates
+    from dsfforza.build import pack_reuse
+
+    for pkg_dir in reuse_dirs:
+        if not pkg_dir.is_dir():
+            continue
+        idx_path = pkg_dir.parent / pack_reuse.FOLDER / PACKAGE_INDEX
+        rec = _fs.read_json(idx_path)
+        if not isinstance(rec, dict) or rec.get("format") != PACKAGE_INDEX_FORMAT:
+            continue
+        entries = rec.get("entries")
+        if not isinstance(entries, dict):
+            continue
+        for key, item in entries.items():
+            if key in candidates or not isinstance(item, dict):
+                continue
+            fp = item.get("fp")
+            stat = item.get("stat")
+            sp_len = item.get("sp_len")
+            img_names = item.get("images")
+            if (
+                isinstance(fp, str)
+                and isinstance(stat, list)
+                and len(stat) == 2
+                and _is_int(sp_len)
+                and isinstance(img_names, list)
+            ):
+                pkg_path = pkg_dir / f"{key}{SUFFIX}"
+                if pkg_path.is_file():
+                    candidates[key] = (pkg_path, fp, stat, sp_len, [str(n) for n in img_names])
+    return candidates
+
+
+def _package_input_fp(
+    *,
+    chunk_sha256: str,
+    vsct_sha256: str,
+    car: dict,
+    t: dict,
+    group: str,
+    version: int,
+    car_builder: str | None,
+    picture_sha256: str | None,
+    badge_sha256: str,
+    plate_sha256: str,
+    emblem_sha256: str,
+) -> str:
+    bars = (car.get("handling") or {}).get("bars") or {}
+    payload = {
+        "format": FORMAT,
+        "format_version": FORMAT_VERSION,
+        "chunk": chunk_sha256,
+        "vsct": vsct_sha256,
+        "game": car["game"],
+        "media": car["media"],
+        "name": car["name"],
+        "spool_id": car["spool_id"],
+        "host": car["host"],
+        "sound_host": (car.get("sound") or {}).get("sound_host"),
+        "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
+        "make": t["make"],
+        "model": t["model"],
+        "family": t["family"],
+        "group": group,
+        "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
+        "version": version,
+        "builder": car_builder,
+        "picture": picture_sha256,
+        "badge": badge_sha256,
+        "plate": plate_sha256,
+        "emblem": emblem_sha256,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _pack_one_car(
     car: dict,
     t: dict,
@@ -917,30 +1041,99 @@ def _pack_one_car(
     builder: str | None = None,
     fallback_builder: str | None = None,
     fallback_picture: bytes | None = None,
-) -> tuple[Path, int, list[str]]:
+    *,
+    badge_sha256: str | None = None,
+    plate_sha256: str | None = None,
+    emblem_sha256: str | None = None,
+    chunk_digest: str | None = None,
+    reuse_candidate: tuple[Path, str, list[int], int, list[str]] | None = None,
+    record_index: bool = False,
+) -> tuple[Path, int, list[str], dict | None]:
     from dsfforza.build import car_package
 
+    key = key_of(car["game"], car["media"])
+    out_path = out_dir / f"{key}{SUFFIX}"
+    car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
+    picture_path = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
+    pic_bytes = picture_path.read_bytes() if picture_path.exists() else fallback_picture
+    chnk_path = build / "work" / f"{car['media']}.chnk"
+
+    fp: str | None = None
+    if reuse_candidate is not None:
+        c_digest = chunk_digest if chunk_digest is not None else _fs.sha256_file(chnk_path)
+        vsct_bytes = car_package.host_vsct(vanilla, car["host"])
+        fp = _package_input_fp(
+            chunk_sha256=c_digest,
+            vsct_sha256=sha256(vsct_bytes),
+            car=car,
+            t=t,
+            group=group,
+            version=version,
+            car_builder=car_builder,
+            picture_sha256=sha256(pic_bytes) if pic_bytes is not None else None,
+            badge_sha256=badge_sha256 if badge_sha256 is not None else sha256(badge_png),
+            plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
+            emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
+        )
+        src_pkg, exp_fp, exp_stat, sp_len, img_names = reuse_candidate
+        if exp_fp == fp:
+            try:
+                st = src_pkg.stat()
+                if [st.st_size, st.st_mtime_ns] == exp_stat:
+                    if not (out_path.exists() and src_pkg.samefile(out_path)):
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        _fs.link_or_copy(src_pkg, out_path)
+                    dst_st = out_path.stat()
+                    meta = {
+                        "fp": fp,
+                        "stat": [dst_st.st_size, dst_st.st_mtime_ns],
+                        "sp_len": sp_len,
+                        "images": img_names,
+                    }
+                    return out_path, sp_len, img_names, meta
+            except OSError:
+                pass
+
     images = {BADGE: badge_png, PLATE: plate_png}
-    picture = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
-    if picture.exists():
-        images[PICTURE] = picture.read_bytes()
-    elif fallback_picture is not None:
-        images[PICTURE] = fallback_picture
+    if pic_bytes is not None:
+        images[PICTURE] = pic_bytes
     images[EMBLEM] = emblem
     model_id = car["spool_id"]
-    _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
+    raw_sha_box: list[str] | None = [] if (record_index and fp is None and chunk_digest is None) else None
+    _, car_sp = car_package.make_bytes(
+        chnk_path, None, car["host"], vanilla, as_bytearray=True, raw_sha256_out=raw_sha_box
+    )
+    if record_index and fp is None:
+        c_digest = (
+            chunk_digest
+            if chunk_digest is not None
+            else (raw_sha_box[0] if raw_sha_box else _fs.sha256_file(chnk_path))
+        )
+        vsct_bytes = car_package.host_vsct(vanilla, car["host"])
+        fp = _package_input_fp(
+            chunk_sha256=c_digest,
+            vsct_sha256=sha256(vsct_bytes),
+            car=car,
+            t=t,
+            group=group,
+            version=version,
+            car_builder=car_builder,
+            picture_sha256=sha256(pic_bytes) if pic_bytes is not None else None,
+            badge_sha256=badge_sha256 if badge_sha256 is not None else sha256(badge_png),
+            plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
+            emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
+        )
     summary = inspect_car_sp(car_sp)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     requires.extend(shader_requirements(car_sp, summary=summary))
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
-    car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:
         source["builder"] = car_builder
     manifest = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
-        "key": key_of(car["game"], car["media"]),
+        "key": key,
         "version": version,
         "car": {"file": CAR, "sha256": "", "model_id": model_id, "host": car["host"]},
         "names": {
@@ -958,13 +1151,50 @@ def _pack_one_car(
     sound_host = (car.get("sound") or {}).get("sound_host")
     if _is_int(sound_host):
         manifest["car"]["sound_host"] = sound_host
-    path = write(out_dir / f"{manifest['key']}{SUFFIX}", manifest, car_sp, images, summary=summary)
-    return path, len(car_sp), sorted(images)
+    path = write(out_path, manifest, car_sp, images, summary=summary)
+    img_names = sorted(images)
+    meta = None
+    if fp is not None:
+        dst_st = path.stat()
+        meta = {
+            "fp": fp,
+            "stat": [dst_st.st_size, dst_st.st_mtime_ns],
+            "sp_len": len(car_sp),
+            "images": img_names,
+        }
+    return path, len(car_sp), img_names, meta
+
+
+def _preload_and_render_plates(gui, unique_models: list[str], img_index: dict[str, Path]) -> dict[str, bytes]:
+    """Load cached plates from `img_index` on the main thread, then render all unique plate PNGs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    loaded_plates: set[tuple] = set()
+    for model in unique_models:
+        for pkey in gui.picture_plate_keys(model):
+            if pkey in loaded_plates:
+                continue
+            loaded_plates.add(pkey)
+            ckey = json.dumps(["plate", *pkey])
+            if ckey in img_index:
+                img = _load_cached_image(gui, img_index[ckey])
+                if img is not None:
+                    gui._TEXT_PLATES[pkey] = img
+
+    def _render_plate_png(model: str) -> bytes:
+        return _png_bytes(gui.nameplate(model))
+
+    if len(unique_models) > 4:
+        workers = min(os.cpu_count() or 8, len(unique_models))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rendered = list(pool.map(_render_plate_png, unique_models))
+        return dict(zip(unique_models, rendered, strict=True))
+    return {m: _render_plate_png(m) for m in unique_models}
 
 
 def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[str, Path], isos) -> list[tuple]:
-    """Prepare `(car, t, group, badge_png, plate_png)` on the main thread, deduplicating
-    badge/plate renders and loading only cached images needed by `chosen`."""
+    """Prepare `(car, t, group, badge_png, plate_png)` deduplicating badge/plate renders,
+    loading only cached images needed by `chosen`, and rendering uncached plates in parallel."""
     logo_cache: dict[str, object] = {}
     ui = None
 
@@ -978,44 +1208,60 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
             if img is not None:
                 logo_cache[make] = img
                 return img
+        if hasattr(gui, "cached_logo_image"):
+            cached = gui.cached_logo_image(isos, make)
+            if isinstance(cached, tuple) and len(cached) == 2 and cached[0]:
+                logo_cache[make] = cached[1]
+                return cached[1]
         if ui is None:
             ui = gui.ForzaUI.of(isos)
         img = gui.logo_image(ui, make.title()) or gui.logo_image(ui, make)
         logo_cache[make] = img
         return img
 
+    car_meta = [
+        (car, texts[car["media"]], gui.dsf_make(texts[car["media"]]["make"], texts[car["media"]]["model"]))
+        for car in chosen
+    ]
+    unique_models = list(dict.fromkeys(t["model"] for _car, t, _group in car_meta))
+    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index)
+
     badge_pngs: dict[tuple[str, str], bytes] = {}
-    plate_pngs: dict[str, bytes] = {}
-    loaded_plates: set[tuple] = set()
     tasks: list[tuple] = []
     try:
-        for car in chosen:
-            t = texts[car["media"]]
-            group = gui.dsf_make(t["make"], t["model"])
+        for car, t, group in car_meta:
             bkey = (group, t["make"])
             badge_png = badge_pngs.get(bkey)
             if badge_png is None:
                 art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
                 badge_png = _png_bytes(gui.badge_glyph(art))
                 badge_pngs[bkey] = badge_png
-            model = t["model"]
-            plate_png = plate_pngs.get(model)
-            if plate_png is None:
-                for pkey in gui.picture_plate_keys(model):
-                    if pkey not in loaded_plates:
-                        loaded_plates.add(pkey)
-                        ckey = json.dumps(["plate", *pkey])
-                        if ckey in img_index:
-                            img = _load_cached_image(gui, img_index[ckey])
-                            if img is not None:
-                                gui._TEXT_PLATES[pkey] = img
-                plate_png = _png_bytes(gui.nameplate(model))
-                plate_pngs[model] = plate_png
-            tasks.append((car, t, group, badge_png, plate_png))
+            tasks.append((car, t, group, badge_png, plate_pngs[t["model"]]))
         return tasks
     finally:
         if ui is not None:
             ui.close()
+
+
+def _dedupe_pack_tasks(tasks: list[tuple], *, need_hashes: bool):
+    """Deduplicate pack tasks by destination package key before threading."""
+    unique_tasks: list[tuple] = []
+    key_to_idx: dict[str, int] = {}
+    order_idx: list[int] = []
+    badge_shas: dict[bytes, str] = {}
+    plate_shas: dict[bytes, str] = {}
+    for item in tasks:
+        k = key_of(item[0]["game"], item[0]["media"])
+        idx = key_to_idx.get(k)
+        if idx is None:
+            idx = len(unique_tasks)
+            key_to_idx[k] = idx
+            unique_tasks.append(item)
+            if need_hashes:
+                badge_shas.setdefault(item[3], sha256(item[3]))
+                plate_shas.setdefault(item[4], sha256(item[4]))
+        order_idx.append(idx)
+    return unique_tasks, order_idx, badge_shas, plate_shas
 
 
 def pack(
@@ -1027,6 +1273,9 @@ def pack(
     log=print,
     *,
     builder: str | None = None,
+    reuse_dirs: list[Path] | None = None,
+    reuse_index_path: Path | None = None,
+    chunk_digests: dict[str, str] | None = None,
 ) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
@@ -1035,8 +1284,10 @@ def pack(
 
     `builder`, when given, is written to source.builder; otherwise it is read from the build
     folder (dngvehicles.json, batch-report.json, pack/pack.json, or work/<media>.job.json)
-    and falls back to builder_version.current()."""
-    import os
+    and falls back to builder_version.current().
+
+    When `reuse_dirs` is given, unchanged `.dsfcar` packages whose input fingerprint and file
+    stat match an earlier `packages.index.json` entry are hard-linked instead of rebuilt."""
     from concurrent.futures import ThreadPoolExecutor
 
     from dsfforza.build import car_package
@@ -1065,59 +1316,56 @@ def pack(
     ]
     gui_pictures = _gui_sp_pictures(build / "gui" / "gui.sp", missing_pictures) if missing_pictures else {}
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Deduplicate by destination package key before threading so repeated `--media` entries
-    # never race on the same `.tmp` / `.dsfcar` path, then emit results in requested order.
-    unique_tasks: list[tuple] = []
-    key_to_idx: dict[str, int] = {}
-    order_idx: list[int] = []
-    for item in tasks:
-        k = key_of(item[0]["game"], item[0]["media"])
-        idx = key_to_idx.get(k)
-        if idx is None:
-            idx = len(unique_tasks)
-            key_to_idx[k] = idx
-            unique_tasks.append(item)
-        order_idx.append(idx)
+    reuse_candidates = _load_package_reuse_candidates(reuse_dirs) if reuse_dirs else {}
+    record_index = reuse_index_path is not None
+    need_hashes = bool(reuse_candidates or record_index)
+    emblem_sha = sha256(emblem) if need_hashes else None
+    unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
+
+    def _run_item(item):
+        car = item[0]
+        k = key_of(car["game"], car["media"])
+        return _pack_one_car(
+            *item,
+            emblem,
+            build,
+            out_dir,
+            version,
+            vanilla,
+            resolved_builder,
+            fallback_builder,
+            gui_pictures.get(car["media"]),
+            badge_sha256=badge_shas.get(item[3]),
+            plate_sha256=plate_shas.get(item[4]),
+            emblem_sha256=emblem_sha,
+            chunk_digest=(chunk_digests or {}).get(car["media"]),
+            reuse_candidate=reuse_candidates.get(k),
+            record_index=record_index,
+        )
+
     if len(unique_tasks) > 1:
         if vanilla.is_file():
             car_package.host_vsct_map(vanilla)
         workers = min(os.cpu_count() or 8, len(unique_tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            unique_results = list(
-                pool.map(
-                    lambda item: _pack_one_car(
-                        *item,
-                        emblem,
-                        build,
-                        out_dir,
-                        version,
-                        vanilla,
-                        resolved_builder,
-                        fallback_builder,
-                        gui_pictures.get(item[0]["media"]),
-                    ),
-                    unique_tasks,
-                )
-            )
+            unique_results = list(pool.map(_run_item, unique_tasks))
     else:
-        unique_results = [
-            _pack_one_car(
-                *item,
-                emblem,
-                build,
-                out_dir,
-                version,
-                vanilla,
-                resolved_builder,
-                fallback_builder,
-                gui_pictures.get(item[0]["media"]),
-            )
-            for item in unique_tasks
-        ]
+        unique_results = [_run_item(item) for item in unique_tasks]
+
+    if reuse_index_path is not None:
+        index_entries = {
+            key_of(item[0]["game"], item[0]["media"]): res[3]
+            for item, res in zip(unique_tasks, unique_results, strict=True)
+            if res[3] is not None
+        }
+        _fs.write_atomic(
+            reuse_index_path,
+            json.dumps({"format": PACKAGE_INDEX_FORMAT, "entries": index_entries}, sort_keys=True) + "\n",
+        )
 
     written = []
     for idx in order_idx:
-        path, sp_len, img_names = unique_results[idx]
+        path, sp_len, img_names, _meta = unique_results[idx]
         log(f"{path}: {sp_len >> 10} KiB car.sp, {', '.join(img_names)}")
         written.append(path)
     return written

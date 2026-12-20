@@ -1138,13 +1138,15 @@ class PerformanceAndParityTest(unittest.TestCase):
 
         with (
             mock.patch.object(chnk, "read_chunk", wraps=chnk.read_chunk) as m_read,
+            mock.patch.object(dsfcar, "inspect_car_sp", wraps=dsfcar.inspect_car_sp) as m_inspect,
             mock.patch.object(dsfcar, "sha256", wraps=dsfcar.sha256) as m_sha,
         ):
             m, members = worker_py._assemble_car_package(
                 entry, t_info, "VOLKSWAGEN", sp_bytes, images, version=1, builder="release v0.5.0"
             )
 
-        self.assertEqual(m_read.call_count, 1, f"expected 1 CHNK parse of car.sp, got {m_read.call_count}")
+        self.assertEqual(m_read.call_count, 0, f"expected direct-byte scan (0 read_chunk), got {m_read.call_count}")
+        self.assertEqual(m_inspect.call_count, 1, f"expected 1 shallow inspect_car_sp, got {m_inspect.call_count}")
         self.assertEqual(m_sha.call_count, 1, f"expected 1 sha256 of car.sp, got {m_sha.call_count}")
 
         # Packed ZIP passes full dsfcar.validate() with zero problems.

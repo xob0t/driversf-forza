@@ -402,3 +402,220 @@ DSFF_API int32_t dsff_match_glyph(
     *y_out = y0 + best_dy;
     return 0;
 }
+
+namespace {
+
+struct PlateSeg {
+    double ax;
+    double ay;
+    double dx;
+    double dy;
+    double len2;
+    double xlo;
+    double xhi;
+    double ylo;
+    double yhi;
+};
+
+inline double seg_dist_sq(double fx, double fy, const PlateSeg& s) {
+    double t = 0.0;
+    if (s.len2 != 0.0) {
+        t = ((fx - s.ax) * s.dx + (fy - s.ay) * s.dy) / s.len2;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+    }
+    const double ex = fx - (s.ax + t * s.dx);
+    const double ey = fy - (s.ay + t * s.dy);
+    return ex * ex + ey * ey;
+}
+
+inline double seg_dist_hypot(double fx, double fy, const PlateSeg& s) {
+    double t = 0.0;
+    if (s.len2 != 0.0) {
+        t = ((fx - s.ax) * s.dx + (fy - s.ay) * s.dy) / s.len2;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+    }
+    return std::hypot(fx - (s.ax + t * s.dx), fy - (s.ay + t * s.dy));
+}
+
+}  // namespace
+
+// 4. Exact bit-for-bit replacement for gui_assets._plate_coverage.
+// `segs` is (n_segs, 4) float64 [ax, ay, bx, by]; writes (height, width) int64 counts.
+DSFF_API int32_t dsff_plate_coverage(
+    const double* segs,
+    int32_t n_segs,
+    int32_t width,
+    int32_t height,
+    int32_t ss,
+    double stroke,
+    double outline,
+    double reach,
+    int64_t* core_out,
+    int64_t* edge_out
+) {
+    if (width < 0 || height < 0 || n_segs < 0 || ss <= 0) return -2;
+    if (!(std::isfinite(stroke) && std::isfinite(outline) && std::isfinite(reach))) return -2;
+    if (stroke < 0.0 || outline < 0.0 || reach < 0.0) return -2;
+    if (width == 0 || height == 0) return 0;
+    if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > SIZE_MAX / sizeof(int64_t)) return -2;
+    if (!core_out || !edge_out || (n_segs > 0 && !segs)) return -2;
+
+    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::memset(core_out, 0, npix * sizeof(int64_t));
+    std::memset(edge_out, 0, npix * sizeof(int64_t));
+    if (n_segs == 0) return 0;
+
+    PlateSeg* pseg = static_cast<PlateSeg*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(PlateSeg)));
+    int32_t* row_idx = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(int32_t)));
+    int32_t* tile_idx = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(int32_t)));
+    double* offsets = static_cast<double*>(std::malloc(static_cast<size_t>(ss) * sizeof(double)));
+    if (!pseg || !row_idx || !tile_idx || !offsets) {
+        std::free(pseg);
+        std::free(row_idx);
+        std::free(tile_idx);
+        std::free(offsets);
+        return -1;
+    }
+
+    for (int32_t i = 0; i < n_segs; ++i) {
+        const double ax = segs[i * 4 + 0];
+        const double ay = segs[i * 4 + 1];
+        const double bx = segs[i * 4 + 2];
+        const double by = segs[i * 4 + 3];
+        if (!(std::isfinite(ax) && std::isfinite(ay) && std::isfinite(bx) && std::isfinite(by))) {
+            std::free(pseg);
+            std::free(row_idx);
+            std::free(tile_idx);
+            std::free(offsets);
+            return -2;
+        }
+        const double dx = bx - ax;
+        const double dy = by - ay;
+        pseg[i] = {
+            ax,
+            ay,
+            dx,
+            dy,
+            dx * dx + dy * dy,
+            std::min(ax, bx) - reach,
+            std::max(ax, bx) + reach,
+            std::min(ay, by) - reach,
+            std::max(ay, by) + reach,
+        };
+    }
+    const double inv_ss = static_cast<double>(ss);
+    for (int32_t s = 0; s < ss; ++s) {
+        offsets[s] = (static_cast<double>(s) + 0.5) / inv_ss;
+    }
+
+    const double total = stroke + outline;
+    const double eps = 1e-6;
+    const double s_lo = std::max(0.0, stroke - eps);
+    const double s_hi = stroke + eps;
+    const double t_lo = std::max(0.0, total - eps);
+    const double t_hi = total + eps;
+    const double s_lo2 = s_lo * s_lo;
+    const double s_hi2 = s_hi * s_hi;
+    const double t_lo2 = t_lo * t_lo;
+    const double t_hi2 = t_hi * t_hi;
+
+    constexpr int32_t TILE_R = 8;
+    constexpr int32_t TILE_C = 8;
+
+    for (int32_t r0 = 0; r0 < height; r0 += TILE_R) {
+        const int32_t r1 = std::min(height, r0 + TILE_R);
+        int32_t n_row = 0;
+        for (int32_t i = 0; i < n_segs; ++i) {
+            if (pseg[i].ylo <= static_cast<double>(r1) && pseg[i].yhi >= static_cast<double>(r0)) {
+                row_idx[n_row++] = i;
+            }
+        }
+        if (n_row == 0) continue;
+
+        for (int32_t c0 = 0; c0 < width; c0 += TILE_C) {
+            const int32_t c1 = std::min(width, c0 + TILE_C);
+            int32_t n_tile = 0;
+            for (int32_t ri = 0; ri < n_row; ++ri) {
+                const int32_t si = row_idx[ri];
+                if (pseg[si].xlo <= static_cast<double>(c1) && pseg[si].xhi >= static_cast<double>(c0)) {
+                    tile_idx[n_tile++] = si;
+                }
+            }
+            if (n_tile == 0) continue;
+
+            for (int32_t py = r0; py < r1; ++py) {
+                const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(width);
+                const double pyd = static_cast<double>(py);
+                const double pyd1 = pyd + 1.0;
+                for (int32_t px = c0; px < c1; ++px) {
+                    const double pxd = static_cast<double>(px);
+                    const double pxd1 = pxd + 1.0;
+                    // Quick per-pixel AABB reject against all segments in this tile.
+                    bool any_near = false;
+                    for (int32_t ti = 0; ti < n_tile; ++ti) {
+                        const PlateSeg& s = pseg[tile_idx[ti]];
+                        if (s.ylo <= pyd1 && s.yhi >= pyd && s.xlo <= pxd1 && s.xhi >= pxd) {
+                            any_near = true;
+                            break;
+                        }
+                    }
+                    if (!any_near) continue;
+
+                    int64_t cc = 0;
+                    int64_t ec = 0;
+                    for (int32_t sy = 0; sy < ss; ++sy) {
+                        const double fy = pyd + offsets[sy];
+                        for (int32_t sx = 0; sx < ss; ++sx) {
+                            const double fx = pxd + offsets[sx];
+                            double min_d2 = 1e300;
+                            bool fast_core = false;
+                            for (int32_t ti = 0; ti < n_tile; ++ti) {
+                                const PlateSeg& s = pseg[tile_idx[ti]];
+                                if (fx < s.xlo || fx > s.xhi || fy < s.ylo || fy > s.yhi) continue;
+                                const double d2 = seg_dist_sq(fx, fy, s);
+                                if (d2 < min_d2) {
+                                    min_d2 = d2;
+                                    if (min_d2 < s_lo2) {
+                                        fast_core = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (fast_core) {
+                                ++cc;
+                            } else if (min_d2 > t_hi2) {
+                                // Definitively outside.
+                            } else if (min_d2 > s_hi2 && min_d2 < t_lo2) {
+                                ++ec;
+                            } else {
+                                // Near either threshold: compute exact std::hypot matching _segment_distance.
+                                double exact = 1e300;
+                                for (int32_t ti = 0; ti < n_tile; ++ti) {
+                                    const PlateSeg& s = pseg[tile_idx[ti]];
+                                    if (fx < s.xlo || fx > s.xhi || fy < s.ylo || fy > s.yhi) continue;
+                                    const double d = seg_dist_hypot(fx, fy, s);
+                                    if (d < exact) exact = d;
+                                }
+                                if (exact <= stroke) {
+                                    ++cc;
+                                } else if (exact <= total) {
+                                    ++ec;
+                                }
+                            }
+                        }
+                    }
+                    core_out[row_off + static_cast<size_t>(px)] = cc;
+                    edge_out[row_off + static_cast<size_t>(px)] = ec;
+                }
+            }
+        }
+    }
+
+    std::free(pseg);
+    std::free(row_idx);
+    std::free(tile_idx);
+    std::free(offsets);
+    return 0;
+}

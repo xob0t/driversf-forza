@@ -317,6 +317,7 @@ class ForzaUI:
         self.fallback_path, self.fallback = fallback, None
         # The FM4 DLC packs' UI textures (fm4_dlc.PackUI), indexed on first need; none when not given
         self.pack_list, self.packs = list(packs or []), None
+        self._cache_key = _forza_ui_cache_key(iso, fallback, self.pack_list)
 
     @classmethod
     def of(cls, isos: list[Path] | None) -> ForzaUI:
@@ -357,7 +358,7 @@ class ForzaUI:
         if self.packs is None:
             from dsfforza.build import fm4_dlc
 
-            self.packs = fm4_dlc.PackUI(self.pack_list) if self.pack_list else False
+            self.packs = fm4_dlc.PackUI.cached(self.pack_list) if self.pack_list else False
         data = self.packs.read(name) if self.packs else None
         return read_xds_rgba(data) if data else None
 
@@ -676,11 +677,16 @@ def _plate_coverage(segs, width: int, height: int, ss: int, stroke: float, outli
     the loop's."""
     import numpy as np
 
+    from dsfforza import _accel
+
+    if not segs:
+        return np.zeros((height, width), np.int64), np.zeros((height, width), np.int64)
+    seg = np.array([(a[0], a[1], b[0], b[1]) for a, b in segs], dtype=np.float64)
+    fast = _accel.plate_coverage(seg, width, height, ss, stroke, outline, reach)
+    if fast is not None:
+        return fast
     core_count = np.zeros((height, width), np.int64)
     edge_count = np.zeros((height, width), np.int64)
-    if not segs:
-        return core_count, edge_count
-    seg = np.array([(a[0], a[1], b[0], b[1]) for a, b in segs], dtype=np.float64)
     ylo, yhi = np.minimum(seg[:, 1], seg[:, 3]) - reach, np.maximum(seg[:, 1], seg[:, 3]) + reach
     xlo, xhi = np.minimum(seg[:, 0], seg[:, 2]) - reach, np.maximum(seg[:, 0], seg[:, 2]) + reach
     offsets = np.array([(sx + 0.5) / ss for sx in range(ss)])
@@ -1865,13 +1871,55 @@ def forza_car_image(ui: ForzaUI, car_id: int) -> Image | None:
     return img.crop(*box).flip_h() if box else None
 
 
+_LOGO_IMAGE_CACHE: dict[tuple, Image | None] = {}
+_LOGO_IMAGE_CACHE_MAX = 256
+
+
+def _forza_ui_cache_key(iso: Path | None, fallback: Path | None, packs: list) -> tuple | None:
+    from dsfforza.build import fm4_dlc
+
+    k_iso = _file_stat_key(iso) if iso is not None else None
+    k_fb = _file_stat_key(fallback) if fallback is not None else None
+    if (iso is not None and k_iso is None) or (fallback is not None and k_fb is None):
+        return None
+    k_packs = fm4_dlc._pack_ui_key(packs) if packs else ()
+    if k_packs is None:
+        return None
+    return (k_iso, k_fb, k_packs)
+
+
+def cached_logo_image(isos: list[Path] | None, make: str) -> tuple[bool, Image | None]:
+    """Lookup a previously decoded maker logo without opening ForzaUI; returns `(hit, image_or_none)`."""
+    from dsfforza.build import fm4_dlc
+    from dsfforza.build.forza_roster import game_discs
+
+    discs = game_discs(isos)
+    ukey = _forza_ui_cache_key(discs.get("FH1"), discs.get("FM4"), fm4_dlc.packages())
+    if ukey is None:
+        return False, None
+    key = (ukey, make.lower())
+    if key in _LOGO_IMAGE_CACHE:
+        return True, _LOGO_IMAGE_CACHE[key]
+    return False, None
+
+
 def logo_image(ui: ForzaUI, make: str) -> Image | None:
+    ukey = getattr(ui, "_cache_key", None) if isinstance(ui, ForzaUI) else None
+    ckey = (ukey, make.lower()) if ukey is not None else None
+    if ckey is not None and ckey in _LOGO_IMAGE_CACHE:
+        return _LOGO_IMAGE_CACHE[ckey]
     found = ui.logo(make)
     if found is None:
-        return None
-    img = Image(*found)
-    box = img.bbox(12)
-    return img.crop(*box) if box else None
+        res = None
+    else:
+        img = Image(*found)
+        box = img.bbox(12)
+        res = img.crop(*box) if box else None
+    if ckey is not None:
+        if len(_LOGO_IMAGE_CACHE) >= _LOGO_IMAGE_CACHE_MAX:
+            _LOGO_IMAGE_CACHE.clear()
+        _LOGO_IMAGE_CACHE[ckey] = res
+    return res
 
 
 def glyph_offset(img: Image) -> tuple[int, int]:
@@ -2658,17 +2706,45 @@ def emblem_dds(ui: ForzaUI, template: bytes | None = None) -> tuple[bytes, Image
     return picture_dds(img, template), img
 
 
+_EMBLEM_TEXTURE_CACHE: dict[tuple, bytes] = {}
+
+
+def _file_stat_key(path: Path | None) -> tuple[str, int, int] | None:
+    import os
+
+    if path is None:
+        return None
+    try:
+        st = Path(path).stat()
+        return (os.path.normcase(str(Path(path).resolve())), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
 def emblem_texture(isos: list[Path] | None = None, gui: Path | None = None) -> bytes:
     """The emblem texture as build puts it in Fonts.fchunk: from the discs' Forza logo, with
     the header of `gui` (default the vanilla gui.sp)'s nissan_370z picture, as build's."""
+    from dsfforza.build.forza_roster import game_discs
+
     gui = gui or vanilla_file("Install/gui.sp")
+    discs = game_discs(isos)
+    cache_key = (_file_stat_key(gui), _file_stat_key(discs.get("FH1")), _file_stat_key(discs.get("FM4")))
+    if cache_key[0] is not None and (cache_key[1] is not None or cache_key[2] is not None):
+        hit = _EMBLEM_TEXTURE_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
     with gui.open("rb") as stream:
         template = find_picture(stream, chnk.read_chunk(stream, 0, depth=0), "nissan_370z")
     ui = ForzaUI.of(isos)
     try:
-        return emblem_dds(ui, template)[0]
+        data = emblem_dds(ui, template)[0]
     finally:
         ui.close()
+    if cache_key[0] is not None and (cache_key[1] is not None or cache_key[2] is not None):
+        if len(_EMBLEM_TEXTURE_CACHE) >= 4:
+            _EMBLEM_TEXTURE_CACHE.clear()
+        _EMBLEM_TEXTURE_CACHE[cache_key] = data
+    return data
 
 
 def font_texture(fonts: Path, uid: bytes) -> bytes | None:
