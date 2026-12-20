@@ -32,7 +32,8 @@ def test_digi_data_is_what_the_engine_writes():
 
 def test_rpm_strips_leave_static_channel_untouched():
     data = dd.digi_data(62, 12500, 3, 12000)
-    assert [data[s] for s in dd.TACH_DIGITS] == [n * 23 / 512 for n in (1, 1, 6, 3, 2)]
+    assert [data[s] for s in dd.TACH_DIGITS] == [n * 23 / 512 for n in (1, 1, 1, 3, 2)]
+    assert dd.digi_data(0, 0, 0, 7250, rpm_floor=650) == dd.digi_data(0, 650, 0, 7250)
     assert dd.STATIC not in data
     assert 11 * dd.TACH_PITCH <= 0.5
     assert dd.digi_data(0, 123.5, 1, 8000)[dd.TACH_DIGITS[0]] == 5 * 23 / 512
@@ -330,7 +331,55 @@ def test_flash_holding_rgb_endpoint_requires_matching_values():
     assert dt._colour_tracks(dash, 1, 0) == {}
 
 
-def test_live_preview_filters_in_linear_light_and_honours_layer_range():
+def test_tach_strip_requires_a_tabular_right_aligned_integer():
+    from types import SimpleNamespace
+
+    dash = object.__new__(ds.Dash)
+    assert ds.F["LIST_TACH_UNIT"] == 0xB664B0
+    dash.E = [SimpleNamespace(id=1)]
+    dash.objs = {1: SimpleNamespace(props={"halign": 2, "font": "dg1"})}
+    values = {}
+    dash.props = lambda _: (values, True)
+    font = SimpleNamespace(glyphs={ord(c): SimpleNamespace(advance=1) for c in "0123456789"})
+    dash.assets = SimpleNamespace(font=lambda _: font)
+    dash.contract = {0xB664B0: (0x8E, bytes(4))}
+    assert dd._supports_tach_digits(dash, 0)
+    for alignment in (0, 1):
+        values["horzalign"] = alignment
+        assert not dd._supports_tach_digits(dash, 0)
+    values.clear()
+    font.glyphs[ord("1")].advance = 0.5
+    assert not dd._supports_tach_digits(dash, 0)
+    font.glyphs[ord("1")].advance = 1
+    dash.contract[0xB664B0] = (0x8E, (1).to_bytes(4, "big"))
+    assert not dd._supports_tach_digits(dash, 0)
+    dash.contract.clear()
+    assert not dd._supports_tach_digits(dash, 0)
+
+
+def test_foreground_on_top_of_two_live_layers_and_premultiplied_filtering():
+    from dsfforza.convert import dash_tracks as dt
+    from dsfforza.convert import forza_materials as fm
+
+    # A blue half-opacity panel, an opaque label and a transparent region.
+    fg = ds.Canvas(ds.PRES_W, view=(0, 3, 0, 1), ss=1)
+    fg.blend(0, 0, np.broadcast_to(np.float32([0, 0, 1]), (1, 3, 3)), np.float32([[0.5, 1.0, 0.0]]))
+    base = fg.rgb.copy()
+    ref = np.zeros_like(base)
+    for colour, t in (([255, 0, 0], 0.3), ([0, 255, 0], 0.7)):
+        image = np.full((1, 3, 4), [*colour, 255], np.uint8)
+        dt._under_foreground(image, fg, np.s_[:, :])
+        base += t * (image[:, :, :3] / 255 - base)
+        ref += t * (np.array(colour) / 255 - ref)
+    assert np.allclose(base, fg.rgb + (1 - fg.alpha[:, :, None]) * ref, atol=1 / 255)
+    # A bilinear midpoint across white/transparent must give 1/2, not 1/4.
+    src = np.uint8([[[255, 255, 255, 255], [0, 0, 0, 0]]])
+    tile = dt._filtered_tile(src, (2, 1)).astype(np.float32) / 255
+    tile[:, :, :3] = fm.srgb_to_linear(tile[:, :, :3])
+    assert np.allclose(dd._sample(tile, np.array([1.0]), np.array([0.5])), 0.5)
+
+
+def test_live_preview_matches_canvas_and_honours_layer_range_and_rpm_clamp():
     from dsfforza.convert import dash_tracks as dt
 
     # Alpha in the artwork is control data. Only layer alpha affects RGB.
@@ -338,14 +387,37 @@ def test_live_preview_filters_in_linear_light_and_honours_layer_range():
     plan.fill(4, 0, 8, 8, (255, 255, 255, 255))
     slot = (-1, 0)  # only layer zero
     rt = [(0, 0), (4, 0), (4, 4), (0, 4)]
-    q = dd.Quad([(0, 0, 0)] * 4, [(0.25, 0.5, x, y) for x, y in rt], slot)
+    q = dd.Quad([(0, 0, 0)] * 4, dd._face_uvs(rt, slot, None, lambda _x, _y: (0.25, 0.5)), slot)
     q.rt = rt
     plan.quads.append(q)
     plan.layers = [((0, 4, 0, 4), (5, 7, 1, 7), 0), ((0, 4, 0, 4), (1, 3, 1, 7), 1)]
     ramp = dt.Slide(100, ((0, 0, 0, 0, 0, 100), (100, 100, 0, -1, 0, -1)))
     plan.tracks = [dt.Track(ramp, None, 8000), dt.Track(ramp, None, 4000)]
-    img = np.asarray(dd.preview(plan, 0, 4000, 1, 8000, window=(0, 4, 0, 4), label=False))
-    assert tuple(img[2, 2]) == (188, 188, 188)  # sRGB encoding of 0.5 linear
+    img = np.asarray(dd.preview(plan, 0, 8000, 1, 4000, window=(0, 4, 0, 4), label=False))
+    assert np.allclose(img[2, 2], 127.5, atol=0.5)
+    assert plan.tracks[0].opacity(8000, 4000, 0) == 0.5
+    assert plan.tracks[0].opacity(0, 8000, 0, rpm_floor=4000) == 0.5
+
+
+def test_digit_with_live_layer_keeps_strip_channel_and_half_precision_scene_xy():
+    from dsfforza.convert import dash_tracks as dt
+
+    rt = [(1050.5, 300), (1060, 300), (1060, 310), (1050.5, 310)]
+    rect = (1050, 1060, 300, 310)
+    layers = [(rect, (5, 7, 1, 7), 0)]
+    slot = dd.GEAR
+    uv = dd._face_uvs(rt, slot, (rect, (0.25, 0, 0.25, 0)), None, layers)
+    q = dd.Quad([(0, 0, 0)] * 4, uv, slot)
+    q.rt = rt
+    channel, last = divmod(-dd._position_w(q, len(layers)) - 16385, 128)
+    assert channel == 20 and last == 0
+    assert float(np.float16(uv[0][2])) + dd.RT_W / 2 == 1050.5
+    plan = dd.DigitalPlan(8, 8, bytearray(8 * 8 * 4), quads=[q], layers=layers)
+    plan.fill(0, 2, 4, 5, (255, 0, 0, 255))
+    plan.fill(4, 0, 8, 8, (0, 255, 0, 255))
+    plan.tracks = [dt.Track(dt.Slide(100, ((0, 50, 0, 0, 0, 0),)), None, 8000)]
+    image = dd.preview(plan, 0, 4000, 3, 8000, window=rect, label=False)
+    assert np.allclose(np.asarray(image)[5, 5], (127.5, 127.5, 0), atol=0.5)
 
 
 def test_material_rgb_track_requires_a_common_curve():
@@ -379,7 +451,7 @@ def test_live_tracks_survive_dxt5_and_bilinear_fetch():
     assert shift.opacity(7200, 8000, 200) == 1
     assert shift.opacity(7201, 8000, 200) == 0
     assert shift.opacity(7201, 8000, 600) == 1
-    assert tach.opacity(11988, 8000, 0) == 1
+    assert tach.opacity(11988, 12000, 0) == 1
     plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
     layers = dt.Layers(tracks=[shift, tach])
     for j in range(128):
@@ -403,6 +475,9 @@ def test_live_tracks_survive_dxt5_and_bilinear_fetch():
         assert abs(struct.unpack_from("<H", expected, 7)[0] / 65535 - 0.3325) <= 0.5 / 65535
     assert digs[0][-1] == (-129, 0)  # First overlaps the next layer only.
     assert digs[-1][-1] == (-(1 + 126 + 128 * 127), 0)
+    layers.boxes.append(layers.boxes[0])
+    with np.testing.assert_raises(ValueError):
+        layers.encode(plan, tiles, [])
 
 
 def test_texture_files():

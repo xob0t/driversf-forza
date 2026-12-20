@@ -31,11 +31,16 @@ VS_OUT mainVS(float4 pos : POSITION, float4 digi : TEXCOORD0) {
     o.pos = mul(float4(world, 1), s_WorldToScreen);
     o.depth = o.pos.zw;
     o.uv = digi;
-    // Negative position.w names an opacity track. All other vertices retain
-    // GPCH 163's v translation (including static artwork, id 5 component 0).
-    int channel = (int)clamp((digi.z - 1) * 4 + digi.w, 0, 27);
-    if (pos.w >= 0) o.uv.y += g_fDigiData[channel];
-    o.track = float4(-pos.w, g_fDigiData[0] / 0.45, g_fDigiData[18], g_fDigiData[19]);
+    // A digit crossed by a light uses the range above 128*128 to
+    // carry both the strip channel and layer count (see _position_w).
+    float code = -pos.w;
+    float pair = code - 16385;
+    float digit = floor(pair / 128);
+    float channel = pair >= 0 ? digit : (digi.z - 1) * 4 + digi.w;
+    if (pos.w >= 0 || pair >= 0) o.uv.y += g_fDigiData[(int)clamp(channel, 0, 27)];
+    if (pair >= 0) code = 1 + 128 * (pair - 128 * digit);
+    if (pos.w < 0) o.uv.zw += float2(640,360); // half of the 1280x720 Anark presentation
+    o.track = float4(code, g_fDigiData[0] / 0.45, g_fDigiData[18], g_fDigiData[19]);
     return o;
 }
 
@@ -65,7 +70,7 @@ float opacity(float4 track, float2 address) {
         float t1 = word(a, k);
         float v1 = word(a, k+2) / 65535;
         [branch] if (t <= t1) {
-            float s = saturate((t-t0) / max(1, t1-t0));
+            float s = t1 > t0 ? saturate((t-t0) / (t1-t0)) : (t > t0 ? 1 : 0);
             float r = 1-s;
             v0 = r*r*r*v0 + 3*r*r*s*word(a,k-4)/65535 + 3*r*s*s*word(a,k-2)/65535 + s*s*s*v1;
             break;
@@ -76,9 +81,20 @@ float opacity(float4 track, float2 address) {
     return v0;
 }
 
+// Invert D3DSAMP_SRGBTEXTURE for the base colour. Composite like the
+// Anark Canvas, then apply the DSF transfer once to the finished pixel.
+// TODO(fit, #506): verify the source EDRAM blend and resolve path.
+float3 sceneRGB(float3 v) {
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0/2.4) - 0.055;
+}
+float3 displayRGB(float3 v) {
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
 float4 mainPS(VS_OUT i) : COLOR0 {
     float3 rgb = tex2D(g_samDiffuseMap, i.uv.xy).rgb;
     [branch] if (i.track.x > 0) {
+        rgb = sceneRGB(rgb);
         float last = floor((i.track.x - 0.5) / 128);
         float first = i.track.x - 1 - 128*last;
         [loop] for (int n = 0; n < last-first+0.5; ++n) {
@@ -91,9 +107,11 @@ float4 mainPS(VS_OUT i) : COLOR0 {
                 float2 uv0 = float2(word(a,116), word(a,120));
                 float2 uv1 = float2(word(a,118), word(a,122));
                 float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/512,0,0));
-                rgb = lerp(rgb, on.rgb, on.a*opacity(i.track,a));
+                // Premultiplied before BC3 encoding and bilinear filtering.
+                rgb += (min(on.rgb, on.a) - rgb * on.a) * opacity(i.track,a);
             }
         }
+        rgb = displayRGB(saturate(rgb));
     }
     return float4(rgb, 1 - i.depth.x / i.depth.y);
 }

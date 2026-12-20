@@ -44,7 +44,8 @@ class Track:
             + (self.flash.pack() if self.flash else bytes(HALF))
         )
 
-    def opacity(self, rpm: float, redline: float, elapsed: float) -> float:
+    def opacity(self, rpm: float, redline: float, elapsed: float, *, rpm_floor: float = 0.0) -> float:
+        rpm = min(max(rpm, rpm_floor), redline)  # DSF gauge input, FUN_00891670
         frac = rpm / (self.tach_max or (ds.SHIFT_LIGHTS_REDLINE_FRAC * redline))
         if self.flash and frac > 1:
             return ds.track_value(self.flash.keys, elapsed % self.flash.duration) / 100
@@ -145,6 +146,36 @@ def _layer(dash, item, view):
     return box, rgba[int(yy.min()) : int(yy.max()) + 1, int(xx.min()) : int(xx.max()) + 1].copy()
 
 
+def _under_foreground(image, foreground, rect):
+    """Fold static source-over draws into the model colour, preserving its alpha.
+
+    F(B) = foreground.rgb + (1-foreground.a)*B is affine. For model M
+    at opacity t over B the result is (1-t)*F(B) + t*F(M). This also
+    preserves overlapping animated models when processed in painter's order.
+    """
+    alpha = foreground.alpha[rect]
+    if alpha.any():
+        colour = foreground.rgb[rect] * 255 + image[:, :, :3] * (1 - alpha[:, :, None])
+        image[:, :, :3] = np.clip(colour + 0.5, 0, 255).astype(np.uint8)
+
+
+def _filtered_tile(image, size):
+    """Premultiply before resampling, compression and GPU texture filtering."""
+    from PIL import Image
+
+    from dsfforza.convert import forza_materials as fm
+
+    # TODO(fit, #506): match Canvas's numeric RGB blend. DigitalGaugeTexture
+    # is 0x18280186 in both games, but EDRAM blend/resolve is still unproven.
+    # The atlas is sRGB. Pre-encode these premultiplied values so hardware
+    # decode yields model RGB * coverage for the bilinear fetch.
+    tile = Image.fromarray(image).convert("RGBa").resize(size, Image.LANCZOS)
+    rgba = np.array(tile)
+    rgb = np.minimum(rgba[:, :, :3], rgba[:, :, 3:4])
+    rgba[:, :, :3] = np.rint(255 * fm.linear_to_srgb(rgb.astype(np.float32) / 255))
+    return rgba
+
+
 @dataclass
 class Layers:
     meters: set = field(default_factory=set)
@@ -190,12 +221,14 @@ class Layers:
 
         if not self.boxes:
             return
+        if len(self.boxes) > ROW:
+            raise ValueError("dashboard layer index exceeds seven bits")
         alpha = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4)[:, :, 3]
         for i, (box, index) in enumerate(self.boxes):
             x0, x1, y0, y1 = box
             a, b, c, d = tiles[i]
-            tile = Image.fromarray(self.images[i]).resize((b - a, d - c), Image.LANCZOS)
-            plan.blit(a - 1, c - 1, Image.fromarray(np.pad(np.asarray(tile), ((1, 1), (1, 1), (0, 0)), mode="edge")))
+            tile = _filtered_tile(self.images[i], (b - a, d - c))
+            plan.blit(a - 1, c - 1, Image.fromarray(np.pad(tile, ((1, 1), (1, 1), (0, 0)), mode="edge")))
             data = bytearray(self.tracks[index].pack())
             struct.pack_into("<4H", data, 52, *box)
             struct.pack_into("<4H", data, HALF + 52, *tiles[i])
@@ -339,7 +372,7 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
             image[:, :, :3] = full[rect][:, :, :3]
             image[:, :, 3] = hit * 255
             pieces.append(((x0, x1, y0, y1), curves[model], image))
-        if not pieces or not np.array_equal(used, support):
+        if not pieces or len(layers.boxes) + len(pieces) > ROW or not np.array_equal(used, support):
             return
         layers.meters.add(key)
         for box, track, image in pieces:
@@ -348,26 +381,60 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
         dash.comp_state[comp] = saved
 
 
-def collect(dash, view, tach_max, shown):
+def _visible_models(dash, view, shown, curves):
+    for item in dash.drawables(opaque=curves):
+        i = item[-2]
+        if i not in curves:
+            continue
+        result = _layer(dash, item, view)
+        if not result:
+            continue
+        box, image = result
+        x0, x1, y0, y1 = box
+        rect = np.s_[y0 - view[2] : y1 - view[2], x0 - view[0] : x1 - view[0]]
+        if shown[rect].any():
+            yield i, (box, curves[i], image, rect)
+
+
+def _opacity_layers(dash, view, layers, models, exclude):
+    if not models:
+        return
+    items = dash.drawables(opaque=layers.elements)
+    # Consecutive models share the same foreground. Rebuild only when a
+    # static drawable intervenes. Draw the suffix in original scene order.
+    foreground = None
+    for j in reversed(range(len(items))):
+        i = items[j][-2]
+        if i in exclude:
+            continue
+        if i not in layers.elements:
+            foreground = None
+        elif i in models:
+            if foreground is None:
+                foreground = ds.Canvas(ds.PRES_W, ss=1, view=view, cache=dash.quad_cache)
+                above = [d for d in items[j + 1 :] if d[-2] not in layers.elements and d[-2] not in exclude]
+                ds._draw_list(foreground, dash, above)
+            _, _, image, rect = models[i]
+            _under_foreground(image, foreground, rect)
+    for item in items:
+        if item[-2] in models:
+            box, track, image, _ = models[item[-2]]
+            layers.add(box, track, image)
+
+
+def collect(dash, view, tach_max, shown, *, exclude=()):
     layers = Layers()
+    models = {}
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
         curves = _tracks(dash, key, tach_max)
-        if not curves or len(layers.boxes) + len(curves) > ROW:
+        if not curves:
             continue
-        for item in dash.drawables(opaque=curves):
-            i = item[-2]
-            if i not in curves:
-                continue
-            result = _layer(dash, item, view)
-            if not result:
-                continue
-            box, image = result
-            x0, x1, y0, y1 = box
-            if not shown[y0 - view[2] : y1 - view[2], x0 - view[0] : x1 - view[0]].any():
-                continue
+        visible = dict(_visible_models(dash, view, shown, curves))
+        if visible and len(models) + len(visible) <= ROW:
             layers.meters.add(key)
             layers.elements.update(curves)
-            layers.add(box, curves[i], image)
+            models.update(visible)
+    _opacity_layers(dash, view, layers, models, exclude)
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
         _colour_layers(dash, view, tach_max, shown, layers, key)
     return layers

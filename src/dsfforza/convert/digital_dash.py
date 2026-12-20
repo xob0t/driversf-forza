@@ -13,7 +13,7 @@ game fills, every frame (FUN_00891670):
     id 6, comp 0: gear / 7 (0 = reverse)
     id 7, comp 0: 0.5 when the gear isn't reverse
     ids 3..5: dsfcars.asi supplies km/h digits, rpm digits, the FLASH clock
-              and raw rpm. Component 5.x remains zero for static artwork.
+              and needle RPM clamped to [p40,p42]. Component 5.x stays zero.
 
 The Volt digital shader draws opaque digit and gear strips over their own
 backgrounds. FORZA_Dashboard also evaluates Anark opacity curves for each visible
@@ -194,6 +194,18 @@ def vanilla_material(stream):
     return hit[1]
 
 
+def _position_w(q, layer_count):
+    if q.slot[0] < 0:
+        return q.slot[0]
+    if len(q.uvs[0]) == 4:
+        # The first 128² negative values encode bare layer ranges. A
+        # digit that also samples layers needs its DigiData channel and
+        # the layer count (minus one) instead. See FORZA_Dashboard VS.
+        channel = (q.slot[0] - 1) * 4 + q.slot[1]
+        return -(128 * 128 + channel * 128 + layer_count)
+    return 4096  # original Volt POSITION.w
+
+
 def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tuple[int, int, int]]]:
     """Fast path for `vertices()` at VANILLA_STRIDE (16 bytes, no normal)."""
     from dsfforza.convert import forza2dsf
@@ -209,14 +221,15 @@ def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tupl
         if not q_tris:
             continue
         g0, g1 = float(q.slot[0]), float(q.slot[1])
+        marker = _position_w(q, len(plan.layers))
         idx = []
         for p, uv in zip(q.corners, q.uvs, strict=True):
             pp = p_point(p)
             q0 = max(-32768, min(32767, round(pp[0] * pscale)))
             q1 = max(-32768, min(32767, round(pp[1] * pscale)))
             q2 = max(-32768, min(32767, round(pp[2] * pscale)))
-            if q.slot[0] < 0:  # GPCH 163 and 157 both ignore position.w
-                raw = pack16(q0, q1, q2, q.slot[0], *uv)
+            if marker < 0:  # GPCH 163 and 157 both ignore position.w
+                raw = pack16(q0, q1, q2, marker, *uv)
             else:
                 raw = pack16(q0, q1, q2, 4096, uv[0], uv[1], g0, g1)
             vi = seen.get(raw)
@@ -285,6 +298,9 @@ LIT_DIFFERENCE = 0.06  # a pixel is lit when its colour moved this far from the 
 MAX_BAR_COLUMNS = 16  # bar columns at most (rarer colour sequences fold onto these)
 PALETTE = 12  # flat colours of the bar pieces (one texture column each)
 COLUMN = 4  # texels per bar colour column (a DXT block)
+# Existing build_plan minimum artwork width. This is an atlas budget, not a
+# property of the source scene. Keep the same reserve when adding RPM cells.
+MIN_ARTWORK = 64
 CELL_MARGIN = 2  # texels kept clear round each digit/gear cell
 # DSF's Digital_Dials vertex shader (Dashboard_Functions.hlsl lines 205 & 220, Volt vs_3_0)
 # transforms vertices through raw San Francisco world coordinates (g_ObjectToWorld -> s_WorldToScreen
@@ -955,9 +971,29 @@ def _subtree(dash, root: int) -> set:
     return out
 
 
+def _supports_tach_digits(dash, index):
+    """A strip per decade only works for right-aligned, tabular integers.
+
+    FH1 0x826a6678 / FM4 0x824f5198 pick zero decimals for LIST_TACH_UNIT
+    zero. No fixed slots for fractional, centred or proportional readouts.
+    """
+    unit = dash.field("LIST_TACH_UNIT")
+    if not unit or (unit[0] >> 3) & 7 != 1 or dash.number("LIST_TACH_UNIT") != 0:
+        return False
+    props, active = dash.props(index)
+    obj = dash.objs[dash.E[index].id]
+    if not active or int(props.get("horzalign", obj.props["halign"])) != 2:
+        return False
+    font = dash.assets.font(obj.props["font"])
+    if not font or not all(ord(c) in font.glyphs for c in "0123456789"):
+        return False
+    return len({font.glyphs[ord(c)].advance for c in "0123456789"}) == 1
+
+
 def speed_units(dash) -> str:
     """FH1 0x826a5f10..54 maps the contract enum to units 0x15 and 0x16
-    (mph and km/h, table at 0x834870e8). Only fall back to labels without that enum."""
+    (mph and km/h, table at 0x834870e8). FM4 0x824f494c..90 maps 0 and 1
+    to 0x14 and 0x15. Only fall back to labels without that enum."""
     field = dash.field("LIST_SPEED_UNIT")
     if field and (field[0] >> 3) & 7 == 1 and (unit := dash.number("LIST_SPEED_UNIT")) in (0, 1):
         return "kmh" if unit else "mph"
@@ -2044,16 +2080,22 @@ def _drop_redundant_sheets(patch: DisplayPatch, comps: list[dict]) -> list[dict]
     return keep
 
 
-def _face_uvs(poly, slot, uv_info, art_uv):
+def _face_uvs(poly, slot, uv_info, art_uv, layers=()):
     if slot == STATIC:
         return [art_uv(x, y) for x, y in poly]
     if slot == RPM:
         return [uv_info] * len(poly)
     if slot[0] < 0:
-        return [(*art_uv(x, y), x, y) for x, y in poly]
+        # Centre on the 1280x720 presentation before packing half floats.
+        return [(*art_uv(x, y), x - RT_W / 2, y - RT_H / 2) for x, y in poly]
     (rx0, rx1, ry0, ry1), (u0, v0, u1, v1) = uv_info
     dx, dy = max(1e-9, rx1 - rx0), max(1e-9, ry1 - ry0)
-    return [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
+    uvs = [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
+    # The partition gives the cell one opaque draw. Preserve a light
+    # crossing its background by supplying both the strip UV and scene XY.
+    if any(x0 < rx1 and x1 > rx0 and y0 < ry1 and y1 > ry0 for (x0, x1, y0, y1), _, _ in layers):
+        return [(*uv, x - RT_W / 2, y - RT_H / 2) for uv, (x, y) in zip(uvs, poly, strict=True)]
+    return uvs
 
 
 def _emit_partitioned_quads(
@@ -2102,7 +2144,7 @@ def _emit_partitioned_quads(
                     else:
                         p3 = _bary_3d(patch, k, x, y)
                     corners.append(p3)
-                uvs = _face_uvs(poly, slot, uv_info, art_uv)
+                uvs = _face_uvs(poly, slot, uv_info, art_uv, plan.layers)
                 tris = _oriented_fan(corners, patch.towards_eye)
                 q = Quad(corners, uvs, slot, tris, single_sided=True)
                 q.rt = poly
@@ -2138,7 +2180,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
 
     _rest_state(dash, tach_max)
     shown = coverage(patches, view, ux1 - ux0, uy1 - uy0)
-    layers = dash_tracks.collect(dash, view, tach_max, shown)
+    layers = dash_tracks.collect(dash, view, tach_max, shown, exclude=needles)
 
     def keep_static(i):
         return i not in needles and i not in layers.elements
@@ -2153,7 +2195,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     columns = []  # (kind, cell images cropped to cell (None = blank), cell box, slot rects in render-scale px)
     for kind, key, count in (("speed", "TEXT_SPEED", SPEED_SLOTS), ("tach", "TEXT_TACH", len(TACH_DIGITS))):
         speed = dash.bound(key)
-        if speed is None:
+        if speed is None or (kind == "tach" and not _supports_tach_digits(dash, speed)):
             continue
         tmpl = "8" * count
         raw_cells: list = [None]
@@ -2293,7 +2335,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         # Preserve the legacy bar budget when adding a tachometer. The extra
         # digits share the artwork reserve, never the last 64 pixels of artwork.
         tach_width = sum(w for kind, _, _, w, start in cols if kind == "tach" and not start)
-        room = max(0, min(MAX_BAR_COLUMNS, (x + tach_width - 256) // COLUMN, (x - 64) // COLUMN))
+        room = max(0, min(MAX_BAR_COLUMNS, (x + tach_width - 256) // COLUMN, (x - MIN_ARTWORK) // COLUMN))
         order = np.argsort(-freq)
         keep = set(order[:room].tolist())
         # signatures that don't fit fold onto their first change only
@@ -2317,7 +2359,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         report["bar_columns"] = len(signatures)
         report["bar_signatures"] = int(len(uniq))
     bg_w = (x // 4) * 4
-    if bg_w < 64:
+    if bg_w < MIN_ARTWORK:
         return None
     # The artwork: the union of the displays' windows.
     k_bg = min(bg_w / max(1e-6, ux1 - ux0), H / max(1e-6, uy1 - uy0))
@@ -2454,9 +2496,10 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     return plan
 
 
-def digi_data(mph: float, rpm: float, gear: int, redline: float) -> dict:
+def digi_data(mph: float, rpm: float, gear: int, redline: float, *, rpm_floor: float = 0.0) -> dict:
     """g_fDigiData as FUN_00891670 fills it: (id, comp) -> v offset."""
-    out = {RPM: 0.5 * min(rpm, redline) / max(1.0, redline), GEAR: gear / 7.0, (7, 0): 0.5 if gear else 0.0}
+    rpm = min(max(rpm, rpm_floor), redline)
+    out = {RPM: 0.5 * rpm / max(1.0, redline), GEAR: gear / 7.0, (7, 0): 0.5 if gear else 0.0}
     for slots, value in ((SPEED_DIGITS, mph), (KMH_DIGITS, mph * KMH_PER_MPH), (TACH_DIGITS, rpm)):  # km/h: dsfcars.asi
         pitch = TACH_PITCH if slots == TACH_DIGITS else DIGIT_PITCH
         digits = str(int(abs(value) + 0.5))
@@ -2477,7 +2520,9 @@ def _sample(tex, u, v):
 
 def _live_rgb(plan, slot, tex, texel, rx, ry, weights):
     from dsfforza.convert import dash_tracks
+    from dsfforza.convert import forza_materials as fm
 
+    rgb = fm.linear_to_srgb(texel[..., :3])
     last, first = divmod(-slot[0] - 1, dash_tracks.ROW)
     for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers[first : last + 1]:
         hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
@@ -2486,8 +2531,9 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights):
         u = u0 + (rx[hit] - left) * (u1 - u0) / (right - left)
         v = v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)
         colour = _sample(tex, u, v)
-        a = weights[index] * colour[:, 3:4]
-        texel[hit, :3] += a * (colour[:, :3] - texel[hit, :3])
+        a = colour[:, 3:4]
+        rgb[hit] += weights[index] * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
+    texel[..., :3] = fm.srgb_to_linear(np.clip(rgb, 0, 1))
 
 
 def preview(
@@ -2500,15 +2546,18 @@ def preview(
     scale: float = 1.0,
     label: bool = True,
     flash_ms: float = 0.0,
+    rpm_floor: float = 0.0,
 ):
     """Offline RT-space preview using the native pass's opaque, filtered RGB.
-    Supply decoded BC3 bytes in plan.rgba to include compression in comparisons."""
+    Supply decoded BC3 bytes in plan.rgba to include compression in comparisons.
+    For a packaged vehicle, supply p40 as rpm_floor and p42 as redline."""
     from PIL import Image, ImageDraw
 
     from dsfforza.convert import forza_materials as fm
 
     tex = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4).astype(np.float32) / 255
     tex[:, :, :3] = fm.srgb_to_linear(tex[:, :, :3])
+    rpm = min(max(rpm, rpm_floor), redline)
     weights = [track.opacity(rpm, redline, flash_ms) for track in plan.tracks]
     digi = digi_data(mph, rpm, gear, redline)
     pts = [p for q in plan.quads for p in q.rt]
@@ -2542,9 +2591,10 @@ def preview(
             U = l1 * uvs[tri[0]][0] + l2 * uvs[tri[1]][0] + l3 * uvs[tri[2]][0]
             V = l1 * uvs[tri[0]][1] + l2 * uvs[tri[1]][1] + l3 * uvs[tri[2]][1] + off
             texel = _sample(tex, U * plan.width, V * plan.height)
-            if q.slot[0] < 0:
+            if uvs.shape[1] == 4:
                 scene = [l1 * uvs[tri[0], k] + l2 * uvs[tri[1], k] + l3 * uvs[tri[2], k] for k in (2, 3)]
-                _live_rgb(plan, q.slot, tex, texel, *scene, weights)
+                span = q.slot if q.slot[0] < 0 else (-(1 + 128 * (len(plan.layers) - 1)), 0)
+                _live_rgb(plan, span, tex, texel, scene[0] + RT_W / 2, scene[1] + RT_H / 2, weights)
             region = out[by0:by1, bx0:bx1]
             region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3][m])).astype(np.uint8)
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)

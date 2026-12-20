@@ -79,6 +79,7 @@ F = {
     "METER_SPEED": 0x2D5B95,
     "SPEED_MAX": 0x1FE357,
     "LIST_SPEED_UNIT": h24("LIST_SPEED_UNIT"),
+    "LIST_TACH_UNIT": h24("LIST_TACH_UNIT"),
     "TEXT_BOOST": 0x4BD82F,
     "TEXT_CURRENT_LAP_TIME": 0xB74AB7,
     "TEXT_LAST_LAP_TIME": 0xDC8BD8,
@@ -367,7 +368,11 @@ class Dash:
         if tmax > 0:
             self.progress("METER_TACH", rpm / tmax)
             self.progress("METER_TACH_MEMORY", rpm / tmax)
-        self.text("TEXT_TACH", f"{rpm:.0f}")
+        # FH1 0x826ae184 / FM4 0x823690b0. Unit 1 divides by 1000 and
+        # requests three decimals. Both formatters round positive halves up.
+        whole = int(abs(rpm) + 0.5)
+        tach = f"{whole // 1000}.{whole % 1000:03d}" if self.number("LIST_TACH_UNIT") == 1 else str(whole)
+        self.text("TEXT_TACH", tach)
         smax = self.number("SPEED_MAX")
         if smax > 0:
             self.progress("METER_SPEED", speed / smax)
