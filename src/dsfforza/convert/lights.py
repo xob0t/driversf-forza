@@ -22,9 +22,9 @@ How vanilla DSF lamps work (research/lights.md, confirmed-static):
 Converted cars used to give every lamp triangle byte 0, so no lamp could
 light, and kept the host's lamp positions. `LampPlan` classifies each Forza
 lamp triangle by its technique (head_light, tail_light, indicator_left...)
-and side, groups them into lamps, gives each lamp one of the host's light
-entries (same count, same ids, so the hierarchy is untouched), and rewrites
-those entries' position, direction and function. Spare entries are switched
+and side and groups them into lamps. generated_lights assigns one ID per
+drawn group when its damage parent is known and all groups fit. Otherwise
+LampPlan.assign uses the host table. Unused donor entries are switched
 off (function 0) and parked on the nearest lamp of the same end.
 
     uv run dsff lights plan out/cache/fh1/NIS_370Z_10 [--host-upvh upvh.bin]
@@ -1076,6 +1076,14 @@ class LampPlan:
                     lamp.measure(r.lod, r.area, r.centre, r.normal)
                 self.tri_lamp[(id(r.sub), r.k)] = lamp.key
 
+    def drawn_lamps(self) -> list[Lamp]:
+        """Nonempty groups with emitting triangles, in existing entry priority order (#264)."""
+        drawn = set(self.tri_lamp.values())
+        return sorted(
+            (l for k, l in self.lamps.items() if l.area and k in drawn),
+            key=lambda l: (PRIORITY.get(l.function, 9) + 10 * min(l.cluster, 1), not l.front, l.side),
+        )
+
     # -- host light entries --
     def assign(self, upvh: bytes) -> LampPlan:
         """Give lamps the host's light entries, most important first, each an
@@ -1097,13 +1105,7 @@ class LampPlan:
             entries.append((o, struct.unpack_from("<I", h.data, o + 40)[0]))
         at = entry_places(h.data, [e[0] for e in entries])
         place = {e: at[e[0]] for e in entries}
-        # Lamps the red-drawn texel move emptied (_place_clear: the BMW M3 E30's, Audi RS6's and
-        # Peugeot 207s' reverse lamps, all their triangles red) take no entry (#264).
-        drawn = set(self.tri_lamp.values())
-        order = sorted(
-            (l for k, l in self.lamps.items() if l.area and k in drawn),
-            key=lambda l: (PRIORITY.get(l.function, 9) + 10 * min(l.cluster, 1), not l.front, l.side),
-        )
+        order = self.drawn_lamps()
         free = list(entries)
         taken = {}
 
@@ -1151,6 +1153,11 @@ class LampPlan:
                 else:
                     self.unlit.append(lamp.key)
         self.slots = [(o, lid, taken.get((o, lid))) for o, lid in entries]
+        self.set_daytime(order, [l for _, _, l in self.slots if l is not None])
+        return self
+
+    @staticmethod
+    def set_daytime(order: list[Lamp], owners: list[Lamp]) -> None:
         # Day-time running: a front without lamps of its own that light with
         # DaytimeRunning gets head lamps that do (0x1D, Headlights +
         # DaytimeRunning), as 31 vanilla vehicles draw theirs; the other vanilla
@@ -1167,16 +1174,12 @@ class LampPlan:
         # left `drlinrwhite` (a side named by the indicator it follows: right, in
         # Forza's shader) and the Bugatti EB110 SS's right-only LOD 5 `drlwhite`
         # lit one head lamp by day and not the other (#573).
-        entered = {id(l) for _, _, l in self.slots if l is not None}
-
-        def area(functions, own=False):
-            return sum(l.area for l in order if l.front and l.function in functions and (not own or id(l) in entered))
-
-        daytime = area((POSITION, DRL_IND), own=True) < DAYTIME_SHARE * area((HEAD,))
+        entered = {id(l) for l in owners}
+        running = sum(l.area for l in order if l.front and l.function in (POSITION, DRL_IND) and id(l) in entered)
+        daytime = running < DAYTIME_SHARE * sum(l.area for l in order if l.front and l.function == HEAD)
         for lamp in order:
             if lamp.function == HEAD and lamp.front:
                 lamp.daytime = daytime
-        return self
 
     def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
         """Collect (surface_cache, own, by_end_side) of already-assigned backing lamps."""
@@ -1377,9 +1380,25 @@ class LampPlan:
         """Rewrite position, direction and flags of every host light entry:
         used ones from their lamp, spare ones off (flags 0) at the nearest lamp
         of the same end (or where they were)."""
+        from dsfforza.formats import upvh as uv
+
+        # Panel binding can insert records, animation descriptors and keys
+        # ahead of this table. Geometry refers to IDs, never saved offsets.
+        h = uv.parse(upvh)
+        offsets = {
+            struct.unpack_from("<I", row, 0x28)[0]: h.offsets["lights"] + i * len(row)
+            for i, row in enumerate(h.table("lights"))
+        }
+        if (
+            len(offsets) != h.counts["lights"]
+            or len(offsets) != len(self.slots)
+            or offsets.keys() != {lid for _, lid, _ in self.slots}
+        ):
+            raise ValueError("donor light IDs changed after assignment")
         data = bytearray(upvh)
         used = [lamp for _, _, lamp in self.slots if lamp is not None]
-        for o, _lid, lamp in self.slots:
+        for _, lid, lamp in self.slots:
+            o = offsets[lid]
             if lamp is not None:
                 struct.pack_into("<3f", data, o, *lamp.position)
                 struct.pack_into("<3f", data, o + 16, *lamp.direction)

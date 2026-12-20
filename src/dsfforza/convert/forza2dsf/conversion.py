@@ -91,7 +91,7 @@ class ConvertOptions:
     # until tested in game.
     glass_links: bool = False
     # Working lamps (src/dsfforza/convert/lights.py): lamp triangles carry their light in vertex
-    # semantic 9 byte 2, and the host's UPVH light table is moved onto them.
+    # semantic 9 byte 2, with matching UPVH leaves and table entries.
     lights: bool = True
     # Factory paint palette (src/dsfforza/convert/paint.py): the host's SPSR colours replaced by
     # the car's gamedb.slt Combo_Colors (gamedb from gamedbs, else next to the car).
@@ -586,19 +586,81 @@ def convert(
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
 
-    lamps = None
+    dmg = None
+    if opts.damage:
+        from dsfforza.convert import damage
+
+        dmg = damage.DamagePlan(
+            stream,
+            full,
+            exterior,
+            car,
+            place,
+            opts.damage_opts,
+            log=log,
+            interior=interior,
+            engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
+            host_cache=rcache,
+        )
+        report["damage"] = dmg.report
+
+    from dsfforza.convert import generated_lights
+
+    chase_body = None
+    if opts.chase_cabin and cf is not None and cf.lod0_atlases:
+        from dsfforza.convert.cockpit.chase import exterior_sections
+
+        chase_body = (exterior_sections(car.body, opts.exterior_lod), opts.exterior_lod)
+
+    lamps = light_entries = None
     if opts.lights:
         from dsfforza.convert import lights
 
+        texel = None
+        if tex_full is not None:
+            from dsfforza.convert import forza_materials as fm
+
+            texel = lights.texel_sampler(fm.AtlasCache(car.folder, read_only=True))
+        fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
+        native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
+        lamps = lights.LampPlan.build(
+            car.body,
+            place,
+            axle_mid,
+            texel,
+            fh1=fh1,
+            native_lenses=native_lenses,
+        )
+        data = payload(stream, child(child(full, "NONR"), "UPVH"))
+        light_entries, reason = generated_lights.assign(lamps, data, None if opts.skip_full else dmg, chase_body)
+        report["light_generation"] = {"generated": light_entries is not None, "reason": reason}
+        if tex_full is not None:
+            t_opt = tex_full.texturing
+            passive_subs = {
+                sid
+                for sid in (set(t_opt.optics_backing_subs) | set(t_opt.optics_glass_subs))
+                if not lamps.emit_light_map_by_id(sid)
+            }
+            active_optics = set(t_opt.optics_mul_map) | set(t_opt.optics_cov_map) | passive_subs
+            if active_optics:
+                lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
+        report["lights"] = lamps.report()
+        # A retry can change damage ownership or LOD. Cache only encoded
+        # materials, and only for the same emitter IDs and slot owners.
         lamp_key = (
-            ("lamps_done", tuple(id(s) for s in car.body), id(tex_full.texturing) if tex_full is not None else None)
-            if rcache is not None
+            (
+                "lamps_done",
+                tuple(id(s) for s in car.body),
+                id(tex_full.texturing),
+                tuple((l.key, l.light_id, l.flags) for l in lamps.lamps.values()),
+                tuple((lid, l.key if l else None) for _, lid, l in lamps.slots),
+            )
+            if rcache is not None and tex_full is not None
             else None
         )
         lamp_hit = rcache.get(lamp_key) if lamp_key is not None else None
         if lamp_hit is not None:
-            lamps, cached_dds, cached_native_lamps = lamp_hit
-            report["lights"] = lamps.report()
+            cached_dds, cached_native_lamps = lamp_hit
             if tex_full is not None and cached_dds is not None:
                 tex_full.install_dds_bytes(stream, full, cached_dds)
             if tex_full is not None and cached_native_lamps is not None:
@@ -607,32 +669,6 @@ def convert(
                 if tex_ext is not None:
                     layout.update(tex_ext.layout)
         else:
-            texel = None
-            if tex_full is not None:
-                from dsfforza.convert import forza_materials as fm
-
-                texel = lights.texel_sampler(fm.AtlasCache(car.folder, read_only=True))
-            fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
-            native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
-            lamps = lights.LampPlan.build(
-                car.body,
-                place,
-                axle_mid,
-                texel,
-                fh1=fh1,
-                native_lenses=native_lenses,
-            ).assign(payload(stream, child(child(full, "NONR"), "UPVH")))
-            if tex_full is not None:
-                t_opt = tex_full.texturing
-                passive_subs = {
-                    sid
-                    for sid in (set(t_opt.optics_backing_subs) | set(t_opt.optics_glass_subs))
-                    if not lamps.emit_light_map_by_id(sid)
-                }
-                active_optics = set(t_opt.optics_mul_map) | set(t_opt.optics_cov_map) | passive_subs
-                if active_optics:
-                    lamps.bind_native_optics(car.body, place, axle_mid, active_optics)
-            report["lights"] = lamps.report()
             native_lamps = None
             if tex_full is not None:
                 tex_full.finalize_dds(stream, full, log=log)
@@ -656,26 +692,8 @@ def convert(
                     if parts_log:
                         log("lights: native v4 lamp shaders installed: " + "; ".join(parts_log))
             if lamp_key is not None:
-                rcache[lamp_key] = (lamps, getattr(tex_full, "_last_dds", None), native_lamps)
-        log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} host light entries, {len(lamps.unlit)} unlit")
-
-    dmg = None
-    if opts.damage:
-        from dsfforza.convert import damage
-
-        dmg = damage.DamagePlan(
-            stream,
-            full,
-            exterior,
-            car,
-            place,
-            opts.damage_opts,
-            log=log,
-            interior=interior,
-            engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
-            host_cache=rcache,
-        )
-        report["damage"] = dmg.report
+                rcache[lamp_key] = (getattr(tex_full, "_last_dds", None), native_lamps)
+        log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} light entries, {len(lamps.unlit)} unlit")
 
     sky_body = body_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
     if not opts.skip_full:
@@ -770,7 +788,7 @@ def convert(
             f"wheel collision cylinders: {sized} sized to the tyres (front r {front_radius:.3f} "
             f"w {front_width:.3f}, rear r {rear_size[0]:.3f} w {rear_size[1]:.3f})"
         )
-        if lamps is not None:
+        if lamps is not None and light_entries is None:
             upvh = child(nonr, "UPVH")
             upvh.payload = lamps.patch_upvh(payload(stream, upvh))
         if dmg is not None:
@@ -804,11 +822,7 @@ def convert(
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with
         `cabin_sections` (one of its cullings) the cockpit's cabin, on the interior entry's
         materials, replaces the main carbin's LOD-1 cabin."""
-        from dsfforza.convert.cockpit.chase import exterior_sections
-
-        body_sections = car.body
-        if cabin_sections:
-            body_sections = exterior_sections(car.body, opts.exterior_lod)
+        body_sections = chase_body[0] if cabin_sections else car.body
         # Clean exterior entry: body in part 0, the wheel in the part(s) the wheel records'
         # LOD links name (the last part on the Desanne).
         ext_modl_entry = child(child(exterior, "NONR"), "MODL")
@@ -1052,7 +1066,7 @@ def convert(
         report["bonnet_camera"] = cam_report
     if opts.exhaust and not opts.skip_full:
         # Smoke, backfire and the exhaust sound come out of the Forza tailpipes, not the
-        # host's (src/dsfforza/convert/exhaust.py). Last of the UPVH edits: it can add or
+        # host's (src/dsfforza/convert/exhaust.py). It can add or
         # drop marker records, which moves the record and marker indices after them.
         from dsfforza.convert import exhaust
 
@@ -1062,6 +1076,14 @@ def convert(
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
         upvh.payload, report["exhaust"] = exhaust.patch_upvh(payload(stream, upvh), tips, boxes)
         log(exhaust.describe(report["exhaust"]))
+    if not opts.skip_full:
+        # Mirror, gauge and marker edits can move records. Resolve the final
+        # parents now, before the full-entry budget check, including probes.
+        upvh = child(child(full, "NONR"), "UPVH")
+        data = payload(stream, upvh)
+        upvh.payload = (
+            generated_lights.rebuild(data, light_entries) if light_entries else generated_lights.refresh_flags(data)
+        )
     if dmg is not None and not opts.skip_full and rcache is None:
         # Full-entry lookup caches are keyed by id(full_field); exterior uses ext_field.
         dmg.__dict__.pop("_disp_cache", None)
