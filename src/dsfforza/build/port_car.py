@@ -1650,12 +1650,18 @@ def convert_car(
         package=prep.source.package if prep.source.dlc else "",
         info=prep.info,
     )
+    car = prep.car
+    if prep.source.game == "FM4" and not args.lods:
+        from dsfforza.convert.forza2dsf.lamp_lods import traffic_lamps
+
+        available = {sub.lod for s in car.body for sub in s.subsections if sub.lod > 0}
+        car = traffic_lamps(car, set(clamp_lods(FULL_LADDER[0], available).values()), log)
     clones, report = build_car(
         stream,
         entries,
         host,
         spool_id,
-        prep.car,
+        car,
         prep.dims,
         args,
         nonr_limit,
@@ -1744,7 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lods",
-        help="full entry DSF mask:Forza LOD pairs; disables the LOD fallback "
+        help="exact full entry DSF mask:Forza LOD pairs, disabling fallback and lamp substitutions "
         f"(default: try {' then '.join(FULL_LADDER)})",
     )
     parser.add_argument(

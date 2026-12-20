@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from dsfforza.convert.forza2dsf.builder import SHARED_EXTERIOR, Builder, NewSub
@@ -24,6 +24,7 @@ from dsfforza.convert.forza2dsf.entry import (
     split_rear_wheel,
 )
 from dsfforza.convert.forza2dsf.geometry import add_geometry
+from dsfforza.convert.forza2dsf.lamp_lods import draw_body
 from dsfforza.convert.forza2dsf.materials import (
     DEFAULT_LODS,
     DEFAULT_SHADOW_LOD,
@@ -588,6 +589,8 @@ def convert(
         layout.update(tex_full.layout)
         layout.update(tex_ext.layout)
 
+    full_body = draw_body(car.body, traffic=True)
+    stock_body = draw_body(car.body, traffic=False) if full_body is not car.body else car.body
     dmg = None
     if opts.damage:
         from dsfforza.convert import damage
@@ -596,7 +599,7 @@ def convert(
             stream,
             full,
             exterior,
-            car,
+            car if full_body is car.body else replace(car, body=full_body),
             place,
             opts.damage_opts,
             log=log,
@@ -616,7 +619,7 @@ def convert(
     if opts.chase_cabin and cf is not None and cf.lod0_atlases:
         from dsfforza.convert.cockpit.chase import exterior_sections
 
-        chase_body = (exterior_sections(car.body, opts.exterior_lod), opts.exterior_lod)
+        chase_body = (exterior_sections(stock_body, opts.exterior_lod), opts.exterior_lod)
 
     lamps = light_entries = None
     if opts.lights:
@@ -701,7 +704,10 @@ def convert(
                 rcache[lamp_key] = (getattr(tex_full, "_last_dds", None), native_lamps)
         log(f"lights: {len(lamps.lamps)} lamps on {len(lamps.slots)} light entries, {len(lamps.unlit)} unlit")
 
+    if stock_body is not car.body:
+        car = replace(car, body=stock_body)
     sky_body = body_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
+    full_sky = sky_body if full_body is car.body else body_skies(full_body, tuple(opts.lods.values()))
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
@@ -717,12 +723,12 @@ def convert(
                     merge=opts.merge_submodels,
                     skin=skin,
                     lamps=lamps,
-                    sky_map=sky_body,
+                    sky_map=full_sky,
                 )
             else:
                 part_lods[0][mask] = add_geometry(
                     builder,
-                    car.body,
+                    full_body,
                     lod,
                     place,
                     wheel=False,
@@ -731,7 +737,7 @@ def convert(
                     skin=skin,
                     glass_links=links,
                     lamps=lamps,
-                    sky_map=sky_body,
+                    sky_map=full_sky,
                 )
             for wheel_part in hw.full_parts:  # Desanne: part 31; 33 hosts split front/rear
                 part_lods.setdefault(wheel_part, {})[mask] = add_geometry(
