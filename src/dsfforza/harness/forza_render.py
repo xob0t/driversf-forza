@@ -1318,7 +1318,7 @@ def _build_body_lamp_table(out: list, materials: list[cr.Material]) -> tuple[lis
                 slot = (*key, tint)
                 if slot not in lamp_of:
                     lamp_of[slot] = len(lamp_infos)
-                    lamp_infos.append(cr.LampInfo(*key, reference_rgb=tint))
+                    lamp_infos.append(cr.LampInfo(*key, reference_tint=tint))
                 idx[(lamp_type[:, 0] == key[0]) & (lamp_type[:, 1] == key[1])] = lamp_of[slot]
         lamp.append(idx)
     return lamp, lamp_infos

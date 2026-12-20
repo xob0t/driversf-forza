@@ -147,7 +147,10 @@ DSF's level. The plan's choices themselves are not judged.
 For FH1 `slorange`, the slot supplies only the switch and level (#841).
 The shader adds `SideLightsOrangeColor * sidelight * alpha`
 (`forza-lenses-re.md`, Glow). Use the colour resolved by `forza_lamp_spec`
-and include it in the reference slot key. This keeps a white running lamp
+and include it in the reference slot key. Scale all three channels by
+the DSF palette peak divided by the source peak. A black source stays
+black. This preserves the source channel ratios without applying the
+source gain again on top of DSF's level. This keeps a white running lamp
 and an amber marker distinct even if the plan puts both on white type 3.
 All 46 cars with this technique in the 721-car survey have it at LOD 1.
 The Boss 429 override (1, 0.5, 0) gives linear green/red 0.214, matching
