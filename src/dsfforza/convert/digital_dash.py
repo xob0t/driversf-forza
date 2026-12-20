@@ -95,6 +95,7 @@ class DigitalPlan:
     patches: list = field(default_factory=list)  # the DisplayPatches it is drawn on
     tracks: list = field(default_factory=list)
     layers: list = field(default_factory=list)
+    filter_cells: dict = field(default_factory=dict)
 
     def blit(self, x: int, y: int, image) -> None:
         """Paste an RGBA PIL image at texel (x, y) (top left)."""
@@ -239,8 +240,15 @@ def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tupl
             w_col[off:end] = marker
             uv4[off:end] = q.uvs
         else:
-            w_col[off:end] = 4096
+            # Positive short4.w is unused by Volt. For bounded HD fetches
+            # store the width there and one normalised boundary in the
+            # fractional part of comp. Truncation still selects the same
+            # DigiData channel. Columns are BC3-aligned (4/2048 is exact
+            # even at half-float comp 3), artwork height is on comp 0.
+            width, edge = plan.filter_cells.get(q.slot, (4096, 0))
+            w_col[off:end] = width
             g0, g1 = float(q.slot[0]), float(q.slot[1])
+            g1 += edge / plan.width
             for idx_u, uv in enumerate(q.uvs):
                 row = off + idx_u
                 uv4[row, 0] = uv[0]
@@ -2564,6 +2572,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
     # Digit and gear cells: cell 0 at the top (blank: the artwork), the engine adds the
     # offset. Each slot has its own column: the artwork under it differs.
     digs: list = []  # (x0, x1, y0, y1, uvbox, slot)
+    digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
     for kind, j, cx, cw, start in cols:
         _, cells, cell, slots = next(c for c in columns if c[0] == kind)
@@ -2607,7 +2616,6 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
             u0 + (u1 - u0) * (b - x0) / (x1 - x0),
             v1,
         )
-        digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
         slot = {"speed": digits, "tach": TACH_DIGITS, "gear": [GEAR]}[kind][j]
         rr = (ux0 + a / SCALE, ux0 + b / SCALE, uy0 + row0 / SCALE, uy0 + row1 / SCALE)
         digs.append((*rr, uvbox, slot))
@@ -2657,7 +2665,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
     if layers.boxes:
-        layers.encode(plan, tiles, digs)
+        layers.encode(plan, tiles, digs, coverage=hd_dash and not (seg_cuts or run_rows))
         report["live_layers"] = len(plan.layers)
         report["live_tracks"] = len(plan.tracks)
         report["live_meters"] = sorted(layers.meters)
@@ -2668,6 +2676,15 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
     for kind, slots in (("speed", SPEED_DIGITS + KMH_DIGITS), ("tach", TACH_DIGITS), ("gear", [GEAR])):
         if count := len(drawn.intersection(slots)):
             report[kind] = count
+    if hd_dash and (plan.tracks or report.get("tach")):
+        # Only FORZA_Dashboard2K reads these bounds. Static artwork starts
+        # at (0,0), with zero encoding the full height. Integer-pitch strips
+        # start at cx and derive their row from the live offset in the VS.
+        plan.filter_cells[STATIC] = (bw, bh % H)
+        for kind, j, cx, cw, _ in cols:
+            if kind in ("speed", "tach"):
+                slot = TACH_DIGITS[j] if kind == "tach" else digits[j]
+                plan.filter_cells[slot] = (cw, cx)
     # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
     # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
     big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]

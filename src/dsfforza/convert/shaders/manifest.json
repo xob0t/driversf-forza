@@ -2,13 +2,13 @@
   "FORZA_Dashboard": {
     "bytes": 7640,
     "fxb_sha256": "7795576835cc7c4f3b9fc8533bdbf06bd9cce6d7a610e0a5ac286fab982f4e4c",
-    "hlsl_sha256": "f72f8259db36da5f6deafb35ff763689a89eb65f6d84555fe382f99a46435633",
+    "hlsl_sha256": "98e6aa933ba48561bf0c0b8c5b42ac2db20cc580ee7166c4cb048ba01453f59f",
     "uid": "60a024f064000000"
   },
   "FORZA_Dashboard2K": {
-    "bytes": 7640,
-    "fxb_sha256": "f1a31f9b99e63807a6c14df9b5be9fda08210ad809c13b33a9d77c94fab99292",
-    "hlsl_sha256": "cbe4f6c7e4ee41d6182d67a2f6faeb1cf20088d90257d5cb741607b72cf764b9",
+    "bytes": 9144,
+    "fxb_sha256": "67bafe1ca1a736e19d83477aec5d7147095dbc31904716c1c0aaf602508da5f6",
+    "hlsl_sha256": "de49435bcaba5e282b1552ab2be0782c410c74bf102701eb2a0475d3ce766642",
     "uid": "61a024f064000000"
   },
   "FORZA_DecalDepth": {
