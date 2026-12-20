@@ -81,6 +81,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
+from xml.etree import ElementTree as ET
 
 from dsfforza import REPO, _accel
 from dsfforza.build import (
@@ -98,7 +99,7 @@ from dsfforza.convert import (
 )
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.forza2dsf import calipers
-from dsfforza.formats import vehicle_spool
+from dsfforza.formats import forza_animation, vehicle_spool
 from dsfforza.formats.chnk import ENTRY_LIMIT, entry_size, layout, read_chunk, write_chunk
 from dsfforza.formats.forzazip import ForzaZip
 from dsfforza.formats.vehicle_mesh import child, payload
@@ -475,6 +476,8 @@ def _extract_stamped(
     expected: dict,
     open_archive,
     match_entry,
+    *,
+    check_files: bool = False,
 ) -> tuple[bool, list[str]]:
     """Shared stamp-checked extraction from a Forza zip into `folder`.
 
@@ -487,7 +490,9 @@ def _extract_stamped(
         old = json.loads(stamp.read_text())
     except (OSError, ValueError):
         old = {}
-    if all(old.get(k) == v for k, v in expected.items()):
+    if all(old.get(k) == v for k, v in expected.items()) and (
+        not check_files or all((folder / name).is_file() for name in old.get("files", ()))
+    ):
         return True, old.get("files", [])
     handle, archive, prefix = open_archive()
     written: list[str] = []
@@ -508,6 +513,41 @@ def _extract_stamped(
     folder.mkdir(parents=True, exist_ok=True)
     write_atomic(stamp, json.dumps({**expected, "files": sorted(written)}, indent=1).encode())
     return False, written
+
+
+def extract_animation(source: Source, folder: Path, log=print) -> forza_animation.Source | None:
+    """Optional stock wing data. Keep this out of the WANTED source-selection vote."""
+    from dsfforza.convert.damage.host import wing_articulated
+
+    if not wing_articulated(folder):
+        return None
+    # Read the declaration from the same ZIP too. A cached CarAttribs.xml can
+    # outlive a change to a package without that member. Never consume a file
+    # left on disk by the previous source unless this extraction lists it.
+    members = ("carattribs.xml", "caranimationevents.xml", "car_skeleton_lod05.gr2", "car_animations_lod05.gr2")
+    expected = {
+        "game": source.game,
+        "iso": source.iso,
+        "package": source.package,
+        "path": source.path,
+        "wanted": list(members),
+    }
+    dest = folder / "animation"
+
+    def match(rel, written):
+        name = rel.lower()
+        return (dest / name, name) if name in members and name not in written else None
+
+    _, files = _extract_stamped(dest, "source.json", expected, lambda: open_car_zip(source), match, check_files=True)
+    if set(files) != set(members):
+        return None
+    blobs = [(dest / name).read_bytes() for name in members]
+    try:
+        return forza_animation.read(*blobs)
+    except (ET.ParseError, KeyError, ValueError, struct.error) as exc:
+        # Missing XML attributes, malformed XML or unsupported/truncated GR2.
+        log(f"Skipping optional wing animation for {folder.name}: {exc}")
+        return None
 
 
 def extract_wheel(source: Source, media: str, cache: Path, log=print) -> list[str]:
@@ -1011,6 +1051,7 @@ def build_car(
     forza_sound=None,
     forza_sound_report: dict | None = None,
     same_vehicle: str | None = None,
+    animation: forza_animation.Source | None = None,
 ) -> tuple[list, dict]:
     """Clone + convert, stepping down LODs until every entry fits. Returns the
     three VEHC entries (not yet registered) and a report. forza_sound (an
@@ -1089,6 +1130,10 @@ def build_car(
             from dsfforza.convert import damage
 
             opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
+            if animation is not None:
+                from dsfforza.convert import active_aero
+
+                opts.active_aero = lambda body, place, donor: active_aero.groups(animation, body, place, donor)
         report = forza2dsf.convert(stream, clones[0], clones[2], car, dims, opts, log=log, interior=clones[1])
         early_over = bool(report.pop("full_already_over", False))
         forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})
@@ -1510,6 +1555,7 @@ class PreparedCar:
     sound: int | None
     choice: dict
     info: object | None = None
+    animation: forza_animation.Source | None = None
 
 
 class _BorrowedHandle:
@@ -1521,7 +1567,7 @@ class _BorrowedHandle:
 
 @contextlib.contextmanager
 def _shared_car_zip(source: Source):
-    """Open `source`'s car zip at most once across extract_car/brakes/colour_settings/dash."""
+    """Open `source`'s car zip at most once across all extraction steps."""
     slot: list = [source, None]
     _SHARED_ZIP_STACK.append(slot)
     try:
@@ -1538,6 +1584,7 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
     and pick its hosts. Shared by main and every port_batch worker."""
     with _shared_car_zip(source):
         folder = extract_car(source, media, args.cache, log)
+        animation = extract_animation(source, folder, log) if args.damage else None
         # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
         extract_wheel(source, media, args.cache, log)
         extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
@@ -1565,7 +1612,7 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
         )
     dims = forza2dsf.car_dims(car, gamedb)
     host, sound, choice, info = _pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car, dims=dims)
-    return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice, info=info)
+    return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice, info=info, animation=animation)
 
 
 def convert_car(
@@ -1619,6 +1666,7 @@ def convert_car(
         plan,
         plan_report,
         same_vehicle=prep.choice.get("same_vehicle"),
+        animation=prep.animation,
     )
     report["host_choice"] = prep.choice
     return clones, report
