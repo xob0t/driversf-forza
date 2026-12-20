@@ -1256,6 +1256,19 @@ in the baseline (9,617.1 RPM at 04:27:30.951, p42=8,500). The ticks
 alias at cockpit distance and the text is too small to verify each
 digit visually. R8 LMS `observe-11` shows the green, amber and red lamps.
 
+**Sesto minification.** In the 627×421 presentation crop the first
+tach tick occupies [342,344) × [219,275) in absolute scene coordinates,
+with six units to the next tick. In `observe-07` at 1600×900, mapping
+the four red panel corners (0,74), (627,74), (62,420), (565,420) to
+(726,598), (902,607), (738,680), (885,687) projects the ticks to
+0.56 pixel width at a pitch of 1.70 pixels. The first tick shifts
+0.95 pixel horizontally over its 12.75-pixel height. Reprojecting
+the same compressed plan at 8,500 RPM reproduces broken sections at
+that scale and continuous ticks with four times the linear resolution
+(`out/projection.log`, `out/proj.jpg`). This diagnostic uses the panel
+outline independently of the ticks. Pixel-centre undersampling suffices
+to explain the breaks. The higher resolution check is offline only.
+
 **Open under #506.** Mixed transform, sliding texture and rotating cover
 tracks still take the sampled fallback. Its 40 steps, morphology, detail
 and palette thresholds are still fitted. The native path handles at most
