@@ -8,6 +8,7 @@ chase eye in the replacement trim. See research/cockpit.md, "Cabin-mounted lamps
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 import numpy as np
 
@@ -117,9 +118,7 @@ def _interpolate(vertices, weights):
     return carbin.Vertex(tuple(blend("position")), tuple(blend("uv0")), tuple(blend("uv1")), tuple(normal), extra)
 
 
-def _cut_subsection(sub, pool, pos, volumes, added):
-    triangles = sub.tri_array()
-    xyz = pos[triangles]
+def _cuts(xyz, volumes):
     changes = {}
     for origin, normals in volumes:
         # Signed distances at the three vertices interpolate linearly over the face.
@@ -129,6 +128,48 @@ def _cut_subsection(sub, pool, pos, volumes, added):
             result = [piece for p in polys for piece in _subtract(p, distances[k].T)]
             if len(result) != len(polys) or any(a is not b for a, b in zip(result, polys, strict=True)):
                 changes[k] = result
+    return changes
+
+
+def _lower_shelf(section, volumes, lamp, eye):
+    """Keep a shelf continuous where it lies below the chase ray but
+    intercepts the axial ray. Lower its obstructing edge to the bottom of
+    the emitter, moving coincident vertices together across material seams."""
+    pool = section.lod0_vertices
+    pos = carbin.pool_arrays(pool)[0]
+    bottom = lamp[:, 1].min()
+    rear = lamp[:, 2].max()
+    if eye[2] <= rear:
+        return pool
+    slope = (eye[1] - bottom) / (eye[2] - rear)
+    below = (pos[:, 2] > rear) & (pos[:, 1] < bottom + (pos[:, 2] - rear) * slope)
+    lower = set()
+    for sub in section.subsections:
+        tris = sub.tri_array()
+        xyz = pos[tris[below[tris].all(axis=1)]]
+        xyz = xyz[xyz[:, :, 1].max(axis=1) > bottom]
+        # Only shelf faces (largest projected area on the XZ plane).
+        # Flattening a vertical wall onto that plane would collapse it.
+        normal = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+        xyz = xyz[np.abs(normal).argmax(axis=1) == 1]
+        for k in _cuts(xyz, volumes):
+            lower.update(tuple(p) for p in xyz[k] if p[1] > bottom)
+    if not lower:
+        return pool
+    out = list(pool)
+    for i in np.flatnonzero(below & (pos[:, 1] > bottom)):
+        p = pos[i]
+        if tuple(p) in lower:
+            out[i] = replace(pool[i], position=(p[0], bottom, p[2]))
+    return out
+
+
+def _cut_subsection(sub, pool, pos, volumes, added, bottom):
+    triangles = sub.tri_array()
+    xyz = pos[triangles]
+    # A shelf exactly on the lower boundary cannot occlude the lamp.
+    candidates = np.flatnonzero(xyz[:, :, 1].max(axis=1) > bottom)
+    changes = {candidates[k]: p for k, p in _cuts(xyz[candidates], volumes).items()}
     if not changes:
         return sub
     out = copy.copy(sub)
@@ -144,8 +185,8 @@ def _cut_subsection(sub, pool, pos, volumes, added):
     return out
 
 
-def _clear_section(section, volumes, functions):
-    pool = section.lod0_vertices
+def _clear_section(section, volumes, functions, lamp, eye):
+    pool = _lower_shelf(section, volumes, lamp, eye)
     pos = carbin.pool_arrays(pool)[0]
     added = []
     subs = []
@@ -154,13 +195,12 @@ def _clear_section(section, volumes, functions):
         # lamp again on the interior atlas without a light byte.
         if _EMITTERS.get(sub.material.lower()) in functions:
             continue
-        cut = _cut_subsection(sub, pool, pos, volumes, added)
+        cut = _cut_subsection(sub, pool, pos, volumes, added, lamp[:, 1].min())
         if cut.indices:
             subs.append(cut)
     out = copy.copy(section)
     out.subsections = subs
-    if added:
-        out.lod0_vertices = pool + added
+    out.lod0_vertices = pool + added if added else pool
     return out
 
 
@@ -173,5 +213,17 @@ def clear_lamps(chase, cabin, cabin_names):
             continue
         volumes = list(_sight_volumes(chase, s, subs))
         functions = {_EMITTERS[u.material.lower()] for u in subs if u.material.lower() in _EMITTERS}
-        cabin = [_clear_section(c, volumes, functions) if c.name.lower() == s.name.lower() else c for c in cabin]
+        lamp = np.vstack(
+            [
+                carbin.pool_arrays(s.vertices_for(u))[0][u.tri_array().ravel()]
+                for u in subs
+                if u.material.lower() in _EMITTERS
+            ]
+        )
+        if not len(lamp):
+            continue
+        eye = chase.place.forza((0, chase.chase_height, -chase.chase_distance))
+        cabin = [
+            _clear_section(c, volumes, functions, lamp, eye) if c.name.lower() == s.name.lower() else c for c in cabin
+        ]
     return [s for s in cabin if s.subsections]

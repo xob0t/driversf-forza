@@ -1264,6 +1264,23 @@ def test_chase_lamp_cuts_only_the_occluding_part_of_the_new_housing():
     assert uncut.subsections[0] is behind.subsections[0]
 
 
+def test_chase_lamp_keeps_a_continuous_shelf_below_the_opening():
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.dsf_common import Placement
+
+    lamp = _quad_section("interior", [(-1, 0, 1), (1, 0, 1), (1, 1, 1), (-1, 1, 1)], ("tail_light",))
+    lamp.lod_vertices = lamp.lod0_vertices
+    lamp.subsections[0].lod = 1
+    c = chase.ChaseCabin(Placement(0, 0), [lamp], 1, chase_distance=4, chase_height=3)
+    # Like the TSX, the deck blocks a horizontal ray but is entirely below
+    # the line from the bottom of the lamp to the resting chase eye.
+    shelf = _quad_section("interior", [(-1, 0.2, 2), (1, 0.2, 2), (1, -0.1, 3), (-1, -0.1, 3)])
+    (cleared,) = chase.prepare_chase_cabin(c, {"interior": shelf})
+    assert cleared.subsections[0] is shelf.subsections[0]
+    assert [v.position[1] for v in cleared.lod0_vertices] == [0, 0, -0.1, -0.1]
+    assert [v.position[1] for v in shelf.lod0_vertices] == [0.2, 0.2, -0.1, -0.1]
+
+
 def test_chase_eyes_ring_the_car_at_the_chase_camera():
     # The probe logs DSF's chase camera 5.5 to 5.8 m behind the car's origin, 1.65 to 1.77 m
     # up (cameraMode Normal); the ring is at that distance and height all round, in Forza space.
