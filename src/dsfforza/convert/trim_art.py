@@ -176,7 +176,8 @@ def uv_charts(pool, tris) -> list[list[int]]:
     if not len(index):
         return []
     used, inverse = np.unique(index, return_inverse=True)
-    corners = np.array([(*pool[i].position, *pool[i].uv0) for i in used.tolist()], dtype=np.float64)
+    pos_arr, _, uv0_arr, *_ = carbin.pool_arrays(pool)
+    corners = np.column_stack((pos_arr[used], uv0_arr[used]))
     _, weld = np.unique(np.round(corners / CHART_WELD).astype(np.int64), axis=0, return_inverse=True)
     vid = weld.reshape(-1)[inverse].reshape(-1, 3)
     parent = list(range(int(vid.max()) + 1))
@@ -835,6 +836,21 @@ def lod_triangles(sections, lod):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
+_SPLIT_TRIM_CACHE: dict = {}
+_SPLIT_TRIM_CACHE_MAX = 8
+
+
+def _split_trim_key(sections, atlases, lods, settings, native):
+    car_dir = getattr(atlases, "car_dir", None)
+    if car_dir is None or settings is not None:
+        return None
+    if not isinstance(atlases, fm.AtlasCache):
+        return None
+    sec_ids = tuple((id(s), tuple((id(u), len(u.indices) if u.indices is not None else -1) for u in s.subsections)) for s in sections)
+    lod_key = frozenset(lods) if lods is not None else None
+    return (str(car_dir), getattr(atlases, "lod0", False), sec_ids, lod_key, frozenset(native))
+
+
 def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None, *, native=()):
     """Sections with every trim triangle that classify_charts sends off the shared
     trim and that is seen from outside (seen_from_outside) moved into a subsection
@@ -851,6 +867,13 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
 
     from dsfforza.convert import dsf_materials
 
+    cache_key = _split_trim_key(sections, atlases, lods, settings, native)
+    if cache_key is not None:
+        hit = _SPLIT_TRIM_CACHE.get(cache_key)
+        if hit is not None and len(hit[0]) == len(sections) and all(a is b for a, b in zip(hit[0], sections, strict=True)):
+            _SPLIT_TRIM_CACHE[cache_key] = _SPLIT_TRIM_CACHE.pop(cache_key)
+            return list(hit[1]), {k: dict(v) for k, v in hit[2].items()}
+
     car_dir = getattr(atlases, "car_dir", None)
     fm4 = car_dir is not None and dsf_materials.fm4_car(car_dir)
     if settings is None:
@@ -859,7 +882,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
         except OSError:
             settings = {}
     images = {}
-    # (section index, subsection index) -> (family, scale, [triangle index], [triangle], {triangle index: class})
+    # (section index, subsection index) -> (family, scale, [triangle index], np.ndarray (M,3,3), {triangle index: class})
     found: dict = {}
     for si, section in enumerate(sections):
         for ui, sub in enumerate(section.subsections):
@@ -878,36 +901,42 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 except (FileNotFoundError, OSError):
                     images[m.family] = None
                 else:
-                    images[m.family] = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(height, width, 4)
+                    images[m.family] = np.frombuffer(rgba, dtype=np.uint8).reshape(height, width, 4)
             image = images[m.family]
             if image is None:
                 continue
             scale = fm.texel_scale(settings, sub.material, fm4=fm4)
             height, width = image.shape[:2]
             pool = section.vertices_for(sub)
-            tris = sub.triangles()
-            every, offsets = triangles_texels(image, texel_points(m, pool, tris, width, height))
+            t_arr = carbin.sub_tri_array(sub)
+            every, offsets = triangles_texels(image, texel_points(m, pool, t_arr, width, height))
             # One colour per source swatch or deferred gloss subsection.
             swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
-            charts = [list(range(len(tris)))] if swatch else uv_charts(pool, tris)
+            charts = [list(range(len(t_arr)))] if swatch else uv_charts(pool, t_arr)
             classes = classify_charts(
                 charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
             )
-            for k, tri in enumerate(tris):
-                kind = classes[k]
-                if kind is None:
-                    continue
-                entry = found.setdefault((si, ui), (m.family, scale, [], [], {}))
-                entry[2].append(k)
-                entry[3].append([pool[i].position for i in tri])
-                # flat colours: a subsection (a colour cell) per colour
-                entry[4][k] = kind
+            k_keep = [k for k, kind in enumerate(classes) if kind is not None]
+            if k_keep:
+                pos_arr = carbin.pool_arrays(pool)[0]
+                found[(si, ui)] = (
+                    m.family,
+                    scale,
+                    k_keep,
+                    pos_arr[t_arr[np.asarray(k_keep, dtype=np.intp)]],
+                    {k: classes[k] for k in k_keep},
+                )
     if not found:
-        return list(sections), {}
+        res_out, res_rep = list(sections), {}
+        if cache_key is not None:
+            _SPLIT_TRIM_CACHE[cache_key] = (tuple(sections), tuple(res_out), res_rep)
+            while len(_SPLIT_TRIM_CACHE) > _SPLIT_TRIM_CACHE_MAX:
+                del _SPLIT_TRIM_CACHE[next(iter(_SPLIT_TRIM_CACHE))]
+        return res_out, res_rep
     moved: dict = {}  # (si, ui) -> set of triangle indices
     for lod in sorted({sections[si].subsections[ui].lod for si, ui in found}):
         keys = [key for key in found if sections[key[0]].subsections[key[1]].lod == lod]
-        candidates = np.array([t for key in keys for t in found[key][3]], dtype=np.float64).reshape(-1, 3, 3)
+        candidates = np.concatenate([found[key][3] for key in keys], axis=0)
         static_occ, dyn_occ = lod_triangles_split(sections, lod)
         seen = seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
         n = 0
@@ -969,4 +998,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             stats["gloss"] += counts[GLOSS]
             stats["area"] += area
         out.append(dataclasses.replace(section, subsections=subs))
+    if cache_key is not None:
+        _SPLIT_TRIM_CACHE[cache_key] = (tuple(sections), tuple(out), {k: dict(v) for k, v in report.items()})
+        while len(_SPLIT_TRIM_CACHE) > _SPLIT_TRIM_CACHE_MAX:
+            del _SPLIT_TRIM_CACHE[next(iter(_SPLIT_TRIM_CACHE))]
     return out, report

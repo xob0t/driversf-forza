@@ -1257,6 +1257,8 @@ class Texturing:
         extra_solids: dict | None = None,
         wheels=None,
         wheel_blur: bool = False,
+        *,
+        pack: bool = True,
     ) -> Texturing:
         """Resolve every subsection at `lods` and lay out the atlas.
         extra_solids: key -> RGBA cells to reserve as well (`solid_uv(key)`).
@@ -1268,7 +1270,8 @@ class Texturing:
         (forza2dsf.wheel_blur_section, among the wheel sections) samples Forza's
         spinning-wheel picture (fm.WHEEL_BLUR) through the atlas when the car folder
         has it (WHEEL_BLUR_MAT); else it keeps the shared disc."""
-        self.atlases = fm.AtlasCache(self.car_dir, lod0=self.lod0)
+        if self.atlases is None or self.filler or wheels is not None:
+            self.atlases = fm.AtlasCache(self.car_dir, lod0=self.lod0)
         work = [(section, lods) for section in sections]
         if wheels is not None and self.wheel_texture():
             if fm.WHEEL not in self.families:
@@ -1386,7 +1389,16 @@ class Texturing:
         # artwork flat (JAG_XJ220_93: 21 subsections).
         self.use_floors = not art
         region_cache: dict[tuple[str, frozenset[int]], tuple[list, list]] = {}
-        self._layout(tris, keys, tested, swatches, extra_solids, region_cache=region_cache, excluded=frozenset())
+        self._layout(
+            tris,
+            keys,
+            tested,
+            swatches,
+            extra_solids,
+            region_cache=region_cache,
+            excluded=frozenset(),
+            pack=pack or bool(art),
+        )
         chosen: set[int] = set()
         if art:
             # Trim artwork and detail (trim_art) may not cost the rest of the car much
@@ -1492,7 +1504,7 @@ class Texturing:
                 else:
                     if m.family not in images:
                         w, h, rgba = self.atlases.get(m.family)
-                        images[m.family] = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(h, w, 4)
+                        images[m.family] = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
                     image = images[m.family]
                     h, w = image.shape[:2]
                     pool = section.vertices_for(sub)
@@ -2226,6 +2238,7 @@ class Texturing:
         *,
         region_cache: dict | None = None,
         excluded: frozenset[int] | None = None,
+        pack: bool = True,
     ) -> None:
         """Regions, swatch cells and packing for these atlas triangles and swatches."""
         self.regions, self.owners, self.alpha_only = {}, {}, set()
@@ -2272,7 +2285,11 @@ class Texturing:
         self.solid_colours[("paint",)] = self.plain
         for key, colour in (extra_solids or {}).items():
             self.solid_colours[key] = tuple(colour)
-        self._pack()
+        if pack:
+            self._pack()
+        else:
+            self.solids = {k: (i, 0) for i, k in enumerate(self.solid_colours)}
+            self.scale = dict.fromkeys(self.families, 1.0)
 
     def _floors(self, tris, keys) -> None:
         """Region.floor for the regions drawn over a large surface outside the cabin
@@ -3253,28 +3270,34 @@ class Texturing:
         out = np.empty((height, width, 4), dtype=np.uint8)
         out[:, :] = self.plain
         # The converted blocks of the last render, by region, kept while the region and its
-        # source texels are the same.
+        # source texels are the same. Skip hashing & copying on the first render (most atlases
+        # are rendered once); populate the cache only if render() is called again.
         kept = getattr(self, "_render_kept", None) or {}
-        self._render_kept = {}
+        cache_blocks = bool(getattr(self, "_render_seen", False))
+        self._render_seen = True
+        self._render_kept = {} if cache_blocks else None
         for family in self.families:
             if not self.regions[family]:
                 continue
             sw, sh, src = self.atlases.get(family)
             texels_in = np.frombuffer(src, dtype=np.uint8).reshape(sh, sw, 4)
-            digest = hashlib.blake2b(src).digest()
+            digest = hashlib.blake2b(src).digest() if cache_blocks else b""
             for n_region, r in enumerate(self.regions[family]):
                 if r.size[0] <= 0 or r.size[1] <= 0:
                     continue
                 s = self._scale_of(r)
                 cut = self.cutout_colour is not None and (family, n_region) in self.alpha_only
-                key = (family, n_region, r.src, r.dst, r.size, s, cut, digest)
-                if key in kept:
-                    block, cut_mask = kept[key]
-                    self._render_kept[key] = kept[key]
-                    block = block.copy()
+                if cache_blocks:
+                    key = (family, n_region, r.src, r.dst, r.size, s, cut, digest)
+                    if key in kept:
+                        block, cut_mask = kept[key]
+                        self._render_kept[key] = kept[key]
+                        block = block.copy()
+                    else:
+                        block, cut_mask = self._render_block(family, r, s, texels_in)
+                        self._render_kept[key] = (block.copy(), cut_mask)
                 else:
                     block, cut_mask = self._render_block(family, r, s, texels_in)
-                    self._render_kept[key] = (block.copy(), cut_mask)
                 if cut:
                     block[cut_mask] = self.cutout_colour
                 out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
@@ -3695,7 +3718,7 @@ class Binding:
     _lod1: bool = False
     decals: dict = field(default_factory=dict)
 
-    def sub_tri_materials(self, section, sub, material: bytes, lamps, ks=None) -> dict[bytes, list[int]] | None:
+    def sub_tri_materials(self, section, sub, material: bytes, lamps, ks=None) -> dict[bytes, object] | None:
         """Per-triangle material routing for the rare subsections whose triangles map to >1
         material UID without slicing geometry: (a) dual-end `lights_glass` covers (3 cars) and
         (b) backing/glass subsections whose triangles span >1 DSF `(b3, b2)` `BackingSpec`."""
@@ -3705,28 +3728,46 @@ class Binding:
             from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1
 
             paint = PAINT_LOD1 if self._lod1 else PAINT
-            groups = {}
-            for k in range(len(route.selected)) if ks is None else ks:
-                groups.setdefault(material if route.selected[k] else paint, []).append(k)
-            return groups
+            if ks is None:
+                sel = route.selected
+                if not len(sel):
+                    return {}
+                m_ks = np.flatnonzero(sel)
+                p_ks = np.flatnonzero(~sel)
+                first_is_mat = bool(sel[0])
+            else:
+                k_arr = np.asarray(ks, dtype=np.int64)
+                if not len(k_arr):
+                    return {}
+                mask = route.selected[k_arr]
+                m_ks = k_arr[mask]
+                p_ks = k_arr[~mask]
+                first_is_mat = bool(mask[0])
+            order = ((material, m_ks), (paint, p_ks)) if first_is_mat else ((paint, p_ks), (material, m_ks))
+            return {uid: arr for uid, arr in order if len(arr)}
         dual = self.texturing.optics_cov_dual_end.get(sid)
         if dual is not None:
             f_uid = self.installed.materials.get(f"{OPTICS_COV_TEX_PREFIX}{dual[0]}")
             r_uid = self.installed.materials.get(f"{OPTICS_COV_TEX_PREFIX}{dual[1]}")
             if f_uid is not None and r_uid is not None and f_uid != r_uid:
-                pool = section.vertices_for(sub)
-                tris = sub.triangles()
-                ks_iter = range(len(tris)) if ks is None else ks
-                by_mat: dict[bytes, list[int]] = {}
-                for k in ks_iter:
-                    tri = tris[k]
-                    cz = (pool[tri[0]].position[2] + pool[tri[1]].position[2] + pool[tri[2]].position[2]) / 3.0
-                    by_mat.setdefault(r_uid if cz > 0.0 else f_uid, []).append(k)
-                return by_mat
+                from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+                t_arr = sub_tri_array(sub)
+                k_arr = np.arange(len(t_arr), dtype=np.int64) if ks is None else np.asarray(ks, dtype=np.int64)
+                if not len(k_arr):
+                    return {}
+                pos = pool_arrays(section.vertices_for(sub))[0]
+                t_sel = t_arr[k_arr]
+                cz = (pos[t_sel[:, 0], 2] + pos[t_sel[:, 1], 2] + pos[t_sel[:, 2], 2]) / 3.0
+                is_rear = cz > 0.0
+                r_ks = k_arr[is_rear]
+                f_ks = k_arr[~is_rear]
+                order = ((r_uid, r_ks), (f_uid, f_ks)) if bool(is_rear[0]) else ((f_uid, f_ks), (r_uid, r_ks))
+                return {uid: arr for uid, arr in order if len(arr)}
         lb_kinds = self.texturing.optics_sub_lb_map.get(sid)
         if lb_kinds is not None and lamps is not None:
             ks_iter = range(len(sub.triangles())) if ks is None else ks
-            by_mat = {}
+            by_mat: dict[bytes, list[int]] = {}
             for k in ks_iter:
                 lb = lamps.light_byte(sub, k)
                 kind = lb_kinds.get(lb) or lb_kinds.get(0)
@@ -3765,7 +3806,7 @@ class Binding:
             if route.regions is not None:
                 offsets, tag_ids = np.unique(route.regions[k_arr], axis=0, return_inverse=True)
                 return None, route.uv[k_arr], tag_ids.reshape(-1), list(map(tuple, offsets))
-            return None, route.uv[k_arr], None, (None,)
+            return None, route.uv[k_arr], None, ("decal",)
         return self.texturing.sub_uv_batch(section, sub, k_arr, raw_uv0)
 
     def triangle_uvs(self, section, sub, triangle_index: int, raw_uvs):

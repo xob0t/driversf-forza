@@ -62,12 +62,23 @@ class XIso:
             self.stream.close()
             raise ValueError(f"{path}: no XDVDFS volume descriptor at any known offset")
 
+        self._dir_tables: dict[tuple[int, int], bytes] = {}
+        self._find_cache: dict[str, FileEntry] = {}
+
     def close(self) -> None:
         self.stream.close()
 
     def read_at(self, sector: int, offset: int, size: int) -> bytes:
         self.stream.seek(self.base + sector * SECTOR + offset)
         return self.stream.read(size)
+
+    def _dir_table(self, sector: int, size: int) -> bytes:
+        key = (sector, size)
+        table = self._dir_tables.get(key)
+        if table is None:
+            table = self.read_at(sector, 0, size)
+            self._dir_tables[key] = table
+        return table
 
     def _directory(self, sector: int, size: int, prefix: str) -> Iterator[FileEntry]:
         if size == 0:
@@ -97,12 +108,83 @@ class XIso:
     def files(self) -> Iterator[FileEntry]:
         yield from self._directory(self.root_sector, self.root_size, "")
 
+    def _lookup_in_dir(self, sector: int, size: int, prefix: str, part_lower: str) -> FileEntry | None:
+        """Find one child named `part_lower` (case-insensitive) inside one XDVDFS directory.
+        Walks the directory's binary search tree (ASCII uppercase order) in O(depth), falling
+        back to a scan of that single directory table if a non-standard image ordered it differently."""
+        if size == 0:
+            return None
+        table = self._dir_table(sector, size)
+        target_upper = part_lower.encode("latin-1").upper()
+        offset = 0
+        seen: set[int] = set()
+        while offset + 14 <= len(table) and offset not in seen:
+            seen.add(offset)
+            left, right, entry_sector, entry_size, attributes, name_length = struct.unpack_from(
+                "<HHIIBB", table, offset
+            )
+            if left == 0xFFFF and right == 0xFFFF:
+                break
+            raw_name = table[offset + 14 : offset + 14 + name_length]
+            node_upper = raw_name.upper()
+            if target_upper == node_upper:
+                name = raw_name.decode("latin-1")
+                if name.lower() == part_lower:
+                    return FileEntry(prefix + name, entry_sector, entry_size, attributes)
+                break
+            child = left if target_upper < node_upper else right
+            if not child:
+                break
+            offset = child * 4
+        # Fallback within this single directory table (e.g. non-standard lowercase-ordered XISO
+        # or non-ASCII latin-1 case folding).
+        pending, visited = [0], set()
+        while pending:
+            offset = pending.pop()
+            if offset in visited or offset + 14 > len(table):
+                continue
+            visited.add(offset)
+            left, right, entry_sector, entry_size, attributes, name_length = struct.unpack_from(
+                "<HHIIBB", table, offset
+            )
+            if left == 0xFFFF and right == 0xFFFF:
+                continue
+            name = table[offset + 14 : offset + 14 + name_length].decode("latin-1")
+            if name.lower() == part_lower:
+                return FileEntry(prefix + name, entry_sector, entry_size, attributes)
+            if left:
+                pending.append(left * 4)
+            if right:
+                pending.append(right * 4)
+        return None
+
     def find(self, path: str) -> FileEntry:
         wanted = path.replace("\\", "/").lower()
-        for entry in self.files():
-            if entry.path.lower() == wanted:
-                return entry
-        raise KeyError(path)
+        hit = self._find_cache.get(wanted)
+        if hit is not None:
+            return hit
+        parts = wanted.split("/")
+        if not wanted or any(not p for p in parts):
+            raise KeyError(path)
+        sector, size, prefix = self.root_sector, self.root_size, ""
+        built = ""
+        entry: FileEntry | None = None
+        for i, part in enumerate(parts):
+            built = f"{built}/{part}" if built else part
+            cached = self._find_cache.get(built)
+            if cached is not None:
+                entry = cached
+            else:
+                entry = self._lookup_in_dir(sector, size, prefix, part)
+                if entry is None:
+                    raise KeyError(path)
+                self._find_cache[built] = entry
+            if i < len(parts) - 1:
+                if not entry.is_dir:
+                    raise KeyError(path)
+                sector, size, prefix = entry.sector, entry.size, entry.path + "/"
+        assert entry is not None
+        return entry
 
     def read(self, entry: FileEntry, offset: int = 0, size: int | None = None) -> bytes:
         # Clamped: past the end, stream.read(-1) would return the rest of the image

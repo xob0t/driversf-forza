@@ -264,19 +264,70 @@ def _compute_uv0_uv1(
     return uv0_arr, uv1_arr
 
 
-def _sub_tris_and_keys(sub, sub_tris: dict[int, list] | None):
+def _filter_only_ks(tris_idx, k_arr, only_ks, *, full_range: bool):
+    """Filter `(tris_idx, k_arr)` to triangle indices in `only_ks`, preserving original order."""
+    import numpy as np
+
+    if isinstance(only_ks, np.ndarray):
+        ok_arr = only_ks.astype(np.int64, copy=False)
+    else:
+        if not only_ks:
+            return None, None
+        ok_arr = np.fromiter(only_ks, dtype=np.int64, count=len(only_ks))
+    if not len(ok_arr):
+        return None, None
+    if full_range:
+        n_t = len(tris_idx)
+        if len(ok_arr) > 1 and not bool((ok_arr[1:] > ok_arr[:-1]).all()):
+            ok_arr = np.unique(ok_arr)
+        if int(ok_arr[0]) < 0 or int(ok_arr[-1]) >= n_t:
+            ok_arr = ok_arr[(ok_arr >= 0) & (ok_arr < n_t)]
+            if not len(ok_arr):
+                return None, None
+        return tris_idx[ok_arr], ok_arr
+    if (len(k_arr) <= 1 or bool((k_arr[1:] > k_arr[:-1]).all())) and (
+        len(ok_arr) <= 1 or bool((ok_arr[1:] > ok_arr[:-1]).all())
+    ):
+        pos = np.searchsorted(k_arr, ok_arr)
+        valid = pos < len(k_arr)
+        if valid.any():
+            p_v = pos[valid]
+            hit = k_arr[p_v] == ok_arr[valid]
+            if hit.any():
+                sel = p_v[hit]
+                return tris_idx[sel], k_arr[sel]
+        return None, None
+    mask = np.isin(k_arr, ok_arr)
+    if not mask.any():
+        return None, None
+    return tris_idx[mask], k_arr[mask]
+
+
+def _sub_tris_and_keys(sub, sub_tris: dict[int, object] | None, only_ks=None):
     import numpy as np
 
     if sub_tris is not None:
         tri_pairs = sub_tris.get(id(sub))
-        if not tri_pairs:
+        if tri_pairs is None:
             return None, None
-        n_t = len(tri_pairs)
-        k_arr = np.fromiter((p[0] for p in tri_pairs), dtype=np.int64, count=n_t)
-        return np.array([p[1] for p in tri_pairs], dtype=np.int32).reshape(n_t, 3), k_arr
+        if isinstance(tri_pairs, tuple) and len(tri_pairs) == 2 and hasattr(tri_pairs[0], "dtype"):
+            k_arr, tris_idx = tri_pairs
+            if not len(k_arr):
+                return None, None
+        else:
+            if not tri_pairs:
+                return None, None
+            n_t = len(tri_pairs)
+            k_arr = np.fromiter((p[0] for p in tri_pairs), dtype=np.int64, count=n_t)
+            tris_idx = np.array([p[1] for p in tri_pairs], dtype=np.int32).reshape(n_t, 3)
+        if only_ks is not None:
+            return _filter_only_ks(tris_idx, k_arr, only_ks, full_range=False)
+        return tris_idx, k_arr
     tris_idx = sub.tri_array()
     if not len(tris_idx):
         return None, None
+    if only_ks is not None:
+        return _filter_only_ks(tris_idx, None, only_ks, full_range=True)
     return tris_idx, np.arange(len(tris_idx), dtype=np.int64)
 
 
@@ -406,8 +457,10 @@ def _try_add_material_fast(
     cur_verts = 0
     tangent_angles = []
 
-    for section, sub in items:
-        tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris)
+    for item in items:
+        section, sub = item[0], item[1]
+        only_ks = item[2] if len(item) > 2 else None
+        tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris, only_ks)
         if tris_idx is None:
             continue
         pool = section.vertices_for(sub)
@@ -600,24 +653,24 @@ def add_geometry(
                 material = shared.get(ROLE_OF[material], material) if material in ROLE_OF else material
             if material is None:
                 continue
-            by_target = (
-                tri_mat_fn(
-                    section,
-                    sub,
-                    material,
-                    lamps,
-                    [k for k, _ in sub_tris.get(id(sub), ())] if sub_tris is not None else None,
-                )
-                if tri_mat_fn is not None
-                else None
-            )
+            if tri_mat_fn is not None:
+                sub_sel = sub_tris.get(id(sub)) if sub_tris is not None else None
+                if isinstance(sub_sel, tuple) and len(sub_sel) == 2 and hasattr(sub_sel[0], "dtype"):
+                    sub_ks_arg = sub_sel[0]
+                elif sub_sel is not None:
+                    sub_ks_arg = [k for k, _ in sub_sel]
+                else:
+                    sub_ks_arg = None
+                by_target = tri_mat_fn(section, sub, material, lamps, sub_ks_arg)
+            else:
+                by_target = None
             if by_target:
                 if len(by_target) == 1:
                     only_target = next(iter(by_target))
                     batches[-1].setdefault(only_target, []).append((section, sub, None))
                 else:
                     for target, ks in by_target.items():
-                        batches[-1].setdefault(target, []).append((section, sub, frozenset(ks)))
+                        batches[-1].setdefault(target, []).append((section, sub, ks))
             else:
                 batches[-1].setdefault(material, []).append((section, sub, None))
     # Exterior/full glass: each window mapped by its own shape onto its panel
@@ -656,12 +709,12 @@ def add_geometry(
             is_paint = material in paint_mats
             is_trim = material in trim_mats
             is_chrome = material in chrome_mats
-            if not wheel and not is_glass and keep is None and all(ok is None for _, _, ok in items):
+            if not wheel and not is_glass and keep is None:
                 fast_added = _try_add_material_fast(
                     builder,
                     material,
                     stride,
-                    [(s, u) for s, u, _ in items],
+                    items,
                     place,
                     merge=merge,
                     textured=textured,
@@ -716,10 +769,21 @@ def add_geometry(
             for section, sub, only_ks in items:
                 if sub_tris is not None:
                     tri_pairs = sub_tris.get(id(sub))
-                    if not tri_pairs:
+                    if tri_pairs is None:
+                        continue
+                    if isinstance(tri_pairs, tuple) and len(tri_pairs) == 2 and hasattr(tri_pairs[0], "dtype"):
+                        if not len(tri_pairs[0]):
+                            continue
+                        tri_pairs = list(zip(tri_pairs[0].tolist(), tri_pairs[1].tolist(), strict=True))
+                    elif not tri_pairs:
                         continue
                 else:
                     tri_pairs = None
+                only_ks_set = (
+                    frozenset(only_ks.tolist())
+                    if hasattr(only_ks, "tolist")
+                    else (frozenset(only_ks) if only_ks is not None and not isinstance(only_ks, (set, frozenset)) else only_ks)
+                )
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)
                 angles = None
@@ -762,7 +826,7 @@ def add_geometry(
                     route.origin if route else None,
                 )
                 for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
-                    if only_ks is not None and k not in only_ks:
+                    if only_ks_set is not None and k not in only_ks_set:
                         continue
                     if keep is not None and not keep(section, sub, k, tri):
                         continue  # damage.DamagePlan: another panel's triangle

@@ -500,20 +500,54 @@ class Dash:
 
     def local_matrix(self, v: dict) -> np.ndarray:
         """Row-vector 4x4: v' = ((v - pivot) * S) * R + position (confirmed on the S2000 tach cover)."""
-        piv = np.array([v.get("pivot.x", 0.0), v.get("pivot.y", 0.0), v.get("pivot.z", 0.0)])
-        sc = np.array([v.get("scale.x", 1.0), v.get("scale.y", 1.0), v.get("scale.z", 1.0)])
-        rx, ry, rz = v.get("rotation.x", 0.0), v.get("rotation.y", 0.0), v.get("rotation.z", 0.0)
-        pos = np.array([v.get("position.x", 0.0), v.get("position.y", 0.0), v.get("position.z", 0.0)])
-        T0 = np.eye(4)
-        T0[3, :3] = -piv
-        S = np.diag([*sc, 1.0])
-        cx, sx, cy, sy, cz, sz = math.cos(rx), math.sin(rx), math.cos(ry), math.sin(ry), math.cos(rz), math.sin(rz)
-        Rx = np.array([[1, 0, 0, 0], [0, cx, sx, 0], [0, -sx, cx, 0], [0, 0, 0, 1]])
-        Ry = np.array([[cy, 0, -sy, 0], [0, 1, 0, 0], [sy, 0, cy, 0], [0, 0, 0, 1]])
-        Rz = np.array([[cz, sz, 0, 0], [-sz, cz, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
-        T1 = np.eye(4)
-        T1[3, :3] = pos
-        return T0 @ S @ Rx @ Ry @ Rz @ T1
+        px = v.get("pivot.x", 0.0)
+        py = v.get("pivot.y", 0.0)
+        pz = v.get("pivot.z", 0.0)
+        sx = v.get("scale.x", 1.0)
+        sy = v.get("scale.y", 1.0)
+        sz = v.get("scale.z", 1.0)
+        rx = v.get("rotation.x", 0.0)
+        ry = v.get("rotation.y", 0.0)
+        rz = v.get("rotation.z", 0.0)
+        tx = v.get("position.x", 0.0)
+        ty = v.get("position.y", 0.0)
+        tz = v.get("position.z", 0.0)
+        if rx == 0.0 and ry == 0.0 and rz == 0.0:
+            return np.array(
+                (
+                    (sx, 0.0, 0.0, 0.0),
+                    (0.0, sy, 0.0, 0.0),
+                    (0.0, 0.0, sz, 0.0),
+                    (-px * sx + tx, -py * sy + ty, -pz * sz + tz, 1.0),
+                ),
+                dtype=np.float64,
+            )
+        cx, snx = math.cos(rx), math.sin(rx)
+        cy, sny = math.cos(ry), math.sin(ry)
+        cz, snz = math.cos(rz), math.sin(rz)
+        m00 = sx * (cy * cz)
+        m01 = sx * (cy * snz)
+        m02 = sx * (-sny)
+        m10 = sy * (snx * sny * cz - cx * snz)
+        m11 = sy * (snx * sny * snz + cx * cz)
+        m12 = sy * (snx * cy)
+        m20 = sz * (cx * sny * cz + snx * snz)
+        m21 = sz * (cx * sny * snz - snx * cz)
+        m22 = sz * (cx * cy)
+        return np.array(
+            (
+                (m00, m01, m02, 0.0),
+                (m10, m11, m12, 0.0),
+                (m20, m21, m22, 0.0),
+                (
+                    -px * m00 - py * m10 - pz * m20 + tx,
+                    -px * m01 - py * m11 - pz * m21 + ty,
+                    -px * m02 - py * m12 - pz * m22 + tz,
+                    1.0,
+                ),
+            ),
+            dtype=np.float64,
+        )
 
     # -- drawing list
     def drawables(self, *, opaque=()):
@@ -819,21 +853,34 @@ class Canvas:
     def _quad_box(self, m):
         A = m[:2, :2]  # local (x, y) -> world (x, y) rows
         t = m[3, :2]
-        corners = np.array([[-50, -50], [50, -50], [50, 50], [-50, 50]], float) @ A + t
-        px = np.array([self.to_px(x, y) for x, y in corners])
-        x0, y0 = np.floor(px.min(0)).astype(int)
-        x1, y1 = np.ceil(px.max(0)).astype(int)
-        x0, y0 = max(x0, 0), max(y0, 0)
-        x1, y1 = min(x1, self.W), min(y1, self.H)
+        a00, a01 = float(A[0, 0]), float(A[0, 1])
+        a10, a11 = float(A[1, 0]), float(A[1, 1])
+        det = a00 * a11 - a01 * a10
+        if abs(det) < 1e-9:
+            return None
+        tx, ty = float(t[0]), float(t[1])
+        hx0, hx1 = 50.0 * a00, 50.0 * a10
+        hy0, hy1 = 50.0 * a01, 50.0 * a11
+        wx0 = -hx0 - hx1 + tx
+        wx1 = hx0 - hx1 + tx
+        wx2 = hx0 + hx1 + tx
+        wx3 = -hx0 + hx1 + tx
+        wy0 = -hy0 - hy1 + ty
+        wy1 = hy0 - hy1 + ty
+        wy2 = hy0 + hy1 + ty
+        wy3 = -hy0 + hy1 + ty
+        sc, ox, oy = self.scale, self.ox, self.oy
+        hw, hh = PRES_W * 0.5, PRES_H * 0.5
+        x0 = max(math.floor((min(wx0, wx1, wx2, wx3) + hw) * sc - ox), 0)
+        x1 = min(math.ceil((max(wx0, wx1, wx2, wx3) + hw) * sc - ox), self.W)
+        y0 = max(math.floor((hh - max(wy0, wy1, wy2, wy3)) * sc - oy), 0)
+        y1 = min(math.ceil((hh - min(wy0, wy1, wy2, wy3)) * sc - oy), self.H)
         if x1 <= x0 or y1 <= y0:
             return None
         if self.clip is not None:
             cx0, cx1, cy0, cy1 = self.clip
             if x1 <= cx0 or x0 >= cx1 or y1 <= cy0 or y0 >= cy1:
                 return None
-        det = float(A[0, 0] * A[1, 1] - A[0, 1] * A[1, 0])
-        if abs(det) < 1e-9:
-            return None
         return x0, x1, y0, y1, det, A, t
 
     def _draw_quad(self, m, colour, op, tex) -> None:
@@ -911,15 +958,21 @@ class Canvas:
 
     def _quad_layer_box(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex):
         """(y0, x0, rgb, a) for blend over [x0:x1, y0:y1], or ("empty",)."""
-        Ai = np.linalg.inv(mat)
-        wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
-        wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
         col = np.array(colour, np.float32)
         op_a = np.float32(col[3] * op)
-        if Ai[0, 1] == 0.0 and Ai[1, 0] == 0.0:
+        if op_a == 0.0:
+            return ("empty",)
+        a00, a01 = float(mat[0, 0]), float(mat[0, 1])
+        a10, a11 = float(mat[1, 0]), float(mat[1, 1])
+        inv_det = 1.0 / (a00 * a11 - a01 * a10)
+        i00, i01 = a11 * inv_det, -a01 * inv_det
+        i10, i11 = -a10 * inv_det, a00 * inv_det
+        wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
+        wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
+        if i01 == 0.0 and i10 == 0.0:
             # Axis-aligned quad: u depends only on x and v only on y (separable bilinear).
-            u_1d = (wx_1d * Ai[0, 0] + 50.0) / 100.0
-            v_1d = (wy_1d * Ai[1, 1] + 50.0) / 100.0
+            u_1d = (wx_1d * i00 + 50.0) / 100.0
+            v_1d = (wy_1d * i11 + 50.0) / 100.0
             ix = np.flatnonzero((u_1d >= 0.0) & (u_1d <= 1.0))
             iy = np.flatnonzero((v_1d >= 0.0) & (v_1d <= 1.0))
             if not len(ix) or not len(iy):
@@ -931,10 +984,11 @@ class Canvas:
             v_f = v_1d[iy0:iy1].astype(np.float32)
             if tex is not None:
                 s = _tex_sample_sep(tex, u_f, v_f)
-                a = s[..., 3] * op_a
-                ry = np.flatnonzero(a.any(axis=1))
-                if not len(ry):
+                a = s[..., 3] if op_a == np.float32(1.0) else (s[..., 3] * op_a)
+                row_any = a.any(axis=1)
+                if not row_any.any():
                     return ("empty",)
+                ry = np.flatnonzero(row_any)
                 rx = np.flatnonzero(a.any(axis=0))
                 cy0, cy1 = int(ry[0]), int(ry[-1]) + 1
                 cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
@@ -944,14 +998,12 @@ class Canvas:
                 ny0 += cy0
                 nx0 += cx0
                 return ny0, nx0, rgb, a
-            if op_a == 0.0:
-                return ("empty",)
             h, w = len(v_f), len(u_f)
             rgb = np.broadcast_to(col[:3] * op_a, (h, w, 3))
             a = np.broadcast_to(op_a, (h, w))
             return ny0, nx0, rgb, a
-        u = ((wx_1d[None, :] * Ai[0, 0] + wy_1d[:, None] * Ai[1, 0]) + 50.0) / 100.0
-        vm = ((wx_1d[None, :] * Ai[0, 1] + wy_1d[:, None] * Ai[1, 1]) + 50.0) / 100.0
+        u = ((wx_1d[None, :] * i00 + wy_1d[:, None] * i10) + 50.0) / 100.0
+        vm = ((wx_1d[None, :] * i01 + wy_1d[:, None] * i11) + 50.0) / 100.0
         inside = (u >= 0.0) & (u <= 1.0) & (vm >= 0.0) & (vm <= 1.0)
         if not inside.any():
             return ("empty",)

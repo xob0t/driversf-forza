@@ -362,6 +362,28 @@ class DisplayPatch:
         xo, xs, yo, ys = self.transform
         return ((uv[0] * xs + xo) * RT_W, (uv[1] * ys + yo) * RT_H)
 
+    def _tri_meta(self) -> list:
+        cached = self.__dict__.get("_cached_tri_meta")
+        if cached is not None and cached[0] == len(self.uv0):
+            return cached[1]
+        xo, xs, yo, ys = self.transform
+        out = []
+        for k, tri in enumerate(self.uv0):
+            ax, ay = (tri[0][0] * xs + xo) * RT_W, (tri[0][1] * ys + yo) * RT_H
+            bx, by = (tri[1][0] * xs + xo) * RT_W, (tri[1][1] * ys + yo) * RT_H
+            cx, cy = (tri[2][0] * xs + xo) * RT_W, (tri[2][1] * ys + yo) * RT_H
+            d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+            if abs(d) < 1e-12:
+                continue
+            edge = max(math.dist((ax, ay), (bx, by)), math.dist((bx, by), (cx, cy)), math.dist((cx, cy), (ax, ay)))
+            xlo = min(ax, bx, cx)
+            xhi = max(ax, bx, cx)
+            ylo = min(ay, by, cy)
+            yhi = max(ay, by, cy)
+            out.append((k, ax, ay, bx, by, cx, cy, d, edge / abs(d), xlo, xhi, ylo, yhi))
+        self._cached_tri_meta = (len(self.uv0), out)
+        return out
+
     def window(self) -> tuple:
         """(x0, x1, y0, y1) render-target pixels the triangles show."""
         pts = [self.rt(uv) for tri in self.uv0 for uv in tri]
@@ -371,25 +393,25 @@ class DisplayPatch:
         """The Forza-space point showing render-target pixel (x, y): barycentric in the
         frontmost triangle holding it (else the nearest, extrapolated), `lift` towards the eye."""
         best, best_d, best_z = None, None, None
-        for k, tri in enumerate(self.uv0):
-            (ax, ay), (bx, by), (cx, cy) = (self.rt(uv) for uv in tri)
-            d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-            if abs(d) < 1e-12:
-                continue
+        points = self.points
+        te0, te1, te2 = self.towards_eye
+        for k, ax, ay, bx, by, cx, cy, d, _, _, _, _, _ in self._tri_meta():
             l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
             l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
             l3 = 1 - l1 - l2
             miss = -min(l1, l2, l3, 0.0)
             if miss == 0.0:
-                pts = self.points[k]
-                out = tuple(l1 * pts[0][i] + l2 * pts[1][i] + l3 * pts[2][i] for i in range(3))
-                z_eye = sum(out[i] * self.towards_eye[i] for i in range(3))
+                p0, p1, p2 = points[k]
+                ox = l1 * p0[0] + l2 * p1[0] + l3 * p2[0]
+                oy = l1 * p0[1] + l2 * p1[1] + l3 * p2[1]
+                oz = l1 * p0[2] + l2 * p1[2] + l3 * p2[2]
+                z_eye = ox * te0 + oy * te1 + oz * te2
                 if best_d != 0.0 or z_eye > best_z:
                     best, best_d, best_z = (k, l1, l2, l3), 0.0, z_eye
             elif best_d is None or miss < best_d:
                 best, best_d = (k, l1, l2, l3), miss
         k, l1, l2, l3 = best
-        p = self.points[k]
+        p = points[k]
         out = tuple(l1 * p[0][i] + l2 * p[1][i] + l3 * p[2][i] for i in range(3))
         return tuple(out[i] + self.towards_eye[i] * lift for i in range(3))
 
@@ -400,20 +422,15 @@ class DisplayPatch:
     def covers(self, x: float, y: float, tolerance: float = 0.5) -> bool:
         """Whether render-target pixel (x, y) lies on one of the display's triangles
         (within `tolerance` pixels), not just inside its window."""
-        for tri in self.uv0:
-            (ax, ay), (bx, by), (cx, cy) = (self.rt(uv) for uv in tri)
-            d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-            if abs(d) < 1e-12:
+        for _, ax, ay, bx, by, cx, cy, d, e_over_d, xlo, xhi, ylo, yhi in self._tri_meta():
+            if x < xlo - tolerance or x > xhi + tolerance or y < ylo - tolerance or y > yhi + tolerance:
                 continue
-            ls = (
-                ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d,
-                ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d,
-            )
-            ls = (*ls, 1 - ls[0] - ls[1])
+            l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
+            l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
+            l3 = 1 - l1 - l2
             # barycentric slack worth `tolerance` pixels along the triangle's shortest height
-            edge = max(math.dist((ax, ay), (bx, by)), math.dist((bx, by), (cx, cy)), math.dist((cx, cy), (ax, ay)))
-            slack = tolerance * edge / abs(d)
-            if min(ls) >= -slack:
+            slack = tolerance * e_over_d
+            if l1 >= -slack and l2 >= -slack and l3 >= -slack:
                 return True
         return False
 
@@ -1515,10 +1532,15 @@ def _split_by_convex(
 
 
 def _point_in_tris_2d(x: float, y: float, tris_2d: list) -> bool:
-    for (ax, ay), (bx, by), (cx, cy), d in tris_2d:
+    for item in tris_2d:
+        (ax, ay), (bx, by), (cx, cy), d = item[:4]
+        if len(item) > 4:
+            xlo, xhi, ylo, yhi = item[4]
+            if x < xlo or x > xhi or y < ylo or y > yhi:
+                continue
         l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
         l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
-        if min(l1, l2, 1.0 - l1 - l2) >= -1e-6:
+        if l1 >= -1e-6 and l2 >= -1e-6 and 1.0 - l1 - l2 >= -1e-6:
             return True
     return False
 
@@ -1580,7 +1602,9 @@ def _patch_components(patch: DisplayPatch) -> list[dict]:
             (ax, ay), (bx, by), (cx, cy) = (patch.rt(uv) for uv in patch.uv0[k])
             d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
             if abs(d) > 1e-12:
-                tris_2d.append(((ax, ay), (bx, by), (cx, cy), d))
+                pad = 1e-3 * max(abs(bx - ax), abs(cx - ax), abs(by - ay), abs(cy - ay), 1.0)
+                bbox = (min(ax, bx, cx) - pad, max(ax, bx, cx) + pad, min(ay, by, cy) - pad, max(ay, by, cy) + pad)
+                tris_2d.append(((ax, ay), (bx, by), (cx, cy), d, bbox))
         comps.append(
             {
                 "tris": comp,
@@ -1604,6 +1628,7 @@ def _edge_tjunction_hits(
     xs: list[float],
     ys: list[float],
     orig_ids: list[int],
+    y_index: tuple[list[float], list[float], list[int]] | None = None,
 ) -> list[tuple[float, float]]:
     from bisect import bisect_left, bisect_right
 
@@ -1614,22 +1639,41 @@ def _edge_tjunction_hits(
     seg = math.sqrt(seg2)
     xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
     ylo, yhi = (ay, by) if ay <= by else (by, ay)
-    lo_i = bisect_left(xs, xlo - 1e-6)
-    hi_i = bisect_right(xs, xhi + 1e-6)
-    if lo_i >= hi_i:
-        return []
-    ylo_t, yhi_t = ylo - 1e-6, yhi + 1e-6
-    hits = []
-    for k in range(lo_i, hi_i):
-        cy = ys[k]
-        if cy < ylo_t or cy > yhi_t:
-            continue
-        cx = xs[k]
-        if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
-            continue
-        t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
-        if 1e-5 < t < 1.0 - 1e-5:
-            hits.append((t, orig_ids[k], cx, cy))
+    if y_index is not None and abs(dy) < abs(dx):
+        ys_y, xs_y, orig_y = y_index
+        lo_i = bisect_left(ys_y, ylo - 1e-6)
+        hi_i = bisect_right(ys_y, yhi + 1e-6)
+        if lo_i >= hi_i:
+            return []
+        xlo_t, xhi_t = xlo - 1e-6, xhi + 1e-6
+        hits = []
+        for k in range(lo_i, hi_i):
+            cx = xs_y[k]
+            if cx < xlo_t or cx > xhi_t:
+                continue
+            cy = ys_y[k]
+            if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
+                continue
+            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+            if 1e-5 < t < 1.0 - 1e-5:
+                hits.append((t, orig_y[k], cx, cy))
+    else:
+        lo_i = bisect_left(xs, xlo - 1e-6)
+        hi_i = bisect_right(xs, xhi + 1e-6)
+        if lo_i >= hi_i:
+            return []
+        ylo_t, yhi_t = ylo - 1e-6, yhi + 1e-6
+        hits = []
+        for k in range(lo_i, hi_i):
+            cy = ys[k]
+            if cy < ylo_t or cy > yhi_t:
+                continue
+            cx = xs[k]
+            if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
+                continue
+            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+            if 1e-5 < t < 1.0 - 1e-5:
+                hits.append((t, orig_ids[k], cx, cy))
     if len(hits) > 1:
         hits.sort()
     return [(cx, cy) for _, _, cx, cy in hits]
@@ -1648,12 +1692,14 @@ def _insert_tjunctions(piece_list: list) -> list:
                 pts_all.append((x, y))
     if not pts_all:
         return piece_list
-    # Sort unique points by x once so each edge queries only its [xlo - 1e-6, xhi + 1e-6] slice.
+    # Sort unique points by x and by y once so vertical/horizontal edges both slice tightly.
     # Keep original index for identical tie-breaking on equal projection parameter t.
-    indexed = sorted(((x, y, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
-    xs = [item[0] for item in indexed]
-    ys = [item[1] for item in indexed]
-    orig_ids = [item[2] for item in indexed]
+    indexed_x = sorted(((x, y, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
+    xs = [item[0] for item in indexed_x]
+    ys = [item[1] for item in indexed_x]
+    orig_ids = [item[2] for item in indexed_x]
+    indexed_y = sorted(((y, x, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
+    y_index = ([item[0] for item in indexed_y], [item[1] for item in indexed_y], [item[2] for item in indexed_y])
     out_list = []
     for poly, meta in piece_list:
         new_poly = []
@@ -1662,7 +1708,7 @@ def _insert_tjunctions(piece_list: list) -> list:
             ax, ay = poly[i]
             bx, by = poly[(i + 1) % n]
             new_poly.append((ax, ay))
-            hits = _edge_tjunction_hits(ax, ay, bx, by, xs, ys, orig_ids)
+            hits = _edge_tjunction_hits(ax, ay, bx, by, xs, ys, orig_ids, y_index)
             if hits:
                 new_poly.extend(hits)
         out_list.append((new_poly, meta))

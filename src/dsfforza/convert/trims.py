@@ -31,16 +31,34 @@ TECHNIQUES = RGB | CONSTANT.keys() | SHARED.keys()
 REFLECTIVE = CARBON | {"misc", "frame", "black_glass", "bottom", "undercarriage"}
 
 
+_DEFAULTS_CACHE: dict[tuple[str, int, int], dict] = {}
+_NORMAL_MAP_CACHE: dict[tuple[str, int, int], bytes] = {}
+_NORMAL_MAP_KEEP = 8
+
+
 @lru_cache(maxsize=2)
 def _defaults(contents):
     return fm.parse_shader_settings(contents, colours=True)
 
 
+def _defaults_from_path(path):
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _DEFAULTS_CACHE.get(key)
+    if hit is None:
+        hit = _defaults(path.read_text(encoding="latin1"))
+        if len(_DEFAULTS_CACHE) >= 8:
+            del _DEFAULTS_CACHE[next(iter(_DEFAULTS_CACHE))]
+        _DEFAULTS_CACHE[key] = hit
+    return hit
+
+
 def settings(folder):
     root = folder.parent / FOLDER
-    if not (root / DEFAULTS).is_file():
+    defaults_path = root / DEFAULTS
+    if not defaults_path.is_file():
         return {}
-    defaults = _defaults((root / DEFAULTS).read_text(encoding="latin1"))
+    defaults = _defaults_from_path(defaults_path)
     own = fm.shader_settings(folder, colours=True)
     return {
         t: defaults[t] | own.get(t, {})
@@ -110,9 +128,7 @@ def transform(uv, family, scale):
     return tuple(origin)
 
 
-def normal_image(path):
-    """Xenos DXN, two BC4 planes. Keep X in alpha and Y in green in DSF BC3."""
-    blocks, w, h, fmt = xds.untile(path.read_bytes())
+def _normal_image_from_blocks(blocks, w: int, h: int, fmt: bytes, path):
     if fmt != b"ATI2":
         raise ValueError(f"{path}: expected DXN")
     data = np.frombuffer(blocks, np.uint8).reshape(-1, 16)
@@ -123,16 +139,31 @@ def normal_image(path):
     return out
 
 
+def normal_image(path):
+    """Xenos DXN, two BC4 planes. Keep X in alpha and Y in green in DSF BC3."""
+    blocks, w, h, fmt = xds.untile(path.read_bytes())
+    return _normal_image_from_blocks(blocks, w, h, fmt, path)
+
+
 def normal_map(path):
-    image = normal_image(path)
-    h, w = image.shape[:2]
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _NORMAL_MAP_CACHE.get(key)
+    if hit is not None:
+        _NORMAL_MAP_CACHE[key] = _NORMAL_MAP_CACHE.pop(key)
+        return hit
+    blocks, w, h, fmt = xds.untile(path.read_bytes())
+    image = _normal_image_from_blocks(blocks, w, h, fmt, path)
     blob = bytearray(dds.dds_file(image.tobytes(), w, h))
     # The first BC4 plane is already a complete DXT5 alpha block.
-    blocks = xds.untile(path.read_bytes())[0]
     np.frombuffer(blob, np.uint8, w * h, 128).reshape(-1, 16)[:, :8] = np.frombuffer(blocks, np.uint8).reshape(-1, 16)[
         :, :8
     ]
-    return bytes(blob)
+    out = bytes(blob)
+    _NORMAL_MAP_CACHE[key] = out
+    while len(_NORMAL_MAP_CACHE) > _NORMAL_MAP_KEEP:
+        del _NORMAL_MAP_CACHE[next(iter(_NORMAL_MAP_CACHE))]
+    return out
 
 
 def angles(pool, indices):

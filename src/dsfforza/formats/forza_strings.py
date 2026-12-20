@@ -32,6 +32,33 @@ from dsfforza import REPO
 
 STRING_FILES = ("Data_Car.str", "List_CarMake.str", "List_FamilyModel.str")
 STRING_ZIP = "Media/StringTables/EN.zip"  # on FH1's disc and FM4's disc 1 (any case)
+_PARSED_STR_FILES: dict[tuple[str, int, int], tuple[int, dict[int, tuple[str, str]]]] = {}
+_PARSED_STR_FILES_MAX = 64
+
+
+def _table_entry(name: str, data: bytes) -> tuple[int, dict[int, tuple[str, str]]]:
+    table = parse(data)
+    stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    # Pick the hash version that reproduces the first id's hash.
+    version = 1
+    for h, (sid, _) in table.items():
+        if sid:
+            version = 1 if str_hash(sid, 1) == h else 0
+            break
+    return str_hash(stem, version), table
+
+
+def _read_cached_str(path: Path, name: str) -> tuple[int, dict[int, tuple[str, str]]]:
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    hit = _PARSED_STR_FILES.get(key)
+    if hit is not None:
+        return hit
+    entry = _table_entry(name, path.read_bytes())
+    if len(_PARSED_STR_FILES) >= _PARSED_STR_FILES_MAX:
+        _PARSED_STR_FILES.clear()
+    _PARSED_STR_FILES[key] = entry
+    return entry
 
 
 def str_hash(text: str, version: int = 1, bits: int = 16) -> int:
@@ -88,7 +115,8 @@ class Strings:
         for name in STRING_FILES:
             path = folder / name
             if path.exists():
-                self.add(name, path.read_bytes())
+                th, table = _read_cached_str(path, name)
+                self.tables[th] = table
 
     @classmethod
     def of(cls, files: dict[str, bytes]) -> Strings:
@@ -102,15 +130,8 @@ class Strings:
 
     def add(self, name: str, data: bytes) -> None:
         """Table `name` ("Data_Car.str") from its bytes; replaces a table of that name."""
-        table = parse(data)
-        stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        # Pick the hash version that reproduces the first id's hash.
-        version = 1
-        for h, (sid, _) in table.items():
-            if sid:
-                version = 1 if str_hash(sid, 1) == h else 0
-                break
-        self.tables[str_hash(stem, version)] = table
+        th, table = _table_entry(name, data)
+        self.tables[th] = table
 
     def get(self, ref: str | None) -> str | None:
         if not ref or not str(ref).startswith("_&"):

@@ -611,7 +611,7 @@ def convert(
             if tex_full is not None:
                 from dsfforza.convert import forza_materials as fm
 
-                texel = lights.texel_sampler(fm.AtlasCache(car.folder))
+                texel = lights.texel_sampler(fm.AtlasCache(car.folder, read_only=True))
             fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
             native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
             lamps = lights.LampPlan.build(

@@ -150,7 +150,6 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
         subs.append(s2)
     if chosen_parts:
         chosen = chosen_parts[0] if len(chosen_parts) == 1 else np.concatenate(chosen_parts)
-        new_verts = [pool[i] for i in chosen.tolist()]
         new_arrays = (
             pos[chosen],
             nrm[chosen],
@@ -158,7 +157,19 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
             uv1[chosen],
             ao[chosen] if ao is not None else None,
         )
-        out.lod0_vertices = carbin._VertexPool(new_verts, new_arrays)
+        if isinstance(pool, carbin._VertexPool) and pool._items is None:
+            extra_arr = pool._extra_arr[chosen] if pool._extra_arr is not None else None
+            quats = pool.quaternions[chosen] if pool.quaternions is not None else None
+            out.lod0_vertices = carbin._VertexPool(
+                None,
+                new_arrays,
+                extra_arr=extra_arr,
+                position_step=pool._position_step,
+                quaternions=quats,
+            )
+        else:
+            new_verts = [pool[i] for i in chosen.tolist()]
+            out.lod0_vertices = carbin._VertexPool(new_verts, new_arrays)
     else:
         out.lod0_vertices = []
     out.subsections = subs
