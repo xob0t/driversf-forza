@@ -252,6 +252,7 @@ class LampInfo:
     type: int = 0
     colour: int = 8
     function: str = ""
+    reference_rgb: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -2108,7 +2109,7 @@ def dsf_lamp_rgb(lamps: list[LampInfo] | None, lighting: Lighting) -> np.ndarray
     return np.array(
         [
             lights.VEH_COLOUR_BOOST
-            * np.array(lights.LAMP_COLOUR.get(lp.colour, lights.LAMP_COLOUR[lights.WHITE]))
+            * np.array(lp.reference_rgb or lights.LAMP_COLOUR.get(lp.colour, lights.LAMP_COLOUR[lights.WHITE]))
             * lights.lamp_level(lp.type, lighting.lamps)
             for lp in lamps
         ],

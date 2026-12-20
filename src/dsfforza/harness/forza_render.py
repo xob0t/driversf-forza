@@ -1302,16 +1302,24 @@ def _placement(placement: dict):
 
 def _build_body_lamp_table(out: list, materials: list[cr.Material]) -> tuple[list[np.ndarray], list[cr.LampInfo]]:
     lamp_infos: list[cr.LampInfo] = []
-    lamp_of: dict[tuple[int, int], int] = {}
+    lamp_of = {}
     lamp: list[np.ndarray] = []
     for pos, *_rest, m, _tag, lamp_type in out:
         idx = np.full(len(pos), -1, np.int32)
         if lamp_type is not None and materials[m].emissive:
+            # FH1 slorange is SideLightsOrangeColor * sidelight * alpha.
+            # Keep DSF's switch and level, but a POSITION slot's white/red
+            # palette index loses the source tint (forza-lenses-re.md, #841).
+            spec = materials[m].forza_lamp
+            tint = None
+            if spec is not None and not spec.fm4 and spec.technique == "slorange":
+                tint = spec.glow_color("sidelightsorangecolor")
             for key in {tuple(int(v) for v in row) for row in lamp_type if row[0]}:
-                if key not in lamp_of:
-                    lamp_of[key] = len(lamp_infos)
-                    lamp_infos.append(cr.LampInfo(key[0], key[1]))
-                idx[(lamp_type[:, 0] == key[0]) & (lamp_type[:, 1] == key[1])] = lamp_of[key]
+                slot = (*key, tint)
+                if slot not in lamp_of:
+                    lamp_of[slot] = len(lamp_infos)
+                    lamp_infos.append(cr.LampInfo(*key, reference_rgb=tint))
+                idx[(lamp_type[:, 0] == key[0]) & (lamp_type[:, 1] == key[1])] = lamp_of[slot]
         lamp.append(idx)
     return lamp, lamp_infos
 
