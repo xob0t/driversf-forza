@@ -207,7 +207,7 @@ def test_caliper_sky():
 def test_caliper_off_axis_ray():
     # For two samples the second phase is half a turn. Its origin and
     # direction must both rotate into the wheel frame.
-    with mock.patch.object(calipers, "_hits", side_effect=lambda _, o, d: np.zeros(len(o), bool)) as hits:
+    with mock.patch.object(calipers, "_hits", side_effect=lambda _, o, _d: np.zeros(len(o), bool)) as hits:
         calipers._sky(np.array([[0.1, 0.15, -0.05]]), np.array([[0.0, 1.0, 0.0]]), [], [], rays=2)
     _, origins, directions = hits.call_args_list[0].args
     _, turned, rays = hits.call_args_list[1].args
