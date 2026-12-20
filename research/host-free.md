@@ -1,32 +1,68 @@
-# Host-free hierarchy: what a port keeps from its host, and a plan to stop
+# Removing dependencies on the host vehicle
 
-Updated: 2026-10-30
+[Host selection](hosts.md) still determines the starting UPVH hierarchy,
+collision shapes and handling base. The converter replaces geometry, adapts
+the hierarchy and normally supplies the paint, cockpit and engine recordings.
+A port can carry the right mesh and still move the wrong panel or run out of
+light entries.
 
-Every port is a clone of one vanilla host, and whatever the converter doesn't
-rebuild stays the host's (`hosts.md`, "What comes from the host"). The body,
-cockpit, wheels, textures, paint, engine sound and stat bars are ours. The
-hierarchy (NONR/UPVH) and the handling base (VO3D) are mostly the host's,
-patched in place and moved around. This note counts that dependency field by
-field, lists the rules the vanilla fleet follows that a generator could rely on,
-and lays out the stages that would replace a per-car host with Forza's own part
-structure on one fixed template. It also covers stage 1's spike, a light table
-generated from the Forza lamps. Evidence levels as in `dngvehicles.md`.
+## Current evidence and next checks
 
-Tools (read-only on both archives; no converter code changed):
+December 2026, build `9e7c2aa0`, before the fixed-wing work in PR #825.
+The 721 ports used 98 distinct hosts. All 721 reported Forza sound with
+these inputs. The bank structure and fallback path still use vanilla data.
+
+1. **Source animation.** Of 714 readable `CarAttribs.xml` files, 65 had
+   animation elements and 54 explicitly marked at least one for use in a
+   race. Seven cars remain unclassified. Those 54 include 31 with wings,
+   16 with headlights and eight with vents, with one wing/vent overlap.
+   Every one of the 54 source ZIPs contains `car_skeleton_lod05.gr2`,
+   `car_animations_lod05.gr2` and `CarAnimationEvents.xml`. Check which
+   vertices each bone moves and in which coordinate space before assigning
+   a panel. A `winga` section alone can also be a fixed upgrade part.
+2. **DSF playback.** Of those 54, 38 inherited no tracks. Only 13 of the 31
+   wing cars used a donor with animated role 124, and only seven of those
+   mapped a section to that role at LOD 1. A matching role alone cannot
+   establish the right motion. Compare `LEX_LFA_10` (speed, host 182),
+   `FER_F40_87` (headlights) and `PAG_Huayra_12` (four flaps). Check
+   DSF's triggers separately from the source poses. See [UPVH](upvh.md),
+   #823 and the descriptor evidence in PR #825.
+3. **Lights.** 79 cars share at least one assigned light ID between groups.
+   68 have no spare entry. The planner reports 59 unassigned fog groups on
+   32 cars. `KEN_T440_12` has 46 groups, beyond the 31 usable IDs even
+   with a generated table. Test sharing, attachment to damage panels and
+   every lamp phase together. See [lamp planning](lights.md).
+4. **Panel tree.** The highest used transform index plus one ranged from
+   14 to 28 on the 54 cars. Check the 32 transform slots, 64 panel indices,
+   parent order and collision offsets together. Keep unresolved marker
+   roles (#394) separate from known steering, seat and exhaust markers.
+   Test both normal motion and forced damage. See [damage](damage.md).
+
+To repeat the counts, read `dngvehicles.json` → `cars` from a batch build.
+Count repeated non-null IDs within each car's `lights.lamps`. Use
+`lights.unlit` for rejected groups, since a group with no area can also
+have a null ID. Read animation tags and attributes case-insensitively from
+each car's cache, accepting `true` or `1` for `inrace`. Check the original
+ZIP for the three files, join `host` to the vanilla UPVH records, and check
+`damage.sections["1"]` for hatch/spoiler assignments. These are static
+counts. Playback and mesh membership require separate checks.
+
+## Repeating the field inventory
+
+Use a small batch that wrote both `batch-report.json` and `dngvehicles.sp`.
+A packages-only build lacks the merged archive that `diff` reads.
 
 ```powershell
-uv run python tools/re/host_free.py rules --json out/hf/rules.json        # vanilla rules, 150 vehicles
-uv run python tools/re/host_free.py diff --build <build dir> --json out/hf/diff.json   # ports vs their hosts
+New-Item -ItemType Directory -Force out/hf
+uv run python tools/re/host_free.py rules --json out/hf/rules.json
+uv run python tools/re/host_free.py diff --build out/batch/b1 --json out/hf/diff.json
 uv run python tools/re/host_free.py inventory --rules out/hf/rules.json --diff out/hf/diff.json
-uv run python tools/re/light_table_spike.py build --out out/spike/after/dngvehicles.sp --car SHE_Series1_99 --car MAZ_Miata_94
-uv run python tools/re/light_table_spike.py check out/spike/after/dngvehicles.sp --id 1
 ```
 
-`diff` compares every port of a `port_batch` build with its host. Records are
-matched by (type, role, occurrence) and table entries through the matched
-records, and each field is counted per port and per entry. The numbers below
-come from the main checkout's master build of 2026-10-30 (`out/build`, 573 cars,
-built before #389, which touched only lamp textures).
+`diff` matches records by type, role and occurrence, then compares the
+corresponding table entries. The vanilla rules below cover 150 vehicles.
+The field tables and original light experiment describe the **October 2026
+baseline** of 573 ports before #389. Keep those counts tied to that build.
 
 ## Rules the vanilla fleet follows (confirmed-static)
 
@@ -244,20 +280,20 @@ or a donor. Handling has no crash risk (VO3D is a sparse override list, and
 missing entries fall back to the engine's defaults), but it decides how the car
 drives, and `handling_dsf` was tuned against host values.
 
-## What the host dependency costs
+## Historical failures by dependency
 
-| Bug | Field it comes from |
-| --- | --- |
-| #146, #261: lamps with no entry left at their end; 5 reverse lamps unlit on 3 cars and 58 fog lamps unlit (master build); 103 cars light several lamps through one shared entry | light count, type-17 records (copied) |
-| #193, #269: mirrors that can't move to an in-order slot; 3 mirrors on 2 cars still under the wrong record | record set, +0x34 / +0x2A numbering (copied) |
-| #318, PR #333: two steering markers on host 132 | record set (markers, copied) |
-| #334: 243 (RUF RT12) excluded as a host by a marker quirk | record set (markers, copied) |
-| #210, #317: collision hull, wheel cylinders | PDL (adjusted from the host's shapes) |
-| #306: scratch maps | UV1 decal layout from the host's field (`damage.md`) |
-| #239, #243: door count matching for hosts | record set (door records) |
-| #273: copied exhaust markers leave stale hinge pops on 3 cars (R8 08, M6 10, F151; lint fails on them in the master build) | tree fields (adjusted by an insert) |
+The October survey tied missing lamp entries to the copied light table
+(#146, #261), mirror placement to record order (#193, #269), and steering
+and exhaust failures to marker records and stale tree fields (#318, #334,
+#273). Collision shapes (#210, #317), decal UVs (#306) and door counts
+(#239, #243) also depended on the donor. Use the current inventory above
+when checking which symptoms remain.
 
-## Design: generating the hierarchy from Forza's parts
+## Proposed hierarchy generator
+
+The design below records hypotheses from the original inventory. A common
+value in the vanilla fleet is a check. Decode the fields and their consumers
+before introducing a conversion rule.
 
 The aim is a hierarchy written from the Forza car's sections against one fixed,
 well-understood template car, rather than a host chosen per car and patched.
@@ -318,7 +354,7 @@ the panel record the lamp's geometry rides (`damage.section_rule`), so a lamp
 breaks with the panel it's drawn on. Without damage panels: the head lamp part of
 its side at the front, the chassis part at the rear, the boot for a centre stop
 lamp (the vanilla majorities). Ids are a permutation (vanilla's run backwards
-per parent; the spike's follow the lamp priority, and the game takes them).
+per parent; the prototype uses lamp priority, unverified in game).
 
 ### Markers
 
@@ -371,8 +407,8 @@ box, as today's host field does, but always from the same well-understood car.
 - MODL parts without records (vanilla's shadow copies of the chassis, parts 7,
   8, 23, 25 on the Desanne), the part box kinds: untraced at runtime.
 - Materials (MACO) and the chassis texture slot, the SSIC category, the VSRT
-  template bank (already), the blind VO3D parameters (stage 4).
-- The animation blob: none. Pick a template without one.
+  template bank (already), the unresolved VO3D parameters.
+- Start with no inherited animation. Add tracks only for verified moving parts.
 
 Candidate: 266 (Desanne). It is the best-documented car in these notes. It has
 every standard role (4 doors, wings, bonnet, boot, both bumpers, head lamp parts,
@@ -381,90 +417,24 @@ or marker quirk. A coupe template (227, 370Z) as a second one for the 2-door
 door layout is worth checking against the generator's needs. With generated
 door records it probably isn't needed.
 
-## Stages
+## Validation before replacing a donor
 
-In the order of the plan. Each stage still runs on today's host clone and swaps
-one area to generated data, so each can be built and tested alone.
+Exercise one part of the hierarchy at a time against the same donor build.
 
-### 1. Light table
+| Change | Failure to check | In-game check |
+| --- | --- | --- |
+| Generated type-17 leaves | Stale indices after edits, light ID overflow or lamps breaking with the wrong panel | `-Lights`, `-Damage -DamagePanels` and `-DamageSide` |
+| Markers and collision | Four exhaust slots, changed PDL size or offsets, unresolved primitive flags | Exhaust, cockpit and chase views, kerb runs and side impacts |
+| Panel tree | Slot order, missing MODL parts, hinge stack and glass attachment | Force doors open, damage each side and run `-GlassLadder` across body classes |
+| Handling base | Loss of driving feel when replacing donor ratios with absolute predictions | Held-out tests on the 48 pairs and the launches and handbrake runs in [handling](handling.md) |
 
-- Removes: the sharing logic in `LampPlan.assign` (`partner`, `pair_entry`,
-  the other-end fallback, `entry_place`, `_best_entry`) and the spare-entry
-  parking in `patch_upvh`, about 150 lines; host picking that weighs light
-  entries (#146's suggestion) won't be needed.
-- Targets (offline result only; the game hasn't run it, see the spike): #146 (the
-  rest: the reverse lamps of the Miata 94, Elise, Series 1,
-  the Express's left reverse lamp, the Boss 429's front indicator, the Grand
-  Sport and SC430 on host 161), the 58 fog lamps left unlit for want of an
-  entry, and 103 cars lighting several lamps through one entry placed at their
-  middle (up to 0.5 m from some of them, `check` below).
-- Crash risks: record indices change, so the rebuild runs last, after every
-  edit that holds record indices (the spike does). Stale tree fields (rewritten
-  from the tree); more than 27 lamps (the spike's cap; the engine's is 31); a lamp record under a panel the
-  damage code moves.
-- VM test: `-Lights` (phases and drives), `-Damage -DamagePanels` (the
-  `forceOpenPanels` walk over the new records), `-DamageSide`, on cars whose
-  lamp count changes most.
+Out-of-order panel indices crashed `forceOpenPanels` in
+`vm2-20261029-030631`. A door with flag +0x0C bit 0 and no part child
+also crashed it on the Devon in `vm1-20261029-024550`. Before trying one
+template across the roster, check exceptional layouts such as side doors,
+convertible roofs, pop-up lamps and extra axles.
 
-### 2. Markers and collision
-
-- First: decompile the marker role switch in `FUN_0088E310` (research only).
-- Removes: `host_cockpit`'s marker search and the two-marker handling, the
-  hinge-at-first-marker host exclusion (#334), exhaust `insert_marker` /
-  `remove_marker` / `set_count`, `_map_collision`, `_scale_collision` and
-  `_floor_collision`.
-- Would close: #334, #273 (no copied markers to renumber), the box-mapped exhaust
-  markers of the 37 cars without a Forza tip (#65), and the
-  host's hull outline for the rest of #210's class.
-- Crash risks: the PDL changes size, so the collision offsets and the header PDL
-  size change; unknown primitive flags; marker counts beyond the engine's arrays
-  (exhaust has 4 slots, no check).
-- VM test: `-Dyno` with the kerb keys (`damage.md`, "Collision hull"),
-  `-DamageSide`, `-Views exhaust`, cockpit and chase views for the steering marker.
-
-### 3. Damage panels
-
-- Removes: `move_subtree`, `_move_in_turn`, `_remount_mirrors`, `_blockers`, the
-  host panel box to Forza panel box mapping of hinges and bodies, door-count
-  matching in `host_select` (#239, #243), `split_rear_wheel` (a generated tree
-  gives rear wheels their own part).
-- Would close: #193, #269 (mirrors placed under their mount), #209-class door cases.
-  The scratch map (#306) moves to the template's UV1, so it would need checking
-  again.
-- Crash risks: the biggest. An out-of-order slot or panel-data index crashed
-  `forceOpenPanels` (run `vm2-20261029-030631`). A door with +0x0C bit 0 and no
-  part child crashed it too (Devon, runs `vm1-20261029-024550` and others).
-  Slots stay within 32 and panel-data indices within 64; every panel record
-  needs its MODL part.
-- VM test: `-Damage -DamagePanels` and `-DamageSide` on every body class (2-door,
-  4-door, van with side doors, convertible), `-GlassLadder` for the glass panels,
-  before and after on the same cars.
-
-### 4. Handling
-
-- Replace the host's VO3D as a base with a fleet base: the 12 constant blind
-  parameters as they are, the rest of the blind ones from the template, and the
-  adjusted ones from the fleet model's absolute prediction (rule A) instead of
-  host x ratio (F, M), where `handling_dsf loo` says that's no worse.
-- Removes: host ranking for handling (`ranked_hosts`, feel donors) once the LOO
-  test passes.
-- No crash risk (sparse overrides, engine defaults behind them); the risk is
-  driving feel. VM test: `-Dyno` launches and the handbrake flick runs of
-  `handling.md` round 4, on the 48 pairs.
-
-### 5. One fixed template
-
-- Every car on the template; `host_select` only picks the sound fallback and
-  the category.
-- Removes the per-host cases: 132/243 markers, the 210/217 head lamp quirks,
-  chassis variants (`chassis_variants.py`), the special-host exclusions, host
-  hub and axle reading (`host_wheels`).
-- Crash risk: everything above at once on 573 cars. Before switching, a roster
-  survey of what each car needs that the template lacks (6-wheel trucks and the
-  bus, pop-up lamps, convertible roofs, side doors), then VM series of about 10
-  cars each (the harness limit) over the whole roster.
-
-## Spike: the light table from Forza lamps
+## Original offline light table experiment
 
 `tools/re/light_table_spike.py` wraps `port_car` at run time. It patches
 `LampPlan.assign`, `LampPlan.patch_upvh` and `forza2dsf.convert` in its own
@@ -478,7 +448,7 @@ light counts, subtree sizes and tree fields.
 
 Cars: the Shelby Series 1 99 (FM4, host 248 Classic 08) and the Mazda Miata 94
 (FH1, host 126 Classic 06). Both had their reverse lamps unlit for want of an
-entry on master. `port_car` with `port_batch`'s default options, spool ids 1 and
+entry in the October baseline. `port_car` with `port_batch`'s default options, spool ids 1 and
 2, the same build with `--normal` as the before.
 
 | | Series 1 before | after | Miata before | after |
