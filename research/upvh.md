@@ -169,7 +169,7 @@ the UID.
 | markers | 0x20 | 0x2CB0 | vec4 position, vec4 quaternion |
 | seats | 0x30 | 0x3030 | really gauges (`cockpit.md`, "Gauges"): vec4 needle pivot, vec4 dial quaternion, u32 gauge id (1 tachometer, 2 speedometer), u32 sweep (degrees per 5000 rpm / per 80 mph), u8 hide flag, 7 zero bytes |
 | mirrors | 0x10 | 0x3090 | vec4 position |
-| anim | 0x14 | 0x30B0 | undecoded; floats like 1/3, 2π, 0.61 |
+| anim | 0x14 | 0x30B0 | size unit only. See "Panel animations" below for descriptors and keys |
 | lights | 0x40 | 0x30B0 | vec4 position, vec4 direction, f32 π, f32 π, u32 id, u32 flags, vec4 junk |
 | LOD links | 0x10 | 0x3470 | u64 interior part UID, u64 exterior part UID, halves swapped, -1 = none |
 | attachments | 0x20 | 0x34F0 | vec4 position, 16 bytes (an exterior part UID, then junk) |
@@ -214,6 +214,7 @@ probably right.
 | 0x20 | i32 | collision model offset from PDL+0x10, or -1 | confirmed-static |
 | 0x26 | i8 | seat index | confirmed-static |
 | 0x27 | i8 | mirror index | confirmed-static |
+| 0x28, 0x29 | i8, u8 | first animation descriptor and count, -1 and 0 if none | confirmed-static |
 | 0x2A | i16 | running number over part and wheel records (wheels share 0): the panel-data index (vertex semantic 9 byte 1, `damage.md`) | confirmed-static |
 | 0x2C | u8, u8 | 1 or 3; 0 or 4 | unknown |
 | 0x30 | i16 | light index | confirmed-static |
@@ -241,6 +242,26 @@ Saloon 15 has 77 records: root, chassis (MODL part 0), 26 parts, 4 wheels
 (all pointing at MODL part 31), 28 markers, 15 lights, 2 seats. MODL parts 7,
 8, 23 and 25 have no record. They are the parts with a shadow (mask 1) LOD,
 apart from 0 and 1.
+
+### Panel animations
+
+**Confirmed-static (#818).** Of 10,959 records in the 150 PC hierarchies,
+10,940 have `ff 00` at +0x28. The other 19 are parts in the 13 hierarchies
+with animation data. Their ranges in record order cover the descriptors
+exactly once. Each vehicle has N descriptors (the sum of +0x29), followed
+by 4N keys. Both are 16 bytes, so the header's count at +0x26 is 4N in
+20-byte units. In particular, the MP4-12C (225) has three pairs of tracks,
+starting at 0, 2 and 4. Its spoiler owns only the last pair.
+
+For descriptor i, the first five little-endian u16s are the kind, 4i, 2,
+4i+2, 2. The two runs of keys are translation and rotation. Each key holds
+three floats and time in seconds. For the CTR3 (240), the two translation
+keys go from zero to (0, 0.18136, -0.08334) m at 0.6 s with no rotation.
+That predicts the whole panel rising 18 cm and going aft 8 cm. Its
+role-124 record 70 links descriptor 0 to transform slot 21, model 23.
+The RT12 (243) also has a role-124 part but no track. Transform and
+damage indices are independent of this range (vertex semantic 9,
+`damage.md`).
 
 ### Chassis variants (confirmed-static; the symptom confirmed-runtime)
 
@@ -643,4 +664,5 @@ crashed.
 2. Light flags (decoded in `lights.md` but b0), attachment kinds (the gauge entry's second u32 is the
    needle sweep: `cockpit.md`, "Gauges"). Steering hinge, role-47 marker and head camera:
    `cockpit.md`.
-3. The animation blob (13 vehicles).
+3. The engine's trigger conditions for the animation kinds and the
+   remaining descriptor bytes (see "Panel animations").

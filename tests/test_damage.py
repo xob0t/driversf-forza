@@ -7,7 +7,10 @@ or Forza files).
 from __future__ import annotations
 
 import struct
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 from dsfforza.convert import damage, forza2dsf
 from dsfforza.formats import carbin, upvh
@@ -312,6 +315,59 @@ def _tree(data: bytes) -> list:
     h = upvh.parse(data)
     par = damage._parents(h)
     return [(r.role, h.records[par[r.index]].role if par[r.index] is not None else None) for r in h.records]
+
+
+class SpoilerAnimation(unittest.TestCase):
+    def setUp(self):
+        # Like the MP4-12C, two other parts share the table with the spoiler.
+        head = bytearray(upvh.HEADER_SIZE)
+        head[:4] = b"AWHF"
+        struct.pack_into("<6I", head, 4, 0, 0, 26, 3, 1, 0)
+        struct.pack_into("<H", head, 0x26, 24)
+        records = bytearray()
+        for i, role in enumerate((0, 0, 124)):
+            rec = bytearray(_record(1, role, 1, i, i, hinge=i))
+            rec[0x28:0x2A] = bytes((2 * i, 2))
+            records.extend(rec)
+        self.data = bytes(head + records) + TAIL * 30
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "carattribs.xml"
+        self.plan = _plan({}, {})
+        self.plan.car = SimpleNamespace(folder=self.path.parent)
+        self.plan.boxes = {}
+        self.plan.report = {}
+
+    def test_fixed_lid_keeps_damage_and_other_tracks(self):
+        self.path.write_text(
+            '<CarAttributes><Animations><Animation triggerName="openwing" rootbone="wing"/>'
+            '<animation rootbone="headlight" inrace="1"/></Animations></CarAttributes>'
+        )
+        out, _ = self.plan.patch_upvh(self.data)
+        expected = bytearray(self.data)
+        at = upvh.HEADER_SIZE + 2 * upvh.RECORD_SIZE + 0x28
+        expected[at : at + 2] = b"\xff\x00"
+        self.assertEqual(out, expected)
+        self.assertEqual(self.plan.patch_upvh(out)[0], out)
+
+    def test_fm4_without_animations_element_is_fixed(self):
+        self.path.write_text("<CarAttributes><General/></CarAttributes>")
+        out, _ = self.plan.patch_upvh(self.data)
+        self.assertEqual(upvh.parse(out).records[-1].raw[0x28:0x2A], b"\xff\x00")
+
+    def test_in_race_wing_keeps_donor_motion(self):
+        for tag, bone, enabled in (("animation", "root_winga_LOD0", "1"), ("Animation", "wing", "true")):
+            with self.subTest(bone=bone):
+                self.path.write_text(
+                    f'<CarAttributes><Animations><{tag} rootbone="{bone}" inrace="{enabled}" '
+                    'triggerName="Off_to_Downforce1"/></Animations></CarAttributes>'
+                )
+                self.assertEqual(self.plan.patch_upvh(self.data)[0], self.data)
+
+    def test_unknown_articulation_keeps_donor_motion(self):
+        self.assertEqual(self.plan.patch_upvh(self.data)[0], self.data)
+        self.path.write_text("<CarAttributes>")
+        self.assertEqual(self.plan.patch_upvh(self.data)[0], self.data)
 
 
 class MirrorMount(unittest.TestCase):
