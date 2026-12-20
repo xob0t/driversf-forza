@@ -1166,10 +1166,10 @@ class TestPackagingOptimizations(unittest.TestCase):
             orig_state_bytes = (m.cars_dir / car_manager.STATE).read_bytes()
             orig_b_id = m.state["cars"]["forza.fh1.B_01"]["id"]
             for op_name, op in (
-                ("save", lambda: m.save()),
-                ("save_state", lambda: m.save_state()),
-                ("seed", lambda: m.seed()),
-                ("uninstall", lambda: m.uninstall()),
+                ("save", m.save),
+                ("save_state", m.save_state),
+                ("seed", m.seed),
+                ("uninstall", m.uninstall),
             ):
                 with (
                     mock.patch.object(car_manager, "archive_ids", return_value={orig_b_id}),
