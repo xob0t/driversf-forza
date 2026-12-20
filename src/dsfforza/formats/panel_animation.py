@@ -17,6 +17,8 @@ from dsfforza.formats import upvh
 _DESCRIPTOR = struct.Struct("<5H6s")
 _KEY = struct.Struct("<4f")
 _BINDING = struct.Struct("<bB")  # record +28, signed first index at 0088EF5C
+# DAT_00DD6EA8, compared at 0089A1CB and 0089A66A. Round like the stored keys.
+_MIN_ANGLE = struct.unpack("<f", struct.pack("<f", 0.001))[0]
 
 
 @dataclass(frozen=True)
@@ -59,13 +61,15 @@ class Track:
 
         Sample a two-channel clip in either direction. This models the curves,
         without the engine's float32 tick accumulation or transition state.
+        Kind 4 has a separate light-driven yaw integrator.
         """
+        if self.kind == 4:
+            raise ValueError("rotating lights use the light controller")
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("expected nonnegative finite clip time")
         displacement = _sample(self.translation, seconds)
         vector = _sample(self.rotation, seconds)
-        # 0089A1CB and 0089A66A compare the angle with DAT_00DD6EA8.
-        return displacement, vector if math.hypot(*vector) > 0.001 else (0.0, 0.0, 0.0)
+        return displacement, vector if math.hypot(*vector) > _MIN_ANGLE else (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)

@@ -38,6 +38,11 @@ class PanelAnimationTest(unittest.TestCase):
         self.assertEqual(track.pose(2), ((3, 0, -1), (0, 0.5, 0)))
         self.assertEqual(TRACK.pose(0.001)[1], (0, 0, 0))
         self.assertEqual(TRACK.pose(0.002)[1], (0.002, 0, 0))
+        tiny = replace(TRACK, rotation=(ZERO, pa.Key(0.001, 0, 0, 1)))
+        data = pa.write(fixture(), pa.Animation((tiny,), {}))
+        self.assertEqual(pa.read(data).tracks[0].pose(1)[1], (0, 0, 0))
+        with self.assertRaises(ValueError):
+            replace(TRACK, kind=4).pose(1)
         with self.assertRaises(ValueError):
             track.pose(-1)
 
