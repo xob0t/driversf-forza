@@ -1993,6 +1993,11 @@ brake rotors). Median cabin triangles `30,157 -> 39,908`; exterior VEHC median
 cars (10,186 tris). VM frame times idle-host A/B: mean `17.2 -> 17.1 ms`, p95
 `31.2 -> 32.4 ms`, peak private `1,144 -> 1,142 MB` (within noise).
 
+**Kind-2 packing (#578).** The historical #572 counts above predate the
+material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
+for the retry on rejected cabin levels, including variant costs and the
+allocation failure path that rules out relying on larger heap reads.
+
 ### Cabin-mounted lamps
 
 **Confirmed-static (#816).** Section names describe the assembly. The race
@@ -2038,6 +2043,16 @@ triangles. The lamp stays at the source coordinates. Body, glass and other
 sections can still occlude it. The ring and rear-half fallbacks cull this
 same mesh.
 
+The horizontal path cuts a hole in the TSX parcel shelf if used alone.
+Keep the shelf continuous before clipping. In side projection take the line
+from the lower rear corner of the emitter bounds to the eye. A face wholly
+behind the lamp and below that line clears the chase view. If its largest
+projected area is on XZ (a shelf) and it intersects the swept volume, lower
+its high vertices to the bottom of the lamp, including vertices at the same
+position across UV and material seams. The XZ footprint stays intact. This
+moved vertices on 19 cars, by at most 18.6 mm (DB9), 12.7 mm on the TSX.
+The lamp itself never moves.
+
 **Prediction and check.** The 2009 M5's four source triangles should survive
 once each, bound to Brakes, even with the cockpit wheel and cabin. In
 `lamp_audit`, check the three corners of each source stop triangle against
@@ -2047,10 +2062,38 @@ rounding. Separately compare the brake-minus-running response at visible
 source pixels through the layer stack. This catches a lamp too small to
 move the whole-end score and distinguishes missing geometry from occlusion.
 
-**Kind-2 packing (#578).** The historical #572 counts above predate the
-material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
-for the retry on rejected cabin levels, including variant costs and the
-allocation failure path that rules out relying on larger heap reads.
+At installed IDs (`out/checked` against `9e7c2aa0`), all 389 stop triangles
+and 24 reverse triangles (mask 36 above 4) went from zero matches to one
+each. The Saab 9-3 Turbo X already had four other triangles on the same
+brake entry. A bounds overlap alone missed its 24 lost triangles. No lamp
+plan, host, exterior LOD or cabin level changed. Across those 72 cars MDXN
+grew by 296 KiB total, median 2 KiB, maximum 14 KiB. The 911 GT3 Cup chunk
+was byte-identical.
+
+* In `out/audit-before` and `out/audit-checked` (400×225 rear, 168°, 7°,
+  distance 1.6), `dead_cabin_lamp` went from 72 cars to none. Brake response
+  went from 0 to 4,486 of 4,607 source pixels, with some response on all
+  69 cars where the reference lit up. The GTO and Saab had no lit reference
+  pixels in this view. The Mazda already showed reverse light on 8 of 10
+  pixels from other geometry, and shows 7 of 10 with its own bulb present.
+* In `out/checked-crops`, looking at the lamp from the host's chase eye, 68
+  cars had source brake response. All 68 responded, on 91,295 of 93,033
+  source pixels. The Integra and HSV W427 were hidden in Forza here, and
+  the Saab had no isolated glow on these triangles. On the M5 2009 the
+  rear 180°, 6°, distance 1.6 check at 1440×810 went from 0 to 860 pixels
+  (red linear delta above 0.03, centre 180 pixels of the upper half), the
+  same as the original-cabin control. M5 2009, E39, 2012 and Design drew
+  4, 7, 2 and 2 restored stop triangles respectively.
+* The Cygnet's lamp responds to braking but remains an FM4 combined tail
+  (0x18, 62 mm above the sides) under the existing assignment rule (#512).
+  The other 62 FM4 stop lamps use Brakes (0x02).
+
+**Confirmed-runtime.** In the headless lights series, VM1
+`vm1-20261220-134455` before and VM2 `vm2-20261220-140907` after, the
+M5 2009, M5 2012 and TSX 2010 gain a red high stop under braking. Night
+throttle and brake captures show the transition on all three. The daytime
+2009 M5 shows it most clearly in the second brake capture. The TSX keeps
+its shelf below the dark lamp recess. Both runs finished without a crash.
 
 ## Fitted-rule audit
 
