@@ -121,6 +121,8 @@ def fit(
     gamedbs: list[Path],
     folder: Path | None = None,
     main_sections: list[carbin.Section] | None = None,
+    *,
+    hd_dash: bool = False,
 ) -> CockpitFit:
     """Measure the cockpit; `folder` (the extracted car) supplies the
     CarAttribs.xml tick tables for the gauge calibration. `main_sections`
@@ -222,7 +224,7 @@ def fit(
         # display only on the steering wheel on a virtual display (wheel_display_pod).
         sight = [s for n, s in static.items() if n not in SKIP_SECTIONS and not LIGHT_SECTIONS.search(n)]
         digital_plan, digital_report, extra = digital_displays(
-            static, eye, folder, forza, wheel, gauges, version, sight
+            static, eye, folder, forza, wheel, gauges, version, sight, hd_dash=hd_dash
         )
         static.update(extra)
         if digital_plan is not None:

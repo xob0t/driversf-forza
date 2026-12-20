@@ -410,19 +410,17 @@ def promote(dirs: BuildDirs) -> Path:
 def space_needed(cars: int, *, reusing: bool) -> tuple[int, int]:
     """(bytes on the build drive, bytes on the game drive) for a package build (--no-archive).
 
-    Derived from measured 573-car disc and 721-car disc+DLC builds:
-    - Build drive (no merged dngvehicles.sp): ~80 MiB fixed GUI base (vanilla gui.sp 76 MiB +
-      Fonts.fchunk 4 MiB); every build writes packages/ (5.4-6.0 MiB/car), gui/ (0.25 MiB/car),
-      pack/ (0.16 MiB/car) and manifests (0.05 MiB/car) -> 7 MiB/car freshly written even when
-      reusing hard-linked work/ and sound/. A fresh build (not reusing) also writes work/
-      (5.5-5.8 MiB/car), sound/ (2.8-2.9 MiB/car), and out/cache/ (13.2-13.9 MiB/car extracted
-      cars, 2.2 MiB/car sound banks, ~0.7 MiB/car damage-host cache) -> +26 MiB/car (33 MiB/car).
-    - Game drive: unpacked packages in dsfcars/cars/ (5.4-6.0 MiB/car -> 6 MiB/car) plus ~0.2 GiB
-      headroom for plugin/Lua and legacy dsfcars/generated/ GUI copies on older plugins; vanilla
-      game files are not copied or backed up.
+    The 721-car projection in research/spool-limits.md averages 17.63 MiB for
+    the three reads and 0.27 MiB for the other package files. Round up to 18 MiB
+    for an unpacked car or a stored package. Build costs include 1 MiB/car for
+    GUI, pack and reports, plus 18 for fresh work files and 20 for sound and
+    extraction (2.9 + 13.9 + 2.2 + 0.7 MiB/car in earlier full builds).
+    The fixed allowances cover the vanilla GUI base and game support files.
     """
-    build = GIB // 10 + cars * (7 if reusing else 33) * MIB
-    game = GIB // 5 + cars * 6 * MIB
+    package = 18 * MIB
+    fresh = 0 if reusing else package + 20 * MIB
+    build = GIB // 10 + cars * (package + MIB + fresh)
+    game = GIB // 5 + cars * package
     return build, game
 
 

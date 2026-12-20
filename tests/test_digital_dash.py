@@ -445,6 +445,11 @@ def test_material_rgb_track_requires_a_common_curve():
 
 
 def test_live_tracks_survive_dxt5_and_bilinear_fetch():
+    for size in (512, 2048):
+        _check_live_tracks(size)
+
+
+def _check_live_tracks(size):
     import io
     import struct
 
@@ -461,15 +466,15 @@ def test_live_tracks_survive_dxt5_and_bilinear_fetch():
     assert shift.opacity(7201, 8000, 200) == 0
     assert shift.opacity(7201, 8000, 600) == 1
     assert tach.opacity(11988, 12000, 0) == 1
-    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    plan = dd.DigitalPlan(size, size, bytearray(size * size * 4))
     layers = dt.Layers(tracks=[shift, tach])
     for j in range(128):
         layers.boxes.append(((j, j + 2, 513, 515), j % 2))
         layers.images.append(np.full((2, 2, 4), 255, np.uint8))
-    _, tiles = layers.layout(512, 512, (0, 129, 513, 515))
+    _, tiles = layers.layout(size, size, (0, 129, 513, 515))
     digs = []
     layers.encode(plan, tiles, digs)
-    blob = dd.dxt5_dds(512, 512, plan.rgba)
+    blob = dd.dxt5_dds(size, size, plan.rgba)
     assert struct.unpack_from("<I", blob, 28)[0] == 1
     alpha = np.asarray(Image.open(io.BytesIO(blob)))[:, :, 3]
     for i, (box, index) in enumerate(layers.boxes):
@@ -501,14 +506,12 @@ def test_texture_files():
 
 
 def test_bar_column_uv_bounds_and_dxt5_block_alignment():
-    H = dd.TEXTURE_SIZE[1]
-    y_lit = int(math.ceil(dd.BAR_LIT_FROM * H))
-    assert y_lit % 4 == 0  # exact DXT5 4x4 block boundary (no rest/lit bleed)
-    lit_v = dd.BAR_LIT_FROM + 0.5 / H
-    # Piece lighting right at redline (step == redline -> threshold 0.5):
-    v_redline = lit_v - min(dd.BAR_MAX, 0.5)
-    assert v_redline >= 1.0 / H  # at rpm = 0: safely inside row 0..255 (no wrap into row 511)
-    assert v_redline + 0.5 >= (y_lit + 1.0) / H  # at rpm = redline: safely inside lit half
+    for height in (512, 2048):
+        y_lit = int(math.ceil(dd.BAR_LIT_FROM * height))
+        assert y_lit % 4 == 0
+        v = float(np.float16(dd.bar_v(0.5, height)))
+        assert v >= 1.0 / height
+        assert v + 0.5 >= (y_lit + 1.0) / height
 
 
 def test_dash_number_uses_contract_type_bits():

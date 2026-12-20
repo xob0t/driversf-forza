@@ -808,7 +808,7 @@ def convert_interior(
             if dplan.tracks or dplan.report.get("tach"):
                 from dsfforza.convert import dash_shader
 
-                dash_shader.bind(stream, material)
+                dash_shader.bind(stream, material, dplan.width)
             drsp.children.append(material)
             # The digital-dials shaders are drawn from the Volt's own buffer layout (no
             # normal): a buffer of their own, stride 16 (hosts 250 and 293 draw their

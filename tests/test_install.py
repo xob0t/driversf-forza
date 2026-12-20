@@ -217,10 +217,10 @@ def test_space_needed_counts_converted_cars_more():
     build_reuse, game = install.space_needed(573, reusing=True)
     build_new, game2 = install.space_needed(573, reusing=False)
     assert build_new > build_reuse and game == game2
-    assert 3 * install.GIB < build_reuse < 6 * install.GIB
-    assert 12 * install.GIB < build_new < 20 * install.GIB
-    # Packages-only install copies unpacked packages (~5.4-6.0 MiB/car), no merged archive or vanilla backup.
-    assert 3 * install.GIB < game < 4 * install.GIB
+    assert 10 * install.GIB < build_reuse < 11 * install.GIB
+    assert 31 * install.GIB < build_new < 33 * install.GIB
+    # Packages-only install copies unpacked packages (~18 MiB/car), no merged archive or vanilla backup.
+    assert 10 * install.GIB < game < 11 * install.GIB
 
 
 # --- preflight ----------------------------------------------------------------------------------------

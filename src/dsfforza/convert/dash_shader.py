@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import struct
 
+from dsfforza.convert import HD_ATLAS_SIZE
+
 NAME = "FORZA_Dashboard"
 UID = struct.pack("<II", 0xF024A060, 100)
-CAPABILITY = "archive.dash_shaders_v1"
+# Keep the 512 shader for existing packages. The record layout is unchanged,
+# but samplers address half-blocks and tiles relative to the physical DDS size.
+SIZE = 512
+HD_SIZE = HD_ATLAS_SIZE[0]
+HD_NAME = "FORZA_Dashboard2K"
+HD_UID = struct.pack("<II", 0xF024A061, 100)
+CAPABILITIES = {UID: "archive.dash_shaders_v1", HD_UID: "archive.dash_shaders_v2"}
+SHADERS = {NAME: UID, HD_NAME: HD_UID}
 # Volt GPCH 163 (colour). Both it and GPCH 157 (depth) use position.xyz only.
 VOLT = bytes.fromhex("d1a1ec7a64000000")
 GPVD = struct.pack("<9I", 2, 0, 4, 1, 0x814ED7A2, 8, 4, 8, 0x75FAD367)
 
-FX = """
+_SOURCE = """
 float4x4 g_ObjectToWorld;
 float4x4 s_WorldToScreen;
 float g_fDigiData[28];
@@ -47,7 +56,7 @@ VS_OUT mainVS(float4 pos : POSITION, float4 digi : TEXCOORD0) {
 // One byte at the centre of a constant half BC3 alpha block. sRGB applies
 // only to RGB. Two elements per block row; 64 bytes per slide (Slide.pack).
 float field(float2 address, float i) {
-    return tex2D(g_samDiffuseMap, (address + float2(i,0)) / float2(256,128), float2(0,0), float2(0,0)).a;
+    return tex2D(g_samDiffuseMap, (address + float2(i,0)) / float2(@HALF_WIDTH@,@BLOCK_ROWS@), float2(0,0), float2(0,0)).a;
 }
 
 float word(float2 address, float i) {
@@ -106,7 +115,7 @@ float4 mainPS(VS_OUT i) : COLOR0 {
             [branch] if (all(st >= 0) && all(st < 1)) {
                 float2 uv0 = float2(word(a,116), word(a,120));
                 float2 uv1 = float2(word(a,118), word(a,122));
-                float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/512,0,0));
+                float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/@SIZE@,0,0));
                 // Premultiplied before BC3 encoding and bilinear filtering.
                 rgb += (min(on.rgb, on.a) - rgb * on.a) * opacity(i.track,a);
             }
@@ -124,7 +133,15 @@ technique Tech {
 """
 
 
-def gpch(shaders_dir):
+def source(size: int) -> str:
+    return (
+        _SOURCE.replace("@HALF_WIDTH@", str(size // 2))
+        .replace("@BLOCK_ROWS@", str(size // 4))
+        .replace("@SIZE@", str(size))
+    )
+
+
+def gpch(shaders_dir, name):
     from dsfforza.convert import lamp_shaders as ls
 
     rec = ls._gppm_rec
@@ -136,18 +153,20 @@ def gpch(shaders_dir):
         rec("g_texDiffuseMap", 12, vals_u=(ls.dsf_crc32("g_samDiffuseMap"), 0, 0, 0)),
         *ls._ss_recs("g_texDiffuseMap", address_clamp=False),
     ]
+    uid = SHADERS[name]
     return ls._build_gpch_entry(
-        UID, GPVD, ls._build_gppm(params), ls.load_gpus(NAME, shaders_dir), struct.unpack_from("<I", UID)[0]
+        uid, GPVD, ls._build_gppm(params), ls.load_gpus(name, shaders_dir), struct.unpack_from("<I", uid)[0]
     )
 
 
-def bind(stream, material):
+def bind(stream, material, size):
     """Change only the two Volt colour passes on the port's private material."""
     from dsfforza.formats import chnk
 
+    uid = {SIZE: UID, HD_SIZE: HD_UID}[size]
     for marc in material.children:
         if marc.tag == "MARC":
             header = chnk.child(marc, "MARH")
             data = chnk.leaf_bytes(stream, header)
             if data[16:24] == VOLT:
-                header.payload = data[:16] + UID + data[24:]
+                header.payload = data[:16] + uid + data[24:]

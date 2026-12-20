@@ -13,8 +13,9 @@ project ships no game or Forza files.
   packages; [details](INSTALL.md#forza-motorsport-4-dlc-packages)). A car that
   is only on a disc you don't have is skipped. Forza Horizon 2 isn't used yet
   ([#162](https://github.com/xob0t/driversf-forza/issues/162)).
-- For a full-roster desktop build, about 22 GB of free disk space (the installer
-  checks it before it starts); the first full build takes one to a few hours at
+- For a fresh 721-car desktop build and install, allow about 54 GiB of free
+  space across the build and game drives. The installer checks both drives
+  before it starts. The first full build takes one to a few hours at
   low priority. Picking individual cars in the Web Builder only uses space for
   the cars you install.
 

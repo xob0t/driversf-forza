@@ -87,7 +87,13 @@ from the final table, including the padded name and entry alignment. See
 | --- | --- | --- |
 | Up to and including 0x280000 | 3 | None |
 | Above 0x280000 through 0x400000 | 4 | `archive.vehicle_buffer_v1` |
-| Above 0x400000 | Rejected | No supported reader |
+| Above 0x400000 through 0x2000000 | 4 | `archive.vehicle_buffer_v2` |
+| Above 0x2000000 | Rejected | No supported reader |
+
+The new plugin advertises both buffer versions. A live dashboard also needs
+the shader for its atlas size, `archive.dash_shaders_v1` for 512 or
+`archive.dash_shaders_v2` for 2048. The writer infers these requirements
+from the actual reads and shader IDs, even for repackaged cars.
 
 Nested chunks keep their own versions. The manifest check prevents installing
 a large car with an old plugin. The root version lets older readers reject it

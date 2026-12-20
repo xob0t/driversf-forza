@@ -1,6 +1,6 @@
 # Vehicle spool size limits
 
-Updated: 2026-12-20
+Updated: 2026-12-21
 
 Where `Driver.exe` 1.04 sizes the memory a spooled vehicle uses, which of
 those sizes a bigger VEHC can hit, and how to raise each one. Addresses are
@@ -18,7 +18,7 @@ modes) against the `-b` project copy. Outputs are in `out/ghidra/spool-*`,
 | Limit | Vanilla value | Hit by a bigger VEHC? | Raise by |
 | --- | --- | --- | --- |
 | NONR buffer per slot | SSLP +0x08/+0x0C/+0x10: 0x6D000, 0x1000, 0x1000 | yes, heap overflow if NONR is larger | data: SSLP header |
-| Shared spool read buffer | 0x280000 static, heap above that | a failed larger allocation falls back to the smaller pointer | `dsfcars.asi` `[archive]` provides one 4 MiB static buffer for larger v4 VEHC reads (#578) |
+| Shared spool read buffer | 0x280000 static, heap above that | a failed larger allocation falls back to the smaller pointer | `dsfcars.asi` `[archive]` provides one 32 MiB static buffer for larger v4 VEHC reads (#578) |
 | Entries per CHNK | 1100 | DRSP children (submodels + buffers + materials), root entries | code: `dsfcars.asi` `[archive]` (below); without it the root caps the archive at 365 vehicles |
 | File positions | below 2 GiB (signed clamp in the seek) | archives past about 480 ported cars | code: `dsfcars.asi` `[archive] large_files`, up to 4 GiB |
 | Graphics pool slot, kind 0 | 239,664 bytes, 1872 range nodes | only with far more render objects (about 1800) | code: `.data` table |
@@ -133,16 +133,18 @@ load would read a reused static buffer in vanilla but a freed block here. I
 did not find such a pointer; this was the main hypothesis for the e5-big
 crash. The pad test passed ("Test results") on the successful allocation path.
 
-### Vehicle roots v4 (#578, confirmed-static and tested offline)
+### Vehicle roots v4 (#578, confirmed-runtime)
 
-`archive.vehicle_buffer_v1` guarantees **0x400000 bytes inclusive per
-rounded VEHC read**, kinds 0, 1 and 2. This is the capacity of
-`g_vehicle_buffer` in `tools/asi/src/mod_archive.cpp`. The plugin reserves
-one 4 MiB, page-aligned, zero-initialised array in its own image. Its cost
-is 4 MiB of address space per process, independent of slots or car count.
-The DLL's writable section has only 0x1000 bytes on disk in the test build.
-A process that cannot map the plugin never opts into the new format. No
-large-address-aware flag or load-time allocation is required.
+`archive.vehicle_buffer_v2` covers **0x2000000 bytes inclusive per rounded
+VEHC read**, kinds 0, 1 and 2. Packages with a peak above 0x280000 and
+through 0x400000 keep the original `archive.vehicle_buffer_v1` requirement.
+The updated plugin advertises both. Older v1 readers reject larger entries
+when they check the root table against their own buffer size.
+
+`g_vehicle_buffer` in `tools/asi/src/mod_archive.cpp` is one page-aligned,
+zero-initialised array in the plugin image. It takes 32 MiB of address
+space per process (28 MiB more than v1), independent of slots or car count.
+A process that cannot map the plugin never opts into the new format.
 
 The calls below are the only changed buffer sites. `dsff xref call` on
 0x008FC910 and 0x008FC980 also finds the independent 0x0065A4xx,
@@ -171,7 +173,7 @@ can read straight into the selected buffer.
   0x280000. Keep ordinary roots and inner CHNKs at version 3. Compute the
   span above in wide arithmetic before accepting it. Reject name lengths
   over 252 (`ADD CL,3` at 0x008FB74D), shifts above 31 (`SHL EAX,CL` at
-  0x008FB747), spans past EOF and reads above 0x400000. The sector is
+  0x008FB747), spans past EOF and reads above 0x2000000. The sector is
   0x800 (0x00857665). Package reads can pad the final sector. Merged reads
   require a sector-aligned offset and the full rounded span in the file.
 * Require the marker, enabled `[dsfcars]` and `[archive]`, and the 1.04
@@ -202,7 +204,7 @@ can read straight into the selected buffer.
 **Offline checks** (`tools/asi/build.ps1 -Test`, 1.04 image). The vehicle
 buffer fixture runs 0x00858870 with real ownership and release and a
 stand-in file layer. All three kinds transferred through both routes at
-0x280800, 0x281000 and 0x400000, with the expected final byte, no heap
+0x280800, 0x281000 and 0x2000000, with the expected final byte, no heap
 pointer, correct kind-0 ID edits and ordinary buffer reuse on the same
 slot. It checks changed sites, disabled support, wrong versions, arithmetic
 wrap and the first byte past capacity. A 1,101-entry v4 fixture puts
@@ -214,6 +216,44 @@ packages and two ordinary v3 controls (Durango and Beetle). All 20 larger
 entries, 0x2AA000..0x3F1000, matched byte for byte on each route including
 package ID edits (`out/vehc-match/real.log`, `out/vehc-match/dsfcars.log`).
 These checks do not exercise a live game's asynchronous disk or renderer.
+
+#### 32 MiB and high-resolution textures (2026-12-21)
+
+The ceiling is a build budget. In VM1 run `vm1-20261221-000036` a test
+plugin with this capacity loaded five enlarged packages and a control in
+traffic with damage enabled. Repeating BC blocks in existing DDS textures
+made real reads and uploads. The Genesis and Trans Am each read exactly
+33,554,432 bytes. All seven visits completed. In a separate 128 MiB trial
+(`vm1-20261221-000822`), the guest had only 113 MiB free at its lowest.
+These tests used 1.04 with large address awareness, 4 GiB guest RAM and
+1 GiB virtual graphics memory. A successful read gives no guarantee about
+the residency of many such cars in a busy scene or a long session.
+
+**Roster projection.** Starting with 721 reports at 21a1bdd0, 39 cars
+dropped four calipers each and 152 lost texture levels (52 outside the
+calipers, with overlap). Rebuilding the 172 affected cars with up to
+10 MiB retained the 156 calipers and all those levels. That leaves 46
+cars with no attempted calipers, including drums and missing source parts.
+The increase cannot supply missing geometry or establish a hub binding.
+
+For each car take the full-detail entries, replace the primary 512-square
+body and cockpit DDS dimensions with 2048 square and do the same for the
+410 digital dial textures. Retain format and mip count. Each level costs
+ceil(width/4) times ceil(height/4) blocks of 8 bytes for BC1 or 16 for
+BC3, plus one 128-byte header per texture. Recompute the enclosing CHNK
+layout and the rounded reads. The 2,163 reads average 17.63 MiB per car
+in total. The largest single read is 15,126,528 bytes on HOL_HSVGTS_11.
+The old packages averaged 8.00 MiB including 0.27 MiB beyond the work
+chunks. This gives the installer's estimate of 18 MiB per new package.
+See `out/vehicle-limits.csv` and `out/texture-scenarios.csv`.
+
+**Confirmed-runtime.** A seven-car build matched the projection on all
+21 reads, with four calipers on each car. The staged archive runs
+`vm1-20261221-002838` and `vm1-20261221-003158` used the updated plugin
+with the old and new car data respectively. Both completed five cockpit
+visits. Peak private memory went from 1,199 to 1,331 MiB and peak guest
+GPU use from 364 to 414 MiB. The builds also differ in GUI staging, so
+these short runs cannot isolate the memory cost of the textures.
 
 #### Matched builds and in-game reads (2026-12-20)
 

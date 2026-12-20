@@ -26,7 +26,9 @@ For each --car NAME[@fh1|@fm4]:
    masks 4/8/16, LOD 5 shadow), clean exterior from LOD 1, the car's atlases
    in the host's chassis texture (replace mode), host materials kept, merged
    submodels. This is the configuration confirmed in game for the 370Z.
-   If an entry is over the size limits, coarser LODs are tried in turn.
+   --vehicle-buffer selects the plugin's 32 MiB read capacity and 2K primary
+   atlases unless a smaller --mdxn-limit is set. If an entry is over the size
+   limits, coarser LODs are tried in turn.
    The interior entry is rebuilt from the car's cockpit carbin, with the
    steering hinge, gauges and head camera moved (src/dsfforza/convert/cockpit/; not yet
    tested in game; --no-cockpit keeps the host's interior). If that interior
@@ -93,6 +95,7 @@ from dsfforza.build import (
 )
 from dsfforza.build.forza_roster import Source, choose_source, default_images, open_package, roster
 from dsfforza.convert import (
+    HD_ATLAS_SIZE,
     cockpit,
     dsf_materials,
     forza2dsf,
@@ -805,6 +808,13 @@ def read_capacity(args) -> int:
     return vehicle_spool.PLUGIN_READ_BUFFER if getattr(args, "vehicle_buffer", False) else STATIC_READ_BUFFER
 
 
+def primary_atlas_size(read_limit: int, mdxn_max: dict[int, int]) -> tuple[int, int] | None:
+    """Keep the host atlas dimensions for stock and explicitly constrained conversions."""
+    if read_limit == vehicle_spool.PLUGIN_READ_BUFFER and min(mdxn_max[0], mdxn_max[1]) >= read_limit:
+        return HD_ATLAS_SIZE
+    return None
+
+
 def build_limits(stream, entries, args):
     limit = args.mdxn_limit
     if limit is None and getattr(args, "vehicle_buffer", False):
@@ -1067,6 +1077,7 @@ def build_car(
     attempt where the full entry fits (the remembered one or earlier) is converted whole, and
     the loop goes on as before if that one doesn't fit."""
     read_limit = read_capacity(args)
+    atlas_size = primary_atlas_size(read_limit, mdxn_max)
 
     def check(vehc, kind):
         return check_entry(vehc, kind, nonr_limit, mdxn_max, read_limit)
@@ -1103,6 +1114,7 @@ def build_car(
             exterior_lod=exterior_lod,
             keep_host_materials=True,
             textures=None if args.textures == "none" else args.textures,
+            atlas_size=atlas_size,
             merge_submodels=True,
             uid_seed=uid_prefix("geometry", car.name, spool_id),
             cockpit=use_cockpit,
@@ -1116,7 +1128,13 @@ def build_car(
             plates=not getattr(args, "no_plates", False),
             exhaust=not getattr(args, "no_exhaust", False),
             split_rear_wheel=not getattr(args, "no_rear_wheel_part", False),
-            cockpit_opts=cockpit.CockpitOptions(mdxn_limit=mdxn_max[1], read_limit=read_limit) if use_cockpit else None,
+            cockpit_opts=cockpit.CockpitOptions(
+                mdxn_limit=mdxn_max[1],
+                read_limit=read_limit,
+                atlas_size=atlas_size,
+            )
+            if use_cockpit
+            else None,
             wheel_blur=not getattr(args, "no_wheel_blur", False),
             brake_rotors=rotor_mode,
             brake_calipers=use_calipers,
@@ -1739,7 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vehicle-buffer",
         action="store_true",
-        help="allow up to 4 MiB per rounded vehicle read with dsfcars.asi archive.vehicle_buffer_v1. "
+        help="allow 32 MiB reads and 2K atlases with dsfcars.asi archive.vehicle_buffer_v2. "
         "Oversized merged archives require [archive] vehicle_archive and must be staged separately",
     )
     parser.add_argument(

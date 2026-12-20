@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-12-17
+Updated: 2026-12-21
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -22,7 +22,7 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
     `shell_lids_cockpit` (3+ of 9 rays from eye to wheel stopped, #157) triggers
     (20 of 573 cars step finer: 17 windscreen, 3 lid). Over the MDXN limit
     (`0x12D000` vanilla max, `--mdxn-limit` override or the batch plugin
-    budget of `0x400000`) or the rounded VEHC read limit, vertex
+    budget of `0x2000000`) or the rounded VEHC read limit, vertex
     clustering (`DECIMATE_LADDER`) runs, then the shell coarsens unless it blocks
     the view.
   - Placeholder Forza cockpit (`is_stub`): main carbin's cabin at finest LOD, or
@@ -1290,6 +1290,26 @@ that scale and continuous ticks with four times the linear resolution
 (`out/projection.log`, `out/proj.jpg`). This diagnostic uses the panel
 outline independently of the ticks. Pixel-centre undersampling suffices
 to explain the breaks. The higher resolution check is offline only.
+
+**2048-square displays (2026-12-21, confirmed-runtime).** The 32 MiB batch
+profile gives the interior atlas and the separate digital DDS 2048 texels
+per side. The display remains a single BC3 level. Speed steps stay 23/256,
+RPM steps 23/512 and gear steps 1/7 because the game and `mod_dash.cpp`
+add normalised offsets. The sampled bar starts half a texel inside its lit
+half, so that offset is 0.5 divided by the physical height.
+
+The two 128-byte control records per block row still occupy the first 512
+texels. In `FORZA_Dashboard2K` (UID 0xF024A061, type 100), the byte sampler
+divides its half-block and block-row coordinates by (1024, 512). The tile
+sampler divides pixel coordinates by 2048. Existing packages keep the
+original 512 shader. Both variants survived a 128-layer BC3 round trip.
+
+VM1 runs `vm1-20261221-002838` and `vm1-20261221-003158` exercised the
+Lotus Evora Type 124, Sesto Elemento and 599XX at 62 and 180 mph. Compare
+`observe-03` and `observe-08` in each run for the Lotus and Sesto at 62.
+The Sesto artwork grew from 288 by 193 to 1220 by 819 with 108 layers and
+five RPM digits. The camera still projects the fine ticks below a pixel.
+Extra atlas space alone cannot guarantee legible text or continuous ticks.
 
 **Open under #506.** Mixed transform, sliding texture and rotating cover
 tracks still take the sampled fallback. Its 40 steps, morphology, detail

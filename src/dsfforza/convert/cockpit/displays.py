@@ -774,6 +774,8 @@ def digital_displays(
     gauges=None,
     version: int = 3,
     sight_sections=None,
+    *,
+    hd_dash: bool = False,
 ) -> tuple:
     """The car's dash scene (folder/digitalgauge, formats/anark.py; shared textures and
     fonts in <cache>/<game>/dash_media) drawn live on its digital displays
@@ -814,7 +816,7 @@ def digital_displays(
         )
         if needs_rpm and not redline:
             return None, {"skipped": "no redline or TACH_MAX"}, {}
-        plan = digital_dash.build_plan(dash, patches, redline)
+        plan = digital_dash.build_plan(dash, patches, redline, hd_dash=hd_dash)
     except Exception as error:  # noqa: BLE001 - a scene this decoder can't draw: logged (convert_interior), the display stays
         return None, {"skipped": f"{type(error).__name__}: {error}"[:200]}, {}
     if plan is None:

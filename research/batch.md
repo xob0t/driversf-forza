@@ -145,10 +145,12 @@ How a build runs:
 - Failed cars are retried once without `--damage`, with `--no-cockpit`, or with
   `--no-forza-sound` where applicable; persistent failures are omitted and listed in
   `batch-report.json`. The default is `--port "--vehicle-buffer --damage"`.
-  It enables the plugin's 4 MiB shared vehicle buffer for all three entries.
+  It enables the plugin's 32 MiB shared vehicle buffer for all three entries
+  and 2048-square primary body, cockpit and digital display atlases.
   A build with `--port "--mdxn-limit 0x2C0000 --damage"` keeps the previous
   2.5 MiB read ceiling. An explicit MDXN bound still applies when the plugin
-  buffer is selected. NONR and draw resource limits are independent of both.
+  buffer is selected. A bound below 32 MiB keeps the smaller atlases.
+  NONR and draw resource limits are independent of both.
 - `uv run dsff game_data prepare` builds `vehiclestats.lua` (via a Lua 5.1 constant-chunk
   evaluator from `ScriptsLuaScripts.fchunk`) and each game's `gamedb.slt`. Every tool reads
   the game folder from `DSF_GAME_DIR`.

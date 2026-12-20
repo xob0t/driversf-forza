@@ -53,6 +53,8 @@ REQUIRED_CAPABILITIES = (
     "archive.dash_shaders_v1",
     "archive.rear_hubs_v1",
     "archive.vehicle_buffer_v1",
+    "archive.vehicle_buffer_v2",
+    "archive.dash_shaders_v2",
 )
 
 ZIP_FILES = (
