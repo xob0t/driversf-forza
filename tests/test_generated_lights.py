@@ -1,0 +1,209 @@
+"""Generated light leaves, switch groups, optical bindings and the 31-colour limit."""
+
+from __future__ import annotations
+
+import struct
+import unittest
+from types import SimpleNamespace
+
+from dsfforza.convert import generated_lights as gen
+from dsfforza.convert import lights
+from dsfforza.formats import upvh
+
+
+def lamp(fn, cluster=0, side="L", *, front=False, colour=lights.WHITE):
+    result = lights.Lamp(fn, side, front, colour, cluster=cluster)
+    result.measure(1, 1.0, (cluster, 0, 2 if front else -2), (0, 0, 1))
+    return result
+
+
+def make_plan(group):
+    plan = lights.LampPlan()
+    for i, l in enumerate(group):
+        plan.lamps[l.key] = l
+        plan.tri_lamp[(1, i)] = l.key
+    return plan
+
+
+class Allocation(unittest.TestCase):
+    def test_all_31_colours(self):
+        lamps = [lamp(lights.POSITION, i) for i in range(28)] + [
+            lamp(lights.REVERSE),
+            lamp(lights.BRAKE),
+            lamp(lights.FOG),
+        ]
+        plan = make_plan(lamps)
+        self.assertIsNone(plan.emit_light_map_by_id(1))
+        parents = {l.key: i for i, l in enumerate(lamps)}
+        entries = gen.allocate(plan, parents)
+        self.assertEqual(len(entries), 31)
+        self.assertEqual(set(plan.emit_light_map_by_id(1).values()), set(range(1, 32)))
+        self.assertFalse(plan.unlit)
+        for l in lamps:
+            self.assertEqual(entries[l.light_id], gen.Entry(parents[l.key], l))
+
+    def test_overflow_keeps_entire_donor_plan_even_for_identical_switches(self):
+        lamps = [lamp(lights.POSITION, i) for i in range(32)]
+        plan = make_plan(lamps)
+        with self.assertRaisesRegex(gen.UnsupportedError, "32 emitting"):
+            gen.allocate(plan, {l.key: 1 for l in lamps})
+        self.assertFalse(plan.slots)
+        self.assertTrue(all(l.light_id is None for l in lamps))
+        sub = SimpleNamespace(lod=1)
+        plan.tri_lamp = {(id(sub), i): l.key for i, l in enumerate(lamps)}
+        record = upvh.parse(hierarchy()).records[1]
+        dmg = SimpleNamespace(
+            car=SimpleNamespace(body=[SimpleNamespace(subsections=[sub])]),
+            panels={1: SimpleNamespace(records=[record], record=record, part=0)},
+            assignment=lambda *_: dict.fromkeys(plan.tri_lamp, 1),
+        )
+        entries, reason = gen.assign(plan, hierarchy(), dmg)
+        self.assertIsNone(entries)
+        self.assertIn("32 emitting", reason)
+        expected = make_plan([lamp(lights.POSITION, i) for i in range(32)]).assign(hierarchy())
+        self.assertEqual(plan.report(), expected.report())
+        self.assertEqual(plan.patch_upvh(hierarchy()), expected.patch_upvh(hierarchy()))
+
+    def test_native_shared_donor_byte_preserves_both_sides(self):
+        from dsfforza.convert.dsf_materials import Texturing
+
+        for sides in ("LR", "RL"):
+            plan = make_plan([lamp(lights.TAIL, side=side) for side in sides])
+            for l in plan.lamps.values():
+                l.light_id = 0
+            info = Texturing._lamp_info_by_lb(plan, front=False)
+            result = [Texturing._cover_lamp_info(plan, info, 1, i, 1) for i in range(2)]
+            self.assertEqual(result, [(lights.TAIL, side) for side in sides])
+
+    def test_shatter_only_and_empty_groups(self):
+        sub, glass = object(), object()
+        head = lamp(lights.HEAD, front=True)
+        empty = lamp(lights.POSITION, front=True)
+        plan = lights.LampPlan(lamps={l.key: l for l in (head, empty)}, tri_lamp={(id(sub), 0): head.key})
+        result = gen.allocate(plan, {head.key: 1})
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].lamp.type, lights.HEAD_DAYTIME)
+        plan.optics_tri_lamp[(id(glass), 0)] = head.key
+        self.assertEqual(plan.s9(glass, 0, bytes([3, 4, 0, 1])), bytes([3, 4, 1, 1]))
+        self.assertEqual(plan.sub_light_map(glass), plan.emit_light_map(sub))
+        self.assertIsNone(plan.emit_light_map(glass))
+        self.assertIsNone(empty.light_id)
+
+    def test_multi_lod_parent_disagreement(self):
+        a, b = SimpleNamespace(lod=1), SimpleNamespace(lod=3)
+        stop = lamp(lights.BRAKE)
+        plan = lights.LampPlan(lamps={stop.key: stop}, tri_lamp={(id(a), 0): stop.key, (id(b), 0): stop.key})
+        record = SimpleNamespace(uid=b"trunkuid", role=5, slot=3, model=5)
+        panel = SimpleNamespace(records=[record], record=record, part=1)
+        assigned = {(id(a), 0): (3, 5), (id(b), 0): (0, 0)}
+        dmg = SimpleNamespace(
+            car=SimpleNamespace(body=[SimpleNamespace(subsections=[a, b])]),
+            panels={(3, 5): panel},
+            assignment=lambda *_: assigned,
+        )
+        with self.assertRaisesRegex(gen.UnsupportedError, "spans damage panels"):
+            gen.parents(plan, dmg)
+        assigned[(id(b), 0)] = (3, 5)
+        self.assertEqual(gen.parents(plan, dmg), {stop.key: (b"trunkuid", 5, 3, 5)})
+        filtered = [SimpleNamespace(subsections=[a])]
+        dmg.assignment = lambda sections, _lod: {(id(a), 0): (0, 0)} if sections is filtered else assigned
+        with self.assertRaisesRegex(gen.UnsupportedError, "spans damage panels"):
+            gen.parents(plan, dmg, (filtered, 1))
+        panel.records.append(record)
+        with self.assertRaisesRegex(gen.UnsupportedError, "unique MODL"):
+            gen.parents(plan, dmg)
+
+
+def hierarchy():
+    """One light on a chassis with two markers out of index order and a tracked boot."""
+
+    def record(kind, role, count, pair=-1):
+        raw = bytearray(upvh.RECORD_SIZE)
+        raw[:8] = upvh.NONE_UID if kind != 1 else bytes([role]) * 8
+        struct.pack_into("<HHH", raw, 8, kind, role, int(kind == 4 or role == 38))
+        struct.pack_into("<H", raw, 0x14, count)
+        struct.pack_into("<hhhi", raw, 0x1A, -1, -1, -1, -1)
+        struct.pack_into("<bb", raw, 0x26, -1, -1)
+        struct.pack_into("<bBh", raw, 0x28, -1, 0, pair)
+        struct.pack_into("<h", raw, 0x30, -1)
+        struct.pack_into("<h", raw, 0x34, pair)
+        struct.pack_into("<hhh", raw, 0x3E, -1, -1, -1)
+        return raw
+
+    rows = [
+        record(4, 0, 6),
+        record(1, 38, 5, 0),
+        record(17, 0, 1),
+        record(3, 47, 1),
+        record(1, 5, 2, 1),
+        record(3, 64, 1),
+    ]
+    struct.pack_into("<h", rows[2], 0x30, 0)
+    struct.pack_into("<h", rows[3], 0x1A, 1)
+    struct.pack_into("<h", rows[5], 0x1A, 0)
+    struct.pack_into("<bB", rows[4], 0x28, 0, 1)
+    header = bytearray(upvh.HEADER_SIZE)
+    header[:4] = b"AWHF"
+    struct.pack_into("<III", header, 0x10, len(rows), 1, 16)
+    struct.pack_into("<HH", header, 0x26, 4, 2)
+    struct.pack_into("<H", header, 0x2E, 1)
+    struct.pack_into("<H", header, 0x32, 1)
+    return (
+        bytes(header)
+        + b"".join(rows)
+        + bytes(range(64))
+        + bytes(range(80))
+        + bytes(48)
+        + b"T" * 16
+        + struct.pack("<4I", 1, 0, 0, 16)
+    )
+
+
+class GeneratedHierarchy(unittest.TestCase):
+    def test_donor_refresh_preserves_marker_traversal_and_other_bits(self):
+        data = bytearray(hierarchy())
+        boot = upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE
+        struct.pack_into("<I", data, boot + 12, 0x10004)
+        expected = data.copy()
+        for index in (0, 1, 4):
+            expected[upvh.HEADER_SIZE + index * upvh.RECORD_SIZE + 14] ^= 1
+        self.assertEqual(gen.refresh_flags(bytes(data)), expected)
+        self.assertEqual(gen.refresh_flags(bytes(expected)), expected)
+        data[boot + 12] = 0
+        with self.assertRaisesRegex(ValueError, "hide a marker"):
+            gen.refresh_flags(bytes(data))
+
+    def test_refresh_light_ancestors_in_both_directions(self):
+        data = bytearray(hierarchy())
+        # An unrelated high bit on every record, a stale flag on a marker
+        # and no flag on the root, like a tree after moving subtrees.
+        for i in range(6):
+            data[upvh.HEADER_SIZE + i * upvh.RECORD_SIZE + 0x0E] = 0x81 if i == 3 else 0x80
+        h = upvh.parse(bytes(data))
+        chassis, boot = gen.identity(h.records[1]), gen.identity(h.records[4])
+        stop = lamp(lights.BRAKE)
+        stop.light_id = 0
+        under_boot = gen.rebuild(bytes(data), [gen.Entry(boot, stop)])
+        self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_boot).records], [129, 129, 128, 129, 128, 128])
+        under_chassis = gen.rebuild(under_boot, [gen.Entry(chassis, stop)])
+        self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_chassis).records], [129, 129, 128, 128, 128, 128])
+
+    def test_replace_and_reread_after_renumbering(self):
+        before = hierarchy()
+        h = upvh.parse(before)
+        a, b = gen.identity(h.records[1]), gen.identity(h.records[4])
+        reverse, stop, tail = lamp(lights.REVERSE), lamp(lights.BRAKE), lamp(lights.TAIL)
+        plan = make_plan([reverse, stop, tail])
+        entries = gen.allocate(plan, {reverse.key: a, stop.key: b, tail.key: a})
+        after = gen.rebuild(before, entries)
+        self.assertEqual(gen.rebuild(after, entries), after)
+        h = upvh.parse(after)
+        self.assertEqual([r.type for r in h.records], [4, 1, 17, 17, 3, 1, 17, 3])
+        self.assertEqual([r.marker for r in h.records if r.type == 3], [1, 0])
+        self.assertEqual(h.records[5].raw[0x28:0x2A], b"\x00\x01")
+        self.assertEqual(b"".join(h.table("anim")), bytes(range(80)))
+        self.assertEqual([struct.unpack_from("<I", e, 0x28)[0] for e in h.table("lights")], [2, 0, 1])
+        self.assertEqual([e[0x30:] for e in h.table("lights")], [b"T" * 16] * 3)
+        entries[0] = gen.Entry((b"wronguid", 38, 0, 0), entries[0].lamp)
+        with self.assertRaisesRegex(ValueError, "parent changed"):
+            gen.rebuild(before, entries)

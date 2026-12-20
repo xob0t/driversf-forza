@@ -2953,6 +2953,17 @@ class Texturing:
             out[int(lid) + 1] = (str(getattr(lamp, "function", "other")), str(getattr(lamp, "side", "C")))
         return out
 
+    @staticmethod
+    def _cover_lamp_info(lamps, lb_info, sid, k, lb):
+        # Two same-function emitters can share a donor byte (#831). Keep
+        # each triangle's own side for the channel's L/R area totals. Leave
+        # the switch choice on cross-function fallbacks unchanged.
+        fn, side = lb_info[lb]
+        key = getattr(lamps, "tri_lamp", {}).get((sid, k))
+        if key is not None and lamps.lamps[key].function == fn:
+            side = lamps.lamps[key].side
+        return fn, side
+
     def plan_backing_specs(self, sections, lamps=None) -> tuple[list, list, dict, dict, dict]:
         """Resolve and deduplicate `BackingSpec`s for all opaque (`FORZA_LampBacking`) and
         translucent (`FORZA_LampGlass`) native lamp subsections from the finalized `LampPlan`."""
@@ -3184,7 +3195,7 @@ class Texturing:
                     and lb in lb_info
                 )
                 if is_emit:
-                    fn, side = lb_info[lb]
+                    fn, side = self._cover_lamp_info(lamps, lb_info, sid, k, lb)
                     active_funcs.setdefault(fn, []).append((lb, side, spec, areas_list[idx_i]))
                     gkey = (fn, lb, spec, sw_col)
                 else:
