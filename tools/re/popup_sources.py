@@ -59,14 +59,19 @@ def extra_members(archive, files, media, model):
     # corresponding lowered draw can be in the cockpit carbin instead.
     result = {}
     name = media.lower() + "_lod0.carbin"
-    if name in files:
-        parsed = carbin.parse_full(archive.read(files[name]))
+    data = archive.read(files[name]) if name in files else b""
+    # _parse_section reads a plain ASCII name and a big-endian u32 version.
+    # This also rules out an alternative in a file with no sections at all.
+    lower = data.lower()
+    if data and (model or any(end + version.to_bytes(4) in lower for end in (b"up", b"down") for version in (2, 3))):
+        parsed = carbin.parse_full(data)
         if not parsed.complete:
             raise ValueError(f"incomplete {name}")
         result["lod0"] = {
             s.name: counts(s)
             for s in parsed.sections
             if s.name.lower().startswith(("headlight", "glasslhl", "glassrhl"))
+            or s.name.lower().endswith(("up", "down"))
         }
     if not model and survey.ANIMATION in files:
         groups = forza_gr2.read_animation(archive.read(files[survey.ANIMATION])).groups
@@ -101,9 +106,10 @@ def inventory(row, animation):
                 raise ValueError(f"cache differs from source: {path}")
             if matches := alternatives(path, data, db, media):
                 found[path.name] = matches
-        if not model and not found:
-            return None
         extra = extra_members(archive, files, media, model)
+        lod0_state = any(n.lower().endswith(("up", "down")) for n in extra.get("lod0", {}))
+        if not model and not found and not lod0_state and not any(extra.get("other_headlight_groups", {}).values()):
+            return None
     finally:
         handle.close()
     return {
@@ -128,7 +134,11 @@ def main():
         animations = {(r["media"], r["game"]): r for r in json.loads(args.paths.read_bytes())}
         result = []
         for row in rows:
-            info = inventory(row, animations[row["media"], row["game"]])
+            try:
+                info = inventory(row, animations[row["media"], row["game"]])
+            except ValueError as exc:
+                exc.add_note(row["media"])
+                raise
             if info:
                 result.append(info)
                 print(info["media"], info["game"], info["host"], info["tracks"], info["pairs"], flush=True)
