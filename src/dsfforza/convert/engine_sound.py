@@ -809,6 +809,7 @@ def forza_engine(
         }
         if substitute:
             out["et_substitute"] = substitute
+        disabled = set()
         for emission in emissions or list(EMISSION_GROUP):
             level_key, ht_name = _resolve_upgrade_ht(et, emission)
             if not ht_name or ht_name.lower() in ("na.xml", "na"):
@@ -820,6 +821,10 @@ def forza_engine(
                 ht, _ = tuning.harmonic(ht_name)
             except KeyError as error:
                 out["missing"][emission] = str(error).strip("'\"")
+                continue
+            if ht.bank == "NA.fsb":  # FM4 0x82a793dc..0x82a79410 clears this group's loop count
+                disabled.add(emission)
+                out["missing"][emission] = f"{ht_name}: NA.fsb (disabled)"
                 continue
             hits = [(s, f) for s in sources for f in s.find_name(ht.bank) if fa.BANK_DIR in f.path.lower()]
             if not hits:
@@ -862,6 +867,11 @@ def forza_engine(
                 "dsp_volume": dsp_volume,
                 "dsp_source": dsp_source,
             }
+        from dsfforza.convert import electric_sound
+
+        motor = electric_sound.read_motor(car, game, isos, package, sources, et, out, disabled, cache, vgmstream)
+        if motor:
+            out["motor"] = motor
         return out
     finally:
         for s in sources:
@@ -871,6 +881,8 @@ def forza_engine(
 def pick_emissions(forza: dict, wanted: dict[str, str] | None = None) -> dict[str, str]:
     """Set -> emission: the wanted one, else the first of SET_EMISSIONS the car has;
     the two sets get different emissions when the car has two."""
+    if (motor := forza.get("motor")) and motor.alone:
+        return {"A": "ElectricWet", "B": "ElectricDirect"}
     have = forza["emissions"]
     out = {}
     for name in "AB":
@@ -1172,17 +1184,19 @@ def _pitch_groups(groups: list[dict], pitch: list, owner: dict[int, str]) -> lis
 
 
 def _eligible_slot0_sounds(
-    bank: wb.Bank, vsvh: bytes, sets: dict[str, list[Slot]], slot0_min: dict[str, float] | None
+    bank: wb.Bank, vsvh: bytes, sets: dict[str, list[Slot]], slot0_min: dict[str, float]
 ) -> dict[int, str]:
     """Slot-0 Sound ID -> set name for Sounds eligible for Forza's rpm_min cutoff.
 
     Only applies to a slot-0 Sound when EVERY Switch branch reaching it (e.g. player
     exterior/interior audio_mode + cameratype) also plays another set that covers idle.
     Wwise AI mode (audio_mode=0xa34e9eb1) has Set B only (0 Set A sounds on all 122
-    vanilla templates), so Set B's AI Sounds are excluded and stay audible at idle.
+    vanilla templates), so keep its petrol idle unless a separate motor covers it.
     """
-    if not slot0_min:
-        return {}
+    # Both petrol sets start above idle only when the separate motor
+    # supplies the low range, including set B alone for traffic.
+    if slot0_min.keys() == sets.keys():
+        return {sid: name for name, slots in sets.items() for sid in slots[0].sounds}
     objs = bank.by_id()
     sound_paths: dict[tuple[str, int], set[tuple]] = {}
     path_sets: dict[tuple, set[str]] = {}
@@ -1288,7 +1302,7 @@ def retune(
     rest from VSVH+94/+98), so each crossfade peaks at its loop's Forza recording rpm as
     vanilla's peak at theirs. `slot0_min`: optional per-set Forza rpm_min cutoff above idle
     (FH1 default.xex 0x82bc4f14 mutes a loop below its rpm_min), applied to slot 0's
-    crossfade when the other set covers idle. Then the pitch curves, 1200 * log2(x / R) for
+    crossfade when the other set or the motor covers idle. Then the pitch curves, 1200 * log2(x / R) for
     the new R on x points shared by the loops of each crossfade layer (shared_grid) over
     `span`, the vehicle_rpm range the game sends (vehicle_rpm_span; default VSVH+94..+98)."""
     maps = {
@@ -1300,7 +1314,7 @@ def retune(
     span = span or (float(lo_hi_new[0]), float(lo_hi_new[1]))
     owner = set_of_objects(bank, vsvh)
     sound_media = {sid: s.media for slots in sets.values() for s in slots for sid in s.sounds}
-    slot0_sounds = _eligible_slot0_sounds(bank, vsvh, sets, slot0_min)
+    slot0_sounds = _eligible_slot0_sounds(bank, vsvh, sets, slot0_min) if slot0_min else {}
     counts = {
         "pitch": 0,
         "warped": 0,
@@ -1645,6 +1659,18 @@ def _peak_normalize(x: np.ndarray, target: float = PEAK_TARGET) -> np.ndarray:
     return x * (target / peak) if peak > 0 else x
 
 
+def _hybrid_anchor(anchor_db, recordings, petrol, decoded_rms):
+    # Driver.exe 0x00c7594c clamps each voice at 0 dB. Reduce the shared
+    # offset once so no recording needs more than its decoded RMS, keeping
+    # the ratios between both engines even on the loudest templates.
+    limit = min(r.wav_db - r.source_db for r in recordings.values())
+    for name, rows in petrol.items():
+        for (eff, _, _), wav in zip(rows, decoded_rms[name], strict=True):
+            if eff > 0 and wav > 0:
+                limit = min(limit, 20 * math.log10(wav / eff))
+    return min(anchor_db, limit)
+
+
 def _apply_volume_mix(
     bank: wb.Bank,
     sets: dict[str, list[Slot]],
@@ -1652,6 +1678,7 @@ def _apply_volume_mix(
     decoded_rms: dict[str, list[float]],
     tpl_mix: dict[str, list[tuple[float, float]]],
     forza: dict,
+    recordings,
 ) -> tuple[float, dict[str, list[dict]]]:
     """Compute Forza's per-slot target effective dB (A2_thr0 joint A+B upper-half anchor),
     write Sound.volume onto every Sound of each slot, and return (anchor_db, per-set metrics)."""
@@ -1682,6 +1709,8 @@ def _apply_volume_mix(
             forza_upper += sum(eff * eff for eff, _, _ in rows[half:]) / (len(slots) - half)
 
     anchor_db = 10.0 * math.log10(tpl_upper / forza_upper) if tpl_upper > 0 and forza_upper > 0 else 0.0
+    if recordings:
+        anchor_db = _hybrid_anchor(anchor_db, recordings, forza_slot, decoded_rms)
     objs = bank.by_id()
     metrics: dict[str, list[dict]] = {}
     for name, slots in sets.items():
@@ -1717,52 +1746,16 @@ def _apply_volume_mix(
     return anchor_db, metrics
 
 
-def build_sound(
-    sbak: bytes,
-    vsvh: bytes,
-    forza: dict,
-    *,
-    namespace: int,
-    reserved: set[int],
-    tag: str,
-    emissions: dict[str, str] | None = None,
-    max_seconds: float = MAX_SECONDS[0],
-    engine: int | None = None,
-    bank_name: str | None = None,
-    engine_rpm: tuple[float, float, float] | None = None,
-) -> Sound:
-    """The template bank (sbak, vsvh) with the Forza loops of `forza` (forza_engine).
-    engine_rpm: the car's (p40, p42, p364), for the top of the vehicle_rpm range
-    (vehicle_rpm_span); the car's p596 must be 0 (port_car.fit_forza_sound sets it)."""
-    bank = wb.Bank.parse(sbak)
-    template_vsvh = bytes(vsvh)
-    vsvh = bytearray(vsvh)
-    sets = loop_sets(bank, vsvh)
-    if not sets["A"] or not sets["B"]:
-        raise ValueError("template has no sample loop sets (granular or silent)")
-    if set_media(bank, vsvh) - {s.media for v in sets.values() for s in v}:
-        raise ValueError("template's loop sets play more media than their rpm loops (idle grains)")
-    lo_old, hi_old = struct.unpack_from("<II", vsvh, 0x94)
+def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recordings):
     host_wavs = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
     objs = bank.by_id()
     tpl_mix = {
         name: [slot_mix_info(bank, s, rms(host_wavs[s.media]), objs) for s in slots] for name, slots in sets.items()
     }
+    new_media, new_rpm = {}, {}
     idle, redline = forza["idle"], forza["redline"]
-    if not (0 < idle < 5000 and idle < redline < 15000):
-        raise ValueError(f"idle/redline {idle:g}/{redline:g} outside the VSVH+94/+98 rules")
-    emissions = pick_emissions(forza, emissions)
-
-    report = {
-        "idle": idle,
-        "redline": redline,
-        "et": forza["et"],
-        **({"et_substitute": forza["et_substitute"]} if forza.get("et_substitute") else {}),
-        "template_rpm_range": [lo_old, hi_old],
-        "max_seconds": max_seconds,
-        "sets": {},
-    }
-    new_media, new_rpm, decoded = {}, {}, []
+    lo_old, hi_old = report["template_rpm_range"]
+    max_seconds = report["max_seconds"]
     template = wb.Wem.parse(bank.media[0][1])
     picked = {}  # per set: (emission, loops, chosen, raw_rms, 16-bit peak-normalized loops)
     for name, slots in sets.items():
@@ -1804,7 +1797,7 @@ def build_sound(
         decoded_rms[name] = dec_rms
         loop_rows[name] = rows
 
-    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza)
+    anchor_db, vol_metrics = _apply_volume_mix(bank, sets, picked, decoded_rms, tpl_mix, forza, recordings)
     report["anchor_db"] = round(anchor_db, 2)
     anchor_gain = round(10.0 ** (anchor_db / 20.0), 3)
     for name in sets:
@@ -1824,14 +1817,13 @@ def build_sound(
         }
 
     bank.replace_media(new_media)
-    lo_new, hi_new = int(round(idle)), int(round(redline))
-    span = vehicle_rpm_span(lo_new, hi_new, engine_rpm)
-    report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
     # FH1 default.xex 0x82bc4f00..0x82bc4f34 mutes any loop below its HT rpm_min. Apply that
-    # cutoff to a set's slot 0 when the other set covers idle (never mute both sets at idle).
+    # cutoff to a set's slot 0 when the other set or the separate electric motor covers idle.
     covers_idle = {name: picked[name][2][0].rpm_min <= idle for name in sets}
     slot0_min = {
-        name: float(picked[name][2][0].rpm_min) for name in sets if not covers_idle[name] and any(covers_idle.values())
+        name: float(picked[name][2][0].rpm_min)
+        for name in sets
+        if not covers_idle[name] and (forza.get("motor") or any(covers_idle.values()))
     }
     idle_overlaps = {
         name: overlap for name, (_, _, chosen, *_) in picked.items() if (overlap := _idle_overlap(chosen, idle))
@@ -1842,11 +1834,105 @@ def build_sound(
         sets,
         new_rpm,
         (lo_old, hi_old),
-        (lo_new, hi_new),
+        (round(idle), round(redline)),
         span,
         slot0_min=slot0_min or None,
         idle_overlaps=idle_overlaps,
     )
+    return anchor_db
+
+
+def _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions, recordings):
+    from dsfforza.convert import electric_sound
+
+    # Adding motor children changes the hierarchy. Check the original
+    # template against the retuned bank before permitting that change.
+    host = wb.Bank.parse(sbak)
+    identity = {i: i for i in bank_ids(host, references=False)}
+    problems = same_structure(host, bank, identity, host.bank_id)
+    if problems:
+        raise RuntimeError("invalid pre-motor structure: " + "; ".join(problems[:5]))
+    rows = electric_sound.install(bank, sets, motor, decoded, anchor_db, recordings)
+    report["motor"] = {
+        "bank": "ElectricEngine.fsb",
+        "volume": motor.volume,
+        "anchor_db": round(anchor_db, 2),
+        "layers": rows,
+    }
+    if motor.alone:
+        for name, loops in rows.items():
+            report["sets"][name] = {
+                "emission": emissions[name],
+                "bank": "ElectricEngine.fsb",
+                "available": len(loops),
+                "loops": loops,
+                "gain": motor.volume,
+            }
+    return bank.build()
+
+
+def build_sound(
+    sbak: bytes,
+    vsvh: bytes,
+    forza: dict,
+    *,
+    namespace: int,
+    reserved: set[int],
+    tag: str,
+    emissions: dict[str, str] | None = None,
+    max_seconds: float = MAX_SECONDS[0],
+    engine: int | None = None,
+    bank_name: str | None = None,
+    engine_rpm: tuple[float, float, float] | None = None,
+) -> Sound:
+    """The template bank (sbak, vsvh) with the Forza loops of `forza` (forza_engine).
+    engine_rpm: the car's (p40, p42, p364), for the top of the vehicle_rpm range
+    (vehicle_rpm_span); the car's p596 must be 0 (port_car.fit_forza_sound sets it)."""
+    bank = wb.Bank.parse(sbak)
+    template_vsvh = bytes(vsvh)
+    vsvh = bytearray(vsvh)
+    sets = loop_sets(bank, vsvh)
+    if not sets["A"] or not sets["B"]:
+        raise ValueError("template has no sample loop sets (granular or silent)")
+    if set_media(bank, vsvh) - {s.media for v in sets.values() for s in v}:
+        raise ValueError("template's loop sets play more media than their rpm loops (idle grains)")
+    lo_old, hi_old = struct.unpack_from("<II", vsvh, 0x94)
+    idle, redline = forza["idle"], forza["redline"]
+    motor = forza.get("motor")
+    if not (0 <= idle < 5000 and idle < redline < 15000) or (idle == 0 and not motor):
+        raise ValueError(f"idle/redline {idle:g}/{redline:g} outside the VSVH+94/+98 rules")
+    emissions = pick_emissions(forza, emissions)
+
+    report = {
+        "idle": idle,
+        "redline": redline,
+        "et": forza["et"],
+        **({"et_substitute": forza["et_substitute"]} if forza.get("et_substitute") else {}),
+        "template_rpm_range": [lo_old, hi_old],
+        "max_seconds": max_seconds,
+        "sets": {},
+    }
+    lo_new, hi_new = int(round(idle)), int(round(redline))
+    span = vehicle_rpm_span(lo_new, hi_new, engine_rpm)
+    report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
+    from dsfforza.convert import electric_sound
+
+    decoded = []
+    recordings = electric_sound.encode(bank, motor) if motor else {}
+    if motor and motor.alone:
+        # The original motor signal is already relative to PCM full scale.
+        # There is no simultaneous petrol track to rebase it against.
+        anchor_db = 0.0
+        # Warp the template's non-engine RTPCs and neutralize its layer volumes.
+        report["curves"] = retune(bank, vsvh, {}, {}, (lo_old, hi_old), (lo_new, hi_new), span)
+        # The vanilla Volt (250) has no throttle or backfire event IDs.
+        for off in (0x14, 0x1C, 0x24, 0x28, 0x2C, 0x68, 0x6C, 0x70, 0x74, 0x78):
+            struct.pack_into("<I", vsvh, off, 0)
+    else:
+        anchor_db = _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recordings)
+    structure = sbak
+    if motor:
+        structure = _install_motor(sbak, bank, sets, motor, decoded, anchor_db, report, emissions, recordings)
     struct.pack_into("<II", vsvh, 0x94, lo_new, hi_new)
     old_type = struct.unpack_from("<I", vsvh, ENGINE_TYPE_FIELD)[0]
     if engine is not None:
@@ -1869,7 +1955,7 @@ def build_sound(
             patched.append(f"+{off:02X}")
     raw = bank.build()
     problems = wb.Bank.parse(raw).validate()
-    problems += same_structure(wb.Bank.parse(sbak), wb.Bank.parse(raw), mapping, old_bank)
+    problems += same_structure(wb.Bank.parse(structure), wb.Bank.parse(raw), mapping, old_bank)
     problems += lint_bank(wb.Bank.parse(raw), bytes(vsvh))
     if problems:
         raise RuntimeError("rebuilt bank invalid: " + "; ".join(problems[:5]))
@@ -2027,6 +2113,7 @@ def summary(report: dict) -> dict:
         "pitch_error": report.get("pitch_error"),
         "p596": report.get("p596"),
         "engine_type": report["engine_type"]["state"],
+        **({"motor": report["motor"]["bank"]} if "motor" in report else {}),
         **{
             f"set_{k}": {
                 "emission": s["emission"],
@@ -2239,9 +2326,14 @@ def lint(
             else:
                 shared.add(sid)
     if forza:
+        from dsfforza.convert import electric_sound
+
         lo, hi = struct.unpack_from("<II", vsvh, 0x94)
-        rows.append((0 < lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules"))
         sets = loop_sets(bank, vsvh)
+        valid_idle = lo > 0 or electric_sound.has_motor_layers(bank, sets)
+        rows.append(
+            (valid_idle and lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules")
+        )
         rows.append(
             (all(sets.values()), f"sound: both loop sets hold embedded loops ({len(sets['A'])}+{len(sets['B'])})")
         )
@@ -2388,7 +2480,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             for row in st["loops"]:
                 print(
-                    f"  slot {row['slot']} template {row['template_rpm']:>5} rpm -> {row['forza']:>12} "
+                    f"  slot {row['slot']} template {row['template_rpm'] or '-':>5} rpm -> {row['forza']:>12} "
                     f"{row['rpm']:>5} rpm {row['seconds']:.2f}s {row['bytes']:#x} B"
                 )
         print(

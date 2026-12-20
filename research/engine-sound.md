@@ -1,15 +1,14 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated 2026-12-17. See “Idle handoffs and IMA pulse errors” for the RX-7 and M3 audit (#571, #461).
+Updated 2026-12-20. See “Electric and hybrid cars” for the shared motor event (#497).
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
-DSF bank, keeping the bank's structure, and the bank still checks out
-offline. `port_car`/`port_batch` now do this for every car by default
-(section "In the build"). In the full roster (`out/build`,
-2026-10-28) 571 of 573 cars have it; the Volt and the Leaf keep their
-host's (Forza's bank for them is `NA.fsb`). Nobody has listened to it in
-game yet (#202).
+DSF bank. For electric and hybrid cars the converter also builds motor
+voices from the shared Forza event. `port_car`/`port_batch` do this by
+default (section "In the build"). The 721-car source survey found four
+host fallbacks and one missing hybrid motor. All five now pass offline.
+In-game listening for these cars remains open (#497).
 
 Evidence levels as in `dngvehicles.md`: confirmed-static (code or file
 read), offline-checked (surveys of the vanilla fleet or the Forza files,
@@ -19,6 +18,7 @@ confirmed-runtime yet.
 Tools:
 - `src/dsfforza/formats/wwise_bank.py`: Wwise v48 bank parser, rebuilder and IMA ADPCM codec.
 - `src/dsfforza/convert/engine_sound.py`: Forza to DSF conversion and the archive step.
+- `src/dsfforza/convert/electric_sound.py`: ElectricEngine event and DSF motor voices.
 - `src/dsfforza/formats/forza_audio.py`: Forza FSB, ET and HT access.
 - `tools/ghidra/DecompileRange.java`.
 
@@ -217,8 +217,8 @@ mount priority) is not confirmed. It would need the xex's file lookup (#495).
 template, as `engine_sound convert --package` does): 174 of 176 cars get 8+8 loops, and
 their banks pass the rebuild's validate, same_structure and lint checks. 173 have
 EngineAmbient + Exhaust. BUG_VeyronSS_11 has `NA.xml` for Int and Exh at L0, so it gets
-EngineAmbient on both sets. The two misses keep their host's sound, as the disc's Volt and
-Leaf do:
+EngineAmbient on both sets. Two misses kept their host's sound in this survey, along with
+the disc's Volt and Leaf. See “Electric and hybrid cars” for the later conversion.
 - TES_RoadsterS_11 has `NA_*_HT.xml` (bank `NA.fsb`) for every emission;
 - HON_CRZ_11 (a hybrid) has `audio_rpm_idle="0"`, like the disc's CHE_Volt_11 and NIS_Leaf_11.
 
@@ -241,6 +241,272 @@ name>/`, so no pack's copy can stand in for a disc bank of the same name.
 - The 370Z uses `6N1_350Z` EngAmb, `6N3_350Z` Int and `6N0_VQ35` Exh; FM4 is identical.
 - The RX-7 FD uses the genuine 13B `2RT2_RX7` Exh (14 loops) with the RX-8 for EngAmb and a turbo five for Int.
 - FM4's RX-7 is all RX-8.
+
+## Electric and hybrid cars (#497)
+
+### FM4 selection and RPM (confirmed-static)
+
+`NA.fsb` disables one harmonic group. In FM4 `default.xex`, the loop reader
+at `0x82a7917c` increments r28 at `0x82a7938c` and stores the count at
+`4 * (0x175 + group)` at `0x82a793b4..bc`. The comparison against
+`"NA.fsb"` (`0x82183374`) at `0x82a793dc..0x82a79410` overwrites that
+same count with zero on equality. Even positive placeholder loops in
+`NA_*_HT.xml` cannot play. This says nothing about the other groups.
+
+The motor is an independent event. At `0x823d38f4..3920` the dynamics
+virtual call at +0x400 returns a config number. The game stores
+`config > 5` at +0x10e, reads it at `0x82a85cf0` and passes it to
+`0x82a80260`. A zero skips the lookup of `ElectricEngine/ElectricEngine`
+at `0x82a80284`. Vtable `0x820080e4` points to getter `0x828158e0`.
+Its +0x1b4 field comes from +0x2cb8 (`0x8281e700..704`), in turn from
+the config byte at +0x16a (`0x828a6fcc..fd0`).
+
+The database check for stock cars uses `Data_Car.EngineConfigID`.
+`List_EngineConfig` gives V, W, I, Rotary, F for 1..5 and E, SH, PH,
+SPH for 6..9. As an independent check, joining `List_UpgradeMotor`
+on `Ordinal = Data_Car.Id AND IsStock = 1` in the disc + DLC database
+gives exactly the six cars above 5. The Leaf and Roadster are 6, the
+CR-Z is 8 and the Prius, CT200h and Volt are 9. The conversion reads
+the pack's own merge database for DLC cars. This correspondence was
+checked across the roster. The database loader's byte assignment was
+not traced all the way back to SQL.
+
+- `0x82a7df8c..dff0` reads ET `audio_rpm_idle` and `audio_rpm_redline`
+  into +0x3954/+0x3958 with a 32000 upper limit. Zero idle survives.
+- The update at `0x822f6404` reaches `0x8235ae7c..aef8`. It normalizes
+  physics RPM against +0x394c/+0x3950, maps linearly onto the ET range
+  and writes the result to record +0x80. The call at `0x822f6480`
+  then copies +0x80/+0x88 into the motor's +0x44/+0x48
+  (`0x82353a3c..4c`). `0x82374f20..5c` sets Throttle and ElectricRPM.
+- `0x82a7e378..e3c0` reads ET `ElectricMotorVolume` into +0x433c.
+  `0x82353b7c..98` multiplies it into the event gain. Even the 370Z has
+  this field set to 1, so it cannot identify a motor on its own.
+
+### Recordings and event (confirmed-static, offline-checked)
+
+FM4 disc 1 and FH1 both contain `Media/audio/cars/ElectricMotor/`
+with `electricengine.fev` (3191 bytes) and `electricengine.fsb`
+(17344 bytes, eight XMA recordings). The FSBs are byte-identical.
+The FEVs differ in five bytes. FM4 disc 2 and the 16 packs have
+neither file. There is no `NA.fsb` on these media.
+
+In both FEV1 version 0x400000 files, `ElectricRPM` at 0x5dd has an
+upper bound of 16000 at 0x5f1. The two runs of four 58-byte instances
+start at 0x26f and 0x42d. Each holds a u16 definition index, float
+start and width, then at +22 a u32 auto-pitch flag and float pitch
+reference. Multiplying the normalized references by 16000 predicts all
+eight full `wav/` filenames (3500, 5500, 9500, 12500 RPM in each layer).
+Definitions from 0x817 contain the length-prefixed bank name followed by
+the FSB index. In pitch order these are 1,2,3,0 and 5,6,7,4. Each FSB
+name matches the corresponding FEV name up to the FSB4 truncation.
+
+The three (x, gain, shape) points per layer at 0x37b and 0x52d give
+these RPM gains after scaling x. The direct recordings rise from zero
+at 0 to 0.291971 at 478.974 and 0.794328 at 2383.456. The wet recordings
+remain at zero through 1114.255 (FH1 1114.254) and reach 0.794328 at 2383.456. The
+first direct overlap spans 2702.784 to 5690.656. Both Throttle curves
+reach unity at full load. These observations explain the zero gain at
+rest and supply the fade points without a guessed idle sound.
+
+### Motor level (confirmed-static and offline checks)
+
+FM4 updates the harmonic engine at `0x822f6458` and the motor separately
+at `0x822f6480`. ET `GlobalCarVolume` lives at +0x1f60
+(`0x82a7e4a8..cc`). The harmonic update evaluates it at
+`0x82337080..84`, multiplies the result by +0x3130 and uses that
+product in its volume call at `0x82337a40..5c`. Applying this curve to
+the motor would zero every recording on the three motor-only sources.
+
+Trace the electric call's f1 backwards instead. At `0x82374ee4..f0`
+the event's virtual +0x50 receives f1 unchanged. This is before the
+position, Throttle, ElectricRPM, GasolineEngineState and 3dpandist
+updates. The caller `0x82353a10` builds the gain as follows.
+
+- `0x82353a50..b14` selects virtual +0x150 or +0x158 by record +0x209
+  and multiplies by the listener entry at word index
+  `0xee8 + 0x108 * mode + view`. The CMT parser at `0x82a77ce4`,
+  `0x82a77e04` and `0x82a7833c..88` fills that entry from
+  `Listener/.../OtherVolumes.ElectricMotorVolume`. This field varies
+  with the view. The CT200h's Basic Front, Follow and Cockpit entries
+  are 0.6, 0.4 and 0.9. The CR-Z omits this attribute in both the
+  pack and disc CMT. The listener constructor at `0x82a838b0..c8`
+  starts at +0x39b0 with stride 0x420. It initializes the four
+  motor entries at +0x1d0 + 0x20 within each listener to 0.8
+  (`0x82a76344..68`, `0x82a763d0`, `0x82a763fc`).
+- `0x82353b18..54` multiplies by virtual +0x174 and, when record +0x204
+  differs from -1, a further +0x24 mix scalar. `0x82353b7c..98` finally
+  multiplies by ET `ElectricMotorVolume`. No harmonic curve enters this
+  chain. The converter uses the car and recording gains before the
+  listener mix. DSF owns the camera and bus offsets for both engines.
+  The separate ET `EngineVolume` field at +0x4330 is written at
+  `0x82a7e324`. Neither this motor path nor the traced harmonic volume
+  call reads it. We do not divide by that value.
+
+The FEV also sets **per-recording gain**. At 0x66b the property count
+is six. Six 70-byte records end just before the definition count at
+0x813. The float at +16 in each record is a linear gain. Converting
+to dB yields exactly -8, -9, 0, -2, -5 and -12 to float precision.
+The u32 after each length-prefixed SoundDef name indexes these records.
+The subsequent single wave has weight 100 and its own FSB index.
+Reading the property by FSB order would assign the wrong gain.
+
+| Recording RPM | 3500 | 5500 | 9500 | 12500 |
+|---|---:|---:|---:|---:|
+| Direct property | 0 | 1 | 2 | 3 |
+| Direct dB | -8 | -9 | 0 | -2 |
+| Wet property | 4 | 5 | 2 | 3 |
+| Wet dB | -5 | -12 | 0 | -2 |
+
+The master and event fields at 0x161 and 0x1dd, instance +38 and
+Throttle endpoints at 0x3cf and 0x581 are unity in both projects.
+The converter checks these along with the counts and references.
+The RPM gains remain in the layer curves so each is applied once.
+
+The output reference before the layer fade is decoded source RMS
+at 32 kHz times ET motor level times definition gain. For a hybrid
+this signal shares the exact dB offset already used to transfer its
+petrol mix into the DSF bank. That common offset cancels in their
+ratio. For a motor-only source the reference is the FEV signal
+relative to PCM full scale. There is no petrol track to match, and
+DSF 250 supplies no recorded reference. This preserves the authored
+signal without using the unrelated donor petrol level.
+
+Use the signed 16-bit range for each motor recording and measure RMS
+again after IMA. DSF clamps each voice at 0 dB (`Driver.exe`
+`0x00c7594c`). For a hybrid, each recording therefore bounds the shared
+offset by `20 log10(decoded RMS / source RMS with authored gains)`.
+Take the minimum of the petrol anchor and all these bounds from both
+engines. Clamping each voice separately would change their ratios.
+Subtract decoded RMS in dB and the Player Exterior parent gain before
+quantizing the Sound value to tenths of a dB. The volume RTPCs on
+the RPM layers are already neutralized by `retune`. Assign the same
+Sound value to all copies so the DSF interior and traffic offsets stay
+intact. This specifies the pre-bus conversion. Absolute loudness at the
+listener across the two games remains unmeasured.
+
+Across the 122 templates each set's exterior parents span -5..0 dB.
+Walking every RPM Sound and its parents found no node-level volume
+RTPCs. All volume RTPCs in the associated layers use `vehicle_rpm`.
+In the earlier build, template 179 attenuated direct motor recordings
+by another 1 dB and the CT200h and CR-Z motor paths missed their
+respective +12.65 and +5.34 dB petrol offsets.
+
+To check the mix, rebuild the Volt, CR-Z and CT200h on every eligible
+template, then decode the resulting WEMs and add the parent and Sound
+gains. Compare each motor voice to its pre-fade target and subtract
+each petrol voice's error in the same set to check their relative level.
+With separate clamps, 52 of 122 CT200h conversions missed the ratio by
+as much as 2.384 dB. The shared limit reduced the offset on those 52 by
+0.43..2.39 dB and left the other 70, all CR-Z conversions and the actual
+template 179 offsets unchanged. Across all 366 banks, each motor level
+was within 0.054 dB and every motor-to-petrol ratio within 0.106 dB
+of the pre-listener targets, including voices above redline. These comparisons use
+the report's 0.01 dB precision. The Volt's largest error was 0.029 dB.
+The interior A path retained its -6 dB offset and all B paths matched
+the exterior reference. Every layer volume RTPC was zero.
+
+Two level questions remain on #497. The harmonic multiplier at +0x3130
+and the motor's virtual mix terms above have no demonstrated common
+factor. Even the Follow CMT gain alone differs by 6.02 dB (0.4 vs 0.8)
+between the CT200h and CR-Z. The bank comparison therefore cannot
+predict the motor-to-petrol balance at the listener. Across cars, the
+motor-only path has a 0 dB reference while hybrids inherit the petrol
+offset. Compare isolated motor output at matched RPM, load and camera
+against vanilla DSF before drawing conclusions about overall loudness.
+The combined sweep RMS below includes petrol on hybrids.
+
+### Conversion to DSF
+
+The converter requires the original ET, a positive motor level, and either
+three explicitly disabled HT groups or three usable groups whose first
+audible loops all start above idle. FM4 also requires the config check.
+FH1 also checks the dynamics config against 5. The virtual +0x44c
+result becomes `config > 5` at +0x113 (`0x824d690c..693c`).
+`0x82bd2f2c..30` passes this byte to `0x82bcb4e8` where zero skips
+the event lookup at `0x82bcb50c`. This gate predicts that FH1 skips
+the motor event for its traffic Leaf (config 3). FM4 enables the event
+for the same NIS_Leaf_11 (config 6). For FH1 ports we require the
+FM4 motor-only tuning shared by the
+Volt, Leaf and Roadster.
+All three groups must be explicitly disabled, with zero cylinders,
+0..13999 audio RPM, motor level 0.35 and all ten `GlobalCarVolume`
+coefficients and knots zero. The FH1 and FM4 Leaf ETs differ only in
+`ShiftVolumeScalar` and a comment, and the motor FSBs are identical.
+The port deliberately uses FM4's selection with the matching FH1 media.
+The FH1 prediction has no in-game audio capture. The FH1 Prius has a usable traffic
+exhaust and two disabled groups, so it keeps its existing conversion.
+
+Both files must resolve through the supplied `forza_audio.Source` objects
+on every conversion. The bank contents key the decoded WAV cache and use
+the same decoder as petrol banks. A pack alone fails with `no FM4 disc
+images`. With only disc 2 the Tesla lacks the NA HT files and the CR-Z
+lacks complete emissions. A partial CR-Z cannot pass the zero-idle check.
+
+| Production source | Audio RPM | Motor level | First active ExhaustL min (sample) | First active EngineAmbient min (sample) |
+|---|---:|---:|---:|---:|
+| FM4 Volt, FH1 Leaf, FM4 DLC Roadster | 0..13999 | 0.35 | disabled | disabled |
+| FM4 DLC CR-Z | 0..5800 | 0.30 | 810 (930) | 1127 (1370) |
+| FM4 CT200h | 869..5515 | 0.25 | 3433 (3876) | 4016 (4433) |
+
+The CR-Z uses `4N3_B16a_CRZ_Exh_HT.xml` and `4N0_B20a_CRZ_EngAmb_HT.xml`.
+The CT200h uses the Prius pair in “Muted HT loops”. Its intake begins at
+1280 and stays outside the two selected petrol sets. Both hybrids keep
+their petrol recordings. With a motor covering the low range the converter
+can respect both HT lower bounds, including traffic's B-only path.
+
+DSF has its own Volt (250). Its v48 bank contains no embedded media.
+Set A uses twelve plugin voices (0x640002), B is absent and +94/+98
+are zero. The port uses DSF's sample playback path to carry the Forza
+recordings. Like 250, motor-only ports clear throttle and backfire
+event references. They replace every template RPM voice and remove its
+media. The template's gear events and shared HUD tone switch remain.
+`FUN_00552920` accepts zero at +94 (see “VSVH”). The converter allows
+zero idle only with the separate motor. The archive lint checks for
+all four motor references in both sets with pitch curves ending at
+16000. A structure comparison checks the original template against
+the retuned bank before adding motor children. A second comparison
+checks the expanded bank across the final ID remap.
+
+Each RPM layer gets four motor voices sharing the same four recordings
+per set. B carries the direct recordings so AI can hear them. A adds
+the wet layer. Use linear gain points and DSF's sine in / reciprocal
+out over the event's overlaps. Pitch uses the existing logarithmic rule
+and ±4800 cent bound with shared knots across overlapping motor and
+petrol voices, including the serialized float32 fade boundaries. Motor
+pitch holds at the event's 16000 RPM limit. These are DSF routing and
+interpolation choices. The templates supply camera, bus and load behavior.
+We use the full-load source gains and do not emulate FMOD throttle DSP.
+
+### Checks and limits (offline, 2026-12-20)
+
+Of 721 production source choices, 710 ordinary ETs and six substitutes
+stay outside the motor path. The five above include all four former
+fallbacks, projecting 717 to 721 Forza banks. Seven cars rebuilt,
+including the 370Z and RX-7 controls. Their SBAK, VSVH and sweep WAV
+were byte-identical to master. Separate FM4 Leaf and Prius conversions
+also selected the expected event. On all 122 eligible vanilla templates
+the Volt conversion left exactly eight motor media under the play events.
+
+All five banks parsed with wwiser. vgmstream agreed sample-for-sample
+with the WEM decoder on 40/40 motor recordings. SNR against the decoded
+XMA resampled to 32 kHz and normalized to the encoder's input peak was
+40.95..51.85 dB. Largest absolute last-to-first sample step was 0.126
+full scale. In the offline sweep WAVs, RMS during the idle (0..1 s)
+and redline (7..8 s) holds was 0 and 0.10940 for the motor-only cars,
+0 and 0.27020 for the CR-Z, 0.03365 and 0.21934 for the CT200h. These
+figures include the sweep renderer's 0.9 peak limit. Every B layer covered each
+integer RPM from max(1, idle) to redline. The six hybrid layer onsets
+matched the table. Overlap detune was 0.0 cents and pitch error at most
+27.9 cents within the event on these five production banks. Across the
+122 templates using the default RPM span, the largest overlap detune
+was 1.0 cent on the CR-Z and 0.2 on the CT200h.
+Against unbounded pitch the three motor-only
+reports show 272.7..312.9 cents at theoretical overrun (18721..19162 RPM)
+because the event ends at 16000.
+
+These checks do not measure in-game audibility, the final load mix,
+loop seams or voice limits. Verify launch, hybrid handoffs and overrun
+in an unmuted game (#497).
 
 ## Pitch and crossfades (#461)
 
@@ -388,11 +654,10 @@ multiplied their PCM by `0.0` and encoded all-zero silence into the bank:
   loops 1 and 2) was previously hidden because a zero-PCM slot sat between them.
 - **Hybrid note (`LEX_CT200h_11`, see #497):** uses FM4's Prius HT files
   (`4N0_AusMini_Prius_EngAmb_HT.xml`, `4N2_SVTF_Prius_Exh_HT.xml`), which mute loops 0..8
-  (923..3849 rpm) without widening loop 9's `rpm_min` (electric drive at low rpm). Filtering
+  in EngineAmbient and 0..7 in ExhaustL. Filtering
   `volume <= 0` leaves 4 usable active EngAmb loops (`4433..6011`) and 5 Exh loops
-  (`3876..6024`), so the lowest active loop is pitched down to `0.196×`/`0.224×` at idle
-  (`869 rpm`) instead of playing silence below ~4400 rpm. Proper hybrid/electric low-rpm
-  handling belongs with #497.
+  (`3876..6024`) within the selection range. The earlier conversion pitched the first
+  ones down to `0.196×`/`0.224×` at idle (`869 rpm`). The separate motor now covers idle.
 
 ## Volume mixing (#571)
 
@@ -734,7 +999,7 @@ All existing accelerated kernels are unchanged.
 Local runs in `out/audit/{before,final}` used the 721 production choices
 of game, package, template, cap and VO3D (40, 42, 364), rebuilding the
 717 Forza banks against b0cea089 and this change. The Leaf, Volt, CR-Z
-and Tesla Roadster retain host audio (#497). The three additional FM4
+and Tesla Roadster retained host audio in this survey (#497). The three additional FM4
 versions of the FH1 RX-7, E30 and E92 are outside these counts. Decode
 each SBAK WEM, compare with the same peak-normalized bank-rate PCM and
 run `render_sweep` at full load with seconds (1, 4, 0.5, 2, 0.5).
@@ -818,8 +1083,8 @@ listening. The 99 large slot-level differences remain open under #571.
    `out/cache/sound/<game>/<bank>/` (each worker decodes into its own temporary folder and renames
    it, so parallel workers sharing a bank don't race). Set A takes EngineAmbient, else
    EngineIntake, else Exhaust; set B takes Exhaust, else the other two (`SET_EMISSIONS`). Some
-   traffic/electric cars have `NA_*_HT.xml` for an emission, falling back to another available
-   emission.
+   cars disable an emission with `NA.fsb` and use another available emission. Electric and
+   hybrid sources also resolve the shared event as described in “Electric and hybrid cars”.
 2. **Template.** `engine_sound.vanilla_index` (cached in
    `out/cache/sound/vanilla-banks.json`) lists the vanilla banks with the 370Z
    layout: two loop sets of 6 to 8 loops (Sounds with an rpm pitch curve)
@@ -840,7 +1105,8 @@ listening. The 99 large slot-level differences remain open under #571.
    selected (`pick_loops`, "Muted HT loops"). As many as the template set has slots
    are picked; a car with fewer usable loops (the Durango: 5 Exh loops) gets the
    largest rpm gap split by a copy of its lower loop resampled to the gap's
-   geometric middle, instead of duplicate loops at one rpm.
+   geometric middle, instead of duplicate loops at one rpm. The motor uses all eight
+   recordings with the event's own regions.
 4. **Pitch.** Curves and crossfades as in "Pitch and crossfades"; the VO3D's p596 becomes 0
    with the Forza bank, and the bank is built for the car's p40, p42 and p364.
 5. **Engine type.** VSVH+4C from the Forza cylinder count and layout
@@ -999,10 +1265,11 @@ with the same 40 cars at the same IDs (checked on `out/build`). Tracked in
 - Everything in game (above; #202, #571). Nobody has listened to #461 or #571 in game yet
   (test VMs are muted); in particular, verify idle loudness, loop smoothness, and remaining
   Forza-authored idle steps (e.g. `DOD_ChargerSRT8_06`, `NIS_370Z_10`, `MCL_F1_93`) on unmuted
-  hardware, plus hybrid electric low-rpm handling (`LEX_CT200h_11`, #497).
+  hardware. Check the electric motor at launch and through each hybrid petrol onset (#497).
 - Whether `vehicle_gear_direction` is ever set (no setter was found). (ParamIDs 1, 6 and 11
   are now resolved: `AKPLUGINID_PARAMETRICEQ` `0x690003` Bands 1/2/3 Gain; "Volume mixing (#571)".
   Forza's physics-to-audio RPM mapping is now confirmed-static; #548.)
 - VSVH+4C is now set from the Forza engine; what the tone adds is not heard yet.
 - Intake mixing (option above) and the right exhaust channel (ExhaustR, the right half of stereo subsongs) are not used.
-- Templates come from the sound ranking; the template's backfire pop and gear events stay (the pop is a 0.2 s media of the template's engine).
+- Templates come from the sound ranking. Their gear events stay. The template backfire pop
+  (0.2 s of its engine) is disabled on motor-only cars.
