@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -71,6 +72,7 @@ MIN_LIT_PX = 25
 GLOW_ON_FLOOR = 0.03
 GLOW_OFF_CEIL = 0.015
 GLOW_REL_SHARE = 0.10
+DEAD_LAMP_WEIGHT = 3.5  # Same severity for a lost cabin lamp as for a whole dark end.
 
 # Thresholds for flagging per-state failures (objective visual/physical criteria).
 LIMITS = {
@@ -253,8 +255,12 @@ def _shade_forza_head_proxy(scene: cr.Scene, frame: cr.Frame, origins: list[fr.O
 
 
 def _ref_lamp_mask(frame: cr.Frame, origins: list[fr.Origin], region_name: str, scene: cr.Scene) -> np.ndarray:
-    h, w = frame.view.height, frame.view.width
     is_reg = np.array([o.region == region_name for o in origins], bool)
+    return _origin_mask(frame, scene, is_reg)
+
+
+def _origin_mask(frame: cr.Frame, scene: cr.Scene, is_reg: np.ndarray) -> np.ndarray:
+    h, w = frame.view.height, frame.view.width
     mask = np.zeros(h * w, bool)
     hit = frame.tri >= 0
     if hit.any():
@@ -262,6 +268,75 @@ def _ref_lamp_mask(frame: cr.Frame, origins: list[fr.Origin], region_name: str, 
     for on, gtri in reversed(frame.layers):
         mask[on] |= is_reg[scene.tag[gtri]]
     return mask.reshape(h, w)
+
+
+def _bound_brake_triangles(scene: cr.Scene, source: np.ndarray) -> int:
+    """Count matches even if hidden by the roof or too small to rasterize.
+    Compare the three corners, consuming a drawn triangle only once."""
+    from dsfforza.convert import lights
+    from dsfforza.formats.vehicle_mesh import POSITION_SCALE
+
+    if scene.lamp is None or not scene.lamps:
+        return 0
+    brakes = np.array(
+        [lights.lamp_level(lp.type, MASK_BRAKE) > lights.lamp_level(lp.type, MASK_RUN) for lp in scene.lamps]
+    )
+    drawn = scene.pos[(scene.lamp >= 0) & brakes[scene.lamp]]
+    # Half a DSF position step plus half a unit of the four-decimal dy/dz
+    # in the placement report (conversion.py). Triangle order can change.
+    tolerance = POSITION_SCALE / 2 + 0.0001 / 2
+    used = np.zeros(len(drawn), bool)
+    centres = drawn.mean(axis=1)
+    for tri in source:
+        near = np.flatnonzero(~used & (np.abs(centres - tri.mean(axis=0)).max(axis=1) <= tolerance))
+        for k in near:
+            if any(np.abs(drawn[k, order] - tri).max() <= tolerance for order in itertools.permutations(range(3))):
+                used[k] = True
+                break
+    return int(used.sum())
+
+
+def _audit_cabin_brake(inp, frame, ours_delta, ref_delta, metrics, flags):
+    """Check brake response separately so large working side clusters cannot
+    hide a dropped window lamp in the whole-end metrics (#816)."""
+    from dsfforza.convert import lights
+
+    cabin = np.array(
+        [
+            o.region == fr.REAR_LAMPS
+            and fr.CABIN_SECTION.match(o.section) is not None
+            # tail_light* reads the brake register in both games. The
+            # broader TAIL family also includes running-only taillightst.
+            and (o.technique.lower() in lights.FH1_BRAKE_ONLY or o.function == lights.BRAKE)
+            for o in inp.origins
+        ]
+    )
+    if not cabin.any():
+        return
+    source = inp.ref.pos[cabin[inp.ref.tag]]
+    bound = _bound_brake_triangles(inp.ours, source)
+    lit = _origin_mask(frame, inp.ref, cabin) & (ref_delta.max(axis=-1) > GLOW_ON_FLOOR)
+    responding = int((lit & (ours_delta.max(axis=-1) > GLOW_ON_FLOOR)).sum())
+    metrics["cabin"] = {
+        "triangles": len(source),
+        "bound": bound,
+        "ref_lit_px": int(lit.sum()),
+        "responding_px": responding,
+    }
+    if bound < len(source) or (lit.any() and not responding):
+        missing = 1 - bound / len(source) if bound < len(source) else 1.0
+        flags.append(
+            _flag_entry(
+                "rear",
+                "brake",
+                "dead_cabin_lamp",
+                missing,
+                missing * DEAD_LAMP_WEIGHT,
+                [RC_MISSING_SLOT if bound < len(source) else RC_GEOM_PROG],
+                f"Cabin stop lamp: {bound}/{len(source)} brake-bound triangles, "
+                f"{responding}/{lit.sum()} Forza brake pixels respond",
+            )
+        )
 
 
 def _dsf_maps(frame: cr.Frame, scene: cr.Scene) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -721,7 +796,7 @@ def _lit_flags(view: str, state: str, m: dict, meta: dict) -> list[dict]:
                 state,
                 "dead_lamp",
                 dead,
-                dead * 3.5,
+                dead * DEAD_LAMP_WEIGHT,
                 causes,
                 f"{dead:.0%} Forza lit pixels dead in DSF (ref={ref_lit}px, ours={ours_lit}px)",
             )
@@ -1035,6 +1110,7 @@ def _score_rear_states(
 
     # Brake: direct 1:1 on both FH1 and FM4!
     metrics["brake"] = score_lit_state(ours_brk, ours_off, ref_brk, ref_off, roi, mode="direct")
+    _audit_cabin_brake(inp, ref_frame, ours_brk - ours_run, ref_brk - ref_run, metrics["brake"], flags)
     flags.extend(_lit_flags("rear", "brake", metrics["brake"], meta))
 
     # Reverse: pure reverse delta isolates reverse lamps cleanly from running tails.

@@ -1198,6 +1198,72 @@ def test_chase_cabin_is_the_cockpit_cabin_without_outside_parts_or_glass():
     }
 
 
+def test_chase_exterior_keeps_original_lamp_bindings_and_companion_optics():
+    from dsfforza.convert import lights
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.dsf_common import Placement
+
+    section = _quad_section(
+        "interior",
+        [(-1, 0, 1), (1, 0, 1), (1, 1, 1), (-1, 1, 1)],
+        ("interior", "tail_light", "detail_glass_red", "lights_glass", "reflector", "tail_light2"),
+    )
+    section.lod_vertices = section.lod0_vertices
+    for u in section.subsections:
+        u.lod = 1
+    section.subsections[-1].lod = 2
+    shell = _point_section("body", [(0, 0, 0)], "body")
+    seat = _point_section("seatL", [(0, 0, 0)], "reflector")
+    body = [shell, section, seat]
+    plan = lights.LampPlan.build(body, Placement(0, 0), 0, fh1=True)
+    for lamp in plan.lamps.values():
+        lamp.light_id = 4
+    outside, retained = chase.exterior_sections(body, 1)
+    assert outside is shell and retained is not section
+    assert retained.lod_vertices is section.lod_vertices
+    assert [u.material for u in retained.subsections] == ["tail_light", "detail_glass_red", "lights_glass"]
+    emitter = retained.subsections[0]
+    assert emitter is section.subsections[1]
+    assert plan.emit_light_map(emitter) == {0: 5, 1: 5}
+    assert len(section.subsections) == 6  # full entry and original-cabin fallback
+    assert chase.exterior_sections(body, 2)[1].subsections == [section.subsections[-1]]
+
+    # The FM4 911 GT3 Cup's cabin head_light is passive dashboard trim.
+    assert chase.exterior_sections([_point_section("interior", [(0, 0, 0)], "head_light")], 1) == []
+    reverse = _point_section("interior", [(0, 0, 0)], "reverse_light")
+    assert chase.exterior_sections([reverse], 1)[0].subsections[0] is reverse.subsections[0]
+
+
+def test_chase_lamp_cuts_only_the_occluding_part_of_the_new_housing():
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.dsf_common import Placement
+
+    def panel(z, materials, r=1):
+        return _quad_section("interior", [(-r, -r, z), (r, -r, z), (r, r, z), (-r, r, z)], materials)
+
+    lamp = panel(1, ("tail_light",))
+    lamp.lod_vertices = lamp.lod0_vertices
+    lamp.subsections[0].lod = 1
+    trim = panel(2, ("plastic", "Tail_light_lod0"), r=2)
+    for v in trim.lod0_vertices:
+        v.uv0 = v.position[:2]
+    c = chase.ChaseCabin(Placement(0, 0), [lamp], 1, chase_distance=3, chase_height=2)
+    # At z=2 the opening contains the 2x2 axial footprint and a trapezoid
+    # above it, tapering to width 1 at y=1.5 halfway to the chase eye.
+    (cut,) = chase.prepare_chase_cabin(c, {"interior": trim})
+    assert [u.material for u in cut.subsections] == ["plastic"]
+    area = 0.0
+    for tri in cut.subsections[0].triangles():
+        a, b, d = (cut.lod0_vertices[i] for i in tri)
+        assert all(v.uv0 == v.position[:2] for v in (a, b, d))
+        area += cockpit._cross(cockpit._sub(b.position, a.position), cockpit._sub(d.position, a.position))[2] / 2
+    assert math.isclose(area, 16 - 4 - 0.75)
+    assert len(trim.lod0_vertices) == 4 and len(trim.subsections) == 2  # driver's head view untouched
+    behind = panel(0, ("plastic",))
+    (uncut,) = chase.prepare_chase_cabin(c, {"interior": behind})
+    assert uncut.subsections[0] is behind.subsections[0]
+
+
 def test_chase_eyes_ring_the_car_at_the_chase_camera():
     # The probe logs DSF's chase camera 5.5 to 5.8 m behind the car's origin, 1.65 to 1.77 m
     # up (cameraMode Normal); the ring is at that distance and height all round, in Forza space.

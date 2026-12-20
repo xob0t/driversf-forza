@@ -992,10 +992,12 @@ def lamp_function(technique: str, section: str, family: str | None) -> str | Non
 def region_of(section: str, technique: str, role: str, family: str | None, front: bool) -> tuple[str, str]:
     """(region, lamp function) of a body subsection's triangle."""
     from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.cockpit.chase_lamps import is_lamp_part
 
     t = fm.technique_source(technique).lower()
-    if CABIN_SECTION.match(section) or t in ("interior", "interior_banner"):
-        return CABIN, ""  # seen through the windows only
+    # Main-carbin cabin sections also carry exterior emitters and their optics (#816).
+    if (CABIN_SECTION.match(section) or t in ("interior", "interior_banner")) and not is_lamp_part(t):
+        return CABIN, ""
     if is_window(section, t):
         return GLASS, ""
     function = lamp_function(t, section, family)
