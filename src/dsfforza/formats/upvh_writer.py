@@ -62,6 +62,10 @@ def _models(h: upvh.Hierarchy) -> list[bytes]:
 
 @dataclass(eq=False)
 class Node:
+    """The record supplies template bytes and part bindings. Entries own
+    the rows keyed by upvh.TABLES names. Children determine record order.
+    """
+
     record: upvh.Record
     entries: dict[str, bytes] = field(default_factory=dict)
     collision: bytes | None = None
@@ -174,13 +178,22 @@ def _records(nodes: list[Node]) -> list[bytearray]:
     return rows
 
 
+def _nested_headlight(node):
+    r = node.record
+    return (
+        r.type == 1
+        and r.role in (50, 51)
+        and any(c.record.type == 1 and c.record.role == r.role for c in node.children)
+    )
+
+
 def _tree_fields(nodes, rows):
     # Compute after indexing: +0x1C says which nodes actually have hinges.
     for node, raw, fields in zip(nodes, rows, upvh.tree_fields(rows), strict=True):
         part, leaf, pops = fields
         raw[12] = (raw[12] & ~1) | part
         if node._extra_pop:
-            if fields != (1, 0, 0) or node.record.role not in (50, 51):
+            if fields != (1, 0, 0) or not _nested_headlight(node):
                 raise ValueError("edit changes an unresolved headlight pop")
             pops = 1
         struct.pack_into("<HH", raw, 0x16, leaf, pops)
@@ -319,13 +332,7 @@ def _read_fields(nodes):
         if actual == expected:
             continue
         # Preserve the three nested headlight exceptions on import only.
-        if (
-            r.type == 1
-            and r.role in (50, 51)
-            and expected == (1, 0, 0)
-            and actual == (1, 0, 1)
-            and any(c.record.role == r.role and c.record.type == 1 for c in node.children)
-        ):
+        if expected == (1, 0, 0) and actual == (1, 0, 1) and _nested_headlight(node):
             node._extra_pop = True
         else:
             raise ValueError(f"record {r.index}: stale tree fields")

@@ -141,3 +141,85 @@ class Writer(unittest.TestCase):
             broken[offset] = value
             with self.assertRaises(ValueError):
                 Tree.decode(bytes(broken))
+
+    def test_headlight_exception_is_import_only(self):
+        tree = _tree()
+        outer = _node(1, 51, 3, 3)
+        outer.children.append(_node(1, 51, 4, 4))
+        tree.root.children[0].children.append(outer)
+        raw = bytearray(tree.encode())
+        self.assertEqual(raw[96 + 6 * 80 + 24], 0)
+        raw[96 + 6 * 80 + 24] = 1
+        decoded = Tree.decode(bytes(raw))
+        self.assertEqual(decoded.encode(), raw)
+        decoded.root.children[0].children[-1].children.clear()
+        with self.assertRaisesRegex(ValueError, "headlight pop"):
+            decoded.encode()
+
+
+class SourceReplay(unittest.TestCase):
+    def test_missing_marker_needs_unique_section_pair_and_body(self):
+        from tools.re import upvh_survey
+
+        from dsfforza.convert.exhaust import Tip
+
+        tree = _tree()
+        body = tree.root.children[0]
+        tips = [Tip((0, 0, -2), (0, 0, -1), (0.1, 0.1))]
+        named = [("exhausta", tips)]
+        sections = {"1": {"exhausta": {"0,0 chassis": 5}}}
+        resolve = upvh_survey._new_parents
+        self.assertEqual(resolve(tree, named, tips, sections), [body])
+        self.assertEqual(resolve(tree, named * 2, tips, sections), "no unique section")
+        self.assertEqual(resolve(tree, named, tips, {"1": {}}), "no unique damage pair")
+        mixed = {**sections, "3": {"exhausta": {"1,1 door": 2}}}
+        self.assertEqual(resolve(tree, named, tips, mixed), "no unique damage pair")
+        body.children.insert(0, _node(1, 0, -1, 0))
+        self.assertEqual(resolve(tree, named, tips, sections), "no unique body")
+        body.children.pop(0)
+        body.entries.clear()
+        self.assertEqual(resolve(tree, named, tips, sections), "no unique body")
+
+    def test_shared_wheel_uses_front_size_for_both_cylinders(self):
+        from tools.re import upvh_survey
+
+        from dsfforza.convert.forza2dsf.car import CarDims
+
+        template = bytearray(_model(1))
+        struct.pack_into("<I", template, 84, 0x901)
+        dims = CarDims(2.5, 0, 1.75, 0.25, 0.25, "test")
+        tyres = {"front": (0.5, 0.25), "rear": (0.75, 0.375)}
+        for split in (False, True):
+            tree = _tree()
+            for role in (28, 27, 30, 29):
+                wheel = _node(2, role, 0, 0, wheels=bytes(32), hinges=bytes(48))
+                wheel.collision = bytes(template)
+                tree.root.children[0].children.append(wheel)
+            upvh_survey._axles(tree, dims, tyres, {}, split=split)
+            data = upvh_survey._wheel_data(Tree.decode(tree.encode()))
+            for role, (hub, hinge, model) in data.items():
+                self.assertEqual(hub[:12], hinge[:12])
+                diameter, width = tyres["rear" if split and role in (29, 30) else "front"]
+                self.assertEqual(struct.unpack_from("<3f", model, 96), (width / 2, diameter / 2, 0))
+                x, _, z = struct.unpack_from("<3f", hub)
+                self.assertEqual(x, (1.75 - width) / 2 * (1 if role in (27, 29) else -1))
+                self.assertEqual(z, 1.25 if role in (27, 28) else -1.25)
+
+    def test_new_exhaust_leaves_and_ambiguous_parents(self):
+        from tools.re import upvh_survey
+
+        from dsfforza.convert.exhaust import Tip
+
+        tree = _tree()
+        body = tree.root.children[0]
+        body.children.append(_node(3, 77, markers=bytes(32)))
+        tips = [Tip((x, 0, -2), (0, 0, -1), (0.1, 0.1)) for x in (-0.5, 0.5)]
+        self.assertEqual(upvh_survey._exhausts(tree, tips), "generated")
+        result = Tree.decode(tree.encode())
+        markers = upvh_survey._markers(result)
+        self.assertEqual([struct.unpack_from("<4f", m) for _, _, m in markers], [(*t.centre, 1) for t in tips])
+        self.assertEqual([role for _, role, _ in markers], [38, 38])
+        body.children[0].children.append(body.children.pop())
+        before = tree.encode()
+        self.assertEqual(upvh_survey._exhausts(tree, tips[:1]), "multiple parents")
+        self.assertEqual(tree.encode(), before)
