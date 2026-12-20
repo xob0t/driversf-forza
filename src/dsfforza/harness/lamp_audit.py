@@ -270,7 +270,7 @@ def _origin_mask(frame: cr.Frame, scene: cr.Scene, is_reg: np.ndarray) -> np.nda
     return mask.reshape(h, w)
 
 
-def _bound_brake_triangles(scene: cr.Scene, source: np.ndarray) -> int:
+def _bound_triangles(scene: cr.Scene, source: np.ndarray, mask: int) -> int:
     """Count matches even if hidden by the roof or too small to rasterize.
     Compare the three corners, consuming a drawn triangle only once."""
     from dsfforza.convert import lights
@@ -278,10 +278,8 @@ def _bound_brake_triangles(scene: cr.Scene, source: np.ndarray) -> int:
 
     if scene.lamp is None or not scene.lamps:
         return 0
-    brakes = np.array(
-        [lights.lamp_level(lp.type, MASK_BRAKE) > lights.lamp_level(lp.type, MASK_RUN) for lp in scene.lamps]
-    )
-    drawn = scene.pos[(scene.lamp >= 0) & brakes[scene.lamp]]
+    active = np.array([lights.lamp_level(lp.type, mask) > lights.lamp_level(lp.type, MASK_RUN) for lp in scene.lamps])
+    drawn = scene.pos[(scene.lamp >= 0) & active[scene.lamp]]
     # Half a DSF position step plus half a unit of the four-decimal dy/dz
     # in the placement report (conversion.py). Triangle order can change.
     tolerance = POSITION_SCALE / 2 + 0.0001 / 2
@@ -296,25 +294,30 @@ def _bound_brake_triangles(scene: cr.Scene, source: np.ndarray) -> int:
     return int(used.sum())
 
 
-def _audit_cabin_brake(inp, frame, ours_delta, ref_delta, metrics, flags):
-    """Check brake response separately so large working side clusters cannot
-    hide a dropped window lamp in the whole-end metrics (#816)."""
+def _audit_cabin_lamp(inp, frame, mask, ours_delta, ref_delta, metrics, flags):
+    """Large working side clusters can hide a missing window lamp or bulb
+    in the whole-end metrics (#816). Check the cabin emitters separately."""
     from dsfforza.convert import lights
+
+    state = {MASK_BRAKE: "brake", MASK_REV: "reverse"}[mask]
+
+    def responds(origin):
+        if mask == MASK_REV:
+            return origin.function == lights.REVERSE
+        # tail_light* reads the brake register in both games. The
+        # broader TAIL family also includes running-only taillightst.
+        return origin.technique.lower() in lights.FH1_BRAKE_ONLY or origin.function == lights.BRAKE
 
     cabin = np.array(
         [
-            o.region == fr.REAR_LAMPS
-            and fr.CABIN_SECTION.match(o.section) is not None
-            # tail_light* reads the brake register in both games. The
-            # broader TAIL family also includes running-only taillightst.
-            and (o.technique.lower() in lights.FH1_BRAKE_ONLY or o.function == lights.BRAKE)
+            o.region == fr.REAR_LAMPS and fr.CABIN_SECTION.match(o.section) is not None and responds(o)
             for o in inp.origins
         ]
     )
     if not cabin.any():
         return
     source = inp.ref.pos[cabin[inp.ref.tag]]
-    bound = _bound_brake_triangles(inp.ours, source)
+    bound = _bound_triangles(inp.ours, source, mask)
     lit = _origin_mask(frame, inp.ref, cabin) & (ref_delta.max(axis=-1) > GLOW_ON_FLOOR)
     responding = int((lit & (ours_delta.max(axis=-1) > GLOW_ON_FLOOR)).sum())
     metrics["cabin"] = {
@@ -328,13 +331,13 @@ def _audit_cabin_brake(inp, frame, ours_delta, ref_delta, metrics, flags):
         flags.append(
             _flag_entry(
                 "rear",
-                "brake",
+                state,
                 "dead_cabin_lamp",
                 missing,
                 missing * DEAD_LAMP_WEIGHT,
                 [RC_MISSING_SLOT if bound < len(source) else RC_GEOM_PROG],
-                f"Cabin stop lamp: {bound}/{len(source)} brake-bound triangles, "
-                f"{responding}/{lit.sum()} Forza brake pixels respond",
+                f"Cabin {state} lamp: {bound}/{len(source)} {state}-bound triangles, "
+                f"{responding}/{lit.sum()} Forza {state} pixels respond",
             )
         )
 
@@ -1110,12 +1113,13 @@ def _score_rear_states(
 
     # Brake: direct 1:1 on both FH1 and FM4!
     metrics["brake"] = score_lit_state(ours_brk, ours_off, ref_brk, ref_off, roi, mode="direct")
-    _audit_cabin_brake(inp, ref_frame, ours_brk - ours_run, ref_brk - ref_run, metrics["brake"], flags)
+    _audit_cabin_lamp(inp, ref_frame, MASK_BRAKE, ours_brk - ours_run, ref_brk - ref_run, metrics["brake"], flags)
     flags.extend(_lit_flags("rear", "brake", metrics["brake"], meta))
 
     # Reverse: pure reverse delta isolates reverse lamps cleanly from running tails.
     ref_rev_base = ref_run if has_native_run else ref_off
     metrics["reverse"] = score_lit_state(ours_rev, ours_run, ref_rev, ref_rev_base, roi, mode="direct")
+    _audit_cabin_lamp(inp, ref_frame, MASK_REV, ours_rev - ours_run, ref_rev - ref_rev_base, metrics["reverse"], flags)
     flags.extend(_lit_flags("rear", "reverse", metrics["reverse"], meta))
 
     # Indicator: FH1 pure indicator delta; FM4 has no indicator shader.

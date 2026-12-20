@@ -61,9 +61,9 @@ def test_cabin_stop_lamp_is_checked_separately_even_when_small_or_hidden():
     dark = glow.copy()
     dark[0, 0] = 0
 
-    def audit(delta):
+    def audit(delta, mask=la.MASK_BRAKE):
         metrics, flags = {}, []
-        la._audit_cabin_brake(inp, frame, delta, glow, metrics, flags)
+        la._audit_cabin_lamp(inp, frame, mask, delta, glow, metrics, flags)
         return metrics["cabin"], [f["what"] for f in flags]
 
     assert audit(dark)[1] == ["dead_cabin_lamp"]
@@ -76,6 +76,10 @@ def test_cabin_stop_lamp_is_checked_separately_even_when_small_or_hidden():
     assert audit(glow) == ({"triangles": 1, "bound": 1, "ref_lit_px": 1, "responding_px": 1}, [])
     ours.lamps[0] = cr.LampInfo(8, 8)
     assert audit(glow)[1] == ["dead_cabin_lamp"]  # reverse slot cannot brake
+    origins[0] = fr.Origin("interior", "reverse_light", fr.REAR_LAMPS, "reverse")
+    assert audit(glow, la.MASK_REV)[1] == []
+    ours.lamp[0] = -1
+    assert audit(glow, la.MASK_REV)[1] == ["dead_cabin_lamp"]  # adjacent bulb still lights the area
 
 
 def test_identical_off_and_lit_states_raise_no_flags():
