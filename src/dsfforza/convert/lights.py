@@ -225,10 +225,8 @@ TECHNIQUE_COLOUR = {
 # 0.21, the 1968 Camaro's 0x03 at 0.15 to 0.29). The 0.3 m threshold this replaces made such
 # Forza pairs centre lamps (the ARX-01b's tails at |x| 0.06 to 0.12, the Integra Type R's reverse
 # lamps).
-# TODO(fit, #512): FM4 cars only. A centre tail lamp whose mean height is this far above the side
-# tails' is the high stop lamp (_high_brake). The 8 cm has no source. FM4 lights every tail lamp only
-# when braking (`tail_light`, its only tail technique), so its data can't tell a high stop lamp from
-# a tail; on FH1 cars the lamp states decide (FH1_BRAKE_ONLY).
+# TODO(fit, #512): FM4 centre tails outside the cabin still use the unsourced 8 cm rise.
+# FM4 has no running state to distinguish a tail from a stop. On FH1 the lamp states decide.
 HIGH_BRAKE_RISE = 0.08
 
 # Group priority when the host has fewer light entries than the car has lamps;
@@ -735,10 +733,8 @@ def _single_link(points, gap: float) -> list[list[int]]:
     return list(groups.values())
 
 
-def _high_brake(records) -> None:
-    """A centre tail lamp above the side tail lamps is the high-mounted stop lamp:
-    brakes only. FM4 cars only: HIGH_BRAKE_RISE is a fit (TODO(fit, #512)); on FH1 cars
-    _brake_only decides from the lamp states."""
+def _high_brake(records, cabin_subs: set[int]) -> None:
+    """FM4 centre window stops are brake-only. Keep the height fallback for other mounts."""
 
     def mean_y(rs):
         finest = min(r.lod for r in rs)
@@ -747,8 +743,13 @@ def _high_brake(records) -> None:
 
     centre = [r for r in records if r.function == TAIL and r.side == "C" and not r.front]
     sides = [r for r in records if r.function == TAIL and r.side != "C" and not r.front]
-    if centre and sides and mean_y(centre) > mean_y(sides) + HIGH_BRAKE_RISE:
-        for r in centre:
+    # Preserve the original sample for the fallback. The same lamp can move between
+    # interior and body across LODs (Kia Forte Koup). Only promote the cabin pieces
+    # themselves on section evidence. Vanilla 249's window stop is 0x02, its sides
+    # 0x18. See research/lamp-sources.md. Side lamps can also be on interior (MX-5).
+    high = bool(centre and sides) and mean_y(centre) > mean_y(sides) + HIGH_BRAKE_RISE
+    for r in centre:
+        if id(r.sub) in cabin_subs or high:
             r.function = BRAKE
 
 
@@ -983,7 +984,7 @@ class LampPlan:
         texel: (section, sub, triangle) -> mean Forza texel or None (`texel_sampler`); used on
         bare-headlight FM4 cars to reject red/amber corner covers and reflectors.
         fh1: the car is FH1's, whose tail techniques' lamp states say which rear lamps brake only
-        (`_brake_only`); FM4 cars keep the height rule (`_high_brake`, #512).
+        (`_brake_only`); FM4 uses the cabin section and a height fallback (`_high_brake`, #512).
         """
         plan = cls()
         has_fh1_head_emitter = fh1 and any(
@@ -1042,7 +1043,8 @@ class LampPlan:
         if fh1:
             _brake_only(records)
         else:
-            _high_brake(records)
+            cabin_subs = {id(sub) for s in sections if s.name.lower() == "interior" for sub in s.subsections}
+            _high_brake(records, cabin_subs)
         plan._cluster(records)
         return plan
 

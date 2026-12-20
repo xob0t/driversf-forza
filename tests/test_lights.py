@@ -329,6 +329,25 @@ def test_a_bar_joining_the_side_tails_is_a_left_and_a_right_tail():
     assert sides == {(lights.TAIL, "L"), (lights.TAIL, "R")}, sides
 
 
+def test_fm4_centre_window_stop_is_brake_only_even_at_tail_height():
+    # #512: the Cygnet's four window triangles fall below the height fallback.
+    window = _quad("interior", "tail_light", 0, -1.4)
+    body = _quad("body", "tail_light", 0, -2.0)
+    side = _quad("interior", "tail_light", 0.6, -2.0)
+    plan = lights.LampPlan.build([window, body, side, TAILS[1]], _Place(), 0.0)
+    stop = plan.lamps[_lamp_of(plan, window)]
+    assert stop.type == 0x02
+    assert lights.lamp_level(stop.type, 4) == 0
+    assert lights.lamp_level(stop.type, 6) == 1
+    assert all(plan.lamps[_lamp_of(plan, s)].type == 0x18 for s in (body, side, TAILS[1]))
+
+
+def test_fm4_cabin_bar_is_split_before_window_stop_classification():
+    bar = _box("interior", "tail_light", -0.65, 0.65, 0.42, 0.62, -2.0)
+    plan = lights.LampPlan.build([bar, *TAILS], _Place(), 0.0)
+    assert {key[:2] for key in plan.tri_lamp.values()} == {(lights.TAIL, "L"), (lights.TAIL, "R")}
+
+
 def test_fh1_brake_only_tail_lamps_are_stop_lamps():
     # #422 item 3, #430: on FH1 cars, Forza's lamp states decide. `tail_light` glows only when
     # braking (BrakeColor x brake), so its pieces are stop lamps (0x02) at the centre and the sides
