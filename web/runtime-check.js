@@ -55,71 +55,22 @@ function parseCapabilities(bytes) {
 }
 
 const SHA256_CACHE_STORAGE_KEY = "dsfforza.sha256Cache.v1";
-const SHA256_CACHE_MAX_ENTRIES = 16;
-const _sha256MemCache = new Map();
+// Memoize immutable File snapshots strictly by object identity so replacing a file with identical
+// (name, size, lastModified) metadata can never falsely verify a modified archive.
+let _sha256FileCache = new WeakMap();
 
-function readPersistedSha256Cache() {
-  try {
-    if (typeof localStorage === "undefined" || !localStorage) return null;
-    const raw = localStorage.getItem(SHA256_CACHE_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
+function getCachedSha256(file) {
+  if (!file || (typeof file !== "object" && typeof file !== "function")) return null;
+  return _sha256FileCache.get(file) ?? null;
 }
 
-function writePersistedSha256Cache(entriesObj) {
-  try {
-    if (typeof localStorage === "undefined" || !localStorage) return;
-    localStorage.setItem(SHA256_CACHE_STORAGE_KEY, JSON.stringify(entriesObj));
-  } catch {
-    // Ignore quota / privacy mode / unavailable localStorage.
-  }
-}
-
-function sha256CacheKey(file) {
-  if (typeof file?.lastModified !== "number" || !Number.isFinite(file.lastModified)) {
-    return null;
-  }
-  const name = typeof file.name === "string" && file.name ? file.name.toLowerCase() : "dngvehicles.sp";
-  return `${name}|${file.size}|${file.lastModified}`;
-}
-
-function getCachedSha256(key) {
-  if (!key) return null;
-  const mem = _sha256MemCache.get(key);
-  if (mem) return mem;
-  const stored = readPersistedSha256Cache();
-  const hit = stored && typeof stored[key] === "string" ? stored[key] : null;
-  if (hit) {
-    _sha256MemCache.set(key, hit);
-  }
-  return hit;
-}
-
-function setCachedSha256(key, hex) {
-  if (!key || !hex) return;
-  if (_sha256MemCache.has(key)) _sha256MemCache.delete(key);
-  _sha256MemCache.set(key, hex);
-  while (_sha256MemCache.size > SHA256_CACHE_MAX_ENTRIES) {
-    const oldest = _sha256MemCache.keys().next().value;
-    _sha256MemCache.delete(oldest);
-  }
-  const stored = readPersistedSha256Cache() || {};
-  stored[key] = hex;
-  const keys = Object.keys(stored);
-  if (keys.length > SHA256_CACHE_MAX_ENTRIES) {
-    for (const k of keys.slice(0, keys.length - SHA256_CACHE_MAX_ENTRIES)) {
-      delete stored[k];
-    }
-  }
-  writePersistedSha256Cache(stored);
+function setCachedSha256(file, hex) {
+  if (!file || (typeof file !== "object" && typeof file !== "function") || !hex) return;
+  _sha256FileCache.set(file, hex);
 }
 
 export function clearSha256Cache() {
-  _sha256MemCache.clear();
+  _sha256FileCache = new WeakMap();
   try {
     if (typeof localStorage !== "undefined" && localStorage) {
       localStorage.removeItem(SHA256_CACHE_STORAGE_KEY);
@@ -135,15 +86,14 @@ async function sha256File(file) {
   if (file.size > 650 * 1024 * 1024) {
     return null;
   }
-  const cacheKey = sha256CacheKey(file);
-  const cached = getCachedSha256(cacheKey);
+  const cached = getCachedSha256(file);
   if (cached) {
     return cached;
   }
   const buf = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buf);
   const hex = hexFromBuffer(digest);
-  setCachedSha256(cacheKey, hex);
+  setCachedSha256(file, hex);
   return hex;
 }
 
@@ -246,7 +196,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
 
   const legacyPaths = legacyHits.filter(Boolean);
 
-  // 1. Vanilla Install/dngvehicles.sp SHA-256 (memoized by size + lastModified)
+  // 1. Vanilla Install/dngvehicles.sp SHA-256 (memoized by immutable File snapshot identity)
   const expectedSpSha = manifest?.vanilla?.dngvehicles_sha256?.toUpperCase() || null;
   if (!spFile) {
     items.push({
@@ -259,7 +209,7 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         : "Not a Driver: San Francisco folder (Driver.exe and Install/dngvehicles.sp missing).",
     });
   } else {
-    if (!getCachedSha256(sha256CacheKey(spFile))) {
+    if (!getCachedSha256(spFile)) {
       onProgress?.("Hashing Install/dngvehicles.sp...");
     }
     const actualSha = await sha256File(spFile);

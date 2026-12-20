@@ -551,6 +551,15 @@ DSFF_API void* dsff_grid_create(
     if (static_cast<size_t>(n_pts) > MAX_SZ || static_cast<size_t>(n_cells) > MAX_SZ) {
         return nullptr;
     }
+    for (int64_t p = 0; p < n_pts; ++p) {
+        const int64_t pi = corder[p];
+        if (pi < 0 || pi >= n_pts) return nullptr;
+    }
+    for (int64_t c = 0; c < n_cells; ++c) {
+        const int64_t st = cstart_s[c];
+        const int64_t cn = ccount_s[c];
+        if (st < 0 || cn < 0 || st > n_pts || cn > n_pts - st) return nullptr;
+    }
 
     GridHandle* h = static_cast<GridHandle*>(std::calloc(1, sizeof(GridHandle)));
     if (!h) return nullptr;

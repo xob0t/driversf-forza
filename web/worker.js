@@ -301,7 +301,23 @@ async function opfsWriteFile(root, relPath, bytes) {
     const sync = await fh.createSyncAccessHandle();
     try {
       sync.truncate(0);
-      sync.write(bytes, { at: 0 });
+      const written = sync.write(bytes, { at: 0 });
+      if (typeof written === "number" && written !== bytes.byteLength) {
+        try {
+          sync.truncate(0);
+        } catch {
+          // Ignore cleanup error.
+        }
+        throw new Error(`OPFS short write for ${relPath}: wrote ${written} of ${bytes.byteLength} bytes`);
+      }
+      if (typeof sync.getSize === "function" && sync.getSize() !== bytes.byteLength) {
+        try {
+          sync.truncate(0);
+        } catch {
+          // Ignore cleanup error.
+        }
+        throw new Error(`OPFS size mismatch for ${relPath}: size ${sync.getSize()} != ${bytes.byteLength}`);
+      }
     } finally {
       sync.close();
     }
@@ -395,7 +411,7 @@ async function restoreOpfsBundles(root, FS, mtimes) {
     bundleHandles.push({ name, dirRel, handle, bundleRel: `${OPFS_BUNDLES_DIR}/${name}` });
   }
 
-  await mapWithConcurrency(bundleHandles, OPFS_RESTORE_CONCURRENCY, async ({ dirRel, handle, bundleRel }) => {
+  await mapWithConcurrency(bundleHandles, OPFS_RESTORE_CONCURRENCY, async ({ name, dirRel, handle, bundleRel }) => {
     try {
       const meta = parseOpfsMetaEntry(mtimes[bundleRel]);
       const fpKey = meta?.fingerprint || (meta ? `${meta.mtimeMs}|${meta.size}` : null);
@@ -406,7 +422,13 @@ async function restoreOpfsBundles(root, FS, mtimes) {
       const file = await handle.getFile();
       const bytes = new Uint8Array(await file.arrayBuffer());
       const decoded = decodeOpfsBundle(bytes);
-      if (!decoded) return;
+      if (!decoded) {
+        restoredBundleFingerprints.delete(dirRel);
+        if (typeof bundlesDir.removeEntry === "function") {
+          await bundlesDir.removeEntry(name).catch(() => {});
+        }
+        return;
+      }
       FS.mkdirTree(`/repo/out/${dirRel}`);
       for (const entry of decoded) {
         const target = `/repo/out/${dirRel}/${entry.rel}`;
@@ -418,7 +440,11 @@ async function restoreOpfsBundles(root, FS, mtimes) {
       if (fpKey) restoredBundleFingerprints.set(dirRel, fpKey);
       restoredDirs.add(dirRel);
     } catch {
-      // Fall back to any unpacked legacy files when a bundle is unreadable.
+      // Invalidate cached fingerprint and fall back to any unpacked legacy files when unreadable.
+      restoredBundleFingerprints.delete(dirRel);
+      if (typeof bundlesDir.removeEntry === "function") {
+        await bundlesDir.removeEntry(name).catch(() => {});
+      }
     }
   });
   return restoredDirs;
@@ -446,18 +472,32 @@ async function collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, out) {
   }
 }
 
-async function opfsWalkRestore(dirHandle, prefix, FS, mtimes, restoredBundleDirs = new Set()) {
+async function opfsWalkRestore(
+  dirHandle,
+  prefix,
+  FS,
+  mtimes,
+  restoredBundleDirs = new Set(),
+  requireCommittedMeta = false,
+) {
   const fileTasks = [];
   await collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, fileTasks);
   await mapWithConcurrency(fileTasks, OPFS_RESTORE_CONCURRENCY, async ({ rel, handle }) => {
     try {
       const target = `/repo/out/${rel}`;
       const meta = parseOpfsMetaEntry(mtimes[rel]);
+      const isLooseDamageHost = rel === DAMAGE_HOST_DIR || rel.startsWith(`${DAMAGE_HOST_DIR}/`);
+      if (requireCommittedMeta && !meta && !isLooseDamageHost) {
+        return;
+      }
       if (meta && isMemfsUpToDate(FS, target, meta.mtimeMs, meta.size)) {
         return;
       }
       const file = await handle.getFile();
       if (!meta && isMemfsUpToDate(FS, target, file.lastModified, file.size)) {
+        return;
+      }
+      if (meta && meta.size !== null && file.size !== meta.size) {
         return;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -484,7 +524,8 @@ export async function syncFromOpfs(FS, rootOverride = null) {
     mtimes = {};
   }
   const restoredBundleDirs = await restoreOpfsBundles(root, FS, mtimes);
-  await opfsWalkRestore(root, "", FS, mtimes, restoredBundleDirs);
+  await opfsWalkRestore(root, "", FS, mtimes, restoredBundleDirs, mtimesText !== null);
+  pruneDamageHostMemfs(FS);
   if (mtimesText !== null && !rootOverride) {
     lastOpfsMtimesText = mtimesText;
     lastOpfsEntryCount = Object.keys(mtimes).length;
@@ -541,6 +582,7 @@ async function syncDamageHostFromOpfs(FS, rootOverride = null) {
       // Skip if locked by sibling worker currently writing it.
     }
   });
+  pruneDamageHostMemfs(FS);
   return restored;
 }
 
@@ -553,9 +595,15 @@ async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) 
       created.push(entry);
     }
   }
-  if (!created.length) return 0;
+  if (!created.length) {
+    pruneDamageHostMemfs(FS);
+    return 0;
+  }
   const root = rootOverride || (await getOpfsRoot(true));
-  if (!root) return 0;
+  if (!root) {
+    pruneDamageHostMemfs(FS);
+    return 0;
+  }
   let written = 0;
   for (const entry of created) {
     try {
@@ -568,6 +616,17 @@ async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) 
   }
   pruneDamageHostMemfs(FS);
   return written;
+}
+
+async function removeLooseDamageHostDir(root) {
+  try {
+    const cacheDir = await opfsGetDir(root, ["cache"]);
+    if (cacheDir && typeof cacheDir.removeEntry === "function") {
+      await cacheDir.removeEntry("damage-host", { recursive: true });
+    }
+  } catch {
+    // Ignore if loose damage-host dir does not exist.
+  }
 }
 
 async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
@@ -591,16 +650,6 @@ async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
   }));
   const bundleBytes = encodeOpfsBundle(bundleEntries);
   await opfsWriteFile(root, bundleRel, bundleBytes);
-  if (dirRel === DAMAGE_HOST_DIR) {
-    try {
-      const cacheDir = await opfsGetDir(root, ["cache"]);
-      if (cacheDir && typeof cacheDir.removeEntry === "function") {
-        await cacheDir.removeEntry("damage-host", { recursive: true });
-      }
-    } catch {
-      // Ignore if loose damage-host dir does not exist.
-    }
-  }
   const metaEntry = {
     mtimeMs: Date.now(),
     size: bundleBytes.byteLength,
@@ -670,14 +719,21 @@ export async function syncToOpfs(FS, rootOverride = null) {
     written++;
   }
 
+  let damageHostBundled = false;
   for (const dirRel of PACKED_CACHE_DIRS) {
     const res = await syncPackedDirToOpfs(root, FS, dirRel, mtimes);
-    if (res) written++;
+    if (res) {
+      written++;
+      if (dirRel === DAMAGE_HOST_DIR) damageHostBundled = true;
+    }
   }
 
   if (written > 0) {
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
+    if (damageHostBundled) {
+      await removeLooseDamageHostDir(root);
+    }
     if (!rootOverride) {
       lastOpfsMtimesText = mtimesText;
       lastOpfsEntryCount = Object.keys(mtimes).length;
@@ -738,6 +794,9 @@ async function mergeOpfsMeta(FS, metaUpdates = {}) {
     Object.assign(mtimes, metaUpdates);
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
+    if (Object.prototype.hasOwnProperty.call(metaUpdates, opfsBundleRelPath(DAMAGE_HOST_DIR))) {
+      await removeLooseDamageHostDir(root);
+    }
     lastOpfsMtimesText = null; // Force this worker to pull sibling workers' newly written entries below.
   }
   await syncFromOpfs(FS);
@@ -974,8 +1033,12 @@ json.dumps(res)
   py.globals.delete("_dsff_include_backdrop");
 
   sendProgress(id, "cache", "Persisting shared caches to OPFS...");
-  await syncToOpfs(py.FS);
-  return { ...JSON.parse(jsonResult), mountedForza };
+  const opfsRoot = await getOpfsRoot(true);
+  const opfsAvailable = Boolean(opfsRoot);
+  if (opfsAvailable) {
+    await syncToOpfs(py.FS);
+  }
+  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza };
 }
 
 async function handlePrepareBuild(id, payload) {
@@ -1097,22 +1160,35 @@ ref_known = res.pop("ref_known_bytes", None)
   };
 }
 
-async function handleBackdropChunk(id, payload) {
+export async function handleBackdropChunk(id, payload, pyOverride = null) {
+  const pyRt = pyOverride || py;
   const { indices, sids_list, dds_blob, dds_lengths, glyph_bits, width, height, ref_rgb_bytes, ref_known_bytes, ref_id } =
     payload;
   sendProgress(id, "prewarm", `Fitting ${indices.length} vanilla backdrop silhouettes...`);
-  py.globals.set(
+  const hasRefRgb = ref_rgb_bytes != null;
+  const hasRefKnown = ref_known_bytes != null;
+  pyRt.globals.set(
     "_dsff_bd_meta",
-    JSON.stringify({ indices, sids_list, dds_lengths, width, height, ref_id: ref_id ?? null }),
+    JSON.stringify({
+      indices,
+      sids_list,
+      dds_lengths,
+      width,
+      height,
+      ref_id: ref_id ?? null,
+      has_ref_rgb: hasRefRgb,
+      has_ref_known: hasRefKnown,
+    }),
   );
-  py.globals.set("_dsff_bd_dds", dds_blob);
-  py.globals.set("_dsff_bd_glyphs", glyph_bits);
-  py.globals.set("_dsff_bd_ref_rgb", ref_rgb_bytes ?? null);
-  py.globals.set("_dsff_bd_ref_known", ref_known_bytes ?? null);
+  pyRt.globals.set("_dsff_bd_dds", dds_blob);
+  pyRt.globals.set("_dsff_bd_glyphs", glyph_bits);
+  // Pass undefined (not null) when omitted so Pyodide binds Python None rather than pyodide.ffi.jsnull.
+  pyRt.globals.set("_dsff_bd_ref_rgb", hasRefRgb ? ref_rgb_bytes : undefined);
+  pyRt.globals.set("_dsff_bd_ref_known", hasRefKnown ? ref_known_bytes : undefined);
 
   let proxy;
   try {
-    proxy = py.runPython(`
+    proxy = pyRt.runPython(`
 import json, worker_py
 meta = json.loads(_dsff_bd_meta)
 res = worker_py.backdrop_chunk(
@@ -1125,19 +1201,19 @@ res = worker_py.backdrop_chunk(
     _dsff_bd_glyphs.to_bytes(),
     int(meta["width"]),
     int(meta["height"]),
-    ref_rgb_bytes=_dsff_bd_ref_rgb.to_bytes() if _dsff_bd_ref_rgb is not None else None,
-    ref_known_bytes=_dsff_bd_ref_known.to_bytes() if _dsff_bd_ref_known is not None else None,
+    ref_rgb_bytes=_dsff_bd_ref_rgb.to_bytes() if meta["has_ref_rgb"] else None,
+    ref_known_bytes=_dsff_bd_ref_known.to_bytes() if meta["has_ref_known"] else None,
     ref_id=meta["ref_id"],
 )
 packed = res.pop("packed_masks", None)
 (json.dumps(res), packed)
 `);
   } finally {
-    py.globals.delete("_dsff_bd_meta");
-    py.globals.delete("_dsff_bd_dds");
-    py.globals.delete("_dsff_bd_glyphs");
-    py.globals.delete("_dsff_bd_ref_rgb");
-    py.globals.delete("_dsff_bd_ref_known");
+    pyRt.globals.delete("_dsff_bd_meta");
+    pyRt.globals.delete("_dsff_bd_dds");
+    pyRt.globals.delete("_dsff_bd_glyphs");
+    pyRt.globals.delete("_dsff_bd_ref_rgb");
+    pyRt.globals.delete("_dsff_bd_ref_known");
   }
 
   let metaJson;

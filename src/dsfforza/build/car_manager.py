@@ -601,12 +601,9 @@ class Manager:
     def save(self) -> None:
         """The state, the plugin's list and packages.lua.
 
-        Inside `batch()`, defers disk writes, GUI generation, and traffic updates until batch exit
-        so N changes write manager.json, cars.txt, and packages.lua once instead of N times."""
-        if self.defer_gui:
-            self._dirty = True
-            return
-        self._dirty = False
+        Always persists manager.json, cars.txt, and packages.lua durably (so `_commit()`
+        never deletes an old package backup before disk state is updated). Inside `batch()`,
+        defers only the expensive GUI generation and traffic refresh until batch exit."""
         for key in self.state["cars"]:
             if self.manifest(key) is None:
                 self.log(f"{key}: no readable {dsfcar.MANIFEST} in its folder; left out (install the package again)")
@@ -616,8 +613,13 @@ class Manager:
         lines += [f"{i} {path}" for i, path in sorted(listed.items())]
         _write_text(self.cars_dir / LIST, "\n".join(lines) + "\n")
         by_id = {c["id"]: k for k, c in self.state["cars"].items()}
-        _write_text(self.game / LUA, self.lua([(i, by_id[i]) for i in sorted(listed)]))
-        self.generate_gui([(i, by_id[i]) for i in sorted(listed)])
+        enabled = [(i, by_id[i]) for i in sorted(listed)]
+        _write_text(self.game / LUA, self.lua(enabled))
+        if self.defer_gui:
+            self._dirty = True
+            return
+        self._dirty = False
+        self.generate_gui(enabled)
         self.write_traffic()
 
     def write_traffic(self) -> None:
@@ -630,9 +632,8 @@ class Manager:
 
     @contextlib.contextmanager
     def batch(self):
-        """Several changes, one write of manager.json, cars.txt, packages.lua, traffic, and
-        the GUI copies at batch exit (also when a change fails, so disk state matches what
-        succeeded)."""
+        """Several changes, one GUI/traffic regeneration at batch exit (manager.json, cars.txt,
+        and packages.lua stay durable per change so rollback backups are never deleted early)."""
         self._batch_depth += 1
         self.defer_gui = True
         try:
@@ -641,7 +642,12 @@ class Manager:
             self._batch_depth -= 1
             if self._batch_depth == 0:
                 self.defer_gui = False
-                self.save()
+                if self._dirty:
+                    self._dirty = False
+                    listed = self.listed()
+                    by_id = {c["id"]: k for k, c in self.state["cars"].items()}
+                    self.generate_gui([(i, by_id[i]) for i in sorted(listed)])
+                    self.write_traffic()
 
     def has_gui_files(self) -> bool:
         """Whether the game's GUI files are there for car_gui to start from."""

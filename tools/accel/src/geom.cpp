@@ -553,7 +553,7 @@ DSFF_API int32_t dsff_encode_vertices(
     uint8_t* out
 ) {
     if (stride != 32 && stride != 28 && stride != 20) return -2;
-    if (n < 0) return -2;
+    if (n < 0 || !std::isfinite(position_scale)) return -2;
     if (n == 0) return 0;
     if (!pos || !uv0 || !normal || !s9 || !sky || !out) return -2;
     if (stride == 32 && !uv1) return -2;
@@ -566,19 +566,39 @@ DSFF_API int32_t dsff_encode_vertices(
         const double px = pos[i * 3 + 0];
         const double py = pos[i * 3 + 1];
         const double pz = pos[i * 3 + 2];
+        const double sky_v = sky[i];
+        const double nx0 = normal[i * 3 + 0];
+        const double ny0 = normal[i * 3 + 1];
+        const double nz0 = normal[i * 3 + 2];
+        const double u0 = uv0[i * 2 + 0];
+        const double v0 = uv0[i * 2 + 1];
+        if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) && std::isfinite(sky_v) &&
+              std::isfinite(nx0) && std::isfinite(ny0) && std::isfinite(nz0)) ||
+            std::isnan(u0) || std::isnan(v0)) {
+            return 1;
+        }
+        double u1 = 0.0;
+        double v1 = 0.0;
+        if (stride == 32) {
+            u1 = uv1[i * 2 + 0];
+            v1 = uv1[i * 2 + 1];
+            if (std::isnan(u1) || std::isnan(v1)) return 1;
+        }
 
-        write_le16(dst + 0, static_cast<uint16_t>(clamp_i16_rint(px * position_scale)));
-        write_le16(dst + 2, static_cast<uint16_t>(clamp_i16_rint(py * position_scale)));
-        write_le16(dst + 4, static_cast<uint16_t>(clamp_i16_rint(pz * position_scale)));
-        double sw = std::nearbyint(sky[i] * 4096.0);
+        const double px_s = px * position_scale;
+        const double py_s = py * position_scale;
+        const double pz_s = pz * position_scale;
+        if (!(std::isfinite(px_s) && std::isfinite(py_s) && std::isfinite(pz_s))) return 1;
+        write_le16(dst + 0, static_cast<uint16_t>(clamp_i16_rint(px_s)));
+        write_le16(dst + 2, static_cast<uint16_t>(clamp_i16_rint(py_s)));
+        write_le16(dst + 4, static_cast<uint16_t>(clamp_i16_rint(pz_s)));
+        double sw = std::nearbyint(sky_v * 4096.0);
         if (sw < 0.0) sw = 0.0;
         else if (sw > 4096.0) sw = 4096.0;
         write_le16(dst + 6, static_cast<uint16_t>(static_cast<int16_t>(sw)));
 
-        const double nx0 = normal[i * 3 + 0];
-        const double ny0 = normal[i * 3 + 1];
-        const double nz0 = normal[i * 3 + 2];
         double len = std::sqrt((nx0 * nx0 + ny0 * ny0) + nz0 * nz0);
+        if (!std::isfinite(len)) return 1;
         if (len == 0.0) len = 1.0;
         const double nx = nx0 / len;
         double ny = ny0 / len;
@@ -597,10 +617,10 @@ DSFF_API int32_t dsff_encode_vertices(
 
         const uint8_t* s9_i = s9 + i * 4;
         if (stride == 32) {
-            write_le16(dst + 8, f64_to_f16_bits(uv0[i * 2 + 0]));
-            write_le16(dst + 10, f64_to_f16_bits(uv0[i * 2 + 1]));
-            write_le16(dst + 12, f64_to_f16_bits(uv1[i * 2 + 0]));
-            write_le16(dst + 14, f64_to_f16_bits(uv1[i * 2 + 1]));
+            write_le16(dst + 8, f64_to_f16_bits(u0));
+            write_le16(dst + 10, f64_to_f16_bits(v0));
+            write_le16(dst + 12, f64_to_f16_bits(u1));
+            write_le16(dst + 14, f64_to_f16_bits(v1));
             std::memcpy(dst + 16, s9_i, 4);
             dst[20] = b_pol;
             dst[21] = b_azi;

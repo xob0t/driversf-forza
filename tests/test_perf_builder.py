@@ -208,7 +208,7 @@ class TestDsfcarShallowSummary(unittest.TestCase):
 
 
 class TestCarManagerAndGui(unittest.TestCase):
-    def test_batch_defers_save_until_exit(self) -> None:
+    def test_batch_defers_gui_and_traffic_while_saving_state_durably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp) / "game"
             (game / "plugins").mkdir(parents=True)
@@ -225,7 +225,17 @@ class TestCarManagerAndGui(unittest.TestCase):
                     write_calls += 1
                 real_write(path, text)
 
-            with mock.patch.object(car_manager, "_write_text", side_effect=counting_write):
+            with (
+                mock.patch.object(car_manager, "_write_text", side_effect=counting_write),
+                mock.patch.object(m, "generate_gui") as m_gui,
+                mock.patch.object(m, "write_traffic") as m_traffic,
+            ):
+                # Empty batch should not regenerate GUI or traffic.
+                with m.batch():
+                    pass
+                self.assertEqual(m_gui.call_count, 0)
+                self.assertEqual(m_traffic.call_count, 0)
+
                 with m.batch():
                     for idx in range(3):
                         key = f"forza.fh1.TEST_{idx}"
@@ -253,9 +263,50 @@ class TestCarManagerAndGui(unittest.TestCase):
                         m.state["ids"][key] = 10 + idx
                         m.state["cars"][key] = {"id": 10 + idx, "version": 1, "enabled": True, "sha256": "0" * 64}
                         m.save()
-                    self.assertEqual(write_calls, 0)
-                # Written once at batch exit: manager.json + cars.txt + packages.lua = 3 writes total
-                self.assertEqual(write_calls, 3)
+                    # Durable per-change state/list writes preserve rollback safety (3 changes x 3 files = 9).
+                    self.assertEqual(write_calls, 9)
+                    # Expensive GUI & traffic regeneration stay deferred until batch exit.
+                    self.assertEqual(m_gui.call_count, 0)
+                    self.assertEqual(m_traffic.call_count, 0)
+                self.assertEqual(m_gui.call_count, 1)
+                self.assertEqual(m_traffic.call_count, 1)
+
+    def test_renders_releases_jobpool_slots_on_error(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from dsfforza.build import jobpool
+
+        released: list[int] = []
+
+        class FakeSlot:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+
+            def release(self) -> None:
+                released.append(self.idx)
+
+        fake_ui = mock.MagicMock()
+        fake_ui.names = set()
+        cars = [{"spool_id": 1, "media": "A"}, {"spool_id": 2, "media": "B"}]
+
+        # 1. Context manager releases slots even if an exception occurs inside the with-block.
+        with (
+            mock.patch.object(jobpool, "lease", return_value=[FakeSlot(1), FakeSlot(2)]),
+            self.assertRaises(RuntimeError),
+            gui_assets._Renders(lambda _s: Path("x"), cars, fake_ui, 2, False, set(), None, None),
+        ):
+            raise RuntimeError("boom")
+        self.assertEqual(released, [1, 2])
+
+        # 2. Failed ThreadPoolExecutor construction also releases leased slots.
+        released.clear()
+        with (
+            mock.patch.object(jobpool, "lease", return_value=[FakeSlot(3), FakeSlot(4)]),
+            mock.patch.object(ThreadPoolExecutor, "__init__", side_effect=OSError("no threads")),
+            self.assertRaises(OSError),
+        ):
+            gui_assets._Renders(lambda _s: Path("x"), cars, fake_ui, 2, False, set(), None, None)
+        self.assertEqual(released, [3, 4])
 
     def test_archive_uid_cache_respects_cache_dir_env(self) -> None:
         with (

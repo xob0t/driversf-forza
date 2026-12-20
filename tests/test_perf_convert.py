@@ -271,3 +271,36 @@ def test_dash_scene_rotated_quad_pixels_matches_bruteforce():
     assert np.array_equal(lx, ref_lx)
     assert np.array_equal(u_in, u_full[ref_ly, ref_lx])
     assert np.array_equal(v_in, v_full[ref_ly, ref_lx])
+
+
+def test_car_dims_cache_key_includes_external_wheel_carbin_stat():
+    import tempfile
+    from pathlib import Path
+
+    from dsfforza.convert.forza2dsf import car as f2c
+
+    f2c._DIMS_CACHE.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        c1 = f2c.ForzaCar("TEST_CAR", tmp_path, [], [], [object()], {})
+        c1._carbin_stat = (str(tmp_path / "TEST_CAR.carbin"), 100, 1)
+        c1._wheel_carbin_stat = (str(tmp_path / "wheel.carbin"), 50, 10)
+        hit1, inst1, mod1 = f2c._lookup_dims_cache(c1, None, fit_arches=False)
+        assert hit1 is None and mod1 is not None
+        sentinel = object()
+        f2c._store_dims_cache(c1, inst1, mod1, sentinel)
+
+        # Same external wheel stamp hits the module cache across car instances.
+        c2 = f2c.ForzaCar("TEST_CAR", tmp_path, [], [], [object()], {})
+        c2._carbin_stat = c1._carbin_stat
+        c2._wheel_carbin_stat = c1._wheel_carbin_stat
+        hit2, _, _ = f2c._lookup_dims_cache(c2, None, fit_arches=False)
+        assert hit2 is sentinel
+
+        # Replacing external wheel.carbin with a new mtime/size misses the cache even with same section count.
+        c3 = f2c.ForzaCar("TEST_CAR", tmp_path, [], [], [object()], {})
+        c3._carbin_stat = c1._carbin_stat
+        c3._wheel_carbin_stat = (str(tmp_path / "wheel.carbin"), 50, 20)
+        hit3, _, mod3 = f2c._lookup_dims_cache(c3, None, fit_arches=False)
+        assert hit3 is None and mod3 != mod1
+    f2c._DIMS_CACHE.clear()

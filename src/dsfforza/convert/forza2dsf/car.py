@@ -75,12 +75,14 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
     if not wheel:
         # Minis (`AUS_MiniCooperS_65`, `AUS_ShowCaseMiniCooperS_65`) store `wheela`/`wheelb`.
         wheel = [s for s in sections if s.name.lower() == "wheela"]
+    wheel_archive: Path | None = None
     if not _has_tyre(wheel):
         archive = find_file(folder, WHEEL_CARBIN)
         if archive is not None:
             own = [s for s in carbin.parse(archive.read_bytes()) if s.name == "wheel"]
             if own and (not wheel or _has_tyre(own)):
                 wheel = own
+                wheel_archive = archive
     if not wheel:
         raise ValueError(f"{name}: no wheel section (main carbin or {WHEEL_CARBIN})")
     taken = {id(s) for s in wheel}
@@ -97,6 +99,14 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
         car._carbin_stat = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     except OSError:
         pass
+    if wheel_archive is not None:
+        try:
+            wst = wheel_archive.stat()
+            car._wheel_carbin_stat = (str(wheel_archive.resolve()), wst.st_size, wst.st_mtime_ns)
+        except OSError:
+            car._wheel_carbin_stat = False
+    else:
+        car._wheel_carbin_stat = None
     return car
 
 
@@ -447,7 +457,12 @@ def _lookup_dims_cache(car: ForzaCar, gamedb: Path | None, *, fit_arches: bool):
     if inst_cache is not None and inst_key in inst_cache:
         return inst_cache[inst_key], inst_key, None
     stat = car.__dict__.get("_carbin_stat")
-    mod_key = (stat, db_key, md_key, bool(fit_arches), len(car.body), len(car.wheel)) if stat is not None else None
+    wheel_stat = car.__dict__.get("_wheel_carbin_stat")
+    mod_key = (
+        (stat, wheel_stat, db_key, md_key, bool(fit_arches), len(car.body), len(car.wheel))
+        if (stat is not None and wheel_stat is not False)
+        else None
+    )
     if mod_key is not None and mod_key in _DIMS_CACHE:
         _DIMS_CACHE[mod_key] = _DIMS_CACHE.pop(mod_key)
         return _DIMS_CACHE[mod_key], inst_key, mod_key

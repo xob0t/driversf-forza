@@ -32,6 +32,7 @@ import {
   canWriteUnpackedPackage,
   checkGameRuntime,
   checkPluginCapabilitiesForRequires,
+  clearSha256Cache,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
 import {
@@ -161,6 +162,7 @@ const state = {
   currentBuilder: null,
   discoveryWorker: null,
   lastPrewarmSig: null,
+  opfsAvailable: true,
   opfsVersion: 0,
   buildGeneration: 0,
   discovering: false,
@@ -1649,6 +1651,7 @@ async function runParallelPrewarm({
       forzaFiles,
       includeBackdrop: true,
     });
+    state.opfsAvailable = prewarmRes.opfsAvailable !== false;
     state.lastPrewarmSig = buildSig;
     state.opfsVersion++;
     discovery.lastPrepareSig = buildSig;
@@ -1674,7 +1677,9 @@ async function runParallelPrewarm({
   if (state.cancelRequested) return;
 
   if (!plan.opfsAvailable) {
-    // Without OPFS, workers cannot share written caches via storage; fall back cleanly to Worker 0.
+    // Without OPFS, workers cannot share written caches via storage; fall back cleanly to Worker 0
+    // for both prewarm and subsequent car conversion (including warm builds).
+    state.opfsAvailable = false;
     slotStates[0] = { busy: true, text: "prewarming shared caches..." };
     renderWorkerSlots(slotStates);
     const prewarmRes = await discovery.call("prewarm", {
@@ -1682,32 +1687,38 @@ async function runParallelPrewarm({
       forzaFiles,
       includeBackdrop: true,
     });
+    state.opfsAvailable = false;
     state.lastPrewarmSig = buildSig;
     state.opfsVersion++;
+    discovery.lastPrepareSig = buildSig;
+    discovery.lastPrepareOpfsVersion = state.opfsVersion;
     discovery.lastMountedForza = prewarmRes.mountedForza || [];
     appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
     return;
   }
+  state.opfsAvailable = true;
 
   // Ensure all extra workers are booted, OPFS-synced, and mounted so every worker helps prewarm.
   dom.buildSummaryText.textContent = `Preparing ${workers.length} workers for parallel cache setup...`;
-  await Promise.all(
+  let prepFirstErr = null;
+  await Promise.allSettled(
     workers.map(async (w, idx) => {
       if (idx === 0) return;
-      const initRes = await workerInitPromises[idx];
-      if (!initRes.ok) throw initRes.err;
-      if (
-        w.lastPrepareSig === buildSig &&
-        w.lastPrepareOpfsVersion === state.opfsVersion &&
-        Array.isArray(w.lastMountedForza)
-      ) {
-        slotStates[idx] = { busy: false, text: "ready" };
-        renderWorkerSlots(slotStates);
-        return;
-      }
-      slotStates[idx] = { busy: true, text: "mounting sources..." };
-      renderWorkerSlots(slotStates);
       try {
+        const initRes = await workerInitPromises[idx];
+        if (!initRes.ok) throw initRes.err;
+        if (prepFirstErr || state.cancelRequested) return;
+        if (
+          w.lastPrepareSig === buildSig &&
+          w.lastPrepareOpfsVersion === state.opfsVersion &&
+          Array.isArray(w.lastMountedForza)
+        ) {
+          slotStates[idx] = { busy: false, text: "ready" };
+          renderWorkerSlots(slotStates);
+          return;
+        }
+        slotStates[idx] = { busy: true, text: "mounting sources..." };
+        renderWorkerSlots(slotStates);
         const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
         w.lastPrepareSig = buildSig;
         w.lastPrepareOpfsVersion = state.opfsVersion;
@@ -1715,11 +1726,14 @@ async function runParallelPrewarm({
         slotStates[idx] = { busy: false, text: "ready" };
         renderWorkerSlots(slotStates);
       } catch (err) {
+        if (!prepFirstErr) prepFirstErr = err;
         if (w.crashed) buildWorkerPool.evict(w);
-        throw err;
+        slotStates[idx] = { busy: false, text: "failed" };
+        renderWorkerSlots(slotStates);
       }
     }),
   );
+  if (prepFirstErr) throw prepFirstErr;
 
   if (state.cancelRequested) return;
 
@@ -1729,26 +1743,34 @@ async function runParallelPrewarm({
   if (taskQueue.length > 0) {
     dom.buildSummaryText.textContent = `Prewarming ${taskQueue.length} shared caches across ${workers.length} workers...`;
     const mergedMeta = {};
+    let taskFirstErr = null;
     const runPrewarmSlot = async (w, slotIdx) => {
-      while (!state.cancelRequested && taskQueue.length > 0 && !w.crashed && !w.terminated) {
-        const task = taskQueue.shift();
-        slotStates[slotIdx] = { busy: true, text: `cache: ${task}` };
-        renderWorkerSlots(slotStates);
-        const res = await w.call("prewarmTask", { task });
-        if (res.built) builtCaches.push(task);
-        if (res.opfsMeta && typeof res.opfsMeta === "object") {
-          Object.assign(mergedMeta, res.opfsMeta);
+      try {
+        while (!taskFirstErr && !state.cancelRequested && taskQueue.length > 0 && !w.crashed && !w.terminated) {
+          const task = taskQueue.shift();
+          slotStates[slotIdx] = { busy: true, text: `cache: ${task}` };
+          renderWorkerSlots(slotStates);
+          const res = await w.call("prewarmTask", { task });
+          if (res.built) builtCaches.push(task);
+          if (res.opfsMeta && typeof res.opfsMeta === "object") {
+            Object.assign(mergedMeta, res.opfsMeta);
+          }
         }
+      } catch (err) {
+        if (!taskFirstErr) taskFirstErr = err;
+        if (slotIdx > 0 && w.crashed) buildWorkerPool.evict(w);
+      } finally {
+        slotStates[slotIdx] = { busy: false, text: w.crashed ? "crashed" : "ready" };
+        renderWorkerSlots(slotStates);
       }
-      slotStates[slotIdx] = { busy: false, text: "ready" };
-      renderWorkerSlots(slotStates);
     };
-    await Promise.all(workers.map((w, idx) => runPrewarmSlot(w, idx)));
+    await Promise.allSettled(workers.map((w, idx) => runPrewarmSlot(w, idx)));
     if (Object.keys(mergedMeta).length > 0) {
-      await discovery.call("mergeOpfsMeta", { meta: mergedMeta });
+      await discovery.call("mergeOpfsMeta", { meta: mergedMeta }).catch(() => {});
       state.opfsVersion++;
       discovery.lastPrepareOpfsVersion = state.opfsVersion;
     }
+    if (taskFirstErr) throw taskFirstErr;
   }
 
   if (state.cancelRequested) return;
@@ -1794,6 +1816,7 @@ async function runParallelPrewarm({
       const allPackedChunks = [];
       let completedCars = 0;
       const workersWithRef = new Set();
+      let backdropFirstErr = null;
 
       const updateBackdropProgress = () => {
         dom.buildSummaryText.textContent = `Building backdrop cache (${completedCars} / ${count} vanilla cars across ${workers.length} workers)...`;
@@ -1801,53 +1824,58 @@ async function runParallelPrewarm({
       updateBackdropProgress();
 
       const runBackdropSlot = async (w, slotIdx) => {
-        while (!state.cancelRequested && chunks.length > 0 && !w.crashed && !w.terminated) {
-          const ch = chunks.shift();
-          slotStates[slotIdx] = {
-            busy: true,
-            text: `backdrop ${ch.indices[0] + 1}-${ch.indices[ch.indices.length - 1] + 1}/${count}`,
-          };
-          renderWorkerSlots(slotStates);
-          const needsRef = !workersWithRef.has(w);
-          const refRgbCopy = needsRef ? bdPrep.ref_rgb_bytes.slice() : null;
-          const refKnownCopy = needsRef ? bdPrep.ref_known_bytes.slice() : null;
-          const transfer = [ch.ddsSlice.buffer, ch.glyphSlice.buffer];
-          if (refRgbCopy) transfer.push(refRgbCopy.buffer);
-          if (refKnownCopy) transfer.push(refKnownCopy.buffer);
-          const res = await w.call(
-            "backdropChunk",
-            {
-              indices: ch.indices,
-              sids_list: ch.sidsList,
-              dds_blob: ch.ddsSlice,
-              dds_lengths: ch.ddsLengths,
-              glyph_bits: ch.glyphSlice,
-              width,
-              height,
-              ref_id: bdPrep.ref_id,
-              ref_rgb_bytes: refRgbCopy,
-              ref_known_bytes: refKnownCopy,
-            },
-            transfer,
-          );
-          workersWithRef.add(w);
-          for (let k = 0; k < res.indices.length; k++) {
-            allIndices.push(res.indices[k]);
-            allRecalls.push(res.recalls[k]);
+        try {
+          while (!backdropFirstErr && !state.cancelRequested && chunks.length > 0 && !w.crashed && !w.terminated) {
+            const ch = chunks.shift();
+            slotStates[slotIdx] = {
+              busy: true,
+              text: `backdrop ${ch.indices[0] + 1}-${ch.indices[ch.indices.length - 1] + 1}/${count}`,
+            };
+            renderWorkerSlots(slotStates);
+            const needsRef = !workersWithRef.has(w);
+            const refRgbCopy = needsRef ? bdPrep.ref_rgb_bytes.slice() : undefined;
+            const refKnownCopy = needsRef ? bdPrep.ref_known_bytes.slice() : undefined;
+            const transfer = [ch.ddsSlice.buffer, ch.glyphSlice.buffer];
+            if (refRgbCopy) transfer.push(refRgbCopy.buffer);
+            if (refKnownCopy) transfer.push(refKnownCopy.buffer);
+            const res = await w.call(
+              "backdropChunk",
+              {
+                indices: ch.indices,
+                sids_list: ch.sidsList,
+                dds_blob: ch.ddsSlice,
+                dds_lengths: ch.ddsLengths,
+                glyph_bits: ch.glyphSlice,
+                width,
+                height,
+                ref_id: bdPrep.ref_id,
+                ref_rgb_bytes: refRgbCopy,
+                ref_known_bytes: refKnownCopy,
+              },
+              transfer,
+            );
+            workersWithRef.add(w);
+            for (let k = 0; k < res.indices.length; k++) {
+              allIndices.push(res.indices[k]);
+              allRecalls.push(res.recalls[k]);
+            }
+            allPackedChunks.push(res.packed_masks);
+            completedCars += res.indices.length;
+            updateBackdropProgress();
           }
-          allPackedChunks.push(res.packed_masks);
-          completedCars += res.indices.length;
-          updateBackdropProgress();
+        } catch (err) {
+          if (!backdropFirstErr) backdropFirstErr = err;
+          if (slotIdx > 0 && w.crashed) buildWorkerPool.evict(w);
+        } finally {
+          slotStates[slotIdx] = { busy: false, text: w.crashed ? "crashed" : "ready" };
+          renderWorkerSlots(slotStates);
         }
-        slotStates[slotIdx] = { busy: false, text: "ready" };
-        renderWorkerSlots(slotStates);
       };
 
-      try {
-        await Promise.all(workers.map((w, idx) => runBackdropSlot(w, idx)));
-      } catch (err) {
+      await Promise.allSettled(workers.map((w, idx) => runBackdropSlot(w, idx)));
+      if (backdropFirstErr) {
         await discovery.call("backdropAbort", {}).catch(() => {});
-        throw err;
+        throw backdropFirstErr;
       }
 
       if (state.cancelRequested) {
@@ -2043,36 +2071,46 @@ async function startBuild() {
 
     // Wait for any still-booting extra workers, then sync OPFS caches and mount sources
     // (skipped completely on warm workers whose mount signature & OPFS version match).
-    dom.buildSummaryText.textContent = `Preparing ${poolSize} Pyodide worker${poolSize > 1 ? "s" : ""}...`;
-    const mountedForzaPerSlot = await Promise.all(
-      workers.map(async (w, idx) => {
-        const initRes = await workerInitPromises[idx];
-        if (!initRes.ok) throw initRes.err;
-        if (
-          w.lastPrepareSig === buildSig &&
-          w.lastPrepareOpfsVersion === state.opfsVersion &&
-          Array.isArray(w.lastMountedForza)
-        ) {
-          slotStates[idx] = { busy: false, text: "idle (warm)" };
-          renderWorkerSlots(slotStates);
-          return w.lastMountedForza;
-        }
-        slotStates[idx] = { busy: true, text: "mounting sources..." };
-        renderWorkerSlots(slotStates);
+    // When OPFS is unavailable, only Worker 0 holds the prepared caches/vehiclestats.lua.
+    const activeWorkers = state.opfsAvailable ? workers : [discovery];
+    const activeCount = activeWorkers.length;
+    dom.buildSummaryText.textContent = `Preparing ${activeCount} Pyodide worker${activeCount > 1 ? "s" : ""}...`;
+    let mountFirstErr = null;
+    const mountedForzaPerSlot = new Array(activeCount);
+    await Promise.allSettled(
+      activeWorkers.map(async (w, idx) => {
         try {
+          const initRes = await workerInitPromises[idx];
+          if (!initRes.ok) throw initRes.err;
+          if (mountFirstErr || state.cancelRequested) return;
+          if (
+            w.lastPrepareSig === buildSig &&
+            w.lastPrepareOpfsVersion === state.opfsVersion &&
+            Array.isArray(w.lastMountedForza)
+          ) {
+            slotStates[idx] = { busy: false, text: "idle (warm)" };
+            renderWorkerSlots(slotStates);
+            mountedForzaPerSlot[idx] = w.lastMountedForza;
+            return;
+          }
+          slotStates[idx] = { busy: true, text: "mounting sources..." };
+          renderWorkerSlots(slotStates);
           const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
           w.lastPrepareSig = buildSig;
           w.lastPrepareOpfsVersion = state.opfsVersion;
           w.lastMountedForza = prep.mountedForza || [];
           slotStates[idx] = { busy: false, text: "idle" };
           renderWorkerSlots(slotStates);
-          return w.lastMountedForza;
+          mountedForzaPerSlot[idx] = w.lastMountedForza;
         } catch (err) {
+          if (!mountFirstErr) mountFirstErr = err;
           if (idx > 0 && w.crashed) buildWorkerPool.evict(w);
-          throw err;
+          slotStates[idx] = { busy: false, text: "failed" };
+          renderWorkerSlots(slotStates);
         }
       }),
     );
+    if (mountFirstErr) throw mountFirstErr;
 
     const mountedForza = mountedForzaPerSlot[0] || [];
     const mountedIsos = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "xiso");
@@ -2239,7 +2277,9 @@ async function startBuild() {
     };
 
     try {
-      await Promise.all(workers.map((w, idx) => runSlot(w, idx)));
+      const slotResults = await Promise.allSettled(activeWorkers.map((w, idx) => runSlot(w, idx)));
+      const rejected = slotResults.find((r) => r.status === "rejected");
+      if (rejected) throw rejected.reason;
     } finally {
       if (writePipeline) {
         if (writePipeline.pendingCount > 0) {
@@ -2542,7 +2582,10 @@ function wireEvents() {
     if (state.checklist?.gameValid) await runDiscover();
   }));
   dom.btnRescan.addEventListener("click", () => runOperation(rescan));
-  dom.btnRecheck.addEventListener("click", () => recheck().catch(err => showFeedback(err.message, "err")));
+  dom.btnRecheck.addEventListener("click", () => {
+    clearSha256Cache();
+    recheck().catch(err => showFeedback(err.message, "err"));
+  });
   dom.alertRuntimeOpen.addEventListener("click", () => dom.sectionChecklist.showModal());
   dom.btnReinstallTextRuntime.addEventListener("click", () => handleInstallTextRuntime());
   dom.checklistGrid.addEventListener("click", e => {
@@ -2551,8 +2594,10 @@ function wireEvents() {
 
   dom.btnClearCache.addEventListener("click", async () => {
     try {
+      clearSha256Cache();
       buildWorkerPool.terminateAll();
       state.lastPrewarmSig = null;
+      state.opfsAvailable = true;
       state.opfsVersion++;
       state.discoveryWorker?.invalidateMount();
       if (state.discoveryWorker?.initialized) {

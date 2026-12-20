@@ -3267,9 +3267,15 @@ class _Renders:
             if len(self.order) <= _THREAD_RENDER_MAX:
                 from concurrent.futures import ThreadPoolExecutor
 
-                self._slots = jobpool.lease("garage pictures", wanted, RENDER_RAM)
+                slots = jobpool.lease("garage pictures", wanted, RENDER_RAM)
+                try:
+                    self.pool = ThreadPoolExecutor(max_workers=max(1, len(slots)))
+                except BaseException:
+                    for slot in slots:
+                        slot.release()
+                    raise
+                self._slots = slots
                 self._threaded = True
-                self.pool = ThreadPoolExecutor(max_workers=max(1, len(self._slots)))
             else:
                 # Each process on a slot of the machine's job pool (src/dsfforza/build/jobpool.py).
                 self.pool = jobpool.executor(
@@ -3323,13 +3329,23 @@ class _Renders:
             return None
         return future.result()
 
+    def __enter__(self) -> _Renders:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
     def close(self) -> None:
-        if self.pool is not None:
-            self.pool.shutdown(cancel_futures=True)
-            self.pool = None
-        for slot in self._slots:
-            slot.release()
-        self._slots.clear()
+        pool = self.pool
+        self.pool = None
+        try:
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)
+        finally:
+            slots = list(self._slots)
+            self._slots.clear()
+            for slot in slots:
+                slot.release()
 
 
 def build(*args, **kwargs) -> dict:
@@ -3459,77 +3475,76 @@ def _build(
         archive_of = where.__getitem__
     else:
         archive_of = lambda _sid: archive  # noqa: E731 - the one archive of every car
-    renders = _Renders(archive_of, data["cars"], ui, jobs, thumbnails, set(cached), backdrop, template)
-    # The pictures' nameplates and the logos, drawn in the render processes first.
-    wanted = [k for t in texts.values() for k in picture_plate_keys(t["model"]) if k not in _TEXT_PLATES]
-    logo_makes = [m for t in texts.values() for m in (t["dsf_make"], t["make"]) if m not in logo_cache]
-    plates, found = renders.prefetch(wanted, logo_makes, isos)
-    _TEXT_PLATES.update(plates)
-    logo_cache.update(found)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    renders.submit(parts, preview_path)  # they render while the plates below are drawn
-    planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos)
-    pictures, hud, report = {}, {}, {"_codes": notes}
-    # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
-    undrawn = {
-        text: missing
-        for t in texts.values()
-        for text in (t["model"], t.get("family") or "", t.get("dsf_make") or "")
-        if (missing := missing_glyphs(text))
-    }
-    if undrawn:
-        report["_undrawn_characters"] = undrawn
-        log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
-    if wide_glyphs:
-        wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(data["cars"], texts, makes, models, logos)
-        for media, fields in wide.items():
-            planned[media].update(fields)
-        glyphs.update(wide_glyph_images)
-    for car in data["cars"]:
-        media, sid = car["media"], car["spool_id"]
-        t = texts[media]
-        model_text = t["model"]
-        entry = dict(planned[media])
-        name = f"dsfforza_{media.lower()}"
-        if sid in cached:  # the same picture as an earlier build's (pack_reuse.PictureCache)
-            dds, preview, source = cached[sid]
+    with _Renders(archive_of, data["cars"], ui, jobs, thumbnails, set(cached), backdrop, template) as renders:
+        # The pictures' nameplates and the logos, drawn in the render processes first.
+        wanted = [k for t in texts.values() for k in picture_plate_keys(t["model"]) if k not in _TEXT_PLATES]
+        logo_makes = [m for t in texts.values() for m in (t["dsf_make"], t["make"]) if m not in logo_cache]
+        plates, found = renders.prefetch(wanted, logo_makes, isos)
+        _TEXT_PLATES.update(plates)
+        logo_cache.update(found)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        renders.submit(parts, preview_path)  # they render while the plates below are drawn
+        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos)
+        pictures, hud, report = {}, {}, {"_codes": notes}
+        # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
+        undrawn = {
+            text: missing
+            for t in texts.values()
+            for text in (t["model"], t.get("family") or "", t.get("dsf_make") or "")
+            if (missing := missing_glyphs(text))
+        }
+        if undrawn:
+            report["_undrawn_characters"] = undrawn
+            log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
+        if wide_glyphs:
+            wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(data["cars"], texts, makes, models, logos)
+            for media, fields in wide.items():
+                planned[media].update(fields)
+            glyphs.update(wide_glyph_images)
+        for car in data["cars"]:
+            media, sid = car["media"], car["spool_id"]
+            t = texts[media]
+            model_text = t["model"]
+            entry = dict(planned[media])
+            name = f"dsfforza_{media.lower()}"
+            if sid in cached:  # the same picture as an earlier build's (pack_reuse.PictureCache)
+                dds, preview, source = cached[sid]
+                pictures[name] = dds
+                entry["Picture1"] = name
+                entry[EMBLEM_FIELD] = 1
+                hud[sid] = entry
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / f"{name}.png"
+                target.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
+                target.write_bytes(preview)
+                report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
+                wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
+                log(
+                    f"{sid} {media}: picture {name} ({source}, unchanged), Manufacturer {entry.get('Manufacturer')}, "
+                    f"Model {entry.get('Model')} ({model_text}){wide_text}"
+                )
+                continue
+            # Picture: a render of the converted car (or, with thumbnails, Forza's own).
+            dds, source = renders.picture(sid), "render"
+            if dds is None:
+                car_id = forza_car_id(media) if thumbnails else None
+                image = forza_car_image(ui, car_id) if car_id else None
+                source = "FH1 thumbnail"
+                if image is None:
+                    image, source = render_car(archive_of(sid), sid), "render"
+                dds = finish_picture(image, *parts(car), backdrop, template, preview_path(car))
             pictures[name] = dds
             entry["Picture1"] = name
-            entry[EMBLEM_FIELD] = 1
+            entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
             hud[sid] = entry
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target = out_dir / f"{name}.png"
-            target.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
-            target.write_bytes(preview)
+            if cache is not None:
+                cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
             report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
             wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
             log(
-                f"{sid} {media}: picture {name} ({source}, unchanged), Manufacturer {entry.get('Manufacturer')}, "
+                f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
-            continue
-        # Picture: a render of the converted car (or, with thumbnails, Forza's own).
-        dds, source = renders.picture(sid), "render"
-        if dds is None:
-            car_id = forza_car_id(media) if thumbnails else None
-            image = forza_car_image(ui, car_id) if car_id else None
-            source = "FH1 thumbnail"
-            if image is None:
-                image, source = render_car(archive_of(sid), sid), "render"
-            dds = finish_picture(image, *parts(car), backdrop, template, preview_path(car))
-        pictures[name] = dds
-        entry["Picture1"] = name
-        entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
-        hud[sid] = entry
-        if cache is not None:
-            cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
-        report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
-        wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
-        log(
-            f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
-            f"Model {entry.get('Model')} ({model_text}){wide_text}"
-        )
-    renders.close()
     emblem, emblem_img = emblem_dds(ui, template)
     ui.close()
     out_dir.mkdir(parents=True, exist_ok=True)

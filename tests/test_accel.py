@@ -2028,6 +2028,65 @@ class AccelParityTest(unittest.TestCase):
                 ),
             )
 
+        # Non-finite inputs (including signaling NaN 0x7ff0000000000001) fall back cleanly so
+        # encode_vertices_batch preserves exact NumPy bit patterns without UB.
+        import struct
+
+        snan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+        uv0_snan = uv0[:4].copy()
+        uv0_snan[0, 0] = snan
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4]))
+        with _no_accel():
+            ref_snan = f2v.encode_vertices_batch(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4])
+        got_snan = f2v.encode_vertices_batch(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4])
+        self.assertEqual(got_snan, ref_snan)
+
+        for field_idx in range(3):
+            bad_pos = pos[:4].copy()
+            bad_pos[0, field_idx] = float("nan")
+            self.assertIsNone(_accel.encode_vertices(32, bad_pos, uv0[:4], uv1[:4], nrm[:4], s9[:4], sky[:4]))
+        bad_sky = sky[:4].copy()
+        bad_sky[0] = float("nan")
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0[:4], uv1[:4], nrm[:4], s9[:4], bad_sky))
+        bad_nrm = nrm[:4].copy()
+        bad_nrm[0, 0] = float("inf")
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0[:4], uv1[:4], bad_nrm, s9[:4], sky[:4]))
+
+    def test_native_handle_malformed_inputs_rejected(self):
+        # grid_create rejects out-of-range corder and cell ranges without OOB reads.
+        pts = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        ck = np.array([[0, 0, 0]], dtype=np.int64)
+        co = np.array([0], dtype=np.int64)
+        cs = np.array([0], dtype=np.int64)
+        cc = np.array([1], dtype=np.int64)
+        bad_ord = np.array([1], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, cc, bad_ord), 1.0))
+        neg_ord = np.array([-1], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, cc, neg_ord), 1.0))
+        bad_cc = np.array([2], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, bad_cc, np.array([0])), 1.0))
+
+        # damage_votes_create normalizes dtypes safely and rejects shape mismatches.
+        corners_f32 = np.zeros((2, 9), dtype=np.float32)
+        edges_f32 = np.zeros((2, 6), dtype=np.float32)
+        tnormals_f32 = np.zeros((2, 3), dtype=np.float32)
+        lo_i32 = np.zeros((2, 3), dtype=np.int32)
+        hi_i32 = np.zeros((2, 3), dtype=np.int32)
+        rank_i64 = np.zeros((2,), dtype=np.int64)
+        pair_i64 = np.zeros((2,), dtype=np.int64)
+        h = _accel.damage_votes_create((corners_f32, edges_f32, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        self.assertIsNotNone(h)
+        h.close()
+        # Mismatched companion lengths / wrong shapes must return None safely.
+        bad_edges = np.zeros((1, 6), dtype=np.float64)
+        self.assertIsNone(
+            _accel.damage_votes_create((corners_f32, bad_edges, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        )
+        bad_corners = np.zeros((2, 5), dtype=np.float64)
+        self.assertIsNone(
+            _accel.damage_votes_create((bad_corners, edges_f32, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        )
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):

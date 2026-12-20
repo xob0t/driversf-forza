@@ -3754,6 +3754,10 @@ def grid_create(pts: np.ndarray, grid_meta: tuple, cell: float) -> GridHandle | 
     ord_c = np.ascontiguousarray(corder, dtype=np.int64).ravel()
     if len(ord_c) != n_pts or not (len(ck_c) == len(co_c) == len(cs_c) == len(cc_c)):
         return None
+    if int(ord_c.min()) < 0 or int(ord_c.max()) >= n_pts:
+        return None
+    if len(cs_c) and bool(np.any((cs_c < 0) | (cc_c < 0) | (cs_c > n_pts) | (cc_c > (n_pts - cs_c)))):
+        return None
     handle = lib.dsff_grid_create(
         pts_c.ctypes.data_as(_C_DBL_P),
         n_pts,
@@ -4491,16 +4495,33 @@ def damage_votes_create(tri_data: tuple) -> DamageVotesHandle | None:
     if lib is None:
         return None
     corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_p = tri_data
-    n_tris = len(corners_p)
-    if n_tris > 0x7FFFFFFF:
+    corners_c = np.ascontiguousarray(corners_p, dtype=np.float64)
+    edges_c = np.ascontiguousarray(edges_p, dtype=np.float64)
+    tnormals_c = np.ascontiguousarray(tnormals_p, dtype=np.float64)
+    lo_c = np.ascontiguousarray(lo_p, dtype=np.int64)
+    hi_c = np.ascontiguousarray(hi_p, dtype=np.int64)
+    rank_c = np.ascontiguousarray(rank_p, dtype=np.int32)
+    pair_c = np.ascontiguousarray(pair_p, dtype=np.int32)
+    n_tris = int(corners_c.shape[0]) if corners_c.ndim >= 1 else -1
+    if n_tris < 0 or n_tris > 0x7FFFFFFF:
         return None
-    c_p = corners_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
-    e_p = edges_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
-    n_p = tnormals_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
-    l_p = lo_p.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
-    h_p = hi_p.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
-    r_p = rank_p.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
-    p_p = pair_p.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
+    if (
+        corners_c.shape not in ((n_tris, 9), (n_tris, 3, 3))
+        or edges_c.shape not in ((n_tris, 6), (n_tris, 2, 3))
+        or tnormals_c.shape != (n_tris, 3)
+        or lo_c.shape != (n_tris, 3)
+        or hi_c.shape != (n_tris, 3)
+        or rank_c.shape != (n_tris,)
+        or pair_c.shape != (n_tris,)
+    ):
+        return None
+    c_p = corners_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    e_p = edges_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    n_p = tnormals_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    l_p = lo_c.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
+    h_p = hi_c.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
+    r_p = rank_c.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
+    p_p = pair_c.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
     handle = lib.dsff_damage_votes_create(c_p, e_p, n_p, l_p, h_p, r_p, p_p, n_tris)
     return DamageVotesHandle(lib, int(handle)) if handle else None
 
