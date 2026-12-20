@@ -227,8 +227,8 @@ damage owner, moving pairs, hinges and full MODL part numbers.
   within a position step (1/4096 m) plus one s12 step at that value.
   The rigid child writes the rest position in s12. The parent supplies
   the body transform through the normal hierarchy stack. The aggregate
-  finest full surface
-  feeds the existing body and box adjustment. No duplicate PDL models.
+  finest full surface feeds the existing body and box adjustment. No
+  duplicate PDL models.
 * Existing hinges keep their physics fields. New ones use the transverse
   +X, zero limit and zero parameter of the speed hinges on 240 and 242.
   Driver.exe 00876F20 dispatches by hinge. The source pivot must survive
@@ -267,3 +267,74 @@ The LFA's boot stays (19,21). Its spoiler (20,22) owns the assembly.
 Bumper (21,23) moves to (25,27) and retains its body and collision model.
 The new hierarchy has 24 hinges. The four-child case extends the stock
 example to multiple siblings with speed tracks and full LOD geometry.
+
+### Matched builds and damage diagnostics
+
+The ordering before lamp assignment matters even if a lamp never touches
+a wing. In a test with the donor lamp plan taken first, the old absolute
+light offsets landed in the LFA's first two descriptors. Recompute lamp
+assignments on the allocated hierarchy on each retry. At the end of the
+damage edit, compare the full descriptor and key tables and each bound
+record's identity and range. A structural read alone can miss changed
+keys or exchanged bindings. Record indices can legitimately change.
+
+Built the same five cars with GUI and packages at `d3b7f287` and in an
+isolated integration (`1ca497d6`, planner `c9e30794`, order `2ef05651`,
+hierarchy-specific donor lamp retry key). The 997 and LFA gained 4 and
+12 KiB in the full entry. LOD choices stayed the same. Checked all full
+part and part-0 triangle counts against the source groups, plus chase
+and shadow. A source section absent at a LOD contributes no triangles
+there, e.g. the lower LFA panel only occurs in chase in this build.
+The rear bumper's hinge, body, PDL model and triangle counts stayed
+identical. The RUF Rt 12 R, Bentley Continental and F40 chunks were
+byte-identical. No region drew differently at rest in render_compare.
+
+The damage CLI warns when at most 20% of part-0 vertex uses move more
+than 5 mm at full crush. The 997 chase entry warned before and after
+(34,559 to 35,291 of 201,285). The LFA chase entry newly warned
+(40,985 to 37,379 of 199,308). Exactly 3,606 uses in chase and 786 in
+full mask 4 went from boot crush to rigid linkage and blade. By pair,
+the only changes were the source sections listed above, allowing for
+the bumper renumbering. This costs local crush on the LFA assembly.
+
+The merged archive's two active UPVHs matched the independent aero
+probes exactly. A separate build with generated lights through
+`56d7b24a` moved the 997 binding from record 72 to 64 and the LFA
+bindings from 66–69 to 64–67. The 150 and 328 keys, descriptors,
+hinges and bound part identities stayed byte-identical. The RUF retained
+its four unbound keys on donor light fallback.
+
+### Motion and forced damage (confirmed-runtime)
+
+VM `vm1-20261220-201836` (baseline) and `vm1-20261220-202208`
+(integration) exercised the same rear camera and game speed holds.
+The LFA (01–05) and 997 (12–16) stayed down in the baseline. In the
+integration both deployed at 62 mph, stayed up at 57, stowed at zero
+and deployed again at 62. The fixed RUF did not deploy. In each run
+the next three views applied `fullVisualDamage`, `forceOpenPanels`
+and `removeAllPanels` at 62 mph. All three calls succeeded on each car.
+
+On the LFA the blade remained raised at full crush (06), tilted up
+with the boot (07) and left no visible wing or posts over the stripped
+bay (08–09). The damaged boot obscures part of the linkage, so these
+shots cannot establish clearance of every rod during the transition.
+On the 997 the spoiler and boot are siblings on the chassis. In both
+builds a blade and exposed posts remain across the bay after the boot
+leaves (18–19). In the integration the blade is raised.
+
+VM `vm2-20261220-202702` repeated those calls at rest after stowing.
+The LFA linkage is visible deployed (05) and hidden stowed (07).
+Crush, opening and removal (08–13) left no visible blade or supports
+behind. The boot obscures the stowed parts as it leaves. The 997
+(23–28) and stock 240 (38–44) both kept a stowed spoiler across the
+rear as the cover left. Stock 240 has visible structure underneath
+the blade. The 997's short posts appear unsupported over the open bay.
+
+In `vm1-20261220-203043` both the 997 (14/16/19/21/24) and stock
+240 (41/44/46/48/51) kept the raised wing through removal at 62 mph,
+stowed at zero, deployed again at 62, held at 57 and stowed again
+at zero. This checks that the retained wing still responds to speed
+independently of the removed cover. The [visible support gap on the
+997](https://github.com/xob0t/driversf-forza/issues/823#issuecomment-7891305658)
+predates the new binding. The donor behaviour gives no reason to move
+all chassis-mounted wings under the boot.
