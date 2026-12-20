@@ -3832,7 +3832,8 @@ def _pack_alpha_cut_textures(alpha_textures) -> tuple[np.ndarray, np.ndarray, np
             continue
         arr = np.asarray(tex)
         if arr.ndim == 3 and arr.shape[2] >= 4:
-            mask = np.ascontiguousarray(arr[:, :, 3] < 0.5, dtype=np.uint8)
+            thresh = 128 if arr.dtype == np.uint8 else 0.5
+            mask = np.ascontiguousarray(arr[:, :, 3] < thresh, dtype=np.uint8)
         elif arr.ndim == 2:
             mask = np.ascontiguousarray(arr != 0, dtype=np.uint8)
         else:

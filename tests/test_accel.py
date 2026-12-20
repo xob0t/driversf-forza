@@ -1437,11 +1437,14 @@ class AccelParityTest(unittest.TestCase):
         ao = np.ones((n_tris, 3), dtype=np.float32)
         tex_at = rng.random((16, 16, 4), dtype=np.float32)
         tex_at[:, :, 3] = (rng.random((16, 16)) > 0.45).astype(np.float32)
+        tex_u8 = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
+        tex_u8[:, :, 3] = np.array([0, 64, 127, 128, 200, 255], dtype=np.uint8)[rng.integers(0, 6, size=(16, 16))]
         mats = [
             car_render.Material("paint", None, np.array([0.5, 0.2, 0.2], np.float32)),
             car_render.Material("textured", tex_at, np.array([1.0, 1.0, 1.0], np.float32), alpha_test=True),
+            car_render.Material("textured_u8", tex_u8, np.array([1.0, 1.0, 1.0], np.float32), alpha_test=True),
         ]
-        mat = (np.arange(n_tris) % 2).astype(np.int32)
+        mat = (np.arange(n_tris) % 3).astype(np.int32)
         scene = car_render.Scene(pos=pos, nrm=nrm, uv=uv, ao=ao, mat=mat, materials=mats)
         view = car_render._View(scene, car_render.VANILLA_CAMERA, w, h)
         sx_s, sy_s, sw_s, ok_s, back_s = _accel.car_render_project(
