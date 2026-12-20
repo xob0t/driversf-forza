@@ -1025,6 +1025,82 @@ the donor image exactly (4,077 changed pixels,
 `out/final-counterfactual.log`). This isolates the cover change from
 the separately lit backing. Shader maths and colour data are unchanged.
 
+**VM phases and driving.** The corrected five-car archives have SHA-256
+prefixes `4ad05a24543f` (donor) and `1308474c875d` (marked). Runs
+`vm1-20261220-181941` and `vm1-20261220-182631` each finished 138
+shots for IDs 1, 2 and 3. Run `-Lights` with the same drive steps and a
+local test Lua override. Place the facing copy at 10 m, use off, heads,
+running and fog by day, then off, heads, running, brake, running+brake,
+reverse, left, right, fog and All in the dark. Keep All on for two
+`applyDamage` calls on the player at (0, 0.5, ±2.2), 0.3 each, front
+then rear. All six calls succeeded per archive. Use the drive sequence
+to check the player's brakes and reverse because input overrides Lua.
+
+- Confirmed-runtime on the Miata facing copy (05b, 06b, 07b and 14b).
+  The small front side marker changes from Headlights to DaytimeRunning,
+  as predicted by the render. The adjacent larger strips still light
+  with DaytimeRunning. Both archives show the centre stop when braking
+  and both white inner lamps when reversing (n6throttle, n1brake,
+  n3reverse). The stop remains visible after the front hit and darkens
+  after the rear hit. This sequence does not isolate the individual
+  reverse lamps' break state.
+- The CTS-V's high stop and both reverse lamps respond to driving.
+  Only the marked car has red rear fog strips in FogLights and All.
+  Both stay lit after the front hit and go dark after the rear hit.
+- T440 loaded with 31 lights and ran every phase. Upper box and visor
+  markers on the facing copy light with DaytimeRunning. The box hides
+  the player's lower rear lights. The views cannot resolve individual
+  flare positions or all 46 groups.
+
+With `-Damage -DamagePanels -DamageSide -Views 'nose+lit'`, runs
+`vm1-20261220-183349` and `vm1-20261220-183712` finished. Each logged
+three successful calls each to `fullVisualDamage`, `forceOpenPanels`
+and `removeAllPanels`, plus nine successful side hits on parked copies.
+The Miata's crushed rear, CTS-V's raised boot and the T440's box
+markers were visible in both. Shot timing differs, and crushed or
+removed panels can hide lamps. These checks exercise hierarchy
+traversal without proving every individual break threshold.
+
+**Isolated flag check, confirmed-runtime on the CTS-V.** Repeat ID 2
+with the same five dark phases on the first generated archive
+(`out/writer`, SHA-256 prefix `1706fdcb1b32`) and the corrected one
+(`out/marked`, `1308474c875d`). Across the entire archives only eight
+bytes differ, each by bit 0 at record +0x0E (`out/bits.log`). On this
+car only records 53 and 74 change, the front and rear bumper parents.
+The dword at +0x0C changes from 4 to 0x10004 in front and from 0 to
+0x10000 at the rear. The skip on zero in `0x8E82B0` predicts front fog
+in both builds and rear fog only with the bit set. This also explains
+why copying the original flags is unsafe even with correct geometry IDs.
+
+Runs `vm1-20261220-184656` and `vm1-20261220-184902` agree. The two
+small front fog points on the undamaged facing copy light in both.
+Rear red strips on the player appear only in the corrected archive,
+survive the front hit and go dark after the rear hit. Maximum R minus G
+in each lower bumper recess in shots 01b through 05b (off, fog, All,
+front, rear) was 22/26, 22/26, 21/28, 21/27, 11/12 initially and
+23/27, 75/75, 75/75, 76/76, 10/12 after correction
+(`out/flag-evidence.log`). This tests missing flags. The effect of
+clearing a stale flag on a former ancestor remains unmeasured.
+
+**VM optics.** FM4 archives `2fa8e82718c0` and `35628d41d42f`,
+`vm1-20261220-184001` and `vm1-20261220-184246`. Both completed
+`-Lights -LightsDriveOnly` for IDs 2 and 1. The Lexus retains its
+paired red brake response and white reverse strips. On the Corvette
+the red response is visibly stronger on the right in the donor car.
+The marked car shows it on both sides. Measure 8-bit R minus G on
+each original dark shot in a 35 × 21 patch centred by hand on each
+lens, then average the two lamps per side (`out/c5diff.log`).
+These are screenshot observations. The two drives catch different
+stages of braking, so compare sides **within each frame**. Exposure,
+reflections and time in the brake step prevent inferring shader
+levels from these values.
+
+| Drive frame | Donor L / R | Marked L / R |
+| --- | ---: | ---: |
+| n6throttle | 10.86 / 13.28 | 12.95 / 12.87 |
+| n1brake | 13.18 / 19.09 | 13.90 / 14.50 |
+| n2brake | 10.94 / 14.42 | 18.22 / 19.24 |
+
 
 ### Open
 
