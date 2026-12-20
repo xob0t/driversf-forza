@@ -1249,31 +1249,7 @@ def _refine_box_accel(
     step_h: int,
     max_iters: int,
 ) -> tuple[int, int, int, float] | None:
-    tx1, ty1, ch = box
-    tx_buf = np.empty(7, dtype=np.int32)
-    ty_buf = np.empty(7, dtype=np.int32)
-    h_buf = np.empty(7, dtype=np.int32)
-    best_s: float | None = None
-    for it in range(max_iters):
-        cands = _refine_box_cands(tx1, ty1, ch, step_xy, step_h)
-        start = 1 if it == 0 else 0
-        if it == 0:
-            tx_buf[0], ty_buf[0], h_buf[0] = tx1, ty1, ch
-        for i, (nx, ny, nh) in enumerate(cands, start):
-            tx_buf[i], ty_buf[i], h_buf[i] = nx, ny, nh
-        n = start + 6
-        scores = _accel.cov_iou_grid(cov_u8, v_u8, cv_u8, b_sum, tx_buf[:n], ty_buf[:n], h_buf[:n])
-        if scores is None:
-            return None
-        if it == 0:
-            best_s = float(scores[0])
-        improved = False
-        for (nx, ny, nh), s in zip(cands, scores[start:].tolist(), strict=True):
-            if s > best_s + 1e-5:
-                best_s, tx1, ty1, ch, improved = s, nx, ny, nh, True
-        if not improved:
-            return tx1, ty1, ch, best_s
-    return (tx1, ty1, ch, best_s) if best_s is not None else None
+    return _accel.refine_box(cov_u8, box, v_u8, cv_u8, b_sum, step_xy, step_h, max_iters)
 
 
 def _refine_box(
