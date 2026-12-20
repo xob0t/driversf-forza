@@ -150,7 +150,7 @@ class PartialAllocation(unittest.TestCase):
         self.assertEqual(reverse.light_id, right.light_id)
         self.assertEqual(plan.emit_light_map_by_id(1)[2], 1)
         parents = {tail.key: self.body, reverse.key: None, right.key: self.boot, fog.key: self.boot}
-        entries = gen.allocate_with_donor(plan, parents, self.data)
+        entries, _ = gen.allocate_with_donor(plan, parents, self.data)
         self.assertFalse(plan.unlit)
         self.assertEqual(entries[reverse.light_id], gen.Entry(self.boot, reverse, 0))
         self.assertEqual(entries[right.light_id], gen.Entry(self.boot, right))
@@ -163,7 +163,7 @@ class PartialAllocation(unittest.TestCase):
         plan = make_plan(group).assign(hierarchy())
         self.assertEqual(position.light_id, tail.light_id)
         parents = {tail.key: self.boot, position.key: None, fog.key: self.boot}
-        entries = gen.allocate_with_donor(plan, parents, hierarchy())
+        entries, _ = gen.allocate_with_donor(plan, parents, hierarchy())
         self.assertEqual(entries, [gen.Entry(self.body, tail, 0), gen.Entry(self.boot, fog)])
         self.assertEqual(plan.emit_light_map_by_id(1), {0: 1, 1: 1, 2: 2})
         self.assertIs(plan.slots[0][2], tail)
@@ -172,7 +172,7 @@ class PartialAllocation(unittest.TestCase):
     def test_unassigned_mixed_fog_stays_dark(self):
         tail, fog = group = [lamp(lights.TAIL), lamp(lights.FOG)]
         plan = make_plan(group).assign(hierarchy())
-        entries = gen.allocate_with_donor(plan, {tail.key: self.boot, fog.key: None}, hierarchy())
+        entries, _ = gen.allocate_with_donor(plan, {tail.key: self.boot, fog.key: None}, hierarchy())
         self.assertEqual(entries, [gen.Entry(self.boot, tail)])
         self.assertIsNone(fog.light_id)
         self.assertEqual(plan.unlit, [fog.key])
@@ -180,13 +180,13 @@ class PartialAllocation(unittest.TestCase):
     def test_preserve_car_wide_daytime_when_unsharing_positions(self):
         head, position, tail = group = [
             lamp(lights.HEAD, front=True),
-            lamp(lights.POSITION, front=True),
+            lamp(lights.POSITION, 1, front=True),
             lamp(lights.TAIL),
         ]
         plan = make_plan(group).assign(hierarchy())
         self.assertEqual(head.type, lights.HEAD_DAYTIME)
         parents = {head.key: self.body, position.key: self.body, tail.key: None}
-        entries = gen.allocate_with_donor(plan, parents, hierarchy())
+        entries, _ = gen.allocate_with_donor(plan, parents, hierarchy())
         self.assertEqual(entries[head.light_id].lamp.type, lights.HEAD_DAYTIME)
         self.assertNotEqual(head.light_id, position.light_id)
 
@@ -204,12 +204,24 @@ class PartialAllocation(unittest.TestCase):
             parents[reverse.key] = self.body
             if conflict in ("parent", "mixed"):
                 parents[tails[-1].key] = self.body if conflict == "parent" else None
-            entries = gen.allocate_with_donor(plan, parents, self.data)
+            entries, _ = gen.allocate_with_donor(plan, parents, self.data)
             self.assertEqual(entries, [gen.Entry(self.body, reverse), gen.Entry(self.body, tails[0], 1)])
             after = gen.rebuild(self.data, entries)
             self.assertEqual(sorted(upvh.parse(before).table("lights")), sorted(upvh.parse(after).table("lights")))
             self.assertEqual({l.light_id for l in tails}, {1})
             self.assertEqual(reverse.light_id, 0)
+
+    def test_coincident_flares_keep_donor_partition_and_move_unanimous_ids(self):
+        # A tail and a position emitter in different places in double
+        # precision, but at one float32 position in the light table.
+        tail, reverse, position = group = [lamp(lights.TAIL), lamp(lights.REVERSE), lamp(lights.POSITION)]
+        position.per_lod[1][1][2] -= 1e-9
+        plan = make_plan(group).assign(self.data)
+        parents = {tail.key: self.boot, reverse.key: self.body, position.key: self.boot}
+        entries, reason = gen.allocate_with_donor(plan, parents, self.data)
+        self.assertEqual(reason, "coincident flare positions")
+        self.assertEqual(entries, [gen.Entry(self.body, reverse), gen.Entry(self.body, tail, 1)])
+        self.assertEqual(position.light_id, tail.light_id)
 
 
 def hierarchy():

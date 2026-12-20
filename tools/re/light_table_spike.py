@@ -193,13 +193,20 @@ def _rows(data):
     return result
 
 
-def _audit_partial(plan, donor, parents, entries, vanilla, data, rewritten):
+def _audit_partial(plan, donor, parents, entries, vanilla, data, rewritten, partition):
     """Compare against the donor's effective rows, including shared switches and flare origins."""
     old = _rows(donor.patch_upvh(data))
     new = _rows(rewritten)
     ends = {i: struct.unpack_from("<f", row, 8)[0] > 0 for i, (_, row) in _rows(vanilla).items()}
     mixed = [k for k, p in parents.items() if p is None]
-    result = {"mixed": mixed, "retained": [], "wrong_before": [], "wrong_after": [], "moved": []}
+    result = {
+        "mixed": mixed,
+        "retained": [],
+        "wrong_before": [],
+        "wrong_after": [],
+        "moved": [],
+        "partition": partition,
+    }
     owners = {i: lamp for _, i, lamp in donor.slots}
     for i, entry in enumerate(entries):
         if entry.donor_id is None:
@@ -224,9 +231,9 @@ def _audit_partial(plan, donor, parents, entries, vanilla, data, rewritten):
                 result["wrong_after"].append(key)
         elif parents[key] != new[b][0] or parents[key] is None:
             raise ValueError("unproven generated parent")
-        if len(parents) > generated_lights.MAX_LIGHTS:
+        if partition:
             if a != b or old[a][1] != new[b][1]:
-                raise ValueError("changed overflow switch, ID or flare")
+                raise ValueError("changed preserved switch, ID or flare")
         elif entry.donor_id is None and entry.lamp is not lamp:
             raise ValueError("shared generated entry")
         if a is not None and old[a][0] != new[b][0]:
@@ -273,7 +280,7 @@ def _survey_car(batch, c, stream, root):
         partial = None in parents.values() or len(parents) > generated_lights.MAX_LIGHTS
         if partial:
             plan.assign(dmg.upvh)
-            entries = generated_lights.allocate_with_donor(plan, parents, data)
+            entries, partition = generated_lights.allocate_with_donor(plan, parents, data)
         else:
             entries = generated_lights.allocate(plan, parents)
     except generated_lights.UnsupportedError as error:
@@ -283,7 +290,7 @@ def _survey_car(batch, c, stream, root):
     else:
         rewritten = generated_lights.rebuild(data, entries)
         if partial:
-            result["partial"] = _audit_partial(plan, donor, parents, entries, dmg.upvh, data, rewritten)
+            result["partial"] = _audit_partial(plan, donor, parents, entries, dmg.upvh, data, rewritten, partition)
     groups = plan.report()
     old_tree, new_tree = U.parse(data), U.parse(rewritten)
     # Shared groups in the manifest report their own desired flags.

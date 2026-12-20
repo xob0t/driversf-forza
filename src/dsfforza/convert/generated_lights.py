@@ -23,6 +23,9 @@ LIGHT_BELOW = 0x0E  # bit 0 on all and only ancestors of type 17, research/light
 # these parts agrees with the indicated end (research/mixed-lights.md).
 FRONT_PARTS = {4, 33, 34, 35, 37, 50, 51}  # bonnet, wings, bumper, structure, headlights
 REAR_PARTS = {5, 36, 124}  # boot, bumper, hatch
+# Driver 1.04 0x8E65D0 sets the normal and emergency flare bits from these
+# masks indexed by type - 1 (research/draw-distance.md, "Which lamps flare").
+FLARES = 0x139C047C | 0x45500
 
 
 class UnsupportedError(ValueError):
@@ -126,7 +129,7 @@ def _donor_parents(h: upvh.Hierarchy) -> dict[int, tuple]:
     return result
 
 
-def _mixed(plan, order, by_key, donor) -> list[Entry]:
+def _mixed(plan, order, by_key, donor):
     # Run the original allocation on the *whole* car first. A mixed
     # borrower needs the actual owner's switch, flare and break state.
     # Retain that owner once even if it has a proven panel of its own.
@@ -143,16 +146,13 @@ def _mixed(plan, order, by_key, donor) -> list[Entry]:
             entries.append(Entry(by_key[lamp.key], lamp))
     if len(entries) == len(keep):
         raise UnsupportedError("no independent groups")
-    # Keep assign's car-wide daytime switch. Recounting newly independent
-    # position rows here can turn off existing running heads (BUS_TOUR_12).
-    plan.unlit = [l.key for l in mixed if l.light_id is None]
-    return _install(plan, entries, borrowed)
+    return entries, borrowed, [l.key for l in mixed if l.light_id is None]
 
 
-def _overflow(plan, order, by_key, donor) -> list[Entry]:
+def _keep_partition(plan, order, by_key, donor, reason) -> list[Entry]:
     """Keep the donor partition, including IDs and flare positions. Only move whole leaves."""
     if len(donor) > MAX_LIGHTS or any(l is None for _, _, l in plan.slots) or plan.unlit:
-        raise UnsupportedError(f"{len(order)} emitting groups exceed {MAX_LIGHTS}")
+        raise UnsupportedError(reason)
     groups = defaultdict(set)
     for lamp in order:
         groups[lamp.light_id].add((by_key[lamp.key], lamp.flags, lamp.front, lamp.side))
@@ -164,17 +164,39 @@ def _overflow(plan, order, by_key, donor) -> list[Entry]:
         else:
             entries.append(Entry(parent, owner))
     if all(e.donor_id is not None for e in entries):
-        raise UnsupportedError(f"{len(order)} emitting groups exceed {MAX_LIGHTS}")
+        raise UnsupportedError(reason)
     return entries
 
 
-def allocate_with_donor(plan: lights.LampPlan, by_key: dict, data: bytes) -> list[Entry]:
+def _coincident_flares(entries: list[Entry]) -> bool:
+    """Only owners have a sprite. Ignore borrowers and non-flaring switches."""
+    points = set()
+    for entry in entries:
+        lamp = entry.lamp
+        if FLARES & (1 << (lamp.type - 1)):
+            # Compare exactly as read from the float32 table, including +/- zero.
+            point = struct.unpack("<3f", struct.pack("<3f", *lamp.position))
+            if point in points:
+                return True
+            points.add(point)
+    return False
+
+
+def allocate_with_donor(plan: lights.LampPlan, by_key: dict, data: bytes) -> tuple[list[Entry], str | None]:
     """Use an already assigned plan. On failure leave that allocation intact."""
     order = plan.drawn_lamps()
     donor = _donor_parents(upvh.parse(data))
     if len(order) > MAX_LIGHTS:
-        return _overflow(plan, order, by_key, donor)
-    return _mixed(plan, order, by_key, donor)
+        reason = f"{len(order)} emitting groups exceed {MAX_LIGHTS}"
+    else:
+        entries, borrowed, unlit = _mixed(plan, order, by_key, donor)
+        if not _coincident_flares(entries):
+            # Keep assign's car-wide daytime switch. Counting newly separate
+            # position rows again can turn off existing running headlights.
+            plan.unlit = unlit
+            return _install(plan, entries, borrowed), None
+        reason = "coincident flare positions"
+    return _keep_partition(plan, order, by_key, donor, reason), reason
 
 
 def _entry(lamp: lights.Lamp, tail: bytes) -> bytes:
@@ -197,13 +219,12 @@ def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list
             if len(by_key) <= MAX_LIGHTS and None not in by_key.values():
                 return allocate(plan, by_key), None
             plan.assign(data)
-            entries = allocate_with_donor(plan, by_key, data)
+            entries, partition = allocate_with_donor(plan, by_key, data)
         except UnsupportedError as error:
             reason = str(error)
         else:
             retained = [e.donor_id for e in entries if e.donor_id is not None]
-            mode = "overflow" if len(by_key) > MAX_LIGHTS else "mixed"
-            return entries, f"{mode}: retained donor parents {retained}"
+            return entries, f"{partition or 'mixed'}: retained donor parents {retained}"
     if not plan.slots:
         plan.assign(data)
     return None, reason
