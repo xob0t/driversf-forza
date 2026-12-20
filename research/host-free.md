@@ -41,14 +41,17 @@ use that roster. Each experiment has its own build and controls.
   The 175 FH1 physics meshes need a verified coordinate transform.
   The 546 FM4 archives lack the same file.
 
-To repeat the counts, read `dngvehicles.json` → `cars` from a batch build.
-Count repeated non-null IDs within each car's `lights.lamps`. Use
-`lights.unlit` for rejected groups, since a group with no area can also
-have a null ID. Read animation tags and attributes case-insensitively from
-each car's cache, accepting `true` or `1` for `inrace`. Check the original
-ZIP for the three files, join `host` to the vanilla UPVH records, and check
-`damage.sections["1"]` for hatch/spoiler assignments. These are static
-counts. Playback and mesh membership require separate checks.
+For the `9e7c2aa0` baseline, use `cars` in `dngvehicles.json`. Count repeated
+non-null IDs in each car's `lights.lamps` and rejected groups in
+`lights.unlit`. Join `host` to vanilla UPVH records and check
+`damage.sections["1"]` for LOD 1 spoiler assignments.
+
+To replay the new lamp allocation, run
+`uv run python tools/re/light_table_spike.py survey <batch>` with the
+completed baseline batch and cached sources. Separate instructions cover
+the [original animation ZIPs](forza-animation.md#scope-and-reproduction),
+[exhaust mounts](exhaust-mounts.md#offline-replay),
+[marker occurrences](marker-roles.md) and [collision bounds](pdl.md).
 
 ## Repeating the field inventory
 
@@ -284,8 +287,8 @@ The October survey tied missing lamp entries to the copied light table
 (#146, #261), mirror placement to record order (#193, #269), and steering
 and exhaust failures to marker records and stale tree fields (#318, #334,
 #273). Collision shapes (#210, #317), decal UVs (#306) and door counts
-(#239, #243) also depended on the donor. Use the current inventory above
-when checking which symptoms remain.
+(#239, #243) also depended on the donor. See [current evidence and next
+checks](#current-evidence-and-next-checks) for remaining dependencies.
 
 ## Proposed hierarchy generator
 
