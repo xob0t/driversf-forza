@@ -31,6 +31,12 @@ BMW_E46M3_05 and POR_550ASpyder_56 have malformed XML at line 63.
   bytes for both nonempty sections (0 and 6) of all 108 files, 5,103,864
   bytes combined. The skeleton reader needs both for mesh paths. All offsets
   below are decimal, in bytes.
+  To reproduce the comparison with the linked C++ implementation, read
+  eleven little-endian u32 words `h` at `104 + 44*j` for j = 0 and 6.
+  Copy h[2] bytes from h[1] to c with eight bytes of zero padding.
+  Allocate d with h[3] + 512 bytes, call
+  `gr2_decompress(h[2], c, h[5], h[6], h[3], d)` and compare the first
+  h[3] bytes of d with the Python output before fixing up pointers.
 * These Granny files use LE64 magic `e59b495e6f631f141e13eba990beedc4`,
   version 7 at 32, CRC at 40 over bytes from 104, type tag 0x80000033
   and eight 44-byte section headers from 104. Section fields 0..3 are
@@ -40,8 +46,8 @@ BMW_E46M3_05 and POR_550ASpyder_56 have malformed XML at line 63.
   a pointer field can be all zero even when it has a target.
 * Read the root type reference at 52 in section 6. Each type member takes
   44 bytes, with type at 0, name pointer at 4, nested type pointer at 12
-  and array width at 20. Type 3 is an inline record array, type 4 an
-  array of pointers. Both use u32 count then an eight-byte pointer with
+  and array width at 20. Type 3 references an array of records. Type 4
+  references an array of pointers. Both use u32 count then an eight-byte pointer with
   no intervening padding. Following the names yields the offsets in
   `formats/forza_gr2.py`. FileInfo starts at section 0 offset 0. Models
   at +96 point to Skeleton at +8 and MeshBindings at +84. The skeleton's
@@ -69,8 +75,8 @@ BMW_E46M3_05 and POR_550ASpyder_56 have malformed XML at line 63.
 * The sampler evaluates the stored constant or degree-two B-spline
   (de Boor, interval ending at knot i uses controls i-2 through i),
   extends the endpoint controls and normalizes the resulting quaternion.
-  This is an offline reconstruction. The exact runtime boundary and
-  quaternion interpolation policies are unverified. Six declarations
+  This is an offline reconstruction. The knot-to-control pairing,
+  boundary handling and quaternion interpolation still need runtime checks. Six declarations
   end at 3.33 s on a 3.266667 s animation (MAZ_RX7_97 and five Lamborghini
   vent cars). Keep XML times and curve bounds separate.
 
@@ -112,7 +118,10 @@ way and 294,159 triangles. By LOD 0 through 5 there are 143, 142, 131, 108,
 of a mesh absent from LOD 1 is MER_SLSAMG_11 winga_arm2. Don't infer a
 draw from the GR2 suffix.
 
-A cross-check independent of names alone is the pivot in the carbin frame.
+The carbin section offset is a vertex quantization origin. Comparing
+it to the bone pivot checks location and handedness only. The F40's
+`hinge_headlightL` has x = -0.68115 m and the left mesh centre is near
+-0.685 m. The Huayra's left arms also lie on the negative x side.
 The F40 lamp hinges land at (±0.68115, 0.52078, -1.47945) m and the two
 carbin section origins at (±0.68169, 0.4138, -1.6040). The Huayra front
 hinges are at z = -2.097 and the rear pair at +1.902. The matching four

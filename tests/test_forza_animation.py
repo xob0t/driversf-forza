@@ -224,6 +224,14 @@ class AnimationTests(unittest.TestCase):
             values = np.array([0, top, top, top, 0, top])
             q = forza_gr2._quaternions(values, 0x7777, bits)
             np.testing.assert_allclose(q, [[0, 0, 0, 1], [0, -1, 0, 0]])
+            # Three distinct D4n selectors, including a negated one.
+            # All high bits set select a negative omitted W.
+            den = top - 1
+            x, y, z = den // 2, den // 4, den // 3
+            values = np.array([top + x, top + y, top + z])
+            xyz = np.array([8 * x / den - 4, 4 * y / den - 2, 2 - 2 * z / den]) / np.sqrt(128)
+            q = forza_gr2._quaternions(values, 0x7D31, bits)
+            np.testing.assert_allclose(q[0], [*xyz, -np.sqrt(1 - xyz @ xyz)])
         curve = forza_gr2.Curve(1, np.array([0, 0, 1, 2]), np.array([[0], [2], [4], [0]]))
         # Two joined quadratic spans, with value 3 and slope 2 at the join.
         np.testing.assert_allclose([curve.sample(t)[0] for t in (-1, 0.5, 1, 1.5, 3)], [0, 1.75, 3, 2.75, 0])
