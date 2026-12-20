@@ -3169,7 +3169,7 @@ console.log(JSON.stringify(calls));
         # 2. Verify OPFS short write throws without deleting loose damage-host files or corrupting metadata.
         script = f"""
 import assert from "node:assert/strict";
-import {{ syncToOpfs, syncFromOpfs, resetWorkerOpfsState }} from {json.dumps(worker_url)};
+import {{ syncToOpfs, syncFromOpfs, syncSubsetToOpfsNoMtimes, mergeOpfsMeta, resetWorkerOpfsState }} from {json.dumps(worker_url)};
 
 function makeMemfs() {{
   const files = new Map();
@@ -3292,6 +3292,38 @@ const fs2 = makeMemfs();
 resetWorkerOpfsState();
 await syncFromOpfs(fs2, root);
 assert.equal(bdir._files.has("cache__damage-host.bin"), false, "corrupt bundle should be removed on decode failure");
+
+// Subsequent syncToOpfs from intact MEMFS must rewrite the removed bundle even though .mtimes.json still
+// holds the previous fingerprint!
+const rewritten = await syncToOpfs(fs1, root);
+assert.ok(rewritten > 0, "expected syncToOpfs to rewrite removed bundle");
+assert.equal(bdir._files.has("cache__damage-host.bin"), true, "removed bundle must be recreated");
+
+// syncSubsetToOpfsNoMtimes must propagate OPFS write failures (never swallow them as missing MEMFS files).
+fs1.writeFile("/repo/out/cache/host-survey.json", new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+const failingRoot = makeOpfsDir("short-json-root");
+const origGetFileHandle = failingRoot.getFileHandle.bind(failingRoot);
+const cSub = await failingRoot.getDirectoryHandle("cache", {{ create: true }});
+cSub.getFileHandle = async (child, opts) => {{
+  const fh = await origGetFileHandle(child, opts);
+  return {{
+    ...fh,
+    async createSyncAccessHandle() {{
+      const s = await fh.createSyncAccessHandle();
+      return {{ ...s, write() {{ return 2; }} }};
+    }},
+  }};
+}};
+await assert.rejects(
+  () => syncSubsetToOpfsNoMtimes(fs1, ["cache/host-survey.json"], [], failingRoot),
+  /OPFS short write/,
+);
+
+// mergeOpfsMeta with non-empty updates must reject when OPFS is unavailable (not silently return 0).
+await assert.rejects(
+  () => mergeOpfsMeta(fs1, {{ "cache/host-survey.json": {{ mtimeMs: 1, size: 8 }} }}, null),
+  /OPFS storage became unavailable/,
+);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

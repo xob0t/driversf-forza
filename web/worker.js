@@ -629,6 +629,20 @@ async function removeLooseDamageHostDir(root) {
   }
 }
 
+async function opfsGetFileSize(root, relPath) {
+  const parts = relPath.split("/").filter(Boolean);
+  const name = parts.pop();
+  const dir = await opfsGetDir(root, parts);
+  if (!dir) return null;
+  try {
+    const fh = await dir.getFileHandle(name);
+    const file = await fh.getFile();
+    return typeof file.size === "number" ? file.size : null;
+  } catch {
+    return null;
+  }
+}
+
 async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
   if (dirRel === DAMAGE_HOST_DIR) {
     pruneDamageHostMemfs(FS);
@@ -641,7 +655,10 @@ async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
   const bundleRel = opfsBundleRelPath(dirRel);
   const prev = parseOpfsMetaEntry(mtimes[bundleRel]);
   if (prev && prev.fingerprint === fp) {
-    return null;
+    const existingSize = await opfsGetFileSize(root, bundleRel);
+    if (existingSize !== null && (prev.size === null || existingSize === prev.size)) {
+      return null;
+    }
   }
   const bundleEntries = entries.map((e) => ({
     rel: e.rel,
@@ -743,24 +760,30 @@ export async function syncToOpfs(FS, rootOverride = null) {
   return written;
 }
 
-async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = []) {
-  const root = await getOpfsRoot(true);
-  if (!root) return {};
+export async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = [], rootOverride = null) {
+  const root = rootOverride || (await getOpfsRoot(true));
+  if (!root) {
+    throw new Error("OPFS storage became unavailable while saving prewarm task caches");
+  }
   const metaUpdates = {};
   for (const rel of cacheFiles) {
     const full = `/repo/out/${rel}`;
+    let st;
+    let bytes;
     try {
-      const st = FS.stat(full);
+      st = FS.stat(full);
       if (!FS.isFile(st.mode)) continue;
-      const bytes = FS.readFile(full);
-      await opfsWriteFile(root, rel, bytes);
-      metaUpdates[rel] = {
-        mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
-        size: bytes.byteLength,
-      };
+      bytes = FS.readFile(full);
     } catch {
-      // Absent.
+      // Absent in MEMFS.
+      continue;
     }
+    // Propagate OPFS persistence failures (e.g. short write / quota error) rather than treating as absent.
+    await opfsWriteFile(root, rel, bytes);
+    metaUpdates[rel] = {
+      mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
+      size: bytes.byteLength,
+    };
   }
   for (const dirRel of cacheDirs) {
     if (PACKED_CACHE_DIR_SET.has(dirRel)) {
@@ -779,9 +802,15 @@ async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = []) {
   return metaUpdates;
 }
 
-async function mergeOpfsMeta(FS, metaUpdates = {}) {
-  const root = await getOpfsRoot(true);
-  if (!root) return 0;
+export async function mergeOpfsMeta(FS, metaUpdates = {}, rootOverride = null) {
+  const keys = Object.keys(metaUpdates || {});
+  const root = rootOverride || (await getOpfsRoot(true));
+  if (!root) {
+    if (keys.length > 0) {
+      throw new Error("OPFS storage became unavailable while committing shared cache metadata");
+    }
+    return 0;
+  }
   let mtimes = {};
   try {
     const mf = await root.getFileHandle(MTIMES_FILE);
@@ -789,7 +818,6 @@ async function mergeOpfsMeta(FS, metaUpdates = {}) {
   } catch {
     mtimes = {};
   }
-  const keys = Object.keys(metaUpdates || {});
   if (keys.length > 0) {
     Object.assign(mtimes, metaUpdates);
     const mtimesText = JSON.stringify(mtimes, null, 1);
@@ -799,7 +827,7 @@ async function mergeOpfsMeta(FS, metaUpdates = {}) {
     }
     lastOpfsMtimesText = null; // Force this worker to pull sibling workers' newly written entries below.
   }
-  await syncFromOpfs(FS);
+  await syncFromOpfs(FS, rootOverride);
   return keys.length;
 }
 

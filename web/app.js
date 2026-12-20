@@ -1986,14 +1986,16 @@ async function startBuild() {
     dom.buildEtaText.textContent = `Elapsed ${formatDuration(elapsed)}${eta}`;
   };
   const timer = setInterval(updateClock, 1000);
+  let buildActive = true;
   const onProgress = (slot, stage, detail) => {
-    if (!slotStates[slot]) return;
+    if (!buildActive || !slotStates[slot]) return;
     slotStates[slot] = { ...slotStates[slot], busy: true, text: stage === "convert" ? "Converting" : detail || stage };
     renderWorkerSlots(slotStates);
   };
   let discovery = null;
   let originalProgress = null;
   let poolAcquired = false;
+  let pendingInitPromises = [];
   let anyDamageHostSynced = false;
 
   // Pause background thumbnail decoding while Pyodide workers use CPU cores.
@@ -2027,6 +2029,7 @@ async function startBuild() {
     poolAcquired = true;
     const workers = [discovery, ...extraWorkers];
     const workerInitPromises = [Promise.resolve({ ok: true })];
+    pendingInitPromises = workerInitPromises;
     for (let i = 1; i < workers.length; i++) {
       const w = workers[i];
       const idx = i;
@@ -2040,8 +2043,10 @@ async function startBuild() {
         workerInitPromises.push(
           w.ensureInit(state.manifest).then(
             () => {
-              slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
-              renderWorkerSlots(slotStates);
+              if (buildActive) {
+                slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
+                renderWorkerSlots(slotStates);
+              }
               return { ok: true };
             },
             (err) => {
@@ -2357,8 +2362,12 @@ async function startBuild() {
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
     dom.buildSummaryText.textContent = `Build error: ${err.message}`;
   } finally {
+    buildActive = false;
     resumeThumbWorkers();
     thumbQueue.resume();
+    if (pendingInitPromises.length) {
+      await Promise.allSettled(pendingInitPromises);
+    }
     if (poolAcquired) buildWorkerPool.release();
     clearInterval(timer);
     conversionStart = null;
