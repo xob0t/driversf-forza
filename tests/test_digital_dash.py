@@ -494,6 +494,73 @@ def _check_live_tracks(size):
         layers.encode(plan, tiles, [])
 
 
+def test_tach_guards_stop_at_neighbours_and_leave_overlaps_and_digits_alone():
+    from dsfforza.convert import dash_tracks as dt
+
+    slide = dt.Slide(1, ((0, 100, 0, 0, 0, 0),))
+    tracks = [dt.Track(slide, None, 12000), dt.Track(slide, slide, 0)]
+    boxes = [((2, 4, 2, 8), 0), ((8, 10, 2, 8), 0), ((12, 14, 12, 14), 1)]
+    assert list(dt._guard_boxes(boxes, tracks, [])) == [(0, 6, 0, 10), (6, 12, 0, 10), (12, 14, 12, 14)]
+    # A digit at x=5 changes only the raster clearance. The two tach
+    # layers overlap in the second case, retaining the painter-order path.
+    assert next(dt._guard_boxes(boxes, tracks, [(5, 6, 2, 8)])) == (1.5, 4.5, 1.5, 8.5)
+    boxes.append(((3, 5, 2, 8), 0))
+    assert next(dt._guard_boxes(boxes, tracks, [])) == boxes[0][0]
+
+
+def test_hd_tach_integrates_displaced_tick_in_linear_light():
+    from dsfforza.convert import dash_tracks as dt
+
+    size = 2048
+    plan = dd.DigitalPlan(size, size, bytearray(size * size * 4))
+    track = dt.Track(dt.Slide(1, ((0, 100, 0, 0, 0, 0),)), None, 12000)
+    layers = dt.Layers()
+    for x in (2, 8):
+        layers.add((x, x + 2, 2, 10), track, np.full((8, 2, 4), 255, np.uint8))
+    digs = []
+    layers.encode(plan, {0: (1, 3, 21, 29), 1: (5, 7, 21, 29)}, digs, coverage=True)
+    assert digs[0][:4] == (0, 6, 0, 12)
+    assert plan.layers[0][0] == (2, 4, 2, 10)
+    tex = np.frombuffer(plan.rgba, np.uint8).reshape(size, size, 4) / np.float32(255)
+    assert np.all(tex[:4, 120:122, 3] == 1)
+    # Two adjacent screen pixel centres miss a two-unit tick. Their
+    # four-unit footprints still receive one unit each. Opacity zero
+    # leaves the base intact and changing phase conserves total energy.
+    for phase in (0, 0.25, 0.5, 1):
+        rx = np.array([1, 5]) + phase
+        texel = np.zeros((2, 4))
+        dd._live_rgb(plan, (-1, 0), tex, texel, rx, np.full(2, 6), [0], (4, 4))
+        assert not texel.any()
+        dd._live_rgb(plan, (-1, 0), tex, texel, rx, np.full(2, 6), [1], (4, 4))
+        np.testing.assert_allclose(texel[:, 0], [(1 + phase) / 4, (1 - phase) / 4], atol=1e-6)
+
+
+def test_hd_cell_encoding_preserves_channels_and_clamps_digit_fetches():
+    import struct
+
+    from dsfforza.convert.dsf_common import Placement
+
+    plan = dd.DigitalPlan(2048, 2048, bytearray())
+    pts = [(0, 0, 0), (0, 1, 0), (1, 1, 0), (1, 0, 0)]
+    for slot in [dd.STATIC, *dd.SPEED_DIGITS, *dd.KMH_DIGITS, *dd.TACH_DIGITS]:
+        plan.quads = [dd.Quad(pts, [(0, 0)] * 4, slot)]
+        width, edge = (1220, 819) if slot == dd.STATIC else (60, 1988)
+        plan.filter_cells[slot] = (width, edge)
+        verts, _ = dd.vertices(plan, Placement(0, 0), dd.VANILLA_STRIDE)
+        for raw in verts:
+            _, _, _, w, _, _, group, comp = struct.unpack("<4h4e", raw)
+            assert w == width and (group, int(comp)) == slot
+            assert (comp % 1) * plan.width == edge
+    # Last column, lower strip, digit 9. Every neighbouring cell is white.
+    tex = np.ones((2048, 2048, 4), np.uint8)
+    row = 1024 + 10 * 92
+    tex[row + 2 : row + 90, 1990:2046] = 0
+    result = dd._cell_sample(
+        plan, tex, (4, 3), 10 * dd.TACH_PITCH, np.array([2046]), np.array([row + 2]), np.eye(2) * 32
+    )
+    assert not result.any()
+
+
 def test_texture_files():
     import struct
 
