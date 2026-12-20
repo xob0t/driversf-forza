@@ -563,8 +563,9 @@ def cmd_summary(args: argparse.Namespace) -> None:
         f"UPVH '{full.name}': model {h.model_uid.hex()}, type {h.type}, {len(h.records)} records, "
         f"hierarchy ID {h.hierarchy_id}, PDL {h.pdl_size:#x} at {h.pdl_offset:#x}"
     )
+    width = max(len(name) for name, _ in TABLES)
     for name, _ in TABLES:
-        print(f"  {name:12s} {h.counts[name]:3d} at {h.offsets[name]:#06x}")
+        print(f"  {name:{width}s} {h.counts[name]:3d} at {h.offsets[name]:#06x}")
     print("  rec  off   type     role sub  uid               modl  mk hg bd  coll   st mr mdl lt slot ll at wh")
     for r in h.records:
         part = modl.index(r.uid) if r.uid in modl else None

@@ -101,7 +101,8 @@ generated hierarchy has to keep, and whether a generator can rely on them.
 | body 4x4 identity, +0x90 zero | 3,438 / 3,462 |
 | wheel quaternion (0, 1, 0, 0) at -x, identity at +x | 594 / 620 (the rest: camber, 0.2 deg) |
 | attachments hang on role 85/86 markers; +0x10 is an exterior MODL part | 150 / 150; 864 / 875 |
-| header +0x2E u32 = animation blob size / 4 | 150 / 150 (new: it was "0 or 1") |
+| stock animation has four keys per descriptor (+0x26 and +0x2E, both u16) | 150 / 150 |
+| header +0x30..0x31 zero | 150 / 150 |
 | header type 26, +0x1C..0x25 zero, +0x38..0x4F 0xFF | 150 / 150 |
 | header +0x34 = 0x0CE8 and +0x54 constant | 148 / 150 (192, 257) |
 
@@ -164,7 +165,7 @@ value differs from its host's.
 | header | +0x14 hierarchy id | generated | `clone_vehicle.patch_ids` | spool id; the VO3D is found by it | 150/150 | 573/573 |
 | header | +0x18 PDL size | copied | | PDL edited in place | 150/150 | 0/573 |
 | header | +0x1C..0x25 zero | copied blind | | | 150/150 | |
-| header | +0x26, +0x2E animation size and count, the blob | copied blind | | 13 vehicles; undecoded | 150/150 | 0/573 |
+| header | +0x26 key count, +0x2E descriptor count, animation tables | copied blind | | 13 vehicles with tracks, since decoded in [Panel playback](panel-playback.md) | 150/150 | 0/573 |
 | header | marker, gauge counts | adjusted | exhaust, `add_gauge_records` | | | 209/1146 |
 | header | light count | copied | | the host's entries, whatever the Forza lamps | | 0/573 |
 | header | hinge, body, mirror, LOD-link, attachment, wheel counts | copied | | | | 0/3438 |

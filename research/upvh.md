@@ -149,6 +149,7 @@ never exceed their table's count.
 | 0x2C | u8 | 2 | seats |
 | 0x2D | u8 | 2 | mirrors |
 | 0x2E | u16 | 0 | animation descriptor count |
+| 0x30 | 2 bytes | 0 | zero on all 150 stock vehicles, purpose unknown. The tree writer preserves both bytes. |
 | 0x32 | u16 | 15 | lights |
 | 0x34 | u16 | 0x0CE8 | in 148 of 150; 192 and 257 hold other values here and at 0x54 |
 | 0x36 | u16 | 8 | LOD links |

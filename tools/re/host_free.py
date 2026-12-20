@@ -169,8 +169,10 @@ def vanilla_rules(path: Path) -> dict:
         rule("header +0x54 = ecf31c3d 4dcafb46 82e5e6a5").check(data[0x54:0x60].hex() == "ecf31c3d4dcafb4682e5e6a5", v)
         rule("header +0x38..0x4F all 0xFF").check(data[0x38:0x50] == b"\xff" * 24, v)
         rule("header +0x1C..0x25 all 0").check(data[0x1C:0x26] == bytes(10), v)
+        rule("header +0x30..0x31 zero").check(data[0x30:0x32] == bytes(2), v)
         rule("stock animation has four keys per descriptor").check(
-            h.counts["anim_descriptors"] * 4 == h.counts["anim_keys"], (v, data[0x2E:0x32].hex())
+            h.counts["anim_descriptors"] * 4 == h.counts["anim_keys"],
+            (v, h.counts["anim_descriptors"], h.counts["anim_keys"]),
         )
         # Tree shape
         rule("record 0 is the only root (type 4), subtree = record count").check(
