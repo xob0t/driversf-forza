@@ -556,6 +556,96 @@ both colour and depth checks passed for the full and exterior materials, with
 the source PaintScale of 0.25 and badge alpha clip of 0.5. The badge has no
 in-game confirmation.
 
+### Caliper sky (#819)
+
+**Source check (confirmed-static).** FH1 `RUF_Rt12R_11` has four
+`caliper_noOcclude` colour subsections. The section remapper above selects
+`caliper`. At 8,454 of 8,774 triangle centres the nearest level-zero texel
+of the 2048² `nodamage_LOD0.xds` at transformed UV0 is RGBA (249,201,65,255).
+Xenos PWL gives linear (0.95308, 0.57478, 0.06452). Alpha 1 selects the
+texture alone in the lerp above. Although the slot contains 0xF0BE00,
+changing that tint would have no effect here. In the PC draw, the repacked
+BC3 s0 reads as sRGB and decodes to (0.92158, 0.56471, 0.06848) on the
+two patches below. Recompression slightly reduces luminance.
+
+FH1 VS 0x5ee50 and FM4 VS 0xf594 unpack all four SH coefficients with
+c126, then dot against c37–39 for hemisphere light H and c36 for directional
+transfer. The PS uses H from interpolator 2.xyz. With scale 1, zero
+specular and fog off, the linear result of FH1 PS 0xe0ab8 (clauses at
+15, 21, 27, 33, 39) and FM4 PS 0x40a94 (34, 40, 46) is
+
+```text
+T.rgb * lerp(tint, 1, T.a) * (H + shadow * c42.rgb * ((1 + N.L)/2)^4)
+```
+
+`out/replay.py` ran the two disc effects through `tools/re/xenos.py` with
+the source yellow, alpha 0, 0.5, 1 and N.L −1, 0, 0.5, 1. FH1 tf13
+visibility 0, 0.3, 1 and FM4 full track light without self-shadow gave
+48 matches within 3e-16 after squaring the output. No paint coat.
+
+**DSF bake (derived).** The old converter treated byte 0 alone as a
+scalar divided by 105 and multiplied by the unobstructed sky fraction.
+Median first bytes on LF, RF, LR, RR are 110, 109, 110, 109. All saturate.
+That calculation sees neither the arch nor the wheel. Apply the same
+cosine sky integral as the body and wheel bakes below at the stationary
+upright. DSF has no rotating caliper sky channel. Average visibility over
+relative wheel angle, retaining the upright's orientation to the horizon.
+
+* In each fitted hub frame (+x outboard), test upward rays against the
+  caliper itself and that corner's opaque arch geometry. For each clear
+  ray rotate both its origin and direction about x and test the sharp
+  wheel, tyre and rotor together. Count the ray once if both tests clear.
+  The horizon stays fixed. A blur disc is a rendering of those spokes.
+  Including it would seal their gaps.
+* Use the body bake's front-face test, normal offset and 32 Fibonacci
+  directions. Pair sample k with a full turn times its base-2 radical
+  inverse, a third integration dimension. Both entries use the same bake
+  from the finer wheel, just as the wheel uses the finest body arch.
+  This is a geometric extension of the DSF bake to a new upright part.
+* For each corner of both 2011 RUFs, the 2013 Viper and the 370Z,
+  `out/converge.py` checked 256 evenly spaced pool indices against 1,024
+  rays. Per-corner RMSE was 0.023–0.040, with mean bias within ±0.008.
+  On the Rt 12 R, the arch and caliper alone gave mean 0.201–0.230
+  across corners at 256 rays. Including the wheel gave 0.058–0.075
+  at 1,024 rays. Native and NumPy agreed exactly on its 32-ray checks.
+  Four corners cost 0.22–0.24 s per bake with native acceleration.
+
+**ClearDay (confirmed-runtime, PC 1.04).** Build ID 1, palette 0, VM2
+`vm2-20261220-161526` and `vm2-20261220-162118`. Local paintprobe
+copies captured all decal samplers and VS panel and projection constants
+with bloom enabled. Fixed cameras at (±1.92, 0.44, 1.22) looking at
+(±0.75, 0.33, 1.20). Use half-open 1280×720 scene boxes and the
+post-composite calculation from paint-re.md §9. All four captures have
+exposure 2.0 (adapted luminance 0.06970, 0.05427, 0.03271, 0.02944).
+
+| Face and scene box | Before → after frames | Interpolated sky | Predicted Y601 | Scene Y601 | Added bloom Y601 |
+| --- | --- | --- | --- | --- | --- |
+| LF sun (740,371)–(748,379) | 2602 → 3408 | 0.500 → 0.169 | 0.469 → 0.262 | 0.473 → 0.264 | 0.00261 → <0.00001 |
+| RF shade (532,347)–(538,353) | 2684 → 3523 | 0.500 → 0.144 | 0.138 → 0.040 | 0.140 → 0.041 | 0.0000103 → <0.00001 |
+
+For PS C0A61576, c41=(1,0,0,0), c42=(0,128,0,0), c43=(240/255,
+190/255,0,0). Project the packed triangles through panel slots 7 and
+6 and c160–166, interpolate sky, normal and UV. The prediction uses
+the clean diffuse term before fog. The 4×1 s3 light map is white.
+All nine s2 packed depth comparisons pass on both patches before and
+after (3072² PSSM, c6–18). The clamped N.L is 0.252 left and 0 right.
+The game multiplies ambient by sky and direct light by
+`PSSM * (1 + 0.66 * (sky - 1))`. There is no second shadow-map test
+in the bake. The full PS 69B729D2 uses the city light map for directional
+visibility and the same sky factors. Checked the full entry statically.
+Both patches had zero local bright-pass alpha. Their apparent glow came
+primarily from surface illumination. The measurements do not bound
+bloom on other facets or in other moods.
+
+**Scope.** Of 721 installed-build chunks at 9e7c2aa0, 635 retained
+calipers (143 FH1, 492 FM4). In both entries every one of their 2,400
+uprights contained an indexed sky short off the new 4096/32 lattice.
+Thus all 635 must change, with the same caliper eligibility. In
+`out/before` and `out/after` every differing vehicle byte belonged to
+a caliper position.w, including the Viper's brake badge. The Rt 12 R
+changed 6,392 of 6,408 such vertices per entry. The Beetle chunk was
+identical. See `out/rc/calipers/diff.json` for the five-car comparison.
+
 ### The hub and disc boundary (#524)
 
 Confirmed-static on both left axles of 721 cars including DLC. Of 1,442 slots, 12 lack a
