@@ -167,6 +167,12 @@ The four exclusions are `BUS_TOUR_12` and `CHE_CorvetteStingray_67`
 exhaust section), and `CHE_CorvetteZ06_02` (one section split over
 two panels). Trace each opening to its source triangles for split sections.
 
+**Traversal caveat, #64.** The trial counted serialized leaves. At
+`0088EFB4` DSF skips descendants if the dword at +0x0C is zero. Both
+15/136 on 161 have zero, so its 19 leaves under those roles in the trial
+would be skipped. [Exhaust mounts](exhaust-mounts.md) checks actual
+reachability, local marker templates and per-triangle assignments.
+
 **Parent controls.** In the same work reports the bus at LOD 1 assigns
 `glassLHL` to both (12,16) and (11,15), and `taillightR` to (0,0).
 On `NIS_GTR_12`, `bumperFa` uses (16,18) and `headlightL` (13,15).
