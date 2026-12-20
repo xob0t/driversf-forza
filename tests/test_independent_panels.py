@@ -9,6 +9,8 @@ from unittest.mock import patch
 import numpy as np
 from tests.test_upvh_writer import _model, _node, _tree
 
+from dsfforza.convert.damage.core import Box
+from dsfforza.convert.damage.host import host_panels
 from dsfforza.convert.damage.independent import PanelGroup, allocate, rebind_fields, validate_groups
 from dsfforza.convert.damage.plan import DamagePlan
 from dsfforza.formats import panel_animation as pa
@@ -86,10 +88,35 @@ class IndependentPanels(unittest.TestCase):
             plan.panel_skin({"blade": b"abcd", "fixed": b"1234"}), {"blade": b"\x03\x03cd", "fixed": b"1234"}
         )
 
+    def test_damage_report_keeps_placed_pivot(self):
+        tree, modl = _fixture()
+        a = allocate(tree.encode(), modl, (_GROUP,), b"seed")
+        plan = object.__new__(DamagePlan)
+        plan.independent = a
+        plan.panels = host_panels(a.hierarchy, a.modl)
+        plan.boxes = {a.owner: [(-1, 0.2, -3), (1, 1.2, -1)]}
+        plan.opts = SimpleNamespace(hull=False)
+        plan.report = {}
+        plan.car = SimpleNamespace(folder=None)
+        with (
+            patch.object(plan, "_host_box", return_value=Box((-1, 0, -3), (1, 1, -1))),
+            patch.object(plan, "_remount_mirrors", side_effect=lambda data: (data, {})),
+            patch("dsfforza.convert.damage.plan.wing_articulated", return_value=True),
+        ):
+            data, report = plan.patch_upvh(a.hierarchy)
+        h = upvh.parse(data)
+        pivot = h.vec4s("hinges")[h.records[6].hinge][:3]
+        self.assertEqual(pivot, _GROUP.pivot)
+        self.assertEqual(report["record 6"]["hinge"], list(pivot))
+
     def test_children_remap_bumper_without_stealing_its_body(self):
         tree, modl = _fixture()
         data = tree.encode()
         a = allocate(data, modl, (_GROUP, _ARM), b"seed")
+        plan = object.__new__(DamagePlan)
+        plan.independent = a
+        plan.panels = host_panels(a.hierarchy, a.modl)
+        self.assertEqual(plan.panels_with((124,)), [])
         h = upvh.parse(a.hierarchy)
         self.assertEqual(a.sections, {"blade": (4, 4), "arm": (5, 5)})
         self.assertEqual(upvh.parents(h)[6:], [1, 6, 6, 1])

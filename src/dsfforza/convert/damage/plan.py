@@ -602,9 +602,8 @@ class DamagePlan:
 
     # -- panel lookup --
     def panels_with(self, roles) -> list[Panel]:
-        # Never let the proximity vote add a stationary deck, glass or
-        # a plate to the animated group.
-        reserved = self.independent.groups if self.independent else ()
+        # Keep stationary geometry out of both the moving parts and their shared collision box.
+        reserved = (*self.independent.groups, self.independent.owner) if self.independent else ()
         return [p for p in self.panels.values() if p.role in roles and p.pair not in reserved]
 
     def _partner(self, pair) -> tuple | None:
@@ -3111,10 +3110,12 @@ class DamagePlan:
                 if r.hinge >= 0:
                     at = h.offsets["hinges"] + r.hinge * 0x30
                     old = struct.unpack_from("<3f", out, at)
-                    new = hb.to(fb, old)
-                    if abs(old[0]) < 0.02 and centred:
+                    # The animation pivot is already in placed vehicle coordinates.
+                    group = self.independent.groups.get(pair) if self.independent else None
+                    new = group.pivot if group else hb.to(fb, old)
+                    if not group and abs(old[0]) < 0.02 and centred:
                         new = (old[0],) + new[1:]  # keep centred hinges centred
-                    if math.dist(old, new) > MAX_HINGE_MOVE:
+                    if not group and math.dist(old, new) > MAX_HINGE_MOVE:
                         entry["hinge_kept"] = round(math.dist(old, new), 3)  # implausible: keep the host's
                         new = old
                     struct.pack_into("<3f", out, at, *new)
