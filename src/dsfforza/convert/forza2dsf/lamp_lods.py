@@ -70,11 +70,14 @@ def traffic_lamps(car, targets, log):
         for sub in section.subsections:
             if sub.lod in targets and sub.indices and sub.material in lights.TECHNIQUE_FUNCTION:
                 present[lights.TECHNIQUE_FUNCTION[sub.material][0]].append((section, sub))
+    # Replacing an assembly must not remove an independent emitter, e.g.
+    # a reverse bulb that still needs its own damage parent.
+    emitting = {glass_name(s.name) for fn, rows in present.items() if fn != lights.LENS for s, _ in rows}
     replacements = {}
     for lamp, glass, material in (("taillight", "tl", "tail_light"), ("headlight", "hl", "head_light")):
         names = [lamp + side for side in "lr"] + ["glass" + side + glass for side in "lr"]
         existing = present[lights.TECHNIQUE_FUNCTION[material][0]]
-        if any(len(sections[name]) != 1 for name in names) or any(glass_name(s.name) in names for s, _ in existing):
+        if any(len(sections[name]) != 1 or name in emitting for name in names):
             continue
         parts = [sections[name][0] for name in names]
         lod = _pair_lod(parts, material, targets, existing)
