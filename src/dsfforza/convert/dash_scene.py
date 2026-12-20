@@ -78,6 +78,8 @@ F = {
     "TEXT_FUEL": 0xB6EF78,
     "METER_SPEED": 0x2D5B95,
     "SPEED_MAX": 0x1FE357,
+    "LIST_SPEED_UNIT": h24("LIST_SPEED_UNIT"),
+    "LIST_TACH_UNIT": h24("LIST_TACH_UNIT"),
     "TEXT_BOOST": 0x4BD82F,
     "TEXT_CURRENT_LAP_TIME": 0xB74AB7,
     "TEXT_LAST_LAP_TIME": 0xDC8BD8,
@@ -358,6 +360,7 @@ class Dash:
         tach_max_default=10000.0,
         extra_text: dict | None = None,
         redline: float | None = None,
+        flash_ms: float = 0.0,
     ):
         speed = mph * 1.609344 if kmh else mph
         self.text("TEXT_SPEED", f"{speed:.0f}")
@@ -365,7 +368,11 @@ class Dash:
         if tmax > 0:
             self.progress("METER_TACH", rpm / tmax)
             self.progress("METER_TACH_MEMORY", rpm / tmax)
-        self.text("TEXT_TACH", f"{rpm:.0f}")
+        # FH1 0x826ae184 / FM4 0x823690b0. Unit 1 divides by 1000 and
+        # requests three decimals. Both formatters round positive halves up.
+        whole = int(abs(rpm) + 0.5)
+        tach = f"{whole // 1000}.{whole % 1000:03d}" if self.number("LIST_TACH_UNIT") == 1 else str(whole)
+        self.text("TEXT_TACH", tach)
         smax = self.number("SPEED_MAX")
         if smax > 0:
             self.progress("METER_SPEED", speed / smax)
@@ -428,12 +435,13 @@ class Dash:
             # Confirmed-static (FM4 CDigitalGauge::Update 0x82369a38..0x82369a88 + CShiftLights::SetProgress
             # 0x826373c8; FH1 0x826ae994..0x826ae9e0 + 0x827d82b0): frac = rpm / (0.9 * redline);
             # > 1.0 plays looping FLASH over wall-clock time, <= 1.0 scrubs PROGRESS at frac.
-            # TODO(fit, #506): FLASH is a looping wall-clock animation with per-scene phase (e.g.
-            # FER_F50GT_96 peaks at 200/300 ms, PAN_050_Abruzzi_11 dips at 125/250 ms); choosing
-            # a single static snapshot timestamp (t=150 ms) is not derived from the XEX.
+            # flash_ms is elapsed time since crossing the threshold, not a chosen pose.
             shift_ref = redline if redline and redline > 0 else tmax
             frac = rpm / (SHIFT_LIGHTS_REDLINE_FRAC * shift_ref) if shift_ref > 0 else 0.0
-            if frac > 1.0 and self.set_slide(sl, "FLASH", t=150.0):
+            if frac > 1.0 and self.set_slide(sl, "FLASH"):
+                index, _ = self.comp_state[sl]
+                duration = self.slides[sl][index]["dur"]
+                self.comp_state[sl] = (index, flash_ms % duration if duration else 0.0)
                 self.log.append(f"METER_SHIFT_LIGHTS -> {self.ename(sl)} FLASH (frac {frac:.3f})")
             else:
                 self.set_slide(sl, "PROGRESS", frac=frac)
@@ -508,7 +516,7 @@ class Dash:
         return T0 @ S @ Rx @ Ry @ Rz @ T1
 
     # -- drawing list
-    def drawables(self):
+    def drawables(self, *, opaque=()):
         out = []
 
         def walk(i, parent_m, parent_op, parent_vis):
@@ -517,6 +525,8 @@ class Dash:
             if e.type in (2, 3, 8):  # camera, light, behaviour
                 return
             v, vis = self.props(i)
+            if i in opaque:
+                v["opacity"] = 100.0
             m = self.local_matrix(v) @ parent_m
             op = parent_op * max(0.0, min(100.0, v.get("opacity", 100.0))) / 100.0
             vis = parent_vis and vis

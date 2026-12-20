@@ -824,7 +824,12 @@ def convert_interior(
             dplan, d_dds, d_mat, d_tex, stride, d_flag, digital_templates, verts, tris = digital_pre
             tex_uid, mat_uid = builder.new_uid(), builder.new_uid()
             drsp.children.append(dm.texture_entry(texc, d_dds, tex_uid))
-            drsp.children.append(dm.retarget_material(stream, d_mat, {d_tex: tex_uid}, mat_uid))
+            material = dm.retarget_material(stream, d_mat, {d_tex: tex_uid}, mat_uid)
+            if dplan.tracks or dplan.report.get("tach"):
+                from dsfforza.convert import dash_shader
+
+                dash_shader.bind(stream, material)
+            drsp.children.append(material)
             # The digital-dials shaders are drawn from the Volt's own buffer layout (no
             # normal): a buffer of their own, stride 16 (hosts 250 and 293 draw their
             # needles from that layout too, so they share it).

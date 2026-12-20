@@ -30,6 +30,15 @@ def test_digi_data_is_what_the_engine_writes():
     assert dd.digi_data(5, 0, 0, 7000)[(2, 1)] == 0.0  # 5 mph: the tens cell is blank
 
 
+def test_rpm_strips_leave_static_channel_untouched():
+    data = dd.digi_data(62, 12500, 3, 12000)
+    assert [data[s] for s in dd.TACH_DIGITS] == [n * 23 / 512 for n in (1, 1, 1, 3, 2)]
+    assert dd.digi_data(0, 0, 0, 7250, rpm_floor=650) == dd.digi_data(0, 650, 0, 7250)
+    assert dd.STATIC not in data
+    assert 11 * dd.TACH_PITCH <= 0.5
+    assert dd.digi_data(0, 123.5, 1, 8000)[dd.TACH_DIGITS[0]] == 5 * 23 / 512
+
+
 def _patch():
     # A 0.2 x 0.1 m display in z = -0.7, UV0 0..1 across it, showing render-target
     # pixels 100..900 x 200..600 (transform scale 800/1280, 400/720).
@@ -250,6 +259,236 @@ def test_digit_cells_keep_to_the_display():
     assert shown[int(y0) :, 4:12].all()
 
 
+def test_sloped_edge_keeps_partial_digits_even_with_centre_outside():
+    patch = _patch()
+    patch.uv0 = patch.uv0[:1]
+    patch.points = patch.points[:1]
+    # Triangle bottom-right of y=650-x/2. Only a corner of this cell is on screen.
+    box = (400, 500, 350, 425)
+    slot = dd.SPEED_DIGITS[0]
+    digs = [(*box, (0, 0, 1, 1), slot)]
+    plan = dd.DigitalPlan(512, 512, bytearray())
+    dd._emit_partitioned_quads(plan, [patch], digs, [], {}, 1, lambda x, y: (x, y))
+    cells = [q for q in plan.quads if q.slot == slot]
+    assert abs(sum(abs(dd._poly_area(q.rt)) for q in cells) - 625) < 1e-6
+    for q in cells:
+        assert all(y >= 650 - x / 2 - 1e-7 for x, y in q.rt)
+
+
+def test_contract_speed_units_override_labels():
+    dash = object.__new__(ds.Dash)
+    assert ds.F["LIST_SPEED_UNIT"] == 0x447E03
+    dash.fbf = {"objects": [anark.Obj(1, 1, "mph", 0, {})]}
+    dash.contract = {0x447E03: (0x88, (1).to_bytes(4, "big"))}
+    assert dd.speed_units(dash) == "kmh"
+    dash.fbf = {"objects": [anark.Obj(1, 1, "km/h", 0, {})]}
+    dash.contract = {0x447E03: (0x88, bytes(4))}
+    assert dd.speed_units(dash) == "mph"
+    dash.contract = {}
+    assert dd.speed_units(dash) == "kmh"
+
+
+def test_group_flash_and_child_progress_must_have_a_constant_factor():
+    from types import SimpleNamespace
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # HON_CivicSi_12 has a group-level FLASH and per-LED PROGRESS.
+    full = dt.Slide(250, ((0, 100, 0, 0, 0, 0),))
+    pulse = dt.Slide(250, ((0, 100, 0, 80, 0, 70), (125, 50, 0, 70, 0, 80), (250, 100, 0, -1, 0, -1)))
+    dash = SimpleNamespace(
+        E=[SimpleNamespace(id=i) for i in (0, 1)],
+        objs={0: SimpleNamespace(type=0), 1: SimpleNamespace(type=4)},
+        children={0: [1]},
+    )
+    curves = {0: {"PROGRESS": full, "FLASH": pulse}, 1: {"PROGRESS": pulse, "FLASH": full}}
+    assert dt._flatten_groups(dash, curves) == {1: {"PROGRESS": pulse, "FLASH": pulse}}
+    curves = {0: {"PROGRESS": full, "FLASH": pulse}, 1: {"PROGRESS": pulse, "FLASH": pulse}}
+    assert dt._flatten_groups(dash, curves) == {}
+
+
+def test_flash_holding_rgb_endpoint_requires_matching_values():
+    from types import SimpleNamespace
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # A constant FLASH is an authored hold, including the colour of every channel.
+    tracks = []
+    for target in (255, 218, 87):
+        diff = target - 255
+        tracks.append(((0, 255, 0, 255 + diff / 3, 0, 255 + 2 * diff / 3), (100, target, 0, -1, 0, -1)))
+    tracks.extend([((0, colour, 0, -1, 0, -1),) for colour in (255, 218, 87)])
+    channels = [ds.P[k] for k in ("diffuse.r", "diffuse.g", "diffuse.b")] * 2
+    bgf = {"tracks": [{"elem": 0, "prop": k, "keys": t} for k, t in zip(channels, tracks, strict=True)]}
+    slides = [
+        {"name": name, "dur": 100, "entries": [{"tracks": [(1, j) for j in range(i, i + 3)]}]}
+        for i, name in ((0, "PROGRESS"), (3, "FLASH"))
+    ]
+    dash = SimpleNamespace(E=[SimpleNamespace(parent=42)], bgf=bgf, slides={1: slides})
+    curve = dt._colour_tracks(dash, 1, 0)[42]
+    assert curve.opacity(7201, 8000, 50) == 1
+    bgf["tracks"][4]["keys"] = ((0, 219, 0, -1, 0, -1),)
+    assert dt._colour_tracks(dash, 1, 0) == {}
+
+
+def test_tach_strip_requires_a_tabular_right_aligned_integer():
+    from types import SimpleNamespace
+
+    dash = object.__new__(ds.Dash)
+    assert ds.F["LIST_TACH_UNIT"] == 0xB664B0
+    dash.E = [SimpleNamespace(id=1)]
+    dash.objs = {1: SimpleNamespace(props={"halign": 2, "font": "dg1"})}
+    values = {}
+    dash.props = lambda _: (values, True)
+    font = SimpleNamespace(glyphs={ord(c): SimpleNamespace(advance=1) for c in "0123456789"})
+    dash.assets = SimpleNamespace(font=lambda _: font)
+    dash.contract = {0xB664B0: (0x8E, bytes(4))}
+    assert dd._supports_tach_digits(dash, 0)
+    for alignment in (0, 1):
+        values["horzalign"] = alignment
+        assert not dd._supports_tach_digits(dash, 0)
+    values.clear()
+    font.glyphs[ord("1")].advance = 0.5
+    assert not dd._supports_tach_digits(dash, 0)
+    font.glyphs[ord("1")].advance = 1
+    dash.contract[0xB664B0] = (0x8E, (1).to_bytes(4, "big"))
+    assert not dd._supports_tach_digits(dash, 0)
+    dash.contract.clear()
+    assert not dd._supports_tach_digits(dash, 0)
+
+
+def test_foreground_on_top_of_two_live_layers_and_premultiplied_filtering():
+    from dsfforza.convert import dash_tracks as dt
+    from dsfforza.convert import forza_materials as fm
+
+    # A blue half-opacity panel, an opaque label and a transparent region.
+    fg = ds.Canvas(ds.PRES_W, view=(0, 3, 0, 1), ss=1)
+    fg.blend(0, 0, np.broadcast_to(np.float32([0, 0, 1]), (1, 3, 3)), np.float32([[0.5, 1.0, 0.0]]))
+    base = fg.rgb.copy()
+    ref = np.zeros_like(base)
+    for colour, t in (([255, 0, 0], 0.3), ([0, 255, 0], 0.7)):
+        image = np.full((1, 3, 4), [*colour, 255], np.uint8)
+        dt._under_foreground(image, fg, np.s_[:, :])
+        base += t * (image[:, :, :3] / 255 - base)
+        ref += t * (np.array(colour) / 255 - ref)
+    assert np.allclose(base, fg.rgb + (1 - fg.alpha[:, :, None]) * ref, atol=1 / 255)
+    # A bilinear midpoint across white/transparent must give 1/2, not 1/4.
+    src = np.uint8([[[255, 255, 255, 255], [0, 0, 0, 0]]])
+    tile = dt._filtered_tile(src, (2, 1)).astype(np.float32) / 255
+    tile[:, :, :3] = fm.srgb_to_linear(tile[:, :, :3])
+    assert np.allclose(dd._sample(tile, np.array([1.0]), np.array([0.5])), 0.5)
+
+
+def test_live_preview_matches_canvas_and_honours_layer_range_and_rpm_clamp():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Alpha in the artwork is control data. Only layer alpha affects RGB.
+    plan = dd.DigitalPlan(8, 8, bytearray(8 * 8 * 4))
+    plan.fill(4, 0, 8, 8, (255, 255, 255, 255))
+    slot = (-1, 0)  # only layer zero
+    rt = [(0, 0), (4, 0), (4, 4), (0, 4)]
+    q = dd.Quad([(0, 0, 0)] * 4, dd._face_uvs(rt, slot, None, lambda _x, _y: (0.25, 0.5)), slot)
+    q.rt = rt
+    plan.quads.append(q)
+    plan.layers = [((0, 4, 0, 4), (5, 7, 1, 7), 0), ((0, 4, 0, 4), (1, 3, 1, 7), 1)]
+    ramp = dt.Slide(100, ((0, 0, 0, 0, 0, 100), (100, 100, 0, -1, 0, -1)))
+    plan.tracks = [dt.Track(ramp, None, 8000), dt.Track(ramp, None, 4000)]
+    img = np.asarray(dd.preview(plan, 0, 8000, 1, 4000, window=(0, 4, 0, 4), label=False))
+    assert np.allclose(img[2, 2], 127.5, atol=0.5)
+    assert plan.tracks[0].opacity(8000, 4000, 0) == 0.5
+    assert plan.tracks[0].opacity(0, 8000, 0, rpm_floor=4000) == 0.5
+
+
+def test_sampled_bar_layer_audit_counts_runs_and_segments_but_not_touching_edges():
+    layers = [((10, 20, 30, 40), (1, 2, 3, 4), 0)]
+    rows = {(30, 35): [(0, 10, 0.1, 0.2), (15, 25, 0.3, 0.4)]}
+    segs = [([[(9, 29), (12, 32), (9, 35)]], 0.6, 0.7)]
+    assert dd._bar_layer_overlaps(layers, segs, rows) == 2
+    assert dd._bar_layer_overlaps(layers, [], {(40, 45): rows[30, 35]}) == 0
+    assert dd._bar_layer_overlaps([], segs, rows) == 0
+
+
+def test_digit_with_live_layer_keeps_strip_channel_and_half_precision_scene_xy():
+    from dsfforza.convert import dash_tracks as dt
+
+    rt = [(1050.5, 300), (1060, 300), (1060, 310), (1050.5, 310)]
+    rect = (1050, 1060, 300, 310)
+    layers = [(rect, (5, 7, 1, 7), 0)]
+    slot = dd.GEAR
+    uv = dd._face_uvs(rt, slot, (rect, (0.25, 0, 0.25, 0)), None, layers)
+    q = dd.Quad([(0, 0, 0)] * 4, uv, slot)
+    q.rt = rt
+    channel, last = divmod(-dd._position_w(q, len(layers)) - 16385, 128)
+    assert channel == 20 and last == 0
+    assert float(np.float16(uv[0][2])) + dd.RT_W / 2 == 1050.5
+    plan = dd.DigitalPlan(8, 8, bytearray(8 * 8 * 4), quads=[q], layers=layers)
+    plan.fill(0, 2, 4, 5, (255, 0, 0, 255))
+    plan.fill(4, 0, 8, 8, (0, 255, 0, 255))
+    plan.tracks = [dt.Track(dt.Slide(100, ((0, 50, 0, 0, 0, 0),)), None, 8000)]
+    image = dd.preview(plan, 0, 4000, 3, 8000, window=rect, label=False)
+    assert np.allclose(np.asarray(image)[5, 5], (127.5, 127.5, 0), atol=0.5)
+
+
+def test_material_rgb_track_requires_a_common_curve():
+    from dsfforza.convert import dash_tracks as dt
+
+    # FER_599XX_10 first white tick. The red end ticks have zero G/B.
+    red = ((0, 0, 0, 85, 0, 170), (4, 255, 0, -1, 0, -1))
+    black = ((0, 0, 0, 0, 0, 0), (4, 0, 0, -1, 0, -1))
+    spec = {"dur": 6500}
+    ramp = dt._ramp_slide(spec, {"r": red, "g": black, "b": black})
+    assert ramp == dt._ramp_slide(spec, dict.fromkeys("rgb", red))
+    assert math.isclose(ds.track_value(ramp.keys, 2), 50.0)
+    assert ds.track_value(ramp.keys, 4) == 100
+    other = ((0, 0, 0, 0, 0, 170), red[1])
+    assert dt._ramp_slide(spec, {"r": red, "g": other, "b": red}) is None
+
+
+def test_live_tracks_survive_dxt5_and_bilinear_fetch():
+    import io
+    import struct
+
+    from PIL import Image
+
+    from dsfforza.convert import dash_tracks as dt
+
+    keys = ((0, 0, 0, 33.25, 0, 81.25), (999, 100, 0, -1, 0, -1))
+    progress = dt.Slide(1000, keys)
+    flash = dt.Slide(600, ((0, 100, 0, 100, 0, 0), (200, 0, 0, -1, 0, -1)))
+    shift = dt.Track(progress, flash, 0)
+    tach = dt.Track(progress, None, 12000)
+    assert shift.opacity(7200, 8000, 200) == 1
+    assert shift.opacity(7201, 8000, 200) == 0
+    assert shift.opacity(7201, 8000, 600) == 1
+    assert tach.opacity(11988, 12000, 0) == 1
+    plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+    layers = dt.Layers(tracks=[shift, tach])
+    for j in range(128):
+        layers.boxes.append(((j, j + 2, 513, 515), j % 2))
+        layers.images.append(np.full((2, 2, 4), 255, np.uint8))
+    _, tiles = layers.layout(512, 512, (0, 129, 513, 515))
+    digs = []
+    layers.encode(plan, tiles, digs)
+    blob = dd.dxt5_dds(512, 512, plan.rgba)
+    assert struct.unpack_from("<I", blob, 28)[0] == 1
+    alpha = np.asarray(Image.open(io.BytesIO(blob)))[:, :, 3]
+    for i, (box, index) in enumerate(layers.boxes):
+        # HLSL field() samples (2*k+1,4*row+2) in texel space. All
+        # four taps are in bounds even for byte 127 of the final record.
+        x, y = (i % 2) * 256, (i // 2) * 4
+        taps = alpha[y + 1 : y + 3, x : x + 256].reshape(2, 128, 2)
+        expected = bytearray(layers.tracks[index].pack())
+        struct.pack_into("<4H", expected, 52, *box)
+        struct.pack_into("<4H", expected, 116, *tiles[i])
+        assert np.all(taps == np.frombuffer(expected, np.uint8)[None, :, None])
+        assert abs(struct.unpack_from("<H", expected, 7)[0] / 65535 - 0.3325) <= 0.5 / 65535
+    assert digs[0][-1] == (-129, 0)  # First overlaps the next layer only.
+    assert digs[-1][-1] == (-(1 + 126 + 128 * 127), 0)
+    layers.boxes.append(layers.boxes[0])
+    with np.testing.assert_raises(ValueError):
+        layers.encode(plan, tiles, [])
+
+
 def test_texture_files():
     import struct
 
@@ -323,7 +562,9 @@ def test_shift_lights_uses_redline_fraction_and_flash():
     assert dash.comp_state[1] == (1, 1000.0)  # frac == 1.0 -> end of PROGRESS
 
     dash.apply_state(rpm=7201.0, redline=8000.0)
-    assert dash.comp_state[1][0] == 2  # frac > 1.0 switches to FLASH slide
+    assert dash.comp_state[1] == (2, 0)  # Enter FLASH at t=0
+    dash.apply_state(rpm=7201, redline=8000, flash_ms=773)
+    assert dash.comp_state[1] == (2, 173)
 
 
 def test_vfont_concave_curves_and_header_metrics():
