@@ -225,6 +225,26 @@ class GeneratedHierarchy(unittest.TestCase):
         under_chassis = gen.rebuild(under_boot, [gen.Entry(chassis, stop)])
         self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_chassis).records], [129, 129, 128, 128, 128, 128])
 
+    def test_donor_patch_resolves_rows_after_track_insertion(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        data = hierarchy()
+        reverse = lamp(lights.REVERSE)
+        plan = make_plan([reverse]).assign(data)
+        tree = Tree.decode(data)
+        tree.anim_descriptors += b"D" * 16
+        tree.anim_keys += b"K" * 32
+        moved = tree.encode()
+        h = upvh.parse(moved)
+        self.assertEqual(h.offsets["lights"], plan.slots[0][0] + 48)
+        patched = plan.patch_upvh(moved)
+        self.assertEqual(patched[: h.offsets["lights"]], moved[: h.offsets["lights"]])
+        self.assertEqual(struct.unpack_from("<II", upvh.parse(patched).table("lights")[0], 0x28), (0, reverse.flags))
+        invalid = bytearray(moved)
+        struct.pack_into("<I", invalid, h.offsets["lights"] + 0x28, 1)
+        with self.assertRaisesRegex(ValueError, "donor light IDs"):
+            plan.patch_upvh(bytes(invalid))
+
     def test_independent_animation_counts_survive_resizing(self):
         from dsfforza.formats.upvh_writer import Tree
 

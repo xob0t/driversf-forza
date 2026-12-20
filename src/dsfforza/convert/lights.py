@@ -1380,9 +1380,25 @@ class LampPlan:
         """Rewrite position, direction and flags of every host light entry:
         used ones from their lamp, spare ones off (flags 0) at the nearest lamp
         of the same end (or where they were)."""
+        from dsfforza.formats import upvh as uv
+
+        # Panel binding can insert records, animation descriptors and keys
+        # ahead of this table. Geometry refers to IDs, never saved offsets.
+        h = uv.parse(upvh)
+        offsets = {
+            struct.unpack_from("<I", row, 0x28)[0]: h.offsets["lights"] + i * len(row)
+            for i, row in enumerate(h.table("lights"))
+        }
+        if (
+            len(offsets) != h.counts["lights"]
+            or len(offsets) != len(self.slots)
+            or offsets.keys() != {lid for _, lid, _ in self.slots}
+        ):
+            raise ValueError("donor light IDs changed after assignment")
         data = bytearray(upvh)
         used = [lamp for _, _, lamp in self.slots if lamp is not None]
-        for o, _lid, lamp in self.slots:
+        for _, lid, lamp in self.slots:
+            o = offsets[lid]
             if lamp is not None:
                 struct.pack_into("<3f", data, o, *lamp.position)
                 struct.pack_into("<3f", data, o + 16, *lamp.direction)
