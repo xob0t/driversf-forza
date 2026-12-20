@@ -172,7 +172,9 @@ def main():
     with jobpool.acquire("lamp playback fixture"):
         rows = json.loads((args.build / "dngvehicles.json").read_bytes())["cars"]
         inventory = {(r["game"], r["media"]): r["tracks"] for r in json.loads(args.survey.read_bytes())}
-        experiment(args.build / "dngvehicles.sp", rows, inventory, REPO / "out/popup/playback.sp")
+        destination = REPO / "out/popup/playback.sp"
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        experiment(args.build / "dngvehicles.sp", rows, inventory, destination)
 
 
 if __name__ == "__main__":

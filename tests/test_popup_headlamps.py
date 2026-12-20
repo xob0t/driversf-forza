@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 import numpy as np
-from tools.re import popup_playback, popup_sources, popup_variants
+from tools.re import popup_playback, popup_poses, popup_sources, popup_variants
 
 from dsfforza.formats import carbin, forza_animation, forza_gr2, panel_animation, upvh
 
@@ -51,6 +51,22 @@ def test_exclusive_transform_required_across_lods():
 
 
 class PlaybackTest(unittest.TestCase):
+    def test_renderer_only_recognizes_a_complete_probe_pair(self):
+        data = bytearray(upvh.HEADER_SIZE + 2 * upvh.RECORD_SIZE)
+        struct.pack_into("<4s8x2I", data, 0, b"AWHF", 26, 2)
+        keys = (panel_animation.Key(0, 0, 0, 0), panel_animation.Key(1, 0, 0, 1))
+        track = panel_animation.Track(1, keys, keys, b"opaque")
+        pair = panel_animation.Animation((track, track), {0: range(1), 1: range(1, 2)})
+        raw = bytearray(panel_animation.write(bytes(data), pair))
+        at = upvh.parse(raw).offsets["anim_descriptors"]
+        self.assertIsNone(popup_poses.read_fixture(raw))
+        raw[at : at + 2] = b"HL"
+        self.assertIsNone(popup_poses.read_fixture(raw))
+        raw[at + 16 : at + 18] = b"HL"
+        self.assertEqual(popup_poses.read_fixture(raw)[1], pair)
+        with self.assertRaises(ValueError):
+            panel_animation.read(raw)
+
     def test_trigger_is_bound_to_headlights(self):
         events = forza_animation.read_events(b"""
         <CarAnimationEvents><Part DefaultState="Closed"><State Name="Closed">
@@ -71,6 +87,8 @@ class PlaybackTest(unittest.TestCase):
         track = popup_playback.motion(matrix, pivot, template)
         flip = np.diag([-1, 1, -1])
         shift, rot = track.pose(1 / 120)
+        np.testing.assert_allclose(popup_poses.matrix(np.array(rot)), flip @ matrix[:3, :3] @ flip)
+        np.testing.assert_array_equal(popup_poses.matrix(np.zeros(3)), np.eye(3))
         np.testing.assert_allclose(rot, 1.2 * flip @ axis)
         np.testing.assert_allclose(shift, flip @ (matrix[:3, :3] @ pivot + matrix[:3, 3] - pivot))
         self.assertEqual(track.pose(0), ((0, 0, 0), (0, 0, 0)))
