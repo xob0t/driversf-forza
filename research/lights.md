@@ -1,6 +1,6 @@
 # Lamps and paint
 
-Updated: 2026-12-16
+Updated: 2026-12-20
 
 How vanilla DSF cars light their lamps and pick a paint colour, and what the
 converter builds for both. Code: `src/dsfforza/convert/lights.py` (lamp plan
@@ -52,15 +52,17 @@ levels follow `dngvehicles.md`.
   `TODO(fit, #512)`). Head-lamp techniques behind wheelbase midpoint go to
   `_place_clear`, and emptied lamps take no entry (#264).
 
-**Light entries** (`LampPlan.assign`, `patch_upvh`).
+**Light entries** ([generated entries](#generated-light-entries), `LampPlan.assign`).
 
-- Host table keeps its size, ids and records. Lamps take entries in priority
+- With one proven damage parent per drawn group and 1 to 31 groups, each
+  gets its own ID, type-17 leaf and light entry.
+- On fallback the host table keeps its size, ids and records. Lamps take entries in priority
   order (head, tail, stop, indicator, reverse, brake + indicator, position, fog;
   second clusters last), taking a host entry at their own end and side (else
   centre, else any; #132, #144,
   [entry assignment](#entry-assignment-breaking-and-rear-pairs)). A centre
   entry has no other entry nearer its mirror image (#430).
-- Overflow at an end shares there (same function & side -> other side for
+- Donor overflow at an end shares there (same function & side -> other side for
   `SIDELESS` types -> fallback), then frees a rear entry by pairing a left/right
   `SIDELESS` rear pair (brake before tail, #146, #261), then takes a free entry
   at the other end (fog lamps never do and stay unlit, #219).
@@ -120,8 +122,8 @@ shader maths and native `Driver.exe` `GPCH` pipeline in `forza-lenses-re.md` sec
 
 **Breaking.** A lamp breaks when its type-17 record's parent part is damaged
 (`0x8E84A0`), darkening it and applying the damage decal's broken-lamp blobs
-([How a lamp lights](#how-a-lamp-lights), #141). 6 lamps on 4 cars still sit on
-an entry at the other end (#146). With `--damage`, lamp geometry binds to its
+([How a lamp lights](#how-a-lamp-lights), #141). Five groups on two cars still use
+a donor entry at the other end (#146). With `--damage`, lamp geometry binds to its
 panel record (`damage.md`).
 
 **Open** ([list](#open)): #89, #103, #122, #146, #166, #229, #404, #416, #422,
@@ -772,7 +774,7 @@ separate glow bakes (`rear_tail_lamp` and `front_head_lamp` key by plan lamp).
 DSF creates one object per type-17 record (`0x8E82B0`, 32 objects). Its parent
 controls breakage (`0x8E84A0`). Semantic 9 bytes 0–1 bind geometry to a panel,
 byte 2 selects the light colour and broken bit by ID + 1 (GPCH 130, 32
-colours including zero). Vanilla uses 0–27 entries. The converter keeps the
+colours including zero). Vanilla uses 0–27 entries. The #515 baseline kept the
 host table fixed. The Kenworth's 46 clusters share 15 entries on host 266.
 One request per `_pieces` component would exceed 31 on 125 cars before sharing.
 The vehicle slot limits in `spool-limits.md` count vehicles. The 128
@@ -850,6 +852,244 @@ for `FER_F50_95`, `CHE_CorvetteStingray_67`, `FOR_RS200Evolution_87`, `PEU_207RC
   entries) to `2` (`AUS_MiniCooperS_65` / `AUS_ShowCaseMiniCooperS_65` rear boot plate
   `oldhead`, intentionally unlit per #264).
 
+### Generated light entries
+
+The converter builds the table from the current LampPlan when the source
+groups identify unique damage parents. This replaces the historical role
+experiment in [host-free.md](host-free.md). The priority-based flare
+sharing experiment in #832 remains outside the converter.
+
+**Confirmed-static.** One object per type-17 leaf (Driver 1.04
+`0x008E82B0`), one switch/colour/variant per object (`0x008E7AD0`), one
+break state from its parent (`0x008E84A0`). Both GPCH 130 and the native
+optics shaders read one of 32 colours by s9 byte 2, with zero reserved.
+Thus the usable IDs are 0 through 30. See [the runtime trace](lights-re.md)
+and `lamp_shaders.py` (`g_v4LightColours[32]`). Separate flare positions
+need separate entries even when the switches agree.
+
+**Order and ownership.** Build the DamagePlan after hub, plate and
+subsection edits. Resolve every emitting triangle of each nonempty
+`LampPlan.tri_lamp` group through `DamagePlan.assignment` on every source
+LOD. Check the filtered chase body too, using the same subsection objects
+as exterior geometry. Include that check on full-only budget probes.
+Passive `optics_tri_lamp` bindings never choose a parent. Require one panel
+with a single MODL-backed record. A missing template or damage plan, an
+empty plan, any ambiguous group or more than 31 drawn groups keeps the
+complete donor allocation.
+
+Assign IDs before the backing, glass, cover and s9 maps. Apply the
+existing car-wide daytime decision to the groups owning entries. On a
+retry resolve ownership again. The material cache includes emitter and
+slot bindings and holds no assigned plan. Donor patching resolves IDs
+again from the current table. Stored offsets can point into animation
+data after panel binding. A change to the ID set or count fails before
+writing. After damage, gauge and exhaust edits, resolve
+generated parents again by UID, role, transform slot and panel index.
+Insert light leaves before the other children using the donor template.
+Copy its vehicle-specific 16-byte tail and use both pi angles, position
+w=1 and direction w=0 as on all 2,179 vanilla lights. Reindex only lights
+in tree order. Check the table by ID, non-light bindings and non-light
+tables including animation descriptors, keys and PDL.
+
+**Light subtree bit, confirmed-static.** Bit 0 of the word at record
+`+0x0E` equals "has a type-17 descendant". Of all 10,959 records in
+150 vanilla vehicles, 753 direct parents, 228 indirect part ancestors
+and 149 roots have it set. The other 9,829 records, including the light
+leaves, have it clear. Zero exceptions. Compute bottom up on the final
+tree, clearing it on former ancestors too. Test by scanning each
+serialized subtree, and independently by walking from each leaf to the
+root in the survey. Preserve every other flag bit. Driver 1.04
+`0x8E82B0` and the marker walk at `0x88E310` skip a subtree on a zero
+dword at +0x0C. Preserve +0x0C bit 2 and reject any edit that would
+clear the only traversal bit above a marker.
+
+**Isolated flag check, confirmed-runtime on the CTS-V.** In the #832 experiment, run ID 2
+with five dark phases (off, fog, All, front hit, rear hit) on the first generated archive
+(`out/writer`, SHA-256 prefix `1706fdcb1b32`) and the corrected one
+(`out/marked`, `1308474c875d`). Across the entire archives only eight
+bytes differ, each by bit 0 at record +0x0E (`out/bits.log`). On this
+car only records 53 and 74 change, the front and rear bumper parents.
+The dword at +0x0C changes from 4 to 0x10004 in front and from 0 to
+0x10000 at the rear. The skip on zero in `0x8E82B0` predicts front fog
+in both builds and rear fog only with the bit set. This also explains
+why copying the original flags is unsafe even with correct geometry IDs.
+
+Runs `vm1-20261220-184656` and `vm1-20261220-184902` agree. The two
+small front fog points on the undamaged facing copy light in both.
+Rear red strips on the player appear only in the corrected archive,
+survive the front hit and go dark after the rear hit. Maximum R minus G
+in each lower bumper recess in shots 01b through 05b (off, fog, All,
+front, rear) was 22/26, 22/26, 21/28, 21/27, 11/12 initially and
+23/27, 75/75, 75/75, 76/76, 10/12 after correction
+(`out/flag-evidence.log`). This tests missing flags. The effect of
+clearing a stale flag on a former ancestor remains unmeasured.
+
+**Mixed parents (#146).** All 500 conflicting groups in the 721-car
+batch span damage indices. Fourteen share a transform, which leaves
+their separate damage states intact. Of the 500, 251 disagree only
+across LODs and 249 within a LOD, including 38 within a section.
+`NIS_GTR_12` has one front left indicator on both `bumperFa` and
+`headlightL` at LOD 1. Splitting across LODs could create simultaneous
+flare objects. Splitting by section would still miss some conflicts.
+
+Considering just the currently emitted LODs plus each group's finest
+measurement LOD would hide 25 conflicts and admit seven cars
+(`ALF_8C_08`, `DOD_91_ViperGTSR_00`, `KOE_CCXR_09`, `LOT_EVORAS_11`,
+`MIT_LancerEvoVIGSR_99`, `NIS_510_70`, `PEU_308GTI_11`). A budget retry
+could then change the damage parent. Keep all source evidence.
+`KEN_T440_12` has a single parent but 46 groups. One flare position
+cannot represent multiple distinct positions. Its 16-entry donor plan
+stays intact.
+
+**Native covers (#831).** `g_v4CoverSlotL/R` select a byte per side and
+channel, with zero disabling emission. A shared donor ID can represent
+both sides. Looking up one side per byte kept only the last one.
+For a same-function backing triangle, accumulate its area on the side
+from its own `tri_lamp` key. The function, source masks, colour, scale
+and shatter calculations stay unchanged. Equal bindings on both meshes
+in `out/prod-before` and `out/prod-after` (byte numbers, L/R) were checked
+from the MARPs in `out/prod-tables.log`.
+
+| Car | Channel | Before | After |
+| --- | --- | --- | --- |
+| FOR_MustangBOSS429_70 (donor) | position | 0/9 | 9/9 |
+| CHE_CorvetteZ06_02 and LEX_SC430_02 | tail, reverse | 0/1, 0/6 | 3/4, 6/7 |
+| ALF_Montreal_70 | tail, reverse | 1/0, 2/0 | 3/4, 5/6 |
+
+**Roster replay.** Run `uv run python tools/re/light_table_spike.py survey <batch>`
+with a completed batch and cached sources. Rebuild the source LampPlan
+and compare function, side, end, triangle counts, IDs and flags to the
+manifest. Its placement coordinates are rounded. Resolve each donor panel
+in the finished work chunk by MODL part and role because hub insertion
+and UID renewal change slots and UIDs. Rewrite the hierarchy in memory.
+This measures allocation and serialization, without rebuilding all meshes.
+
+On batch `9e7c2aa0`, all 721 plans matched (`out/prod-survey.jsonl`).
+The 6,067 groups include two emptied groups excluded from lights.unlit.
+The 530 generated cars (44 animated) go from 7,967 donor entries to
+4,079. The 187 mixed, three empty and one overflow cars retain 2,921
+entries. Overall the count drops from 10,888 to 7,000, saving 559,872
+bytes before alignment, with a largest single increase of 1,584.
+The 68 original cars without spare entries become 564 since generated
+tables have no parked entries.
+
+- Shared IDs fall from 79 cars to 41. Unassigned fog falls from 59 groups
+  on 32 cars to 32 on 19. Eleven assigned position groups change effective
+  flags. No already assigned brake or reverse group changes switch.
+- Compare the original z sign of each donor entry to the group's end.
+  Of 15 groups using 11 opposite-end slots on seven cars, ten groups
+  on five cars receive independent entries. Five remain on two cars
+  (`out/prod-ends.log`). A chassis parent can legitimately carry lamps
+  at either end.
+- Of 120 stale light bits on 65 ports after mirror remounts, 80 are
+  on 43 generated cars and 40 on 22 mixed cars. After all hierarchy
+  edits, set 190 and clear 1,434 bits on 480 cars (5,828 set to 4,584).
+  No missing or stale flags remain. All 18,486 original type-3 markers
+  remain reachable. No original path relied on the light bit alone.
+
+**Animation order regression.** A synthetic insertion between planning
+and donor writing moved the light table 48 bytes (one descriptor and two
+keys). In `out/prod-donor-tracks.log`, applying the patch first and
+inserting those bytes afterwards produced exactly the same output as
+inserting them first and then applying the saved plan. This covers
+10,888 rows on 98 hosts for 721 donor plans, including `LEX_LFA_10`.
+The integration check in `animation-merge-check/out/order-repro.py`
+and `order-fixed.py` used a synthetic brake and appended track on the
+149 vanilla vehicles with lights. With saved offsets all 149 passed
+structural parsing and failed `panel_animation.read`. Re-resolving by
+ID matched fresh plans on all 149, even with the light rows reversed.
+These tests deliberately change the order of edits.
+
+**Marker traversal.** The independent-count writer and the marker
+checkpoint `2db41553` were loaded together in `out/prod-markers.py`.
+Test an exhaust insertion under each of roles 38, 15 and 136 separately
+on vanilla host 161 and its Corvette, Lexus and Montreal ports. Set a
+stale light bit on the mount and test both donor refresh and a generated
+three-light rewrite. In all 12 tests nine markers remained reachable
+with unchanged payload, body, parent UID, role, model, slot and bit 2.
+After clearing the light bit, 15 and 136 retain a traversal word of 4.
+This tests serialization independently of choosing exhaust mounts.
+
+**Production comparison.** Build with `port_batch build --no-store`,
+the same vanilla archive, three workers, and the following cars in
+order on master and the production branch. Use
+`tools/re/light_table_spike.py check <archive> --id <spool>` on both.
+`out/prod-check.log` found no mixed s9 triangle bytes or missing table
+IDs in 48 full and exterior checks. The four unchanged work chunks
+were checked by SHA-256 in `out/prod-chunks.log`. For parity repeat
+with `DSFFORZA_NO_ACCEL=1`. The VM build, Python build and final
+native rebuild after the animation changes match by SHA-256 on all 12
+work chunks and the complete archive (prefix `8500c78a9597`).
+See `out/prod-parity.log` and `out/prod-final-parity.log`.
+
+| Spool and media | Entries before / after | IDs seen after, full / exterior | Selection |
+| --- | --- | --- | --- |
+| 1 MAZ_Miata_94 | 8 / 19 | 19 / 15 | generated |
+| 2 cad_ctsvcoupe_11 | 13 / 17 | 17 / 15 | generated |
+| 3 KEN_T440_12 | 16 / 16 | 16 / 16 | overflow, unchanged |
+| 4 NIS_GTR_12 | 17 / 17 | 14 / 14 | mixed, unchanged |
+| 5 BUS_TOUR_12 | 14 / 14 | 14 / 11 | mixed, unchanged |
+| 6 ALF_155_92 | 17 / 17 | 6 / 6 | mixed, two stale bits cleared |
+| 7 CHE_2_MonteCarloSS_11 | 17 / 17 | 0 / 0 | empty, unchanged |
+| 8 FOR_MustangBOSS429_70 | 12 / 12 | 9 / 9 | mixed, cover side restored |
+| 9 CHE_CorvetteZ06_02 | 8 / 7 | 7 / 7 | generated |
+| 10 LEX_SC430_02 | 8 / 9 | 9 / 9 | generated |
+| 11 ALF_Montreal_70 | 8 / 6 | 6 / 6 | generated |
+| 12 FER_250GTO_64 | 16 / 12 | 12 / 12 | generated, nested headlamps |
+
+The Monte Carlo fails the same transparent-order lint in both builds.
+On part 0, masks 4, 8 and 16 have flag-7 submodels at [2], [2] and [1].
+The same check on vanilla 162 gives [1,7], [1,6] and [1] respectively.
+No change to MODL ordering.
+
+**Matched renders.** In `out/rc/production`, eight chunks changed and
+only two cars drew differently. Both changes were confined to
+`day_lit`. The Miata changed 18.3% of front_lamps in front3q and 6.3%
+in front. The Corvette changed 21.1% of rear_lamps in rear and 16.0%
+in rear3q. Suppress only Miata bytes 14 and 15 in the production
+front3q view, or just the Corvette left tail cover byte 3 in rear.
+Each full frame then matches its donor frame exactly (269 and 4,077
+pixels respectively in `out/prod-final-counterfactual.log`).
+
+The Corvette and Lexus tables, parent roles, model/slot numbers and
+cover uniforms also match the respective #832 VM test inputs exactly
+(`out/prod-optics.log`). In that earlier drive comparison,
+`vm1-20261220-184001` and `vm1-20261220-184246`, the Corvette's
+right-dominant red response became bilateral and the Lexus retained
+paired stop and reverse responses. Those tests used different spool
+numbers. The Montreal and Mustang cover fixes were checked from both
+meshes' uniforms. Their standard running-light renders were identical.
+
+**Confirmed-runtime.** Headless `-Lights` runs
+`vm1-20261220-194215` and `vm1-20261220-194850` on `out/prod-before`
+and `out/prod-after`, IDs 1 and 2, each finished 92 shots. Use a 10 m
+facing copy, four day phases (off, headlights, running and fog), dark
+off, headlights, running, brakes, running + brakes, reverse, left,
+right, fog and All, then two hits with All on. Apply 0.3 damage at
+(0, 0.5, 2.2), then (0, 0.5, -2.2). All four calls succeeded in each
+run. Use actual driving for braking and reversing because player input
+can override Lua.
+
+On the Miata both front position groups had ID 6 on bonnet role 4,
+effective `0x01080000` (Headlights). IDs 13 and 14 under front
+structure 37 now use `0x03080000` (DaytimeRunning, mask 4). Compare
+the small side marker in 06b and 07b. The adjacent larger strips
+still respond to running. In n1brake and n3reverse both archives show
+the centre stop and two white inner reverse lights. The reverse pair
+moves from ID 7 on role 4 to 11 and 12 on chassis 38 with unchanged
+`0x08080000`. The centre stop survives the front hit and darkens after
+the rear hit. This sequence does not isolate reverse breakage.
+
+The CTS-V's four new fog entries use front bumper 35 and rear bumper
+36. In 13b both front points and both rear strips light only in the
+generated build. The rear strips survive the front hit and darken
+after the rear hit. The brake-only side groups move to boot 5.
+Earlier `-Damage -DamagePanels -DamageSide` runs
+`vm1-20261220-183349` and `vm1-20261220-183712` used identical work
+chunks for IDs 1 and 2 on each side. They completed full visual damage,
+opening and removing panels and side hits. Crushed panels can hide
+individual lights.
+
 ### Open
 
 1. **LOD-3 missing lamps & throttle check (#103):** `FOR_EscortRSCosworth_92`
@@ -857,10 +1097,9 @@ for `FER_F50_95`, `CHE_CorvetteStingray_67`, `FOR_RS200Evolution_87`, `PEU_207RC
    lamps in full entry); ZR1 `lindtailside` braking-vs-running not yet driven
    on throttle in game.
 2. **Pop-up head lamps (#122):** Cannot rise with lights.
-3. **Wrong-end rear entries on 8-slot hosts (#146):** `7` cars (`11` slots) on
-   8–12 slot hosts (`126`, `161`, `193`, `198`) still place overflow rear lamps
-   on front entries; `59` fog lamps on full hosts stay unlit (`0` unlit non-fog
-   emitters across 723 cars).
+3. **Wrong-end donor entries (#146).** `CHE_Express2500Cargo_05` and
+   `FOR_MustangBOSS429_70` retain five opposite-end assignments. Across
+   the 721-car replay 32 fog groups remain unlit on 19 cars.
 4. **Partly scrambled swatch lenses (#229):** Viper CC left head (343/1000
    texels), Scirocco R tails (39/1400).
 5. **Derived lamp glow & multi-cluster head area (#404, #416, #422):**
