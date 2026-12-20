@@ -28,6 +28,7 @@ import math
 from dataclasses import dataclass, field
 
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.cockpit import chase_lamps
 from dsfforza.convert.cockpit.geometry import DISPLAY_FACE, LIGHT_SECTIONS, SKIP_SECTIONS, promote_lod
 from dsfforza.convert.cockpit.visibility import cull_sections, visible_triangles
 
@@ -106,8 +107,7 @@ class ChaseCabin:
     # then to its rear half (computed lazily when the whole cabin overflows).
     ring_sections: list = field(default_factory=list)
     rear_sections: list = field(default_factory=list)
-    _lazy_static: dict | None = field(default=None, repr=False)
-    _lazy_replaced_displays: dict | None = field(default=None, repr=False)
+    _whole: list | None = field(default=None, repr=False)
     _lazy_resolution: int = field(default=512, repr=False)
     _lazy_cell: float = field(default=0.0, repr=False)
     _ring_done: bool = field(default=False, repr=False)
@@ -122,10 +122,10 @@ class ChaseCabin:
         from dsfforza.convert.cockpit.visibility import decimate_section
 
         if not rear:
-            if not self._ring_done and self._lazy_static is not None:
+            if not self._ring_done and self._whole is not None:
                 raw = _cull_variant(
                     self,
-                    cabin_sections(self._lazy_static, self._lazy_replaced_displays),
+                    self._whole,
                     rear=False,
                     resolution=self._lazy_resolution,
                 )
@@ -135,10 +135,10 @@ class ChaseCabin:
                 self.ring_sections = [decimate_section(s, self._lazy_cell) for s in raw] if self._lazy_cell > 0 else raw
                 self._ring_done = True
             return self.ring_sections
-        if not self._rear_done and self._lazy_static is not None:
+        if not self._rear_done and self._whole is not None:
             raw = _cull_variant(
                 self,
-                cabin_sections(self._lazy_static, self._lazy_replaced_displays),
+                self._whole,
                 rear=True,
                 resolution=self._lazy_resolution,
             )
@@ -200,10 +200,24 @@ def cabin_sections(static: dict, replaced_displays: dict | None = None) -> list:
     return out
 
 
+def exterior_sections(body, lod: int) -> list:
+    """Replace only cabin geometry. LampPlan, native optics and texturing key on
+    id(sub), so the filtered section must share its original subsections and pool."""
+    out = []
+    for section in body:
+        if section.name.lower() not in LOD1_CABIN:
+            out.append(section)
+        elif subs := chase_lamps.lamp_subsections(section, lod):
+            lamps = copy.copy(section)
+            lamps.subsections = subs
+            out.append(lamps)
+    return out
+
+
 def _chase_occluders(chase: ChaseCabin) -> list:
     occluders = []
-    for s in chase.body:
-        if s.name.lower() in LOD1_CABIN or s.name.lower().startswith(("wheel", "blur")):
+    for s in exterior_sections(chase.body, chase.lod):
+        if s.name.lower().startswith(("wheel", "blur")):
             continue
         p = promote_lod(s, chase.lod) if any(u.lod == chase.lod for u in s.subsections) else None
         if p is not None:
@@ -229,6 +243,7 @@ def prepare_chase_cabin(
     """Whole cabin sections for the chase exterior, deferring the chase-ring and rear-half
     cullings until the whole cabin actually overflows exterior_check."""
     cabin = cabin_sections(static, replaced_displays)
+    cabin = chase_lamps.clear_lamps(chase, cabin, LOD1_CABIN)
     lod1 = sum(
         len(u.triangles())
         for s in chase.body
@@ -236,8 +251,7 @@ def prepare_chase_cabin(
         for u in s.subsections
         if u.lod == chase.lod
     )
-    chase._lazy_static = static
-    chase._lazy_replaced_displays = replaced_displays
+    chase._whole = cabin
     chase._lazy_resolution = resolution
     chase._ring_done = False
     chase._rear_done = False

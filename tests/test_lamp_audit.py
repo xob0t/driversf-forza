@@ -6,10 +6,13 @@ uv run python -m tests lamp_audit
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from dsfforza import cli
+from dsfforza.game import car_render as cr
+from dsfforza.harness import forza_render as fr
 from dsfforza.harness import lamp_audit as la
 from dsfforza.harness import render_compare as rc
 
@@ -40,6 +43,43 @@ def _meta(**overrides) -> dict:
     }
     base.update(overrides)
     return base
+
+
+def test_cabin_stop_lamp_is_checked_separately_even_when_small_or_hidden():
+    assert fr.region_of("interior", "tail_light", "textured", "lights", False) == (fr.REAR_LAMPS, "tail")
+    assert fr.region_of("interior", "reflector", "textured", "lights", False) == (fr.CABIN, "")
+    origins = [
+        fr.Origin("interior", "tail_light", fr.REAR_LAMPS, "tail"),
+        fr.Origin("taillightR", "tail_light", fr.REAR_LAMPS, "tail"),
+    ]
+    pos = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[2, 0, 0], [3, 0, 0], [2, 1, 0]]], float)
+    ref = SimpleNamespace(pos=pos, tag=np.array([0, 1]))
+    ours = SimpleNamespace(pos=pos[:, ::-1] + 0.0001, lamp=np.array([-1, 0]), lamps=[cr.LampInfo(2, 6)])
+    inp = SimpleNamespace(ours=ours, ref=ref, origins=origins)
+    frame = SimpleNamespace(view=SimpleNamespace(width=2, height=1), tri=np.array([0, 1]), layers=[])
+    glow = np.ones((1, 2, 3))
+    dark = glow.copy()
+    dark[0, 0] = 0
+
+    def audit(delta, mask=la.MASK_BRAKE):
+        metrics, flags = {}, []
+        la._audit_cabin_lamp(inp, frame, mask, delta, glow, metrics, flags)
+        return metrics["cabin"], [f["what"] for f in flags]
+
+    assert audit(dark)[1] == ["dead_cabin_lamp"]
+    frame.tri[0] = -1
+    assert audit(dark)[1] == ["dead_cabin_lamp"]  # absent geometry even if the reference is hidden
+    ours.lamp[0] = 0
+    assert audit(dark)[1] == []
+    frame.tri[0] = 0
+    assert audit(dark)[1] == ["dead_cabin_lamp"]  # bound but blocked
+    assert audit(glow) == ({"triangles": 1, "bound": 1, "ref_lit_px": 1, "responding_px": 1}, [])
+    ours.lamps[0] = cr.LampInfo(8, 8)
+    assert audit(glow)[1] == ["dead_cabin_lamp"]  # reverse slot cannot brake
+    origins[0] = fr.Origin("interior", "reverse_light", fr.REAR_LAMPS, "reverse")
+    assert audit(glow, la.MASK_REV)[1] == []
+    ours.lamp[0] = -1
+    assert audit(glow, la.MASK_REV)[1] == ["dead_cabin_lamp"]  # adjacent bulb still lights the area
 
 
 def test_identical_off_and_lit_states_raise_no_flags():

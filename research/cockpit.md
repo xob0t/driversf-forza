@@ -1998,6 +1998,103 @@ material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
 for the retry on rejected cabin levels, including variant costs and the
 allocation failure path that rules out relying on larger heap reads.
 
+### Cabin-mounted lamps
+
+**Confirmed-static (#816).** Section names describe the assembly. The race
+shader belongs to the subsection. In the 721-car install at `9e7c2aa0`, at
+the exterior LOD in each report, 72 main carbins have an `interior` subsection
+on `tail_light` or `tail_light2`. In both games the pixel shader reads the
+brake register (`forza-lenses-re.md` §2). `TOY_Camry_07` already draws its
+original cabin. The other 71 (63 FM4, 8 FH1, 31 make codes) lost 389 lamp
+triangles when the whole section was replaced. The same filter lost a
+24-triangle `reverse_light` bulb on `MAZ_RoadsterMazdaspeed_01`. The
+`head_light` panel on the dashboard of `POR_54_911GT3Cup_11` has no glow
+term in Forza. Treating that as an exterior headlight lit up the dashboard
+white under mask 5 in a control build.
+
+`chase.exterior_sections` keeps the original emitter subsections and their
+vertex pools. `LampPlan.tri_lamp` uses (subsection identity, triangle index)
+to supply semantic 9 byte 2, the UPVH light id plus one. Preserve the matching
+optics too. The Camaro SS places four `detail_glass_red` triangles over its
+four emitters, the Rampage Challenger has four `lights_glass` triangles and
+the FR-S has a five-triangle `textured_reflector` behind the lamp. Plain
+`reflector` also occurs on distant cabin trim, e.g. the Commodore race cars'
+28 triangles at Forza z = -0.56 m with their stop lamp at +1.79 m. The S4
+2000 and Camaro SS also have a cockpit `tail_light_lod0` in the same section.
+Only the main carbin supplies the lamp in the chase view. The head view and
+the original-cabin fallback keep their own geometry.
+
+**Clearance.** The two carbins disagree on housing geometry. Projecting the
+source triangles over the old exterior from directly behind (960×540, 6°
+pitch, distance 1.6, rear audit box) put cockpit trim in front of all 394
+visible TSX lamp pixels and all 176 HSV W427 pixels. Clearing only the path
+to the host's rest chase eye still left both dark in the angled rear audit.
+The TSX shelf crosses the horizontal path 117 mm behind the lamp. The
+chase eye is 1.08 m above it and 4.33 m back.
+
+For each emitting triangle, `chase_lamps` takes its convex hull with the
+eye from VO3D p301 + p304 and p302 (Driver 1.04 `0x005b2c2f` and
+`0x005af51b`, see `chase_camera`) and sweeps that hull parallel to the
+longitudinal axis towards the corresponding end of the car. This includes
+the straight path out at lamp height and the view from above. Each silhouette
+edge sweeps out a plane. Clip only the replacement section against these
+half-spaces, interpolating position, both UVs, normal and AO on its original
+triangles. The lamp stays at the source coordinates. Body, glass and other
+sections can still occlude it. The ring and rear-half fallbacks cull this
+same mesh.
+
+The horizontal path cuts a hole in the TSX parcel shelf if used alone.
+Keep the shelf continuous before clipping. In side projection take the line
+from the lower rear corner of the emitter bounds to the eye. A face wholly
+behind the lamp and below that line clears the chase view. If its largest
+projected area is on XZ (a shelf) and it intersects the swept volume, lower
+its high vertices to the bottom of the lamp, including vertices at the same
+position across UV and material seams. The XZ footprint stays intact. This
+moved vertices on 19 cars, by at most 18.6 mm (DB9), 12.7 mm on the TSX.
+The lamp itself never moves.
+
+**Prediction and check.** The 2009 M5's four source triangles should survive
+once each, bound to Brakes, even with the cockpit wheel and cabin. In
+`lamp_audit`, check the three corners of each source stop triangle against
+brake-responsive exterior triangles (mask 6 above mask 4), allowing half
+a DSF position step (1/4096 m) and the placement report's four-decimal
+rounding. Separately compare the brake-minus-running response at visible
+source pixels through the layer stack. This catches a lamp too small to
+move the whole-end score and distinguishes missing geometry from occlusion.
+
+At installed IDs (`out/checked` against `9e7c2aa0`), all 389 stop triangles
+and 24 reverse triangles (mask 36 above 4) went from zero matches to one
+each. The Saab 9-3 Turbo X already had four other triangles on the same
+brake entry. A bounds overlap alone missed its 24 lost triangles. No lamp
+plan, host, exterior LOD or cabin level changed. Across those 72 cars MDXN
+grew by 296 KiB total, median 2 KiB, maximum 14 KiB. The 911 GT3 Cup chunk
+was byte-identical.
+
+* In `out/audit-before` and `out/audit-checked` (400×225 rear, 168°, 7°,
+  distance 1.6), `dead_cabin_lamp` went from 72 cars to none. Brake response
+  went from 0 to 4,486 of 4,607 source pixels, with some response on all
+  69 cars where the reference lit up. The GTO and Saab had no lit reference
+  pixels in this view. The Mazda already showed reverse light on 8 of 10
+  pixels from other geometry, and shows 7 of 10 with its own bulb present.
+* In `out/checked-crops`, looking at the lamp from the host's chase eye, 68
+  cars had source brake response. All 68 responded, on 91,295 of 93,033
+  source pixels. The Integra and HSV W427 were hidden in Forza here, and
+  the Saab had no isolated glow on these triangles. On the M5 2009 the
+  rear 180°, 6°, distance 1.6 check at 1440×810 went from 0 to 860 pixels
+  (red linear delta above 0.03, centre 180 pixels of the upper half), the
+  same as the original-cabin control. M5 2009, E39, 2012 and Design drew
+  4, 7, 2 and 2 restored stop triangles respectively.
+* The Cygnet's lamp responds to braking but remains an FM4 combined tail
+  (0x18, 62 mm above the sides) under the existing assignment rule (#512).
+  The other 62 FM4 stop lamps use Brakes (0x02).
+
+**Confirmed-runtime.** In the headless lights series, VM1
+`vm1-20261220-134455` before and VM2 `vm2-20261220-140907` after, the
+M5 2009, M5 2012 and TSX 2010 gain a red high stop under braking. Night
+throttle and brake captures show the transition on all three. The daytime
+2009 M5 shows it most clearly in the second brake capture. The TSX keeps
+its shelf below the dark lamp recess. Both runs finished without a crash.
+
 ## Fitted-rule audit
 
 Every rule, constant, threshold, offset, scale, clamp and placement heuristic of

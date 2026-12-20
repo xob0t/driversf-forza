@@ -804,11 +804,11 @@ def convert(
         """The clean exterior entry. chase: a filled cockpit.ChaseCabin; with
         `cabin_sections` (one of its cullings) the cockpit's cabin, on the interior entry's
         materials, replaces the main carbin's LOD-1 cabin."""
-        from dsfforza.convert.cockpit.chase import LOD1_CABIN
+        from dsfforza.convert.cockpit.chase import exterior_sections
 
         body_sections = car.body
         if cabin_sections:
-            body_sections = [sec for sec in car.body if sec.name.lower() not in LOD1_CABIN]
+            body_sections = exterior_sections(car.body, opts.exterior_lod)
         # Clean exterior entry: body in part 0, the wheel in the part(s) the wheel records'
         # LOD links name (the last part on the Desanne).
         ext_modl_entry = child(child(exterior, "NONR"), "MODL")
