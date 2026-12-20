@@ -51,7 +51,7 @@ VER_OUT=$(em++ --version)
 if [ "$DEBUG_BUILD" -eq 1 ]; then
     OPT_FLAGS="-O0 -g -msimd128 -msse2"
 else
-    OPT_FLAGS="-O2 -msimd128 -msse2 -fno-fast-math -ffp-contract=off -DNDEBUG"
+    OPT_FLAGS="-O3 -flto -fvisibility=hidden -msimd128 -msse2 -mnontrapping-fptoint -mbulk-memory -msign-ext -fno-fast-math -ffp-contract=off -DNDEBUG"
 fi
 
 # Collect sorted .cpp sources.

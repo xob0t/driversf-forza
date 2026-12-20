@@ -2,14 +2,20 @@
 
 #include <cmath>
 
-static inline double interp_grid(double x, const double* grid, double inv_dx, int32_t grid_n, const double* ys) {
-    if (x <= grid[0]) return ys[0];
-    if (x >= grid[grid_n - 1]) return ys[grid_n - 1];
+static inline int32_t find_grid_interval(double x, const double* grid, double inv_dx, int32_t grid_n) {
+    if (x <= grid[0]) return -1;
+    if (x >= grid[grid_n - 1]) return grid_n - 1;
     int32_t i = static_cast<int32_t>((x - grid[0]) * inv_dx);
     if (i < 0) i = 0;
     else if (i >= grid_n - 1) i = grid_n - 2;
     while (i + 1 < grid_n - 1 && grid[i + 1] <= x) ++i;
     while (i > 0 && grid[i] > x) --i;
+    return i;
+}
+
+static inline double eval_grid_at(double x, const double* grid, int32_t grid_n, int32_t i, const double* ys) {
+    if (i < 0) return ys[0];
+    if (i >= grid_n - 1) return ys[grid_n - 1];
     const double x0 = grid[i];
     const double x1 = grid[i + 1];
     const double slope = (ys[i + 1] - ys[i]) / (x1 - x0);
@@ -32,28 +38,35 @@ DSFF_API int32_t dsff_sound_sweep_loop(
 ) {
     if (n <= 0) return 0;
     if (n_src <= 0 || grid_n < 2) return -2;
+    double max_step = 0.0;
     for (int32_t i = 0; i < grid_n; ++i) {
         if (!std::isfinite(grid[i]) || !std::isfinite(step_grid[i]) || step_grid[i] < 0.0) return -2;
         if (i > 0 && grid[i] < grid[i - 1]) return -2;
+        if (step_grid[i] > max_step) max_step = step_grid[i];
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        if (!std::isfinite(bank_rpm[i])) return -2;
     }
     const double n_src_d = static_cast<double>(n_src);
     const double span = grid[grid_n - 1] - grid[0];
     const double inv_dx = span > 0.0 ? (static_cast<double>(grid_n - 1) / span) : 0.0;
-    // Validate phase remains finite before mutating `out`.
-    double check_cum = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-        if (!std::isfinite(bank_rpm[i])) return -2;
-        check_cum += interp_grid(bank_rpm[i], grid, inv_dx, grid_n, step_grid);
+    if (!std::isfinite(static_cast<double>(n) * max_step)) {
+        double check_cum = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = find_grid_interval(bank_rpm[i], grid, inv_dx, grid_n);
+            check_cum += eval_grid_at(bank_rpm[i], grid, grid_n, gi, step_grid);
+        }
+        if (!std::isfinite(check_cum)) return -2;
     }
-    if (!std::isfinite(check_cum)) return -2;
 
     double cum = 0.0;
     for (int64_t i = 0; i < n; ++i) {
         const double rpm = bank_rpm[i];
-        cum += interp_grid(rpm, grid, inv_dx, grid_n, step_grid);
+        const int32_t gi = find_grid_interval(rpm, grid, inv_dx, grid_n);
+        cum += eval_grid_at(rpm, grid, grid_n, gi, step_grid);
         double xf = 1.0;
         if (xf_grid) {
-            xf = interp_grid(rpm, grid, inv_dx, grid_n, xf_grid);
+            xf = eval_grid_at(rpm, grid, grid_n, gi, xf_grid);
             if (!(xf > 0.0)) continue;
         }
         const double pos = std::fmod(cum, n_src_d);
@@ -61,7 +74,7 @@ DSFF_API int32_t dsff_sound_sweep_loop(
         const int64_t i0 = static_cast<int64_t>(pos);
         const double frac = pos - static_cast<double>(i0);
         const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
-        const double vol = interp_grid(rpm, grid, inv_dx, grid_n, vol_grid);
+        const double vol = eval_grid_at(rpm, grid, grid_n, gi, vol_grid);
         const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
         out[i] += xf_grid ? ((xf * vol) * sample) : (vol * sample);
     }
@@ -154,4 +167,155 @@ DSFF_API void dsff_ima_decode_blocks(
             dst[i + 1] = pred;
         }
     }
+}
+
+static inline void decode_ima_block_i32(const uint8_t blk[36], int32_t out[64]) {
+    int32_t pred = static_cast<int16_t>(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
+    int32_t idx = blk[2] > 88 ? 88 : blk[2];
+    out[0] = pred;
+    const uint8_t* body = blk + 4;
+    for (int i = 0; i < 63; ++i) {
+        const uint8_t byte = body[i >> 1];
+        const int32_t nib = (i & 1) ? (byte >> 4) : (byte & 0xF);
+        const int32_t m = nib & 7;
+        const int32_t d = ((m * 2 + 1) * IMA_STEPS[idx]) >> 3;
+        pred = (nib & 8) ? (pred - d) : (pred + d);
+        if (pred < -32768) pred = -32768;
+        else if (pred > 32767) pred = 32767;
+        idx += IMA_INDEX_ADJ[m];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        out[i + 1] = pred;
+    }
+}
+
+// Exact bit-for-bit replacement for formats/wwise_bank.py:_lookahead_blocks.
+// x: (n_blocks, 64) int32; blocks: (n_blocks, 36) uint8 (updated in place);
+// lengths: (n_sounds,) int64 (non-negative, sum == n_blocks).
+DSFF_API int32_t dsff_ima_lookahead_blocks(
+    const int32_t* x,
+    uint8_t* blocks,
+    int64_t n_blocks,
+    const int64_t* lengths,
+    int64_t n_sounds
+) {
+    if (n_blocks < 0 || n_sounds < 0) return -2;
+    if (n_blocks == 0) {
+        for (int64_t s = 0; s < n_sounds; ++s) {
+            if (!lengths || lengths[s] != 0) return -2;
+        }
+        return 0;
+    }
+    if (!x || !blocks || (n_sounds > 0 && !lengths)) return -2;
+
+    int64_t sum_len = 0;
+    for (int64_t s = 0; s < n_sounds; ++s) {
+        if (lengths[s] < 0) return -2;
+        sum_len += lengths[s];
+    }
+    if (sum_len != n_blocks) return -2;
+
+    // Validate starting block indices before mutating blocks.
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        if (blocks[b * 36 + 2] > 88) return -2;
+    }
+
+    int32_t max_diff[89];
+    for (int i = 0; i < 89; ++i) {
+        max_diff[i] = (15 * IMA_STEPS[i]) >> 3;
+    }
+
+    int64_t sound_start = 0;
+    for (int64_t s = 0; s < n_sounds; ++s) {
+        const int64_t len = lengths[s];
+        if (len == 0) continue;
+        const int64_t sound_end = sound_start + len;
+        const int32_t first_sample = x[sound_start * 64];
+
+        for (int64_t b = sound_start; b < sound_end; ++b) {
+            const int32_t* row = x + b * 64;
+            uint8_t* blk = blocks + b * 36;
+
+            int32_t need[63];
+            for (int i = 0; i < 63; ++i) {
+                const int32_t diff_x = row[i + 1] - row[i];
+                const int32_t slope = diff_x < 0 ? -diff_x : diff_x;
+                int32_t lo = 0, hi = 89;
+                while (lo < hi) {
+                    const int32_t mid = (lo + hi) >> 1;
+                    if (max_diff[mid] < slope) lo = mid + 1;
+                    else hi = mid;
+                }
+                need[i] = lo > 88 ? 88 : lo;
+            }
+            for (int i = 61; i >= 0; --i) {
+                const int32_t req = need[i + 1] - 8;
+                if (req > need[i]) need[i] = req;
+            }
+
+            uint8_t trial[36];
+            std::memcpy(trial, blk, 36);
+            int32_t idx = static_cast<int32_t>(blk[2]);
+            if (need[0] > idx) idx = need[0];
+            trial[2] = static_cast<uint8_t>(idx);
+            int32_t pred = row[0];
+            for (int i = 1; i < 64; ++i) {
+                const int32_t delta = row[i] - pred;
+                const int32_t ad = delta < 0 ? -delta : delta;
+                int32_t mag = (ad * 4) / IMA_STEPS[idx];
+                if (mag > 7) mag = 7;
+                if (i < 63 && need[i] != 0) {
+                    const int32_t diff_idx = need[i] - idx;
+                    int32_t req_mag;
+                    if (diff_idx <= -1) req_mag = 0;
+                    else if (diff_idx <= 2) req_mag = 4;
+                    else if (diff_idx <= 4) req_mag = 5;
+                    else if (diff_idx <= 6) req_mag = 6;
+                    else req_mag = 7;
+                    if (req_mag > mag) mag = req_mag;
+                }
+                const int32_t change = ((mag * 2 + 1) * IMA_STEPS[idx]) >> 3;
+                pred = (delta < 0) ? (pred - change) : (pred + change);
+                if (pred < -32768) pred = -32768;
+                else if (pred > 32767) pred = 32767;
+                idx += IMA_INDEX_ADJ[mag];
+                if (idx < 0) idx = 0;
+                else if (idx > 88) idx = 88;
+                const uint8_t nib = static_cast<uint8_t>(mag | (delta < 0 ? 8 : 0));
+                const int byte = 4 + ((i - 1) >> 1);
+                if (i & 1) trial[byte] = nib;
+                else trial[byte] |= static_cast<uint8_t>(nib << 4);
+            }
+
+            int32_t old_dec[64], new_dec[64];
+            decode_ima_block_i32(blk, old_dec);
+            decode_ima_block_i32(trial, new_dec);
+
+            int64_t old_sse = 0, new_sse = 0;
+            int32_t old_max = 0, new_max = 0;
+            for (int i = 0; i < 64; ++i) {
+                const int32_t ea = old_dec[i] - row[i];
+                const int32_t eb = new_dec[i] - row[i];
+                const int32_t aea = ea < 0 ? -ea : ea;
+                const int32_t aeb = eb < 0 ? -eb : eb;
+                old_sse += static_cast<int64_t>(ea) * ea;
+                new_sse += static_cast<int64_t>(eb) * eb;
+                if (aea > old_max) old_max = aea;
+                if (aeb > new_max) new_max = aeb;
+            }
+            bool better = (new_sse < old_sse) && (new_max <= old_max);
+            if (better && b == sound_end - 1) {
+                const int32_t new_step = new_dec[63] - first_sample;
+                const int32_t old_step = old_dec[63] - first_sample;
+                const int32_t anew = new_step < 0 ? -new_step : new_step;
+                const int32_t aold = old_step < 0 ? -old_step : old_step;
+                if (anew > aold) better = false;
+            }
+            if (better) {
+                std::memcpy(blk, trial, 36);
+            }
+        }
+        sound_start = sound_end;
+    }
+    return 0;
 }

@@ -161,7 +161,8 @@ if [[ ! -f "${FFMPEG_BUILD}/libavcodec/libavcodec.a" || ! -f "${FFMPEG_BUILD}/li
       --cxx="em++" \
       --objcc="emcc" \
       --dep-cc="emcc" \
-      --extra-cflags="-O3"
+      --extra-cflags="-O3 -msimd128 -flto -mnontrapping-fptoint" \
+      --extra-ldflags="-flto"
   fi
 
   # FFmpeg configure canonicalises SRC_PATH with POSIX `pwd` (e.g. /c/Users/... under Git Bash),
@@ -176,7 +177,7 @@ if [[ ! -f "${FFMPEG_BUILD}/libavcodec/libavcodec.a" || ! -f "${FFMPEG_BUILD}/li
 fi
 
 echo "Linking xma_wasm.mjs + xma_wasm.wasm..."
-emcc -O3 \
+emcc -O3 -msimd128 -flto -mnontrapping-fptoint \
   -I"${FFMPEG_BUILD}" \
   -I"${FFMPEG_SRC}" \
   "${SCRIPT_DIR}/xma_wasm.c" \

@@ -142,61 +142,86 @@ inline int64_t lookup_code_bsearch(const int64_t* codes, int64_t n_cells, int64_
     return (lo < n_cells && codes[lo] == target) ? lo : -1;
 }
 
-}  // namespace
+struct GridView {
+    const double* pts;
+    int64_t n_pts;
+    double cell;
+    int64_t lo0, lo1, lo2;
+    int64_t s0, s1, s2;
+    const int64_t* ckeys_s;
+    const int64_t* codes_s;
+    const int64_t* cstart_s;
+    const int64_t* ccount_s;
+    int64_t n_cells;
+    const int64_t* corder;
+    const int32_t* dense;
+};
 
-// 1. Exact k-nearest on a 3D spatial grid matching damage.core.Grid.nearest_arrays.
-// pts: (n_pts, 3) float64
-// ckeys_s: (n_cells, 3) int64 (in sorted code order)
-// codes_s: (n_cells,) int64 (strictly increasing linear cell codes)
-// cstart_s, ccount_s: (n_cells,) int64 (slices into corder, in sorted code order)
-// corder: (n_pts,) int64
-// queries: (n_q, 3) float64
-// out_d: (n_q * want,) float64; out_i: (n_q * want,) int64; out_c: (n_q,) int64; out_slow: (n_q,) uint8
-DSFF_API int32_t dsff_grid_nearest(
-    const double* pts,
+struct GridHandle {
+    double* pts;
+    int64_t* ckeys_s;
+    int64_t* codes_s;
+    int64_t* cstart_s;
+    int64_t* ccount_s;
+    int64_t* corder;
+    int32_t* dense;
+    GridView view;
+};
+
+static int32_t* build_dense_table(
     int64_t n_pts,
-    double cell,
-    double slack,
-    int64_t lo0,
-    int64_t lo1,
-    int64_t lo2,
     int64_t s0,
     int64_t s1,
     int64_t s2,
-    const int64_t* ckeys_s,
     const int64_t* codes_s,
-    const int64_t* cstart_s,
-    const int64_t* ccount_s,
-    int64_t n_cells,
-    const int64_t* corder,
+    int64_t n_cells
+) {
+    constexpr int64_t MAX_DENSE = 2000000;
+    if (!(n_pts > 256 && s0 > 0 && s1 > 0 && s2 > 0 && s0 <= MAX_DENSE / s1 && s0 * s1 <= MAX_DENSE / s2)) {
+        return nullptr;
+    }
+    const int64_t dense_n = s0 * s1 * s2;
+    int32_t* dense = static_cast<int32_t*>(std::malloc(static_cast<size_t>(dense_n) * sizeof(int32_t)));
+    if (!dense) return nullptr;
+    std::memset(dense, 0xFF, static_cast<size_t>(dense_n) * sizeof(int32_t));
+    for (int64_t ci = 0; ci < n_cells; ++ci) {
+        const int64_t code = codes_s[ci];
+        if (code >= 0 && code < dense_n) dense[code] = static_cast<int32_t>(ci);
+    }
+    return dense;
+}
+
+static int32_t grid_nearest_impl(
+    const GridView& g,
     const double* queries,
     int64_t n_q,
     int32_t k,
+    double slack,
     double* out_d,
     int64_t* out_i,
     int64_t* out_c,
     uint8_t* out_slow
 ) {
-    if (n_pts <= 0 || n_q <= 0 || k <= 0 || !(std::isfinite(cell) && cell > 0.0)) return -2;
+    if (g.n_pts <= 0 || n_q <= 0 || k <= 0 || !(std::isfinite(g.cell) && g.cell > 0.0)) return -2;
+    if (queries == nullptr || out_d == nullptr || out_i == nullptr || out_c == nullptr || out_slow == nullptr) {
+        return -2;
+    }
+    const int64_t n_pts = g.n_pts;
+    const double cell = g.cell;
+    const double* pts = g.pts;
+    const int64_t lo0 = g.lo0, lo1 = g.lo1, lo2 = g.lo2;
+    const int64_t s0 = g.s0, s1 = g.s1, s2 = g.s2;
+    const int64_t* ckeys_s = g.ckeys_s;
+    const int64_t* codes_s = g.codes_s;
+    const int64_t* cstart_s = g.cstart_s;
+    const int64_t* ccount_s = g.ccount_s;
+    const int64_t n_cells = g.n_cells;
+    const int64_t* corder = g.corder;
+    const int32_t* dense = g.dense;
+
     const int32_t want = (k < n_pts) ? k : static_cast<int32_t>(n_pts);
     const int32_t cap = (want + 8 < n_pts) ? (want + 8) : static_cast<int32_t>(n_pts);
     if (cap > 128) return -2;  // fallback to Python for unusually large k
-
-    // Build optional dense 3D lookup table when the grid volume is modest (<= 2M cells).
-    constexpr int64_t MAX_DENSE = 2000000;
-    int32_t* dense = nullptr;
-    int64_t dense_n = 0;
-    if (n_pts > 256 && s0 > 0 && s1 > 0 && s2 > 0 && s0 <= MAX_DENSE / s1 && s0 * s1 <= MAX_DENSE / s2) {
-        dense_n = s0 * s1 * s2;
-        dense = static_cast<int32_t*>(std::malloc(static_cast<size_t>(dense_n) * sizeof(int32_t)));
-        if (dense) {
-            for (int64_t i = 0; i < dense_n; ++i) dense[i] = -1;
-            for (int64_t ci = 0; ci < n_cells; ++ci) {
-                const int64_t code = codes_s[ci];
-                if (code >= 0 && code < dense_n) dense[code] = static_cast<int32_t>(ci);
-            }
-        }
-    }
 
     const int64_t hi0 = lo0 + s0 - 1;
     const int64_t hi1 = lo1 + s1 - 1;
@@ -354,7 +379,6 @@ DSFF_API int32_t dsff_grid_nearest(
             if (!stopped && !bad) {
                 // Far-ring traversal over occupied cells beyond max_shell_r, in ascending ring order.
                 if (!cell_ring.reserve(n_cells) || !far_order.reserve(n_cells)) {
-                    std::free(dense);
                     cell_ring.destroy();
                     far_order.destroy();
                     return -1;
@@ -423,10 +447,174 @@ DSFF_API int32_t dsff_grid_nearest(
         }
     }
 
-    std::free(dense);
     cell_ring.destroy();
     far_order.destroy();
     return 0;
+}
+
+}  // namespace
+
+// Persistent spatial grid handle avoiding repeated dense-table allocation/fill per query batch.
+DSFF_API void* dsff_grid_create(
+    const double* pts,
+    int64_t n_pts,
+    double cell,
+    int64_t lo0,
+    int64_t lo1,
+    int64_t lo2,
+    int64_t s0,
+    int64_t s1,
+    int64_t s2,
+    const int64_t* ckeys_s,
+    const int64_t* codes_s,
+    const int64_t* cstart_s,
+    const int64_t* ccount_s,
+    int64_t n_cells,
+    const int64_t* corder
+) {
+    if (n_pts <= 0 || n_cells < 0 || n_cells > INT32_MAX || !(std::isfinite(cell) && cell > 0.0)) {
+        return nullptr;
+    }
+    if (pts == nullptr || corder == nullptr) return nullptr;
+    if (n_cells > 0 && (ckeys_s == nullptr || codes_s == nullptr || cstart_s == nullptr || ccount_s == nullptr)) {
+        return nullptr;
+    }
+    constexpr size_t MAX_SZ = SIZE_MAX / 24;
+    if (static_cast<size_t>(n_pts) > MAX_SZ || static_cast<size_t>(n_cells) > MAX_SZ) {
+        return nullptr;
+    }
+
+    GridHandle* h = static_cast<GridHandle*>(std::calloc(1, sizeof(GridHandle)));
+    if (!h) return nullptr;
+
+    const size_t pts_bytes = static_cast<size_t>(n_pts) * 3 * sizeof(double);
+    const size_t ord_bytes = static_cast<size_t>(n_pts) * sizeof(int64_t);
+    const size_t ck_bytes = static_cast<size_t>(n_cells) * 3 * sizeof(int64_t);
+    const size_t c1_bytes = static_cast<size_t>(n_cells) * sizeof(int64_t);
+
+    h->pts = static_cast<double*>(std::malloc(pts_bytes));
+    h->corder = static_cast<int64_t*>(std::malloc(ord_bytes));
+    if (n_cells > 0) {
+        h->ckeys_s = static_cast<int64_t*>(std::malloc(ck_bytes));
+        h->codes_s = static_cast<int64_t*>(std::malloc(c1_bytes));
+        h->cstart_s = static_cast<int64_t*>(std::malloc(c1_bytes));
+        h->ccount_s = static_cast<int64_t*>(std::malloc(c1_bytes));
+    }
+    if (!h->pts || !h->corder || (n_cells > 0 && (!h->ckeys_s || !h->codes_s || !h->cstart_s || !h->ccount_s))) {
+        std::free(h->pts);
+        std::free(h->corder);
+        std::free(h->ckeys_s);
+        std::free(h->codes_s);
+        std::free(h->cstart_s);
+        std::free(h->ccount_s);
+        std::free(h);
+        return nullptr;
+    }
+
+    std::memcpy(h->pts, pts, pts_bytes);
+    std::memcpy(h->corder, corder, ord_bytes);
+    if (n_cells > 0) {
+        std::memcpy(h->ckeys_s, ckeys_s, ck_bytes);
+        std::memcpy(h->codes_s, codes_s, c1_bytes);
+        std::memcpy(h->cstart_s, cstart_s, c1_bytes);
+        std::memcpy(h->ccount_s, ccount_s, c1_bytes);
+    }
+    h->dense = build_dense_table(n_pts, s0, s1, s2, h->codes_s, n_cells);
+    h->view = {
+        h->pts,
+        n_pts,
+        cell,
+        lo0,
+        lo1,
+        lo2,
+        s0,
+        s1,
+        s2,
+        h->ckeys_s,
+        h->codes_s,
+        h->cstart_s,
+        h->ccount_s,
+        n_cells,
+        h->corder,
+        h->dense,
+    };
+    return h;
+}
+
+DSFF_API int32_t dsff_grid_nearest_handle(
+    const void* handle,
+    const double* queries,
+    int64_t n_q,
+    int32_t k,
+    double slack,
+    double* out_d,
+    int64_t* out_i,
+    int64_t* out_c,
+    uint8_t* out_slow
+) {
+    if (!handle) return -2;
+    const GridHandle* h = static_cast<const GridHandle*>(handle);
+    return grid_nearest_impl(h->view, queries, n_q, k, slack, out_d, out_i, out_c, out_slow);
+}
+
+DSFF_API void dsff_grid_destroy(void* handle) {
+    if (!handle) return;
+    GridHandle* h = static_cast<GridHandle*>(handle);
+    std::free(h->dense);
+    std::free(h->ccount_s);
+    std::free(h->cstart_s);
+    std::free(h->codes_s);
+    std::free(h->ckeys_s);
+    std::free(h->corder);
+    std::free(h->pts);
+    std::free(h);
+}
+
+// 1. Exact k-nearest on a 3D spatial grid matching damage.core.Grid.nearest_arrays.
+// pts: (n_pts, 3) float64
+// ckeys_s: (n_cells, 3) int64 (in sorted code order)
+// codes_s: (n_cells,) int64 (strictly increasing linear cell codes)
+// cstart_s, ccount_s: (n_cells,) int64 (slices into corder, in sorted code order)
+// corder: (n_pts,) int64
+// queries: (n_q, 3) float64
+// out_d: (n_q * want,) float64; out_i: (n_q * want,) int64; out_c: (n_q,) int64; out_slow: (n_q,) uint8
+DSFF_API int32_t dsff_grid_nearest(
+    const double* pts,
+    int64_t n_pts,
+    double cell,
+    double slack,
+    int64_t lo0,
+    int64_t lo1,
+    int64_t lo2,
+    int64_t s0,
+    int64_t s1,
+    int64_t s2,
+    const int64_t* ckeys_s,
+    const int64_t* codes_s,
+    const int64_t* cstart_s,
+    const int64_t* ccount_s,
+    int64_t n_cells,
+    const int64_t* corder,
+    const double* queries,
+    int64_t n_q,
+    int32_t k,
+    double* out_d,
+    int64_t* out_i,
+    int64_t* out_c,
+    uint8_t* out_slow
+) {
+    if (n_pts <= 0 || n_q <= 0 || k <= 0 || !(std::isfinite(cell) && cell > 0.0)) return -2;
+    const int32_t want = (k < n_pts) ? k : static_cast<int32_t>(n_pts);
+    const int32_t cap = (want + 8 < n_pts) ? (want + 8) : static_cast<int32_t>(n_pts);
+    if (cap > 128) return -2;
+
+    int32_t* dense = build_dense_table(n_pts, s0, s1, s2, codes_s, n_cells);
+    const GridView gv{
+        pts, n_pts, cell, lo0, lo1, lo2, s0, s1, s2, ckeys_s, codes_s, cstart_s, ccount_s, n_cells, corder, dense,
+    };
+    const int32_t rc = grid_nearest_impl(gv, queries, n_q, k, slack, out_d, out_i, out_c, out_slow);
+    std::free(dense);
+    return rc;
 }
 
 // 2. Exact UV1 closest-triangle scoring + Neumaier3 interpolation matching damage.uv.Uv1Field._lookup_group.
