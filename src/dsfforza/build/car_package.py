@@ -149,6 +149,8 @@ def _parse_raw_vehc_specs(
         tag_b, off, ver, nlen, align_log2, reserved, size = ENTRY.unpack_from(mv, HEADER.size + i * ENTRY.size)
         if tag_b != b"VEHC":
             raise ValueError(f"{chnk} is not three VEHC entries")
+        if size < HEADER.size:
+            raise ValueError(f"{chnk}: VEHC {i} is smaller than a CHNK header ({size} bytes)")
         name_end = off + size + nlen
         if nlen > 252 or not 0 <= align_log2 <= 31 or name_end > n_raw:
             return None
@@ -156,6 +158,10 @@ def _parse_raw_vehc_specs(
         # Exact match for vehicle_spool.read_size(entry, size):
         name_pad = (nlen + 3) & ~3
         align = 1 << align_log2
+        if align > vehicle_spool.PLUGIN_READ_BUFFER:
+            raise ValueError(
+                f"{chnk}: VEHC {i} alignment {align:#x} exceeds plugin buffer {vehicle_spool.PLUGIN_READ_BUFFER:#x}"
+            )
         span = (size + name_pad + align - 1) & -align
         peak = max(peak, (span + vehicle_spool.SECTOR - 1) & -vehicle_spool.SECTOR)
         specs.append((tag_b, off, ver, align_log2, reserved, name_raw, size))
@@ -234,6 +240,18 @@ def _make_bytes_fast(
     return old_id, (buf if as_bytearray else bytes(buf))
 
 
+def _check_vehc_entries(chnk: Path, entries: list[Entry]) -> None:
+    """Reject empty or structurally invalid VEHC entries before computing or allocating layout."""
+    for idx, entry in enumerate(entries):
+        if entry.size < HEADER.size:
+            raise ValueError(f"{chnk}: VEHC {idx} is smaller than a CHNK header ({entry.size} bytes)")
+        if not 0 <= entry.align_log2 <= 31 or (1 << entry.align_log2) > vehicle_spool.PLUGIN_READ_BUFFER:
+            raise ValueError(
+                f"{chnk}: VEHC {idx} alignment {1 << entry.align_log2:#x} exceeds plugin buffer "
+                f"{vehicle_spool.PLUGIN_READ_BUFFER:#x}"
+            )
+
+
 def make_bytes(
     chnk: Path,
     new_id: int | None,
@@ -258,6 +276,7 @@ def make_bytes(
             entries = root.entries
             if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
                 raise ValueError(f"{chnk} is not three VEHC entries")
+            _check_vehc_entries(chnk, entries)
             vehc0 = read_chunk(stream, entries[0].offset, depth=2)
             nonr = find(vehc0.entries, "NONR")
             vo3d = find(nonr.children or [], "VO3D")
@@ -267,6 +286,7 @@ def make_bytes(
             entries = root.entries
             if len(entries) != KINDS or any(e.tag != "VEHC" for e in entries):
                 raise ValueError(f"{chnk} is not three VEHC entries")
+            _check_vehc_entries(chnk, entries)
             old_id = car_id(stream, entries[0])
             if old_id != new_id:
                 patch_ids(stream, entries[0], old_id, new_id)

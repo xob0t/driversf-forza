@@ -337,33 +337,42 @@ def _scan_full_nonr_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> tuple[tu
     return tuple(found_ids), needs_rear_hubs, True
 
 
+def _read_depth0_entries(stream: io.BytesIO, offset: int) -> list:
+    try:
+        return read_chunk(stream, offset, depth=0).entries
+    except (ValueError, struct.error):
+        return []
+
+
+def _scan_maco_shaders_ref(
+    stream: io.BytesIO, mv: memoryview, maco_off: int, known: set[bytes], out: set[bytes]
+) -> None:
+    for marc in _read_depth0_entries(stream, maco_off):
+        if marc.tag != "MARC":
+            continue
+        for leaf in _read_depth0_entries(stream, marc.offset):
+            if leaf.tag == "MARH":
+                if leaf.size >= 40 and leaf.offset + 40 <= len(mv):
+                    uid = bytes(mv[leaf.offset + 16 : leaf.offset + 24])
+                    if uid in known:
+                        out.add(uid)
+                break
+
+
 def _scan_vehc_shaders_ref(
     stream: io.BytesIO, mv: memoryview, vehc_off: int, known: set[bytes], out: set[bytes]
 ) -> None:
-    """Reference `read_chunk` fallback for compressed or out-of-bounds nested chunks."""
-    try:
-        top = read_chunk(stream, vehc_off).entries
-    except (ValueError, struct.error):
-        return
-    for entry in top:
-        if entry.tag != "MDXN" or not entry.children:
+    """Exact shallow offset-based `read_chunk(..., depth=0)` fallback matching the original scanner
+    (handles compressed flags and declared-size quirks such as MACO size < HEADER.size)."""
+    for entry in _read_depth0_entries(stream, vehc_off):
+        if entry.tag != "MDXN":
             continue
-        for sub in entry.children:
-            if sub.tag != "DRSP" or not sub.children:
+        for sub in _read_depth0_entries(stream, entry.offset):
+            if sub.tag != "DRSP":
                 continue
-            for res in sub.children:
-                if res.tag != "MACO" or not res.children:
-                    continue
-                for marc in res.children:
-                    if marc.tag != "MARC" or not marc.children:
-                        continue
-                    for leaf in marc.children:
-                        if leaf.tag == "MARH":
-                            if leaf.size >= 40 and leaf.offset + 40 <= len(mv):
-                                uid = bytes(mv[leaf.offset + 16 : leaf.offset + 24])
-                                if uid in known:
-                                    out.add(uid)
-                            break
+            for res in _read_depth0_entries(stream, sub.offset):
+                if res.tag == "MACO":
+                    _scan_maco_shaders_ref(stream, mv, res.offset, known, out)
 
 
 def _scan_full_nonr_ref(stream: io.BytesIO, mv: memoryview, vehc_off: int) -> tuple[tuple[tuple[str, int], ...], bool]:

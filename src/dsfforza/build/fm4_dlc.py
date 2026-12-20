@@ -383,6 +383,7 @@ def _load_pack_ui_disk(
     keys_raw = raw.get("keys")
     if not isinstance(files_raw, dict) or not isinstance(keys_raw, dict):
         return None
+    allowed_paths = {item[0] for item in key}
     files: dict[str, tuple[Path, str, str]] = {}
     for k, v in files_raw.items():
         if (
@@ -392,7 +393,16 @@ def _load_pack_ui_disk(
             or not all(isinstance(part, str) and part for part in v)
         ):
             return None
-        files[k] = (Path(v[0]), v[1], v[2])
+        p = Path(v[0])
+        if not p.is_absolute():
+            return None
+        try:
+            norm = os.path.normcase(str(p.resolve()))
+        except OSError:
+            return None
+        if norm not in allowed_paths:
+            return None
+        files[k] = (p, v[1], v[2])
     keys: dict[str, str] = {}
     for k, v in keys_raw.items():
         if not isinstance(k, str) or not isinstance(v, str):

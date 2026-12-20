@@ -802,6 +802,11 @@ class Manager:
                 self.state["cars"][key] = old
                 self._restore_state_uids(key, old_uids, had_uids=had_uids)
                 self._invalidate_uid_cache(key, reset_index=True)
+            elif op == "reassign":
+                _, key, old_id, _new_id = item
+                if key in self.state["cars"]:
+                    self.state["cars"][key]["id"] = old_id
+                self.state["ids"][key] = old_id
 
     @staticmethod
     def _cleanup_pending_backups(pending: list[tuple]) -> None:
@@ -830,7 +835,10 @@ class Manager:
 
         Always persists manager.json, cars.txt, and packages.lua durably (and flushes any
         pending transactional batch backups before returning). Inside `batch()`, defers
-        expensive GUI generation and traffic refresh until batch exit."""
+        expensive GUI generation and traffic refresh until batch exit. Refused inside
+        `batch(atomic=True)` so an atomic batch cannot commit prematurely."""
+        if self._batch_atomic:
+            raise RuntimeError("explicit save() is not allowed inside an atomic batch")
         enabled = self._flush_batch_state()
         if self.defer_gui:
             self._batch_flushed = True
@@ -861,6 +869,7 @@ class Manager:
           batch (or nested batch savepoint) rolls back all uncommitted changes in reverse order."""
         start_len = len(self._batch_pending)
         prev_atomic = self._batch_atomic
+        prev_dirty = self._dirty
         effective_atomic = atomic or prev_atomic
         if self._batch_depth == 0:
             self._batch_flushed = False
@@ -872,12 +881,12 @@ class Manager:
             yield self
         except BaseException:
             failed = True
-            if effective_atomic and len(self._batch_pending) > start_len:
-                to_undo = self._batch_pending[start_len:]
-                del self._batch_pending[start_len:]
-                self._rollback_pending(to_undo)
-                if self._batch_depth == 1 and not self._batch_flushed:
-                    self._dirty = False
+            if effective_atomic:
+                if len(self._batch_pending) > start_len:
+                    to_undo = self._batch_pending[start_len:]
+                    del self._batch_pending[start_len:]
+                    self._rollback_pending(to_undo)
+                self._dirty = prev_dirty
             raise
         finally:
             self._batch_depth -= 1
@@ -1267,7 +1276,11 @@ class Manager:
             self.state["ids"][key] = old
             raise
         car["id"] = new
-        self.save()
+        if self.defer_gui:
+            self._dirty = True
+            self._batch_pending.append(("reassign", key, old, new))
+        else:
+            self.save()
         self.log(f"{key}: ID {old} -> {new} (another archive has {old}; its save flags stay with {old})")
         return new
 
