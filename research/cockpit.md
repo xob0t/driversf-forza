@@ -818,7 +818,7 @@ and render.
 
 14 vanilla interiors (Volt, LP670, Alfa 8C, Maserati GT, MP4-12C...) use
 `*_Digital_Dials.matxml`. Vertex shader (`Dashboard_Functions.hlsl` line 215,
-GPCH 151/153/163/181...) adds `g_fDigiData[(id - 1) × 4 + comp]` to `v`, where
+GPCH 153/163/181) adds `g_fDigiData[(id - 1) × 4 + comp]` to `v`, where
 `(u, v, id, comp)` is semantic 8 `DashboardInstrument`.
 
 `FUN_00891670` writes into the per-player gauge object (`+0x1C`), copied to the
@@ -1037,12 +1037,45 @@ The speed needle uses it at `0x826addac` and the text formatter at
 convert m/s to mph and km/h. Keep DSF's existing international-mile
 conversion for the resulting speedometer and digits.
 
+FM4 `0x824f494c..4990` maps 0 and 1 to units 0x14 and 0x15 at +0x19c.
+`0x8237a250` reads `0x82e028f0 + 24 * unit + 8`. Initializer
+`0x829a38d0..3998` copies the doubles 2.23690009 and 3.59999990 from
+`0x8215c070` and `0x8215c068` to +0x1e8 and +0x200, respectively.
+
 All 415 cached scenes supply the integer field (306 mph, 109 km/h).
 The previous label search disagrees in 65 scenes, including 22 with
 a bound speed text or meter. It remains a fallback only for a missing or
 invalid field. The FH1 Mercedes S65 AMG has enum 1 and a 360 km/h scale.
 The same port changes from 51 to 82 degrees per 80 mph and from a p605
 limit of 360 to 223.7 mph. The CL65 and Range Rover have enum 0.
+
+### RPM text (#506, confirmed-static)
+
+FH1 binds TEXT_TACH (0x1bb29c) at `0x826a5bc0` (+0x1d1 flag, +0x1d4
+target) and LIST_TACH_UNIT (0xb664b0) at `0x826a6058..606c` (+0x1e0).
+`0x826a6678..66b4` selects minimum one digit in r6 and precision in r7
+(three decimals for unit 1, zero otherwise). `0x82cadfe8` calls
+`0x82cad210`, which stores them at +0x1c and +0x20.
+`0x826ae164..e1b4` scales RPM by 0.001 (0x82000c50) only for unit 1,
+then calls `0x82cae140` → `0x82cae2e0` → `0x82cab650`. At zero precision
+`0x82cab688..b690` adds ±0.5 (doubles at 0x82000e80 and 0x82000f08)
+and truncates with fctiwz before integer formatting at `0x82cab4b0`.
+
+FM4 binds the text at `0x824f4620..4638` (+0x1c9 and +0x1cc) and the
+unit at `0x824f4a94..4aa8` (+0x1d8). `0x824f5198..51d4` passes the
+same digit count and precision to `0x829a9c58` → `0x829a91e0`.
+`0x823690a0..90e0` scales only unit 1 (0x82000f7c) before calling
+`0x822d08e0` → `0x822d0a80` → `0x822cfd98`. The same fadd/fctiwz
+pair at `0x822cfdd0..fdd8` uses doubles at 0x82046278 and 0x82001358,
+then `0x822cff20` emits the digits. Positive half RPM rounds up.
+
+All 47 bindings use typed integer zero (0x8e) and one common advance
+for the ten digits. Of these, 46 align right (halign 2). All 44 emitted
+strips are in that group (`out/align.log`). Five is the DSF strip
+capacity. With tabular advances and right alignment, blank leading cells
+leave the other glyphs in their source positions. Guard both properties
+and the unit before emitting. The centred Audi #3 R18 TDI, Audi #2 R15
+without a redline and McLaren #59 without a usable viewport had no strips.
 
 ### Live Anark display tracks (#506, confirmed-static)
 
@@ -1053,7 +1086,12 @@ and a constant 1. The replacement colour program `FORZA_Dashboard`
 ordinary digital UV offsets. A negative short4.w stores
 `-(1 + first + 128 * last)` for the span of intersecting layers. In those
 vertices TEXCOORD.xy samples the static scene and .zw holds presentation
-coordinates. The partition clips pieces against actual UV triangles,
+coordinates relative to (640, 360). The VS adds the origin back. Over the
+1280×720 presentation the largest half-float step is then 0.5 pixel on
+x and 0.25 on y, including positions above x=1024. When a digit cell
+intersects a layer, w is `-(16385 + 128 * channel + layer_count - 1)`,
+outside the 1..16384 span codes. The VS applies its digit offset and
+passes all layers to the pixel bounds test. The partition clips pieces against actual UV triangles,
 including slivers whose centres are outside. Overlapping light halos share
 one surface. Their boxes select the layers composited in source order.
 
@@ -1061,7 +1099,10 @@ The hook after `FUN_008919A0` supplies inputs in the unused portion of the
 28-float array copied at `0x0087AA7F`. Four RPM digits use id 4, the fifth
 uses 5.y, and 5.x stays zero for static artwork. Two strips of eleven
 cells share a column, so the pitch is `floor(256/11) / 512 = 23/512`.
-Id 5.w is the first needle input times 5000. Id 5.z is elapsed milliseconds
+Id 5.w is the first needle input times 5000. Both digits and tracks see
+RPM clamped to p40..p42 by DSF. The preview accepts p40 as its floor
+(zero for standalone scenes). On the Lotus even an engine speed of 8,973.5
+reaches only 7,250 / 8,000 of the tach slide. Id 5.z is elapsed milliseconds
 since that player's bar value first exceeded 0.45, reset on leaving FLASH,
 vehicle change or loss of vehicle. The threshold follows from id 1.x =
 0.5 × RPM / p42 and the Forza 0.9 rule above. The shader uses RPM / TACH_MAX
@@ -1084,11 +1125,23 @@ Constant channels stay constant. With fixed alpha the source composite
 is affine in each changing colour, so the two fully composited endpoints
 retain the static foreground over the ticks. Reject overlapping or incomplete
 supports. FH1 Ferrari 599XX has 46 such ticks (37 white, nine red) over
-6500 ms. FXX and MC12 Corsa have 54 each. The shader interpolates sampled
-linear colours. Exact equivalence to Anark's blending space is unproven.
+6500 ms. FXX and MC12 Corsa have 54 each.
 
-The compiled shader uses 26 VS instruction slots and 339 PS slots
-(36 texture, 303 arithmetic, Shader Model 3). The VS uses c0..27 for
+For opacity tracks, each model M stores the result of drawing all later
+static elements over its colour. The base already includes those draws.
+For static foreground F, `F(C) = premultipliedRGB + (1 - alpha) * C`.
+Thus `mix(F(B), F(M), t) = F(mix(B, M, t))` for background B and
+model opacity times coverage t. In painter order this also holds for
+successive live layers. Before resizing, premultiply by coverage. Encode
+that product as sRGB so the sampler returns covered numeric RGB after
+decode and filtering. Blend into the recovered Canvas RGB, then convert
+the result back to DSF linear colour once. A half-covered white edge
+on black contributes half white before grading. Multiplying by coverage
+again after filtering would give a quarter. The choice of Canvas RGB
+remains marked `TODO(fit, #506)` pending the source blend trace (#813).
+
+The compiled shader uses 39 VS instruction slots and 365 PS slots
+(36 texture, 329 arithmetic, Shader Model 3). The VS uses c0..27 for
 the 28 digital values. Both matrices follow those constants. The dynamic
 loop runs only on marked polygons and covers the overlapping model range.
 The packaged interior declares `archive.dash_shaders_v1` for this GPCH.
@@ -1122,6 +1175,14 @@ do not establish the transfer into the Forza render target or a gain to
 apply before DSF's exposure and grading. DSF retains its own unlit sRGB
 sampler rule above.
 
+The race DigitalGaugeTexture allocations in FH1 `0x824cc458..c47c` and
+FM4 `0x823cb73c..b75c` both set r4=512, r5=288 and r6=0x18280186
+(low six bits 6, Xenos 8_8_8_8). FH1 `0x82c38828` stores the format at
+descriptor +0x28 at `0x82c38878`. The allocation leaves the EDRAM blend
+and resolve into the sampled texture undecided (#813). For 30% white
+over black, numeric Canvas blending gives about 77/255 before display
+grading. Blending after sRGB decode would give about 149/255 encoded.
+
 ### Checking the live dashboard (#506)
 
 **Scene survey.** On 415 cached FH1/FM4 scenes, the plan builder emitted
@@ -1138,6 +1199,17 @@ partial-cell changes, seven outside the 136. The survey used
 `out/study`, `out/recheck` and `out/clipstudy`. The Ferrari 599XX
 gear picture remains at R even for a third-gear input (#807).
 
+**Partition audit.** Rerunning all 116 shader candidates (`out/ovfinal`)
+found 50 digit/layer rectangle intersections in 28 scenes. In 26 scenes
+at least one layer had nonzero coverage inside the cell. All 28 emitted
+the combined offset and layer code, with at most ten layers in a scene
+using that code. No layer rectangle intersected a sampled bar run or
+segment box. All 50 intersections were with FM4 gear cells. Intersecting
+the union of gear glyph masks with layer alpha found 36 nonempty pairs
+on those 26 cars (maximum alpha 10/255). The source draw list puts the
+lights after the gear in every case (`out/order.log`, `out/order2.py`).
+The mixed path therefore composites lights over the selected gear cell.
+
 **Packaged controls.** The eight-car comparison used the same spool limits
 on both sides (`out/before`, `out/checked`). The four cars using the new GPCH
 each had two colour passes and a single sRGB BC3 mip. Reading the alpha
@@ -1148,7 +1220,15 @@ times survived and the worst normalized value error was 0.00000763
 (`out/unpack.log`). This checks storage and CPU evaluation of the decoded
 keys. It does not measure GPU arithmetic roundoff.
 
-**Confirmed-runtime.** VM1 runs `vm1-20261220-022045` and
+The revised shader on the 4 MiB default was checked against d6a587ad
+(`out/review-before`, `out/review-after`). All seven packages passed.
+The four using FORZA_Dashboard (599XX, Sesto Elemento, R8 LMS and Evora)
+require both `archive.vehicle_buffer_v1` and `archive.dash_shaders_v1`.
+Removing either requirement failed validation independently. From those
+packages, 222 control records gave 2,300 checks with the same maximum
+error and exact key times (`out/revcheck.log`).
+
+**Original runtime check, before the blend revision.** VM1 runs `vm1-20261220-022045` and
 `vm1-20261220-022405` tested the old and live archives with the same ASI.
 The four probed vehicle chunks in `out/live` match `out/checked` byte for
 byte. Lotus `observe-03` changes from a dark tach and lamp to both banks
@@ -1162,7 +1242,19 @@ and `observe-15-b3` in the live run show the needle at the 100 km/h tick
 on the first speed hold (62 mph = 99.78 km/h, `Driver.log` id 5 ticks
 2..10). The baseline camera cut away, so there is no paired measurement.
 The separate 599XX colour ramps and compact RPM text strips were checked
-offline only.
+offline only in that round.
+
+**Revised shader (confirmed-runtime).** VM1 `vm1-20261220-042334`
+(d6a587ad) and `vm1-20261220-042558` (5e5e980d) used the same ASI with
+the matched 4 MiB builds. Both completed without a crash. At 04:27:13.761
+Lotus `observe-03` records a 180 mph hold, with 8,973.5 RPM at 04:27:13.772
+and p42=7,250. Both tach banks light. In the three live captures the
+mean RGB of x=802..810, y=623..627 was 227.7, 150.0 and 69.0. These
+are graded DSF captures and cannot identify the Xenos blend mode.
+Sesto Elemento `observe-07` shows the RPM field and bar ticks absent
+in the baseline (9,617.1 RPM at 04:27:30.951, p42=8,500). The ticks
+alias at cockpit distance and the text is too small to verify each
+digit visually. R8 LMS `observe-11` shows the green, amber and red lamps.
 
 **Open under #506.** Mixed transform, sliding texture and rotating cover
 tracks still take the sampled fallback. Its 40 steps, morphology, detail

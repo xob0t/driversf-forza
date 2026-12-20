@@ -4,7 +4,7 @@
 // Vanilla (Driver.exe 1.04, confirmed-static): the vehicle manager's frame update
 // (FUN_00888F30) calls FUN_008919A0 at 0x00888FE6 with ECX = the gauge input array,
 // one 0x98-byte object per player ([[[0xFE7228]+0x78C]+4] + 0x2251C). Per object:
-// +0x00 the seven needle inputs (id 1 rpm / 5000, id 2 clamp(mph, p606, p605) x
+// +0x00 the seven needle inputs (id 1 clamp(rpm, p40, p42) / 5000, id 2 clamp(mph, p606, p605) x
 // 0.0125), +0x1C g_fDigiData (7 x vec4: the v offsets of the digital dials'
 // vertices), +0x8C the vehicle. The game writes g_fDigiData ids 1 (rpm bar), 2 (mph
 // digits), 6 and 7 (gear); ids 3..5 are never written.
@@ -66,7 +66,7 @@ static void write_dash(uint8_t* object, FlashClock& clock, LONGLONG now, LONGLON
     if (kmh_enabled && mph >= 0.0f && mph <= 2000.0f)
         write_digits(data + 4 * (kKmhId - 1), (int)(mph * kKmhPerMph + 0.5f), kDigitPitch);
 
-    // FUN_00891670: needle id 1 is rpm / 5000. Leave id 5.x (static) untouched.
+    // FUN_00891670: needle id 1 is clamped rpm / 5000. Leave id 5.x (static) untouched.
     float rpm = *(float*)object * 5000.0f;
     if (!(rpm >= 0.0f && rpm < 100000.0f)) rpm = 0;
     int value = (int)(rpm + 0.5f);

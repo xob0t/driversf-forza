@@ -16,7 +16,7 @@ when `-Asi` is given. Evidence tags as in `dngvehicles.md`.
 | `hud` | HUD/Shift/garage-shop maker badge and model plate: one-byte glyph codes → 16-bit (`ManufacturerGlyph`/`ModelGlyph`); garage card emblem: Forza logo instead of the SF disc (`GarageEmblem`) | [HUD badges and plates](#hud-badges-and-plates) |
 | `lua` | the game's Lua heap: one fixed 10 MB block → overflows into a private heap when full; built-in `UserLuaScripts\bootstrap.lua` bootstrapper + `Driver.log` `print()` logger (no DriverNGHook or VC++ x86 required; stands down if DriverNGHook is present) | [Lua heap](#lua-heap), [Lua bootstrapper](#lua-bootstrapper) |
 | `hands` | the cockpit arms grip DSF's 0.177 m circle → each ported car's rim (VO3D p95/p87), arm through a two-bone IK | [Hands on the rim](#hands-on-the-rim) |
-| `dash` | digital dashboards: km/h digits for converted Forza displays (the game only fills mph digits) | [Digital dashboards](#digital-dashboards) |
+| `dash` | km/h and RPM digits, tachometer input and shift-light clock on digital dashboards | [Digital dashboards](#digital-dashboards) |
 | `render` | a frame's draw queue (16384 draws): a draw past the limit is dropped instead of ending the game on an `INT3` | [Draw queue](#draw-queue) |
 
 Every module checks the original bytes of each site before patching and
@@ -969,7 +969,7 @@ array. That array is one 0x98-byte object per player, at
 
 | Offset | Holds |
 | --- | --- |
-| +0x00 | the seven needle inputs: id 1 is rpm / 5000, id 2 is clamp(mph, p606, p605) x 0.0125 |
+| +0x00 | the seven needle inputs: id 1 is clamp(rpm, p40, p42) / 5000, id 2 is clamp(mph, p606, p605) x 0.0125 |
 | +0x1C | `g_fDigiData`, 7 x vec4 |
 | +0x8C | the vehicle |
 
@@ -983,14 +983,30 @@ It never writes ids 3 to 5. A copy taken when the frame's draw lists are built
 (`FUN_0087A8E0`, `mov ecx,0x1C; rep movsd` at 0x0087AA7F) goes to the digital-dials vertex
 shader. The shader adds `g_fDigiData[(id - 1) x 4 + comp]` to each vertex's v.
 
-**Patch.** `patch_call` at 0x00888FE6 calls the original first. Then, for each
-player with a vehicle, it writes km/h digits into id 3, comps 0..3, in the
-game's own encoding. The speed is the clamped one the game just wrote for the
-speedometer needle (id 2's input / 0.0125 x 1.609344). Scenes that label their
-speed in km/h put their digits on id 3, so without the module those digits stay
-blank. `[dash] kmh=0` turns it off.
+**Stock materials (confirmed-static).** In vanilla `dngvehicles.sp`, 147
+kind-1 interiors have DashboardInstrument vertices. Follow each MODL
+submodel to its SBBH +8 MACO, then each MARH +16 GPCI to the vertex
+shader (`tools/re/gpch.py`, `shaders()`). Check the constants on that
+stage because the effect as a whole can name both arrays. The 14 digital
+interiors use only ids 1, 2, 6 and 7. Only Dodge_Challenger_RT_1970 (172,
+root entry 160) and Tanner (62, root 421) use id 3. Each has 180 such
+vertices at stride 20 on submodel 16, LOD 64. Both use GPCH 151
+(`g_InstrumentTransforms`, no `g_fDigiData`) and depth 157. Neither reads
+the km/h digits. No stock instrument vertices select id 4 or 5.
 
-Offline (`build.ps1 -Test`): the call site checks and patches.
+**Patch.** `patch_call` at 0x00888FE6 calls the original first. For each
+player with a vehicle the module uses the gauge inputs from that update.
+
+| Digital channel | Input |
+| --- | --- |
+| 3.xyzw | Needle 2 / 0.0125 × 1.609344 rounded to km/h, same encoding as id 2. `[dash] kmh=0` disables only this write. |
+| 4.xyzw and 5.y | Units through ten-thousands of rounded RPM, blank leading cells. Two strips per 512-texel column give a pitch of 23/512. |
+| 5.x | Untouched zero for static artwork. |
+| 5.z | Elapsed milliseconds from QueryPerformanceCounter, starting when id 1.x exceeds 0.45. Reset on falling to or below the threshold, vehicle change or loss of vehicle. Each player has a separate clock. |
+| 5.w | Needle 1 × 5000, already clamped to p40..p42 by `FUN_00891670`. |
+
+Offline `build.ps1 -Test` checks the call site, both players' clocks,
+threshold equality, resets, digit pitches, leading blanks and the static slot.
 
 
 ## Rear wheel uprights
