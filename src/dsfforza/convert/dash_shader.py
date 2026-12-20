@@ -31,6 +31,9 @@ struct VS_OUT {
     float4 pos : POSITION;
     float4 uv : TEXCOORD0;
     float4 track : TEXCOORD1;
+#if @SIZE@ == 2048
+    float4 bounds : TEXCOORD2;
+#endif
     float2 depth : TEXCOORD15;
 };
 
@@ -50,6 +53,19 @@ VS_OUT mainVS(float4 pos : POSITION, float4 digi : TEXCOORD0) {
     if (pair >= 0) code = 1 + 128 * (pair - 128 * digit);
     if (pos.w < 0) o.uv.zw += float2(640,360); // half of the 1280x720 Anark presentation
     o.track = float4(code, g_fDigiData[0] / 0.45, g_fDigiData[18], g_fDigiData[19]);
+#if @SIZE@ == 2048
+    // Positive w below 4096 is the atlas cell width. Static channel
+    // 16 carries height, speed and tach carry the column's left edge.
+    float edge = frac(digi.w);
+    float width = pos.w / @SIZE@;
+    float pitch = digi.z >= 4 ? 23.0/512 : 23.0/256;
+    float start = digi.z == 4 ? 0.5 * fmod(floor(digi.w), 2) : 0;
+    float row = start + (o.uv.y - digi.y);
+    // CELL_MARGIN on each side, then clamp to texel centres.
+    o.bounds = digi.z == 5 && digi.w < 1 ? float4(0,0,width,edge == 0 ? 1 : edge)
+        : float4(edge,row,edge+width,row+pitch) + float4(2,2,-2,-2)/@SIZE@;
+    o.bounds += float4(0.5,0.5,-0.5,-0.5)/@SIZE@;
+#endif
     return o;
 }
 
@@ -102,6 +118,24 @@ float3 displayRGB(float3 v) {
 
 float4 mainPS(VS_OUT i) : COLOR0 {
     float3 rgb = tex2D(g_samDiffuseMap, i.uv.xy).rgb;
+#if @SIZE@ == 2048
+    // Take derivatives before divergent flow. A 4x4 midpoint quadrature
+    // integrates the screen pixel in linear light, within this cell only.
+    float4 dx = ddx(i.uv), dy = ddy(i.uv);
+    [branch] if (i.track.x < 0 && i.track.x > -@SIZE@-0.5
+            && max(dot(dx.xy,dx.xy), dot(dy.xy,dy.xy)) > 1.0/(@SIZE@*@SIZE@)) {
+        rgb = 0;
+        [loop] for (int s = 0; s < 16; ++s) {
+            float2 d = float2(frac(s*0.25),floor(s*0.25)*0.25) - 0.375;
+            float2 uv = clamp(i.uv.xy + dx.xy*d.x + dy.xy*d.y, i.bounds.xy, i.bounds.zw);
+            rgb += tex2Dlod(g_samDiffuseMap,float4(uv,0,0)).rgb / 16;
+        }
+    }
+    float3 base = rgb;
+    float coverage = 1;
+    // Equivalent axis-aligned pixel with the same per-axis variance.
+    float2 extent = sqrt(dx.zw*dx.zw + dy.zw*dy.zw);
+#endif
     [branch] if (i.track.x > 0) {
         rgb = sceneRGB(rgb);
         float last = floor((i.track.x - 0.5) / 128);
@@ -112,7 +146,20 @@ float4 mainPS(VS_OUT i) : COLOR0 {
             float2 lo = float2(word(a,52), word(a,56));
             float2 hi = float2(word(a,54), word(a,58));
             float2 st = (i.uv.zw-lo)/(hi-lo);
-            [branch] if (all(st >= 0) && all(st < 1)) {
+            bool hit = all(st >= 0) && all(st < 1);
+#if @SIZE@ == 2048
+            // Only a single isolated model with a guard can take this path.
+            // Integrate the clipped rectangle, fetch at its centroid.
+            [branch] if (last-first < 0.5 && field(a,60) > 0 && all(extent > 0)) {
+                float2 l = max(lo,i.uv.zw - extent*0.5);
+                float2 h = min(hi,i.uv.zw + extent*0.5);
+                float2 fraction = saturate((h-l)/extent);
+                coverage = fraction.x*fraction.y;
+                st = ((l+h)*0.5-lo)/(hi-lo);
+                hit = coverage > 0;
+            }
+#endif
+            [branch] if (hit) {
                 float2 uv0 = float2(word(a,116), word(a,120));
                 float2 uv1 = float2(word(a,118), word(a,122));
                 float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/@SIZE@,0,0));
@@ -121,6 +168,9 @@ float4 mainPS(VS_OUT i) : COLOR0 {
             }
         }
         rgb = displayRGB(saturate(rgb));
+#if @SIZE@ == 2048
+        rgb = lerp(base,rgb,coverage);
+#endif
     }
     return float4(rgb, 1 - i.depth.x / i.depth.y);
 }

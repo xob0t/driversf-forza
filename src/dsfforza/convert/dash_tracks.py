@@ -177,6 +177,28 @@ def _filtered_tile(image, size):
     return rgba
 
 
+def _guard_boxes(boxes, tracks, digits):
+    """Give separated tach layers a raster footprint outside the source box.
+
+    Half the nearest L-infinity gap on every side keeps these partitions
+    disjoint, including diagonally separated neighbours. A digit is already
+    an opaque partition. Leave touching and overlapping layers to the exact
+    painter-order path. Never enlarge a model's stored artwork or UV bounds.
+    """
+    obstacles = [box for box, _ in boxes] + [d[:4] for d in digits]
+    for i, (box, index) in enumerate(boxes):
+        x0, x1, y0, y1 = box
+        if not tracks[index].tach_max:
+            yield box
+            continue
+        gap = min(
+            (max(l - x1, x0 - r, t - y1, y0 - b) for j, (l, r, t, b) in enumerate(obstacles) if j != i),
+            default=0,
+        )
+        pad = max(0, gap) / 2
+        yield x0 - pad, x1 + pad, y0 - pad, y1 + pad
+
+
 @dataclass
 class Layers:
     meters: set = field(default_factory=set)
@@ -217,7 +239,7 @@ class Layers:
                 return scale, tiles
         raise ValueError("dashboard layers exceed the digital atlas")
 
-    def encode(self, plan, tiles, digs):
+    def encode(self, plan, tiles, digs, *, coverage=False):
         from PIL import Image
 
         if not self.boxes:
@@ -225,6 +247,7 @@ class Layers:
         if len(self.boxes) > ROW:
             raise ValueError("dashboard layer index exceeds seven bits")
         alpha = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4)[:, :, 3]
+        guards = list(_guard_boxes(self.boxes, self.tracks, digs)) if coverage else []
         for i, (box, index) in enumerate(self.boxes):
             x0, x1, y0, y1 = box
             a, b, c, d = tiles[i]
@@ -233,6 +256,11 @@ class Layers:
             data = bytearray(self.tracks[index].pack())
             struct.pack_into("<4H", data, 52, *box)
             struct.pack_into("<4H", data, HALF + 52, *tiles[i])
+            raster = guards[i] if coverage else box
+            # Byte 60 is padding between the presentation box and TACH_MAX.
+            # Old packages and overlapping layers retain centre sampling.
+            if raster != box:
+                data[60] = 255
             # Each 2x4 half of a BC3 block is a single byte. The encoder
             # retains min/max verbatim. Sample between its two centre texels.
             xx, yy = (i % 2) * 256, (i // 2) * BLOCK
@@ -243,7 +271,7 @@ class Layers:
                 j for j, ((u0, u1, v0, v1), _) in enumerate(self.boxes) if u0 < x1 and u1 > x0 and v0 < y1 and v1 > y0
             ]
             code = 1 + min(overlaps) + ROW * max(overlaps)
-            digs.append((*box, (x0, y0, x1, y1), (-code, 0)))
+            digs.append((*raster, (x0, y0, x1, y1), (-code, 0)))
         plan.tracks = self.tracks
         plan.layers = [(box, tiles[i], index) for i, (box, index) in enumerate(self.boxes)]
 

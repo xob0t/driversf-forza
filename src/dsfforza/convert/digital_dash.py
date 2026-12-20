@@ -95,6 +95,7 @@ class DigitalPlan:
     patches: list = field(default_factory=list)  # the DisplayPatches it is drawn on
     tracks: list = field(default_factory=list)
     layers: list = field(default_factory=list)
+    filter_cells: dict = field(default_factory=dict)
 
     def blit(self, x: int, y: int, image) -> None:
         """Paste an RGBA PIL image at texel (x, y) (top left)."""
@@ -239,8 +240,15 @@ def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tupl
             w_col[off:end] = marker
             uv4[off:end] = q.uvs
         else:
-            w_col[off:end] = 4096
+            # Positive short4.w is unused by Volt. For bounded HD fetches
+            # store the width there and one normalised boundary in the
+            # fractional part of comp. Truncation still selects the same
+            # DigiData channel. Columns are BC3-aligned (4/2048 is exact
+            # even at half-float comp 3), artwork height is on comp 0.
+            width, edge = plan.filter_cells.get(q.slot, (4096, 0))
+            w_col[off:end] = width
             g0, g1 = float(q.slot[0]), float(q.slot[1])
+            g1 += edge / plan.width
             for idx_u, uv in enumerate(q.uvs):
                 row = off + idx_u
                 uv4[row, 0] = uv[0]
@@ -2564,6 +2572,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
     # Digit and gear cells: cell 0 at the top (blank: the artwork), the engine adds the
     # offset. Each slot has its own column: the artwork under it differs.
     digs: list = []  # (x0, x1, y0, y1, uvbox, slot)
+    digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
     shown_x = {kind: _shown_spans(slots) for kind, _, _, slots in columns}
     for kind, j, cx, cw, start in cols:
         _, cells, cell, slots = next(c for c in columns if c[0] == kind)
@@ -2607,7 +2616,6 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
             u0 + (u1 - u0) * (b - x0) / (x1 - x0),
             v1,
         )
-        digits = KMH_DIGITS if units == "kmh" else SPEED_DIGITS
         slot = {"speed": digits, "tach": TACH_DIGITS, "gear": [GEAR]}[kind][j]
         rr = (ux0 + a / SCALE, ux0 + b / SCALE, uy0 + row0 / SCALE, uy0 + row1 / SCALE)
         digs.append((*rr, uvbox, slot))
@@ -2657,7 +2665,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
         report["bar_edge_pieces"] = len(edges) - len(segments)
         report["bar_cell_mm"] = round(cell_px * size * 1000, 2)
     if layers.boxes:
-        layers.encode(plan, tiles, digs)
+        layers.encode(plan, tiles, digs, coverage=hd_dash and not (seg_cuts or run_rows))
         report["live_layers"] = len(plan.layers)
         report["live_tracks"] = len(plan.tracks)
         report["live_meters"] = sorted(layers.meters)
@@ -2668,6 +2676,15 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
     for kind, slots in (("speed", SPEED_DIGITS + KMH_DIGITS), ("tach", TACH_DIGITS), ("gear", [GEAR])):
         if count := len(drawn.intersection(slots)):
             report[kind] = count
+    if hd_dash and (plan.tracks or report.get("tach")):
+        # Only FORZA_Dashboard2K reads these bounds. Static artwork starts
+        # at (0,0), with zero encoding the full height. Integer-pitch strips
+        # start at cx and derive their row from the live offset in the VS.
+        plan.filter_cells[STATIC] = (bw, bh % H)
+        for kind, j, cx, cw, _ in cols:
+            if kind in ("speed", "tach"):
+                slot = TACH_DIGITS[j] if kind == "tach" else digits[j]
+                plan.filter_cells[slot] = (cw, cx)
     # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
     # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
     big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
@@ -2707,12 +2724,51 @@ def _sample(tex, u, v):
     return top * (1 - fy) + bottom * fy
 
 
-def _live_rgb(plan, slot, tex, texel, rx, ry, weights):
+def _cell_sample(plan, tex, slot, off, u, v, gradients):
+    """Mirror Dashboard2K's screen-space box filter and VS strip bounds."""
+    if slot not in plan.filter_cells or np.max(np.sum(gradients**2, axis=1)) <= 1:
+        return _sample(tex, u, v)
+    width, edge = plan.filter_cells[slot]
+    if slot == STATIC:
+        left, top, right, bottom = 0, 0, width, edge or plan.height
+    else:
+        tach = slot in TACH_DIGITS
+        start = plan.height // 2 if tach and TACH_DIGITS.index(slot) % 2 else 0
+        pitch = (TACH_PITCH if tach else DIGIT_PITCH) * plan.height
+        row = start + off * plan.height
+        left, right = edge + CELL_MARGIN, edge + width - CELL_MARGIN
+        top, bottom = row + CELL_MARGIN, row + pitch - CELL_MARGIN
+    total = np.zeros((*u.shape, 4))
+    for x, y in itertools.product((np.arange(4) + 0.5) / 4 - 0.5, repeat=2):
+        du, dv = x * gradients[0] + y * gradients[1]
+        total += _sample(tex, np.clip(u + du, left + 0.5, right - 0.5), np.clip(v + dv, top + 0.5, bottom - 0.5))
+    return total / 16
+
+
+def _axis_coverage(centre, width, lo, hi):
+    left = np.maximum(centre - width / 2, lo)
+    right = np.minimum(centre + width / 2, hi)
+    return (left + right) / 2, np.clip((right - left) / width, 0, 1)
+
+
+def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
     from dsfforza.convert import dash_tracks
     from dsfforza.convert import forza_materials as fm
 
     rgb = fm.linear_to_srgb(texel[..., :3])
     last, first = divmod(-slot[0] - 1, dash_tracks.ROW)
+    area = None
+    if (
+        first == last
+        and plan.width == dash_shader.HD_SIZE
+        and min(extent) > 0
+        # First of the four identical taps for Dashboard2K's field(a,60).
+        and tex[first // 2 * 4 + 1, first % 2 * 256 + 2 * 60, 3] > 0
+    ):
+        (left, right, top, bottom), _, _ = plan.layers[first]
+        rx, fx = _axis_coverage(rx, extent[0], left, right)
+        ry, fy = _axis_coverage(ry, extent[1], top, bottom)
+        area = (fx * fy)[..., None]
     for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers[first : last + 1]:
         hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
         if not hit.any():
@@ -2722,7 +2778,10 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights):
         colour = _sample(tex, u, v)
         a = colour[:, 3:4]
         rgb[hit] += weights[index] * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
-    texel[..., :3] = fm.srgb_to_linear(np.clip(rgb, 0, 1))
+    linear = fm.srgb_to_linear(np.clip(rgb, 0, 1))
+    if area is not None:
+        linear = texel[..., :3] + area * (linear - texel[..., :3])
+    texel[..., :3] = linear
 
 
 def preview(
@@ -2777,15 +2836,23 @@ def preview(
             l2 = ((cy - ay) * (X - cx) + (ax - cx) * (Y - cy)) / d
             l3 = 1 - l1 - l2
             m = (l1 >= 0) & (l2 >= 0) & (l3 >= 0)
+            if not m.any():
+                continue
+            l1, l2, l3 = l1[m], l2[m], l3[m]
+            # Screen derivatives of the barycentric UV interpolant.
+            grad = np.array([[by - cy, cy - ay], [cx - bx, ax - cx]]) @ (uvs[list(tri[:2])] - uvs[tri[2]]) / d
             U = l1 * uvs[tri[0]][0] + l2 * uvs[tri[1]][0] + l3 * uvs[tri[2]][0]
             V = l1 * uvs[tri[0]][1] + l2 * uvs[tri[1]][1] + l3 * uvs[tri[2]][1] + off
-            texel = _sample(tex, U * plan.width, V * plan.height)
+            gradients = grad[:, :2] * [plan.width, plan.height]
+            cell = q.slot if uvs.shape[1] == 2 else None
+            texel = _cell_sample(plan, tex, cell, off, U * plan.width, V * plan.height, gradients)
             if uvs.shape[1] == 4:
                 scene = [l1 * uvs[tri[0], k] + l2 * uvs[tri[1], k] + l3 * uvs[tri[2], k] for k in (2, 3)]
                 span = q.slot if q.slot[0] < 0 else (-(1 + 128 * (len(plan.layers) - 1)), 0)
-                _live_rgb(plan, span, tex, texel, scene[0] + RT_W / 2, scene[1] + RT_H / 2, weights)
+                extent = np.linalg.norm(grad[:, 2:], axis=0)
+                _live_rgb(plan, span, tex, texel, scene[0] + RT_W / 2, scene[1] + RT_H / 2, weights, extent)
             region = out[by0:by1, bx0:bx1]
-            region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3][m])).astype(np.uint8)
+            region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3])).astype(np.uint8)
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)
         value = min(rpm, redline) if n["family"] == "tach" else mph
         deg = n["per_unit"] * value * (1 if n["reverse"] else -1)  # y down: negative is clockwise
