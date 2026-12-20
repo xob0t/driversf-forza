@@ -263,6 +263,50 @@ The RT12 (243) also has a role-124 part but no track. Transform and
 damage indices are independent of this range (vertex semantic 9,
 `damage.md`).
 
+Only six donors animate role 124. The others have different tracks.
+
+| Vanilla IDs | Animated roles | Descriptor kinds | Ports in the 721-car build |
+| --- | --- | --- | ---: |
+| 139, 279, 240, 242 | 124 | 1 | 8, 7, 15, 1 |
+| 225 | 0, 0, 124 | 0 and 1 each | 6 |
+| 226 | 124 | 0 and 1 | 9 |
+| 224 | 0 | 0 | 7 |
+| 160, 202 | 0 | 3 | 5, 1 |
+| 287, 302, 188 | 0 | 4 | 0 |
+| 289 | 5 | 2 | 0 |
+
+**Source and binding (#818).** A Forza `winga` is an upgrade section.
+On the FH1 Rt 12 R it includes the lid, both uprights and the high stop
+lamp (22 of 3,651 triangles at LOD 1). The majority vote assigns all of
+it to role 124. Keep that damage part, its hinge and its crush field.
+Use the vanilla empty range for its animation if CarAttribs.xml contains
+no in-race wing track. The source may omit the Animations element (FM4
+962C), leave it empty (Rt 12 R) or animate another part (F40 headlights).
+Missing or unparseable XML leaves the donor alone.
+
+Of 46 ports on those six donors, 13 declare an Animation or animation
+with `inrace="true"` or `"1"` and a wing rootbone (`wing`, `wing_root_LOD0`,
+`root_winga_LOD0`). All 13 source ZIPs include CarAnimationEvents.xml,
+car_skeleton_lod05.gr2 and car_animations_lod05.gr2. The F40 is the only
+other one with these files. The rule uses the source for articulation
+only. DSF still supplies the trigger and motion. Of the 33 fixed bindings,
+21 have no drawn triangles on that record, eight use it at LOD 1 (two
+plates only), and four use it only in lower detail. Nine of the 13
+articulated cars use the record at some LOD, seven at LOD 1. See #823 for
+the existing gaps in their assignments.
+
+**Confirmed-runtime.** In paired VM runs `vm1-20261220-161918` and
+`vm1-20261220-162255`, the same copies of the installed build's car
+chunks differed only in those record ranges. With the rear camera
+following at 0, 120 and 0 mph (shots 02–04, measured 53.64 m/s in 03),
+the Rt 12 R's lid rose and returned before the change and stayed seated
+afterwards. Full visual damage, forced opening and removal still ran
+(05–07). Vanilla 240 deployed its blade and 243 stayed fixed. The Rt 12 S
+stayed fixed in chase view in both runs (its 2,303 triangles use slot 0
+there, but LODs 3 and 4 use the spoiler). The Audi R8 and Boxster S
+still deployed. These are observations at the two speeds, not a
+measurement of the switch point.
+
 ### Chassis variants (confirmed-static; the symptom confirmed-runtime)
 
 39 vanilla vehicles have more than one chassis record (type 5): roles 257,
