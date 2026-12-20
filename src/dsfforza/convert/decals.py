@@ -183,7 +183,11 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
             _REPEAT_PACK_CACHE[cache_key] = _REPEAT_PACK_CACHE.pop(cache_key)
             return _REPEAT_PACK_CACHE[cache_key]
     h, w = image.shape[:2]
-    uv = np.concatenate([r.uv[r.selected] for r in routes]) if (not repeat and layout is None) or layout is not None else None
+    uv = (
+        np.concatenate([r.uv[r.selected] for r in routes])
+        if (not repeat and layout is None) or layout is not None
+        else None
+    )
     # A wrapping, non-block-sized source (512 x 249 in the cache) needs a
     # whole number of BC3 blocks in D3D9. Sample normalized texel centres
     # on the next complete block grid for the mip chain, keeping a period of one.

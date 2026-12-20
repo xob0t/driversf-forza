@@ -95,12 +95,17 @@ def tiled_y(offset: int, width: int, texel_pitch: int) -> int:
 
 def untile(data: bytes) -> tuple[bytes, int, int, bytes]:
     """Return (linear top-level blocks, width, height, fourcc)."""
+    from dsfforza import _accel
+
     fmt, width, height = parse_header(data)
     if fmt not in FORMATS:
         raise ValueError(f"unsupported xds format {fmt}")
     fourcc, block_size = FORMATS[fmt]
-    payload = data[HEADER_SIZE:]
+    payload = memoryview(data)[HEADER_SIZE:]
     blocks_w, blocks_h = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
+    fast = _accel.xds_untile(payload, blocks_w, blocks_h, block_size)
+    if fast is not None:
+        return fast, width, height, fourcc
     aligned_w, aligned_h = (blocks_w + 31) & ~31, (blocks_h + 31) & ~31
     out = np.zeros((blocks_w * blocks_h, block_size), dtype=np.uint8)
     # Every whole block of the payload, up to the aligned surface (as the block loop read them).

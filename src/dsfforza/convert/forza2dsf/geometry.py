@@ -327,9 +327,7 @@ def _sub_tris_and_keys(sub, sub_tris: dict[int, object] | None, only_ks=None):
         tris_idx = sub.tri_array()
     else:
         raw_tris = sub.triangles()
-        tris_idx = (
-            np.asarray(raw_tris, dtype=np.int32).reshape(-1, 3) if raw_tris else np.empty((0, 3), dtype=np.int32)
-        )
+        tris_idx = np.asarray(raw_tris, dtype=np.int32).reshape(-1, 3) if raw_tris else np.empty((0, 3), dtype=np.int32)
     if not len(tris_idx):
         return None, None
     if only_ks is not None:
@@ -788,7 +786,11 @@ def add_geometry(
                 only_ks_set = (
                     frozenset(only_ks.tolist())
                     if hasattr(only_ks, "tolist")
-                    else (frozenset(only_ks) if only_ks is not None and not isinstance(only_ks, (set, frozenset)) else only_ks)
+                    else (
+                        frozenset(only_ks)
+                        if only_ks is not None and not isinstance(only_ks, (set, frozenset))
+                        else only_ks
+                    )
                 )
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)

@@ -1884,6 +1884,7 @@ class DamagePlan:
             s9_offs = v_arr * stride + o9
             u8[s9_offs] = b0_bnd
             u8[s9_offs + 1] = b1_bnd
+            del u8
             # Preserve s12.w (carbon tangent angle, otherwise 1).
             np.ndarray((n_buf, 3), dtype="<f2", buffer=buf, offset=o12, strides=(stride, 2))[v_arr] = dmg_arr.astype(
                 "<f2"

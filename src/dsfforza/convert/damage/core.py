@@ -171,10 +171,16 @@ class Grid:
         self.points, self.values = points, values
         self._keys = None  # occupied cells as an array (nearest)
         self._arrays = None  # the grid as arrays (nearest_many)
+        self._accel_handle = None
         fl = math.floor
         cells = self.cells
         for n, p in enumerate(points):
             cells[(fl(p[0] / cell), fl(p[1] / cell), fl(p[2] / cell))].append(n)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_accel_handle"] = None
+        return state
 
     def _key(self, p):
         return (int(math.floor(p[0] / self.cell)), int(math.floor(p[1] / self.cell)), int(math.floor(p[2] / self.cell)))
@@ -490,7 +496,14 @@ class Grid:
     def _nearest_arrays_accel(self, ps, q: np.ndarray, k: int, pts: np.ndarray, accel_meta: tuple):
         from dsfforza import _accel
 
-        fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
+        handle = getattr(self, "_accel_handle", None)
+        if handle is None or handle.closed:
+            handle = _accel.grid_create(pts, accel_meta, self.cell)
+            self._accel_handle = handle
+        if handle is not None:
+            fast = _accel.grid_nearest_handle(handle, q, k, NEAREST_SLACK)
+        else:
+            fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
         if fast is None:
             return None
         out_d, out_i, out_c, out_slow = fast

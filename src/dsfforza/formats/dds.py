@@ -171,6 +171,11 @@ def downsample(rgba: bytes | bytearray, width: int, height: int) -> tuple[bytear
                 for c in range(4):
                     out[o + c] = (rgba[a + c] + rgba[a + 4 + c] + rgba[b + c] + rgba[b + 4 + c] + 2) // 4
         return out, w2, h2
+    from dsfforza import _accel
+
+    fast = _accel.dds_downsample_rgba(rgba, width, height)
+    if fast is not None:
+        return fast
     px = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4).reshape(height, width, 4)
     px = px[: 2 * h2, : 2 * w2].astype(np.uint16)
     out = (px[0::2, 0::2] + px[0::2, 1::2] + px[1::2, 0::2] + px[1::2, 1::2] + 2) // 4

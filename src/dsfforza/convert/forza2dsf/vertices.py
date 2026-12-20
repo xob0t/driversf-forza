@@ -550,9 +550,44 @@ def _collect_sky_pools(sec_tuple: tuple, lod_set: tuple[int, ...]):
     return pools, used
 
 
-def _run_body_sky(u_pts, u_nrm, tri, hemi):
+_BVH_CACHE: dict = {}
+_BVH_CACHE_KEEP = 4
+
+
+def _cached_sky_bvh(occ_secs: tuple, occluder_lod: int | None, occ_sig: tuple):
     from dsfforza import _accel
 
+    if _accel.load() is None:
+        return None
+    occ_ids = tuple(id(s) for s in occ_secs)
+    bvh_key = (occ_ids, occluder_lod)
+    hit = _BVH_CACHE.get(bvh_key)
+    if (
+        hit is not None
+        and hit[0][1] == occ_sig
+        and not hit[1].closed
+        and all(r() is s for r, s in zip(hit[0][0], occ_secs, strict=True))
+    ):
+        _BVH_CACHE[bvh_key] = _BVH_CACHE.pop(bvh_key)
+        return hit[1]
+    tri = body_occluder_triangles(occ_secs, occluder_lod)
+    bvh = _accel.body_sky_bvh_create(tri)
+    if bvh is None:
+        return None
+    while len(_BVH_CACHE) >= _BVH_CACHE_KEEP:
+        _, old_bvh = _BVH_CACHE.pop(next(iter(_BVH_CACHE)))
+        old_bvh.close()
+    _BVH_CACHE[bvh_key] = ((tuple(weakref.ref(s) for s in occ_secs), occ_sig), bvh)
+    return bvh
+
+
+def _run_body_sky(u_pts, u_nrm, tri, hemi, *, bvh=None):
+    from dsfforza import _accel
+
+    if bvh is not None:
+        vis = _accel.body_sky_bvh_query(bvh, u_pts, u_nrm, hemi, BODY_SKY_EPS)
+        if vis is not None:
+            return vis
     vis = _accel.body_sky(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS)
     return _body_sky_py(u_pts, u_nrm, tri, hemi, BODY_SKY_EPS) if vis is None else vis
 
@@ -644,9 +679,9 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
         group_spans.append((gi, key, sec_tuple, sec_sig, spans))
 
     u_pts, u_nrm, inv = _dedup_pos_nrm(np.concatenate(pos_chunks), np.concatenate(nrm_chunks))
-    flat = _run_body_sky(
-        u_pts, u_nrm, body_occluder_triangles(occ_secs, occluder_lod), _body_hemisphere(BODY_SKY_RAYS)
-    )[inv]
+    bvh = _cached_sky_bvh(occ_secs, occluder_lod, occ_sig)
+    tri = None if bvh is not None else body_occluder_triangles(occ_secs, occluder_lod)
+    flat = _run_body_sky(u_pts, u_nrm, tri, _body_hemisphere(BODY_SKY_RAYS), bvh=bvh)[inv]
     occ_refs = tuple(weakref.ref(s) for s in occ_secs)
     for gi, key, sec_tuple, sec_sig, spans in group_spans:
         results[gi] = _scatter_sky_result(spans, flat, key, occ_refs, sec_tuple, occ_sig, sec_sig)

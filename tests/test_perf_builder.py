@@ -258,11 +258,13 @@ class TestCarManagerAndGui(unittest.TestCase):
                 self.assertEqual(write_calls, 3)
 
     def test_archive_uid_cache_respects_cache_dir_env(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"DSFFORZA_CACHE_DIR": tmp}, clear=False):
-                os.environ.pop(car_manager.ARCHIVE_UID_CACHE_ENV, None)
-                path = car_manager._archive_uid_cache_path()
-                self.assertEqual(path, Path(tmp) / "archive-uids.json")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"DSFFORZA_CACHE_DIR": tmp}, clear=False),
+        ):
+            os.environ.pop(car_manager.ARCHIVE_UID_CACHE_ENV, None)
+            path = car_manager._archive_uid_cache_path()
+            self.assertEqual(path, Path(tmp) / "archive-uids.json")
 
     def test_car_gui_reads_english_once_and_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

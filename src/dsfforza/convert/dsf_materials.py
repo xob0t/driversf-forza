@@ -1087,6 +1087,11 @@ def _zbuffer_fragments(
     n = len(P)
     if not n:
         return empty_i, empty_f, empty_f, empty_f
+    from dsfforza import _accel
+
+    fast = _accel.zbuffer_fragments(P, U, x0, y0, W, H, cull_sign=cull_sign, step_x=step_x, step_y=step_y)
+    if fast is not None:
+        return fast
     X = (P[:, :, 0] - x0) / step_x
     Y = (P[:, :, 1] - y0) / step_y
     Z = P[:, :, 2]

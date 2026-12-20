@@ -1184,6 +1184,7 @@ def _refine_box(
 def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -> tuple[float, np.ndarray]:
     """Fit a vanilla car's 3D silhouette (yaw, pitch, distance, tx1, ty1, height) against
     observable car pixels (`obs_car` on `obs_valid`) without depending on an estimated backdrop."""
+    from dsfforza import _accel
     from dsfforza.game import car_render as cr
 
     shape = obs_car.shape
@@ -1195,20 +1196,35 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
     tx1_i = int(xs[-1]) + 1 if len(xs) else _BACKDROP_SEED[2]
     h_i = max(100, ty1_i - ty0_i)
 
+    grid_cands = [
+        (tx_try, ty1_i, h_try)
+        for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4)
+        for h_try in (h_i - 16, h_i, h_i + 16)
+        if 80 <= h_try <= 255
+    ]
+    grid_tx = np.array([c[0] for c in grid_cands], dtype=np.int32)
+    grid_ty = np.array([c[1] for c in grid_cands], dtype=np.int32)
+    grid_h = np.array([c[2] for c in grid_cands], dtype=np.int32)
+    use_accel_iou = _accel.load() is not None and bool(grid_cands)
+
     best_s, best_cam, best_box = -1.0, cr.VANILLA_CAMERA, (tx1_i, ty1_i, h_i)
     for yaw in (28.0, 33.0, 37.0, 41.0):
         for pitch in (6.0, 11.0, 15.0, 20.0):
             for dist in (1.0, 1.3, 1.7):
                 cam = cr.Camera(yaw, pitch, dist)
                 cov = cr.coverage(scene, cam, 140, 94)
+                if use_accel_iou:
+                    scores = _accel.cov_iou_grid(cov, obs_valid, obs_car_valid, b_sum, grid_tx, grid_ty, grid_h)
+                    if scores is not None:
+                        for box_try, s in zip(grid_cands, scores.tolist(), strict=True):
+                            if s > best_s:
+                                best_s, best_cam, best_box = s, cam, box_try
+                        continue
                 score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
-                for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4):
-                    for h_try in (h_i - 16, h_i, h_i + 16):
-                        if not (80 <= h_try <= 255):
-                            continue
-                        s = score(tx_try, ty1_i, h_try)
-                        if s > best_s:
-                            best_s, best_cam, best_box = s, cam, (tx_try, ty1_i, h_try)
+                for box_try in grid_cands:
+                    s = score(*box_try)
+                    if s > best_s:
+                        best_s, best_cam, best_box = s, cam, box_try
 
     cy, cp, cd = best_cam.yaw, best_cam.pitch, best_cam.distance
     cur_cov = cr.coverage(scene, best_cam, 260, 174)

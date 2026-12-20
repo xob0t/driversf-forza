@@ -962,6 +962,12 @@ def _clear_car_caches() -> None:
             cache = getattr(mod, attr, None)
             if isinstance(cache, dict):
                 cache.clear()
+    if (vert_mod := _sys.modules.get("dsfforza.convert.forza2dsf.vertices")) is not None:
+        bvh_cache = getattr(vert_mod, "_BVH_CACHE", None)
+        if isinstance(bvh_cache, dict):
+            for _, bvh in list(bvh_cache.values()):
+                bvh.close()
+            bvh_cache.clear()
     if (chnk_mod := _sys.modules.get("dsfforza.formats.chnk")) is not None:
         _trim_chnk_roots(chnk_mod)
     if (hs := _sys.modules.get("dsfforza.build.host_select")) is not None:
@@ -2839,7 +2845,9 @@ def _sha256_file_cached(path: Path) -> str:
     hit = _SHA256_CACHE.get(key)
     if hit is not None:
         return hit
-    cache_root = Path(os.environ["DSFFORZA_CACHE_DIR"]) if os.environ.get("DSFFORZA_CACHE_DIR") else REPO / "out" / "cache"
+    cache_root = (
+        Path(os.environ["DSFFORZA_CACHE_DIR"]) if os.environ.get("DSFFORZA_CACHE_DIR") else REPO / "out" / "cache"
+    )
     cache_file = cache_root / "file-sha256.json"
     disk = _fs.read_json(cache_file)
     if isinstance(disk, dict):

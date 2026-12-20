@@ -200,7 +200,9 @@ def _shallow_children(stream: io.BytesIO, offset: int) -> list:
         return []
 
 
-def _scan_maco_shader_uids(car_sp: bytes, stream: io.BytesIO, maco_offset: int, known: set[bytes], out: set[bytes]) -> None:
+def _scan_maco_shader_uids(
+    car_sp: bytes, stream: io.BytesIO, maco_offset: int, known: set[bytes], out: set[bytes]
+) -> None:
     for marc in _shallow_children(stream, maco_offset):
         if marc.tag != "MARC":
             continue
@@ -213,7 +215,9 @@ def _scan_maco_shader_uids(car_sp: bytes, stream: io.BytesIO, maco_offset: int, 
                 break
 
 
-def _scan_vehc_shader_uids(car_sp: bytes, stream: io.BytesIO, vehc_children: list, known: set[bytes], out: set[bytes]) -> None:
+def _scan_vehc_shader_uids(
+    car_sp: bytes, stream: io.BytesIO, vehc_children: list, known: set[bytes], out: set[bytes]
+) -> None:
     """Shallow-walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH to collect known GPCH UIDs."""
     for top in vehc_children:
         if top.tag != "MDXN":
@@ -244,7 +248,12 @@ def _scan_full_nonr(car_sp: bytes, stream: io.BytesIO, vehc_children: list) -> t
                 continue
             for _, node in walk(nonr_entries):
                 at = ID_FIELDS.get(node.tag)
-                if at is not None and node.children is None and at + 4 <= node.size and node.offset + at + 4 <= len(car_sp):
+                if (
+                    at is not None
+                    and node.children is None
+                    and at + 4 <= node.size
+                    and node.offset + at + 4 <= len(car_sp)
+                ):
                     found_ids.append((node.tag, struct.unpack_from("<I", car_sp, node.offset + at)[0]))
                 if node.tag == "UPVH" and node.children is None and node.offset + node.size <= len(car_sp):
                     raw = car_sp[node.offset : node.offset + node.size]
@@ -603,7 +612,9 @@ def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict, *, lo
     return out
 
 
-def _validate_open(path: Path, *, collect: bool = False) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes]]:
+def _validate_open(
+    path: Path, *, collect: bool = False
+) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes]]:
     try:
         z = zipfile.ZipFile(path)
     except (OSError, zipfile.BadZipFile) as error:

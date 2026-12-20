@@ -736,6 +736,13 @@ def _ray_panel_visibility(body, lod: int, tris: np.ndarray, zones) -> tuple[np.n
     if not len(occ_tris):
         best_miss[:] = 1.0
         return best_miss, best_panel
+    from dsfforza import _accel
+
+    fast = _accel.exposed_ray_visibility(
+        tris, occ_tris, occ_zid, _ray_directions(), len(zones), ray_eps=RAY_EPS, ray_cell=RAY_CELL
+    )
+    if fast is not None:
+        return fast
     occ_verts = np.ascontiguousarray(occ_tris.reshape(-1, 3), dtype=np.float64)
     cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     nrms = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)

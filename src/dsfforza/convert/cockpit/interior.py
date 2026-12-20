@@ -709,6 +709,7 @@ def convert_interior(
                 break
     dds_placeholder = bytes(dds_placeholder_len)
     replaced_occ = _replaced_display_occluders(cf.static, replaced_displays)
+
     def texturing():
         return dm.Texturing(
             car.folder,

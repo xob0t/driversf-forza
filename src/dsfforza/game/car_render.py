@@ -1484,12 +1484,11 @@ def _iter_fragments(
 def _fragments(sx, sy, sw, width: int, height: int, chunk: int = 1 << 18, *, top_left: bool = False):
     """Every pixel centre (x + 0.5, y + 0.5) inside a screen triangle (T, 3):
     (pixel index y * width + x, 1 / z there, triangle index)."""
-    if not top_left:
-        from dsfforza import _accel
+    from dsfforza import _accel
 
-        fast = _accel.car_render_fragments(sx, sy, sw, width, height)
-        if fast is not None:
-            return fast
+    fast = _accel.car_render_fragments(sx, sy, sw, width, height, top_left=top_left)
+    if fast is not None:
+        return fast
     ks, ws, ts = [], [], []
     for k, w, t in _iter_fragments(sx, sy, sw, width, height, chunk, top_left=top_left):
         ks.append(k)
@@ -1552,7 +1551,27 @@ def _raster_opaque(
         ):
             return
     else:
-        tested = np.array([m.alpha_test and m.texture is not None for m in scene.materials])
+        alpha_textures = [m.texture if (m.alpha_test and m.texture is not None) else None for m in scene.materials]
+        if _accel.car_render_opaque_alpha(
+            sx,
+            sy,
+            sw,
+            tri_ids,
+            back,
+            view.width,
+            view.height,
+            BACK_FACE_BIAS,
+            depth,
+            tri,
+            scene.uv,
+            scene.mat,
+            alpha_textures,
+            bias_ctx=bias_ctx,
+            int_bias=INTERIOR_BIAS,
+            lens_bias=INTERIOR_LENS_BIAS,
+        ):
+            return
+        tested = np.array([t is not None for t in alpha_textures])
         is_at = tested[scene.mat[tri_ids]]
         non_at = tri_ids[~is_at]
         if len(non_at) and _accel.car_render_opaque(
@@ -2719,7 +2738,12 @@ def _shadow(view: _View, k: np.ndarray) -> np.ndarray:
 
 def coverage(scene: Scene, camera: Camera, width: int, height: int) -> np.ndarray:
     """(height, width) bool: pixels the car covers (for the camera fit)."""
+    from dsfforza import _accel
+
     view = _View(scene, camera, width, height)
+    fast = _accel.car_render_coverage(scene.pos, view.eye, view.fwd, view.right, view.up, width, height, view.focal)
+    if fast is not None:
+        return fast
     sx, sy, sz = view.project(scene.pos)
     keep = np.flatnonzero(sz.min(axis=1) > 1e-3)
     k, _, _ = _fragments(sx[keep], sy[keep], 1 / sz[keep], width, height)

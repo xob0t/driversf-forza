@@ -846,7 +846,10 @@ def _split_trim_key(sections, atlases, lods, settings, native):
         return None
     if not isinstance(atlases, fm.AtlasCache):
         return None
-    sec_ids = tuple((id(s), tuple((id(u), len(u.indices) if u.indices is not None else -1) for u in s.subsections)) for s in sections)
+    sec_ids = tuple(
+        (id(s), tuple((id(u), len(u.indices) if u.indices is not None else -1) for u in s.subsections))
+        for s in sections
+    )
     lod_key = frozenset(lods) if lods is not None else None
     return (str(car_dir), getattr(atlases, "lod0", False), sec_ids, lod_key, frozenset(native))
 
@@ -870,7 +873,11 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
     cache_key = _split_trim_key(sections, atlases, lods, settings, native)
     if cache_key is not None:
         hit = _SPLIT_TRIM_CACHE.get(cache_key)
-        if hit is not None and len(hit[0]) == len(sections) and all(a is b for a, b in zip(hit[0], sections, strict=True)):
+        if (
+            hit is not None
+            and len(hit[0]) == len(sections)
+            and all(a is b for a, b in zip(hit[0], sections, strict=True))
+        ):
             _SPLIT_TRIM_CACHE[cache_key] = _SPLIT_TRIM_CACHE.pop(cache_key)
             return list(hit[1]), {k: dict(v) for k, v in hit[2].items()}
 

@@ -1348,16 +1348,15 @@ class Donors:
 
 _LIBRARY: dict = {}  # cache key -> (DonorSets, {car: interior entry}, {car: exterior entry}, OrderedDict loaded)
 _LOADED_HOSTS_MAX = 32
-_GLASS_SOURCE_DIGEST: bytes | None = None
+_GLASS_SOURCE_DIGEST_CACHE: list[bytes] = []
 
 
 def _glass_source_digest() -> bytes:
-    global _GLASS_SOURCE_DIGEST
-    if _GLASS_SOURCE_DIGEST is None:
+    if not _GLASS_SOURCE_DIGEST_CACHE:
         import hashlib
 
-        _GLASS_SOURCE_DIGEST = hashlib.blake2b(Path(__file__).read_bytes(), digest_size=16).digest()
-    return _GLASS_SOURCE_DIGEST
+        _GLASS_SOURCE_DIGEST_CACHE.append(hashlib.blake2b(Path(__file__).read_bytes(), digest_size=16).digest())
+    return _GLASS_SOURCE_DIGEST_CACHE[0]
 
 
 def _donor_cache_dir() -> Path | None:
