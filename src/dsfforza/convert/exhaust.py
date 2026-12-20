@@ -57,9 +57,8 @@ variant the body uses) and moves the host's markers onto them:
    with no exhaust marker needs a unique body for every opening across
    all emitted LODs (exhaust_mounts.py).
 
-The marker edits run last on the UPVH: inserting or dropping records moves
-the record and marker indices after them, which the lamp, damage and cockpit
-patches hold from their own parse.
+Inserting or dropping markers shifts later indices. Finish damage and cockpit
+edits first, then resolve light parents again after the marker edits.
 
     uv run dsff exhaust tips out/cache/fh1/FOR_FocusST_12 [--dy -0.165 --dz -0.05]
     uv run dsff exhaust host <archive> --id 127

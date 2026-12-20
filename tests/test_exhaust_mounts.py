@@ -5,9 +5,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tests.test_exhaust import _body, _section, _tube
+from tests.test_generated_lights import lamp, make_plan
 from tests.test_upvh_writer import _model, _node, _tree
 
-from dsfforza.convert import exhaust, exhaust_mounts
+from dsfforza.convert import exhaust, exhaust_mounts, generated_lights, lights
 from dsfforza.convert.forza2dsf import Placement
 from dsfforza.formats import panel_animation, upvh
 from dsfforza.formats.upvh_writer import Tree
@@ -112,12 +113,12 @@ class Mounts(TestCase):
         data = panel_animation.write(tree.encode(), panel_animation.Animation((track,), {7: range(1)}))
         out, report = self.build(data)
         self.assertEqual(panel_animation.read(out).bindings, {11: range(1)})
-        tree = Tree.decode(out)
-        for light_id in (1, 2):
-            light = bytearray(64)
-            light[40] = light_id
-            tree.root.children[0].children.insert(0, _node(17, 0, lights=bytes(light)))
-        final = tree.encode(reindex={"lights"})
+        chassis = generated_lights.identity(upvh.parse(out).records[1])
+        plan = make_plan([lamp(lights.POSITION, i) for i in range(3)])
+        entries = generated_lights.allocate(plan, dict.fromkeys(plan.lamps, chassis))
+        final = generated_lights.rebuild(out, entries)
+        self.assertEqual(generated_lights.refresh_flags(final), final)
+        self.assertEqual(upvh.parse(final).table("markers"), upvh.parse(out).table("markers"))
         self.assertEqual(panel_animation.read(final), panel_animation.Animation((track,), {13: range(1)}))
         h = upvh.parse(final)
         markers = exhaust.host_markers(final)

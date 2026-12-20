@@ -18,6 +18,7 @@ from dsfforza.formats.upvh_writer import Node, Tree
 
 
 def _entry(tip):
+    # All 289 vanilla role-77 marker positions have w = 1 at +0x0C.
     return struct.pack("<8f", *tip.centre, 1, *exhaust.quaternion(tip.direction))
 
 
