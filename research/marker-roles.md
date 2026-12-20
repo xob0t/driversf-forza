@@ -5,9 +5,12 @@ Confirmed-static on Driver.exe 1.04 unless stated otherwise.
 compares the 150 vanilla hierarchies with the 721 ports at 9e7c2aa0.
 It groups by role, in **marker table order**, and compares xyz bytes to
 the donor for each occurrence, including the paired attachment xyz.
-The walk reaches all 3,838 vanilla markers. Of 18,486 port markers,
-10,568 outside roles 10/11/47/77/85/86 keep their donor positions.
-Another 4,225 keep both copies of attachment positions.
+The walk reaches all 3,838 vanilla markers. Repeating the traversal
+on each port (`_markers`, counting the last tuple field) reached all
+18,486 port markers. The 10,568 outside roles 10/11/47/77/85/86 keep
+their donor positions. Another 4,225 keep both copies of attachment
+positions. Attachment byte +0x18 is 0 on all 1,418 port records for
+role 85 and 1 on all 2,807 for role 86.
 
 ## Two lookup paths
 
@@ -42,8 +45,9 @@ the negative forward axis. These two calculations differ.
 
 In headless run `vm2-20261220-200350` the Eldorado's cached engine
 position was (−0.06214, 0.14791, 1.59195) m, length 1.60001 m,
-and A was 1.600090 m. On the Volt the corresponding numbers were
-(0, 0.32677, 1.54950) m and 1.583490 m. The Javelin and Pantera had
+and A was 1.600090 m. The Volt's (0, 0.32677, 1.54950) m has length
+1.58358 m and A was 1.583490 m. Both lengths agree with the measured
+scalar within 0.1 mm. The Javelin and Pantera had
 zero vectors and A = 0. These are the sound object's spatial scalars.
 Selecting the engine audio bank is a separate decision.
 

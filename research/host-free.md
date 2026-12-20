@@ -34,10 +34,10 @@ use that roster. Each experiment has its own build and controls.
   replay counts. Twelve cars were rebuilt for PR #836.
 * **Exhaust and other markers.** PR #834 found unique mounts for 35
   outlets on 18 of 21 ports without donor exhaust markers. Keep marker
-  occurrences and paired attachment rows together. PR #838 traces the
-  readers and lists the remaining unknowns under #394.
-* **Collision.** DSF rebuilds the compound root bounds on load. PR #839
-  checked this on four cars. The child shapes still come from the donor.
+  occurrences and paired attachment rows together. See the [marker
+  readers](marker-roles.md) for the remaining unknowns under #394.
+* **Collision.** DSF [rebuilds the compound root bounds](pdl.md#loaded-roots-confirmed-runtime)
+  on load. Four cars confirmed this. The child shapes still come from the donor.
   The 175 FH1 physics meshes need a verified coordinate transform.
   The 546 FM4 archives lack the same file.
 
@@ -171,7 +171,7 @@ value differs from its host's.
 | records | +0x00 part UID | generated | `renew_uids`, `remap_upvh_parts`, `split_rear_wheel` | MODL part, halves swapped | 150/150 | |
 | records | +0x08 type | copied | | | | |
 | records | +0x0A role (parts) | copied | | panel kind (`damage.md` roles) | | |
-| records | +0x0A role (markers) | copied blind | | 47, 10, 11, 77 decoded; 92, 63/64, 65/67, 69/70, 71..76, 81, 46, 85/86 not | | |
+| records | +0x0A role (markers) | copied blind | | 47, 10, 11, 77 decoded at the time. See the later [marker audit](marker-roles.md). | | |
 | records | +0x0C bits 0, 1 | adjusted | `move_subtree`, `add_gauge_records` | a part child; a wheel below | 10956/10959; 10959/10959 | 490/42189 |
 | records | +0x0C bit 2 | copied blind | | on most part records with a body | | 0/42189 |
 | records | +0x0E, +0x10, +0x12 | copied blind | | (type, role) fixes 96-97% | | 0/126567 |

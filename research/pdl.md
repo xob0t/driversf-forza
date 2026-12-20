@@ -111,9 +111,13 @@ The box-only comparison requires a flags-zero first primitive and
 110 vanilla roots and 704 ports contain five primitives. On 566 ports
 the endpoint discrepancy exceeds 10 µm, with a child protruding by more
 than 10 µm on 526. This reporting precision is above the largest vanilla
-round-off. The Express has the largest endpoint error. AST_009_DBR9_08
-has the largest difference between the serialized radius and the
-child-derived half-diagonal, 3.575992 versus 2.630230 m. Independent
+round-off. The Express has the largest endpoint error.
+
+The last column compares two stored fields. Comparing the stored radius
+with the half-diagonal **reconstructed from the children** instead
+gives an excess on all 721 ports. It ranges from 2.381 mm on
+`TVR_Sagaris_05` to 945.762 mm on `AST_009_DBR9_08` (3.575992
+versus 2.630230 m). Independent
 axis scaling of a rotated box and the converter's largest-axis radius
 scaling need not preserve the original aggregate. Rewriting this cache
 on disk would duplicate work already performed by the loader. The
@@ -138,7 +142,8 @@ the radius agreed within 0.1 µm including printed precision.
 | ACU_TSX_10 | 2.66080451 | 2.54254038 | 2.54254031 |
 
 The TSX controls for the case where the serialized box already agrees
-with the union within 0.1 µm. The other two build entries, BMW_X5M_11
+with the union within 0.1 µm. Its stored radius still exceeds the
+reconstructed radius by 118.264 mm. The other two build entries, BMW_X5M_11
 and MER_A200Turbo_09, were not probed. The four intact, visual damage,
 open and remove panel sequences completed without a crash. This
 observes the existing loading path. No child shape or impact was changed.
