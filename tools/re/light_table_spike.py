@@ -162,6 +162,22 @@ def cmd_show(args) -> None:
             )
 
 
+def _cover_slots(stream, vehc):
+    """MARP constants select colours independently of passive s9 shatter IDs."""
+    slots = set()
+    for maco in child(child(vehc, "MDXN"), "DRSP").children:
+        if maco.tag != "MACO":
+            continue
+        for marc in (m for m in maco.children if m.tag == "MARC"):
+            for param in (p for p in marc.children if p.tag == "MARP"):
+                data = payload(stream, param)
+                for offset in range(0, len(data) - 51, 52):
+                    name = data[offset : offset + 32].split(b"\0")[0]
+                    if name in (b"g_v4CoverSlotL", b"g_v4CoverSlotR"):
+                        slots.add((name.decode(), struct.unpack_from("<4f", data, offset + 32)))
+    return sorted(slots)
+
+
 def cmd_check(args) -> None:
     """Every light byte (s9 byte 2) the full and exterior entries' vertices carry against
     the light table: an entry with that id exists, and the vertices' centroid is near it."""
@@ -172,6 +188,7 @@ def cmd_check(args) -> None:
         root = read_chunk(stream, 0)
         kinds = U.entries_for(stream, root.entries, args.id, None)
         h = U.parse(payload(stream, child(child(kinds[0], "NONR"), "UPVH")))
+        covers = {kind: _cover_slots(stream, kinds[kind]) for kind in (0, 2)}
     entries = {struct.unpack_from("<I", e, 0x28)[0]: struct.unpack_from("<3f", e) for e in h.table("lights")}
     if (
         len(entries) != h.counts["lights"]
@@ -180,6 +197,11 @@ def cmd_check(args) -> None:
     ):
         raise ValueError("invalid light table IDs")
     for kind in (0, 2):
+        for name, slots in covers[kind]:
+            if any(lb and lb - 1 not in entries for lb in slots):
+                raise ValueError(f"kind {kind}: invalid {name} slots {slots}")
+            if any(slots):
+                print(f"kind {kind}: {name} {slots}")
         _, mesh = vm.load(args.archive, root.entries.index(kinds[kind]), root.entries)
         sums: dict[int, list] = {}
         for sub in mesh.submodels:
@@ -246,6 +268,21 @@ def _signature(report):
     return [(l["function"], l["side"], l["front"], l["triangles"], l["flags"], l["light_id"]) for l in report["lamps"]]
 
 
+def _light_bits(data):
+    """Audit the serialized flag independently by walking up from each light."""
+    h = U.parse(data)
+    par = U.parents(h)
+    expected = set()
+    for r in h.records:
+        if r.type == generated_lights.LIGHT:
+            i = par[r.index]
+            while i is not None:
+                expected.add(i)
+                i = par[i]
+    actual = {r.index for r in h.records if r.raw[generated_lights.LIGHT_BELOW] & 1}
+    return {"set": len(actual), "missing": len(expected - actual), "stale": len(actual - expected)}
+
+
 def _survey_car(batch, c, stream, root):
     from dsfforza.convert import forza_materials
     from dsfforza.convert.damage.host import host_panels
@@ -272,6 +309,7 @@ def _survey_car(batch, c, stream, root):
         nonr = child(read_chunk(f, 0).entries[0], "NONR")
         data = payload(f, child(nonr, "UPVH"))
         finished = host_panels(data, payload(f, child(nonr, "MODL")))
+    before["light_bits"] = _light_bits(data)
     try:
         parents = _replay_parents(plan, dmg, finished)
         entries = generated_lights.allocate(plan, parents)
@@ -280,7 +318,7 @@ def _survey_car(batch, c, stream, root):
     rewritten = generated_lights.rebuild(data, entries)
     return {
         **result,
-        "after": _counts(plan.report()),
+        "after": {**_counts(plan.report()), "light_bits": _light_bits(rewritten)},
         "animated": bool(U.parse(data).counts["anim"]),
         "delta": len(rewritten) - len(data),
     }

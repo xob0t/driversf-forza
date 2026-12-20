@@ -850,6 +850,182 @@ for `FER_F50_95`, `CHE_CorvetteStingray_67`, `FOR_RS200Evolution_87`, `PEU_207RC
   entries) to `2` (`AUS_MiniCooperS_65` / `AUS_ShowCaseMiniCooperS_65` rear boot plate
   `oldhead`, intentionally unlit per #264).
 
+### Experimental generated light entries (#146, 2026-12-20)
+
+The default converter still uses the donor table. The isolated
+`tools/re/light_table_spike.py` build uses `convert/generated_lights.py`
+and the separate UPVH writer (#827, tested at `f87f0914`). Its batch workers
+bypass the car store. Keep the writer dependency in the checkout for this
+experiment. The old October results in `host-free.md` predate native optics,
+the present groups and the reverse fix.
+
+**Confirmed-static.** One object per type-17 leaf (Driver 1.04
+`0x008E82B0`), one switch/colour/variant per object (`0x008E7AD0`), one
+break state from its parent (`0x008E84A0`). Both GPCH 130 and the native
+optics shaders read one of 32 colours by s9 byte 2, with zero reserved.
+Thus the usable IDs are 0 through 30. See [the runtime trace](lights-re.md)
+and `lamp_shaders.py` (`g_v4LightColours[32]`). Separate flare positions
+need separate entries even when the switches agree.
+
+- Resolve each nonempty `LampPlan.tri_lamp` group across all its source
+  LODs through `DamagePlan.assignment`, after hub and section edits.
+  Require exactly one panel and one part record with a MODL binding.
+  Passive `optics_tri_lamp` bindings never create groups or choose parents.
+  An empty plan, ambiguous group or more than 31 distinct states keeps
+  the whole donor allocation. No group is dropped to hit the limit.
+- Give each group a separate entry while space allows. Reserve one per
+  distinct (parent, function, flags, end, side) before spending the remaining
+  entries on duplicates in existing LampPlan priority order. Equal flags
+  protect switching, colour and blink phase. Side and end also feed native
+  cover and backing selection (`_lamp_info_by_lb`, `_lamp_slot_by_lb`).
+  The existing per-car daytime decision counts every assigned running
+  group here, since none borrow a head or tail function. Sharing costs a
+  separate flare position. Which duplicate keeps a flare is experimental.
+- Assign IDs before backing, glass and cover planning. Both meshes use
+  the same maps for emission and shatter. Check actual full and exterior
+  assignments against the early parent, including the chase cabin.
+  After mirror, gauge and exhaust edits, resolve each parent again by
+  (UID, role, transform slot, panel index). A changed binding fails the
+  experiment. Insert light leaves first under their part, using a donor
+  leaf template, both pi angles, position w=1, direction w=0 and the
+  donor's constant 16-byte tail (2,179 vanilla lights, `host-free.md`).
+  `Tree.encode(reindex={"lights"})` assigns table indices in record order.
+  Read back every entry by ID. Require unchanged non-light record bytes
+  outside the light bit, subtree size and hinge pops, including track ranges, plus
+  identical non-light tables, animation blob and PDL.
+
+**Light subtree bit, confirmed-static.** Bit 0 of the word at record
+`+0x0E` equals "has a type-17 descendant". Of all 10,959 records in
+150 vanilla vehicles, 753 direct parents, 228 indirect part ancestors
+and 149 roots have it set. The other 9,829 records, including the light
+leaves, have it clear. Zero exceptions. Compute bottom up on the final
+tree, clearing it on former ancestors too. Test by scanning each
+serialized subtree, and independently by walking from each leaf to the
+root in the survey. Preserve every other flag bit. A nonzero dword at
+`+0x0C` also includes unrelated bits, so this correlation alone does
+not establish the effect of this bit in Driver.
+
+**Replay.** The 721-car `9e7c2aa0` batch (`out/parents.jsonl`,
+`out/marked-replay.jsonl`). Replan the cached source on the assigned vanilla host
+using the manifest placement. Compare function, side, end, triangle count,
+flags and assigned ID against the manifest. Coordinates are rounded in the
+manifest. Match the donor panel to the existing port by MODL part index
+and role because hub insertion moves slots and UID renewal changes UIDs.
+Rewrite the finished hierarchy in memory only. This checks capacity and
+parent identity without rebuilding all meshes. The seven real conversions
+below also check the post-split body and final bindings.
+
+| Allocation | Cars | Groups | Cars sharing IDs, before → after | Unassigned fog, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Generated | 531 | 4,125 | 39 → 1 | 27 on 13 cars → 0 |
+| Donor, multiple parents | 187 | 1,942 | 40 → 40 | 32 on 19 cars → 32 on 19 cars |
+| Donor, empty | 3 | 0 | 0 → 0 | 0 → 0 |
+| All | 721 | 6,067 | 79 → 41 | 59 on 32 cars → 32 on 19 cars |
+
+44 generated cars have animation. All 531 rewrites preserve unrelated
+bindings and payloads. Their 7,983 donor entries become 4,110. With
+0x50 bytes per record and 0x40 per entry, the aggregate change is
+−557,712 bytes before alignment, largest increase +2,160. The 68 donor
+cars without a spare slot are a baseline measure only. Generated tables
+omit parked entries. Eleven assigned position groups change effective
+flags. No already assigned brake or reverse group changes function.
+The two null IDs outside `lights.unlit` are excluded from the fog count.
+`CHE_2_MonteCarloSS_11`, `FOR_1_Fusion_11` and `SUZ_1_SX4_11` have empty
+plans.
+
+The existing batch already has 120 stale bits on 65 cars after mirror
+edits (#829). On the 531 generated cars, retaining all flags across the
+light edits would preserve 80 stale bits on 43 cars and introduce 1,509
+more mismatches. Recomputing sets 190 and clears 1,399 on 459 cars
+(4,236 → 3,027 set). Zero wrong bits remain there. The 187 mixed cars
+keep 1,564 set including 40 stale on 22 cars. The three empty plans
+keep 28 set, none stale. No missing set bits on fallback.
+
+Rerunning all 531 edits with both `c7180f37` and `f87f0914` gave
+byte-identical UPVHs, including all six generated nested headlight
+cases (`out/marked-replay.log`). Hosts 210, 211 and 217 cover
+`FER_250GTO_64`, `BUG_EB110SS_92`, `LAM_DiabloGTR_99`,
+`FER_Dino246_69`, `LAN_Stratos_74` and `POR_CarreraRS_73`.
+
+**Splitting needs more evidence.** Of 500 groups spanning panels, 251
+disagree only between LODs. Splitting those would create multiple
+simultaneous flare objects for different LODs. Of the other 249, 38
+span panels even within one section at one LOD. On `NIS_GTR_12` the
+front left indicator covers both `bumperFa` and `headlightL` on LOD 1.
+On `BUS_TOUR_12`, rear tail, reverse, position and combined indicator
+groups include both `taillightR` on the chassis and `glassLHL` on the front
+headlamp parts. A section split alone would still let a front hit break
+rear emitters. Check section assignment against the emitting triangles
+before splitting or choosing a common parent. No change to #515's gap.
+
+**Paired build.** `out/before` on `7960d27b` and `out/marked` with the
+experiment. Both passed lint on all five cars. Use the following commands
+with the same five `--car` arguments in order, and run `render_compare`
+at Idle priority.
+
+```sh
+uv run python tools/re/light_table_spike.py survey <batch>
+uv run python tools/re/light_table_spike.py build --normal --out out/before --car MAZ_Miata_94 --car cad_ctsvcoupe_11 --car KEN_T440_12 --car NIS_GTR_12 --car BUS_TOUR_12
+uv run python tools/re/light_table_spike.py build --out out/marked --car MAZ_Miata_94 --car cad_ctsvcoupe_11 --car KEN_T440_12 --car NIS_GTR_12 --car BUS_TOUR_12
+uv run python tools/re/light_table_spike.py check out/marked/dngvehicles.sp --id 3
+uv run dsff render_compare diff --before out/before --after out/marked --out out/rc/marked --jobs 2
+```
+
+| Spool | Entries | IDs seen on full / exterior, after | Result |
+| --- | ---: | ---: | --- |
+| 1 Miata | 8 → 19 | 19 / 15 | Both reverse groups keep 0x08, move from bonnet 4 to chassis 38. Front position gets 0x03 instead of sharing head 0x01. |
+| 2 CTS-V Coupe | 13 → 17 | 17 / 15 | Front and rear fog pairs get 0x0C under bumpers 35 and 36. Brake-only pair moves from chassis 38 to boot 5. |
+| 3 T440 | 16 → 31 | 31 / 31 | All 46 groups bind to role 38, pair (0,0). Only position shares. ID 13 serves two front right groups (0x03080000), IDs 14 and 15 eight rear groups per side (0x03060000). |
+| 4 GT-R | 17 → 17 | 14 / 14 | Donor fallback, identical work chunk. |
+| 5 Tour bus | 14 → 14 | 14 / 11 | Donor fallback, identical work chunk. |
+
+`out/check.log` and `out/final-check.log` found no mixed triangle bytes or missing IDs in either
+mesh on either build. The Miata's maximum full-entry centroid distance
+fell from 0.502 to 0.066 m. The T440's rear position groups still reach
+1.4 m from their shared entry. The three generated plans bind 2,200,
+3,744 and 1,351 passive triangles respectively. The Miata uses 11 native
+backing and 3 glass specs. None of the three have cover cross-term maps.
+Only the Miata's `front_lamps` changed in the paired render, 18.3% in
+`front3q` and 6.3% in `front` under `day_lit`. The CTS-V and T440
+rendered alike in these running-light views.
+
+**Miata.** Both front position groups (16 finest triangles per side on
+`bumperFa`) used ID 6, s9 byte 7, on bonnet role 4. The donor report
+shows the group's requested flags. The actual borrowed entry was
+`0x01080000`, Headlights only. The new left and right IDs 13 and 14
+(bytes 14 and 15) have `0x03080000` under front structure 37, slot -1,
+model 8. The side markers should now follow DaytimeRunning (mask 4,
+`day_lit`), independently of the heads, IDs 0 and 1, `0x01080000` on
+chassis 38. Suppressing only IDs 13 and 14 in the marked render
+reproduced the donor `front3q` frame exactly (269 changed pixels).
+Both reverse groups move from ID 7 to 11 and 12, still `0x08080000`.
+
+**Native covers (#831).** Repeat the commands above with
+`--car LEX_SC430_02 --car CHE_CorvetteZ06_02`, `out/optics-before`,
+`out/optics-marked`, `out/rc/optics-marked`. Both builds passed lint.
+The Lexus (8 → 9 entries, 4,373 shatter bindings) rendered alike.
+On the Corvette (8 → 7, 1,275 bindings) only `rear_lamps` changed,
+21.1% in `rear`, 16.0% in `rear3q`, both `day_lit`.
+
+The Corvette's FM4 `bumperRa/tail_light` at LOD 1 has 288 finest
+triangles per side at x = ±0.535 m. Both use the same ShaderSettings
+`BrakeColor` (4, 0, 0). DSF supplies the switching, type 0x18 for a
+red tail/stop per `lights-re.md`. Both shared ID 0, now IDs 2 and 3,
+still `0x18060000` on chassis 38. The previous shared byte indexed a
+single side in `_lamp_info_by_lb`. Both meshes had rear
+`g_v4CoverSlotL/R` = (0,0,0,2)/(1,6,0,2). Channel 0 is tail, 1 reverse
+and 3 centre stop. Slot zero returns zero in `fetchSlotLvl`. The new
+uniforms (3,6,0,5)/(4,7,0,5) restore the left cover contribution.
+`out/cover.log` checked those constants with `_fetch_cover_slot_lvl`
+and the parsed entries. For masks 0, 4, 2, 6 and 32, normalized tail
+levels are now 0, 0.2, 1, 1, 0 on both sides. Reverse alone gives
+channel 1 level 1 and leaves the centre stop off. Suppressing just
+the left cover's tail byte 3 in the marked rear render reproduces
+the donor image exactly (4,077 changed pixels,
+`out/final-counterfactual.log`). This isolates the cover change from
+the separately lit backing. Shader maths and colour data are unchanged.
+
+
 ### Open
 
 1. **LOD-3 missing lamps & throttle check (#103):** `FOR_EscortRSCosworth_92`

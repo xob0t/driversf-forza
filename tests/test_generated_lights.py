@@ -144,6 +144,21 @@ def hierarchy():
 
 @unittest.skipUnless(importlib.util.find_spec("dsfforza.formats.upvh_writer"), "needs experimental hierarchy writer")
 class GeneratedHierarchy(unittest.TestCase):
+    def test_refresh_light_ancestors_in_both_directions(self):
+        data = bytearray(hierarchy())
+        # An unrelated high bit on every record, a stale flag on a marker
+        # and no flag on the root, like a tree after moving subtrees.
+        for i in range(6):
+            data[upvh.HEADER_SIZE + i * upvh.RECORD_SIZE + 0x0E] = 0x81 if i == 3 else 0x80
+        h = upvh.parse(bytes(data))
+        chassis, boot = gen.identity(h.records[1]), gen.identity(h.records[4])
+        stop = lamp(lights.BRAKE)
+        stop.light_id = 0
+        under_boot = gen.rebuild(bytes(data), [gen.Entry(boot, stop)])
+        self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_boot).records], [129, 129, 128, 129, 128, 128])
+        under_chassis = gen.rebuild(under_boot, [gen.Entry(chassis, stop)])
+        self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_chassis).records], [129, 129, 128, 128, 128, 128])
+
     def test_replace_and_reread_after_renumbering(self):
         before = hierarchy()
         h = upvh.parse(before)

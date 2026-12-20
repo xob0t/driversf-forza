@@ -18,6 +18,7 @@ from dsfforza.formats import upvh
 # the no-light colour. s9 byte 2 = id + 1 (research/lights-re.md).
 MAX_LIGHTS = 31
 LIGHT = 17  # UPVH record type, research/upvh.md
+LIGHT_BELOW = 0x0E  # bit 0 on all and only ancestors of type 17, research/lights.md
 
 
 class UnsupportedError(ValueError):
@@ -106,14 +107,30 @@ def _entry(lamp: lights.Lamp, tail: bytes) -> bytes:
     )
 
 
+def _mark_ancestors(root) -> None:
+    """Recompute after all moves, including former light parents and indirect ancestors."""
+    marked = set()
+    for node in reversed(list(root.walk())):
+        below = any(c.record.type == LIGHT or c in marked for c in node.children)
+        if below:
+            marked.add(node)
+        raw = bytearray(node.record.raw)
+        raw[LIGHT_BELOW] = (raw[LIGHT_BELOW] & ~1) | int(below)
+        node.record.raw = bytes(raw)
+
+
 def _invariants(h: upvh.Hierarchy) -> tuple:
     """All non-light payloads, including PDL, and non-light record bindings.
 
-    Only the subtree size and hinge pops at +0x14..19 can change on the
-    remaining records. +0x28..29 includes the animation range.
+    Only the light bit, subtree size and hinge pops at +0x14..19 can change
+    on the remaining records. +0x28..29 includes the animation range.
     """
     return (
-        [r.raw[:0x14] + r.raw[0x1A:] for r in h.records if r.type != LIGHT],
+        [
+            (r.raw[:LIGHT_BELOW], r.raw[LIGHT_BELOW] & ~1, r.raw[0x0F:0x14], r.raw[0x1A:])
+            for r in h.records
+            if r.type != LIGHT
+        ],
         h.data[h.offsets["hinges"] : h.offsets["lights"]],
         h.data[h.offsets["lod_links"] :],
     )
@@ -143,6 +160,7 @@ def rebuild(data: bytes, entries: list[Entry]) -> bytes:
         # Every vanilla parent lists lights before gauges and other children.
         leaf = Node(template.record, entries={"lights": _entry(entry.lamp, tail)})
         matches[0].children.insert(0, leaf)
+    _mark_ancestors(tree.root)
     result = tree.encode(reindex={"lights"})
     if _invariants(upvh.parse(data)) != _invariants(upvh.parse(result)):
         raise ValueError("light edit changed unrelated records or tables")
@@ -155,6 +173,11 @@ def verify(data: bytes, entries: list[Entry]) -> None:
     h = upvh.parse(data)
     par = upvh.parents(h)
     leaves = [r for r in h.records if r.type == LIGHT]
+    indices = {r.index for r in leaves}
+    for r in h.records:
+        below = any(i in indices for i in range(r.index + 1, r.index + r.subtree))
+        if bool(r.raw[LIGHT_BELOW] & 1) != below:
+            raise ValueError(f"wrong light subtree bit on record {r.index}")
     table = h.table("lights")
     if [r.light for r in leaves] != list(range(len(entries))) or len(table) != len(entries):
         raise ValueError("light record/table mismatch")
