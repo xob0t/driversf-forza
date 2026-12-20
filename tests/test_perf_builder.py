@@ -1165,24 +1165,32 @@ class TestPackagingOptimizations(unittest.TestCase):
 
             orig_state_bytes = (m.cars_dir / car_manager.STATE).read_bytes()
             orig_b_id = m.state["cars"]["forza.fh1.B_01"]["id"]
-            with (
-                mock.patch.object(car_manager, "archive_ids", return_value={orig_b_id}),
-                mock.patch.object(m, "generate_gui") as m_gui,
-                mock.patch.object(m, "write_traffic") as m_traf,
-                self.assertRaises(RuntimeError),
-                m.batch(atomic=True),
+            for op_name, op in (
+                ("save", lambda: m.save()),
+                ("save_state", lambda: m.save_state()),
+                ("seed", lambda: m.seed()),
+                ("uninstall", lambda: m.uninstall()),
             ):
-                m.set_enabled("forza.fh1.A_01", enabled=False)
-                new_b_id = m.reassign("forza.fh1.B_01")
-                self.assertNotEqual(new_b_id, orig_b_id)
-                m.save()
-            self.assertEqual(m_gui.call_count, 0)
-            self.assertEqual(m_traf.call_count, 0)
-            self.assertFalse(m._dirty)
-            self.assertTrue(m.state["cars"]["forza.fh1.A_01"]["enabled"])
-            self.assertEqual(m.state["cars"]["forza.fh1.B_01"]["id"], orig_b_id)
-            self.assertEqual(m.state["ids"]["forza.fh1.B_01"], orig_b_id)
-            self.assertEqual((m.cars_dir / car_manager.STATE).read_bytes(), orig_state_bytes)
+                with (
+                    mock.patch.object(car_manager, "archive_ids", return_value={orig_b_id}),
+                    mock.patch.object(m, "generate_gui") as m_gui,
+                    mock.patch.object(m, "write_traffic") as m_traf,
+                    self.assertRaises(RuntimeError, msg=op_name),
+                    m.batch(atomic=True),
+                ):
+                    m.set_enabled("forza.fh1.A_01", enabled=False)
+                    new_b_id = m.reassign("forza.fh1.B_01")
+                    self.assertNotEqual(new_b_id, orig_b_id)
+                    op()
+                self.assertEqual(m_gui.call_count, 0, op_name)
+                self.assertEqual(m_traf.call_count, 0, op_name)
+                self.assertFalse(m._dirty, op_name)
+                self.assertTrue(m.state["cars"]["forza.fh1.A_01"]["enabled"], op_name)
+                self.assertEqual(m.state["cars"]["forza.fh1.B_01"]["id"], orig_b_id, op_name)
+                self.assertEqual(m.state["ids"]["forza.fh1.B_01"], orig_b_id, op_name)
+                self.assertEqual((m.cars_dir / car_manager.STATE).read_bytes(), orig_state_bytes, op_name)
+                self.assertTrue((m.cars_dir / "forza.fh1.A_01" / dsfcar.CAR).is_file(), op_name)
+                self.assertTrue((m.cars_dir / "forza.fh1.B_01" / dsfcar.CAR).is_file(), op_name)
 
     def test_batch_partial_save_failure_restores_all_three_state_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

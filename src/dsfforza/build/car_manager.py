@@ -719,6 +719,8 @@ class Manager:
 
     def save_state(self) -> None:
         """manager.json alone (the traffic settings' changes need no other file of save's)."""
+        if self._batch_atomic:
+            raise RuntimeError("save_state() is not allowed inside an atomic batch")
         _write_text(self.cars_dir / STATE, json.dumps(self.state, indent=1, sort_keys=True) + "\n")
 
     def _write_state_and_lists(self) -> list[tuple[int, str]]:
@@ -1215,6 +1217,8 @@ class Manager:
         stays in manager.json (unless `forget_ids`): the save keeps its flags per model ID
         (autosave.dat below 304, dsfcars-garage.dat above), so a later install gives every
         car the ID those flags are for."""
+        if self._batch_atomic:
+            raise RuntimeError("uninstall() is not allowed inside an atomic batch")
         from dsfforza.build import car_gui
 
         set_aside = []
@@ -1252,6 +1256,8 @@ class Manager:
         and the same cars then come back as packages on the same IDs, keeping their save flags
         (kept per model ID). A key the map already has keeps its ID. Returns the number of
         the merged install's cars."""
+        if self._batch_atomic:
+            raise RuntimeError("seed() is not allowed inside an atomic batch")
         merged = merged_cars(self.game / PORTED)
         for key, i in merged.items():
             self.state["ids"].setdefault(key, i)
