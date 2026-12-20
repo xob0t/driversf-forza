@@ -1459,6 +1459,114 @@ def _filled_backdrop(cdir: Path, img: Image, coverage: np.ndarray, *, rebuild: b
     return filled
 
 
+def _prepare_vanilla_backdrop_inputs(
+    gui: Path | None = None,
+    *,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+):
+    """Resolve vanilla files and compute the shared DXT5 anchor reference and glyph masks."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    if not VEHICLE_STATS_LUA.exists():
+        raise FileNotFoundError(
+            f"{VEHICLE_STATS_LUA} missing; run `uv run dsff game_data prepare` before backdrop recovery"
+        )
+    sp_path = vanilla_sp or game_paths.vanilla(None)
+    fonts_path = fonts or vanilla_file("media/Fonts.fchunk")
+    pics = _vanilla_picture_records(gui_path)
+    if not pics:
+        w, h = PICTURE_SIZE
+        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui_path}")
+    if not sp_path.exists():
+        raise FileNotFoundError(sp_path)
+
+    by_pic_sids: dict[str, list[int]] = {}
+    by_pic_glyph: dict[str, tuple[int, int]] = {}
+    for sid, fields in sorted(vanilla_stats().items()):
+        name = str(fields.get("Picture1", "")).strip('"')
+        if not name:
+            continue
+        by_pic_sids.setdefault(name, []).append(sid)
+        if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
+            by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
+
+    makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
+    ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
+    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts_path)
+    return gui_path, sp_path, fonts_path, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks
+
+
+def vanilla_backdrop_car_keys(gui: Path | None = None) -> list[str]:
+    """Ordered list of vanilla picture keys in `gui.sp` for partitioning backdrop mask fitting."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    return [name for name, _, _ in _vanilla_picture_records(gui_path)]
+
+
+def vanilla_backdrop_masks_subset(
+    gui: Path | None = None,
+    *,
+    car_keys: list[str] | tuple[str, ...] | set[str] | None = None,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+) -> dict[str, tuple[np.ndarray, float]]:
+    """Compute combined `(exclusion_mask_bool_256x512, recall)` for a subset of vanilla garage
+    pictures (`car_keys`; default all). Designed for worker fan-out (e.g. Web Workers) paired
+    with `vanilla_backdrop_finalize` for bit-exact parity with `vanilla_backdrop_with_coverage`."""
+    _gui_path, sp_path, _fonts_path, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks = (
+        _prepare_vanilla_backdrop_inputs(gui, vanilla_sp=vanilla_sp, fonts=fonts)
+    )
+    wanted = set(car_keys) if car_keys is not None else None
+    _init_backdrop_worker(sp_path, ref_rgb, ref_known)
+    out: dict[str, tuple[np.ndarray, float]] = {}
+    for i, (name, _, im) in enumerate(pics):
+        if wanted is not None and name not in wanted:
+            continue
+        car_m, recall = _fit_backdrop_car((by_pic_sids.get(name, []), im, glyph_masks[i]))
+        out[name] = (car_m | glyph_masks[i], recall)
+    return out
+
+
+def vanilla_backdrop_finalize(
+    masks: dict[str, tuple[np.ndarray, float]],
+    gui: Path | None = None,
+    *,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+    cache_dir: Path | None = None,
+    fill_unknown: bool = False,
+    save_cache: bool = True,
+) -> tuple[Image, np.ndarray]:
+    """Recover the shared vanilla backdrop and coverage from combined per-car `(mask, recall)`
+    results produced by `vanilla_backdrop_masks_subset`, optionally persisting the backdrop cache."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    sp_path = vanilla_sp or game_paths.vanilla(None)
+    fonts_path = fonts or vanilla_file("media/Fonts.fchunk")
+    pics = _vanilla_picture_records(gui_path)
+    if not pics:
+        w, h = PICTURE_SIZE
+        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui_path}")
+    missing = [name for name, _, _ in pics if name not in masks]
+    if missing:
+        raise ValueError(f"vanilla_backdrop_finalize: missing {len(missing)} car mask(s), e.g. {missing[:3]}")
+    arr = np.stack([im for _, _, im in pics])
+    keep = np.array([masks[name][1] >= BACKDROP_FIT_RECALL for name, _, _ in pics], bool)
+    if not keep.any():
+        raise RuntimeError(f"no vanilla picture reached backdrop fit recall >= {BACKDROP_FIT_RECALL}")
+    mask_arr = np.stack([np.asarray(masks[name][0], dtype=bool) for name, _, _ in pics])
+    img, coverage = recover_backdrop_from_masks(arr[keep], mask_arr[keep], PANEL, fill_unknown=False)
+    cdir = cache_dir if cache_dir is not None else CACHE
+    if save_cache:
+        expected_meta = _backdrop_cache_meta(gui_path, sp_path, fonts_path)
+        _save_backdrop_cache(cdir, img, coverage, expected_meta)
+    return (_filled_backdrop(cdir, img, coverage, rebuild=True) if fill_unknown else img), coverage
+
+
 def vanilla_backdrop_with_coverage(
     gui: Path | None = None,
     *,
@@ -1499,26 +1607,9 @@ def vanilla_backdrop_with_coverage(
             img, cov = cached
             return (_filled_backdrop(cdir, img, cov) if fill_unknown else img), cov
 
-    pics = _vanilla_picture_records(gui)
-    if not pics:
-        w, h = PICTURE_SIZE
-        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui}")
-    if not vanilla_sp.exists():
-        raise FileNotFoundError(vanilla_sp)
-
-    by_pic_sids: dict[str, list[int]] = {}
-    by_pic_glyph: dict[str, tuple[int, int]] = {}
-    for sid, fields in sorted(vanilla_stats().items()):
-        name = str(fields.get("Picture1", "")).strip('"')
-        if not name:
-            continue
-        by_pic_sids.setdefault(name, []).append(sid)
-        if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
-            by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
-
-    makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
-    ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
-    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
+    gui, vanilla_sp, fonts, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks = _prepare_vanilla_backdrop_inputs(
+        gui, vanilla_sp=vanilla_sp, fonts=fonts
+    )
 
     tasks = [(by_pic_sids.get(name, []), im, glyph_masks[i]) for i, (name, _, im) in enumerate(pics)]
     n_jobs = min(8, os.cpu_count() or 1) if jobs is None else max(1, jobs)
@@ -2085,19 +2176,8 @@ def _font_uid(n: int, used: set) -> bytes:
 
 
 def _dxt5_sparse(img: Image) -> bytes:
-    """DXT5 of an image that is mostly transparent: empty 4 x 4 blocks get one
-    precomputed block, the rest dds.encode_dxt5."""
-    empty = dds_fmt.encode_dxt5(bytes(64), 4, 4)
-    out = bytearray()
-    w = img.w
-    for by in range(0, img.h, 4):
-        for bx in range(0, w, 4):
-            rows = [img.px[((by + y) * w + bx) * 4 : ((by + y) * w + bx + 4) * 4] for y in range(4)]
-            if not any(r[3::4].count(0) != 4 for r in rows):
-                out += empty
-            else:
-                out += dds_fmt.encode_dxt5(b"".join(rows), 4, 4)
-    return bytes(out)
+    """DXT5 of a font atlas page (bit-exact with blockwise encoding, using vectorized/native DXT5)."""
+    return dds_fmt.encode_dxt5(img.px, img.w, img.h)
 
 
 def _shelf_pack(fitted: dict[int, Image], width: int, height: int | None, top: int = 1):
@@ -2117,7 +2197,32 @@ def _shelf_pack(fitted: dict[int, Image], width: int, height: int | None, top: i
     return placed, y + shelf + 1
 
 
-def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[bytes, bytes] | None = None) -> dict:
+_VANILLA_FONT_PAGE0: dict[tuple[str, int, int], Image] = {}
+
+
+def _decode_vanilla_font_page0(fonts: Path, dds: bytes) -> Image:
+    import os
+
+    st = fonts.stat()
+    key = (os.path.normcase(str(fonts.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _VANILLA_FONT_PAGE0.get(key)
+    if hit is not None:
+        return hit
+    img = Image(*dds_fmt.decode_dds(dds))
+    if len(_VANILLA_FONT_PAGE0) >= 4:
+        _VANILLA_FONT_PAGE0.clear()
+    _VANILLA_FONT_PAGE0[key] = img
+    return img
+
+
+def add_glyphs(
+    fonts: Path,
+    out: Path,
+    glyphs: dict[int, Image],
+    textures: dict[bytes, bytes] | None = None,
+    *,
+    sheet_out: list[Image] | None = None,
+) -> dict:
     """Write a copy of Fonts.fchunk whose vehicles_font has `glyphs` (code ->
     image, at most 98 x 98). Codes below 256 go in new rows under the vanilla
     atlas (page 0; the vanilla DXT blocks are kept, only the new rows are
@@ -2161,6 +2266,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
 
     # Page 0: the vanilla atlas plus rows below it for one-byte codes.
     new_height = height
+    extra_dxt5 = b""
     if narrow:
         placed0, bottom = _shelf_pack(narrow, width, None, height + 1)
         new_height = (bottom + 3) // 4 * 4
@@ -2179,11 +2285,12 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
                 CELL,
                 0,
             ]
+        extra_dxt5 = dds_fmt.encode_dxt5(extra.px, width, extra.h)
         new_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
         struct.pack_into("<I", new_dds, 12, new_height)
         struct.pack_into("<I", new_dds, 20, width * new_height)  # linear size (DXT5: 1 byte per texel)
         new_dds += dds[dds_fmt.DDS_HEADER_SIZE : dds_fmt.DDS_HEADER_SIZE + width * height]
-        new_dds += dds_fmt.encode_dxt5(extra.px, width, extra.h)
+        new_dds += extra_dxt5
         dxtc.payload = bytes(new_dds)
     else:
         placed0 = {}
@@ -2191,6 +2298,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     # Pages 1..n for 16-bit codes, the size of page 0, and the plugin's slot records.
     page_uids = [uid0]
     placed_wide = {}
+    wide_dxt5_blocks: list[bytes] = []
     if wide:
         placed_wide, _ = _shelf_pack(wide, width, new_height)
         n_pages = max(p for p, _, _ in placed_wide.values()) + 1
@@ -2216,7 +2324,9 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
             page_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
             struct.pack_into("<I", page_dds, 12, new_height)
             struct.pack_into("<I", page_dds, 20, width * new_height)
-            page_dds += _dxt5_sparse(sheet)
+            encoded = _dxt5_sparse(sheet)
+            wide_dxt5_blocks.append(encoded)
+            page_dds += encoded
             t = copy.deepcopy(texc)
             child(t, "UIDC").payload = uid
             child(t, "DXTC").payload = bytes(page_dds)
@@ -2249,6 +2359,20 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     fntd_e.payload = bytes(header) + table + body + tail
     data = append_patch(fonts, data, root, {index: pk}, [])
     out.write_bytes(data)
+    if sheet_out is not None:
+        base_img = _decode_vanilla_font_page0(fonts, dds)
+        total_pages = 1 + len(wide_dxt5_blocks)
+        stacked = Image(width, new_height * total_pages)
+        stacked.px[: width * height * 4] = base_img.px
+        if extra_dxt5:
+            extra_px = xds.decode_rgba(extra_dxt5, width, new_height - height, b"DXT5")
+            stacked.px[width * height * 4 : width * new_height * 4] = extra_px
+        y = new_height
+        for blocks in wide_dxt5_blocks:
+            page_px = xds.decode_rgba(blocks, width, new_height, b"DXT5")
+            stacked.px[y * width * 4 : (y + new_height) * width * 4] = page_px
+            y += new_height
+        sheet_out.append(stacked)
     glyph_report = {str(c): list(placed0[c][1:]) for c in placed0}
     glyph_report.update(
         {str(c): [placed_wide[c][1], placed_wide[c][2], f"page {placed_wide[c][0] + 1}"] for c in placed_wide}
@@ -2492,18 +2616,38 @@ def pretty_model(model: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z0-9])|(?<=[A-Z])(?=[A-Z][a-z])", " ", model).upper().strip()
 
 
-def forza_car_id(media: str) -> int | None:
+_FORZA_CAR_IDS: dict[tuple[str, int, int], dict[str, int]] = {}
+
+
+def _forza_car_id_map() -> dict[str, int]:
+    """Batch-load `{lower(MediaName): Id}` from FH1's gamedb once per file version."""
+    import os
     import sqlite3
 
     db_path = REPO / "out" / "cache" / "fh1" / "gamedb.slt"
     if not db_path.exists():
-        return None
+        return {}
+    st = db_path.stat()
+    key = (os.path.normcase(str(db_path.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _FORZA_CAR_IDS.get(key)
+    if hit is not None:
+        return hit
     db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
     try:
-        row = db.execute("SELECT Id FROM Data_Car WHERE lower(MediaName) = lower(?)", (media,)).fetchone()
+        rows = db.execute("SELECT lower(MediaName), Id FROM Data_Car WHERE MediaName IS NOT NULL").fetchall()
     finally:
         db.close()
-    return row[0] if row else None
+    mapping: dict[str, int] = {}
+    for name, cid in rows:
+        mapping.setdefault(name, cid)
+    if len(_FORZA_CAR_IDS) >= 4:
+        _FORZA_CAR_IDS.clear()
+    _FORZA_CAR_IDS[key] = mapping
+    return mapping
+
+
+def forza_car_id(media: str) -> int | None:
+    return _forza_car_id_map().get(media.lower())
 
 
 # --- names and glyph codes for a batch -----------------------------------------------------
@@ -2843,10 +2987,11 @@ class _Renders:
         self.archive_of, self.futures, self.pool = archive_of, {}, None
         self.order = []  # the cars (manifest entries) that will need a render
         if jobs > 1:
+            car_ids = _forza_car_id_map() if thumbnails else {}
             for car in cars:
                 if car["spool_id"] in cached:
                     continue
-                car_id = forza_car_id(car["media"])
+                car_id = car_ids.get(car["media"].lower()) if thumbnails else None
                 if not thumbnails or not car_id or f"thumbnails/thumbnail_{car_id}.xds" not in ui.names:
                     self.order.append(car)
         if len(self.order) > 1:
@@ -3099,8 +3244,11 @@ def _build(
     xds.write_png(out_dir / "garage_emblem.png", emblem_img.w, emblem_img.h, emblem_img.px)
     report["_gui"] = add_pictures(gui, out_dir / "gui.sp", pictures, root_limit=root_limit)
     # Fonts.fchunk: new glyphs, plus the garage card emblem texture (always).
-    report["_fonts"] = add_glyphs(fonts, out_dir / "Fonts.fchunk", glyphs, {FORZA_LOGO_UID: emblem})
-    sheet, _records = glyph_images(out_dir / "Fonts.fchunk")
+    font_sheets: list[Image] = []
+    report["_fonts"] = add_glyphs(
+        fonts, out_dir / "Fonts.fchunk", glyphs, {FORZA_LOGO_UID: emblem}, sheet_out=font_sheets
+    )
+    sheet = font_sheets[0] if font_sheets else glyph_images(out_dir / "Fonts.fchunk")[0]
     xds.write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
     # Plain-text maker and model names don't show in the garage: give them new
     # string IDs in copies of every installed language's global.fchunk (the

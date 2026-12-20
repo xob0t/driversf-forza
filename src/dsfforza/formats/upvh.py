@@ -1248,59 +1248,202 @@ def cmd_lint(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def cmd_lint_many(args: argparse.Namespace) -> None:
-    """lint for several vehicles of one archive (--car ID:SOURCE ...), walking the
-    archive once: one JSON line per car, {"id", "ok", "text"}, where text is what
-    `lint --id ID --source SOURCE` prints. Exit code 1 if any car has problems. With
-    --plan, the archive is port_batch's merge of the plan's cars in memory."""
-    import contextlib
-    import json
+_LINT_WORKER: dict = {}
+
+
+def _lint_one_car(
+    ctx: LintContext,
+    car: str,
+    base_args: dict,
+    plain_glass: set[int],
+    defined_ids: set[int],
+) -> tuple[bool, dict]:
     import traceback
 
-    failed = 0
-    patches = None
-    if args.plan is not None:  # the merged archive in memory (shallow depth=0 VEHCs)
+    spool_id_s, _, source = car.partition(":")
+    spool_id = int(spool_id_s)
+    one = argparse.Namespace(
+        **{
+            **base_args,
+            "source": int(source) if source else 266,
+            "plain_glass": spool_id in plain_glass,
+        }
+    )
+    lines: list[str] = []
+    facts = None
+    if base_args.get("facts"):
+        facts = {"defined": None} if spool_id in defined_ids else {}
+    try:
+        problems = lint_vehicle(ctx, spool_id, None, one, emit=lines.append, facts=facts)
+        lines.append(f"{problems} problem(s)")
+    except Exception:  # noqa: BLE001 - this car's lint crashed (traceback shown); the others still run
+        problems = 1
+        lines.append(traceback.format_exc().rstrip())
+    row: dict = {"id": spool_id, "ok": not problems, "text": "\n".join(lines)}
+    if facts is not None:
+        row["facts"] = facts
+    return bool(problems), row
+
+
+def _open_lint_source(archive: Path | None, plan: Path | None):
+    if plan is not None:
         from dsfforza.build import port_batch
 
-        stream, entries, patches = port_batch.merged_view_shallow(*port_batch.read_plan(args.plan))
-    else:
-        from dsfforza.formats.vehicles import open_shallow
+        return port_batch.merged_view_shallow(*port_batch.read_plan(plan))
+    from dsfforza.formats.vehicles import open_shallow
 
-        stream = args.archive.open("rb")
+    assert archive is not None
+    stream = archive.open("rb")
+    try:
         entries, ssic, _ = open_shallow(stream)
         for i, e in enumerate(entries):
             if e.tag == "SSIC":
                 entries[i] = ssic
                 break
-    with contextlib.closing(stream):
-        ctx = LintContext(stream, entries, args.vanilla, patches=patches)
-        try:
-            for car in args.car:
-                spool_id, _, source = car.partition(":")
-                one = argparse.Namespace(
-                    **{
-                        **vars(args),
-                        "source": int(source) if source else 266,
-                        "plain_glass": int(spool_id) in set(args.plain_glass or []),
+    except BaseException:
+        stream.close()
+        raise
+    return stream, entries, None
+
+
+def _close_lint_worker() -> None:
+    ctx = _LINT_WORKER.pop("ctx", None)
+    if ctx is not None:
+        ctx.close()
+    stream = _LINT_WORKER.pop("stream", None)
+    if stream is not None:
+        stream.close()
+
+
+def _init_lint_worker(
+    archive: Path | None,
+    plan: Path | None,
+    vanilla: Path | None,
+    owners_by_idx: dict[bytes, list[tuple[int, str]]] | None,
+    sound_cache: dict | None,
+    ssic_gpchs: tuple[set[bytes], set[bytes]],
+    base_args: dict,
+    plain_glass: set[int],
+    defined_ids: set[int],
+) -> None:
+    import atexit
+
+    from dsfforza.build import gentle
+
+    gentle.set_idle()
+    gentle.apply()
+    stream, entries, patches = _open_lint_source(archive, plan)
+    ctx = LintContext(stream, entries, vanilla, patches=patches)
+    if owners_by_idx is not None:
+        ctx._owners = {u: [(id(entries[idx]), name) for idx, name in items] for u, items in owners_by_idx.items()}
+    if sound_cache is not None:
+        ctx.sound = dict(sound_cache)
+    ctx._ssic_gpchs = ssic_gpchs
+    _LINT_WORKER.update(
+        stream=stream,
+        ctx=ctx,
+        base_args=base_args,
+        plain_glass=plain_glass,
+        defined_ids=defined_ids,
+    )
+    atexit.register(_close_lint_worker)
+
+
+def _run_lint_worker_car(car: str) -> tuple[bool, dict]:
+    return _lint_one_car(
+        _LINT_WORKER["ctx"],
+        car,
+        _LINT_WORKER["base_args"],
+        _LINT_WORKER["plain_glass"],
+        _LINT_WORKER["defined_ids"],
+    )
+
+
+def _load_lint_many_spec(args: argparse.Namespace) -> tuple[list[str], set[int], set[int]]:
+    import json
+
+    cars = list(args.car or [])
+    plain_glass = set(args.plain_glass or [])
+    defined_ids = set(args.defined or [])
+    cars_file = getattr(args, "cars_file", None)
+    if cars_file is not None:
+        spec = json.loads(Path(cars_file).read_text(encoding="utf-8"))
+        cars.extend(spec.get("cars") or [])
+        plain_glass.update(spec.get("plain_glass") or [])
+        defined_ids.update(spec.get("defined") or [])
+    return cars, plain_glass, defined_ids
+
+
+def cmd_lint_many(args: argparse.Namespace) -> None:
+    """lint for several vehicles of one archive (--car ID:SOURCE ...), walking the
+    archive once: one JSON line per car, {"id", "ok", "text"}, where text is what
+    `lint --id ID --source SOURCE` prints. Exit code 1 if any car has problems. With
+    --plan, the archive is port_batch's merge of the plan's cars in memory. With
+    --jobs N > 1, builds cross-vehicle UID and sound tables once and lints cars in
+    parallel worker processes, preserving exact output order."""
+    import contextlib
+    import json
+    from concurrent.futures import ProcessPoolExecutor
+
+    cars, plain_glass, defined_ids = _load_lint_many_spec(args)
+    if not cars:
+        return
+    base_args = {k: v for k, v in vars(args).items() if k not in ("car", "plain_glass", "defined", "cars_file", "jobs")}
+    jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    use_pool = jobs > 1 and len(cars) > 1 and sys.platform != "emscripten"
+
+    failed = 0
+    stream, entries, patches = _open_lint_source(args.archive, args.plan)
+    if use_pool:
+        with contextlib.closing(stream):
+            ctx = LintContext(stream, entries, args.vanilla, patches=patches)
+            try:
+                if args.allow_shared:
+                    owners_by_idx = None
+                else:
+                    id_to_idx = {id(e): i for i, e in enumerate(entries)}
+                    owners_by_idx = {
+                        u: [(id_to_idx[eid], name) for eid, name in items] for u, items in ctx.owners.items()
                     }
-                )
-                lines: list[str] = []
-                facts = None
-                if args.facts:
-                    facts = {"defined": None} if int(spool_id) in set(args.defined or []) else {}
-                try:
-                    problems = lint_vehicle(ctx, int(spool_id), None, one, emit=lines.append, facts=facts)
-                    lines.append(f"{problems} problem(s)")
-                except Exception:  # noqa: BLE001 - this car's lint crashed (traceback shown); the others still run
-                    problems = 1
-                    lines.append(traceback.format_exc().rstrip())
-                failed += bool(problems)
-                row = {"id": int(spool_id), "ok": not problems, "text": "\n".join(lines)}
-                if facts is not None:
-                    row["facts"] = facts
+                if args.no_sound:
+                    sound_cache = None
+                else:
+                    from dsfforza.convert import engine_sound
+
+                    sound_cache = engine_sound._sound_records(stream, entries)
+                ssic_gpchs = ctx.ssic_gpchs()
+            finally:
+                ctx.close()
+        n_workers = min(jobs, len(cars))
+        chunksize = max(1, len(cars) // (n_workers * 4))
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_init_lint_worker,
+            initargs=(
+                args.archive,
+                args.plan,
+                args.vanilla,
+                owners_by_idx,
+                sound_cache,
+                ssic_gpchs,
+                base_args,
+                plain_glass,
+                defined_ids,
+            ),
+        ) as pool:
+            for is_failed, row in pool.map(_run_lint_worker_car, cars, chunksize=chunksize):
+                failed += is_failed
                 print(json.dumps(row), flush=True)
-        finally:
-            ctx.close()
+    else:
+        with contextlib.closing(stream):
+            ctx = LintContext(stream, entries, args.vanilla, patches=patches)
+            try:
+                for car in cars:
+                    is_failed, row = _lint_one_car(ctx, car, base_args, plain_glass, defined_ids)
+                    failed += is_failed
+                    print(json.dumps(row), flush=True)
+            finally:
+                ctx.close()
     if failed:
         sys.exit(1)
 
@@ -1351,7 +1494,8 @@ def main(argv: list[str] | None = None) -> None:
         help="in place of the archive: port_batch's merge plan (dngvehicles.plan.json), the cars merged in "
         "memory as the archive would hold them (a build too large for one archive)",
     )
-    many.add_argument("--car", action="append", required=True, metavar="ID:SOURCE", help="spool ID and vanilla host")
+    many.add_argument("--car", action="append", metavar="ID:SOURCE", help="spool ID and vanilla host")
+    many.add_argument("--cars-file", type=Path, help="JSON file with cars, plain_glass, and defined lists")
     many.add_argument("--vanilla", type=Path, help="vanilla archive (as lint --vanilla)")
     many.add_argument("--verbose", "-v", action="store_true")
     many.add_argument("--no-sound", action="store_true")
@@ -1365,9 +1509,12 @@ def main(argv: list[str] | None = None) -> None:
         help="also print each car's ties to other vehicles (lint_vehicle's facts; pack_reuse.py)",
     )
     many.add_argument("--defined", type=int, action="append", metavar="ID", help="with --facts: and its defined UIDs")
+    many.add_argument("--jobs", "-j", type=int, default=1, help="worker processes for linting cars in parallel")
     args = parser.parse_args(argv)
     if args.command == "lint-many" and (args.archive is None) == (args.plan is None):
         parser.error("lint-many: give the archive or --plan")
+    if args.command == "lint-many" and not args.car and args.cars_file is None:
+        parser.error("lint-many: give --car or --cars-file")
     if args.command == "lint-many":
         cmd_lint_many(args)
         return

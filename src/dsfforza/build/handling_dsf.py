@@ -42,7 +42,7 @@ from pathlib import Path
 from dsfforza import REPO
 from dsfforza.build import handling as H
 from dsfforza.build import host_select as HS
-from dsfforza.formats.chnk import read_chunk
+from dsfforza.formats.chnk import read_root
 from dsfforza.formats.vehicle_mesh import payload
 
 FLEET_CACHE = REPO / "out" / "cache" / "dsf-fleet.json"
@@ -220,7 +220,7 @@ def load_fleet(dsf: Path | None = None, lua: Path = HS.DEFAULT_LUA, refresh: boo
     stats = H.lua_stats(lua) if lua and Path(lua).exists() else {}
     fleet = {}
     with dsf.open("rb") as stream:
-        root = read_chunk(stream, 0).entries
+        root = read_root(stream).entries
         for h in hosts:
             vo3d_entry, upvh_entry = H.host_entries(stream, root, h["id"])
             params = H.VO3D.parse(payload(stream, vo3d_entry)).params

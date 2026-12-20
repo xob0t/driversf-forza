@@ -528,14 +528,14 @@ def _survey(dsf: Path, lua: Path | None) -> list[dict]:
     from dsfforza.convert import cockpit, forza2dsf
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicle_mesh import child, payload
     from dsfforza.formats.vehicles import expand, parse_binf, parse_vsct
 
     stats = handling.lua_stats(lua) if lua else {}
     out = []
     with dsf.open("rb") as stream:
-        root = read_chunk(stream, 0)
+        root = read_root(stream)
         entries = root.entries
         records = cv.sslp_records(stream, entries)
         nonr = child(next(e for e in entries if e.tag == "SSIC"), "NONR")

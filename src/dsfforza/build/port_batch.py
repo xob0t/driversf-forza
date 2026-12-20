@@ -867,6 +867,8 @@ def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
 
 WORKER_RECYCLE_JOBS = 15
 WORKER_RECYCLE_BYTES = 500 << 20
+WORKER_GC_BYTES = 350 << 20  # run Gen-2 GC between cars only when private bytes exceed this
+GLASS_DONOR_KEEP = 64  # cap cached immutable vanilla glass donors per persistent worker
 
 
 def _self_private_bytes() -> int:
@@ -894,19 +896,55 @@ def _prewarm_worker_imports() -> None:
         "dsfforza.convert.digital_dash",
         "dsfforza.convert.paint",
         "dsfforza.convert.exhaust",
-        "dsfforza.convert.handling_dsf",
+        "dsfforza.build.handling_dsf",
     ):
         with contextlib.suppress(ImportError):
             __import__(name)
 
 
+def _trim_chnk_roots(chnk_mod) -> None:
+    """Keep read-only vanilla dngvehicles.sp entries (>=1 MiB lazy roots that still exist) in
+    chnk._ROOTS so persistent workers never re-parse the 483 MiB vanilla archive between cars."""
+    roots = getattr(chnk_mod, "_ROOTS", None)
+    if not isinstance(roots, dict):
+        return
+    for k in list(roots):
+        is_vanilla = (
+            isinstance(k, tuple)
+            and len(k) == 3
+            and isinstance(k[0], str)
+            and isinstance(k[1], int)
+            and k[1] >= (1 << 20)
+            and Path(k[0]).name.lower() == "dngvehicles.sp"
+            and Path(k[0]).exists()
+        )
+        if not is_vanilla:
+            roots.pop(k, None)
+
+
+def _trim_glass_donors(gl) -> None:
+    """Preserve immutable vanilla host glass donors up to GLASS_DONOR_KEEP; clear synthetic entries."""
+    lib = getattr(gl, "_LIBRARY", None)
+    if not isinstance(lib, dict):
+        clear_fn = getattr(gl, "clear_loaded", None)
+        if clear_fn is not None:
+            clear_fn()
+        return
+    for _, interiors, _, loaded in lib.values():
+        if not interiors:
+            loaded.clear()
+        elif len(loaded) > GLASS_DONOR_KEEP:
+            for old_key in list(loaded)[: len(loaded) - GLASS_DONOR_KEEP]:
+                loaded.pop(old_key, None)
+
+
 def _clear_car_caches() -> None:
-    """Drop per-car module caches between cars in a persistent worker so RAM stays flat."""
+    """Drop per-car module caches between cars in a persistent worker so RAM stays flat,
+    while keeping immutable vanilla archive/template caches warm across cars."""
     import sys as _sys
 
     for mod_name, attrs in (
         ("dsfforza.formats.carbin", ("_POOL_ARRAYS",)),
-        ("dsfforza.formats.chnk", ("_ROOTS",)),
         ("dsfforza.convert.forza2dsf.vertices", ("_ao_valid", "_body_sky_cache")),
         (
             "dsfforza.convert.forza2dsf.wheels",
@@ -914,7 +952,6 @@ def _clear_car_caches() -> None:
         ),
         ("dsfforza.convert.forza2dsf.car", ("_FIT_CACHE",)),
         ("dsfforza.convert.forza_materials", ("_DECODED",)),
-        ("dsfforza.convert.digital_dash", ("_VANILLA", "_VANILLA_VB")),
         ("dsfforza.convert.trim_art", ("_OCCLUDER_CACHE",)),
         ("dsfforza.build.host_select", ("_CARBIN_DOORS_CACHE", "_CARBIN_DOORS_BY_PATH")),
     ):
@@ -925,18 +962,15 @@ def _clear_car_caches() -> None:
             cache = getattr(mod, attr, None)
             if isinstance(cache, dict):
                 cache.clear()
-    hs = _sys.modules.get("dsfforza.build.host_select")
-    if hs is not None:
+    if (chnk_mod := _sys.modules.get("dsfforza.formats.chnk")) is not None:
+        _trim_chnk_roots(chnk_mod)
+    if (hs := _sys.modules.get("dsfforza.build.host_select")) is not None:
         fn = getattr(hs, "_carbin_doors", None)
         if fn is not None and hasattr(fn, "cache_clear"):
             fn.cache_clear()
-    gl = _sys.modules.get("dsfforza.convert.glass")
-    if gl is not None:
-        clear_fn = getattr(gl, "clear_loaded", None)
-        if clear_fn is not None:
-            clear_fn()
-    pt = _sys.modules.get("dsfforza.convert.paint")
-    if pt is not None:
+    if (gl := _sys.modules.get("dsfforza.convert.glass")) is not None:
+        _trim_glass_donors(gl)
+    if (pt := _sys.modules.get("dsfforza.convert.paint")) is not None:
         sa = getattr(pt, "swatch_albedo", None)
         if sa is not None and hasattr(sa, "cache_clear"):
             sa.cache_clear()
@@ -957,7 +991,8 @@ def _run_worker_job(job_path: Path, log_path: Path) -> int:
             sys.stdout = old_out
             sys.stderr = old_err
             _clear_car_caches()
-            gc.collect()
+            if _self_private_bytes() > WORKER_GC_BYTES:
+                gc.collect()
 
 
 def worker_loop() -> int:
@@ -1165,7 +1200,6 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                 if slot is not None or not running:
                     said = say_pool_wait(why, said, log, progress)
                 if slot is None:
-                    _close_idle(idle)
                     break
                 job = pending.pop(0)
                 pw: _PoolWorker | _OneShotWorker | None = None
@@ -1197,7 +1231,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                 )
             if not pending:
                 _close_idle(idle)
-            time.sleep(0.1)
+            time.sleep(0.02)
             _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, log, progress)
     finally:
         _close_idle(idle)
@@ -1492,16 +1526,22 @@ def register_cars(
     earlier build's would not match). `info` (a dict) gets "written" (whether it was),
     "total" (the archive's size as laid out) and "plan" (merged_view's cars: what the
     registered cars were merged from, in order)."""
-    from dsfforza.build import clone_vehicle, port_car
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.build import car_manager, clone_vehicle, port_car
+    from dsfforza.formats.chnk import parse_entry, read_chunk
+    from dsfforza.formats.vehicles import open_shallow
 
     stream = MultiStream(dsf)
     failed = []
     plan = []
     try:
-        root = read_chunk(stream, 0)
-        entries = root.entries
+        entries, ssic, orig_records = open_shallow(stream)
+        for i, e in enumerate(entries):
+            if e.tag == "SSIC":
+                entries[i] = ssic
+                break
         cars = []
+        all_clones = []
+        car_specs = []
         for r in sorted(results, key=lambda r: r.get("new_id", r["spool_id"])):
             chunk_path = work / f"{r['media']}.chnk"
             if not chunk_path.exists():
@@ -1509,7 +1549,7 @@ def register_cars(
                 continue
             base = stream.add(chunk_path)
             try:
-                clones = read_chunk(stream, base).entries
+                clones = read_chunk(stream, base, depth=0).entries
             except (ValueError, struct.error) as error:
                 failed.append({**r, "ok": False, "cause": "merge", "error": f"{chunk_path.name}: {error}"})
                 continue
@@ -1520,6 +1560,7 @@ def register_cars(
             chunk_id = r["spool_id"]  # the ID the car's chunk holds
             if new_id != r["spool_id"]:
                 # The ID lives only in VSVH, VO3D, SPID and UPVH of the full entry (clone_vehicle).
+                clones[0] = parse_entry(stream, clones[0])
                 clone_vehicle.patch_ids(stream, clones[0], r["spool_id"], new_id)
                 r = {
                     **r,
@@ -1531,23 +1572,31 @@ def register_cars(
                         "exterior_id": new_id + 2000,
                     },
                 }
-            if len(entries) + 3 > root_limit:
+            if len(entries) + len(all_clones) + 3 > root_limit:
                 failed.append(
                     {
                         **r,
                         "ok": False,
                         "cause": "root entry limit",
-                        "error": f"{len(entries)} root entries; the limit is {root_limit} (--root-limit)",
+                        "error": f"{len(entries) + len(all_clones)} root entries; the limit is {root_limit} (--root-limit)",
                     }
                 )
                 continue
-            clone_vehicle.register_clones(stream, entries, clones, r["host"], r["spool_id"])
+            all_clones.extend(clones)
+            car_specs.append((r["host"], r["spool_id"], len(clones)))
             cars.append(r["entry"])
             plan.append({"chunk": str(chunk_path), "chunk_id": chunk_id, "spool_id": r["spool_id"], "host": r["host"]})
+        if all_clones:
+            _register_clones_bulk(stream, entries, ssic, orig_records, all_clones, car_specs)
         records = {s: i for s, i, _ in clone_vehicle.sslp_records(stream, entries)}
         for c in cars:
             c["vehc"] = [records[c["spool_id"] + k] for k in clone_vehicle.KIND_OFFSETS]
-        clashes = port_car.uid_clashes(stream, entries, {i for c in cars for i in c["vehc"]})
+        clashes = port_car.uid_clashes(
+            stream,
+            entries,
+            {i for c in cars for i in c["vehc"]},
+            base_uids=car_manager.archive_uids(dsf),
+        )
         if clashes:
             return (
                 cars,
@@ -1844,41 +1893,61 @@ def lint_all(
     the defined UIDs of the `defined` spool IDs; src/dsfforza/build/pack_reuse.py). `out`: the merged archive,
     or its merge plan (MERGE_PLAN, a .json: lint-many --plan merges the cars in memory)."""
 
+    import tempfile
+
     from dsfforza.build import jobpool
 
+    if not cars:
+        return {}
     flags = gentle.creation_flags(gentle.IDLE if os.name == "nt" else 0)
-    processes = max(1, min(parallel, -(-len(cars) // LINT_GROUP)))
-    # Slots of the machine's job pool (jobpool.py): one waited for, the rest as free now.
-    slots = jobpool.lease("lint", processes, LINT_RAM, log=log, child=True)
-    processes = len(slots)
-    size = -(-len(cars) // processes) if cars else 1
-    groups = [cars[k : k + size] for k in range(0, len(cars), size)]
-    for extra in slots[max(1, len(groups)) :]:  # fewer groups than slots: no process for these
-        extra.release()
-    procs = []
+    # Build the cross-vehicle UID/sound tables once inside a single `upvh lint-many --jobs N`
+    # process instead of repeating that scan per worker process; keep small batches at 1 worker
+    # to avoid subprocess-pool spawn overhead.
+    wanted = max(1, min(parallel, -(-len(cars) // 8))) if len(cars) > 8 else 1
+    slots = jobpool.lease("lint", wanted, LINT_RAM, log=log, child=True)
+    workers = len(slots)
+    source = ["--plan", str(out)] if Path(out).suffix == ".json" else [str(out)]
+    command = [
+        sys.executable,
+        "-m",
+        "dsfforza.formats.upvh",
+        "lint-many",
+        *source,
+        "--vanilla",
+        str(dsf),
+        "--jobs",
+        str(workers),
+    ]
+    if facts:
+        command += ["--facts"]
+    spec_path: Path | None = None
     try:
-        for n, group in enumerate(groups):
-            source = ["--plan", str(out)] if Path(out).suffix == ".json" else [str(out)]
-            command = [sys.executable, "-m", "dsfforza.formats.upvh", "lint-many", *source, "--vanilla", str(dsf)]
-            for c in group:
+        if len(cars) > 32:
+            spec = {
+                "cars": [f"{c['spool_id']}:{c['host']}" for c in cars],
+                "plain_glass": [c["spool_id"] for c in cars if plain_glass(c)],
+                "defined": [c["spool_id"] for c in cars if facts and c["spool_id"] in defined],
+            }
+            fd, raw_path = tempfile.mkstemp(prefix="dsff-lint-", suffix=".json")
+            os.close(fd)
+            spec_path = Path(raw_path)
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            command += ["--cars-file", str(spec_path)]
+        else:
+            for c in cars:
                 command += ["--car", f"{c['spool_id']}:{c['host']}"]
                 if plain_glass(c):
                     command += ["--plain-glass", str(c["spool_id"])]
                 if facts and c["spool_id"] in defined:
                     command += ["--defined", str(c["spool_id"])]
-            if facts:
-                command += ["--facts"]
-            procs.append(
-                (
-                    group,
-                    subprocess.Popen(
-                        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=flags
-                    ),
-                )
-            )
-            jobpool.adopt(slots[n], procs[-1][1])  # it ends with this process, its memory counts against its slot
-        return _lint_results(procs, log)
+        proc = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=flags
+        )
+        jobpool.adopt(slots[0], proc)
+        return _lint_results([(cars, proc)], log)
     finally:
+        if spec_path is not None:
+            spec_path.unlink(missing_ok=True)
         for slot in slots:
             slot.release()
 
@@ -2558,9 +2627,22 @@ def store_cars(store, reuse: Reuse | None, jobs: list[dict], work: Path, results
     --resume), into the car store for every other build (the same car is kept once; only
     under a reusable builder version, carstore.Store.put); not the ones it took from the
     store. Then let the store evict what it doesn't keep."""
-    for job in jobs:
-        if results.get(job["media"], {}).get("ok") and (reuse is None or reuse.taken_from.get(job["media"]) != STORE):
-            store.put(work, job["media"], Path(job["sound_dir"]))
+    from concurrent.futures import ThreadPoolExecutor
+
+    current = builder_version.read()
+    todo = [
+        job
+        for job in jobs
+        if results.get(job["media"], {}).get("ok") and (reuse is None or reuse.taken_from.get(job["media"]) != STORE)
+    ]
+    if todo and builder_version.reusable(current):
+        if len(todo) > 1:
+            workers = min(8, os.cpu_count() or 4, len(todo))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda j: store.put(work, j["media"], Path(j["sound_dir"]), builder=current), todo))
+        else:
+            job = todo[0]
+            store.put(work, job["media"], Path(job["sound_dir"]), builder=current)
     store.evict()
 
 
@@ -2746,6 +2828,42 @@ def report_lint(cars: list[dict], progress) -> None:
         emit(progress, "lint_failed", media=c["media"], text=c.get("lint"))
 
 
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _sha256_file_cached(path: Path) -> str:
+    """SHA-256 hex digest of `path`, cached in memory and on disk by `(path, size, mtime_ns)`."""
+    resolved = os.path.normcase(str(path.resolve()))
+    st = path.stat()
+    key = (resolved, st.st_size, st.st_mtime_ns)
+    hit = _SHA256_CACHE.get(key)
+    if hit is not None:
+        return hit
+    cache_root = Path(os.environ["DSFFORZA_CACHE_DIR"]) if os.environ.get("DSFFORZA_CACHE_DIR") else REPO / "out" / "cache"
+    cache_file = cache_root / "file-sha256.json"
+    disk = _fs.read_json(cache_file)
+    if isinstance(disk, dict):
+        entry = disk.get(resolved)
+        if (
+            isinstance(entry, dict)
+            and entry.get("size") == st.st_size
+            and entry.get("mtime_ns") == st.st_mtime_ns
+            and isinstance(entry.get("sha256"), str)
+        ):
+            _SHA256_CACHE[key] = entry["sha256"]
+            return entry["sha256"]
+    digest = _fs.sha256_file(path)
+    _SHA256_CACHE[key] = digest
+    if cache_root.is_dir():
+        entries = dict(disk) if isinstance(disk, dict) else {}
+        entries[resolved] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+        while len(entries) > 16:
+            entries.pop(next(iter(entries)))
+        with contextlib.suppress(OSError):
+            _fs.write_atomic(cache_file, json.dumps(entries, indent=1, sort_keys=True), keep_if_locked=True)
+    return digest
+
+
 def write_manifest(
     args, dsf: Path, out_dir: Path, archive: Path, cars: list[dict], failed: list[dict], port_args, port_options
 ) -> Path:
@@ -2757,7 +2875,7 @@ def write_manifest(
     manifest = {
         "archive": str(archive),
         "vanilla": str(dsf),
-        "vanilla_sha256": _fs.sha256_file(dsf).upper(),
+        "vanilla_sha256": _sha256_file_cached(dsf).upper(),
         "host": port_args.host,
         "sound_host": port_args.sound_host,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),

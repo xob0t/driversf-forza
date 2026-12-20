@@ -45,6 +45,7 @@ import json
 import re
 import struct
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from dsfforza.build import _fs, builder_version
@@ -178,16 +179,165 @@ def _vsct_problems(data: bytes, vsct, host: int | None) -> list[str]:
     return [] if ids == {host} else [f"{CAR}: VSCT records are for {sorted(ids)}, not the host {host}"]
 
 
-def _vehc_problems(k: int, e) -> list[str]:
+@dataclass(frozen=True)
+class CarSpSummary:
+    """Shallow single-pass summary of a `car.sp` CHNK (skips SBMC/VXCK/IXCK/TEXC/MARP)."""
+
+    root: object | None
+    parse_error: str | None
+    version: int | None
+    version_error: str | None
+    vehc_children: tuple[list | None, ...]
+    id_fields: tuple[tuple[str, int], ...]
+    shader_uids: frozenset[bytes]
+    needs_rear_hubs: bool
+
+
+def _shallow_children(stream: io.BytesIO, offset: int) -> list:
+    try:
+        return read_chunk(stream, offset, depth=0).entries
+    except (ValueError, struct.error):
+        return []
+
+
+def _scan_maco_shader_uids(car_sp: bytes, stream: io.BytesIO, maco_offset: int, known: set[bytes], out: set[bytes]) -> None:
+    for marc in _shallow_children(stream, maco_offset):
+        if marc.tag != "MARC":
+            continue
+        for leaf in _shallow_children(stream, marc.offset):
+            if leaf.tag == "MARH":
+                if leaf.size >= 40 and leaf.offset + 40 <= len(car_sp):
+                    uid = car_sp[leaf.offset + 16 : leaf.offset + 24]
+                    if uid in known:
+                        out.add(uid)
+                break
+
+
+def _scan_vehc_shader_uids(car_sp: bytes, stream: io.BytesIO, vehc_children: list, known: set[bytes], out: set[bytes]) -> None:
+    """Shallow-walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH to collect known GPCH UIDs."""
+    for top in vehc_children:
+        if top.tag != "MDXN":
+            continue
+        for sub in _shallow_children(stream, top.offset):
+            if sub.tag != "DRSP":
+                continue
+            for entry in _shallow_children(stream, sub.offset):
+                if entry.tag == "MACO":
+                    _scan_maco_shader_uids(car_sp, stream, entry.offset, known, out)
+
+
+def _scan_full_nonr(car_sp: bytes, stream: io.BytesIO, vehc_children: list) -> tuple[tuple[tuple[str, int], ...], bool]:
+    """Read VEHC 0's NONR subtree (small: MODL/UPVH/VO3D/VSRT/SPSR) for model-ID fields and rear hubs."""
+    from dsfforza.build.clone_vehicle import ID_FIELDS
+    from dsfforza.formats import upvh
+    from dsfforza.formats.chnk import walk
+
+    found_ids: list[tuple[str, int]] = []
+    needs_rear_hubs = False
+    for child_entry in vehc_children:
+        if child_entry.tag == "MDXN":
+            continue
+        if child_entry.tag == "NONR":
+            try:
+                nonr_entries = read_chunk(stream, child_entry.offset).entries
+            except (ValueError, struct.error):
+                continue
+            for _, node in walk(nonr_entries):
+                at = ID_FIELDS.get(node.tag)
+                if at is not None and node.children is None and at + 4 <= node.size and node.offset + at + 4 <= len(car_sp):
+                    found_ids.append((node.tag, struct.unpack_from("<I", car_sp, node.offset + at)[0]))
+                if node.tag == "UPVH" and node.children is None and node.offset + node.size <= len(car_sp):
+                    raw = car_sp[node.offset : node.offset + node.size]
+                    if raw[:4] == b"AWHF":
+                        try:
+                            hierarchy = upvh.parse(raw)
+                            if any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records):
+                                needs_rear_hubs = True
+                        except (ValueError, struct.error, IndexError):
+                            pass
+        else:
+            at = ID_FIELDS.get(child_entry.tag)
+            if at is not None and at + 4 <= child_entry.size and child_entry.offset + at + 4 <= len(car_sp):
+                found_ids.append((child_entry.tag, struct.unpack_from("<I", car_sp, child_entry.offset + at)[0]))
+    return tuple(found_ids), needs_rear_hubs
+
+
+def inspect_car_sp(car_sp: bytes) -> CarSpSummary:
+    """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
+    `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
+    from dsfforza.convert import lamp_shaders
+
+    stream = io.BytesIO(car_sp)
+    try:
+        root = read_chunk(stream, 0, depth=0)
+    except (ValueError, struct.error) as error:
+        return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False)
+    version: int | None = None
+    version_error: str | None = None
+    try:
+        version = _vehicle_version(car_sp, root)
+    except ValueError as error:
+        version_error = str(error)
+    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
+    shader_uids: set[bytes] = set()
+    vehc_children: list[list | None] = []
+    found_ids: tuple[tuple[str, int], ...] = ()
+    needs_rear_hubs = False
+    for idx, entry in enumerate(root.entries):
+        if entry.tag != "VEHC":
+            if idx < 3:
+                vehc_children.append(None)
+            continue
+        kids: list | None = None
+        if entry.size >= HEADER.size and entry.offset + HEADER.size <= len(car_sp):
+            try:
+                kids = read_chunk(stream, entry.offset, depth=0).entries
+            except (ValueError, struct.error):
+                kids = None
+        if idx < 3:
+            vehc_children.append(kids)
+        if kids:
+            if idx == 0:
+                found_ids, needs_rear_hubs = _scan_full_nonr(car_sp, stream, kids)
+            _scan_vehc_shader_uids(car_sp, stream, kids, known, shader_uids)
+    return CarSpSummary(
+        root=root,
+        parse_error=None,
+        version=version,
+        version_error=version_error,
+        vehc_children=tuple(vehc_children),
+        id_fields=found_ids,
+        shader_uids=frozenset(shader_uids),
+        needs_rear_hubs=needs_rear_hubs,
+    )
+
+
+def _vehc_problems(k: int, e, kids: list | None = None) -> list[str]:
     """A VEHC is a CHNK whose entries lie inside it; its NONR fits kind k's slot buffer."""
-    if not e.children:
+    children = e.children if kids is None else kids
+    if not children:
         return [f"{CAR}: VEHC {k} is not a CHNK"]
     out = []
-    for kid in e.children:
+    for kid in children:
         if kid.offset + kid.size > e.offset + e.size:  # offsets are from the file's start
             out.append(f"{CAR}: VEHC {k}: {kid.tag} ends past the VEHC")
         if kid.tag == "NONR" and kid.size > NONR_LIMITS[k]:
             out.append(f"{CAR}: VEHC {k}: NONR {kid.size:#x} is larger than the slot buffer {NONR_LIMITS[k]:#x}")
+    return out
+
+
+def _model_id_problems_from_fields(
+    found: list[tuple[str, int]] | tuple[tuple[str, int], ...], model_id: int | None, *, has_children: bool
+) -> list[str]:
+    from dsfforza.build.clone_vehicle import ID_FIELDS
+
+    if model_id is None or not has_children:
+        return []
+    tags = sorted(tag for tag, _ in found)
+    out = []
+    if tags != sorted(ID_FIELDS):
+        out.append(f"{CAR}: the full VEHC's model-ID fields are {tags}, not {sorted(ID_FIELDS)} once each")
+    out += [f"{CAR}: {tag} holds model ID {v}, the manifest says {model_id}" for tag, v in found if v != model_id]
     return out
 
 
@@ -196,17 +346,10 @@ def _model_id_problems(stream, vehc, model_id: int | None) -> list[str]:
     UPVH), as a vanilla car's kind 0 entry does: dsfcars.asi writes the listed ID into
     exactly these fields."""
     from dsfforza.build.car_package import id_fields
-    from dsfforza.build.clone_vehicle import ID_FIELDS
 
     if model_id is None or not vehc.children:
         return []
-    found = id_fields(stream, vehc)
-    tags = sorted(tag for tag, _ in found)
-    out = []
-    if tags != sorted(ID_FIELDS):
-        out.append(f"{CAR}: the full VEHC's model-ID fields are {tags}, not {sorted(ID_FIELDS)} once each")
-    out += [f"{CAR}: {tag} holds model ID {v}, the manifest says {model_id}" for tag, v in found if v != model_id]
-    return out
+    return _model_id_problems_from_fields(id_fields(stream, vehc), model_id, has_children=True)
 
 
 def _vehicle_version(data: bytes, root) -> int:
@@ -228,27 +371,32 @@ def _vehicle_version(data: bytes, root) -> int:
     return expected
 
 
-def car_sp_problems(data: bytes, model_id: int | None = None, host: int | None = None) -> list[str]:
+def car_sp_problems(
+    data: bytes,
+    model_id: int | None = None,
+    host: int | None = None,
+    *,
+    summary: CarSpSummary | None = None,
+) -> list[str]:
     """What is wrong with car.sp for dsfcars.asi's loader (pkg_open's checks, plus the
     model ID and the VSCT records' host)."""
-    stream = io.BytesIO(data)
-    try:
-        root = read_chunk(stream, 0)
-    except (ValueError, struct.error) as error:
-        return [f"{CAR}: not a CHNK ({error})"]
+    info = inspect_car_sp(data) if summary is None else summary
+    if info.parse_error is not None or info.root is None:
+        return [f"{CAR}: not a CHNK ({info.parse_error})"]
+    if info.version_error is not None:
+        return [f"{CAR}: {info.version_error}"]
+    root = info.root
     out = []
-    try:
-        _vehicle_version(data, root)
-    except ValueError as error:
-        return [f"{CAR}: {error}"]
     tags = [e.tag for e in root.entries]
     if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
         return [*out, f"{CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
     out += _vsct_problems(data, root.entries[3], host)
     for k, e in enumerate(root.entries[:3]):
-        out += _vehc_problems(k, e)
-    out += _model_id_problems(stream, root.entries[0], model_id)
-    out += _shader_problems(data)
+        kids = info.vehc_children[k] if k < len(info.vehc_children) else None
+        out += _vehc_problems(k, e, kids)
+    has_full_kids = bool(info.vehc_children and info.vehc_children[0])
+    out += _model_id_problems_from_fields(info.id_fields, model_id, has_children=has_full_kids)
+    out += _shader_problems(data, summary=info)
     return out
 
 
@@ -349,7 +497,14 @@ def manifest_problems(m) -> list[str]:
 # --- writing and checking a package --------------------------------------------------------
 
 
-def write(out: Path, manifest: dict, car_sp: bytes, images: dict[str, bytes]) -> Path:
+def write(
+    out: Path,
+    manifest: dict,
+    car_sp: bytes,
+    images: dict[str, bytes],
+    *,
+    summary: CarSpSummary | None = None,
+) -> Path:
     """Write a package: the manifest (car.sha256 set from car_sp, images from what is given),
     car.sp and the images ({member name: bytes}). Stored, not deflated: car.sp is mostly
     compressed textures and the picture is DXT5. Returns the path."""
@@ -358,7 +513,7 @@ def write(out: Path, manifest: dict, car_sp: bytes, images: dict[str, bytes]) ->
     manifest["car"]["sha256"] = sha256(car_sp)
     manifest["images"] = {k: v for k, v in IMAGE_MEMBERS.items() if v in images}
     problems = manifest_problems(manifest)
-    problems += _shader_problems(car_sp, manifest.get("requires"))
+    problems += _shader_problems(car_sp, manifest.get("requires"), summary=summary)
     if problems:
         raise ValueError("; ".join(problems))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -409,53 +564,73 @@ def emblem_problems(data: bytes) -> list[str]:
     return []
 
 
-def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict) -> list[str]:
+def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict, *, loaded: dict | None = None) -> list[str]:
     """car.sp against the manifest, and each image the manifest names."""
     out = []
     car = manifest.get("car")
     data = z.read(CAR)
+    if loaded is not None:
+        loaded["car_sp"] = data
+    summary = inspect_car_sp(data)
     if isinstance(car, dict):
         if car.get("sha256") != sha256(data):
             out.append(f"{CAR}: SHA-256 differs from the manifest's")
         mid = car.get("model_id") if _is_int(car.get("model_id")) else None
         host = car.get("host") if _is_int(car.get("host")) else None
-        out += car_sp_problems(data, mid, host)
-    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict))
+        out += car_sp_problems(data, mid, host, summary=summary)
+    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict), summary=summary)
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in names]
     out += [f"{m} is in the zip but not in images" for m in IMAGE_MEMBERS.values() if m in names and m not in listed]
+    loaded_images = loaded["images"] if loaded is not None else None
     for member in (BADGE, PLATE):
         if member in names:
-            out += _glyph_problems(member, z.read(member))
+            raw = z.read(member)
+            if loaded_images is not None and member in listed:
+                loaded_images[member] = raw
+            out += _glyph_problems(member, raw)
     if PICTURE in names:
-        out += _picture_problems(z.read(PICTURE))
+        raw = z.read(PICTURE)
+        if loaded_images is not None and PICTURE in listed:
+            loaded_images[PICTURE] = raw
+        out += _picture_problems(raw)
     if EMBLEM in names:
-        out += emblem_problems(z.read(EMBLEM))
+        raw = z.read(EMBLEM)
+        if loaded_images is not None and EMBLEM in listed:
+            loaded_images[EMBLEM] = raw
+        out += emblem_problems(raw)
     return out
 
 
-def validate(path: Path) -> list[str]:
-    """Everything wrong with a package; empty when the manager may install it."""
+def _validate_open(path: Path, *, collect: bool = False) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes]]:
     try:
         z = zipfile.ZipFile(path)
     except (OSError, zipfile.BadZipFile) as error:
-        return [f"not a zip ({error})"]
+        return [f"not a zip ({error})"], None, None, {}
     with z:
         names = z.namelist()
         out = [f"unexpected member {n!r}" for n in names if n not in MEMBERS]
         if len(set(names)) != len(names):
             out.append("a member is stored twice")
         if MANIFEST not in names or CAR not in names:
-            return [*out, f"{MANIFEST} and {CAR} are required"]
+            return [*out, f"{MANIFEST} and {CAR} are required"], None, None, {}
         try:
             manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            return [*out, f"{MANIFEST}: {error}"]
+            return [*out, f"{MANIFEST}: {error}"], None, None, {}
         out += manifest_problems(manifest)
+        loaded: dict | None = {"car_sp": None, "images": {}} if collect else None
         if isinstance(manifest, dict):
-            out += _member_problems(z, names, manifest)
-    return out
+            out += _member_problems(z, names, manifest, loaded=loaded)
+    if loaded is not None and isinstance(manifest, dict):
+        return out, manifest, loaded["car_sp"], loaded["images"]
+    return out, None, None, {}
+
+
+def validate(path: Path) -> list[str]:
+    """Everything wrong with a package; empty when the manager may install it."""
+    return _validate_open(path, collect=False)[0]
 
 
 def requires_of(path: Path) -> set[str]:
@@ -472,13 +647,11 @@ def requires_of(path: Path) -> set[str]:
 
 def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
     """(manifest, car.sp, {image member: bytes}) of a valid package; ValueError otherwise."""
-    problems = validate(path)
+    problems, manifest, car_sp, images = _validate_open(path, collect=True)
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
-    with zipfile.ZipFile(path) as z:
-        manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
-        images = {m: z.read(m) for m in manifest.get("images", {}).values()}
-        return manifest, z.read(CAR), images
+    assert manifest is not None and car_sp is not None
+    return manifest, car_sp, images
 
 
 # --- from a port_batch build ------------------------------------------------------------------
@@ -525,44 +698,20 @@ def _load_cached_image(gui, path: Path):
         return None
 
 
-def _car_sp_shader_uids(car_sp: bytes) -> set[bytes]:
+def _car_sp_shader_uids(car_sp: bytes, *, summary: CarSpSummary | None = None) -> set[bytes]:
     """All custom FORZA_* GPCH UIDs (active or retired) referenced on any pass in `car_sp`."""
-    from dsfforza.convert import lamp_shaders
-    from dsfforza.formats import chnk
-
-    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
-    found: set[bytes] = set()
-    stream = io.BytesIO(car_sp)
-    try:
-        entries = chnk.read_chunk(stream).entries
-    except (ValueError, struct.error):
-        return found
-    for root in entries:
-        if root.tag != "VEHC":
-            continue
-        mdxn = chnk.child(root, "MDXN", None)
-        if mdxn is None:
-            continue
-        drsp = chnk.child(mdxn, "DRSP", None)
-        if drsp is None:
-            continue
-        for entry in drsp.children:
-            if entry.tag != "MACO":
-                continue
-            for marc in entry.children:
-                if marc.tag != "MARC":
-                    continue
-                marh = chnk.child(marc, "MARH", None)
-                if marh is None:
-                    continue
-                mh = struct.unpack_from("<10I", chnk.leaf_bytes(stream, marh))
-                uid = struct.pack("<II", mh[4], mh[5])
-                if uid in known:
-                    found.add(uid)
-    return found
+    if summary is not None:
+        return set(summary.shader_uids)
+    return set(inspect_car_sp(car_sp).shader_uids)
 
 
-def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = True) -> list[str]:
+def _shader_problems(
+    car_sp: bytes,
+    requires=None,
+    *,
+    include_retired: bool = True,
+    summary: CarSpSummary | None = None,
+) -> list[str]:
     """Validate the runtime features used by the car.
 
     - Retired v1 (0xF024A001..05), v2 cover (0xF024A014..15), and v3 cover (0xF024A024..25) UIDs
@@ -577,21 +726,21 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
     """
     from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
 
-    uids = _car_sp_shader_uids(car_sp)
+    info = inspect_car_sp(car_sp) if summary is None else summary
+    uids = info.shader_uids
     out: list[str] = []
     if requires is not None:
         from dsfforza.convert.forza2dsf import hubs
 
-        try:
-            version = _vehicle_version(car_sp, read_chunk(io.BytesIO(car_sp), depth=0))
-        except (ValueError, struct.error) as error:
-            out.append(f"{CAR}: {error}")
-        else:
-            if version == vehicle_spool.EXTENDED_VERSION and (
-                not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
-            ):
-                out.append(f"{CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires")
-        if hubs.needs_runtime(car_sp) and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
+        if info.parse_error is not None:
+            out.append(f"{CAR}: {info.parse_error}")
+        elif info.version_error is not None:
+            out.append(f"{CAR}: {info.version_error}")
+        elif info.version == vehicle_spool.EXTENDED_VERSION and (
+            not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
+        ):
+            out.append(f"{CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires")
+        if info.needs_rear_hubs and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
             out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
     if include_retired:
         retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
@@ -625,12 +774,13 @@ def _shader_problems(car_sp: bytes, requires=None, *, include_retired: bool = Tr
     return out
 
 
-def shader_requirements(car_sp: bytes) -> list[str]:
+def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -> list[str]:
     """Only require runtime features present in the final car."""
     from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
     from dsfforza.convert.forza2dsf import hubs
 
-    uids = _car_sp_shader_uids(car_sp)
+    info = inspect_car_sp(car_sp) if summary is None else summary
+    uids = info.shader_uids
     retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
     if retired:
         raise ValueError(
@@ -646,9 +796,13 @@ def shader_requirements(car_sp: bytes) -> list[str]:
         requires.append(decal_shaders.TRIM_CAPABILITY)
     if dash_shader.UID in uids:
         requires.append(dash_shader.CAPABILITY)
-    if hubs.needs_runtime(car_sp):
+    if info.needs_rear_hubs:
         requires.append(hubs.CAPABILITY)
-    if _vehicle_version(car_sp, read_chunk(io.BytesIO(car_sp), depth=0)) == vehicle_spool.EXTENDED_VERSION:
+    if info.parse_error is not None:
+        raise ValueError(info.parse_error)
+    if info.version_error is not None:
+        raise ValueError(info.version_error)
+    if info.version == vehicle_spool.EXTENDED_VERSION:
         requires.append(vehicle_spool.CAPABILITY)
     return requires
 
@@ -764,9 +918,10 @@ def _pack_one_car(
     images[EMBLEM] = emblem
     model_id = car["spool_id"]
     _, car_sp = car_package.make_bytes(build / "work" / f"{car['media']}.chnk", None, car["host"], vanilla)
+    summary = inspect_car_sp(car_sp)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
-    requires.extend(shader_requirements(car_sp))
+    requires.extend(shader_requirements(car_sp, summary=summary))
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
     if car_builder is not None:
@@ -792,7 +947,7 @@ def _pack_one_car(
     sound_host = (car.get("sound") or {}).get("sound_host")
     if _is_int(sound_host):
         manifest["car"]["sound_host"] = sound_host
-    path = write(out_dir / f"{manifest['key']}{SUFFIX}", manifest, car_sp, images)
+    path = write(out_dir / f"{manifest['key']}{SUFFIX}", manifest, car_sp, images, summary=summary)
     return path, len(car_sp), sorted(images)
 
 
@@ -915,7 +1070,7 @@ def pack(
     if len(unique_tasks) > 1:
         if vanilla.is_file():
             car_package.host_vsct_map(vanilla)
-        workers = min(8, os.cpu_count() or 4, len(unique_tasks))
+        workers = min(os.cpu_count() or 8, len(unique_tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             unique_results = list(
                 pool.map(

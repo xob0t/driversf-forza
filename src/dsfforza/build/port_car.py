@@ -1123,7 +1123,10 @@ def build_car(
             log(f"{car.name}: checking artwork and cabin budgets without calipers")
             use_calipers = False
             interior_ok = exterior_ok = False
-            retry_cache.clear()  # cached interior and body carry the previous UPVH panel numbering
+            # Drop only entries carrying UPVH panel numbering or UPVH byte offsets; keep
+            # caliper-independent work (blur disc, cutout/trim split, cockpit fit, plates,
+            # textures/DDS, damage geometry grids/boxes).
+            _drop_caliper_retry_entries(retry_cache)
             continue
         if candidate is not None:
             trial, trial_report, trial_checks, _ = candidate
@@ -1255,21 +1258,73 @@ def apply_handling(
     return {"source": gamedb.name, "changed": len(changes), "mass": round(forza.mass, 1), "drive": forza.drive}
 
 
-def uid_clashes(stream, entries, new_indices: set[int]) -> dict[int, list[str]]:
+_CALIPER_RETRY_KEEP = frozenset(
+    {
+        "blur_disc",
+        "_cut_trim_sets",
+        "cockpit_fit",
+        "_pe_sets",
+        "tex_plan",
+        "tex_dds",
+        "dmg_boxes",
+        "_dmg_grids",
+        "_dmg_disp_cache",
+        "_dmg_uv1_cache",
+    }
+)
+
+
+def _drop_caliper_retry_entries(retry_cache: dict) -> None:
+    """Keep only caliper-independent retry_cache entries; drop everything tied to UPVH panel
+    numbering, UPVH byte offsets, or unknown per-attempt state."""
+    for key in list(retry_cache):
+        tag = key[0] if isinstance(key, tuple) and key else key
+        if tag not in _CALIPER_RETRY_KEEP:
+            del retry_cache[key]
+
+
+def uid_clashes(
+    stream,
+    entries,
+    new_indices: set[int],
+    *,
+    base_uids: frozenset[bytes] | None = None,
+) -> dict[int, list[str]]:
     """For each new VEHC, the resource and MODL part UIDs it defines that another
     VEHC defines too (both are keys of global tables in the game)."""
+    from dsfforza.build import car_manager
 
-    def defined(e):
-        return clone_vehicle.defined_uids(stream, e) + clone_vehicle.part_uids(stream, e)
+    def defined(e) -> set[bytes]:
+        if e.children is None:
+            return car_manager._vehc_defined_uids(stream, e)
+        return set(clone_vehicle.defined_uids(stream, e)) | set(clone_vehicle.part_uids(stream, e))
+
+    if base_uids is not None:
+        new_defs = {index: defined(entries[index]) for index in new_indices}
+        new_counts: dict[bytes, int] = {}
+        for uids in new_defs.values():
+            for uid in uids:
+                new_counts[uid] = new_counts.get(uid, 0) + 1
+        out = {}
+        for index, uids in new_defs.items():
+            bad = sorted(u.hex() for u in uids if u in base_uids or new_counts[u] > 1)
+            if bad:
+                out[index] = bad
+        return out
 
     owners: dict[bytes, set[int]] = {}
+    cached_new: dict[int, set[bytes]] = {}
     for index, e in enumerate(entries):
         if e.tag == "VEHC":
-            for uid in defined(e):
+            uids = defined(e)
+            if index in new_indices:
+                cached_new[index] = uids
+            for uid in uids:
                 owners.setdefault(uid, set()).add(index)
     out = {}
     for index in new_indices:
-        bad = sorted({u.hex() for u in defined(entries[index]) if len(owners[u]) > 1})
+        uids = cached_new[index] if index in cached_new else defined(entries[index])
+        bad = sorted(u.hex() for u in uids if len(owners[u]) > 1)
         if bad:
             out[index] = bad
     return out

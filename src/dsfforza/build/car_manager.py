@@ -63,6 +63,7 @@ ARCHIVE = Path("Install") / "dngvehicles.sp"
 ARCHIVE_UID_CACHE_ENV = "DSFFORZA_ARCHIVE_UID_CACHE"
 ARCHIVE_UID_CACHE_MAX = 8  # LRU entries kept in the on-disk archive UID cache
 _ARCHIVE_UIDS_CACHE: dict[tuple[str, int, int], frozenset[bytes]] = {}
+_ARCHIVE_IDS_CACHE: dict[tuple[str, int, int], frozenset[int]] = {}
 MAX_BASE_ID = dsfcar.MAX_BASE_ID
 PLUGIN = Path("plugins") / "dsfcars.asi"
 # The plugin's capability marker (tools/asi/src/patch.h DSF_CAPABILITIES_MARKER): then
@@ -149,16 +150,25 @@ def id_order() -> list[int]:
 def archive_ids(archive: Path) -> set[int]:
     """Base model IDs (kind 0 records) of a vehicle archive's SSLP; empty when there is none."""
     from dsfforza.build.clone_vehicle import read_leaf
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicles import find, parse_sslp
 
     if not archive.exists():
         return set()
+    st = archive.stat()
+    key = (os.path.normcase(str(archive.resolve())), st.st_size, st.st_mtime_ns)
+    cached = _ARCHIVE_IDS_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
     with archive.open("rb") as stream:
-        root = read_chunk(stream, 0, depth=3)  # root, SSIC, NONR: the SSLP leaf
+        root = read_root(stream)
         nonr = find(find(root.entries, "SSIC").children, "NONR")
         records = parse_sslp(read_leaf(stream, find(nonr.children, "SSLP")))
-    return {spool_id for spool_id, _, kind in records if kind == 0}
+    ids = frozenset(spool_id for spool_id, _, kind in records if kind == 0)
+    if len(_ARCHIVE_IDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
+        _ARCHIVE_IDS_CACHE.clear()
+    _ARCHIVE_IDS_CACHE[key] = ids
+    return set(ids)
 
 
 def _encode_uids(uids: set[bytes] | frozenset[bytes]) -> str:
@@ -273,17 +283,24 @@ def sp_uids(source: bytes | Path) -> frozenset[bytes]:
         return _stream_defined_uids(stream)
 
 
-def _archive_uid_cache_path() -> Path | None:
+def _archive_uid_cache_path(cache_dir: Path | None = None) -> Path | None:
     """On-disk archive UID cache path (outside the game folder), or None when disabled."""
     env = os.environ.get(ARCHIVE_UID_CACHE_ENV)
     if env is not None:
         return None if env.strip().lower() in ("off", "0", "") else Path(env)
+    if cache_dir is not None:
+        return Path(cache_dir) / "archive-uids.json"
+    env_cache = os.environ.get("DSFFORZA_CACHE_DIR")
+    if env_cache and env_cache.strip():
+        return Path(env_cache) / "archive-uids.json"
     base = os.environ.get("LOCALAPPDATA") or (Path.home() / ".cache")
     return Path(base) / "dsfforza" / "archive-uids.json"
 
 
-def _read_archive_uid_cache(resolved: str, size: int, mtime_ns: int) -> frozenset[bytes] | None:
-    path = _archive_uid_cache_path()
+def _read_archive_uid_cache(
+    resolved: str, size: int, mtime_ns: int, *, cache_dir: Path | None = None
+) -> frozenset[bytes] | None:
+    path = _archive_uid_cache_path(cache_dir)
     if path is None or not path.is_file():
         return None
     raw = _fs.read_json(path)
@@ -298,8 +315,10 @@ def _read_archive_uid_cache(resolved: str, size: int, mtime_ns: int) -> frozense
     return _decode_uids(item.get("data"))
 
 
-def _write_archive_uid_cache(resolved: str, size: int, mtime_ns: int, uids: frozenset[bytes]) -> None:
-    path = _archive_uid_cache_path()
+def _write_archive_uid_cache(
+    resolved: str, size: int, mtime_ns: int, uids: frozenset[bytes], *, cache_dir: Path | None = None
+) -> None:
+    path = _archive_uid_cache_path(cache_dir)
     if path is None or not uids:
         return
     raw = _fs.read_json(path) if path.is_file() else None
@@ -316,7 +335,7 @@ def _write_archive_uid_cache(resolved: str, size: int, mtime_ns: int, uids: froz
         _fs.write_atomic(path, json.dumps({"format": 1, "entries": entries}, sort_keys=True), keep_if_locked=True)
 
 
-def archive_uids(archive: Path) -> frozenset[bytes]:
+def archive_uids(archive: Path, *, cache_dir: Path | None = None) -> frozenset[bytes]:
     """All resource and MODL part UIDs defined by a vehicle archive's VEHCs; empty when absent.
 
     Cached in memory and on disk (keyed by resolved path, size and mtime_ns) so reading the
@@ -330,7 +349,7 @@ def archive_uids(archive: Path) -> frozenset[bytes]:
     cached = _ARCHIVE_UIDS_CACHE.get(mem_key)
     if cached is not None:
         return cached
-    disk_uids = _read_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns)
+    disk_uids = _read_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns, cache_dir=cache_dir)
     if disk_uids is not None:
         if len(_ARCHIVE_UIDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
             _ARCHIVE_UIDS_CACHE.clear()
@@ -341,7 +360,7 @@ def archive_uids(archive: Path) -> frozenset[bytes]:
     if len(_ARCHIVE_UIDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
         _ARCHIVE_UIDS_CACHE.clear()
     _ARCHIVE_UIDS_CACHE[mem_key] = uids
-    _write_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns, uids)
+    _write_archive_uid_cache(resolved, st.st_size, st.st_mtime_ns, uids, cache_dir=cache_dir)
     return uids
 
 
@@ -389,7 +408,9 @@ class Manager:
         self.cars_dir = self.game / CARS_DIR
         self.archive = archive or self.game / ARCHIVE
         self.gui_base = Path(gui_base) if gui_base else self.game  # the game files car_gui starts from
-        self.defer_gui = False  # batch(): the GUI copies are made once, at its end
+        self.defer_gui = False  # batch(): defer save() and GUI/traffic writes to batch exit
+        self._batch_depth = 0
+        self._dirty = False
         self.log = log
         self._manifests: dict[str, dict | None] = {}  # key -> its car.json, read once
         self._car_uids: dict[str, tuple[str | None, frozenset[bytes]]] = {}
@@ -578,7 +599,14 @@ class Manager:
         _write_text(self.cars_dir / STATE, json.dumps(self.state, indent=1, sort_keys=True) + "\n")
 
     def save(self) -> None:
-        """The state, the plugin's list and packages.lua."""
+        """The state, the plugin's list and packages.lua.
+
+        Inside `batch()`, defers disk writes, GUI generation, and traffic updates until batch exit
+        so N changes write manager.json, cars.txt, and packages.lua once instead of N times."""
+        if self.defer_gui:
+            self._dirty = True
+            return
+        self._dirty = False
         for key in self.state["cars"]:
             if self.manifest(key) is None:
                 self.log(f"{key}: no readable {dsfcar.MANIFEST} in its folder; left out (install the package again)")
@@ -589,9 +617,8 @@ class Manager:
         _write_text(self.cars_dir / LIST, "\n".join(lines) + "\n")
         by_id = {c["id"]: k for k, c in self.state["cars"].items()}
         _write_text(self.game / LUA, self.lua([(i, by_id[i]) for i in sorted(listed)]))
-        if not self.defer_gui:
-            self.generate_gui([(i, by_id[i]) for i in sorted(listed)])
-            self.write_traffic()
+        self.generate_gui([(i, by_id[i]) for i in sorted(listed)])
+        self.write_traffic()
 
     def write_traffic(self) -> None:
         """Refresh traffic for car changes; optional live-pool failures are logged."""
@@ -603,15 +630,18 @@ class Manager:
 
     @contextlib.contextmanager
     def batch(self):
-        """Several changes, one generation of the GUI copies (gui.sp alone is 80 to 160 MB): the
-        state and the plugin's list are still saved after each change, the copies at the end,
-        also when a change fails (they then match what was saved)."""
+        """Several changes, one write of manager.json, cars.txt, packages.lua, traffic, and
+        the GUI copies at batch exit (also when a change fails, so disk state matches what
+        succeeded)."""
+        self._batch_depth += 1
         self.defer_gui = True
         try:
             yield self
         finally:
-            self.defer_gui = False
-            self.save()
+            self._batch_depth -= 1
+            if self._batch_depth == 0:
+                self.defer_gui = False
+                self.save()
 
     def has_gui_files(self) -> bool:
         """Whether the game's GUI files are there for car_gui to start from."""

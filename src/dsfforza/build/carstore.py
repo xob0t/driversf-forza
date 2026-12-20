@@ -35,7 +35,9 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import dsfforza
@@ -47,6 +49,7 @@ DEFAULT_CAP_GB = 25  # a full build's cars are about 4.4 GiB (721 cars, 2026-11-
 FORMAT = 2  # 2: keyed by the builder version (#634); format-1 entries (fingerprints) are not read
 WORK_FILES = ("chnk", "json", "job.json", "log", "first-try.json", "first-try.log")
 LINK_FROM = 1 << 20  # files from 1 MiB are hard-linked, smaller ones copied
+_UNSET = object()
 
 
 def default_root() -> Path | None:
@@ -83,10 +86,19 @@ def version_tag(version: str) -> str:
 
 def _tree_size(folder: Path) -> int:
     total = 0
-    for dirpath, _, files in os.walk(folder):
-        for name in files:
-            with contextlib.suppress(OSError):
-                total += (Path(dirpath) / name).stat().st_size
+    stack = [folder]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for de in it:
+                    with contextlib.suppress(OSError):
+                        if de.is_dir(follow_symlinks=False):
+                            stack.append(Path(de.path))
+                        else:
+                            total += de.stat(follow_symlinks=False).st_size
+        except OSError:
+            pass
     return total
 
 
@@ -122,6 +134,7 @@ class Store:
         self.root = Path(root)
         self.cap = cap_bytes() if cap is None else cap
         self.log = log
+        self._lock = threading.Lock()
         self.stats = {"hits": 0, "put": 0, "pictures_hit": 0, "pictures_put": 0, "images_hit": 0, "images_put": 0}
 
     @classmethod
@@ -171,21 +184,35 @@ class Store:
         self.stats["hits"] += 1
         return report
 
-    def put(self, work: Path, media: str, sound_dir: Path | None, source: str = "") -> Entry | None:
+    def put(
+        self,
+        work: Path,
+        media: str,
+        sound_dir: Path | None,
+        source: str = "",
+        *,
+        builder: str | object | None = _UNSET,
+    ) -> Entry | None:
         """Keep a built car (its work files and sound folder) in the store, unless its job's
         builder version isn't reusable or isn't this checkout's now (the code changed while
-        it was built), or the same car is there already (then it is marked used)."""
+        it was built), or the same car is there already (then it is marked used).
+
+        Pass `builder` (from a single `builder_version.read()` call) when storing many cars
+        in a batch so git is not spawned once per car."""
+        current = builder_version.read() if builder is _UNSET else builder
+        if not builder_version.reusable(current):
+            return None
         report = read_json(work / f"{media}.json")
         job = read_json(work / f"{media}.job.json")
         if not (report and report.get("ok") and job) or not (work / f"{media}.chnk").exists():
             return None
-        if not builder_version.reusable(job.get("builder")) or job.get("builder") != builder_version.read():
+        if not builder_version.reusable(job.get("builder")) or job.get("builder") != current:
             return None
         final = self.folder(job)
         if (final / "meta.json").exists():
             Entry(final, {}).touch()
             return Entry(final, read_json(final / "meta.json") or {})
-        temp = self.root / "tmp" / f"{final.name}-{os.getpid()}"
+        temp = self.root / "tmp" / f"{final.name}-{os.getpid()}-{threading.get_ident()}"
         try:
             shutil.rmtree(temp, ignore_errors=True)
             for name in WORK_FILES:
@@ -215,7 +242,8 @@ class Store:
             self.log(f"car store: {media} not kept: {error}")
             shutil.rmtree(temp, ignore_errors=True)
             return None
-        self.stats["put"] += 1
+        with self._lock:
+            self.stats["put"] += 1
         return Entry(final, meta)
 
     # --- pack pictures and images ------------------------------------------------------------------
@@ -290,11 +318,25 @@ class Store:
                 meta = read_json(sub / "meta.json") or {}
                 size = meta.get("size") if isinstance(meta.get("size"), int) else _tree_size(sub)
                 out.append((Entry(sub, meta).used(), size, sub))
-        for folder, suffixes in (("pictures", (".dds", ".png", ".json")), ("images", (".bin", ".json"))):
-            with contextlib.suppress(OSError):
-                for info in (self.root / folder).glob("*.json"):
-                    size = sum(_size(info.with_suffix(x)) for x in suffixes)
-                    out.append((_mtime(info), size, info.with_suffix("")))
+        for folder, suffixes in (("pictures", {".dds", ".png", ".json"}), ("images", {".bin", ".json"})):
+            sizes: dict[str, int] = {}
+            infos: list[tuple[str, float, Path]] = []
+            try:
+                with os.scandir(self.root / folder) as it:
+                    for de in it:
+                        p = Path(de.path)
+                        stem, ext = p.stem, p.suffix
+                        if ext not in suffixes:
+                            continue
+                        with contextlib.suppress(OSError):
+                            st = de.stat(follow_symlinks=False)
+                            sizes[stem] = sizes.get(stem, 0) + st.st_size
+                            if ext == ".json":
+                                infos.append((stem, st.st_mtime, p.with_suffix("")))
+            except OSError:
+                continue
+            for stem, mtime, base in infos:
+                out.append((mtime, sizes.get(stem, 0), base))
         return out
 
     def evict(self, cap: int | None = None) -> tuple[int, int]:
@@ -341,7 +383,8 @@ def _mtime(path: Path) -> float:
 
 def _dirs(folder: Path) -> list[Path]:
     try:
-        return [p for p in folder.iterdir() if p.is_dir()]
+        with os.scandir(folder) as it:
+            return [Path(de.path) for de in it if de.is_dir(follow_symlinks=False)]
     except OSError:
         return []
 
@@ -363,26 +406,37 @@ def _write(path: Path, data: bytes) -> None:
 def seed(store: Store, build: Path) -> int:
     """Put every car of an earlier build (its work/ and sound/) in the store, those built
     under this checkout's builder version; the count."""
+    current = builder_version.read()
+    if not builder_version.reusable(current):
+        return 0
     work = Path(build) / "work"
-    n = 0
-    for report in sorted(work.glob("*.json")):
-        media = report.name[: -len(".json")]
-        if "." in media:  # <media>.job.json, .first-try.json
-            continue
-        if store.put(work, media, Path(build) / "sound", source=os.path.normcase(os.path.realpath(build))) is not None:
-            n += 1
-    seed_pack(store, Path(build))
+    source = os.path.normcase(os.path.realpath(build))
+    sound_dir = Path(build) / "sound"
+    medias = [
+        report.name[: -len(".json")]
+        for report in sorted(work.glob("*.json"))
+        if "." not in report.name[: -len(".json")]
+    ]
+    if len(medias) > 1:
+        workers = min(8, os.cpu_count() or 4, len(medias))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            entries = list(pool.map(lambda m: store.put(work, m, sound_dir, source=source, builder=current), medias))
+        n = sum(e is not None for e in entries)
+    else:
+        n = sum(store.put(work, m, sound_dir, source=source, builder=current) is not None for m in medias)
+    seed_pack(store, Path(build), builder=current)
     return n
 
 
-def seed_pack(store: Store, build: Path) -> None:
+def seed_pack(store: Store, build: Path, *, builder: str | object | None = _UNSET) -> None:
     """The garage pictures and images of a build's pack record (pack_reuse), when it was made
     under this checkout's builder version."""
     from dsfforza.build import pack_reuse
 
+    current = builder_version.read() if builder is _UNSET else builder
     record = read_json(build / pack_reuse.FOLDER / pack_reuse.RECORD)
     version = (record or {}).get("builder")
-    if not record or record.get("gui_error") or version != builder_version.read():
+    if not record or record.get("gui_error") or version != current:
         return
     for media, entry in record.get("pictures", {}).items():
         name = f"dsfforza_{media.lower()}"

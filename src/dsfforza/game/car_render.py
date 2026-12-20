@@ -355,7 +355,9 @@ def _decode_texture(stream, texc) -> np.ndarray:
     from dsfforza.formats.dds import decode_dds
 
     w, h, px = decode_dds(payload(stream, child(texc, "DXTC")))
-    return (np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4).astype(np.float32)) / 255
+    # Keep as uint8 (4x smaller than eager float32) without copying `px`; `_sample` / `_sample_clamp`
+    # expand only the sampled texels to float32 / 255 on demand.
+    return np.frombuffer(px, np.uint8).reshape(h, w, 4)
 
 
 _SHALLOW_INDEX: dict[tuple[str, int, int], tuple[list, dict[int, int]]] = {}
@@ -1092,34 +1094,36 @@ def _build_scene(
             textures[normal_uid] = _decode_texture(stream, texc_entries[normal_uid])
         return textures[normal_uid]
 
+    def _classify_material(uid: bytes, info: dict, name: str, inside: bool, wheel: bool) -> tuple[str, Optics | None]:
+        optics = _optics_from_info(info)
+        if optics is not None:
+            return optics
+        if uid in PAINT_UIDS:
+            return ("metallic" if metallic else "paint"), None
+        if uid in GLASS_UIDS or uid in INTERIOR_GLASS_UIDS:
+            return "glass", None
+        if uid in TRIM_UIDS:
+            return "trim", None
+        if uid in TYRE_UIDS:
+            return "tyre", None
+        if uid in CHROME_UIDS:
+            return "chrome", None
+        if inside:
+            return "interior", None
+        if "_lights" in name:
+            return "lights", None
+        return ("wheel" if wheel else "textured"), None
+
     def material(uid: bytes, inside: bool, wheel: bool) -> int:
         info = infos.get(uid) or shared_mats.get(uid) or {"path": ""}
         name = info["path"].lower().replace("\\", "/").rsplit("/", 1)[-1]
-        tex, packed = texture_of(uid)
-        optics = _optics_from_info(info)
-        if optics is not None:
-            kind, opt = optics
-        elif uid in PAINT_UIDS:
-            kind, opt = ("metallic" if metallic else "paint"), None
-        elif uid in GLASS_UIDS or uid in INTERIOR_GLASS_UIDS:
-            # The shared glass texture: its blue is the pane's opacity in game (_shade_glass).
-            kind, tex, opt = "glass", tex if physical else None, None
-        elif uid in TRIM_UIDS:
-            kind, opt = "trim", None
-        elif uid in TYRE_UIDS:
-            kind, opt = "tyre", None
-        elif uid in CHROME_UIDS:
-            kind, tex, opt = "chrome", None, None
-        elif inside:
-            kind, opt = "interior", None
-        elif "_lights" in name:
-            kind, opt = "lights", None
-        elif wheel:
-            kind, opt = "wheel", None
-        else:
-            kind, opt = "textured", None
+        kind, opt = _classify_material(uid, info, name, inside, wheel)
         key = (uid, kind)
         if key not in mat_index:
+            if kind == "chrome" or (kind == "glass" and not physical):
+                tex, packed = None, False
+            else:
+                tex, packed = texture_of(uid)
             # TODO(fit, #550): GPCH 41/104/66 sample the diffuse map's red channel.
             # These fallback colours (always used for studio chrome) are chosen.
             base = {
@@ -1626,14 +1630,16 @@ def _sample_clamp(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
     h, w = tex.shape[:2]
     x = np.clip((np.clip(uv[:, 0], 0.0, 1.0) * w).astype(np.int64), 0, w - 1)
     y = np.clip((np.clip(uv[:, 1], 0.0, 1.0) * h).astype(np.int64), 0, h - 1)
-    return tex[y, x]
+    vals = tex[y, x]
+    return vals.astype(np.float32) / 255 if vals.dtype == np.uint8 else vals
 
 
 def _sample(tex: np.ndarray, uv: np.ndarray) -> np.ndarray:
     h, w = tex.shape[:2]
     x = np.clip(((uv[:, 0] % 1) * w).astype(np.int64), 0, w - 1)
     y = np.clip(((uv[:, 1] % 1) * h).astype(np.int64), 0, h - 1)
-    return tex[y, x]
+    vals = tex[y, x]
+    return vals.astype(np.float32) / 255 if vals.dtype == np.uint8 else vals
 
 
 class _View:
