@@ -165,7 +165,7 @@ def _filtered_tile(image, size):
 
     from dsfforza.convert import forza_materials as fm
 
-    # TODO(fit, #506): match Canvas's numeric RGB blend. DigitalGaugeTexture
+    # TODO(fit, #813): match Canvas's numeric RGB blend. DigitalGaugeTexture
     # is 0x18280186 in both games, but EDRAM blend/resolve is still unproven.
     # The atlas is sRGB. Pre-encode these premultiplied values so hardware
     # decode yields model RGB * coverage for the bilinear fetch.

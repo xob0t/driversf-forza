@@ -83,7 +83,7 @@ float opacity(float4 track, float2 address) {
 
 // Invert D3DSAMP_SRGBTEXTURE for the base colour. Composite like the
 // Anark Canvas, then apply the DSF transfer once to the finished pixel.
-// TODO(fit, #506): verify the source EDRAM blend and resolve path.
+// TODO(fit, #813): verify the source EDRAM blend and resolve path.
 float3 sceneRGB(float3 v) {
     return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0/2.4) - 0.055;
 }

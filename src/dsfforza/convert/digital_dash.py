@@ -2098,6 +2098,24 @@ def _face_uvs(poly, slot, uv_info, art_uv, layers=()):
     return uvs
 
 
+def _bar_layer_overlaps(layers, segs, rows):
+    """Count potential conflicts before the partition gives live layers priority.
+
+    Sampled bars lack the extra UVs that let a gear cell share a live layer.
+    Segment bounds are conservative, so this is a diagnostic only.
+    """
+    if not layers or not (segs or rows):
+        return 0
+    boxes = [(x0, x1, y0, y1) for (y0, y1), runs in rows.items() for x0, x1, *_ in runs]
+    boxes.extend(_poly_bbox(poly) for polys, _, _ in segs for poly in polys)
+    return sum(
+        1
+        for (left, right, top, bottom), _, _ in layers
+        for x0, x1, y0, y1 in boxes
+        if left < x1 and right > x0 and top < y1 and bottom > y0
+    )
+
+
 def _emit_partitioned_quads(
     plan: DigitalPlan,
     patches: list[DisplayPatch],
@@ -2474,6 +2492,8 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         report["live_layers"] = len(plan.layers)
         report["live_tracks"] = len(plan.tracks)
         report["live_meters"] = sorted(layers.meters)
+        if conflicts := _bar_layer_overlaps(plan.layers, seg_cuts, run_rows):
+            report["bar_layer_overlaps"] = conflicts
     _emit_partitioned_quads(plan, patches, digs, seg_cuts, run_rows, cell_px, art_uv)
     drawn = {q.slot for q in plan.quads}
     for kind, slots in (("speed", SPEED_DIGITS + KMH_DIGITS), ("tach", TACH_DIGITS), ("gear", [GEAR])):

@@ -1138,7 +1138,7 @@ decode and filtering. Blend into the recovered Canvas RGB, then convert
 the result back to DSF linear colour once. A half-covered white edge
 on black contributes half white before grading. Multiplying by coverage
 again after filtering would give a quarter. The choice of Canvas RGB
-remains marked `TODO(fit, #506)` pending the source blend trace (#813).
+remains marked `TODO(fit, #813)` pending the source blend trace.
 
 The compiled shader uses 39 VS instruction slots and 365 PS slots
 (36 texture, 329 arithmetic, Shader Model 3). The VS uses c0..27 for
@@ -1209,6 +1209,28 @@ the union of gear glyph masks with layer alpha found 36 nonempty pairs
 on those 26 cars (maximum alpha 10/255). The source draw list puts the
 lights after the gear in every case (`out/order.log`, `out/order2.py`).
 The mixed path therefore composites lights over the selected gear cell.
+
+**Mixed gear cells (confirmed-runtime).** In the FM4 packages from
+`out/mixed-gear`, the cockpit LOD contains 9 mixed triangles on
+`AUD_4_A4_11` and 14 on `BMW_2_M3GTR_05`. All decode to gear channel
+20 and layers 0 through 9 (`out/mixed-markers.log`). VM1 run
+`vm1-20261220-044358` shows 1, 4 and 6 on both displays in that order
+(Audi captures 03, 05, 06 and BMW 11, 13, 15-b2). This checks digit
+selection through the mixed path. The faint overlapping light coverage
+is below what the captures can verify. These frames are unsuitable for
+checking speed calibration. The Audi shows 114 and 198 mph during the
+105 and 155 mph holds. The harness logs the requested speeds at its Lua
+ticks, without a frame-synchronous sample of the stock mph inputs.
+
+The build report records `bar_layer_overlaps` when a live layer intersects
+a sampled bar run or segment bounding box. It counts potential conflicts
+before partitioning and does not change the geometry. Of the six scenes
+using both live meters, two mix opacity and RGB curves. FH1 MC12 Corsa
+uses 10 opacity and 54 colour layers, FM4 458 Challenge uses 6 and 55.
+None of their colour boxes intersect an opacity box in the 6 × 55 and
+10 × 54 pair checks (`out/audit-layer-kinds.log`). Drawing the colour
+pieces last is safe for these scenes. Future overlapping scenes would
+need source ordering across the two types.
 
 **Packaged controls.** The eight-car comparison used the same spool limits
 on both sides (`out/before`, `out/checked`). The four cars using the new GPCH

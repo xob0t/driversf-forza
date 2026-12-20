@@ -399,6 +399,15 @@ def test_live_preview_matches_canvas_and_honours_layer_range_and_rpm_clamp():
     assert plan.tracks[0].opacity(0, 8000, 0, rpm_floor=4000) == 0.5
 
 
+def test_sampled_bar_layer_audit_counts_runs_and_segments_but_not_touching_edges():
+    layers = [((10, 20, 30, 40), (1, 2, 3, 4), 0)]
+    rows = {(30, 35): [(0, 10, 0.1, 0.2), (15, 25, 0.3, 0.4)]}
+    segs = [([[(9, 29), (12, 32), (9, 35)]], 0.6, 0.7)]
+    assert dd._bar_layer_overlaps(layers, segs, rows) == 2
+    assert dd._bar_layer_overlaps(layers, [], {(40, 45): rows[30, 35]}) == 0
+    assert dd._bar_layer_overlaps([], segs, rows) == 0
+
+
 def test_digit_with_live_layer_keeps_strip_channel_and_half_precision_scene_xy():
     from dsfforza.convert import dash_tracks as dt
 
