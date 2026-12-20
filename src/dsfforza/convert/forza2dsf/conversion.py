@@ -1075,7 +1075,13 @@ def convert(
         # Without tips: the host body's box onto the Forza body's, as for the damage panels.
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
         upvh.payload, report["exhaust"] = exhaust.patch_upvh(
-            payload(stream, upvh), tips, boxes, body=car.body, place=place, damage=dmg
+            payload(stream, upvh),
+            tips,
+            boxes,
+            body=car.body,
+            place=place,
+            damage=dmg,
+            lods=(*opts.lods.values(), opts.exterior_lod),
         )
         log(exhaust.describe(report["exhaust"]))
     if not opts.skip_full:

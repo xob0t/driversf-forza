@@ -979,7 +979,9 @@ def set_count(data: bytes, n: int) -> bytes:
             data = remove_marker(data, drop.record)
 
 
-def patch_upvh(data: bytes, tips: list[Tip], boxes=None, *, body=None, place=None, damage=None) -> tuple[bytes, dict]:
+def patch_upvh(
+    data: bytes, tips: list[Tip], boxes=None, *, body=None, place=None, damage=None, lods=()
+) -> tuple[bytes, dict]:
     """Move the exhaust markers onto the tips (adding or dropping marker
     records to match their number, up to MAX_MARKERS). Without tips, map the
     host's markers from the host body's box to the Forza body's (`boxes`, two
@@ -987,10 +989,10 @@ def patch_upvh(data: bytes, tips: list[Tip], boxes=None, *, body=None, place=Non
     before = host_markers(data)
     report: dict = {"host": [[round(c, 4) for c in m.position] for m in before]}
     if not before:
-        if tips and body and place is not None and damage is not None:
+        if tips and body and place is not None and damage is not None and lods:
             from dsfforza.convert import exhaust_mounts
 
-            return exhaust_mounts.add(data, tips, body, place, damage)
+            return exhaust_mounts.add(data, tips, body, place, damage, sorted(set(lods)))
         report["kept"] = "host has no exhaust marker"
         return data, report
     if not tips:

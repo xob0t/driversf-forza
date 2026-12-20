@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import replace
 
 from dsfforza.convert import exhaust, forza2dsf
+from dsfforza.convert.damage.host import section_rule
 from dsfforza.formats import upvh
 from dsfforza.formats.upvh_writer import Node, Tree
 
@@ -53,13 +54,12 @@ def _bands(body, place):
         yield _entry(tip), [sources[i] for i in part]
 
 
-def _bindings(section, body, place, damage):
+def _bindings(section, body, place, damage, lods):
     # DamagePlan.assignment splits a two-sided exhaust by the sign of
     # triangle centroid x. Use its actual labels, never infer a panel from
     # the sign. At coarser LODs the opening itself can be gone.
     bindings = {}
-    for level in damage.report.get("sections", {}):
-        lod = int(level)
+    for lod in lods:
         assignments = damage.assignment(body, lod)
         for sub in section.subsections:
             if sub.lod != lod:
@@ -86,7 +86,7 @@ def _owner(band, bindings):
     return pair
 
 
-def _mounts(tips, body, place, damage):
+def _mounts(tips, body, place, damage, lods):
     bands = list(_bands(body, place))
     if [_entry(t) for t in tips] != [entry for entry, _ in bands]:
         return None
@@ -99,7 +99,13 @@ def _mounts(tips, body, place, damage):
         sid = ids.pop()
         if sid not in by_section:
             section = next(s for s in body if id(s) == sid)
-            by_section[sid] = _bindings(section, body, place, damage)
+            # These two rules use only the section's own triangles. Removing
+            # the LOD1 cabin for chase view cannot change their labels.
+            if not exhaust.SECTION.match(section.name) and not section.name.lower().startswith("bumperr"):
+                return None
+            if section_rule(section.name)[0] not in ("fixed", "side"):
+                return None
+            by_section[sid] = _bindings(section, body, place, damage, lods)
         pair = _owner([(sub, k) for _, sub, k in band], by_section[sid])
         if pair is None or damage.bound(pair) != pair:
             return None
@@ -155,15 +161,20 @@ def _insert(data, mounts):
     out = tree.encode(reindex={"markers"})
     h = upvh.parse(out)
     reachable = set(_reachable(h))
+    table = h.table("markers")
     actual = []
+    parents = []
     for marker in exhaust.host_markers(out):
         if marker.record not in reachable:
             return "parser skips exhaust subtree"
         p = h.records[marker.parent]
-        actual.append((marker.record, p.index, p.uid, p.body, h.table("markers")[marker.marker]))
+        actual.append((marker.record, p.index, p.uid, p.body, table[marker.marker]))
+        parents.append({"uid": p.uid.hex(), "role": p.role, "slot": p.slot, "model": p.model})
     if actual != expected:
         return "exhaust parent or emitter order changed"
-    return out, [p for _, p, *_ in actual]
+    # A later light pass can shift preorder indices. Log durable identities
+    # in emitter order, keeping the exact index check local to this rewrite.
+    return out, parents
 
 
 def _combustion(car):
@@ -180,12 +191,12 @@ def _combustion(car):
     return len(rows) == 1 and rows[0][0] in (1, 2, 3, 4, 5)
 
 
-def add(data, tips, body, place, damage):
+def add(data, tips, body, place, damage, lods):
     if len(tips) > exhaust.MAX_MARKERS:
         return data, {"host": [], "kept": "too many openings"}
     if not _combustion(damage.car):
         return data, {"host": [], "kept": "unconfirmed combustion exhaust"}
-    mounts = _mounts(tips, body, place, damage)
+    mounts = _mounts(tips, body, place, damage, lods)
     if not mounts:
         return data, {"host": [], "kept": "unresolved opening ownership"}
     result = _insert(data, mounts)
