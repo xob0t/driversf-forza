@@ -374,6 +374,15 @@ the grey diagonal within 10 / 255 and the red axis within 2 ((211, 27, 31) again
 sRGB over all nodes). On 24 held-out frames' saturated pixels it gave 4.5, 3.0, 3.4 / 255
 against round 1's per-channel fit's 17.8, 20.5, 17.9 (`out/re/grade1.txt`).
 
+One extrapolation failure is MG_MGA_58 sequence 2, sRGB (163,237,189).
+Before section 9's bloom limit, the fitted grade drives both red and
+blue to the solver floor. It gives pre-coat albedo (0.00010,0.56435,0.00010)
+where the game grade gives (0.25910,0.71611,0.37126). With the limit,
+the game grade reproduces the normalized linear target (0.4325,1,0.6009)
+within 0.00003 per channel. The fit gives (0.9664,1,0.7590). See #811
+for the two-process reproduction. The roster results in section 9 use
+the game grade.
+
 ## 5. Forza's paint data
 
 ### What a Forza colour draws with (confirmed-static)
@@ -1344,7 +1353,7 @@ numeric, budget, tooling).
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | `g_hCustomFresnelPower` | 1.0 | choice | matches GPCH 14's hardcoded linear reflection term `max(0.025, 0.5 - N.E)` (890 of 946 vanilla entries); on GPCH 26 alone, area-weighted L2 against Forza's Schlick (`n = 1.55`) is `1.44` (RMSE `0.027` vs `0.059`) | none |
-| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
+| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used when the game's grade cannot be read from `SfxMisc.fchunk` | #811 |
 
 ### Derived or choice (kept)
 

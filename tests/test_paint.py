@@ -139,6 +139,7 @@ class ClearCoat(unittest.TestCase):
         # FER_360_99 pale blue and cream, MG_MGA_58 pastel green.
         # A post-solve scale would move these off the swatch ray through
         # the grade's shoulder. Compare in linear light before the coat.
+        fallback = np.array_equal(paint.grade_lut(), json.loads(paint.GRADE_FIT.read_text())["lut"])
         for rgb in ((220, 231, 237), (226, 220, 207), (163, 237, 189)):
             with self.subTest(rgb=rgb):
                 entry = paint.shade(paint.ForzaColour(1, rgb, False, ""))
@@ -146,8 +147,28 @@ class ClearCoat(unittest.TestCase):
                 target = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
                 shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)))
                 self.assertLess(shown.max(), target.max())
-                np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
                 self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
+                # The fitted fallback already loses pastel green before
+                # the bloom limit (#811). Check the change in hue there.
+                # The actual game grade must reproduce all three targets.
+                if fallback and rgb == (163, 237, 189):
+                    old = np.array(paint.swatch_albedo(rgb))
+                    target = paint.grade3d(paint.tonemap(paint.LIGHT_REF * old, paint.exposure(paint.LA_REF)))
+                np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
+
+    def test_green_with_known_nonlinear_grade(self):
+        # Exercise the full green target even on CI without the game's LUT.
+        # Bypass the palette caches while using a synthetic transfer.
+        axis = np.linspace(0, 1, 5) ** 2
+        lut = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1)
+        rgb = (163, 237, 189)
+        target = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
+        with mock.patch.object(paint, "grade_lut", return_value=lut):
+            a = paint.albedo_for(np.array(rgb) / 255, bloom=True)
+        shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)), lut)
+        self.assertLess(shown.max(), target.max())
+        self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
+        np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
 
     def test_transmission_uses_finish_parameters(self):
         body = {"FresnelIndex": 1.2, "FresnelScalar": 0.1}
