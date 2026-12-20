@@ -1826,6 +1826,45 @@ def _edge_tjunction_hits(
     return _edge_tjunction_scan(ax, ay, dx, dy, seg2, cross_tol, xs, ys, orig_ids, xlo, xhi, ylo, yhi, prim_is_x=True)
 
 
+def _tjunction_edge_cache_accel(piece_list: list, xs, ys, orig_ids, y_index) -> dict:
+    from dsfforza import _accel
+
+    edge_cache: dict[tuple[float, float, float, float], list[tuple[float, float]]] = {}
+    if _accel.load() is None:
+        return edge_cache
+    uniq_edges: list[tuple[float, float, float, float]] = []
+    edge_seen: set[tuple[float, float, float, float]] = set()
+    for poly, _ in piece_list:
+        n = len(poly)
+        for i in range(n):
+            ax, ay = poly[i]
+            bx, by = poly[i + 1 if i + 1 < n else 0]
+            ek = (ax, ay, bx, by)
+            if ek not in edge_seen and (bx, by, ax, ay) not in edge_seen:
+                edge_seen.add(ek)
+                uniq_edges.append(ek)
+    if not uniq_edges:
+        return edge_cache
+    fast_tj = _accel.dash_tjunction_hits(
+        np.asarray(uniq_edges, dtype=np.float64),
+        np.asarray(xs, dtype=np.float64),
+        np.asarray(ys, dtype=np.float64),
+        np.asarray(orig_ids, dtype=np.int32),
+        (
+            np.asarray(y_index[0], dtype=np.float64),
+            np.asarray(y_index[1], dtype=np.float64),
+            np.asarray(y_index[2], dtype=np.int32),
+        ),
+    )
+    if fast_tj is None:
+        return edge_cache
+    offs_l, hx_l, hy_l = (a.tolist() for a in fast_tj)
+    for ei, ek in enumerate(uniq_edges):
+        a_i, b_i = offs_l[ei], offs_l[ei + 1]
+        edge_cache[ek] = [] if a_i == b_i else list(zip(hx_l[a_i:b_i], hy_l[a_i:b_i], strict=True))
+    return edge_cache
+
+
 def _insert_tjunctions(piece_list: list) -> list:
     """Insert vertices from adjacent polygons onto any edge they lie strictly inside so
     shared boundaries between id=5, id=1, and digits have zero T-junctions."""
@@ -1847,43 +1886,7 @@ def _insert_tjunctions(piece_list: list) -> list:
     orig_ids = [item[2] for item in indexed_x]
     indexed_y = sorted(((y, x, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: (item[0], item[1]))
     y_index = ([item[0] for item in indexed_y], [item[1] for item in indexed_y], [item[2] for item in indexed_y])
-    edge_cache: dict[tuple[float, float, float, float], list[tuple[float, float]]] = {}
-    from dsfforza import _accel
-
-    if _accel.load() is not None:
-        uniq_edges: list[tuple[float, float, float, float]] = []
-        edge_seen: set[tuple[float, float, float, float]] = set()
-        for poly, _ in piece_list:
-            n = len(poly)
-            for i in range(n):
-                ax, ay = poly[i]
-                bx, by = poly[i + 1 if i + 1 < n else 0]
-                ek = (ax, ay, bx, by)
-                if ek not in edge_seen and (bx, by, ax, ay) not in edge_seen:
-                    edge_seen.add(ek)
-                    uniq_edges.append(ek)
-        if uniq_edges:
-            edges_arr = np.asarray(uniq_edges, dtype=np.float64)
-            xs_arr = np.asarray(xs, dtype=np.float64)
-            ys_arr = np.asarray(ys, dtype=np.float64)
-            orig_arr = np.asarray(orig_ids, dtype=np.int32)
-            y_idx_arr = (
-                np.asarray(y_index[0], dtype=np.float64),
-                np.asarray(y_index[1], dtype=np.float64),
-                np.asarray(y_index[2], dtype=np.int32),
-            )
-            fast_tj = _accel.dash_tjunction_hits(edges_arr, xs_arr, ys_arr, orig_arr, y_idx_arr)
-            if fast_tj is not None:
-                offs, hx, hy = fast_tj
-                offs_l = offs.tolist()
-                hx_l = hx.tolist()
-                hy_l = hy.tolist()
-                for ei, ek in enumerate(uniq_edges):
-                    a_i, b_i = offs_l[ei], offs_l[ei + 1]
-                    if a_i == b_i:
-                        edge_cache[ek] = []
-                    else:
-                        edge_cache[ek] = list(zip(hx_l[a_i:b_i], hy_l[a_i:b_i], strict=True))
+    edge_cache = _tjunction_edge_cache_accel(piece_list, xs, ys, orig_ids, y_index)
     out_list = []
     for poly, meta in piece_list:
         new_poly = []

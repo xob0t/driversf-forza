@@ -77,21 +77,7 @@ def _decimate_empty_pool(section: carbin.Section) -> carbin.Section:
     return out
 
 
-def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
-    """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
-    material, rounded normal), keep one representative each, drop collapsed
-    triangles. Crude, but keeps UVs per material."""
-    import copy
-
-    import numpy as np
-
-    if cell <= 0:
-        return section
-    pool = section.lod0_vertices
-    if not pool:
-        return _decimate_empty_pool(section)
-    out = copy.copy(section)
-    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+def _decimate_pool_keys(pos: np.ndarray, nrm: np.ndarray, cell: float) -> np.ndarray | None:
     pos_scaled = np.rint(pos / cell)
     nrm_scaled = np.rint(nrm * 2.0)
     max_i64 = float(1 << 52)
@@ -101,14 +87,13 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
         and float(np.abs(pos_scaled).max()) <= max_i64
         and float(np.abs(nrm_scaled).max()) <= max_i64
     ):
-        return _decimate_section_scalar(section, cell)
+        return None
     qpos = pos_scaled.astype(np.int64)
     qnrm = nrm_scaled.astype(np.int64)
-    # Pack (px, py, pz, nx, ny, nz) into a single int64 when within bounds (18 bits/pos, 3 bits/nrm).
     pos_ok = bool((qpos >= -131072).all() and (qpos < 131072).all())
     nrm_ok = bool((qnrm >= -4).all() and (qnrm < 4).all())
     if pos_ok and nrm_ok:
-        pool_keys = (
+        return (
             ((qpos[:, 0] + 131072) << 45)
             | ((qpos[:, 1] + 131072) << 27)
             | ((qpos[:, 2] + 131072) << 9)
@@ -116,9 +101,26 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
             | ((qnrm[:, 1] + 4) << 3)
             | (qnrm[:, 2] + 4)
         )
-    else:
-        packed = np.ascontiguousarray(np.concatenate((qpos, qnrm), axis=1))
-        pool_keys = packed.view(np.dtype((np.void, packed.dtype.itemsize * 6))).ravel()
+    packed = np.ascontiguousarray(np.concatenate((qpos, qnrm), axis=1))
+    return packed.view(np.dtype((np.void, packed.dtype.itemsize * 6))).ravel()
+
+
+def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
+    """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
+    material, rounded normal), keep one representative each, drop collapsed
+    triangles. Crude, but keeps UVs per material."""
+    import copy
+
+    if cell <= 0:
+        return section
+    pool = section.lod0_vertices
+    if not pool:
+        return _decimate_empty_pool(section)
+    out = copy.copy(section)
+    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+    pool_keys = _decimate_pool_keys(pos, nrm, cell)
+    if pool_keys is None:
+        return _decimate_section_scalar(section, cell)
     chosen_parts: list[np.ndarray] = []
     subs = []
     base = 0

@@ -356,6 +356,40 @@ def _chase_flat_scalar(t, m, s, sub, w: int, h: int, rgba):
     return ("flat", *t._convert_texel(m.family, *(round(a / n) for a in acc)))
 
 
+def _chase_flat_unmatched_uvs(t, fam: str, u, v, w: int, h: int, reg_cache: dict):
+    import numpy as np
+
+    if fam not in reg_cache:
+        regions = t.regions.get(fam, ())
+        if regions:
+            reg_cache[fam] = (
+                np.array([r.src[0] for r in regions], dtype=np.float64),
+                np.array([r.src[1] for r in regions], dtype=np.float64),
+                np.array([r.src[2] for r in regions], dtype=np.float64),
+                np.array([r.src[3] for r in regions], dtype=np.float64),
+            )
+        else:
+            reg_cache[fam] = None
+    reg = reg_cache[fam]
+    if reg is None:
+        return u, v
+    rx0, ry0, rx1, ry1 = reg
+    cu = np.clip(u, 0.0, 1.0) * w
+    cv = np.clip(v, 0.0, 1.0) * h
+    lo_x, hi_x = cu.min(axis=1), cu.max(axis=1)
+    lo_y, hi_y = cv.min(axis=1), cv.max(axis=1)
+    hits = (
+        (rx0[None, :] <= lo_x[:, None])
+        & (hi_x[:, None] <= rx1[None, :])
+        & (ry0[None, :] <= lo_y[:, None])
+        & (hi_y[:, None] <= ry1[None, :])
+    ).any(axis=1)
+    if hits.all():
+        return None
+    unmatched = ~hits
+    return u[unmatched], v[unmatched]
+
+
 def chase_flats(t, sections) -> dict:
     """id(subsection) (and (section.name, sub.material, sub.uv_transform) for lazy culled
     copies) -> its flat cell key ("flat", r, g, b, a): the converted mean of the source texels
@@ -397,37 +431,10 @@ def chase_flats(t, sections) -> dict:
             x_off, x_scale, y_off, y_scale = m.uv_transform
             u = raw[:, :, 0] * x_scale + x_off
             v = raw[:, :, 1] * y_scale + y_off
-            if fam not in reg_cache:
-                regions = t.regions.get(fam, ())
-                if regions:
-                    reg_cache[fam] = (
-                        np.array([r.src[0] for r in regions], dtype=np.float64),
-                        np.array([r.src[1] for r in regions], dtype=np.float64),
-                        np.array([r.src[2] for r in regions], dtype=np.float64),
-                        np.array([r.src[3] for r in regions], dtype=np.float64),
-                    )
-                else:
-                    reg_cache[fam] = None
-            reg = reg_cache[fam]
-            if reg is not None:
-                rx0, ry0, rx1, ry1 = reg
-                cu = np.clip(u, 0.0, 1.0) * w
-                cv = np.clip(v, 0.0, 1.0) * h
-                lo_x, hi_x = cu.min(axis=1), cu.max(axis=1)
-                lo_y, hi_y = cv.min(axis=1), cv.max(axis=1)
-                hits = (
-                    (rx0[None, :] <= lo_x[:, None])
-                    & (hi_x[:, None] <= rx1[None, :])
-                    & (ry0[None, :] <= lo_y[:, None])
-                    & (hi_y[:, None] <= ry1[None, :])
-                ).any(axis=1)
-                if hits.all():
-                    continue
-                unmatched = ~hits
-                u_m = u[unmatched]
-                v_m = v[unmatched]
-            else:
-                u_m, v_m = u, v
+            unmatched_uv = _chase_flat_unmatched_uvs(t, fam, u, v, w, h, reg_cache)
+            if unmatched_uv is None:
+                continue
+            u_m, v_m = unmatched_uv
             # Match Python's compensated sum()/3 on exact integer texel boundaries.
             cu_mid = ((u_m[:, 0] + u_m[:, 1]) + u_m[:, 2]) / 3.0
             cv_mid = ((v_m[:, 0] + v_m[:, 1]) + v_m[:, 2]) / 3.0
