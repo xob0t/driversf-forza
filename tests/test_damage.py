@@ -324,6 +324,7 @@ class SpoilerAnimation(unittest.TestCase):
         head[:4] = b"AWHF"
         struct.pack_into("<6I", head, 4, 0, 0, 26, 3, 1, 0)
         struct.pack_into("<H", head, 0x26, 24)
+        struct.pack_into("<H", head, 0x2E, 6)
         records = bytearray()
         for i, role in enumerate((0, 0, 124)):
             rec = bytearray(_record(1, role, 1, i, i, hinge=i))
