@@ -1074,7 +1074,9 @@ def convert(
         tips = exhaust.find_tips(car.body, place)
         # Without tips: the host body's box onto the Forza body's, as for the damage panels.
         boxes = (dmg.full_field.box, dmg.forza_box) if dmg is not None else None
-        upvh.payload, report["exhaust"] = exhaust.patch_upvh(payload(stream, upvh), tips, boxes)
+        upvh.payload, report["exhaust"] = exhaust.patch_upvh(
+            payload(stream, upvh), tips, boxes, body=car.body, place=place, damage=dmg
+        )
         log(exhaust.describe(report["exhaust"]))
     if not opts.skip_full:
         # Mirror, gauge and marker edits can move records. Resolve the final

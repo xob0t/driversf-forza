@@ -54,7 +54,8 @@ variant the body uses) and moves the host's markers onto them:
    host has the markers; more tips than 4 share markers between neighbours.
 3. No tip found: the host's markers are moved by the host-body-to-Forza-body
    box map the damage plan uses for its panels, or kept without one. A host
-   with no exhaust marker keeps none (no exhaust part to hang them on).
+   with no exhaust marker needs a unique body for every opening across
+   all emitted LODs (exhaust_mounts.py).
 
 The marker edits run last on the UPVH: inserting or dropping records moves
 the record and marker indices after them, which the lamp, damage and cockpit
@@ -175,7 +176,7 @@ def _place_pool(pool, place) -> np.ndarray:
     return np.asarray([place.point(p) for p in pos.tolist()], dtype=np.float64)
 
 
-def _triangles(sections, place) -> np.ndarray:
+def _triangles(sections, place, *, sources=None) -> np.ndarray:
     """(n, 3, 3) triangles of the sections at each one's finest LOD, DSF space."""
     from dsfforza.formats import carbin
 
@@ -199,6 +200,8 @@ def _triangles(sections, place) -> np.ndarray:
                 placed = _place_pool(pool, place)
                 placed_cache[pid] = placed
             chunks.append(placed[t_arr])
+            if sources is not None:
+                sources.extend((id(section), id(sub), k) for k in range(len(t_arr)))
     if not chunks:
         return np.empty((0, 3, 3), dtype=np.float64)
     return np.concatenate(chunks, axis=0)
@@ -373,7 +376,7 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
     return False
 
 
-def find_pipes(sections, place) -> np.ndarray:
+def find_pipes(sections, place, *, sources=None) -> np.ndarray:
     """Triangles (n, 3, 3), DSF space, of the tailpipes a car without exhaust
     sections models in its bumper or body: the F40's three centre pipes are
     chrome tubes of `bumperRa`, the 360's four sit in its bumper, the Cerbera's
@@ -397,16 +400,20 @@ def find_pipes(sections, place) -> np.ndarray:
             if role == fm.GLASS or family == fm.LIGHTS:
                 lamps.append(tris.mean(axis=1))
             elif role in (fm.TRIM, fm.CHROME) and sub.material.lower() not in PIPE_SKIP_TECHNIQUES:
-                parts.append(tris)
+                parts.append((id(section), id(sub), tris))
     body = _triangles(sections, place).reshape(-1, 3)
     if not parts or not len(body):
         return np.zeros((0, 3, 3))
     floor, top = float(body[:, 1].min()), float(body[:, 1].max())
     lamp_centres = np.concatenate(lamps) if lamps else np.zeros((0, 3))
     found = []
-    for tris in parts:
+    for section_id, sub_id, tris in parts:
         vid = _welded(tris)
-        found += [tris[p] for p in _pieces(vid) if _is_pipe(tris[p], body, lamp_centres, floor, top)]
+        for p in _pieces(vid):
+            if _is_pipe(tris[p], body, lamp_centres, floor, top):
+                found.append(tris[p])
+                if sources is not None:
+                    sources.extend((section_id, sub_id, int(k)) for k in p)
     return np.concatenate(found) if found else np.zeros((0, 3, 3))
 
 
@@ -718,6 +725,11 @@ def _refine_tip(tip: Tip, loops: list[_RimLoop], part_vids: set[int], end: float
 def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
     """The openings of exhaust mesh `tris` against the rest of the body (`others`,
     points), in x order."""
+    return [tip for tip, _ in _tip_parts(tris, others)]
+
+
+def _tip_parts(tris: np.ndarray, others: np.ndarray) -> list[tuple[Tip, np.ndarray]]:
+    """Retain the opening band of source triangles through rim refinement and sorting."""
     if not len(tris):
         return []
     vid = _welded(tris)
@@ -730,14 +742,14 @@ def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
     if 0 < rear < len(selected):
         selected = _select_tips(tris, vid, [(p, tries[-1:]) for p, tries in pieces]) or selected
     cache: dict[int, list[_RimLoop]] = {}
-    refined: list[Tip] = []
+    refined = []
     for tip, piece, part, end in selected:
         pid = id(piece)
         if pid not in cache:
             cache[pid] = _rim_loops(tris, vid, piece)
         part_vids = {int(v) for v in vid[part].ravel()}
-        refined.append(_refine_tip(tip, cache[pid], part_vids, end))
-    return sorted(refined, key=lambda t: t.centre[0])
+        refined.append((_refine_tip(tip, cache[pid], part_vids, end), part))
+    return sorted(refined, key=lambda item: item[0].centre[0])
 
 
 def _select_tips(tris: np.ndarray, vid: np.ndarray, pieces) -> list[tuple[Tip, np.ndarray, np.ndarray, float]]:
@@ -967,7 +979,7 @@ def set_count(data: bytes, n: int) -> bytes:
             data = remove_marker(data, drop.record)
 
 
-def patch_upvh(data: bytes, tips: list[Tip], boxes=None) -> tuple[bytes, dict]:
+def patch_upvh(data: bytes, tips: list[Tip], boxes=None, *, body=None, place=None, damage=None) -> tuple[bytes, dict]:
     """Move the exhaust markers onto the tips (adding or dropping marker
     records to match their number, up to MAX_MARKERS). Without tips, map the
     host's markers from the host body's box to the Forza body's (`boxes`, two
@@ -975,6 +987,10 @@ def patch_upvh(data: bytes, tips: list[Tip], boxes=None) -> tuple[bytes, dict]:
     before = host_markers(data)
     report: dict = {"host": [[round(c, 4) for c in m.position] for m in before]}
     if not before:
+        if tips and body and place is not None and damage is not None:
+            from dsfforza.convert import exhaust_mounts
+
+            return exhaust_mounts.add(data, tips, body, place, damage)
         report["kept"] = "host has no exhaust marker"
         return data, report
     if not tips:
