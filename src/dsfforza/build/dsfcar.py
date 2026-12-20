@@ -110,8 +110,10 @@ CAPABILITIES = {
     "archive.decal_shaders_v1",
     "archive.rear_hubs_v1",
     vehicle_spool.CAPABILITY,
+    vehicle_spool.CAPABILITY_V2,
     "archive.trim_shaders_v1",
     "archive.dash_shaders_v1",
+    "archive.dash_shaders_v2",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -193,6 +195,7 @@ class CarSpSummary:
     id_fields: tuple[tuple[str, int], ...]
     shader_uids: frozenset[bytes]
     needs_rear_hubs: bool
+    buffer_capability: str | None = None
 
 
 def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
@@ -419,9 +422,10 @@ def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
         except (ValueError, struct.error) as error:
             return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False)
         version: int | None = None
+        buffer_capability = None
         version_error: str | None = None
         try:
-            version = _vehicle_version(mv, root)
+            version, buffer_capability = _vehicle_version(mv, root)
         except ValueError as error:
             version_error = str(error)
         known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
@@ -461,6 +465,7 @@ def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
             root=root,
             parse_error=None,
             version=version,
+            buffer_capability=buffer_capability,
             version_error=version_error,
             vehc_children=tuple(vehc_children),
             id_fields=found_ids,
@@ -498,7 +503,7 @@ def _model_id_problems_from_fields(
     return out
 
 
-def _vehicle_version(data: bytes, root) -> int:
+def _vehicle_version(data: bytes, root) -> tuple[int, str | None]:
     """Check pkg_open's storage contract against the actual outer table."""
     if root.compressed:
         raise ValueError("compressed (the loader reads it as stored)")
@@ -514,7 +519,7 @@ def _vehicle_version(data: bytes, root) -> int:
     expected = vehicle_spool.root_version(peak)
     if root.version != expected:
         raise ValueError(f"CHNK version {root.version}, expected {expected} for VEHC read size {peak:#x}")
-    return expected
+    return expected, vehicle_spool.buffer_capability(peak)
 
 
 def car_sp_problems(
@@ -864,9 +869,9 @@ def _shader_problems(
       `archive.lamp_shaders_v4` in `manifest.requires`.
     - Decal colour and depth passes require `archive.decal_shaders_v1` independently.
     - Native exterior trim colour passes require `archive.trim_shaders_v1`.
-    - Live dashboard colour passes require archive.dash_shaders_v1.
+    - Live dashboard colour passes require the matching dashboard shader.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
-    - Extended reads require the v4 root and archive.vehicle_buffer_v1 together.
+    - Extended reads require the v4 root and a buffer capability covering the largest read.
     """
     from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
 
@@ -880,10 +885,8 @@ def _shader_problems(
             out.append(f"{CAR}: {info.parse_error}")
         elif info.version_error is not None:
             out.append(f"{CAR}: {info.version_error}")
-        elif info.version == vehicle_spool.EXTENDED_VERSION and (
-            not isinstance(requires, list) or vehicle_spool.CAPABILITY not in requires
-        ):
-            out.append(f"{CAR}: extended vehicle reads require '{vehicle_spool.CAPABILITY}' in manifest.requires")
+        elif info.buffer_capability and (not isinstance(requires, list) or info.buffer_capability not in requires):
+            out.append(f"{CAR}: extended vehicle reads require '{info.buffer_capability}' in manifest.requires")
         if info.needs_rear_hubs and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
             out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
     if include_retired:
@@ -905,12 +908,10 @@ def _shader_problems(
         and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
     ):
         out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
-    if (
-        requires is not None
-        and dash_shader.UID in uids
-        and (not isinstance(requires, list) or dash_shader.CAPABILITY not in requires)
-    ):
-        out.append(f"{CAR}: uses dashboard GPCH but manifest.requires lacks '{dash_shader.CAPABILITY}'")
+    if requires is not None:
+        for uid, cap in dash_shader.CAPABILITIES.items():
+            if uid in uids and (not isinstance(requires, list) or cap not in requires):
+                out.append(f"{CAR}: uses dashboard GPCH but manifest.requires lacks '{cap}'")
     if requires is not None and (uids & lamp_shaders.LAMP_GPCH_UIDS):
         req = set(requires) if isinstance(requires, list) else set()
         if "archive.lamp_shaders_v4" not in req:
@@ -938,16 +939,15 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):
         requires.append(decal_shaders.TRIM_CAPABILITY)
-    if dash_shader.UID in uids:
-        requires.append(dash_shader.CAPABILITY)
+    requires.extend(cap for uid, cap in dash_shader.CAPABILITIES.items() if uid in uids)
     if info.needs_rear_hubs:
         requires.append(hubs.CAPABILITY)
     if info.parse_error is not None:
         raise ValueError(info.parse_error)
     if info.version_error is not None:
         raise ValueError(info.version_error)
-    if info.version == vehicle_spool.EXTENDED_VERSION:
-        requires.append(vehicle_spool.CAPABILITY)
+    if info.buffer_capability:
+        requires.append(info.buffer_capability)
     return requires
 
 

@@ -134,8 +134,8 @@ def main(argv=None) -> None:
                     flags.append(f"NONR {m['nonr']:#x} > buffer {nonr_limit[kind]:#x} (heap overflow)")
                 if m["read"] > vehicle_spool.PLUGIN_READ_BUFFER:
                     flags.append("VEHC read exceeds the plugin buffer")
-                elif m["read"] > vehicle_spool.STATIC_READ_BUFFER:
-                    flags.append(f"VEHC read needs CHNK v4 and {vehicle_spool.CAPABILITY}")
+                elif cap := vehicle_spool.buffer_capability(m["read"]):
+                    flags.append(f"VEHC read needs CHNK v4 and {cap}")
                 print(
                     f"VEHC {index} kind {kind}: "
                     + ", ".join(

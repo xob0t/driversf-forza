@@ -268,6 +268,8 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "archive.dash_shaders_v1",
         "archive.rear_hubs_v1",
         "archive.vehicle_buffer_v1",
+        "archive.vehicle_buffer_v2",
+        "archive.dash_shaders_v2",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
   let asiPresent = false;

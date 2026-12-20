@@ -185,7 +185,8 @@ without installing packages.
     -Asi out\asi\dsfcars.asi -ShotSeconds 3 -WaitSeconds 300
 ```
 
-Batch builds allow a 4 MiB rounded vehicle read by default. If one exceeds
+Batch builds use 2048-square body, cockpit and digital display atlases and
+allow a 32 MiB rounded vehicle read by default. If one exceeds
 the stock 2.5 MiB buffer, the merged archive uses a version 4 root. Build the
 current plugin first with `.\tools\asi\build.ps1`. The harness stages this
 archive in the private run folder and configures the plugin to load it.

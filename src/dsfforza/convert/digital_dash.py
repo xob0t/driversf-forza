@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from dsfforza.convert import dash_shader
+
 # The vanilla Volt's digital material (entry 148, Chevrolet_Volt_2011_Digital_Dials.matxml):
 # g_texDiffuseMap b012ecfc52fb762a. Its submodel sits in the
 # interior's needle part with MODL flag 1, in a needle-layout buffer.
@@ -45,18 +47,20 @@ KMH_DIGITS = [(3, k) for k in range(4)]  # km/h digits: dsfcars.asi [dash] write
 TACH_DIGITS = [(4, k) for k in range(4)] + [(5, 1)]  # id 5.0 stays static
 STATIC = (5, 0)  # never written: no offset
 DIGIT_PITCH = 23 / 256  # v between digit cells (blank, 0..9)
-# Two 11-cell RPM strips per 512-high column. Each half has 256 texels,
-# so floor(256/11)=23 per cell. The ASI writes these offsets directly.
+# Two 11-cell RPM strips per column. DSF and the ASI supply normalized
+# offsets, so the pitch stays fixed as the physical texture grows.
 TACH_PITCH = DIGIT_PITCH / 2
 GEAR_PITCH = 1 / 7  # v between gear cells (R, 1..6)
-# Bar columns (height H = 512): rest occupies rows 0..255 and lit rows 256..511, placing the
-# boundary at y = 256 (an exact DXT5 4x4 block boundary, zero cross-block colour bleed).
-# With D3D9 bilinear wrap filtering (texel k centre at (k + 0.5) / H) and f16 UV storage
-# (ULP 0.25 texels around 0.5), placing a piece's base v at (BAR_LIT_FROM + 0.5 / H) - min(BAR_MAX, t)
-# with BAR_MAX = 0.5 - 0.5 / H ensures v >= 1.0 / H at rest (zero wrap into row 511) and
-# v + 0.5 >= (256 + 1.0) / H at redline (100% lit, surviving f16 rounding).
+# The midpoint is a BC3 block boundary at both resolutions. FUN_00891670
+# adds 0.5 at redline. Keep a texel clear of the wrap at rest.
 BAR_LIT_FROM = 0.5
-BAR_MAX = 0.5 - 0.5 / 512  # half-texel below DSF's redline offset 0.5 (FUN_00891670)
+
+
+def bar_v(threshold, height):
+    half = 0.5 / height
+    return BAR_LIT_FROM + half - min(BAR_LIT_FROM - half, threshold)
+
+
 # Reflections's DDS sRGB flag: Driver.exe parse_dds_header (0xbc017e) reads bit 15 (0x8000) of
 # DDS_HEADER.dwCaps (offset 0x6c) into desc.is_srgb -> SamplerStateCache::Flush (0xbc3b3c) sets
 # D3DSAMP_SRGBTEXTURE = 1. Set on 14/14 vanilla *_Digital_Dials textures (0x409008 / 0x009000).
@@ -311,7 +315,6 @@ def vertices(plan: DigitalPlan, place, stride: int) -> tuple[list[bytes], list[t
 
 
 # --- Forza's dash scenes -> DSF digital dials ------------------------------------------
-TEXTURE_SIZE = (512, 512)
 RT_W, RT_H = 1280, 720  # the scene's presentation (render-target) size
 SCALE = 2  # render-target pixels are drawn this many texels wide before fitting
 RPM_STEPS = 40  # rpm thresholds tried for the bar pieces (0 .. the scene's tach full scale)
@@ -2330,7 +2333,7 @@ def _emit_partitioned_quads(
                 plan.quads.append(q)
 
 
-def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
+def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) -> DigitalPlan | None:
     """Build native needles, glyph strips and live opacity layers for a scene.
     Partition all of them against the display geometry in render-target space."""
     from PIL import Image
@@ -2367,7 +2370,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
     # 1. The scene at rest.
     _rest_state(dash, tach_max)
     base_img = np.asarray(ds.render(dash, RT_W * SCALE, keep=keep_static, view=view), np.uint8)
-    W, H = TEXTURE_SIZE
+    W = H = dash_shader.HD_SIZE if hd_dash else dash_shader.SIZE
     plan = DigitalPlan(W, H, bytearray(W * H * 4))
 
     # 2. Speed digits and gear: cells of the text element's glyphs (cropped tightly on render).
@@ -2629,7 +2632,6 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
         col_of = {s_idx: k for k, s_idx in enumerate(signatures)}
         runs = cell_runs(g_step[0], sig_img, lit)
         pieces = 0
-        lit_v = BAR_LIT_FROM + 0.5 / H  # centre of first lit texel (row 256)
         for i, row in enumerate(runs):
             y0, y1 = float(uy0 + i * cell_px), float(uy0 + (i + 1) * cell_px)
             for run in row:
@@ -2637,7 +2639,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                 if s_idx not in col_of:
                     continue
                 x0, x1 = float(ux0 + j0 * cell_px), float(ux0 + j1 * cell_px)
-                v = lit_v - min(BAR_MAX, 0.5 * steps[k] / max(1.0, redline))
+                v = bar_v(0.5 * steps[k] / max(1.0, redline), H)
                 u = (bar_x + col_of[s_idx] * COLUMN + COLUMN / 2) / W
                 run_rows.setdefault((y0, y1), []).append((x0, x1, u, v))
                 pieces += 1
@@ -2645,7 +2647,7 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
             if int(s_idx) not in col_of:
                 continue
             rt = [(float(ux0 + x), float(uy0 + y)) for x, y in outline]
-            v = lit_v - min(BAR_MAX, 0.5 * steps[e_steps[0]] / max(1.0, redline))
+            v = bar_v(0.5 * steps[e_steps[0]] / max(1.0, redline), H)
             u = (bar_x + col_of[int(s_idx)] * COLUMN + COLUMN / 2) / W
             scuts = [rt] if _is_convex(rt) else [[rt[0], rt[m], rt[m + 1]] for m in range(1, len(rt) - 1)]
             seg_cuts.append((scuts, u, v))

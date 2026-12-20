@@ -9,8 +9,10 @@ from __future__ import annotations
 from dsfforza.formats import chnk
 
 STATIC_READ_BUFFER = 0x280000  # FUN_008FC910, static store at 0x0145A7D0
-PLUGIN_READ_BUFFER = 0x400000  # archive.vehicle_buffer_v1, aligned storage in dsfcars.asi
+V1_READ_BUFFER = 0x400000
+PLUGIN_READ_BUFFER = 0x2000000  # v2 shared buffer, research/spool-limits.md
 CAPABILITY = "archive.vehicle_buffer_v1"
+CAPABILITY_V2 = "archive.vehicle_buffer_v2"
 EXTENDED_VERSION = 4  # old pkg_open and the stock archive reader only accept v3
 STAGING_NOTICE = (
     "CHNK v4 requires dsfcars.asi [archive] vehicle_archive. Stage separately and leave Install/dngvehicles.sp intact."
@@ -31,6 +33,13 @@ def entry_span(entry: chnk.Entry, size: int) -> int:
 def read_size(entry: chnk.Entry, size: int) -> int:
     """FUN_008FB720 transfers a whole number of sectors."""
     return (entry_span(entry, size) + SECTOR - 1) & -SECTOR
+
+
+def buffer_capability(peak: int) -> str | None:
+    """Smallest plugin contract that covers the final rounded reads."""
+    if peak > V1_READ_BUFFER:
+        return CAPABILITY_V2
+    return CAPABILITY if peak > STATIC_READ_BUFFER else None
 
 
 def root_version(peak: int) -> int:

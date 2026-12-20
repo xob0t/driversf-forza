@@ -9,7 +9,8 @@ import numpy as np
 
 from dsfforza.convert import dash_scene as ds
 
-# 512x512 BC3. Each 4x4 alpha block holds two endpoint bytes; two half-rows per model.
+# BC3 control region at the top left of either atlas. Each 4x4 alpha block
+# holds two endpoint bytes. Two 128-byte records occupy 512 texels.
 BLOCK = 4
 ROW = 128
 HALF = ROW // 2

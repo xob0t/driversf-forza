@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from dsfforza.convert import HD_ATLAS_SIZE
 from dsfforza.convert.forza2dsf.builder import SHARED_EXTERIOR, Builder, NewSub
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar
 from dsfforza.convert.forza2dsf.entry import (
@@ -439,7 +440,8 @@ def convert(
             # The main carbin stands in for stub cockpit carbins and missing steering wheels.
             import dataclasses as _dc
 
-            fit_key = ("cockpit_fit",)
+            hd_dash = opts.cockpit_opts is not None and opts.cockpit_opts.atlas_size == HD_ATLAS_SIZE
+            fit_key = ("cockpit_fit", hd_dash)
             try:
                 if rcache is not None and fit_key in rcache:
                     cached_fit = rcache[fit_key]
@@ -453,7 +455,14 @@ def convert(
                         unturned=list(cached_fit.unturned),
                     )
                 else:
-                    cf = cockpit.fit(sections, car.name, opts.gamedbs, folder=car.folder, main_sections=car.sections)
+                    cf = cockpit.fit(
+                        sections,
+                        car.name,
+                        opts.gamedbs,
+                        folder=car.folder,
+                        main_sections=car.sections,
+                        hd_dash=hd_dash,
+                    )
                     if rcache is not None:
                         rcache[fit_key] = _dc.replace(
                             cf,

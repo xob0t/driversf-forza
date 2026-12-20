@@ -416,13 +416,13 @@ const uint32_t kSPOL = 0x4C4F5053;
 const uint32_t kSSLP = 0x504C5353;
 const uint32_t kFNTD = 0x44544E46;
 
-// Vehicle roots v4 opt into archive.vehicle_buffer_v1. Only this outer header
+// Vehicle roots v4 use the shared v1/v2 buffer. Only this outer header
 // changes: older readers reject it before publishing the table. See
 // research/spool-limits.md, "Shared spool read buffer".
 constexpr uint32_t kStockRead = 0x280000;  // 008FC92B
 constexpr uint32_t kSector = 0x800;        // 00857665
 constexpr uint32_t kVehicleRoot = 4;
-alignas(4096) uint8_t g_vehicle_buffer[0x400000];  // v1 capacity, one shared BSS block
+alignas(4096) uint8_t g_vehicle_buffer[0x2000000];  // v2 capacity, one shared BSS block
 bool g_buffer_installed = false;
 char g_vehicle_archive[MAX_PATH] = {};  // optional staged merged root, never installed over stock
 HANDLE g_staged_file = INVALID_HANDLE_VALUE;
@@ -4002,7 +4002,7 @@ void st_vehicle_buffer(const char* dir)
     e.align_log2 = 4;
     ST_CHECK(vehicle_table_ok(&e, 1, 4, kStockRead + 16, false));
     ST_CHECK(!vehicle_table_ok(&e, 1, 4, kStockRead + 16, true));
-    e.size = sizeof g_vehicle_buffer - 3;  // name crosses 4 MiB
+    e.size = sizeof g_vehicle_buffer - 3;  // name crosses 32 MiB
     ST_CHECK(!vehicle_table_ok(&e, 1, 4, UINT32_MAX, true));
     e.size = UINT32_MAX;
     ST_CHECK(!stored_span(e, UINT32_MAX));
@@ -4014,7 +4014,7 @@ void st_vehicle_buffer(const char* dir)
     ST_CHECK(!stored_span(e, UINT32_MAX));
 
     // One file usable as either root. Mark the last byte of each rounded
-    // transfer, including 4 MiB exactly, and check the kind-0 ID rewrite.
+    // transfer, including 32 MiB exactly, and check the kind-0 ID rewrite.
     char path[MAX_PATH];
     _snprintf_s(path, sizeof path, _TRUNCATE, "%sbuffer.sp", dir);
     FILE* f = nullptr;
