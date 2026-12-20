@@ -47,6 +47,16 @@ MIRROR_LEFT = [(-0.85, 0.25, 0.0), (-0.8, 0.3, 0.05), (-0.9, 0.28, -0.05)]
 
 
 class PanelBinding(unittest.TestCase):
+    def test_lens_must_not_resize_a_collision_volume_spanning_both_ends(self):
+        data = bytearray(128)
+        record = SimpleNamespace(role=51, collision=16)
+        struct.pack_into("<f", data, 32 + 0x10 + record.collision + 8, 2.0)
+        shared = damage.DamagePlan._shared_lamp_body
+        self.assertTrue(shared(record, data, 32, (-0.2, 0.4, 0.07)))
+        self.assertFalse(shared(record, data, 32, (-0.2, 0.4, 2.1)))
+        record.role = 38
+        self.assertFalse(shared(record, data, 32, (0, 0, 0)))
+
     def _lamp_plan(self):
         head, bumper = (13, 16), (5, 9)
         plan = _plan({bumper: [(0, 0, -2)]}, {head: 50, bumper: 36, (0, 0): 38})

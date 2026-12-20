@@ -3132,6 +3132,41 @@ class DamagePlan:
                 out[at : at + 2] = b"\xff\x00"
                 report["fixed_spoiler"] = {"slot": r.slot, "model": r.model, "tracks": r.raw[0x29]}
 
+    @staticmethod
+    def _shared_lamp_body(record, data, pdl, centre):
+        """A front lens cannot size a stock collision volume spanning both ends (#842)."""
+        if record.role not in (50, 51) or record.collision < 0:
+            return False
+        # PDL bounding radius at model +8, in the body's frame (_scale_collision).
+        # Only one of 288 stock headlight volumes reaches behind the origin.
+        radius = struct.unpack_from("<f", data, pdl + 0x10 + record.collision + 8)[0]
+        return centre[2] < radius
+
+    def _move_body(self, r, out, h, hb, fb, scale, centred, entry):
+        """Return whether the collision model should follow the resized body."""
+        at = h.offsets["bodies"] + r.body * 0xB0
+        m = struct.unpack_from("<12f", out, at)
+        rows = (m[0:3], m[4:7], m[8:11])
+        pos = struct.unpack_from("<3f", out, at + 0x30)
+        centre = tuple(-_dot(rows[a], pos) for a in range(3))
+        if self._shared_lamp_body(r, out, h.pdl_offset, centre):
+            entry["kept_stock_body"] = True
+            return False
+        new_c = hb.to(fb, centre)
+        if abs(centre[0]) < 0.02 and centred:
+            new_c = (centre[0],) + new_c[1:]
+        new_pos = tuple(-sum(rows[k][a] * new_c[k] for k in range(3)) for a in range(3))
+        struct.pack_into("<3f", out, at + 0x30, *new_pos)
+        inertia = struct.unpack_from("<3f", out, at + 0x40)
+        new_i = (
+            inertia[0] * (scale[1] ** 2 + scale[2] ** 2) / 2,
+            inertia[1] * (scale[0] ** 2 + scale[2] ** 2) / 2,
+            inertia[2] * (scale[0] ** 2 + scale[1] ** 2) / 2,
+        )
+        struct.pack_into("<3f", out, at + 0x40, *new_i)
+        entry["centre"] = [round(c, 3) for c in new_c]
+        return True
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Move each panel's hinge pivot, rigid body (centre, inertia) and
         collision boxes from the host panel's box to the Forza panel's, by
@@ -3170,26 +3205,8 @@ class DamagePlan:
                     entry["hinge"] = [round(c, 3) for c in new]
                     entry["hinge_moved"] = round(math.dist(old, new), 3)
                 scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
-                if r.body >= 0:
-                    at = h.offsets["bodies"] + r.body * 0xB0
-                    m = struct.unpack_from("<12f", out, at)
-                    rows = (m[0:3], m[4:7], m[8:11])
-                    pos = struct.unpack_from("<3f", out, at + 0x30)
-                    centre = tuple(-_dot(rows[a], pos) for a in range(3))
-                    new_c = hb.to(fb, centre)
-                    if abs(centre[0]) < 0.02 and centred:
-                        new_c = (centre[0],) + new_c[1:]
-                    new_pos = tuple(-sum(rows[k][a] * new_c[k] for k in range(3)) for a in range(3))
-                    struct.pack_into("<3f", out, at + 0x30, *new_pos)
-                    inertia = struct.unpack_from("<3f", out, at + 0x40)
-                    new_i = (
-                        inertia[0] * (scale[1] ** 2 + scale[2] ** 2) / 2,
-                        inertia[1] * (scale[0] ** 2 + scale[2] ** 2) / 2,
-                        inertia[2] * (scale[0] ** 2 + scale[1] ** 2) / 2,
-                    )
-                    struct.pack_into("<3f", out, at + 0x40, *new_i)
-                    entry["centre"] = [round(c, 3) for c in new_c]
-                if r.collision >= 0:
+                resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
+                if resize and r.collision >= 0:
                     _scale_collision(out, pdl + 0x10 + r.collision, scale)
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry
