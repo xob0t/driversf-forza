@@ -37,9 +37,19 @@ All nine FH1 cars with cabin tail techniques already use brake-only
 
 The Cygnet places four triangles on `interior / tail_light` at each of
 LODs 1 through 4. The centre is at y = 0.802 m and the side lamps at
-0.740 m, below the old 80 mm rise. Prediction from the DSF type table
-(`0x008E6C80`, [lamp levels](lights-re.md)) is a switch from 0.2 to 0
-under mask 4, and unchanged level 1 under mask 6.
+0.740 m. The 62 mm rise misses the old 80 mm cutoff. The DSF type table
+(`0x008E6C80`, [lamp levels](lights-re.md)) predicts a switch from 0.2
+to 0 under mask 4, and unchanged level 1 under mask 6.
+
+**Render check.** Build the Cygnet on 249 with generated lights. The
+window changes from ID 2 to 4 and the sides from 3/4 to 2/3 as the
+priority order changes. At 1200 × 675, rear lamp audit box, yaw 180°,
+pitch 6°, distance 1.6, compare the physical exterior under masks 0,
+4 and 6. All 765 changed pixels under 4 belong to the DSF window lamp.
+At the 747 visible source lamp pixels the peak linear running increment
+falls from 0.18064 to 0. Both full off and brake frames match exactly.
+Peak brake increment above off stays 0.90319. The chunk stays 7,593,984
+bytes. See `out/window-check.log` and `out/rc/window/diff.json`.
 
 ## Independent references for grouping (#515)
 
@@ -83,3 +93,38 @@ Keep the [existing fallback](lights.md#can-mesh-boundaries-define-a-lamp).
 The next check is the consumer of the FH1 flare index and damage bytes,
 specifically whether they ever select a mesh or just control the sprite.
 Local checks used `out/flares.py`, `out/merged.py` and `out/metadata.log`.
+
+## Viper headlamp area (#416)
+
+**Confirmed-static, native backing.** On FM4 `DOD_126_ViperGTSR_03` the
+plan gives all six head groups `0x1D`. The car has no dedicated position
+lamps. `LampPlan.set_daytime` decides for the whole car. In
+`lamp_shaders._resolve_backing_glow` the FM4 head technique gets mask
+mode 2 (uniform), normalized running level 0.1 and a single gain of
+`mean(DAY_HEAD_ALPHA) / 255` = 0.503199. That existing fit is independent
+of cluster count. The built backing stores running RGB (2.516, 2.40934,
+1.91339) before lens multiplication.
+
+**Prediction and check.** Assigning all three pairs to one pair's slots
+should leave steady running emission unchanged. On ID 3 in `out/before`,
+redirect the backing triangles in the loaded scene from IDs 7/8 to 0
+and 9/10 to 1. The mask 4 image is identical, maximum linear difference
+0. This tests emission only. A real merge can change flare positions
+and breakage.
+
+At the default front lamp audit camera (400 × 225), count pixels in
+the union of the lamp masks where the largest channel of the mask 4
+minus mask 0 linear difference exceeds the audit's 0.03 floor. Restore
+the original slots and zero the running upload for all but one pair in
+turn. Of 1,847 lit pixels, 998 come from the bumper squares (68 triangles
+per side), 556 from the body lamps (54) and 293 from the round bumper
+lamps (56). See `out/viper-gates.py` and `out/gates.log`.
+
+With every drawn group available as an owner, 79 FM4 and eight FH1
+plans have multiple daytime head groups on at least one side. Both
+GTS-Rs and `FER_89_F430GT_10` have three per side. No vanilla vehicle
+has more than two front `0x1D` entries in total. Vanilla 286 combines
+`0x01` and `0x1D` on each side. Donor 182 has two `0x01` entries and
+separate `0x03` positions. Neither supplies a switch assignment for the
+Viper race car's auxiliary lamps. FM4 has no running glow for `head_light`.
+Leave the switches and the existing gain unchanged.
