@@ -71,11 +71,15 @@ which record actually uses that entry.
   imported exceptions. Never infer an extra pop for a new headlight.
 - Record +0x28/+0x29 selects a range of descriptors. DSF reads separate
   u16 counts at +0x2E for descriptors and +0x26 for keys (00890377,
-  00890386). Both entries occupy 16 bytes. This writer supports the
-  stock layout of four keys per descriptor. A detached range may leave
+  00890386). Both entries occupy 16 bytes. The writer stores the two tables
+  separately. Stock has four keys per descriptor. A detached range may leave
   unreferenced tracks.
   Preserve the entire blob and reject overlapping or out-of-range bindings.
-  The measured build predates #825.
+  The measured build predates #825. After splitting the tables,
+  the preserving rewrite again matched all 150 stock and 721 port payloads
+  byte for byte (out/hierarchy/replay.json). The synthetic 4+2 track adds
+  112 bytes before lights, with and without a binding. The suffix, including
+  PDL, is identical in both cases.
 - s9 bytes 0 and 1 index 32 transforms and 64 panel data entries. The
   largest observed indices are 26 and 31 in vanilla, 28 and 33 in ports.
   Part transforms are consecutive when present. Panel numbers advance

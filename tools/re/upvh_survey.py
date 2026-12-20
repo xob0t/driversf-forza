@@ -37,7 +37,11 @@ def check(data, modl):
         raise ValueError("unresolved MODL part")
     canonical = tree.encode()
     rebuilt = Tree.decode(canonical)
-    if rebuilt.encode() != canonical or rebuilt.animation != tree.animation:
+    if (
+        rebuilt.encode() != canonical
+        or rebuilt.anim_descriptors != tree.anim_descriptors
+        or rebuilt.anim_keys != tree.anim_keys
+    ):
         raise ValueError("unstable canonical layout")
     for a, b in zip(tree.root.walk(), rebuilt.root.walk(), strict=True):
         if a.entries != b.entries or a.collision != b.collision or a.record.raw[40:42] != b.record.raw[40:42]:
@@ -53,7 +57,7 @@ def check(data, modl):
             for a in attrs
             if any(getattr(r, a) != getattr(s, a) for r, s in zip(h.records, changed.records, strict=True))
         ],
-        "tracks": len(tree.animation) // 80,
+        "tracks": h.counts["anim_descriptors"],
         "tail": len(tree.trailing_models),
         "shared_panel": len(set(models)) < len(models),
         "shared_wheel": len({r.uid for r in h.records if r.type == 2}) < h.counts["wheels"],

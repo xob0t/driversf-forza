@@ -117,7 +117,7 @@ def _check_bindings(nodes: list[Node], tracks: int) -> None:
         first, count = struct.unpack_from("<bB", node.record.raw, 0x28)
         if count:
             indices = range(first, first + count)
-            if first < 0 or first + count > tracks or used.intersection(indices):
+            if first < 0 or first + count > min(tracks, 0xFF) or used.intersection(indices):
                 raise ValueError("invalid animation range")
             used.update(indices)
         elif first != -1:
@@ -238,7 +238,8 @@ def _pdl(nodes, rows, trailing):
 class Tree:
     header: bytes
     root: Node
-    animation: bytes
+    anim_descriptors: bytes = b""
+    anim_keys: bytes = b""
     trailing_models: tuple[bytes, ...] = ()  # 273 has one after the root
 
     @classmethod
@@ -263,13 +264,11 @@ class Tree:
             if node.record.collision >= 0:
                 node.collision = models[used]
                 used += 1
-        anim = data[h.offsets["anim"] : h.offsets["lights"]]
-        tracks = struct.unpack_from("<H", data, 0x2E)[0]
-        if tracks * 80 != len(anim):
-            raise ValueError("animation descriptor count disagrees with blob size")
-        _check_order(nodes, tracks)
+        _check_order(nodes, h.counts["anim_descriptors"])
         _read_fields(nodes)
-        return cls(data[: upvh.HEADER_SIZE], nodes[0], anim, tuple(models[used:]))
+        descriptors = data[h.offsets["anim_descriptors"] : h.offsets["anim_keys"]]
+        keys = data[h.offsets["anim_keys"] : h.offsets["lights"]]
+        return cls(data[: upvh.HEADER_SIZE], nodes[0], descriptors, keys, tuple(models[used:]))
 
     def encode(self, *, preserve_indices: bool = False, reindex: set[str] | None = None) -> bytes:
         """Write tables in preorder, or only those named in reindex.
@@ -286,21 +285,20 @@ class Tree:
         if len(self.header) != upvh.HEADER_SIZE or self.header[:4] != b"AWHF":
             raise ValueError("invalid AWHF header")
         nodes = list(self.root.walk())
-        # Stock tracks only. DSF counts 16-byte descriptors and keys
-        # independently (00890377, 00890386). See upvh.md, Panel animations.
-        tracks, remainder = divmod(len(self.animation), 80)
-        if remainder:
-            raise ValueError("incomplete animation blob")
-        _check_order(nodes, tracks)
-        rows = _records(nodes)
         header = bytearray(self.header)
         struct.pack_into("<I", header, 0x10, len(nodes))
-        struct.pack_into("<H", header, 0x26, tracks * 4)
-        struct.pack_into("<H", header, 0x2E, tracks)
+        shared = {"anim_descriptors": self.anim_descriptors, "anim_keys": self.anim_keys}
+        for name, at in (("anim_keys", 0x26), ("anim_descriptors", 0x2E)):
+            count, remainder = divmod(len(shared[name]), _SIZES[name])
+            if remainder or count > 0xFFFF:
+                raise ValueError(f"invalid {name} size")
+            struct.pack_into("<H", header, at, count)
+        _check_order(nodes, len(self.anim_descriptors) // _SIZES["anim_descriptors"])
+        rows = _records(nodes)
         tables = []
         for name, _ in upvh.TABLES:
-            if name == "anim":
-                tables.append(self.animation)
+            if name in shared:
+                tables.append(shared[name])
             else:
                 tables.append(_table(name, nodes, rows, header, reindex=reindex is None or name in reindex))
         _tree_fields(nodes, rows)
