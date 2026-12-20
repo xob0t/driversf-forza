@@ -1,7 +1,7 @@
 """Read the 64-bit little-endian Granny 7 layout of stock car_*_lod05.gr2.
 
-Offsets below are from these files' embedded type definitions. Only follow
-relocations to section zero (data). See research/forza-animation.md.
+Offsets below are from these files' embedded type definitions. The stock
+files use sections 0 (data) and 6 (types). See research/forza-animation.md.
 """
 
 import math
@@ -14,31 +14,55 @@ import numpy as np
 from dsfforza.formats import oodle1
 
 
+def _section(blob, index):
+    codec, pos, n, size, _, stop16, stop8, reloc, num = struct.unpack_from("<9I", blob, 104 + 44 * index)
+    if codec != 2 or pos + n > len(blob) or reloc + num * 12 > len(blob):
+        raise ValueError("invalid GR2 section")
+    data = oodle1.decompress(blob[pos : pos + n], stop16, stop8, size)
+    links = {}
+    for src, target, dest in struct.iter_unpack("<III", blob[reloc : reloc + 12 * num]):
+        if src + 8 > size or target not in (0, 6) or src in links:
+            raise ValueError("bad GR2 relocation")
+        links[src] = (target, dest)
+    return data, links
+
+
 class _Data:
     def __init__(self, blob: bytes):
-        if len(blob) < 104 or blob[:16] != bytes.fromhex("e59b495e6f631f141e13eba990beedc4"):
+        if len(blob) < 456 or blob[:16] != bytes.fromhex("e59b495e6f631f141e13eba990beedc4"):
             raise ValueError("expected LE64 GR2")
         version, length, crc, table, count, _, _, section, offset, tag = struct.unpack_from("<10I", blob, 32)
         if (version, table, count, section, offset, tag) != (7, 72, 8, 0, 0, 0x80000033):
             raise ValueError("unsupported GR2 layout")
         if length != len(blob) or zlib.crc32(blob[104:]) != crc:
             raise ValueError("bad GR2 length or CRC")
-        codec, pos, n, size, _, stop16, stop8, reloc, num = struct.unpack_from("<9I", blob, 104)
-        if codec != 2 or pos + n > length or reloc + num * 12 > length:
-            raise ValueError("invalid GR2 data section")
-        self.data = oodle1.decompress(blob[pos : pos + n], stop16, stop8, size)
-        self.links = {}
-        for src, target, dest in struct.iter_unpack("<III", blob[reloc : reloc + 12 * num]):
-            if target == 0:
-                if src + 8 > size or dest >= size or src in self.links:
-                    raise ValueError("bad GR2 relocation")
-                self.links[src] = dest
+        self.data, self.links = _section(blob, 0)
 
     def ptr(self, field):
-        try:
-            return self.links[field]
-        except KeyError as exc:
-            raise ValueError(f"missing GR2 pointer at {field:#x}") from exc
+        target, dest = self.links.get(field, (None, None))
+        if target != 0 or dest >= len(self.data):
+            raise ValueError(f"bad GR2 pointer at {field:#x}")
+        return dest
+
+    def mesh_path(self, mesh, types):
+        """Mesh.ExtendedData.FullPath follows variable 3ds Max properties."""
+        schema, links = types
+        section, pos = self.links.get(mesh + 60, (None, None))
+        if section != 6:
+            raise ValueError("missing mesh extended type")
+        value = self.ptr(mesh + 68)
+        # GR2 member types before FullPath: reference, array, string, f32, i32.
+        widths = {2: 8, 3: 12, 8: 8, 10: 4, 19: 4}
+        while pos + 44 <= len(schema):
+            kind, width = struct.unpack_from("<I16xI", schema, pos)
+            target, offset = links.get(pos + 4, (None, None))
+            if target != 0 or kind not in widths:
+                break
+            if kind == 8 and self.data.startswith(b"FullPath\0", offset):
+                return self.name(value)
+            value += widths[kind] * (width or 1)
+            pos += 44
+        raise ValueError("missing GR2 mesh FullPath")
 
     def name(self, field):
         start = self.ptr(field)
@@ -104,7 +128,7 @@ class Bone:
 class Model:
     name: str
     bones: list[Bone]
-    meshes: tuple[str, ...]
+    meshes: dict[str, str]  # mesh name -> authored FullPath
     basis: np.ndarray
 
     def world(self, tracks=None, time=0.0) -> dict[str, np.ndarray]:
@@ -139,6 +163,7 @@ def _bone(data, pos, index):
 
 def read_models(blob: bytes) -> dict[str, Model]:
     data = _Data(blob)
+    types = _section(blob, 6)
     models = {}
     for pos in data.refs(96):  # FileInfo.Models
         skeleton = data.ptr(pos + 8)
@@ -147,10 +172,15 @@ def read_models(blob: bytes) -> dict[str, Model]:
             raise ValueError("expected unique GR2 model with identity placement")
         bones = [_bone(data, b, i) for i, b in enumerate(data.array(skeleton + 8, 164))]
         refs = data.refs(pos + 84)  # Model.MeshBindings[].Mesh
-        meshes = tuple(data.name(m) for m in refs)
-        names = {bone.name for bone in bones}
-        if len(names) != len(bones) or not names.issuperset(meshes) or any(data.read(m + 48) != (0,) for m in refs):
+        meshes = {data.name(m): data.mesh_path(m, types) for m in refs}
+        paths = {}
+        for bone in bones:
+            prefix = "" if bone.parent == -1 else paths[bones[bone.parent].name] + "|"
+            paths[bone.name] = prefix + bone.name
+        if len(paths) != len(bones) or len(meshes) != len(refs) or any(data.read(m + 48) != (0,) for m in refs):
             raise ValueError("expected rigid GR2 meshes with names in this skeleton")
+        if not meshes.items() <= paths.items():
+            raise ValueError(f"mesh FullPath disagrees with skeleton {name}")
         models[name] = Model(name, bones, meshes, data.basis())
     if not models:
         raise ValueError("missing GR2 models")

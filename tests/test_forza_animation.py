@@ -40,6 +40,14 @@ class _Fixture:
         self.array(484, 600)
         self.link(600, 620)
         self.link(620, 250)
+        self.links.append(struct.pack("<III", 680, 6, 0))
+        self.link(688, 1100)
+        self.link(1112, 1200)
+        self.put(1200, "15s", b"root|flap_LOD0")
+        self.put(1230, "9s", b"FullPath")
+        self.types = bytearray(132)
+        struct.pack_into("<I16xI", self.types, 0, 10, 3)  # float[3] before string
+        struct.pack_into("<I", self.types, 44, 8)
         self.link(520, 240)
         self.array(528, 700, 2)
         for i, pos in enumerate((700, 864)):
@@ -76,6 +84,10 @@ class _Fixture:
         blob[:16] = bytes.fromhex("e59b495e6f631f141e13eba990beedc4")
         struct.pack_into("<10I", blob, 32, 7, len(blob), 0, 72, 8, 6, 0, 0, 0, 0x80000033)
         struct.pack_into("<9I", blob, 104, 2, 456, 0, len(self.data), 4, 0, 0, 456, len(self.links))
+        if hasattr(self, "types"):
+            struct.pack_into("<9I", blob, 104 + 6 * 44, 2, 456, 0, len(self.types), 4, 0, 0, len(blob), 2)
+            blob.extend(struct.pack("<6I", 4, 0, 240, 48, 0, 1230))
+            struct.pack_into("<I", blob, 36, len(blob))
         struct.pack_into("<I", blob, 40, zlib.crc32(blob[104:]))
         return blob
 
@@ -108,7 +120,7 @@ class AnimationTests(unittest.TestCase):
     def test_join_and_pose(self):
         sk = _Fixture().skeleton()
         anim = _Fixture().animation()
-        with patch.object(oodle1, "decompress", side_effect=[sk.data, anim.data]):
+        with patch.object(oodle1, "decompress", side_effect=[sk.data, sk.types, anim.data]):
             source = forza_animation.read(ATTRIBS, EVENTS, sk.blob(), anim.blob())
         assert [c.name for c in source.clips] == ["up", "down"]
         assert [list(e.names()) for e in source.events] == [["up"], ["down"]]
@@ -128,14 +140,26 @@ class AnimationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CRC"):
             forza_gr2.read_models(bad)
         sk.put(872, "i", 1)
-        with patch.object(oodle1, "decompress", return_value=sk.data), self.assertRaisesRegex(ValueError, "parent"):
+        with (
+            patch.object(oodle1, "decompress", side_effect=[sk.data, sk.types]),
+            self.assertRaisesRegex(ValueError, "parent"),
+        ):
+            forza_gr2.read_models(sk.blob())
+
+    def test_wrong_parent_path(self):
+        sk = _Fixture().skeleton()
+        sk.data[1200:1204] = b"rear"
+        with (
+            patch.object(oodle1, "decompress", side_effect=[sk.data, sk.types]),
+            self.assertRaisesRegex(ValueError, "FullPath"),
+        ):
             forza_gr2.read_models(sk.blob())
 
     def test_inventory_repeated_triggers(self):
         sk = _Fixture().skeleton()
         anim = _Fixture().animation()
         # Same trigger at two different XML times, as on the Huayra.
-        with patch.object(oodle1, "decompress", side_effect=[sk.data, anim.data]):
+        with patch.object(oodle1, "decompress", side_effect=[sk.data, sk.types, anim.data]):
             source = forza_animation.read(
                 ATTRIBS.replace(b"down", b"up"), EVENTS.replace(b"down", b"up"), sk.blob(), anim.blob()
             )
@@ -173,7 +197,7 @@ class AnimationTests(unittest.TestCase):
 
     def test_index_membership(self):
         sk = _Fixture().skeleton()
-        with patch.object(oodle1, "decompress", return_value=sk.data):
+        with patch.object(oodle1, "decompress", side_effect=[sk.data, sk.types]):
             model = forza_gr2.read_models(sk.blob())["root"]
         section = carbin.Section("Flap", (0,) * 3, (0,) * 3, (1,) * 3)
         section.lod_vertices = [None] * 6

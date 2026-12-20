@@ -9,8 +9,8 @@ original ZIP or pack for every car. It can reuse an extracted member if both
 size and ZIP CRC match. A full survey takes one idle job slot.
 
 ```powershell
-uv run python tools/re/forza_animation.py --build out/build --out out/animation/verified.json
-uv run python tools/re/forza_animation.py --build out/build --out out/animation/controls.json --car LEX_LFA_10 --car POR_997Turbo_07 --car FER_F40_87 --car PAG_Huayra_12 --car RUF_Rt12R_11
+uv run python tools/re/forza_animation.py --build out/build --out out/animation/paths.json
+uv run python tools/re/forza_animation.py --build out/build --out out/animation/paths-five.json --car LEX_LFA_10 --car POR_997Turbo_07 --car FER_F40_87 --car PAG_Huayra_12 --car RUF_Rt12R_11
 uv run python -m tests forza_animation
 ```
 
@@ -29,7 +29,7 @@ BMW_E46M3_05 and POR_550ASpyder_56 have malformed XML at line 63.
   [nwn2mdk decoder](https://github.com/Arbos/nwn2mdk/blob/b6e67050be87b72403916aab891b4d571c2d7032/nwn2mdk-lib/gr2_decompress.cpp).
   A local build of that function and the Python implementation gave identical
   bytes for both nonempty sections (0 and 6) of all 108 files, 5,103,864
-  bytes combined. The production reader only needs section 0. All offsets
+  bytes combined. The skeleton reader needs both for mesh paths. All offsets
   below are decimal, in bytes.
 * These Granny files use LE64 magic `e59b495e6f631f141e13eba990beedc4`,
   version 7 at 32, CRC at 40 over bytes from 104, type tag 0x80000033
@@ -87,9 +87,17 @@ entry of `W(bind) @ I - identity` is 0.0000261 in art space. Even with
 flag 2 clear the LFA suspension bone stores quaternion x = -0.000083.
 Discarding that rotation gives a 0.00626 residual on this bone.
 
-The skeleton GR2 explicitly lists the model's MeshBindings. Each mesh
-has a same-named bone and track in that model. Mesh.BoneBindings (+48)
-is empty. There are no skin weights here. Among the 211 mesh references
+The skeleton GR2 explicitly lists the model's MeshBindings. The ExtendedData
+variant on Mesh (+60 type, +68 data) includes a string named `FullPath`.
+The string pointer's offset within the variant takes 20 different values
+across these cars. Walk the embedded property types and array widths to
+find it. All **250 of 250** mesh paths including non-race models exactly
+match the chain obtained independently from the bones' parent indices.
+For example, the Porsche stores
+`root_winga_LOD0|bone_winga_LOD0|hinge_winga_LOD0|winga_LOD0`, and the LFA
+piston stores `wing|bone_winga_LOD0|bone_winga_piston_LOD0|winga_piston_LOD0`.
+The JSON maps each mesh to this path. Mesh.BoneBindings (+48) is empty.
+There are no skin weights here. Among the 211 mesh references
 under race roots, 143 match carbin sections by exact case-insensitive
 name after removing a terminal `_LOD0`. The 68 unmatched names all begin
 with `damage_`. The named match is evidence for a rigid part. It does
