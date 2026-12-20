@@ -54,8 +54,25 @@ class PanelBinding(unittest.TestCase):
         shared = damage.DamagePlan._shared_lamp_body
         self.assertTrue(shared(record, data, 32, (-0.2, 0.4, 0.07)))
         self.assertFalse(shared(record, data, 32, (-0.2, 0.4, 2.1)))
+        record.collision = -1
+        self.assertFalse(shared(record, data, 32, (0, 0, 0)))
+        record.collision = 16
         record.role = 38
         self.assertFalse(shared(record, data, 32, (0, 0, 0)))
+
+    def test_shared_lamp_keeps_its_stock_transform_and_inertia(self):
+        plan, *_ = self._lamp_plan()
+        data = bytearray(0xB0 + 32)
+        header = SimpleNamespace(offsets={"bodies": 0}, pdl_offset=0xB0)
+        record = SimpleNamespace(role=51, collision=0, body=0)
+        struct.pack_into("<4f", data, 0x40, 9, 8, 7, 6)
+        struct.pack_into("<f", data, header.pdl_offset + 0x18, 2.0)
+        before = bytes(data)
+        entry = {}
+        resize = plan._move_body(record, data, header, plan.forza_box, plan.forza_box, (2, 2, 2), False, entry)
+        self.assertFalse(resize)
+        self.assertTrue(entry["kept_stock_body"])
+        self.assertEqual(data, before)
 
     def _lamp_plan(self):
         head, bumper = (13, 16), (5, 9)
@@ -106,6 +123,32 @@ class PanelBinding(unittest.TestCase):
         self.assertEqual(assigned[id(other.subsections[0]), 0], bumper)
         # The last triangle straddles the origin and stays with the rear.
         self.assertEqual([assigned[id(cover.subsections[0]), k] for k in range(4)], [head, head, bumper, bumper])
+
+    def test_mixed_glass_follows_both_front_sides_and_rear_majority_across_lods(self):
+        from tests.test_lights import _quad
+
+        plan, left, bumper = self._lamp_plan()
+        right = (12, 15)
+        plan.panels[right] = damage.Panel(right, [], None, 51)
+        plan._side_panel = lambda _roles, centre: left if centre[0] > 0 else right
+        mixed = _quad("glassLHL", "lights_gls_taillight2S", -0.6, 2)
+        coarse = _quad("glassLHL", "glass", -0.6, -2)
+        coarse.lod_vertices.extend(_quad("glassLHL", "glass", 0.6, -2).lod_vertices)
+        mixed.lod_vertices.extend(coarse.lod_vertices)
+        sub = coarse.subsections[0]
+        sub.lod = 2
+        sub.indices = [0, 1, 2, 4, 5, 6, 8, 9, 10, 0, 4, 5]
+        mixed.subsections.append(sub)
+        tail = _quad("glassRTL", "glass", 0.6, 2)
+        tail.subsections[0].lod = 2
+        plan.car = SimpleNamespace(body=[mixed, tail])
+        # No host triangle in reach for the mixed rear fragment. Alone
+        # it falls back to chassis, with the two stock rear votes it loses.
+        plan._nearest_pairs = lambda points, *_: [None if p[0] > 0 else bumper for p in points]
+        alone = plan.assignment([mixed], 2)
+        self.assertEqual(alone[id(sub), 0], plan.chassis)
+        together = plan.assignment(plan.car.body, 2)
+        self.assertEqual([together[id(sub), k] for k in range(4)], [bumper, left, right, left])
 
     def test_rigid_panels_use_the_chassis_transform(self):
         # Doors and wings swing on vanilla cars (forceOpenPanels, crashes); a

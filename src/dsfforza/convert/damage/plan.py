@@ -1181,7 +1181,10 @@ class DamagePlan:
         allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
         points = [tris[i][2] for i in rear]
         normals = [shape[i][0] for i in rear]
-        labels = self._nearest_pairs(points, allowed, f, normals, [shape[i][3] for i in rear])
+        labels = [
+            pair or self.chassis
+            for pair in self._nearest_pairs(points, allowed, f, normals, [shape[i][3] for i in rear])
+        ]
         picks = [(tris[i][0], tris[i][1], p, tris[i][2], shape[i][0]) for i, p in zip(rear, labels, strict=True)]
         return picks, Counter(labels)
 
