@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import struct
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from dsfforza.convert import lights
 from dsfforza.formats import upvh
@@ -23,6 +23,7 @@ LIGHT_BELOW = 0x0E  # bit 0 on all and only ancestors of type 17, research/light
 # these parts agrees with the indicated end (research/mixed-lights.md).
 FRONT_PARTS = {4, 33, 34, 35, 37, 50, 51}  # bonnet, wings, bumper, structure, headlights
 REAR_PARTS = {5, 36, 124}  # boot, bumper, hatch
+CHASSIS = 38  # Direct parent of 802 rear lamps and four special front lamps in vanilla.
 # Driver 1.04 0x8E65D0 sets the normal and emergency flare bits from these
 # masks indexed by type - 1 (research/draw-distance.md, "Which lamps flare").
 FLARES = 0x139C047C | 0x45500
@@ -129,6 +130,49 @@ def _donor_parents(h: upvh.Hierarchy) -> dict[int, tuple]:
     return result
 
 
+def _front_path(h: upvh.Hierarchy) -> set[tuple]:
+    """Include unlabelled children of front parts, e.g. the Explorer's indicators."""
+    par = upvh.parents(h)
+    front = set()
+    for r in h.records:
+        if r.type == 1 and (r.role in FRONT_PARTS or (r.role == 0 and par[r.index] in front)):
+            front.add(r.index)
+    return {identity(h.records[i]) for i in front}
+
+
+def guard_front(plan: lights.LampPlan, by_key: dict, data: bytes) -> dict:
+    """Override only damage parents. An independent borrower keeps its own switch.
+
+    The chassis damage state can break front lights in a rear hit (Express,
+    Kenworth). A front lamp needs its donor's actual front path in this
+    case. Do not import a mirror assignment into a complete generated car.
+    See research/mixed-lights.md, "Front lamps on the chassis".
+    """
+    candidates = [l for l in plan.drawn_lamps() if l.front and (p := by_key[l.key]) and p[1] == CHASSIS]
+    if not candidates:
+        return {}
+    if not plan.slots:
+        # Probe the donor without touching a complete generated plan's IDs,
+        # daytime decision, cache or unassigned list.
+        plan = lights.LampPlan(lamps={k: replace(l) for k, l in plan.lamps.items()}, tri_lamp=plan.tri_lamp)
+        plan.assign(data)
+        candidates = [plan.lamps[l.key] for l in candidates]
+    h = upvh.parse(data)
+    donor = _donor_parents(h)
+    front = _front_path(h)
+    partial = None in by_key.values() or len(by_key) > MAX_LIGHTS
+    result = {}
+    for lamp in candidates:
+        parent = donor.get(lamp.light_id)
+        if parent in front:
+            result[lamp.key] = parent
+        elif partial:
+            # No proven front path. Keep the existing donor allocation
+            # on a fallback car, including any original wrong-end rows.
+            result[lamp.key] = None
+    return result
+
+
 def _mixed(plan, order, by_key, donor):
     # Run the original allocation on the *whole* car first. A mixed
     # borrower needs the actual owner's switch, flare and break state.
@@ -217,14 +261,20 @@ def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list
         try:
             by_key = parents(plan, damage, chase)
             if len(by_key) <= MAX_LIGHTS and None not in by_key.values():
-                return allocate(plan, by_key), None
+                guarded = guard_front(plan, by_key, data)
+                reason = f"preserved front parents {list(guarded)}" if guarded else None
+                return allocate(plan, by_key | guarded), reason
             plan.assign(data)
-            entries, partition = allocate_with_donor(plan, by_key, data)
+            guarded = guard_front(plan, by_key, data)
+            entries, partition = allocate_with_donor(plan, by_key | guarded, data)
         except UnsupportedError as error:
             reason = str(error)
         else:
             retained = [e.donor_id for e in entries if e.donor_id is not None]
-            return entries, f"{partition or 'mixed'}: retained donor parents {retained}"
+            reason = f"{partition or 'mixed'}: retained donor parents {retained}"
+            if guarded:
+                reason += f", guarded front groups {list(guarded)}"
+            return entries, reason
     if not plan.slots:
         plan.assign(data)
     return None, reason

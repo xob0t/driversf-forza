@@ -193,6 +193,21 @@ def _rows(data):
     return result
 
 
+def _audit_front(plan, donor, data, rewritten, complete):
+    """Compare against #836, including its generated cars, independently of original row z."""
+    old, new = _rows(data), _rows(rewritten)
+    chassis, moved = [], []
+    for lamp in plan.drawn_lamps():
+        if not lamp.front or lamp.light_id is None or new[lamp.light_id][0][1] != generated_lights.CHASSIS:
+            continue
+        chassis.append(lamp.key)
+        lid = donor.lamps[lamp.key].light_id
+        before = complete.get(lamp.key) or (old[lid][0] if lid is not None else None)
+        if before and before[1] != generated_lights.CHASSIS:
+            moved.append((lamp.key, before[1]))
+    return {"front_on_chassis": chassis, "front_to_chassis": moved}
+
+
 def _audit_partial(plan, donor, parents, entries, vanilla, data, rewritten, partition):
     """Compare against the donor's effective rows, including shared switches and flare origins."""
     old = _rows(donor.patch_upvh(data))
@@ -275,9 +290,16 @@ def _survey_car(batch, c, stream, root):
     if c.get("chase_cabin"):
         lod = c["lods"]["exterior"]
         chase = (exterior_sections(car.body, lod), lod)
+    complete = {}
     try:
         parents = _replay_parents(plan, dmg, finished, chase)
         partial = None in parents.values() or len(parents) > generated_lights.MAX_LIGHTS
+        if not partial:
+            complete = parents.copy()
+        guarded = generated_lights.guard_front(donor, parents, data)
+        if guarded:
+            result["guarded"] = [(k, p[1] if p else None) for k, p in guarded.items()]
+            parents.update(guarded)
         if partial:
             plan.assign(dmg.upvh)
             entries, partition = generated_lights.allocate_with_donor(plan, parents, data)
@@ -289,8 +311,10 @@ def _survey_car(batch, c, stream, root):
         plan = donor
     else:
         rewritten = generated_lights.rebuild(data, entries)
+        result["coincident_flares"] = generated_lights._coincident_flares(entries)
         if partial:
             result["partial"] = _audit_partial(plan, donor, parents, entries, dmg.upvh, data, rewritten, partition)
+    result.update(_audit_front(plan, donor, data, rewritten, complete))
     groups = plan.report()
     old_tree, new_tree = U.parse(data), U.parse(rewritten)
     # Shared groups in the manifest report their own desired flags.

@@ -138,6 +138,93 @@ class PartialAllocation(unittest.TestCase):
             h.data, gen.allocate(make_plan(group), {group[0].key: self.boot, group[1].key: self.body})
         )
 
+    def front_donor(self, role):
+        raw = bytearray(hierarchy())
+        struct.pack_into("<H", raw, upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE + 10, role)
+        front = gen.identity(upvh.parse(bytes(raw)).records[4])
+        head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+        entries = gen.allocate(make_plan([head, tail]), {head.key: front, tail.key: self.body})
+        return gen.rebuild(bytes(raw), entries), front
+
+    def test_chassis_guard_keeps_front_parent_and_splits_running_borrower(self):
+        data, front = self.front_donor(50)
+        head, position, tail = group = [
+            lamp(lights.HEAD, front=True),
+            lamp(lights.POSITION, 1, front=True),
+            lamp(lights.TAIL),
+        ]
+        plan = make_plan(group).assign(data)
+        self.assertEqual(position.light_id, head.light_id)
+        parents = {head.key: self.body, position.key: self.body, tail.key: None}
+        guarded = gen.guard_front(plan, parents, data)
+        self.assertEqual(guarded, {head.key: front, position.key: front})
+        entries, _ = gen.allocate_with_donor(plan, parents | guarded, data)
+        self.assertNotEqual(position.light_id, head.light_id)
+        self.assertEqual(entries[position.light_id], gen.Entry(front, position))
+        self.assertEqual(entries[head.light_id], gen.Entry(front, head))
+        self.assertNotEqual(head.flags, position.flags)
+        self.assertEqual(entries[tail.light_id].parent, self.body)
+        gen.rebuild(data, entries)
+
+    def test_complete_chassis_guard_changes_only_parent(self):
+        data, front = self.front_donor(37)
+        head, position, tail = group = [
+            lamp(lights.HEAD, front=True),
+            lamp(lights.POSITION, 1, front=True),
+            lamp(lights.TAIL),
+        ]
+        plan = make_plan(group)
+        parents = dict.fromkeys(plan.lamps, self.body)
+        before = plan.report()
+        guarded = gen.guard_front(plan, parents, data)
+        self.assertEqual(plan.report(), before)
+        self.assertFalse(plan.slots)
+        self.assertEqual(guarded, {head.key: front, position.key: front})
+        entries = gen.allocate(plan, parents | guarded)
+        self.assertFalse(head.daytime)
+        self.assertEqual([e.parent for e in entries if e.lamp.front], [front, front])
+        self.assertEqual(entries[tail.light_id].parent, self.body)
+
+    def test_unsupported_mirror_donor_keeps_existing_assignment_on_each_path(self):
+        data, _ = self.front_donor(40)
+        head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+        plan = make_plan([head, tail])
+        parents = {head.key: self.body, tail.key: self.body}
+        self.assertEqual(gen.guard_front(plan, parents, data), {})
+        parents[tail.key] = None
+        self.assertEqual(gen.guard_front(plan.assign(data), parents, data), {head.key: None})
+
+    def test_unlabelled_front_structure_child_keeps_its_own_identity(self):
+        raw = bytearray(hierarchy())
+        struct.pack_into("<H", raw, upvh.HEADER_SIZE + upvh.RECORD_SIZE + 10, 37)
+        offset = upvh.HEADER_SIZE + 4 * upvh.RECORD_SIZE + 10
+        for role in (0, 40):
+            struct.pack_into("<H", raw, offset, role)
+            h = upvh.parse(bytes(raw))
+            path = gen._front_path(h)
+            self.assertIn(gen.identity(h.records[1]), path)
+            self.assertEqual(gen.identity(h.records[4]) in path, role == 0)
+
+    def test_production_assignment_uses_guard_on_complete_and_partial_plans(self):
+        data, front = self.front_donor(37)
+        for mixed in (True, False):
+            head, tail = lamp(lights.HEAD, front=True), lamp(lights.TAIL)
+            plan = make_plan([head, tail])
+            sub = SimpleNamespace(lod=1)
+            plan.tri_lamp = {(id(sub), 0): head.key, (id(sub), 1): tail.key, (id(sub), 2): tail.key}
+            assigned = {(id(sub), 0): 1, (id(sub), 1): 1, (id(sub), 2): 2 if mixed else 1}
+            body = upvh.parse(data).records[1]
+            dmg = SimpleNamespace(
+                car=SimpleNamespace(body=[SimpleNamespace(subsections=[sub])]),
+                panels={1: SimpleNamespace(records=[body], record=body, part=0)},
+                assignment=lambda *_, mapping=assigned: mapping,
+            )
+            entries, reason = gen.assign(plan, data, dmg)
+            self.assertIn("front", reason)
+            self.assertEqual(entries[head.light_id].parent, front)
+            self.assertEqual(entries[tail.light_id].parent, self.body)
+            gen.rebuild(data, entries)
+
     def test_mixed_owner_keeps_flare_and_switch_borrowers_split_and_fog_lights(self):
         tail, reverse, right, fog = group = [
             lamp(lights.TAIL),
