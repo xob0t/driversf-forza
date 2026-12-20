@@ -91,7 +91,7 @@ class ConvertOptions:
     # until tested in game.
     glass_links: bool = False
     # Working lamps (src/dsfforza/convert/lights.py): lamp triangles carry their light in vertex
-    # semantic 9 byte 2, and the host's UPVH light table is moved onto them.
+    # semantic 9 byte 2, with matching UPVH leaves and table entries.
     lights: bool = True
     # Factory paint palette (src/dsfforza/convert/paint.py): the host's SPSR colours replaced by
     # the car's gamedb.slt Combo_Colors (gamedb from gamedbs, else next to the car).

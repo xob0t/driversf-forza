@@ -22,9 +22,9 @@ How vanilla DSF lamps work (research/lights.md, confirmed-static):
 Converted cars used to give every lamp triangle byte 0, so no lamp could
 light, and kept the host's lamp positions. `LampPlan` classifies each Forza
 lamp triangle by its technique (head_light, tail_light, indicator_left...)
-and side, groups them into lamps, gives each lamp one of the host's light
-entries (same count, same ids, so the hierarchy is untouched), and rewrites
-those entries' position, direction and function. Spare entries are switched
+and side and groups them into lamps. generated_lights assigns one ID per
+drawn group when its damage parent is known and all groups fit. Otherwise
+LampPlan.assign uses the host table. Unused donor entries are switched
 off (function 0) and parked on the nearest lamp of the same end.
 
     uv run dsff lights plan out/cache/fh1/NIS_370Z_10 [--host-upvh upvh.bin]

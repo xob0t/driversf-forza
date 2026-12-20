@@ -74,6 +74,11 @@ class Allocation(unittest.TestCase):
             info = Texturing._lamp_info_by_lb(plan, front=False)
             result = [Texturing._cover_lamp_info(plan, info, 1, i, 1) for i in range(2)]
             self.assertEqual(result, [(lights.TAIL, side) for side in sides])
+            spec = SimpleNamespace(glow_rgb_lin=(1, 0, 0), glow_run_rgb_lin=(1, 0, 0), inv_slot_scale=1, run_lvl=0.2)
+            channels, _ = Texturing._resolve_v4_cover_channels(
+                {lights.TAIL: [(1, side, spec, 1) for _, side in result]}, {lights.TAIL: 0}
+            )
+            self.assertEqual((channels.slot_l[0], channels.slot_r[0]), (1, 1))
 
     def test_shatter_only_and_empty_groups(self):
         sub, glass = object(), object()
@@ -220,6 +225,18 @@ class GeneratedHierarchy(unittest.TestCase):
         under_chassis = gen.rebuild(under_boot, [gen.Entry(chassis, stop)])
         self.assertEqual([r.raw[0x0E] for r in upvh.parse(under_chassis).records], [129, 129, 128, 128, 128, 128])
 
+    def test_independent_animation_counts_survive_resizing(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        tree = Tree.decode(hierarchy())
+        tree.anim_keys += b"K" * 16
+        parent = gen.identity(tree.root.children[0].record)
+        plan = make_plan([lamp(lights.REVERSE), lamp(lights.BRAKE)])
+        entries = gen.allocate(plan, dict.fromkeys(plan.lamps, parent))
+        out = Tree.decode(gen.rebuild(tree.encode(), entries))
+        self.assertEqual(out.anim_descriptors, tree.anim_descriptors)
+        self.assertEqual(out.anim_keys, tree.anim_keys)
+
     def test_replace_and_reread_after_renumbering(self):
         before = hierarchy()
         h = upvh.parse(before)
@@ -233,7 +250,7 @@ class GeneratedHierarchy(unittest.TestCase):
         self.assertEqual([r.type for r in h.records], [4, 1, 17, 17, 3, 1, 17, 3])
         self.assertEqual([r.marker for r in h.records if r.type == 3], [1, 0])
         self.assertEqual(h.records[5].raw[0x28:0x2A], b"\x00\x01")
-        self.assertEqual(after[h.offsets["mirrors"] : h.offsets["lights"]], bytes(range(80)))
+        self.assertEqual(after[h.offsets["anim_descriptors"] : h.offsets["lights"]], bytes(range(80)))
         self.assertEqual([struct.unpack_from("<I", e, 0x28)[0] for e in h.table("lights")], [2, 0, 1])
         self.assertEqual([e[0x30:] for e in h.table("lights")], [b"T" * 16] * 3)
         entries[0] = gen.Entry((b"wronguid", 38, 0, 0), entries[0].lamp)

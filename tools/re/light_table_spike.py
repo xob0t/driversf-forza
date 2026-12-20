@@ -241,7 +241,7 @@ def _survey_car(batch, c, stream, root):
     return {
         **result,
         "after": {**_counts(groups), "light_bits": _light_bits(rewritten)},
-        "animated": bool(struct.unpack_from("<H", data, 0x2E)[0]),
+        "animated": bool(old_tree.counts["anim_descriptors"]),
         "delta": len(rewritten) - len(data),
     }
 
