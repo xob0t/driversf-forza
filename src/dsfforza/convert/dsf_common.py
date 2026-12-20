@@ -99,6 +99,16 @@ class Placement:
     def point(self, p) -> tuple[float, float, float]:
         return (-p[0], p[1] + self.dy, -p[2] + self.dz)
 
+    def points_array(self, pos):
+        import numpy as np
+
+        arr = np.asarray(pos, dtype=np.float64)
+        out = np.empty_like(arr)
+        out[..., 0] = -arr[..., 0]
+        out[..., 1] = arr[..., 1] + self.dy
+        out[..., 2] = -arr[..., 2] + self.dz
+        return out
+
     def forza(self, p) -> tuple[float, float, float]:
         """point's inverse: a host-space point in Forza body space."""
         return (-p[0], p[1] - self.dy, -(p[2] - self.dz))

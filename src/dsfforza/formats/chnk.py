@@ -566,28 +566,70 @@ def _align(value: int, alignment: int) -> int:
     return -(-value // alignment) * alignment
 
 
+def _layout_size(entries: list[Entry]) -> int:
+    """Fast total_size computation for a CHNK without building offset/size lists."""
+    position = _HEADER_SIZE + _ENTRY_SIZE * len(entries)
+    largest = 0
+    for entry in entries:
+        al = entry.align_log2
+        largest = max(largest, al)
+        mask = (1 << al) - 1
+        if mask:
+            position = (position + mask) & ~mask
+        ch = entry.children
+        if ch is not None:
+            size = _layout_size(ch)
+        else:
+            pl = entry.payload
+            size = len(pl) if pl is not None else entry.size
+        position = (position + ((size + 3) & ~3) + len(entry.name_raw) + mask) & ~mask
+    if largest:
+        lmask = (1 << largest) - 1
+        position = (position + lmask) & ~lmask
+    return position
+
+
 def entry_size(entry: Entry, memo: dict | None = None) -> int:
-    if entry.children is not None:
-        return layout(entry.children, memo)[0]
-    return len(entry.payload) if entry.payload is not None else entry.size
+    ch = entry.children
+    if ch is not None:
+        return _layout_size(ch) if memo is None else layout(ch, memo)[0]
+    pl = entry.payload
+    return len(pl) if pl is not None else entry.size
 
 
 def layout(entries: list[Entry], memo: dict | None = None) -> tuple[int, list[int], list[int]]:
     """Return (total_size, payload offsets, payload sizes) for a CHNK holding entries.
     `memo` (id of a children list -> its layout, for one write_chunk call while the
     lists don't change): each nested chunk is laid out once, not once per level above it."""
-    if memo is not None and id(entries) in memo:
-        return memo[id(entries)]
-    position = HEADER.size + ENTRY.size * len(entries)
-    offsets, sizes = [], []
+    if memo is not None:
+        hit = memo.get(id(entries))
+        if hit is not None:
+            return hit
+    position = _HEADER_SIZE + _ENTRY_SIZE * len(entries)
+    offsets: list[int] = []
+    sizes: list[int] = []
+    off_append = offsets.append
+    sz_append = sizes.append
+    largest = 0
     for entry in entries:
-        position = _align(position, 1 << entry.align_log2)
-        size = entry_size(entry, memo)
-        offsets.append(position)
-        sizes.append(size)
-        position = _align(position + _align(size, 4) + len(entry.name_raw), 1 << entry.align_log2)
-    largest = max((entry.align_log2 for entry in entries), default=0)
-    out = _align(position, 1 << largest), offsets, sizes
+        al = entry.align_log2
+        largest = max(largest, al)
+        mask = (1 << al) - 1
+        if mask:
+            position = (position + mask) & ~mask
+        ch = entry.children
+        if ch is not None:
+            size = _layout_size(ch) if memo is None else layout(ch, memo)[0]
+        else:
+            pl = entry.payload
+            size = len(pl) if pl is not None else entry.size
+        off_append(position)
+        sz_append(size)
+        position = (position + ((size + 3) & ~3) + len(entry.name_raw) + mask) & ~mask
+    if largest:
+        lmask = (1 << largest) - 1
+        position = (position + lmask) & ~lmask
+    out = position, offsets, sizes
     if memo is not None:
         memo[id(entries)] = out
     return out

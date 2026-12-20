@@ -225,6 +225,20 @@ def _tri_samples(pts, step: float):
             yield tuple(pts[0][k] * (1 - a - b) + pts[1][k] * a + pts[2][k] * b for k in range(3))
 
 
+_SAMPLES_BARY_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _samples_bary(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    hit = _SAMPLES_BARY_CACHE.get(n)
+    if hit is None:
+        ij = [(i, j) for i in range(n + 1) for j in range(n + 1 - i)]
+        a = np.array([i / n for i, _ in ij], dtype=np.float64)[None, :, None]
+        b = np.array([j / n for _, j in ij], dtype=np.float64)[None, :, None]
+        hit = (1.0 - a - b, a, b)
+        _SAMPLES_BARY_CACHE[n] = hit
+    return hit
+
+
 def _samples_of(tris, step: float) -> tuple[np.ndarray, np.ndarray]:
     """_tri_samples of many triangles (three placed corners each) at once: the
     points as an (m, 3) array, triangle by triangle in _tri_samples' order, with
@@ -250,20 +264,60 @@ def _samples_of(tris, step: float) -> tuple[np.ndarray, np.ndarray]:
     counts = (ns + 1) * (ns + 2) // 2
     start = np.cumsum(counts) - counts
     out = np.empty((int(counts.sum()), 3), dtype=np.float64)
-    for n in np.unique(ns).tolist():
-        ij = [(i, j) for i in range(n + 1) for j in range(n + 1 - i)]
-        a = np.array([i / n for i, _ in ij])[None, :, None]
-        b = np.array([j / n for _, j in ij])[None, :, None]
-        sel = np.flatnonzero(ns == n)
+    order = np.argsort(ns, kind="mergesort")
+    s_ns = ns[order]
+    cuts = np.flatnonzero(s_ns[1:] != s_ns[:-1]) + 1
+    starts = np.r_[0, cuts]
+    stops = np.r_[cuts, len(s_ns)]
+    for a_i, b_i in zip(starts.tolist(), stops.tolist(), strict=True):
+        n = int(s_ns[a_i])
+        w0, w1, w2 = _samples_bary(n)
+        m_pts = w1.shape[1]
+        sel = order[a_i:b_i]
         c = corners[sel]
-        pts = c[:, 0, None, :] * (1 - a - b) + c[:, 1, None, :] * a + c[:, 2, None, :] * b
-        out[(start[sel][:, None] + np.arange(len(ij))[None, :]).reshape(-1)] = pts.reshape(-1, 3)
+        pts = c[:, 0, None, :] * w0 + c[:, 1, None, :] * w1 + c[:, 2, None, :] * w2
+        out[(start[sel][:, None] + np.arange(m_pts)[None, :]).reshape(-1)] = pts.reshape(-1, 3)
     return out, counts
 
 
 def _cell_codes(kx, ky) -> np.ndarray:
     """A zone map's (x, y) cell keys as one int64 each."""
     return (np.asarray(kx, dtype=np.int64) + (1 << 30)) * (1 << 31) + (np.asarray(ky, dtype=np.int64) + (1 << 30))
+
+
+def _zone_map_from_points(pts: np.ndarray, across: list[int], axis: int, sign: float, which: str) -> dict:
+    kx = np.floor(pts[:, across[0]] / BAY_CELL).astype(np.int64)
+    ky = np.floor(pts[:, across[1]] / BAY_CELL).astype(np.int64)
+    d = sign * pts[:, axis]
+    kx0, kx1 = int(kx.min()), int(kx.max())
+    ky0, ky1 = int(ky.min()), int(ky.max())
+    nx, ny = kx1 - kx0 + 1, ky1 - ky0 + 1
+    if nx * ny <= 2_000_000:
+        flat = (kx - kx0) * ny + (ky - ky0)
+        if which == "inner":
+            grid = np.full(nx * ny, -np.inf, dtype=np.float64)
+            np.maximum.at(grid, flat, d)
+        else:
+            grid = np.full(nx * ny, np.inf, dtype=np.float64)
+            np.minimum.at(grid, flat, d)
+        if (d == 0.0).any():
+            z_idx = np.flatnonzero(d == 0.0)
+            z_hits = z_idx[grid[flat[z_idx]] == 0.0]
+            if len(z_hits):
+                _, first_z = np.unique(flat[z_hits], return_index=True)
+                grid[flat[z_hits[first_z]]] = d[z_hits[first_z]]
+        hit = np.flatnonzero(np.isfinite(grid))
+        return dict(
+            zip(
+                zip((hit // ny + kx0).tolist(), (hit % ny + ky0).tolist(), strict=True),
+                grid[hit].tolist(),
+                strict=True,
+            )
+        )
+    o = np.lexsort((np.arange(len(d)), -d if which == "inner" else d, ky, kx))
+    code = _cell_codes(kx[o], ky[o])
+    first = o[np.flatnonzero(np.r_[True, code[1:] != code[:-1]])]
+    return dict(zip(zip(kx[first].tolist(), ky[first].tolist(), strict=True), d[first].tolist(), strict=True))
 
 
 def zone_maps(body, place, lods, zones=EXPOSED_ZONES) -> dict:
@@ -314,15 +368,7 @@ def zone_maps(body, place, lods, zones=EXPOSED_ZONES) -> dict:
                 pts, _ = _samples_of(tri_rows, BAY_CELL / 2)
             if not np.isfinite(pts).all():
                 raise ValueError(f"zone_maps: a {kind} panel point is not finite")
-            kx = np.floor(pts[:, across[0]] / BAY_CELL).astype(np.int64)
-            ky = np.floor(pts[:, across[1]] / BAY_CELL).astype(np.int64)
-            d = sign * pts[:, axis]
-            o = np.lexsort((np.arange(len(d)), -d if which == "inner" else d, ky, kx))
-            code = _cell_codes(kx[o], ky[o])
-            first = o[np.flatnonzero(np.r_[True, code[1:] != code[:-1]])]
-            maps[(lod, kind)] = dict(
-                zip(zip(kx[first].tolist(), ky[first].tolist(), strict=True), d[first].tolist(), strict=True)
-            )
+            maps[(lod, kind)] = _zone_map_from_points(pts, across, axis, sign, which)
     return maps
 
 
@@ -367,14 +413,23 @@ def _vote_samples(tris) -> tuple[np.ndarray, np.ndarray]:
     and then its _tri_samples (ZONE_STEP), as an (m, 3) array; and each
     triangle's number of samples. The centroid is zone_vote's own sum() / 3
     (Python's float sum is compensated, not left to right)."""
-    centroid = [tuple(sum(p[k] for p in pts) / 3 for k in range(3)) for pts in tris]
+    if isinstance(tris, np.ndarray):
+        from dsfforza.formats.carbin import _neumaier3
+
+        c_arr = np.empty((len(tris), 3), dtype=np.float64)
+        for k in range(3):
+            c_arr[:, k] = _neumaier3(tris[:, 0, k], tris[:, 1, k], tris[:, 2, k]) / 3.0
+    else:
+        c_arr = np.array(
+            [tuple(sum(p[k] for p in pts) / 3 for k in range(3)) for pts in tris], dtype=np.float64
+        ).reshape(-1, 3)
     rest, counts = _samples_of(tris, ZONE_STEP)
     total = counts + 1
     start = np.cumsum(total) - total
     pts = np.empty((int(total.sum()), 3), dtype=np.float64)
     rest_at = np.ones(len(pts), dtype=bool)
     rest_at[start] = False
-    pts[start] = np.array(centroid, dtype=np.float64).reshape(-1, 3)
+    pts[start] = c_arr
     pts[rest_at] = rest
     return pts, total
 
@@ -411,7 +466,7 @@ def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES) -> list:
     samples at once (_vote_samples), each one's zone as zone_of finds it
     (_zones_at), and per triangle the zone with the most samples, the one met
     first among equals (Counter.most_common keeps insertion order)."""
-    if not tris:
+    if len(tris) == 0:
         return []
     pts, total = _vote_samples(tris)
     zone = _zones_at(maps, lod, pts, zones)
@@ -523,7 +578,7 @@ def split_exposed(
             else:
                 vi = np.flatnonzero(valid_n)
                 if len(vi):
-                    v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1).tolist()
+                    v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1)
                     votes = zone_votes(maps, sub.lod, v_tris, zones)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
                         if kind == "bay" and sub.material.lower() in native_bay:
@@ -816,15 +871,22 @@ def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, pla
     front-facing ray-triangle visibility and panel occlusion on remaining non-downward
     triangles so open slatted grilles and unoccluded trims keep their Forza trim."""
     from dsfforza.convert import trim_art
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     found = defaultdict(list)  # lod -> [(key, triangle index, corners, tag)]
-    for key, (tris, tags) in tagged.items():
+    for key, (_tris, tags) in tagged.items():
         section = body[key[0]]
         sub = section.subsections[key[1]]
         pool = section.vertices_for(sub)
-        for k, (t, tag) in enumerate(zip(tris, tags, strict=True)):
-            if tag and not tag.startswith("inner"):
-                found[sub.lod].append((key, k, [pool[i].position for i in t], tag))
+        pos = pool_arrays(pool)[0]
+        t_arr = sub_tri_array(sub)
+        z_idx = [k for k, tag in enumerate(tags) if tag and not tag.startswith("inner")]
+        if not z_idx:
+            continue
+        corners_all = pos[t_arr[z_idx]].tolist()
+        bucket = found[sub.lod]
+        for k, c in zip(z_idx, corners_all, strict=True):
+            bucket.append((key, k, c, tags[k]))
     out: dict = defaultdict(set)
     retagged: dict = defaultdict(dict)
     for lod, items in sorted(found.items()):
@@ -843,24 +905,8 @@ def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, pla
     return dict(out), {k: v for k, v in retagged.items() if v}
 
 
-def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> tuple[list, int]:
-    """Clean up a per-triangle panel labelling over the mesh (triangles joined
-    by shared edges, corners given as position keys): `passes` rounds of an
-    area-weighted majority filter, then connected patches of one label smaller
-    than ISLAND_AREA (or of at most ISLAND_TRIANGLES triangles, below
-    ISLAND_AREA_MAX) take the label they share most edges with. Returns
-    (labels, patches merged)."""
+def _smooth_labels_from_nbrs(labels: list, areas: list, nbrs: list[list[int]], passes: int) -> tuple[list, int]:
     n = len(labels)
-    owners = defaultdict(list)
-    for t, cs in enumerate(corners):
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            if cs[a] != cs[b]:
-                owners[(min(cs[a], cs[b]), max(cs[a], cs[b]))].append(t)
-    nbrs = [[] for _ in range(n)]
-    for ts in owners.values():
-        if 2 <= len(ts) <= 4:
-            for a in ts:
-                nbrs[a].extend(b for b in ts if b != a)
     labels = list(labels)
     for _ in range(passes):
         new = list(labels)
@@ -880,7 +926,13 @@ def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> 
             for u in nb:
                 lu = labels[u]
                 w[lu] = w.get(lu, 0.0) + areas[u]
-            new[t] = max(w.items(), key=lambda kv: kv[1])[0]
+            best_k = lt
+            best_v = w[lt]
+            for k, v in w.items():
+                if v > best_v:
+                    best_v = v
+                    best_k = k
+            new[t] = best_k
         labels = new
     merged = 0
     for _ in range(12):
@@ -888,15 +940,21 @@ def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> 
         for t in range(n):
             if comp[t] >= 0:
                 continue
-            comp[t], members, stack = len(patches), [], [t]
+            cid = len(patches)
+            comp[t] = cid
+            lt = labels[t]
+            members = []
+            area_sum = 0.0
+            stack = [t]
             while stack:
                 x = stack.pop()
                 members.append(x)
+                area_sum += areas[x]
                 for u in nbrs[x]:
-                    if comp[u] < 0 and labels[u] == labels[t]:
-                        comp[u] = comp[t]
+                    if comp[u] < 0 and labels[u] == lt:
+                        comp[u] = cid
                         stack.append(u)
-            patches.append((sum(areas[x] for x in members), members))
+            patches.append((area_sum, members))
         changed = 0
         for area, members in sorted(patches, key=lambda p: p[0]):
             if area >= ISLAND_AREA_MAX:
@@ -904,14 +962,122 @@ def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> 
             if area >= ISLAND_AREA and len(members) > ISLAND_TRIANGLES:
                 continue
             own = labels[members[0]]
-            border = Counter(labels[u] for x in members for u in nbrs[x] if labels[u] != own)
+            border: Counter = Counter()
+            for x in members:
+                for u in nbrs[x]:
+                    lu = labels[u]
+                    if lu != own:
+                        border[lu] += 1
             if not border:
                 continue  # a separate piece of geometry: keep its vote
-            new = border.most_common(1)[0][0]
+            new_lab = border.most_common(1)[0][0]
             for x in members:
-                labels[x] = new
+                labels[x] = new_lab
             changed += 1
         merged += changed
         if not changed:
             break
     return labels, merged
+
+
+def smooth_labels_arrays(labels: list, areas: list, tri_qcodes: np.ndarray, passes: int = 2) -> tuple[list, int]:
+    """Array-native smooth_labels for packed int64 corner codes (T, 3)."""
+    n = len(labels)
+    if not n:
+        return [], 0
+    # Build interleaved (t*3 + slot) edges so stable sort preserves exact dict insertion order.
+    ea = np.empty(n * 3, dtype=np.int64)
+    eb = np.empty(n * 3, dtype=np.int64)
+    ea[0::3] = tri_qcodes[:, 0]
+    eb[0::3] = tri_qcodes[:, 1]
+    ea[1::3] = tri_qcodes[:, 1]
+    eb[1::3] = tri_qcodes[:, 2]
+    ea[2::3] = tri_qcodes[:, 2]
+    eb[2::3] = tri_qcodes[:, 0]
+    valid = ea != eb
+    va = ea[valid]
+    vb = eb[valid]
+    orig_pos = np.flatnonzero(valid)
+    ts = (orig_pos // 3).astype(np.int32)
+    rec = np.empty(len(va), dtype=[("lo", "<i8"), ("hi", "<i8")])
+    rec["lo"] = np.minimum(va, vb)
+    rec["hi"] = np.maximum(va, vb)
+    order = np.argsort(rec, kind="stable")
+    s_rec = rec[order]
+    m = len(s_rec)
+    nbrs: list[list[int]] = [[] for _ in range(n)]
+    if m:
+        diff = np.empty(m, dtype=bool)
+        diff[0] = True
+        diff[1:] = s_rec[1:] != s_rec[:-1]
+        starts = np.flatnonzero(diff)
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = m
+        cnts = ends - starts
+        keep = (cnts >= 2) & (cnts <= 4)
+        k_starts = starts[keep]
+        k_cnts = cnts[keep]
+        if len(k_starts):
+            # Sort edge groups by first occurrence (exact Python dict insertion order).
+            first_orig = orig_pos[order[k_starts]]
+            g_ord = np.argsort(first_orig)
+            k_starts = k_starts[g_ord]
+            k_cnts = k_cnts[g_ord]
+            s_ts = ts[order].tolist()
+            for st_i, cn_i in zip(k_starts.tolist(), k_cnts.tolist(), strict=True):
+                if cn_i == 2:
+                    a, b = s_ts[st_i], s_ts[st_i + 1]
+                    nbrs[a].append(b)
+                    nbrs[b].append(a)
+                else:
+                    grp = s_ts[st_i : st_i + cn_i]
+                    for a in grp:
+                        nbrs[a].extend(b for b in grp if b != a)
+    return _smooth_labels_from_nbrs(labels, areas, nbrs, passes)
+
+
+def smooth_labels(labels: list, areas: list, corners: list, passes: int = 2) -> tuple[list, int]:
+    """Clean up a per-triangle panel labelling over the mesh (triangles joined
+    by shared edges, corners given as position keys): `passes` rounds of an
+    area-weighted majority filter, then connected patches of one label smaller
+    than ISLAND_AREA (or of at most ISLAND_TRIANGLES triangles, below
+    ISLAND_AREA_MAX) take the label they share most edges with. Returns
+    (labels, patches merged)."""
+    n = len(labels)
+    owners: dict = {}
+    owners_get = owners.get
+    for t, cs in enumerate(corners):
+        c0, c1, c2 = cs[0], cs[1], cs[2]
+        if c0 != c1:
+            e = (c0, c1) if c0 < c1 else (c1, c0)
+            lst = owners_get(e)
+            if lst is None:
+                owners[e] = [t]
+            else:
+                lst.append(t)
+        if c1 != c2:
+            e = (c1, c2) if c1 < c2 else (c2, c1)
+            lst = owners_get(e)
+            if lst is None:
+                owners[e] = [t]
+            else:
+                lst.append(t)
+        if c2 != c0:
+            e = (c2, c0) if c2 < c0 else (c0, c2)
+            lst = owners_get(e)
+            if lst is None:
+                owners[e] = [t]
+            else:
+                lst.append(t)
+    nbrs: list[list[int]] = [[] for _ in range(n)]
+    for ts in owners.values():
+        m = len(ts)
+        if m == 2:
+            a, b = ts[0], ts[1]
+            nbrs[a].append(b)
+            nbrs[b].append(a)
+        elif 2 < m <= 4:
+            for a in ts:
+                nbrs[a].extend(b for b in ts if b != a)
+    return _smooth_labels_from_nbrs(labels, areas, nbrs, passes)

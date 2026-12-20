@@ -991,6 +991,8 @@ class LampPlan:
         )
         records: list[Tri] = []
         reach: dict = {}
+        from dsfforza.formats import carbin
+
         for section in sections:
             for sub in section.subsections:
                 mat = sub.material
@@ -1000,15 +1002,30 @@ class LampPlan:
                 if entry is None or entry[0] == LENS:
                     continue
                 function, named_side = entry
-                pool = section.vertices_for(sub)
-                tris = list(sub.triangles())
-                if not tris:
+                t_arr = carbin.sub_tri_array(sub)
+                if not len(t_arr):
                     continue
-                pts_all = [[place.point(pool[i].position) for i in t] for t in tris]
+                pos_arr, nrm_arr = carbin.pool_arrays(section.vertices_for(sub))[:2]
+                p_fn = getattr(place, "points_array", None)
+                if p_fn is not None:
+                    pts_np = p_fn(pos_arr)[t_arr]
+                    nrm_np = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr]
+                    pts_all = [
+                        [(r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2])]
+                        for r in pts_np.tolist()
+                    ]
+                    nrm_all = [
+                        [(r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2])]
+                        for r in nrm_np.tolist()
+                    ]
+                else:
+                    pts_raw = pos_arr[t_arr].tolist()
+                    nrm_raw = nrm_arr[t_arr].tolist()
+                    pts_all = [[place.point(p) for p in tri] for tri in pts_raw]
+                    nrm_all = [[place.normal(n) for n in tri] for tri in nrm_raw]
                 on_centre = _on_centre_line(pts_all)
                 colour = TECHNIQUE_COLOUR.get(mat, FUNCTION_COLOUR.get(function, WHITE))
-                for k, (t, pts) in enumerate(zip(tris, pts_all)):
-                    normals = [place.normal(pool[i].normal) for i in t]
+                for k, (pts, normals) in enumerate(zip(pts_all, nrm_all, strict=True)):
                     area, centre, normal = _tri_geometry(pts, normals)
                     front = centre[2] > mid_z
                     if function == HEAD and not front:
@@ -1167,19 +1184,32 @@ class LampPlan:
 
         surfaces: dict[tuple[int, bool], tuple[list, list]] = {}
         own: dict[tuple[str, int, bool], set] = {}
+        from dsfforza.formats import carbin
+
         by_end_side: dict[tuple[bool, str], set] = {}
+        p_fn = getattr(place, "points_array", None)
         for section in sections:
             for sub in section.subsections:
                 sid = id(sub)
                 if sid in optics_subs:
                     continue
-                pool = section.vertices_for(sub)
-                for k, t in enumerate(sub.triangles()):
+                t_arr = carbin.sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                pos_arr = carbin.pool_arrays(section.vertices_for(sub))[0]
+                placed = p_fn(pos_arr) if p_fn is not None else None
+                pts_np = placed[t_arr] if placed is not None else None
+                for k in range(len(t_arr)):
                     key = self.tri_lamp.get((sid, k))
                     lamp = self.lamps.get(key) if key is not None else None
                     if lamp is None or lamp.light_id is None:
                         continue
-                    pts = tuple(place.point(pool[i].position) for i in t)
+                    if pts_np is not None:
+                        r = pts_np[k].tolist()
+                        pts = ((r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2]))
+                    else:
+                        t = t_arr[k]
+                        pts = tuple(place.point(pos_arr[i].tolist()) for i in t)
                     front = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0 > mid_z
                     s_pts, s_keys = surfaces.setdefault((sub.lod, front), ([], []))
                     s_pts.append(pts)
@@ -1242,15 +1272,32 @@ class LampPlan:
         if not surface_cache:
             return self
 
+        from dsfforza.formats import carbin
+
+        p_fn = getattr(place, "points_array", None)
         for section in sections:
             for sub in section.subsections:
                 if id(sub) not in optics_subs:
                     continue
-                pool = section.vertices_for(sub)
+                t_arr = carbin.sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                pos_arr, nrm_arr = carbin.pool_arrays(section.vertices_for(sub))[:2]
+                if p_fn is not None:
+                    pts_list = p_fn(pos_arr)[t_arr].tolist()
+                    nrm_list = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr].tolist()
+                else:
+                    pts_list = [[place.point(p) for p in tri] for tri in pos_arr[t_arr].tolist()]
+                    nrm_list = [[place.normal(n) for n in tri] for tri in nrm_arr[t_arr].tolist()]
                 by_end: dict[tuple[bool, str], list[Tri]] = {}
-                for k, t in enumerate(sub.triangles()):
-                    pts = tuple(place.point(pool[i].position) for i in t)
-                    area, centre, normal = _tri_geometry(pts, [place.normal(pool[i].normal) for i in t])
+                for k, (r, nr) in enumerate(zip(pts_list, nrm_list, strict=True)):
+                    pts = ((r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2]))
+                    nrms = [
+                        (nr[0][0], nr[0][1], nr[0][2]),
+                        (nr[1][0], nr[1][1], nr[1][2]),
+                        (nr[2][0], nr[2][1], nr[2][2]),
+                    ]
+                    area, centre, normal = _tri_geometry(pts, nrms)
                     front = centre[2] > mid_z
                     side = "L" if centre[0] > 0 else "R"
                     by_end.setdefault((front, side), []).append(

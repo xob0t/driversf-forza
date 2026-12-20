@@ -696,20 +696,16 @@ def _best_split(ids: list[int], boxes, gain: float = 0.85, min_area: int = 64 * 
     return [best[1], best[2]]
 
 
-def find_regions(triangles: list, src_size: tuple[int, int]) -> tuple[list[tuple[int, int, int, int]], list[int]]:
-    """Recursive XY cut of the UV triangles' boxes (in source texels): split
-    along empty seams until none is left, so every triangle lies inside one
-    rectangle. Returns the rectangles (x0, y0, x1, y1) and each triangle's
-    rectangle index. With numpy (_find_regions_np) unless a UV is NaN or a box
-    is inside out; then box by box (_find_regions_loop)."""
+def _find_regions_arr(triangles, src_size: tuple[int, int]) -> tuple[list[tuple[int, int, int, int]], np.ndarray]:
+    """Array-native find_regions returning (rects, owner int64 ndarray)."""
     width, height = src_size
     try:
         uv = np.asarray(triangles, dtype=np.float64)
     except (ValueError, TypeError):
         uv = None
     if uv is None or uv.ndim != 3 or uv.shape[1:] != (3, 2) or np.isnan(uv).any():
-        return _find_regions_loop(triangles, src_size)
-    # The loop's min(1.0, max(0.0, u)) for non-NaN u (a -0.0 can differ, but not its floor or ceil).
+        rects, owner_l = _find_regions_loop(triangles, src_size)
+        return rects, np.asarray(owner_l, dtype=np.int64)
     us = np.minimum(1.0, np.maximum(0.0, uv[:, :, 0])) * width
     vs = np.minimum(1.0, np.maximum(0.0, uv[:, :, 1])) * height
     boxes = np.stack(
@@ -722,8 +718,19 @@ def find_regions(triangles: list, src_size: tuple[int, int]) -> tuple[list[tuple
         axis=1,
     )
     if not ((boxes[:, 2] >= boxes[:, 0]).all() and (boxes[:, 3] >= boxes[:, 1]).all()):
-        return _find_regions_loop(triangles, src_size)
-    return _find_regions_np(boxes)
+        rects, owner_l = _find_regions_loop(triangles, src_size)
+        return rects, np.asarray(owner_l, dtype=np.int64)
+    return _find_regions_np_arr(boxes)
+
+
+def find_regions(triangles: list, src_size: tuple[int, int]) -> tuple[list[tuple[int, int, int, int]], list[int]]:
+    """Recursive XY cut of the UV triangles' boxes (in source texels): split
+    along empty seams until none is left, so every triangle lies inside one
+    rectangle. Returns the rectangles (x0, y0, x1, y1) and each triangle's
+    rectangle index. With numpy (_find_regions_np) unless a UV is NaN or a box
+    is inside out; then box by box (_find_regions_loop)."""
+    rects, owner = _find_regions_arr(triangles, src_size)
+    return rects, owner.tolist()
 
 
 def _groups_np(ids, boxes, axis: int) -> list:
@@ -764,9 +771,9 @@ def _best_split_np(ids, boxes, gain: float = 0.85, min_area: int = 64 * 64):
     return [best[1], best[2]]
 
 
-def _find_regions_np(boxes) -> tuple[list[tuple[int, int, int, int]], list[int]]:
+def _find_regions_np_arr(boxes) -> tuple[list[tuple[int, int, int, int]], np.ndarray]:
     """find_regions' cut on a box array (_groups_np, _best_split_np): the same
-    rectangles in the same order."""
+    rectangles in the same order, returning owner as an int64 array."""
     rects, owner = [], np.zeros(len(boxes), dtype=np.int64)
     stack = [(np.arange(len(boxes)), 0)]
     while stack:
@@ -786,6 +793,13 @@ def _find_regions_np(boxes) -> tuple[list[tuple[int, int, int, int]], list[int]]
             b = boxes[ids]
             owner[ids] = len(rects)
             rects.append((int(b[:, 0].min()), int(b[:, 1].min()), int(b[:, 2].max()), int(b[:, 3].max())))
+    return rects, owner
+
+
+def _find_regions_np(boxes) -> tuple[list[tuple[int, int, int, int]], list[int]]:
+    """find_regions' cut on a box array (_groups_np, _best_split_np): the same
+    rectangles in the same order."""
+    rects, owner = _find_regions_np_arr(boxes)
     return rects, owner.tolist()
 
 
@@ -1082,16 +1096,19 @@ def _zbuffer_fragments(
     When `cull_sign` is +1 or -1, only triangles whose 2D signed area has that sign
     (matching GPU backface culling `rs_cullmode = 2`) are emitted."""
     P, U, W, H = pos, uvs, width, height
-    empty_i = np.empty(0, dtype=np.int64)
-    empty_f = np.empty(0, dtype=np.float64)
-    n = len(P)
-    if not n:
-        return empty_i, empty_f, empty_f, empty_f
+    if not len(P):
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
     from dsfforza import _accel
 
     fast = _accel.zbuffer_fragments(P, U, x0, y0, W, H, cull_sign=cull_sign, step_x=step_x, step_y=step_y)
     if fast is not None:
         return fast
+    n = len(P)
     X = (P[:, :, 0] - x0) / step_x
     Y = (P[:, :, 1] - y0) / step_y
     Z = P[:, :, 2]
@@ -1144,7 +1161,8 @@ def _zbuffer_fragments(
         u_parts.append(w0 * Ut[:, 0, 0] + w1 * Ut[:, 1, 0] + w2 * Ut[:, 2, 0])
         v_parts.append(w0 * Ut[:, 0, 1] + w1 * Ut[:, 1, 1] + w2 * Ut[:, 2, 1])
     if not s_parts:
-        return empty_i, empty_f, empty_f, empty_f
+        empty_f = np.empty(0, dtype=np.float64)
+        return np.empty(0, dtype=np.int64), empty_f, empty_f, empty_f
     return (
         np.concatenate(s_parts),
         np.concatenate(z_parts),
@@ -1310,9 +1328,7 @@ class Texturing:
                     if family and family not in self.families and fm.base_family(family) in self.families:
                         self.families = tuple(self.families) + (family,)
                         self.weights.setdefault(family, self.weights.get(fm.base_family(family), 1.0))
-        tris: dict[str, list] = {f: [] for f in self.families}
-        keys: dict[str, list] = {f: [] for f in self.families}
-        tested: dict[str, list] = {f: [] for f in self.families}
+        fam_chunks: dict[str, list] = {f: [] for f in self.families}
         swatches: list[fm.SubMaterial] = []
         art_subs = {}  # id(sub) -> (section, sub, SubMaterial): trim artwork and detail (trim_art)
         detail_ids = set()  # id(sub) of the detail ones
@@ -1348,83 +1364,72 @@ class Texturing:
                     if isinstance(m, TileWrapped):
                         sub_tris = sub.triangles()
                         sub_uvs = [m.triangle([pool[i].uv0 for i in tri]) for tri in sub_tris]
+                        uv_out = np.asarray(sub_uvs, dtype=np.float64).reshape(-1, 3, 2)
+                        cut = fm.triangles_alpha_cut(self.atlases.get(m.family), sub_uvs) if alpha_tested else None
                     else:
-                        x_off, x_scale, y_off, y_scale = m.uv_transform
-                        uv_t = uv0_arr[t_arr]
-                        uv_out = np.empty_like(uv_t)
-                        uv_out[:, :, 0] = uv_t[:, :, 0] * x_scale + x_off
-                        uv_out[:, :, 1] = uv_t[:, :, 1] * y_scale + y_off
-                        sub_uvs = [
-                            [(r[0][0], r[0][1]), (r[1][0], r[1][1]), (r[2][0], r[2][1])] for r in uv_out.tolist()
-                        ]
-                    cut = fm.triangles_alpha_cut(self.atlases.get(m.family), sub_uvs) if alpha_tested else None
+                        uv_out = m.uv_array(uv0_arr)[t_arr]
+                        cut = fm.triangles_alpha_cut(self.atlases.get(m.family), uv_out) if alpha_tested else None
                     p_t = pos_arr[t_arr]
                     e1 = p_t[:, 1] - p_t[:, 0]
                     e2 = p_t[:, 2] - p_t[:, 0]
                     cx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
                     cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
                     cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
-                    areas = (0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)).tolist()
-                    fam_tris = tris[m.family]
-                    fam_keys = keys[m.family]
-                    fam_tested = tested[m.family]
-                    tri_area = self.tri_area
-                    lod = sub.lod
-                    kept_any = False
-                    for k, (uvs, area) in enumerate(zip(sub_uvs, areas, strict=True)):
-                        if alpha_tested and cut[k]:
+                    areas = 0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)
+                    n_t = len(t_arr)
+                    if alpha_tested and any(cut):
+                        cut_arr = np.asarray(cut, dtype=bool)
+                        for k in np.flatnonzero(cut_arr).tolist():
                             self.dropped.add((sid, k))
+                        keep_idx = np.flatnonzero(~cut_arr)
+                        if not len(keep_idx):
+                            self.cutout.add(sid)
                             continue
-                        key_k = (sid, k)
-                        fam_tris.append(uvs)
-                        fam_keys.append(key_k)
-                        tri_area[key_k] = (lod, area, not_cabin)
-                        fam_tested.append(alpha_tested)
-                        kept_any = True
-                    if kept_any:
-                        self.atlas_subs.add(sid)
-                    if sid not in self.atlas_subs:
-                        self.cutout.add(sid)
+                        uv_out = uv_out[keep_idx]
+                        areas = areas[keep_idx]
+                        ks = keep_idx.astype(np.int64)
+                    else:
+                        ks = np.arange(n_t, dtype=np.int64)
+                    fam_chunks[m.family].append((sid, uv_out, ks, sub.lod, areas, not_cabin, alpha_tested))
+                    self.atlas_subs.add(sid)
                 elif self._uses_atlas(m) and m.kind == "swatch":
                     swatches.append((sub, m))
-        art = {key for f in self.families for key in keys[f] if key[0] in art_subs}
-        self._has_art = bool(art)
+        fam_data = self._pack_fam_chunks(fam_chunks)
+        art_sids = {sid for f in self.families for sid, _, _ in fam_data[f][6] if sid in art_subs}
+        self._has_art = bool(art_sids)
         # The artwork budget below is judged without the density floors (_floors): raised,
         # an engine picture that is itself artwork would push the rest of the car's
         # artwork flat (JAG_XJ220_93: 21 subsections).
-        self.use_floors = not art
-        region_cache: dict[tuple[str, frozenset[int]], tuple[list, list]] = {}
-        self._layout(
-            tris,
-            keys,
-            tested,
+        self.use_floors = not art_sids
+        region_cache: dict[tuple[str, frozenset[int]], tuple[list, np.ndarray]] = {}
+        self._layout_arrays(
+            fam_data,
             swatches,
             extra_solids,
             region_cache=region_cache,
             excluded=frozenset(),
-            pack=pack or bool(art),
+            pack=pack or bool(art_sids),
+            build_sub_owners=not art_sids,
         )
         chosen: set[int] = set()
-        if art:
+        if art_sids:
             # Trim artwork and detail (trim_art) may not cost the rest of the car much
             # resolution: past ART_MIN_SCALE_SHARE the detail subsections take one flat
             # colour each, then the artwork's too.
             with_all = self.pack_scale
-            flat = {sid: self._art_swatch(*art_subs[sid]) for sid in {k[0] for k in art}}
+            flat = {sid: self._art_swatch(*art_subs[sid]) for sid in art_sids}
 
-            def layout(flat_ids):
+            def layout(flat_ids, *, final: bool = False):
                 excl = frozenset(flat_ids)
-                kept = {f: [n for n, key in enumerate(keys[f]) if key[0] not in excl] for f in self.families}
-                self._layout(
-                    {f: [tris[f][n] for n in kept[f]] for f in self.families},
-                    {f: [keys[f][n] for n in kept[f]] for f in self.families},
-                    {f: [tested[f][n] for n in kept[f]] for f in self.families},
+                self._layout_arrays(
+                    fam_data,
                     # In art_subs' (the carbin's) order, not flat_ids': a set of id()s, whose order
                     # changes from run to run and would move the swatch cells with it.
                     swatches + [(art_subs[sid][1], flat[sid]) for sid in art_subs if sid in excl],
                     extra_solids,
                     region_cache=region_cache,
                     excluded=excl,
+                    build_sub_owners=final,
                 )
                 return self.pack_scale
 
@@ -1437,7 +1442,7 @@ class Texturing:
             else:
                 chosen = set(flat)
             self.use_floors = True
-            layout(chosen)
+            layout(chosen, final=True)
             for sid in chosen:
                 section, sub = art_subs[sid][:2]
                 self.resolved[(id(section), id(sub))] = flat[sid]
@@ -1609,8 +1614,10 @@ class Texturing:
         """(triangles (n, 3, 3), [(start_tri, stop_tri, colours_fn, gloss_fn), ...]) for the
         wheel as the build draws it at `lod`."""
         from dsfforza.convert.forza2dsf.wheels import is_blur_disc, wheel_role
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
-        tris, sub_spans = [], []
+        tri_chunks, sub_spans = [], []
+        total = 0
         for s in rims:
             for sub in s.subsections:
                 if sub.lod != lod or is_blur_disc(sub) or wheel_role(sub.material) == "tyre":
@@ -1619,24 +1626,30 @@ class Texturing:
                 if fn is None:  # not drawn (Forza's blur discs, shadows)
                     continue
                 gfn = self.wheel_gloss(s, sub)
-                pool = s.vertices_for(sub)
-                start_tri = len(tris)
-                for t in sub.triangles():
-                    tris.append([pool[i].position for i in t])
-                if len(tris) > start_tri:
-                    sub_spans.append((start_tri, len(tris), fn, gfn))
-        if not tris:
+                t_arr = sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                pos = pool_arrays(s.vertices_for(sub))[0]
+                tri_chunks.append(pos[t_arr])
+                start_tri = total
+                total += len(t_arr)
+                sub_spans.append((start_tri, total, fn, gfn))
+        if not tri_chunks:
             return None, None
         rotor = self._front_rotor(lod)  # the brake rotor behind the spokes, as it is drawn
-        for sub in rotor.subsections if rotor is not None else ():
-            fn = self.wheel_albedo(rotor, sub)
-            gfn = self.wheel_gloss(rotor, sub)
-            start_tri = len(tris)
-            for t in sub.triangles():
-                tris.append([rotor.lod_vertices[i].position for i in t])
-            if len(tris) > start_tri:
-                sub_spans.append((start_tri, len(tris), fn, gfn))
-        return np.array(tris, dtype=np.float64), sub_spans
+        if rotor is not None:
+            r_pos = pool_arrays(rotor.lod_vertices)[0]
+            for sub in rotor.subsections:
+                fn = self.wheel_albedo(rotor, sub)
+                gfn = self.wheel_gloss(rotor, sub)
+                t_arr = sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                tri_chunks.append(r_pos[t_arr])
+                start_tri = total
+                total += len(t_arr)
+                sub_spans.append((start_tri, total, fn, gfn))
+        return np.concatenate(tri_chunks, axis=0), sub_spans
 
     def _drawn_wheel(self, rims, lod: int):
         """(triangles (n, 3, 3), colours, gloss) of the wheel as the build draws it at `lod`: the
@@ -1789,8 +1802,11 @@ class Texturing:
             swatch_a = conv[3] / 255.0
             sources = None
         else:
+            from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
             pool = section.vertices_for(sub)
-            sources = np.array([[m.uv(pool[i].uv0) for i in t] for t in sub.triangles()], dtype=np.float64)
+            t_arr = sub_tri_array(sub)
+            sources = m.uv_array(pool_arrays(pool)[2])[t_arr] if len(t_arr) else np.empty((0, 3, 2), dtype=np.float64)
             swatch_g = swatch_a = 0.0
         if mat_kind.startswith(GLOSS_PREFIX):
             gm = self.gloss_materials[int(mat_kind[len(GLOSS_PREFIX) :])]
@@ -1841,10 +1857,13 @@ class Texturing:
 
             const_colours.batch = const_colours
             return const_colours
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         linear = self._wheel_linear()
         th, tw = linear.shape[:2]
         pool = section.vertices_for(sub)
-        sources = np.array([[m.uv(pool[i].uv0) for i in t] for t in sub.triangles()], dtype=np.float64)
+        t_arr = sub_tri_array(sub)
+        sources = m.uv_array(pool_arrays(pool)[2])[t_arr] if len(t_arr) else np.empty((0, 3, 2), dtype=np.float64)
 
         def colours(k, wts):
             uv = wts @ sources[k]
@@ -1910,10 +1929,13 @@ class Texturing:
         most texels. Without it a light grey rim texture (the Lotus Carlton's 182,
         the median rim 156) drew near white (research/wheels.md, "Rim
         brightness"). Returns {technique: scale} of the wheel's techniques."""
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         settings = fm.wheel_shader_settings(self.car_dir)
         w, h, rgba = self.atlases.get(fm.WHEEL)
         scales: dict[str, float] = {}
-        triangles: dict[float, list] = {}
+        tri_chunks: dict[float, list] = {}
+        tri_counts: dict[float, int] = {}
         for section in sections:
             for sub in section.subsections:
                 if sub.lod not in lods:
@@ -1923,18 +1945,26 @@ class Texturing:
                     continue
                 k = fm.wheel_paint_scale(sub.material, settings)
                 scales[sub.material] = k
-                pool = section.vertices_for(sub)
-                triangles.setdefault(k, []).extend(
-                    [(u * w, v * h) for u, v in (m.uv(pool[i].uv0) for i in t)] for t in sub.triangles()
-                )
-        if all(k == 1.0 for k in triangles):
+                t_arr = sub_tri_array(sub)
+                if not len(t_arr):
+                    tri_chunks.setdefault(k, [])
+                    tri_counts.setdefault(k, 0)
+                    continue
+                uv = m.uv_array(pool_arrays(section.vertices_for(sub))[2])[t_arr]
+                uv[..., 0] *= w
+                uv[..., 1] *= h
+                tri_chunks.setdefault(k, []).append(uv)
+                tri_counts[k] = tri_counts.get(k, 0) + len(t_arr)
+        if all(k == 1.0 for k in tri_chunks):
             return scales
         from dsfforza.convert import _geom
 
         label = np.full((h, w), -1, dtype=np.int64)
-        order = sorted(triangles, key=lambda k: -len(triangles[k]))  # the fewer triangles drawn last, on top
+        order = sorted(tri_chunks, key=lambda k: -tri_counts[k])  # the fewer triangles drawn last, on top
         for n, k in enumerate(order):
-            ys, xs, _ = _geom.triangles_cells((h, w), np.array(triangles[k], dtype=np.float64).reshape(-1, 3, 2))
+            if not tri_chunks[k]:
+                continue
+            ys, xs, _ = _geom.triangles_cells((h, w), np.concatenate(tri_chunks[k], axis=0))
             label[ys, xs] = n
         covered = label[label >= 0]
         base = int(np.bincount(covered).argmax()) if len(covered) else 0
@@ -1947,19 +1977,17 @@ class Texturing:
     @staticmethod
     def _sub_has_ends(section, sub) -> tuple[bool, bool]:
         """Return ``(has_front, has_rear)`` in Forza coords (-z front, +z rear) for ``sub``."""
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         pool = section.vertices_for(sub)
         if not pool:
             return False, False
-        has_front = has_rear = False
-        for t in sub.triangles():
-            cz = (pool[t[0]].position[2] + pool[t[1]].position[2] + pool[t[2]].position[2]) / 3.0
-            if cz > 0.0:
-                has_rear = True
-            else:
-                has_front = True
-            if has_front and has_rear:
-                break
-        return has_front, has_rear
+        t_arr = sub_tri_array(sub)
+        if not len(t_arr):
+            return False, False
+        z = pool_arrays(pool)[0][:, 2][t_arr]
+        cz = (z[:, 0] + z[:, 1] + z[:, 2]) / 3.0
+        return bool((cz <= 0.0).any()), bool((cz > 0.0).any())
 
     def _reset_native_optics_state(self) -> None:
         self.optics_mul_specs = []
@@ -2233,6 +2261,197 @@ class Texturing:
         colour = tuple(int(round(c)) for c in texels.astype(float).mean(0))
         return dataclasses.replace(m, kind="swatch", colour=colour)
 
+    @staticmethod
+    def _pack_fam_chunks(fam_chunks: dict[str, list]) -> dict[str, tuple]:
+        """Concatenate per-family triangle chunk lists into flat NumPy arrays + sub spans."""
+        out: dict[str, tuple] = {}
+        for fam, chunks in fam_chunks.items():
+            if not chunks:
+                out[fam] = (
+                    np.empty((0, 3, 2), dtype=np.float64),
+                    np.empty(0, dtype=np.int64),
+                    np.empty(0, dtype=np.int32),
+                    np.empty(0, dtype=np.float64),
+                    np.empty(0, dtype=bool),
+                    np.empty(0, dtype=bool),
+                    [],
+                )
+                continue
+            uvs = np.concatenate([c[1] for c in chunks], axis=0)
+            ks = np.concatenate([c[2] for c in chunks], axis=0)
+            areas = np.concatenate([c[4] for c in chunks], axis=0)
+            n = len(uvs)
+            lods = np.empty(n, dtype=np.int32)
+            outside = np.empty(n, dtype=bool)
+            tested = np.empty(n, dtype=bool)
+            spans: list[tuple[int, int, int]] = []
+            pos = 0
+            for sid, uv_c, _, lod, _, not_cab, alpha_t in chunks:
+                end = pos + len(uv_c)
+                lods[pos:end] = lod
+                outside[pos:end] = not_cab
+                tested[pos:end] = alpha_t
+                spans.append((sid, pos, end))
+                pos = end
+            out[fam] = (uvs, ks, lods, areas, outside, tested, spans)
+        return out
+
+    @staticmethod
+    def _filter_fam_data(fam_tuple, excluded: frozenset[int]):
+        uvs, ks, lods, areas, outside, tested, spans = fam_tuple
+        if not excluded:
+            return spans, uvs, ks, lods, areas, outside, tested
+        kept_spans = [(sid, a, b) for sid, a, b in spans if sid not in excluded]
+        if not kept_spans:
+            return kept_spans, uvs[:0], ks[:0], lods[:0], areas[:0], outside[:0], tested[:0]
+        if len(kept_spans) == len(spans):
+            return kept_spans, uvs, ks, lods, areas, outside, tested
+        mask = np.ones(len(uvs), dtype=bool)
+        for sid, a, b in spans:
+            if sid in excluded:
+                mask[a:b] = False
+        return kept_spans, uvs[mask], ks[mask], lods[mask], areas[mask], outside[mask], tested[mask]
+
+    @staticmethod
+    def _record_sub_owners(owners_by_sub: dict, kept_spans, owner_arr, ks_use) -> None:
+        pos = 0
+        for sid, a, b in kept_spans:
+            ln = b - a
+            own_s = owner_arr[pos : pos + ln]
+            ks_s = ks_use[pos : pos + ln]
+            pos += ln
+            o0 = int(own_s[0])
+            if (own_s == o0).all():
+                prev = owners_by_sub.get(sid)
+                if prev is None or prev == o0:
+                    owners_by_sub[sid] = o0
+                elif isinstance(prev, dict):
+                    for k_i in ks_s.tolist():
+                        prev[k_i] = o0
+                else:
+                    owners_by_sub[sid] = dict.fromkeys(ks_s.tolist(), o0)
+            else:
+                d = owners_by_sub.get(sid)
+                if not isinstance(d, dict):
+                    d = {}
+                    owners_by_sub[sid] = d
+                d.update(zip(ks_s.tolist(), own_s.tolist(), strict=True))
+
+    def _layout_arrays(
+        self,
+        fam_data: dict[str, tuple],
+        swatches,
+        extra_solids,
+        *,
+        region_cache: dict,
+        excluded: frozenset[int],
+        pack: bool = True,
+        build_sub_owners: bool = True,
+    ) -> None:
+        """Array-native _layout: avoids per-triangle Python list/tuple and owners dict churn."""
+        self.regions, self.owners, self.alpha_only = {}, {}, set()
+        self.solids, self.solid_colours, self.scale = {}, {}, {}
+        self._render_kept = None
+        self.__dict__.pop("_owners_by_sub", None)
+        self.__dict__.pop("_dropped_by_sub", None)
+        owners_by_sub: dict[int, int | dict[int, int]] = {}
+        fam_owners: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        finest_lod: int | None = None
+        for family in self.families:
+            w, h, _ = self.atlases.get(family)
+            self.src_sizes[family] = (w, h)
+            uvs, _, lods, *_ = fam_data[family]
+            if len(lods):
+                fl = int(lods.min())
+                finest_lod = fl if finest_lod is None else min(finest_lod, fl)
+            if not len(uvs):
+                self.regions[family] = []
+                continue
+            kept_spans, uv_use, ks_use, lod_use, area_use, out_use, test_use = self._filter_fam_data(
+                fam_data[family], excluded
+            )
+            if not kept_spans:
+                self.regions[family] = []
+                continue
+            ck = (family, frozenset(sid for sid, _, _ in kept_spans))
+            cached = region_cache.get(ck)
+            if cached is None:
+                cached = _find_regions_arr(uv_use, (w, h))
+                region_cache[ck] = cached
+            rects, owner_arr = cached
+            n_reg = len(rects)
+            self.regions[family] = [Region(family, r) for r in rects]
+            if n_reg:
+                has_any = np.bincount(owner_arr, minlength=n_reg) > 0
+                has_non = np.bincount(owner_arr[~test_use], minlength=n_reg) > 0
+                self.alpha_only.update((family, n) for n in np.flatnonzero(has_any & ~has_non).tolist())
+            fam_owners[family] = (uv_use, lod_use, area_use, out_use, owner_arr)
+            if build_sub_owners:
+                self._record_sub_owners(owners_by_sub, kept_spans, owner_arr, ks_use)
+        if build_sub_owners:
+            self._owners_by_sub = owners_by_sub
+        self._floors_arrays(fam_owners, finest_lod)
+        self._finish_layout_swatches(swatches, extra_solids, pack=pack)
+
+    def _floors_arrays(self, fam_owners: dict, finest: int | None) -> None:
+        self.raised = {}
+        if self.classifier is not None or not self.use_floors or finest is None:
+            return
+        width, height = self.size
+        demand = []
+        for family in self.families:
+            if fm.base_family(family) != fm.NODAMAGE or family not in fam_owners:
+                continue
+            uv, lods, areas, outside, owner = fam_owners[family]
+            n_reg = len(self.regions[family])
+            if not n_reg:
+                continue
+            sel = (lods == finest) & outside
+            if not sel.any():
+                continue
+            w, h = self.src_sizes[family]
+            uv_s = uv[sel]
+            own_s = owner[sel]
+            area = np.bincount(own_s, weights=areas[sel], minlength=n_reg)
+            u0, v0 = uv_s[:, 0, 0], uv_s[:, 0, 1]
+            u1, v1 = uv_s[:, 1, 0], uv_s[:, 1, 1]
+            u2, v2 = uv_s[:, 2, 0], uv_s[:, 2, 1]
+            tri_tex = 0.5 * np.abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) * w * h
+            texels = np.bincount(own_s, weights=tri_tex, minlength=n_reg)
+            for n, r in enumerate(self.regions[family]):
+                rect = (r.src[2] - r.src[0]) * (r.src[3] - r.src[1])
+                a_n, t_n = float(area[n]), float(texels[n])
+                if a_n < FLOOR_MIN_AREA or t_n <= 0 or t_n < FLOOR_MIN_COVER * rect:
+                    continue
+                density = math.sqrt(t_n / a_n)
+                r.floor = min(1.0, FLOOR_DENSITY / density)
+                demand.append((family, n, r))
+        cost = sum((r.src[2] - r.src[0]) * (r.src[3] - r.src[1]) * r.floor**2 for _, _, r in demand)
+        if cost > FLOOR_MAX_SHARE * width * height:
+            for _, _, r in demand:
+                r.floor *= math.sqrt(FLOOR_MAX_SHARE * width * height / cost)
+        for family, n, r in demand:
+            self.raised[(family, n)] = r.floor
+
+    def _finish_layout_swatches(self, swatches, extra_solids, *, pack: bool = True) -> None:
+        fm.sample_colours([m for _, m in swatches if m.colour is None], self.atlases)
+        for sub, m in swatches:
+            if m.technique in fm.ALPHA_TESTED and m.colour[3] < 128:
+                self.cutout.add(id(sub))
+                continue
+            if m.family in self.filler and m.colour[3] < 128:
+                m.colour = tuple(self.filler[m.family][:3]) + (m.colour[3],)
+            colour = self._convert_texel(m.family, *m.colour)
+            self.solid_colours[("swatch",) + colour] = colour
+        self.solid_colours[("paint",)] = self.plain
+        for key, colour in (extra_solids or {}).items():
+            self.solid_colours[key] = tuple(colour)
+        if pack:
+            self._pack()
+        else:
+            self.solids = {k: (i, 0) for i, k in enumerate(self.solid_colours)}
+            self.scale = dict.fromkeys(self.families, 1.0)
+
     def _layout(
         self,
         tris,
@@ -2249,6 +2468,7 @@ class Texturing:
         self.regions, self.owners, self.alpha_only = {}, {}, set()
         self.solids, self.solid_colours, self.scale = {}, {}, {}
         self._render_kept = None  # render's blocks
+        self.__dict__.pop("_owners_by_sub", None)
         for family in self.families:
             w, h, _ = self.atlases.get(family)
             self.src_sizes[family] = (w, h)
@@ -2270,31 +2490,7 @@ class Texturing:
             mixed = {n for n, t in zip(owner, tested[family]) if not t}
             self.alpha_only |= {(family, n) for n in set(owner) - mixed}
         self._floors(tris, keys)
-        # Swatch cells only once the regions are known: a red lamp swatch's
-        # alpha comes from the car's own red curve (_red_lamp_curve, sampled
-        # over the lights regions), and triangle_uvs converts the colour again
-        # to find its cell. Converted before the regions, the swatch got the
-        # shared curve here and the car's curve there: KeyError for the FH1
-        # M5's and Gallardo's red tail lamp swatches.
-        fm.sample_colours([m for _, m in swatches if m.colour is None], self.atlases)  # art swatches have theirs
-        for sub, m in swatches:
-            if m.technique in fm.ALPHA_TESTED and m.colour[3] < 128:
-                self.cutout.add(id(sub))
-                continue
-            if m.family in self.filler and m.colour[3] < 128:
-                # Mostly filler (the Jeep's wheel leather: a 4-texel footprint
-                # a third on badge letters): all filler.
-                m.colour = tuple(self.filler[m.family][:3]) + (m.colour[3],)
-            colour = self._convert_texel(m.family, *m.colour)
-            self.solid_colours[("swatch",) + colour] = colour
-        self.solid_colours[("paint",)] = self.plain
-        for key, colour in (extra_solids or {}).items():
-            self.solid_colours[key] = tuple(colour)
-        if pack:
-            self._pack()
-        else:
-            self.solids = {k: (i, 0) for i, k in enumerate(self.solid_colours)}
-            self.scale = dict.fromkeys(self.families, 1.0)
+        self._finish_layout_swatches(swatches, extra_solids, pack=pack)
 
     def _floors(self, tris, keys) -> None:
         """Region.floor for the regions drawn over a large surface outside the cabin
@@ -2524,28 +2720,23 @@ class Texturing:
             return _swatch
         family = m.family
         regions = self.regions[family]
+        sub_own = self._sub_owners(sub_id)
         owners = self.owners
         src_size = self.src_sizes[family]
         dst_size = self.size
         scales = [self._scale_of(r) for r in regions]
         tags = [(family, i) for i in range(len(regions))]
+        sub_dropped = self._sub_dropped(sub_id) if dropped else None
 
         def _atlas_fn(k, raw):
-            if dropped and (sub_id, k) in dropped:
+            if sub_dropped is not None and k in sub_dropped:
                 return None, DROP
-            n = owners[(sub_id, k)]
-            r = regions[n]
+            n = sub_own if isinstance(sub_own, int) else (sub_own[k] if sub_own is not None else owners[(sub_id, k)])
+            rmap = regions[n].map
             sc = scales[n]
-            rmap = r.map
-            if is_tile:
-                uvs = m.triangle(raw)
-                mapped = [rmap(min(1.0, max(0.0, u)), min(1.0, max(0.0, v)), src_size, sc, dst_size) for u, v in uvs]
-                return mapped, (family, n, m.tile(raw))
-            mapped = []
-            for r0 in raw:
-                u, v = m_uv(r0)
-                mapped.append(rmap(min(1.0, max(0.0, u)), min(1.0, max(0.0, v)), src_size, sc, dst_size))
-            return mapped, tags[n]
+            uvs = m.triangle(raw) if is_tile else [m_uv(r0) for r0 in raw]
+            mapped = [rmap(min(1.0, max(0.0, u)), min(1.0, max(0.0, v)), src_size, sc, dst_size) for u, v in uvs]
+            return mapped, ((family, n, m.tile(raw)) if is_tile else tags[n])
 
         return _atlas_fn
 
@@ -2681,7 +2872,13 @@ class Texturing:
         if m.kind == "swatch":
             key = ("swatch",) + self._convert_texel(m.family, *m.colour)
             return [self.solid_uv(key)] * len(uvs), key
-        n = self.owners[(id(sub), triangle_index)]
+        sub_own = self._sub_owners(id(sub))
+        if isinstance(sub_own, int):
+            n = sub_own
+        elif sub_own is not None:
+            n = sub_own[triangle_index]
+        else:
+            n = self.owners[(id(sub), triangle_index)]
         region = self.regions[m.family][n]
         mapped = [
             region.map(
@@ -2944,21 +3141,47 @@ class Texturing:
         lb_info = self._lamp_info_by_lb(lamps, front=front)
         groups: dict[tuple, tuple[list, list]] = {}
         active_funcs: dict[str, list[tuple[int, str, object, float]]] = {}
+        from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
         for section, sub, m in bak_subs:
             if sub.lod != lamp_lod:
                 continue
             pool = section.vertices_for(sub)
             if not pool:
                 continue
+            t_arr = sub_tri_array(sub)
+            if not len(t_arr):
+                continue
             sid = id(sub)
             sw_col = m.colour if m.kind == "swatch" else None
-            for k, tri in enumerate(sub.triangles()):
-                pts = [pool[i].position for i in tri]
-                z_sum = pts[0][2] + pts[1][2] + pts[2][2]
-                if (z_sum >= 0.0) if front else (z_sum <= 0.0):
-                    continue
-                if front:
-                    pts = [(p[0], p[1], -p[2]) for p in pts]
+            pos_arr, _, uv0_arr, *_ = pool_arrays(pool)
+            pts_all = pos_arr[t_arr]
+            z_sum = pts_all[:, 0, 2] + pts_all[:, 1, 2] + pts_all[:, 2, 2]
+            keep = np.flatnonzero(z_sum < 0.0 if front else z_sum > 0.0)
+            if not len(keep):
+                continue
+            pts_k = pts_all[keep]
+            if front:
+                pts_k = pts_k.copy()
+                pts_k[:, :, 2] = -pts_k[:, :, 2]
+            e1 = pts_k[:, 1] - pts_k[:, 0]
+            e2 = pts_k[:, 2] - pts_k[:, 0]
+            areas_k = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)
+            pts_list = pts_k.tolist()
+            areas_list = areas_k.tolist()
+            uv_all = (
+                None
+                if sw_col is not None
+                else (None if isinstance(m, TileWrapped) else m.uv_array(uv0_arr)[t_arr[keep]].tolist())
+            )
+            uv0_list = uv0_arr[t_arr[keep]].tolist() if (sw_col is None and uv_all is None) else None
+            for idx_i, k in enumerate(keep.tolist()):
+                pts_i = pts_list[idx_i]
+                pts = [
+                    (pts_i[0][0], pts_i[0][1], pts_i[0][2]),
+                    (pts_i[1][0], pts_i[1][1], pts_i[1][2]),
+                    (pts_i[2][0], pts_i[2][1], pts_i[2][2]),
+                ]
                 lb = lamps.light_byte(sub, k) if lamps is not None else 0
                 spec = self._backing_spec_for_tri(sid, lb) if lb > 0 else None
                 is_emit = (
@@ -2969,23 +3192,17 @@ class Texturing:
                 )
                 if is_emit:
                     fn, side = lb_info[lb]
-                    area = 0.5 * float(
-                        np.linalg.norm(
-                            np.cross(
-                                np.asarray(pts[1]) - np.asarray(pts[0]),
-                                np.asarray(pts[2]) - np.asarray(pts[0]),
-                            )
-                        )
-                    )
-                    active_funcs.setdefault(fn, []).append((lb, side, spec, area))
+                    active_funcs.setdefault(fn, []).append((lb, side, spec, areas_list[idx_i]))
                     gkey = (fn, lb, spec, sw_col)
                 else:
                     gkey = (None, 0, None, sw_col)
-                uvs = (
-                    [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
-                    if sw_col is not None
-                    else triangle_uv(m, [pool[i].uv0 for i in tri])
-                )
+                if sw_col is not None:
+                    uvs = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+                elif uv_all is not None:
+                    u_i = uv_all[idx_i]
+                    uvs = [(u_i[0][0], u_i[0][1]), (u_i[1][0], u_i[1][1]), (u_i[2][0], u_i[2][1])]
+                else:
+                    uvs = triangle_uv(m, uv0_list[idx_i])
                 p_list, u_list = groups.setdefault(gkey, ([], []))
                 p_list.append(pts)
                 u_list.append(uvs)

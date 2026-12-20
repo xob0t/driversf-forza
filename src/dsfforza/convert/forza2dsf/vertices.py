@@ -688,6 +688,52 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
     return [r if r is not None else {} for r in results]
 
 
+def _refine_affected_sky(
+    u_pts,
+    u_nrm,
+    u_base,
+    affected,
+    hemi,
+    extra_bvh,
+    base_secs,
+    extra_tri,
+    occluder_lod: int | None,
+) -> None:
+    import numpy as np
+
+    from dsfforza import _accel
+
+    base_occ_sig = _sky_section_sig(base_secs, (int(occluder_lod),) if occluder_lod is not None else None)
+    base_bvh = _cached_sky_bvh(base_secs, occluder_lod, base_occ_sig)
+    if base_bvh is not None and extra_bvh is not None and len(affected) <= 8192:
+        # Exact ray-by-ray union using the already-cached base BVH + tiny extra BVH
+        # (avoids rebuilding an ~85k-triangle BVH for a few hundred affected vertices).
+        aff_pts = np.ascontiguousarray(u_pts[affected], dtype=np.float64)
+        aff_nrm = np.ascontiguousarray(u_nrm[affected], dtype=np.float64)
+        open_cnt = np.zeros(len(affected), dtype=np.int32)
+        ok_all = True
+        for r in range(len(hemi)):
+            ray = np.ascontiguousarray(hemi[r : r + 1], dtype=np.float64)
+            ce = _accel.body_sky_bvh_query(extra_bvh, aff_pts, aff_nrm, ray, BODY_SKY_EPS)
+            if ce is None:
+                ok_all = False
+                break
+            sub_v = np.flatnonzero(ce > 0.0)
+            if not len(sub_v):
+                continue
+            cb = _accel.body_sky_bvh_query(base_bvh, aff_pts[sub_v], aff_nrm[sub_v], ray, BODY_SKY_EPS)
+            if cb is None:
+                ok_all = False
+                break
+            open_cnt[sub_v] += (cb > 0.0).astype(np.int32)
+        if ok_all:
+            u_base[affected] = open_cnt.astype(np.float64) * (1.0 / float(len(hemi)))
+            return
+    base_tri = body_occluder_triangles(base_secs, occluder_lod)
+    full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
+    u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
+
+
 def body_skies_refine(
     sections,
     lods,
@@ -715,6 +761,18 @@ def body_skies_refine(
     sec_tuple = tuple(sections)
     base_secs = tuple(base_occluders)
     all_occ = (*base_secs, *extra_secs)
+    occ_sig = _sky_section_sig(all_occ, (int(occluder_lod),) if occluder_lod is not None else None)
+    sec_sig = _sky_section_sig(sec_tuple, lod_set)
+    key = (tuple(id(s) for s in all_occ), occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
+    hit = _body_sky_cache.get(key)
+    if (
+        hit is not None
+        and hit[0][2] == occ_sig
+        and hit[0][3] == sec_sig
+        and all(r() is s for r, s in zip(hit[0][0], all_occ, strict=True))
+        and all(r() is s for r, s in zip(hit[0][1], sec_tuple, strict=True))
+    ):
+        return hit[1]
     pools, used = _collect_sky_pools(sec_tuple, lod_set)
     if not pools:
         return {}
@@ -737,17 +795,31 @@ def body_skies_refine(
     u_base[inv] = np.concatenate(base_chunks)
 
     hemi = _body_hemisphere(BODY_SKY_RAYS)
-    vis_extra = _run_body_sky(u_pts, u_nrm, extra_tri, hemi)
-    vis_empty = _run_body_sky(u_pts, u_nrm, np.empty((0, 3, 3), dtype=np.float64), hemi)
-    affected = np.flatnonzero((vis_extra != vis_empty) & (u_base > 0.0))
-    if len(affected):
-        base_tri = body_occluder_triangles(base_secs, occluder_lod)
-        full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
-        u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
+    pos_idx = np.flatnonzero(u_base > 0.0)
+    if len(pos_idx):
+        from dsfforza import _accel
 
-    occ_sig = _sky_section_sig(all_occ, (int(occluder_lod),) if occluder_lod is not None else None)
-    sec_sig = _sky_section_sig(sec_tuple, lod_set)
-    key = (tuple(id(s) for s in all_occ), occluder_lod, tuple(id(s) for s in sec_tuple), lod_set)
+        p_pos = np.ascontiguousarray(u_pts[pos_idx], dtype=np.float64)
+        n_pos = np.ascontiguousarray(u_nrm[pos_idx], dtype=np.float64)
+        extra_bvh = _accel.body_sky_bvh_create(extra_tri) if _accel.load() is not None else None
+        try:
+            vis_extra = (
+                _accel.body_sky_bvh_query(extra_bvh, p_pos, n_pos, hemi, BODY_SKY_EPS)
+                if extra_bvh is not None
+                else None
+            )
+            if vis_extra is None:
+                vis_extra = _run_body_sky(p_pos, n_pos, extra_tri, hemi)
+            vis_empty = _run_body_sky(p_pos, n_pos, np.empty((0, 3, 3), dtype=np.float64), hemi)
+            affected = pos_idx[np.flatnonzero(vis_extra != vis_empty)]
+            if len(affected):
+                _refine_affected_sky(
+                    u_pts, u_nrm, u_base, affected, hemi, extra_bvh, base_secs, extra_tri, occluder_lod
+                )
+        finally:
+            if extra_bvh is not None:
+                extra_bvh.close()
+
     return _scatter_sky_result(
         spans, u_base[inv], key, tuple(weakref.ref(s) for s in all_occ), sec_tuple, occ_sig, sec_sig
     )

@@ -160,15 +160,22 @@ def _swap_uv1(u: Uv1Field | None, swap) -> Uv1Field | None:
                 mat_map[m] = nm
                 if nm != m:
                     changed = True
-    for _, _, _, m, _, _ in u.tris:
-        if m not in mat_map:
-            nm = swap(m)
-            mat_map[m] = nm
-            if nm != m:
+    new_tris = []
+    mat_get = mat_map.get
+    tris_changed = False
+    for a, b, c, d, e, f in u.tris:
+        nd = mat_get(d)
+        if nd is None:
+            nd = swap(d)
+            mat_map[d] = nd
+            if nd != d:
                 changed = True
+        if nd is not d and nd != d:
+            tris_changed = True
+        new_tris.append((a, b, c, nd, e, f))
     if not changed:
         return out
-    out.tris = [(a, b, c, mat_map[d], e, f) for a, b, c, d, e, f in u.tris]
+    out.tris = new_tris if tris_changed else u.tris
     out.groups = {((k[0], k[1], mat_map[k[2]]) if k[0] == "pm" else k): g for k, g in u.groups.items()}
     return out
 

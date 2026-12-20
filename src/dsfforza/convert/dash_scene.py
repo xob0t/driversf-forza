@@ -641,6 +641,64 @@ class QuadCache:
             self.size -= _layer_bytes(old)
 
 
+_TEX_ALPHA_CACHE: dict[int, tuple[object, np.ndarray, np.ndarray, bool]] = {}
+
+
+def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Cached (row_nz (H,) bool, col_nz (W,) bool, all_opaque bool) for a texture image."""
+    key = id(img)
+    hit = _TEX_ALPHA_CACHE.get(key)
+    if hit is not None and hit[0] is img:
+        return hit[1], hit[2], hit[3]
+    alpha = img[..., 3]
+    all_opaque = bool(alpha.min() > 0.0)
+    if all_opaque:
+        row_nz = np.ones(img.shape[0], dtype=bool)
+        col_nz = np.ones(img.shape[1], dtype=bool)
+    else:
+        nz = alpha != 0.0
+        row_nz = nz.any(axis=1)
+        col_nz = nz.any(axis=0)
+    if len(_TEX_ALPHA_CACHE) >= 256:
+        _TEX_ALPHA_CACHE.clear()
+    _TEX_ALPHA_CACHE[key] = (img, row_nz, col_nz, all_opaque)
+    return row_nz, col_nz, all_opaque
+
+
+def _crop_sep_uv_by_alpha(tex, u_f: np.ndarray, v_f: np.ndarray):
+    """Tightly crop 1D (u_f, v_f) to pixels whose bilinear neighborhood touches non-zero texture alpha.
+    Returns (ux0, ux1, uy0, uy1, all_opaque) or None if completely transparent."""
+    if isinstance(tex, tuple):
+        _, img, (pu, pv, su, sv) = tex
+        tu = np.float32(su) * (u_f + np.float32(pu))
+        tv = np.float32(1.0) - np.float32(sv) * (v_f + np.float32(pv))
+    else:
+        img = tex
+        tu = u_f
+        tv = np.float32(1.0) - v_f
+    row_nz, col_nz, all_opaque = _tex_alpha_info(img)
+    if all_opaque:
+        return 0, len(u_f), 0, len(v_f), True
+    if not row_nz.any():
+        return None
+    h, w = img.shape[:2]
+    x = np.clip(tu, np.float32(0.0), np.float32(1.0)) * np.float32(w) - np.float32(0.5)
+    xi = np.floor(x).astype(np.int32)
+    x0 = np.clip(xi, 0, w - 1)
+    x1 = np.clip(xi + 1, 0, w - 1)
+    vx = np.flatnonzero(col_nz[x0] | col_nz[x1])
+    if not len(vx):
+        return None
+    y = np.clip(tv, np.float32(0.0), np.float32(1.0)) * np.float32(h) - np.float32(0.5)
+    yi = np.floor(y).astype(np.int32)
+    y0 = np.clip(yi, 0, h - 1)
+    y1 = np.clip(yi + 1, 0, h - 1)
+    vy = np.flatnonzero(row_nz[y0] | row_nz[y1])
+    if not len(vy):
+        return None
+    return int(vx[0]), int(vx[-1]) + 1, int(vy[0]), int(vy[-1]) + 1, False
+
+
 def _layer_bytes(layer) -> int:
     if not layer:
         return 0
@@ -848,7 +906,10 @@ class Canvas:
             layer = self._quad_layer_box(x0, x1, y0, y1, mat, t, colour, op, tex)
             self.cache.put(key, image, layer)
         if layer is not None and layer[0] != "empty":
-            self.blend(*layer, premul=True)
+            if layer[0] == "sparse":
+                self._blend_sparse(*layer[1:])
+            else:
+                self.blend(*layer, premul=True)
 
     def _quad_box(self, m):
         A = m[:2, :2]  # local (x, y) -> world (x, y) rows
@@ -890,6 +951,63 @@ class Canvas:
         x0, x1, y0, y1, _, A, t = box
         self._draw_quad_box(x0, x1, y0, y1, A, t, colour, op, tex)
 
+    def _draw_quad_box_accel(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex) -> bool:
+        Ai = np.linalg.inv(mat)
+        if Ai[0, 1] != 0.0 or Ai[1, 0] != 0.0:
+            return False
+        col = np.array(colour, np.float32)
+        op_a = float(np.float32(col[3] * op))
+        if op_a == 0.0:
+            return True
+        if not (0.0 < op_a <= 1.0):
+            return False
+        wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
+        wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
+        u_1d = (wx_1d * Ai[0, 0] + 50.0) / 100.0
+        v_1d = (wy_1d * Ai[1, 1] + 50.0) / 100.0
+        ix = np.flatnonzero((u_1d >= 0.0) & (u_1d <= 1.0))
+        iy = np.flatnonzero((v_1d >= 0.0) & (v_1d <= 1.0))
+        if not len(ix) or not len(iy):
+            return True
+        ix0, ix1 = int(ix[0]), int(ix[-1]) + 1
+        iy0, iy1 = int(iy[0]), int(iy[-1]) + 1
+        nx0, ny0 = x0 + ix0, y0 + iy0
+        u_f = u_1d[ix0:ix1].astype(np.float32)
+        v_f = v_1d[iy0:iy1].astype(np.float32)
+        crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
+        if crop is None:
+            return True
+        ux0, ux1, uy0, uy1, _ = crop
+        if ux0 > 0 or ux1 < len(u_f):
+            u_f = u_f[ux0:ux1]
+            nx0 += ux0
+        if uy0 > 0 or uy1 < len(v_f):
+            v_f = v_f[uy0:uy1]
+            ny0 += uy0
+        if isinstance(tex, tuple):
+            _, img, (pu, pv, su, sv) = tex
+            tu = np.float32(su) * (u_f + np.float32(pu))
+            tv = np.float32(1.0) - np.float32(sv) * (v_f + np.float32(pv))
+        else:
+            img = tex
+            tu = u_f
+            tv = np.float32(1.0) - v_f
+        by0, bx0 = ny0 - self.buf_y0, nx0 - self.buf_x0
+        nh, nw = len(tv), len(tu)
+        if by0 < 0 or bx0 < 0 or by0 + nh > self.rgb.shape[0] or bx0 + nw > self.rgb.shape[1]:
+            return False
+        from dsfforza import _accel
+
+        dst_rgb = self.rgb[by0 : by0 + nh, bx0 : bx0 + nw]
+        dst_a = self.alpha[by0 : by0 + nh, bx0 : bx0 + nw] if self.alpha is not None else None
+        hit = _accel.dash_quad_blend_sep(dst_rgb, dst_a, img, tu, tv, col[:3], op_a)
+        if hit is None:
+            return False
+        hy0, hy1 = hit
+        if hy1 > hy0:
+            self.rows = (min(self.rows[0], ny0 + hy0), max(self.rows[1], ny0 + hy1))
+        return True
+
     def _draw_quad_box(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex) -> None:
         """Stream a large quad directly into self.rgb/self.alpha in bounded row strips."""
         if self.clip is not None:
@@ -898,55 +1016,18 @@ class Canvas:
             y0, y1 = max(y0, cy0), min(y1, cy1)
             if x1 <= x0 or y1 <= y0:
                 return
-        if tex is not None:
-            Ai = np.linalg.inv(mat)
-            if Ai[0, 1] == 0.0 and Ai[1, 0] == 0.0:
-                col = np.array(colour, np.float32)
-                op_a = float(np.float32(col[3] * op))
-                if op_a == 0.0:
-                    return
-                if 0.0 < op_a <= 1.0:
-                    wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
-                    wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
-                    u_1d = (wx_1d * Ai[0, 0] + 50.0) / 100.0
-                    v_1d = (wy_1d * Ai[1, 1] + 50.0) / 100.0
-                    ix = np.flatnonzero((u_1d >= 0.0) & (u_1d <= 1.0))
-                    iy = np.flatnonzero((v_1d >= 0.0) & (v_1d <= 1.0))
-                    if not len(ix) or not len(iy):
-                        return
-                    ix0, ix1 = int(ix[0]), int(ix[-1]) + 1
-                    iy0, iy1 = int(iy[0]), int(iy[-1]) + 1
-                    nx0, ny0 = x0 + ix0, y0 + iy0
-                    u_f = u_1d[ix0:ix1].astype(np.float32)
-                    v_f = v_1d[iy0:iy1].astype(np.float32)
-                    if isinstance(tex, tuple):
-                        _, img, (pu, pv, su, sv) = tex
-                        tu = np.float32(su) * (u_f + np.float32(pu))
-                        tv = np.float32(1.0) - np.float32(sv) * (v_f + np.float32(pv))
-                    else:
-                        img = tex
-                        tu = u_f
-                        tv = np.float32(1.0) - v_f
-                    by0, bx0 = ny0 - self.buf_y0, nx0 - self.buf_x0
-                    nh, nw = len(tv), len(tu)
-                    if by0 >= 0 and bx0 >= 0 and by0 + nh <= self.rgb.shape[0] and bx0 + nw <= self.rgb.shape[1]:
-                        from dsfforza import _accel
-
-                        dst_rgb = self.rgb[by0 : by0 + nh, bx0 : bx0 + nw]
-                        dst_a = self.alpha[by0 : by0 + nh, bx0 : bx0 + nw] if self.alpha is not None else None
-                        hit = _accel.dash_quad_blend_sep(dst_rgb, dst_a, img, tu, tv, col[:3], op_a)
-                        if hit is not None:
-                            hy0, hy1 = hit
-                            if hy1 > hy0:
-                                self.rows = (min(self.rows[0], ny0 + hy0), max(self.rows[1], ny0 + hy1))
-                            return
+        if tex is not None and self._draw_quad_box_accel(x0, x1, y0, y1, mat, t, colour, op, tex):
+            return
         w = x1 - x0
         strip = max(1, 262_144 // max(1, w))
         for sy0 in range(y0, y1, strip):
             sy1 = min(y1, sy0 + strip)
             layer = self._quad_layer_box(x0, x1, sy0, sy1, mat, t, colour, op, tex)
             if layer[0] != "empty":
-                self.blend(*layer, premul=True)
+                if layer[0] == "sparse":
+                    self._blend_sparse(*layer[1:])
+                else:
+                    self.blend(*layer, premul=True)
 
     def _quad_layer(self, m, colour, op, tex):
         """(y0, x0, rgb, a) for blend, or ("empty",) when the quad draws nothing."""
@@ -955,6 +1036,119 @@ class Canvas:
             return ("empty",)
         x0, x1, y0, y1, _det, mat, t = box
         return self._quad_layer_box(x0, x1, y0, y1, mat, t, colour, op, tex)
+
+    @staticmethod
+    def _quad_layer_axis_aligned_tex(ny0: int, nx0: int, u_f, v_f, col, op_a, tex):
+        crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
+        if crop is None:
+            return ("empty",)
+        ux0, ux1, uy0, uy1, all_opaque = crop
+        if ux0 > 0 or ux1 < len(u_f):
+            u_f = u_f[ux0:ux1]
+            nx0 += ux0
+        if uy0 > 0 or uy1 < len(v_f):
+            v_f = v_f[uy0:uy1]
+            ny0 += uy0
+        op_af = float(op_a)
+        if 0.0 < op_af <= 1.0:
+            from dsfforza import _accel
+
+            if isinstance(tex, tuple):
+                _, img, (pu, pv, su, sv) = tex
+                tu = np.float32(su) * (u_f + np.float32(pu))
+                tv = np.float32(1.0) - np.float32(sv) * (v_f + np.float32(pv))
+            else:
+                img = tex
+                tu = u_f
+                tv = np.float32(1.0) - v_f
+            nh, nw = len(tv), len(tu)
+            rgb_buf = np.zeros((nh, nw, 3), dtype=np.float32)
+            a_buf = np.zeros((nh, nw), dtype=np.float32)
+            hit = _accel.dash_quad_blend_sep(rgb_buf, a_buf, img, tu, tv, col[:3], op_af)
+            if hit is not None:
+                hy0, hy1 = hit
+                if hy1 <= hy0:
+                    return ("empty",)
+                if all_opaque and hy0 == 0 and hy1 == nh:
+                    return ny0, nx0, rgb_buf, a_buf
+                rx = np.flatnonzero(a_buf[hy0:hy1].any(axis=0))
+                cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
+                if hy0 == 0 and hy1 == nh and cx0 == 0 and cx1 == nw:
+                    return ny0, nx0, rgb_buf, a_buf
+                return (
+                    ny0 + hy0,
+                    nx0 + cx0,
+                    np.ascontiguousarray(rgb_buf[hy0:hy1, cx0:cx1]),
+                    np.ascontiguousarray(a_buf[hy0:hy1, cx0:cx1]),
+                )
+        s = _tex_sample_sep(tex, u_f, v_f)
+        unit_tint = float(col[0]) == 1.0 and float(col[1]) == 1.0 and float(col[2]) == 1.0
+        if all_opaque:
+            a = np.array(s[..., 3], copy=True, order="C") if op_a == np.float32(1.0) else (s[..., 3] * op_a)
+            rgb = s[..., :3] * a[..., None] if unit_tint else (s[..., :3] * col[:3]) * a[..., None]
+            return ny0, nx0, rgb, a
+        a = s[..., 3] if op_a == np.float32(1.0) else (s[..., 3] * op_a)
+        row_any = a.any(axis=1)
+        if not row_any.any():
+            return ("empty",)
+        ry = np.flatnonzero(row_any)
+        cy0, cy1 = int(ry[0]), int(ry[-1]) + 1
+        rx = np.flatnonzero(a[cy0:cy1].any(axis=0))
+        cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
+        a = np.array(a[cy0:cy1, cx0:cx1], copy=True, order="C")
+        s_crop = s[cy0:cy1, cx0:cx1, :3]
+        rgb = s_crop * a[..., None] if unit_tint else (s_crop * col[:3]) * a[..., None]
+        return ny0 + cy0, nx0 + cx0, rgb, a
+
+    @staticmethod
+    def _quad_layer_rotated_pixels(wx_1d, wy_1d, i00: float, i01: float, i10: float, i11: float):
+        """Compute (ly, lx, u_in, v_in) for pixels inside a rotated quad in O(H) interval scan."""
+        nh, nw = len(wy_1d), len(wx_1d)
+        if nw <= 4 or nh * nw <= 512:
+            u = ((wx_1d[None, :] * i00 + wy_1d[:, None] * i10) + 50.0) / 100.0
+            vm = ((wx_1d[None, :] * i01 + wy_1d[:, None] * i11) + 50.0) / 100.0
+            inside = (u >= 0.0) & (u <= 1.0) & (vm >= 0.0) & (vm <= 1.0)
+            ly, lx = np.nonzero(inside)
+            if not len(ly):
+                return None
+            return ly, lx, u[ly, lx], vm[ly, lx]
+        step_x = float(wx_1d[1] - wx_1d[0])
+        wx0 = float(wx_1d[0])
+        lo_f = np.zeros(nh, dtype=np.float64)
+        hi_f = np.full(nh, float(nw - 1), dtype=np.float64)
+        row_ok = np.ones(nh, dtype=bool)
+        for ia, ib in ((i00, i10), (i01, i11)):
+            c0 = (wx0 * ia + wy_1d * ib + 50.0) * 0.01
+            dc = step_x * ia * 0.01
+            if abs(dc) > 1e-15:
+                a_lim = -c0 / dc
+                b_lim = (1.0 - c0) / dc
+                if dc > 0.0:
+                    np.maximum(lo_f, a_lim, out=lo_f)
+                    np.minimum(hi_f, b_lim, out=hi_f)
+                else:
+                    np.maximum(lo_f, b_lim, out=lo_f)
+                    np.minimum(hi_f, a_lim, out=hi_f)
+            else:
+                row_ok &= (c0 >= -1e-9) & (c0 <= 1.0 + 1e-9)
+        lx0 = np.maximum(0, np.floor(lo_f).astype(np.int32) - 1)
+        lx1 = np.minimum(nw, np.ceil(hi_f).astype(np.int32) + 2)
+        row_ok &= lx1 > lx0
+        ry = np.flatnonzero(row_ok)
+        if not len(ry):
+            return None
+        starts = lx0[ry]
+        counts = lx1[ry] - starts
+        total_c = int(counts.sum())
+        ly_c = np.repeat(ry, counts)
+        offsets = np.cumsum(counts) - counts
+        lx_c = np.arange(total_c, dtype=np.int32) + np.repeat(starts - offsets, counts)
+        u_c = ((wx_1d[lx_c] * i00 + wy_1d[ly_c] * i10) + 50.0) / 100.0
+        v_c = ((wx_1d[lx_c] * i01 + wy_1d[ly_c] * i11) + 50.0) / 100.0
+        inside = (u_c >= 0.0) & (u_c <= 1.0) & (v_c >= 0.0) & (v_c <= 1.0)
+        if not inside.any():
+            return None
+        return ly_c[inside], lx_c[inside], u_c[inside], v_c[inside]
 
     def _quad_layer_box(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex):
         """(y0, x0, rgb, a) for blend over [x0:x1, y0:y1], or ("empty",)."""
@@ -970,7 +1164,6 @@ class Canvas:
         wx_1d = (np.arange(x0, x1, dtype=np.float64) + 0.5 + self.ox) / self.scale - PRES_W / 2 - t[0]
         wy_1d = PRES_H / 2 - (np.arange(y0, y1, dtype=np.float64) + 0.5 + self.oy) / self.scale - t[1]
         if i01 == 0.0 and i10 == 0.0:
-            # Axis-aligned quad: u depends only on x and v only on y (separable bilinear).
             u_1d = (wx_1d * i00 + 50.0) / 100.0
             v_1d = (wy_1d * i11 + 50.0) / 100.0
             ix = np.flatnonzero((u_1d >= 0.0) & (u_1d <= 1.0))
@@ -983,54 +1176,26 @@ class Canvas:
             u_f = u_1d[ix0:ix1].astype(np.float32)
             v_f = v_1d[iy0:iy1].astype(np.float32)
             if tex is not None:
-                s = _tex_sample_sep(tex, u_f, v_f)
-                a = s[..., 3] if op_a == np.float32(1.0) else (s[..., 3] * op_a)
-                row_any = a.any(axis=1)
-                if not row_any.any():
-                    return ("empty",)
-                ry = np.flatnonzero(row_any)
-                rx = np.flatnonzero(a.any(axis=0))
-                cy0, cy1 = int(ry[0]), int(ry[-1]) + 1
-                cx0, cx1 = int(rx[0]), int(rx[-1]) + 1
-                rgb = s[cy0:cy1, cx0:cx1, :3] * col[:3]
-                a = np.array(a[cy0:cy1, cx0:cx1], copy=True, order="C")
-                rgb *= a[..., None]
-                ny0 += cy0
-                nx0 += cx0
-                return ny0, nx0, rgb, a
+                return self._quad_layer_axis_aligned_tex(ny0, nx0, u_f, v_f, col, op_a, tex)
             h, w = len(v_f), len(u_f)
-            rgb = np.broadcast_to(col[:3] * op_a, (h, w, 3))
-            a = np.broadcast_to(op_a, (h, w))
-            return ny0, nx0, rgb, a
-        u = ((wx_1d[None, :] * i00 + wy_1d[:, None] * i10) + 50.0) / 100.0
-        vm = ((wx_1d[None, :] * i01 + wy_1d[:, None] * i11) + 50.0) / 100.0
-        inside = (u >= 0.0) & (u <= 1.0) & (vm >= 0.0) & (vm <= 1.0)
-        if not inside.any():
+            return ny0, nx0, np.broadcast_to(col[:3] * op_a, (h, w, 3)), np.broadcast_to(op_a, (h, w))
+        rot = self._quad_layer_rotated_pixels(wx_1d, wy_1d, i00, i01, i10, i11)
+        if rot is None:
             return ("empty",)
-        # Crop tightly to the covered pixels so thin rotated needles don't blend empty space.
-        row_any = inside.any(axis=1)
-        col_any = inside.any(axis=0)
-        ry = np.flatnonzero(row_any)
-        rx = np.flatnonzero(col_any)
-        iy0, iy1 = int(ry[0]), int(ry[-1]) + 1
-        ix0, ix1 = int(rx[0]), int(rx[-1]) + 1
-        if iy0 > 0 or iy1 < inside.shape[0] or ix0 > 0 or ix1 < inside.shape[1]:
-            inside = inside[iy0:iy1, ix0:ix1]
-            u = u[iy0:iy1, ix0:ix1]
-            vm = vm[iy0:iy1, ix0:ix1]
-            y0 += iy0
-            x0 += ix0
-        rgb = np.zeros(u.shape + (3,), np.float32)
-        a = np.zeros(u.shape, np.float32)
-        if tex is not None:  # sampled only where the quad is
-            s = tex_sample(tex, u[inside].astype(np.float32), vm[inside].astype(np.float32))
-            ai = s[..., 3] * op_a
-            rgb[inside] = (s[..., :3] * col[:3]) * ai[..., None]
-            a[inside] = ai
-        else:
-            rgb[inside] = col[:3] * op_a
-            a[inside] = op_a
-        return y0, x0, rgb, a
+        ly, lx, u_in, v_in = rot
+        py = (ly + y0).astype(np.int32)
+        px = (lx + x0).astype(np.int32)
+        if tex is not None:
+            s = tex_sample(tex, u_in.astype(np.float32), v_in.astype(np.float32))
+            ai = s[:, 3] * op_a
+            nz = np.flatnonzero(ai)
+            if not len(nz):
+                return ("empty",)
+            if len(nz) < len(ai):
+                py, px, s, ai = py[nz], px[nz], s[nz], ai[nz]
+            rgb_val = ((s[:, :3] * col[:3]) * ai[:, None]).astype(np.float32)
+            return ("sparse", py, px, rgb_val, ai.astype(np.float32))
+        return ("sparse", py, px, (col[:3] * op_a).astype(np.float32), np.float32(op_a))
 
     def mesh(self, m, colour, op, tex, mesh):
         """A non-rectangle model mesh (FH1 Zagato tach arc, old Celica needle): triangles with

@@ -651,6 +651,16 @@ class SubMaterial:
         x_off, x_scale, y_off, y_scale = self.uv_transform
         return raw[0] * x_scale + x_off, raw[1] * y_scale + y_off
 
+    def uv_array(self, raw):
+        import numpy as np
+
+        x_off, x_scale, y_off, y_scale = self.uv_transform
+        arr = np.asarray(raw, dtype=np.float64)
+        out = np.empty_like(arr)
+        out[..., 0] = arr[..., 0] * x_scale + x_off
+        out[..., 1] = arr[..., 1] * y_scale + y_off
+        return out
+
 
 def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify) -> SubMaterial:
     if getattr(classifier, "section_aware", False):
@@ -1021,10 +1031,10 @@ class AtlasCache:
                         import numpy as np
 
                         width, height, rgba = self.get(base)
-                        px = np.frombuffer(rgba, dtype=np.uint8).reshape(-1, 4).copy()
                         lut = scale_texels(np.arange(256), family_scale(family)).astype(np.uint8)
-                        px[:, :3] = lut[px[:, :3]]
-                        self._cache[family] = (width, height, bytearray(px.tobytes()))
+                        out = bytearray(bytes(rgba).translate(lut.tobytes()))
+                        np.frombuffer(out, dtype=np.uint8)[3::4] = np.frombuffer(rgba, dtype=np.uint8)[3::4]
+                        self._cache[family] = (width, height, out)
                 else:
                     width, height, rgba = _decoded(texture_path(self.car_dir, family, self.lod0))
                     self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
@@ -1063,10 +1073,10 @@ def _decoded_scaled(path: Path, scale: float) -> tuple[int, int, bytes]:
         _DECODED[key] = _DECODED.pop(key)
         return _DECODED[key]
     width, height, rgba = _decoded(path)
-    px = np.frombuffer(rgba, dtype=np.uint8).reshape(-1, 4).copy()
     lut = scale_texels(np.arange(256), scale).astype(np.uint8)
-    px[:, :3] = lut[px[:, :3]]
-    val = (width, height, px.tobytes())
+    out = bytearray(rgba.translate(lut.tobytes()))
+    np.frombuffer(out, dtype=np.uint8)[3::4] = np.frombuffer(rgba, dtype=np.uint8)[3::4]
+    val = (width, height, bytes(out))
     _DECODED[key] = val
     while len(_DECODED) > DECODED_KEEP:
         del _DECODED[next(iter(_DECODED))]

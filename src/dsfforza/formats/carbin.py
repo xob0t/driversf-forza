@@ -405,14 +405,15 @@ class SubSection:
             and cached[2] == len(self.indices)
         ):
             if cached[3] is not None:
-                return list(cached[3])
-            tris = [(r[0], r[1], r[2]) for r in cached[4].tolist()]
-            self._triangles = (cached[0], cached[1], cached[2], tuple(tris), cached[4])
-            return tris
+                return cached[3].copy()
+            arr = cached[4]
+            tris = list(zip(arr[:, 0].tolist(), arr[:, 1].tolist(), arr[:, 2].tolist(), strict=True))
+            self._triangles = (cached[0], cached[1], cached[2], tris, arr)
+            return tris.copy()
         arr = self._decode_triangles_array()
-        tris = [(r[0], r[1], r[2]) for r in arr.tolist()]
-        self._triangles = (self.indices, self.index_type, len(self.indices), tuple(tris), arr)
-        return tris
+        tris = list(zip(arr[:, 0].tolist(), arr[:, 1].tolist(), arr[:, 2].tolist(), strict=True))
+        self._triangles = (self.indices, self.index_type, len(self.indices), tris, arr)
+        return tris.copy()
 
     def tri_array(self):
         """(T, 3) int32 numpy array of triangle vertex indices, cached alongside triangles()."""

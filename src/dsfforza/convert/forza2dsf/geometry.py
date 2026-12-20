@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from dsfforza.convert.forza2dsf.builder import ROLE_OF, SHARED, Builder, NewSub
 from dsfforza.convert.forza2dsf.materials import (
     CHROME,
@@ -40,8 +42,6 @@ from dsfforza.convert.forza2dsf.wheels import (
     wheel_blur_skies,
     wheel_lod,
     wheel_material,
-    wheel_normal,
-    wheel_point,
     wheel_role,
     wheel_skies,
 )
@@ -66,16 +66,36 @@ def build_glass_slots(sections, lod: int, place: Placement, *, textures=None, sh
                 material = material_for(sub.material)
                 material = shared.get(ROLE_OF[material], material) if material in ROLE_OF else material
             if material in glass_materials:
-                pool = section.vertices_for(sub)
-                for tri in sub.triangles():
-                    slots.add(section.name, [p_point(pool[i].position) for i in tri], sub.material)
+                from dsfforza.formats import carbin
+
+                t_arr = carbin.sub_tri_array(sub)
+                if not len(t_arr):
+                    continue
+                pos = carbin.pool_arrays(section.vertices_for(sub))[0]
+                p_fn = getattr(place, "points_array", None)
+                pts_all = (
+                    p_fn(pos)[t_arr].tolist()
+                    if p_fn is not None
+                    else [[p_point(p) for p in tri] for tri in pos[t_arr].tolist()]
+                )
+                for tri_pts in pts_all:
+                    slots.add(section.name, tri_pts, sub.material)
     return slots
 
 
-def _first_seen_unique(arr):
+def _first_seen_unique(arr, n_bound: int | None = None):
     """Unique values of 1-D integer array in exact first-occurrence order, plus their first indices."""
     import numpy as np
 
+    n = len(arr)
+    if n == 0:
+        empty = np.empty(0, dtype=arr.dtype)
+        return empty, np.empty(0, dtype=np.intp)
+    if n_bound is not None and n_bound > 0 and n_bound <= max(4096, 4 * n):
+        first_of = np.full(n_bound, -1, dtype=np.int32)
+        first_of[arr[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int32)
+        first_pos = np.flatnonzero(first_of[arr] == np.arange(n, dtype=np.int32))
+        return arr[first_pos], first_pos
     u, first = np.unique(arr, return_index=True)
     order = np.argsort(first)
     return u[order], first[order]
@@ -120,7 +140,7 @@ def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: 
 
     remap_arr = batch_remap.get(rkey)
     if remap_arr is None:
-        new_i, first_pos = _first_seen_unique(flat_i)
+        new_i, first_pos = _first_seen_unique(flat_i, n_pool)
         if merge and cur_verts + len(new_i) > 0xFFFF - 3:
             return None
         remap_arr = np.full(n_pool, -1, dtype=np.int32)
@@ -129,7 +149,7 @@ def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: 
         return remap_arr[flat_i], new_i, first_pos
     missing_pos = np.flatnonzero(remap_arr[flat_i] < 0)
     if len(missing_pos):
-        new_i, rel_first = _first_seen_unique(flat_i[missing_pos])
+        new_i, rel_first = _first_seen_unique(flat_i[missing_pos], n_pool)
         first_pos = missing_pos[rel_first]
         if merge and cur_verts + len(new_i) > 0xFFFF - 3:
             return None
@@ -419,6 +439,82 @@ def _append_angles(angles, sub, pool, indices, routes):
         angles.append(trims.angles(pool, indices))
 
 
+def _transform_pool_subset(p_pos, p_nrm, *, wheel: bool, wheel_fit, place):
+    import numpy as np
+
+    if wheel:
+        cx, cy, cz = wheel_fit[2:5] if len(wheel_fit) >= 5 else (0.0, 0.0, 0.0)
+        sx, sr = wheel_fit[0], wheel_fit[1]
+        t_pos = np.empty_like(p_pos)
+        t_pos[:, 0] = -(p_pos[:, 0] - cx) * sx
+        t_pos[:, 1] = (p_pos[:, 1] - cy) * sr
+        t_pos[:, 2] = -(p_pos[:, 2] - cz) * sr
+        t_nrm = np.empty_like(p_nrm)
+        t_nrm[:, 0] = -p_nrm[:, 0] / sx
+        t_nrm[:, 1] = p_nrm[:, 1] / sr
+        t_nrm[:, 2] = -p_nrm[:, 2] / sr
+    else:
+        p_fn = getattr(place, "points_array", None)
+        t_pos = (
+            p_fn(p_pos) if p_fn is not None else np.asarray([place.point(p) for p in p_pos.tolist()], dtype=np.float64)
+        )
+        t_nrm = np.empty_like(p_nrm)
+        t_nrm[:, 0] = -p_nrm[:, 0]
+        t_nrm[:, 1] = p_nrm[:, 1]
+        t_nrm[:, 2] = -p_nrm[:, 2]
+    return t_pos, t_nrm
+
+
+def _get_sub_pool_views(pool, pool_id: int, sub, tri_pairs, *, wheel: bool, wheel_fit, place, pool_skies, cache: dict):
+    hit = cache.get(pool_id)
+    if hit is not None:
+        return hit
+    import numpy as np
+
+    from dsfforza.formats import carbin as _carbin
+
+    p_pos_arr, p_nrm_arr, p_uv0_arr, p_uv1_arr, p_ao_arr = _carbin.pool_arrays(pool)
+    n_pool = len(p_pos_arr)
+    has_ao = _pool_has_ao(pool) and p_ao_arr is not None
+    sky_pool_arr = pool_skies.get(pool_id) if pool_skies is not None else None
+    n_tri = len(tri_pairs) if tri_pairs is not None else len(_carbin.sub_tri_array(sub))
+    if n_pool > 512 and n_tri * 3 < n_pool // 4:
+        if tri_pairs is not None:
+            used_set = {i for _, tri in tri_pairs for i in tri}
+            used_i = np.fromiter(used_set, dtype=np.intp, count=len(used_set))
+        else:
+            used_i = np.unique(_carbin.sub_tri_array(sub))
+        if not len(used_i):
+            return {}, {}, {}, {}, None, None
+        t_pos, t_nrm = _transform_pool_subset(
+            p_pos_arr[used_i], p_nrm_arr[used_i], wheel=wheel, wheel_fit=wheel_fit, place=place
+        )
+        u_l = used_i.tolist()
+        t_pos_d = dict(
+            zip(u_l, zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True), strict=True)
+        )
+        t_nrm_d = dict(
+            zip(u_l, zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True), strict=True)
+        )
+        u0_s = p_uv0_arr[used_i]
+        u1_s = p_uv1_arr[used_i]
+        p_uv0_d = dict(zip(u_l, zip(u0_s[:, 0].tolist(), u0_s[:, 1].tolist(), strict=True), strict=True))
+        p_uv1_d = dict(zip(u_l, zip(u1_s[:, 0].tolist(), u1_s[:, 1].tolist(), strict=True), strict=True))
+        ao_d = dict(zip(u_l, p_ao_arr[used_i].tolist(), strict=True)) if has_ao else None
+        sky_d = dict(zip(u_l, sky_pool_arr[used_i].tolist(), strict=True)) if sky_pool_arr is not None else None
+        return t_pos_d, t_nrm_d, p_uv0_d, p_uv1_d, ao_d, sky_d
+    t_pos, t_nrm = _transform_pool_subset(p_pos_arr, p_nrm_arr, wheel=wheel, wheel_fit=wheel_fit, place=place)
+    t_pos_l = list(zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True))
+    t_nrm_l = list(zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True))
+    p_uv0_l = list(zip(p_uv0_arr[:, 0].tolist(), p_uv0_arr[:, 1].tolist(), strict=True))
+    p_uv1_l = list(zip(p_uv1_arr[:, 0].tolist(), p_uv1_arr[:, 1].tolist(), strict=True))
+    ao_l = p_ao_arr.tolist() if has_ao else None
+    sky_pool_l = sky_pool_arr.tolist() if sky_pool_arr is not None else None
+    res = (t_pos_l, t_nrm_l, p_uv0_l, p_uv1_l, ao_l, sky_pool_l)
+    cache[pool_id] = res
+    return res
+
+
 def _store_angles(raw, angles):
     import numpy as np
 
@@ -544,6 +640,23 @@ def _try_add_material_fast(
     return [builder.add_flat(material, raw, merged[6].tolist())]
 
 
+def _lookup_fast_sky(
+    idx_i: int, nrm_i: tuple[float, float, float], pool_id: int, sky_disc, skies, sky_pool_l, ao_l
+) -> float:
+    if sky_disc is not None:
+        return sky_disc[(pool_id, idx_i)]
+    if skies is not None:
+        hit = skies.get((pool_id, idx_i))
+        if hit is not None:
+            return hit
+    if sky_pool_l is not None:
+        return sky_pool_l[idx_i]
+    ao_v = min(1.0, ao_l[idx_i] / FORZA_AO_FULL) if ao_l is not None else DEFAULT_AO
+    nx, ny, nz = nrm_i
+    ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    return ao_v * (SKY_FLOOR + SKY_RANGE * ((1.0 + ny / ln) / 2.0))
+
+
 def add_geometry(
     builder: Builder,
     sections,
@@ -602,15 +715,27 @@ def add_geometry(
         lod = wheel_lod(sections, lod)
         rims = [s for s in sections if s.name != WHEEL_BLUR_SECTION]
         skies = wheel_skies(rims, lod, wheel_fit, arches=wheel_arches)
-        tyre_map = TyreMap.build(
-            [
-                [wheel_point(s.vertices_for(sub)[i].position, wheel_fit) for i in t]
-                for s in sections
-                for sub in s.subsections
-                if sub.lod == lod and wheel_role(sub.material) == "tyre"
-                for t in sub.triangles()
-            ]
-        )
+        import numpy as np
+
+        from dsfforza.formats import carbin as _carbin
+
+        cx, cy, cz = wheel_fit[2:5] if len(wheel_fit) >= 5 else (0.0, 0.0, 0.0)
+        sx, sr = wheel_fit[0], wheel_fit[1]
+        tyre_chunks = []
+        for s in sections:
+            for sub in s.subsections:
+                if sub.lod == lod and wheel_role(sub.material) == "tyre":
+                    t_arr = _carbin.sub_tri_array(sub)
+                    if not len(t_arr):
+                        continue
+                    p_raw = _carbin.pool_arrays(s.vertices_for(sub))[0]
+                    wp = np.empty_like(p_raw)
+                    wp[:, 0] = -(p_raw[:, 0] - cx) * sx
+                    wp[:, 1] = (p_raw[:, 1] - cy) * sr
+                    wp[:, 2] = -(p_raw[:, 2] - cz) * sr
+                    tyre_chunks.append(wp[t_arr])
+        tyre_tris = np.concatenate(tyre_chunks, axis=0).tolist() if tyre_chunks else []
+        tyre_map = TyreMap.build(tyre_tris)
     else:
         pool_skies = body_skies(sections, lod) if sky_map is None else sky_map
     shared = SHARED if shared is None else shared
@@ -683,15 +808,25 @@ def add_geometry(
     slots = glass_slots
     if slots is None and not wheel and glass_rect == GLASS_RECT:
         from dsfforza.convert import glass
+        from dsfforza.formats import carbin as _carbin
 
         slots = glass.SlotMapper()
+        p_fn_slot = getattr(place, "points_array", None)
         for groups in batches:
             for material, items in groups.items():
                 if material in glass_materials:
                     for section, sub, _ in items:
-                        pool = section.vertices_for(sub)
-                        for tri in sub.triangles():
-                            slots.add(section.name, [place.point(pool[i].position) for i in tri], sub.material)
+                        t_arr = _carbin.sub_tri_array(sub)
+                        if not len(t_arr):
+                            continue
+                        pos = _carbin.pool_arrays(section.vertices_for(sub))[0]
+                        pts_all = (
+                            p_fn_slot(pos)[t_arr].tolist()
+                            if p_fn_slot is not None
+                            else [[place.point(p) for p in tri] for tri in pos[t_arr].tolist()]
+                        )
+                        for tri_pts in pts_all:
+                            slots.add(section.name, tri_pts, sub.material)
     # Interior glass (glass_rect=INTERIOR_GLASS_RECT): collected per window and
     # rebuilt in the vanilla interior layout (glass.InteriorGlass: smear surface,
     # and the host window's crack lines for states 1-2 and rim shards for state 3),
@@ -704,8 +839,7 @@ def add_geometry(
     paint_uv_val = textures.paint_uv if textured else PAINT_UV
     sub_uv_getter = getattr(textures, "sub_uv_fn", None) if textured else None
     sub_uv_batch_fn = getattr(textures, "sub_uv_batch", None) if textured else None
-    p_point = place.point
-    p_normal = place.normal
+    pool_view_cache: dict[int, tuple] = {}
     for groups in batches:
         for material, items in groups.items():
             stride = builder.layout[material][0]
@@ -833,6 +967,19 @@ def add_geometry(
                     grey_uv,
                     route.origin if route else None,
                 )
+                t_pos_l, t_nrm_l, p_uv0_l, p_uv1_l, ao_l, sky_pool_l = _get_sub_pool_views(
+                    pool,
+                    pool_id,
+                    sub,
+                    tri_pairs,
+                    wheel=wheel,
+                    wheel_fit=wheel_fit,
+                    place=place,
+                    pool_skies=pool_skies,
+                    cache=pool_view_cache,
+                )
+                sky_disc = disc_skies if disc else None
+
                 for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
                     if only_ks_set is not None and k not in only_ks_set:
                         continue
@@ -841,7 +988,7 @@ def add_geometry(
                     if merge and len(v_pos) > 0xFFFF - 3:
                         flush()
                     if uv_fn is not None:
-                        uvs, tag = uv_fn(k, [pool[i].uv0 for i in tri])
+                        uvs, tag = uv_fn(k, [p_uv0_l[i] for i in tri])
                         if tag == "drop":
                             continue  # alpha-tested away in Forza (dsf_materials.DROP)
                     else:
@@ -851,47 +998,47 @@ def add_geometry(
                         s9 = glass_link(
                             glass_links,
                             section.name,
-                            [p_point(pool[i].position) for i in tri],
-                            [p_normal(pool[i].normal) for i in tri],
+                            [t_pos_l[i] for i in tri],
+                            [t_nrm_l[i] for i in tri],
                             s9,
                         )
                     if do_lamps:
                         s9 = lamps.s9(sub, k, s9)  # lights.LampPlan: light id + 1 in byte 2
                     if window is not None:
-                        normals = [p_normal(pool[i].normal) for i in tri]
+                        normals = [t_nrm_l[i] for i in tri]
                         window.add(
                             section.name,
-                            [p_point(pool[i].position) for i in tri],
+                            [t_pos_l[i] for i in tri],
                             normals,
-                            [_lookup_sky(pool_skies, skies, pool_id, i, pool, n) for i, n in zip(tri, normals)],
+                            [
+                                _lookup_fast_sky(i, n, pool_id, sky_disc, skies, sky_pool_l, ao_l)
+                                for i, n in zip(tri, normals, strict=True)
+                            ],
                             s9,
                             sub.material,
                         )
                         continue
                     pane = None  # glass: the window (slot group) this triangle belongs to
                     if do_slots:
-                        pane = slots.classify(section.name, [p_point(pool[i].position) for i in tri], sub.material)[1]
+                        pane = slots.classify(section.name, [t_pos_l[i] for i in tri], sub.material)[1]
                     tyre_uv = None  # tyre: tread strip / sidewall ring UVs for this triangle (TyreMap)
                     if do_tyre:
-                        tyre_uv = [
-                            (round(u, 5), round(w, 5))
-                            for u, w in tyre_map.uvs([wheel_point(pool[i].position, wheel_fit) for i in tri])
-                        ]
+                        tyre_uv = [(round(u, 5), round(w, 5)) for u, w in tyre_map.uvs([t_pos_l[i] for i in tri])]
                     for n, i in enumerate(tri):
                         region = tuple(route.regions[k]) if route and route.regions is not None else tag
                         key = (sub_key, i, region, s9, pane, tyre_uv[n] if tyre_uv else None)
                         idx = remap.get(key)
                         if idx is None:
-                            v = pool[i]
-                            pos = wheel_point(v.position, wheel_fit) if wheel else p_point(v.position)
-                            uv0 = uvs[n] if uvs else (v.uv0[0] * x_scale + x_off, v.uv0[1] * y_scale + y_off)
-                            uv1 = v.uv1
+                            pos = t_pos_l[i]
+                            u0_raw = p_uv0_l[i]
+                            uv0 = uvs[n] if uvs else (u0_raw[0] * x_scale + x_off, u0_raw[1] * y_scale + y_off)
+                            uv1 = p_uv1_l[i]
                             if disc and tag is None:
-                                uv0 = v.uv1  # the shared SpokeDisc texture, mapped like vanilla discs
+                                uv0 = uv1  # the shared SpokeDisc texture, mapped like vanilla discs
                             elif wheel and tag is None:
                                 uv0 = tyre_uv[n] if tyre_uv else WHEEL_UV[role]
                             elif is_plate:
-                                uv0 = v.uv0  # the plate in the shared paint atlas (src/dsfforza/convert/plates.py)
+                                uv0 = u0_raw  # the plate in the shared paint atlas (src/dsfforza/convert/plates.py)
                             elif is_paint:
                                 # The paint shader overlays the chassis texture: a plain texel.
                                 uv0 = paint_uv_val
@@ -907,10 +1054,8 @@ def add_geometry(
                                 uv0 = shown
                             idx = len(v_pos)
                             remap[key] = idx
-                            normal = wheel_normal(v.normal, wheel_fit) if wheel else p_normal(v.normal)
-                            sky = _lookup_sky(
-                                pool_skies, skies, pool_id, i, pool, normal, disc=disc_skies if disc else None
-                            )
+                            normal = t_nrm_l[i]
+                            sky = _lookup_fast_sky(i, normal, pool_id, sky_disc, skies, sky_pool_l, ao_l)
                             if angles is not None:
                                 v_angles.append(angles[i])
                             v_pos.append(pos)

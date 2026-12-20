@@ -121,6 +121,99 @@ def surface_edges(keys) -> list[tuple[int, int, tuple, tuple]]:
     return [v for v in owners.values() if v is not None and len(v) == 4]
 
 
+def part_components_arrays(tri_vids, n_verts: int) -> list[int]:
+    """Array-native part_components for (T, 3) dense int vertex ids in 0..n_verts-1."""
+    n = len(tri_vids)
+    if not n:
+        return []
+    parent = list(range(n))
+    first = [-1] * n_verts
+    for t, (v0, v1, v2) in enumerate(
+        zip(tri_vids[:, 0].tolist(), tri_vids[:, 1].tolist(), tri_vids[:, 2].tolist(), strict=True)
+    ):
+        for k in (v0, v1, v2):
+            m = first[k]
+            if m < 0:
+                first[k] = t
+            elif m != t:
+                a = t
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                b = m
+                while parent[b] != b:
+                    parent[b] = parent[parent[b]]
+                    b = parent[b]
+                if a != b:
+                    parent[a] = b
+    ids: dict[int, int] = {}
+    out: list[int] = [0] * n
+    for t in range(n):
+        r = t
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        cid = ids.get(r)
+        if cid is None:
+            cid = len(ids)
+            ids[r] = cid
+        out[t] = cid
+    return out
+
+
+def surface_edges_arrays(tri_vids, q2000_verts):
+    """Array-native surface_edges: returns (t0_list, t1_list, dist_m_list) for manifold edges."""
+    import numpy as np
+
+    n = len(tri_vids)
+    if not n:
+        return [], [], []
+    va = np.empty(n * 3, dtype=np.int64)
+    vb = np.empty(n * 3, dtype=np.int64)
+    va[0::3], vb[0::3] = tri_vids[:, 0], tri_vids[:, 1]
+    va[1::3], vb[1::3] = tri_vids[:, 1], tri_vids[:, 2]
+    va[2::3], vb[2::3] = tri_vids[:, 2], tri_vids[:, 0]
+    lo = np.minimum(va, vb)
+    hi = np.maximum(va, vb)
+    codes = (lo << np.int64(32)) | hi
+    order = np.argsort(codes, kind="stable")
+    s_codes = codes[order]
+    m = len(s_codes)
+    # Find runs of exact length 2.
+    diff_prev = np.empty(m, dtype=bool)
+    diff_prev[0] = True
+    diff_prev[1:] = s_codes[1:] != s_codes[:-1]
+    starts = np.flatnonzero(diff_prev)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = m
+    pair_runs = starts[(ends - starts) == 2]
+    if not len(pair_runs):
+        return [], [], []
+    o0 = order[pair_runs]
+    o1 = order[pair_runs + 1]
+    # Order pairs by first appearance (same as dict insertion order).
+    p_ord = np.argsort(o0)
+    o0 = o0[p_ord]
+    o1 = o1[p_ord]
+    t0 = o0 // 3
+    t1 = o1 // 3
+    diff_q = (q2000_verts[va[o0]] - q2000_verts[vb[o0]]).astype(np.float64)
+    dist = np.sqrt((diff_q * diff_q).sum(axis=1)) / 2000.0
+    return t0.tolist(), t1.tolist(), dist.tolist()
+
+
+def tear_length_arrays(labels, edges_arr, swings) -> float:
+    """tear_length over surface_edges_arrays output."""
+    t0_l, t1_l, dist_l = edges_arr
+    total = 0.0
+    for t, u, d in zip(t0_l, t1_l, dist_l, strict=True):
+        lt, lu = labels[t], labels[u]
+        if lt != lu and (lt in swings or lu in swings):
+            total += d
+    return total
+
+
 def tear_length(labels, keys, swings, *, edges: list | None = None) -> float:
     """Length (m) of edges inside one Forza surface (two triangles sharing both
     vertices of the edge) whose two sides are on different panels, one of them

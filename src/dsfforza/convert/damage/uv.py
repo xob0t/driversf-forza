@@ -603,28 +603,9 @@ class Uv1Field:
             for m, u_val, v_val, n in zip(win_g.tolist(), wu, wv, win_tri.tolist(), strict=True):
                 out[idx[m]] = ((u_val, v_val), charts[n])
 
-    def lookup_many(self, items) -> list:
-        """lookup for many (q, pair, material, local, any_panel, normal, chart) at
-        once, with the same result for each. lookup's result comes from the first
-        group it has that has points: the candidates are that group's 16 nearest
-        (Grid.nearest_many), each scored as lookup does (_closest, the same floats
-        as closest_on_triangle), and the first lowest score in nearest's order wins
-        (lookup keeps a best only on a strictly lower score). The winner's
-        barycentric coordinates and UV1 are lookup's own code. An item with a
-        non-finite score goes to lookup."""
-        out: list = [None] * len(items)
-        by_group = defaultdict(list)
-        for i, item in enumerate(items):
-            _, pair, material, local, any_panel, _, chart = item[:7]
-            lamp = item[7] if len(item) > 7 else False
-            for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
-                grid = self.groups.get(key)
-                if grid is not None and grid.points:
-                    by_group[key].append(i)
-                    break
-        if not by_group:
-            return out
-        if self.__dict__.get("_arrays") is None:
+    def _ensure_arrays(self):
+        arrays = self.__dict__.get("_arrays")
+        if arrays is None:
             corners = np.array([t[0] for t in self.tris], dtype=np.float64).reshape(-1, 3, 3)
             normals = np.array([t[5] for t in self.tris], dtype=np.float64).reshape(-1, 3)
             uvs = np.array([t[1] for t in self.tris], dtype=np.float64).reshape(-1, 3, 2)
@@ -636,14 +617,142 @@ class Uv1Field:
             tuvs_p = np.ascontiguousarray(
                 np.column_stack([uvs[:, k, a] for a in range(2) for k in range(3)]), dtype=np.float64
             )
-            self._arrays = (
+            arrays = (
                 c9,
                 edges,
                 tuple(np.ascontiguousarray(normals[:, i]) for i in range(3)),
                 tuple(np.ascontiguousarray(uvs[:, k, a]) for a in range(2) for k in range(3)),
                 (corners_p, edges_p, normals_p, tuvs_p),
             )
-        corners, edges, tnormals, tuvs, _ = self._arrays
+            self._arrays = arrays
+            self._chart_arr = np.asarray(self.chart, dtype=np.int32)
+        return arrays
+
+    def resolve_group(
+        self,
+        pair,
+        material: bytes,
+        *,
+        local: bool,
+        any_panel: bool = False,
+        chart: int | None = None,
+        lamp: bool = False,
+    ):
+        """Return the first non-empty group key for this query signature, or None (cached)."""
+        cache = self.__dict__.get("_group_cache")
+        if cache is None:
+            cache = self._group_cache = {}
+        ckey = (pair, material, local, any_panel, chart, lamp)
+        if ckey in cache:
+            return cache[ckey]
+        res = None
+        for key in self._keys(pair, material, local, any_panel, chart, lamp=lamp):
+            grid = self.groups.get(key)
+            if grid is not None and grid.points:
+                res = key
+                break
+        cache[ckey] = res
+        return res
+
+    def lookup_group_arrays(
+        self,
+        key,
+        q_pts: np.ndarray,
+        nrm_pts: np.ndarray,
+        has_pts: np.ndarray,
+        pair,
+        material: bytes,
+        *,
+        local: bool,
+        any_panel: bool = False,
+        chart: int | None = None,
+        lamp: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Array-native UV1 lookup for a single resolved group `key`: returns (uv_arr (M, 2) f64,
+        chart_arr (M,) i32, valid_mask (M,) bool) without Python tuple keys."""
+        m_pts = len(q_pts)
+        if not m_pts or key is None:
+            return (
+                np.empty((m_pts, 2), dtype=np.float64),
+                np.full(m_pts, -1, dtype=np.int32),
+                np.zeros(m_pts, dtype=bool),
+            )
+        from dsfforza import _accel
+
+        grid = self.groups[key]
+        _corners, _edges, _tnormals, _tuvs, accel_data = self._ensure_arrays()
+        _, n_idx, lens = grid.nearest_arrays(q_pts, 16)
+        values_arr = grid.__dict__.get("_values_arr")
+        if values_arr is None:
+            values_arr = np.array(grid.values, dtype=np.intp)
+            grid._values_arr = values_arr
+        tri = values_arr[n_idx]
+        fast = _accel.uv1_lookup(accel_data, q_pts, has_pts, nrm_pts, tri, lens, FACING_WEIGHT)
+        if fast is not None:
+            wu_a, wv_a, wtri_a, bad_a = fast
+            uv_out = np.empty((m_pts, 2), dtype=np.float64)
+            uv_out[:, 0] = wu_a
+            uv_out[:, 1] = wv_a
+            ch_out = self._chart_arr[wtri_a].copy()
+            valid = np.ones(m_pts, dtype=bool)
+            if bad_a.any():
+                for m in np.flatnonzero(bad_a).tolist():
+                    q_t = tuple(q_pts[m].tolist())
+                    n_t = tuple(nrm_pts[m].tolist()) if has_pts[m] else None
+                    hit = self.lookup(q_t, pair, material, local, any_panel, n_t, chart, lamp=lamp)
+                    if hit is None:
+                        valid[m] = False
+                        ch_out[m] = -1
+                    else:
+                        uv_out[m, 0], uv_out[m, 1] = hit[0]
+                        ch_out[m] = hit[1]
+            return uv_out, ch_out, valid
+        # Non-accel fallback via existing lookup_many.
+        items = [
+            (
+                tuple(q_pts[m].tolist()),
+                pair,
+                material,
+                local,
+                any_panel,
+                tuple(nrm_pts[m].tolist()) if has_pts[m] else None,
+                chart,
+                lamp,
+            )
+            for m in range(m_pts)
+        ]
+        res = self.lookup_many(items)
+        uv_out = np.empty((m_pts, 2), dtype=np.float64)
+        ch_out = np.full(m_pts, -1, dtype=np.int32)
+        valid = np.zeros(m_pts, dtype=bool)
+        for m, hit in enumerate(res):
+            if hit is not None:
+                uv_out[m, 0], uv_out[m, 1] = hit[0]
+                ch_out[m] = hit[1]
+                valid[m] = True
+        return uv_out, ch_out, valid
+
+    def lookup_many(self, items) -> list:
+        """lookup for many (q, pair, material, local, any_panel, normal, chart) at
+        once, with the same result for each. lookup's result comes from the first
+        group it has that has points: the candidates are that group's 16 nearest
+        (Grid.nearest_many), each scored as lookup does (_closest, the same floats
+        as closest_on_triangle), and the first lowest score in nearest's order wins
+        (lookup keeps a best only on a strictly lower score). The winner's
+        barycentric coordinates and UV1 are lookup's own code. An item with a
+        non-finite score goes to lookup."""
+        out: list = [None] * len(items)
+        by_group = defaultdict(list)
+        resolve = self.resolve_group
+        for i, item in enumerate(items):
+            _, pair, material, local, any_panel, _, chart = item[:7]
+            lamp = bool(item[7]) if len(item) > 7 else False
+            key = resolve(pair, material, local=local, any_panel=any_panel, chart=chart, lamp=lamp)
+            if key is not None:
+                by_group[key].append(i)
+        if not by_group:
+            return out
+        corners, edges, tnormals, tuvs, _ = self._ensure_arrays()
         slow: list[int] = []
         for key, idx in by_group.items():
             self._lookup_group(self.groups[key], items, idx, corners, edges, tnormals, tuvs, out, slow)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import itertools
 import math
 import struct
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -210,41 +211,63 @@ def _vertices_stride16(plan: DigitalPlan, place) -> tuple[list[bytes], list[tupl
     """Fast path for `vertices()` at VANILLA_STRIDE (16 bytes, no normal)."""
     from dsfforza.convert import forza2dsf
 
-    verts: list[bytes] = []
-    seen: dict[bytes, int] = {}
-    tris: list[tuple[int, int, int]] = []
-    pack16 = struct.Struct("<4h4e").pack
-    pscale = forza2dsf.POSITION_SCALE
-    p_point = place.point
+    n_layers = len(plan.layers)
+    active = []
+    total_v = 0
     for q in plan.quads:
         q_tris = q.triangles()
         if not q_tris:
             continue
-        g0, g1 = float(q.slot[0]), float(q.slot[1])
-        marker = _position_w(q, len(plan.layers))
-        idx = []
-        for p, uv in zip(q.corners, q.uvs, strict=True):
-            pp = p_point(p)
-            q0 = max(-32768, min(32767, round(pp[0] * pscale)))
-            q1 = max(-32768, min(32767, round(pp[1] * pscale)))
-            q2 = max(-32768, min(32767, round(pp[2] * pscale)))
-            if marker < 0:  # GPCH 163 and 157 both ignore position.w
-                raw = pack16(q0, q1, q2, marker, *uv)
-            else:
-                raw = pack16(q0, q1, q2, 4096, uv[0], uv[1], g0, g1)
-            vi = seen.get(raw)
-            if vi is None:
-                vi = len(verts)
-                seen[raw] = vi
-                verts.append(raw)
-            idx.append(vi)
+        nc = len(q.corners)
+        active.append((q, q_tris, total_v, nc))
+        total_v += nc
+    if not active:
+        return [], []
+    pscale = forza2dsf.POSITION_SCALE
+    pts = np.empty((total_v, 3), dtype=np.float64)
+    w_col = np.empty(total_v, dtype=np.int16)
+    uv4 = np.empty((total_v, 4), dtype=np.float64)
+    for q, _q_tris, off, nc in active:
+        end = off + nc
+        pts[off:end] = q.corners
+        marker = _position_w(q, n_layers)
+        if marker < 0:  # GPCH 163 and 157 both ignore position.w
+            w_col[off:end] = marker
+            uv4[off:end] = q.uvs
+        else:
+            w_col[off:end] = 4096
+            g0, g1 = float(q.slot[0]), float(q.slot[1])
+            for idx_u, uv in enumerate(q.uvs):
+                row = off + idx_u
+                uv4[row, 0] = uv[0]
+                uv4[row, 1] = uv[1]
+                uv4[row, 2] = g0
+                uv4[row, 3] = g1
+    p_fn = getattr(place, "points_array", None)
+    pp = p_fn(pts) if p_fn is not None else np.asarray([place.point(p) for p in pts.tolist()], dtype=np.float64)
+    rec = np.empty(total_v, dtype=[("p", "<i2", 3), ("w", "<i2"), ("u", "<f2", 4)])
+    rec["p"] = np.clip(np.rint(pp * pscale), -32768.0, 32767.0).astype("<i2")
+    rec["w"] = w_col
+    rec["u"] = uv4.astype("<f2")
+    v16 = rec.view("V16")
+    _, first, inv = np.unique(v16, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    rank = np.empty(len(first), dtype=np.intp)
+    rank[order] = np.arange(len(first), dtype=np.intp)
+    vidx = rank[inv].tolist()
+    uniq_bytes = v16[first[order]].tobytes()
+    verts = [uniq_bytes[i : i + 16] for i in range(0, len(uniq_bytes), 16)]
+    tris: list[tuple[int, int, int]] = []
+    t_append = tris.append
+    for q, q_tris, off, _nc in active:
+        single = q.single_sided
         for i, j, k in q_tris:
-            ai, bi, ci = idx[i], idx[j], idx[k]
-            if len({ai, bi, ci}) < 3:
+            ai, bi, ci = vidx[off + i], vidx[off + j], vidx[off + k]
+            if ai in (bi, ci) or bi == ci:
                 continue
-            tris.append((ai, bi, ci))
-            if not q.single_sided:
-                tris.append((ai, ci, bi))
+            t_append((ai, bi, ci))
+            if not single:
+                t_append((ai, ci, bi))
     return verts, tris
 
 
@@ -506,7 +529,7 @@ def _block_values(a, c: int, fill):
     return a.reshape(rows, c, cols, c).transpose(0, 2, 1, 3).reshape(rows, cols, c * c)
 
 
-def _blur(a, weight, sigma: float):
+def _blur(a, weight, sigma: float, *, roi: tuple[int, int, int, int] | None = None):
     """`a` (H, W, C) blurred by a Gaussian of `sigma` pixels, each pixel counted by its
     `weight` (H, W): pixels of weight 0 (off the displays) don't bleed in."""
     if sigma <= 0:
@@ -514,15 +537,22 @@ def _blur(a, weight, sigma: float):
     r = int(math.ceil(3 * sigma))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
     h, w, c = a.shape
-    nz = (weight != 0) & (a != 0).any(axis=-1)
-    ys = np.flatnonzero(nz.any(axis=1))
-    if not len(ys):
-        return np.zeros((h, w, c), np.float32)
-    xs = np.flatnonzero(nz.any(axis=0))
-    # Output can be nonzero only within radius r of nz; computing those pixels needs
-    # weight within radius r of the output box (at most 2*r around nz).
-    oy0, oy1 = max(0, int(ys[0]) - r), min(h, int(ys[-1]) + 1 + r)
-    ox0, ox1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
+    if roi is not None:
+        ry0, ry1, rx0, rx1 = roi
+        oy0, oy1 = max(0, ry0), min(h, ry1)
+        ox0, ox1 = max(0, rx0), min(w, rx1)
+        if oy0 >= oy1 or ox0 >= ox1:
+            return np.zeros((h, w, c), np.float32)
+    else:
+        nz = (weight != 0) & (a[..., 0] != 0 if c == 1 else (a != 0).any(axis=-1))
+        ys = np.flatnonzero(nz.any(axis=1))
+        if not len(ys):
+            return np.zeros((h, w, c), np.float32)
+        xs = np.flatnonzero(nz.any(axis=0))
+        # Output can be nonzero only within radius r of nz; computing those pixels needs
+        # weight within radius r of the output box (at most 2*r around nz).
+        oy0, oy1 = max(0, int(ys[0]) - r), min(h, int(ys[-1]) + 1 + r)
+        ox0, ox1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
     iy0, iy1 = max(0, oy0 - r), min(h, oy1 + r)
     ix0, ix1 = max(0, ox0 - r), min(w, ox1 + r)
     w_sub = weight[iy0:iy1, ix0:ix1]
@@ -610,14 +640,32 @@ def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     n = _blocks(weight, c)
     per = np.maximum(n, 1)[..., None]
     sigma = CELL_BLUR * c if c > 1 else 0.0
-    rest = _blocks(_blur(base[..., :3], weight, sigma) * weight[..., None], c) / per
-    state, colours = base[..., :3], []
-    for level in range(CHANGES):
-        state = np.where((ev_step[level] >= 0)[..., None], ev_col[level], state)
-        colours.append(_blocks(_blur(state, weight, sigma) * weight[..., None], c) / per)
     first = _block_values(np.where(ev_step[0] >= 0, ev_step[0], -1), c, -1).astype(np.float32)
     lit = first >= 0
     count = lit.sum(-1)
+    h_img, w_img = shown.shape
+    lit_cells = count > 0
+    if not lit_cells.any():
+        nr, nc = n.shape
+        empty_rgb = np.zeros((nr, nc, 3), np.float32)
+        return (
+            empty_rgb,
+            np.zeros((CHANGES, nr, nc, 3), np.float32),
+            np.full((CHANGES, nr, nc), -1, np.int32),
+            np.zeros((nr, nc), bool),
+        )
+    cy = np.flatnonzero(lit_cells.any(axis=1))
+    cx = np.flatnonzero(lit_cells[int(cy[0]) : int(cy[-1]) + 1].any(axis=0))
+    roi = (int(cy[0]) * c, min(h_img, (int(cy[-1]) + 1) * c), int(cx[0]) * c, min(w_img, (int(cx[-1]) + 1) * c))
+    rest = _blocks(_blur(base[..., :3], weight, sigma, roi=roi) * weight[..., None], c) / per
+    state, colours = base[..., :3], []
+    for level in range(CHANGES):
+        has_ev = ev_step[level] >= 0
+        if has_ev.any():
+            state = np.where(has_ev[..., None], ev_col[level], state)
+            colours.append(_blocks(_blur(state, weight, sigma, roi=roi) * weight[..., None], c) / per)
+        else:
+            colours.append(colours[-1] if colours else rest)
     steps = [_lower_median_valid(first, lit)]
     for level in range(1, CHANGES):
         later = _block_values(ev_step[level], c, -1).astype(np.float32)
@@ -639,26 +687,34 @@ def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
 def cell_runs(step, column, drawn) -> list:
     """Per row of cells, the runs (j0, j1, step, column) of drawn cells with one step and
     one column."""
-    rows = []
-    for i in range(drawn.shape[0]):
-        runs, j = [], 0
-        while j < drawn.shape[1]:
-            if not drawn[i, j]:
-                j += 1
-                continue
-            j1 = j + 1
-            while j1 < drawn.shape[1] and drawn[i, j1] and (step[i, j1], column[i, j1]) == (step[i, j], column[i, j]):
-                j1 += 1
-            runs.append((j, j1, int(step[i, j]), int(column[i, j])))
-            j = j1
-        rows.append(runs)
+    n_rows, n_cols = drawn.shape
+    if n_cols == 0:
+        return [[] for _ in range(n_rows)]
+    rows: list = []
+    for i in range(n_rows):
+        d_row = drawn[i]
+        if not d_row.any():
+            rows.append([])
+            continue
+        s_row = step[i]
+        c_row = column[i]
+        # Transition wherever drawn flips OR (both drawn and step or column changes).
+        chg = np.empty(n_cols + 1, dtype=bool)
+        chg[0] = True
+        chg[n_cols] = True
+        chg[1:n_cols] = (d_row[1:] != d_row[:-1]) | (
+            d_row[1:] & ((s_row[1:] != s_row[:-1]) | (c_row[1:] != c_row[:-1]))
+        )
+        edges = np.flatnonzero(chg).tolist()
+        d_l = d_row.tolist()
+        s_l = s_row.tolist()
+        c_l = c_row.tolist()
+        rows.append([(a, b, s_l[a], c_l[a]) for a, b in itertools.pairwise(edges) if d_l[a]])
     return rows
 
 
 def _union_adjacent_runs(sr_l: list[int], sc_l: list[int], ec_l: list[int]) -> list[int]:
     """Union-find parents for 8-connected horizontal runs."""
-    import itertools
-
     n_runs = len(sr_l)
     parent = list(range(n_runs))
 
@@ -692,66 +748,121 @@ def _union_adjacent_runs(sr_l: list[int], sc_l: list[int], ec_l: list[int]) -> l
     return [find(i) for i in range(n_runs)]
 
 
+def _mask_runs_cropped(mask):
+    """Crop boolean mask to its tight True bbox and return (ry0, cx0, sr_l, sc_l, ec_l) or None."""
+    row_any = mask.any(axis=1)
+    if not row_any.any():
+        return None
+    ry = np.flatnonzero(row_any)
+    ry0, ry1 = int(ry[0]), int(ry[-1]) + 1
+    sub = mask[ry0:ry1]
+    cx = np.flatnonzero(sub.any(axis=0))
+    cx0, cx1 = int(cx[0]), int(cx[-1]) + 1
+    sub = sub[:, cx0:cx1]
+    sh, sw = sub.shape
+    padded = np.zeros((sh, sw + 2), dtype=np.int8)
+    padded[:, 1:-1] = sub
+    diff = np.diff(padded, axis=1)
+    sr, sc = np.nonzero(diff == 1)
+    _, ec = np.nonzero(diff == -1)
+    if not len(sr):
+        return None
+    return ry0, cx0, sr.tolist(), sc.tolist(), ec.tolist()
+
+
 def _labels(mask):
     """The 8-connected groups of a boolean mask: (label image, -1 off the mask; their
     bounding boxes (x0, x1, y0, y1) by label)."""
     h, w = mask.shape
     labels = np.full((h, w), -1, np.int32)
-    if not mask.any():
+    got = _mask_runs_cropped(mask)
+    if got is None:
         return labels, []
-    # Find horizontal True runs per row via edge transitions, then union 8-connected runs.
-    padded = np.zeros((h, w + 2), dtype=np.int8)
-    padded[:, 1:-1] = mask
-    diff = np.diff(padded, axis=1)
-    sr, sc = np.nonzero(diff == 1)
-    _, ec = np.nonzero(diff == -1)
-    if len(sr) == 0:
-        return labels, []
-    sr_l, sc_l, ec_l = sr.tolist(), sc.tolist(), ec.tolist()
+    ry0, cx0, sr_l, sc_l, ec_l = got
     roots = _union_adjacent_runs(sr_l, sc_l, ec_l)
     root_to_lab: dict[int, int] = {}
     boxes_mut: list[list[int]] = []
     for rt, r, x0, x1 in zip(roots, sr_l, sc_l, ec_l, strict=True):
+        ar, ax0, ax1 = r + ry0, x0 + cx0, x1 + cx0
         lab = root_to_lab.get(rt)
         if lab is None:
             lab = len(boxes_mut)
             root_to_lab[rt] = lab
-            boxes_mut.append([x0, x1, r, r + 1])
+            boxes_mut.append([ax0, ax1, ar, ar + 1])
         else:
             b = boxes_mut[lab]
-            b[0] = min(b[0], x0)
-            b[1] = max(b[1], x1)
-            b[3] = max(b[3], r + 1)
-        labels[r, x0:x1] = lab
+            b[0] = min(b[0], ax0)
+            b[1] = max(b[1], ax1)
+            b[3] = max(b[3], ar + 1)
+        labels[ar, ax0:ax1] = lab
     return labels, [tuple(b) for b in boxes_mut]
 
 
 def _components(mask) -> list:
     """Bounding boxes (x0, x1, y0, y1) of the 8-connected groups of a boolean mask."""
-    return _labels(mask)[1]
+    got = _mask_runs_cropped(mask)
+    if got is None:
+        return []
+    ry0, cx0, sr_l, sc_l, ec_l = got
+    roots = _union_adjacent_runs(sr_l, sc_l, ec_l)
+    root_to_lab: dict[int, int] = {}
+    boxes_mut: list[list[int]] = []
+    for rt, r, x0, x1 in zip(roots, sr_l, sc_l, ec_l, strict=True):
+        ar, ax0, ax1 = r + ry0, x0 + cx0, x1 + cx0
+        lab = root_to_lab.get(rt)
+        if lab is None:
+            lab = len(boxes_mut)
+            root_to_lab[rt] = lab
+            boxes_mut.append([ax0, ax1, ar, ar + 1])
+        else:
+            b = boxes_mut[lab]
+            b[0] = min(b[0], ax0)
+            b[1] = max(b[1], ax1)
+            b[3] = max(b[3], ar + 1)
+    return [tuple(b) for b in boxes_mut]
 
 
 def _hull(group, x0: int, y0: int, corners: bool = True) -> list:
     """Convex hull of the True pixels of `group` (a mask whose top left pixel is (x0, y0)):
     of their corners (a polygon covering them), or of their centres."""
-    g = np.pad(group, 1)
-    edge = group & ~(g[:-2, 1:-1] & g[2:, 1:-1] & g[1:-1, :-2] & g[1:-1, 2:])
-    ys, xs = np.nonzero(edge)
-    offsets = ((0, 0), (0, 1), (1, 0), (1, 1)) if corners else ((0.5, 0.5),)
-    pts = sorted(
-        {(x0 + x + dx, y0 + y + dy) for x, y in zip(xs.tolist(), ys.tolist(), strict=True) for dx, dy in offsets}
-    )
+    col_any = group.any(axis=0)
+    xs = np.flatnonzero(col_any)
+    if not len(xs):
+        return []
+    sub = group[:, xs]
+    ymin = np.argmax(sub, axis=0)
+    ymax = group.shape[0] - 1 - np.argmax(sub[::-1], axis=0)
+    if corners:
+        pts_set = set()
+        for x, y_lo, y_hi in zip(xs.tolist(), ymin.tolist(), ymax.tolist(), strict=True):
+            xx = x0 + x
+            pts_set.add((xx, y0 + y_lo))
+            pts_set.add((xx + 1, y0 + y_lo))
+            pts_set.add((xx, y0 + y_hi + 1))
+            pts_set.add((xx + 1, y0 + y_hi + 1))
+        pts = sorted(pts_set)
+    else:
+        pts_set = set()
+        for x, y_lo, y_hi in zip(xs.tolist(), ymin.tolist(), ymax.tolist(), strict=True):
+            xx = x0 + x + 0.5
+            pts_set.add((xx, y0 + y_lo + 0.5))
+            if y_hi != y_lo:
+                pts_set.add((xx, y0 + y_hi + 0.5))
+        pts = sorted(pts_set)
     if len(pts) < 3:
         return pts
-
-    def turn(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
     def half(points):
         out = []
         for q in points:
-            while len(out) >= 2 and turn(out[-2], out[-1], q) <= 0:
-                out.pop()
+            qx, qy = q
+            while len(out) >= 2:
+                ox, oy = out[-2]
+                ax, ay = out[-1]
+                if (ax - ox) * (qy - oy) - (ay - oy) * (qx - ox) <= 0:
+                    out.pop()
+                else:
+                    break
             out.append(q)
         return out
 
@@ -846,7 +957,9 @@ def bar_segments(base, ev_step, ev_col, shown, detail, c: int):
     which average them as the eye would. Returns ([(outline, rest, colours, steps)], the
     pixels the segments cover)."""
     first = ev_step[0]
-    labels, boxes = _segment_labels(first >= 0)
+    lit_mask = first >= 0
+    lit_padded = np.pad(lit_mask, 1)
+    labels, boxes = _segment_labels(lit_mask)
     covered = np.zeros(first.shape, bool)
     out = []
     for n, (x0, x1, y0, y1) in enumerate(boxes):
@@ -859,7 +972,7 @@ def bar_segments(base, ev_step, ev_col, shown, detail, c: int):
             continue  # not convex (an arc lit at one step): cells
         # The piece covers the segment's core (pixels whose 4 neighbours are lit too): its
         # antialiased rim may reach over a separator.
-        lit = np.pad(first >= 0, 1)[y0 : y1 + 2, x0 : x1 + 2]
+        lit = lit_padded[y0 : y1 + 2, x0 : x1 + 2]
         core = group & lit[:-2, 1:-1] & lit[2:, 1:-1] & lit[1:-1, :-2] & lit[1:-1, 2:]
         if core.sum() < 3:
             continue
@@ -895,15 +1008,25 @@ def edge_pieces(base, ev_step, ev_col, shown, in_cell, c: int, detail=None) -> l
         detail = static_detail(base, ev_step, shown, c)
     taken = in_cell | detail  # drawn cells, detail, then each edge piece
     left = (first >= 0) & ~taken
+    if not left.any():
+        return []
+    ly_nz = np.flatnonzero(left.any(axis=1))
+    lx_nz = np.flatnonzero(left.any(axis=0))
+    ly0, ly1 = int(ly_nz[0]), int(ly_nz[-1]) + 1
+    lx0, lx1 = int(lx_nz[0]), int(lx_nz[-1]) + 1
+    left_sub = left[ly0:ly1, lx0:lx1]
+    first_sub = first[ly0:ly1, lx0:lx1]
     out = []
-    for k in np.unique(first[left]):
-        for box in _components(left & (first == k)):
-            x0, x1, y0, y1 = box
+    for k in np.unique(first_sub[left_sub]):
+        for bx0, bx1, by0, by1 in _components(left_sub & (first_sub == k)):
+            x0, x1, y0, y1 = lx0 + bx0, lx0 + bx1, ly0 + by0, ly0 + by1
             if taken[y0:y1, x0:x1].any() or shown[y0:y1, x0:x1].mean() < EDGE_SHOWN:
-                free = shown & ~taken
-                (a, b), (t, u) = _shown_box(free, box, CELL_SHOWN)
-                x0, x1, y0, y1 = int(math.floor(a)), int(math.ceil(b)), int(math.floor(t)), int(math.ceil(u))
-                if x1 <= x0 or y1 <= y0 or not free[y0:y1, x0:x1].all():
+                free_box = shown[y0:y1, x0:x1] & ~taken[y0:y1, x0:x1]
+                (a, b), (t, u) = _shown_box(free_box, (0, x1 - x0, 0, y1 - y0), CELL_SHOWN)
+                nx0, nx1 = x0 + int(math.floor(a)), x0 + int(math.ceil(b))
+                ny0, ny1 = y0 + int(math.floor(t)), y0 + int(math.ceil(u))
+                x0, x1, y0, y1 = nx0, nx1, ny0, ny1
+                if x1 <= x0 or y1 <= y0 or not (shown[y0:y1, x0:x1] & ~taken[y0:y1, x0:x1]).all():
                     continue
             if min(x1 - x0, y1 - y0) < c:
                 continue
@@ -1101,6 +1224,37 @@ def gauge_scale(family: str, per_unit: float, top: float, units: str) -> tuple[f
     return per_unit, top
 
 
+def _fit_needle_turn(pose0, poses, values, top: float):
+    """Fit pivot (RT pixels) and linear turn rate/rest angle from sampled needle poses."""
+
+    def turn(p, q):
+        r = np.linalg.solve(p[0], q[0])  # local rotation from pose p to pose q
+        return math.atan2(r[0, 1], r[0, 0])
+
+    # the world point the rest and the full-scale pose both hold (scene units, y up)
+    A = np.linalg.solve(pose0[0], poses[-1][0])
+    t = poses[-1][1] - pose0[1] @ A
+    try:
+        fixed = np.linalg.solve(np.eye(2) - A.T, t)
+    except np.linalg.LinAlgError:
+        return None
+    pivot = (fixed[0] + RT_W / 2, RT_H / 2 - fixed[1])  # render-target pixels
+    # Angles from the rest pose, unwrapped step by step; DSF's needle is linear, so
+    # fit unweighted OLS angle = rest + rate x value over the full 0..top range
+    # (matching cockpit.geometry.calibrate_gauge).
+    angles, last = [], 0.0
+    for q in poses:
+        a_ = turn(pose0, q)
+        while a_ - last > math.pi:
+            a_ -= 2 * math.pi
+        while a_ - last < -math.pi:
+            a_ += 2 * math.pi
+        angles.append(a_)
+        last = a_
+    rate, rest = np.polyfit(np.array([0.0, *values]), np.array([0.0, *angles]), 1)
+    return pivot, rate, rest, rate * top
+
+
 def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list, set]:
     """Needles the scene turns with the rpm or the speed, as DSF needles: a flat quad
     over the needle's rest pose, turned by the engine (gauge id 1 or 2) about the pivot
@@ -1115,12 +1269,19 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         if any(n["family"] == family for n in found) or (family == "speed" and not speed_max):
             continue
         _rest_state(dash, tach_max)
-        img = _layer_tree(dash, element, view)
+        from dsfforza.convert import dash_scene as ds
+
+        keep_tree = _subtree(dash, element)
+        nbox, img = ds.render_cropped(
+            dash, RT_W * SCALE, keep=lambda i, ks=keep_tree: i in ks, view=view, threshold=0.3
+        )
+        if nbox is None or img is None:
+            continue
         alpha = img[..., 3] / 255.0
         ys, xs = np.nonzero(alpha > 0.3)
         if len(xs) < 6:
             continue
-        pts = np.stack([xs, ys], 1).astype(np.float64) / SCALE + (view[0], view[2])
+        pts = np.stack([xs + nbox[0], ys + nbox[2]], 1).astype(np.float64) / SCALE + (view[0], view[2])
         centre = pts.mean(0)
         _, vecs = np.linalg.eigh(np.cov((pts - centre).T))
         major, minor = vecs[:, 1], vecs[:, 0]
@@ -1138,34 +1299,10 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
         _rest_state(dash, tach_max)
         if pose0 is None or any(q is None for q in poses):
             continue
-
-        def turn(p, q):
-            r = np.linalg.solve(p[0], q[0])  # local rotation from pose p to pose q
-            return math.atan2(r[0, 1], r[0, 0])
-
-        # the world point the rest and the full-scale pose both hold (scene units, y up)
-        A = np.linalg.solve(pose0[0], poses[-1][0])
-        t = poses[-1][1] - pose0[1] @ A
-        try:
-            fixed = np.linalg.solve(np.eye(2) - A.T, t)
-        except np.linalg.LinAlgError:
+        fit = _fit_needle_turn(pose0, poses, values, top)
+        if fit is None:
             continue
-        pivot = (fixed[0] + RT_W / 2, RT_H / 2 - fixed[1])  # render-target pixels
-        # Angles from the rest pose, unwrapped step by step; DSF's needle is linear, so
-        # fit unweighted OLS angle = rest + rate x value over the full 0..top range
-        # (matching cockpit.geometry.calibrate_gauge).
-        angles, last = [], 0.0
-        for q in poses:
-            a_ = turn(pose0, q)
-            while a_ - last > math.pi:
-                a_ -= 2 * math.pi
-            while a_ - last < -math.pi:
-                a_ += 2 * math.pi
-            angles.append(a_)
-            last = a_
-        xs_, ys_ = np.array([0.0, *values]), np.array([0.0, *angles])
-        rate, rest = np.polyfit(xs_, ys_, 1)
-        full = rate * top
+        pivot, rate, rest, full = fit
         p = next((q for q in patches if q.contains(*pivot)), None)
         if p is None or abs(full) < 1e-3:
             continue
@@ -1620,6 +1757,50 @@ def _patch_components(patch: DisplayPatch) -> list[dict]:
     return comps
 
 
+def _edge_tjunction_scan(
+    ax: float,
+    ay: float,
+    dx: float,
+    dy: float,
+    seg2: float,
+    cross_tol: float,
+    prim: list[float],
+    sec: list[float],
+    orig: list[int],
+    p_lo: float,
+    p_hi: float,
+    s_lo: float,
+    s_hi: float,
+    *,
+    prim_is_x: bool,
+) -> list[tuple[float, float]]:
+    lo_i = bisect_left(prim, p_lo - 1e-6)
+    hi_i = bisect_right(prim, p_hi + 1e-6)
+    if lo_i >= hi_i:
+        return []
+    s_lo_t, s_hi_t = s_lo - 1e-6, s_hi + 1e-6
+    if prim[lo_i] == prim[hi_i - 1]:
+        lo_i = bisect_left(sec, s_lo_t, lo_i, hi_i)
+        hi_i = bisect_right(sec, s_hi_t, lo_i, hi_i)
+        if lo_i >= hi_i:
+            return []
+    hits = []
+    for k in range(lo_i, hi_i):
+        sv = sec[k]
+        if sv < s_lo_t or sv > s_hi_t:
+            continue
+        pv = prim[k]
+        cx, cy = (pv, sv) if prim_is_x else (sv, pv)
+        if abs((cx - ax) * dy - (cy - ay) * dx) >= cross_tol:
+            continue
+        t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+        if 1e-5 < t < 1.0 - 1e-5:
+            hits.append((t, orig[k], cx, cy))
+    if len(hits) > 1:
+        hits.sort()
+    return [(cx, cy) for _, _, cx, cy in hits]
+
+
 def _edge_tjunction_hits(
     ax: float,
     ay: float,
@@ -1630,53 +1811,19 @@ def _edge_tjunction_hits(
     orig_ids: list[int],
     y_index: tuple[list[float], list[float], list[int]] | None = None,
 ) -> list[tuple[float, float]]:
-    from bisect import bisect_left, bisect_right
-
     dx, dy = bx - ax, by - ay
     seg2 = dx * dx + dy * dy
     if seg2 < 1e-12:
         return []
-    seg = math.sqrt(seg2)
+    cross_tol = 1e-5 * math.sqrt(seg2)
     xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
     ylo, yhi = (ay, by) if ay <= by else (by, ay)
     if y_index is not None and abs(dy) < abs(dx):
         ys_y, xs_y, orig_y = y_index
-        lo_i = bisect_left(ys_y, ylo - 1e-6)
-        hi_i = bisect_right(ys_y, yhi + 1e-6)
-        if lo_i >= hi_i:
-            return []
-        xlo_t, xhi_t = xlo - 1e-6, xhi + 1e-6
-        hits = []
-        for k in range(lo_i, hi_i):
-            cx = xs_y[k]
-            if cx < xlo_t or cx > xhi_t:
-                continue
-            cy = ys_y[k]
-            if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
-                continue
-            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
-            if 1e-5 < t < 1.0 - 1e-5:
-                hits.append((t, orig_y[k], cx, cy))
-    else:
-        lo_i = bisect_left(xs, xlo - 1e-6)
-        hi_i = bisect_right(xs, xhi + 1e-6)
-        if lo_i >= hi_i:
-            return []
-        ylo_t, yhi_t = ylo - 1e-6, yhi + 1e-6
-        hits = []
-        for k in range(lo_i, hi_i):
-            cy = ys[k]
-            if cy < ylo_t or cy > yhi_t:
-                continue
-            cx = xs[k]
-            if abs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5:
-                continue
-            t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
-            if 1e-5 < t < 1.0 - 1e-5:
-                hits.append((t, orig_ids[k], cx, cy))
-    if len(hits) > 1:
-        hits.sort()
-    return [(cx, cy) for _, _, cx, cy in hits]
+        return _edge_tjunction_scan(
+            ax, ay, dx, dy, seg2, cross_tol, ys_y, xs_y, orig_y, ylo, yhi, xlo, xhi, prim_is_x=False
+        )
+    return _edge_tjunction_scan(ax, ay, dx, dy, seg2, cross_tol, xs, ys, orig_ids, xlo, xhi, ylo, yhi, prim_is_x=True)
 
 
 def _insert_tjunctions(piece_list: list) -> list:
@@ -1692,23 +1839,32 @@ def _insert_tjunctions(piece_list: list) -> list:
                 pts_all.append((x, y))
     if not pts_all:
         return piece_list
-    # Sort unique points by x and by y once so vertical/horizontal edges both slice tightly.
+    # Sort unique points by (x, y) and by (y, x) so identical-x / identical-y runs support binary search.
     # Keep original index for identical tie-breaking on equal projection parameter t.
-    indexed_x = sorted(((x, y, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
+    indexed_x = sorted(((x, y, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: (item[0], item[1]))
     xs = [item[0] for item in indexed_x]
     ys = [item[1] for item in indexed_x]
     orig_ids = [item[2] for item in indexed_x]
-    indexed_y = sorted(((y, x, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: item[0])
+    indexed_y = sorted(((y, x, idx) for idx, (x, y) in enumerate(pts_all)), key=lambda item: (item[0], item[1]))
     y_index = ([item[0] for item in indexed_y], [item[1] for item in indexed_y], [item[2] for item in indexed_y])
+    edge_cache: dict[tuple[float, float, float, float], list[tuple[float, float]]] = {}
     out_list = []
     for poly, meta in piece_list:
         new_poly = []
         n = len(poly)
         for i in range(n):
             ax, ay = poly[i]
-            bx, by = poly[(i + 1) % n]
+            bx, by = poly[i + 1 if i + 1 < n else 0]
             new_poly.append((ax, ay))
-            hits = _edge_tjunction_hits(ax, ay, bx, by, xs, ys, orig_ids, y_index)
+            ek = (ax, ay, bx, by)
+            hits = edge_cache.get(ek)
+            if hits is None:
+                rev = edge_cache.get((bx, by, ax, ay))
+                if rev is not None:
+                    hits = rev[::-1] if len(rev) > 1 else rev
+                else:
+                    hits = _edge_tjunction_hits(ax, ay, bx, by, xs, ys, orig_ids, y_index)
+                edge_cache[ek] = hits
             if hits:
                 new_poly.extend(hits)
         out_list.append((new_poly, meta))
@@ -1902,6 +2058,84 @@ def _cut_tri_overlays(
     return rem
 
 
+def _clip_y(
+    poly: list[tuple[float, float]], ycut: float
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Fast specialized `_clip_halfplane(poly, 0.0, 1.0, -ycut)`: returns (above, below)."""
+    eps = 1e-9
+    y_lo = y_hi = poly[0][1]
+    for _, y in poly[1:]:
+        if y < y_lo:
+            y_lo = y
+        elif y > y_hi:
+            y_hi = y
+    if y_lo >= ycut - eps:
+        return poly, []
+    if y_hi <= ycut + eps:
+        return [], poly
+    n = len(poly)
+    pos: list[tuple[float, float]] = []
+    neg: list[tuple[float, float]] = []
+    for i in range(n):
+        p0 = poly[i]
+        v0 = p0[1] - ycut
+        p1 = poly[i + 1 if i + 1 < n else 0]
+        v1 = p1[1] - ycut
+        if v0 >= -eps:
+            pos.append(p0)
+        if v0 <= eps:
+            neg.append(p0)
+        if (v0 > eps and v1 < -eps) or (v0 < -eps and v1 > eps):
+            if p0 <= p1:
+                t = v0 / (v0 - v1)
+                mid = (p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]))
+            else:
+                t = v1 / (v1 - v0)
+                mid = (p1[0] + t * (p0[0] - p1[0]), p1[1] + t * (p0[1] - p1[1]))
+            pos.append(mid)
+            neg.append(mid)
+    return _clean_poly(pos), _clean_poly(neg)
+
+
+def _clip_x(
+    poly: list[tuple[float, float]], xcut: float
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Fast specialized `_clip_halfplane(poly, 1.0, 0.0, -xcut)`: returns (right, left)."""
+    eps = 1e-9
+    x_lo = x_hi = poly[0][0]
+    for x, _ in poly[1:]:
+        if x < x_lo:
+            x_lo = x
+        elif x > x_hi:
+            x_hi = x
+    if x_lo >= xcut - eps:
+        return poly, []
+    if x_hi <= xcut + eps:
+        return [], poly
+    n = len(poly)
+    pos: list[tuple[float, float]] = []
+    neg: list[tuple[float, float]] = []
+    for i in range(n):
+        p0 = poly[i]
+        v0 = p0[0] - xcut
+        p1 = poly[i + 1 if i + 1 < n else 0]
+        v1 = p1[0] - xcut
+        if v0 >= -eps:
+            pos.append(p0)
+        if v0 <= eps:
+            neg.append(p0)
+        if (v0 > eps and v1 < -eps) or (v0 < -eps and v1 > eps):
+            if p0 <= p1:
+                t = v0 / (v0 - v1)
+                mid = (p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]))
+            else:
+                t = v1 / (v1 - v0)
+                mid = (p1[0] + t * (p0[0] - p1[0]), p1[1] + t * (p0[1] - p1[1]))
+            pos.append(mid)
+            neg.append(mid)
+    return _clean_poly(pos), _clean_poly(neg)
+
+
 def _slice_row_bands_prepared(
     rem: list[list[tuple[float, float]]],
     prepared_rows: list[tuple[tuple[float, float], list[tuple[float, float, float, float, bool]]]],
@@ -1920,22 +2154,29 @@ def _slice_row_bands_prepared(
         return {}, rem
     ys = sorted({v for rk in active for v in rk})
     bands: dict[tuple[float, float], list] = {}
-    cur = rem
+    cur = [(poly, min(pt[1] for pt in poly), max(pt[1] for pt in poly)) for poly in rem]
     rem_out: list = []
     for yi, ycut in enumerate(ys):
         below, above = [], []
-        for poly in cur:
-            p_ab, p_bl = _clip_halfplane(poly, 0.0, 1.0, -ycut)
-            if p_bl:
-                below.append(p_bl)
-            if p_ab:
-                above.append(p_ab)
+        for poly, py0, py1 in cur:
+            if py0 >= ycut - 1e-9:
+                above.append((poly, py0, py1))
+            elif py1 <= ycut + 1e-9:
+                below.append(poly)
+            else:
+                p_ab, p_bl = _clip_y(poly, ycut)
+                if p_bl:
+                    below.append(p_bl)
+                if p_ab:
+                    above.append((p_ab, ycut, py1))
         if yi == 0:
             rem_out.extend(below)
         else:
             bands[(ys[yi - 1], ycut)] = below
         cur = above
-    rem_out.extend(cur)
+        if not cur:
+            break
+    rem_out.extend(poly for poly, _, _ in cur)
     return bands, rem_out
 
 
@@ -1954,31 +2195,30 @@ def _cut_row_runs_prepared(
         if not rlist:
             rem_out.extend(bpolys)
             continue
-        bx0 = min(pt[0] for p in bpolys for pt in p)
-        bx1 = max(pt[0] for p in bpolys for pt in p)
+        cur = [(poly, min(pt[0] for pt in poly), max(pt[0] for pt in poly)) for poly in bpolys]
+        bx0 = min(item[1] for item in cur)
+        bx1 = max(item[2] for item in cur)
         for rx0, rx1, u, v, emit_here in rlist:
             if rx1 <= bx0 + 1e-9 or rx0 >= bx1 - 1e-9:
                 continue
             next_b = []
-            for poly in bpolys:
-                px0 = min(pt[0] for pt in poly)
-                px1 = max(pt[0] for pt in poly)
+            for poly, px0, px1 in cur:
                 if px1 <= rx0 + 1e-9 or px0 >= rx1 - 1e-9:
-                    next_b.append(poly)
+                    next_b.append((poly, px0, px1))
                     continue
-                r_part, l_part = _clip_halfplane(poly, 1.0, 0.0, -rx0)
+                r_part, l_part = _clip_x(poly, rx0)
                 if l_part:
-                    next_b.append(l_part)
+                    next_b.append((l_part, px0, rx0))
                 if r_part:
-                    in_part, rr_part = _clip_halfplane(r_part, -1.0, 0.0, rx1)
+                    rr_part, in_part = _clip_x(r_part, rx1)
                     if rr_part:
-                        next_b.append(rr_part)
+                        next_b.append((rr_part, rx1, px1))
                     if in_part and emit_here and abs(_poly_area(in_part)) > 1e-7:
                         out_pieces.append((in_part, (k, RPM, (u, v))))
-            bpolys = next_b
-            if not bpolys:
+            cur = next_b
+            if not cur:
                 break
-        rem_out.extend(bpolys)
+        rem_out.extend(poly for poly, _, _ in cur)
     return rem_out
 
 
@@ -2414,7 +2654,13 @@ def build_plan(dash, patches: list, redline: float) -> DigitalPlan | None:
                     near = [((palette[uniq[k][:2]] - palette[uniq[s_idx][:2]]) ** 2).sum() for k in order[:room]]
                     same = [order[int(np.argmin(near))]]
                 fold[s_idx] = int(same[0]) if same else -1
-        inverse = np.array([fold.get(int(k), int(k)) for k in inverse.ravel()])
+        if fold:
+            lut = np.arange(len(uniq), dtype=np.intp)
+            for k, v in fold.items():
+                lut[k] = v
+            inverse = lut[inverse.ravel()]
+        else:
+            inverse = inverse.ravel()
         sig_img = np.full(lit.shape, -1, np.int32)
         sig_img[lit] = inverse[: int(lit.sum())]
         edge_sig = inverse[int(lit.sum()) :]

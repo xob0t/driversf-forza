@@ -131,7 +131,11 @@ def robust_box(points, trim: float = 0.02) -> Box | None:
 
 def trimmed_box(points, trim: float = HULL_TRIM) -> Box | None:
     """Box leaving out `trim` of the points at each end per axis (stray vertices)."""
-    p = np.array(list(points), dtype=float).reshape(-1, 3)
+    p = (
+        np.asarray(points, dtype=float).reshape(-1, 3)
+        if isinstance(points, np.ndarray)
+        else np.array(list(points), dtype=float).reshape(-1, 3)
+    )
     if not len(p):
         return None
     lo, hi = np.percentile(p, (100 * trim, 100 * (1 - trim)), axis=0)

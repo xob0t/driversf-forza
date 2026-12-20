@@ -360,9 +360,10 @@ class Grid:
         if not diff_pos.any():
             return
         pts = self.points
+        is_arr = isinstance(ps, np.ndarray)
         for i in np.unique(rows[diff_pos]).tolist():
             c = int(out_c[i]) if out_c is not None else out_d.shape[1]
-            p = ps[i]
+            p = tuple(ps[i].tolist()) if is_arr else ps[i]
             ranked = sorted((math.dist(p, pts[int(n)]), int(n)) for n in out_i[i, :c].tolist())
             for col_j, (dv, nv) in enumerate(ranked):
                 out_d[i, col_j] = dv
@@ -484,7 +485,8 @@ class Grid:
         return slow_out, undec_out
 
     def _nearest_arrays_few(self, ps, k: int):
-        hits = [self.nearest(p, k) for p in ps]
+        is_arr = isinstance(ps, np.ndarray)
+        hits = [self.nearest(tuple(p) if is_arr else p, k) for p in (ps.tolist() if is_arr else ps)]
         lens = np.array([len(h) for h in hits], dtype=np.intp)
         total_h = int(lens.sum())
         if not total_h:
@@ -509,8 +511,9 @@ class Grid:
         out_d, out_i, out_c, out_slow = fast
         want = out_d.shape[1]
         if out_slow.any():
+            is_arr = isinstance(ps, np.ndarray)
             for i in np.flatnonzero(out_slow).tolist():
-                h = self.nearest(ps[i], k)
+                h = self.nearest(tuple(ps[i].tolist()) if is_arr else ps[i], k)
                 out_c[i] = len(h)
                 for col_j, (dv, nv) in enumerate(h):
                     out_d[i, col_j] = dv

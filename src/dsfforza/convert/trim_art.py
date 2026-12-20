@@ -422,7 +422,7 @@ def _ordered_views():
 
 
 _OCCLUDER_CACHE: dict = {}
-_OCCLUDER_CACHE_MAX = 4
+_OCCLUDER_CACHE_MAX = 8
 _OCC_TRI_CHUNK = 4096
 _OCC_MIX1 = (
     0x9E3779B97F4A7C15,
@@ -533,13 +533,13 @@ def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
     vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
     extreme = np.zeros(n_tris, dtype=bool)
     for vec in axis_vecs:
-        vp = _project_axis(verts, vcols, vec).reshape(n_tris, 3)
-        tmin = vp.min(axis=1)
-        tmax = vp.max(axis=1)
-        gmin = float(tmin.min())
-        gmax = float(tmax.max())
+        vp = _project_axis(verts, vcols, vec)
+        gmin = float(vp.min())
+        gmax = float(vp.max())
         tol = 1e-6 * max(1.0, abs(gmin), abs(gmax))
-        extreme |= (tmin <= gmin + tol) | (tmax >= gmax - tol)
+        hit_v = np.flatnonzero((vp <= gmin + tol) | (vp >= gmax - tol))
+        if len(hit_v):
+            extreme[hit_v // 3] = True
     ext_tris = occ_c[extreme] if extreme.any() else occ_c
     lo = [math.inf] * len(axis_vecs)
     hi = [-math.inf] * len(axis_vecs)
@@ -759,21 +759,12 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
         use_cached = False
         if occ_entry is not None:
-            hit = occ_entry["views"].get(vi)
-            if hit is not None:
-                occ_buf, x0, x1, y0, y1, w, h = hit
-                if ep_x0 >= x0 and ep_x1 <= x1 and ep_y0 >= y0 and ep_y1 <= y1:
-                    use_cached = True
-            else:
-                ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
-                (_di, _sd), (ri, sr), (ui, su) = view_ax
-                rx_min, rx_max = ax_minmax[ri]
-                uy_min, uy_max = ax_minmax[ui]
-                ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-                oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
-                if ep_x0 >= ox0 and ep_x1 <= ox1 and ep_y0 >= oy0 and ep_y1 <= oy1:
-                    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
-                    use_cached = True
+            cached = _try_cached_occ_view(
+                occ_entry, vi, view_ax, view_axes, axis_vecs, ep_x0, ep_x1, ep_y0, ep_y1, inv_px
+            )
+            if cached is not None:
+                occ_buf, x0, _x1, y0, _y1, w, h = cached
+                use_cached = True
         if use_cached:
             pp = probes[todo].reshape(-1, 3) @ basis_t
             px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
@@ -791,6 +782,75 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         visible = p_depth <= b + VIEW_SLACK
         seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
+
+
+def _try_cached_occ_view(
+    occ_entry,
+    vi: int,
+    view_ax,
+    view_axes,
+    axis_vecs,
+    ep_x0: float,
+    ep_x1: float,
+    ep_y0: float,
+    ep_y1: float,
+    inv_px: float,
+):
+    hit = occ_entry["views"].get(vi)
+    if hit is not None:
+        occ_buf, x0, x1, y0, y1, w, h = hit
+        if ep_x0 < x0 or ep_y0 < y0:
+            return None
+        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+    (_di, _sd), (ri, sr), (ui, su) = view_ax
+    rx_min, rx_max = ax_minmax[ri]
+    uy_min, uy_max = ax_minmax[ui]
+    ox0 = rx_min if sr > 0.0 else -rx_max
+    oy0 = uy_min if su > 0.0 else -uy_max
+    if ep_x0 < ox0 or ep_y0 < oy0:
+        return None
+    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+    return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+
+
+def _pad_occ_view_for_extra(
+    occ_buf, x0: float, x1: float, y0: float, y1: float, w: int, h: int, ep_x1: float, ep_y1: float, inv_px: float
+):
+    import numpy as np
+
+    if ep_x1 > x1 or ep_y1 > y1:
+        x1 = max(x1, ep_x1)
+        y1 = max(y1, ep_y1)
+        nw = int((x1 - x0) * inv_px) + 1
+        nh = int((y1 - y0) * inv_px) + 1
+        padded = np.full((nh, nw), np.inf)
+        padded[:h, :w] = occ_buf
+        return padded, x0, x1, y0, y1, nw, nh
+    return occ_buf, x0, x1, y0, y1, w, h
+
+
+def _try_cached_occ_view_with_extra(
+    occ_entry, vi: int, view_axes, axis_vecs, inv_px: float, ep_x0: float, ep_x1: float, ep_y0: float, ep_y1: float
+):
+    if occ_entry is None:
+        return None
+    cached_view = occ_entry["views"].get(vi)
+    if cached_view is not None:
+        occ_buf, x0, x1, y0, y1, w, h = cached_view
+        if ep_x0 >= x0 and ep_y0 >= y0:
+            return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+        return None
+    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+    (_di, _sd), (ri, sr), (ui, su) = view_axes[vi]
+    rx_min, rx_max = ax_minmax[ri]
+    uy_min, uy_max = ax_minmax[ui]
+    ox0 = rx_min if sr > 0.0 else -rx_max
+    oy0 = uy_min if su > 0.0 else -uy_max
+    if ep_x0 >= ox0 and ep_y0 >= oy0:
+        occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+    return None
 
 
 def _is_dynamic_section(name: str) -> bool:

@@ -163,9 +163,24 @@ def exhaust_sections(body) -> list:
     return [s for s in body if SECTION.match(s.name)]
 
 
+def _place_pool(pool, place) -> np.ndarray:
+    from dsfforza.formats import carbin
+
+    pos = carbin.pool_arrays(pool)[0]
+    if not len(pos):
+        return pos
+    fn = getattr(place, "points_array", None)
+    if fn is not None:
+        return fn(pos)
+    return np.asarray([place.point(p) for p in pos.tolist()], dtype=np.float64)
+
+
 def _triangles(sections, place) -> np.ndarray:
     """(n, 3, 3) triangles of the sections at each one's finest LOD, DSF space."""
-    tris = []
+    from dsfforza.formats import carbin
+
+    chunks = []
+    placed_cache: dict[int, np.ndarray] = {}
     for section in sections:
         lods = {sub.lod for sub in section.subsections}
         if not lods:
@@ -174,15 +189,27 @@ def _triangles(sections, place) -> np.ndarray:
         for sub in section.subsections:
             if sub.lod != use:
                 continue
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
             pool = section.vertices_for(sub)
-            tris.extend(tuple(place.point(pool[i].position) for i in tri) for tri in sub.triangles())
-    return np.asarray(tris, dtype=float).reshape(-1, 3, 3)
+            pid = id(pool)
+            placed = placed_cache.get(pid)
+            if placed is None:
+                placed = _place_pool(pool, place)
+                placed_cache[pid] = placed
+            chunks.append(placed[t_arr])
+    if not chunks:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    return np.concatenate(chunks, axis=0)
 
 
 def _welded(tris: np.ndarray) -> np.ndarray:
     """(n, 3) vertex ids, vertices within WELD of each other sharing one."""
-    keys = np.round(tris.reshape(-1, 3) / WELD).astype(np.int64)
-    _, vid = np.unique(keys, axis=0, return_inverse=True)
+    keys = np.ascontiguousarray(np.round(tris.reshape(-1, 3) / WELD).astype(np.int64))
+    if not len(keys):
+        return np.empty((0, 3), dtype=np.intp)
+    _, vid = np.unique(keys.view(np.dtype((np.void, keys.dtype.itemsize * 3))).ravel(), return_inverse=True)
     return vid.reshape(-1, 3)
 
 
@@ -280,10 +307,12 @@ def find_tips(body, place) -> list[Tip]:
 
 
 def _section_triangles(section, sub, place) -> np.ndarray:
-    pool = section.vertices_for(sub)
-    return np.asarray([[place.point(pool[i].position) for i in tri] for tri in sub.triangles()], dtype=float).reshape(
-        -1, 3, 3
-    )
+    from dsfforza.formats import carbin
+
+    t_arr = carbin.sub_tri_array(sub)
+    if not len(t_arr):
+        return np.empty((0, 3, 3), dtype=np.float64)
+    return _place_pool(section.vertices_for(sub), place)[t_arr]
 
 
 def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float, top: float) -> bool:

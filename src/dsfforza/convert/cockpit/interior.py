@@ -35,6 +35,7 @@ from dsfforza.convert.cockpit.visibility import (
     shell_closes,
     visible_triangles,
 )
+from dsfforza.formats import carbin
 from dsfforza.formats.vehicle_spool import STATIC_READ_BUFFER, read_size
 
 # --- the interior entry ---------------------------------------------------------------
@@ -563,9 +564,9 @@ def convert_interior(
         # head-movement volume around it.
         e = cf.camera or cf.eye
         eyes = [_add(e, o) for o in cull_offsets(vo3d_data)] + ([cf.eye] if cf.camera else [])
-        before = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
+        before = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         sections = cull_sections(sections, visible_triangles(sections, eyes, opts.cull_resolution))
-        after = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
+        after = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
 
