@@ -338,19 +338,19 @@ def source_make(source, media: str, cache: Path | None = None, isos: list[Path] 
     return (info.get(media_l) or {}).get("make") or None
 
 
-_PACK_UI_CACHE: dict[tuple[tuple[str, int, int], ...], PackUI] = {}
-_PACK_UI_CACHE_FORMAT = 1
+_PACK_UI_CACHE: dict[tuple[str, tuple[tuple[str, int, int, int, int], ...]], PackUI] = {}
+_PACK_UI_CACHE_FORMAT = 2
 
 
-def _pack_ui_key(packs: list) -> tuple[tuple[str, int, int], ...] | None:
-    items: list[tuple[str, int, int]] = []
+def _pack_ui_key(packs: list) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    items: list[tuple[str, int, int, int, int]] = []
     for p in packs:
         try:
-            path = Path(p.path)
+            path = Path(p.path).resolve()
             st = path.stat()
         except (AttributeError, OSError):
             return None
-        items.append((os.path.normcase(str(path.resolve())), st.st_size, st.st_mtime_ns))
+        items.append((os.path.normcase(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
     return tuple(items)
 
 
@@ -358,6 +358,47 @@ def _pack_ui_disk_path() -> Path | None:
     env_cache = os.environ.get("DSFFORZA_CACHE_DIR")
     base = Path(env_cache) if env_cache and env_cache.strip() else (REPO / "out" / "cache")
     return base / "fm4" / "pack-ui.json"
+
+
+def _load_pack_ui_disk(
+    disk_path: Path, key: tuple[tuple[str, int, int, int, int], ...]
+) -> tuple[dict[str, tuple[Path, str, str]], dict[str, str]] | None:
+    """Validate and decode the persisted PackUI disk cache; returns None on any schema mismatch."""
+    raw = _fs.read_json(disk_path)
+    if not isinstance(raw, dict) or raw.get("format") != _PACK_UI_CACHE_FORMAT:
+        return None
+    raw_key = raw.get("key")
+    if not isinstance(raw_key, list) or len(raw_key) != len(key):
+        return None
+    for got, exp in zip(raw_key, key, strict=True):
+        if (
+            not isinstance(got, list)
+            or len(got) != 5
+            or not isinstance(got[0], str)
+            or any(type(got[i]) is not int for i in range(1, 5))
+            or tuple(got) != exp
+        ):
+            return None
+    files_raw = raw.get("files")
+    keys_raw = raw.get("keys")
+    if not isinstance(files_raw, dict) or not isinstance(keys_raw, dict):
+        return None
+    files: dict[str, tuple[Path, str, str]] = {}
+    for k, v in files_raw.items():
+        if (
+            not isinstance(k, str)
+            or not isinstance(v, list)
+            or len(v) != 3
+            or not all(isinstance(part, str) and part for part in v)
+        ):
+            return None
+        files[k] = (Path(v[0]), v[1], v[2])
+    keys: dict[str, str] = {}
+    for k, v in keys_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None
+        keys[k] = v
+    return files, keys
 
 
 class PackUI:
@@ -369,43 +410,35 @@ class PackUI:
 
     @classmethod
     def cached(cls, packs: list) -> PackUI:
-        """Return a cached `PackUI` (memory + disk cache keyed by pack path/size/mtime)."""
+        """Return a cached `PackUI` (memory + disk cache keyed by cache root and pack identity)."""
         key = _pack_ui_key(packs)
         if key is None:
             return cls(packs)
-        hit = _PACK_UI_CACHE.get(key)
+        disk_path = _pack_ui_disk_path()
+        cache_ns = os.path.normcase(str(disk_path.resolve())) if disk_path is not None else ""
+        mem_key = (cache_ns, key)
+        hit = _PACK_UI_CACHE.get(mem_key)
         if hit is not None:
             return hit
-        disk_path = _pack_ui_disk_path()
         if disk_path is not None and disk_path.is_file():
-            raw = _fs.read_json(disk_path)
-            if isinstance(raw, dict) and raw.get("format") == _PACK_UI_CACHE_FORMAT:
-                raw_key = raw.get("key")
-                if isinstance(raw_key, list) and [tuple(x) for x in raw_key] == list(key):
-                    files_raw = raw.get("files")
-                    keys_raw = raw.get("keys")
-                    if isinstance(files_raw, dict) and isinstance(keys_raw, dict):
-                        inst = cls.__new__(cls)
-                        inst.files = {
-                            k: (Path(v[0]), str(v[1]), str(v[2]))
-                            for k, v in files_raw.items()
-                            if isinstance(v, list) and len(v) == 3
-                        }
-                        inst.keys = {str(k): str(v) for k, v in keys_raw.items()}
-                        if len(_PACK_UI_CACHE) >= 4:
-                            _PACK_UI_CACHE.clear()
-                        _PACK_UI_CACHE[key] = inst
-                        return inst
+            loaded = _load_pack_ui_disk(disk_path, key)
+            if loaded is not None:
+                inst = cls.__new__(cls)
+                inst.files, inst.keys = loaded
+                if len(_PACK_UI_CACHE) >= 4:
+                    _PACK_UI_CACHE.clear()
+                _PACK_UI_CACHE[mem_key] = inst
+                return inst
         inst = cls(packs)
         if len(_PACK_UI_CACHE) >= 4:
             _PACK_UI_CACHE.clear()
-        _PACK_UI_CACHE[key] = inst
+        _PACK_UI_CACHE[mem_key] = inst
         if disk_path is not None:
             try:
                 payload = {
                     "format": _PACK_UI_CACHE_FORMAT,
                     "key": [list(x) for x in key],
-                    "files": {k: [str(v[0]), v[1], v[2]] for k, v in inst.files.items()},
+                    "files": {k: [str(v[0].resolve()), v[1], v[2]] for k, v in inst.files.items()},
                     "keys": inst.keys,
                 }
                 _fs.write_atomic(disk_path, json.dumps(payload, sort_keys=True), keep_if_locked=True)

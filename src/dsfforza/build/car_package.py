@@ -128,6 +128,8 @@ def _read_vo3d_id_fast(mv: memoryview, vehc_off: int, vehc_size: int) -> int | N
                 if csize >= ID_FIELDS["VO3D"] + 4 and v_off + 4 <= n_end:
                     return struct.unpack_from("<I", mv, v_off)[0]
                 return None
+        # Match reference car_id(): only inspect the first NONR container.
+        return None
     return None
 
 
@@ -196,9 +198,12 @@ def _make_bytes_fast(
         if old_id is None:
             return None
         all_parts = [*specs, (b"VSCT", 0, 0, 4, 0, b"", len(vsct))]
+        version = vehicle_spool.root_version(peak)
         total, dst_offsets = _layout_raw_parts(all_parts)
+        if total > 0xFFFFFFFF or any(off > 0xFFFFFFFF for off in dst_offsets):
+            return None
         buf = bytearray(total)
-        HEADER.pack_into(buf, 0, MAGIC, total, len(all_parts), vehicle_spool.root_version(peak))
+        HEADER.pack_into(buf, 0, MAGIC, total, len(all_parts), version)
         out_mv = memoryview(buf)
         try:
             cur_pos = HEADER.size + ENTRY.size * len(all_parts)

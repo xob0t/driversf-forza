@@ -683,7 +683,7 @@ def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -
             uids = car_manager.sp_uids(car_sp)
             return manifest, car_sp, images, uids
 
-        with manager.batch():
+        with manager.batch(atomic=True):
             if n_pkgs > 1:
                 workers = min(8, os.cpu_count() or 8, n_pkgs)
                 window = workers * 2

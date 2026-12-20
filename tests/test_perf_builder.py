@@ -1034,8 +1034,424 @@ class TestPackagingOptimizations(unittest.TestCase):
             # Truncated/non-CHNK buffers return None / parse_error safely without raising.
             for bad in (b"", b"CHNK", b"NOPE" + b"\0" * 64, sp[:24]):
                 self.assertIsNone(car_manager._bytes_defined_uids(bad))
-                self.assertEqual(list(dsfcar._iter_raw_chnk_entries(memoryview(bad), 0, len(bad))), [])
+                self.assertIsNone(dsfcar._parse_raw_chnk(memoryview(bad), 0, len(bad)))
                 self.assertIsNotNone(dsfcar.inspect_car_sp(bad).parse_error)
+
+    def test_batch_rollback_on_mid_batch_error_nested_duplicate_mixed_and_partial_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            (game / "plugins").mkdir(parents=True)
+            (game / "plugins" / "dsfcars.asi").write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0"
+            )
+            m = car_manager.Manager(game, log=lambda *_: None)
+
+            def mk_m(key: str, ver: int) -> dict:
+                return {
+                    "format": dsfcar.FORMAT,
+                    "format_version": dsfcar.FORMAT_VERSION,
+                    "key": key,
+                    "version": ver,
+                    "car": {"file": "car.sp", "sha256": f"{ver:064x}", "model_id": 1, "host": 205},
+                    "names": {
+                        "display": f"Car {key} v{ver}",
+                        "make": "TEST",
+                        "model": key,
+                        "family": None,
+                        "year": 2010,
+                        "maker_group": "TEST",
+                    },
+                    "garage": {},
+                    "images": {},
+                    "requires": ["archive.packages", "archive.ids"],
+                }
+
+            # Seed initial car A (v1) and car B (v1).
+            with mock.patch.object(m, "generate_gui"), mock.patch.object(m, "write_traffic"), m.batch():
+                m._install_loaded(mk_m("forza.fh1.A_01", 1), b"a-v1", {}, uids=frozenset({b"11111111"}))
+                m._install_loaded(mk_m("forza.fh1.B_01", 1), b"b-v1", {}, uids=frozenset({b"22222222"}))
+
+            orig_state_bytes = (m.cars_dir / car_manager.STATE).read_bytes()
+            orig_list_bytes = (m.cars_dir / car_manager.LIST).read_bytes()
+            orig_lua_bytes = (m.game / car_manager.LUA).read_bytes()
+
+            # 1. Mid-batch failure after duplicate upgrade + disable + remove + new install rolls EVERYTHING back.
+            with (
+                mock.patch.object(m, "generate_gui") as m_gui,
+                mock.patch.object(m, "write_traffic") as m_traf,
+                self.assertRaises(SystemExit),
+                m.batch(atomic=True),
+            ):
+                m._install_loaded(mk_m("forza.fh1.A_01", 2), b"a-v2", {}, uids=frozenset({b"11111112"}))
+                m._install_loaded(mk_m("forza.fh1.A_01", 3), b"a-v3", {}, uids=frozenset({b"11111113"}))
+                m.set_enabled("forza.fh1.A_01", enabled=False)
+                m.remove("forza.fh1.B_01")
+                m._install_loaded(mk_m("forza.fh1.C_01", 1), b"c-v1", {}, uids=frozenset({b"33333333"}))
+                raise SystemExit("second package failed")
+
+            self.assertEqual(m_gui.call_count, 0)
+            self.assertEqual(m_traf.call_count, 0)
+            self.assertFalse(m._dirty)
+            self.assertEqual((m.cars_dir / "forza.fh1.A_01" / dsfcar.CAR).read_bytes(), b"a-v1")
+            self.assertEqual((m.cars_dir / "forza.fh1.B_01" / dsfcar.CAR).read_bytes(), b"b-v1")
+            self.assertFalse((m.cars_dir / "forza.fh1.C_01").exists())
+            self.assertEqual((m.cars_dir / car_manager.STATE).read_bytes(), orig_state_bytes)
+            self.assertEqual((m.cars_dir / car_manager.LIST).read_bytes(), orig_list_bytes)
+            self.assertEqual((m.game / car_manager.LUA).read_bytes(), orig_lua_bytes)
+            fresh = car_manager.Manager(game, log=lambda *_: None)
+            self.assertEqual(sorted(fresh.state["cars"]), ["forza.fh1.A_01", "forza.fh1.B_01"])
+            self.assertTrue(fresh.state["cars"]["forza.fh1.A_01"]["enabled"])
+            self.assertEqual(fresh.state["cars"]["forza.fh1.A_01"]["version"], 1)
+            self.assertNotIn("forza.fh1.C_01", fresh.state["ids"])
+
+            # 2. Nested batch savepoint: caught inner exception rolls back inner only; outer commits cleanly.
+            with mock.patch.object(m, "generate_gui"), mock.patch.object(m, "write_traffic"), m.batch(atomic=True):
+                m._install_loaded(mk_m("forza.fh1.D_01", 1), b"d-v1", {}, uids=frozenset({b"44444444"}))
+                with self.assertRaises(RuntimeError), m.batch():
+                    m._install_loaded(mk_m("forza.fh1.E_01", 1), b"e-v1", {}, uids=frozenset({b"55555555"}))
+                    raise RuntimeError("inner fail")
+            self.assertTrue((m.cars_dir / "forza.fh1.D_01" / dsfcar.CAR).is_file())
+            self.assertFalse((m.cars_dir / "forza.fh1.E_01").exists())
+            self.assertNotIn("forza.fh1.E_01", m.state["ids"])
+
+    def test_batch_partial_save_failure_restores_all_three_state_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            (game / "plugins").mkdir(parents=True)
+            (game / "plugins" / "dsfcars.asi").write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0"
+            )
+            m = car_manager.Manager(game, log=lambda *_: None)
+
+            def mk_m(key: str, ver: int) -> dict:
+                return {
+                    "format": dsfcar.FORMAT,
+                    "format_version": dsfcar.FORMAT_VERSION,
+                    "key": key,
+                    "version": ver,
+                    "car": {"file": "car.sp", "sha256": f"{ver:064x}", "model_id": 1, "host": 205},
+                    "names": {
+                        "display": f"Car {key} v{ver}",
+                        "make": "TEST",
+                        "model": key,
+                        "family": None,
+                        "year": 2010,
+                        "maker_group": "TEST",
+                    },
+                    "garage": {},
+                    "images": {},
+                    "requires": ["archive.packages", "archive.ids"],
+                }
+
+            with mock.patch.object(m, "generate_gui"), mock.patch.object(m, "write_traffic"), m.batch():
+                m._install_loaded(mk_m("forza.fh1.A_01", 1), b"a-v1", {}, uids=frozenset({b"11111111"}))
+
+            pre_state = (m.cars_dir / car_manager.STATE).read_bytes()
+            pre_list = (m.cars_dir / car_manager.LIST).read_bytes()
+            pre_lua = (m.game / car_manager.LUA).read_bytes()
+            real_write = car_manager._write_text
+            for fail_name in (car_manager.LIST, "packages.lua"):
+
+                def fail_on(path: Path, text: str, _target: str = fail_name) -> None:
+                    if path.name == _target:
+                        raise OSError(f"write failed: {_target}")
+                    real_write(path, text)
+
+                with (
+                    mock.patch.object(car_manager, "_write_text", side_effect=fail_on),
+                    mock.patch.object(m, "generate_gui"),
+                    mock.patch.object(m, "write_traffic"),
+                    self.assertRaises(OSError),
+                    m.batch(),
+                ):
+                    m._install_loaded(mk_m("forza.fh1.F_01", 1), b"f-v1", {}, uids=frozenset({b"66666666"}))
+
+                self.assertFalse(m._dirty)
+                self.assertFalse((m.cars_dir / "forza.fh1.F_01").exists())
+                self.assertEqual((m.cars_dir / car_manager.STATE).read_bytes(), pre_state)
+                self.assertEqual((m.cars_dir / car_manager.LIST).read_bytes(), pre_list)
+                self.assertEqual((m.game / car_manager.LUA).read_bytes(), pre_lua)
+                fresh2 = car_manager.Manager(game, log=lambda *_: None)
+                self.assertNotIn("forza.fh1.F_01", fresh2.state["cars"])
+                self.assertNotIn("forza.fh1.F_01", fresh2.state["ids"])
+
+    def test_install_car_packages_prefetch_error_rolls_back_atomically(self) -> None:
+        import zipfile
+
+        from tests.test_dsfcar import car_sp, dds, manifest, png
+
+        from dsfforza.build import install_ops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            (game / "plugins").mkdir(parents=True)
+            (game / "plugins" / "dsfcars.asi").write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0"
+            )
+            pkgs_dir = root / "pkgs"
+            pkgs_dir.mkdir()
+            sp1 = car_sp(root / "car1.sp", car=1, host=205)
+            m1 = manifest(key="forza.fh1.GOOD_01", version=1)
+            m1["car"].update(model_id=1, host=205)
+            p1 = dsfcar.write(
+                pkgs_dir / "forza.fh1.GOOD_01.dsfcar",
+                m1,
+                sp1,
+                {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(32, 32), dsfcar.PLATE: png(64, 24)},
+            )
+            # Second package passes requires_of() (valid car.json) but has corrupt car.sp so prefetch fails.
+            p2 = pkgs_dir / "forza.fh1.BAD_02.dsfcar"
+            m2 = manifest(key="forza.fh1.BAD_02", version=1)
+            with zipfile.ZipFile(p2, "w", zipfile.ZIP_STORED) as zf:
+                zf.writestr(dsfcar.MANIFEST, json.dumps(m2))
+                zf.writestr(dsfcar.CAR, b"not-a-valid-car-sp")
+
+            with (
+                mock.patch.object(car_manager.Manager, "require_gui_data"),
+                mock.patch.object(car_manager.Manager, "generate_gui") as m_gui,
+                mock.patch.object(car_manager.Manager, "write_traffic") as m_traf,
+                self.assertRaises(ValueError),
+            ):
+                install_ops._install_car_packages(game, [p1, p2], log=lambda *_: None)
+
+            self.assertEqual(m_gui.call_count, 0)
+            self.assertEqual(m_traf.call_count, 0)
+            self.assertFalse((game / car_manager.CARS_DIR / "forza.fh1.GOOD_01").exists())
+            fresh = car_manager.Manager(game, log=lambda *_: None)
+            self.assertEqual(fresh.state["cars"], {})
+            self.assertEqual(fresh.state["ids"], {})
+
+    def test_differential_malformed_and_compressed_maco_fallback(self) -> None:
+        from tests.test_car_package import leaf, node, vsct_record
+        from tests.test_dsfcar import vehc
+
+        from dsfforza.convert import dash_shader
+        from dsfforza.formats import chnk as chnk_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a valid car.sp with a MACO containing a MAHE UID and a MARH referencing dash_shader.UID.
+            uid_bytes = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
+            marh_payload = b"\0" * 16 + dash_shader.UID + b"\0" * 16
+            maco = node(
+                "MACO",
+                [
+                    leaf("MAHE", uid_bytes + b"\0" * 8, align=4),
+                    node("MARC", [leaf("MARH", marh_payload, align=4)], align=4),
+                ],
+                align=4,
+            )
+            v0 = vehc(1)
+            v0.children.append(node("MDXN", [node("DRSP", [maco], align=4)], align=4))
+            records = b"".join(vsct_record(205, b"host") for _ in range(3))
+            sp_path = Path(tmp) / "dash.sp"
+            with sp_path.open("wb") as f:
+                write_chunk(f, None, [v0, vehc(None), vehc(None), leaf("VSCT", records, align=4)])
+            base_sp = bytearray(sp_path.read_bytes())
+
+            # Find the MACO header offset and its DRSP entry offset.
+            root = chnk_mod.read_chunk(io.BytesIO(base_sp), 0)
+            mdxn = chnk_mod.find(root.entries[0].children, "MDXN")
+            drsp = chnk_mod.find(mdxn.children, "DRSP")
+            maco_entry = chnk_mod.find(drsp.children, "MACO")
+
+            # Variant A: normal; Variant B: MACO compressed flag set; Variant C: MACO declared size +1 past DRSP.
+            sp_comp = bytearray(base_sp)
+            _, _, _, maco_ver = chnk_mod.HEADER.unpack_from(sp_comp, maco_entry.offset)
+            struct.pack_into("<I", sp_comp, maco_entry.offset + 12, maco_ver | 0x80000000)
+
+            sp_over = bytearray(base_sp)
+            drsp_entry_pos = drsp.offset + chnk_mod.HEADER.size
+            tag, rel, ver, nlen, al, res, sz = chnk_mod.ENTRY.unpack_from(sp_over, drsp_entry_pos)
+            self.assertEqual(tag, b"MACO")
+            chnk_mod.ENTRY.pack_into(sp_over, drsp_entry_pos, tag, rel, ver, nlen, al, res, sz + 1)
+
+            for name, raw in (
+                ("normal", bytes(base_sp)),
+                ("compressed_maco", bytes(sp_comp)),
+                ("oversized_maco", bytes(sp_over)),
+            ):
+                info = dsfcar.inspect_car_sp(raw)
+                self.assertIn(dash_shader.UID, info.shader_uids, f"{name}: missing dash_shader.UID")
+                self.assertIn("archive.dash_shaders_v1", dsfcar.shader_requirements(raw, summary=info), name)
+                # Differential check against pure streaming _stream_defined_uids (bypassing _bytes_defined_uids).
+                got_uids = car_manager.sp_uids(raw)
+                with mock.patch.object(car_manager, "_bytes_defined_uids", return_value=None):
+                    ref_uids = car_manager.sp_uids(raw)
+                self.assertEqual(got_uids, ref_uids, f"{name}: UID mismatch vs reference reader")
+                self.assertIn(uid_bytes, got_uids, f"{name}: missing MAHE UID")
+
+    def test_make_bytes_fast_validates_spool_before_alloc_and_checks_first_nonr(self) -> None:
+        from tests.test_car_package import leaf, node, vehc
+
+        from dsfforza.build import car_package
+        from dsfforza.formats import chnk as chnk_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chunk, dsf = self._make_chunk_and_archive(root, car_id=7, host=205)
+            # 1. align_log2=31 must raise ValueError from vehicle_spool.root_version BEFORE allocating gigabytes.
+            bad_align = bytearray(chunk.read_bytes())
+            tag, off, ver, nlen, _al, res, sz = chnk_mod.ENTRY.unpack_from(bad_align, chnk_mod.HEADER.size)
+            chnk_mod.ENTRY.pack_into(bad_align, chnk_mod.HEADER.size, tag, off, ver, nlen, 31, res, sz)
+            bad_path = root / "huge_align.chnk"
+            bad_path.write_bytes(bytes(bad_align))
+            with self.assertRaises(ValueError):
+                car_package.make_bytes(bad_path, None, 205, dsf)
+
+            # 2. First NONR lacking VO3D followed by a second NONR with VO3D must fail (matching reference car_id).
+            v0 = node(
+                "VEHC",
+                [
+                    node("NONR", [leaf("MODL", b"\0" * 16)], align=4),
+                    node("NONR", [leaf("VO3D", struct.pack("<I4sII", 9, b"VO3D", 1, 0))], align=4),
+                ],
+            )
+            dup_nonr = root / "dup_nonr.chnk"
+            with dup_nonr.open("wb") as f:
+                write_chunk(f, None, [v0, vehc(None), vehc(None)])
+            with self.assertRaises((StopIteration, ValueError)):
+                car_package.make_bytes(dup_nonr, None, 205, dsf)
+
+    def test_corrupt_pack_ui_and_plugin_identity_cache_invalidation(self) -> None:
+        from tests.test_dlc import _assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Corrupt PackUI disk caches must never raise TypeError or drop entries; cache namespace isolated.
+            assets = _assets(root / "assets")
+            packs = forza_roster.unique_packages(forza_roster.dlc_packages(assets))
+            cache1 = root / "c1"
+            cache2 = root / "c2"
+            fm4_dlc._PACK_UI_CACHE.clear()
+            for bad_payload in (
+                {"format": fm4_dlc._PACK_UI_CACHE_FORMAT, "key": [None], "files": {}, "keys": {}},
+                {
+                    "format": fm4_dlc._PACK_UI_CACHE_FORMAT,
+                    "key": [list(x) for x in fm4_dlc._pack_ui_key(packs)],
+                    "files": {"bad": [None, "a", "b"]},
+                    "keys": {},
+                },
+            ):
+                p = cache1 / "fm4" / "pack-ui.json"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(bad_payload), encoding="utf-8")
+                fm4_dlc._PACK_UI_CACHE.clear()
+                with mock.patch.dict(os.environ, {"DSFFORZA_CACHE_DIR": str(cache1)}):
+                    ui = fm4_dlc.PackUI.cached(packs)
+                    self.assertIsInstance(ui.files, dict)
+            with mock.patch.dict(os.environ, {"DSFFORZA_CACHE_DIR": str(cache2)}):
+                fm4_dlc.PackUI.cached(packs)
+                self.assertTrue((cache2 / "fm4" / "pack-ui.json").is_file())
+
+            # 2. plugin_capabilities invalidates when a different file replaces the plugin with same size & mtime.
+            p_old = root / "dsfcars.asi"
+            p_new = root / "dsfcars_replacement.asi"
+            b1 = b"DSFCARS-CAPABILITIES: archive.packages archive.ids\0"
+            b2 = b"DSFCARS-CAPABILITIES: archive.packages lua.pack123\0"
+            self.assertEqual(len(b1), len(b2))
+            p_old.write_bytes(b1)
+            st_old = p_old.stat()
+            self.assertEqual(car_manager.plugin_capabilities(p_old), {"archive.packages", "archive.ids"})
+            p_new.write_bytes(b2)
+            os.utime(p_new, ns=(st_old.st_atime_ns, st_old.st_mtime_ns))
+            p_new.replace(p_old)
+            os.utime(p_old, ns=(st_old.st_atime_ns, st_old.st_mtime_ns))
+            self.assertEqual(car_manager.plugin_capabilities(p_old), {"archive.packages", "lua.pack123"})
+
+    def test_reuse_rejects_same_size_same_mtime_tamper_and_locked_index(self) -> None:
+        from tests.test_dsfcar import dds
+
+        from dsfforza.build import car_package
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            (build / "work").mkdir(parents=True)
+            (build / "pack" / "pictures").mkdir(parents=True)
+            _chunk, dsf = self._make_chunk_and_archive(build / "work", car_id=1, host=205)
+            (build / "pack" / "pictures" / "dsfforza_test_car_10.dds").write_bytes(dds())
+            dng = {
+                "vanilla": str(dsf),
+                "cars": [
+                    {
+                        "media": "TEST_Car_10",
+                        "game": "FH1",
+                        "name": "Test Car (2010)",
+                        "year": 2010,
+                        "spool_id": 1,
+                        "host": 205,
+                        "sound": {"sound_host": 205},
+                        "handling": {"bars": {"Speed": 0.5, "Strength": 0.25, "Drift": 0.75}},
+                    }
+                ],
+            }
+            (build / "dngvehicles.json").write_text(json.dumps(dng), encoding="utf-8")
+
+            class FakeImage:
+                def __init__(self, w: int, h: int, px: bytearray) -> None:
+                    self.w, self.h, self.px = w, h, px
+
+            gui = mock.MagicMock()
+            gui.Image = FakeImage
+            gui.car_texts.return_value = {"TEST_Car_10": {"make": "TEST", "model": "CAR", "family": None, "year": 2010}}
+            gui.dsf_make.return_value = "TEST"
+            gui.logo_image.return_value = None
+            gui.maker_badge.return_value = FakeImage(32, 32, bytearray(32 * 32 * 4))
+            gui.badge_glyph.side_effect = lambda img: img
+            gui.picture_plate_keys.return_value = []
+            gui.nameplate.return_value = FakeImage(64, 24, bytearray(64 * 24 * 4))
+            gui.emblem_texture.return_value = dds()
+            gui.CARD_ATLAS_SIZE = (512, 256)
+            gui.PICTURE_SIZE = (512, 256)
+            gui.CELL = 99
+            gui.BADGE_BOX = (98, 56)
+            gui.TEXT_BADGE_H = 56
+
+            out1 = root / "r1" / "packages"
+            idx1 = root / "r1" / "pack" / dsfcar.PACKAGE_INDEX
+            out2 = root / "r2" / "packages"
+            with mock.patch.object(dsfcar, "_gui", return_value=gui):
+                [p1] = dsfcar.pack(
+                    build,
+                    ["TEST_Car_10"],
+                    out1,
+                    version=1,
+                    builder="release v0.5.0",
+                    reuse_index_path=idx1,
+                    log=lambda *_: None,
+                )
+                st = p1.stat()
+                orig_bytes = p1.read_bytes()
+                tampered = bytearray(orig_bytes)
+                tampered[-1] ^= 0xFF
+                p1.write_bytes(bytes(tampered))
+                os.utime(p1, ns=(st.st_atime_ns, st.st_mtime_ns))
+                with mock.patch.object(car_package, "make_bytes", wraps=car_package.make_bytes) as m_make:
+                    [p2] = dsfcar.pack(
+                        build,
+                        ["TEST_Car_10"],
+                        out2,
+                        version=1,
+                        builder="release v0.5.0",
+                        reuse_dirs=[out1],
+                        log=lambda *_: None,
+                    )
+                    self.assertEqual(m_make.call_count, 1)
+                self.assertEqual(p2.read_bytes(), orig_bytes)
+
+            timings: dict = {}
+            args = mock.MagicMock()
+            real_unlink = Path.unlink
+
+            def locked_unlink(self_path: Path, *a, **kw) -> None:
+                if self_path.name == dsfcar.PACKAGE_INDEX + ".new":
+                    raise PermissionError("locked index")
+                return real_unlink(self_path, *a, **kw)
+
+            with mock.patch.object(Path, "unlink", locked_unlink):
+                port_batch.write_packages(args, build, dng["cars"], timings, None, builder="release v0.5.0")
+            self.assertIn("PermissionError", timings.get("packages_error", ""))
 
 
 if __name__ == "__main__":

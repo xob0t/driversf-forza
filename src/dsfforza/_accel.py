@@ -1031,7 +1031,21 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         _C_I32,
     ),
     "dsff_plate_coverage": (
-        [_C_DBL_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_DBL, _C_DBL, _C_DBL, _C_I64_P, _C_I64_P],
+        [
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I64_P,
+            _C_I64_P,
+            _C_I32_P,
+            _C_I32,
+            _C_I32_P,
+        ],
         _C_I32,
     ),
     "dsff_exposed_ray_visibility": (
@@ -4137,32 +4151,63 @@ def plate_coverage(
     stroke: float,
     outline: float,
     reach: float,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Exact nameplate stroke coverage rasterizer matching `gui_assets._plate_coverage`."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Exact nameplate stroke coverage rasterizer matching `gui_assets._plate_coverage`.
+
+    Returns `(core_out, edge_out, unsure_coords)` where `unsure_coords` is an `(m, 4)` int32 array
+    of `(px, py, sx, sy)` samples near the `stroke` / `stroke + outline` boundaries for exact
+    Python `math.hypot` resolution; returns `None` if unavailable or inputs are out of range."""
     lib = load()
-    if lib is None or width < 0 or height < 0 or ss <= 0:
+    if lib is None:
         return None
-    seg_c = np.ascontiguousarray(segs, dtype=np.float64).reshape(-1, 4)
-    n_segs = len(seg_c)
-    if n_segs > 0x7FFFFFFF:
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or isinstance(ss, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or not isinstance(ss, int)
+        or not (0 <= width <= 0x7FFFFFFF and 0 <= height <= 0x7FFFFFFF and 1 <= ss <= 0x7FFFFFFF)
+    ):
         return None
+    if width * height > 0x0FFFFFFF:
+        return None
+    arr = np.asarray(segs)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        return None
+    n_segs = int(arr.shape[0])
+    if n_segs > 0x0FFFFFFF:
+        return None
+    seg_c = np.ascontiguousarray(arr, dtype=np.float64)
+    if width == 0 or height == 0:
+        return (
+            np.zeros((height, width), dtype=np.int64),
+            np.zeros((height, width), dtype=np.int64),
+            np.empty((0, 4), dtype=np.int32),
+        )
     core_out = np.empty((height, width), dtype=np.int64)
     edge_out = np.empty((height, width), dtype=np.int64)
-    if width == 0 or height == 0:
-        return core_out, edge_out
+    unsure_cap = 4096
+    unsure_buf = np.empty((unsure_cap, 4), dtype=np.int32)
+    unsure_count = ctypes.c_int32(0)
     rc = lib.dsff_plate_coverage(
         seg_c.ctypes.data_as(_C_DBL_P) if n_segs else ctypes.cast(0, _C_DBL_P),
         n_segs,
-        int(width),
-        int(height),
-        int(ss),
+        width,
+        height,
+        ss,
         float(stroke),
         float(outline),
         float(reach),
         core_out.ctypes.data_as(_C_I64_P),
         edge_out.ctypes.data_as(_C_I64_P),
+        unsure_buf.ctypes.data_as(_C_I32_P),
+        unsure_cap,
+        ctypes.byref(unsure_count),
     )
-    return (core_out, edge_out) if rc == 0 else None
+    if rc != 0:
+        return None
+    return core_out, edge_out, unsure_buf[: unsure_count.value].copy()
 
 
 def exposed_ray_visibility(

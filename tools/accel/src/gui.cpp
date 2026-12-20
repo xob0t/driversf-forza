@@ -429,20 +429,14 @@ inline double seg_dist_sq(double fx, double fy, const PlateSeg& s) {
     return ex * ex + ey * ey;
 }
 
-inline double seg_dist_hypot(double fx, double fy, const PlateSeg& s) {
-    double t = 0.0;
-    if (s.len2 != 0.0) {
-        t = ((fx - s.ax) * s.dx + (fy - s.ay) * s.dy) / s.len2;
-        if (t < 0.0) t = 0.0;
-        else if (t > 1.0) t = 1.0;
-    }
-    return std::hypot(fx - (s.ax + t * s.dx), fy - (s.ay + t * s.dy));
-}
-
 }  // namespace
 
 // 4. Exact bit-for-bit replacement for gui_assets._plate_coverage.
 // `segs` is (n_segs, 4) float64 [ax, ay, bx, by]; writes (height, width) int64 counts.
+// Samples within the near-threshold band of `stroke` or `stroke + outline` are left uncounted
+// and recorded as (px, py, sx, sy) quads in `unsure_out` (up to `unsure_cap` entries) so the
+// caller resolves them with Python's exact `math.hypot` (guaranteeing 100% platform-independent
+// bit-exact parity at floating-point boundaries). Returns -3 if `unsure_cap` is exceeded.
 DSFF_API int32_t dsff_plate_coverage(
     const double* segs,
     int32_t n_segs,
@@ -453,41 +447,60 @@ DSFF_API int32_t dsff_plate_coverage(
     double outline,
     double reach,
     int64_t* core_out,
-    int64_t* edge_out
+    int64_t* edge_out,
+    int32_t* unsure_out,
+    int32_t unsure_cap,
+    int32_t* unsure_count_out
 ) {
-    if (width < 0 || height < 0 || n_segs < 0 || ss <= 0) return -2;
+    if (width < 0 || height < 0 || n_segs < 0 || ss <= 0 || unsure_cap < 0) return -2;
     if (!(std::isfinite(stroke) && std::isfinite(outline) && std::isfinite(reach))) return -2;
     if (stroke < 0.0 || outline < 0.0 || reach < 0.0) return -2;
+    if (!unsure_count_out) return -2;
+    *unsure_count_out = 0;
     if (width == 0 || height == 0) return 0;
-    if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > SIZE_MAX / sizeof(int64_t)) return -2;
-    if (!core_out || !edge_out || (n_segs > 0 && !segs)) return -2;
 
-    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t w_sz = static_cast<size_t>(width);
+    const size_t h_sz = static_cast<size_t>(height);
+    const size_t n_sz = static_cast<size_t>(n_segs);
+    const size_t ss_sz = static_cast<size_t>(ss);
+    const size_t cap_sz = static_cast<size_t>(unsure_cap);
+    if (w_sz > SIZE_MAX / h_sz) return -2;
+    const size_t npix = w_sz * h_sz;
+    if (npix > SIZE_MAX / sizeof(int64_t)) return -2;
+    if (n_sz > SIZE_MAX / sizeof(PlateSeg) || n_sz > SIZE_MAX / 4 || n_sz > SIZE_MAX / sizeof(int32_t)) return -2;
+    if (ss_sz > SIZE_MAX / sizeof(double)) return -2;
+    if (cap_sz > SIZE_MAX / (4 * sizeof(int32_t))) return -2;
+    if (!core_out || !edge_out || (n_segs > 0 && !segs) || (unsure_cap > 0 && !unsure_out)) return -2;
+
     std::memset(core_out, 0, npix * sizeof(int64_t));
     std::memset(edge_out, 0, npix * sizeof(int64_t));
     if (n_segs == 0) return 0;
 
-    PlateSeg* pseg = static_cast<PlateSeg*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(PlateSeg)));
-    int32_t* row_idx = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(int32_t)));
-    int32_t* tile_idx = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_segs) * sizeof(int32_t)));
-    double* offsets = static_cast<double*>(std::malloc(static_cast<size_t>(ss) * sizeof(double)));
-    if (!pseg || !row_idx || !tile_idx || !offsets) {
+    PlateSeg* pseg = static_cast<PlateSeg*>(std::malloc(n_sz * sizeof(PlateSeg)));
+    int32_t* row_idx = static_cast<int32_t*>(std::malloc(n_sz * sizeof(int32_t)));
+    int32_t* tile_idx = static_cast<int32_t*>(std::malloc(n_sz * sizeof(int32_t)));
+    int32_t* pix_idx = static_cast<int32_t*>(std::malloc(n_sz * sizeof(int32_t)));
+    double* offsets = static_cast<double*>(std::malloc(ss_sz * sizeof(double)));
+    if (!pseg || !row_idx || !tile_idx || !pix_idx || !offsets) {
         std::free(pseg);
         std::free(row_idx);
         std::free(tile_idx);
+        std::free(pix_idx);
         std::free(offsets);
         return -1;
     }
 
-    for (int32_t i = 0; i < n_segs; ++i) {
-        const double ax = segs[i * 4 + 0];
-        const double ay = segs[i * 4 + 1];
-        const double bx = segs[i * 4 + 2];
-        const double by = segs[i * 4 + 3];
+    for (size_t i = 0; i < n_sz; ++i) {
+        const size_t base = i * 4;
+        const double ax = segs[base + 0];
+        const double ay = segs[base + 1];
+        const double bx = segs[base + 2];
+        const double by = segs[base + 3];
         if (!(std::isfinite(ax) && std::isfinite(ay) && std::isfinite(bx) && std::isfinite(by))) {
             std::free(pseg);
             std::free(row_idx);
             std::free(tile_idx);
+            std::free(pix_idx);
             std::free(offsets);
             return -2;
         }
@@ -507,10 +520,11 @@ DSFF_API int32_t dsff_plate_coverage(
     }
     const double inv_ss = static_cast<double>(ss);
     for (int32_t s = 0; s < ss; ++s) {
-        offsets[s] = (static_cast<double>(s) + 0.5) / inv_ss;
+        offsets[static_cast<size_t>(s)] = (static_cast<double>(s) + 0.5) / inv_ss;
     }
 
     const double total = stroke + outline;
+    // Wide enough to catch every ULP / sqrt vs hypot rounding difference across libm/MSVC/WASM.
     const double eps = 1e-6;
     const double s_lo = std::max(0.0, stroke - eps);
     const double s_hi = stroke + eps;
@@ -523,19 +537,24 @@ DSFF_API int32_t dsff_plate_coverage(
 
     constexpr int32_t TILE_R = 8;
     constexpr int32_t TILE_C = 8;
+    int32_t unsure_n = 0;
+    int32_t status = 0;
 
-    for (int32_t r0 = 0; r0 < height; r0 += TILE_R) {
-        const int32_t r1 = std::min(height, r0 + TILE_R);
+    for (int32_t r0 = 0; r0 < height && status == 0; ) {
+        const int32_t r1 = (height - r0 > TILE_R) ? (r0 + TILE_R) : height;
         int32_t n_row = 0;
         for (int32_t i = 0; i < n_segs; ++i) {
             if (pseg[i].ylo <= static_cast<double>(r1) && pseg[i].yhi >= static_cast<double>(r0)) {
                 row_idx[n_row++] = i;
             }
         }
-        if (n_row == 0) continue;
+        if (n_row == 0) {
+            r0 = r1;
+            continue;
+        }
 
-        for (int32_t c0 = 0; c0 < width; c0 += TILE_C) {
-            const int32_t c1 = std::min(width, c0 + TILE_C);
+        for (int32_t c0 = 0; c0 < width && status == 0; ) {
+            const int32_t c1 = (width - c0 > TILE_C) ? (c0 + TILE_C) : width;
             int32_t n_tile = 0;
             for (int32_t ri = 0; ri < n_row; ++ri) {
                 const int32_t si = row_idx[ri];
@@ -543,37 +562,39 @@ DSFF_API int32_t dsff_plate_coverage(
                     tile_idx[n_tile++] = si;
                 }
             }
-            if (n_tile == 0) continue;
+            if (n_tile == 0) {
+                c0 = c1;
+                continue;
+            }
 
-            for (int32_t py = r0; py < r1; ++py) {
-                const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(width);
+            for (int32_t py = r0; py < r1 && status == 0; ++py) {
+                const size_t row_off = static_cast<size_t>(py) * w_sz;
                 const double pyd = static_cast<double>(py);
                 const double pyd1 = pyd + 1.0;
-                for (int32_t px = c0; px < c1; ++px) {
+                for (int32_t px = c0; px < c1 && status == 0; ++px) {
                     const double pxd = static_cast<double>(px);
                     const double pxd1 = pxd + 1.0;
-                    // Quick per-pixel AABB reject against all segments in this tile.
-                    bool any_near = false;
+                    // Exact match for Python's per-pixel `local` segment filter.
+                    int32_t n_pix = 0;
                     for (int32_t ti = 0; ti < n_tile; ++ti) {
-                        const PlateSeg& s = pseg[tile_idx[ti]];
+                        const int32_t si = tile_idx[ti];
+                        const PlateSeg& s = pseg[si];
                         if (s.ylo <= pyd1 && s.yhi >= pyd && s.xlo <= pxd1 && s.xhi >= pxd) {
-                            any_near = true;
-                            break;
+                            pix_idx[n_pix++] = si;
                         }
                     }
-                    if (!any_near) continue;
+                    if (n_pix == 0) continue;
 
                     int64_t cc = 0;
                     int64_t ec = 0;
-                    for (int32_t sy = 0; sy < ss; ++sy) {
-                        const double fy = pyd + offsets[sy];
+                    for (int32_t sy = 0; sy < ss && status == 0; ++sy) {
+                        const double fy = pyd + offsets[static_cast<size_t>(sy)];
                         for (int32_t sx = 0; sx < ss; ++sx) {
-                            const double fx = pxd + offsets[sx];
+                            const double fx = pxd + offsets[static_cast<size_t>(sx)];
                             double min_d2 = 1e300;
                             bool fast_core = false;
-                            for (int32_t ti = 0; ti < n_tile; ++ti) {
-                                const PlateSeg& s = pseg[tile_idx[ti]];
-                                if (fx < s.xlo || fx > s.xhi || fy < s.ylo || fy > s.yhi) continue;
+                            for (int32_t pi = 0; pi < n_pix; ++pi) {
+                                const PlateSeg& s = pseg[pix_idx[pi]];
                                 const double d2 = seg_dist_sq(fx, fy, s);
                                 if (d2 < min_d2) {
                                     min_d2 = d2;
@@ -590,19 +611,16 @@ DSFF_API int32_t dsff_plate_coverage(
                             } else if (min_d2 > s_hi2 && min_d2 < t_lo2) {
                                 ++ec;
                             } else {
-                                // Near either threshold: compute exact std::hypot matching _segment_distance.
-                                double exact = 1e300;
-                                for (int32_t ti = 0; ti < n_tile; ++ti) {
-                                    const PlateSeg& s = pseg[tile_idx[ti]];
-                                    if (fx < s.xlo || fx > s.xhi || fy < s.ylo || fy > s.yhi) continue;
-                                    const double d = seg_dist_hypot(fx, fy, s);
-                                    if (d < exact) exact = d;
+                                if (unsure_n >= unsure_cap) {
+                                    status = -3;
+                                    break;
                                 }
-                                if (exact <= stroke) {
-                                    ++cc;
-                                } else if (exact <= total) {
-                                    ++ec;
-                                }
+                                const size_t uoff = static_cast<size_t>(unsure_n) * 4;
+                                unsure_out[uoff + 0] = px;
+                                unsure_out[uoff + 1] = py;
+                                unsure_out[uoff + 2] = sx;
+                                unsure_out[uoff + 3] = sy;
+                                ++unsure_n;
                             }
                         }
                     }
@@ -610,12 +628,16 @@ DSFF_API int32_t dsff_plate_coverage(
                     edge_out[row_off + static_cast<size_t>(px)] = ec;
                 }
             }
+            c0 = c1;
         }
+        r0 = r1;
     }
 
+    *unsure_count_out = unsure_n;
     std::free(pseg);
     std::free(row_idx);
     std::free(tile_idx);
+    std::free(pix_idx);
     std::free(offsets);
-    return 0;
+    return status;
 }

@@ -39,6 +39,7 @@ that part as the host's (picture) or the game's own for the maker or model.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -194,49 +195,70 @@ class CarSpSummary:
     needs_rear_hubs: bool
 
 
-def _iter_raw_chnk_entries(mv: memoryview, base: int, limit: int):
-    """Yield `(tag_bytes, abs_off, size)` for direct children of an uncompressed CHNK at `base`."""
+def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
+    """Return `[(tag_bytes, abs_off, size), ...]` for an uncompressed CHNK at `[base, limit)`,
+    or `None` if compressed, malformed, or any child extends past `limit`."""
     if base < 0 or base + HEADER.size > limit:
-        return
+        return None
     magic, _, count, raw_ver = HEADER.unpack_from(mv, base)
     if magic != b"CHNK" or (raw_ver & 0x80000000):
-        return
+        return None
     table_end = base + HEADER.size + count * ENTRY.size
     if table_end > limit:
-        return
+        return None
+    out: list[tuple[bytes, int, int]] = []
     pos = base + HEADER.size
     for _ in range(count):
         tag_b, rel_off, _ver, _nlen, _al, _res, size = ENTRY.unpack_from(mv, pos)
         pos += ENTRY.size
         abs_off = base + rel_off
-        if abs_off >= base and size >= 0 and abs_off + size <= limit:
-            yield tag_b, abs_off, size
+        if abs_off < base or abs_off + size > limit:
+            return None
+        out.append((tag_b, abs_off, size))
+    return out
 
 
-def _scan_maco_shader_uids_mv(mv: memoryview, maco_off: int, maco_end: int, known: set[bytes], out: set[bytes]) -> None:
-    for mtag, moff, msize in _iter_raw_chnk_entries(mv, maco_off, maco_end):
+def _scan_maco_shader_uids_mv(mv: memoryview, maco_off: int, maco_end: int, known: set[bytes], out: set[bytes]) -> bool:
+    entries = _parse_raw_chnk(mv, maco_off, maco_end)
+    if entries is None:
+        return False
+    for mtag, moff, msize in entries:
         if mtag != b"MARC":
             continue
-        for ltag, loff, lsize in _iter_raw_chnk_entries(mv, moff, moff + msize):
+        leaves = _parse_raw_chnk(mv, moff, moff + msize)
+        if leaves is None:
+            return False
+        for ltag, loff, lsize in leaves:
             if ltag == b"MARH":
                 if lsize >= 40 and loff + 40 <= len(mv):
                     uid = bytes(mv[loff + 16 : loff + 24])
                     if uid in known:
                         out.add(uid)
                 break
+    return True
 
 
-def _scan_vehc_shader_uids_mv(mv: memoryview, vehc_off: int, vehc_end: int, known: set[bytes], out: set[bytes]) -> None:
-    """Direct-byte walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH (zero Entry allocations)."""
-    for ttag, toff, tsize in _iter_raw_chnk_entries(mv, vehc_off, vehc_end):
+def _scan_vehc_shader_uids_mv(mv: memoryview, vehc_off: int, vehc_end: int, known: set[bytes], out: set[bytes]) -> bool:
+    """Direct-byte walk VEHC -> MDXN -> DRSP -> MACO -> MARC -> MARH; False on malformed/compressed."""
+    top = _parse_raw_chnk(mv, vehc_off, vehc_end)
+    if top is None:
+        return False
+    for ttag, toff, tsize in top:
         if ttag != b"MDXN":
             continue
-        for stag, soff, ssize in _iter_raw_chnk_entries(mv, toff, toff + tsize):
+        subs = _parse_raw_chnk(mv, toff, toff + tsize)
+        if subs is None:
+            return False
+        for stag, soff, ssize in subs:
             if stag != b"DRSP":
                 continue
-            for etag, eoff, esize in _iter_raw_chnk_entries(mv, soff, soff + ssize):
-                if etag == b"MACO":
-                    _scan_maco_shader_uids_mv(mv, eoff, eoff + esize, known, out)
+            res = _parse_raw_chnk(mv, soff, soff + ssize)
+            if res is None:
+                return False
+            for etag, eoff, esize in res:
+                if etag == b"MACO" and not _scan_maco_shader_uids_mv(mv, eoff, eoff + esize, known, out):
+                    return False
+    return True
 
 
 _ID_FIELDS_BYTES: dict[bytes, tuple[str, int]] = {}
@@ -257,14 +279,19 @@ def _walk_nonr_mv(
     id_fields_b: dict[bytes, tuple[str, int]],
     found_ids: list[tuple[str, int]],
     upvh_mod,
-) -> bool:
-    """Recursively scan an uncompressed NONR subtree for model-ID fields and type-1 rear hubs."""
+) -> tuple[bool, bool]:
+    """Recursively scan an uncompressed NONR subtree; returns `(needs_rear_hubs, ok)`."""
+    entries = _parse_raw_chnk(mv, base, limit)
+    if entries is None:
+        return False, False
     needs_rear_hubs = False
-    for tag_b, off, size in _iter_raw_chnk_entries(mv, base, limit):
+    for tag_b, off, size in entries:
         end = off + size
         if size >= HEADER.size and mv[off : off + 4] == b"CHNK":
-            # Container sub-chunk (not a leaf): recurse.
-            if _walk_nonr_mv(mv, off, end, id_fields_b, found_ids, upvh_mod):
+            sub_hubs, ok = _walk_nonr_mv(mv, off, end, id_fields_b, found_ids, upvh_mod)
+            if not ok:
+                return False, False
+            if sub_hubs:
                 needs_rear_hubs = True
             continue
         spec = id_fields_b.get(tag_b)
@@ -279,21 +306,27 @@ def _walk_nonr_mv(
                     needs_rear_hubs = True
             except (ValueError, struct.error, IndexError):
                 pass
-    return needs_rear_hubs
+    return needs_rear_hubs, True
 
 
-def _scan_full_nonr_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> tuple[tuple[tuple[str, int], ...], bool]:
-    """Direct-byte scan of VEHC 0's NONR subtree for model-ID fields and rear hubs."""
+def _scan_full_nonr_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> tuple[tuple[tuple[str, int], ...], bool, bool]:
+    """Direct-byte scan of VEHC 0's NONR subtree; returns `(found_ids, needs_rear_hubs, ok)`."""
     from dsfforza.formats import upvh
 
+    top = _parse_raw_chnk(mv, vehc_off, vehc_end)
+    if top is None:
+        return (), False, False
     id_fields_b = _id_fields_bytes()
     found_ids: list[tuple[str, int]] = []
     needs_rear_hubs = False
-    for tag_b, off, size in _iter_raw_chnk_entries(mv, vehc_off, vehc_end):
+    for tag_b, off, size in top:
         if tag_b == b"MDXN":
             continue
         if tag_b == b"NONR":
-            if _walk_nonr_mv(mv, off, off + size, id_fields_b, found_ids, upvh):
+            sub_hubs, ok = _walk_nonr_mv(mv, off, off + size, id_fields_b, found_ids, upvh)
+            if not ok:
+                return (), False, False
+            if sub_hubs:
                 needs_rear_hubs = True
         else:
             spec = id_fields_b.get(tag_b)
@@ -301,6 +334,67 @@ def _scan_full_nonr_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> tuple[tu
                 tag_s, at = spec
                 if at + 4 <= size and off + at + 4 <= len(mv):
                     found_ids.append((tag_s, struct.unpack_from("<I", mv, off + at)[0]))
+    return tuple(found_ids), needs_rear_hubs, True
+
+
+def _scan_vehc_shaders_ref(
+    stream: io.BytesIO, mv: memoryview, vehc_off: int, known: set[bytes], out: set[bytes]
+) -> None:
+    """Reference `read_chunk` fallback for compressed or out-of-bounds nested chunks."""
+    try:
+        top = read_chunk(stream, vehc_off).entries
+    except (ValueError, struct.error):
+        return
+    for entry in top:
+        if entry.tag != "MDXN" or not entry.children:
+            continue
+        for sub in entry.children:
+            if sub.tag != "DRSP" or not sub.children:
+                continue
+            for res in sub.children:
+                if res.tag != "MACO" or not res.children:
+                    continue
+                for marc in res.children:
+                    if marc.tag != "MARC" or not marc.children:
+                        continue
+                    for leaf in marc.children:
+                        if leaf.tag == "MARH":
+                            if leaf.size >= 40 and leaf.offset + 40 <= len(mv):
+                                uid = bytes(mv[leaf.offset + 16 : leaf.offset + 24])
+                                if uid in known:
+                                    out.add(uid)
+                            break
+
+
+def _scan_full_nonr_ref(stream: io.BytesIO, mv: memoryview, vehc_off: int) -> tuple[tuple[tuple[str, int], ...], bool]:
+    """Reference `read_chunk` fallback for VEHC 0 NONR model-ID fields and rear hubs."""
+    from dsfforza.build.clone_vehicle import ID_FIELDS
+    from dsfforza.formats import chnk, upvh
+
+    try:
+        top = read_chunk(stream, vehc_off).entries
+    except (ValueError, struct.error):
+        return (), False
+    found_ids: list[tuple[str, int]] = []
+    needs_rear_hubs = False
+    for entry in top:
+        if entry.tag == "MDXN":
+            continue
+        for _path, sub in chnk.walk([entry]):
+            if sub.is_chunk:
+                continue
+            at = ID_FIELDS.get(sub.tag)
+            if at is not None and at + 4 <= sub.size and sub.offset + at + 4 <= len(mv):
+                found_ids.append((sub.tag, struct.unpack_from("<I", mv, sub.offset + at)[0]))
+            if sub.tag == "UPVH" and sub.size >= 4 and sub.offset + sub.size <= len(mv):
+                raw = bytes(mv[sub.offset : sub.offset + sub.size])
+                if raw[:4] == b"AWHF":
+                    try:
+                        hierarchy = upvh.parse(raw)
+                        if any(r.type == 1 and r.role in (157, 158) for r in hierarchy.records):
+                            needs_rear_hubs = True
+                    except (ValueError, struct.error, IndexError):
+                        pass
     return tuple(found_ids), needs_rear_hubs
 
 
@@ -309,52 +403,61 @@ def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
     `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
     from dsfforza.convert import lamp_shaders
 
-    mv = memoryview(car_sp)
-    n_sp = len(mv)
-    stream = io.BytesIO(mv)
-    try:
-        root = read_chunk(stream, 0, depth=0)
-    except (ValueError, struct.error) as error:
-        return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False)
-    version: int | None = None
-    version_error: str | None = None
-    try:
-        version = _vehicle_version(mv, root)
-    except ValueError as error:
-        version_error = str(error)
-    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
-    shader_uids: set[bytes] = set()
-    vehc_children: list[list | None] = []
-    found_ids: tuple[tuple[str, int], ...] = ()
-    needs_rear_hubs = False
-    for idx, entry in enumerate(root.entries):
-        if entry.tag != "VEHC":
+    with memoryview(car_sp) as mv, io.BytesIO(car_sp) as stream:
+        n_sp = len(mv)
+        try:
+            root = read_chunk(stream, 0, depth=0)
+        except (ValueError, struct.error) as error:
+            return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False)
+        version: int | None = None
+        version_error: str | None = None
+        try:
+            version = _vehicle_version(mv, root)
+        except ValueError as error:
+            version_error = str(error)
+        known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
+        shader_uids: set[bytes] = set()
+        vehc_children: list[list | None] = []
+        found_ids: tuple[tuple[str, int], ...] = ()
+        needs_rear_hubs = False
+        for idx, entry in enumerate(root.entries):
+            if entry.tag != "VEHC":
+                if idx < 3:
+                    vehc_children.append(None)
+                continue
+            kids: list | None = None
+            if entry.size >= HEADER.size and entry.offset + HEADER.size <= n_sp:
+                try:
+                    kids = read_chunk(stream, entry.offset, depth=0).entries
+                except (ValueError, struct.error):
+                    kids = None
             if idx < 3:
-                vehc_children.append(None)
-            continue
-        kids: list | None = None
-        if entry.size >= HEADER.size and entry.offset + HEADER.size <= n_sp:
-            try:
-                kids = read_chunk(stream, entry.offset, depth=0).entries
-            except (ValueError, struct.error):
-                kids = None
-        if idx < 3:
-            vehc_children.append(kids)
-        if kids:
-            v_end = min(entry.offset + entry.size, n_sp)
-            if idx == 0:
-                found_ids, needs_rear_hubs = _scan_full_nonr_mv(mv, entry.offset, v_end)
-            _scan_vehc_shader_uids_mv(mv, entry.offset, v_end, known, shader_uids)
-    return CarSpSummary(
-        root=root,
-        parse_error=None,
-        version=version,
-        version_error=version_error,
-        vehc_children=tuple(vehc_children),
-        id_fields=found_ids,
-        shader_uids=frozenset(shader_uids),
-        needs_rear_hubs=needs_rear_hubs,
-    )
+                vehc_children.append(kids)
+            if kids:
+                v_end = entry.offset + entry.size
+                if idx == 0:
+                    if v_end <= n_sp:
+                        found_ids, needs_rear_hubs, ok_nonr = _scan_full_nonr_mv(mv, entry.offset, v_end)
+                    else:
+                        ok_nonr = False
+                    if not ok_nonr:
+                        found_ids, needs_rear_hubs = _scan_full_nonr_ref(stream, mv, entry.offset)
+                v_uids: set[bytes] = set()
+                ok_sh = v_end <= n_sp and _scan_vehc_shader_uids_mv(mv, entry.offset, v_end, known, v_uids)
+                if ok_sh:
+                    shader_uids |= v_uids
+                else:
+                    _scan_vehc_shaders_ref(stream, mv, entry.offset, known, shader_uids)
+        return CarSpSummary(
+            root=root,
+            parse_error=None,
+            version=version,
+            version_error=version_error,
+            vehc_children=tuple(vehc_children),
+            id_fields=found_ids,
+            shader_uids=frozenset(shader_uids),
+            needs_rear_hubs=needs_rear_hubs,
+        )
 
 
 def _vehc_problems(k: int, e, kids: list | None = None) -> list[str]:
@@ -943,14 +1046,15 @@ def _gui_sp_pictures(gui_sp: Path, media_list: list[str]) -> dict[str, bytes]:
 
 
 PACKAGE_INDEX = "packages.index.json"
-PACKAGE_INDEX_FORMAT = 1
+PACKAGE_INDEX_FORMAT = 2
 
 
 def _load_package_reuse_candidates(
     reuse_dirs: list[Path] | None,
-) -> dict[str, tuple[Path, str, list[int], int, list[str]]]:
-    """Build `{key: (pkg_path, fp, stat, sp_len, img_names)}` from earlier builds' `packages.index.json`."""
-    candidates: dict[str, tuple[Path, str, list[int], int, list[str]]] = {}
+) -> dict[str, tuple[Path, str, list[int], int, list[str], str]]:
+    """Build `{key: (pkg_path, fp, stat, sp_len, img_names, pkg_sha256)}` from earlier builds'
+    `packages.index.json`, rejecting symlinks and malformed entries."""
+    candidates: dict[str, tuple[Path, str, list[int], int, list[str], str]] = {}
     if not reuse_dirs:
         return candidates
     from dsfforza.build import pack_reuse
@@ -972,16 +1076,21 @@ def _load_package_reuse_candidates(
             stat = item.get("stat")
             sp_len = item.get("sp_len")
             img_names = item.get("images")
+            pkg_sha = item.get("pkg_sha256")
             if (
                 isinstance(fp, str)
                 and isinstance(stat, list)
                 and len(stat) == 2
+                and all(_is_int(x) for x in stat)
                 and _is_int(sp_len)
                 and isinstance(img_names, list)
+                and all(isinstance(n, str) for n in img_names)
+                and isinstance(pkg_sha, str)
+                and len(pkg_sha) == 64
             ):
                 pkg_path = pkg_dir / f"{key}{SUFFIX}"
-                if pkg_path.is_file():
-                    candidates[key] = (pkg_path, fp, stat, sp_len, [str(n) for n in img_names])
+                if not pkg_path.is_symlink() and pkg_path.is_file():
+                    candidates[key] = (pkg_path, fp, stat, sp_len, list(img_names), pkg_sha)
     return candidates
 
 
@@ -1046,7 +1155,7 @@ def _pack_one_car(
     plate_sha256: str | None = None,
     emblem_sha256: str | None = None,
     chunk_digest: str | None = None,
-    reuse_candidate: tuple[Path, str, list[int], int, list[str]] | None = None,
+    reuse_candidate: tuple[Path, str, list[int], int, list[str], str] | None = None,
     record_index: bool = False,
 ) -> tuple[Path, int, list[str], dict | None]:
     from dsfforza.build import car_package
@@ -1075,11 +1184,11 @@ def _pack_one_car(
             plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
             emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
         )
-        src_pkg, exp_fp, exp_stat, sp_len, img_names = reuse_candidate
-        if exp_fp == fp:
+        src_pkg, exp_fp, exp_stat, sp_len, img_names, exp_pkg_sha = reuse_candidate
+        if exp_fp == fp and not src_pkg.is_symlink():
             try:
                 st = src_pkg.stat()
-                if [st.st_size, st.st_mtime_ns] == exp_stat:
+                if [st.st_size, st.st_mtime_ns] == exp_stat and _fs.sha256_file(src_pkg) == exp_pkg_sha:
                     if not (out_path.exists() and src_pkg.samefile(out_path)):
                         out_path.parent.mkdir(parents=True, exist_ok=True)
                         _fs.link_or_copy(src_pkg, out_path)
@@ -1089,6 +1198,7 @@ def _pack_one_car(
                         "stat": [dst_st.st_size, dst_st.st_mtime_ns],
                         "sp_len": sp_len,
                         "images": img_names,
+                        "pkg_sha256": exp_pkg_sha,
                     }
                     return out_path, sp_len, img_names, meta
             except OSError:
@@ -1161,14 +1271,34 @@ def _pack_one_car(
             "stat": [dst_st.st_size, dst_st.st_mtime_ns],
             "sp_len": len(car_sp),
             "images": img_names,
+            "pkg_sha256": _fs.sha256_file(path),
         }
     return path, len(car_sp), img_names, meta
 
 
-def _preload_and_render_plates(gui, unique_models: list[str], img_index: dict[str, Path]) -> dict[str, bytes]:
-    """Load cached plates from `img_index` on the main thread, then render all unique plate PNGs."""
+@contextlib.contextmanager
+def _leased_thread_pool(label: str, wanted: int):
+    """Lease up to `wanted` slots from the shared job pool for a short-lived ThreadPoolExecutor."""
     from concurrent.futures import ThreadPoolExecutor
 
+    from dsfforza.build import jobpool
+
+    slots = jobpool.lease(label, wanted, 100_000_000)
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(slots))) as pool:
+            yield pool
+    finally:
+        for slot in slots:
+            slot.release()
+
+
+_PACK_PARALLEL_MIN = 12  # below this, serial avoids ~0.5 s jobpool.lease startup overhead
+
+
+def _preload_and_render_plates(
+    gui, unique_models: list[str], img_index: dict[str, Path], *, pool=None
+) -> dict[str, bytes]:
+    """Load cached plates from `img_index` on the main thread, then render all unique plate PNGs."""
     loaded_plates: set[tuple] = set()
     for model in unique_models:
         for pkey in gui.picture_plate_keys(model):
@@ -1184,15 +1314,15 @@ def _preload_and_render_plates(gui, unique_models: list[str], img_index: dict[st
     def _render_plate_png(model: str) -> bytes:
         return _png_bytes(gui.nameplate(model))
 
-    if len(unique_models) > 4:
-        workers = min(os.cpu_count() or 8, len(unique_models))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            rendered = list(pool.map(_render_plate_png, unique_models))
+    if pool is not None and len(unique_models) > 4:
+        rendered = list(pool.map(_render_plate_png, unique_models))
         return dict(zip(unique_models, rendered, strict=True))
     return {m: _render_plate_png(m) for m in unique_models}
 
 
-def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[str, Path], isos) -> list[tuple]:
+def _prepare_pack_tasks(
+    gui, chosen: list[dict], texts: dict, img_index: dict[str, Path], isos, *, pool=None
+) -> list[tuple]:
     """Prepare `(car, t, group, badge_png, plate_png)` deduplicating badge/plate renders,
     loading only cached images needed by `chosen`, and rendering uncached plates in parallel."""
     logo_cache: dict[str, object] = {}
@@ -1224,7 +1354,7 @@ def _prepare_pack_tasks(gui, chosen: list[dict], texts: dict, img_index: dict[st
         for car in chosen
     ]
     unique_models = list(dict.fromkeys(t["model"] for _car, t, _group in car_meta))
-    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index)
+    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index, pool=pool)
 
     badge_pngs: dict[tuple[str, str], bytes] = {}
     tasks: list[tuple] = []
@@ -1288,8 +1418,6 @@ def pack(
 
     When `reuse_dirs` is given, unchanged `.dsfcar` packages whose input fingerprint and file
     stat match an earlier `packages.index.json` entry are hard-linked instead of rebuilt."""
-    from concurrent.futures import ThreadPoolExecutor
-
     from dsfforza.build import car_package
 
     gui = _gui()
@@ -1308,7 +1436,7 @@ def pack(
     resolved_builder = builder if builder is not None else _build_builder(build, data)
     fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
-    tasks = _prepare_pack_tasks(gui, chosen, texts, _build_images_index(build), isos)
+    img_index = _build_images_index(build)
     missing_pictures = [
         car["media"]
         for car in chosen
@@ -1320,37 +1448,44 @@ def pack(
     record_index = reuse_index_path is not None
     need_hashes = bool(reuse_candidates or record_index)
     emblem_sha = sha256(emblem) if need_hashes else None
-    unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
 
-    def _run_item(item):
-        car = item[0]
-        k = key_of(car["game"], car["media"])
-        return _pack_one_car(
-            *item,
-            emblem,
-            build,
-            out_dir,
-            version,
-            vanilla,
-            resolved_builder,
-            fallback_builder,
-            gui_pictures.get(car["media"]),
-            badge_sha256=badge_shas.get(item[3]),
-            plate_sha256=plate_shas.get(item[4]),
-            emblem_sha256=emblem_sha,
-            chunk_digest=(chunk_digests or {}).get(car["media"]),
-            reuse_candidate=reuse_candidates.get(k),
-            record_index=record_index,
-        )
+    use_pool = len(chosen) >= _PACK_PARALLEL_MIN
+    pool_ctx = (
+        _leased_thread_pool("dsfcar pack", min(os.cpu_count() or 8, len(chosen)))
+        if use_pool
+        else contextlib.nullcontext()
+    )
+    with pool_ctx as pool:
+        tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, pool=pool)
+        unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
 
-    if len(unique_tasks) > 1:
-        if vanilla.is_file():
-            car_package.host_vsct_map(vanilla)
-        workers = min(os.cpu_count() or 8, len(unique_tasks))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        def _run_item(item):
+            car = item[0]
+            k = key_of(car["game"], car["media"])
+            return _pack_one_car(
+                *item,
+                emblem,
+                build,
+                out_dir,
+                version,
+                vanilla,
+                resolved_builder,
+                fallback_builder,
+                gui_pictures.get(car["media"]),
+                badge_sha256=badge_shas.get(item[3]),
+                plate_sha256=plate_shas.get(item[4]),
+                emblem_sha256=emblem_sha,
+                chunk_digest=(chunk_digests or {}).get(car["media"]),
+                reuse_candidate=reuse_candidates.get(k),
+                record_index=record_index,
+            )
+
+        if pool is not None and len(unique_tasks) > 1:
+            if vanilla.is_file():
+                car_package.host_vsct_map(vanilla)
             unique_results = list(pool.map(_run_item, unique_tasks))
-    else:
-        unique_results = [_run_item(item) for item in unique_tasks]
+        else:
+            unique_results = [_run_item(item) for item in unique_tasks]
 
     if reuse_index_path is not None:
         index_entries = {

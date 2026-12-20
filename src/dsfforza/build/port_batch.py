@@ -3315,21 +3315,21 @@ def write_packages(
     emit(progress, "packages", cars=len(cars))
     pkg_index = out_dir / pack_reuse.FOLDER / dsfcar.PACKAGE_INDEX
     staged_index = pkg_index.with_name(pkg_index.name + ".new")
-    staged_index.unlink(missing_ok=True)
     reuse_dirs: list[Path] | None = None
     reuse_index_path: Path | None = None
     chunk_digests: dict[str, str] | None = None
-    if pack is not None and builder_version.reusable(builder):
-        reuse_dirs = [folder, *(e.folder / PACKAGES for e in pack.earlier)]
-        reuse_index_path = staged_index
-        chunk_digests = {
-            m: info["sha256"]
-            for m, info in pack.chunks.items()
-            if isinstance(info, dict) and isinstance(info.get("sha256"), str)
-        }
-    else:
-        pkg_index.unlink(missing_ok=True)
     try:
+        staged_index.unlink(missing_ok=True)
+        if pack is not None and builder_version.reusable(builder):
+            reuse_dirs = [folder, *(e.folder / PACKAGES for e in pack.earlier)]
+            reuse_index_path = staged_index
+            chunk_digests = {
+                m: info["sha256"]
+                for m, info in pack.chunks.items()
+                if isinstance(info, dict) and isinstance(info.get("sha256"), str)
+            }
+        else:
+            pkg_index.unlink(missing_ok=True)
         written = pack_all(
             out_dir,
             [c["media"] for c in cars],
@@ -3348,8 +3348,10 @@ def write_packages(
     except Exception as error:  # noqa: BLE001 - reported; the archive and gui/ are still usable
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(folder, ignore_errors=True)
-        staged_index.unlink(missing_ok=True)
-        pkg_index.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            staged_index.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            pkg_index.unlink(missing_ok=True)
         print(f"packages failed: {type(error).__name__}: {error} (no packages for this build)")
         timings["packages_error"] = f"{type(error).__name__}: {error}"
         emit(progress, "packages_failed", error=timings["packages_error"])

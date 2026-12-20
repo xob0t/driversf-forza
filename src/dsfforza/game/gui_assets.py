@@ -684,7 +684,30 @@ def _plate_coverage(segs, width: int, height: int, ss: int, stroke: float, outli
     seg = np.array([(a[0], a[1], b[0], b[1]) for a, b in segs], dtype=np.float64)
     fast = _accel.plate_coverage(seg, width, height, ss, stroke, outline, reach)
     if fast is not None:
-        return fast
+        core_count, edge_count, unsure_coords = fast
+        if len(unsure_coords):
+            local_by_pixel: dict[tuple[int, int], list] = {}
+            for px, py, sx, sy in unsure_coords.tolist():
+                pkey = (px, py)
+                local = local_by_pixel.get(pkey)
+                if local is None:
+                    local = [
+                        (a, b)
+                        for a, b in segs
+                        if min(a[1], b[1]) - reach <= py + 1
+                        and max(a[1], b[1]) + reach >= py
+                        and min(a[0], b[0]) - reach <= px + 1
+                        and max(a[0], b[0]) + reach >= px
+                    ]
+                    local_by_pixel[pkey] = local
+                if not local:
+                    continue
+                exact = min(_segment_distance(px + (sx + 0.5) / ss, py + (sy + 0.5) / ss, a, b) for a, b in local)
+                if exact <= stroke:
+                    core_count[py, px] += 1
+                elif exact <= stroke + outline:
+                    edge_count[py, px] += 1
+        return core_count, edge_count
     core_count = np.zeros((height, width), np.int64)
     edge_count = np.zeros((height, width), np.int64)
     ylo, yhi = np.minimum(seg[:, 1], seg[:, 3]) - reach, np.maximum(seg[:, 1], seg[:, 3]) + reach
@@ -2709,14 +2732,15 @@ def emblem_dds(ui: ForzaUI, template: bytes | None = None) -> tuple[bytes, Image
 _EMBLEM_TEXTURE_CACHE: dict[tuple, bytes] = {}
 
 
-def _file_stat_key(path: Path | None) -> tuple[str, int, int] | None:
+def _file_stat_key(path: Path | None) -> tuple[str, int, int, int, int] | None:
     import os
 
     if path is None:
         return None
     try:
-        st = Path(path).stat()
-        return (os.path.normcase(str(Path(path).resolve())), st.st_size, st.st_mtime_ns)
+        resolved = Path(path).resolve()
+        st = resolved.stat()
+        return (os.path.normcase(str(resolved)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
         return None
 

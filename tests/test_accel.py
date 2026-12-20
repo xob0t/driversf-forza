@@ -2098,28 +2098,52 @@ class AccelParityTest(unittest.TestCase):
             self.assertEqual((got.w, got.h), (ref.w, ref.h), f"{text}: shape mismatch")
             self.assertEqual(bytes(got.px), bytes(ref.px), f"{text}: pixel mismatch")
 
-        # Synthetic zero-length segment, exact threshold hit, and empty segments.
-        segs = np.array(
-            [[10.0, 10.0, 10.0, 10.0], [5.0, 5.0, 20.0, 12.0], [2.5, 14.0, 18.0, 3.0]],
-            dtype=np.float64,
-        )
-        c_acc, e_acc = _accel.plate_coverage(segs, 26, 20, 3, 2.5, 1.5, 5.0)
+        # Synthetic zero-length segment, exact threshold hits (including MSVC std::hypot vs Python math.hypot boundary),
+        # and empty/malformed/overflow inputs.
+        segs_list = [((10.0, 10.0), (10.0, 10.0)), ((5.0, 5.0), (20.0, 12.0)), ((2.5, 14.0), (18.0, 3.0))]
+        segs = np.array([(a[0], a[1], b[0], b[1]) for a, b in segs_list], dtype=np.float64)
+        c_acc, e_acc = gui_assets._plate_coverage(segs_list, 26, 20, 3, 2.5, 1.5, 5.0)
         with _no_accel():
-            c_py, e_py = gui_assets._plate_coverage(
-                [((float(a), float(b)), (float(c), float(d))) for a, b, c, d in segs],
-                26,
-                20,
-                3,
-                2.5,
-                1.5,
-                5.0,
-            )
+            c_py, e_py = gui_assets._plate_coverage(segs_list, 26, 20, 3, 2.5, 1.5, 5.0)
         self.assertTrue(np.array_equal(c_acc, c_py))
         self.assertTrue(np.array_equal(e_acc, e_py))
-        # Empty segment list & invalid negative parameters.
-        c0, e0 = _accel.plate_coverage(np.zeros((0, 4), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0)
-        self.assertTrue(np.all(c0 == 0) and np.all(e0 == 0))
+
+        # Exact threshold boundary where MSVC std::hypot and Python math.hypot round differently.
+        import math
+
+        boundary_segs = [((0.9, 1.5), (0.9, 1.5))]
+        boundary_stroke = math.hypot(0.5 - 0.9, 0.5 - 1.5)
+        cb_acc, eb_acc = gui_assets._plate_coverage(boundary_segs, 1, 1, 1, boundary_stroke, 1.0, boundary_stroke + 2.0)
+        with _no_accel():
+            cb_py, eb_py = gui_assets._plate_coverage(
+                boundary_segs, 1, 1, 1, boundary_stroke, 1.0, boundary_stroke + 2.0
+            )
+        self.assertTrue(np.array_equal(cb_acc, cb_py), (cb_acc, cb_py))
+        self.assertTrue(np.array_equal(eb_acc, eb_py), (eb_acc, eb_py))
+        self.assertEqual((int(cb_acc[0, 0]), int(eb_acc[0, 0])), (1, 0))
+
+        # Exact outer-outline threshold boundary as well.
+        outline_segs = [((0.9, 1.5), (0.9, 1.5))]
+        outline_dist = math.hypot(0.5 - 0.9, 0.5 - 1.5)
+        co_acc, eo_acc = gui_assets._plate_coverage(outline_segs, 1, 1, 1, 0.5, outline_dist - 0.5, outline_dist + 2.0)
+        with _no_accel():
+            co_py, eo_py = gui_assets._plate_coverage(
+                outline_segs, 1, 1, 1, 0.5, outline_dist - 0.5, outline_dist + 2.0
+            )
+        self.assertTrue(np.array_equal(co_acc, co_py))
+        self.assertTrue(np.array_equal(eo_acc, eo_py))
+
+        # Empty segment list & invalid/overflowing/malformed parameters rejected safely.
+        c0, e0, u0 = _accel.plate_coverage(np.zeros((0, 4), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0)
+        self.assertTrue(np.all(c0 == 0) and np.all(e0 == 0) and len(u0) == 0)
         self.assertIsNone(_accel.plate_coverage(segs, 4, 4, 3, -1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(segs, 4, 4, 0, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(segs, 4, 4, 2**32 + 1, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(segs, 2**32 + 1, 4, 3, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(segs, -1, 4, 3, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(np.zeros((5,), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(np.zeros((2, 3), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0))
+        self.assertIsNone(_accel.plate_coverage(np.array([[np.nan, 0.0, 1.0, 1.0]]), 4, 4, 3, 1.0, 1.0, 2.0))
 
 
 class AccelLoaderTest(unittest.TestCase):
