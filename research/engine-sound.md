@@ -400,10 +400,20 @@ as much as 2.384 dB. The shared limit reduced the offset on those 52 by
 0.43..2.39 dB and left the other 70, all CR-Z conversions and the actual
 template 179 offsets unchanged. Across all 366 banks, each motor level
 was within 0.054 dB and every motor-to-petrol ratio within 0.106 dB
-of the targets, including voices above redline. These comparisons use
+of the pre-listener targets, including voices above redline. These comparisons use
 the report's 0.01 dB precision. The Volt's largest error was 0.029 dB.
 The interior A path retained its -6 dB offset and all B paths matched
 the exterior reference. Every layer volume RTPC was zero.
+
+Two level questions remain on #497. The harmonic multiplier at +0x3130
+and the motor's virtual mix terms above have no demonstrated common
+factor. Even the Follow CMT gain alone differs by 6.02 dB (0.4 vs 0.8)
+between the CT200h and CR-Z. The bank comparison therefore cannot
+predict the motor-to-petrol balance at the listener. Across cars, the
+motor-only path has a 0 dB reference while hybrids inherit the petrol
+offset. Compare isolated motor output at matched RPM, load and camera
+against vanilla DSF before drawing conclusions about overall loudness.
+The combined sweep RMS below includes petrol on hybrids.
 
 ### Conversion to DSF
 
@@ -413,16 +423,17 @@ audible loops all start above idle. FM4 also requires the config check.
 FH1 also checks the dynamics config against 5. The virtual +0x44c
 result becomes `config > 5` at +0x113 (`0x824d690c..693c`).
 `0x82bd2f2c..30` passes this byte to `0x82bcb4e8` where zero skips
-the event lookup at `0x82bcb50c`. The traffic Leaf's config 3 and
-absence of a stock motor row give no evidence for the event firing
-there. For FH1 we require the FM4 motor-only tuning shared by the
+the event lookup at `0x82bcb50c`. This gate predicts that FH1 skips
+the motor event for its traffic Leaf (config 3). FM4 enables the event
+for the same NIS_Leaf_11 (config 6). For FH1 ports we require the
+FM4 motor-only tuning shared by the
 Volt, Leaf and Roadster.
 All three groups must be explicitly disabled, with zero cylinders,
 0..13999 audio RPM, motor level 0.35 and all ten `GlobalCarVolume`
 coefficients and knots zero. The FH1 and FM4 Leaf ETs differ only in
 `ShiftVolumeScalar` and a comment, and the motor FSBs are identical.
-This transfers the confirmed FM4 source selection to the port. FH1 traffic
-playback has not been confirmed. The FH1 Prius has a usable traffic
+The port deliberately uses FM4's selection with the matching FH1 media.
+The FH1 prediction has no in-game audio capture. The FH1 Prius has a usable traffic
 exhaust and two disabled groups, so it keeps its existing conversion.
 
 Both files must resolve through the supplied `forza_audio.Source` objects
