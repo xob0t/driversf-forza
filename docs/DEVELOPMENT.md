@@ -20,8 +20,8 @@ game's files under an ID of its own, and `dsfcars.asi` loads beside the vanilla
 The native plugin `tools/asi` (`dsfcars.asi`) bootstraps the registration Lua
 directly (standing down automatically when a third-party `DriverNGHook.asi` is
 installed, so neither `DriverNGHook.asi` nor the VC++ x86 redistributable is
-needed), loads the car packages, opens the car manager's
-GUI copies in place of the game's, lifts the archive, garage, save, HUD and Lua heap
+needed), loads the car packages, adds their GUI assets
+in memory, lifts the archive, garage, save, HUD and Lua heap
 limits, puts the driver's hands on each car's own steering rim, shows km/h on
 the converted digital dashboards, and drops draws past the per-frame draw
 queue instead of letting the game end (`research/asi.md`). Research notes for
@@ -30,6 +30,16 @@ each area are in `research/`.
 The Python package is `src/dsfforza/` (`formats/`, `convert/`, `build/`,
 `game/`, `harness/`). Every tool runs as `uv run dsff <tool> ...`
 (`uv run dsff --help` lists them) or `uv run python -m dsfforza.<group>.<tool>`.
+
+## Where to start
+
+| Question | Notes |
+| --- | --- |
+| How does the converter pick a donor and what does it keep? | [Host selection](../research/hosts.md) and [hierarchy dependencies](../research/host-free.md) |
+| Which parts move, break or light up? | [UPVH](../research/upvh.md), [damage](../research/damage.md), [lamp groups](../research/lights.md) and [cockpit](../research/cockpit.md) |
+| How do colours, decals and lenses render? | [Paint](../research/paint-re.md), [decals](../research/forza-decal-re.md) and [lamp optics](../research/forza-lenses-re.md) |
+| How do I check a converter change? | [Batch builds](../research/batch.md), [render comparison](../research/render-compare.md) and [VM tests](../research/in-game-tests.md) |
+| How does a package reach the game? | [Manager and plugin](../research/car-packages.md), [streaming limits](../research/spool-limits.md) and [traffic pools](../research/runtime-traffic-pools.md) |
 
 ## Setup (git checkout)
 
@@ -139,7 +149,7 @@ writes a merge plan and omits `out\build\dngvehicles.sp`.
 
 Stage the packages in a scratch game folder. The helper reads the game
 folder and recreates `out\roster` on each run. It keeps the installed plugin
-and its settings in `plugin\`, and the cars, generated GUI and Lua in
+and its settings in `plugin\`, and the cars, GUI lists and Lua in
 `overlay\`. Look up the changed cars in the scratch install's ID list.
 
 ```powershell

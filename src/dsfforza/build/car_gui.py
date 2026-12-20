@@ -1,12 +1,12 @@
-"""The car packages' garage pictures, HUD badges and plates, and names in game: generated
-copies of gui.sp, Fonts.fchunk and each language's global.fchunk, which dsfcars.asi opens
-in place of the game's ([archive] redirect_list; research/car-packages.md, "Manager, part 2").
+"""Garage pictures, HUD badges and plates, and names for enabled car packages.
 
-The car manager (car_manager.py) calls generate() with the enabled packages. Each copy is
-the game's current file (vanilla, or a merged install's) with the packages' parts appended
-by gui_assets' own writers (add_pictures, add_glyphs, add_strings), so the game's files are
-never written. What a car gets is what gui_assets.build gives a ported car with
---wide-glyphs, from the package's images instead of the discs:
+The car manager calls generate() to write packages_hud.lua and runtime lists
+for dsfcars.asi. Each missing plugin capability falls back independently to a
+redirected copy of gui.sp, Fonts.fchunk or each language's global.fchunk.
+Both paths leave the original files intact (research/car-packages.md).
+
+The manager uses the package images and the same assignments as gui_assets.build
+with --wide-glyphs.
 
 - a maker DSF has (gui_assets.vanilla_codes on the vanilla vehicleStats): its vanilla badge
   (Manufacturer, ManufacturerName); else a 16-bit badge glyph from badge.png
@@ -16,9 +16,8 @@ never written. What a car gets is what gui_assets.build gives a ported car with
 - the garage picture from picture.dds (Picture1 "dsfforza_<media>", the name register.lua
   checks a hud entry against);
 - GarageEmblem = 1 when the car's package carries the garage card emblem (emblem.dds,
-  dsfcar.EMBLEM) and the generated Fonts.fchunk holds that texture (gui_assets.FORZA_LOGO_UID):
-  the game's font already has it (a merged install's), or the packages' emblem goes into the
-  copy as gui_assets.build puts it there. dsfcars.asi [hud] card_emblem binds one texture for
+  dsfcar.EMBLEM) and the font has that texture (gui_assets.FORZA_LOGO_UID),
+  either already present or added from the packages. The plugin binds one texture for
   that UID, so one emblem goes in: the one most enabled packages carry (every package of this
   pipeline carries the same, the Forza logo from the discs); a car whose package carries another keeps
   the SF disc. dsfcars.asi then shows the emblem on the car's garage card instead of the SF disc

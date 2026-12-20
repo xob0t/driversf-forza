@@ -93,10 +93,9 @@ light from the camera's upper left, the comparison renders have a sun beyond the
 25 degrees up, specular only (`SUN_POWER`): the light that put the Camaro ZL1 12's cream
 band on its splitter (#176) when the sun was ahead of the camera.
 
-The garage picture is unchanged (the default `physical=False`): the same pixels on three
-cars before and after (`render()` = `rasterize()` + `shade()`), and the converter's
-build fingerprints too: of `car_render` it runs only `_submodel_triangles`, `_elements`,
-`_decode_normals` and `TYRE_UIDS` (`wheel_clearance`), which this doesn't touch.
+The original renderer split kept the garage picture on `physical=False`.
+Three cars produced identical pixels before and after splitting `render()`
+into `rasterize()` and `shade()`. The build fingerprints also matched.
 
 ## The Forza reference
 
