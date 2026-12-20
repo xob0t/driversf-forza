@@ -1,6 +1,9 @@
 """Keep stock lamp assemblies that would disappear from every traffic LOD (#103)."""
 
+from collections import defaultdict
 from dataclasses import replace
+
+from dsfforza.convert import lights
 
 
 def _pair_lod(parts, lamp, material, targets):
@@ -24,16 +27,23 @@ def traffic_lamps(car, targets, log):
     Preserve section order and all existing chase geometry. Only replace
     whole detail levels, never layer new emitters over a coarser reflector.
     """
-    sections = {s.name.lower(): s for s in car.body}
+    sections = defaultdict(list)
+    for section in car.body:
+        sections[section.name.lower()].append(section)
     # The emitter can migrate to a different section (even to glassLTL
     # or body) when Forza simplifies a housing. Check the whole car.
-    present = {u.material for s in car.body for u in s.subsections if u.lod in targets and u.indices}
+    present = {
+        lights.TECHNIQUE_FUNCTION[u.material][0]
+        for s in car.body
+        for u in s.subsections
+        if u.lod in targets and u.indices and u.material in lights.TECHNIQUE_FUNCTION
+    }
     replacements = {}
     for lamp, glass, material in (("taillight", "tl", "tail_light"), ("headlight", "hl", "head_light")):
         names = [lamp + side for side in "lr"] + ["glass" + side + glass for side in "lr"]
-        if material in present or not set(names) <= sections.keys():
+        if lights.TECHNIQUE_FUNCTION[material][0] in present or any(len(sections[name]) != 1 for name in names):
             continue
-        parts = [sections[name] for name in names]
+        parts = [sections[name][0] for name in names]
         lod = _pair_lod(parts, lamp, material, targets)
         if lod is None:
             continue

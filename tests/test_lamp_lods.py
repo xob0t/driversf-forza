@@ -37,7 +37,14 @@ def test_missing_traffic_lamps_use_nearest_complete_pair():
 
 def test_emitter_moved_to_other_section_is_already_present():
     car = _car()
-    car.body[1].subsections[-1].material = "tail_light"
+    for material in ("tail_light", "tail_light2", "tail_light_on"):
+        car.body[1].subsections[-1].material = material
+        assert traffic_lamps(car, {3, 4, 5}, Mock()) is car
+
+
+def test_ambiguous_housing_pair_is_left_alone():
+    car = _car()
+    car.body.append(replace(car.body[0], name="TailLightL"))
     assert traffic_lamps(car, {3, 4, 5}, Mock()) is car
 
 

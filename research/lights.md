@@ -126,7 +126,7 @@ shader maths and native `Driver.exe` `GPCH` pipeline in `forza-lenses-re.md` sec
 a donor entry at the other end (#146). With `--damage`, lamp geometry binds to its
 panel record (`damage.md`).
 
-**Open** ([list](#open)): #89, #103, #122, #146, #166, #229, #404, #416, #422,
+**Open** ([list](#open)): #89, #122, #146, #166, #229, #404, #416, #422,
 #512, #515.
 
 ## Lamps
@@ -372,6 +372,46 @@ Issues #103, #104, #220, #257, #264.
   Triangles behind wheelbase midpoint route to `_place_clear`, and `assign`
   skips lamps emptied by #257 (9 lamps on 5 cars: A4 Avant, M3 E30, RS6 09,
   207 RC, 207 Super 2000 -> 0; rear heads `13 -> 0`).
+
+### Missing lamps in the full entry (#103)
+
+Confirmed-static in the FM4 carbin and checked in packed DSF renders.
+The default full entry draws Forza LODs 3, 4 and 5 on DSF masks 4, 8
+and 16. Some cars lose an entire emitting pair at all three levels.
+The cover or a reflector may remain and catch some light. On the SC430
+the heads still have `head_light`, only the rear pair is missing.
+
+`lamp_lods.traffic_lamps` checks every stock section at those levels
+for the function in `lights.TECHNIQUE_FUNCTION`. A lamp can move to the
+glass (the 442 tails) or the body. Retained headlight bowls already use
+`_promote_fm4_bare_heads`. Where the function is absent throughout,
+take the closest finer positive LOD with both dedicated housings using
+`head_light` or `tail_light` and both matching glass sections. Replace
+those four sections' coarse draws together, including their own reverse
+lamps and reflectors. Positive LODs share the section's vertex pool.
+LOD 0 has separate vertices. Ambiguous pairs, explicit `--lods` and
+FH1 skip this rule. A whole-body LOD 2 trial cost the Super Bee its
+calipers under the vehicle read limit.
+
+The 721-car survey (546 FM4, 175 FH1) found four changes, all from LOD 2.
+To check the result, load the packed full entry with `car_render.load_scene`
+at each mask, then shade the same front and rear views with the lamp audit
+shader. At 720 × 405 on mask 4, count pixels gaining over 0.03 in any
+linear channel, running to brake (4 to 6), running to reverse (4 to 36)
+and off to heads with running lamps (0 to 5). This cutoff only counts
+rendered pixels.
+
+| Car | Assemblies | Brake | Reverse | Heads with running lamps |
+| --- | --- | ---: | ---: | ---: |
+| FOR_EscortRSCosworth_92 | Both ends | 293 → 381 | 253 → 279 | 1256 → 1439 |
+| TOY_6_SC430_08 | Rear | 0 → 61 | 0 → 29 | 375 → 375 |
+| DOD_SuperBee_70 | Both ends | 0 → 495 | 0 → 168 | 624 → 639 |
+| OLD_442_69 | Front | 792 → 792 | 215 → 215 | 0 → 830 |
+
+The Escort's peak brake increase rises from 0.060 to 0.204. All four
+changes persist on masks 8 and 16. The Porsche 996 GT3 and Honda Civic Si
+control chunks are byte-identical. The rule leaves partial losses at
+individual detail levels alone.
 
 ### Day-lit head lamps and head lamp glow
 
@@ -1092,9 +1132,7 @@ individual lights.
 
 ### Open
 
-1. **LOD-3 missing lamps & throttle check (#103):** `FOR_EscortRSCosworth_92`
-   and `TOY_6_SC430_08` draw only `lights_glass` at Forza LOD 3 (almost no
-   lamps in full entry); ZR1 `lindtailside` braking-vs-running not yet driven
+1. **Throttle check:** ZR1 `lindtailside` braking-vs-running not yet driven
    on throttle in game.
 2. **Pop-up head lamps (#122):** Cannot rise with lights.
 3. **Wrong-end donor entries (#146).** `CHE_Express2500Cargo_05` and
