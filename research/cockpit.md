@@ -1993,6 +1993,60 @@ brake rotors). Median cabin triangles `30,157 -> 39,908`; exterior VEHC median
 cars (10,186 tris). VM frame times idle-host A/B: mean `17.2 -> 17.1 ms`, p95
 `31.2 -> 32.4 ms`, peak private `1,144 -> 1,142 MB` (within noise).
 
+### Cabin-mounted lamps
+
+**Confirmed-static (#816).** Section names describe the assembly. The race
+shader belongs to the subsection. In the 721-car install at `9e7c2aa0`, at
+the exterior LOD in each report, 72 main carbins have an `interior` subsection
+on `tail_light` or `tail_light2`. In both games the pixel shader reads the
+brake register (`forza-lenses-re.md` §2). `TOY_Camry_07` already draws its
+original cabin. The other 71 (63 FM4, 8 FH1, 31 make codes) lost 389 lamp
+triangles when the whole section was replaced. The same filter lost a
+24-triangle `reverse_light` bulb on `MAZ_RoadsterMazdaspeed_01`. The
+`head_light` panel on the dashboard of `POR_54_911GT3Cup_11` has no glow
+term in Forza. Treating that as an exterior headlight lit up the dashboard
+white under mask 5 in a control build.
+
+`chase.exterior_sections` keeps the original emitter subsections and their
+vertex pools. `LampPlan.tri_lamp` uses (subsection identity, triangle index)
+to supply semantic 9 byte 2, the UPVH light id plus one. Preserve the matching
+optics too. The Camaro SS places four `detail_glass_red` triangles over its
+four emitters, the Rampage Challenger has four `lights_glass` triangles and
+the FR-S has a five-triangle `textured_reflector` behind the lamp. Plain
+`reflector` also occurs on distant cabin trim, e.g. the Commodore race cars'
+28 triangles at Forza z = -0.56 m with their stop lamp at +1.79 m. The S4
+2000 and Camaro SS also have a cockpit `tail_light_lod0` in the same section.
+Only the main carbin supplies the lamp in the chase view. The head view and
+the original-cabin fallback keep their own geometry.
+
+**Clearance.** The two carbins disagree on housing geometry. Projecting the
+source triangles over the old exterior from directly behind (960×540, 6°
+pitch, distance 1.6, rear audit box) put cockpit trim in front of all 394
+visible TSX lamp pixels and all 176 HSV W427 pixels. Clearing only the path
+to the host's rest chase eye still left both dark in the angled rear audit.
+The TSX shelf crosses the horizontal path 117 mm behind the lamp. The
+chase eye is 1.08 m above it and 4.33 m back.
+
+For each emitting triangle, `chase_lamps` takes its convex hull with the
+eye from VO3D p301 + p304 and p302 (Driver 1.04 `0x005b2c2f` and
+`0x005af51b`, see `chase_camera`) and sweeps that hull parallel to the
+longitudinal axis towards the corresponding end of the car. This includes
+the straight path out at lamp height and the view from above. Each silhouette
+edge sweeps out a plane. Clip only the replacement section against these
+half-spaces, interpolating position, both UVs, normal and AO on its original
+triangles. The lamp stays at the source coordinates. Body, glass and other
+sections can still occlude it. The ring and rear-half fallbacks cull this
+same mesh.
+
+**Prediction and check.** The 2009 M5's four source triangles should survive
+once each, bound to Brakes, even with the cockpit wheel and cabin. In
+`lamp_audit`, check the three corners of each source stop triangle against
+brake-responsive exterior triangles (mask 6 above mask 4), allowing half
+a DSF position step (1/4096 m) and the placement report's four-decimal
+rounding. Separately compare the brake-minus-running response at visible
+source pixels through the layer stack. This catches a lamp too small to
+move the whole-end score and distinguishes missing geometry from occlusion.
+
 **Kind-2 packing (#578).** The historical #572 counts above predate the
 material and decal changes. See `spool-limits.md`, "Exterior cabin packing",
 for the retry on rejected cabin levels, including variant costs and the
