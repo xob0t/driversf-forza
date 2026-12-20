@@ -151,6 +151,17 @@ class Writer(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, name):
                     tree.encode()
 
+    def test_last_dispatchable_descriptor(self):
+        tree = _tree()
+        tree.anim_descriptors = bytes(256 * 16)
+        tree.anim_keys = bytes(1024 * 16)
+        body = tree.root.children[0]
+        body.children.append(_node(1, 124, 3, 3, tracks=(127, 128)))
+        self.assertEqual(Tree.decode(tree.encode()).anim_descriptors, tree.anim_descriptors)
+        body.children[-1] = _node(1, 124, 3, 3, tracks=(127, 129))
+        with self.assertRaisesRegex(ValueError, "animation range"):
+            tree.encode()
+
     def test_limits_and_order(self):
         tree = _tree()
         body = tree.root.children[0]

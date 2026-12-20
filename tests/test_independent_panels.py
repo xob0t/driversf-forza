@@ -1,0 +1,237 @@
+"""Independent panel allocation and ownership with synthetic data."""
+
+import struct
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from tests.test_upvh_writer import _model, _node, _tree
+
+from dsfforza.convert.damage.core import Box
+from dsfforza.convert.damage.host import host_panels
+from dsfforza.convert.damage.independent import PanelGroup, allocate, rebind_fields, validate_groups
+from dsfforza.convert.damage.plan import DamagePlan
+from dsfforza.formats import panel_animation as pa
+from dsfforza.formats import upvh
+from dsfforza.formats.panel_animation import Key, Track
+from dsfforza.formats.upvh_writer import Tree
+
+_KEYS = (Key(0, 0, 0, 0), Key(0, 0, 0, 1))
+_SPEED = Track(1, _KEYS, _KEYS, b"opaque")
+_GROUP = PanelGroup(("blade",), (0, 1, -2), (_SPEED,))
+
+
+_ARM = replace(_GROUP, sections=("arm",), pivot=(0, 0, -1))
+
+
+def _fixture():
+    tree = _tree()
+    body = tree.root.children[0]
+    spoiler = _node(1, 124, 3, 3, bodies=bytes(176))
+    spoiler.collision = _model(1)
+    bumper = _node(1, 36, 4, 4, bodies=bytes(176), hinges=b"b" * 48)
+    bumper.collision = _model(2)
+    body.children.extend((spoiler, bumper))
+    ids = [b"mainpart"]
+    for n in tree.root.walk():
+        if n.record.uid:
+            n.record.uid = len(ids).to_bytes(8, "little")
+            ids.append(n.record.uid)
+    modl = bytearray(16 + 96 * len(ids))
+    struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+    for i, uid in enumerate(ids):
+        struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+    return tree, bytes(modl)
+
+
+class IndependentPanels(unittest.TestCase):
+    def test_exact_section_ownership(self):
+        body = [SimpleNamespace(name=name) for name in ("blade", "base", "arm")]
+        arm = replace(_GROUP, sections=("arm", "base"), tracks=(_SPEED, replace(_SPEED, kind=0)))
+        validate_groups((_GROUP, arm), body)
+        for bad in (
+            _GROUP,
+            replace(arm, sections=()),
+            replace(arm, sections=("Arm",)),
+            replace(arm, sections=("base", "base")),
+            replace(arm, tracks=()),
+            replace(arm, tracks=(replace(_SPEED, kind=4),)),
+            replace(arm, pivot=(0, float("nan"), 0)),
+        ):
+            with self.assertRaises(ValueError):
+                validate_groups((_GROUP, bad), body)
+        with self.assertRaises(ValueError):
+            validate_groups((_GROUP,), body + body)
+
+    def test_reuse_and_replacement_keep_unrelated_and_disabled_tracks(self):
+        tree, modl = _fixture()
+        spoiler = tree.root.children[0].children[-2]
+        spoiler.entries["hinges"] = bytes(48)
+        other = replace(_SPEED, kind=3)
+        data = pa.write(tree.encode(), pa.Animation((other, _SPEED, _SPEED), {2: range(1), 6: range(1, 2)}))
+        a = allocate(data, modl, (_GROUP,), b"seed")
+        self.assertEqual(a.modl, modl)
+        self.assertEqual(a.owner, (3, 3))
+        self.assertEqual(a.sections, {"blade": (3, 3)})
+        anim = pa.read(a.hierarchy)
+        self.assertEqual(anim.bindings, {2: range(1), 6: range(3, 4)})
+        self.assertEqual(anim.tracks, (other, _SPEED, _SPEED, _SPEED))
+        h = upvh.parse(a.hierarchy)
+        self.assertEqual(h.vec4s("hinges")[h.records[6].hinge][:3], _GROUP.pivot)
+        self.assertEqual(h.table("bodies"), upvh.parse(data).table("bodies"))
+        self.assertEqual(h.data[h.pdl_offset :], data[upvh.parse(data).pdl_offset :])
+        plan = object.__new__(DamagePlan)
+        plan.independent = a
+        self.assertEqual(
+            plan.panel_skin({"blade": b"abcd", "fixed": b"1234"}), {"blade": b"\x03\x03cd", "fixed": b"1234"}
+        )
+
+    def test_damage_report_keeps_placed_pivot(self):
+        tree, modl = _fixture()
+        a = allocate(tree.encode(), modl, (_GROUP,), b"seed")
+        plan = object.__new__(DamagePlan)
+        plan.independent = a
+        plan.panels = host_panels(a.hierarchy, a.modl)
+        plan.boxes = {a.owner: [(-1, 0.2, -3), (1, 1.2, -1)]}
+        plan.opts = SimpleNamespace(hull=False)
+        plan.report = {}
+        plan.car = SimpleNamespace(folder=None)
+        with (
+            patch.object(plan, "_host_box", return_value=Box((-1, 0, -3), (1, 1, -1))),
+            patch.object(plan, "_remount_mirrors", side_effect=lambda data: (data, {})),
+            patch("dsfforza.convert.damage.plan.wing_articulated", return_value=True),
+        ):
+            data, report = plan.patch_upvh(a.hierarchy)
+        h = upvh.parse(data)
+        pivot = h.vec4s("hinges")[h.records[6].hinge][:3]
+        self.assertEqual(pivot, _GROUP.pivot)
+        self.assertEqual(report["record 6"]["hinge"], list(pivot))
+
+    def test_children_remap_bumper_without_stealing_its_body(self):
+        tree, modl = _fixture()
+        data = tree.encode()
+        a = allocate(data, modl, (_GROUP, _ARM), b"seed")
+        plan = object.__new__(DamagePlan)
+        plan.independent = a
+        plan.panels = host_panels(a.hierarchy, a.modl)
+        self.assertEqual(plan.panels_with((124,)), [])
+        h = upvh.parse(a.hierarchy)
+        self.assertEqual(a.sections, {"blade": (4, 4), "arm": (5, 5)})
+        self.assertEqual(upvh.parents(h)[6:], [1, 6, 6, 1])
+        self.assertEqual(h.records[6].raw[12], 1)
+        self.assertEqual([r.hinge for r in h.records[6:]], [-1, 1, 2, 3])
+        self.assertEqual([r.body for r in h.records[6:]], [1, -1, -1, 2])
+        self.assertEqual(h.table("hinges")[3], b"b" * 48)
+        self.assertEqual(a.moved[:, 4].tolist(), [6, 6])
+        self.assertEqual([(r.slot, r.model) for r in h.records[6:]], [(3, 3), (4, 4), (5, 5), (6, 6)])
+        self.assertEqual(pa.read(a.hierarchy).bindings, {7: range(1), 8: range(1, 2)})
+        self.assertEqual([r.uid for r in h.records[7:9]], upvh.modl_part_uids(a.modl)[-2:])
+        self.assertEqual(h.data[h.pdl_offset :], data[upvh.parse(data).pdl_offset :])
+        self.assertEqual(
+            [n.collision for n in Tree.decode(a.hierarchy).root.walk()][6:], [_model(1), None, None, _model(2)]
+        )
+        # An earlier insertion cannot change which pivots are restored.
+        later = Tree.decode(a.hierarchy)
+        later.root.children[0].children.insert(0, _node(17, 0, lights=bytes(64)))
+        later.root.children[0].children[-2].children[1].entries["hinges"] = bytes(48)
+        result = upvh.parse(a.finish(later.encode()))
+        self.assertEqual(result.vec4s("hinges")[result.records[9].hinge][:3], _ARM.pivot)
+
+    def test_detect_even_decodable_stale_writes_after_table_edits(self):
+        tree, modl = _fixture()
+        a = allocate(tree.encode(), modl, (_GROUP, _ARM), b"seed")
+        edited = Tree.decode(a.hierarchy)
+        body = edited.root.children[0]
+        body.children.insert(0, _node(3, 77, markers=b"x" * 32))
+        body.children.insert(0, _node(17, 0, lights=bytes(64)))
+        data = edited.encode()
+        self.assertEqual(a.finish(data), data)
+        h = upvh.parse(data)
+        self.assertEqual(pa.read(data).bindings, {9: range(1), 10: range(1, 2)})
+        # +10 is the opaque descriptor tail. A changed key component and
+        # exchanged bindings also pass the codec's structural checks.
+        for at in (h.offsets["anim_descriptors"] + 10, h.offsets["anim_keys"] + 16):
+            bad = bytearray(data)
+            bad[at] ^= 1
+            pa.read(bytes(bad))
+            with self.assertRaisesRegex(ValueError, "changed after allocation"):
+                a.finish(bytes(bad))
+        bad = bytearray(data)
+        for i in (9, 10):
+            bad[upvh.HEADER_SIZE + i * upvh.RECORD_SIZE + 0x28] ^= 1
+        pa.read(bytes(bad))
+        with self.assertRaisesRegex(ValueError, "changed after allocation"):
+            a.finish(bytes(bad))
+
+    def test_capacity_and_unsupported_ownership(self):
+        for slots, models, hinges in ((31, 31, 1), (4, 63, 1), (4, 4, 31)):
+            tree, modl = _fixture()
+            body = tree.root.children[0]
+            for i in range(5, models + 1):
+                body.children.append(_node(1, 36, i if i <= slots else -1, i))
+            for _ in range(hinges - 2):
+                body.children.append(_node(3, 10, markers=bytes(32), hinges=bytes(48)))
+            with self.assertRaisesRegex(ValueError, "limit"):
+                allocate(tree.encode(), modl, (_GROUP, _ARM), b"seed")
+        tree, modl = _fixture()
+        body = tree.root.children[0]
+        body.children[-1].record.uid = body.children[-2].record.uid
+        with self.assertRaisesRegex(ValueError, "shared"):
+            allocate(tree.encode(), modl, (_GROUP,), b"seed")
+
+    def test_rollback_on_field_failure(self):
+        target = SimpleNamespace(payload=b"old")
+        buf = bytearray(b"\x04\x04XY")
+        moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+        moved[:, 4] = [6, 7]
+        rows = [(target, buf, np.frombuffer(buf, np.uint8).reshape(1, 4), 4)]
+        with (
+            patch("dsfforza.convert.forza2dsf.hubs._buffers", return_value=rows),
+            patch("dsfforza.convert.damage.host_cache.host_setup", side_effect=ValueError("invalid donor")),
+            self.assertRaisesRegex(ValueError, "invalid donor"),
+        ):
+            rebind_fields(None, (object(), None, None), moved)
+        self.assertEqual(target.payload, b"old")
+        self.assertEqual(buf, b"\x06\x07XY")
+
+    def test_bind_and_assign_after_failed_preflight(self):
+        tree, modl = _fixture()
+        h = SimpleNamespace(tag="UPVH", payload=tree.encode())
+        m = SimpleNamespace(tag="MODL", payload=modl)
+        full = SimpleNamespace(children=[SimpleNamespace(tag="NONR", children=[h, m])])
+        plan = object.__new__(DamagePlan)
+        plan._entries = (None, full, None, None)
+        plan.upvh = h.payload
+        plan._assign, plan._members, plan.report = {}, {}, {}
+        cache = {"original": True}
+        plan._host_cache = cache
+        plan.full_field = SimpleNamespace(by_pair={(3, 3): object()})
+        plan.chassis = (0, 0)
+        plan.place = SimpleNamespace(dy=0, dz=0)
+
+        def section(name):
+            return SimpleNamespace(
+                name=name,
+                subsections=[SimpleNamespace(lod=i, tri_array=lambda: np.array([[0, 1, 2]])) for i in (1, 3, 4, 5)],
+            )
+
+        blade, deck = section("blade"), section("trunk")
+        plan.car = SimpleNamespace(folder=None, body=[blade, deck])
+        with patch("dsfforza.convert.damage.plan.wing_articulated", return_value=True):
+            bad = replace(_GROUP, tracks=(replace(_SPEED, rotation=_KEYS[:1]),))
+            self.assertFalse(plan.bind_panels((bad,), seed=b"seed"))
+            self.assertIs(plan._host_cache, cache)
+            self.assertIsNone(plan.independent)
+            self.assertEqual((m.payload, h.payload), (modl, tree.encode()))
+            self.assertTrue(plan.bind_panels((_GROUP,), seed=b"seed"))
+        self.assertEqual(cache, {"original": True})
+        self.assertIsNone(plan._host_cache)
+        self.assertEqual(plan.upvh, h.payload)
+        self.assertEqual(pa.read(h.payload).bindings, {6: range(1)})
+        for moving, fixed in zip(blade.subsections, deck.subsections, strict=True):
+            assign = plan.assignment(plan.car.body, moving.lod)
+            self.assertEqual(assign, {(id(moving), 0): (3, 3), (id(fixed), 0): (0, 0)})
+        with self.assertRaisesRegex(ValueError, "before assigning"):
+            plan.bind_panels((_GROUP,), seed=b"seed")

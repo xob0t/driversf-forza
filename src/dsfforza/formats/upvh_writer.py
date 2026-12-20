@@ -116,6 +116,8 @@ def _check_bindings(nodes: list[Node], tracks: int) -> None:
     for node in nodes:
         first, count = struct.unpack_from("<bB", node.record.raw, 0x28)
         if count:
+            # 00876FD5 zero-extends the sum to a byte. FF means no
+            # descriptor. See research/panel-playback.md, Counts and binding.
             indices = range(first, first + count)
             if first < 0 or first + count > min(tracks, 0xFF) or used.intersection(indices):
                 raise ValueError("invalid animation range")

@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
+from dsfforza.convert.damage import independent as panel_binding
 from dsfforza.convert.damage.core import (
     _SHELLS,
     BODY,
@@ -455,6 +456,8 @@ class DamagePlan:
     """Everything the damage conversion needs from the host, read before the
     converter replaces the host's geometry."""
 
+    independent: panel_binding.Allocation | None = None
+
     def __init__(
         self,
         stream,
@@ -477,6 +480,7 @@ class DamagePlan:
         self.car = car
         self.log = log
         nonr = child(full, "NONR")
+        self._entries = stream, full, exterior, interior
         self.upvh = payload(stream, child(nonr, "UPVH"))
         cache_key = None
         if host_cache is not None:
@@ -534,9 +538,73 @@ class DamagePlan:
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
 
+    def bind_panels(self, groups: tuple[panel_binding.PanelGroup, ...], *, seed: bytes) -> bool:
+        """Install the complete plan before the first lighting or geometry assignment."""
+        if not groups:
+            return False
+        if self._assign or self.independent:
+            raise ValueError("bind panels once, before assigning geometry")
+        stream, full, exterior, interior = self._entries
+        nonr = child(full, "NONR")
+        modl = child(nonr, "MODL")
+        try:
+            allocation = self._allocate_panels(groups, payload(stream, modl), seed)
+            panels = host_panels(allocation.hierarchy, allocation.modl)
+            if len(groups) > 1:
+                fields = panel_binding.rebind_fields(stream, (full, exterior, interior), allocation.moved)
+                self.full_field, self.ext_field, self.int_uv1 = fields
+        except (ValueError, OverflowError) as exc:
+            self.report["independent_panels"] = {"fallback": str(exc)}
+            return False
+        self.independent = allocation
+        self.upvh = child(nonr, "UPVH").payload = allocation.hierarchy
+        modl.payload = allocation.modl
+        self.panels = panels
+        # Source ownership and numbering can change between budget retries.
+        # Do not read or populate assignment or field caches for another plan.
+        self._host_cache = None
+        self._motion, self._grids, self._disp_cache, self._uv1_cache = {}, {}, {}, {}
+        self.report["independent_panels"] = {
+            "owner": allocation.owner,
+            "groups": [
+                {
+                    "sections": group.sections,
+                    "pair": pair,
+                    "part": panels[pair].part,
+                    "hinge": panels[pair].record.hinge,
+                }
+                for pair, group in allocation.groups.items()
+            ],
+        }
+        return True
+
+    def _allocate_panels(self, groups, modl, seed):
+        if wing_articulated(self.car.folder) is not True:
+            raise ValueError("no in-race source wing")
+        panel_binding.validate_groups(groups, self.car.body)
+        allocation = panel_binding.allocate(self.upvh, modl, groups, seed)
+        if allocation.owner not in self.full_field.by_pair:
+            raise ValueError("no donor geometry for spoiler collision")
+        return allocation
+
+    def _bodyless_child(self, pair):
+        return self.independent and pair in self.independent.groups and pair != self.independent.owner
+
+    def panel_skin(self, skin: dict[str, bytes] | None) -> dict[str, bytes]:
+        """Also bind the shadow pass, which bypasses _geometry."""
+        from dsfforza.convert.forza2dsf.vertices import RIGID
+
+        result = dict(skin or {})
+        if self.independent:
+            for name, pair in self.independent.sections.items():
+                result[name] = bytes(pair) + result.get(name, RIGID)[2:]
+        return result
+
     # -- panel lookup --
     def panels_with(self, roles) -> list[Panel]:
-        return [p for p in self.panels.values() if p.role in roles]
+        # Keep stationary geometry out of both the moving parts and their shared collision box.
+        reserved = (*self.independent.groups, self.independent.owner) if self.independent else ()
+        return [p for p in self.panels.values() if p.role in roles and p.pair not in reserved]
 
     def _partner(self, pair) -> tuple | None:
         """The other side's panel of a sided role (mirror +x for mirror -x)."""
@@ -1134,8 +1202,9 @@ class DamagePlan:
         for section in sections:
             kind, roles = section_rule(section.name)
             is_interior_sec = section.name.lower() == "interior"
-            if kind == "fixed" and not is_interior_sec:
-                pair = self._first(roles) or self.chassis
+            assigned = self.independent.sections.get(section.name) if self.independent else None
+            if assigned is not None or (kind == "fixed" and not is_interior_sec):
+                pair = assigned or self._first(roles) or self.chassis
                 total_t = 0
                 for sub in section.subsections:
                     if sub.lod != lod:
@@ -1503,7 +1572,9 @@ class DamagePlan:
             )
             pts = self._finish(builder, subs, pair, f, record_box=record_box)
             if record_box:
-                self.boxes[pair] += pts
+                # The assembly has a single body and collision model.
+                owner = self.independent.owner if self._bodyless_child(pair) else pair
+                self.boxes[owner] += pts
             if subs:
                 out[pair] = subs
                 self.drawn.add(pair)
@@ -2687,7 +2758,12 @@ class DamagePlan:
         if non_seam_pos:
             all_ns_pos = non_seam_pos[0] if len(non_seam_pos) == 1 else np.concatenate(non_seam_pos, axis=0)
             all_ns_rc = non_seam_rc[0] if len(non_seam_rc) == 1 else np.concatenate(non_seam_rc)
-            all_ns_disp = self._disp_array(f, pair, all_ns_pos, all_ns_rc)
+            if self._bodyless_child(pair):
+                # Bodyless child of a damage panel, as on 160 record 55.
+                # No independent crush field. See research/hierarchy.md.
+                all_ns_disp = np.zeros_like(all_ns_pos)
+            else:
+                all_ns_disp = self._disp_array(f, pair, all_ns_pos, all_ns_rc)
         else:
             all_ns_disp = np.empty((0, 3), dtype=np.float64)
         if seam_disp_asks:
@@ -3034,10 +3110,12 @@ class DamagePlan:
                 if r.hinge >= 0:
                     at = h.offsets["hinges"] + r.hinge * 0x30
                     old = struct.unpack_from("<3f", out, at)
-                    new = hb.to(fb, old)
-                    if abs(old[0]) < 0.02 and centred:
+                    # The animation pivot is already in placed vehicle coordinates.
+                    group = self.independent.groups.get(pair) if self.independent else None
+                    new = group.pivot if group else hb.to(fb, old)
+                    if not group and abs(old[0]) < 0.02 and centred:
                         new = (old[0],) + new[1:]  # keep centred hinges centred
-                    if math.dist(old, new) > MAX_HINGE_MOVE:
+                    if not group and math.dist(old, new) > MAX_HINGE_MOVE:
                         entry["hinge_kept"] = round(math.dist(old, new), 3)  # implausible: keep the host's
                         new = old
                     struct.pack_into("<3f", out, at, *new)
@@ -3085,7 +3163,8 @@ class DamagePlan:
                 if raised:
                     report["hull"]["bottom_raised"] = round(raised, 3)
         self.report["upvh"] = report
-        return bytes(out), report
+        data = bytes(out)
+        return (self.independent.finish(data) if self.independent else data), report
 
     # A side mirror's record hangs under the record of what the mirror is mounted on,
     # and moves with it: vanilla mirrors sit on the door skin and hang under the door
