@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 11
+ABI_VERSION = 12
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -903,6 +903,133 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         _C_I32,
     ),
     "dsff_grid_destroy": ([_C_VOID_P], None),
+    "dsff_refine_box": (
+        [
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_U8_P,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_I64,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_DBL_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_body_sky_bvh_query_mt": (
+        [_C_VOID_P, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_body_sky_mt": (
+        [_C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_I32, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_dash_quad_layer_box": (
+        [
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT,
+            _C_FLT_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32_P,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I32,
+    ),
+    "dsff_dash_tjunction_hits": (
+        [
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I64,
+            _C_I64_P,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_uv1_lookup_handle": (
+        [
+            _C_VOID_P,
+            _C_I64_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64_P,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_damage_votes_create": (
+        [_C_DBL_P, _C_DBL_P, _C_DBL_P, _C_I64_P, _C_I64_P, _C_I32_P, _C_I32_P, _C_I64],
+        _C_VOID_P,
+    ),
+    "dsff_damage_votes_query": (
+        [_C_VOID_P, _C_DBL_P, _C_U8_P, _C_DBL_P, _C_I64, _C_DBL, _C_DBL, _C_I32, _C_DBL, _C_I32_P, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_damage_votes_destroy": ([_C_VOID_P], None),
+    "dsff_exposed_smooth_labels": (
+        [_C_I32_P, _C_DBL_P, _C_I64_P, _C_I64, _C_I32, _C_DBL, _C_I32, _C_DBL, _C_I32_P],
+        _C_I32,
+    ),
+    "dsff_encode_vertices": (
+        [_C_I32, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_U8_P, _C_DBL_P, _C_I64, _C_DBL, _C_U8_P],
+        _C_I32,
+    ),
     "dsff_exposed_ray_visibility": (
         [
             _C_DBL_P,
@@ -1475,6 +1602,8 @@ def body_sky(
     tri: np.ndarray,
     hemi: np.ndarray,
     normal_eps: float,
+    *,
+    threads: int = 1,
 ) -> np.ndarray | None:
     hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
     if hemi_c.ndim != 2 or hemi_c.shape[1] != 3 or len(hemi_c) == 0:
@@ -1498,17 +1627,32 @@ def body_sky(
     sky = np.empty(len(pts_c), dtype=np.float64)
     if len(pts_c) == 0:
         return sky
-    rc = lib.dsff_body_sky(
-        pts_c.ctypes.data_as(_C_DBL_P),
-        nrm_c.ctypes.data_as(_C_DBL_P),
-        len(pts_c),
-        tri_c.ctypes.data_as(_C_DBL_P),
-        len(tri_c),
-        hemi_c.ctypes.data_as(_C_DBL_P),
-        len(hemi_c),
-        float(normal_eps),
-        sky.ctypes.data_as(_C_DBL_P),
-    )
+    n_threads = max(1, int(threads))
+    if n_threads > 1:
+        rc = lib.dsff_body_sky_mt(
+            pts_c.ctypes.data_as(_C_DBL_P),
+            nrm_c.ctypes.data_as(_C_DBL_P),
+            len(pts_c),
+            tri_c.ctypes.data_as(_C_DBL_P),
+            len(tri_c),
+            hemi_c.ctypes.data_as(_C_DBL_P),
+            len(hemi_c),
+            float(normal_eps),
+            n_threads,
+            sky.ctypes.data_as(_C_DBL_P),
+        )
+    else:
+        rc = lib.dsff_body_sky(
+            pts_c.ctypes.data_as(_C_DBL_P),
+            nrm_c.ctypes.data_as(_C_DBL_P),
+            len(pts_c),
+            tri_c.ctypes.data_as(_C_DBL_P),
+            len(tri_c),
+            hemi_c.ctypes.data_as(_C_DBL_P),
+            len(hemi_c),
+            float(normal_eps),
+            sky.ctypes.data_as(_C_DBL_P),
+        )
     return sky if rc == 0 else None
 
 
@@ -3402,9 +3546,11 @@ class BodySkyBvh:
         nrm: np.ndarray,
         hemi: np.ndarray,
         normal_eps: float,
+        *,
+        threads: int = 1,
     ) -> np.ndarray | None:
         """Compute single-sided cosine-weighted sky visibility against this BVH."""
-        return body_sky_bvh_query(self, pts, nrm, hemi, normal_eps)
+        return body_sky_bvh_query(self, pts, nrm, hemi, normal_eps, threads=threads)
 
     def ray_hits(
         self,
@@ -3457,6 +3603,8 @@ def body_sky_bvh_query(
     nrm: np.ndarray,
     hemi: np.ndarray,
     normal_eps: float,
+    *,
+    threads: int = 1,
 ) -> np.ndarray | None:
     """Query sky visibility `(N,)` float64 using a persistent `BodySkyBvh` handle."""
     hemi_c = np.ascontiguousarray(hemi, dtype=np.float64)
@@ -3471,16 +3619,30 @@ def body_sky_bvh_query(
     sky = np.empty(len(pts_c), dtype=np.float64)
     if len(pts_c) == 0:
         return sky
-    rc = bvh._lib.dsff_body_sky_bvh_query(
-        _C_VOID_P(bvh._handle),
-        pts_c.ctypes.data_as(_C_DBL_P),
-        nrm_c.ctypes.data_as(_C_DBL_P),
-        len(pts_c),
-        hemi_c.ctypes.data_as(_C_DBL_P),
-        len(hemi_c),
-        float(normal_eps),
-        sky.ctypes.data_as(_C_DBL_P),
-    )
+    n_threads = max(1, int(threads))
+    if n_threads > 1:
+        rc = bvh._lib.dsff_body_sky_bvh_query_mt(
+            _C_VOID_P(bvh._handle),
+            pts_c.ctypes.data_as(_C_DBL_P),
+            nrm_c.ctypes.data_as(_C_DBL_P),
+            len(pts_c),
+            hemi_c.ctypes.data_as(_C_DBL_P),
+            len(hemi_c),
+            float(normal_eps),
+            n_threads,
+            sky.ctypes.data_as(_C_DBL_P),
+        )
+    else:
+        rc = bvh._lib.dsff_body_sky_bvh_query(
+            _C_VOID_P(bvh._handle),
+            pts_c.ctypes.data_as(_C_DBL_P),
+            nrm_c.ctypes.data_as(_C_DBL_P),
+            len(pts_c),
+            hemi_c.ctypes.data_as(_C_DBL_P),
+            len(hemi_c),
+            float(normal_eps),
+            sky.ctypes.data_as(_C_DBL_P),
+        )
     return sky if rc == 0 else None
 
 
@@ -4004,3 +4166,474 @@ def exposed_ray_visibility(
         p_p,
     )
     return (best_miss, best_panel) if rc == 0 else None
+
+
+def refine_box(
+    cov: np.ndarray,
+    box: tuple[int, int, int],
+    obs_valid: np.ndarray,
+    obs_car_valid: np.ndarray,
+    b_sum: int,
+    step_xy: int,
+    step_h: int,
+    max_iters: int,
+) -> tuple[int, int, int, float] | None:
+    """Exact sequential coordinate descent matching `gui_assets._refine_box` bit-for-bit."""
+    lib = load()
+    if lib is None or max_iters < 0:
+        return None
+    cov_c = np.ascontiguousarray(cov, dtype=np.uint8)
+    valid_c = np.ascontiguousarray(obs_valid, dtype=np.uint8)
+    car_c = np.ascontiguousarray(obs_car_valid, dtype=np.uint8)
+    if cov_c.ndim != 2 or valid_c.ndim != 2 or car_c.shape != valid_c.shape:
+        return None
+    tx1_in, ty1_in, ch_in = int(box[0]), int(box[1]), int(box[2])
+    tx_out, ty_out, ch_out = _C_I32(), _C_I32(), _C_I32()
+    best_out = _C_DBL()
+    rc = lib.dsff_refine_box(
+        cov_c.ctypes.data_as(_C_U8_P),
+        int(cov_c.shape[0]),
+        int(cov_c.shape[1]),
+        valid_c.ctypes.data_as(_C_U8_P),
+        car_c.ctypes.data_as(_C_U8_P),
+        int(valid_c.shape[0]),
+        int(valid_c.shape[1]),
+        int(b_sum),
+        tx1_in,
+        ty1_in,
+        ch_in,
+        int(step_xy),
+        int(step_h),
+        int(max_iters),
+        ctypes.byref(tx_out),
+        ctypes.byref(ty_out),
+        ctypes.byref(ch_out),
+        ctypes.byref(best_out),
+    )
+    return (int(tx_out.value), int(ty_out.value), int(ch_out.value), float(best_out.value)) if rc == 0 else None
+
+
+def _unpack_quad_tex(tex) -> tuple[np.ndarray | None, int, float, float, float, float] | None:
+    if tex is None:
+        return None, 0, 0.0, 0.0, 1.0, 1.0
+    if isinstance(tex, tuple):
+        _, img, (pu, pv, su, sv) = tex
+        has_xf = 1
+    else:
+        img = tex
+        pu, pv, su, sv = 0.0, 0.0, 1.0, 1.0
+        has_xf = 0
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    if img_c.ndim != 3 or img_c.shape[2] != 4:
+        return None
+    return img_c, has_xf, float(pu), float(pv), float(su), float(sv)
+
+
+def dash_quad_layer_box(
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    mat,
+    t,
+    ox: float,
+    oy: float,
+    scale: float,
+    colour,
+    op: float,
+    tex,
+    *,
+    pres_w: float = 1280.0,
+    pres_h: float = 720.0,
+) -> tuple | None:
+    """Exact C++ translation of `dash_scene.Canvas._quad_layer_box`: returns `('empty',)` or `(y0, x0, rgb, a)`."""
+    lib = load()
+    if lib is None:
+        return None
+    col = np.array(colour, np.float32)
+    op_a = np.float32(col[3] * op)
+    if op_a == 0.0:
+        return ("empty",)
+    unpacked = _unpack_quad_tex(tex)
+    if unpacked is None:
+        return None
+    img_c, has_xf, pu, pv, su, sv = unpacked
+    img_p = img_c.ctypes.data_as(_C_FLT_P) if img_c is not None else ctypes.cast(0, _C_FLT_P)
+    ih = int(img_c.shape[0]) if img_c is not None else 0
+    iw = int(img_c.shape[1]) if img_c is not None else 0
+    oy_c, ox_c, oh_c, ow_c, const_c = _C_I32(), _C_I32(), _C_I32(), _C_I32(), _C_I32()
+    rgb_p, a_p = _C_VOID_P(), _C_VOID_P()
+    try:
+        rc = lib.dsff_dash_quad_layer_box(
+            int(x0),
+            int(x1),
+            int(y0),
+            int(y1),
+            float(mat[0, 0]),
+            float(mat[0, 1]),
+            float(mat[1, 0]),
+            float(mat[1, 1]),
+            float(t[0]),
+            float(t[1]),
+            float(ox),
+            float(oy),
+            float(scale),
+            float(pres_w),
+            float(pres_h),
+            float(col[0]),
+            float(col[1]),
+            float(col[2]),
+            float(op_a),
+            img_p,
+            ih,
+            iw,
+            has_xf,
+            pu,
+            pv,
+            su,
+            sv,
+            ctypes.byref(oy_c),
+            ctypes.byref(ox_c),
+            ctypes.byref(oh_c),
+            ctypes.byref(ow_c),
+            ctypes.byref(const_c),
+            ctypes.byref(rgb_p),
+            ctypes.byref(a_p),
+        )
+        if rc == 0:
+            return ("empty",)
+        if rc == -2:
+            return None
+        if rc < 0:
+            raise MemoryError("dsff_dash_quad_layer_box allocation failed")
+        h, w = int(oh_c.value), int(ow_c.value)
+        if const_c.value:
+            rgb = np.broadcast_to(col[:3] * op_a, (h, w, 3))
+            alpha = np.broadcast_to(op_a, (h, w))
+        else:
+            rgb = _take_array(rgb_p.value or 0, h * w * 3, np.float32).reshape(h, w, 3)
+            alpha = _take_array(a_p.value or 0, h * w, np.float32).reshape(h, w)
+    finally:
+        if rgb_p.value:
+            lib.dsff_accel_free(rgb_p.value)
+        if a_p.value:
+            lib.dsff_accel_free(a_p.value)
+    return int(oy_c.value), int(ox_c.value), rgb, alpha
+
+
+def dash_tjunction_hits(
+    edges: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    orig_ids: np.ndarray,
+    y_index: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Batch C++ translation of `digital_dash._edge_tjunction_hits`: returns `(offsets, hit_x, hit_y)`."""
+    lib = load()
+    if lib is None:
+        return None
+    e_c = np.ascontiguousarray(edges, dtype=np.float64).reshape(-1, 4)
+    xs_c = np.ascontiguousarray(xs, dtype=np.float64).ravel()
+    ys_c = np.ascontiguousarray(ys, dtype=np.float64).ravel()
+    oid_c = np.ascontiguousarray(orig_ids, dtype=np.int32).ravel()
+    n_edges = len(e_c)
+    n_pts = len(xs_c)
+    if len(ys_c) != n_pts or len(oid_c) != n_pts:
+        return None
+    if y_index is not None:
+        ys_y_c = np.ascontiguousarray(y_index[0], dtype=np.float64).ravel()
+        xs_y_c = np.ascontiguousarray(y_index[1], dtype=np.float64).ravel()
+        oy_c = np.ascontiguousarray(y_index[2], dtype=np.int32).ravel()
+        if len(ys_y_c) != n_pts or len(xs_y_c) != n_pts or len(oy_c) != n_pts:
+            return None
+        ys_y_p = ys_y_c.ctypes.data_as(_C_DBL_P) if n_pts else ctypes.cast(0, _C_DBL_P)
+        xs_y_p = xs_y_c.ctypes.data_as(_C_DBL_P) if n_pts else ctypes.cast(0, _C_DBL_P)
+        oy_p = oy_c.ctypes.data_as(_C_I32_P) if n_pts else ctypes.cast(0, _C_I32_P)
+    else:
+        ys_y_p = ctypes.cast(0, _C_DBL_P)
+        xs_y_p = ctypes.cast(0, _C_DBL_P)
+        oy_p = ctypes.cast(0, _C_I32_P)
+    offsets = np.empty(n_edges + 1, dtype=np.int64)
+    hx_p, hy_p = _C_VOID_P(), _C_VOID_P()
+    e_p = e_c.ctypes.data_as(_C_DBL_P) if n_edges else ctypes.cast(0, _C_DBL_P)
+    xs_p = xs_c.ctypes.data_as(_C_DBL_P) if n_pts else ctypes.cast(0, _C_DBL_P)
+    ys_p = ys_c.ctypes.data_as(_C_DBL_P) if n_pts else ctypes.cast(0, _C_DBL_P)
+    oid_p = oid_c.ctypes.data_as(_C_I32_P) if n_pts else ctypes.cast(0, _C_I32_P)
+    try:
+        total = lib.dsff_dash_tjunction_hits(
+            e_p,
+            n_edges,
+            xs_p,
+            ys_p,
+            oid_p,
+            ys_y_p,
+            xs_y_p,
+            oy_p,
+            n_pts,
+            offsets.ctypes.data_as(_C_I64_P),
+            ctypes.byref(hx_p),
+            ctypes.byref(hy_p),
+        )
+        if total == -2:
+            return None
+        if total < 0:
+            raise MemoryError("dsff_dash_tjunction_hits allocation failed")
+        hit_x = _take_array(hx_p.value or 0, total, np.float64)
+        hit_y = _take_array(hy_p.value or 0, total, np.float64)
+    finally:
+        if hx_p.value:
+            lib.dsff_accel_free(hx_p.value)
+        if hy_p.value:
+            lib.dsff_accel_free(hy_p.value)
+    return offsets, hit_x, hit_y
+
+
+def uv1_lookup_handle(
+    handle: GridHandle,
+    grid_values: np.ndarray,
+    tri_data: tuple,
+    q_pts: np.ndarray,
+    has_nrm: np.ndarray,
+    nrm_pts: np.ndarray,
+    k: int,
+    slack: float,
+    facing_weight: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fused persistent-GridHandle nearest-k + UV1 closest-triangle scoring + Neumaier3 interpolation."""
+    if handle is None or handle.closed:
+        return None
+    corners_p, edges_p, tnormals_p, tuvs_p = tri_data
+    n_tris = len(corners_p)
+    vals_c = np.ascontiguousarray(grid_values, dtype=np.int64).ravel()
+    q_c = np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
+    has_c = np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
+    nrm_c = np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    n_q = len(q_c)
+    if len(vals_c) != handle.n_pts or len(has_c) != n_q or len(nrm_c) != n_q or n_tris <= 0 or k <= 0:
+        return None
+    out_u = np.empty(n_q, dtype=np.float64)
+    out_v = np.empty(n_q, dtype=np.float64)
+    out_tri = np.empty(n_q, dtype=np.int64)
+    out_bad = np.empty(n_q, dtype=np.uint8)
+    if n_q == 0:
+        return out_u, out_v, out_tri, out_bad.view(bool)
+    rc = handle._lib.dsff_uv1_lookup_handle(
+        _C_VOID_P(handle._handle),
+        vals_c.ctypes.data_as(_C_I64_P),
+        corners_p.ctypes.data_as(_C_DBL_P),
+        edges_p.ctypes.data_as(_C_DBL_P),
+        tnormals_p.ctypes.data_as(_C_DBL_P),
+        tuvs_p.ctypes.data_as(_C_DBL_P),
+        n_tris,
+        q_c.ctypes.data_as(_C_DBL_P),
+        has_c.ctypes.data_as(_C_U8_P),
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        n_q,
+        int(k),
+        float(slack),
+        float(facing_weight),
+        out_u.ctypes.data_as(_C_DBL_P),
+        out_v.ctypes.data_as(_C_DBL_P),
+        out_tri.ctypes.data_as(_C_I64_P),
+        out_bad.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out_u, out_v, out_tri, out_bad.view(bool)
+
+
+class DamageVotesHandle:
+    """Opaque persistent CSR block-index handle for repeated `damage_votes` queries."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle = handle
+
+    @property
+    def closed(self) -> bool:
+        return self._handle == 0
+
+    def close(self) -> None:
+        """Release the native votes handle (idempotent)."""
+        h = self._handle
+        if h:
+            self._handle = 0
+            self._lib.dsff_damage_votes_destroy(_C_VOID_P(h))
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> DamageVotesHandle:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def query(
+        self,
+        q_pts: np.ndarray,
+        has_nrm: np.ndarray,
+        nrm_pts: np.ndarray,
+        cell: float,
+        facing_weight: float,
+        reach: float | None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        return damage_votes_query(self, q_pts, has_nrm, nrm_pts, cell, facing_weight, reach)
+
+
+def damage_votes_create(tri_data: tuple) -> DamageVotesHandle | None:
+    """Build a persistent native CSR block index over damage vote triangles."""
+    lib = load()
+    if lib is None:
+        return None
+    corners_p, edges_p, tnormals_p, lo_p, hi_p, rank_p, pair_p = tri_data
+    n_tris = len(corners_p)
+    if n_tris > 0x7FFFFFFF:
+        return None
+    c_p = corners_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    e_p = edges_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    n_p = tnormals_p.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P)
+    l_p = lo_p.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
+    h_p = hi_p.ctypes.data_as(_C_I64_P) if n_tris else ctypes.cast(0, _C_I64_P)
+    r_p = rank_p.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
+    p_p = pair_p.ctypes.data_as(_C_I32_P) if n_tris else ctypes.cast(0, _C_I32_P)
+    handle = lib.dsff_damage_votes_create(c_p, e_p, n_p, l_p, h_p, r_p, p_p, n_tris)
+    return DamageVotesHandle(lib, int(handle)) if handle else None
+
+
+def damage_votes_destroy(handle: DamageVotesHandle | None) -> None:
+    """Release a `DamageVotesHandle` (no-op if None or already closed)."""
+    if handle is not None:
+        handle.close()
+
+
+def damage_votes_query(
+    handle: DamageVotesHandle,
+    q_pts: np.ndarray,
+    has_nrm: np.ndarray,
+    nrm_pts: np.ndarray,
+    cell: float,
+    facing_weight: float,
+    reach: float | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Query panel votes using a persistent `DamageVotesHandle`."""
+    if handle is None or handle.closed:
+        return None
+    q_c = np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
+    has_c = np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
+    nrm_c = np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    n_q = len(q_c)
+    if len(has_c) != n_q or len(nrm_c) != n_q:
+        return None
+    out_pair = np.empty(n_q, dtype=np.int32)
+    out_slow = np.empty(n_q, dtype=np.uint8)
+    if n_q == 0:
+        return out_pair, out_slow.view(bool)
+    rc = handle._lib.dsff_damage_votes_query(
+        _C_VOID_P(handle._handle),
+        q_c.ctypes.data_as(_C_DBL_P),
+        has_c.ctypes.data_as(_C_U8_P),
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        n_q,
+        float(cell),
+        float(facing_weight),
+        1 if reach is not None else 0,
+        float(reach) if reach is not None else 0.0,
+        out_pair.ctypes.data_as(_C_I32_P),
+        out_slow.ctypes.data_as(_C_U8_P),
+    )
+    return (out_pair, out_slow.view(bool)) if rc == 0 else None
+
+
+def exposed_smooth_labels(
+    labels: np.ndarray,
+    areas: np.ndarray,
+    corners: np.ndarray,
+    *,
+    passes: int = 2,
+    island_area: float = 0.08,
+    island_triangles: int = 3,
+    island_area_max: float = 0.3,
+) -> tuple[np.ndarray, int] | None:
+    """Exact C++ translation of `damage/exposed.py:smooth_labels` on int32 label IDs & int64 `(N, 3, 3)` corners."""
+    lib = load()
+    if lib is None or passes < 0:
+        return None
+    lbl_c = np.array(labels, dtype=np.int32, copy=True, order="C").ravel()
+    areas_c = np.ascontiguousarray(areas, dtype=np.float64).ravel()
+    corners_c = np.ascontiguousarray(corners, dtype=np.int64)
+    n = len(lbl_c)
+    if len(areas_c) != n or (n > 0 and corners_c.shape != (n, 3, 3)):
+        return None
+    if n == 0:
+        return lbl_c, 0
+    merged = _C_I32()
+    rc = lib.dsff_exposed_smooth_labels(
+        lbl_c.ctypes.data_as(_C_I32_P),
+        areas_c.ctypes.data_as(_C_DBL_P),
+        corners_c.ctypes.data_as(_C_I64_P),
+        n,
+        int(passes),
+        float(island_area),
+        int(island_triangles),
+        float(island_area_max),
+        ctypes.byref(merged),
+    )
+    return (lbl_c, int(merged.value)) if rc == 0 else None
+
+
+def encode_vertices(
+    stride: int,
+    pos: np.ndarray,
+    uv0: np.ndarray,
+    uv1: np.ndarray | None,
+    normal: np.ndarray,
+    s9,
+    sky: np.ndarray,
+    *,
+    position_scale: float = 4096.0,
+) -> bytes | None:
+    """Exact batch DSF vertex encoder matching `forza2dsf/vertices.py:encode_vertices_batch` (strides 32/28/20)."""
+    lib = load()
+    if lib is None or stride not in (32, 28, 20):
+        return None
+    pos_c = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+    n = len(pos_c)
+    if n == 0:
+        return b""
+    uv0_c = np.ascontiguousarray(uv0, dtype=np.float64).reshape(-1, 2)
+    nrm_c = np.ascontiguousarray(normal, dtype=np.float64).reshape(-1, 3)
+    sky_c = np.ascontiguousarray(sky, dtype=np.float64).ravel()
+    if len(uv0_c) != n or len(nrm_c) != n or len(sky_c) != n:
+        return None
+    if stride == 32:
+        if uv1 is None:
+            return None
+        uv1_c = np.ascontiguousarray(uv1, dtype=np.float64).reshape(-1, 2)
+        if len(uv1_c) != n:
+            return None
+        uv1_p = uv1_c.ctypes.data_as(_C_DBL_P)
+    else:
+        uv1_p = ctypes.cast(0, _C_DBL_P)
+    if isinstance(s9, np.ndarray):
+        s9_c = np.ascontiguousarray(s9.view(np.uint8)).ravel()
+    elif isinstance(s9, (bytes, bytearray, memoryview)):
+        s9_c = np.frombuffer(s9, dtype=np.uint8)
+    else:
+        s9_c = np.frombuffer(b"".join(s9), dtype=np.uint8)
+    if len(s9_c) != n * 4:
+        return None
+    out = np.empty(n * stride, dtype=np.uint8)
+    rc = lib.dsff_encode_vertices(
+        int(stride),
+        pos_c.ctypes.data_as(_C_DBL_P),
+        uv0_c.ctypes.data_as(_C_DBL_P),
+        uv1_p,
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        s9_c.ctypes.data_as(_C_U8_P),
+        sky_c.ctypes.data_as(_C_DBL_P),
+        n,
+        float(position_scale),
+        out.ctypes.data_as(_C_U8_P),
+    )
+    return out.tobytes() if rc == 0 else None

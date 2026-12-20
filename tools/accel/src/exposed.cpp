@@ -413,3 +413,346 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
     cleanup();
     return 0;
 }
+
+// Exact C++ translation of convert/damage/exposed.py:smooth_labels.
+// Preserves exact edge insertion order, float64 summation order, dict/Counter tie-breaking,
+// and stable patch area sorting.
+DSFF_API int32_t dsff_exposed_smooth_labels(
+    int32_t* labels,
+    const double* areas,
+    const int64_t* corners,
+    int64_t n,
+    int32_t passes,
+    double island_area,
+    int32_t island_triangles,
+    double island_area_max,
+    int32_t* merged_out
+) {
+    if (n < 0 || passes < 0 || !merged_out) return -2;
+    *merged_out = 0;
+    if (n == 0) return 0;
+    if (!labels || !areas || !corners) return -2;
+    if (n > INT32_MAX) return -2;
+
+    struct CornerKey {
+        int64_t v[3];
+    };
+    auto key_eq = [](const CornerKey& a, const CornerKey& b) -> bool {
+        return a.v[0] == b.v[0] && a.v[1] == b.v[1] && a.v[2] == b.v[2];
+    };
+    auto key_lt = [](const CornerKey& a, const CornerKey& b) -> bool {
+        if (a.v[0] != b.v[0]) return a.v[0] < b.v[0];
+        if (a.v[1] != b.v[1]) return a.v[1] < b.v[1];
+        return a.v[2] < b.v[2];
+    };
+
+    struct EdgeRec {
+        CornerKey lo;
+        CornerKey hi;
+        int64_t order;
+        int32_t tri;
+    };
+    struct EdgeGroup {
+        int64_t first_order;
+        int32_t ts[4];
+        int32_t cnt;
+    };
+    struct PatchRec {
+        double area;
+        int64_t start;
+        int32_t len;
+    };
+    struct LabelWeight {
+        int32_t label;
+        double w;
+    };
+    struct LabelCount {
+        int32_t label;
+        int32_t cnt;
+    };
+
+    PodBuf<EdgeRec> edges;
+    PodBuf<EdgeGroup> groups;
+    PodBuf<int64_t> nbr_off;
+    PodBuf<int64_t> nbr_cur;
+    PodBuf<int32_t> nbr_data;
+    PodBuf<int32_t> scratch_labels;
+    PodBuf<int32_t> comp;
+    PodBuf<int32_t> dfs_stack;
+    PodBuf<int32_t> member_pool;
+    PodBuf<PatchRec> patches;
+    PodBuf<LabelWeight> w_map;
+    PodBuf<LabelCount> c_map;
+
+    auto cleanup = [&]() {
+        edges.destroy();
+        groups.destroy();
+        nbr_off.destroy();
+        nbr_cur.destroy();
+        nbr_data.destroy();
+        scratch_labels.destroy();
+        comp.destroy();
+        dfs_stack.destroy();
+        member_pool.destroy();
+        patches.destroy();
+        w_map.destroy();
+        c_map.destroy();
+    };
+
+    if (!edges.reserve(n * 3)) {
+        cleanup();
+        return -1;
+    }
+
+    static constexpr int EDGE_PAIRS[3][2] = {{0, 1}, {1, 2}, {2, 0}};
+    for (int64_t t = 0; t < n; ++t) {
+        const int64_t* cbase = corners + t * 9;
+        for (int e = 0; e < 3; ++e) {
+            const int a = EDGE_PAIRS[e][0];
+            const int b = EDGE_PAIRS[e][1];
+            const CornerKey ka{{cbase[a * 3 + 0], cbase[a * 3 + 1], cbase[a * 3 + 2]}};
+            const CornerKey kb{{cbase[b * 3 + 0], cbase[b * 3 + 1], cbase[b * 3 + 2]}};
+            if (key_eq(ka, kb)) continue;
+            EdgeRec rec;
+            if (key_lt(ka, kb)) {
+                rec.lo = ka;
+                rec.hi = kb;
+            } else {
+                rec.lo = kb;
+                rec.hi = ka;
+            }
+            rec.order = t * 3 + e;
+            rec.tri = static_cast<int32_t>(t);
+            edges.data[edges.len++] = rec;
+        }
+    }
+
+    std::sort(edges.data, edges.data + edges.len, [&](const EdgeRec& a, const EdgeRec& b) {
+        if (!key_eq(a.lo, b.lo)) return key_lt(a.lo, b.lo);
+        if (!key_eq(a.hi, b.hi)) return key_lt(a.hi, b.hi);
+        return a.order < b.order;
+    });
+
+    for (int64_t i = 0; i < edges.len;) {
+        int64_t j = i + 1;
+        while (j < edges.len && key_eq(edges.data[i].lo, edges.data[j].lo) &&
+               key_eq(edges.data[i].hi, edges.data[j].hi)) {
+            ++j;
+        }
+        const int64_t cnt = j - i;
+        if (cnt >= 2 && cnt <= 4) {
+            EdgeGroup g{};
+            g.first_order = edges.data[i].order;
+            g.cnt = static_cast<int32_t>(cnt);
+            for (int64_t k = 0; k < cnt; ++k) {
+                g.ts[k] = edges.data[i + k].tri;
+            }
+            if (!groups.push(g)) {
+                cleanup();
+                return -1;
+            }
+        }
+        i = j;
+    }
+    edges.destroy();
+
+    std::sort(groups.data, groups.data + groups.len, [](const EdgeGroup& a, const EdgeGroup& b) {
+        return a.first_order < b.first_order;
+    });
+
+    if (!nbr_off.reserve(n + 1) || !nbr_cur.reserve(n)) {
+        cleanup();
+        return -1;
+    }
+    std::memset(nbr_off.data, 0, static_cast<size_t>(n + 1) * sizeof(int64_t));
+    for (int64_t gi = 0; gi < groups.len; ++gi) {
+        const EdgeGroup& g = groups.data[gi];
+        for (int32_t ia = 0; ia < g.cnt; ++ia) {
+            const int32_t a = g.ts[ia];
+            int64_t add = 0;
+            for (int32_t ib = 0; ib < g.cnt; ++ib) {
+                if (g.ts[ib] != a) ++add;
+            }
+            nbr_off.data[a + 1] += add;
+        }
+    }
+    for (int64_t t = 0; t < n; ++t) {
+        nbr_cur.data[t] = nbr_off.data[t];
+        nbr_off.data[t + 1] += nbr_off.data[t];
+    }
+    const int64_t total_nbrs = nbr_off.data[n];
+    if (total_nbrs > 0 && !nbr_data.reserve(total_nbrs)) {
+        cleanup();
+        return -1;
+    }
+    for (int64_t gi = 0; gi < groups.len; ++gi) {
+        const EdgeGroup& g = groups.data[gi];
+        for (int32_t ia = 0; ia < g.cnt; ++ia) {
+            const int32_t a = g.ts[ia];
+            for (int32_t ib = 0; ib < g.cnt; ++ib) {
+                const int32_t b = g.ts[ib];
+                if (b != a) {
+                    nbr_data.data[nbr_cur.data[a]++] = b;
+                }
+            }
+        }
+    }
+    groups.destroy();
+    nbr_cur.destroy();
+
+    if (passes > 0) {
+        if (!scratch_labels.reserve(n)) {
+            cleanup();
+            return -1;
+        }
+        int32_t* cur_lbl = labels;
+        int32_t* nxt_lbl = scratch_labels.data;
+        for (int32_t pass = 0; pass < passes; ++pass) {
+            std::memcpy(nxt_lbl, cur_lbl, static_cast<size_t>(n) * sizeof(int32_t));
+            for (int64_t t = 0; t < n; ++t) {
+                const int64_t beg = nbr_off.data[t];
+                const int64_t end = nbr_off.data[t + 1];
+                if (beg == end) continue;
+                const int32_t lt = cur_lbl[t];
+                bool same = true;
+                for (int64_t p = beg; p < end; ++p) {
+                    if (cur_lbl[nbr_data.data[p]] != lt) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) continue;
+                w_map.len = 0;
+                if (!w_map.push({lt, areas[t]})) {
+                    cleanup();
+                    return -1;
+                }
+                for (int64_t p = beg; p < end; ++p) {
+                    const int32_t u = nbr_data.data[p];
+                    const int32_t lu = cur_lbl[u];
+                    int64_t slot = -1;
+                    for (int64_t k = 0; k < w_map.len; ++k) {
+                        if (w_map.data[k].label == lu) {
+                            slot = k;
+                            break;
+                        }
+                    }
+                    if (slot >= 0) {
+                        w_map.data[slot].w += areas[u];
+                    } else if (!w_map.push({lu, areas[u]})) {
+                        cleanup();
+                        return -1;
+                    }
+                }
+                int32_t best_lbl = w_map.data[0].label;
+                double best_w = w_map.data[0].w;
+                for (int64_t k = 1; k < w_map.len; ++k) {
+                    if (w_map.data[k].w > best_w) {
+                        best_w = w_map.data[k].w;
+                        best_lbl = w_map.data[k].label;
+                    }
+                }
+                nxt_lbl[t] = best_lbl;
+            }
+            std::swap(cur_lbl, nxt_lbl);
+        }
+        if (cur_lbl != labels) {
+            std::memcpy(labels, cur_lbl, static_cast<size_t>(n) * sizeof(int32_t));
+        }
+    }
+
+    if (!comp.reserve(n) || !dfs_stack.reserve(n) || !member_pool.reserve(n)) {
+        cleanup();
+        return -1;
+    }
+
+    int32_t merged = 0;
+    for (int round = 0; round < 12; ++round) {
+        std::memset(comp.data, 0xFF, static_cast<size_t>(n) * sizeof(int32_t));
+        patches.len = 0;
+        member_pool.len = 0;
+
+        for (int64_t t = 0; t < n; ++t) {
+            if (comp.data[t] >= 0) continue;
+            const int32_t cid = static_cast<int32_t>(patches.len);
+            const int32_t lt = labels[t];
+            comp.data[t] = cid;
+            dfs_stack.len = 0;
+            dfs_stack.data[dfs_stack.len++] = static_cast<int32_t>(t);
+            const int64_t m_start = member_pool.len;
+            double area_sum = 0.0;
+            while (dfs_stack.len > 0) {
+                const int32_t x = dfs_stack.data[--dfs_stack.len];
+                member_pool.data[member_pool.len++] = x;
+                area_sum += areas[x];
+                const int64_t beg = nbr_off.data[x];
+                const int64_t end = nbr_off.data[x + 1];
+                for (int64_t p = beg; p < end; ++p) {
+                    const int32_t u = nbr_data.data[p];
+                    if (comp.data[u] < 0 && labels[u] == lt) {
+                        comp.data[u] = cid;
+                        dfs_stack.data[dfs_stack.len++] = u;
+                    }
+                }
+            }
+            if (!patches.push({area_sum, m_start, static_cast<int32_t>(member_pool.len - m_start)})) {
+                cleanup();
+                return -1;
+            }
+        }
+
+        std::stable_sort(patches.data, patches.data + patches.len, [](const PatchRec& a, const PatchRec& b) {
+            return a.area < b.area;
+        });
+
+        int32_t changed = 0;
+        for (int64_t pi = 0; pi < patches.len; ++pi) {
+            const PatchRec& pr = patches.data[pi];
+            if (pr.area >= island_area_max) break;
+            if (pr.area >= island_area && pr.len > island_triangles) continue;
+            const int32_t own = labels[member_pool.data[pr.start]];
+            c_map.len = 0;
+            for (int32_t mi = 0; mi < pr.len; ++mi) {
+                const int32_t x = member_pool.data[pr.start + mi];
+                const int64_t beg = nbr_off.data[x];
+                const int64_t end = nbr_off.data[x + 1];
+                for (int64_t p = beg; p < end; ++p) {
+                    const int32_t lu = labels[nbr_data.data[p]];
+                    if (lu == own) continue;
+                    int64_t slot = -1;
+                    for (int64_t k = 0; k < c_map.len; ++k) {
+                        if (c_map.data[k].label == lu) {
+                            slot = k;
+                            break;
+                        }
+                    }
+                    if (slot >= 0) {
+                        c_map.data[slot].cnt++;
+                    } else if (!c_map.push({lu, 1})) {
+                        cleanup();
+                        return -1;
+                    }
+                }
+            }
+            if (c_map.len == 0) continue;
+            int32_t best_lbl = c_map.data[0].label;
+            int32_t best_cnt = c_map.data[0].cnt;
+            for (int64_t k = 1; k < c_map.len; ++k) {
+                if (c_map.data[k].cnt > best_cnt) {
+                    best_cnt = c_map.data[k].cnt;
+                    best_lbl = c_map.data[k].label;
+                }
+            }
+            for (int32_t mi = 0; mi < pr.len; ++mi) {
+                labels[member_pool.data[pr.start + mi]] = best_lbl;
+            }
+            ++changed;
+        }
+        merged += changed;
+        if (changed == 0) break;
+    }
+
+    cleanup();
+    *merged_out = merged;
+    return 0;
+}

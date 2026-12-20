@@ -13,13 +13,17 @@ static inline int32_t find_grid_interval(double x, const double* grid, double in
     return i;
 }
 
-static inline double eval_grid_at(double x, const double* grid, int32_t grid_n, int32_t i, const double* ys) {
+static inline double eval_grid_precomp(
+    double x,
+    const double* grid,
+    int32_t grid_n,
+    int32_t i,
+    const double* ys,
+    const double* slopes
+) {
     if (i < 0) return ys[0];
     if (i >= grid_n - 1) return ys[grid_n - 1];
-    const double x0 = grid[i];
-    const double x1 = grid[i + 1];
-    const double slope = (ys[i + 1] - ys[i]) / (x1 - x0);
-    return slope * (x - x0) + ys[i];
+    return slopes[i] * (x - grid[i]) + ys[i];
 }
 
 // Single-pass audio loop synthesizer matching engine_sound.render_sweep.
@@ -50,34 +54,167 @@ DSFF_API int32_t dsff_sound_sweep_loop(
     const double n_src_d = static_cast<double>(n_src);
     const double span = grid[grid_n - 1] - grid[0];
     const double inv_dx = span > 0.0 ? (static_cast<double>(grid_n - 1) / span) : 0.0;
+
+    const int32_t n_seg = grid_n - 1;
+    double step_sl_stk[1024], vol_sl_stk[1024], xf_sl_stk[1024];
+    double* step_sl = (n_seg <= 1024) ? step_sl_stk : static_cast<double*>(std::malloc(static_cast<size_t>(n_seg) * sizeof(double)));
+    double* vol_sl = (n_seg <= 1024) ? vol_sl_stk : static_cast<double*>(std::malloc(static_cast<size_t>(n_seg) * sizeof(double)));
+    double* xf_sl = xf_grid
+        ? ((n_seg <= 1024) ? xf_sl_stk : static_cast<double*>(std::malloc(static_cast<size_t>(n_seg) * sizeof(double))))
+        : nullptr;
+    auto free_slopes = [&]() {
+        if (step_sl != step_sl_stk) std::free(step_sl);
+        if (vol_sl != vol_sl_stk) std::free(vol_sl);
+        if (xf_sl && xf_sl != xf_sl_stk) std::free(xf_sl);
+    };
+    if (!step_sl || !vol_sl || (xf_grid && !xf_sl)) {
+        free_slopes();
+        return -1;
+    }
+    for (int32_t i = 0; i < n_seg; ++i) {
+        const double dx = grid[i + 1] - grid[i];
+        step_sl[i] = (step_grid[i + 1] - step_grid[i]) / dx;
+        vol_sl[i] = (vol_grid[i + 1] - vol_grid[i]) / dx;
+        if (xf_sl) xf_sl[i] = (xf_grid[i + 1] - xf_grid[i]) / dx;
+    }
+
     if (!std::isfinite(static_cast<double>(n) * max_step)) {
         double check_cum = 0.0;
         for (int64_t i = 0; i < n; ++i) {
             const int32_t gi = find_grid_interval(bank_rpm[i], grid, inv_dx, grid_n);
-            check_cum += eval_grid_at(bank_rpm[i], grid, grid_n, gi, step_grid);
+            check_cum += eval_grid_precomp(bank_rpm[i], grid, grid_n, gi, step_grid, step_sl);
         }
-        if (!std::isfinite(check_cum)) return -2;
+        if (!std::isfinite(check_cum)) {
+            free_slopes();
+            return -2;
+        }
     }
 
+    constexpr double EXACT_LIMIT = 4503599627370496.0;  // 2^52: wrap_base = k * n_src is exact integer
+    const bool can_fast_mod = (n_src <= 4503599627370496LL);
+    const double g0 = grid[0];
+    const double glast = grid[grid_n - 1];
     double cum = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-        const double rpm = bank_rpm[i];
-        const int32_t gi = find_grid_interval(rpm, grid, inv_dx, grid_n);
-        cum += eval_grid_at(rpm, grid, grid_n, gi, step_grid);
-        double xf = 1.0;
-        if (xf_grid) {
-            xf = eval_grid_at(rpm, grid, grid_n, gi, xf_grid);
-            if (!(xf > 0.0)) continue;
+    double wrap_base = 0.0;
+    int32_t gi = 0;
+
+    auto fast_fmod = [&](double c) -> double {
+        if (can_fast_mod && c < EXACT_LIMIT) {
+            double pos = c - wrap_base;
+            if (pos >= n_src_d) {
+                const double nb = wrap_base + n_src_d;
+                const double np = c - nb;
+                if (np < n_src_d) {
+                    wrap_base = nb;
+                    return np;
+                }
+                const double q = std::floor(c / n_src_d);
+                wrap_base = q * n_src_d;
+                pos = c - wrap_base;
+                if (pos >= n_src_d) {
+                    wrap_base += n_src_d;
+                    pos = c - wrap_base;
+                } else if (pos < 0.0) {
+                    wrap_base -= n_src_d;
+                    pos = c - wrap_base;
+                }
+            }
+            return pos;
         }
-        const double pos = std::fmod(cum, n_src_d);
-        if (!(pos >= 0.0 && pos < n_src_d)) continue;
-        const int64_t i0 = static_cast<int64_t>(pos);
-        const double frac = pos - static_cast<double>(i0);
-        const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
-        const double vol = eval_grid_at(rpm, grid, grid_n, gi, vol_grid);
-        const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
-        out[i] += xf_grid ? ((xf * vol) * sample) : (vol * sample);
+        return std::fmod(c, n_src_d);
+    };
+
+    auto lookup_gi = [&](double rpm) -> int32_t {
+        if (gi >= 0 && gi < n_seg && rpm >= grid[gi] && rpm < grid[gi + 1]) {
+            return gi;
+        }
+        if (rpm <= g0) {
+            gi = -1;
+            return -1;
+        }
+        if (rpm >= glast) {
+            gi = n_seg;
+            return n_seg;
+        }
+        if (gi >= 0 && gi + 1 < n_seg && rpm >= grid[gi + 1] && rpm < grid[gi + 2]) {
+            ++gi;
+            return gi;
+        }
+        if (gi > 0 && gi <= n_seg && rpm >= grid[gi - 1] && rpm < grid[gi]) {
+            --gi;
+            return gi;
+        }
+        gi = find_grid_interval(rpm, grid, inv_dx, grid_n);
+        return gi;
+    };
+
+    if (xf_grid) {
+        for (int64_t i = 0; i < n; ++i) {
+            const double rpm = bank_rpm[i];
+            const int32_t idx = lookup_gi(rpm);
+            if (idx < 0) {
+                cum += step_grid[0];
+                const double xf = xf_grid[0];
+                if (!(xf > 0.0)) continue;
+                const double pos = fast_fmod(cum);
+                if (!(pos >= 0.0 && pos < n_src_d)) continue;
+                const int64_t i0 = static_cast<int64_t>(pos);
+                const double frac = pos - static_cast<double>(i0);
+                const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
+                const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
+                out[i] += (xf * vol_grid[0]) * sample;
+            } else if (idx >= n_seg) {
+                cum += step_grid[n_seg];
+                const double xf = xf_grid[n_seg];
+                if (!(xf > 0.0)) continue;
+                const double pos = fast_fmod(cum);
+                if (!(pos >= 0.0 && pos < n_src_d)) continue;
+                const int64_t i0 = static_cast<int64_t>(pos);
+                const double frac = pos - static_cast<double>(i0);
+                const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
+                const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
+                out[i] += (xf * vol_grid[n_seg]) * sample;
+            } else {
+                const double dx = rpm - grid[idx];
+                cum += step_sl[idx] * dx + step_grid[idx];
+                const double xf = xf_sl[idx] * dx + xf_grid[idx];
+                if (!(xf > 0.0)) continue;
+                const double pos = fast_fmod(cum);
+                if (!(pos >= 0.0 && pos < n_src_d)) continue;
+                const int64_t i0 = static_cast<int64_t>(pos);
+                const double frac = pos - static_cast<double>(i0);
+                const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
+                const double vol = vol_sl[idx] * dx + vol_grid[idx];
+                const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
+                out[i] += (xf * vol) * sample;
+            }
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            const double rpm = bank_rpm[i];
+            const int32_t idx = lookup_gi(rpm);
+            double vol;
+            if (idx < 0) {
+                cum += step_grid[0];
+                vol = vol_grid[0];
+            } else if (idx >= n_seg) {
+                cum += step_grid[n_seg];
+                vol = vol_grid[n_seg];
+            } else {
+                const double dx = rpm - grid[idx];
+                cum += step_sl[idx] * dx + step_grid[idx];
+                vol = vol_sl[idx] * dx + vol_grid[idx];
+            }
+            const double pos = fast_fmod(cum);
+            if (!(pos >= 0.0 && pos < n_src_d)) continue;
+            const int64_t i0 = static_cast<int64_t>(pos);
+            const double frac = pos - static_cast<double>(i0);
+            const int64_t i1 = (i0 + 1 == n_src) ? 0 : (i0 + 1);
+            const double sample = src[i0] * (1.0 - frac) + src[i1] * frac;
+            out[i] += vol * sample;
+        }
     }
+    free_slopes();
     return 0;
 }
 

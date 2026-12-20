@@ -3,6 +3,13 @@
 #include <cmath>
 #include <algorithm>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
+
 DSFF_API int32_t dsff_accel_abi_version(void) {
     return DSFF_ACCEL_ABI_VERSION;
 }
@@ -138,34 +145,34 @@ DSFF_API int32_t dsff_visible_triangles_eye(
 
         const double min_x = std::min(std::min(px, qx), r_x);
         const double max_x = std::max(std::max(px, qx), r_x);
+        if (!(max_x >= 0.0 && min_x < res_d)) return;
         const double min_y = std::min(std::min(py, qy), r_y);
         const double max_y = std::max(std::max(py, qy), r_y);
+        if (!(max_y >= 0.0 && min_y < res_d)) return;
 
-        const double x0_d = std::max(std::trunc(min_x), 0.0);
-        const double x1_d = std::min(std::trunc(max_x) + 1.0, res_d);
-        const double y0_d = std::max(std::trunc(min_y), 0.0);
-        const double y1_d = std::min(std::trunc(max_y) + 1.0, res_d);
+        const int32_t x0 = (min_x <= 0.0) ? 0 : static_cast<int32_t>(min_x);
+        const int32_t x1 = (max_x >= res_d - 1.0) ? resolution : (static_cast<int32_t>(max_x) + 1);
+        const int32_t y0 = (min_y <= 0.0) ? 0 : static_cast<int32_t>(min_y);
+        const int32_t y1 = (max_y >= res_d - 1.0) ? resolution : (static_cast<int32_t>(max_y) + 1);
+        if (!(x0 < x1 && y0 < y1)) return;
 
-        if (!(x0_d < x1_d && y0_d < y1_d)) return;
-
+        const double w_max = std::max(std::max(pw, qw), r_w);
         // Track last bbox-valid part's centroid pixel + max w for tiny-triangle test.
-        const double cx = std::trunc((px + qx + r_x) / 3.0);
-        const double cy = std::trunc((py + qy + r_y) / 3.0);
-        if (cx >= 0.0 && cx < res_d && cy >= 0.0 && cy < res_d) {
-            last_k[tri_idx] = static_cast<int64_t>(cy) * resolution + static_cast<int64_t>(cx);
-            last_w[tri_idx] = std::max(std::max(pw, qw), r_w);
+        const double cx_raw = (px + qx + r_x) / 3.0;
+        const double cy_raw = (py + qy + r_y) / 3.0;
+        if (cx_raw >= 0.0 && cx_raw < res_d && cy_raw >= 0.0 && cy_raw < res_d) {
+            last_k[tri_idx] = static_cast<int64_t>(static_cast<int32_t>(cy_raw)) * resolution +
+                              static_cast<int64_t>(static_cast<int32_t>(cx_raw));
+            last_w[tri_idx] = w_max;
         }
 
         const double area = (qx - px) * (r_y - py) - (qy - py) * (r_x - px);
         if (std::fabs(area) < 1e-12) return;
 
-        const int32_t x0 = static_cast<int32_t>(x0_d);
-        const int32_t x1 = static_cast<int32_t>(x1_d);
-        const int32_t y0 = static_cast<int32_t>(y0_d);
-        const int32_t y1 = static_cast<int32_t>(y1_d);
         const bool pos_area = area > 0.0;
         const double area_lim = area * (1.0 + 1e-12);
-        const bool use_scan = (x1 - x0 >= 8);
+        const double w_max_pad = w_max * (1.0 + 1e-12);
+        const bool use_scan = (x1 - x0 >= 4);
         const double a0 = qy - r_y;
         const double a1 = r_y - py;
         const double a2 = py - qy;
@@ -175,6 +182,9 @@ DSFF_API int32_t dsff_visible_triangles_eye(
         const double inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
         const double inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
         const double edge_eps = 1e-9 * std::fabs(area);
+#if DSFF_HAS_SSE2
+        const __m128d varea = _mm_set1_pd(area);
+#endif
         uint8_t cov = 0;
 
         for (int32_t y = y0; y < y1; ++y) {
@@ -193,11 +203,9 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                 if (inv_a0 != 0.0) {
                     const double cut = -b0 * inv_a0;
                     if (sa0 > 0.0) {
-                        const double lo_c = std::floor(cut) - 1.0;
-                        if (lo_c > f_lo) f_lo = lo_c;
+                        if (cut - 2.0 > f_lo) f_lo = cut - 2.0;
                     } else {
-                        const double hi_c = std::ceil(cut) + 1.0;
-                        if (hi_c < f_hi) f_hi = hi_c;
+                        if (cut + 2.0 < f_hi) f_hi = cut + 2.0;
                     }
                 } else if (sgn * b0 < -edge_eps) {
                     continue;
@@ -205,11 +213,9 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                 if (inv_a1 != 0.0) {
                     const double cut = -b1 * inv_a1;
                     if (sa1 > 0.0) {
-                        const double lo_c = std::floor(cut) - 1.0;
-                        if (lo_c > f_lo) f_lo = lo_c;
+                        if (cut - 2.0 > f_lo) f_lo = cut - 2.0;
                     } else {
-                        const double hi_c = std::ceil(cut) + 1.0;
-                        if (hi_c < f_hi) f_hi = hi_c;
+                        if (cut + 2.0 < f_hi) f_hi = cut + 2.0;
                     }
                 } else if (sgn * b1 < -edge_eps) {
                     continue;
@@ -217,24 +223,25 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                 if (inv_a2 != 0.0) {
                     const double cut = -b2 * inv_a2;
                     if (sa2 > 0.0) {
-                        const double lo_c = std::floor(cut) - 1.0;
-                        if (lo_c > f_lo) f_lo = lo_c;
+                        if (cut - 2.0 > f_lo) f_lo = cut - 2.0;
                     } else {
-                        const double hi_c = std::ceil(cut) + 1.0;
-                        if (hi_c < f_hi) f_hi = hi_c;
+                        if (cut + 2.0 < f_hi) f_hi = cut + 2.0;
                     }
                 } else if (sgn * b2 < -edge_eps) {
                     continue;
                 }
                 if (!(f_lo < f_hi)) continue;
                 xl = static_cast<int32_t>(f_lo);
-                xh = static_cast<int32_t>(f_hi);
+                xh = static_cast<int32_t>(f_hi) + 1;
                 if (xl < x0) xl = x0;
                 if (xh > x1) xh = x1;
                 if (xl >= xh) continue;
             }
             const int64_t row_base = static_cast<int64_t>(y) * resolution;
+            double* drow = depth + row_base;
+            int64_t* irow = ids + row_base;
             for (int32_t x = xl; x < xh; ++x) {
+                if (cov && w_max_pad <= drow[x]) continue;
                 const double xc = static_cast<double>(x) + 0.5;
                 const double qx_xc = qx - xc;
                 const double rx_xc = r_x - xc;
@@ -244,18 +251,21 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                 const double e1 = rx_xc * py_yc - ry_yc * px_xc;
                 if (pos_area ? !(e1 >= 0.0) : !(e1 <= 0.0)) continue;
                 if (pos_area ? (e0 + e1 > area_lim) : (e0 + e1 < area_lim)) continue;
+#if DSFF_HAS_SSE2
+                const __m128d vw01 = _mm_div_pd(_mm_set_pd(e1, e0), varea);
+                const double w0 = _mm_cvtsd_f64(vw01);
+                const double w1 = _mm_cvtsd_f64(_mm_unpackhi_pd(vw01, vw01));
+#else
                 const double w0 = e0 / area;
                 const double w1 = e1 / area;
+#endif
                 const double w2 = (1.0 - w0) - w1;
                 if (!(w2 >= 0.0)) continue;
                 cov = 1;
                 const double w = (w0 * pw + w1 * qw) + w2 * r_w;
-                if (w > 0.0) {
-                    const int64_t k = row_base + x;
-                    if (w > depth[k]) {
-                        depth[k] = w;
-                        ids[k] = tri_idx;
-                    }
+                if (w > drow[x]) {
+                    drow[x] = w;
+                    irow[x] = tri_idx;
                 }
             }
         }

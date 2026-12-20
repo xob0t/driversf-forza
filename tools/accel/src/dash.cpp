@@ -3,6 +3,13 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
+
 // 1. Exact Loop-Blinn curve triangle rasterization into cov (ch, cw) float32.
 static void dash_curves_raster_impl(
     float* cov,
@@ -400,8 +407,10 @@ DSFF_API int32_t dsff_dash_blur(
     const int64_t left_elems = static_cast<int64_t>(left_pad) * c1;
     const int64_t right_elems = static_cast<int64_t>(right_pad) * c1;
     float* row_tmp = static_cast<float*>(std::malloc(static_cast<size_t>(p1w) * c1 * sizeof(float)));
-    float* acc_row = static_cast<float*>(std::malloc(static_cast<size_t>(out_row_elems) * sizeof(float)));
-    if (!row_tmp || !acc_row) {
+    float* acc_row = (c == 3)
+        ? nullptr
+        : static_cast<float*>(std::malloc(static_cast<size_t>(out_row_elems) * sizeof(float)));
+    if (!row_tmp || (c != 3 && !acc_row)) {
         std::free(row_tmp);
         std::free(acc_row);
         return -1;
@@ -411,32 +420,129 @@ DSFF_API int32_t dsff_dash_blur(
         if (left_elems) std::memset(row_tmp, 0, static_cast<size_t>(left_elems) * sizeof(float));
         float* mid = row_tmp + left_elems;
         std::memset(mid, 0, static_cast<size_t>(row_elems) * sizeof(float));
+        const float* p0_y = p0 + static_cast<int64_t>(y) * row_elems;
+        // Outer t, inner SSE2 e: avoids power-of-2 row-stride L1 cache-set thrashing while preserving
+        // exact left-to-right float32 sum order.
         for (int32_t t = 0; t < m; ++t) {
             const float kt = k[t];
-            const float* src = p0 + static_cast<int64_t>(y + t) * row_elems;
-            for (int64_t e = 0; e < row_elems; ++e) {
+            const float* src = p0_y + static_cast<int64_t>(t) * row_elems;
+            int64_t e = 0;
+#if DSFF_HAS_SSE2
+            const __m128 vk = _mm_set1_ps(kt);
+            for (; e + 16 <= row_elems; e += 16) {
+                _mm_storeu_ps(mid + e + 0, _mm_add_ps(_mm_loadu_ps(mid + e + 0), _mm_mul_ps(_mm_loadu_ps(src + e + 0), vk)));
+                _mm_storeu_ps(mid + e + 4, _mm_add_ps(_mm_loadu_ps(mid + e + 4), _mm_mul_ps(_mm_loadu_ps(src + e + 4), vk)));
+                _mm_storeu_ps(mid + e + 8, _mm_add_ps(_mm_loadu_ps(mid + e + 8), _mm_mul_ps(_mm_loadu_ps(src + e + 8), vk)));
+                _mm_storeu_ps(mid + e + 12, _mm_add_ps(_mm_loadu_ps(mid + e + 12), _mm_mul_ps(_mm_loadu_ps(src + e + 12), vk)));
+            }
+            for (; e + 4 <= row_elems; e += 4) {
+                _mm_storeu_ps(mid + e, _mm_add_ps(_mm_loadu_ps(mid + e), _mm_mul_ps(_mm_loadu_ps(src + e), vk)));
+            }
+#endif
+            for (; e < row_elems; ++e) {
                 mid[e] += src[e] * kt;
             }
         }
         if (right_elems) std::memset(mid + row_elems, 0, static_cast<size_t>(right_elems) * sizeof(float));
 
-        // Outer t, inner e: preserves exact left-to-right float32 sum order while enabling SIMD across x.
-        std::memset(acc_row, 0, static_cast<size_t>(out_row_elems) * sizeof(float));
-        for (int32_t t = 0; t < m; ++t) {
-            const float kt = k[t];
-            const float* src = row_tmp + static_cast<int64_t>(t) * c1;
-            for (int64_t e = 0; e < out_row_elems; ++e) {
-                acc_row[e] += src[e] * kt;
-            }
-        }
-
         float* dst_row = out + static_cast<int64_t>(y) * ow * c;
-        for (int32_t x = 0; x < ow; ++x) {
-            const float* a = acc_row + static_cast<int64_t>(x) * c1;
-            const float denom = a[c] > 1e-6f ? a[c] : 1e-6f;
-            float* d = dst_row + static_cast<int64_t>(x) * c;
-            for (int32_t ch_i = 0; ch_i < c; ++ch_i) {
-                d[ch_i] = a[ch_i] / denom;
+#if DSFF_HAS_SSE2
+        const __m128 vzero = _mm_setzero_ps();
+#endif
+        if (c == 3) {
+            // Fused horizontal pass + alpha normalization directly from SSE2 registers (c1 == 4).
+            int32_t x = 0;
+#if DSFF_HAS_SSE2
+            const __m128 veps = _mm_set1_ps(1e-6f);
+            for (; x + 4 <= ow; x += 4) {
+                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                const float* src = row_tmp + static_cast<int64_t>(x) * 4;
+                for (int32_t t = 0; t < m; ++t) {
+                    const __m128 vk = _mm_set1_ps(k[t]);
+                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                    src += 4;
+                }
+                const __m128 d0 = _mm_max_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                const __m128 d1 = _mm_max_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                const __m128 d2 = _mm_max_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                const __m128 d3 = _mm_max_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                alignas(16) float r0[4], r1[4], r2[4], r3[4];
+                _mm_store_ps(r0, _mm_div_ps(a0, d0));
+                _mm_store_ps(r1, _mm_div_ps(a1, d1));
+                _mm_store_ps(r2, _mm_div_ps(a2, d2));
+                _mm_store_ps(r3, _mm_div_ps(a3, d3));
+                float* d = dst_row + static_cast<int64_t>(x) * 3;
+                d[0] = r0[0]; d[1] = r0[1]; d[2] = r0[2];
+                d[3] = r1[0]; d[4] = r1[1]; d[5] = r1[2];
+                d[6] = r2[0]; d[7] = r2[1]; d[8] = r2[2];
+                d[9] = r3[0]; d[10] = r3[1]; d[11] = r3[2];
+            }
+#endif
+            for (; x < ow; ++x) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                const float* src = row_tmp + static_cast<int64_t>(x) * 4;
+                for (int32_t t = 0; t < m; ++t) {
+                    const float kt = k[t];
+                    a0 += src[0] * kt;
+                    a1 += src[1] * kt;
+                    a2 += src[2] * kt;
+                    a3 += src[3] * kt;
+                    src += 4;
+                }
+                const float denom = a3 > 1e-6f ? a3 : 1e-6f;
+                float* d = dst_row + static_cast<int64_t>(x) * 3;
+                d[0] = a0 / denom;
+                d[1] = a1 / denom;
+                d[2] = a2 / denom;
+            }
+        } else {
+            int64_t oe = 0;
+#if DSFF_HAS_SSE2
+            for (; oe + 16 <= out_row_elems; oe += 16) {
+                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                const float* src = row_tmp + oe;
+                for (int32_t t = 0; t < m; ++t) {
+                    const __m128 vk = _mm_set1_ps(k[t]);
+                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                    src += c1;
+                }
+                _mm_storeu_ps(acc_row + oe + 0, a0);
+                _mm_storeu_ps(acc_row + oe + 4, a1);
+                _mm_storeu_ps(acc_row + oe + 8, a2);
+                _mm_storeu_ps(acc_row + oe + 12, a3);
+            }
+            for (; oe + 4 <= out_row_elems; oe += 4) {
+                __m128 a0 = vzero;
+                const float* src = row_tmp + oe;
+                for (int32_t t = 0; t < m; ++t) {
+                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
+                    src += c1;
+                }
+                _mm_storeu_ps(acc_row + oe, a0);
+            }
+#endif
+            for (; oe < out_row_elems; ++oe) {
+                float acc = 0.0f;
+                const float* src = row_tmp + oe;
+                for (int32_t t = 0; t < m; ++t) {
+                    acc += (*src) * k[t];
+                    src += c1;
+                }
+                acc_row[oe] = acc;
+            }
+            for (int32_t x = 0; x < ow; ++x) {
+                const float* a = acc_row + static_cast<int64_t>(x) * c1;
+                const float denom = a[c] > 1e-6f ? a[c] : 1e-6f;
+                float* d = dst_row + static_cast<int64_t>(x) * c;
+                for (int32_t ch_i = 0; ch_i < c; ++ch_i) {
+                    d[ch_i] = a[ch_i] / denom;
+                }
             }
         }
     }
@@ -613,15 +719,17 @@ DSFF_API int32_t dsff_dash_quad_blend_sep(
     *hit_y0 = 0;
     *hit_y1 = 0;
     if (nu <= 0 || nv <= 0 || op_a == 0.0f) return 0;
-    int32_t* x0 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
-    int32_t* x1 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
-    float* fx = static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
-    float* gx = static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
+    int32_t x0_stk[2048], x1_stk[2048];
+    float fx_stk[2048], gx_stk[2048];
+    int32_t* x0 = (nu <= 2048) ? x0_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
+    int32_t* x1 = (nu <= 2048) ? x1_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
+    float* fx = (nu <= 2048) ? fx_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
+    float* gx = (nu <= 2048) ? gx_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
     if (!x0 || !x1 || !fx || !gx) {
-        std::free(x0);
-        std::free(x1);
-        std::free(fx);
-        std::free(gx);
+        if (x0 != x0_stk) std::free(x0);
+        if (x1 != x1_stk) std::free(x1);
+        if (fx != fx_stk) std::free(fx);
+        if (gx != gx_stk) std::free(gx);
         return -1;
     }
     const float wf = static_cast<float>(iw);
@@ -634,13 +742,16 @@ DSFF_API int32_t dsff_dash_quad_blend_sep(
         const float x = u * wf - 0.5f;
         const float xf = std::floor(x);
         const int32_t xi = static_cast<int32_t>(xf);
-        x0[i] = xi < 0 ? 0 : (xi > wm1 ? wm1 : xi);
-        x1[i] = (xi + 1) < 0 ? 0 : ((xi + 1) > wm1 ? wm1 : (xi + 1));
+        x0[i] = (xi < 0 ? 0 : (xi > wm1 ? wm1 : xi)) * 4;
+        x1[i] = ((xi + 1) < 0 ? 0 : ((xi + 1) > wm1 ? wm1 : (xi + 1))) * 4;
         fx[i] = x - xf;
         gx[i] = 1.0f - fx[i];
     }
     int32_t min_j = nv;
     int32_t max_j = -1;
+#if DSFF_HAS_SSE2
+    const __m128 vcol = _mm_set_ps(1.0f, c2, c1, c0);
+#endif
     for (int32_t j = 0; j < nv; ++j) {
         float v = tv[j];
         v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -656,12 +767,38 @@ DSFF_API int32_t dsff_dash_quad_blend_sep(
         float* dr = dst_rgb + static_cast<int64_t>(j) * dst_stride_px * 3;
         float* da = dst_alpha ? (dst_alpha + static_cast<int64_t>(j) * dst_stride_px) : nullptr;
         bool row_hit = false;
+#if DSFF_HAS_SSE2
+        const __m128 vfy = _mm_set1_ps(fy);
+        const __m128 vgy = _mm_set1_ps(gy);
+        for (int32_t i = 0; i < nu; ++i) {
+            const __m128 vfx = _mm_set1_ps(fx[i]);
+            const __m128 vgx = _mm_set1_ps(gx[i]);
+            const int32_t o0 = x0[i];
+            const int32_t o1 = x1[i];
+            const __m128 h0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r0 + o1), vfx));
+            const __m128 h1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r1 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r1 + o1), vfx));
+            const __m128 s = _mm_add_ps(_mm_mul_ps(h0, vgy), _mm_mul_ps(h1, vfy));
+            const float sa = _mm_cvtss_f32(_mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 3, 3, 3)));
+            const float a = sa * op_a;
+            if (a == 0.0f) continue;
+            row_hit = true;
+            const __m128 src = _mm_mul_ps(_mm_mul_ps(s, vcol), _mm_set1_ps(a));
+            alignas(16) float sc[4];
+            _mm_store_ps(sc, src);
+            const float inv = 1.0f - a;
+            const int64_t i3 = static_cast<int64_t>(i) * 3;
+            dr[i3 + 0] = dr[i3 + 0] * inv + sc[0];
+            dr[i3 + 1] = dr[i3 + 1] * inv + sc[1];
+            dr[i3 + 2] = dr[i3 + 2] * inv + sc[2];
+            if (da) da[i] = da[i] * inv + a;
+        }
+#else
         for (int32_t i = 0; i < nu; ++i) {
             const float fxi = fx[i], gxi = gx[i];
-            const float* p00 = r0 + static_cast<int64_t>(x0[i]) * 4;
-            const float* p01 = r0 + static_cast<int64_t>(x1[i]) * 4;
-            const float* p10 = r1 + static_cast<int64_t>(x0[i]) * 4;
-            const float* p11 = r1 + static_cast<int64_t>(x1[i]) * 4;
+            const float* p00 = r0 + x0[i];
+            const float* p01 = r0 + x1[i];
+            const float* p10 = r1 + x0[i];
+            const float* p11 = r1 + x1[i];
             const float h0a = p00[3] * gxi + p01[3] * fxi;
             const float h1a = p10[3] * gxi + p11[3] * fxi;
             const float a = (h0a * gy + h1a * fy) * op_a;
@@ -677,15 +814,16 @@ DSFF_API int32_t dsff_dash_quad_blend_sep(
             dr[i3 + 2] = dr[i3 + 2] * inv + (s2 * c2) * a;
             if (da) da[i] = da[i] * inv + a;
         }
+#endif
         if (row_hit) {
             if (j < min_j) min_j = j;
             max_j = j;
         }
     }
-    std::free(x0);
-    std::free(x1);
-    std::free(fx);
-    std::free(gx);
+    if (x0 != x0_stk) std::free(x0);
+    if (x1 != x1_stk) std::free(x1);
+    if (fx != fx_stk) std::free(fx);
+    if (gx != gx_stk) std::free(gx);
     if (max_j >= min_j) {
         *hit_y0 = min_j;
         *hit_y1 = max_j + 1;
@@ -927,4 +1065,579 @@ DSFF_API int32_t dsff_dash_rpm_diff(
         }
     }
     return has_ov;
+}
+
+// 14. Exact C++ translation of dash_scene.py:Canvas._quad_layer_box.
+// Returns:
+//   0  -> empty quad (nothing drawn; outputs untouched/null)
+//   1  -> non-empty quad; if *is_const_out == 1 (axis-aligned untextured), rgb_out/a_out are null
+//         and caller broadcasts (c0*op_a, c1*op_a, c2*op_a) and op_a over (*out_h, *out_w);
+//         else *rgb_out has (*out_h * *out_w * 3) float32 and *a_out has (*out_h * *out_w) float32
+//         allocated with malloc (free via dsff_accel_free).
+//  -1  -> allocation failure
+//  -2  -> invalid arguments
+DSFF_API int32_t dsff_dash_quad_layer_box(
+    int32_t x0,
+    int32_t x1,
+    int32_t y0,
+    int32_t y1,
+    double a00,
+    double a01,
+    double a10,
+    double a11,
+    double tx,
+    double ty,
+    double ox,
+    double oy,
+    double scale,
+    double pres_w,
+    double pres_h,
+    float c0,
+    float c1,
+    float c2,
+    float op_a,
+    const float* img,
+    int32_t ih,
+    int32_t iw,
+    int32_t has_xform,
+    double pu,
+    double pv,
+    double su,
+    double sv,
+    int32_t* out_y0,
+    int32_t* out_x0,
+    int32_t* out_h,
+    int32_t* out_w,
+    int32_t* is_const_out,
+    float** rgb_out,
+    float** a_out
+) {
+    if (!out_y0 || !out_x0 || !out_h || !out_w || !is_const_out || !rgb_out || !a_out) return -2;
+    *out_y0 = 0;
+    *out_x0 = 0;
+    *out_h = 0;
+    *out_w = 0;
+    *is_const_out = 0;
+    *rgb_out = nullptr;
+    *a_out = nullptr;
+    if (x1 <= x0 || y1 <= y0 || op_a == 0.0f || !(scale > 0.0)) return 0;
+    if (img && (ih <= 0 || iw <= 0)) return -2;
+
+    const double det = a00 * a11 - a01 * a10;
+    if (det == 0.0 || !std::isfinite(det)) return -2;
+    const double inv_det = 1.0 / det;
+    const double i00 = a11 * inv_det;
+    const double i01 = -a01 * inv_det;
+    const double i10 = -a10 * inv_det;
+    const double i11 = a00 * inv_det;
+
+    const int32_t bw = x1 - x0;
+    const int32_t bh = y1 - y0;
+    double wx_stk[2048], wy_stk[2048];
+    double* wx = (bw <= 2048) ? wx_stk : static_cast<double*>(std::malloc(static_cast<size_t>(bw) * sizeof(double)));
+    double* wy = (bh <= 2048) ? wy_stk : static_cast<double*>(std::malloc(static_cast<size_t>(bh) * sizeof(double)));
+    if (!wx || !wy) {
+        if (wx != wx_stk) std::free(wx);
+        if (wy != wy_stk) std::free(wy);
+        return -1;
+    }
+    const double hw = pres_w * 0.5;
+    const double hh = pres_h * 0.5;
+    for (int32_t i = 0; i < bw; ++i) {
+        wx[i] = (static_cast<double>(x0 + i) + 0.5 + ox) / scale - hw - tx;
+    }
+    for (int32_t j = 0; j < bh; ++j) {
+        wy[j] = hh - (static_cast<double>(y0 + j) + 0.5 + oy) / scale - ty;
+    }
+
+    auto free_wxy = [&]() {
+        if (wx != wx_stk) std::free(wx);
+        if (wy != wy_stk) std::free(wy);
+    };
+
+    if (i01 == 0.0 && i10 == 0.0) {
+        int32_t ix0 = bw, ix1 = 0;
+        for (int32_t i = 0; i < bw; ++i) {
+            const double u = (wx[i] * i00 + 50.0) / 100.0;
+            if (u >= 0.0 && u <= 1.0) {
+                if (i < ix0) ix0 = i;
+                ix1 = i + 1;
+            }
+        }
+        int32_t iy0 = bh, iy1 = 0;
+        for (int32_t j = 0; j < bh; ++j) {
+            const double v = (wy[j] * i11 + 50.0) / 100.0;
+            if (v >= 0.0 && v <= 1.0) {
+                if (j < iy0) iy0 = j;
+                iy1 = j + 1;
+            }
+        }
+        if (ix0 >= ix1 || iy0 >= iy1) {
+            free_wxy();
+            return 0;
+        }
+        const int32_t nx0 = x0 + ix0;
+        const int32_t ny0 = y0 + iy0;
+        const int32_t nu = ix1 - ix0;
+        const int32_t nv = iy1 - iy0;
+        if (!img) {
+            free_wxy();
+            *out_y0 = ny0;
+            *out_x0 = nx0;
+            *out_h = nv;
+            *out_w = nu;
+            *is_const_out = 1;
+            return 1;
+        }
+
+        int32_t sx0_stk[2048], sx1_stk[2048];
+        float fx_stk[2048], gx_stk[2048];
+        int32_t sy0_stk[2048], sy1_stk[2048];
+        float fy_stk[2048], gy_stk[2048];
+        int32_t* sx0 = (nu <= 2048) ? sx0_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
+        int32_t* sx1 = (nu <= 2048) ? sx1_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nu) * sizeof(int32_t)));
+        float* fx = (nu <= 2048) ? fx_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
+        float* gx = (nu <= 2048) ? gx_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nu) * sizeof(float)));
+        int32_t* sy0 = (nv <= 2048) ? sy0_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nv) * sizeof(int32_t)));
+        int32_t* sy1 = (nv <= 2048) ? sy1_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(nv) * sizeof(int32_t)));
+        float* fy = (nv <= 2048) ? fy_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nv) * sizeof(float)));
+        float* gy = (nv <= 2048) ? gy_stk : static_cast<float*>(std::malloc(static_cast<size_t>(nv) * sizeof(float)));
+        auto free_sep = [&]() {
+            if (sx0 != sx0_stk) std::free(sx0);
+            if (sx1 != sx1_stk) std::free(sx1);
+            if (fx != fx_stk) std::free(fx);
+            if (gx != gx_stk) std::free(gx);
+            if (sy0 != sy0_stk) std::free(sy0);
+            if (sy1 != sy1_stk) std::free(sy1);
+            if (fy != fy_stk) std::free(fy);
+            if (gy != gy_stk) std::free(gy);
+        };
+        if (!sx0 || !sx1 || !fx || !gx || !sy0 || !sy1 || !fy || !gy) {
+            free_sep();
+            free_wxy();
+            return -1;
+        }
+        const float wf = static_cast<float>(iw);
+        const float hf = static_cast<float>(ih);
+        const int32_t wm1 = iw - 1;
+        const int32_t hm1 = ih - 1;
+        const float fpu = static_cast<float>(pu);
+        const float fpv = static_cast<float>(pv);
+        const float fsu = static_cast<float>(su);
+        const float fsv = static_cast<float>(sv);
+        for (int32_t i = 0; i < nu; ++i) {
+            const float uf = static_cast<float>((wx[ix0 + i] * i00 + 50.0) / 100.0);
+            float u = has_xform ? (fsu * (uf + fpu)) : uf;
+            u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
+            const float x = u * wf - 0.5f;
+            const float xf = std::floor(x);
+            const int32_t xi = static_cast<int32_t>(xf);
+            sx0[i] = (xi < 0 ? 0 : (xi > wm1 ? wm1 : xi)) * 4;
+            sx1[i] = ((xi + 1) < 0 ? 0 : ((xi + 1) > wm1 ? wm1 : (xi + 1))) * 4;
+            fx[i] = x - xf;
+            gx[i] = 1.0f - fx[i];
+        }
+        for (int32_t j = 0; j < nv; ++j) {
+            const float vf = static_cast<float>((wy[iy0 + j] * i11 + 50.0) / 100.0);
+            float v = has_xform ? (1.0f - fsv * (vf + fpv)) : (1.0f - vf);
+            v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            const float y = v * hf - 0.5f;
+            const float yf = std::floor(y);
+            const int32_t yi = static_cast<int32_t>(yf);
+            sy0[j] = yi < 0 ? 0 : (yi > hm1 ? hm1 : yi);
+            sy1[j] = (yi + 1) < 0 ? 0 : ((yi + 1) > hm1 ? hm1 : (yi + 1));
+            fy[j] = y - yf;
+            gy[j] = 1.0f - fy[j];
+        }
+        const bool op_is_one = (op_a == 1.0f);
+        // Pass 1: find tight bounding box of nonzero alpha.
+        int32_t cy0 = nv, cy1 = 0, cx0 = nu, cx1 = 0;
+        for (int32_t j = 0; j < nv; ++j) {
+            const float* r0 = img + static_cast<int64_t>(sy0[j]) * iw * 4;
+            const float* r1 = img + static_cast<int64_t>(sy1[j]) * iw * 4;
+            const float fyj = fy[j], gyj = gy[j];
+            for (int32_t i = 0; i < nu; ++i) {
+                const float fxi = fx[i], gxi = gx[i];
+                const float h0a = r0[sx0[i] + 3] * gxi + r0[sx1[i] + 3] * fxi;
+                const float h1a = r1[sx0[i] + 3] * gxi + r1[sx1[i] + 3] * fxi;
+                const float sa = h0a * gyj + h1a * fyj;
+                const float av = op_is_one ? sa : (sa * op_a);
+                if (av != 0.0f) {
+                    if (j < cy0) cy0 = j;
+                    cy1 = j + 1;
+                    if (i < cx0) cx0 = i;
+                    if (i + 1 > cx1) cx1 = i + 1;
+                }
+            }
+        }
+        if (cy0 >= cy1 || cx0 >= cx1) {
+            free_sep();
+            free_wxy();
+            return 0;
+        }
+        const int32_t ch = cy1 - cy0;
+        const int32_t cw = cx1 - cx0;
+        const size_t npix = static_cast<size_t>(ch) * static_cast<size_t>(cw);
+        float* rgb = static_cast<float*>(std::malloc(npix * 3 * sizeof(float)));
+        float* alpha = static_cast<float*>(std::malloc(npix * sizeof(float)));
+        if (!rgb || !alpha) {
+            std::free(rgb);
+            std::free(alpha);
+            free_sep();
+            free_wxy();
+            return -1;
+        }
+#if DSFF_HAS_SSE2
+        const __m128 vcol = _mm_set_ps(1.0f, c2, c1, c0);
+#endif
+        for (int32_t j = cy0; j < cy1; ++j) {
+            const float* r0 = img + static_cast<int64_t>(sy0[j]) * iw * 4;
+            const float* r1 = img + static_cast<int64_t>(sy1[j]) * iw * 4;
+            const float fyj = fy[j], gyj = gy[j];
+            float* dr = rgb + static_cast<int64_t>(j - cy0) * cw * 3;
+            float* da = alpha + static_cast<int64_t>(j - cy0) * cw;
+#if DSFF_HAS_SSE2
+            const __m128 vfy = _mm_set1_ps(fyj);
+            const __m128 vgy = _mm_set1_ps(gyj);
+            for (int32_t i = cx0; i < cx1; ++i) {
+                const __m128 vfx = _mm_set1_ps(fx[i]);
+                const __m128 vgx = _mm_set1_ps(gx[i]);
+                const int32_t o0 = sx0[i], o1 = sx1[i];
+                const __m128 h0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r0 + o1), vfx));
+                const __m128 h1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r1 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r1 + o1), vfx));
+                const __m128 s = _mm_add_ps(_mm_mul_ps(h0, vgy), _mm_mul_ps(h1, vfy));
+                const float sa = _mm_cvtss_f32(_mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 3, 3, 3)));
+                const float av = op_is_one ? sa : (sa * op_a);
+                const __m128 out_v = _mm_mul_ps(_mm_mul_ps(s, vcol), _mm_set1_ps(av));
+                alignas(16) float sc[4];
+                _mm_store_ps(sc, out_v);
+                const int32_t di = i - cx0;
+                dr[di * 3 + 0] = sc[0];
+                dr[di * 3 + 1] = sc[1];
+                dr[di * 3 + 2] = sc[2];
+                da[di] = av;
+            }
+#else
+            for (int32_t i = cx0; i < cx1; ++i) {
+                const float fxi = fx[i], gxi = gx[i];
+                const float* p00 = r0 + sx0[i];
+                const float* p01 = r0 + sx1[i];
+                const float* p10 = r1 + sx0[i];
+                const float* p11 = r1 + sx1[i];
+                const float s0 = (p00[0] * gxi + p01[0] * fxi) * gyj + (p10[0] * gxi + p11[0] * fxi) * fyj;
+                const float s1 = (p00[1] * gxi + p01[1] * fxi) * gyj + (p10[1] * gxi + p11[1] * fxi) * fyj;
+                const float s2 = (p00[2] * gxi + p01[2] * fxi) * gyj + (p10[2] * gxi + p11[2] * fxi) * fyj;
+                const float s3 = (p00[3] * gxi + p01[3] * fxi) * gyj + (p10[3] * gxi + p11[3] * fxi) * fyj;
+                const float av = op_is_one ? s3 : (s3 * op_a);
+                const int32_t di = i - cx0;
+                dr[di * 3 + 0] = (s0 * c0) * av;
+                dr[di * 3 + 1] = (s1 * c1) * av;
+                dr[di * 3 + 2] = (s2 * c2) * av;
+                da[di] = av;
+            }
+#endif
+        }
+        free_sep();
+        free_wxy();
+        *out_y0 = ny0 + cy0;
+        *out_x0 = nx0 + cx0;
+        *out_h = ch;
+        *out_w = cw;
+        *is_const_out = 0;
+        *rgb_out = rgb;
+        *a_out = alpha;
+        return 1;
+    }
+
+    // Rotated / sheared quad branch.
+    // Helper: tight conservative x-span [xl, xh) on row j where 0 <= u <= 1 and 0 <= vm <= 1.
+    const double du_dx = i00 / (scale * 100.0);
+    const double dv_dx = i01 / (scale * 100.0);
+    auto row_x_span = [&](int32_t j, int32_t& xl, int32_t& xh) -> bool {
+        double lo = 0.0, hi = static_cast<double>(bw - 1);
+        const double u0 = ((wx[0] * i00 + wy[j] * i10) + 50.0) / 100.0;
+        const double v0 = ((wx[0] * i01 + wy[j] * i11) + 50.0) / 100.0;
+        if (std::fabs(du_dx) > 1e-15) {
+            double a = (0.0 - u0) / du_dx;
+            double b = (1.0 - u0) / du_dx;
+            if (a > b) std::swap(a, b);
+            if (a - 2.0 > lo) lo = a - 2.0;
+            if (b + 2.0 < hi) hi = b + 2.0;
+        } else if (u0 < -1e-6 || u0 > 1.0 + 1e-6) {
+            return false;
+        }
+        if (std::fabs(dv_dx) > 1e-15) {
+            double a = (0.0 - v0) / dv_dx;
+            double b = (1.0 - v0) / dv_dx;
+            if (a > b) std::swap(a, b);
+            if (a - 2.0 > lo) lo = a - 2.0;
+            if (b + 2.0 < hi) hi = b + 2.0;
+        } else if (v0 < -1e-6 || v0 > 1.0 + 1e-6) {
+            return false;
+        }
+        if (lo > hi) return false;
+        xl = static_cast<int32_t>(std::floor(lo));
+        xh = static_cast<int32_t>(std::ceil(hi)) + 1;
+        if (xl < 0) xl = 0;
+        if (xh > bw) xh = bw;
+        return xl < xh;
+    };
+
+    int32_t iy0 = bh, iy1 = 0, ix0 = bw, ix1 = 0;
+    for (int32_t j = 0; j < bh; ++j) {
+        int32_t xl, xh;
+        if (!row_x_span(j, xl, xh)) continue;
+        const double wy_i10 = wy[j] * i10;
+        const double wy_i11 = wy[j] * i11;
+        for (int32_t i = xl; i < xh; ++i) {
+            const double u = ((wx[i] * i00 + wy_i10) + 50.0) / 100.0;
+            if (!(u >= 0.0 && u <= 1.0)) continue;
+            const double vm = ((wx[i] * i01 + wy_i11) + 50.0) / 100.0;
+            if (!(vm >= 0.0 && vm <= 1.0)) continue;
+            if (j < iy0) iy0 = j;
+            iy1 = j + 1;
+            if (i < ix0) ix0 = i;
+            if (i + 1 > ix1) ix1 = i + 1;
+        }
+    }
+    if (iy0 >= iy1 || ix0 >= ix1) {
+        free_wxy();
+        return 0;
+    }
+
+    const int32_t ch = iy1 - iy0;
+    const int32_t cw = ix1 - ix0;
+    const size_t npix = static_cast<size_t>(ch) * static_cast<size_t>(cw);
+    float* rgb = static_cast<float*>(std::calloc(npix * 3, sizeof(float)));
+    float* alpha = static_cast<float*>(std::calloc(npix, sizeof(float)));
+    if (!rgb || !alpha) {
+        std::free(rgb);
+        std::free(alpha);
+        free_wxy();
+        return -1;
+    }
+
+    const float wf = static_cast<float>(iw);
+    const float hf = static_cast<float>(ih);
+    const int32_t wm1 = iw - 1;
+    const int32_t hm1 = ih - 1;
+    const float fpu = static_cast<float>(pu);
+    const float fpv = static_cast<float>(pv);
+    const float fsu = static_cast<float>(su);
+    const float fsv = static_cast<float>(sv);
+    const double dc0 = static_cast<double>(c0);
+    const double dc1 = static_cast<double>(c1);
+    const double dc2 = static_cast<double>(c2);
+    const double dop = static_cast<double>(op_a);
+    const float cr0 = c0 * op_a;
+    const float cr1 = c1 * op_a;
+    const float cr2 = c2 * op_a;
+
+    for (int32_t j = iy0; j < iy1; ++j) {
+        int32_t xl, xh;
+        if (!row_x_span(j, xl, xh)) continue;
+        if (xl < ix0) xl = ix0;
+        if (xh > ix1) xh = ix1;
+        const double wy_i10 = wy[j] * i10;
+        const double wy_i11 = wy[j] * i11;
+        float* dr = rgb + static_cast<int64_t>(j - iy0) * cw * 3;
+        float* da = alpha + static_cast<int64_t>(j - iy0) * cw;
+        for (int32_t i = xl; i < xh; ++i) {
+            const double u = ((wx[i] * i00 + wy_i10) + 50.0) / 100.0;
+            if (!(u >= 0.0 && u <= 1.0)) continue;
+            const double vm = ((wx[i] * i01 + wy_i11) + 50.0) / 100.0;
+            if (!(vm >= 0.0 && vm <= 1.0)) continue;
+            const int32_t di = i - ix0;
+            if (!img) {
+                dr[di * 3 + 0] = cr0;
+                dr[di * 3 + 1] = cr1;
+                dr[di * 3 + 2] = cr2;
+                da[di] = op_a;
+                continue;
+            }
+            const float uf = static_cast<float>(u);
+            const float vf = static_cast<float>(vm);
+            float uc = has_xform ? (fsu * (uf + fpu)) : uf;
+            float vc = has_xform ? (1.0f - fsv * (vf + fpv)) : (1.0f - vf);
+            uc = uc < 0.0f ? 0.0f : (uc > 1.0f ? 1.0f : uc);
+            vc = vc < 0.0f ? 0.0f : (vc > 1.0f ? 1.0f : vc);
+            const float sx = uc * wf - 0.5f;
+            const float sy = vc * hf - 0.5f;
+            const int32_t xi = static_cast<int32_t>(std::floor(sx));
+            const int32_t yi = static_cast<int32_t>(std::floor(sy));
+            const double dfx = static_cast<double>(sx) - static_cast<double>(xi);
+            const double dfy = static_cast<double>(sy) - static_cast<double>(yi);
+            const double dgx = 1.0 - dfx;
+            const double dgy = 1.0 - dfy;
+            const int32_t rx0 = xi < 0 ? 0 : (xi > wm1 ? wm1 : xi);
+            const int32_t rx1 = (xi + 1) < 0 ? 0 : ((xi + 1) > wm1 ? wm1 : (xi + 1));
+            const int32_t ry0 = yi < 0 ? 0 : (yi > hm1 ? hm1 : yi);
+            const int32_t ry1 = (yi + 1) < 0 ? 0 : ((yi + 1) > hm1 ? hm1 : (yi + 1));
+            const float* p00 = img + (static_cast<int64_t>(ry0) * iw + rx0) * 4;
+            const float* p01 = img + (static_cast<int64_t>(ry0) * iw + rx1) * 4;
+            const float* p10 = img + (static_cast<int64_t>(ry1) * iw + rx0) * 4;
+            const float* p11 = img + (static_cast<int64_t>(ry1) * iw + rx1) * 4;
+            double s3 = (static_cast<double>(p00[3]) * dgx) * dgy;
+            s3 += (static_cast<double>(p01[3]) * dfx) * dgy;
+            s3 += (static_cast<double>(p10[3]) * dgx) * dfy;
+            s3 += (static_cast<double>(p11[3]) * dfx) * dfy;
+            const double ai = s3 * dop;
+            double s0 = (static_cast<double>(p00[0]) * dgx) * dgy;
+            s0 += (static_cast<double>(p01[0]) * dfx) * dgy;
+            s0 += (static_cast<double>(p10[0]) * dgx) * dfy;
+            s0 += (static_cast<double>(p11[0]) * dfx) * dfy;
+            double s1 = (static_cast<double>(p00[1]) * dgx) * dgy;
+            s1 += (static_cast<double>(p01[1]) * dfx) * dgy;
+            s1 += (static_cast<double>(p10[1]) * dgx) * dfy;
+            s1 += (static_cast<double>(p11[1]) * dfx) * dfy;
+            double s2 = (static_cast<double>(p00[2]) * dgx) * dgy;
+            s2 += (static_cast<double>(p01[2]) * dfx) * dgy;
+            s2 += (static_cast<double>(p10[2]) * dgx) * dfy;
+            s2 += (static_cast<double>(p11[2]) * dfx) * dfy;
+            dr[di * 3 + 0] = static_cast<float>((s0 * dc0) * ai);
+            dr[di * 3 + 1] = static_cast<float>((s1 * dc1) * ai);
+            dr[di * 3 + 2] = static_cast<float>((s2 * dc2) * ai);
+            da[di] = static_cast<float>(ai);
+        }
+    }
+
+    free_wxy();
+    *out_y0 = y0 + iy0;
+    *out_x0 = x0 + ix0;
+    *out_h = ch;
+    *out_w = cw;
+    *is_const_out = 0;
+    *rgb_out = rgb;
+    *a_out = alpha;
+    return 1;
+}
+
+// 15. Exact batch C++ translation of digital_dash.py:_edge_tjunction_hits.
+// edges: (n_edges, 4) float64 [ax, ay, bx, by]
+// xs, ys: (n_pts,) float64 sorted by x; orig_ids: (n_pts,) int32
+// ys_y, xs_y: optional (n_pts,) float64 sorted by y; orig_y: optional (n_pts,) int32
+// offsets_out: (n_edges + 1,) int64 (caller allocated)
+// hit_x_out, hit_y_out: malloc'd output arrays (free via dsff_accel_free); returns total hit count or < 0 on error.
+DSFF_API int64_t dsff_dash_tjunction_hits(
+    const double* edges,
+    int64_t n_edges,
+    const double* xs,
+    const double* ys,
+    const int32_t* orig_ids,
+    const double* ys_y,
+    const double* xs_y,
+    const int32_t* orig_y,
+    int64_t n_pts,
+    int64_t* offsets_out,
+    double** hit_x_out,
+    double** hit_y_out
+) {
+    if (!offsets_out || !hit_x_out || !hit_y_out || n_edges < 0 || n_pts < 0) return -2;
+    *hit_x_out = nullptr;
+    *hit_y_out = nullptr;
+    offsets_out[0] = 0;
+    if (n_edges == 0) return 0;
+    if (!edges) return -2;
+    if (n_pts == 0) {
+        for (int64_t e = 0; e < n_edges; ++e) offsets_out[e + 1] = 0;
+        return 0;
+    }
+    if (!xs || !ys || !orig_ids) return -2;
+    const bool has_y = (ys_y != nullptr && xs_y != nullptr && orig_y != nullptr);
+
+    struct TjHit {
+        double t;
+        int32_t orig_id;
+        double cx;
+        double cy;
+    };
+    PodBuf<TjHit> ehits;
+    PodBuf<double> hx;
+    PodBuf<double> hy;
+
+    for (int64_t e = 0; e < n_edges; ++e) {
+        const double ax = edges[e * 4 + 0];
+        const double ay = edges[e * 4 + 1];
+        const double bx = edges[e * 4 + 2];
+        const double by = edges[e * 4 + 3];
+        const double dx = bx - ax;
+        const double dy = by - ay;
+        const double seg2 = dx * dx + dy * dy;
+        if (seg2 < 1e-12) {
+            offsets_out[e + 1] = hx.len;
+            continue;
+        }
+        const double seg = std::sqrt(seg2);
+        const double xlo = (ax <= bx) ? ax : bx;
+        const double xhi = (ax <= bx) ? bx : ax;
+        const double ylo = (ay <= by) ? ay : by;
+        const double yhi = (ay <= by) ? by : ay;
+
+        ehits.len = 0;
+        if (has_y && std::fabs(dy) < std::fabs(dx)) {
+            const int64_t lo_i = std::lower_bound(ys_y, ys_y + n_pts, ylo - 1e-6) - ys_y;
+            const int64_t hi_i = std::upper_bound(ys_y, ys_y + n_pts, yhi + 1e-6) - ys_y;
+            const double xlo_t = xlo - 1e-6;
+            const double xhi_t = xhi + 1e-6;
+            for (int64_t k = lo_i; k < hi_i; ++k) {
+                const double cx = xs_y[k];
+                if (cx < xlo_t || cx > xhi_t) continue;
+                const double cy = ys_y[k];
+                if (std::fabs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5) continue;
+                const double t = ((cx - ax) * dx + (cy - ay) * dy) / seg2;
+                if (t > 1e-5 && t < 1.0 - 1e-5) {
+                    if (!ehits.push({t, orig_y[k], cx, cy})) {
+                        ehits.destroy();
+                        hx.destroy();
+                        hy.destroy();
+                        return -1;
+                    }
+                }
+            }
+        } else {
+            const int64_t lo_i = std::lower_bound(xs, xs + n_pts, xlo - 1e-6) - xs;
+            const int64_t hi_i = std::upper_bound(xs, xs + n_pts, xhi + 1e-6) - xs;
+            const double ylo_t = ylo - 1e-6;
+            const double yhi_t = yhi + 1e-6;
+            for (int64_t k = lo_i; k < hi_i; ++k) {
+                const double cy = ys[k];
+                if (cy < ylo_t || cy > yhi_t) continue;
+                const double cx = xs[k];
+                if (std::fabs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5) continue;
+                const double t = ((cx - ax) * dx + (cy - ay) * dy) / seg2;
+                if (t > 1e-5 && t < 1.0 - 1e-5) {
+                    if (!ehits.push({t, orig_ids[k], cx, cy})) {
+                        ehits.destroy();
+                        hx.destroy();
+                        hy.destroy();
+                        return -1;
+                    }
+                }
+            }
+        }
+
+        if (ehits.len > 1) {
+            std::sort(ehits.data, ehits.data + ehits.len, [](const TjHit& a, const TjHit& b) {
+                if (a.t != b.t) return a.t < b.t;
+                if (a.orig_id != b.orig_id) return a.orig_id < b.orig_id;
+                if (a.cx != b.cx) return a.cx < b.cx;
+                return a.cy < b.cy;
+            });
+        }
+        for (int64_t j = 0; j < ehits.len; ++j) {
+            if (!hx.push(ehits.data[j].cx) || !hy.push(ehits.data[j].cy)) {
+                ehits.destroy();
+                hx.destroy();
+                hy.destroy();
+                return -1;
+            }
+        }
+        offsets_out[e + 1] = hx.len;
+    }
+
+    ehits.destroy();
+    const int64_t total = hx.len;
+    *hit_x_out = hx.release();
+    *hit_y_out = hy.release();
+    return total;
 }

@@ -474,3 +474,163 @@ DSFF_API int32_t dsff_single_link(
     std::free(parent);
     return 0;
 }
+
+namespace {
+
+// Exact IEEE-754 binary64 -> binary16 (round-to-nearest-even, zero double-rounding),
+// matching NumPy float64.astype('<f2') bit-for-bit.
+inline uint16_t f64_to_f16_bits(double v) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000U);
+    const uint64_t exp_raw = (bits >> 52) & 0x7FFULL;
+    const uint64_t sig = bits & 0x000FFFFFFFFFFFFFULL;
+
+    if (exp_raw == 0x7FFULL) {
+        if (sig == 0) return static_cast<uint16_t>(sign | 0x7C00U);
+        return static_cast<uint16_t>(sign | 0x7E00U | static_cast<uint16_t>(sig >> 42));
+    }
+
+    const int32_t exp = static_cast<int32_t>(exp_raw) - 1023;
+    if (exp > 15) {
+        return static_cast<uint16_t>(sign | 0x7C00U);
+    }
+    if (exp >= -14) {
+        uint64_t h_exp = static_cast<uint64_t>(exp + 15);
+        uint64_t h_sig = sig >> 42;
+        const uint64_t rem = sig & ((1ULL << 42) - 1ULL);
+        constexpr uint64_t half_ulp = 1ULL << 41;
+        if (rem > half_ulp || (rem == half_ulp && (h_sig & 1ULL))) {
+            ++h_sig;
+            if (h_sig == 1024ULL) {
+                h_sig = 0;
+                ++h_exp;
+                if (h_exp >= 31ULL) return static_cast<uint16_t>(sign | 0x7C00U);
+            }
+        }
+        return static_cast<uint16_t>(sign | (h_exp << 10) | h_sig);
+    }
+    if (exp >= -25) {
+        const uint64_t full_sig = sig | 0x0010000000000000ULL;
+        const int shift = 28 - exp;
+        uint64_t h_sig = full_sig >> shift;
+        const uint64_t half_ulp = 1ULL << (shift - 1);
+        const uint64_t rem = full_sig & ((1ULL << shift) - 1ULL);
+        if (rem > half_ulp || (rem == half_ulp && (h_sig & 1ULL))) {
+            ++h_sig;
+        }
+        return static_cast<uint16_t>(sign | h_sig);
+    }
+    return sign;
+}
+
+inline void write_le16(uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+}
+
+inline int16_t clamp_i16_rint(double v) {
+    const double r = std::nearbyint(v);
+    if (r <= -32768.0) return -32768;
+    if (r >= 32767.0) return 32767;
+    return static_cast<int16_t>(r);
+}
+
+}  // namespace
+
+// Exact batch DSF vertex encoder matching convert/forza2dsf/vertices.py:encode_vertices_batch
+// for VDCL strides 32, 28, and 20.
+DSFF_API int32_t dsff_encode_vertices(
+    int32_t stride,
+    const double* pos,
+    const double* uv0,
+    const double* uv1,
+    const double* normal,
+    const uint8_t* s9,
+    const double* sky,
+    int64_t n,
+    double position_scale,
+    uint8_t* out
+) {
+    if (stride != 32 && stride != 28 && stride != 20) return -2;
+    if (n < 0) return -2;
+    if (n == 0) return 0;
+    if (!pos || !uv0 || !normal || !s9 || !sky || !out) return -2;
+    if (stride == 32 && !uv1) return -2;
+
+    constexpr double PI = 3.141592653589793238462643383279502884;
+    constexpr uint16_t F16_ONE = 0x3C00U;
+
+    for (int64_t i = 0; i < n; ++i) {
+        uint8_t* dst = out + i * stride;
+        const double px = pos[i * 3 + 0];
+        const double py = pos[i * 3 + 1];
+        const double pz = pos[i * 3 + 2];
+
+        write_le16(dst + 0, static_cast<uint16_t>(clamp_i16_rint(px * position_scale)));
+        write_le16(dst + 2, static_cast<uint16_t>(clamp_i16_rint(py * position_scale)));
+        write_le16(dst + 4, static_cast<uint16_t>(clamp_i16_rint(pz * position_scale)));
+        double sw = std::nearbyint(sky[i] * 4096.0);
+        if (sw < 0.0) sw = 0.0;
+        else if (sw > 4096.0) sw = 4096.0;
+        write_le16(dst + 6, static_cast<uint16_t>(static_cast<int16_t>(sw)));
+
+        const double nx0 = normal[i * 3 + 0];
+        const double ny0 = normal[i * 3 + 1];
+        const double nz0 = normal[i * 3 + 2];
+        double len = std::sqrt((nx0 * nx0 + ny0 * ny0) + nz0 * nz0);
+        if (len == 0.0) len = 1.0;
+        const double nx = nx0 / len;
+        double ny = ny0 / len;
+        const double nz = nz0 / len;
+        if (ny < -1.0) ny = -1.0;
+        else if (ny > 1.0) ny = 1.0;
+        const double polar = std::acos(ny);
+        const double azimuth = std::atan2(nx, nz);
+        double s5_0 = std::nearbyint(128.0 + (polar / PI) * 127.0);
+        if (s5_0 < 0.0) s5_0 = 0.0;
+        else if (s5_0 > 255.0) s5_0 = 255.0;
+        const uint8_t b_pol = static_cast<uint8_t>(s5_0);
+        const uint8_t b_azi = static_cast<uint8_t>(
+            static_cast<int64_t>(std::nearbyint(128.0 + (azimuth / PI) * 128.0)) & 0xFF
+        );
+
+        const uint8_t* s9_i = s9 + i * 4;
+        if (stride == 32) {
+            write_le16(dst + 8, f64_to_f16_bits(uv0[i * 2 + 0]));
+            write_le16(dst + 10, f64_to_f16_bits(uv0[i * 2 + 1]));
+            write_le16(dst + 12, f64_to_f16_bits(uv1[i * 2 + 0]));
+            write_le16(dst + 14, f64_to_f16_bits(uv1[i * 2 + 1]));
+            std::memcpy(dst + 16, s9_i, 4);
+            dst[20] = b_pol;
+            dst[21] = b_azi;
+            dst[22] = 128;
+            dst[23] = 128;
+            write_le16(dst + 24, f64_to_f16_bits(px));
+            write_le16(dst + 26, f64_to_f16_bits(py));
+            write_le16(dst + 28, f64_to_f16_bits(pz));
+            write_le16(dst + 30, F16_ONE);
+        } else if (stride == 28) {
+            write_le16(dst + 8, f64_to_f16_bits(uv0[i * 2 + 0]));
+            write_le16(dst + 10, f64_to_f16_bits(uv0[i * 2 + 1]));
+            std::memcpy(dst + 12, s9_i, 4);
+            dst[16] = b_pol;
+            dst[17] = b_azi;
+            dst[18] = 128;
+            dst[19] = 128;
+            write_le16(dst + 20, f64_to_f16_bits(px));
+            write_le16(dst + 22, f64_to_f16_bits(py));
+            write_le16(dst + 24, f64_to_f16_bits(pz));
+            write_le16(dst + 26, F16_ONE);
+        } else {
+            write_le16(dst + 8, f64_to_f16_bits(uv0[i * 2 + 0]));
+            write_le16(dst + 10, f64_to_f16_bits(uv0[i * 2 + 1]));
+            std::memcpy(dst + 12, s9_i, 4);
+            dst[16] = b_pol;
+            dst[17] = b_azi;
+            dst[18] = 128;
+            dst[19] = 128;
+        }
+    }
+    return 0;
+}
