@@ -103,6 +103,45 @@ def test_identical_off_and_lit_states_raise_no_flags():
     assert la._lit_flags("rear", "brake", m_lit, _meta()) == []
 
 
+def test_brake_contrast_keeps_dim_increments_and_a_stuck_port():
+    # A bright tail can pass the brake-vs-off comparison while stuck at full brightness.
+    # The other pixels are a steady position light, an unlit chamber and a non-lamp.
+    mask = np.array([[True, True, True, False]])
+    off = np.zeros((1, 4, 3), np.float32)
+    run, brake = off.copy(), off.copy()
+    run[0, :, 0] = [0.4, 0.5, 0.0, 0.1]
+    brake[0, :, 0] = [0.42, 0.5, 0.0, 0.9]
+    m = la._brake_contrast(mask, off, run, brake, off, brake, brake)
+    assert m["pixels"] == m["ref_running_px"] == 1
+    assert m["ref"]["delta_linear_r"] == 0.02
+    assert m["ref"]["delta_r8"] > 0
+    assert m["ours"]["delta_linear_r"] == m["ours"]["delta_r8"] == 0
+    assert la._brake_contrast(mask, off, run, run, off, run, brake) == {"pixels": 0}
+
+
+def test_brake_contrast_pairs_display_pixels_before_taking_signed_median():
+    mask = np.ones((1, 3), bool)
+    off = np.zeros((1, 3, 3), np.float32)
+    run, brake = off.copy(), off.copy()
+    run[0, :, 0] = [0.2, 0.4, 0.8]
+    brake[0, :, 0] = [0.8, 0.2, 0.4]
+    # A source without running emission (FM4) is measured against its actual dark state.
+    m = la._brake_contrast(mask, off, off, brake, off, run, brake)
+    assert m["pixels"] == 3 and m["ref_running_px"] == 0
+    assert m["ref"]["delta_r8"] > 0
+    assert m["ours"]["running_r8"] == m["ours"]["brake_r8"]
+    assert m["ours"]["delta_r8"] < 0 and m["ours"]["delta_linear_r"] == -0.2
+
+
+def test_grade_can_hide_a_real_linear_brake_response():
+    # Pure red already reaches the end of the grade in both frames.
+    running = np.array([[1.0, 0, 0]])
+    brake = running * 2
+    m = la._brake_response(np.zeros_like(running), running, brake)
+    assert m["brake_r8"] == m["running_r8"] > m["off_r8"]
+    assert m["delta_r8"] == 0 and m["delta_linear_r"] == 1
+
+
 def test_diagonal_cover_stripe_triggers_spatial_mismatch():
     """Diagonal triangle / zebra-stripe split over a lights_glass chamber is caught cleanly."""
     h, w = 60, 80

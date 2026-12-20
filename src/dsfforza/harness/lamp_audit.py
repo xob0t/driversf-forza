@@ -9,6 +9,13 @@ in-game lamp states on zoomed rear and front views:
 - Front: `off`, `running` (DaytimeRunning|Headlights=5, plus DaytimeRunning=4 glare),
          `indicator` (pure indicator delta 24 - 0)
 
+`views.rear.brake.running_to_brake` reports the signed change from running
+to braking on the same source pixels, alongside the brake-vs-off score.
+It measures linear red and displayed 8-bit red under the same audit lighting
+and DSF display transform on both cars, without bloom or grain.
+The reference uses the actual shader states even where running is dark (FM4).
+This is a diagnostic, with no minimum contrast or penalty.
+
 FM4's `brakeReverseAmount` only has brake and reverse (no running tail or headlamp
 shader glow, and no indicator shader). To evaluate real-game DSF behaviour without
 false positives:
@@ -469,6 +476,48 @@ def score_off_state(
         "contrast_ratio": round(c_o / max(c_f, 0.1), 3),
         "non_lamp_frac": round(non_lamp, 3),
         "drawn_as": drawn_as,
+    }
+
+
+def _brake_response(off: np.ndarray, running: np.ndarray, brake: np.ndarray) -> dict:
+    """Median red levels and paired changes on the selected pixels (#820)."""
+
+    # C0305A02 clips the scene before postprocessing (research/lights-re.md §1).
+    # Quantize each frame first and subtract as signed values, as for two screenshots.
+    def red(rgb: np.ndarray) -> np.ndarray:
+        display = cr.display(np.clip(rgb, 0, 6), cr.DAY_LIT)
+        return (cr._linear_to_srgb(display[:, 0]) * 255 + 0.5).astype(np.int16)
+
+    r_run, r_brake = red(running), red(brake)
+    return {
+        "off_r8": float(np.median(red(off))),
+        "running_r8": float(np.median(r_run)),
+        "brake_r8": float(np.median(r_brake)),
+        "delta_r8": float(np.median(r_brake - r_run)),
+        "delta_linear_r": round(float(np.median(brake[:, 0] - running[:, 0])), 5),
+    }
+
+
+def _brake_contrast(
+    ref_mask: np.ndarray,
+    ref_off: np.ndarray,
+    ref_run: np.ndarray,
+    ref_brk: np.ndarray,
+    ours_off: np.ndarray,
+    ours_run: np.ndarray,
+    ours_brk: np.ndarray,
+) -> dict:
+    # Start with the audit's brake-vs-off floor, excluding steady position lights.
+    # Don't threshold the increment itself or require any response from the port.
+    lit = ref_mask & ((ref_brk - ref_off).max(axis=-1) > GLOW_ON_FLOOR)
+    pixels = lit & (ref_brk != ref_run).any(axis=-1)
+    if not pixels.any():
+        return {"pixels": 0}
+    return {
+        "pixels": int(pixels.sum()),
+        "ref_running_px": int(((ref_run[pixels] - ref_off[pixels]).max(axis=-1) > GLOW_ON_FLOOR).sum()),
+        "ref": _brake_response(ref_off[pixels], ref_run[pixels], ref_brk[pixels]),
+        "ours": _brake_response(ours_off[pixels], ours_run[pixels], ours_brk[pixels]),
     }
 
 
@@ -1065,7 +1114,7 @@ def _audit_end(inp: AuditInput, end: str, cam: cr.Camera, size: tuple[int, int])
     flags = _off_flags(end, metrics["off"], meta)
 
     if end == "rear":
-        _score_rear_states(inp, ours_frame, ref_frame, ours_off, ref_off, roi, meta, metrics, flags)
+        _score_rear_states(inp, ours_frame, ref_frame, ours_off, ref_off, roi, ref_mask, meta, metrics, flags)
     else:
         _score_front_states(inp, ours_frame, ref_frame, ours_off, ref_off, roi, meta, metrics, flags)
     return metrics, meta, flags
@@ -1078,6 +1127,7 @@ def _score_rear_states(
     ours_off: np.ndarray,
     ref_off: np.ndarray,
     roi: np.ndarray,
+    ref_mask: np.ndarray,
     meta: dict,
     metrics: dict[str, dict],
     flags: list[dict],
@@ -1113,6 +1163,9 @@ def _score_rear_states(
 
     # Brake: direct 1:1 on both FH1 and FM4!
     metrics["brake"] = score_lit_state(ours_brk, ours_off, ref_brk, ref_off, roi, mode="direct")
+    metrics["brake"]["running_to_brake"] = _brake_contrast(
+        ref_mask, ref_off, ref_run, ref_brk, ours_off, ours_run, ours_brk
+    )
     _audit_cabin_lamp(inp, ref_frame, MASK_BRAKE, ours_brk - ours_run, ref_brk - ref_run, metrics["brake"], flags)
     flags.extend(_lit_flags("rear", "brake", metrics["brake"], meta))
 

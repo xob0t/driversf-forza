@@ -439,3 +439,52 @@ front `lights_glass` cover unlocking) and running `lamp_audit` (`out/lamp-audit/
    (`missing_or_wrong_lamp_slot`: 115 cars, `lights_glass_geometry_or_order`: 114 cars,
    `lights_glass_cover_blocked`: 30 cars):
    Fixes `RUF_CTR2_95`, `ACU_NSX_97`, `FER_512TR_91`, and dead FH1 indicators.
+
+## 8. Running-to-brake contrast after the native lamp conversion (#820)
+
+The brake score compares braking with lamps off. To check what changes when
+the running lights are already on, run a fresh audit and read
+`views.rear.brake.running_to_brake` in the per-car JSON.
+
+```sh
+uv run dsff lamp_audit run --build <build> --out out/contrast --cars NIS_Fairlady432Z_69 --size 960x540
+```
+
+Sample reference rear lamp pixels with brake-minus-off above the existing
+0.03 linear floor in any channel and a change from running to braking.
+This excludes steady lights and keeps weak increments and missing port
+pixels. `ref_running_px` counts those also lit above the floor while running.
+FM4 has no running emission, so its reference starts dark even when DSF lights
+the tail. The comparison adds no score or flag.
+
+`delta_linear_r` and `delta_r8` are medians of signed per-pixel differences.
+The latter uses the DSF scene clamp, daylight tone map (exposure 1.7, white 5),
+grade and sRGB rounding on each frame separately, without bloom or grain
+([lights-re.md](lights-re.md), §1). The individual frame medians can come
+from different pixels.
+
+**Fairlady Z 432, confirmed-static.** The FH1 car's `ShaderSettings.xml` sets
+`GlassMaxOpacity=0.8` on `lights_gls_tail_light`. The upper rectangles use
+`lights_gls_taillight2S`, whose opacity is 1. Its texel alpha A masks emission.
+The inner `taillight2S` (0.4 to 1.5 linear red) is hidden. The outer shader
+uses the shared 0.5 and 0.7 colours, linearised to 0.214041 and 0.447988
+([forza-lenses-re.md](forza-lenses-re.md), §§1, 7, 13). DSF slot 0x18 levels
+0.2 and 1 select these endpoints in `FORZA_LampBacking_LOD1`. The predicted
+increase is A × 0.233947.
+
+At 960×540 on build `9e7c2aa0`, the outer material covers all 10,101 sampled
+reference pixels and 10,097 in the port. Median A is 0.600 vs 0.592. The
+linear red changes are 0.14037 vs 0.13854. Both give off/running/braking red
+medians of 219/228/233 and a paired change of 4. Removing reflections in the
+port leaves 4. Removing direct light gives 37 on both sides. At the audit
+angle with only the key power changed from 0.96 to ClearDay's red intensity
+of 3, both give 0 as the grade saturates. This isolates the lighting input.
+It does not reconstruct either game's scene.
+
+**Confirmed-runtime in DSF.** Headless run `vm1-20261220-161250`, ID 576,
+left upper lamp, `6throttle` to `2brake` crops, gave median red 235 to 235 by
+day and 139 to 170 at dusk. At rest the player's brakes are on regardless of
+`setLights` ([lights.md](lights.md), “Player vs traffic control”). FH1's own
+daytime tails start off ([forza-recomp.md](forza-recomp.md), §4.2, Viper).
+The matched reference measures the authored two-state response under DSF
+conditions. No FH1 Fairlady frame or live pre-grade DSF buffer was captured.
