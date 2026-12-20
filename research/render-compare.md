@@ -142,7 +142,21 @@ lamp brake-only; head lamps 0x1D when the built car has 0x1D lamps), at DSF's le
 that type, a 0x1D head lamp like a 0x01 one (the converter draws those texels at
 `DAYTIME_GLOW`, a fifth, against the type's five times higher level). How much each texel
 glows is Forza's alpha. So the reference says where Forza's glow mask puts the light, at
-DSF's level; the plan's choices themselves are not judged.
+DSF's level. The plan's choices themselves are not judged.
+
+For FH1 `slorange`, the slot supplies only the switch and level (#841).
+The shader adds `SideLightsOrangeColor * sidelight * alpha`
+(`forza-lenses-re.md`, Glow). Use the colour resolved by `forza_lamp_spec`
+and include it in the reference slot key. Scale all three channels by
+the DSF palette peak divided by the source peak. A black source stays
+black. This preserves the source channel ratios without applying the
+source gain again on top of DSF's level. This keeps a white running lamp
+and an amber marker distinct even if the plan puts both on white type 3.
+All 46 cars with this technique in the 721-car survey have it at LOD 1.
+The Boss 429 override (1, 0.5, 0) gives linear green/red 0.214, matching
+the port. In the front three-quarter comparison the reference used to
+give 0.958 from the white palette entry. The new tint changes 128 lit
+reference pixels and leaves the port and the unlit reference unchanged.
 
 **Lamp units behind their lenses (#313).** Until #313 the reference drew some cars' head
 lamps as dark patches: the Lotus Carlton's as dark grey with white slivers, the Thunderbird

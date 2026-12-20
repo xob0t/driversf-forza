@@ -20,6 +20,31 @@ def _quad(x0: float, x1: float, y0: float, y1: float, z: float) -> np.ndarray:
     return np.array([[a, b, c], [a, c, d]], np.float32)
 
 
+def test_position_reference_keeps_the_marker_tint_and_dsf_switch():
+    settings = {"slorange": {"SideLightsOrangeColor": (1.0, 0.5, 0.0, 1.0)}}
+    specs = [fr.forza_lamp_spec(t, settings) for t in ("slorange", "drlwhite")]
+    materials = [cr.Material("textured", None, np.ones(3), emissive=True, forza_lamp=s) for s in specs]
+    # Both positions are white type 3 in the DSF plan. Only one is amber in FH1.
+    rows = [(_quad(0, 1, 0, 1, 2), m, "front", np.array([[3, 8], [3, 8]])) for m in (0, 1, 0)]
+    ids, lamps = fr._build_body_lamp_table(rows, materials)
+    np.testing.assert_array_equal(ids, [[0, 0], [1, 1], [0, 0]])
+    np.testing.assert_array_equal(cr.dsf_lamp_rgb(lamps, cr.DAY), np.zeros((2, 3)))
+    lit = cr.dsf_lamp_rgb(lamps, cr.DAY_LIT)
+    expected = fr.eval_forza_glow(specs[0], np.ones((1, 3)), np.ones(1), fr.FORZA_STATES["drl"])
+    np.testing.assert_allclose(lit[0], expected[0] * lit[1, 0])
+    np.testing.assert_allclose(lit[1], cr.dsf_lamp_rgb([cr.LampInfo(3, 8)], cr.DAY_LIT)[0])
+
+
+def test_reference_tint_preserves_palette_peak_for_hdr_and_dim_markers():
+    for colour in (6, 8):
+        original = cr.dsf_lamp_rgb([cr.LampInfo(3, colour)], cr.DAY_LIT)[0]
+        for tint in ((8.35, 2.53, 0.0), (0.21, 0.1, 0.0), (0.0, 0.0, 0.0)):
+            lamp = cr.LampInfo(3, colour, reference_tint=tint)
+            got = cr.dsf_lamp_rgb([lamp], cr.DAY_LIT)[0]
+            expected = original.max() * np.array(tint) / max(tint) if max(tint) else np.zeros(3)
+            np.testing.assert_allclose(got, expected)
+
+
 def test_pwl_to_linear_matches_lamp_shaders_all_256_bytes():
     """Vectorized Xenos PWLGammaToLinear matches lamp_shaders._pwl_gamma_to_linear bit-for-bit."""
     bytes_in = np.arange(256, dtype=np.float64) / 255.0

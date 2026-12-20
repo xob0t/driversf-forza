@@ -252,6 +252,7 @@ class LampInfo:
     type: int = 0
     colour: int = 8
     function: str = ""
+    reference_tint: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -2105,15 +2106,16 @@ def dsf_lamp_rgb(lamps: list[LampInfo] | None, lighting: Lighting) -> np.ndarray
 
     if not lamps:
         return None
-    return np.array(
-        [
-            lights.VEH_COLOUR_BOOST
-            * np.array(lights.LAMP_COLOUR.get(lp.colour, lights.LAMP_COLOUR[lights.WHITE]))
-            * lights.lamp_level(lp.type, lighting.lamps)
-            for lp in lamps
-        ],
-        np.float32,
-    ).reshape(-1, 3)
+    rgb = []
+    for lp in lamps:
+        colour = np.array(lights.LAMP_COLOUR.get(lp.colour, lights.LAMP_COLOUR[lights.WHITE]))
+        if lp.reference_tint is not None:
+            # Replace chromaticity only. An HDR shader colour already
+            # contains Forza's gain. Preserve the DSF palette peak (#841).
+            peak = max(lp.reference_tint)
+            colour = np.array(lp.reference_tint) * (colour.max() / peak if peak > 0 else 0)
+        rgb.append(lights.VEH_COLOUR_BOOST * colour * lights.lamp_level(lp.type, lighting.lamps))
+    return np.array(rgb, np.float32)
 
 
 @dataclass
