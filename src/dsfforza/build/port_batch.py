@@ -3018,6 +3018,7 @@ def finish(
         # --no-pack-reuse / pack=None: drop any older pack record so later reuse or dsfcar.pack
         # doesn't read stale cached images or metadata from a prior build in the same folder.
         (out_dir / pack_reuse.FOLDER / pack_reuse.RECORD).unlink(missing_ok=True)
+        (out_dir / pack_reuse.FOLDER / "packages.index.json").unlink(missing_ok=True)
     if getattr(args, "packages", False):
         write_packages(
             args,
@@ -3026,6 +3027,7 @@ def finish(
             timings,
             progress,
             builder=pack.version if pack is not None else builder_version.current(),
+            pack=pack,
         )
     if verify is not None:
         t = time.time()
@@ -3286,7 +3288,14 @@ PACKAGES = "packages"  # <build>/packages/<key>.dsfcar (--packages)
 
 
 def write_packages(
-    args, out_dir: Path, cars: list[dict], timings: dict, progress, *, builder: str | None = None
+    args,
+    out_dir: Path,
+    cars: list[dict],
+    timings: dict,
+    progress,
+    *,
+    builder: str | None = None,
+    pack=None,
 ) -> None:
     """--packages: one .dsfcar per car (src/dsfforza/build/dsfcar.py) in <build>/packages, from
     work/<media>.chnk, the manifest, and the pack step's pictures and images (so after
@@ -3297,19 +3306,52 @@ def write_packages(
     dsff install refuse such a build (they install only packages)."""
     import shutil
 
+    from dsfforza.build import dsfcar, pack_reuse
+
     t = time.time()
     folder = out_dir / PACKAGES
     staged = out_dir / (PACKAGES + ".new")
     shutil.rmtree(staged, ignore_errors=True)
     emit(progress, "packages", cars=len(cars))
+    pkg_index = out_dir / pack_reuse.FOLDER / dsfcar.PACKAGE_INDEX
+    staged_index = pkg_index.with_name(pkg_index.name + ".new")
+    reuse_dirs: list[Path] | None = None
+    reuse_index_path: Path | None = None
+    chunk_digests: dict[str, str] | None = None
     try:
-        written = pack_all(out_dir, [c["media"] for c in cars], staged, gui_isos(args), builder=builder)
+        staged_index.unlink(missing_ok=True)
+        if pack is not None and builder_version.reusable(builder):
+            reuse_dirs = [folder, *(e.folder / PACKAGES for e in pack.earlier)]
+            reuse_index_path = staged_index
+            chunk_digests = {
+                m: info["sha256"]
+                for m, info in pack.chunks.items()
+                if isinstance(info, dict) and isinstance(info.get("sha256"), str)
+            }
+        else:
+            pkg_index.unlink(missing_ok=True)
+        written = pack_all(
+            out_dir,
+            [c["media"] for c in cars],
+            staged,
+            gui_isos(args),
+            builder=builder,
+            reuse_dirs=reuse_dirs,
+            reuse_index_path=reuse_index_path,
+            chunk_digests=chunk_digests,
+        )
         shutil.rmtree(folder, ignore_errors=True)
         staged.replace(folder)
+        if reuse_index_path is not None and staged_index.is_file():
+            staged_index.replace(pkg_index)
         timings["packages"] = len(written)
     except Exception as error:  # noqa: BLE001 - reported; the archive and gui/ are still usable
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(folder, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            staged_index.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            pkg_index.unlink(missing_ok=True)
         print(f"packages failed: {type(error).__name__}: {error} (no packages for this build)")
         timings["packages_error"] = f"{type(error).__name__}: {error}"
         emit(progress, "packages_failed", error=timings["packages_error"])
@@ -3317,12 +3359,27 @@ def write_packages(
 
 
 def pack_all(
-    out_dir: Path, media: list[str], folder: Path, isos: list[Path], *, builder: str | None = None
+    out_dir: Path,
+    media: list[str],
+    folder: Path,
+    isos: list[Path],
+    *,
+    builder: str | None = None,
+    reuse_dirs: list[Path] | None = None,
+    reuse_index_path: Path | None = None,
+    chunk_digests: dict[str, str] | None = None,
 ) -> list[Path]:
     """dsfcar.pack for every car, or ValueError when a car got no package."""
     from dsfforza.build import dsfcar
 
-    written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder)
+    kwargs = {}
+    if reuse_dirs is not None:
+        kwargs["reuse_dirs"] = reuse_dirs
+    if reuse_index_path is not None:
+        kwargs["reuse_index_path"] = reuse_index_path
+    if chunk_digests is not None:
+        kwargs["chunk_digests"] = chunk_digests
+    written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder, **kwargs)
     if len(written) != len(media):
         raise ValueError(f"{len(written)} packages for {len(media)} cars")
     return written

@@ -10,7 +10,7 @@
 #define DSFF_API extern "C" __attribute__((visibility("default")))
 #endif
 
-constexpr int32_t DSFF_ACCEL_ABI_VERSION = 12;
+constexpr int32_t DSFF_ACCEL_ABI_VERSION = 13;
 
 DSFF_API int32_t dsff_accel_abi_version(void);
 DSFF_API void dsff_accel_free(void* ptr);

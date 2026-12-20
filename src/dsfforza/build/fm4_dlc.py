@@ -40,6 +40,7 @@ import zipfile
 from pathlib import Path
 
 from dsfforza import REPO
+from dsfforza.build import _fs
 
 ENV = "DSFF_FM4_DLC"  # "0": leave the packs out (port_batch/install --no-fm4-dlc)
 FORMAT = 1  # of the merged database (bump when the merge changes)
@@ -337,12 +338,123 @@ def source_make(source, media: str, cache: Path | None = None, isos: list[Path] 
     return (info.get(media_l) or {}).get("make") or None
 
 
+_PACK_UI_CACHE: dict[tuple[str, tuple[tuple[str, int, int, int, int], ...]], PackUI] = {}
+_PACK_UI_CACHE_FORMAT = 2
+
+
+def _pack_ui_key(packs: list) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    items: list[tuple[str, int, int, int, int]] = []
+    for p in packs:
+        try:
+            path = Path(p.path).resolve()
+            st = path.stat()
+        except (AttributeError, OSError):
+            return None
+        items.append((os.path.normcase(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(items)
+
+
+def _pack_ui_disk_path() -> Path | None:
+    env_cache = os.environ.get("DSFFORZA_CACHE_DIR")
+    base = Path(env_cache) if env_cache and env_cache.strip() else (REPO / "out" / "cache")
+    return base / "fm4" / "pack-ui.json"
+
+
+def _load_pack_ui_disk(
+    disk_path: Path, key: tuple[tuple[str, int, int, int, int], ...]
+) -> tuple[dict[str, tuple[Path, str, str]], dict[str, str]] | None:
+    """Validate and decode the persisted PackUI disk cache; returns None on any schema mismatch."""
+    raw = _fs.read_json(disk_path)
+    if not isinstance(raw, dict) or raw.get("format") != _PACK_UI_CACHE_FORMAT:
+        return None
+    raw_key = raw.get("key")
+    if not isinstance(raw_key, list) or len(raw_key) != len(key):
+        return None
+    for got, exp in zip(raw_key, key, strict=True):
+        if (
+            not isinstance(got, list)
+            or len(got) != 5
+            or not isinstance(got[0], str)
+            or any(type(got[i]) is not int for i in range(1, 5))
+            or tuple(got) != exp
+        ):
+            return None
+    files_raw = raw.get("files")
+    keys_raw = raw.get("keys")
+    if not isinstance(files_raw, dict) or not isinstance(keys_raw, dict):
+        return None
+    allowed_paths = {item[0] for item in key}
+    files: dict[str, tuple[Path, str, str]] = {}
+    for k, v in files_raw.items():
+        if (
+            not isinstance(k, str)
+            or not isinstance(v, list)
+            or len(v) != 3
+            or not all(isinstance(part, str) and part for part in v)
+        ):
+            return None
+        p = Path(v[0])
+        if not p.is_absolute():
+            return None
+        try:
+            norm = os.path.normcase(str(p.resolve()))
+        except OSError:
+            return None
+        if norm not in allowed_paths:
+            return None
+        files[k] = (p, v[1], v[2])
+    keys: dict[str, str] = {}
+    for k, v in keys_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None
+        keys[k] = v
+    return files, keys
+
+
 class PackUI:
     """The packs' UI textures (media/UI/Textures/ in each pack's Media/DLCZips/*.zip, laid out
     as the disc's Media/UI/Textures.zip) and their makers' logo keys: List_CarMake.IconPathBase
     of each maker row in a pack's gamedb patch ("AUS" for Austin-Healey, whose logo is
     UI4/Logos/Manufacturer_Logos/L_MAN_AUS_Logo.xds), by the maker's name (the pack's EN
     List_CarMake text, lower case). For gui_assets.ForzaUI.logo: the makers only the packs have."""
+
+    @classmethod
+    def cached(cls, packs: list) -> PackUI:
+        """Return a cached `PackUI` (memory + disk cache keyed by cache root and pack identity)."""
+        key = _pack_ui_key(packs)
+        if key is None:
+            return cls(packs)
+        disk_path = _pack_ui_disk_path()
+        cache_ns = os.path.normcase(str(disk_path.resolve())) if disk_path is not None else ""
+        mem_key = (cache_ns, key)
+        hit = _PACK_UI_CACHE.get(mem_key)
+        if hit is not None:
+            return hit
+        if disk_path is not None and disk_path.is_file():
+            loaded = _load_pack_ui_disk(disk_path, key)
+            if loaded is not None:
+                inst = cls.__new__(cls)
+                inst.files, inst.keys = loaded
+                if len(_PACK_UI_CACHE) >= 4:
+                    _PACK_UI_CACHE.clear()
+                _PACK_UI_CACHE[mem_key] = inst
+                return inst
+        inst = cls(packs)
+        if len(_PACK_UI_CACHE) >= 4:
+            _PACK_UI_CACHE.clear()
+        _PACK_UI_CACHE[mem_key] = inst
+        if disk_path is not None:
+            try:
+                payload = {
+                    "format": _PACK_UI_CACHE_FORMAT,
+                    "key": [list(x) for x in key],
+                    "files": {k: [str(v[0].resolve()), v[1], v[2]] for k, v in inst.files.items()},
+                    "keys": inst.keys,
+                }
+                _fs.write_atomic(disk_path, json.dumps(payload, sort_keys=True), keep_if_locked=True)
+            except OSError:
+                pass
+        return inst
 
     def __init__(self, packs: list):
         from dsfforza.build import forza_roster

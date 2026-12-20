@@ -88,18 +88,37 @@ LEGACY_PARTS = (
 MANAGER_NEEDS = {"archive.packages", "archive.ids", "lua.packages"}
 
 
+_PLUGIN_CAPS_CACHE: dict[tuple[str, int, int, int, int, int], frozenset[str]] = {}
+
+
 def plugin_capabilities(plugin: Path) -> set[str] | None:
     """The capabilities an installed dsfcars.asi names in its file; None when there is no
     plugin, an empty set for one from before the marker."""
+    try:
+        resolved = plugin.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    key = (os.path.normcase(str(resolved)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    cached = _PLUGIN_CAPS_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
     try:
         data = plugin.read_bytes()
     except OSError:
         return None
     at = data.find(CAPABILITIES_MARKER)
     if at < 0:
-        return set()
-    end = data.find(b"\0", at)
-    return set(data[at + len(CAPABILITIES_MARKER) : end if end >= 0 else None].decode("ascii", "replace").split())
+        caps: frozenset[str] = frozenset()
+    else:
+        end = data.find(b"\0", at)
+        caps = frozenset(
+            data[at + len(CAPABILITIES_MARKER) : end if end >= 0 else None].decode("ascii", "replace").split()
+        )
+    if len(_PLUGIN_CAPS_CACHE) >= 16:
+        _PLUGIN_CAPS_CACHE.clear()
+    _PLUGIN_CAPS_CACHE[key] = caps
+    return set(caps)
 
 
 def check_plugin(plugin: Path, requires, what: str) -> None:
@@ -266,6 +285,11 @@ def _stream_defined_uids(stream) -> frozenset[bytes]:
     """All resource and MODL part UIDs defined across every VEHC root entry in `stream`."""
     from dsfforza.formats import chnk
 
+    if isinstance(stream, io.BytesIO):
+        with stream.getbuffer() as buf:
+            fast = _bytes_defined_uids(buf)
+        if fast is not None:
+            return fast
     root = chnk.read_chunk(stream, 0, depth=0)
     uids: set[bytes] = set()
     for entry in root.entries:
@@ -274,7 +298,102 @@ def _stream_defined_uids(stream) -> frozenset[bytes]:
     return frozenset(uids)
 
 
-def sp_uids(source: bytes | Path) -> frozenset[bytes]:
+def _raw_chnk_children(mv: memoryview, base: int, end: int) -> list[tuple[bytes, int, int]] | None:
+    """Unpack direct `(tag_bytes, abs_off, size)` children of an uncompressed CHNK at `[base, end)`;
+    returns None if compressed, malformed, or any child extends past `end`."""
+    from dsfforza.formats import chnk
+
+    hdr_sz = chnk.HEADER.size
+    ent_sz = chnk.ENTRY.size
+    if base < 0 or end > len(mv) or end - base < hdr_sz:
+        return None
+    magic, _, count, ver = chnk.HEADER.unpack_from(mv, base)
+    if magic != chnk.MAGIC or (ver & 0x80000000) or base + hdr_sz + count * ent_sz > end:
+        return None
+    out: list[tuple[bytes, int, int]] = []
+    pos = base + hdr_sz
+    for _ in range(count):
+        tag, rel_off, _, _, _, _, size = chnk.ENTRY.unpack_from(mv, pos)
+        pos += ent_sz
+        abs_off = base + rel_off
+        if abs_off < base or abs_off + size > end:
+            return None
+        out.append((tag, abs_off, size))
+    return out
+
+
+def _drsp_bytes_uids(
+    mv: memoryview, drsp_off: int, drsp_end: int, uid_hdr_b: dict[bytes, bytes], uids: set[bytes]
+) -> bool:
+    """Populate `uids` from one DRSP container in `mv`; False if malformed/compressed."""
+    res_entries = _raw_chnk_children(mv, drsp_off, drsp_end)
+    if res_entries is None:
+        return False
+    for dtag, abs_r, dsize in res_entries:
+        want_b = uid_hdr_b.get(dtag)
+        if want_b is None:
+            continue
+        end_r = abs_r + dsize
+        if abs_r < drsp_off or end_r > drsp_end:
+            return False
+        sub_entries = _raw_chnk_children(mv, abs_r, end_r)
+        if sub_entries is None:
+            return False
+        for ctag, abs_c, csize in sub_entries:
+            if ctag == want_b:
+                if csize >= 8:
+                    if abs_c + 8 > end_r:
+                        return False
+                    uids.add(bytes(mv[abs_c : abs_c + 8]))
+                break
+    return True
+
+
+def _vehc_bytes_uids(mv: memoryview, roff: int, rend: int, uid_hdr_b: dict[bytes, bytes], uids: set[bytes]) -> bool:
+    """Populate `uids` from one VEHC container in `mv`; False if malformed/compressed."""
+    top = _raw_chnk_children(mv, roff, rend)
+    if top is None:
+        return False
+    for vtag, abs_v, vsize in top:
+        end_v = abs_v + vsize
+        if abs_v < roff or end_v > rend:
+            return False
+        if vtag == b"NONR":
+            children = _raw_chnk_children(mv, abs_v, end_v)
+            if children is None:
+                return False
+            for ntag, abs_n, nsize in children:
+                if ntag == b"MODL":
+                    if abs_n + nsize > end_v:
+                        return False
+                    uids |= _modl_uids(bytes(mv[abs_n : abs_n + nsize]))
+        elif vtag == b"MDXN":
+            children = _raw_chnk_children(mv, abs_v, end_v)
+            if children is None:
+                return False
+            for mtag, abs_d, msize in children:
+                if mtag == b"DRSP" and not _drsp_bytes_uids(mv, abs_d, abs_d + msize, uid_hdr_b, uids):
+                    return False
+    return True
+
+
+def _bytes_defined_uids(data: bytes | bytearray | memoryview) -> frozenset[bytes] | None:
+    """Direct-byte UID scan over an uncompressed CHNK buffer (zero BytesIO/Entry overhead)."""
+    from dsfforza.formats import upvh
+
+    with memoryview(data) as mv:
+        root_entries = _raw_chnk_children(mv, 0, len(mv))
+        if root_entries is None:
+            return None
+        uid_hdr_b = {tag.encode("ascii"): val for tag, val in upvh._UID_HEADER_BYTES.items()}
+        uids: set[bytes] = set()
+        for rtag, roff, rsize in root_entries:
+            if rtag == b"VEHC" and not _vehc_bytes_uids(mv, roff, roff + rsize, uid_hdr_b, uids):
+                return None
+        return frozenset(uids)
+
+
+def sp_uids(source: bytes | bytearray | memoryview | Path) -> frozenset[bytes]:
     """All resource and MODL part UIDs defined by a car.sp (bytes or file path),
     matching port_car.uid_clashes (clone_vehicle.defined_uids + part_uids)."""
     if isinstance(source, (bytes, bytearray, memoryview)):
@@ -408,9 +527,13 @@ class Manager:
         self.cars_dir = self.game / CARS_DIR
         self.archive = archive or self.game / ARCHIVE
         self.gui_base = Path(gui_base) if gui_base else self.game  # the game files car_gui starts from
-        self.defer_gui = False  # batch(): defer save() and GUI/traffic writes to batch exit
+        self.defer_gui = False  # batch(): defer state/list/GUI/traffic writes transactionally to batch exit
         self._batch_depth = 0
+        self._batch_seq = 0
+        self._batch_flushed = False
+        self._batch_atomic = False
         self._dirty = False
+        self._batch_pending: list[tuple] = []
         self.log = log
         self._manifests: dict[str, dict | None] = {}  # key -> its car.json, read once
         self._car_uids: dict[str, tuple[str | None, frozenset[bytes]]] = {}
@@ -596,26 +719,131 @@ class Manager:
 
     def save_state(self) -> None:
         """manager.json alone (the traffic settings' changes need no other file of save's)."""
+        if self._batch_atomic:
+            raise RuntimeError("save_state() is not allowed inside an atomic batch")
         _write_text(self.cars_dir / STATE, json.dumps(self.state, indent=1, sort_keys=True) + "\n")
+
+    def _write_state_and_lists(self) -> list[tuple[int, str]]:
+        """Persist manager.json, cars.txt, and packages.lua atomically as a group: stage all
+        three texts in memory and snapshot prior files so a failure on cars.txt or packages.lua
+        restores earlier published files cleanly; returns sorted enabled [(id, key)]."""
+        for key in self.state["cars"]:
+            if self.manifest(key) is None:
+                self.log(f"{key}: no readable {dsfcar.MANIFEST} in its folder; left out (install the package again)")
+        state_text = json.dumps(self.state, indent=1, sort_keys=True) + "\n"
+        listed = self.listed()
+        lines = ["# written by dsff car_manager; one line per enabled car: model ID, package (game folder relative)"]
+        lines += [f"{i} {path}" for i, path in sorted(listed.items())]
+        list_text = "\n".join(lines) + "\n"
+        by_id = {c["id"]: k for k, c in self.state["cars"].items()}
+        enabled = [(i, by_id[i]) for i in sorted(listed)]
+        lua_text = self.lua(enabled)
+
+        targets = [
+            (self.cars_dir / STATE, state_text),
+            (self.cars_dir / LIST, list_text),
+            (self.game / LUA, lua_text),
+        ]
+        snapshots: list[tuple[Path, bytes | None]] = []
+        for path, _text in targets:
+            snapshots.append((path, path.read_bytes() if path.is_file() else None))
+        written: list[tuple[Path, bytes | None]] = []
+        try:
+            for (path, text), (_sp, prev) in zip(targets, snapshots, strict=True):
+                _write_text(path, text)
+                written.append((path, prev))
+        except BaseException:
+            for path, prev in reversed(written):
+                with contextlib.suppress(OSError):
+                    if prev is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = path.with_name(path.name + ".rollback.tmp")
+                        tmp.write_bytes(prev)
+                        tmp.replace(path)
+            raise
+        return enabled
+
+    def _restore_state_uids(self, key: str, old_uids: dict | None, *, had_uids: bool) -> None:
+        if old_uids is not None:
+            self.state.setdefault("uids", {})[key] = old_uids
+        elif isinstance(self.state.get("uids"), dict):
+            self.state["uids"].pop(key, None)
+            if not self.state["uids"] and not had_uids:
+                del self.state["uids"]
+
+    def _rollback_pending(self, pending: list[tuple]) -> None:
+        """Undo every uncommitted batch operation in strict LIFO order."""
+        for item in reversed(pending):
+            op = item[0]
+            if op == "install":
+                _, key, folder, backup, moved, old, old_uids, had_uids, new_key = item
+                shutil.rmtree(folder, ignore_errors=True)
+                if moved and backup.exists():
+                    backup.replace(folder)
+                self._manifests.pop(key, None)
+                if old is not None:
+                    self.state["cars"][key] = old
+                else:
+                    self.state["cars"].pop(key, None)
+                if new_key:
+                    self.state["ids"].pop(key, None)
+                self._restore_state_uids(key, old_uids, had_uids=had_uids)
+                self._invalidate_uid_cache(key, reset_index=True)
+            elif op == "enabled":
+                _, key, old_enabled = item
+                if key in self.state["cars"]:
+                    self.state["cars"][key]["enabled"] = old_enabled
+            elif op == "remove":
+                _, key, folder, gone, old, old_uids, had_uids = item
+                if gone is not None and gone.exists():
+                    shutil.rmtree(folder, ignore_errors=True)
+                    gone.replace(folder)
+                self._manifests.pop(key, None)
+                self.state["cars"][key] = old
+                self._restore_state_uids(key, old_uids, had_uids=had_uids)
+                self._invalidate_uid_cache(key, reset_index=True)
+            elif op == "reassign":
+                _, key, old_id, _new_id = item
+                if key in self.state["cars"]:
+                    self.state["cars"][key]["id"] = old_id
+                self.state["ids"][key] = old_id
+
+    @staticmethod
+    def _cleanup_pending_backups(pending: list[tuple]) -> None:
+        for item in pending:
+            if item[0] == "install" or (item[0] == "remove" and item[3] is not None):
+                shutil.rmtree(item[3], ignore_errors=True)
+
+    def _flush_batch_state(self) -> list[tuple[int, str]]:
+        """Durably write manager.json/cars.txt/packages.lua for all pending batch commits,
+        rolling back every pending folder swap and state file if persistence fails, then
+        remove rollback backups."""
+        pending = list(self._batch_pending)
+        try:
+            enabled = self._write_state_and_lists()
+        except BaseException:
+            if pending:
+                self._batch_pending.clear()
+                self._rollback_pending(pending)
+            raise
+        self._batch_pending.clear()
+        self._cleanup_pending_backups(pending)
+        return enabled
 
     def save(self) -> None:
         """The state, the plugin's list and packages.lua.
 
-        Always persists manager.json, cars.txt, and packages.lua durably (so `_commit()`
-        never deletes an old package backup before disk state is updated). Inside `batch()`,
-        defers only the expensive GUI generation and traffic refresh until batch exit."""
-        for key in self.state["cars"]:
-            if self.manifest(key) is None:
-                self.log(f"{key}: no readable {dsfcar.MANIFEST} in its folder; left out (install the package again)")
-        _write_text(self.cars_dir / STATE, json.dumps(self.state, indent=1, sort_keys=True) + "\n")
-        listed = self.listed()
-        lines = ["# written by dsff car_manager; one line per enabled car: model ID, package (game folder relative)"]
-        lines += [f"{i} {path}" for i, path in sorted(listed.items())]
-        _write_text(self.cars_dir / LIST, "\n".join(lines) + "\n")
-        by_id = {c["id"]: k for k, c in self.state["cars"].items()}
-        enabled = [(i, by_id[i]) for i in sorted(listed)]
-        _write_text(self.game / LUA, self.lua(enabled))
+        Always persists manager.json, cars.txt, and packages.lua durably (and flushes any
+        pending transactional batch backups before returning). Inside `batch()`, defers
+        expensive GUI generation and traffic refresh until batch exit. Refused inside
+        `batch(atomic=True)` so an atomic batch cannot commit prematurely."""
+        if self._batch_atomic:
+            raise RuntimeError("explicit save() is not allowed inside an atomic batch")
+        enabled = self._flush_batch_state()
         if self.defer_gui:
+            self._batch_flushed = True
             self._dirty = True
             return
         self._dirty = False
@@ -631,23 +859,59 @@ class Manager:
                 self.log(f"traffic: {r.name}: {note}")
 
     @contextlib.contextmanager
-    def batch(self):
-        """Several changes, one GUI/traffic regeneration at batch exit (manager.json, cars.txt,
-        and packages.lua stay durable per change so rollback backups are never deleted early)."""
+    def batch(self, *, atomic: bool = False):
+        """Defer manager.json, cars.txt, packages.lua, GUI, and traffic writes until outermost
+        exit while keeping rollback backups for every pending install/upgrade/remove.
+
+        - When `atomic=False` (default, preserving CLI multi-car install semantics): completed
+          changes before an error are flushed once on exit (and GUI/traffic refreshed once for
+          what succeeded), while any persistence failure on manager.json/cars.txt/packages.lua
+          rolls back all uncommitted folders and state files atomically.
+        - When `atomic=True`: commits ONLY on clean outermost exit; any exception inside the
+          batch (or nested batch savepoint) rolls back all uncommitted changes in reverse order."""
+        start_len = len(self._batch_pending)
+        prev_atomic = self._batch_atomic
+        prev_dirty = self._dirty
+        effective_atomic = atomic or prev_atomic
+        if self._batch_depth == 0:
+            self._batch_flushed = False
+        self._batch_atomic = effective_atomic
         self._batch_depth += 1
         self.defer_gui = True
+        failed = False
         try:
             yield self
+        except BaseException:
+            failed = True
+            if effective_atomic:
+                if len(self._batch_pending) > start_len:
+                    to_undo = self._batch_pending[start_len:]
+                    del self._batch_pending[start_len:]
+                    self._rollback_pending(to_undo)
+                self._dirty = prev_dirty
+            raise
         finally:
             self._batch_depth -= 1
+            self._batch_atomic = prev_atomic
             if self._batch_depth == 0:
                 self.defer_gui = False
-                if self._dirty:
-                    self._dirty = False
-                    listed = self.listed()
-                    by_id = {c["id"]: k for k, c in self.state["cars"].items()}
-                    self.generate_gui([(i, by_id[i]) for i in sorted(listed)])
-                    self.write_traffic()
+                if not (failed and effective_atomic):
+                    enabled: list[tuple[int, str]] | None = None
+                    if self._batch_pending:
+                        try:
+                            enabled = self._flush_batch_state()
+                        except BaseException:
+                            if not self._batch_flushed:
+                                self._dirty = False
+                            raise
+                    if self._dirty:
+                        self._dirty = False
+                        if enabled is None:
+                            listed = self.listed()
+                            by_id = {c["id"]: k for k, c in self.state["cars"].items()}
+                            enabled = [(i, by_id[i]) for i in sorted(listed)]
+                        self.generate_gui(enabled)
+                        self.write_traffic()
 
     def has_gui_files(self) -> bool:
         """Whether the game's GUI files are there for car_gui to start from."""
@@ -723,6 +987,25 @@ class Manager:
         case-folded key, model-ID or resource/part UID clash refusals.
         """
         manifest, car_sp, images = dsfcar.read(package)
+        return self._install_loaded(
+            manifest,
+            car_sp,
+            images,
+            force=force,
+            car_sha256=manifest["car"]["sha256"],
+        )
+
+    def _install_loaded(
+        self,
+        manifest: dict,
+        car_sp: bytes,
+        images: dict,
+        *,
+        force: bool = False,
+        uids: frozenset[bytes] | None = None,
+        car_sha256: str | None = None,
+    ) -> str:
+        """Install an already-validated `(manifest, car_sp, images)` package."""
         key = manifest["key"]
         self.require_plugin(manifest["requires"], key)
         clash = self.key_clash(key)
@@ -732,8 +1015,8 @@ class Manager:
         old_builder = self.builder(key) if old else None
         if old and old["version"] > manifest["version"] and not force:
             raise SystemExit(f"{key}: version {old['version']} is installed, the package is {manifest['version']}")
-        uids = sp_uids(car_sp)
-        self._check_uid_clashes(key, uids)
+        car_uids = sp_uids(car_sp) if uids is None else uids
+        self._check_uid_clashes(key, car_uids)
         new_key = key not in self.state["ids"]
         model_id = self.allocate(key)
         if model_id in archive_ids(self.archive):
@@ -747,7 +1030,17 @@ class Manager:
             "sha256": "",
         }
         try:
-            self._commit(key, manifest, car_sp, images, entry, old, uids=uids)
+            self._commit(
+                key,
+                manifest,
+                car_sp,
+                images,
+                entry,
+                old,
+                uids=car_uids,
+                car_sha256=car_sha256,
+                new_key=new_key,
+            )
         except BaseException:
             if new_key:
                 self.state["ids"].pop(key, None)
@@ -775,21 +1068,32 @@ class Manager:
         old: dict | None,
         *,
         uids: frozenset[bytes] | None = None,
+        car_sha256: str | None = None,
+        new_key: bool = False,
     ) -> None:
         """Stage the car's folder next to the installed one (<key>.new), then swap it in and
-        save the state; on any failure the installed folder and state are put back."""
+        save the state (or defer durably inside `batch()` with a unique rollback backup until
+        the batch commits); on any failure the installed folder and state are put back."""
         folder = self.cars_dir / key
-        staged, backup = folder.with_name(key + ".new"), folder.with_name(key + ".old")
-        if backup.exists() and not folder.exists():
-            backup.replace(folder)  # an earlier swap stopped half-way: the backup is the installed car
+        staged = folder.with_name(key + ".new")
+        legacy_backup = folder.with_name(key + ".old")
+        if legacy_backup.exists() and not folder.exists():
+            legacy_backup.replace(folder)  # an earlier swap stopped half-way: the backup is the installed car
+        if self.defer_gui:
+            seq = self._batch_seq
+            self._batch_seq += 1
+            backup = folder.with_name(f"{key}.tx{seq}.old")
+        else:
+            backup = legacy_backup
         shutil.rmtree(backup, ignore_errors=True)
         shutil.rmtree(staged, ignore_errors=True)
         staged.mkdir(parents=True)
+        old_copy = dict(old) if old is not None else None
         had_uids = "uids" in self.state
         old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
         try:
             self._stage(staged, manifest, car_sp, images)
-            entry["sha256"] = dsfcar.sha256(car_sp)
+            entry["sha256"] = dsfcar.sha256(car_sp) if car_sha256 is None else car_sha256
             car_uids = sp_uids(car_sp) if uids is None else uids
             new_uids = {"sha256": entry["sha256"], "data": _encode_uids(car_uids)}
         except BaseException:
@@ -805,6 +1109,12 @@ class Manager:
             self.state.setdefault("uids", {})[key] = new_uids
             self._manifests[key] = manifest
             self._set_cached_uids(key, entry["sha256"], car_uids)
+            if self.defer_gui:
+                self._dirty = True
+                self._batch_pending.append(
+                    ("install", key, folder, backup, moved, old_copy, old_uids, had_uids, new_key)
+                )
+                return
             self.save()
         except BaseException:
             # The new folder goes if it got in place; the old one comes back.
@@ -814,18 +1124,14 @@ class Manager:
                 backup.replace(folder)
             shutil.rmtree(staged, ignore_errors=True)
             self._manifests.pop(key, None)  # read again from the folder that is back
-            if old is not None:
-                self.state["cars"][key] = old
+            if old_copy is not None:
+                self.state["cars"][key] = old_copy
             else:
                 self.state["cars"].pop(key, None)
-            if old_uids is not None:
-                self.state.setdefault("uids", {})[key] = old_uids
-            elif isinstance(self.state.get("uids"), dict):
-                self.state["uids"].pop(key, None)
-                if not self.state["uids"] and not had_uids:
-                    del self.state["uids"]
+            self._restore_state_uids(key, old_uids, had_uids=had_uids)
             self._invalidate_uid_cache(key, reset_index=True)
-            self.save()
+            if not self.defer_gui:
+                self.save()
             raise
         shutil.rmtree(backup, ignore_errors=True)
 
@@ -852,17 +1158,23 @@ class Manager:
     def set_enabled(self, key: str, *, enabled: bool) -> None:
         if enabled:
             self.require_plugin(self.requires(key), key)
-        self._car(key)["enabled"] = enabled
-        self.save()
-        self.log(f"{key}: {'enabled' if enabled else 'disabled'} (ID {self.state['cars'][key]['id']})")
+        car = self._car(key)
+        old_enabled = car["enabled"]
+        car["enabled"] = enabled
+        if self.defer_gui:
+            self._dirty = True
+            self._batch_pending.append(("enabled", key, old_enabled))
+        else:
+            self.save()
+        self.log(f"{key}: {'enabled' if enabled else 'disabled'} (ID {car['id']})")
 
-    def _set_aside(self, key: str) -> Path | None:
+    def _set_aside(self, key: str, suffix: str = ".removed") -> Path | None:
         """Move the car's folder out of the way (<key>.removed) for deleting; returns it. The
         move fails as a whole while the game has a file in it open, before anything changes."""
         folder = self.cars_dir / key
         if not folder.exists():
             return None
-        gone = folder.with_name(key + ".removed")
+        gone = folder.with_name(key + suffix)
         shutil.rmtree(gone, ignore_errors=True)  # an earlier delete's leftover
         folder.replace(gone)
         return gone
@@ -875,9 +1187,24 @@ class Manager:
         self._invalidate_uid_cache(key)
 
     def remove(self, key: str) -> None:
-        car = self._car(key)
+        car = dict(self._car(key))
+        folder = self.cars_dir / key
+        had_uids = "uids" in self.state
+        old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
+        if self.defer_gui:
+            seq = self._batch_seq
+            self._batch_seq += 1
+            gone = self._set_aside(key, suffix=f".tx{seq}.removed")
+            del self.state["cars"][key]
+            self._manifests.pop(key, None)
+            self._drop_state_uids(key)
+            self._dirty = True
+            self._batch_pending.append(("remove", key, folder, gone, car, old_uids, had_uids))
+            self.log(f"{key}: removed; ID {car['id']} stays reserved for it")
+            return
         gone = self._set_aside(key)
         del self.state["cars"][key]
+        self._manifests.pop(key, None)
         self._drop_state_uids(key)
         self.save()
         if gone:
@@ -890,6 +1217,8 @@ class Manager:
         stays in manager.json (unless `forget_ids`): the save keeps its flags per model ID
         (autosave.dat below 304, dsfcars-garage.dat above), so a later install gives every
         car the ID those flags are for."""
+        if self._batch_atomic:
+            raise RuntimeError("uninstall() is not allowed inside an atomic batch")
         from dsfforza.build import car_gui
 
         set_aside = []
@@ -927,6 +1256,8 @@ class Manager:
         and the same cars then come back as packages on the same IDs, keeping their save flags
         (kept per model ID). A key the map already has keeps its ID. Returns the number of
         the merged install's cars."""
+        if self._batch_atomic:
+            raise RuntimeError("seed() is not allowed inside an atomic batch")
         merged = merged_cars(self.game / PORTED)
         for key, i in merged.items():
             self.state["ids"].setdefault(key, i)
@@ -951,7 +1282,11 @@ class Manager:
             self.state["ids"][key] = old
             raise
         car["id"] = new
-        self.save()
+        if self.defer_gui:
+            self._dirty = True
+            self._batch_pending.append(("reassign", key, old, new))
+        else:
+            self.save()
         self.log(f"{key}: ID {old} -> {new} (another archive has {old}; its save flags stay with {old})")
         return new
 

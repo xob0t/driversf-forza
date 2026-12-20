@@ -655,6 +655,9 @@ def get_asi_loader_dll(
 
 
 def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -> None:
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
     from dsfforza.build import car_manager, dsfcar
 
     folders = sorted({p.parent for p in package_files})
@@ -665,10 +668,51 @@ def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -
         car_manager.refuse_old_layout(game)
         manager = car_manager.Manager(game, log=log)
         manager.require_gui_data()
-        manager.require_plugin({r for p in package_files for r in dsfcar.requires_of(p)}, "install")
-        with manager.batch():
-            for pkg in package_files:
-                manager.install(pkg)
+        n_pkgs = len(package_files)
+        if n_pkgs > 8:
+            req_workers = min(8, os.cpu_count() or 8, n_pkgs)
+            with ThreadPoolExecutor(max_workers=req_workers) as pool:
+                req_sets = list(pool.map(dsfcar.requires_of, package_files))
+            all_requires = {r for s in req_sets for r in s}
+        else:
+            all_requires = {r for p in package_files for r in dsfcar.requires_of(p)}
+        manager.require_plugin(all_requires, "install")
+
+        def _load_pkg(path: Path):
+            manifest, car_sp, images = dsfcar.read(path)
+            uids = car_manager.sp_uids(car_sp)
+            return manifest, car_sp, images, uids
+
+        with manager.batch(atomic=True):
+            if n_pkgs > 1:
+                workers = min(8, os.cpu_count() or 8, n_pkgs)
+                window = workers * 2
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending = deque()
+                    it = iter(package_files)
+                    for _ in range(min(window, n_pkgs)):
+                        pending.append(pool.submit(_load_pkg, next(it)))
+                    try:
+                        while pending:
+                            fut = pending.popleft()
+                            manifest, car_sp, images, uids = fut.result()
+                            nxt = next(it, None)
+                            if nxt is not None:
+                                pending.append(pool.submit(_load_pkg, nxt))
+                            manager._install_loaded(
+                                manifest,
+                                car_sp,
+                                images,
+                                uids=uids,
+                                car_sha256=manifest["car"]["sha256"],
+                            )
+                    except BaseException:
+                        for fut in pending:
+                            fut.cancel()
+                        raise
+            else:
+                for pkg in package_files:
+                    manager.install(pkg)
     except SystemExit as exc:
         raise InstallError(f"the car manager failed: {exc}") from exc
 
