@@ -47,6 +47,109 @@ MIRROR_LEFT = [(-0.85, 0.25, 0.0), (-0.8, 0.3, 0.05), (-0.9, 0.28, -0.05)]
 
 
 class PanelBinding(unittest.TestCase):
+    def test_lens_must_not_resize_a_collision_volume_spanning_both_ends(self):
+        data = bytearray(128)
+        record = SimpleNamespace(role=51, collision=16)
+        struct.pack_into("<f", data, 32 + 0x10 + record.collision + 8, 2.0)
+        shared = damage.DamagePlan._shared_lamp_body
+        self.assertTrue(shared(record, data, 32, (-0.2, 0.4, 0.07)))
+        self.assertFalse(shared(record, data, 32, (-0.2, 0.4, 2.1)))
+        record.collision = -1
+        self.assertFalse(shared(record, data, 32, (0, 0, 0)))
+        record.collision = 16
+        record.role = 38
+        self.assertFalse(shared(record, data, 32, (0, 0, 0)))
+
+    def test_shared_lamp_keeps_its_stock_transform_and_inertia(self):
+        plan, *_ = self._lamp_plan()
+        data = bytearray(0xB0 + 32)
+        header = SimpleNamespace(offsets={"bodies": 0}, pdl_offset=0xB0)
+        record = SimpleNamespace(role=51, collision=0, body=0)
+        struct.pack_into("<4f", data, 0x40, 9, 8, 7, 6)
+        struct.pack_into("<f", data, header.pdl_offset + 0x18, 2.0)
+        before = bytes(data)
+        entry = {}
+        resize = plan._move_body(record, data, header, plan.forza_box, plan.forza_box, (2, 2, 2), False, entry)
+        self.assertFalse(resize)
+        self.assertTrue(entry["kept_stock_body"])
+        self.assertEqual(data, before)
+
+    def _lamp_plan(self):
+        head, bumper = (13, 16), (5, 9)
+        plan = _plan({bumper: [(0, 0, -2)]}, {head: 50, bumper: 36, (0, 0): 38})
+        plan._assign, plan._members, plan.report = {}, {}, {}
+        plan._host_cache = plan.independent = None
+        plan.place = SimpleNamespace(dy=0, dz=0)
+        plan._side_panel = lambda _roles, _centroid: head
+        plan._nearest_pairs = lambda points, allowed, *_: [bumper if bumper in allowed else head] * len(points)
+        return plan, head, bumper
+
+    def test_tail_faces_in_headlight_glass_vote_with_rear_lenses(self):
+        from tests.test_lights import _quad
+
+        plan, head, bumper = self._lamp_plan()
+        # A single reverse draw spans both ends on the Express. Forza -z is front.
+        glass = _quad("glassLHL", "lights_gls_reverse_light", -0.6, -2)
+        tail = _quad("glassLTL", "lights_gls_taillight2S", -0.6, 2)
+        glass.lod_vertices.extend(tail.lod_vertices)
+        reverse = glass.subsections[0]
+        reverse.indices.extend([4, 5, 6, 6, 5, 7])
+        marker = tail.subsections[0]
+        marker.indices = [4, 5, 6]
+        glass.subsections.append(marker)
+        sections = [glass]
+        plan.car = SimpleNamespace(body=sections)
+        assigned = plan.assignment(sections, 1)
+        self.assertEqual([assigned[id(reverse), k] for k in range(4)], [head, head, bumper, bumper])
+        self.assertEqual(assigned[id(marker), 0], bumper)
+        self.assertEqual(set(plan._members[id(sections), 1]), {head, bumper})
+        self.assertEqual(sorted(plan.report["sections"]["1"]["glassLHL"].values()), [2, 3])
+
+    def test_head_in_tail_section_also_identifies_its_front_cover(self):
+        from tests.test_lights import _quad
+
+        plan, head, bumper = self._lamp_plan()
+        lamp = _quad("taillightR", "xenonhead", 0.6, -2)
+        cover = _quad("glassRTL", "glass", 0.6, -2)
+        # Without a head technique, a reflector ahead of the origin does
+        # not identify a headlamp assembly (911 Turbo '82).
+        other = _quad("taillightL", "textured_reflector", -0.6, -1)
+        cover.lod_vertices.extend(_quad("glassRTL", "glass", 0.6, 2).lod_vertices)
+        cover.subsections[0].indices.extend([4, 5, 6, 0, 4, 5])
+        sections = [lamp, cover, other]
+        plan.car = SimpleNamespace(body=sections)
+        assigned = plan.assignment(sections, 1)
+        self.assertEqual(assigned[id(lamp.subsections[0]), 0], head)
+        self.assertEqual(assigned[id(other.subsections[0]), 0], bumper)
+        # The last triangle straddles the origin and stays with the rear.
+        self.assertEqual([assigned[id(cover.subsections[0]), k] for k in range(4)], [head, head, bumper, bumper])
+
+    def test_mixed_glass_follows_both_front_sides_and_rear_majority_across_lods(self):
+        from tests.test_lights import _quad
+
+        plan, left, bumper = self._lamp_plan()
+        right = (12, 15)
+        plan.panels[right] = damage.Panel(right, [], None, 51)
+        plan._side_panel = lambda _roles, centre: left if centre[0] > 0 else right
+        mixed = _quad("glassLHL", "lights_gls_taillight2S", -0.6, 2)
+        coarse = _quad("glassLHL", "glass", -0.6, -2)
+        coarse.lod_vertices.extend(_quad("glassLHL", "glass", 0.6, -2).lod_vertices)
+        mixed.lod_vertices.extend(coarse.lod_vertices)
+        sub = coarse.subsections[0]
+        sub.lod = 2
+        sub.indices = [0, 1, 2, 4, 5, 6, 8, 9, 10, 0, 4, 5]
+        mixed.subsections.append(sub)
+        tail = _quad("glassRTL", "glass", 0.6, 2)
+        tail.subsections[0].lod = 2
+        plan.car = SimpleNamespace(body=[mixed, tail])
+        # No host triangle in reach for the mixed rear fragment. Alone
+        # it falls back to chassis, with the two stock rear votes it loses.
+        plan._nearest_pairs = lambda points, *_: [None if p[0] > 0 else bumper for p in points]
+        alone = plan.assignment([mixed], 2)
+        self.assertEqual(alone[id(sub), 0], plan.chassis)
+        together = plan.assignment(plan.car.body, 2)
+        self.assertEqual([together[id(sub), k] for k in range(4)], [bumper, left, right, left])
+
     def test_rigid_panels_use_the_chassis_transform(self):
         # Doors and wings swing on vanilla cars (forceOpenPanels, crashes); a
         # converted door is a patch of the one-piece Forza skin, so it keeps

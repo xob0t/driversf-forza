@@ -1157,6 +1157,37 @@ class DamagePlan:
             sec_rep,
         )
 
+    def _mixed_lamps(self):
+        """Identify both-end sections from the source techniques across all LODs (#842)."""
+        from dsfforza.convert import lights
+        from dsfforza.convert.forza_materials import glass_name
+
+        mixed = set()
+        for section in self.car.body:
+            name = glass_name(section.name)
+            if name not in ("glasslhl", "glassrhl", "taillightl", "taillightr"):
+                continue
+            functions = {lights.TECHNIQUE_FUNCTION.get(u.material, (None,))[0] for u in section.subsections}
+            if name.startswith("glass") and lights.TAIL in functions:
+                mixed.add(name)
+            if name.startswith("taillight") and lights.HEAD in functions:
+                mixed.update((name, "glass" + name[-1] + "tl"))
+        return mixed
+
+    def _rear_lens_votes(self, tris, shape, rear):
+        """Run the tail majority rule on just the rear of a mixed section (#842)."""
+        _, roles = section_rule("glassLTL")
+        f = self.full_field
+        allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
+        points = [tris[i][2] for i in rear]
+        normals = [shape[i][0] for i in rear]
+        labels = [
+            pair or self.chassis
+            for pair in self._nearest_pairs(points, allowed, f, normals, [shape[i][3] for i in rear])
+        ]
+        picks = [(tris[i][0], tris[i][1], p, tris[i][2], shape[i][0]) for i, p in zip(rear, labels, strict=True)]
+        return picks, Counter(labels)
+
     def assignment(self, sections, lod: int) -> dict:
         """{(id(sub), triangle index): panel pair} for every body triangle at `lod`."""
         from dsfforza.convert import forza_materials as fm
@@ -1198,6 +1229,7 @@ class DamagePlan:
         from dsfforza.formats.carbin import pool_arrays
 
         dy, dz = self.place.dy, self.place.dz
+        mixed_lamps = self._mixed_lamps()
         pool_cache: dict[int, tuple[object, np.ndarray, list]] = {}
         for section in sections:
             kind, roles = section_rule(section.name)
@@ -1220,7 +1252,9 @@ class DamagePlan:
                 if total_t:
                     per_section[section.name] = Counter({pair: total_t})
                 continue
-            need_full_shape = kind not in ("fixed", "side") or is_interior_sec
+            mixed = fm.glass_name(section.name) in mixed_lamps
+            rear = []
+            need_full_shape = mixed or kind not in ("fixed", "side") or is_interior_sec
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
             sec_pool_offs: dict[int, int] = {}
             sec_n_verts = 0
@@ -1250,6 +1284,15 @@ class DamagePlan:
                 sid = id(sub)
                 i0, i1, i2 = t_arr[:, 0], t_arr[:, 1], t_arr[:, 2]
                 p0, p1, p2 = placed_arr[i0], placed_arr[i1], placed_arr[i2]
+                if mixed:
+                    # DSF +z is front. Split by triangle, not subsection:
+                    # the Express LOD 5 reverse draw spans both ends.
+                    # Keep faces crossing the origin on their original end.
+                    if kind == "side":
+                        aft = (p0[:, 2] < 0) & (p1[:, 2] < 0) & (p2[:, 2] < 0)
+                    else:
+                        aft = (p0[:, 2] <= 0) | (p1[:, 2] <= 0) | (p2[:, 2] <= 0)
+                    rear.extend((len(tris) + np.flatnonzero(aft)).tolist())
                 cents = (p0 + p1 + p2) / 3.0
                 cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
                 if not need_full_shape:
@@ -1324,6 +1367,14 @@ class DamagePlan:
                     for k in range(len(t_arr)):
                         tris.append((sid, k, cents_list[k]))
                         shape.append((nrms_list[k], areas[k], None, is_paint, None))
+            if mixed:
+                kind, roles = section_rule("glassLHL")
+            if rear:
+                picks, votes = self._rear_lens_votes(tris, shape, rear)
+                group = "glassLTL" if fm.glass_name(section.name).startswith("glass") else "taillightL"
+                majority.setdefault(mirror_key(group), []).append((section.name, picks, votes))
+                aft_indices = set(rear)
+                tris = [t for i, t in enumerate(tris) if i not in aft_indices]
             if not tris:
                 continue
             centroid = tuple(sum(t[2][a] for t in tris) / len(tris) for a in range(3))
@@ -1489,7 +1540,7 @@ class DamagePlan:
                         out[(sid, k)] = self.chassis
                     else:
                         out[(sid, k)] = pair
-                per_section[name] = Counter(out[(sid, k)] for sid, k, *_ in picks)
+                per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         self._assign[key] = out
         members: dict[tuple, set] = defaultdict(set)
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}
@@ -3084,6 +3135,41 @@ class DamagePlan:
                 out[at : at + 2] = b"\xff\x00"
                 report["fixed_spoiler"] = {"slot": r.slot, "model": r.model, "tracks": r.raw[0x29]}
 
+    @staticmethod
+    def _shared_lamp_body(record, data, pdl, centre):
+        """A front lens cannot size a stock collision volume spanning both ends (#842)."""
+        if record.role not in (50, 51) or record.collision < 0:
+            return False
+        # PDL bounding radius at model +8, in the body's frame (_scale_collision).
+        # Only one of 288 stock headlight volumes reaches behind the origin.
+        radius = struct.unpack_from("<f", data, pdl + 0x10 + record.collision + 8)[0]
+        return centre[2] < radius
+
+    def _move_body(self, r, out, h, hb, fb, scale, centred, entry):
+        """Return whether the collision model should follow the resized body."""
+        at = h.offsets["bodies"] + r.body * 0xB0
+        m = struct.unpack_from("<12f", out, at)
+        rows = (m[0:3], m[4:7], m[8:11])
+        pos = struct.unpack_from("<3f", out, at + 0x30)
+        centre = tuple(-_dot(rows[a], pos) for a in range(3))
+        if self._shared_lamp_body(r, out, h.pdl_offset, centre):
+            entry["kept_stock_body"] = True
+            return False
+        new_c = hb.to(fb, centre)
+        if abs(centre[0]) < 0.02 and centred:
+            new_c = (centre[0],) + new_c[1:]
+        new_pos = tuple(-sum(rows[k][a] * new_c[k] for k in range(3)) for a in range(3))
+        struct.pack_into("<3f", out, at + 0x30, *new_pos)
+        inertia = struct.unpack_from("<3f", out, at + 0x40)
+        new_i = (
+            inertia[0] * (scale[1] ** 2 + scale[2] ** 2) / 2,
+            inertia[1] * (scale[0] ** 2 + scale[2] ** 2) / 2,
+            inertia[2] * (scale[0] ** 2 + scale[1] ** 2) / 2,
+        )
+        struct.pack_into("<3f", out, at + 0x40, *new_i)
+        entry["centre"] = [round(c, 3) for c in new_c]
+        return True
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Move each panel's hinge pivot, rigid body (centre, inertia) and
         collision boxes from the host panel's box to the Forza panel's, by
@@ -3122,26 +3208,8 @@ class DamagePlan:
                     entry["hinge"] = [round(c, 3) for c in new]
                     entry["hinge_moved"] = round(math.dist(old, new), 3)
                 scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
-                if r.body >= 0:
-                    at = h.offsets["bodies"] + r.body * 0xB0
-                    m = struct.unpack_from("<12f", out, at)
-                    rows = (m[0:3], m[4:7], m[8:11])
-                    pos = struct.unpack_from("<3f", out, at + 0x30)
-                    centre = tuple(-_dot(rows[a], pos) for a in range(3))
-                    new_c = hb.to(fb, centre)
-                    if abs(centre[0]) < 0.02 and centred:
-                        new_c = (centre[0],) + new_c[1:]
-                    new_pos = tuple(-sum(rows[k][a] * new_c[k] for k in range(3)) for a in range(3))
-                    struct.pack_into("<3f", out, at + 0x30, *new_pos)
-                    inertia = struct.unpack_from("<3f", out, at + 0x40)
-                    new_i = (
-                        inertia[0] * (scale[1] ** 2 + scale[2] ** 2) / 2,
-                        inertia[1] * (scale[0] ** 2 + scale[2] ** 2) / 2,
-                        inertia[2] * (scale[0] ** 2 + scale[1] ** 2) / 2,
-                    )
-                    struct.pack_into("<3f", out, at + 0x40, *new_i)
-                    entry["centre"] = [round(c, 3) for c in new_c]
-                if r.collision >= 0:
+                resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
+                if resize and r.collision >= 0:
                     _scale_collision(out, pdl + 0x10 + r.collision, scale)
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry

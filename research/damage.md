@@ -160,6 +160,8 @@ stride-20 needle buffers with VDCL name hash `0x75FAD367` `DASHBOARD_INSTRUMENT`
     lexan sections on 87 race cars went to `nearest` body panels, splitting 29 windscreens across
     chassis + front structure (up to 0.32 m crush and mismatched crack bands, e.g. Joss JT1,
     Apollo S, Speed 8); fixed and confirmed in game.
+  - Mixed lamp sections use the end of each triangle before the headlight
+    side test and the tail vote. See "Mixed lamp sections" below.
   - `interior`/seats/undercarriage -> chassis; steering wheel -> steering wheel record.
 - **Body vote & smoothing (`nearest`, `smooth_labels`):** Remaining sections (`body`, skirts)
   vote by the 3 nearest host part-0 triangles in box-normalised coordinates (surface distance +
@@ -440,7 +442,8 @@ Full-roster audit on master `d99e5b4d` (721 cached cars: 573 disc + 148 FM4 DLC;
 3. **Host-proportioned crush:** Crush fields map by bounding box, so cars with very different nose
    or tail proportions crush in host proportions.
 4. **Interior outer shell:** Still uses `s12 = position` and chassis panels (`cockpit.md`).
-5. **Detaching lamp panels:** Lamp light entries stay under host records (`lights.md`; #146).
+5. **Detaching lamp panels:** Some shared light entries still use donor parents
+   (`mixed-lights.md`, #146). The mesh assignment below is separate.
 6. **Hull profile:** Mapped hull keeps the host's 5-box silhouette (e.g. cab-over truck on a
    bonneted host); wall impacts and hill crests untested.
 7. **Coarse Forza under-structure:** Trims outside cover/bumper zones (or cars without
@@ -448,3 +451,57 @@ Full-roster audit on master `d99e5b4d` (721 cached cars: 573 disc + 148 FM4 DLC;
    than vanilla horizontal boot floors.
 8. **Blocked mirror remounts (#269):** 3 mirrors (BMW V12 LMR `-x`, Radical SR8 both) need UPVH
    slot/index renumbering to remount.
+
+## Mixed lamp sections (#842)
+
+**Confirmed static.** On FH1 some sections hold both ends of the car.
+For example the Express has 34 front and 24 rear faces in one LOD 5
+`glassLHL` reverse draw. Its tail lenses at z = -2.614 m used to follow
+the headlight records on the front structure. All 596 vanilla lights
+directly under roles 50/51 have positive z.
+
+Survey all 721 bodies at each positive source LOD. For each triangle
+take the three DSF z coordinates (placement dz minus carbin z).
+Select a headlamp cover containing a tail emitter at any level, or a
+taillight housing containing a head emitter and its matching cover.
+Use the emitter technique table in `lights.py`. This also identifies the
+assembly on levels where the emitter is absent. The PT Cruiser loses
+the tail technique on coarse glass. A reflector alone, as on the 1982
+911 Turbo, gives no evidence for moving an assembly.
+
+* On 4 cars, 2,540 triangles in headlamp covers are wholly behind the
+  origin. These take the rear glass vote. Across all other headlamp
+  sections, the only wholly rear faces have placeholder, body or black
+  materials near the origin, including the SX4's coarse black geometry.
+* On 18 cars, including those four, 34,061 triangles in tail assemblies
+  are wholly forward. Use the normal left/right headlamp split for
+  them. Vote only the remaining faces with their rear counterparts,
+  using chassis when no host surface is in reach. Keep a face that
+  touches or spans z = 0 on its authored end (24 Kenworth marker faces).
+  Counts include all five source levels and are not per-frame costs.
+* The remaining rear majority can differ by LOD. Focus ZX4, Taurus SHO
+  and Beetle use mixed light plans after separating the two ends. The
+  F350's mirror markers, Kenworth cab lights and tour bus side lamps
+  still need a more specific mounting surface (#847). For instance the
+  centre cab marker straddles both headlamp slots but retains a single
+  chassis light entry. A complete split of the physical faces does not
+  establish an independent light switch for each.
+
+**Stock collision geometry.** Read the body centre as above and the
+bounding radius from +8 of its PDL model. On 287 of 288 headlamp
+records the whole bounding sphere is forward of the origin. The
+remaining stock body (host 128, role 51) has centre z = 0.069 m, radius
+2.015 m and a single box extending 1.949 m each way along z. Its visible
+lens spans only 1.674 to 2.023 m. Applying the lens transform to this
+body extrapolates past the opposite end of the lens. On the Prius the
+new centre would be -0.745 m. Keep the unmodified body, inertia and
+collision model when the headlight volume reaches behind the origin.
+This also avoids extrapolating the same stock volume on 22 other ports.
+
+**Confirmed runtime.** In the rear-only test at 1600 by 900
+(`vm1-20261220-222257`, `vm1-20261220-222901`), compare running lamps
+in 02b to the same state after a front hit in 03b. On the Express,
+Durango and PT Cruiser the rear lenses pulled away from the body before
+the split and stayed seated afterwards. Paint varies by spawn. The
+second bus view cropped the lower pair. The paired frames check
+displacement separately from the light-object tests in `mixed-lights.md`.
