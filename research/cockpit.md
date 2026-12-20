@@ -1311,6 +1311,86 @@ The Sesto artwork grew from 288 by 193 to 1220 by 819 with 108 layers and
 five RPM digits. The camera still projects the fine ticks below a pixel.
 Extra atlas space alone cannot guarantee legible text or continuous ticks.
 
+### Cockpit-distance sampling of 2K displays (#506, confirmed-static and confirmed-runtime)
+
+**What is in the atlas.** Starting at 47b1b174, the Sesto has 100 tach
+models plus eight shift lights. Transforming the untextured Anark quad
+corners (±50, ±50) by the matrices from `Dash.drawables` gives 2×55 for
+all 100. Model 35 spans x=342..344, y=219.5..274.5 and model 37 starts
+at x=348. The 2×56 above is the nonzero **raster** support returned by
+`dash_tracks._layer` at one sample per presentation unit. The Evora's
+58 tach quads are six high on a nine-unit pitch. The 599XX's 46 quads
+are 7×25 with the first at x=387.5..394.5, y=366.5..391.5, yielding
+8×26 in the raster (`out/source.log`). These half-unit edges still need
+a separate check of Forza's viewport and sample positions before changing
+the crop, rest composite and ramp endpoints together.
+
+**Pixel footprint.** A PS cannot see a layer if the display partition
+assigns the pixel centre to static artwork. For each isolated live tach
+box, split the nearest empty space equally with its neighbour. Expanding
+both raster regions by half the minimum L-infinity distance to any other
+box or digit guarantees disjoint interiors. Leave the source rectangle,
+tile and curve intact. Disable expansion for sampled bar scenes. BC3
+record byte 60, between the presentation rectangle and TACH_MAX, is
+255 for these partitions and zero in older records. It is read at the
+same level-zero half-block centre as every other field.
+
+Take ddx and ddy of the interpolated presentation position before
+branching. On each axis use width `sqrt(ddx² + ddy²)`. A uniform screen
+pixel has independent variances 1/12, so this axis-aligned box matches
+the projected marginal variances. Intersect it with the original layer
+box. Sample at the intersection centre, composite with the existing live
+opacity and Canvas transfer, then mix that result with the base in DSF
+linear light by intersection area / footprint area. Only a single marked
+layer takes this path. It is exact for an axis-aligned pixel over constant
+colours when the guard contains the filter radius. Rotation, shear,
+varying tiles and pixels wider than the gap can still give errors.
+
+For static artwork and standalone speed and tach strips, a screen step
+longer than one texel selects 4×4 midpoint quadrature over the derivative
+parallelogram. Sixteen bilinear reads are a sampling budget. Clamp each
+to the current cell's texel centres, after the live row offset and the
+two-texel margins. Positive short4.w carries width, with 4096 still the
+unfiltered marker. The fractional part of the component carries the
+column origin divided by 2048, or artwork height divided by 2048 (zero
+for full height). Four-texel column alignment is exactly representable
+even on component 3. The compiled VS removes the fractional part before
+`mova`. Gear, mixed cells, sampled columns and overlapping lights keep
+the original sampler. The 512 program binary is unchanged. D3DX reports
+60 VS and 443 PS slots for 2K, up from 39 and 365. The effect grows by
+1,504 bytes. The live loop adds a byte fetch per tested layer.
+
+**Prediction and checks.** Of 410 roster plans, 118 use Dashboard2K
+and 292 stay on Volt. Rebuilding the 118 before and after preserved
+all 1,453 layer descriptors and packed curves, including all 45 scenes
+with RPM digits. Of 593 tach layers, 565 on 11 cars get guards. All
+565 source tiles had full alpha. The 118 plans total 83,793 → 81,538
+quads (`out/roster-{before,after}.jsonl`, `out/guards.log`). The six
+paired builds in `out/before` and `out/after` have identical decoded
+display RGB. All four alpha taps of every byte in 223 records matched
+the planned controls, with only byte 60 changing on 204 of them.
+
+Reprojecting those BC3 texels through the Sesto corners above at 8,500
+RPM gives a five-cell RPM field of 18.8×5.6 screen pixels. Against the
+baseline sampled at 12×12 subpixels and averaged in linear light, mean
+absolute linear RGB error falls from 0.04630 to 0.00171 over the tick
+band (x=340..938, y=219..275 in the presentation) and 0.04184 to 0.00797
+over the RPM field (779..844, 345..365). Mean tick-band linear RGB goes
+from 0.19737 to 0.19851 against 0.19825. This checks sampling of the
+converted display, before DSF grading (`out/projection.log`).
+
+VM1 `vm1-20261221-005814` and `vm1-20261221-010142` used matching
+1600×900 runs with 62 and 180 mph holds. In Sesto `observe-07-b2` both
+show gear 6 and 234, with nearby logged 9,617.1 RPM and p42=8,500.
+The ticks are continuous but fainter. In x=740..829, y=667..673 the
+graded red-channel mean rises from 190.4 to 225.5 and mean absolute
+vertical neighbour difference falls from 8.92 to 4.44. The unlit region
+at x=845..859 averages 234.6 and 234.1. Camera motion and grading prevent
+a pixel-exact comparison. The smallest labels remain difficult to read.
+Evora `03` shows both banks and the lamp, 599XX `11` shows the white
+ramp and speed 62, Audi #4 A4 `16` retains gear 6. The Audi captures
+sample different speeds. The Ferrari gear remains R (#807).
+
 **Open under #506.** Mixed transform, sliding texture and rotating cover
 tracks still take the sampled fallback. Its 40 steps, morphology, detail
 and palette thresholds are still fitted. The native path handles at most
