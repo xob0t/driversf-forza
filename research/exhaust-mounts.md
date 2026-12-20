@@ -87,3 +87,46 @@ but its FM4 audio uses ElectricDirect on B and ElectricWet on A. Vanilla
 1 through 5 in Data_Car.EngineConfigID, preserving unknowns and hybrids
 ([engine sound](engine-sound.md#electric-and-hybrid-cars)). This guard
 does not classify a hybrid as petrol-free.
+
+## Headless controls (confirmed-runtime)
+
+Two matched v4 builds used the same car order, palette and views.
+`vm2-20261220-200350` ran the baseline and `vm2-20261220-201007`
+the insertion build. A diagnostic copy of the sound logger recorded
+the two scalars at sound+0x68/+0x6C and the parsed slots from the
+vehicle spec. The smoke probe logged the return value of 008738E0
+at 00882083 without changing it. The Lua views cycled through intact,
+fullVisualDamage, forceOpenPanels and removeAllPanels.
+
+| Car | Zero-based parent indices | Runtime records | Bodies | B after (m) |
+| --- | --- | --- | --- | ---: |
+| Javelin | 10, 13 | 11, 14 | 2, 3 | 2.273829 |
+| Pantera | 10, 10, 14, 14 | 11, 12, 15, 16 | 2, 2, 3, 3 | 1.836996 |
+| Eldorado | 3, 3 | 63, 64 | 0, 0 | 2.870005 |
+| Corvette Z06 02 | 10, 10, 14, 14 | 11, 12, 15, 16 | 2, 2, 3, 3 | 2.275200 |
+| Corvette 60 | 3, 3 | 46, 47 | 0, 0 | 2.449349 |
+
+Each started with zero slots and B = 1 m. All 14 enabled slots matched
+the archive order, record and body. Positions agreed to the precision
+of the logged offset (5 decimal places). B agreed with negative slot-zero
+z within 0.06 mm. The Pantera's outer z is −1.836965 m and the inner
+−1.819377 m. This distinguishes the first slot from the inner pair.
+The ten slots on bodies 2/3 returned 1 intact and 0 at state 4. Both
+chassis pairs continued to return 1. The Volt retained zero slots
+and B = 1 m. The RS5 kept two slots and B within 0.01 mm of the
+baseline 2.454040 m. The [paired views](https://github.com/xob0t/driversf-forza/issues/64#issuecomment-7891049318)
+show intact smoke. This measures spatial routing and smoke, with no
+separate backfire event or audio waveform capture.
+
+In `vm2-20261220-201416` the same archive had only the new role-15/136
+parent words changed back to zero. The Javelin and Pantera retained
+the serialized leaves but both loaded zero slots and B = 1 m. The
+Eldorado and Corvette 60 controls retained both chassis slots. The
+Z06 words were also cleared in this archive but it was not probed.
+
+The coordinator's joint production build at 791e792a
+(`animation-merge-check/out/joint-production`, `joint-prod-check.log`)
+passed seven builds and lints. With generated lights the Z06 parents
+became 13,13,17,17. The Pantera kept 10,10,14,14. All eight markers
+remained reachable with identical payloads, roles, bodies, slots,
+models and UID counters after allowing for different spool IDs.
