@@ -17,8 +17,12 @@
 //     into is written as a PFM (linear float RGB) when the game switches away from it, the
 //     back buffer as a BMP at the next Present, and the textures bound at samplers 1 and 2
 //     (environment map, light map) as raw level-0 files (`.tex`: a text header, then the rows).
+// Set bloom=1 to also capture the post draws from bright pass through tone map in each
+// dump frame. This adds readbacks and can slow the game down considerably.
+// For rebuilt FORZA_Decal shaders set decal_full and decal_exterior to their PS FNV-1a
+// values (0x... from gpch.shaders) in the same [probe] section.
 // The log goes to [probe] log= in paintprobe.ini beside the .asi ("%s" = start time), dumps to
-// [probe] dir=.
+// [probe] dir= (also accepts "%s" for paired runs).
 
 #include <windows.h>
 #include <math.h>
@@ -100,16 +104,19 @@ template <class F> F slot(IFace p, int i) { return reinterpret_cast<F>(vt(p)[i])
 struct Program {
     uint32_t hash;
     const char* name;
+    bool decal = false;
 };
-const Program kPrograms[] = {
+Program g_programs[] = {
     {0x1B046073, "gp14_chassis_p0"}, {0x4056BE55, "gp15_chassis_p1"}, {0x6B170018, "gp16_chassis_p3"},
     {0x4B2A5476, "gp17_chassis_p4"}, {0x61228AA0, "gp18_chassis_p5"}, {0x4CFBFAB5, "gp19_chassis_p6"},
     {0x761B0520, "gp26_chassisLOD1_p0"}, {0xCA2F4856, "gp27_chassisLOD1_p1"}, {0x9E787D51, "gp28_chassisLOD1_p3"},
     {0x290EAF9F, "gp29_chassisLOD1_p4"}, {0xC166AB4F, "gp20_chrome_p0"}, {0xA7BF28A6, "gp21_chrome_p1"},
     {0xEB103BB1, "gp66_lodchrome_p0"}, {0x328CDAF7, "gp67_lodchrome_p1"}, {0x59ECEF29, "gp46_glass_p0"},
     {0x30EEC3BF, "gp47_glass_p1"}, {0xEA6D0AC2, "gp33_simple_p0"}, {0x00CC7511, "gp41_simpleLOD1_p0"},
+    // FNV-1a of the compiled FORZA_Decal colour programs (gpch.shaders).
+    {0xB06E4029, "decal_full", true}, {0x02637AEB, "decal_exterior", true},
 };
-const int kNumPrograms = sizeof(kPrograms) / sizeof(kPrograms[0]);
+const int kNumPrograms = sizeof(g_programs) / sizeof(g_programs[0]);
 const int kPaintPrograms = 10;  // the first ten: paint (they get the env/lightmap dumps)
 
 uint32_t fnv(const uint8_t* p, size_t n)
@@ -124,7 +131,7 @@ uint32_t fnv(const uint8_t* p, size_t n)
 struct ShaderId {
     IFace ptr;
     uint32_t hash;
-    int program;  // index into kPrograms, -1 none
+    int program;  // index into g_programs, -1 none
 };
 ShaderId g_ids[4096];
 int g_nids = 0;
@@ -153,7 +160,7 @@ const ShaderId* identify(IFace sh)
     }
     ShaderId id = {sh, shader_hash(sh), -1};
     for (int k = 0; k < kNumPrograms; ++k) {
-        if (kPrograms[k].hash == id.hash) {
+        if (g_programs[k].hash == id.hash) {
             id.program = k;
         }
     }
@@ -178,11 +185,15 @@ DWORD g_dumps = 0;
 DWORD g_frame = 0;
 DWORD g_draws_since = 0;
 bool g_dump_frame = false;
+bool g_bloom = false;
+bool g_bloom_visible = false;
+int g_post_draw = 0;
 IFace g_scene_rt = nullptr;  // AddRef'd: the target the paint went into this dump frame
 bool g_scene_written = false;
 int g_frame_draws = 0;
 IFace g_tex_seen[64];
 int g_ntex_seen = 0;
+IFace g_frame_env = nullptr;
 
 void* g_orig[128];
 void* g_first[128];  // the first original seen per slot: called on re-entry (another hook wrapped ours)
@@ -493,6 +504,61 @@ void describe_samplers16(IFace dev, char* out, size_t n)
     }
 }
 
+// Snapshot the inputs before each draw, since several stages reuse the same targets.
+// The sequence number distinguishes repeated draws with the same shader and sampler.
+void trace_bloom(IFace dev, uint32_t ps)
+{
+    if (ps == 0x0CFF7616) {
+        g_post_draw = 1;
+    }
+    if (!g_post_draw || g_post_draw > 64) {  // bound the readbacks if we miss the tone map
+        return;
+    }
+    IFace rt = nullptr;
+    SurfaceDesc d = {};
+    slot<GetRenderTargetFn>(dev, DEV_GetRenderTarget)(dev, 0, &rt);
+    if (rt) {
+        slot<GetDescFn>(rt, 12)(rt, &d);
+    }
+    DWORD blend = 0, src = 0, dst = 0, op = 0, separate = 0;
+    slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, RS_ALPHABLENDENABLE, &blend);
+    slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, RS_SRCBLEND, &src);
+    slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, RS_DESTBLEND, &dst);
+    slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, 171, &op);  // D3DRS_BLENDOP
+    slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, 206, &separate);  // D3DRS_SEPARATEALPHABLENDENABLE
+    DWORD alphaSrc = src, alphaDst = dst, alphaOp = op;
+    if (separate) {
+        slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, 207, &alphaSrc);  // D3DRS_SRCBLENDALPHA
+        slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, 208, &alphaDst);  // D3DRS_DESTBLENDALPHA
+        slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, 209, &alphaOp);  // D3DRS_BLENDOPALPHA
+    }
+    char samp[1024];
+    describe_samplers16(dev, samp, sizeof(samp));
+    logf("post f=%lu pass=%d ps=%08X rt=%p:%ux%u fmt=%u blend=%lu/%lu/%lu op=%lu separate=%lu alpha=%lu/%lu/%lu%s",
+        g_frame, g_post_draw, ps, rt, d.Width, d.Height, d.Format, blend, src, dst, op, separate,
+        alphaSrc, alphaDst, alphaOp, samp);
+    release(rt);
+    float c[8 * 4] = {};
+    slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, c, 8);
+    log_consts("post-ps", c, 0, 8);
+    slot<GetConstFn>(dev, DEV_GetVertexShaderConstantF)(dev, 0, c, 8);
+    log_consts("post-vs", c, 0, 8);
+    // 0CFF7616: scene and adapted luminance. 5F91AEC4: one blur input.
+    // 2F0359F4: scene, accumulated bloom and particles.
+    const DWORD count = ps == 0x2F0359F4 ? 3 : (ps == 0x5F91AEC4 ? 1 : 2);
+    for (DWORD i = 0; i < count; ++i) {
+        IFace tex = nullptr;
+        slot<GetTextureFn>(dev, DEV_GetTexture)(dev, i, &tex);
+        if (tex && slot<GetTypeFn>(tex, 10)(tex) == RTYPE_TEXTURE) {
+            char path[MAX_PATH];
+            sprintf_s(path, "%s\\f%06lu-post%02d-%08X-s%lu.tex", g_dir, g_frame, g_post_draw, ps, i);
+            write_texture(dev, tex, path);
+        }
+        release(tex);
+    }
+    g_post_draw = ps == 0x2F0359F4 ? 0 : g_post_draw + 1;
+}
+
 HRESULT __stdcall draw_indexed(IFace dev, UINT type, INT base, UINT minv, UINT nverts, UINT start, UINT prims)
 {
     if (t_in_draw) {
@@ -513,7 +579,17 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
     if (ps) {
         const ShaderId* id = identify(ps);
         release(ps);
-        if (id->hash == 0x2F0359F4 && g_tone_dumps < 3 && g_start && GetTickCount64() - g_start > 60000ull * (g_tone_dumps + 1)) {
+        if (g_bloom && g_dump_frame && g_scene_rt) {
+            trace_bloom(dev, id->hash);
+        }
+        if (g_bloom && id->hash == 0x2F0359F4) {
+            // Shift's overview disables bloom. Avoid blocking its descent with
+            // readbacks before the car and the gameplay mood have loaded.
+            float tint[4] = {};
+            slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, tint, 1);
+            g_bloom_visible = tint[0] > 0 || tint[1] > 0 || tint[2] > 0;
+        }
+        if (!g_bloom && id->hash == 0x2F0359F4 && g_tone_dumps < 3 && g_start && GetTickCount64() - g_start > 60000ull * (g_tone_dumps + 1)) {
             // the post chain's tone map (research/lights-re.md): its samplers (the colour-grading
             // LUTs g_samColourGradingFrom/To among them) and constants
             ++g_tone_dumps;
@@ -560,7 +636,7 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 char samp[1024];
                 describe_samplers(dev, samp, sizeof(samp));
                 logf(" draw f=%lu %s ps=%08X vs=%08X prims=%u verts=%u start=%u rt=%p srgbwrite=%lu blend=%lu/%lu/%lu%s",
-                    g_frame, kPrograms[id->program].name, id->hash, vh, prims, nverts, start, rt, srgbw, blend, sb, db,
+                    g_frame, g_programs[id->program].name, id->hash, vh, prims, nverts, start, rt, srgbw, blend, sb, db,
                     samp);
                 slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, c, 56);
                 log_consts("ps", c, 0, 56);
@@ -569,12 +645,15 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 log_consts("vs", v, 96, 16);
                 slot<GetConstFn>(dev, DEV_GetVertexShaderConstantF)(dev, 0, v, 12);
                 log_consts("panels", v, 0, 12);
-                if (id->program < kPaintPrograms && rt) {
+                const bool decal = g_programs[id->program].decal;
+                if ((id->program < kPaintPrograms || decal) && rt) {
                     if (!g_scene_rt) {
                         g_scene_rt = rt;
                         reinterpret_cast<ULONG(__stdcall*)(IFace)>(vt(rt)[1])(rt);
                     }
-                    for (DWORD s = 1; s <= 2; ++s) {
+                    // For artwork keep s0 (ink and blend mask) and s1 (environment).
+                    // Decal_LOD1 s2 is the shadow map, unlike GPCH 26's light map.
+                    for (DWORD s = decal ? 0 : 1; s <= (decal ? 1u : 2u); ++s) {
                         IFace tex = nullptr;
                         slot<GetTextureFn>(dev, DEV_GetTexture)(dev, s, &tex);
                         if (!tex) {
@@ -587,10 +666,15 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                         for (int i = 0; i < g_ntex_seen; ++i) {
                             seen |= g_tex_seen[i] == tex;
                         }
-                        if ((dynamic && s == 1) || !seen) {
+                        // A car can bind the same spherical map many times. Each
+                        // synchronous readback would overwrite the same file.
+                        if (dynamic && s == 1 ? tex != g_frame_env : !seen) {
                             char path[MAX_PATH];
                             sprintf_s(path, "%s\\f%06lu-s%lu-%p.tex", g_dir, g_frame, s, tex);
                             write_texture(dev, tex, path);
+                            if (dynamic && s == 1) {
+                                g_frame_env = tex;
+                            }
                             if (!seen && g_ntex_seen < 64) {
                                 g_tex_seen[g_ntex_seen++] = tex;
                             }
@@ -604,7 +688,7 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, c, 56);
                 char ts[16];
                 stamp(ts, sizeof(ts));
-                logf("sum t=%.2f %s f=%lu %s prims=%u", now_s(), ts, g_frame, kPrograms[id->program].name, prims);
+                logf("sum t=%.2f %s f=%lu %s prims=%u", now_s(), ts, g_frame, g_programs[id->program].name, prims);
                 log_consts("ps", c, 0, 56);
             }
         }
@@ -686,14 +770,22 @@ void end_frame(IFace dev)
         g_scene_rt = nullptr;
         logf("end dump f=%lu draws=%d", g_frame, g_frame_draws);
         fflush(g_log);
+        if (g_bloom) {
+            // A post readback on a VM can outlast the interval. Leave the
+            // requested time for gameplay between completed captures.
+            t = g_last_dump = GetTickCount64();
+        }
     }
     ++g_frame;
+    g_post_draw = 0;
     g_dump_frame = false;
-    if (g_dumps < g_dump_count && t - g_start >= g_dump_start_s * 1000ull && t - g_last_dump >= g_dump_ms) {
+    if ((!g_bloom || g_bloom_visible) && g_dumps < g_dump_count && t - g_start >= g_dump_start_s * 1000ull &&
+        t - g_last_dump >= g_dump_ms) {
         g_dump_frame = true;
         g_last_dump = t;
         ++g_dumps;
         g_scene_written = false;
+        g_frame_env = nullptr;
         g_frame_draws = 0;
         char ts[16];
         stamp(ts, sizeof(ts));
@@ -905,6 +997,16 @@ void make_dirs(const char* path)
     CreateDirectoryA(buf, nullptr);
 }
 
+void expand_stamp(char (&out)[MAX_PATH], const char* pattern, const char* stamp)
+{
+    const char* s = strstr(pattern, "%s");
+    if (s) {
+        sprintf_s(out, "%.*s%s%s", static_cast<int>(s - pattern), pattern, stamp, s + 2);
+    } else {
+        strcpy_s(out, pattern);
+    }
+}
+
 void start(HMODULE self)
 {
     char dir[MAX_PATH];
@@ -916,27 +1018,29 @@ void start(HMODULE self)
     char ini[MAX_PATH], pattern[MAX_PATH], path[MAX_PATH], stamp_s[32], def[MAX_PATH];
     sprintf_s(ini, "%s\\paintprobe.ini", dir);
     sprintf_s(def, "%s\\paintprobe.log", dir);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    sprintf_s(stamp_s, "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     GetPrivateProfileStringA("probe", "log", def, pattern, MAX_PATH, ini);
-    GetPrivateProfileStringA("probe", "dir", dir, g_dir, MAX_PATH, ini);
+    expand_stamp(path, pattern, stamp_s);
+    GetPrivateProfileStringA("probe", "dir", dir, pattern, MAX_PATH, ini);
+    expand_stamp(g_dir, pattern, stamp_s);
     g_summary_ms = GetPrivateProfileIntA("probe", "summary_ms", 1000, ini);
     g_dump_ms = GetPrivateProfileIntA("probe", "dump_ms", 3000, ini);
     g_dump_start_s = GetPrivateProfileIntA("probe", "dump_start_s", 60, ini);
     g_dump_count = GetPrivateProfileIntA("probe", "dump_count", 100, ini);
+    g_bloom = GetPrivateProfileIntA("probe", "bloom", 0, ini) != 0;
+    for (Program& program : g_programs) {
+        if (program.decal) {
+            program.hash = GetPrivateProfileIntA("probe", program.name, static_cast<int>(program.hash), ini);
+        }
+    }
     g_draw_cap = GetPrivateProfileIntA("probe", "draw_cap", 96, ini);
     char mode[16];
     GetPrivateProfileStringA("probe", "hooks", "vtable", mode, sizeof(mode), ini);
     g_chain_mode = _stricmp(mode, "chain") == 0;
     g_lines_left = GetPrivateProfileIntA("probe", "max_lines", 400000, ini);
     make_dirs(g_dir);
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    sprintf_s(stamp_s, "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    const char* s = strstr(pattern, "%s");
-    if (s) {
-        sprintf_s(path, "%.*s%s%s", static_cast<int>(s - pattern), pattern, stamp_s, s + 2);
-    } else {
-        strcpy_s(path, pattern);
-    }
     char parent[MAX_PATH];
     strcpy_s(parent, path);
     if (char* cut = strrchr(parent, '\\')) {

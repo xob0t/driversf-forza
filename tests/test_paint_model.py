@@ -1,7 +1,9 @@
 """tools/re/paint_model.py against the values read back in game (research/paint-re.md)."""
 
 import importlib.util
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -22,6 +24,74 @@ RED = {
     "g_hSecondSpecularIntensity": 0.1,
     "g_hSecondSpecularPower": 5.0,
 }
+
+
+class Bloom(unittest.TestCase):
+    def test_post_readback_preserves_alpha_and_skips_pitch_padding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.tex"
+            path.write_bytes(
+                b"TEX type=3 faces=1 fmt=113 w=1 h=2 pitch=12 rows=2\n"
+                + np.array([[1, 2, 3, 4, -1, -1], [5, 6, 7, 8, -1, -1]], dtype="<f2").tobytes()
+            )
+            np.testing.assert_array_equal(pm.read_tex(path, all_channels=True), [[[1, 2, 3, 4]], [[5, 6, 7, 8]]])
+            np.testing.assert_array_equal(pm.read_tex(path), [[[1, 2, 3]], [[5, 6, 7]]])
+            path.write_bytes(
+                b"TEX type=3 faces=1 fmt=114 w=1 h=1 pitch=8 rows=1\n" + np.array([0.25, -1], dtype="<f4").tobytes()
+            )
+            self.assertEqual(pm.read_tex(path, all_channels=True).item(), 0.25)
+
+    def test_bright_pass_saturates_the_numerator_only(self):
+        scene = np.broadcast_to(np.array([0, 0.5, 1.2, 1.7, 2])[:, None], (5, 3))
+        np.testing.assert_allclose(pm.bright_alpha(scene, 0.2), [0, 0, 0.5 / 1.2, 1 / 1.7, 0.5])
+        np.testing.assert_allclose(pm.uniform_panel(scene)[:, 0], [0, 0.5, 3, 5.3, 5.6])
+
+    def test_region_composites_particles_and_reads_centred_back_buffer(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+
+            def dump(suffix, data):
+                pixels = np.array(data, dtype="<f4")
+                fmt = 114 if pixels.size == 1 else 116
+                head = f"TEX type=3 faces=1 fmt={fmt} w=1 h=1 pitch={pixels.nbytes} rows=1\n"
+                (folder / f"f000012-post{suffix}.tex").write_bytes(head.encode() + pixels.tobytes())
+
+            dump("01-0CFF7616-s1", [0.2])
+            dump("02-5F91AEC4-s0", [1, 1, 1, 0.3])
+            dump("15-2F0359F4-s0", [1, 1, 1, 0])
+            dump("15-2F0359F4-s1", [6, 6, 6, 1.8])
+            dump("15-2F0359F4-s2", [0.25, 0.25, 0.25, 0.5])
+            image = Image.new("RGB", (5, 3))
+            image.putpixel((2, 1), (10, 20, 30))
+            image.save(folder / "f000012-final.bmp")
+            result = pm.bloom_region(folder, 12, (0, 0, 1, 1))
+            self.assertAlmostEqual(result["frame_alpha_mae"], 0)
+            self.assertAlmostEqual(result["scene_y601"], 0.75)
+            self.assertAlmostEqual(result["bloom_y601"], 1.08)
+            self.assertEqual(result["final_srgb"], [10, 20, 30])
+            with self.assertRaises(ValueError):
+                pm.bloom_region(folder, 12, (0, 0, 2, 1))
+
+    def test_sample_before_multiplying_at_a_bloom_edge(self):
+        # Both texels have a zero product. Between them the bilinear
+        # lookup returns a nonzero product. The outer taps clamp.
+        tex = np.array([[[0, 0, 0, 2], [4, 4, 4, 0]]])
+        b = pm._sample_post(tex, np.array([0, 0.5, 1]), np.array([[0.5]]))
+        np.testing.assert_allclose(b[0, :, 0] * b[0, :, 3], [0, 2, 0])
+
+    def test_no_luminance_overflow_on_the_lit_hemisphere(self):
+        normals = pm.paint._fib_hemisphere(512)
+        for rgb in ((255, 255, 255), (230, 230, 230), (229, 224, 196), (163, 237, 189), (3, 107, 227)):
+            entry = pm.paint.shade(pm.paint.ForzaColour(1, rgb, False, ""))
+            # Isolate the pre-coat term in GPCH 26. The broad and narrow
+            # lobes and sampled environment are excluded from this bound.
+            entry["g_vec3TintColour3"] = entry["g_vec3TintColour2"]
+            _, parts = pm.shade(entry, normals, normals, parts=True)
+            diffuse = parts["ambient"] + parts["sun"]
+            post = pm.paint.tonemap(pm.uniform_panel(diffuse), pm.paint.exposure(pm.LA_REF))
+            self.assertLessEqual((post @ pm.REC709).max(), 1)
 
 
 class Albedo(unittest.TestCase):
@@ -87,12 +157,21 @@ class Albedo(unittest.TestCase):
             ndv = np.array([1.0, 0.2, 0.1])
             eye = ndv[:, None] * normal + np.sqrt(1 - ndv**2)[:, None] * tangent
             hdr, parts = pm.shade(entry, normal, eye, env=np.ones(3), parts=True)
-            diffuse = (parts["ambient"] + parts["sun"]) @ pm.paint.REC601
-            np.testing.assert_allclose(diffuse, 1.70 * np.array([0.95813149, 0.67693896, 0.45141343]))
+            pigment = parts["ambient"] + parts["sun"]
+            diffuse = pigment @ pm.paint.REC601
+            peak = pm.paint.diffuse_peak(base)
+            np.testing.assert_allclose(diffuse, peak * np.array([0.95813149, 0.67693896, 0.45141343]))
             np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * np.array([0.025, 0.3, 0.4]))
 
-            # Combined result at the same view, including reflection and glint.
-            np.testing.assert_allclose(hdr @ pm.paint.REC601, [1.67121, 1.65904, 1.44506], atol=1e-5)
+            # Undo transmission to isolate the pre-coat pigment. The two
+            # luma maxima occur on slightly different normals.
+            precoat = pigment[0] / (1 - 0.9 * entry["g_fresnelbias"])
+            e = pm.paint.exposure(pm.LA_REF)
+            post = pm.paint.tonemap(pm.uniform_panel(precoat), e)
+            self.assertAlmostEqual(post @ pm.REC709, 1, delta=1e-6)
+            self.assertLessEqual(post @ pm.REC709, 1 + 1e-12)
+            self.assertGreater(pm.paint.tonemap(pm.uniform_panel(precoat * 1.01), e) @ pm.REC709, 1)
+            np.testing.assert_allclose(hdr, pigment + parts["refl"] + parts["spec"])
 
 
 class Shade(unittest.TestCase):

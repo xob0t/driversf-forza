@@ -374,6 +374,15 @@ the grey diagonal within 10 / 255 and the red axis within 2 ((211, 27, 31) again
 sRGB over all nodes). On 24 held-out frames' saturated pixels it gave 4.5, 3.0, 3.4 / 255
 against round 1's per-channel fit's 17.8, 20.5, 17.9 (`out/re/grade1.txt`).
 
+One extrapolation failure is MG_MGA_58 sequence 2, sRGB (163,237,189).
+Before section 9's bloom limit, the fitted grade drives both red and
+blue to the solver floor. It gives pre-coat albedo (0.00010,0.56435,0.00010)
+where the game grade gives (0.25910,0.71611,0.37126). With the limit,
+the game grade reproduces the normalized linear target (0.4325,1,0.6009)
+within 0.00003 per channel. The fit gives (0.9664,1,0.7590). See #811
+for the two-process reproduction. The roster results in section 9 use
+the game grade.
+
 ## 5. Forza's paint data
 
 ### What a Forza colour draws with (confirmed-static)
@@ -1103,9 +1112,235 @@ The combined scene s6 in [260,380) × [220,232) of 640×352 has Y601
 1.182–1.516. At the section 4 log-average La estimate of 0.303 this whole
 strip feeds the bright pass but none of it saturates. The remaining glow
 is consistent with the large diffuse area and spatial accumulation.
-Isolating the precise spread would require the adapted-luminance texture,
-pre-blur output and intermediate levels. No changes to the game's post
-chain or to lamp parameters follow from this observation.
+Section 9 follows the adapted-luminance texture, pre-blur output and
+intermediate levels. The game's post chain and lamp parameters stay intact.
+
+## 9. Broad white panels after spatial bloom (#733)
+
+### Following the bright pass (confirmed-static)
+
+Section 8 stops at the first saturation of the bright pass. But the
+grade sees the sum of the scene and **the product of two accumulated
+textures**. At a fixed hue even a bright-pass numerator well below 1
+can put luminance past the tone curve's white point.
+
+Use `tools/re/gpch.py scan` on `media/SfxMisc.fchunk`. Offsets in the
+PC 1.04 file and FNV-1a of the shader tokens are as follows.
+
+* 0x9bc6c, `0CFF7616`. Read adapted luminance from s1 at (0.5,0.5)
+  and add c0.x. Copy s0.rgb to oC0.rgb. Dot s0.rgb with Rec. 601,
+  floor at 0.0001, subtract the threshold with `add_sat_pp`, divide
+  by the floored luminance and write **alpha**.
+* 0x7b750, `5F91AEC4`. Seven taps of s0 on all four channels. From the
+  centre out the weights are 0.238639787, 0.202502653, 0.123735502
+  and 0.0544419438, symmetric. They sum to 0.999999985. Treat the
+  filter as unit sum in real arithmetic.
+* 0xccdd4, `2F0359F4`. After the particle composite, `texld_pp r1, v0, s1`,
+  `mul_pp r1.xyz, r1, r1.w`, `mad_pp r0.xyz, r1, c0, r0`, then
+  `dp3_pp r0.w, r0, c6` (Rec. 709, a shader-local `def c6` overriding
+  the device constants). ClearDay c0.rgb is 0.1. Exposure,
+  Reinhard and the colour cube follow.
+
+### Where the six weights come from (confirmed-runtime)
+
+VM1 `vm1-20261220-020553`, dump `20261220-020608`, f3171. Set
+`bloom=1` in paintprobe.ini, with distinct `dir` and `log` paths per
+launch (`%s` expands to the launch timestamp). Each post dump is the
+**input** to the numbered draw. Check the ClearDay constants in the log.
+
+| Draw | Shader | Output and operation |
+| --- | --- | --- |
+| 1 | 0CFF7616 | 320×176 from 640×352, c0.x 0.5 and s1 1×1 R32F La 0.116527 |
+| 2–8 | 5F91AEC4 | 320×176, then two draws at each of 160×90, 80×45 and 40×22 |
+| 9 | 5F91AEC4 | 320×176 FP16 target 02069E60, blending off |
+| 10–14 | 5F91AEC4 | same target, `blend=1/2/2 op=1 separate=1 alpha=2/2/1` |
+| 15 | 2F0359F4 | s1 reads the result of 9–14, c0.rgb 0.1, c5.xy (5, 0.04) |
+
+The D3D9 factors are ONE, ONE, ADD for **both** RGB and alpha.
+The six inputs are the two 40×22, two 80×45 and two 160×90 levels.
+Mean RGBA goes from (0.31914, 0.28413, 0.21264, 0.05329) entering
+draw 2 to (1.91094, 1.70117, 1.27283, 0.31921) on draw 15 s1,
+within 0.3% of six times each channel. Recomputing alpha from draw 2
+RGB and the measured La gives mean absolute error 0.00002.
+
+The diagnostic command
+`uv run python tools/re/paint_model.py bloom DIR 3171 452 408 460 416`
+reads the indicated half-open box in 1280×720 scene coordinates. It
+composites the captured particles, samples the actual blur with bilinear
+clamp at pixel centres, multiplies the interpolated RGB and alpha, and
+compares the grade with and without that contribution against the final
+back buffer. The prediction omits grain, vignette and vertex jitter.
+
+### A separate source of bloom on the 1977 Firebird (confirmed-runtime)
+
+The same frame shows the FH1 PON_FirebirdTransAm_77 [0] hood in
+ClearDay. The fixed camera in car coordinates is (0, 2.7, 2.1) looking
+at (0, 0.85, 1.2). The captured 512² BC3 s0 (`f002686-s0-33E6C560.tex`)
+contains the gold bird. The 3,887-triangle FORZA_Decal_LOD1 draw,
+PS 02637AEB, reads that texture as sRGB with c41 = (1,1,1,1),
+Tint2 = (0.00184, 0.00429, 0.00019) and c36 = 0. The white-looking
+highlights are in the artwork. The broad sun lobe is disabled.
+
+| Region x,y to x,y | Bright alpha | Blur alpha | Scene Y601 | Added Y601 | Predicted sRGB with bloom | Actual sRGB |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Gold 440,470 to 446,476 | 0.573 | 2.146 | 1.461 | 1.252 | 245,239,213 | 246,240,213 |
+| Pale detail 446,310 to 452,316 | 0.575 | 1.731 | 1.627 | 0.851 | 246,239,218 | 247,240,218 |
+| Gap between feathers 452,408 to 460,416 | 0 | 1.262 | 0.010 | 0.463 | 218,191,137 | 217,191,136 |
+| Black above bird 504,193 to 566,228 | 0 | 0.021 | 0.009 | 0.0005 | 35,43,46 | 35,43,47 |
+
+The gap would display as (35,43,46) without bloom. It receives light
+from neighbouring feathers despite having zero bright-pass weight.
+Changing this black palette entry would leave opaque ink untouched.
+The palette correction below leaves it unchanged. A decal conversion
+can use `paint.diffuse_scales` on linear ink before transmission.
+The database swatch inversion has no basis for texture samples.
+
+For an independent check, project the 3,887 paint triangles from the
+archive with the same-frame GPCH 26 c96–109 and panel transform, then
+interpolate UV0 and the normals with perspective correction. Bilinear
+samples of the captured level 0 give mean RGBA (222,194,156,255) on
+the gold box and (225,211,180,234) on the pale box. The gap reads
+alpha zero. Decode RGB with the live sRGB sampler. Mean diffuse scales
+on the two boxes are 0.6145 and 0.5299. N.E is 0.935 and 0.855,
+both giving about 0.958 transmission. Multiplying each pre-bloom pixel
+by its scale and transmission predicts Y601 0.860 and 0.824. This
+approximation treats the entire lit pixel as ink, ignoring reflection,
+subpixel coverage changes and the different blend at the pale edge.
+
+VM1 `vm1-20261220-023949`, dump `20261220-024023` f3084, tests that
+prediction with a **separate** decal shader (C0A61576) and the same
+hood camera. Measured Y601 is 0.852 and 0.833 with another 0.220 and
+0.146 from bloom. The gap is 0.0105 plus 0.0846. The black patch above
+the bird displays (35,43,47) again. La is 0.11069. A second view,
+the standard fixed front f3306 → f3220, gives 1.524 + 0.887 →
+0.857 + 0.117 at [435,445) × [486,493). This comparison includes
+both ink scaling and transmission. The palette alone changes neither.
+
+### Uniform diffuse limit (conversion choice)
+
+Use the same unoccluded ClearDay panel as section 8, large enough for
+the filters to sample the same RGB throughout. This isolates the
+pigment's own contribution. Do not assume this spatial limit for
+a reflected scene, a directional highlight, a badge or a neighbouring
+panel. A constant patch survives both the downsampling and every
+normalized blur. Six accumulated draws give six times the RGB **and**
+six times the weight. The effective factor on the uniform bright-pass
+excess is G = 0.1 × 6² = 3.6. Applying 0.1 once to the excess, as in
+the early estimate in lights-re.md, misses that product.
+
+Reinhard maps exposed luminance x to x(1+x/W²)/(1+x). This reaches
+1 at x = W, ClearDay's 5. Use that luminance boundary for broad-area
+washout. Section 7 still bounds the individual grade coordinates on
+the unblurred reference swatch. Individual channels can clip on a
+coloured highlight even when its luminance is below white.
+
+Let P and Q be the section 8 analytic diffuse maxima with Rec. 601
+and Rec. 709 weights respectively. They bound each normal independently.
+For a common pigment scale s and onset T = La + 0.5, keep sP ≤ T+1 as
+before. The bright-pass weight above onset is then 1 − T/(sY601),
+increasing up to 1 − T/(sP). The post-bloom luminance on that branch
+is at most sQ × (1 + G × (1 − T/(sP))). Solve for s at white.
+
+```text
+La = 0.2, e = 1.625, T = 0.7
+P ≤ T        s = 1
+P > T        s = min(1, (T+1)/P, (W/(eQ) + G × T/P)/(1+G))
+```
+
+Below onset the bloom term vanishes and Y709 ≤ Y601 × max(REC709 /
+REC601), so eY709 is already below W. The two scales meet continuously.
+Apply the bound to the pre-coat pigment. For an over-limit swatch,
+evaluate it at unit peak for the current hue inside `paint.knee`.
+The two diffuse maxima are homogeneous. Their scale at unit peak
+therefore gives the largest allowed peak on this ray. Repeat section
+7's search for a dimmer linear swatch through the grade, checking
+each new hue against this limit. Use the exact peak on the last
+accepted ray. Multiplying the already inverted pigment instead would
+accentuate pastel casts as channels move off the grade's shoulder.
+Texture ink has no swatch target and uses the direct scale.
+
+Retain the section 8 intensity budget from the original pigment.
+Changing the pigment must not buy back a stronger highlight.
+The assumed panel, the choice to protect luminance and the reference
+La are conversion choices. No lighting or bloom is baked into the car.
+
+### Matched ClearDay measurements (confirmed-runtime)
+
+VM1 `vm1-20261220-024403` (dump 20261220-024425) and
+`vm1-20261220-031257` (20261220-031312), in that order. Both use
+the 00a5f014 build defaults, before #805. Only the two paints' Tint2
+and Tint3 MARPs differ. Check the palettes against the independent
+six-car builds. The three cars in order are port 1 [3], vanilla 227 [5] and port 2 [0].
+Use `bloom=1`, 3,200 ms between completed dumps, 40 s start and 45
+dumps maximum. The harness uses 15 chase ticks, 12 deck ticks, then
+the next car. The deck camera on the first car is at
+(-819.28,80.78,1832.46) looking at (-819.29,78.67,1834.96) both times.
+Adaptation varies between runs. The final dump series missed the
+vanilla deck view, so use the chase rectangle in both runs for 227.
+
+Use section 8's two hatch rectangles and [560,720) × [180,226)
+for the roofs in deck view. Entries are frame means, before → after.
+Both Y columns are linear Rec. 601. The last is added light alone.
+
+| Surface | Frames | La | Bright alpha | Scene Y | Bloom Y |
+| --- | --- | --- | --- | --- | --- |
+| 370Z [3] chase hatch | 2334 → 3154 | .315 → .298 | .412 → .216 | 1.386 → 1.014 | 1.010 → .356 |
+| 370Z [3] deck hatch | 2537 → 3495 | .277 → .255 | .460 → .263 | 1.439 → 1.026 | 1.711 → .684 |
+| 370Z [3] roof | 2537 → 3495 | .277 → .255 | .443 → .242 | 1.398 → .997 | 1.666 → .636 |
+| Vanilla 227 [5] chase | 2857 → 3937 | .296 → .298 | .122 → .122 | .676 → .676 | .168 → .168 |
+| Evo VI [0] roof | 3330 → 4830 | .371 → .349 | .367 → .137 | 1.373 → .980 | 1.450 → .372 |
+
+The 370Z peak goes from 1.70 to 1.2080. Multiply section 8's
+diffuse alone by 1.2080/1.70 and retain its measured scene residual.
+Ignoring the small hue change predicts 1.019 chase and 1.027 deck,
+within 0.006 of the captures. In deck view predicted final RGB with
+the captured blur is (237,235,231), measured (238,236,232).
+The seam and badge regain contrast. The hatch still contributes
+more chase bloom than vanilla at similar La. The stock spoiler,
+geometry and paint differ. Vanilla serves only as a check.
+
+### Roster and controls
+
+At 00a5f014 use the 721 sources of section 8. Of 4,530 factory rows,
+699 change, including all 45 pure whites. For each row, evaluate the
+uncoated diffuse at 512 Fibonacci upper-hemisphere normals, then the
+uniform bloom and exposure above. 704 rows exceeded W, now five.
+These retain the existing layered mapping. TOY_RAV4Sport_04 slots 0
+and 1 and VW_Beetle_04 slots 4 and 5 are selected. MAS_GranTurismoS_10
+index 16 is outside the 16-entry prefix. The sample checks the analytic
+bound and plays no role in choosing it.
+
+Distinct finishes remain 4,275 and the 16-slot prefix keeps 4,204,
+with no change of order. 646 selected entries on 475 cars change only
+Tint2 and Tint3, 135 at slot zero. By the survey's colour groups
+546 are white, 79 yellow and 21 green. This includes bright pastels.
+The reference panel without bloom gets dimmer. Median ΔE76 to the
+source swatch rises from 7.78 to 9.03, p90 from 31.26 to 31.46.
+Among changed entries the median goes from 7.43 to 11.81, and the
+median L* difference between the reference and sun panels from 3.17
+to 4.39. With uniform bloom on the projected-area reference pigment
+(`uniform_panel(LIGHT_REF * apparent(params))` followed by `screen`
+and rounding to bytes), median ΔE76 on changed entries rises from
+3.84 to 11.77, p90 from 6.62 to 15.52. Both diagnostics omit
+reflections and glints.
+
+Of 9,880 same-car pairs with matching metallic flags, five newly
+reverse CIE L* order against the source. They are BMW_507_59 7/9,
+CHE_BelAir_57 5/6, PON_Firebird_68 6/10, SEA_IbizaCupra_09 9/10
+and VW_Beetle_04 7/11 (factory sequences). A separate diagnostic
+using Rec. 709 weighted sRGB bytes with source separation above three
+codes finds two new reversals, BMW_507_59 7/9 and LAM_Murcielago_05
+3/14. The earlier post-inversion scale gave eleven and nine respectively,
+including six Ferrari pairs now corrected. BUG_Veyron_09 4/6 fall
+from 34 to four codes of maximum channel separation. On a solid
+neutral ramp, inputs around 215 through 255 all display near (210,211,211).
+See #810 for reproduction and the remaining loss of separation.
+
+370Z [3] gives P = 1.700 → 1.2080 and Q = 1.7240 → 1.2240.
+Tint2 goes from (0.43340,0.51037,0.54661) to (0.31342,0.36138,0.38000).
+The exposed uniform pre-coat bound is 8.734 → 5.000 at La = 0.2.
+At La = 0.116, 0.15, 0.26 and 0.37 the revised values are 6.42,
+5.70, 4.40 and 3.69. A darker adaptation can still wash out the panel.
 
 ## Fitted-rule audit (updated for #414 and #733)
 
@@ -1118,10 +1353,12 @@ numeric, budget, tooling).
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | `g_hCustomFresnelPower` | 1.0 | choice | matches GPCH 14's hardcoded linear reflection term `max(0.025, 0.5 - N.E)` (890 of 946 vanilla entries); on GPCH 26 alone, area-weighted L2 against Forza's Schlick (`n = 1.55`) is `1.44` (RMSE `0.027` vs `0.059`) | none |
-| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used only when `DSF_GAME_DIR` has no `SfxMisc.fchunk`; the game's own LUT is read otherwise | none |
+| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used when the game's grade cannot be read from `SfxMisc.fchunk` | #811 |
 
 ### Derived or choice (kept)
 
+- **Section 9:** section 8's diffuse bound extended to the uniform-patch
+  Reinhard white point, six filtered inputs to each factor of the bloom product.
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
   first clipped bright-pass or grade signal in sunlight, zero broad highlight when
   both Forza amounts are zero, `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
