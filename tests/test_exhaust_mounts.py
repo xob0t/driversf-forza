@@ -9,7 +9,7 @@ from tests.test_upvh_writer import _model, _node, _tree
 
 from dsfforza.convert import exhaust, exhaust_mounts
 from dsfforza.convert.forza2dsf import Placement
-from dsfforza.formats import upvh
+from dsfforza.formats import panel_animation, upvh
 from dsfforza.formats.upvh_writer import Tree
 
 
@@ -102,6 +102,30 @@ class Mounts(TestCase):
             labels[key] = (1, 1)
         self.tips.reverse()
         self.assertEqual(self.build()[0], self.data)
+
+    def test_lights_shift_both_parents_and_keep_six_key_track(self):
+        tree = _blank()
+        body = tree.root.children[0]
+        body.children.append(_node(1, 124, 3, 3, hinges=bytes(48)))
+        keys = tuple(panel_animation.Key(0, i, 0, i) for i in range(4))
+        track = panel_animation.Track(1, keys, keys[:2], b"opaque")
+        data = panel_animation.write(tree.encode(), panel_animation.Animation((track,), {7: range(1)}))
+        out, report = self.build(data)
+        self.assertEqual(panel_animation.read(out).bindings, {11: range(1)})
+        tree = Tree.decode(out)
+        for light_id in (1, 2):
+            light = bytearray(64)
+            light[40] = light_id
+            tree.root.children[0].children.insert(0, _node(17, 0, lights=bytes(light)))
+        final = tree.encode(reindex={"lights"})
+        self.assertEqual(panel_animation.read(final), panel_animation.Animation((track,), {13: range(1)}))
+        h = upvh.parse(final)
+        markers = exhaust.host_markers(final)
+        self.assertEqual([m.parent for m in markers], [6, 6, 9, 9])
+        for m, row in zip(markers, report["parents"], strict=True):
+            r = h.records[m.parent]
+            self.assertIn(m.record, exhaust_mounts._reachable(h))
+            self.assertEqual(row, {"uid": r.uid.hex(), "role": r.role, "slot": r.slot, "model": r.model})
 
     def test_reject_tail_disagreement_or_missing_body(self):
         tree = _blank()
