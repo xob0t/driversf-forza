@@ -695,6 +695,7 @@ DSFF_API int32_t dsff_cov_iou_grid(
     const int32_t ch_src = y1 - y0;
     PodBuf<int32_t> xmap_buf;
     PodBuf<int32_t> ymap_buf;
+    PodBuf<uint8_t> scaled_buf;
     int32_t cached_h = -1;
     int32_t cached_w = 0;
 
@@ -709,9 +710,11 @@ DSFF_API int32_t dsff_cov_iou_grid(
             const double w_d = static_cast<double>(static_cast<int64_t>(cw) * h) / static_cast<double>(ch_src);
             w = static_cast<int32_t>(std::nearbyint(w_d));
             if (w < 1) w = 1;
-            if (!xmap_buf.reserve(w) || !ymap_buf.reserve(h)) {
+            const int64_t scaled_n = static_cast<int64_t>(h) * static_cast<int64_t>(w);
+            if (!xmap_buf.reserve(w) || !ymap_buf.reserve(h) || !scaled_buf.reserve(scaled_n)) {
                 xmap_buf.destroy();
                 ymap_buf.destroy();
+                scaled_buf.destroy();
                 return -1;
             }
             const double cw_d = static_cast<double>(cw);
@@ -730,6 +733,14 @@ DSFF_API int32_t dsff_cov_iou_grid(
                 else if (src_y >= ch_src) src_y = ch_src - 1;
                 ymap_buf.data[sy] = src_y;
             }
+            const int32_t* xmap = xmap_buf.data;
+            for (int32_t sy = 0; sy < h; ++sy) {
+                const uint8_t* crow = cov + static_cast<int64_t>(y0 + ymap_buf.data[sy]) * cov_w + x0;
+                uint8_t* srow = scaled_buf.data + static_cast<int64_t>(sy) * w;
+                for (int32_t sx = 0; sx < w; ++sx) {
+                    srow[sx] = crow[xmap[sx]] ? 1 : 0;
+                }
+            }
             cached_h = h;
             cached_w = w;
         }
@@ -747,19 +758,21 @@ DSFF_API int32_t dsff_cov_iou_grid(
 
         int64_t a_sum = 0;
         int64_t ab_sum = 0;
-        const int32_t* xmap = xmap_buf.data;
-        const int32_t* ymap = ymap_buf.data;
+        const int32_t span_x = sx1 - sx0;
         for (int32_t sy = sy0; sy < sy1; ++sy) {
-            const uint8_t* crow = cov + static_cast<int64_t>(y0 + ymap[sy]) * cov_w + x0;
-            const int64_t out_row = static_cast<int64_t>(top + sy) * out_w + left;
+            const uint8_t* srow = scaled_buf.data + static_cast<int64_t>(sy) * w + sx0;
+            const int64_t out_row = static_cast<int64_t>(top + sy) * out_w + left + sx0;
             const uint8_t* vrow = obs_valid + out_row;
             const uint8_t* cvrow = obs_car_valid + out_row;
-            for (int32_t sx = sx0; sx < sx1; ++sx) {
-                if (crow[xmap[sx]]) {
-                    if (vrow[sx]) ++a_sum;
-                    if (cvrow[sx]) ++ab_sum;
-                }
+            int32_t row_a = 0;
+            int32_t row_ab = 0;
+            for (int32_t i = 0; i < span_x; ++i) {
+                const uint8_t m = srow[i];
+                row_a += m & static_cast<uint8_t>(vrow[i] != 0);
+                row_ab += m & static_cast<uint8_t>(cvrow[i] != 0);
             }
+            a_sum += row_a;
+            ab_sum += row_ab;
         }
         int64_t denom = a_sum + b_sum - ab_sum;
         if (denom < 1) denom = 1;
@@ -768,6 +781,7 @@ DSFF_API int32_t dsff_cov_iou_grid(
 
     xmap_buf.destroy();
     ymap_buf.destroy();
+    scaled_buf.destroy();
     return 0;
 }
 

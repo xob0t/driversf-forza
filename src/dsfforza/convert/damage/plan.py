@@ -1913,7 +1913,7 @@ class DamagePlan:
             if len(idx) >= 3:
                 _write_normal_deltas(buf, stride, o5, sub.base_vertex, idx, v_arr, pos_v, dmg_arr)
             if charts:
-                pos = dict(zip(verts, pos_list, strict=True))
+                pos = dict(zip(v_arr.tolist(), pos_list, strict=True))
                 self._split_seams(builder, sub, f, pair, pos, charts)
         return points
 

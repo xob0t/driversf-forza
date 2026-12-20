@@ -1006,12 +1006,15 @@ class AtlasCache:
             else:
                 base = base_family(family)
                 if base != family:
-                    base_path = texture_path(self.car_dir, base, self.lod0)
-                    use_cached = base not in self._cache or self.read_only
-                    if not use_cached:
+                    try:
+                        base_path = texture_path(self.car_dir, base, self.lod0)
+                    except FileNotFoundError:
+                        base_path = None
+                    use_cached = base_path is not None and (base not in self._cache or self.read_only)
+                    if base_path is not None and not use_cached:
                         _, _, raw_base = _decoded(base_path)
                         use_cached = memoryview(self._cache[base][2]) == memoryview(raw_base)
-                    if use_cached:
+                    if use_cached and base_path is not None:
                         width, height, rgba = _decoded_scaled(base_path, family_scale(family))
                         self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
                     else:

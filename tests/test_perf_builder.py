@@ -57,8 +57,8 @@ def _make_car_sp(
     # Build a minimal parseable UPVH if rear_hub is requested, else minimal ID-only UPVH.
     if rear_hub:
         rec = bytearray(uv.RECORD_SIZE)
-        struct.pack_into("<I", rec, 0x00, 1)  # type = 1
-        struct.pack_into("<H", rec, 0x06, 157)  # role = 157 (rear hub)
+        struct.pack_into("<H", rec, 0x08, 1)  # type = 1
+        struct.pack_into("<H", rec, 0x0A, 157)  # role = 157 (rear hub)
         upvh_hdr = bytearray(uv.HEADER_SIZE)
         upvh_hdr[0:4] = b"AWHF"
         struct.pack_into("<I", upvh_hdr, 0x10, 1)  # record count

@@ -412,7 +412,13 @@ def _dims_cache_key(car: ForzaCar, gamedb: Path | None, fit_arches: bool):
             db_key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
         except OSError:
             db_key = str(gamedb)
-    return (stat, db_key, bool(fit_arches), len(car.body), len(car.wheel))
+    md_key = None
+    md_path = car.folder / "Physics" / "MAXData.xml"
+    try:
+        md_key = md_path.read_bytes()
+    except OSError:
+        md_key = None
+    return (stat, db_key, md_key, bool(fit_arches), len(car.body), len(car.wheel))
 
 
 def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = True) -> CarDims:
