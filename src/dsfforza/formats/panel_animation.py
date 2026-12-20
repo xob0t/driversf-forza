@@ -2,7 +2,7 @@
 
 The engine stores the descriptor and key counts independently. Keep even
 unbound tracks (a disabled donor binding can leave the whole table intact).
-This codec handles the stock packing order, with any number of keys per run.
+This codec handles the stock packing order, with at least two keys per run.
 """
 
 from __future__ import annotations
@@ -104,6 +104,13 @@ def _binding_offset(record: int) -> int:
     return upvh.HEADER_SIZE + record * upvh.RECORD_SIZE + 0x28
 
 
+def _validate_channels(kind: int, nt: int, nr: int) -> None:
+    # Supported subset from panel-playback.md. Stock uses two keys per run.
+    # Kind 4 divides by the final rotation time at 008E7F10.
+    if not 0 <= kind <= 4 or nt < 2 or nr < 2:
+        raise ValueError("unsupported animation kind or channel length")
+
+
 def _validate_keys(run: tuple[Key, ...]) -> None:
     # A zero first time and strict order make the forward and reverse searches
     # at 00899F92 and 0089A460 well-defined, including after float32 rounding.
@@ -123,7 +130,8 @@ def read(data: bytes) -> Animation:
     tracks = []
     cursor = 0
     for kind, t, nt, r, nr, tail in _DESCRIPTOR.iter_unpack(data[start:key_start]):
-        if t != cursor or r != t + nt or r + nr > len(keys) or not (nt or nr):
+        _validate_channels(kind, nt, nr)
+        if t != cursor or r != t + nt or r + nr > len(keys):
             raise ValueError("invalid or non-canonical animation key ranges")
         cursor = r + nr
         track = Track(kind, keys[t:r], keys[r:cursor], tail)
@@ -161,12 +169,16 @@ def write(data: bytes, animation: Animation) -> bytes:
     total = 0
     for track in animation.tracks:
         nt, nr = len(track.translation), len(track.rotation)
-        if len(track.tail) != 6 or not 0 <= track.kind <= 0xFFFF or not nt + nr or total + nt + nr > 0xFFFF:
+        _validate_channels(track.kind, nt, nr)
+        if len(track.tail) != 6 or total + nt + nr > 0xFFFF:
             raise ValueError("invalid animation descriptor or key count")
         out.extend(_DESCRIPTOR.pack(track.kind, total, nt, total + nt, nr, track.tail))
         total += nt + nr
         for key in (*track.translation, *track.rotation):
-            keys.extend(_KEY.pack(key.x, key.y, key.z, key.time))
+            try:
+                keys.extend(_KEY.pack(key.x, key.y, key.z, key.time))
+            except OverflowError as exc:
+                raise ValueError("animation key exceeds float32 range") from exc
     struct.pack_into("<H", out, 0x26, total)
     struct.pack_into("<H", out, 0x2E, len(animation.tracks))
     out.extend(keys)

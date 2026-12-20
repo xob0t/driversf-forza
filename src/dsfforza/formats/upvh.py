@@ -9,8 +9,9 @@ little-endian, checked against all 150 vanilla vehicles (see research/upvh.md):
            format byte in the low byte of 0x04, DSF doesn't)
       0x0C u32 type = 26          0x10 u32 record count
       0x14 u32 hierarchy ID = spool ID    0x18 u32 PDL size (PDL runs to the end)
-      0x26 u16 anim_size: 0x14-byte units of the animation blob (13 vehicles)
+      0x26 u16 animation key count (13 vehicles)
       0x28 u16 markers  0x2A u8 hinges  0x2B u8 bodies  0x2C u8 seats  0x2D u8 mirrors
+      0x2E u16 animation descriptor count
       0x32 u16 lights   0x34 u16 0x0CE8   0x36 u16 lod_links
       0x50 u16 attachments  0x52 u16 wheels  0x54 12 constant bytes
     records   count x 0x50, depth-first; see Record
@@ -20,7 +21,7 @@ little-endian, checked against all 150 vanilla vehicles (see research/upvh.md):
     markers   x 0x20 {vec4 position, vec4 quaternion}
     seats     x 0x30 {vec4 position, vec4 quaternion, u32, u32, 8 bytes 0}
     mirrors   x 0x10 {vec4 position}
-    anim      anim_size x 0x14 bytes, 16-byte descriptors then four 16-byte keys each
+    anim      16-byte descriptors then 16-byte keys (stock only, four keys per descriptor)
     lights    x 0x40 {vec4 position, vec4 direction, f32, f32, u32 id, u32 flags, vec4 junk}
     lod_links x 0x10 {u64 interior part UID, u64 exterior part UID} (halves swapped, -1 = none)
     attach    x 0x20 {vec4 position, 16 bytes partly junk}
@@ -61,7 +62,7 @@ TABLES = [
     ("markers", 0x20),
     ("seats", 0x30),
     ("mirrors", 0x10),
-    ("anim", 0x14),
+    ("anim", 0x14),  # Stock shortcut only. See panel_animation for independent counts.
     ("lights", 0x40),
     ("lod_links", 0x10),
     ("attachments", 0x20),

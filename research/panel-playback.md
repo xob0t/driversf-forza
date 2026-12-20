@@ -1,7 +1,7 @@
 # Native panel playback in DSF PC 1.04
 
 This is the playback half of #823. The stock descriptor inventory and the
-fixed-wing exclusion are in [UPVH](upvh.md) (PR #825, commit 46a60a5e).
+fixed-wing exclusion are in [Panel animations](upvh.md#panel-animations).
 The codec in [panel_animation.py](../src/dsfforza/formats/panel_animation.py)
 does not run during conversion. The diagnostic archive below is disposable.
 
@@ -29,6 +29,12 @@ rotation runs fill the table in descriptor order. The codec checks that
 packing and preserves the descriptor tail. The last four bytes look like
 1.0 on 22 of 23 tracks, but truck 289 differs. No examined evaluator
 uses that tail as a switch point or speed scale.
+
+The codec supports kinds 0 through 4 and requires at least two keys per
+channel. All stock tracks have two per channel. The VM test below extends
+translation to four. Empty or single-key channels remain unverified.
+Times must increase from zero after float32 conversion. This also gives
+the rotating light controller a positive divisor at 008E7F10.
 
 00876F20 walks **hinges**, resolves each to a record via vehicle+AD0,
 skips FF at +28 and checks the kind of each of +29 descriptors from

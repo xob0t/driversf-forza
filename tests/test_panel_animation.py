@@ -83,7 +83,16 @@ class PanelAnimationTest(unittest.TestCase):
 
     def test_reject_bad_ranges_and_lengths(self):
         data = pa.write(fixture(), pa.Animation((TRACK,), {1: range(1)}))
-        for offset, value in ((0xD8, 1), (0xD9, 2), (0xD8, 255), (START + 2, 1), (START + 8, 3), (0x26, 5), (0x2E, 2)):
+        for offset, value in (
+            (0xD8, 1),
+            (0xD9, 2),
+            (0xD8, 255),
+            (START, 5),
+            (START + 2, 1),
+            (START + 8, 3),
+            (0x26, 5),
+            (0x2E, 2),
+        ):
             with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
                 pa.read(data[:offset] + bytes([value]) + data[offset + 1 :])
         for bad in (b"", data[:0x60], data[:-1], data + b"X"):
@@ -103,7 +112,13 @@ class PanelAnimationTest(unittest.TestCase):
                 pa.write(fixture(), pa.Animation((TRACK,), bad))
         for bad in (
             replace(TRACK, tail=b""),
-            replace(TRACK, translation=(), rotation=()),
+            replace(TRACK, kind=5),
+            replace(TRACK, translation=()),
+            replace(TRACK, rotation=()),
+            replace(TRACK, translation=(ZERO,)),
+            replace(TRACK, rotation=(ZERO,)),
+            replace(TRACK, kind=4, rotation=(ZERO,)),
+            replace(TRACK, translation=(ZERO, replace(ZERO, time=1e100))),
             replace(TRACK, translation=(ZERO, ZERO)),
             replace(TRACK, rotation=(ZERO, replace(ZERO, x=float("nan"), time=1))),
             replace(TRACK, rotation=(ZERO, replace(ZERO, time=1), replace(ZERO, time=1 + 1e-9))),

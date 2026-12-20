@@ -142,12 +142,13 @@ never exceed their table's count.
 | 0x14 | u32 | 266 | hierarchy ID = spool ID |
 | 0x18 | u32 | 0xC80 | PDL size |
 | 0x1C | 10 bytes | 0 | |
-| 0x26 | u16 | 0 | animation blob size in 0x14-byte units (13 vehicles, 4 to 24) |
+| 0x26 | u16 | 0 | animation key count (13 vehicles, 4 to 24) |
 | 0x28 | u16 | 28 | markers |
 | 0x2A | u8 | 20 | hinges |
 | 0x2B | u8 | 24 | bodies |
 | 0x2C | u8 | 2 | seats |
 | 0x2D | u8 | 2 | mirrors |
+| 0x2E | u16 | 0 | animation descriptor count |
 | 0x32 | u16 | 15 | lights |
 | 0x34 | u16 | 0x0CE8 | in 148 of 150; 192 and 257 hold other values here and at 0x54 |
 | 0x36 | u16 | 8 | LOD links |
@@ -169,7 +170,7 @@ the UID.
 | markers | 0x20 | 0x2CB0 | vec4 position, vec4 quaternion |
 | seats | 0x30 | 0x3030 | really gauges (`cockpit.md`, "Gauges"): vec4 needle pivot, vec4 dial quaternion, u32 gauge id (1 tachometer, 2 speedometer), u32 sweep (degrees per 5000 rpm / per 80 mph), u8 hide flag, 7 zero bytes |
 | mirrors | 0x10 | 0x3090 | vec4 position |
-| anim | 0x14 | 0x30B0 | size unit only. See "Panel animations" below for descriptors and keys |
+| anim | 0x14 | 0x30B0 | stock bytes per key including descriptor overhead. See "Panel animations" below |
 | lights | 0x40 | 0x30B0 | vec4 position, vec4 direction, f32 π, f32 π, u32 id, u32 flags, vec4 junk |
 | LOD links | 0x10 | 0x3470 | u64 interior part UID, u64 exterior part UID, halves swapped, -1 = none |
 | attachments | 0x20 | 0x34F0 | vec4 position, 16 bytes (an exterior part UID, then junk) |
@@ -249,8 +250,10 @@ apart from 0 and 1.
 10,940 have `ff 00` at +0x28. The other 19 are parts in the 13 hierarchies
 with animation data. Their ranges in record order cover the descriptors
 exactly once. Each vehicle has N descriptors (the sum of +0x29), followed
-by 4N keys. Both are 16 bytes, so the header's count at +0x26 is 4N in
-20-byte units. In particular, the MP4-12C (225) has three pairs of tracks,
+by 4N keys. Both entries are 16 bytes. The [loader](panel-playback.md)
+reads descriptor and key counts independently at +0x2E and +0x26. Only
+the stock ratio permits the 20-byte shortcut per key. Keep unbound
+descriptors in the count. The MP4-12C (225) has three pairs of tracks,
 starting at 0, 2 and 4. Its spoiler owns only the last pair.
 
 For descriptor i, the first five little-endian u16s are the kind, 4i, 2,
